@@ -648,6 +648,7 @@ _STORAGE_SPI_RAW_IO_EXEMPT: frozenset[str] = frozenset({
     "framework/cns_storage_git.py",
     "framework/cns_config.py",
     "framework/cns_storage_companion_git.py",
+    "framework/cns_storage_sqlite.py",
 })
 
 _APPROVED_SQLITE_CONNECT_FILES: frozenset[str] = frozenset({

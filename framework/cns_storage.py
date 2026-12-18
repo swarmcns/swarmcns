@@ -1361,37 +1361,72 @@ class StoreRegistry:
                         if mid:
                             mount_entries.append((mid, mspec))
             companion_mod: Any = None
+            sqlite_mod: Any = None
             for mid, mspec in mount_entries:
                 validate_mount_id(mid)
                 if mid == DEFAULT_MOUNT:
                     raise StorageError(f"storage.mounts cannot override reserved mount_id {DEFAULT_MOUNT!r}")
                 backend = str(mspec.get("backend") or "companion_git").strip()
-                if backend != "companion_git":
+                if backend == "companion_git":
+                    raw_path = mspec.get("path")
+                    if not isinstance(raw_path, str) or not raw_path.strip():
+                        raise StorageError(f"companion_git mount {mid!r} requires a non-empty 'path'")
+                    mount_path = Path(raw_path).expanduser()
+                    if not mount_path.is_absolute():
+                        mount_path = root / mount_path
+                    m_scope = validate_scope_id(mspec.get("default_scope") or SCOPE_REPO_PRIVATE)
+                    if companion_mod is None:
+                        if __package__:
+                            from . import cns_storage_companion_git as companion_mod
+                        else:
+                            import cns_storage_companion_git as companion_mod  # type: ignore[no-redef]
+                    store = companion_mod.CompanionGitStore(
+                        mount_path,
+                        mount_id=mid,
+                        primary_repo_root=root,
+                        default_scope=m_scope,
+                    )
+                    registry.register_mount(
+                        mid,
+                        store,
+                        root_path=store.mount_root,
+                        default_scope=m_scope,
+                    )
+                elif backend == "sqlite_local":
+                    raw_db_dir = mspec.get("db_dir")
+                    if raw_db_dir is None:
+                        raw_db_dir = mspec.get("path")
+                    db_dir_path: Path | None = None
+                    in_mem = bool(mspec.get("in_memory", False))
+                    if isinstance(raw_db_dir, str) and raw_db_dir.strip():
+                        if raw_db_dir.strip() == ":memory:":
+                            in_mem = True
+                        else:
+                            cand = Path(raw_db_dir.strip()).expanduser()
+                            db_dir_path = cand if cand.is_absolute() else (root / cand)
+                    m_scope = validate_scope_id(mspec.get("default_scope") or SCOPE_REPO_PRIVATE)
+                    allow_disk_idx = bool(mspec.get("allow_plaintext_disk_index", True))
+                    if sqlite_mod is None:
+                        if __package__:
+                            from . import cns_storage_sqlite as sqlite_mod
+                        else:
+                            import cns_storage_sqlite as sqlite_mod  # type: ignore[no-redef]
+                    store = sqlite_mod.SqliteLocalStore(
+                        mount_id=mid,
+                        repo_root=root,
+                        db_dir=db_dir_path,
+                        default_scope=m_scope,
+                        allow_plaintext_disk_index=allow_disk_idx,
+                        in_memory=in_mem,
+                    )
+                    registry.register_mount(
+                        mid,
+                        store,
+                        root_path=None,
+                        default_scope=m_scope,
+                    )
+                else:
                     continue
-                raw_path = mspec.get("path")
-                if not isinstance(raw_path, str) or not raw_path.strip():
-                    raise StorageError(f"companion_git mount {mid!r} requires a non-empty 'path'")
-                mount_path = Path(raw_path).expanduser()
-                if not mount_path.is_absolute():
-                    mount_path = root / mount_path
-                m_scope = validate_scope_id(mspec.get("default_scope") or SCOPE_REPO_PRIVATE)
-                if companion_mod is None:
-                    if __package__:
-                        from . import cns_storage_companion_git as companion_mod
-                    else:
-                        import cns_storage_companion_git as companion_mod  # type: ignore[no-redef]
-                store = companion_mod.CompanionGitStore(
-                    mount_path,
-                    mount_id=mid,
-                    primary_repo_root=root,
-                    default_scope=m_scope,
-                )
-                registry.register_mount(
-                    mid,
-                    store,
-                    root_path=store.mount_root,
-                    default_scope=m_scope,
-                )
         return registry
 
     @staticmethod
