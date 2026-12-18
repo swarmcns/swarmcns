@@ -818,6 +818,50 @@ def test_sqlite_local_changeset_glob_owns_refs(tmp_path: Path) -> None:
         assert d_glob == d_uri_glob == d_explicit
         assert cs_prov.compute_owned_digest(["cns://sqlite_local/other_mount/framework/*.py"]) == "sha256:empty"
 
+        # normalize_owns_refs() returns ScopedRefPattern entries that compute_owned_digest() must honor.
+        norm_pats = cl.normalize_owns_refs(
+            ["*.md", "app/**"],
+            default_backend="sqlite_local",
+            default_mount="globdb",
+        )
+        assert any(isinstance(p, cl.ScopedRefPattern) for p in norm_pats)
+        assert cs_prov.compute_owned_digest(norm_pats) == cs_prov.compute_owned_digest([r3])
+        assert cs_prov.compute_owned_digest(norm_pats) != "sha256:empty"
+
+        # One-way pattern_matches_ref: literal bracket key in revision_ledger must NOT match app/i/page.tsx.
+        import hashlib as _hashlib
+
+        payload = b"export default function IdPage() {}\n"
+        blob_sha = _hashlib.sha256(payload).hexdigest()
+
+        def _seed_bracket_key(conn: Any) -> None:
+            cur = conn.execute(
+                """
+                INSERT INTO revision_ledger(
+                    mount_id, scope_id, logical_key, content_hash, op, actor, created_at
+                ) VALUES (?, 'repo_private', ?, ?, 'write', 'tester', '2026-12-18T00:00:00Z')
+                """,
+                ("globdb", "app/[id]/page.tsx", f"sha256:{blob_sha}"),
+            )
+            rev_seq = int(cur.lastrowid)
+            conn.execute(
+                """
+                INSERT INTO revision_blobs(rev_seq, mount_id, logical_key, content, is_deleted)
+                VALUES (?, ?, ?, ?, 0)
+                """,
+                (rev_seq, "globdb", "app/[id]/page.tsx", payload),
+            )
+
+        cs_prov._db.run_write(_seed_bracket_key)
+        assert cs_prov.compute_owned_digest(["app/i/page.tsx"]) == "sha256:empty"
+        norm_app = cl.normalize_owns_refs(
+            ["*.md", "app/**"],
+            default_backend="sqlite_local",
+            default_mount="globdb",
+        )
+        assert cs_prov.compute_owned_digest(norm_app) == cs_prov.compute_owned_digest(["*.md", "app/**"])
+        assert cs_prov.compute_owned_digest(["app/[id]/page.tsx"]) != "sha256:empty"
+
         # Malformed URI schemes still fail closed.
         with pytest.raises(cs.InvalidObjRefError):
             cs_prov.compute_owned_digest(["https://example.com/foo.py"])

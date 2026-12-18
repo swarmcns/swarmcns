@@ -667,6 +667,22 @@ def test_p0_2_claim_card_real_sqlite_lease_provider_epoch_and_worktree_guards(
     verdict = lp.fence_check(res_ref, holder="worker-sq", fencing_token=tok, claim_epoch=1)
     assert verdict.allowed is True
 
+    # Same-holder idempotent re-claim passes expected_token, keeps epoch=1, and rotates token cleanly.
+    epic.claim_card(
+        ep,
+        "S1-02",
+        agent="worker-sq",
+        lease_provider=lp,
+        mount_id="sq1",
+    )
+    reclaimed = epic.parse_card(ep.work / "S1-02.md")
+    assert reclaimed.status == "in_progress"
+    assert epic.card_claim_epoch(reclaimed) == 1
+    tok2 = int(str(reclaimed.opt("claim_intent_token")))
+    assert tok2 == tok + 1
+    assert lp.fence_check(res_ref, holder="worker-sq", fencing_token=tok2, claim_epoch=1).allowed is True
+    assert lp.fence_check(res_ref, holder="worker-sq", fencing_token=tok, claim_epoch=1).allowed is False
+
     # Phase-2 fence_check denial (e.g. human revoke between Phase 1 and Phase 2) aborts fail-closed.
     card_path = ep.work / "S1-02.md"
     pre_text = card_path.read_text(encoding="utf-8")

@@ -807,12 +807,14 @@ def test_companion_git_changeset_globs_special_filenames_and_three_dot_diff(tmp_
         proc = subprocess.run(["git", "-C", str(comp), *args], capture_output=True, text=True, check=True)
         return proc.stdout.strip()
 
-    # Commit files with globs target + spaces/()/@/+ filenames.
+    # Commit files with globs target + spaces/()/@/+/[] filenames.
     for rel, content in (
         ("framework/mod.py", "x = 1\n"),
         ("app/(auth)/page.tsx", "export default function Page() { return null; }\n"),
+        ("app/[id]/page.tsx", "export default function IdPage() { return 0; }\n"),
         ("pkg/@scope/index.ts", "export const v = 1;\n"),
         ("docs/Notes (2026).md", "hello\n"),
+        ("README.md", "top\n"),
         ("other.txt", "unrelated\n"),
     ):
         p = comp / rel
@@ -830,6 +832,18 @@ def test_companion_git_changeset_globs_special_filenames_and_three_dot_diff(tmp_
     assert d_head_1 is not None and d_head_1.startswith("sha256:") and d_head_1 != "sha256:empty"
     assert d_head_1 == d_wt_1
 
+    # normalize_owns_refs() returns ScopedRefPattern entries that compute_owned_digest() must honor.
+    norm_pats = sl.normalize_owns_refs(["*.md", "app/**"], default_backend="companion_git", default_mount="comp")
+    assert any(isinstance(p, sl.ScopedRefPattern) for p in norm_pats)
+    d_norm = cs_prov.compute_owned_digest(norm_pats, revision="HEAD")
+    d_raw = cs_prov.compute_owned_digest(["*.md", "app/**"], revision="HEAD")
+    assert d_norm is not None and d_norm != "sha256:empty" and d_norm == d_raw
+
+    # One-way pattern_matches_ref: concrete repo file app/[id]/page.tsx must NOT match literal app/i/page.tsx.
+    assert cs_prov.compute_owned_digest(["app/i/page.tsx"], revision="HEAD") == "sha256:empty"
+    # Exact match on app/[id]/page.tsx still hashes it cleanly.
+    assert cs_prov.compute_owned_digest(["app/[id]/page.tsx"], revision="HEAD") != "sha256:empty"
+
     # Unrelated file change leaves owned digest stable; matching special-char file changes digest.
     (comp / "other.txt").write_text("changed\n", encoding="utf-8")
     assert cs_prov.compute_owned_digest(pats, revision=None) == d_head_1
@@ -842,6 +856,7 @@ def test_companion_git_changeset_globs_special_filenames_and_three_dot_diff(tmp_
     _git("checkout", "-q", "-b", "feature")
     (comp / "feat_only.txt").write_text("line1\nline2\n", encoding="utf-8")
     (comp / "app/(auth)/page.tsx").write_text("export default function Page() { return 2; }\n", encoding="utf-8")
+    (comp / "app/[id]/page.tsx").write_text("export default function IdPage() { return 2; }\n", encoding="utf-8")
     _git("add", "-A")
     _git("commit", "-q", "-m", "feature commit")
 
@@ -852,9 +867,20 @@ def test_companion_git_changeset_globs_special_filenames_and_three_dot_diff(tmp_
 
     # resolve_base_revision returns merge-base SHA, not advanced tip of base.
     assert cs_prov.resolve_base_revision("base", "feature") == base_sha
-    # changed_refs skips unrepresentable ObjRef path cleanly without crashing and excludes base_only.txt.
+    # changed_refs returns ScopedRefPattern for special-char paths (never silently drops them) and excludes base_only.txt.
     changed = cs_prov.changed_refs("base", "feature")
-    assert [r.logical_key for r in changed] == ["feat_only.txt"]
+    assert [r.logical_key for r in changed] == ["app/(auth)/page.tsx", "app/[id]/page.tsx", "feat_only.txt"]
+    by_key = {r.logical_key: r for r in changed}
+    assert isinstance(by_key["app/(auth)/page.tsx"], sl.ScopedRefPattern)
+    assert isinstance(by_key["app/[id]/page.tsx"], sl.ScopedRefPattern)
+    assert isinstance(by_key["feat_only.txt"], cns_storage.ObjRef)
+    # read_blob accepts both ObjRef and ScopedRefPattern cleanly.
+    assert cs_prov.read_blob("feature", by_key["app/(auth)/page.tsx"]) == b"export default function Page() { return 2; }\n"
+    assert cs_prov.read_blob("feature", by_key["app/[id]/page.tsx"]) == b"export default function IdPage() { return 2; }\n"
+    assert cs_prov.read_blob("feature", by_key["feat_only.txt"]) == b"line1\nline2\n"
+    # Cross-mount ScopedRefPattern is rejected by read_blob.
+    wrong_mount = sl.ScopedRefPattern(backend="companion_git", mount="other", pattern="app/(auth)/page.tsx")
+    assert cs_prov.read_blob("feature", wrong_mount) is None
     # diff_line_count uses three-dot diff (excludes base_only.txt's 5 lines):
-    # 2 added lines in feat_only.txt + 1 deleted + 1 added in app/(auth)/page.tsx = 4.
-    assert cs_prov.diff_line_count("base", "feature") == 4
+    # 2 added in feat_only.txt + 1 del/1 add in app/(auth)/page.tsx + 1 del/1 add in app/[id]/page.tsx = 6.
+    assert cs_prov.diff_line_count("base", "feature") == 6

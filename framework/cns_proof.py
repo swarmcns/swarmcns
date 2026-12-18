@@ -2265,10 +2265,17 @@ def check_receipt_integrity(
                     except ProofDiffError:
                         rec_head_sha = ""
                     if rec_head_sha and rec_head_sha != latest_rec_commit:
+                        anc_proc = _run_git(
+                            root,
+                            ["merge-base", "--is-ancestor", latest_rec_commit, rec_head_sha],
+                            timeout=5.0,
+                        )
+                        latest_precedes_verify = anc_proc.returncode == 0
                         p_proc = _run_git(root, ["rev-parse", "--verify", "--quiet", f"{latest_rec_commit}^1"], timeout=5.0)
                         parent_sha = p_proc.stdout.decode("utf-8", errors="replace").strip() if p_proc.returncode == 0 else ""
                         if (
-                            parent_sha
+                            not latest_precedes_verify
+                            and parent_sha
                             and parent_sha != rec_head_sha
                             and _git_show_bytes(root, parent_sha, rec_rel) is not None
                         ):

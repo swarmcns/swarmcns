@@ -75,11 +75,14 @@ if __package__:
         LeaseRecord,
         MutexHandle,
         MutexScope,
+        ScopedRefPattern,
         SnapshotDiffStat,
         SnapshotRecord,
         VALID_MUTEX_SCOPES,
         WorkspaceCapabilities,
-        _pattern_overlap,
+        _coerce_ref_or_pattern,
+        normalize_owns_refs,
+        pattern_matches_ref,
     )
 else:  # pragma: no cover - direct framework/ import path
     from cns_storage import (  # type: ignore[no-redef]
@@ -119,11 +122,14 @@ else:  # pragma: no cover - direct framework/ import path
         LeaseRecord,
         MutexHandle,
         MutexScope,
+        ScopedRefPattern,
         SnapshotDiffStat,
         SnapshotRecord,
         VALID_MUTEX_SCOPES,
         WorkspaceCapabilities,
-        _pattern_overlap,
+        _coerce_ref_or_pattern,
+        normalize_owns_refs,
+        pattern_matches_ref,
     )
 
 
@@ -274,59 +280,6 @@ def _reject_intermediate_symlinks(
         cursor = cursor / part
         if idx >= 2 and (os.path.islink(str(cursor)) or cursor.is_symlink()):
             raise PathEscapeError(f"Intermediate symlink rejected for companion_git mount root: {cursor}")
-
-
-def _normalize_owns_patterns(
-    items: Sequence[ObjRef | str],
-    *,
-    default_backend: str,
-    default_mount: str,
-) -> list[tuple[str, str, str]]:
-    """Normalize ``owns_refs`` (including globs and special filename chars) without strict ``ObjRef`` rejection."""
-    seen: set[tuple[str, str, str]] = set()
-    out: list[tuple[str, str, str]] = []
-    for raw in items:
-        if isinstance(raw, ObjRef):
-            entry = (raw.backend, raw.mount, raw.logical_key)
-        elif isinstance(raw, str):
-            stripped = raw.strip()
-            if not stripped:
-                continue
-            if _has_control_chars(stripped):
-                raise InvalidObjRefError(f"Control character rejected in owns_refs pattern: {raw!r}")
-            if stripped.startswith("cns://"):
-                rest = stripped[len("cns://") :]
-                parts = rest.split("/", 2)
-                if len(parts) != 3:
-                    raise InvalidObjRefError(f"Malformed cns:// owns_refs pattern: {raw!r}")
-                backend = validate_backend_id(parts[0])
-                mount = validate_mount_id(parts[1])
-                key = parts[2].replace("\\", "/")
-                while key.startswith("./"):
-                    key = key[2:]
-                key = key.strip("/")
-                if not key or ".." in key.split("/"):
-                    raise InvalidObjRefError(f"Invalid key in owns_refs pattern: {raw!r}")
-                entry = (backend, mount, key)
-            elif "://" in stripped:
-                raise InvalidObjRefError(f"Unsupported URI scheme in owns_refs pattern: {raw!r}")
-            else:
-                key = stripped.replace("\\", "/")
-                while key.startswith("./"):
-                    key = key[2:]
-                key = key.strip("/")
-                if not key:
-                    continue
-                if ".." in key.split("/"):
-                    raise InvalidObjRefError(f"Path traversal rejected in owns_refs pattern: {raw!r}")
-                entry = (default_backend, default_mount, key)
-        else:
-            continue
-        if entry not in seen:
-            seen.add(entry)
-            out.append(entry)
-    out.sort()
-    return out
 
 
 def validate_companion_mount_root(
@@ -1223,7 +1176,7 @@ class CompanionGitChangeSetProvider:
             )
         return proc.stdout.strip()
 
-    def changed_refs(self, base_ref: str, head_ref: str = "HEAD") -> list[ObjRef]:
+    def changed_refs(self, base_ref: str, head_ref: str = "HEAD") -> list[ObjRef | ScopedRefPattern]:
         safe_base = _validate_git_ref(base_ref, label="base_ref")
         safe_head = _validate_git_ref(head_ref, label="head_ref")
         proc = run_companion_git(
@@ -1233,19 +1186,14 @@ class CompanionGitChangeSetProvider:
         )
         if proc.returncode != 0:
             return []
-        out: list[ObjRef] = []
+        out: list[ObjRef | ScopedRefPattern] = []
         for raw_entry in proc.stdout.split(b"\x00"):
             if not raw_entry:
                 continue
             rel = raw_entry.decode("utf-8", errors="surrogateescape").replace("\\", "/").strip("/")
             if not rel:
                 continue
-            try:
-                out.append(ObjRef(backend=COMPANION_GIT_BACKEND, mount=self._mount_id, logical_key=rel))
-            except InvalidObjRefError:
-                # Strict ObjRef keys exclude spaces/()/@/+; skip unrepresentable paths here
-                # while compute_owned_digest() matches raw repo paths directly.
-                continue
+            out.append(_coerce_ref_or_pattern(COMPANION_GIT_BACKEND, self._mount_id, rel))
         out.sort(key=lambda r: r.logical_key)
         return out
 
@@ -1283,10 +1231,11 @@ class CompanionGitChangeSetProvider:
             return None
         return bytes(proc.stdout)
 
-    def read_blob(self, revision: str, ref: ObjRef) -> bytes | None:
+    def read_blob(self, revision: str, ref: ObjRef | ScopedRefPattern) -> bytes | None:
         if ref.backend != COMPANION_GIT_BACKEND or ref.mount != self._mount_id:
             return None
-        return self._read_blob_key(revision, ref.logical_key)
+        key = ref.logical_key if isinstance(ref, ObjRef) else ref.pattern
+        return self._read_blob_key(revision, key)
 
     def is_ancestor(self, ancestor_rev: str, descendant_rev: str) -> bool:
         safe_anc = _validate_git_ref(ancestor_rev, label="ancestor_rev")
@@ -1299,22 +1248,22 @@ class CompanionGitChangeSetProvider:
 
     def compute_owned_digest(
         self,
-        owns_refs: Sequence[ObjRef | str],
+        owns_refs: Sequence[ObjRef | ScopedRefPattern | str],
         *,
         revision: str | None = None,
         case_insensitive: bool = False,
     ) -> str | None:
-        norm_owns = _normalize_owns_patterns(
+        norm_owns = normalize_owns_refs(
             owns_refs,
             default_backend=COMPANION_GIT_BACKEND,
             default_mount=self._mount_id,
         )
-        scoped_pats = [
+        scoped_owns = [
             pat
-            for backend, mount, pat in norm_owns
-            if (backend, mount) == (COMPANION_GIT_BACKEND, self._mount_id)
+            for pat in norm_owns
+            if (pat.backend, pat.mount) == (COMPANION_GIT_BACKEND, self._mount_id)
         ]
-        if not scoped_pats:
+        if not scoped_owns:
             return "sha256:empty"
 
         matched: list[tuple[str, bytes]] = []
@@ -1331,7 +1280,8 @@ class CompanionGitChangeSetProvider:
                 if not raw_name:
                     continue
                 rel = raw_name.decode("utf-8", errors="surrogateescape")
-                if any(_pattern_overlap(rel, pat, case_insensitive=case_insensitive) for pat in scoped_pats):
+                cand = _coerce_ref_or_pattern(COMPANION_GIT_BACKEND, self._mount_id, rel)
+                if any(pattern_matches_ref(cand, pat, case_insensitive=case_insensitive) for pat in scoped_owns):
                     blob = self._read_blob_key(safe_rev, rel)
                     if blob is not None:
                         matched.append((rel, blob))
@@ -1351,7 +1301,8 @@ class CompanionGitChangeSetProvider:
                 if rel in seen_rel:
                     continue
                 seen_rel.add(rel)
-                if not any(_pattern_overlap(rel, pat, case_insensitive=case_insensitive) for pat in scoped_pats):
+                cand = _coerce_ref_or_pattern(COMPANION_GIT_BACKEND, self._mount_id, rel)
+                if not any(pattern_matches_ref(cand, pat, case_insensitive=case_insensitive) for pat in scoped_owns):
                     continue
                 try:
                     confined = _check_confined_lexical_path(self._mount_root, Path(rel))

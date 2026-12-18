@@ -98,12 +98,15 @@ if __package__:
         MutexHandle,
         MutexScope,
         NON_GIT_NEGATIVE_MEMORY_PREFIX,
+        ScopedRefPattern,
         SnapshotDiffStat,
         SnapshotRecord,
         VALID_MUTEX_SCOPES,
         WorkspaceCapabilities,
-        _pattern_overlap,
+        _coerce_ref_or_pattern,
         evaluate_multi_mount_lease_gate,
+        normalize_owns_refs,
+        pattern_matches_ref,
     )
 else:  # pragma: no cover - direct framework/ import path
     from cns_storage import (  # type: ignore[no-redef]
@@ -150,12 +153,15 @@ else:  # pragma: no cover - direct framework/ import path
         MutexHandle,
         MutexScope,
         NON_GIT_NEGATIVE_MEMORY_PREFIX,
+        ScopedRefPattern,
         SnapshotDiffStat,
         SnapshotRecord,
         VALID_MUTEX_SCOPES,
         WorkspaceCapabilities,
-        _pattern_overlap,
+        _coerce_ref_or_pattern,
         evaluate_multi_mount_lease_gate,
+        normalize_owns_refs,
+        pattern_matches_ref,
     )
 
 
@@ -463,59 +469,6 @@ def _check_no_symlink_chain(path: Path, *, stop_at: Path | None = None) -> None:
 def _escape_sql_like(value: str) -> str:
     """Escape SQL LIKE wildcards (``\\``, ``%``, ``_``) for ``ESCAPE '\\'``."""
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-
-
-def _normalize_owns_patterns(
-    items: Sequence[ObjRef | str],
-    *,
-    default_backend: str,
-    default_mount: str,
-) -> list[tuple[str, str, str]]:
-    """Normalize ``owns_refs`` (including globs and special filename chars) without strict ``ObjRef`` rejection."""
-    seen: set[tuple[str, str, str]] = set()
-    out: list[tuple[str, str, str]] = []
-    for raw in items:
-        if isinstance(raw, ObjRef):
-            entry = (raw.backend, raw.mount, raw.logical_key)
-        elif isinstance(raw, str):
-            stripped = raw.strip()
-            if not stripped:
-                continue
-            if any(ord(ch) < 32 or ord(ch) == 127 for ch in stripped):
-                raise InvalidObjRefError(f"Control character rejected in owns_refs pattern: {raw!r}")
-            if stripped.startswith("cns://"):
-                rest = stripped[len("cns://") :]
-                parts = rest.split("/", 2)
-                if len(parts) != 3:
-                    raise InvalidObjRefError(f"Malformed cns:// owns_refs pattern: {raw!r}")
-                backend = validate_backend_id(parts[0])
-                mount = validate_mount_id(parts[1])
-                key = parts[2].replace("\\", "/")
-                while key.startswith("./"):
-                    key = key[2:]
-                key = key.strip("/")
-                if not key or ".." in key.split("/"):
-                    raise InvalidObjRefError(f"Invalid key in owns_refs pattern: {raw!r}")
-                entry = (backend, mount, key)
-            elif "://" in stripped:
-                raise InvalidObjRefError(f"Unsupported URI scheme in owns_refs pattern: {raw!r}")
-            else:
-                key = stripped.replace("\\", "/")
-                while key.startswith("./"):
-                    key = key[2:]
-                key = key.strip("/")
-                if not key:
-                    continue
-                if ".." in key.split("/"):
-                    raise InvalidObjRefError(f"Path traversal rejected in owns_refs pattern: {raw!r}")
-                entry = (default_backend, default_mount, key)
-        else:
-            continue
-        if entry not in seen:
-            seen.add(entry)
-            out.append(entry)
-    out.sort()
-    return out
 
 
 def _reject_external_intermediate_symlinks(path: Path) -> None:
@@ -3112,20 +3065,20 @@ class SqliteLocalChangeSetProvider:
 
     def compute_owned_digest(
         self,
-        owns_refs: Sequence[ObjRef | str],
+        owns_refs: Sequence[ObjRef | ScopedRefPattern | str],
         *,
         revision: str | None = None,
         case_insensitive: bool = False,
     ) -> str | None:
-        norm_owns = _normalize_owns_patterns(
+        norm_owns = normalize_owns_refs(
             owns_refs,
             default_backend=SQLITE_LOCAL_BACKEND,
             default_mount=self._mount_id,
         )
-        scoped_pats = [
-            pat for backend, mount, pat in norm_owns if (backend, mount) == (SQLITE_LOCAL_BACKEND, self._mount_id)
+        scoped_owns = [
+            pat for pat in norm_owns if (pat.backend, pat.mount) == (SQLITE_LOCAL_BACKEND, self._mount_id)
         ]
-        if not scoped_pats:
+        if not scoped_owns:
             return "sha256:empty"
         target_rev = revision if revision is not None else "HEAD"
 
@@ -3145,7 +3098,8 @@ class SqliteLocalChangeSetProvider:
             matched: list[tuple[str, bytes]] = []
             for r in key_rows:
                 lkey = str(r["logical_key"])
-                if any(_pattern_overlap(lkey, pat, case_insensitive=case_insensitive) for pat in scoped_pats):
+                cand = _coerce_ref_or_pattern(SQLITE_LOCAL_BACKEND, self._mount_id, lkey)
+                if any(pattern_matches_ref(cand, pat, case_insensitive=case_insensitive) for pat in scoped_owns):
                     data = self._blob_at_seq(conn, seq, lkey)
                     if data is not None:
                         matched.append((lkey, data))

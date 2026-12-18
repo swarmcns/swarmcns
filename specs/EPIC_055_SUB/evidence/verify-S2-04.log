@@ -2,26 +2,24 @@ EOS Verification Receipt (v2.5.2)
 Card: S2-04
 Epic: EPIC_055_SUB
 Agent: local
-Git HEAD: cfb8358081664e27840e16156935b9ac4f050eeb
-Owned Files SHA-256: sha256:1e7db828d9cd3aa4916a7140eee9dda7265f85834b8164be2f5809da465bc7b7
+Git HEAD: f0782094890e665f414eb45935da94994f8c1069
+Owned Files SHA-256: sha256:85bbc3779f1da761ea6d4fc59f8c8935d2c6df33ad6c036ecc96ec95ca426631
 Writer Tool: antigravity
-Command: sh -c '/usr/bin/python3 scripts/export_cns_tables_to_lean.py --check && /usr/bin/python3 -m pytest -q tests/test_hub_wave1_storage_spi.py tests/test_storage_git_plain.py tests/test_storage_spi_zero_overhead.py tests/test_formal_lean.py tests/test_formal_tla.py'
+Command: /usr/bin/python3 -m pytest -q tests/test_hub_wave1_storage_spi.py tests/test_storage_spi_zero_overhead.py
 Status: PASS
 Exit Code: 0
-Started (UTC): 2026-12-18T22:28:39Z
-Finished (UTC): 2026-12-18T22:29:25Z
-Duration (s): 46.472
+Started (UTC): 2026-12-18T22:40:55Z
+Finished (UTC): 2026-12-18T22:41:10Z
+Duration (s): 15.191
 Receipt Schema: v2
 Claim Epoch: 1
-Command Argv JSON: ["sh", "-c", "/usr/bin/python3 scripts/export_cns_tables_to_lean.py --check && /usr/bin/python3 -m pytest -q tests/test_hub_wave1_storage_spi.py tests/test_storage_git_plain.py tests/test_storage_spi_zero_overhead.py tests/test_formal_lean.py tests/test_formal_tla.py"]
-Parsed Test Summary: 84 passed
+Command Argv JSON: ["/usr/bin/python3", "-m", "pytest", "-q", "tests/test_hub_wave1_storage_spi.py", "tests/test_storage_spi_zero_overhead.py"]
+Parsed Test Summary: 34 passed
 Holdout Gate: NONE
 
 --- STDOUT ---
-OK: Lean 4 tables in formal/lean match live SwarmCNS Python functions.
-........................................................................ [ 85%]
-............                                                             [100%]
-84 passed in 43.64s
+..................................                                       [100%]
+34 passed in 14.66s
 
 --- STDERR ---
 

@@ -8585,16 +8585,22 @@ def claim_card(
                 logical_key=f"{target_epic.name}/{card_id}",
             )
             _pre_epoch_hint: int | None = None
+            _pre_expected_token: int | None = None
             if "pre_card" in locals() and pre_card is not None and not pre_card.error:
                 _cur_hint = card_claim_epoch(pre_card)
                 _pre_already_claimed = is_card_claimed(pre_card) and claimed_by(pre_card) == clean_agent
                 _pre_epoch_hint = _cur_hint if _pre_already_claimed else (_cur_hint + 1)
+                if _pre_already_claimed and (pre_card.opt("claim_intent_mount") or "").strip() == mount_id:
+                    _raw_tok = str(pre_card.opt("claim_intent_token") or "").strip()
+                    if _raw_tok.isdigit():
+                        _pre_expected_token = int(_raw_tok)
             # Phase 1 (Intent): acquire fenced TTL lease for the target next_epoch BEFORE mutating card.
             _acquired_lease = lease_provider.acquire(
                 _lease_resource,
                 holder=clean_agent,
                 ttl_s=int(claim_ttl_s),
                 expected_epoch=_pre_epoch_hint,
+                expected_token=_pre_expected_token,
             )
             _claim_intent_meta = {
                 "backend": _eff_lease_backend,
