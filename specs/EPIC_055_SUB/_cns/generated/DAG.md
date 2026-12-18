@@ -9,7 +9,6 @@
 #### Stream (no stream)
 
 - [S2-01](../work/S2-01.md) — LeaseProvider, SnapshotProvider, ChangeSetProvider, LockKind Dispatch, and refs/cns/* Alignment · gate G2-LEASES-ADAPTERS
-- [BUG-01](../work/BUG-01.md) — Fix Gemini Helium FinOps pricing (.50/.50 + gemini-helium alias) and Antigravity model-family detection
 
 ## In progress
 
@@ -72,9 +71,6 @@ graph TD
     S4_01["S4-01 · PrivacyGateProvider, ValidateProvider, Tri-State Exit Codes…"]:::todo
     S4_02["S4-02 · Scope-Isolated .cns-board/, Clearance-Matched @verifier, Me…"]:::todo
     S4_03["S4-03 · Assistant/14-Locale UI/Docs Sync, 50-Agent Multi-Backend Ch…"]:::todo
-  end
-  subgraph stage_BUG [BUG]
-    BUG_01["BUG-01 · Fix Gemini Helium FinOps pricing (.50/.50 + gemini-helium a…"]:::todo
   end
   S2_01 --> S2_02
   S2_02 --> S2_03

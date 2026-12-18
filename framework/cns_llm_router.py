@@ -507,7 +507,7 @@ def resolve_model_family(
     if not tokens:
         return "unknown"
 
-    if "antigravity" in tokens and any(t in ("neon", "hydrogen", "carbon") for t in tokens):
+    if "antigravity" in tokens and any(t in ("neon", "hydrogen", "carbon", "helium") for t in tokens):
         return "google_gemini"
 
     for tok in tokens:

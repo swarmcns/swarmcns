@@ -12,8 +12,8 @@
 | S2 | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 4 |
 | S3 | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 5 |
 | S4 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
-| BUG | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **13** | **0** | **0** | **4** | **0** | **0** | **0** | **17** |
+| BUG | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| **Total** | **12** | **0** | **0** | **5** | **0** | **0** | **0** | **17** |
 
 ## Spec coverage
 
@@ -63,4 +63,4 @@
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [BUG-01](../work/BUG-01.md) | Fix Gemini Helium FinOps pricing (.50/.50 + gemini-helium alias) and Antigravity model-family detection | todo | — | — | — | — | — |
+| [BUG-01](../work/BUG-01.md) | Fix Gemini Helium FinOps pricing (.50/.50 + gemini-helium alias) and Antigravity model-family detection | done | — | — | — | — | — |

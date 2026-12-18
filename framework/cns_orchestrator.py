@@ -468,7 +468,7 @@ def _tool_expected_model_family(raw_tool: Any) -> str | None:
     if not tokens:
         return None
     if "antigravity" in tokens:
-        if any(t in ("neon", "hydrogen", "carbon") for t in tokens):
+        if any(t in ("neon", "hydrogen", "carbon", "helium") for t in tokens):
             return "google_gemini"
         return None
     if tokens[0] in ("opencode", "cursor", "windsurf", "cline", "roo", "devin", "openhands", "amp", "goose"):

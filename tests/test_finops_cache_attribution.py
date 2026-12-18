@@ -22,6 +22,8 @@ import cns_config  # noqa: E402
 import cns_device  # noqa: E402
 import cns_finops  # noqa: E402
 import cns_finops_parsers  # noqa: E402
+import cns_llm_router  # noqa: E402
+import cns_orchestrator  # noqa: E402
 import epic as epic_mod  # noqa: E402
 import install as install_mod  # noqa: E402
 
@@ -551,11 +553,22 @@ def test_claim_window_fallback_and_overlap_safety(tmp_path: Path) -> None:
         ("gemini-4-carbon-tiered-medium", 1.25, 10.0, 0.125),
         ("gemini-4-carbon-tiered-high", 1.25, 10.0, 0.125),
         ("gemini-4-carbon-tiered-xhigh", 1.25, 10.0, 0.125),
-        ("gemini-4-helium-tiered", 0.25, 1.50, 0.025),
-        ("gemini-4-helium-tiered-low", 0.25, 1.50, 0.025),
-        ("gemini-4-helium-tiered-medium", 0.25, 1.50, 0.025),
-        ("gemini-4-helium-tiered-high", 0.25, 1.50, 0.025),
-        ("gemini-4-helium-tiered-xhigh", 0.25, 1.50, 0.025),
+        ("gemini-4-helium", 1.50, 7.50, 0.15),
+        ("gemini-4-helium-tiered", 1.50, 7.50, 0.15),
+        ("gemini-4-helium-tiered-low", 1.50, 7.50, 0.15),
+        ("gemini-4-helium-tiered-medium", 1.50, 7.50, 0.15),
+        ("gemini-4-helium-tiered-high", 1.50, 7.50, 0.15),
+        ("gemini-4-helium-tiered-xhigh", 1.50, 7.50, 0.15),
+        ("gemini-helium", 1.50, 7.50, 0.15),
+        ("gemini-helium-low", 1.50, 7.50, 0.15),
+        ("gemini-helium-medium", 1.50, 7.50, 0.15),
+        ("gemini-helium-high", 1.50, 7.50, 0.15),
+        ("gemini-helium-xhigh", 1.50, 7.50, 0.15),
+        ("gemini-helium-tiered", 1.50, 7.50, 0.15),
+        ("gemini-helium-tiered-low", 1.50, 7.50, 0.15),
+        ("gemini-helium-tiered-medium", 1.50, 7.50, 0.15),
+        ("gemini-helium-tiered-high", 1.50, 7.50, 0.15),
+        ("gemini-helium-tiered-xhigh", 1.50, 7.50, 0.15),
     ],
 )
 def test_tiered_gemini4_models_resolve_pricing_and_family(
@@ -586,6 +599,24 @@ def test_tiered_gemini4_models_resolve_pricing_and_family(
     assert est["unpriced"] is False
     assert est["cost_source"] == "estimated_fallback"
     assert est["cost_usd"] == pytest.approx(expected_in + expected_out + expected_cr)
+
+
+@pytest.mark.parametrize(
+    "raw_name",
+    [
+        "antigravity-helium",
+        "antigravity/helium",
+        "antigravity-helium-high",
+        "gemini-helium",
+        "gemini-helium-high",
+        "gemini-4-helium",
+    ],
+)
+def test_helium_model_family_detection(raw_name: str) -> None:
+    assert cns_llm_router.resolve_model_family(raw_name) == "google_gemini"
+    assert cns_finops._normalize_model_family(raw_name) == "google_gemini"
+    if "antigravity" in raw_name:
+        assert cns_orchestrator._tool_expected_model_family(raw_name) == "google_gemini"
 
 
 def test_cross_session_forced_release_preserves_claimer_session_id(
