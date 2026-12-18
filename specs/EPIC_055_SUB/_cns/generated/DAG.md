@@ -8,7 +8,7 @@
 
 #### Stream (no stream)
 
-- [S2-02](../work/S2-02.md) — companion_git Reference Adapter, Single-Mount Epics, and 2-Phase claim_intent · gate G2-LEASES-ADAPTERS
+- [S2-03](../work/S2-03.md) — sqlite_local Zero-Dependency Reference Adapter (3-DB WAL Split and Server-Clock TTL Leases) · gate G2-LEASES-ADAPTERS
 
 ## In progress
 
@@ -26,25 +26,25 @@ All 4 cards on this gate are done or dropped.
 
 ### G2-LEASES-ADAPTERS
 
-Open cards on this gate: 3 of 4; open cards upstream of them: 0.
+Open cards on this gate: 2 of 4; open cards upstream of them: 0.
 
-Longest open chain (3 cards): S2-02 (todo) → S2-03 (todo) → S2-04 (todo)
+Longest open chain (2 cards): S2-03 (todo) → S2-04 (todo)
 
 ### G3-RECALL-ISOLATION
 
-Open cards on this gate: 5 of 5; open cards upstream of them: 3.
+Open cards on this gate: 5 of 5; open cards upstream of them: 2.
 
-Longest open chain (6 cards): S2-02 (todo) → S2-03 (todo) → S2-04 (todo) → S3-01 (todo) → S3-02 (todo) → S3-03 (todo)
+Longest open chain (5 cards): S2-03 (todo) → S2-04 (todo) → S3-01 (todo) → S3-02 (todo) → S3-03 (todo)
 
 ### G4-GOV-E2E
 
-Open cards on this gate: 3 of 3; open cards upstream of them: 8.
+Open cards on this gate: 3 of 3; open cards upstream of them: 7.
 
-Longest open chain (9 cards): S2-02 (todo) → S2-03 (todo) → S2-04 (todo) → S3-01 (todo) → S3-02 (todo) → S3-05 (todo) → S4-01 (todo) → S4-02 (todo) → S4-03 (todo)
+Longest open chain (8 cards): S2-03 (todo) → S2-04 (todo) → S3-01 (todo) → S3-02 (todo) → S3-05 (todo) → S4-01 (todo) → S4-02 (todo) → S4-03 (todo)
 
 ### Longest open chain overall
 
-9 cards: S2-02 (todo) → S2-03 (todo) → S2-04 (todo) → S3-01 (todo) → S3-02 (todo) → S3-05 (todo) → S4-01 (todo) → S4-02 (todo) → S4-03 (todo)
+8 cards: S2-03 (todo) → S2-04 (todo) → S3-01 (todo) → S3-02 (todo) → S3-05 (todo) → S4-01 (todo) → S4-02 (todo) → S4-03 (todo)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -55,7 +55,6 @@ graph TD
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
   subgraph stage_S2 [S2]
-    S2_02["S2-02 · companion_git Reference Adapter, Single-Mount Epics, and 2-…"]:::todo
     S2_03["S2-03 · sqlite_local Zero-Dependency Reference Adapter (3-DB WAL Sp…"]:::todo
     S2_04["S2-04 · Core Hub Wave 1 Migration and Formal Multi-Mount Lease/Lock…"]:::todo
   end
@@ -71,8 +70,6 @@ graph TD
     S4_02["S4-02 · Scope-Isolated .cns-board/, Clearance-Matched @verifier, Me…"]:::todo
     S4_03["S4-03 · Assistant/14-Locale UI/Docs Sync, 50-Agent Multi-Backend Ch…"]:::todo
   end
-  S2_02 --> S2_03
-  S2_02 --> S2_04
   S2_03 --> S2_04
   S2_03 --> S3_01
   S2_04 --> S3_01

@@ -1314,19 +1314,29 @@ class StoreRegistry:
         )
 
         provider = default_provider
-        if provider is None and not has_non_default_storage and not has_storage_plugins:
-            factory = _DEFAULT_GIT_PLAIN_FACTORY
-            if factory is None:
-                try:
-                    if __package__:
-                        from . import cns_storage_git as _git_plain_mod
-                    else:
-                        import cns_storage_git as _git_plain_mod  # type: ignore[no-redef]
-                    factory = getattr(_git_plain_mod, "get_git_plain_store", None)
-                except ImportError:
-                    factory = None
-            if factory is not None:
-                provider = factory(root)
+        if provider is None and not has_storage_plugins:
+            default_backend_val = ""
+            if isinstance(storage_cfg, Mapping):
+                default_backend_val = str(
+                    storage_cfg.get("default_backend") or storage_cfg.get("backend") or ""
+                ).strip()
+            has_non_default_primary = bool(
+                (isinstance(storage_cfg, Mapping) and (storage_cfg.get("backends") or storage_cfg.get("plugins")))
+                or (default_backend_val and default_backend_val != DEFAULT_BACKEND)
+            )
+            if not has_non_default_primary:
+                factory = _DEFAULT_GIT_PLAIN_FACTORY
+                if factory is None:
+                    try:
+                        if __package__:
+                            from . import cns_storage_git as _git_plain_mod
+                        else:
+                            import cns_storage_git as _git_plain_mod  # type: ignore[no-redef]
+                        factory = getattr(_git_plain_mod, "get_git_plain_store", None)
+                    except ImportError:
+                        factory = None
+                if factory is not None:
+                    provider = factory(root)
         if provider is None:
             provider = _GitPlainPathOnlyMount(root)
 
@@ -1336,6 +1346,52 @@ class StoreRegistry:
             provider,
             root_path=root if caps.posix_path_backed else None,
         )
+
+        raw_mounts = storage_cfg.get("mounts") if isinstance(storage_cfg, Mapping) else None
+        if raw_mounts:
+            mount_entries: list[tuple[str, Mapping[str, Any]]] = []
+            if isinstance(raw_mounts, Mapping):
+                for mid, mspec in sorted(raw_mounts.items()):
+                    if isinstance(mspec, Mapping):
+                        mount_entries.append((str(mid), mspec))
+            elif isinstance(raw_mounts, Sequence) and not isinstance(raw_mounts, (str, bytes)):
+                for mspec in raw_mounts:
+                    if isinstance(mspec, Mapping):
+                        mid = str(mspec.get("mount_id") or mspec.get("id") or "").strip()
+                        if mid:
+                            mount_entries.append((mid, mspec))
+            companion_mod: Any = None
+            for mid, mspec in mount_entries:
+                validate_mount_id(mid)
+                if mid == DEFAULT_MOUNT:
+                    raise StorageError(f"storage.mounts cannot override reserved mount_id {DEFAULT_MOUNT!r}")
+                backend = str(mspec.get("backend") or "companion_git").strip()
+                if backend != "companion_git":
+                    continue
+                raw_path = mspec.get("path")
+                if not isinstance(raw_path, str) or not raw_path.strip():
+                    raise StorageError(f"companion_git mount {mid!r} requires a non-empty 'path'")
+                mount_path = Path(raw_path).expanduser()
+                if not mount_path.is_absolute():
+                    mount_path = root / mount_path
+                m_scope = validate_scope_id(mspec.get("default_scope") or SCOPE_REPO_PRIVATE)
+                if companion_mod is None:
+                    if __package__:
+                        from . import cns_storage_companion_git as companion_mod
+                    else:
+                        import cns_storage_companion_git as companion_mod  # type: ignore[no-redef]
+                store = companion_mod.CompanionGitStore(
+                    mount_path,
+                    mount_id=mid,
+                    primary_repo_root=root,
+                    default_scope=m_scope,
+                )
+                registry.register_mount(
+                    mid,
+                    store,
+                    root_path=store.mount_root,
+                    default_scope=m_scope,
+                )
         return registry
 
     @staticmethod
@@ -1400,6 +1456,68 @@ class StoreRegistry:
         return _check_confined_lexical_path(base_resolved, Path(eff_rel))
 
 
+def validate_single_authoritative_mount_per_epic(
+    epic_id: str,
+    artifacts: Iterable[ObjRef | str] | Mapping[str, ObjRef | str],
+    *,
+    expected_mount: str | None = None,
+    expected_backend: str | None = None,
+) -> tuple[str, str]:
+    """Assert all authoritative artifacts for an epic reside on ONE storage mount.
+
+    Enforces the Single-Authoritative-Mount-Per-Epic invariant: an epic's
+    authoritative cards, ``DECISIONS.md``, ``STATE.md``, ``claim_epoch``, and
+    snapshots MUST share a single ``(backend, mount_id)``. Cross-mount links
+    must use read-only ``ObjRef`` or ``depends_on_repo:`` references instead of
+    splitting epic authority across stores.
+
+    Raises :class:`ScopeViolationError` if authoritative artifacts span
+    multiple mounts or conflict with ``expected_mount`` / ``expected_backend``.
+    Returns the single authoritative ``(backend_id, mount_id)`` tuple.
+    """
+    clean_epic = str(epic_id or "").strip() or "<unknown>"
+    eff_expected_mount = validate_mount_id(expected_mount) if expected_mount is not None else None
+    eff_expected_backend = validate_backend_id(expected_backend) if expected_backend is not None else None
+
+    items: list[tuple[str, ObjRef]] = []
+    if isinstance(artifacts, Mapping):
+        for label, raw_ref in artifacts.items():
+            parsed = parse_obj_ref(
+                raw_ref,
+                default_backend=eff_expected_backend or DEFAULT_BACKEND,
+                default_mount=eff_expected_mount or DEFAULT_MOUNT,
+            )
+            items.append((str(label), parsed))
+    else:
+        for idx, raw_ref in enumerate(artifacts):
+            parsed = parse_obj_ref(
+                raw_ref,
+                default_backend=eff_expected_backend or DEFAULT_BACKEND,
+                default_mount=eff_expected_mount or DEFAULT_MOUNT,
+            )
+            items.append((f"artifact[{idx}]", parsed))
+
+    if not items:
+        return (eff_expected_backend or DEFAULT_BACKEND, eff_expected_mount or DEFAULT_MOUNT)
+
+    auth_backend = eff_expected_backend if eff_expected_backend is not None else items[0][1].backend
+    auth_mount = eff_expected_mount if eff_expected_mount is not None else items[0][1].mount
+
+    conflicts: list[str] = []
+    for label, ref in items:
+        if ref.mount != auth_mount or ref.backend != auth_backend:
+            conflicts.append(f"{label}={ref.uri}")
+
+    if conflicts:
+        raise ScopeViolationError(
+            f"Single-Authoritative-Mount-Per-Epic violation for epic {clean_epic!r}: "
+            f"expected ({auth_backend}, {auth_mount}), found conflicting artifact(s): "
+            f"{', '.join(conflicts[:5])}. Cross-mount links must use read-only ObjRef "
+            f"or depends_on_repo: references."
+        )
+    return (auth_backend, auth_mount)
+
+
 __all__ = [
     "AppendResult",
     "ArtifactEntry",
@@ -1459,4 +1577,5 @@ __all__ = [
     "validate_mount_id",
     "validate_purge_trashed_only",
     "validate_scope_id",
+    "validate_single_authoritative_mount_per_epic",
 ]

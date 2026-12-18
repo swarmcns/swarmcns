@@ -9,17 +9,17 @@
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | S1 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 4 |
-| S2 | 3 | 0 | 0 | 1 | 0 | 0 | 0 | 4 |
+| S2 | 2 | 0 | 0 | 2 | 0 | 0 | 0 | 4 |
 | S3 | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 5 |
 | S4 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
 | BUG | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
-| **Total** | **11** | **0** | **0** | **6** | **0** | **0** | **0** | **17** |
+| **Total** | **10** | **0** | **0** | **7** | **0** | **0** | **0** | **17** |
 
 ## Spec coverage
 
 | Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
 |---|---|---|---|---|
-| 055_000_SUB_MASTER_ORCHESTRATION | 055_000_SUB_MASTER_ORCHESTRATION: 5 of 16 done | 16 of 16 | — | S1-01, S1-02, S1-03, S1-04, S2-01, S2-02, S2-03, S2-04, S3-01, S3-02, S3-03, S3-04, S3-05, S4-01, S4-02, S4-03 |
+| 055_000_SUB_MASTER_ORCHESTRATION | 055_000_SUB_MASTER_ORCHESTRATION: 6 of 16 done | 16 of 16 | — | S1-01, S1-02, S1-03, S1-04, S2-01, S2-02, S2-03, S2-04, S3-01, S3-02, S3-03, S3-04, S3-05, S4-01, S4-02, S4-03 |
 
 ## Cards
 
@@ -37,7 +37,7 @@
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
 | [S2-01](../work/S2-01.md) | LeaseProvider, SnapshotProvider, ChangeSetProvider, LockKind Dispatch, and refs/cns/* Alignment | done | — | — | — | G2-LEASES-ADAPTERS | S1-01, S1-02 |
-| [S2-02](../work/S2-02.md) | companion_git Reference Adapter, Single-Mount Epics, and 2-Phase claim_intent | todo | — | — | — | G2-LEASES-ADAPTERS | S2-01 |
+| [S2-02](../work/S2-02.md) | companion_git Reference Adapter, Single-Mount Epics, and 2-Phase claim_intent | done | — | — | — | G2-LEASES-ADAPTERS | S2-01 |
 | [S2-03](../work/S2-03.md) | sqlite_local Zero-Dependency Reference Adapter (3-DB WAL Split and Server-Clock TTL Leases) | todo | — | — | — | G2-LEASES-ADAPTERS | S2-02 |
 | [S2-04](../work/S2-04.md) | Core Hub Wave 1 Migration and Formal Multi-Mount Lease/Lock Verification (TLA+ & Lean 4) | todo | — | — | — | G2-LEASES-ADAPTERS | S2-01, S2-02, S2-03, S1-04 |
 

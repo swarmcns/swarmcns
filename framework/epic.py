@@ -147,6 +147,7 @@ _BASE_OPTIONAL_KEYS = (
     "writer_model", "writer_model_family", "writer_tool", "auditor_model", "auditor_model_family", "auditor_tool", "cross_model_attestation",
     "worktree", "branch", "owns_paths", "started",
     "claimed_at", "claimed_session_id", "claim_epoch", "rewound_at_epoch", "reclaim_liveness", "owner_pid",
+    "authoritative_mount", "claim_intent_backend", "claim_intent_mount", "claim_intent_token",
     "session_tool", "session_id", "chat_title",
     "awaiting", "awaiting_kind", "question", "tags", "issue",
     "requires_capabilities", "human_wait_paused", "human_wait_started_at", "human_wait_resumed_at",
@@ -174,6 +175,7 @@ NULLABLE_STR_KEYS = (
     "writer_model", "writer_model_family", "writer_tool", "auditor_model", "auditor_model_family", "auditor_tool", "cross_model_attestation",
     "worktree", "branch",
     "claimed_at", "claimed_session_id", "session_tool", "session_id", "chat_title",
+    "authoritative_mount", "claim_intent_backend", "claim_intent_mount", "claim_intent_token",
     "awaiting", "awaiting_kind", "question", "hold_reason",
     "human_wait_started_at", "human_wait_resumed_at", "human_wait_reason",
     "archived_at", "archived_by", "archived_reason",
@@ -6054,7 +6056,8 @@ def _set_status_unlocked(epic: Epic, card_id: str, status: str, note: str, moved
                          skeptic_override_actor_kind: str | None = None,
                          skeptic_override_reason: str | None = None,
                          skeptic_override_at: str | None = None,
-                         reclaim_liveness: dict[str, Any] | None = None) -> Path:
+                         reclaim_liveness: dict[str, Any] | None = None,
+                         claim_intent_meta: Mapping[str, Any] | None = None) -> Path:
     """Internal implementation of ``set_status`` — caller MUST hold ``epic_lock(epic)``."""
     if status not in STATUSES:
         raise CnsError(f"status {status!r} not in {', '.join(STATUSES)}")
@@ -6177,6 +6180,13 @@ def _set_status_unlocked(epic: Epic, card_id: str, status: str, note: str, moved
         updates["claim_epoch"] = claim_epoch
     if claimed_at is not None:
         updates["claimed_at"] = claimed_at
+    if isinstance(claim_intent_meta, Mapping):
+        if claim_intent_meta.get("backend"):
+            updates["claim_intent_backend"] = str(claim_intent_meta["backend"]).strip()
+        if claim_intent_meta.get("mount"):
+            updates["claim_intent_mount"] = str(claim_intent_meta["mount"]).strip()
+        if claim_intent_meta.get("token") is not None:
+            updates["claim_intent_token"] = str(claim_intent_meta["token"]).strip()
     if owner_pid is not None:
         updates["owner_pid"] = owner_pid
     if priority is not None:
@@ -7942,6 +7952,9 @@ def claim_card(
     autonomous: bool = False,
     force: bool = False,
     warnings_out: list[str] | None = None,
+    lease_provider: Any = None,
+    mount_id: str = "default",
+    claim_ttl_s: int = 1800,
 ) -> Path:
     """Atomically claim a card across concurrent IDEs/agents (CAS under POSIX ``flock``).
 
@@ -7977,6 +7990,16 @@ def claim_card(
     bind_branch: str | None = (str(branch).strip() or None) if branch is not None else None
     wants_spawn = False
     if raw_wt_arg is not None and raw_wt_arg.lower() == "auto":
+        if lease_provider is not None:
+            _ws_caps_fn = getattr(lease_provider, "workspace_capabilities", None)
+            if callable(_ws_caps_fn):
+                _ws_caps = _ws_caps_fn()
+                if getattr(_ws_caps, "supports_worktrees", True) is False:
+                    import cns_storage as _cns_storage_wt  # noqa: PLC0415
+
+                    raise _cns_storage_wt.UnsupportedCapabilityError(
+                        f"--worktree auto is not supported on mount {mount_id!r}"
+                    )
         if not has_git_repo:
             raise CnsError("--worktree auto requires a git repository")
         linked = cns_worktree.detect_current_linked_worktree(Path.cwd(), primary_root=board_root)
@@ -8126,7 +8149,65 @@ def claim_card(
     stale_epoch_err: StaleClaimEpochError | None = None
     updated_path: Path | None = None
     presence_override_ack = False
-    with _repo_claim_lock(board_root):
+    _storage_mounts_cfg = (
+        repo_cfg.get("storage", {}).get("mounts")
+        if isinstance(repo_cfg.get("storage"), Mapping)
+        else None
+    )
+    _check_single_mount = bool(mount_id != "default" or _storage_mounts_cfg)
+    _acquired_lease: Any = None
+    _lease_resource: Any = None
+    _claim_intent_meta: dict[str, Any] | None = None
+    _claim_intent_committed = False
+
+    def _release_acquired_lease_best_effort() -> None:
+        nonlocal _acquired_lease
+        if _acquired_lease is None or lease_provider is None or _lease_resource is None:
+            return
+        _tok = _acquired_lease.fencing_token
+        _acquired_lease = None
+        try:
+            lease_provider.release(_lease_resource, holder=clean_agent, fencing_token=_tok)
+        except Exception:  # noqa: BLE001 — compensating rollback must never mask primary error
+            pass
+
+    if lease_provider is not None:
+        _lease_caps = lease_provider.capabilities()
+        _use_fenced_lease = bool(
+            getattr(_lease_caps, "supports_ttl", False)
+            or getattr(_lease_caps, "supports_remote_cas", False)
+        )
+        if _use_fenced_lease:
+            import cns_storage as _cns_storage_lease  # noqa: PLC0415
+
+            _cns_storage_lease.validate_mount_id(mount_id)
+            _eff_lease_backend = str(
+                getattr(lease_provider, "backend_id", None)
+                or ("companion_git" if mount_id != "default" else _cns_storage_lease.DEFAULT_BACKEND)
+            ).strip()
+            _lease_resource = _cns_storage_lease.ObjRef(
+                backend=_eff_lease_backend,
+                mount=mount_id,
+                logical_key=f"{target_epic.name}/{card_id}",
+            )
+            _pre_epoch_hint: int | None = None
+            if "pre_card" in locals() and pre_card is not None and not pre_card.error:
+                _pre_epoch_hint = card_claim_epoch(pre_card)
+            # Phase 1 (Intent): acquire fenced TTL lease BEFORE locking/mutating claim_epoch.
+            _acquired_lease = lease_provider.acquire(
+                _lease_resource,
+                holder=clean_agent,
+                ttl_s=int(claim_ttl_s),
+                expected_epoch=_pre_epoch_hint,
+            )
+            _claim_intent_meta = {
+                "backend": _eff_lease_backend,
+                "mount": mount_id,
+                "token": str(_acquired_lease.fencing_token),
+            }
+
+    try:
+      with _repo_claim_lock(board_root):
         for _attempt in range(5):
             need_profile_reload = False
             need_git_authors: list[tuple[str, Path]] = []
@@ -8136,6 +8217,45 @@ def claim_card(
                 card = parse_card(path)
                 if card.error:
                     raise CnsError(f"{path.name}: {card.error}")
+                if _check_single_mount or card.opt("authoritative_mount") or card.opt("claim_intent_mount"):
+                    import cns_storage as _cns_storage_mount  # noqa: PLC0415
+
+                    _eff_expected_mount = (
+                        mount_id
+                        if mount_id != "default"
+                        else (card.opt("authoritative_mount") or card.opt("claim_intent_mount") or None)
+                    )
+                    _auth_refs: dict[str, Any] = {}
+                    _own_m = (card.opt("authoritative_mount") or card.opt("claim_intent_mount") or "").strip()
+                    if _own_m:
+                        _own_b = (card.opt("claim_intent_backend") or "").strip() or (
+                            "companion_git" if _own_m != "default" else _cns_storage_mount.DEFAULT_BACKEND
+                        )
+                        _auth_refs[f"card:{card_id}"] = _cns_storage_mount.ObjRef(
+                            backend=_own_b,
+                            mount=_own_m,
+                            logical_key=f"cards/{card_id}",
+                        )
+                    _sib_cards, _ = load_cards(target_epic)
+                    for _sib_id, _sib in _sib_cards.items():
+                        if _sib.error:
+                            continue
+                        _sm = (_sib.opt("authoritative_mount") or _sib.opt("claim_intent_mount") or "").strip()
+                        if _sm:
+                            _sb = (_sib.opt("claim_intent_backend") or "").strip() or (
+                                "companion_git" if _sm != "default" else _cns_storage_mount.DEFAULT_BACKEND
+                            )
+                            _auth_refs[f"card:{_sib_id}"] = _cns_storage_mount.ObjRef(
+                                backend=_sb,
+                                mount=_sm,
+                                logical_key=f"cards/{_sib_id}",
+                            )
+                    if _auth_refs:
+                        _cns_storage_mount.validate_single_authoritative_mount_per_epic(
+                            target_epic.name,
+                            _auth_refs,
+                            expected_mount=_eff_expected_mount,
+                        )
                 cur_epoch = card_claim_epoch(card)
                 if expected_claim_epoch is not None and cur_epoch != expected_claim_epoch:
                     stale_epoch_err = StaleClaimEpochError(
@@ -8896,6 +9016,7 @@ def claim_card(
                         writer_tool=eff_w_tool,
                         cross_model_attestation=eff_att,
                         clear_claimed_session=(not was_already_claimed and not caller_sid),
+                        claim_intent_meta=_claim_intent_meta,
                     )
                     break
             if need_git_authors:
@@ -8927,8 +9048,11 @@ def claim_card(
                         seed_from=list(wt_cfg.get("seed_from") or []),
                         allow_cow_fallback=bool(wt_cfg.get("allow_cow_fallback", True)),
                     )
-                except cns_worktree.WorktreeError as exc:
+                except (cns_worktree.WorktreeError, NotImplementedError) as exc:
                     _rollback_claimed_card(target_epic, card_id, clean_agent, pre_claim_text)
+                    _release_acquired_lease_best_effort()
+                    if isinstance(exc, NotImplementedError):
+                        raise
                     raise CnsError(str(exc)) from exc
                 effective_wt = str(spawned["worktree"])
                 bind_branch = str(spawned["branch"])
@@ -9059,9 +9183,11 @@ def claim_card(
                         )
             except _eos_board.BoardPausedError as exc:
                 _rollback_claimed_card(target_epic, card_id, clean_agent, pre_claim_text)
+                _release_acquired_lease_best_effort()
                 raise CnsError(str(exc)) from exc
             except _eos_board.ReservationConflictError as exc:
                 _rollback_claimed_card(target_epic, card_id, clean_agent, pre_claim_text)
+                _release_acquired_lease_best_effort()
                 raise CardClaimedError(card_id, "another agent", str(exc)) from exc
             except PermissionError as exc:
                 bdir_ro = _eos_board.board_dir(board_root)
@@ -9072,13 +9198,20 @@ def claim_card(
                     )
                 else:
                     _rollback_claimed_card(target_epic, card_id, clean_agent, pre_claim_text)
+                    _release_acquired_lease_best_effort()
                     raise CnsError(f"Failed to register claim presence for {card_id}: {exc}") from exc
             except CnsError:
                 _rollback_claimed_card(target_epic, card_id, clean_agent, pre_claim_text)
+                _release_acquired_lease_best_effort()
                 raise
             except Exception as exc:  # noqa: BLE001
                 _rollback_claimed_card(target_epic, card_id, clean_agent, pre_claim_text)
+                _release_acquired_lease_best_effort()
                 raise CnsError(f"Failed to register claim presence for {card_id}: {exc}") from exc
+            _claim_intent_committed = True
+    finally:
+        if not _claim_intent_committed:
+            _release_acquired_lease_best_effort()
 
     if stale_epoch_err is not None:
         _notify_stale_claim_epoch_best_effort(

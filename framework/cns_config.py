@@ -7549,3 +7549,98 @@ VALID_MCP_PROFILES: tuple[str, ...] = (
     "full",
 )
 DEFAULT_MCP_PROFILE: str = "core"
+
+
+_STORAGE_MOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_STORAGE_SCOPE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,63}$")
+_STORAGE_DEFAULT_SCOPE = "repo_private"
+
+
+def _normalize_single_storage_mount(
+    mount_id: str,
+    raw_spec: Mapping[str, Any],
+    *,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    clean_id = str(mount_id or "").strip()
+    if not clean_id or ".." in clean_id or not _STORAGE_MOUNT_ID_RE.fullmatch(clean_id):
+        raise SwarmCNSConfigError(f"Invalid storage mount_id: {mount_id!r}")
+    if clean_id == "default":
+        raise SwarmCNSConfigError("storage.mounts cannot override reserved mount_id 'default'")
+    raw_backend = str(raw_spec.get("backend") or "companion_git").strip()
+    if not raw_backend or ".." in raw_backend or not _STORAGE_MOUNT_ID_RE.fullmatch(raw_backend):
+        raise SwarmCNSConfigError(f"Invalid backend for storage mount {clean_id!r}: {raw_backend!r}")
+    raw_path = raw_spec.get("path")
+    resolved_path: str | None = None
+    if raw_path is not None:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise SwarmCNSConfigError(f"storage.mounts.{clean_id}.path must be a non-empty string")
+        p = Path(raw_path.strip()).expanduser()
+        if not p.is_absolute() and repo_root is not None:
+            p = repo_root.expanduser().resolve() / p
+        resolved_path = str(p)
+    elif raw_backend == "companion_git":
+        raise SwarmCNSConfigError(f"storage.mounts.{clean_id}.path is required for companion_git mounts")
+
+    raw_scope = str(raw_spec.get("default_scope") or _STORAGE_DEFAULT_SCOPE).strip()
+    if not raw_scope or ".." in raw_scope or not _STORAGE_SCOPE_ID_RE.fullmatch(raw_scope):
+        raise SwarmCNSConfigError(f"Invalid default_scope for storage mount {clean_id!r}: {raw_scope!r}")
+
+    read_only = bool(raw_spec.get("read_only", False))
+    return {
+        "mount_id": clean_id,
+        "backend": raw_backend,
+        "path": resolved_path,
+        "default_scope": raw_scope,
+        "read_only": read_only,
+    }
+
+
+def load_storage_mounts_config(
+    cfg: Mapping[str, Any] | None = None,
+    *,
+    repo_root: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Parse optional ``storage.mounts`` configuration cleanly with zero startup overhead.
+
+    Returns a dictionary keyed by validated ``mount_id`` in canonical
+    lexicographic order. Returns ``{}`` immediately when ``storage.mounts`` is
+    absent or empty.
+    """
+    if cfg is None:
+        try:
+            cfg = load_config()
+        except SwarmCNSConfigError:
+            return {}
+    if not isinstance(cfg, Mapping):
+        return {}
+    storage_cfg = cfg.get("storage")
+    if not isinstance(storage_cfg, Mapping):
+        return {}
+    raw_mounts = storage_cfg.get("mounts")
+    if not raw_mounts:
+        return {}
+
+    parsed: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_mounts, Mapping):
+        for mid in sorted(raw_mounts.keys()):
+            spec = raw_mounts[mid]
+            if not isinstance(spec, Mapping):
+                raise SwarmCNSConfigError(f"storage.mounts.{mid} must be a mapping")
+            norm = _normalize_single_storage_mount(str(mid), spec, repo_root=repo_root)
+            parsed[norm["mount_id"]] = norm
+    elif isinstance(raw_mounts, list):
+        for idx, spec in enumerate(raw_mounts):
+            if not isinstance(spec, Mapping):
+                raise SwarmCNSConfigError(f"storage.mounts[{idx}] must be a mapping")
+            mid = str(spec.get("mount_id") or spec.get("id") or "").strip()
+            if not mid:
+                raise SwarmCNSConfigError(f"storage.mounts[{idx}] requires 'mount_id' or 'id'")
+            if mid in parsed:
+                raise SwarmCNSConfigError(f"Duplicate storage mount_id {mid!r} in storage.mounts")
+            norm = _normalize_single_storage_mount(mid, spec, repo_root=repo_root)
+            parsed[norm["mount_id"]] = norm
+    else:
+        raise SwarmCNSConfigError("storage.mounts must be a mapping or list of mappings")
+
+    return dict(sorted(parsed.items()))
