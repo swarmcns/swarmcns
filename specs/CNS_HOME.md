@@ -5,7 +5,7 @@ Short project handoff for humans and AI agents working on the `swarmcns/swarmcns
 ## Active Roadmap
 
 **Planned Next Epics:**
-- _(None currently active.)_
+- **`specs/EPIC_055_SUB`** ([EPIC.md](EPIC_055_SUB/_cns/EPIC.md), [055_000_SUB_MASTER_ORCHESTRATION.md](EPIC_055_SUB/055_000_SUB_MASTER_ORCHESTRATION.md), `0/16` done, `status: active` — Crucible architecture spec locked, ready for Stage 1 execution) — **Storage-Agnostic Multi-Backend CNS Substrate SPI**: unifies heterogeneous storage silos (default zero-overhead `git_plain`, mounted `companion_git`, zero-dep 3-DB WAL `sqlite_local`, relational/cloud DBs, and trusted `"swarmcns.plugins"` entry-point plugins) behind one coherent `ArtifactStoreProvider`, `LeaseProvider`/`SnapshotProvider`/`ChangeSetProvider`, per-scope FTS5/Hebbian `RecallShardProvider`, backend-agnostic `cns resolve <source_id>` freshness resolution (`S3-05`, promoted from `INB-20261218-001`), monotonic `PrivacyGateProvider`/`ValidateProvider` (tri-state `0|1|2|3` + touched-scope Boundary Closure), viewer-keyed caches/MCP HTTP scopes, scope-isolated `.cns-board/`/MetaSwarm routing, `5` new Lean 4 `decide` matrices (`78 -> 83`), and `1` new TLA+ model (`CnsMultiMountLeaseFencing.tla`, `13 -> 14`).
 
 **Current Published Release (`SwarmCNS™ v2.5.2` — `github.com/swarmcns/swarmcns`, Fair Source `FSL-1.1-Apache-2.0` Core + `Apache-2.0` Edge; historical `<= v1.10.x` releases remain `AGPL-3.0-only`):**
 
