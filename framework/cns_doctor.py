@@ -902,6 +902,102 @@ def _scan_forgotten_open_cards(root: Path, *, stale_days: int = 7) -> list[dict[
     return hits
 
 
+def _is_unexpanded_tilde_path(val: Any) -> bool:
+    return isinstance(val, str) and (val.startswith("~/") or val.startswith("~\\"))
+
+
+def _extract_unexpanded_tilde_commands_from_json(obj: Any) -> list[str]:
+    """Recursively find MCP server command/cmd/path values starting with ``~/``."""
+    found: list[str] = []
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            cmd = node.get("command")
+            if _is_unexpanded_tilde_path(cmd):
+                found.append(str(cmd))
+            elif isinstance(cmd, list) and cmd and _is_unexpanded_tilde_path(cmd[0]):
+                found.append(str(cmd[0]))
+            elif isinstance(cmd, dict) and _is_unexpanded_tilde_path(cmd.get("path")):
+                found.append(str(cmd["path"]))
+            alt_cmd = node.get("cmd")
+            if _is_unexpanded_tilde_path(alt_cmd):
+                found.append(str(alt_cmd))
+            for v in node.values():
+                if isinstance(v, (dict, list)):
+                    _walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, (dict, list)):
+                    _walk(item)
+
+    _walk(obj)
+    # Deduplicate preserving order
+    seen: set[str] = set()
+    deduped: list[str] = []
+    for item in found:
+        if item not in seen:
+            seen.add(item)
+            deduped.append(item)
+    return deduped
+
+
+_TEXT_MCP_TILDE_RE = re.compile(
+    r"^\s*(?:command|cmd|path)\s*(?:=|:)\s*['\"]?(~[/\\][^\s'\",\]\}#]+)['\"]?"
+)
+
+
+def _find_unexpanded_tilde_mcp_commands(
+    install_dir: Path,
+    target: str,
+    *,
+    skipped: list[str] | None = None,
+) -> list[dict[str, str]]:
+    """Inspect installed IDE MCP config/snippet files for unexpanded ``~/`` executable paths."""
+    if target == "antigravity":
+        candidates = (install_dir / "mcp_config.json",)
+    else:
+        candidates = (
+            install_dir / "cns-mcp.snippet.json",
+            install_dir / "eos-mcp.snippet.json",
+            install_dir / "cns-mcp.snippet.toml",
+            install_dir / "eos-mcp.snippet.toml",
+            install_dir / "cns-mcp.snippet.yaml",
+            install_dir / "eos-mcp.snippet.yaml",
+        )
+
+    hits: list[dict[str, str]] = []
+    for cfg_path in candidates:
+        try:
+            if not cfg_path.is_file() or cfg_path.is_symlink():
+                continue
+            raw = _store_read_text(cfg_path, errors="replace", max_bytes=131_072)
+        except Exception as exc:  # noqa: BLE001
+            if skipped is not None:
+                skipped.append(f"{cfg_path} ({type(exc).__name__})")
+            continue
+
+        if cfg_path.suffix == ".json":
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                continue
+            for bad_cmd in _extract_unexpanded_tilde_commands_from_json(parsed):
+                hits.append({"file": str(cfg_path), "command": bad_cmd})
+        else:
+            seen_cmds: set[str] = set()
+            for line in raw.splitlines():
+                stripped = line.lstrip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                m = _TEXT_MCP_TILDE_RE.match(line)
+                if m:
+                    bad_cmd = m.group(1)
+                    if bad_cmd not in seen_cmds:
+                        seen_cmds.add(bad_cmd)
+                        hits.append({"file": str(cfg_path), "command": bad_cmd})
+    return hits
+
+
 def _scan_installed_ide_plugins(
     home_dir: Path | None = None,
     *,
@@ -1052,6 +1148,12 @@ def _scan_installed_ide_plugins(
                     "legacy_unstamped": True,
                 }
             )
+
+    for entry in installed:
+        idir = Path(str(entry["install_dir"]))
+        tilde_hits = _find_unexpanded_tilde_mcp_commands(idir, str(entry["target"]), skipped=skipped)
+        if tilde_hits:
+            entry["unexpanded_tilde_mcp"] = tilde_hits
 
     return installed
 
@@ -5344,6 +5446,7 @@ def run_doctor(
                 p_sv is None
                 or (cur_sv is not None and p_sv < cur_sv)
                 or bool(p.get("missing_hook"))
+                or bool(p.get("unexpanded_tilde_mcp"))
                 or (hook_ver is not None and (hook_sv is None or (cur_sv is not None and hook_sv < cur_sv)))
             ):
                 stale_plugins.append(p)
@@ -5376,29 +5479,47 @@ def run_doctor(
         pass
     if stale_plugins:
         desc_parts: list[str] = []
+        tilde_findings: list[dict[str, str]] = []
         for p in stale_plugins:
             pver = p.get("version")
-            if p.get("missing_hook"):
+            tilde_hits = p.get("unexpanded_tilde_mcp") or []
+            if tilde_hits:
+                tilde_findings.extend(tilde_hits)
+                bad_cmds = ", ".join(sorted({str(h["command"]) for h in tilde_hits}))
+                desc_parts.append(
+                    f"{p['target']} (unexpanded '~/' in MCP command {bad_cmds}; execve/spawn fails without a shell — run --upgrade)"
+                )
+            elif p.get("missing_hook"):
                 desc_parts.append(f"{p['target']} (missing native plugins/cns.ts hook, run --upgrade)")
             elif pver:
                 desc_parts.append(f"{p['target']} (installed v{pver}, expected >= v{CNS_VERSION})")
             else:
                 desc_parts.append(f"{p['target']} (un-stamped legacy, expected v{CNS_VERSION})")
+        summary_msg = (
+            f"{len(stale_plugins)} installed SwarmCNS IDE plugin(s) have unexpanded '~/' MCP commands, "
+            f"lag SwarmCNS v{CNS_VERSION}, or lack a version stamp: {', '.join(desc_parts)}."
+            if tilde_findings
+            else (
+                f"{len(stale_plugins)} installed SwarmCNS IDE plugin(s) lag SwarmCNS v{CNS_VERSION} "
+                f"or lack a version stamp: {', '.join(desc_parts)}."
+            )
+        )
         _add(
             code="DOC-10",
             category="stale_ide_plugin",
             severity="warning",
             path=", ".join(p["path"] for p in stale_plugins),
-            summary=(
-                f"{len(stale_plugins)} installed SwarmCNS IDE plugin(s) lag SwarmCNS v{CNS_VERSION} "
-                f"or lack a version stamp: {', '.join(desc_parts)}."
-            ),
+            summary=summary_msg,
             recommendation=(
                 "Run `python3 /path/to/swarmcns/scripts/install_plugin.py --target all --upgrade` "
                 "(or `python3 /path/to/swarmcns/scripts/install_global.py --upgrade --upgrade-plugins`) "
                 "to refresh all installed IDE plugins."
             ),
-            details={"expected_version": CNS_VERSION, "stale_plugins": stale_plugins},
+            details={
+                "expected_version": CNS_VERSION,
+                "stale_plugins": stale_plugins,
+                **({"unexpanded_tilde_mcp": tilde_findings} if tilde_findings else {}),
+            },
         )
 
     # 10. Local-only private stream & card leak-prevention check (DOC-11)

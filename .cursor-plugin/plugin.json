@@ -17,7 +17,7 @@
   ],
   "mcpServers": {
     "cns": {
-      "command": "~/.cns/bin/cns",
+      "command": "${userHome}/.cns/bin/cns",
       "args": [
         "mcp",
         "serve",

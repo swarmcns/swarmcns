@@ -10,7 +10,7 @@ entrypoint: __init__.py
 mcp_servers:
   cns:
     transport: stdio
-    command: ~/.cns/bin/cns
+    command: cns
     args:
       - mcp
       - serve

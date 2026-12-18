@@ -24,8 +24,9 @@
   ],
   "mcpServers": {
     "cns": {
-      "command": "~/.cns/bin/cns",
+      "command": "python3",
       "args": [
+        "${CLAUDE_PLUGIN_ROOT}/plugins/antigravity-swarmcns/hooks/cns_mcp_launch.py",
         "mcp",
         "serve",
         "--profile",

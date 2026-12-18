@@ -671,3 +671,85 @@ def test_doctor_doc10_multi_ide_plugin_staleness_and_install_global_upgrade_plug
     audit_newer = install_global_mod._audit_global_rules_and_plugins(CNS_VERSION, home_dir=fake_home)
     assert audit_newer["stale_plugins"] == []
     assert audit_newer["plugin_upgrade_hint"] is None
+
+
+def test_doctor_doc10_detects_unexpanded_tilde_mcp_commands_and_upgrade_clears(tmp_path: Path) -> None:
+    """DOC-10 flags unexpanded ~/ MCP commands across JSON/TOML/YAML configs, ignores comments, and clears on upgrade."""
+    import install_plugin as install_plugin_mod  # noqa: PLC0415
+
+    repo = _init_repo(tmp_path)
+
+    fake_home = tmp_path / "tilde_home"
+    cns_prefix = fake_home / ".cns"
+    (cns_prefix / "bin").mkdir(parents=True)
+    cns_bin = cns_prefix / "bin" / "cns"
+    cns_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    cns_bin.chmod(0o755)
+
+    # 1. Positive: Antigravity at current CNS_VERSION but with unexpanded ~/.cns/bin/cns in mcp_config.json
+    ag_dir = fake_home / ".gemini" / "config" / "plugins" / "cns"
+    ag_dir.mkdir(parents=True)
+    (ag_dir / "plugin.json").write_text(
+        json.dumps({"name": "cns", "version": CNS_VERSION}) + "\n", encoding="utf-8"
+    )
+    (ag_dir / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"cns": {"command": "~/.cns/bin/cns", "args": ["mcp", "serve", "--profile", "cos"]}}}) + "\n",
+        encoding="utf-8",
+    )
+
+    # Positive: Codex TOML + Goose YAML + Zed JSON with unexpanded ~/
+    codex_dir = fake_home / ".codex"
+    codex_dir.mkdir(parents=True)
+    (codex_dir / ".cns-plugin.json").write_text(
+        json.dumps({"name": "cns", "target": "codex", "version": CNS_VERSION}) + "\n", encoding="utf-8"
+    )
+    (codex_dir / "cns-mcp.snippet.toml").write_text(
+        '# Add to ~/.codex/config.toml\n[mcp_servers.cns]\ncommand = "~/.cns/bin/cns"\nargs = ["mcp", "serve"]\n',
+        encoding="utf-8",
+    )
+
+    goose_dir = fake_home / ".config" / "goose"
+    goose_dir.mkdir(parents=True)
+    (goose_dir / ".cns-plugin.json").write_text(
+        json.dumps({"name": "cns", "target": "goose", "version": CNS_VERSION}) + "\n", encoding="utf-8"
+    )
+    (goose_dir / "cns-mcp.snippet.yaml").write_text(
+        '# Merge into ~/.config/goose/config.yaml\nextensions:\n  cns:\n    cmd: "~/.cns/bin/cns"\n',
+        encoding="utf-8",
+    )
+
+    zed_dir = fake_home / ".config" / "zed"
+    zed_dir.mkdir(parents=True)
+    (zed_dir / ".cns-plugin.json").write_text(
+        json.dumps({"name": "cns", "target": "zed", "version": CNS_VERSION}) + "\n", encoding="utf-8"
+    )
+    (zed_dir / "cns-mcp.snippet.json").write_text(
+        json.dumps({"context_servers": {"cns": {"command": {"path": "~/.cns/bin/cns", "args": ["mcp", "serve"]}}}}) + "\n",
+        encoding="utf-8",
+    )
+
+    rep_bad = cns_doctor.run_doctor(repo, include_global=True, check_epics=False, home_dir=fake_home)
+    doc10_bad = [f for f in rep_bad["findings"] if f["code"] == "DOC-10"]
+    assert len(doc10_bad) == 1
+    assert "unexpanded '~/'" in doc10_bad[0]["summary"]
+    flagged_targets = {p["target"] for p in doc10_bad[0]["details"]["stale_plugins"]}
+    assert flagged_targets == {"antigravity", "codex", "goose", "zed"}
+    assert len(doc10_bad[0]["details"]["unexpanded_tilde_mcp"]) == 4
+
+    # 2. Valid-pass: upgrade all installed plugins via install_plugin -> absolute paths written -> zero DOC-10 findings
+    #    (even though TOML/YAML comments still mention ~/.codex/config.toml and ~/.config/goose/config.yaml!)
+    up_res = install_plugin_mod.upgrade_installed_plugins(home_dir=fake_home, cns_home=cns_prefix)
+    assert up_res["ok"] is True
+    assert set(up_res["targets"]) == {"antigravity", "codex", "goose", "zed"}
+
+    rep_clean = cns_doctor.run_doctor(repo, include_global=True, check_epics=False, home_dir=fake_home)
+    assert not any(f["code"] == "DOC-10" for f in rep_clean["findings"])
+
+    # 3. Negative/valid-pass: portable launcher (`python3 ./hooks/cns_mcp_launch.py`) also passes DOC-10 cleanly
+    (ag_dir / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"cns": {"command": "python3", "args": ["./hooks/cns_mcp_launch.py", "mcp", "serve", "--profile", "cos"]}}}) + "\n",
+        encoding="utf-8",
+    )
+    rep_portable = cns_doctor.run_doctor(repo, include_global=True, check_epics=False, home_dir=fake_home)
+    assert not any(f["code"] == "DOC-10" for f in rep_portable["findings"])
+

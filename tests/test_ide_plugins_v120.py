@@ -595,7 +595,8 @@ def test_marketplace_manifests_across_ecosystems():
     assert hermes_yaml["author"] == "Nova Spivack"
     assert hermes_yaml["license"] == "Apache-2.0"
     assert hermes_yaml["entrypoint"] == "__init__.py"
-    assert hermes_yaml["mcp_servers"]["cns"]["command"] == "~/.cns/bin/cns"
+    assert hermes_yaml["mcp_servers"]["cns"]["command"] == "cns"
+    assert not str(hermes_yaml["mcp_servers"]["cns"]["command"]).startswith("~/")
     assert hermes_yaml["mcp_servers"]["cns"]["args"] == ["mcp", "serve", "--profile", "cos"]
     assert (hermes_dir / "README.md").is_file()
 
@@ -605,13 +606,12 @@ def test_marketplace_manifests_across_ecosystems():
     assert h_spec and h_spec.loader
     h_mod = importlib.util.module_from_spec(h_spec)
     h_spec.loader.exec_module(h_mod)
-    assert h_mod.get_mcp_server_config("cos") == {
-        "name": "cns",
-        "transport": "stdio",
-        "command": "~/.cns/bin/cns",
-        "args": ["mcp", "serve", "--profile", "cos"],
-        "profile": "cos",
-    }
+    hermes_cfg = h_mod.get_mcp_server_config("cos")
+    assert hermes_cfg["name"] == "cns"
+    assert hermes_cfg["transport"] == "stdio"
+    assert not str(hermes_cfg["command"]).startswith("~/")
+    assert hermes_cfg["args"] == ["mcp", "serve", "--profile", "cos"]
+    assert hermes_cfg["profile"] == "cos"
     assert h_mod.get_mcp_server_config("readonly", repo=".")["args"] == [
         "mcp",
         "serve",
@@ -654,9 +654,16 @@ def test_marketplace_manifests_across_ecosystems():
     assert cl_plugin["author"] == {"name": "Nova Spivack", "url": "https://github.com/novaspivack"}
     assert cl_plugin["license"] == "Apache-2.0"
     assert cl_plugin["skills"] == ["./.agents/skills/cns-workflow", "./.agents/skills/cns-govern"]
+    assert not cl_plugin["mcpServers"]["cns"]["command"].startswith("~/")
     assert cl_plugin["mcpServers"]["cns"] == {
-        "command": "~/.cns/bin/cns",
-        "args": ["mcp", "serve", "--profile", "cos"],
+        "command": "python3",
+        "args": [
+            "${CLAUDE_PLUGIN_ROOT}/plugins/antigravity-swarmcns/hooks/cns_mcp_launch.py",
+            "mcp",
+            "serve",
+            "--profile",
+            "cos",
+        ],
     }
 
     # 4. Cursor / Grok Build Marketplace (.cursor-plugin/plugin.json)
@@ -668,8 +675,9 @@ def test_marketplace_manifests_across_ecosystems():
     assert cur_plugin["license"] == "Apache-2.0"
     assert (ROOT / cur_plugin["logo"]).is_file()
     assert cur_plugin["skills"] == ["./.agents/skills/cns-workflow", "./.agents/skills/cns-govern"]
+    assert not cur_plugin["mcpServers"]["cns"]["command"].startswith("~/")
     assert cur_plugin["mcpServers"]["cns"] == {
-        "command": "~/.cns/bin/cns",
+        "command": "${userHome}/.cns/bin/cns",
         "args": ["mcp", "serve", "--profile", "cos"],
     }
 

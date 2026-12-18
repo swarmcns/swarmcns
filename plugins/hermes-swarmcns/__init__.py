@@ -7,12 +7,39 @@ and zero network imports.
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+import shutil
 from typing import Any
 
 PLUGIN_NAME = "cns"
 PLUGIN_VERSION = "2.5.2"
-DEFAULT_COMMAND = "~/.cns/bin/cns"
+DEFAULT_COMMAND = "cns"
 VALID_PROFILES: tuple[str, ...] = ("core", "readonly", "owner_readonly", "inbox_only", "cos", "full")
+
+
+def resolve_mcp_command() -> str:
+    """Resolve an executable SwarmCNS CLI path without returning an unexpanded ``~/`` prefix."""
+    homes: list[Path] = []
+    for env_key in ("CNS_GLOBAL_HOME", "EOS_GLOBAL_HOME"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            homes.append(Path(raw).expanduser())
+    home = Path.home()
+    homes.extend([home / ".cns", home / ".eos"])
+    for base in homes:
+        for bin_name in ("cns", "eos"):
+            cand = base / "bin" / bin_name
+            try:
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    return str(cand.resolve())
+            except OSError:
+                continue
+    for exe_name in ("cns", "eos"):
+        found = shutil.which(exe_name)
+        if found:
+            return found
+    return DEFAULT_COMMAND
 
 
 def get_mcp_server_config(profile: str = "cos", repo: str | None = None) -> dict[str, Any]:
@@ -28,7 +55,7 @@ def get_mcp_server_config(profile: str = "cos", repo: str | None = None) -> dict
     return {
         "name": PLUGIN_NAME,
         "transport": "stdio",
-        "command": DEFAULT_COMMAND,
+        "command": resolve_mcp_command(),
         "args": args,
         "profile": clean_profile,
     }
