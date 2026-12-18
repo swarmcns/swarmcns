@@ -748,3 +748,86 @@ def test_durable_scope_sidecar_cross_process_and_mode_tightening(tmp_path: Path)
         check=True,
     )
     assert "CROSS_PROCESS_SCOPE_OK" in proc.stdout
+
+
+def test_native_front_matter_scope_skips_sidecar_and_clears_stale_override(tmp_path: Path) -> None:
+    import json
+
+    repo = tmp_path / "fm_repo"
+    repo.mkdir()
+    store = GitPlainStore(repo)
+    sidecar = repo / ".cns-local" / "storage_scopes_default.json"
+
+    # Writing Markdown cards whose front matter already encodes visibility: public / local_private
+    # MUST NOT create a redundant scope sidecar file.
+    pub_ref = ObjRef.local("specs/EPIC_001/_cns/work/PUB-1.md")
+    priv_ref = ObjRef.local("specs/EPIC_001/_cns/work/PRV-1.md")
+    store.write_cas(
+        pub_ref,
+        "---\nid: PUB-1\nvisibility: public\n---\n# Public card\n",
+        expected_version=CREATE_IF_ABSENT,
+        scope_id=SCOPE_PUBLIC,
+    )
+    store.write_cas(
+        priv_ref,
+        "---\nid: PRV-1\nvisibility: local_private\n---\n# Local private card\n",
+        expected_version=CREATE_IF_ABSENT,
+        scope_id=SCOPE_LOCAL_PRIVATE,
+    )
+    assert not sidecar.exists()
+
+    pub_res = store.read(pub_ref, viewer=ViewerContext.public_only())
+    assert isinstance(pub_res, Readable)
+    export_res = store.read(pub_ref, viewer=ViewerContext.for_static_export())
+    assert isinstance(export_res, Readable)
+    priv_res = store.read(priv_ref, viewer=ViewerContext.public_only())
+    assert isinstance(priv_res, Locked) and priv_res.scope_id == SCOPE_LOCAL_PRIVATE
+
+    # If a stale override existed in sidecar, rewriting with matching native front-matter scope clears it.
+    store.write_cas(
+        pub_ref,
+        "---\nid: PUB-1\nvisibility: public\n---\n# Overridden\n",
+        expected_version=UNCONDITIONAL,
+        scope_id=SCOPE_REPO_PRIVATE,
+    )
+    assert sidecar.is_file()
+    store.write_cas(
+        pub_ref,
+        "---\nid: PUB-1\nvisibility: public\n---\n# Back to public\n",
+        expected_version=UNCONDITIONAL,
+        scope_id=SCOPE_PUBLIC,
+    )
+    assert "specs/EPIC_001/_cns/work/PUB-1.md" not in json.loads(sidecar.read_text(encoding="utf-8"))["scopes"]
+
+
+def test_read_local_path_bounded_special_chars_and_truncation(tmp_path: Path) -> None:
+    from framework.cns_storage import ArtifactLockedError, PathEscapeError
+
+    repo = tmp_path / "bounded_repo"
+    (repo / "docs").mkdir(parents=True)
+    store = GitPlainStore(repo)
+
+    special = repo / "docs" / "Notes (2026) @team+v1.md"
+    special.write_text("---\nvisibility: public\n---\n" + ("A" * 200), encoding="utf-8")
+
+    raw, truncated = store.read_local_path_bounded(
+        special, viewer=ViewerContext.public_only(), max_bytes=64
+    )
+    assert truncated is True
+    assert len(raw) == 64
+
+    # Private special-filename file still fails closed for public_only viewer.
+    priv_special = repo / "docs" / "Secret (2026) @team.md"
+    priv_special.write_text("---\nvisibility: local_private\n---\nsecret body", encoding="utf-8")
+    with pytest.raises(ArtifactLockedError):
+        store.read_local_path_bounded(
+            priv_special, viewer=ViewerContext.public_only(), max_bytes=16
+        )
+
+    # Symlink escape inside repo_root is rejected.
+    outside = tmp_path / "outside.md"
+    outside.write_text("outside", encoding="utf-8")
+    sym = repo / "docs" / "sym (2026).md"
+    sym.symlink_to(outside)
+    with pytest.raises(PathEscapeError):
+        store.read_local_path_bounded(sym, viewer=ViewerContext.local_cli(), max_bytes=64)

@@ -609,3 +609,254 @@ def test_doctor_zero_sqlite_overhead_when_no_storage_mounts(tmp_path: Path) -> N
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "DOC_ZERO_OVERHEAD_OK" in proc.stdout
+
+
+# ---------------------------------------------------------------------------
+# 5. Stage-2 Verifier Regression Tests (P0-2, P0-3, P0-4, P1-1, P2-1)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_2_claim_card_real_sqlite_lease_provider_epoch_and_worktree_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import cns_storage_leases
+
+    repo = tmp_path / "sq_claim_repo"
+    _init_git_repo(repo)
+    ep_root = _seed_git_epic(repo, epic_id="EPIC_055_TST", private=False)
+    ep = epic.Epic(ep_root)
+    sq_store = cns_storage_sqlite.SqliteLocalStore(
+        mount_id="sq1",
+        repo_root=repo,
+        db_dir=repo / ".cns-local" / "mounts" / "sq1",
+    )
+    lp = sq_store.lease_provider()
+
+    # Worktree auto AND explicit path both fail closed before acquiring lease or mutating card.
+    for wt_arg in ("auto", str(tmp_path / "fake-wt")):
+        with pytest.raises(cns_storage.UnsupportedCapabilityError):
+            epic.claim_card(
+                ep,
+                "S1-02",
+                agent="worker-wt",
+                worktree=wt_arg,
+                lease_provider=lp,
+                mount_id="sq1",
+            )
+    assert epic.parse_card(ep.work / "S1-02.md").status == "todo"
+    res_ref = cns_storage.ObjRef(backend="sqlite_local", mount="sq1", logical_key="EPIC_055_TST/S1-02")
+    assert lp.inspect(res_ref) is None
+
+    # Real SqliteLocalLeaseProvider claim records matching claim_epoch=1 and passes fence_check.
+    epic.claim_card(
+        ep,
+        "S1-02",
+        agent="worker-sq",
+        lease_provider=lp,
+        mount_id="sq1",
+    )
+    claimed = epic.parse_card(ep.work / "S1-02.md")
+    assert claimed.status == "in_progress"
+    assert epic.card_claim_epoch(claimed) == 1
+    assert claimed.opt("claim_intent_backend") == "sqlite_local"
+    assert claimed.opt("claim_intent_mount") == "sq1"
+    tok = int(str(claimed.opt("claim_intent_token")))
+    lease_rec = lp.inspect(res_ref)
+    assert lease_rec is not None
+    assert lease_rec.claim_epoch == 1
+    verdict = lp.fence_check(res_ref, holder="worker-sq", fencing_token=tok, claim_epoch=1)
+    assert verdict.allowed is True
+
+    # Phase-2 fence_check denial (e.g. human revoke between Phase 1 and Phase 2) aborts fail-closed.
+    card_path = ep.work / "S1-02.md"
+    pre_text = card_path.read_text(encoding="utf-8")
+    # Reset card to todo and simulate revoke before Phase-2 commit.
+    card_path.write_text(
+        CARD_TEMPLATE.format(cid="S1-02", title="Revoke race"),
+        encoding="utf-8",
+    )
+    assert pre_text
+    lp.revoke(res_ref, actor="human", actor_kind="human", reason="pause")
+    orig_acquire = lp.acquire
+
+    def _acquire_then_revoke(*args: Any, **kwargs: Any) -> Any:
+        rec = orig_acquire(*args, **kwargs)
+        lp.revoke(res_ref, actor="human", actor_kind="human", reason="mid-claim revoke")
+        return rec
+
+    monkeypatch.setattr(lp, "acquire", _acquire_then_revoke)
+    with pytest.raises(cns_storage_leases.LeaseConflictError):
+        epic.claim_card(
+            ep,
+            "S1-02",
+            agent="worker-revoked",
+            lease_provider=lp,
+            mount_id="sq1",
+        )
+    assert epic.parse_card(card_path).status == "todo"
+
+
+def test_p0_3_streams_and_doctor_handle_special_filenames_and_large_files(tmp_path: Path) -> None:
+    repo = tmp_path / "special_repo"
+    _init_git_repo(repo)
+    (repo / "docs").mkdir(parents=True, exist_ok=True)
+    special = repo / "docs" / "Notes (2026) @team+v1.md"
+    special.write_text(
+        "---\nvisibility: public\n---\nHello special filename!\n",
+        encoding="utf-8",
+    )
+    txt, truncated = streams._safe_read_text(special, repo_root=repo)
+    assert truncated is False
+    assert "Hello special filename!" in txt
+
+    doc_txt = cns_doctor._store_read_text(special, repo_root=repo, errors="replace")
+    assert "Hello special filename!" in doc_txt
+
+    # Private special-filename doc still fails closed for public_only viewer.
+    priv_special = repo / "docs" / "Private (2026) @team.md"
+    priv_special.write_text(
+        "---\nvisibility: local_private\n---\nTop secret\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(cns_storage.ArtifactLockedError):
+        streams._safe_read_text(
+            priv_special,
+            repo_root=repo,
+            viewer=cns_storage.ViewerContext.public_only(),
+        )
+
+    # Large file exceeding max_artifact_bytes (16 MiB) truncates cleanly instead of raising StorageError.
+    large = repo / "docs" / "LargeFile.md"
+    with large.open("wb") as fh:
+        fh.write(b"---\nvisibility: public\n---\nHEADER-")
+        fh.seek(16 * 1024 * 1024 + 128)
+        fh.write(b"END")
+    ltxt, ltrunc = streams._safe_read_text(large, max_bytes=128, repo_root=repo)
+    assert ltrunc is True
+    assert "HEADER-" in ltxt
+
+
+def test_p0_4_public_card_lifecycle_preserves_public_visibility_without_sidecar(tmp_path: Path) -> None:
+    repo = tmp_path / "pub_lc_repo"
+    _init_git_repo(repo)
+    ep_root = _seed_git_epic(repo, epic_id="EPIC_003_PUB", private=False)
+    card_path = ep_root / "_cns" / "work" / "S1-02.md"
+    card_path.write_text(
+        "---\n"
+        "id: S1-02\n"
+        'title: "Public lifecycle card"\n'
+        "visibility: public\n"
+        "stage: S1\n"
+        "status: todo\n"
+        "owner: worker\n"
+        'created: "2026-12-18"\n'
+        'updated: "2026-12-18"\n'
+        "---\n\n"
+        "# Public lifecycle card\n\n## History\n\n- 2026-12-18 12:00 ET — created (todo).\n",
+        encoding="utf-8",
+    )
+    sidecar = repo / ".cns-local" / "storage_scopes_default.json"
+    store = cns_storage.StoreRegistry.for_repo(repo).get_provider(cns_storage.DEFAULT_MOUNT)
+
+    cns_card_lifecycle.archive_card(repo, ep_root, "S1-02", actor="human", reason="archive pub")
+    arch_ref = cns_storage.ObjRef.local("specs/EPIC_003_PUB/_cns/archive/S1-02.md")
+    assert isinstance(store.read(arch_ref, viewer=cns_storage.ViewerContext.public_only()), cns_storage.Readable)
+    assert isinstance(store.read(arch_ref, viewer=cns_storage.ViewerContext.for_static_export()), cns_storage.Readable)
+    assert not sidecar.exists()
+
+    cns_card_lifecycle.unarchive_card(repo, ep_root, "S1-02", actor="human", reason="reopen pub")
+    work_ref = cns_storage.ObjRef.local("specs/EPIC_003_PUB/_cns/work/S1-02.md")
+    assert isinstance(store.read(work_ref, viewer=cns_storage.ViewerContext.public_only()), cns_storage.Readable)
+    assert isinstance(store.read(work_ref, viewer=cns_storage.ViewerContext.for_static_export()), cns_storage.Readable)
+    assert not sidecar.exists()
+
+    cns_card_lifecycle.trash_card(repo, ep_root, "S1-02", actor="human", reason="trash pub")
+    trash_ref = cns_storage.ObjRef.local("specs/EPIC_003_PUB/_cns/trash/S1-02.md")
+    assert isinstance(store.read(trash_ref, viewer=cns_storage.ViewerContext.public_only()), cns_storage.Readable)
+    assert not sidecar.exists()
+
+    cns_card_lifecycle.restore_card(repo, ep_root, "S1-02", actor="human", reason="restore pub")
+    assert isinstance(store.read(work_ref, viewer=cns_storage.ViewerContext.public_only()), cns_storage.Readable)
+    assert isinstance(store.read(work_ref, viewer=cns_storage.ViewerContext.for_static_export()), cns_storage.Readable)
+    assert not sidecar.exists()
+
+
+def test_p1_1_single_authoritative_mount_both_directions(tmp_path: Path) -> None:
+    # Direction A: C-01 on sq1 -> claiming C-02 on default MUST fail closed.
+    repo_a = tmp_path / "m_a"
+    _init_git_repo(repo_a)
+    ep_a = epic.Epic(_seed_git_epic(repo_a, epic_id="EPIC_010_MNT", private=False))
+    c1_a = ep_a.work / "S1-01.md"
+    c2_a = ep_a.work / "S1-02.md"
+    c1_a.write_text(
+        CARD_TEMPLATE.format(cid="S1-01", title="On sq1").replace(
+            'updated: "2026-12-18"',
+            'updated: "2026-12-18"\nauthoritative_mount: sq1\nclaim_intent_backend: sqlite_local',
+        ),
+        encoding="utf-8",
+    )
+    c2_a.write_text(CARD_TEMPLATE.format(cid="S1-02", title="On default"), encoding="utf-8")
+    with pytest.raises(cns_storage.ScopeViolationError, match="Single-Authoritative-Mount-Per-Epic"):
+        epic.claim_card(ep_a, "S1-02", agent="worker-def", mount_id="default")
+
+    # Direction B: C-01 in_progress on unmarked default -> claiming C-02 on alpha MUST fail closed.
+    repo_b = tmp_path / "m_b"
+    _init_git_repo(repo_b)
+    ep_b = epic.Epic(_seed_git_epic(repo_b, epic_id="EPIC_011_MNT", private=False))
+    c1_b = ep_b.work / "S1-01.md"
+    c2_b = ep_b.work / "S1-02.md"
+    c1_b.write_text(
+        CARD_TEMPLATE.format(cid="S1-01", title="Claimed default")
+        .replace("status: todo", "status: in_progress")
+        .replace("owner: worker", "owner: worker\nclaimed_by: worker-def\nclaim_epoch: 1"),
+        encoding="utf-8",
+    )
+    c2_b.write_text(CARD_TEMPLATE.format(cid="S1-02", title="Try alpha"), encoding="utf-8")
+    with pytest.raises(cns_storage.ScopeViolationError, match="Single-Authoritative-Mount-Per-Epic"):
+        epic.claim_card(ep_b, "S1-02", agent="worker-alpha", mount_id="alpha")
+
+
+def test_p2_1_doctor_repo_root_cache_and_ttl_lease_dedupe(tmp_path: Path) -> None:
+    import cns_storage_git
+
+    repo = tmp_path / "p21_repo"
+    _init_git_repo(repo)
+    (repo / "cns").mkdir(parents=True, exist_ok=True)
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        json.dumps(
+            {
+                "storage": {
+                    "mounts": {
+                        "sqmount": {
+                            "backend": "sqlite_local",
+                            "db_dir": ".cns-local/mounts/sqmount",
+                            "default_scope": "repo_private",
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    sq_store = cns_storage_sqlite.SqliteLocalStore(
+        mount_id="sqmount",
+        repo_root=repo,
+        db_dir=repo / ".cns-local" / "mounts" / "sqmount",
+    )
+    res_ref = cns_storage.ObjRef(
+        backend="sqlite_local",
+        mount="sqmount",
+        logical_key="specs/EPIC_001_TST/_cns/work/S1-01.md",
+    )
+    lease = sq_store.lease_provider().acquire(res_ref, holder="worker-a", ttl_s=300)
+
+    cns_storage_git.clear_git_plain_store_cache()
+    wm = cns_doctor.watermark_path(repo)
+    cns_doctor._write_json_0600(wm, {"seen_version": "2.0.0"}, repo_root=repo)
+    cached_roots = {k[0] for k in cns_storage_git._SINGLETON_STORES}
+    assert wm.parent.resolve() not in cached_roots
+    assert repo.resolve() in cached_roots
+
+    report = cns_doctor.run_doctor(repo, include_global=False, ttl_leases=[lease])
+    wf_summary = report.get("workspace_friction_summary") or {}
+    assert wf_summary.get("ttl_leases_found") == 1

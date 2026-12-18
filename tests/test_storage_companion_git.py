@@ -328,6 +328,20 @@ def test_companion_git_overlap_and_symlink_rejections(tmp_path: Path) -> None:
     with pytest.raises(cns_storage.PathEscapeError):
         cg.CompanionGitStore(sym_comp, mount_id="sym", primary_repo_root=primary)
 
+    # Intermediate symlink inside primary_repo_root pointing to an external real repo rejected.
+    ext_container = tmp_path / "ext_container"
+    ext_nested_comp = ext_container / "comp_real"
+    _init_git_repo(ext_nested_comp)
+    (primary / "mounts_sym").symlink_to(ext_container)
+    with pytest.raises(cns_storage.PathEscapeError):
+        cg.CompanionGitStore(primary / "mounts_sym" / "comp_real", mount_id="isym", primary_repo_root=primary)
+
+    # External intermediate symlink rejected as well.
+    ext_sym_parent = tmp_path / "ext_sym_parent"
+    ext_sym_parent.symlink_to(ext_container)
+    with pytest.raises(cns_storage.PathEscapeError):
+        cg.CompanionGitStore(ext_sym_parent / "comp_real", mount_id="esym", primary_repo_root=primary)
+
     # Non-git directory rejected.
     non_git = tmp_path / "not_a_repo"
     non_git.mkdir()
@@ -516,6 +530,65 @@ def test_load_storage_mounts_config_and_store_registry_wiring(tmp_path: Path) ->
     with pytest.raises(cns_config.SwarmCNSConfigError):
         cns_config.load_storage_mounts_config(
             {"storage": {"mounts": {"alpha": {"backend": "companion_git"}}}}
+        )
+
+    # Rejects invalid ScopeId strings like "bogus_scope" (P1-5).
+    with pytest.raises(cns_config.SwarmCNSConfigError):
+        cns_config.load_storage_mounts_config(
+            {
+                "storage": {
+                    "mounts": {
+                        "alpha": {
+                            "backend": "companion_git",
+                            "path": str(comp_a),
+                            "default_scope": "bogus_scope",
+                        }
+                    }
+                }
+            }
+        )
+
+    # Preserves sqlite_local config fields (db_dir, in_memory, allow_plaintext_disk_index) (P1-5).
+    cfg_sqlite = {
+        "storage": {
+            "mounts": {
+                "sq_mem": {
+                    "backend": "sqlite_local",
+                    "default_scope": "tenant:acme",
+                    "db_dir": ":memory:",
+                    "in_memory": True,
+                    "allow_plaintext_disk_index": False,
+                },
+                "sq_disk": {
+                    "backend": "sqlite_local",
+                    "default_scope": "local_private",
+                    "db_dir": ".cns-local/custom-sq",
+                    "in_memory": False,
+                    "allow_plaintext_disk_index": True,
+                },
+            }
+        }
+    }
+    parsed_sq = cns_config.load_storage_mounts_config(cfg_sqlite, repo_root=primary)
+    assert parsed_sq["sq_mem"]["db_dir"] == ":memory:"
+    assert parsed_sq["sq_mem"]["in_memory"] is True
+    assert parsed_sq["sq_mem"]["allow_plaintext_disk_index"] is False
+    assert parsed_sq["sq_mem"]["default_scope"] == "tenant:acme"
+    assert parsed_sq["sq_disk"]["db_dir"] == str(primary.resolve() / ".cns-local/custom-sq")
+    assert parsed_sq["sq_disk"]["in_memory"] is False
+    assert parsed_sq["sq_disk"]["allow_plaintext_disk_index"] is True
+
+    with pytest.raises(cns_config.SwarmCNSConfigError):
+        cns_config.load_storage_mounts_config(
+            {"storage": {"mounts": {"sq_bad": {"backend": "sqlite_local", "in_memory": "yes"}}}}
+        )
+    with pytest.raises(cns_config.SwarmCNSConfigError):
+        cns_config.load_storage_mounts_config(
+            {
+                "storage": {
+                    "mounts": {"sq_bad": {"backend": "sqlite_local", "allow_plaintext_disk_index": "no"}}
+                }
+            }
         )
 
     # StoreRegistry.for_repo() registers companion_git mounts alongside default git_plain.
@@ -722,3 +795,66 @@ def test_companion_git_module_cache_keyed_by_common_dir(tmp_path: Path) -> None:
     assert s1 is s2
     assert s1.common_dir_key == str(Path(os.path.realpath(str(comp / ".git"))))
     cg.clear_companion_git_store_cache()
+
+
+def test_companion_git_changeset_globs_special_filenames_and_three_dot_diff(tmp_path: Path) -> None:
+    primary = tmp_path / "primary"
+    comp = tmp_path / "comp"
+    _init_git_repo(primary)
+    _init_git_repo(comp)
+
+    def _git(*args: str) -> str:
+        proc = subprocess.run(["git", "-C", str(comp), *args], capture_output=True, text=True, check=True)
+        return proc.stdout.strip()
+
+    # Commit files with globs target + spaces/()/@/+ filenames.
+    for rel, content in (
+        ("framework/mod.py", "x = 1\n"),
+        ("app/(auth)/page.tsx", "export default function Page() { return null; }\n"),
+        ("pkg/@scope/index.ts", "export const v = 1;\n"),
+        ("docs/Notes (2026).md", "hello\n"),
+        ("other.txt", "unrelated\n"),
+    ):
+        p = comp / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    _git("add", "-A")
+    _git("commit", "-q", "-m", "initial")
+    base_sha = _git("rev-parse", "HEAD")
+    _git("branch", "-M", "base")
+
+    cs_prov = cg.CompanionGitChangeSetProvider(comp, mount_id="comp", primary_repo_root=primary)
+    pats = ["framework/*.py", "app/(auth)/page.tsx", "pkg/@scope/*.ts", "docs/Notes (2026).md"]
+    d_head_1 = cs_prov.compute_owned_digest(pats, revision="HEAD")
+    d_wt_1 = cs_prov.compute_owned_digest(pats, revision=None)
+    assert d_head_1 is not None and d_head_1.startswith("sha256:") and d_head_1 != "sha256:empty"
+    assert d_head_1 == d_wt_1
+
+    # Unrelated file change leaves owned digest stable; matching special-char file changes digest.
+    (comp / "other.txt").write_text("changed\n", encoding="utf-8")
+    assert cs_prov.compute_owned_digest(pats, revision=None) == d_head_1
+    (comp / "app/(auth)/page.tsx").write_text("export default function Page() { return 1; }\n", encoding="utf-8")
+    assert cs_prov.compute_owned_digest(pats, revision=None) != d_head_1
+    (comp / "other.txt").write_text("unrelated\n", encoding="utf-8")
+    (comp / "app/(auth)/page.tsx").write_text("export default function Page() { return null; }\n", encoding="utf-8")
+
+    # Diverge base and feature branches to verify merge-base + three-dot diff (P2-3).
+    _git("checkout", "-q", "-b", "feature")
+    (comp / "feat_only.txt").write_text("line1\nline2\n", encoding="utf-8")
+    (comp / "app/(auth)/page.tsx").write_text("export default function Page() { return 2; }\n", encoding="utf-8")
+    _git("add", "-A")
+    _git("commit", "-q", "-m", "feature commit")
+
+    _git("checkout", "-q", "base")
+    (comp / "base_only.txt").write_text("a\nb\nc\nd\ne\n", encoding="utf-8")
+    _git("add", "-A")
+    _git("commit", "-q", "-m", "base advance")
+
+    # resolve_base_revision returns merge-base SHA, not advanced tip of base.
+    assert cs_prov.resolve_base_revision("base", "feature") == base_sha
+    # changed_refs skips unrepresentable ObjRef path cleanly without crashing and excludes base_only.txt.
+    changed = cs_prov.changed_refs("base", "feature")
+    assert [r.logical_key for r in changed] == ["feat_only.txt"]
+    # diff_line_count uses three-dot diff (excludes base_only.txt's 5 lines):
+    # 2 added lines in feat_only.txt + 1 deleted + 1 added in app/(auth)/page.tsx = 4.
+    assert cs_prov.diff_line_count("base", "feature") == 4

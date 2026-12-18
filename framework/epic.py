@@ -8308,17 +8308,47 @@ def claim_card(
     bind_wt: str | None = None
     bind_branch: str | None = (str(branch).strip() or None) if branch is not None else None
     wants_spawn = False
-    if raw_wt_arg is not None and raw_wt_arg.lower() == "auto":
+    _storage_mounts_cfg = (
+        repo_cfg.get("storage", {}).get("mounts")
+        if isinstance(repo_cfg.get("storage"), Mapping)
+        else None
+    )
+    if raw_wt_arg is not None:
+        _wt_unsupported_reason: str | None = None
         if lease_provider is not None:
-            _ws_caps_fn = getattr(lease_provider, "workspace_capabilities", None)
-            if callable(_ws_caps_fn):
-                _ws_caps = _ws_caps_fn()
-                if getattr(_ws_caps, "supports_worktrees", True) is False:
-                    import cns_storage as _cns_storage_wt  # noqa: PLC0415
+            _ws_caps = cns_worktree.get_workspace_capabilities(lease_provider)
+            if _ws_caps is not None and getattr(_ws_caps, "supports_worktrees", True) is False:
+                _wt_unsupported_reason = f"--worktree {raw_wt_arg!r} is not supported on mount {mount_id!r}"
+            else:
+                _lp_store = getattr(lease_provider, "_store", None)
+                if _lp_store is not None and callable(getattr(_lp_store, "capabilities", None)):
+                    try:
+                        if getattr(_lp_store.capabilities(), "supports_worktrees", True) is False:
+                            _wt_unsupported_reason = (
+                                f"--worktree {raw_wt_arg!r} is not supported on mount {mount_id!r}"
+                            )
+                    except Exception:  # noqa: BLE001
+                        pass
+        if _wt_unsupported_reason is None and mount_id != "default" and isinstance(_storage_mounts_cfg, Mapping):
+            _m_cfg = _storage_mounts_cfg.get(mount_id)
+            if isinstance(_m_cfg, Mapping) and str(_m_cfg.get("backend") or "").strip() == "sqlite_local":
+                _wt_unsupported_reason = f"--worktree {raw_wt_arg!r} is not supported on mount {mount_id!r}"
+            elif _m_cfg is not None:
+                try:
+                    import cns_storage as _cns_storage_wt_chk  # noqa: PLC0415
 
-                    raise _cns_storage_wt.UnsupportedCapabilityError(
-                        f"--worktree auto is not supported on mount {mount_id!r}"
-                    )
+                    _wt_reg = _cns_storage_wt_chk.StoreRegistry.for_repo(board_root, config=repo_cfg)
+                    if getattr(_wt_reg.get_provider(mount_id).capabilities(), "supports_worktrees", True) is False:
+                        _wt_unsupported_reason = (
+                            f"--worktree {raw_wt_arg!r} is not supported on mount {mount_id!r}"
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
+        if _wt_unsupported_reason is not None:
+            import cns_storage as _cns_storage_wt  # noqa: PLC0415
+
+            raise _cns_storage_wt.UnsupportedCapabilityError(_wt_unsupported_reason)
+    if raw_wt_arg is not None and raw_wt_arg.lower() == "auto":
         if not has_git_repo:
             raise CnsError("--worktree auto requires a git repository")
         linked = cns_worktree.detect_current_linked_worktree(Path.cwd(), primary_root=board_root)
@@ -8468,16 +8498,60 @@ def claim_card(
     stale_epoch_err: StaleClaimEpochError | None = None
     updated_path: Path | None = None
     presence_override_ack = False
-    _storage_mounts_cfg = (
-        repo_cfg.get("storage", {}).get("mounts")
-        if isinstance(repo_cfg.get("storage"), Mapping)
-        else None
-    )
     _check_single_mount = bool(mount_id != "default" or _storage_mounts_cfg)
     _acquired_lease: Any = None
     _lease_resource: Any = None
     _claim_intent_meta: dict[str, Any] | None = None
     _claim_intent_committed = False
+
+    def _resolve_mount_backend_id(
+        m_id: str,
+        *,
+        fallback_provider: Any = None,
+        explicit_backend: str = "",
+        cs_mod: Any = None,
+    ) -> str:
+        clean_exp = str(explicit_backend or "").strip()
+        if clean_exp:
+            return clean_exp
+        if fallback_provider is not None:
+            fb_bid = str(getattr(fallback_provider, "backend_id", None) or "").strip()
+            if fb_bid:
+                return fb_bid
+            fb_caps_fn = getattr(fallback_provider, "capabilities", None)
+            if callable(fb_caps_fn):
+                try:
+                    cap_bid = str(getattr(fb_caps_fn(), "backend_id", None) or "").strip()
+                    if cap_bid:
+                        return cap_bid
+                except Exception:  # noqa: BLE001
+                    pass
+            fb_store = getattr(fallback_provider, "_store", None)
+            if fb_store is not None and callable(getattr(fb_store, "capabilities", None)):
+                try:
+                    st_bid = str(getattr(fb_store.capabilities(), "backend_id", None) or "").strip()
+                    if st_bid:
+                        return st_bid
+                except Exception:  # noqa: BLE001
+                    pass
+        _def_backend = getattr(cs_mod, "DEFAULT_BACKEND", "git_plain") if cs_mod is not None else "git_plain"
+        if m_id == "default":
+            return str(_def_backend)
+        if isinstance(_storage_mounts_cfg, Mapping):
+            _m_entry = _storage_mounts_cfg.get(m_id)
+            if isinstance(_m_entry, Mapping):
+                _cfg_bid = str(_m_entry.get("backend") or "").strip()
+                if _cfg_bid:
+                    return _cfg_bid
+        try:
+            _cs_lookup = cs_mod
+            if _cs_lookup is None:
+                import cns_storage as _cs_lookup  # noqa: PLC0415
+            _reg = _cs_lookup.StoreRegistry.for_repo(board_root, config=repo_cfg)
+            return str(_reg.get_mount(m_id).provider.capabilities().backend_id).strip()
+        except Exception:  # noqa: BLE001
+            pass
+        return "companion_git"
 
     def _release_acquired_lease_best_effort() -> None:
         nonlocal _acquired_lease
@@ -8500,10 +8574,11 @@ def claim_card(
             import cns_storage as _cns_storage_lease  # noqa: PLC0415
 
             _cns_storage_lease.validate_mount_id(mount_id)
-            _eff_lease_backend = str(
-                getattr(lease_provider, "backend_id", None)
-                or ("companion_git" if mount_id != "default" else _cns_storage_lease.DEFAULT_BACKEND)
-            ).strip()
+            _eff_lease_backend = _resolve_mount_backend_id(
+                mount_id,
+                fallback_provider=lease_provider,
+                cs_mod=_cns_storage_lease,
+            )
             _lease_resource = _cns_storage_lease.ObjRef(
                 backend=_eff_lease_backend,
                 mount=mount_id,
@@ -8511,8 +8586,10 @@ def claim_card(
             )
             _pre_epoch_hint: int | None = None
             if "pre_card" in locals() and pre_card is not None and not pre_card.error:
-                _pre_epoch_hint = card_claim_epoch(pre_card)
-            # Phase 1 (Intent): acquire fenced TTL lease BEFORE locking/mutating claim_epoch.
+                _cur_hint = card_claim_epoch(pre_card)
+                _pre_already_claimed = is_card_claimed(pre_card) and claimed_by(pre_card) == clean_agent
+                _pre_epoch_hint = _cur_hint if _pre_already_claimed else (_cur_hint + 1)
+            # Phase 1 (Intent): acquire fenced TTL lease for the target next_epoch BEFORE mutating card.
             _acquired_lease = lease_provider.acquire(
                 _lease_resource,
                 holder=clean_agent,
@@ -8536,37 +8613,64 @@ def claim_card(
                 card = parse_card(path)
                 if card.error:
                     raise CnsError(f"{path.name}: {card.error}")
-                if _check_single_mount or card.opt("authoritative_mount") or card.opt("claim_intent_mount"):
+                _sib_cards_mount, _ = load_cards(target_epic)
+                _own_m = (card.opt("authoritative_mount") or card.opt("claim_intent_mount") or "").strip()
+                _has_sib_mount_tag = any(
+                    not _s.error and bool((_s.opt("authoritative_mount") or _s.opt("claim_intent_mount") or "").strip())
+                    for _s in _sib_cards_mount.values()
+                )
+                if _check_single_mount or _own_m or _has_sib_mount_tag:
                     import cns_storage as _cns_storage_mount  # noqa: PLC0415
 
-                    _eff_expected_mount = (
-                        mount_id
-                        if mount_id != "default"
-                        else (card.opt("authoritative_mount") or card.opt("claim_intent_mount") or None)
+                    _eff_expected_mount = mount_id if mount_id != "default" else (_own_m or "default")
+                    _eff_expected_backend = _resolve_mount_backend_id(
+                        _eff_expected_mount,
+                        fallback_provider=lease_provider if _eff_expected_mount == mount_id else None,
+                        explicit_backend=(
+                            (card.opt("claim_intent_backend") or "").strip()
+                            if _eff_expected_mount == _own_m
+                            else ""
+                        ),
+                        cs_mod=_cns_storage_mount,
                     )
-                    _auth_refs: dict[str, Any] = {}
-                    _own_m = (card.opt("authoritative_mount") or card.opt("claim_intent_mount") or "").strip()
-                    if _own_m:
-                        _own_b = (card.opt("claim_intent_backend") or "").strip() or (
-                            "companion_git" if _own_m != "default" else _cns_storage_mount.DEFAULT_BACKEND
+                    _auth_refs: dict[str, Any] = {
+                        f"card:{card_id}": _cns_storage_mount.ObjRef(
+                            backend=_eff_expected_backend,
+                            mount=_eff_expected_mount,
+                            logical_key=f"cards/{card_id}",
                         )
-                        _auth_refs[f"card:{card_id}"] = _cns_storage_mount.ObjRef(
+                    }
+                    if _own_m and _own_m != _eff_expected_mount:
+                        _own_b = _resolve_mount_backend_id(
+                            _own_m,
+                            explicit_backend=(card.opt("claim_intent_backend") or "").strip(),
+                            cs_mod=_cns_storage_mount,
+                        )
+                        _auth_refs[f"card:{card_id}:bound"] = _cns_storage_mount.ObjRef(
                             backend=_own_b,
                             mount=_own_m,
                             logical_key=f"cards/{card_id}",
                         )
-                    _sib_cards, _ = load_cards(target_epic)
-                    for _sib_id, _sib in _sib_cards.items():
+                    for _sib_id, _sib in _sib_cards_mount.items():
                         if _sib.error:
                             continue
                         _sm = (_sib.opt("authoritative_mount") or _sib.opt("claim_intent_mount") or "").strip()
                         if _sm:
-                            _sb = (_sib.opt("claim_intent_backend") or "").strip() or (
-                                "companion_git" if _sm != "default" else _cns_storage_mount.DEFAULT_BACKEND
+                            _sb = _resolve_mount_backend_id(
+                                _sm,
+                                fallback_provider=lease_provider if _sm == mount_id else None,
+                                explicit_backend=(_sib.opt("claim_intent_backend") or "").strip(),
+                                cs_mod=_cns_storage_mount,
                             )
                             _auth_refs[f"card:{_sib_id}"] = _cns_storage_mount.ObjRef(
                                 backend=_sb,
                                 mount=_sm,
+                                logical_key=f"cards/{_sib_id}",
+                            )
+                        elif _sib_id != card_id and is_card_claimed(_sib):
+                            _auth_refs[f"card:{_sib_id}"] = _cns_storage_mount.ObjRef(
+                                backend=_cns_storage_mount.DEFAULT_BACKEND,
+                                mount="default",
                                 logical_key=f"cards/{_sib_id}",
                             )
                     if _auth_refs:
@@ -8574,6 +8678,7 @@ def claim_card(
                             target_epic.name,
                             _auth_refs,
                             expected_mount=_eff_expected_mount,
+                            expected_backend=_eff_expected_backend,
                         )
                 cur_epoch = card_claim_epoch(card)
                 if expected_claim_epoch is not None and cur_epoch != expected_claim_epoch:
@@ -9315,6 +9420,26 @@ def claim_card(
                             eff_att = "self_reported"
                     claimed_epoch_val = next_epoch
                     claimed_card_uid = card_uid
+                    if _acquired_lease is not None and lease_provider is not None and _lease_resource is not None:
+                        _fence_fn = getattr(lease_provider, "fence_check", None)
+                        if callable(_fence_fn):
+                            _fence_verdict = _fence_fn(
+                                _lease_resource,
+                                holder=clean_agent,
+                                fencing_token=_acquired_lease.fencing_token,
+                                claim_epoch=next_epoch,
+                            )
+                            if not bool(getattr(_fence_verdict, "allowed", False)):
+                                _rej_tok = _acquired_lease.fencing_token
+                                _release_acquired_lease_best_effort()
+                                import cns_storage_leases as _cns_sl_fence  # noqa: PLC0415
+
+                                raise _cns_sl_fence.LeaseConflictError(
+                                    f"Phase-2 lease fence rejected for {card_id} "
+                                    f"(epoch={next_epoch}, token={_rej_tok}): "
+                                    f"{getattr(_fence_verdict, 'reason', '') or getattr(_fence_verdict, 'code', 'denied')}",
+                                    code=str(getattr(_fence_verdict, "code", None) or "deny_fence_rejected"),
+                                )
                     updated_path = _set_status_unlocked(
                         target_epic,
                         card_id,
@@ -9366,6 +9491,7 @@ def claim_card(
                         clone_mode=str(wt_cfg.get("clone_mode") or "standard"),
                         seed_from=list(wt_cfg.get("seed_from") or []),
                         allow_cow_fallback=bool(wt_cfg.get("allow_cow_fallback", True)),
+                        workspace_provider=lease_provider,
                     )
                 except (cns_worktree.WorktreeError, NotImplementedError) as exc:
                     _rollback_claimed_card(target_epic, card_id, clean_agent, pre_claim_text)

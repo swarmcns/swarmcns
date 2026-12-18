@@ -7552,8 +7552,16 @@ DEFAULT_MCP_PROFILE: str = "core"
 
 
 _STORAGE_MOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-_STORAGE_SCOPE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,63}$")
 _STORAGE_DEFAULT_SCOPE = "repo_private"
+
+
+def _is_valid_storage_scope_id(value: str) -> bool:
+    """Delegate ScopeId validation to ``cns_storage.is_valid_scope_id`` lazily."""
+    if __package__:
+        from .cns_storage import is_valid_scope_id
+    else:  # pragma: no cover - direct framework/ import path
+        from cns_storage import is_valid_scope_id  # type: ignore[no-redef]
+    return bool(is_valid_scope_id(value))
 
 
 def _normalize_single_storage_mount(
@@ -7582,18 +7590,51 @@ def _normalize_single_storage_mount(
     elif raw_backend == "companion_git":
         raise SwarmCNSConfigError(f"storage.mounts.{clean_id}.path is required for companion_git mounts")
 
-    raw_scope = str(raw_spec.get("default_scope") or _STORAGE_DEFAULT_SCOPE).strip()
-    if not raw_scope or ".." in raw_scope or not _STORAGE_SCOPE_ID_RE.fullmatch(raw_scope):
-        raise SwarmCNSConfigError(f"Invalid default_scope for storage mount {clean_id!r}: {raw_scope!r}")
+    if "default_scope" in raw_spec and raw_spec["default_scope"] is not None:
+        if not isinstance(raw_spec["default_scope"], str):
+            raise SwarmCNSConfigError(
+                f"Invalid default_scope for storage mount {clean_id!r}: {raw_spec['default_scope']!r}"
+            )
+        raw_scope = raw_spec["default_scope"].strip()
+    else:
+        raw_scope = _STORAGE_DEFAULT_SCOPE
+    if not raw_scope or not _is_valid_storage_scope_id(raw_scope):
+        raise SwarmCNSConfigError(
+            f"Invalid default_scope for storage mount {clean_id!r}: {raw_scope!r}; "
+            "expected 'public', 'repo_private', 'local_private', 'mount:<id>', 'tenant:<id>', or 'stream:<id>'"
+        )
 
     read_only = bool(raw_spec.get("read_only", False))
-    return {
+    norm: dict[str, Any] = {
         "mount_id": clean_id,
         "backend": raw_backend,
         "path": resolved_path,
         "default_scope": raw_scope,
         "read_only": read_only,
     }
+    if "db_dir" in raw_spec and raw_spec["db_dir"] is not None:
+        raw_db_dir = raw_spec["db_dir"]
+        if not isinstance(raw_db_dir, str) or not raw_db_dir.strip():
+            raise SwarmCNSConfigError(f"storage.mounts.{clean_id}.db_dir must be a non-empty string")
+        clean_db_dir = raw_db_dir.strip()
+        if clean_db_dir == ":memory:":
+            norm["db_dir"] = ":memory:"
+        else:
+            dp = Path(clean_db_dir).expanduser()
+            if not dp.is_absolute() and repo_root is not None:
+                dp = repo_root.expanduser().resolve() / dp
+            norm["db_dir"] = str(dp)
+    if "in_memory" in raw_spec:
+        if not isinstance(raw_spec["in_memory"], bool):
+            raise SwarmCNSConfigError(f"storage.mounts.{clean_id}.in_memory must be a boolean")
+        norm["in_memory"] = raw_spec["in_memory"]
+    if "allow_plaintext_disk_index" in raw_spec:
+        if not isinstance(raw_spec["allow_plaintext_disk_index"], bool):
+            raise SwarmCNSConfigError(
+                f"storage.mounts.{clean_id}.allow_plaintext_disk_index must be a boolean"
+            )
+        norm["allow_plaintext_disk_index"] = raw_spec["allow_plaintext_disk_index"]
+    return norm
 
 
 def load_storage_mounts_config(

@@ -877,15 +877,44 @@ def _push_lease_cas(
     ref: str,
     commit_oid: str,
     expected_old_oid: str,
+    delete_legacy_ref: str | None = None,
+    expected_legacy_oid: str | None = None,
 ) -> None:
-    """Atomically push ``commit_oid`` to ``ref`` guarded by ``--force-with-lease=<ref>:<expected_old_oid>``."""
-    cas_arg = f"--force-with-lease={ref}:{expected_old_oid}"
-    refspec = f"{commit_oid}:{ref}"
-    proc = _run_git(repo_root, ["push", remote, refspec, cas_arg])
+    """Atomically push ``commit_oid`` to ``ref`` guarded by ``--force-with-lease=<ref>:<expected_old_oid>``.
+
+    When ``delete_legacy_ref`` is provided (expired/released legacy ref takeover),
+    uses ``git push --atomic`` to create/update ``ref`` AND delete
+    ``delete_legacy_ref`` guarded by ``--force-with-lease=<delete_legacy_ref>:<expected_legacy_oid>``
+    in a single server transaction so concurrent legacy renew/revoke aborts both updates.
+    """
+    args = ["push"]
+    refspecs = [f"{commit_oid}:{ref}"]
+    cas_args = [f"--force-with-lease={ref}:{expected_old_oid}"]
+    clean_legacy_ref: str | None = None
+    clean_legacy_oid: str | None = None
+    if delete_legacy_ref:
+        clean_legacy_ref = validate_lease_ref(delete_legacy_ref)
+        clean_legacy_oid = str(expected_legacy_oid or "").strip().lower()
+        if not _HEX_OID_RE.fullmatch(clean_legacy_oid):
+            raise RemoteLeaseValidationError(
+                f"Expected valid hex OID for atomic legacy lease deletion of {clean_legacy_ref}",
+                code="invalid_expected_legacy_oid",
+            )
+        args.append("--atomic")
+        refspecs.append(f":{clean_legacy_ref}")
+        cas_args.append(f"--force-with-lease={clean_legacy_ref}:{clean_legacy_oid}")
+    args.append(remote)
+    args.extend(refspecs)
+    args.extend(cas_args)
+    proc = _run_git(repo_root, args)
     if proc.returncode == 0:
         return
     combined = f"{proc.stdout}\n{proc.stderr}".strip()
     lowered = combined.lower()
+    details: dict[str, Any] = {"ref": ref, "remote": remote, "expected_oid": expected_old_oid}
+    if clean_legacy_ref is not None:
+        details["legacy_ref"] = clean_legacy_ref
+        details["expected_legacy_oid"] = clean_legacy_oid
     if any(
         tok in lowered
         for tok in (
@@ -901,12 +930,13 @@ def _push_lease_cas(
         raise LeaseConflictError(
             f"Remote lease CAS conflict on {ref} (expected_oid={expected_old_oid or '<absent>'}): {combined}",
             code="cas_conflict",
-            details={"ref": ref, "remote": remote, "expected_oid": expected_old_oid},
+            details=details,
         )
+    details["returncode"] = proc.returncode
     raise RemoteLeaseOfflineError(
         f"Remote lease push to {remote!r} ({ref}) failed: {combined}",
         code="remote_push_failed",
-        details={"ref": ref, "remote": remote, "returncode": proc.returncode},
+        details=details,
     )
 
 
@@ -1070,6 +1100,8 @@ def acquire_remote_lease(
         ref=ref,
         commit_oid=commit_oid,
         expected_old_oid=cas_expected_old_oid,
+        delete_legacy_ref=read_ref if is_legacy else None,
+        expected_legacy_oid=expected_oid if is_legacy else None,
     )
 
     return {

@@ -568,3 +568,116 @@ def test_evaluate_remote_cas_lease_gate_exhaustive_256_states() -> None:
 
     with pytest.raises(ValueError):
         erl.evaluate_remote_cas_lease_gate("unknown", True, True, True, True, True, True)
+
+
+def test_legacy_takeover_atomic_aborts_on_concurrent_renew_and_revoke(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bare, worker_a, worker_b = _init_bare_remote_and_two_clones(tmp_path, remote_enabled=True)
+
+    def _seed_legacy(card_id: str, *, holder: str, token: int, now_e: float, expires_e: float) -> str:
+        rec = erl.RemoteLeaseRecord(
+            schema_version=erl.SCHEMA_VERSION,
+            epic_id="EPIC_055_SUB",
+            card_id=card_id,
+            holder=holder,
+            fencing_token=token,
+            lease_id=f"leg-{card_id.lower()}",
+            acquired_at=erl._utc_iso(now_e - 100),
+            renewed_at=erl._utc_iso(now_e - 100),
+            expires_at=erl._utc_iso(expires_e),
+            status="active",
+            revoked_by=None,
+            revoke_reason=None,
+            acquired_at_epoch=now_e - 100,
+            renewed_at_epoch=now_e - 100,
+            expires_at_epoch=expires_e,
+            ttl_seconds=max(1, int(expires_e - (now_e - 100))),
+        )
+        oid = erl._create_lease_commit(worker_a, rec, parent_oid="", commit_message=f"seed legacy {card_id}")
+        _git(worker_a, "push", "origin", f"{oid}:refs/eos/leases/EPIC_055_SUB/{card_id}")
+        return oid
+
+    real_resolve = erl._resolve_remote_lease_ref
+
+    # Case A: Concurrent renew on legacy ref aborts atomic takeover with zero canonical shadowing.
+    old_ren_oid = _seed_legacy("LEG-REN", holder="legacy-a", token=3, now_e=1000.0, expires_e=1100.0)
+    renewed = erl.renew_remote_lease(
+        worker_a,
+        "EPIC_055_SUB",
+        "LEG-REN",
+        holder="legacy-a",
+        fencing_token=3,
+        ttl_seconds=600,
+        now_epoch=1050.0,
+    )
+    assert renewed["ref"] == "refs/eos/leases/EPIC_055_SUB/LEG-REN"
+    assert renewed["commit_oid"] != old_ren_oid
+
+    monkeypatch.setattr(
+        erl,
+        "_resolve_remote_lease_ref",
+        lambda *_args, **_kwargs: ("refs/eos/leases/EPIC_055_SUB/LEG-REN", old_ren_oid, True),
+    )
+    with pytest.raises(erl.LeaseConflictError) as exc_ren_race:
+        erl.acquire_remote_lease(
+            worker_b,
+            "EPIC_055_SUB",
+            "LEG-REN",
+            holder="worker-b",
+            ttl_seconds=600,
+            now_epoch=1200.0,
+        )
+    assert exc_ren_race.value.code == "cas_conflict"
+    assert _git(bare, "for-each-ref", "refs/cns/leases/EPIC_055_SUB/LEG-REN") == ""
+    assert _git(bare, "rev-parse", "refs/eos/leases/EPIC_055_SUB/LEG-REN") == renewed["commit_oid"]
+
+    # Case B: Concurrent human revoke on legacy ref aborts atomic takeover with zero canonical shadowing.
+    monkeypatch.setattr(erl, "_resolve_remote_lease_ref", real_resolve)
+    old_rev_oid = _seed_legacy("LEG-REV", holder="legacy-a", token=5, now_e=1000.0, expires_e=1100.0)
+    revoked = erl.revoke_remote_lease(
+        worker_a,
+        "EPIC_055_SUB",
+        "LEG-REV",
+        actor="maintainer",
+        actor_kind="human",
+        reason="manual legacy revoke",
+        now_epoch=1200.0,
+    )
+    assert revoked["ref"] == "refs/eos/leases/EPIC_055_SUB/LEG-REV"
+    assert revoked["fencing_token"] == 6
+
+    monkeypatch.setattr(
+        erl,
+        "_resolve_remote_lease_ref",
+        lambda *_args, **_kwargs: ("refs/eos/leases/EPIC_055_SUB/LEG-REV", old_rev_oid, True),
+    )
+    with pytest.raises(erl.LeaseConflictError) as exc_rev_race:
+        erl.acquire_remote_lease(
+            worker_b,
+            "EPIC_055_SUB",
+            "LEG-REV",
+            holder="worker-b",
+            ttl_seconds=600,
+            now_epoch=1200.0,
+        )
+    assert exc_rev_race.value.code == "cas_conflict"
+    assert _git(bare, "for-each-ref", "refs/cns/leases/EPIC_055_SUB/LEG-REV") == ""
+    assert _git(bare, "rev-parse", "refs/eos/leases/EPIC_055_SUB/LEG-REV") == revoked["commit_oid"]
+
+    # Case C: Uncontested expired legacy takeover atomically creates canonical ref & deletes legacy ref.
+    monkeypatch.setattr(erl, "_resolve_remote_lease_ref", real_resolve)
+    _seed_legacy("LEG-OK", holder="legacy-a", token=2, now_e=1000.0, expires_e=1100.0)
+    takeover = erl.acquire_remote_lease(
+        worker_b,
+        "EPIC_055_SUB",
+        "LEG-OK",
+        holder="worker-b",
+        ttl_seconds=600,
+        now_epoch=1200.0,
+    )
+    assert takeover["ref"] == "refs/cns/leases/EPIC_055_SUB/LEG-OK"
+    assert takeover["fencing_token"] == 3
+    assert _git(bare, "for-each-ref", "refs/cns/leases/EPIC_055_SUB/LEG-OK") != ""
+    assert _git(bare, "for-each-ref", "refs/eos/leases/EPIC_055_SUB/LEG-OK") == ""

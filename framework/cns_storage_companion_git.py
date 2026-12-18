@@ -45,6 +45,7 @@ if __package__:
         DEFAULT_BACKEND,
         DEFAULT_SCOPE_LATTICE,
         ExpectedVersion,
+        InvalidObjRefError,
         Locked,
         MountNotFoundError,
         ObjRef,
@@ -61,6 +62,7 @@ if __package__:
         ViewerContext,
         WriteResult,
         _check_confined_lexical_path,
+        validate_backend_id,
         validate_mount_id,
         validate_scope_id,
     )
@@ -77,8 +79,7 @@ if __package__:
         SnapshotRecord,
         VALID_MUTEX_SCOPES,
         WorkspaceCapabilities,
-        normalize_owns_refs,
-        refs_overlap,
+        _pattern_overlap,
     )
 else:  # pragma: no cover - direct framework/ import path
     from cns_storage import (  # type: ignore[no-redef]
@@ -88,6 +89,7 @@ else:  # pragma: no cover - direct framework/ import path
         DEFAULT_BACKEND,
         DEFAULT_SCOPE_LATTICE,
         ExpectedVersion,
+        InvalidObjRefError,
         Locked,
         MountNotFoundError,
         ObjRef,
@@ -104,6 +106,7 @@ else:  # pragma: no cover - direct framework/ import path
         ViewerContext,
         WriteResult,
         _check_confined_lexical_path,
+        validate_backend_id,
         validate_mount_id,
         validate_scope_id,
     )
@@ -120,8 +123,7 @@ else:  # pragma: no cover - direct framework/ import path
         SnapshotRecord,
         VALID_MUTEX_SCOPES,
         WorkspaceCapabilities,
-        normalize_owns_refs,
-        refs_overlap,
+        _pattern_overlap,
     )
 
 
@@ -223,6 +225,110 @@ def resolve_companion_git_common_dir(mount_root: Path | str) -> Path | None:
         return _resolve_rev_parse_path(base, proc.stdout)
 
 
+def _reject_intermediate_symlinks(
+    expanded: Path,
+    *,
+    primary_repo_root: Path | str | None = None,
+) -> None:
+    """Reject symlinks on ``expanded`` and any intermediate ancestor segment."""
+    if os.path.islink(str(expanded)) or expanded.is_symlink():
+        raise PathEscapeError(f"Symlink companion_git mount root rejected: {expanded}")
+    expanded_abs = expanded if expanded.is_absolute() else (Path.cwd() / expanded)
+    if ".." in expanded_abs.parts:
+        raise PathEscapeError(f"Path traversal ('..') rejected in companion_git mount root: {expanded}")
+
+    if primary_repo_root is not None:
+        primary_raw = Path(primary_repo_root).expanduser()
+        primary_resolved = _realpath_path(primary_raw)
+        rel_lexical: Path | None = None
+        for anchor in (primary_raw, primary_resolved):
+            try:
+                rel_lexical = expanded_abs.relative_to(anchor)
+                break
+            except ValueError:
+                continue
+        if rel_lexical is None:
+            for ancestor in reversed(expanded_abs.parents):
+                try:
+                    if _realpath_path(ancestor) == primary_resolved:
+                        if os.path.islink(str(ancestor)) or ancestor.is_symlink():
+                            raise PathEscapeError(
+                                f"Symlink ancestor inside companion_git mount path rejected: {ancestor}"
+                            )
+                        rel_lexical = expanded_abs.relative_to(ancestor)
+                        break
+                except OSError:
+                    continue
+        if rel_lexical is not None:
+            cursor = primary_resolved
+            for part in rel_lexical.parts:
+                cursor = cursor / part
+                if os.path.islink(str(cursor)) or cursor.is_symlink():
+                    raise PathEscapeError(
+                        f"Intermediate symlink inside primary repo rejected for companion_git mount: {cursor}"
+                    )
+
+    # Skip only top-level OS aliases like /var -> /private/var and /tmp -> /private/tmp.
+    cursor = Path(expanded_abs.parts[0]) if expanded_abs.parts else expanded_abs
+    for idx, part in enumerate(expanded_abs.parts[1:], start=1):
+        cursor = cursor / part
+        if idx >= 2 and (os.path.islink(str(cursor)) or cursor.is_symlink()):
+            raise PathEscapeError(f"Intermediate symlink rejected for companion_git mount root: {cursor}")
+
+
+def _normalize_owns_patterns(
+    items: Sequence[ObjRef | str],
+    *,
+    default_backend: str,
+    default_mount: str,
+) -> list[tuple[str, str, str]]:
+    """Normalize ``owns_refs`` (including globs and special filename chars) without strict ``ObjRef`` rejection."""
+    seen: set[tuple[str, str, str]] = set()
+    out: list[tuple[str, str, str]] = []
+    for raw in items:
+        if isinstance(raw, ObjRef):
+            entry = (raw.backend, raw.mount, raw.logical_key)
+        elif isinstance(raw, str):
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            if _has_control_chars(stripped):
+                raise InvalidObjRefError(f"Control character rejected in owns_refs pattern: {raw!r}")
+            if stripped.startswith("cns://"):
+                rest = stripped[len("cns://") :]
+                parts = rest.split("/", 2)
+                if len(parts) != 3:
+                    raise InvalidObjRefError(f"Malformed cns:// owns_refs pattern: {raw!r}")
+                backend = validate_backend_id(parts[0])
+                mount = validate_mount_id(parts[1])
+                key = parts[2].replace("\\", "/")
+                while key.startswith("./"):
+                    key = key[2:]
+                key = key.strip("/")
+                if not key or ".." in key.split("/"):
+                    raise InvalidObjRefError(f"Invalid key in owns_refs pattern: {raw!r}")
+                entry = (backend, mount, key)
+            elif "://" in stripped:
+                raise InvalidObjRefError(f"Unsupported URI scheme in owns_refs pattern: {raw!r}")
+            else:
+                key = stripped.replace("\\", "/")
+                while key.startswith("./"):
+                    key = key[2:]
+                key = key.strip("/")
+                if not key:
+                    continue
+                if ".." in key.split("/"):
+                    raise InvalidObjRefError(f"Path traversal rejected in owns_refs pattern: {raw!r}")
+                entry = (default_backend, default_mount, key)
+        else:
+            continue
+        if entry not in seen:
+            seen.add(entry)
+            out.append(entry)
+    out.sort()
+    return out
+
+
 def validate_companion_mount_root(
     mount_root: Path | str,
     *,
@@ -237,8 +343,7 @@ def validate_companion_mount_root(
         raise PathEscapeError(f"Invalid companion_git mount path: {mount_root!r}")
 
     expanded = Path(raw_str).expanduser()
-    if expanded.is_symlink():
-        raise PathEscapeError(f"Symlink companion_git mount root rejected: {expanded}")
+    _reject_intermediate_symlinks(expanded, primary_repo_root=primary_repo_root)
     if not expanded.exists():
         raise StorageError(f"companion_git mount path does not exist: {expanded}")
     if not expanded.is_dir():
@@ -1104,8 +1209,13 @@ class CompanionGitChangeSetProvider:
         return resolve_companion_git_common_dir(self._mount_root) == self._git_common_dir
 
     def resolve_base_revision(self, base_ref: str, head_ref: str = "HEAD") -> str:
-        del head_ref
         safe_base = _validate_git_ref(base_ref, label="base_ref")
+        safe_head = _validate_git_ref(head_ref or "HEAD", label="head_ref")
+        mb_proc = run_companion_git(self._mount_root, ["merge-base", safe_base, safe_head])
+        if mb_proc.returncode == 0:
+            mb_sha = mb_proc.stdout.strip()
+            if mb_sha:
+                return mb_sha
         proc = run_companion_git(self._mount_root, ["rev-parse", "--verify", f"{safe_base}^{{commit}}"])
         if proc.returncode != 0:
             raise StorageError(
@@ -1118,7 +1228,7 @@ class CompanionGitChangeSetProvider:
         safe_head = _validate_git_ref(head_ref, label="head_ref")
         proc = run_companion_git(
             self._mount_root,
-            ["diff", "--name-only", "-z", f"{safe_base}..{safe_head}"],
+            ["diff", "--no-renames", "--name-only", "-z", f"{safe_base}...{safe_head}"],
             text=False,
         )
         if proc.returncode != 0:
@@ -1130,7 +1240,12 @@ class CompanionGitChangeSetProvider:
             rel = raw_entry.decode("utf-8", errors="surrogateescape").replace("\\", "/").strip("/")
             if not rel:
                 continue
-            out.append(ObjRef(backend=COMPANION_GIT_BACKEND, mount=self._mount_id, logical_key=rel))
+            try:
+                out.append(ObjRef(backend=COMPANION_GIT_BACKEND, mount=self._mount_id, logical_key=rel))
+            except InvalidObjRefError:
+                # Strict ObjRef keys exclude spaces/()/@/+; skip unrepresentable paths here
+                # while compute_owned_digest() matches raw repo paths directly.
+                continue
         out.sort(key=lambda r: r.logical_key)
         return out
 
@@ -1140,7 +1255,7 @@ class CompanionGitChangeSetProvider:
             args = ["diff", "--numstat", safe_head]
         else:
             safe_base = _validate_git_ref(base_ref, label="base_ref")
-            args = ["diff", "--numstat", f"{safe_base}..{safe_head}"]
+            args = ["diff", "--no-renames", "--numstat", f"{safe_base}...{safe_head}"]
         proc = run_companion_git(self._mount_root, args)
         if proc.returncode != 0:
             return None
@@ -1155,18 +1270,23 @@ class CompanionGitChangeSetProvider:
                 total += int(cols[1])
         return total
 
-    def read_blob(self, revision: str, ref: ObjRef) -> bytes | None:
-        if ref.backend != COMPANION_GIT_BACKEND or ref.mount != self._mount_id:
+    def _read_blob_key(self, revision: str, rel_key: str) -> bytes | None:
+        if not rel_key or "\x00" in rel_key:
             return None
         safe_rev = _validate_git_ref(revision, label="revision")
         proc = run_companion_git(
             self._mount_root,
-            ["show", f"{safe_rev}:{ref.logical_key}"],
+            ["show", f"{safe_rev}:{rel_key}"],
             text=False,
         )
         if proc.returncode != 0:
             return None
         return bytes(proc.stdout)
+
+    def read_blob(self, revision: str, ref: ObjRef) -> bytes | None:
+        if ref.backend != COMPANION_GIT_BACKEND or ref.mount != self._mount_id:
+            return None
+        return self._read_blob_key(revision, ref.logical_key)
 
     def is_ancestor(self, ancestor_rev: str, descendant_rev: str) -> bool:
         safe_anc = _validate_git_ref(ancestor_rev, label="ancestor_rev")
@@ -1184,15 +1304,17 @@ class CompanionGitChangeSetProvider:
         revision: str | None = None,
         case_insensitive: bool = False,
     ) -> str | None:
-        norm_owns = normalize_owns_refs(
+        norm_owns = _normalize_owns_patterns(
             owns_refs,
             default_backend=COMPANION_GIT_BACKEND,
             default_mount=self._mount_id,
         )
-        scoped_owns = [
-            r for r in norm_owns if (r.backend, r.mount) == (COMPANION_GIT_BACKEND, self._mount_id)
+        scoped_pats = [
+            pat
+            for backend, mount, pat in norm_owns
+            if (backend, mount) == (COMPANION_GIT_BACKEND, self._mount_id)
         ]
-        if not scoped_owns:
+        if not scoped_pats:
             return "sha256:empty"
 
         matched: list[tuple[str, bytes]] = []
@@ -1209,13 +1331,8 @@ class CompanionGitChangeSetProvider:
                 if not raw_name:
                     continue
                 rel = raw_name.decode("utf-8", errors="surrogateescape")
-                cand_ref = ObjRef(
-                    backend=COMPANION_GIT_BACKEND,
-                    mount=self._mount_id,
-                    logical_key=rel,
-                )
-                if any(refs_overlap(cand_ref, pat, case_insensitive=case_insensitive) for pat in scoped_owns):
-                    blob = self.read_blob(safe_rev, cand_ref)
+                if any(_pattern_overlap(rel, pat, case_insensitive=case_insensitive) for pat in scoped_pats):
+                    blob = self._read_blob_key(safe_rev, rel)
                     if blob is not None:
                         matched.append((rel, blob))
         else:
@@ -1234,12 +1351,7 @@ class CompanionGitChangeSetProvider:
                 if rel in seen_rel:
                     continue
                 seen_rel.add(rel)
-                cand_ref = ObjRef(
-                    backend=COMPANION_GIT_BACKEND,
-                    mount=self._mount_id,
-                    logical_key=rel,
-                )
-                if not any(refs_overlap(cand_ref, pat, case_insensitive=case_insensitive) for pat in scoped_owns):
+                if not any(_pattern_overlap(rel, pat, case_insensitive=case_insensitive) for pat in scoped_pats):
                     continue
                 try:
                     confined = _check_confined_lexical_path(self._mount_root, Path(rel))

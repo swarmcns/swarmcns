@@ -81,7 +81,7 @@ if __package__:
         ViewerContext,
         WriteResult,
         _check_confined_lexical_path,
-        parse_obj_ref,
+        validate_backend_id,
         validate_mount_id,
         validate_purge_trashed_only,
         validate_scope_id,
@@ -102,9 +102,8 @@ if __package__:
         SnapshotRecord,
         VALID_MUTEX_SCOPES,
         WorkspaceCapabilities,
+        _pattern_overlap,
         evaluate_multi_mount_lease_gate,
-        normalize_owns_refs,
-        refs_overlap,
     )
 else:  # pragma: no cover - direct framework/ import path
     from cns_storage import (  # type: ignore[no-redef]
@@ -134,7 +133,7 @@ else:  # pragma: no cover - direct framework/ import path
         ViewerContext,
         WriteResult,
         _check_confined_lexical_path,
-        parse_obj_ref,
+        validate_backend_id,
         validate_mount_id,
         validate_purge_trashed_only,
         validate_scope_id,
@@ -155,9 +154,8 @@ else:  # pragma: no cover - direct framework/ import path
         SnapshotRecord,
         VALID_MUTEX_SCOPES,
         WorkspaceCapabilities,
+        _pattern_overlap,
         evaluate_multi_mount_lease_gate,
-        normalize_owns_refs,
-        refs_overlap,
     )
 
 
@@ -167,6 +165,7 @@ SQLITE_MAX_RETRY_ATTEMPTS: int = 4
 SQLITE_RETRY_MIN_S: float = 0.025
 SQLITE_RETRY_MAX_S: float = 0.150
 DEFAULT_MUTEX_TTL_S: int = 60
+DEFAULT_CLOCK_SKEW_MARGIN_S: int = 1
 
 STATE_DB_NAME: str = "state.sqlite"
 LEASES_DB_NAME: str = "leases.sqlite"
@@ -461,35 +460,156 @@ def _check_no_symlink_chain(path: Path, *, stop_at: Path | None = None) -> None:
         raise
 
 
+def _escape_sql_like(value: str) -> str:
+    """Escape SQL LIKE wildcards (``\\``, ``%``, ``_``) for ``ESCAPE '\\'``."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _normalize_owns_patterns(
+    items: Sequence[ObjRef | str],
+    *,
+    default_backend: str,
+    default_mount: str,
+) -> list[tuple[str, str, str]]:
+    """Normalize ``owns_refs`` (including globs and special filename chars) without strict ``ObjRef`` rejection."""
+    seen: set[tuple[str, str, str]] = set()
+    out: list[tuple[str, str, str]] = []
+    for raw in items:
+        if isinstance(raw, ObjRef):
+            entry = (raw.backend, raw.mount, raw.logical_key)
+        elif isinstance(raw, str):
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in stripped):
+                raise InvalidObjRefError(f"Control character rejected in owns_refs pattern: {raw!r}")
+            if stripped.startswith("cns://"):
+                rest = stripped[len("cns://") :]
+                parts = rest.split("/", 2)
+                if len(parts) != 3:
+                    raise InvalidObjRefError(f"Malformed cns:// owns_refs pattern: {raw!r}")
+                backend = validate_backend_id(parts[0])
+                mount = validate_mount_id(parts[1])
+                key = parts[2].replace("\\", "/")
+                while key.startswith("./"):
+                    key = key[2:]
+                key = key.strip("/")
+                if not key or ".." in key.split("/"):
+                    raise InvalidObjRefError(f"Invalid key in owns_refs pattern: {raw!r}")
+                entry = (backend, mount, key)
+            elif "://" in stripped:
+                raise InvalidObjRefError(f"Unsupported URI scheme in owns_refs pattern: {raw!r}")
+            else:
+                key = stripped.replace("\\", "/")
+                while key.startswith("./"):
+                    key = key[2:]
+                key = key.strip("/")
+                if not key:
+                    continue
+                if ".." in key.split("/"):
+                    raise InvalidObjRefError(f"Path traversal rejected in owns_refs pattern: {raw!r}")
+                entry = (default_backend, default_mount, key)
+        else:
+            continue
+        if entry not in seen:
+            seen.add(entry)
+            out.append(entry)
+    out.sort()
+    return out
+
+
+def _reject_external_intermediate_symlinks(path: Path) -> None:
+    """Reject symlinks on ``path`` and non-root-alias intermediate segments (depth >= 2)."""
+    if os.path.islink(str(path)) or path.is_symlink():
+        raise PathEscapeError(f"Symlink sqlite_local db_dir rejected: {path}")
+    abs_path = path if path.is_absolute() else (Path.cwd() / path)
+    if ".." in abs_path.parts:
+        raise PathEscapeError(f"Path traversal ('..') rejected in sqlite_local db_dir: {path}")
+    # Skip only top-level OS aliases like /var -> /private/var and /tmp -> /private/tmp.
+    cursor = Path(abs_path.parts[0]) if abs_path.parts else abs_path
+    for idx, part in enumerate(abs_path.parts[1:], start=1):
+        cursor = cursor / part
+        if idx >= 2 and (os.path.islink(str(cursor)) or cursor.is_symlink()):
+            raise PathEscapeError(f"Intermediate symlink rejected in sqlite_local db_dir: {cursor}")
+
+
+def _reject_symlink_segments_under(anchor: Path, rel_lexical: Path) -> None:
+    """Walk every lexical segment strictly below ``anchor`` and reject symlinks."""
+    cursor = anchor
+    for part in rel_lexical.parts:
+        cursor = cursor / part
+        if os.path.islink(str(cursor)) or cursor.is_symlink():
+            raise PathEscapeError(f"Symlink rejected for sqlite_local path: {cursor}")
+
+
 def _ensure_mount_dir(db_dir: Path, *, repo_root: Path | None) -> Path:
     """Create and harden ``db_dir`` (mode ``0o700``, zero symlink traversal)."""
+    cand = db_dir.expanduser()
+    if ".." in cand.parts:
+        raise PathEscapeError(f"Path traversal ('..') rejected in sqlite_local db_dir: {db_dir}")
+
     if repo_root is not None:
-        base_resolved = repo_root.expanduser().resolve()
-        cand = db_dir.expanduser()
+        base_raw = repo_root.expanduser()
+        base_resolved = base_raw.resolve()
         if not cand.is_absolute():
             cand = base_resolved / cand
         if ".." in cand.parts:
             raise PathEscapeError(f"Path traversal ('..') rejected in sqlite_local db_dir: {db_dir}")
-        try:
-            is_inside = cand.resolve().is_relative_to(base_resolved)
-        except OSError:
-            is_inside = False
-        if is_inside:
-            _check_no_symlink_chain(cand, stop_at=base_resolved)
-        else:
-            if os.path.islink(str(cand)) or cand.is_symlink():
-                raise PathEscapeError(f"Symlink sqlite_local db_dir rejected: {cand}")
-    else:
-        cand = db_dir.expanduser()
-        if os.path.islink(str(cand)) or cand.is_symlink():
-            raise PathEscapeError(f"Symlink sqlite_local db_dir rejected: {cand}")
 
-    # Create parent chain segment by segment while rejecting any newly discovered symlinks.
-    cand.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if os.path.islink(str(cand)) or cand.is_symlink():
-        raise PathEscapeError(f"Symlink sqlite_local db_dir rejected: {cand}")
-    _chmod_safe(cand, 0o700)
-    return cand.resolve()
+        # Determine lexical containment BEFORE calling cand.resolve(), so an
+        # intra-repo symlink pointing outside repo_root is caught instead of
+        # silently reclassified as an external db_dir.
+        rel_lexical: Path | None = None
+        for anchor in (base_raw, base_resolved):
+            try:
+                rel_lexical = cand.relative_to(anchor)
+                break
+            except ValueError:
+                continue
+        if rel_lexical is None:
+            for ancestor in reversed(cand.parents):
+                try:
+                    if ancestor.resolve() == base_resolved:
+                        if os.path.islink(str(ancestor)) or ancestor.is_symlink():
+                            raise PathEscapeError(
+                                f"Symlink ancestor rejected for sqlite_local db_dir: {ancestor}"
+                            )
+                        rel_lexical = cand.relative_to(ancestor)
+                        break
+                except OSError:
+                    continue
+
+        if rel_lexical is not None:
+            _reject_symlink_segments_under(base_resolved, rel_lexical)
+            cursor = base_resolved
+            for part in rel_lexical.parts:
+                cursor = cursor / part
+                if os.path.islink(str(cursor)) or cursor.is_symlink():
+                    raise PathEscapeError(f"Symlink rejected for sqlite_local path: {cursor}")
+                cursor.mkdir(mode=0o700, exist_ok=True)
+                if os.path.islink(str(cursor)) or cursor.is_symlink():
+                    raise PathEscapeError(f"Symlink rejected for sqlite_local path: {cursor}")
+            cand_resolved = cursor.resolve()
+            if not cand_resolved.is_relative_to(base_resolved):
+                raise PathEscapeError(f"sqlite_local db_dir escapes repo_root: {db_dir}")
+            _chmod_safe(cursor, 0o700)
+            return cand_resolved
+
+    _reject_external_intermediate_symlinks(cand)
+    abs_cand = cand if cand.is_absolute() else (Path.cwd() / cand)
+    cursor = Path(abs_cand.parts[0]) if abs_cand.parts else abs_cand
+    for idx, part in enumerate(abs_cand.parts[1:], start=1):
+        cursor = cursor / part
+        if idx >= 2 and (os.path.islink(str(cursor)) or cursor.is_symlink()):
+            raise PathEscapeError(f"Intermediate symlink rejected in sqlite_local db_dir: {cursor}")
+        if not cursor.exists():
+            cursor.mkdir(mode=0o700, exist_ok=True)
+            if idx >= 2 and (os.path.islink(str(cursor)) or cursor.is_symlink()):
+                raise PathEscapeError(f"Symlink sqlite_local db_dir rejected: {cursor}")
+    if os.path.islink(str(abs_cand)) or abs_cand.is_symlink():
+        raise PathEscapeError(f"Symlink sqlite_local db_dir rejected: {abs_cand}")
+    _chmod_safe(abs_cand, 0o700)
+    return abs_cand.resolve()
 
 
 def _harden_sidecars(db_path: Path, *, conn: sqlite3.Connection | None = None) -> None:
@@ -794,6 +914,10 @@ class SqliteLocalStore:
         self._board_db = _DbHandle(db_path=board_path, schema_sql=_BOARD_SCHEMA_SQL, in_memory=self._in_memory)
 
     @property
+    def backend_id(self) -> str:
+        return SQLITE_LOCAL_BACKEND
+
+    @property
     def mount_id(self) -> str:
         return self._mount_id
 
@@ -828,8 +952,12 @@ class SqliteLocalStore:
         self._leases_db.close()
         self._board_db.close()
 
-    def lease_provider(self) -> SqliteLocalLeaseProvider:
-        return SqliteLocalLeaseProvider(self)
+    def lease_provider(
+        self,
+        *,
+        clock_skew_margin_s: int = DEFAULT_CLOCK_SKEW_MARGIN_S,
+    ) -> SqliteLocalLeaseProvider:
+        return SqliteLocalLeaseProvider(self, clock_skew_margin_s=clock_skew_margin_s)
 
     def snapshot_provider(self) -> SqliteLocalSnapshotProvider:
         return SqliteLocalSnapshotProvider(self)
@@ -1045,8 +1173,9 @@ class SqliteLocalStore:
                 f"FROM artifacts WHERE mount_id = ? AND scope_id IN ({placeholders})"
             )
             if raw_prefix:
-                sql += " AND (logical_key = ? OR logical_key LIKE ?)"
-                params.extend([raw_prefix, f"{raw_prefix}/%"])
+                escaped_prefix = _escape_sql_like(raw_prefix)
+                sql += " AND (logical_key = ? OR logical_key LIKE ? ESCAPE '\\')"
+                params.extend([raw_prefix, f"{escaped_prefix}/%"])
             sql += " ORDER BY logical_key ASC"
             return conn.execute(sql, tuple(params)).fetchall()
 
@@ -1968,12 +2097,28 @@ def expected_version_mismatch(expected: ExpectedVersion, actual: str) -> bool:
 
 
 class SqliteLocalLeaseProvider:
-    """``LeaseProvider`` backed by ``leases.sqlite`` with server-clock TTL CAS semantics."""
+    """``LeaseProvider`` backed by ``leases.sqlite`` with SQLite-clock TTL CAS and skew margin.
 
-    def __init__(self, store: SqliteLocalStore) -> None:
+    Uses SQLite's universal 1s-resolution ``CAST(strftime('%s', 'now') AS INTEGER)``
+    UTC epoch clock (Python 3.9/3.10 compatible) paired with ``clock_skew_margin_s``
+    so expiry strictly enforces ``now > expires_at_epoch + clock_skew_margin_s``
+    (matching ``CnsMultiMountLeaseFencing.tla`` ``ExpireLeaseSafe``).
+    """
+
+    def __init__(
+        self,
+        store: SqliteLocalStore,
+        *,
+        clock_skew_margin_s: int = DEFAULT_CLOCK_SKEW_MARGIN_S,
+    ) -> None:
+        if isinstance(clock_skew_margin_s, bool) or int(clock_skew_margin_s) < 0:
+            raise ValueError(
+                f"clock_skew_margin_s must be a non-negative integer, got {clock_skew_margin_s!r}"
+            )
         self._store = store
         self._mount_id = store.mount_id
         self._db = store._leases_db
+        self._clock_skew_margin_s = int(clock_skew_margin_s)
         self._caps = LeaseCapabilities(
             supports_fencing_tokens=True,
             supports_ttl=True,
@@ -1983,8 +2128,29 @@ class SqliteLocalLeaseProvider:
             lock_kind="ttl_lease",
         )
 
+    @property
+    def backend_id(self) -> str:
+        return SQLITE_LOCAL_BACKEND
+
+    @property
+    def mount_id(self) -> str:
+        return self._mount_id
+
+    @property
+    def clock_skew_margin_s(self) -> int:
+        return self._clock_skew_margin_s
+
     def capabilities(self) -> LeaseCapabilities:
         return self._caps
+
+    def workspace_capabilities(self) -> WorkspaceCapabilities:
+        return self._store.workspace_capabilities()
+
+    def _is_lease_expired(self, raw_status: str, expires_at_epoch: int, now_s: int) -> bool:
+        """Return True iff the lease is non-active or strictly past ``expires + clock_skew_margin_s``."""
+        if raw_status != "active":
+            return True
+        return now_s > expires_at_epoch + self._clock_skew_margin_s
 
     def _validate_resource(self, resource: ObjRef) -> ObjRef:
         return self._store._validate_ref(resource)
@@ -2011,7 +2177,7 @@ class SqliteLocalLeaseProvider:
         raw_status = str(row["status"])
         expires = int(row["expires_at_epoch"])
         eff_status: LeaseStatus
-        if raw_status == "active" and expires <= server_now:
+        if self._is_lease_expired(raw_status, expires, server_now) and raw_status == "active":
             eff_status = "expired"
         elif raw_status in ("active", "released", "revoked", "expired"):
             eff_status = raw_status  # type: ignore[assignment]
@@ -2174,7 +2340,7 @@ class SqliteLocalLeaseProvider:
                 prev_expires = int(existing["expires_at_epoch"])
                 prev_token = int(existing["fencing_token"])
                 prev_epoch = int(existing["claim_epoch"]) if existing["claim_epoch"] is not None else None
-                is_currently_active = prev_status == "active" and prev_expires > now_s
+                is_currently_active = not self._is_lease_expired(prev_status, prev_expires, now_s)
                 if is_currently_active:
                     if expected_token is None or int(expected_token) != prev_token:
                         raise LeaseConflictError(
@@ -2299,7 +2465,7 @@ class SqliteLocalLeaseProvider:
                 mount_order_monotonic=True,
                 lease_exists=True,
                 lease_revoked=(cur_status == "revoked"),
-                lease_expired=(cur_status != "active" or cur_expires <= now_s),
+                lease_expired=self._is_lease_expired(cur_status, cur_expires, now_s),
                 holder_matches=(cur_holder == clean_holder),
                 fencing_token_current=(cur_token == int(fencing_token)),
             )
@@ -2478,7 +2644,7 @@ class SqliteLocalLeaseProvider:
             rec = self._row_to_record(resource, row, server_now=now_s)
             raw_status = str(row["status"])
             is_revoked = raw_status == "revoked"
-            is_expired = (raw_status != "active") or (int(row["expires_at_epoch"]) <= now_s)
+            is_expired = self._is_lease_expired(raw_status, int(row["expires_at_epoch"]), now_s)
             verdict = evaluate_multi_mount_lease_gate(
                 is_revoke_op=False,
                 actor_is_human=False,
@@ -2951,12 +3117,15 @@ class SqliteLocalChangeSetProvider:
         revision: str | None = None,
         case_insensitive: bool = False,
     ) -> str | None:
-        norm_owns = normalize_owns_refs(
+        norm_owns = _normalize_owns_patterns(
             owns_refs,
             default_backend=SQLITE_LOCAL_BACKEND,
             default_mount=self._mount_id,
         )
-        if not norm_owns:
+        scoped_pats = [
+            pat for backend, mount, pat in norm_owns if (backend, mount) == (SQLITE_LOCAL_BACKEND, self._mount_id)
+        ]
+        if not scoped_pats:
             return "sha256:empty"
         target_rev = revision if revision is not None else "HEAD"
 
@@ -2976,8 +3145,7 @@ class SqliteLocalChangeSetProvider:
             matched: list[tuple[str, bytes]] = []
             for r in key_rows:
                 lkey = str(r["logical_key"])
-                ref = ObjRef(backend=SQLITE_LOCAL_BACKEND, mount=self._mount_id, logical_key=lkey)
-                if any(refs_overlap(ref, pat, case_insensitive=case_insensitive) for pat in norm_owns):
+                if any(_pattern_overlap(lkey, pat, case_insensitive=case_insensitive) for pat in scoped_pats):
                     data = self._blob_at_seq(conn, seq, lkey)
                     if data is not None:
                         matched.append((lkey, data))
@@ -3017,6 +3185,7 @@ class SqliteLocalChangeSetProvider:
 
 __all__ = [
     "BOARD_DB_NAME",
+    "DEFAULT_CLOCK_SKEW_MARGIN_S",
     "DEFAULT_MUTEX_TTL_S",
     "LEASES_DB_NAME",
     "SQLITE_BUSY_TIMEOUT_MS",

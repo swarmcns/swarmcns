@@ -26,6 +26,7 @@ Provides:
 
 from __future__ import annotations
 
+import base64
 import contextlib
 from dataclasses import dataclass, field
 import fnmatch
@@ -48,10 +49,13 @@ import uuid
 
 if __package__:
     from .cns_storage import (
+        ArtifactNotFoundError,
         ArtifactStoreProvider,
+        CNS_URI_SCHEME,
         CREATE_IF_ABSENT,
         DEFAULT_BACKEND,
         DEFAULT_MOUNT,
+        InvalidObjRefError,
         ObjRef,
         Readable,
         SCOPE_LOCAL_PRIVATE,
@@ -59,17 +63,22 @@ if __package__:
         StorageError,
         UNCONDITIONAL,
         UnsupportedCapabilityError,
+        VersionConflictError,
         ViewerContext,
         parse_obj_ref,
         validate_backend_id,
+        validate_logical_key,
         validate_mount_id,
     )
 else:  # pragma: no cover - direct framework/ import path
     from cns_storage import (  # type: ignore[no-redef]
+        ArtifactNotFoundError,
         ArtifactStoreProvider,
+        CNS_URI_SCHEME,
         CREATE_IF_ABSENT,
         DEFAULT_BACKEND,
         DEFAULT_MOUNT,
+        InvalidObjRefError,
         ObjRef,
         Readable,
         SCOPE_LOCAL_PRIVATE,
@@ -77,9 +86,11 @@ else:  # pragma: no cover - direct framework/ import path
         StorageError,
         UNCONDITIONAL,
         UnsupportedCapabilityError,
+        VersionConflictError,
         ViewerContext,
         parse_obj_ref,
         validate_backend_id,
+        validate_logical_key,
         validate_mount_id,
     )
 
@@ -511,17 +522,17 @@ class ChangeSetProvider(Protocol):
 
     def resolve_base_revision(self, base_ref: str, head_ref: str = "HEAD") -> str: ...
 
-    def changed_refs(self, base_ref: str, head_ref: str = "HEAD") -> list[ObjRef]: ...
+    def changed_refs(self, base_ref: str, head_ref: str = "HEAD") -> list[ObjRef | ScopedRefPattern]: ...
 
     def diff_line_count(self, base_ref: str | None, head_ref: str = "HEAD") -> int | None: ...
 
-    def read_blob(self, revision: str, ref: ObjRef) -> bytes | None: ...
+    def read_blob(self, revision: str, ref: ObjRef | ScopedRefPattern) -> bytes | None: ...
 
     def is_ancestor(self, ancestor_rev: str, descendant_rev: str) -> bool: ...
 
     def compute_owned_digest(
         self,
-        owns_refs: Sequence[ObjRef | str],
+        owns_refs: Sequence[ObjRef | ScopedRefPattern | str],
         *,
         revision: str | None = None,
         case_insensitive: bool = False,
@@ -535,6 +546,117 @@ class ChangeSetProvider(Protocol):
 # ---------------------------------------------------------------------------
 # Mount-Scoped owns_refs Overlap Helpers
 # ---------------------------------------------------------------------------
+
+
+def validate_ref_pattern(pattern: Any) -> str:
+    """Validate a glob-safe relative reference pattern, rejecting traversal and unsafe chars.
+
+    Allows glob wildcards (``*``, ``?``, ``[``, ``]``) and valid repository path
+    characters such as spaces, parentheses, ``@``, ``+``, and Unicode, while
+    rejecting empty strings, NUL bytes, backslashes, control characters, ``..``,
+    leading/trailing ``/``, and empty or ``.`` path segments.
+    """
+    if not isinstance(pattern, str) or not pattern:
+        raise InvalidObjRefError(f"Invalid ref pattern {pattern!r}: must be a non-empty string")
+    if "\x00" in pattern or "\\" in pattern or ".." in pattern:
+        raise InvalidObjRefError(f"Unsafe ref pattern {pattern!r}: forbidden sequence")
+    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in pattern):
+        raise InvalidObjRefError(f"Invalid ref pattern {pattern!r}: control characters are forbidden")
+    if pattern.startswith("/") or pattern.endswith("/"):
+        raise InvalidObjRefError(f"Invalid ref pattern {pattern!r}: leading/trailing '/' is forbidden")
+    segments = pattern.split("/")
+    for seg in segments:
+        if seg in ("", ".", ".."):
+            raise InvalidObjRefError(f"Invalid ref pattern {pattern!r}: empty or relative segment")
+    return pattern
+
+
+@dataclass(frozen=True)
+class ScopedRefPattern:
+    """Mount-scoped path or glob pattern safe for ``*?[``, spaces, ``()``, ``@``, and ``+``."""
+
+    backend: str
+    mount: str
+    pattern: str
+
+    def __post_init__(self) -> None:
+        validate_backend_id(self.backend)
+        validate_mount_id(self.mount)
+        validate_ref_pattern(self.pattern)
+
+    @property
+    def logical_key(self) -> str:
+        """Alias for ``pattern`` so uniform consumers can read ``.logical_key``."""
+        return self.pattern
+
+    @property
+    def is_glob(self) -> bool:
+        return any(ch in self.pattern for ch in "*?[")
+
+    @property
+    def uri(self) -> str:
+        return f"{CNS_URI_SCHEME}://{self.backend}/{self.mount}/{self.pattern}"
+
+    def to_uri(self) -> str:
+        return self.uri
+
+    def to_obj_ref(self) -> ObjRef:
+        """Convert to a strict :class:`ObjRef` when this pattern is an exact logical key."""
+        return ObjRef(backend=self.backend, mount=self.mount, logical_key=self.pattern)
+
+    def __str__(self) -> str:
+        return self.uri
+
+    @classmethod
+    def from_uri(cls, uri: str) -> ScopedRefPattern:
+        if not isinstance(uri, str):
+            raise InvalidObjRefError(f"Expected URI string, got {type(uri).__name__}")
+        prefix = f"{CNS_URI_SCHEME}://"
+        if not uri.startswith(prefix):
+            raise InvalidObjRefError(f"ScopedRefPattern URI must start with {prefix!r}, got {uri!r}")
+        remainder = uri[len(prefix) :]
+        parts = remainder.split("/", 2)
+        if len(parts) != 3 or not parts[0] or not parts[1] or not parts[2]:
+            raise InvalidObjRefError(
+                f"Malformed ScopedRefPattern URI {uri!r}; expected cns://<backend>/<mount>/<pattern>"
+            )
+        return cls(backend=parts[0], mount=parts[1], pattern=parts[2])
+
+
+def _coerce_ref_or_pattern(backend: str, mount: str, key: str) -> ObjRef | ScopedRefPattern:
+    """Return strict :class:`ObjRef` when valid, otherwise glob-safe :class:`ScopedRefPattern`."""
+    try:
+        validate_logical_key(key)
+    except InvalidObjRefError:
+        return ScopedRefPattern(backend=backend, mount=mount, pattern=key)
+    return ObjRef(backend=backend, mount=mount, logical_key=key)
+
+
+def parse_scoped_ref_pattern(
+    value: ObjRef | ScopedRefPattern | str,
+    *,
+    default_backend: str = DEFAULT_BACKEND,
+    default_mount: str = DEFAULT_MOUNT,
+) -> ScopedRefPattern:
+    """Parse an ``ObjRef``, ``ScopedRefPattern``, ``cns://`` URI, or relative path/glob pattern."""
+    if isinstance(value, ScopedRefPattern):
+        return value
+    if isinstance(value, ObjRef):
+        return ScopedRefPattern(backend=value.backend, mount=value.mount, pattern=value.logical_key)
+    if not isinstance(value, str):
+        raise InvalidObjRefError(f"Invalid scoped ref pattern input {value!r}")
+    stripped = value.strip()
+    if not stripped:
+        raise InvalidObjRefError(f"Invalid ref pattern {value!r}: must be a non-empty string")
+    if "://" in stripped:
+        return ScopedRefPattern.from_uri(stripped)
+    if "\\" in stripped or stripped.startswith("/"):
+        raise InvalidObjRefError(f"Unsafe ref pattern {value!r}: leading '/' and '\\\\' are forbidden")
+    while stripped.startswith("./"):
+        stripped = stripped[2:]
+    if stripped.endswith("/") and len(stripped) > 1:
+        stripped = stripped.rstrip("/")
+    return ScopedRefPattern(backend=default_backend, mount=default_mount, pattern=stripped)
 
 
 def _norm_pattern_key(raw: str, *, case_insensitive: bool) -> str:
@@ -561,26 +683,55 @@ def _pattern_overlap(a: str, b: str, *, case_insensitive: bool = False) -> bool:
         return True
     if has_glob_b and fnmatch.fnmatchcase(pa, pb):
         return True
-    if has_glob_a:
+    # Only fall back to static-prefix overlap when BOTH sides are globs so a
+    # concrete file like ``framework/README.md`` never falsely matches ``framework/*.py``.
+    if has_glob_a and has_glob_b:
         prefix_a = pa.split("*", 1)[0].split("?", 1)[0].split("[", 1)[0].rstrip("/")
-        if prefix_a and (pb == prefix_a or pb.startswith(prefix_a + "/")):
-            return True
-    if has_glob_b:
         prefix_b = pb.split("*", 1)[0].split("?", 1)[0].split("[", 1)[0].rstrip("/")
-        if prefix_b and (pa == prefix_b or pa.startswith(prefix_b + "/")):
+        if prefix_a and (prefix_b == prefix_a or prefix_b.startswith(prefix_a + "/")):
+            return True
+        if prefix_b and (prefix_a == prefix_b or prefix_a.startswith(prefix_b + "/")):
             return True
     return False
 
 
+def pattern_matches_ref(
+    candidate: ObjRef | ScopedRefPattern,
+    pattern: ObjRef | ScopedRefPattern,
+    *,
+    case_insensitive: bool | None = None,
+) -> bool:
+    """Return True iff concrete ``candidate`` matches ``pattern`` within the same ``(backend, mount)``.
+
+    Unlike symmetric :func:`refs_overlap`, treats only ``pattern`` as a glob so
+    literal brackets in filenames (e.g. ``app/[id]/page.tsx``) are never
+    misinterpreted as character classes.
+    """
+    if not isinstance(candidate, (ObjRef, ScopedRefPattern)) or not isinstance(pattern, (ObjRef, ScopedRefPattern)):
+        raise TypeError("pattern_matches_ref requires ObjRef or ScopedRefPattern instances")
+    if (candidate.backend, candidate.mount) != (pattern.backend, pattern.mount):
+        return False
+    ci = bool(case_insensitive)
+    cand = _norm_pattern_key(candidate.logical_key, case_insensitive=ci)
+    pat = _norm_pattern_key(pattern.logical_key, case_insensitive=ci)
+    if not cand or not pat:
+        return False
+    if cand == pat or cand.startswith(pat + "/"):
+        return True
+    if any(ch in pat for ch in "*?["):
+        return fnmatch.fnmatchcase(cand, pat)
+    return False
+
+
 def refs_overlap(
-    ref_a: ObjRef,
-    ref_b: ObjRef,
+    ref_a: ObjRef | ScopedRefPattern,
+    ref_b: ObjRef | ScopedRefPattern,
     *,
     case_insensitive: bool | None = None,
 ) -> bool:
     """Return True iff ``ref_a`` and ``ref_b`` overlap within the SAME ``(backend, mount)``."""
-    if not isinstance(ref_a, ObjRef) or not isinstance(ref_b, ObjRef):
-        raise TypeError("refs_overlap requires ObjRef instances")
+    if not isinstance(ref_a, (ObjRef, ScopedRefPattern)) or not isinstance(ref_b, (ObjRef, ScopedRefPattern)):
+        raise TypeError("refs_overlap requires ObjRef or ScopedRefPattern instances")
     if (ref_a.backend, ref_a.mount) != (ref_b.backend, ref_b.mount):
         return False
     return _pattern_overlap(
@@ -607,55 +758,62 @@ def scoped_paths_overlap(
 
 
 def normalize_owns_refs(
-    items: Sequence[ObjRef | str],
+    items: Sequence[ObjRef | ScopedRefPattern | str],
     *,
     default_backend: str = DEFAULT_BACKEND,
     default_mount: str = DEFAULT_MOUNT,
-) -> list[ObjRef]:
-    """Normalize a sequence of paths, URIs, or ``ObjRef`` objects into deduplicated sorted ``ObjRef`` list."""
-    seen: set[ObjRef] = set()
-    out: list[ObjRef] = []
+) -> list[ObjRef | ScopedRefPattern]:
+    """Normalize paths, globs, URIs, or ref objects into a deduplicated sorted list.
+
+    Returns strict :class:`ObjRef` instances for keys matching the strict key
+    regex and :class:`ScopedRefPattern` instances for glob wildcards or valid
+    repository filenames containing spaces, parentheses, ``@``, ``+``, etc.
+    """
+    seen: set[tuple[str, str, str]] = set()
+    out: list[ObjRef | ScopedRefPattern] = []
     for raw in items:
         if isinstance(raw, ObjRef):
-            ref = raw
+            item: ObjRef | ScopedRefPattern = raw
+        elif isinstance(raw, ScopedRefPattern):
+            item = _coerce_ref_or_pattern(raw.backend, raw.mount, raw.pattern)
         elif isinstance(raw, str):
             stripped = raw.strip()
             if not stripped:
                 continue
-            if "://" not in stripped:
-                stripped = stripped.replace("\\", "/")
-                while stripped.startswith("./"):
-                    stripped = stripped[2:]
-                stripped = stripped.strip("/")
-                if not stripped:
-                    continue
-            ref = parse_obj_ref(stripped, default_backend=default_backend, default_mount=default_mount)
+            pat = parse_scoped_ref_pattern(
+                stripped,
+                default_backend=default_backend,
+                default_mount=default_mount,
+            )
+            item = _coerce_ref_or_pattern(pat.backend, pat.mount, pat.pattern)
         else:
             continue
-        if ref not in seen:
-            seen.add(ref)
-            out.append(ref)
+        key = (item.backend, item.mount, item.logical_key)
+        if key not in seen:
+            seen.add(key)
+            out.append(item)
     out.sort(key=lambda r: (r.backend, r.mount, r.logical_key))
     return out
 
 
 def overlapping_refs(
-    refs_a: Sequence[ObjRef | str],
-    refs_b: Sequence[ObjRef | str],
+    refs_a: Sequence[ObjRef | ScopedRefPattern | str],
+    refs_b: Sequence[ObjRef | ScopedRefPattern | str],
     *,
     default_backend: str = DEFAULT_BACKEND,
     default_mount: str = DEFAULT_MOUNT,
     case_insensitive: bool | None = None,
-) -> list[ObjRef]:
-    """Return deduplicated ``ObjRef`` entries from ``refs_a`` overlapping ``refs_b`` within equal mounts."""
+) -> list[ObjRef | ScopedRefPattern]:
+    """Return deduplicated ref/pattern entries from ``refs_a`` overlapping ``refs_b`` within equal mounts."""
     norm_a = normalize_owns_refs(refs_a, default_backend=default_backend, default_mount=default_mount)
     norm_b = normalize_owns_refs(refs_b, default_backend=default_backend, default_mount=default_mount)
-    hits: list[ObjRef] = []
-    seen: set[ObjRef] = set()
+    hits: list[ObjRef | ScopedRefPattern] = []
+    seen: set[tuple[str, str, str]] = set()
     for ra in norm_a:
         if any(refs_overlap(ra, rb, case_insensitive=case_insensitive) for rb in norm_b):
-            if ra not in seen:
-                seen.add(ra)
+            key = (ra.backend, ra.mount, ra.logical_key)
+            if key not in seen:
+                seen.add(key)
                 hits.append(ra)
     return hits
 
@@ -1409,11 +1567,11 @@ class GitChangeSetProvider:
         proof = _import_proof()
         return str(proof._resolve_approved_base_commit(self._repo_root, base_ref, head_ref))
 
-    def changed_refs(self, base_ref: str, head_ref: str = "HEAD") -> list[ObjRef]:
+    def changed_refs(self, base_ref: str, head_ref: str = "HEAD") -> list[ObjRef | ScopedRefPattern]:
         proof = _import_proof()
         paths = proof.collect_git_diff_paths(self._repo_root, base_ref, head_ref)
         return [
-            ObjRef(backend=self._backend_id, mount=self._mount_id, logical_key=p)
+            _coerce_ref_or_pattern(self._backend_id, self._mount_id, p)
             for p in paths
         ]
 
@@ -1421,7 +1579,7 @@ class GitChangeSetProvider:
         proof = _import_proof()
         return proof._collect_git_diff_line_count(self._repo_root, base_ref, head_ref)
 
-    def read_blob(self, revision: str, ref: ObjRef) -> bytes | None:
+    def read_blob(self, revision: str, ref: ObjRef | ScopedRefPattern) -> bytes | None:
         proof = _import_proof()
         safe_rev = proof._validate_git_ref(revision, label="revision")
         proc = proof._run_git(self._repo_root, ["show", f"{safe_rev}:{ref.logical_key}"], timeout=10.0)
@@ -1442,7 +1600,7 @@ class GitChangeSetProvider:
 
     def compute_owned_digest(
         self,
-        owns_refs: Sequence[ObjRef | str],
+        owns_refs: Sequence[ObjRef | ScopedRefPattern | str],
         *,
         revision: str | None = None,
         case_insensitive: bool = False,
@@ -1450,12 +1608,21 @@ class GitChangeSetProvider:
         proof = _import_proof()
         rel_paths: list[str] = []
         for item in owns_refs:
-            if isinstance(item, ObjRef):
+            if isinstance(item, (ObjRef, ScopedRefPattern)):
                 if (item.backend, item.mount) != (self._backend_id, self._mount_id):
                     continue
                 rel_paths.append(item.logical_key)
-            else:
-                rel_paths.append(str(item))
+            elif isinstance(item, str):
+                if not item.strip():
+                    continue
+                pat = parse_scoped_ref_pattern(
+                    item,
+                    default_backend=self._backend_id,
+                    default_mount=self._mount_id,
+                )
+                if (pat.backend, pat.mount) != (self._backend_id, self._mount_id):
+                    continue
+                rel_paths.append(pat.logical_key)
         return proof.compute_owned_files_sha256(
             self._repo_root,
             rel_paths,
@@ -1761,6 +1928,25 @@ class StoreBackedSnapshotProvider:
         }
 
 
+_MAX_LEDGER_CAS_RETRIES = 8
+
+
+def _encode_ledger_blob(data: bytes) -> dict[str, str]:
+    """Encode arbitrary raw blob bytes losslessly for JSON ledger persistence."""
+    return {"content_b64": base64.b64encode(data).decode("ascii")}
+
+
+def _decode_ledger_blob(entry: Any) -> bytes:
+    """Decode tagged base64, tagged text, or legacy string ledger blob entries."""
+    if isinstance(entry, Mapping):
+        if "content_b64" in entry:
+            return base64.b64decode(str(entry["content_b64"]).encode("ascii"), validate=True)
+        if "content" in entry:
+            return str(entry["content"]).encode("utf-8")
+        raise StorageError("Corrupt ledger blob entry: missing 'content_b64' or 'content'")
+    return str(entry).encode("utf-8")
+
+
 class StoreBackedChangeSetProvider:
     """Non-Git :class:`ChangeSetProvider` backed by an :class:`ArtifactStoreProvider` revision ledger."""
 
@@ -1784,25 +1970,37 @@ class StoreBackedChangeSetProvider:
             logical_key=NON_GIT_REVISION_LEDGER_KEY,
         )
 
-    def _load_ledger(self) -> list[dict[str, Any]]:
+    def _load_ledger_with_version(self) -> tuple[list[dict[str, Any]], str | None]:
         try:
             res = self._store.read(self._ledger_ref, viewer=self._viewer)
-        except Exception:
-            return []
+        except (ArtifactNotFoundError, FileNotFoundError):
+            return [], None
         if not isinstance(res, Readable):
-            return []
+            raise StorageError(
+                f"Revision ledger {self._ledger_ref.uri} is not readable by current viewer"
+            )
         try:
             raw = json.loads(res.as_text())
-        except (ValueError, TypeError):
-            return []
+        except (ValueError, TypeError) as exc:
+            raise StorageError(f"Corrupt revision ledger {self._ledger_ref.uri}: {exc}") from exc
         revs = raw.get("revisions") if isinstance(raw, dict) else None
-        return [dict(r) for r in revs if isinstance(r, Mapping)] if isinstance(revs, list) else []
+        if not isinstance(revs, list):
+            raise StorageError(f"Corrupt revision ledger {self._ledger_ref.uri}: missing 'revisions' list")
+        return [dict(r) for r in revs if isinstance(r, Mapping)], res.version_token
 
-    def _save_ledger(self, revisions: list[dict[str, Any]]) -> None:
+    def _load_ledger(self) -> list[dict[str, Any]]:
+        try:
+            revs, _version = self._load_ledger_with_version()
+            return revs
+        except Exception:
+            return []
+
+    def _save_ledger(self, revisions: list[dict[str, Any]], *, expected_version: str | None = None) -> None:
+        eff_expected = CREATE_IF_ABSENT if expected_version is None else expected_version
         self._store.write_cas(
             self._ledger_ref,
             json.dumps({"version": 1, "revisions": revisions}, sort_keys=True, indent=2),
-            expected_version=UNCONDITIONAL,
+            expected_version=eff_expected,
             scope_id=self._scope_id,
             mode=0o600,
         )
@@ -1812,49 +2010,68 @@ class StoreBackedChangeSetProvider:
         revision_id: str | None = None,
         *,
         parent_revision: str | None = None,
-        changed_refs: Sequence[ObjRef | str] = (),
+        changed_refs: Sequence[ObjRef | ScopedRefPattern | str] = (),
         blobs: Mapping[str, bytes | str] | None = None,
         line_count: int = 0,
         policy: Mapping[str, Any] | None = None,
     ) -> str:
-        """Append an immutable revision entry to the store-backed revision ledger."""
-        revs = self._load_ledger()
-        seq = len(revs) + 1
-        rev_id = str(revision_id or f"rev-{seq}").strip()
-        if not rev_id or ":" in rev_id:
-            raise ValueError(f"Invalid revision_id {rev_id!r} (must be non-empty and colon-free)")
-        if any(r.get("revision_id") == rev_id for r in revs):
-            raise ValueError(f"Revision {rev_id!r} already exists in ledger")
-        parent = parent_revision if parent_revision is not None else (revs[-1]["revision_id"] if revs else None)
-        norm_changed = [r.uri for r in normalize_owns_refs(changed_refs, default_backend=self._backend_id, default_mount=self._mount_id)]
-        encoded_blobs: dict[str, str] = {}
+        """Append an immutable revision entry to the store-backed revision ledger via bounded CAS retry."""
+        norm_changed = [
+            r.uri
+            for r in normalize_owns_refs(
+                changed_refs,
+                default_backend=self._backend_id,
+                default_mount=self._mount_id,
+            )
+        ]
+        encoded_blobs: dict[str, dict[str, str]] = {}
         if blobs:
             for k, v in blobs.items():
-                ref = parse_obj_ref(k, default_backend=self._backend_id, default_mount=self._mount_id)
-                data = v if isinstance(v, bytes) else str(v).encode("utf-8")
-                encoded_blobs[ref.uri] = data.decode("utf-8", errors="replace")
-        # Snapshot carries forward parent blobs and overlays updated blobs.
-        merged_blobs: dict[str, str] = {}
-        if parent:
-            parent_rec = next((r for r in revs if r.get("revision_id") == parent), None)
-            if parent_rec and isinstance(parent_rec.get("blobs"), dict):
-                merged_blobs.update(parent_rec["blobs"])
-        merged_blobs.update(encoded_blobs)
+                pat = parse_scoped_ref_pattern(
+                    k,
+                    default_backend=self._backend_id,
+                    default_mount=self._mount_id,
+                )
+                data = v if isinstance(v, (bytes, bytearray)) else str(v).encode("utf-8")
+                encoded_blobs[pat.uri] = _encode_ledger_blob(bytes(data))
 
-        revs.append(
-            {
-                "revision_id": rev_id,
-                "parent_revision": parent,
-                "seq": seq,
-                "created_at_epoch": time.time(),
-                "changed_refs": norm_changed,
-                "line_count": max(0, int(line_count)),
-                "blobs": merged_blobs,
-                "policy": dict(policy) if isinstance(policy, Mapping) else None,
-            }
-        )
-        self._save_ledger(revs)
-        return rev_id
+        last_err: VersionConflictError | None = None
+        for _attempt in range(_MAX_LEDGER_CAS_RETRIES):
+            revs, current_version = self._load_ledger_with_version()
+            seq = len(revs) + 1
+            rev_id = str(revision_id or f"rev-{seq}").strip()
+            if not rev_id or ":" in rev_id:
+                raise ValueError(f"Invalid revision_id {rev_id!r} (must be non-empty and colon-free)")
+            if any(r.get("revision_id") == rev_id for r in revs):
+                raise ValueError(f"Revision {rev_id!r} already exists in ledger")
+            parent = parent_revision if parent_revision is not None else (revs[-1]["revision_id"] if revs else None)
+            # Snapshot carries forward parent blobs and overlays updated blobs.
+            merged_blobs: dict[str, Any] = {}
+            if parent:
+                parent_rec = next((r for r in revs if r.get("revision_id") == parent), None)
+                if parent_rec and isinstance(parent_rec.get("blobs"), dict):
+                    merged_blobs.update(parent_rec["blobs"])
+            merged_blobs.update(encoded_blobs)
+
+            revs.append(
+                {
+                    "revision_id": rev_id,
+                    "parent_revision": parent,
+                    "seq": seq,
+                    "created_at_epoch": time.time(),
+                    "changed_refs": norm_changed,
+                    "line_count": max(0, int(line_count)),
+                    "blobs": merged_blobs,
+                    "policy": dict(policy) if isinstance(policy, Mapping) else None,
+                }
+            )
+            try:
+                self._save_ledger(revs, expected_version=current_version)
+                return rev_id
+            except VersionConflictError as exc:
+                last_err = exc
+        assert last_err is not None
+        raise last_err
 
     def _find_rev(self, rev: str) -> dict[str, Any] | None:
         revs = self._load_ledger()
@@ -1901,15 +2118,17 @@ class StoreBackedChangeSetProvider:
             cursor = by_id.get(str(parent)) if parent else None
         return []
 
-    def changed_refs(self, base_ref: str, head_ref: str = "HEAD") -> list[ObjRef]:
+    def changed_refs(self, base_ref: str, head_ref: str = "HEAD") -> list[ObjRef | ScopedRefPattern]:
         chain = self._revisions_between(base_ref, head_ref)
-        seen: set[ObjRef] = set()
-        out: list[ObjRef] = []
+        seen: set[tuple[str, str, str]] = set()
+        out: list[ObjRef | ScopedRefPattern] = []
         for rev in chain:
             for uri in rev.get("changed_refs") or []:
-                ref = ObjRef.from_uri(str(uri))
-                if ref not in seen:
-                    seen.add(ref)
+                pat = parse_scoped_ref_pattern(str(uri))
+                ref = _coerce_ref_or_pattern(pat.backend, pat.mount, pat.pattern)
+                key = (ref.backend, ref.mount, ref.logical_key)
+                if key not in seen:
+                    seen.add(key)
                     out.append(ref)
         out.sort(key=lambda r: (r.backend, r.mount, r.logical_key))
         return out
@@ -1929,13 +2148,13 @@ class StoreBackedChangeSetProvider:
             return None
         return sum(int(r.get("line_count") or 0) for r in chain)
 
-    def read_blob(self, revision: str, ref: ObjRef) -> bytes | None:
+    def read_blob(self, revision: str, ref: ObjRef | ScopedRefPattern) -> bytes | None:
         rec = self._find_rev(revision)
         if rec is None:
             return None
         blobs = rec.get("blobs") or {}
         if ref.uri in blobs:
-            return str(blobs[ref.uri]).encode("utf-8")
+            return _decode_ledger_blob(blobs[ref.uri])
         return None
 
     def is_ancestor(self, ancestor_rev: str, descendant_rev: str) -> bool:
@@ -1961,7 +2180,7 @@ class StoreBackedChangeSetProvider:
 
     def compute_owned_digest(
         self,
-        owns_refs: Sequence[ObjRef | str],
+        owns_refs: Sequence[ObjRef | ScopedRefPattern | str],
         *,
         revision: str | None = None,
         case_insensitive: bool = False,
@@ -1980,9 +2199,10 @@ class StoreBackedChangeSetProvider:
         blobs = rec.get("blobs") or {}
         matched: list[tuple[str, bytes]] = []
         for uri in sorted(blobs.keys()):
-            ref = ObjRef.from_uri(uri)
-            if any(refs_overlap(ref, pat, case_insensitive=case_insensitive) for pat in norm_owns):
-                matched.append((ref.logical_key, str(blobs[uri]).encode("utf-8")))
+            pat_entry = parse_scoped_ref_pattern(uri)
+            ref = _coerce_ref_or_pattern(pat_entry.backend, pat_entry.mount, pat_entry.pattern)
+            if any(pattern_matches_ref(ref, pat, case_insensitive=case_insensitive) for pat in norm_owns):
+                matched.append((ref.logical_key, _decode_ledger_blob(blobs[uri])))
         if not matched:
             return "sha256:empty"
         h = hashlib.sha256()
@@ -2045,6 +2265,7 @@ __all__ = [
     "NON_GIT_REVISION_LEDGER_KEY",
     "NON_GIT_SNAPSHOT_PREFIX",
     "RemoteGitCasLeaseAdapter",
+    "ScopedRefPattern",
     "SnapshotDiffStat",
     "SnapshotProvider",
     "SnapshotRecord",
@@ -2063,6 +2284,9 @@ __all__ = [
     "evaluate_multi_mount_lease_gate",
     "normalize_owns_refs",
     "overlapping_refs",
+    "parse_scoped_ref_pattern",
+    "pattern_matches_ref",
     "refs_overlap",
     "scoped_paths_overlap",
+    "validate_ref_pattern",
 ]

@@ -102,6 +102,12 @@ def test_sqlite_local_protocols_capabilities_and_no_generic_delete(tmp_path: Pat
         assert wcaps.supports_branches is False
         assert wcaps.supports_signed_commits is False
 
+        assert store.backend_id == "sqlite_local"
+        assert leases.backend_id == "sqlite_local"
+        assert leases.mount_id == store.mount_id
+        assert leases.clock_skew_margin_s == sq.DEFAULT_CLOCK_SKEW_MARGIN_S
+        assert leases.workspace_capabilities() == wcaps
+
         lcaps = leases.capabilities()
         assert lcaps == cl.LeaseCapabilities(
             supports_fencing_tokens=True,
@@ -155,6 +161,21 @@ def test_sqlite_local_rejects_symlinks_on_dir_db_and_sidecars(tmp_path: Path) ->
     os.symlink(target_dir, link_dir)
     with pytest.raises(cs.PathEscapeError):
         sq.SqliteLocalStore(mount_id="badlink", repo_root=repo)
+
+    # Intermediate symlink inside repo_root pointing outside (uncreated leaf).
+    repo_sym = tmp_path / "repo_sym"
+    (repo_sym / ".cns-local").mkdir(parents=True)
+    os.symlink(target_dir, repo_sym / ".cns-local" / "mounts")
+    with pytest.raises(cs.PathEscapeError):
+        sq.SqliteLocalStore(mount_id="escape_m", repo_root=repo_sym)
+    assert not (target_dir / "escape_m").exists()
+
+    # Intermediate symlink along an external db_dir path (uncreated leaf).
+    ext_sym_parent = tmp_path / "ext_sym_parent"
+    os.symlink(target_dir, ext_sym_parent)
+    with pytest.raises(cs.PathEscapeError):
+        sq.SqliteLocalStore(mount_id="ext_escape", db_dir=ext_sym_parent / "new_sub")
+    assert not (target_dir / "new_sub").exists()
 
     # Symlinked state.sqlite.
     db_dir = tmp_path / "good_dir"
@@ -480,8 +501,8 @@ def test_server_clock_ttl_expiry_revoke_fencing_and_doctor_dispatch(
         assert rec.fencing_token == 1
         assert rec.status == "active"
 
-        # Verify SQLite server clock governs expiry even when Python time.time() == 1.0.
-        time.sleep(2.1)
+        # Verify SQLite server clock + skew margin govern expiry even when Python time.time() == 1.0.
+        time.sleep(3.2)
         expired_view = leases.inspect(ref)
         assert expired_view is not None
         assert expired_view.status == "expired"
@@ -692,3 +713,113 @@ def test_default_git_plain_startup_imports_zero_sqlite3(tmp_path: Path) -> None:
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
     assert "NO_SQLITE_OK" in proc.stdout
+
+
+def test_sqlite_local_list_refs_escapes_sql_like_wildcards(tmp_path: Path) -> None:
+    store = _make_store(tmp_path, mount_id="likeesc")
+    viewer = cs.ViewerContext.local_cli()
+    try:
+        target = cs.ObjRef(
+            backend="sqlite_local",
+            mount="likeesc",
+            logical_key="specs/EPIC_055_SUB/_cns/work/S1-01.md",
+        )
+        lookalike = cs.ObjRef(
+            backend="sqlite_local",
+            mount="likeesc",
+            logical_key="specs/EPICX055YSUB/Zcns/work/S9-99.md",
+        )
+        nested = cs.ObjRef(
+            backend="sqlite_local",
+            mount="likeesc",
+            logical_key="specs/EPIC_055_SUB/_cns/work/sub/S2-01.md",
+        )
+        pct_exact = cs.ObjRef(
+            backend="sqlite_local",
+            mount="likeesc",
+            logical_key="notes/100pct/a.md",
+        )
+        store.write_cas(target, "ok", expected_version=cs.CREATE_IF_ABSENT, scope_id="repo_private")
+        store.write_cas(lookalike, "leak", expected_version=cs.CREATE_IF_ABSENT, scope_id="repo_private")
+        store.write_cas(nested, "nested", expected_version=cs.CREATE_IF_ABSENT, scope_id="repo_private")
+        store.write_cas(pct_exact, "pct", expected_version=cs.CREATE_IF_ABSENT, scope_id="repo_private")
+
+        listed = store.list_refs("specs/EPIC_055_SUB/_cns/work", recursive=False, viewer=viewer)
+        assert [e.ref.logical_key for e in listed] == ["specs/EPIC_055_SUB/_cns/work/S1-01.md"]
+
+        listed_rec = store.list_refs("specs/EPIC_055_SUB/_cns/work", recursive=True, viewer=viewer)
+        assert [e.ref.logical_key for e in listed_rec] == [
+            "specs/EPIC_055_SUB/_cns/work/S1-01.md",
+            "specs/EPIC_055_SUB/_cns/work/sub/S2-01.md",
+        ]
+
+        assert store.list_refs("notes/%", recursive=True, viewer=viewer) == []
+    finally:
+        store.close()
+
+
+def test_sqlite_local_lease_clock_skew_margin_prevents_early_steal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _make_store(tmp_path, mount_id="skewdb")
+    try:
+        with pytest.raises(ValueError):
+            store.lease_provider(clock_skew_margin_s=-1)
+        with pytest.raises(ValueError):
+            store.lease_provider(clock_skew_margin_s=True)  # type: ignore[arg-type]
+
+        leases = store.lease_provider(clock_skew_margin_s=2)
+        ref = cs.ObjRef(backend="sqlite_local", mount="skewdb", logical_key="cards/S-01.md")
+        fake_now = {"t": 100}
+        monkeypatch.setattr(leases, "_server_now_epoch", lambda _conn: fake_now["t"])
+
+        rec = leases.acquire(ref, holder="w1", ttl_s=10, expected_epoch=1)
+        assert rec.expires_at_epoch == 110.0
+
+        # At t == expires (110) and t == expires + skew (112): still active, no early steal.
+        for t_inside in (110, 111, 112):
+            fake_now["t"] = t_inside
+            assert leases.inspect(ref).status == "active"  # type: ignore[union-attr]
+            assert leases.fence_check(ref, holder="w1", fencing_token=1).allowed is True
+            with pytest.raises(cl.LeaseConflictError):
+                leases.acquire(ref, holder="w2", ttl_s=10, expected_epoch=2)
+
+        # At t > expires + skew (113): cleanly expired and eligible for takeover.
+        fake_now["t"] = 113
+        assert leases.inspect(ref).status == "expired"  # type: ignore[union-attr]
+        verdict = leases.fence_check(ref, holder="w1", fencing_token=1)
+        assert verdict.allowed is False
+        assert verdict.code == "deny_expired_ttl"
+        with pytest.raises(cl.LeaseConflictError):
+            leases.renew(ref, holder="w1", fencing_token=1, ttl_s=10)
+
+        rec2 = leases.acquire(ref, holder="w2", ttl_s=10, expected_epoch=2)
+        assert rec2.fencing_token == 2
+        assert rec2.holder == "w2"
+    finally:
+        store.close()
+
+
+def test_sqlite_local_changeset_glob_owns_refs(tmp_path: Path) -> None:
+    store = _make_store(tmp_path, mount_id="globdb")
+    try:
+        r1 = cs.ObjRef(backend="sqlite_local", mount="globdb", logical_key="framework/alpha.py")
+        r2 = cs.ObjRef(backend="sqlite_local", mount="globdb", logical_key="framework/beta.py")
+        r3 = cs.ObjRef(backend="sqlite_local", mount="globdb", logical_key="docs/guide.md")
+        store.write_cas(r1, "a = 1\n", expected_version=cs.CREATE_IF_ABSENT, scope_id="repo_private")
+        store.write_cas(r2, "b = 2\n", expected_version=cs.CREATE_IF_ABSENT, scope_id="repo_private")
+        store.write_cas(r3, "# doc\n", expected_version=cs.CREATE_IF_ABSENT, scope_id="repo_private")
+
+        cs_prov = store.changeset_provider()
+        d_glob = cs_prov.compute_owned_digest(["framework/*.py"])
+        d_uri_glob = cs_prov.compute_owned_digest(["cns://sqlite_local/globdb/framework/*.py"])
+        d_explicit = cs_prov.compute_owned_digest([r1, r2])
+        assert d_glob is not None and d_glob.startswith("sha256:") and d_glob != "sha256:empty"
+        assert d_glob == d_uri_glob == d_explicit
+        assert cs_prov.compute_owned_digest(["cns://sqlite_local/other_mount/framework/*.py"]) == "sha256:empty"
+
+        # Malformed URI schemes still fail closed.
+        with pytest.raises(cs.InvalidObjRefError):
+            cs_prov.compute_owned_digest(["https://example.com/foo.py"])
+    finally:
+        store.close()

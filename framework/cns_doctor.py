@@ -28,7 +28,7 @@ import time
 from datetime import date, datetime, timezone
 from pathlib import Path
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Mapping
 
 try:
     from _atomic import atomic_write_text
@@ -231,13 +231,38 @@ def _store_read_text(
     except OSError:
         eff_root = path.parent.resolve()
     reg = cs.StoreRegistry.for_repo(eff_root)
-    ref = reg.to_ref(path, repo_root=eff_root, for_write=False)
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
-    res = reg.get_provider(ref.mount).read(ref, viewer=eff_viewer, max_bytes=max_bytes)
-    readable = cs.unwrap_readable(res)
-    if errors == "strict":
-        return readable.as_text()
-    return readable.as_bytes().decode("utf-8", errors=errors)
+    try:
+        ref = reg.to_ref(path, repo_root=eff_root, for_write=False)
+        res = reg.get_provider(ref.mount).read(ref, viewer=eff_viewer, max_bytes=max_bytes)
+        readable = cs.unwrap_readable(res)
+        if errors == "strict":
+            return readable.as_text()
+        return readable.as_bytes().decode("utf-8", errors=errors)
+    except cs.InvalidObjRefError:
+        gp = reg.get_provider(cs.DEFAULT_MOUNT)
+        if not hasattr(gp, "read_local_path_bounded"):
+            raise
+        raw, _trunc = gp.read_local_path_bounded(path, viewer=eff_viewer, max_bytes=max_bytes)
+        return raw.decode("utf-8", errors=errors)
+    except cs.StorageError as exc:
+        if isinstance(
+            exc,
+            (
+                cs.ArtifactLockedError,
+                cs.ArtifactRedactedError,
+                cs.PathEscapeError,
+                cs.ArtifactNotFoundError,
+            ),
+        ):
+            raise
+        if "exceeds max_bytes=" not in str(exc):
+            raise
+        gp = reg.get_provider(cs.DEFAULT_MOUNT)
+        if not hasattr(gp, "read_local_path_bounded"):
+            raise
+        raw, _trunc = gp.read_local_path_bounded(path, viewer=eff_viewer, max_bytes=max_bytes)
+        return raw.decode("utf-8", errors=errors)
 
 
 def _store_write_text(
@@ -360,9 +385,14 @@ def _collect_configured_mount_ttl_leases(
     return collected
 
 
-def _write_json_0600(path: Path, payload: dict[str, Any]) -> None:
+def _write_json_0600(
+    path: Path,
+    payload: dict[str, Any],
+    *,
+    repo_root: Path | None = None,
+) -> None:
     text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    _store_write_text(path, text, mode=0o600)
+    _store_write_text(path, text, repo_root=repo_root, mode=0o600)
     try:
         os.chmod(path, 0o600)
     except OSError:
@@ -435,7 +465,7 @@ def ack_doctor_version(
         "reason": str(reason or "acked"),
         "acked_at_utc": _utc_iso(),
     }
-    _write_json_0600(watermark_path(root), record)
+    _write_json_0600(watermark_path(root), record, repo_root=root)
     return record
 
 
@@ -546,13 +576,15 @@ def _apply_gitignore_fix(repo_root: Path, missing: list[str]) -> list[str]:
 def _find_stale_eos_version_refs(
     path: Path,
     current_version: str,
+    *,
+    repo_root: Path | None = None,
 ) -> list[tuple[int, str, str]]:
     """Return ``[(lineno, stale_ver, excerpt), ...]`` for outdated EOS version callouts in a rule file."""
     cur_sv = parse_semver(current_version)
     if cur_sv is None:
         return []
     try:
-        text = _store_read_text(path, errors="replace")
+        text = _store_read_text(path, repo_root=repo_root, errors="replace")
     except OSError:
         return []
 
@@ -755,10 +787,14 @@ _CARD_SKIP_DIRS = frozenset({
 })
 
 
-def _parse_card_frontmatter_light(path: Path) -> dict[str, str]:
+def _parse_card_frontmatter_light(
+    path: Path,
+    *,
+    repo_root: Path | None = None,
+) -> dict[str, str]:
     """Pure-stdlib front-matter scalar reader for fast DOC-06 orphan-card scanning."""
     try:
-        text = _store_read_text(path, errors="replace")
+        text = _store_read_text(path, repo_root=repo_root, errors="replace")
     except OSError:
         return {}
     lines = text.splitlines()
@@ -819,7 +855,7 @@ def _scan_forgotten_open_cards(root: Path, *, stale_days: int = 7) -> list[dict[
         for cf in sorted(work_dir.glob("*.md")):
             if cf.is_symlink():
                 continue
-            m = _parse_card_frontmatter_light(cf)
+            m = _parse_card_frontmatter_light(cf, repo_root=root)
             if not m:
                 continue
             cid = m.get("id") or cf.stem
@@ -4840,7 +4876,7 @@ def run_doctor(
     # Check repo instruction files for stale EOS version strings (major/minor behind current)
     for rf in cns_rules_lint._discover_repo_rule_files(root):
         rel = rf.relative_to(root).as_posix()
-        stale_hits = _find_stale_eos_version_refs(rf, installed_ver)
+        stale_hits = _find_stale_eos_version_refs(rf, installed_ver, repo_root=root)
         if not stale_hits:
             continue
         try:
@@ -5611,7 +5647,40 @@ def run_doctor(
     # 17. Stale Git lockfiles, stuck mid-op markers, broken worktree gitdirs, dead claim PIDs (DOC-18)
     #     NOTE: fix_stale_locks MUST NEVER be enabled by generic fix=True.
     eff_ttl_leases = list(ttl_leases) if ttl_leases is not None else []
-    eff_ttl_leases.extend(_collect_configured_mount_ttl_leases(root))
+    _seen_lease_keys: set[tuple[str, str]] = set()
+    for _item in eff_ttl_leases:
+        _res_obj = _item.get("resource") if isinstance(_item, Mapping) else getattr(_item, "resource", None)
+        if isinstance(_item, Mapping):
+            _mk = str(_item.get("mount") or _item.get("mount_id") or getattr(_res_obj, "mount", "") or "")
+            _rk = str(
+                getattr(_res_obj, "logical_key", None)
+                or _item.get("resource_id")
+                or (_res_obj if isinstance(_res_obj, str) else "")
+                or ""
+            )
+        else:
+            _mk = str(getattr(_res_obj, "mount", None) or getattr(_item, "mount_id", "") or "")
+            _rk = str(getattr(_res_obj, "logical_key", None) or getattr(_item, "resource_id", "") or "")
+        if (_mk, _rk) != ("", ""):
+            _seen_lease_keys.add((_mk, _rk))
+    for _disc in _collect_configured_mount_ttl_leases(root):
+        _res_obj = _disc.get("resource") if isinstance(_disc, Mapping) else getattr(_disc, "resource", None)
+        if isinstance(_disc, Mapping):
+            _mk = str(_disc.get("mount") or _disc.get("mount_id") or getattr(_res_obj, "mount", "") or "")
+            _rk = str(
+                getattr(_res_obj, "logical_key", None)
+                or _disc.get("resource_id")
+                or (_res_obj if isinstance(_res_obj, str) else "")
+                or ""
+            )
+        else:
+            _mk = str(getattr(_res_obj, "mount", None) or getattr(_disc, "mount_id", "") or "")
+            _rk = str(getattr(_res_obj, "logical_key", None) or getattr(_disc, "resource_id", "") or "")
+        if (_mk, _rk) != ("", "") and (_mk, _rk) in _seen_lease_keys:
+            continue
+        if (_mk, _rk) != ("", ""):
+            _seen_lease_keys.add((_mk, _rk))
+        eff_ttl_leases.append(_disc)
     doc18_findings, doc18_fixes, workspace_friction_summary = _scan_workspace_friction_doc18(
         root,
         fix_stale_locks=bool(fix_stale_locks),

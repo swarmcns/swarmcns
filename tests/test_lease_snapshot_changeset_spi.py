@@ -627,7 +627,8 @@ def test_refs_cns_write_cutover_and_refs_eos_dual_read(tmp_path: Path) -> None:
     with pytest.raises(rl.LeaseConflictError):
         rl.acquire_remote_lease(repo, "EPIC_055_SUB", "LEGACY-1", holder="worker-b", remote="origin", remote_enabled=True)
 
-    # Expired legacy lease takeover writes canonical refs/cns/leases/* with bumped token (3 -> 4).
+    # Expired legacy lease takeover writes canonical refs/cns/leases/* with bumped token (3 -> 4)
+    # and atomically deletes legacy refs/eos/leases/*.
     takeover = rl.acquire_remote_lease(
         repo,
         "EPIC_055_SUB",
@@ -639,6 +640,204 @@ def test_refs_cns_write_cutover_and_refs_eos_dual_read(tmp_path: Path) -> None:
     )
     assert takeover["ref"] == "refs/cns/leases/EPIC_055_SUB/LEGACY-1"
     assert takeover["fencing_token"] == 4
+    legacy_after = _git(bare, "for-each-ref", "refs/eos/leases/EPIC_055_SUB/LEGACY-1")
+    assert legacy_after == ""
+    canon_after = _git(bare, "for-each-ref", "refs/cns/leases/EPIC_055_SUB/LEGACY-1")
+    assert canon_after != ""
+
+
+def test_glob_and_special_char_owns_refs_and_guard_scope(tmp_path: Path) -> None:
+    repo, _bare = _init_git_repo_with_bare_remote(tmp_path)
+
+    # Glob wildcards and valid repo filenames with spaces, (), @, +, [] normalize cleanly.
+    norm = csl.normalize_owns_refs(
+        [
+            "framework/*.py",
+            "cns://git_plain/default/framework/*.py",
+            "app/(auth)/page.tsx",
+            "pkg/@scope/index.ts",
+            "docs/Notes (2026).md",
+            "src/a+b.py",
+            "app/[id]/page.tsx",
+            "./framework/cns_guard.py",
+        ]
+    )
+    uris = [r.uri for r in norm]
+    assert "cns://git_plain/default/framework/*.py" in uris
+    assert uris.count("cns://git_plain/default/framework/*.py") == 1
+    assert "cns://git_plain/default/app/(auth)/page.tsx" in uris
+    assert "cns://git_plain/default/pkg/@scope/index.ts" in uris
+    assert "cns://git_plain/default/docs/Notes (2026).md" in uris
+    assert "cns://git_plain/default/src/a+b.py" in uris
+    assert "cns://git_plain/default/app/[id]/page.tsx" in uris
+    assert "cns://git_plain/default/framework/cns_guard.py" in uris
+
+    # Unsafe patterns remain strictly rejected.
+    for bad in ("../escape", "a/../b", "/etc/passwd", "a\\b", "bad\x00name", "cns://git_plain/default/../bad", "cns://git_plain/default/a\\b"):
+        with pytest.raises(cs.InvalidObjRefError):
+            csl.normalize_owns_refs([bad])
+
+    # Glob overlap matches matching concrete files without falsely matching sibling extensions.
+    hits = csl.overlapping_refs(["framework/cns_guard.py", "framework/README.md"], ["framework/*.py"])
+    assert [h.uri for h in hits] == ["cns://git_plain/default/framework/cns_guard.py"]
+    assert csl.overlapping_refs(["framework/*.py"], ["framework/sub/*.py"]) != []
+    assert csl.overlapping_refs(["cns://git_plain/other/framework/cns_guard.py"], ["framework/*.py"]) == []
+
+    # pattern_matches_ref treats literal brackets in candidate paths literally.
+    lit_cand = csl.parse_scoped_ref_pattern("app/[id]/other.tsx")
+    unrelated_pat = csl.parse_scoped_ref_pattern("app/i/other.tsx")
+    assert csl.pattern_matches_ref(lit_cand, unrelated_pat) is False
+    assert csl.pattern_matches_ref(lit_cand, lit_cand) is True
+
+    # cns_guard.check_staged_claim_scope supports glob owns_refs and special-char filenames.
+    ok_glob = cns_guard.check_staged_claim_scope(
+        repo,
+        ["framework/cns_guard.py"],
+        owns_refs=["framework/*.py"],
+    )
+    assert ok_glob["ok"] is True
+
+    denied_glob = cns_guard.check_staged_claim_scope(
+        repo,
+        ["framework/README.md"],
+        owns_refs=["framework/*.py"],
+    )
+    assert denied_glob["ok"] is False
+    assert "cns://git_plain/default/framework/README.md" in denied_glob["out_of_scope_paths"]
+
+    ok_special = cns_guard.check_staged_claim_scope(
+        repo,
+        ["docs/Notes (2026).md", "app/(auth)/page.tsx", "pkg/@scope/index.ts", "src/a+b.py"],
+        owns_refs=["docs/*.md", "app/(auth)/page.tsx", "pkg/@scope/*.ts", "src/a+b.py"],
+    )
+    assert ok_special["ok"] is True
+
+    bad_owns = cns_guard.check_staged_claim_scope(
+        repo,
+        ["framework/cns_guard.py"],
+        owns_refs=["../escape"],
+    )
+    assert bad_owns["ok"] is False
+
+    # GitChangeSetProvider handles spaces, (), @, +, and glob owns_refs + mount scoping.
+    base_rev = _git(repo, "rev-parse", "HEAD")
+    special_files = [
+        "docs/Notes (2026).md",
+        "app/(auth)/page.tsx",
+        "pkg/@scope/index.ts",
+        "src/a+b.py",
+    ]
+    for rel in special_files:
+        fp = repo / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text(f"content:{rel}\n", encoding="utf-8")
+    _git(repo, "add", *special_files)
+    _git(repo, "commit", "-m", "add special char paths")
+    head_rev = _git(repo, "rev-parse", "HEAD")
+
+    git_cs = csl.GitChangeSetProvider(repo)
+    changed = git_cs.changed_refs(base_rev, head_rev)
+    assert {r.logical_key for r in changed} == set(special_files)
+    digest_glob = git_cs.compute_owned_digest(["docs/*.md", "cns://sqlite_local/other/ignored.py"], revision=head_rev)
+    assert digest_glob is not None and digest_glob.startswith("sha256:") and digest_glob != "sha256:empty"
+    assert git_cs.compute_owned_digest(["cns://sqlite_local/other/docs/*.md"], revision=head_rev) == "sha256:empty"
+
+
+def test_store_backed_changeset_cas_retry_and_binary_blob_roundtrip() -> None:
+    class _ContendedStore(_InMemoryStore):
+        def __init__(self) -> None:
+            super().__init__(backend_id="mem_silo", mount_id="db1")
+            self.seen_expected_versions: list[Any] = []
+            self.inject_conflict_once = False
+
+        def write_cas(
+            self,
+            ref: cs.ObjRef,
+            content: bytes | str,
+            *,
+            expected_version: cs.ExpectedVersion,
+            scope_id: cs.ScopeId,
+            mode: int | None = None,
+            actor: str = "",
+        ) -> cs.WriteResult:
+            self.seen_expected_versions.append(expected_version)
+            assert expected_version != cs.UNCONDITIONAL
+            if self.inject_conflict_once:
+                self.inject_conflict_once = False
+                # Simulate a concurrent writer advancing the ledger first.
+                existing = self.items.get(ref.logical_key)
+                if existing is not None:
+                    cur = json.loads(existing[0])
+                    prev_blobs = dict(cur["revisions"][-1].get("blobs") or {})
+                    prev_blobs["cns://mem_silo/db1/cards/CONC.md"] = {"content": "concurrent"}
+                    cur["revisions"].append(
+                        {
+                            "revision_id": "rev-concurrent",
+                            "parent_revision": cur["revisions"][-1]["revision_id"],
+                            "seq": len(cur["revisions"]) + 1,
+                            "created_at_epoch": time.time(),
+                            "changed_refs": ["cns://mem_silo/db1/cards/CONC.md"],
+                            "line_count": 3,
+                            "blobs": prev_blobs,
+                            "policy": None,
+                        }
+                    )
+                    self._seq += 1
+                    self.items[ref.logical_key] = (json.dumps(cur), scope_id, mode, self._seq)
+                raise cs.VersionConflictError("simulated concurrent ledger update")
+            return super().write_cas(
+                ref,
+                content,
+                expected_version=expected_version,
+                scope_id=scope_id,
+                mode=mode,
+                actor=actor,
+            )
+
+    import hashlib
+
+    store = _ContendedStore()
+    cs_prov = csl.StoreBackedChangeSetProvider(store, mount_id="db1")
+
+    raw_bin = b"\x00\xff\xfe\x80PNG\r\n\x1a\n\x81\x90\xff\x7f"
+    bin_rel = "docs/Notes (2026).bin"
+    r1 = cs_prov.record_revision(
+        "rev-1",
+        changed_refs=[bin_rel],
+        blobs={bin_rel: raw_bin},
+        line_count=1,
+    )
+    assert r1 == "rev-1"
+    assert store.seen_expected_versions[0] == cs.CREATE_IF_ABSENT
+
+    # Trigger a single CAS conflict; record_revision must reload, re-sequence, and preserve both revisions.
+    store.inject_conflict_once = True
+    r2 = cs_prov.record_revision(
+        changed_refs=["cards/S2-02.md"],
+        blobs={"cards/S2-02.md": b"ok"},
+        line_count=4,
+    )
+    assert r2 == "rev-3"
+    assert cs_prov.is_ancestor("rev-1", "rev-concurrent") is True
+    assert cs_prov.is_ancestor("rev-concurrent", "rev-3") is True
+    assert isinstance(store.seen_expected_versions[1], str)
+    assert isinstance(store.seen_expected_versions[2], str)
+
+    # Lossless binary round-trip in read_blob and compute_owned_digest.
+    bin_pat = csl.parse_scoped_ref_pattern(bin_rel, default_backend="mem_silo", default_mount="db1")
+    assert cs_prov.read_blob("rev-1", bin_pat) == raw_bin
+    assert cs_prov.read_blob("rev-3", bin_pat) == raw_bin
+
+    expected_h = hashlib.sha256()
+    expected_h.update(bin_rel.encode("utf-8"))
+    expected_h.update(b"\x00")
+    expected_h.update(raw_bin)
+    expected_h.update(b"\x00")
+    assert cs_prov.compute_owned_digest(["docs/*.bin"], revision="rev-3") == f"sha256:{expected_h.hexdigest()}"
+
+    # Backwards-compatible decoding of tagged {"content": ...} entries.
+    conc_ref = cs.ObjRef("mem_silo", "db1", "cards/CONC.md")
+    assert cs_prov.read_blob("rev-concurrent", conc_ref) == b"concurrent"
 
 
 def test_doctor_fix_stale_locks_dispatches_by_lock_kind(tmp_path: Path) -> None:

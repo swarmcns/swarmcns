@@ -36,6 +36,7 @@ if __package__:
     from .cns_storage import (
         AppendResult,
         ArtifactEntry,
+        ArtifactLockedError,
         ArtifactMeta,
         ArtifactNotFoundError,
         CREATE_IF_ABSENT,
@@ -74,6 +75,7 @@ else:  # pragma: no cover - direct framework/ import path
     from cns_storage import (  # type: ignore[no-redef]
         AppendResult,
         ArtifactEntry,
+        ArtifactLockedError,
         ArtifactMeta,
         ArtifactNotFoundError,
         CREATE_IF_ABSENT,
@@ -239,11 +241,13 @@ def _infer_front_matter_scope(rel_posix: str, data: bytes) -> ScopeId | None:
             return normalize_scope_id(val_norm)
         if key_norm == "visibility":
             low = val_norm.lower()
-            if low == "private":
+            if low in ("private", "local_private"):
                 return SCOPE_LOCAL_PRIVATE
+            if low == "repo_private":
+                return SCOPE_REPO_PRIVATE
             if low == "public":
                 return SCOPE_PUBLIC
-        if key_norm in ("local_private", "private") and val_norm.lower() == "true":
+        if key_norm in ("is_private", "local_private", "private") and val_norm.lower() == "true":
             return SCOPE_LOCAL_PRIVATE
     return None
 
@@ -420,12 +424,13 @@ class GitPlainStore:
         scopes = self._load_scope_map_locked()
         base_scope = _default_scope_for_rel(logical_key, self._default_scope)
         fm_scope = _infer_front_matter_scope(logical_key, payload)
-        needs_persist = (
-            scope_id != base_scope
-            or (fm_scope is not None and fm_scope != scope_id)
-            or logical_key in scopes
-        )
-        if needs_persist and scopes.get(logical_key) != scope_id:
+        native_scope = fm_scope if fm_scope is not None else base_scope
+        if scope_id == native_scope:
+            if logical_key in scopes:
+                scopes.pop(logical_key, None)
+                self._persist_scope_map_locked()
+            return
+        if scopes.get(logical_key) != scope_id:
             scopes[logical_key] = scope_id
             self._persist_scope_map_locked()
 
@@ -439,16 +444,124 @@ class GitPlainStore:
             changed = True
         base_scope = _default_scope_for_rel(dst_key, self._default_scope)
         fm_scope = _infer_front_matter_scope(dst_key, dst_payload)
-        needs_dst = (
-            dst_scope != base_scope
-            or (fm_scope is not None and fm_scope != dst_scope)
-            or dst_key in scopes
-        )
-        if needs_dst and scopes.get(dst_key) != dst_scope:
+        dst_native_scope = fm_scope if fm_scope is not None else base_scope
+        if dst_scope == dst_native_scope:
+            if dst_key in scopes:
+                scopes.pop(dst_key, None)
+                changed = True
+        elif scopes.get(dst_key) != dst_scope:
             scopes[dst_key] = dst_scope
             changed = True
         if changed:
             self._persist_scope_map_locked()
+
+    def read_local_path_bounded(
+        self,
+        path: Path | str,
+        *,
+        viewer: ViewerContext,
+        max_bytes: int | None = None,
+    ) -> tuple[bytes, bool]:
+        """Read a local regular file confined to ``repo_root`` without ObjRef key regex limits.
+
+        Supports valid POSIX repository filenames containing spaces, parentheses,
+        ``@``, ``+``, or Unicode and files exceeding ``max_artifact_bytes`` by
+        truncating cleanly at ``max_bytes`` while enforcing lexical symlink
+        confinement, ``O_NOFOLLOW``, and fail-closed :class:`ViewerContext` scope
+        checks.
+        """
+        eff_max = self._caps.max_artifact_bytes if max_bytes is None else int(max_bytes)
+        if eff_max < 0:
+            raise StorageError(f"max_bytes must be non-negative, got {max_bytes!r}")
+
+        cand = Path(path).expanduser()
+        if not cand.is_absolute():
+            rel_path = cand
+            target = self._repo_root / rel_path
+        else:
+            rel_path_opt: Path | None = None
+            try:
+                rel_path_opt = cand.relative_to(self._repo_root)
+            except ValueError:
+                # Match an ancestor symlink outside repo_root (e.g. /var -> /private/var)
+                # without resolving any path component inside repo_root itself.
+                abs_cand = Path(os.path.abspath(str(cand)))
+                for ancestor in abs_cand.parents:
+                    try:
+                        if ancestor.resolve() == self._repo_root:
+                            rel_path_opt = abs_cand.relative_to(ancestor)
+                            break
+                    except OSError:
+                        continue
+            if rel_path_opt is None:
+                raise PathEscapeError(f"Path {cand} escapes repository root {self._repo_root}")
+            rel_path = rel_path_opt
+            target = self._repo_root / rel_path
+
+        _check_confined_lexical_path(self._repo_root, rel_path)
+        rel_posix = rel_path.as_posix()
+
+        if target.is_symlink():
+            raise PathEscapeError(f"Symlink target rejected: {target}")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(target), flags)
+        except FileNotFoundError as exc:
+            raise ArtifactNotFoundError(f"Artifact not found: {rel_posix}") from exc
+        except OSError as exc:
+            if getattr(exc, "errno", None) == errno.ELOOP:
+                raise PathEscapeError(f"Symlink traversal rejected: {target}") from exc
+            raise StorageError(f"Failed to open artifact {rel_posix}: {exc}") from exc
+
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise StorageError(f"Artifact {rel_posix} is not a regular file")
+            chunks: list[bytes] = []
+            total = 0
+            limit = eff_max + 1
+            while total < limit:
+                chunk = os.read(fd, min(65536, limit - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            buf = b"".join(chunks)
+            truncated = len(buf) > eff_max or st.st_size > eff_max
+            raw = buf[:eff_max] if truncated else buf
+
+            scope_head = buf
+            if (
+                len(scope_head) < 8192
+                and rel_posix.lower().endswith((".md", ".markdown"))
+                and st.st_size > len(scope_head)
+            ):
+                extra = os.read(fd, 8192 - len(scope_head))
+                if extra:
+                    scope_head = scope_head + extra
+
+            with self._lock:
+                recorded = self._load_scope_map_locked().get(rel_posix)
+            if recorded is not None:
+                scope_id = recorded
+            else:
+                fm_scope = _infer_front_matter_scope(rel_posix, scope_head)
+                scope_id = (
+                    fm_scope
+                    if fm_scope is not None
+                    else _default_scope_for_rel(rel_posix, self._default_scope)
+                )
+            if not viewer.can_see(scope_id):
+                raise ArtifactLockedError(
+                    f"Artifact {rel_posix} is locked (scope={scope_id!r})",
+                    ref=None,
+                    scope_id=scope_id,
+                    reason="insufficient_viewer_clearance",
+                    unlock_hint=f"Grant clearance for scope {scope_id!r}",
+                )
+            return raw, truncated
+        finally:
+            os.close(fd)
 
     def _resolve_scope(self, ref: ObjRef, target: Path, data: bytes | None = None) -> ScopeId:
         if self._scope_resolver is not None:

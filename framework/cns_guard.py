@@ -2059,9 +2059,9 @@ def check_staged_claim_scope(
     if owns_refs is not None and staged_paths:
         try:
             if __package__:
-                from .cns_storage_leases import normalize_owns_refs, refs_overlap
+                from .cns_storage_leases import normalize_owns_refs, pattern_matches_ref
             else:  # pragma: no cover
-                from cns_storage_leases import normalize_owns_refs, refs_overlap  # type: ignore[no-redef]
+                from cns_storage_leases import normalize_owns_refs, pattern_matches_ref  # type: ignore[no-redef]
             norm_allowed_refs = normalize_owns_refs(
                 list(owns_refs),
                 default_backend=default_backend,
@@ -2075,7 +2075,7 @@ def check_staged_claim_scope(
             out_of_scope_refs = [
                 sr.uri
                 for sr in norm_staged_refs
-                if not any(refs_overlap(sr, ar) for ar in norm_allowed_refs)
+                if not any(pattern_matches_ref(sr, ar) for ar in norm_allowed_refs)
             ]
             if out_of_scope_refs:
                 return {

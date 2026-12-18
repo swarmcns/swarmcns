@@ -818,6 +818,13 @@ def _resolve_store_and_ref(
             rel_posix = path.as_posix().lstrip("/")
         return store, cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel_posix)
 
+    eff_root = _effective_root_for_path(path, repo_root)
+    reg = cs.StoreRegistry.for_repo(eff_root)
+    ref = reg.to_ref(path, repo_root=eff_root, for_write=False)
+    return reg.get_provider(ref.mount), ref
+
+
+def _effective_root_for_path(path: Path, repo_root: Path | None) -> Path:
     if repo_root is not None:
         eff_root = Path(repo_root).expanduser().resolve()
         try:
@@ -825,11 +832,8 @@ def _resolve_store_and_ref(
                 eff_root = path.parent.resolve()
         except OSError:
             eff_root = path.parent.resolve()
-    else:
-        eff_root = path.parent.resolve()
-    reg = cs.StoreRegistry.for_repo(eff_root)
-    ref = reg.to_ref(path, repo_root=eff_root, for_write=False)
-    return reg.get_provider(ref.mount), ref
+        return eff_root
+    return path.parent.resolve()
 
 
 def _safe_read_text(
@@ -853,15 +857,44 @@ def _safe_read_text(
             if hit is not None and hit[0] == sig:
                 return hit[1], hit[2]
 
-    provider, ref = _resolve_store_and_ref(path, store=store, repo_root=repo_root)
-    # Read within the provider's max_artifact_bytes cap and slice locally for
-    # bounded previews so truncated reads still return ``truncated=True``.
-    res = provider.read(ref, viewer=eff_viewer, max_bytes=None)
-    readable = cs.unwrap_readable(res)
-    raw = readable.as_bytes()
-    truncated = len(raw) > max_bytes
-    if truncated:
-        raw = raw[:max_bytes]
+    raw: bytes
+    truncated: bool
+    try:
+        provider, ref = _resolve_store_and_ref(path, store=store, repo_root=repo_root)
+        # Read within the provider's max_artifact_bytes cap and slice locally for
+        # bounded previews so truncated reads still return ``truncated=True``.
+        res = provider.read(ref, viewer=eff_viewer, max_bytes=None)
+        readable = cs.unwrap_readable(res)
+        raw = readable.as_bytes()
+        truncated = len(raw) > max_bytes
+        if truncated:
+            raw = raw[:max_bytes]
+    except cs.InvalidObjRefError:
+        if is_ref or store is not None:
+            raise
+        eff_root = _effective_root_for_path(Path(path), repo_root)
+        gp = cs.StoreRegistry.for_repo(eff_root).get_provider(cs.DEFAULT_MOUNT)
+        if not hasattr(gp, "read_local_path_bounded"):
+            raise
+        raw, truncated = gp.read_local_path_bounded(path, viewer=eff_viewer, max_bytes=max_bytes)
+    except cs.StorageError as exc:
+        if isinstance(
+            exc,
+            (
+                cs.ArtifactLockedError,
+                cs.ArtifactRedactedError,
+                cs.PathEscapeError,
+                cs.ArtifactNotFoundError,
+            ),
+        ):
+            raise
+        if is_ref or store is not None or "exceeds max_bytes=" not in str(exc):
+            raise
+        eff_root = _effective_root_for_path(Path(path), repo_root)
+        gp = cs.StoreRegistry.for_repo(eff_root).get_provider(cs.DEFAULT_MOUNT)
+        if not hasattr(gp, "read_local_path_bounded"):
+            raise
+        raw, truncated = gp.read_local_path_bounded(path, viewer=eff_viewer, max_bytes=max_bytes)
     text = raw.decode("utf-8", errors="strict" if strict_utf8 else "replace")
     if truncated:
         text += "\n\n_(Truncated for site preview; open source file for full content.)_"
@@ -1310,10 +1343,10 @@ def _find_epic_specs(
     return master_doc, specs
 
 
-def _extract_last_checkpoint(state_path: Path) -> str | None:
+def _extract_last_checkpoint(state_path: Path, *, repo_root: Path | None = None) -> str | None:
     if not state_path.is_file():
         return None
-    text, _ = _safe_read_text(state_path)
+    text, _ = _safe_read_text(state_path, repo_root=repo_root)
     m = re.search(r"Last checkpoint:\s*\*\*([^*]+)\*\*", text)
     return m.group(1).strip() if m else None
 
@@ -2951,7 +2984,7 @@ def _collect_repo_snapshot_impl(
         epic_scope = ""
         epic_closed_flag = False
         if epic_md.is_file():
-            raw_epic, _ = _safe_read_text(epic_md)
+            raw_epic, _ = _safe_read_text(epic_md, repo_root=root)
             epic_meta, epic_body = _split_front_matter(raw_epic)
             t_fallback, _h, exc_txt = _extract_title_and_headings(epic_body, ep.name)
             epic_title = str(epic_meta.get("title") or t_fallback or ep.name)
@@ -3026,7 +3059,7 @@ def _collect_repo_snapshot_impl(
             parse_errors.append(f"{ep.name}: {err}")
 
         master_doc, specs = _find_epic_specs(resolved, root, lite=lite)
-        last_cp = _extract_last_checkpoint(ep.eos / "STATE.md")
+        last_cp = _extract_last_checkpoint(ep.eos / "STATE.md", repo_root=root)
         epic_num_val = _epic_num(ep.name)
         if last_cp:
             cp_utc = normalize_et_to_utc(last_cp)
@@ -3341,7 +3374,7 @@ def _collect_repo_snapshot_impl(
                 card_comments = parse_card_comments(card.body)
                 card_history = _parse_card_history(card.body)
                 if not lite:
-                    full_card_md, _ = _safe_read_text(card.path)
+                    full_card_md, _ = _safe_read_text(card.path, repo_root=root)
             for h_idx, h_entry in enumerate(card_history):
                 if not h_entry.get("ts_utc"):
                     continue
@@ -3898,7 +3931,7 @@ def _collect_repo_snapshot_impl(
             if target is None or not target.is_file():
                 source_missing = True
             else:
-                text, _ = _safe_read_text(target)
+                text, _ = _safe_read_text(target, repo_root=root)
                 tables = parse_markdown_tables(text)
                 row_idx = 0
                 for tbl in tables:
@@ -4011,7 +4044,7 @@ def _collect_repo_snapshot_impl(
                     if p.is_file() and not p.is_symlink()
                 )
                 for idx, md_file in enumerate(md_files, start=1):
-                    text, _ = _safe_read_text(md_file)
+                    text, _ = _safe_read_text(md_file, repo_root=root)
                     fm, body = _split_front_matter(text)
                     note_vis = str(fm.get("visibility") or "").strip().lower()
                     note_private = bool(is_private) or _eos_priv.card_matches_private_policy(

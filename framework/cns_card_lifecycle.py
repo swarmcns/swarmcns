@@ -507,7 +507,21 @@ def _atomic_move_card_text(
                 os.chmod(dst_p.parent, 0o700)
             except OSError:
                 pass
-    eff_scope = scope_id or (cs.SCOPE_LOCAL_PRIVATE if is_private else cs.SCOPE_REPO_PRIVATE)
+    if scope_id is not None:
+        eff_scope = scope_id
+    elif is_private:
+        eff_scope = cs.SCOPE_LOCAL_PRIVATE
+    else:
+        try:
+            import cns_storage_git as _csg
+        except ImportError:  # pragma: no cover
+            from . import cns_storage_git as _csg  # type: ignore[no-redef]
+        fm_scope = _csg._infer_front_matter_scope(dst_ref.logical_key, updated_text.encode("utf-8"))
+        eff_scope = (
+            fm_scope
+            if fm_scope is not None
+            else _csg._default_scope_for_rel(dst_ref.logical_key, cs.SCOPE_REPO_PRIVATE)
+        )
     eff_ver = cs.UNCONDITIONAL if expected_src_version is None else expected_src_version
     return provider.transition_bucket(
         src_ref,
