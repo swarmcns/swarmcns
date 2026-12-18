@@ -159,7 +159,8 @@ def test_wave1_install_plugin_lifecycle_and_non_clobber(
     if target == "opencode":
         mcp_snippet = json.loads((prefix / "cns-mcp.snippet.json").read_text(encoding="utf-8"))
         assert mcp_snippet["mcp"]["cns"]["type"] == "local"
-        assert mcp_snippet["mcp"]["cns"]["command"][0] == "~/.cns/bin/cns"
+        assert mcp_snippet["mcp"]["cns"]["command"][0] == str((cns_home / "bin" / "cns").resolve())
+        assert not mcp_snippet["mcp"]["cns"]["command"][0].startswith("~/")
 
     if target == "roo":
         roo_rule = (prefix / "rules" / "cns.md").read_text(encoding="utf-8")

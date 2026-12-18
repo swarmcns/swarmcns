@@ -219,20 +219,21 @@ def test_wave2_install_plugin_lifecycle_dry_run_install_upgrade_and_non_clobber(
     stamp = json.loads((prefix / ".cns-plugin.json").read_text(encoding="utf-8"))
     assert stamp == {"name": "cns", "target": target, "version": CNS_VERSION}
 
+    expected_cli = str((cns_home / "bin" / "cns").resolve())
     if target == "zed":
         zed_mcp = json.loads((prefix / "cns-mcp.snippet.json").read_text(encoding="utf-8"))
-        assert zed_mcp["context_servers"]["cns"]["command"]["path"] == "~/.cns/bin/cns"
+        assert zed_mcp["context_servers"]["cns"]["command"]["path"] == expected_cli
         assert zed_mcp["context_servers"]["cns"]["command"]["args"][:2] == ["mcp", "serve"]
     elif target == "goose":
         goose_yaml = yaml.safe_load((prefix / "cns-mcp.snippet.yaml").read_text(encoding="utf-8"))
         assert goose_yaml["extensions"]["cns"]["type"] == "stdio"
         assert goose_yaml["extensions"]["cns"]["enabled"] is True
-        assert goose_yaml["extensions"]["cns"]["cmd"] == "~/.cns/bin/cns"
+        assert goose_yaml["extensions"]["cns"]["cmd"] == expected_cli
         goose_json = json.loads((prefix / "cns-mcp.snippet.json").read_text(encoding="utf-8"))
-        assert goose_json["extensions"]["cns"]["cmd"] == "~/.cns/bin/cns"
+        assert goose_json["extensions"]["cns"]["cmd"] == expected_cli
     elif target == "amp":
         amp_mcp = json.loads((prefix / "cns-mcp.snippet.json").read_text(encoding="utf-8"))
-        assert amp_mcp["amp.mcpServers"]["cns"]["command"] == "~/.cns/bin/cns"
+        assert amp_mcp["amp.mcpServers"]["cns"]["command"] == expected_cli
 
     # 3. Re-install without --upgrade refuses to overwrite
     sentinel_file = prefix / expected_files[0]

@@ -225,13 +225,48 @@ def _build_cursor_mdc(rules_bytes: bytes) -> bytes:
     return (frontmatter + body).encode("utf-8")
 
 
-def _parse_mcp_command_and_args(mcp_bytes: bytes) -> tuple[str, list[str]]:
+def _parse_mcp_command_and_args(
+    mcp_bytes: bytes,
+    *,
+    resolved_cli_path: Path | None = None,
+) -> tuple[str, list[str]]:
     cfg = json.loads(mcp_bytes.decode("utf-8"))
     servers = cfg.get("mcpServers", {}) if isinstance(cfg, dict) else {}
     cns_cfg = servers.get("cns") or servers.get("eos") or {}
-    command = str(cns_cfg.get("command", "~/.cns/bin/cns"))
-    args = [str(a) for a in cns_cfg.get("args", ["mcp", "serve", "--profile", "cos"])]
-    return command, args
+    raw_command = str(cns_cfg.get("command", "~/.cns/bin/cns"))
+    raw_args = [str(a) for a in cns_cfg.get("args", ["mcp", "serve", "--profile", "cos"])]
+
+    # Unwrap the portable Antigravity launcher (`python3 ./hooks/cns_mcp_launch.py ...`)
+    # when generating direct-path snippets or resolved installed configs.
+    is_portable_launcher = (
+        Path(raw_command).name in ("python", "python3")
+        and bool(raw_args)
+        and Path(raw_args[0]).name == "cns_mcp_launch.py"
+    )
+    cli_args = raw_args[1:] if is_portable_launcher else raw_args
+    if not cli_args:
+        cli_args = ["mcp", "serve", "--profile", "cos"]
+
+    if resolved_cli_path is not None:
+        return str(resolved_cli_path), cli_args
+    if is_portable_launcher:
+        return raw_command, raw_args
+    if raw_command.startswith("~/"):
+        return str(Path(raw_command).expanduser()), cli_args
+    return raw_command, cli_args
+
+
+def _build_resolved_mcp_bytes(mcp_bytes: bytes, resolved_cli_path: Path) -> bytes:
+    command, args = _parse_mcp_command_and_args(mcp_bytes, resolved_cli_path=resolved_cli_path)
+    payload = {
+        "mcpServers": {
+            "cns": {
+                "command": command,
+                "args": args,
+            }
+        }
+    }
+    return (json.dumps(payload, indent=2) + "\n").encode("utf-8")
 
 
 def _build_codex_toml_snippet(mcp_bytes: bytes) -> bytes:
@@ -330,11 +365,16 @@ def _plan_target_files(
     target: str,
     prefix: Path,
     bundle_dir: Path,
+    *,
+    global_cli_path: Path | None = None,
+    global_cli_installed: bool = False,
 ) -> tuple[Path, list[tuple[Path, bytes]], list[str]]:
     if not bundle_dir.is_dir():
         raise FileNotFoundError(f"Bundled plugin directory not found: {bundle_dir}")
 
-    mcp_bytes = _read_bundle_text(bundle_dir, "mcp_config.json")
+    raw_mcp_bytes = _read_bundle_text(bundle_dir, "mcp_config.json")
+    resolved_cli_path = global_cli_path if global_cli_path is not None else (_resolve_eos_home() / "bin" / "cns")
+    mcp_bytes = _build_resolved_mcp_bytes(raw_mcp_bytes, resolved_cli_path)
     _read_bundle_text(bundle_dir, "skills/cns-workflow/SKILL.md")
     _read_bundle_text(bundle_dir, "skills/cns-govern/SKILL.md")
     bundle_skills = _load_bundle_skills(bundle_dir)
@@ -355,7 +395,10 @@ def _plan_target_files(
             ):
                 continue
             rel = src.relative_to(bundle_dir)
-            planned.append((install_dir / rel, src.read_bytes()))
+            if rel.as_posix() == "mcp_config.json" and global_cli_installed:
+                planned.append((install_dir / rel, mcp_bytes))
+            else:
+                planned.append((install_dir / rel, src.read_bytes()))
         next_steps = [
             f"SwarmCNS Antigravity plugin installed at {install_dir}.",
             "Toggle or inspect the `cns` plugin in Antigravity Customizations.",
@@ -613,7 +656,13 @@ def install_plugin(
         )
     )
 
-    install_dir, planned, next_steps = _plan_target_files(target, resolved_prefix, src_bundle)
+    install_dir, planned, next_steps = _plan_target_files(
+        target,
+        resolved_prefix,
+        src_bundle,
+        global_cli_path=global_cli_path,
+        global_cli_installed=global_cli_installed,
+    )
     planned_paths = [dest for dest, _data in planned]
 
     existing_files: list[Path] = [dest for dest in planned_paths if dest.exists() or dest.is_symlink()]

@@ -81,8 +81,14 @@ def test_plugin_manifest_and_mcp_config_are_valid():
 
     mcp = json.loads(mcp_path.read_text(encoding="utf-8"))
     cns_srv = mcp["mcpServers"]["cns"]
-    assert cns_srv["command"] == "~/.cns/bin/cns"
-    assert cns_srv["args"] == ["mcp", "serve", "--profile", "cos"]
+    assert not cns_srv["command"].startswith("~/"), (
+        "Bundle mcp_config.json command must not start with '~/' (Go exec.Command does not expand tilde)"
+    )
+    assert cns_srv["command"] == "python3"
+    assert cns_srv["args"] == ["./hooks/cns_mcp_launch.py", "mcp", "serve", "--profile", "cos"]
+    launcher_path = BUNDLE_DIR / "hooks" / "cns_mcp_launch.py"
+    assert launcher_path.is_file()
+    assert launcher_path.stat().st_mode & 0o111, "cns_mcp_launch.py must be executable (0o755)"
 
 
 def test_logo_svg_hygiene():
@@ -296,13 +302,20 @@ def test_install_plugin_lifecycle_all_targets(
     if target == "antigravity":
         hook_mode = (prefix / "plugins" / "cns" / "hooks" / "cns_board_poll.py").stat().st_mode
         assert hook_mode & 0o111, "Installed cns_board_poll.py must preserve executable permissions"
+        launch_mode = (prefix / "plugins" / "cns" / "hooks" / "cns_mcp_launch.py").stat().st_mode
+        assert launch_mode & 0o111, "Installed cns_mcp_launch.py must preserve executable permissions"
+        ag_mcp = json.loads((prefix / "plugins" / "cns" / "mcp_config.json").read_text(encoding="utf-8"))
+        assert ag_mcp["mcpServers"]["cns"]["command"] == "python3"
+        assert ag_mcp["mcpServers"]["cns"]["args"][0] == "./hooks/cns_mcp_launch.py"
 
     if target == "cursor":
         mdc_text = (prefix / "rules" / "cns.mdc").read_text(encoding="utf-8")
         assert mdc_text.startswith("---\n") and "alwaysApply: true" in mdc_text
     if target == "codex":
         toml_text = (prefix / "cns-mcp.snippet.toml").read_text(encoding="utf-8")
-        assert "[mcp_servers.cns]" in toml_text and "~/.cns/bin/cns" in toml_text
+        assert "[mcp_servers.cns]" in toml_text
+        assert f'command = {json.dumps(str((cns_home / "bin" / "cns").resolve()))}' in toml_text
+        assert 'command = "~/' not in toml_text
     if target in ("claude", "cursor", "codex"):
         stamp_raw = (prefix / ".cns-plugin.json").read_text(encoding="utf-8")
         assert stamp_raw.endswith("\n")
@@ -335,6 +348,10 @@ def test_install_plugin_lifecycle_all_targets(
     assert up_data["global_cli_hint"] == ""
     assert first_installed.read_text(encoding="utf-8") != "custom-sentinel-content\n"
     assert user_file.read_text(encoding="utf-8") == preserved_content
+    if target == "antigravity":
+        ag_mcp_up = json.loads((prefix / "plugins" / "cns" / "mcp_config.json").read_text(encoding="utf-8"))
+        assert ag_mcp_up["mcpServers"]["cns"]["command"] == str((cns_home / "bin" / "eos").resolve())
+        assert ag_mcp_up["mcpServers"]["cns"]["args"] == ["mcp", "serve", "--profile", "cos"]
 
 
 def test_install_plugin_human_output_and_stdlib_only_python3(tmp_path: Path):
@@ -1216,3 +1233,76 @@ def test_antigravity_pretooluse_card_creation_guard(tmp_path: Path):
         )
         == {"decision": "allow"}
     )
+
+
+def test_antigravity_mcp_launcher_execs_without_shell_tilde_expansion(tmp_path: Path) -> None:
+    """Regression: Antigravity runs mcp_config.json via execve (no shell / no ~ expansion)."""
+    import os
+
+    mcp_cfg = json.loads((BUNDLE_DIR / "mcp_config.json").read_text(encoding="utf-8"))
+    srv = mcp_cfg["mcpServers"]["cns"]
+    assert not srv["command"].startswith("~/")
+
+    # 1. Fake Global Trusted CLI under CNS_GLOBAL_HOME executes cleanly with shell=False from BUNDLE_DIR
+    fake_home = tmp_path / "fake_cns_home"
+    fake_bin = fake_home / "bin" / "cns"
+    fake_bin.parent.mkdir(parents=True)
+    fake_bin.write_text("#!/bin/sh\necho \"EXEC_OK:$*\"\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+
+    env = dict(os.environ)
+    env["CNS_GLOBAL_HOME"] = str(fake_home)
+    env.pop("EOS_GLOBAL_HOME", None)
+    proc = subprocess.run(
+        [sys.executable, *srv["args"]],
+        cwd=str(BUNDLE_DIR),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "EXEC_OK:mcp serve --profile cos"
+
+    # 2. Legacy EOS_GLOBAL_HOME bin/eos fallback also works
+    legacy_home = tmp_path / "legacy_eos_home"
+    legacy_bin = legacy_home / "bin" / "eos"
+    legacy_bin.parent.mkdir(parents=True)
+    legacy_bin.write_text("#!/bin/sh\necho \"LEGACY_OK:$*\"\n", encoding="utf-8")
+    legacy_bin.chmod(0o755)
+
+    env_legacy = dict(os.environ)
+    env_legacy["CNS_GLOBAL_HOME"] = str(tmp_path / "missing_cns_home")
+    env_legacy["EOS_GLOBAL_HOME"] = str(legacy_home)
+    proc_legacy = subprocess.run(
+        [sys.executable, *srv["args"]],
+        cwd=str(BUNDLE_DIR),
+        env=env_legacy,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_legacy.returncode == 0, proc_legacy.stderr
+    assert proc_legacy.stdout.strip() == "LEGACY_OK:mcp serve --profile cos"
+
+    # 3. Missing binary exits 127 with actionable stderr and zero stdout pollution
+    empty_home = tmp_path / "empty_user_home"
+    empty_home.mkdir()
+    env_missing = {
+        "HOME": str(empty_home),
+        "PATH": "/usr/bin:/bin",
+        "CNS_GLOBAL_HOME": str(tmp_path / "absent_cns"),
+        "EOS_GLOBAL_HOME": str(tmp_path / "absent_eos"),
+    }
+    proc_missing = subprocess.run(
+        [sys.executable, *srv["args"]],
+        cwd=str(BUNDLE_DIR),
+        env=env_missing,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_missing.returncode == 127
+    assert proc_missing.stdout == ""
+    assert "install_global.py" in proc_missing.stderr
+
