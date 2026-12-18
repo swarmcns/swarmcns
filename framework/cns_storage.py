@@ -1,0 +1,1289 @@
+"""Storage-Agnostic Multi-Backend SwarmCNS Substrate SPI Core.
+
+Pure Python standard-library module defining the foundational contracts for
+SwarmCNS storage providers without imposing import-time overhead on the
+default ``git_plain`` path (zero ``sqlite3``, ``importlib.metadata``, or
+third-party imports).
+
+Provides:
+  1. Canonical :class:`ObjRef` URI addressing (``cns://<backend>/<mount>/<logical_key>``)
+     with strict key validation and traversal rejection.
+  2. Multi-scope :data:`ScopeId` validation, fail-closed normalization to
+     ``"local_private"``, and :class:`ScopeLattice` partial-order evaluation.
+  3. Tamper-evident :class:`ViewerContext` with deterministic
+     ``viewer_clearance_hash``, static-export clamping, and non-widening
+     intersection helpers.
+  4. Typed 3-state :data:`ReadResult` (:class:`Readable` | :class:`Redacted` |
+     :class:`Locked`), fail-closed :func:`unwrap_readable`, and explicit CAS
+     sentinels (:data:`CREATE_IF_ABSENT`, :data:`UNCONDITIONAL`).
+  5. :class:`StoreCapabilities` and runtime-checkable
+     :class:`ArtifactStoreProvider` protocol (no generic ``delete``/``unlink``;
+     only reversible bucket transitions and human-gated ``purge_trashed_only``).
+  6. :class:`StoreRegistry` for mount management, ``git_plain`` fast-path
+     dispatch, and bidirectional ``Path <-> ObjRef`` mapping with ``_cns`` /
+     legacy ``_eos`` dual-read support and ``None`` on non-POSIX backends.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import functools
+import hashlib
+from pathlib import Path
+import re
+from typing import (
+    Any,
+    Callable,
+    Iterable,
+    Literal,
+    Mapping,
+    Protocol,
+    Sequence,
+    Union,
+    runtime_checkable,
+)
+
+
+CNS_URI_SCHEME: str = "cns"
+DEFAULT_BACKEND: str = "git_plain"
+DEFAULT_MOUNT: str = "default"
+DEFAULT_MAX_ARTIFACT_BYTES: int = 16 * 1024 * 1024
+
+SCOPE_PUBLIC: str = "public"
+SCOPE_REPO_PRIVATE: str = "repo_private"
+SCOPE_LOCAL_PRIVATE: str = "local_private"
+CORE_SCOPE_TIERS: tuple[str, ...] = (
+    SCOPE_PUBLIC,
+    SCOPE_REPO_PRIVATE,
+    SCOPE_LOCAL_PRIVATE,
+)
+
+ScopeId = str
+
+_BACKEND_OR_MOUNT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_LOGICAL_KEY_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+_SCOPE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,63}$")
+_SCOPE_NAMESPACE_PREFIXES: tuple[str, ...] = ("mount:", "tenant:", "stream:")
+
+PURGE_ALLOWED_GATE_VERDICT: str = "allow_human_permanent_purge"
+
+
+class StorageError(RuntimeError):
+    """Base exception for SwarmCNS substrate storage operations."""
+
+
+class InvalidObjRefError(StorageError, ValueError):
+    """Raised when an ObjRef URI, backend, mount, or logical_key is invalid."""
+
+
+class PathEscapeError(StorageError, ValueError):
+    """Raised when a path or symlink escapes the confined repository or mount root."""
+
+
+class ArtifactNotFoundError(StorageError, FileNotFoundError):
+    """Raised when a referenced artifact does not exist."""
+
+
+class ArtifactLockedError(StorageError, PermissionError):
+    """Raised when unwrapping a Locked ReadResult or reading an uncleared locked artifact."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        ref: ObjRef | None = None,
+        scope_id: ScopeId | None = None,
+        reason: str = "",
+        unlock_hint: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.ref = ref
+        self.scope_id = scope_id
+        self.reason = reason
+        self.unlock_hint = unlock_hint
+
+
+class ArtifactRedactedError(StorageError, PermissionError):
+    """Raised when unwrapping a Redacted ReadResult without sufficient clearance."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        ref: ObjRef | None = None,
+        scope_id: ScopeId | None = None,
+        reason: str = "",
+        summary_meta: Mapping[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.ref = ref
+        self.scope_id = scope_id
+        self.reason = reason
+        self.summary_meta: Mapping[str, Any] = dict(summary_meta or {})
+
+
+class VersionConflictError(StorageError):
+    """Raised on compare-and-swap version token mismatch."""
+
+
+class UnsupportedCapabilityError(StorageError, NotImplementedError):
+    """Raised when a caller requests an operation unsupported by the mount's backend."""
+
+
+class ScopeViolationError(StorageError, PermissionError, ValueError):
+    """Raised on invalid scope IDs, clearance violations, or non-downward references."""
+
+
+class MountNotFoundError(StorageError, LookupError):
+    """Raised when a target mount_id or matching backend is not registered."""
+
+
+class _CasSentinel:
+    """Typed sentinel for write_cas expected_version preconditions."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __repr__(self) -> str:
+        return self.name
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _CasSentinel) and self.name == other.name
+
+    def __hash__(self) -> int:
+        return hash((_CasSentinel, self.name))
+
+
+CREATE_IF_ABSENT = _CasSentinel("CREATE_IF_ABSENT")
+UNCONDITIONAL = _CasSentinel("UNCONDITIONAL")
+ExpectedVersion = Union[str, _CasSentinel]
+
+
+def validate_backend_id(backend: Any) -> str:
+    """Validate canonical backend identifier (``^[a-z0-9][a-z0-9._-]{0,63}$``)."""
+    if not isinstance(backend, str) or ".." in backend or not _BACKEND_OR_MOUNT_RE.fullmatch(backend):
+        raise InvalidObjRefError(f"Invalid backend identifier {backend!r}")
+    return backend
+
+
+def validate_mount_id(mount: Any) -> str:
+    """Validate canonical mount identifier (``^[a-z0-9][a-z0-9._-]{0,63}$``)."""
+    if not isinstance(mount, str) or ".." in mount or not _BACKEND_OR_MOUNT_RE.fullmatch(mount):
+        raise InvalidObjRefError(f"Invalid mount identifier {mount!r}")
+    return mount
+
+
+def validate_logical_key(logical_key: Any) -> str:
+    """Validate normalized POSIX/entity logical key, rejecting traversal and unsafe characters."""
+    if not isinstance(logical_key, str) or not logical_key:
+        raise InvalidObjRefError(f"Invalid logical_key {logical_key!r}: must be a non-empty string")
+    if "\x00" in logical_key or "\\" in logical_key or ".." in logical_key:
+        raise InvalidObjRefError(f"Unsafe logical_key {logical_key!r}: forbidden sequence")
+    if any(ch.isspace() for ch in logical_key):
+        raise InvalidObjRefError(f"Invalid logical_key {logical_key!r}: whitespace is forbidden")
+    if logical_key.startswith("/") or logical_key.endswith("/"):
+        raise InvalidObjRefError(f"Invalid logical_key {logical_key!r}: leading/trailing '/' is forbidden")
+    if not _LOGICAL_KEY_RE.fullmatch(logical_key):
+        raise InvalidObjRefError(f"Invalid logical_key {logical_key!r}: illegal characters")
+    segments = logical_key.split("/")
+    for seg in segments:
+        if seg in ("", ".", ".."):
+            raise InvalidObjRefError(f"Invalid logical_key {logical_key!r}: empty or relative segment")
+    return logical_key
+
+
+@dataclass(frozen=True)
+class ObjRef:
+    """Canonical storage reference addressed as ``cns://<backend>/<mount>/<logical_key>``."""
+
+    backend: str
+    mount: str
+    logical_key: str
+
+    def __post_init__(self) -> None:
+        validate_backend_id(self.backend)
+        validate_mount_id(self.mount)
+        validate_logical_key(self.logical_key)
+
+    @property
+    def uri(self) -> str:
+        return f"{CNS_URI_SCHEME}://{self.backend}/{self.mount}/{self.logical_key}"
+
+    def to_uri(self) -> str:
+        return self.uri
+
+    @classmethod
+    def from_uri(cls, uri: str) -> ObjRef:
+        if not isinstance(uri, str):
+            raise InvalidObjRefError(f"Expected URI string, got {type(uri).__name__}")
+        prefix = f"{CNS_URI_SCHEME}://"
+        if not uri.startswith(prefix):
+            raise InvalidObjRefError(f"ObjRef URI must start with {prefix!r}, got {uri!r}")
+        remainder = uri[len(prefix) :]
+        parts = remainder.split("/", 2)
+        if len(parts) != 3 or not parts[0] or not parts[1] or not parts[2]:
+            raise InvalidObjRefError(f"Malformed ObjRef URI {uri!r}; expected cns://<backend>/<mount>/<logical_key>")
+        return cls(backend=parts[0], mount=parts[1], logical_key=parts[2])
+
+    @classmethod
+    def local(
+        cls,
+        logical_key: str,
+        *,
+        backend: str = DEFAULT_BACKEND,
+        mount: str = DEFAULT_MOUNT,
+    ) -> ObjRef:
+        return cls(backend=backend, mount=mount, logical_key=logical_key)
+
+    def with_mount(self, mount: str, *, backend: str | None = None) -> ObjRef:
+        return ObjRef(
+            backend=self.backend if backend is None else backend,
+            mount=mount,
+            logical_key=self.logical_key,
+        )
+
+    def with_logical_key(self, logical_key: str) -> ObjRef:
+        return ObjRef(backend=self.backend, mount=self.mount, logical_key=logical_key)
+
+    def __str__(self) -> str:
+        return self.uri
+
+
+def to_uri(ref: ObjRef) -> str:
+    """Serialize an :class:`ObjRef` to its canonical ``cns://`` URI string."""
+    if not isinstance(ref, ObjRef):
+        raise InvalidObjRefError(f"Expected ObjRef, got {type(ref).__name__}")
+    return ref.uri
+
+
+def from_uri(uri: str) -> ObjRef:
+    """Parse a canonical ``cns://<backend>/<mount>/<logical_key>`` URI into :class:`ObjRef`."""
+    return ObjRef.from_uri(uri)
+
+
+def parse_obj_ref(
+    value: ObjRef | str,
+    *,
+    default_backend: str = DEFAULT_BACKEND,
+    default_mount: str = DEFAULT_MOUNT,
+) -> ObjRef:
+    """Parse an :class:`ObjRef`, ``cns://`` URI, or normalized logical key into :class:`ObjRef`."""
+    if isinstance(value, ObjRef):
+        return value
+    if not isinstance(value, str) or not value:
+        raise InvalidObjRefError(f"Invalid ObjRef input {value!r}")
+    if "://" in value:
+        return ObjRef.from_uri(value)
+    return ObjRef(backend=default_backend, mount=default_mount, logical_key=value)
+
+
+def is_valid_scope_id(value: Any) -> bool:
+    """Return True iff ``value`` is a canonical ASCII ScopeId."""
+    if not isinstance(value, str) or not value:
+        return False
+    if ".." in value or not _SCOPE_ID_RE.fullmatch(value):
+        return False
+    if value in CORE_SCOPE_TIERS:
+        return True
+    for prefix in _SCOPE_NAMESPACE_PREFIXES:
+        if value.startswith(prefix):
+            suffix = value[len(prefix) :]
+            return bool(suffix) and suffix[0].isalnum()
+    return False
+
+
+def validate_scope_id(value: Any) -> ScopeId:
+    """Strictly validate a canonical ScopeId, raising :class:`ScopeViolationError` otherwise."""
+    if not is_valid_scope_id(value):
+        raise ScopeViolationError(
+            f"Invalid or unknown ScopeId {value!r}; expected one of "
+            "'public', 'repo_private', 'local_private', 'mount:<id>', 'tenant:<id>', 'stream:<id>'"
+        )
+    return value
+
+
+def normalize_scope_id(value: Any) -> ScopeId:
+    """Normalize ``value`` into a valid :data:`ScopeId`, failing closed to ``'local_private'``."""
+    if is_valid_scope_id(value):
+        return value
+    return SCOPE_LOCAL_PRIVATE
+
+
+class ScopeLattice:
+    """Pure single-owner partial order ``(ScopeId, <=)`` for scope admissibility and LUB joins.
+
+    Default ordering:
+      ``public < repo_private < local_private``
+
+    Namespaced scopes (``mount:<id>``, ``tenant:<id>``, ``stream:<id>``) are
+    incomparable with each other and with core tiers unless explicitly linked
+    by ``extra_edges`` (``(lower, upper)`` pairs) or ``policy``.
+    """
+
+    def __init__(
+        self,
+        extra_edges: Sequence[tuple[ScopeId, ScopeId]] = (),
+        *,
+        policy: Mapping[ScopeId, Sequence[ScopeId]] | None = None,
+    ) -> None:
+        raw_edges: list[tuple[ScopeId, ScopeId]] = [
+            (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE),
+            (SCOPE_REPO_PRIVATE, SCOPE_LOCAL_PRIVATE),
+        ]
+        nodes: set[ScopeId] = set(CORE_SCOPE_TIERS)
+        for lo, hi in extra_edges:
+            lo_v = validate_scope_id(lo)
+            hi_v = validate_scope_id(hi)
+            nodes.add(lo_v)
+            nodes.add(hi_v)
+            if lo_v != hi_v:
+                raw_edges.append((lo_v, hi_v))
+        if policy:
+            for hi, lowers in policy.items():
+                hi_v = validate_scope_id(hi)
+                nodes.add(hi_v)
+                for lo in lowers:
+                    lo_v = validate_scope_id(lo)
+                    nodes.add(lo_v)
+                    if lo_v != hi_v:
+                        raw_edges.append((lo_v, hi_v))
+
+        # Transitive closure over known nodes.
+        reach: dict[ScopeId, set[ScopeId]] = {n: {n} for n in nodes}
+        for lo, hi in raw_edges:
+            reach[lo].add(hi)
+
+        changed = True
+        while changed:
+            changed = False
+            for src in nodes:
+                current = set(reach[src])
+                for mid in list(current):
+                    current |= reach[mid]
+                if len(current) > len(reach[src]):
+                    reach[src] = current
+                    changed = True
+
+        # Verify antisymmetry (acyclic partial order).
+        for a in nodes:
+            for b in reach[a]:
+                if a != b and a in reach.get(b, ()):
+                    raise ScopeViolationError(f"Cyclic ScopeLattice policy involving {a!r} and {b!r}")
+
+        self._nodes: frozenset[ScopeId] = frozenset(nodes)
+        self._upper_map: dict[ScopeId, frozenset[ScopeId]] = {
+            k: frozenset(v) for k, v in reach.items()
+        }
+
+    def leq(self, a: ScopeId, b: ScopeId) -> bool:
+        """Return True iff ``a <= b`` in the partial order."""
+        a_v = validate_scope_id(a)
+        b_v = validate_scope_id(b)
+        if a_v == b_v:
+            return True
+        return b_v in self._upper_map.get(a_v, frozenset())
+
+    def lt(self, a: ScopeId, b: ScopeId) -> bool:
+        """Return True iff ``a < b`` strictly in the partial order."""
+        return a != b and self.leq(a, b)
+
+    def comparable(self, a: ScopeId, b: ScopeId) -> bool:
+        """Return True iff ``a <= b`` or ``b <= a``."""
+        return self.leq(a, b) or self.leq(b, a)
+
+    def allows_downward_ref(self, source_scope: ScopeId, target_scope: ScopeId) -> bool:
+        """PRIV-06 lattice rule: ``source_scope`` may reference ``target_scope`` iff ``target_scope <= source_scope``."""
+        return self.leq(target_scope, source_scope)
+
+    def least_upper_bound(self, *scopes: ScopeId) -> ScopeId | None:
+        """Return unique least upper bound of ``scopes`` or ``None`` if incomparable."""
+        if not scopes:
+            return None
+        validated = tuple(dict.fromkeys(validate_scope_id(s) for s in scopes))
+        if len(validated) == 1:
+            return validated[0]
+        universe = set(self._nodes) | set(validated)
+        upper_bounds = [u for u in universe if all(self.leq(s, u) for s in validated)]
+        if not upper_bounds:
+            return None
+        minimal = [
+            m
+            for m in upper_bounds
+            if not any(other != m and self.leq(other, m) for other in upper_bounds)
+        ]
+        if len(minimal) == 1:
+            return minimal[0]
+        return None
+
+
+DEFAULT_SCOPE_LATTICE = ScopeLattice()
+
+
+def compute_viewer_clearance_hash(visible: Iterable[ScopeId], is_static_export: bool) -> str:
+    """Compute the deterministic 16-hex-char clearance digest for cache and ETag partitioning."""
+    normalized_sorted = sorted(validate_scope_id(s) for s in frozenset(visible))
+    payload = "|".join(normalized_sorted) + f"|static={int(bool(is_static_export))}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+@dataclass(frozen=True)
+class ViewerContext:
+    """Immutable caller scope clearance used to gate reads, caches, recall shards, and exports."""
+
+    viewer_id: str
+    visible: frozenset[ScopeId]
+    is_static_export: bool = False
+    multi_user: bool = False
+    viewer_clearance_hash: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.viewer_id, str) or not self.viewer_id.strip():
+            raise ScopeViolationError("ViewerContext.viewer_id must be a non-empty string")
+        clean_id = self.viewer_id.strip()
+        object.__setattr__(self, "viewer_id", clean_id)
+
+        raw_visible = frozenset(validate_scope_id(s) for s in self.visible)
+        static_flag = bool(self.is_static_export)
+        object.__setattr__(self, "is_static_export", static_flag)
+        object.__setattr__(self, "multi_user", bool(self.multi_user))
+
+        if static_flag:
+            clamped = frozenset({SCOPE_PUBLIC}) if raw_visible else frozenset()
+        else:
+            clamped = raw_visible
+        object.__setattr__(self, "visible", clamped)
+
+        expected_hash = compute_viewer_clearance_hash(clamped, static_flag)
+        if not self.viewer_clearance_hash:
+            object.__setattr__(self, "viewer_clearance_hash", expected_hash)
+        elif self.viewer_clearance_hash != expected_hash:
+            raise ScopeViolationError(
+                f"ViewerContext viewer_clearance_hash mismatch: expected {expected_hash!r}, got {self.viewer_clearance_hash!r}"
+            )
+
+    @classmethod
+    def create(
+        cls,
+        viewer_id: str = "local",
+        *,
+        visible: Iterable[ScopeId] | None = None,
+        is_static_export: bool = False,
+        multi_user: bool = False,
+    ) -> ViewerContext:
+        """Create a validated :class:`ViewerContext` (defaults fail closed to ``{'public'}``)."""
+        if is_static_export:
+            base = frozenset({SCOPE_PUBLIC}) if visible is None else (frozenset(visible) & frozenset({SCOPE_PUBLIC}))
+        elif visible is None:
+            base = frozenset({SCOPE_PUBLIC})
+        else:
+            base = frozenset(visible)
+        return cls(
+            viewer_id=viewer_id,
+            visible=base,
+            is_static_export=is_static_export,
+            multi_user=multi_user,
+        )
+
+    @classmethod
+    def public_only(cls, viewer_id: str = "public", *, multi_user: bool = False) -> ViewerContext:
+        return cls(
+            viewer_id=viewer_id,
+            visible=frozenset({SCOPE_PUBLIC}),
+            is_static_export=False,
+            multi_user=multi_user,
+        )
+
+    @classmethod
+    def for_static_export(cls, viewer_id: str = "static_export") -> ViewerContext:
+        return cls(
+            viewer_id=viewer_id,
+            visible=frozenset({SCOPE_PUBLIC}),
+            is_static_export=True,
+            multi_user=False,
+        )
+
+    @classmethod
+    def local_cli(cls, viewer_id: str = "local_cli", *, multi_user: bool = False) -> ViewerContext:
+        return cls(
+            viewer_id=viewer_id,
+            visible=frozenset(CORE_SCOPE_TIERS),
+            is_static_export=False,
+            multi_user=multi_user,
+        )
+
+    @classmethod
+    def from_exclude_private(
+        cls,
+        exclude_private: bool,
+        *,
+        is_static_export: bool = False,
+        multi_user: bool = False,
+        viewer_id: str = "local",
+    ) -> ViewerContext:
+        if is_static_export or exclude_private:
+            scopes = frozenset({SCOPE_PUBLIC})
+        else:
+            scopes = frozenset(CORE_SCOPE_TIERS)
+        return cls(
+            viewer_id=viewer_id,
+            visible=scopes,
+            is_static_export=is_static_export,
+            multi_user=multi_user,
+        )
+
+    def restrict(
+        self,
+        requested: Iterable[ScopeId] | None = None,
+        *,
+        is_static_export: bool | None = None,
+        multi_user: bool | None = None,
+    ) -> ViewerContext:
+        """Return a narrowed :class:`ViewerContext` via intersection; never widens clearance."""
+        next_static = self.is_static_export or bool(is_static_export)
+        next_multi = self.multi_user or bool(multi_user)
+        if requested is None:
+            next_visible = self.visible
+        else:
+            req_set = frozenset(validate_scope_id(s) for s in requested)
+            next_visible = self.visible & req_set
+        if next_static:
+            next_visible = next_visible & frozenset({SCOPE_PUBLIC})
+        return ViewerContext(
+            viewer_id=self.viewer_id,
+            visible=next_visible,
+            is_static_export=next_static,
+            multi_user=next_multi,
+        )
+
+    def intersect_scopes(self, *scope_sets: Iterable[ScopeId]) -> ViewerContext:
+        """Intersect ``self.visible`` with one or more scope collections without ever widening."""
+        current = self.visible
+        for scope_set in scope_sets:
+            validated = frozenset(validate_scope_id(s) for s in scope_set)
+            current = current & validated
+        return ViewerContext(
+            viewer_id=self.viewer_id,
+            visible=current,
+            is_static_export=self.is_static_export,
+            multi_user=self.multi_user,
+        )
+
+    def can_see(self, scope_id: Any) -> bool:
+        """Return True iff ``scope_id`` is a valid canonical ScopeId present in ``self.visible``."""
+        return is_valid_scope_id(scope_id) and scope_id in self.visible
+
+
+@dataclass(frozen=True)
+class ArtifactMeta:
+    """Metadata descriptor for a stored SwarmCNS artifact."""
+
+    ref: ObjRef
+    scope_id: ScopeId
+    size_bytes: int = 0
+    version_token: str = ""
+    content_hash: str = ""
+    updated_epoch: float = 0.0
+    media_type: str = "text/markdown"
+    is_binary: bool = False
+    bucket: str = "active"
+    legacy_path: Path | None = None
+    extra: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        validate_scope_id(self.scope_id)
+
+
+@dataclass(frozen=True)
+class ArtifactEntry:
+    """Directory/prefix listing entry returned by ``ArtifactStoreProvider.list_refs()``."""
+
+    ref: ObjRef
+    scope_id: ScopeId
+    version_token: str = ""
+    content_hash: str = ""
+    size_bytes: int = 0
+    updated_epoch: float = 0.0
+    bucket: str = "active"
+    is_binary: bool = False
+    legacy_path: Path | None = None
+    meta: ArtifactMeta | None = None
+
+    def __post_init__(self) -> None:
+        validate_scope_id(self.scope_id)
+
+
+@dataclass(frozen=True)
+class WriteResult:
+    """Result returned by ``write_cas()``, ``transition_bucket()``, and ``write_blob()``."""
+
+    ref: ObjRef
+    version_token: str
+    content_hash: str
+    scope_id: ScopeId
+    size_bytes: int = 0
+    created: bool = False
+    previous_version_token: str | None = None
+    local_path: Path | None = None
+
+    def __post_init__(self) -> None:
+        validate_scope_id(self.scope_id)
+
+
+@dataclass(frozen=True)
+class AppendResult:
+    """Result returned by ``append_record()``."""
+
+    ref: ObjRef
+    scope_id: ScopeId
+    seq: int = 0
+    version_token: str = ""
+    content_hash: str = ""
+    idempotency_key: str | None = None
+    deduplicated: bool = False
+
+    def __post_init__(self) -> None:
+        validate_scope_id(self.scope_id)
+
+
+@dataclass(frozen=True)
+class Readable:
+    """Typed ReadResult variant representing a cleared, readable artifact."""
+
+    ref: ObjRef
+    content: bytes | str
+    meta: ArtifactMeta
+    version_token: str
+    content_hash: str
+    scope_id: ScopeId
+    encoding: str = "utf-8"
+    legacy_path: Path | None = None
+
+    def __post_init__(self) -> None:
+        validate_scope_id(self.scope_id)
+
+    @property
+    def read_state(self) -> Literal["readable"]:
+        return "readable"
+
+    def as_text(self) -> str:
+        if isinstance(self.content, str):
+            return self.content
+        return self.content.decode(self.encoding, errors="strict")
+
+    def as_bytes(self) -> bytes:
+        if isinstance(self.content, bytes):
+            return self.content
+        return self.content.encode(self.encoding)
+
+
+@dataclass(frozen=True)
+class Redacted:
+    """Typed ReadResult variant representing a scope-redacted artifact summary."""
+
+    ref: ObjRef
+    scope_id: ScopeId
+    summary_meta: Mapping[str, Any]
+    reason: str
+
+    def __post_init__(self) -> None:
+        validate_scope_id(self.scope_id)
+
+    @property
+    def read_state(self) -> Literal["redacted"]:
+        return "redacted"
+
+
+@dataclass(frozen=True)
+class Locked:
+    """Typed ReadResult variant representing an uncleared or locked artifact."""
+
+    ref: ObjRef
+    scope_id: ScopeId
+    reason: str
+    unlock_hint: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_scope_id(self.scope_id)
+
+    @property
+    def read_state(self) -> Literal["locked"]:
+        return "locked"
+
+
+ReadResult = Union[Readable, Redacted, Locked]
+StatResult = Union[ArtifactMeta, Redacted, Locked, None]
+
+
+def unwrap_readable(res: ReadResult) -> Readable:
+    """Fail-closed extractor for :data:`ReadResult`.
+
+    Returns ``res`` when it is :class:`Readable`; raises :class:`ArtifactLockedError`
+    on :class:`Locked` and :class:`ArtifactRedactedError` on :class:`Redacted`.
+    Never coerces non-readable results to ``""``.
+    """
+    if isinstance(res, Readable):
+        return res
+    if isinstance(res, Locked):
+        raise ArtifactLockedError(
+            f"Artifact {res.ref.uri} is locked (scope={res.scope_id}): {res.reason}",
+            ref=res.ref,
+            scope_id=res.scope_id,
+            reason=res.reason,
+            unlock_hint=res.unlock_hint,
+        )
+    if isinstance(res, Redacted):
+        raise ArtifactRedactedError(
+            f"Artifact {res.ref.uri} is redacted (scope={res.scope_id}): {res.reason}",
+            ref=res.ref,
+            scope_id=res.scope_id,
+            reason=res.reason,
+            summary_meta=res.summary_meta,
+        )
+    raise StorageError(f"Unexpected ReadResult type: {type(res).__name__}")
+
+
+def validate_purge_trashed_only(
+    *,
+    actor: str,
+    reason: str,
+    gate_verdict: str,
+) -> None:
+    """Enforce the human-only trash purge gate verdict before permanent purge."""
+    if gate_verdict != PURGE_ALLOWED_GATE_VERDICT:
+        raise ScopeViolationError(
+            f"Permanent purge denied by archive/trash gate (verdict={gate_verdict!r})"
+        )
+    if not isinstance(actor, str) or not actor.strip():
+        raise ScopeViolationError("Permanent purge requires a non-empty human actor")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ScopeViolationError("Permanent purge requires a non-empty reason")
+
+
+@dataclass(frozen=True)
+class StoreCapabilities:
+    """Capability advertisement for an :class:`ArtifactStoreProvider` backend."""
+
+    backend_id: str
+    posix_path_backed: bool = False
+    supports_cas: bool = True
+    supports_append_log: bool = True
+    supports_blobs: bool = True
+    supports_worktrees: bool = False
+    supports_git_history: bool = False
+    supports_locking: bool = True
+    allow_plaintext_disk_index: bool = True
+    max_artifact_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES
+
+    def __post_init__(self) -> None:
+        validate_backend_id(self.backend_id)
+        if self.max_artifact_bytes <= 0:
+            raise StorageError(f"max_artifact_bytes must be positive, got {self.max_artifact_bytes!r}")
+
+
+@runtime_checkable
+class ArtifactStoreProvider(Protocol):
+    """Unified storage provider interface.
+
+    Deliberately omits any generic ``delete()`` or ``unlink()`` method:
+    artifacts transition to archive/trash via ``transition_bucket()``, and
+    permanent removal is allowed solely through human-gated
+    ``purge_trashed_only()``.
+    """
+
+    def capabilities(self) -> StoreCapabilities: ...
+
+    def read(
+        self,
+        ref: ObjRef,
+        *,
+        viewer: ViewerContext,
+        max_bytes: int | None = None,
+    ) -> ReadResult: ...
+
+    def stat(self, ref: ObjRef, *, viewer: ViewerContext) -> StatResult: ...
+
+    def list_refs(
+        self,
+        prefix: ObjRef | str,
+        *,
+        viewer: ViewerContext,
+        recursive: bool = True,
+    ) -> list[ArtifactEntry]: ...
+
+    def write_cas(
+        self,
+        ref: ObjRef,
+        content: bytes | str,
+        *,
+        expected_version: ExpectedVersion,
+        scope_id: ScopeId,
+        mode: int | None = None,
+        actor: str = "",
+    ) -> WriteResult: ...
+
+    def append_record(
+        self,
+        ref: ObjRef,
+        entry: Mapping[str, Any] | str | bytes,
+        *,
+        idempotency_key: str | None = None,
+        scope_id: ScopeId,
+    ) -> AppendResult: ...
+
+    def transition_bucket(
+        self,
+        src_ref: ObjRef,
+        dst_ref: ObjRef,
+        updated_content: bytes | str | None,
+        *,
+        expected_src_version: ExpectedVersion,
+        scope_id: ScopeId,
+    ) -> WriteResult: ...
+
+    def read_blob(self, ref: ObjRef, *, viewer: ViewerContext) -> ReadResult: ...
+
+    def write_blob(
+        self,
+        ref: ObjRef,
+        data: bytes,
+        *,
+        expected_version: ExpectedVersion,
+        scope_id: ScopeId,
+        mode: int | None = None,
+    ) -> WriteResult: ...
+
+    def purge_trashed_only(
+        self,
+        ref: ObjRef,
+        *,
+        actor: str,
+        reason: str,
+        gate_verdict: str,
+    ) -> None: ...
+
+
+class _GitPlainPathOnlyMount:
+    """Lightweight POSIX path descriptor used by StoreRegistry before GitPlainStore is bound."""
+
+    def __init__(self, repo_root: Path) -> None:
+        self._repo_root = repo_root
+        self._caps = StoreCapabilities(
+            backend_id=DEFAULT_BACKEND,
+            posix_path_backed=True,
+            supports_cas=True,
+            supports_append_log=True,
+            supports_blobs=True,
+            supports_worktrees=True,
+            supports_git_history=True,
+            supports_locking=True,
+            allow_plaintext_disk_index=True,
+        )
+
+    def capabilities(self) -> StoreCapabilities:
+        return self._caps
+
+    def _unimplemented(self, op: str) -> Any:
+        raise UnsupportedCapabilityError(
+            f"Path-only mount for {self._repo_root} does not implement {op}; register GitPlainStore"
+        )
+
+    def read(self, ref: ObjRef, *, viewer: ViewerContext, max_bytes: int | None = None) -> ReadResult:
+        return self._unimplemented("read")
+
+    def stat(self, ref: ObjRef, *, viewer: ViewerContext) -> StatResult:
+        return self._unimplemented("stat")
+
+    def list_refs(
+        self,
+        prefix: ObjRef | str,
+        *,
+        viewer: ViewerContext,
+        recursive: bool = True,
+    ) -> list[ArtifactEntry]:
+        return self._unimplemented("list_refs")
+
+    def write_cas(
+        self,
+        ref: ObjRef,
+        content: bytes | str,
+        *,
+        expected_version: ExpectedVersion,
+        scope_id: ScopeId,
+        mode: int | None = None,
+        actor: str = "",
+    ) -> WriteResult:
+        return self._unimplemented("write_cas")
+
+    def append_record(
+        self,
+        ref: ObjRef,
+        entry: Mapping[str, Any] | str | bytes,
+        *,
+        idempotency_key: str | None = None,
+        scope_id: ScopeId,
+    ) -> AppendResult:
+        return self._unimplemented("append_record")
+
+    def transition_bucket(
+        self,
+        src_ref: ObjRef,
+        dst_ref: ObjRef,
+        updated_content: bytes | str | None,
+        *,
+        expected_src_version: ExpectedVersion,
+        scope_id: ScopeId,
+    ) -> WriteResult:
+        return self._unimplemented("transition_bucket")
+
+    def read_blob(self, ref: ObjRef, *, viewer: ViewerContext) -> ReadResult:
+        return self._unimplemented("read_blob")
+
+    def write_blob(
+        self,
+        ref: ObjRef,
+        data: bytes,
+        *,
+        expected_version: ExpectedVersion,
+        scope_id: ScopeId,
+        mode: int | None = None,
+    ) -> WriteResult:
+        return self._unimplemented("write_blob")
+
+    def purge_trashed_only(
+        self,
+        ref: ObjRef,
+        *,
+        actor: str,
+        reason: str,
+        gate_verdict: str,
+    ) -> None:
+        self._unimplemented("purge_trashed_only")
+
+
+_DEFAULT_GIT_PLAIN_FACTORY: Callable[[Path], ArtifactStoreProvider] | None = None
+
+
+def register_default_git_plain_factory(factory: Callable[[Path], ArtifactStoreProvider] | None) -> None:
+    """Register the fast-path ``git_plain`` provider factory used by ``StoreRegistry.for_repo()``."""
+    global _DEFAULT_GIT_PLAIN_FACTORY
+    _DEFAULT_GIT_PLAIN_FACTORY = factory
+
+
+@dataclass(frozen=True)
+class MountRegistration:
+    """Registered storage mount record inside :class:`StoreRegistry`."""
+
+    mount_id: str
+    provider: ArtifactStoreProvider
+    root_path: Path | None = None
+    default_scope: ScopeId = SCOPE_REPO_PRIVATE
+
+    def __post_init__(self) -> None:
+        validate_mount_id(self.mount_id)
+        validate_scope_id(self.default_scope)
+
+
+class _ClassOrInstanceMethod:
+    """Descriptor allowing ``StoreRegistry.to_ref(...)`` as both classmethod and instance method."""
+
+    def __init__(self, func: Any) -> None:
+        self._func = func.__func__ if isinstance(func, staticmethod) else func
+
+    def __get__(self, instance: Any, owner: type[Any]) -> Callable[..., ObjRef]:
+        if instance is None:
+            return functools.partial(self._func, None)
+        return functools.partial(self._func, instance)
+
+
+def _check_confined_lexical_path(base_root: Path, candidate: Path) -> Path:
+    """Ensure ``candidate`` resolves inside ``base_root`` with zero symlink traversal."""
+    base_resolved = base_root.expanduser().resolve()
+    cand_raw = candidate if candidate.is_absolute() else (base_resolved / candidate)
+
+    # Reject explicit '..' traversal in raw path segments before resolution.
+    if ".." in cand_raw.parts:
+        raise PathEscapeError(f"Path traversal ('..') rejected: {candidate!s}")
+
+    cand_resolved = cand_raw.resolve()
+    if not cand_resolved.is_relative_to(base_resolved):
+        raise PathEscapeError(f"Path {candidate!s} escapes root {base_resolved}")
+
+    # Determine lexical relative segments to catch symlinks inside base_resolved.
+    rel_lexical: Path | None = None
+    for anchor in (base_root, base_resolved):
+        try:
+            rel_lexical = cand_raw.relative_to(anchor)
+            break
+        except ValueError:
+            continue
+    if rel_lexical is None:
+        rel_lexical = cand_resolved.relative_to(base_resolved)
+
+    cursor = base_resolved
+    for part in rel_lexical.parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise PathEscapeError(f"Symlink traversal rejected at {cursor}")
+
+    if cand_raw.is_symlink() or cand_resolved.is_symlink():
+        raise PathEscapeError(f"Symlink target rejected: {candidate!s}")
+
+    return cand_resolved
+
+
+def _dual_read_meta_key(rel_posix: str, base_resolved: Path, *, for_write: bool) -> str:
+    """Normalize ``_cns`` / legacy ``_eos`` segments preserving dual-read and canonical writes."""
+    parts = rel_posix.split("/")
+    has_cns = "_cns" in parts
+    has_eos = "_eos" in parts
+    if not has_cns and not has_eos:
+        return rel_posix
+
+    cns_rel = "/".join("_cns" if p == "_eos" else p for p in parts)
+    eos_rel = "/".join("_eos" if p == "_cns" else p for p in parts)
+
+    if for_write:
+        # Preserve existing legacy artifact only if it already exists on disk without _cns;
+        # new writes always canonicalize to _cns.
+        if has_eos and (base_resolved / rel_posix).exists() and not (base_resolved / cns_rel).exists():
+            return rel_posix
+        return cns_rel
+
+    if (base_resolved / rel_posix).exists():
+        return rel_posix
+    if has_cns and (base_resolved / eos_rel).exists():
+        return eos_rel
+    if has_eos and (base_resolved / cns_rel).exists():
+        return cns_rel
+    return rel_posix
+
+
+class StoreRegistry:
+    """Mount registry, provider router, and bidirectional ``Path <-> ObjRef`` shim."""
+
+    def __init__(self, *, repo_root: Path | str | None = None) -> None:
+        self._repo_root: Path | None = (
+            Path(repo_root).expanduser().resolve() if repo_root is not None else None
+        )
+        self._mounts: dict[str, MountRegistration] = {}
+
+    @property
+    def repo_root(self) -> Path | None:
+        return self._repo_root
+
+    def register_mount(
+        self,
+        mount_id: str,
+        provider: ArtifactStoreProvider,
+        *,
+        root_path: Path | str | None = None,
+        default_scope: ScopeId = SCOPE_REPO_PRIVATE,
+        replace: bool = False,
+    ) -> MountRegistration:
+        validate_mount_id(mount_id)
+        if not isinstance(provider, ArtifactStoreProvider):
+            raise TypeError(f"provider must satisfy ArtifactStoreProvider Protocol, got {type(provider).__name__}")
+        caps = provider.capabilities()
+        if not isinstance(caps, StoreCapabilities):
+            raise TypeError("provider.capabilities() must return StoreCapabilities")
+        if mount_id in self._mounts and not replace:
+            raise StorageError(f"Mount {mount_id!r} is already registered")
+
+        resolved_root: Path | None = None
+        if caps.posix_path_backed:
+            if root_path is not None:
+                resolved_root = Path(root_path).expanduser().resolve()
+        elif root_path is not None:
+            raise StorageError(
+                f"Non-POSIX backend {caps.backend_id!r} mount {mount_id!r} must not bind a local root_path"
+            )
+
+        reg = MountRegistration(
+            mount_id=mount_id,
+            provider=provider,
+            root_path=resolved_root,
+            default_scope=default_scope,
+        )
+        self._mounts[mount_id] = reg
+        return reg
+
+    def has_mount(self, mount_id: str) -> bool:
+        return mount_id in self._mounts
+
+    def list_mounts(self) -> tuple[str, ...]:
+        """Return registered mount IDs in canonical lexicographic order."""
+        return tuple(sorted(self._mounts))
+
+    def get_mount(self, mount_id: str = DEFAULT_MOUNT) -> MountRegistration:
+        reg = self._mounts.get(mount_id)
+        if reg is None:
+            raise MountNotFoundError(f"Mount {mount_id!r} is not registered")
+        return reg
+
+    def get_provider(self, mount_id: str = DEFAULT_MOUNT) -> ArtifactStoreProvider:
+        return self.get_mount(mount_id).provider
+
+    def provider_for(self, ref: ObjRef) -> ArtifactStoreProvider:
+        reg = self.get_mount(ref.mount)
+        caps = reg.provider.capabilities()
+        if caps.backend_id != ref.backend:
+            raise MountNotFoundError(
+                f"Mount {ref.mount!r} uses backend {caps.backend_id!r}, not {ref.backend!r}"
+            )
+        return reg.provider
+
+    def get_mount_root(self, mount_id: str = DEFAULT_MOUNT) -> Path | None:
+        reg = self.get_mount(mount_id)
+        if not reg.provider.capabilities().posix_path_backed:
+            return None
+        return reg.root_path
+
+    @classmethod
+    def for_repo(
+        cls,
+        repo_root: Path | str,
+        *,
+        default_provider: ArtifactStoreProvider | None = None,
+        config: Mapping[str, Any] | None = None,
+    ) -> StoreRegistry:
+        """Return a lightweight :class:`StoreRegistry` for ``repo_root`` with zero DB/plugin imports."""
+        root = Path(repo_root).expanduser().resolve()
+        registry = cls(repo_root=root)
+
+        storage_cfg = config.get("storage") if isinstance(config, Mapping) else None
+        has_extra_mounts = bool(
+            isinstance(storage_cfg, Mapping)
+            and (storage_cfg.get("mounts") or storage_cfg.get("backends"))
+        )
+
+        provider = default_provider
+        if provider is None and not has_extra_mounts and _DEFAULT_GIT_PLAIN_FACTORY is not None:
+            provider = _DEFAULT_GIT_PLAIN_FACTORY(root)
+        if provider is None:
+            provider = _GitPlainPathOnlyMount(root)
+
+        caps = provider.capabilities()
+        registry.register_mount(
+            DEFAULT_MOUNT,
+            provider,
+            root_path=root if caps.posix_path_backed else None,
+        )
+        return registry
+
+    @staticmethod
+    def _to_ref_impl(
+        self_or_none: StoreRegistry | None,
+        path_or_uri: ObjRef | Path | str,
+        *,
+        repo_root: Path | str | None = None,
+        mount: str = DEFAULT_MOUNT,
+        backend: str = DEFAULT_BACKEND,
+        for_write: bool = False,
+    ) -> ObjRef:
+        if isinstance(path_or_uri, ObjRef):
+            return path_or_uri
+        if isinstance(path_or_uri, str):
+            if "\x00" in path_or_uri:
+                raise InvalidObjRefError("Path or URI contains NUL byte")
+            if "://" in path_or_uri:
+                return ObjRef.from_uri(path_or_uri)
+
+        validate_mount_id(mount)
+        validate_backend_id(backend)
+
+        base_root: Path | None = Path(repo_root) if repo_root is not None else None
+        if base_root is None and self_or_none is not None:
+            if self_or_none.has_mount(mount):
+                base_root = self_or_none.get_mount_root(mount)
+            if base_root is None:
+                base_root = self_or_none.repo_root
+        if base_root is None:
+            raise StorageError("repo_root is required to resolve a local path to ObjRef")
+
+        base_resolved = base_root.expanduser().resolve()
+        raw_path = Path(path_or_uri)
+        cand_resolved = _check_confined_lexical_path(base_root, raw_path)
+        rel_posix = cand_resolved.relative_to(base_resolved).as_posix()
+        if not rel_posix or rel_posix == ".":
+            raise InvalidObjRefError("Cannot map repository root itself to ObjRef")
+
+        norm_key = _dual_read_meta_key(rel_posix, base_resolved, for_write=for_write)
+        return ObjRef(backend=backend, mount=mount, logical_key=norm_key)
+
+    to_ref = _ClassOrInstanceMethod(_to_ref_impl)
+
+    def to_local_path(self, ref: ObjRef | str) -> Path | None:
+        """Return confined local :class:`Path` strictly when backend ``posix_path_backed`` is True, else ``None``."""
+        parsed = parse_obj_ref(ref)
+        reg = self.get_mount(parsed.mount)
+        caps = reg.provider.capabilities()
+        if caps.backend_id != parsed.backend:
+            raise MountNotFoundError(
+                f"Mount {parsed.mount!r} uses backend {caps.backend_id!r}, not {parsed.backend!r}"
+            )
+        if not caps.posix_path_backed:
+            return None
+        base_root = reg.root_path if reg.root_path is not None else self._repo_root
+        if base_root is None:
+            return None
+        base_resolved = base_root.expanduser().resolve()
+        return _check_confined_lexical_path(base_resolved, Path(parsed.logical_key))
+
+
+__all__ = [
+    "AppendResult",
+    "ArtifactEntry",
+    "ArtifactLockedError",
+    "ArtifactMeta",
+    "ArtifactNotFoundError",
+    "ArtifactRedactedError",
+    "ArtifactStoreProvider",
+    "CNS_URI_SCHEME",
+    "CORE_SCOPE_TIERS",
+    "CREATE_IF_ABSENT",
+    "DEFAULT_BACKEND",
+    "DEFAULT_MAX_ARTIFACT_BYTES",
+    "DEFAULT_MOUNT",
+    "DEFAULT_SCOPE_LATTICE",
+    "ExpectedVersion",
+    "InvalidObjRefError",
+    "Locked",
+    "MountNotFoundError",
+    "MountRegistration",
+    "ObjRef",
+    "PURGE_ALLOWED_GATE_VERDICT",
+    "PathEscapeError",
+    "ReadResult",
+    "Readable",
+    "Redacted",
+    "SCOPE_LOCAL_PRIVATE",
+    "SCOPE_PUBLIC",
+    "SCOPE_REPO_PRIVATE",
+    "ScopeId",
+    "ScopeLattice",
+    "ScopeViolationError",
+    "StatResult",
+    "StorageError",
+    "StoreCapabilities",
+    "StoreRegistry",
+    "UNCONDITIONAL",
+    "UnsupportedCapabilityError",
+    "VersionConflictError",
+    "ViewerContext",
+    "WriteResult",
+    "compute_viewer_clearance_hash",
+    "from_uri",
+    "is_valid_scope_id",
+    "normalize_scope_id",
+    "parse_obj_ref",
+    "register_default_git_plain_factory",
+    "to_uri",
+    "unwrap_readable",
+    "validate_backend_id",
+    "validate_logical_key",
+    "validate_mount_id",
+    "validate_purge_trashed_only",
+    "validate_scope_id",
+]

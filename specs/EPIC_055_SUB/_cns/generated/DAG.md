@@ -8,7 +8,8 @@
 
 #### Stream (no stream)
 
-- [S1-01](../work/S1-01.md) — Core Storage SPI: ObjRef, ScopeId, ViewerContext, 3-state ReadResult, and StoreRegistry · gate G1-SPI-CORE
+- [S1-02](../work/S1-02.md) — Default git_plain Reference Adapter and Zero-Overhead CLI Startup Fix · gate G1-SPI-CORE
+- [S1-03](../work/S1-03.md) — Entry-Point Plugin Discovery (swarmcns.plugins) and Local-First Trust Anchor · gate G1-SPI-CORE
 
 ## In progress
 
@@ -22,31 +23,31 @@ _None._
 
 ### G1-SPI-CORE
 
-Open cards on this gate: 4 of 4; open cards upstream of them: 0.
+Open cards on this gate: 3 of 4; open cards upstream of them: 0.
 
-Longest open chain (3 cards): S1-01 (todo) → S1-02 (todo) → S1-04 (todo)
+Longest open chain (2 cards): S1-02 (todo) → S1-04 (todo)
 
 ### G2-LEASES-ADAPTERS
 
-Open cards on this gate: 4 of 4; open cards upstream of them: 4.
+Open cards on this gate: 4 of 4; open cards upstream of them: 3.
 
-Longest open chain (6 cards): S1-01 (todo) → S1-02 (todo) → S2-01 (todo) → S2-02 (todo) → S2-03 (todo) → S2-04 (todo)
+Longest open chain (5 cards): S1-02 (todo) → S2-01 (todo) → S2-02 (todo) → S2-03 (todo) → S2-04 (todo)
 
 ### G3-RECALL-ISOLATION
 
-Open cards on this gate: 5 of 5; open cards upstream of them: 8.
+Open cards on this gate: 5 of 5; open cards upstream of them: 7.
 
-Longest open chain (9 cards): S1-01 (todo) → S1-02 (todo) → S2-01 (todo) → S2-02 (todo) → S2-03 (todo) → S2-04 (todo) → S3-01 (todo) → S3-02 (todo) → S3-03 (todo)
+Longest open chain (8 cards): S1-02 (todo) → S2-01 (todo) → S2-02 (todo) → S2-03 (todo) → S2-04 (todo) → S3-01 (todo) → S3-02 (todo) → S3-03 (todo)
 
 ### G4-GOV-E2E
 
-Open cards on this gate: 3 of 3; open cards upstream of them: 13.
+Open cards on this gate: 3 of 3; open cards upstream of them: 12.
 
-Longest open chain (12 cards): S1-01 (todo) → S1-02 (todo) → S2-01 (todo) → S2-02 (todo) → S2-03 (todo) → S2-04 (todo) → S3-01 (todo) → S3-02 (todo) → S3-05 (todo) → S4-01 (todo) → S4-02 (todo) → S4-03 (todo)
+Longest open chain (11 cards): S1-02 (todo) → S2-01 (todo) → S2-02 (todo) → S2-03 (todo) → S2-04 (todo) → S3-01 (todo) → S3-02 (todo) → S3-05 (todo) → S4-01 (todo) → S4-02 (todo) → S4-03 (todo)
 
 ### Longest open chain overall
 
-12 cards: S1-01 (todo) → S1-02 (todo) → S2-01 (todo) → S2-02 (todo) → S2-03 (todo) → S2-04 (todo) → S3-01 (todo) → S3-02 (todo) → S3-05 (todo) → S4-01 (todo) → S4-02 (todo) → S4-03 (todo)
+11 cards: S1-02 (todo) → S2-01 (todo) → S2-02 (todo) → S2-03 (todo) → S2-04 (todo) → S3-01 (todo) → S3-02 (todo) → S3-05 (todo) → S4-01 (todo) → S4-02 (todo) → S4-03 (todo)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -57,7 +58,6 @@ graph TD
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
   subgraph stage_S1 [S1]
-    S1_01["S1-01 · Core Storage SPI: ObjRef, ScopeId, ViewerContext, 3-state R…"]:::todo
     S1_02["S1-02 · Default git_plain Reference Adapter and Zero-Overhead CLI S…"]:::todo
     S1_03["S1-03 · Entry-Point Plugin Discovery (swarmcns.plugins) and Local-F…"]:::todo
     S1_04["S1-04 · Persistence-Sink & Lock-Ordering AST Ratchets, Zero-Overhea…"]:::todo
@@ -80,12 +80,8 @@ graph TD
     S4_02["S4-02 · Scope-Isolated .cns-board/, Clearance-Matched @verifier, Me…"]:::todo
     S4_03["S4-03 · Assistant/14-Locale UI/Docs Sync, 50-Agent Multi-Backend Ch…"]:::todo
   end
-  S1_01 --> S1_02
-  S1_01 --> S1_03
-  S1_01 --> S1_04
   S1_02 --> S1_04
   S1_03 --> S1_04
-  S1_01 --> S2_01
   S1_02 --> S2_01
   S2_01 --> S2_02
   S2_02 --> S2_03
@@ -93,7 +89,6 @@ graph TD
   S2_01 --> S2_04
   S2_02 --> S2_04
   S2_03 --> S2_04
-  S1_01 --> S3_01
   S2_03 --> S3_01
   S2_04 --> S3_01
   S3_01 --> S3_02
@@ -103,7 +98,6 @@ graph TD
   S3_01 --> S3_04
   S3_02 --> S3_05
   S3_04 --> S3_05
-  S1_01 --> S4_01
   S3_01 --> S4_01
   S3_05 --> S4_01
   S3_01 --> S4_02

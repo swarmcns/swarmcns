@@ -77,6 +77,8 @@ SwarmCNS stores all authoritative project state in plain Git-versioned Markdown 
 
 Every epic lives in its own directory (`specs/EPIC_<EEE>_<XXX>/_cns/`) containing authoritative work cards (`work/<ID>.md`), append-only architecture decisions (`DECISIONS.md`), charter (`EPIC.md`), plan (`PLAN.md`), owner directives (`OWNER_INBOX.md`), and mechanically regenerated views (`STATE.md`, `generated/LEDGER.md`, `generated/DAG.md`). Multi-epic work organizes cleanly into named **Streams** configured under `streams:` in `cns/cns_repo_config.yaml` (and gitignored `.cns-local/cns_local_streams.yaml`), with atomic single-file writes (`framework/_atomic.py`: `mkstemp` + `fsync` + `os.replace`), cross-IDE `PreToolUse` mechanical card-creation protection (`plugins/antigravity-swarmcns/hooks/cns_card_guard.py`), policy-driven idempotent stream enrichment (`stream_settings.<stream>.enrichment`), `$0` `epic.py new --auto-link`, and optional Gherkin (`Given/When/Then`) acceptance criteria (`epic.py new --ac-format gherkin`).
 
+Substrate storage interfaces live in `framework/cns_storage.py` (pure stdlib, zero import-time DB or plugin overhead), defining canonical `ObjRef` URIs (`cns://<backend>/<mount>/<logical_key>`), fail-closed `ScopeId` normalization and `ScopeLattice`, tamper-evident `ViewerContext`, typed 3-state `ReadResult` (`Readable | Redacted | Locked`), `ArtifactStoreProvider`, and `StoreRegistry` with `_cns`/`_eos` dual-read path mapping.
+
 - **Learn more:** [Vocabulary](VOCABULARY.md) · [User Guide](USER_GUIDE.md) · [Architecture](ARCHITECTURE.md)
 
 ### 1.2 Atomic Claims, File-Scope Locks & Protected Paths
