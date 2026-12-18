@@ -135,7 +135,7 @@ def test_pre_claim_ref_sanitization_and_lifecycle(tmp_path: Path) -> None:
 
     stamp1 = cns_rewind.stamp_pre_claim_ref(repo, "EPIC_024_WKT", "S1-02", 1, worktree_path=wt)
     assert stamp1["ok"] is True
-    assert stamp1["ref_name"] == "refs/eos/pre-claim/EPIC_024_WKT/S1-02/epoch_1"
+    assert stamp1["ref_name"] == "refs/cns/pre-claim/EPIC_024_WKT/S1-02/epoch_1"
     assert stamp1["target_sha"] == base_sha
     assert set(stamp1["untracked_files"]) == {"nested/keep.txt", "pre_existing.txt"}
     manifest_p = Path(stamp1["manifest_path"])

@@ -97,7 +97,8 @@ DEFAULT_BRANCH_PREFIX: str = "eos"
 DEFAULT_MAX_WORKTREES: int = 40
 WORKTREE_LINEAGE_FILENAME: str = "worktree_lineage.json"
 WORKTREE_LINEAGE_LOCK_FILENAME: str = "worktree_lineage.lock"
-PRE_DECISION_REF_PREFIX: str = "refs/eos/pre-decision"
+PRE_DECISION_REF_PREFIX: str = "refs/cns/pre-decision"
+LEGACY_PRE_DECISION_REF_PREFIX: str = "refs/eos/pre-decision"
 _LINEAGE_INPROC_LOCK_GUARD = threading.Lock()
 _LINEAGE_INPROC_LOCKS: dict[str, threading.Lock] = {}
 _LINEAGE_HELD_TLS = threading.local()
@@ -1013,20 +1014,55 @@ def _validate_decision_ref_id(decision_id: str) -> str:
     return clean
 
 
+def get_workspace_capabilities(repo_root_or_provider: Any) -> Any:
+    """Return ``WorkspaceCapabilities`` for a repository path or storage/workspace provider."""
+    try:
+        if __package__:
+            from .cns_storage_leases import WorkspaceCapabilities, default_workspace_capabilities
+        else:  # pragma: no cover
+            from cns_storage_leases import WorkspaceCapabilities, default_workspace_capabilities  # type: ignore[no-redef]
+    except ImportError:  # pragma: no cover
+        return None
+
+    if hasattr(repo_root_or_provider, "workspace_capabilities") and callable(
+        repo_root_or_provider.workspace_capabilities
+    ):
+        caps = repo_root_or_provider.workspace_capabilities()
+        if isinstance(caps, WorkspaceCapabilities):
+            return caps
+
+    if hasattr(repo_root_or_provider, "capabilities") and callable(
+        repo_root_or_provider.capabilities
+    ):
+        caps = repo_root_or_provider.capabilities()
+        if isinstance(caps, WorkspaceCapabilities):
+            return caps
+        if hasattr(caps, "supports_worktrees"):
+            return default_workspace_capabilities(bool(getattr(caps, "supports_worktrees")))
+
+    primary = resolve_primary_repo_root(repo_root_or_provider)
+    has_git = resolve_git_common_dir(primary) is not None
+    return default_workspace_capabilities(has_git)
+
+
 def pre_decision_ref_name(decision_id: str) -> str:
-    """Return canonical Git ref ``refs/eos/pre-decision/<DEC-ID>``."""
+    """Return canonical Git ref ``refs/cns/pre-decision/<DEC-ID>``."""
     return f"{PRE_DECISION_REF_PREFIX}/{_validate_decision_ref_id(decision_id)}"
 
 
 def resolve_pre_decision_ref(repo_root: Path | str, decision_id: str) -> str | None:
-    """Return the commit SHA pointed to by ``refs/eos/pre-decision/<DEC-ID>``, or None."""
+    """Return the commit SHA pointed to by ``refs/cns/pre-decision/<DEC-ID>`` (dual-reading ``refs/eos/pre-decision/*``)."""
     primary = resolve_primary_repo_root(repo_root)
-    ref_name = pre_decision_ref_name(decision_id)
-    proc = _run_git(primary, ["rev-parse", "--verify", "--quiet", f"{ref_name}^{{commit}}"])
-    if proc.returncode != 0:
-        return None
-    sha = proc.stdout.strip()
-    return sha or None
+    clean_dec = _validate_decision_ref_id(decision_id)
+    canon_ref = f"{PRE_DECISION_REF_PREFIX}/{clean_dec}"
+    legacy_ref = f"{LEGACY_PRE_DECISION_REF_PREFIX}/{clean_dec}"
+    for ref_name in (canon_ref, legacy_ref):
+        proc = _run_git(primary, ["rev-parse", "--verify", "--quiet", f"{ref_name}^{{commit}}"])
+        if proc.returncode == 0:
+            sha = proc.stdout.strip()
+            if sha:
+                return sha
+    return None
 
 
 def stamp_pre_decision_ref(
@@ -1101,8 +1137,13 @@ def discover_worktrees(
     repo_root: Path | str,
     *,
     target_branch: str | None = None,
+    workspace_provider: Any = None,
 ) -> list[dict[str, Any]]:
     """Discover all registered worktrees sharing ``--git-common-dir`` with ``repo_root``."""
+    if workspace_provider is not None:
+        ws_caps = get_workspace_capabilities(workspace_provider)
+        if ws_caps is not None and not ws_caps.supports_worktrees:
+            return []
     primary = resolve_primary_repo_root(repo_root)
     primary_common = resolve_git_common_dir(primary)
     if primary_common is None:
@@ -2014,11 +2055,29 @@ def spawn_worktree(
     seed_from: Sequence[str] | None = None,
     repo_trusted: bool | None = None,
     allow_cow_fallback: bool = True,
+    workspace_provider: Any = None,
 ) -> dict[str, Any]:
     """Create a sibling worktree ``../<repo>-wt-<epic_slug>-<card_slug>-e<epoch>`` on ``<branch_prefix>/<epic_id>/<card_id>``."""
+    if workspace_provider is not None:
+        ws_caps = get_workspace_capabilities(workspace_provider)
+        if ws_caps is not None and not ws_caps.supports_worktrees:
+            if __package__:
+                from .cns_storage import UnsupportedCapabilityError
+            else:  # pragma: no cover
+                from cns_storage import UnsupportedCapabilityError  # type: ignore[no-redef]
+            raise UnsupportedCapabilityError(
+                f"Backend does not support Git worktrees (supports_worktrees=False); "
+                f"refusing to spawn worktree for {epic_id}/{card_id}"
+            )
     primary = resolve_primary_repo_root(repo_root)
     if resolve_git_common_dir(primary) is None:
-        raise WorktreeError(f"Repository {primary} is not a Git repository")
+        if __package__:
+            from .cns_storage import UnsupportedCapabilityError
+        else:  # pragma: no cover
+            from cns_storage import UnsupportedCapabilityError  # type: ignore[no-redef]
+        raise UnsupportedCapabilityError(
+            f"Repository {primary} is not a Git repository (supports_worktrees=False)"
+        )
 
     safe_epic = _validate_safe_id_token(epic_id, "epic_id")
     safe_card = _validate_safe_id_token(card_id, "card_id")

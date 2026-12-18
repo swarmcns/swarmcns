@@ -299,6 +299,8 @@ def _upsert_session_unlocked(
     intent: str = "",
     paths: list[str] | tuple[str, ...] = (),
     branch: str = "",
+    backend: str = "git_plain",
+    mount_id: str = "default",
     ttl_seconds: int = DEFAULT_SESSION_TTL_SECONDS,
     now: float,
     merge_paths: bool = False,
@@ -325,6 +327,8 @@ def _upsert_session_unlocked(
         "intent": str(intent or existing.get("intent") or "").strip(),
         "paths": norm_paths,
         "branch": str(branch or existing.get("branch") or "").strip(),
+        "backend": str(backend or existing.get("backend") or "git_plain").strip() or "git_plain",
+        "mount_id": str(mount_id or existing.get("mount_id") or "default").strip() or "default",
         "host": str(existing.get("host") or _current_host()),
         "created_at": created_at,
         "created_ts": created_ts,
@@ -348,12 +352,46 @@ def _peer_active_paths(doc: dict[str, Any], peer_sid: str) -> list[str]:
     return cns_board.normalize_owned_paths(paths)
 
 
-def _paths_list_overlap(paths_a: list[str], paths_b: list[str]) -> list[str]:
+def _entry_mount_scope(rec: dict[str, Any] | None) -> tuple[str, str]:
+    if not isinstance(rec, dict):
+        return ("git_plain", "default")
+    backend = str(rec.get("backend") or "git_plain").strip() or "git_plain"
+    mount_id = str(rec.get("mount_id") or "default").strip() or "default"
+    return (backend, mount_id)
+
+
+def _scoped_overlap(
+    path_a: str,
+    path_b: str,
+    scope_a: tuple[str, str],
+    scope_b: tuple[str, str],
+) -> bool:
+    if scope_a != scope_b:
+        return False
+    try:
+        if __package__:
+            from .cns_storage_leases import scoped_paths_overlap
+        else:  # pragma: no cover
+            from cns_storage_leases import scoped_paths_overlap  # type: ignore[no-redef]
+        return scoped_paths_overlap(path_a, path_b, scope_a=scope_a, scope_b=scope_b)
+    except ImportError:  # pragma: no cover
+        return cns_board.paths_overlap(path_a, path_b)
+
+
+def _paths_list_overlap(
+    paths_a: list[str],
+    paths_b: list[str],
+    *,
+    scope_a: tuple[str, str] = ("git_plain", "default"),
+    scope_b: tuple[str, str] = ("git_plain", "default"),
+) -> list[str]:
+    if scope_a != scope_b:
+        return []
     hits: list[str] = []
     seen: set[str] = set()
     for pa in paths_a:
         for pb in paths_b:
-            if cns_board.paths_overlap(pa, pb):
+            if _scoped_overlap(pa, pb, scope_a, scope_b):
                 for item in (pa, pb):
                     if item not in seen:
                         seen.add(item)
@@ -456,6 +494,8 @@ def acquire_ambient_lease(
     ttl_seconds: int = DEFAULT_LEASE_TTL_SECONDS,
     tool: str = "",
     branch: str = "",
+    backend: str = "git_plain",
+    mount_id: str = "default",
     force_override: bool = False,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
@@ -466,6 +506,9 @@ def acquire_ambient_lease(
     if not sid:
         raise ValueError("session_id must be non-empty")
     clean_agent = str(agent or sid).strip() or sid
+    clean_backend = str(backend or "git_plain").strip() or "git_plain"
+    clean_mount = str(mount_id or "default").strip() or "default"
+    req_scope = (clean_backend, clean_mount)
     norm_paths = cns_board.normalize_owned_paths(list(paths or ()))
     ttl = max(1, int(ttl_seconds))
 
@@ -480,6 +523,8 @@ def acquire_ambient_lease(
             intent=intent,
             paths=(),
             branch=branch,
+            backend=clean_backend,
+            mount_id=clean_mount,
             ttl_seconds=max(DEFAULT_SESSION_TTL_SECONDS, ttl),
             now=now,
         )
@@ -508,14 +553,18 @@ def acquire_ambient_lease(
         for peer_sid, peer_sess in sorted(doc["sessions"].items(), key=lambda kv: _session_sort_key(kv[1])):
             if peer_sid == sid:
                 continue
+            peer_lease = (doc.get("leases") or {}).get(peer_sid)
+            peer_scope = _entry_mount_scope(peer_lease if isinstance(peer_lease, dict) else peer_sess)
+            if peer_scope != req_scope:
+                continue
             peer_paths = _peer_active_paths(doc, peer_sid)
             if not peer_paths:
                 continue
             matched_req = [
-                req for req in norm_paths if any(cns_board.paths_overlap(req, pp) for pp in peer_paths)
+                req for req in norm_paths if any(_scoped_overlap(req, pp, req_scope, peer_scope) for pp in peer_paths)
             ]
             matched_peer = [
-                pp for pp in peer_paths if any(cns_board.paths_overlap(req, pp) for req in norm_paths)
+                pp for pp in peer_paths if any(_scoped_overlap(req, pp, req_scope, peer_scope) for req in norm_paths)
             ]
             if matched_req:
                 peer_sids.add(peer_sid)
@@ -674,7 +723,9 @@ def acquire_ambient_lease(
             }
 
         # Clean path lease (or force_override).
-        lease_rec = _record_lease_unlocked(doc, sid, clean_agent, norm_paths, intent, ttl, now)
+        lease_rec = _record_lease_unlocked(
+            doc, sid, clean_agent, norm_paths, intent, ttl, now, backend=clean_backend, mount_id=clean_mount
+        )
         _save_ambient_unlocked(bdir, doc, now)
         allowed, action, reason_code = evaluate_ambient_conflict_gate(
             bool(overlapping_peers), not bool(overlapping_peers), "none", False, False, force_override
@@ -698,6 +749,9 @@ def _record_lease_unlocked(
     intent: str,
     ttl: int,
     now: float,
+    *,
+    backend: str = "git_plain",
+    mount_id: str = "default",
 ) -> dict[str, Any]:
     leases = doc.setdefault("leases", {})
     existing_lease = leases.get(sid) if isinstance(leases.get(sid), dict) else {}
@@ -707,6 +761,8 @@ def _record_lease_unlocked(
         "session_id": sid,
         "agent": agent,
         "paths": merged_paths,
+        "backend": str(backend or existing_lease.get("backend") or "git_plain").strip() or "git_plain",
+        "mount_id": str(mount_id or existing_lease.get("mount_id") or "default").strip() or "default",
         "intent": str(intent or existing_lease.get("intent") or "").strip(),
         "acquired_at": str(existing_lease.get("acquired_at") or _utc_iso(acquired_ts)),
         "acquired_ts": acquired_ts,

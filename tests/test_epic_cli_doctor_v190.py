@@ -367,7 +367,7 @@ def test_causal_decision_rollback_saga_end_to_end_and_resume(tmp_path: Path, cap
     )
     assert rc == 0
     res_out = json.loads(capsys.readouterr().out)
-    assert res_out["pre_decision_ref"] == "refs/eos/pre-decision/DEC-010"
+    assert res_out["pre_decision_ref"] == "refs/cns/pre-decision/DEC-010"
     assert cns_worktree.resolve_pre_decision_ref(repo, "DEC-010") is not None
 
     # Record open Draft PR + ResultsLedger win + IRREVERSIBLE_EXTERNAL effect

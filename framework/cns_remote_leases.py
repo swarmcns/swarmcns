@@ -49,7 +49,8 @@ except ImportError:  # pragma: no cover - package-relative fallback
 
 SCHEMA_VERSION = 1
 
-LEASE_REF_PREFIX = "refs/eos/leases"
+LEASE_REF_PREFIX = "refs/cns/leases"
+LEGACY_LEASE_REF_PREFIX = "refs/eos/leases"
 LEASE_BLOB_FILENAME = "lease.json"
 
 DEFAULT_LEASE_TTL_SECONDS = 1800
@@ -234,15 +235,45 @@ def _validate_ref_segment(raw: Any, label: str) -> str:
 
 
 def lease_ref_for(epic_id: str, card_id: str) -> str:
-    """Return validated Git lease ref ``refs/eos/leases/<epic_id>/<card_id>``."""
+    """Return canonical validated Git lease ref ``refs/cns/leases/<epic_id>/<card_id>``."""
     clean_epic = _validate_ref_segment(epic_id, "epic_id")
     clean_card = _validate_ref_segment(card_id, "card_id")
     ref = f"{LEASE_REF_PREFIX}/{clean_epic}/{clean_card}"
     return validate_lease_ref(ref)
 
 
+def legacy_lease_ref_for(epic_id: str, card_id: str) -> str:
+    """Return legacy dual-read Git lease ref ``refs/eos/leases/<epic_id>/<card_id>``."""
+    clean_epic = _validate_ref_segment(epic_id, "epic_id")
+    clean_card = _validate_ref_segment(card_id, "card_id")
+    ref = f"{LEGACY_LEASE_REF_PREFIX}/{clean_epic}/{clean_card}"
+    return validate_lease_ref(ref)
+
+
+def _resolve_remote_lease_ref(
+    repo_root: Path,
+    remote: str,
+    epic_id: str,
+    card_id: str,
+) -> tuple[str, str, bool]:
+    """Dual-read canonical ``refs/cns/leases/*`` then legacy ``refs/eos/leases/*``.
+
+    Returns ``(effective_ref, remote_oid, is_legacy)``. When neither exists on
+    the remote, returns ``(canonical_ref, "", False)``.
+    """
+    canon_ref = lease_ref_for(epic_id, card_id)
+    canon_oid = _ls_remote_lease_oid(repo_root, remote, canon_ref)
+    if canon_oid:
+        return canon_ref, canon_oid, False
+    legacy_ref = legacy_lease_ref_for(epic_id, card_id)
+    legacy_oid = _ls_remote_lease_oid(repo_root, remote, legacy_ref)
+    if legacy_oid:
+        return legacy_ref, legacy_oid, True
+    return canon_ref, "", False
+
+
 def validate_lease_ref(ref: Any) -> str:
-    """Strictly validate a full ``refs/eos/leases/<epic_id>/<card_id>`` ref string."""
+    """Strictly validate a full ``refs/cns/leases/<epic_id>/<card_id>`` (or legacy ``refs/eos/leases/...``) ref."""
     if not isinstance(ref, str) or not ref:
         raise RemoteLeaseValidationError("Lease ref must be a non-empty string", code="invalid_lease_ref")
     if ref != ref.strip() or _has_control_or_space(ref) or "\x00" in ref:
@@ -257,7 +288,7 @@ def validate_lease_ref(ref: Any) -> str:
                 code="invalid_lease_ref",
             )
     parts = ref.split("/")
-    if len(parts) != 5 or "/".join(parts[:3]) != LEASE_REF_PREFIX:
+    if len(parts) != 5 or "/".join(parts[:3]) not in (LEASE_REF_PREFIX, LEGACY_LEASE_REF_PREFIX):
         raise RemoteLeaseValidationError(
             f"Lease ref {ref!r} must match {LEASE_REF_PREFIX}/<epic_id>/<card_id>",
             code="invalid_lease_ref",
@@ -963,13 +994,15 @@ def acquire_remote_lease(
     if not enabled:
         return _disabled_response(op="acquire", epic_id=clean_epic, card_id=clean_card, ref=ref, remote=clean_remote)
 
-    expected_oid = _ls_remote_lease_oid(resolved_root, clean_remote, ref)
+    read_ref, expected_oid, is_legacy = _resolve_remote_lease_ref(
+        resolved_root, clean_remote, clean_epic, clean_card
+    )
     prev_record: RemoteLeaseRecord | None = None
     if expected_oid:
         prev_record = _fetch_and_parse_lease(
             resolved_root,
             clean_remote,
-            ref,
+            read_ref,
             expected_oid,
             expected_epic_id=clean_epic,
             expected_card_id=clean_card,
@@ -985,16 +1018,20 @@ def acquire_remote_lease(
                 has_valid_reason=False,
             )
             raise LeaseConflictError(
-                f"Active remote lease on {ref} is held by {prev_record.holder!r} "
+                f"Active remote lease on {read_ref} is held by {prev_record.holder!r} "
                 f"(fencing_token={prev_record.fencing_token}, expires_at={prev_record.expires_at})",
                 code="active_lease_held",
                 details={
                     "decision": gate,
-                    "ref": ref,
+                    "ref": read_ref,
                     "remote_oid": expected_oid,
                     "lease": prev_record.to_dict(),
                 },
             )
+
+    # Always write new acquisitions to canonical refs/cns/leases/*; when taking over
+    # an expired/released legacy refs/eos/leases/* ref, canonical ref is initially absent.
+    cas_expected_old_oid = "" if is_legacy else expected_oid
 
     new_token = 1 if prev_record is None else (int(prev_record.fencing_token) + 1)
     now_iso = _utc_iso(now)
@@ -1032,7 +1069,7 @@ def acquire_remote_lease(
         remote=clean_remote,
         ref=ref,
         commit_oid=commit_oid,
-        expected_old_oid=expected_oid,
+        expected_old_oid=cas_expected_old_oid,
     )
 
     return {
@@ -1079,7 +1116,9 @@ def renew_remote_lease(
     if not enabled:
         return _disabled_response(op="renew", epic_id=clean_epic, card_id=clean_card, ref=ref, remote=clean_remote)
 
-    expected_oid = _ls_remote_lease_oid(resolved_root, clean_remote, ref)
+    ref, expected_oid, _is_legacy = _resolve_remote_lease_ref(
+        resolved_root, clean_remote, clean_epic, clean_card
+    )
     if not expected_oid:
         raise RemoteLeaseStateError(
             f"Cannot renew remote lease {ref}: lease does not exist on {clean_remote!r}",
@@ -1201,7 +1240,9 @@ def release_remote_lease(
     if not enabled:
         return _disabled_response(op="release", epic_id=clean_epic, card_id=clean_card, ref=ref, remote=clean_remote)
 
-    expected_oid = _ls_remote_lease_oid(resolved_root, clean_remote, ref)
+    ref, expected_oid, _is_legacy = _resolve_remote_lease_ref(
+        resolved_root, clean_remote, clean_epic, clean_card
+    )
     if not expected_oid:
         raise RemoteLeaseStateError(
             f"Cannot release remote lease {ref}: lease does not exist on {clean_remote!r}",
@@ -1323,7 +1364,9 @@ def revoke_remote_lease(
     if not enabled:
         return _disabled_response(op="revoke", epic_id=clean_epic, card_id=clean_card, ref=ref, remote=clean_remote)
 
-    expected_oid = _ls_remote_lease_oid(resolved_root, clean_remote, ref)
+    ref, expected_oid, _is_legacy = _resolve_remote_lease_ref(
+        resolved_root, clean_remote, clean_epic, clean_card
+    )
     if not expected_oid:
         raise RemoteLeaseStateError(
             f"Cannot revoke remote lease {ref}: lease does not exist on {clean_remote!r}",
@@ -1436,7 +1479,9 @@ def inspect_remote_lease(
         }
 
     try:
-        remote_oid = _ls_remote_lease_oid(resolved_root, clean_remote, ref)
+        ref, remote_oid, _is_legacy = _resolve_remote_lease_ref(
+            resolved_root, clean_remote, clean_epic, clean_card
+        )
     except RemoteLeaseOfflineError as exc:
         return {
             "ok": False,
@@ -1584,7 +1629,9 @@ def verify_fencing_token(
         )
 
     try:
-        remote_oid = _ls_remote_lease_oid(resolved_root, clean_remote, ref)
+        ref, remote_oid, _is_legacy = _resolve_remote_lease_ref(
+            resolved_root, clean_remote, clean_epic, clean_card
+        )
     except RemoteLeaseOfflineError as exc:
         return _fail("remote_offline", str(exc), exc=exc, offline=True)
 

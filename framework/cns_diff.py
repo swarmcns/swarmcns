@@ -485,7 +485,12 @@ def _registered_worktree_roots(repo_root: Path) -> set[Path]:
     return roots
 
 
-def is_path_inside_worktree_boundary(repo_root: Path | str, candidate_path: Path | str) -> bool:
+def is_path_inside_worktree_boundary(
+    repo_root: Path | str,
+    candidate_path: Path | str,
+    *,
+    snapshot_provider: Any = None,
+) -> bool:
     """Fail-closed check verifying ``candidate_path`` resolves inside ``repo_root`` or a registered git worktree."""
     if repo_root is None or candidate_path is None:
         return False
@@ -504,11 +509,32 @@ def is_path_inside_worktree_boundary(repo_root: Path | str, candidate_path: Path
     except (OSError, ValueError, RuntimeError):
         return False
 
+    if snapshot_provider is not None:
+        caps_fn = getattr(snapshot_provider, "capabilities", None)
+        caps = caps_fn() if callable(caps_fn) else None
+        if caps is not None and not getattr(caps, "supports_worktrees", False):
+            return resolved_cand == resolved_repo or resolved_cand.is_relative_to(resolved_repo)
+
     allowed_roots = _registered_worktree_roots(resolved_repo)
     for root in allowed_roots:
         if resolved_cand == root or resolved_cand.is_relative_to(root):
             return True
     return False
+
+
+def compute_diff_via_snapshot_provider(
+    snapshot_provider: Any,
+    snapshot: Any,
+    *,
+    current_state: dict[str, Any] | None = None,
+    worktree_path: Path | str | None = None,
+) -> Any:
+    """Delegate count-only secret-safe diffstat computation to a :class:`SnapshotProvider`."""
+    return snapshot_provider.diff_since_snapshot(
+        snapshot,
+        current_state=current_state,
+        worktree_path=worktree_path,
+    )
 
 
 def is_sensitive_path(rel_path: str) -> bool:

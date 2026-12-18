@@ -676,8 +676,24 @@ def collect_git_diff_paths(
     repo_root: Path | str,
     base: str,
     head: str = "HEAD",
+    *,
+    changeset_provider: Any = None,
 ) -> list[str]:
-    """Collect changed file paths via ``git diff --name-only <base>...<head>`` (fail-closed on shallow clones)."""
+    """Collect changed file paths via ``git diff --name-only <base>...<head>`` (fail-closed on shallow clones).
+
+    When ``changeset_provider`` is supplied, delegates to ``changeset_provider.changed_refs()``.
+    """
+    if changeset_provider is not None:
+        refs = changeset_provider.changed_refs(base, head)
+        out_p: list[str] = []
+        seen_p: set[str] = set()
+        for r in refs:
+            key = r.logical_key if hasattr(r, "logical_key") else str(r)
+            if key and key not in seen_p:
+                seen_p.add(key)
+                out_p.append(key)
+        return out_p
+
     root = Path(repo_root).expanduser().resolve()
     base_ref = _validate_git_ref(base, label="base")
     head_ref = _validate_git_ref(head, label="head")
@@ -748,8 +764,12 @@ def _collect_git_diff_line_count(
     repo_root: Path,
     base: str | None,
     head: str = "HEAD",
+    *,
+    changeset_provider: Any = None,
 ) -> int | None:
     """Return total added+deleted lines across a git diff range, or ``None`` if unavailable."""
+    if changeset_provider is not None:
+        return changeset_provider.diff_line_count(base, head)
     if not _is_git_repo(repo_root):
         return None
     try:
@@ -1227,6 +1247,7 @@ def compute_owned_files_sha256(
     *,
     git_rev: str | None = None,
     case_insensitive: bool = False,
+    changeset_provider: Any = None,
 ) -> str | None:
     """Compute deterministic SHA-256 over sorted existing files matching ``owns_paths``.
 
@@ -1234,7 +1255,14 @@ def compute_owned_files_sha256(
     in sorted repo-relative path order, returning ``sha256:empty`` when no
     matching files exist. When ``git_rev`` is given, reads committed git blobs at
     that revision (returning ``None`` fail-closed if git inspection fails).
+    When ``changeset_provider`` is supplied, delegates to ``compute_owned_digest()``.
     """
+    if changeset_provider is not None:
+        return changeset_provider.compute_owned_digest(
+            list(owns_paths or []),
+            revision=git_rev,
+            case_insensitive=case_insensitive,
+        )
     norm_owns = cns_board.normalize_owned_paths(list(owns_paths or []))
     if not norm_owns:
         return "sha256:empty"
@@ -1377,11 +1405,41 @@ def _check_git_head_drift(
     case_insensitive: bool = False,
     receipt_relpath: str | None = None,
     receipt_owned_sha256: str | None = None,
+    changeset_provider: Any = None,
 ) -> tuple[bool, list[str], str | None]:
     """Return ``(drifted, drifted_files, reason)`` checking commits from ``receipt_git_head..head_ref``."""
     head_sha = str(receipt_git_head or "").strip()
     if not head_sha or head_sha.lower() == "unknown":
         return True, [], "missing receipt Git HEAD"
+    if changeset_provider is not None:
+        if not changeset_provider.is_available():
+            return True, [], "changeset provider unavailable"
+        if not changeset_provider.is_ancestor(head_sha, head_ref):
+            return True, [], f"receipt revision {head_sha[:12]} is not an ancestor of {head_ref}"
+        if head_sha == head_ref:
+            return False, [], None
+        changed_refs = changeset_provider.changed_refs(head_sha, head_ref)
+        changed_since = [
+            cns_board.normalize_owned_path(r.logical_key if hasattr(r, "logical_key") else str(r))
+            for r in changed_refs
+        ]
+        changed_since = [p for p in changed_since if p]
+        norm_owns = cns_board.normalize_owned_paths(list(card_owns_paths or []))
+        if norm_owns:
+            drifted_files = [
+                p for p in changed_since if _matches_any_pattern(p, norm_owns, case_insensitive=case_insensitive)
+            ]
+        else:
+            drifted_files = list(changed_since)
+        if not drifted_files:
+            return False, [], None
+        if receipt_owned_sha256 and norm_owns:
+            current_sha = changeset_provider.compute_owned_digest(
+                norm_owns, revision=head_ref, case_insensitive=case_insensitive
+            )
+            if current_sha == receipt_owned_sha256:
+                return False, [], None
+        return True, drifted_files, f"owned refs modified between {head_sha[:12]} and {head_ref}"
     try:
         safe_rec = _validate_git_ref(head_sha, label="receipt Git HEAD")
         safe_head = _validate_git_ref(head_ref, label="head")
@@ -4132,12 +4190,22 @@ def _resolve_approved_base_commit(
     repo_root: Path,
     base_ref: str,
     head_ref: str = "HEAD",
+    *,
+    changeset_provider: Any = None,
 ) -> str:
     """Resolve ``merge-base(base_ref, head_ref)``, falling back to ``base_ref`` commit SHA.
 
     Fails closed by raising ``ProofDiffError(..., code="invalid_base_policy")`` when
     ``base_ref`` cannot be resolved to a valid commit.
     """
+    if changeset_provider is not None:
+        try:
+            return str(changeset_provider.resolve_base_revision(base_ref, head_ref))
+        except Exception as exc:
+            raise ProofDiffError(
+                f"Cannot resolve approved base {base_ref!r}: {exc}",
+                code="invalid_base_policy",
+            ) from exc
     safe_base = _validate_git_ref(base_ref, label="base")
     safe_head = _validate_git_ref(head_ref or "HEAD", label="head")
     if not _is_git_repo(repo_root):
@@ -4176,8 +4244,12 @@ def _resolve_approved_base_commit(
 def _load_approved_base_config(
     repo_root: Path,
     base_commit: str,
+    *,
+    changeset_provider: Any = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Load ``cns_repo_config.yaml`` from ``base_commit`` via ``git show`` (size-capped, fail-closed)."""
+    if changeset_provider is not None:
+        return changeset_provider.load_base_policy(base_commit)
     safe_commit = _validate_git_ref(base_commit, label="approved_base_commit")
     for rel_path in _BASE_REPO_CONFIG_CANDIDATES:
         try:

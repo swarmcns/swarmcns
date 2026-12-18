@@ -85,7 +85,8 @@ VALID_FAILURE_CATEGORIES: tuple[str, ...] = (
     "manual_rewind",
 )
 
-PRE_CLAIM_REF_PREFIX: str = "refs/eos/pre-claim"
+PRE_CLAIM_REF_PREFIX: str = "refs/cns/pre-claim"
+LEGACY_PRE_CLAIM_REF_PREFIX: str = "refs/eos/pre-claim"
 NEGATIVE_MEMORY_HEADING: str = "## Prior Attempt Summary (Do Not Repeat)"
 MAX_DIFF_BYTES: int = cns_diff.MAX_DIFF_BYTES
 MAX_NEGATIVE_MEMORY_REASON_CHARS: int = 280
@@ -96,7 +97,7 @@ MAX_VERIFY_LOG_TAIL_LINES: int = 60
 
 _GIT_TIMEOUT_SECONDS: float = 10.0
 _SAFE_COMPONENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-_EPOCH_REF_RE = re.compile(r"^refs/eos/pre-claim/[^/]+/[^/]+/epoch_(\d+)$")
+_EPOCH_REF_RE = re.compile(r"^refs/(?:cns|eos)/pre-claim/[^/]+/[^/]+/epoch_(\d+)$")
 _EPOCH_JSON_RE = re.compile(r"^epoch_(\d+)\.json$")
 _SHA_HEX_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _HOST_HOME_POSIX_RE = re.compile(r"(?:/Users/[A-Za-z0-9._-]+(?=/|$|\s)|/home/[A-Za-z0-9._-]+(?=/|$|\s))")
@@ -504,26 +505,29 @@ def stamp_pre_claim_ref(
 
 
 def _list_card_pre_claim_refs(primary_root: Path, safe_epic: str, safe_card: str) -> list[tuple[int, str, str]]:
-    prefix = f"{PRE_CLAIM_REF_PREFIX}/{safe_epic}/{safe_card}/"
-    proc = _git_run(
-        primary_root,
-        ["for-each-ref", "--format=%(refname)\t%(objectname)", prefix],
-    )
-    if proc is None or proc.returncode != 0:
-        return []
-    found: list[tuple[int, str, str]] = []
-    for line in proc.stdout.splitlines():
-        if "\t" not in line:
+    """List pre-claim refs from canonical ``refs/cns/pre-claim/*`` and legacy ``refs/eos/pre-claim/*``."""
+    by_epoch: dict[int, tuple[int, str, str]] = {}
+    # Scan legacy first so canonical refs/cns/* entries win on matching epochs.
+    for ref_prefix in (LEGACY_PRE_CLAIM_REF_PREFIX, PRE_CLAIM_REF_PREFIX):
+        prefix = f"{ref_prefix}/{safe_epic}/{safe_card}/"
+        proc = _git_run(
+            primary_root,
+            ["for-each-ref", "--format=%(refname)\t%(objectname)", prefix],
+        )
+        if proc is None or proc.returncode != 0:
             continue
-        ref_name, obj_sha = line.split("\t", 1)
-        ref_name = ref_name.strip()
-        obj_sha = obj_sha.strip()
-        m = _EPOCH_REF_RE.fullmatch(ref_name)
-        if not m or not obj_sha:
-            continue
-        found.append((int(m.group(1)), ref_name, obj_sha))
-    found.sort(key=lambda item: item[0])
-    return found
+        for line in proc.stdout.splitlines():
+            if "\t" not in line:
+                continue
+            ref_name, obj_sha = line.split("\t", 1)
+            ref_name = ref_name.strip()
+            obj_sha = obj_sha.strip()
+            m = _EPOCH_REF_RE.fullmatch(ref_name)
+            if not m or not obj_sha:
+                continue
+            ep_num = int(m.group(1))
+            by_epoch[ep_num] = (ep_num, ref_name, obj_sha)
+    return [by_epoch[ep] for ep in sorted(by_epoch)]
 
 
 def latest_pre_claim_ref_info(
@@ -555,12 +559,15 @@ def resolve_pre_claim_ref(
 
     if epoch is not None:
         ep = _validate_epoch(epoch)
-        ref_name = pre_claim_ref_name(safe_epic, safe_card, ep)
-        proc = _git_run(primary_root, ["rev-parse", "--verify", "--quiet", f"{ref_name}^{{commit}}"])
-        if proc is None or proc.returncode != 0:
-            return None
-        sha = proc.stdout.strip()
-        return sha or None
+        canon_ref = pre_claim_ref_name(safe_epic, safe_card, ep)
+        legacy_ref = f"{LEGACY_PRE_CLAIM_REF_PREFIX}/{safe_epic}/{safe_card}/epoch_{ep}"
+        for ref_name in (canon_ref, legacy_ref):
+            proc = _git_run(primary_root, ["rev-parse", "--verify", "--quiet", f"{ref_name}^{{commit}}"])
+            if proc is not None and proc.returncode == 0:
+                sha = proc.stdout.strip()
+                if sha:
+                    return sha
+        return None
 
     refs = _list_card_pre_claim_refs(primary_root, safe_epic, safe_card)
     if not refs:
@@ -1836,6 +1843,7 @@ __all__ = [
     "MAX_VERIFY_LOG_TAIL_BYTES",
     "MAX_VERIFY_LOG_TAIL_LINES",
     "NEGATIVE_MEMORY_HEADING",
+    "LEGACY_PRE_CLAIM_REF_PREFIX",
     "PRE_CLAIM_REF_PREFIX",
     "REWIND_GATE_DECISIONS",
     "VALID_FAILURE_CATEGORIES",

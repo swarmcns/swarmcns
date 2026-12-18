@@ -27,6 +27,7 @@ import sys
 import time
 from datetime import date, datetime, timezone
 from pathlib import Path
+from collections.abc import Sequence
 from typing import Any
 
 try:
@@ -3441,16 +3442,116 @@ def _scan_dead_in_progress_claim_pids_doc18(
     return findings
 
 
+def _dispatch_ttl_leases_doc18(
+    ttl_leases: Sequence[Any] | None,
+    *,
+    fix_stale_locks: bool = False,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Inspect TTL leases strictly by ``LockKind``: NEVER unlink or steal active TTL leases."""
+    if not ttl_leases:
+        return [], 0, 0
+    try:
+        if __package__:
+            from .cns_storage_leases import classify_lock_kind, evaluate_doctor_stale_lock_dispatch
+        else:  # pragma: no cover
+            from cns_storage_leases import classify_lock_kind, evaluate_doctor_stale_lock_dispatch  # type: ignore[no-redef]
+    except ImportError:  # pragma: no cover
+        return [], 0, 0
+
+    findings: list[dict[str, Any]] = []
+    found_count = 0
+    refused_count = 0
+    now_ts = time.time()
+    for item in ttl_leases:
+        lock_kind = classify_lock_kind(item)
+        if lock_kind != "ttl_lease":
+            continue
+        found_count += 1
+        if isinstance(item, dict):
+            ref_label = str(item.get("ref") or item.get("resource") or "ttl_lease")
+            status = str(item.get("status") or "active").strip().lower()
+            holder = str(item.get("holder") or "unknown")
+            exp_ts = float(item.get("expires_at_epoch") or 0.0)
+            is_active = status == "active" and (exp_ts <= 0 or now_ts < exp_ts)
+            token = item.get("fencing_token")
+        else:
+            ref_label = str(getattr(item, "raw_ref", None) or getattr(item, "resource", "ttl_lease"))
+            status = str(getattr(item, "status", "active")).strip().lower()
+            holder = str(getattr(item, "holder", "unknown"))
+            is_active = bool(item.is_active(now_ts)) if hasattr(item, "is_active") else (status == "active")
+            token = getattr(item, "fencing_token", None)
+
+        dispatch_decision = evaluate_doctor_stale_lock_dispatch(
+            "ttl_lease",
+            is_active=is_active,
+            explicit_fix_flag=bool(fix_stale_locks),
+        )
+        if is_active:
+            refused_count += 1
+            findings.append(
+                {
+                    "code": "DOC-18",
+                    "category": "active_ttl_lease",
+                    "severity": "warning",
+                    "path": ref_label,
+                    "summary": (
+                        f"Active TTL lease `{ref_label}` (holder={holder}, token={token}) is managed "
+                        "by LeaseProvider (`lock_kind=ttl_lease`); doctor --fix-stale-locks NEVER "
+                        "unlinks or steals active TTL leases."
+                    ),
+                    "recommendation": (
+                        "Wait for TTL expiry or run human-only `LeaseProvider.revoke(reason=...)` "
+                        "(or `cns lease revoke --reason ...`) to revoke and bump the fencing token."
+                    ),
+                    "auto_fixable": False,
+                    "details": {
+                        "lock_kind": "ttl_lease",
+                        "dispatch_decision": dispatch_decision,
+                        "status": status,
+                        "holder": holder,
+                        "fencing_token": token,
+                        "is_active": True,
+                    },
+                }
+            )
+        else:
+            findings.append(
+                {
+                    "code": "DOC-18",
+                    "category": "inactive_ttl_lease",
+                    "severity": "info",
+                    "path": ref_label,
+                    "summary": (
+                        f"TTL lease `{ref_label}` (status={status}, token={token}) is not an OS lockfile "
+                        "(`lock_kind=ttl_lease`); skipped by OS lockfile cleanup."
+                    ),
+                    "recommendation": "No file removal required; expired/released TTL leases are taken over via LeaseProvider CAS.",
+                    "auto_fixable": False,
+                    "details": {
+                        "lock_kind": "ttl_lease",
+                        "dispatch_decision": dispatch_decision,
+                        "status": status,
+                        "holder": holder,
+                        "fencing_token": token,
+                        "is_active": False,
+                    },
+                }
+            )
+    return findings, found_count, refused_count
+
+
 def _scan_workspace_friction_doc18(
     root: Path,
     *,
     fix_stale_locks: bool = False,
     epic_mod: Any | None = None,
+    ttl_leases: Sequence[Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
     """Run DOC-18 stale Git lockfile, stuck mid-op, broken worktree gitdir, and dead PID checks.
 
-    Never auto-removes lockfiles unless ``fix_stale_locks=True`` AND every check in
-    ``evaluate_stale_lock_gate`` plus the TOCTOU ``O_NOFOLLOW`` + ``fstat`` guard passes.
+    Partitions stale-lock inspection strictly by ``LockKind``:
+      - ``os_lockfile``: runs ``evaluate_stale_lock_gate()`` (``O_NOFOLLOW`` + inode + ``>=120s``)
+      - ``ttl_lease``: NEVER unlinked or stolen; active leases require human-only ``LeaseProvider.revoke()``
     """
     findings: list[dict[str, Any]] = []
     applied: list[str] = []
@@ -3458,6 +3559,8 @@ def _scan_workspace_friction_doc18(
         "stale_locks_found": 0,
         "locks_removed": 0,
         "locks_refused": 0,
+        "ttl_leases_found": 0,
+        "ttl_leases_refused": 0,
         "stuck_mid_ops": 0,
         "broken_worktree_gitdirs": 0,
         "dead_claim_pids": 0,
@@ -3789,6 +3892,15 @@ def _scan_workspace_friction_doc18(
     pid_findings = _scan_dead_in_progress_claim_pids_doc18(root, epic_mod=epic_mod)
     findings.extend(pid_findings)
     summary["dead_claim_pids"] += len(pid_findings)
+
+    # 5. LockKind dispatch for TTL leases (NEVER unlinked or stolen)
+    ttl_findings, ttl_found, ttl_refused = _dispatch_ttl_leases_doc18(
+        ttl_leases, fix_stale_locks=bool(fix_stale_locks)
+    )
+    findings.extend(ttl_findings)
+    summary["ttl_leases_found"] += ttl_found
+    summary["ttl_leases_refused"] += ttl_refused
+    summary["locks_refused"] += ttl_refused
 
     return findings, applied, summary
 

@@ -116,6 +116,7 @@ CORE_REQUIRED_EOS_FILES: tuple[str, ...] = (
     "cns_upstream.py",
     "cns_storage.py",
     "cns_storage_git.py",
+    "cns_storage_leases.py",
     "_atomic.py",
 )
 

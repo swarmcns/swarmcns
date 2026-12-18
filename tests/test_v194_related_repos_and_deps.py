@@ -900,7 +900,7 @@ def test_lease_cli_normalizes_epic_paths_p1_1(
         out = json.loads(capsys.readouterr().out)
         assert rc == 0, f"failed for {epic_arg!r}: {out}"
         assert out["epic_id"] == "EPIC_033_GOV"
-        assert out["ref"] == "refs/eos/leases/EPIC_033_GOV/S1-01"
+        assert out["ref"] == "refs/cns/leases/EPIC_033_GOV/S1-01"
 
     # Path traversal still fails closed with invalid_epic_id
     rc_bad = epic_mod.main(["lease", "status", "S1-01", "--epic", "../EPIC_033_GOV", "--json"])

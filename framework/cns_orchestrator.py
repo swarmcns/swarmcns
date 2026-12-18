@@ -3227,41 +3227,56 @@ def skeptic_audit_card(
     )
 
 
-def _compute_git_blast_radius(repo_root: Path, branch: str | None, worktree: str | None) -> int | None:
+def _compute_git_blast_radius(
+    repo_root: Path,
+    branch: str | None,
+    worktree: str | None,
+    *,
+    changeset_provider: Any = None,
+    base_ref: str = "HEAD",
+    head_ref: str = "HEAD",
+) -> int | None:
     try:
         if worktree and str(worktree).strip():
             wt_dir = _validate_worktree_path(repo_root, worktree)
-            if wt_dir is None:
-                return None
-            proc = subprocess.run(
-                ["git", "-C", str(wt_dir), "diff", "--numstat", "HEAD"],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=5,
-            )
+            if wt_dir is not None:
+                proc = subprocess.run(
+                    ["git", "-C", str(wt_dir), "diff", "--numstat", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=5,
+                )
+                if proc.returncode == 0:
+                    total = 0
+                    for line in proc.stdout.splitlines():
+                        parts = line.split("\t")
+                        if len(parts) >= 2:
+                            add_s, del_s = parts[0].strip(), parts[1].strip()
+                            total += (int(add_s) if add_s.isdigit() else 10) + (int(del_s) if del_s.isdigit() else 10)
+                    return total
         elif branch:
             safe_branch = _validate_git_ref(branch)
-            if safe_branch is None:
-                return None
-            proc = subprocess.run(
-                ["git", "-C", str(repo_root), "diff", "--numstat", f"HEAD...{safe_branch}", "--"],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=5,
-            )
-        else:
-            return None
-        if proc.returncode != 0:
-            return None
-        total = 0
-        for line in proc.stdout.splitlines():
-            parts = line.split("\t")
-            if len(parts) >= 2:
-                add_s, del_s = parts[0].strip(), parts[1].strip()
-                total += (int(add_s) if add_s.isdigit() else 10) + (int(del_s) if del_s.isdigit() else 10)
-        return total
+            if safe_branch is not None:
+                proc = subprocess.run(
+                    ["git", "-C", str(repo_root), "diff", "--numstat", f"HEAD...{safe_branch}", "--"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=5,
+                )
+                if proc.returncode == 0:
+                    total = 0
+                    for line in proc.stdout.splitlines():
+                        parts = line.split("\t")
+                        if len(parts) >= 2:
+                            add_s, del_s = parts[0].strip(), parts[1].strip()
+                            total += (int(add_s) if add_s.isdigit() else 10) + (int(del_s) if del_s.isdigit() else 10)
+                    return total
+        if changeset_provider is not None and callable(getattr(changeset_provider, "blast_radius", None)):
+            if changeset_provider.is_available():
+                return changeset_provider.blast_radius(base_ref, head_ref)
+        return None
     except Exception:
         return None
 
@@ -3629,6 +3644,7 @@ def adjudicate_conflict(
     by: str = "master-orchestrator",
     master_policy_path: Path | str | None = None,
     shared_additive_paths: Sequence[str] | None = None,
+    changeset_provider: Any = None,
 ) -> dict[str, Any]:
     """Deterministically adjudicate overlapping worktree/branch conflicts.
 
@@ -3800,7 +3816,14 @@ def adjudicate_conflict(
         sev_rank = _SEVERITY_RANK.get(sev, 9)
         blast = c.get("diff_blast_radius")
         if blast is None:
-            computed = _compute_git_blast_radius(root, c.get("branch"), c.get("worktree"))
+            computed = _compute_git_blast_radius(
+                root,
+                c.get("branch"),
+                c.get("worktree"),
+                changeset_provider=c.get("changeset_provider") or changeset_provider,
+                base_ref=str(c.get("base_revision") or "HEAD"),
+                head_ref=str(c.get("head_revision") or "HEAD"),
+            )
             blast_rank = computed if computed is not None else 999_999
         else:
             blast_rank = int(blast)

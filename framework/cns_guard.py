@@ -2006,13 +2006,94 @@ def check_staged_claim_scope(
     agent: str | None = None,
     card_id: str | None = None,
     expected_claim_epoch: int | None = None,
+    lease_provider: Any = None,
+    holder: str | None = None,
+    fencing_token: int | None = None,
+    owns_refs: Sequence[Any] | None = None,
+    resource_ref: Any = None,
+    default_backend: str = "git_plain",
+    default_mount: str = "default",
 ) -> dict[str, Any]:
-    """Verify staged/changed paths against active card claims' ``owns_paths`` and ``claim_epoch``.
+    """Verify staged/changed paths against active card claims' ``owns_paths`` / ``owns_refs`` and ``claim_epoch``.
 
-    Pure-Python (zero ``subprocess`` calls). Used directly by tests/CLI and mirrored
-    by the opt-in Git hook installed via ``install_claim_hook()``.
+    Pure-Python (zero ``subprocess`` calls). When ``lease_provider`` is supplied,
+    executes a fail-closed pre-mutation ``fence_check`` so non-Git backends can
+    enforce fenced-lease guards in place of Git ``pre-commit``.
     """
     root = _resolve_safe_repo_root(repo_root)
+    if lease_provider is not None:
+        try:
+            if __package__:
+                from .cns_storage import parse_obj_ref
+            else:  # pragma: no cover
+                from cns_storage import parse_obj_ref  # type: ignore[no-redef]
+            eff_holder_fc = str(holder or agent or os.environ.get("CNS_AGENT_ID") or os.environ.get("EOS_AGENT_ID") or "").strip()
+            eff_res_raw = resource_ref or (f"cards/{card_id}" if card_id else "cards/default")
+            eff_res = parse_obj_ref(eff_res_raw, default_backend=default_backend, default_mount=default_mount)
+            eff_token = int(fencing_token) if fencing_token is not None else 0
+            verdict = lease_provider.fence_check(
+                eff_res,
+                holder=eff_holder_fc,
+                fencing_token=eff_token,
+                claim_epoch=expected_claim_epoch,
+            )
+            if not getattr(verdict, "allowed", False):
+                msg = str(getattr(verdict, "reason", "") or getattr(verdict, "code", "fence_denied"))
+                return {
+                    "ok": False,
+                    "reason": f"Pre-mutation fence_check denied ({getattr(verdict, 'code', 'fence_denied')}): {msg}",
+                    "active_claims": [],
+                    "out_of_scope_paths": [],
+                    "stale_epoch_errors": [msg],
+                    "fence_verdict": verdict,
+                }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "reason": f"Pre-mutation fence_check failed closed: {exc}",
+                "active_claims": [],
+                "out_of_scope_paths": [],
+                "stale_epoch_errors": [str(exc)],
+            }
+
+    if owns_refs is not None and staged_paths:
+        try:
+            if __package__:
+                from .cns_storage_leases import normalize_owns_refs, refs_overlap
+            else:  # pragma: no cover
+                from cns_storage_leases import normalize_owns_refs, refs_overlap  # type: ignore[no-redef]
+            norm_allowed_refs = normalize_owns_refs(
+                list(owns_refs),
+                default_backend=default_backend,
+                default_mount=default_mount,
+            )
+            norm_staged_refs = normalize_owns_refs(
+                list(staged_paths),
+                default_backend=default_backend,
+                default_mount=default_mount,
+            )
+            out_of_scope_refs = [
+                sr.uri
+                for sr in norm_staged_refs
+                if not any(refs_overlap(sr, ar) for ar in norm_allowed_refs)
+            ]
+            if out_of_scope_refs:
+                return {
+                    "ok": False,
+                    "reason": f"Staged ref(s) outside owns_refs: {', '.join(out_of_scope_refs[:5])}",
+                    "active_claims": [],
+                    "out_of_scope_paths": out_of_scope_refs,
+                    "stale_epoch_errors": [],
+                }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "reason": f"owns_refs validation failed closed: {exc}",
+                "active_claims": [],
+                "out_of_scope_paths": list(staged_paths),
+                "stale_epoch_errors": [],
+            }
+
     norm_staged = [p for p in (_normalize_claim_relpath(x) for x in staged_paths) if p]
     if not norm_staged:
         return {

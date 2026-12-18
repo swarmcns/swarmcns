@@ -101,7 +101,7 @@ def test_remote_leases_zero_http_socket_urllib_and_registered() -> None:
 
 
 def test_ref_and_parameter_validation_fail_closed(tmp_path: Path) -> None:
-    assert erl.lease_ref_for("EPIC_033_GOV", "S1-08") == "refs/eos/leases/EPIC_033_GOV/S1-08"
+    assert erl.lease_ref_for("EPIC_033_GOV", "S1-08") == "refs/cns/leases/EPIC_033_GOV/S1-08"
 
     bad_segments = [
         "",
@@ -231,7 +231,7 @@ def test_real_bare_repo_cas_acquire_race_renew_expiry_release_revoke(
     assert res_a["ok"] is True
     assert res_a["decision"] == "allow_acquire"
     assert res_a["fencing_token"] == 1
-    assert res_a["ref"] == "refs/eos/leases/EPIC_033_GOV/S1-08"
+    assert res_a["ref"] == "refs/cns/leases/EPIC_033_GOV/S1-08"
     assert res_a["lease"]["status"] == "active"
     assert res_a["lease"]["holder"] == "worker-a"
     assert res_a["lease"]["schema_version"] == erl.SCHEMA_VERSION
@@ -461,8 +461,8 @@ def test_fetch_and_parse_lease_rejects_mismatched_epic_or_card_payload(tmp_path:
     erl.acquire_remote_lease(worker_a, "EPIC_033_GOV", "S1-08", holder="worker-a", now_epoch=1000)
 
     # Copy that commit object under a DIFFERENT ref (EPIC_033_GOV/S1-99) to simulate spoofed ref->blob mismatch
-    spoof_oid = _git(bare, "rev-parse", "refs/eos/leases/EPIC_033_GOV/S1-08")
-    _git(bare, "update-ref", "refs/eos/leases/EPIC_033_GOV/S1-99", spoof_oid)
+    spoof_oid = _git(bare, "rev-parse", "refs/cns/leases/EPIC_033_GOV/S1-08")
+    _git(bare, "update-ref", "refs/cns/leases/EPIC_033_GOV/S1-99", spoof_oid)
 
     with pytest.raises(erl.RemoteLeaseStateError) as exc_insp:
         erl.inspect_remote_lease(worker_b, "EPIC_033_GOV", "S1-99", now_epoch=1100)

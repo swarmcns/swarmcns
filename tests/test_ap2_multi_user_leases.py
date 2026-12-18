@@ -433,7 +433,7 @@ def test_multi_clone_bare_remote_cas_leases_board_pause_and_revoked_fencing(
     j_entry = j_doc["entries"][job_res["run_id"]]
     assert j_entry["lease_holder"] == job_res["lease_holder"]
     assert j_entry["fencing_token"] == 2
-    assert j_entry["lease_ref"] == "refs/eos/leases/EPIC_001_MUA/S1-01"
+    assert j_entry["lease_ref"] == "refs/cns/leases/EPIC_001_MUA/S1-01"
     insp_done = cns_remote_leases.inspect_remote_lease(alice_repo, "EPIC_001_MUA", "S1-01")
     assert insp_done["status"] == "released"
 
