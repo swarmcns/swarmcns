@@ -773,15 +773,39 @@ def evaluate_mcp_resource_gate(
     is_multi_user: bool,
     is_private_stream: bool,
     exclude_private_requested: bool,
+    *,
+    viewer: Any = None,
+    item_scope: str | None = None,
 ) -> str:
     """Pure 16-state finite privacy gate for read-only MCP resources and overview payloads.
 
     Invariants:
-      - Non-private streams/items (``is_private_stream=False``) return ``"allow_public"``.
+      - Non-private streams/items (``is_private_stream=False``) return ``"allow_public"``
+        (when ``viewer`` / ``item_scope`` are not supplied).
       - Private streams/items (``is_private_stream=True``) return ``"allow_private_local"``
         ONLY when ``profile_allows_private_opt_in`` is True, ``is_multi_user`` is False, and
         ``exclude_private_requested`` is False; otherwise ALWAYS return ``"filter_private"``.
+      - When ``viewer`` or ``item_scope`` is supplied, clearance is checked strictly via
+        ``ViewerContext.can_see(item_scope)`` (never widens beyond profile/multi-user ceiling).
     """
+    if viewer is not None or item_scope is not None:
+        eff_scope = (
+            streams_mod._derive_item_scope_id(explicit_scope=item_scope, is_private=bool(is_private_stream))
+        )
+        profile_ceiling = (
+            bool(profile_allows_private_opt_in)
+            and not bool(is_multi_user)
+            and not bool(exclude_private_requested)
+        )
+        eff_viewer = streams_mod._resolve_viewer_context(
+            viewer=viewer,
+            exclude_private=True if not profile_ceiling else None,
+            multi_user=bool(is_multi_user),
+            default_exclude_private=not profile_ceiling,
+        )
+        if not eff_viewer.can_see(eff_scope):
+            return "filter_private"
+        return "allow_private_local" if (eff_scope != "public" or is_private_stream) else "allow_public"
     if not bool(is_private_stream):
         return "allow_public"
     if (
@@ -1698,6 +1722,38 @@ def _resolve_exclude_private_req(
     return False
 
 
+def _resolve_server_viewer(
+    server: "EosMcpServer",
+    args: dict[str, Any],
+    *,
+    for_resource: bool = False,
+    multi_user: bool = False,
+) -> Any:
+    """Resolve effective ViewerContext strictly by intersecting profile, multi-user, server allowed_scopes, and request args."""
+    exclude_private_req = _resolve_exclude_private_req(server, args, for_resource=for_resource)
+    profile_allows = server.profile in ("owner_readonly", "core", "cos", "full")
+    ceil_exclude = (not profile_allows) or bool(multi_user) or bool(exclude_private_req)
+    eff_viewer = streams_mod._resolve_viewer_context(
+        viewer=getattr(server, "viewer", None),
+        exclude_private=True if ceil_exclude else None,
+        multi_user=bool(multi_user),
+        default_exclude_private=ceil_exclude,
+    )
+    server_allowed = getattr(server, "allowed_scopes", None)
+    if server_allowed is not None:
+        eff_viewer = streams_mod._resolve_viewer_context(
+            viewer=eff_viewer,
+            requested_scopes=server_allowed,
+        )
+    req_scopes = args.get("scopes")
+    if req_scopes is not None:
+        eff_viewer = streams_mod._resolve_viewer_context(
+            viewer=eff_viewer,
+            requested_scopes=req_scopes,
+        )
+    return eff_viewer
+
+
 def _tool_overview(
     server: "EosMcpServer",
     args: dict[str, Any],
@@ -1708,18 +1764,26 @@ def _tool_overview(
     lite = bool(args.get("lite", True))
     sec_ctx = _security_context(server.repo_root)
     exclude_private_req = _resolve_exclude_private_req(server, args, for_resource=_for_resource)
+    eff_viewer = _resolve_server_viewer(
+        server,
+        args,
+        for_resource=_for_resource,
+        multi_user=sec_ctx["multi_user"],
+    )
     gate_verdict = evaluate_mcp_resource_gate(
         profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
         is_multi_user=sec_ctx["multi_user"],
         is_private_stream=True,
         exclude_private_requested=exclude_private_req,
+        viewer=eff_viewer,
     )
-    exclude_private = gate_verdict == "filter_private"
+    exclude_private = bool(eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"}))
 
     snap = streams_mod.collect_repo_snapshot(
         server.repo_root,
         config_path=_resolve_repo_cfg_path(server.repo_root),
         exclude_private=exclude_private,
+        viewer=eff_viewer,
         epic_mod=epic_mod,
         lite=lite,
     )
@@ -1741,6 +1805,8 @@ def _tool_overview(
             is_multi_user=sec_ctx["multi_user"],
             is_private_stream=is_priv_ep,
             exclude_private_requested=exclude_private_req,
+            viewer=eff_viewer,
+            item_scope=e.get("scope_id"),
         )
         if ep_gate == "filter_private":
             if e.get("id"):
@@ -2527,13 +2593,19 @@ def _tool_recall_related(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
     exclude_private_req = _resolve_exclude_private_req(server, args)
 
     sec_ctx = _security_context(server.repo_root)
+    eff_viewer = _resolve_server_viewer(
+        server,
+        args,
+        multi_user=sec_ctx["multi_user"],
+    )
     gate_verdict = evaluate_mcp_resource_gate(
         profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
         is_multi_user=sec_ctx["multi_user"],
         is_private_stream=True,
         exclude_private_requested=exclude_private_req,
+        viewer=eff_viewer,
     )
-    exclude_private = gate_verdict == "filter_private"
+    exclude_private = bool(eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"}))
 
     recall_mod = _load_eos_recall()
     recall_kwargs: dict[str, Any] = {
@@ -2542,6 +2614,7 @@ def _tool_recall_related(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
         "semantic": semantic,
         "limit": limit,
         "exclude_private": exclude_private,
+        "viewer": eff_viewer,
         "reviewed_only": bool(args.get("reviewed_only", False)),
         "is_static_export": False,
         "refresh": True,

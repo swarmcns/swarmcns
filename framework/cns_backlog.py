@@ -1042,15 +1042,26 @@ def _scan_shipped_backlog_overlap(
     epic_status_by_id: dict[str, str],
     epic_mod: Any,
     repo_root: Path | None = None,
-    exclude_private: bool = False,
+    exclude_private: bool | None = None,
+    viewer: Any = None,
+    scopes: Any = None,
 ) -> list[dict[str, Any]]:
     """Deterministic, zero-network scan of open deferred cards against completed epics.
 
-    Enforces strict PRIV-01/PRIV-06 partitioning: public deferred cards are matched
-    exclusively against public completed epics/cards, and private deferred cards are
-    matched exclusively against private completed epics/cards (or skipped when
-    ``exclude_private=True``).
+    Enforces strict ViewerContext / PRIV-01 / PRIV-06 partitioning: public deferred cards are
+    matched exclusively against public completed epics/cards, and private deferred cards are
+    matched exclusively against private completed epics/cards (or skipped when hidden by
+    ``viewer`` / ``exclude_private=True``).
     """
+    import streams as _streams_bl
+
+    eff_viewer = _streams_bl._resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=exclude_private,
+        requested_scopes=scopes,
+        default_exclude_private=False,
+    )
+    exclude_private = eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"})
     eff_root = Path(repo_root).expanduser().resolve() if repo_root is not None else None
     if eff_root is None and epics:
         eff_root = _infer_repo_root(epics[0], epic_mod)
@@ -1298,12 +1309,23 @@ def audit_backlog_reconciliation(
     *,
     strict: bool = False,
     include_shipped_overlap: bool = True,
-    exclude_private: bool = False,
+    exclude_private: bool | None = None,
+    viewer: Any = None,
+    scopes: Any = None,
     epic_mod: Any | None = None,
 ) -> dict[str, Any]:
     """Run full cross-epic backlog promotion & reconciliation audit across ``repo_root``."""
+    import streams as _streams_bl
+
     em = _resolve_epic_mod(epic_mod)
     root = Path(repo_root).expanduser().resolve()
+    eff_viewer = _streams_bl._resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=exclude_private,
+        requested_scopes=scopes,
+        default_exclude_private=False,
+    )
+    exclude_private = eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"})
     eff_moved_re = em._effective_moved_to_re(root)
     policy = cns_privacy.load_privacy_policy(root)
     configured_streams = cns_privacy._load_all_configured_streams(root)
@@ -1322,20 +1344,31 @@ def audit_backlog_reconciliation(
             policy=policy,
             configured_streams=configured_streams,
         )
-        if exclude_private and ep_is_priv:
+        ep_scope_id = _streams_bl._derive_item_scope_id(
+            visibility="private" if ep_is_priv else "public",
+            is_private=bool(ep_is_priv),
+        )
+        if not eff_viewer.can_see(ep_scope_id):
             continue
         epics.append(ep)
         epic_status_by_id[ep.name] = _read_epic_status(ep, em)
         cards, _ = em.load_cards(ep)
         filtered_cards: dict[str, Any] = {}
         for cid, c in cards.items():
-            if not c.error and exclude_private and _is_card_in_private_partition(
-                ep_is_priv,
-                c,
-                policy=policy,
-                repo_root=root,
-            ):
-                continue
+            if not c.error:
+                c_priv = _is_card_in_private_partition(
+                    ep_is_priv,
+                    c,
+                    policy=policy,
+                    repo_root=root,
+                )
+                c_scope_id = _streams_bl._derive_item_scope_id(
+                    explicit_scope=c.meta.get("scope_id"),
+                    visibility=c.meta.get("visibility") or ("private" if c_priv else "public"),
+                    is_private=bool(c_priv),
+                )
+                if not eff_viewer.can_see(c_scope_id):
+                    continue
             filtered_cards[cid] = c
             if c.error:
                 continue
@@ -1527,6 +1560,7 @@ def audit_backlog_reconciliation(
             epic_mod=em,
             repo_root=root,
             exclude_private=exclude_private,
+            viewer=eff_viewer,
         )
         if include_shipped_overlap
         else []
@@ -1653,6 +1687,9 @@ def classify_next_batch_tier(
     is_quarantined: bool,
     is_private: bool,
     exclude_private: bool = False,
+    viewer: Any = None,
+    scope_id: str | None = None,
+    scopes: Any = None,
     has_decision_gate: bool = False,
     autopilot_enabled: bool = False,
     autopilot_tier2_allowed: bool = False,
@@ -1660,7 +1697,8 @@ def classify_next_batch_tier(
     """Classify a next-batch triage item using a fail-closed Autopilot policy matrix.
 
     Mirrors ``CnsFormal.NextBatchPolicyGateMatrix``:
-      1. ``exclude_private and is_private`` -> excluded (``filtered_private`` / ``exclude``).
+      1. ``exclude_private and is_private`` (or ``scope_id`` invisible to ``viewer``) ->
+         excluded (``filtered_private`` / ``exclude``).
       2. ``is_quarantined`` -> ALWAYS ``tier3_human_approval`` / ``escalate_human``.
       3. ``has_decision_gate`` or ``category`` in ``{"quarantined_intake", "draft_or_blocked",
          "planned_epic"}`` -> ``tier3_human_approval`` / ``escalate_human``.
@@ -1671,6 +1709,26 @@ def classify_next_batch_tier(
          autopilot_tier2_allowed``, else ``tier3_human_approval`` / ``"suggest"``.
       6. Unknown category fails closed to ``tier3_human_approval`` / ``escalate_human``.
     """
+    if viewer is not None or scope_id is not None or scopes is not None:
+        import streams as _streams_bl
+
+        eff_viewer = _streams_bl._resolve_viewer_context(
+            viewer=viewer,
+            exclude_private=True if exclude_private else None,
+            requested_scopes=scopes,
+            default_exclude_private=bool(exclude_private),
+        )
+        eff_scope = _streams_bl._derive_item_scope_id(
+            explicit_scope=scope_id,
+            is_private=bool(is_private),
+        )
+        if not eff_viewer.can_see(eff_scope):
+            return {
+                "allowed": False,
+                "tier": "filtered_private",
+                "auto_action": "exclude",
+                "reason": "excluded_by_privacy_filter",
+            }
     if bool(exclude_private) and bool(is_private):
         return {
             "allowed": False,

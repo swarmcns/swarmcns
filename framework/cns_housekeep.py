@@ -85,6 +85,13 @@ def _import_sibling(name: str) -> Any:
         except ImportError:  # pragma: no cover
             from . import cns_privacy as _mod  # type: ignore[no-redef]
             return _mod
+    if name == "cns_storage":
+        try:
+            import cns_storage as _mod  # type: ignore[import-not-found]
+            return _mod
+        except ImportError:  # pragma: no cover
+            from . import cns_storage as _mod  # type: ignore[no-redef]
+            return _mod
     if name == "epic":
         try:
             import epic as _mod  # type: ignore[import-not-found]
@@ -552,11 +559,23 @@ def _extract_fingerprints_from_text(text: str) -> set[str]:
     return set(_HK_FINGERPRINT_RE.findall(str(text or "")))
 
 
-def _collect_open_housekeep_fingerprints(root: Path, *, exclude_private: bool) -> set[str]:
+def _collect_open_housekeep_fingerprints(
+    root: Path,
+    *,
+    exclude_private: bool,
+    viewer: Any = None,
+    scopes: Any = None,
+) -> set[str]:
     cns_gc = _import_sibling("cns_gc")
     cns_intake = _import_sibling("cns_intake")
     cns_recall = _import_sibling("cns_recall")
     seen: set[str] = set()
+    eff_viewer = cns_recall.resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=True if exclude_private else None,
+        requested_scopes=scopes,
+        default_exclude_private=bool(exclude_private),
+    )
 
     # 1. Indexed open cards via cns_recall
     try:
@@ -564,6 +583,7 @@ def _collect_open_housekeep_fingerprints(root: Path, *, exclude_private: bool) -
             root,
             status="open",
             exclude_private=exclude_private,
+            viewer=eff_viewer,
             limit=500,
             refresh=True,
         )
@@ -670,12 +690,37 @@ def run_housekeep(
     mode: str | None = None,
     trigger: str = "manual",
     respect_cooldown: bool = False,
-    exclude_private: bool = False,
+    exclude_private: bool | None = None,
+    viewer: Any = None,
+    scopes: Any = None,
     now_epoch: float | None = None,
     _hk_cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run SwarmCNS self-housekeeping (defaults to safe non-mutating report mode)."""
     root = _resolve_repo_root(repo_root)
+    cns_storage = _import_sibling("cns_storage")
+    if viewer is None:
+        eff_viewer = cns_storage.ViewerContext.from_exclude_private(bool(exclude_private))
+    else:
+        eff_viewer = viewer
+        if exclude_private is True:
+            eff_viewer = eff_viewer.restrict(frozenset({cns_storage.SCOPE_PUBLIC}))
+    if scopes is not None:
+        if isinstance(scopes, str):
+            stripped_sc = scopes.strip()
+            if stripped_sc:
+                eff_viewer = eff_viewer.intersect_scopes(
+                    tuple(dict.fromkeys(cns_storage.validate_scope_id(t.strip()) for t in stripped_sc.split(",") if t.strip()))
+                )
+        else:
+            parsed_sc = [
+                cns_storage.validate_scope_id(t.strip())
+                for item in scopes
+                for t in str(item).split(",")
+                if t.strip()
+            ]
+            eff_viewer = eff_viewer.intersect_scopes(tuple(dict.fromkeys(parsed_sc)))
+    exclude_private = bool(eff_viewer.is_static_export or eff_viewer.visible.issubset({cns_storage.SCOPE_PUBLIC}))
     clean_trigger = str(trigger or "manual").strip().lower()
     if clean_trigger not in HOUSEKEEP_TRIGGERS:
         raise ValueError(f"Unknown housekeeping trigger {trigger!r}; expected one of {', '.join(HOUSEKEEP_TRIGGERS)}")
@@ -719,6 +764,8 @@ def run_housekeep(
                 "apply": bool(apply),
                 "enabled": bool(hk_cfg["enabled"]),
                 "exclude_private": bool(exclude_private),
+                "visible_scopes": sorted(eff_viewer.visible),
+                "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
                 "tier1_actions": [],
                 "tier2_cards": [],
                 "tier3_escalations": [],
@@ -754,6 +801,8 @@ def run_housekeep(
                 "apply": bool(apply),
                 "enabled": bool(hk_cfg["enabled"]),
                 "exclude_private": bool(exclude_private),
+                "visible_scopes": sorted(eff_viewer.visible),
+                "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
                 "tier1_actions": [],
                 "tier2_cards": [],
                 "tier3_escalations": [],
@@ -792,6 +841,8 @@ def run_housekeep(
             "apply": bool(apply),
             "enabled": bool(hk_cfg["enabled"]),
             "exclude_private": bool(exclude_private),
+            "visible_scopes": sorted(eff_viewer.visible),
+            "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
             "tier1_actions": [],
             "tier2_cards": [],
             "tier3_escalations": [],
@@ -1132,7 +1183,11 @@ def run_housekeep(
             )
 
     # Deduplicate and evaluate Tier 2 gate
-    open_fps = _collect_open_housekeep_fingerprints(root, exclude_private=bool(exclude_private))
+    open_fps = _collect_open_housekeep_fingerprints(
+        root,
+        exclude_private=bool(exclude_private),
+        viewer=eff_viewer,
+    )
     max_cards = int(hk_cfg["max_auto_cards_per_run"])
     tier2_evaluated: list[dict[str, Any]] = []
     for cand in tier2_candidates:
@@ -1309,6 +1364,8 @@ def run_housekeep(
         "apply": bool(apply),
         "enabled": bool(hk_cfg["enabled"]),
         "exclude_private": bool(exclude_private),
+        "visible_scopes": sorted(eff_viewer.visible),
+        "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
         "kill_switch_active": kill_switch_active,
         "board_paused": board_paused,
         "repo_sig": repo_sig,

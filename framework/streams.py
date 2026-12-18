@@ -27,12 +27,98 @@ from zoneinfo import ZoneInfo
 import yaml
 
 
-def _compute_knowledge_coverage(root: Path, *, exclude_private: bool = False) -> dict[str, Any]:
+def _resolve_viewer_context(
+    *,
+    viewer: Any = None,
+    exclude_private: bool | None = None,
+    is_static_export: bool = False,
+    multi_user: bool = False,
+    requested_scopes: Any = None,
+    default_exclude_private: bool = False,
+) -> Any:
+    """Resolve effective ViewerContext strictly by intersection; never widens clearance."""
+    cs = _storage_spi()
+    if viewer is None:
+        eff_excl = bool(default_exclude_private) if exclude_private is None else bool(exclude_private)
+        eff = cs.ViewerContext.from_exclude_private(
+            eff_excl,
+            is_static_export=bool(is_static_export),
+            multi_user=bool(multi_user),
+        )
+    else:
+        eff = viewer
+        if exclude_private is True:
+            eff = eff.restrict(
+                frozenset({cs.SCOPE_PUBLIC}),
+                is_static_export=bool(is_static_export),
+                multi_user=bool(multi_user),
+            )
+        elif is_static_export or multi_user:
+            eff = eff.restrict(
+                is_static_export=bool(is_static_export),
+                multi_user=bool(multi_user),
+            )
+    if requested_scopes is not None:
+        if isinstance(requested_scopes, str):
+            stripped = requested_scopes.strip()
+            if stripped:
+                parsed = tuple(
+                    dict.fromkeys(cs.validate_scope_id(tok.strip()) for tok in stripped.split(",") if tok.strip())
+                )
+                eff = eff.intersect_scopes(parsed)
+        else:
+            parsed_seq: list[str] = []
+            for item in requested_scopes:
+                for tok in str(item).split(","):
+                    clean = tok.strip()
+                    if clean:
+                        parsed_seq.append(cs.validate_scope_id(clean))
+            eff = eff.intersect_scopes(tuple(dict.fromkeys(parsed_seq)))
+    return eff
+
+
+def _derive_item_scope_id(
+    *,
+    explicit_scope: Any = None,
+    visibility: Any = None,
+    is_private: bool = False,
+) -> str:
+    cs = _storage_spi()
+    raw = str(explicit_scope or "").strip()
+    if raw:
+        return cs.normalize_scope_id(raw)
+    vis = str(visibility or "").strip().lower()
+    if vis.startswith(("mount:", "tenant:", "stream:")):
+        return cs.normalize_scope_id(vis)
+    if vis in ("repo_private", "tracked"):
+        return cs.SCOPE_REPO_PRIVATE
+    if vis in ("local_private", "private"):
+        return cs.SCOPE_LOCAL_PRIVATE
+    if is_private:
+        return cs.SCOPE_LOCAL_PRIVATE
+    return cs.SCOPE_PUBLIC
+
+
+def _compute_knowledge_coverage(
+    root: Path,
+    *,
+    exclude_private: bool | None = None,
+    viewer: Any = None,
+    scopes: Any = None,
+) -> dict[str, Any]:
+    cs = _storage_spi()
+    eff_viewer = _resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=exclude_private,
+        requested_scopes=scopes,
+        default_exclude_private=False,
+    )
+    eff_exclude_private = eff_viewer.is_static_export or eff_viewer.visible.issubset({cs.SCOPE_PUBLIC})
     try:
         import knowledge as _kg_mod
     except ImportError:
         from . import knowledge as _kg_mod
-    return _kg_mod.compute_provenance_coverage(root, exclude_private=exclude_private, limit=20)
+    return _kg_mod.compute_provenance_coverage(root, exclude_private=eff_exclude_private, limit=20)
 
 
 def _module_hooks_by_name_or_empty(repo_root: Path | None = None) -> list[tuple[str, Any]]:
@@ -1599,11 +1685,21 @@ def filter_sentinels_for_private(
     repo_root: Path | str,
     sentinels: list[dict[str, Any]] | None,
     *,
-    exclude_private: bool = True,
+    exclude_private: bool | None = None,
+    viewer: Any = None,
+    scopes: Any = None,
 ) -> list[dict[str, Any]]:
-    """Drop or sanitize sentinel entries referencing private-stream epics when ``exclude_private=True``."""
+    """Drop or sanitize sentinel entries referencing scopes invisible to ``viewer`` (or private when ``exclude_private=True``)."""
+    cs = _storage_spi()
+    eff_viewer = _resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=exclude_private,
+        requested_scopes=scopes,
+        default_exclude_private=True,
+    )
+    eff_exclude_private = eff_viewer.is_static_export or eff_viewer.visible.issubset({cs.SCOPE_PUBLIC})
     rows = [dict(s) for s in (sentinels or ()) if isinstance(s, dict)]
-    if not exclude_private or not rows:
+    if not eff_exclude_private or not rows:
         return rows
     try:
         priv_epics, _priv_uids, _priv_cids, pats = _private_epic_matchers(repo_root)
@@ -1645,11 +1741,21 @@ def filter_orchestrator_for_private(
     repo_root: Path | str,
     orchestrator: dict[str, Any] | None,
     *,
-    exclude_private: bool = True,
+    exclude_private: bool | None = None,
+    viewer: Any = None,
+    scopes: Any = None,
 ) -> dict[str, Any]:
-    """Filter private epic/card references out of an orchestrator status payload when ``exclude_private=True``."""
+    """Filter epic/card references outside ``viewer`` clearance (or private when ``exclude_private=True``) from orchestrator status."""
+    cs = _storage_spi()
+    eff_viewer = _resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=exclude_private,
+        requested_scopes=scopes,
+        default_exclude_private=True,
+    )
+    eff_exclude_private = eff_viewer.is_static_export or eff_viewer.visible.issubset({cs.SCOPE_PUBLIC})
     out = dict(orchestrator or {})
-    if not exclude_private or not out:
+    if not eff_exclude_private or not out:
         return out
     try:
         priv_epics, priv_uids, priv_cids, pats = _private_epic_matchers(repo_root)
@@ -2694,14 +2800,17 @@ def collect_repo_snapshot(
     *,
     config_path: Path | None = None,
     extra_streams_path: Path | None = None,
-    exclude_private: bool = False,
+    exclude_private: bool | None = None,
+    viewer: Any = None,
+    scopes: Any = None,
+    is_static_export: bool = False,
     tracked_only: bool = False,
     epic_mod: Any | None = None,
     today: date | None = None,
     lite: bool = False,
     include_post_upgrade_notice: bool = True,
 ) -> dict[str, Any]:
-    """Scan all configured or auto-discovered EOS streams and return a unified snapshot.
+    """Scan all configured or auto-discovered SwarmCNS streams and return a unified snapshot.
 
     ``include_post_upgrade_notice=False`` skips the (potentially slow) synchronous
     post-upgrade hygiene scan; long-lived servers such as ``site serve`` compute it
@@ -2710,12 +2819,23 @@ def collect_repo_snapshot(
     if epic_mod is None:
         import epic as epic_mod  # local import avoids circular startup import
 
+    cs = _storage_spi()
+    eff_viewer = _resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=exclude_private,
+        is_static_export=bool(is_static_export),
+        requested_scopes=scopes,
+        default_exclude_private=False,
+    )
+    eff_exclude_private = eff_viewer.is_static_export or eff_viewer.visible.issubset({cs.SCOPE_PUBLIC})
+
     with _snapshot_scoped_caches(epic_mod):
         return _collect_repo_snapshot_impl(
             repo_root,
             config_path=config_path,
             extra_streams_path=extra_streams_path,
-            exclude_private=exclude_private,
+            exclude_private=eff_exclude_private,
+            viewer=eff_viewer,
             tracked_only=tracked_only,
             epic_mod=epic_mod,
             today=today,
@@ -2730,12 +2850,20 @@ def _collect_repo_snapshot_impl(
     config_path: Path | None = None,
     extra_streams_path: Path | None = None,
     exclude_private: bool = False,
+    viewer: Any = None,
     tracked_only: bool = False,
     epic_mod: Any,
     today: date | None = None,
     lite: bool = False,
     include_post_upgrade_notice: bool = True,
 ) -> dict[str, Any]:
+    cs = _storage_spi()
+    eff_viewer = _resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=True if (exclude_private and viewer is None) else (True if exclude_private else None),
+        default_exclude_private=bool(exclude_private),
+    )
+    exclude_private = eff_viewer.is_static_export or eff_viewer.visible.issubset({cs.SCOPE_PUBLIC})
 
     root = Path(repo_root).expanduser().resolve()
     today_date = today or date.today()
@@ -2911,6 +3039,7 @@ def _collect_repo_snapshot_impl(
             stream_kind,
             is_private,
             bool(exclude_private),
+            eff_viewer.viewer_clearance_hash,
             lite,
             tracked_only,
             cfg_sig,
@@ -3015,7 +3144,12 @@ def _collect_repo_snapshot_impl(
                 or _is_epic_meta_private(epic_meta)
                 or _eos_priv.is_epic_in_private_stream(root, resolved)
             )
-        if exclude_private and eff_is_private:
+        ep_scope_id = _derive_item_scope_id(
+            explicit_scope=epic_meta.get("scope_id"),
+            visibility=epic_meta.get("visibility") or stream_visibility,
+            is_private=bool(eff_is_private),
+        )
+        if not eff_viewer.can_see(ep_scope_id):
             return 0
 
         cards, card_errs, card_extras = _load_cards_cached(ep, epic_mod)
@@ -3024,18 +3158,21 @@ def _collect_repo_snapshot_impl(
 
         valid_cards = {cid: c for cid, c in cards.items() if not c.error}
         excluded_private_cids: set[str] = set()
-        if exclude_private:
-            excluded_private_cids = {
-                cid
-                for cid, c in valid_cards.items()
-                if bool(eff_is_private) or _card_matches_private_policy(
-                    c, privacy_policy, root, cns_priv_mod=_eos_priv
-                )
+        for cid, c in list(valid_cards.items()):
+            c_priv = bool(eff_is_private) or _card_matches_private_policy(
+                c, privacy_policy, root, cns_priv_mod=_eos_priv
+            )
+            c_scope_id = _derive_item_scope_id(
+                explicit_scope=c.meta.get("scope_id"),
+                visibility=c.meta.get("visibility") or ("local_private" if c_priv else stream_visibility),
+                is_private=c_priv,
+            )
+            if not eff_viewer.can_see(c_scope_id):
+                excluded_private_cids.add(cid)
+        if excluded_private_cids:
+            valid_cards = {
+                cid: c for cid, c in valid_cards.items() if cid not in excluded_private_cids
             }
-            if excluded_private_cids:
-                valid_cards = {
-                    cid: c for cid, c in valid_cards.items() if cid not in excluded_private_cids
-                }
         for cid, c in cards.items():
             if c.error:
                 if exclude_private and (
@@ -4606,6 +4743,8 @@ def _collect_repo_snapshot_impl(
             "post_upgrade_notice_deferred": not include_post_upgrade_notice,
             "generated_at": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z"),
             "exclude_private": exclude_private,
+            "visible_scopes": sorted(eff_viewer.visible),
+            "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
             "private_streams_omitted": private_streams_omitted,
             "repo_posture": _repo_posture_val,
             "privacy_pin_valid": _pin_valid,
@@ -4678,16 +4817,29 @@ def collect_chronology(
     *,
     config_path: Path | None = None,
     extra_streams_path: Path | None = None,
-    exclude_private: bool = False,
+    exclude_private: bool | None = None,
+    viewer: Any = None,
+    scopes: Any = None,
+    is_static_export: bool = False,
     epic_mod: Any | None = None,
     include_board: bool = True,
 ) -> dict[str, Any]:
     """Return merged newest-first UTC chronology combining static repo events and live board/pause events."""
+    cs = _storage_spi()
+    eff_viewer = _resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=exclude_private,
+        is_static_export=bool(is_static_export),
+        requested_scopes=scopes,
+        default_exclude_private=False,
+    )
+    eff_exclude_private = eff_viewer.is_static_export or eff_viewer.visible.issubset({cs.SCOPE_PUBLIC})
     snap = collect_repo_snapshot(
         repo_root,
         config_path=config_path,
         extra_streams_path=extra_streams_path,
-        exclude_private=exclude_private,
+        exclude_private=eff_exclude_private,
+        viewer=eff_viewer,
         epic_mod=epic_mod,
         lite=False,
     )
@@ -4709,7 +4861,7 @@ def collect_chronology(
                 msgs = list(board.get("messages") or [])
         except Exception:  # noqa: BLE001
             msgs = list(board.get("messages") or [])
-        if exclude_private:
+        if eff_exclude_private:
             msgs = filter_board_records_for_private(
                 root,
                 msgs,

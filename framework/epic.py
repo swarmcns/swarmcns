@@ -22027,6 +22027,7 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     rc_p.add_argument("--graph-weight", dest="graph_weight", type=float, default=None, help="graph PPR blend weight in [0.0, 1.0]")
     rc_p.add_argument("--reviewed-only", dest="reviewed_only", action="store_true", help="exclude draft and unreviewed entries; return only reviewed hits")
     rc_p.add_argument("--exclude-private", dest="exclude_private", action="store_true", help="exclude private streams and private-policy cards")
+    rc_p.add_argument("--scopes", default=None, help="comma-separated ScopeId filter (strictly intersects caller clearance; never widens)")
     rc_p.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
     rc_p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
@@ -22048,6 +22049,7 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     fd_p.add_argument("--epics", action="store_true", help="list the repo map of open epics & streams (open/total counts) instead of cards")
     fd_p.add_argument("--all-epics", dest="all_epics", action="store_true", help="with --epics (implied): include complete and superseded epics")
     fd_p.add_argument("--exclude-private", dest="exclude_private", action="store_true", help="never return private (PRIV-06) cards or epics")
+    fd_p.add_argument("--scopes", default=None, help="comma-separated ScopeId filter (strictly intersects caller clearance; never widens)")
     fd_p.add_argument("--since", default=None, help="only cards touched since duration/date (e.g. 24h, 7d, 2026-12-16)")
     fd_p.add_argument("--touched-today", dest="touched_today", action="store_true", help="only cards touched since midnight Eastern Time today")
     fd_p.add_argument("--limit", type=int, default=30, help="maximum cards to return (default: 30)")
@@ -22059,6 +22061,7 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     td_p.add_argument("--epic", default=None, help="optional epic ID or path filter")
     td_p.add_argument("--stream", default=None, help="optional stream ID filter")
     td_p.add_argument("--exclude-private", dest="exclude_private", action="store_true", help="never return private (PRIV-06) cards")
+    td_p.add_argument("--scopes", default=None, help="comma-separated ScopeId filter (strictly intersects caller clearance; never widens)")
     td_p.add_argument("--limit", type=int, default=50, help="maximum cards to return (default: 50)")
     td_p.add_argument("--rebuild", action="store_true", help="force SQLite card index refresh")
     td_p.add_argument("--repo", type=Path, default=None, help="repository root")
@@ -25841,6 +25844,7 @@ def main(argv: list[str] | None = None) -> int:
                     "semantic": bool(getattr(args, "semantic", False)),
                     "limit": int(getattr(args, "limit", 12) or 12),
                     "exclude_private": bool(getattr(args, "exclude_private", False)),
+                    "scopes": getattr(args, "scopes", None),
                     "reviewed_only": bool(getattr(args, "reviewed_only", False)),
                 }
                 if getattr(args, "graph_weight", None) is not None:
@@ -25880,6 +25884,7 @@ def main(argv: list[str] | None = None) -> int:
                         fd_repo,
                         status=getattr(args, "status", None),
                         exclude_private=bool(getattr(args, "exclude_private", False)),
+                        scopes=getattr(args, "scopes", None),
                         include_complete=bool(getattr(args, "all_epics", False)),
                         force_refresh=bool(getattr(args, "rebuild", False)),
                     )
@@ -25897,6 +25902,7 @@ def main(argv: list[str] | None = None) -> int:
                         owner=getattr(args, "owner", None),
                         fast_filed=bool(getattr(args, "fast_filed", False)),
                         exclude_private=bool(getattr(args, "exclude_private", False)),
+                        scopes=getattr(args, "scopes", None),
                         since=getattr(args, "since", None),
                         touched_today=bool(getattr(args, "touched_today", False)),
                         limit=int(getattr(args, "limit", 30) or 30),
@@ -25930,6 +25936,7 @@ def main(argv: list[str] | None = None) -> int:
                     epic=td_epic,
                     stream=getattr(args, "stream", None),
                     exclude_private=bool(getattr(args, "exclude_private", False)),
+                    scopes=getattr(args, "scopes", None),
                     limit=int(getattr(args, "limit", 50) or 50),
                     force_refresh=bool(getattr(args, "rebuild", False)),
                 )

@@ -101,14 +101,18 @@ def evaluate_replay_export_filter(
     event_class: str,
     module_type: str,
     include_cost: bool,
+    *,
+    viewer: Any = None,
+    scope_id: str | None = None,
 ) -> str:
-    """Pure finite decision gate for ``eos replay`` public event/artifact filtering.
+    """Pure finite decision gate for ``cns replay`` public event/artifact filtering.
 
     Unconditionally returns ``"strip_event"`` whenever:
       - ``stream_visibility != "public"`` (``"private"`` or ``"ops"``),
       - ``module_type == "ops"``, or
       - ``event_class`` is one of ``board_raw``, ``owner_inbox``, ``repo_root``,
         ``unredacted_diff``, or ``ops_pii``.
+      - ``viewer`` / ``scope_id`` fails static-export ``public`` clearance check.
     Returns ``"strip_event"`` for ``event_class == "cost_summary"`` unless
     ``include_cost=True``. Otherwise returns ``"include_event"``.
     """
@@ -120,6 +124,22 @@ def evaluate_replay_export_filter(
         raise ValueError(f"Invalid module_type: {module_type!r}")
     if not isinstance(include_cost, bool):
         raise ValueError(f"include_cost must be a bool, got {type(include_cost).__name__}")
+
+    if viewer is not None or scope_id is not None:
+        import cns_storage  # local import keeps replay zero-overhead
+
+        eff_scope = (
+            cns_storage.normalize_scope_id(str(scope_id).strip())
+            if scope_id is not None and str(scope_id).strip()
+            else (cns_storage.SCOPE_PUBLIC if stream_visibility == "public" else cns_storage.SCOPE_LOCAL_PRIVATE)
+        )
+        eff_viewer = (
+            viewer.restrict(is_static_export=True)
+            if viewer is not None
+            else cns_storage.ViewerContext.for_static_export()
+        )
+        if not eff_viewer.can_see(eff_scope):
+            return "strip_event"
 
     if stream_visibility != "public":
         return "strip_event"
@@ -750,14 +770,24 @@ def compile_replay_bundle(
     *,
     include_cost: bool = False,
     theme: str = "auto",
+    viewer: Any = None,
+    scopes: Any = None,
 ) -> dict[str, Any]:
-    """Compile a deterministic, zero-PII replay bundle for public EOS epics."""
+    """Compile a deterministic, zero-PII replay bundle for public SwarmCNS epics."""
     import epic as epic_mod
     import cns_site
     import streams
 
     if theme not in VALID_REPLAY_THEMES:
         raise ValueError(f"Invalid theme: {theme!r} (expected one of {VALID_REPLAY_THEMES})")
+
+    eff_viewer = streams._resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=True,
+        is_static_export=True,
+        requested_scopes=scopes,
+        default_exclude_private=True,
+    )
 
     resolved_root = Path(repo_root).expanduser().resolve()
     policy = cns_privacy.load_privacy_policy(resolved_root)
@@ -864,7 +894,14 @@ def compile_replay_bundle(
         is_ops_ep = ep_cat == "ops" or ep_stream_id.lower() == "ops"
         ep_vis = "private" if is_priv_ep else ("ops" if is_ops_ep else "public")
         ep_mod_t = "ops" if is_ops_ep else "core"
-        if evaluate_replay_export_filter(ep_vis, "card_transition", ep_mod_t, bool(include_cost)) != "include_event":
+        ep_scope_id = streams._derive_item_scope_id(
+            explicit_scope=ep_fm.get("scope_id"),
+            visibility=ep_vis_raw or ("private" if is_priv_ep else "public"),
+            is_private=bool(is_priv_ep),
+        )
+        if evaluate_replay_export_filter(
+            ep_vis, "card_transition", ep_mod_t, bool(include_cost), viewer=eff_viewer, scope_id=ep_scope_id
+        ) != "include_event":
             excluded_epic_ids.add(ep_id)
             continue
 
@@ -905,8 +942,15 @@ def compile_replay_bundle(
             c_ops = c_cat == "ops" or c_stream == "ops" or card.stage.upper() == "CRM"
             c_stream_vis = "private" if c_priv else ("ops" if c_ops else "public")
             c_mod_t = "ops" if c_ops else "core"
+            c_scope_id = streams._derive_item_scope_id(
+                explicit_scope=card.meta.get("scope_id"),
+                visibility=c_vis_raw or ("private" if c_priv else "public"),
+                is_private=bool(c_priv),
+            )
 
-            if evaluate_replay_export_filter(c_stream_vis, "card_transition", c_mod_t, bool(include_cost)) != "include_event":
+            if evaluate_replay_export_filter(
+                c_stream_vis, "card_transition", c_mod_t, bool(include_cost), viewer=eff_viewer, scope_id=c_scope_id
+            ) != "include_event":
                 excluded_card_uids.add(uid)
                 excluded_card_ids.add(cid)
                 continue

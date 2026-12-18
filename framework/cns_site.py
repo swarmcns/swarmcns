@@ -1664,24 +1664,36 @@ def site_snapshot(
     *,
     config_path: Path | None = None,
     extra_streams_path: Path | None = None,
-    exclude_private: bool = False,
+    exclude_private: bool | None = None,
+    viewer: Any = None,
+    scopes: Any = None,
+    is_static_export: bool = False,
     epic_mod: Any | None = None,
     lite: bool = True,
     include_worktree_paths: bool = False,
     include_post_upgrade_notice: bool = True,
 ) -> dict[str, Any]:
     """Collect a Dashboard snapshot enriched with sanitized ``proof_readiness`` and execution timestamps."""
+    eff_viewer = streams._resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=exclude_private,
+        is_static_export=bool(is_static_export),
+        requested_scopes=scopes,
+        default_exclude_private=False,
+    )
+    eff_exclude_private = eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"})
     snapshot = streams.collect_repo_snapshot(
         repo_root,
         config_path=config_path,
         extra_streams_path=extra_streams_path,
-        exclude_private=exclude_private,
+        exclude_private=eff_exclude_private,
+        viewer=eff_viewer,
         epic_mod=epic_mod,
         lite=lite,
         include_post_upgrade_notice=include_post_upgrade_notice,
     )
-    snapshot = _sanitize_module_snapshots_for_privacy(snapshot, exclude_private=exclude_private)
-    snapshot = _attach_proof_readiness(snapshot, repo_root, exclude_private=exclude_private)
+    snapshot = _sanitize_module_snapshots_for_privacy(snapshot, exclude_private=eff_exclude_private)
+    snapshot = _attach_proof_readiness(snapshot, repo_root, exclude_private=eff_exclude_private)
     snapshot = _enrich_snapshot_execution_metadata(
         snapshot,
         epic_mod=epic_mod,
@@ -1936,23 +1948,36 @@ def build_site(
     *,
     config_path: Path | None = None,
     extra_streams_path: Path | None = None,
-    exclude_private: bool = False,
+    exclude_private: bool | None = None,
+    viewer: Any = None,
+    scopes: Any = None,
+    is_static_export: bool = False,
     epic_mod: Any | None = None,
 ) -> dict[str, Any]:
     """Generate ``index.html`` and ``snapshot.json`` atomically in ``output_dir``."""
     out = Path(output_dir).expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
+    eff_viewer = streams._resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=exclude_private,
+        is_static_export=bool(is_static_export),
+        requested_scopes=scopes,
+        default_exclude_private=False,
+    )
+    eff_exclude_private = eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"})
 
     snapshot = site_snapshot(
         repo_root,
         config_path=config_path,
         extra_streams_path=extra_streams_path,
-        exclude_private=exclude_private,
+        exclude_private=eff_exclude_private,
+        viewer=eff_viewer,
+        is_static_export=eff_viewer.is_static_export,
         epic_mod=epic_mod,
         lite=False,
     )
     static_warnings: list[str] = []
-    if not exclude_private:
+    if not eff_exclude_private:
         priv_stream_count = sum(
             1
             for s in (snapshot.get("streams") or [])
@@ -2333,17 +2358,28 @@ def export_public_progress(
     config_path: Path | None = None,
     extra_streams_path: Path | None = None,
     epic_mod: Any | None = None,
+    viewer: Any = None,
+    scopes: Any = None,
 ) -> dict[str, Any]:
     """Export an allowlist-only, zero-PII ``public-status.json`` (+ optional embed bundle) atomically."""
     resolved_root = Path(repo_root).expanduser().resolve()
     out = Path(out_dir).expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
+    eff_viewer = streams._resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=True,
+        is_static_export=True,
+        requested_scopes=scopes,
+        default_exclude_private=True,
+    )
 
     snapshot = streams.collect_repo_snapshot(
         resolved_root,
         config_path=config_path,
         extra_streams_path=extra_streams_path,
         exclude_private=True,
+        viewer=eff_viewer,
+        is_static_export=True,
         epic_mod=epic_mod,
         lite=True,
         include_post_upgrade_notice=False,
@@ -2733,7 +2769,13 @@ def _matches_writable_selector(
     return False
 
 
-def _collect_orchestrator_payload(repo_root: Path, *, exclude_private: bool = False) -> dict[str, Any]:
+def _collect_orchestrator_payload(
+    repo_root: Path,
+    *,
+    exclude_private: bool | None = None,
+    viewer: Any = None,
+    scopes: Any = None,
+) -> dict[str, Any]:
     default_payload: dict[str, Any] = {
         "ok": False,
         "enabled": False,
@@ -2760,7 +2802,13 @@ def _collect_orchestrator_payload(repo_root: Path, *, exclude_private: bool = Fa
             out.setdefault("recent_adjudications", [])
             out.setdefault("recent_skeptic_audits", [])
             out.setdefault("pending_escalations", [])
-            return streams.filter_orchestrator_for_private(repo_root, out, exclude_private=exclude_private)
+            return streams.filter_orchestrator_for_private(
+                repo_root,
+                out,
+                exclude_private=exclude_private,
+                viewer=viewer,
+                scopes=scopes,
+            )
     except Exception:  # noqa: BLE001
         pass
     return default_payload
@@ -6779,6 +6827,7 @@ class _RepoContext:
         cache_ttl_seconds: float,
         epic_mod: Any,
         is_multi_repo: bool,
+        viewer: Any = None,
     ) -> None:
         self.repo_id = repo_id
         self.raw_repo_id = raw_repo_id
@@ -6786,7 +6835,12 @@ class _RepoContext:
         self.repo_root = repo_root
         self.config_path = config_path
         self.extra_streams_path = extra_streams_path
-        self.exclude_private = exclude_private
+        self.viewer = streams._resolve_viewer_context(
+            viewer=viewer,
+            exclude_private=True if exclude_private else None,
+            default_exclude_private=bool(exclude_private),
+        )
+        self.exclude_private = bool(self.viewer.is_static_export or self.viewer.visible.issubset({"public"}))
         self.requested_writable = bool(requested_writable)
         self.forced_readonly = bool(forced_readonly)
         self.writable = bool(requested_writable and not forced_readonly)
@@ -9164,7 +9218,17 @@ def create_live_server(
                     self._send_json(503, {"ok": False, "error": "ambient_unavailable"}, head_only=head_only)
                     return
                 raw_ep = (qs.get("exclude_private") or [""])[0].strip().lower()
-                eff_exclude_private = bool(target_ctx.exclude_private or raw_ep in ("1", "true", "yes", "on"))
+                raw_scopes = (qs.get("scopes") or [""])[0].strip() or None
+                try:
+                    eff_viewer = streams._resolve_viewer_context(
+                        viewer=target_ctx.viewer,
+                        exclude_private=True if (target_ctx.exclude_private or raw_ep in ("1", "true", "yes", "on")) else None,
+                        requested_scopes=raw_scopes,
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": "invalid_scopes", "message": str(exc)}, head_only=head_only)
+                    return
+                eff_exclude_private = bool(eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"}))
                 sid = (qs.get("session_id") or [""])[0].strip() or None
                 payload = cns_ambient.get_ambient_status(
                     target_ctx.repo_root,
@@ -9173,6 +9237,8 @@ def create_live_server(
                 )
                 payload["ok"] = True
                 payload["exclude_private"] = eff_exclude_private
+                payload["visible_scopes"] = sorted(eff_viewer.visible)
+                payload["viewer_clearance_hash"] = eff_viewer.viewer_clearance_hash
                 self._send_json(200, payload, head_only=head_only)
                 return
             if route_path == "/api/chains/status":
@@ -9188,7 +9254,17 @@ def create_live_server(
                     self._send_json(503, {"ok": False, "error": "chains_unavailable"}, head_only=head_only)
                     return
                 raw_ep = (qs.get("exclude_private") or [""])[0].strip().lower()
-                eff_exclude_private = bool(target_ctx.exclude_private or raw_ep in ("1", "true", "yes", "on"))
+                raw_scopes = (qs.get("scopes") or [""])[0].strip() or None
+                try:
+                    eff_viewer = streams._resolve_viewer_context(
+                        viewer=target_ctx.viewer,
+                        exclude_private=True if (target_ctx.exclude_private or raw_ep in ("1", "true", "yes", "on")) else None,
+                        requested_scopes=raw_scopes,
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": "invalid_scopes", "message": str(exc)}, head_only=head_only)
+                    return
+                eff_exclude_private = bool(eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"}))
                 chain_id_arg = (qs.get("chain_id") or [""])[0].strip() or None
                 try:
                     payload = _collect_chains_status_payload(
@@ -9199,6 +9275,8 @@ def create_live_server(
                 except cns_chain.ChainError as exc:
                     self._send_json(400, {"ok": False, "error": "invalid_chain_query", "message": str(exc)}, head_only=head_only)
                     return
+                payload["visible_scopes"] = sorted(eff_viewer.visible)
+                payload["viewer_clearance_hash"] = eff_viewer.viewer_clearance_hash
                 self._send_json(200, payload, head_only=head_only)
                 return
             if route_path == "/api/followons":
@@ -9214,7 +9292,17 @@ def create_live_server(
                     self._send_json(503, {"ok": False, "error": "followons_unavailable"}, head_only=head_only)
                     return
                 raw_ep = (qs.get("exclude_private") or [""])[0].strip().lower()
-                eff_exclude_private = bool(target_ctx.exclude_private or raw_ep in ("1", "true", "yes", "on"))
+                raw_scopes = (qs.get("scopes") or [""])[0].strip() or None
+                try:
+                    eff_viewer = streams._resolve_viewer_context(
+                        viewer=target_ctx.viewer,
+                        exclude_private=True if (target_ctx.exclude_private or raw_ep in ("1", "true", "yes", "on")) else None,
+                        requested_scopes=raw_scopes,
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": "invalid_scopes", "message": str(exc)}, head_only=head_only)
+                    return
+                eff_exclude_private = bool(eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"}))
                 status_arg = (qs.get("status") or ["open"])[0].strip().lower() or "open"
                 kind_arg = (qs.get("kind") or ["all"])[0].strip().lower() or "all"
                 epic_arg = (qs.get("epic") or [""])[0].strip() or None
@@ -9240,6 +9328,8 @@ def create_live_server(
                 except cns_followon.FollowOnError as exc:
                     self._send_json(400, {"ok": False, "error": "invalid_followon_query", "message": str(exc)}, head_only=head_only)
                     return
+                payload["visible_scopes"] = sorted(eff_viewer.visible)
+                payload["viewer_clearance_hash"] = eff_viewer.viewer_clearance_hash
                 self._send_json(200, payload, head_only=head_only)
                 return
             if route_path == "/api/openapi/specs":
@@ -9750,13 +9840,25 @@ def create_live_server(
                     self._send_json(503, {"ok": False, "error": "upstream_module_unavailable"}, head_only=head_only)
                     return
                 raw_ep = (qs.get("exclude_private") or [""])[0].strip().lower()
-                eff_exclude_private = bool(target_ctx.exclude_private or raw_ep in ("1", "true", "yes", "on"))
+                raw_scopes = (qs.get("scopes") or [""])[0].strip() or None
+                try:
+                    eff_viewer = streams._resolve_viewer_context(
+                        viewer=target_ctx.viewer,
+                        exclude_private=True if (target_ctx.exclude_private or raw_ep in ("1", "true", "yes", "on")) else None,
+                        requested_scopes=raw_scopes,
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": "invalid_scopes", "message": str(exc)}, head_only=head_only)
+                    return
+                eff_exclude_private = bool(eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"}))
                 payload = _collect_upstream_watch_summary(
                     target_ctx.repo_root,
                     exclude_private=eff_exclude_private,
                 )
                 payload["repo_id"] = target_ctx.repo_id
                 payload["exclude_private"] = eff_exclude_private
+                payload["visible_scopes"] = sorted(eff_viewer.visible)
+                payload["viewer_clearance_hash"] = eff_viewer.viewer_clearance_hash
                 self._send_json(200, payload, head_only=head_only)
                 return
             if route_path.startswith("/api/ext/"):

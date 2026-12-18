@@ -44,7 +44,7 @@ import sqlite3
 import stat
 import sys
 import time
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 import urllib.parse
 from zoneinfo import ZoneInfo
 
@@ -89,6 +89,11 @@ try:
     import cns_site
 except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_site
+
+try:
+    import cns_storage
+except ImportError:  # pragma: no cover - package-relative fallback
+    from . import cns_storage
 
 try:
     import cns_webhooks
@@ -298,21 +303,171 @@ class RecallSecurityError(ValueError, RecallError):
     """Raised when symlink, path-escape, or SSRF policy validation fails."""
 
 
+def parse_scopes_arg(scopes: Sequence[str] | str | None) -> tuple[str, ...] | None:
+    """Parse a comma-separated string or sequence of ScopeId tokens; ``None`` means no restriction."""
+    if scopes is None:
+        return None
+    if isinstance(scopes, str):
+        stripped = scopes.strip()
+        if not stripped:
+            return None
+        parts = [tok.strip() for tok in stripped.split(",") if tok.strip()]
+        return tuple(dict.fromkeys(cns_storage.validate_scope_id(p) for p in parts))
+    out: list[str] = []
+    for item in scopes:
+        for tok in str(item).split(","):
+            clean = tok.strip()
+            if clean:
+                out.append(cns_storage.validate_scope_id(clean))
+    return tuple(dict.fromkeys(out))
+
+
+def resolve_viewer_context(
+    *,
+    viewer: cns_storage.ViewerContext | None = None,
+    exclude_private: bool | None = None,
+    is_static_export: bool = False,
+    multi_user: bool = False,
+    requested_scopes: Sequence[str] | str | None = None,
+    viewer_id: str = "local",
+    default_exclude_private: bool = True,
+) -> cns_storage.ViewerContext:
+    """Resolve effective :class:`ViewerContext` strictly by intersection; never widens clearance.
+
+    Rules:
+      - ``is_static_export=True`` ALWAYS clamps via intersection with ``{'public'}``.
+      - ``exclude_private=True`` maps deterministically to ``{'public'}``.
+      - ``exclude_private=False`` with ``viewer=None`` maps to ``{'public', 'repo_private', 'local_private'}``.
+      - Explicit ``requested_scopes`` ALWAYS intersects with caller clearance (never widens).
+    """
+    if viewer is None:
+        eff_excl = bool(default_exclude_private) if exclude_private is None else bool(exclude_private)
+        eff = cns_storage.ViewerContext.from_exclude_private(
+            eff_excl,
+            is_static_export=bool(is_static_export),
+            multi_user=bool(multi_user),
+            viewer_id=viewer_id,
+        )
+    else:
+        eff = viewer
+        if exclude_private is True:
+            eff = eff.restrict(
+                frozenset({cns_storage.SCOPE_PUBLIC}),
+                is_static_export=bool(is_static_export),
+                multi_user=bool(multi_user),
+            )
+        elif is_static_export or multi_user:
+            eff = eff.restrict(
+                is_static_export=bool(is_static_export),
+                multi_user=bool(multi_user),
+            )
+    parsed_req = parse_scopes_arg(requested_scopes)
+    if parsed_req is not None:
+        eff = eff.intersect_scopes(parsed_req)
+    return eff
+
+
+def _derive_scope_id(
+    *,
+    explicit_scope: Any = None,
+    visibility: Any = None,
+    is_private: bool = False,
+) -> str:
+    """Derive canonical :data:`ScopeId`, failing closed to ``'local_private'`` for unknown values."""
+    raw_scope = str(explicit_scope or "").strip()
+    if raw_scope:
+        return cns_storage.normalize_scope_id(raw_scope)
+    vis = str(visibility or "").strip().lower()
+    if vis.startswith(("mount:", "tenant:", "stream:")):
+        return cns_storage.normalize_scope_id(vis)
+    if vis in ("repo_private", "tracked"):
+        return cns_storage.SCOPE_REPO_PRIVATE
+    if vis in ("local_private", "private"):
+        return cns_storage.SCOPE_LOCAL_PRIVATE
+    if is_private:
+        return cns_storage.SCOPE_LOCAL_PRIVATE
+    return cns_storage.SCOPE_PUBLIC
+
+
+def _doc_row_scope_id(drow: sqlite3.Row | dict[str, Any], mdict: dict[str, Any] | None = None) -> str:
+    """Extract canonical ``scope_id`` from a ``docs``/``card_index`` row and optional metadata dict."""
+    meta = mdict or {}
+    explicit_meta = meta.get("scope_id")
+    if explicit_meta:
+        return cns_storage.normalize_scope_id(str(explicit_meta).strip())
+    keys = set(drow.keys()) if hasattr(drow, "keys") else set()
+    raw_col = str(drow["scope_id"] or "").strip() if "scope_id" in keys else ""
+    vis_col = str(drow["visibility"] or "").strip() if "visibility" in keys else ""
+    is_priv_col = bool(int(drow["is_private"])) if "is_private" in keys else False
+    if raw_col:
+        # Honor non-default column scopes (e.g. mount:*, tenant:*, repo_private) directly
+        norm_col = cns_storage.normalize_scope_id(raw_col)
+        if norm_col != cns_storage.SCOPE_PUBLIC or not is_priv_col:
+            return norm_col
+    return _derive_scope_id(
+        explicit_scope=None,
+        visibility=vis_col or meta.get("visibility"),
+        is_private=is_priv_col,
+    )
+
+
+def _derive_ledger_entry_scope(entry: dict[str, Any]) -> str:
+    """Derive canonical ``scope_id`` for a ``results_ledger`` entry (fail-closed on unknown scope)."""
+    explicit = entry.get("scope_id")
+    if explicit is not None and str(explicit).strip():
+        return cns_storage.normalize_scope_id(str(explicit).strip())
+    return _derive_scope_id(
+        explicit_scope=None,
+        visibility=entry.get("visibility"),
+        is_private=bool(entry.get("is_private", False)),
+    )
+
+
+def _scope_in_sql(col: str, visible: frozenset[str]) -> tuple[str, list[str]]:
+    """Return parameterized ``(sql_clause, params)`` restricting ``col`` to ``visible`` scopes."""
+    if not visible:
+        return "1 = 0", []
+    sorted_scopes = sorted(cns_storage.validate_scope_id(s) for s in visible)
+    placeholders = ", ".join("?" for _ in sorted_scopes)
+    return f"{col} IN ({placeholders})", sorted_scopes
+
+
 def evaluate_recall_visibility_gate(
     *,
     is_static_export: bool,
     exclude_private: bool,
     doc_is_private: bool,
     bridge_has_private_hop: bool,
+    viewer: cns_storage.ViewerContext | None = None,
+    doc_scope: str | None = None,
+    bridge_scopes: Sequence[str] | None = None,
 ) -> str:
-    """Pure finite visibility gate for recall hits and bridge paths (16 states -> 5 decisions)."""
-    if is_static_export:
+    """Pure finite visibility gate for recall hits and bridge paths (16 legacy states + multi-scope mode)."""
+    if is_static_export or (viewer is not None and viewer.is_static_export):
         return "deny_static_export"
-    if exclude_private and doc_is_private:
+    if viewer is None and doc_scope is None and bridge_scopes is None:
+        if exclude_private and doc_is_private:
+            return "deny_private_doc"
+        if exclude_private and bridge_has_private_hop:
+            return "deny_private_bridge_hop"
+        if doc_is_private:
+            return "allow_private_local"
+        return "allow_public"
+    eff_viewer = resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=True if (exclude_private and viewer is None) else (True if exclude_private else None),
+        is_static_export=is_static_export,
+        default_exclude_private=bool(exclude_private),
+    )
+    eff_doc_scope = _derive_scope_id(explicit_scope=doc_scope, is_private=bool(doc_is_private))
+    if not eff_viewer.can_see(eff_doc_scope):
         return "deny_private_doc"
-    if exclude_private and bridge_has_private_hop:
+    if bridge_scopes is not None:
+        if any(not eff_viewer.can_see(cns_storage.normalize_scope_id(bs)) for bs in bridge_scopes):
+            return "deny_private_bridge_hop"
+    elif bridge_has_private_hop and not eff_viewer.can_see(cns_storage.SCOPE_LOCAL_PRIVATE):
         return "deny_private_bridge_hop"
-    if doc_is_private:
+    if eff_doc_scope != cns_storage.SCOPE_PUBLIC or doc_is_private:
         return "allow_private_local"
     return "allow_public"
 
@@ -607,6 +762,77 @@ def _ensure_docs_provenance_columns(conn: sqlite3.Connection) -> bool:
     return added
 
 
+def _docs_has_scope_column(conn: sqlite3.Connection) -> bool:
+    cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(docs)").fetchall()}
+    return "scope_id" in cols
+
+
+def _ensure_docs_scope_column(conn: sqlite3.Connection) -> bool:
+    """Add normalized ``scope_id`` column to existing ``docs`` tables via ``ALTER TABLE``."""
+    cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(docs)").fetchall()}
+    if "scope_id" in cols:
+        return False
+    conn.execute("ALTER TABLE docs ADD COLUMN scope_id TEXT NOT NULL DEFAULT 'local_private'")
+    conn.execute(
+        """
+        UPDATE docs SET scope_id = CASE
+            WHEN is_private = 0 THEN 'public'
+            WHEN lower(visibility) IN ('repo_private', 'tracked') THEN 'repo_private'
+            ELSE 'local_private'
+        END
+        """
+    )
+    return True
+
+
+def _ensure_card_index_scope_columns(conn: sqlite3.Connection) -> bool:
+    """Add normalized ``scope_id`` column to existing card/epic index tables via ``ALTER TABLE``."""
+    added = False
+    for tbl, backfill_sql in (
+        (
+            "card_index",
+            """
+            UPDATE card_index SET scope_id = CASE
+                WHEN is_private = 0 THEN 'public'
+                WHEN lower(visibility) IN ('repo_private', 'tracked') THEN 'repo_private'
+                ELSE 'local_private'
+            END
+            """,
+        ),
+        (
+            "epic_index",
+            """
+            UPDATE epic_index SET scope_id = CASE
+                WHEN is_private = 0 THEN 'public'
+                ELSE 'local_private'
+            END
+            """,
+        ),
+        (
+            "card_index_skipped",
+            """
+            UPDATE card_index_skipped SET scope_id = CASE
+                WHEN is_private = 0 THEN 'public'
+                ELSE 'local_private'
+            END
+            """,
+        ),
+    ):
+        cols = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+        if not cols:
+            continue
+        if "scope_id" not in cols:
+            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN scope_id TEXT NOT NULL DEFAULT 'local_private'")
+            conn.execute(backfill_sql)
+            added = True
+    if added:
+        try:
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_card_index_scope ON card_index(scope_id)")
+        except sqlite3.OperationalError:
+            pass
+    return added
+
+
 def _db_needs_migration(conn: sqlite3.Connection) -> bool:
     objs = _get_existing_tables(conn)
     if not objs or "docs" not in objs:
@@ -617,7 +843,7 @@ def _db_needs_migration(conn: sqlite3.Connection) -> bool:
     required = {"doc_chunks", "doc_chunks_private", "idx_edges_src", "idx_edges_dst"}
     if not required.issubset(objs):
         return True
-    if not _docs_has_review_columns(conn) or not _docs_has_provenance_columns(conn):
+    if not _docs_has_review_columns(conn) or not _docs_has_provenance_columns(conn) or not _docs_has_scope_column(conn):
         return True
     if "recall_meta" not in objs:
         return True
@@ -721,7 +947,8 @@ def _init_recall_schema(conn: sqlite3.Connection) -> None:
             author TEXT NOT NULL DEFAULT '',
             provenance_tier TEXT NOT NULL DEFAULT 'unverified_claim',
             has_receipt INTEGER NOT NULL DEFAULT 0,
-            receipt_sha_valid INTEGER NOT NULL DEFAULT 0
+            receipt_sha_valid INTEGER NOT NULL DEFAULT 0,
+            scope_id TEXT NOT NULL DEFAULT 'local_private'
         );
 
         CREATE TABLE IF NOT EXISTS doc_meta (
@@ -811,6 +1038,7 @@ def _init_recall_schema(conn: sqlite3.Connection) -> None:
     )
     _ensure_docs_review_columns(conn)
     _ensure_docs_provenance_columns(conn)
+    _ensure_docs_scope_column(conn)
     chunk_mode = _create_chunk_tables(conn)
     conn.execute(
         "INSERT OR REPLACE INTO recall_meta(key, value) VALUES (?, ?)",
@@ -1954,6 +2182,11 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 "provenance_tier": card_prov["provenance_tier"],
                 "has_receipt": card_prov["has_receipt"],
                 "receipt_sha_valid": card_prov["receipt_sha_valid"],
+                "scope_id": _derive_scope_id(
+                    explicit_scope=card.meta.get("scope_id"),
+                    visibility=vis_raw or "public",
+                    is_private=bool(is_priv),
+                ),
             }
             docs_by_id[doc_id] = {
                 "doc_id": doc_id,
@@ -1963,6 +2196,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 "status": card.status or "todo",
                 "visibility": vis_raw or "public",
                 "is_private": 1 if is_priv else 0,
+                "scope_id": meta_dict["scope_id"],
                 "standing": standing_val,
                 "updated_epoch": float(updated_epoch),
                 "rel_path": rel_path,
@@ -2090,6 +2324,11 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                     "provenance_tier": dec_prov_tier,
                     "has_receipt": False,
                     "receipt_sha_valid": False,
+                    "scope_id": _derive_scope_id(
+                        explicit_scope=None,
+                        visibility=vis_raw,
+                        is_private=bool(is_priv),
+                    ),
                 }
                 docs_by_id[doc_id] = {
                     "doc_id": doc_id,
@@ -2099,6 +2338,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                     "status": status,
                     "visibility": vis_raw,
                     "is_private": 1 if is_priv else 0,
+                    "scope_id": meta_dict["scope_id"],
                     "standing": standing_val,
                     "updated_epoch": float(updated_epoch),
                     "rel_path": dec_rel,
@@ -2264,6 +2504,11 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
             "provenance_tier": md_prov["provenance_tier"],
             "has_receipt": md_prov["has_receipt"],
             "receipt_sha_valid": md_prov["receipt_sha_valid"],
+            "scope_id": _derive_scope_id(
+                explicit_scope=fm_meta.get("scope_id"),
+                visibility=vis_raw,
+                is_private=bool(is_priv),
+            ),
             **md_rels,
         }
         meta_tokens = " ".join(
@@ -2277,6 +2522,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
             "status": raw_status,
             "visibility": vis_raw,
             "is_private": 1 if is_priv else 0,
+            "scope_id": meta_dict["scope_id"],
             "standing": standing_val,
             "updated_epoch": float(updated_epoch),
             "rel_path": rel_path,
@@ -2754,10 +3000,11 @@ def build_or_refresh_recall_index(repo_root: Path | str, *, force: bool = False)
                     str(row["provenance_tier"]),
                     int(row["has_receipt"]),
                     int(row["receipt_sha_valid"]),
+                    str(row["scope_id"]),
                 )
                 for row in conn.execute(
                     "SELECT doc_id, mtime_ns, sha256, is_private, status, standing, rel_path, updated_epoch, "
-                    "review_status, reviewed_by, reviewed_at, author, provenance_tier, has_receipt, receipt_sha_valid FROM docs"
+                    "review_status, reviewed_by, reviewed_at, author, provenance_tier, has_receipt, receipt_sha_valid, scope_id FROM docs"
                 ).fetchall()
             }
             desired_ids = {d["doc_id"] for d in docs_list}
@@ -2795,6 +3042,12 @@ def build_or_refresh_recall_index(repo_root: Path | str, *, force: bool = False)
 
             for doc in docs_list:
                 did = doc["doc_id"]
+                doc_meta_dict = doc.get("meta_dict") or {}
+                doc_scope = _derive_scope_id(
+                    explicit_scope=doc.get("scope_id") or doc_meta_dict.get("scope_id"),
+                    visibility=doc["visibility"],
+                    is_private=bool(int(doc["is_private"])),
+                )
                 sig = (
                     int(doc["mtime_ns"]),
                     str(doc["sha256"]),
@@ -2810,6 +3063,7 @@ def build_or_refresh_recall_index(repo_root: Path | str, *, force: bool = False)
                     str(doc.get("provenance_tier") or "unverified_claim"),
                     int(doc.get("has_receipt") or 0),
                     int(doc.get("receipt_sha_valid") or 0),
+                    doc_scope,
                 )
                 prev = existing_rows.get(did)
                 if prev == sig:
@@ -2847,18 +3101,19 @@ def build_or_refresh_recall_index(repo_root: Path | str, *, force: bool = False)
                         str(doc.get("provenance_tier") or "unverified_claim"),
                         int(doc.get("has_receipt") or 0),
                         int(doc.get("receipt_sha_valid") or 0),
+                        doc_scope,
                     )
                 )
                 meta_rows.append(
                     (did, json.dumps(doc.get("meta_dict") or {}, sort_keys=True, ensure_ascii=False))
                 )
-                if int(doc["is_private"]) == 1:
+                if int(doc["is_private"]) == 1 or doc_scope != cns_storage.SCOPE_PUBLIC:
                     fts_priv_rows.append((did, doc["title"], doc["body"], doc["tokens_meta"]))
                 else:
                     fts_pub_rows.append((did, doc["title"], doc["body"], doc["tokens_meta"]))
 
                 chunks = _chunk_document_text(doc["title"], doc["body"])
-                target_chunk_list = chunk_priv_rows if int(doc["is_private"]) == 1 else chunk_pub_rows
+                target_chunk_list = chunk_priv_rows if (int(doc["is_private"]) == 1 or doc_scope != cns_storage.SCOPE_PUBLIC) else chunk_pub_rows
                 for c_idx, (c_title, c_body) in enumerate(chunks):
                     ctx_header = format_chunk_contextual_header(doc, chunk_title=c_title)
                     contextual_body = f"{ctx_header}\n{c_body}" if c_body else ctx_header
@@ -2880,8 +3135,8 @@ def build_or_refresh_recall_index(repo_root: Path | str, *, force: bool = False)
                         is_private, standing, updated_epoch, rel_path,
                         mtime_ns, sha256, title, body, tokens_meta,
                         review_status, reviewed_by, reviewed_at,
-                        author, provenance_tier, has_receipt, receipt_sha_valid
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        author, provenance_tier, has_receipt, receipt_sha_valid, scope_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     docs_rows,
                 )
@@ -3321,16 +3576,40 @@ def _compute_doc_salience(
     doc_records: dict[str, sqlite3.Row],
     allowed_nodes: set[str],
     exclude_private: bool,
+    viewer: cns_storage.ViewerContext | None = None,
+    doc_scopes: dict[str, str] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Aggregate positive/negative/rollback-tombstone salience per allowed ``doc_id``."""
+    """Aggregate positive/negative/rollback-tombstone salience per allowed ``doc_id``.
+
+    Strictly scope-partitioned: an entry whose resolved ``scope_id`` is not visible to
+    ``viewer``, or is not ``<= doc_scope`` in ``DEFAULT_SCOPE_LATTICE``, never boosts
+    or penalizes that document's salience score.
+    """
     if not ledger_entries:
+        return {}
+
+    eff_viewer = resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=True if (exclude_private and viewer is None) else (True if exclude_private else None),
+        default_exclude_private=bool(exclude_private),
+    )
+    if not eff_viewer.visible:
         return {}
 
     uid_to_docs: dict[str, list[str]] = {}
     card_to_docs: dict[str, list[str]] = {}
+    resolved_doc_scopes: dict[str, str] = {}
     for did, row in doc_records.items():
         if did not in allowed_nodes:
             continue
+        d_scope = (
+            cns_storage.normalize_scope_id(doc_scopes[did])
+            if (doc_scopes is not None and did in doc_scopes)
+            else _doc_row_scope_id(row)
+        )
+        if not eff_viewer.can_see(d_scope):
+            continue
+        resolved_doc_scopes[did] = d_scope
         eid = str(row["epic_id"] or "").strip()
         cid = str(row["card_id"] or "").strip()
         if eid and cid:
@@ -3340,14 +3619,15 @@ def _compute_doc_salience(
 
     stats: dict[str, dict[str, Any]] = {}
     for entry in ledger_entries:
-        if exclude_private and bool(entry.get("is_private", False)):
+        entry_scope = _derive_ledger_entry_scope(entry)
+        if not eff_viewer.can_see(entry_scope):
             continue
         matched_docs: list[str] = []
         raw_doc_id = str(entry.get("doc_id") or "").strip()
         raw_uid = str(entry.get("card_uid") or "").strip()
         raw_epic = str(entry.get("epic_id") or "").strip()
         raw_card = str(entry.get("card_id") or "").strip()
-        if raw_doc_id and raw_doc_id in allowed_nodes:
+        if raw_doc_id and raw_doc_id in resolved_doc_scopes:
             matched_docs = [raw_doc_id]
         elif raw_uid and raw_uid in uid_to_docs:
             matched_docs = uid_to_docs[raw_uid]
@@ -3357,6 +3637,16 @@ def _compute_doc_salience(
             cands = card_to_docs.get(raw_card) or []
             if len(cands) == 1:
                 matched_docs = cands
+        # Lattice partition guard: never let a more-private or incomparable scope bleed into doc_scope
+        matched_docs = [
+            did
+            for did in matched_docs
+            if did in resolved_doc_scopes
+            and (
+                entry_scope == resolved_doc_scopes[did]
+                or cns_storage.DEFAULT_SCOPE_LATTICE.leq(entry_scope, resolved_doc_scopes[did])
+            )
+        ]
         if not matched_docs:
             continue
 
@@ -3999,7 +4289,9 @@ def query_recall(
     no_decay: bool = False,
     semantic: bool = False,
     limit: int = 12,
-    exclude_private: bool = True,
+    exclude_private: bool | None = None,
+    viewer: cns_storage.ViewerContext | None = None,
+    scopes: Sequence[str] | str | None = None,
     reviewed_only: bool = False,
     is_static_export: bool = False,
     refresh: bool = True,
@@ -4010,7 +4302,16 @@ def query_recall(
     ppr_alpha: float = DEFAULT_PPR_ALPHA,
     reinforce: bool = True,
 ) -> dict[str, Any]:
-    """Query local SwarmCNS recall index with dual-table chunk/doc FTS5, pre-redirection privacy, weighted PPR, Hebbian boost, and salience."""
+    """Query local SwarmCNS recall index with scope-filtered chunk/doc FTS5, pre-redirection privacy, weighted PPR, Hebbian boost, and salience."""
+    eff_viewer = resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=exclude_private,
+        is_static_export=bool(is_static_export),
+        requested_scopes=scopes,
+        default_exclude_private=True,
+    )
+    eff_static = eff_viewer.is_static_export
+    eff_exclude_private = eff_static or eff_viewer.visible.issubset({cns_storage.SCOPE_PUBLIC})
     eff_decay_floor = (
         DEFAULT_DECAY_FLOOR if decay_floor is None else max(0.0, min(1.0, float(decay_floor)))
     )
@@ -4022,10 +4323,11 @@ def query_recall(
     eff_reinforce = bool(reinforce)
     empty_groups: dict[str, list[dict[str, Any]]] = {k: [] for k in _GROUP_KEYS}
     gate_base = evaluate_recall_visibility_gate(
-        is_static_export=is_static_export,
-        exclude_private=exclude_private,
+        is_static_export=eff_static,
+        exclude_private=eff_exclude_private,
         doc_is_private=False,
         bridge_has_private_hop=False,
+        viewer=eff_viewer,
     )
     if gate_base == "deny_static_export":
         deny_root = _resolve_repo_root(repo_root)
@@ -4040,7 +4342,9 @@ def query_recall(
                 "source_id": cns_config.format_source_id(deny_root, "recall"),
                 "total_hits": 0,
                 "bridge_count": 0,
-                "exclude_private": bool(exclude_private),
+                "exclude_private": eff_exclude_private,
+                "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
+                "visible_scopes": sorted(eff_viewer.visible),
                 "reviewed_only": bool(reviewed_only),
                 "is_static_export": True,
                 "no_decay": bool(no_decay),
@@ -4062,6 +4366,49 @@ def query_recall(
                 "visibility_decision": gate_base,
             },
         }
+
+    # Short-circuit fail-closed when intersection leaves zero visible scopes
+    if not eff_viewer.visible:
+        empty_root = _resolve_repo_root(repo_root)
+        return {
+            "query": query,
+            "groups": empty_groups,
+            "anchors": [],
+            "bridges": [],
+            "fenced_hits": [],
+            "meta": {
+                "schema_version": SCHEMA_VERSION,
+                "source_id": cns_config.format_source_id(empty_root, "recall"),
+                "total_hits": 0,
+                "bridge_count": 0,
+                "exclude_private": True,
+                "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
+                "visible_scopes": [],
+                "reviewed_only": bool(reviewed_only),
+                "is_static_export": False,
+                "no_decay": bool(no_decay),
+                "semantic_used": False,
+                "semantic_error": None,
+                "half_life_days": float(half_life_days),
+                "decay_floor": eff_decay_floor,
+                "graph_weight": eff_graph_weight,
+                "ppr_iters": 0,
+                "ppr_alpha": eff_ppr_alpha,
+                "reinforce_enabled": eff_reinforce,
+                "hebbian_edges_boosted": 0,
+                "hebbian_edges_reinforced": 0,
+                "hebbian_neighbor_exposures_recorded": 0,
+                "salience_applied": False,
+                "contradictions": [],
+                "refutations": [],
+                "superseded_redirects": [],
+                "visibility_decision": "deny_private_doc",
+            },
+        }
+
+    # Keep local names aligned with resolved ViewerContext for downstream blocks
+    exclude_private = eff_exclude_private
+    is_static_export = eff_static
 
     root = _resolve_repo_root(repo_root)
     if refresh:
@@ -4147,17 +4494,25 @@ def query_recall(
                 except Exception:  # noqa: BLE001
                     meta_by_id[str(mr["doc_id"])] = {}
 
-            # Strict pre-redirection is_private = 0 stripping BEFORE chunk FTS, PPR, and supersedes
+            # Strict pre-redirection scope_id stripping BEFORE chunk FTS, PPR, and supersedes
             private_flags: dict[str, bool] = {}
+            doc_scopes: dict[str, str] = {}
             review_meta_by_id: dict[str, tuple[str, str, str]] = {}
             allowed_nodes: set[str] = set()
             for did, drow in doc_records.items():
                 mdict_cur = meta_by_id.get(did) or {}
                 priv = bool(is_doc_live_private(drow, mdict_cur, force_disk_check=False))
+                d_scope = _doc_row_scope_id(drow, mdict_cur)
+                if priv and d_scope == cns_storage.SCOPE_PUBLIC:
+                    d_scope = _derive_scope_id(
+                        visibility=mdict_cur.get("visibility") or drow["visibility"],
+                        is_private=True,
+                    )
                 private_flags[did] = priv
+                doc_scopes[did] = d_scope
                 rev_tuple = _row_review_metadata(drow, mdict_cur)
                 review_meta_by_id[did] = rev_tuple
-                if exclude_private and priv:
+                if not eff_viewer.can_see(d_scope):
                     continue
                 if reviewed_only and rev_tuple[0] != "reviewed":
                     continue
@@ -4168,10 +4523,12 @@ def query_recall(
             ).fetchone()
             chunk_mode = str(chunk_mode_row[0]) if chunk_mode_row is not None else "fts5"
 
-            # Stage 1A: Dual-table Doc + Chunk FTS5 MATCH (never touch private tables when exclude_private=True)
+            # Stage 1A: Dual-table Doc + Chunk FTS5 MATCH (never touch non-public tables when viewer lacks non-public scopes)
             fts_candidates: dict[str, tuple[float, str]] = {}
             if fts_query:
-                doc_tables = ("fts_public",) if exclude_private else ("fts_public", "fts_private")
+                can_see_pub = eff_viewer.can_see(cns_storage.SCOPE_PUBLIC)
+                can_see_non_pub = any(s != cns_storage.SCOPE_PUBLIC for s in eff_viewer.visible)
+                doc_tables = tuple(t for t, ok in (("fts_public", can_see_pub), ("fts_private", can_see_non_pub)) if ok)
                 for tbl in doc_tables:
                     sql = (
                         f"SELECT doc_id, bm25({tbl}, 0.0, 2.0, 1.0, 1.5) AS raw_bm25, "
@@ -4189,7 +4546,7 @@ def query_recall(
                         if prev is None or raw_bm25 < prev[0]:
                             fts_candidates[did] = (raw_bm25, snip)
 
-                chunk_tables = ("doc_chunks",) if exclude_private else ("doc_chunks", "doc_chunks_private")
+                chunk_tables = tuple(t for t, ok in (("doc_chunks", can_see_pub), ("doc_chunks_private", can_see_non_pub)) if ok)
                 if chunk_mode == "fts5":
                     for ctbl in chunk_tables:
                         csql = (
@@ -4254,8 +4611,15 @@ def query_recall(
                     continue
                 mdict = meta_by_id.get(did) or {}
                 doc_priv = is_doc_live_private(drow, mdict, force_disk_check=True)
+                d_scope = _doc_row_scope_id(drow, mdict)
+                if doc_priv and d_scope == cns_storage.SCOPE_PUBLIC:
+                    d_scope = _derive_scope_id(
+                        visibility=mdict.get("visibility") or drow["visibility"],
+                        is_private=True,
+                    )
                 private_flags[did] = doc_priv
-                if exclude_private and doc_priv:
+                doc_scopes[did] = d_scope
+                if not eff_viewer.can_see(d_scope):
                     allowed_nodes.discard(did)
                     continue
                 if reviewed_only and review_meta_by_id.get(did, ("unreviewed", "", ""))[0] != "reviewed":
@@ -4268,6 +4632,8 @@ def query_recall(
                     exclude_private=exclude_private,
                     doc_is_private=doc_priv,
                     bridge_has_private_hop=False,
+                    viewer=eff_viewer,
+                    doc_scope=d_scope,
                 )
                 if vgate not in ("allow_public", "allow_private_local"):
                     continue
@@ -4316,6 +4682,7 @@ def query_recall(
                     "card_id": str(drow["card_id"]),
                     "status": str(drow["status"]),
                     "visibility": "private" if doc_priv else "public",
+                    "scope_id": doc_scopes.get(did, _derive_scope_id(is_private=doc_priv)),
                     "is_private": doc_priv,
                     "standing": bool(int(drow["standing"])),
                     "updated_epoch": float(drow["updated_epoch"]),
@@ -4347,6 +4714,8 @@ def query_recall(
                         exclude_private=exclude_private,
                         doc_is_private=doc_priv,
                         bridge_has_private_hop=False,
+                        viewer=eff_viewer,
+                        doc_scope=doc_scopes.get(did),
                     ),
                 }
 
@@ -4621,6 +4990,8 @@ def query_recall(
                 doc_records=doc_records,
                 allowed_nodes=allowed_nodes,
                 exclude_private=exclude_private,
+                viewer=eff_viewer,
+                doc_scopes=doc_scopes,
             )
 
             for did, item in bm25_scored.items():
@@ -4903,6 +5274,8 @@ def query_recall(
             "total_hits": len(anchors),
             "bridge_count": len(bridges),
             "exclude_private": bool(exclude_private),
+            "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
+            "visible_scopes": sorted(eff_viewer.visible),
             "reviewed_only": bool(reviewed_only),
             "is_static_export": bool(is_static_export),
             "no_decay": bool(no_decay),
@@ -4949,8 +5322,11 @@ def confirm_hebbian_followup(
     decision_ids: list[str] | tuple[str, ...] | set[str] | None = None,
     spec_paths: list[str] | tuple[str, ...] | set[str] | None = None,
     signal_kind: str = "followup_open",
-    exclude_private: bool = False,
+    exclude_private: bool | None = None,
+    viewer: cns_storage.ViewerContext | None = None,
+    scopes: Sequence[str] | str | None = None,
     caller_is_private: bool = False,
+    caller_scope: str | None = None,
     is_static_export: bool = False,
     reinforce: bool = True,
     ttl_seconds: float = DEFAULT_HEBBIAN_FOLLOWUP_TTL_SECONDS,
@@ -4959,10 +5335,25 @@ def confirm_hebbian_followup(
     """Confirm pending recall neighbor-bridge exposures on real follow-up use (`followup_open` or `verified_citation`).
 
     Fail-safe and fast: returns immediately if no recall SQLite index exists, if static/disabled,
-    or if the DB is read-only. Strictly enforces `PRIV-06` partitioning (including `caller_is_private`
-    non-interference and live on-disk retroactive privacy checks) and single-use consumption of
-    confirmed exposures so repeated opens of the same card cannot inflate Hebbian hits.
+    or if the DB is read-only. Strictly enforces ``ViewerContext`` / ``PRIV-06`` partitioning
+    (including ``caller_is_private`` / ``caller_scope`` non-interference and live on-disk
+    retroactive privacy checks) and single-use consumption of confirmed exposures so repeated
+    opens of the same card cannot inflate Hebbian hits.
     """
+    eff_viewer = resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=exclude_private,
+        is_static_export=bool(is_static_export),
+        requested_scopes=scopes,
+        default_exclude_private=False,
+    )
+    eff_static = eff_viewer.is_static_export
+    eff_exclude_private = eff_static or eff_viewer.visible.issubset({cns_storage.SCOPE_PUBLIC})
+    eff_caller_scope = (
+        cns_storage.normalize_scope_id(caller_scope)
+        if caller_scope is not None and str(caller_scope).strip()
+        else (cns_storage.SCOPE_LOCAL_PRIVATE if caller_is_private else None)
+    )
     eff_signal = str(signal_kind or "").strip().lower()
     empty_res: dict[str, Any] = {
         "ok": True,
@@ -4971,12 +5362,16 @@ def confirm_hebbian_followup(
         "hebbian_edges_reinforced": 0,
     }
     if (
-        is_static_export
+        eff_static
+        or not eff_viewer.visible
         or not reinforce
         or eff_signal not in ("followup_open", "verified_citation")
-        or (caller_is_private and exclude_private)
+        or (caller_is_private and eff_exclude_private)
+        or (eff_caller_scope is not None and not eff_viewer.can_see(eff_caller_scope))
     ):
         return empty_res
+    exclude_private = eff_exclude_private
+    is_static_export = eff_static
 
     try:
         root = _resolve_repo_root(repo_root)
@@ -5080,21 +5475,27 @@ def confirm_hebbian_followup(
                 if not present_exp_tables:
                     return empty_res
 
-                # Resolve bare IDs / specs against docs table (strictly honoring exclude_private)
+                # Resolve bare IDs / specs against docs table (strictly honoring ViewerContext scope_id)
                 if "docs" in existing_tables:
-                    priv_clause = " AND is_private = 0" if exclude_private else ""
+                    has_scope_col = _docs_has_scope_column(conn)
+                    if has_scope_col:
+                        sc_clause, sc_params = _scope_in_sql("scope_id", eff_viewer.visible)
+                        priv_clause = f" AND {sc_clause}"
+                    else:
+                        sc_params = []
+                        priv_clause = " AND is_private = 0" if exclude_private else ""
                     if bare_card_ids and not ep_clean:
                         placeholders = ",".join("?" for _ in bare_card_ids)
                         for row in conn.execute(
                             f"SELECT doc_id FROM docs WHERE kind IN ('card', 'ledger') AND card_id IN ({placeholders}){priv_clause}",
-                            tuple(sorted(bare_card_ids)),
+                            tuple(sorted(bare_card_ids)) + tuple(sc_params),
                         ).fetchall():
                             candidate_doc_ids.add(str(row["doc_id"]))
                     if bare_decision_ids:
                         placeholders = ",".join("?" for _ in bare_decision_ids)
                         for row in conn.execute(
                             f"SELECT doc_id FROM docs WHERE kind = 'decision' AND card_id IN ({placeholders}){priv_clause}",
-                            tuple(sorted(bare_decision_ids)),
+                            tuple(sorted(bare_decision_ids)) + tuple(sc_params),
                         ).fetchall():
                             candidate_doc_ids.add(str(row["doc_id"]))
                     if norm_specs:
@@ -5102,7 +5503,7 @@ def confirm_hebbian_followup(
                         sorted_specs = tuple(sorted(norm_specs))
                         for row in conn.execute(
                             f"SELECT doc_id FROM docs WHERE (rel_path IN ({placeholders}) OR (kind = 'spec' AND card_id IN ({placeholders}))){priv_clause}",
-                            sorted_specs + sorted_specs,
+                            sorted_specs + sorted_specs + tuple(sc_params),
                         ).fetchall():
                             candidate_doc_ids.add(str(row["doc_id"]))
 
@@ -5133,9 +5534,11 @@ def confirm_hebbian_followup(
                 if not matched_rows:
                     return empty_res
 
-                # Check live on-disk privacy (catches retroactive flips without reindex + all private visibilities)
+                # Check live on-disk privacy & scope visibility (catches retroactive flips without reindex)
                 live_priv_map: dict[str, bool] = {}
+                live_scope_map: dict[str, str] = {}
                 if "docs" in existing_tables:
+                    has_scope_col = _docs_has_scope_column(conn)
                     involved_dids = sorted(
                         {did for _t, tdid, s, d, _r, _e in matched_rows for did in (tdid, s, d) if did}
                     )
@@ -5153,14 +5556,28 @@ def confirm_hebbian_followup(
                                         meta_lookup[str(mrow["doc_id"])] = parsed_m
                                 except ValueError:
                                     pass
+                        sel_cols = (
+                            "doc_id, epic_id, visibility, is_private, rel_path, mtime_ns, scope_id"
+                            if has_scope_col
+                            else "doc_id, epic_id, visibility, is_private, rel_path, mtime_ns"
+                        )
                         for drow in conn.execute(
-                            f"SELECT doc_id, epic_id, visibility, is_private, rel_path, mtime_ns FROM docs WHERE doc_id IN ({p2})",
+                            f"SELECT {sel_cols} FROM docs WHERE doc_id IN ({p2})",
                             tuple(involved_dids),
                         ).fetchall():
                             did_s = str(drow["doc_id"])
-                            live_priv_map[did_s] = bool(
-                                is_doc_live_private(drow, meta_lookup.get(did_s) or {}, force_disk_check=True)
+                            md_s = meta_lookup.get(did_s) or {}
+                            lpriv = bool(
+                                is_doc_live_private(drow, md_s, force_disk_check=True)
                             )
+                            lscope = _doc_row_scope_id(drow, md_s)
+                            if lpriv and lscope == cns_storage.SCOPE_PUBLIC:
+                                lscope = _derive_scope_id(
+                                    visibility=md_s.get("visibility") or drow["visibility"],
+                                    is_private=True,
+                                )
+                            live_priv_map[did_s] = lpriv
+                            live_scope_map[did_s] = lscope
 
                 confirmed_edges: dict[tuple[str, str, str], bool] = {}
                 to_consume: list[tuple[str, str, str, str, str]] = []
@@ -5173,12 +5590,20 @@ def confirm_hebbian_followup(
                         within_window = True
                     if not within_window:
                         continue
+                    # Strict ViewerContext check: never confirm exposures touching invisible scopes
+                    if any(
+                        did in live_scope_map and not eff_viewer.can_see(live_scope_map[did])
+                        for did in (tdid, src, dst)
+                    ):
+                        continue
                     edge_priv = (
                         bool(caller_is_private)
+                        or (eff_caller_scope is not None and eff_caller_scope != cns_storage.SCOPE_PUBLIC)
                         or tbl == "recall_recent_exposures_private"
                         or live_priv_map.get(tdid, False)
                         or live_priv_map.get(src, False)
                         or live_priv_map.get(dst, False)
+                        or any(live_scope_map.get(did, cns_storage.SCOPE_PUBLIC) != cns_storage.SCOPE_PUBLIC for did in (tdid, src, dst))
                     )
                     sig_dec = evaluate_hebbian_signal_gate(
                         eff_signal,
@@ -5519,6 +5944,7 @@ CREATE TABLE IF NOT EXISTS card_index (
     agent TEXT NOT NULL,
     visibility TEXT NOT NULL,
     is_private INTEGER NOT NULL,
+    scope_id TEXT NOT NULL DEFAULT 'local_private',
     fast_filed INTEGER NOT NULL,
     source_repo TEXT NOT NULL,
     tags_json TEXT NOT NULL,
@@ -5544,10 +5970,12 @@ CREATE INDEX IF NOT EXISTS idx_card_index_uid ON card_index(uid);
 CREATE INDEX IF NOT EXISTS idx_card_index_epic ON card_index(epic_dir, ord);
 CREATE INDEX IF NOT EXISTS idx_card_index_status ON card_index(status, severity);
 CREATE INDEX IF NOT EXISTS idx_card_index_updated ON card_index(updated_epoch, mtime);
+CREATE INDEX IF NOT EXISTS idx_card_index_scope ON card_index(scope_id);
 
 CREATE TABLE IF NOT EXISTS card_index_skipped (
     path TEXT PRIMARY KEY,
     is_private INTEGER NOT NULL DEFAULT 0,
+    scope_id TEXT NOT NULL DEFAULT 'local_private',
     mtime INTEGER NOT NULL,
     size INTEGER NOT NULL
 );
@@ -5558,6 +5986,7 @@ CREATE TABLE IF NOT EXISTS epic_index (
     title TEXT NOT NULL,
     status TEXT NOT NULL,
     is_private INTEGER NOT NULL,
+    scope_id TEXT NOT NULL DEFAULT 'local_private',
     stream_kind TEXT NOT NULL,
     stream_id TEXT NOT NULL,
     stream_aliases_json TEXT NOT NULL DEFAULT '[]',
@@ -5593,6 +6022,8 @@ def _init_card_index_schema(conn: sqlite3.Connection) -> None:
     except sqlite3.OperationalError:
         row = None
     if row is not None and str(row[0]) == CARD_INDEX_SCHEMA_VERSION:
+        if _ensure_card_index_scope_columns(conn):
+            conn.commit()
         return
     if row is not None:
         for tbl in _CARD_INDEX_TABLES:
@@ -5944,6 +6375,11 @@ def _build_card_index_record(
         "author": author,
         "visibility": vis_raw or "public",
         "is_private": 1 if is_priv else 0,
+        "scope_id": _derive_scope_id(
+            explicit_scope=card.meta.get("scope_id"),
+            visibility=vis_raw or "public",
+            is_private=bool(is_priv),
+        ),
         "fast_filed": 1 if _truthy_flag(card.meta.get("fast_filed")) else 0,
         "source_repo": (card.opt("source_repo") or "").strip(),
         "tags_json": json.dumps(tags, ensure_ascii=False),
@@ -6097,6 +6533,11 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
             stream_kind = str((owning_stream or {}).get("kind") or "").strip()
             title, ep_status = _epic_index_descriptor(ep_root, epic_id)
             new_aliases_json = json.dumps(ep_stream_aliases, ensure_ascii=False)
+            ep_scope_id = _derive_scope_id(
+                explicit_scope=None,
+                visibility="private" if ep_is_private else "public",
+                is_private=bool(ep_is_private),
+            )
             upsert_epics.append(
                 {
                     "epic_dir": ep_rel,
@@ -6104,6 +6545,7 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
                     "title": title,
                     "status": ep_status,
                     "is_private": 1 if ep_is_private else 0,
+                    "scope_id": ep_scope_id,
                     "stream_kind": stream_kind,
                     "stream_id": stream_id,
                     "stream_aliases_json": new_aliases_json,
@@ -6216,7 +6658,7 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
 def _apply_card_index_plan(conn: sqlite3.Connection, root: Path, plan: dict[str, Any]) -> None:
     card_columns = (
         "path", "uid", "epic_id", "card_id", "epic_dir", "title", "status", "stage", "kind", "severity",
-        "stream", "stream_aliases_json", "owner", "agent", "author", "visibility", "is_private", "fast_filed",
+        "stream", "stream_aliases_json", "owner", "agent", "author", "visibility", "is_private", "scope_id", "fast_filed",
         "source_repo", "tags_json", "owns_paths_json", "reads_paths_json", "depends_on_json", "priority",
         "updated", "updated_epoch", "provenance_tier", "has_receipt", "receipt_sha_valid",
         "claimed_by", "held", "awaiting", "acceptance_present", "mtime", "size",
@@ -6251,25 +6693,25 @@ def _apply_card_index_plan(conn: sqlite3.Connection, root: Path, plan: dict[str,
             conn.execute(
                 """
                 INSERT OR REPLACE INTO epic_index (
-                    epic_dir, epic_id, title, status, is_private, stream_kind, stream_id, stream_aliases_json, mtime, size
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    epic_dir, epic_id, title, status, is_private, scope_id, stream_kind, stream_id, stream_aliases_json, mtime, size
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    ep["epic_dir"], ep["epic_id"], ep["title"], ep["status"], ep["is_private"],
+                    ep["epic_dir"], ep["epic_id"], ep["title"], ep["status"], ep["is_private"], ep.get("scope_id") or ("local_private" if ep["is_private"] else "public"),
                     ep["stream_kind"], ep["stream_id"], ep["stream_aliases_json"], ep["mtime"], ep["size"],
                 ),
             )
         for path, is_priv, mtime_ns, size in plan["upsert_skipped"]:
             _drop_card(path)
             conn.execute(
-                "INSERT OR REPLACE INTO card_index_skipped(path, is_private, mtime, size) VALUES (?, ?, ?, ?)",
-                (path, is_priv, mtime_ns, size),
+                "INSERT OR REPLACE INTO card_index_skipped(path, is_private, scope_id, mtime, size) VALUES (?, ?, ?, ?, ?)",
+                (path, is_priv, "local_private" if is_priv else "public", mtime_ns, size),
             )
         for record, (title, body, tokens_meta) in plan["upsert_cards"]:
             _drop_card(record["path"])
             conn.execute("DELETE FROM card_index_skipped WHERE path = ?", (record["path"],))
             cur = conn.execute(insert_card_sql, tuple(record[c] for c in card_columns))
-            fts_table = "card_fts_private" if record["is_private"] else "card_fts_public"
+            fts_table = "card_fts_private" if (record["is_private"] or record.get("scope_id") != cns_storage.SCOPE_PUBLIC) else "card_fts_public"
             conn.execute(
                 f"INSERT INTO {fts_table}(rowid, title, body, tokens_meta) VALUES (?, ?, ?, ?)",
                 (cur.lastrowid, title, body, tokens_meta),
@@ -6358,6 +6800,11 @@ def _with_card_index(root: Path, op: Any) -> tuple[Any, str, str]:
                     "SELECT value FROM card_index_meta WHERE key = 'schema_version'"
                 ).fetchone()
                 if ver_row is None or str(ver_row[0]) != CARD_INDEX_SCHEMA_VERSION:
+                    raise _CardIndexNeedsWrite()
+                card_cols = {str(r[1]) for r in ro_conn.execute("PRAGMA table_info(card_index)").fetchall()}
+                epic_cols = {str(r[1]) for r in ro_conn.execute("PRAGMA table_info(epic_index)").fetchall()}
+                skip_cols = {str(r[1]) for r in ro_conn.execute("PRAGMA table_info(card_index_skipped)").fetchall()}
+                if "scope_id" not in card_cols or "scope_id" not in epic_cols or "scope_id" not in skip_cols:
                     raise _CardIndexNeedsWrite()
                 return op(ro_conn, "disk_ro"), "disk", ""
     except (_CardIndexNeedsWrite, OSError, sqlite3.DatabaseError):
@@ -6462,6 +6909,7 @@ def _card_filter_sql(
     owner: str | None,
     fast_filed: bool,
     exclude_private: bool,
+    viewer: cns_storage.ViewerContext | None = None,
     min_updated_epoch: float | None = None,
 ) -> tuple[list[str], list[Any]]:
     clauses: list[str] = []
@@ -6507,8 +6955,14 @@ def _card_filter_sql(
         params.extend([owner.strip(), owner.strip()])
     if fast_filed:
         clauses.append("c.fast_filed = 1")
-    if exclude_private:
-        clauses.append("c.is_private = 0")
+    if viewer is not None:
+        sc_sql, sc_params = _scope_in_sql("c.scope_id", viewer.visible)
+        clauses.append(sc_sql)
+        params.extend(sc_params)
+    elif exclude_private:
+        sc_sql, sc_params = _scope_in_sql("c.scope_id", frozenset({cns_storage.SCOPE_PUBLIC}))
+        clauses.append(sc_sql)
+        params.extend(sc_params)
     if min_updated_epoch is not None:
         clauses.append(f"{_CARD_EFF_EPOCH_SQL} >= ?")
         params.append(float(min_updated_epoch))
@@ -6560,6 +7014,7 @@ def _card_row_to_match(row: sqlite3.Row) -> dict[str, Any]:
         "agent": str(row["agent"]),
         "author": str(row["author"]),
         "visibility": str(row["visibility"]),
+        "scope_id": str(row["scope_id"]) if "scope_id" in set(row.keys()) else _derive_scope_id(visibility=row["visibility"], is_private=bool(row["is_private"])),
         "private": bool(row["is_private"]),
         "fast_filed": bool(row["fast_filed"]),
         "source_repo": str(row["source_repo"]),
@@ -6597,7 +7052,9 @@ def search_cards_index(
     tag: str | None = None,
     owner: str | None = None,
     fast_filed: bool = False,
-    exclude_private: bool = False,
+    exclude_private: bool | None = None,
+    viewer: cns_storage.ViewerContext | None = None,
+    scopes: Sequence[str] | str | None = None,
     since: str | None = None,
     touched_today: bool = False,
     limit: int = CARD_INDEX_DEFAULT_LIMIT,
@@ -6608,11 +7065,17 @@ def search_cards_index(
 
     ``status`` accepts ``open`` (todo/in_progress/blocked), exact statuses, or comma-separated lists.
     ``since`` accepts ``<24h|7d|30m|YYYY-MM-DD|ISO8601>``; ``touched_today`` filters from midnight
-    ``America/New_York``. With ``exclude_private=True`` no private card (PRIV-06) is ever matched,
-    counted, or ranked.
+    ``America/New_York``. Filters strictly by ``ViewerContext`` / parameterized ``scope_id IN (...)``.
     """
     started = time.perf_counter()
     root = _resolve_repo_root(repo_root)
+    eff_viewer = resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=exclude_private,
+        requested_scopes=scopes,
+        default_exclude_private=False,
+    )
+    eff_exclude_private = eff_viewer.is_static_export or eff_viewer.visible.issubset({cns_storage.SCOPE_PUBLIC})
     statuses = normalize_card_status_filter(status)
     sev = None
     if severity:
@@ -6645,17 +7108,23 @@ def search_cards_index(
         tag=tag,
         owner=owner,
         fast_filed=bool(fast_filed),
-        exclude_private=bool(exclude_private),
+        exclude_private=eff_exclude_private,
+        viewer=eff_viewer,
         min_updated_epoch=min_updated_epoch,
     )
     where_sql = (" AND " + " AND ".join(clauses)) if clauses else ""
     sev_rank_map = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+    cnt_sc_sql, cnt_sc_params = _scope_in_sql("scope_id", eff_viewer.visible)
 
     def _op(conn: sqlite3.Connection, mode: str) -> dict[str, Any]:
         stats = _refresh_card_index(conn, root, mode=mode, force=force_refresh) if refresh else {}
         rows: list[tuple[float, sqlite3.Row]] = []
-        if match_expr:
-            tables = ["card_fts_public"] if exclude_private else ["card_fts_public", "card_fts_private"]
+        if not eff_viewer.visible:
+            rows = []
+        elif match_expr:
+            can_see_pub = eff_viewer.can_see(cns_storage.SCOPE_PUBLIC)
+            can_see_non_pub = any(s != cns_storage.SCOPE_PUBLIC for s in eff_viewer.visible)
+            tables = [t for t, ok in (("card_fts_public", can_see_pub), ("card_fts_private", can_see_non_pub)) if ok]
             fetch_cap = max(eff_limit * 4, 100)
             for tbl in tables:
                 sql = (
@@ -6700,18 +7169,18 @@ def search_cards_index(
             if match_expr:
                 item["score"] = round(score, 6)
             matches.append(item)
-        count_sql = "SELECT COUNT(*) FROM card_index" + (" WHERE is_private = 0" if exclude_private else "")
-        skipped_sql = "SELECT COUNT(*) FROM card_index_skipped" + (" WHERE is_private = 0" if exclude_private else "")
-        skipped = int(conn.execute(skipped_sql).fetchone()[0])
+        count_sql = f"SELECT COUNT(*) FROM card_index WHERE {cnt_sc_sql}"
+        skipped_sql = f"SELECT COUNT(*) FROM card_index_skipped WHERE {cnt_sc_sql}"
+        skipped = int(conn.execute(skipped_sql, cnt_sc_params).fetchone()[0])
         safe_stats = (
             {"privacy_config_changed": bool(stats.get("privacy_config_changed"))}
-            if (exclude_private and stats)
+            if (eff_exclude_private and stats)
             else stats
         )
         return {
             "matches": matches,
             "truncated": truncated,
-            "indexed_cards": int(conn.execute(count_sql).fetchone()[0]),
+            "indexed_cards": int(conn.execute(count_sql, cnt_sc_params).fetchone()[0]),
             "skipped_invalid": skipped,
             "refresh": safe_stats,
         }
@@ -6730,7 +7199,9 @@ def search_cards_index(
                 "tag": tag,
                 "owner": owner,
                 "fast_filed": bool(fast_filed),
-                "exclude_private": bool(exclude_private),
+                "exclude_private": bool(eff_exclude_private),
+                "visible_scopes": sorted(eff_viewer.visible),
+                "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
                 "since": since_clean,
                 "touched_today": bool(touched_today),
             },
@@ -6749,7 +7220,9 @@ def get_today_activity(
     since: str | None = None,
     epic: str | None = None,
     stream: str | None = None,
-    exclude_private: bool = False,
+    exclude_private: bool | None = None,
+    viewer: cns_storage.ViewerContext | None = None,
+    scopes: Sequence[str] | str | None = None,
     limit: int = 50,
     refresh: bool = True,
     force_refresh: bool = False,
@@ -6757,10 +7230,17 @@ def get_today_activity(
     """Return fast grouped daily activity (``claimed_active``, ``completed_today``, ``updated_or_filed_today``).
 
     Defaults to midnight ``America/New_York`` ET when ``since`` is omitted, and enforces
-    strict ``PRIV-06`` filtering when ``exclude_private=True``.
+    strict ``ViewerContext`` / ``PRIV-06`` parameterized ``scope_id`` filtering.
     """
     started = time.perf_counter()
     root = _resolve_repo_root(repo_root)
+    eff_viewer = resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=exclude_private,
+        requested_scopes=scopes,
+        default_exclude_private=False,
+    )
+    eff_exclude_private = eff_viewer.is_static_export or eff_viewer.visible.issubset({cns_storage.SCOPE_PUBLIC})
     eff_limit = max(1, int(limit))
     since_clean = str(since).strip() if since is not None and str(since).strip() else None
     cutoff_epoch = parse_since_cutoff_epoch(since_clean) if since_clean is not None else midnight_et_epoch()
@@ -6774,10 +7254,12 @@ def get_today_activity(
         tag=None,
         owner=None,
         fast_filed=False,
-        exclude_private=bool(exclude_private),
+        exclude_private=eff_exclude_private,
+        viewer=eff_viewer,
         min_updated_epoch=cutoff_epoch,
     )
     where_sql = (" AND " + " AND ".join(clauses)) if clauses else ""
+    cnt_sc_sql, cnt_sc_params = _scope_in_sql("scope_id", eff_viewer.visible)
 
     def _op(conn: sqlite3.Connection, mode: str) -> dict[str, Any]:
         stats = _refresh_card_index(conn, root, mode=mode, force=force_refresh) if refresh else {}
@@ -6785,7 +7267,7 @@ def get_today_activity(
             f"SELECT c.* FROM card_index c WHERE 1=1{where_sql} "
             f"ORDER BY {_CARD_EFF_EPOCH_SQL} DESC, {_CARD_SEVERITY_ORDER_SQL}, c.epic_dir, c.ord, c.card_id LIMIT ?"
         )
-        fetched = conn.execute(sql, [*params, eff_limit + 1]).fetchall()
+        fetched = conn.execute(sql, [*params, eff_limit + 1]).fetchall() if eff_viewer.visible else []
         truncated = len(fetched) > eff_limit
         items = [_card_row_to_match(r) for r in fetched[:eff_limit]]
         claimed_active: list[dict[str, Any]] = []
@@ -6801,10 +7283,10 @@ def get_today_activity(
                 claimed_active.append(item)
             else:
                 updated_or_filed_today.append(item)
-        count_sql = "SELECT COUNT(*) FROM card_index" + (" WHERE is_private = 0" if exclude_private else "")
+        count_sql = f"SELECT COUNT(*) FROM card_index WHERE {cnt_sc_sql}"
         safe_stats = (
             {"privacy_config_changed": bool(stats.get("privacy_config_changed"))}
-            if (exclude_private and stats)
+            if (eff_exclude_private and stats)
             else stats
         )
         return {
@@ -6825,7 +7307,7 @@ def get_today_activity(
             },
             "total_count": len(items),
             "truncated": truncated,
-            "indexed_cards": int(conn.execute(count_sql).fetchone()[0]),
+            "indexed_cards": int(conn.execute(count_sql, cnt_sc_params).fetchone()[0]),
             "refresh": safe_stats,
         }
 
@@ -6841,7 +7323,9 @@ def get_today_activity(
                 "since": since_clean,
                 "epic": epic,
                 "stream": stream,
-                "exclude_private": bool(exclude_private),
+                "exclude_private": bool(eff_exclude_private),
+                "visible_scopes": sorted(eff_viewer.visible),
+                "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
             },
             "limit": eff_limit,
             "index_mode": mode,
@@ -6890,26 +7374,35 @@ def list_epics_index(
     repo_root: Path | str,
     *,
     status: str | None = None,
-    exclude_private: bool = False,
+    exclude_private: bool | None = None,
+    viewer: cns_storage.ViewerContext | None = None,
+    scopes: Sequence[str] | str | None = None,
     include_complete: bool = False,
     refresh: bool = True,
     force_refresh: bool = False,
 ) -> dict[str, Any]:
-    """Compact repo map: every indexed epic with status, open/total counts, and title.
+    """Compact repo map: every indexed epic with status, visible-scope open/total counts, and title.
 
     Complete/superseded epics are hidden unless ``include_complete=True``; ``status`` filters by exact epic
     status (comma-separated list allowed) and implies ``include_complete`` for the statuses it names.
+    Counts include ONLY cards whose ``scope_id`` is visible to ``viewer`` (zero hidden-card cardinality leak).
     """
     started = time.perf_counter()
     root = _resolve_repo_root(repo_root)
+    eff_viewer = resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=exclude_private,
+        requested_scopes=scopes,
+        default_exclude_private=False,
+    )
+    eff_exclude_private = eff_viewer.is_static_export or eff_viewer.visible.issubset({cns_storage.SCOPE_PUBLIC})
     wanted = [s for s in re.split(r"[,\s]+", str(status or "").strip().lower()) if s]
 
     def _op(conn: sqlite3.Connection, mode: str) -> dict[str, Any]:
         stats = _refresh_card_index(conn, root, mode=mode, force=force_refresh) if refresh else {}
-        clauses: list[str] = []
-        params: list[Any] = []
-        if exclude_private:
-            clauses.append("is_private = 0")
+        sc_sql, sc_params = _scope_in_sql("scope_id", eff_viewer.visible)
+        clauses: list[str] = [sc_sql]
+        params: list[Any] = list(sc_params)
         if wanted:
             clauses.append(f"lower(status) IN ({', '.join('?' for _ in wanted)})")
             params.extend(wanted)
@@ -6918,34 +7411,28 @@ def list_epics_index(
             clauses.append(f"lower(status) NOT IN ({', '.join('?' for _ in closed)})")
             params.extend(closed)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        pub_counts: dict[str, dict[str, int]] = {}
-        if exclude_private:
+        vis_counts: dict[str, dict[str, int]] = {}
+        if eff_viewer.visible:
             for cr in conn.execute(
-                "SELECT epic_dir, status, COUNT(*) AS cnt FROM card_index WHERE is_private = 0 GROUP BY epic_dir, status"
+                f"SELECT epic_dir, status, COUNT(*) AS cnt FROM card_index WHERE {sc_sql} GROUP BY epic_dir, status",
+                sc_params,
             ).fetchall():
                 ed = str(cr["epic_dir"])
                 st_key = str(cr["status"]).lower()
                 cnt = int(cr["cnt"])
-                bucket = pub_counts.setdefault(ed, {"todo": 0, "in_progress": 0, "blocked": 0, "done": 0, "total": 0})
+                bucket = vis_counts.setdefault(ed, {"todo": 0, "in_progress": 0, "blocked": 0, "done": 0, "total": 0})
                 bucket["total"] += cnt
                 if st_key in bucket:
                     bucket[st_key] += cnt
         epics = []
         for r in conn.execute(f"SELECT * FROM epic_index{where} ORDER BY epic_dir", params).fetchall():
             ed = str(r["epic_dir"])
-            if exclude_private:
-                b = pub_counts.get(ed, {"todo": 0, "in_progress": 0, "blocked": 0, "done": 0, "total": 0})
-                todo_n = b["todo"]
-                ip_n = b["in_progress"]
-                blk_n = b["blocked"]
-                done_n = b["done"]
-                tot_n = b["total"]
-            else:
-                todo_n = int(r["todo_count"])
-                ip_n = int(r["in_progress_count"])
-                blk_n = int(r["blocked_count"])
-                done_n = int(r["done_count"])
-                tot_n = int(r["total_count"])
+            b = vis_counts.get(ed, {"todo": 0, "in_progress": 0, "blocked": 0, "done": 0, "total": 0})
+            todo_n = b["todo"]
+            ip_n = b["in_progress"]
+            blk_n = b["blocked"]
+            done_n = b["done"]
+            tot_n = b["total"]
             open_n = todo_n + ip_n + blk_n
             epics.append(
                 {
@@ -6954,6 +7441,7 @@ def list_epics_index(
                     "title": str(r["title"]),
                     "status": str(r["status"]),
                     "private": bool(r["is_private"]),
+                    "scope_id": str(r["scope_id"]) if "scope_id" in set(r.keys()) else ("local_private" if bool(r["is_private"]) else "public"),
                     "stream_kind": str(r["stream_kind"]),
                     "stream_id": str(r["stream_id"]),
                     "open": open_n,
@@ -6964,17 +7452,17 @@ def list_epics_index(
                     "total": tot_n,
                 }
             )
-        count_sql = "SELECT COUNT(*) FROM card_index" + (" WHERE is_private = 0" if exclude_private else "")
-        epic_count_sql = "SELECT COUNT(*) FROM epic_index" + (" WHERE is_private = 0" if exclude_private else "")
+        count_sql = f"SELECT COUNT(*) FROM card_index WHERE {sc_sql}"
+        epic_count_sql = f"SELECT COUNT(*) FROM epic_index WHERE {sc_sql}"
         safe_stats = (
             {"privacy_config_changed": bool(stats.get("privacy_config_changed"))}
-            if (exclude_private and stats)
+            if (eff_exclude_private and stats)
             else stats
         )
         return {
             "epics": epics,
-            "indexed_cards": int(conn.execute(count_sql).fetchone()[0]),
-            "indexed_epics": int(conn.execute(epic_count_sql).fetchone()[0]),
+            "indexed_cards": int(conn.execute(count_sql, sc_params).fetchone()[0]),
+            "indexed_epics": int(conn.execute(epic_count_sql, sc_params).fetchone()[0]),
             "refresh": safe_stats,
         }
 
@@ -6984,7 +7472,9 @@ def list_epics_index(
             "repo": str(root),
             "filters": {
                 "status": wanted or None,
-                "exclude_private": bool(exclude_private),
+                "exclude_private": bool(eff_exclude_private),
+                "visible_scopes": sorted(eff_viewer.visible),
+                "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
                 "include_complete": bool(include_complete),
             },
             "index_mode": mode,
@@ -7141,7 +7631,9 @@ __all__ = [
     "format_brief_recall_footer",
     "format_chunk_contextual_header",
     "format_recall_text",
+    "parse_scopes_arg",
     "query_recall",
+    "resolve_viewer_context",
     "recall_config_path",
     "recall_index_lock",
     "recall_index_path",
