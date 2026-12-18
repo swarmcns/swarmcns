@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import threading
 from typing import Any, Callable, Mapping
@@ -40,6 +41,7 @@ if __package__:
         CREATE_IF_ABSENT,
         DEFAULT_BACKEND,
         DEFAULT_MOUNT,
+        DEFAULT_SCOPE_LATTICE,
         ExpectedVersion,
         Locked,
         MountNotFoundError,
@@ -77,6 +79,7 @@ else:  # pragma: no cover - direct framework/ import path
         CREATE_IF_ABSENT,
         DEFAULT_BACKEND,
         DEFAULT_MOUNT,
+        DEFAULT_SCOPE_LATTICE,
         ExpectedVersion,
         Locked,
         MountNotFoundError,
@@ -115,6 +118,28 @@ _LOCAL_PRIVATE_PREFIXES: tuple[str, ...] = (
     ".eos-chat/",
     "internal/private/",
 )
+
+_SCOPE_SIDECAR_NAME_RE = re.compile(r"^storage_scopes_[a-z0-9][a-z0-9._-]*\.json$")
+
+
+def _is_scope_sidecar_path(repo_root: Path, candidate: Path) -> bool:
+    """Return True for internal adapter scope sidecars directly under ``.cns-local/`` or ``.eos-local/``."""
+    return (
+        candidate.parent.parent == repo_root
+        and candidate.parent.name in (".cns-local", ".eos-local")
+        and bool(_SCOPE_SIDECAR_NAME_RE.match(candidate.name))
+    )
+
+
+def _is_broadening_scope_change(old_scope: ScopeId, new_scope: ScopeId) -> bool:
+    """Return True when ``new_scope`` widens visibility relative to ``old_scope``."""
+    if old_scope == new_scope:
+        return False
+    if DEFAULT_SCOPE_LATTICE.lt(new_scope, old_scope):
+        return True
+    if new_scope in (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE) and old_scope not in (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE):
+        return True
+    return False
 
 _SINGLETON_LOCK = threading.RLock()
 _SINGLETON_STORES: dict[tuple[Path, str], GitPlainStore] = {}
@@ -281,6 +306,7 @@ class GitPlainStore:
         )
         self._lock = _repo_lock_for(self._repo_root)
         self._scope_map: dict[str, ScopeId] = {}
+        self._scope_cache_sig: tuple[Path, int, int, int] | None = None
         self._idempotency_map: dict[tuple[str, str], AppendResult] = {}
 
     @property
@@ -319,10 +345,116 @@ class GitPlainStore:
         legacy_path = target if "_eos" in eff_rel.split("/") else None
         return eff_ref, target, legacy_path
 
+    def _scope_sidecar_path(self, *, for_write: bool) -> tuple[str, Path]:
+        raw_rel = f".cns-local/storage_scopes_{self._mount_id}.json"
+        eff_rel = _dual_read_meta_key(raw_rel, self._repo_root, for_write=for_write)
+        target = _check_confined_lexical_path(self._repo_root, Path(eff_rel))
+        return eff_rel, target
+
+    def _load_scope_map_locked(self) -> dict[str, ScopeId]:
+        """Lazily load and stat-invalidate the durable ``0o600`` per-mount scope sidecar."""
+        eff_rel, sidecar_path = self._scope_sidecar_path(for_write=False)
+        try:
+            st = os.lstat(sidecar_path)
+        except FileNotFoundError:
+            self._scope_map = {}
+            self._scope_cache_sig = None
+            return self._scope_map
+        except OSError as exc:
+            raise StorageError(f"Failed to stat scope sidecar {eff_rel}: {exc}") from exc
+
+        if stat.S_ISLNK(st.st_mode):
+            raise PathEscapeError(f"Symlink scope sidecar rejected: {sidecar_path}")
+        if not stat.S_ISREG(st.st_mode):
+            raise StorageError(f"Scope sidecar {eff_rel} is not a regular file")
+
+        sig = (sidecar_path, st.st_ino, st.st_mtime_ns, st.st_size)
+        if self._scope_cache_sig == sig:
+            return self._scope_map
+
+        raw_bytes, read_st = _read_regular_nofollow(
+            sidecar_path,
+            max_bytes=self._caps.max_artifact_bytes,
+            ref_uri=f"cns://{DEFAULT_BACKEND}/{self._mount_id}/{eff_rel}",
+        )
+        try:
+            decoded = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise StorageError(f"Corrupt scope sidecar {eff_rel}: {exc}") from exc
+
+        if not isinstance(decoded, dict):
+            raise StorageError(f"Scope sidecar {eff_rel} must contain a JSON object")
+
+        if (
+            "scopes" in decoded
+            and isinstance(decoded.get("scopes"), dict)
+            and set(decoded.keys()) <= {"version", "scopes"}
+        ):
+            raw_entries: Mapping[str, Any] = decoded["scopes"]
+        else:
+            raw_entries = decoded
+
+        loaded: dict[str, ScopeId] = {}
+        for key, val in raw_entries.items():
+            if not isinstance(key, str) or not key:
+                raise StorageError(f"Invalid key in scope sidecar {eff_rel}: {key!r}")
+            loaded[key] = normalize_scope_id(val)
+
+        self._scope_map = loaded
+        self._scope_cache_sig = (sidecar_path, read_st.st_ino, read_st.st_mtime_ns, read_st.st_size)
+        return self._scope_map
+
+    def _persist_scope_map_locked(self) -> None:
+        eff_rel, sidecar_path = self._scope_sidecar_path(for_write=True)
+        _check_confined_lexical_path(self._repo_root, Path(eff_rel))
+        atomic = _import_atomic()
+        payload = {
+            "version": 1,
+            "scopes": dict(sorted(self._scope_map.items())),
+        }
+        atomic.atomic_write_json(sidecar_path, payload, mode=0o600)
+        post_st = os.lstat(sidecar_path)
+        self._scope_cache_sig = (sidecar_path, post_st.st_ino, post_st.st_mtime_ns, post_st.st_size)
+
+    def _record_scope_locked(self, logical_key: str, scope_id: ScopeId, payload: bytes) -> None:
+        scopes = self._load_scope_map_locked()
+        base_scope = _default_scope_for_rel(logical_key, self._default_scope)
+        fm_scope = _infer_front_matter_scope(logical_key, payload)
+        needs_persist = (
+            scope_id != base_scope
+            or (fm_scope is not None and fm_scope != scope_id)
+            or logical_key in scopes
+        )
+        if needs_persist and scopes.get(logical_key) != scope_id:
+            scopes[logical_key] = scope_id
+            self._persist_scope_map_locked()
+
+    def _record_transition_scope_locked(
+        self, src_key: str, dst_key: str, dst_scope: ScopeId, dst_payload: bytes
+    ) -> None:
+        scopes = self._load_scope_map_locked()
+        changed = False
+        if src_key in scopes:
+            scopes.pop(src_key, None)
+            changed = True
+        base_scope = _default_scope_for_rel(dst_key, self._default_scope)
+        fm_scope = _infer_front_matter_scope(dst_key, dst_payload)
+        needs_dst = (
+            dst_scope != base_scope
+            or (fm_scope is not None and fm_scope != dst_scope)
+            or dst_key in scopes
+        )
+        if needs_dst and scopes.get(dst_key) != dst_scope:
+            scopes[dst_key] = dst_scope
+            changed = True
+        if changed:
+            self._persist_scope_map_locked()
+
     def _resolve_scope(self, ref: ObjRef, target: Path, data: bytes | None = None) -> ScopeId:
         if self._scope_resolver is not None:
             return normalize_scope_id(self._scope_resolver(ref, target))
-        recorded = self._scope_map.get(ref.logical_key)
+        with self._lock:
+            recorded = self._load_scope_map_locked().get(ref.logical_key)
         if recorded is not None:
             return recorded
         if data is not None:
@@ -486,11 +618,19 @@ class GitPlainStore:
                     dirnames[:] = kept_dirs
                     for fname in sorted(filenames):
                         cand_file = cur_dir / fname
-                        if not cand_file.is_symlink() and cand_file.is_file():
+                        if (
+                            not cand_file.is_symlink()
+                            and cand_file.is_file()
+                            and not _is_scope_sidecar_path(self._repo_root, cand_file)
+                        ):
                             file_paths.append(cand_file)
             else:
                 for child in sorted(start_dir.iterdir()):
-                    if not child.is_symlink() and child.is_file():
+                    if (
+                        not child.is_symlink()
+                        and child.is_file()
+                        and not _is_scope_sidecar_path(self._repo_root, child)
+                    ):
                         file_paths.append(child)
 
         entries: list[ArtifactEntry] = []
@@ -590,8 +730,19 @@ class GitPlainStore:
                 raise TypeError(f"Invalid expected_version {expected_version!r}")
 
             eff_mode = mode
-            if eff_mode is None and validated_scope == SCOPE_LOCAL_PRIVATE and not existed:
+            if eff_mode is None and validated_scope == SCOPE_LOCAL_PRIVATE:
                 eff_mode = 0o600
+
+            prev_scope = (
+                self._resolve_scope(eff_ref, target, existing_bytes) if existed else None
+            )
+            defer_scope_record = (
+                existed
+                and prev_scope is not None
+                and _is_broadening_scope_change(prev_scope, validated_scope)
+            )
+            if not defer_scope_record:
+                self._record_scope_locked(eff_ref.logical_key, validated_scope, payload)
 
             atomic = _import_atomic()
             if isinstance(content, str):
@@ -599,7 +750,9 @@ class GitPlainStore:
             else:
                 atomic.atomic_write_bytes(target, payload, mode=eff_mode)
 
-            self._scope_map[eff_ref.logical_key] = validated_scope
+            if defer_scope_record:
+                self._record_scope_locked(eff_ref.logical_key, validated_scope, payload)
+
             post_st = target.stat()
             new_hash = hashlib.sha256(payload).hexdigest()
             new_version = _compute_version_token(post_st, new_hash)
@@ -692,11 +845,25 @@ class GitPlainStore:
                     f"Append to {eff_ref.uri} exceeds max_artifact_bytes={self._caps.max_artifact_bytes}"
                 )
 
-            eff_mode = 0o600 if (validated_scope == SCOPE_LOCAL_PRIVATE and not target.exists()) else None
+            existed_for_append = target.exists()
+            prev_scope_append = (
+                self._resolve_scope(eff_ref, target, existing) if existed_for_append else None
+            )
+            defer_append_scope = (
+                existed_for_append
+                and prev_scope_append is not None
+                and _is_broadening_scope_change(prev_scope_append, validated_scope)
+            )
+            if not defer_append_scope:
+                self._record_scope_locked(eff_ref.logical_key, validated_scope, new_bytes)
+
+            eff_mode = 0o600 if validated_scope == SCOPE_LOCAL_PRIVATE else None
             atomic = _import_atomic()
             atomic.atomic_write_bytes(target, new_bytes, mode=eff_mode)
 
-            self._scope_map[eff_ref.logical_key] = validated_scope
+            if defer_append_scope:
+                self._record_scope_locked(eff_ref.logical_key, validated_scope, new_bytes)
+
             post_st = target.stat()
             new_hash = hashlib.sha256(new_bytes).hexdigest()
             new_ver = _compute_version_token(post_st, new_hash)
@@ -757,6 +924,12 @@ class GitPlainStore:
                     f"Artifact {eff_dst.uri} exceeds max_artifact_bytes={self._caps.max_artifact_bytes}"
                 )
 
+            src_scope = self._resolve_scope(eff_src, src_path, src_bytes)
+            defer_dst_scope = _is_broadening_scope_change(src_scope, validated_scope)
+            if not defer_dst_scope:
+                # Fail-closed: record destination scope before creating destination file.
+                self._record_scope_locked(eff_dst.logical_key, validated_scope, payload)
+
             eff_mode = 0o600 if validated_scope == SCOPE_LOCAL_PRIVATE else stat.S_IMODE(src_st.st_mode)
             atomic = _import_atomic()
             if isinstance(updated_content, str):
@@ -773,8 +946,9 @@ class GitPlainStore:
                     pass
                 raise
 
-            self._scope_map.pop(eff_src.logical_key, None)
-            self._scope_map[eff_dst.logical_key] = validated_scope
+            self._record_transition_scope_locked(
+                eff_src.logical_key, eff_dst.logical_key, validated_scope, payload
+            )
 
             dst_st = dst_path.stat()
             dst_hash = hashlib.sha256(payload).hexdigest()
@@ -833,7 +1007,10 @@ class GitPlainStore:
             if target.is_symlink() or not target.is_file():
                 raise PathEscapeError(f"Refusing to purge non-regular target: {target}")
             target.unlink()
-            self._scope_map.pop(eff_ref.logical_key, None)
+            scopes = self._load_scope_map_locked()
+            if eff_ref.logical_key in scopes:
+                scopes.pop(eff_ref.logical_key, None)
+                self._persist_scope_map_locked()
 
 
 def get_git_plain_store(repo_root: Path | str, *, mount_id: str = DEFAULT_MOUNT) -> GitPlainStore:

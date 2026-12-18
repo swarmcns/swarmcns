@@ -12253,11 +12253,8 @@ def render_multi_scope_visibility_matrix_lean() -> str:
         "    | TargetRelation.incomparable_or_upward, ScopeOp.op_cross_ref =>",
         "      MultiScopeVisibilityDecision.deny_upward_priv06_ref",
         "    | TargetRelation.incomparable_or_upward, ScopeOp.op_bm25 =>",
-        "      match tier with",
-        "      | ScopeTier.isolated_mount =>",
-        "        if !bridgeGrant then MultiScopeVisibilityDecision.deny_cross_scope_incomparable",
-        "        else MultiScopeVisibilityDecision.allow",
-        "      | _ => MultiScopeVisibilityDecision.allow",
+        "      if !bridgeGrant then MultiScopeVisibilityDecision.deny_cross_scope_incomparable",
+        "      else MultiScopeVisibilityDecision.allow",
         "    | _, _ => MultiScopeVisibilityDecision.allow",
         "",
         "/-- 160-state Multi-Scope Visibility & PRIV-06 Lattice Gate exported directly from",
@@ -12323,6 +12320,16 @@ def render_multi_scope_visibility_matrix_lean() -> str:
         "  rw [table_matches_model]",
         "  cases tier <;> cases viewerCleared <;> cases bridgeGrant <;> decide",
         "",
+        "/-- Ungranted incomparable or upward BM25 search on cleared scopes ALWAYS yields",
+        "    `deny_cross_scope_incomparable` and never yields `allow` (zero cross-scope BM25 bleed). -/",
+        "theorem ungranted_incomparable_bm25_denies_bleed",
+        "    (tier : ScopeTier) :",
+        "    evaluateMultiScopeVisibilityGate tier true TargetRelation.incomparable_or_upward ScopeOp.op_bm25 false =",
+        "      MultiScopeVisibilityDecision.deny_cross_scope_incomparable ∧",
+        "    isAllowDecision (evaluateMultiScopeVisibilityGate tier true TargetRelation.incomparable_or_upward ScopeOp.op_bm25 false) = false := by",
+        "  rw [table_matches_model]",
+        "  cases tier <;> decide",
+        "",
         "/-- Exhaustive coverage: every state maps to one of the 5 `MultiScopeVisibilityDecision` constructors. -/",
         "theorem gate_exhaustive_coverage",
         "    (tier : ScopeTier) (viewerCleared : Bool) (rel : TargetRelation)",
@@ -12355,7 +12362,7 @@ def check_lean_files(output_dir: Path = DEFAULT_LEAN_DIR) -> list[str]:
     for rel, expected in generate_lean_files().items():
         target = output_dir / rel
         if not target.is_file():
-            mismatches.append(f"Missing generated Lean file: {target}")
+            mismatches.append(f"Missing generated Lean file: {rel}")
             continue
         actual = target.read_text(encoding="utf-8")
         if actual != expected:
@@ -12389,11 +12396,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     out_dir = args.output_dir.resolve()
+    repo_root_resolved = REPO_ROOT.resolve()
+
+    def _display_path(p: Path) -> str:
+        resolved = p.resolve()
+        try:
+            return resolved.relative_to(repo_root_resolved).as_posix()
+        except ValueError:
+            return str(resolved)
 
     if args.write:
         written = write_lean_files(out_dir)
         for p in written:
-            print(f"Wrote {p}")
+            print(f"Wrote {_display_path(p)}")
         return 0
 
     mismatches = check_lean_files(out_dir)
@@ -12401,7 +12416,7 @@ def main(argv: list[str] | None = None) -> int:
         for msg in mismatches:
             print(msg, file=sys.stderr)
         return 1
-    print(f"OK: Lean 4 tables in {out_dir} match live SwarmCNS Python functions.")
+    print(f"OK: Lean 4 tables in {_display_path(out_dir)} match live SwarmCNS Python functions.")
     return 0
 
 

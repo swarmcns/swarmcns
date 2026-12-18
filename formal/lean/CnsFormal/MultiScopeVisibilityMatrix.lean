@@ -53,11 +53,8 @@ def evalMultiScopeVisibilityModel
     | TargetRelation.incomparable_or_upward, ScopeOp.op_cross_ref =>
       MultiScopeVisibilityDecision.deny_upward_priv06_ref
     | TargetRelation.incomparable_or_upward, ScopeOp.op_bm25 =>
-      match tier with
-      | ScopeTier.isolated_mount =>
-        if !bridgeGrant then MultiScopeVisibilityDecision.deny_cross_scope_incomparable
-        else MultiScopeVisibilityDecision.allow
-      | _ => MultiScopeVisibilityDecision.allow
+      if !bridgeGrant then MultiScopeVisibilityDecision.deny_cross_scope_incomparable
+      else MultiScopeVisibilityDecision.allow
     | _, _ => MultiScopeVisibilityDecision.allow
 
 /-- 160-state Multi-Scope Visibility & PRIV-06 Lattice Gate exported directly from
@@ -96,7 +93,7 @@ def evaluateMultiScopeVisibilityGate :
   | ScopeTier.public_scope, true, TargetRelation.downward_or_eq, ScopeOp.op_export, true => MultiScopeVisibilityDecision.allow
   | ScopeTier.public_scope, true, TargetRelation.incomparable_or_upward, ScopeOp.op_read, false => MultiScopeVisibilityDecision.allow
   | ScopeTier.public_scope, true, TargetRelation.incomparable_or_upward, ScopeOp.op_read, true => MultiScopeVisibilityDecision.allow
-  | ScopeTier.public_scope, true, TargetRelation.incomparable_or_upward, ScopeOp.op_bm25, false => MultiScopeVisibilityDecision.allow
+  | ScopeTier.public_scope, true, TargetRelation.incomparable_or_upward, ScopeOp.op_bm25, false => MultiScopeVisibilityDecision.deny_cross_scope_incomparable
   | ScopeTier.public_scope, true, TargetRelation.incomparable_or_upward, ScopeOp.op_bm25, true => MultiScopeVisibilityDecision.allow
   | ScopeTier.public_scope, true, TargetRelation.incomparable_or_upward, ScopeOp.op_hebbian, false => MultiScopeVisibilityDecision.deny_cross_scope_incomparable
   | ScopeTier.public_scope, true, TargetRelation.incomparable_or_upward, ScopeOp.op_hebbian, true => MultiScopeVisibilityDecision.deny_cross_scope_incomparable
@@ -136,7 +133,7 @@ def evaluateMultiScopeVisibilityGate :
   | ScopeTier.repo_private, true, TargetRelation.downward_or_eq, ScopeOp.op_export, true => MultiScopeVisibilityDecision.deny_static_export_nonpublic
   | ScopeTier.repo_private, true, TargetRelation.incomparable_or_upward, ScopeOp.op_read, false => MultiScopeVisibilityDecision.allow
   | ScopeTier.repo_private, true, TargetRelation.incomparable_or_upward, ScopeOp.op_read, true => MultiScopeVisibilityDecision.allow
-  | ScopeTier.repo_private, true, TargetRelation.incomparable_or_upward, ScopeOp.op_bm25, false => MultiScopeVisibilityDecision.allow
+  | ScopeTier.repo_private, true, TargetRelation.incomparable_or_upward, ScopeOp.op_bm25, false => MultiScopeVisibilityDecision.deny_cross_scope_incomparable
   | ScopeTier.repo_private, true, TargetRelation.incomparable_or_upward, ScopeOp.op_bm25, true => MultiScopeVisibilityDecision.allow
   | ScopeTier.repo_private, true, TargetRelation.incomparable_or_upward, ScopeOp.op_hebbian, false => MultiScopeVisibilityDecision.deny_cross_scope_incomparable
   | ScopeTier.repo_private, true, TargetRelation.incomparable_or_upward, ScopeOp.op_hebbian, true => MultiScopeVisibilityDecision.deny_cross_scope_incomparable
@@ -176,7 +173,7 @@ def evaluateMultiScopeVisibilityGate :
   | ScopeTier.local_private, true, TargetRelation.downward_or_eq, ScopeOp.op_export, true => MultiScopeVisibilityDecision.deny_static_export_nonpublic
   | ScopeTier.local_private, true, TargetRelation.incomparable_or_upward, ScopeOp.op_read, false => MultiScopeVisibilityDecision.allow
   | ScopeTier.local_private, true, TargetRelation.incomparable_or_upward, ScopeOp.op_read, true => MultiScopeVisibilityDecision.allow
-  | ScopeTier.local_private, true, TargetRelation.incomparable_or_upward, ScopeOp.op_bm25, false => MultiScopeVisibilityDecision.allow
+  | ScopeTier.local_private, true, TargetRelation.incomparable_or_upward, ScopeOp.op_bm25, false => MultiScopeVisibilityDecision.deny_cross_scope_incomparable
   | ScopeTier.local_private, true, TargetRelation.incomparable_or_upward, ScopeOp.op_bm25, true => MultiScopeVisibilityDecision.allow
   | ScopeTier.local_private, true, TargetRelation.incomparable_or_upward, ScopeOp.op_hebbian, false => MultiScopeVisibilityDecision.deny_cross_scope_incomparable
   | ScopeTier.local_private, true, TargetRelation.incomparable_or_upward, ScopeOp.op_hebbian, true => MultiScopeVisibilityDecision.deny_cross_scope_incomparable
@@ -281,6 +278,16 @@ theorem incomparable_cross_ref_never_allows
     isAllowDecision (evaluateMultiScopeVisibilityGate tier viewerCleared TargetRelation.incomparable_or_upward ScopeOp.op_cross_ref bridgeGrant) = false := by
   rw [table_matches_model]
   cases tier <;> cases viewerCleared <;> cases bridgeGrant <;> decide
+
+/-- Ungranted incomparable or upward BM25 search on cleared scopes ALWAYS yields
+    `deny_cross_scope_incomparable` and never yields `allow` (zero cross-scope BM25 bleed). -/
+theorem ungranted_incomparable_bm25_denies_bleed
+    (tier : ScopeTier) :
+    evaluateMultiScopeVisibilityGate tier true TargetRelation.incomparable_or_upward ScopeOp.op_bm25 false =
+      MultiScopeVisibilityDecision.deny_cross_scope_incomparable ∧
+    isAllowDecision (evaluateMultiScopeVisibilityGate tier true TargetRelation.incomparable_or_upward ScopeOp.op_bm25 false) = false := by
+  rw [table_matches_model]
+  cases tier <;> decide
 
 /-- Exhaustive coverage: every state maps to one of the 5 `MultiScopeVisibilityDecision` constructors. -/
 theorem gate_exhaustive_coverage

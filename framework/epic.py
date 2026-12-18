@@ -19945,7 +19945,7 @@ def _has_programmatic_extensions_loaded() -> bool:
 
 
 def _repo_declares_storage_or_extensions(repo_root: Path | None) -> bool:
-    """Return True if local repo config enables custom storage mounts/backends or extensions."""
+    """Return True if local repo config enables custom storage mounts/backends/plugins or extensions."""
     try:
         rc = _effective_repo_config(repo_root)
     except (cns_config.SwarmCNSConfigError, OSError):
@@ -19953,11 +19953,23 @@ def _repo_declares_storage_or_extensions(repo_root: Path | None) -> bool:
     if not isinstance(rc, Mapping):
         return False
     storage_cfg = rc.get("storage")
-    if isinstance(storage_cfg, Mapping) and (storage_cfg.get("mounts") or storage_cfg.get("backends")):
-        return True
+    if isinstance(storage_cfg, Mapping):
+        default_backend_cfg = str(storage_cfg.get("default_backend") or "").strip()
+        backend_cfg = str(storage_cfg.get("backend") or "").strip()
+        if (
+            storage_cfg.get("mounts")
+            or storage_cfg.get("backends")
+            or storage_cfg.get("plugins")
+            or (default_backend_cfg and default_backend_cfg != "git_plain")
+            or (backend_cfg and backend_cfg != "git_plain")
+        ):
+            return True
     ext_cfg = rc.get("extensions")
-    if isinstance(ext_cfg, Mapping) and ext_cfg.get("enabled") is True:
-        return True
+    if isinstance(ext_cfg, Mapping):
+        if ext_cfg.get("enabled") is True:
+            return True
+        if ext_cfg.get("enabled") is not False and bool(ext_cfg.get("storage_plugins")):
+            return True
     return False
 
 

@@ -391,8 +391,42 @@ def test_viewer_context_hash_determinism_and_static_export_clamping() -> None:
     expected_static_hash = hashlib.sha256(b"public|static=1").hexdigest()[:16]
     assert static_vc.viewer_clearance_hash == expected_static_hash
 
+    # Static-export clamp intersects rather than widening non-public scopes (P1-2)
+    tenant_static = ViewerContext(
+        viewer_id="tenant-exporter",
+        visible=frozenset({"tenant:acme"}),
+        is_static_export=True,
+    )
+    assert tenant_static.visible == frozenset()
+    assert tenant_static.is_static_export is True
+
     empty_static = ViewerContext(viewer_id="nobody", visible=frozenset(), is_static_export=True)
     assert empty_static.visible == frozenset()
+
+
+def test_evaluate_multi_scope_visibility_gate_bm25_non_bleed() -> None:
+    for tier in cns_storage.MULTI_SCOPE_VISIBILITY_TIERS:
+        # Ungranted incomparable/upward BM25 must deny across ALL 4 scope tiers (P1-4).
+        assert (
+            cns_storage.evaluate_multi_scope_visibility_gate(
+                tier, True, "incomparable_or_upward", "bm25", False
+            )
+            == "deny_cross_scope_incomparable"
+        )
+        # Explicit bridge_grant allows cleared BM25.
+        assert (
+            cns_storage.evaluate_multi_scope_visibility_gate(
+                tier, True, "incomparable_or_upward", "bm25", True
+            )
+            == "allow"
+        )
+        # Incomparable/upward Hebbian always denies even with grant.
+        assert (
+            cns_storage.evaluate_multi_scope_visibility_gate(
+                tier, True, "incomparable_or_upward", "hebbian", True
+            )
+            == "deny_cross_scope_incomparable"
+        )
 
 
 def test_viewer_context_factories_and_non_widening_intersection() -> None:
@@ -540,18 +574,41 @@ def test_store_registry_dual_read_cns_eos_mapping(tmp_path: Path) -> None:
     assert ref_from_cns_alias == ref_from_eos
     assert reg.to_local_path(ref_from_eos) == eos_card.resolve()
 
-    # New writes canonicalize _eos -> _cns
-    new_write_ref = StoreRegistry.to_ref(
+    # Unmigrated legacy _eos epic keeps new writes in _eos (no split-brain _cns dir!)
+    new_legacy_write_ref = StoreRegistry.to_ref(
         "specs/EPIC_001/_eos/work/NEW_CARD.md",
         repo_root=repo,
         for_write=True,
     )
-    assert new_write_ref.uri == "cns://git_plain/default/specs/EPIC_001/_cns/work/NEW_CARD.md"
+    assert new_legacy_write_ref.uri == "cns://git_plain/default/specs/EPIC_001/_eos/work/NEW_CARD.md"
+    new_cns_alias_write = StoreRegistry.to_ref(
+        "specs/EPIC_001/_cns/work/NEW_CARD.md",
+        repo_root=repo,
+        for_write=True,
+    )
+    assert new_cns_alias_write.uri == "cns://git_plain/default/specs/EPIC_001/_eos/work/NEW_CARD.md"
+    assert not (repo / "specs" / "EPIC_001" / "_cns").exists()
+
+    # to_local_path resolves canonical _cns ref to existing legacy _eos path
+    assert reg.to_local_path(ObjRef.local("specs/EPIC_001/_cns/work/S1-01.md")) == eos_card.resolve()
+
+    # Brand-new epic (neither _cns nor _eos exists) canonicalizes _eos -> _cns
+    brand_new_ref = StoreRegistry.to_ref(
+        "specs/EPIC_003/_eos/work/FIRST.md",
+        repo_root=repo,
+        for_write=True,
+    )
+    assert brand_new_ref.uri == "cns://git_plain/default/specs/EPIC_003/_cns/work/FIRST.md"
 
     # Existing _cns artifact stays canonical even if queried with legacy _eos path
     ref_cns = reg.to_ref("specs/EPIC_002/_eos/work/S1-02.md")
     assert ref_cns.uri == "cns://git_plain/default/specs/EPIC_002/_cns/work/S1-02.md"
     assert reg.to_local_path(ref_cns) == cns_card.resolve()
+
+    # Unmigrated .eos-local repo state dir preserves .eos-local without creating .cns-local
+    (repo / ".eos-local").mkdir(parents=True, exist_ok=True)
+    state_ref = reg.to_ref(".cns-local/state.json", for_write=True)
+    assert state_ref.uri == "cns://git_plain/default/.eos-local/state.json"
 
 
 def test_store_registry_rejects_traversal_and_symlinks(tmp_path: Path) -> None:
@@ -580,6 +637,24 @@ def test_store_registry_rejects_traversal_and_symlinks(tmp_path: Path) -> None:
         reg.to_ref("specs/symdir/outside.md")
     with pytest.raises(PathEscapeError):
         reg.to_local_path(ObjRef("git_plain", "default", "specs/symdir/outside.md"))
+
+    # Unresolved root symlink alias (e.g. /var -> /private/var) + intra-repo symlink dir (P1-1)
+    real_dir = repo / "specs" / "real_dir"
+    real_dir.mkdir(parents=True, exist_ok=True)
+    real_card = real_dir / "card.md"
+    real_card.write_text("# real", encoding="utf-8")
+    intra_sym = repo / "specs" / "intra_sym"
+    os.symlink(real_dir, intra_sym)
+    root_alias = tmp_path / "repo_alias"
+    os.symlink(repo.resolve(), root_alias)
+
+    # Normal file through root alias succeeds and resolves cleanly
+    alias_ok = reg.to_ref(root_alias / "specs" / "real_dir" / "card.md")
+    assert alias_ok.logical_key == "specs/real_dir/card.md"
+
+    # Intra-repo symlink dir through root alias MUST still raise PathEscapeError
+    with pytest.raises(PathEscapeError):
+        reg.to_ref(root_alias / "specs" / "intra_sym" / "card.md")
 
 
 def test_store_registry_non_posix_backend_returns_none_local_path(tmp_path: Path) -> None:

@@ -470,8 +470,9 @@ def evaluate_multi_scope_visibility_gate(
       4. Incomparable or upward ``cross_ref`` operations ALWAYS deny when cleared
          (``"deny_upward_priv06_ref"``), enforcing strict downward ``PRIV-06``
          lattice admissibility.
-      5. Incomparable ``bm25`` queries on ``isolated_mount`` without an explicit
-         ``bridge_grant`` deny with ``"deny_cross_scope_incomparable"``.
+      5. Incomparable or upward ``bm25`` queries without an explicit
+         ``bridge_grant`` deny with ``"deny_cross_scope_incomparable"`` across
+         all scope tiers.
     """
     if scope_tier not in MULTI_SCOPE_VISIBILITY_TIERS:
         raise ScopeViolationError(
@@ -498,7 +499,7 @@ def evaluate_multi_scope_visibility_gate(
             return "deny_cross_scope_incomparable"
         if op == "cross_ref":
             return "deny_upward_priv06_ref"
-        if op == "bm25" and scope_tier == "isolated_mount" and not granted:
+        if op == "bm25" and not granted:
             return "deny_cross_scope_incomparable"
     return "allow"
 
@@ -532,7 +533,7 @@ class ViewerContext:
         object.__setattr__(self, "multi_user", bool(self.multi_user))
 
         if static_flag:
-            clamped = frozenset({SCOPE_PUBLIC}) if raw_visible else frozenset()
+            clamped = raw_visible & frozenset({SCOPE_PUBLIC})
         else:
             clamped = raw_visible
         object.__setattr__(self, "visible", clamped)
@@ -1094,14 +1095,27 @@ def _check_confined_lexical_path(base_root: Path, candidate: Path) -> Path:
 
     # Determine lexical relative segments to catch symlinks inside base_resolved.
     rel_lexical: Path | None = None
-    for anchor in (base_root, base_resolved):
+    for anchor in (base_root.expanduser(), base_resolved):
         try:
             rel_lexical = cand_raw.relative_to(anchor)
             break
         except ValueError:
             continue
     if rel_lexical is None:
-        rel_lexical = cand_resolved.relative_to(base_resolved)
+        # Match an unresolved OS root alias (e.g. /var/... vs /private/var/...)
+        # walking shallowest-to-deepest so intra-repo symlink segments remain in
+        # the lexical tail and are never stripped by cand_resolved.relative_to().
+        for ancestor in (*reversed(cand_raw.parents), cand_raw):
+            try:
+                if ancestor.resolve() == base_resolved:
+                    rel_lexical = cand_raw.relative_to(ancestor)
+                    break
+            except OSError:
+                continue
+    if rel_lexical is None:
+        raise PathEscapeError(
+            f"Path {candidate!s} cannot be lexically anchored inside root {base_resolved}"
+        )
 
     cursor = base_resolved
     for part in rel_lexical.parts:
@@ -1115,31 +1129,75 @@ def _check_confined_lexical_path(base_root: Path, candidate: Path) -> Path:
     return cand_resolved
 
 
+_REPO_STATE_DIR_CANON_TO_LEGACY: dict[str, str] = {
+    ".cns-local": ".eos-local",
+    ".cns-board": ".eos-board",
+    ".cns-site": ".eos-site",
+    ".cns-chat": ".eos-chat",
+    ".cns-public": ".eos-public",
+}
+_REPO_STATE_DIR_LEGACY_TO_CANON: dict[str, str] = {
+    v: k for k, v in _REPO_STATE_DIR_CANON_TO_LEGACY.items()
+}
+
+
 def _dual_read_meta_key(rel_posix: str, base_resolved: Path, *, for_write: bool) -> str:
-    """Normalize ``_cns`` / legacy ``_eos`` segments preserving dual-read and canonical writes."""
+    """Resolve ``_cns``/``_eos`` and ``.cns-*``/``.eos-*`` dirs without split-brain writes.
+
+    Matches ``cns_config.resolve_epic_meta_dir`` and ``resolve_repo_state_dir``:
+      - If ``<epic>/_cns`` exists as a directory -> canonical ``_cns``.
+      - Else if ``<epic>/_eos`` exists as a directory -> preserve legacy ``_eos``
+        for both reads and writes so unmigrated epics are never split-brained.
+      - Else (brand-new epic) -> canonical ``_cns``.
+      - Repo-root ``.cns-*`` / ``.eos-*`` state dirs follow the same rule.
+    """
     parts = rel_posix.split("/")
+    has_state_dir = parts[0] in _REPO_STATE_DIR_CANON_TO_LEGACY or parts[0] in _REPO_STATE_DIR_LEGACY_TO_CANON
     has_cns = "_cns" in parts
     has_eos = "_eos" in parts
-    if not has_cns and not has_eos:
+    if not has_state_dir and not has_cns and not has_eos:
         return rel_posix
 
-    cns_rel = "/".join("_cns" if p == "_eos" else p for p in parts)
-    eos_rel = "/".join("_eos" if p == "_cns" else p for p in parts)
+    resolved_parts = list(parts)
+    if has_state_dir:
+        first = parts[0]
+        canon = first if first in _REPO_STATE_DIR_CANON_TO_LEGACY else _REPO_STATE_DIR_LEGACY_TO_CANON[first]
+        legacy = _REPO_STATE_DIR_CANON_TO_LEGACY[canon]
+        if (base_resolved / canon).exists():
+            resolved_parts[0] = canon
+        elif (base_resolved / legacy).exists():
+            resolved_parts[0] = legacy
+        else:
+            resolved_parts[0] = canon
 
+    if has_cns or has_eos:
+        for idx, seg in enumerate(parts):
+            if seg not in ("_cns", "_eos"):
+                continue
+            epic_root = base_resolved.joinpath(*resolved_parts[:idx]) if idx > 0 else base_resolved
+            if (epic_root / "_cns").is_dir():
+                resolved_parts[idx] = "_cns"
+            elif (epic_root / "_eos").is_dir():
+                resolved_parts[idx] = "_eos"
+            else:
+                resolved_parts[idx] = "_cns"
+
+    resolved_rel = "/".join(resolved_parts)
     if for_write:
-        # Preserve existing legacy artifact only if it already exists on disk without _cns;
-        # new writes always canonicalize to _cns.
-        if has_eos and (base_resolved / rel_posix).exists() and not (base_resolved / cns_rel).exists():
-            return rel_posix
-        return cns_rel
+        return resolved_rel
 
+    if (base_resolved / resolved_rel).exists():
+        return resolved_rel
     if (base_resolved / rel_posix).exists():
         return rel_posix
-    if has_cns and (base_resolved / eos_rel).exists():
-        return eos_rel
-    if has_eos and (base_resolved / cns_rel).exists():
-        return cns_rel
-    return rel_posix
+    if has_cns or has_eos:
+        cns_rel = "/".join("_cns" if p == "_eos" else p for p in resolved_parts)
+        eos_rel = "/".join("_eos" if p == "_cns" else p for p in resolved_parts)
+        if (base_resolved / eos_rel).exists():
+            return eos_rel
+        if (base_resolved / cns_rel).exists():
+            return cns_rel
+    return resolved_rel
 
 
 class StoreRegistry:
@@ -1337,7 +1395,9 @@ class StoreRegistry:
         if base_root is None:
             return None
         base_resolved = base_root.expanduser().resolve()
-        return _check_confined_lexical_path(base_resolved, Path(parsed.logical_key))
+        _check_confined_lexical_path(base_resolved, Path(parsed.logical_key))
+        eff_rel = _dual_read_meta_key(parsed.logical_key, base_resolved, for_write=False)
+        return _check_confined_lexical_path(base_resolved, Path(eff_rel))
 
 
 __all__ = [

@@ -306,16 +306,53 @@ def test_dual_read_cns_eos_and_symlink_confinement(tmp_path: Path) -> None:
     listed = store.list_refs("specs/EPIC_001/_cns/work", viewer=viewer)
     assert [e.ref.logical_key for e in listed] == ["specs/EPIC_001/_eos/work/LEGACY.md"]
 
-    # New write targeting _eos canonicalizes to _cns
+    # Unmigrated legacy _eos epic keeps new writes in _eos (no split-brain _cns dir!)
     written = store.write_cas(
         ObjRef.local("specs/EPIC_001/_eos/work/NEW_CARD.md"),
+        "legacy epic new card",
+        expected_version=CREATE_IF_ABSENT,
+        scope_id=SCOPE_REPO_PRIVATE,
+    )
+    assert written.ref.logical_key == "specs/EPIC_001/_eos/work/NEW_CARD.md"
+    assert (repo / "specs/EPIC_001/_eos/work/NEW_CARD.md").is_file()
+    assert not (repo / "specs/EPIC_001/_cns").exists()
+
+    # CAS overwrite and append_record via canonical _cns ref stay inside legacy _eos
+    legacy_existing = unwrap_readable(
+        store.read(ObjRef.local("specs/EPIC_001/_cns/work/LEGACY.md"), viewer=viewer)
+    )
+    updated_legacy = store.write_cas(
+        ObjRef.local("specs/EPIC_001/_cns/work/LEGACY.md"),
+        "updated legacy content",
+        expected_version=legacy_existing.version_token,
+        scope_id=SCOPE_REPO_PRIVATE,
+    )
+    assert updated_legacy.ref.logical_key == "specs/EPIC_001/_eos/work/LEGACY.md"
+    assert eos_card.read_text(encoding="utf-8") == "updated legacy content"
+
+    appended_legacy = store.append_record(
+        ObjRef.local("specs/EPIC_001/_cns/DECISIONS.md"),
+        "- decision 1",
+        scope_id=SCOPE_REPO_PRIVATE,
+    )
+    assert appended_legacy.ref.logical_key == "specs/EPIC_001/_eos/DECISIONS.md"
+    assert (repo / "specs/EPIC_001/_eos/DECISIONS.md").is_file()
+    assert not (repo / "specs/EPIC_001/_cns").exists()
+
+    # StoreRegistry.to_local_path agrees with GitPlainStore.read()
+    reg = StoreRegistry.for_repo(repo)
+    assert reg.to_local_path(ObjRef.local("specs/EPIC_001/_cns/work/LEGACY.md")) == eos_card.resolve()
+
+    # Brand-new epic (neither _cns nor _eos exists) canonicalizes _eos -> _cns
+    brand_new = store.write_cas(
+        ObjRef.local("specs/EPIC_002/_eos/work/FIRST.md"),
         "canonical content",
         expected_version=CREATE_IF_ABSENT,
         scope_id=SCOPE_REPO_PRIVATE,
     )
-    assert written.ref.logical_key == "specs/EPIC_001/_cns/work/NEW_CARD.md"
-    assert (repo / "specs/EPIC_001/_cns/work/NEW_CARD.md").is_file()
-    assert not (repo / "specs/EPIC_001/_eos/work/NEW_CARD.md").exists()
+    assert brand_new.ref.logical_key == "specs/EPIC_002/_cns/work/FIRST.md"
+    assert (repo / "specs/EPIC_002/_cns/work/FIRST.md").is_file()
+    assert not (repo / "specs/EPIC_002/_eos").exists()
 
     # Symlink and mount mismatch rejections
     outside = tmp_path / "outside.txt"
@@ -540,6 +577,174 @@ def test_build_parser_argv_skip_and_opt_in_compatibility(tmp_path: Path) -> None
         )
         epic_mod.build_parser(_pre_repo_root=repo, _argv=["status"])
         assert calls == 4
+
+        # storage.plugins / default_backend / backend / extensions.storage_plugins opt-ins (P2-2)
+        for idx, cfg_yaml in enumerate(
+            [
+                "storage:\n  plugins:\n    - my_plugin\n",
+                "storage:\n  default_backend: sqlite_local\n",
+                "storage:\n  backend: sqlite_local\n",
+                "extensions:\n  storage_plugins:\n    - my_store\n",
+            ],
+            start=5,
+        ):
+            (repo / "cns/cns_repo_config.yaml").write_text(cfg_yaml, encoding="utf-8")
+            assert epic_mod._repo_declares_storage_or_extensions(repo) is True
+            epic_mod.build_parser(_pre_repo_root=repo, _argv=["status"])
+            assert calls == idx
+
+        # Default git_plain storage config preserves zero-overhead fast path
+        (repo / "cns/cns_repo_config.yaml").write_text(
+            "storage:\n  default_backend: git_plain\n  backend: git_plain\n",
+            encoding="utf-8",
+        )
+        assert epic_mod._repo_declares_storage_or_extensions(repo) is False
+        epic_mod.build_parser(_pre_repo_root=repo, _argv=["status"])
+        assert calls == 8
     finally:
         cns_extensions.has_installed_extensions = orig_has  # type: ignore[assignment]
         cns_extensions.clear_registered_extensions()
+
+
+# ---------------------------------------------------------------------------
+# 7. Durable Scope Sidecar & Mode Tightening (P0-2)
+# ---------------------------------------------------------------------------
+
+
+def test_durable_scope_sidecar_cross_process_and_mode_tightening(tmp_path: Path) -> None:
+    import stat as stat_mod
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    store_a = GitPlainStore(repo)
+    cli_viewer = ViewerContext.local_cli()
+    pub_viewer = ViewerContext.public_only()
+    tenant_viewer = ViewerContext.create("acme", visible={"tenant:acme"})
+    mount_viewer = ViewerContext.create("client_a", visible={"mount:client_a"})
+
+    # Default-scope write does NOT lazily create a scope sidecar
+    default_ref = ObjRef.local("specs/EPIC_001/_cns/work/DEFAULT.md")
+    store_a.write_cas(default_ref, "# default", expected_version=CREATE_IF_ABSENT, scope_id=SCOPE_REPO_PRIVATE)
+    sidecar = repo / ".cns-local" / "storage_scopes_default.json"
+    assert not sidecar.exists()
+
+    # Non-default scopes persist to 0o600 sidecar
+    tenant_ref = ObjRef.local("data/acme.json")
+    mount_ref = ObjRef.local("data/client_a.bin")
+    priv_ref = ObjRef.local("data/secret.jsonl")
+    pub_ref = ObjRef.local("docs/PUBLIC.md")
+    fm_override_ref = ObjRef.local("docs/FM_OVERRIDE.md")
+
+    store_a.write_cas(tenant_ref, '{"k":"v"}', expected_version=CREATE_IF_ABSENT, scope_id="tenant:acme")
+    store_a.write_blob(mount_ref, b"\x01\x02", expected_version=CREATE_IF_ABSENT, scope_id="mount:client_a")
+    store_a.append_record(priv_ref, {"s": "secret"}, scope_id=SCOPE_LOCAL_PRIVATE)
+    store_a.write_cas(pub_ref, "# public no fm", expected_version=CREATE_IF_ABSENT, scope_id=SCOPE_PUBLIC)
+    store_a.write_cas(
+        fm_override_ref,
+        "---\nvisibility: public\n---\n# actually tenant\n",
+        expected_version=CREATE_IF_ABSENT,
+        scope_id="tenant:acme",
+    )
+
+    assert sidecar.is_file()
+    assert stat_mod.S_IMODE(sidecar.stat().st_mode) == 0o600
+
+    # Fresh GitPlainStore (simulating new process) preserves every scope without downgrade
+    store_b = GitPlainStore(repo)
+    res_tenant = store_b.read(tenant_ref, viewer=cli_viewer)
+    assert isinstance(res_tenant, Locked) and res_tenant.scope_id == "tenant:acme"
+    assert unwrap_readable(store_b.read(tenant_ref, viewer=tenant_viewer)).as_text() == '{"k":"v"}'
+
+    res_mount = store_b.read_blob(mount_ref, viewer=cli_viewer)
+    assert isinstance(res_mount, Locked) and res_mount.scope_id == "mount:client_a"
+    assert unwrap_readable(store_b.read_blob(mount_ref, viewer=mount_viewer)).content == b"\x01\x02"
+
+    res_priv = store_b.read(priv_ref, viewer=pub_viewer)
+    assert isinstance(res_priv, Locked) and res_priv.scope_id == SCOPE_LOCAL_PRIVATE
+    assert stat_mod.S_IMODE((repo / "data/secret.jsonl").stat().st_mode) == 0o600
+
+    # Explicit public without front matter remains readable to public_only() after restart
+    assert unwrap_readable(store_b.read(pub_ref, viewer=pub_viewer)).as_text() == "# public no fm"
+
+    # Explicit isolated scope overrides contradictory public front matter after restart
+    res_fm = store_b.read(fm_override_ref, viewer=pub_viewer)
+    assert isinstance(res_fm, Locked) and res_fm.scope_id == "tenant:acme"
+
+    # Cross-instance cache invalidation: store_a updates scope, store_b sees it immediately
+    store_a.write_cas(
+        ObjRef.local("data/live_update.json"),
+        "{}",
+        expected_version=CREATE_IF_ABSENT,
+        scope_id="tenant:acme",
+    )
+    res_live = store_b.read(ObjRef.local("data/live_update.json"), viewer=cli_viewer)
+    assert isinstance(res_live, Locked) and res_live.scope_id == "tenant:acme"
+
+    # Sidecar itself is excluded from list_refs
+    cli_keys = [e.ref.logical_key for e in store_b.list_refs("", viewer=cli_viewer)]
+    assert ".cns-local/storage_scopes_default.json" not in cli_keys
+
+    # Existing 0o644 file upgraded to local_private tightens mode to 0o600 in write_cas, write_blob, append_record
+    up_cas = repo / "data/upgrade_cas.txt"
+    up_cas.write_text("public\n", encoding="utf-8")
+    os.chmod(up_cas, 0o644)
+    store_b.write_cas(
+        ObjRef.local("data/upgrade_cas.txt"),
+        "private\n",
+        expected_version=UNCONDITIONAL,
+        scope_id=SCOPE_LOCAL_PRIVATE,
+    )
+    assert stat_mod.S_IMODE(up_cas.stat().st_mode) == 0o600
+
+    up_blob = repo / "data/upgrade_blob.bin"
+    up_blob.write_bytes(b"pub")
+    os.chmod(up_blob, 0o644)
+    store_b.write_blob(
+        ObjRef.local("data/upgrade_blob.bin"),
+        b"priv",
+        expected_version=UNCONDITIONAL,
+        scope_id=SCOPE_LOCAL_PRIVATE,
+    )
+    assert stat_mod.S_IMODE(up_blob.stat().st_mode) == 0o600
+
+    up_app = repo / "data/upgrade_app.jsonl"
+    up_app.write_text('{"a":1}\n', encoding="utf-8")
+    os.chmod(up_app, 0o644)
+    store_b.append_record(
+        ObjRef.local("data/upgrade_app.jsonl"),
+        {"b": 2},
+        scope_id=SCOPE_LOCAL_PRIVATE,
+    )
+    assert stat_mod.S_IMODE(up_app.stat().st_mode) == 0o600
+
+    # Corrupt sidecar fails loudly (never silently downgrades scopes to default)
+    corrupt_repo = tmp_path / "corrupt_repo"
+    (corrupt_repo / ".cns-local").mkdir(parents=True)
+    (corrupt_repo / "data").mkdir(parents=True)
+    (corrupt_repo / "data/item.json").write_text("{}", encoding="utf-8")
+    (corrupt_repo / ".cns-local/storage_scopes_default.json").write_text("{not-json", encoding="utf-8")
+    corrupt_store = GitPlainStore(corrupt_repo)
+    with pytest.raises(StorageError):
+        corrupt_store.read(ObjRef.local("data/item.json"), viewer=pub_viewer)
+
+    # Fresh subprocess verification across real process restart
+    sub_code = "\n".join(
+        [
+            "import framework.cns_storage as s",
+            "from framework.cns_storage_git import GitPlainStore",
+            f"st = GitPlainStore({str(repo)!r})",
+            "r = st.read(s.ObjRef.local('data/acme.json'), viewer=s.ViewerContext.local_cli())",
+            "assert isinstance(r, s.Locked) and r.scope_id == 'tenant:acme', f'got {r!r}'",
+            "p = st.read(s.ObjRef.local('docs/PUBLIC.md'), viewer=s.ViewerContext.public_only())",
+            "assert isinstance(p, s.Readable), f'got {p!r}'",
+            "print('CROSS_PROCESS_SCOPE_OK')",
+        ]
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", sub_code],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "CROSS_PROCESS_SCOPE_OK" in proc.stdout

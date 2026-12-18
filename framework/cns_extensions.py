@@ -2431,6 +2431,83 @@ def _extract_provider_and_id(
     return (raw_id or default_id, provider, None, caps)
 
 
+def _validate_storage_provider_instance(
+    provider: Any,
+    clean_id: str,
+    required_methods: tuple[str, ...],
+    storage_mod: Any,
+) -> tuple[Any, str | None, str | None]:
+    """Validate a storage provider instance against Zero-Deletion, Protocol, and backend_id match."""
+    for banned in ("delete", "unlink"):
+        raw_attr = inspect.getattr_static(provider, banned, None)
+        if raw_attr is not None or callable(getattr(provider, banned, None)):
+            return (
+                None,
+                "rejected_security_override",
+                (
+                    f"Storage backend {clean_id!r} violates Zero-Deletion Invariant "
+                    "by exposing generic delete()/unlink()."
+                ),
+            )
+    missing = [m for m in required_methods if not callable(getattr(provider, m, None))]
+    if missing:
+        return (
+            None,
+            "rejected_invalid_manifest",
+            f"Storage backend {clean_id!r} missing ArtifactStoreProvider methods: {missing}.",
+        )
+    if storage_mod is not None and not isinstance(provider, storage_mod.ArtifactStoreProvider):
+        return (
+            None,
+            "rejected_invalid_manifest",
+            f"Storage backend {clean_id!r} does not satisfy ArtifactStoreProvider Protocol.",
+        )
+    try:
+        caps = provider.capabilities()
+    except Exception as exc:  # noqa: BLE001
+        return (
+            None,
+            "rejected_invalid_manifest",
+            f"Storage backend {clean_id!r} capabilities() raised: {exc}",
+        )
+    if storage_mod is not None and not isinstance(caps, storage_mod.StoreCapabilities):
+        return (
+            None,
+            "rejected_invalid_manifest",
+            f"Storage backend {clean_id!r} capabilities() must return StoreCapabilities.",
+        )
+    caps_backend_id = str(getattr(caps, "backend_id", "") or "").strip()
+    if caps_backend_id != clean_id:
+        return (
+            None,
+            "rejected_invalid_manifest",
+            f"Storage backend {clean_id!r} capabilities().backend_id={caps_backend_id!r} mismatch.",
+        )
+    return (caps, None, None)
+
+
+def _wrap_storage_backend_factory(
+    factory: Any,
+    clean_id: str,
+    required_methods: tuple[str, ...],
+    storage_mod: Any,
+) -> Any:
+    """Wrap a registered storage backend factory so every instantiated provider is strictly validated."""
+    def _validated_factory(*args: Any, **kwargs: Any) -> Any:
+        inst = factory(*args, **kwargs)
+        _caps, err_status, err_reason = _validate_storage_provider_instance(
+            inst,
+            clean_id,
+            required_methods,
+            storage_mod,
+        )
+        if err_status is not None:
+            raise ExtensionBoundaryError(err_reason or f"Invalid storage backend {clean_id!r}.", status=err_status)
+        return inst
+
+    return _validated_factory
+
+
 def invoke_storage_backend_hooks(
     context: Mapping[str, Any] | None = None,
     *,
@@ -2585,80 +2662,33 @@ def invoke_storage_backend_hooks(
                 continue
 
             if provider is not None:
-                if callable(getattr(provider, "delete", None)) or callable(getattr(provider, "unlink", None)):
+                caps, err_status, err_reason = _validate_storage_provider_instance(
+                    provider,
+                    clean_id,
+                    required_methods,
+                    storage_mod,
+                )
+                if err_status is not None:
                     rejections.append(
                         {
                             "extension": rec.name,
                             "backend_id": clean_id,
-                            "status": "rejected_security_override",
-                            "reason": (
-                                f"Storage backend {clean_id!r} violates Zero-Deletion Invariant "
-                                "by exposing generic delete()/unlink()."
-                            ),
-                        }
-                    )
-                    continue
-                missing = [m for m in required_methods if not callable(getattr(provider, m, None))]
-                if missing:
-                    rejections.append(
-                        {
-                            "extension": rec.name,
-                            "backend_id": clean_id,
-                            "status": "rejected_invalid_manifest",
-                            "reason": f"Storage backend {clean_id!r} missing ArtifactStoreProvider methods: {missing}.",
-                        }
-                    )
-                    continue
-                if storage_mod is not None and not isinstance(provider, storage_mod.ArtifactStoreProvider):
-                    rejections.append(
-                        {
-                            "extension": rec.name,
-                            "backend_id": clean_id,
-                            "status": "rejected_invalid_manifest",
-                            "reason": f"Storage backend {clean_id!r} does not satisfy ArtifactStoreProvider Protocol.",
-                        }
-                    )
-                    continue
-                try:
-                    caps = provider.capabilities()
-                except Exception as exc:  # noqa: BLE001
-                    rejections.append(
-                        {
-                            "extension": rec.name,
-                            "backend_id": clean_id,
-                            "status": "rejected_invalid_manifest",
-                            "reason": f"Storage backend {clean_id!r} capabilities() raised: {exc}",
-                        }
-                    )
-                    continue
-                if storage_mod is not None and not isinstance(caps, storage_mod.StoreCapabilities):
-                    rejections.append(
-                        {
-                            "extension": rec.name,
-                            "backend_id": clean_id,
-                            "status": "rejected_invalid_manifest",
-                            "reason": f"Storage backend {clean_id!r} capabilities() must return StoreCapabilities.",
-                        }
-                    )
-                    continue
-                caps_backend_id = str(getattr(caps, "backend_id", "") or "").strip()
-                if caps_backend_id != clean_id:
-                    rejections.append(
-                        {
-                            "extension": rec.name,
-                            "backend_id": clean_id,
-                            "status": "rejected_invalid_manifest",
-                            "reason": (
-                                f"Storage backend {clean_id!r} capabilities().backend_id={caps_backend_id!r} mismatch."
-                            ),
+                            "status": err_status,
+                            "reason": err_reason or "",
                         }
                     )
                     continue
 
+            wrapped_factory = (
+                _wrap_storage_backend_factory(factory, clean_id, required_methods, storage_mod)
+                if callable(factory)
+                else factory
+            )
+
             accepted[clean_id] = {
                 "backend_id": clean_id,
                 "provider": provider,
-                "factory": factory,
+                "factory": wrapped_factory,
                 "capabilities": caps,
                 "extension": rec.name,
             }
@@ -3279,30 +3309,56 @@ def run_privacy_gate_hooks(
             continue
 
         try:
-            cand_scope_raw = provider.classify_scope(ref_or_meta, dict(policy or {}))
-            cand_scope = _norm_scope(cand_scope_raw)
-            if _scope_lt(cand_scope, eff_result["scope_id"]):
-                eff_result["extension_hooks"].append(
-                    {
-                        "extension": ext_name,
-                        "provider_id": entry["provider_id"],
-                        "status": "rejected_security_override",
-                        "error": (
-                            f"PrivacyGateProvider cannot downgrade scope classification "
-                            f"{eff_result['scope_id']!r} -> {cand_scope!r}."
-                        ),
-                    }
+            # Stage all candidate mutations per provider so rejections never leave partial state.
+            cur_scope = eff_result["scope_id"]
+            cand_scope = cur_scope
+            cand_allow = eff_result["allow"]
+            cand_redacted = eff_result["redacted"]
+            cand_payload = eff_result["payload"]
+            cand_findings = list(eff_result["findings"])
+            cand_reasons = list(eff_result["reasons"])
+
+            raw_cand_scope = provider.classify_scope(ref_or_meta, dict(policy or {}))
+            next_scope = _norm_scope(raw_cand_scope)
+            if _scope_lt(next_scope, cur_scope):
+                raise ExtensionBoundaryError(
+                    (
+                        f"PrivacyGateProvider cannot downgrade scope classification "
+                        f"{cur_scope!r} -> {next_scope!r}."
+                    ),
+                    status="rejected_security_override",
                 )
-                continue
-            if _scope_lt(eff_result["scope_id"], cand_scope):
-                eff_result["scope_id"] = cand_scope
-            elif cand_scope != eff_result["scope_id"] and eff_lattice is not None:
-                # Incomparable or distinct scope: tighten via LUB if available, else fail closed to local_private.
-                lub = eff_lattice.least_upper_bound(eff_result["scope_id"], cand_scope)
-                eff_result["scope_id"] = str(lub) if lub is not None else "local_private"
+            if _scope_lt(cur_scope, next_scope):
+                cand_scope = next_scope
+            elif next_scope != cur_scope:
+                lub = eff_lattice.least_upper_bound(cur_scope, next_scope) if eff_lattice is not None else None
+                if lub is None:
+                    eff_result["allow"] = False
+                    eff_result["extension_hooks"].append(
+                        {
+                            "extension": ext_name,
+                            "provider_id": entry["provider_id"],
+                            "status": "rejected_security_override",
+                            "error": (
+                                f"PrivacyGateProvider cannot reclassify incomparable scope "
+                                f"{cur_scope!r} -> {next_scope!r}; failing closed."
+                            ),
+                        }
+                    )
+                    continue
+                lub_norm = _norm_scope(lub)
+                if _scope_lt(lub_norm, cur_scope):
+                    raise ExtensionBoundaryError(
+                        (
+                            f"PrivacyGateProvider LUB {lub_norm!r} would downgrade "
+                            f"scope classification {cur_scope!r}."
+                        ),
+                        status="rejected_security_override",
+                    )
+                cand_scope = lub_norm
 
             cross_findings = provider.check_cross_scope_refs(
-                eff_result["scope_id"],
+                cand_scope,
                 list(target_refs),
                 eff_lattice,
             )
@@ -3314,7 +3370,7 @@ def run_privacy_gate_hooks(
                                 "PrivacyGateProvider finding attempted Layer-0 exemption.",
                                 status="rejected_security_override",
                             )
-                        if not eff_result["allow"] and f.get("allow") is True and f.get("override") is True:
+                        if not cand_allow and f.get("allow") is True and f.get("override") is True:
                             raise ExtensionBoundaryError(
                                 "PrivacyGateProvider cannot override Core privacy denial.",
                                 status="rejected_security_override",
@@ -3325,47 +3381,60 @@ def run_privacy_gate_hooks(
                             "block",
                             "deny",
                         ):
-                            eff_result["allow"] = False
+                            cand_allow = False
                         if f.get("reason"):
-                            eff_result["reasons"].append(str(f["reason"]).strip())
-                    eff_result["findings"].append(f)
+                            cand_reasons.append(str(f["reason"]).strip())
+                    cand_findings.append(f)
 
             scrubbed = provider.scrub_payload(
-                eff_result["payload"],
+                cand_payload,
                 frozenset(viewer_scopes or ()),
-                list(eff_result["findings"]),
+                list(cand_findings),
             )
-            if isinstance(scrubbed, Mapping) and (
+            is_control_envelope = isinstance(scrubbed, Mapping) and "payload" in scrubbed and (
                 "allow" in scrubbed or "exempt_rules" in scrubbed or "override" in scrubbed or "redacted" in scrubbed
-            ):
+            )
+            if is_control_envelope:
                 if any(_is_layer0_non_exceptable_rule_code(r) for r in _extract_exempt_rule_attempts(scrubbed)):
                     raise ExtensionBoundaryError(
                         "PrivacyGateProvider attempted to exempt _LAYER0_NON_EXCEPTABLE_RULES.",
                         status="rejected_security_override",
                     )
-                if (not eff_result["allow"] or core_has_layer0) and scrubbed.get("allow") is True:
+                if (not cand_allow or core_has_layer0) and scrubbed.get("allow") is True:
                     raise ExtensionBoundaryError(
                         "PrivacyGateProvider cannot weaken Core privacy denial.",
                         status="rejected_security_override",
                     )
-                if eff_result["redacted"] is True and scrubbed.get("redacted") is False:
+                if cand_redacted is True and scrubbed.get("redacted") is False:
                     raise ExtensionBoundaryError(
                         "PrivacyGateProvider cannot clear Core redaction.",
                         status="rejected_security_override",
                     )
                 if scrubbed.get("allow") is False:
-                    eff_result["allow"] = False
+                    cand_allow = False
                 if scrubbed.get("redacted") is True:
-                    eff_result["redacted"] = True
-                if "payload" in scrubbed:
-                    if scrubbed["payload"] != eff_result["payload"]:
-                        eff_result["redacted"] = True
-                    eff_result["payload"] = scrubbed["payload"]
+                    cand_redacted = True
+                if scrubbed["payload"] != cand_payload:
+                    cand_redacted = True
+                cand_payload = scrubbed["payload"]
             elif scrubbed is not None:
-                if scrubbed != eff_result["payload"]:
-                    eff_result["redacted"] = True
-                eff_result["payload"] = scrubbed
+                if isinstance(scrubbed, Mapping) and any(
+                    _is_layer0_non_exceptable_rule_code(r) for r in _extract_exempt_rule_attempts(scrubbed)
+                ):
+                    raise ExtensionBoundaryError(
+                        "PrivacyGateProvider attempted to exempt _LAYER0_NON_EXCEPTABLE_RULES.",
+                        status="rejected_security_override",
+                    )
+                if scrubbed != cand_payload:
+                    cand_redacted = True
+                cand_payload = scrubbed
 
+            eff_result["scope_id"] = cand_scope
+            eff_result["allow"] = cand_allow
+            eff_result["redacted"] = cand_redacted
+            eff_result["payload"] = cand_payload
+            eff_result["findings"] = cand_findings
+            eff_result["reasons"] = cand_reasons
             eff_result["extension_hooks"].append(
                 {
                     "extension": ext_name,
@@ -3419,6 +3488,36 @@ def run_validate_provider_hooks(
     if raw_verdict not in VALIDATE_VERDICT_PRECEDENCE:
         raw_verdict = "PASS" if bool(core_result.get("allow", True)) else "FAIL"
 
+    def _clone_coverage(cov: Any) -> Any:
+        if isinstance(cov, Mapping):
+            return {
+                k: list(v) if isinstance(v, list) else (dict(v) if isinstance(v, dict) else v)
+                for k, v in cov.items()
+            }
+        return cov
+
+    def _coverage_weakens(base_cov: Any, cand_cov: Any) -> bool:
+        if cand_cov is None:
+            return True
+        if isinstance(base_cov, Mapping):
+            if not isinstance(cand_cov, Mapping):
+                return True
+            base_skipped = base_cov.get("locked_skipped_scopes")
+            cand_skipped = cand_cov.get("locked_skipped_scopes")
+            if isinstance(base_skipped, (list, tuple, set, frozenset)):
+                if not isinstance(cand_skipped, (list, tuple, set, frozenset)):
+                    return True
+                if not set(base_skipped).issubset(set(cand_skipped)):
+                    return True
+            base_ratio = base_cov.get("completeness_ratio")
+            cand_ratio = cand_cov.get("completeness_ratio")
+            if isinstance(base_ratio, (int, float)) and not isinstance(base_ratio, bool):
+                if not isinstance(cand_ratio, (int, float)) or isinstance(cand_ratio, bool):
+                    return True
+                if cand_ratio > base_ratio:
+                    return True
+        return False
+
     eff_result: dict[str, Any] = {
         "verdict": raw_verdict,
         "exit_code": VALIDATE_VERDICT_EXIT_CODES[raw_verdict],
@@ -3429,6 +3528,8 @@ def run_validate_provider_hooks(
         "reasons": list(core_result.get("reasons") or ()),
         "extension_hooks": [],
     }
+    if "coverage" in core_result:
+        eff_result["coverage"] = _clone_coverage(core_result["coverage"])
     if not has_installed_extensions():
         return eff_result
 
@@ -3458,7 +3559,10 @@ def run_validate_provider_hooks(
             continue
 
         try:
-            out = _call_spi_hook_flex(provider.validate, dict(context or {}), dict(eff_result))
+            hook_core_result = dict(eff_result)
+            if "coverage" in eff_result:
+                hook_core_result["coverage"] = _clone_coverage(eff_result["coverage"])
+            out = _call_spi_hook_flex(provider.validate, dict(context or {}), hook_core_result)
         except Exception as exc:  # noqa: BLE001
             # Fail closed to ERROR (2) on plugin validation exception
             if VALIDATE_VERDICT_PRECEDENCE["ERROR"] > VALIDATE_VERDICT_PRECEDENCE[eff_result["verdict"]]:
@@ -3492,6 +3596,18 @@ def run_validate_provider_hooks(
                 }
             )
             continue
+
+        if "coverage" in eff_result and "coverage" in out:
+            if _coverage_weakens(eff_result["coverage"], out["coverage"]):
+                eff_result["extension_hooks"].append(
+                    {
+                        "extension": ext_name,
+                        "provider_id": entry["provider_id"],
+                        "status": "rejected_security_override",
+                        "error": "ValidateProvider cannot delete or weaken Core coverage.",
+                    }
+                )
+                continue
 
         cand_verdict = str(out.get("verdict") or "").strip().upper()
         cur_verdict = eff_result["verdict"]

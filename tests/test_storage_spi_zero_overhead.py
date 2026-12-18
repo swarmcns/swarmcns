@@ -294,6 +294,51 @@ def test_persistence_ratchet_unkeyed_cache_detection(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_persistence_ratchet_detects_io_open_and_aliased_os_shutil(tmp_path: Path) -> None:
+    bad_repo = _make_synthetic_repo(
+        tmp_path,
+        {
+            "framework/io_open_mod.py": (
+                "import io\n"
+                "def f(p):\n"
+                "    return io.open(p, 'r')\n"
+            ),
+            "framework/from_io_open_mod.py": (
+                "from io import open as io_open\n"
+                "def f(p):\n"
+                "    return io_open(p, 'r')\n"
+            ),
+            "framework/from_os_unlink_mod.py": (
+                "from os import unlink\n"
+                "def f(p):\n"
+                "    unlink(p)\n"
+            ),
+            "framework/alias_os_mod.py": (
+                "import os as _os\n"
+                "def f(a, b):\n"
+                "    _os.replace(a, b)\n"
+            ),
+            "framework/alias_shutil_mod.py": (
+                "import shutil as sh\n"
+                "def f(a, b):\n"
+                "    sh.move(a, b)\n"
+            ),
+        },
+    )
+    errors: list[str] = []
+    inv.check_storage_spi_persistence_ratchet(errors, repo_root=bad_repo)
+    for mod in (
+        "framework/io_open_mod.py",
+        "framework/from_io_open_mod.py",
+        "framework/from_os_unlink_mod.py",
+        "framework/alias_os_mod.py",
+        "framework/alias_shutil_mod.py",
+    ):
+        assert any("raw-IO ratchet violation" in e and mod in e for e in errors), (
+            f"Expected raw-IO violation for {mod}, got {errors}"
+        )
+
+
 def test_lock_ordering_passes_on_real_repo() -> None:
     errors: list[str] = []
     inv.check_lock_ordering(errors, repo_root=ROOT)
@@ -363,6 +408,73 @@ def test_lock_ordering_allows_valid_repo_claim_to_epic_and_board_mutex(tmp_path:
     assert errors == []
 
 
+def test_lock_ordering_async_with_and_enter_context_bypass(tmp_path: Path) -> None:
+    repo = _make_synthetic_repo(
+        tmp_path,
+        {
+            "framework/bad_async_and_ec.py": (
+                "import contextlib\n"
+                "async def bad_async_nested(ep1, ep2):\n"
+                "    async with epic_lock(ep1):\n"
+                "        async with epic_lock(ep2):\n"
+                "            pass\n"
+                "async def bad_async_mixed(ep1, leases):\n"
+                "    async with epic_lock(ep1):\n"
+                "        with leases.acquire_mutex('m', scope='epic'):\n"
+                "            pass\n"
+                "def bad_ec_epic(ep):\n"
+                "    with contextlib.ExitStack() as stack:\n"
+                "        stack.enter_context(epic_lock(ep))\n"
+                "def bad_ec_mutex_pos(leases):\n"
+                "    with contextlib.ExitStack() as stack:\n"
+                "        stack.enter_context(leases.acquire_mutex('m', 'epic'))\n"
+                "def bad_ec_mutex_kw(leases):\n"
+                "    with contextlib.ExitStack() as stack:\n"
+                "        stack.enter_context(leases.acquire_mutex('m', scope='epic'))\n"
+            ),
+            "framework/good_multi_mount.py": (
+                "import contextlib\n"
+                "def acquire_multi_mount_mutexes(epics, leases):\n"
+                "    with contextlib.ExitStack() as stack:\n"
+                "        for ep in epics:\n"
+                "            stack.enter_context(epic_lock(ep))\n"
+                "        stack.enter_context(leases.acquire_mutex('m', scope='epic'))\n"
+            ),
+        },
+    )
+    errors: list[str] = []
+    inv.check_lock_ordering(errors, repo_root=repo)
+    assert any("Nested same-kind lock (epic_lock -> epic_lock)" in e and "bad_async_and_ec.py:4" in e for e in errors)
+    assert any("Nested same-kind lock (epic_lock -> epic_lock)" in e and "bad_async_and_ec.py:8" in e for e in errors)
+    assert any("enter_context(epic_lock(...))" in e and "bad_async_and_ec.py:12" in e for e in errors)
+    assert any("enter_context(acquire_mutex(...))" in e and "bad_async_and_ec.py:15" in e for e in errors)
+    assert any("enter_context(acquire_mutex(...))" in e and "bad_async_and_ec.py:18" in e for e in errors)
+    assert not any("good_multi_mount.py" in e for e in errors)
+
+
+def test_lean_exporter_prints_repo_relative_paths(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(exporter, "check_lean_files", lambda _out_dir: [])
+    rc = exporter.main(["--check", "--output-dir", str(LEAN_DIR)])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "formal/lean" in out
+    assert "/Users/" not in out
+    assert "/home/" not in out
+    assert str(ROOT) not in out
+
+    monkeypatch.setattr(exporter, "write_lean_files", lambda out_dir: [out_dir / "CnsFormal" / "Demo.lean"])
+    rc_w = exporter.main(["--write", "--output-dir", str(LEAN_DIR)])
+    assert rc_w == 0
+    out_w = capsys.readouterr().out
+    assert "formal/lean/CnsFormal/Demo.lean" in out_w
+    assert "/Users/" not in out_w
+    assert "/home/" not in out_w
+    assert str(ROOT) not in out_w
+
+
 # ---------------------------------------------------------------------------
 # 4. Lean 4 Matrices & Python Parity (SpiPluginMonotonicGateMatrix + MultiScopeVisibilityMatrix)
 # ---------------------------------------------------------------------------
@@ -422,6 +534,7 @@ def test_multi_scope_visibility_matrix_160_parity_and_invariants() -> None:
         "incomparable_hebbian_never_allows",
         "incomparable_cross_ref_always_denies_priv06",
         "incomparable_cross_ref_never_allows",
+        "ungranted_incomparable_bm25_denies_bleed",
         "gate_exhaustive_coverage",
     ):
         assert re.search(rf"\btheorem\s+{re.escape(thm)}\b", lean_txt), f"Missing theorem {thm}"

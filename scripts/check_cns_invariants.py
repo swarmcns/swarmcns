@@ -567,15 +567,38 @@ def check_lock_ordering(
             class LockVisitor(ast.NodeVisitor):
                 def __init__(self) -> None:
                     self.active_locks: list[str] = []
+                    self.func_stack: list[str] = []
+                    self.direct_enter_context_epic_locks: list[tuple[int, str]] = []
+
+                def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+                    self.func_stack.append(node.name)
+                    self.generic_visit(node)
+                    self.func_stack.pop()
+
+                def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+                    self.func_stack.append(node.name)
+                    self.generic_visit(node)
+                    self.func_stack.pop()
 
                 def visit_Call(self, node: ast.Call) -> None:
-                    if _call_name(node) == "acquire_mutex":
+                    cname = _call_name(node)
+                    if cname == "acquire_mutex":
                         _mapped, err_msg = _resolve_acquire_mutex_scope(node)
                         if err_msg is not None:
                             errors.append(f"{err_msg} in {rel}:{node.lineno}")
+                    elif cname == "enter_context" and node.args and isinstance(node.args[0], ast.Call):
+                        inner = node.args[0]
+                        inner_name = _call_name(inner)
+                        is_epic_ctx = inner_name == "epic_lock"
+                        if not is_epic_ctx and inner_name == "acquire_mutex":
+                            mapped, _err = _resolve_acquire_mutex_scope(inner)
+                            is_epic_ctx = mapped == "epic_lock"
+                        in_multi_mount_helper = bool(self.func_stack) and self.func_stack[-1] == "acquire_multi_mount_mutexes"
+                        if is_epic_ctx and not in_multi_mount_helper:
+                            self.direct_enter_context_epic_locks.append((node.lineno, inner_name))
                     self.generic_visit(node)
 
-                def visit_With(self, node: ast.With) -> None:
+                def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
                     entered: list[str] = []
                     for item in node.items:
                         lk = _lock_kind(item)
@@ -598,7 +621,26 @@ def check_lock_ordering(
                     for _ in entered:
                         self.active_locks.pop()
 
-            LockVisitor().visit(tree)
+                visit_AsyncWith = visit_With
+
+            visitor = LockVisitor()
+            visitor.visit(tree)
+            ec_ceiling = _LEGACY_ENTER_CONTEXT_EPIC_LOCK_DEBT.get(rel, 0)
+            if len(visitor.direct_enter_context_epic_locks) > ec_ceiling:
+                for lineno, inner_name in visitor.direct_enter_context_epic_locks[ec_ceiling:]:
+                    errors.append(
+                        f"Direct enter_context({inner_name}(...)) outside acquire_multi_mount_mutexes() in {rel}:{lineno}"
+                    )
+
+
+# Pre-existing sorted multi-epic ExitStack call sites predating acquire_multi_mount_mutexes().
+# Monotonic ratchet: ceiling may only decrease as sites migrate to the centralized helper.
+_LEGACY_ENTER_CONTEXT_EPIC_LOCK_DEBT: dict[str, int] = {
+    "framework/cns_backlog.py": 1,
+    "framework/cns_control.py": 1,
+    "framework/cns_intake.py": 2,
+    "framework/epic.py": 3,
+}
 
 
 _STORAGE_SPI_RAW_IO_EXEMPT: frozenset[str] = frozenset({
@@ -812,7 +854,6 @@ _NON_PATH_OPEN_OWNERS: frozenset[str] = frozenset({
     "gzip",
     "bz2",
     "lzma",
-    "io",
     "urllib",
 })
 _ATOMIC_WRITE_FUNCS: frozenset[str] = frozenset({
@@ -824,17 +865,23 @@ _ATOMIC_WRITE_FUNCS: frozenset[str] = frozenset({
 _CACHE_VIEWER_TOKENS: tuple[str, ...] = ("viewer", "scope", "clearance", "visible")
 
 
-def _is_raw_io_call(node: ast.Call) -> bool:
+def _is_raw_io_call(
+    node: ast.Call,
+    *,
+    os_mod_aliases: frozenset[str] = frozenset({"os"}),
+    shutil_mod_aliases: frozenset[str] = frozenset({"shutil"}),
+    raw_io_func_aliases: frozenset[str] = frozenset(),
+) -> bool:
     fn = node.func
     if isinstance(fn, ast.Name):
-        return fn.id == "open"
+        return fn.id == "open" or fn.id in raw_io_func_aliases
     if isinstance(fn, ast.Attribute):
         attr = fn.attr
         owner = fn.value.id if isinstance(fn.value, ast.Name) else ""
         owner_attr = fn.value.attr if isinstance(fn.value, ast.Attribute) else ""
-        if owner == "os" and attr in _RAW_OS_IO_FUNCS:
+        if owner in os_mod_aliases and attr in _RAW_OS_IO_FUNCS:
             return True
-        if owner == "shutil" and attr in _RAW_SHUTIL_IO_FUNCS:
+        if owner in shutil_mod_aliases and attr in _RAW_SHUTIL_IO_FUNCS:
             return True
         if attr in _RAW_PATH_IO_METHODS:
             if attr == "open" and (
@@ -1009,21 +1056,49 @@ def check_storage_spi_persistence_ratchet(
             sqlite_connect_lines: list[int] = []
             sqlite_mod_aliases: set[str] = {"sqlite3"}
             sqlite_connect_aliases: set[str] = set()
+            os_mod_aliases: set[str] = {"os"}
+            shutil_mod_aliases: set[str] = {"shutil"}
+            raw_io_func_aliases: set[str] = set()
 
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
                         if alias.name == "sqlite3":
                             sqlite_mod_aliases.add(alias.asname or "sqlite3")
-                elif isinstance(node, ast.ImportFrom) and node.module == "sqlite3":
-                    for alias in node.names:
-                        if alias.name == "connect":
-                            sqlite_connect_aliases.add(alias.asname or "connect")
+                        elif alias.name == "os":
+                            os_mod_aliases.add(alias.asname or "os")
+                        elif alias.name == "shutil":
+                            shutil_mod_aliases.add(alias.asname or "shutil")
+                elif isinstance(node, ast.ImportFrom):
+                    if node.module == "sqlite3":
+                        for alias in node.names:
+                            if alias.name == "connect":
+                                sqlite_connect_aliases.add(alias.asname or "connect")
+                    elif node.module == "os":
+                        for alias in node.names:
+                            if alias.name in _RAW_OS_IO_FUNCS:
+                                raw_io_func_aliases.add(alias.asname or alias.name)
+                    elif node.module == "shutil":
+                        for alias in node.names:
+                            if alias.name in _RAW_SHUTIL_IO_FUNCS:
+                                raw_io_func_aliases.add(alias.asname or alias.name)
+                    elif node.module == "io":
+                        for alias in node.names:
+                            if alias.name == "open":
+                                raw_io_func_aliases.add(alias.asname or alias.name)
 
+            os_aliases_frozen = frozenset(os_mod_aliases)
+            shutil_aliases_frozen = frozenset(shutil_mod_aliases)
+            raw_io_aliases_frozen = frozenset(raw_io_func_aliases)
             for node in ast.walk(tree):
                 if not isinstance(node, ast.Call):
                     continue
-                if _is_raw_io_call(node):
+                if _is_raw_io_call(
+                    node,
+                    os_mod_aliases=os_aliases_frozen,
+                    shutil_mod_aliases=shutil_aliases_frozen,
+                    raw_io_func_aliases=raw_io_aliases_frozen,
+                ):
                     raw_io_count += 1
                 if _is_atomic_write_call(node):
                     atomic_count += 1

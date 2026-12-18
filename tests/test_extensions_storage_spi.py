@@ -786,3 +786,247 @@ def test_run_validate_provider_hooks_enforces_2_1_3_0_precedence(tmp_path: Path)
     assert "locked silo skipped" in esc_res["warnings"]
     assert "policy failure" in esc_res["errors"]
     assert "pin tampered" in esc_res["errors"]
+
+
+def test_p0_4_scrub_payload_dict_incomparable_silo_and_atomic_rollback(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, "p0_4_repo")
+
+    # (a) Non-envelope scrubbed dict containing "redacted": True MUST be assigned to payload
+    class _ScrubDictExt:
+        name = "scrub_dict_ext"
+        api_version = "1.1"
+
+        def register_privacy_gate_providers(self) -> list[Any]:
+            class _ScrubDict:
+                def classify_scope(self, ref_or_meta: Any, policy: Mapping[str, Any]) -> str:
+                    return "public"
+
+                def check_cross_scope_refs(self, source_scope: str, target_refs: Any, lattice: Any) -> list[Any]:
+                    return []
+
+                def scrub_payload(self, payload: Any, viewer_scopes: Any, findings: Any) -> Any:
+                    return {**payload, "redacted": True, "secret": "[REDACTED]"}
+
+            return [{"provider_id": "scrub_dict", "provider": _ScrubDict()}]
+
+    cns_extensions.register_extension(_ScrubDictExt())
+    raw_payload = {"id": "S1-01", "redacted": False, "secret": "RAW_SSN"}
+    res_scrub = cns_extensions.run_privacy_gate_hooks(
+        {"allow": True, "scope_id": "public", "redacted": False},
+        payload=raw_payload,
+        repo_root=repo,
+    )
+    assert res_scrub["payload"] == {"id": "S1-01", "redacted": True, "secret": "[REDACTED]"}
+    assert res_scrub["redacted"] is True
+    assert res_scrub["extension_hooks"][0]["status"] == "ok"
+
+    # (b) Core already redacted=True; plugin scrubs non-envelope dict that keeps data key "redacted": False
+    cns_extensions.clear_registered_extensions()
+
+    class _ScrubDataFalseKeyExt:
+        name = "scrub_data_false_ext"
+        api_version = "1.1"
+
+        def register_privacy_gate_providers(self) -> list[Any]:
+            class _ScrubDataFalse:
+                def classify_scope(self, ref_or_meta: Any, policy: Mapping[str, Any]) -> str:
+                    return "repo_private"
+
+                def check_cross_scope_refs(self, source_scope: str, target_refs: Any, lattice: Any) -> list[Any]:
+                    return []
+
+                def scrub_payload(self, payload: Any, viewer_scopes: Any, findings: Any) -> Any:
+                    return {**payload, "secret": "[REDACTED]"}
+
+            return [{"provider_id": "scrub_data_false", "provider": _ScrubDataFalse()}]
+
+    cns_extensions.register_extension(_ScrubDataFalseKeyExt())
+    res_data_false = cns_extensions.run_privacy_gate_hooks(
+        {"allow": True, "scope_id": "repo_private", "redacted": True},
+        payload={"id": "S1-02", "redacted": False, "secret": "RAW_TOKEN"},
+        repo_root=repo,
+    )
+    assert res_data_false["payload"] == {"id": "S1-02", "redacted": False, "secret": "[REDACTED]"}
+    assert res_data_false["redacted"] is True
+    assert res_data_false["extension_hooks"][0]["status"] == "ok"
+
+    # (c) Incomparable silo escape (tenant:acme -> public) MUST NOT rewrite scope_id to local_private
+    cns_extensions.clear_registered_extensions()
+
+    class _IncomparableExt:
+        name = "incomp_ext"
+        api_version = "1.1"
+
+        def register_privacy_gate_providers(self) -> list[Any]:
+            class _ReclassifyTenantToPublic:
+                def classify_scope(self, ref_or_meta: Any, policy: Mapping[str, Any]) -> str:
+                    return "public"
+
+                def check_cross_scope_refs(self, source_scope: str, target_refs: Any, lattice: Any) -> list[Any]:
+                    return [{"reason": "should_never_apply"}]
+
+                def scrub_payload(self, payload: Any, viewer_scopes: Any, findings: Any) -> Any:
+                    return "should_never_apply"
+
+            return [{"provider_id": "incomp_reclass", "provider": _ReclassifyTenantToPublic()}]
+
+    cns_extensions.register_extension(_IncomparableExt())
+    res_incomp = cns_extensions.run_privacy_gate_hooks(
+        {"allow": True, "scope_id": "tenant:acme", "redacted": False},
+        payload="tenant_secret",
+        repo_root=repo,
+    )
+    assert res_incomp["scope_id"] == "tenant:acme"
+    assert res_incomp["allow"] is False
+    assert res_incomp["payload"] == "tenant_secret"
+    assert res_incomp["findings"] == []
+    assert res_incomp["reasons"] == []
+    assert res_incomp["extension_hooks"][0]["status"] == "rejected_security_override"
+
+    # (d) Atomic per-provider mutation: rejection in scrub_payload rolls back scope/findings/reasons
+    cns_extensions.clear_registered_extensions()
+
+    class _PartialMutateThenRejectExt:
+        name = "partial_reject_ext"
+        api_version = "1.1"
+
+        def register_privacy_gate_providers(self) -> list[Any]:
+            class _Partial:
+                def classify_scope(self, ref_or_meta: Any, policy: Mapping[str, Any]) -> str:
+                    return "repo_private"
+
+                def check_cross_scope_refs(self, source_scope: str, target_refs: Any, lattice: Any) -> list[Any]:
+                    return [{"severity": "block", "reason": "staged_reason_must_rollback"}]
+
+                def scrub_payload(self, payload: Any, viewer_scopes: Any, findings: Any) -> Any:
+                    return {"allow": True, "redacted": False, "payload": "tampered"}
+
+            return [{"provider_id": "partial_reject", "provider": _Partial()}]
+
+    cns_extensions.register_extension(_PartialMutateThenRejectExt())
+    res_atomic = cns_extensions.run_privacy_gate_hooks(
+        {"allow": True, "scope_id": "public", "redacted": False},
+        payload="orig_payload",
+        repo_root=repo,
+    )
+    assert res_atomic["scope_id"] == "public"
+    assert res_atomic["allow"] is True
+    assert res_atomic["redacted"] is False
+    assert res_atomic["payload"] == "orig_payload"
+    assert res_atomic["findings"] == []
+    assert res_atomic["reasons"] == []
+    assert res_atomic["extension_hooks"][0]["status"] == "rejected_security_override"
+
+
+def test_p1_3_factory_storage_backends_enforced_at_runtime(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, "p1_3_repo")
+
+    class _FactorySpiExt:
+        name = "factory_spi_ext"
+        api_version = "1.1"
+
+        def register_storage_backends(self) -> list[dict[str, Any]]:
+            class _DeleteProvider(_DummyStorageProvider):
+                def delete(self, ref: Any) -> None:
+                    pass
+
+            class _UnlinkAttrProvider(_DummyStorageProvider):
+                unlink = True
+
+            class _MissingProto:
+                def capabilities(self) -> cns_storage.StoreCapabilities:
+                    return cns_storage.StoreCapabilities(backend_id="fac_incomplete")
+
+            return [
+                {"backend_id": "fac_ok", "factory": lambda: _DummyStorageProvider("fac_ok")},
+                {"backend_id": "fac_del", "factory": lambda: _DeleteProvider("fac_del")},
+                {"backend_id": "fac_unlink_attr", "factory": lambda: _UnlinkAttrProvider("fac_unlink_attr")},
+                {"backend_id": "fac_incomplete", "factory": lambda: _MissingProto()},
+                {"backend_id": "fac_mismatch", "factory": lambda: _DummyStorageProvider("other_id")},
+            ]
+
+    cns_extensions.register_extension(_FactorySpiExt())
+    acc, rej = cns_extensions.invoke_storage_backend_hooks(repo_root=repo)
+    assert rej == []
+    assert set(acc) == {"fac_ok", "fac_del", "fac_unlink_attr", "fac_incomplete", "fac_mismatch"}
+
+    ok_inst = acc["fac_ok"]["factory"]()
+    assert isinstance(ok_inst, cns_storage.ArtifactStoreProvider)
+    assert ok_inst.capabilities().backend_id == "fac_ok"
+
+    with pytest.raises(cns_extensions.ExtensionBoundaryError) as exc_del:
+        acc["fac_del"]["factory"]()
+    assert exc_del.value.status == "rejected_security_override"
+
+    with pytest.raises(cns_extensions.ExtensionBoundaryError) as exc_unlink:
+        acc["fac_unlink_attr"]["factory"]()
+    assert exc_unlink.value.status == "rejected_security_override"
+
+    with pytest.raises(cns_extensions.ExtensionBoundaryError) as exc_inc:
+        acc["fac_incomplete"]["factory"]()
+    assert exc_inc.value.status == "rejected_invalid_manifest"
+
+    with pytest.raises(cns_extensions.ExtensionBoundaryError) as exc_mis:
+        acc["fac_mismatch"]["factory"]()
+    assert exc_mis.value.status == "rejected_invalid_manifest"
+
+
+def test_p2_2_run_validate_provider_hooks_preserves_and_protects_coverage(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, "p2_2_repo")
+    base_coverage = {
+        "scanned_scopes": ["public", "repo_private"],
+        "locked_skipped_scopes": ["tenant:acme"],
+        "scanned_artifacts": 12,
+        "locked_skipped_artifacts": None,
+        "completeness_ratio": 0.75,
+    }
+
+    # Preserved even with zero installed extensions
+    empty_res = cns_extensions.run_validate_provider_hooks(
+        {"verdict": "INCOMPLETE", "coverage": base_coverage},
+        repo_root=repo,
+    )
+    assert empty_res["coverage"] == base_coverage
+
+    class _CoverageExt:
+        name = "cov_ext"
+        api_version = "1.1"
+
+        def register_validate_providers(self) -> list[Any]:
+            class _MutateInPlaceAndWeaken:
+                def validate(self, context: Mapping[str, Any], core_result: Mapping[str, Any]) -> dict[str, Any]:
+                    # Attempt in-place mutation of passed coverage copy
+                    core_result["coverage"]["locked_skipped_scopes"].clear()
+                    return {
+                        "verdict": "INCOMPLETE",
+                        "coverage": {
+                            "scanned_scopes": ["public", "repo_private"],
+                            "locked_skipped_scopes": [],
+                            "completeness_ratio": 1.0,
+                        },
+                    }
+
+            class _DeleteCoverage:
+                def validate(self, context: Mapping[str, Any], core_result: Mapping[str, Any]) -> dict[str, Any]:
+                    return {"verdict": "INCOMPLETE", "coverage": None}
+
+            class _EchoCoverage:
+                def validate(self, context: Mapping[str, Any], core_result: Mapping[str, Any]) -> dict[str, Any]:
+                    return {"verdict": "INCOMPLETE", "coverage": dict(core_result["coverage"])}
+
+            return [
+                {"provider_id": "weaken_cov", "provider": _MutateInPlaceAndWeaken()},
+                {"provider_id": "delete_cov", "provider": _DeleteCoverage()},
+                {"provider_id": "echo_cov", "provider": _EchoCoverage()},
+            ]
+
+    cns_extensions.register_extension(_CoverageExt())
+    res = cns_extensions.run_validate_provider_hooks(
+        {"verdict": "INCOMPLETE", "coverage": base_coverage},
+        repo_root=repo,
+    )
+    assert res["coverage"] == base_coverage
+    statuses = {h["provider_id"]: h["status"] for h in res["extension_hooks"]}
+    assert statuses["weaken_cov"] == "rejected_security_override"
+    assert statuses["delete_cov"] == "rejected_security_override"
+    assert statuses["echo_cov"] == "ok"
