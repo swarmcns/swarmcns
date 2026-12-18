@@ -7298,6 +7298,21 @@ _SOURCE_ID_KIND_RE = re.compile(r"[^a-z0-9_-]+")
 _SOURCE_ID_REF_RE = re.compile(r"[^A-Za-z0-9._/-]+")
 _SOURCE_ID_MULTI_DASH_RE = re.compile(r"-{2,}")
 _SOURCE_ID_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_SOURCE_ID_REV_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _normalize_source_id_revision(raw: str) -> str:
+    """Validate and normalize a colon-free revision token for ``format_source_id()``."""
+    cand = str(raw or "").strip()
+    if not cand:
+        return ""
+    if ":" in cand or ".." in cand or not _SOURCE_ID_REV_TOKEN_RE.fullmatch(cand):
+        raise ValueError(
+            f"Invalid source_id revision token {raw!r}: must be colon-free and match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$"
+        )
+    if _SOURCE_ID_SHA_RE.fullmatch(cand):
+        return cand[:7].lower()
+    return cand
 
 
 def format_source_id(
@@ -7307,12 +7322,17 @@ def format_source_id(
     *,
     repo_id: str | None = None,
     git_sha: str | None = None,
+    revision: str | None = None,
+    changeset_provider: Any = None,
     redact_ref: bool = False,
 ) -> str:
-    """Return a compact, PRIV-06-safe provenance stamp: ``<repo_id>@<short_sha>:<artifact>``.
+    """Return a compact, PRIV-06-safe provenance stamp: ``<repo_id>@<rev>:<artifact>``.
 
-    Never emits absolute filesystem paths, home directories, or private card
-    identifiers (when ``redact_ref=True`` or ``artifact_ref`` is omitted).
+    Emits Git short SHAs on Git mounts and colon-free revision tokens (for
+    example ``rev-42`` from :class:`ChangeSetProvider`) on non-Git mounts
+    instead of bare ``nogit``. Never emits absolute filesystem paths, home
+    directories, or private card identifiers (when ``redact_ref=True`` or
+    ``artifact_ref`` is omitted).
     """
     resolved_root: Path | None = None
     if repo_root is not None:
@@ -7337,7 +7357,19 @@ def format_source_id(
     raw_sha = str(git_sha or "").strip()
     if _SOURCE_ID_SHA_RE.match(raw_sha):
         clean_sha = raw_sha[:7].lower()
-    elif resolved_root is not None:
+    elif revision is not None and str(revision).strip():
+        clean_sha = _normalize_source_id_revision(str(revision))
+    elif changeset_provider is not None:
+        try:
+            avail_fn = getattr(changeset_provider, "is_available", None)
+            is_avail = bool(avail_fn()) if callable(avail_fn) else True
+            if is_avail:
+                head_cand = changeset_provider.resolve_base_revision("HEAD")
+                if isinstance(head_cand, str) and head_cand.strip():
+                    clean_sha = _normalize_source_id_revision(head_cand)
+        except Exception:  # noqa: BLE001
+            clean_sha = ""
+    if not clean_sha and resolved_root is not None:
         try:
             proc = subprocess.run(
                 ["git", "-C", str(resolved_root), "rev-parse", "--short=7", "HEAD"],

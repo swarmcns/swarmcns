@@ -8,7 +8,7 @@
 
 #### Stream (no stream)
 
-- [S3-03](../work/S3-03.md) — Cross-Silo Content-Hash Ingest, PRIV-06 Lattice Edges, and Per-Scope Hebbian Noninterference · gate G3-RECALL-ISOLATION
+- [S4-01](../work/S4-01.md) — PrivacyGateProvider, ValidateProvider, Tri-State Exit Codes, Touched-Scope Decidability, and Lean 4 Proof · gate G4-GOV-E2E
 
 ## In progress
 
@@ -30,19 +30,17 @@ All 4 cards on this gate are done or dropped.
 
 ### G3-RECALL-ISOLATION
 
-Open cards on this gate: 2 of 5; open cards upstream of them: 0.
-
-Longest open chain (1 cards): S3-03 (todo)
+All 5 cards on this gate are done or dropped.
 
 ### G4-GOV-E2E
 
-Open cards on this gate: 3 of 3; open cards upstream of them: 2.
+Open cards on this gate: 3 of 3; open cards upstream of them: 0.
 
-Longest open chain (4 cards): S3-05 (todo) → S4-01 (todo) → S4-02 (todo) → S4-03 (todo)
+Longest open chain (3 cards): S4-01 (todo) → S4-02 (todo) → S4-03 (todo)
 
 ### Longest open chain overall
 
-4 cards: S3-05 (todo) → S4-01 (todo) → S4-02 (todo) → S4-03 (todo)
+3 cards: S4-01 (todo) → S4-02 (todo) → S4-03 (todo)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -52,18 +50,11 @@ graph TD
   classDef in_progress fill:#dbeafe,stroke:#1d4ed8
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
-  subgraph stage_S3 [S3]
-    S3_03["S3-03 · Cross-Silo Content-Hash Ingest, PRIV-06 Lattice Edges, and…"]:::todo
-    S3_05["S3-05 · Resolve Exported source_id Stamps for Freshness Across Git…"]:::todo
-  end
   subgraph stage_S4 [S4]
     S4_01["S4-01 · PrivacyGateProvider, ValidateProvider, Tri-State Exit Codes…"]:::todo
     S4_02["S4-02 · Scope-Isolated .cns-board/, Clearance-Matched @verifier, Me…"]:::todo
     S4_03["S4-03 · Assistant/14-Locale UI/Docs Sync, 50-Agent Multi-Backend Ch…"]:::todo
   end
-  S3_05 --> S4_01
   S4_01 --> S4_02
-  S3_03 --> S4_03
-  S3_05 --> S4_03
   S4_02 --> S4_03
 ```

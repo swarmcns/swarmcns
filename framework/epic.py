@@ -20673,6 +20673,13 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     pf_p.add_argument("--repo", type=Path, default=None, help="repository root")
     pf_p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
+    res_p = sub.add_parser("resolve", help="resolve an exported source_id provenance stamp for freshness across Git and non-Git mounts")
+    res_p.add_argument("source_id", help="exported source_id stamp (<repo_id>@<rev>:<artifact_kind>[/<artifact_ref>])")
+    res_p.add_argument("--mount", default="default", help="storage mount_id to resolve against (default: default)")
+    res_p.add_argument("--scopes", default=None, help="optional comma-separated scope filter (intersects with caller clearance)")
+    res_p.add_argument("--repo", type=Path, default=None, help="repository root")
+    res_p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+
     rpl = sub.add_parser("replay", help="compile a zero-CDN, zero-PII time-lapse HTML build movie and/or 1200x630 summary SVG card")
     rpl.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
     rpl.add_argument("--epic", action="append", default=[], help="epic folder or ID to include (repeatable; default: all public epics)")
@@ -23363,6 +23370,33 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(_cns_pf.format_preflight_text(pf_res))
             return int(pf_res.get("exit_code", 0 if pf_res.get("allow") else 2))
+        if args.cmd == "resolve":
+            import cns_source_resolve as _cns_res
+
+            res_repo = _resolve_cli_repo_root(getattr(args, "repo", None))
+            raw_scopes = getattr(args, "scopes", None)
+            scope_list = None
+            if raw_scopes is not None:
+                scope_list = [s.strip() for s in str(raw_scopes).split(",") if s.strip()]
+            try:
+                res_out = _cns_res.resolve_source_id(
+                    res_repo,
+                    args.source_id,
+                    scopes=scope_list,
+                    mount_id=str(getattr(args, "mount", None) or "default"),
+                )
+            except ValueError as exc:
+                err_payload = {"ok": False, "error": str(exc), "source_id": args.source_id}
+                if args.as_json:
+                    print(json.dumps(err_payload, indent=2))
+                else:
+                    print(f"ERROR: {exc}", file=sys.stderr)
+                return 2
+            if args.as_json:
+                print(json.dumps(res_out, indent=2))
+            else:
+                print(_cns_res.format_resolve_text(res_out))
+            return 0
         if args.cmd == "replay":
             import cns_replay as _eos_replay
 

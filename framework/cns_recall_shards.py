@@ -57,13 +57,17 @@ from typing import (
 
 if __package__:
     from .cns_storage import (
+        ArtifactEntry,
         ArtifactNotFoundError,
         ArtifactStoreProvider,
         DEFAULT_BACKEND,
         DEFAULT_MOUNT,
         DEFAULT_SCOPE_LATTICE,
+        Locked,
         ObjRef,
         PathEscapeError,
+        Readable,
+        Redacted,
         SCOPE_LOCAL_PRIVATE,
         SCOPE_PUBLIC,
         ScopeId,
@@ -78,13 +82,17 @@ if __package__:
     )
 else:  # pragma: no cover - direct framework/ import path
     from cns_storage import (  # type: ignore[no-redef]
+        ArtifactEntry,
         ArtifactNotFoundError,
         ArtifactStoreProvider,
         DEFAULT_BACKEND,
         DEFAULT_MOUNT,
         DEFAULT_SCOPE_LATTICE,
+        Locked,
         ObjRef,
         PathEscapeError,
+        Readable,
+        Redacted,
         SCOPE_LOCAL_PRIVATE,
         SCOPE_PUBLIC,
         ScopeId,
@@ -100,6 +108,7 @@ else:  # pragma: no cover - direct framework/ import path
 
 
 SHARD_SCHEMA_VERSION: str = "1"
+INGEST_META_PREFIX: str = "ingest_sig:"
 DEFAULT_RRF_K: int = 60
 MAX_QUERY_TOKENS: int = 12
 SQLITE_BUSY_TIMEOUT_MS: int = 5000
@@ -687,11 +696,26 @@ def _get_meta(conn: sqlite3.Connection, key: str, default: str = "") -> str:
 
 
 def init_shard_schema(conn: sqlite3.Connection, scope_id: ScopeId) -> None:
-    """Create all per-scope recall shard tables and validate scope binding."""
+    """Create all per-scope recall shard tables and validate scope binding.
+
+    Skips metadata writes and ``commit()`` when the schema and metadata are
+    already initialized so read-only shard opens leave disk files 100%
+    byte-for-byte immutable.
+    """
     valid = validate_scope_id(scope_id)
-    for stmt in _SHARD_CORE_DDL:
-        conn.execute(stmt)
-    fts_mode = _create_fts_tables(conn)
+    existing_tables = {
+        str(r[0])
+        for r in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')").fetchall()
+    }
+    schema_missing = not (set(SHARD_ROW_TABLES) <= existing_tables and set(SHARD_FTS_TABLES) <= existing_tables)
+    dirty = False
+    if schema_missing:
+        for stmt in _SHARD_CORE_DDL:
+            conn.execute(stmt)
+        fts_mode = _create_fts_tables(conn)
+        dirty = True
+    else:
+        fts_mode = _get_meta(conn, "fts_mode", "") or "fts5"
     existing_scope = _get_meta(conn, "scope_id", "")
     if existing_scope and existing_scope != valid:
         raise ScopeViolationError(
@@ -699,14 +723,21 @@ def init_shard_schema(conn: sqlite3.Connection, scope_id: ScopeId) -> None:
         )
     if not existing_scope:
         _set_meta(conn, "scope_id", valid)
-    _set_meta(conn, "schema_version", SHARD_SCHEMA_VERSION)
+        dirty = True
+    if _get_meta(conn, "schema_version", "") != SHARD_SCHEMA_VERSION:
+        _set_meta(conn, "schema_version", SHARD_SCHEMA_VERSION)
+        dirty = True
     if not _get_meta(conn, "fts_mode", ""):
         _set_meta(conn, "fts_mode", fts_mode)
+        dirty = True
     if not _get_meta(conn, "fts_docs_dirty", ""):
         _set_meta(conn, "fts_docs_dirty", "0")
+        dirty = True
     if not _get_meta(conn, "card_fts_dirty", ""):
         _set_meta(conn, "card_fts_dirty", "0")
-    conn.commit()
+        dirty = True
+    if dirty:
+        conn.commit()
 
 
 def is_fts_docs_dirty(conn: sqlite3.Connection) -> bool:
@@ -1680,6 +1711,348 @@ class SqliteRecallShardProvider:
         )
         conn.commit()
 
+    # --- Per-Doc Content-Hash Ingest Tracking & Full-Table Eviction (S3-03) ---
+
+    def get_ingest_state(
+        self,
+        scope_id: ScopeId,
+        *,
+        mode: ShardMode | None = None,
+    ) -> dict[str, dict[str, str]]:
+        """Return persisted ``{ref_uri: {doc_id, content_hash, version_token}}`` for ``scope_id``."""
+        valid = validate_scope_id(scope_id)
+        conn = self.open_shard(valid, mode=mode)
+        rows = conn.execute(
+            "SELECT key, value FROM shard_meta WHERE key LIKE ?",
+            (f"{INGEST_META_PREFIX}%",),
+        ).fetchall()
+        out: dict[str, dict[str, str]] = {}
+        for row in rows:
+            ref_uri = str(row["key"])[len(INGEST_META_PREFIX) :]
+            try:
+                parsed = json.loads(str(row["value"]))
+            except ValueError:
+                continue
+            if isinstance(parsed, dict):
+                out[ref_uri] = {
+                    "doc_id": str(parsed.get("doc_id") or ""),
+                    "content_hash": str(parsed.get("content_hash") or ""),
+                    "version_token": str(parsed.get("version_token") or ""),
+                }
+        return out
+
+    def set_ingest_state(
+        self,
+        scope_id: ScopeId,
+        ref_uri: str,
+        *,
+        doc_id: str,
+        content_hash: str,
+        version_token: str,
+        mode: ShardMode | None = None,
+    ) -> None:
+        """Persist per-doc ``(ref_uri, content_hash, version_token)`` in ``shard_meta``."""
+        valid = validate_scope_id(scope_id)
+        conn = self.open_shard(valid, mode=mode)
+        payload = json.dumps(
+            {
+                "doc_id": str(doc_id),
+                "ref_uri": str(ref_uri),
+                "content_hash": str(content_hash),
+                "version_token": str(version_token),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        _set_meta(conn, f"{INGEST_META_PREFIX}{ref_uri}", payload)
+        conn.commit()
+
+    def remove_ingest_state(
+        self,
+        scope_id: ScopeId,
+        ref_uri: str,
+        *,
+        mode: ShardMode | None = None,
+    ) -> str | None:
+        """Delete ``ingest_sig:<ref_uri>`` from ``shard_meta`` and return the prior ``doc_id``."""
+        valid = validate_scope_id(scope_id)
+        conn = self.open_shard(valid, mode=mode)
+        key = f"{INGEST_META_PREFIX}{ref_uri}"
+        row = conn.execute("SELECT value FROM shard_meta WHERE key = ?", (key,)).fetchone()
+        prior_doc_id: str | None = None
+        if row is not None:
+            try:
+                parsed = json.loads(str(row["value"]))
+                if isinstance(parsed, dict) and parsed.get("doc_id"):
+                    prior_doc_id = str(parsed["doc_id"])
+            except ValueError:
+                pass
+            conn.execute("DELETE FROM shard_meta WHERE key = ?", (key,))
+            conn.commit()
+        return prior_doc_id
+
+    def evict_doc_all_tables(
+        self,
+        scope_id: ScopeId,
+        doc_id: str,
+        *,
+        ref_uri: str | None = None,
+        card_path: str | None = None,
+        mode: ShardMode | None = None,
+    ) -> dict[str, int]:
+        """Immediately evict/tombstone ``doc_id`` across ALL tables inside ``scope_id``'s shard.
+
+        Does NOT inspect or mutate any other scope shard.
+        """
+        valid = validate_scope_id(scope_id)
+        conn = self.open_shard(valid, mode=mode)
+        counts: dict[str, int] = {}
+
+        counts["docs"] = conn.execute("DELETE FROM docs WHERE doc_id = ?", (doc_id,)).rowcount
+        counts["doc_meta"] = conn.execute("DELETE FROM doc_meta WHERE doc_id = ?", (doc_id,)).rowcount
+        counts["doc_chunks"] = conn.execute("DELETE FROM doc_chunks WHERE doc_id = ?", (doc_id,)).rowcount
+        counts["doc_vectors"] = conn.execute("DELETE FROM doc_vectors WHERE doc_id = ?", (doc_id,)).rowcount
+        if not is_fts_docs_dirty(conn):
+            counts["fts_docs"] = conn.execute("DELETE FROM fts_docs WHERE doc_id = ?", (doc_id,)).rowcount
+        else:
+            counts["fts_docs"] = 0
+
+        # Evict matching card_index / card_fts rows
+        card_match_paths = [p for p in (card_path, ref_uri, doc_id) if p]
+        card_rids: list[int] = []
+        if card_match_paths:
+            ph = ", ".join("?" for _ in card_match_paths)
+            rrows = conn.execute(
+                f"SELECT rid FROM card_index WHERE path IN ({ph}) OR uid = ?",
+                (*card_match_paths, doc_id),
+            ).fetchall()
+            card_rids = [int(r[0]) for r in rrows]
+        if card_rids:
+            rph = ", ".join("?" for _ in card_rids)
+            counts["card_index"] = conn.execute(
+                f"DELETE FROM card_index WHERE rid IN ({rph})",
+                tuple(card_rids),
+            ).rowcount
+            if not is_card_fts_dirty(conn):
+                counts["card_fts"] = conn.execute(
+                    f"DELETE FROM card_fts WHERE rowid IN ({rph})",
+                    tuple(card_rids),
+                ).rowcount
+            else:
+                counts["card_fts"] = 0
+            self._recompute_epic_counts_conn(conn, valid)
+        else:
+            counts["card_index"] = 0
+            counts["card_fts"] = 0
+
+        counts["shard_edges"] = conn.execute(
+            "DELETE FROM shard_edges WHERE src_id = ? OR dst_id = ?",
+            (doc_id, doc_id),
+        ).rowcount
+        counts["edge_reinforcement"] = conn.execute(
+            "DELETE FROM edge_reinforcement WHERE src_id = ? OR dst_id = ?",
+            (doc_id, doc_id),
+        ).rowcount
+        counts["recall_recent_exposures"] = conn.execute(
+            "DELETE FROM recall_recent_exposures WHERE target_doc_id = ? OR src_id = ? OR dst_id = ?",
+            (doc_id, doc_id, doc_id),
+        ).rowcount
+        counts["consumed_exposures"] = conn.execute(
+            "DELETE FROM consumed_exposures WHERE target_doc_id = ? OR src_id = ? OR dst_id = ?",
+            (doc_id, doc_id, doc_id),
+        ).rowcount
+
+        meta_removed = 0
+        if ref_uri:
+            meta_removed += conn.execute(
+                "DELETE FROM shard_meta WHERE key = ?",
+                (f"{INGEST_META_PREFIX}{ref_uri}",),
+            ).rowcount
+        for mrow in conn.execute(
+            "SELECT key, value FROM shard_meta WHERE key LIKE ?",
+            (f"{INGEST_META_PREFIX}%",),
+        ).fetchall():
+            try:
+                parsed = json.loads(str(mrow["value"]))
+            except ValueError:
+                continue
+            if isinstance(parsed, dict) and str(parsed.get("doc_id") or "") == doc_id:
+                meta_removed += conn.execute(
+                    "DELETE FROM shard_meta WHERE key = ?",
+                    (str(mrow["key"]),),
+                ).rowcount
+        counts["shard_meta"] = meta_removed
+        conn.commit()
+        return counts
+
+    # --- Per-Scope Hebbian Reinforcement & Exposure Methods (S3-03) ---
+
+    def upsert_hebbian_reinforcement(
+        self,
+        scope_id: ScopeId,
+        src_id: str,
+        dst_id: str,
+        rel: str,
+        *,
+        delta_hits: float = 1.0,
+        weight_boost: float = 0.0,
+        now_epoch: float = 0.0,
+        mode: ShardMode | None = None,
+    ) -> None:
+        """Insert or increment an edge reinforcement record strictly inside ``scope_id``'s shard."""
+        valid = validate_scope_id(scope_id)
+        conn = self.open_shard(valid, mode=mode)
+        existing = conn.execute(
+            "SELECT hits, weight_boost FROM edge_reinforcement WHERE src_id = ? AND dst_id = ? AND rel = ?",
+            (str(src_id), str(dst_id), str(rel)),
+        ).fetchone()
+        if existing is not None:
+            new_hits = float(existing["hits"]) + float(delta_hits)
+            new_boost = max(float(existing["weight_boost"]), float(weight_boost))
+        else:
+            new_hits = float(delta_hits)
+            new_boost = float(weight_boost)
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO edge_reinforcement (
+                src_id, dst_id, rel, hits, weight_boost, last_traversed_epoch
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (str(src_id), str(dst_id), str(rel), new_hits, new_boost, float(now_epoch)),
+        )
+        conn.commit()
+
+    def get_hebbian_reinforcement(
+        self,
+        scope_id: ScopeId,
+        *,
+        src_id: str | None = None,
+        dst_id: str | None = None,
+        rel: str | None = None,
+        mode: ShardMode | None = None,
+    ) -> list[dict[str, Any]]:
+        """Read ``edge_reinforcement`` rows strictly inside ``scope_id``'s shard."""
+        valid = validate_scope_id(scope_id)
+        conn = self.open_shard(valid, mode=mode)
+        clauses: list[str] = []
+        params: list[Any] = []
+        if src_id is not None:
+            clauses.append("src_id = ?")
+            params.append(str(src_id))
+        if dst_id is not None:
+            clauses.append("dst_id = ?")
+            params.append(str(dst_id))
+        if rel is not None:
+            clauses.append("rel = ?")
+            params.append(str(rel))
+        where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = conn.execute(
+            f"SELECT src_id, dst_id, rel, hits, weight_boost, last_traversed_epoch "
+            f"FROM edge_reinforcement{where_sql} ORDER BY src_id, dst_id, rel",
+            tuple(params),
+        ).fetchall()
+        return [
+            {
+                "scope_id": valid,
+                "src_id": str(r["src_id"]),
+                "dst_id": str(r["dst_id"]),
+                "rel": str(r["rel"]),
+                "hits": float(r["hits"]),
+                "weight_boost": float(r["weight_boost"]),
+                "last_traversed_epoch": float(r["last_traversed_epoch"]),
+            }
+            for r in rows
+        ]
+
+    def record_recall_exposure(
+        self,
+        scope_id: ScopeId,
+        target_doc_id: str,
+        src_id: str,
+        dst_id: str,
+        rel: str,
+        *,
+        exposed_epoch: float = 0.0,
+        exposure_scope: ScopeId | None = None,
+        mode: ShardMode | None = None,
+    ) -> None:
+        """Record an unconfirmed neighbor exposure strictly inside ``scope_id``'s shard."""
+        valid = validate_scope_id(scope_id)
+        exp_sc = valid if exposure_scope is None else validate_scope_id(exposure_scope)
+        if not self._lattice.allows_downward_ref(valid, exp_sc):
+            raise ScopeViolationError(
+                f"Cannot record exposure from higher/incomparable scope {exp_sc!r} in shard {valid!r}"
+            )
+        conn = self.open_shard(valid, mode=mode)
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO recall_recent_exposures (
+                target_doc_id, src_id, dst_id, rel, exposed_epoch, exposure_scope
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (str(target_doc_id), str(src_id), str(dst_id), str(rel), float(exposed_epoch), exp_sc),
+        )
+        conn.commit()
+
+    def has_consumed_exposure(
+        self,
+        scope_id: ScopeId,
+        target_doc_id: str,
+        src_id: str,
+        dst_id: str,
+        rel: str,
+        source_scope: ScopeId,
+        *,
+        mode: ShardMode | None = None,
+    ) -> bool:
+        """Return True iff a consumed-exposure tombstone exists in ``scope_id``'s shard."""
+        valid = validate_scope_id(scope_id)
+        src_sc = validate_scope_id(source_scope)
+        conn = self.open_shard(valid, mode=mode)
+        row = conn.execute(
+            """
+            SELECT 1 FROM consumed_exposures
+            WHERE target_doc_id = ? AND src_id = ? AND dst_id = ? AND rel = ? AND source_scope = ?
+            """,
+            (str(target_doc_id), str(src_id), str(dst_id), str(rel), src_sc),
+        ).fetchone()
+        return row is not None
+
+    def record_consumed_exposure(
+        self,
+        scope_id: ScopeId,
+        target_doc_id: str,
+        src_id: str,
+        dst_id: str,
+        rel: str,
+        source_scope: ScopeId,
+        *,
+        consumed_epoch: float = 0.0,
+        mode: ShardMode | None = None,
+    ) -> bool:
+        """Insert a single-use consumed-exposure tombstone strictly in ``scope_id``.
+
+        Returns ``True`` if newly recorded, ``False`` if already present (deduplicated).
+        Never modifies ``source_scope``'s shard.
+        """
+        valid = validate_scope_id(scope_id)
+        src_sc = validate_scope_id(source_scope)
+        if not self._lattice.allows_downward_ref(valid, src_sc):
+            raise ScopeViolationError(
+                f"Cannot tombstone exposure from higher/incomparable scope {src_sc!r} in shard {valid!r}"
+            )
+        conn = self.open_shard(valid, mode=mode)
+        cur = conn.execute(
+            """
+            INSERT OR IGNORE INTO consumed_exposures (
+                target_doc_id, src_id, dst_id, rel, source_scope, consumed_epoch
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (str(target_doc_id), str(src_id), str(dst_id), str(rel), src_sc, float(consumed_epoch)),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
 
 # ---------------------------------------------------------------------------
 # Query Tokenizers & Scope-Invariant RRF Fusion
@@ -2178,6 +2551,799 @@ def aggregate_epic_index(
     }
 
 
+# ---------------------------------------------------------------------------
+# Incremental Cross-Silo Content-Hash Ingest (S3-03)
+# ---------------------------------------------------------------------------
+
+
+def _default_store_doc_builder(res: Readable) -> dict[str, Any]:
+    """Build a shard ``docs`` payload from a :class:`Readable` artifact."""
+    ref = res.ref
+    if isinstance(res.content, bytes):
+        try:
+            body_text = res.content.decode(res.encoding or "utf-8", errors="strict")
+        except UnicodeDecodeError:
+            body_text = ""
+    else:
+        body_text = str(res.content)
+    lines = body_text.splitlines()
+    title = ref.logical_key
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            title = stripped.lstrip("#").strip() or ref.logical_key
+            break
+    doc_id = f"ref:{ref.uri}"
+    extra = dict(res.meta.extra) if getattr(res.meta, "extra", None) else {}
+    return {
+        "doc": {
+            "doc_id": doc_id,
+            "kind": str(extra.get("kind") or "doc"),
+            "epic_id": str(extra.get("epic_id") or ""),
+            "card_id": str(extra.get("card_id") or ""),
+            "status": str(extra.get("status") or ""),
+            "visibility": str(res.scope_id),
+            "is_private": 0 if res.scope_id == SCOPE_PUBLIC else 1,
+            "updated_epoch": float(getattr(res.meta, "updated_epoch", 0.0) or 0.0),
+            "rel_path": ref.logical_key,
+            "sha256": str(res.content_hash),
+            "title": title,
+            "body": body_text,
+            "tokens_meta": f"{ref.backend} {ref.mount} {ref.logical_key}",
+            "scope_id": res.scope_id,
+        },
+        "meta": {
+            "ref_uri": ref.uri,
+            "backend": ref.backend,
+            "mount": ref.mount,
+            "logical_key": ref.logical_key,
+            "content_hash": str(res.content_hash),
+            "version_token": str(res.version_token),
+            "scope_id": res.scope_id,
+        },
+        "chunks": None,
+        "card": None,
+        "edges": [],
+    }
+
+
+_SKIP_INGEST_PREFIXES: tuple[str, ...] = (
+    ".cns-local/recall_shards/",
+    ".cns-local/opaque_recall_shards/",
+    ".eos-local/recall_shards/",
+    ".eos-local/opaque_recall_shards/",
+)
+_SKIP_INGEST_SUFFIXES: tuple[str, ...] = (
+    ".sqlite",
+    ".sqlite-wal",
+    ".sqlite-shm",
+    ".sqlite-journal",
+    ".db-wal",
+    ".db-shm",
+)
+
+
+def _should_skip_ingest_entry(entry: ArtifactEntry, *, has_custom_builder: bool) -> bool:
+    """Skip internal recall shard artifacts/sidecars to prevent self-ingest loops."""
+    key_low = entry.ref.logical_key.lower()
+    if any(key_low.startswith(pfx) for pfx in _SKIP_INGEST_PREFIXES):
+        return True
+    if any(key_low.endswith(sfx) for sfx in _SKIP_INGEST_SUFFIXES):
+        return True
+    if entry.is_binary and not has_custom_builder:
+        return True
+    return False
+
+
+def ingest_store_into_shards(
+    store: ArtifactStoreProvider,
+    provider: SqliteRecallShardProvider,
+    *,
+    viewer: ViewerContext,
+    prefix: str = "",
+    mount_id: str | None = None,
+    backend_id: str | None = None,
+    lattice: ScopeLattice | None = None,
+    mode: ShardMode | None = None,
+    force_full: bool = False,
+    revoked_scopes: Iterable[ScopeId] = (),
+    doc_builder: Any = None,
+) -> dict[str, Any]:
+    """Incrementally ingest an :class:`ArtifactStoreProvider` into per-scope shards.
+
+    Uses ``list_refs(prefix, viewer=viewer)`` delta comparison on
+    ``(ref.uri, content_hash, version_token)`` across heterogeneous mounts
+    (``git_plain``, ``companion_git``, ``sqlite_local``, or plugin stores):
+      - Unchanged artifacts skip ``read()``, parsing, and re-indexing.
+      - Artifacts transitioned to ``trash``, ``Locked``, or ``Redacted``
+        (fail-closed, never coerced to ``""``) or missing from ``list_refs``
+        within this mount's scanned prefix are immediately evicted across ALL
+        shard tables (``docs``, ``doc_meta``, ``fts_docs``, ``doc_chunks``,
+        ``doc_vectors``, ``card_index``, ``card_fts``, ``shard_edges``,
+        ``edge_reinforcement``, ``recall_recent_exposures``,
+        ``consumed_exposures``, ``shard_meta``).
+      - Explicitly revoked scopes are wiped via ``provider.purge(scope_id)``.
+      - Materialized edges enforce ``PRIV-06`` downward-only lattice
+        admissibility (``target_scope <= source_scope``).
+    """
+    eff_lattice = lattice if lattice is not None else provider._lattice
+    caps = store.capabilities()
+    eff_backend = str(backend_id or caps.backend_id or DEFAULT_BACKEND)
+    inferred_mount = getattr(store, "mount_id", None) or getattr(store, "_mount_id", None)
+    eff_mount = str(mount_id or inferred_mount or DEFAULT_MOUNT)
+    clean_prefix = str(prefix or "").strip().strip("/")
+    mount_uri_prefix = f"cns://{eff_backend}/{eff_mount}/"
+
+    def _matches_scan_prefix(uri: str) -> bool:
+        if not uri.startswith(mount_uri_prefix):
+            return False
+        if not clean_prefix:
+            return True
+        rel_key = uri[len(mount_uri_prefix) :]
+        return rel_key == clean_prefix or rel_key.startswith(f"{clean_prefix}/")
+
+    builder = doc_builder if callable(doc_builder) else _default_store_doc_builder
+
+    purged_scopes: list[ScopeId] = []
+    revoked_set: set[ScopeId] = set()
+    for raw_rev in revoked_scopes:
+        rev_sc = validate_scope_id(raw_rev)
+        provider.purge(rev_sc)
+        purged_scopes.append(rev_sc)
+        revoked_set.add(rev_sc)
+    eff_viewer = viewer.restrict(viewer.visible - revoked_set) if revoked_set else viewer
+
+    entries: list[ArtifactEntry] = store.list_refs(clean_prefix, viewer=eff_viewer, recursive=True)
+    visible_unlocked = set(_visible_unlocked_shards(provider, eff_viewer))
+    if not visible_unlocked:
+        return {
+            "backend": eff_backend,
+            "mount": eff_mount,
+            "scopes_touched": [],
+            "ingested": 0,
+            "updated": 0,
+            "skipped_unchanged": 0,
+            "evicted": 0,
+            "locked_evicted": 0,
+            "redacted_evicted": 0,
+            "edges_materialized": 0,
+            "edges_rejected_priv06": 0,
+            "purged_scopes": sorted(set(purged_scopes)),
+            "reads_performed": 0,
+        }
+
+    # Group listed entries strictly by validated ScopeId
+    by_scope: dict[ScopeId, list[ArtifactEntry]] = {}
+    has_custom_builder = callable(doc_builder)
+    for entry in entries:
+        if _should_skip_ingest_entry(entry, has_custom_builder=has_custom_builder):
+            continue
+        sc = validate_scope_id(entry.scope_id)
+        if sc not in visible_unlocked:
+            continue
+        by_scope.setdefault(sc, []).append(entry)
+
+    # Also consider any visible_unlocked scopes that already have persisted ingest entries
+    # so vanished/locked/re-scoped docs are evicted immediately.
+    prev_states: dict[ScopeId, dict[str, dict[str, str]]] = {}
+    scopes_to_scan: set[ScopeId] = set(by_scope.keys())
+    for sc in sorted(visible_unlocked):
+        st_map = provider.get_ingest_state(sc, mode=mode)
+        prev_states[sc] = st_map
+        if any(_matches_scan_prefix(uri) for uri in st_map):
+            scopes_to_scan.add(sc)
+
+    ingested = 0
+    updated = 0
+    skipped_unchanged = 0
+    evicted = 0
+    locked_evicted = 0
+    redacted_evicted = 0
+    edges_materialized = 0
+    edges_rejected_priv06 = 0
+    reads_performed = 0
+    touched_scopes: set[ScopeId] = set()
+
+    for sc in sorted(scopes_to_scan):
+        prev_map = prev_states.get(sc, {})
+        seen_uris: set[str] = set()
+        evicted_uris: set[str] = set()
+        scope_modified = False
+
+        for entry in sorted(by_scope.get(sc, ()), key=lambda e: e.ref.uri):
+            ref_uri = entry.ref.uri
+            prev = prev_map.get(ref_uri)
+
+            # Trashed artifacts are evicted immediately
+            if str(entry.bucket or "active").lower() == "trash":
+                if prev is not None:
+                    provider.evict_doc_all_tables(sc, prev["doc_id"], ref_uri=ref_uri, mode=mode)
+                    evicted += 1
+                    evicted_uris.add(ref_uri)
+                    scope_modified = True
+                continue
+
+            # Fast delta skip when list_refs supplies matching (content_hash, version_token)
+            if (
+                not force_full
+                and prev is not None
+                and entry.content_hash
+                and prev["content_hash"] == entry.content_hash
+                and prev["version_token"] == entry.version_token
+            ):
+                seen_uris.add(ref_uri)
+                skipped_unchanged += 1
+                continue
+
+            res = store.read(entry.ref, viewer=eff_viewer)
+            reads_performed += 1
+
+            # Fail-closed Locked / Redacted handling (never coerce to "")
+            if isinstance(res, Locked):
+                if prev is not None:
+                    provider.evict_doc_all_tables(sc, prev["doc_id"], ref_uri=ref_uri, mode=mode)
+                    evicted += 1
+                    locked_evicted += 1
+                    evicted_uris.add(ref_uri)
+                    scope_modified = True
+                continue
+            if isinstance(res, Redacted):
+                if prev is not None:
+                    provider.evict_doc_all_tables(sc, prev["doc_id"], ref_uri=ref_uri, mode=mode)
+                    evicted += 1
+                    redacted_evicted += 1
+                    evicted_uris.add(ref_uri)
+                    scope_modified = True
+                continue
+            if not isinstance(res, Readable):
+                raise StorageError(f"Unexpected ReadResult type from store.read(): {type(res).__name__}")
+
+            actual_scope = validate_scope_id(res.scope_id)
+            if actual_scope != sc:
+                # Artifact changed scope mid-read; evict stale entry from old scope
+                if prev is not None:
+                    provider.evict_doc_all_tables(sc, prev["doc_id"], ref_uri=ref_uri, mode=mode)
+                    evicted += 1
+                    evicted_uris.add(ref_uri)
+                    scope_modified = True
+                if actual_scope not in visible_unlocked:
+                    continue
+                target_sc = actual_scope
+            else:
+                target_sc = sc
+
+            # Secondary delta check in case list_refs omitted content_hash
+            target_prev = prev if target_sc == sc else prev_states.get(target_sc, {}).get(ref_uri)
+            if (
+                not force_full
+                and target_prev is not None
+                and res.content_hash
+                and target_prev["content_hash"] == res.content_hash
+                and target_prev["version_token"] == res.version_token
+            ):
+                if target_sc == sc:
+                    seen_uris.add(ref_uri)
+                skipped_unchanged += 1
+                continue
+
+            built = builder(res)
+            doc_dict = dict(built["doc"])
+            doc_dict["scope_id"] = target_sc
+            doc_id = str(doc_dict["doc_id"])
+            meta_dict = dict(built.get("meta") or {})
+            meta_dict.setdefault("ref_uri", ref_uri)
+            meta_dict.setdefault("content_hash", str(res.content_hash))
+            meta_dict.setdefault("version_token", str(res.version_token))
+            chunks = built.get("chunks")
+
+            provider.upsert_doc(target_sc, doc_dict, meta=meta_dict, chunks=chunks, mode=mode)
+            provider.set_ingest_state(
+                target_sc,
+                ref_uri,
+                doc_id=doc_id,
+                content_hash=str(res.content_hash),
+                version_token=str(res.version_token),
+                mode=mode,
+            )
+
+            card_payload = built.get("card")
+            if isinstance(card_payload, Mapping):
+                cd = dict(card_payload)
+                cd["scope_id"] = target_sc
+                provider.upsert_card(target_sc, cd, mode=mode)
+
+            for edge_item in built.get("edges") or ():
+                if len(edge_item) >= 5:
+                    e_src, e_dst, e_rel, e_wt, e_dst_scope = edge_item[:5]
+                else:
+                    e_src, e_dst, e_rel, e_wt = edge_item[:4]
+                    e_dst_scope = target_sc
+                e_dst_sc = validate_scope_id(e_dst_scope)
+                if not eff_lattice.allows_downward_ref(target_sc, e_dst_sc):
+                    edges_rejected_priv06 += 1
+                    continue
+                provider.upsert_edge(
+                    target_sc,
+                    str(e_src),
+                    str(e_dst),
+                    str(e_rel),
+                    float(e_wt),
+                    target_scope=e_dst_sc,
+                    mode=mode,
+                )
+                edges_materialized += 1
+
+            if target_sc == sc:
+                seen_uris.add(ref_uri)
+                scope_modified = True
+            else:
+                touched_scopes.add(target_sc)
+
+            if target_prev is not None:
+                updated += 1
+            else:
+                ingested += 1
+
+        # Evict any previously-ingested artifact under this mount/prefix that vanished
+        # (deleted, moved, re-scoped, or hidden due to scope lock).
+        for prev_uri, prev_info in prev_map.items():
+            if not _matches_scan_prefix(prev_uri):
+                continue
+            if prev_uri not in seen_uris and prev_uri not in evicted_uris:
+                provider.evict_doc_all_tables(sc, prev_info["doc_id"], ref_uri=prev_uri, mode=mode)
+                evicted += 1
+                scope_modified = True
+
+        if scope_modified:
+            touched_scopes.add(sc)
+
+    for sc in sorted(touched_scopes):
+        provider.flush(sc)
+
+    return {
+        "backend": eff_backend,
+        "mount": eff_mount,
+        "scopes_touched": sorted(touched_scopes),
+        "ingested": ingested,
+        "updated": updated,
+        "skipped_unchanged": skipped_unchanged,
+        "evicted": evicted,
+        "locked_evicted": locked_evicted,
+        "redacted_evicted": redacted_evicted,
+        "edges_materialized": edges_materialized,
+        "edges_rejected_priv06": edges_rejected_priv06,
+        "purged_scopes": sorted(set(purged_scopes)),
+        "reads_performed": reads_performed,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Per-Scope Hebbian Noninterference (S3-03 / D-20261218-06)
+# ---------------------------------------------------------------------------
+
+HEBBIAN_DENY_INCOMPARABLE: str = "deny_cross_scope_incomparable"
+HEBBIAN_DENY_INVISIBLE: str = "deny_invisible_locked"
+
+
+def resolve_hebbian_target_scope(
+    lattice: ScopeLattice,
+    *,
+    caller_scope: ScopeId | None = None,
+    src_scope: ScopeId | None = None,
+    dst_scope: ScopeId | None = None,
+    target_scope: ScopeId | None = None,
+    bm25_candidate_scopes: Iterable[ScopeId] = (),
+    superseded_redirect_scopes: Iterable[ScopeId] = (),
+    touched_anchor_scopes: Iterable[ScopeId] = (),
+) -> ScopeId | None:
+    """Compute ``least_upper_bound`` across all 7 Hebbian noninterference inputs (``D-20261218-06``).
+
+    Returns ``None`` if the input set is empty or spans incomparable scopes
+    (e.g. ``mount:client_a`` and ``mount:client_b``).
+    """
+    collected: list[ScopeId] = []
+    for single in (caller_scope, src_scope, dst_scope, target_scope):
+        if single is not None and str(single).strip():
+            collected.append(validate_scope_id(single))
+    for seq in (bm25_candidate_scopes, superseded_redirect_scopes, touched_anchor_scopes):
+        for s in seq:
+            if s is not None and str(s).strip():
+                collected.append(validate_scope_id(s))
+    if not collected:
+        return None
+    dedup = tuple(dict.fromkeys(collected))
+    return lattice.least_upper_bound(*dedup)
+
+
+def _lookup_doc_scope_in_shard(
+    conn: sqlite3.Connection,
+    doc_id: str,
+    default_scope: ScopeId,
+) -> ScopeId:
+    row = conn.execute("SELECT scope_id FROM docs WHERE doc_id = ?", (doc_id,)).fetchone()
+    if row is not None and row[0]:
+        return validate_scope_id(str(row[0]))
+    return default_scope
+
+
+def record_sharded_hebbian_query_outcome(
+    provider: SqliteRecallShardProvider,
+    viewer: ViewerContext,
+    *,
+    anchor_edges: Sequence[tuple[str, str, str, ScopeId, ScopeId]] = (),
+    neighbor_exposures: Sequence[tuple[str, str, str, str, ScopeId, ScopeId, ScopeId]] = (),
+    caller_scope: ScopeId | None = None,
+    bm25_candidate_scopes: Iterable[ScopeId] = (),
+    superseded_redirect_scopes: Iterable[ScopeId] = (),
+    touched_anchor_scopes: Iterable[ScopeId] = (),
+    now_epoch: float = 0.0,
+    lattice: ScopeLattice | None = None,
+    writable_scopes: Iterable[ScopeId] | None = None,
+    mode: ShardMode | None = None,
+) -> dict[str, Any]:
+    """Record query-time Hebbian reinforcements and exposures strictly in LUB ``target_scope``.
+
+    Each item in ``anchor_edges`` is ``(src_id, dst_id, rel, src_scope, dst_scope)``.
+    Each item in ``neighbor_exposures`` is
+    ``(target_doc_id, src_id, dst_id, rel, target_scope, src_scope, dst_scope)``.
+
+    If ANY combination across all 7 inputs spans incomparable scopes, returns
+    ``decision="deny_cross_scope_incomparable"`` with ZERO writes to ANY shard.
+    """
+    eff_lattice = lattice if lattice is not None else provider._lattice
+    if viewer.is_static_export or not viewer.visible:
+        return {
+            "ok": False,
+            "decision": HEBBIAN_DENY_INVISIBLE,
+            "target_scope": None,
+            "edges_reinforced": 0,
+            "exposures_recorded": 0,
+        }
+    eff_caller = validate_scope_id(caller_scope) if caller_scope is not None else None
+    if eff_caller is not None and not viewer.can_see(eff_caller):
+        return {
+            "ok": False,
+            "decision": HEBBIAN_DENY_INVISIBLE,
+            "target_scope": None,
+            "edges_reinforced": 0,
+            "exposures_recorded": 0,
+        }
+
+    all_context_scopes: list[ScopeId] = []
+    if eff_caller is not None:
+        all_context_scopes.append(eff_caller)
+    for seq in (bm25_candidate_scopes, superseded_redirect_scopes, touched_anchor_scopes):
+        for s in seq:
+            if s is not None and str(s).strip():
+                all_context_scopes.append(validate_scope_id(s))
+    for _u, _v, _r, u_sc, v_sc in anchor_edges:
+        all_context_scopes.append(validate_scope_id(u_sc))
+        all_context_scopes.append(validate_scope_id(v_sc))
+    for _t, _u, _v, _r, t_sc, u_sc, v_sc in neighbor_exposures:
+        all_context_scopes.append(validate_scope_id(t_sc))
+        all_context_scopes.append(validate_scope_id(u_sc))
+        all_context_scopes.append(validate_scope_id(v_sc))
+
+    if not all_context_scopes:
+        return {
+            "ok": True,
+            "decision": "allow",
+            "target_scope": None,
+            "edges_reinforced": 0,
+            "exposures_recorded": 0,
+        }
+
+    lub_scope = eff_lattice.least_upper_bound(*tuple(dict.fromkeys(all_context_scopes)))
+    if lub_scope is None:
+        return {
+            "ok": False,
+            "decision": HEBBIAN_DENY_INCOMPARABLE,
+            "target_scope": None,
+            "edges_reinforced": 0,
+            "exposures_recorded": 0,
+        }
+
+    if not viewer.can_see(lub_scope) or not provider.is_unlocked(lub_scope):
+        return {
+            "ok": False,
+            "decision": HEBBIAN_DENY_INVISIBLE,
+            "target_scope": None,
+            "edges_reinforced": 0,
+            "exposures_recorded": 0,
+        }
+
+    if writable_scopes is not None:
+        writable_set = {validate_scope_id(s) for s in writable_scopes}
+        if lub_scope not in writable_set:
+            return {
+                "ok": False,
+                "decision": "skip_read_only",
+                "target_scope": lub_scope,
+                "edges_reinforced": 0,
+                "exposures_recorded": 0,
+            }
+
+    edges_reinforced = 0
+    for u, v, rel, _u_sc, _v_sc in anchor_edges:
+        provider.upsert_hebbian_reinforcement(
+            lub_scope,
+            u,
+            v,
+            rel,
+            delta_hits=1.0,
+            now_epoch=now_epoch,
+            mode=mode,
+        )
+        edges_reinforced += 1
+
+    exposures_recorded = 0
+    for tdid, u, v, rel, _t_sc, _u_sc, _v_sc in neighbor_exposures:
+        provider.record_recall_exposure(
+            lub_scope,
+            tdid,
+            u,
+            v,
+            rel,
+            exposed_epoch=now_epoch,
+            exposure_scope=lub_scope,
+            mode=mode,
+        )
+        exposures_recorded += 1
+
+    if edges_reinforced or exposures_recorded:
+        provider.flush(lub_scope)
+
+    return {
+        "ok": True,
+        "decision": "allow",
+        "target_scope": lub_scope,
+        "edges_reinforced": edges_reinforced,
+        "exposures_recorded": exposures_recorded,
+    }
+
+
+def confirm_sharded_hebbian_followup(
+    provider: SqliteRecallShardProvider,
+    viewer: ViewerContext,
+    *,
+    target_doc_ids: Iterable[str],
+    signal_kind: str = "followup_open",
+    caller_scope: ScopeId | None = None,
+    involved_doc_scopes: Mapping[str, ScopeId] | None = None,
+    bm25_candidate_scopes: Iterable[ScopeId] = (),
+    superseded_redirect_scopes: Iterable[ScopeId] = (),
+    touched_anchor_scopes: Iterable[ScopeId] = (),
+    ttl_seconds: float = 900.0,
+    now_epoch: float = 0.0,
+    lattice: ScopeLattice | None = None,
+    writable_scopes: Iterable[ScopeId] | None = None,
+    mode: ShardMode | None = None,
+) -> dict[str, Any]:
+    """Confirm pending exposures strictly under per-scope Hebbian noninterference (``D-20261218-06``).
+
+    Computes ``target_scope = least_upper_bound(...)`` across ALL 7 inputs:
+      1. ``caller_scope``
+      2. ``scope(src)``
+      3. ``scope(dst)``
+      4. ``scope(target)``
+      5. ``scope(bm25_candidates)`` (pre-truncation)
+      6. ``scope(superseded_redirects)``
+      7. ``scope(touched_anchors)``
+
+    Enforces:
+      - If ``target_scope is None`` (incomparable scopes), returns
+        ``decision="deny_cross_scope_incomparable"`` with ZERO writes to ANY shard.
+      - Cross-shard exposure confirmation (``target_scope > exposure_shard_scope``)
+        writes reinforcement and a single-use tombstone in ``target_scope``'s
+        ``consumed_exposures`` table **WITHOUT** executing ``DELETE`` or any
+        mutation on ``exposure_shard_scope`` (lower-shard immutability!).
+      - Single-use deduplication rejects duplicate confirmations via
+        ``target_scope``'s ``consumed_exposures``.
+    """
+    eff_lattice = lattice if lattice is not None else provider._lattice
+    eff_signal = str(signal_kind or "").strip().lower()
+    eff_ttl = max(0.0, float(ttl_seconds))
+    eff_now = float(now_epoch)
+
+    def _deny(decision: str, tgt: ScopeId | None = None) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "decision": decision,
+            "target_scope": tgt,
+            "signal_kind": eff_signal,
+            "confirmed_targets": [],
+            "hebbian_edges_reinforced": 0,
+            "tombstones_recorded": 0,
+            "lower_shards_mutated": 0,
+        }
+
+    if viewer.is_static_export or not viewer.visible or eff_signal not in ("followup_open", "verified_citation"):
+        return _deny(HEBBIAN_DENY_INVISIBLE)
+
+    eff_caller = validate_scope_id(caller_scope) if caller_scope is not None else None
+    if eff_caller is not None and not viewer.can_see(eff_caller):
+        return _deny(HEBBIAN_DENY_INVISIBLE)
+
+    norm_bm25 = tuple(validate_scope_id(s) for s in bm25_candidate_scopes if s is not None and str(s).strip())
+    norm_redir = tuple(validate_scope_id(s) for s in superseded_redirect_scopes if s is not None and str(s).strip())
+    norm_anchors = tuple(validate_scope_id(s) for s in touched_anchor_scopes if s is not None and str(s).strip())
+    doc_scope_map: dict[str, ScopeId] = {
+        str(k): validate_scope_id(v) for k, v in (involved_doc_scopes or {}).items()
+    }
+
+    # Check context comparability upfront across caller, pre-truncation bm25, redirects, anchors.
+    context_scopes: list[ScopeId] = []
+    if eff_caller is not None:
+        context_scopes.append(eff_caller)
+    context_scopes.extend(norm_bm25)
+    context_scopes.extend(norm_redir)
+    context_scopes.extend(norm_anchors)
+    if context_scopes:
+        ctx_lub = eff_lattice.least_upper_bound(*tuple(dict.fromkeys(context_scopes)))
+        if ctx_lub is None:
+            return _deny(HEBBIAN_DENY_INCOMPARABLE)
+    else:
+        ctx_lub = None
+
+    clean_targets = sorted({str(t).strip() for t in target_doc_ids if str(t).strip()})
+    if not clean_targets:
+        return {
+            "ok": True,
+            "decision": "allow",
+            "target_scope": ctx_lub,
+            "signal_kind": eff_signal,
+            "confirmed_targets": [],
+            "hebbian_edges_reinforced": 0,
+            "tombstones_recorded": 0,
+            "lower_shards_mutated": 0,
+        }
+
+    visible_unlocked = _visible_unlocked_shards(provider, viewer)
+    if not visible_unlocked:
+        return _deny(HEBBIAN_DENY_INVISIBLE)
+
+    placeholders = ", ".join("?" for _ in clean_targets)
+    matched: list[dict[str, Any]] = []
+    for shard_sc in visible_unlocked:
+        conn = provider.open_shard(shard_sc, mode=mode)
+        rows = conn.execute(
+            f"SELECT target_doc_id, src_id, dst_id, rel, exposed_epoch, exposure_scope "
+            f"FROM recall_recent_exposures WHERE target_doc_id IN ({placeholders})",
+            tuple(clean_targets),
+        ).fetchall()
+        for r in rows:
+            exp_epoch = float(r["exposed_epoch"])
+            age = eff_now - exp_epoch
+            within_window = (-5.0 <= age <= eff_ttl) if eff_ttl > 0.0 else (age == 0.0)
+            if not within_window:
+                continue
+            tdid = str(r["target_doc_id"])
+            src = str(r["src_id"])
+            dst = str(r["dst_id"])
+            rel = str(r["rel"])
+            row_exp_sc = validate_scope_id(str(r["exposure_scope"] or shard_sc))
+            src_sc = doc_scope_map.get(src) or _lookup_doc_scope_in_shard(conn, src, shard_sc)
+            dst_sc = doc_scope_map.get(dst) or _lookup_doc_scope_in_shard(conn, dst, shard_sc)
+            tgt_sc = doc_scope_map.get(tdid) or _lookup_doc_scope_in_shard(conn, tdid, shard_sc)
+            matched.append(
+                {
+                    "exposure_shard_scope": shard_sc,
+                    "exposure_scope": row_exp_sc,
+                    "target_doc_id": tdid,
+                    "src_id": src,
+                    "dst_id": dst,
+                    "rel": rel,
+                    "src_scope": src_sc,
+                    "dst_scope": dst_sc,
+                    "target_doc_scope": tgt_sc,
+                }
+            )
+
+    if not matched:
+        return {
+            "ok": True,
+            "decision": "allow",
+            "target_scope": ctx_lub,
+            "signal_kind": eff_signal,
+            "confirmed_targets": [],
+            "hebbian_edges_reinforced": 0,
+            "tombstones_recorded": 0,
+            "lower_shards_mutated": 0,
+        }
+
+    # Gather ALL 7 inputs across ALL matched exposures before writing ANY byte!
+    all_involved: list[ScopeId] = list(context_scopes)
+    for item in matched:
+        all_involved.append(item["exposure_shard_scope"])
+        all_involved.append(item["exposure_scope"])
+        all_involved.append(item["src_scope"])
+        all_involved.append(item["dst_scope"])
+        all_involved.append(item["target_doc_scope"])
+
+    target_scope = eff_lattice.least_upper_bound(*tuple(dict.fromkeys(all_involved)))
+    if target_scope is None:
+        return _deny(HEBBIAN_DENY_INCOMPARABLE)
+
+    if not viewer.can_see(target_scope) or not provider.is_unlocked(target_scope):
+        return _deny(HEBBIAN_DENY_INVISIBLE, target_scope)
+
+    if writable_scopes is not None:
+        writable_set = {validate_scope_id(s) for s in writable_scopes}
+        if target_scope not in writable_set:
+            return _deny("skip_read_only", target_scope)
+
+    # Confirm strictly inside target_scope; NEVER mutate any lower shard!
+    confirmed_targets: set[str] = set()
+    reinforced_count = 0
+    tombstones_count = 0
+    same_shard_deletes: list[tuple[str, str, str, str]] = []
+
+    for item in matched:
+        exp_shard_sc = item["exposure_shard_scope"]
+        tdid = item["target_doc_id"]
+        src = item["src_id"]
+        dst = item["dst_id"]
+        rel = item["rel"]
+
+        # Single-use deduplication tombstone check strictly inside target_scope
+        if provider.has_consumed_exposure(target_scope, tdid, src, dst, rel, exp_shard_sc, mode=mode):
+            continue
+
+        inserted = provider.record_consumed_exposure(
+            target_scope,
+            tdid,
+            src,
+            dst,
+            rel,
+            exp_shard_sc,
+            consumed_epoch=eff_now,
+            mode=mode,
+        )
+        if not inserted:
+            continue
+        tombstones_count += 1
+        provider.upsert_hebbian_reinforcement(
+            target_scope,
+            src,
+            dst,
+            rel,
+            delta_hits=1.0,
+            now_epoch=eff_now,
+            mode=mode,
+        )
+        reinforced_count += 1
+        confirmed_targets.add(tdid)
+
+        # Only delete from recall_recent_exposures when it lives in target_scope itself.
+        # Lower shards (exp_shard_sc < target_scope) remain 100% immutable!
+        if exp_shard_sc == target_scope:
+            same_shard_deletes.append((tdid, src, dst, rel))
+
+    if same_shard_deletes:
+        tgt_conn = provider.open_shard(target_scope, mode=mode)
+        for tdid, src, dst, rel in same_shard_deletes:
+            tgt_conn.execute(
+                "DELETE FROM recall_recent_exposures "
+                "WHERE target_doc_id = ? AND src_id = ? AND dst_id = ? AND rel = ?",
+                (tdid, src, dst, rel),
+            )
+        tgt_conn.commit()
+
+    if reinforced_count > 0 or tombstones_count > 0 or same_shard_deletes:
+        provider.flush(target_scope)
+
+    return {
+        "ok": True,
+        "decision": "allow",
+        "target_scope": target_scope,
+        "signal_kind": eff_signal,
+        "confirmed_targets": sorted(confirmed_targets),
+        "hebbian_edges_reinforced": reinforced_count,
+        "tombstones_recorded": tombstones_count,
+        "lower_shards_mutated": 0,
+    }
+
+
 __all__ = [
     "BINARY_MAGIC",
     "CODEC_BINARY",
@@ -2185,6 +3351,9 @@ __all__ = [
     "DEFAULT_OPAQUE_PREFIX",
     "DEFAULT_RRF_K",
     "GZIP_BUNDLE_MAGIC",
+    "HEBBIAN_DENY_INCOMPARABLE",
+    "HEBBIAN_DENY_INVISIBLE",
+    "INGEST_META_PREFIX",
     "InMemoryOpaqueShardStore",
     "OpaqueShardStore",
     "RecallShardProvider",
@@ -2201,15 +3370,19 @@ __all__ = [
     "StoreBackedOpaqueShardStore",
     "aggregate_epic_index",
     "card_fts_match_expr",
+    "confirm_sharded_hebbian_followup",
     "deserialize_shard",
     "deserialize_shard_binary",
     "deserialize_shard_gzip_bundle",
     "ensure_card_fts_ready",
     "ensure_fts_docs_ready",
+    "ingest_store_into_shards",
     "init_shard_schema",
     "is_card_fts_dirty",
     "is_fts_docs_dirty",
     "query_visible_shards",
+    "record_sharded_hebbian_query_outcome",
+    "resolve_hebbian_target_scope",
     "scope_shard_hash",
     "search_cards_visible_shards",
     "select_shard_codec",

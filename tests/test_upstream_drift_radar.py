@@ -1062,10 +1062,10 @@ def test_mcp_cns_upstream_status_and_cns_next_surfacing(tmp_path: Path, monkeypa
         lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("Network forbidden in MCP/next")),
     )
 
-    # Profile matrix invariants: core stays at 20, totals 43/43/2/20/84/86
+    # Profile matrix invariants: core stays at 20, totals 44/44/2/20/85/87
     assert len(cns_mcp.CORE_PROFILE_TOOLS) == 20
     assert "cns_upstream_status" not in cns_mcp.CORE_PROFILE_TOOLS
-    assert len(cns_mcp.TOOL_REGISTRY) == 86
+    assert len(cns_mcp.TOOL_REGISTRY) == 87
     spec = cns_mcp.TOOL_REGISTRY["cns_upstream_status"]
     assert spec.tier == "read"
     assert spec.effect_class == "read"
@@ -1078,12 +1078,12 @@ def test_mcp_cns_upstream_status_and_cns_next_surfacing(tmp_path: Path, monkeypa
         for prof in cns_mcp.VALID_MCP_PROFILES
     }
     assert counts == {
-        "readonly": 43,
-        "owner_readonly": 43,
+        "readonly": 44,
+        "owner_readonly": 44,
         "inbox_only": 2,
         "core": 20,
-        "cos": 84,
-        "full": 86,
+        "cos": 85,
+        "full": 87,
     }
 
     # cns next has zero noise when disabled

@@ -9004,7 +9004,31 @@ def create_live_server(
                 if not resolved_doc.is_file():
                     self._send_json(404, {"error": "doc_not_found", "message": "Document file not found."}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                     return
-                text, truncated = streams._safe_read_text(resolved_doc, viewer=req_viewer, repo_root=ctx.repo_root)
+                import cns_storage as _doc_cns_storage  # noqa: PLC0415
+
+                _doc_viewer = req_viewer
+                if (
+                    req_viewer is not None
+                    and not req_viewer.is_static_export
+                    and req_viewer.can_see("public")
+                    and not _is_path_in_private_scope(ctx, resolved_doc)
+                ):
+                    _doc_viewer = _doc_cns_storage.ViewerContext.create(
+                        viewer_id=req_viewer.viewer_id,
+                        visible=req_viewer.visible | frozenset({_doc_cns_storage.SCOPE_REPO_PRIVATE}),
+                        is_static_export=False,
+                        multi_user=req_viewer.multi_user,
+                    )
+                try:
+                    text, truncated = streams._safe_read_text(resolved_doc, viewer=_doc_viewer, repo_root=ctx.repo_root)
+                except (_doc_cns_storage.ArtifactLockedError, _doc_cns_storage.ArtifactRedactedError):
+                    self._send_json(
+                        403,
+                        {"error": "forbidden_path", "message": "Access to locked or restricted document refused."},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
                 rel_disp = streams._rel_display(resolved_doc, ctx.repo_root)
                 if not head_only:
                     try:

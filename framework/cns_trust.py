@@ -120,6 +120,7 @@ CORE_REQUIRED_EOS_FILES: tuple[str, ...] = (
     "cns_storage_leases.py",
     "cns_storage_sqlite.py",
     "cns_recall_shards.py",
+    "cns_source_resolve.py",
     "_atomic.py",
 )
 

@@ -3367,6 +3367,25 @@ def _tool_preflight_check(server: "EosMcpServer", args: dict[str, Any]) -> dict[
     )
 
 
+def _tool_resolve_source_id(server: "CnsMcpServer", args: dict[str, Any]) -> dict[str, Any]:
+    try:
+        import cns_source_resolve as _cns_res  # noqa: PLC0415
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_source_resolve as _cns_res  # type: ignore[no-redef]
+
+    raw_sid = str(args.get("source_id") or "").strip()
+    if not raw_sid:
+        raise ValueError("source_id is required")
+    mount_id = str(args.get("mount_id") or "default").strip() or "default"
+    eff_viewer = server.resolve_effective_viewer(args)
+    return _cns_res.resolve_source_id(
+        server.repo_root,
+        raw_sid,
+        viewer=eff_viewer,
+        mount_id=mount_id,
+    )
+
+
 def _tool_check_rules(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     import cns_rules_lint as _eos_rules_lint
 
@@ -8922,6 +8941,41 @@ def _build_tool_registry() -> dict[str, McpToolSpec]:
                 }
             ),
             handler=_tool_preflight_check,
+        ),
+        McpToolSpec(
+            name="cns_resolve_source_id",
+            tier="read",
+            effect_class="read",
+            idempotent_hint=True,
+            open_world_hint=False,
+            description=(
+                "Resolve an exported source_id provenance stamp (<repo_id>@<rev>:<artifact_kind>[/<artifact_ref>]) "
+                "for freshness across Git and non-Git mounts, returning a fail-closed verdict "
+                "(current | stale | superseded | locked | unknown) with count-only delta and zero hidden-scope leakage."
+            ),
+            input_schema=_schema(
+                {
+                    "source_id": {
+                        "type": "string",
+                        "description": "Exported source_id stamp (<repo_id>@<rev>:<artifact_kind>[/<artifact_ref>]).",
+                    },
+                    "mount_id": {
+                        "type": "string",
+                        "description": "Optional storage mount_id to resolve against (default: 'default').",
+                    },
+                    "scopes": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional ScopeId filter (strictly intersected with caller clearance; never widens).",
+                    },
+                    "exclude_private": {
+                        "type": "boolean",
+                        "description": "Restrict resolution strictly to public scope (PRIV-06).",
+                    },
+                },
+                required=["source_id"],
+            ),
+            handler=_tool_resolve_source_id,
         ),
         McpToolSpec(
             name="cns_check_rules",

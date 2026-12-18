@@ -1837,19 +1837,53 @@ def _extract_rel_list(meta: dict[str, Any], key: str) -> list[str]:
     return []
 
 
+def _normalize_mount_ns(
+    raw: Any,
+    default: tuple[str, str] = (cns_storage.DEFAULT_BACKEND, cns_storage.DEFAULT_MOUNT),
+) -> tuple[str, str]:
+    """Normalize a mount namespace descriptor into a canonical ``(backend, mount)`` pair."""
+    if isinstance(raw, tuple) and len(raw) == 2:
+        return (str(raw[0] or default[0]), str(raw[1] or default[1]))
+    if isinstance(raw, cns_storage.ObjRef):
+        return (raw.backend, raw.mount)
+    if isinstance(raw, str) and raw.strip():
+        s = raw.strip()
+        if "://" in s:
+            try:
+                ref = cns_storage.ObjRef.from_uri(s)
+                return (ref.backend, ref.mount)
+            except cns_storage.InvalidObjRefError:
+                return (default[0], s)
+        if "/" in s:
+            b, m = s.split("/", 1)
+            return (b or default[0], m or default[1])
+        if ":" in s:
+            b, m = s.split(":", 1)
+            return (b or default[0], m or default[1])
+        return (default[0], s)
+    return default
+
+
 def _build_owns_paths_edges_bucketed(
-    filtered_owns: list[tuple[str, list[str]]],
+    filtered_owns: Sequence[tuple[str, list[str]] | tuple[str, list[str], Any]],
     add_edge: Any,
     *,
     max_bucket_degree: int = MAX_PATH_BUCKET_DEGREE,
+    mount_namespaces: Mapping[str, Any] | None = None,
+    default_mount_ns: tuple[str, str] = (cns_storage.DEFAULT_BACKEND, cns_storage.DEFAULT_MOUNT),
 ) -> None:
-    """Build ``owns_paths`` edges in O(N) time using inverted path & directory-prefix buckets."""
+    """Build mount-namespaced ``owns_paths`` edges in O(N) time using inverted path buckets.
+
+    Buckets are keyed strictly by ``((backend, mount), path_key)`` so identical
+    relative paths (e.g. ``src/app.py``) on separate mounts NEVER create false
+    cross-silo edges.
+    """
     if len(filtered_owns) < 2:
         return
-    exact_buckets: dict[str, list[str]] = {}
-    dir_owner_buckets: dict[str, list[tuple[str, str]]] = {}
-    parent_dir_buckets: dict[str, list[str]] = {}
-    doc_concrete_paths: list[tuple[str, str]] = []
+    exact_buckets: dict[tuple[tuple[str, str], str], list[str]] = {}
+    dir_owner_buckets: dict[tuple[tuple[str, str], str], list[tuple[str, str]]] = {}
+    parent_dir_buckets: dict[tuple[tuple[str, str], str], list[str]] = {}
+    doc_concrete_paths: list[tuple[tuple[str, str], str, str]] = []
 
     def _has_glob(pat: str) -> bool:
         return any(ch in pat for ch in ("*", "?", "[", "]"))
@@ -1864,30 +1898,39 @@ def _build_owns_paths_edges_bucketed(
         return "/".join(parts)
 
     ci = sys.platform == "darwin"
-    for doc_id, opaths in filtered_owns:
+    for entry in filtered_owns:
+        if len(entry) >= 3:
+            doc_id, opaths, raw_ns = entry[0], entry[1], entry[2]
+            mount_ns = _normalize_mount_ns(raw_ns, default=default_mount_ns)
+        else:
+            doc_id, opaths = entry[0], entry[1]
+            if mount_namespaces and doc_id in mount_namespaces:
+                mount_ns = _normalize_mount_ns(mount_namespaces[doc_id], default=default_mount_ns)
+            else:
+                mount_ns = _normalize_mount_ns(default_mount_ns, default=default_mount_ns)
         for raw_p in opaths:
             p = raw_p.lower() if ci else raw_p
             if not p or p in (".", "*", "**"):
                 continue
-            exact_buckets.setdefault(p, []).append(doc_id)
+            exact_buckets.setdefault((mount_ns, p), []).append(doc_id)
             is_glob = _has_glob(p)
             base_seg = p.rsplit("/", 1)[-1]
             is_dir_owner = is_glob or ("." not in base_seg)
             if is_dir_owner:
                 pref = _static_prefix(p[:-3] if p.endswith("/**") else p)
                 if pref:
-                    dir_owner_buckets.setdefault(pref, []).append((doc_id, raw_p))
+                    dir_owner_buckets.setdefault((mount_ns, pref), []).append((doc_id, raw_p))
                 target_for_parent = pref or p
                 if "/" in target_for_parent:
                     parent = target_for_parent.rsplit("/", 1)[0]
                     if parent:
-                        parent_dir_buckets.setdefault(parent, []).append(doc_id)
+                        parent_dir_buckets.setdefault((mount_ns, parent), []).append(doc_id)
             else:
-                doc_concrete_paths.append((doc_id, raw_p))
+                doc_concrete_paths.append((mount_ns, doc_id, raw_p))
                 if "/" in p:
                     parent = p.rsplit("/", 1)[0]
                     if parent:
-                        parent_dir_buckets.setdefault(parent, []).append(doc_id)
+                        parent_dir_buckets.setdefault((mount_ns, parent), []).append(doc_id)
 
     def _connect_bucket(doc_ids: list[str], weight: float) -> None:
         uniq = list(dict.fromkeys(doc_ids))
@@ -1917,12 +1960,12 @@ def _build_owns_paths_edges_bucketed(
 
     owner_fanout: dict[str, int] = {}
     if dir_owner_buckets:
-        for doc_id, raw_p in doc_concrete_paths:
+        for mount_ns, doc_id, raw_p in doc_concrete_paths:
             p = raw_p.lower() if ci else raw_p
             parts = p.split("/")
             for depth in range(len(parts) - 1, 0, -1):
                 anc = "/".join(parts[:depth])
-                owners = dir_owner_buckets.get(anc)
+                owners = dir_owner_buckets.get((mount_ns, anc))
                 if not owners:
                     continue
                 for owner_doc, owner_pat in owners[:max_bucket_degree]:
@@ -4301,6 +4344,8 @@ def query_recall(
     ppr_max_iters: int = DEFAULT_PPR_MAX_ITERS,
     ppr_alpha: float = DEFAULT_PPR_ALPHA,
     reinforce: bool = True,
+    caller_scope: str | None = None,
+    lattice: cns_storage.ScopeLattice | None = None,
     shard_provider: Any = None,
 ) -> dict[str, Any]:
     """Query local SwarmCNS recall index with scope-filtered chunk/doc FTS5, pre-redirection privacy, weighted PPR, Hebbian boost, and salience."""
@@ -4438,6 +4483,24 @@ def query_recall(
             groups_out.setdefault(gkey, []).append(enriched)
             anchors_out.append(enriched)
         sh_meta = dict(sh_res.get("meta") or {})
+        eff_lat = lattice if lattice is not None else cns_storage.DEFAULT_SCOPE_LATTICE
+        eff_call = (
+            cns_storage.normalize_scope_id(caller_scope)
+            if caller_scope is not None and str(caller_scope).strip()
+            else None
+        )
+        sh_scopes: list[str] = []
+        if eff_call is not None:
+            sh_scopes.append(eff_call)
+        for item in anchors_out:
+            sc_i = item.get("scope_id")
+            if sc_i:
+                sh_scopes.append(str(sc_i))
+        sh_heb_dec: str | None = None
+        if eff_reinforce and sh_scopes:
+            sh_lub = eff_lat.least_upper_bound(*tuple(dict.fromkeys(sh_scopes)))
+            if sh_lub is None:
+                sh_heb_dec = "deny_cross_scope_incomparable"
         sh_meta.update(
             {
                 "schema_version": SCHEMA_VERSION,
@@ -4448,6 +4511,9 @@ def query_recall(
                 "semantic_used": False,
                 "semantic_error": None,
                 "bridge_count": 0,
+                "hebbian_edges_reinforced": 0,
+                "hebbian_neighbor_exposures_recorded": 0,
+                "hebbian_decision": sh_heb_dec,
                 "visibility_decision": gate_base,
             }
         )
@@ -5117,6 +5183,13 @@ def query_recall(
             #   exposure window until confirmed by a follow-up open or verified citation.
             hebbian_edges_reinforced = 0
             hebbian_neighbor_exposures_recorded = 0
+            hebbian_decision: str | None = None
+            eff_lattice = lattice if lattice is not None else cns_storage.DEFAULT_SCOPE_LATTICE
+            eff_caller_scope = (
+                cns_storage.normalize_scope_id(caller_scope)
+                if caller_scope is not None and str(caller_scope).strip()
+                else None
+            )
             if bridges and eff_reinforce and not is_static_export:
                 query_touched_private = (not exclude_private) and (
                     any(bool(private_flags.get(did, False)) for did in bm25_scored)
@@ -5136,6 +5209,8 @@ def query_recall(
                 }
                 anchor_bridge_edge_privacy: dict[tuple[str, str, str], bool] = {}
                 neighbor_exposure_privacy: dict[tuple[str, str, str, str], bool] = {}
+                sharded_anchor_edges: list[tuple[str, str, str, str, str]] = []
+                sharded_neighbor_exposures: list[tuple[str, str, str, str, str, str, str]] = []
                 for br in bridges:
                     br_is_priv = str(br.get("visibility_decision") or "") == "allow_private_local"
                     br_src_id = str(br.get("src_id") or "")
@@ -5162,101 +5237,167 @@ def query_recall(
                         )
                         target_priv = bool(private_flags.get(target_doc_id, False))
                         edge_priv = endpoint_priv or target_priv or br_is_priv or query_touched_private
+                        u_sc = doc_scopes.get(canon_src, cns_storage.SCOPE_LOCAL_PRIVATE if endpoint_priv else cns_storage.SCOPE_PUBLIC)
+                        v_sc = doc_scopes.get(canon_dst, cns_storage.SCOPE_LOCAL_PRIVATE if endpoint_priv else cns_storage.SCOPE_PUBLIC)
+                        t_sc = doc_scopes.get(target_doc_id, cns_storage.SCOPE_LOCAL_PRIVATE if target_priv else cns_storage.SCOPE_PUBLIC)
                         # Monotonic-restrictive privacy aggregation: once any bridge/endpoint/context
                         # marks an edge private, a second bridge can never downgrade it to public.
                         if is_anchor_bridge:
                             anchor_bridge_edge_privacy[ekey] = (
                                 anchor_bridge_edge_privacy.get(ekey, False) or edge_priv
                             )
+                            sharded_anchor_edges.append((canon_src, canon_dst, rel, u_sc, v_sc))
                         elif target_doc_id:
                             nkey = (target_doc_id, canon_src, canon_dst, rel)
                             neighbor_exposure_privacy[nkey] = (
                                 neighbor_exposure_privacy.get(nkey, False) or edge_priv
                             )
+                            sharded_neighbor_exposures.append(
+                                (target_doc_id, canon_src, canon_dst, rel, t_sc, u_sc, v_sc)
+                            )
 
                 if anchor_bridge_edge_privacy or neighbor_exposure_privacy:
-                    db_writable = _is_sqlite_writable(conn)
-                    required_hebbian_tables = {
-                        "edge_reinforcement_public",
-                        "edge_reinforcement_private",
-                        "recall_recent_exposures_public",
-                        "recall_recent_exposures_private",
-                    }
-                    if db_writable and not required_hebbian_tables.issubset(existing_tables):
-                        db_writable = _ensure_hebbian_tables(conn)
+                    # Collect ALL 7 Hebbian noninterference scope inputs (D-20261218-06),
+                    # including pre-truncation bm25_scored and superseded_redirects.
+                    bm25_cand_scopes = tuple(
+                        doc_scopes.get(did, cns_storage.SCOPE_LOCAL_PRIVATE if private_flags.get(did, False) else cns_storage.SCOPE_PUBLIC)
+                        for did in bm25_scored
+                    )
+                    redir_scopes = tuple(
+                        doc_scopes.get(
+                            d_id,
+                            cns_storage.SCOPE_LOCAL_PRIVATE if private_flags.get(d_id, False) else cns_storage.SCOPE_PUBLIC,
+                        )
+                        for r in superseded_redirects
+                        for d_id in (r.get("from_doc_id", ""), r.get("to_doc_id", ""))
+                        if d_id
+                    )
+                    touched_anchor_scopes = tuple(
+                        doc_scopes.get(
+                            a["doc_id"],
+                            cns_storage.SCOPE_LOCAL_PRIVATE if private_flags.get(a["doc_id"], False) else cns_storage.SCOPE_PUBLIC,
+                        )
+                        for a in anchors
+                    )
+                    all_lub_scopes: list[str] = []
+                    if eff_caller_scope is not None:
+                        all_lub_scopes.append(eff_caller_scope)
+                    all_lub_scopes.extend(bm25_cand_scopes)
+                    all_lub_scopes.extend(redir_scopes)
+                    all_lub_scopes.extend(touched_anchor_scopes)
+                    for _u, _v, _r, u_sc, v_sc in sharded_anchor_edges:
+                        all_lub_scopes.extend((u_sc, v_sc))
+                    for _t, _u, _v, _r, t_sc, u_sc, v_sc in sharded_neighbor_exposures:
+                        all_lub_scopes.extend((t_sc, u_sc, v_sc))
+                    lub_target = (
+                        eff_lattice.least_upper_bound(*tuple(dict.fromkeys(all_lub_scopes)))
+                        if all_lub_scopes
+                        else None
+                    )
+                    if all_lub_scopes and lub_target is None:
+                        hebbian_decision = "deny_cross_scope_incomparable"
+                        hebbian_edges_reinforced = 0
+                        hebbian_neighbor_exposures_recorded = 0
+                    elif shard_provider is not None:
+                        shards_mod = _load_recall_shards_module()
+                        sh_out = shards_mod.record_sharded_hebbian_query_outcome(
+                            shard_provider,
+                            eff_viewer,
+                            anchor_edges=sharded_anchor_edges,
+                            neighbor_exposures=sharded_neighbor_exposures,
+                            caller_scope=eff_caller_scope,
+                            bm25_candidate_scopes=bm25_cand_scopes,
+                            superseded_redirect_scopes=redir_scopes,
+                            touched_anchor_scopes=touched_anchor_scopes,
+                            now_epoch=now_epoch,
+                            lattice=eff_lattice,
+                        )
+                        hebbian_decision = str(sh_out.get("decision") or "allow")
+                        hebbian_edges_reinforced = int(sh_out.get("edges_reinforced") or 0)
+                        hebbian_neighbor_exposures_recorded = int(sh_out.get("exposures_recorded") or 0)
+                    else:
+                        db_writable = _is_sqlite_writable(conn)
+                        required_hebbian_tables = {
+                            "edge_reinforcement_public",
+                            "edge_reinforcement_private",
+                            "recall_recent_exposures_public",
+                            "recall_recent_exposures_private",
+                        }
+                        if db_writable and not required_hebbian_tables.issubset(existing_tables):
+                            db_writable = _ensure_hebbian_tables(conn)
 
-                    if db_writable:
-                        try:
-                            wrote_count = 0
-                            if anchor_bridge_edge_privacy:
-                                wrote_count = _upsert_hebbian_edges(
-                                    conn,
-                                    anchor_bridge_edge_privacy,
-                                    signal_kind="anchor_coactivation",
-                                    is_internal_anchor_only=False,
-                                    within_recall_window=True,
-                                    is_static_export=is_static_export,
-                                    reinforce_enabled=eff_reinforce,
-                                    exclude_private=exclude_private,
-                                    db_writable=db_writable,
-                                    now_epoch=now_epoch,
-                                )
-
-                            exp_count = 0
-                            touched_exp_tables: set[str] = set()
-                            for (target_did, canon_src, canon_dst, rel), edge_priv in neighbor_exposure_privacy.items():
-                                # Neighbor exposures NEVER write directly to edge_reinforcement_*
-                                # (enforced by evaluate_hebbian_signal_gate == deny_unconfirmed_neighbor).
-                                if evaluate_hebbian_signal_gate(
-                                    "neighbor_exposure",
-                                    False,
-                                    True,
-                                    edge_priv,
-                                    exclude_private,
-                                ) != "deny_unconfirmed_neighbor":
-                                    continue
-                                gate_dec = evaluate_hebbian_reinforcement_gate(
-                                    is_static_export=is_static_export,
-                                    reinforce_enabled=eff_reinforce,
-                                    exclude_private=exclude_private,
-                                    edge_touches_private=edge_priv,
-                                    db_writable=db_writable,
-                                )
-                                if gate_dec == "write_private_table":
-                                    exp_tbl = "recall_recent_exposures_private"
-                                elif gate_dec == "write_public_table":
-                                    exp_tbl = "recall_recent_exposures_public"
-                                else:
-                                    continue
-                                conn.execute(
-                                    f"INSERT OR REPLACE INTO {exp_tbl}"
-                                    "(target_doc_id, src_id, dst_id, rel, exposed_epoch) "
-                                    "VALUES (?, ?, ?, ?, ?)",
-                                    (target_did, canon_src, canon_dst, rel, now_epoch),
-                                )
-                                touched_exp_tables.add(exp_tbl)
-                                exp_count += 1
-
-                            for exp_tbl in sorted(touched_exp_tables):
-                                _prune_exposure_table(
-                                    conn,
-                                    exp_tbl,
-                                    now_epoch=now_epoch,
-                                    ttl_seconds=DEFAULT_HEBBIAN_FOLLOWUP_TTL_SECONDS,
-                                )
-
-                            if wrote_count > 0 or exp_count > 0:
-                                conn.commit()
-                            hebbian_edges_reinforced = wrote_count
-                            hebbian_neighbor_exposures_recorded = exp_count
-                        except sqlite3.OperationalError as exc:
-                            _LOGGER.warning("Hebbian reinforcement skipped on read-only recall DB: %s", exc)
+                        if db_writable:
                             try:
-                                conn.rollback()
-                            except sqlite3.Error:
-                                pass
-                            hebbian_edges_reinforced = 0
-                            hebbian_neighbor_exposures_recorded = 0
+                                wrote_count = 0
+                                if anchor_bridge_edge_privacy:
+                                    wrote_count = _upsert_hebbian_edges(
+                                        conn,
+                                        anchor_bridge_edge_privacy,
+                                        signal_kind="anchor_coactivation",
+                                        is_internal_anchor_only=False,
+                                        within_recall_window=True,
+                                        is_static_export=is_static_export,
+                                        reinforce_enabled=eff_reinforce,
+                                        exclude_private=exclude_private,
+                                        db_writable=db_writable,
+                                        now_epoch=now_epoch,
+                                    )
+
+                                exp_count = 0
+                                touched_exp_tables: set[str] = set()
+                                for (target_did, canon_src, canon_dst, rel), edge_priv in neighbor_exposure_privacy.items():
+                                    # Neighbor exposures NEVER write directly to edge_reinforcement_*
+                                    # (enforced by evaluate_hebbian_signal_gate == deny_unconfirmed_neighbor).
+                                    if evaluate_hebbian_signal_gate(
+                                        "neighbor_exposure",
+                                        False,
+                                        True,
+                                        edge_priv,
+                                        exclude_private,
+                                    ) != "deny_unconfirmed_neighbor":
+                                        continue
+                                    gate_dec = evaluate_hebbian_reinforcement_gate(
+                                        is_static_export=is_static_export,
+                                        reinforce_enabled=eff_reinforce,
+                                        exclude_private=exclude_private,
+                                        edge_touches_private=edge_priv,
+                                        db_writable=db_writable,
+                                    )
+                                    if gate_dec == "write_private_table":
+                                        exp_tbl = "recall_recent_exposures_private"
+                                    elif gate_dec == "write_public_table":
+                                        exp_tbl = "recall_recent_exposures_public"
+                                    else:
+                                        continue
+                                    conn.execute(
+                                        f"INSERT OR REPLACE INTO {exp_tbl}"
+                                        "(target_doc_id, src_id, dst_id, rel, exposed_epoch) "
+                                        "VALUES (?, ?, ?, ?, ?)",
+                                        (target_did, canon_src, canon_dst, rel, now_epoch),
+                                    )
+                                    touched_exp_tables.add(exp_tbl)
+                                    exp_count += 1
+
+                                for exp_tbl in sorted(touched_exp_tables):
+                                    _prune_exposure_table(
+                                        conn,
+                                        exp_tbl,
+                                        now_epoch=now_epoch,
+                                        ttl_seconds=DEFAULT_HEBBIAN_FOLLOWUP_TTL_SECONDS,
+                                    )
+
+                                if wrote_count > 0 or exp_count > 0:
+                                    conn.commit()
+                                hebbian_edges_reinforced = wrote_count
+                                hebbian_neighbor_exposures_recorded = exp_count
+                            except sqlite3.OperationalError as exc:
+                                _LOGGER.warning("Hebbian reinforcement skipped on read-only recall DB: %s", exc)
+                                try:
+                                    conn.rollback()
+                                except sqlite3.Error:
+                                    pass
+                                hebbian_edges_reinforced = 0
+                                hebbian_neighbor_exposures_recorded = 0
 
             fenced_hits = [
                 _build_fenced_hit(
@@ -5340,6 +5481,7 @@ def query_recall(
             "hebbian_edges_boosted": hebbian_edges_boosted,
             "hebbian_edges_reinforced": hebbian_edges_reinforced,
             "hebbian_neighbor_exposures_recorded": hebbian_neighbor_exposures_recorded,
+            "hebbian_decision": hebbian_decision,
             "salience_applied": bool(salience_by_doc),
             "contradictions": meta_contradictions,
             "refutations": meta_refutations,
@@ -5381,6 +5523,12 @@ def confirm_hebbian_followup(
     reinforce: bool = True,
     ttl_seconds: float = DEFAULT_HEBBIAN_FOLLOWUP_TTL_SECONDS,
     now_epoch: float | None = None,
+    shard_provider: Any = None,
+    lattice: cns_storage.ScopeLattice | None = None,
+    bm25_candidate_scopes: Sequence[str] = (),
+    superseded_redirect_scopes: Sequence[str] = (),
+    touched_anchor_scopes: Sequence[str] = (),
+    involved_doc_scopes: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Confirm pending recall neighbor-bridge exposures on real follow-up use (`followup_open` or `verified_citation`).
 
@@ -5388,7 +5536,9 @@ def confirm_hebbian_followup(
     or if the DB is read-only. Strictly enforces ``ViewerContext`` / ``PRIV-06`` partitioning
     (including ``caller_is_private`` / ``caller_scope`` non-interference and live on-disk
     retroactive privacy checks) and single-use consumption of confirmed exposures so repeated
-    opens of the same card cannot inflate Hebbian hits.
+    opens of the same card cannot inflate Hebbian hits. When ``shard_provider`` is supplied,
+    delegates to per-scope shard confirmation with lower-shard immutability and
+    ``deny_cross_scope_incomparable`` on incomparable scopes (``D-20261218-06``).
     """
     eff_viewer = resolve_viewer_context(
         viewer=viewer,
@@ -5399,6 +5549,7 @@ def confirm_hebbian_followup(
     )
     eff_static = eff_viewer.is_static_export
     eff_exclude_private = eff_static or eff_viewer.visible.issubset({cns_storage.SCOPE_PUBLIC})
+    eff_lattice = lattice if lattice is not None else cns_storage.DEFAULT_SCOPE_LATTICE
     eff_caller_scope = (
         cns_storage.normalize_scope_id(caller_scope)
         if caller_scope is not None and str(caller_scope).strip()
@@ -5423,6 +5574,77 @@ def confirm_hebbian_followup(
     exclude_private = eff_exclude_private
     is_static_export = eff_static
 
+    eff_now = time.time() if now_epoch is None else float(now_epoch)
+    eff_ttl = max(0.0, float(ttl_seconds))
+
+    # Upfront 7-input LUB comparability check (D-20261218-06)
+    ctx_scopes: list[str] = []
+    if eff_caller_scope is not None:
+        ctx_scopes.append(eff_caller_scope)
+    for seq_sc in (bm25_candidate_scopes, superseded_redirect_scopes, touched_anchor_scopes):
+        for raw_sc in seq_sc:
+            if raw_sc is not None and str(raw_sc).strip():
+                ctx_scopes.append(cns_storage.validate_scope_id(raw_sc))
+    if ctx_scopes and eff_lattice.least_upper_bound(*tuple(dict.fromkeys(ctx_scopes))) is None:
+        return {
+            "ok": False,
+            "decision": "deny_cross_scope_incomparable",
+            "target_scope": None,
+            "signal_kind": eff_signal,
+            "confirmed_targets": [],
+            "hebbian_edges_reinforced": 0,
+            "tombstones_recorded": 0,
+            "lower_shards_mutated": 0,
+        }
+
+    # Sharded confirmation fast path (lower-shard immutability + consumed_exposures tombstones)
+    if shard_provider is not None:
+        direct_targets: list[str] = [str(d).strip() for d in (doc_ids or ()) if str(d).strip()]
+        ep_tag = str(epic_id or "").strip()
+        for raw_cid in card_ids or ():
+            s = str(raw_cid or "").strip()
+            if not s:
+                continue
+            if ":" in s:
+                direct_targets.append(s)
+            elif "/" in s:
+                direct_targets.append(f"card:{s}")
+            elif ep_tag:
+                direct_targets.append(f"card:{ep_tag}/{s}")
+            else:
+                direct_targets.append(s)
+        for raw_dec in decision_ids or ():
+            s = str(raw_dec or "").strip()
+            if not s:
+                continue
+            if s.startswith("decision:"):
+                direct_targets.append(s)
+            elif "/" in s:
+                direct_targets.append(f"decision:{s}")
+            elif ep_tag:
+                direct_targets.append(f"decision:{ep_tag}/{s}")
+            else:
+                direct_targets.append(s)
+        for raw_sp in spec_paths or ():
+            norm = _normalize_spec_ref_token(raw_sp)
+            if norm:
+                direct_targets.append(norm if norm.startswith("spec:") else f"spec:{norm}")
+        shards_mod = _load_recall_shards_module()
+        return shards_mod.confirm_sharded_hebbian_followup(
+            shard_provider,
+            eff_viewer,
+            target_doc_ids=direct_targets,
+            signal_kind=eff_signal,
+            caller_scope=eff_caller_scope,
+            involved_doc_scopes=involved_doc_scopes,
+            bm25_candidate_scopes=bm25_candidate_scopes,
+            superseded_redirect_scopes=superseded_redirect_scopes,
+            touched_anchor_scopes=touched_anchor_scopes,
+            ttl_seconds=eff_ttl,
+            now_epoch=eff_now,
+            lattice=eff_lattice,
+        )
+
     try:
         root = _resolve_repo_root(repo_root)
         db_path = recall_index_path(root)
@@ -5431,8 +5653,6 @@ def confirm_hebbian_followup(
     except (OSError, RecallError, ValueError):
         return empty_res
 
-    eff_now = time.time() if now_epoch is None else float(now_epoch)
-    eff_ttl = max(0.0, float(ttl_seconds))
     ep_clean = str(epic_id or "").strip()
     ep_aliases: set[str] = set()
     if ep_clean:
@@ -5671,6 +5891,26 @@ def confirm_hebbian_followup(
 
                 if not confirmed_edges:
                     return empty_res
+
+                # Verify 7-input LUB comparability on matched rows (legacy single-DB guard)
+                legacy_lub_scopes: list[str] = list(ctx_scopes)
+                for _tbl, tdid, src, dst, _rel in to_consume:
+                    for d_id in (tdid, src, dst):
+                        if d_id in live_scope_map:
+                            legacy_lub_scopes.append(live_scope_map[d_id])
+                        elif involved_doc_scopes and d_id in involved_doc_scopes:
+                            legacy_lub_scopes.append(cns_storage.validate_scope_id(involved_doc_scopes[d_id]))
+                if legacy_lub_scopes and eff_lattice.least_upper_bound(*tuple(dict.fromkeys(legacy_lub_scopes))) is None:
+                    return {
+                        "ok": False,
+                        "decision": "deny_cross_scope_incomparable",
+                        "target_scope": None,
+                        "signal_kind": eff_signal,
+                        "confirmed_targets": [],
+                        "hebbian_edges_reinforced": 0,
+                        "tombstones_recorded": 0,
+                        "lower_shards_mutated": 0,
+                    }
 
                 db_writable = _is_sqlite_writable(conn)
                 if db_writable and not {
@@ -7679,6 +7919,7 @@ def sync_recall_shards_from_index(
     provider: Any = None,
     allow_plaintext_disk_index: bool = True,
     force_codec: str = "auto",
+    lattice: cns_storage.ScopeLattice | None = None,
 ) -> dict[str, Any]:
     """Project rows from ``recall_index.sqlite`` into strictly isolated per-``ScopeId`` shards."""
     root = _resolve_repo_root(repo_root)
@@ -7697,7 +7938,7 @@ def sync_recall_shards_from_index(
     edges_synced = 0
     touched_scopes: set[str] = set()
     doc_scope_map: dict[str, str] = {}
-    lattice = cns_storage.DEFAULT_SCOPE_LATTICE
+    eff_lattice = lattice if lattice is not None else cns_storage.DEFAULT_SCOPE_LATTICE
 
     with recall_index_lock(root):
         conn = _open_recall_db(root, create=False)
@@ -7757,7 +7998,7 @@ def sync_recall_shards_from_index(
                     dst_scope = doc_scope_map.get(dst_id)
                     if src_scope is None or dst_scope is None:
                         continue
-                    if not lattice.allows_downward_ref(src_scope, dst_scope):
+                    if not eff_lattice.allows_downward_ref(src_scope, dst_scope):
                         continue
                     eff_provider.upsert_edge(
                         src_scope,
@@ -7780,6 +8021,108 @@ def sync_recall_shards_from_index(
         "cards_synced": cards_synced,
         "epics_synced": epics_synced,
         "edges_synced": edges_synced,
+    }
+
+
+def ingest_store_into_shards(
+    store: cns_storage.ArtifactStoreProvider,
+    provider: Any,
+    *,
+    viewer: cns_storage.ViewerContext,
+    prefix: str = "",
+    mount_id: str | None = None,
+    backend_id: str | None = None,
+    lattice: cns_storage.ScopeLattice | None = None,
+    mode: str | None = None,
+    force_full: bool = False,
+    revoked_scopes: Sequence[str] = (),
+    doc_builder: Any = None,
+) -> dict[str, Any]:
+    """Incrementally ingest one ``ArtifactStoreProvider`` into per-scope shards via content hashes."""
+    shards_mod = _load_recall_shards_module()
+    return shards_mod.ingest_store_into_shards(
+        store,
+        provider,
+        viewer=viewer,
+        prefix=prefix,
+        mount_id=mount_id,
+        backend_id=backend_id,
+        lattice=lattice,
+        mode=mode,
+        force_full=force_full,
+        revoked_scopes=revoked_scopes,
+        doc_builder=doc_builder,
+    )
+
+
+def sync_mounts_to_recall_shards(
+    registry: cns_storage.StoreRegistry,
+    provider: Any,
+    *,
+    viewer: cns_storage.ViewerContext,
+    prefixes_by_mount: Mapping[str, str] | None = None,
+    revoked_scopes: Sequence[str] = (),
+    lattice: cns_storage.ScopeLattice | None = None,
+    mode: str | None = None,
+    force_full: bool = False,
+    doc_builder: Any = None,
+) -> dict[str, Any]:
+    """Sweep all mounts in ``registry`` in lexicographic ``mount_id`` order into per-scope shards.
+
+    Replaces POSIX-only stat-signature invalidation across heterogeneous backends
+    (``git_plain``, ``companion_git``, ``sqlite_local``, plugins) using
+    ``list_refs()`` delta comparison on ``(ref.uri, content_hash, version_token)``,
+    immediate full-table eviction on ``trash``/``Locked``/``Redacted`` transitions,
+    and ``provider.purge(scope_id)`` for revoked scopes.
+    """
+    shards_mod = _load_recall_shards_module()
+    purged: list[str] = []
+    revoked_set: set[str] = set()
+    for raw_rev in revoked_scopes:
+        rev_sc = cns_storage.validate_scope_id(raw_rev)
+        provider.purge(rev_sc)
+        purged.append(rev_sc)
+        revoked_set.add(rev_sc)
+    eff_viewer = viewer.restrict(viewer.visible - revoked_set) if revoked_set else viewer
+
+    per_mount: dict[str, dict[str, Any]] = {}
+    totals = {
+        "ingested": 0,
+        "updated": 0,
+        "skipped_unchanged": 0,
+        "evicted": 0,
+        "locked_evicted": 0,
+        "redacted_evicted": 0,
+        "edges_materialized": 0,
+        "edges_rejected_priv06": 0,
+        "reads_performed": 0,
+    }
+    ordered_mounts = registry.list_mounts()
+    for mid in ordered_mounts:
+        reg = registry.get_mount(mid)
+        caps = reg.provider.capabilities()
+        pfx = str((prefixes_by_mount or {}).get(mid, ""))
+        res = shards_mod.ingest_store_into_shards(
+            reg.provider,
+            provider,
+            viewer=eff_viewer,
+            prefix=pfx,
+            mount_id=mid,
+            backend_id=caps.backend_id,
+            lattice=lattice,
+            mode=mode,
+            force_full=force_full,
+            doc_builder=doc_builder,
+        )
+        per_mount[mid] = res
+        for k in totals:
+            totals[k] += int(res.get(k) or 0)
+
+    return {
+        "mounts_synced": list(ordered_mounts),
+        "per_mount": per_mount,
+        "purged_scopes": sorted(set(purged)),
+        **{f"total_{k}": v for k, v in totals.items()},
     }
 
 
@@ -7923,7 +8266,9 @@ __all__ = [
     "recall_local_dir",
     "recall_lock_path",
     "aggregate_epic_index_sharded",
+    "ingest_store_into_shards",
     "open_recall_shard_provider",
     "query_recall_sharded",
+    "sync_mounts_to_recall_shards",
     "sync_recall_shards_from_index",
 ]
