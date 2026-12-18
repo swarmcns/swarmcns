@@ -76,3 +76,5 @@ import CnsFormal.WorktreeCowSeedGateMatrix
 import CnsFormal.StaleRerunGateMatrix
 import CnsFormal.DevcontainerQaGateMatrix
 import CnsFormal.UpstreamDriftGateMatrix
+import CnsFormal.SpiPluginMonotonicGateMatrix
+import CnsFormal.MultiScopeVisibilityMatrix

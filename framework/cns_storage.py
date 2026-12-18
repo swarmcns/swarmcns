@@ -420,6 +420,88 @@ class ScopeLattice:
 
 DEFAULT_SCOPE_LATTICE = ScopeLattice()
 
+MULTI_SCOPE_VISIBILITY_TIERS: tuple[str, ...] = (
+    "public",
+    "repo_private",
+    "local_private",
+    "isolated_mount",
+)
+MULTI_SCOPE_VISIBILITY_RELATIONS: tuple[str, ...] = (
+    "downward_or_eq",
+    "incomparable_or_upward",
+)
+MULTI_SCOPE_VISIBILITY_OPS: tuple[str, ...] = (
+    "read",
+    "bm25",
+    "hebbian",
+    "cross_ref",
+    "export",
+)
+MULTI_SCOPE_VISIBILITY_VERDICTS: tuple[str, ...] = (
+    "allow",
+    "deny_invisible_locked",
+    "deny_static_export_nonpublic",
+    "deny_cross_scope_incomparable",
+    "deny_upward_priv06_ref",
+)
+
+
+def evaluate_multi_scope_visibility_gate(
+    scope_tier: str,
+    viewer_cleared: bool,
+    target_relation: str,
+    op: str,
+    bridge_grant: bool,
+) -> str:
+    """Pure 160-state finite-domain gate for multi-scope visibility & PRIV-06 lattice admissibility.
+
+    Domain: ``scope_tier`` (4) x ``viewer_cleared`` (2) x ``target_relation`` (2)
+    x ``op`` (5) x ``bridge_grant`` (2) = 160 states, exported directly to
+    ``formal/lean/CnsFormal/MultiScopeVisibilityMatrix.lean``.
+
+    Safety invariants enforced across all 160 states:
+      1. Static/public export on any non-public tier ALWAYS returns
+         ``"deny_static_export_nonpublic"``.
+      2. Invisible/uncleared scopes (``viewer_cleared=False``) NEVER allow
+         read, BM25 query, Hebbian reinforcement, cross-ref, or export.
+      3. Incomparable or upward ``hebbian`` operations ALWAYS deny when cleared
+         (``"deny_cross_scope_incomparable"``), even with ``bridge_grant=True``
+         — zero cross-scope Hebbian bleed.
+      4. Incomparable or upward ``cross_ref`` operations ALWAYS deny when cleared
+         (``"deny_upward_priv06_ref"``), enforcing strict downward ``PRIV-06``
+         lattice admissibility.
+      5. Incomparable ``bm25`` queries on ``isolated_mount`` without an explicit
+         ``bridge_grant`` deny with ``"deny_cross_scope_incomparable"``.
+    """
+    if scope_tier not in MULTI_SCOPE_VISIBILITY_TIERS:
+        raise ScopeViolationError(
+            f"Invalid scope_tier {scope_tier!r}; expected one of {', '.join(MULTI_SCOPE_VISIBILITY_TIERS)}"
+        )
+    if target_relation not in MULTI_SCOPE_VISIBILITY_RELATIONS:
+        raise ScopeViolationError(
+            f"Invalid target_relation {target_relation!r}; expected one of {', '.join(MULTI_SCOPE_VISIBILITY_RELATIONS)}"
+        )
+    if op not in MULTI_SCOPE_VISIBILITY_OPS:
+        raise ScopeViolationError(
+            f"Invalid op {op!r}; expected one of {', '.join(MULTI_SCOPE_VISIBILITY_OPS)}"
+        )
+
+    cleared = bool(viewer_cleared)
+    granted = bool(bridge_grant)
+
+    if op == "export" and scope_tier != "public":
+        return "deny_static_export_nonpublic"
+    if not cleared:
+        return "deny_invisible_locked"
+    if target_relation == "incomparable_or_upward":
+        if op == "hebbian":
+            return "deny_cross_scope_incomparable"
+        if op == "cross_ref":
+            return "deny_upward_priv06_ref"
+        if op == "bm25" and scope_tier == "isolated_mount" and not granted:
+            return "deny_cross_scope_incomparable"
+    return "allow"
+
 
 def compute_viewer_clearance_hash(visible: Iterable[ScopeId], is_static_export: bool) -> str:
     """Compute the deterministic 16-hex-char clearance digest for cache and ETag partitioning."""
@@ -1276,6 +1358,10 @@ __all__ = [
     "ExpectedVersion",
     "InvalidObjRefError",
     "Locked",
+    "MULTI_SCOPE_VISIBILITY_OPS",
+    "MULTI_SCOPE_VISIBILITY_RELATIONS",
+    "MULTI_SCOPE_VISIBILITY_TIERS",
+    "MULTI_SCOPE_VISIBILITY_VERDICTS",
     "MountNotFoundError",
     "MountRegistration",
     "ObjRef",
@@ -1300,6 +1386,7 @@ __all__ = [
     "ViewerContext",
     "WriteResult",
     "compute_viewer_clearance_hash",
+    "evaluate_multi_scope_visibility_gate",
     "from_uri",
     "is_valid_scope_id",
     "normalize_scope_id",

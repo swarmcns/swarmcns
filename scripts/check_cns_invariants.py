@@ -477,7 +477,7 @@ def check_lock_ordering(
     repo_root: pathlib.Path = REPO_ROOT,
     ast_cache: dict[pathlib.Path, ast.Module] | None = None,
 ) -> None:
-    """Forbid nested cross-lock acquisition across epic_lock, board_lock, recall_index_lock, ingest_state_lock, and otlp_lock."""
+    """Forbid nested cross-lock acquisition, dynamic acquire_mutex() scopes, and nested same-kind epic_lock."""
     scan_dirs = [repo_root / "framework", repo_root / "modules"]
     lock_aliases = {
         "epic_lock": "epic_lock",
@@ -505,20 +505,54 @@ def check_lock_ordering(
         "_flight_recorder_lock": "flight_recorder_lock",
         "_remote_transport_lock": "remote_transport_lock",
         "_repo_claim_lock": "repo_claim_lock",
+        "repo_claim_lock": "repo_claim_lock",
         "_guard_lock": "guard_lock",
+        "guard_lock": "guard_lock",
         "_skill_waivers_lock": "skill_waivers_lock",
         "_local_file_lock": "local_file_lock",
         "housekeep_lock": "housekeep_lock",
         "chain_lock": "chain_lock",
         "followon_lock": "followon_lock",
     }
+    acquire_mutex_scopes = {
+        "epic": "epic_lock",
+        "board": "board_lock",
+        "chain": "chain_lock",
+        "followon": "followon_lock",
+        "worktree_lineage": "worktree_lineage_lock",
+        "guard": "guard_lock",
+        "repo_claim": "repo_claim_lock",
+    }
+
+    def _call_name(expr: ast.Call) -> str:
+        func = expr.func
+        return func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else "")
+
+    def _resolve_acquire_mutex_scope(expr: ast.Call) -> tuple[str | None, str | None]:
+        scope_arg: ast.AST | None = None
+        for kw in expr.keywords:
+            if kw.arg == "scope":
+                scope_arg = kw.value
+                break
+        if scope_arg is None and len(expr.args) >= 2:
+            scope_arg = expr.args[1]
+        if scope_arg is None:
+            return None, "acquire_mutex() requires a literal scope argument"
+        if not (isinstance(scope_arg, ast.Constant) and isinstance(scope_arg.value, str)):
+            return None, "acquire_mutex() requires a string literal scope argument (non-literal/dynamic scope forbidden)"
+        mapped = acquire_mutex_scopes.get(scope_arg.value)
+        if mapped is None:
+            return None, f"acquire_mutex() has unrecognized scope literal {scope_arg.value!r}"
+        return mapped, None
 
     def _lock_kind(withitem: ast.withitem) -> str | None:
         expr = withitem.context_expr
         if not isinstance(expr, ast.Call):
             return None
-        func = expr.func
-        name = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else "")
+        name = _call_name(expr)
+        if name == "acquire_mutex":
+            mapped, _err = _resolve_acquire_mutex_scope(expr)
+            return mapped
         return lock_aliases.get(name)
 
     for base_dir in scan_dirs:
@@ -534,18 +568,30 @@ def check_lock_ordering(
                 def __init__(self) -> None:
                     self.active_locks: list[str] = []
 
+                def visit_Call(self, node: ast.Call) -> None:
+                    if _call_name(node) == "acquire_mutex":
+                        _mapped, err_msg = _resolve_acquire_mutex_scope(node)
+                        if err_msg is not None:
+                            errors.append(f"{err_msg} in {rel}:{node.lineno}")
+                    self.generic_visit(node)
+
                 def visit_With(self, node: ast.With) -> None:
                     entered: list[str] = []
                     for item in node.items:
                         lk = _lock_kind(item)
                         if lk:
-                            if self.active_locks and any(prev != lk for prev in self.active_locks):
-                                # repo_claim_lock is strictly ordered as an outer lock wrapping epic_lock only (CTL-01).
-                                allowed_outer = lk == "epic_lock" and self.active_locks == ["repo_claim_lock"]
-                                if not allowed_outer:
+                            if self.active_locks:
+                                if lk == "epic_lock" and "epic_lock" in self.active_locks:
                                     errors.append(
-                                        f"Nested cross-lock ({' -> '.join(self.active_locks)} -> {lk}) in {rel}:{node.lineno}"
+                                        f"Nested same-kind lock ({' -> '.join(self.active_locks)} -> {lk}) in {rel}:{node.lineno}"
                                     )
+                                elif any(prev != lk for prev in self.active_locks):
+                                    # repo_claim_lock is strictly ordered as an outer lock wrapping epic_lock only (CTL-01).
+                                    allowed_outer = lk == "epic_lock" and self.active_locks == ["repo_claim_lock"]
+                                    if not allowed_outer:
+                                        errors.append(
+                                            f"Nested cross-lock ({' -> '.join(self.active_locks)} -> {lk}) in {rel}:{node.lineno}"
+                                        )
                             entered.append(lk)
                             self.active_locks.append(lk)
                     self.generic_visit(node)
@@ -553,6 +599,477 @@ def check_lock_ordering(
                         self.active_locks.pop()
 
             LockVisitor().visit(tree)
+
+
+_STORAGE_SPI_RAW_IO_EXEMPT: frozenset[str] = frozenset({
+    "framework/_atomic.py",
+    "framework/cns_storage_git.py",
+    "framework/cns_config.py",
+    "framework/cns_storage_companion_git.py",
+})
+
+_APPROVED_SQLITE_CONNECT_FILES: frozenset[str] = frozenset({
+    "framework/cns_storage_sqlite.py",
+    "framework/cns_recall.py",
+    "framework/cns_recall_shards.py",
+    "framework/cns_housekeep.py",
+    "framework/cns_finops_parsers.py",
+})
+
+_CLI_STARTUP_SQLITE_BAN_FILES: frozenset[str] = frozenset({
+    "framework/epic.py",
+    "framework/cns_housekeep.py",
+    "framework/cns_finops_parsers.py",
+    "framework/cns_storage.py",
+    "framework/cns_storage_git.py",
+    "framework/cns_config.py",
+    "framework/cns_clients.py",
+    "framework/cns_extensions.py",
+})
+
+_LEGACY_RAW_IO_DEBT: dict[str, int] = {
+    "framework/audit_state.py": 3,
+    "framework/claim_store.py": 18,
+    "framework/cns_ambient.py": 1,
+    "framework/cns_autopilot_kernel.py": 22,
+    "framework/cns_backlog.py": 9,
+    "framework/cns_bakeoff.py": 5,
+    "framework/cns_blueprints.py": 10,
+    "framework/cns_board.py": 28,
+    "framework/cns_bulk.py": 2,
+    "framework/cns_card_lifecycle.py": 4,
+    "framework/cns_chain.py": 10,
+    "framework/cns_chat_store.py": 4,
+    "framework/cns_community.py": 4,
+    "framework/cns_control.py": 9,
+    "framework/cns_control_loops.py": 4,
+    "framework/cns_cross_repo.py": 3,
+    "framework/cns_deps.py": 8,
+    "framework/cns_device.py": 4,
+    "framework/cns_diff.py": 6,
+    "framework/cns_digest.py": 5,
+    "framework/cns_doctor.py": 35,
+    "framework/cns_email_cos.py": 5,
+    "framework/cns_factory.py": 1,
+    "framework/cns_finops.py": 3,
+    "framework/cns_finops_parsers.py": 10,
+    "framework/cns_followon.py": 5,
+    "framework/cns_gc.py": 4,
+    "framework/cns_guard.py": 13,
+    "framework/cns_housekeep.py": 4,
+    "framework/cns_human_wait.py": 2,
+    "framework/cns_init.py": 23,
+    "framework/cns_intake.py": 12,
+    "framework/cns_llm_router.py": 3,
+    "framework/cns_mandates.py": 4,
+    "framework/cns_mcp.py": 2,
+    "framework/cns_mcp_http.py": 3,
+    "framework/cns_methodologies.py": 4,
+    "framework/cns_openapi.py": 8,
+    "framework/cns_orchestrator.py": 5,
+    "framework/cns_plan_gate.py": 5,
+    "framework/cns_preflight.py": 3,
+    "framework/cns_privacy.py": 14,
+    "framework/cns_proof.py": 7,
+    "framework/cns_publish_audit.py": 2,
+    "framework/cns_recall.py": 11,
+    "framework/cns_reflex.py": 5,
+    "framework/cns_remote_leases.py": 1,
+    "framework/cns_remote_transport.py": 4,
+    "framework/cns_replay.py": 6,
+    "framework/cns_review.py": 1,
+    "framework/cns_rewind.py": 8,
+    "framework/cns_rollback.py": 1,
+    "framework/cns_routing.py": 2,
+    "framework/cns_rules_lint.py": 1,
+    "framework/cns_sandbox.py": 9,
+    "framework/cns_security.py": 4,
+    "framework/cns_sentinel.py": 5,
+    "framework/cns_service.py": 4,
+    "framework/cns_showcase.py": 3,
+    "framework/cns_sim.py": 42,
+    "framework/cns_site.py": 27,
+    "framework/cns_skills.py": 7,
+    "framework/cns_top.py": 2,
+    "framework/cns_triggers.py": 5,
+    "framework/cns_trust.py": 26,
+    "framework/cns_upstream.py": 11,
+    "framework/cns_webhooks.py": 3,
+    "framework/cns_worktree.py": 10,
+    "framework/epic.py": 101,
+    "framework/knowledge.py": 14,
+    "framework/paper_trail.py": 12,
+    "framework/streams.py": 5,
+    "modules/autopilot/autopilot.py": 2,
+    "modules/autopilot/runners.py": 1,
+    "modules/autopilot/watchdog.py": 1,
+    "modules/experiments/experiments.py": 7,
+    "modules/github_bridge/bridge.py": 5,
+    "modules/lean/lean_audit.py": 5,
+    "modules/lean/lean_dag.py": 3,
+    "modules/ops/ops.py": 2,
+    "modules/releases/releases.py": 1,
+    "modules/theory/relations.py": 2,
+    "modules/trackers/bridge.py": 4,
+}
+
+_LEGACY_ATOMIC_DEBT: dict[str, int] = {
+    "framework/cns_ambient.py": 1,
+    "framework/cns_autopilot_kernel.py": 3,
+    "framework/cns_backlog.py": 2,
+    "framework/cns_bakeoff.py": 1,
+    "framework/cns_blueprints.py": 1,
+    "framework/cns_board.py": 23,
+    "framework/cns_bulk.py": 1,
+    "framework/cns_card_lifecycle.py": 2,
+    "framework/cns_chain.py": 3,
+    "framework/cns_chat_store.py": 6,
+    "framework/cns_community.py": 3,
+    "framework/cns_control.py": 9,
+    "framework/cns_device.py": 2,
+    "framework/cns_diff.py": 2,
+    "framework/cns_digest.py": 1,
+    "framework/cns_doctor.py": 3,
+    "framework/cns_email_cos.py": 6,
+    "framework/cns_factory.py": 2,
+    "framework/cns_finops.py": 1,
+    "framework/cns_finops_parsers.py": 1,
+    "framework/cns_followon.py": 2,
+    "framework/cns_gc.py": 2,
+    "framework/cns_guard.py": 1,
+    "framework/cns_housekeep.py": 1,
+    "framework/cns_human_wait.py": 1,
+    "framework/cns_init.py": 11,
+    "framework/cns_intake.py": 13,
+    "framework/cns_llm_router.py": 2,
+    "framework/cns_mandates.py": 7,
+    "framework/cns_mcp.py": 1,
+    "framework/cns_mcp_http.py": 2,
+    "framework/cns_methodologies.py": 2,
+    "framework/cns_openapi.py": 3,
+    "framework/cns_plan_gate.py": 1,
+    "framework/cns_privacy.py": 4,
+    "framework/cns_proof.py": 1,
+    "framework/cns_publish_audit.py": 1,
+    "framework/cns_reflex.py": 1,
+    "framework/cns_remote_transport.py": 1,
+    "framework/cns_review.py": 1,
+    "framework/cns_rewind.py": 4,
+    "framework/cns_routing.py": 3,
+    "framework/cns_sandbox.py": 3,
+    "framework/cns_security.py": 1,
+    "framework/cns_sentinel.py": 1,
+    "framework/cns_service.py": 2,
+    "framework/cns_showcase.py": 1,
+    "framework/cns_site.py": 10,
+    "framework/cns_skills.py": 1,
+    "framework/cns_triggers.py": 1,
+    "framework/cns_trust.py": 1,
+    "framework/cns_upstream.py": 3,
+    "framework/cns_worktree.py": 1,
+    "framework/epic.py": 52,
+    "modules/experiments/experiments.py": 2,
+    "modules/github_bridge/bridge.py": 4,
+    "modules/github_bridge/hooks.py": 1,
+    "modules/lean/lean_audit.py": 2,
+    "modules/lean/lean_dag.py": 2,
+    "modules/releases/releases.py": 3,
+    "modules/theory/relations.py": 1,
+    "modules/trackers/bridge.py": 1,
+}
+
+_LEGACY_UNKEYED_CACHE_DEBT: dict[str, int] = {
+    "framework/streams.py": 5,
+    "framework/cns_site.py": 1,
+}
+
+_RAW_PATH_IO_METHODS: frozenset[str] = frozenset({
+    "read_text",
+    "write_text",
+    "read_bytes",
+    "write_bytes",
+    "open",
+    "unlink",
+    "rmdir",
+})
+_RAW_OS_IO_FUNCS: frozenset[str] = frozenset({"open", "replace", "rename", "unlink", "remove"})
+_RAW_SHUTIL_IO_FUNCS: frozenset[str] = frozenset({
+    "rmtree",
+    "move",
+    "copy",
+    "copy2",
+    "copyfile",
+    "copyfileobj",
+    "copytree",
+})
+_NON_PATH_OPEN_OWNERS: frozenset[str] = frozenset({
+    "os",
+    "shutil",
+    "sqlite3",
+    "webbrowser",
+    "tarfile",
+    "zipfile",
+    "gzip",
+    "bz2",
+    "lzma",
+    "io",
+    "urllib",
+})
+_ATOMIC_WRITE_FUNCS: frozenset[str] = frozenset({
+    "atomic_write_text",
+    "atomic_write_bytes",
+    "atomic_write_json",
+    "atomic_write_yaml",
+})
+_CACHE_VIEWER_TOKENS: tuple[str, ...] = ("viewer", "scope", "clearance", "visible")
+
+
+def _is_raw_io_call(node: ast.Call) -> bool:
+    fn = node.func
+    if isinstance(fn, ast.Name):
+        return fn.id == "open"
+    if isinstance(fn, ast.Attribute):
+        attr = fn.attr
+        owner = fn.value.id if isinstance(fn.value, ast.Name) else ""
+        owner_attr = fn.value.attr if isinstance(fn.value, ast.Attribute) else ""
+        if owner == "os" and attr in _RAW_OS_IO_FUNCS:
+            return True
+        if owner == "shutil" and attr in _RAW_SHUTIL_IO_FUNCS:
+            return True
+        if attr in _RAW_PATH_IO_METHODS:
+            if attr == "open" and (
+                owner in _NON_PATH_OPEN_OWNERS
+                or "opener" in owner.lower()
+                or "opener" in owner_attr.lower()
+            ):
+                return False
+            return True
+    return False
+
+
+def _is_atomic_write_call(node: ast.Call) -> bool:
+    fn = node.func
+    if isinstance(fn, ast.Name):
+        return fn.id in _ATOMIC_WRITE_FUNCS
+    if isinstance(fn, ast.Attribute):
+        return fn.attr in _ATOMIC_WRITE_FUNCS
+    return False
+
+
+def _find_top_level_sqlite_imports(tree: ast.Module) -> list[int]:
+    """Return line numbers of module-import-time ``sqlite3`` imports (excluding function/class bodies)."""
+    lines: list[int] = []
+
+    def _walk_top(stmts: list[ast.stmt]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    if alias.name == "sqlite3" or alias.name.startswith("sqlite3."):
+                        lines.append(stmt.lineno)
+            elif isinstance(stmt, ast.ImportFrom):
+                if stmt.module and (stmt.module == "sqlite3" or stmt.module.startswith("sqlite3.")):
+                    lines.append(stmt.lineno)
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            else:
+                for field_name in ("body", "orelse", "finalbody"):
+                    child = getattr(stmt, field_name, None)
+                    if isinstance(child, list):
+                        _walk_top([c for c in child if isinstance(c, ast.stmt)])
+                handlers = getattr(stmt, "handlers", None)
+                if isinstance(handlers, list):
+                    for h in handlers:
+                        if isinstance(h, ast.ExceptHandler):
+                            _walk_top(h.body)
+                cases = getattr(stmt, "cases", None)
+                if isinstance(cases, list):
+                    for mc in cases:
+                        body = getattr(mc, "body", None)
+                        if isinstance(body, list):
+                            _walk_top([c for c in body if isinstance(c, ast.stmt)])
+
+    _walk_top(tree.body)
+    return lines
+
+
+def _find_unkeyed_caches(tree: ast.Module) -> list[str]:
+    """Detect cache dicts indexed by ``str(path)`` or ``'lite'``/``'full'`` without viewer/scope keys."""
+    unkeyed: set[str] = set()
+
+    def _cache_name(expr: ast.AST) -> str | None:
+        cname: str | None = None
+        if isinstance(expr, ast.Name):
+            cname = expr.id
+        elif isinstance(expr, ast.Attribute):
+            cname = expr.attr
+        if cname is None:
+            return None
+        low = cname.lower()
+        if low in {"local_cache", "prev_cache"}:
+            return None
+        if low == "cache" or low.endswith("_cache"):
+            return cname
+        return None
+
+    def _has_viewer_key(node: ast.AST, env: dict[str, ast.AST]) -> bool:
+        expanded: list[ast.AST] = [node]
+        seen: set[str] = set()
+        for _ in range(3):
+            next_nodes: list[ast.AST] = []
+            for n in expanded:
+                for sub in ast.walk(n):
+                    if isinstance(sub, ast.Name) and sub.id in env and sub.id not in seen:
+                        seen.add(sub.id)
+                        next_nodes.append(env[sub.id])
+            if not next_nodes:
+                break
+            expanded.extend(next_nodes)
+        for n in expanded:
+            for sub in ast.walk(n):
+                if isinstance(sub, ast.Name):
+                    low = sub.id.lower()
+                    if any(tok in low for tok in _CACHE_VIEWER_TOKENS):
+                        return True
+                elif isinstance(sub, ast.Attribute):
+                    low = sub.attr.lower()
+                    if any(tok in low for tok in _CACHE_VIEWER_TOKENS):
+                        return True
+        return False
+
+    class CacheVisitor(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.env: dict[str, ast.AST] = {}
+
+        def _visit_fn(self, node: ast.AST) -> None:
+            old = self.env
+            self.env = dict(old)
+            self.generic_visit(node)
+            self.env = old
+
+        visit_FunctionDef = _visit_fn
+        visit_AsyncFunctionDef = _visit_fn
+
+        def visit_Assign(self, node: ast.Assign) -> None:
+            if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                self.env[node.targets[0].id] = node.value
+            for tgt in node.targets:
+                cname = _cache_name(tgt)
+                if cname and isinstance(node.value, ast.Dict):
+                    for k in node.value.keys:
+                        if isinstance(k, ast.Constant) and k.value in ("lite", "full"):
+                            unkeyed.add(cname)
+            self.generic_visit(node)
+
+        def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+            if isinstance(node.target, ast.Name) and node.value is not None:
+                self.env[node.target.id] = node.value
+            cname = _cache_name(node.target)
+            if cname and isinstance(node.value, ast.Dict):
+                for k in node.value.keys:
+                    if isinstance(k, ast.Constant) and k.value in ("lite", "full"):
+                        unkeyed.add(cname)
+            self.generic_visit(node)
+
+        def visit_Subscript(self, node: ast.Subscript) -> None:
+            cname = _cache_name(node.value)
+            if cname and not _has_viewer_key(node.slice, self.env):
+                unkeyed.add(cname)
+            self.generic_visit(node)
+
+        def visit_Call(self, node: ast.Call) -> None:
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "get" and node.args:
+                cname = _cache_name(node.func.value)
+                if cname and not _has_viewer_key(node.args[0], self.env):
+                    unkeyed.add(cname)
+            self.generic_visit(node)
+
+    CacheVisitor().visit(tree)
+    return sorted(unkeyed)
+
+
+def check_storage_spi_persistence_ratchet(
+    errors: list[str],
+    *,
+    repo_root: pathlib.Path = REPO_ROOT,
+    ast_cache: dict[pathlib.Path, ast.Module] | None = None,
+) -> None:
+    """Enforce monotonic Storage SPI persistence-sink, sqlite3, startup-import, and cache-keying ratchets."""
+    scan_dirs = [repo_root / "framework", repo_root / "modules"]
+    for base_dir in scan_dirs:
+        if not base_dir.is_dir():
+            continue
+        for py_file in sorted(base_dir.rglob("*.py")):
+            if "__pycache__" in py_file.parts:
+                continue
+            rel = _rel(py_file, repo_root)
+            tree = _parsed_ast(py_file, ast_cache)
+
+            raw_io_count = 0
+            atomic_count = 0
+            sqlite_connect_lines: list[int] = []
+            sqlite_mod_aliases: set[str] = {"sqlite3"}
+            sqlite_connect_aliases: set[str] = set()
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "sqlite3":
+                            sqlite_mod_aliases.add(alias.asname or "sqlite3")
+                elif isinstance(node, ast.ImportFrom) and node.module == "sqlite3":
+                    for alias in node.names:
+                        if alias.name == "connect":
+                            sqlite_connect_aliases.add(alias.asname or "connect")
+
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                if _is_raw_io_call(node):
+                    raw_io_count += 1
+                if _is_atomic_write_call(node):
+                    atomic_count += 1
+                fn = node.func
+                if isinstance(fn, ast.Attribute) and fn.attr == "connect":
+                    if isinstance(fn.value, ast.Name) and fn.value.id in sqlite_mod_aliases:
+                        sqlite_connect_lines.append(node.lineno)
+                elif isinstance(fn, ast.Name) and fn.id in sqlite_connect_aliases:
+                    sqlite_connect_lines.append(node.lineno)
+
+            if rel not in _STORAGE_SPI_RAW_IO_EXEMPT:
+                raw_ceiling = _LEGACY_RAW_IO_DEBT.get(rel, 0)
+                if raw_io_count > raw_ceiling:
+                    errors.append(
+                        f"Storage SPI raw-IO ratchet violation in {rel}: found {raw_io_count} raw file IO calls "
+                        f"(ceiling={raw_ceiling}); route new IO through ArtifactStoreProvider"
+                    )
+                atomic_ceiling = _LEGACY_ATOMIC_DEBT.get(rel, 0)
+                if atomic_count > atomic_ceiling:
+                    errors.append(
+                        f"Storage SPI _atomic bypass ratchet violation in {rel}: found {atomic_count} direct atomic_write_* calls "
+                        f"(ceiling={atomic_ceiling}); route new writes through ArtifactStoreProvider.write_cas()"
+                    )
+
+            if sqlite_connect_lines and rel not in _APPROVED_SQLITE_CONNECT_FILES:
+                lines_str = ", ".join(str(ln) for ln in sqlite_connect_lines)
+                errors.append(
+                    f"Storage SPI sqlite3.connect ratchet violation in {rel}:{lines_str}: "
+                    f"sqlite3.connect() is forbidden outside approved shard/store/telemetry modules"
+                )
+
+            if rel in _CLI_STARTUP_SQLITE_BAN_FILES:
+                for lineno in _find_top_level_sqlite_imports(tree):
+                    errors.append(
+                        f"Storage SPI startup import violation in {rel}:{lineno}: "
+                        f"top-level sqlite3 import is forbidden in CLI-startup module"
+                    )
+
+            if rel in ("framework/streams.py", "framework/cns_site.py"):
+                unkeyed_caches = _find_unkeyed_caches(tree)
+                cache_ceiling = _LEGACY_UNKEYED_CACHE_DEBT.get(rel, 0)
+                if len(unkeyed_caches) > cache_ceiling:
+                    errors.append(
+                        f"Storage SPI unkeyed-cache ratchet violation in {rel}: found {len(unkeyed_caches)} unkeyed cache(s) "
+                        f"({', '.join(unkeyed_caches)}; ceiling={cache_ceiling}) without viewer/scope keys"
+                    )
 
 
 _ALLOWED_XML_NS_PREFIXES = (
@@ -5848,6 +6365,7 @@ def main() -> int:
     check_zero_dep_imports(errors, ast_cache=ast_cache)
     check_dangerous_apis(errors, ast_cache=ast_cache)
     check_lock_ordering(errors, ast_cache=ast_cache)
+    check_storage_spi_persistence_ratchet(errors, ast_cache=ast_cache)
     check_site_assets(errors)
     check_eos_site_post_gates(errors)
     check_ops_pii_tracked_gate(errors)
