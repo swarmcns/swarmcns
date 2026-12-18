@@ -348,14 +348,67 @@ def _token_sha256_and_fingerprint(raw_token: str) -> tuple[str, str]:
     return (digest, digest[:12])
 
 
+def _storage_spi() -> Any:
+    try:
+        import cns_storage as cs  # noqa: PLC0415
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as cs  # noqa: PLC0415
+    return cs
+
+
+def _validate_allowed_scopes_value(raw_scopes: Any) -> list[str]:
+    """Validate an explicit ``allowed_scopes`` collection against canonical ScopeId syntax."""
+    if isinstance(raw_scopes, (str, bytes)) or not hasattr(raw_scopes, "__iter__"):
+        raise ValueError("allowed_scopes must be a list/tuple/set of valid ScopeId strings")
+    cs = _storage_spi()
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw_scopes:
+        if not isinstance(item, str) or not cs.is_valid_scope_id(item):
+            raise ValueError(f"Invalid ScopeId in allowed_scopes: {item!r}")
+        if item not in seen:
+            seen.add(item)
+            cleaned.append(item)
+    return sorted(cleaned)
+
+
+def _load_token_allowed_scopes(record: Mapping[str, Any]) -> tuple[bool, list[str], str]:
+    """Load and validate ``allowed_scopes`` from a persisted token record.
+
+    Missing or ``None`` ``allowed_scopes`` fails closed to ``["public"]``.
+    Present-but-invalid values return ``(False, [], reason)``.
+    """
+    if "allowed_scopes" not in record or record.get("allowed_scopes") is None:
+        return True, ["public"], "default_public"
+    raw_val = record.get("allowed_scopes")
+    try:
+        return True, _validate_allowed_scopes_value(raw_val), "ok"
+    except ValueError as exc:
+        return False, [], f"invalid_allowed_scopes: {exc}"
+
+
+def _default_token_allowed_scopes(repo_root: Path | str, profile: str) -> list[str]:
+    """Return safe default ``allowed_scopes`` for newly minted MCP HTTP tokens."""
+    if profile not in ("owner_readonly", "core", "cos", "full"):
+        return ["public"]
+    try:
+        repo_cfg = cns_config.load_repo_config(repo_root=Path(repo_root).expanduser().resolve())
+        if cns_config.is_multi_user_mode(repo_cfg):
+            return ["public"]
+    except Exception:  # noqa: BLE001 — fail closed on config error
+        return ["public"]
+    return ["local_private", "public", "repo_private"]
+
+
 def ensure_mcp_http_token(
     repo_root: Path | str,
     *,
     label: str = "default",
     profile: str = "readonly",
     rotate: bool = False,
+    allowed_scopes: Sequence[str] | frozenset[str] | set[str] | None = None,
 ) -> dict[str, Any]:
-    """Create or rotate a SHA-256 hashed MCP HTTP bearer token in ``0o600`` ``.eos-local/mcp_http_tokens.json``.
+    """Create or rotate a SHA-256 hashed MCP HTTP bearer token in ``0o600`` ``.cns-local/mcp_http_tokens.json``.
 
     The plaintext ``token`` is returned ONLY when a token is newly created or
     rotated; it is NEVER persisted to disk or written to audit logs.
@@ -365,6 +418,7 @@ def ensure_mcp_http_token(
         raise ValueError(
             f"Invalid MCP HTTP profile {profile!r}; expected one of {', '.join(VALID_MCP_HTTP_PROFILES)}"
         )
+    explicit_scopes = _validate_allowed_scopes_value(allowed_scopes) if allowed_scopes is not None else None
 
     token_path = _assert_safe_eos_local_file(repo_root, "mcp_http_tokens.json", create_dir=True)
     lock = _token_store_lock_for(token_path)
@@ -381,12 +435,14 @@ def ensure_mcp_http_token(
         existing = tokens_map.get(clean_label)
 
         if isinstance(existing, dict) and not bool(existing.get("revoked", False)) and not rotate:
+            _sc_ok, existing_scopes, _sc_reason = _load_token_allowed_scopes(existing)
             return {
                 "ok": True,
                 "created": False,
                 "rotated": False,
                 "label": clean_label,
                 "profile": str(existing.get("profile") or profile),
+                "allowed_scopes": existing_scopes if _sc_ok else ["public"],
                 "fingerprint": str(existing.get("fingerprint") or ""),
                 "token": None,
                 "token_path": str(token_path),
@@ -396,9 +452,17 @@ def ensure_mcp_http_token(
         digest, fingerprint = _token_sha256_and_fingerprint(raw_token)
         now_iso = _utc_now_iso()
         is_rotation = isinstance(existing, dict)
+        if explicit_scopes is not None:
+            eff_scopes = explicit_scopes
+        elif is_rotation and isinstance(existing, dict):
+            _sc_ok, prev_scopes, _sc_reason = _load_token_allowed_scopes(existing)
+            eff_scopes = prev_scopes if _sc_ok else ["public"]
+        else:
+            eff_scopes = _default_token_allowed_scopes(repo_root, profile)
         entry: dict[str, Any] = {
             "label": clean_label,
             "profile": profile,
+            "allowed_scopes": eff_scopes,
             "token_sha256": digest,
             "fingerprint": fingerprint,
             "created_at": str(existing.get("created_at") or now_iso) if is_rotation else now_iso,
@@ -423,6 +487,7 @@ def ensure_mcp_http_token(
             "rotated": is_rotation,
             "label": clean_label,
             "profile": profile,
+            "allowed_scopes": list(eff_scopes),
             "fingerprint": fingerprint,
             "token": raw_token,
             "token_path": str(token_path),
@@ -434,25 +499,32 @@ def rotate_bearer_token(
     *,
     label: str = "default",
     profile: str | None = None,
+    allowed_scopes: Sequence[str] | frozenset[str] | set[str] | None = None,
 ) -> dict[str, Any]:
-    """Rotate a bearer token in ``0o600`` ``.eos-local/mcp_http_tokens.json``, preserving existing profile if omitted."""
+    """Rotate a bearer token in ``0o600`` ``.cns-local/mcp_http_tokens.json``, preserving existing profile & scopes if omitted."""
     clean_label = _validate_label(label)
     token_path = _assert_safe_eos_local_file(repo_root, "mcp_http_tokens.json", create_dir=True)
     eff_profile = profile
-    if eff_profile is None and token_path.exists():
+    eff_scopes = allowed_scopes
+    if (eff_profile is None or eff_scopes is None) and token_path.exists():
         lock = _token_store_lock_for(token_path)
         with lock:
             ok, parsed, reason = _read_0600_json_nofollow(token_path)
             if not ok or parsed is None:
                 raise PermissionError(f"Refusing invalid/insecure MCP HTTP token store ({reason}): {token_path}")
             rec = (parsed.get("tokens") or {}).get(clean_label)
-            if isinstance(rec, dict) and rec.get("profile") in VALID_MCP_HTTP_PROFILES:
-                eff_profile = str(rec["profile"])
+            if isinstance(rec, dict):
+                if eff_profile is None and rec.get("profile") in VALID_MCP_HTTP_PROFILES:
+                    eff_profile = str(rec["profile"])
+                if eff_scopes is None:
+                    _sc_ok, prev_scopes, _sc_reason = _load_token_allowed_scopes(rec)
+                    eff_scopes = prev_scopes if _sc_ok else ["public"]
     return ensure_mcp_http_token(
         repo_root,
         label=clean_label,
         profile=eff_profile or "readonly",
         rotate=True,
+        allowed_scopes=eff_scopes,
     )
 
 
@@ -610,14 +682,24 @@ def verify_mcp_http_bearer(
     profile_ok = entry_profile in VALID_MCP_HTTP_PROFILES
     if expected_profile is not None:
         profile_ok = profile_ok and (expected_profile in VALID_MCP_HTTP_PROFILES) and (entry_profile == expected_profile)
+    scopes_ok, entry_scopes, scopes_reason = _load_token_allowed_scopes(matched_entry)
+    overall_ok = bool(profile_ok and scopes_ok)
+    if not profile_ok:
+        final_reason = "profile_mismatch_or_invalid"
+    elif not scopes_ok:
+        final_reason = scopes_reason
+    else:
+        final_reason = "ok"
 
     return {
-        "ok": bool(profile_ok),
-        "valid": bool(profile_ok),
+        "ok": overall_ok,
+        "valid": overall_ok,
         "token_store_valid_0600": True,
         "matched": True,
         "profile_valid": bool(profile_ok),
-        "reason": "ok" if profile_ok else "profile_mismatch_or_invalid",
+        "allowed_scopes_valid": bool(scopes_ok),
+        "allowed_scopes": list(entry_scopes) if scopes_ok else [],
+        "reason": final_reason,
         "fingerprint": entry_fp,
         "profile": entry_profile,
         "label": matched_label,
@@ -817,7 +899,7 @@ def _extract_bearer_from_header(auth_header: str) -> str:
 
 
 class McpHttpSessionStore:
-    """Thread-safe bounded store mapping ``Mcp-Session-Id`` to token fingerprint, profile & protocol version."""
+    """Thread-safe bounded store mapping ``Mcp-Session-Id`` to token fingerprint, profile, allowed_scopes & protocol version."""
 
     def __init__(
         self,
@@ -838,9 +920,15 @@ class McpHttpSessionStore:
         token_fingerprint: str,
         profile: str,
         protocol_version: str = DEFAULT_MCP_HTTP_PROTOCOL_VERSION,
+        allowed_scopes: Sequence[str] | frozenset[str] | set[str] | None = None,
     ) -> str:
         sid = secrets.token_urlsafe(24)
         now = float(self._clock())
+        bound_scopes = (
+            frozenset(_validate_allowed_scopes_value(allowed_scopes))
+            if allowed_scopes is not None
+            else frozenset({"public"})
+        )
         with self._lock:
             self._prune_unlocked(now)
             if len(self._sessions) >= self.max_sessions:
@@ -850,6 +938,7 @@ class McpHttpSessionStore:
                 "session_id": sid,
                 "token_fingerprint": str(token_fingerprint or "anonymous"),
                 "profile": str(profile),
+                "allowed_scopes": bound_scopes,
                 "protocol_version": str(protocol_version),
                 "created_at": now,
                 "last_seen": now,
@@ -862,11 +951,22 @@ class McpHttpSessionStore:
         *,
         token_fingerprint: str,
         profile: str,
+        current_allowed_scopes: Sequence[str] | frozenset[str] | set[str] | None = None,
     ) -> tuple[str, dict[str, Any] | None]:
-        """Return ``(status, record)`` where status is ``ok``, ``missing``, ``forbidden``, or ``invalid``."""
+        """Return ``(status, record)`` where status is ``ok``, ``missing``, ``forbidden``, or ``invalid``.
+
+        Fails closed with ``forbidden`` if the token fingerprint, profile, or live
+        ``allowed_scopes`` narrowed relative to the session's bound scopes.
+        """
         clean_sid = str(session_id or "").strip()
         if not clean_sid or len(clean_sid) > 128 or any(ch.isspace() for ch in clean_sid):
             return ("invalid", None)
+        live_scopes: frozenset[str] | None = None
+        if current_allowed_scopes is not None:
+            try:
+                live_scopes = frozenset(_validate_allowed_scopes_value(current_allowed_scopes))
+            except ValueError:
+                return ("forbidden", None)
         now = float(self._clock())
         with self._lock:
             self._prune_unlocked(now)
@@ -874,6 +974,9 @@ class McpHttpSessionStore:
             if rec is None:
                 return ("missing", None)
             if rec["token_fingerprint"] != str(token_fingerprint or "anonymous") or rec["profile"] != str(profile):
+                return ("forbidden", None)
+            bound_scopes = frozenset(rec.get("allowed_scopes") or frozenset({"public"}))
+            if live_scopes is not None and not bound_scopes.issubset(live_scopes):
                 return ("forbidden", None)
             rec["last_seen"] = now
             return ("ok", dict(rec))
@@ -884,8 +987,14 @@ class McpHttpSessionStore:
         *,
         token_fingerprint: str,
         profile: str,
+        current_allowed_scopes: Sequence[str] | frozenset[str] | set[str] | None = None,
     ) -> str:
-        status, _rec = self.validate(session_id, token_fingerprint=token_fingerprint, profile=profile)
+        status, _rec = self.validate(
+            session_id,
+            token_fingerprint=token_fingerprint,
+            profile=profile,
+            current_allowed_scopes=current_allowed_scopes,
+        )
         if status != "ok":
             return status
         with self._lock:
@@ -906,20 +1015,23 @@ def _build_mcp_server_for_profile(
     agent: str = "mcp-http",
     caller_identity: str | None = None,
     caller_label: str | None = None,
+    allowed_scopes: Sequence[str] | frozenset[str] | set[str] | None = None,
 ) -> Any:
-    """Instantiate ``cns_mcp.EosMcpServer`` directly for any validated MCP HTTP profile."""
+    """Instantiate canonical ``cns_mcp.CnsMcpServer`` for any validated MCP HTTP profile."""
     if profile not in VALID_MCP_HTTP_PROFILES:
         raise ValueError(
             f"Invalid MCP HTTP profile {profile!r}; expected one of {', '.join(VALID_MCP_HTTP_PROFILES)}"
         )
     if profile not in cns_mcp.VALID_MCP_PROFILES:
         raise ValueError(f"Unsupported MCP profile {profile!r}")
-    return cns_mcp.EosMcpServer(
+    server_cls = getattr(cns_mcp, "CnsMcpServer", cns_mcp.EosMcpServer)
+    return server_cls(
         repo_root,
         profile=profile,
         agent=agent,
         caller_identity=caller_identity,
         caller_label=caller_label,
+        allowed_scopes=allowed_scopes,
     )
 
 
@@ -946,14 +1058,16 @@ def dispatch_mcp_jsonrpc(
     protocol_version_hint: str | None = None,
     caller_identity: str | None = None,
     caller_label: str | None = None,
+    allowed_scopes: Sequence[str] | frozenset[str] | set[str] | None = None,
 ) -> dict[str, Any] | None:
-    """Dispatch one parsed JSON-RPC 2.0 request to ``cns_mcp.EosMcpServer``."""
+    """Dispatch one parsed JSON-RPC 2.0 request to canonical ``cns_mcp.CnsMcpServer``."""
     server = _build_mcp_server_for_profile(
         repo_root,
         profile=profile,
         agent=agent,
         caller_identity=caller_identity,
         caller_label=caller_label,
+        allowed_scopes=allowed_scopes,
     )
     resp = server.handle_message(payload)
     if str(payload.get("method") or "") == "initialize":
@@ -1073,6 +1187,7 @@ def _dispatch_single_rpc_item(
     raw_bearer: str,
     caller_identity: str | None = None,
     caller_label: str | None = None,
+    allowed_scopes: Sequence[str] | frozenset[str] | set[str] | None = None,
 ) -> tuple[int, dict[str, Any] | None, str, str, str]:
     """Validate and dispatch one JSON-RPC 2.0 dict item, returning ``(http_status, resp_obj, rpc_method, tool_name, decision)``."""
     if not isinstance(item, dict):
@@ -1130,6 +1245,7 @@ def _dispatch_single_rpc_item(
                 protocol_version_hint=protocol_version_header,
                 caller_identity=caller_identity,
                 caller_label=caller_label,
+                allowed_scopes=allowed_scopes,
             )
         else:
             rpc_resp = _invoke_handler_fn(
@@ -1220,6 +1336,8 @@ def process_mcp_http_request(
     caller_identity = f"mcp-token:{fp}" if fp else None
     caller_label = token_label or None
     profile_ok = bool(bearer_info.get("profile_valid")) and (profile in VALID_MCP_HTTP_PROFILES)
+    scopes_ok = bool(bearer_info.get("allowed_scopes_valid", True))
+    bearer_allowed_scopes: tuple[str, ...] = tuple(bearer_info.get("allowed_scopes") or ())
 
     if not token_store_ok or not bearer_matched:
         decision = evaluate_mcp_http_auth_gate(True, token_store_ok, bearer_matched, True, profile_ok, True)
@@ -1274,6 +1392,34 @@ def process_mcp_http_request(
             latency_ms=latency_ms,
         )
 
+    if not scopes_ok:
+        latency_ms = (time.monotonic() - t0) * 1000.0
+        _safe_audit_log(
+            repo_root,
+            audit=audit,
+            token_fingerprint=fp,
+            profile=profile,
+            method="http:POST",
+            tool_name="",
+            status_code=403,
+            latency_ms=latency_ms,
+            decision="deny_invalid_allowed_scopes",
+            raw_secret_to_scrub=raw_bearer,
+        )
+        return _json_response_result(
+            status_code=403,
+            body={
+                "error": "invalid_allowed_scopes",
+                "message": "Token record contains invalid allowed_scopes.",
+            },
+            decision="deny_invalid_allowed_scopes",
+            token_fingerprint=fp,
+            profile=profile,
+            method="http:POST",
+            tool_name="",
+            latency_ms=latency_ms,
+        )
+
     clean_proto_hdr = str(protocol_version_header or "").strip() or None
     if clean_proto_hdr is not None and clean_proto_hdr not in MCP_HTTP_PROTOCOL_VERSIONS:
         latency_ms = (time.monotonic() - t0) * 1000.0
@@ -1306,7 +1452,12 @@ def process_mcp_http_request(
     clean_sid = str(session_id_header or "").strip() or None
     active_session_rec: dict[str, Any] | None = None
     if clean_sid is not None and session_store is not None:
-        sid_status, sid_rec = session_store.validate(clean_sid, token_fingerprint=fp, profile=profile)
+        sid_status, sid_rec = session_store.validate(
+            clean_sid,
+            token_fingerprint=fp,
+            profile=profile,
+            current_allowed_scopes=bearer_allowed_scopes,
+        )
         if sid_status in ("missing", "invalid"):
             latency_ms = (time.monotonic() - t0) * 1000.0
             _safe_audit_log(
@@ -1347,7 +1498,7 @@ def process_mcp_http_request(
             )
             return _json_response_result(
                 status_code=403,
-                body={"error": "session_forbidden", "message": "Mcp-Session-Id belongs to a different token or profile."},
+                body={"error": "session_forbidden", "message": "Mcp-Session-Id belongs to a different token, profile, or narrowed allowed_scopes."},
                 decision="deny_session_forbidden",
                 token_fingerprint=fp,
                 profile=profile,
@@ -1511,12 +1662,18 @@ def process_mcp_http_request(
                 raw_bearer=raw_bearer,
                 caller_identity=caller_identity,
                 caller_label=caller_label,
+                allowed_scopes=bearer_allowed_scopes,
             )
             if sub_method == "initialize" and sub_status == 200 and isinstance(sub_resp, dict):
                 neg_ver = str(((sub_resp.get("result") or {}).get("protocolVersion")) or eff_proto)
                 resp_headers["MCP-Protocol-Version"] = neg_ver
                 if session_store is not None:
-                    new_sid = session_store.create(token_fingerprint=fp, profile=profile, protocol_version=neg_ver)
+                    new_sid = session_store.create(
+                        token_fingerprint=fp,
+                        profile=profile,
+                        protocol_version=neg_ver,
+                        allowed_scopes=bearer_allowed_scopes,
+                    )
                     resp_headers["Mcp-Session-Id"] = new_sid
             if sub_resp is not None:
                 batch_responses.append(sub_resp)
@@ -1621,6 +1778,7 @@ def process_mcp_http_request(
         raw_bearer=raw_bearer,
         caller_identity=caller_identity,
         caller_label=caller_label,
+        allowed_scopes=bearer_allowed_scopes,
     )
     resp_headers = {}
     if rpc_method == "initialize" and status_code == 200 and isinstance(rpc_resp, dict):
@@ -1631,6 +1789,7 @@ def process_mcp_http_request(
                 token_fingerprint=fp,
                 profile=profile,
                 protocol_version=neg_ver,
+                allowed_scopes=bearer_allowed_scopes,
             )
     else:
         if clean_sid:
@@ -2171,7 +2330,27 @@ def create_mcp_http_server(
                 )
                 self._send_json_simple(400, {"error": "missing_session_id", "message": "Mcp-Session-Id header required."})
                 return
-            del_status = sessions.delete(sid_hdr, token_fingerprint=fp, profile=profile)
+            if not b_info.get("allowed_scopes_valid", True):
+                _safe_audit_log(
+                    resolved_root,
+                    audit=True,
+                    token_fingerprint=fp or "anonymous",
+                    profile=profile,
+                    method="http:DELETE",
+                    tool_name="",
+                    status_code=403,
+                    latency_ms=(time.monotonic() - t0) * 1000.0,
+                    decision="deny_invalid_allowed_scopes",
+                    raw_secret_to_scrub=raw_bearer,
+                )
+                self._send_json_simple(403, {"error": "invalid_allowed_scopes"})
+                return
+            del_status = sessions.delete(
+                sid_hdr,
+                token_fingerprint=fp,
+                profile=profile,
+                current_allowed_scopes=tuple(b_info.get("allowed_scopes") or ()),
+            )
             if del_status == "deleted":
                 _safe_audit_log(
                     resolved_root,

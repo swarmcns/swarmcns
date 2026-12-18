@@ -8,8 +8,7 @@
 
 #### Stream (no stream)
 
-- [S3-02](../work/S3-02.md) — RecallShardProvider Per-Scope FTS5 Shards, BM25 Noninterference, and :memory:/OpaqueShardStore · gate G3-RECALL-ISOLATION
-- [S3-04](../work/S3-04.md) — Viewer-Keyed Caches, Dashboard ETags, and Per-Token MCP HTTP allowed_scopes Enforcement · gate G3-RECALL-ISOLATION
+- [S3-03](../work/S3-03.md) — Cross-Silo Content-Hash Ingest, PRIV-06 Lattice Edges, and Per-Scope Hebbian Noninterference · gate G3-RECALL-ISOLATION
 
 ## In progress
 
@@ -31,19 +30,19 @@ All 4 cards on this gate are done or dropped.
 
 ### G3-RECALL-ISOLATION
 
-Open cards on this gate: 4 of 5; open cards upstream of them: 0.
+Open cards on this gate: 2 of 5; open cards upstream of them: 0.
 
-Longest open chain (2 cards): S3-02 (todo) → S3-03 (todo)
+Longest open chain (1 cards): S3-03 (todo)
 
 ### G4-GOV-E2E
 
-Open cards on this gate: 3 of 3; open cards upstream of them: 4.
+Open cards on this gate: 3 of 3; open cards upstream of them: 2.
 
-Longest open chain (5 cards): S3-02 (todo) → S3-05 (todo) → S4-01 (todo) → S4-02 (todo) → S4-03 (todo)
+Longest open chain (4 cards): S3-05 (todo) → S4-01 (todo) → S4-02 (todo) → S4-03 (todo)
 
 ### Longest open chain overall
 
-5 cards: S3-02 (todo) → S3-05 (todo) → S4-01 (todo) → S4-02 (todo) → S4-03 (todo)
+4 cards: S3-05 (todo) → S4-01 (todo) → S4-02 (todo) → S4-03 (todo)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -54,9 +53,7 @@ graph TD
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
   subgraph stage_S3 [S3]
-    S3_02["S3-02 · RecallShardProvider Per-Scope FTS5 Shards, BM25 Noninterfer…"]:::todo
     S3_03["S3-03 · Cross-Silo Content-Hash Ingest, PRIV-06 Lattice Edges, and…"]:::todo
-    S3_04["S3-04 · Viewer-Keyed Caches, Dashboard ETags, and Per-Token MCP HTT…"]:::todo
     S3_05["S3-05 · Resolve Exported source_id Stamps for Freshness Across Git…"]:::todo
   end
   subgraph stage_S4 [S4]
@@ -64,13 +61,9 @@ graph TD
     S4_02["S4-02 · Scope-Isolated .cns-board/, Clearance-Matched @verifier, Me…"]:::todo
     S4_03["S4-03 · Assistant/14-Locale UI/Docs Sync, 50-Agent Multi-Backend Ch…"]:::todo
   end
-  S3_02 --> S3_03
-  S3_02 --> S3_05
-  S3_04 --> S3_05
   S3_05 --> S4_01
   S4_01 --> S4_02
   S3_03 --> S4_03
-  S3_04 --> S4_03
   S3_05 --> S4_03
   S4_02 --> S4_03
 ```

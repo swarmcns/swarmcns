@@ -323,12 +323,34 @@ MAX_EMBEDDED_MD_BYTES = 180_000
 ET_ZONE = ZoneInfo("America/New_York")
 
 _STREAM_CACHE_LOCK = threading.Lock()
-_TEXT_CACHE: dict[tuple[str, int], tuple[tuple[int, int, int], str, bool]] = {}
-_SPEC_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
-_CARD_CACHE: dict[str, tuple[tuple[int, int, int], Any, list[dict[str, Any]], list[dict[str, str]], str]] = {}
-_DECISIONS_CACHE: dict[str, tuple[tuple[int, int, int], list[Any], list[str]]] = {}
+_TEXT_CACHE: dict[tuple[Any, ...], tuple[tuple[int, int, int], str, bool]] = {}
+_SPEC_CACHE: dict[tuple[Any, ...], tuple[tuple[int, int, int], dict[str, Any]]] = {}
+_CARD_CACHE: dict[tuple[Any, ...], tuple[tuple[int, int, int], Any, list[dict[str, Any]], list[dict[str, str]], str]] = {}
+_DECISIONS_CACHE: dict[tuple[Any, ...], tuple[tuple[int, int, int], list[Any], list[str]]] = {}
 _EPIC_INGEST_CACHE: dict[tuple[Any, ...], tuple[Any, ...]] = {}
 _MAX_STREAM_CACHE = 4096
+
+
+def _viewer_cache_scope_key(
+    repo_root: Path | str | None,
+    viewer: Any,
+    *,
+    mount_id: str | None = None,
+    backend_id: str | None = None,
+    ref: Any = None,
+) -> tuple[str, str, str, frozenset[str], str]:
+    """Return canonical ``(repo_root, mount_id, backend_id, visible, clearance_hash)`` cache key prefix."""
+    cs = _storage_spi()
+    eff_root = str(Path(repo_root).expanduser().resolve()) if repo_root is not None else ""
+    eff_backend = str(backend_id or (getattr(ref, "backend", None) if ref is not None else None) or cs.DEFAULT_BACKEND)
+    eff_mount = str(mount_id or (getattr(ref, "mount", None) if ref is not None else None) or cs.DEFAULT_MOUNT)
+    return (
+        eff_root,
+        eff_mount,
+        eff_backend,
+        frozenset(viewer.visible),
+        str(viewer.viewer_clearance_hash),
+    )
 
 _SNAPSHOT_TLS = threading.local()
 _SNAPSHOT_PATCH_LOCK = threading.RLock()
@@ -935,11 +957,19 @@ def _safe_read_text(
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
     is_ref = isinstance(path, cs.ObjRef)
     sig = _stat_sig(path) if (not is_ref and store is None) else None
-    cache_key: tuple[Any, ...] | None = None
+    viewer_cache_key: tuple[Any, ...] | None = None
     if sig is not None:
-        cache_key = (str(path), max_bytes, eff_viewer.viewer_clearance_hash, strict_utf8)
+        eff_cache_root = _effective_root_for_path(Path(path), repo_root)
+        viewer_scope_key = _viewer_cache_scope_key(eff_cache_root, eff_viewer)
+        viewer_cache_key = (
+            viewer_scope_key,
+            str(Path(path).resolve()),
+            max_bytes,
+            strict_utf8,
+            sig,
+        )
         with _STREAM_CACHE_LOCK:
-            hit = _TEXT_CACHE.get(cache_key)
+            hit = _TEXT_CACHE.get(viewer_cache_key)
             if hit is not None and hit[0] == sig:
                 return hit[1], hit[2]
 
@@ -984,10 +1014,10 @@ def _safe_read_text(
     text = raw.decode("utf-8", errors="strict" if strict_utf8 else "replace")
     if truncated:
         text += "\n\n_(Truncated for site preview; open source file for full content.)_"
-    if sig is not None and cache_key is not None:
+    if sig is not None and viewer_cache_key is not None:
         with _STREAM_CACHE_LOCK:
             _trim_cache(_TEXT_CACHE)
-            _TEXT_CACHE[cache_key] = (sig, text, truncated)
+            _TEXT_CACHE[viewer_cache_key] = (sig, text, truncated)
     return text, truncated
 
 
@@ -1357,11 +1387,12 @@ def _build_spec_doc_cached(
     is_ref = isinstance(p, cs.ObjRef)
     sig = _stat_sig(p) if (not is_ref and store is None) else None
     key_base = p.uri if is_ref else str(Path(p).resolve())
-    cache_key = (key_base, eff_viewer.viewer_clearance_hash)
+    viewer_scope_key = _viewer_cache_scope_key(repo_root, eff_viewer, ref=p if is_ref else None)
+    viewer_cache_key = (viewer_scope_key, key_base, sig)
     cached_doc: dict[str, Any] | None = None
     if sig is not None:
         with _STREAM_CACHE_LOCK:
-            hit = _SPEC_CACHE.get(cache_key)
+            hit = _SPEC_CACHE.get(viewer_cache_key)
             if hit is not None and hit[0] == sig:
                 cached_doc = hit[1]
     if cached_doc is None:
@@ -1385,7 +1416,7 @@ def _build_spec_doc_cached(
         if sig is not None:
             with _STREAM_CACHE_LOCK:
                 _trim_cache(_SPEC_CACHE)
-                _SPEC_CACHE[cache_key] = (sig, cached_doc)
+                _SPEC_CACHE[viewer_cache_key] = (sig, cached_doc)
     doc = dict(cached_doc)
     doc["is_master"] = is_master
     if folder:
@@ -1477,13 +1508,16 @@ def _load_cards_cached(
     if not ep.work.is_dir():
         return cards, errors, extras
 
+    ep_repo_root = getattr(ep, "repo_root", None)
+    viewer_scope_key = _viewer_cache_scope_key(ep_repo_root, eff_viewer)
     for path in sorted(ep.work.glob("*.md"), key=lambda p: epic_mod.natural_key(p.stem)):
         sig = _stat_sig(path)
-        key = (str(path) if path.is_absolute() else str(path.resolve()), eff_viewer.viewer_clearance_hash)
+        path_key = str(path) if path.is_absolute() else str(path.resolve())
+        viewer_card_key = (viewer_scope_key, path_key, sig)
         cached_entry = None
         if sig is not None:
             with _STREAM_CACHE_LOCK:
-                hit = _CARD_CACHE.get(key)
+                hit = _CARD_CACHE.get(viewer_card_key)
                 if hit is not None and hit[0] == sig:
                     cached_entry = hit
         if cached_entry is not None:
@@ -1493,7 +1527,7 @@ def _load_cards_cached(
             if not card.error and getattr(card, "read_state", "readable") == "readable":
                 comments = parse_card_comments(card.body)
                 history = _parse_card_history(card.body)
-                full_md, _ = _safe_read_text(path, viewer=eff_viewer, repo_root=getattr(ep, "repo_root", None))
+                full_md, _ = _safe_read_text(path, viewer=eff_viewer, repo_root=ep_repo_root)
             else:
                 comments = []
                 history = []
@@ -1501,7 +1535,7 @@ def _load_cards_cached(
             if sig is not None and getattr(card, "read_state", "readable") == "readable":
                 with _STREAM_CACHE_LOCK:
                     _trim_cache(_CARD_CACHE)
-                    _CARD_CACHE[key] = (sig, card, comments, history, full_md)
+                    _CARD_CACHE[viewer_card_key] = (sig, card, comments, history, full_md)
         if card.id in cards:
             errors.append(f"duplicate card id {card.id}: {path.name} and {cards[card.id].path.name}")
             continue
@@ -1545,17 +1579,18 @@ def _load_decisions_cached(
     if not can_cache:
         return epic_mod.load_decisions(ep)
     sig = _stat_sig(dec_path)
-    key = (str(dec_path.resolve()), eff_viewer.viewer_clearance_hash)
+    viewer_scope_key = _viewer_cache_scope_key(getattr(ep, "repo_root", None), eff_viewer)
+    viewer_dec_key = (viewer_scope_key, str(dec_path.resolve()), sig)
     if sig is not None:
         with _STREAM_CACHE_LOCK:
-            hit = _DECISIONS_CACHE.get(key)
+            hit = _DECISIONS_CACHE.get(viewer_dec_key)
             if hit is not None and hit[0] == sig:
                 return list(hit[1]), list(hit[2])
     decisions, dec_errs = epic_mod.load_decisions(ep, viewer=eff_viewer)
     if sig is not None:
         with _STREAM_CACHE_LOCK:
             _trim_cache(_DECISIONS_CACHE)
-            _DECISIONS_CACHE[key] = (sig, list(decisions), list(dec_errs))
+            _DECISIONS_CACHE[viewer_dec_key] = (sig, list(decisions), list(dec_errs))
     return decisions, dec_errs
 
 
@@ -3030,8 +3065,9 @@ def _collect_repo_snapshot_impl(
             for m in ("_cns", "_eos")
         )
         ep_fp = _epic_fingerprint(resolved, root, today_str)
-        ingest_key = (
-            str(root),
+        viewer_scope_key = _viewer_cache_scope_key(root, eff_viewer)
+        viewer_ingest_key = (
+            viewer_scope_key,
             str(resolved),
             stream_id,
             stream_title,
@@ -3039,15 +3075,15 @@ def _collect_repo_snapshot_impl(
             stream_kind,
             is_private,
             bool(exclude_private),
-            eff_viewer.viewer_clearance_hash,
             lite,
             tracked_only,
             cfg_sig,
+            ep_fp,
         )
         cached_ing = None
         if not has_audit_claims:
             with _STREAM_CACHE_LOCK:
-                cached_ing = _EPIC_INGEST_CACHE.get(ingest_key)
+                cached_ing = _EPIC_INGEST_CACHE.get(viewer_ingest_key)
         if cached_ing is not None and cached_ing[0] == ep_fp:
             ev_sigs: tuple[tuple[str, tuple[int, int, int] | None], ...] = cached_ing[1]
             if all(_stat_sig(Path(p)) == sig for p, sig in ev_sigs):
@@ -3956,7 +3992,7 @@ def _collect_repo_snapshot_impl(
             new_kg_nodes = [(k, kg_nodes[k]) for k in kg_nodes if k not in kg_keys_before]
             with _STREAM_CACHE_LOCK:
                 _trim_cache(_EPIC_INGEST_CACHE)
-                _EPIC_INGEST_CACHE[ingest_key] = (
+                _EPIC_INGEST_CACHE[viewer_ingest_key] = (
                     ep_fp,
                     ev_sigs_tuple,
                     len(valid_cards),
@@ -4678,8 +4714,21 @@ def _collect_repo_snapshot_impl(
         _cit["stalled"] = _stalled_val
 
     owner_inbox_out.sort(key=lambda e: (e.get("status") != "pending", e.get("id", "")), reverse=False)
+    snap_mount_id = str(getattr(cs, "DEFAULT_MOUNT", "default"))
+    snap_backend_id = str(getattr(cs, "DEFAULT_BACKEND", "git_plain"))
+    try:
+        _default_prov = cs.StoreRegistry.for_repo(root).get_provider(snap_mount_id)
+        if _default_prov is not None:
+            snap_mount_id = str(getattr(_default_prov, "mount_id", None) or snap_mount_id)
+            snap_backend_id = str(_default_prov.capabilities().backend_id)
+    except Exception:  # noqa: BLE001
+        pass
     digest_payload = json.dumps(
         {
+            "mount_id": snap_mount_id,
+            "backend_id": snap_backend_id,
+            "visible_scopes": sorted(eff_viewer.visible),
+            "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
             "counts": counts_summary,
             "epics": [e["id"] for e in epics_out],
             "items": [

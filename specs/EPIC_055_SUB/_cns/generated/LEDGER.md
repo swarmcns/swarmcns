@@ -10,16 +10,16 @@
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | S1 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 4 |
 | S2 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 4 |
-| S3 | 4 | 0 | 0 | 1 | 0 | 0 | 0 | 5 |
+| S3 | 2 | 0 | 0 | 3 | 0 | 0 | 0 | 5 |
 | S4 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
 | BUG | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
-| **Total** | **7** | **0** | **0** | **10** | **0** | **0** | **0** | **17** |
+| **Total** | **5** | **0** | **0** | **12** | **0** | **0** | **0** | **17** |
 
 ## Spec coverage
 
 | Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
 |---|---|---|---|---|
-| 055_000_SUB_MASTER_ORCHESTRATION | 055_000_SUB_MASTER_ORCHESTRATION: 9 of 16 done | 16 of 16 | — | S1-01, S1-02, S1-03, S1-04, S2-01, S2-02, S2-03, S2-04, S3-01, S3-02, S3-03, S3-04, S3-05, S4-01, S4-02, S4-03 |
+| 055_000_SUB_MASTER_ORCHESTRATION | 055_000_SUB_MASTER_ORCHESTRATION: 11 of 16 done | 16 of 16 | — | S1-01, S1-02, S1-03, S1-04, S2-01, S2-02, S2-03, S2-04, S3-01, S3-02, S3-03, S3-04, S3-05, S4-01, S4-02, S4-03 |
 
 ## Cards
 
@@ -46,9 +46,9 @@
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
 | [S3-01](../work/S3-01.md) | Replace Binary exclude_private with Multi-Scope ScopeId and ViewerContext Across Core Surfaces | done | — | — | — | G3-RECALL-ISOLATION | S1-01, S2-03, S2-04 |
-| [S3-02](../work/S3-02.md) | RecallShardProvider Per-Scope FTS5 Shards, BM25 Noninterference, and :memory:/OpaqueShardStore | todo | — | — | — | G3-RECALL-ISOLATION | S3-01 |
+| [S3-02](../work/S3-02.md) | RecallShardProvider Per-Scope FTS5 Shards, BM25 Noninterference, and :memory:/OpaqueShardStore | done | — | — | — | G3-RECALL-ISOLATION | S3-01 |
 | [S3-03](../work/S3-03.md) | Cross-Silo Content-Hash Ingest, PRIV-06 Lattice Edges, and Per-Scope Hebbian Noninterference | todo | — | — | — | G3-RECALL-ISOLATION | S3-01, S3-02 |
-| [S3-04](../work/S3-04.md) | Viewer-Keyed Caches, Dashboard ETags, and Per-Token MCP HTTP allowed_scopes Enforcement | todo | — | — | — | G3-RECALL-ISOLATION | S3-01, S2-04 |
+| [S3-04](../work/S3-04.md) | Viewer-Keyed Caches, Dashboard ETags, and Per-Token MCP HTTP allowed_scopes Enforcement | done | — | — | — | G3-RECALL-ISOLATION | S3-01, S2-04 |
 | [S3-05](../work/S3-05.md) | Resolve Exported source_id Stamps for Freshness Across Git and Non-Git Backends | todo | — | — | — | G3-RECALL-ISOLATION | S3-02, S3-04 |
 
 ### S4

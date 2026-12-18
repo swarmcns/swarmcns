@@ -649,6 +649,7 @@ _STORAGE_SPI_RAW_IO_EXEMPT: frozenset[str] = frozenset({
     "framework/cns_config.py",
     "framework/cns_storage_companion_git.py",
     "framework/cns_storage_sqlite.py",
+    "framework/cns_recall_shards.py",
 })
 
 _APPROVED_SQLITE_CONNECT_FILES: frozenset[str] = frozenset({
@@ -817,10 +818,7 @@ _LEGACY_ATOMIC_DEBT: dict[str, int] = {
     "modules/trackers/bridge.py": 1,
 }
 
-_LEGACY_UNKEYED_CACHE_DEBT: dict[str, int] = {
-    "framework/streams.py": 5,
-    "framework/cns_site.py": 1,
-}
+_LEGACY_UNKEYED_CACHE_DEBT: dict[str, int] = {}
 
 _RAW_PATH_IO_METHODS: frozenset[str] = frozenset({
     "read_text",

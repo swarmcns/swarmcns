@@ -4301,6 +4301,7 @@ def query_recall(
     ppr_max_iters: int = DEFAULT_PPR_MAX_ITERS,
     ppr_alpha: float = DEFAULT_PPR_ALPHA,
     reinforce: bool = True,
+    shard_provider: Any = None,
 ) -> dict[str, Any]:
     """Query local SwarmCNS recall index with scope-filtered chunk/doc FTS5, pre-redirection privacy, weighted PPR, Hebbian boost, and salience."""
     eff_viewer = resolve_viewer_context(
@@ -4409,6 +4410,55 @@ def query_recall(
     # Keep local names aligned with resolved ViewerContext for downstream blocks
     exclude_private = eff_exclude_private
     is_static_export = eff_static
+
+    if shard_provider is not None:
+        shards_mod = _load_recall_shards_module()
+        sh_res = shards_mod.query_visible_shards(
+            shard_provider,
+            eff_viewer,
+            query,
+            top_k=max(1, int(limit)),
+            epic=epic,
+            reviewed_only=bool(reviewed_only),
+            rrf_k=DEFAULT_RRF_K,
+        )
+        groups_out: dict[str, list[dict[str, Any]]] = {k: [] for k in _GROUP_KEYS}
+        anchors_out: list[dict[str, Any]] = []
+        for item in sh_res["results"]:
+            gkey = _classify_doc_group(
+                kind=str(item.get("kind") or "doc"),
+                status=str(item.get("status") or ""),
+                standing=int(bool(item.get("standing", False))),
+            )
+            enriched = dict(item)
+            enriched["group"] = gkey
+            enriched["visibility_decision"] = (
+                "allow_public" if item.get("scope_id") == cns_storage.SCOPE_PUBLIC else "allow_private_local"
+            )
+            groups_out.setdefault(gkey, []).append(enriched)
+            anchors_out.append(enriched)
+        sh_meta = dict(sh_res.get("meta") or {})
+        sh_meta.update(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "exclude_private": eff_exclude_private,
+                "reviewed_only": bool(reviewed_only),
+                "is_static_export": eff_static,
+                "no_decay": bool(no_decay),
+                "semantic_used": False,
+                "semantic_error": None,
+                "bridge_count": 0,
+                "visibility_decision": gate_base,
+            }
+        )
+        return {
+            "query": query,
+            "groups": groups_out,
+            "anchors": anchors_out,
+            "bridges": [],
+            "fenced_hits": [],
+            "meta": sh_meta,
+        }
 
     root = _resolve_repo_root(repo_root)
     if refresh:
@@ -7380,6 +7430,7 @@ def list_epics_index(
     include_complete: bool = False,
     refresh: bool = True,
     force_refresh: bool = False,
+    shard_provider: Any = None,
 ) -> dict[str, Any]:
     """Compact repo map: every indexed epic with status, visible-scope open/total counts, and title.
 
@@ -7397,6 +7448,33 @@ def list_epics_index(
     )
     eff_exclude_private = eff_viewer.is_static_export or eff_viewer.visible.issubset({cns_storage.SCOPE_PUBLIC})
     wanted = [s for s in re.split(r"[,\s]+", str(status or "").strip().lower()) if s]
+
+    if shard_provider is not None:
+        shards_mod = _load_recall_shards_module()
+        sh_ep = shards_mod.aggregate_epic_index(
+            shard_provider,
+            eff_viewer,
+            status=status,
+            include_complete=bool(include_complete),
+        )
+        return {
+            "epics": sh_ep["epics"],
+            "indexed_cards": sh_ep["indexed_cards"],
+            "indexed_epics": sh_ep["indexed_epics"],
+            "refresh": {},
+            "repo": str(root),
+            "filters": {
+                "status": wanted or None,
+                "exclude_private": bool(eff_exclude_private),
+                "visible_scopes": list((sh_ep.get("meta") or {}).get("visible_scopes") or sorted(eff_viewer.visible)),
+                "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
+                "include_complete": bool(include_complete),
+            },
+            "index_mode": getattr(shard_provider, "default_mode", "disk"),
+            "fallback_reason": None,
+            "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
+            "meta": sh_ep.get("meta") or {},
+        }
 
     def _op(conn: sqlite3.Connection, mode: str) -> dict[str, Any]:
         stats = _refresh_card_index(conn, root, mode=mode, force=force_refresh) if refresh else {}
@@ -7564,6 +7642,211 @@ def format_epic_index_text(result: dict[str, Any]) -> str:
     return "\n".join([head, _fmt(header), *(_fmt(r) for r in rows), *_index_footer(result)])
 
 
+def _load_recall_shards_module() -> Any:
+    """Lazy-import ``cns_recall_shards`` so default CLI paths pay zero overhead."""
+    try:
+        import cns_recall_shards as _shards_mod
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_recall_shards as _shards_mod  # type: ignore[no-redef]
+    return _shards_mod
+
+
+def open_recall_shard_provider(
+    repo_root: Path | str,
+    *,
+    opaque_store: Any = None,
+    allow_plaintext_disk_index: bool = True,
+    default_mode: str | None = None,
+    unlocked_scopes: Sequence[str] | None = None,
+    force_codec: str = "auto",
+) -> Any:
+    """Instantiate a :class:`cns_recall_shards.SqliteRecallShardProvider` for ``repo_root``."""
+    shards_mod = _load_recall_shards_module()
+    root = _resolve_repo_root(repo_root)
+    return shards_mod.SqliteRecallShardProvider(
+        root,
+        opaque_store=opaque_store,
+        allow_plaintext_disk_index=bool(allow_plaintext_disk_index),
+        default_mode=default_mode,
+        unlocked_scopes=unlocked_scopes,
+        force_codec=force_codec,
+    )
+
+
+def sync_recall_shards_from_index(
+    repo_root: Path | str,
+    *,
+    provider: Any = None,
+    allow_plaintext_disk_index: bool = True,
+    force_codec: str = "auto",
+) -> dict[str, Any]:
+    """Project rows from ``recall_index.sqlite`` into strictly isolated per-``ScopeId`` shards."""
+    root = _resolve_repo_root(repo_root)
+    eff_provider = (
+        provider
+        if provider is not None
+        else open_recall_shard_provider(
+            root,
+            allow_plaintext_disk_index=allow_plaintext_disk_index,
+            force_codec=force_codec,
+        )
+    )
+    docs_synced = 0
+    cards_synced = 0
+    epics_synced = 0
+    edges_synced = 0
+    touched_scopes: set[str] = set()
+    doc_scope_map: dict[str, str] = {}
+    lattice = cns_storage.DEFAULT_SCOPE_LATTICE
+
+    with recall_index_lock(root):
+        conn = _open_recall_db(root, create=False)
+        if conn is None:
+            return {
+                "scopes": [],
+                "docs_synced": 0,
+                "cards_synced": 0,
+                "epics_synced": 0,
+                "edges_synced": 0,
+            }
+        try:
+            existing = _get_existing_tables(conn)
+            if "docs" in existing:
+                meta_map: dict[str, dict[str, Any]] = {}
+                if "doc_meta" in existing:
+                    for mrow in conn.execute("SELECT doc_id, meta_json FROM doc_meta").fetchall():
+                        try:
+                            meta_map[str(mrow["doc_id"])] = json.loads(str(mrow["meta_json"] or "{}"))
+                        except ValueError:
+                            meta_map[str(mrow["doc_id"])] = {}
+                for drow in conn.execute("SELECT * FROM docs").fetchall():
+                    did = str(drow["doc_id"])
+                    mdict = meta_map.get(did) or {}
+                    scope = _doc_row_scope_id(drow, mdict)
+                    doc_scope_map[did] = scope
+                    doc_dict = dict(drow)
+                    doc_dict["scope_id"] = scope
+                    eff_provider.upsert_doc(scope, doc_dict, meta=mdict)
+                    touched_scopes.add(scope)
+                    docs_synced += 1
+            if "epic_index" in existing:
+                epic_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(epic_index)").fetchall()}
+                for erow in conn.execute("SELECT * FROM epic_index").fetchall():
+                    raw_sc = str(erow["scope_id"]).strip() if "scope_id" in epic_cols and erow["scope_id"] else ""
+                    scope = cns_storage.normalize_scope_id(raw_sc) if raw_sc else (
+                        cns_storage.SCOPE_LOCAL_PRIVATE if bool(erow["is_private"]) else cns_storage.SCOPE_PUBLIC
+                    )
+                    ed = dict(erow)
+                    ed["scope_id"] = scope
+                    eff_provider.upsert_epic(scope, ed)
+                    touched_scopes.add(scope)
+                    epics_synced += 1
+            if "card_index" in existing:
+                for crow in conn.execute("SELECT * FROM card_index").fetchall():
+                    cd = dict(crow)
+                    scope = _doc_row_scope_id(crow)
+                    cd["scope_id"] = scope
+                    eff_provider.upsert_card(scope, cd)
+                    touched_scopes.add(scope)
+                    cards_synced += 1
+            if "edges" in existing:
+                for edr in conn.execute("SELECT src_id, dst_id, rel, weight FROM edges").fetchall():
+                    src_id = str(edr["src_id"])
+                    dst_id = str(edr["dst_id"])
+                    src_scope = doc_scope_map.get(src_id)
+                    dst_scope = doc_scope_map.get(dst_id)
+                    if src_scope is None or dst_scope is None:
+                        continue
+                    if not lattice.allows_downward_ref(src_scope, dst_scope):
+                        continue
+                    eff_provider.upsert_edge(
+                        src_scope,
+                        src_id,
+                        dst_id,
+                        str(edr["rel"]),
+                        float(edr["weight"]),
+                        target_scope=dst_scope,
+                    )
+                    edges_synced += 1
+        finally:
+            conn.close()
+
+    for sc in sorted(touched_scopes):
+        eff_provider.flush(sc)
+
+    return {
+        "scopes": sorted(touched_scopes),
+        "docs_synced": docs_synced,
+        "cards_synced": cards_synced,
+        "epics_synced": epics_synced,
+        "edges_synced": edges_synced,
+    }
+
+
+def query_recall_sharded(
+    repo_root: Path | str,
+    query: str,
+    *,
+    viewer: cns_storage.ViewerContext | None = None,
+    exclude_private: bool | None = None,
+    scopes: Sequence[str] | str | None = None,
+    is_static_export: bool = False,
+    limit: int = 12,
+    epic: str | None = None,
+    reviewed_only: bool = False,
+    rrf_k: int = DEFAULT_RRF_K,
+    provider: Any = None,
+) -> dict[str, Any]:
+    """Query strictly per-scope isolated shards with scope-invariant RRF fusion."""
+    eff_viewer = resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=exclude_private,
+        is_static_export=bool(is_static_export),
+        requested_scopes=scopes,
+        default_exclude_private=True,
+    )
+    shards_mod = _load_recall_shards_module()
+    eff_provider = provider if provider is not None else open_recall_shard_provider(repo_root)
+    return shards_mod.query_visible_shards(
+        eff_provider,
+        eff_viewer,
+        query,
+        top_k=max(1, int(limit)),
+        epic=epic,
+        reviewed_only=bool(reviewed_only),
+        rrf_k=rrf_k,
+    )
+
+
+def aggregate_epic_index_sharded(
+    repo_root: Path | str,
+    *,
+    viewer: cns_storage.ViewerContext | None = None,
+    exclude_private: bool | None = None,
+    scopes: Sequence[str] | str | None = None,
+    is_static_export: bool = False,
+    status: str | None = None,
+    include_complete: bool = False,
+    provider: Any = None,
+) -> dict[str, Any]:
+    """Aggregate ``epic_index`` counts strictly over visible, unlocked per-scope shards."""
+    eff_viewer = resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=exclude_private,
+        is_static_export=bool(is_static_export),
+        requested_scopes=scopes,
+        default_exclude_private=False,
+    )
+    shards_mod = _load_recall_shards_module()
+    eff_provider = provider if provider is not None else open_recall_shard_provider(repo_root)
+    return shards_mod.aggregate_epic_index(
+        eff_provider,
+        eff_viewer,
+        status=status,
+        include_complete=bool(include_complete),
+    )
+
+
 __all__ = [
     "CARD_INDEX_SCHEMA_VERSION",
     "CARD_SEVERITY_VALUES",
@@ -7639,4 +7922,8 @@ __all__ = [
     "recall_index_path",
     "recall_local_dir",
     "recall_lock_path",
+    "aggregate_epic_index_sharded",
+    "open_recall_shard_provider",
+    "query_recall_sharded",
+    "sync_recall_shards_from_index",
 ]

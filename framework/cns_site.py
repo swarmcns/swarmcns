@@ -6855,10 +6855,7 @@ class _RepoContext:
         self._notice_lock = threading.Lock()
         self._notice_entry: dict[str, Any] | None = None
         self.stream_mutation_lock = threading.Lock()
-        self.cache: dict[str, dict[str, Any]] = {
-            "lite": {"ts": 0.0, "snapshot": None, "json_bytes": b"", "etag": ""},
-            "full": {"ts": 0.0, "snapshot": None, "json_bytes": b"", "etag": ""},
-        }
+        self.cache: dict[tuple[str, str], dict[str, Any]] = {}
         try:
             _scfg = cns_config.load_streams_config(
                 base_config_path=config_path,
@@ -6927,12 +6924,31 @@ class _RepoContext:
             entry["ts"] = time.monotonic()
             entry["done"] = True
 
-    def enrich_board_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def _resolve_eff_viewer(self, viewer: Any = None) -> tuple[Any, bool]:
+        """Strictly intersect an optional per-request viewer with ``self.viewer`` (never widens)."""
+        if viewer is None:
+            return self.viewer, bool(self.exclude_private)
+        eff_viewer = streams._resolve_viewer_context(
+            viewer=self.viewer,
+            requested_scopes=viewer.visible,
+            is_static_export=bool(getattr(viewer, "is_static_export", False)),
+            multi_user=bool(getattr(viewer, "multi_user", False)),
+        )
+        eff_excl = bool(eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"}))
+        return eff_viewer, eff_excl
+
+    def _snapshot_viewer_cache_key(self, lite: bool, viewer: Any = None) -> tuple[str, str]:
+        eff_viewer, _ = self._resolve_eff_viewer(viewer)
+        mode_key = "lite" if lite else "full"
+        return (mode_key, str(eff_viewer.viewer_clearance_hash))
+
+    def enrich_board_payload(self, payload: dict[str, Any], *, viewer: Any = None) -> dict[str, Any]:
+        _eff_viewer, eff_exclude_private = self._resolve_eff_viewer(viewer)
         enriched = dict(payload)
         control = enriched.get("control") if isinstance(enriched.get("control"), dict) else {}
         if "checkins" not in enriched:
             raw_checkins = control.get("checkins")
-            if raw_checkins is None and self.board_seed_file is None and not self.exclude_private:
+            if raw_checkins is None and self.board_seed_file is None and not eff_exclude_private:
                 try:
                     ctrl_path = cns_board.board_dir(self.repo_root) / "control.json"
                     if ctrl_path.is_file():
@@ -7014,7 +7030,7 @@ class _RepoContext:
             try:
                 lb = cns_finops.compute_finops_leaderboard(
                     self.repo_root,
-                    include_private=not self.exclude_private,
+                    include_private=not eff_exclude_private,
                 )
                 lb_sum = lb.get("summary") if isinstance(lb, dict) else {}
                 p_st = lb.get("pricing_status") if isinstance(lb, dict) else {}
@@ -7051,7 +7067,7 @@ class _RepoContext:
             waits_list: list[dict[str, Any]] = []
             try:
                 raw_waits = cns_human_wait.list_active_human_waits(self.repo_root)
-                if self.exclude_private:
+                if eff_exclude_private:
                     try:
                         priv_scope = streams.collect_private_board_scope(self.repo_root)
                         priv_epics_cf = {str(e).strip().casefold() for e in (priv_scope.get("priv_epic_names") or ()) if str(e).strip()}
@@ -7071,7 +7087,7 @@ class _RepoContext:
                         continue
                     w_epic = str(row.get("epic_id") or "").strip()
                     w_card = str(row.get("card_id") or "").strip()
-                    if self.exclude_private:
+                    if eff_exclude_private:
                         if (
                             w_epic.casefold() in priv_epics_cf
                             or f"{w_epic}/{w_card}".casefold() in priv_uids_cf
@@ -7091,7 +7107,7 @@ class _RepoContext:
                 priv_epics_lc: set[str] = set()
                 priv_uids_lc: set[str] = set()
                 priv_cids_lc: set[str] = set()
-                if self.exclude_private:
+                if eff_exclude_private:
                     try:
                         priv_scope_lc = streams.collect_private_board_scope(self.repo_root)
                         priv_epics_lc = {str(e).strip().casefold() for e in (priv_scope_lc.get("priv_epic_names") or ()) if str(e).strip()}
@@ -7100,7 +7116,7 @@ class _RepoContext:
                     except Exception:  # noqa: BLE001 — fail closed on privacy scope errors
                         epics_iter = []
                 for ep in epics_iter:
-                    if self.exclude_private:
+                    if eff_exclude_private:
                         try:
                             if cns_privacy.is_epic_in_private_stream(self.repo_root, ep.root) or ep.name.strip().casefold() in priv_epics_lc:
                                 continue
@@ -7110,7 +7126,7 @@ class _RepoContext:
                         if not isinstance(row, dict):
                             continue
                         cid = str(row.get("id") or "").strip()
-                        if self.exclude_private and (
+                        if eff_exclude_private and (
                             bool(row.get("is_private"))
                             or f"{ep.name}/{cid}".casefold() in priv_uids_lc
                             or cid.casefold() in priv_cids_lc
@@ -7121,7 +7137,7 @@ class _RepoContext:
                         if not isinstance(row, dict):
                             continue
                         cid = str(row.get("id") or "").strip()
-                        if self.exclude_private and (
+                        if eff_exclude_private and (
                             bool(row.get("is_private"))
                             or f"{ep.name}/{cid}".casefold() in priv_uids_lc
                             or cid.casefold() in priv_cids_lc
@@ -7134,35 +7150,55 @@ class _RepoContext:
             enriched["card_lifecycle_counts"] = {"archived": arc_n, "trashed": tr_n, "total": arc_n + tr_n}
         return enriched
 
-    def collect_enriched_board(self) -> dict[str, Any]:
+    def collect_enriched_board(self, *, viewer: Any = None) -> dict[str, Any]:
+        eff_viewer, eff_exclude_private = self._resolve_eff_viewer(viewer)
         payload = cns_board.collect_board_snapshot(self.repo_root, seed_file=self.board_seed_file)
-        if self.exclude_private:
+        if eff_exclude_private:
             payload = streams.redact_board_snapshot_for_private(
                 self.repo_root,
                 payload,
                 config_path=self.config_path,
                 extra_streams_path=self.extra_streams_path,
             )
-        return self.enrich_board_payload(payload)
+        return self.enrich_board_payload(payload, viewer=eff_viewer)
 
-    def get_snapshot_entry(self, *, force: bool = False, lite: bool = True) -> dict[str, Any]:
+    def get_snapshot_entry(
+        self,
+        *,
+        force: bool = False,
+        lite: bool = True,
+        viewer: Any = None,
+    ) -> dict[str, Any]:
+        eff_viewer, eff_exclude_private = self._resolve_eff_viewer(viewer)
         mode_key = "lite" if lite else "full"
+        viewer_cache_key = self._snapshot_viewer_cache_key(lite, eff_viewer)
         now = time.monotonic()
         with self.lock:
-            entry = self.cache[mode_key]
-            if not force and entry["snapshot"] is not None and (now - entry["ts"]) < self.cache_ttl_seconds:
+            entry = self.cache.get(viewer_cache_key)
+            if (
+                not force
+                and entry is not None
+                and entry["snapshot"] is not None
+                and (now - entry["ts"]) < self.cache_ttl_seconds
+            ):
                 return dict(entry)
         with self.build_lock:
             now2 = time.monotonic()
             with self.lock:
-                entry = self.cache[mode_key]
-                if not force and entry["snapshot"] is not None and (now2 - entry["ts"]) < self.cache_ttl_seconds:
+                entry = self.cache.get(viewer_cache_key)
+                if (
+                    not force
+                    and entry is not None
+                    and entry["snapshot"] is not None
+                    and (now2 - entry["ts"]) < self.cache_ttl_seconds
+                ):
                     return dict(entry)
             snap = site_snapshot(
                 self.repo_root,
                 config_path=self.config_path,
                 extra_streams_path=self.extra_streams_path,
-                exclude_private=self.exclude_private,
+                exclude_private=eff_exclude_private,
+                viewer=eff_viewer,
                 epic_mod=self.epic_mod,
                 lite=lite,
                 include_worktree_paths=True,
@@ -7177,7 +7213,7 @@ class _RepoContext:
             snap_meta["trust_warnings"] = list(self.trust_warnings)
             snap_meta["trust_status"] = self.trust_status
             if isinstance(snap.get("board"), dict):
-                snap["board"] = self.enrich_board_payload(snap["board"])
+                snap["board"] = self.enrich_board_payload(snap["board"], viewer=eff_viewer)
                 snap["human_waits"] = list(snap["board"].get("human_waits") or [])
             raw_bytes = json.dumps(snap, ensure_ascii=False).encode("utf-8")
             sem_snap_hash = str(snap_meta.get("snapshot_hash") or "")
@@ -7203,6 +7239,8 @@ class _RepoContext:
                 {
                     "repo_id": self.repo_id,
                     "mode": mode_key,
+                    "visible_scopes": sorted(eff_viewer.visible),
+                    "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
                     "snapshot_hash": sem_snap_hash,
                     "board_hash": sem_board_hash,
                     "untrusted_forced_readonly": self.forced_readonly,
@@ -7227,24 +7265,24 @@ class _RepoContext:
                 sort_keys=True,
                 ensure_ascii=False,
             ).encode("utf-8")
-            etag = f'"{hashlib.sha256(sem_key).hexdigest()[:16]}"'
+            etag = f'"{hashlib.sha256(sem_key).hexdigest()[:16]}-{eff_viewer.viewer_clearance_hash}"'
             built = {
                 "ts": time.monotonic(),
                 "snapshot": snap,
                 "json_bytes": raw_bytes,
                 "etag": etag,
+                "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
             }
             with self.lock:
-                self.cache[mode_key] = built
+                self.cache[viewer_cache_key] = built
             return dict(built)
 
-    def get_snapshot(self, *, force: bool = False, lite: bool = True) -> dict[str, Any]:
-        return self.get_snapshot_entry(force=force, lite=lite)["snapshot"]
+    def get_snapshot(self, *, force: bool = False, lite: bool = True, viewer: Any = None) -> dict[str, Any]:
+        return self.get_snapshot_entry(force=force, lite=lite, viewer=viewer)["snapshot"]
 
     def invalidate_cache(self) -> None:
         with self.lock:
-            for mode_key in ("lite", "full"):
-                self.cache[mode_key] = {"ts": 0.0, "snapshot": None, "json_bytes": b"", "etag": ""}
+            self.cache.clear()
 
     def resolve_local_actor(
         self,
@@ -7427,20 +7465,53 @@ def create_live_server(
     primary_ctx = repo_registry[default_repo_id]
     portfolio_runtime = [ctx.portfolio_runtime_item() for ctx in repo_registry.values()]
 
-    def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    _SCOPE_VARY_HEADERS = ("Authorization", "X-CNS-Scopes")
+
+    def _merge_vary_headers(*parts: str | tuple[str, ...] | None) -> str:
+        out: list[str] = []
+        seen: set[str] = set()
+        for part in parts:
+            if not part:
+                continue
+            items = part.split(",") if isinstance(part, str) else part
+            for item in items:
+                clean = str(item or "").strip()
+                if not clean:
+                    continue
+                low = clean.lower()
+                if low not in seen:
+                    seen.add(low)
+                    out.append(clean)
+        return ", ".join(out)
+
+    def _etag_matches(
+        if_none_match: str | None,
+        etag: str,
+        *,
+        viewer_clearance_hash: str | None = None,
+    ) -> bool:
         raw_hdr = str(if_none_match or "").strip()
         if not raw_hdr or not etag:
             return False
         norm_etag = etag.strip()
         if norm_etag.startswith("W/"):
             norm_etag = norm_etag[2:].strip()
+        norm_bare = norm_etag.strip('"')
+        req_suffix = f"-{viewer_clearance_hash}" if viewer_clearance_hash else ""
+        if req_suffix and not norm_bare.endswith(req_suffix):
+            return False
         for tok in raw_hdr.split(","):
             cand = tok.strip()
             if cand == "*":
+                if req_suffix:
+                    continue
                 return True
             if cand.startswith("W/"):
                 cand = cand[2:].strip()
-            if cand == norm_etag or cand.strip('"') == norm_etag.strip('"'):
+            cand_bare = cand.strip('"')
+            if req_suffix and not cand_bare.endswith(req_suffix):
+                continue
+            if cand == norm_etag or cand_bare == norm_bare:
                 return True
         return False
 
@@ -8230,6 +8301,29 @@ def create_live_server(
         def log_message(self, format: str, *args: Any) -> None:  # pragma: no cover
             return
 
+        def _resolve_request_viewer(self, ctx: _RepoContext) -> tuple[Any, bool]:
+            """Intersect optional ``X-CNS-Scopes`` request header strictly with ``ctx.viewer`` (never widens)."""
+            raw_hdr = str(self.headers.get("X-CNS-Scopes") or "").strip() if hasattr(self, "headers") and self.headers is not None else ""
+            if not raw_hdr:
+                return ctx.viewer, bool(ctx.exclude_private)
+            cs = streams._storage_spi()
+            parsed_scopes: list[str] = []
+            has_invalid = False
+            for tok in raw_hdr.split(","):
+                clean = tok.strip()
+                if not clean:
+                    continue
+                if cs.is_valid_scope_id(clean):
+                    parsed_scopes.append(clean)
+                else:
+                    has_invalid = True
+            if has_invalid or not parsed_scopes:
+                eff_viewer = ctx.viewer.intersect_scopes(frozenset())
+            else:
+                eff_viewer = ctx.viewer.intersect_scopes(tuple(dict.fromkeys(parsed_scopes)))
+            eff_excl = bool(eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"}))
+            return eff_viewer, eff_excl
+
         def _send(
             self,
             status: int,
@@ -8240,6 +8334,7 @@ def create_live_server(
             etag: str | None = None,
             cache_control: str = "no-store",
             content_disposition: str | None = None,
+            vary: tuple[str, ...] | str | None = None,
         ) -> None:
             payload = body
             compressed = False
@@ -8263,7 +8358,9 @@ def create_live_server(
                 self.send_header("ETag", etag)
             if compressed:
                 self.send_header("Content-Encoding", "gzip")
-                self.send_header("Vary", "Accept-Encoding")
+            vary_val = _merge_vary_headers(vary, "Accept-Encoding" if compressed else None)
+            if vary_val:
+                self.send_header("Vary", vary_val)
             self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
@@ -8271,12 +8368,21 @@ def create_live_server(
             if not head_only and status != 304 and payload:
                 self.wfile.write(payload)
 
-        def _send_304(self, etag: str, *, cache_control: str = "no-cache") -> None:
+        def _send_304(
+            self,
+            etag: str,
+            *,
+            cache_control: str = "no-cache",
+            vary: tuple[str, ...] | str | None = None,
+        ) -> None:
             self.send_response(304)
             self.send_header("Cache-Control", cache_control)
             self.send_header("X-EOS-Boot-Id", server_boot_id)
             if etag:
                 self.send_header("ETag", etag)
+            vary_val = _merge_vary_headers(vary)
+            if vary_val:
+                self.send_header("Vary", vary_val)
             self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
@@ -8344,6 +8450,7 @@ def create_live_server(
             *,
             head_only: bool = False,
             etag: str | None = None,
+            vary: tuple[str, ...] | str | None = None,
         ) -> None:
             self._send(
                 status,
@@ -8351,6 +8458,7 @@ def create_live_server(
                 json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                 head_only=head_only,
                 etag=etag,
+                vary=vary,
             )
 
         def _send_readonly_error(self, ctx: _RepoContext, action_label: str) -> None:
@@ -8461,7 +8569,8 @@ def create_live_server(
             return True
 
         def _render_repo_page(self, ctx: _RepoContext, *, force: bool, full_mode: bool, head_only: bool) -> None:
-            snap = ctx.get_snapshot(force=force, lite=not full_mode)
+            req_viewer, _req_excl = self._resolve_request_viewer(ctx)
+            snap = ctx.get_snapshot(force=force, lite=not full_mode, viewer=req_viewer)
             api_base = f"/api/repos/{ctx.repo_id}" if is_multi_repo else ""
             live_url = f"{api_base}/snapshot.json" if api_base else "/api/snapshot.json"
             doc = render_site_html(
@@ -8478,7 +8587,13 @@ def create_live_server(
                 trust_warnings=ctx.trust_warnings,
                 cns_version=boot_eos_version,
             ).encode("utf-8")
-            self._send(200, "text/html; charset=utf-8", doc, head_only=head_only)
+            self._send(
+                200,
+                "text/html; charset=utf-8",
+                doc,
+                head_only=head_only,
+                vary=_SCOPE_VARY_HEADERS,
+            )
 
         def _dispatch(self, *, head_only: bool) -> None:
             if not self._check_host(head_only=head_only):
@@ -8621,7 +8736,9 @@ def create_live_server(
                 )
                 return
             if route_path == "/api/snapshot.json":
-                snap_entry = ctx.get_snapshot_entry(force=force, lite=not full_mode)
+                req_viewer, _req_excl = self._resolve_request_viewer(ctx)
+                req_clearance_hash = str(req_viewer.viewer_clearance_hash)
+                snap_entry = ctx.get_snapshot_entry(force=force, lite=not full_mode, viewer=req_viewer)
                 srv_port = int(self.server.server_address[1]) if hasattr(self, "server") and getattr(self.server, "server_address", None) else None
                 svs = _compute_server_version_status(
                     boot_eos_version,
@@ -8631,14 +8748,30 @@ def create_live_server(
                 etag = snap_entry["etag"]
                 if svs["server_restart_required"] or svs["assets_changed"]:
                     etag_suffix = hashlib.sha256(json.dumps(svs, sort_keys=True).encode("utf-8")).hexdigest()[:8]
-                    etag = f'{etag[:-1]}-{etag_suffix}"'
-                if _etag_matches(self.headers.get("If-None-Match"), etag):
-                    self._send_304(etag)
+                    base_digest = etag.strip('"').rsplit("-", 1)[0]
+                    etag = f'"{base_digest}-{etag_suffix}-{req_clearance_hash}"'
+                if _etag_matches(
+                    self.headers.get("If-None-Match"),
+                    etag,
+                    viewer_clearance_hash=req_clearance_hash,
+                ):
+                    self._send_304(etag, vary=_SCOPE_VARY_HEADERS)
                     return
                 qs_inm = (qs.get("if_none_match") or [""])[0].strip()
-                if qs_inm and _etag_matches(qs_inm, etag):
+                if qs_inm and _etag_matches(
+                    qs_inm,
+                    etag,
+                    viewer_clearance_hash=req_clearance_hash,
+                ):
                     unchanged_bytes = json.dumps({"unchanged": True, "etag": etag}, ensure_ascii=False).encode("utf-8")
-                    self._send(200, "application/json; charset=utf-8", unchanged_bytes, head_only=head_only, etag=etag)
+                    self._send(
+                        200,
+                        "application/json; charset=utf-8",
+                        unchanged_bytes,
+                        head_only=head_only,
+                        etag=etag,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
                     return
                 snap_payload = {
                     **snap_entry["snapshot"],
@@ -8657,10 +8790,12 @@ def create_live_server(
                     live_bytes,
                     head_only=head_only,
                     etag=etag,
+                    vary=_SCOPE_VARY_HEADERS,
                 )
                 return
             if route_path == "/api/state":
-                snap = ctx.get_snapshot(force=force, lite=not full_mode)
+                req_viewer, _req_excl = self._resolve_request_viewer(ctx)
+                snap = ctx.get_snapshot(force=force, lite=not full_mode, viewer=req_viewer)
                 srv_port = int(self.server.server_address[1]) if hasattr(self, "server") and getattr(self.server, "server_address", None) else None
                 svs = _compute_server_version_status(
                     boot_eos_version,
@@ -8677,10 +8812,13 @@ def create_live_server(
                         **snap,
                     },
                     head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
                 )
                 return
             if route_path == "/api/board":
-                payload = ctx.collect_enriched_board()
+                req_viewer, _req_excl = self._resolve_request_viewer(ctx)
+                req_clearance_hash = str(req_viewer.viewer_clearance_hash)
+                payload = ctx.collect_enriched_board(viewer=req_viewer)
                 raw_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 sem_attn = [
                     (str(a.get("id") or ""), bool(a.get("unread")))
@@ -8691,6 +8829,8 @@ def create_live_server(
                 sem_board_key = json.dumps(
                     {
                         "repo_id": ctx.repo_id,
+                        "visible_scopes": sorted(req_viewer.visible),
+                        "viewer_clearance_hash": req_clearance_hash,
                         "board_hash": str(payload.get("board_hash") or ""),
                         "human_attention_items": sem_attn,
                         "local_identity": {
@@ -8709,27 +8849,50 @@ def create_live_server(
                     sort_keys=True,
                     ensure_ascii=False,
                 ).encode("utf-8")
-                etag = f'"{hashlib.sha256(sem_board_key).hexdigest()[:16]}"'
-                if _etag_matches(self.headers.get("If-None-Match"), etag):
-                    self._send_304(etag)
+                etag = f'"{hashlib.sha256(sem_board_key).hexdigest()[:16]}-{req_clearance_hash}"'
+                if _etag_matches(
+                    self.headers.get("If-None-Match"),
+                    etag,
+                    viewer_clearance_hash=req_clearance_hash,
+                ):
+                    self._send_304(etag, vary=_SCOPE_VARY_HEADERS)
                     return
                 qs_inm = (qs.get("if_none_match") or [""])[0].strip()
-                if qs_inm and _etag_matches(qs_inm, etag):
+                if qs_inm and _etag_matches(
+                    qs_inm,
+                    etag,
+                    viewer_clearance_hash=req_clearance_hash,
+                ):
                     unchanged_bytes = json.dumps({"unchanged": True, "etag": etag}, ensure_ascii=False).encode("utf-8")
-                    self._send(200, "application/json; charset=utf-8", unchanged_bytes, head_only=head_only, etag=etag)
+                    self._send(
+                        200,
+                        "application/json; charset=utf-8",
+                        unchanged_bytes,
+                        head_only=head_only,
+                        etag=etag,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
                     return
-                self._send(200, "application/json; charset=utf-8", raw_bytes, head_only=head_only, etag=etag)
+                self._send(
+                    200,
+                    "application/json; charset=utf-8",
+                    raw_bytes,
+                    head_only=head_only,
+                    etag=etag,
+                    vary=_SCOPE_VARY_HEADERS,
+                )
                 return
             if route_path == "/api/doc":
+                req_viewer, req_exclude_private = self._resolve_request_viewer(ctx)
                 req_uid = (qs.get("uid") or [""])[0].strip()
                 req_path = (qs.get("path") or [""])[0].strip()
                 if not req_uid and not req_path:
-                    self._send_json(400, {"error": "missing_doc_selector", "message": "Provide ?uid=... or ?path=..."}, head_only=head_only)
+                    self._send_json(400, {"error": "missing_doc_selector", "message": "Provide ?uid=... or ?path=..."}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                     return
                 doc_title = ""
                 target_path: Path | None = None
                 if req_uid:
-                    snap = ctx.get_snapshot(force=False, lite=True)
+                    snap = ctx.get_snapshot(force=False, lite=True, viewer=req_viewer)
                     for it in snap.get("items") or []:
                         if it.get("uid") == req_uid and it.get("path"):
                             target_path = Path(str(it["path"]))
@@ -8768,7 +8931,7 @@ def create_live_server(
                                                 epic_id=str(dec.get("epic_id") or "") or None,
                                                 decision_ids=[str(dec.get("id") or req_uid)],
                                                 signal_kind="followup_open",
-                                                exclude_private=ctx.exclude_private,
+                                                exclude_private=req_exclude_private,
                                                 caller_is_private=_is_priv_dec,
                                                 is_static_export=False,
                                             )
@@ -8785,6 +8948,7 @@ def create_live_server(
                                         "truncated": False,
                                     },
                                     head_only=head_only,
+                                    vary=_SCOPE_VARY_HEADERS,
                                 )
                                 return
                 if target_path is None and req_path:
@@ -8821,24 +8985,26 @@ def create_live_server(
                     rel_parts = resolved_doc.relative_to(ctx.repo_root).parts
                 except ValueError:
                     rel_parts = ()
-                if _is_forbidden_doc_path(rel_parts, allow_private_stream_md=not ctx.exclude_private):
+                if _is_forbidden_doc_path(rel_parts, allow_private_stream_md=not req_exclude_private):
                     self._send_json(
                         403,
                         {"error": "forbidden_path", "message": "Access to internal or sensitive path refused."},
                         head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
                     )
                     return
-                if ctx.exclude_private and _is_path_in_private_scope(ctx, resolved_doc):
+                if req_exclude_private and _is_path_in_private_scope(ctx, resolved_doc):
                     self._send_json(
                         403,
                         {"error": "forbidden_path", "message": "Access to private stream or card document refused."},
                         head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
                     )
                     return
                 if not resolved_doc.is_file():
-                    self._send_json(404, {"error": "doc_not_found", "message": "Document file not found."}, head_only=head_only)
+                    self._send_json(404, {"error": "doc_not_found", "message": "Document file not found."}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                     return
-                text, truncated = streams._safe_read_text(resolved_doc)
+                text, truncated = streams._safe_read_text(resolved_doc, viewer=req_viewer, repo_root=ctx.repo_root)
                 rel_disp = streams._rel_display(resolved_doc, ctx.repo_root)
                 if not head_only:
                     try:
@@ -8851,7 +9017,7 @@ def create_live_server(
                                 card_ids=_uid_cards,
                                 spec_paths=[rel_disp],
                                 signal_kind="followup_open",
-                                exclude_private=ctx.exclude_private,
+                                exclude_private=req_exclude_private,
                                 caller_is_private=_is_priv_doc,
                                 is_static_export=False,
                             )
@@ -8869,6 +9035,7 @@ def create_live_server(
                         "truncated": truncated,
                     },
                     head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
                 )
                 return
             if route_path == "/api/chronology":

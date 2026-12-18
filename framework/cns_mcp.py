@@ -1704,12 +1704,15 @@ def _scrub_private_refs(
 
 
 def _resolve_exclude_private_req(
-    server: "EosMcpServer",
+    server: "CnsMcpServer",
     args: dict[str, Any],
     *,
     for_resource: bool = False,
 ) -> bool:
-    """Resolve ``exclude_private`` default fail-closed on HTTP/untrusted/readonly profiles."""
+    """Resolve ``exclude_private`` default fail-closed on HTTP/untrusted/readonly profiles and restricted tokens."""
+    server_allowed = getattr(server, "allowed_scopes", None)
+    if server_allowed is not None and frozenset(server_allowed).issubset({"public"}):
+        return True
     raw_exclude = args.get("exclude_private")
     if raw_exclude is not None:
         return bool(raw_exclude)
@@ -1723,7 +1726,7 @@ def _resolve_exclude_private_req(
 
 
 def _resolve_server_viewer(
-    server: "EosMcpServer",
+    server: "CnsMcpServer",
     args: dict[str, Any],
     *,
     for_resource: bool = False,
@@ -10550,7 +10553,22 @@ def _wrap_extension_handler(
     return _wrapped
 
 
-class EosMcpServer:
+def _validate_server_allowed_scopes(allowed_scopes: Any) -> frozenset[str] | None:
+    """Validate optional server ``allowed_scopes`` against canonical ScopeId syntax (fail-closed)."""
+    if allowed_scopes is None:
+        return None
+    if isinstance(allowed_scopes, (str, bytes)) or not hasattr(allowed_scopes, "__iter__"):
+        raise ValueError("allowed_scopes must be a collection of valid ScopeId strings, not a bare string")
+    cs = streams_mod._storage_spi()
+    out: set[str] = set()
+    for raw_item in allowed_scopes:
+        if not isinstance(raw_item, str) or not cs.is_valid_scope_id(raw_item):
+            raise ValueError(f"Invalid ScopeId in allowed_scopes: {raw_item!r}")
+        out.add(raw_item)
+    return frozenset(out)
+
+
+class CnsMcpServer:
     """In-process and stdio JSON-RPC 2.0 server for SwarmCNS."""
 
     def __init__(
@@ -10562,6 +10580,8 @@ class EosMcpServer:
         stderr: Any | None = None,
         caller_identity: str | None = None,
         caller_label: str | None = None,
+        allowed_scopes: Any = None,
+        viewer: Any = None,
     ) -> None:
         if profile not in VALID_MCP_PROFILES:
             raise ValueError(
@@ -10573,6 +10593,8 @@ class EosMcpServer:
         self.agent = clean_agent
         self.caller_identity = str(caller_identity or "").strip() or None
         self.caller_label = str(caller_label or "").strip() or None
+        self.allowed_scopes: frozenset[str] | None = _validate_server_allowed_scopes(allowed_scopes)
+        self.viewer = viewer
         self.stderr = stderr if stderr is not None else sys.stderr
         self.initialized = False
         self.protocol_version = DEFAULT_PROTOCOL_VERSION
@@ -10580,6 +10602,22 @@ class EosMcpServer:
         self._ext_registry_cache: dict[str, McpToolSpec] | None = None
         self._ext_allowed_profiles: dict[str, tuple[str, ...] | None] = {}
         self._ext_rejections: list[dict[str, Any]] = []
+
+    def resolve_effective_viewer(
+        self,
+        args: dict[str, Any] | None = None,
+        *,
+        for_resource: bool = False,
+        multi_user: bool | None = None,
+    ) -> Any:
+        """Compute effective ViewerContext strictly by intersecting profile, multi-user, allowed_scopes, and request args."""
+        eff_mu = _security_context(self.repo_root)["multi_user"] if multi_user is None else bool(multi_user)
+        return _resolve_server_viewer(
+            self,
+            args if isinstance(args, dict) else {},
+            for_resource=for_resource,
+            multi_user=eff_mu,
+        )
 
     def _effective_tool_registry(self) -> dict[str, McpToolSpec]:
         """Return built-in TOOL_REGISTRY with zero overhead unless extensions are installed."""
@@ -10868,7 +10906,9 @@ class EosMcpServer:
             raise _JsonRpcError(-32602, "resources/read requires a string 'uri'")
         clean_uri = uri.strip()
         raw_ex = params.get("exclude_private")
-        if raw_ex is None:
+        if self.allowed_scopes is not None and self.allowed_scopes.issubset({"public"}):
+            exclude_private_req = True
+        elif raw_ex is None:
             exclude_private_req = (
                 True
                 if getattr(self, "cns_mcp_http_profile", None) is not None
@@ -11171,6 +11211,10 @@ class EosMcpServer:
         }
 
 
+# Backwards-compatibility alias for legacy imports/tests.
+EosMcpServer = CnsMcpServer
+
+
 class _JsonRpcError(Exception):
     def __init__(self, code: int, message: str) -> None:
         super().__init__(message)
@@ -11415,6 +11459,7 @@ def format_mcp_client_config(
 
 __all__ = [
     "CORE_PROFILE_TOOLS",
+    "CnsMcpServer",
     "DEFAULT_MCP_PROFILE",
     "DEFAULT_PROTOCOL_VERSION",
     "EosMcpServer",
