@@ -96,7 +96,9 @@ def _call_tool(
 
 def test_extensions_zero_overhead_when_empty(tmp_path: Path) -> None:
     repo, _ = _create_repo(tmp_path, name="empty_ext_repo")
-    assert cns_extensions.EXTENSION_API_VERSION == "1.0"
+    assert cns_extensions.EXTENSION_API_VERSION == "1.1"
+    assert "1.0" in cns_extensions.SUPPORTED_EXTENSION_API_VERSIONS
+    assert "1.1" in cns_extensions.SUPPORTED_EXTENSION_API_VERSIONS
     assert cns_extensions.has_installed_extensions() is False
     assert cns_extensions.discover_extensions(repo_root=repo) == []
     assert cns_extensions.list_loaded_extensions(repo_root=repo) == []

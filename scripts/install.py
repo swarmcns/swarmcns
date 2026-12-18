@@ -157,6 +157,7 @@ REQUIRED_PACKAGED_RUNTIME_ASSETS: tuple[str, ...] = (
     "cns_preflight.py",
     "cns_upstream.py",
     "cns_storage.py",
+    "cns_storage_git.py",
     "cns_v19_gates.py",
     "cns_cross_repo.py",
     "cns_mandates.py",

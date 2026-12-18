@@ -19917,7 +19917,71 @@ def _handle_openapi_cmd(args: argparse.Namespace, repo_root: Path) -> int:
     return 2
 
 
-def build_parser(*, _pre_repo_root: Path | None = None) -> argparse.ArgumentParser:
+def _extract_leading_subcommand(tokens: list[str] | tuple[str, ...]) -> str | None:
+    """Return the first CLI subcommand token, skipping leading ``--repo`` options."""
+    skip_next = False
+    for tok in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok == "--repo":
+            skip_next = True
+            continue
+        if tok.startswith("--repo="):
+            continue
+        if tok.startswith("-"):
+            return None
+        return tok
+    return None
+
+
+def _has_programmatic_extensions_loaded() -> bool:
+    """Check already-loaded ``cns_extensions`` module without importing it."""
+    for mod_key in ("cns_extensions", "framework.cns_extensions"):
+        mod = sys.modules.get(mod_key)
+        if mod is not None and bool(getattr(mod, "_PROGRAMMATIC_EXTENSIONS", None)):
+            return True
+    return False
+
+
+def _repo_declares_storage_or_extensions(repo_root: Path | None) -> bool:
+    """Return True if local repo config enables custom storage mounts/backends or extensions."""
+    try:
+        rc = _effective_repo_config(repo_root)
+    except (cns_config.SwarmCNSConfigError, OSError):
+        return False
+    if not isinstance(rc, Mapping):
+        return False
+    storage_cfg = rc.get("storage")
+    if isinstance(storage_cfg, Mapping) and (storage_cfg.get("mounts") or storage_cfg.get("backends")):
+        return True
+    ext_cfg = rc.get("extensions")
+    if isinstance(ext_cfg, Mapping) and ext_cfg.get("enabled") is True:
+        return True
+    return False
+
+
+def _should_skip_extension_cli_scan(
+    argv_tokens: list[str] | None,
+    known_choices: Mapping[str, Any],
+    repo_root: Path | None,
+) -> bool:
+    """Return True when CLI invocation targets a built-in command with zero extension opt-in."""
+    if argv_tokens is None:
+        return False
+    if "-h" in argv_tokens or "--help" in argv_tokens:
+        return False
+    cmd_tok = _extract_leading_subcommand(argv_tokens)
+    if not cmd_tok or cmd_tok not in known_choices:
+        return False
+    if _has_programmatic_extensions_loaded():
+        return False
+    if _repo_declares_storage_or_extensions(repo_root):
+        return False
+    return True
+
+
+def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None = None) -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--epic", required=True, help="epic folder or ID (e.g. specs/EPIC_002_AEX_... or bare EPIC_002_AEX)")
     p = _EosArgumentParser(
@@ -20910,7 +20974,7 @@ def build_parser(*, _pre_repo_root: Path | None = None) -> argparse.ArgumentPars
     uc.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
     uc.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
-    import cns_mcp as _eos_mcp_cli
+    import cns_clients as _cns_clients_cli  # noqa: PLC0415
 
     mcp = sub.add_parser("mcp", help="run or configure the zero-dependency local MCP JSON-RPC 2.0 stdio or loopback HTTP server")
     mcp_sub = mcp.add_subparsers(dest="mcp_cmd", required=True)
@@ -20924,7 +20988,7 @@ def build_parser(*, _pre_repo_root: Path | None = None) -> argparse.ArgumentPars
     mcp_serve.add_argument(
         "--profile",
         default="core",
-        choices=tuple(getattr(_eos_mcp_cli, "VALID_MCP_PROFILES", ("core", "readonly", "owner_readonly", "inbox_only", "cos", "full"))),
+        choices=tuple(getattr(cns_config, "VALID_MCP_PROFILES", ("readonly", "owner_readonly", "inbox_only", "core", "cos", "full"))),
         help="least-privilege MCP tool profile (default: core)",
     )
     mcp_serve.add_argument("--agent", default="cos-agent", help="agent identifier used for MCP writes/claims (default: cos-agent)")
@@ -20933,7 +20997,7 @@ def build_parser(*, _pre_repo_root: Path | None = None) -> argparse.ArgumentPars
     mcp_cfg.add_argument(
         "--profile",
         default="core",
-        choices=tuple(getattr(_eos_mcp_cli, "VALID_MCP_PROFILES", ("core", "readonly", "owner_readonly", "inbox_only", "cos", "full"))),
+        choices=tuple(getattr(cns_config, "VALID_MCP_PROFILES", ("readonly", "owner_readonly", "inbox_only", "core", "cos", "full"))),
         help="least-privilege MCP tool profile (default: core)",
     )
 
@@ -20942,7 +21006,7 @@ def build_parser(*, _pre_repo_root: Path | None = None) -> argparse.ArgumentPars
         default="generic",
         choices=tuple(
             getattr(
-                _eos_mcp_cli,
+                _cns_clients_cli,
                 "VALID_MCP_CLIENTS",
                 ("claude", "antigravity", "cursor", "devin", "openclaw", "vscode", "windsurf", "generic"),
             )
@@ -22411,18 +22475,19 @@ def build_parser(*, _pre_repo_root: Path | None = None) -> argparse.ArgumentPars
     except cns_config.SwarmCNSConfigError:
         pass
     # Allow trusted Core-as-Dependency extensions (`cns_extensions` entry points) to register CLI subcommands.
-    try:
-        import cns_extensions as _cns_ext_cli  # noqa: PLC0415
+    if not _should_skip_extension_cli_scan(_argv, sub.choices, _pre_repo_root):
+        try:
+            import cns_extensions as _cns_ext_cli  # noqa: PLC0415
 
-        if _cns_ext_cli.has_installed_extensions():
-            _cns_ext_cli.invoke_cli_hooks(
-                sub,
-                {"common": common, "repo_root": _pre_repo_root},
-                repo_root=_pre_repo_root,
-                reserved_commands=set(sub.choices.keys()),
-            )
-    except (ImportError, OSError, cns_config.SwarmCNSConfigError):
-        pass
+            if _cns_ext_cli.has_installed_extensions():
+                _cns_ext_cli.invoke_cli_hooks(
+                    sub,
+                    {"common": common, "repo_root": _pre_repo_root},
+                    repo_root=_pre_repo_root,
+                    reserved_commands=set(sub.choices.keys()),
+                )
+        except (ImportError, OSError, cns_config.SwarmCNSConfigError):
+            pass
     return p
 
 
@@ -22457,8 +22522,9 @@ def _prescan_repo_root(argv: list[str] | None) -> Path | None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    eff_argv = list(sys.argv[1:] if argv is None else argv)
     pre_root = _prescan_repo_root(argv)
-    args = build_parser(_pre_repo_root=pre_root).parse_args(argv)
+    args = build_parser(_pre_repo_root=pre_root, _argv=eff_argv).parse_args(argv)
     if getattr(args, "top_repo", None) is not None and getattr(args, "repo", None) is None:
         args.repo = args.top_repo
     try:

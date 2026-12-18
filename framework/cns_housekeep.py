@@ -14,7 +14,6 @@ import contextlib
 import json
 import os
 import re
-import sqlite3
 import sys
 import time
 from datetime import datetime, timezone
@@ -496,9 +495,11 @@ def _probe_indexes_need_warm(root: Path, stat_sig: str) -> dict[str, Any]:
     if not recall_db.is_file():
         return {"needed": True, "recall_stale": True, "card_stale": True, "reason": "recall_index_missing"}
 
+    import sqlite3
+
     recall_stale = True
     card_stale = True
-    conn: sqlite3.Connection | None = None
+    conn: Any = None
     try:
         conn = sqlite3.connect(f"file:{recall_db}?mode=ro", uri=True)
         try:

@@ -40,6 +40,11 @@ except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_board
 
 try:
+    import cns_clients
+except ImportError:  # pragma: no cover - package-relative fallback
+    from . import cns_clients
+
+try:
     import cns_config
 except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_config
@@ -221,7 +226,9 @@ VALID_MCP_PROFILES: tuple[str, ...] = (
     "cos",
     "full",
 )
-DEFAULT_MCP_PROFILE: str = "core"
+if VALID_MCP_PROFILES != cns_config.VALID_MCP_PROFILES:  # pragma: no cover
+    raise RuntimeError("VALID_MCP_PROFILES out of sync with cns_config.VALID_MCP_PROFILES")
+DEFAULT_MCP_PROFILE: str = cns_config.DEFAULT_MCP_PROFILE
 CORE_PROFILE_TOOLS: frozenset[str] = frozenset(
     {
         # Read (8)
@@ -477,7 +484,9 @@ MCP_CLIENT_SPECS: dict[str, McpClientSpec] = {
         ),
     )
 }
-VALID_MCP_CLIENTS: tuple[str, ...] = tuple(MCP_CLIENT_SPECS.keys())
+VALID_MCP_CLIENTS: tuple[str, ...] = cns_clients.VALID_MCP_CLIENTS
+if tuple(MCP_CLIENT_SPECS.keys()) != VALID_MCP_CLIENTS:  # pragma: no cover
+    raise RuntimeError("VALID_MCP_CLIENTS out of sync with MCP_CLIENT_SPECS")
 MCP_RESOURCE_GATE_VERDICTS: tuple[str, ...] = (
     "allow_public",
     "allow_private_local",

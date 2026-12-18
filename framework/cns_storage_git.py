@@ -1,0 +1,865 @@
+"""Default ``git_plain`` Reference Adapter for the SwarmCNS Storage Substrate SPI.
+
+Pure Python standard-library adapter implementing :class:`ArtifactStoreProvider`
+over plain Git-versioned Markdown, YAML, and JSONL files on a POSIX filesystem
+with zero import-time ``sqlite3``, ``importlib.metadata``, ``yaml``, or
+third-party overhead.
+
+Guarantees:
+  - Strict path and symlink confinement within ``repo_root`` via
+    ``_check_confined_lexical_path`` and ``O_NOFOLLOW`` reads.
+  - Transparent ``_cns/`` + legacy ``_eos/`` dual-read while canonicalizing
+    new writes to ``_cns/``.
+  - Content-hashed CAS version tokens
+    (``f"{st.st_mtime_ns}:{st.st_size}:{sha256[:16]}"``) so coarse mtime
+    granularity never masks concurrent edits.
+  - Fail-closed 3-state :data:`ReadResult` (:class:`Readable` | :class:`Locked`)
+    honoring :class:`ViewerContext` clearance (never coerces to ``""``).
+  - Crash-safe atomic writes via ``framework/_atomic.py`` (lazy-imported on
+    write so read/stat/init paths remain ``yaml``-free), zero generic
+    ``delete()``/``unlink()``, and human-gated ``purge_trashed_only()``.
+"""
+
+from __future__ import annotations
+
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import threading
+from typing import Any, Callable, Mapping
+
+if __package__:
+    from .cns_storage import (
+        AppendResult,
+        ArtifactEntry,
+        ArtifactMeta,
+        ArtifactNotFoundError,
+        CREATE_IF_ABSENT,
+        DEFAULT_BACKEND,
+        DEFAULT_MOUNT,
+        ExpectedVersion,
+        Locked,
+        MountNotFoundError,
+        ObjRef,
+        PathEscapeError,
+        ReadResult,
+        Readable,
+        SCOPE_LOCAL_PRIVATE,
+        SCOPE_PUBLIC,
+        SCOPE_REPO_PRIVATE,
+        ScopeId,
+        ScopeViolationError,
+        StatResult,
+        StorageError,
+        StoreCapabilities,
+        UNCONDITIONAL,
+        VersionConflictError,
+        ViewerContext,
+        WriteResult,
+        _check_confined_lexical_path,
+        _dual_read_meta_key,
+        normalize_scope_id,
+        parse_obj_ref,
+        register_default_git_plain_factory,
+        validate_mount_id,
+        validate_purge_trashed_only,
+        validate_scope_id,
+    )
+else:  # pragma: no cover - direct framework/ import path
+    from cns_storage import (  # type: ignore[no-redef]
+        AppendResult,
+        ArtifactEntry,
+        ArtifactMeta,
+        ArtifactNotFoundError,
+        CREATE_IF_ABSENT,
+        DEFAULT_BACKEND,
+        DEFAULT_MOUNT,
+        ExpectedVersion,
+        Locked,
+        MountNotFoundError,
+        ObjRef,
+        PathEscapeError,
+        ReadResult,
+        Readable,
+        SCOPE_LOCAL_PRIVATE,
+        SCOPE_PUBLIC,
+        SCOPE_REPO_PRIVATE,
+        ScopeId,
+        ScopeViolationError,
+        StatResult,
+        StorageError,
+        StoreCapabilities,
+        UNCONDITIONAL,
+        VersionConflictError,
+        ViewerContext,
+        WriteResult,
+        _check_confined_lexical_path,
+        _dual_read_meta_key,
+        normalize_scope_id,
+        parse_obj_ref,
+        register_default_git_plain_factory,
+        validate_mount_id,
+        validate_purge_trashed_only,
+        validate_scope_id,
+    )
+
+_LOCAL_PRIVATE_PREFIXES: tuple[str, ...] = (
+    ".cns-local/",
+    ".eos-local/",
+    ".cns-board/",
+    ".eos-board/",
+    ".cns-chat/",
+    ".eos-chat/",
+    "internal/private/",
+)
+
+_SINGLETON_LOCK = threading.RLock()
+_SINGLETON_STORES: dict[tuple[Path, str], GitPlainStore] = {}
+_REPO_LOCKS: dict[Path, threading.RLock] = {}
+
+
+def _import_atomic() -> Any:
+    """Lazy-import ``_atomic`` only during mutations to keep read/startup paths yaml-free."""
+    if __package__:
+        from . import _atomic
+        return _atomic
+    import _atomic
+    return _atomic
+
+
+def _repo_lock_for(repo_root: Path) -> threading.RLock:
+    with _SINGLETON_LOCK:
+        lock = _REPO_LOCKS.get(repo_root)
+        if lock is None:
+            lock = threading.RLock()
+            _REPO_LOCKS[repo_root] = lock
+        return lock
+
+
+def _compute_version_token(st: os.stat_result, content_hash: str) -> str:
+    return f"{st.st_mtime_ns}:{st.st_size}:{content_hash[:16]}"
+
+
+def _read_regular_nofollow(path: Path, *, max_bytes: int, ref_uri: str) -> tuple[bytes, os.stat_result]:
+    """Read a regular non-symlink file atomically without following symlinks."""
+    if path.is_symlink():
+        raise PathEscapeError(f"Symlink target rejected: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError as exc:
+        raise ArtifactNotFoundError(f"Artifact not found: {ref_uri}") from exc
+    except OSError as exc:
+        # ELOOP when O_NOFOLLOW hits a symlink on POSIX.
+        if getattr(exc, "errno", None) == errno.ELOOP:
+            raise PathEscapeError(f"Symlink traversal rejected: {path}") from exc
+        raise StorageError(f"Failed to open artifact {ref_uri}: {exc}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise StorageError(f"Artifact {ref_uri} is not a regular file")
+        if st.st_size > max_bytes:
+            raise StorageError(
+                f"Artifact {ref_uri} exceeds max_bytes={max_bytes} ({st.st_size} bytes)"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise StorageError(
+                    f"Artifact {ref_uri} exceeds max_bytes={max_bytes}"
+                )
+            chunks.append(chunk)
+        return b"".join(chunks), st
+    finally:
+        os.close(fd)
+
+
+def _infer_front_matter_scope(rel_posix: str, data: bytes) -> ScopeId | None:
+    """Inspect bounded YAML front-matter header without importing PyYAML."""
+    if not rel_posix.lower().endswith((".md", ".markdown")):
+        return None
+    head = data[:8192]
+    if head.startswith(b"\xef\xbb\xbf"):
+        head = head[3:]
+    if not (head.startswith(b"---\n") or head.startswith(b"---\r\n")):
+        return None
+    try:
+        text = head.decode("utf-8", errors="ignore")
+    except Exception:
+        return None
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return None
+    for line in lines[1:]:
+        stripped = line.strip()
+        if stripped == "---":
+            break
+        if not stripped or stripped.startswith("#") or line[0].isspace():
+            continue
+        if ":" not in line:
+            continue
+        key, raw_val = line.split(":", 1)
+        key_norm = key.strip()
+        val_norm = raw_val.strip().strip("\"'").strip()
+        if key_norm == "scope_id" and val_norm:
+            return normalize_scope_id(val_norm)
+        if key_norm == "visibility":
+            low = val_norm.lower()
+            if low == "private":
+                return SCOPE_LOCAL_PRIVATE
+            if low == "public":
+                return SCOPE_PUBLIC
+        if key_norm in ("local_private", "private") and val_norm.lower() == "true":
+            return SCOPE_LOCAL_PRIVATE
+    return None
+
+
+def _default_scope_for_rel(rel_posix: str, default_scope: ScopeId) -> ScopeId:
+    for prefix in _LOCAL_PRIVATE_PREFIXES:
+        if rel_posix.startswith(prefix) or rel_posix == prefix.rstrip("/"):
+            return SCOPE_LOCAL_PRIVATE
+    return default_scope
+
+
+def _encode_content(content: bytes | str) -> bytes:
+    if isinstance(content, (bytes, bytearray)):
+        return bytes(content)
+    if isinstance(content, str):
+        return content.encode("utf-8")
+    raise TypeError(f"Expected bytes or str content, got {type(content).__name__}")
+
+
+def _guess_media_type(rel_posix: str, *, is_binary: bool) -> str:
+    if is_binary:
+        return "application/octet-stream"
+    low = rel_posix.lower()
+    if low.endswith(".json"):
+        return "application/json"
+    if low.endswith(".jsonl"):
+        return "application/x-ndjson"
+    if low.endswith((".yaml", ".yml")):
+        return "application/yaml"
+    return "text/markdown"
+
+
+class GitPlainStore:
+    """Default pure-stdlib Git/Markdown :class:`ArtifactStoreProvider` implementation."""
+
+    def __init__(
+        self,
+        repo_root: Path | str,
+        *,
+        mount_id: str = DEFAULT_MOUNT,
+        default_scope: ScopeId = SCOPE_REPO_PRIVATE,
+        scope_resolver: Callable[[ObjRef, Path], ScopeId] | None = None,
+    ) -> None:
+        validate_mount_id(mount_id)
+        validate_scope_id(default_scope)
+        self._repo_root: Path = Path(repo_root).expanduser().resolve()
+        self._mount_id: str = mount_id
+        self._default_scope: ScopeId = default_scope
+        self._scope_resolver = scope_resolver
+        self._caps = StoreCapabilities(
+            backend_id=DEFAULT_BACKEND,
+            posix_path_backed=True,
+            supports_cas=True,
+            supports_append_log=True,
+            supports_blobs=True,
+            supports_worktrees=True,
+            supports_git_history=True,
+            supports_locking=True,
+            allow_plaintext_disk_index=True,
+        )
+        self._lock = _repo_lock_for(self._repo_root)
+        self._scope_map: dict[str, ScopeId] = {}
+        self._idempotency_map: dict[tuple[str, str], AppendResult] = {}
+
+    @property
+    def repo_root(self) -> Path:
+        return self._repo_root
+
+    @property
+    def mount_id(self) -> str:
+        return self._mount_id
+
+    def capabilities(self) -> StoreCapabilities:
+        return self._caps
+
+    def _validate_ref_target(self, ref: ObjRef) -> ObjRef:
+        if not isinstance(ref, ObjRef):
+            ref = parse_obj_ref(ref, default_backend=DEFAULT_BACKEND, default_mount=self._mount_id)
+        if ref.backend != self._caps.backend_id or ref.mount != self._mount_id:
+            raise MountNotFoundError(
+                f"GitPlainStore({self._mount_id!r}) cannot serve ref {ref.uri!r}"
+            )
+        return ref
+
+    def _resolve_confined(
+        self,
+        ref: ObjRef,
+        *,
+        for_write: bool,
+    ) -> tuple[ObjRef, Path, Path | None]:
+        """Resolve ``ref`` with confinement and ``_cns``/``_eos`` dual-read."""
+        self._validate_ref_target(ref)
+        # First verify the raw logical key itself has no traversal or symlinks.
+        _check_confined_lexical_path(self._repo_root, Path(ref.logical_key))
+        eff_rel = _dual_read_meta_key(ref.logical_key, self._repo_root, for_write=for_write)
+        target = _check_confined_lexical_path(self._repo_root, Path(eff_rel))
+        eff_ref = ObjRef(backend=ref.backend, mount=ref.mount, logical_key=eff_rel)
+        legacy_path = target if "_eos" in eff_rel.split("/") else None
+        return eff_ref, target, legacy_path
+
+    def _resolve_scope(self, ref: ObjRef, target: Path, data: bytes | None = None) -> ScopeId:
+        if self._scope_resolver is not None:
+            return normalize_scope_id(self._scope_resolver(ref, target))
+        recorded = self._scope_map.get(ref.logical_key)
+        if recorded is not None:
+            return recorded
+        if data is not None:
+            fm_scope = _infer_front_matter_scope(ref.logical_key, data)
+            if fm_scope is not None:
+                return fm_scope
+        return _default_scope_for_rel(ref.logical_key, self._default_scope)
+
+    def _read_internal(
+        self,
+        ref: ObjRef,
+        *,
+        viewer: ViewerContext,
+        max_bytes: int | None,
+        as_blob: bool,
+    ) -> ReadResult:
+        eff_max = self._caps.max_artifact_bytes
+        if max_bytes is not None:
+            if int(max_bytes) < 0:
+                raise StorageError(f"max_bytes must be non-negative, got {max_bytes!r}")
+            eff_max = min(int(max_bytes), self._caps.max_artifact_bytes)
+
+        eff_ref, target, legacy_path = self._resolve_confined(ref, for_write=False)
+        raw_bytes, st = _read_regular_nofollow(target, max_bytes=eff_max, ref_uri=eff_ref.uri)
+        scope_id = self._resolve_scope(eff_ref, target, raw_bytes)
+
+        if not viewer.can_see(scope_id):
+            return Locked(
+                ref=eff_ref,
+                scope_id=scope_id,
+                reason="insufficient_viewer_clearance",
+                unlock_hint=f"Grant clearance for scope {scope_id!r}",
+            )
+
+        content_hash = hashlib.sha256(raw_bytes).hexdigest()
+        version_token = _compute_version_token(st, content_hash)
+
+        content: bytes | str
+        is_binary = as_blob
+        if not as_blob:
+            try:
+                content = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                content = raw_bytes
+                is_binary = True
+        else:
+            content = raw_bytes
+
+        meta = ArtifactMeta(
+            ref=eff_ref,
+            scope_id=scope_id,
+            size_bytes=len(raw_bytes),
+            version_token=version_token,
+            content_hash=content_hash,
+            updated_epoch=float(st.st_mtime),
+            media_type=_guess_media_type(eff_ref.logical_key, is_binary=is_binary),
+            is_binary=is_binary,
+            legacy_path=legacy_path,
+        )
+        return Readable(
+            ref=eff_ref,
+            content=content,
+            meta=meta,
+            version_token=version_token,
+            content_hash=content_hash,
+            scope_id=scope_id,
+            legacy_path=legacy_path,
+        )
+
+    def read(
+        self,
+        ref: ObjRef,
+        *,
+        viewer: ViewerContext,
+        max_bytes: int | None = None,
+    ) -> ReadResult:
+        return self._read_internal(ref, viewer=viewer, max_bytes=max_bytes, as_blob=False)
+
+    def stat(self, ref: ObjRef, *, viewer: ViewerContext) -> StatResult:
+        eff_ref, target, legacy_path = self._resolve_confined(ref, for_write=False)
+        if not target.exists():
+            return None
+        if not target.is_file():
+            return None
+        raw_bytes, st = _read_regular_nofollow(
+            target, max_bytes=self._caps.max_artifact_bytes, ref_uri=eff_ref.uri
+        )
+        scope_id = self._resolve_scope(eff_ref, target, raw_bytes)
+        if not viewer.can_see(scope_id):
+            return Locked(
+                ref=eff_ref,
+                scope_id=scope_id,
+                reason="insufficient_viewer_clearance",
+                unlock_hint=f"Grant clearance for scope {scope_id!r}",
+            )
+        content_hash = hashlib.sha256(raw_bytes).hexdigest()
+        version_token = _compute_version_token(st, content_hash)
+        is_binary = False
+        try:
+            raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            is_binary = True
+        return ArtifactMeta(
+            ref=eff_ref,
+            scope_id=scope_id,
+            size_bytes=len(raw_bytes),
+            version_token=version_token,
+            content_hash=content_hash,
+            updated_epoch=float(st.st_mtime),
+            media_type=_guess_media_type(eff_ref.logical_key, is_binary=is_binary),
+            is_binary=is_binary,
+            legacy_path=legacy_path,
+        )
+
+    def list_refs(
+        self,
+        prefix: ObjRef | str,
+        *,
+        viewer: ViewerContext,
+        recursive: bool = True,
+    ) -> list[ArtifactEntry]:
+        if isinstance(prefix, ObjRef):
+            self._validate_ref_target(prefix)
+            raw_prefix = prefix.logical_key
+        elif isinstance(prefix, str):
+            if "://" in prefix:
+                parsed = ObjRef.from_uri(prefix)
+                self._validate_ref_target(parsed)
+                raw_prefix = parsed.logical_key
+            else:
+                raw_prefix = prefix.strip("/")
+        else:
+            raise TypeError(f"prefix must be ObjRef or str, got {type(prefix).__name__}")
+
+        if not raw_prefix or raw_prefix == ".":
+            start_dir = self._repo_root
+        else:
+            _check_confined_lexical_path(self._repo_root, Path(raw_prefix))
+            eff_prefix = _dual_read_meta_key(raw_prefix, self._repo_root, for_write=False)
+            start_dir = _check_confined_lexical_path(self._repo_root, Path(eff_prefix))
+
+        if not start_dir.exists():
+            return []
+
+        file_paths: list[Path] = []
+        if start_dir.is_file():
+            file_paths.append(start_dir)
+        elif start_dir.is_dir():
+            if recursive:
+                for dirpath, dirnames, filenames in os.walk(start_dir, followlinks=False):
+                    cur_dir = Path(dirpath)
+                    # Skip .git internals and symlinked directories.
+                    kept_dirs: list[str] = []
+                    for dname in sorted(dirnames):
+                        if dname == ".git":
+                            continue
+                        cand_dir = cur_dir / dname
+                        if cand_dir.is_symlink():
+                            continue
+                        kept_dirs.append(dname)
+                    dirnames[:] = kept_dirs
+                    for fname in sorted(filenames):
+                        cand_file = cur_dir / fname
+                        if not cand_file.is_symlink() and cand_file.is_file():
+                            file_paths.append(cand_file)
+            else:
+                for child in sorted(start_dir.iterdir()):
+                    if not child.is_symlink() and child.is_file():
+                        file_paths.append(child)
+
+        entries: list[ArtifactEntry] = []
+        for fpath in file_paths:
+            rel_posix = fpath.resolve().relative_to(self._repo_root).as_posix()
+            ref = ObjRef(backend=DEFAULT_BACKEND, mount=self._mount_id, logical_key=rel_posix)
+            raw_bytes, st = _read_regular_nofollow(
+                fpath, max_bytes=self._caps.max_artifact_bytes, ref_uri=ref.uri
+            )
+            scope_id = self._resolve_scope(ref, fpath, raw_bytes)
+            if not viewer.can_see(scope_id):
+                continue
+            content_hash = hashlib.sha256(raw_bytes).hexdigest()
+            version_token = _compute_version_token(st, content_hash)
+            is_binary = False
+            try:
+                raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                is_binary = True
+            legacy_path = fpath if "_eos" in rel_posix.split("/") else None
+            meta = ArtifactMeta(
+                ref=ref,
+                scope_id=scope_id,
+                size_bytes=len(raw_bytes),
+                version_token=version_token,
+                content_hash=content_hash,
+                updated_epoch=float(st.st_mtime),
+                media_type=_guess_media_type(rel_posix, is_binary=is_binary),
+                is_binary=is_binary,
+                legacy_path=legacy_path,
+            )
+            entries.append(
+                ArtifactEntry(
+                    ref=ref,
+                    scope_id=scope_id,
+                    version_token=version_token,
+                    content_hash=content_hash,
+                    size_bytes=len(raw_bytes),
+                    updated_epoch=float(st.st_mtime),
+                    is_binary=is_binary,
+                    legacy_path=legacy_path,
+                    meta=meta,
+                )
+            )
+        entries.sort(key=lambda item: item.ref.logical_key)
+        return entries
+
+    def write_cas(
+        self,
+        ref: ObjRef,
+        content: bytes | str,
+        *,
+        expected_version: ExpectedVersion,
+        scope_id: ScopeId,
+        mode: int | None = None,
+        actor: str = "",
+    ) -> WriteResult:
+        del actor
+        validated_scope = validate_scope_id(scope_id)
+        payload = _encode_content(content)
+        if len(payload) > self._caps.max_artifact_bytes:
+            raise StorageError(
+                f"Artifact {ref.uri} exceeds max_artifact_bytes={self._caps.max_artifact_bytes}"
+            )
+
+        with self._lock:
+            eff_ref, target, _legacy = self._resolve_confined(ref, for_write=True)
+            existed = target.exists()
+            prev_version: str | None = None
+
+            if existed:
+                if target.is_symlink():
+                    raise PathEscapeError(f"Symlink target rejected: {target}")
+                existing_bytes, existing_st = _read_regular_nofollow(
+                    target, max_bytes=self._caps.max_artifact_bytes, ref_uri=eff_ref.uri
+                )
+                existing_hash = hashlib.sha256(existing_bytes).hexdigest()
+                prev_version = _compute_version_token(existing_st, existing_hash)
+
+            if expected_version == CREATE_IF_ABSENT:
+                if existed:
+                    raise VersionConflictError(
+                        f"Artifact {eff_ref.uri} already exists (expected CREATE_IF_ABSENT)"
+                    )
+            elif expected_version == UNCONDITIONAL:
+                pass
+            elif isinstance(expected_version, str):
+                if not existed:
+                    raise VersionConflictError(
+                        f"Artifact {eff_ref.uri} does not exist (expected version {expected_version!r})"
+                    )
+                if prev_version != expected_version:
+                    raise VersionConflictError(
+                        f"CAS version mismatch for {eff_ref.uri}: expected {expected_version!r}, actual {prev_version!r}"
+                    )
+            else:
+                raise TypeError(f"Invalid expected_version {expected_version!r}")
+
+            eff_mode = mode
+            if eff_mode is None and validated_scope == SCOPE_LOCAL_PRIVATE and not existed:
+                eff_mode = 0o600
+
+            atomic = _import_atomic()
+            if isinstance(content, str):
+                atomic.atomic_write_text(target, content, encoding="utf-8", mode=eff_mode)
+            else:
+                atomic.atomic_write_bytes(target, payload, mode=eff_mode)
+
+            self._scope_map[eff_ref.logical_key] = validated_scope
+            post_st = target.stat()
+            new_hash = hashlib.sha256(payload).hexdigest()
+            new_version = _compute_version_token(post_st, new_hash)
+            return WriteResult(
+                ref=eff_ref,
+                version_token=new_version,
+                content_hash=new_hash,
+                scope_id=validated_scope,
+                size_bytes=len(payload),
+                created=not existed,
+                previous_version_token=prev_version,
+                local_path=target,
+            )
+
+    def append_record(
+        self,
+        ref: ObjRef,
+        entry: Mapping[str, Any] | str | bytes,
+        *,
+        idempotency_key: str | None = None,
+        scope_id: ScopeId,
+    ) -> AppendResult:
+        validated_scope = validate_scope_id(scope_id)
+        if idempotency_key is not None:
+            if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+                raise StorageError("idempotency_key must be a non-empty string when provided")
+
+        if isinstance(entry, Mapping):
+            line_bytes = (json.dumps(dict(entry), ensure_ascii=False) + "\n").encode("utf-8")
+        elif isinstance(entry, str):
+            text_line = entry if entry.endswith("\n") else entry + "\n"
+            line_bytes = text_line.encode("utf-8")
+        elif isinstance(entry, (bytes, bytearray)):
+            raw = bytes(entry)
+            line_bytes = raw if raw.endswith(b"\n") else raw + b"\n"
+        else:
+            raise TypeError(f"Unsupported append_record entry type: {type(entry).__name__}")
+
+        with self._lock:
+            eff_ref, target, _legacy = self._resolve_confined(ref, for_write=True)
+
+            if idempotency_key is not None:
+                cached = self._idempotency_map.get((eff_ref.logical_key, idempotency_key))
+                if cached is not None and target.exists():
+                    return AppendResult(
+                        ref=eff_ref,
+                        scope_id=cached.scope_id,
+                        seq=cached.seq,
+                        version_token=cached.version_token,
+                        content_hash=cached.content_hash,
+                        idempotency_key=idempotency_key,
+                        deduplicated=True,
+                    )
+
+            existing = b""
+            if target.exists():
+                existing, existing_st = _read_regular_nofollow(
+                    target, max_bytes=self._caps.max_artifact_bytes, ref_uri=eff_ref.uri
+                )
+                # Detect pre-existing JSONL record carrying matching idempotency_key.
+                if idempotency_key is not None and isinstance(entry, Mapping):
+                    for idx, raw_line in enumerate(existing.splitlines(), start=1):
+                        if not raw_line.strip():
+                            continue
+                        try:
+                            parsed = json.loads(raw_line.decode("utf-8"))
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            continue
+                        if isinstance(parsed, dict) and parsed.get("idempotency_key") == idempotency_key:
+                            existing_hash = hashlib.sha256(existing).hexdigest()
+                            existing_ver = _compute_version_token(existing_st, existing_hash)
+                            res = AppendResult(
+                                ref=eff_ref,
+                                scope_id=validated_scope,
+                                seq=idx,
+                                version_token=existing_ver,
+                                content_hash=existing_hash,
+                                idempotency_key=idempotency_key,
+                                deduplicated=True,
+                            )
+                            self._idempotency_map[(eff_ref.logical_key, idempotency_key)] = res
+                            return res
+
+            prefix_bytes = existing
+            if prefix_bytes and not prefix_bytes.endswith(b"\n"):
+                prefix_bytes += b"\n"
+            new_bytes = prefix_bytes + line_bytes
+            if len(new_bytes) > self._caps.max_artifact_bytes:
+                raise StorageError(
+                    f"Append to {eff_ref.uri} exceeds max_artifact_bytes={self._caps.max_artifact_bytes}"
+                )
+
+            eff_mode = 0o600 if (validated_scope == SCOPE_LOCAL_PRIVATE and not target.exists()) else None
+            atomic = _import_atomic()
+            atomic.atomic_write_bytes(target, new_bytes, mode=eff_mode)
+
+            self._scope_map[eff_ref.logical_key] = validated_scope
+            post_st = target.stat()
+            new_hash = hashlib.sha256(new_bytes).hexdigest()
+            new_ver = _compute_version_token(post_st, new_hash)
+            seq = sum(1 for ln in new_bytes.splitlines() if ln)
+            result = AppendResult(
+                ref=eff_ref,
+                scope_id=validated_scope,
+                seq=seq,
+                version_token=new_ver,
+                content_hash=new_hash,
+                idempotency_key=idempotency_key,
+                deduplicated=False,
+            )
+            if idempotency_key is not None:
+                self._idempotency_map[(eff_ref.logical_key, idempotency_key)] = result
+            return result
+
+    def transition_bucket(
+        self,
+        src_ref: ObjRef,
+        dst_ref: ObjRef,
+        updated_content: bytes | str | None,
+        *,
+        expected_src_version: ExpectedVersion,
+        scope_id: ScopeId,
+    ) -> WriteResult:
+        validated_scope = validate_scope_id(scope_id)
+        if expected_src_version == CREATE_IF_ABSENT:
+            raise VersionConflictError("CREATE_IF_ABSENT is invalid for transition_bucket()")
+
+        with self._lock:
+            eff_src, src_path, _src_legacy = self._resolve_confined(src_ref, for_write=False)
+            eff_dst, dst_path, _dst_legacy = self._resolve_confined(dst_ref, for_write=True)
+            if src_path == dst_path:
+                raise StorageError(f"Source and destination resolve to the same artifact: {eff_src.uri}")
+
+            src_bytes, src_st = _read_regular_nofollow(
+                src_path, max_bytes=self._caps.max_artifact_bytes, ref_uri=eff_src.uri
+            )
+            src_hash = hashlib.sha256(src_bytes).hexdigest()
+            src_version = _compute_version_token(src_st, src_hash)
+
+            if expected_src_version != UNCONDITIONAL:
+                if not isinstance(expected_src_version, str):
+                    raise TypeError(f"Invalid expected_src_version {expected_src_version!r}")
+                if src_version != expected_src_version:
+                    raise VersionConflictError(
+                        f"Source CAS version mismatch for {eff_src.uri}: "
+                        f"expected {expected_src_version!r}, actual {src_version!r}"
+                    )
+
+            if dst_path.exists():
+                raise VersionConflictError(f"Destination artifact already exists: {eff_dst.uri}")
+
+            payload = src_bytes if updated_content is None else _encode_content(updated_content)
+            if len(payload) > self._caps.max_artifact_bytes:
+                raise StorageError(
+                    f"Artifact {eff_dst.uri} exceeds max_artifact_bytes={self._caps.max_artifact_bytes}"
+                )
+
+            eff_mode = 0o600 if validated_scope == SCOPE_LOCAL_PRIVATE else stat.S_IMODE(src_st.st_mode)
+            atomic = _import_atomic()
+            if isinstance(updated_content, str):
+                atomic.atomic_write_text(dst_path, updated_content, encoding="utf-8", mode=eff_mode)
+            else:
+                atomic.atomic_write_bytes(dst_path, payload, mode=eff_mode)
+
+            try:
+                src_path.unlink()
+            except OSError:
+                try:
+                    dst_path.unlink()
+                except OSError:
+                    pass
+                raise
+
+            self._scope_map.pop(eff_src.logical_key, None)
+            self._scope_map[eff_dst.logical_key] = validated_scope
+
+            dst_st = dst_path.stat()
+            dst_hash = hashlib.sha256(payload).hexdigest()
+            dst_version = _compute_version_token(dst_st, dst_hash)
+            return WriteResult(
+                ref=eff_dst,
+                version_token=dst_version,
+                content_hash=dst_hash,
+                scope_id=validated_scope,
+                size_bytes=len(payload),
+                created=True,
+                previous_version_token=src_version,
+                local_path=dst_path,
+            )
+
+    def read_blob(self, ref: ObjRef, *, viewer: ViewerContext) -> ReadResult:
+        return self._read_internal(ref, viewer=viewer, max_bytes=None, as_blob=True)
+
+    def write_blob(
+        self,
+        ref: ObjRef,
+        data: bytes,
+        *,
+        expected_version: ExpectedVersion,
+        scope_id: ScopeId,
+        mode: int | None = None,
+    ) -> WriteResult:
+        if not isinstance(data, (bytes, bytearray)):
+            raise TypeError(f"write_blob requires bytes, got {type(data).__name__}")
+        return self.write_cas(
+            ref,
+            bytes(data),
+            expected_version=expected_version,
+            scope_id=scope_id,
+            mode=mode,
+        )
+
+    def purge_trashed_only(
+        self,
+        ref: ObjRef,
+        *,
+        actor: str,
+        reason: str,
+        gate_verdict: str,
+    ) -> None:
+        validate_purge_trashed_only(actor=actor, reason=reason, gate_verdict=gate_verdict)
+        with self._lock:
+            eff_ref, target, _legacy = self._resolve_confined(ref, for_write=False)
+            parent_parts = eff_ref.logical_key.split("/")[:-1]
+            if "trash" not in parent_parts:
+                raise ScopeViolationError(
+                    f"purge_trashed_only refuses non-trashed artifact {eff_ref.uri!r}"
+                )
+            if not target.exists():
+                raise ArtifactNotFoundError(f"Trashed artifact not found: {eff_ref.uri}")
+            if target.is_symlink() or not target.is_file():
+                raise PathEscapeError(f"Refusing to purge non-regular target: {target}")
+            target.unlink()
+            self._scope_map.pop(eff_ref.logical_key, None)
+
+
+def get_git_plain_store(repo_root: Path | str, *, mount_id: str = DEFAULT_MOUNT) -> GitPlainStore:
+    """Return the O(1) per-repo singleton :class:`GitPlainStore` instance."""
+    validate_mount_id(mount_id)
+    resolved = Path(repo_root).expanduser().resolve()
+    key = (resolved, mount_id)
+    with _SINGLETON_LOCK:
+        store = _SINGLETON_STORES.get(key)
+        if store is None:
+            store = GitPlainStore(resolved, mount_id=mount_id)
+            _SINGLETON_STORES[key] = store
+        return store
+
+
+def clear_git_plain_store_cache() -> None:
+    """Clear cached singleton :class:`GitPlainStore` instances (intended for tests)."""
+    with _SINGLETON_LOCK:
+        _SINGLETON_STORES.clear()
+
+
+register_default_git_plain_factory(get_git_plain_store)
+
+
+__all__ = [
+    "GitPlainStore",
+    "clear_git_plain_store_cache",
+    "get_git_plain_store",
+]

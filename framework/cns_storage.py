@@ -1153,14 +1153,40 @@ class StoreRegistry:
         registry = cls(repo_root=root)
 
         storage_cfg = config.get("storage") if isinstance(config, Mapping) else None
-        has_extra_mounts = bool(
-            isinstance(storage_cfg, Mapping)
-            and (storage_cfg.get("mounts") or storage_cfg.get("backends"))
+        has_non_default_storage = False
+        if isinstance(storage_cfg, Mapping):
+            default_backend_cfg = str(
+                storage_cfg.get("default_backend") or storage_cfg.get("backend") or ""
+            ).strip()
+            if (
+                storage_cfg.get("mounts")
+                or storage_cfg.get("backends")
+                or storage_cfg.get("plugins")
+                or (default_backend_cfg and default_backend_cfg != DEFAULT_BACKEND)
+            ):
+                has_non_default_storage = True
+
+        ext_cfg = config.get("extensions") if isinstance(config, Mapping) else None
+        has_storage_plugins = bool(
+            isinstance(ext_cfg, Mapping)
+            and ext_cfg.get("enabled") is True
+            and ext_cfg.get("storage_plugins")
         )
 
         provider = default_provider
-        if provider is None and not has_extra_mounts and _DEFAULT_GIT_PLAIN_FACTORY is not None:
-            provider = _DEFAULT_GIT_PLAIN_FACTORY(root)
+        if provider is None and not has_non_default_storage and not has_storage_plugins:
+            factory = _DEFAULT_GIT_PLAIN_FACTORY
+            if factory is None:
+                try:
+                    if __package__:
+                        from . import cns_storage_git as _git_plain_mod
+                    else:
+                        import cns_storage_git as _git_plain_mod  # type: ignore[no-redef]
+                    factory = getattr(_git_plain_mod, "get_git_plain_store", None)
+                except ImportError:
+                    factory = None
+            if factory is not None:
+                provider = factory(root)
         if provider is None:
             provider = _GitPlainPathOnlyMount(root)
 

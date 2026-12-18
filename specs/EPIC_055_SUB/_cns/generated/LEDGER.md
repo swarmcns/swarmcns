@@ -8,17 +8,17 @@
 
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| S1 | 3 | 0 | 0 | 1 | 0 | 0 | 0 | 4 |
+| S1 | 1 | 0 | 0 | 3 | 0 | 0 | 0 | 4 |
 | S2 | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 4 |
 | S3 | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 5 |
 | S4 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
-| **Total** | **15** | **0** | **0** | **1** | **0** | **0** | **0** | **16** |
+| **Total** | **13** | **0** | **0** | **3** | **0** | **0** | **0** | **16** |
 
 ## Spec coverage
 
 | Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
 |---|---|---|---|---|
-| 055_000_SUB_MASTER_ORCHESTRATION | 055_000_SUB_MASTER_ORCHESTRATION: 1 of 16 done | 16 of 16 | — | S1-01, S1-02, S1-03, S1-04, S2-01, S2-02, S2-03, S2-04, S3-01, S3-02, S3-03, S3-04, S3-05, S4-01, S4-02, S4-03 |
+| 055_000_SUB_MASTER_ORCHESTRATION | 055_000_SUB_MASTER_ORCHESTRATION: 3 of 16 done | 16 of 16 | — | S1-01, S1-02, S1-03, S1-04, S2-01, S2-02, S2-03, S2-04, S3-01, S3-02, S3-03, S3-04, S3-05, S4-01, S4-02, S4-03 |
 
 ## Cards
 
@@ -27,8 +27,8 @@
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
 | [S1-01](../work/S1-01.md) | Core Storage SPI: ObjRef, ScopeId, ViewerContext, 3-state ReadResult, and StoreRegistry | done | — | — | — | G1-SPI-CORE | — |
-| [S1-02](../work/S1-02.md) | Default git_plain Reference Adapter and Zero-Overhead CLI Startup Fix | todo | — | — | — | G1-SPI-CORE | S1-01 |
-| [S1-03](../work/S1-03.md) | Entry-Point Plugin Discovery (swarmcns.plugins) and Local-First Trust Anchor | todo | — | — | — | G1-SPI-CORE | S1-01 |
+| [S1-02](../work/S1-02.md) | Default git_plain Reference Adapter and Zero-Overhead CLI Startup Fix | done | — | — | — | G1-SPI-CORE | S1-01 |
+| [S1-03](../work/S1-03.md) | Entry-Point Plugin Discovery (swarmcns.plugins) and Local-First Trust Anchor | done | — | — | — | G1-SPI-CORE | S1-01 |
 | [S1-04](../work/S1-04.md) | Persistence-Sink & Lock-Ordering AST Ratchets, Zero-Overhead Gate, and Core Lean 4 Proofs | todo | — | — | — | G1-SPI-CORE | S1-01, S1-02, S1-03 |
 
 ### S2

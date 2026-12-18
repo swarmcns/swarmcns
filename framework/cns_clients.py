@@ -19,6 +19,25 @@ LEGACY_EOS_MARKER_END = "<!-- eos:end -->"
 
 VALID_MARKER_STATES: tuple[str, ...] = ("absent", "valid", "malformed")
 
+VALID_MCP_CLIENTS: tuple[str, ...] = (
+    "claude",
+    "antigravity",
+    "cursor",
+    "devin",
+    "openclaw",
+    "vscode",
+    "windsurf",
+    "generic",
+    "opencode",
+    "codex",
+    "cline",
+    "roo",
+    "zed",
+    "goose",
+    "amp",
+    "gemini-cli",
+)
+
 
 class MarkerRuleError(ValueError):
     """Raised when an instruction file contains malformed, unpaired, or nested SwarmCNS markers."""
@@ -379,6 +398,7 @@ __all__ = [
     "CNS_MARKER_START",
     "MarkerRuleError",
     "VALID_MARKER_STATES",
+    "VALID_MCP_CLIENTS",
     "apply_marker_rule",
     "detect_installed_clients",
     "inspect_marker_state",

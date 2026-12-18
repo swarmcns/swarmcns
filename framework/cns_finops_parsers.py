@@ -27,7 +27,6 @@ import re
 import secrets
 import socket
 import socketserver
-import sqlite3
 import stat
 import threading
 import time
@@ -3635,7 +3634,9 @@ def ingest_opencode_sqlite(
                     persisted_rowids[str(k)] = v
     max_rowid_by_table: dict[str, int] = dict(persisted_rowids)
 
-    conn: sqlite3.Connection | None = None
+    import sqlite3  # noqa: PLC0415
+
+    conn: Any = None
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=5.0)
         if hasattr(conn, "enable_load_extension"):

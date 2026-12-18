@@ -7538,3 +7538,14 @@ def validate_finops_config(cfg: dict[str, Any] | None) -> list[str]:
                 f"{MIN_FINOPS_AUTO_INGEST_COOLDOWN_MINUTES} and {MAX_FINOPS_AUTO_INGEST_COOLDOWN_MINUTES}"
             )
     return errors
+
+
+VALID_MCP_PROFILES: tuple[str, ...] = (
+    "readonly",
+    "owner_readonly",
+    "inbox_only",
+    "core",
+    "cos",
+    "full",
+)
+DEFAULT_MCP_PROFILE: str = "core"

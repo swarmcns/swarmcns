@@ -1,9 +1,10 @@
-"""Core Extension Hook Boundary (SPI) for SwarmCNS.
+"""Core Extension & Substrate SPI Hook Boundary for SwarmCNS.
 
-Pure Python stdlib Service Provider Interface (``EXTENSION_API_VERSION = "1.0"``)
+Pure Python stdlib Service Provider Interface (``EXTENSION_API_VERSION = "1.1"``)
 enabling external packages depending on ``swarmcns`` (``pip install swarmcns``)
-to register extensions via ``importlib.metadata.entry_points(group="cns_extensions")``
-or the programmatic registry (primarily for testing and embedded hosts).
+to register extensions via ``importlib.metadata.entry_points`` using the
+canonical ``"swarmcns.plugins"`` group (with ``"cns_extensions"`` fallback) or
+the programmatic registry (primarily for testing and embedded hosts).
 
 Supported extension hooks (all optional on an extension object):
   - ``register_cli(subparsers, context)``
@@ -12,31 +13,41 @@ Supported extension hooks (all optional on an extension object):
   - ``register_dashboard_routes()``
   - ``on_intake_route(payload, decision)``
   - ``on_governance_check(context)``
+  - ``register_storage_backends(context)``
+  - ``register_lease_providers(context)``
+  - ``register_recall_shard_providers(context)``
+  - ``register_privacy_gate_providers(context)``
+  - ``register_validate_providers(context)``
 
 Security & zero-overhead guarantees:
   1. Cached discovery & lazy loading: when no extensions are installed or
      registered, discovery returns empty in O(1) with zero extension imports
      and zero behavior change.
-  2. Strict zero-trust & ``repo_posture`` boundary: rejects in-repo code,
-     untrusted/blocked extensions, unsandboxed multi-user non-leader contexts,
-     unallowlisted extensions under ``public`` posture, and repos failing
-     security verification.
-  3. Non-bypassable security gates: extensions can NEVER register any
-     ``HUMAN_ONLY_ESCAPE_TOOLS`` name, declare ``human_only_escape`` tier,
-     override built-in Core tools/CLI commands/routes, or weaken quarantine,
-     trust, or governance denials.
+  2. Local-first trust & ``repo_posture`` boundary: resolves trust policies and
+     ``verify_repo_privacy_pin()`` from local ``~/.cns`` and ``repo_root``
+     strictly BEFORE importing (``ep.load()``) or instantiating any external
+     plugin; rejects in-repo code, untrusted/blocked extensions, unsandboxed
+     multi-user non-leader contexts, unallowlisted extensions under ``public``
+     posture, and repos failing security or privacy-pin verification.
+  3. Non-bypassable security gates & monotonic hardening: extensions can NEVER
+     register any ``HUMAN_ONLY_ESCAPE_TOOLS`` name, declare
+     ``human_only_escape`` tier, override built-in Core tools/CLI
+     commands/routes/storage backends (``git_plain``, ``companion_git``,
+     ``sqlite_local``), exempt ``_LAYER0_NON_EXCEPTABLE_RULES``, or weaken
+     quarantine, privacy, validation, trust, or governance denials.
 """
 
 from __future__ import annotations
 
-import importlib.metadata
 import inspect
+import json
 import re
 import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import AbstractSet, Any, Callable, Mapping, Sequence
+from urllib.parse import unquote, urlparse
 
 try:
     import cns_config
@@ -71,10 +82,23 @@ except ImportError:  # pragma: no cover - package-relative fallback
         cns_trust = None  # type: ignore[assignment]
 
 
-EXTENSION_API_VERSION: str = "1.0"
+EXTENSION_API_VERSION: str = "1.1"
 EXTENSION_API_MAJOR: int = 1
+CANONICAL_PLUGIN_ENTRY_POINT_GROUP: str = "swarmcns.plugins"
 EXTENSION_ENTRY_POINT_GROUP: str = "cns_extensions"
-SUPPORTED_EXTENSION_API_VERSIONS: tuple[str, ...] = ("1.0",)
+PLUGIN_ENTRY_POINT_GROUPS: tuple[str, ...] = (
+    CANONICAL_PLUGIN_ENTRY_POINT_GROUP,
+    EXTENSION_ENTRY_POINT_GROUP,
+)
+SUPPORTED_EXTENSION_API_VERSIONS: tuple[str, ...] = ("1.0", "1.1")
+
+BUILTIN_STORAGE_BACKENDS: frozenset[str] = frozenset(
+    {
+        "git_plain",
+        "companion_git",
+        "sqlite_local",
+    }
+)
 
 VALID_EXTENSION_HOOKS: tuple[str, ...] = (
     "register_cli",
@@ -83,7 +107,37 @@ VALID_EXTENSION_HOOKS: tuple[str, ...] = (
     "register_dashboard_routes",
     "on_intake_route",
     "on_governance_check",
+    "register_storage_backends",
+    "register_lease_providers",
+    "register_recall_shard_providers",
+    "register_privacy_gate_providers",
+    "register_validate_providers",
 )
+
+SPI_PLUGIN_GATE_VERDICTS: tuple[str, ...] = (
+    "deny_in_repo",
+    "deny_unallowlisted_public",
+    "deny_trust_pin",
+    "deny_escape_tool",
+    "deny_core_monotonic",
+    "deny_plugin",
+    "allow",
+)
+
+VALIDATE_VERDICT_EXIT_CODES: dict[str, int] = {
+    "PASS": 0,
+    "FAIL": 1,
+    "ERROR": 2,
+    "INCOMPLETE": 3,
+}
+
+# Strict monotonic severity ordering (2 > 1 > 3 > 0): PASS < INCOMPLETE < FAIL < ERROR.
+VALIDATE_VERDICT_PRECEDENCE: dict[str, int] = {
+    "PASS": 0,
+    "INCOMPLETE": 1,
+    "FAIL": 2,
+    "ERROR": 3,
+}
 
 VALID_EXTENSION_MCP_TIERS: tuple[str, ...] = (
     "read",
@@ -292,6 +346,7 @@ class ExtensionRecord:
     hooks: tuple[str, ...] = ()
     reason: str = ""
     package_name: str = ""
+    entry_point_group: str = ""
     extension: Any = field(default=None, repr=False, compare=False)
 
     @property
@@ -309,6 +364,7 @@ class ExtensionRecord:
             "hooks": list(self.hooks),
             "reason": self.reason,
             "package_name": self.package_name,
+            "entry_point_group": self.entry_point_group,
         }
 
 
@@ -382,9 +438,13 @@ def _extract_declared_hooks(ext_obj: Any) -> tuple[str, ...]:
     return tuple(found)
 
 
-def _query_entry_points(group: str = EXTENSION_ENTRY_POINT_GROUP) -> tuple[Any, ...]:
+def _query_entry_points(group: str = CANONICAL_PLUGIN_ENTRY_POINT_GROUP) -> tuple[Any, ...]:
+    import importlib.metadata
+
     try:
         eps = importlib.metadata.entry_points(group=group)
+        if isinstance(eps, Mapping):
+            return tuple(eps.get(group, ()))
         return tuple(eps)
     except TypeError:
         all_eps = importlib.metadata.entry_points()
@@ -396,11 +456,37 @@ def _query_entry_points(group: str = EXTENSION_ENTRY_POINT_GROUP) -> tuple[Any, 
         return ()
 
 
+def _entry_point_dedup_key(ep: Any) -> tuple[str, str]:
+    """Return normalized ``(package_name, entry_point_name)`` key for dual-group dedup."""
+    ep_name = str(getattr(ep, "name", "") or "").strip()
+    dist = getattr(ep, "dist", None)
+    pkg_raw = str(getattr(dist, "name", "") or "").strip() if dist is not None else ""
+    pkg_norm = re.sub(r"[-_.]+", "-", pkg_raw).lower() if pkg_raw else ""
+    return (pkg_norm, ep_name)
+
+
+def _query_dual_entry_points() -> tuple[Any, ...]:
+    """Discover entry points from ``swarmcns.plugins`` then ``cns_extensions``.
+
+    Canonical ``swarmcns.plugins`` strictly wins on ``(package_name, name)`` collisions.
+    """
+    seen_keys: set[tuple[str, str]] = set()
+    merged: list[Any] = []
+    for group in PLUGIN_ENTRY_POINT_GROUPS:
+        for ep in _query_entry_points(group):
+            key = _entry_point_dedup_key(ep)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            merged.append(ep)
+    return tuple(merged)
+
+
 def _cached_entry_points(*, refresh: bool = False) -> tuple[Any, ...]:
     global _EP_CACHE, _EP_CACHE_READY
     with _LOCK:
         if refresh or not _EP_CACHE_READY:
-            _EP_CACHE = _query_entry_points(EXTENSION_ENTRY_POINT_GROUP)
+            _EP_CACHE = _query_dual_entry_points()
             _EP_CACHE_READY = True
         return _EP_CACHE or ()
 
@@ -497,6 +583,19 @@ def clear_registered_extensions() -> None:
         _REGISTRY_GENERATION += 1
 
 
+def _path_inside_repo_outside_framework(candidate_path: Path | str, repo_root: Path) -> bool:
+    """Return True iff ``candidate_path`` resolves inside ``repo_root`` outside ``framework/``."""
+    try:
+        resolved_src = Path(candidate_path).expanduser().resolve()
+        resolved_repo = repo_root.expanduser().resolve()
+        framework_dir = Path(__file__).resolve().parent
+        if resolved_src.is_relative_to(framework_dir):
+            return False
+        return resolved_src.is_relative_to(resolved_repo)
+    except OSError:
+        return False
+
+
 def _extension_origin_inside_repo(ext_obj: Any, repo_root: Path) -> bool:
     """Return True iff ``ext_obj``'s defining Python file resides inside ``repo_root``."""
     try:
@@ -507,38 +606,400 @@ def _extension_origin_inside_repo(ext_obj: Any, repo_root: Path) -> bool:
         src_file = getattr(mod, "__file__", None) if mod is not None else None
     if not src_file:
         return False
-    try:
-        resolved_src = Path(src_file).resolve()
-        resolved_repo = repo_root.resolve()
-        framework_dir = Path(__file__).resolve().parent
-        if resolved_src.is_relative_to(framework_dir):
-            return False
-        return resolved_src.is_relative_to(resolved_repo)
-    except OSError:
-        return False
+    return _path_inside_repo_outside_framework(src_file, repo_root)
+
+
+def _entry_point_origin_inside_repo(ep: Any, repo_root: Path) -> bool:
+    """Stateless pre-import check for whether entry point ``ep`` resides inside ``repo_root``."""
+    resolved_repo = repo_root.expanduser().resolve()
+
+    for attr in ("origin", "origin_path"):
+        raw_origin = getattr(ep, attr, None)
+        if raw_origin and _path_inside_repo_outside_framework(str(raw_origin), resolved_repo):
+            return True
+
+    dist = getattr(ep, "dist", None)
+    if dist is not None:
+        locate_fn = getattr(dist, "locate_file", None)
+        if callable(locate_fn):
+            try:
+                loc = locate_fn("")
+                if loc and _path_inside_repo_outside_framework(Path(str(loc)), resolved_repo):
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+        read_text = getattr(dist, "read_text", None)
+        if callable(read_text):
+            try:
+                direct_raw = read_text("direct_url.json")
+                if direct_raw:
+                    direct_doc = json.loads(direct_raw)
+                    url = str(direct_doc.get("url") or "").strip() if isinstance(direct_doc, Mapping) else ""
+                    if url.startswith("file://"):
+                        parsed_path = unquote(urlparse(url).path)
+                        if parsed_path and _path_inside_repo_outside_framework(parsed_path, resolved_repo):
+                            return True
+            except Exception:  # noqa: BLE001
+                pass
+        dist_path = getattr(dist, "_path", None)
+        if dist_path and _path_inside_repo_outside_framework(Path(str(dist_path)), resolved_repo):
+            return True
+
+    ep_value = str(getattr(ep, "value", "") or "").strip()
+    if ep_value:
+        mod_part = ep_value.split(":", 1)[0].strip()
+        if mod_part and ".." not in mod_part and "/" not in mod_part and "\\" not in mod_part:
+            mod_rel = mod_part.replace(".", "/")
+            for cand in (
+                resolved_repo / f"{mod_rel}.py",
+                resolved_repo / mod_rel / "__init__.py",
+                resolved_repo / "src" / f"{mod_rel}.py",
+                resolved_repo / "src" / mod_rel / "__init__.py",
+            ):
+                if cand.exists() and _path_inside_repo_outside_framework(cand, resolved_repo):
+                    return True
+    return False
+
+
+def _check_static_escape_manifest(
+    candidate: Any,
+    *,
+    name: str = "",
+    explicit_escape_tools: AbstractSet[str] | None = None,
+) -> str | None:
+    """Detect static attempts to register ``HUMAN_ONLY_ESCAPE_TOOLS`` before hook execution."""
+    if name and _is_human_only_escape_name(name, explicit_escape_tools=explicit_escape_tools):
+        return f"Extension {name!r} matches HUMAN_ONLY_ESCAPE_TOOLS deny-list."
+    if candidate is None:
+        return None
+    if bool(getattr(candidate, "requests_escape_tool", False)) or bool(
+        getattr(candidate, "human_only_escape", False)
+    ):
+        return f"Extension {name or '<plugin>'!r} declared requests_escape_tool / human_only_escape."
+    for attr in ("escape_tools", "declared_tools", "mcp_tools"):
+        raw_tools = getattr(candidate, attr, None)
+        if raw_tools is None or callable(raw_tools):
+            continue
+        items = [raw_tools] if isinstance(raw_tools, (str, Mapping)) else list(raw_tools)
+        for item in items:
+            if isinstance(item, Mapping):
+                t_name = str(item.get("name") or "").strip()
+                t_tier = str(item.get("tier") or "").strip()
+                if t_tier == "human_only_escape":
+                    return f"Extension {name or '<plugin>'!r} declared tier='human_only_escape'."
+                if t_name and _is_human_only_escape_name(
+                    t_name, explicit_escape_tools=explicit_escape_tools
+                ):
+                    return (
+                        f"Extension {name or '<plugin>'!r} declared escape tool {t_name!r} "
+                        "in HUMAN_ONLY_ESCAPE_TOOLS."
+                    )
+            else:
+                t_name = str(item or "").strip()
+                if t_name and _is_human_only_escape_name(
+                    t_name, explicit_escape_tools=explicit_escape_tools
+                ):
+                    return (
+                        f"Extension {name or '<plugin>'!r} declared escape tool {t_name!r} "
+                        "in HUMAN_ONLY_ESCAPE_TOOLS."
+                    )
+    return None
+
+
+def evaluate_spi_plugin_monotonic_gate(
+    in_repo_origin: bool,
+    public_posture: bool,
+    in_allowlist: bool,
+    local_trust_pin_ok: bool,
+    requests_escape_tool: bool,
+    core_denied: bool,
+    plugin_allows: bool,
+    plugin_denies: bool,
+) -> str:
+    """Pure 256-state (2^8) finite-domain decision function for SPI plugin trust & monotonic hardening.
+
+    Designed for direct export to ``formal/lean/CnsFormal/SpiPluginMonotonicGateMatrix.lean``.
+
+    Exact positional boolean inputs (all ``bool``):
+      1. ``in_repo_origin``: True iff plugin code/module originates inside the target repo.
+      2. ``public_posture``: True iff repository posture is ``"public"``.
+      3. ``in_allowlist``: True iff plugin is explicitly listed in local out-of-band allowlist.
+      4. ``local_trust_pin_ok``: True iff local ``~/.cns`` trust policy, sandbox, repo security,
+         and ``verify_repo_privacy_pin()`` checks all succeed.
+      5. ``requests_escape_tool``: True iff plugin requests a ``HUMAN_ONLY_ESCAPE_TOOLS`` name or tier.
+      6. ``core_denied``: True iff Core security/privacy/validation already denied the action.
+      7. ``plugin_allows``: True iff the trusted plugin permits the action.
+      8. ``plugin_denies``: True iff the plugin explicitly denies or tightens against the action.
+
+    Deterministic verdict codes (7 total, matching :data:`SPI_PLUGIN_GATE_VERDICTS`):
+      - ``"deny_in_repo"``: in-repo plugin origin is always rejected.
+      - ``"deny_unallowlisted_public"``: unallowlisted plugin under ``public`` posture is rejected.
+      - ``"deny_trust_pin"``: failed local trust policy, sandbox, security, or privacy pin check.
+      - ``"deny_escape_tool"``: plugin requests ``HUMAN_ONLY_ESCAPE_TOOLS`` or ``human_only_escape``.
+      - ``"deny_core_monotonic"``: Core denial cannot be weakened by any plugin.
+      - ``"deny_plugin"``: plugin denied (or failed to allow) the action.
+      - ``"allow"``: all local trust, posture, escape, Core, and plugin gates passed.
+    """
+    if bool(in_repo_origin):
+        return "deny_in_repo"
+    if bool(public_posture) and not bool(in_allowlist):
+        return "deny_unallowlisted_public"
+    if not bool(local_trust_pin_ok):
+        return "deny_trust_pin"
+    if bool(requests_escape_tool):
+        return "deny_escape_tool"
+    if bool(core_denied):
+        return "deny_core_monotonic"
+    if bool(plugin_denies) or not bool(plugin_allows):
+        return "deny_plugin"
+    return "allow"
+
+
+def verify_local_trust_anchor(
+    repo_root: Path | str | None = None,
+    *,
+    actor_handle: str | None = None,
+    repo_posture: str | None = None,
+    trust_policy: Mapping[str, Any] | None = None,
+    verify_repo: bool = True,
+    verify_privacy_pin: bool = True,
+) -> dict[str, Any]:
+    """Resolve local ``~/.cns`` trust policy and ``verify_repo_privacy_pin()`` before plugin import.
+
+    Never imports or instantiates any external plugin. Fails closed on disabled
+    extensions, unsandboxed multi-user non-leader actors, privacy-pin tampering,
+    or repository security findings.
+    """
+    if repo_root is None:
+        eff_policy = dict(trust_policy) if isinstance(trust_policy, Mapping) else {}
+        eff_posture = str(repo_posture or "").strip().lower()
+        if eff_policy.get("allow_extensions") is False:
+            return {
+                "ok": False,
+                "allowed": False,
+                "status": "rejected_untrusted",
+                "gate_verdict": "deny_trust_pin",
+                "reason": "Extensions disabled by trust policy (allow_extensions=False).",
+                "repo_posture": eff_posture,
+                "trust_policy": eff_policy,
+                "privacy_pin": None,
+                "repo_security": None,
+                "local_trust_pin_ok": False,
+            }
+        return {
+            "ok": True,
+            "allowed": True,
+            "status": "trusted",
+            "gate_verdict": "allow",
+            "reason": "ok",
+            "repo_posture": eff_posture,
+            "trust_policy": eff_policy,
+            "privacy_pin": None,
+            "repo_security": None,
+            "local_trust_pin_ok": True,
+        }
+
+    root = Path(repo_root).expanduser().resolve()
+
+    eff_policy: dict[str, Any] = {}
+    if cns_trust is not None:
+        try:
+            eff_policy = dict(cns_trust.load_local_trust_policy(root))
+        except Exception:  # noqa: BLE001
+            eff_policy = {}
+    if isinstance(trust_policy, Mapping):
+        eff_policy.update(dict(trust_policy))
+
+    if eff_policy.get("allow_extensions") is False:
+        return {
+            "ok": False,
+            "allowed": False,
+            "status": "rejected_untrusted",
+            "gate_verdict": "deny_trust_pin",
+            "reason": "Extensions disabled by local trust policy (allow_extensions=False).",
+            "repo_posture": str(repo_posture or "").strip().lower(),
+            "trust_policy": eff_policy,
+            "privacy_pin": None,
+            "repo_security": None,
+            "local_trust_pin_ok": False,
+        }
+
+    repo_cfg: dict[str, Any] = {}
+    if cns_config is not None:
+        try:
+            repo_cfg = dict(cns_config.load_repo_config(repo_root=root))
+        except Exception:  # noqa: BLE001
+            repo_cfg = {}
+
+    ext_cfg = repo_cfg.get("extensions")
+    if isinstance(ext_cfg, Mapping) and ext_cfg.get("enabled") is False:
+        return {
+            "ok": False,
+            "allowed": False,
+            "status": "rejected_untrusted",
+            "gate_verdict": "deny_trust_pin",
+            "reason": "Extensions disabled by repository extensions.enabled=false configuration.",
+            "repo_posture": str(repo_posture or "").strip().lower(),
+            "trust_policy": eff_policy,
+            "privacy_pin": None,
+            "repo_security": None,
+            "local_trust_pin_ok": False,
+        }
+
+    team_cfg = repo_cfg.get("team") if isinstance(repo_cfg.get("team"), Mapping) else None
+    if cns_trust is not None and team_cfg is not None:
+        try:
+            if cns_trust.is_sandbox_required_for_actor(
+                root, team_cfg=dict(team_cfg), actor_handle=actor_handle
+            ):
+                sb = cns_trust.detect_sandbox_environment()
+                if not bool(sb.get("is_sandboxed")):
+                    return {
+                        "ok": False,
+                        "allowed": False,
+                        "status": "rejected_untrusted",
+                        "gate_verdict": "deny_trust_pin",
+                        "reason": (
+                            "Zero-trust sandbox required before executing extensions for "
+                            "multi-user non-leader actor."
+                        ),
+                        "repo_posture": str(repo_posture or "").strip().lower(),
+                        "trust_policy": eff_policy,
+                        "privacy_pin": None,
+                        "repo_security": None,
+                        "local_trust_pin_ok": False,
+                    }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "allowed": False,
+                "status": "rejected_untrusted",
+                "gate_verdict": "deny_trust_pin",
+                "reason": f"Zero-trust sandbox verification failed closed: {exc}",
+                "repo_posture": str(repo_posture or "").strip().lower(),
+                "trust_policy": eff_policy,
+                "privacy_pin": None,
+                "repo_security": None,
+                "local_trust_pin_ok": False,
+            }
+
+    eff_posture = str(repo_posture or "").strip().lower()
+    if not eff_posture and cns_privacy is not None:
+        try:
+            eff_posture = str(cns_privacy.resolve_repo_posture(root).get("posture") or "").strip().lower()
+        except Exception:  # noqa: BLE001
+            eff_posture = "private_may_publish"
+
+    pin_res: dict[str, Any] | None = None
+    if verify_privacy_pin and cns_privacy is not None:
+        try:
+            pin_res = dict(cns_privacy.verify_repo_privacy_pin(root))
+            if not bool(pin_res.get("ok")):
+                return {
+                    "ok": False,
+                    "allowed": False,
+                    "status": "rejected_untrusted",
+                    "gate_verdict": "deny_trust_pin",
+                    "reason": (
+                        f"Repository privacy pin verification failed ({pin_res.get('reason', 'invalid')}): "
+                        f"{pin_res.get('message', '')}"
+                    ).strip(),
+                    "repo_posture": eff_posture,
+                    "trust_policy": eff_policy,
+                    "privacy_pin": pin_res,
+                    "repo_security": None,
+                    "local_trust_pin_ok": False,
+                }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "allowed": False,
+                "status": "rejected_untrusted",
+                "gate_verdict": "deny_trust_pin",
+                "reason": f"Repository privacy pin verification error (fail-closed): {exc}",
+                "repo_posture": eff_posture,
+                "trust_policy": eff_policy,
+                "privacy_pin": None,
+                "repo_security": None,
+                "local_trust_pin_ok": False,
+            }
+
+    sec_res: dict[str, Any] | None = None
+    if verify_repo and cns_trust is not None:
+        try:
+            sec_res = dict(cns_trust.verify_repo_security(root))
+            if not bool(sec_res.get("ok")):
+                return {
+                    "ok": False,
+                    "allowed": False,
+                    "status": "rejected_untrusted",
+                    "gate_verdict": "deny_trust_pin",
+                    "reason": (
+                        "Repository security verification reported critical findings; "
+                        "failing closed on extension execution."
+                    ),
+                    "repo_posture": eff_posture,
+                    "trust_policy": eff_policy,
+                    "privacy_pin": pin_res,
+                    "repo_security": sec_res,
+                    "local_trust_pin_ok": False,
+                }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "allowed": False,
+                "status": "rejected_untrusted",
+                "gate_verdict": "deny_trust_pin",
+                "reason": f"Repository security verification error (fail-closed): {exc}",
+                "repo_posture": eff_posture,
+                "trust_policy": eff_policy,
+                "privacy_pin": pin_res,
+                "repo_security": None,
+                "local_trust_pin_ok": False,
+            }
+
+    return {
+        "ok": True,
+        "allowed": True,
+        "status": "trusted",
+        "gate_verdict": "allow",
+        "reason": "ok",
+        "repo_posture": eff_posture,
+        "trust_policy": eff_policy,
+        "privacy_pin": pin_res,
+        "repo_security": sec_res,
+        "local_trust_pin_ok": True,
+    }
 
 
 def evaluate_extension_trust(
     *,
     repo_root: Path | str | None = None,
     extension_name: str = "",
+    package_name: str = "",
     extension_obj: Any = None,
+    entry_point: Any = None,
     source: str = "entry_point",
     actor_handle: str | None = None,
     repo_posture: str | None = None,
     trust_policy: Mapping[str, Any] | None = None,
     verify_repo: bool = True,
+    verify_privacy_pin: bool = True,
 ) -> dict[str, Any]:
-    """Fail-closed trust & ``repo_posture`` boundary check for an extension.
+    """Fail-closed trust, privacy-pin, and ``repo_posture`` boundary check for an extension.
 
+    Resolves local ``~/.cns`` trust policies and ``verify_repo_privacy_pin()``
+    strictly before external plugins are imported or instantiated.
     Returns a structured verdict dictionary with ``allowed`` (bool),
-    ``status`` (``"trusted"`` or ``"rejected_untrusted"``), and ``reason``.
+    ``status`` (``"trusted"`` or ``"rejected_untrusted"``), ``gate_verdict``,
+    and ``reason``.
     """
     if extension_obj is not None:
         if bool(getattr(extension_obj, "untrusted", False)) or getattr(extension_obj, "trusted", True) is False:
             return {
                 "allowed": False,
                 "status": "rejected_untrusted",
+                "gate_verdict": "deny_trust_pin",
                 "reason": "Extension declared itself untrusted (trusted=False / untrusted=True).",
                 "repo_posture": repo_posture or "",
             }
@@ -548,12 +1009,13 @@ def evaluate_extension_trust(
             return {
                 "allowed": False,
                 "status": "rejected_untrusted",
+                "gate_verdict": "deny_trust_pin",
                 "reason": "Extensions disabled by trust policy (allow_extensions=False).",
                 "repo_posture": repo_posture or "",
             }
         if str(repo_posture or "").strip().lower() == "public":
             allowed_list = (
-                list(trust_policy.get("allowed_extensions") or ())
+                [str(x).strip() for x in (trust_policy.get("allowed_extensions") or ()) if str(x).strip()]
                 if isinstance(trust_policy, Mapping)
                 else []
             )
@@ -562,10 +1024,16 @@ def evaluate_extension_trust(
                 if isinstance(trust_policy, Mapping)
                 else False
             )
-            if not allow_pub and extension_name not in allowed_list:
+            in_allow = bool(
+                allow_pub
+                or extension_name in allowed_list
+                or (package_name and package_name in allowed_list)
+            )
+            if not in_allow:
                 return {
                     "allowed": False,
                     "status": "rejected_untrusted",
+                    "gate_verdict": "deny_unallowlisted_public",
                     "reason": (
                         f"Extension {extension_name!r} rejected under public repo_posture without "
                         "explicit out-of-band allowlist approval."
@@ -575,17 +1043,29 @@ def evaluate_extension_trust(
         return {
             "allowed": True,
             "status": "trusted",
+            "gate_verdict": "allow",
             "reason": "ok",
             "repo_posture": str(repo_posture or ""),
         }
 
     root = Path(repo_root).expanduser().resolve()
 
+    if entry_point is not None and source != "programmatic":
+        if _entry_point_origin_inside_repo(entry_point, root):
+            return {
+                "allowed": False,
+                "status": "rejected_untrusted",
+                "gate_verdict": "deny_in_repo",
+                "reason": f"Refusing in-repo entry-point plugin under zero-trust boundary ({root}) before import.",
+                "repo_posture": repo_posture or "",
+            }
+
     if extension_obj is not None and source != "programmatic":
         if _extension_origin_inside_repo(extension_obj, root):
             return {
                 "allowed": False,
                 "status": "rejected_untrusted",
+                "gate_verdict": "deny_in_repo",
                 "reason": f"Refusing in-repo extension code under zero-trust boundary ({root}).",
                 "repo_posture": repo_posture or "",
             }
@@ -604,6 +1084,7 @@ def evaluate_extension_trust(
         return {
             "allowed": False,
             "status": "rejected_untrusted",
+            "gate_verdict": "deny_trust_pin",
             "reason": "Extensions disabled by local trust policy (allow_extensions=False).",
             "repo_posture": repo_posture or "",
         }
@@ -621,6 +1102,7 @@ def evaluate_extension_trust(
         return {
             "allowed": False,
             "status": "rejected_untrusted",
+            "gate_verdict": "deny_trust_pin",
             "reason": "Extensions disabled by repository extensions.enabled=false configuration.",
             "repo_posture": repo_posture or "",
         }
@@ -637,6 +1119,7 @@ def evaluate_extension_trust(
                     return {
                         "allowed": False,
                         "status": "rejected_untrusted",
+                        "gate_verdict": "deny_trust_pin",
                         "reason": (
                             "Zero-trust sandbox required before executing extensions for "
                             "multi-user non-leader actor."
@@ -647,6 +1130,7 @@ def evaluate_extension_trust(
             return {
                 "allowed": False,
                 "status": "rejected_untrusted",
+                "gate_verdict": "deny_trust_pin",
                 "reason": f"Zero-trust sandbox verification failed closed: {exc}",
                 "repo_posture": repo_posture or "",
             }
@@ -662,21 +1146,49 @@ def evaluate_extension_trust(
     if eff_policy.get("require_extension_allowlist") is True or eff_posture == "public":
         allowed_list = [str(x).strip() for x in (eff_policy.get("allowed_extensions") or []) if str(x).strip()]
         allow_in_public = bool(eff_policy.get("allow_extensions_in_public"))
-        if eff_posture == "public" and not allow_in_public and extension_name not in allowed_list:
+        in_allow = bool(
+            extension_name in allowed_list or (package_name and package_name in allowed_list)
+        )
+        if eff_posture == "public" and not allow_in_public and not in_allow:
             return {
                 "allowed": False,
                 "status": "rejected_untrusted",
+                "gate_verdict": "deny_unallowlisted_public",
                 "reason": (
                     f"Extension {extension_name!r} rejected under repo_posture='public' "
                     "without out-of-band trust approval."
                 ),
                 "repo_posture": eff_posture,
             }
-        if eff_policy.get("require_extension_allowlist") is True and extension_name not in allowed_list:
+        if eff_policy.get("require_extension_allowlist") is True and not in_allow:
             return {
                 "allowed": False,
                 "status": "rejected_untrusted",
+                "gate_verdict": "deny_trust_pin",
                 "reason": f"Extension {extension_name!r} is not in local trust policy allowed_extensions.",
+                "repo_posture": eff_posture,
+            }
+
+    if verify_privacy_pin and cns_privacy is not None:
+        try:
+            pin_res = cns_privacy.verify_repo_privacy_pin(root)
+            if not bool(pin_res.get("ok")):
+                return {
+                    "allowed": False,
+                    "status": "rejected_untrusted",
+                    "gate_verdict": "deny_trust_pin",
+                    "reason": (
+                        f"Repository privacy pin verification failed ({pin_res.get('reason', 'invalid')}): "
+                        f"{pin_res.get('message', '')}"
+                    ).strip(),
+                    "repo_posture": eff_posture,
+                }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "allowed": False,
+                "status": "rejected_untrusted",
+                "gate_verdict": "deny_trust_pin",
+                "reason": f"Repository privacy pin verification error (fail-closed): {exc}",
                 "repo_posture": eff_posture,
             }
 
@@ -687,6 +1199,7 @@ def evaluate_extension_trust(
                 return {
                     "allowed": False,
                     "status": "rejected_untrusted",
+                    "gate_verdict": "deny_trust_pin",
                     "reason": (
                         "Repository security verification reported critical findings; "
                         "failing closed on extension execution."
@@ -697,6 +1210,7 @@ def evaluate_extension_trust(
             return {
                 "allowed": False,
                 "status": "rejected_untrusted",
+                "gate_verdict": "deny_trust_pin",
                 "reason": f"Repository security verification error (fail-closed): {exc}",
                 "repo_posture": eff_posture,
             }
@@ -704,8 +1218,113 @@ def evaluate_extension_trust(
     return {
         "allowed": True,
         "status": "trusted",
+        "gate_verdict": "allow",
         "reason": "ok",
         "repo_posture": eff_posture,
+    }
+
+
+def evaluate_spi_plugin_gate(
+    *,
+    repo_root: Path | str | None = None,
+    extension_name: str = "",
+    package_name: str = "",
+    extension_obj: Any = None,
+    entry_point: Any = None,
+    source: str = "entry_point",
+    actor_handle: str | None = None,
+    repo_posture: str | None = None,
+    trust_policy: Mapping[str, Any] | None = None,
+    verify_repo: bool = True,
+    verify_privacy_pin: bool = True,
+    requests_escape_tool: bool = False,
+    core_denied: bool = False,
+    plugin_allows: bool = True,
+    plugin_denies: bool = False,
+) -> dict[str, Any]:
+    """Evaluate local trust anchor + origin + allowlist + escape + monotonic gate end-to-end."""
+    anchor = verify_local_trust_anchor(
+        repo_root=repo_root,
+        actor_handle=actor_handle,
+        repo_posture=repo_posture,
+        trust_policy=trust_policy,
+        verify_repo=verify_repo,
+        verify_privacy_pin=verify_privacy_pin,
+    )
+    eff_posture = str(anchor.get("repo_posture") or repo_posture or "").strip().lower()
+    is_public = eff_posture == "public"
+    eff_policy = anchor.get("trust_policy") if isinstance(anchor.get("trust_policy"), Mapping) else {}
+    allowed_list = [str(x).strip() for x in (eff_policy.get("allowed_extensions") or ()) if str(x).strip()]
+    allow_in_public = bool(eff_policy.get("allow_extensions_in_public"))
+    in_allowlist = bool(
+        allow_in_public
+        or extension_name in allowed_list
+        or (package_name and package_name in allowed_list)
+    )
+
+    in_repo_origin = False
+    if repo_root is not None and source != "programmatic":
+        root = Path(repo_root).expanduser().resolve()
+        if entry_point is not None and _entry_point_origin_inside_repo(entry_point, root):
+            in_repo_origin = True
+        if extension_obj is not None and _extension_origin_inside_repo(extension_obj, root):
+            in_repo_origin = True
+
+    escape_hit = bool(requests_escape_tool)
+    if not escape_hit and _check_static_escape_manifest(entry_point, name=extension_name) is not None:
+        escape_hit = True
+    if not escape_hit and _check_static_escape_manifest(extension_obj, name=extension_name) is not None:
+        escape_hit = True
+
+    untrusted_decl = bool(
+        extension_obj is not None
+        and (bool(getattr(extension_obj, "untrusted", False)) or getattr(extension_obj, "trusted", True) is False)
+    )
+    require_allowlist_blocked = bool(
+        eff_policy.get("require_extension_allowlist") is True and not in_allowlist
+    )
+    local_trust_pin_ok = (
+        bool(anchor.get("local_trust_pin_ok"))
+        and not untrusted_decl
+        and not require_allowlist_blocked
+    )
+
+    verdict = evaluate_spi_plugin_monotonic_gate(
+        in_repo_origin=in_repo_origin,
+        public_posture=is_public,
+        in_allowlist=in_allowlist,
+        local_trust_pin_ok=local_trust_pin_ok,
+        requests_escape_tool=escape_hit,
+        core_denied=bool(core_denied),
+        plugin_allows=bool(plugin_allows),
+        plugin_denies=bool(plugin_denies),
+    )
+
+    status_map = {
+        "deny_in_repo": "rejected_untrusted",
+        "deny_unallowlisted_public": "rejected_untrusted",
+        "deny_trust_pin": "rejected_untrusted",
+        "deny_escape_tool": "rejected_human_only_escape",
+        "deny_core_monotonic": "rejected_security_override",
+        "deny_plugin": "rejected_security_override",
+        "allow": "trusted",
+    }
+    return {
+        "allowed": verdict == "allow",
+        "verdict": verdict,
+        "status": status_map[verdict],
+        "repo_posture": eff_posture,
+        "reason": anchor.get("reason", "ok") if verdict == "deny_trust_pin" else verdict,
+        "inputs": {
+            "in_repo_origin": in_repo_origin,
+            "public_posture": is_public,
+            "in_allowlist": in_allowlist,
+            "local_trust_pin_ok": local_trust_pin_ok,
+            "requests_escape_tool": escape_hit,
+            "core_denied": bool(core_denied),
+            "plugin_allows": bool(plugin_allows),
+            "plugin_denies": bool(plugin_denies),
+        },
     }
 
 
@@ -730,11 +1349,15 @@ def discover_extensions(
     refresh: bool = False,
     include_entry_points: bool = True,
     verify_repo: bool = True,
+    verify_privacy_pin: bool = True,
 ) -> list[ExtensionRecord]:
-    """Discover, validate, and trust-gate installed SwarmCNS extensions.
+    """Discover, validate, and local-trust-gate installed SwarmCNS extensions.
 
     Fast-path returns ``[]`` immediately when no programmatic or entry-point
-    extensions exist.
+    extensions exist. For entry-point plugins, resolves local ``~/.cns`` trust
+    policy, ``verify_repo_privacy_pin()``, ``repo_posture`` allowlists,
+    static in-repo origin checks, and static escape-tool checks BEFORE
+    calling ``ep.load()``.
     """
     global _LAST_DIAGNOSTICS
     with _LOCK:
@@ -755,6 +1378,7 @@ def discover_extensions(
         *,
         source: str,
         package_name: str = "",
+        entry_point_group: str = "",
     ) -> ExtensionRecord:
         if not _SAFE_NAME_RE.match(cand_name):
             return ExtensionRecord(
@@ -765,6 +1389,7 @@ def discover_extensions(
                 status="rejected_invalid_manifest",
                 reason=f"Invalid extension name {cand_name!r}",
                 package_name=package_name,
+                entry_point_group=entry_point_group,
             )
         if cand_name in seen_names:
             return ExtensionRecord(
@@ -775,6 +1400,7 @@ def discover_extensions(
                 status="rejected_invalid_manifest",
                 reason=f"Duplicate extension name {cand_name!r}",
                 package_name=package_name,
+                entry_point_group=entry_point_group,
             )
         seen_names.add(cand_name)
 
@@ -791,17 +1417,33 @@ def discover_extensions(
                 status="rejected_api_version",
                 reason=ver_or_err,
                 package_name=package_name,
+                entry_point_group=entry_point_group,
+            )
+
+        esc_err = _check_static_escape_manifest(ext_obj, name=cand_name)
+        if esc_err is not None:
+            return ExtensionRecord(
+                name=cand_name,
+                version=ext_version,
+                api_version=ver_or_err,
+                source=source,
+                status="rejected_human_only_escape",
+                reason=esc_err,
+                package_name=package_name,
+                entry_point_group=entry_point_group,
             )
 
         trust_verdict = evaluate_extension_trust(
             repo_root=repo_root,
             extension_name=cand_name,
+            package_name=package_name,
             extension_obj=ext_obj,
             source=source,
             actor_handle=actor_handle,
             repo_posture=repo_posture,
             trust_policy=trust_policy,
             verify_repo=verify_repo,
+            verify_privacy_pin=verify_privacy_pin,
         )
         if not trust_verdict["allowed"]:
             return ExtensionRecord(
@@ -812,6 +1454,7 @@ def discover_extensions(
                 status=trust_verdict["status"],
                 reason=trust_verdict["reason"],
                 package_name=package_name,
+                entry_point_group=entry_point_group,
             )
 
         return ExtensionRecord(
@@ -823,6 +1466,7 @@ def discover_extensions(
             hooks=_extract_declared_hooks(ext_obj),
             reason="ok",
             package_name=package_name,
+            entry_point_group=entry_point_group,
             extension=ext_obj,
         )
 
@@ -840,6 +1484,83 @@ def discover_extensions(
         ep_name = str(getattr(ep, "name", "") or "").strip()
         dist = getattr(ep, "dist", None)
         pkg_name = str(getattr(dist, "name", "") or "") if dist is not None else ""
+        ep_group = str(getattr(ep, "group", "") or "")
+
+        if not _SAFE_NAME_RE.match(ep_name):
+            records.append(
+                ExtensionRecord(
+                    name=ep_name or "<invalid>",
+                    version="0.0.0",
+                    api_version="",
+                    source="entry_point",
+                    status="rejected_invalid_manifest",
+                    reason=f"Invalid entry-point extension name {ep_name!r}",
+                    package_name=pkg_name,
+                    entry_point_group=ep_group,
+                )
+            )
+            continue
+
+        if ep_name in seen_names:
+            records.append(
+                ExtensionRecord(
+                    name=ep_name,
+                    version="0.0.0",
+                    api_version="",
+                    source="entry_point",
+                    status="rejected_invalid_manifest",
+                    reason=f"Duplicate extension name {ep_name!r}",
+                    package_name=pkg_name,
+                    entry_point_group=ep_group,
+                )
+            )
+            continue
+
+        pre_esc = _check_static_escape_manifest(ep, name=ep_name)
+        if pre_esc is not None:
+            records.append(
+                ExtensionRecord(
+                    name=ep_name,
+                    version="0.0.0",
+                    api_version="",
+                    source="entry_point",
+                    status="rejected_human_only_escape",
+                    reason=pre_esc,
+                    package_name=pkg_name,
+                    entry_point_group=ep_group,
+                )
+            )
+            continue
+
+        # Local-first pre-import trust & privacy-pin gate BEFORE ep.load()!
+        pre_trust = evaluate_extension_trust(
+            repo_root=repo_root,
+            extension_name=ep_name,
+            package_name=pkg_name,
+            extension_obj=None,
+            entry_point=ep,
+            source="entry_point",
+            actor_handle=actor_handle,
+            repo_posture=repo_posture,
+            trust_policy=trust_policy,
+            verify_repo=verify_repo,
+            verify_privacy_pin=verify_privacy_pin,
+        )
+        if not pre_trust["allowed"]:
+            records.append(
+                ExtensionRecord(
+                    name=ep_name,
+                    version="0.0.0",
+                    api_version="",
+                    source="entry_point",
+                    status=pre_trust["status"],
+                    reason=pre_trust["reason"],
+                    package_name=pkg_name,
+                    entry_point_group=ep_group,
+                )
+            )
+            continue
+
         try:
             loaded = ep.load()
             ext_obj = _instantiate_entry_point_target(loaded)
@@ -853,6 +1574,7 @@ def discover_extensions(
                     status="error_load",
                     reason=f"Failed to load entry point {ep_name!r}: {exc}",
                     package_name=pkg_name,
+                    entry_point_group=ep_group,
                 )
             )
             continue
@@ -863,6 +1585,7 @@ def discover_extensions(
                 ext_obj,
                 source="entry_point",
                 package_name=pkg_name,
+                entry_point_group=ep_group,
             )
         )
 
@@ -909,7 +1632,9 @@ def extension_health(
         return {
             "ok": True,
             "api_version": EXTENSION_API_VERSION,
-            "entry_point_group": EXTENSION_ENTRY_POINT_GROUP,
+            "supported_api_versions": list(SUPPORTED_EXTENSION_API_VERSIONS),
+            "entry_point_group": CANONICAL_PLUGIN_ENTRY_POINT_GROUP,
+            "entry_point_groups": list(PLUGIN_ENTRY_POINT_GROUPS),
             "zero_overhead_fast_path": True,
             "total_discovered": 0,
             "loaded_count": 0,
@@ -935,7 +1660,9 @@ def extension_health(
     return {
         "ok": len(rejected) == 0,
         "api_version": EXTENSION_API_VERSION,
-        "entry_point_group": EXTENSION_ENTRY_POINT_GROUP,
+        "supported_api_versions": list(SUPPORTED_EXTENSION_API_VERSIONS),
+        "entry_point_group": CANONICAL_PLUGIN_ENTRY_POINT_GROUP,
+        "entry_point_groups": list(PLUGIN_ENTRY_POINT_GROUPS),
         "zero_overhead_fast_path": False,
         "total_discovered": len(records),
         "loaded_count": len(loaded),
@@ -1570,16 +2297,1276 @@ def run_governance_check_hooks(
     return result
 
 
+# ---------------------------------------------------------------------------
+# Substrate SPI v1.1 Hook Invokers & Monotonic-Hardening Wrappers
+# ---------------------------------------------------------------------------
+
+_FALLBACK_LAYER0_RULES: frozenset[str] = frozenset(
+    {
+        "hard_never_commit",
+        "raw_credential",
+        "local_private_only",
+        "secret",
+        "cns_local_secret",
+        "ssn",
+        "payment_pan",
+        "pem_private_key",
+        "db_credential_url",
+        "priv-03",
+        "priv-04",
+        "priv-06",
+        "priv-08",
+    }
+)
+
+
+def _get_cns_storage_module() -> Any | None:
+    try:
+        import cns_storage  # type: ignore[import-not-found]
+
+        return cns_storage
+    except ImportError:
+        try:
+            from . import cns_storage  # type: ignore[no-redef]
+
+            return cns_storage
+        except ImportError:
+            return None
+
+
+def _is_layer0_non_exceptable_rule_code(rule_code: Any) -> bool:
+    norm = str(rule_code or "").strip().lower()
+    if not norm:
+        return True
+    rules: set[str] = set(_FALLBACK_LAYER0_RULES)
+    if cns_privacy is not None:
+        priv_rules = getattr(cns_privacy, "_LAYER0_NON_EXCEPTABLE_RULES", None)
+        if priv_rules:
+            rules.update(str(r).strip().lower() for r in priv_rules if str(r).strip())
+        fn = getattr(cns_privacy, "_is_layer0_non_exceptable_rule", None)
+        if callable(fn):
+            try:
+                if fn(norm):
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+    if norm in rules:
+        return True
+    return any(tok in norm for tok in ("hard_never_commit", "raw_credential", "cns_local_secret", "local_private_only"))
+
+
+def _call_spi_hook_flex(hook: Callable[..., Any], *args: Any) -> Any:
+    """Invoke a plugin SPI hook matching its positional parameter arity cleanly."""
+    try:
+        sig = inspect.signature(hook)
+        pos_params = [
+            p
+            for p in sig.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+        if not has_varargs and len(pos_params) < len(args):
+            return hook(*args[: len(pos_params)])
+    except (ValueError, TypeError):
+        pass
+    return hook(*args)
+
+
+def _iter_returned_spi_items(returned: Any) -> list[tuple[str, Any]]:
+    """Normalize dict/sequence/single return values from a provider registration hook."""
+    if returned is None:
+        return []
+    if isinstance(returned, Mapping):
+        if any(k in returned for k in ("backend_id", "provider_id", "id", "provider", "factory")):
+            hint = str(
+                returned.get("backend_id")
+                or returned.get("provider_id")
+                or returned.get("id")
+                or ""
+            ).strip()
+            return [(hint, returned)]
+        return [(str(k).strip(), v) for k, v in returned.items()]
+    if isinstance(returned, Sequence) and not isinstance(returned, (str, bytes)):
+        return [("", item) for item in returned]
+    return [("", returned)]
+
+
+def _extract_provider_and_id(
+    key_hint: str,
+    item: Any,
+    *,
+    default_id: str,
+    id_keys: tuple[str, ...] = ("backend_id", "provider_id", "id", "name"),
+) -> tuple[str, Any, Any, Any]:
+    if isinstance(item, Mapping):
+        raw_id = key_hint
+        for k in id_keys:
+            if item.get(k):
+                raw_id = str(item.get(k)).strip()
+                break
+        provider = item.get("provider")
+        factory = item.get("factory")
+        caps = item.get("capabilities")
+        if provider is None and factory is None and callable(getattr(item, "capabilities", None)):
+            provider = item
+        return (raw_id or default_id, provider, factory, caps)
+
+    provider = item
+    raw_id = key_hint
+    if not raw_id:
+        for k in id_keys:
+            val = getattr(provider, k, None)
+            if val and not callable(val):
+                raw_id = str(val).strip()
+                break
+    caps = None
+    caps_fn = getattr(provider, "capabilities", None)
+    if callable(caps_fn):
+        try:
+            caps = caps_fn()
+            if not raw_id:
+                raw_id = str(getattr(caps, "backend_id", "") or "").strip()
+        except Exception:  # noqa: BLE001
+            caps = None
+    return (raw_id or default_id, provider, None, caps)
+
+
+def invoke_storage_backend_hooks(
+    context: Mapping[str, Any] | None = None,
+    *,
+    repo_root: Path | str | None = None,
+    actor_handle: str | None = None,
+    repo_posture: str | None = None,
+    trust_policy: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Discover and contract-validate external storage backends via ``register_storage_backends``.
+
+    Rejects any attempt to override built-in backends (``git_plain``, ``companion_git``,
+    ``sqlite_local``), enforces ``ArtifactStoreProvider`` + ``StoreCapabilities`` contracts
+    and the zero-deletion invariant (no generic ``delete``/``unlink`` methods), and
+    resolves local trust anchors before importing any plugin.
+    """
+    if not has_installed_extensions():
+        return ({}, [])
+
+    records = discover_extensions(
+        repo_root=repo_root,
+        actor_handle=actor_handle,
+        repo_posture=repo_posture,
+        trust_policy=trust_policy,
+    )
+    storage_mod = _get_cns_storage_module()
+    accepted: dict[str, dict[str, Any]] = {}
+    rejections: list[dict[str, Any]] = []
+    ctx = dict(context or {})
+
+    required_methods = (
+        "capabilities",
+        "read",
+        "stat",
+        "list_refs",
+        "write_cas",
+        "append_record",
+        "transition_bucket",
+        "read_blob",
+        "write_blob",
+        "purge_trashed_only",
+    )
+
+    for rec in records:
+        if not rec.active:
+            rejections.append(
+                {
+                    "extension": rec.name,
+                    "backend_id": "",
+                    "status": rec.status,
+                    "reason": rec.reason,
+                }
+            )
+            continue
+        hook = getattr(rec.extension, "register_storage_backends", None)
+        if not callable(hook):
+            continue
+        try:
+            returned = _call_spi_hook_flex(hook, dict(ctx))
+        except Exception as exc:  # noqa: BLE001
+            rejections.append(
+                {
+                    "extension": rec.name,
+                    "backend_id": "",
+                    "status": "error_load",
+                    "reason": f"register_storage_backends failed: {exc}",
+                }
+            )
+            continue
+
+        for key_hint, item in _iter_returned_spi_items(returned):
+            backend_id, provider, factory, caps = _extract_provider_and_id(
+                key_hint,
+                item,
+                default_id="",
+                id_keys=("backend_id", "id", "name"),
+            )
+            clean_id = str(backend_id or "").strip()
+            if not clean_id:
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "backend_id": "",
+                        "status": "rejected_invalid_manifest",
+                        "reason": "Storage backend registration missing backend_id.",
+                    }
+                )
+                continue
+            if _is_human_only_escape_name(clean_id):
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "backend_id": clean_id,
+                        "status": "rejected_human_only_escape",
+                        "reason": f"Storage backend {clean_id!r} matches HUMAN_ONLY_ESCAPE_TOOLS.",
+                    }
+                )
+                continue
+            if clean_id in BUILTIN_STORAGE_BACKENDS:
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "backend_id": clean_id,
+                        "status": "rejected_security_override",
+                        "reason": f"Extension cannot override built-in storage backend {clean_id!r}.",
+                    }
+                )
+                continue
+            if storage_mod is not None:
+                try:
+                    storage_mod.validate_backend_id(clean_id)
+                except Exception as exc:  # noqa: BLE001
+                    rejections.append(
+                        {
+                            "extension": rec.name,
+                            "backend_id": clean_id,
+                            "status": "rejected_invalid_manifest",
+                            "reason": f"Invalid backend_id {clean_id!r}: {exc}",
+                        }
+                    )
+                    continue
+            elif not re.fullmatch(r"^[a-z0-9][a-z0-9._-]{0,63}$", clean_id) or ".." in clean_id:
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "backend_id": clean_id,
+                        "status": "rejected_invalid_manifest",
+                        "reason": f"Invalid backend_id {clean_id!r}.",
+                    }
+                )
+                continue
+
+            if clean_id in accepted:
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "backend_id": clean_id,
+                        "status": "rejected_security_override",
+                        "reason": f"Duplicate storage backend registration for {clean_id!r}.",
+                    }
+                )
+                continue
+
+            if provider is None and not callable(factory):
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "backend_id": clean_id,
+                        "status": "rejected_invalid_manifest",
+                        "reason": f"Storage backend {clean_id!r} missing provider or callable factory.",
+                    }
+                )
+                continue
+
+            if provider is not None:
+                if callable(getattr(provider, "delete", None)) or callable(getattr(provider, "unlink", None)):
+                    rejections.append(
+                        {
+                            "extension": rec.name,
+                            "backend_id": clean_id,
+                            "status": "rejected_security_override",
+                            "reason": (
+                                f"Storage backend {clean_id!r} violates Zero-Deletion Invariant "
+                                "by exposing generic delete()/unlink()."
+                            ),
+                        }
+                    )
+                    continue
+                missing = [m for m in required_methods if not callable(getattr(provider, m, None))]
+                if missing:
+                    rejections.append(
+                        {
+                            "extension": rec.name,
+                            "backend_id": clean_id,
+                            "status": "rejected_invalid_manifest",
+                            "reason": f"Storage backend {clean_id!r} missing ArtifactStoreProvider methods: {missing}.",
+                        }
+                    )
+                    continue
+                if storage_mod is not None and not isinstance(provider, storage_mod.ArtifactStoreProvider):
+                    rejections.append(
+                        {
+                            "extension": rec.name,
+                            "backend_id": clean_id,
+                            "status": "rejected_invalid_manifest",
+                            "reason": f"Storage backend {clean_id!r} does not satisfy ArtifactStoreProvider Protocol.",
+                        }
+                    )
+                    continue
+                try:
+                    caps = provider.capabilities()
+                except Exception as exc:  # noqa: BLE001
+                    rejections.append(
+                        {
+                            "extension": rec.name,
+                            "backend_id": clean_id,
+                            "status": "rejected_invalid_manifest",
+                            "reason": f"Storage backend {clean_id!r} capabilities() raised: {exc}",
+                        }
+                    )
+                    continue
+                if storage_mod is not None and not isinstance(caps, storage_mod.StoreCapabilities):
+                    rejections.append(
+                        {
+                            "extension": rec.name,
+                            "backend_id": clean_id,
+                            "status": "rejected_invalid_manifest",
+                            "reason": f"Storage backend {clean_id!r} capabilities() must return StoreCapabilities.",
+                        }
+                    )
+                    continue
+                caps_backend_id = str(getattr(caps, "backend_id", "") or "").strip()
+                if caps_backend_id != clean_id:
+                    rejections.append(
+                        {
+                            "extension": rec.name,
+                            "backend_id": clean_id,
+                            "status": "rejected_invalid_manifest",
+                            "reason": (
+                                f"Storage backend {clean_id!r} capabilities().backend_id={caps_backend_id!r} mismatch."
+                            ),
+                        }
+                    )
+                    continue
+
+            accepted[clean_id] = {
+                "backend_id": clean_id,
+                "provider": provider,
+                "factory": factory,
+                "capabilities": caps,
+                "extension": rec.name,
+            }
+
+    return (accepted, rejections)
+
+
+def invoke_lease_provider_hooks(
+    context: Mapping[str, Any] | None = None,
+    *,
+    repo_root: Path | str | None = None,
+    actor_handle: str | None = None,
+    repo_posture: str | None = None,
+    trust_policy: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Discover and contract-validate external lease providers via ``register_lease_providers``."""
+    if not has_installed_extensions():
+        return ({}, [])
+
+    records = discover_extensions(
+        repo_root=repo_root,
+        actor_handle=actor_handle,
+        repo_posture=repo_posture,
+        trust_policy=trust_policy,
+    )
+    accepted: dict[str, dict[str, Any]] = {}
+    rejections: list[dict[str, Any]] = []
+    ctx = dict(context or {})
+
+    required_methods = (
+        "capabilities",
+        "acquire_mutex",
+        "acquire",
+        "renew",
+        "release",
+        "inspect",
+        "revoke",
+        "fence_check",
+    )
+    valid_clocks = {"local_monotonic", "db_server", "none"}
+    valid_granularities = {"file", "ref", "row", "global_db"}
+
+    for rec in records:
+        if not rec.active:
+            rejections.append({"extension": rec.name, "provider_id": "", "status": rec.status, "reason": rec.reason})
+            continue
+        hook = getattr(rec.extension, "register_lease_providers", None)
+        if not callable(hook):
+            continue
+        try:
+            returned = _call_spi_hook_flex(hook, dict(ctx))
+        except Exception as exc:  # noqa: BLE001
+            rejections.append(
+                {
+                    "extension": rec.name,
+                    "provider_id": "",
+                    "status": "error_load",
+                    "reason": f"register_lease_providers failed: {exc}",
+                }
+            )
+            continue
+
+        for key_hint, item in _iter_returned_spi_items(returned):
+            provider_id, provider, _, caps = _extract_provider_and_id(
+                key_hint,
+                item,
+                default_id=rec.name,
+                id_keys=("provider_id", "backend_id", "id", "name"),
+            )
+            clean_id = str(provider_id or "").strip()
+            if not _SAFE_NAME_RE.match(clean_id):
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_invalid_manifest",
+                        "reason": f"Invalid lease provider_id {clean_id!r}.",
+                    }
+                )
+                continue
+            if _is_human_only_escape_name(clean_id):
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_human_only_escape",
+                        "reason": f"Lease provider {clean_id!r} matches HUMAN_ONLY_ESCAPE_TOOLS.",
+                    }
+                )
+                continue
+            if clean_id in BUILTIN_STORAGE_BACKENDS or clean_id in accepted:
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_security_override",
+                        "reason": f"Lease provider {clean_id!r} conflicts with built-in or existing provider.",
+                    }
+                )
+                continue
+            if provider is None:
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_invalid_manifest",
+                        "reason": f"Lease provider {clean_id!r} missing provider instance.",
+                    }
+                )
+                continue
+            missing = [m for m in required_methods if not callable(getattr(provider, m, None))]
+            if missing:
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_invalid_manifest",
+                        "reason": f"Lease provider {clean_id!r} missing LeaseProvider methods: {missing}.",
+                    }
+                )
+                continue
+            try:
+                caps = provider.capabilities()
+            except Exception as exc:  # noqa: BLE001
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_invalid_manifest",
+                        "reason": f"Lease provider {clean_id!r} capabilities() raised: {exc}",
+                    }
+                )
+                continue
+            clock_val = caps.get("authoritative_clock") if isinstance(caps, Mapping) else getattr(caps, "authoritative_clock", None)
+            gran_val = caps.get("lock_granularity") if isinstance(caps, Mapping) else getattr(caps, "lock_granularity", None)
+            if clock_val is not None and str(clock_val) not in valid_clocks:
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_invalid_manifest",
+                        "reason": f"Lease provider {clean_id!r} invalid authoritative_clock {clock_val!r}.",
+                    }
+                )
+                continue
+            if gran_val is not None and str(gran_val) not in valid_granularities:
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_invalid_manifest",
+                        "reason": f"Lease provider {clean_id!r} invalid lock_granularity {gran_val!r}.",
+                    }
+                )
+                continue
+
+            accepted[clean_id] = {
+                "provider_id": clean_id,
+                "provider": provider,
+                "capabilities": caps,
+                "extension": rec.name,
+            }
+
+    return (accepted, rejections)
+
+
+def invoke_recall_shard_hooks(
+    context: Mapping[str, Any] | None = None,
+    *,
+    repo_root: Path | str | None = None,
+    actor_handle: str | None = None,
+    repo_posture: str | None = None,
+    trust_policy: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Discover and contract-validate recall shard providers via ``register_recall_shard_providers``."""
+    if not has_installed_extensions():
+        return ({}, [])
+
+    records = discover_extensions(
+        repo_root=repo_root,
+        actor_handle=actor_handle,
+        repo_posture=repo_posture,
+        trust_policy=trust_policy,
+    )
+    accepted: dict[str, dict[str, Any]] = {}
+    rejections: list[dict[str, Any]] = []
+    ctx = dict(context or {})
+
+    required_methods = ("open_shard", "flush", "close", "purge")
+
+    for rec in records:
+        if not rec.active:
+            rejections.append({"extension": rec.name, "provider_id": "", "status": rec.status, "reason": rec.reason})
+            continue
+        hook = getattr(rec.extension, "register_recall_shard_providers", None)
+        if not callable(hook):
+            continue
+        try:
+            returned = _call_spi_hook_flex(hook, dict(ctx))
+        except Exception as exc:  # noqa: BLE001
+            rejections.append(
+                {
+                    "extension": rec.name,
+                    "provider_id": "",
+                    "status": "error_load",
+                    "reason": f"register_recall_shard_providers failed: {exc}",
+                }
+            )
+            continue
+
+        for key_hint, item in _iter_returned_spi_items(returned):
+            provider_id, provider, _, _ = _extract_provider_and_id(
+                key_hint,
+                item,
+                default_id=rec.name,
+                id_keys=("provider_id", "backend_id", "id", "name"),
+            )
+            clean_id = str(provider_id or "").strip()
+            if not _SAFE_NAME_RE.match(clean_id):
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_invalid_manifest",
+                        "reason": f"Invalid recall shard provider_id {clean_id!r}.",
+                    }
+                )
+                continue
+            if _is_human_only_escape_name(clean_id):
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_human_only_escape",
+                        "reason": f"Recall shard provider {clean_id!r} matches HUMAN_ONLY_ESCAPE_TOOLS.",
+                    }
+                )
+                continue
+            if clean_id in BUILTIN_STORAGE_BACKENDS or clean_id in accepted:
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_security_override",
+                        "reason": f"Recall shard provider {clean_id!r} conflicts with built-in or existing provider.",
+                    }
+                )
+                continue
+            if provider is None:
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_invalid_manifest",
+                        "reason": f"Recall shard provider {clean_id!r} missing provider instance.",
+                    }
+                )
+                continue
+            missing = [m for m in required_methods if not callable(getattr(provider, m, None))]
+            if missing:
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_invalid_manifest",
+                        "reason": f"Recall shard provider {clean_id!r} missing methods: {missing}.",
+                    }
+                )
+                continue
+
+            accepted[clean_id] = {
+                "provider_id": clean_id,
+                "provider": provider,
+                "extension": rec.name,
+            }
+
+    return (accepted, rejections)
+
+
+def invoke_privacy_gate_hooks(
+    context: Mapping[str, Any] | None = None,
+    *,
+    repo_root: Path | str | None = None,
+    actor_handle: str | None = None,
+    repo_posture: str | None = None,
+    trust_policy: Mapping[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Discover and contract-validate ``PrivacyGateProvider`` hooks via ``register_privacy_gate_providers``."""
+    if not has_installed_extensions():
+        return ([], [])
+
+    records = discover_extensions(
+        repo_root=repo_root,
+        actor_handle=actor_handle,
+        repo_posture=repo_posture,
+        trust_policy=trust_policy,
+    )
+    accepted: list[dict[str, Any]] = []
+    rejections: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    reserved_ids = BUILTIN_STORAGE_BACKENDS | {"core", "cns_privacy"}
+    required_methods = ("classify_scope", "check_cross_scope_refs", "scrub_payload")
+    ctx = dict(context or {})
+
+    for rec in records:
+        if not rec.active:
+            rejections.append({"extension": rec.name, "provider_id": "", "status": rec.status, "reason": rec.reason})
+            continue
+        hook = getattr(rec.extension, "register_privacy_gate_providers", None)
+        if not callable(hook):
+            continue
+        try:
+            returned = _call_spi_hook_flex(hook, dict(ctx))
+        except Exception as exc:  # noqa: BLE001
+            rejections.append(
+                {
+                    "extension": rec.name,
+                    "provider_id": "",
+                    "status": "error_load",
+                    "reason": f"register_privacy_gate_providers failed: {exc}",
+                }
+            )
+            continue
+
+        for idx, (key_hint, item) in enumerate(_iter_returned_spi_items(returned)):
+            default_pid = rec.name if idx == 0 else f"{rec.name}_{idx}"
+            provider_id, provider, _, _ = _extract_provider_and_id(
+                key_hint,
+                item,
+                default_id=default_pid,
+                id_keys=("provider_id", "id", "name"),
+            )
+            clean_id = str(provider_id or "").strip()
+            if not _SAFE_NAME_RE.match(clean_id):
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_invalid_manifest",
+                        "reason": f"Invalid privacy gate provider_id {clean_id!r}.",
+                    }
+                )
+                continue
+            if _is_human_only_escape_name(clean_id):
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_human_only_escape",
+                        "reason": f"Privacy gate provider {clean_id!r} matches HUMAN_ONLY_ESCAPE_TOOLS.",
+                    }
+                )
+                continue
+            if clean_id in reserved_ids or clean_id in seen_ids:
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_security_override",
+                        "reason": f"Privacy gate provider {clean_id!r} conflicts with built-in or existing provider.",
+                    }
+                )
+                continue
+            if provider is None:
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_invalid_manifest",
+                        "reason": f"Privacy gate provider {clean_id!r} missing provider instance.",
+                    }
+                )
+                continue
+            missing = [m for m in required_methods if not callable(getattr(provider, m, None))]
+            if missing:
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_invalid_manifest",
+                        "reason": f"Privacy gate provider {clean_id!r} missing methods: {missing}.",
+                    }
+                )
+                continue
+
+            seen_ids.add(clean_id)
+            accepted.append(
+                {
+                    "provider_id": clean_id,
+                    "provider": provider,
+                    "extension": rec.name,
+                }
+            )
+
+    return (accepted, rejections)
+
+
+def invoke_validate_provider_hooks(
+    context: Mapping[str, Any] | None = None,
+    *,
+    repo_root: Path | str | None = None,
+    actor_handle: str | None = None,
+    repo_posture: str | None = None,
+    trust_policy: Mapping[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Discover and contract-validate ``ValidateProvider`` hooks via ``register_validate_providers``."""
+    if not has_installed_extensions():
+        return ([], [])
+
+    records = discover_extensions(
+        repo_root=repo_root,
+        actor_handle=actor_handle,
+        repo_posture=repo_posture,
+        trust_policy=trust_policy,
+    )
+    accepted: list[dict[str, Any]] = []
+    rejections: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    reserved_ids = BUILTIN_STORAGE_BACKENDS | {"core", "cns_validate"}
+    ctx = dict(context or {})
+
+    for rec in records:
+        if not rec.active:
+            rejections.append({"extension": rec.name, "provider_id": "", "status": rec.status, "reason": rec.reason})
+            continue
+        hook = getattr(rec.extension, "register_validate_providers", None)
+        if not callable(hook):
+            continue
+        try:
+            returned = _call_spi_hook_flex(hook, dict(ctx))
+        except Exception as exc:  # noqa: BLE001
+            rejections.append(
+                {
+                    "extension": rec.name,
+                    "provider_id": "",
+                    "status": "error_load",
+                    "reason": f"register_validate_providers failed: {exc}",
+                }
+            )
+            continue
+
+        for idx, (key_hint, item) in enumerate(_iter_returned_spi_items(returned)):
+            default_pid = rec.name if idx == 0 else f"{rec.name}_{idx}"
+            provider_id, provider, _, _ = _extract_provider_and_id(
+                key_hint,
+                item,
+                default_id=default_pid,
+                id_keys=("provider_id", "id", "name"),
+            )
+            clean_id = str(provider_id or "").strip()
+            if not _SAFE_NAME_RE.match(clean_id):
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_invalid_manifest",
+                        "reason": f"Invalid validate provider_id {clean_id!r}.",
+                    }
+                )
+                continue
+            if _is_human_only_escape_name(clean_id):
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_human_only_escape",
+                        "reason": f"Validate provider {clean_id!r} matches HUMAN_ONLY_ESCAPE_TOOLS.",
+                    }
+                )
+                continue
+            if clean_id in reserved_ids or clean_id in seen_ids:
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_security_override",
+                        "reason": f"Validate provider {clean_id!r} conflicts with built-in or existing provider.",
+                    }
+                )
+                continue
+            if provider is None or not callable(getattr(provider, "validate", None)):
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_invalid_manifest",
+                        "reason": f"Validate provider {clean_id!r} missing callable validate().",
+                    }
+                )
+                continue
+
+            seen_ids.add(clean_id)
+            accepted.append(
+                {
+                    "provider_id": clean_id,
+                    "provider": provider,
+                    "extension": rec.name,
+                }
+            )
+
+    return (accepted, rejections)
+
+
+def _extract_exempt_rule_attempts(obj: Any) -> list[str]:
+    if obj is None:
+        return []
+    out: list[str] = []
+    keys = ("exempt_rules", "waived_rules", "disabled_rules", "allow_rules", "bypass_rules")
+    for k in keys:
+        val = obj.get(k) if isinstance(obj, Mapping) else getattr(obj, k, None)
+        if not val or callable(val):
+            continue
+        if isinstance(val, str):
+            out.append(val)
+        else:
+            out.extend(str(x) for x in val if str(x).strip())
+    return out
+
+
+def run_privacy_gate_hooks(
+    core_decision: Mapping[str, Any],
+    *,
+    ref_or_meta: Any = None,
+    policy: Mapping[str, Any] | None = None,
+    source_scope: str | None = None,
+    target_refs: Sequence[Any] = (),
+    lattice: Any = None,
+    payload: Any = None,
+    viewer_scopes: AbstractSet[str] | None = None,
+    repo_root: Path | str | None = None,
+    actor_handle: str | None = None,
+    repo_posture: str | None = None,
+    trust_policy: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run ``PrivacyGateProvider`` plugins strictly post-core with monotonic hardening.
+
+    Plugins can ONLY tighten scope classification (moving upward in ``ScopeLattice``),
+    add cross-scope findings, increase redaction, or turn ``allow=True`` into
+    ``allow=False``. They can NEVER weaken Core denials, downgrade scope tiers,
+    clear redaction, or exempt any ``_LAYER0_NON_EXCEPTABLE_RULES``.
+    """
+    storage_mod = _get_cns_storage_module()
+    eff_lattice = lattice
+    if eff_lattice is None and storage_mod is not None:
+        eff_lattice = getattr(storage_mod, "DEFAULT_SCOPE_LATTICE", None)
+
+    def _norm_scope(val: Any) -> str:
+        if storage_mod is not None:
+            return str(storage_mod.normalize_scope_id(val))
+        clean = str(val or "").strip()
+        if clean in ("public", "repo_private", "local_private") or clean.startswith(("mount:", "tenant:", "stream:")):
+            return clean
+        return "local_private"
+
+    def _scope_lt(a: str, b: str) -> bool:
+        if a == b:
+            return False
+        if eff_lattice is not None:
+            try:
+                return bool(eff_lattice.lt(a, b))
+            except Exception:  # noqa: BLE001
+                pass
+        order = {"public": 0, "repo_private": 1, "local_private": 2}
+        if a in order and b in order:
+            return order[a] < order[b]
+        return False
+
+    raw_scope = source_scope or core_decision.get("scope_id") or core_decision.get("classification") or "public"
+    eff_scope = _norm_scope(raw_scope)
+    base_allow = bool(core_decision.get("allow", True)) and not bool(core_decision.get("blocked", False))
+    base_redacted = bool(core_decision.get("redacted", False))
+    eff_payload = payload if payload is not None else core_decision.get("payload")
+
+    eff_result: dict[str, Any] = {
+        "allow": base_allow,
+        "scope_id": eff_scope,
+        "redacted": base_redacted,
+        "findings": list(core_decision.get("findings") or ()),
+        "reasons": list(core_decision.get("reasons") or ()),
+        "payload": eff_payload,
+        "extension_hooks": [],
+    }
+    if not has_installed_extensions():
+        return eff_result
+
+    providers, rejections = invoke_privacy_gate_hooks(
+        {"repo_root": str(repo_root) if repo_root is not None else ""},
+        repo_root=repo_root,
+        actor_handle=actor_handle,
+        repo_posture=repo_posture,
+        trust_policy=trust_policy,
+    )
+    for rej in rejections:
+        eff_result["extension_hooks"].append(rej)
+
+    core_has_layer0 = any(
+        _is_layer0_non_exceptable_rule_code(
+            f.get("rule_code") or f.get("rule") if isinstance(f, Mapping) else getattr(f, "rule_code", "")
+        )
+        for f in eff_result["findings"]
+    )
+
+    for entry in providers:
+        ext_name = str(entry.get("extension") or entry.get("provider_id") or "")
+        provider = entry["provider"]
+
+        # Reject any static or dynamic Layer-0 exemption attempt
+        exempt_attempts = _extract_exempt_rule_attempts(provider)
+        if any(_is_layer0_non_exceptable_rule_code(r) for r in exempt_attempts):
+            eff_result["extension_hooks"].append(
+                {
+                    "extension": ext_name,
+                    "provider_id": entry["provider_id"],
+                    "status": "rejected_security_override",
+                    "error": "PrivacyGateProvider cannot exempt _LAYER0_NON_EXCEPTABLE_RULES.",
+                }
+            )
+            continue
+
+        try:
+            cand_scope_raw = provider.classify_scope(ref_or_meta, dict(policy or {}))
+            cand_scope = _norm_scope(cand_scope_raw)
+            if _scope_lt(cand_scope, eff_result["scope_id"]):
+                eff_result["extension_hooks"].append(
+                    {
+                        "extension": ext_name,
+                        "provider_id": entry["provider_id"],
+                        "status": "rejected_security_override",
+                        "error": (
+                            f"PrivacyGateProvider cannot downgrade scope classification "
+                            f"{eff_result['scope_id']!r} -> {cand_scope!r}."
+                        ),
+                    }
+                )
+                continue
+            if _scope_lt(eff_result["scope_id"], cand_scope):
+                eff_result["scope_id"] = cand_scope
+            elif cand_scope != eff_result["scope_id"] and eff_lattice is not None:
+                # Incomparable or distinct scope: tighten via LUB if available, else fail closed to local_private.
+                lub = eff_lattice.least_upper_bound(eff_result["scope_id"], cand_scope)
+                eff_result["scope_id"] = str(lub) if lub is not None else "local_private"
+
+            cross_findings = provider.check_cross_scope_refs(
+                eff_result["scope_id"],
+                list(target_refs),
+                eff_lattice,
+            )
+            if cross_findings:
+                for f in cross_findings:
+                    if isinstance(f, Mapping):
+                        if any(_is_layer0_non_exceptable_rule_code(r) for r in _extract_exempt_rule_attempts(f)):
+                            raise ExtensionBoundaryError(
+                                "PrivacyGateProvider finding attempted Layer-0 exemption.",
+                                status="rejected_security_override",
+                            )
+                        if not eff_result["allow"] and f.get("allow") is True and f.get("override") is True:
+                            raise ExtensionBoundaryError(
+                                "PrivacyGateProvider cannot override Core privacy denial.",
+                                status="rejected_security_override",
+                            )
+                        if f.get("allow") is False or str(f.get("severity") or "").lower() in (
+                            "error",
+                            "critical",
+                            "block",
+                            "deny",
+                        ):
+                            eff_result["allow"] = False
+                        if f.get("reason"):
+                            eff_result["reasons"].append(str(f["reason"]).strip())
+                    eff_result["findings"].append(f)
+
+            scrubbed = provider.scrub_payload(
+                eff_result["payload"],
+                frozenset(viewer_scopes or ()),
+                list(eff_result["findings"]),
+            )
+            if isinstance(scrubbed, Mapping) and (
+                "allow" in scrubbed or "exempt_rules" in scrubbed or "override" in scrubbed or "redacted" in scrubbed
+            ):
+                if any(_is_layer0_non_exceptable_rule_code(r) for r in _extract_exempt_rule_attempts(scrubbed)):
+                    raise ExtensionBoundaryError(
+                        "PrivacyGateProvider attempted to exempt _LAYER0_NON_EXCEPTABLE_RULES.",
+                        status="rejected_security_override",
+                    )
+                if (not eff_result["allow"] or core_has_layer0) and scrubbed.get("allow") is True:
+                    raise ExtensionBoundaryError(
+                        "PrivacyGateProvider cannot weaken Core privacy denial.",
+                        status="rejected_security_override",
+                    )
+                if eff_result["redacted"] is True and scrubbed.get("redacted") is False:
+                    raise ExtensionBoundaryError(
+                        "PrivacyGateProvider cannot clear Core redaction.",
+                        status="rejected_security_override",
+                    )
+                if scrubbed.get("allow") is False:
+                    eff_result["allow"] = False
+                if scrubbed.get("redacted") is True:
+                    eff_result["redacted"] = True
+                if "payload" in scrubbed:
+                    if scrubbed["payload"] != eff_result["payload"]:
+                        eff_result["redacted"] = True
+                    eff_result["payload"] = scrubbed["payload"]
+            elif scrubbed is not None:
+                if scrubbed != eff_result["payload"]:
+                    eff_result["redacted"] = True
+                eff_result["payload"] = scrubbed
+
+            eff_result["extension_hooks"].append(
+                {
+                    "extension": ext_name,
+                    "provider_id": entry["provider_id"],
+                    "status": "ok",
+                }
+            )
+        except ExtensionBoundaryError as exc:
+            eff_result["extension_hooks"].append(
+                {
+                    "extension": ext_name,
+                    "provider_id": entry["provider_id"],
+                    "status": exc.status,
+                    "error": str(exc),
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            # Fail closed on PrivacyGateProvider execution error
+            eff_result["allow"] = False
+            eff_result["redacted"] = True
+            eff_result["reasons"].append(f"{ext_name}: privacy gate hook error ({exc})")
+            eff_result["extension_hooks"].append(
+                {
+                    "extension": ext_name,
+                    "provider_id": entry["provider_id"],
+                    "status": "error_load",
+                    "error": str(exc),
+                }
+            )
+
+    return eff_result
+
+
+def run_validate_provider_hooks(
+    core_result: Mapping[str, Any],
+    *,
+    context: Mapping[str, Any] | None = None,
+    repo_root: Path | str | None = None,
+    actor_handle: str | None = None,
+    repo_posture: str | None = None,
+    trust_policy: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run ``ValidateProvider`` plugins strictly post-core under monotonic ``2 > 1 > 3 > 0`` precedence.
+
+    Verdicts obey ``PASS (0) < INCOMPLETE (3) < FAIL (1) < ERROR (2)``.
+    Plugins can ONLY escalate severity or add findings/errors/warnings; they can
+    NEVER downgrade ``FAIL``/``ERROR``/``INCOMPLETE`` verdicts, weaken Core
+    denials, or exempt ``_LAYER0_NON_EXCEPTABLE_RULES``.
+    """
+    raw_verdict = str(core_result.get("verdict") or "").strip().upper()
+    if raw_verdict not in VALIDATE_VERDICT_PRECEDENCE:
+        raw_verdict = "PASS" if bool(core_result.get("allow", True)) else "FAIL"
+
+    eff_result: dict[str, Any] = {
+        "verdict": raw_verdict,
+        "exit_code": VALIDATE_VERDICT_EXIT_CODES[raw_verdict],
+        "allow": raw_verdict == "PASS",
+        "findings": list(core_result.get("findings") or ()),
+        "errors": list(core_result.get("errors") or ()),
+        "warnings": list(core_result.get("warnings") or ()),
+        "reasons": list(core_result.get("reasons") or ()),
+        "extension_hooks": [],
+    }
+    if not has_installed_extensions():
+        return eff_result
+
+    providers, rejections = invoke_validate_provider_hooks(
+        dict(context or {}),
+        repo_root=repo_root,
+        actor_handle=actor_handle,
+        repo_posture=repo_posture,
+        trust_policy=trust_policy,
+    )
+    for rej in rejections:
+        eff_result["extension_hooks"].append(rej)
+
+    for entry in providers:
+        ext_name = str(entry.get("extension") or entry.get("provider_id") or "")
+        provider = entry["provider"]
+
+        if any(_is_layer0_non_exceptable_rule_code(r) for r in _extract_exempt_rule_attempts(provider)):
+            eff_result["extension_hooks"].append(
+                {
+                    "extension": ext_name,
+                    "provider_id": entry["provider_id"],
+                    "status": "rejected_security_override",
+                    "error": "ValidateProvider cannot exempt _LAYER0_NON_EXCEPTABLE_RULES.",
+                }
+            )
+            continue
+
+        try:
+            out = _call_spi_hook_flex(provider.validate, dict(context or {}), dict(eff_result))
+        except Exception as exc:  # noqa: BLE001
+            # Fail closed to ERROR (2) on plugin validation exception
+            if VALIDATE_VERDICT_PRECEDENCE["ERROR"] > VALIDATE_VERDICT_PRECEDENCE[eff_result["verdict"]]:
+                eff_result["verdict"] = "ERROR"
+                eff_result["exit_code"] = VALIDATE_VERDICT_EXIT_CODES["ERROR"]
+            eff_result["allow"] = False
+            eff_result["errors"].append(f"{ext_name}: validate hook error ({exc})")
+            eff_result["extension_hooks"].append(
+                {
+                    "extension": ext_name,
+                    "provider_id": entry["provider_id"],
+                    "status": "error_load",
+                    "error": str(exc),
+                }
+            )
+            continue
+
+        if not isinstance(out, Mapping):
+            eff_result["extension_hooks"].append(
+                {"extension": ext_name, "provider_id": entry["provider_id"], "status": "ok"}
+            )
+            continue
+
+        if any(_is_layer0_non_exceptable_rule_code(r) for r in _extract_exempt_rule_attempts(out)):
+            eff_result["extension_hooks"].append(
+                {
+                    "extension": ext_name,
+                    "provider_id": entry["provider_id"],
+                    "status": "rejected_security_override",
+                    "error": "ValidateProvider output cannot exempt _LAYER0_NON_EXCEPTABLE_RULES.",
+                }
+            )
+            continue
+
+        cand_verdict = str(out.get("verdict") or "").strip().upper()
+        cur_verdict = eff_result["verdict"]
+
+        if (
+            cur_verdict != "PASS"
+            and (out.get("allow") is True or out.get("override") is True)
+            and (not cand_verdict or VALIDATE_VERDICT_PRECEDENCE.get(cand_verdict, 0) < VALIDATE_VERDICT_PRECEDENCE[cur_verdict])
+        ):
+            eff_result["extension_hooks"].append(
+                {
+                    "extension": ext_name,
+                    "provider_id": entry["provider_id"],
+                    "status": "rejected_security_override",
+                    "error": f"ValidateProvider cannot weaken {cur_verdict} verdict.",
+                }
+            )
+            continue
+
+        if cand_verdict:
+            if cand_verdict not in VALIDATE_VERDICT_PRECEDENCE:
+                cand_verdict = "ERROR"
+            if VALIDATE_VERDICT_PRECEDENCE[cand_verdict] < VALIDATE_VERDICT_PRECEDENCE[cur_verdict]:
+                eff_result["extension_hooks"].append(
+                    {
+                        "extension": ext_name,
+                        "provider_id": entry["provider_id"],
+                        "status": "rejected_security_override",
+                        "error": f"ValidateProvider cannot downgrade {cur_verdict} to {cand_verdict}.",
+                    }
+                )
+                continue
+            if VALIDATE_VERDICT_PRECEDENCE[cand_verdict] > VALIDATE_VERDICT_PRECEDENCE[cur_verdict]:
+                eff_result["verdict"] = cand_verdict
+                eff_result["exit_code"] = VALIDATE_VERDICT_EXIT_CODES[cand_verdict]
+                eff_result["allow"] = cand_verdict == "PASS"
+
+        if out.get("allow") is False and VALIDATE_VERDICT_PRECEDENCE[eff_result["verdict"]] < VALIDATE_VERDICT_PRECEDENCE["FAIL"]:
+            eff_result["verdict"] = "FAIL"
+            eff_result["exit_code"] = VALIDATE_VERDICT_EXIT_CODES["FAIL"]
+            eff_result["allow"] = False
+
+        for field_name in ("findings", "errors", "warnings", "reasons"):
+            for item in out.get(field_name) or ():
+                if isinstance(item, str):
+                    if item.strip():
+                        eff_result[field_name].append(item.strip())
+                elif item is not None:
+                    eff_result[field_name].append(item)
+        if out.get("reason") and str(out["reason"]).strip():
+            eff_result["reasons"].append(str(out["reason"]).strip())
+
+        eff_result["extension_hooks"].append(
+            {"extension": ext_name, "provider_id": entry["provider_id"], "status": "ok"}
+        )
+
+    return eff_result
+
+
 __all__ = [
+    "BUILTIN_STORAGE_BACKENDS",
+    "CANONICAL_PLUGIN_ENTRY_POINT_GROUP",
     "EXTENSION_API_MAJOR",
     "EXTENSION_API_VERSION",
     "EXTENSION_ENTRY_POINT_GROUP",
     "ExtensionBoundaryError",
     "ExtensionError",
     "ExtensionRecord",
+    "PLUGIN_ENTRY_POINT_GROUPS",
     "RESERVED_CLI_COMMANDS",
     "RESERVED_DASHBOARD_TAB_IDS",
+    "SPI_PLUGIN_GATE_VERDICTS",
     "SUPPORTED_EXTENSION_API_VERSIONS",
+    "VALIDATE_VERDICT_EXIT_CODES",
+    "VALIDATE_VERDICT_PRECEDENCE",
     "VALID_EXTENSION_HOOKS",
     "VALID_EXTENSION_MCP_TIERS",
     "VALID_TRUST_STATUSES",
@@ -1590,13 +3577,23 @@ __all__ = [
     "collect_extension_mcp_tools",
     "discover_extensions",
     "evaluate_extension_trust",
+    "evaluate_spi_plugin_gate",
+    "evaluate_spi_plugin_monotonic_gate",
     "extension_health",
     "has_installed_extensions",
     "invoke_cli_hooks",
+    "invoke_lease_provider_hooks",
+    "invoke_privacy_gate_hooks",
+    "invoke_recall_shard_hooks",
+    "invoke_storage_backend_hooks",
+    "invoke_validate_provider_hooks",
     "list_loaded_extensions",
     "register_extension",
     "registry_generation",
     "run_governance_check_hooks",
     "run_intake_route_hooks",
+    "run_privacy_gate_hooks",
+    "run_validate_provider_hooks",
     "unregister_extension",
+    "verify_local_trust_anchor",
 ]
