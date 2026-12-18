@@ -1,7 +1,7 @@
 ---
 id: EPIC_054_SHD
 title: "Pre-Existing Privacy, Trust, Audit & Version Hardening"
-status: active
+status: complete
 scope: "Independent security hardening patch fixing pre-existing PRIV-06 relation-key/prefix gaps, fail-open PRIV-05 parse/hook/truncation holes, age secret patterns, normalize_visibility fallbacks, ssh-keygen PATH resolution, and stale CNS_VERSION constants."
 supersedes: []
 superseded_by: []
