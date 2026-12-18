@@ -1,6 +1,6 @@
 # Storage-Agnostic Multi-Backend CNS Substrate SPI: live state
 
-Last checkpoint: **2026-12-18 13:41 ET** (`_cns/` created). `epic.py checkpoint` rewrites this stamp with the current ET time after render and `validate --strict` succeed; history is in `LOG/`.
+Last checkpoint: **2026-12-18 15:26 ET** (`_cns/` created). `epic.py checkpoint` rewrites this stamp with the current ET time after render and `validate --strict` succeed; history is in `LOG/`.
 
 ## Read in this order
 
@@ -12,7 +12,7 @@ Last checkpoint: **2026-12-18 13:41 ET** (`_cns/` created). `epic.py checkpoint`
 
 ## STANDING RULINGS OF PROJECT OWNER
 
-<!-- A freeze, an approved architecture, or a spending line Project Owner ruled. A lane or a delegated ruling that contradicts one needs Project Owner's explicit yes. List each as `- **D-YYYYMMDD-NN**: what it freezes or approves.` Write "none yet" when there are none. `epic.py validate` warns when a decision marked `standing: true` is missing here. -->
+- **D-20261218-07**: Approved `EPIC_055_SUB` Storage-Agnostic Multi-Backend CNS Substrate SPI architecture (`055_000_SUB_MASTER_ORCHESTRATION.md §1–§16`), locking `cns preflight` hard blocks at `2=POLICY_BLOCK` + `3=INCOMPLETE`, immediate `refs/cns/*` write + `refs/eos/*` dual-read in `S2-01`, `Coverage.locked_skipped_artifacts = None` default, `requires-python >= 3.10` with 3.11+ `serialize/deserialize` + 3.10 gzip row-bundle fallback, and holding local commits (`push_policy: no_push`).
 
 ## Rulings made under delegation, for your review
 
@@ -62,8 +62,8 @@ _No dated fixed time on or after today._
 
 ## Open questions for Project Owner
 
-<!-- Questions that block a card are on the card (`awaiting: owner` plus a `question` line) and listed under "Awaiting Project Owner" above. List here only the rest (a decision with no card yet, a heads-up), each by D-id or card id. Write "none" when there are none. -->
+none
 
 ## Next dispatches and deploys
 
-<!-- What to dispatch next (the ready-now list is in the generated section; name the cards on the critical path and anything that can start in parallel, within the epic's WIP limit) and the next deploys, with their windows from PLAN.md. Pointers by card id. -->
+- Ready now: `S1-01` (`G1-SPI-CORE`, critical path root -> unblocks `S1-02` & `S1-03` in parallel -> `S1-04`).

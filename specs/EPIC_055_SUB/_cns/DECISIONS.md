@@ -92,3 +92,16 @@ Open questions for a person are not entries here: put them on the card they bloc
 - **amends:** [D-20261218-01, D-20261218-02, D-20261218-03, D-20261218-04]
 - **standing:** false
 - **source:** Cold Cross-Model `@verifier` Round-1 audit (#15) & Project Owner approval on `INB-20261218-001` (`055_000_SUB_MASTER_ORCHESTRATION.md §1–§16`)
+
+## D-20261218-07 — Project Owner Ratification of EPIC_055_SUB Architecture & 5 Crucible Decisions
+
+- **date/time (ET):** 2026-12-18 15:25
+- **by:** Project Owner
+- **decision:** Ratify `D-20261218-01` through `D-20261218-06` and lock all 5 Crucible architectural tradeoffs as standing rulings for `EPIC_055_SUB`: (1) keep `cns preflight` (`cns_preflight.py:199`) hard blockers at `2=POLICY_BLOCK` + add `3=INCOMPLETE` (plus JSON `"verdict"`/`"coverage"`), while `validate --strict` and `check-pr --strict` use `0=PASS | 1=FAIL | 2=ERROR | 3=INCOMPLETE`; (2) cut over `refs/cns/leases/*`, `refs/cns/pre-claim/*`, and `refs/cns/pre-decision/*` writes immediately in `S2-01` with automatic `refs/eos/*` dual-read; (3) keep `Coverage.locked_skipped_artifacts = None` by default (zero existence/count side-channel; exact count only behind explicit local admin/debug opt-in); (4) keep `requires-python = ">=3.10"` (`pyproject.toml:12`) with Python 3.11+ `sqlite3.Connection.serialize()`/`deserialize()` fast path and Python 3.10 `gzip`-compressed canonical row-bundle + lazy FTS5 build fallback in `S3-02`; and (5) hold local commits on `main` (`push_policy: no_push`) until explicit push or release gate.
+- **verbatim:** decisions approved
+- **rationale:** Preserves 100% backwards compatibility for `preflight` callers and Python 3.10 users, eliminates locked-silo cardinality side-channels, completes canonical `refs/cns/*` alignment cleanly, and honors `no_push` discipline.
+- **supersedes:** []
+- **amends:** []
+- **standing:** true
+- **reviewed_by_owner:** yes
+- **source:** Chat approval 2026-12-18 15:25 ET (`055_000_SUB_MASTER_ORCHESTRATION.md §1–§16`)
