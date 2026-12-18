@@ -801,12 +801,13 @@ def test_skeptic_done_gate_matrix_theorems_and_live_python_parity() -> None:
 def test_visibility_exception_gate_matrix_theorems_and_live_python_parity() -> None:
     root_lean = (LEAN_DIR / "CnsFormal.lean").read_text(encoding="utf-8")
     all_mods = sorted((LEAN_DIR / "CnsFormal").glob("*.lean"))
-    assert len(all_mods) == 80
-    assert len(exporter.generate_lean_files()) == 80
+    assert len(all_mods) == 81
+    assert len(exporter.generate_lean_files()) == 81
     assert re.search(r"^import\s+CnsFormal\.HebbianSignalGateMatrix\s*$", root_lean, flags=re.MULTILINE)
     assert re.search(r"^import\s+CnsFormal\.VisibilityExceptionGateMatrix\s*$", root_lean, flags=re.MULTILINE)
     assert re.search(r"^import\s+CnsFormal\.SpiPluginMonotonicGateMatrix\s*$", root_lean, flags=re.MULTILINE)
     assert re.search(r"^import\s+CnsFormal\.MultiScopeVisibilityMatrix\s*$", root_lean, flags=re.MULTILINE)
+    assert re.search(r"^import\s+CnsFormal\.MultiMountLeaseGateMatrix\s*$", root_lean, flags=re.MULTILINE)
 
     txt = (LEAN_DIR / "CnsFormal" / "VisibilityExceptionGateMatrix.lean").read_text(encoding="utf-8")
     required_theorems = (
@@ -1249,3 +1250,56 @@ def test_hebbian_signal_gate_matrix_theorems_and_live_python_parity() -> None:
                             assert expected != "reinforce_public"
                         if is_int or k == "neighbor_exposure":
                             assert expected not in ("reinforce_public", "reinforce_private")
+
+
+def test_multi_mount_lease_gate_matrix_theorems_and_live_python_parity() -> None:
+    import cns_storage_leases
+
+    root_lean = (LEAN_DIR / "CnsFormal.lean").read_text(encoding="utf-8")
+    assert re.search(r"^import\s+CnsFormal\.MultiMountLeaseGateMatrix\s*$", root_lean, flags=re.MULTILINE)
+
+    txt = (LEAN_DIR / "CnsFormal" / "MultiMountLeaseGateMatrix.lean").read_text(encoding="utf-8")
+    for forbidden in ("sorry", "admit", "axiom"):
+        assert not re.search(rf"\b{forbidden}\b", txt), f"Found forbidden token '{forbidden}'"
+
+    required_theorems = (
+        "table_matches_model",
+        "out_of_order_mount_always_denies",
+        "non_human_revoke_always_denies",
+        "revoked_lease_never_allows_write",
+        "expired_ttl_never_allows_write",
+        "stale_fencing_token_never_allows_write",
+        "holder_mismatch_never_allows_write",
+        "gate_exhaustive_coverage",
+    )
+    for thm in required_theorems:
+        assert re.search(rf"\btheorem\s+{re.escape(thm)}\b", txt), f"Missing theorem {thm}"
+
+    table_block = txt.split("def evaluateMultiMountLeaseGate", 1)[1].split("theorem table_matches_model", 1)[0]
+    arms = re.findall(
+        r"^\s*\|\s*(true|false),\s*(true|false),\s*(true|false),\s*(true|false),\s*"
+        r"(true|false),\s*(true|false),\s*(true|false),\s*(true|false)\s*=>\s*"
+        r"MultiMountLeaseDecision\.(\w+)\s*$",
+        table_block,
+        flags=re.MULTILINE,
+    )
+    assert len(arms) == 256
+    parsed = {tuple(x == "true" for x in row[:8]): row[8] for row in arms}
+    for is_rev in (False, True):
+        for hum in (False, True):
+            for mono in (False, True):
+                for exists in (False, True):
+                    for revoked in (False, True):
+                        for expired in (False, True):
+                            for holder in (False, True):
+                                for tok_ok in (False, True):
+                                    expected = cns_storage_leases.evaluate_multi_mount_lease_gate(
+                                        is_rev, hum, mono, exists, revoked, expired, holder, tok_ok
+                                    )
+                                    assert parsed[(is_rev, hum, mono, exists, revoked, expired, holder, tok_ok)] == expected
+                                    if not mono:
+                                        assert expected == "deny_mount_order"
+                                    elif is_rev and not hum:
+                                        assert expected == "deny_non_human_revoke"
+                                    elif not is_rev and (revoked or expired or not holder or not tok_ok or not exists):
+                                        assert expected != "allow_write"

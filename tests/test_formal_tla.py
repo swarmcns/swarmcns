@@ -103,6 +103,16 @@ EXPECTED_MODELS: dict[str, dict[str, object]] = {
             "NoDoublePromote",
         ],
     },
+    "CnsMultiMountLeaseFencing": {
+        "models": ["framework/cns_storage_leases.py"],
+        "flag": "AllowBuggyRace",
+        "invariants": [
+            "InvNoCrossMountDeadlock",
+            "InvSingleActiveFencedWriter",
+            "InvNoSplitBrainClaimIntent",
+            "InvNoClockSkewEarlySteal",
+        ],
+    },
 }
 
 
@@ -209,7 +219,12 @@ def test_run_tlc_discover_and_list() -> None:
         "CnsAmbientConflictArbiter_Fixed.cfg": "pass",
         "CnsChainFollowOnLifecycle_Buggy.cfg": "fail",
         "CnsChainFollowOnLifecycle_Fixed.cfg": "pass",
+        "CnsMultiMountLeaseFencing_Buggy.cfg": "fail",
+        "CnsMultiMountLeaseFencing_Fixed.cfg": "pass",
     }
+
+    assert "CnsMultiMountLeaseFencing" in run_tlc.KNOWN_TLA_MODULES
+    assert len(run_tlc.KNOWN_TLA_MODULES) == 14
 
     proc = subprocess.run(
         [sys.executable, str(RUN_TLC), "--list", "--json"],
@@ -221,7 +236,7 @@ def test_run_tlc_discover_and_list() -> None:
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
     assert payload["ok"] is True
-    assert len(payload["configs"]) == 26
+    assert len(payload["configs"]) == 28
 
 
 def test_run_tlc_missing_jar_graceful_and_required_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

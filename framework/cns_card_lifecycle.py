@@ -29,15 +29,66 @@ import re
 from typing import Any, Iterable, Sequence
 
 try:
-    from _atomic import atomic_write_text
-except ImportError:  # pragma: no cover - package-relative fallback
-    from ._atomic import atomic_write_text
-
-try:
     import cns_privacy
     import cns_security
 except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_privacy, cns_security
+
+
+def _storage_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage`` (+ default ``git_plain`` factory)."""
+    try:
+        import cns_storage as _cs
+        import cns_storage_git as _csg  # noqa: F401
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as _cs  # type: ignore[no-redef]
+        from . import cns_storage_git as _csg  # type: ignore[no-redef,F401]
+    return _cs
+
+
+def _resolve_store_and_ref(
+    path_or_ref: Path | Any,
+    *,
+    store: Any = None,
+    repo_root: Path | None = None,
+    for_write: bool = False,
+) -> tuple[Any, Any]:
+    cs = _storage_spi()
+    if isinstance(path_or_ref, cs.ObjRef):
+        if store is not None:
+            return store, path_or_ref
+        eff_root = Path(repo_root).expanduser().resolve() if repo_root is not None else Path.cwd().resolve()
+        reg = cs.StoreRegistry.for_repo(eff_root)
+        return reg.provider_for(path_or_ref), path_or_ref
+
+    path = Path(path_or_ref)
+    if store is not None:
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        backend_id = caps.backend_id
+        base_root = (
+            getattr(store, "mount_root", None)
+            or getattr(store, "repo_root", None)
+            or repo_root
+        )
+        if base_root is not None and path.is_absolute():
+            try:
+                rel_posix = path.resolve().relative_to(Path(base_root).resolve()).as_posix()
+            except ValueError:
+                rel_posix = path.as_posix().lstrip("/")
+        else:
+            rel_posix = path.as_posix().lstrip("/")
+        return store, cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel_posix)
+
+    eff_root = Path(repo_root).expanduser().resolve() if repo_root is not None else path.parent.resolve()
+    try:
+        if not path.expanduser().resolve().is_relative_to(eff_root):
+            eff_root = path.parent.resolve()
+    except OSError:
+        eff_root = path.parent.resolve()
+    reg = cs.StoreRegistry.for_repo(eff_root)
+    ref = reg.to_ref(path, repo_root=eff_root, for_write=for_write)
+    return reg.get_provider(ref.mount), ref
 
 
 VALID_CARD_LIFECYCLE_ACTIONS: tuple[str, ...] = (
@@ -401,52 +452,105 @@ def _check_private_boundary(
 
 
 def _rewrite_card_for_transition(
-    card_path: Path,
+    card_path: Path | Any,
     *,
     epic_mod: Any,
     updates: dict[str, Any],
     history_entry: str,
+    store: Any = None,
+    viewer: Any = None,
+    repo_root: Path | None = None,
 ) -> str:
-    raw_text = card_path.read_text(encoding="utf-8")
+    cs = _storage_spi()
+    provider, ref = _resolve_store_and_ref(
+        card_path,
+        store=store,
+        repo_root=repo_root,
+        for_write=False,
+    )
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    res = provider.read(ref, viewer=eff_viewer)
+    raw_text = cs.unwrap_readable(res).as_text()
+    card_name = Path(ref.logical_key).name if isinstance(card_path, cs.ObjRef) else Path(card_path).name
     lines = raw_text.split("\n")
     fm, _body, fm_lines = epic_mod.split_front_matter(raw_text)
     if fm is None or fm_lines <= 0:
-        raise CardLifecycleValidationError(f"{card_path.name}: missing YAML front matter")
-    epic_mod.set_front_matter(lines, fm_lines, updates, card_path.name)
+        raise CardLifecycleValidationError(f"{card_name}: missing YAML front matter")
+    epic_mod.set_front_matter(lines, fm_lines, updates, card_name)
     _fm2, _b2, fm_lines2 = epic_mod.split_front_matter("\n".join(lines))
     return epic_mod._append_history_lines(lines, fm_lines2, history_entry)
 
 
 def _atomic_move_card_text(
-    src_path: Path,
-    dest_path: Path,
+    src_path: Path | Any,
+    dest_path: Path | Any,
     updated_text: str,
     *,
     is_private: bool,
-) -> None:
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    if os.name != "nt" and is_private:
-        try:
-            os.chmod(dest_path.parent, 0o700)
-        except OSError:
-            pass
-    if is_private:
-        atomic_write_text(dest_path, updated_text, encoding="utf-8", mode=0o600)
-        if os.name != "nt":
+    store: Any = None,
+    repo_root: Path | None = None,
+    expected_src_version: Any = None,
+    scope_id: str | None = None,
+) -> Any:
+    cs = _storage_spi()
+    provider, src_ref = _resolve_store_and_ref(
+        src_path, store=store, repo_root=repo_root, for_write=False
+    )
+    _dst_provider, dst_ref = _resolve_store_and_ref(
+        dest_path, store=store, repo_root=repo_root, for_write=True
+    )
+    if provider.capabilities().posix_path_backed and not isinstance(dest_path, cs.ObjRef):
+        dst_p = Path(dest_path)
+        dst_p.parent.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt" and is_private:
             try:
-                os.chmod(dest_path, 0o600)
+                os.chmod(dst_p.parent, 0o700)
             except OSError:
                 pass
-    else:
-        atomic_write_text(dest_path, updated_text, encoding="utf-8")
-    try:
-        src_path.unlink()
-    except OSError:
-        try:
-            dest_path.unlink()
-        except OSError:
-            pass
-        raise
+    eff_scope = scope_id or (cs.SCOPE_LOCAL_PRIVATE if is_private else cs.SCOPE_REPO_PRIVATE)
+    eff_ver = cs.UNCONDITIONAL if expected_src_version is None else expected_src_version
+    return provider.transition_bucket(
+        src_ref,
+        dst_ref,
+        updated_text,
+        expected_src_version=eff_ver,
+        scope_id=eff_scope,
+    )
+
+
+def transition_card_bucket(
+    src_ref: Any,
+    dst_ref: Any,
+    *,
+    store: Any,
+    viewer: Any,
+    epic_mod: Any,
+    updates: dict[str, Any],
+    history_entry: str,
+    scope_id: str | None = None,
+    is_private: bool = False,
+) -> Any:
+    """Backend-agnostic card bucket transition via ``ArtifactStoreProvider.transition_bucket()``."""
+    cs = _storage_spi()
+    res = store.read(src_ref, viewer=viewer)
+    readable = cs.unwrap_readable(res)
+    raw_text = readable.as_text()
+    card_name = Path(src_ref.logical_key).name
+    lines = raw_text.split("\n")
+    fm, _body, fm_lines = epic_mod.split_front_matter(raw_text)
+    if fm is None or fm_lines <= 0:
+        raise CardLifecycleValidationError(f"{card_name}: missing YAML front matter")
+    epic_mod.set_front_matter(lines, fm_lines, updates, card_name)
+    _fm2, _b2, fm_lines2 = epic_mod.split_front_matter("\n".join(lines))
+    updated_text = epic_mod._append_history_lines(lines, fm_lines2, history_entry)
+    eff_scope = scope_id or (cs.SCOPE_LOCAL_PRIVATE if is_private else readable.scope_id)
+    return store.transition_bucket(
+        src_ref,
+        dst_ref,
+        updated_text,
+        expected_src_version=readable.version_token,
+        scope_id=eff_scope,
+    )
 
 
 def _maybe_render_epic(epic_mod: Any, ep_obj: Any) -> None:
@@ -673,8 +777,9 @@ def archive_card(
             epic_mod=epic_mod,
             updates=updates,
             history_entry=hist_entry,
+            repo_root=root,
         )
-        _atomic_move_card_text(src_path, dest_path, updated_text, is_private=is_priv)
+        _atomic_move_card_text(src_path, dest_path, updated_text, is_private=is_priv, repo_root=root)
         _maybe_render_epic(epic_mod, ep_obj)
 
     return {
@@ -755,8 +860,9 @@ def unarchive_card(
             epic_mod=epic_mod,
             updates=updates,
             history_entry=hist_entry,
+            repo_root=root,
         )
-        _atomic_move_card_text(src_path, dest_path, updated_text, is_private=is_priv)
+        _atomic_move_card_text(src_path, dest_path, updated_text, is_private=is_priv, repo_root=root)
         warnings = _check_restore_warnings(root, ep_obj, card, epic_mod=epic_mod)
         _maybe_render_epic(epic_mod, ep_obj)
 
@@ -871,8 +977,9 @@ def trash_card(
             epic_mod=epic_mod,
             updates=updates,
             history_entry=hist_entry,
+            repo_root=root,
         )
-        _atomic_move_card_text(src_path, dest_path, updated_text, is_private=is_priv)
+        _atomic_move_card_text(src_path, dest_path, updated_text, is_private=is_priv, repo_root=root)
         _maybe_render_epic(epic_mod, ep_obj)
 
     _append_lifecycle_flight_recorder(
@@ -989,8 +1096,9 @@ def restore_card(
             epic_mod=epic_mod,
             updates=updates,
             history_entry=hist_entry,
+            repo_root=root,
         )
-        _atomic_move_card_text(src_path, dest_path, updated_text, is_private=is_priv)
+        _atomic_move_card_text(src_path, dest_path, updated_text, is_private=is_priv, repo_root=root)
         warnings = _check_restore_warnings(root, ep_obj, card, epic_mod=epic_mod)
         _maybe_render_epic(epic_mod, ep_obj)
 
@@ -1109,8 +1217,9 @@ def restore_trashed_cards(
                 epic_mod=epic_mod,
                 updates=updates,
                 history_entry=hist_entry,
+                repo_root=root,
             )
-            _atomic_move_card_text(src_path, dest_path, updated_text, is_private=is_priv)
+            _atomic_move_card_text(src_path, dest_path, updated_text, is_private=is_priv, repo_root=root)
             restored_ids.append(cid)
             restored_paths.append(cns_privacy._rel_posix(dest_path, root))
 
@@ -1305,10 +1414,17 @@ def purge_trashed_cards(
                 )
             verified_targets.append((cid, tpath))
 
+        cs = _storage_spi()
         for cid, tpath in verified_targets:
             resolved_target = _validate_subpath_no_symlinks(root, tpath, label="purge target")
             if resolved_target.is_file() and not resolved_target.is_symlink():
-                resolved_target.unlink()
+                provider, t_ref = _resolve_store_and_ref(resolved_target, repo_root=root, for_write=False)
+                provider.purge_trashed_only(
+                    t_ref,
+                    actor=clean_actor,
+                    reason="Human-confirmed permanent purge of trashed card",
+                    gate_verdict=cs.PURGE_ALLOWED_GATE_VERDICT,
+                )
                 purged_ids.append(cid)
                 purged_paths.append(cns_privacy._rel_posix(resolved_target, root))
 
@@ -1379,6 +1495,7 @@ __all__ = [
     "purge_trashed_cards",
     "restore_card",
     "restore_trashed_cards",
+    "transition_card_bucket",
     "trash_card",
     "unarchive_card",
 ]

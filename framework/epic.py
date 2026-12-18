@@ -739,7 +739,7 @@ def backfill_evidence_hashes(
                 added_keys = sorted(k for k in merged if existing.get(k) != merged.get(k))
                 changed_existing = sorted(k for k in merged if k in existing and existing.get(k) != merged.get(k))
                 if not dry_run:
-                    text = card.path.read_text(encoding="utf-8")
+                    text = _store_read_text(card.path, repo_root=ep.repo_root)
                     lines = text.split("\n")
                     _fm, _b, fm_lines = split_front_matter(text)
                     set_front_matter(
@@ -774,7 +774,7 @@ def backfill_evidence_hashes(
                                 last_i -= 1
                             ins = [rehash_entry] if last_i > hist_i else ["", rehash_entry]
                             lines[last_i + 1 : last_i + 1] = ins
-                    atomic_write_text(card.path, "\n".join(lines), encoding="utf-8")
+                    _store_write_text(card.path, "\n".join(lines), repo_root=ep.repo_root)
                 updated_cards.append(
                     {
                         "uid": f"{ep.name}/{cid}",
@@ -885,7 +885,7 @@ def pin_external_snapshot(
         "source": source.strip(),
         "captured_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
-    atomic_write_text(meta_path, json.dumps(meta_payload, indent=2) + "\n", encoding="utf-8")
+    _store_write_text(meta_path, json.dumps(meta_payload, indent=2) + "\n", repo_root=epic_obj.repo_root)
 
     attached_to_card: str | None = None
     if card_id:
@@ -898,7 +898,7 @@ def pin_external_snapshot(
             cur_ev = list(card.lst("evidence"))
             if rel_artifact not in cur_ev:
                 cur_ev.append(rel_artifact)
-                text = cpath.read_text(encoding="utf-8")
+                text = _store_read_text(cpath, repo_root=epic_obj.repo_root)
                 lines = text.split("\n")
                 _fm, _b, fm_lines = split_front_matter(text)
                 set_front_matter(
@@ -908,7 +908,7 @@ def pin_external_snapshot(
                     cpath.name,
                     replace_multiline_keys=frozenset({"evidence"}),
                 )
-                atomic_write_text(cpath, "\n".join(lines), encoding="utf-8")
+                _store_write_text(cpath, "\n".join(lines), repo_root=epic_obj.repo_root)
             attached_to_card = card_id
 
     return {
@@ -1208,7 +1208,7 @@ def run_card_verification(
         + f"\n--- STDERR ---\n{stderr_txt.rstrip()}\n"
     )
     ev_dir.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(receipt_path, receipt_body, encoding="utf-8")
+    _store_write_text(receipt_path, receipt_body, repo_root=target_epic.repo_root)
     receipt_sha = hash_evidence_target(receipt_path)
     rel_receipt = target_epic.display(receipt_path)
     mirror_agent = (agent or pre_card.opt("agent") or "local").strip()
@@ -1245,7 +1245,7 @@ def run_card_verification(
         ev_changed = rel_receipt not in cur_ev
         if ev_changed:
             cur_ev.append(rel_receipt)
-        text = cpath.read_text(encoding="utf-8")
+        text = _store_read_text(cpath, repo_root=target_epic.repo_root)
         lines = text.split("\n")
         _fm, _b, fm_lines = split_front_matter(text)
         fm_updates: dict[str, Any] = {"updated": today_et()}
@@ -1289,7 +1289,7 @@ def run_card_verification(
                 last_i -= 1
             ins = [hist_line] if last_i > hist_i else ["", hist_line]
             lines[last_i + 1 : last_i + 1] = ins
-        atomic_write_text(cpath, "\n".join(lines), encoding="utf-8")
+        _store_write_text(cpath, "\n".join(lines), repo_root=target_epic.repo_root)
 
     if exit_code != 0 and (target_epic.repo_root is not None or cns_device.usage_ledger_path(board_root).is_file()):
         try:
@@ -1992,9 +1992,14 @@ def short_doc_id(path: Path) -> str:
 
 
 def write_if_changed(path: Path, content: str) -> bool:
-    if path.exists() and path.read_text(encoding="utf-8") == content:
-        return False
-    atomic_write_text(path, content, encoding="utf-8")
+    if path.exists():
+        try:
+            existing = _store_read_text(path)
+        except Exception:
+            existing = None
+        if existing == content:
+            return False
+    _store_write_text(path, content)
     return True
 
 
@@ -2367,17 +2372,236 @@ def load_epic(path: str | Path, *, repo_root: Path | None = None) -> Epic:
     return Epic(resolved)
 
 
+def _storage_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage`` (+ default ``git_plain`` factory)."""
+    if __package__:
+        from . import cns_storage as _cs
+        from . import cns_storage_git as _csg  # noqa: F401
+    else:
+        import cns_storage as _cs
+        import cns_storage_git as _csg  # noqa: F401
+    return _cs
+
+
+def _default_scope_for_store_write(
+    logical_key: str,
+    *,
+    text: str | None = None,
+    cs_mod: Any | None = None,
+) -> str:
+    cs = cs_mod if cs_mod is not None else _storage_spi()
+    if __package__:
+        from . import cns_storage_git as _csg
+    else:
+        import cns_storage_git as _csg
+    if text is not None:
+        fm_scope = _csg._infer_front_matter_scope(logical_key, text.encode("utf-8"))
+        if fm_scope is not None:
+            return fm_scope
+    return _csg._default_scope_for_rel(logical_key, cs.SCOPE_REPO_PRIVATE)
+
+
+def _resolve_store_and_ref(
+    path_or_ref: Path | Any,
+    *,
+    store: Any = None,
+    repo_root: Path | None = None,
+    for_write: bool = False,
+) -> tuple[Any, Any]:
+    cs = _storage_spi()
+    if isinstance(path_or_ref, cs.ObjRef):
+        if store is not None:
+            return store, path_or_ref
+        eff_root = repo_root or Path.cwd().resolve()
+        reg = cs.StoreRegistry.for_repo(eff_root)
+        return reg.provider_for(path_or_ref), path_or_ref
+
+    path = Path(path_or_ref)
+    if store is not None:
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        backend_id = caps.backend_id
+        base_root = (
+            getattr(store, "mount_root", None)
+            or getattr(store, "repo_root", None)
+            or repo_root
+        )
+        if base_root is not None and path.is_absolute():
+            try:
+                rel_posix = path.resolve().relative_to(Path(base_root).resolve()).as_posix()
+            except ValueError:
+                rel_posix = path.as_posix().lstrip("/")
+        else:
+            rel_posix = path.as_posix().lstrip("/")
+        return store, cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel_posix)
+
+    eff_root = repo_root if repo_root is not None else find_repo_root(path.parent)
+    if eff_root is None:
+        eff_root = path.parent.resolve()
+    else:
+        eff_root = Path(eff_root).expanduser().resolve()
+    try:
+        path_res = path.expanduser().resolve()
+        if not path_res.is_relative_to(eff_root):
+            eff_root = path.parent.resolve()
+    except OSError:
+        eff_root = path.parent.resolve()
+
+    reg = cs.StoreRegistry.for_repo(eff_root)
+    ref = reg.to_ref(path, repo_root=eff_root, for_write=for_write)
+    return reg.get_provider(ref.mount), ref
+
+
+def _store_read_result(
+    path_or_ref: Path | Any,
+    *,
+    store: Any = None,
+    repo_root: Path | None = None,
+    viewer: Any = None,
+    max_bytes: int | None = None,
+) -> Any:
+    cs = _storage_spi()
+    provider, ref = _resolve_store_and_ref(
+        path_or_ref, store=store, repo_root=repo_root, for_write=False
+    )
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    return provider.read(ref, viewer=eff_viewer, max_bytes=max_bytes)
+
+
+def _store_read_text(
+    path_or_ref: Path | Any,
+    *,
+    store: Any = None,
+    repo_root: Path | None = None,
+    viewer: Any = None,
+    max_bytes: int | None = None,
+) -> str:
+    cs = _storage_spi()
+    res = _store_read_result(
+        path_or_ref,
+        store=store,
+        repo_root=repo_root,
+        viewer=viewer,
+        max_bytes=max_bytes,
+    )
+    return cs.unwrap_readable(res).as_text()
+
+
+def _store_write_text(
+    path_or_ref: Path | Any,
+    text: str,
+    *,
+    store: Any = None,
+    repo_root: Path | None = None,
+    scope_id: str | None = None,
+    mode: int | None = None,
+    expected_version: Any = None,
+) -> Any:
+    cs = _storage_spi()
+    provider, ref = _resolve_store_and_ref(
+        path_or_ref, store=store, repo_root=repo_root, for_write=True
+    )
+    eff_scope = scope_id or _default_scope_for_store_write(
+        ref.logical_key, text=text, cs_mod=cs
+    )
+    eff_expected = cs.UNCONDITIONAL if expected_version is None else expected_version
+    return provider.write_cas(
+        ref,
+        text,
+        expected_version=eff_expected,
+        scope_id=eff_scope,
+        mode=mode,
+    )
+
+
+def _card_from_read_result(
+    res: Any,
+    *,
+    path: Path | None = None,
+) -> "Card":
+    cs = _storage_spi()
+    if isinstance(res, cs.Locked):
+        return Card(
+            path=path,
+            meta={},
+            body="",
+            error=f"artifact locked (scope={res.scope_id}): {res.reason}",
+            ref=res.ref,
+            read_state="locked",
+        )
+    if isinstance(res, cs.Redacted):
+        return Card(
+            path=path,
+            meta=dict(res.summary_meta),
+            body="",
+            error=f"artifact redacted (scope={res.scope_id}): {res.reason}",
+            ref=res.ref,
+            read_state="redacted",
+        )
+    if isinstance(res, cs.Readable):
+        text = res.as_text()
+        fm, body, _n = split_front_matter(text)
+        if fm is None:
+            return Card(
+                path=path,
+                meta={},
+                body=text,
+                error="no YAML front matter (file must start with a '---' block)",
+                ref=res.ref,
+                read_state="readable",
+            )
+        try:
+            meta = cns_config.yaml_safe_load(fm) or {}
+        except yaml.YAMLError as exc:
+            return Card(
+                path=path,
+                meta={},
+                body=body,
+                error=f"front matter is not valid YAML: {exc}".replace("\n", " "),
+                ref=res.ref,
+                read_state="readable",
+            )
+        if not isinstance(meta, dict):
+            return Card(
+                path=path,
+                meta={},
+                body=body,
+                error="front matter is not a mapping",
+                ref=res.ref,
+                read_state="readable",
+            )
+        return Card(
+            path=path,
+            meta={str(k): norm_value(v) for k, v in meta.items()},
+            body=body,
+            error=None,
+            ref=res.ref,
+            read_state="readable",
+        )
+    raise cs.StorageError(f"Unexpected ReadResult type: {type(res).__name__}")
+
+
 @dataclass
 class Card:
-    path: Path
+    path: Path | None
     meta: dict[str, Any]
     body: str
     error: str | None = None
+    ref: Any = None
+    read_state: str = "readable"
 
     @property
     def id(self) -> str:
         v = self.meta.get("id")
-        return str(v) if v else self.path.stem
+        if v:
+            return str(v)
+        if self.path is not None:
+            return self.path.stem
+        if self.ref is not None:
+            key = str(getattr(self.ref, "logical_key", "") or "")
+            stem = key.rsplit("/", 1)[-1]
+            return stem[:-3] if stem.endswith(".md") else stem
+        return ""
 
     @property
     def title(self) -> str:
@@ -2437,29 +2661,89 @@ def _has_budget(budget: Any) -> bool:
     return budget is not None and budget != {}
 
 
-def parse_card(path: Path) -> Card:
-    text = path.read_text(encoding="utf-8")
-    fm, body, _n = split_front_matter(text)
-    if fm is None:
-        return Card(path, {}, text, "no YAML front matter (file must start with a '---' block)")
-    try:
-        meta = cns_config.yaml_safe_load(fm) or {}
-    except yaml.YAMLError as exc:
-        return Card(path, {}, body, f"front matter is not valid YAML: {exc}".replace("\n", " "))
-    if not isinstance(meta, dict):
-        return Card(path, {}, body, "front matter is not a mapping")
-    return Card(path, {str(k): norm_value(v) for k, v in meta.items()}, body)
+def parse_card_from_store(
+    ref: Any,
+    *,
+    store: Any,
+    viewer: Any = None,
+    local_path: Path | None = None,
+) -> Card:
+    """Parse a card directly from an :class:`ArtifactStoreProvider` preserving 3-state ReadResult."""
+    res = _store_read_result(ref, store=store, viewer=viewer)
+    return _card_from_read_result(res, path=local_path)
 
 
-def load_cards(epic: Epic) -> tuple[dict[str, Card], list[str]]:
+def parse_card(
+    path: Path,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+    ref: Any = None,
+) -> Card:
+    target = ref if (ref is not None and store is not None) else path
+    res = _store_read_result(target, store=store, viewer=viewer)
+    local_p: Path | None = path
+    if store is not None and not store.capabilities().posix_path_backed:
+        local_p = None
+    return _card_from_read_result(res, path=local_p)
+
+
+def load_cards(
+    epic: Epic,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+    prefix: str | None = None,
+) -> tuple[dict[str, Card], list[str]]:
     errors: list[str] = []
     cards: dict[str, Card] = {}
+    if store is not None:
+        cs = _storage_spi()
+        eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+        caps = store.capabilities()
+        cand_prefixes: list[str] = []
+        if prefix is not None:
+            cand_prefixes.append(prefix.strip("/"))
+        else:
+            mount_root = getattr(store, "mount_root", None) or getattr(store, "repo_root", None) or epic.repo_root
+            if mount_root is not None and epic.work.is_absolute():
+                try:
+                    rel_work = epic.work.resolve().relative_to(Path(mount_root).resolve()).as_posix()
+                    cand_prefixes.append(rel_work)
+                except ValueError:
+                    pass
+            epic_rel = epic.root.as_posix().strip("/")
+            if not cand_prefixes:
+                cand_prefixes.append(f"{epic_rel}/_cns/work")
+                cand_prefixes.append(f"{epic_rel}/_eos/work")
+        entries: list[Any] = []
+        for pref in cand_prefixes:
+            found = store.list_refs(pref, viewer=eff_viewer, recursive=False)
+            if found:
+                entries = [e for e in found if str(e.ref.logical_key).endswith(".md")]
+                break
+        entries.sort(key=lambda e: natural_key(Path(e.ref.logical_key).stem))
+        base_root = getattr(store, "mount_root", None) or getattr(store, "repo_root", None)
+        for entry in entries:
+            local_p: Path | None = None
+            if caps.posix_path_backed and base_root is not None:
+                local_p = Path(base_root) / entry.ref.logical_key
+            card = parse_card_from_store(entry.ref, store=store, viewer=eff_viewer, local_path=local_p)
+            if card.id in cards:
+                existing_label = cards[card.id].path.name if cards[card.id].path else str(cards[card.id].ref)
+                cur_label = Path(entry.ref.logical_key).name
+                errors.append(f"duplicate card id {card.id}: {cur_label} and {existing_label}")
+                continue
+            cards[card.id] = card
+        return dict(sorted(cards.items(), key=lambda kv: card_sort_key(kv[0], kv[1].stage))), errors
+
     if not epic.work.is_dir():
         return cards, errors
     for path in sorted(epic.work.glob("*.md"), key=lambda p: natural_key(p.stem)):
-        card = parse_card(path)
+        card = parse_card(path, viewer=viewer)
         if card.id in cards:
-            errors.append(f"duplicate card id {card.id}: {path.name} and {cards[card.id].path.name}")
+            prev_name = cards[card.id].path.name if cards[card.id].path is not None else str(cards[card.id].ref)
+            errors.append(f"duplicate card id {card.id}: {path.name} and {prev_name}")
             continue
         cards[card.id] = card
     return dict(sorted(cards.items(), key=lambda kv: card_sort_key(kv[0], kv[1].stage))), errors
@@ -2546,11 +2830,46 @@ def parse_decisions(text: str) -> tuple[list[Decision], list[str]]:
     return decisions, errors
 
 
-def load_decisions(epic: Epic) -> tuple[list[Decision], list[str]]:
+def load_decisions(
+    epic: Epic,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+    ref: Any = None,
+) -> tuple[list[Decision], list[str]]:
+    cs = _storage_spi()
+    if store is not None:
+        eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+        cand_refs: list[Any] = []
+        if ref is not None:
+            cand_refs.append(ref)
+        else:
+            caps = store.capabilities()
+            mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+            backend_id = caps.backend_id
+            base_root = getattr(store, "mount_root", None) or getattr(store, "repo_root", None) or epic.repo_root
+            if base_root is not None and (epic.eos / "DECISIONS.md").is_absolute():
+                try:
+                    rel_dec = (epic.eos / "DECISIONS.md").resolve().relative_to(Path(base_root).resolve()).as_posix()
+                    cand_refs.append(cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel_dec))
+                except ValueError:
+                    pass
+            epic_rel = epic.root.as_posix().strip("/")
+            if not cand_refs:
+                cand_refs.append(cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=f"{epic_rel}/_cns/DECISIONS.md"))
+                cand_refs.append(cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=f"{epic_rel}/_eos/DECISIONS.md"))
+        for cand in cand_refs:
+            try:
+                res = store.read(cand, viewer=eff_viewer)
+            except cs.ArtifactNotFoundError:
+                continue
+            return parse_decisions(cs.unwrap_readable(res).as_text())
+        return [], []
+
     path = epic.eos / "DECISIONS.md"
     if not path.exists():
         return [], []
-    return parse_decisions(path.read_text(encoding="utf-8"))
+    return parse_decisions(_store_read_text(path, repo_root=epic.repo_root, viewer=viewer))
 
 
 def git_show(path: Path, rev: str) -> str | None:
@@ -6130,7 +6449,7 @@ def _set_status_unlocked(epic: Epic, card_id: str, status: str, note: str, moved
     if question and not (awaiting or card.opt("awaiting")):
         raise CnsError("--question needs --awaiting <who>")
     old = card.status
-    text = path.read_text(encoding="utf-8")
+    text = _store_read_text(path, repo_root=epic.repo_root)
     lines = text.split("\n")
     _fm, _b, fm_lines = split_front_matter(text)
     stamp = now_et()
@@ -6338,7 +6657,7 @@ def _set_status_unlocked(epic: Epic, card_id: str, status: str, note: str, moved
         insert_at = last + 1
         new_lines = [entry] if last > hist else ["", entry]
         lines[insert_at:insert_at] = new_lines
-    atomic_write_text(path, "\n".join(lines), encoding="utf-8")
+    _store_write_text(path, "\n".join(lines), repo_root=epic.repo_root)
     return path
 
 
@@ -16565,7 +16884,7 @@ def _update_card_meta_in_epic(
         card = parse_card(cpath)
         if card.error:
             return False
-        text = cpath.read_text(encoding="utf-8")
+        text = _store_read_text(cpath, repo_root=epic.repo_root)
         lines = text.split("\n")
         _fm, _b, fm_lines = split_front_matter(text)
         updates: dict[str, Any] = {"updated": today_et()}
@@ -16603,7 +16922,7 @@ def _update_card_meta_in_epic(
                 fm_lines2,
                 f"- {now_et().strftime('%Y-%m-%d %H:%M')} ET: {note.strip()}",
             )
-        atomic_write_text(cpath, new_text, encoding="utf-8")
+        _store_write_text(cpath, new_text, repo_root=epic.repo_root)
     return True
 
 
@@ -16633,7 +16952,7 @@ def _append_reversal_decision_md(
     if not dec_path.is_file():
         return {"appended": False, "path": str(dec_path), "decision_id": reversal_id}
     with epic_lock(epic):
-        existing = dec_path.read_text(encoding="utf-8")
+        existing = _store_read_text(dec_path, repo_root=epic.repo_root)
         if f"## {reversal_id} " in existing or f"## {reversal_id}—" in existing:
             return {"appended": False, "already_present": True, "path": str(dec_path), "decision_id": reversal_id}
         sup_line = (
@@ -16659,7 +16978,7 @@ def _append_reversal_decision_md(
             ]
         )
         updated = existing.rstrip() + "\n" + block
-        atomic_write_text(dec_path, updated, encoding="utf-8")
+        _store_write_text(dec_path, updated, repo_root=epic.repo_root)
     return {"appended": True, "path": str(dec_path), "decision_id": reversal_id}
 
 
@@ -16815,7 +17134,7 @@ def _create_compensating_revert_card(
         "",
     ]
     with epic_lock(epic):
-        atomic_write_text(epic.work / f"{cid}.md", "\n".join(lines), encoding="utf-8")
+        _store_write_text(epic.work / f"{cid}.md", "\n".join(lines), repo_root=epic.repo_root)
     return cid
 
 
@@ -28097,7 +28416,7 @@ def main(argv: list[str] | None = None) -> int:
                 if args.bind:
                     with epic_lock(ep_sp):
                         cpath = ep_sp.work / f"{args.id}.md"
-                        raw_txt = cpath.read_text(encoding="utf-8")
+                        raw_txt = _store_read_text(cpath, repo_root=ep_sp.repo_root)
                         lines_wt = raw_txt.split("\n")
                         _fm_wt, _b_wt, fm_lines_wt = split_front_matter(raw_txt)
                         stamp_wt = now_et()
@@ -28113,7 +28432,7 @@ def main(argv: list[str] | None = None) -> int:
                             fm_lines_wt2,
                             f"- {stamp_wt.strftime('%Y-%m-%d %H:%M ET')} — spawned & bound worktree {sp_res['worktree']} ({sp_res['branch']})",
                         )
-                        atomic_write_text(cpath, out_wt, encoding="utf-8")
+                        _store_write_text(cpath, out_wt, repo_root=ep_sp.repo_root)
                 if args.as_json:
                     print(json.dumps(sp_res, indent=2))
                 else:
@@ -28136,7 +28455,7 @@ def main(argv: list[str] | None = None) -> int:
                     bd_card = parse_card(cpath)
                     if bd_card.error:
                         raise CnsError(f"{cpath.name}: {bd_card.error}")
-                    raw_txt = cpath.read_text(encoding="utf-8")
+                    raw_txt = _store_read_text(cpath, repo_root=ep_bd.repo_root)
                     lines_wt = raw_txt.split("\n")
                     _fm_wt, _b_wt, fm_lines_wt = split_front_matter(raw_txt)
                     stamp_wt = now_et()
@@ -28154,7 +28473,7 @@ def main(argv: list[str] | None = None) -> int:
                         f"- {stamp_wt.strftime('%Y-%m-%d %H:%M ET')} — bound worktree {binfo['worktree']}"
                         + (f" ({binfo['branch']})" if binfo.get("branch") else ""),
                     )
-                    atomic_write_text(cpath, out_wt, encoding="utf-8")
+                    _store_write_text(cpath, out_wt, repo_root=ep_bd.repo_root)
                 if args.as_json:
                     print(json.dumps({"card_id": args.id, "epic": ep_bd.name, **binfo}, indent=2))
                 else:

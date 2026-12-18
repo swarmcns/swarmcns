@@ -1,0 +1,27 @@
+EOS Verification Receipt (v2.5.2)
+Card: S2-04
+Epic: EPIC_055_SUB
+Agent: coordinator-055
+Git HEAD: 10cc5c27702e37a1ffbe171b923bb92995391f80
+Owned Files SHA-256: sha256:1f4f99fedaa2b3db199cbffa888cff7dfbd7b3628418c91cac88a3484f85b93a
+Writer Tool: antigravity
+Command: sh -c '/usr/bin/python3 scripts/export_cns_tables_to_lean.py --check && /usr/bin/python3 scripts/check_cns_invariants.py && /usr/bin/python3 -m pytest -q tests/test_hub_wave1_storage_spi.py tests/test_formal_lean.py tests/test_formal_tla.py tests/test_storage_spi_zero_overhead.py'
+Status: PASS
+Exit Code: 0
+Started (UTC): 2026-12-18T22:08:06Z
+Finished (UTC): 2026-12-18T22:09:19Z
+Duration (s): 72.828
+Receipt Schema: v2
+Claim Epoch: 1
+Command Argv JSON: ["sh", "-c", "/usr/bin/python3 scripts/export_cns_tables_to_lean.py --check && /usr/bin/python3 scripts/check_cns_invariants.py && /usr/bin/python3 -m pytest -q tests/test_hub_wave1_storage_spi.py tests/test_formal_lean.py tests/test_formal_tla.py tests/test_storage_spi_zero_overhead.py"]
+Parsed Test Summary: 64 passed
+Holdout Gate: NONE
+
+--- STDOUT ---
+OK: Lean 4 tables in formal/lean match live SwarmCNS Python functions.
+OK: all SwarmCNS AST, lock-order, HTTP-gate, asset, ops-PII, Unicode, isolation, secret-hygiene, context-budget, v1.9.3-privacy, brand-token, dashboard-i18n, front-door i18n, and formal sync invariants passed.
+................................................................         [100%]
+64 passed in 39.76s
+
+--- STDERR ---
+

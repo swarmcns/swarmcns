@@ -774,22 +774,98 @@ def _epic_fingerprint(ep_dir: Path, root: Path, today_str: str) -> tuple[Any, ..
     )
 
 
-def _safe_read_text(path: Path, max_bytes: int = MAX_EMBEDDED_MD_BYTES) -> tuple[str, bool]:
-    sig = _stat_sig(path)
-    cache_key = (str(path), max_bytes)
+def _storage_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage`` (+ default ``git_plain`` factory)."""
+    try:
+        import cns_storage as _cs
+        import cns_storage_git as _csg  # noqa: F401
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as _cs  # type: ignore[no-redef]
+        from . import cns_storage_git as _csg  # type: ignore[no-redef,F401]
+    return _cs
+
+
+def _resolve_store_and_ref(
+    path_or_ref: Path | Any,
+    *,
+    store: Any = None,
+    repo_root: Path | None = None,
+) -> tuple[Any, Any]:
+    cs = _storage_spi()
+    if isinstance(path_or_ref, cs.ObjRef):
+        if store is not None:
+            return store, path_or_ref
+        eff_root = Path(repo_root).expanduser().resolve() if repo_root is not None else Path.cwd().resolve()
+        reg = cs.StoreRegistry.for_repo(eff_root)
+        return reg.provider_for(path_or_ref), path_or_ref
+
+    path = Path(path_or_ref)
+    if store is not None:
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        backend_id = caps.backend_id
+        base_root = (
+            getattr(store, "mount_root", None)
+            or getattr(store, "repo_root", None)
+            or repo_root
+        )
+        if base_root is not None and path.is_absolute():
+            try:
+                rel_posix = path.resolve().relative_to(Path(base_root).resolve()).as_posix()
+            except ValueError:
+                rel_posix = path.as_posix().lstrip("/")
+        else:
+            rel_posix = path.as_posix().lstrip("/")
+        return store, cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel_posix)
+
+    if repo_root is not None:
+        eff_root = Path(repo_root).expanduser().resolve()
+        try:
+            if not path.expanduser().resolve().is_relative_to(eff_root):
+                eff_root = path.parent.resolve()
+        except OSError:
+            eff_root = path.parent.resolve()
+    else:
+        eff_root = path.parent.resolve()
+    reg = cs.StoreRegistry.for_repo(eff_root)
+    ref = reg.to_ref(path, repo_root=eff_root, for_write=False)
+    return reg.get_provider(ref.mount), ref
+
+
+def _safe_read_text(
+    path: Path | Any,
+    max_bytes: int = MAX_EMBEDDED_MD_BYTES,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+    repo_root: Path | None = None,
+    strict_utf8: bool = False,
+) -> tuple[str, bool]:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    is_ref = isinstance(path, cs.ObjRef)
+    sig = _stat_sig(path) if (not is_ref and store is None) else None
+    cache_key: tuple[Any, ...] | None = None
     if sig is not None:
+        cache_key = (str(path), max_bytes, eff_viewer.viewer_clearance_hash, strict_utf8)
         with _STREAM_CACHE_LOCK:
             hit = _TEXT_CACHE.get(cache_key)
             if hit is not None and hit[0] == sig:
                 return hit[1], hit[2]
-    raw = path.read_bytes()
+
+    provider, ref = _resolve_store_and_ref(path, store=store, repo_root=repo_root)
+    # Read within the provider's max_artifact_bytes cap and slice locally for
+    # bounded previews so truncated reads still return ``truncated=True``.
+    res = provider.read(ref, viewer=eff_viewer, max_bytes=None)
+    readable = cs.unwrap_readable(res)
+    raw = readable.as_bytes()
     truncated = len(raw) > max_bytes
     if truncated:
         raw = raw[:max_bytes]
-    text = raw.decode("utf-8", errors="replace")
+    text = raw.decode("utf-8", errors="strict" if strict_utf8 else "replace")
     if truncated:
         text += "\n\n_(Truncated for site preview; open source file for full content.)_"
-    if sig is not None:
+    if sig is not None and cache_key is not None:
         with _STREAM_CACHE_LOCK:
             _trim_cache(_TEXT_CACHE)
             _TEXT_CACHE[cache_key] = (sig, text, truncated)
@@ -1148,29 +1224,37 @@ def _auto_discover_streams(
 
 
 def _build_spec_doc_cached(
-    p: Path,
+    p: Path | Any,
     repo_root: Path,
     *,
     folder: str | None = None,
     is_master: bool = False,
     lite: bool = False,
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
-    sig = _stat_sig(p)
-    key = str(p.resolve())
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    is_ref = isinstance(p, cs.ObjRef)
+    sig = _stat_sig(p) if (not is_ref and store is None) else None
+    key_base = p.uri if is_ref else str(Path(p).resolve())
+    cache_key = (key_base, eff_viewer.viewer_clearance_hash)
     cached_doc: dict[str, Any] | None = None
     if sig is not None:
         with _STREAM_CACHE_LOCK:
-            hit = _SPEC_CACHE.get(key)
+            hit = _SPEC_CACHE.get(cache_key)
             if hit is not None and hit[0] == sig:
                 cached_doc = hit[1]
     if cached_doc is None:
-        text, truncated = _safe_read_text(p)
-        title, headings, excerpt = _extract_title_and_headings(text, p.stem)
+        text, truncated = _safe_read_text(p, store=store, viewer=eff_viewer, repo_root=repo_root)
+        stem = Path(p.logical_key).stem if is_ref else Path(p).stem
+        rel_disp = p.logical_key if is_ref else _rel_display(Path(p), repo_root)
+        title, headings, excerpt = _extract_title_and_headings(text, stem)
         cached_doc = {
-            "id": p.stem,
+            "id": stem,
             "title": title,
-            "path": key,
-            "rel_path": _rel_display(p, repo_root),
+            "path": key_base,
+            "rel_path": rel_disp,
             "headings": headings,
             "excerpt": excerpt,
             "markdown": text,
@@ -1182,7 +1266,7 @@ def _build_spec_doc_cached(
         if sig is not None:
             with _STREAM_CACHE_LOCK:
                 _trim_cache(_SPEC_CACHE)
-                _SPEC_CACHE[key] = (sig, cached_doc)
+                _SPEC_CACHE[cache_key] = (sig, cached_doc)
     doc = dict(cached_doc)
     doc["is_master"] = is_master
     if folder:
@@ -1237,20 +1321,35 @@ def _extract_last_checkpoint(state_path: Path) -> str | None:
 def _load_cards_cached(
     ep: Any,
     epic_mod: Any,
+    *,
+    store: Any = None,
+    viewer: Any = None,
 ) -> tuple[dict[str, Any], list[str], dict[str, tuple[list[dict[str, Any]], list[dict[str, str]], str]]]:
-    """Load epic cards using per-file ``(mtime_ns, size, ino)`` cache when standard ``epic`` parser is used."""
+    """Load epic cards using per-file ``(mtime_ns, size, ino)`` + viewer cache when standard ``epic`` parser is used."""
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
     can_cache = (
-        getattr(getattr(epic_mod, "load_cards", None), "__module__", "") == "epic"
+        store is None
+        and getattr(getattr(epic_mod, "load_cards", None), "__module__", "") == "epic"
         and getattr(getattr(epic_mod, "parse_card", None), "__module__", "") == "epic"
     )
     extras: dict[str, tuple[list[dict[str, Any]], list[dict[str, str]], str]] = {}
     if not can_cache:
-        cards, errs = epic_mod.load_cards(ep)
+        if store is not None:
+            cards, errs = epic_mod.load_cards(ep, store=store, viewer=eff_viewer)
+        else:
+            cards, errs = epic_mod.load_cards(ep)
         for cid, card in cards.items():
-            if not card.error:
+            if not card.error and getattr(card, "read_state", "readable") == "readable":
                 comments = parse_card_comments(card.body)
                 history = _parse_card_history(card.body)
-                full_md, _ = _safe_read_text(card.path)
+                read_target = card.ref if (store is not None and card.ref is not None) else card.path
+                full_md, _ = _safe_read_text(
+                    read_target,
+                    store=store,
+                    viewer=eff_viewer,
+                    repo_root=getattr(ep, "repo_root", None),
+                )
                 extras[cid] = (comments, history, full_md)
         return cards, errs, extras
 
@@ -1261,7 +1360,7 @@ def _load_cards_cached(
 
     for path in sorted(ep.work.glob("*.md"), key=lambda p: epic_mod.natural_key(p.stem)):
         sig = _stat_sig(path)
-        key = str(path) if path.is_absolute() else str(path.resolve())
+        key = (str(path) if path.is_absolute() else str(path.resolve()), eff_viewer.viewer_clearance_hash)
         cached_entry = None
         if sig is not None:
             with _STREAM_CACHE_LOCK:
@@ -1271,11 +1370,16 @@ def _load_cards_cached(
         if cached_entry is not None:
             _, card, comments, history, full_md = cached_entry
         else:
-            card = epic_mod.parse_card(path)
-            comments = parse_card_comments(card.body) if not card.error else []
-            history = _parse_card_history(card.body) if not card.error else []
-            full_md, _ = _safe_read_text(path)
-            if sig is not None:
+            card = epic_mod.parse_card(path, viewer=eff_viewer)
+            if not card.error and getattr(card, "read_state", "readable") == "readable":
+                comments = parse_card_comments(card.body)
+                history = _parse_card_history(card.body)
+                full_md, _ = _safe_read_text(path, viewer=eff_viewer, repo_root=getattr(ep, "repo_root", None))
+            else:
+                comments = []
+                history = []
+                full_md = ""
+            if sig is not None and getattr(card, "read_state", "readable") == "readable":
                 with _STREAM_CACHE_LOCK:
                     _trim_cache(_CARD_CACHE)
                     _CARD_CACHE[key] = (sig, card, comments, history, full_md)
@@ -1283,7 +1387,7 @@ def _load_cards_cached(
             errors.append(f"duplicate card id {card.id}: {path.name} and {cards[card.id].path.name}")
             continue
         cards[card.id] = card
-        if not card.error:
+        if not card.error and getattr(card, "read_state", "readable") == "readable":
             extras[card.id] = (comments, history, full_md)
     if getattr(getattr(epic_mod, "card_sort_key", None), "__module__", "") == "epic":
         eff_stages = epic_mod._effective_stages(None)
@@ -1306,19 +1410,29 @@ def _load_cards_cached(
     return sorted_cards, errors, extras
 
 
-def _load_decisions_cached(ep: Any, epic_mod: Any) -> tuple[list[Any], list[str]]:
+def _load_decisions_cached(
+    ep: Any,
+    epic_mod: Any,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+) -> tuple[list[Any], list[str]]:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    if store is not None:
+        return epic_mod.load_decisions(ep, store=store, viewer=eff_viewer)
     can_cache = getattr(getattr(epic_mod, "load_decisions", None), "__module__", "") == "epic"
     dec_path = ep.eos / "DECISIONS.md"
     if not can_cache:
         return epic_mod.load_decisions(ep)
     sig = _stat_sig(dec_path)
-    key = str(dec_path.resolve())
+    key = (str(dec_path.resolve()), eff_viewer.viewer_clearance_hash)
     if sig is not None:
         with _STREAM_CACHE_LOCK:
             hit = _DECISIONS_CACHE.get(key)
             if hit is not None and hit[0] == sig:
                 return list(hit[1]), list(hit[2])
-    decisions, dec_errs = epic_mod.load_decisions(ep)
+    decisions, dec_errs = epic_mod.load_decisions(ep, viewer=eff_viewer)
     if sig is not None:
         with _STREAM_CACHE_LOCK:
             _trim_cache(_DECISIONS_CACHE)
@@ -1377,7 +1491,7 @@ def _is_epic_closed(epic_obj: Any) -> bool:
         epic_md = epic_obj.eos / "EPIC.md"
         if not epic_md.is_file():
             return False
-        head = epic_md.read_text(encoding="utf-8", errors="replace")[:2048]
+        head, _ = _safe_read_text(epic_md, max_bytes=2048, repo_root=getattr(epic_obj, "repo_root", None))
         return re.search(r"(?m)^status\s*:\s*['\"]?(complete|superseded)['\"]?\s*$", head) is not None
     except Exception:  # noqa: BLE001
         return False
@@ -2355,7 +2469,13 @@ def _load_knowledge_index(
         return nodes, edges, stale, errors
 
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest_txt, _ = _safe_read_text(
+            manifest_path,
+            max_bytes=_storage_spi().DEFAULT_MAX_ARTIFACT_BYTES,
+            repo_root=repo_root,
+            strict_utf8=True,
+        )
+        manifest = json.loads(manifest_txt)
     except (OSError, json.JSONDecodeError) as exc:
         errors.append(f"knowledge index {manifest_path}: {exc}")
         return nodes, edges, stale, errors
@@ -2369,7 +2489,12 @@ def _load_knowledge_index(
             errors.append(f"knowledge shard missing: {shard_rel}")
             continue
         if "/nodes-" in shard_rel or shard_file.name.startswith("nodes-"):
-            for line in shard_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            shard_txt, _ = _safe_read_text(
+                shard_file,
+                max_bytes=_storage_spi().DEFAULT_MAX_ARTIFACT_BYTES,
+                repo_root=repo_root,
+            )
+            for line in shard_txt.splitlines():
                 if not line.strip() or len(nodes) >= max_nodes:
                     continue
                 try:
@@ -2392,7 +2517,12 @@ def _load_knowledge_index(
                     "private": is_private,
                 })
         elif "/edges-" in shard_rel or shard_file.name.startswith("edges-"):
-            for line in shard_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            shard_txt, _ = _safe_read_text(
+                shard_file,
+                max_bytes=_storage_spi().DEFAULT_MAX_ARTIFACT_BYTES,
+                repo_root=repo_root,
+            )
+            for line in shard_txt.splitlines():
                 if not line.strip() or len(edges) >= max_nodes * 2:
                     continue
                 try:

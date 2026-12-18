@@ -78,3 +78,4 @@ import CnsFormal.DevcontainerQaGateMatrix
 import CnsFormal.UpstreamDriftGateMatrix
 import CnsFormal.SpiPluginMonotonicGateMatrix
 import CnsFormal.MultiScopeVisibilityMatrix
+import CnsFormal.MultiMountLeaseGateMatrix

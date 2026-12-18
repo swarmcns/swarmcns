@@ -204,17 +204,169 @@ def watermark_path(repo_root: Path | str) -> Path:
     return cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local") / WATERMARK_FILENAME
 
 
+def _storage_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage`` (+ default ``git_plain`` factory)."""
+    try:
+        import cns_storage as _cs
+        import cns_storage_git as _csg  # noqa: F401
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as _cs  # type: ignore[no-redef]
+        from . import cns_storage_git as _csg  # type: ignore[no-redef,F401]
+    return _cs
+
+
+def _store_read_text(
+    path: Path,
+    *,
+    repo_root: Path | None = None,
+    viewer: Any = None,
+    errors: str = "strict",
+    max_bytes: int | None = None,
+) -> str:
+    cs = _storage_spi()
+    eff_root = Path(repo_root).expanduser().resolve() if repo_root is not None else path.parent.resolve()
+    try:
+        if not path.expanduser().resolve().is_relative_to(eff_root):
+            eff_root = path.parent.resolve()
+    except OSError:
+        eff_root = path.parent.resolve()
+    reg = cs.StoreRegistry.for_repo(eff_root)
+    ref = reg.to_ref(path, repo_root=eff_root, for_write=False)
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    res = reg.get_provider(ref.mount).read(ref, viewer=eff_viewer, max_bytes=max_bytes)
+    readable = cs.unwrap_readable(res)
+    if errors == "strict":
+        return readable.as_text()
+    return readable.as_bytes().decode("utf-8", errors=errors)
+
+
+def _store_write_text(
+    path: Path,
+    text: str,
+    *,
+    repo_root: Path | None = None,
+    scope_id: str | None = None,
+    mode: int | None = None,
+) -> Any:
+    cs = _storage_spi()
+    eff_root = Path(repo_root).expanduser().resolve() if repo_root is not None else path.parent.resolve()
+    try:
+        if not path.expanduser().resolve().is_relative_to(eff_root):
+            eff_root = path.parent.resolve()
+    except OSError:
+        eff_root = path.parent.resolve()
+    reg = cs.StoreRegistry.for_repo(eff_root)
+    ref = reg.to_ref(path, repo_root=eff_root, for_write=True)
+    if scope_id is not None:
+        eff_scope = scope_id
+    else:
+        try:
+            import cns_storage_git as _csg
+        except ImportError:  # pragma: no cover
+            from . import cns_storage_git as _csg  # type: ignore[no-redef]
+        eff_scope = _csg._default_scope_for_rel(ref.logical_key, cs.SCOPE_REPO_PRIVATE)
+    return reg.get_provider(ref.mount).write_cas(
+        ref,
+        text,
+        expected_version=cs.UNCONDITIONAL,
+        scope_id=eff_scope,
+        mode=mode,
+    )
+
+
+def _collect_configured_mount_ttl_leases(
+    repo_root: Path,
+    *,
+    repo_cfg: dict[str, Any] | None = None,
+) -> list[Any]:
+    """Collect active/inactive TTL leases from configured ``storage.mounts``.
+
+    Returns ``[]`` with zero ``sqlite3`` / plugin / registry overhead when the
+    repository declares no ``storage.mounts``.
+    """
+    cfg = repo_cfg
+    if cfg is None:
+        cfg_path = cns_config.resolve_repo_config_file(repo_root)
+        if cfg_path is None or not cfg_path.is_file() or cfg_path.is_symlink():
+            return []
+        try:
+            raw_cfg = _store_read_text(cfg_path, repo_root=repo_root)
+            loaded = cns_config.yaml_safe_load(raw_cfg)
+        except Exception:  # noqa: BLE001
+            return []
+        cfg = loaded if isinstance(loaded, dict) else {}
+
+    storage_cfg = cfg.get("storage") if isinstance(cfg, dict) else None
+    if not isinstance(storage_cfg, dict) or not storage_cfg.get("mounts"):
+        return []
+
+    cs = _storage_spi()
+    try:
+        reg = cs.StoreRegistry.for_repo(repo_root, config=cfg)
+    except Exception:  # noqa: BLE001
+        return []
+
+    collected: list[Any] = []
+    for mount_id in reg.list_mounts():
+        if mount_id == cs.DEFAULT_MOUNT:
+            continue
+        try:
+            provider = reg.get_provider(mount_id)
+            caps = provider.capabilities()
+            lp_fn = getattr(provider, "lease_provider", None)
+            lp = lp_fn() if callable(lp_fn) else None
+            if lp is None:
+                continue
+            list_fn = getattr(lp, "list_leases", None)
+            if callable(list_fn):
+                collected.extend(list_fn())
+                continue
+            db_obj = getattr(lp, "_db", None)
+            now_fn = getattr(lp, "_server_now_epoch", None)
+            fetch_fn = getattr(lp, "_fetch_lease_row", None)
+            rec_fn = getattr(lp, "_row_to_record", None)
+            if (
+                db_obj is not None
+                and callable(getattr(db_obj, "run_read", None))
+                and callable(now_fn)
+                and callable(fetch_fn)
+                and callable(rec_fn)
+            ):
+                def _query_all(
+                    conn: Any,
+                    _mid: str = mount_id,
+                    _bid: str = caps.backend_id,
+                    _now: Any = now_fn,
+                    _fetch: Any = fetch_fn,
+                    _rec: Any = rec_fn,
+                ) -> list[Any]:
+                    server_now = _now(conn)
+                    rows = conn.execute(
+                        "SELECT resource_id FROM cns_leases WHERE mount_id = ? ORDER BY resource_id ASC",
+                        (_mid,),
+                    ).fetchall()
+                    out: list[Any] = []
+                    for row in rows:
+                        res_id = str(row["resource_id"])
+                        full_row = _fetch(conn, res_id)
+                        if full_row is not None:
+                            obj_ref = cs.ObjRef(backend=_bid, mount=_mid, logical_key=res_id)
+                            out.append(_rec(obj_ref, full_row, server_now=server_now))
+                    return out
+
+                collected.extend(db_obj.run_read(_query_all))
+        except Exception:  # noqa: BLE001 - unreadable mount never crashes doctor
+            continue
+    return collected
+
+
 def _write_json_0600(path: Path, payload: dict[str, Any]) -> None:
     text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    kwargs: dict[str, Any] = {}
-    if "mode" in inspect.signature(atomic_write_text).parameters:
-        kwargs["mode"] = 0o600
-    atomic_write_text(path, text, **kwargs)
-    if "mode" not in kwargs:
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
+    _store_write_text(path, text, mode=0o600)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def load_seen_version(repo_root: Path | str) -> dict[str, Any]:
@@ -223,7 +375,7 @@ def load_seen_version(repo_root: Path | str) -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
+        loaded = json.loads(_store_read_text(path, repo_root=Path(repo_root).expanduser().resolve()))
     except (OSError, json.JSONDecodeError):
         return {}
     return dict(loaded) if isinstance(loaded, dict) else {}
@@ -238,7 +390,7 @@ def detect_installed_eos_version(repo_root: Path | str) -> str:
             manifest = cns_dir / manifest_name
             if manifest.is_file():
                 try:
-                    data = json.loads(manifest.read_text(encoding="utf-8"))
+                    data = json.loads(_store_read_text(manifest, repo_root=root))
                     ver = str(data.get("cns_version") or data.get("eos_version") or "").strip()
                     if ver:
                         return ver
@@ -250,7 +402,7 @@ def detect_installed_eos_version(repo_root: Path | str) -> str:
                 try:
                     m = re.search(
                         r'(?:CNS_VERSION|EOS_VERSION)\s*=\s*["\']([^"\']+)["\']',
-                        ver_py.read_text(encoding="utf-8", errors="replace"),
+                        _store_read_text(ver_py, repo_root=root, errors="replace"),
                     )
                     if m:
                         return m.group(1).strip()
@@ -260,7 +412,7 @@ def detect_installed_eos_version(repo_root: Path | str) -> str:
             kb = cns_dir / kb_name
             if kb.is_file():
                 try:
-                    m = re.search(r"\*\*(?:SwarmCNS|EOS) Version:\*\*\s*`([^`]+)`", kb.read_text(encoding="utf-8", errors="replace"))
+                    m = re.search(r"\*\*(?:SwarmCNS|EOS) Version:\*\*\s*`([^`]+)`", _store_read_text(kb, repo_root=root, errors="replace"))
                     if m:
                         return m.group(1).strip()
                 except OSError:
@@ -325,7 +477,7 @@ def _find_missing_gitignore_entries(repo_root: Path) -> list[str]:
     present: set[str] = set()
     if gi.is_file() and not gi.is_symlink():
         try:
-            for raw in gi.read_text(encoding="utf-8", errors="replace").splitlines():
+            for raw in _store_read_text(gi, repo_root=repo_root, errors="replace").splitlines():
                 norm = _norm_gitignore_line(raw)
                 if norm:
                     present.add(norm)
@@ -362,7 +514,7 @@ def _apply_gitignore_fix(repo_root: Path, missing: list[str]) -> list[str]:
     existing = ""
     present: set[str] = set()
     if gi.is_file() and not gi.is_symlink():
-        existing = gi.read_text(encoding="utf-8", errors="replace")
+        existing = _store_read_text(gi, repo_root=repo_root, errors="replace")
         for raw in existing.splitlines():
             norm = _norm_gitignore_line(raw)
             if norm:
@@ -387,7 +539,7 @@ def _apply_gitignore_fix(repo_root: Path, missing: list[str]) -> list[str]:
     if prefix and not prefix.endswith("\n\n"):
         prefix += "\n"
     block = "# EOS local generated artifacts\n" + "\n".join(to_add) + "\n"
-    atomic_write_text(gi, prefix + block)
+    _store_write_text(gi, prefix + block, repo_root=repo_root)
     return to_add
 
 
@@ -400,7 +552,7 @@ def _find_stale_eos_version_refs(
     if cur_sv is None:
         return []
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = _store_read_text(path, errors="replace")
     except OSError:
         return []
 
@@ -502,7 +654,7 @@ def refresh_managed_rule_blocks(repo_root: Path | str) -> list[str]:
     refreshed: list[str] = []
     for cand in candidates:
         try:
-            existing = cand.read_text(encoding="utf-8")
+            existing = _store_read_text(cand, repo_root=root)
         except OSError:
             continue
         if cns_clients.inspect_marker_state(existing) != "valid":
@@ -512,7 +664,7 @@ def refresh_managed_rule_blocks(repo_root: Path | str) -> list[str]:
         except cns_clients.MarkerRuleError:
             continue
         if updated != existing:
-            atomic_write_text(cand, updated)
+            _store_write_text(cand, updated, repo_root=root)
             refreshed.append(cand.relative_to(root).as_posix())
     return sorted(refreshed)
 
@@ -525,7 +677,7 @@ def _find_leftover_v1_framework_files(cns_dir: Path) -> list[str]:
     if not manifest_p.is_file() or manifest_p.is_symlink():
         return []
     try:
-        manifest_data = json.loads(manifest_p.read_text(encoding="utf-8"))
+        manifest_data = json.loads(_store_read_text(manifest_p, repo_root=cns_dir.parent))
         manifest_keys = set((manifest_data.get("file_sha256") or {}).keys())
     except (OSError, json.JSONDecodeError, AttributeError):
         return []
@@ -606,7 +758,7 @@ _CARD_SKIP_DIRS = frozenset({
 def _parse_card_frontmatter_light(path: Path) -> dict[str, str]:
     """Pure-stdlib front-matter scalar reader for fast DOC-06 orphan-card scanning."""
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = _store_read_text(path, errors="replace")
     except OSError:
         return {}
     lines = text.splitlines()
@@ -3894,8 +4046,9 @@ def _scan_workspace_friction_doc18(
     summary["dead_claim_pids"] += len(pid_findings)
 
     # 5. LockKind dispatch for TTL leases (NEVER unlinked or stolen)
+    eff_ttl_leases: list[Any] = list(ttl_leases) if ttl_leases is not None else _collect_configured_mount_ttl_leases(root)
     ttl_findings, ttl_found, ttl_refused = _dispatch_ttl_leases_doc18(
-        ttl_leases, fix_stale_locks=bool(fix_stale_locks)
+        eff_ttl_leases, fix_stale_locks=bool(fix_stale_locks)
     )
     findings.extend(ttl_findings)
     summary["ttl_leases_found"] += ttl_found
@@ -4601,6 +4754,7 @@ def run_doctor(
     home_dir: Path | None = None,
     trusted_manifest_path: Path | None = None,
     epic_mod: Any | None = None,
+    ttl_leases: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
     """Run read-only EOS post-upgrade & repository hygiene diagnostics (with opt-in safe fixes)."""
     root = Path(repo_root).expanduser().resolve()
@@ -5456,10 +5610,13 @@ def run_doctor(
 
     # 17. Stale Git lockfiles, stuck mid-op markers, broken worktree gitdirs, dead claim PIDs (DOC-18)
     #     NOTE: fix_stale_locks MUST NEVER be enabled by generic fix=True.
+    eff_ttl_leases = list(ttl_leases) if ttl_leases is not None else []
+    eff_ttl_leases.extend(_collect_configured_mount_ttl_leases(root))
     doc18_findings, doc18_fixes, workspace_friction_summary = _scan_workspace_friction_doc18(
         root,
         fix_stale_locks=bool(fix_stale_locks),
         epic_mod=epic_mod,
+        ttl_leases=eff_ttl_leases,
     )
     applied_fixes.extend(doc18_fixes)
     for wf18 in doc18_findings:
@@ -5546,7 +5703,7 @@ def run_doctor(
         cfg_path = cns_config.resolve_repo_config_file(root)
         repo_cfg_obj: dict[str, Any] = {}
         if cfg_path is not None and cfg_path.is_file() and not cfg_path.is_symlink():
-            loaded_cfg = cns_config.yaml_safe_load(cfg_path.read_text(encoding="utf-8"))
+            loaded_cfg = cns_config.yaml_safe_load(_store_read_text(cfg_path, repo_root=root))
             if isinstance(loaded_cfg, dict):
                 repo_cfg_obj = loaded_cfg
         sk_cfg = repo_cfg_obj.get("skeptic") if isinstance(repo_cfg_obj.get("skeptic"), dict) else {}
