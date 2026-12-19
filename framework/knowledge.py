@@ -829,7 +829,7 @@ def compute_provenance_coverage(
         except Exception:  # noqa: BLE001
             raw_cards = {}
         try:
-            raw_decisions, _dec_errs = epic_mod.load_decisions(ep)
+            raw_decisions, _dec_errs = epic_mod.load_decisions(ep, viewer=eff_viewer) if use_viewer else epic_mod.load_decisions(ep)
         except Exception:  # noqa: BLE001
             raw_decisions = []
 
