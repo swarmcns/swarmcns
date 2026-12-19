@@ -1,0 +1,26 @@
+EOS Verification Receipt (v2.5.2)
+Card: S2-01
+Epic: EPIC_056_P2M
+Agent: coordinator-056
+Git HEAD: 8e0ab75d1f3cfa337c9526d1a562318f7942b68b
+Owned Files SHA-256: sha256:c607f40e5d1ef162fd57675e152e6107b816ebb1ec658a2a57c2f296f30647b8
+Writer Tool: antigravity
+Command: /usr/bin/python3 -m pytest -q tests/test_spi_wave2_outerloop_a.py tests/test_spi_wave2_outerloop.py tests/test_cns_bakeoff_v160.py tests/test_v230_cns_chain.py tests/test_cross_repo_links_v190.py tests/test_reflex_v170.py tests/test_cns_init_v150.py tests/test_autopilot_kernel_v170.py tests/test_v193_audit_public.py tests/test_storage_spi_zero_overhead.py
+Status: PASS
+Exit Code: 0
+Started (UTC): 2026-12-19T03:55:43Z
+Finished (UTC): 2026-12-19T03:58:33Z
+Duration (s): 169.905
+Receipt Schema: v2
+Claim Epoch: 1
+Command Argv JSON: ["/usr/bin/python3", "-m", "pytest", "-q", "tests/test_spi_wave2_outerloop_a.py", "tests/test_spi_wave2_outerloop.py", "tests/test_cns_bakeoff_v160.py", "tests/test_v230_cns_chain.py", "tests/test_cross_repo_links_v190.py", "tests/test_reflex_v170.py", "tests/test_cns_init_v150.py", "tests/test_autopilot_kernel_v170.py", "tests/test_v193_audit_public.py", "tests/test_storage_spi_zero_overhead.py"]
+Parsed Test Summary: 123 passed
+Holdout Gate: NONE
+
+--- STDOUT ---
+........................................................................ [ 58%]
+...................................................                      [100%]
+123 passed in 169.57s (0:02:49)
+
+--- STDERR ---
+
