@@ -1667,35 +1667,35 @@ def _load_sidecar_scope_map(repo_root: Path) -> tuple[dict[str, str], bool]:
 
 def _narrow_card_scope(base_scope: str, extra_scope: str | None) -> str:
     """Monotonically narrow ``base_scope`` with ``extra_scope`` without widening."""
+    import cns_storage_git as _cs_git  # noqa: PLC0415
+
     cs = streams_mod._storage_spi()
     cur = cs.normalize_scope_id(base_scope) if base_scope else cs.SCOPE_PUBLIC
     if not extra_scope:
         return cur
     ext = cs.normalize_scope_id(extra_scope)
-    if cur == cs.SCOPE_LOCAL_PRIVATE or ext == cs.SCOPE_LOCAL_PRIVATE:
-        return cs.SCOPE_LOCAL_PRIVATE
-    if ext in (cs.SCOPE_PUBLIC,):
-        return cur
-    if cur == cs.SCOPE_PUBLIC:
-        return ext
-    if cur == cs.SCOPE_REPO_PRIVATE and ext != cs.SCOPE_REPO_PRIVATE:
-        return ext
-    return cur
+    return _cs_git._more_restrictive_scope(cur, ext)
 
 
 def _sidecar_scope_for_epic(
     repo_root: Path,
-    ep: epic_mod.Epic,
+    ep: Any,
     sidecar_map: Mapping[str, str],
 ) -> str | None:
     """Look up any sidecar scope override matching ``ep`` (``EPIC.md`` or epic root)."""
     if not sidecar_map:
         return None
     cand_keys: list[str] = []
+    ep_root = (
+        Path(ep)
+        if isinstance(ep, (str, Path))
+        else (Path(ep.root) if hasattr(ep, "root") else Path(ep))
+    )
     try:
-        ep_rel = ep.root.resolve().relative_to(repo_root.resolve()).as_posix().strip("/")
+        ep_rel = ep_root.resolve().relative_to(repo_root.resolve()).as_posix().strip("/")
     except Exception:  # noqa: BLE001
-        ep_rel = str(ep.display(ep.root) or "").replace("\\", "/").strip("/")
+        disp_val = ep.display(ep_root) if hasattr(ep, "display") else str(ep_root)
+        ep_rel = str(disp_val or "").replace("\\", "/").strip("/")
     if ep_rel:
         cand_keys.append(f"{ep_rel}/_cns/EPIC.md")
         cand_keys.append(f"{ep_rel}/_eos/EPIC.md")
@@ -1798,6 +1798,8 @@ def _collect_private_card_scope(
             ep,
             private_epic_ids=private_epic_names,
             private_rel_prefixes=private_rel_prefixes,
+            sidecar_map=sidecar_map,
+            sidecar_ok=sidecar_ok,
         )
         ep_is_priv = (
             bool(ep_priv_info)
@@ -1880,10 +1882,9 @@ def _collect_out_of_scope_for_viewer(
             ep,
             private_epic_ids=private_epic_names,
             private_rel_prefixes=private_rel_prefixes,
+            sidecar_map=sidecar_map,
+            sidecar_ok=sidecar_ok,
         )
-        ep_sidecar_sc = _sidecar_scope_for_epic(repo_root, ep, sidecar_map)
-        if ep_sidecar_sc is not None:
-            ep_scope = _narrow_card_scope(ep_scope, ep_sidecar_sc)
         ep_visible = bool(eff_viewer.can_see(ep_scope))
         if not ep_visible or not sidecar_ok:
             if ep.name:
@@ -1992,10 +1993,9 @@ def _collect_visible_isolated_anchors(
             ep,
             private_epic_ids=private_epic_names,
             private_rel_prefixes=private_rel_prefixes,
+            sidecar_map=sidecar_map,
+            sidecar_ok=sidecar_ok,
         )
-        ep_sidecar_sc = _sidecar_scope_for_epic(repo_root, ep, sidecar_map)
-        if ep_sidecar_sc is not None:
-            ep_scope = _narrow_card_scope(ep_scope, ep_sidecar_sc)
         if not eff_viewer.can_see(ep_scope):
             continue
         if ep_scope not in cs.CORE_SCOPE_TIERS:
@@ -2772,15 +2772,31 @@ def _epic_scope_info(
     *,
     private_epic_ids: set[str] | None = None,
     private_rel_prefixes: list[str] | None = None,
+    sidecar_map: Mapping[str, str] | None = None,
+    sidecar_ok: bool | None = None,
 ) -> tuple[bool, str]:
     """Return ``(is_private_stream, canonical_scope_id)`` for an epic.
 
     Paths under ``.cns-local/`` or ``.eos-local/`` are always pinned to
-    ``local_private``. Parse/IO failures on ``EPIC.md`` fail closed to
-    ``local_private``.
+    ``local_private``. Merged ``.eos-local`` + ``.cns-local`` epic sidecar
+    overrides narrow the scope monotonically; parse/IO/symlink/sidecar
+    failures fail closed to ``local_private``.
     """
     cs = streams_mod._storage_spi()
-    ep_root = ep_or_root.root if hasattr(ep_or_root, "root") else Path(ep_or_root)
+    if sidecar_map is None or sidecar_ok is None:
+        loaded_map, loaded_ok = _load_sidecar_scope_map(repo_root)
+        eff_sidecar_map = loaded_map if sidecar_map is None else sidecar_map
+        eff_sidecar_ok = loaded_ok if sidecar_ok is None else bool(sidecar_ok)
+    else:
+        eff_sidecar_map = sidecar_map
+        eff_sidecar_ok = bool(sidecar_ok)
+    if not eff_sidecar_ok:
+        return (True, cs.SCOPE_LOCAL_PRIVATE)
+    ep_root = (
+        Path(ep_or_root)
+        if isinstance(ep_or_root, (str, Path))
+        else (Path(ep_or_root.root) if hasattr(ep_or_root, "root") else Path(ep_or_root))
+    )
     ep_name = getattr(ep_or_root, "name", ep_root.name)
     ep_disp = ep_or_root.display(ep_root) if hasattr(ep_or_root, "display") else str(ep_root)
     if private_epic_ids is None or private_rel_prefixes is None:
@@ -2829,11 +2845,15 @@ def _epic_scope_info(
     ep_md: Path | None = None
     if hasattr(ep_or_root, "eos"):
         cand = ep_or_root.eos / "EPIC.md"
+        if cand.is_symlink():
+            return (True, cs.SCOPE_LOCAL_PRIVATE)
         if cand.is_file():
             ep_md = cand
     else:
         for meta_dir in ("_cns", "_eos"):
             cand = ep_root / meta_dir / "EPIC.md"
+            if cand.is_symlink():
+                return (True, cs.SCOPE_LOCAL_PRIVATE)
             if cand.is_file():
                 ep_md = cand
                 break
@@ -2863,6 +2883,9 @@ def _epic_scope_info(
         ep_scope = cs.SCOPE_REPO_PRIVATE
     elif raw_vis in ("repo_private", "tracked") and ep_scope == cs.SCOPE_PUBLIC:
         ep_scope = cs.SCOPE_REPO_PRIVATE
+    ep_sidecar_sc = _sidecar_scope_for_epic(repo_root, ep_or_root, eff_sidecar_map)
+    if ep_sidecar_sc is not None:
+        ep_scope = _narrow_card_scope(ep_scope, ep_sidecar_sc)
     return (bool(ep_priv or ep_scope != cs.SCOPE_PUBLIC), ep_scope)
 
 
@@ -2894,11 +2917,7 @@ def _derive_effective_card_scope(
         return cs.SCOPE_LOCAL_PRIVATE
     if raw_vis in ("repo_private", "tracked") and c_scope == cs.SCOPE_PUBLIC:
         c_scope = cs.SCOPE_REPO_PRIVATE
-    if c_scope == cs.SCOPE_PUBLIC and ep_scope != cs.SCOPE_PUBLIC:
-        return ep_scope
-    if c_scope == cs.SCOPE_REPO_PRIVATE and ep_scope not in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
-        return ep_scope
-    return c_scope
+    return _narrow_card_scope(c_scope, ep_scope)
 
 
 def _resolve_resource_viewer(
@@ -3405,7 +3424,13 @@ def _tool_card_read(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, A
     if card.error:
         raise epic_mod.CnsError(f"{path.name}: {card.error}")
 
-    _ep_priv, ep_scope = _epic_scope_info(server.repo_root, ep)
+    sidecar_map_cr, sidecar_ok_cr = _load_sidecar_scope_map(server.repo_root)
+    _ep_priv, ep_scope = _epic_scope_info(
+        server.repo_root,
+        ep,
+        sidecar_map=sidecar_map_cr,
+        sidecar_ok=sidecar_ok_cr,
+    )
     ep_is_lp = ep_scope == cs.SCOPE_LOCAL_PRIVATE
     is_priv_card_lp = ep_is_lp or _card_has_local_private_policy(
         card.meta, server.repo_root, epic_root=ep.root
@@ -3415,7 +3440,6 @@ def _tool_card_read(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, A
     )
     if stored_scope_from_store is not None:
         card_scope = _narrow_card_scope(card_scope, stored_scope_from_store)
-    sidecar_map_cr, sidecar_ok_cr = _load_sidecar_scope_map(server.repo_root)
     if not sidecar_ok_cr:
         card_scope = cs.SCOPE_LOCAL_PRIVATE
     else:
@@ -6824,12 +6848,7 @@ def _read_resource_proof_packets(
                     is_lp = is_lp or bool(raw_c.get("is_private"))
             card_scope = _derive_effective_card_scope(card_meta, ep_scope, card_private=is_lp)
             if stored_scope_pp is not None:
-                if stored_scope_pp == cs.SCOPE_LOCAL_PRIVATE:
-                    card_scope = cs.SCOPE_LOCAL_PRIVATE
-                elif card_scope == cs.SCOPE_PUBLIC or (
-                    card_scope == cs.SCOPE_REPO_PRIVATE and stored_scope_pp != cs.SCOPE_REPO_PRIVATE
-                ):
-                    card_scope = stored_scope_pp
+                card_scope = _narrow_card_scope(card_scope, stored_scope_pp)
             is_lp = bool(is_lp or card_scope == cs.SCOPE_LOCAL_PRIVATE)
             is_priv = bool(is_lp or card_scope != cs.SCOPE_PUBLIC)
         else:

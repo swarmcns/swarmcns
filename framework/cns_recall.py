@@ -438,23 +438,162 @@ def _clamp_monotonic_scope(*candidates: Any) -> str:
     return eff
 
 
-def _open_local_scope_lookup_for_indexer(root: Path) -> tuple[Any, Any, dict[str, str], bool]:
-    """Load the repo's ``StoreRegistry``, default provider, and ``git_plain`` scope sidecar once per scan."""
+def _load_sidecar_scope_map_fail_closed(root: Path) -> tuple[dict[str, str], bool]:
+    """Monotonically merge ``.eos-local`` and ``.cns-local`` default-mount scope sidecars.
+
+    Returns ``(scope_map, ok)``. Returns ``({}, False)`` on any symlink,
+    non-directory/non-regular file, corrupt JSON, invalid entry, or IO error
+    so callers fail closed to ``local_private``.
+    """
+    try:
+        import cns_storage_git as _cs_git  # noqa: PLC0415
+
+        repo_res = Path(root).expanduser().resolve()
+        max_bytes = int(getattr(cns_storage, "DEFAULT_MAX_ARTIFACT_BYTES", 8 * 1024 * 1024))
+        merged: dict[str, str] = {}
+        for dname in (".eos-local", ".cns-local"):
+            d_cand = repo_res / dname
+            try:
+                dst = os.lstat(d_cand)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return {}, False
+            if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+                return {}, False
+            sc_cand = d_cand / "storage_scopes_default.json"
+            try:
+                st = os.lstat(sc_cand)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return {}, False
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                return {}, False
+            raw_bytes, _st_r = _cs_git._read_regular_nofollow(
+                sc_cand,
+                max_bytes=max_bytes,
+                ref_uri=f"cns://git_plain/{cns_storage.DEFAULT_MOUNT}/{dname}/storage_scopes_default.json",
+            )
+            decoded = json.loads(raw_bytes.decode("utf-8"))
+            if not isinstance(decoded, dict):
+                return {}, False
+            if (
+                "scopes" in decoded
+                and isinstance(decoded.get("scopes"), dict)
+                and set(decoded.keys()) <= {"version", "scopes"}
+            ):
+                raw_map = dict(decoded["scopes"])
+            else:
+                raw_map = decoded
+            for k, v in raw_map.items():
+                if not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip():
+                    return {}, False
+                clean_k = k.replace("\\", "/").lstrip("/")
+                if not clean_k:
+                    return {}, False
+                norm_v = cns_storage.normalize_scope_id(v)
+                prev = merged.get(clean_k)
+                merged[clean_k] = (
+                    _cs_git._more_restrictive_scope(prev, norm_v) if prev is not None else norm_v
+                )
+        return merged, True
+    except Exception:
+        return {}, False
+
+
+def _sidecar_scope_for_epic(
+    ep_rel: str,
+    scope_map: dict[str, str],
+    *,
+    ep_meta_dir_name: str | None = None,
+) -> str | None:
+    """Return monotonically narrowed sidecar scope matching an epic (``EPIC.md`` or root)."""
+    if not scope_map:
+        return None
+    clean_rel = str(ep_rel or "").replace("\\", "/").strip("/")
+    if not clean_rel or clean_rel == ".":
+        cands = ["_cns/EPIC.md", "_eos/EPIC.md"]
+        if ep_meta_dir_name:
+            cands.append(f"{ep_meta_dir_name}/EPIC.md")
+    else:
+        cands = [
+            f"{clean_rel}/_cns/EPIC.md",
+            f"{clean_rel}/_eos/EPIC.md",
+            clean_rel,
+        ]
+        if ep_meta_dir_name:
+            cands.append(f"{clean_rel}/{ep_meta_dir_name}/EPIC.md")
+    found: list[str] = []
+    seen: set[str] = set()
+    for key in cands:
+        norm_k = key.replace("\\", "/").lstrip("/")
+        if not norm_k or norm_k in seen:
+            continue
+        seen.add(norm_k)
+        sc = scope_map.get(norm_k)
+        if sc:
+            found.append(sc)
+    if not found:
+        return None
+    return _clamp_monotonic_scope(*found)
+
+
+def _sidecar_scope_for_rel(rel_path: str, scope_map: dict[str, str]) -> str | None:
+    """Return monotonically narrowed sidecar scope matching a relative file path or its owning epic."""
+    if not scope_map or not rel_path:
+        return None
+    clean_rel = str(rel_path).replace("\\", "/").lstrip("/")
+    if not clean_rel:
+        return None
+    found: list[str] = []
+    direct = scope_map.get(clean_rel)
+    if direct:
+        found.append(direct)
+    parts = clean_rel.split("/")
+    for marker in ("_cns", "_eos"):
+        if marker in parts:
+            idx = parts.index(marker)
+            ep_rel = "/".join(parts[:idx])
+            ep_sc = _sidecar_scope_for_epic(ep_rel, scope_map, ep_meta_dir_name=marker)
+            if ep_sc:
+                found.append(ep_sc)
+            break
+    if not found:
+        return None
+    return _clamp_monotonic_scope(*found)
+
+
+def _open_local_scope_lookup_for_indexer(root: Path) -> tuple[Any, Any, dict[str, str], bool, bool]:
+    """Load the repo's ``StoreRegistry``, default provider, and ``git_plain`` scope sidecar once per scan.
+
+    Returns ``(reg, prov, scope_map, is_gp, sidecar_ok)``. Fails closed
+    (``sidecar_ok = False``) on corrupt or symlinked sidecars.
+    """
+    smap, sidecar_ok = _load_sidecar_scope_map_fail_closed(root)
     try:
         reg = cns_storage.StoreRegistry.for_repo(root)
         prov = reg.get_provider(cns_storage.DEFAULT_MOUNT)
         is_gp = prov.capabilities().backend_id == cns_storage.DEFAULT_BACKEND
-        smap: dict[str, str] = {}
-        if is_gp and hasattr(prov, "_load_scope_map_locked"):
-            lock = getattr(prov, "_lock", None)
-            if lock is not None:
-                with lock:
-                    smap = dict(prov._load_scope_map_locked())
-            else:
-                smap = dict(prov._load_scope_map_locked())
-        return reg, prov, smap, is_gp
+        if is_gp and sidecar_ok and hasattr(prov, "_load_scope_map_locked"):
+            try:
+                lock = getattr(prov, "_lock", None)
+                if lock is not None:
+                    with lock:
+                        raw_map = dict(prov._load_scope_map_locked())
+                else:
+                    raw_map = dict(prov._load_scope_map_locked())
+                for k, v in raw_map.items():
+                    ck = str(k).replace("\\", "/").lstrip("/")
+                    if ck:
+                        nv = cns_storage.normalize_scope_id(v)
+                        prev = smap.get(ck)
+                        smap[ck] = _clamp_monotonic_scope(prev, nv) if prev is not None else nv
+            except Exception:
+                return reg, prov, {}, is_gp, False
+        return reg, prov, smap, is_gp, sidecar_ok
     except Exception:
-        return None, None, {}, False
+        return None, None, smap if sidecar_ok else {}, False, sidecar_ok
 
 
 def _extract_locked_local_scope_for_indexer(
@@ -2181,8 +2320,8 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
         if prev is None or weight > prev:
             edges[key] = weight
 
-    epic_by_rel: list[tuple[str, str, bool]] = []
-    _scope_reg, _scope_prov, _scope_map, _is_gp_scope = _open_local_scope_lookup_for_indexer(root)
+    epic_by_rel: list[tuple[str, str, bool, str | None]] = []
+    _scope_reg, _scope_prov, _scope_map, _is_gp_scope, _sidecar_ok = _open_local_scope_lookup_for_indexer(root)
 
     for ep in epics:
         ep_real = Path(os.path.realpath(str(ep.root)))
@@ -2197,7 +2336,13 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
             priv_dirs=priv_dirs,
         )
         ep_rel = _safe_rel_posix(ep_real, root, real_root=real_root) or epic_id
-        epic_by_rel.append((ep_rel, epic_id, ep_is_private))
+        _ep_meta_name = ep.eos.name if hasattr(ep, "eos") else None
+        _ep_sidecar_scope: str | None = (
+            cns_storage.SCOPE_LOCAL_PRIVATE
+            if not _sidecar_ok
+            else _sidecar_scope_for_epic(ep_rel, _scope_map, ep_meta_dir_name=_ep_meta_name)
+        )
+        epic_by_rel.append((ep_rel, epic_id, ep_is_private, _ep_sidecar_scope))
 
         cards, _errs, extras = streams_mod._load_cards_cached(ep, epic_mod)
         for cid, card in cards.items():
@@ -2241,11 +2386,16 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 except OSError:
                     continue
 
-            _sidecar_scope = _scope_map.get(rel_path) if _is_gp_scope else None
+            _sidecar_scope = (
+                cns_storage.SCOPE_LOCAL_PRIVATE
+                if not _sidecar_ok
+                else (_scope_map.get(rel_path) if _is_gp_scope else None)
+            )
             _card_eff_scope = _clamp_monotonic_scope(
                 _orig_card_scope,
                 getattr(card, "scope_id", None),
                 _locked_scope,
+                _ep_sidecar_scope,
                 _sidecar_scope,
                 card.meta.get("scope_id") if isinstance(getattr(card, "meta", None), dict) else None,
             )
@@ -2497,6 +2647,24 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                     if dec_review_status == "draft"
                     else ("human_reviewed" if dec_review_status == "reviewed" else "unverified_claim")
                 )
+                _dec_sidecar_scope = (
+                    cns_storage.SCOPE_LOCAL_PRIVATE
+                    if not _sidecar_ok
+                    else _clamp_monotonic_scope(
+                        _ep_sidecar_scope,
+                        _scope_map.get(dec_rel) if _is_gp_scope else None,
+                    )
+                )
+                _dec_base_scope = _derive_scope_id(
+                    explicit_scope=None,
+                    visibility=vis_raw,
+                    is_private=bool(is_priv),
+                )
+                _dec_eff_scope = _clamp_monotonic_scope(_dec_base_scope, _dec_sidecar_scope)
+                if _dec_eff_scope != cns_storage.SCOPE_PUBLIC:
+                    is_priv = True
+                    if vis_raw == "public":
+                        vis_raw = _dec_eff_scope
                 meta_dict = {
                     "author": author,
                     "stream": dec.field_norm("stream").strip(),
@@ -2509,11 +2677,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                     "provenance_tier": dec_prov_tier,
                     "has_receipt": False,
                     "receipt_sha_valid": False,
-                    "scope_id": _derive_scope_id(
-                        explicit_scope=None,
-                        visibility=vis_raw,
-                        is_private=bool(is_priv),
-                    ),
+                    "scope_id": _dec_eff_scope,
                 }
                 docs_by_id[doc_id] = {
                     "doc_id": doc_id,
@@ -2609,10 +2773,12 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
             return
         owning_epic = ""
         ep_priv_owner = False
-        for ep_rel, ep_id, ep_priv in epic_by_rel:
+        ep_sidecar_owner: str | None = None
+        for ep_rel, ep_id, ep_priv, ep_sc in epic_by_rel:
             if rel_path == ep_rel or rel_path.startswith(ep_rel + "/"):
                 owning_epic = ep_id
                 ep_priv_owner = ep_priv
+                ep_sidecar_owner = ep_sc
                 break
         vis_raw = str(fm_meta.get("visibility") or "").strip().lower()
         if not vis_raw and (fm_meta.get("private") is True or str(fm_meta.get("private") or "").lower() in ("true", "yes", "1")):
@@ -2676,6 +2842,26 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
             card_id=path.stem,
             root=root,
         )
+        _md_sidecar_scope = (
+            cns_storage.SCOPE_LOCAL_PRIVATE
+            if not _sidecar_ok
+            else _clamp_monotonic_scope(
+                ep_sidecar_owner,
+                _scope_map.get(rel_path) if _is_gp_scope else None,
+            )
+        )
+        _md_eff_scope = _clamp_monotonic_scope(
+            _derive_scope_id(
+                explicit_scope=fm_meta.get("scope_id"),
+                visibility=vis_raw,
+                is_private=bool(is_priv),
+            ),
+            _md_sidecar_scope,
+        )
+        if _md_eff_scope != cns_storage.SCOPE_PUBLIC:
+            is_priv = True
+            if vis_raw == "public":
+                vis_raw = _md_eff_scope
         meta_dict = {
             "author": author,
             "stream": str(fm_meta.get("stream") or "").strip(),
@@ -2689,11 +2875,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
             "provenance_tier": md_prov["provenance_tier"],
             "has_receipt": md_prov["has_receipt"],
             "receipt_sha_valid": md_prov["receipt_sha_valid"],
-            "scope_id": _derive_scope_id(
-                explicit_scope=fm_meta.get("scope_id"),
-                visibility=vis_raw,
-                is_private=bool(is_priv),
-            ),
+            "scope_id": _md_eff_scope,
             **md_rels,
         }
         meta_tokens = " ".join(
@@ -3029,13 +3211,37 @@ def _compute_corpus_stat_signature(repo_root: Path) -> str:
 
     seen_local_dirs: set[Path] = set()
     for local_dir in (recall_local_dir(root), root / ".cns-local", root / ".eos-local"):
-        if local_dir in seen_local_dirs or local_dir.is_symlink() or not local_dir.is_dir():
+        if local_dir in seen_local_dirs:
+            continue
+        try:
+            ld_st = os.lstat(str(local_dir))
+        except OSError:
+            continue
+        if stat.S_ISLNK(ld_st.st_mode):
+            entries.append(f"{local_dir.name}:symlink")
+            continue
+        if not stat.S_ISDIR(ld_st.st_mode):
+            entries.append(f"{local_dir.name}:notdir")
             continue
         seen_local_dirs.add(local_dir)
         try:
             with os.scandir(local_dir) as it:
                 for de in it:
                     name_low = de.name.lower()
+                    if name_low == "storage_scopes_default.json":
+                        try:
+                            sc_st = os.lstat(de.path)
+                            if stat.S_ISLNK(sc_st.st_mode):
+                                entries.append(f"{local_dir.name}/{de.name}:symlink")
+                                continue
+                            if not stat.S_ISREG(sc_st.st_mode):
+                                entries.append(f"{local_dir.name}/{de.name}:notreg")
+                                continue
+                        except OSError:
+                            entries.append(f"{local_dir.name}/{de.name}:err")
+                            continue
+                        _record_file(Path(de.path))
+                        continue
                     if name_low == "verify_receipts.jsonl" and not de.is_symlink():
                         _record_file(Path(de.path))
                         continue
@@ -5618,6 +5824,42 @@ def query_recall(
         if needs_migration:
             build_or_refresh_recall_index(root, force=True)
 
+    live_sidecar_map, live_sidecar_ok = _load_sidecar_scope_map_fail_closed(root)
+    if not live_sidecar_ok and not eff_viewer.can_see(cns_storage.SCOPE_LOCAL_PRIVATE):
+        return {
+            "query": query,
+            "groups": empty_groups,
+            "anchors": [],
+            "bridges": [],
+            "fenced_hits": [],
+            "meta": {
+                "schema_version": SCHEMA_VERSION,
+                "source_id": cns_config.format_source_id(root, "recall"),
+                "total_hits": 0,
+                "bridge_count": 0,
+                "exclude_private": bool(exclude_private),
+                "reviewed_only": bool(reviewed_only),
+                "is_static_export": False,
+                "no_decay": bool(no_decay),
+                "semantic_used": False,
+                "semantic_error": None,
+                "half_life_days": float(half_life_days),
+                "decay_floor": eff_decay_floor,
+                "graph_weight": eff_graph_weight,
+                "ppr_iters": 0,
+                "ppr_alpha": eff_ppr_alpha,
+                "reinforce_enabled": eff_reinforce,
+                "hebbian_edges_boosted": 0,
+                "hebbian_edges_reinforced": 0,
+                "hebbian_neighbor_exposures_recorded": 0,
+                "salience_applied": False,
+                "contradictions": [],
+                "refutations": [],
+                "superseded_redirects": [],
+                "visibility_decision": "deny_private_doc",
+            },
+        }
+
     # Auto-route through per-scope isolated SqliteRecallShardProvider whenever
     # non-binary scopes exist (e.g. repo_private + local_private, mount:a + mount:b)
     # or viewer has non-binary clearance so BM25 IDF, LIMIT windows, and Hebbian
@@ -5775,6 +6017,15 @@ def query_recall(
                 mdict_cur = meta_by_id.get(did) or {}
                 priv = bool(is_doc_live_private(drow, mdict_cur, force_disk_check=False))
                 d_scope = _doc_row_scope_id(drow, mdict_cur)
+                if not live_sidecar_ok:
+                    d_scope = cns_storage.SCOPE_LOCAL_PRIVATE
+                    priv = True
+                elif live_sidecar_map:
+                    sc_ov = _sidecar_scope_for_rel(str(drow["rel_path"] or ""), live_sidecar_map)
+                    if sc_ov is not None:
+                        d_scope = _clamp_monotonic_scope(d_scope, sc_ov)
+                        if d_scope != cns_storage.SCOPE_PUBLIC:
+                            priv = True
                 if priv and d_scope == cns_storage.SCOPE_PUBLIC:
                     d_scope = _derive_scope_id(
                         visibility=mdict_cur.get("visibility") or drow["visibility"],
@@ -5884,6 +6135,15 @@ def query_recall(
                 mdict = meta_by_id.get(did) or {}
                 doc_priv = is_doc_live_private(drow, mdict, force_disk_check=True)
                 d_scope = _doc_row_scope_id(drow, mdict)
+                if not live_sidecar_ok:
+                    d_scope = cns_storage.SCOPE_LOCAL_PRIVATE
+                    doc_priv = True
+                elif live_sidecar_map:
+                    sc_ov = _sidecar_scope_for_rel(str(drow["rel_path"] or ""), live_sidecar_map)
+                    if sc_ov is not None:
+                        d_scope = _clamp_monotonic_scope(d_scope, sc_ov)
+                        if d_scope != cns_storage.SCOPE_PUBLIC:
+                            doc_priv = True
                 if doc_priv and d_scope == cns_storage.SCOPE_PUBLIC:
                     d_scope = _derive_scope_id(
                         visibility=mdict.get("visibility") or drow["visibility"],
@@ -7563,15 +7823,21 @@ def _card_index_cfg_sig(root: Path) -> str:
     for local_rel in (".cns-local", ".eos-local"):
         ldir = root / local_rel
         try:
-            if not ldir.is_symlink() and ldir.is_dir():
+            ld_st = os.lstat(str(ldir))
+            if stat.S_ISLNK(ld_st.st_mode):
+                parts.append(f"{local_rel}:symlink")
+            elif stat.S_ISDIR(ld_st.st_mode):
                 for fn in sorted(os.listdir(ldir)):
                     if fn.startswith("storage_scopes_") and fn.endswith(".json"):
                         p = ldir / fn
                         try:
                             st = os.lstat(str(p))
-                            parts.append(f"{local_rel}/{fn}:{int(st.st_mtime_ns)}:{int(st.st_size)}")
+                            kind_tag = "sym" if stat.S_ISLNK(st.st_mode) else ("reg" if stat.S_ISREG(st.st_mode) else "oth")
+                            parts.append(f"{local_rel}/{fn}:{kind_tag}:{int(st.st_mtime_ns)}:{int(st.st_size)}")
                         except OSError:
                             parts.append(f"{local_rel}/{fn}:-")
+            else:
+                parts.append(f"{local_rel}:notdir")
         except OSError:
             pass
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
@@ -8046,7 +8312,7 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
             mirror_cache = _load_verify_receipts_mirror_for_recall(root)
         return mirror_cache
 
-    _scope_reg, _scope_prov, _scope_map, _is_gp_scope = _open_local_scope_lookup_for_indexer(root)
+    _scope_reg, _scope_prov, _scope_map, _is_gp_scope, _sidecar_ok = _open_local_scope_lookup_for_indexer(root)
     for ep_root in epic_roots:
         try:
             ep_rel = ep_root.relative_to(real_root).as_posix()
@@ -8055,9 +8321,20 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
         seen_epics.add(ep_rel)
         epic_id = cns_config.epic_display_name(ep_root)
         md_mtime, md_size = _stat_epic_md(ep_root)
+        meta_dir_name = cns_config.resolve_epic_meta_dir(ep_root).name
+        _ep_sidecar_scope: str | None = (
+            cns_storage.SCOPE_LOCAL_PRIVATE
+            if not _sidecar_ok
+            else _sidecar_scope_for_epic(ep_rel, _scope_map, ep_meta_dir_name=meta_dir_name)
+        )
         prev_epic = old_epics.get(ep_rel)
         epic_changed = bool(
-            force or cfg_changed or prev_epic is None or prev_epic[0] != md_mtime or prev_epic[1] != md_size
+            force
+            or cfg_changed
+            or not _sidecar_ok
+            or prev_epic is None
+            or prev_epic[0] != md_mtime
+            or prev_epic[1] != md_size
         )
         if epic_changed:
             pol, streams = _policy_ctx()
@@ -8074,11 +8351,16 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
             stream_kind = str((owning_stream or {}).get("kind") or "").strip()
             title, ep_status = _epic_index_descriptor(ep_root, epic_id)
             new_aliases_json = json.dumps(ep_stream_aliases, ensure_ascii=False)
-            ep_scope_id = _derive_scope_id(
-                explicit_scope=None,
-                visibility="private" if ep_is_private else "public",
-                is_private=bool(ep_is_private),
+            ep_scope_id = _clamp_monotonic_scope(
+                _derive_scope_id(
+                    explicit_scope=None,
+                    visibility="private" if ep_is_private else "public",
+                    is_private=bool(ep_is_private),
+                ),
+                _ep_sidecar_scope,
             )
+            if ep_scope_id != cns_storage.SCOPE_PUBLIC:
+                ep_is_private = True
             upsert_epics.append(
                 {
                     "epic_dir": ep_rel,
@@ -8101,6 +8383,8 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
         else:
             assert prev_epic is not None
             ep_is_private = bool(prev_epic[2])
+            if _ep_sidecar_scope is not None and _ep_sidecar_scope != cns_storage.SCOPE_PUBLIC:
+                ep_is_private = True
             stream_id = prev_epic[3]
             try:
                 loaded_aliases = json.loads(prev_epic[5] or "[]")
@@ -8110,7 +8394,6 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
             privacy_changed = False
             stream_changed = False
 
-        meta_dir_name = cns_config.resolve_epic_meta_dir(ep_root).name
         for name, mtime_ns, size in _scan_epic_card_files(ep_root):
             cards_seen += 1
             rel_path = f"{ep_rel}/{meta_dir_name}/work/{name}" if ep_rel != "." else f"{meta_dir_name}/work/{name}"
@@ -8146,11 +8429,16 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
                 upsert_skipped.append((rel_path, 1 if ep_is_private else 0, mtime_ns, size))
                 kept_skipped.add(rel_path)
                 continue
-            _sidecar_scope = _scope_map.get(rel_path) if _is_gp_scope else None
+            _sidecar_scope = (
+                cns_storage.SCOPE_LOCAL_PRIVATE
+                if not _sidecar_ok
+                else (_scope_map.get(rel_path) if _is_gp_scope else None)
+            )
             _card_eff_scope = _clamp_monotonic_scope(
                 _orig_card_scope,
                 getattr(card, "scope_id", None),
                 _locked_scope,
+                _ep_sidecar_scope,
                 _sidecar_scope,
                 card.meta.get("scope_id") if isinstance(getattr(card, "meta", None), dict) else None,
             )
