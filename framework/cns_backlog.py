@@ -917,6 +917,97 @@ def _is_epic_in_private_partition(
         return True
 
 
+def _resolve_owning_stream_scope(
+    epic: Any,
+    *,
+    repo_root: Path | None,
+    configured_streams: list[dict[str, Any]] | None = None,
+) -> tuple[bool, bool, str, str]:
+    """Return ``(st_is_lp, st_is_rp, st_vis_norm, st_scope_raw)`` for an epic's owning stream."""
+    if repo_root is None:
+        return False, False, "", ""
+    try:
+        resolved_root = Path(repo_root).expanduser().resolve()
+        ep_root = Path(epic.root).expanduser().resolve()
+        eff_streams = (
+            configured_streams
+            if configured_streams is not None
+            else cns_privacy._load_all_configured_streams(resolved_root)
+        )
+        owning_st = cns_privacy._resolve_stream_for_epic(ep_root, resolved_root, eff_streams)
+    except Exception:  # noqa: BLE001 — fail closed on stream resolution errors
+        return True, False, "local_private", "local_private"
+    if not isinstance(owning_st, dict):
+        return False, False, "", ""
+    st_vis_raw = owning_st.get("_normalized_visibility")
+    if st_vis_raw is None:
+        st_vis_raw = owning_st.get("visibility")
+    st_vis_norm = str(st_vis_raw or "").strip().lower() if st_vis_raw is not True else "private"
+    st_is_lp = bool(owning_st.get("private", False)) or st_vis_norm in ("private", "local_private")
+    st_is_rp = st_vis_norm in ("repo_private", "tracked")
+    st_scope_raw = str(owning_st.get("scope_id") or "").strip().lower()
+    return st_is_lp, st_is_rp, st_vis_norm, st_scope_raw
+
+
+def _resolve_epic_effective_scope(
+    epic: Any,
+    ep_meta: dict[str, Any],
+    *,
+    repo_root: Path | None,
+    policy: dict[str, Any] | None = None,
+    configured_streams: list[dict[str, Any]] | None = None,
+    streams_mod: Any = None,
+) -> tuple[bool, str]:
+    """Return ``(ep_is_local_private, ep_scope_id)`` including EPIC.md and owning stream visibility."""
+    if streams_mod is None:
+        try:
+            import streams as streams_mod
+        except ImportError:
+            from . import streams as streams_mod
+    st_is_lp, st_is_rp, st_vis_norm, st_scope_raw = _resolve_owning_stream_scope(
+        epic, repo_root=repo_root, configured_streams=configured_streams
+    )
+    ep_vis_raw = ep_meta.get("visibility")
+    ep_vis_norm = str(ep_vis_raw or "").strip().lower() if ep_vis_raw is not True else "private"
+    ep_explicit_scope = str(ep_meta.get("scope_id") or "").strip().lower()
+    ep_priv_raw = ep_meta.get("private")
+    ep_is_priv_raw = ep_meta.get("is_private")
+    ep_meta_is_priv = bool(
+        ep_priv_raw is True
+        or (isinstance(ep_priv_raw, str) and ep_priv_raw.strip().lower() in ("true", "yes", "1"))
+        or ep_is_priv_raw is True
+        or (isinstance(ep_is_priv_raw, str) and ep_is_priv_raw.strip().lower() in ("true", "yes", "1"))
+        or ep_vis_raw is True
+        or ep_vis_norm in ("private", "local_private")
+        or ep_explicit_scope == "local_private"
+    )
+    ep_is_priv = bool(
+        _is_epic_in_private_partition(
+            epic,
+            repo_root=repo_root,
+            policy=policy,
+            configured_streams=configured_streams,
+        )
+        or st_is_lp
+        or ep_meta_is_priv
+    )
+    ep_scope = streams_mod._derive_item_scope_id(
+        explicit_scope=ep_meta.get("scope_id") or (st_scope_raw or None),
+        visibility=ep_meta.get("visibility") or (st_vis_norm or None),
+        is_private=ep_is_priv,
+    )
+    if ep_is_priv and ep_scope in ("public", "repo_private"):
+        ep_scope = "local_private"
+    elif (st_is_rp or ep_vis_norm in ("repo_private", "tracked")) and ep_scope == "public":
+        ep_scope = "repo_private"
+    if st_scope_raw and st_scope_raw != "public":
+        if ep_scope == "public":
+            ep_scope = st_scope_raw
+        elif ep_scope == "repo_private" and st_scope_raw not in ("public", "repo_private"):
+            ep_scope = st_scope_raw
+    return ep_is_priv, ep_scope
+
+
 def _is_card_in_private_partition(
     ep_is_private: bool,
     card: Any,
@@ -1338,15 +1429,14 @@ def audit_backlog_reconciliation(
     cards_by_id: dict[str, list[tuple[Any, Any]]] = {}
 
     for ep in raw_epics:
-        ep_is_priv = _is_epic_in_private_partition(
+        ep_meta = _read_epic_meta_dict(ep, em)
+        ep_is_priv, ep_scope_id = _resolve_epic_effective_scope(
             ep,
+            ep_meta,
             repo_root=root,
             policy=policy,
             configured_streams=configured_streams,
-        )
-        ep_scope_id = _streams_bl._derive_item_scope_id(
-            visibility="private" if ep_is_priv else "public",
-            is_private=bool(ep_is_priv),
+            streams_mod=_streams_bl,
         )
         if not eff_viewer.can_see(ep_scope_id):
             continue
@@ -1835,7 +1925,9 @@ def _discover_epics_and_streams_for_audit(
     *,
     configured_streams: list[dict[str, Any]],
     exclude_private: bool,
+    skip_repo_private: bool | None = None,
 ) -> list[Any]:
+    eff_skip_rp = bool(exclude_private) if skip_repo_private is None else bool(skip_repo_private)
     epics_by_root: dict[Path, Any] = {}
 
     for ep in _discover_all_epics(root, epic_mod):
@@ -1896,7 +1988,18 @@ def _discover_epics_and_streams_for_audit(
     for st in configured_streams:
         if not isinstance(st, dict):
             continue
-        if exclude_private and bool(st.get("private", False)):
+        st_vis_raw = st.get("_normalized_visibility")
+        if st_vis_raw is None:
+            st_vis_raw = st.get("visibility")
+        st_vis_norm = str(st_vis_raw or "").strip().lower() if st_vis_raw is not True else "private"
+        st_scope_raw = str(st.get("scope_id") or "").strip().lower()
+        st_is_lp = bool(st.get("private", False)) or st_vis_norm in ("private", "local_private")
+        st_is_rp = st_vis_norm in ("repo_private", "tracked") or (
+            bool(st_scope_raw and st_scope_raw != "public") and not st_is_lp
+        )
+        if exclude_private and st_is_lp:
+            continue
+        if eff_skip_rp and st_is_rp:
             continue
         raw_paths: list[str] = []
         if st.get("path"):
@@ -2120,6 +2223,11 @@ def build_next_batch_audit(
         em,
         configured_streams=configured_streams,
         exclude_private=eff_exclude_private,
+        skip_repo_private=bool(
+            exclude_private
+            or eff_viewer.is_static_export
+            or not eff_viewer.can_see("repo_private")
+        ),
     )
 
     quarantine_epic_cache: dict[str, tuple[dict[str, Any], bool, bool]] = {}
@@ -2176,25 +2284,17 @@ def build_next_batch_audit(
         return _audit_item_sort_key(entry, priority=priority), entry
 
     for ep in epics:
-        ep_is_priv = _is_epic_in_private_partition(
+        ep_meta = _read_epic_meta_dict(ep, em)
+        ep_is_priv, ep_scope = _resolve_epic_effective_scope(
             ep,
+            ep_meta,
             repo_root=root,
             policy=policy,
             configured_streams=configured_streams,
+            streams_mod=_cns_streams,
         )
         if eff_exclude_private and ep_is_priv:
             continue
-
-        ep_meta = _read_epic_meta_dict(ep, em)
-        ep_scope = _cns_streams._derive_item_scope_id(
-            explicit_scope=ep_meta.get("scope_id"),
-            visibility=ep_meta.get("visibility"),
-            is_private=bool(
-                ep_is_priv
-                or ep_meta.get("private") is True
-                or ep_meta.get("is_private") is True
-            ),
-        )
         if not eff_viewer.can_see(ep_scope):
             continue
         ep_status = str(ep_meta.get("status") or "").strip().lower()

@@ -3130,6 +3130,59 @@ def _discover_epics_for_site(repo_root: Path, epic_mod: Any) -> list[Any]:
     return found
 
 
+def _resolve_epic_stream_scope(
+    repo_root: Path,
+    epic_root: Path,
+    ep_meta: dict[str, Any],
+    *,
+    configured_streams: list[dict[str, Any]] | None = None,
+) -> tuple[bool, str]:
+    """Return ``(ep_is_local_private, ep_scope_id)`` including owning stream visibility."""
+    eff_streams = (
+        configured_streams
+        if configured_streams is not None
+        else cns_privacy._load_all_configured_streams(repo_root)
+    )
+    owning_st = cns_privacy._resolve_stream_for_epic(epic_root, repo_root, eff_streams)
+    st_vis_raw = (owning_st or {}).get("_normalized_visibility")
+    if st_vis_raw is None:
+        st_vis_raw = (owning_st or {}).get("visibility")
+    st_vis = str(st_vis_raw or "").strip().lower() if st_vis_raw is not True else "private"
+    st_is_lp = bool((owning_st or {}).get("private")) or st_vis in ("private", "local_private")
+    st_is_rp = st_vis in ("repo_private", "tracked")
+    st_scope_raw = str((owning_st or {}).get("scope_id") or "").strip()
+
+    ep_priv_raw = ep_meta.get("private")
+    ep_is_priv_raw = ep_meta.get("is_private")
+    ep_meta_lp = bool(
+        streams._is_epic_meta_private(ep_meta)
+        or ep_priv_raw is True
+        or (isinstance(ep_priv_raw, str) and ep_priv_raw.strip().lower() in ("true", "yes", "1"))
+        or ep_is_priv_raw is True
+        or (isinstance(ep_is_priv_raw, str) and ep_is_priv_raw.strip().lower() in ("true", "yes", "1"))
+    )
+    ep_is_priv = bool(
+        cns_privacy.is_epic_in_private_stream(repo_root, epic_root, configured_streams=eff_streams)
+        or st_is_lp
+        or ep_meta_lp
+    )
+    ep_scope = streams._derive_item_scope_id(
+        explicit_scope=ep_meta.get("scope_id") or (st_scope_raw or None),
+        visibility=ep_meta.get("visibility") or (st_vis or None),
+        is_private=ep_is_priv,
+    )
+    if ep_is_priv and ep_scope in ("public", "repo_private"):
+        ep_scope = "local_private"
+    elif st_is_rp and ep_scope == "public":
+        ep_scope = "repo_private"
+    if st_scope_raw and st_scope_raw.lower() != "public":
+        if ep_scope == "public":
+            ep_scope = st_scope_raw
+        elif ep_scope == "repo_private" and st_scope_raw.lower() not in ("public", "repo_private"):
+            ep_scope = st_scope_raw
+    return ep_is_priv, ep_scope
+
+
 def _collect_orchestration_snapshot(
     repo_root: Path | str,
     *,
@@ -3251,9 +3304,10 @@ def _collect_orchestration_snapshot(
 
     # 3. Scan non-private epics & cards for active persona, team, panel, workflow, and loop_contract usage
     if eff_epic_mod is not None and hasattr(eff_epic_mod, "load_cards"):
+        orch_cfg_streams = cns_privacy._load_all_configured_streams(root)
         epics = _discover_epics_for_site(root, eff_epic_mod)
         for ep in epics:
-            if exclude_private and cns_privacy.is_epic_in_private_stream(root, ep.root):
+            if exclude_private and cns_privacy.is_epic_in_private_stream(root, ep.root, configured_streams=orch_cfg_streams):
                 continue
             ep_meta: dict[str, Any] = {}
             epic_md = next(
@@ -3266,16 +3320,8 @@ def _collect_orchestration_snapshot(
                     ep_meta, _ = streams._split_front_matter(raw_ep)
                 except Exception:  # noqa: BLE001
                     ep_meta = {}
-            ep_is_priv = bool(
-                cns_privacy.is_epic_in_private_stream(root, ep.root)
-                or streams._is_epic_meta_private(ep_meta)
-                or ep_meta.get("is_private") is True
-                or ep_meta.get("private") is True
-            )
-            ep_scope = streams._derive_item_scope_id(
-                explicit_scope=ep_meta.get("scope_id"),
-                visibility=ep_meta.get("visibility"),
-                is_private=ep_is_priv,
+            ep_is_priv, ep_scope = _resolve_epic_stream_scope(
+                root, ep.root, ep_meta, configured_streams=orch_cfg_streams
             )
             if eff_exclude_private and ep_is_priv:
                 continue
@@ -3644,11 +3690,11 @@ def _collect_autopilot_dry_run_payload(
     ready_items: list[dict[str, Any]] = []
     if ctx.epic_mod is not None:
         try:
+            dr_cfg_streams = cns_privacy._load_all_configured_streams(ctx.repo_root)
             for ep in _discover_epics_for_site(ctx.repo_root, ctx.epic_mod):
                 if epic_id and ep.name != epic_id:
                     continue
-                ep_is_priv = bool(cns_privacy.is_epic_in_private_stream(ctx.repo_root, ep.root))
-                ep_scope = "local_private" if ep_is_priv else "public"
+                ep_meta_dr: dict[str, Any] = {}
                 ep_md = next(
                     (
                         cand
@@ -3664,17 +3710,9 @@ def _collect_autopilot_dry_run_payload(
                             ep_meta_dr = {}
                     except Exception:  # noqa: BLE001
                         ep_meta_dr = {}
-                    ep_is_priv = bool(
-                        ep_is_priv
-                        or streams._is_epic_meta_private(ep_meta_dr)
-                        or ep_meta_dr.get("is_private") is True
-                        or ep_meta_dr.get("private") is True
-                    )
-                    ep_scope = streams._derive_item_scope_id(
-                        explicit_scope=ep_meta_dr.get("scope_id"),
-                        visibility=ep_meta_dr.get("visibility"),
-                        is_private=ep_is_priv,
-                    )
+                ep_is_priv, ep_scope = _resolve_epic_stream_scope(
+                    ctx.repo_root, ep.root, ep_meta_dr, configured_streams=dr_cfg_streams
+                )
                 if excl_priv and ep_is_priv:
                     continue
                 if not _eff_v.can_see(ep_scope):
@@ -7876,13 +7914,26 @@ def create_live_server(
                 extra_config_path=target_ctx.extra_streams_path,
                 repo_root=target_ctx.repo_root,
             )
+            cfg_streams = list(cns_privacy._load_all_configured_streams(target_ctx.repo_root))
             all_streams = (
                 list(scfg.get("streams") or [])
-                + list(cns_privacy._load_all_configured_streams(target_ctx.repo_root))
+                + cfg_streams
                 + list(cns_privacy.list_private_streams(target_ctx.repo_root))
             )
             for st_entry in all_streams:
-                if not isinstance(st_entry, dict) or not st_entry.get("private"):
+                if not isinstance(st_entry, dict):
+                    continue
+                st_vis_raw = st_entry.get("_normalized_visibility")
+                if st_vis_raw is None:
+                    st_vis_raw = st_entry.get("visibility")
+                st_vis = str(st_vis_raw or "").strip().lower() if st_vis_raw is not True else "private"
+                st_scope_raw = str(st_entry.get("scope_id") or "").strip().lower()
+                is_non_public_st = bool(
+                    st_entry.get("private")
+                    or st_vis in ("private", "local_private", "repo_private", "tracked")
+                    or (st_scope_raw and st_scope_raw != "public")
+                )
+                if not is_non_public_st:
                     continue
                 cand_paths: list[str] = []
                 if st_entry.get("path"):
@@ -7917,14 +7968,10 @@ def create_live_server(
                     ):
                         return True
                     ep_fm, _ = cns_privacy._split_card_front_matter(epic_md)
-                    if streams._is_epic_meta_private(ep_fm):
-                        return True
-                    ep_scope = streams._derive_item_scope_id(
-                        explicit_scope=ep_fm.get("scope_id"),
-                        visibility=ep_fm.get("visibility"),
-                        is_private=bool(ep_fm.get("private") or ep_fm.get("is_private")),
+                    ep_is_priv_doc, ep_scope = _resolve_epic_stream_scope(
+                        target_ctx.repo_root, cur, ep_fm, configured_streams=cfg_streams
                     )
-                    if ep_scope != "public":
+                    if ep_is_priv_doc or ep_scope != "public":
                         return True
                     break
                 if cur == repo_res:

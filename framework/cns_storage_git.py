@@ -128,6 +128,21 @@ _LOCAL_PRIVATE_PREFIXES: tuple[str, ...] = (
     "internal/private/",
 )
 
+_STREAM_CONFIG_CANDIDATES: tuple[str, ...] = (
+    "cns/cns_repo_config.yaml",
+    "eos/cns_repo_config.yaml",
+    "eos/eos_repo_config.yaml",
+    "framework/cns_repo_config.yaml",
+    "cns_repo_config.yaml",
+    "cns/cns_local_streams.yaml",
+    "eos/cns_local_streams.yaml",
+    "eos/eos_local_streams.yaml",
+    ".cns-local/cns_local_streams.yaml",
+    ".cns-local/eos_local_streams.yaml",
+    ".eos-local/cns_local_streams.yaml",
+    ".eos-local/eos_local_streams.yaml",
+)
+
 _SCOPE_SIDECAR_NAME_RE = re.compile(r"^storage_(?:scopes|idem)_[a-z0-9][a-z0-9._-]*\.json$")
 
 
@@ -222,6 +237,25 @@ _ISOLATED_SCOPE_PREFIXES: tuple[str, ...] = ("mount:", "tenant:", "stream:")
 
 def _is_isolated_scope(scope_id: ScopeId) -> bool:
     return scope_id.startswith(_ISOLATED_SCOPE_PREFIXES)
+
+
+def _more_restrictive_scope(a: ScopeId, b: ScopeId) -> ScopeId:
+    """Enforce monotonic scope floor: local_private > isolated (mount:*/tenant:*/stream:*) > repo_private > public."""
+    if a == b:
+        return a
+    if a == SCOPE_LOCAL_PRIVATE or b == SCOPE_LOCAL_PRIVATE:
+        return SCOPE_LOCAL_PRIVATE
+    a_iso = _is_isolated_scope(a)
+    b_iso = _is_isolated_scope(b)
+    if a_iso and b_iso:
+        return SCOPE_LOCAL_PRIVATE
+    if a_iso:
+        return a
+    if b_iso:
+        return b
+    if a == SCOPE_REPO_PRIVATE or b == SCOPE_REPO_PRIVATE:
+        return SCOPE_REPO_PRIVATE
+    return SCOPE_PUBLIC
 
 
 def _is_local_private_rel(rel_posix: str) -> bool:
@@ -394,6 +428,7 @@ class GitPlainStore:
         self._scope_map: dict[str, ScopeId] = {}
         self._scope_cache_sig: tuple[Path, int, int, int] | None = None
         self._epic_scope_cache: dict[str, tuple[tuple[int, int, int] | None, ScopeId | None]] = {}
+        self._stream_scope_cache: tuple[tuple[Any, ...], tuple[tuple[str, ScopeId], ...], bool] | None = None
         self._idempotency_map: dict[tuple[str, str, str], AppendResult] = {}
         self._idem_cache_sig: tuple[Path, int, int, int] | None = None
 
@@ -685,22 +720,117 @@ class GitPlainStore:
                 return epic_scope
         return None
 
+    def _load_stream_scope_rules(self) -> tuple[tuple[tuple[str, ScopeId], ...], bool]:
+        """Lazily load stream path->ScopeId floors with stat-validated caching.
+
+        Returns ``(rules, fail_closed)``. Performs zero ``cns_privacy``/``yaml``
+        imports when no stream config files exist in ``self._repo_root``.
+        """
+        sig_parts: list[Any] = []
+        any_present = False
+        for rel in _STREAM_CONFIG_CANDIDATES:
+            cand = self._repo_root / rel
+            try:
+                st = os.lstat(cand)
+            except OSError:
+                continue
+            any_present = True
+            if stat.S_ISLNK(st.st_mode):
+                sig_parts.append((rel, "symlink"))
+            else:
+                sig_parts.append((rel, int(st.st_ino), int(st.st_mtime_ns), int(st.st_size)))
+        if not any_present:
+            self._stream_scope_cache = ((), (), False)
+            return (), False
+        sig = tuple(sig_parts)
+        cached = self._stream_scope_cache
+        if cached is not None and cached[0] == sig:
+            return cached[1], cached[2]
+
+        # Lazy import keeps pure-stdlib git_plain startup zero-overhead when unconfigured.
+        try:
+            if __package__:
+                from . import cns_privacy as _cns_priv
+            else:
+                import cns_privacy as _cns_priv  # type: ignore[no-redef]
+            configured = _cns_priv._load_all_configured_streams(self._repo_root)
+        except Exception:  # noqa: BLE001 — fail closed on corrupt/symlinked stream configs
+            self._stream_scope_cache = (sig, (), True)
+            return (), True
+
+        rules: list[tuple[str, ScopeId]] = []
+        for entry in configured:
+            if not isinstance(entry, dict):
+                continue
+            raw_vis = entry.get("_normalized_visibility")
+            if raw_vis is None:
+                raw_vis = entry.get("visibility")
+            vis_str = str(raw_vis or "").strip().lower() if raw_vis is not True else "private"
+            is_priv = bool(entry.get("private", False))
+            raw_scope = str(entry.get("scope_id") or "").strip()
+            sc: ScopeId | None = None
+            if is_priv or vis_str in ("private", "local_private"):
+                sc = SCOPE_LOCAL_PRIVATE
+            elif vis_str in ("repo_private", "tracked"):
+                sc = SCOPE_REPO_PRIVATE
+            if raw_scope:
+                try:
+                    norm_sc = normalize_scope_id(raw_scope)
+                except ValueError:
+                    norm_sc = SCOPE_LOCAL_PRIVATE
+                sc = norm_sc if sc is None else _more_restrictive_scope(sc, norm_sc)
+            if sc is None or sc == SCOPE_PUBLIC:
+                continue
+
+            cand_rels: list[str] = list(_cns_priv._stream_paths(entry, self._repo_root))
+            raw_ep_dir = entry.get("epic_dir")
+            if raw_ep_dir:
+                s_ep = str(raw_ep_dir).strip().replace("\\", "/")
+                if s_ep and "\x00" not in s_ep:
+                    try:
+                        ep_p = (self._repo_root / s_ep).resolve()
+                        if ep_p.is_relative_to(self._repo_root):
+                            rel_ep = ep_p.relative_to(self._repo_root).as_posix().strip("/")
+                            if rel_ep:
+                                cand_rels.append(rel_ep)
+                    except OSError:
+                        pass
+            for rel_p in cand_rels:
+                norm_p = rel_p.replace("\\", "/").strip("/")
+                if norm_p:
+                    rules.append((norm_p, sc))
+
+        frozen_rules = tuple(rules)
+        self._stream_scope_cache = (sig, frozen_rules, False)
+        return frozen_rules, False
+
+    def _infer_stream_scope(self, logical_key: str) -> ScopeId | None:
+        norm = logical_key.replace("\\", "/").strip("/")
+        if not norm:
+            return None
+        rules, fail_closed = self._load_stream_scope_rules()
+        if fail_closed:
+            return SCOPE_LOCAL_PRIVATE
+        eff: ScopeId | None = None
+        for rel_prefix, sc in rules:
+            if norm == rel_prefix or norm.startswith(rel_prefix + "/"):
+                eff = sc if eff is None else _more_restrictive_scope(eff, sc)
+        return eff
+
     def _native_scope_for_rel(self, logical_key: str, data: bytes | None) -> ScopeId:
-        base_scope = _default_scope_for_rel(logical_key, self._default_scope)
+        eff = _default_scope_for_rel(logical_key, self._default_scope)
+        stream_scope = self._infer_stream_scope(logical_key)
+        if stream_scope is not None:
+            eff = _more_restrictive_scope(eff, stream_scope)
+        epic_scope = self._infer_parent_epic_scope(logical_key)
+        if epic_scope is not None:
+            eff = _more_restrictive_scope(eff, epic_scope)
         if data is not None:
             fm_scope = _infer_front_matter_scope(logical_key, data)
             if fm_scope is not None:
-                if base_scope == SCOPE_LOCAL_PRIVATE and fm_scope in (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE):
-                    return SCOPE_LOCAL_PRIVATE
-                return self._apply_mount_scope_floor(fm_scope)
-        if base_scope != SCOPE_LOCAL_PRIVATE:
-            epic_scope = self._infer_parent_epic_scope(logical_key)
-            if epic_scope is not None and (
-                DEFAULT_SCOPE_LATTICE.lt(base_scope, epic_scope)
-                or (_is_isolated_scope(epic_scope) and not _is_isolated_scope(base_scope))
-            ):
-                return epic_scope
-        return base_scope
+                fm_scope = self._apply_mount_scope_floor(fm_scope)
+                eff = _more_restrictive_scope(eff, fm_scope)
+        return eff
 
     def _record_scope_locked(self, logical_key: str, scope_id: ScopeId, payload: bytes) -> None:
         scopes = self._load_scope_map_locked()
@@ -825,6 +955,12 @@ class GitPlainStore:
                     scope_id = SCOPE_LOCAL_PRIVATE
                 else:
                     scope_id = self._apply_mount_scope_floor(recorded)
+                stream_floor = self._infer_stream_scope(rel_posix)
+                if stream_floor is not None:
+                    scope_id = _more_restrictive_scope(scope_id, stream_floor)
+                epic_floor = self._infer_parent_epic_scope(rel_posix)
+                if epic_floor is not None:
+                    scope_id = _more_restrictive_scope(scope_id, epic_floor)
             else:
                 scope_id = self._native_scope_for_rel(rel_posix, scope_head)
             if not viewer.can_see(scope_id):
@@ -849,8 +985,16 @@ class GitPlainStore:
             recorded = self._load_scope_map_locked().get(ref.logical_key)
         if recorded is not None:
             if _is_local_private_rel(ref.logical_key) and recorded in (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE):
-                return SCOPE_LOCAL_PRIVATE
-            return self._apply_mount_scope_floor(recorded)
+                scope_id = SCOPE_LOCAL_PRIVATE
+            else:
+                scope_id = self._apply_mount_scope_floor(recorded)
+            stream_floor = self._infer_stream_scope(ref.logical_key)
+            if stream_floor is not None:
+                scope_id = _more_restrictive_scope(scope_id, stream_floor)
+            epic_floor = self._infer_parent_epic_scope(ref.logical_key)
+            if epic_floor is not None:
+                scope_id = _more_restrictive_scope(scope_id, epic_floor)
+            return scope_id
         return self._native_scope_for_rel(ref.logical_key, data)
 
     def _read_internal(

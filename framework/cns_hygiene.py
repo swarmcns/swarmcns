@@ -911,43 +911,17 @@ def audit_backlog_hygiene(
             if is_non_posix
             else cns_backlog._read_epic_meta_dict(ep, em)
         )
-        ep_vis_raw = ep_meta.get("visibility")
-        ep_vis_norm = str(ep_vis_raw or "").strip().lower() if ep_vis_raw is not True else "private"
-        ep_explicit_scope = str(ep_meta.get("scope_id") or "").strip().lower()
-        ep_priv_raw = ep_meta.get("private")
-        ep_is_priv_raw = ep_meta.get("is_private")
-        ep_meta_is_priv = bool(
-            ep_priv_raw is True
-            or (isinstance(ep_priv_raw, str) and ep_priv_raw.strip().lower() in ("true", "yes", "1"))
-            or ep_is_priv_raw is True
-            or (isinstance(ep_is_priv_raw, str) and ep_is_priv_raw.strip().lower() in ("true", "yes", "1"))
-            or ep_vis_raw is True
-            or ep_vis_norm in ("private", "local_private")
-            or ep_explicit_scope == cs.SCOPE_LOCAL_PRIVATE
-        )
-        ep_is_priv = bool(
-            cns_backlog._is_epic_in_private_partition(
-                ep,
-                repo_root=root,
-                policy=policy,
-                configured_streams=configured_streams,
-            )
-            or ep_meta_is_priv
+        ep_is_priv, ep_scope = cns_backlog._resolve_epic_effective_scope(
+            ep,
+            ep_meta,
+            repo_root=root,
+            policy=policy,
+            configured_streams=configured_streams,
+            streams_mod=_cns_streams,
         )
         # Never tokenize or retain private epics unless caller explicitly enabled BOTH flags.
-        if ep_is_priv and not show_private:
+        if (ep_is_priv or ep_scope != cs.SCOPE_PUBLIC) and not show_private:
             continue
-        ep_scope = _cns_streams._derive_item_scope_id(
-            explicit_scope=ep_meta.get("scope_id"),
-            visibility=ep_meta.get("visibility"),
-            is_private=ep_is_priv,
-        )
-        if ep_meta_is_priv and ep_scope in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
-            ep_scope = cs.SCOPE_LOCAL_PRIVATE
-        elif ep_is_priv and ep_scope == cs.SCOPE_PUBLIC:
-            ep_scope = cs.SCOPE_LOCAL_PRIVATE
-        elif ep_vis_norm in ("repo_private", "tracked") and ep_scope == cs.SCOPE_PUBLIC:
-            ep_scope = cs.SCOPE_REPO_PRIVATE
         try:
             if not eff_viewer.can_see(cs.validate_scope_id(ep_scope)):
                 continue
@@ -981,11 +955,14 @@ def audit_backlog_hygiene(
                     continue
             if c.error:
                 continue
-            c_is_priv = cns_backlog._is_card_in_private_partition(
-                ep_is_priv,
-                c,
-                policy=policy,
-                repo_root=root,
+            c_is_priv = bool(
+                ep_scope != cs.SCOPE_PUBLIC
+                or cns_backlog._is_card_in_private_partition(
+                    ep_is_priv,
+                    c,
+                    policy=policy,
+                    repo_root=root,
+                )
             )
             c_meta = c.meta if isinstance(getattr(c, "meta", None), dict) else {}
             c_vis_raw = c_meta.get("visibility")
@@ -1032,13 +1009,14 @@ def audit_backlog_hygiene(
             else:
                 pub_cards[cid] = c
 
-        if not ep_is_priv:
+        ep_non_public = bool(ep_is_priv or ep_scope != cs.SCOPE_PUBLIC)
+        if not ep_non_public:
             public_dep_cards_by_epic[ep.name] = pub_cards
             if matches_filter:
                 epic_status_by_name[ep.name] = ep_status_val
                 public_epics.append(ep)
                 public_cards_by_epic[ep.name] = pub_cards
-        if show_private and (ep_is_priv or priv_cards):
+        if show_private and (ep_non_public or priv_cards):
             private_dep_cards_by_epic[ep.name] = priv_cards
             if matches_filter:
                 epic_status_by_name[ep.name] = ep_status_val

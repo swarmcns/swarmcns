@@ -1980,7 +1980,17 @@ def collect_private_board_scope(
             priv_rel_paths.add(rel_ep)
 
     for s_def in all_cfg_streams:
-        if not bool(s_def.get("private")):
+        s_vis_raw = s_def.get("_normalized_visibility")
+        if s_vis_raw is None:
+            s_vis_raw = s_def.get("visibility")
+        s_vis = str(s_vis_raw or "").strip().lower() if s_vis_raw is not True else "private"
+        s_scope = str(s_def.get("scope_id") or "").strip().lower()
+        is_non_public_stream = bool(
+            s_def.get("private")
+            or s_vis in ("private", "local_private", "repo_private", "tracked")
+            or (s_scope and s_scope != "public")
+        )
+        if not is_non_public_stream:
             continue
         raw_cands = list(_eos_priv._stream_paths(s_def, root))
         if s_def.get("epic_dir"):
@@ -2026,10 +2036,23 @@ def collect_private_board_scope(
         ep_meta_dir = cns_config.resolve_epic_meta_dir(ep_res)
         epic_md = ep_meta_dir / "EPIC.md"
         ep_fm, _ = _eos_priv._split_card_front_matter(epic_md) if epic_md.is_file() else ({}, "")
+        ep_owning = _eos_priv._resolve_stream_for_epic(ep_res, root, all_cfg_streams)
+        ep_st_vis_raw = (ep_owning or {}).get("_normalized_visibility")
+        if ep_st_vis_raw is None:
+            ep_st_vis_raw = (ep_owning or {}).get("visibility")
+        ep_st_vis = str(ep_st_vis_raw or "").strip().lower() if ep_st_vis_raw is not True else "private"
+        ep_st_scope = str((ep_owning or {}).get("scope_id") or "").strip().lower()
+        ep_vis_raw = str(ep_fm.get("visibility") or "").strip().lower() if ep_fm.get("visibility") is not True else "private"
+        ep_scope_raw = str(ep_fm.get("scope_id") or "").strip().lower()
         ep_private = (
             ep_res in priv_epic_dirs
             or _eos_priv.is_epic_in_private_stream(root, ep_res)
             or _is_epic_meta_private(ep_fm)
+            or ep_vis_raw in ("private", "local_private", "repo_private", "tracked")
+            or bool(ep_scope_raw and ep_scope_raw != "public")
+            or bool((ep_owning or {}).get("private"))
+            or ep_st_vis in ("private", "local_private", "repo_private", "tracked")
+            or bool(ep_st_scope and ep_st_scope != "public")
         )
         if ep_private:
             _register_priv_epic_dir(ep_res)
@@ -2046,10 +2069,19 @@ def collect_private_board_scope(
             cid = cf.stem
             uid = f"{ep_res.name}/{cid}"
             cfm, _ = _eos_priv._split_card_front_matter(cf)
-            c_private = ep_private or _eos_priv.card_matches_private_policy(
-                card_meta=cfm,
-                policy=policy,
-                repo_root=root,
+            c_scope_val = _derive_item_scope_id(
+                explicit_scope=cfm.get("scope_id"),
+                visibility=cfm.get("visibility"),
+                is_private=bool(cfm.get("private") or cfm.get("is_private")),
+            )
+            c_private = (
+                ep_private
+                or c_scope_val != "public"
+                or _eos_priv.card_matches_private_policy(
+                    card_meta=cfm,
+                    policy=policy,
+                    repo_root=root,
+                )
             )
             if c_private:
                 priv_card_uids.add(uid)

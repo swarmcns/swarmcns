@@ -661,9 +661,14 @@ def _rewrite_front_matter_lines(
         if m and m.group(1) in remaining:
             key = m.group(1)
             val = remaining.pop(key)
-            # Consume any multi-line indented continuation belonging to this key
+            # Consume any multi-line continuation (indented or zero-indent YAML sequence) belonging to this key
             j = i + 1
-            while j < n and (fm_lines[j].startswith(" ") or fm_lines[j].startswith("\t")):
+            rhs_empty = not m.group(2).strip()
+            while j < n and (
+                fm_lines[j].startswith(" ")
+                or fm_lines[j].startswith("\t")
+                or (rhs_empty and (fm_lines[j].startswith("- ") or fm_lines[j].rstrip() == "-"))
+            ):
                 j += 1
             if val is None and key not in _REQUIRED_NULLABLE_KEYS:
                 i = j
@@ -1105,43 +1110,17 @@ def run_bulk_card_operation(
                 ep_meta = _read_epic_meta_non_posix(ep, root, em, store=eff_store, viewer=eff_viewer)
         else:
             ep_meta = cns_backlog._read_epic_meta_dict(ep, em)
-        ep_vis_raw = ep_meta.get("visibility")
-        ep_vis_norm = str(ep_vis_raw or "").strip().lower() if ep_vis_raw is not True else "private"
-        ep_explicit_scope = str(ep_meta.get("scope_id") or "").strip().lower()
-        ep_priv_raw = ep_meta.get("private")
-        ep_is_priv_raw = ep_meta.get("is_private")
-        ep_meta_is_priv = bool(
-            ep_priv_raw is True
-            or (isinstance(ep_priv_raw, str) and ep_priv_raw.strip().lower() in ("true", "yes", "1"))
-            or ep_is_priv_raw is True
-            or (isinstance(ep_is_priv_raw, str) and ep_is_priv_raw.strip().lower() in ("true", "yes", "1"))
-            or ep_vis_raw is True
-            or ep_vis_norm in ("private", "local_private")
-            or ep_explicit_scope == cs.SCOPE_LOCAL_PRIVATE
-        )
-        ep_is_priv = bool(
-            cns_backlog._is_epic_in_private_partition(
-                ep,
-                repo_root=root,
-                policy=policy,
-                configured_streams=configured_streams,
-            )
-            or ep_meta_is_priv
+        ep_is_priv, ep_scope = cns_backlog._resolve_epic_effective_scope(
+            ep,
+            ep_meta,
+            repo_root=root,
+            policy=policy,
+            configured_streams=configured_streams,
+            streams_mod=_cns_streams,
         )
         if ep_is_priv and not include_private:
             skipped_private_count += 1
             continue
-        ep_scope = _cns_streams._derive_item_scope_id(
-            explicit_scope=ep_meta.get("scope_id"),
-            visibility=ep_meta.get("visibility"),
-            is_private=ep_is_priv,
-        )
-        if ep_meta_is_priv and ep_scope in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
-            ep_scope = cs.SCOPE_LOCAL_PRIVATE
-        elif ep_is_priv and ep_scope == cs.SCOPE_PUBLIC:
-            ep_scope = cs.SCOPE_LOCAL_PRIVATE
-        elif ep_vis_norm in ("repo_private", "tracked") and ep_scope == cs.SCOPE_PUBLIC:
-            ep_scope = cs.SCOPE_REPO_PRIVATE
         try:
             if not eff_viewer.can_see(cs.validate_scope_id(ep_scope)):
                 skipped_private_count += 1

@@ -815,7 +815,16 @@ def compile_replay_bundle(
     excluded_card_ids: set[str] = set()
 
     for s in configured_streams:
-        is_priv_s = bool(s.get("private", False))
+        s_vis_raw = s.get("_normalized_visibility")
+        if s_vis_raw is None:
+            s_vis_raw = s.get("visibility")
+        s_vis_norm = str(s_vis_raw or "").strip().lower() if s_vis_raw is not True else "private"
+        s_scope_raw = str(s.get("scope_id") or "").strip().lower()
+        is_priv_s = bool(
+            s.get("private", False)
+            or s_vis_norm in ("private", "local_private", "repo_private", "tracked")
+            or (s_scope_raw and s_scope_raw != "public")
+        )
         s_cat = str(s.get("category") or "").strip().lower()
         s_id = str(s.get("id") or "").strip()
         is_ops_s = s_cat == "ops" or s_id.lower() == "ops"
@@ -870,7 +879,16 @@ def compile_replay_bundle(
         ep_id = ep_dir.name
         owning_stream = cns_privacy._resolve_stream_for_epic(ep_dir, resolved_root, configured_streams)
         ep_fm, _ = _parse_front_matter(cns_config.resolve_epic_meta_dir(ep_dir) / "EPIC.md")
-        ep_vis_raw = str(ep_fm.get("visibility") or "").strip().lower()
+        st_vis_raw = (owning_stream or {}).get("_normalized_visibility")
+        if st_vis_raw is None:
+            st_vis_raw = (owning_stream or {}).get("visibility")
+        st_vis_norm = str(st_vis_raw or "").strip().lower() if st_vis_raw is not True else "private"
+        st_is_lp = bool((owning_stream or {}).get("private", False)) or st_vis_norm in ("private", "local_private")
+        st_is_rp = st_vis_norm in ("repo_private", "tracked")
+        st_scope_raw = str((owning_stream or {}).get("scope_id") or "").strip()
+
+        ep_vis_raw = str(ep_fm.get("visibility") or "").strip().lower() if ep_fm.get("visibility") is not True else "private"
+        ep_vis_eff = ep_vis_raw or st_vis_norm
         ep_cat = str(
             (owning_stream or {}).get("category")
             or ep_fm.get("category")
@@ -880,10 +898,14 @@ def compile_replay_bundle(
 
         is_priv_ep = (
             cns_privacy.is_epic_in_private_stream(resolved_root, ep_dir)
-            or ep_vis_raw == "private"
+            or st_is_lp
+            or st_is_rp
+            or ep_vis_eff in ("private", "local_private", "repo_private", "tracked")
+            or bool(st_scope_raw and st_scope_raw.lower() != "public")
             or bool(ep_fm.get("private"))
+            or bool(ep_fm.get("is_private"))
             or cns_privacy.card_matches_private_policy(
-                visibility=ep_vis_raw or None,
+                visibility=ep_vis_eff or None,
                 stream_id=ep_stream_id or None,
                 stream_category=ep_cat or None,
                 tags=ep_fm.get("tags") if isinstance(ep_fm.get("tags"), list) else None,
@@ -896,8 +918,10 @@ def compile_replay_bundle(
         ep_mod_t = "ops" if is_ops_ep else "core"
         is_ep_lp = (
             cns_privacy.is_epic_in_private_stream(resolved_root, ep_dir)
+            or st_is_lp
             or ep_vis_raw in ("private", "local_private")
             or bool(ep_fm.get("private"))
+            or bool(ep_fm.get("is_private"))
             or cns_privacy.card_has_local_private_policy(
                 ep_fm,
                 resolved_root,
@@ -908,10 +932,19 @@ def compile_replay_bundle(
             )
         )
         ep_scope_id = streams._derive_item_scope_id(
-            explicit_scope=ep_fm.get("scope_id"),
-            visibility=ep_vis_raw or ("local_private" if is_ep_lp else "public"),
+            explicit_scope=ep_fm.get("scope_id") or (st_scope_raw or None),
+            visibility=ep_vis_eff or ("local_private" if is_ep_lp else "public"),
             is_private=is_ep_lp,
         )
+        if is_ep_lp and ep_scope_id in ("public", "repo_private"):
+            ep_scope_id = "local_private"
+        elif st_is_rp and ep_scope_id == "public":
+            ep_scope_id = "repo_private"
+        if st_scope_raw and st_scope_raw.lower() != "public":
+            if ep_scope_id == "public":
+                ep_scope_id = st_scope_raw
+            elif ep_scope_id == "repo_private" and st_scope_raw.lower() not in ("public", "repo_private"):
+                ep_scope_id = st_scope_raw
         if evaluate_replay_export_filter(
             ep_vis, "card_transition", ep_mod_t, bool(include_cost), viewer=eff_viewer, scope_id=ep_scope_id
         ) != "include_event":
@@ -942,8 +975,10 @@ def compile_replay_bundle(
             c_cat = str(card.opt("category") or ep_cat or "").strip().lower()
             c_stream = str(card.opt("stream") or ep_stream_id or "").strip().lower()
             c_priv = (
-                c_vis_raw == "private"
+                is_priv_ep
+                or c_vis_raw in ("private", "local_private", "repo_private", "tracked")
                 or bool(card.meta.get("private"))
+                or bool(card.meta.get("is_private"))
                 or cns_privacy.card_matches_private_policy(
                     card_meta=card.meta,
                     stream_id=c_stream or None,
@@ -971,6 +1006,8 @@ def compile_replay_bundle(
                 visibility=c_vis_raw or ("local_private" if c_is_lp else "public"),
                 is_private=c_is_lp,
             )
+            if c_is_lp and c_scope_id in ("public", "repo_private"):
+                c_scope_id = "local_private"
             if c_scope_id == "public" and ep_scope_id != "public":
                 c_scope_id = ep_scope_id
             elif c_scope_id == "repo_private" and ep_scope_id not in ("public", "repo_private"):
