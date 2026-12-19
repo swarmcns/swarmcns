@@ -718,6 +718,18 @@ def resolve_triage_inbox_epic_dir(repo_root: Path | str) -> Path:
                 return _assert_safe_repo_subpath(root, Path(raw_p), label=f"inbox.{key}")
 
     local_dir = cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local")
+    if local_dir.name == ".cns-local" and not (local_dir / "streams" / "inbox").exists():
+        legacy_dir = root / ".eos-local"
+        if legacy_dir.is_dir() and not legacy_dir.is_symlink():
+            try:
+                ignored = cns_privacy._git_check_ignored(
+                    root,
+                    [".cns-local/streams/inbox", ".eos-local/streams/inbox"],
+                )
+            except Exception:
+                ignored = set()
+            if ".cns-local/streams/inbox" not in ignored and ".eos-local/streams/inbox" in ignored:
+                local_dir = legacy_dir
     return _assert_safe_repo_subpath(root, local_dir / "streams" / "inbox", label="triage_inbox default")
 
 
