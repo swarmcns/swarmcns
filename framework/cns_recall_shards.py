@@ -2950,15 +2950,29 @@ def ingest_store_into_shards(
 
             actual_scope = _clamp_scope_with_floor(res.scope_id, eff_scope_floor, eff_lattice)
             if actual_scope != sc:
-                # Monotonic read-vs-list_refs guard: read() may narrow or fail-closed, never broaden list_refs()'s scope.
-                if actual_scope == SCOPE_LOCAL_PRIVATE or sc == SCOPE_LOCAL_PRIVATE:
-                    actual_scope = SCOPE_LOCAL_PRIVATE
+                # Monotonic read-vs-list_refs guard: read() may narrow core -> stricter core or
+                # core (public/repo_private) -> isolated (mount:*/tenant:*/stream:*), never broaden
+                # list_refs()'s scope, and never cross-route incomparable isolated scopes into local_private.
+                _core_tiers = (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE, SCOPE_LOCAL_PRIVATE)
+                sc_isolated = sc not in _core_tiers
+                act_isolated = actual_scope not in _core_tiers
+                if sc in (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE) and act_isolated:
+                    pass
+                elif sc_isolated and actual_scope in (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE):
+                    actual_scope = sc
                 elif eff_lattice.leq(sc, actual_scope):
                     pass
                 elif eff_lattice.leq(actual_scope, sc):
                     actual_scope = sc
                 else:
-                    actual_scope = SCOPE_LOCAL_PRIVATE
+                    if prev is not None:
+                        provider.evict_doc_all_tables(
+                            sc, prev["doc_id"], ref_uri=ref_uri, card_path=prev.get("card_path"), mode=mode
+                        )
+                        evicted += 1
+                        evicted_uris.add(ref_uri)
+                        scope_modified = True
+                    continue
             if actual_scope != sc:
                 # Artifact changed scope mid-read; evict stale entry from old scope
                 if prev is not None:

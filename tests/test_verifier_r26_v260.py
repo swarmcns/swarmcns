@@ -384,3 +384,70 @@ def test_p1_r27_1_non_markdown_children_under_policy_clamped_epic(tmp_path: Path
         assert cns_recall.query_recall(repo, tok, viewer=v_lp, exclude_private=False, refresh=False, shard_provider=sp).get("anchors"), (
             f"{tok} missing for local_private via shards"
         )
+
+
+def test_p1_r28_1_isolated_scope_narrowing_and_incomparable_conflict_in_shards(tmp_path: Path) -> None:
+    """P1-R28-1: public->mount:vault narrows into mount:vault (not local_private), and incomparable conflicts fail closed."""
+    repo = _make_r12_b_repo(tmp_path)
+    sp = cns_recall_shards.SqliteRecallShardProvider(repo)
+    v_all = cns_storage.ViewerContext.create("all", visible=frozenset({"public", "repo_private", "local_private", "mount:vault", "mount:other"}))
+    v_lp = cns_storage.ViewerContext.local_cli()
+    v_mnt = cns_storage.ViewerContext.create("mnt", visible=frozenset({"public", "mount:vault"}))
+
+    class _FakeNarrowStore:
+        backend_id = "fake_narrow"
+        mount_id = "default"
+        default_scope = "public"
+
+        def capabilities(self):
+            return cns_storage.StoreCapabilities(backend_id="fake_narrow")
+
+        def list_refs(self, prefix: str = "", *, viewer=None, recursive: bool = True):
+            return [
+                cns_storage.ArtifactEntry(
+                    ref=cns_storage.ObjRef(backend="fake_narrow", mount="default", logical_key="specs/m1.md"),
+                    scope_id="public",
+                    content_hash="h1",
+                    version_token="v1",
+                ),
+                cns_storage.ArtifactEntry(
+                    ref=cns_storage.ObjRef(backend="fake_narrow", mount="default", logical_key="specs/m2.md"),
+                    scope_id="mount:vault",
+                    content_hash="h2",
+                    version_token="v2",
+                ),
+            ]
+
+        def read(self, ref, *, viewer=None):
+            if ref.logical_key == "specs/m1.md":
+                return cns_storage.Readable(
+                    ref=ref,
+                    scope_id="mount:vault",
+                    meta=cns_storage.ArtifactMeta(ref=ref, scope_id="mount:vault", content_hash="h1", version_token="v1"),
+                    content=b"# Vault Doc\nTOK_R28_VAULT_NARROW\n",
+                    content_hash="h1",
+                    version_token="v1",
+                )
+            return cns_storage.Readable(
+                ref=ref,
+                scope_id="mount:other",
+                meta=cns_storage.ArtifactMeta(ref=ref, scope_id="mount:other", content_hash="h2", version_token="v2"),
+                content=b"# Conflict Doc\nTOK_R28_INCOMP_CONFLICT\n",
+                content_hash="h2",
+                version_token="v2",
+            )
+
+    res = cns_recall_shards.ingest_store_into_shards(
+        _FakeNarrowStore(),
+        sp,
+        viewer=v_all,
+        mount_id="default",
+        backend_id="fake_narrow",
+        force_full=True,
+    )
+    assert "mount:vault" in res["scopes_touched"]
+    assert "local_private" not in res["scopes_touched"]
+    assert not (cns_recall.query_recall(repo, "TOK_R28_VAULT_NARROW", viewer=v_lp, exclude_private=False, refresh=False, shard_provider=sp).get("anchors") or [])
+    assert cns_recall.query_recall(repo, "TOK_R28_VAULT_NARROW", viewer=v_mnt, exclude_private=False, refresh=False, shard_provider=sp).get("anchors")
+    # Incomparable mount:vault vs mount:other must NOT leak into local_private or mount:other
+    assert not (cns_recall.query_recall(repo, "TOK_R28_INCOMP_CONFLICT", viewer=v_all, exclude_private=False, refresh=False, shard_provider=sp).get("anchors") or [])

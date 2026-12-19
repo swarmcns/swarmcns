@@ -4429,6 +4429,21 @@ def _collect_repo_snapshot_impl(
             if _cs_git_sc_ing is None:
                 import cns_storage_git as _cs_git_sc_ing
             ep_scope_id = _cs_git_sc_ing._more_restrictive_scope(ep_scope_id, ep_sc_floor)
+        if ep_scope_id in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE) and epic_meta:
+            sanitized_ep_meta = dict(epic_meta)
+            raw_ep_vis = sanitized_ep_meta.get("visibility")
+            if isinstance(raw_ep_vis, str):
+                ev_low = raw_ep_vis.strip().lower()
+                if ev_low.startswith(("mount:", "tenant:", "stream:")) and cs.is_valid_scope_id(ev_low):
+                    sanitized_ep_meta.pop("visibility", None)
+            if _eos_priv.card_has_local_private_policy(
+                sanitized_ep_meta,
+                root,
+                epic_root=resolved,
+                policy=privacy_policy,
+            ):
+                ep_scope_id = cs.SCOPE_LOCAL_PRIVATE
+                eff_is_private = True
         if not eff_viewer.can_see(ep_scope_id):
             return 0
         ep_output_private = bool(eff_is_private) or (

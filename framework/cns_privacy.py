@@ -1493,8 +1493,13 @@ def _explain_private_policy_match(
         *[str(t).strip().lower() for t in (eff_policy.get("force_private_tags") or []) if str(t).strip()],
         *builtin_tags,
     ]
-    if isinstance(eff_tags, (list, tuple)):
-        for raw_tag in eff_tags:
+    tag_items: list[Any] = []
+    if isinstance(eff_tags, str):
+        tag_items = [t.strip() for t in eff_tags.split(",") if t.strip()]
+    elif isinstance(eff_tags, (list, tuple)):
+        tag_items = list(eff_tags)
+    if tag_items:
+        for raw_tag in tag_items:
             t_low = str(raw_tag or "").strip().lower()
             if not t_low:
                 continue

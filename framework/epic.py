@@ -17885,12 +17885,27 @@ def _filter_presence_for_privacy(
 
 def _resolve_cli_repo_root(repo_arg: Path | None) -> Path:
     script_dir = Path(__file__).resolve().parent
-    script_repo = find_repo_root(script_dir)
+    is_global_runtime = script_dir.name in ("framework", "trusted", "_framework")
+    if not is_global_runtime:
+        try:
+            g_home = cns_trust.global_eos_home().resolve()
+            if script_dir == g_home or g_home in script_dir.parents:
+                is_global_runtime = True
+        except OSError:
+            pass
+    script_repo = None if is_global_runtime else find_repo_root(script_dir)
     if repo_arg is not None:
         return repo_arg.expanduser().resolve()
-    if script_dir.name != "framework" and script_repo is not None:
+    if script_repo is not None:
         return script_repo
-    return find_repo_root(Path.cwd().resolve()) or script_repo or Path.cwd().resolve()
+    cwd_repo = find_repo_root(Path.cwd().resolve())
+    if cwd_repo is not None:
+        return cwd_repo
+    if script_dir.name == "framework":
+        fw_repo = find_repo_root(script_dir)
+        if fw_repo is not None:
+            return fw_repo
+    return Path.cwd().resolve()
 
 
 def _iter_repo_epics_for_board(repo_root: Path) -> list[Epic]:
@@ -25207,13 +25222,12 @@ def main(argv: list[str] | None = None) -> int:
                     allow_repo_override = False
                 else:
                     cwd_res = Path.cwd().resolve()
-                    if (
-                        _eos_mcp._is_plugin_install_dir(cwd_res)
-                        or _eos_mcp._find_workspace_repo_root(cwd_res) is None
-                    ):
-                        repo_root = cwd_res
-                    else:
-                        repo_root = _resolve_cli_repo_root(None)
+                    ws_root = (
+                        None
+                        if _eos_mcp._is_plugin_install_dir(cwd_res)
+                        else _eos_mcp._find_workspace_repo_root(cwd_res)
+                    )
+                    repo_root = ws_root if ws_root is not None else cwd_res
                     allow_repo_override = args.profile != "inbox_only"
                 return _eos_mcp.serve_stdio(
                     repo_root,

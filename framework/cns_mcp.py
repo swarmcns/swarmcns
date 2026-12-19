@@ -3103,8 +3103,18 @@ def _card_has_local_private_policy(
     epic_root: Path | None = None,
 ) -> bool:
     """Return True when card metadata triggers a local_private policy rule (not merely repo_private or mount:*)."""
+    sanitized = card_meta
+    if isinstance(card_meta, Mapping):
+        sanitized = dict(card_meta)
+        raw_vis = sanitized.get("visibility")
+        if isinstance(raw_vis, str):
+            v_low = raw_vis.strip().lower()
+            if v_low.startswith(("mount:", "tenant:", "stream:")):
+                cs = streams_mod._storage_spi()
+                if cs.is_valid_scope_id(v_low):
+                    sanitized.pop("visibility", None)
     return cns_privacy.card_has_local_private_policy(
-        card_meta, repo_root, epic_root=epic_root
+        sanitized, repo_root, epic_root=epic_root
     )
 
 
@@ -3319,6 +3329,9 @@ def _epic_scope_info(
     ep_sidecar_sc = _sidecar_scope_for_epic(repo_root, ep_or_root, eff_sidecar_map)
     if ep_sidecar_sc is not None:
         ep_scope = _narrow_card_scope(ep_scope, ep_sidecar_sc)
+    if ep_scope in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE) and ep_fm:
+        if _card_has_local_private_policy(ep_fm, repo_root, epic_root=ep_root):
+            ep_scope = cs.SCOPE_LOCAL_PRIVATE
     return (bool(ep_priv or ep_scope != cs.SCOPE_PUBLIC), ep_scope)
 
 
@@ -3460,8 +3473,13 @@ def _tool_overview(
     for e in epics_list:
         rel_p = str(e.get("rel_path") or "").strip()
         ep_dir = (server.repo_root / rel_p).resolve() if rel_p else server.repo_root
+        ep_info_priv, ep_info_scope = (False, "public")
+        if rel_p and ep_dir.is_dir():
+            ep_info_priv, ep_info_scope = _epic_scope_info(server.repo_root, ep_dir)
+        eff_ep_scope = _narrow_card_scope(str(e.get("scope_id") or "public"), ep_info_scope)
         is_priv_ep = (
             bool(e.get("private"))
+            or ep_info_priv
             or _is_private_path_or_epic_ref(e.get("id"), private_epic_ids, private_rel_prefixes)
             or _is_private_path_or_epic_ref(rel_p, private_epic_ids, private_rel_prefixes)
             or cns_privacy.is_epic_in_private_stream(server.repo_root, ep_dir)
@@ -3472,7 +3490,7 @@ def _tool_overview(
             is_private_stream=is_priv_ep,
             exclude_private_requested=exclude_private_req,
             viewer=eff_viewer,
-            item_scope=e.get("scope_id"),
+            item_scope=eff_ep_scope,
         )
         if ep_gate == "filter_private":
             if e.get("id"):
@@ -14564,6 +14582,7 @@ def _is_under_global_plugin_or_cli_home(resolved: Path) -> bool:
         home_roots.append(cns_trust.global_eos_home().resolve())
     except OSError:
         pass
+    user_home: Path | None = None
     try:
         user_home = Path.home().resolve()
         home_roots.extend(
@@ -14574,6 +14593,7 @@ def _is_under_global_plugin_or_cli_home(resolved: Path) -> bool:
                 user_home / ".claude" / "plugins",
                 user_home / ".cursor" / "plugins",
                 user_home / ".codex" / "plugins",
+                user_home / ".config" / "opencode",
             ]
         )
     except OSError:
@@ -14585,6 +14605,15 @@ def _is_under_global_plugin_or_cli_home(resolved: Path) -> bool:
             base_res = base
         if resolved == base_res or base_res in resolved.parents:
             return True
+    if user_home is not None:
+        try:
+            cfg_home = (user_home / ".config").resolve()
+            if (resolved == cfg_home or cfg_home in resolved.parents) and (
+                (resolved / ".cns-plugin.json").is_file() or (resolved / ".eos-plugin.json").is_file()
+            ):
+                return True
+        except OSError:
+            pass
     return False
 
 
@@ -14647,6 +14676,19 @@ def _parse_file_uri_to_path(uri: Any) -> Path | None:
     return Path(decoded)
 
 
+def _is_explicit_home_cns_repo(home_path: Path) -> bool:
+    return any(
+        (home_path / a / b).exists()
+        for a, b in (
+            ("specs", "CNS_HOME.md"),
+            ("specs", "EOS_HOME.md"),
+            ("cns", "cns_repo_config.yaml"),
+            ("eos", "cns_repo_config.yaml"),
+            ("eos", "eos_repo_config.yaml"),
+        )
+    )
+
+
 def _find_workspace_repo_root(resolved: Path, *, _check_plugin: bool = True) -> Path | None:
     """Locate the enclosing Git or SwarmCNS repo root without accidentally latching onto a home dotfiles repo."""
     home_resolved: Path | None = None
@@ -14669,23 +14711,13 @@ def _find_workspace_repo_root(resolved: Path, *, _check_plugin: bool = True) -> 
             # Guard against a dotfiles `.git` directly in `$HOME` hijacking arbitrary subdirectories unless
             # `$HOME` itself is explicitly initialized as a SwarmCNS repo.
             if home_resolved is not None and found_res == home_resolved:
-                explicit_home_cns = any(
-                    (found_res / a / b).exists()
-                    for a, b in (
-                        ("specs", "CNS_HOME.md"),
-                        ("specs", "EOS_HOME.md"),
-                        ("cns", "cns_repo_config.yaml"),
-                        ("eos", "cns_repo_config.yaml"),
-                        ("eos", "eos_repo_config.yaml"),
-                    )
-                )
-                if explicit_home_cns:
-                    return found_res
-            else:
-                return found_res
+                return found_res if _is_explicit_home_cns_repo(found_res) else None
+            return found_res
 
     if _has_direct_repo_marker(resolved):
         if str(resolved) not in _DISALLOWED_REPO_ROOTS and resolved != resolved.parent:
+            if home_resolved is not None and resolved == home_resolved and not _is_explicit_home_cns_repo(resolved):
+                return None
             return resolved
     return None
 
@@ -14787,15 +14819,20 @@ class CnsMcpServer:
             and self.caller_identity is None
         )
         self._repo_unresolved: bool = False
-        if self.allow_repo_override and (
-            _is_plugin_install_dir(resolved_root)
-            or _find_workspace_repo_root(resolved_root) is None
-        ):
-            env_repo = _resolve_workspace_env_repo()
-            if env_repo is not None:
-                resolved_root = env_repo
+        if self.allow_repo_override:
+            ws_root = (
+                None
+                if _is_plugin_install_dir(resolved_root)
+                else _find_workspace_repo_root(resolved_root)
+            )
+            if ws_root is not None:
+                resolved_root = ws_root
             else:
-                self._repo_unresolved = True
+                env_repo = _resolve_workspace_env_repo()
+                if env_repo is not None:
+                    resolved_root = env_repo
+                else:
+                    self._repo_unresolved = True
         self.repo_root = resolved_root
         self.stderr = stderr if stderr is not None else sys.stderr
         self.initialized = False
@@ -15298,10 +15335,11 @@ class CnsMcpServer:
 
     def _handle_resources_read(self, params: dict[str, Any]) -> dict[str, Any]:
         if self._repo_unresolved:
+            dir_kind = "plugin directory" if _is_plugin_install_dir(self.repo_root) else "non-repository directory"
             raise _JsonRpcError(
                 -32602,
                 (
-                    f"SwarmCNS MCP server started in plugin directory {str(self.repo_root)!r} "
+                    f"SwarmCNS MCP server started in {dir_kind} {str(self.repo_root)!r} "
                     "without an active workspace repository (launch with --repo / CNS_REPO or provide MCP roots)."
                 ),
             )
@@ -15375,10 +15413,11 @@ class CnsMcpServer:
 
     def _handle_prompts_get(self, params: dict[str, Any]) -> dict[str, Any]:
         if self._repo_unresolved:
+            dir_kind = "plugin directory" if _is_plugin_install_dir(self.repo_root) else "non-repository directory"
             raise _JsonRpcError(
                 -32602,
                 (
-                    f"SwarmCNS MCP server started in plugin directory {str(self.repo_root)!r} "
+                    f"SwarmCNS MCP server started in {dir_kind} {str(self.repo_root)!r} "
                     "without an active workspace repository (launch with --repo / CNS_REPO or provide MCP roots)."
                 ),
             )

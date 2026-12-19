@@ -646,3 +646,47 @@ def test_p1_r27_2_policy_private_tags_redacted_in_cli_and_mcp_even_with_duplicat
     assert "crm-secret-holder" not in blob_mcp
     assert "secret_crm.py" not in blob_mcp
     assert any("details redacted" in w for w in mcp_res.get("warnings") or [])
+
+
+def test_p1_r28_2_mcp_epic_scope_info_clamps_policy_private_epic_and_scalar_tags(
+    tmp_path: Path,
+) -> None:
+    """P1-R28-2: EPIC.md with tags:[crm] (or scalar tags: crm) is hidden from public MCP overview and cns_claim."""
+    repo = _init_repo(tmp_path)
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "privacy:\n  repo_posture: public\n",
+        encoding="utf-8",
+    )
+    ep_dir, ep = _create_epic(repo, "EPIC_010_CRM")
+    epic_md = ep_dir / "_cns" / "EPIC.md"
+    epic_md.write_text(
+        epic_md.read_text(encoding="utf-8").replace("---\n", "---\nscope_id: public\ntags: crm\n", 1),
+        encoding="utf-8",
+    )
+    _create_card(ep, "S1-01", owns_paths=["src/pkg/secret_crm.py"])
+
+    is_priv, ep_sc = cns_mcp._epic_scope_info(repo, ep)
+    assert is_priv is True
+    assert ep_sc == cns_storage.SCOPE_LOCAL_PRIVATE
+
+    srv = cns_mcp.CnsMcpServer(repo, profile="full", allowed_scopes={"public"})
+    ov_resp = srv.handle_message(
+        {"jsonrpc": "2.0", "id": 81, "method": "tools/call", "params": {"name": "cns_overview", "arguments": {}}}
+    )
+    assert ov_resp is not None and not ov_resp["result"].get("isError")
+    assert "EPIC_010_CRM" not in ov_resp["result"]["content"][0]["text"]
+
+    cl_resp = srv.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 82,
+            "method": "tools/call",
+            "params": {
+                "name": "cns_claim",
+                "arguments": {"epic": "EPIC_010_CRM", "card_id": "S1-01", "agent": "pub-agent"},
+            },
+        }
+    )
+    assert cl_resp is not None and cl_resp["result"].get("isError") is True
+    cl_payload = json.loads(cl_resp["result"]["content"][0]["text"])
+    assert cl_payload["error_type"] in ("PrivacyPolicyError", "ArtifactLockedError", "CnsError")

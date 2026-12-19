@@ -520,3 +520,49 @@ def test_p1_r27_3_non_repo_home_cwd_and_workspace_plugin_subdir(
     assert cns_mcp._is_plugin_install_dir(legacy_plugin) is True
     bad_ws, bad_err = cns_mcp._validate_repo_override_path(str(legacy_plugin))
     assert bad_ws is None and bad_err is not None and "plugin installation directory" in bad_err
+
+
+def test_p1_r28_3_subdir_normalization_and_dotfiles_home_git_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-R28-3: Workspace plugin subdirs normalize to repo root in __init__, and ~/.git never hijacks $HOME."""
+    for k in cns_mcp._WORKSPACE_ENV_VARS:
+        monkeypatch.delenv(k, raising=False)
+    fake_home = tmp_path / "fake_home"
+    (fake_home / ".git").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    workspace = _make_workspace_repo(fake_home / "projects", epic_id="EPIC_057_SUB")
+    pkg_plugin = workspace / "packages" / "my_plugin"
+    pkg_plugin.mkdir(parents=True)
+    (pkg_plugin / "plugin.json").write_text('{"name": "my-plugin"}\n', encoding="utf-8")
+
+    # 1. Starting CnsMcpServer in <workspace>/packages/my_plugin normalizes self.repo_root to <workspace>
+    srv_sub = cns_mcp.CnsMcpServer(pkg_plugin, profile="cos", allow_repo_override=True)
+    assert srv_sub._repo_unresolved is False
+    assert srv_sub.repo_root == workspace.resolve()
+    is_err, ov = _call_tool(srv_sub, "cns_overview", {})
+    assert is_err is False, ov
+    assert any(e.get("id") == "EPIC_057_SUB" for e in ov.get("epics") or [])
+
+    # 2. Starting CnsMcpServer in $HOME when $HOME/.git exists (dotfiles repo) stays unresolved and honors initialize/CNS_REPO
+    assert cns_mcp._find_workspace_repo_root(fake_home) is None
+    srv_home = cns_mcp.CnsMcpServer(fake_home, profile="cos", allow_repo_override=True)
+    assert srv_home._repo_unresolved is True
+    srv_home.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "rootUri": workspace.as_uri()},
+        }
+    )
+    assert srv_home._repo_unresolved is False
+    assert srv_home.repo_root == workspace.resolve()
+
+    # 3. Global ~/.config/opencode with .cns-plugin.json is classified as plugin dir even if ~/.config/.git exists
+    opencode_global = fake_home / ".config" / "opencode"
+    opencode_global.mkdir(parents=True)
+    (fake_home / ".config" / ".git").mkdir(exist_ok=True)
+    (opencode_global / ".cns-plugin.json").write_text('{"name": "cns"}\n', encoding="utf-8")
+    assert cns_mcp._is_plugin_install_dir(opencode_global) is True
