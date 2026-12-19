@@ -2412,22 +2412,398 @@ def _storage_spi() -> Any:
     return _cs
 
 
+def _clamp_monotonic_scope(a: str, b: str, *, cs_mod: Any, csg_mod: Any) -> str:
+    """Monotonic scope floor: local_private > isolated > repo_private > public; conflicting isolated -> local_private."""
+    return csg_mod._more_restrictive_scope(
+        cs_mod.normalize_scope_id(a),
+        cs_mod.normalize_scope_id(b),
+    )
+
+
+def _is_truthy_scope_flag(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val == 1
+    if isinstance(val, str):
+        return val.strip().lower() in ("true", "yes", "1")
+    return False
+
+
+def _stream_entry_scope_floor(entry: dict[str, Any], *, cs_mod: Any, csg_mod: Any) -> str:
+    raw_vis = entry.get("_normalized_visibility")
+    if raw_vis is None:
+        raw_vis = entry.get("visibility")
+    vis_str = str(raw_vis or "").strip().lower() if raw_vis is not True else "private"
+    is_priv = (
+        _is_truthy_scope_flag(entry.get("private"))
+        or _is_truthy_scope_flag(entry.get("is_private"))
+        or _is_truthy_scope_flag(entry.get("local_private"))
+    )
+    sc = cs_mod.SCOPE_PUBLIC
+    if is_priv or vis_str in ("private", "local_private"):
+        sc = cs_mod.SCOPE_LOCAL_PRIVATE
+    elif vis_str == "repo_private":
+        sc = cs_mod.SCOPE_REPO_PRIVATE
+    raw_scope = str(entry.get("scope_id") or "").strip()
+    if raw_scope and raw_scope.lower() not in ("null", "none", "~"):
+        sc = _clamp_monotonic_scope(sc, raw_scope, cs_mod=cs_mod, csg_mod=csg_mod)
+    return sc
+
+
+def _infer_epic_md_scope_text(
+    epic_md_key: str,
+    raw_text: str,
+    *,
+    cs_mod: Any,
+    csg_mod: Any,
+) -> str | None:
+    """Fail-closed scope extraction from EPIC.md YAML front matter."""
+    eff: str | None = csg_mod._infer_front_matter_scope(epic_md_key, raw_text.encode("utf-8"))
+    stripped = raw_text.lstrip("\ufeff")
+    if not (stripped.startswith("---\n") or stripped.startswith("---\r\n")):
+        return eff
+    fm_text, _body, _fm_lines = split_front_matter(stripped.replace("\r\n", "\n"))
+    if fm_text is None:
+        return cs_mod.SCOPE_LOCAL_PRIVATE
+    if not fm_text.strip():
+        return eff
+    try:
+        parsed = cns_config.yaml_safe_load(fm_text)
+    except Exception:
+        return cs_mod.SCOPE_LOCAL_PRIVATE
+    if parsed is None:
+        return eff
+    if not isinstance(parsed, dict):
+        return cs_mod.SCOPE_LOCAL_PRIVATE
+    yaml_scope = _stream_entry_scope_floor(parsed, cs_mod=cs_mod, csg_mod=csg_mod)
+    if eff is None:
+        return yaml_scope
+    return _clamp_monotonic_scope(eff, yaml_scope, cs_mod=cs_mod, csg_mod=csg_mod)
+
+
+_STORE_STREAM_CONFIG_CANDIDATES: tuple[tuple[str, bool], ...] = (
+    ("cns/cns_repo_config.yaml", False),
+    ("eos/cns_repo_config.yaml", False),
+    ("eos/eos_repo_config.yaml", False),
+    ("framework/cns_repo_config.yaml", False),
+    ("cns_repo_config.yaml", False),
+    ("cns/cns_local_streams.yaml", True),
+    ("eos/cns_local_streams.yaml", True),
+    ("eos/eos_local_streams.yaml", True),
+    (".cns-local/cns_local_streams.yaml", True),
+    (".cns-local/eos_local_streams.yaml", True),
+    (".eos-local/cns_local_streams.yaml", True),
+    (".eos-local/eos_local_streams.yaml", True),
+)
+
+
+def _infer_epic_and_stream_scope_floor(
+    logical_key: str,
+    *,
+    cs_mod: Any,
+    csg_mod: Any,
+    provider: Any = None,
+    repo_root: Path | None = None,
+) -> str:
+    """Compute monotonic scope floor from enclosing EPIC.md and owning stream visibility."""
+    norm = logical_key.replace("\\", "/").strip("/")
+    if not norm:
+        return cs_mod.SCOPE_PUBLIC
+
+    eff_root: Path | None = None
+    if repo_root is not None:
+        eff_root = Path(repo_root).expanduser().resolve()
+    elif provider is not None:
+        base_root = _provider_repo_root(provider)
+        if base_root is not None:
+            eff_root = base_root.expanduser().resolve()
+
+    cli_viewer = cs_mod.ViewerContext.local_cli()
+    is_non_posix = provider is not None and not provider.capabilities().posix_path_backed
+    mount_id = str(getattr(provider, "mount_id", None) or cs_mod.DEFAULT_MOUNT) if provider is not None else cs_mod.DEFAULT_MOUNT
+    backend_id = provider.capabilities().backend_id if provider is not None else cs_mod.DEFAULT_BACKEND
+
+    eff = cs_mod.SCOPE_PUBLIC
+    parts = norm.split("/")
+    is_epic_md = norm in ("_cns/EPIC.md", "_eos/EPIC.md") or norm.endswith(("/_cns/EPIC.md", "/_eos/EPIC.md"))
+
+    def _clamp_from_read_result(epic_md_key: str, res: Any) -> bool:
+        nonlocal eff
+        if isinstance(res, (cs_mod.Locked, cs_mod.Redacted)):
+            sc = getattr(res, "scope_id", None) or cs_mod.SCOPE_LOCAL_PRIVATE
+            eff = _clamp_monotonic_scope(eff, sc, cs_mod=cs_mod, csg_mod=csg_mod)
+            return True
+        if isinstance(res, cs_mod.Readable):
+            sc = getattr(res, "scope_id", None)
+            if sc:
+                eff = _clamp_monotonic_scope(eff, sc, cs_mod=cs_mod, csg_mod=csg_mod)
+            fm_sc = _infer_epic_md_scope_text(epic_md_key, res.as_text(), cs_mod=cs_mod, csg_mod=csg_mod)
+            if fm_sc is not None:
+                eff = _clamp_monotonic_scope(eff, fm_sc, cs_mod=cs_mod, csg_mod=csg_mod)
+            return True
+        return False
+
+    epic_dir_rel: str | None = None
+    if is_epic_md:
+        epic_dir_rel = "" if norm in ("_cns/EPIC.md", "_eos/EPIC.md") else "/".join(parts[:-2])
+    else:
+        for depth in range(len(parts) - 1, -1, -1):
+            anc_parts = parts[:depth]
+            if anc_parts and anc_parts[-1] in ("_cns", "_eos", "work", "archive", "trash", "evidence"):
+                continue
+            anc_rel = "/".join(anc_parts)
+            found_here = False
+            for meta_dir in ("_cns", "_eos"):
+                epic_md_key = f"{anc_rel}/{meta_dir}/EPIC.md" if anc_rel else f"{meta_dir}/EPIC.md"
+                found_in_provider = False
+                if provider is not None:
+                    ep_ref = cs_mod.ObjRef(backend=backend_id, mount=mount_id, logical_key=epic_md_key)
+                    try:
+                        res = provider.read(ep_ref, viewer=cli_viewer)
+                    except cs_mod.ArtifactNotFoundError:
+                        pass
+                    except (cs_mod.ArtifactLockedError, cs_mod.ArtifactRedactedError) as exc:
+                        sc = getattr(exc, "scope_id", None) or cs_mod.SCOPE_LOCAL_PRIVATE
+                        eff = _clamp_monotonic_scope(eff, sc, cs_mod=cs_mod, csg_mod=csg_mod)
+                        found_in_provider = True
+                        found_here = True
+                    except (cs_mod.PathEscapeError, OSError):
+                        return cs_mod.SCOPE_LOCAL_PRIVATE
+                    else:
+                        if _clamp_from_read_result(epic_md_key, res):
+                            found_in_provider = True
+                            found_here = True
+                    if eff == cs_mod.SCOPE_LOCAL_PRIVATE:
+                        return cs_mod.SCOPE_LOCAL_PRIVATE
+
+                if eff_root is not None and (provider is None or is_non_posix or not found_in_provider):
+                    cand_md = eff_root / epic_md_key
+                    if cand_md.is_symlink():
+                        return cs_mod.SCOPE_LOCAL_PRIVATE
+                    if cand_md.is_file():
+                        try:
+                            resolved_md = cand_md.resolve()
+                        except OSError:
+                            return cs_mod.SCOPE_LOCAL_PRIVATE
+                        if not resolved_md.is_relative_to(eff_root):
+                            return cs_mod.SCOPE_LOCAL_PRIVATE
+                        posix_store = csg_mod.GitPlainStore(eff_root)
+                        posix_ref = cs_mod.ObjRef(
+                            backend=cs_mod.DEFAULT_BACKEND,
+                            mount=cs_mod.DEFAULT_MOUNT,
+                            logical_key=epic_md_key,
+                        )
+                        try:
+                            disk_res = posix_store.read(posix_ref, viewer=cli_viewer)
+                        except cs_mod.ArtifactNotFoundError:
+                            pass
+                        except (cs_mod.ArtifactLockedError, cs_mod.ArtifactRedactedError) as exc:
+                            sc = getattr(exc, "scope_id", None) or cs_mod.SCOPE_LOCAL_PRIVATE
+                            eff = _clamp_monotonic_scope(eff, sc, cs_mod=cs_mod, csg_mod=csg_mod)
+                            found_here = True
+                        except (cs_mod.PathEscapeError, OSError):
+                            return cs_mod.SCOPE_LOCAL_PRIVATE
+                        else:
+                            if _clamp_from_read_result(epic_md_key, disk_res):
+                                found_here = True
+                        if eff == cs_mod.SCOPE_LOCAL_PRIVATE:
+                            return cs_mod.SCOPE_LOCAL_PRIVATE
+            if found_here:
+                epic_dir_rel = anc_rel
+                break
+
+        if epic_dir_rel is None and eff_root is not None and eff_root.name in ("_cns", "_eos") and norm != "EPIC.md":
+            cand_md = eff_root / "EPIC.md"
+            if cand_md.is_symlink():
+                return cs_mod.SCOPE_LOCAL_PRIVATE
+            if cand_md.is_file():
+                posix_store = csg_mod.GitPlainStore(eff_root)
+                posix_ref = cs_mod.ObjRef(
+                    backend=cs_mod.DEFAULT_BACKEND,
+                    mount=cs_mod.DEFAULT_MOUNT,
+                    logical_key="EPIC.md",
+                )
+                try:
+                    disk_res = posix_store.read(posix_ref, viewer=cli_viewer)
+                except cs_mod.ArtifactNotFoundError:
+                    pass
+                except (cs_mod.ArtifactLockedError, cs_mod.ArtifactRedactedError) as exc:
+                    sc = getattr(exc, "scope_id", None) or cs_mod.SCOPE_LOCAL_PRIVATE
+                    eff = _clamp_monotonic_scope(eff, sc, cs_mod=cs_mod, csg_mod=csg_mod)
+                except (cs_mod.PathEscapeError, OSError):
+                    return cs_mod.SCOPE_LOCAL_PRIVATE
+                else:
+                    _clamp_from_read_result("EPIC.md", disk_res)
+                if eff == cs_mod.SCOPE_LOCAL_PRIVATE:
+                    return cs_mod.SCOPE_LOCAL_PRIVATE
+
+    if eff_root is None:
+        return eff
+
+    # Lazy-load cns_privacy only when at least one stream config exists on disk or in a non-POSIX store.
+    has_disk_stream_cfg = False
+    eff_root_str = str(eff_root)
+    for rel_cfg in csg_mod._STREAM_CONFIG_CANDIDATES:
+        try:
+            os.lstat(os.path.join(eff_root_str, rel_cfg))
+        except OSError:
+            continue
+        has_disk_stream_cfg = True
+        break
+
+    present_store_stream_cfgs: list[tuple[str, bool]] = []
+    if is_non_posix and provider is not None:
+        for rel_cfg, default_priv in _STORE_STREAM_CONFIG_CANDIDATES:
+            cfg_ref = cs_mod.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel_cfg)
+            try:
+                st_cfg = provider.stat(cfg_ref, viewer=cli_viewer)
+            except cs_mod.ArtifactNotFoundError:
+                continue
+            except (cs_mod.ArtifactLockedError, cs_mod.ArtifactRedactedError):
+                return cs_mod.SCOPE_LOCAL_PRIVATE
+            if st_cfg is not None:
+                present_store_stream_cfgs.append((rel_cfg, default_priv))
+
+    if not has_disk_stream_cfg and not present_store_stream_cfgs:
+        return eff
+
+    if __package__:
+        from . import cns_privacy as _cns_priv
+    else:
+        import cns_privacy as _cns_priv  # type: ignore[no-redef]
+
+    if epic_dir_rel is not None:
+        stream_target_dir = (eff_root / epic_dir_rel) if epic_dir_rel else eff_root
+    else:
+        parent_rel = "/".join(parts[:-1])
+        stream_target_dir = (eff_root / parent_rel) if parent_rel else eff_root
+
+    if has_disk_stream_cfg:
+        try:
+            configured_streams = _cns_priv._load_all_configured_streams(eff_root)
+            if configured_streams:
+                stream_obj = _cns_priv._resolve_stream_for_epic(stream_target_dir, eff_root, configured_streams)
+                if stream_obj is not None:
+                    eff = _clamp_monotonic_scope(
+                        eff,
+                        _stream_entry_scope_floor(stream_obj, cs_mod=cs_mod, csg_mod=csg_mod),
+                        cs_mod=cs_mod,
+                        csg_mod=csg_mod,
+                    )
+                    if eff == cs_mod.SCOPE_LOCAL_PRIVATE:
+                        return cs_mod.SCOPE_LOCAL_PRIVATE
+        except Exception:
+            return cs_mod.SCOPE_LOCAL_PRIVATE
+
+    if present_store_stream_cfgs and provider is not None:
+        store_streams: list[dict[str, Any]] = []
+        for rel_cfg, default_priv in present_store_stream_cfgs:
+            cfg_ref = cs_mod.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel_cfg)
+            try:
+                raw_cfg = cs_mod.unwrap_readable(provider.read(cfg_ref, viewer=cli_viewer)).as_text()
+            except cs_mod.ArtifactNotFoundError:
+                continue
+            except (cs_mod.ArtifactLockedError, cs_mod.ArtifactRedactedError):
+                return cs_mod.SCOPE_LOCAL_PRIVATE
+            try:
+                loaded_cfg = cns_config.yaml_safe_load(raw_cfg)
+            except Exception:
+                return cs_mod.SCOPE_LOCAL_PRIVATE
+            if not isinstance(loaded_cfg, dict):
+                continue
+            raw_list = loaded_cfg.get("streams")
+            if not isinstance(raw_list, list):
+                continue
+            for item in raw_list:
+                if not isinstance(item, dict):
+                    continue
+                norm_item = dict(item)
+                if "visibility" in norm_item and norm_item["visibility"] is not None:
+                    try:
+                        norm_item["_normalized_visibility"] = _cns_priv.normalize_visibility_fail_closed(
+                            norm_item["visibility"],
+                            context=f"configured stream {str(norm_item.get('id') or '<unnamed>')!r}",
+                        )
+                    except Exception:
+                        return cs_mod.SCOPE_LOCAL_PRIVATE
+                    if "private" not in norm_item:
+                        norm_item["private"] = norm_item["_normalized_visibility"] == "local_private"
+                elif "private" not in norm_item and default_priv:
+                    norm_item["private"] = True
+                    norm_item["_normalized_visibility"] = "local_private"
+                elif _is_truthy_scope_flag(norm_item.get("private")):
+                    norm_item["_normalized_visibility"] = "local_private"
+                store_streams.append(norm_item)
+        if store_streams:
+            try:
+                s_obj = _cns_priv._resolve_stream_for_epic(stream_target_dir, eff_root, store_streams)
+            except Exception:
+                return cs_mod.SCOPE_LOCAL_PRIVATE
+            if s_obj is not None:
+                eff = _clamp_monotonic_scope(
+                    eff,
+                    _stream_entry_scope_floor(s_obj, cs_mod=cs_mod, csg_mod=csg_mod),
+                    cs_mod=cs_mod,
+                    csg_mod=csg_mod,
+                )
+
+    return eff
+
+
 def _default_scope_for_store_write(
     logical_key: str,
     *,
     text: str | None = None,
     cs_mod: Any | None = None,
+    provider: Any = None,
+    ref: Any = None,
+    repo_root: Path | None = None,
 ) -> str:
     cs = cs_mod if cs_mod is not None else _storage_spi()
     if __package__:
         from . import cns_storage_git as _csg
     else:
         import cns_storage_git as _csg
+    # (2) Path-based default (.cns-local/, internal/private/, etc.).
+    eff = cs.normalize_scope_id(_csg._default_scope_for_rel(logical_key, cs.SCOPE_PUBLIC))
+    if eff == cs.SCOPE_LOCAL_PRIVATE:
+        return eff
+    # (1) Target file's own YAML frontmatter.
     if text is not None:
         fm_scope = _csg._infer_front_matter_scope(logical_key, text.encode("utf-8"))
         if fm_scope is not None:
-            return fm_scope
-    return _csg._default_scope_for_rel(logical_key, cs.SCOPE_PUBLIC)
+            eff = _clamp_monotonic_scope(eff, fm_scope, cs_mod=cs, csg_mod=_csg)
+            if eff == cs.SCOPE_LOCAL_PRIVATE:
+                return eff
+    # (3) Existing stored scope_id from provider.stat(..., viewer=local_cli()).
+    if provider is not None and ref is not None:
+        try:
+            st = provider.stat(ref, viewer=cs.ViewerContext.local_cli())
+        except cs.ArtifactNotFoundError:
+            st = None
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+            sc = getattr(exc, "scope_id", None) or cs.SCOPE_LOCAL_PRIVATE
+            eff = _clamp_monotonic_scope(eff, sc, cs_mod=cs, csg_mod=_csg)
+            st = None
+        except (cs.PathEscapeError, OSError):
+            return cs.SCOPE_LOCAL_PRIVATE
+        if st is not None:
+            existing_scope = getattr(st, "scope_id", None)
+            if existing_scope:
+                eff = _clamp_monotonic_scope(eff, existing_scope, cs_mod=cs, csg_mod=_csg)
+        if eff == cs.SCOPE_LOCAL_PRIVATE:
+            return eff
+    # (4) Enclosing EPIC.md frontmatter and configured owning stream visibility.
+    floor_scope = _infer_epic_and_stream_scope_floor(
+        logical_key,
+        cs_mod=cs,
+        csg_mod=_csg,
+        provider=provider,
+        repo_root=repo_root,
+    )
+    eff = _clamp_monotonic_scope(eff, floor_scope, cs_mod=cs, csg_mod=_csg)
+    return eff
 
 
 def _resolve_store_and_ref(
@@ -2516,6 +2892,16 @@ def _store_read_text(
     return cs.unwrap_readable(res).as_text()
 
 
+def _provider_repo_root(provider: Any) -> Path | None:
+    if provider is None:
+        return None
+    for attr in ("repo_root", "mount_root", "_repo_root", "_mount_root"):
+        val = getattr(provider, attr, None)
+        if val is not None:
+            return Path(val)
+    return None
+
+
 def _store_write_text(
     path_or_ref: Path | Any,
     text: str,
@@ -2530,8 +2916,20 @@ def _store_write_text(
     provider, ref = _resolve_store_and_ref(
         path_or_ref, store=store, repo_root=repo_root, for_write=True
     )
+    eff_root = repo_root
+    if eff_root is None:
+        base_root = _provider_repo_root(provider)
+        if base_root is not None:
+            eff_root = base_root
+        elif not isinstance(path_or_ref, cs.ObjRef):
+            eff_root = find_repo_root(Path(path_or_ref).parent) or Path(path_or_ref).parent
     eff_scope = scope_id or _default_scope_for_store_write(
-        ref.logical_key, text=text, cs_mod=cs
+        ref.logical_key,
+        text=text,
+        cs_mod=cs,
+        provider=provider,
+        ref=ref,
+        repo_root=eff_root,
     )
     eff_expected = cs.UNCONDITIONAL if expected_version is None else expected_version
     return provider.write_cas(

@@ -496,7 +496,7 @@ def _atomic_move_card_text(
     provider, src_ref = _resolve_store_and_ref(
         src_path, store=store, repo_root=repo_root, for_write=False
     )
-    _dst_provider, dst_ref = _resolve_store_and_ref(
+    dst_provider, dst_ref = _resolve_store_and_ref(
         dest_path, store=store, repo_root=repo_root, for_write=True
     )
     if provider.capabilities().posix_path_backed and not isinstance(dest_path, cs.ObjRef):
@@ -516,11 +516,36 @@ def _atomic_move_card_text(
             import cns_storage_git as _csg
         except ImportError:  # pragma: no cover
             from . import cns_storage_git as _csg  # type: ignore[no-redef]
-        fm_scope = _csg._infer_front_matter_scope(dst_ref.logical_key, updated_text.encode("utf-8"))
-        eff_scope = (
-            fm_scope
-            if fm_scope is not None
-            else _csg._default_scope_for_rel(dst_ref.logical_key, cs.SCOPE_PUBLIC)
+        try:
+            import epic as _epic_mod
+        except ImportError:  # pragma: no cover
+            from . import epic as _epic_mod  # type: ignore[no-redef]
+        eff_root = repo_root
+        if eff_root is None:
+            base_root = _epic_mod._provider_repo_root(provider)
+            if base_root is not None:
+                eff_root = base_root
+            elif not isinstance(dest_path, cs.ObjRef):
+                eff_root = _epic_mod.find_repo_root(Path(dest_path).parent) or Path(dest_path).parent
+        dst_scope = _epic_mod._default_scope_for_store_write(
+            dst_ref.logical_key,
+            text=updated_text,
+            cs_mod=cs,
+            provider=dst_provider,
+            ref=dst_ref,
+            repo_root=eff_root,
+        )
+        src_scope = _epic_mod._default_scope_for_store_write(
+            src_ref.logical_key,
+            text=None,
+            cs_mod=cs,
+            provider=provider,
+            ref=src_ref,
+            repo_root=eff_root,
+        )
+        eff_scope = _csg._more_restrictive_scope(
+            cs.normalize_scope_id(src_scope),
+            cs.normalize_scope_id(dst_scope),
         )
     eff_ver = cs.UNCONDITIONAL if expected_src_version is None else expected_src_version
     return provider.transition_bucket(
@@ -557,7 +582,39 @@ def transition_card_bucket(
     epic_mod.set_front_matter(lines, fm_lines, updates, card_name)
     _fm2, _b2, fm_lines2 = epic_mod.split_front_matter("\n".join(lines))
     updated_text = epic_mod._append_history_lines(lines, fm_lines2, history_entry)
-    eff_scope = scope_id or (cs.SCOPE_LOCAL_PRIVATE if is_private else readable.scope_id)
+    if scope_id is not None:
+        eff_scope = scope_id
+    elif is_private:
+        eff_scope = cs.SCOPE_LOCAL_PRIVATE
+    else:
+        try:
+            import cns_storage_git as _csg
+        except ImportError:  # pragma: no cover
+            from . import cns_storage_git as _csg  # type: ignore[no-redef]
+        eff_root = epic_mod._provider_repo_root(store)
+        dst_scope = epic_mod._default_scope_for_store_write(
+            dst_ref.logical_key,
+            text=updated_text,
+            cs_mod=cs,
+            provider=store,
+            ref=dst_ref,
+            repo_root=eff_root,
+        )
+        src_scope = epic_mod._default_scope_for_store_write(
+            src_ref.logical_key,
+            text=None,
+            cs_mod=cs,
+            provider=store,
+            ref=src_ref,
+            repo_root=eff_root,
+        )
+        eff_scope = _csg._more_restrictive_scope(
+            cs.normalize_scope_id(readable.scope_id),
+            _csg._more_restrictive_scope(
+                cs.normalize_scope_id(src_scope),
+                cs.normalize_scope_id(dst_scope),
+            ),
+        )
     return store.transition_bucket(
         src_ref,
         dst_ref,
