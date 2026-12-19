@@ -30,6 +30,7 @@ from __future__ import annotations
 from array import array
 from collections import deque
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace as _dc_replace
 from datetime import datetime, timezone
 import hashlib
 import http.client
@@ -562,6 +563,166 @@ def _sidecar_scope_for_rel(rel_path: str, scope_map: dict[str, str]) -> str | No
     if not found:
         return None
     return _clamp_monotonic_scope(*found)
+
+
+def _sidecar_scope_for_mount_key(
+    repo_root_res: Path,
+    mount_root_path: Path | None,
+    logical_key: str,
+    scope_map: Mapping[str, str],
+) -> str | None:
+    """Resolve a mount-relative logical key to repo-relative path and return narrowed sidecar scope."""
+    if not scope_map:
+        return None
+    clean_key = str(logical_key or "").replace("\\", "/").lstrip("/")
+    if not clean_key:
+        return None
+    if mount_root_path is not None:
+        try:
+            abs_key = Path(os.path.realpath(str(mount_root_path / clean_key)))
+            rel_repo = abs_key.relative_to(repo_root_res).as_posix()
+        except (OSError, ValueError):
+            return None
+        return _sidecar_scope_for_rel(rel_repo, scope_map) if rel_repo else None
+    return _sidecar_scope_for_rel(clean_key, scope_map)
+
+
+def _parse_ref_doc_mount_key(doc_id: str) -> tuple[str, str] | None:
+    """Extract ``(mount_id, logical_key)`` from ``ref:cns://<backend>/<mount>/<key>``."""
+    if not doc_id.startswith("ref:cns://"):
+        return None
+    rest = doc_id[len("ref:cns://") :]
+    parts = rest.split("/", 2)
+    if len(parts) < 3 or not parts[1] or not parts[2]:
+        return None
+    return parts[1], parts[2]
+
+
+def _sidecar_scope_for_shard_doc(
+    dd: Mapping[str, Any],
+    meta_dict: Mapping[str, Any] | None,
+    *,
+    repo_root_res: Path,
+    mount_roots: Mapping[str, Path],
+    scope_map: Mapping[str, str],
+) -> str | None:
+    """Return monotonically narrowed sidecar scope for a shard doc row."""
+    if not scope_map:
+        return None
+    did = str(dd.get("doc_id") or "")
+    rel_path = str(dd.get("rel_path") or "").replace("\\", "/").lstrip("/")
+    mount_id = str((meta_dict or {}).get("mount") or "").strip()
+    logical_key = str((meta_dict or {}).get("logical_key") or "").replace("\\", "/").lstrip("/")
+    if not mount_id or not logical_key:
+        parsed = _parse_ref_doc_mount_key(did)
+        if parsed is not None:
+            if not mount_id:
+                mount_id = parsed[0]
+            if not logical_key:
+                logical_key = parsed[1]
+
+    found: list[str] = []
+    is_non_default_mount = bool(mount_id and mount_id != cns_storage.DEFAULT_MOUNT)
+    if is_non_default_mount:
+        m_root = mount_roots.get(mount_id)
+        if m_root is not None:
+            ov_m = _sidecar_scope_for_mount_key(repo_root_res, m_root, logical_key or rel_path, scope_map)
+            if ov_m is not None:
+                found.append(ov_m)
+        elif logical_key:
+            ov_k = _sidecar_scope_for_rel(logical_key, scope_map)
+            if ov_k is not None:
+                found.append(ov_k)
+        if rel_path and rel_path != logical_key:
+            ov_r = _sidecar_scope_for_rel(rel_path, scope_map)
+            if ov_r is not None:
+                found.append(ov_r)
+    else:
+        if rel_path:
+            ov_r = _sidecar_scope_for_rel(rel_path, scope_map)
+            if ov_r is not None:
+                found.append(ov_r)
+        if logical_key and logical_key != rel_path:
+            ov_k = _sidecar_scope_for_rel(logical_key, scope_map)
+            if ov_k is not None:
+                found.append(ov_k)
+    if not found:
+        return None
+    return _clamp_monotonic_scope(*found)
+
+
+class _SidecarNarrowingStoreWrapper:
+    """Monotonically narrow ``list_refs``/``read`` scopes against live repo sidecars."""
+
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        repo_root: Path,
+        mount_root_path: Path | None,
+        scope_map: Mapping[str, str],
+        sidecar_ok: bool,
+        scope_floor: str | None = None,
+    ) -> None:
+        self._inner = inner
+        self._repo_root_res = Path(os.path.realpath(str(repo_root)))
+        self._mount_root_res = (
+            Path(os.path.realpath(str(mount_root_path))) if mount_root_path is not None else None
+        )
+        self._scope_map = scope_map
+        self._sidecar_ok = bool(sidecar_ok)
+        self._scope_floor = scope_floor
+        self.mount_id = getattr(inner, "mount_id", None)
+        self._mount_id = getattr(inner, "_mount_id", None)
+
+    def _narrow_scope(self, logical_key: str, raw_scope: str) -> str:
+        if not self._sidecar_ok:
+            return cns_storage.SCOPE_LOCAL_PRIVATE
+        sc = _clamp_monotonic_scope(raw_scope, self._scope_floor)
+        if self._scope_map:
+            ov = _sidecar_scope_for_mount_key(
+                self._repo_root_res,
+                self._mount_root_res,
+                logical_key,
+                self._scope_map,
+            )
+            if ov is not None:
+                sc = _clamp_monotonic_scope(sc, ov)
+        return sc
+
+    def capabilities(self) -> Any:
+        return self._inner.capabilities()
+
+    def list_refs(
+        self,
+        prefix: str = "",
+        *,
+        viewer: cns_storage.ViewerContext,
+        recursive: bool = True,
+    ) -> list[Any]:
+        raw_entries = self._inner.list_refs(prefix, viewer=viewer, recursive=recursive)
+        out: list[Any] = []
+        for entry in raw_entries:
+            eff_sc = self._narrow_scope(entry.ref.logical_key, entry.scope_id)
+            out.append(entry if eff_sc == entry.scope_id else _dc_replace(entry, scope_id=eff_sc))
+        return out
+
+    def read(self, ref: cns_storage.ObjRef, *, viewer: cns_storage.ViewerContext) -> Any:
+        res = self._inner.read(ref, viewer=viewer)
+        if isinstance(res, cns_storage.Readable):
+            eff_sc = self._narrow_scope(res.ref.logical_key, res.scope_id)
+            if not viewer.can_see(eff_sc):
+                return cns_storage.Locked(
+                    ref=res.ref,
+                    scope_id=eff_sc,
+                    reason="sidecar_scope_narrowed",
+                )
+            if eff_sc != res.scope_id:
+                return _dc_replace(res, scope_id=eff_sc)
+        return res
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
 
 
 def _open_local_scope_lookup_for_indexer(root: Path) -> tuple[Any, Any, dict[str, str], bool, bool]:
@@ -2568,7 +2729,43 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 dec_mtime_ns = 0
                 dec_fallback_epoch = 0.0
                 dec_file_text = ""
-            decisions, _dec_errs = streams_mod._load_decisions_cached(ep, epic_mod)
+            _dec_load_sidecar = (
+                cns_storage.SCOPE_LOCAL_PRIVATE
+                if not _sidecar_ok
+                else _clamp_monotonic_scope(
+                    _ep_sidecar_scope,
+                    _scope_map.get(dec_rel) if _is_gp_scope else None,
+                )
+            )
+            _dec_idx_scopes = set(cns_storage.ViewerContext.local_cli().visible)
+            if _dec_load_sidecar and _dec_load_sidecar != cns_storage.SCOPE_PUBLIC:
+                _dec_idx_scopes.add(_dec_load_sidecar)
+            _dec_idx_viewer = cns_storage.ViewerContext.create(
+                visible=frozenset(_dec_idx_scopes),
+                viewer_id="local_indexer",
+            )
+            try:
+                decisions, _dec_errs = streams_mod._load_decisions_cached(
+                    ep, epic_mod, viewer=_dec_idx_viewer
+                )
+            except cns_storage.ArtifactLockedError:
+                _dec_locked_sc = _extract_locked_local_scope_for_indexer(
+                    root, dec_path, registry=_scope_reg
+                )
+                if _dec_locked_sc is not None:
+                    _dec_idx_scopes.add(_dec_locked_sc)
+                    _dec_retry_viewer = cns_storage.ViewerContext.create(
+                        visible=frozenset(_dec_idx_scopes),
+                        viewer_id="local_indexer",
+                    )
+                    try:
+                        decisions, _dec_errs = streams_mod._load_decisions_cached(
+                            ep, epic_mod, viewer=_dec_retry_viewer
+                        )
+                    except cns_storage.ArtifactLockedError:
+                        decisions, _dec_errs = [], []
+                else:
+                    decisions, _dec_errs = [], []
             superseded_ids: set[str] = set()
             for dec in decisions:
                 for sid in dec.supersedes():
@@ -4726,6 +4923,8 @@ def _sync_visible_doc_scopes_to_shard_provider(
     visible_scopes: Sequence[str],
     *,
     lattice: cns_storage.ScopeLattice,
+    sidecar_map: Mapping[str, str] | None = None,
+    sidecar_ok: bool = True,
 ) -> list[str]:
     """Lazily mirror ONLY ``visible_scopes`` doc rows/chunks/edges into per-scope shards.
 
@@ -4744,13 +4943,26 @@ def _sync_visible_doc_scopes_to_shard_provider(
 
     sc_sql, sc_params = _scope_in_sql("scope_id", visible_scopes)
     all_visible_doc_scopes: dict[str, str] = {}
+    orig_is_pub_by_id: dict[str, bool] = {}
     docs_by_scope: dict[str, list[dict[str, Any]]] = {sc: [] for sc in visible_scopes}
     for drow in conn.execute(f"SELECT * FROM docs WHERE {sc_sql} ORDER BY doc_id ASC", sc_params).fetchall():
         dd = dict(drow)
         did = str(dd["doc_id"])
-        sc = str(dd.get("scope_id") or cns_storage.SCOPE_PUBLIC)
+        orig_sc = str(dd.get("scope_id") or cns_storage.SCOPE_PUBLIC)
+        sc = orig_sc
+        if not sidecar_ok:
+            sc = cns_storage.SCOPE_LOCAL_PRIVATE
+        elif sidecar_map:
+            sc_ov = _sidecar_scope_for_rel(str(dd.get("rel_path") or ""), sidecar_map)
+            if sc_ov is not None:
+                sc = _clamp_monotonic_scope(sc, sc_ov)
+        if sc != orig_sc:
+            dd["scope_id"] = sc
+            if sc != cns_storage.SCOPE_PUBLIC:
+                dd["is_private"] = 1
         if sc not in visible_set:
             continue
+        orig_is_pub_by_id[did] = orig_sc == cns_storage.SCOPE_PUBLIC
         all_visible_doc_scopes[did] = sc
         docs_by_scope.setdefault(sc, []).append(dd)
 
@@ -4776,8 +4988,8 @@ def _sync_visible_doc_scopes_to_shard_provider(
                 continue
             target_ids = sorted(
                 did
-                for did, sc in all_visible_doc_scopes.items()
-                if (sc == cns_storage.SCOPE_PUBLIC) == wanted_pub
+                for did in all_visible_doc_scopes
+                if orig_is_pub_by_id.get(did, True) == wanted_pub
             )
             for chunk_start in range(0, len(target_ids), 400):
                 batch = target_ids[chunk_start : chunk_start + 400]
@@ -5212,6 +5424,9 @@ def _query_recall_via_shard_provider(
     gate_base: str,
     caller_scope: str | None,
     lattice: cns_storage.ScopeLattice | None,
+    live_sidecar_map: Mapping[str, str] | None = None,
+    live_sidecar_ok: bool | None = None,
+    mount_registry: Any = None,
 ) -> dict[str, Any]:
     """Execute full ``query_recall`` semantics over per-scope isolated shards.
 
@@ -5243,6 +5458,68 @@ def _query_recall_via_shard_provider(
         team_cfg = None
         local_handle = ""
 
+    if live_sidecar_map is None or live_sidecar_ok is None:
+        loaded_smap, loaded_sok = _load_sidecar_scope_map_fail_closed(root)
+        eff_sidecar_map: Mapping[str, str] = live_sidecar_map if live_sidecar_map is not None else loaded_smap
+        eff_sidecar_ok = bool(live_sidecar_ok) if live_sidecar_ok is not None else loaded_sok
+    else:
+        eff_sidecar_map = live_sidecar_map
+        eff_sidecar_ok = bool(live_sidecar_ok)
+
+    if not eff_sidecar_ok and not eff_viewer.can_see(cns_storage.SCOPE_LOCAL_PRIVATE):
+        return {
+            "query": query,
+            "groups": {k: [] for k in _GROUP_KEYS},
+            "anchors": [],
+            "bridges": [],
+            "fenced_hits": [],
+            "meta": {
+                "schema_version": SCHEMA_VERSION,
+                "source_id": cns_config.format_source_id(root, "recall"),
+                "total_hits": 0,
+                "bridge_count": 0,
+                "exclude_private": bool(eff_exclude_private),
+                "reviewed_only": bool(reviewed_only),
+                "is_static_export": bool(eff_static),
+                "no_decay": bool(no_decay),
+                "semantic_used": False,
+                "semantic_error": None,
+                "half_life_days": float(half_life_days),
+                "decay_floor": eff_decay_floor,
+                "graph_weight": eff_graph_weight,
+                "ppr_iters": 0,
+                "ppr_alpha": eff_ppr_alpha,
+                "reinforce_enabled": eff_reinforce,
+                "hebbian_edges_boosted": 0,
+                "hebbian_edges_reinforced": 0,
+                "hebbian_neighbor_exposures_recorded": 0,
+                "salience_applied": False,
+                "contradictions": [],
+                "refutations": [],
+                "superseded_redirects": [],
+                "visibility_decision": "deny_private_doc",
+            },
+        }
+
+    repo_root_res = Path(os.path.realpath(str(root)))
+    mount_roots: dict[str, Path] = {}
+    if eff_sidecar_map:
+        eff_mreg = mount_registry
+        if eff_mreg is None:
+            try:
+                eff_mreg = cns_storage.StoreRegistry.for_repo(root)
+            except Exception:  # noqa: BLE001
+                eff_mreg = None
+        if eff_mreg is not None:
+            try:
+                for mid in eff_mreg.list_mounts():
+                    mreg = eff_mreg.get_mount(mid)
+                    m_rp = getattr(mreg, "root_path", None)
+                    if m_rp is not None:
+                        mount_roots[str(mid)] = Path(os.path.realpath(str(m_rp)))
+            except Exception:  # noqa: BLE001
+                mount_roots = {}
+
     visible_shards = shards_mod._visible_unlocked_shards(shard_provider, eff_viewer)
     fts_query = shards_mod.tokenize_fts5_query(query)
 
@@ -5257,13 +5534,40 @@ def _query_recall_via_shard_provider(
         per_shard_limit = max(eff_limit * 6, 60)
         for sc in visible_shards:
             sconn = shard_provider.open_shard(sc)
+            shard_meta_by_id: dict[str, dict[str, Any]] = {}
+            if eff_sidecar_map:
+                for mrow in sconn.execute("SELECT doc_id, meta_json FROM doc_meta").fetchall():
+                    try:
+                        parsed_m = json.loads(str(mrow["meta_json"] or "{}"))
+                    except Exception:  # noqa: BLE001
+                        parsed_m = {}
+                    shard_meta_by_id[str(mrow["doc_id"])] = parsed_m if isinstance(parsed_m, dict) else {}
             for drow in sconn.execute("SELECT * FROM docs WHERE scope_id = ?", (sc,)).fetchall():
                 dd = dict(drow)
                 did = str(dd["doc_id"])
                 if str(dd.get("scope_id")) != sc:
                     continue
+                eff_doc_sc = sc
+                if not eff_sidecar_ok:
+                    eff_doc_sc = cns_storage.SCOPE_LOCAL_PRIVATE
+                elif eff_sidecar_map:
+                    sc_ov = _sidecar_scope_for_shard_doc(
+                        dd,
+                        shard_meta_by_id.get(did),
+                        repo_root_res=repo_root_res,
+                        mount_roots=mount_roots,
+                        scope_map=eff_sidecar_map,
+                    )
+                    if sc_ov is not None:
+                        eff_doc_sc = _clamp_monotonic_scope(eff_doc_sc, sc_ov)
+                if eff_doc_sc != sc:
+                    dd["scope_id"] = eff_doc_sc
+                    if eff_doc_sc != cns_storage.SCOPE_PUBLIC:
+                        dd["is_private"] = 1
                 doc_records[did] = dd
-                doc_scopes[did] = sc
+                doc_scopes[did] = eff_doc_sc
+                if not eff_viewer.can_see(eff_doc_sc):
+                    continue
                 if reviewed_only and str(dd.get("review_status") or "") != "reviewed":
                     continue
                 allowed_nodes.add(did)
@@ -5277,12 +5581,18 @@ def _query_recall_via_shard_provider(
                     reviewed_only=bool(reviewed_only),
                     per_shard_limit=per_shard_limit,
                 )
-                for rank_idx, item in enumerate(shard_hits, start=1):
+                allowed_hits = [item for item in shard_hits if str(item["doc_id"]) in allowed_nodes]
+                for rank_idx, item in enumerate(allowed_hits, start=1):
                     rrf_contrib = 1.0 / float(eff_rrf_k + rank_idx)
                     did = str(item["doc_id"])
+                    eff_hit_sc = doc_scopes.get(did, sc)
                     existing_h = fused_pre_trunc.get(did)
                     if existing_h is None:
                         entry = dict(item)
+                        entry["scope_id"] = eff_hit_sc
+                        entry["is_private"] = bool(eff_hit_sc != cns_storage.SCOPE_PUBLIC) or bool(
+                            item.get("is_private")
+                        )
                         entry["shard_rank"] = rank_idx
                         entry["score"] = rrf_contrib
                         entry["rrf_score"] = rrf_contrib
@@ -5293,7 +5603,7 @@ def _query_recall_via_shard_provider(
                             standing=int(bool(item.get("standing", False))),
                         )
                         entry["visibility_decision"] = (
-                            "allow_public" if sc == cns_storage.SCOPE_PUBLIC else "allow_private_local"
+                            "allow_public" if eff_hit_sc == cns_storage.SCOPE_PUBLIC else "allow_private_local"
                         )
                         fused_pre_trunc[did] = entry
                     else:
@@ -5893,6 +6203,8 @@ def query_recall(
                             auto_provider,
                             sorted(eff_viewer.visible),
                             lattice=eff_auto_lattice,
+                            sidecar_map=live_sidecar_map,
+                            sidecar_ok=live_sidecar_ok,
                         )
             finally:
                 if probe_conn is not None:
@@ -5913,6 +6225,8 @@ def query_recall(
             viewer=eff_viewer,
             lattice=eff_auto_lattice,
             mode=eff_shard_mode,
+            sidecar_map=live_sidecar_map,
+            sidecar_ok=live_sidecar_ok,
         )
     if use_auto_shards and auto_provider is not None:
         try:
@@ -5935,6 +6249,9 @@ def query_recall(
                 gate_base=gate_base,
                 caller_scope=caller_scope,
                 lattice=eff_auto_lattice,
+                live_sidecar_map=live_sidecar_map,
+                live_sidecar_ok=live_sidecar_ok,
+                mount_registry=eff_reg,
             )
         finally:
             auto_provider.close_all()
@@ -8280,9 +8597,14 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
             str(r["stream_id"]),
             str(r["epic_id"]),
             str(r["stream_aliases_json"]),
+            (
+                cns_storage.normalize_scope_id(r["scope_id"])
+                if r["scope_id"]
+                else (cns_storage.SCOPE_LOCAL_PRIVATE if int(r["is_private"]) else cns_storage.SCOPE_PUBLIC)
+            ),
         )
         for r in conn.execute(
-            "SELECT epic_dir, mtime, size, is_private, stream_id, epic_id, stream_aliases_json FROM epic_index"
+            "SELECT epic_dir, mtime, size, is_private, stream_id, epic_id, stream_aliases_json, scope_id FROM epic_index"
         ).fetchall()
     }
     old_cards: dict[str, tuple[int, int]] = {}
@@ -8328,6 +8650,12 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
             else _sidecar_scope_for_epic(ep_rel, _scope_map, ep_meta_dir_name=meta_dir_name)
         )
         prev_epic = old_epics.get(ep_rel)
+        prev_epic_scope = prev_epic[6] if prev_epic is not None else None
+        epic_sidecar_changed = bool(
+            prev_epic_scope is not None
+            and _ep_sidecar_scope is not None
+            and _clamp_monotonic_scope(prev_epic_scope, _ep_sidecar_scope) != prev_epic_scope
+        )
         epic_changed = bool(
             force
             or cfg_changed
@@ -8335,6 +8663,7 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
             or prev_epic is None
             or prev_epic[0] != md_mtime
             or prev_epic[1] != md_size
+            or epic_sidecar_changed
         )
         if epic_changed:
             pol, streams = _policy_ctx()
@@ -8376,7 +8705,12 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
                     "size": md_size,
                 }
             )
-            privacy_changed = prev_epic is None or bool(prev_epic[2]) != ep_is_private
+            privacy_changed = (
+                prev_epic is None
+                or not _sidecar_ok
+                or bool(prev_epic[2]) != ep_is_private
+                or prev_epic_scope != ep_scope_id
+            )
             stream_changed = prev_epic is None or prev_epic[3] != stream_id or prev_epic[5] != new_aliases_json
             if prev_epic is None:
                 touched_epics.add(ep_rel)
@@ -8400,7 +8734,7 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
             if _is_forbidden_recall_rel(rel_path, allow_private_stream_md=True):
                 continue
             sig = (mtime_ns, size)
-            if not (force or cfg_changed or privacy_changed or stream_changed):
+            if not (force or cfg_changed or not _sidecar_ok or privacy_changed or stream_changed):
                 if old_cards.get(rel_path) == sig:
                     kept_cards.add(rel_path)
                     continue
@@ -9908,6 +10242,8 @@ def sync_mounts_to_recall_shards(
     mode: str | None = None,
     force_full: bool = False,
     doc_builder: Any = None,
+    sidecar_map: Mapping[str, str] | None = None,
+    sidecar_ok: bool | None = None,
 ) -> dict[str, Any]:
     """Sweep all mounts in ``registry`` in lexicographic ``mount_id`` order into per-scope shards.
 
@@ -9940,6 +10276,19 @@ def sync_mounts_to_recall_shards(
         "edges_rejected_priv06": 0,
         "reads_performed": 0,
     }
+    reg_root = getattr(registry, "repo_root", None)
+    if sidecar_map is None or sidecar_ok is None:
+        if reg_root is not None:
+            loaded_smap, loaded_sok = _load_sidecar_scope_map_fail_closed(Path(reg_root))
+        else:
+            loaded_smap, loaded_sok = {}, True
+        eff_sidecar_map: Mapping[str, str] = sidecar_map if sidecar_map is not None else loaded_smap
+        eff_sidecar_ok = bool(sidecar_ok) if sidecar_ok is not None else loaded_sok
+    else:
+        eff_sidecar_map = sidecar_map
+        eff_sidecar_ok = bool(sidecar_ok)
+    wrap_sidecar = reg_root is not None and (not eff_sidecar_ok or bool(eff_sidecar_map))
+
     ordered_mounts = registry.list_mounts()
     for mid in ordered_mounts:
         reg = registry.get_mount(mid)
@@ -9947,8 +10296,21 @@ def sync_mounts_to_recall_shards(
             continue
         caps = reg.provider.capabilities()
         pfx = str((prefixes_by_mount or {}).get(mid, ""))
+        if wrap_sidecar:
+            store_for_ingest: Any = _SidecarNarrowingStoreWrapper(
+                reg.provider,
+                repo_root=Path(reg_root),
+                mount_root_path=getattr(reg, "root_path", None),
+                scope_map=eff_sidecar_map,
+                sidecar_ok=eff_sidecar_ok,
+                scope_floor=reg.default_scope,
+            )
+            eff_ingest_floor: str | None = None
+        else:
+            store_for_ingest = reg.provider
+            eff_ingest_floor = reg.default_scope
         res = shards_mod.ingest_store_into_shards(
-            reg.provider,
+            store_for_ingest,
             provider,
             viewer=eff_viewer,
             prefix=pfx,
@@ -9958,7 +10320,7 @@ def sync_mounts_to_recall_shards(
             mode=mode,
             force_full=force_full,
             doc_builder=doc_builder,
-            scope_floor=reg.default_scope,
+            scope_floor=eff_ingest_floor,
         )
         synced_mounts.append(mid)
         per_mount[mid] = res
