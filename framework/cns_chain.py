@@ -29,7 +29,6 @@ import argparse
 from collections import deque
 import contextlib
 from datetime import datetime, timezone
-import errno
 import hashlib
 import hmac
 import inspect
@@ -50,11 +49,7 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 import uuid
 
 try:
-    import fcntl as _fcntl
-except ImportError:  # pragma: no cover - Windows fallback
-    _fcntl = None  # type: ignore[assignment]
-
-try:
+    import _atomic
     import cns_autopilot_kernel
     import cns_board
     import cns_config
@@ -67,6 +62,7 @@ try:
     import cns_worktree
 except ImportError:  # pragma: no cover - package-relative fallback
     from . import (
+        _atomic,
         cns_autopilot_kernel,
         cns_board,
         cns_config,
@@ -1661,29 +1657,7 @@ def _is_pidlock_held(primary: Path, raw_pidlock_path: str | None) -> bool:
             return False
     except OSError:
         return False
-    if _fcntl is None:
-        return True
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(str(p), flags)
-    except OSError:
-        return False
-    try:
-        try:
-            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        except OSError as exc:
-            if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
-                return True
-            return False
-        try:
-            _fcntl.flock(fd, _fcntl.LOCK_UN)
-        except OSError:
-            pass
-        return False
-    finally:
-        os.close(fd)
+    return _atomic.is_pidlock_held(p)
 
 
 def _is_pgid_alive(pgid: int, pid: int | None = None) -> bool:
@@ -1929,27 +1903,19 @@ def run_stream_trampoline(
 
     pidlock_path = _pidlock_path(dirs, clean_chain, clean_stream, clean_run)
     _assert_no_symlinks_to(primary, pidlock_path, label="pidlock")
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    pidlock_fd = os.open(str(pidlock_path), flags, 0o600)
+    my_pid = os.getpid()
+    my_pgid = os.getpgrp() if hasattr(os, "getpgrp") else my_pid
+    pidlock_payload = f"{my_pid}:{my_pgid}:{clean_run}\n".encode("utf-8")
+    pidlock_stack = contextlib.ExitStack()
     try:
-        if os.name != "nt":
-            try:
-                os.fchmod(pidlock_fd, 0o600)
-            except OSError:
-                pass
-        if _fcntl is not None:
-            try:
-                _fcntl.flock(pidlock_fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise ChainExecutionError(
-                    f"Stream {clean_chain}/{clean_stream} run {clean_run} is already locked"
-                ) from exc
-
-        my_pid = os.getpid()
-        my_pgid = os.getpgrp() if hasattr(os, "getpgrp") else my_pid
-        os.ftruncate(pidlock_fd, 0)
-        os.lseek(pidlock_fd, 0, os.SEEK_SET)
-        os.write(pidlock_fd, f"{my_pid}:{my_pgid}:{clean_run}\n".encode("utf-8"))
+        try:
+            pidlock_stack.enter_context(
+                _atomic.acquire_pidlock(pidlock_path, content=pidlock_payload, mode=0o600)
+            )
+        except BlockingIOError as exc:
+            raise ChainExecutionError(
+                f"Stream {clean_chain}/{clean_stream} run {clean_run} is already locked"
+            ) from exc
 
         with chain_lock(primary):
             state = _load_state_unlocked(primary, clean_chain)
@@ -2201,12 +2167,7 @@ def run_stream_trampoline(
         receipt["followon_ingest"] = followon_res
         return receipt
     finally:
-        if _fcntl is not None:
-            try:
-                _fcntl.flock(pidlock_fd, _fcntl.LOCK_UN)
-            except OSError:
-                pass
-        os.close(pidlock_fd)
+        pidlock_stack.close()
 
 
 # ---------------------------------------------------------------------------

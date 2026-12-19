@@ -671,38 +671,35 @@ _CLI_STARTUP_SQLITE_BAN_FILES: frozenset[str] = frozenset({
     "framework/cns_extensions.py",
 })
 
+# Out-of-scope entries remain monotonically ratcheted below:
+#   - Wave-1 core entrypoints (epic.py, cns_board.py, cns_control.py, cns_backlog.py, etc.)
+#   - Inherently local OS/network/process/telemetry utilities (cns_worktree.py, cns_sandbox.py,
+#     cns_sentinel.py, cns_service.py, cns_device.py, cns_mcp_http.py, cns_remote_*, cns_webhooks.py,
+#     cns_finops_parsers.py, cns_recall.py, cns_site.py, cns_sim.py, cns_doctor.py, etc.)
+#   - Legacy research / module bridges (modules/*)
+# All 19 Wave-2 migrated secondary modules (intake, routing, bulk, review, human_wait, triggers,
+# blueprints, hygiene, gc, housekeep, digest, rollback, chain, bakeoff, autopilot_kernel, reflex,
+# cross_repo, init, publish_audit) are burned down to 0 and omitted (default ceiling = 0).
 _LEGACY_RAW_IO_DEBT: dict[str, int] = {
     "framework/audit_state.py": 3,
     "framework/claim_store.py": 18,
     "framework/cns_ambient.py": 1,
-    "framework/cns_autopilot_kernel.py": 22,
     "framework/cns_backlog.py": 9,
-    "framework/cns_bakeoff.py": 5,
-    "framework/cns_blueprints.py": 10,
     "framework/cns_board.py": 28,
-    "framework/cns_bulk.py": 2,
-    "framework/cns_chain.py": 10,
     "framework/cns_chat_store.py": 4,
     "framework/cns_community.py": 4,
     "framework/cns_control.py": 9,
     "framework/cns_control_loops.py": 4,
-    "framework/cns_cross_repo.py": 3,
     "framework/cns_deps.py": 8,
     "framework/cns_device.py": 4,
     "framework/cns_diff.py": 6,
-    "framework/cns_digest.py": 5,
     "framework/cns_doctor.py": 24,
     "framework/cns_email_cos.py": 5,
     "framework/cns_factory.py": 1,
     "framework/cns_finops.py": 3,
     "framework/cns_finops_parsers.py": 10,
     "framework/cns_followon.py": 5,
-    "framework/cns_gc.py": 4,
     "framework/cns_guard.py": 13,
-    "framework/cns_housekeep.py": 4,
-    "framework/cns_human_wait.py": 2,
-    "framework/cns_init.py": 23,
-    "framework/cns_intake.py": 12,
     "framework/cns_llm_router.py": 3,
     "framework/cns_mandates.py": 4,
     "framework/cns_mcp.py": 2,
@@ -714,16 +711,11 @@ _LEGACY_RAW_IO_DEBT: dict[str, int] = {
     "framework/cns_preflight.py": 3,
     "framework/cns_privacy.py": 14,
     "framework/cns_proof.py": 7,
-    "framework/cns_publish_audit.py": 2,
     "framework/cns_recall.py": 11,
-    "framework/cns_reflex.py": 5,
     "framework/cns_remote_leases.py": 1,
     "framework/cns_remote_transport.py": 4,
     "framework/cns_replay.py": 6,
-    "framework/cns_review.py": 1,
     "framework/cns_rewind.py": 8,
-    "framework/cns_rollback.py": 1,
-    "framework/cns_routing.py": 2,
     "framework/cns_rules_lint.py": 1,
     "framework/cns_sandbox.py": 9,
     "framework/cns_security.py": 4,
@@ -734,7 +726,6 @@ _LEGACY_RAW_IO_DEBT: dict[str, int] = {
     "framework/cns_site.py": 27,
     "framework/cns_skills.py": 7,
     "framework/cns_top.py": 2,
-    "framework/cns_triggers.py": 5,
     "framework/cns_trust.py": 26,
     "framework/cns_upstream.py": 11,
     "framework/cns_webhooks.py": 3,
@@ -755,32 +746,23 @@ _LEGACY_RAW_IO_DEBT: dict[str, int] = {
     "modules/trackers/bridge.py": 4,
 }
 
+# Out-of-scope entries remain monotonically ratcheted below (same scope note as _LEGACY_RAW_IO_DEBT).
+# All 19 Wave-2 migrated secondary modules are burned down to 0 and omitted (default ceiling = 0).
 _LEGACY_ATOMIC_DEBT: dict[str, int] = {
     "framework/cns_ambient.py": 1,
-    "framework/cns_autopilot_kernel.py": 3,
     "framework/cns_backlog.py": 2,
-    "framework/cns_bakeoff.py": 1,
-    "framework/cns_blueprints.py": 1,
     "framework/cns_board.py": 23,
-    "framework/cns_bulk.py": 1,
-    "framework/cns_chain.py": 3,
     "framework/cns_chat_store.py": 6,
     "framework/cns_community.py": 3,
     "framework/cns_control.py": 9,
     "framework/cns_device.py": 2,
     "framework/cns_diff.py": 2,
-    "framework/cns_digest.py": 1,
     "framework/cns_email_cos.py": 6,
     "framework/cns_factory.py": 2,
     "framework/cns_finops.py": 1,
     "framework/cns_finops_parsers.py": 1,
     "framework/cns_followon.py": 2,
-    "framework/cns_gc.py": 2,
     "framework/cns_guard.py": 1,
-    "framework/cns_housekeep.py": 1,
-    "framework/cns_human_wait.py": 1,
-    "framework/cns_init.py": 11,
-    "framework/cns_intake.py": 13,
     "framework/cns_llm_router.py": 2,
     "framework/cns_mandates.py": 7,
     "framework/cns_mcp.py": 1,
@@ -790,12 +772,8 @@ _LEGACY_ATOMIC_DEBT: dict[str, int] = {
     "framework/cns_plan_gate.py": 1,
     "framework/cns_privacy.py": 4,
     "framework/cns_proof.py": 1,
-    "framework/cns_publish_audit.py": 1,
-    "framework/cns_reflex.py": 1,
     "framework/cns_remote_transport.py": 1,
-    "framework/cns_review.py": 1,
     "framework/cns_rewind.py": 4,
-    "framework/cns_routing.py": 3,
     "framework/cns_sandbox.py": 3,
     "framework/cns_security.py": 1,
     "framework/cns_sentinel.py": 1,
@@ -803,7 +781,6 @@ _LEGACY_ATOMIC_DEBT: dict[str, int] = {
     "framework/cns_showcase.py": 1,
     "framework/cns_site.py": 10,
     "framework/cns_skills.py": 1,
-    "framework/cns_triggers.py": 1,
     "framework/cns_trust.py": 1,
     "framework/cns_upstream.py": 3,
     "framework/cns_worktree.py": 1,
@@ -3721,9 +3698,37 @@ def check_v180_intake_bridge_and_board_notice_ratchet(
                 errors.append(
                     "v1.8.0 intake-bridge ratchet violation: create_intake_drop() must call enforce_card_write_privacy()"
                 )
-            if not (_has_attr_name(drop_fn, "O_CREAT") and _has_attr_name(drop_fn, "O_EXCL")):
+            has_spi_create_if_absent = False
+            has_non_atomic_write = False
+            for sub in ast.walk(drop_fn):
+                if not isinstance(sub, ast.Call):
+                    continue
+                if _is_atomic_write_call(sub):
+                    has_non_atomic_write = True
+                elif isinstance(sub.func, ast.Attribute) and sub.func.attr in ("write_text", "write_bytes"):
+                    has_non_atomic_write = True
+                elif isinstance(sub.func, ast.Attribute) and sub.func.attr == "write_cas":
+                    for kw in sub.keywords:
+                        if kw.arg == "expected_version":
+                            val = kw.value
+                            if (isinstance(val, ast.Name) and val.id == "CREATE_IF_ABSENT") or (
+                                isinstance(val, ast.Attribute) and val.attr == "CREATE_IF_ABSENT"
+                            ):
+                                has_spi_create_if_absent = True
+                elif isinstance(sub.func, ast.Name) and sub.func.id == "write_cas":
+                    for kw in sub.keywords:
+                        if kw.arg == "expected_version":
+                            val = kw.value
+                            if (isinstance(val, ast.Name) and val.id == "CREATE_IF_ABSENT") or (
+                                isinstance(val, ast.Attribute) and val.attr == "CREATE_IF_ABSENT"
+                            ):
+                                has_spi_create_if_absent = True
+            has_legacy_excl_open = _has_attr_name(drop_fn, "O_CREAT") and _has_attr_name(drop_fn, "O_EXCL")
+            if not (has_spi_create_if_absent or has_legacy_excl_open) or has_non_atomic_write:
                 errors.append(
-                    "v1.8.0 intake-bridge ratchet violation: create_intake_drop() must use O_CREAT | O_EXCL atomic open"
+                    "v1.8.0 intake-bridge ratchet violation: create_intake_drop() must use "
+                    "write_cas(..., expected_version=CREATE_IF_ABSENT) or O_CREAT | O_EXCL atomic open "
+                    "(no non-atomic direct writes)"
                 )
         render_fn = fn_map.get("_render_intake_card_markdown")
         if render_fn is None or not _has_call_name(render_fn, "safe_dump"):

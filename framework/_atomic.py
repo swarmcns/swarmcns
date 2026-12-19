@@ -9,15 +9,22 @@ any partial temp file is cleaned up on exception.
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
 import os
 import stat
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import yaml
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    _fcntl = None  # type: ignore[assignment]
 
 _WINDOWS_REPLACE_ATTEMPTS = 5
 
@@ -175,9 +182,81 @@ def atomic_write_yaml(
     )
 
 
+def is_pidlock_held(path: Path | str) -> bool:
+    """Return True iff the POSIX ``flock`` on ``path`` is currently held by another process."""
+    if _fcntl is None:
+        return True
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return False
+    try:
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                return True
+            return False
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return False
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def acquire_pidlock(
+    path: Path | str,
+    *,
+    content: bytes = b"",
+    mode: int = 0o600,
+) -> Iterator[int]:
+    """Hold an exclusive non-blocking ``O_NOFOLLOW`` ``flock`` on ``path`` for the context lifetime.
+
+    Raises ``BlockingIOError`` immediately if another process already holds the lock.
+    """
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, mode)
+    locked = False
+    try:
+        if os.name != "nt":
+            try:
+                os.fchmod(fd, mode)
+            except OSError:
+                pass
+        if _fcntl is not None:
+            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            locked = True
+        if content:
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            view = memoryview(content)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    break
+                written += n
+        yield fd
+    finally:
+        if locked and _fcntl is not None:
+            try:
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
 __all__ = [
+    "acquire_pidlock",
     "atomic_write_bytes",
     "atomic_write_json",
     "atomic_write_text",
     "atomic_write_yaml",
+    "is_pidlock_held",
 ]
