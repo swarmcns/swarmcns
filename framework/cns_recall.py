@@ -552,13 +552,26 @@ def _sidecar_scope_for_rel(rel_path: str, scope_map: dict[str, str]) -> str | No
     if direct:
         found.append(direct)
     parts = clean_rel.split("/")
+    # Walk every enclosing directory prefix via _sidecar_scope_for_epic so
+    # epic-root markdown specs (e.g. specs/EPIC_006_MNT/006_000_MNT_*.md) and
+    # nested artifacts inherit epic-level sidecar narrowing monotonically
+    # across _cns/EPIC.md, _eos/EPIC.md, and <ep_rel>.
+    seen_anc: set[str] = set()
+    for idx in range(len(parts) - 1, 0, -1):
+        anc_rel = "/".join(parts[:idx])
+        if not anc_rel or anc_rel in seen_anc:
+            continue
+        seen_anc.add(anc_rel)
+        ep_meta = parts[idx] if parts[idx] in ("_cns", "_eos") else None
+        ep_sc = _sidecar_scope_for_epic(anc_rel, scope_map, ep_meta_dir_name=ep_meta)
+        if ep_sc:
+            found.append(ep_sc)
     for marker in ("_cns", "_eos"):
         if marker in parts:
-            idx = parts.index(marker)
-            ep_rel = "/".join(parts[:idx])
-            ep_sc = _sidecar_scope_for_epic(ep_rel, scope_map, ep_meta_dir_name=marker)
-            if ep_sc:
-                found.append(ep_sc)
+            if parts.index(marker) == 0:
+                ep_sc = _sidecar_scope_for_epic("", scope_map, ep_meta_dir_name=marker)
+                if ep_sc:
+                    found.append(ep_sc)
             break
     if not found:
         return None
@@ -707,10 +720,47 @@ class _SidecarNarrowingStoreWrapper:
             out.append(entry if eff_sc == entry.scope_id else _dc_replace(entry, scope_id=eff_sc))
         return out
 
+    def _narrow_decisions_content_scope(self, logical_key: str, raw_text: str, eff_sc: str) -> str:
+        clean_k = str(logical_key or "").replace("\\", "/").lstrip("/")
+        if clean_k != "DECISIONS.md" and not clean_k.endswith("/DECISIONS.md"):
+            return eff_sc
+        cands: list[str] = [eff_sc]
+        if raw_text.lstrip("\ufeff").startswith("---"):
+            try:
+                import cns_storage_git as _cs_git_dec  # noqa: PLC0415
+
+                fm_sc = _cs_git_dec._infer_front_matter_scope(
+                    clean_k,
+                    raw_text.encode("utf-8", errors="ignore"),
+                )
+                if fm_sc:
+                    cands.append(fm_sc)
+            except Exception:  # noqa: BLE001
+                return cns_storage.SCOPE_LOCAL_PRIVATE
+        try:
+            parsed_decs = epic_mod.parse_decisions(raw_text)
+        except Exception:  # noqa: BLE001
+            return cns_storage.SCOPE_LOCAL_PRIVATE
+        for dec in parsed_decs:
+            d_sc = dec.field_norm("scope_id").strip().strip("*_`")
+            if d_sc:
+                cands.append(d_sc)
+            d_vis = dec.field_norm("visibility").strip().strip("*_`").lower()
+            if d_vis:
+                cands.append(_derive_scope_id(explicit_scope=None, visibility=d_vis, is_private=False))
+        return _clamp_monotonic_scope(*cands)
+
     def read(self, ref: cns_storage.ObjRef, *, viewer: cns_storage.ViewerContext) -> Any:
         res = self._inner.read(ref, viewer=viewer)
         if isinstance(res, cns_storage.Readable):
             eff_sc = self._narrow_scope(res.ref.logical_key, res.scope_id)
+            clean_k = str(res.ref.logical_key or "").replace("\\", "/").lstrip("/")
+            if clean_k == "DECISIONS.md" or clean_k.endswith("/DECISIONS.md"):
+                try:
+                    raw_txt = res.as_text() if hasattr(res, "as_text") else res.data.decode("utf-8", errors="replace")
+                    eff_sc = self._narrow_decisions_content_scope(clean_k, raw_txt, eff_sc)
+                except Exception:  # noqa: BLE001
+                    eff_sc = cns_storage.SCOPE_LOCAL_PRIVATE
             if not viewer.can_see(eff_sc):
                 return cns_storage.Locked(
                     ref=res.ref,
@@ -783,6 +833,179 @@ def _extract_locked_local_scope_for_indexer(
     except Exception:
         return None
     return None
+
+
+def _mount_default_scope_for_path(registry: Any, target_path: Path) -> str | None:
+    """Return the effective POSIX mount ``default_scope`` covering ``target_path`` (if non-public)."""
+    if registry is None:
+        return None
+    try:
+        target_res = target_path.expanduser().resolve()
+    except OSError:
+        return None
+    try:
+        mount_ids = list(registry.list_mounts())
+    except Exception:  # noqa: BLE001
+        return None
+    candidates: list[tuple[int, str, str]] = []
+    default_mount_scope: str | None = None
+    for mid in mount_ids:
+        try:
+            m_reg = registry.get_mount(mid)
+            caps = m_reg.provider.capabilities()
+        except Exception:  # noqa: BLE001
+            continue
+        if not getattr(caps, "posix_path_backed", False) or m_reg.root_path is None:
+            continue
+        try:
+            m_root_res = m_reg.root_path.expanduser().resolve()
+        except OSError:
+            continue
+        matched = False
+        for anchor in (m_reg.root_path.expanduser(), m_root_res):
+            try:
+                target_res.relative_to(anchor)
+                matched = True
+                break
+            except ValueError:
+                continue
+        if not matched:
+            continue
+        if mid == cns_storage.DEFAULT_MOUNT:
+            # StoreRegistry.register_mount defaults DEFAULT_MOUNT's metadata to
+            # SCOPE_REPO_PRIVATE even when GitPlainStore itself defaults to SCOPE_PUBLIC.
+            prov_sc = getattr(m_reg.provider, "_default_scope", None) or getattr(
+                m_reg.provider, "default_scope", None
+            )
+            if prov_sc:
+                default_mount_scope = cns_storage.normalize_scope_id(prov_sc)
+            elif getattr(caps, "backend_id", None) != cns_storage.DEFAULT_BACKEND:
+                default_mount_scope = cns_storage.normalize_scope_id(m_reg.default_scope)
+            else:
+                default_mount_scope = cns_storage.SCOPE_PUBLIC
+            continue
+        m_sc = cns_storage.normalize_scope_id(m_reg.default_scope)
+        candidates.append((-len(m_root_res.parts), mid, m_sc))
+    matched_scopes: list[str] = []
+    if default_mount_scope and default_mount_scope != cns_storage.SCOPE_PUBLIC:
+        matched_scopes.append(default_mount_scope)
+    if candidates:
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        top_depth = candidates[0][0]
+        for depth, _mid, m_sc in candidates:
+            if depth == top_depth:
+                matched_scopes.append(m_sc)
+            else:
+                break
+    if not matched_scopes:
+        return None
+    return _clamp_monotonic_scope(*matched_scopes)
+
+
+def _epic_frontmatter_and_mount_scope(
+    root: Path,
+    ep_root: Path,
+    *,
+    ep_meta_dir_name: str | None = None,
+    registry: Any = None,
+) -> str | None:
+    """Return epic scope floor from ``EPIC.md`` frontmatter and mount ``default_scope``.
+
+    Fails closed to ``local_private`` if ``EPIC.md`` (or its meta dir) is a
+    symlink, non-regular file, or unreadable.
+    """
+    candidates: list[str] = []
+    mount_sc = _mount_default_scope_for_path(registry, ep_root)
+    if mount_sc:
+        candidates.append(mount_sc)
+
+    meta_names: list[str] = []
+    if ep_meta_dir_name:
+        meta_names.append(ep_meta_dir_name)
+    for fallback_meta in ("_cns", "_eos"):
+        if fallback_meta not in meta_names:
+            meta_names.append(fallback_meta)
+
+    try:
+        import cns_storage_git as _cs_git  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        _cs_git = None  # type: ignore[assignment]
+
+    for mname in meta_names:
+        meta_dir = ep_root / mname
+        try:
+            d_st = os.lstat(str(meta_dir))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return cns_storage.SCOPE_LOCAL_PRIVATE
+        if stat.S_ISLNK(d_st.st_mode) or not stat.S_ISDIR(d_st.st_mode):
+            return cns_storage.SCOPE_LOCAL_PRIVATE
+        md_path = meta_dir / "EPIC.md"
+        try:
+            st_l = os.lstat(str(md_path))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return cns_storage.SCOPE_LOCAL_PRIVATE
+        if stat.S_ISLNK(st_l.st_mode) or not stat.S_ISREG(st_l.st_mode):
+            return cns_storage.SCOPE_LOCAL_PRIVATE
+        try:
+            if _cs_git is None or not hasattr(_cs_git, "_read_regular_nofollow"):
+                return cns_storage.SCOPE_LOCAL_PRIVATE
+            max_bytes = int(getattr(cns_storage, "DEFAULT_MAX_ARTIFACT_BYTES", 8 * 1024 * 1024))
+            raw_epic, _st_f = _cs_git._read_regular_nofollow(
+                md_path,
+                max_bytes=max_bytes,
+                ref_uri=f"cns://git_plain/{cns_storage.DEFAULT_MOUNT}/{mname}/EPIC.md",
+            )
+            raw_epic = raw_epic[:65536]
+        except Exception:  # noqa: BLE001
+            return cns_storage.SCOPE_LOCAL_PRIVATE
+
+        fm_sc: str | None = None
+        if _cs_git is not None and hasattr(_cs_git, "_infer_front_matter_scope"):
+            fm_sc = _cs_git._infer_front_matter_scope(f"{mname}/EPIC.md", raw_epic)
+        if fm_sc:
+            candidates.append(fm_sc)
+        if fm_sc is None or (
+            fm_sc == cns_storage.SCOPE_PUBLIC
+            and any(tok in raw_epic for tok in (b"mount:", b"tenant:", b"stream:"))
+        ):
+            try:
+                txt = raw_epic.decode("utf-8", errors="replace")
+                fm_text, _body, _n = epic_mod.split_front_matter(txt)
+                if fm_text:
+                    loaded = cns_config.yaml_safe_load(fm_text)
+                    if isinstance(loaded, dict):
+                        fm_meta = {str(k): epic_mod.norm_value(v) for k, v in loaded.items()}
+                        fm_exp = fm_meta.get("scope_id")
+                        fm_vis = str(fm_meta.get("visibility") or "").strip().lower()
+                        fm_priv = (
+                            _truthy_flag(fm_meta.get("private"))
+                            or _truthy_flag(fm_meta.get("is_private"))
+                            or _truthy_flag(fm_meta.get("local_private"))
+                        )
+                        extra_sc: str | None = None
+                        if fm_exp is not None and str(fm_exp).strip():
+                            extra_sc = _derive_scope_id(
+                                explicit_scope=fm_exp,
+                                visibility=fm_vis or None,
+                                is_private=fm_priv,
+                            )
+                        elif fm_vis or fm_priv:
+                            extra_sc = _derive_scope_id(
+                                explicit_scope=None,
+                                visibility=fm_vis or None,
+                                is_private=fm_priv,
+                            )
+                        if extra_sc:
+                            candidates.append(extra_sc)
+            except Exception:  # noqa: BLE001
+                return cns_storage.SCOPE_LOCAL_PRIVATE
+    if not candidates:
+        return None
+    return _clamp_monotonic_scope(*candidates)
 
 
 def _doc_row_scope_id(drow: sqlite3.Row | dict[str, Any], mdict: dict[str, Any] | None = None) -> str:
@@ -2428,8 +2651,11 @@ def _card_private_flag(
         explicit_scope,
     )
     if card_scope != cns_storage.SCOPE_PUBLIC:
-        base_scope = _derive_scope_id(visibility=base_vis, is_private=False)
-        eff_vis = _clamp_monotonic_scope(base_scope, card_scope)
+        if raw_vis:
+            base_scope = _derive_scope_id(visibility=raw_vis, is_private=False)
+            eff_vis = _clamp_monotonic_scope(base_scope, card_scope)
+        else:
+            eff_vis = card_scope
         if eff_vis == cns_storage.SCOPE_LOCAL_PRIVATE and raw_vis in ("", "private"):
             vis_raw = "private"
         else:
@@ -2481,7 +2707,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
         if prev is None or weight > prev:
             edges[key] = weight
 
-    epic_by_rel: list[tuple[str, str, bool, str | None]] = []
+    epic_by_rel: list[tuple[str, str, bool, str | None, str]] = []
     _scope_reg, _scope_prov, _scope_map, _is_gp_scope, _sidecar_ok = _open_local_scope_lookup_for_indexer(root)
 
     for ep in epics:
@@ -2503,7 +2729,18 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
             if not _sidecar_ok
             else _sidecar_scope_for_epic(ep_rel, _scope_map, ep_meta_dir_name=_ep_meta_name)
         )
-        epic_by_rel.append((ep_rel, epic_id, ep_is_private, _ep_sidecar_scope))
+        _ep_fm_mount_scope = _epic_frontmatter_and_mount_scope(
+            root,
+            ep.root,
+            ep_meta_dir_name=_ep_meta_name,
+            registry=_scope_reg,
+        )
+        _ep_scope_id = _clamp_monotonic_scope(
+            cns_storage.SCOPE_LOCAL_PRIVATE if ep_is_private else cns_storage.SCOPE_PUBLIC,
+            _ep_fm_mount_scope,
+            _ep_sidecar_scope,
+        )
+        epic_by_rel.append((ep_rel, epic_id, ep_is_private, _ep_sidecar_scope, _ep_scope_id))
 
         cards, _errs, extras = streams_mod._load_cards_cached(ep, epic_mod)
         for cid, card in cards.items():
@@ -2556,6 +2793,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 _orig_card_scope,
                 getattr(card, "scope_id", None),
                 _locked_scope,
+                _ep_scope_id,
                 _ep_sidecar_scope,
                 _sidecar_scope,
                 card.meta.get("scope_id") if isinstance(getattr(card, "meta", None), dict) else None,
@@ -2729,6 +2967,18 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 dec_mtime_ns = 0
                 dec_fallback_epoch = 0.0
                 dec_file_text = ""
+            _dec_locked_sc: str | None = None
+            _dec_file_fm_scope: str | None = None
+            if dec_file_text.lstrip("\ufeff").startswith("---"):
+                try:
+                    import cns_storage_git as _cs_git_dec  # noqa: PLC0415
+
+                    _dec_file_fm_scope = _cs_git_dec._infer_front_matter_scope(
+                        dec_rel,
+                        dec_file_text.encode("utf-8", errors="ignore"),
+                    )
+                except Exception:  # noqa: BLE001
+                    _dec_file_fm_scope = cns_storage.SCOPE_LOCAL_PRIVATE
             _dec_load_sidecar = (
                 cns_storage.SCOPE_LOCAL_PRIVATE
                 if not _sidecar_ok
@@ -2738,6 +2988,8 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 )
             )
             _dec_idx_scopes = set(cns_storage.ViewerContext.local_cli().visible)
+            if _ep_scope_id and _ep_scope_id != cns_storage.SCOPE_PUBLIC:
+                _dec_idx_scopes.add(_ep_scope_id)
             if _dec_load_sidecar and _dec_load_sidecar != cns_storage.SCOPE_PUBLIC:
                 _dec_idx_scopes.add(_dec_load_sidecar)
             _dec_idx_viewer = cns_storage.ViewerContext.create(
@@ -2852,12 +3104,27 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                         _scope_map.get(dec_rel) if _is_gp_scope else None,
                     )
                 )
+                _dec_scope_field = dec.field_norm("scope_id").strip().strip("*_`") or None
+                _dec_vis_field = dec.field_norm("visibility").strip().strip("*_`").lower()
+                _dec_vis_field_scope = (
+                    _derive_scope_id(explicit_scope=None, visibility=_dec_vis_field, is_private=False)
+                    if _dec_vis_field
+                    else None
+                )
                 _dec_base_scope = _derive_scope_id(
                     explicit_scope=None,
                     visibility=vis_raw,
                     is_private=bool(is_priv),
                 )
-                _dec_eff_scope = _clamp_monotonic_scope(_dec_base_scope, _dec_sidecar_scope)
+                _dec_eff_scope = _clamp_monotonic_scope(
+                    _ep_scope_id,
+                    _dec_locked_sc,
+                    _dec_file_fm_scope,
+                    _dec_scope_field,
+                    _dec_vis_field_scope,
+                    _dec_base_scope,
+                    _dec_sidecar_scope,
+                )
                 if _dec_eff_scope != cns_storage.SCOPE_PUBLIC:
                     is_priv = True
                     if vis_raw == "public":
@@ -2969,14 +3236,27 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
         if not full_text and not title:
             return
         owning_epic = ""
+        owning_ep_rel_len = -1
         ep_priv_owner = False
-        ep_sidecar_owner: str | None = None
-        for ep_rel, ep_id, ep_priv, ep_sc in epic_by_rel:
+        ep_sidecar_owners: list[str] = []
+        ep_scope_owners: list[str] = []
+        for ep_rel, ep_id, ep_priv, ep_sc, ep_scope in epic_by_rel:
             if rel_path == ep_rel or rel_path.startswith(ep_rel + "/"):
-                owning_epic = ep_id
-                ep_priv_owner = ep_priv
-                ep_sidecar_owner = ep_sc
-                break
+                if len(ep_rel) > owning_ep_rel_len:
+                    owning_ep_rel_len = len(ep_rel)
+                    owning_epic = ep_id
+                if ep_priv:
+                    ep_priv_owner = True
+                if ep_sc:
+                    ep_sidecar_owners.append(ep_sc)
+                if ep_scope:
+                    ep_scope_owners.append(ep_scope)
+        ep_sidecar_owner: str | None = (
+            _clamp_monotonic_scope(*ep_sidecar_owners) if ep_sidecar_owners else None
+        )
+        ep_scope_owner: str | None = (
+            _clamp_monotonic_scope(*ep_scope_owners) if ep_scope_owners else None
+        )
         vis_raw = str(fm_meta.get("visibility") or "").strip().lower()
         if not vis_raw and (fm_meta.get("private") is True or str(fm_meta.get("private") or "").lower() in ("true", "yes", "1")):
             vis_raw = "private"
@@ -3044,15 +3324,18 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
             if not _sidecar_ok
             else _clamp_monotonic_scope(
                 ep_sidecar_owner,
-                _scope_map.get(rel_path) if _is_gp_scope else None,
+                _sidecar_scope_for_rel(rel_path, _scope_map) if _is_gp_scope else None,
             )
         )
+        _md_mount_scope = _mount_default_scope_for_path(_scope_reg, path)
         _md_eff_scope = _clamp_monotonic_scope(
             _derive_scope_id(
                 explicit_scope=fm_meta.get("scope_id"),
                 visibility=vis_raw,
                 is_private=bool(is_priv),
             ),
+            ep_scope_owner,
+            _md_mount_scope,
             _md_sidecar_scope,
         )
         if _md_eff_scope != cns_storage.SCOPE_PUBLIC:
@@ -8649,12 +8932,19 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
             if not _sidecar_ok
             else _sidecar_scope_for_epic(ep_rel, _scope_map, ep_meta_dir_name=meta_dir_name)
         )
+        _ep_fm_mount_scope = _epic_frontmatter_and_mount_scope(
+            root,
+            ep_root,
+            ep_meta_dir_name=meta_dir_name,
+            registry=_scope_reg,
+        )
+        _ep_floor_scope = _clamp_monotonic_scope(_ep_fm_mount_scope, _ep_sidecar_scope)
         prev_epic = old_epics.get(ep_rel)
         prev_epic_scope = prev_epic[6] if prev_epic is not None else None
         epic_sidecar_changed = bool(
             prev_epic_scope is not None
-            and _ep_sidecar_scope is not None
-            and _clamp_monotonic_scope(prev_epic_scope, _ep_sidecar_scope) != prev_epic_scope
+            and _ep_floor_scope != cns_storage.SCOPE_PUBLIC
+            and _clamp_monotonic_scope(prev_epic_scope, _ep_floor_scope) != prev_epic_scope
         )
         epic_changed = bool(
             force
@@ -8686,6 +8976,7 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
                     visibility="private" if ep_is_private else "public",
                     is_private=bool(ep_is_private),
                 ),
+                _ep_fm_mount_scope,
                 _ep_sidecar_scope,
             )
             if ep_scope_id != cns_storage.SCOPE_PUBLIC:
@@ -8717,7 +9008,8 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
         else:
             assert prev_epic is not None
             ep_is_private = bool(prev_epic[2])
-            if _ep_sidecar_scope is not None and _ep_sidecar_scope != cns_storage.SCOPE_PUBLIC:
+            ep_scope_id = _clamp_monotonic_scope(prev_epic_scope, _ep_floor_scope)
+            if ep_scope_id != cns_storage.SCOPE_PUBLIC:
                 ep_is_private = True
             stream_id = prev_epic[3]
             try:
@@ -8772,6 +9064,7 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
                 _orig_card_scope,
                 getattr(card, "scope_id", None),
                 _locked_scope,
+                ep_scope_id,
                 _ep_sidecar_scope,
                 _sidecar_scope,
                 card.meta.get("scope_id") if isinstance(getattr(card, "meta", None), dict) else None,
@@ -10287,7 +10580,7 @@ def sync_mounts_to_recall_shards(
     else:
         eff_sidecar_map = sidecar_map
         eff_sidecar_ok = bool(sidecar_ok)
-    wrap_sidecar = reg_root is not None and (not eff_sidecar_ok or bool(eff_sidecar_map))
+    wrap_sidecar = reg_root is not None
 
     ordered_mounts = registry.list_mounts()
     for mid in ordered_mounts:
