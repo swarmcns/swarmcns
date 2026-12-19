@@ -80,8 +80,16 @@ _REV_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _KIND_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _REF_SEG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_DEC_ID_RE = re.compile(r"^DEC-[A-Za-z0-9-]+$", re.IGNORECASE)
-_DEC_HEADING_RE = re.compile(r"^#{2,4}\s+(DEC-[A-Za-z0-9-]+)\b(.*)$", re.IGNORECASE)
+_DEC_ID_RE = re.compile(r"^(?:D-\d{8}-\d{2,}|DEC-[A-Za-z0-9-]+)$", re.IGNORECASE)
+_DEC_HEADING_RE = re.compile(
+    r"^#{2,4}\s+(D-\d{8}-\d{2,}|DEC-[A-Za-z0-9-]+)\b(.*)$",
+    re.IGNORECASE,
+)
+_DEC_TOKEN_FIND_RE = re.compile(r"\b(D-\d{8}-\d{2,}|DEC-[A-Za-z0-9-]+)\b", re.IGNORECASE)
+_DEC_SUPERSEDES_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s+)?(?:\*{1,2})?supersedes(?:\*{1,2})?\s*[:=]\s*(?:\*{1,2})?\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
 
 _SUPERSEDED_STATUSES: frozenset[str] = frozenset(
     {"moved", "archived", "trashed", "superseded", "replaced", "rolled_back"}
@@ -453,8 +461,10 @@ def _check_decision_in_text(
         return False, False, None
 
     section_lines = [found_heading_rest]
-    for line in lines[found_idx + 1 :]:
+    section_end = len(lines)
+    for offset, line in enumerate(lines[found_idx + 1 :], start=found_idx + 1):
         if re.match(r"^#{1,4}\s+", line):
+            section_end = offset
             break
         section_lines.append(line)
     section_text = "\n".join(section_lines)
@@ -477,6 +487,35 @@ def _check_decision_in_text(
         return True, True, m_st.group(1) if m_st else "superseded"
     if re.search(r"\(\s*(superseded|rolled[_\s-]back)\b", found_heading_rest.lower()):
         return True, True, "superseded"
+
+    # Append-only DECISIONS.md scan: check subsequent decision entries for `supersedes:` referencing dec_id.
+    current_dec_id: str | None = None
+    for line in lines[section_end:]:
+        stripped = line.strip()
+        h_match = _DEC_HEADING_RE.match(stripped)
+        if h_match:
+            current_dec_id = h_match.group(1).strip()
+            continue
+        if re.match(r"^#{1,4}\s+", stripped):
+            current_dec_id = None
+            continue
+        if not current_dec_id or current_dec_id.upper() == target_upper:
+            continue
+        sup_line = _DEC_SUPERSEDES_LINE_RE.match(line)
+        if not sup_line:
+            continue
+        rhs = sup_line.group(1).strip()
+        for tok in _DEC_TOKEN_FIND_RE.findall(rhs):
+            if tok.upper() == target_upper:
+                if not resolve_targets:
+                    return True, True, "superseded"
+                return True, True, _sanitize_superseded_target(
+                    current_dec_id,
+                    viewer,
+                    store=store,
+                    backend_id=backend_id,
+                    mount_id=mount_id,
+                )
     return True, False, None
 
 
@@ -758,7 +797,7 @@ def _locate_artifact(
                 )
                 return "superseded", [sib_ref], sup_by or bucket_dir
 
-    # 2. Structured lookup for EPIC/CARD, CARD, EPIC, and DEC-* references.
+    # 2. Structured lookup for EPIC/CARD, CARD, EPIC, and DEC-*/D-* references.
     parts = ref_str.split("/")
     epic_filter: str | None = None
     item_id: str
@@ -769,7 +808,7 @@ def _locate_artifact(
     else:
         return "missing", [], None
 
-    # Decision lookup (DEC-*).
+    # Decision lookup (DEC-* / D-YYYYMMDD-NN).
     if _DEC_ID_RE.fullmatch(item_id):
         dec_entries: list[ArtifactEntry] = []
         for root_prefix in ("specs", "epics", ""):

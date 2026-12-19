@@ -4559,7 +4559,24 @@ def _sync_visible_doc_scopes_to_shard_provider(
         if prev_row is not None and str(prev_row[0]) == sig:
             continue
 
-        # Wipe only document/edge projection tables in this scope; preserve Hebbian state.
+        # Evict Hebbian exposures/reinforcements for doc_ids removed or narrowed out of this scope.
+        prior_doc_ids = {str(r[0]) for r in sconn.execute("SELECT doc_id FROM docs").fetchall()}
+        curr_doc_ids = {str(dd["doc_id"]) for dd in sc_docs}
+        for stale_did in sorted(prior_doc_ids - curr_doc_ids):
+            live_sc = all_visible_doc_scopes.get(stale_did)
+            if live_sc is not None and lattice.allows_downward_ref(sc, live_sc):
+                continue
+            sconn.execute(
+                "DELETE FROM recall_recent_exposures "
+                "WHERE target_doc_id = ? OR src_id = ? OR dst_id = ?",
+                (stale_did, stale_did, stale_did),
+            )
+            sconn.execute(
+                "DELETE FROM edge_reinforcement WHERE src_id = ? OR dst_id = ?",
+                (stale_did, stale_did),
+            )
+
+        # Wipe only document/edge projection tables in this scope; preserve admissible Hebbian state.
         sconn.execute("DELETE FROM docs")
         sconn.execute("DELETE FROM doc_meta")
         sconn.execute("DELETE FROM doc_chunks")
@@ -9146,6 +9163,14 @@ def sync_recall_shards_from_index(
     edges_synced = 0
     touched_scopes: set[str] = set()
     doc_scope_map: dict[str, str] = {}
+    live_doc_ids_by_scope: dict[str, set[str]] = {}
+    live_epic_dirs_by_scope: dict[str, set[str]] = {}
+    live_card_paths_by_scope: dict[str, set[str]] = {}
+    live_edges_by_scope: dict[str, set[tuple[str, str, str]]] = {}
+    has_docs_table = False
+    has_epics_table = False
+    has_cards_table = False
+    has_edges_table = False
     eff_lattice = lattice if lattice is not None else cns_storage.DEFAULT_SCOPE_LATTICE
 
     with recall_index_lock(root):
@@ -9160,7 +9185,11 @@ def sync_recall_shards_from_index(
             }
         try:
             existing = _get_existing_tables(conn)
-            if "docs" in existing:
+            has_docs_table = "docs" in existing
+            has_epics_table = "epic_index" in existing
+            has_cards_table = "card_index" in existing
+            has_edges_table = "edges" in existing
+            if has_docs_table:
                 meta_map: dict[str, dict[str, Any]] = {}
                 if "doc_meta" in existing:
                     for mrow in conn.execute("SELECT doc_id, meta_json FROM doc_meta").fetchall():
@@ -9173,12 +9202,13 @@ def sync_recall_shards_from_index(
                     mdict = meta_map.get(did) or {}
                     scope = _doc_row_scope_id(drow, mdict)
                     doc_scope_map[did] = scope
+                    live_doc_ids_by_scope.setdefault(scope, set()).add(did)
                     doc_dict = dict(drow)
                     doc_dict["scope_id"] = scope
                     eff_provider.upsert_doc(scope, doc_dict, meta=mdict)
                     touched_scopes.add(scope)
                     docs_synced += 1
-            if "epic_index" in existing:
+            if has_epics_table:
                 epic_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(epic_index)").fetchall()}
                 for erow in conn.execute("SELECT * FROM epic_index").fetchall():
                     raw_sc = str(erow["scope_id"]).strip() if "scope_id" in epic_cols and erow["scope_id"] else ""
@@ -9187,10 +9217,13 @@ def sync_recall_shards_from_index(
                     )
                     ed = dict(erow)
                     ed["scope_id"] = scope
+                    epic_dir_val = str(ed.get("epic_dir") or "").strip()
+                    if epic_dir_val:
+                        live_epic_dirs_by_scope.setdefault(scope, set()).add(epic_dir_val)
                     eff_provider.upsert_epic(scope, ed)
                     touched_scopes.add(scope)
                     epics_synced += 1
-            if "card_index" in existing:
+            if has_cards_table:
                 card_fts_text: dict[tuple[bool, int], tuple[str, str]] = {}
                 for is_pub, ctbl in ((True, "card_fts_public"), (False, "card_fts_private")):
                     if ctbl not in existing:
@@ -9201,25 +9234,30 @@ def sync_recall_shards_from_index(
                     cd = dict(crow)
                     scope = _doc_row_scope_id(crow)
                     cd["scope_id"] = scope
+                    path_val = str(cd.get("path") or "").strip()
+                    if path_val:
+                        live_card_paths_by_scope.setdefault(scope, set()).add(path_val)
                     b_txt, t_txt = card_fts_text.get((scope == cns_storage.SCOPE_PUBLIC, int(cd["rid"])), ("", ""))
                     eff_provider.upsert_card(scope, cd, body=b_txt, tokens_meta=t_txt)
                     touched_scopes.add(scope)
                     cards_synced += 1
-            if "edges" in existing:
+            if has_edges_table:
                 for edr in conn.execute("SELECT src_id, dst_id, rel, weight FROM edges").fetchall():
                     src_id = str(edr["src_id"])
                     dst_id = str(edr["dst_id"])
+                    rel = str(edr["rel"])
                     src_scope = doc_scope_map.get(src_id)
                     dst_scope = doc_scope_map.get(dst_id)
                     if src_scope is None or dst_scope is None:
                         continue
                     if not eff_lattice.allows_downward_ref(src_scope, dst_scope):
                         continue
+                    live_edges_by_scope.setdefault(src_scope, set()).add((src_id, dst_id, rel))
                     eff_provider.upsert_edge(
                         src_scope,
                         src_id,
                         dst_id,
-                        str(edr["rel"]),
+                        rel,
                         float(edr["weight"]),
                         target_scope=dst_scope,
                     )
@@ -9227,7 +9265,115 @@ def sync_recall_shards_from_index(
         finally:
             conn.close()
 
-    for sc in sorted(touched_scopes):
+    shards_mod = _load_recall_shards_module()
+    list_known_fn = getattr(eff_provider, "list_known_scopes", None)
+    known_scopes: set[str] = set(list_known_fn()) if callable(list_known_fn) else set()
+    evicted_scopes: set[str] = set()
+    for sc in sorted(known_scopes | touched_scopes):
+        if hasattr(eff_provider, "is_unlocked") and not eff_provider.is_unlocked(sc):
+            continue
+        sconn = eff_provider.open_shard(sc)
+        shard_dirty = False
+        if has_docs_table:
+            live_dids = live_doc_ids_by_scope.get(sc, set())
+            prior_dids = {str(r[0]) for r in sconn.execute("SELECT doc_id FROM docs").fetchall()}
+            for stale_did in sorted(prior_dids - live_dids):
+                eff_provider.evict_doc_all_tables(sc, stale_did)
+                shard_dirty = True
+            for aux_tbl in ("doc_meta", "doc_chunks", "doc_vectors"):
+                aux_ids = {str(r[0]) for r in sconn.execute(f"SELECT DISTINCT doc_id FROM {aux_tbl}").fetchall()}
+                stale_aux = aux_ids - live_dids
+                if stale_aux:
+                    for stale_did in sorted(stale_aux):
+                        sconn.execute(f"DELETE FROM {aux_tbl} WHERE doc_id = ?", (stale_did,))
+                    shard_dirty = True
+            if not shards_mod.is_fts_docs_dirty(sconn):
+                fts_ids = {str(r[0]) for r in sconn.execute("SELECT DISTINCT doc_id FROM fts_docs").fetchall()}
+                stale_fts = fts_ids - live_dids
+                if stale_fts:
+                    for stale_did in sorted(stale_fts):
+                        sconn.execute("DELETE FROM fts_docs WHERE doc_id = ?", (stale_did,))
+                    shard_dirty = True
+
+            def _ep_admissible(ep_id: str, _sc: str = sc) -> bool:
+                ep_sc = doc_scope_map.get(ep_id)
+                return ep_sc is not None and eff_lattice.allows_downward_ref(_sc, ep_sc)
+
+            stale_exposures = [
+                (str(r[0]), str(r[1]), str(r[2]), str(r[3]))
+                for r in sconn.execute(
+                    "SELECT target_doc_id, src_id, dst_id, rel FROM recall_recent_exposures"
+                ).fetchall()
+                if not (_ep_admissible(str(r[0])) and _ep_admissible(str(r[1])) and _ep_admissible(str(r[2])))
+            ]
+            if stale_exposures:
+                for tdid, src_id, dst_id, rel in stale_exposures:
+                    sconn.execute(
+                        "DELETE FROM recall_recent_exposures "
+                        "WHERE target_doc_id = ? AND src_id = ? AND dst_id = ? AND rel = ?",
+                        (tdid, src_id, dst_id, rel),
+                    )
+                shard_dirty = True
+            stale_reinf = [
+                (str(r[0]), str(r[1]), str(r[2]))
+                for r in sconn.execute("SELECT src_id, dst_id, rel FROM edge_reinforcement").fetchall()
+                if not (_ep_admissible(str(r[0])) and _ep_admissible(str(r[1])))
+            ]
+            if stale_reinf:
+                for src_id, dst_id, rel in stale_reinf:
+                    sconn.execute(
+                        "DELETE FROM edge_reinforcement WHERE src_id = ? AND dst_id = ? AND rel = ?",
+                        (src_id, dst_id, rel),
+                    )
+                shard_dirty = True
+            stale_consumed = [
+                (str(r[0]), str(r[1]), str(r[2]), str(r[3]), str(r[4]))
+                for r in sconn.execute(
+                    "SELECT target_doc_id, src_id, dst_id, rel, source_scope FROM consumed_exposures"
+                ).fetchall()
+                if not (_ep_admissible(str(r[0])) and _ep_admissible(str(r[1])) and _ep_admissible(str(r[2])))
+            ]
+            if stale_consumed:
+                for tdid, src_id, dst_id, rel, source_sc in stale_consumed:
+                    sconn.execute(
+                        "DELETE FROM consumed_exposures "
+                        "WHERE target_doc_id = ? AND src_id = ? AND dst_id = ? AND rel = ? AND source_scope = ?",
+                        (tdid, src_id, dst_id, rel, source_sc),
+                    )
+                shard_dirty = True
+        if has_cards_table:
+            live_cpaths = live_card_paths_by_scope.get(sc, set())
+            prior_cpaths = {str(r[0]) for r in sconn.execute("SELECT path FROM card_index").fetchall()}
+            for stale_path in sorted(prior_cpaths - live_cpaths):
+                eff_provider.delete_card(sc, stale_path)
+                shard_dirty = True
+        if has_epics_table:
+            live_edirs = live_epic_dirs_by_scope.get(sc, set())
+            prior_edirs = {str(r[0]) for r in sconn.execute("SELECT epic_dir FROM epic_index").fetchall()}
+            stale_edirs = prior_edirs - live_edirs
+            if stale_edirs:
+                for stale_edir in sorted(stale_edirs):
+                    sconn.execute("DELETE FROM epic_index WHERE epic_dir = ?", (stale_edir,))
+                shard_dirty = True
+        if has_edges_table or has_docs_table:
+            live_es = live_edges_by_scope.get(sc, set())
+            prior_es = {
+                (str(r[0]), str(r[1]), str(r[2]))
+                for r in sconn.execute("SELECT src_id, dst_id, rel FROM shard_edges").fetchall()
+            }
+            stale_es = prior_es - live_es
+            if stale_es:
+                for src_id, dst_id, rel in sorted(stale_es):
+                    sconn.execute(
+                        "DELETE FROM shard_edges WHERE src_id = ? AND dst_id = ? AND rel = ?",
+                        (src_id, dst_id, rel),
+                    )
+                shard_dirty = True
+        if shard_dirty:
+            sconn.commit()
+            evicted_scopes.add(sc)
+
+    for sc in sorted(touched_scopes | evicted_scopes):
         eff_provider.flush(sc)
 
     return {

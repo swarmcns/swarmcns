@@ -791,3 +791,80 @@ def test_p2_1_superseded_ancestry_target_sanitization_and_repo_id(tmp_path: Path
     )
     assert r_cyc["verdict"] == "superseded"
     assert r_cyc["superseded_by"] == "CYC-B"
+
+
+def test_canonical_d_decision_id_current_stale_and_append_only_superseded(tmp_path: Path) -> None:
+    """Canonical D-YYYYMMDD-NN decisions resolve current/stale/superseded including append-only supersedes."""
+    repo = tmp_path / "dec-repo"
+    _init_git_repo(repo)
+    dec_path = repo / "specs/EPIC_055_DEM/_cns/DECISIONS.md"
+    dec_path.parent.mkdir(parents=True, exist_ok=True)
+    dec_path.write_text(
+        "# Decisions\n\n"
+        "- **supersedes:** [] or D-YYYYMMDD-NN\n\n"
+        "## D-20261218-01 — Initial Choice\n"
+        "- **status:** accepted\n"
+        "- **supersedes:** []\n\n"
+        "## D-20261218-04 — Amended Entry\n"
+        "- **status:** accepted\n"
+        "- **supersedes:** []\n",
+        encoding="utf-8",
+    )
+    sha1 = _commit_all(repo, "initial decisions")
+    cli_v = ViewerContext.local_cli()
+
+    r_cur = cns_source_resolve.resolve_source_id(
+        repo, f"dec-repo@{sha1}:decision/EPIC_055_DEM/D-20261218-01", viewer=cli_v
+    )
+    assert r_cur["verdict"] == "current"
+    assert r_cur["fresh"] is True
+
+    # Edit file -> stale
+    with dec_path.open("a", encoding="utf-8") as fh:
+        fh.write("\n## D-20261218-05 — Amends Only\n- **amends:** [D-20261218-04]\n- **supersedes:** [D-20261218-010]\n")
+    sha2 = _commit_all(repo, "amend 04 and prefix decoy 010")
+
+    r_stale = cns_source_resolve.resolve_source_id(
+        repo, f"dec-repo@{sha1}:decision/EPIC_055_DEM/D-20261218-01", viewer=cli_v
+    )
+    assert r_stale["verdict"] == "stale"
+    assert r_stale["fresh"] is False
+    assert r_stale["current_revision"] == sha2
+
+    # `amends:` and prefix decoy `D-20261218-010` MUST NOT mark 04 or 01 superseded
+    r_04 = cns_source_resolve.resolve_source_id(
+        repo, f"dec-repo@{sha2}:decision/EPIC_055_DEM/D-20261218-04", viewer=cli_v
+    )
+    assert r_04["verdict"] == "current"
+
+    # Append-only bare supersedes
+    with dec_path.open("a", encoding="utf-8") as fh:
+        fh.write("\n## D-20261218-02 — Replacement Choice\n- **supersedes:** D-20261218-01\n")
+    sha3 = _commit_all(repo, "supersede 01 with 02")
+
+    r_sup_bare = cns_source_resolve.resolve_source_id(
+        repo, f"dec-repo@{sha1}:decision/EPIC_055_DEM/D-20261218-01", viewer=cli_v
+    )
+    assert r_sup_bare["verdict"] == "superseded"
+    assert r_sup_bare["fresh"] is False
+    assert r_sup_bare["superseded_by"] == "D-20261218-02"
+    assert r_sup_bare["current_revision"] == sha3
+
+    # Append-only bracket-list supersedes
+    with dec_path.open("a", encoding="utf-8") as fh:
+        fh.write("\n## D-20261218-03 — Bracket Replacement\n- **supersedes:** [D-20261218-02, D-20261218-99]\n")
+    sha4 = _commit_all(repo, "supersede 02 with 03 via bracket list")
+
+    r_sup_list = cns_source_resolve.resolve_source_id(
+        repo, f"dec-repo@{sha3}:decision/EPIC_055_DEM/D-20261218-02", viewer=cli_v
+    )
+    assert r_sup_list["verdict"] == "superseded"
+    assert r_sup_list["fresh"] is False
+    assert r_sup_list["superseded_by"] == "D-20261218-03"
+    assert r_sup_list["current_revision"] == sha4
+
+    r_live = cns_source_resolve.resolve_source_id(
+        repo, f"dec-repo@{sha4}:decision/EPIC_055_DEM/D-20261218-03", viewer=cli_v
+    )
+    assert r_live["verdict"] == "current"
+    assert r_live["fresh"] is True

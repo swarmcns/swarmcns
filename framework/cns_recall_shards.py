@@ -1350,6 +1350,55 @@ class SqliteRecallShardProvider:
         valid = validate_scope_id(scope_id)
         return self._shard_dir / f"{scope_shard_hash(valid)}.sqlite"
 
+    def list_known_scopes(self) -> set[ScopeId]:
+        """Return known scope IDs across open connections, opaque storage, and disk shards.
+
+        Disk shards are inspected strictly read-only without mutating files or
+        polluting ``opened_scopes_history()``.
+        """
+        scopes: set[ScopeId] = set(self._conns.keys())
+        if self._opaque_store is not None:
+            for sc in self._opaque_store.list_stored_scopes():
+                scopes.add(validate_scope_id(sc))
+        if self._allow_plaintext_disk_index and self._shard_dir is not None:
+            if _validate_existing_shard_dir_no_symlink(self._shard_dir, repo_root=self._repo_root):
+                resolved_dir = self._shard_dir.resolve()
+                for db_path in sorted(resolved_dir.glob("*.sqlite")):
+                    if os.path.islink(str(db_path)) or db_path.is_symlink() or not db_path.is_file():
+                        continue
+                    try:
+                        resolved_db = db_path.resolve()
+                    except OSError:
+                        continue
+                    if not resolved_db.is_relative_to(resolved_dir):
+                        continue
+                    ro_conn: sqlite3.Connection | None = None
+                    try:
+                        ro_conn = sqlite3.connect(
+                            f"{resolved_db.as_uri()}?mode=ro",
+                            uri=True,
+                            timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0,
+                            check_same_thread=False,
+                        )
+                        if hasattr(ro_conn, "enable_load_extension"):
+                            ro_conn.enable_load_extension(False)
+                        row = ro_conn.execute(
+                            "SELECT value FROM shard_meta WHERE key = 'scope_id'"
+                        ).fetchone()
+                        if row is not None and row[0]:
+                            candidate = validate_scope_id(str(row[0]))
+                            if scope_shard_hash(candidate) == db_path.stem:
+                                scopes.add(candidate)
+                    except (sqlite3.Error, OSError, ValueError):
+                        continue
+                    finally:
+                        if ro_conn is not None:
+                            try:
+                                ro_conn.close()
+                            except Exception:
+                                pass
+        return scopes
+
     def has_disk_shard(self, scope_id: ScopeId) -> bool:
         """Return True if a plaintext disk shard file currently exists for ``scope_id``."""
         if self._shard_dir is None:
@@ -3039,12 +3088,11 @@ def resolve_hebbian_target_scope(
 def _lookup_doc_scope_in_shard(
     conn: sqlite3.Connection,
     doc_id: str,
-    default_scope: ScopeId,
-) -> ScopeId:
+) -> ScopeId | None:
     row = conn.execute("SELECT scope_id FROM docs WHERE doc_id = ?", (doc_id,)).fetchone()
     if row is not None and row[0]:
         return validate_scope_id(str(row[0]))
-    return default_scope
+    return None
 
 
 def record_sharded_hebbian_query_outcome(
@@ -3283,10 +3331,35 @@ def confirm_sharded_hebbian_followup(
     if not visible_unlocked:
         return _deny(HEBBIAN_DENY_INVISIBLE)
 
+    open_conns: dict[ScopeId, sqlite3.Connection] = {
+        shard_sc: provider.open_shard(shard_sc, mode=mode) for shard_sc in visible_unlocked
+    }
+
+    def _resolve_endpoint_scope(
+        doc_id: str,
+        exp_shard_sc: ScopeId,
+        exp_conn: sqlite3.Connection,
+    ) -> ScopeId | None:
+        if doc_id in doc_scope_map:
+            return doc_scope_map[doc_id]
+        direct = _lookup_doc_scope_in_shard(exp_conn, doc_id)
+        if direct is not None:
+            return direct
+        for other_sc in visible_unlocked:
+            if other_sc == exp_shard_sc:
+                continue
+            if not eff_lattice.allows_downward_ref(exp_shard_sc, other_sc):
+                continue
+            found = _lookup_doc_scope_in_shard(open_conns[other_sc], doc_id)
+            if found is not None:
+                return found
+        return None
+
     placeholders = ", ".join("?" for _ in clean_targets)
     matched: list[dict[str, Any]] = []
+    observed_scopes: list[ScopeId] = []
     for shard_sc in visible_unlocked:
-        conn = provider.open_shard(shard_sc, mode=mode)
+        conn = open_conns[shard_sc]
         rows = conn.execute(
             f"SELECT target_doc_id, src_id, dst_id, rel, exposed_epoch, exposure_scope "
             f"FROM recall_recent_exposures WHERE target_doc_id IN ({placeholders})",
@@ -3303,9 +3376,22 @@ def confirm_sharded_hebbian_followup(
             dst = str(r["dst_id"])
             rel = str(r["rel"])
             row_exp_sc = validate_scope_id(str(r["exposure_scope"] or shard_sc))
-            src_sc = doc_scope_map.get(src) or _lookup_doc_scope_in_shard(conn, src, shard_sc)
-            dst_sc = doc_scope_map.get(dst) or _lookup_doc_scope_in_shard(conn, dst, shard_sc)
-            tgt_sc = doc_scope_map.get(tdid) or _lookup_doc_scope_in_shard(conn, tdid, shard_sc)
+            src_sc = _resolve_endpoint_scope(src, shard_sc, conn)
+            dst_sc = _resolve_endpoint_scope(dst, shard_sc, conn)
+            tgt_sc = _resolve_endpoint_scope(tdid, shard_sc, conn)
+            observed_scopes.append(shard_sc)
+            observed_scopes.append(row_exp_sc)
+            for ep_sc in (src_sc, dst_sc, tgt_sc):
+                if ep_sc is not None:
+                    observed_scopes.append(ep_sc)
+            if src_sc is None or dst_sc is None or tgt_sc is None:
+                continue
+            if not (
+                eff_lattice.allows_downward_ref(shard_sc, src_sc)
+                and eff_lattice.allows_downward_ref(shard_sc, dst_sc)
+                and eff_lattice.allows_downward_ref(shard_sc, tgt_sc)
+            ):
+                continue
             matched.append(
                 {
                     "exposure_shard_scope": shard_sc,
@@ -3319,6 +3405,11 @@ def confirm_sharded_hebbian_followup(
                     "target_doc_scope": tgt_sc,
                 }
             )
+
+    if observed_scopes:
+        obs_all = tuple(dict.fromkeys([*context_scopes, *observed_scopes]))
+        if eff_lattice.least_upper_bound(*obs_all) is None:
+            return _deny(HEBBIAN_DENY_INCOMPARABLE)
 
     if not matched:
         return {

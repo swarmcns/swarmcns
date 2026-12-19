@@ -1018,3 +1018,430 @@ def test_p1_4_site_routes_unify_header_query_intersection_and_vary(tmp_path: Pat
         assert "LOCAL_PRIV_EPIC_CARD_TOK" not in b_chron.decode("utf-8")
     finally:
         srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 6. G3 Round-2 verifier regressions: R2-P1-1
+# ---------------------------------------------------------------------------
+
+
+def _make_r2_p1_1_repo(tmp_path: Path, name: str = "r2_p1_1_repo") -> Path:
+    repo = _make_multiscope_audit_repo(tmp_path, name=name)
+
+    # Add a public decision to EPIC_001_AUD
+    pub_ep = repo / "specs" / "EPIC_001_AUD"
+    (pub_ep / "_cns" / "DECISIONS.md").write_text(
+        "# Decisions\n\n"
+        "## D-20261218-01 — PUB_DECISION_TOK\n\n"
+        "- **date/time (ET):** 2026-12-18 09:00\n"
+        "- **by:** owner\n"
+        "- **decision:** Public decision visible to public viewers.\n"
+        "- **verbatim:** none recorded\n"
+        "- **rationale:** Transparency.\n"
+        "- **supersedes:** []\n"
+        "- **amends:** []\n"
+        "- **standing:** false\n"
+        "- **source:** spec\n",
+        encoding="utf-8",
+    )
+
+    # Add a repo_private epic with its own decision and claimed card
+    rp_ep = repo / "specs" / "EPIC_003_RP"
+    (rp_ep / "_cns" / "work").mkdir(parents=True, exist_ok=True)
+    (rp_ep / "_cns" / "EPIC.md").write_text(
+        '---\nid: EPIC_003_RP\ntitle: "Repo Private Epic"\nstatus: active\nvisibility: repo_private\n---\n\n# EPIC_003_RP\n',
+        encoding="utf-8",
+    )
+    (rp_ep / "_cns" / "DECISIONS.md").write_text(
+        "# Decisions\n\n"
+        "## D-20261218-50 — REPO_PRIV_DECISION_TOK\n\n"
+        "- **date/time (ET):** 2026-12-18 10:30\n"
+        "- **by:** owner\n"
+        "- **decision:** Repo-private decision visible to repo_private viewers only.\n"
+        "- **verbatim:** none recorded\n"
+        "- **rationale:** Team-internal.\n"
+        "- **supersedes:** []\n"
+        "- **amends:** []\n"
+        "- **standing:** false\n"
+        "- **source:** team\n",
+        encoding="utf-8",
+    )
+    (rp_ep / "_cns" / "work" / "S1-01.md").write_text(
+        "---\n"
+        "id: S1-01\n"
+        'title: "REPO_PRIV_EPIC_CARD_TOK"\n'
+        "kind: task\n"
+        "stage: S1\n"
+        "status: in_progress\n"
+        "visibility: repo_private\n"
+        "owner: agent-rp\n"
+        "claimed_by: agent-rp\n"
+        "claimed_at: '2026-12-18T10:30:00Z'\n"
+        "claim_epoch: 1\n"
+        "depends_on: []\n"
+        "decisions: []\n"
+        "spec: []\n"
+        "evidence: []\n"
+        'created: "2026-12-18"\n'
+        "created_by: owner\n"
+        'updated: "2026-12-18"\n'
+        "---\n\n# S1-01\n\nRepo-private active card.\n",
+        encoding="utf-8",
+    )
+
+    # Mark one card in each scope as actively claimed in EPIC_001_AUD & EPIC_002_PRIV
+    def _mark_claimed(card_path: Path, agent: str) -> None:
+        txt = card_path.read_text(encoding="utf-8")
+        txt = txt.replace("status: todo\n", f"status: in_progress\nclaimed_by: {agent}\nclaimed_at: '2026-12-18T11:00:00Z'\nclaim_epoch: 1\n", 1)
+        txt = txt.replace("owner: null\n", f"owner: {agent}\n", 1)
+        card_path.write_text(txt, encoding="utf-8")
+
+    _mark_claimed(pub_ep / "_cns" / "work" / "S1-01.md", "agent-pub")
+    _mark_claimed(pub_ep / "_cns" / "work" / "S1-02.md", "agent-rp-aud")
+    _mark_claimed(pub_ep / "_cns" / "work" / "S1-03.md", "agent-lp")
+    _mark_claimed(pub_ep / "_cns" / "work" / "S1-04.md", "agent-ma")
+    _mark_claimed(pub_ep / "_cns" / "work" / "S1-05.md", "agent-mb")
+    _mark_claimed(repo / "specs" / "EPIC_002_PRIV" / "_cns" / "work" / "S1-01.md", "agent-lp-ep")
+
+    # Add a mount:client_a decision inside a mount:client_a epic
+    ma_ep = repo / "specs" / "EPIC_004_MA"
+    (ma_ep / "_cns" / "work").mkdir(parents=True, exist_ok=True)
+    (ma_ep / "_cns" / "EPIC.md").write_text(
+        '---\nid: EPIC_004_MA\ntitle: "Mount A Epic"\nstatus: active\nscope_id: "mount:client_a"\n---\n\n# EPIC_004_MA\n',
+        encoding="utf-8",
+    )
+    (ma_ep / "_cns" / "DECISIONS.md").write_text(
+        "# Decisions\n\n"
+        "## D-20261218-60 — MOUNT_A_DECISION_TOK\n\n"
+        "- **date/time (ET):** 2026-12-18 11:30\n"
+        "- **by:** owner\n"
+        "- **decision:** Mount A scoped decision.\n"
+        "- **verbatim:** none recorded\n"
+        "- **rationale:** Client A isolation.\n"
+        "- **supersedes:** []\n"
+        "- **amends:** []\n"
+        "- **standing:** false\n"
+        "- **source:** mount\n",
+        encoding="utf-8",
+    )
+    return repo
+
+
+def test_r2_p1_1_orchestrator_tick_and_worktree_gc_honor_allowed_scopes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_r2_p1_1_repo(tmp_path, name="r2_orch_gc")
+
+    srv_pub = cns_mcp.CnsMcpServer(
+        repo, profile="owner_readonly", agent="tester", allowed_scopes=("public",)
+    )
+    srv_rp = cns_mcp.CnsMcpServer(
+        repo, profile="owner_readonly", agent="tester", allowed_scopes=("public", "repo_private")
+    )
+
+    # cns_orchestrator_tick: exclude_private=False MUST NOT bypass restricted allowed_scopes
+    for blocked_ep in ("EPIC_002_PRIV", "EPIC_003_RP", "EPIC_004_MA"):
+        with pytest.raises(cns_mcp.cns_privacy.PrivacyPolicyError):
+            cns_mcp._tool_orchestrator_tick(
+                srv_pub, {"epic": blocked_ep, "exclude_private": False}
+            )
+    for blocked_ep in ("EPIC_002_PRIV", "EPIC_004_MA"):
+        with pytest.raises(cns_mcp.cns_privacy.PrivacyPolicyError):
+            cns_mcp._tool_orchestrator_tick(
+                srv_rp, {"epic": blocked_ep, "exclude_private": False}
+            )
+    # repo_private epic IS allowed for ("public", "repo_private")
+    tick_rp = cns_mcp._tool_orchestrator_tick(
+        srv_rp, {"epic": "EPIC_003_RP", "exclude_private": False}
+    )
+    assert isinstance(tick_rp, dict)
+
+    # Unscoped tick redacts private epic references when allowed_scopes=("public",)
+    seen_filter_flags: list[bool] = []
+    orig_filter = cns_mcp.streams_mod.filter_orchestrator_for_private
+
+    def _spy_filter(rr: Any, res: Any, **kw: Any) -> Any:
+        seen_filter_flags.append(bool(kw.get("exclude_private")))
+        return orig_filter(rr, res, **kw)
+
+    monkeypatch.setattr(cns_mcp.streams_mod, "filter_orchestrator_for_private", _spy_filter)
+    cns_mcp._tool_orchestrator_tick(srv_pub, {"exclude_private": False})
+    assert seen_filter_flags == [True]
+
+    # cns_worktree_gc: redacts invisible scopes even when {"exclude_private": False}
+    fake_gc = {
+        "dry_run": True,
+        "eligible": [
+            {
+                "path": str(repo / "wt-lp"),
+                "branch": "feat/lp-secret",
+                "bound_card": "EPIC_002_PRIV/S1-01",
+                "reason": "active_card:EPIC_002_PRIV/S1-01:in_progress",
+            },
+            {
+                "path": str(repo / "wt-rp"),
+                "branch": "feat/rp-team",
+                "bound_card": "EPIC_003_RP/S1-01",
+                "reason": "active_card:EPIC_003_RP/S1-01:in_progress",
+            },
+            {
+                "path": str(repo / "wt-ma"),
+                "branch": "feat/ma-client",
+                "bound_card": "EPIC_001_AUD/S1-04",
+                "reason": "active_card:EPIC_001_AUD/S1-04:in_progress",
+            },
+            {
+                "path": str(repo / "wt-pub"),
+                "branch": "feat/pub-ok",
+                "bound_card": "EPIC_001_AUD/S1-01",
+                "reason": "active_card:EPIC_001_AUD/S1-01:in_progress",
+            },
+        ],
+        "removed": [],
+        "skipped": [],
+    }
+    monkeypatch.setattr(cns_mcp.cns_worktree, "gc_worktrees", lambda *a, **kw: fake_gc)
+    monkeypatch.setattr(cns_mcp.cns_worktree, "discover_worktrees", lambda *a, **kw: [])
+
+    gc_pub = cns_mcp._tool_worktree_gc(srv_pub, {"exclude_private": False})
+    gc_pub_txt = json.dumps(gc_pub)
+    assert "feat/pub-ok" in gc_pub_txt
+    assert "feat/lp-secret" not in gc_pub_txt
+    assert "feat/rp-team" not in gc_pub_txt
+    assert "feat/ma-client" not in gc_pub_txt
+    assert "EPIC_002_PRIV" not in gc_pub_txt
+    assert "EPIC_003_RP" not in gc_pub_txt
+    assert "S1-04" not in gc_pub_txt
+
+    gc_rp = cns_mcp._tool_worktree_gc(srv_rp, {"exclude_private": False})
+    gc_rp_txt = json.dumps(gc_rp)
+    assert "feat/pub-ok" in gc_rp_txt
+    assert "feat/rp-team" in gc_rp_txt
+    assert "feat/lp-secret" not in gc_rp_txt
+    assert "feat/ma-client" not in gc_rp_txt
+
+
+def test_r2_p1_1_dirty_diff_usage_show_and_lifecycle_privacy_enforce_scopes(tmp_path: Path) -> None:
+    repo = _make_r2_p1_1_repo(tmp_path, name="r2_tools_scopes")
+    srv_pub = cns_mcp.CnsMcpServer(
+        repo, profile="core", agent="tester", allowed_scopes=("public",)
+    )
+    srv_rp = cns_mcp.CnsMcpServer(
+        repo, profile="core", agent="tester", allowed_scopes=("public", "repo_private")
+    )
+
+    # 1. cns_get_card_dirty_diff
+    for ep_id, cid in (
+        ("EPIC_001_AUD", "S1-02"),  # repo_private
+        ("EPIC_001_AUD", "S1-03"),  # local_private
+        ("EPIC_001_AUD", "S1-04"),  # mount:client_a
+        ("EPIC_002_PRIV", "S1-01"),  # local_private epic
+        ("EPIC_003_RP", "S1-01"),  # repo_private epic
+    ):
+        with pytest.raises(cns_mcp.cns_privacy.PrivacyPolicyError):
+            cns_mcp._tool_get_card_dirty_diff(
+                srv_pub, {"epic": ep_id, "card_id": cid, "exclude_private": False}
+            )
+    for ep_id, cid in (
+        ("EPIC_001_AUD", "S1-03"),  # local_private
+        ("EPIC_001_AUD", "S1-04"),  # mount:client_a
+        ("EPIC_002_PRIV", "S1-01"),  # local_private epic
+    ):
+        with pytest.raises(cns_mcp.cns_privacy.PrivacyPolicyError):
+            cns_mcp._tool_get_card_dirty_diff(
+                srv_rp, {"epic": ep_id, "card_id": cid, "exclude_private": False}
+            )
+    # Allowed for ("public", "repo_private")
+    dd_rp = cns_mcp._tool_get_card_dirty_diff(
+        srv_rp, {"epic": "EPIC_001_AUD", "card_id": "S1-02", "exclude_private": False}
+    )
+    assert dd_rp["card_id"] == "S1-02"
+
+    # 2. cns_usage_show (epic and card_id)
+    for blocked_ep in ("EPIC_002_PRIV", "EPIC_003_RP", "EPIC_004_MA"):
+        with pytest.raises(cns_mcp.cns_privacy.PrivacyPolicyError):
+            cns_mcp._tool_usage_show(srv_pub, {"epic": blocked_ep, "exclude_private": False})
+    for ep_id, cid in (
+        ("EPIC_001_AUD", "S1-02"),
+        ("EPIC_001_AUD", "S1-03"),
+        ("EPIC_001_AUD", "S1-04"),
+    ):
+        with pytest.raises(cns_mcp.cns_privacy.PrivacyPolicyError):
+            cns_mcp._tool_usage_show(
+                srv_pub, {"epic": ep_id, "card_id": cid, "exclude_private": False}
+            )
+    for ep_id, cid in (
+        ("EPIC_001_AUD", "S1-03"),
+        ("EPIC_001_AUD", "S1-04"),
+        ("EPIC_002_PRIV", "S1-01"),
+    ):
+        with pytest.raises(cns_mcp.cns_privacy.PrivacyPolicyError):
+            cns_mcp._tool_usage_show(
+                srv_rp, {"epic": ep_id, "card_id": cid, "exclude_private": False}
+            )
+    usage_rp = cns_mcp._tool_usage_show(
+        srv_rp, {"epic": "EPIC_003_RP", "card_id": "S1-01", "exclude_private": False}
+    )
+    assert "card_budget" in usage_rp
+
+    # 3. _enforce_card_lifecycle_privacy (guards cns_card_status/archive/unarchive/trash/restore)
+    ep_aud = epic.load_epic(repo / "specs" / "EPIC_001_AUD")
+    ep_priv = epic.load_epic(repo / "specs" / "EPIC_002_PRIV")
+    ep_rp = epic.load_epic(repo / "specs" / "EPIC_003_RP")
+
+    for ep_obj, cid in (
+        (ep_aud, "S1-02"),
+        (ep_aud, "S1-03"),
+        (ep_aud, "S1-04"),
+        (ep_priv, "S1-01"),
+        (ep_rp, "S1-01"),
+    ):
+        with pytest.raises(cns_mcp.cns_privacy.PrivacyPolicyError):
+            cns_mcp._enforce_card_lifecycle_privacy(
+                srv_pub, ep_obj, cid, {"exclude_private": False}
+            )
+    for ep_obj, cid in (
+        (ep_aud, "S1-03"),
+        (ep_aud, "S1-04"),
+        (ep_priv, "S1-01"),
+    ):
+        with pytest.raises(cns_mcp.cns_privacy.PrivacyPolicyError):
+            cns_mcp._enforce_card_lifecycle_privacy(
+                srv_rp, ep_obj, cid, {"exclude_private": False}
+            )
+    # Allowed: public & repo_private for srv_rp
+    cns_mcp._enforce_card_lifecycle_privacy(srv_rp, ep_aud, "S1-01", {"exclude_private": False})
+    cns_mcp._enforce_card_lifecycle_privacy(srv_rp, ep_aud, "S1-02", {"exclude_private": False})
+    cns_mcp._enforce_card_lifecycle_privacy(srv_rp, ep_rp, "S1-01", {"exclude_private": False})
+
+    # cns_card_status refuses to mutate local_private card for ("public", "repo_private")
+    with pytest.raises(cns_mcp.cns_privacy.PrivacyPolicyError):
+        cns_mcp._tool_card_status(
+            srv_rp,
+            {
+                "epic": "EPIC_001_AUD",
+                "card_id": "S1-03",
+                "status": "blocked",
+                "note": "should fail",
+                "exclude_private": False,
+            },
+        )
+
+
+def test_r2_p1_1_resources_honor_exact_viewer_across_scopes(tmp_path: Path) -> None:
+    repo = _make_r2_p1_1_repo(tmp_path, name="r2_resources_scopes")
+
+    srv_pub = cns_mcp.CnsMcpServer(
+        repo, profile="owner_readonly", agent="tester", allowed_scopes=("public",)
+    )
+    srv_rp = cns_mcp.CnsMcpServer(
+        repo, profile="owner_readonly", agent="tester", allowed_scopes=("public", "repo_private")
+    )
+    srv_ma_lp = cns_mcp.CnsMcpServer(
+        repo,
+        profile="owner_readonly",
+        agent="tester",
+        allowed_scopes=("mount:client_a", "local_private"),
+    )
+    srv_ma_lp.viewer = cns_storage.ViewerContext.create(  # type: ignore[attr-defined]
+        visible=frozenset({"public", "repo_private", "local_private", "mount:client_a", "mount:client_b"})
+    )
+
+    def _read(srv: Any, uri: str) -> str:
+        return srv._handle_resources_read({"uri": uri, "exclude_private": False})["contents"][0]["text"]
+
+    # 1. cns://decisions
+    dec_pub = _read(srv_pub, "cns://decisions")
+    assert "PUB_DECISION_TOK" in dec_pub
+    assert "REPO_PRIV_DECISION_TOK" not in dec_pub
+    assert "LOCAL_PRIV_DECISION_TOK" not in dec_pub
+    assert "MOUNT_A_DECISION_TOK" not in dec_pub
+
+    dec_rp = _read(srv_rp, "cns://decisions")
+    assert "PUB_DECISION_TOK" in dec_rp
+    assert "REPO_PRIV_DECISION_TOK" in dec_rp
+    assert "LOCAL_PRIV_DECISION_TOK" not in dec_rp
+    assert "MOUNT_A_DECISION_TOK" not in dec_rp
+
+    dec_ma_lp = _read(srv_ma_lp, "cns://decisions")
+    assert "PUB_DECISION_TOK" not in dec_ma_lp
+    assert "REPO_PRIV_DECISION_TOK" not in dec_ma_lp
+    assert "LOCAL_PRIV_DECISION_TOK" in dec_ma_lp
+    assert "MOUNT_A_DECISION_TOK" in dec_ma_lp
+
+    # 2. cns://proof-packets
+    pp_pub = _read(srv_pub, "cns://proof-packets")
+    assert "Public Card" in pp_pub
+    assert "Repo Private Card" not in pp_pub
+    assert "REPO_PRIV_EPIC_CARD_TOK" not in pp_pub
+    assert "Local Private Card" not in pp_pub
+    assert "LOCAL_PRIV_EPIC_CARD_TOK" not in pp_pub
+    assert "Mount A Card" not in pp_pub
+    assert "Mount B Card" not in pp_pub
+
+    pp_rp = _read(srv_rp, "cns://proof-packets")
+    assert "Public Card" in pp_rp
+    assert "Repo Private Card" in pp_rp
+    assert "REPO_PRIV_EPIC_CARD_TOK" in pp_rp
+    assert "Local Private Card" not in pp_rp
+    assert "LOCAL_PRIV_EPIC_CARD_TOK" not in pp_rp
+    assert "Mount A Card" not in pp_rp
+    assert "Mount B Card" not in pp_rp
+
+    pp_ma_lp = _read(srv_ma_lp, "cns://proof-packets")
+    pp_ma_lp_obj = json.loads(pp_ma_lp)
+    pp_ma_lp_ids = {(c["epic"], c["id"]) for c in pp_ma_lp_obj["cards"]}
+    assert "Public Card" not in pp_ma_lp
+    assert "Repo Private Card" not in pp_ma_lp
+    assert "REPO_PRIV_EPIC_CARD_TOK" not in pp_ma_lp
+    # cns_proof.compute_proof_readiness_snapshot() currently uses default local_cli viewer
+    # (no viewer= param yet), so mount:* cards are omitted fail-closed rather than leaked,
+    # and private card titles are redacted to "[REDACTED PRIVATE CARD]".
+    assert ("EPIC_001_AUD", "S1-01") not in pp_ma_lp_ids
+    assert ("EPIC_001_AUD", "S1-02") not in pp_ma_lp_ids
+    assert ("EPIC_001_AUD", "S1-03") in pp_ma_lp_ids
+    assert ("EPIC_001_AUD", "S1-05") not in pp_ma_lp_ids
+    assert ("EPIC_003_RP", "S1-01") not in pp_ma_lp_ids
+    assert ("[REDACTED PRIVATE EPIC]", "S1-01") in pp_ma_lp_ids
+    assert pp_ma_lp_obj["total_cards"] == 2
+
+    # 3. cns://active-scope
+    as_pub = _read(srv_pub, "cns://active-scope")
+    assert "PUBLIC_CARD_TOK" in as_pub or "Public Card" in as_pub
+    assert "Repo Private Card" not in as_pub
+    assert "REPO_PRIV_EPIC_CARD_TOK" not in as_pub
+    assert "Local Private Card" not in as_pub
+    assert "LOCAL_PRIV_EPIC_CARD_TOK" not in as_pub
+    assert "Mount A Card" not in as_pub
+    assert "Mount B Card" not in as_pub
+
+    as_rp = _read(srv_rp, "cns://active-scope")
+    assert "Public Card" in as_rp
+    assert "Repo Private Card" in as_rp
+    assert "REPO_PRIV_EPIC_CARD_TOK" in as_rp
+    assert "Local Private Card" not in as_rp
+    assert "LOCAL_PRIV_EPIC_CARD_TOK" not in as_rp
+    assert "Mount A Card" not in as_rp
+    assert "Mount B Card" not in as_rp
+
+    as_ma_lp = _read(srv_ma_lp, "cns://active-scope")
+    assert "Public Card" not in as_ma_lp
+    assert "Repo Private Card" not in as_ma_lp
+    assert "REPO_PRIV_EPIC_CARD_TOK" not in as_ma_lp
+    assert "Mount A Card" in as_ma_lp
+    assert "Mount B Card" not in as_ma_lp
+    assert "Local Private Card" in as_ma_lp
+    assert "LOCAL_PRIV_EPIC_CARD_TOK" in as_ma_lp
+
+    # 4. Backwards compatibility: direct call with exclude_private_requested=True (viewer=None)
+    for fn in (
+        cns_mcp._read_resource_decisions,
+        cns_mcp._read_resource_proof_packets,
+        cns_mcp._read_resource_active_scope,
+    ):
+        legacy_out = json.dumps(fn(srv_rp, exclude_private_requested=True))
+        assert "REPO_PRIV_DECISION_TOK" not in legacy_out
+        assert "REPO_PRIV_EPIC_CARD_TOK" not in legacy_out
+        assert "LOCAL_PRIV_DECISION_TOK" not in legacy_out
+        assert "LOCAL_PRIV_EPIC_CARD_TOK" not in legacy_out
+        assert "Mount A Card" not in legacy_out

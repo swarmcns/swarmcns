@@ -1055,3 +1055,241 @@ def test_default_query_recall_and_search_cards_differential_noninterference(tmp_
         (m["card_id"], m["score"]) for m in s_a_before["matches"]
     ]
     assert s_a_after["indexed_cards"] == s_a_before["indexed_cards"]
+
+
+def test_sync_recall_shards_evicts_deleted_and_narrowed_public_docs(tmp_path: Path) -> None:
+    """Re-running sync_recall_shards_from_index() evicts narrowed and deleted docs across all shard tables."""
+    repo = tmp_path / "repo"
+    work = repo / "specs" / "EPIC_090_EVICT" / "_cns" / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    (work.parent / "EPIC.md").write_text(
+        "---\nepic_id: EPIC_090_EVICT\ntitle: Eviction Epic\nstatus: active\nvisibility: public\n---\n",
+        encoding="utf-8",
+    )
+    pub1 = work / "PUB1.md"
+    pub2 = work / "PUB2.md"
+    priv1 = work / "PRIV1.md"
+    pub1.write_text(
+        "---\nid: PUB1\ntitle: Public Alpha\nkind: task\nstage: S1\nstatus: todo\nvisibility: public\n---\n\nalpha_evict_tok\n",
+        encoding="utf-8",
+    )
+    pub2.write_text(
+        "---\nid: PUB2\ntitle: Public Beta\nkind: task\nstage: S1\nstatus: todo\nvisibility: public\ndepends_on: [PUB1]\n---\n\nbeta_evict_tok\n",
+        encoding="utf-8",
+    )
+    priv1.write_text(
+        "---\nid: PRIV1\ntitle: Private Anchor\nkind: task\nstage: S1\nstatus: todo\nvisibility: local_private\ndepends_on: [PUB1]\n---\n\npriv_evict_tok\n",
+        encoding="utf-8",
+    )
+
+    cns_recall.build_or_refresh_recall_index(repo)
+    cns_recall.search_cards_index(repo, refresh=True)
+    provider = shards.SqliteRecallShardProvider(repo, default_mode="disk")
+    try:
+        cns_recall.sync_recall_shards_from_index(repo, provider=provider)
+        pub_conn = provider.open_shard("public")
+        pub1_id = str(
+            pub_conn.execute("SELECT doc_id FROM docs WHERE title LIKE '%Public Alpha%'").fetchone()[0]
+        )
+        pub2_id = str(
+            pub_conn.execute("SELECT doc_id FROM docs WHERE title LIKE '%Public Beta%'").fetchone()[0]
+        )
+        priv_conn = provider.open_shard("local_private")
+        priv1_id = str(
+            priv_conn.execute("SELECT doc_id FROM docs WHERE title LIKE '%Private Anchor%'").fetchone()[0]
+        )
+        assert pub_conn.execute("SELECT COUNT(*) FROM docs WHERE doc_id = ?", (pub2_id,)).fetchone()[0] == 1
+        assert pub_conn.execute("SELECT COUNT(*) FROM fts_docs WHERE doc_id = ?", (pub2_id,)).fetchone()[0] == 1
+        assert pub_conn.execute("SELECT COUNT(*) FROM card_index WHERE card_id = 'PUB2'").fetchone()[0] == 1
+        assert pub_conn.execute("SELECT COUNT(*) FROM card_fts WHERE title LIKE '%Public Beta%'").fetchone()[0] == 1
+        assert pub_conn.execute("SELECT COUNT(*) FROM shard_edges WHERE src_id = ? OR dst_id = ?", (pub2_id, pub2_id)).fetchone()[0] >= 1
+
+        # Seed exposures + reinforcement touching pub2 in public, and cross-shard valid exposure in local_private
+        provider.record_recall_exposure("public", pub2_id, pub1_id, pub2_id, "depends_on", exposed_epoch=100.0)
+        provider.upsert_hebbian_reinforcement("public", pub1_id, pub2_id, "depends_on", delta_hits=1.0, now_epoch=100.0)
+        provider.record_recall_exposure("local_private", priv1_id, pub1_id, priv1_id, "depends_on", exposed_epoch=100.0)
+        provider.flush("public")
+        provider.flush("local_private")
+    finally:
+        provider.close_all()
+
+    # Narrow PUB2 from public -> local_private and re-sync with a fresh provider instance (tests disk list_known_scopes)
+    pub2.write_text(
+        "---\nid: PUB2\ntitle: Public Beta\nkind: task\nstage: S1\nstatus: todo\nvisibility: local_private\ndepends_on: [PUB1]\n---\n\nbeta_evict_tok\n",
+        encoding="utf-8",
+    )
+    cns_recall.build_or_refresh_recall_index(repo)
+    cns_recall.search_cards_index(repo, refresh=True)
+    provider2 = shards.SqliteRecallShardProvider(repo, default_mode="disk")
+    try:
+        assert "public" in provider2.list_known_scopes()
+        assert "local_private" in provider2.list_known_scopes()
+        cns_recall.sync_recall_shards_from_index(repo, provider=provider2)
+
+        pub_conn = provider2.open_shard("public")
+        assert pub_conn.execute("SELECT COUNT(*) FROM docs WHERE doc_id = ?", (pub2_id,)).fetchone()[0] == 0
+        assert pub_conn.execute("SELECT COUNT(*) FROM fts_docs WHERE doc_id = ?", (pub2_id,)).fetchone()[0] == 0
+        assert pub_conn.execute("SELECT COUNT(*) FROM card_index WHERE card_id = 'PUB2'").fetchone()[0] == 0
+        assert pub_conn.execute("SELECT COUNT(*) FROM card_fts WHERE title LIKE '%Public Beta%'").fetchone()[0] == 0
+        assert pub_conn.execute("SELECT COUNT(*) FROM shard_edges WHERE src_id = ? OR dst_id = ?", (pub2_id, pub2_id)).fetchone()[0] == 0
+        assert pub_conn.execute("SELECT COUNT(*) FROM recall_recent_exposures WHERE target_doc_id = ? OR src_id = ? OR dst_id = ?", (pub2_id, pub2_id, pub2_id)).fetchone()[0] == 0
+        assert pub_conn.execute("SELECT COUNT(*) FROM edge_reinforcement WHERE src_id = ? OR dst_id = ?", (pub2_id, pub2_id)).fetchone()[0] == 0
+
+        # Narrowed doc now lives in local_private; valid cross-shard exposure (priv1 -> pub1) survives
+        priv_conn = provider2.open_shard("local_private")
+        assert priv_conn.execute("SELECT COUNT(*) FROM docs WHERE doc_id = ?", (pub2_id,)).fetchone()[0] == 1
+        assert priv_conn.execute("SELECT COUNT(*) FROM recall_recent_exposures WHERE target_doc_id = ?", (priv1_id,)).fetchone()[0] == 1
+    finally:
+        provider2.close_all()
+
+    # Delete PUB1 completely and verify full eviction from public (and orphaned cross-shard exposure in local_private)
+    pub1.unlink()
+    cns_recall.build_or_refresh_recall_index(repo)
+    cns_recall.search_cards_index(repo, refresh=True)
+    provider3 = shards.SqliteRecallShardProvider(repo, default_mode="disk")
+    try:
+        cns_recall.sync_recall_shards_from_index(repo, provider=provider3)
+        pub_conn = provider3.open_shard("public")
+        assert pub_conn.execute("SELECT COUNT(*) FROM docs WHERE doc_id = ?", (pub1_id,)).fetchone()[0] == 0
+        assert pub_conn.execute("SELECT COUNT(*) FROM fts_docs WHERE doc_id = ?", (pub1_id,)).fetchone()[0] == 0
+        assert pub_conn.execute("SELECT COUNT(*) FROM card_index WHERE card_id = 'PUB1'").fetchone()[0] == 0
+        assert pub_conn.execute("SELECT COUNT(*) FROM card_fts WHERE title LIKE '%Public Alpha%'").fetchone()[0] == 0
+        assert pub_conn.execute("SELECT COUNT(*) FROM shard_edges WHERE src_id = ? OR dst_id = ?", (pub1_id, pub1_id)).fetchone()[0] == 0
+        priv_conn = provider3.open_shard("local_private")
+        assert priv_conn.execute("SELECT COUNT(*) FROM recall_recent_exposures WHERE src_id = ? OR dst_id = ?", (pub1_id, pub1_id)).fetchone()[0] == 0
+    finally:
+        provider3.close_all()
+
+
+def test_confirm_followup_rejects_vanished_or_narrowed_exposure_endpoints(tmp_path: Path) -> None:
+    """Stale exposures referencing deleted or narrowed docs MUST fail closed without reinforcing public."""
+    provider = shards.SqliteRecallShardProvider(tmp_path / "shards", default_mode="memory")
+    pub_viewer = cns_storage.ViewerContext.create(viewer_id="pub", visible=["public"])
+    cli_viewer = cns_storage.ViewerContext.local_cli()
+    try:
+        # 1. Vanished target doc in public shard
+        provider.upsert_doc("public", {"doc_id": "pub:a", "title": "A", "body": "a", "scope_id": "public"})
+        provider.upsert_doc("public", {"doc_id": "pub:b", "title": "B", "body": "b", "scope_id": "public"})
+        provider.record_recall_exposure("public", "pub:b", "pub:a", "pub:b", "depends_on", exposed_epoch=100.0)
+        provider.delete_doc("public", "pub:b")
+
+        res_deleted = shards.confirm_sharded_hebbian_followup(
+            provider,
+            pub_viewer,
+            target_doc_ids=["pub:b"],
+            signal_kind="followup_open",
+            now_epoch=110.0,
+        )
+        assert res_deleted["hebbian_edges_reinforced"] == 0
+        assert res_deleted["tombstones_recorded"] == 0
+        assert res_deleted["confirmed_targets"] == []
+        assert provider.get_hebbian_reinforcement("public") == []
+
+        # 2. Narrowed doc moved to local_private while stale exposure lingers in public
+        provider.upsert_doc("local_private", {"doc_id": "pub:b", "title": "B", "body": "b", "scope_id": "local_private"})
+        res_narrowed_pub = shards.confirm_sharded_hebbian_followup(
+            provider,
+            pub_viewer,
+            target_doc_ids=["pub:b"],
+            signal_kind="followup_open",
+            now_epoch=110.0,
+        )
+        assert res_narrowed_pub["hebbian_edges_reinforced"] == 0
+        assert provider.get_hebbian_reinforcement("public") == []
+
+        res_narrowed_cli = shards.confirm_sharded_hebbian_followup(
+            provider,
+            cli_viewer,
+            target_doc_ids=["pub:b"],
+            signal_kind="followup_open",
+            now_epoch=110.0,
+        )
+        assert res_narrowed_cli["hebbian_edges_reinforced"] == 0
+        assert provider.get_hebbian_reinforcement("public") == []
+
+        res_narrowed_cli_map = shards.confirm_sharded_hebbian_followup(
+            provider,
+            cli_viewer,
+            target_doc_ids=["pub:b"],
+            signal_kind="followup_open",
+            involved_doc_scopes={"pub:b": "local_private"},
+            now_epoch=110.0,
+        )
+        assert res_narrowed_cli_map["hebbian_edges_reinforced"] == 0
+        assert provider.get_hebbian_reinforcement("public") == []
+
+        # 3. Vanished src endpoint while dst/target remain live
+        provider.upsert_doc("public", {"doc_id": "pub:c", "title": "C", "body": "c", "scope_id": "public"})
+        provider.record_recall_exposure("public", "pub:c", "pub:gone", "pub:c", "depends_on", exposed_epoch=100.0)
+        res_src_gone = shards.confirm_sharded_hebbian_followup(
+            provider,
+            pub_viewer,
+            target_doc_ids=["pub:c"],
+            signal_kind="followup_open",
+            now_epoch=110.0,
+        )
+        assert res_src_gone["hebbian_edges_reinforced"] == 0
+        assert provider.get_hebbian_reinforcement("public") == []
+
+        # 4. Valid cross-shard exposure (priv:b in local_private referencing pub:a in public) still confirms cleanly
+        provider.upsert_doc("local_private", {"doc_id": "priv:b", "title": "PB", "body": "pb", "scope_id": "local_private"})
+        provider.record_recall_exposure(
+            "local_private", "priv:b", "pub:a", "priv:b", "depends_on", exposed_epoch=100.0, exposure_scope="local_private"
+        )
+        res_valid = shards.confirm_sharded_hebbian_followup(
+            provider,
+            cli_viewer,
+            target_doc_ids=["priv:b"],
+            signal_kind="followup_open",
+            now_epoch=110.0,
+        )
+        assert res_valid["ok"] is True
+        assert res_valid["target_scope"] == "local_private"
+        assert res_valid["hebbian_edges_reinforced"] == 1
+        assert res_valid["confirmed_targets"] == ["priv:b"]
+    finally:
+        provider.close_all()
+
+    # 5. confirm_hebbian_followup() auto-sync path evicts stale exposures for narrowed docs
+    repo = tmp_path / "auto_evict"
+    work = repo / "specs" / "EPIC_091_AUTO" / "_cns" / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    (work.parent / "EPIC.md").write_text(
+        "---\nepic_id: EPIC_091_AUTO\ntitle: Auto Evict\nstatus: active\nvisibility: public\n---\n",
+        encoding="utf-8",
+    )
+    p1 = work / "P1.md"
+    p2 = work / "P2.md"
+    pr = work / "PR.md"
+    rp = work / "RP.md"
+    p1.write_text("---\nid: P1\ntitle: P1\nkind: task\nstatus: todo\nvisibility: public\n---\n\np1 body\n", encoding="utf-8")
+    p2.write_text("---\nid: P2\ntitle: P2\nkind: task\nstatus: todo\nvisibility: public\ndepends_on: [P1]\n---\n\np2 body\n", encoding="utf-8")
+    pr.write_text("---\nid: PR\ntitle: PR\nkind: task\nstatus: todo\nvisibility: local_private\n---\n\npr body\n", encoding="utf-8")
+    rp.write_text("---\nid: RP\ntitle: RP\nkind: task\nstatus: todo\nvisibility: repo_private\n---\n\nrp body\n", encoding="utf-8")
+    cns_recall.build_or_refresh_recall_index(repo)
+
+    # First call initializes disk shards via _sync_visible_doc_scopes_to_shard_provider
+    # (confirm_hebbian_followup skips empty target_doc_ids unless at least one doc_id is passed)
+    cns_recall.confirm_hebbian_followup(repo, doc_ids=["nonexistent"], viewer=cli_viewer, now_epoch=500.0)
+    sp = cns_recall.open_recall_shard_provider(repo, default_mode="disk")
+    try:
+        pconn = sp.open_shard("public")
+        p1_id = str(pconn.execute("SELECT doc_id FROM docs WHERE title LIKE '%P1%'").fetchone()[0])
+        p2_id = str(pconn.execute("SELECT doc_id FROM docs WHERE title LIKE '%P2%'").fetchone()[0])
+        sp.record_recall_exposure("public", p2_id, p1_id, p2_id, "depends_on", exposed_epoch=500.0)
+        sp.flush("public")
+    finally:
+        sp.close_all()
+
+    # Narrow P2 to local_private and confirm via confirm_hebbian_followup
+    p2.write_text("---\nid: P2\ntitle: P2\nkind: task\nstatus: todo\nvisibility: local_private\ndepends_on: [P1]\n---\n\np2 body\n", encoding="utf-8")
+    cns_recall.build_or_refresh_recall_index(repo)
+    conf = cns_recall.confirm_hebbian_followup(repo, doc_ids=[p2_id], viewer=cli_viewer, now_epoch=510.0)
+    assert conf["hebbian_edges_reinforced"] == 0
+    sp2 = cns_recall.open_recall_shard_provider(repo, default_mode="disk")
+    try:
+        pconn2 = sp2.open_shard("public")
+        assert pconn2.execute("SELECT COUNT(*) FROM recall_recent_exposures WHERE target_doc_id = ?", (p2_id,)).fetchone()[0] == 0
+        assert sp2.get_hebbian_reinforcement("public") == []
+    finally:
+        sp2.close_all()

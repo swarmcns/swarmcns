@@ -3178,7 +3178,10 @@ def _collect_repo_snapshot_impl(
         epic_scope = ""
         epic_closed_flag = False
         if epic_md.is_file():
-            raw_epic, _ = _safe_read_text(epic_md, repo_root=root)
+            try:
+                raw_epic, _ = _safe_read_text(epic_md, repo_root=root, viewer=eff_viewer)
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                return 0
             epic_meta, epic_body = _split_front_matter(raw_epic)
             t_fallback, _h, exc_txt = _extract_title_and_headings(epic_body, ep.name)
             epic_title = str(epic_meta.get("title") or t_fallback or ep.name)
