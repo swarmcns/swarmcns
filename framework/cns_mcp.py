@@ -3516,7 +3516,7 @@ def _tool_overview(
         eff_ep_scope = _narrow_card_scope(str(e.get("scope_id") or "public"), ep_info_scope)
         is_priv_ep = (
             bool(e.get("private"))
-            or ep_info_priv
+            or (ep_info_scope == "local_private")
             or _is_private_path_or_epic_ref(e.get("id"), private_epic_ids, private_rel_prefixes)
             or _is_private_path_or_epic_ref(rel_p, private_epic_ids, private_rel_prefixes)
             or cns_privacy.is_epic_in_private_stream(server.repo_root, ep_dir)

@@ -434,7 +434,8 @@ def test_r12_reflex_board_message_without_epic_and_corrupt_sidecar_fail_closed(t
     ev_pub = cns_reflex.evaluate_reflexes(repo, dry_run=True, exclude_private=False, viewer=v_pub)
     assert "TOK_BOARD_NO_EPIC_SC_LP" not in json.dumps(ev_pub)
 
-    # Corrupt sidecar -> fail closed on epic/card-tagged board messages
+    # Corrupt sidecar -> fail closed on epic/card-tagged board messages (zero leaked events, no crash)
     (repo / ".cns-local" / "storage_scopes_default.json").write_text("{corrupt", encoding="utf-8")
-    with pytest.raises(cns_storage.StorageError):
-        cns_reflex.evaluate_reflexes(repo, dry_run=True, exclude_private=False, viewer=v_pub)
+    ev_corrupt = cns_reflex.evaluate_reflexes(repo, dry_run=True, exclude_private=False, viewer=v_pub)
+    assert ev_corrupt.get("events") == []
+    assert "TOK_BOARD_NO_EPIC_SC_LP" not in json.dumps(ev_corrupt)
