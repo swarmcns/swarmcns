@@ -1457,10 +1457,14 @@ class StoreRegistry:
             m_scope_raw = mspec.get("default_scope")
             if backend_name == DEFAULT_BACKEND:
                 raw_path = mspec.get("path")
+                if not (isinstance(raw_path, str) and raw_path.strip()):
+                    raw_path = mspec.get("root")
                 if isinstance(raw_path, str) and raw_path.strip():
                     mount_path = Path(raw_path.strip()).expanduser()
                     if not mount_path.is_absolute():
                         mount_path = root / mount_path
+                elif mid != DEFAULT_MOUNT:
+                    raise StorageError(f"git_plain mount {mid!r} requires a non-empty 'path'")
                 else:
                     mount_path = root
                 m_scope = validate_scope_id(m_scope_raw or SCOPE_PUBLIC)
