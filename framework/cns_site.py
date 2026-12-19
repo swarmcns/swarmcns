@@ -880,8 +880,9 @@ def _sanitize_proof_readiness_payload(
     repo_root: Path,
     *,
     exclude_private: bool = False,
+    allowed_card_uids: set[str] | frozenset[str] | None = None,
 ) -> dict[str, Any]:
-    """Sanitize a ``proof_readiness`` dict and strip private cards when ``exclude_private=True``."""
+    """Sanitize a ``proof_readiness`` dict and strip private/out-of-scope cards."""
     raw_cards = raw.get("cards") if isinstance(raw.get("cards"), list) else []
     private_epics: set[str] = set()
     if exclude_private:
@@ -893,10 +894,26 @@ def _sanitize_proof_readiness_payload(
     cfg_raw = raw.get("config") if isinstance(raw.get("config"), dict) else {}
 
     cards_out: list[dict[str, Any]] = []
+    allowed_card_ids: set[str] | None = (
+        {u.split("/", 1)[1] if "/" in u else u for u in allowed_card_uids}
+        if allowed_card_uids is not None
+        else None
+    )
     for row in raw_cards:
         if not isinstance(row, dict):
             continue
-        is_priv = bool(row.get("is_private")) or (str(row.get("epic") or "") in private_epics)
+        raw_ep = str(row.get("epic") or "").strip()
+        raw_id = str(row.get("id") or "").strip()
+        row_uid = f"{raw_ep}/{raw_id}" if (raw_ep and raw_id) else str(row.get("uid") or "").strip()
+        if allowed_card_uids is not None and row_uid not in allowed_card_uids:
+            if not (
+                not exclude_private
+                and raw_ep == "[REDACTED PRIVATE EPIC]"
+                and allowed_card_ids is not None
+                and raw_id in allowed_card_ids
+            ):
+                continue
+        is_priv = bool(row.get("is_private")) or (raw_ep in private_epics)
         if exclude_private and is_priv:
             continue
         cleaned_row = dict(row)
@@ -931,7 +948,13 @@ def _sanitize_proof_readiness_payload(
     self_audit_cards = sum(1 for c in cards_out if c.get("same_model_self_audit"))
 
     raw_top_mc = raw.get("merge_confidence")
-    if isinstance(raw_top_mc, Mapping) and "level" in raw_top_mc and "summary_line" in raw_top_mc and not exclude_private:
+    if (
+        isinstance(raw_top_mc, Mapping)
+        and "level" in raw_top_mc
+        and "summary_line" in raw_top_mc
+        and not exclude_private
+        and allowed_card_uids is None
+    ):
         top_mc = _sanitize_merge_confidence(raw_top_mc, repo_root)
     else:
         top_rep = _build_proof_confidence_report(cards_out, cfg_raw)
@@ -979,35 +1002,63 @@ def _attach_proof_readiness(
     repo_root: Path | str,
     *,
     exclude_private: bool = False,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Attach sanitized ``proof_readiness`` to top-level snapshot and ``modules['github_bridge']``."""
     resolved_root = Path(repo_root).expanduser().resolve()
     modules = snapshot.get("modules") if isinstance(snapshot.get("modules"), dict) else None
     gh_mod = modules.get("github_bridge") if (modules is not None and isinstance(modules.get("github_bridge"), dict)) else None
 
+    allowed_card_uids: set[str] | None = None
+    if (exclude_private or viewer is not None) and isinstance(snapshot.get("items"), list):
+        allowed_card_uids = set()
+        for it in snapshot["items"]:
+            if not isinstance(it, Mapping):
+                continue
+            uid_v = str(it.get("uid") or "").strip()
+            if uid_v:
+                allowed_card_uids.add(uid_v)
+            ep_v = str(it.get("epic_id") or "").strip()
+            cid_v = str(it.get("id") or "").strip()
+            if ep_v and cid_v:
+                allowed_card_uids.add(f"{ep_v}/{cid_v}")
+
     raw_pr: dict[str, Any] | None = None
     if gh_mod is not None and isinstance(gh_mod.get("proof_readiness"), dict):
         raw_pr = gh_mod["proof_readiness"]
     else:
         try:
-            raw_pr = cns_proof.compute_proof_readiness_snapshot(resolved_root)
+            raw_pr = cns_proof.compute_proof_readiness_snapshot(resolved_root, viewer=viewer)
         except Exception:  # noqa: BLE001
             raw_pr = {}
 
-    pr_clean = _sanitize_proof_readiness_payload(raw_pr or {}, resolved_root, exclude_private=exclude_private)
+    pr_clean = _sanitize_proof_readiness_payload(
+        raw_pr or {},
+        resolved_root,
+        exclude_private=exclude_private,
+        allowed_card_uids=allowed_card_uids,
+    )
     snapshot["proof_readiness"] = pr_clean
 
     if gh_mod is not None:
         gh_mod["proof_readiness"] = pr_clean
-        if exclude_private and isinstance(gh_mod.get("linked_cards"), list):
+        if (exclude_private or allowed_card_uids is not None) and isinstance(gh_mod.get("linked_cards"), list):
             public_linked: list[dict[str, Any]] = []
             epics_with_links: set[str] = set()
             open_linked = 0
             done_linked = 0
             external_created = 0
             for row in gh_mod["linked_cards"]:
-                if not isinstance(row, dict) or row.get("is_private"):
+                if not isinstance(row, dict):
                     continue
+                if exclude_private and row.get("is_private"):
+                    continue
+                if allowed_card_uids is not None:
+                    r_ep = str(row.get("epic") or "").strip()
+                    r_id = str(row.get("id") or "").strip()
+                    r_uid = f"{r_ep}/{r_id}" if (r_ep and r_id) else str(row.get("uid") or "").strip()
+                    if r_uid not in allowed_card_uids:
+                        continue
                 public_linked.append(row)
                 if row.get("epic"):
                     epics_with_links.add(str(row["epic"]))
@@ -1693,19 +1744,26 @@ def site_snapshot(
         requested_scopes=scopes,
         default_exclude_private=False,
     )
-    eff_exclude_private = eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"})
+    eff_exclude_private = bool(
+        eff_viewer.is_static_export or not eff_viewer.can_see("local_private")
+    )
     snapshot = streams.collect_repo_snapshot(
         repo_root,
         config_path=config_path,
         extra_streams_path=extra_streams_path,
-        exclude_private=eff_exclude_private,
+        exclude_private=None,
         viewer=eff_viewer,
         epic_mod=epic_mod,
         lite=lite,
         include_post_upgrade_notice=include_post_upgrade_notice,
     )
     snapshot = _sanitize_module_snapshots_for_privacy(snapshot, exclude_private=eff_exclude_private)
-    snapshot = _attach_proof_readiness(snapshot, repo_root, exclude_private=eff_exclude_private)
+    snapshot = _attach_proof_readiness(
+        snapshot,
+        repo_root,
+        exclude_private=eff_exclude_private,
+        viewer=eff_viewer,
+    )
     snapshot = _enrich_snapshot_execution_metadata(
         snapshot,
         epic_mod=epic_mod,
@@ -3595,6 +3653,170 @@ def _redact_reporting_payload_for_privacy(rep: dict[str, Any]) -> dict[str, Any]
     return out
 
 
+def _filter_quarantined_cards_for_viewer(
+    repo_root: Path,
+    card_uids: Any,
+    *,
+    viewer: Any = None,
+    exclude_private: bool = False,
+    epic_mod: Any = None,
+) -> list[str]:
+    """Filter quarantined card UIDs against per-card scope and ``viewer`` clearance."""
+    raw_list = [str(q).strip() for q in (card_uids or ()) if str(q or "").strip()]
+    if not raw_list:
+        return []
+    if viewer is None and not exclude_private:
+        return raw_list
+    eff_viewer = streams._resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=True if (exclude_private and viewer is None) else None,
+        default_exclude_private=bool(exclude_private),
+        repo_root=repo_root,
+    )
+    need_strict = bool(
+        exclude_private
+        or eff_viewer.is_static_export
+        or not eff_viewer.can_see("local_private")
+        or not eff_viewer.can_see("repo_private")
+    )
+    try:
+        import epic as _ep_mod_q  # noqa: PLC0415
+
+        em = epic_mod if epic_mod is not None else _ep_mod_q
+        import cns_storage_git as _cs_git_q  # noqa: PLC0415
+
+        policy = cns_privacy.load_privacy_policy(repo_root)
+        cfg_streams = cns_privacy._load_all_configured_streams(repo_root)
+        epics = list(em._iter_repo_epics_for_board(repo_root))
+        ep_by_name = {ep.name: ep for ep in epics}
+        sidecar_map: dict[str, str] = {}
+        repo_res = repo_root.resolve()
+        sc_p = repo_res / ".cns-local" / "storage_scopes_default.json"
+        legacy_sc_p = repo_res / ".eos-local" / "storage_scopes_default.json"
+        if (sc_p.is_file() and not sc_p.is_symlink()) or (
+            legacy_sc_p.is_file() and not legacy_sc_p.is_symlink()
+        ):
+            sc_store = _cs_git_q.GitPlainStore(repo_res)
+            with sc_store._lock:
+                sidecar_map = dict(sc_store._load_scope_map_locked())
+    except Exception:  # noqa: BLE001 — fail closed on scope resolution error
+        return [] if need_strict else raw_list
+
+    viewer_key = str(getattr(eff_viewer, "viewer_clearance_hash", "") or "")
+    ep_scopes_by_viewer: dict[tuple[str, str], tuple[bool, str]] = {}
+    cards_by_viewer_ep: dict[tuple[str, str], dict[str, Any]] = {}
+    kept: list[str] = []
+    for uid in raw_list:
+        if "/" in uid:
+            ep_name, cid = uid.split("/", 1)
+        else:
+            ep_name, cid = "", uid
+        ep = ep_by_name.get(ep_name) if ep_name else None
+        if ep is None:
+            for cand_ep in epics:
+                v_ck = (viewer_key, cand_ep.name)
+                if v_ck not in cards_by_viewer_ep:
+                    try:
+                        c_map, _ = em.load_cards(cand_ep, viewer=eff_viewer)
+                    except Exception:  # noqa: BLE001
+                        c_map = {}
+                    cards_by_viewer_ep[v_ck] = c_map
+                if cid in cards_by_viewer_ep[v_ck]:
+                    ep = cand_ep
+                    break
+        if ep is None:
+            if not need_strict:
+                kept.append(uid)
+            continue
+        ep_ck = (viewer_key, ep.name)
+        if ep_ck not in ep_scopes_by_viewer:
+            ep_meta: dict[str, Any] = {}
+            meta_dir = getattr(ep, "meta_dir", ep.root)
+            ep_md = next(
+                (
+                    cand
+                    for cand in (meta_dir / "EPIC.md", ep.root / "EPIC.md")
+                    if cand.is_file() and not cand.is_symlink()
+                ),
+                None,
+            )
+            if ep_md is not None:
+                try:
+                    parsed, _ = cns_privacy._split_card_front_matter(ep_md)
+                    if isinstance(parsed, dict):
+                        ep_meta = parsed
+                except Exception:  # noqa: BLE001
+                    ep_scopes_by_viewer[ep_ck] = (True, "local_private")
+                    continue
+            ep_scopes_by_viewer[ep_ck] = _resolve_epic_stream_scope(
+                repo_root, ep.root, ep_meta, configured_streams=cfg_streams
+            )
+        ep_is_lp, ep_scope = ep_scopes_by_viewer[ep_ck]
+        if not eff_viewer.can_see(ep_scope):
+            continue
+        if ep_ck not in cards_by_viewer_ep:
+            try:
+                c_map, _ = em.load_cards(ep, viewer=eff_viewer)
+            except Exception:  # noqa: BLE001
+                c_map = {}
+            cards_by_viewer_ep[ep_ck] = c_map
+        card = cards_by_viewer_ep[ep_ck].get(cid)
+        if card is None:
+            if not need_strict:
+                kept.append(uid)
+            continue
+        if str(getattr(card, "read_state", "readable") or "readable") in ("locked", "redacted"):
+            continue
+        c_meta = card.meta if isinstance(getattr(card, "meta", None), dict) else {}
+        c_vis = str(c_meta.get("visibility") or "").strip().lower()
+        c_is_lp = bool(
+            ep_is_lp
+            or ep_scope == "local_private"
+            or cns_privacy.card_has_local_private_policy(
+                c_meta, repo_root, epic_root=ep.root, policy=policy
+            )
+        )
+        c_matches_pol = bool(
+            cns_privacy.card_matches_private_policy(
+                card_meta=c_meta, policy=policy, repo_root=repo_root
+            )
+        )
+        c_attr_scope = getattr(card, "scope_id", None)
+        c_scope = streams._derive_item_scope_id(
+            explicit_scope=c_attr_scope or c_meta.get("scope_id"),
+            visibility=c_vis,
+            is_private=c_is_lp,
+        )
+        if c_attr_scope and c_meta.get("scope_id"):
+            c_scope = _cs_git_q._more_restrictive_scope(
+                c_scope,
+                streams._derive_item_scope_id(
+                    explicit_scope=c_meta.get("scope_id"),
+                    visibility=c_vis,
+                    is_private=c_is_lp,
+                ),
+            )
+        c_path = getattr(card, "path", None)
+        if c_path is not None and sidecar_map:
+            try:
+                cp_res = Path(c_path).resolve()
+                if cp_res.is_relative_to(repo_res):
+                    sc_val = sidecar_map.get(cp_res.relative_to(repo_res).as_posix())
+                    if sc_val:
+                        c_scope = _cs_git_q._more_restrictive_scope(
+                            c_scope, _cs_git_q.normalize_scope_id(sc_val)
+                        )
+            except Exception:  # noqa: BLE001
+                continue
+        if c_matches_pol and c_scope == "public":
+            c_scope = "local_private" if c_is_lp else "repo_private"
+        c_scope = _cs_git_q._more_restrictive_scope(ep_scope, c_scope)
+        if not eff_viewer.can_see(c_scope):
+            continue
+        kept.append(uid)
+    return kept
+
+
 def _collect_autopilot_report_payload(
     ctx: _RepoContext,
     *,
@@ -3609,7 +3831,13 @@ def _collect_autopilot_report_payload(
 ) -> dict[str, Any]:
     cns_kern_mod = _load_eos_autopilot_kernel()
     eff_v, eff_bin_excl = ctx._resolve_eff_viewer(viewer)
-    excl_priv = bool(eff_bin_excl if exclude_private is None else (exclude_private or eff_bin_excl))
+    excl_priv = bool(
+        eff_bin_excl
+        or eff_v.is_static_export
+        or not eff_v.can_see("local_private")
+        if exclude_private is None
+        else (exclude_private or eff_bin_excl or eff_v.is_static_export or not eff_v.can_see("local_private"))
+    )
     if cns_kern_mod is None or not hasattr(cns_kern_mod, "build_autopilot_status_report"):
         return {
             "ok": False,
@@ -3640,13 +3868,42 @@ def _collect_autopilot_report_payload(
         repo_config=site_repo_cfg,
         live_state=live_state,
     )
+    rep_copy = dict(rep)
+    if isinstance(rep_copy.get("breakers"), Mapping):
+        brk_c = dict(rep_copy["breakers"])
+        brk_c["quarantined_cards"] = _filter_quarantined_cards_for_viewer(
+            ctx.repo_root,
+            brk_c.get("quarantined_cards"),
+            viewer=eff_v,
+            exclude_private=excl_priv,
+            epic_mod=ctx.epic_mod,
+        )
+        rep_copy["breakers"] = brk_c
+    if isinstance(rep_copy.get("history"), list):
+        hist_c: list[Any] = []
+        for hrow in rep_copy["history"]:
+            if isinstance(hrow, Mapping) and isinstance(hrow.get("breakers"), Mapping):
+                hr = dict(hrow)
+                hb = dict(hrow["breakers"])
+                hb["quarantined_cards"] = _filter_quarantined_cards_for_viewer(
+                    ctx.repo_root,
+                    hb.get("quarantined_cards"),
+                    viewer=eff_v,
+                    exclude_private=excl_priv,
+                    epic_mod=ctx.epic_mod,
+                )
+                hr["breakers"] = hb
+                hist_c.append(hr)
+            else:
+                hist_c.append(hrow)
+        rep_copy["history"] = hist_c
     out: dict[str, Any] = {
         "ok": True,
         "repo_id": ctx.repo_id,
         "exclude_private": excl_priv,
         "config": rep_cfg,
-        **rep,
-        "latest": rep["history"][0] if rep.get("history") else None,
+        **rep_copy,
+        "latest": rep_copy["history"][0] if rep_copy.get("history") else None,
     }
     if excl_priv:
         out = _redact_reporting_payload_for_privacy(out)
@@ -4149,6 +4406,8 @@ def _collect_autopilot_status_payload(
             history=10,
             include_markdown=False,
             site_repo_cfg=site_repo_cfg_for_rep,
+            exclude_private=excl_priv,
+            viewer=_eff_v,
             live_state={
                 "kill_switch_active": bool(kill_switch.get("active", False)),
                 "board_paused": board_paused,
@@ -6689,9 +6948,11 @@ def _read_master_skeptic_lock_state(repo_root: Path) -> dict[str, Any]:
     }
 
 
-def _collect_streams_settings_payload(ctx: "_RepoContext") -> dict[str, Any]:
+def _collect_streams_settings_payload(ctx: "_RepoContext", *, viewer: Any = None) -> dict[str, Any]:
     repo_root = ctx.repo_root.resolve()
-    snap = ctx.get_snapshot(force=False, lite=True)
+    eff_viewer, _eff_bin_excl = ctx._resolve_eff_viewer(viewer)
+    eff_excl_lp = bool(eff_viewer.is_static_export or not eff_viewer.can_see("local_private"))
+    snap = ctx.get_snapshot(force=False, lite=True, viewer=eff_viewer)
     snap_streams = [s for s in (snap.get("streams") or []) if isinstance(s, dict) and s.get("id")]
     snap_by_id = {str(s["id"]).strip(): s for s in snap_streams}
     scfg = cns_config.load_streams_config(
@@ -6747,8 +7008,32 @@ def _collect_streams_settings_payload(ctx: "_RepoContext") -> dict[str, Any]:
             base_config_path=ctx.config_path,
             extra_config_path=ctx.extra_streams_path,
         )
-        is_priv = bool(sdata.get("private", snap_rec.get("private", False)) or sdata.get("source_scope") == "local_private")
-        if ctx.exclude_private and is_priv:
+        raw_s_scope = str(
+            raw_rec.get("scope_id") or snap_rec.get("scope_id") or sdata.get("scope_id") or ""
+        ).strip()
+        raw_s_vis = (
+            raw_rec.get("visibility")
+            if raw_rec.get("visibility") is not None
+            else (
+                snap_rec.get("visibility")
+                if snap_rec.get("visibility") is not None
+                else sdata.get("visibility")
+            )
+        )
+        is_priv = bool(
+            sdata.get("private", snap_rec.get("private", False))
+            or raw_rec.get("private", False)
+            or sdata.get("source_scope") == "local_private"
+            or str(raw_s_vis or "").strip().lower() in ("private", "local_private")
+        )
+        stream_scope = streams._derive_item_scope_id(
+            explicit_scope=raw_s_scope or None,
+            visibility=raw_s_vis,
+            is_private=is_priv,
+        )
+        if not eff_viewer.can_see(stream_scope):
+            continue
+        if eff_excl_lp and is_priv:
             continue
         stream_kind = str(sdata.get("stream_kind") or snap_rec.get("stream_kind") or "delivery_epic").strip().lower()
         raw_kind = str(raw_rec.get("kind") or snap_rec.get("kind") or "").strip().lower()
@@ -6794,7 +7079,7 @@ def _collect_streams_settings_payload(ctx: "_RepoContext") -> dict[str, Any]:
 
     return {
         "ok": True,
-        "exclude_private": bool(ctx.exclude_private),
+        "exclude_private": eff_excl_lp,
         "skeptic_scope": scope,
         "global_auto_on_done": global_auto,
         "upstream_locked": upstream_locked,
@@ -7439,7 +7724,7 @@ class _RepoContext:
                 self.repo_root,
                 config_path=self.config_path,
                 extra_streams_path=self.extra_streams_path,
-                exclude_private=bool(eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"})),
+                exclude_private=None,
                 viewer=eff_viewer,
                 epic_mod=self.epic_mod,
                 lite=lite,
@@ -9948,7 +10233,16 @@ def create_live_server(
                         self._send_json(404, {"error": "unknown_repo", "repo_id": req_repo}, head_only=head_only)
                         return
                     target_ctx = found_ctx
-                self._send_json(200, _collect_streams_settings_payload(target_ctx), head_only=head_only)
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                self._send_json(
+                    200,
+                    _collect_streams_settings_payload(target_ctx, viewer=req_viewer),
+                    head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
+                )
                 return
             if route_path == "/api/privacy/streams":
                 req_repo = (qs.get("repo") or [""])[0].strip()
@@ -10939,9 +11233,15 @@ def create_live_server(
                 return False
             if se is None:
                 return False
+            redacted_msg = re.sub(
+                r"cns://[^\s'\"`\)\]},;]+",
+                "cns://<redacted>",
+                str(se),
+                flags=re.IGNORECASE,
+            )
             self._send_json(
                 se.status,
-                {"ok": False, "error": se.code, "message": str(se)},
+                {"ok": False, "error": se.code, "message": redacted_msg},
                 head_only=head_only,
                 vary=_SCOPE_VARY_HEADERS,
             )

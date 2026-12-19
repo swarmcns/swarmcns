@@ -163,12 +163,19 @@ def _compute_knowledge_coverage(
         requested_scopes=scopes,
         default_exclude_private=False,
     )
-    eff_exclude_private = eff_viewer.is_static_export or eff_viewer.visible.issubset({cs.SCOPE_PUBLIC})
+    eff_exclude_private = bool(
+        eff_viewer.is_static_export or not eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE)
+    )
     try:
         import knowledge as _kg_mod
     except ImportError:
         from . import knowledge as _kg_mod
-    return _kg_mod.compute_provenance_coverage(root, exclude_private=eff_exclude_private, limit=20)
+    return _kg_mod.compute_provenance_coverage(
+        root,
+        exclude_private=bool(exclude_private is True and viewer is None),
+        viewer=eff_viewer,
+        limit=20,
+    )
 
 
 def _module_hooks_by_name_or_empty(repo_root: Path | None = None) -> list[tuple[str, Any]]:
@@ -3044,14 +3051,12 @@ def collect_repo_snapshot(
         requested_scopes=scopes,
         default_exclude_private=False,
     )
-    eff_exclude_private = eff_viewer.is_static_export or eff_viewer.visible.issubset({cs.SCOPE_PUBLIC})
-
     with _snapshot_scoped_caches(epic_mod):
         return _collect_repo_snapshot_impl(
             repo_root,
             config_path=config_path,
             extra_streams_path=extra_streams_path,
-            exclude_private=eff_exclude_private,
+            exclude_private=False,
             viewer=eff_viewer,
             tracked_only=tracked_only,
             epic_mod=epic_mod,
@@ -3080,7 +3085,9 @@ def _collect_repo_snapshot_impl(
         exclude_private=True if (exclude_private and viewer is None) else (True if exclude_private else None),
         default_exclude_private=bool(exclude_private),
     )
-    exclude_private = eff_viewer.is_static_export or eff_viewer.visible.issubset({cs.SCOPE_PUBLIC})
+    exclude_private = bool(
+        eff_viewer.is_static_export or not eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE)
+    )
 
     root = Path(repo_root).expanduser().resolve()
     today_date = today or date.today()
@@ -4224,6 +4231,7 @@ def _collect_repo_snapshot_impl(
 
     # Process each configured/discovered stream
     for raw_stream in configured_streams:
+        raw_s_scope = str(raw_stream.get("scope_id") or "").strip()
         raw_s_vis = raw_stream.get("visibility")
         if raw_s_vis is not None and str(raw_s_vis).strip():
             try:
@@ -4233,7 +4241,12 @@ def _collect_repo_snapshot_impl(
         else:
             stream_visibility = "local_private" if bool(raw_stream.get("private", False)) else "public"
         is_private = bool(raw_stream.get("private", False)) or stream_visibility == "local_private"
-        if exclude_private and is_private:
+        stream_scope = _derive_item_scope_id(
+            explicit_scope=raw_s_scope or None,
+            visibility=stream_visibility,
+            is_private=is_private,
+        )
+        if not eff_viewer.can_see(stream_scope) or (exclude_private and is_private):
             if raw_stream.get("_builtin_synthetic"):
                 syn_rel = str(raw_stream.get("path") or "").strip()
                 syn_target = (root / syn_rel).resolve() if syn_rel else None
@@ -4430,12 +4443,32 @@ def _collect_repo_snapshot_impl(
                     text, _ = _safe_read_text(md_file, repo_root=root)
                     fm, body = _split_front_matter(text)
                     note_vis = str(fm.get("visibility") or "").strip().lower()
+                    note_is_lp = bool(is_private) or _eos_priv.card_has_local_private_policy(
+                        fm,
+                        root,
+                        tags=fm.get("tags") if isinstance(fm.get("tags"), list) else None,
+                        policy=privacy_policy,
+                    )
                     note_private = bool(is_private) or _eos_priv.card_matches_private_policy(
                         card_meta=fm,
                         policy=privacy_policy,
                         repo_root=root,
                     )
-                    if exclude_private and note_private:
+                    note_scope = _derive_item_scope_id(
+                        explicit_scope=fm.get("scope_id"),
+                        visibility=note_vis or stream_visibility,
+                        is_private=note_is_lp,
+                    )
+                    if note_scope == cs.SCOPE_PUBLIC and stream_scope != cs.SCOPE_PUBLIC:
+                        note_scope = stream_scope
+                    elif note_scope == cs.SCOPE_REPO_PRIVATE and stream_scope not in (
+                        cs.SCOPE_PUBLIC,
+                        cs.SCOPE_REPO_PRIVATE,
+                    ):
+                        note_scope = stream_scope
+                    if note_private and note_scope == cs.SCOPE_PUBLIC:
+                        note_scope = cs.SCOPE_LOCAL_PRIVATE if note_is_lp else cs.SCOPE_REPO_PRIVATE
+                    if not eff_viewer.can_see(note_scope) or (exclude_private and note_is_lp):
                         continue
                     doc_title, headings, excerpt = _extract_title_and_headings(body, md_file.stem)
                     doc_title = str(fm.get("title") or doc_title)
@@ -5048,7 +5081,7 @@ def _collect_repo_snapshot_impl(
         "knowledge": {
             "nodes": list(kg_nodes.values()),
             "edges": dedup_kg_edges,
-            "coverage": _compute_knowledge_coverage(root, exclude_private=exclude_private),
+            "coverage": _compute_knowledge_coverage(root, viewer=eff_viewer),
         },
         "audit": {
             "stale_evidence": stale_evidence_out,
@@ -5067,10 +5100,12 @@ def _collect_repo_snapshot_impl(
                 import inspect as _inspect
 
                 _sig = _inspect.signature(_hooks.site_snapshot)
+                _mod_kwargs: dict[str, Any] = {}
                 if "exclude_private" in _sig.parameters:
-                    proj = _hooks.site_snapshot(root, exclude_private=exclude_private)
-                else:
-                    proj = _hooks.site_snapshot(root)
+                    _mod_kwargs["exclude_private"] = exclude_private
+                if "viewer" in _sig.parameters:
+                    _mod_kwargs["viewer"] = eff_viewer
+                proj = _hooks.site_snapshot(root, **_mod_kwargs)
                 module_snapshots[_mod_name] = proj
                 if _mod_name == "theory":
                     snapshot_out["reasoning"] = proj

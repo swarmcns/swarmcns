@@ -267,7 +267,9 @@ def _parse_output_epoch(raw: Any, *, fallback: float = 0.0) -> float:
     return fallback
 
 
-def _is_safe_path_in_root(cand: Path, *, root: Path, real_root: Path) -> bool:
+def _is_safe_path_in_root(cand: Path | None, *, root: Path, real_root: Path) -> bool:
+    if cand is None:
+        return False
     try:
         cur = cand
         for _ in range(64):
@@ -405,6 +407,94 @@ def _epic_is_private(
     )
 
 
+def _derive_coverage_scope(
+    *,
+    explicit_scope: Any = None,
+    visibility: Any = None,
+    is_local_private: bool = False,
+    parent_scope: str = "public",
+) -> str:
+    try:
+        import cns_storage as _cs_mod
+    except ImportError:  # pragma: no cover
+        from . import cns_storage as _cs_mod  # type: ignore[no-redef]
+    try:
+        import cns_storage_git as _cs_git
+    except ImportError:  # pragma: no cover
+        from . import cns_storage_git as _cs_git  # type: ignore[no-redef]
+    vis_is_true = visibility is True
+    vis = "private" if vis_is_true else str(visibility or "").strip().lower()
+    vis_is_lp = vis_is_true or vis in ("private", "local_private", "true", "yes", "1")
+    lp = bool(is_local_private or vis_is_lp)
+    raw = str(explicit_scope or "").strip()
+    if raw:
+        scope = _cs_mod.normalize_scope_id(raw)
+        if lp and scope in ("public", "repo_private"):
+            scope = "local_private"
+    elif vis.startswith(("mount:", "tenant:", "stream:")):
+        scope = _cs_mod.normalize_scope_id(vis)
+    elif vis in ("repo_private", "tracked"):
+        scope = "local_private" if lp else "repo_private"
+    elif lp:
+        scope = "local_private"
+    else:
+        scope = "public"
+    if parent_scope and parent_scope != "public":
+        scope = _cs_git._more_restrictive_scope(parent_scope, scope)
+    return scope
+
+
+def _epic_scope_for_coverage(
+    root: Path,
+    ep: Any,
+    *,
+    policy: dict[str, Any],
+    all_streams: list[dict[str, Any]],
+    priv_names: set[str],
+    priv_dirs: set[Path],
+    priv_rels: list[str],
+) -> tuple[bool, str]:
+    ep_real = Path(os.path.realpath(str(ep.root)))
+    real_root = Path(os.path.realpath(str(root)))
+    try:
+        ep_rel = ep_real.relative_to(real_root).as_posix()
+    except ValueError:
+        ep_rel = ep.name
+    owning_stream = cns_privacy._resolve_stream_for_epic(ep.root, root, all_streams)
+    owning_vis_raw = (owning_stream or {}).get("_normalized_visibility")
+    if owning_vis_raw is None:
+        owning_vis_raw = (owning_stream or {}).get("visibility")
+    owning_vis = str(owning_vis_raw or "").strip().lower() if owning_vis_raw is not True else "private"
+    owning_scope_raw = str((owning_stream or {}).get("scope_id") or "").strip()
+    owning_is_lp = bool((owning_stream or {}).get("private", False)) or owning_vis in ("private", "local_private")
+    ep_fm = cns_config._read_epic_front_matter(ep.root)
+    ep_vis_raw = ep_fm.get("visibility")
+    ep_vis = str(ep_vis_raw or "").strip().lower() if ep_vis_raw is not True else "private"
+    ep_is_lp = bool(
+        ep_real in priv_dirs
+        or ep.name in priv_names
+        or owning_is_lp
+        or ep_vis in ("private", "local_private")
+        or _truthy(ep_fm.get("private"))
+        or _truthy(ep_fm.get("is_private"))
+        or _rel_matches_private_prefix(ep_rel, priv_rels, policy)
+        or cns_privacy.is_epic_in_private_stream(root, ep.root, policy=policy, configured_streams=all_streams)
+    )
+    stream_scope = _derive_coverage_scope(
+        explicit_scope=owning_scope_raw or None,
+        visibility=owning_vis or None,
+        is_local_private=owning_is_lp,
+    )
+    ep_scope = _derive_coverage_scope(
+        explicit_scope=ep_fm.get("scope_id") or None,
+        visibility=ep_vis or None,
+        is_local_private=ep_is_lp,
+        parent_scope=stream_scope,
+    )
+    ep_priv = bool(ep_is_lp or ep_scope != "public")
+    return ep_priv, ep_scope
+
+
 def _extract_str_list(val: Any) -> list[str]:
     if isinstance(val, list):
         return [str(x).strip() for x in val if x is not None and str(x).strip()]
@@ -512,18 +602,40 @@ def compute_provenance_coverage(
     *,
     epic_filter: str | None = None,
     exclude_private: bool = False,
+    viewer: Any = None,
     limit: int = 20,
 ) -> dict[str, Any]:
     """Compute output provenance linkage coverage across cards, decisions, and knowledge claims.
 
-    Enforces ``PRIV-06``: when ``exclude_private=True``, all private epics, cards,
-    decisions, claims, and targets are stripped BEFORE computing counts, percentages,
-    downstream impact, or ``unlinked_tail``.
+    Enforces ``PRIV-06``: when ``exclude_private=True`` or ``viewer`` is supplied,
+    epics, cards, decisions, claims, and targets outside clearance are stripped BEFORE
+    computing counts, percentages, downstream impact, or ``unlinked_tail``.
     """
     started = time.perf_counter()
     root = Path(repo_root).expanduser().resolve()
     real_root = Path(os.path.realpath(str(root)))
     eff_limit = max(0, int(limit))
+    eff_excl_private = bool(
+        exclude_private
+        or (viewer is not None and (getattr(viewer, "is_static_export", False) or not viewer.can_see("local_private")))
+    )
+    use_viewer = viewer is not None
+    # Load GitPlainStore sidecar scope map once if present.
+    sidecar_scope_map: dict[str, str] = {}
+    if use_viewer or eff_excl_private:
+        try:
+            _sc_file = root / ".cns-local" / "storage_scopes_default.json"
+            _legacy_sc = root / ".eos-local" / "storage_scopes_default.json"
+            if (_sc_file.is_file() and not _sc_file.is_symlink()) or (
+                _legacy_sc.is_file() and not _legacy_sc.is_symlink()
+            ):
+                import cns_storage_git as _cs_git_sc
+
+                _sc_store = _cs_git_sc.GitPlainStore(root)
+                with _sc_store._lock:
+                    sidecar_scope_map = dict(_sc_store._load_scope_map_locked())
+        except Exception:  # noqa: BLE001
+            sidecar_scope_map = {}
 
     policy = cns_privacy.load_privacy_policy(root)
     all_streams = list(cns_privacy._load_all_configured_streams(root))
@@ -554,23 +666,39 @@ def compute_provenance_coverage(
             ep_rel = ep_real.relative_to(real_root).as_posix()
         except ValueError:
             ep_rel = ep.name
-        ep_priv = _epic_is_private(
-            root,
-            ep,
-            policy=policy,
-            all_streams=all_streams,
-            priv_names=priv_names_set,
-            priv_dirs=priv_dirs,
-            priv_rels=priv_rels_list,
-        )
-        if exclude_private and ep_priv:
-            continue
+        if use_viewer:
+            ep_priv, ep_scope = _epic_scope_for_coverage(
+                root,
+                ep,
+                policy=policy,
+                all_streams=all_streams,
+                priv_names=priv_names_set,
+                priv_dirs=priv_dirs,
+                priv_rels=priv_rels_list,
+            )
+            if exclude_private and ep_priv:
+                continue
+            if not viewer.can_see(ep_scope):
+                continue
+        else:
+            ep_priv = _epic_is_private(
+                root,
+                ep,
+                policy=policy,
+                all_streams=all_streams,
+                priv_names=priv_names_set,
+                priv_dirs=priv_dirs,
+                priv_rels=priv_rels_list,
+            )
+            ep_scope = "local_private" if ep_priv else "public"
+            if exclude_private and ep_priv:
+                continue
 
         allowed_epics.append((ep, ep_rel, ep_priv))
         matches_filter = _epic_matches_filter(ep, ep_rel, epic_filter)
 
         try:
-            raw_cards, _errs = epic_mod.load_cards(ep)
+            raw_cards, _errs = epic_mod.load_cards(ep, viewer=viewer) if use_viewer else epic_mod.load_cards(ep)
         except Exception:  # noqa: BLE001
             raw_cards = {}
         try:
@@ -582,12 +710,19 @@ def compute_provenance_coverage(
         for _cid, card in sorted(raw_cards.items()):
             if getattr(card, "error", None):
                 continue
-            if not _is_safe_path_in_root(card.path, root=root, real_root=real_root):
+            if str(getattr(card, "read_state", "readable") or "readable") in ("locked", "redacted"):
                 continue
-            try:
-                card_rel = Path(os.path.realpath(str(card.path))).relative_to(real_root).as_posix()
-            except ValueError:
-                card_rel = card.path.name
+            card_path = getattr(card, "path", None)
+            if card_path is None:
+                card_uri = str(getattr(card, "uri", None) or "")
+                card_rel = card_uri or f"{ep_rel}/{card.id}"
+            else:
+                if not _is_safe_path_in_root(card_path, root=root, real_root=real_root):
+                    continue
+                try:
+                    card_rel = Path(os.path.realpath(str(card_path))).relative_to(real_root).as_posix()
+                except ValueError:
+                    card_rel = card_path.name
             vis_raw = str(card.opt("visibility") or ("private" if ep_priv else "public")).strip().lower()
             is_priv = bool(
                 ep_priv
@@ -603,8 +738,44 @@ def compute_provenance_coverage(
                     repo_root=root,
                 )
             )
-            if exclude_private and is_priv:
-                continue
+            if use_viewer:
+                c_is_lp = bool(
+                    ep_scope == "local_private"
+                    or _truthy(card.meta.get("private"))
+                    or _truthy(card.meta.get("is_private"))
+                    or vis_raw in ("private", "local_private")
+                    or _rel_matches_private_prefix(card_rel, priv_rels_list, policy)
+                    or cns_privacy.card_has_local_private_policy(
+                        card.meta,
+                        root,
+                        epic_root=ep.root,
+                        stream_id=card.opt("stream"),
+                        tags=card.lst("tags"),
+                        policy=policy,
+                    )
+                )
+                c_explicit_scope = getattr(card, "scope_id", None) or card.meta.get("scope_id")
+                c_sidecar = sidecar_scope_map.get(card_rel)
+                c_scope = _derive_coverage_scope(
+                    explicit_scope=c_explicit_scope,
+                    visibility=card.opt("visibility"),
+                    is_local_private=c_is_lp,
+                    parent_scope=ep_scope,
+                )
+                if c_sidecar:
+                    c_scope = _derive_coverage_scope(
+                        explicit_scope=c_sidecar,
+                        is_local_private=False,
+                        parent_scope=c_scope,
+                    )
+                if is_priv and c_scope == "public":
+                    c_scope = "local_private" if c_is_lp else "repo_private"
+                if (exclude_private and is_priv) or not viewer.can_see(c_scope):
+                    continue
+                is_priv = bool(is_priv or c_scope != "public")
+            else:
+                if exclude_private and is_priv:
+                    continue
             if _truthy(card.meta.get("archived")) or _truthy(card.meta.get("trashed")):
                 continue
             uid = f"{ep.name}/{card.id}"
@@ -636,8 +807,33 @@ def compute_provenance_coverage(
                     repo_root=root,
                 )
             )
-            if exclude_private and is_priv:
-                continue
+            if use_viewer:
+                d_is_lp = bool(
+                    ep_scope == "local_private"
+                    or vis_raw in ("private", "local_private")
+                    or _rel_matches_private_prefix(dec_rel, priv_rels_list, policy)
+                    or cns_privacy.card_has_local_private_policy(
+                        {"visibility": vis_raw, "tags": dec_tags, "stream": dec.field_norm("stream") or None},
+                        root,
+                        epic_root=ep.root,
+                        tags=dec_tags,
+                        policy=policy,
+                    )
+                )
+                d_scope = _derive_coverage_scope(
+                    explicit_scope=dec.field_norm("scope_id") or None,
+                    visibility=vis_raw,
+                    is_local_private=d_is_lp,
+                    parent_scope=ep_scope,
+                )
+                if is_priv and d_scope == "public":
+                    d_scope = "local_private" if d_is_lp else "repo_private"
+                if (exclude_private and is_priv) or not viewer.can_see(d_scope):
+                    continue
+                is_priv = bool(is_priv or d_scope != "public")
+            else:
+                if exclude_private and is_priv:
+                    continue
             if dec.flag("archived") or dec.flag("trashed"):
                 continue
             raw_st = dec.field_norm("status").strip().lower()
@@ -683,8 +879,35 @@ def compute_provenance_coverage(
                             repo_root=root,
                         )
                     )
-                    if exclude_private and c_priv:
-                        continue
+                    if use_viewer:
+                        cl_is_lp = bool(
+                            ep_scope == "local_private"
+                            or _truthy(raw_c.get("private"))
+                            or _truthy(raw_c.get("is_private"))
+                            or c_vis in ("private", "local_private")
+                            or _rel_matches_private_prefix(aud_rel, priv_rels_list, policy)
+                            or cns_privacy.card_has_local_private_policy(
+                                raw_c,
+                                root,
+                                epic_root=ep.root,
+                                tags=c_tags,
+                                policy=policy,
+                            )
+                        )
+                        cl_scope = _derive_coverage_scope(
+                            explicit_scope=raw_c.get("scope_id") or None,
+                            visibility=c_vis,
+                            is_local_private=cl_is_lp,
+                            parent_scope=ep_scope,
+                        )
+                        if c_priv and cl_scope == "public":
+                            cl_scope = "local_private" if cl_is_lp else "repo_private"
+                        if (exclude_private and c_priv) or not viewer.can_see(cl_scope):
+                            continue
+                        c_priv = bool(c_priv or cl_scope != "public")
+                    else:
+                        if exclude_private and c_priv:
+                            continue
                     if _truthy(raw_c.get("archived")) or _truthy(raw_c.get("trashed")):
                         continue
                     c_copy = dict(raw_c)
@@ -749,7 +972,7 @@ def compute_provenance_coverage(
         return cands[0] if len(cands) == 1 else None
 
     def _spec_path_is_allowed_public(spec_path: Path) -> bool:
-        if not exclude_private:
+        if not eff_excl_private:
             return True
         if not _is_safe_path_in_root(spec_path, root=root, real_root=real_root):
             return False
@@ -903,7 +1126,7 @@ def compute_provenance_coverage(
                         op,
                         root=root,
                         real_root=real_root,
-                        exclude_private=exclude_private,
+                        exclude_private=eff_excl_private,
                         priv_rels=priv_rels_list,
                         policy=policy,
                     ):
@@ -928,10 +1151,13 @@ def compute_provenance_coverage(
                 tier_rank = _TIER_OPEN_CLAIM
                 reasons = ["open_claim_unlinked"]
 
-            try:
-                fallback_ep = card.path.stat().st_mtime
-            except OSError:
+            if card.path is None:
                 fallback_ep = 0.0
+            else:
+                try:
+                    fallback_ep = card.path.stat().st_mtime
+                except OSError:
+                    fallback_ep = 0.0
             updated_epoch = _parse_output_epoch(
                 card.opt("updated") or card.opt("completed") or card.opt("claimed_at") or card.opt("started") or card.opt("created"),
                 fallback=fallback_ep,

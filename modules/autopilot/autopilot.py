@@ -4359,7 +4359,7 @@ def _dispatch_epic_impl(
         epic_path=epic_path,
         target_epic_name=epics[0].name if len(epics) == 1 else None,
         dry_run=dry_run,
-        exclude_private=eff_excl_for_binary,
+        exclude_private=bool(exclude_private),
         module_enabled=mod_enabled,
         master_policy=eff_mp,
         repo_config=eff_rc,
@@ -6859,13 +6859,117 @@ def validate(epic: Any, cards: dict[str, Any], rep: Any) -> None:
                     rep.errors.append("autopilot: autopilot.followons.max_auto_promoted_per_wave must be an integer >= 0")
 
 
+def _filter_quarantined_cards_for_viewer(
+    root: Path,
+    card_uids: Any,
+    *,
+    viewer: Any = None,
+    exclude_private: bool = False,
+) -> list[str]:
+    """Filter quarantined card UIDs against per-card scope and ``viewer`` clearance."""
+    raw_list = [str(q).strip() for q in (card_uids or ()) if str(q or "").strip()]
+    if not raw_list:
+        return []
+    eff_viewer = streams._resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=True if (exclude_private and viewer is None) else None,
+        default_exclude_private=bool(exclude_private),
+        repo_root=root,
+    )
+    need_strict = bool(
+        exclude_private
+        or eff_viewer.is_static_export
+        or not eff_viewer.can_see("local_private")
+        or not eff_viewer.can_see("repo_private")
+    )
+    if viewer is None and not exclude_private:
+        return raw_list
+    try:
+        policy = cns_privacy.load_privacy_policy(root)
+        cfg_streams = cns_privacy._load_all_configured_streams(root)
+        epics = _resolve_target_epics(root, None)
+        ep_by_name = {ep.name: ep for ep in epics}
+    except Exception:  # noqa: BLE001 — fail closed on scope resolution error
+        return [] if need_strict else raw_list
+
+    viewer_key = str(getattr(eff_viewer, "viewer_clearance_hash", "") or "")
+    ep_scopes_by_viewer: dict[tuple[str, str], tuple[bool, str]] = {}
+    cards_by_viewer_ep: dict[tuple[str, str], dict[str, Any]] = {}
+    kept: list[str] = []
+    for uid in raw_list:
+        if "/" in uid:
+            ep_name, cid = uid.split("/", 1)
+        else:
+            ep_name, cid = "", uid
+        ep = ep_by_name.get(ep_name) if ep_name else None
+        if ep is None:
+            for cand_ep in epics:
+                v_ck = (viewer_key, cand_ep.name)
+                if v_ck not in cards_by_viewer_ep:
+                    try:
+                        c_map, _ = epic_mod.load_cards(cand_ep, viewer=eff_viewer)
+                    except Exception:  # noqa: BLE001
+                        c_map = {}
+                    cards_by_viewer_ep[v_ck] = c_map
+                if cid in cards_by_viewer_ep[v_ck]:
+                    ep = cand_ep
+                    break
+        if ep is None:
+            if not need_strict:
+                kept.append(uid)
+            continue
+        ep_ck = (viewer_key, ep.name)
+        if ep_ck not in ep_scopes_by_viewer:
+            ep_scopes_by_viewer[ep_ck] = _resolve_epic_scope_for_autopilot(
+                ep,
+                repo_root=root,
+                policy=policy,
+                configured_streams=cfg_streams,
+            )
+        ep_is_lp, ep_scope = ep_scopes_by_viewer[ep_ck]
+        if not eff_viewer.can_see(ep_scope):
+            continue
+        if ep_ck not in cards_by_viewer_ep:
+            try:
+                c_map, _ = epic_mod.load_cards(ep, viewer=eff_viewer)
+            except Exception:  # noqa: BLE001
+                c_map = {}
+            cards_by_viewer_ep[ep_ck] = c_map
+        card = cards_by_viewer_ep[ep_ck].get(cid)
+        if card is None:
+            if not need_strict:
+                kept.append(uid)
+            continue
+        if str(getattr(card, "read_state", "readable") or "readable") in ("locked", "redacted"):
+            continue
+        _is_priv_c, c_scope = _resolve_card_scope_for_autopilot(
+            ep_is_lp,
+            ep_scope,
+            card,
+            repo_root=root,
+            epic_root=ep.root,
+            policy=policy,
+        )
+        if not eff_viewer.can_see(c_scope):
+            continue
+        if exclude_private and viewer is None and _is_priv_c:
+            continue
+        kept.append(uid)
+    return kept
+
+
 def _site_snapshot_reporting_summary(
     root: Path,
     *,
     repo_config: dict[str, Any],
     exclude_private: bool,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     rep_cfg: dict[str, Any] = {}
+    eff_excl_binary = bool(
+        exclude_private
+        or (viewer is not None and (getattr(viewer, "is_static_export", False) or not viewer.can_see("local_private")))
+    )
     try:
         rep_cfg = cns_config.load_autopilot_reporting_config(repo_config)
         rep = cns_autopilot_kernel.build_autopilot_status_report(
@@ -6873,40 +6977,63 @@ def _site_snapshot_reporting_summary(
             since="24h",
             history=5,
             include_markdown=False,
-            exclude_private=exclude_private,
+            exclude_private=eff_excl_binary,
             repo_config=repo_config,
         )
     except (cns_autopilot_kernel.AutopilotKernelError, cns_config.SwarmCNSConfigError) as exc:
         return {
             "ok": False,
             "error": cns_autopilot_kernel.scrub_secrets(str(exc)),
-            "exclude_private": exclude_private,
+            "exclude_private": eff_excl_binary,
             "config": rep_cfg,
             "state": "stopped_breaker",
             "escalation_tier": 3,
             "history": [],
         }
+    brk_copy = dict(rep["breakers"]) if isinstance(rep.get("breakers"), Mapping) else {}
+    brk_copy["quarantined_cards"] = _filter_quarantined_cards_for_viewer(
+        root,
+        brk_copy.get("quarantined_cards"),
+        viewer=viewer,
+        exclude_private=eff_excl_binary,
+    )
+    hist_out: list[Any] = []
+    for row in rep["history"] or ():
+        if isinstance(row, dict):
+            rcopy = dict(row)
+            if isinstance(rcopy.get("breakers"), Mapping):
+                rb = dict(rcopy["breakers"])
+                rb["quarantined_cards"] = _filter_quarantined_cards_for_viewer(
+                    root,
+                    rb.get("quarantined_cards"),
+                    viewer=viewer,
+                    exclude_private=eff_excl_binary,
+                )
+                rcopy["breakers"] = rb
+            hist_out.append(rcopy)
+        else:
+            hist_out.append(row)
     out = {
         "ok": True,
-        "exclude_private": exclude_private,
+        "exclude_private": eff_excl_binary,
         "config": rep_cfg,
         "state": rep["state"],
         "escalation_tier": rep["escalation_tier"],
         "summary_one_liner": rep["summary_one_liner"],
         "active_run": rep["active_run"],
         "progress_since_last_report": rep["progress_since_last_report"],
-        "breakers": rep["breakers"],
+        "breakers": brk_copy,
         "blockers": rep["blockers"],
         "why_stopped": rep["why_stopped"],
         "what_succeeded": rep["what_succeeded"],
         "question_for_human": rep["question_for_human"],
         "resume_command": rep["resume_command"],
-        "history": rep["history"],
-        "latest": rep["history"][0] if rep["history"] else None,
-        "status_md_path": "<local-only>" if exclude_private else rep["status_md_path"],
-        "log_path": "<local-only>" if exclude_private else rep["log_path"],
+        "history": hist_out,
+        "latest": hist_out[0] if hist_out else None,
+        "status_md_path": "<local-only>" if eff_excl_binary else rep["status_md_path"],
+        "log_path": "<local-only>" if eff_excl_binary else rep["log_path"],
     }
-    if exclude_private:
+    if eff_excl_binary:
         out["redacted"] = True
         if isinstance(out.get("latest"), dict) and isinstance(out["latest"].get("budget"), dict):
             out["latest"]["budget"]["spent_usd_24h"] = None
@@ -6920,17 +7047,36 @@ def _site_snapshot_reporting_summary(
     return out
 
 
-def site_snapshot(repo_root: Any, *, exclude_private: bool = False) -> dict[str, Any]:
+def site_snapshot(
+    repo_root: Any,
+    *,
+    exclude_private: bool = False,
+    viewer: Any = None,
+) -> dict[str, Any]:
     """Return strictly JSON-primitive Dashboard projection under ``snapshot['modules']['autopilot']``."""
     root = Path(repo_root).expanduser().resolve()
+    eff_excl_binary = bool(
+        exclude_private
+        or (viewer is not None and (getattr(viewer, "is_static_export", False) or not viewer.can_see("local_private")))
+    )
     rc = cns_config.load_repo_config(repo_root=root)
     ks_active = is_kill_switch_active(root)
-    rep_summary = _site_snapshot_reporting_summary(root, repo_config=rc, exclude_private=exclude_private)
+    rep_summary = _site_snapshot_reporting_summary(
+        root,
+        repo_config=rc,
+        exclude_private=eff_excl_binary,
+        viewer=viewer,
+    )
     rep_brk = rep_summary.get("breakers") if isinstance(rep_summary.get("breakers"), Mapping) else {}
-    q_cards_snap = list(rep_brk.get("quarantined_cards") or [])
+    q_cards_snap = _filter_quarantined_cards_for_viewer(
+        root,
+        rep_brk.get("quarantined_cards"),
+        viewer=viewer,
+        exclude_private=eff_excl_binary,
+    )
     consec_snap = int(rep_brk.get("consecutive_failures") or 0)
     max_consec_snap = int(rep_brk.get("max_consecutive_failures") or cns_autopilot_kernel.DEFAULT_MAX_CONSECUTIVE_FAILURES)
-    if exclude_private:
+    if eff_excl_binary:
         return {
             "enabled": _is_module_enabled(root, repo_config=rc),
             "exclude_private": True,
