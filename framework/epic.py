@@ -25142,11 +25142,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "mcp":
             import cns_mcp as _eos_mcp
 
-            repo_root = _resolve_cli_repo_root(getattr(args, "repo", None))
+            explicit_repo_arg = getattr(args, "repo", None)
             if args.mcp_cmd == "serve":
                 if getattr(args, "transport", "stdio") == "http":
                     import cns_mcp_http as _eos_mcp_http  # noqa: PLC0415
 
+                    repo_root = _resolve_cli_repo_root(explicit_repo_arg)
                     return _eos_mcp_http.serve_mcp_http(
                         repo_root,
                         host=args.host,
@@ -25156,11 +25157,23 @@ def main(argv: list[str] | None = None) -> int:
                         allowed_hosts=args.allowed_hosts,
                         agent=args.agent,
                     )
+                if explicit_repo_arg is not None:
+                    repo_root = _resolve_cli_repo_root(explicit_repo_arg)
+                    allow_repo_override = False
+                else:
+                    cwd_res = Path.cwd().resolve()
+                    if _eos_mcp._is_plugin_install_dir(cwd_res):
+                        repo_root = cwd_res
+                    else:
+                        repo_root = _resolve_cli_repo_root(None)
+                    allow_repo_override = args.profile != "inbox_only"
                 return _eos_mcp.serve_stdio(
                     repo_root,
                     profile=args.profile,
                     agent=args.agent,
+                    allow_repo_override=allow_repo_override,
                 )
+            repo_root = _resolve_cli_repo_root(explicit_repo_arg)
             if args.mcp_cmd == "config":
                 cfg = _eos_mcp.build_mcp_client_config(
                     repo_root,

@@ -34,6 +34,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
+from urllib.parse import unquote, urlparse
 
 try:
     import cns_board
@@ -14479,6 +14480,233 @@ def _validate_server_allowed_scopes(allowed_scopes: Any) -> frozenset[str] | Non
     return frozenset(out)
 
 
+_PLUGIN_DIR_MARKERS: tuple[str, ...] = (
+    "plugin.json",
+    ".cns-plugin.json",
+    "mcp_config.json",
+    ".mcp.json",
+)
+_PLUGIN_NESTED_MARKERS: tuple[tuple[str, str], ...] = (
+    (".claude-plugin", "plugin.json"),
+    (".cursor-plugin", "plugin.json"),
+    (".codex-plugin", "plugin.json"),
+)
+_REPO_ROOT_DIRECT_MARKERS: tuple[tuple[str, ...], ...] = (
+    (".git",),
+    ("specs", "CNS_HOME.md"),
+    ("specs", "EOS_HOME.md"),
+    ("cns", "cns_repo_config.yaml"),
+    ("eos", "cns_repo_config.yaml"),
+    ("eos", "eos_repo_config.yaml"),
+    ("framework", "cns_repo_config.yaml"),
+    ("cns", "epic.py"),
+    ("eos", "epic.py"),
+    ("_cns", "EPIC.md"),
+    ("_eos", "EPIC.md"),
+)
+_DISALLOWED_REPO_ROOTS: frozenset[str] = frozenset(
+    {
+        "/",
+        "/etc",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/var",
+        "/System",
+        "/Library",
+        "/private",
+        "/private/etc",
+        "/private/var",
+        "/dev",
+        "/proc",
+        "/sys",
+    }
+)
+_WORKSPACE_ENV_VARS: tuple[str, ...] = (
+    "CNS_REPO",
+    "EOS_REPO",
+    "ANTIGRAVITY_WORKSPACE_ROOT",
+    "WORKSPACE_FOLDER",
+    "CURSOR_WORKSPACE_ROOT",
+    "VSCODE_CWD",
+    "INIT_CWD",
+)
+_REPO_OVERRIDE_SCHEMA_PROP: dict[str, Any] = {
+    "type": "string",
+    "description": (
+        "Optional absolute path to the target SwarmCNS repository "
+        "(local unpinned stdio sessions only; overrides default server cwd)."
+    ),
+}
+
+
+def _has_direct_repo_marker(path: Path) -> bool:
+    for parts in _REPO_ROOT_DIRECT_MARKERS:
+        try:
+            if path.joinpath(*parts).exists():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _is_plugin_install_dir(path: Path | str) -> bool:
+    """Return True when ``path`` looks like an IDE plugin bundle or global CLI home, not a project repo."""
+    try:
+        resolved = Path(path).expanduser().resolve()
+        if not resolved.is_dir():
+            return False
+    except OSError:
+        return False
+    if _has_direct_repo_marker(resolved):
+        return False
+    for marker in _PLUGIN_DIR_MARKERS:
+        try:
+            if (resolved / marker).is_file():
+                return True
+        except OSError:
+            continue
+    for sub_dir, fname in _PLUGIN_NESTED_MARKERS:
+        try:
+            if (resolved / sub_dir / fname).is_file():
+                return True
+        except OSError:
+            continue
+    try:
+        global_home = cns_trust.global_eos_home().resolve()
+        if resolved == global_home or global_home in resolved.parents:
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _parse_file_uri_to_path(uri: Any) -> Path | None:
+    """Parse a local ``file://`` URI into a ``Path`` (rejecting remote hosts and control chars)."""
+    if not isinstance(uri, str):
+        return None
+    raw = uri.strip()
+    if not raw or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return None
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() != "file":
+        return None
+    if parsed.netloc not in ("", "localhost"):
+        return None
+    decoded = unquote(parsed.path or "")
+    if not decoded:
+        return None
+    if os.name == "nt" and len(decoded) >= 3 and decoded[0] == "/" and decoded[2] == ":":
+        decoded = decoded[1:]
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in decoded):
+        return None
+    return Path(decoded)
+
+
+def _find_workspace_repo_root(resolved: Path) -> Path | None:
+    """Locate the enclosing Git or SwarmCNS repo root without accidentally latching onto a home dotfiles repo."""
+    home_resolved: Path | None = None
+    try:
+        home_resolved = Path.home().resolve()
+    except OSError:
+        home_resolved = None
+
+    found = epic_mod.find_repo_root(resolved)
+    if found is not None:
+        try:
+            found_res = found.resolve()
+        except OSError:
+            found_res = found
+        if (
+            str(found_res) not in _DISALLOWED_REPO_ROOTS
+            and found_res != found_res.parent
+            and not _is_plugin_install_dir(found_res)
+        ):
+            # Guard against a dotfiles `.git` directly in `$HOME` hijacking arbitrary subdirectories unless
+            # `$HOME` itself is explicitly initialized as a SwarmCNS repo.
+            if home_resolved is not None and found_res == home_resolved:
+                explicit_home_cns = any(
+                    (found_res / a / b).exists()
+                    for a, b in (
+                        ("specs", "CNS_HOME.md"),
+                        ("specs", "EOS_HOME.md"),
+                        ("cns", "cns_repo_config.yaml"),
+                        ("eos", "cns_repo_config.yaml"),
+                        ("eos", "eos_repo_config.yaml"),
+                    )
+                )
+                if explicit_home_cns:
+                    return found_res
+            else:
+                return found_res
+
+    if _has_direct_repo_marker(resolved):
+        if str(resolved) not in _DISALLOWED_REPO_ROOTS and resolved != resolved.parent:
+            return resolved
+    return None
+
+
+def _validate_repo_override_path(raw_repo: Any) -> tuple[Path | None, str | None]:
+    """Strictly validate an explicit per-call ``repo``/``repo_path`` argument (fail-closed)."""
+    if not isinstance(raw_repo, str) or not raw_repo.strip():
+        return (None, "Target repo path must be a non-empty string")
+    raw = raw_repo.strip()
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return (None, "Target repo path contains disallowed control characters")
+    raw_path = Path(raw)
+    if ".." in raw_path.parts:
+        return (None, f"Target repo path {raw!r} must not contain '..' traversal segments")
+    if not (raw_path.is_absolute() or raw.startswith("~")):
+        return (None, f"Target repo path {raw!r} must be an absolute path")
+    try:
+        expanded = raw_path.expanduser()
+        if not expanded.exists():
+            return (None, f"Target repo path {raw!r} does not exist")
+        resolved = expanded.resolve(strict=True)
+    except OSError as exc:
+        return (None, f"Target repo path {raw!r} could not be resolved: {exc}")
+    if not resolved.is_dir():
+        return (None, f"Target repo path {raw!r} is not a directory")
+    if str(resolved) in _DISALLOWED_REPO_ROOTS or resolved == resolved.parent:
+        return (None, f"Target repo path {raw!r} points to a disallowed system directory")
+    if _is_plugin_install_dir(resolved):
+        return (None, f"Target repo path {raw!r} is a plugin installation directory, not a workspace repository")
+    repo_root = _find_workspace_repo_root(resolved)
+    if repo_root is None:
+        return (
+            None,
+            f"Target repo path {raw!r} is not a Git or SwarmCNS repository (no .git, specs/CNS_HOME.md, or cns config found)",
+        )
+    return (repo_root, None)
+
+
+def _resolve_workspace_env_repo() -> Path | None:
+    """Return the first valid workspace repo declared in standard IDE/CNS environment variables."""
+    for env_key in _WORKSPACE_ENV_VARS:
+        raw = os.environ.get(env_key, "").strip()
+        if not raw:
+            continue
+        cand, err = _validate_repo_override_path(raw)
+        if cand is not None and err is None:
+            return cand
+    return None
+
+
+def _extract_workspace_roots_from_entries(entries: Any) -> Path | None:
+    """Extract the first valid workspace repository path from MCP roots/workspaceFolders entries."""
+    if not isinstance(entries, list):
+        return None
+    for item in entries:
+        if not isinstance(item, Mapping):
+            continue
+        uri_path = _parse_file_uri_to_path(item.get("uri"))
+        if uri_path is not None:
+            cand, err = _validate_repo_override_path(str(uri_path))
+            if cand is not None and err is None:
+                return cand
+    return None
+
+
 class CnsMcpServer:
     """In-process and stdio JSON-RPC 2.0 server for SwarmCNS."""
 
@@ -14493,26 +14721,139 @@ class CnsMcpServer:
         caller_label: str | None = None,
         allowed_scopes: Any = None,
         viewer: Any = None,
+        allow_repo_override: bool = False,
     ) -> None:
         if profile not in VALID_MCP_PROFILES:
             raise ValueError(
                 f"Invalid MCP profile {profile!r}; expected one of {', '.join(VALID_MCP_PROFILES)}"
             )
         clean_agent = str(agent or "").strip() or "cos-agent"
-        self.repo_root = Path(repo_root).expanduser().resolve()
+        resolved_root = Path(repo_root).expanduser().resolve()
         self.profile = profile
         self.agent = clean_agent
         self.caller_identity = str(caller_identity or "").strip() or None
         self.caller_label = str(caller_label or "").strip() or None
         self.allowed_scopes: frozenset[str] | None = _validate_server_allowed_scopes(allowed_scopes)
         self.viewer = viewer
+        self.allow_repo_override: bool = bool(
+            allow_repo_override
+            and profile != "inbox_only"
+            and self.allowed_scopes is None
+            and self.viewer is None
+            and self.caller_identity is None
+        )
+        self._repo_unresolved: bool = False
+        if self.allow_repo_override and _is_plugin_install_dir(resolved_root):
+            env_repo = _resolve_workspace_env_repo()
+            if env_repo is not None:
+                resolved_root = env_repo
+            else:
+                self._repo_unresolved = True
+        self.repo_root = resolved_root
         self.stderr = stderr if stderr is not None else sys.stderr
         self.initialized = False
         self.protocol_version = DEFAULT_PROTOCOL_VERSION
+        self._client_supports_roots: bool = False
+        self._next_client_req_id: int = 0
+        self._pending_client_requests: list[dict[str, Any]] = []
+        self._pending_roots_req_ids: set[str] = set()
         self._ext_cache_gen: int = -1
         self._ext_registry_cache: dict[str, McpToolSpec] | None = None
         self._ext_allowed_profiles: dict[str, tuple[str, ...] | None] = {}
         self._ext_rejections: list[dict[str, Any]] = []
+
+    def _with_repo_root(self, target_repo: Path) -> "CnsMcpServer":
+        """Create an isolated per-call server view bound strictly to ``target_repo``."""
+        scoped = CnsMcpServer(
+            target_repo,
+            profile=self.profile,
+            agent=self.agent,
+            stderr=self.stderr,
+            caller_identity=self.caller_identity,
+            caller_label=self.caller_label,
+            allowed_scopes=self.allowed_scopes,
+            viewer=self.viewer,
+            allow_repo_override=False,
+        )
+        scoped.initialized = self.initialized
+        scoped.protocol_version = self.protocol_version
+        scoped._repo_unresolved = False
+        return scoped
+
+    def _repo_override_param_name(self, spec: McpToolSpec) -> str:
+        props = spec.input_schema.get("properties") if isinstance(spec.input_schema, dict) else None
+        if isinstance(props, dict) and "repo" in props:
+            return "repo_path"
+        return "repo"
+
+    def _effective_tool_schema(self, spec: McpToolSpec) -> dict[str, Any]:
+        if not self.allow_repo_override:
+            return spec.input_schema
+        param_name = self._repo_override_param_name(spec)
+        base_props = spec.input_schema.get("properties") if isinstance(spec.input_schema, dict) else {}
+        if isinstance(base_props, dict) and param_name in base_props:
+            return spec.input_schema
+        merged_props = dict(base_props) if isinstance(base_props, dict) else {}
+        merged_props[param_name] = dict(_REPO_OVERRIDE_SCHEMA_PROP)
+        out_schema = dict(spec.input_schema)
+        out_schema["properties"] = merged_props
+        return out_schema
+
+    def _queue_roots_list_request(self) -> None:
+        if not (self.allow_repo_override and self._client_supports_roots):
+            return
+        self._next_client_req_id += 1
+        req_id = f"cns-roots-{self._next_client_req_id}"
+        self._pending_roots_req_ids.add(req_id)
+        self._pending_client_requests.append(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "roots/list",
+                "params": {},
+            }
+        )
+
+    def drain_pending_client_requests(self) -> list[dict[str, Any]]:
+        """Return and clear queued server-to-client JSON-RPC requests (e.g. ``roots/list``)."""
+        if not self._pending_client_requests:
+            return []
+        queued = list(self._pending_client_requests)
+        self._pending_client_requests.clear()
+        return queued
+
+    def _apply_client_workspace_root(self, candidate: Path, *, allow_switch_resolved: bool = False) -> bool:
+        if not self.allow_repo_override:
+            return False
+        if not self._repo_unresolved:
+            if not allow_switch_resolved:
+                return False
+            try:
+                if _security_context(self.repo_root)["multi_user"]:
+                    return False
+            except Exception:  # noqa: BLE001 — fail closed on security context check
+                return False
+        self.repo_root = candidate
+        self._repo_unresolved = False
+        self._ext_cache_gen = -1
+        self._ext_registry_cache = None
+        return True
+
+    def handle_client_response(self, message: Any) -> bool:
+        """Process a JSON-RPC response from the MCP client to a server-initiated request."""
+        if not isinstance(message, Mapping):
+            return False
+        req_id = message.get("id")
+        if not isinstance(req_id, str) or req_id not in self._pending_roots_req_ids:
+            return False
+        self._pending_roots_req_ids.discard(req_id)
+        result = message.get("result")
+        if not isinstance(result, Mapping):
+            return True
+        found = _extract_workspace_roots_from_entries(result.get("roots"))
+        if found is not None:
+            self._apply_client_workspace_root(found, allow_switch_resolved=True)
+        return True
 
     def resolve_effective_viewer(
         self,
@@ -14622,7 +14963,7 @@ class CnsMcpServer:
                     {
                         "name": spec.name,
                         "description": spec.description,
-                        "inputSchema": spec.input_schema,
+                        "inputSchema": self._effective_tool_schema(spec),
                         "annotations": {
                             "title": spec.title or _default_mcp_tool_title(spec.name),
                             "effect_class": spec.effect_class,
@@ -14777,34 +15118,9 @@ class CnsMcpServer:
         arguments = params.get("arguments")
         if arguments is None:
             arguments = {}
-        val_errors = _validate_tool_arguments(spec.input_schema, arguments)
-        if not val_errors and clean_name in ("cns_new_card", "cns_bug", "cns_promote_card") and "stage" in arguments:
-            stage_val = arguments.get("stage")
-            if isinstance(stage_val, str):
-                ep_arg_name = "to_epic" if clean_name == "cns_promote_card" else "epic"
-                raw_ep_arg = arguments.get(ep_arg_name)
-                ep_root_arg: Path | None = None
-                if isinstance(raw_ep_arg, str) and raw_ep_arg.strip():
-                    try:
-                        resolved_ep, _ = _resolve_server_epic_and_card(self, arguments, raw_ep_arg.strip())
-                        ep_root_arg = resolved_ep.root
-                    except Exception:  # noqa: BLE001
-                        ep_root_arg = None
-                allow_local_stage = (
-                    _is_private_epic_for_prefix_scope(self.repo_root, epic_mod.Epic(ep_root_arg))
-                    if ep_root_arg is not None
-                    else (self.profile in ("core", "cos", "full"))
-                )
-                if not cns_config.is_valid_stage_token(
-                    stage_val,
-                    repo_root=self.repo_root,
-                    include_local=allow_local_stage,
-                    epic_root=ep_root_arg,
-                ):
-                    pub_allowed = cns_config.all_stages(repo_root=self.repo_root, include_local=False)
-                    val_errors.append(
-                        f"Argument 'stage' value {stage_val!r} must be one of {', '.join(repr(x) for x in pub_allowed)}"
-                    )
+        eff_schema = self._effective_tool_schema(spec)
+        repo_param_name = self._repo_override_param_name(spec)
+        val_errors = _validate_tool_arguments(eff_schema, arguments)
         if val_errors:
             return self._error_tool_result(
                 "InvalidArgumentsError",
@@ -14812,8 +15128,86 @@ class CnsMcpServer:
                 extra={"tool": clean_name, "errors": val_errors},
             )
 
+        target_server: CnsMcpServer = self
+        handler_args: dict[str, Any] = dict(arguments)
+        if self.allow_repo_override and repo_param_name in handler_args:
+            raw_repo_override = handler_args.pop(repo_param_name)
+            if not self._repo_unresolved:
+                try:
+                    if _security_context(self.repo_root)["multi_user"]:
+                        return self._error_tool_result(
+                            "ProfileDeniedError",
+                            "Cannot override target repository from a multi_user MCP session.",
+                            extra={"tool": clean_name, "profile": self.profile},
+                        )
+                except Exception:  # noqa: BLE001 — fail closed on security context lookup
+                    return self._error_tool_result(
+                        "ProfileDeniedError",
+                        "Cannot override target repository when session security context cannot be verified.",
+                        extra={"tool": clean_name, "profile": self.profile},
+                    )
+            resolved_target, repo_err = _validate_repo_override_path(raw_repo_override)
+            if resolved_target is None or repo_err is not None:
+                return self._error_tool_result(
+                    "InvalidArgumentsError",
+                    repo_err or f"Invalid {repo_param_name!r} path",
+                    extra={"tool": clean_name, "repo_param": repo_param_name},
+                )
+            target_server = self._with_repo_root(resolved_target)
+        elif self._repo_unresolved:
+            return self._error_tool_result(
+                "RepoResolutionError",
+                (
+                    f"SwarmCNS MCP server started in plugin directory {str(self.repo_root)!r} "
+                    f"without an active workspace repository. Pass {repo_param_name!r} with the "
+                    "absolute path to your workspace repository (or set CNS_REPO / --repo)."
+                ),
+                extra={
+                    "tool": clean_name,
+                    "repo_param": repo_param_name,
+                    "remediation": (
+                        f"Retry {clean_name} with {repo_param_name}='/abs/path/to/your/repo', "
+                        "or launch `cns mcp serve --repo /abs/path/to/your/repo`."
+                    ),
+                },
+            )
+
+        if clean_name in ("cns_new_card", "cns_bug", "cns_promote_card") and "stage" in handler_args:
+            stage_val = handler_args.get("stage")
+            if isinstance(stage_val, str):
+                ep_arg_name = "to_epic" if clean_name == "cns_promote_card" else "epic"
+                raw_ep_arg = handler_args.get(ep_arg_name)
+                ep_root_arg: Path | None = None
+                if isinstance(raw_ep_arg, str) and raw_ep_arg.strip():
+                    try:
+                        resolved_ep, _ = _resolve_server_epic_and_card(target_server, handler_args, raw_ep_arg.strip())
+                        ep_root_arg = resolved_ep.root
+                    except Exception:  # noqa: BLE001
+                        ep_root_arg = None
+                allow_local_stage = (
+                    _is_private_epic_for_prefix_scope(target_server.repo_root, epic_mod.Epic(ep_root_arg))
+                    if ep_root_arg is not None
+                    else (target_server.profile in ("core", "cos", "full"))
+                )
+                if not cns_config.is_valid_stage_token(
+                    stage_val,
+                    repo_root=target_server.repo_root,
+                    include_local=allow_local_stage,
+                    epic_root=ep_root_arg,
+                ):
+                    pub_allowed = cns_config.all_stages(repo_root=target_server.repo_root, include_local=False)
+                    val_errors.append(
+                        f"Argument 'stage' value {stage_val!r} must be one of {', '.join(repr(x) for x in pub_allowed)}"
+                    )
+        if val_errors:
+            return target_server._error_tool_result(
+                "InvalidArgumentsError",
+                "; ".join(val_errors),
+                extra={"tool": clean_name, "errors": val_errors},
+            )
+
         try:
-            result = self._run_silently(lambda: spec.handler(self, arguments))
+            result = target_server._run_silently(lambda: spec.handler(target_server, handler_args))
         except Exception as exc:  # noqa: BLE001
             extra: dict[str, Any] = {"tool": clean_name}
             hint = _remediation_hint(exc)
@@ -14821,15 +15215,15 @@ class CnsMcpServer:
                 extra["remediation"] = hint
             if isinstance(exc, cns_privacy.PrivacyPolicyError):
                 extra["decision"] = exc.decision
-                if exc.details and self.profile != "inbox_only":
+                if exc.details and target_server.profile != "inbox_only":
                     extra["details"] = exc.details
             err_viewer = None
             try:
-                sec_ctx_err = _security_context(self.repo_root)
-                err_viewer = _resolve_server_viewer(self, arguments, multi_user=sec_ctx_err["multi_user"])
+                sec_ctx_err = _security_context(target_server.repo_root)
+                err_viewer = _resolve_server_viewer(target_server, handler_args, multi_user=sec_ctx_err["multi_user"])
             except Exception:  # noqa: BLE001 — fail closed in _error_tool_result
                 err_viewer = None
-            return self._error_tool_result(type(exc).__name__, str(exc), extra=extra, viewer=err_viewer)
+            return target_server._error_tool_result(type(exc).__name__, str(exc), extra=extra, viewer=err_viewer)
 
         if isinstance(result, dict):
             out_result = dict(result)
@@ -14855,6 +15249,14 @@ class CnsMcpServer:
         return response
 
     def _handle_resources_read(self, params: dict[str, Any]) -> dict[str, Any]:
+        if self._repo_unresolved:
+            raise _JsonRpcError(
+                -32602,
+                (
+                    f"SwarmCNS MCP server started in plugin directory {str(self.repo_root)!r} "
+                    "without an active workspace repository (launch with --repo / CNS_REPO or provide MCP roots)."
+                ),
+            )
         uri = params.get("uri")
         if not isinstance(uri, str) or not uri.strip():
             raise _JsonRpcError(-32602, "resources/read requires a string 'uri'")
@@ -14924,6 +15326,14 @@ class CnsMcpServer:
         }
 
     def _handle_prompts_get(self, params: dict[str, Any]) -> dict[str, Any]:
+        if self._repo_unresolved:
+            raise _JsonRpcError(
+                -32602,
+                (
+                    f"SwarmCNS MCP server started in plugin directory {str(self.repo_root)!r} "
+                    "without an active workspace repository (launch with --repo / CNS_REPO or provide MCP roots)."
+                ),
+            )
         name = params.get("name")
         if not isinstance(name, str) or not name.strip():
             raise _JsonRpcError(-32602, "prompts/get requires a string 'name'")
@@ -15091,6 +15501,11 @@ class CnsMcpServer:
         if method == "notifications/initialized" or (not has_id and method.startswith("notifications/")):
             if method == "notifications/initialized":
                 self.initialized = True
+                if self.allow_repo_override and self._client_supports_roots and self._repo_unresolved:
+                    self._queue_roots_list_request()
+            elif method == "notifications/roots/list_changed":
+                if self.allow_repo_override and self._client_supports_roots:
+                    self._queue_roots_list_request()
             return None
 
         try:
@@ -15102,6 +15517,19 @@ class CnsMcpServer:
                     else DEFAULT_PROTOCOL_VERSION
                 )
                 self.protocol_version = negotiated
+                client_caps = params.get("capabilities")
+                if isinstance(client_caps, Mapping) and isinstance(client_caps.get("roots"), Mapping):
+                    self._client_supports_roots = True
+                if self.allow_repo_override:
+                    init_repo = _extract_workspace_roots_from_entries(params.get("workspaceFolders"))
+                    if init_repo is None:
+                        uri_p = _parse_file_uri_to_path(params.get("rootUri"))
+                        if uri_p is not None:
+                            init_repo, _ = _validate_repo_override_path(str(uri_p))
+                    if init_repo is None and isinstance(params.get("rootPath"), str) and params["rootPath"].strip():
+                        init_repo, _ = _validate_repo_override_path(params["rootPath"])
+                    if init_repo is not None:
+                        self._apply_client_workspace_root(init_repo, allow_switch_resolved=False)
                 result: dict[str, Any] = {
                     "protocolVersion": negotiated,
                     "capabilities": {
@@ -15283,13 +15711,20 @@ def serve_stdio(
     stdin: Any | None = None,
     stdout: Any | None = None,
     stderr: Any | None = None,
+    allow_repo_override: bool = False,
 ) -> int:
     """Run the blocking MCP JSON-RPC 2.0 stdio loop until EOF."""
     in_stream = stdin if stdin is not None else (getattr(sys.stdin, "buffer", sys.stdin))
     out_stream = stdout if stdout is not None else sys.stdout
     err_stream = stderr if stderr is not None else sys.stderr
 
-    server = EosMcpServer(repo_root, profile=profile, agent=agent, stderr=err_stream)
+    server = EosMcpServer(
+        repo_root,
+        profile=profile,
+        agent=agent,
+        stderr=err_stream,
+        allow_repo_override=allow_repo_override,
+    )
 
     while True:
         has_msg, parsed, parse_err = _read_next_jsonrpc_message(in_stream)
@@ -15305,9 +15740,14 @@ def serve_stdio(
                 },
             )
             continue
+        if isinstance(parsed, dict) and "method" not in parsed and ("result" in parsed or "error" in parsed):
+            server.handle_client_response(parsed)
+            continue
         response = server.handle_message(parsed)
         if response is not None:
             _write_json_line(out_stream, response)
+        for outbound in server.drain_pending_client_requests():
+            _write_json_line(out_stream, outbound)
     return 0
 
 
