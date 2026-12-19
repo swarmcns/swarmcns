@@ -514,13 +514,14 @@ def _sidecar_scope_for_epic(
         return None
     clean_rel = str(ep_rel or "").replace("\\", "/").strip("/")
     if not clean_rel or clean_rel == ".":
-        cands = ["_cns/EPIC.md", "_eos/EPIC.md"]
+        cands = ["_cns/EPIC.md", "_eos/EPIC.md", "EPIC.md"]
         if ep_meta_dir_name:
             cands.append(f"{ep_meta_dir_name}/EPIC.md")
     else:
         cands = [
             f"{clean_rel}/_cns/EPIC.md",
             f"{clean_rel}/_eos/EPIC.md",
+            f"{clean_rel}/EPIC.md",
             clean_rel,
         ]
         if ep_meta_dir_name:
@@ -676,6 +677,7 @@ class _SidecarNarrowingStoreWrapper:
         scope_map: Mapping[str, str],
         sidecar_ok: bool,
         scope_floor: str | None = None,
+        lattice: cns_storage.ScopeLattice | None = None,
     ) -> None:
         self._inner = inner
         self._repo_root_res = Path(os.path.realpath(str(repo_root)))
@@ -685,6 +687,7 @@ class _SidecarNarrowingStoreWrapper:
         self._scope_map = scope_map
         self._sidecar_ok = bool(sidecar_ok)
         self._scope_floor = scope_floor
+        self._lattice = lattice if lattice is not None else cns_storage.DEFAULT_SCOPE_LATTICE
         self.mount_id = getattr(inner, "mount_id", None)
         self._mount_id = getattr(inner, "_mount_id", None)
 
@@ -717,14 +720,117 @@ class _SidecarNarrowingStoreWrapper:
         out: list[Any] = []
         for entry in raw_entries:
             eff_sc = self._narrow_scope(entry.ref.logical_key, entry.scope_id)
+            if not viewer.can_see(eff_sc):
+                continue
             out.append(entry if eff_sc == entry.scope_id else _dc_replace(entry, scope_id=eff_sc))
         return out
 
-    def _narrow_decisions_content_scope(self, logical_key: str, raw_text: str, eff_sc: str) -> str:
-        clean_k = str(logical_key or "").replace("\\", "/").lstrip("/")
-        if clean_k != "DECISIONS.md" and not clean_k.endswith("/DECISIONS.md"):
-            return eff_sc
-        cands: list[str] = [eff_sc]
+    def _decision_section_effective_scope(self, section_lines: list[str], doc_sc: str) -> str:
+        cands: list[str] = [doc_sc]
+        in_fence = False
+        pending_key: str | None = None
+        for raw in section_lines[1:]:
+            if epic_mod.is_fence(raw):
+                in_fence = not in_fence
+                pending_key = None
+                continue
+            if in_fence:
+                continue
+            fm = epic_mod.DECISION_FIELD_RE.match(raw)
+            if fm:
+                key_norm = fm.group("k").strip().lower().replace(" ", "_")
+                val_clean = fm.group("v").strip().strip("*_`")
+                if key_norm in ("scope_id", "visibility", "private"):
+                    if not val_clean:
+                        pending_key = key_norm
+                        continue
+                    pending_key = None
+                    if key_norm == "scope_id":
+                        cands.append(val_clean)
+                    elif key_norm == "visibility":
+                        cands.append(
+                            _derive_scope_id(
+                                explicit_scope=None,
+                                visibility=val_clean.lower(),
+                                is_private=False,
+                            )
+                        )
+                    elif key_norm == "private" and val_clean.lower().startswith(("true", "yes", "1")):
+                        cands.append(cns_storage.SCOPE_LOCAL_PRIVATE)
+                else:
+                    pending_key = None
+                continue
+            if pending_key is not None and raw.strip():
+                val_clean = raw.strip().strip("*_`")
+                if pending_key == "scope_id":
+                    cands.append(val_clean)
+                elif pending_key == "visibility":
+                    cands.append(
+                        _derive_scope_id(
+                            explicit_scope=None,
+                            visibility=val_clean.lower(),
+                            is_private=False,
+                        )
+                    )
+                elif pending_key == "private" and val_clean.lower().startswith(("true", "yes", "1")):
+                    cands.append(cns_storage.SCOPE_LOCAL_PRIVATE)
+                pending_key = None
+        return _clamp_monotonic_scope(*cands)
+
+    def _strip_narrower_decision_sections(self, raw_text: str, doc_sc: str) -> str:
+        lines = raw_text.split("\n")
+        _fm, _b, fm_lines = epic_mod.split_front_matter(raw_text)
+        kept_lines: list[str] = list(lines[:fm_lines])
+        cur_heading: str | None = None
+        cur_lines: list[str] = []
+        in_fence = False
+        any_stripped = False
+
+        def _flush_section() -> None:
+            nonlocal cur_heading, cur_lines, any_stripped
+            if not cur_lines:
+                cur_heading = None
+                return
+            if cur_heading is None:
+                kept_lines.extend(cur_lines)
+            else:
+                is_dec_heading = bool(
+                    epic_mod.DECISION_HEADING_RE.match(cur_heading)
+                    or re.match(r"^##\s+D-", cur_heading, re.IGNORECASE)
+                )
+                if not is_dec_heading:
+                    kept_lines.extend(cur_lines)
+                else:
+                    dec_sc = self._decision_section_effective_scope(cur_lines, doc_sc)
+                    if self._lattice.allows_downward_ref(doc_sc, dec_sc):
+                        kept_lines.extend(cur_lines)
+                    else:
+                        any_stripped = True
+            cur_heading = None
+            cur_lines = []
+
+        for raw in lines[fm_lines:]:
+            if epic_mod.is_fence(raw):
+                in_fence = not in_fence
+            if not in_fence and re.match(r"^#{1,2}\s", raw):
+                _flush_section()
+                cur_heading = raw
+                cur_lines = [raw]
+                continue
+            cur_lines.append(raw)
+        _flush_section()
+        if not any_stripped:
+            return raw_text
+        return "\n".join(kept_lines)
+
+    def _narrow_decisions_content(
+        self,
+        clean_k: str,
+        raw_text: str,
+        doc_sc: str,
+    ) -> tuple[str, str | None]:
+        """Clamp file frontmatter scope and strip ``## D-*`` sections narrower than ``doc_sc``."""
+        eff_doc_sc = doc_sc
         if raw_text.lstrip("\ufeff").startswith("---"):
             try:
                 import cns_storage_git as _cs_git_dec  # noqa: PLC0415
@@ -734,41 +840,57 @@ class _SidecarNarrowingStoreWrapper:
                     raw_text.encode("utf-8", errors="ignore"),
                 )
                 if fm_sc:
-                    cands.append(fm_sc)
+                    eff_doc_sc = _clamp_monotonic_scope(eff_doc_sc, fm_sc)
             except Exception:  # noqa: BLE001
-                return cns_storage.SCOPE_LOCAL_PRIVATE
+                return cns_storage.SCOPE_LOCAL_PRIVATE, None
         try:
-            parsed_decs = epic_mod.parse_decisions(raw_text)
+            filtered = self._strip_narrower_decision_sections(raw_text, eff_doc_sc)
         except Exception:  # noqa: BLE001
-            return cns_storage.SCOPE_LOCAL_PRIVATE
-        for dec in parsed_decs:
-            d_sc = dec.field_norm("scope_id").strip().strip("*_`")
-            if d_sc:
-                cands.append(d_sc)
-            d_vis = dec.field_norm("visibility").strip().strip("*_`").lower()
-            if d_vis:
-                cands.append(_derive_scope_id(explicit_scope=None, visibility=d_vis, is_private=False))
-        return _clamp_monotonic_scope(*cands)
+            return cns_storage.SCOPE_LOCAL_PRIVATE, None
+        return eff_doc_sc, filtered
 
     def read(self, ref: cns_storage.ObjRef, *, viewer: cns_storage.ViewerContext) -> Any:
         res = self._inner.read(ref, viewer=viewer)
         if isinstance(res, cns_storage.Readable):
             eff_sc = self._narrow_scope(res.ref.logical_key, res.scope_id)
             clean_k = str(res.ref.logical_key or "").replace("\\", "/").lstrip("/")
+            filtered_text: str | None = None
+            raw_txt: str | None = None
             if clean_k == "DECISIONS.md" or clean_k.endswith("/DECISIONS.md"):
                 try:
-                    raw_txt = res.as_text() if hasattr(res, "as_text") else res.data.decode("utf-8", errors="replace")
-                    eff_sc = self._narrow_decisions_content_scope(clean_k, raw_txt, eff_sc)
+                    try:
+                        raw_txt = res.as_text()
+                    except UnicodeDecodeError:
+                        raw_txt = res.content.decode(res.encoding or "utf-8", errors="replace")
+                    eff_sc, filtered_text = self._narrow_decisions_content(clean_k, raw_txt, eff_sc)
                 except Exception:  # noqa: BLE001
-                    eff_sc = cns_storage.SCOPE_LOCAL_PRIVATE
+                    return cns_storage.Locked(
+                        ref=res.ref,
+                        scope_id=cns_storage.SCOPE_LOCAL_PRIVATE,
+                        reason="sidecar_scope_narrowed",
+                    )
+                if filtered_text is None:
+                    return cns_storage.Locked(
+                        ref=res.ref,
+                        scope_id=eff_sc,
+                        reason="sidecar_scope_narrowed",
+                    )
             if not viewer.can_see(eff_sc):
                 return cns_storage.Locked(
                     ref=res.ref,
                     scope_id=eff_sc,
                     reason="sidecar_scope_narrowed",
                 )
+            updates: dict[str, Any] = {}
             if eff_sc != res.scope_id:
-                return _dc_replace(res, scope_id=eff_sc)
+                updates["scope_id"] = eff_sc
+            if filtered_text is not None and raw_txt is not None and filtered_text != raw_txt:
+                if isinstance(res.content, bytes):
+                    updates["content"] = filtered_text.encode(res.encoding or "utf-8")
+                else:
+                    updates["content"] = filtered_text
+            if updates:
+                return _dc_replace(res, **updates)
         return res
 
     def __getattr__(self, name: str) -> Any:
@@ -3035,11 +3157,21 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 else:
                     status = "active"
                 standing_val = 1 if dec.flag("standing") else 0
-                vis_raw = dec.field_norm("visibility").strip().lower() or ("private" if ep_is_private else "public")
+                _dec_priv_flag = (
+                    dec.field_norm("private")
+                    .strip()
+                    .strip("*_`")
+                    .lower()
+                    .startswith(("true", "yes", "1"))
+                )
+                vis_raw = dec.field_norm("visibility").strip().strip("*_`").lower() or (
+                    "private" if (ep_is_private or _dec_priv_flag) else "public"
+                )
                 dec_tags_raw = dec.field_norm("tags")
                 dec_tags = [t.strip() for t in re.split(r"[,\s]+", dec_tags_raw.strip("[]")) if t.strip()]
                 is_priv = bool(
                     ep_is_private
+                    or _dec_priv_flag
                     or vis_raw == "private"
                     or _rel_matches_private_prefixes(dec_rel, priv_rels, policy)
                     or cns_privacy.card_matches_private_policy(
@@ -3122,6 +3254,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                     _dec_file_fm_scope,
                     _dec_scope_field,
                     _dec_vis_field_scope,
+                    cns_storage.SCOPE_LOCAL_PRIVATE if _dec_priv_flag else None,
                     _dec_base_scope,
                     _dec_sidecar_scope,
                 )
@@ -10043,22 +10176,63 @@ def list_epics_index(
             clauses.append(f"lower(status) NOT IN ({', '.join('?' for _ in closed)})")
             params.extend(closed)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        live_smap, live_sok = _load_sidecar_scope_map_fail_closed(root)
+        check_live_sidecar = (not live_sok) or bool(live_smap)
         vis_counts: dict[str, dict[str, int]] = {}
+        indexed_cards_n = 0
         if eff_viewer.visible:
-            for cr in conn.execute(
-                f"SELECT epic_dir, status, COUNT(*) AS cnt FROM card_index WHERE {sc_sql} GROUP BY epic_dir, status",
-                sc_params,
-            ).fetchall():
-                ed = str(cr["epic_dir"])
-                st_key = str(cr["status"]).lower()
-                cnt = int(cr["cnt"])
-                bucket = vis_counts.setdefault(ed, {"todo": 0, "in_progress": 0, "blocked": 0, "done": 0, "total": 0})
-                bucket["total"] += cnt
-                if st_key in bucket:
-                    bucket[st_key] += cnt
+            if check_live_sidecar:
+                for cr in conn.execute(
+                    f"SELECT epic_dir, path, status, scope_id FROM card_index WHERE {sc_sql}",
+                    sc_params,
+                ).fetchall():
+                    c_sc = (
+                        cns_storage.SCOPE_LOCAL_PRIVATE
+                        if not live_sok
+                        else _clamp_monotonic_scope(
+                            str(cr["scope_id"] or cns_storage.SCOPE_LOCAL_PRIVATE),
+                            _sidecar_scope_for_rel(str(cr["path"] or ""), live_smap),
+                        )
+                    )
+                    if not eff_viewer.can_see(c_sc):
+                        continue
+                    indexed_cards_n += 1
+                    ed = str(cr["epic_dir"])
+                    st_key = str(cr["status"]).lower()
+                    bucket = vis_counts.setdefault(ed, {"todo": 0, "in_progress": 0, "blocked": 0, "done": 0, "total": 0})
+                    bucket["total"] += 1
+                    if st_key in bucket:
+                        bucket[st_key] += 1
+            else:
+                for cr in conn.execute(
+                    f"SELECT epic_dir, status, COUNT(*) AS cnt FROM card_index WHERE {sc_sql} GROUP BY epic_dir, status",
+                    sc_params,
+                ).fetchall():
+                    ed = str(cr["epic_dir"])
+                    st_key = str(cr["status"]).lower()
+                    cnt = int(cr["cnt"])
+                    indexed_cards_n += cnt
+                    bucket = vis_counts.setdefault(ed, {"todo": 0, "in_progress": 0, "blocked": 0, "done": 0, "total": 0})
+                    bucket["total"] += cnt
+                    if st_key in bucket:
+                        bucket[st_key] += cnt
         epics = []
         for r in conn.execute(f"SELECT * FROM epic_index{where} ORDER BY epic_dir", params).fetchall():
             ed = str(r["epic_dir"])
+            row_sc = (
+                str(r["scope_id"])
+                if "scope_id" in set(r.keys())
+                else ("local_private" if bool(r["is_private"]) else "public")
+            )
+            eff_ep_sc = row_sc
+            if check_live_sidecar:
+                eff_ep_sc = (
+                    cns_storage.SCOPE_LOCAL_PRIVATE
+                    if not live_sok
+                    else _clamp_monotonic_scope(row_sc, _sidecar_scope_for_epic(ed, live_smap))
+                )
+                if not eff_viewer.can_see(eff_ep_sc):
+                    continue
             b = vis_counts.get(ed, {"todo": 0, "in_progress": 0, "blocked": 0, "done": 0, "total": 0})
             todo_n = b["todo"]
             ip_n = b["in_progress"]
@@ -10072,8 +10246,8 @@ def list_epics_index(
                     "epic_dir": ed,
                     "title": str(r["title"]),
                     "status": str(r["status"]),
-                    "private": bool(r["is_private"]),
-                    "scope_id": str(r["scope_id"]) if "scope_id" in set(r.keys()) else ("local_private" if bool(r["is_private"]) else "public"),
+                    "private": bool(r["is_private"]) or (eff_ep_sc != cns_storage.SCOPE_PUBLIC),
+                    "scope_id": eff_ep_sc,
                     "stream_kind": str(r["stream_kind"]),
                     "stream_id": str(r["stream_id"]),
                     "open": open_n,
@@ -10084,8 +10258,25 @@ def list_epics_index(
                     "total": tot_n,
                 }
             )
-        count_sql = f"SELECT COUNT(*) FROM card_index WHERE {sc_sql}"
-        epic_count_sql = f"SELECT COUNT(*) FROM epic_index WHERE {sc_sql}"
+        if check_live_sidecar:
+            indexed_epics_n = 0
+            for er in conn.execute(
+                f"SELECT epic_dir, scope_id FROM epic_index WHERE {sc_sql}",
+                sc_params,
+            ).fetchall():
+                eff_er_sc = (
+                    cns_storage.SCOPE_LOCAL_PRIVATE
+                    if not live_sok
+                    else _clamp_monotonic_scope(
+                        str(er["scope_id"] or cns_storage.SCOPE_LOCAL_PRIVATE),
+                        _sidecar_scope_for_epic(str(er["epic_dir"] or ""), live_smap),
+                    )
+                )
+                if eff_viewer.can_see(eff_er_sc):
+                    indexed_epics_n += 1
+        else:
+            epic_count_sql = f"SELECT COUNT(*) FROM epic_index WHERE {sc_sql}"
+            indexed_epics_n = int(conn.execute(epic_count_sql, sc_params).fetchone()[0])
         safe_stats = (
             {"privacy_config_changed": bool(stats.get("privacy_config_changed"))}
             if (eff_exclude_private and stats)
@@ -10093,8 +10284,8 @@ def list_epics_index(
         )
         return {
             "epics": epics,
-            "indexed_cards": int(conn.execute(count_sql, sc_params).fetchone()[0]),
-            "indexed_epics": int(conn.execute(epic_count_sql, sc_params).fetchone()[0]),
+            "indexed_cards": indexed_cards_n,
+            "indexed_epics": indexed_epics_n,
             "refresh": safe_stats,
         }
 
@@ -10597,6 +10788,7 @@ def sync_mounts_to_recall_shards(
                 scope_map=eff_sidecar_map,
                 sidecar_ok=eff_sidecar_ok,
                 scope_floor=reg.default_scope,
+                lattice=lattice,
             )
             eff_ingest_floor: str | None = None
         else:

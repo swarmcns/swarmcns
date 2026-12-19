@@ -2885,10 +2885,13 @@ def ingest_store_into_shards(
     reads_performed = 0
     touched_scopes: set[ScopeId] = set()
 
+    seen_uris_by_scope: dict[ScopeId, set[str]] = {sc: set() for sc in scopes_to_scan}
+    evicted_uris_by_scope: dict[ScopeId, set[str]] = {sc: set() for sc in scopes_to_scan}
+
     for sc in sorted(scopes_to_scan):
         prev_map = prev_states.get(sc, {})
-        seen_uris: set[str] = set()
-        evicted_uris: set[str] = set()
+        seen_uris = seen_uris_by_scope.setdefault(sc, set())
+        evicted_uris = evicted_uris_by_scope.setdefault(sc, set())
         scope_modified = False
 
         for entry in sorted(by_scope.get(sc, ()), key=lambda e: e.ref.uri):
@@ -2970,8 +2973,8 @@ def ingest_store_into_shards(
                 and target_prev["content_hash"] == res.content_hash
                 and target_prev["version_token"] == res.version_token
             ):
-                if target_sc == sc:
-                    seen_uris.add(ref_uri)
+                # Always mark seen under target_sc so cross-bucket redirects never self-evict.
+                seen_uris_by_scope.setdefault(target_sc, set()).add(ref_uri)
                 skipped_unchanged += 1
                 continue
 
@@ -3038,8 +3041,8 @@ def ingest_store_into_shards(
                 )
                 edges_materialized += 1
 
+            seen_uris_by_scope.setdefault(target_sc, set()).add(ref_uri)
             if target_sc == sc:
-                seen_uris.add(ref_uri)
                 scope_modified = True
             else:
                 touched_scopes.add(target_sc)
@@ -3049,8 +3052,16 @@ def ingest_store_into_shards(
             else:
                 ingested += 1
 
-        # Evict any previously-ingested artifact under this mount/prefix that vanished
-        # (deleted, moved, re-scoped, or hidden due to scope lock).
+        if scope_modified:
+            touched_scopes.add(sc)
+
+    # Evict vanished/deleted/moved/re-scoped/locked artifacts AFTER all by_scope buckets
+    # finish recording seen_uris_by_scope so list_refs-vs-read scope redirects never self-evict.
+    for sc in sorted(scopes_to_scan):
+        prev_map = prev_states.get(sc, {})
+        seen_uris = seen_uris_by_scope.get(sc, set())
+        evicted_uris = evicted_uris_by_scope.get(sc, set())
+        scope_modified = False
         for prev_uri, prev_info in prev_map.items():
             if not _matches_scan_prefix(prev_uri):
                 continue
@@ -3060,7 +3071,6 @@ def ingest_store_into_shards(
                 )
                 evicted += 1
                 scope_modified = True
-
         if scope_modified:
             touched_scopes.add(sc)
 
