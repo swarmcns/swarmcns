@@ -3432,12 +3432,27 @@ def _collect_autopilot_scope_index(
                     _add_iso_rel(ep_res.relative_to(resolved_root).as_posix())
                 except ValueError:
                     pass
+            load_viewer = (
+                viewer
+                if (viewer is not None and not viewer_is_static)
+                else cs.ViewerContext.public_only()
+            )
             try:
-                cards, _ = eff_epic_mod.load_cards(ep)
+                cards, _ = eff_epic_mod.load_cards(ep, viewer=load_viewer)
+            except TypeError:
+                try:
+                    cards, _ = eff_epic_mod.load_cards(ep)
+                except Exception:  # noqa: BLE001
+                    continue
             except Exception:  # noqa: BLE001
                 continue
             for cid, card in cards.items():
                 uid = f"{ep.name}/{cid}"
+                c_read_state = str(getattr(card, "read_state", "readable") or "readable").strip().lower()
+                if c_read_state in ("locked", "redacted"):
+                    private_card_uids.add(uid)
+                    priv_cids.add(cid)
+                    continue
                 c_meta = card.meta if isinstance(getattr(card, "meta", None), dict) else {}
                 c_vis = str(c_meta.get("visibility") or "").strip().lower()
                 c_is_lp = bool(
