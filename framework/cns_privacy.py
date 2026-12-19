@@ -998,10 +998,13 @@ def _load_all_configured_streams_uncached(root: Path) -> list[dict[str, Any]]:
                 try:
                     norm_s_vis = normalize_visibility(item["visibility"])
                 except ValueError:
-                    norm_s_vis = normalize_visibility_fail_closed(
-                        item["visibility"], context=f"configured stream {str(item.get('id') or '<unnamed>')!r}"
-                    )
-                    item["_visibility_invalid"] = str(item["visibility"])
+                    if _is_isolated_visibility(item["visibility"]):
+                        norm_s_vis = "local_private"
+                    else:
+                        norm_s_vis = normalize_visibility_fail_closed(
+                            item["visibility"], context=f"configured stream {str(item.get('id') or '<unnamed>')!r}"
+                        )
+                        item["_visibility_invalid"] = str(item["visibility"])
                 item["_normalized_visibility"] = norm_s_vis
                 if "private" not in item:
                     item["private"] = norm_s_vis == "local_private"
@@ -1214,6 +1217,19 @@ def _run_git(root: Path, args: list[str], *, input_bytes: bytes | None = None, t
 
 def _is_git_repo(root: Path) -> bool:
     try:
+        try:
+            import cns_worktree as _cns_wt
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_worktree as _cns_wt  # type: ignore[no-redef]
+    except ImportError:
+        _cns_wt = None
+    if _cns_wt is not None:
+        try:
+            if _cns_wt.resolve_git_common_dir(root) is None:
+                return False
+        except Exception:
+            return False
+    try:
         proc = _run_git(root, ["rev-parse", "--is-inside-work-tree"], timeout=5)
     except (OSError, subprocess.SubprocessError):
         return False
@@ -1364,9 +1380,12 @@ def _explain_private_policy_match(
                 if not eff_stype:
                     eff_stype = str(s.get("stream_type") or s.get("type") or s.get("kind") or "").strip()
                 if "visibility" in s and s["visibility"] is not None:
-                    stream_vis = normalize_visibility_fail_closed(
-                        s["visibility"], context=f"stream {str(eff_stream)!r} visibility"
-                    )
+                    if _is_isolated_visibility(s["visibility"]):
+                        stream_vis = "local_private"
+                    else:
+                        stream_vis = normalize_visibility_fail_closed(
+                            s["visibility"], context=f"stream {str(eff_stream)!r} visibility"
+                        )
                 if "private" in s:
                     stream_priv_flag = bool(s.get("private"))
                 break
@@ -2249,6 +2268,8 @@ def _stream_entry_is_private_for_pin(
             if normalize_visibility(raw_vis) in ("local_private", "repo_private"):
                 return True
         except ValueError:
+            if _is_isolated_visibility(raw_vis):
+                return True
             normalize_visibility_fail_closed(raw_vis, context="pinned stream entry visibility")
             return True
     cat_patterns = [p.lower() for p in (force_private_categories or ()) if p]
@@ -2869,6 +2890,8 @@ def _path_is_explicit_public_stream(rel_path: str, root: Path) -> bool:
         vis_raw = s.get("visibility")
         if vis_raw is None:
             continue
+        if _is_isolated_visibility(vis_raw):
+            continue
         if normalize_visibility_fail_closed(vis_raw, context=f"public-stream check stream {s.get('id')!r}") != "public":
             continue
         for sp in _stream_paths(s, root):
@@ -2983,7 +3006,9 @@ def classify_content_privacy(
             if isinstance(fm, dict):
                 vis_raw = fm.get("visibility")
                 if vis_raw is not None:
-                    if normalize_visibility_fail_closed(vis_raw, context="classify_content_privacy frontmatter") == "local_private":
+                    if _is_isolated_visibility(vis_raw):
+                        is_local_private = True
+                    elif normalize_visibility_fail_closed(vis_raw, context="classify_content_privacy frontmatter") == "local_private":
                         is_local_private = True
                 if str(fm.get("source_visibility") or "").strip().lower() == "private_email":
                     is_local_private = True

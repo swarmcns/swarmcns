@@ -14,6 +14,7 @@ import contextlib
 import json
 import os
 import re
+import stat
 import sys
 import time
 from datetime import datetime, timezone
@@ -478,12 +479,55 @@ def _write_housekeep_state_unlocked(
 # ---------------------------------------------------------------------------
 
 
+_SCOPE_CONFLICT = "__cns_scope_conflict__"
+
+
+def _viewer_can_see_scope(viewer: Any, scope_id: str | None) -> bool:
+    """Return False for ``None`` or ``_SCOPE_CONFLICT``; never expose boundary conflicts."""
+    if not scope_id or scope_id == _SCOPE_CONFLICT:
+        return False
+    return bool(viewer.can_see(scope_id))
+
+
 def _narrow_scope_id(base_scope: str, other_scope: str, cs: Any) -> str:
-    """Return the stricter of two canonical scope IDs without ever widening."""
-    a = cs.normalize_scope_id(base_scope)
-    b = cs.normalize_scope_id(other_scope)
+    """Return the stricter of two canonical scope IDs for intra-doc frontmatter.
+
+    Comparable core tiers tighten monotonically, ``public``/``repo_private``
+    tighten up to an isolated scope, and conflicting isolated scopes or invalid
+    values within a single document clamp fail-closed to ``local_private``.
+    """
+    if base_scope == _SCOPE_CONFLICT or other_scope == _SCOPE_CONFLICT:
+        return _SCOPE_CONFLICT
+    if not cs.is_valid_scope_id(base_scope) or not cs.is_valid_scope_id(other_scope):
+        return cs.SCOPE_LOCAL_PRIVATE
+    a = str(base_scope)
+    b = str(other_scope)
+    if a == b:
+        return a
     if a == cs.SCOPE_LOCAL_PRIVATE or b == cs.SCOPE_LOCAL_PRIVATE:
         return cs.SCOPE_LOCAL_PRIVATE
+    if a in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
+        return b
+    if b in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
+        return a
+    return cs.SCOPE_LOCAL_PRIVATE
+
+
+def _narrow_boundary_scope_id(base_scope: str, other_scope: str, cs: Any) -> str:
+    """Combine scopes across boundary layers (repo/mount/sidecar/stream/epic/card).
+
+    Returns ``_SCOPE_CONFLICT`` when two scopes are invalid or incomparable (e.g.
+    ``mount:vault`` vs ``mount:other`` or ``mount:vault`` vs ``local_private``) so
+    no viewer sees incomparable boundary conflicts.
+    """
+    if base_scope == _SCOPE_CONFLICT or other_scope == _SCOPE_CONFLICT:
+        return _SCOPE_CONFLICT
+    if not cs.is_valid_scope_id(base_scope) or not cs.is_valid_scope_id(other_scope):
+        return _SCOPE_CONFLICT
+    a = str(base_scope)
+    b = str(other_scope)
+    if a == b:
+        return a
     if a == cs.SCOPE_PUBLIC:
         return b
     if b == cs.SCOPE_PUBLIC:
@@ -492,26 +536,357 @@ def _narrow_scope_id(base_scope: str, other_scope: str, cs: Any) -> str:
         return b
     if b == cs.SCOPE_REPO_PRIVATE:
         return a
-    return a
+    lattice = getattr(cs, "DEFAULT_SCOPE_LATTICE", None)
+    if lattice is not None:
+        if lattice.leq(a, b):
+            return b
+        if lattice.leq(b, a):
+            return a
+    return _SCOPE_CONFLICT
+
+
+def _load_scope_and_storage_context(
+    root: Path,
+) -> tuple[dict[str, str], bool, str, Any, str | None]:
+    """Load sidecar scope map, ``storage.default_scope``, and mount registry fail-closed.
+
+    Returns ``(scope_map, ok, error_msg, registry, default_repo_scope)``.
+    Any symlink, non-regular file, corrupt JSON/YAML, invalid scope ID, or
+    ``StorageError`` sets ``ok=False`` with a descriptive ``error_msg``.
+    """
+    cs = _storage_spi()
+    try:
+        import cns_storage_git as _cs_git  # noqa: PLC0415
+    except ImportError:  # pragma: no cover
+        from . import cns_storage_git as _cs_git  # type: ignore[no-redef]
+
+    repo_res = Path(root).expanduser().resolve()
+    max_bytes = int(getattr(cs, "DEFAULT_MAX_ARTIFACT_BYTES", 8 * 1024 * 1024))
+    merged: dict[str, str] = {}
+
+    for dname in (".eos-local", ".cns-local"):
+        d_cand = repo_res / dname
+        try:
+            dst = os.lstat(d_cand)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            return {}, False, f"Cannot stat {dname}: {exc}", None, None
+        if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+            return {}, False, f"{dname} must be a non-symlink directory", None, None
+        sc_cand = d_cand / "storage_scopes_default.json"
+        try:
+            st = os.lstat(sc_cand)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            return {}, False, f"Cannot stat {dname}/storage_scopes_default.json: {exc}", None, None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return (
+                {},
+                False,
+                f"{dname}/storage_scopes_default.json must be a regular non-symlink file",
+                None,
+                None,
+            )
+        try:
+            raw_bytes, _st_r = _cs_git._read_regular_nofollow(
+                sc_cand,
+                max_bytes=max_bytes,
+                ref_uri=f"cns://git_plain/{cs.DEFAULT_MOUNT}/{dname}/storage_scopes_default.json",
+            )
+            decoded = json.loads(raw_bytes.decode("utf-8"))
+        except Exception as exc:
+            return {}, False, f"Corrupt {dname}/storage_scopes_default.json: {exc}", None, None
+        if not isinstance(decoded, dict):
+            return {}, False, f"{dname}/storage_scopes_default.json must be a JSON object", None, None
+        if (
+            "scopes" in decoded
+            and isinstance(decoded.get("scopes"), dict)
+            and set(decoded.keys()) <= {"version", "scopes"}
+        ):
+            raw_map = dict(decoded["scopes"])
+        else:
+            raw_map = decoded
+        for k, v in raw_map.items():
+            if not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip():
+                return (
+                    {},
+                    False,
+                    f"Invalid entry in {dname}/storage_scopes_default.json",
+                    None,
+                    None,
+                )
+            clean_k = k.replace("\\", "/").strip("/")
+            clean_v = v.strip()
+            if not clean_k or not cs.is_valid_scope_id(clean_v):
+                return (
+                    {},
+                    False,
+                    f"Invalid scope {clean_v!r} for {clean_k!r} in {dname}/storage_scopes_default.json",
+                    None,
+                    None,
+                )
+            prev = merged.get(clean_k)
+            merged[clean_k] = (
+                _narrow_boundary_scope_id(prev, clean_v, cs) if prev is not None else clean_v
+            )
+
+    cfg_candidates = (
+        "cns/cns_repo_config.yaml",
+        "eos/cns_repo_config.yaml",
+        "eos/eos_repo_config.yaml",
+        "framework/cns_repo_config.yaml",
+        "framework/eos_repo_config.yaml",
+        "cns_repo_config.yaml",
+    )
+    parsed_cfg: dict[str, Any] | None = None
+    default_repo_scope: str | None = None
+    default_backend_name = ""
+    has_storage_section = False
+    for rel in cfg_candidates:
+        cand = repo_res / rel
+        if cand.is_symlink():
+            return {}, False, f"Storage config {rel} must not be a symlink", None, None
+        try:
+            if not cand.is_file():
+                continue
+            raw_bytes, _st_cfg = _cs_git._read_regular_nofollow(
+                cand,
+                max_bytes=max_bytes,
+                ref_uri=f"cns://git_plain/{cs.DEFAULT_MOUNT}/{rel}",
+            )
+            raw_text = raw_bytes.decode("utf-8")
+        except Exception as exc:
+            return {}, False, f"Unreadable repo config {rel}: {exc}", None, None
+        if re.search(r"^(?:storage|extensions)\s*:", raw_text, re.MULTILINE):
+            has_storage_section = True
+            try:
+                loaded = cns_config.yaml_safe_load(raw_text)
+            except Exception as exc:
+                return {}, False, f"Corrupt storage YAML in {rel}: {exc}", None, None
+            if not isinstance(loaded, dict):
+                return {}, False, f"Repo config {rel} must be a YAML mapping", None, None
+            st_cfg = loaded.get("storage")
+            if st_cfg is not None and not isinstance(st_cfg, dict):
+                return {}, False, f"storage section in {rel} must be a mapping", None, None
+            if isinstance(st_cfg, dict):
+                default_backend_name = str(
+                    st_cfg.get("default_backend") or st_cfg.get("backend") or ""
+                ).strip()
+                raw_def_sc = st_cfg.get("default_scope")
+                if raw_def_sc is not None:
+                    if not isinstance(raw_def_sc, str):
+                        return {}, False, f"storage.default_scope in {rel} must be a string", None, None
+                    clean_def_sc = raw_def_sc.strip()
+                    if clean_def_sc:
+                        if not cs.is_valid_scope_id(clean_def_sc):
+                            return (
+                                {},
+                                False,
+                                f"Invalid storage.default_scope {clean_def_sc!r} in {rel}",
+                                None,
+                                None,
+                            )
+                        if clean_def_sc != cs.SCOPE_PUBLIC:
+                            default_repo_scope = clean_def_sc
+                m_cfg = st_cfg.get("mounts")
+                if m_cfg is not None:
+                    if not isinstance(m_cfg, (dict, list)):
+                        return {}, False, f"storage.mounts in {rel} must be a dict or list", None, None
+                    if isinstance(m_cfg, dict) and not all(isinstance(v, dict) for v in m_cfg.values()):
+                        return {}, False, f"storage.mounts entries in {rel} must be mappings", None, None
+                    if isinstance(m_cfg, list) and not all(isinstance(v, dict) for v in m_cfg):
+                        return {}, False, f"storage.mounts entries in {rel} must be mappings", None, None
+            parsed_cfg = loaded
+        break
+
+    live_reg: Any = None
+    try:
+        default_prov_override: Any = None
+        if default_repo_scope and (
+            not default_backend_name or default_backend_name == cs.DEFAULT_BACKEND
+        ):
+            default_prov_override = _cs_git.GitPlainStore(
+                repo_res,
+                mount_id=cs.DEFAULT_MOUNT,
+                default_scope=default_repo_scope,
+            )
+        live_reg = cs.StoreRegistry.for_repo(
+            repo_res,
+            default_provider=default_prov_override,
+            config=parsed_cfg,
+        )
+    except Exception as exc:
+        if has_storage_section:
+            return {}, False, f"Invalid storage configuration: {exc}", None, default_repo_scope
+        return merged, False, f"Storage registry error: {exc}", None, default_repo_scope
+
+    return merged, True, "", live_reg, default_repo_scope
 
 
 def _load_local_scope_map(root: Path) -> dict[str, str]:
     """Load the ``git_plain`` scope sidecar map once per housekeeping scan."""
-    try:
-        cs = _storage_spi()
-        reg = cs.StoreRegistry.for_repo(root)
-        prov = reg.get_provider(cs.DEFAULT_MOUNT)
-        if prov.capabilities().backend_id != cs.DEFAULT_BACKEND:
-            return {}
-        if not hasattr(prov, "_load_scope_map_locked"):
-            return {}
-        lock = getattr(prov, "_lock", None)
-        if lock is not None:
-            with lock:
-                return dict(prov._load_scope_map_locked())
-        return dict(prov._load_scope_map_locked())
-    except Exception:
-        return {}
+    scope_map, ok, _err, _reg, _def_sc = _load_scope_and_storage_context(root)
+    return scope_map if ok else {}
+
+
+def _mount_default_scope_for_path(
+    registry: Any,
+    target_path: Path,
+    default_repo_scope: str | None,
+    cs: Any,
+) -> str | None:
+    """Return effective repo/POSIX-mount ``default_scope`` covering ``target_path`` (or ``_SCOPE_CONFLICT``)."""
+    matched_scopes: list[str] = []
+    if default_repo_scope and default_repo_scope != cs.SCOPE_PUBLIC:
+        matched_scopes.append(default_repo_scope)
+    if registry is not None:
+        try:
+            target_res = target_path.expanduser().resolve()
+            mount_ids = list(registry.list_mounts())
+        except Exception:
+            return _SCOPE_CONFLICT
+        candidates: list[tuple[int, str, str]] = []
+        default_mount_scope: str | None = None
+        for mid in mount_ids:
+            try:
+                m_reg = registry.get_mount(mid)
+                caps = m_reg.provider.capabilities()
+            except Exception:
+                continue
+            if not getattr(caps, "posix_path_backed", False) or m_reg.root_path is None:
+                continue
+            try:
+                m_root_res = m_reg.root_path.expanduser().resolve()
+            except OSError:
+                continue
+            matched = False
+            for anchor in (m_reg.root_path.expanduser(), m_root_res):
+                try:
+                    target_res.relative_to(anchor)
+                    matched = True
+                    break
+                except ValueError:
+                    continue
+            if not matched:
+                continue
+            if mid == cs.DEFAULT_MOUNT:
+                prov_sc = getattr(m_reg.provider, "_default_scope", None) or getattr(
+                    m_reg.provider, "default_scope", None
+                )
+                if prov_sc:
+                    default_mount_scope = str(prov_sc).strip()
+                elif getattr(caps, "backend_id", None) != cs.DEFAULT_BACKEND:
+                    default_mount_scope = str(m_reg.default_scope).strip()
+                else:
+                    default_mount_scope = cs.SCOPE_PUBLIC
+                continue
+            m_sc = str(m_reg.default_scope).strip()
+            candidates.append((-len(m_root_res.parts), mid, m_sc))
+        if default_mount_scope and default_mount_scope != cs.SCOPE_PUBLIC:
+            matched_scopes.append(default_mount_scope)
+        if candidates:
+            candidates.sort(key=lambda item: (item[0], item[1]))
+            top_depth = candidates[0][0]
+            for depth, _mid, m_sc in candidates:
+                if depth == top_depth:
+                    matched_scopes.append(m_sc)
+                else:
+                    break
+    if not matched_scopes:
+        return None
+    eff = matched_scopes[0]
+    if not cs.is_valid_scope_id(eff):
+        return _SCOPE_CONFLICT
+    for sc in matched_scopes[1:]:
+        eff = _narrow_boundary_scope_id(eff, sc, cs)
+    return eff
+
+
+def _sidecar_scope_for_epic_rel(
+    ep_rel: str,
+    scope_map: Mapping[str, str],
+    cs: Any,
+    *,
+    ep_meta_dir_name: str | None = None,
+) -> str | None:
+    """Return boundary-narrowed sidecar scope matching an epic dir, ``EPIC.md``, or ancestors."""
+    if not scope_map:
+        return None
+    clean_rel = str(ep_rel or "").replace("\\", "/").strip("/")
+    cands: list[str] = []
+    if not clean_rel or clean_rel == ".":
+        cands.extend(["_cns/EPIC.md", "_eos/EPIC.md", "EPIC.md"])
+        if ep_meta_dir_name:
+            cands.append(f"{ep_meta_dir_name}/EPIC.md")
+    else:
+        cands.extend(
+            [
+                f"{clean_rel}/_cns/EPIC.md",
+                f"{clean_rel}/_eos/EPIC.md",
+                f"{clean_rel}/EPIC.md",
+                clean_rel,
+            ]
+        )
+        if ep_meta_dir_name:
+            cands.append(f"{clean_rel}/{ep_meta_dir_name}/EPIC.md")
+        parts = clean_rel.split("/")
+        for idx in range(len(parts) - 1, 0, -1):
+            anc_rel = "/".join(parts[:idx])
+            if anc_rel:
+                cands.extend(
+                    [
+                        f"{anc_rel}/_cns/EPIC.md",
+                        f"{anc_rel}/_eos/EPIC.md",
+                        f"{anc_rel}/EPIC.md",
+                        anc_rel,
+                    ]
+                )
+    eff: str | None = None
+    seen: set[str] = set()
+    for key in cands:
+        norm_k = key.replace("\\", "/").strip("/")
+        if not norm_k or norm_k in seen:
+            continue
+        seen.add(norm_k)
+        sc = scope_map.get(norm_k)
+        if sc:
+            eff = sc if eff is None else _narrow_boundary_scope_id(eff, sc, cs)
+    return eff
+
+
+def _sidecar_scope_for_rel(
+    rel_path: str,
+    scope_map: Mapping[str, str],
+    cs: Any,
+) -> str | None:
+    """Return boundary-narrowed sidecar scope matching a file path or any enclosing ancestor."""
+    if not scope_map or not rel_path:
+        return None
+    clean_rel = str(rel_path).replace("\\", "/").strip("/")
+    if not clean_rel:
+        return None
+    eff: str | None = scope_map.get(clean_rel)
+    parts = clean_rel.split("/")
+    for idx in range(len(parts) - 1, 0, -1):
+        anc_rel = "/".join(parts[:idx])
+        if not anc_rel:
+            continue
+        ep_meta = parts[idx] if parts[idx] in ("_cns", "_eos") else None
+        anc_sc = _sidecar_scope_for_epic_rel(
+            anc_rel, scope_map, cs, ep_meta_dir_name=ep_meta
+        )
+        if anc_sc:
+            eff = anc_sc if eff is None else _narrow_boundary_scope_id(eff, anc_sc, cs)
+    for marker in ("_cns", "_eos"):
+        if marker in parts:
+            if parts.index(marker) == 0:
+                root_sc = _sidecar_scope_for_epic_rel("", scope_map, cs, ep_meta_dir_name=marker)
+                if root_sc:
+                    eff = root_sc if eff is None else _narrow_boundary_scope_id(eff, root_sc, cs)
+            break
+    return eff
 
 
 def _scope_from_frontmatter(meta: Any, cs: Any) -> str:
@@ -583,20 +958,46 @@ def _resolve_epic_scope_id(
     policy: dict[str, Any] | None = None,
     configured_streams: list[dict[str, Any]] | None = None,
     scope_map: dict[str, str] | None = None,
+    registry: Any = None,
+    default_repo_scope: str | None = None,
+    _load_context: bool = True,
 ) -> str:
-    """Resolve canonical ScopeId for an epic using stream, EPIC.md, policy, and sidecar scope."""
+    """Resolve canonical ScopeId for an epic across repo/mount floors, stream, EPIC.md, policy, and sidecars."""
     cs = _storage_spi()
+    eff_scope_map = scope_map
+    eff_registry = registry
+    eff_default_repo_scope = default_repo_scope
+    if _load_context and (
+        eff_scope_map is None or (eff_registry is None and eff_default_repo_scope is None)
+    ):
+        loaded_map, ok, _err, loaded_reg, loaded_def_sc = _load_scope_and_storage_context(root)
+        if not ok:
+            return _SCOPE_CONFLICT
+        if eff_scope_map is None:
+            eff_scope_map = loaded_map
+        if eff_registry is None:
+            eff_registry = loaded_reg
+        if eff_default_repo_scope is None:
+            eff_default_repo_scope = loaded_def_sc
+
+    ep_scope = cs.SCOPE_PUBLIC
+    mount_floor = _mount_default_scope_for_path(eff_registry, ep_dir, eff_default_repo_scope, cs)
+    if mount_floor:
+        ep_scope = _narrow_boundary_scope_id(ep_scope, mount_floor, cs)
+
     try:
         rr_res = root.resolve()
         ep_res = ep_dir.resolve()
         for local_name in (".cns-local", ".eos-local"):
             res_local = (rr_res / local_name).resolve()
             if ep_res == res_local or ep_res.is_relative_to(res_local):
-                return cs.SCOPE_LOCAL_PRIVATE
-    except OSError:
-        return cs.SCOPE_LOCAL_PRIVATE
+                ep_scope = _narrow_boundary_scope_id(ep_scope, cs.SCOPE_LOCAL_PRIVATE, cs)
+                break
+        ep_rel = ep_res.relative_to(rr_res).as_posix()
+    except (OSError, ValueError):
+        ep_rel = ""
+        ep_scope = _narrow_boundary_scope_id(ep_scope, cs.SCOPE_LOCAL_PRIVATE, cs)
 
-    ep_scope = cs.SCOPE_PUBLIC
     try:
         streams_list = (
             configured_streams
@@ -605,13 +1006,14 @@ def _resolve_epic_scope_id(
         )
         owning = cns_privacy._resolve_stream_for_epic(ep_dir.resolve(), root.resolve(), streams_list)
     except Exception:
-        return cs.SCOPE_LOCAL_PRIVATE
+        ep_scope = _narrow_boundary_scope_id(ep_scope, cs.SCOPE_LOCAL_PRIVATE, cs)
+        owning = None
     if owning is not None:
         if bool(owning.get("private", False)) or str(owning.get("kind") or "").strip().lower() == "triage_inbox":
-            return cs.SCOPE_LOCAL_PRIVATE
+            ep_scope = _narrow_boundary_scope_id(ep_scope, cs.SCOPE_LOCAL_PRIVATE, cs)
         raw_st_sc = str(owning.get("scope_id") or "").strip()
         if raw_st_sc:
-            ep_scope = _narrow_scope_id(ep_scope, raw_st_sc, cs)
+            ep_scope = _narrow_boundary_scope_id(ep_scope, raw_st_sc, cs)
         raw_sv = owning.get("_normalized_visibility") or owning.get("visibility")
         if raw_sv is not None:
             try:
@@ -620,45 +1022,59 @@ def _resolve_epic_scope_id(
                     context=f"stream {str(owning.get('id') or '<unnamed>')!r} visibility",
                 )
             except Exception:
-                return cs.SCOPE_LOCAL_PRIVATE
+                norm_sv = cs.SCOPE_LOCAL_PRIVATE
             if norm_sv == "local_private":
-                return cs.SCOPE_LOCAL_PRIVATE
-            if norm_sv == "repo_private":
-                ep_scope = _narrow_scope_id(ep_scope, cs.SCOPE_REPO_PRIVATE, cs)
+                ep_scope = _narrow_boundary_scope_id(ep_scope, cs.SCOPE_LOCAL_PRIVATE, cs)
+            elif norm_sv == "repo_private":
+                ep_scope = _narrow_boundary_scope_id(ep_scope, cs.SCOPE_REPO_PRIVATE, cs)
             elif norm_sv not in ("public", ""):
-                ep_scope = _narrow_scope_id(ep_scope, norm_sv, cs)
+                ep_scope = _narrow_boundary_scope_id(ep_scope, norm_sv, cs)
 
     try:
         if cns_privacy.is_epic_in_private_stream(root, ep_dir, policy=policy, configured_streams=configured_streams):
-            return cs.SCOPE_LOCAL_PRIVATE
+            ep_scope = _narrow_boundary_scope_id(ep_scope, cs.SCOPE_LOCAL_PRIVATE, cs)
     except Exception:
-        return cs.SCOPE_LOCAL_PRIVATE
+        ep_scope = _narrow_boundary_scope_id(ep_scope, cs.SCOPE_LOCAL_PRIVATE, cs)
 
     ep_md: Path | None = None
+    ep_meta_name: str | None = None
     ep_fm: dict[str, Any] | None = None
     for meta_name in ("_cns", "_eos"):
         cand_dir = ep_dir / meta_name
         if cand_dir.is_symlink():
-            return cs.SCOPE_LOCAL_PRIVATE
+            ep_scope = _narrow_boundary_scope_id(ep_scope, cs.SCOPE_LOCAL_PRIVATE, cs)
+            break
         cand = cand_dir / "EPIC.md"
         if cand.is_symlink():
-            return cs.SCOPE_LOCAL_PRIVATE
+            ep_scope = _narrow_boundary_scope_id(ep_scope, cs.SCOPE_LOCAL_PRIVATE, cs)
+            break
         if cand.is_file():
             ep_md = cand
+            ep_meta_name = meta_name
             break
     if ep_md is not None:
         try:
             ep_fm, _ = cns_privacy._split_card_front_matter(ep_md)
         except Exception:
-            return cs.SCOPE_LOCAL_PRIVATE
-        ep_scope = _narrow_scope_id(ep_scope, _scope_from_frontmatter(ep_fm, cs), cs)
-        if scope_map:
+            ep_scope = _narrow_boundary_scope_id(ep_scope, cs.SCOPE_LOCAL_PRIVATE, cs)
+        else:
+            ep_scope = _narrow_boundary_scope_id(ep_scope, _scope_from_frontmatter(ep_fm, cs), cs)
+
+    if eff_scope_map:
+        sc_ep = _sidecar_scope_for_epic_rel(
+            ep_rel, eff_scope_map, cs, ep_meta_dir_name=ep_meta_name
+        )
+        if sc_ep:
+            ep_scope = _narrow_boundary_scope_id(ep_scope, sc_ep, cs)
+        if ep_md is not None:
             try:
                 rel_md = ep_md.resolve().relative_to(root.resolve()).as_posix()
             except ValueError:
                 rel_md = ""
-            if rel_md and rel_md in scope_map:
-                ep_scope = _narrow_scope_id(ep_scope, scope_map[rel_md], cs)
+            if rel_md:
+                sc_md = _sidecar_scope_for_rel(rel_md, eff_scope_map, cs)
+                if sc_md:
+                    ep_scope = _narrow_boundary_scope_id(ep_scope, sc_md, cs)
 
     if ep_scope in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE) and ep_fm:
         try:
@@ -668,20 +1084,20 @@ def _resolve_epic_scope_id(
                 epic_root=ep_dir,
                 policy=policy,
             ):
-                return cs.SCOPE_LOCAL_PRIVATE
+                ep_scope = cs.SCOPE_LOCAL_PRIVATE
         except Exception:
-            return cs.SCOPE_LOCAL_PRIVATE
+            ep_scope = cs.SCOPE_LOCAL_PRIVATE
 
     try:
         if cns_privacy.is_epic_meta_private(ep_dir):
-            return cs.SCOPE_LOCAL_PRIVATE
+            ep_scope = _narrow_boundary_scope_id(ep_scope, cs.SCOPE_LOCAL_PRIVATE, cs)
     except Exception:
-        return cs.SCOPE_LOCAL_PRIVATE
+        ep_scope = _narrow_boundary_scope_id(ep_scope, cs.SCOPE_LOCAL_PRIVATE, cs)
     return ep_scope
 
 
 def _collect_scope_visibility_index(root: Path, eff_viewer: Any) -> dict[str, Any]:
-    """Collect out-of-scope epics, streams, and cards (including sidecar scopes) for ``eff_viewer``."""
+    """Collect out-of-scope epics, streams, and cards (including sidecar & mount floors) for ``eff_viewer``."""
     cs = _storage_spi()
     cns_gc = _import_sibling("cns_gc")
     epic_mod = _import_sibling("epic")
@@ -691,13 +1107,44 @@ def _collect_scope_visibility_index(root: Path, eff_viewer: Any) -> dict[str, An
     oos_cards_by_epic: dict[str, set[str]] = {}
     epic_scopes: dict[str, str] = {}
     card_scopes: dict[str, str] = {}
-    scope_map = _load_local_scope_map(root)
+    scope_map, scope_ok, scope_err, registry, default_repo_scope = _load_scope_and_storage_context(root)
     rr_res = root.resolve()
 
     def _add_rel(rel_p: str) -> None:
         norm = str(rel_p or "").replace("\\", "/").strip("/")
         if norm and norm not in oos_rels:
             oos_rels.append(norm)
+
+    if not scope_ok:
+        try:
+            for ep_dir in cns_gc._discover_epic_dirs(root, include_private=True):
+                try:
+                    ep_fm = _read_epic_frontmatter(ep_dir)
+                except Exception:
+                    ep_fm = {}
+                ep_aliases = _epic_aliases(ep_dir, ep_fm)
+                try:
+                    ep_rel = ep_dir.resolve().relative_to(rr_res).as_posix()
+                except ValueError:
+                    ep_rel = ""
+                for alias in ep_aliases:
+                    epic_scopes[alias] = _SCOPE_CONFLICT
+                if ep_rel:
+                    epic_scopes[ep_rel] = _SCOPE_CONFLICT
+                    _add_rel(ep_rel)
+                oos_ids.update(ep_aliases)
+        except Exception:
+            pass
+        return {
+            "scope_config_ok": False,
+            "scope_config_error": scope_err,
+            "epic_scopes": epic_scopes,
+            "card_scopes": card_scopes,
+            "out_of_scope_ids": oos_ids,
+            "out_of_scope_rels": oos_rels,
+            "out_of_scope_card_uids": oos_card_uids,
+            "out_of_scope_cards_by_epic": oos_cards_by_epic,
+        }
 
     try:
         policy = cns_privacy.load_privacy_policy(root)
@@ -708,26 +1155,25 @@ def _collect_scope_visibility_index(root: Path, eff_viewer: Any) -> dict[str, An
             st_scope = cs.SCOPE_PUBLIC
             if bool(st.get("private")) or str(st.get("kind") or "").strip().lower() == "triage_inbox":
                 st_scope = cs.SCOPE_LOCAL_PRIVATE
-            else:
-                raw_sc = str(st.get("scope_id") or "").strip()
-                if raw_sc:
-                    st_scope = _narrow_scope_id(st_scope, raw_sc, cs)
-                raw_sv = st.get("_normalized_visibility") or st.get("visibility")
-                if raw_sv is not None:
-                    try:
-                        norm_sv = cns_privacy.normalize_visibility_fail_closed(
-                            raw_sv,
-                            context=f"stream {str(st.get('id') or '<unnamed>')!r} visibility",
-                        )
-                    except Exception:
-                        norm_sv = cs.SCOPE_LOCAL_PRIVATE
-                    if norm_sv == "local_private":
-                        st_scope = cs.SCOPE_LOCAL_PRIVATE
-                    elif norm_sv == "repo_private":
-                        st_scope = _narrow_scope_id(st_scope, cs.SCOPE_REPO_PRIVATE, cs)
-                    elif norm_sv not in ("public", ""):
-                        st_scope = _narrow_scope_id(st_scope, norm_sv, cs)
-            if not eff_viewer.can_see(st_scope):
+            raw_sc = str(st.get("scope_id") or "").strip()
+            if raw_sc:
+                st_scope = _narrow_boundary_scope_id(st_scope, raw_sc, cs)
+            raw_sv = st.get("_normalized_visibility") or st.get("visibility")
+            if raw_sv is not None:
+                try:
+                    norm_sv = cns_privacy.normalize_visibility_fail_closed(
+                        raw_sv,
+                        context=f"stream {str(st.get('id') or '<unnamed>')!r} visibility",
+                    )
+                except Exception:
+                    norm_sv = cs.SCOPE_LOCAL_PRIVATE
+                if norm_sv == "local_private":
+                    st_scope = _narrow_boundary_scope_id(st_scope, cs.SCOPE_LOCAL_PRIVATE, cs)
+                elif norm_sv == "repo_private":
+                    st_scope = _narrow_boundary_scope_id(st_scope, cs.SCOPE_REPO_PRIVATE, cs)
+                elif norm_sv not in ("public", ""):
+                    st_scope = _narrow_boundary_scope_id(st_scope, norm_sv, cs)
+            if not _viewer_can_see_scope(eff_viewer, st_scope):
                 sid = str(st.get("id") or "").strip()
                 if sid:
                     oos_ids.add(sid)
@@ -750,20 +1196,23 @@ def _collect_scope_visibility_index(root: Path, eff_viewer: Any) -> dict[str, An
                 policy=policy,
                 configured_streams=configured_streams,
                 scope_map=scope_map,
+                registry=registry,
+                default_repo_scope=default_repo_scope,
+                _load_context=False,
             )
             for alias in ep_aliases:
                 epic_scopes[alias] = (
-                    _narrow_scope_id(epic_scopes[alias], ep_scope, cs)
+                    _narrow_boundary_scope_id(epic_scopes[alias], ep_scope, cs)
                     if alias in epic_scopes
                     else ep_scope
                 )
             if ep_rel:
                 epic_scopes[ep_rel] = (
-                    _narrow_scope_id(epic_scopes[ep_rel], ep_scope, cs)
+                    _narrow_boundary_scope_id(epic_scopes[ep_rel], ep_scope, cs)
                     if ep_rel in epic_scopes
                     else ep_scope
                 )
-            if not eff_viewer.can_see(ep_scope):
+            if not _viewer_can_see_scope(eff_viewer, ep_scope):
                 oos_ids.update(ep_aliases)
                 if ep_rel:
                     _add_rel(ep_rel)
@@ -783,13 +1232,18 @@ def _collect_scope_visibility_index(root: Path, eff_viewer: Any) -> dict[str, An
                         cf_rel = cf.relative_to(root).as_posix()
                     except ValueError:
                         cf_rel = ""
+                    sym_sc = _narrow_boundary_scope_id(ep_scope, cs.SCOPE_LOCAL_PRIVATE, cs)
                     for alias in ep_aliases:
                         uid = f"{alias}/{cid}"
-                        card_scopes[uid] = cs.SCOPE_LOCAL_PRIVATE
-                        if not eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE):
+                        card_scopes[uid] = (
+                            _narrow_boundary_scope_id(card_scopes[uid], sym_sc, cs)
+                            if uid in card_scopes
+                            else sym_sc
+                        )
+                        if not _viewer_can_see_scope(eff_viewer, card_scopes[uid]):
                             oos_card_uids.add(uid)
                             oos_cards_by_epic.setdefault(alias, set()).add(cid)
-                    if not eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE) and cf_rel:
+                    if not _viewer_can_see_scope(eff_viewer, sym_sc) and cf_rel:
                         _add_rel(cf_rel)
                     continue
                 if not cf.is_file():
@@ -800,8 +1254,15 @@ def _collect_scope_visibility_index(root: Path, eff_viewer: Any) -> dict[str, An
                 except ValueError:
                     cf_rel = ""
                 c_scope = ep_scope
-                if cf_rel and cf_rel in scope_map:
-                    c_scope = _narrow_scope_id(c_scope, scope_map[cf_rel], cs)
+                cf_mount_floor = _mount_default_scope_for_path(
+                    registry, cf, default_repo_scope, cs
+                )
+                if cf_mount_floor:
+                    c_scope = _narrow_boundary_scope_id(c_scope, cf_mount_floor, cs)
+                if cf_rel and scope_map:
+                    sc_cf = _sidecar_scope_for_rel(cf_rel, scope_map, cs)
+                    if sc_cf:
+                        c_scope = _narrow_boundary_scope_id(c_scope, sc_cf, cs)
                 raw_meta: dict[str, Any] | None = None
                 try:
                     parsed_fm, _ = cns_privacy._split_card_front_matter(cf)
@@ -812,8 +1273,6 @@ def _collect_scope_visibility_index(root: Path, eff_viewer: Any) -> dict[str, An
                     parsed = epic_mod.parse_card(cf)
                     parsed_err = getattr(parsed, "error", None)
                     parsed_scope = getattr(parsed, "scope_id", None)
-                    if isinstance(parsed_scope, str) and parsed_scope.strip():
-                        c_scope = _narrow_scope_id(c_scope, parsed_scope.strip(), cs)
                     if not parsed_err:
                         cid = str(getattr(parsed, "id", "") or cf.stem).strip() or cf.stem
                         meta = getattr(parsed, "meta", None) or raw_meta or {}
@@ -826,9 +1285,16 @@ def _collect_scope_visibility_index(root: Path, eff_viewer: Any) -> dict[str, An
                         cid = str(getattr(parsed, "id", "") or cf.stem).strip() or cf.stem
                         meta = {}
                         tags = None
-                        c_scope = cs.SCOPE_LOCAL_PRIVATE
+                        c_scope = _narrow_boundary_scope_id(c_scope, cs.SCOPE_LOCAL_PRIVATE, cs)
+                    doc_scope = _scope_from_frontmatter(meta, cs) if meta else cs.SCOPE_PUBLIC
+                    if not parsed_err and meta and doc_scope == cs.SCOPE_LOCAL_PRIVATE:
+                        c_scope = _narrow_boundary_scope_id(c_scope, doc_scope, cs)
+                    else:
+                        if isinstance(parsed_scope, str) and parsed_scope.strip():
+                            c_scope = _narrow_boundary_scope_id(c_scope, parsed_scope.strip(), cs)
+                        if meta:
+                            c_scope = _narrow_boundary_scope_id(c_scope, doc_scope, cs)
                     if meta:
-                        c_scope = _narrow_scope_id(c_scope, _scope_from_frontmatter(meta, cs), cs)
                         stream_id = str(meta.get("stream") or "").strip() or None
                         if c_scope in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE) and cns_privacy.card_has_local_private_policy(
                             meta,
@@ -843,23 +1309,34 @@ def _collect_scope_visibility_index(root: Path, eff_viewer: Any) -> dict[str, An
                         # Locked or unreadable cards without an explicit isolated scope fail closed.
                         c_scope = cs.SCOPE_LOCAL_PRIVATE
                 except Exception:
-                    c_scope = cs.SCOPE_LOCAL_PRIVATE
+                    c_scope = _narrow_boundary_scope_id(c_scope, cs.SCOPE_LOCAL_PRIVATE, cs)
                 for alias in ep_aliases:
                     uid = f"{alias}/{cid}"
                     card_scopes[uid] = (
-                        _narrow_scope_id(card_scopes[uid], c_scope, cs)
+                        _narrow_boundary_scope_id(card_scopes[uid], c_scope, cs)
                         if uid in card_scopes
                         else c_scope
                     )
-                    if not eff_viewer.can_see(c_scope):
+                    if not _viewer_can_see_scope(eff_viewer, card_scopes[uid]):
                         oos_card_uids.add(uid)
                         oos_cards_by_epic.setdefault(alias, set()).add(cid)
-                if not eff_viewer.can_see(c_scope) and cf_rel:
+                if not _viewer_can_see_scope(eff_viewer, c_scope) and cf_rel:
                     _add_rel(cf_rel)
-    except Exception:
-        pass
+    except Exception as exc:
+        return {
+            "scope_config_ok": False,
+            "scope_config_error": f"Scope visibility scan failed: {exc}",
+            "epic_scopes": epic_scopes,
+            "card_scopes": card_scopes,
+            "out_of_scope_ids": oos_ids,
+            "out_of_scope_rels": oos_rels,
+            "out_of_scope_card_uids": oos_card_uids,
+            "out_of_scope_cards_by_epic": oos_cards_by_epic,
+        }
 
     return {
+        "scope_config_ok": True,
+        "scope_config_error": "",
         "epic_scopes": epic_scopes,
         "card_scopes": card_scopes,
         "out_of_scope_ids": oos_ids,
@@ -870,15 +1347,31 @@ def _collect_scope_visibility_index(root: Path, eff_viewer: Any) -> dict[str, An
 
 
 def _collect_private_scope(root: Path) -> tuple[set[str], list[str]]:
+    cs = _storage_spi()
     cns_gc = _import_sibling("cns_gc")
     priv_ids: set[str] = set()
     priv_rels: list[str] = []
+    scope_map, scope_ok, _err, registry, default_repo_scope = _load_scope_and_storage_context(root)
+    rr_res = root.resolve()
     try:
         policy = cns_privacy.load_privacy_policy(root)
-        for st in cns_privacy._load_all_configured_streams(root):
+        configured_streams = cns_privacy._load_all_configured_streams(root)
+        for st in configured_streams:
             if not isinstance(st, dict):
                 continue
             is_priv = bool(st.get("private")) or str(st.get("kind") or "").strip().lower() == "triage_inbox"
+            if not is_priv:
+                raw_sv = st.get("_normalized_visibility") or st.get("visibility")
+                if raw_sv is not None:
+                    try:
+                        norm_sv = cns_privacy.normalize_visibility_fail_closed(
+                            raw_sv,
+                            context=f"stream {str(st.get('id') or '<unnamed>')!r} visibility",
+                        )
+                    except Exception:
+                        norm_sv = cs.SCOPE_LOCAL_PRIVATE
+                    if norm_sv == cs.SCOPE_LOCAL_PRIVATE:
+                        is_priv = True
             if not is_priv:
                 continue
             sid = str(st.get("id") or "").strip()
@@ -888,51 +1381,29 @@ def _collect_private_scope(root: Path) -> tuple[set[str], list[str]]:
                 norm = rel_p.replace("\\", "/").strip("/")
                 if norm:
                     priv_rels.append(norm)
-        cs = _storage_spi()
         for ep_dir in cns_gc._discover_epic_dirs(root, include_private=True):
             try:
-                ep_fm: dict[str, Any] | None = None
-                is_ep_priv = bool(
-                    cns_privacy.is_epic_in_private_stream(root, ep_dir)
-                    or cns_privacy.is_epic_meta_private(ep_dir)
-                )
-                if not is_ep_priv:
-                    ep_md: Path | None = None
-                    for meta_name in ("_cns", "_eos"):
-                        cand_dir = ep_dir / meta_name
-                        if cand_dir.is_symlink():
-                            is_ep_priv = True
-                            break
-                        cand = cand_dir / "EPIC.md"
-                        if cand.is_symlink():
-                            is_ep_priv = True
-                            break
-                        if cand.is_file():
-                            ep_md = cand
-                            break
-                    if not is_ep_priv and ep_md is not None:
-                        ep_fm, _ = cns_privacy._split_card_front_matter(ep_md)
-                        if ep_fm:
-                            ep_fm_sc = _scope_from_frontmatter(ep_fm, cs)
-                            if ep_fm_sc in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE) and cns_privacy.card_has_local_private_policy(
-                                ep_fm,
-                                root,
-                                epic_root=ep_dir,
-                                policy=policy,
-                            ):
-                                is_ep_priv = True
+                ep_fm = _read_epic_frontmatter(ep_dir)
             except Exception:
-                ep_fm = None
+                ep_fm = {}
+            if not scope_ok:
                 is_ep_priv = True
+            else:
+                ep_scope = _resolve_epic_scope_id(
+                    root,
+                    ep_dir,
+                    policy=policy,
+                    configured_streams=configured_streams,
+                    scope_map=scope_map,
+                    registry=registry,
+                    default_repo_scope=default_repo_scope,
+                    _load_context=False,
+                )
+                is_ep_priv = ep_scope in (cs.SCOPE_LOCAL_PRIVATE, _SCOPE_CONFLICT)
             if is_ep_priv:
-                if ep_fm is None:
-                    try:
-                        ep_fm = _read_epic_frontmatter(ep_dir)
-                    except Exception:
-                        ep_fm = {}
                 priv_ids.update(_epic_aliases(ep_dir, ep_fm))
                 try:
-                    priv_rels.append(ep_dir.resolve().relative_to(root).as_posix())
+                    priv_rels.append(ep_dir.resolve().relative_to(rr_res).as_posix())
                 except ValueError:
                     pass
     except Exception:
@@ -948,7 +1419,7 @@ def _collect_private_card_scope(root: Path) -> tuple[set[str], dict[str, set[str
     epic_mod = _import_sibling("epic")
     priv_uids: set[str] = set()
     priv_by_epic: dict[str, set[str]] = {}
-    scope_map = _load_local_scope_map(root)
+    scope_map, scope_ok, _err, registry, default_repo_scope = _load_scope_and_storage_context(root)
     rr_res = root.resolve()
     try:
         policy = cns_privacy.load_privacy_policy(root)
@@ -959,12 +1430,19 @@ def _collect_private_card_scope(root: Path) -> tuple[set[str], dict[str, set[str
             except Exception:
                 ep_fm = {}
             ep_aliases = _epic_aliases(ep_dir, ep_fm)
-            ep_scope = _resolve_epic_scope_id(
-                root,
-                ep_dir,
-                policy=policy,
-                configured_streams=configured_streams,
-                scope_map=scope_map,
+            ep_scope = (
+                _SCOPE_CONFLICT
+                if not scope_ok
+                else _resolve_epic_scope_id(
+                    root,
+                    ep_dir,
+                    policy=policy,
+                    configured_streams=configured_streams,
+                    scope_map=scope_map,
+                    registry=registry,
+                    default_repo_scope=default_repo_scope,
+                    _load_context=False,
+                )
             )
             meta_dir = None
             for m in ("_cns", "_eos"):
@@ -975,7 +1453,7 @@ def _collect_private_card_scope(root: Path) -> tuple[set[str], dict[str, set[str
             if meta_dir is None:
                 continue
             for cf in sorted(meta_dir.glob("*.md")):
-                if cf.is_symlink():
+                if cf.is_symlink() or not scope_ok:
                     cid = cf.stem
                     for alias in ep_aliases:
                         priv_uids.add(f"{alias}/{cid}")
@@ -989,8 +1467,15 @@ def _collect_private_card_scope(root: Path) -> tuple[set[str], dict[str, set[str
                     except ValueError:
                         cf_rel = ""
                     c_scope = ep_scope
-                    if cf_rel and cf_rel in scope_map:
-                        c_scope = _narrow_scope_id(c_scope, scope_map[cf_rel], cs)
+                    cf_mount_floor = _mount_default_scope_for_path(
+                        registry, cf, default_repo_scope, cs
+                    )
+                    if cf_mount_floor:
+                        c_scope = _narrow_boundary_scope_id(c_scope, cf_mount_floor, cs)
+                    if cf_rel and scope_map:
+                        sc_cf = _sidecar_scope_for_rel(cf_rel, scope_map, cs)
+                        if sc_cf:
+                            c_scope = _narrow_boundary_scope_id(c_scope, sc_cf, cs)
                     raw_meta: dict[str, Any] | None = None
                     try:
                         parsed_fm, _ = cns_privacy._split_card_front_matter(cf)
@@ -1012,13 +1497,17 @@ def _collect_private_card_scope(root: Path) -> tuple[set[str], dict[str, set[str
                         cid = str(getattr(parsed, "id", "") or cf.stem).strip() or cf.stem
                         meta = {}
                         tags = None
-                    if isinstance(parsed_scope, str) and parsed_scope.strip():
-                        c_scope = _narrow_scope_id(c_scope, parsed_scope.strip(), cs)
-                    if meta:
-                        c_scope = _narrow_scope_id(c_scope, _scope_from_frontmatter(meta, cs), cs)
+                    doc_scope = _scope_from_frontmatter(meta, cs) if meta else cs.SCOPE_PUBLIC
+                    if not parsed_err and meta and doc_scope == cs.SCOPE_LOCAL_PRIVATE:
+                        c_scope = _narrow_boundary_scope_id(c_scope, doc_scope, cs)
+                    else:
+                        if isinstance(parsed_scope, str) and parsed_scope.strip():
+                            c_scope = _narrow_boundary_scope_id(c_scope, parsed_scope.strip(), cs)
+                        if meta:
+                            c_scope = _narrow_boundary_scope_id(c_scope, doc_scope, cs)
                     stream_id = str(meta.get("stream") or "").strip() or None if meta else None
                     is_priv = bool(
-                        c_scope == cs.SCOPE_LOCAL_PRIVATE
+                        c_scope in (cs.SCOPE_LOCAL_PRIVATE, _SCOPE_CONFLICT)
                         or (not meta and parsed_err)
                         or (
                             c_scope in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE)
@@ -1564,6 +2053,8 @@ def run_housekeep(
     board_paused = bool(ctrl_state.get("paused", False))
 
     vis_idx = _collect_scope_visibility_index(root, eff_viewer) if not is_non_posix else {
+        "scope_config_ok": True,
+        "scope_config_error": "",
         "epic_scopes": {},
         "card_scopes": {},
         "out_of_scope_ids": set(),
@@ -1571,6 +2062,43 @@ def run_housekeep(
         "out_of_scope_card_uids": set(),
         "out_of_scope_cards_by_epic": {},
     }
+    if not vis_idx.get("scope_config_ok", True):
+        scope_err = str(
+            vis_idx.get("scope_config_error")
+            or "Corrupt or unreadable storage/scope configuration"
+        )
+        return {
+            "ok": False,
+            "status": "scope_config_error",
+            "skipped": True,
+            "skipped_reason": "scope_config_error",
+            "error": scope_err,
+            "errors": [scope_err],
+            "trigger": clean_trigger,
+            "mode": eff_mode,
+            "apply": bool(apply),
+            "enabled": bool(hk_cfg["enabled"]),
+            "exclude_private": bool(exclude_private),
+            "visible_scopes": sorted(eff_viewer.visible),
+            "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
+            "tier1_actions": [],
+            "tier2_cards": [],
+            "tier3_escalations": [],
+            "cards_filed": [],
+            "skipped_duplicates": [],
+            "deleted_files": [],
+            "summary": _build_summary_counts(
+                status="scope_config_error",
+                mode=eff_mode,
+                trigger=clean_trigger,
+                tier1_candidates=0,
+                tier2_candidates=0,
+                tier3_escalations=0,
+                applied_count=0,
+                cards_filed_count=0,
+                skipped_duplicates_count=0,
+            ),
+        }
     priv_ids, priv_rels = _collect_private_scope(root) if exclude_private else (set(), [])
     oos_ids: set[str] = set(priv_ids) | set(vis_idx["out_of_scope_ids"])
     oos_rels: list[str] = list(dict.fromkeys([*priv_rels, *vis_idx["out_of_scope_rels"]]))
@@ -1615,7 +2143,7 @@ def run_housekeep(
                     or (
                         it.get("epic_id")
                         and it.get("epic_id") in oos_epic_scopes
-                        and not eff_viewer.can_see(oos_epic_scopes[str(it.get("epic_id"))])
+                        and not _viewer_can_see_scope(eff_viewer, oos_epic_scopes[str(it.get("epic_id"))])
                     )
                     or (
                         it.get("epic_id")
@@ -1753,13 +2281,48 @@ def run_housekeep(
         doc_findings = []
         priv_card_uids, priv_cards_by_epic = set(), {}
     else:
-        doc_report = cns_doctor.run_doctor(
-            root,
-            include_global=True,
-            check_epics=True,
-            fix=False,
-        )
-        doc_findings = list(doc_report.get("findings") or [])
+        try:
+            doc_report = cns_doctor.run_doctor(
+                root,
+                include_global=True,
+                check_epics=True,
+                fix=False,
+            )
+            doc_findings = list(doc_report.get("findings") or [])
+        except cns_storage.StorageError as exc:
+            scope_err = f"doctor storage error: {exc}"
+            return {
+                "ok": False,
+                "status": "scope_config_error",
+                "skipped": True,
+                "skipped_reason": "scope_config_error",
+                "error": scope_err,
+                "errors": [*errors, scope_err],
+                "trigger": clean_trigger,
+                "mode": eff_mode,
+                "apply": bool(apply),
+                "enabled": bool(hk_cfg["enabled"]),
+                "exclude_private": bool(exclude_private),
+                "visible_scopes": sorted(eff_viewer.visible),
+                "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
+                "tier1_actions": tier1_actions,
+                "tier2_cards": [],
+                "tier3_escalations": [],
+                "cards_filed": [],
+                "skipped_duplicates": [],
+                "deleted_files": [],
+                "summary": _build_summary_counts(
+                    status="scope_config_error",
+                    mode=eff_mode,
+                    trigger=clean_trigger,
+                    tier1_candidates=len(tier1_actions),
+                    tier2_candidates=0,
+                    tier3_escalations=0,
+                    applied_count=applied_count,
+                    cards_filed_count=0,
+                    skipped_duplicates_count=0,
+                ),
+            }
         priv_card_uids, priv_cards_by_epic = _collect_private_card_scope(root) if exclude_private else (set(), {})
         for _u in priv_card_uids:
             oos_card_uids.add(_u)
@@ -1785,8 +2348,8 @@ def run_housekeep(
                 ep_sc = oos_epic_scopes.get(ep_name) or oos_epic_scopes.get(ep_rel)
                 card_sc = oos_card_scopes.get(uid) if uid else None
                 if (
-                    (ep_sc is not None and not eff_viewer.can_see(ep_sc))
-                    or (card_sc is not None and not eff_viewer.can_see(card_sc))
+                    (ep_sc is not None and not _viewer_can_see_scope(eff_viewer, ep_sc))
+                    or (card_sc is not None and not _viewer_can_see_scope(eff_viewer, card_sc))
                     or (
                         has_scope_filter
                         and (
@@ -1827,7 +2390,7 @@ def run_housekeep(
                 if not ep_name:
                     continue
                 ep_sc = oos_epic_scopes.get(ep_name)
-                if (ep_sc is not None and not eff_viewer.can_see(ep_sc)) or (
+                if (ep_sc is not None and not _viewer_can_see_scope(eff_viewer, ep_sc)) or (
                     has_scope_filter
                     and _is_private_ref(ep_name, oos_ids, oos_rels, check_local_dirs=exclude_private)
                 ):
@@ -1934,8 +2497,8 @@ def run_housekeep(
             ep_sc = oos_epic_scopes.get(ep_name)
             card_sc = oos_card_scopes.get(uid) if uid else None
             if (
-                (ep_sc is not None and not eff_viewer.can_see(ep_sc))
-                or (card_sc is not None and not eff_viewer.can_see(card_sc))
+                (ep_sc is not None and not _viewer_can_see_scope(eff_viewer, ep_sc))
+                or (card_sc is not None and not _viewer_can_see_scope(eff_viewer, card_sc))
                 or (
                     has_scope_filter
                     and (
