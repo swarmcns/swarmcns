@@ -261,10 +261,16 @@ def resolve_git_dir(path: Path | str) -> Path | None:
     base = _coerce_existing_dir(path)
     if not base.is_dir():
         return None
+    has_git, _marker_root, home_resolved = _find_git_boundary_or_workspace_root(base)
+    if not has_git:
+        return None
     proc = _run_git(base, ["rev-parse", "--git-dir"])
     if proc.returncode != 0:
         return None
-    return _resolve_git_rev_parse_path(base, proc.stdout)
+    git_dir = _resolve_git_rev_parse_path(base, proc.stdout)
+    if git_dir is not None and git_dir.name == ".git" and _is_uninitialized_home(git_dir.parent, home_resolved):
+        return None
+    return git_dir
 
 
 _EXPLICIT_HOME_CNS_MARKERS: tuple[tuple[str, ...], ...] = (
