@@ -1,0 +1,547 @@
+"""Regression tests for INB-20261217-001: structured `overlaps` in `cns_claim` / `cns claim --json`
+and strict PRIV-06 / viewer scope redaction.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+FRAMEWORK = ROOT / "framework"
+if str(FRAMEWORK) not in sys.path:
+    sys.path.insert(0, str(FRAMEWORK))
+
+import cns_mcp  # noqa: E402
+import cns_storage  # noqa: E402
+import epic  # noqa: E402
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _init_repo(
+    tmp_path: Path,
+    *,
+    strict_path_locks: bool = False,
+    shared_additive_paths: list[str] | None = None,
+) -> Path:
+    repo = tmp_path / "ov_repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.name", "Tester")
+    _git(repo, "config", "user.email", "tester@example.com")
+    (repo / ".gitignore").write_text(".cns-local/\n.cns-board/\n.eos-local/\n.eos-board/\n", encoding="utf-8")
+    (repo / "src" / "pkg").mkdir(parents=True)
+    (repo / "src" / "pkg" / "mod.py").write_text("X = 1\n", encoding="utf-8")
+    (repo / "src" / "routes").mkdir(parents=True)
+    (repo / "src" / "routes" / "api.py").write_text("R = 1\n", encoding="utf-8")
+    (repo / "src" / "shared.py").write_text("S = 1\n", encoding="utf-8")
+    (repo / "cns").mkdir()
+    cfg_lines = [
+        "repo_id: ov-demo",
+        f"strict_path_locks: {'true' if strict_path_locks else 'false'}",
+    ]
+    if shared_additive_paths:
+        cfg_lines.append("shared_additive_paths:")
+        for p in shared_additive_paths:
+            cfg_lines.append(f"  - {p}")
+    (repo / "cns" / "cns_repo_config.yaml").write_text("\n".join(cfg_lines) + "\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "initial")
+    return repo
+
+
+def _create_epic(
+    repo: Path,
+    epic_id: str,
+    *,
+    visibility: str | None = None,
+    private: bool = False,
+    rel_dir: str | None = None,
+) -> tuple[Path, epic.Epic]:
+    ep_dir = repo / (rel_dir or f"specs/{epic_id}")
+    epic.init_epic(ep_dir, epic_id=epic_id, title=f"Epic {epic_id}")
+    if visibility is not None or private:
+        epic_md = ep_dir / "_cns" / "EPIC.md"
+        text = epic_md.read_text(encoding="utf-8")
+        extra = ""
+        if visibility is not None:
+            extra += f"visibility: {visibility}\n"
+        if private:
+            extra += "private: true\n"
+        assert text.startswith("---\n")
+        text = text.replace("---\n", f"---\n{extra}", 1)
+        epic_md.write_text(text, encoding="utf-8")
+    return ep_dir, epic.Epic(ep_dir)
+
+
+def _create_card(
+    ep: epic.Epic,
+    card_id: str,
+    *,
+    owns_paths: list[str],
+    visibility: str | None = None,
+    private: bool = False,
+) -> Path:
+    epic.new_card(
+        ep,
+        card_id,
+        title=f"Card {card_id}",
+        stage="S1",
+        scope="Test scope.",
+        acceptance="Tests pass.",
+    )
+    cpath = ep.work / f"{card_id}.md"
+    txt = cpath.read_text(encoding="utf-8")
+    owns_yaml = "[" + ", ".join(owns_paths) + "]"
+    txt = txt.replace("owns_paths: []", f"owns_paths: {owns_yaml}")
+    extra = ""
+    if visibility is not None:
+        extra += f"visibility: {visibility}\n"
+    if private:
+        extra += "private: true\n"
+    if extra:
+        txt = txt.replace("---\n", f"---\n{extra}", 1)
+    cpath.write_text(txt, encoding="utf-8")
+    return cpath
+
+
+def _cli_claim_json(repo: Path, ep_dir: Path, card_id: str, agent: str, *extra: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            sys.executable,
+            str(FRAMEWORK / "epic.py"),
+            "claim",
+            card_id,
+            "--epic",
+            str(ep_dir),
+            "--agent",
+            agent,
+            "--json",
+            *extra,
+        ],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+def test_clean_claim_returns_empty_overlaps_cli_mcp_and_api(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    ep_dir, ep = _create_epic(repo, "EPIC_001_CLN")
+    _create_card(ep, "S1-01", owns_paths=["src/shared.py"])
+    _create_card(ep, "S1-02", owns_paths=["src/pkg/mod.py"])
+    _create_card(ep, "S1-03", owns_paths=["src/routes/api.py"])
+
+    # CLI
+    proc = _cli_claim_json(repo, ep_dir, "S1-01", "agent-a", "--owns-paths", "src/shared.py")
+    data = json.loads(proc.stdout)
+    assert data["ok"] is True
+    assert data["overlaps"] == []
+    assert "warnings" not in data
+
+    # MCP
+    srv = cns_mcp.EosMcpServer(repo_root=repo, profile="full")
+    res = cns_mcp._tool_claim(
+        srv,
+        {"card_id": "S1-02", "epic": "EPIC_001_CLN", "agent": "agent-b", "owns_paths": ["src/pkg/mod.py"]},
+    )
+    assert res["ok"] is True
+    assert res["overlaps"] == []
+    assert "warnings" not in res
+
+    # Python API
+    w_out: list[str] = []
+    o_out: list[dict[str, object]] = []
+    epic.claim_card(
+        ep,
+        "S1-03",
+        agent="agent-c",
+        owns_paths=["src/routes/api.py"],
+        warnings_out=w_out,
+        overlaps_out=o_out,
+        ack_precedence="test",
+    )
+    assert w_out == []
+    assert o_out == []
+
+
+def test_intra_epic_cross_worktree_structured_overlaps_cli_and_mcp(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, strict_path_locks=False)
+    ep_dir, ep = _create_epic(repo, "EPIC_001_XWT")
+    _create_card(ep, "S1-01", owns_paths=["src/pkg/mod.py"])
+    _create_card(ep, "S1-02", owns_paths=["src/pkg"])
+    _create_card(ep, "S1-03", owns_paths=["src/pkg/mod.py"])
+
+    wt1 = tmp_path / "wt1"
+    wt2 = tmp_path / "wt2"
+    wt3 = tmp_path / "wt3"
+    _git(repo, "worktree", "add", "-b", "feat/1", str(wt1))
+    _git(repo, "worktree", "add", "-b", "feat/2", str(wt2))
+    _git(repo, "worktree", "add", "-b", "feat/3", str(wt3))
+
+    p1 = _cli_claim_json(
+        repo, ep_dir, "S1-01", "agent-a",
+        "--owns-paths", "src/pkg/mod.py",
+        "--worktree", str(wt1), "--branch", "feat/1",
+    )
+    assert json.loads(p1.stdout)["overlaps"] == []
+
+    # Distinct overlapping paths: claimed "src/pkg" vs other "src/pkg/mod.py"
+    p2 = _cli_claim_json(
+        repo, ep_dir, "S1-02", "agent-b",
+        "--owns-paths", "src/pkg",
+        "--worktree", str(wt2), "--branch", "feat/2",
+    )
+    assert "WARN:" in p2.stderr
+    d2 = json.loads(p2.stdout)
+    assert any("strict_path_locks" in w and "S1-01" in w for w in d2["warnings"])
+    assert d2["overlaps"] == [
+        {
+            "path": "src/pkg",
+            "other_path": "src/pkg/mod.py",
+            "card": "S1-01",
+            "holder": "agent-a",
+            "kind": "cross_worktree",
+        }
+    ]
+
+    # MCP cns_claim surfaces overlaps with both S1-01 and S1-02
+    srv = cns_mcp.EosMcpServer(repo_root=repo, profile="full")
+    r3 = cns_mcp._tool_claim(
+        srv,
+        {
+            "card_id": "S1-03",
+            "epic": "EPIC_001_XWT",
+            "agent": "agent-c",
+            "owns_paths": ["src/pkg/mod.py"],
+            "worktree": str(wt3),
+            "branch": "feat/3",
+        },
+    )
+    assert r3["ok"] is True
+    assert len(r3["warnings"]) == 2
+    assert r3["overlaps"] == [
+        {
+            "path": "src/pkg/mod.py",
+            "other_path": "src/pkg/mod.py",
+            "card": "S1-01",
+            "holder": "agent-a",
+            "kind": "cross_worktree",
+        },
+        {
+            "path": "src/pkg/mod.py",
+            "other_path": "src/pkg",
+            "card": "S1-02",
+            "holder": "agent-b",
+            "kind": "cross_worktree",
+        },
+    ]
+
+
+def test_shared_additive_structured_overlaps_cli_and_mcp(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, shared_additive_paths=["src/routes/"])
+    ep_dir, ep = _create_epic(repo, "EPIC_001_ADD")
+    _create_card(ep, "S1-01", owns_paths=["src/routes/api.py"])
+    _create_card(ep, "S1-02", owns_paths=["src/routes/"])
+    _create_card(ep, "S1-03", owns_paths=["src/routes/api.py"])
+
+    p1 = _cli_claim_json(repo, ep_dir, "S1-01", "agent-a", "--owns-paths", "src/routes/api.py")
+    assert json.loads(p1.stdout)["overlaps"] == []
+
+    p2 = _cli_claim_json(repo, ep_dir, "S1-02", "agent-b", "--owns-paths", "src/routes/")
+    d2 = json.loads(p2.stdout)
+    assert any("shares additive hub path" in w for w in d2["warnings"])
+    assert d2["overlaps"] == [
+        {
+            "path": "src/routes",
+            "other_path": "src/routes/api.py",
+            "card": "S1-01",
+            "holder": "agent-a",
+            "kind": "shared_additive",
+        }
+    ]
+
+    srv = cns_mcp.EosMcpServer(repo_root=repo, profile="full")
+    r3 = cns_mcp._tool_claim(
+        srv,
+        {"card_id": "S1-03", "epic": "EPIC_001_ADD", "agent": "agent-c", "owns_paths": ["src/routes/api.py"]},
+    )
+    assert r3["ok"] is True
+    assert r3["overlaps"] == [
+        {
+            "path": "src/routes/api.py",
+            "other_path": "src/routes/api.py",
+            "card": "S1-01",
+            "holder": "agent-a",
+            "kind": "shared_additive",
+        },
+        {
+            "path": "src/routes/api.py",
+            "other_path": "src/routes",
+            "card": "S1-02",
+            "holder": "agent-b",
+            "kind": "shared_additive",
+        },
+    ]
+
+
+def test_cross_epic_structured_overlaps_include_epic_field(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, shared_additive_paths=["src/routes/api.py"])
+    ep1_dir, ep1 = _create_epic(repo, "EPIC_001_PUB")
+    ep2_dir, ep2 = _create_epic(repo, "EPIC_002_PUB")
+    _create_card(ep1, "S1-01", owns_paths=["src/shared.py", "src/routes/api.py"])
+    _create_card(ep2, "S1-01", owns_paths=["src/shared.py", "src/routes/api.py"])
+
+    wt1 = tmp_path / "x_wt1"
+    wt2 = tmp_path / "x_wt2"
+    _git(repo, "worktree", "add", "-b", "feat/x1", str(wt1))
+    _git(repo, "worktree", "add", "-b", "feat/x2", str(wt2))
+
+    _cli_claim_json(
+        repo, ep1_dir, "S1-01", "agent-a",
+        "--owns-paths", "src/shared.py", "src/routes/api.py",
+        "--worktree", str(wt1), "--branch", "feat/x1",
+    )
+    p2 = _cli_claim_json(
+        repo, ep2_dir, "S1-01", "agent-b",
+        "--owns-paths", "src/shared.py", "src/routes/api.py",
+        "--worktree", str(wt2), "--branch", "feat/x2",
+    )
+    d2 = json.loads(p2.stdout)
+    assert any("cross-epic active card EPIC_001_PUB/S1-01" in w for w in d2["warnings"])
+    assert any("shares additive hub path" in w and "EPIC_001_PUB/S1-01" in w for w in d2["warnings"])
+    assert d2["overlaps"] == [
+        {
+            "path": "src/routes/api.py",
+            "other_path": "src/routes/api.py",
+            "card": "EPIC_001_PUB/S1-01",
+            "holder": "agent-a",
+            "kind": "shared_additive",
+            "epic": "EPIC_001_PUB",
+        },
+        {
+            "path": "src/shared.py",
+            "other_path": "src/shared.py",
+            "card": "EPIC_001_PUB/S1-01",
+            "holder": "agent-a",
+            "kind": "cross_worktree",
+            "epic": "EPIC_001_PUB",
+        },
+    ]
+
+
+def test_priv06_redacts_intra_epic_private_card_overlaps_and_errors(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, shared_additive_paths=["src/routes/api.py"])
+    ep_dir, ep = _create_epic(repo, "EPIC_001_MIX")
+    _create_card(ep, "S1-99", owns_paths=["src/pkg/secret_mod.py", "src/routes/api.py"], visibility="local_private")
+    _create_card(ep, "S1-01", owns_paths=["src/pkg", "src/routes/api.py"])
+    _create_card(ep, "S1-02", owns_paths=["src/pkg"])
+
+    wt1 = tmp_path / "p_wt1"
+    wt2 = tmp_path / "p_wt2"
+    _git(repo, "worktree", "add", "-b", "feat/p1", str(wt1))
+    _git(repo, "worktree", "add", "-b", "feat/p2", str(wt2))
+
+    # Claim the private card first
+    epic.claim_card(
+        ep,
+        "S1-99",
+        agent="secret-holder",
+        owns_paths=["src/pkg/secret_mod.py", "src/routes/api.py"],
+        worktree=str(wt1),
+        branch="feat/p1",
+    )
+
+    # Same-tree hard refusal must NOT leak private card id, holder, or path
+    with pytest.raises(epic.CardClaimedError) as exc_info:
+        epic.claim_card(
+            ep,
+            "S1-02",
+            agent="pub-agent",
+            owns_paths=["src/pkg"],
+            worktree=str(wt1),
+            branch="feat/p1",
+            ack_precedence="test",
+        )
+    err_msg = str(exc_info.value)
+    assert "S1-99" not in err_msg
+    assert "secret-holder" not in err_msg
+    assert "secret_mod.py" not in err_msg
+
+    # Separate worktree CLI claim must redact BOTH warnings and overlaps
+    p2 = _cli_claim_json(
+        repo, ep_dir, "S1-01", "pub-agent",
+        "--owns-paths", "src/pkg", "src/routes/api.py",
+        "--worktree", str(wt2), "--branch", "feat/p2",
+    )
+    d2 = json.loads(p2.stdout)
+    assert d2["overlaps"] == []
+    blob = json.dumps(d2) + "\n" + p2.stderr
+    assert "S1-99" not in blob
+    assert "secret-holder" not in blob
+    assert "secret_mod.py" not in blob
+    assert "details redacted" in p2.stderr
+    assert any("details redacted" in w for w in d2["warnings"])
+
+
+def test_priv06_redacts_cross_epic_private_and_allows_private_to_public(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, shared_additive_paths=["src/routes/api.py"])
+    pub_dir, pub_ep = _create_epic(repo, "EPIC_001_PUB")
+    priv_dir, priv_ep = _create_epic(repo, "EPIC_002_PRV", visibility="local_private")
+    rpriv_dir, rpriv_ep = _create_epic(repo, "EPIC_003_RPR", visibility="repo_private")
+
+    _create_card(priv_ep, "S2-01", owns_paths=["src/pkg/secret_file.py", "src/routes/api.py"])
+    _create_card(rpriv_ep, "S3-01", owns_paths=["src/shared.py"])
+    _create_card(pub_ep, "S1-01", owns_paths=["src/pkg", "src/routes/api.py", "src/shared.py"])
+    _create_card(priv_ep, "S2-02", owns_paths=["src/pkg/secret_file.py"])
+
+    wt1 = tmp_path / "c_wt1"
+    wt2 = tmp_path / "c_wt2"
+    wt3 = tmp_path / "c_wt3"
+    wt4 = tmp_path / "c_wt4"
+    for idx, wt in enumerate((wt1, wt2, wt3, wt4), start=1):
+        _git(repo, "worktree", "add", "-b", f"feat/c{idx}", str(wt))
+
+    epic.claim_card(
+        priv_ep, "S2-01", agent="priv-bot",
+        owns_paths=["src/pkg/secret_file.py", "src/routes/api.py"],
+        worktree=str(wt1), branch="feat/c1",
+    )
+    epic.claim_card(
+        rpriv_ep, "S3-01", agent="rpriv-bot",
+        owns_paths=["src/shared.py"],
+        worktree=str(wt2), branch="feat/c2",
+    )
+
+    # Public epic claiming overlapping paths via MCP (even full profile!) sees ZERO private details
+    srv = cns_mcp.EosMcpServer(repo_root=repo, profile="full")
+    res_pub = cns_mcp._tool_claim(
+        srv,
+        {
+            "card_id": "S1-01",
+            "epic": "EPIC_001_PUB",
+            "agent": "pub-bot",
+            "owns_paths": ["src/pkg", "src/routes/api.py", "src/shared.py"],
+            "worktree": str(wt3),
+            "branch": "feat/c3",
+        },
+    )
+    assert res_pub["ok"] is True
+    assert res_pub["overlaps"] == []
+    pub_blob = json.dumps(res_pub)
+    for forbidden in ("EPIC_002_PRV", "S2-01", "priv-bot", "secret_file.py", "EPIC_003_RPR", "S3-01", "rpriv-bot"):
+        assert forbidden not in pub_blob, f"leaked {forbidden!r} in {pub_blob}"
+    assert any("details redacted" in w for w in res_pub["warnings"])
+
+    # Private -> Public direction IS allowed under PRIV-06
+    p_priv = _cli_claim_json(
+        repo, priv_dir, "S2-02", "priv-bot-2",
+        "--owns-paths", "src/pkg/secret_file.py",
+        "--worktree", str(wt4), "--branch", "feat/c4",
+    )
+    d_priv = json.loads(p_priv.stdout)
+    cards_seen = {ov["card"] for ov in d_priv["overlaps"]}
+    assert "EPIC_001_PUB/S1-01" in cards_seen
+    assert "S2-01" in cards_seen
+
+
+def test_mcp_sidecar_scope_map_defense_in_depth_redacts_overlaps_and_warnings(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    pub_dir, pub_ep = _create_epic(repo, "EPIC_001_PUB")
+    side_dir, side_ep = _create_epic(repo, "EPIC_002_SID")
+    _create_card(side_ep, "S4-01", owns_paths=["src/shared.py"])
+    _create_card(pub_ep, "S1-01", owns_paths=["src/shared.py"])
+
+    # Mark EPIC_002_SID/S4-01 as local_private strictly via .cns-local sidecar scope map
+    local_dir = repo / ".cns-local"
+    local_dir.mkdir(parents=True, exist_ok=True)
+    (local_dir / "storage_scopes_default.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "scopes": {
+                    "specs/EPIC_002_SID/_cns/work/S4-01.md": "local_private",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    wt1 = tmp_path / "s_wt1"
+    wt2 = tmp_path / "s_wt2"
+    _git(repo, "worktree", "add", "-b", "feat/s1", str(wt1))
+    _git(repo, "worktree", "add", "-b", "feat/s2", str(wt2))
+
+    epic.claim_card(
+        side_ep, "S4-01", agent="side-holder",
+        owns_paths=["src/shared.py"],
+        worktree=str(wt1), branch="feat/s1",
+    )
+
+    srv = cns_mcp.EosMcpServer(repo_root=repo, profile="full")
+    res = cns_mcp._tool_claim(
+        srv,
+        {
+            "card_id": "S1-01",
+            "epic": "EPIC_001_PUB",
+            "agent": "pub-holder",
+            "owns_paths": ["src/shared.py"],
+            "worktree": str(wt2),
+            "branch": "feat/s2",
+        },
+    )
+    assert res["ok"] is True
+    assert res["overlaps"] == []
+    blob = json.dumps(res)
+    for forbidden in ("EPIC_002_SID", "S4-01", "side-holder"):
+        assert forbidden not in blob, f"leaked {forbidden!r} in {blob}"
+    assert any("details redacted" in w for w in res["warnings"])
+
+
+def test_direct_viewer_scope_redacts_repo_private_overlap(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    _ep_dir, ep = _create_epic(repo, "EPIC_001_RPR", visibility="repo_private")
+    _create_card(ep, "S1-01", owns_paths=["src/shared.py"])
+    _create_card(ep, "S1-02", owns_paths=["src/shared.py"])
+
+    wt1 = tmp_path / "v_wt1"
+    wt2 = tmp_path / "v_wt2"
+    _git(repo, "worktree", "add", "-b", "feat/v1", str(wt1))
+    _git(repo, "worktree", "add", "-b", "feat/v2", str(wt2))
+
+    epic.claim_card(ep, "S1-01", agent="holder-1", owns_paths=["src/shared.py"], worktree=str(wt1), branch="feat/v1")
+
+    w_out: list[str] = []
+    o_out: list[dict[str, object]] = []
+    pub_viewer = cns_storage.ViewerContext.public_only()
+    epic.claim_card(
+        ep,
+        "S1-02",
+        agent="holder-2",
+        owns_paths=["src/shared.py"],
+        worktree=str(wt2),
+        branch="feat/v2",
+        warnings_out=w_out,
+        overlaps_out=o_out,
+        viewer=pub_viewer,
+    )
+    assert o_out == []
+    joined = " ".join(w_out)
+    assert "S1-01" not in joined
+    assert "holder-1" not in joined
+    assert "src/shared.py" not in joined
+    assert "details redacted" in joined

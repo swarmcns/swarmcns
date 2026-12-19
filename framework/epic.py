@@ -8679,10 +8679,12 @@ def _count_active_local_claims(
     return count
 
 
-def _sibling_card_is_in_progress(board_root: Path, other_uid: str) -> bool:
-    """Return True only when cross-epic sibling card ``other_uid`` has ``status == 'in_progress'``."""
+def _resolve_sibling_card_for_overlap(
+    board_root: Path, other_uid: str
+) -> tuple[bool, Path | None, Path | None, "Card | None"]:
+    """Resolve ``(is_in_progress, ep_dir, card_file, parsed_card)`` for cross-epic sibling ``other_uid``."""
     if "/" not in other_uid:
-        return True
+        return True, None, None, None
     ep_name, other_cid = other_uid.split("/", 1)
     ep_dir = find_epic_folder(board_root, ep_name)
     if ep_dir is None:
@@ -8691,14 +8693,170 @@ def _sibling_card_is_in_progress(board_root: Path, other_uid: str) -> bool:
                 ep_dir = ep_obj.root
                 break
     if ep_dir is None:
-        return True
+        return True, None, None, None
     card_file = cns_config.resolve_epic_meta_dir(ep_dir) / "work" / f"{other_cid}.md"
     if not card_file.is_file():
-        return False
+        return False, ep_dir, card_file, None
     parsed = parse_card(card_file)
     if parsed.error:
+        return True, ep_dir, card_file, parsed
+    return parsed.status == "in_progress", ep_dir, card_file, parsed
+
+
+def _sibling_card_is_in_progress(board_root: Path, other_uid: str) -> bool:
+    """Return True only when cross-epic sibling card ``other_uid`` has ``status == 'in_progress'``."""
+    in_prog, _ep_dir, _card_file, _parsed = _resolve_sibling_card_for_overlap(board_root, other_uid)
+    return in_prog
+
+
+def _effective_claim_card_scope(
+    board_root: Path | None,
+    ep_root: Path | None,
+    card_obj: "Card | None",
+    *,
+    card_path: Path | None = None,
+) -> str:
+    """Compute canonical monotonic scope for overlap disclosure (lazy SPI import; fail-closed)."""
+    cs = _storage_spi()
+    if __package__:
+        from . import cns_storage_git as _csg
+    else:
+        import cns_storage_git as _csg
+    if ep_root is None:
+        return cs.SCOPE_LOCAL_PRIVATE
+    try:
+        ep_res = Path(ep_root).expanduser().resolve()
+    except OSError:
+        return cs.SCOPE_LOCAL_PRIVATE
+    rr_res: Path | None = None
+    if board_root is not None:
+        try:
+            rr_res = Path(board_root).expanduser().resolve()
+        except OSError:
+            return cs.SCOPE_LOCAL_PRIVATE
+    try:
+        if cns_config._is_private_epic_root(ep_res, repo_root=rr_res):
+            return cs.SCOPE_LOCAL_PRIVATE
+    except Exception:
+        return cs.SCOPE_LOCAL_PRIVATE
+    eff = cs.SCOPE_PUBLIC
+    eff_path = card_path or (card_obj.path if card_obj is not None else None)
+    rel_key = ""
+    if rr_res is not None:
+        target_p = Path(eff_path).expanduser().resolve() if eff_path is not None else ep_res
+        try:
+            rel_key = target_p.relative_to(rr_res).as_posix()
+        except ValueError:
+            rel_key = target_p.as_posix()
+    elif eff_path is not None:
+        rel_key = Path(eff_path).as_posix()
+    else:
+        rel_key = ep_res.as_posix()
+    if rel_key:
+        eff = _clamp_monotonic_scope(
+            eff,
+            _csg._default_scope_for_rel(rel_key, cs.SCOPE_PUBLIC),
+            cs_mod=cs,
+            csg_mod=_csg,
+        )
+        if eff == cs.SCOPE_LOCAL_PRIVATE:
+            return eff
+        eff = _clamp_monotonic_scope(
+            eff,
+            _infer_epic_and_stream_scope_floor(rel_key, cs_mod=cs, csg_mod=_csg, repo_root=rr_res),
+            cs_mod=cs,
+            csg_mod=_csg,
+        )
+        if eff == cs.SCOPE_LOCAL_PRIVATE:
+            return eff
+    if card_obj is not None:
+        if getattr(card_obj, "read_state", "readable") in ("locked", "redacted") or card_obj.error:
+            return cs.SCOPE_LOCAL_PRIVATE
+        meta = getattr(card_obj, "meta", None)
+        if isinstance(meta, dict):
+            eff = _clamp_monotonic_scope(
+                eff,
+                _stream_entry_scope_floor(meta, cs_mod=cs, csg_mod=_csg),
+                cs_mod=cs,
+                csg_mod=_csg,
+            )
+            if eff == cs.SCOPE_LOCAL_PRIVATE:
+                return eff
+        card_stream = card_obj.opt("stream")
+        if card_stream and rr_res is not None:
+            try:
+                ss = cns_config.resolve_stream_settings(card_stream, repo_root=rr_res)
+                if isinstance(ss, dict):
+                    eff = _clamp_monotonic_scope(
+                        eff,
+                        _stream_entry_scope_floor(ss, cs_mod=cs, csg_mod=_csg),
+                        cs_mod=cs,
+                        csg_mod=_csg,
+                    )
+            except Exception:
+                return cs.SCOPE_LOCAL_PRIVATE
+    if eff_path is not None:
+        try:
+            cp = Path(eff_path)
+            if cp.is_symlink():
+                return cs.SCOPE_LOCAL_PRIVATE
+            if cp.is_file():
+                base_dir = rr_res if (rr_res is not None and rel_key and not Path(rel_key).is_absolute()) else cp.parent
+                lkey = rel_key if (rr_res is not None and rel_key and not Path(rel_key).is_absolute()) else cp.name
+                posix_store = _csg.GitPlainStore(base_dir)
+                posix_ref = cs.ObjRef(
+                    backend=cs.DEFAULT_BACKEND,
+                    mount=cs.DEFAULT_MOUNT,
+                    logical_key=lkey,
+                )
+                disk_res = posix_store.read(posix_ref, viewer=cs.ViewerContext.local_cli())
+                if isinstance(disk_res, (cs.Locked, cs.Redacted)):
+                    return _clamp_monotonic_scope(
+                        eff,
+                        getattr(disk_res, "scope_id", None) or cs.SCOPE_LOCAL_PRIVATE,
+                        cs_mod=cs,
+                        csg_mod=_csg,
+                    )
+                if isinstance(disk_res, cs.Readable):
+                    sc_attr = getattr(disk_res, "scope_id", None)
+                    if sc_attr:
+                        eff = _clamp_monotonic_scope(eff, sc_attr, cs_mod=cs, csg_mod=_csg)
+                    fm_sc = _csg._infer_front_matter_scope(lkey, disk_res.as_bytes())
+                    if fm_sc is not None:
+                        eff = _clamp_monotonic_scope(eff, fm_sc, cs_mod=cs, csg_mod=_csg)
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+            return _clamp_monotonic_scope(
+                eff,
+                getattr(exc, "scope_id", None) or cs.SCOPE_LOCAL_PRIVATE,
+                cs_mod=cs,
+                csg_mod=_csg,
+            )
+        except Exception:
+            return cs.SCOPE_LOCAL_PRIVATE
+    return eff
+
+
+def _can_disclose_overlap_card(
+    claiming_scope: str,
+    other_scope: str,
+    viewer: Any = None,
+) -> bool:
+    """Return True only when PRIV-06 and viewer scope allow disclosing ``other_scope`` to ``claiming_scope``."""
+    cs = _storage_spi()
+    claim_sc = cs.normalize_scope_id(claiming_scope)
+    other_sc = cs.normalize_scope_id(other_scope)
+    if viewer is not None and not viewer.can_see(other_sc):
+        return False
+    if other_sc == cs.SCOPE_PUBLIC:
         return True
-    return parsed.status == "in_progress"
+    if claim_sc == cs.SCOPE_PUBLIC:
+        return False
+    if other_sc == cs.SCOPE_REPO_PRIVATE:
+        return claim_sc in (cs.SCOPE_REPO_PRIVATE, cs.SCOPE_LOCAL_PRIVATE)
+    if other_sc == cs.SCOPE_LOCAL_PRIVATE:
+        return claim_sc == cs.SCOPE_LOCAL_PRIVATE
+    # Isolated scope (mount:*, tenant:*, stream:*, etc.): same scope only.
+    return claim_sc == other_sc
 
 
 def _profile_has_quota_cap(profile: dict[str, Any] | None) -> bool:
@@ -8854,6 +9012,8 @@ def claim_card(
     autonomous: bool = False,
     force: bool = False,
     warnings_out: list[str] | None = None,
+    overlaps_out: list[dict[str, Any]] | None = None,
+    viewer: Any = None,
     lease_provider: Any = None,
     mount_id: str = "default",
     claim_ttl_s: int = 1800,
@@ -9838,6 +9998,52 @@ def claim_card(
                                 warnings_out.append(warn_msg)
                             print(warn_msg, file=sys.stderr)
 
+                        def _emit_claim_overlap(
+                            *,
+                            claimed_path: str,
+                            other_path: str,
+                            other_card: str,
+                            holder: str,
+                            kind: str,
+                            other_epic: str | None = None,
+                        ) -> None:
+                            if overlaps_out is None:
+                                return
+                            entry: dict[str, Any] = {
+                                "path": str(claimed_path),
+                                "other_path": str(other_path),
+                                "card": str(other_card),
+                                "holder": str(holder),
+                                "kind": str(kind),
+                            }
+                            if other_epic:
+                                entry["epic"] = str(other_epic)
+                            overlaps_out.append(entry)
+
+                        _claiming_scope_cache: list[str] = []
+
+                        def _get_claiming_scope() -> str:
+                            if not _claiming_scope_cache:
+                                _claiming_scope_cache.append(
+                                    _effective_claim_card_scope(
+                                        board_root,
+                                        target_epic.root,
+                                        card,
+                                        card_path=path,
+                                    )
+                                )
+                            return _claiming_scope_cache[0]
+
+                        _redacted_warn_emitted = False
+
+                        def _emit_redacted_overlap_warn() -> None:
+                            nonlocal _redacted_warn_emitted
+                            if not _redacted_warn_emitted:
+                                _redacted_warn_emitted = True
+                                _emit_claim_warn(
+                                    f"WARN: {card_id} overlaps an active restricted claim (details redacted for privacy/scope)."
+                                )
+
                         for other_id, other in sorted(all_cards.items()):
                             if other_id == card_id or other.error or not is_card_claimed(other):
                                 continue
@@ -9854,18 +10060,42 @@ def claim_card(
                             )
                             blocking_ov = list(_ov_info.get("hard_overlaps") or [])
                             additive_ov = list(_ov_info.get("shared_additive_warnings") or [])
+                            if not additive_ov and not blocking_ov:
+                                continue
+                            _other_scope = _effective_claim_card_scope(
+                                board_root,
+                                target_epic.root,
+                                other,
+                                card_path=other.path,
+                            )
+                            _can_disclose = _can_disclose_overlap_card(
+                                _get_claiming_scope(),
+                                _other_scope,
+                                viewer=viewer,
+                            )
                             if additive_ov:
-                                add_desc = ", ".join(
-                                    (
-                                        w["path_a"]
-                                        if w.get("path_a") == w.get("path_b")
-                                        else f"{w.get('path_a', '')} <-> {w.get('path_b', '')}"
+                                if _can_disclose:
+                                    add_desc = ", ".join(
+                                        (
+                                            w["path_a"]
+                                            if w.get("path_a") == w.get("path_b")
+                                            else f"{w.get('path_a', '')} <-> {w.get('path_b', '')}"
+                                        )
+                                        for w in additive_ov[:5]
                                     )
-                                    for w in additive_ov[:5]
-                                )
-                                _emit_claim_warn(
-                                    f"WARN: {card_id} shares additive hub path(s) with active card {other_id} ({other_holder}): {add_desc}."
-                                )
+                                    _emit_claim_warn(
+                                        f"WARN: {card_id} shares additive hub path(s) with active card {other_id} ({other_holder}): {add_desc}."
+                                    )
+                                    for w in additive_ov:
+                                        _emit_claim_overlap(
+                                            claimed_path=str(w.get("path_a", "")),
+                                            other_path=str(w.get("path_b", "")),
+                                            other_card=other_id,
+                                            holder=other_holder,
+                                            kind="shared_additive",
+                                        )
+                                else:
+                                    _emit_redacted_overlap_warn()
                             if not blocking_ov:
                                 continue
                             overlaps = blocking_ov
@@ -9874,24 +10104,50 @@ def claim_card(
                             )
                             same_tree = _same_working_tree(effective_wt, other.opt("worktree"), target_epic.repo_root)
                             if same_tree and not allow_overlap:
+                                if _can_disclose:
+                                    raise CardClaimedError(
+                                        card_id,
+                                        other_holder,
+                                        f"Card {card_id} owns_paths overlaps active card {other_id} (claimed by {other_holder}) "
+                                        f"on the same working tree: {overlap_desc}. Use an isolated `git worktree` (--worktree / --branch), "
+                                        f"wait for {other_id} to release, or pass --allow-overlap explicitly.",
+                                    )
                                 raise CardClaimedError(
                                     card_id,
-                                    other_holder,
-                                    f"Card {card_id} owns_paths overlaps active card {other_id} (claimed by {other_holder}) "
-                                    f"on the same working tree: {overlap_desc}. Use an isolated `git worktree` (--worktree / --branch), "
-                                    f"wait for {other_id} to release, or pass --allow-overlap explicitly.",
+                                    "restricted",
+                                    f"Card {card_id} owns_paths overlaps an active restricted claim on the same working tree "
+                                    f"(details redacted for privacy/scope). Use an isolated `git worktree` (--worktree / --branch) "
+                                    f"or pass --allow-overlap explicitly.",
                                 )
                             if not same_tree and enforce_across_worktrees and not allow_overlap:
+                                if _can_disclose:
+                                    raise CardClaimedError(
+                                        card_id,
+                                        other_holder,
+                                        f"Card {card_id} owns_paths overlaps active card {other_id} (claimed by {other_holder}) "
+                                        f"under strict_path_locks: {overlap_desc}. Wait for {other_id} to release or pass --allow-overlap.",
+                                    )
                                 raise CardClaimedError(
                                     card_id,
-                                    other_holder,
-                                    f"Card {card_id} owns_paths overlaps active card {other_id} (claimed by {other_holder}) "
-                                    f"under strict_path_locks: {overlap_desc}. Wait for {other_id} to release or pass --allow-overlap.",
+                                    "restricted",
+                                    f"Card {card_id} owns_paths overlaps an active restricted claim under strict_path_locks "
+                                    f"(details redacted for privacy/scope). Pass --allow-overlap if intentional.",
                                 )
-                            _emit_claim_warn(
-                                f"WARN: {card_id} owns_paths overlaps active card {other_id} ({other_holder}): {overlap_desc} "
-                                f"(allowed in separate worktree; set strict_path_locks: true or --strict-paths to hard-refuse)."
-                            )
+                            if _can_disclose:
+                                _emit_claim_warn(
+                                    f"WARN: {card_id} owns_paths overlaps active card {other_id} ({other_holder}): {overlap_desc} "
+                                    f"(allowed in separate worktree; set strict_path_locks: true or --strict-paths to hard-refuse)."
+                                )
+                                for a, b in overlaps:
+                                    _emit_claim_overlap(
+                                        claimed_path=a,
+                                        other_path=b,
+                                        other_card=other_id,
+                                        holder=other_holder,
+                                        kind="cross_worktree",
+                                    )
+                            else:
+                                _emit_redacted_overlap_warn()
                         # Cross-epic active claim owns_paths check (serialized by outer _repo_claim_lock, zero nested board_lock)
                         for other_uid, other_holder, other_owns in _eos_board._scan_active_card_path_owners(board_root):
                             if other_uid == card_uid or other_uid.startswith(f"{target_epic.name}/"):
@@ -9904,38 +10160,87 @@ def claim_card(
                                 shared_additive_paths=_shared_additive,
                             )
                             x_additive = list(_xov_info.get("shared_additive_warnings") or [])
-                            if x_additive and _sibling_card_is_in_progress(board_root, other_uid):
-                                xadd_desc = ", ".join(
-                                    (
-                                        w["path_a"]
-                                        if w.get("path_a") == w.get("path_b")
-                                        else f"{w.get('path_a', '')} <-> {w.get('path_b', '')}"
-                                    )
-                                    for w in x_additive[:5]
-                                )
-                                _emit_claim_warn(
-                                    f"WARN: {card_id} shares additive hub path(s) with cross-epic active card {other_uid} ({other_holder}): {xadd_desc}."
-                                )
                             overlaps = list(_xov_info.get("hard_overlaps") or [])
-                            if not overlaps:
+                            if not x_additive and not overlaps:
                                 continue
-                            if not _sibling_card_is_in_progress(board_root, other_uid):
+                            _sib_in_prog, _sib_ep_dir, _sib_card_file, _sib_card = _resolve_sibling_card_for_overlap(
+                                board_root, other_uid
+                            )
+                            if not _sib_in_prog:
+                                continue
+                            _x_other_scope = _effective_claim_card_scope(
+                                board_root,
+                                _sib_ep_dir,
+                                _sib_card,
+                                card_path=_sib_card_file,
+                            )
+                            _x_can_disclose = _can_disclose_overlap_card(
+                                _get_claiming_scope(),
+                                _x_other_scope,
+                                viewer=viewer,
+                            )
+                            _x_epic_name = other_uid.split("/", 1)[0] if "/" in other_uid else None
+                            if x_additive:
+                                if _x_can_disclose:
+                                    xadd_desc = ", ".join(
+                                        (
+                                            w["path_a"]
+                                            if w.get("path_a") == w.get("path_b")
+                                            else f"{w.get('path_a', '')} <-> {w.get('path_b', '')}"
+                                        )
+                                        for w in x_additive[:5]
+                                    )
+                                    _emit_claim_warn(
+                                        f"WARN: {card_id} shares additive hub path(s) with cross-epic active card {other_uid} ({other_holder}): {xadd_desc}."
+                                    )
+                                    for w in x_additive:
+                                        _emit_claim_overlap(
+                                            claimed_path=str(w.get("path_a", "")),
+                                            other_path=str(w.get("path_b", "")),
+                                            other_card=other_uid,
+                                            holder=other_holder,
+                                            kind="shared_additive",
+                                            other_epic=_x_epic_name,
+                                        )
+                                else:
+                                    _emit_redacted_overlap_warn()
+                            if not overlaps:
                                 continue
                             overlap_desc = ", ".join(
                                 a if a == b else f"{a} <-> {b}" for a, b in overlaps[:5]
                             )
                             if (same_primary or enforce_across_worktrees) and not allow_overlap:
+                                if _x_can_disclose:
+                                    raise CardClaimedError(
+                                        card_id,
+                                        other_holder,
+                                        f"Card {card_id} owns_paths overlaps cross-epic active card {other_uid} "
+                                        f"(claimed by {other_holder}): {overlap_desc}. Use an isolated worktree, wait for release, "
+                                        f"or pass --allow-overlap explicitly.",
+                                    )
                                 raise CardClaimedError(
                                     card_id,
-                                    other_holder,
-                                    f"Card {card_id} owns_paths overlaps cross-epic active card {other_uid} "
-                                    f"(claimed by {other_holder}): {overlap_desc}. Use an isolated worktree, wait for release, "
+                                    "restricted",
+                                    f"Card {card_id} owns_paths overlaps an active restricted claim "
+                                    f"(details redacted for privacy/scope). Use an isolated worktree "
                                     f"or pass --allow-overlap explicitly.",
                                 )
-                            _emit_claim_warn(
-                                f"WARN: {card_id} owns_paths overlaps cross-epic active card {other_uid} ({other_holder}): {overlap_desc} "
-                                f"(allowed in separate worktree; set strict_path_locks: true or --strict-paths to hard-refuse)."
-                            )
+                            if _x_can_disclose:
+                                _emit_claim_warn(
+                                    f"WARN: {card_id} owns_paths overlaps cross-epic active card {other_uid} ({other_holder}): {overlap_desc} "
+                                    f"(allowed in separate worktree; set strict_path_locks: true or --strict-paths to hard-refuse)."
+                                )
+                                for a, b in overlaps:
+                                    _emit_claim_overlap(
+                                        claimed_path=a,
+                                        other_path=b,
+                                        other_card=other_uid,
+                                        holder=other_holder,
+                                        kind="cross_worktree",
+                                        other_epic=_x_epic_name,
+                                    )
+                            else:
+                                _emit_redacted_overlap_warn()
                         # Fast pre-check against active path reservations in .eos-board/reservations.json
                         res_hits = _eos_board.find_conflicting_path_reservations(
                             board_root,
@@ -30247,6 +30552,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.cmd == "claim":
             claim_warnings: list[str] = []
+            claim_overlaps: list[dict[str, Any]] = []
             path = claim_card(
                 epic,
                 args.id,
@@ -30272,6 +30578,7 @@ def main(argv: list[str] | None = None) -> int:
                 stream=args.stream,
                 force=bool(getattr(args, "force", False)),
                 warnings_out=claim_warnings,
+                overlaps_out=claim_overlaps,
             )
             if getattr(args, "as_json", False):
                 c_obj = parse_card(path)
@@ -30282,6 +30589,7 @@ def main(argv: list[str] | None = None) -> int:
                     "status": c_obj.status,
                     "claim_epoch": card_claim_epoch(c_obj),
                     "path": shared_epic.display(path),
+                    "overlaps": list(claim_overlaps),
                 }
                 if claim_warnings:
                     payload["warnings"] = list(claim_warnings)

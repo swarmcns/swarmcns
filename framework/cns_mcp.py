@@ -6107,10 +6107,15 @@ def _tool_claim(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
         "stream": args.get("stream"),
     }
     claim_warnings: list[str] = []
+    claim_overlaps: list[dict[str, Any]] = []
     sig = inspect.signature(epic_mod.claim_card)
     has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
     if "warnings_out" in sig.parameters or has_varkw:
         claim_kwargs["warnings_out"] = claim_warnings
+    if "overlaps_out" in sig.parameters or has_varkw:
+        claim_kwargs["overlaps_out"] = claim_overlaps
+    if "viewer" in sig.parameters or has_varkw:
+        claim_kwargs["viewer"] = eff_viewer_claim
     model_family = str(args.get("model_family") or "").strip() or None
     if model_family is not None:
         if "model_family" in sig.parameters or has_varkw:
@@ -6162,8 +6167,116 @@ def _tool_claim(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     recorded_family = claimed_card.opt("writer_model_family") or model_family
     if recorded_family:
         out["writer_model_family"] = recorded_family
-    if claim_warnings:
-        out["warnings"] = list(claim_warnings)
+    filtered_overlaps: list[dict[str, Any]] = []
+    filtered_warnings: list[str] = []
+    if claim_overlaps or claim_warnings:
+        redacted_msg = f"WARN: {claimed_card.id} overlaps an active restricted claim (details redacted for privacy/scope)."
+        try:
+            cs_cl = streams_mod._storage_spi()
+            oos_ep_names, oos_rel_prefixes, oos_card_uids, oos_only_cids = _collect_out_of_scope_for_viewer(
+                server.repo_root, eff_viewer_claim
+            )
+            oos_ep_names = set(oos_ep_names)
+            oos_rel_prefixes = list(oos_rel_prefixes)
+            oos_card_uids = set(oos_card_uids)
+            oos_only_cids = set(oos_only_cids)
+            sidecar_map_cl, sidecar_ok_cl = _load_sidecar_scope_map(server.repo_root)
+            priv_ids_cl, priv_rels_cl, _ = _collect_private_epic_scope(server.repo_root)
+            _ep_priv_cl, ep_scope_cl = _epic_scope_info(
+                server.repo_root,
+                ep,
+                private_epic_ids=priv_ids_cl,
+                private_rel_prefixes=priv_rels_cl,
+                sidecar_map=sidecar_map_cl,
+                sidecar_ok=sidecar_ok_cl,
+            )
+            claim_card_priv_cl = (ep_scope_cl == cs_cl.SCOPE_LOCAL_PRIVATE) or _card_has_local_private_policy(
+                claimed_card.meta, server.repo_root, epic_root=ep.root
+            )
+            claim_scope_cl = _derive_effective_card_scope(
+                claimed_card.meta,
+                ep_scope_cl,
+                card_private=claim_card_priv_cl,
+                repo_root=server.repo_root,
+                ep=ep,
+                card_id=claimed_card.id,
+                card=claimed_card,
+                sidecar_map=sidecar_map_cl,
+                sidecar_ok=sidecar_ok_cl,
+            )
+            if claim_scope_cl != cs_cl.SCOPE_LOCAL_PRIVATE:
+                if claim_scope_cl == cs_cl.SCOPE_PUBLIC:
+                    claim_viewer_cl = cs_cl.ViewerContext.public_only()
+                elif claim_scope_cl == cs_cl.SCOPE_REPO_PRIVATE:
+                    claim_viewer_cl = cs_cl.ViewerContext.create(
+                        "claim_priv06",
+                        visible=frozenset({cs_cl.SCOPE_PUBLIC, cs_cl.SCOPE_REPO_PRIVATE}),
+                    )
+                else:
+                    claim_viewer_cl = cs_cl.ViewerContext.create(
+                        "claim_priv06",
+                        visible=frozenset({cs_cl.SCOPE_PUBLIC, claim_scope_cl}),
+                    )
+                c_ep, c_rel, c_uids, c_cids = _collect_out_of_scope_for_viewer(
+                    server.repo_root, claim_viewer_cl
+                )
+                oos_ep_names.update(c_ep)
+                for p in c_rel:
+                    if p not in oos_rel_prefixes:
+                        oos_rel_prefixes.append(p)
+                oos_card_uids.update(c_uids)
+                oos_only_cids.update(c_cids)
+            dropped_overlaps: list[dict[str, Any]] = []
+            for ov in claim_overlaps:
+                if not isinstance(ov, dict):
+                    continue
+                ov_card = str(ov.get("card") or "")
+                ov_epic = str(ov.get("epic") or "")
+                ov_path = str(ov.get("path") or "")
+                ov_other_path = str(ov.get("other_path") or "")
+                is_oos = (
+                    (ov_epic and _is_private_path_or_epic_ref(ov_epic, oos_ep_names, oos_rel_prefixes))
+                    or ov_card in oos_card_uids
+                    or ov_card in oos_only_cids
+                    or (ov_card and _is_private_path_or_epic_ref(ov_card, oos_ep_names, oos_rel_prefixes))
+                    or (ov_other_path and _is_private_path_or_epic_ref(ov_other_path, oos_ep_names, oos_rel_prefixes))
+                    or (ov_path and _is_private_path_or_epic_ref(ov_path, oos_ep_names, oos_rel_prefixes))
+                )
+                if is_oos:
+                    dropped_overlaps.append(ov)
+                else:
+                    filtered_overlaps.append(dict(ov))
+            dropped_terms = [
+                str(t).strip()
+                for ov in dropped_overlaps
+                for t in (ov.get("card"), ov.get("epic"), ov.get("holder"), ov.get("other_path"))
+                if str(t or "").strip()
+            ]
+            saw_redacted = False
+            for w in claim_warnings:
+                if w == redacted_msg:
+                    if not saw_redacted:
+                        saw_redacted = True
+                        filtered_warnings.append(redacted_msg)
+                elif _text_mentions_out_of_scope_card(
+                    w,
+                    oos_ep_names,
+                    oos_rel_prefixes,
+                    oos_card_uids,
+                    oos_only_cids,
+                    extra_terms=dropped_terms,
+                ):
+                    if not saw_redacted:
+                        saw_redacted = True
+                        filtered_warnings.append(redacted_msg)
+                else:
+                    filtered_warnings.append(w)
+        except Exception:  # noqa: BLE001 — fail closed on scope-evaluation errors
+            filtered_overlaps = []
+            filtered_warnings = [redacted_msg] if (claim_overlaps or claim_warnings) else []
+    out["overlaps"] = filtered_overlaps
+    if filtered_warnings:
+        out["warnings"] = filtered_warnings
     return out
 
 
