@@ -78,16 +78,20 @@ def _resolve_store_and_ref(
     return reg.get_provider(ref.mount), ref
 
 
-def _store_is_git_capable(store: Any = None) -> bool:
+def _store_is_git_capable(store: Any = None, repo_root: Path | str | None = None) -> bool:
     if store is None:
-        return True
+        if repo_root is None:
+            return True
+        store = _storage_spi().StoreRegistry.for_repo(Path(repo_root).expanduser().resolve()).get_provider()
     caps = store.capabilities()
     return bool(caps.supports_git_history) and bool(caps.posix_path_backed)
 
 
-def _store_is_posix(store: Any = None) -> bool:
+def _store_is_posix(store: Any = None, repo_root: Path | str | None = None) -> bool:
     if store is None:
-        return True
+        if repo_root is None:
+            return True
+        store = _storage_spi().StoreRegistry.for_repo(Path(repo_root).expanduser().resolve()).get_provider()
     return bool(store.capabilities().posix_path_backed)
 
 
@@ -2486,15 +2490,16 @@ def _write_audit_report(
     store: Any = None,
 ) -> Path | str:
     cs = _storage_spi()
-    if store is not None and not _store_is_posix(store) and output_path is None:
-        caps = store.capabilities()
-        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    if not _store_is_posix(eff_store) and output_path is None:
+        caps = eff_store.capabilities()
+        mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
         ref = cs.ObjRef(
             backend=caps.backend_id,
             mount=mount_id,
             logical_key=f".cns-local/publish_audit_{_utc_stamp()}.md",
         )
-        store.write_cas(
+        eff_store.write_cas(
             ref,
             markdown,
             expected_version=cs.UNCONDITIONAL,
@@ -2608,7 +2613,7 @@ def run_publish_audit(
     exc_path = Path(exceptions_path).expanduser().resolve() if exceptions_path is not None else None
     collector = _FindingCollector()
 
-    git_capable = _store_is_git_capable(store)
+    git_capable = _store_is_git_capable(store, root)
     if git_capable:
         is_git, tracked_files, staged_files = cns_privacy._git_tracked_and_staged_files(root)
     else:

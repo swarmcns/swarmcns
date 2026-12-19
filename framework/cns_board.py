@@ -1208,13 +1208,22 @@ def _resolve_board_registry(root: Path, registry: Any = None) -> Any:
 
 
 def _has_configured_storage_mounts(root: Path) -> bool:
-    """Return True iff repo config declares explicit ``storage.mounts`` (zero sqlite3/SPI import)."""
+    """Return True iff repo config declares explicit non-default backend or ``storage.mounts`` (zero sqlite3/SPI import)."""
     cfg = _load_repo_cfg(root)
     storage_cfg = cfg.get("storage")
     if not isinstance(storage_cfg, dict):
         return False
+    default_backend = str(
+        storage_cfg.get("default_backend") or storage_cfg.get("backend") or ""
+    ).strip()
+    if default_backend and default_backend != "git_plain":
+        return True
     mounts = storage_cfg.get("mounts")
-    return isinstance(mounts, dict) and bool(mounts)
+    if isinstance(mounts, dict):
+        return bool(mounts)
+    if isinstance(mounts, list):
+        return any(isinstance(m, dict) and bool(str(m.get("mount_id") or m.get("id") or "").strip()) for m in mounts)
+    return False
 
 
 def _read_scoped_board_events(

@@ -861,12 +861,13 @@ def audit_backlog_hygiene(
     policy = cns_privacy.load_privacy_policy(root)
     configured_streams = cns_privacy._load_all_configured_streams(root)
 
-    is_non_posix = store is not None and not store.capabilities().posix_path_backed
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    is_non_posix = not bool(eff_store.capabilities().posix_path_backed)
     non_posix_cards_by_epic: dict[str, dict[str, Any]] = {}
     non_posix_status_by_epic: dict[str, str] = {}
     if is_non_posix:
         all_epics, non_posix_cards_by_epic, non_posix_status_by_epic = _discover_epics_and_cards_non_posix(
-            store,
+            eff_store,
             root=root,
             em=em,
             viewer=eff_viewer,
@@ -907,12 +908,26 @@ def audit_backlog_hygiene(
             cards = non_posix_cards_by_epic.get(ep.name) or {}
             ep_status_val = non_posix_status_by_epic.get(ep.name, "")
         else:
-            cards, _load_errs = em.load_cards(ep)
+            cards, _load_errs = em.load_cards(ep, store=eff_store, viewer=eff_viewer)
             ep_status_val = cns_backlog._read_epic_status(ep, em)
         pub_cards: dict[str, Any] = {}
         priv_cards: dict[str, Any] = {}
 
         for cid, c in cards.items():
+            c_read_state = str(getattr(c, "read_state", "readable") or "readable")
+            if c_read_state in ("locked", "redacted"):
+                continue
+            c_scope = str(
+                getattr(c, "scope_id", None)
+                or (c.meta.get("scope_id") if isinstance(getattr(c, "meta", None), dict) else None)
+                or ""
+            ).strip()
+            if c_scope:
+                try:
+                    if not eff_viewer.can_see(cs.validate_scope_id(c_scope)):
+                        continue
+                except ValueError:
+                    continue
             if c.error:
                 continue
             c_is_priv = cns_backlog._is_card_in_private_partition(

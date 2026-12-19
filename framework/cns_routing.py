@@ -468,7 +468,8 @@ def _assert_safe_non_repo_path(candidate: Path, *, label: str) -> Path:
 
 
 def _is_git_tracked(root: Path, candidate: Path, *, store: Any = None) -> bool:
-    if store is not None and not bool(store.capabilities().supports_git_history):
+    eff_store = store if store is not None else _storage_spi().StoreRegistry.for_repo(root).get_provider()
+    if not bool(eff_store.capabilities().supports_git_history):
         return False
     try:
         rel = candidate.resolve().relative_to(root.resolve()).as_posix()

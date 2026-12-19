@@ -1606,7 +1606,7 @@ class StoreRegistry:
         *,
         repo_root: Path | str | None = None,
         mount: str = DEFAULT_MOUNT,
-        backend: str = DEFAULT_BACKEND,
+        backend: str | None = None,
         for_write: bool = False,
     ) -> ObjRef:
         if isinstance(path_or_uri, ObjRef):
@@ -1618,9 +1618,48 @@ class StoreRegistry:
                 return ObjRef.from_uri(path_or_uri)
 
         validate_mount_id(mount)
+        raw_path = Path(path_or_uri)
+        base_root: Path | None = Path(repo_root) if repo_root is not None else None
+
+        if backend is None and self_or_none is not None:
+            if mount == DEFAULT_MOUNT and raw_path.is_absolute():
+                posix_candidates: list[tuple[int, int, str, Path, str]] = []
+                for mid, m_reg in self_or_none._mounts.items():
+                    m_caps = m_reg.provider.capabilities()
+                    if not m_caps.posix_path_backed or m_reg.root_path is None:
+                        continue
+                    try:
+                        m_root_res = m_reg.root_path.expanduser().resolve()
+                    except OSError:
+                        continue
+                    posix_candidates.append(
+                        (-len(m_root_res.parts), 0 if mid != DEFAULT_MOUNT else 1, mid, m_reg.root_path, m_caps.backend_id)
+                    )
+                posix_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+                for _depth, _prio, mid, m_root, m_backend in posix_candidates:
+                    matched = False
+                    for anchor in (m_root.expanduser(), m_root.expanduser().resolve()):
+                        try:
+                            raw_path.relative_to(anchor)
+                            matched = True
+                            break
+                        except ValueError:
+                            continue
+                    if matched:
+                        mount = mid
+                        base_root = m_root
+                        backend = m_backend
+                        break
+            if backend is None:
+                if self_or_none.has_mount(mount):
+                    backend = self_or_none.get_mount(mount).provider.capabilities().backend_id
+                else:
+                    backend = DEFAULT_BACKEND
+        elif backend is None:
+            backend = DEFAULT_BACKEND
+
         validate_backend_id(backend)
 
-        base_root: Path | None = Path(repo_root) if repo_root is not None else None
         if base_root is None and self_or_none is not None:
             if self_or_none.has_mount(mount):
                 base_root = self_or_none.get_mount_root(mount)
@@ -1630,7 +1669,6 @@ class StoreRegistry:
             raise StorageError("repo_root is required to resolve a local path to ObjRef")
 
         base_resolved = base_root.expanduser().resolve()
-        raw_path = Path(path_or_uri)
         cand_resolved = _check_confined_lexical_path(base_root, raw_path)
         rel_posix = cand_resolved.relative_to(base_resolved).as_posix()
         if not rel_posix or rel_posix == ".":

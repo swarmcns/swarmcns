@@ -255,7 +255,8 @@ def _resolve_repo_root(repo_root: Path | str, *, store: Any = None) -> Path:
     if raw.is_symlink():
         raise HousekeepSecurityError(f"Refusing symlinked repo_root: {raw}")
     root = raw.resolve()
-    if store is not None and not store.capabilities().supports_git_history:
+    eff_store = store if store is not None else _storage_spi().StoreRegistry.for_repo(root).get_provider()
+    if not eff_store.capabilities().supports_git_history:
         return root
     try:
         return Path(cns_board.resolve_primary_repo_root(root)).resolve()
@@ -361,18 +362,19 @@ def _read_housekeep_state_unlocked(
     viewer: Any = None,
 ) -> dict[str, Any]:
     cs = _storage_spi()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
-    is_non_posix = store is not None and not store.capabilities().posix_path_backed
+    is_non_posix = not eff_store.capabilities().posix_path_backed
     state = _default_housekeep_state()
     if is_non_posix:
-        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
         ref = cs.ObjRef(
-            backend=store.capabilities().backend_id,
+            backend=eff_store.capabilities().backend_id,
             mount=mount_id,
             logical_key=".cns-local/housekeep_state.json",
         )
         try:
-            res = store.read(ref, viewer=eff_viewer)
+            res = eff_store.read(ref, viewer=eff_viewer)
         except cs.ArtifactNotFoundError:
             return state
         readable = cs.unwrap_readable(res)
@@ -428,7 +430,8 @@ def _write_housekeep_state_unlocked(
     store: Any = None,
 ) -> Path:
     cs = _storage_spi()
-    is_non_posix = store is not None and not store.capabilities().posix_path_backed
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    is_non_posix = not eff_store.capabilities().posix_path_backed
     payload = {
         "schema_version": 1,
         "last_run_epoch": state.get("last_run_epoch"),
@@ -440,13 +443,13 @@ def _write_housekeep_state_unlocked(
     }
     serialized = json.dumps(payload, indent=2, sort_keys=False) + "\n"
     if is_non_posix:
-        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
         ref = cs.ObjRef(
-            backend=store.capabilities().backend_id,
+            backend=eff_store.capabilities().backend_id,
             mount=mount_id,
             logical_key=".cns-local/housekeep_state.json",
         )
-        store.write_cas(
+        eff_store.write_cas(
             ref,
             serialized,
             expected_version=cs.UNCONDITIONAL,
@@ -695,15 +698,16 @@ def _collect_open_housekeep_fingerprints(
         default_exclude_private=bool(exclude_private),
     )
 
-    if store is not None and not store.capabilities().posix_path_backed:
-        for entry in store.list_refs("", viewer=eff_viewer, recursive=True):
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    if not eff_store.capabilities().posix_path_backed:
+        for entry in eff_store.list_refs("", viewer=eff_viewer, recursive=True):
             lkey = entry.ref.logical_key
             if not lkey.endswith(".md"):
                 continue
             parts = lkey.split("/")
             if not (len(parts) >= 3 and parts[-2] == "work" and parts[-3] in ("_cns", "_eos")):
                 continue
-            res = store.read(entry.ref, viewer=eff_viewer)
+            res = eff_store.read(entry.ref, viewer=eff_viewer)
             if not isinstance(res, cs.Readable):
                 continue
             text = res.as_text()
@@ -874,7 +878,8 @@ def run_housekeep(
     """Run SwarmCNS self-housekeeping (defaults to safe non-mutating report mode)."""
     root = _resolve_repo_root(repo_root, store=store)
     cns_storage = _import_sibling("cns_storage")
-    is_non_posix = store is not None and not store.capabilities().posix_path_backed
+    store = store if store is not None else cns_storage.StoreRegistry.for_repo(root).get_provider()
+    is_non_posix = not store.capabilities().posix_path_backed
     if viewer is None:
         eff_viewer = cns_storage.ViewerContext.from_exclude_private(bool(exclude_private))
     else:

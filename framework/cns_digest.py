@@ -67,7 +67,8 @@ def _resolve_store_and_ref(
 
 
 def _store_supports_git(repo_root: Path, store: Any = None) -> bool:
-    if store is not None and not store.capabilities().supports_git_history:
+    eff_store = store if store is not None else _storage_spi().StoreRegistry.for_repo(repo_root).get_provider()
+    if not eff_store.capabilities().supports_git_history:
         return False
     return (repo_root / ".git").exists()
 
@@ -90,8 +91,12 @@ def _read_text_spi(
     return readable.as_bytes().decode("utf-8", errors=errors)
 
 
-def _is_non_posix_store(store: Any = None) -> bool:
-    return store is not None and not store.capabilities().posix_path_backed
+def _is_non_posix_store(store: Any = None, repo_root: Path | None = None) -> bool:
+    if store is None:
+        if repo_root is None:
+            return False
+        store = _storage_spi().StoreRegistry.for_repo(repo_root).get_provider()
+    return not store.capabilities().posix_path_backed
 
 
 def _format_source_id_spi(resolved_root: Path, label: str, *, store: Any = None) -> str:
@@ -962,6 +967,7 @@ def extract_merged_pr_lessons(
     """Extract ``$0`` merged-PR, fix/revert commit, and rewind negative-memory lessons."""
     cs = _storage_spi()
     resolved_root = _resolve_repo_root(repo_root)
+    store = store if store is not None else cs.StoreRegistry.for_repo(resolved_root).get_provider()
     eff_days = _validate_days(days)
     now = _validate_now_epoch(now_epoch)
     cutoff_epoch = now - float(eff_days) * 86400.0
@@ -1139,6 +1145,7 @@ def build_weekly_digest(
     """Build a ``$0`` deterministic weekly maintainer digest strictly honoring ``PRIV-06``."""
     cs = _storage_spi()
     resolved_root = _resolve_repo_root(repo_root)
+    store = store if store is not None else cs.StoreRegistry.for_repo(resolved_root).get_provider()
     eff_days = _validate_days(days)
     now = _validate_now_epoch(now_epoch)
     cutoff_epoch = now - float(eff_days) * 86400.0
@@ -1919,6 +1926,7 @@ def build_strategy_digest(
     """Build a pull-based, bounded-token ``$0`` strategy digest strictly honoring ``PRIV-06``."""
     cs = _storage_spi()
     resolved_root = _resolve_repo_root(repo_root)
+    store = store if store is not None else cs.StoreRegistry.for_repo(resolved_root).get_provider()
     eff_days = _validate_days(days)
     eff_lines, eff_tokens = _validate_strategy_budgets(max_lines, max_tokens)
     now = _validate_now_epoch(now_epoch)

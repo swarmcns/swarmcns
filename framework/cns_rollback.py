@@ -47,17 +47,21 @@ def _leases_spi() -> Any:
     return _csl
 
 
-def _is_git_mount(store: Any | None) -> bool:
-    """Return True when ``store`` is unset (default ``git_plain``) or supports Git history + POSIX paths."""
+def _is_git_mount(store: Any | None, repo_root: Path | str | None = None) -> bool:
+    """Return True when ``store`` supports Git history + POSIX paths."""
     if store is None:
-        return True
+        if repo_root is None:
+            return True
+        store = _storage_spi().StoreRegistry.for_repo(Path(repo_root).expanduser().resolve()).get_provider()
     caps = store.capabilities()
     return bool(caps.supports_git_history and caps.posix_path_backed)
 
 
-def _is_posix_store(store: Any | None) -> bool:
+def _is_posix_store(store: Any | None, repo_root: Path | str | None = None) -> bool:
     if store is None:
-        return True
+        if repo_root is None:
+            return True
+        store = _storage_spi().StoreRegistry.for_repo(Path(repo_root).expanduser().resolve()).get_provider()
     return bool(store.capabilities().posix_path_backed)
 
 
@@ -493,11 +497,12 @@ def execute_decision_rollback(
 ) -> dict[str, Any]:
     """Execute the 6-step idempotent Causal Decision Rollback Saga (or Step 0 ``--dry-run`` preview)."""
     root = Path(repo_root).expanduser().resolve()
-    if store is not None and not _is_git_mount(store):
+    eff_store = store if store is not None else _storage_spi().StoreRegistry.for_repo(root).get_provider()
+    if not _is_git_mount(eff_store):
         return _execute_non_git_decision_rollback(
             root,
             decision_id,
-            store=store,
+            store=eff_store,
             viewer=viewer,
             snapshots=snapshots,
             changesets=changesets,
@@ -589,16 +594,17 @@ def load_rollback_saga(
     if not clean_id or "/" in clean_id or "\\" in clean_id or ".." in clean_id:
         return None
     root = Path(repo_root).expanduser().resolve()
-    if store is not None and not _is_posix_store(store):
+    eff_store = store if store is not None else _storage_spi().StoreRegistry.for_repo(root).get_provider()
+    if not _is_posix_store(eff_store):
         cs = _storage_spi()
-        caps = store.capabilities()
-        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        caps = eff_store.capabilities()
+        mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
         ref = cs.ObjRef(
             backend=caps.backend_id,
             mount=mount_id,
             logical_key=f".cns-local/rollback_sagas/{clean_id}.json",
         )
-        return _read_saga_json_nofollow(ref, repo_root=root, store=store, viewer=viewer)
+        return _read_saga_json_nofollow(ref, repo_root=root, store=eff_store, viewer=viewer)
     sagas_dir = cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local") / "rollback_sagas"
     if sagas_dir.is_symlink() or not sagas_dir.is_dir():
         return None
@@ -621,13 +627,14 @@ def list_rollback_sagas(
     cs = _storage_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
     root = Path(repo_root).expanduser().resolve()
-    if store is not None and not _is_posix_store(store):
-        entries = store.list_refs(".cns-local/rollback_sagas", viewer=eff_viewer, recursive=False)
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    if not _is_posix_store(eff_store):
+        entries = eff_store.list_refs(".cns-local/rollback_sagas", viewer=eff_viewer, recursive=False)
         out: list[dict[str, Any]] = []
         for entry in sorted(entries, key=lambda e: e.ref.logical_key):
             if not entry.ref.logical_key.endswith(".json"):
                 continue
-            rec = _read_saga_json_nofollow(entry.ref, repo_root=root, store=store, viewer=eff_viewer)
+            rec = _read_saga_json_nofollow(entry.ref, repo_root=root, store=eff_store, viewer=eff_viewer)
             if rec is not None:
                 out.append(rec)
         return out

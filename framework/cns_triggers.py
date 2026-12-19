@@ -53,9 +53,11 @@ def _leases_spi() -> Any:
     return _csl
 
 
-def _is_posix_store(store: Any) -> bool:
+def _is_posix_store(store: Any, repo_root: Path | str | None = None) -> bool:
     if store is None:
-        return True
+        if repo_root is None:
+            return True
+        store = _storage_spi().StoreRegistry.for_repo(Path(repo_root).expanduser().resolve()).get_provider()
     return bool(store.capabilities().posix_path_backed)
 
 
@@ -667,11 +669,12 @@ def _build_epics_index(
 ) -> dict[str, dict[str, str]]:
     """Build ``{epic_id: {card_id: status}}`` across discovered repo epics."""
     cs = _storage_spi()
+    root_res = repo_root.expanduser().resolve()
+    store = store if store is not None else cs.StoreRegistry.for_repo(root_res).get_provider()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
     if not _is_posix_store(store):
         idx, _ = _scan_non_posix_epics(store, eff_viewer, exclude_private=exclude_private)
         return idx
-    root_res = repo_root.expanduser().resolve()
     policy = cns_privacy.load_privacy_policy(root_res)
     configured_streams = cns_privacy._load_all_configured_streams(root_res)
     epic_dirs = _discover_epic_dirs(root_res, configured_streams, policy)
@@ -843,7 +846,8 @@ def evaluate_wake_on(
 
     eff_git_tags = git_tags
     if eff_git_tags is None and "git_tag" in wake_on:
-        if store is None or bool(store.capabilities().supports_git_history):
+        eff_store_t = store if store is not None else _storage_spi().StoreRegistry.for_repo(resolved_root).get_provider()
+        if bool(eff_store_t.capabilities().supports_git_history):
             eff_git_tags = _list_git_tags(resolved_root)
         else:
             eff_git_tags = set()
@@ -958,6 +962,7 @@ def scan_repo_wake_triggers(
     cs = _storage_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
     resolved_root = Path(repo_root).expanduser().resolve()
+    store = store if store is not None else cs.StoreRegistry.for_repo(resolved_root).get_provider()
     eff_today = today if today is not None else _local_today()
 
     epics_index: dict[str, dict[str, str]] = {}
@@ -1019,7 +1024,8 @@ def scan_repo_wake_triggers(
                 if isinstance(wo, dict) and "git_tag" in wo:
                     needs_git_tags = True
 
-    can_git_tags = needs_git_tags and (store is None or bool(store.capabilities().supports_git_history))
+    eff_store_scan = store if store is not None else _storage_spi().StoreRegistry.for_repo(resolved_root).get_provider()
+    can_git_tags = needs_git_tags and bool(eff_store_scan.capabilities().supports_git_history)
     git_tags = _list_git_tags(resolved_root) if can_git_tags else set()
 
     woken_candidates: list[dict[str, Any]] = []
@@ -1671,6 +1677,7 @@ def _schedule_state_lock(
 ) -> Iterator[Path]:
     """Acquire dedicated ``schedule_state`` mutex via ``LeaseProvider``."""
     cs = _storage_spi()
+    store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
     is_posix = _is_posix_store(store)
     if is_posix:
         lock_path = _assert_safe_schedule_path(root, SCHEDULE_LOCK_REL_PATH, create_dir=True)
@@ -1727,6 +1734,7 @@ def _load_schedule_state(
 ) -> dict[str, Any]:
     cs = _storage_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
     is_posix = _is_posix_store(store)
     if is_posix:
         state_path = _assert_safe_schedule_path(root, SCHEDULE_STATE_REL_PATH, create_dir=False)
@@ -1793,6 +1801,7 @@ def _atomic_write_schedule_state(
     store: Any = None,
 ) -> Path:
     cs = _storage_spi()
+    store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
     is_posix = _is_posix_store(store)
     if is_posix:
         state_path = _assert_safe_schedule_path(root, SCHEDULE_STATE_REL_PATH, create_dir=True)

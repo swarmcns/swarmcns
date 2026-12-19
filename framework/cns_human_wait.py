@@ -87,9 +87,11 @@ def _resolve_store_and_ref(
     return reg.get_provider(ref.mount), ref
 
 
-def _is_posix_store(store: Any) -> bool:
+def _is_posix_store(store: Any, repo_root: Path | str | None = None) -> bool:
     if store is None:
-        return True
+        if repo_root is None:
+            return True
+        store = _storage_spi().StoreRegistry.for_repo(Path(repo_root).expanduser().resolve()).get_provider()
     return bool(store.capabilities().posix_path_backed)
 
 
@@ -524,6 +526,7 @@ def _human_wait_lock(
 ) -> Iterator[Path]:
     """Acquire dedicated non-nested ``human_wait`` mutex via ``LeaseProvider``."""
     cs = _storage_spi()
+    store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
     is_posix = _is_posix_store(store)
     if is_posix:
         local_dir = _ensure_safe_local_dir(root, create=True)
@@ -561,6 +564,7 @@ def _read_state_file(
 ) -> tuple[Path, dict[str, Any]]:
     cs = _storage_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
     is_posix = _is_posix_store(store)
     if is_posix:
         state_path = _safe_local_file_path(root, HUMAN_WAIT_STATE_REL, create_dir=create_dir)
@@ -636,8 +640,9 @@ def _write_state_file(
         "records": state.get("records") or {},
     }
     serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
-    is_posix = _is_posix_store(store)
     eff_root = root if root is not None else state_path.parent.parent
+    store = store if store is not None else cs.StoreRegistry.for_repo(eff_root).get_provider()
+    is_posix = _is_posix_store(store)
     target_key: Path | str = state_path if is_posix else HUMAN_WAIT_STATE_REL
     provider, ref = _resolve_store_and_ref(eff_root, target_key, store=store, for_write=True)
     res = provider.write_cas(

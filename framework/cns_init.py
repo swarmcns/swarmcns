@@ -2125,12 +2125,11 @@ def build_verified_badge_snippet(
     falling back to ``<owner>/<repo>`` placeholders when no GitHub remote is configured).
     """
     owner_repo = "<owner>/<repo>"
-    supports_git = store is None
-    if store is not None:
-        try:
-            supports_git = bool(store.capabilities().supports_git_history)
-        except Exception:
-            supports_git = False
+    try:
+        eff_store = store if store is not None else _storage_spi().StoreRegistry.for_repo(Path(repo_root).expanduser().resolve()).get_provider()
+        supports_git = bool(eff_store.capabilities().supports_git_history)
+    except Exception:
+        supports_git = False
     if supports_git:
         try:
             proc = subprocess.run(

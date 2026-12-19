@@ -76,15 +76,19 @@ def _storage_spi() -> Any:
     return _cs
 
 
-def _is_posix_store(store: Any | None) -> bool:
+def _is_posix_store(store: Any | None, repo_root: Path | str | None = None) -> bool:
     if store is None:
-        return True
+        if repo_root is None:
+            return True
+        store = _storage_spi().StoreRegistry.for_repo(Path(repo_root).expanduser().resolve()).get_provider()
     return bool(store.capabilities().posix_path_backed)
 
 
-def _is_git_mount(store: Any | None) -> bool:
+def _is_git_mount(store: Any | None, repo_root: Path | str | None = None) -> bool:
     if store is None:
-        return True
+        if repo_root is None:
+            return True
+        store = _storage_spi().StoreRegistry.for_repo(Path(repo_root).expanduser().resolve()).get_provider()
     caps = store.capabilities()
     return bool(caps.supports_git_history and caps.posix_path_backed)
 
@@ -2268,16 +2272,17 @@ def _save_bakeoff_report(
     bakeoff_id = str(report.get("bakeoff_id") or "").strip()
     if not bakeoff_id or not _SAFE_ID_RE.fullmatch(bakeoff_id):
         raise BakeoffError(f"Invalid bakeoff_id: {bakeoff_id!r}")
-    if store is not None and not _is_posix_store(store):
+    eff_store = store if store is not None else _storage_spi().StoreRegistry.for_repo(primary).get_provider()
+    if not _is_posix_store(eff_store):
         cs = _storage_spi()
-        caps = store.capabilities()
-        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        caps = eff_store.capabilities()
+        mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
         ref = cs.ObjRef(
             backend=caps.backend_id,
             mount=mount_id,
             logical_key=f".cns-local/bakeoffs/{bakeoff_id}.json",
         )
-        _spi_write_json(ref, report, repo_root=primary, store=store, scope_id=cs.SCOPE_LOCAL_PRIVATE, mode=0o600)
+        _spi_write_json(ref, report, repo_root=primary, store=eff_store, scope_id=cs.SCOPE_LOCAL_PRIVATE, mode=0o600)
         return ref.uri
     bdir = _bakeoffs_dir(primary)
     bdir.mkdir(parents=True, exist_ok=True)
@@ -2300,14 +2305,15 @@ def list_bakeoff_reports(
     """List saved bake-off reports from ``.cns-local/bakeoffs/`` (or legacy ``.eos-local/bakeoffs/``) via Storage SPI."""
     cs = _storage_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
-    primary = Path(repo_root).expanduser().resolve() if (store is not None and not _is_posix_store(store)) else cns_worktree.resolve_primary_repo_root(repo_root)
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(Path(repo_root).expanduser().resolve()).get_provider()
+    primary = Path(repo_root).expanduser().resolve() if not _is_posix_store(eff_store) else cns_worktree.resolve_primary_repo_root(repo_root)
     reports: list[tuple[str, float, dict[str, Any]]] = []
-    if store is not None and not _is_posix_store(store):
-        for entry in sorted(store.list_refs(".cns-local/bakeoffs", viewer=eff_viewer, recursive=False), key=lambda e: e.ref.logical_key):
+    if not _is_posix_store(eff_store):
+        for entry in sorted(eff_store.list_refs(".cns-local/bakeoffs", viewer=eff_viewer, recursive=False), key=lambda e: e.ref.logical_key):
             if not entry.ref.logical_key.endswith(".json"):
                 continue
             try:
-                raw_text = _spi_read_text(entry.ref, repo_root=primary, store=store, viewer=eff_viewer)
+                raw_text = _spi_read_text(entry.ref, repo_root=primary, store=eff_store, viewer=eff_viewer)
                 loaded = json.loads(raw_text)
             except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
                 raise
@@ -2366,7 +2372,7 @@ def compare_bakeoff_runs(
 ) -> dict[str, Any]:
     """Mode 1 (Zero-Runner ``eos bakeoff compare``): grade two worktrees/branches at shared base SHA."""
     del viewer
-    if store is not None and not _is_git_mount(store):
+    if not _is_git_mount(store, repo_root):
         raise BakeoffError(
             "non_git_mount: bakeoff compare requires a Git-backed mount (supports_git_history=True)"
         )
@@ -2485,7 +2491,7 @@ def run_bakeoff(
     viewer: Any = None,
 ) -> dict[str, Any]:
     """Mode 2 (Lean Sequential ``eos bakeoff run``): spawn isolated worktrees and run two stacks."""
-    if store is not None and not _is_git_mount(store):
+    if not _is_git_mount(store, repo_root):
         raise BakeoffError(
             "non_git_mount: bakeoff run requires a Git-backed mount (supports_git_history=True)"
         )

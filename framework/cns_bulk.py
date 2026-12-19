@@ -124,10 +124,15 @@ def _resolve_store_and_ref(
 
 @contextlib.contextmanager
 def _acquire_epic_mutex(ep: Any, em: Any, *, leases: Any = None, store: Any = None) -> Iterator[None]:
-    if leases is not None:
+    eff_leases = leases
+    if eff_leases is None and store is not None and not bool(store.capabilities().posix_path_backed):
+        lp_fn = getattr(store, "lease_provider", None)
+        if callable(lp_fn):
+            eff_leases = lp_fn()
+    if eff_leases is not None:
         cs = _storage_spi()
-        mount_id = str(getattr(store, "mount_id", None) or getattr(leases, "mount_id", None) or cs.DEFAULT_MOUNT)
-        with leases.acquire_mutex(mount_id, "epic", key=str(ep.root)):
+        mount_id = str(getattr(store, "mount_id", None) or getattr(eff_leases, "mount_id", None) or cs.DEFAULT_MOUNT)
+        with eff_leases.acquire_mutex(mount_id, "epic", key=str(ep.root)):
             yield
         return
     with em.epic_lock(ep):
@@ -232,6 +237,116 @@ def _assert_no_symlink_components(
         for sub in (target / meta_name, target / meta_name / "EPIC.md", target / meta_name / "work"):
             if os.path.islink(str(sub)) or sub.is_symlink():
                 raise em.PathContainmentError(f"Refusing symlinked SwarmCNS metadata path {sub}")
+
+
+def _card_location(card: Any) -> Any:
+    return card.path if card.path is not None else getattr(card, "ref", None)
+
+
+def _card_display_path(ep: Any, card: Any) -> str:
+    if card.path is not None:
+        return ep.display(card.path)
+    ref = getattr(card, "ref", None)
+    return str(getattr(ref, "logical_key", "") or card.id)
+
+
+def _resolve_target_epics_non_posix(
+    root: Path,
+    em: Any,
+    *,
+    store: Any,
+    viewer: Any,
+    epic_paths: Sequence[Path | str] | Path | str | None,
+    all_epics: bool,
+) -> list[Any]:
+    cs = _storage_spi()
+    entries = store.list_refs("", viewer=viewer, recursive=True)
+    epic_meta_refs: dict[str, tuple[str, Any]] = {}
+    for entry in entries:
+        parts = entry.ref.logical_key.split("/")
+        if len(parts) >= 2 and parts[-1] == "EPIC.md" and parts[-2] in ("_cns", "_eos"):
+            ep_rel = "/".join(parts[:-2])
+            if not ep_rel:
+                continue
+            prev = epic_meta_refs.get(ep_rel)
+            if prev is None or (prev[0] == "_eos" and parts[-2] == "_cns"):
+                epic_meta_refs[ep_rel] = (parts[-2], entry.ref)
+        elif len(parts) >= 3 and parts[-2] == "work" and parts[-3] in ("_cns", "_eos") and parts[-1].endswith(".md"):
+            ep_rel = "/".join(parts[:-3])
+            if not ep_rel:
+                continue
+            epic_meta_refs.setdefault(ep_rel, (parts[-3], entry.ref))
+
+    discovered: dict[str, Any] = {}
+    for ep_rel in sorted(epic_meta_refs):
+        _md_name, meta_ref = epic_meta_refs[ep_rel]
+        if meta_ref.logical_key.endswith("/EPIC.md"):
+            try:
+                ep_res = store.read(meta_ref, viewer=viewer)
+            except Exception:  # noqa: BLE001 - fail closed on inaccessible epic
+                continue
+            if not isinstance(ep_res, cs.Readable):
+                continue
+        discovered[ep_rel] = em.Epic(root / ep_rel)
+
+    selected: list[Any] = []
+    seen: set[str] = set()
+    if epic_paths is not None:
+        raw_list = [epic_paths] if isinstance(epic_paths, (str, Path)) else list(epic_paths)
+        if not raw_list and not all_epics:
+            raise ValueError("epic_paths must not be empty unless all_epics=True")
+        for raw_ep in raw_list:
+            ep_str = str(raw_ep).strip()
+            if not ep_str or "\x00" in ep_str:
+                raise ValueError(f"Invalid epic path {raw_ep!r}")
+            if ".." in Path(ep_str).parts:
+                raise em.PathContainmentError(f"Epic path {raw_ep!r} escapes repository root {root}")
+            cand = Path(ep_str).expanduser()
+            if cand.is_absolute():
+                resolved = cand.resolve()
+                if not resolved.is_relative_to(root):
+                    raise em.PathContainmentError(
+                        f"Epic path {raw_ep!r} resolves outside repository root {root}"
+                    )
+                norm_rel = resolved.relative_to(root).as_posix()
+            else:
+                norm_rel = ep_str.replace("\\", "/").strip("/")
+            matched_rel: str | None = None
+            if norm_rel in discovered:
+                matched_rel = norm_rel
+            elif f"specs/{norm_rel}" in discovered:
+                matched_rel = f"specs/{norm_rel}"
+            else:
+                for ep_rel in sorted(discovered):
+                    ep_name = ep_rel.rsplit("/", 1)[-1]
+                    if ep_name == norm_rel or ep_name.startswith(norm_rel + "_"):
+                        matched_rel = ep_rel
+                        break
+            if matched_rel is not None and matched_rel not in seen:
+                seen.add(matched_rel)
+                selected.append(discovered[matched_rel])
+            elif matched_rel is None and norm_rel not in seen:
+                # Allow explicit epic_paths referencing a local epic directory whose
+                # work cards are stored in the non-POSIX store (even without EPIC.md mirrored).
+                ep_cand = root / norm_rel
+                if any((ep_cand / m / "work").is_dir() for m in ("_cns", "_eos")):
+                    _assert_no_symlink_components(root, ep_cand, em=em, raw_label=ep_str)
+                    seen.add(norm_rel)
+                    selected.append(em.Epic(ep_cand))
+
+    if all_epics:
+        for ep_rel in sorted(discovered):
+            if ep_rel not in seen:
+                seen.add(ep_rel)
+                selected.append(discovered[ep_rel])
+
+    if epic_paths is None and not all_epics:
+        if any(entry.ref.logical_key in ("_cns/EPIC.md", "_eos/EPIC.md") for entry in entries):
+            selected.append(em.Epic(root))
+        else:
+            raise ValueError("Specify epic_paths or all_epics=True")
+
+    return sorted(selected, key=lambda e: (str(Path(e.root).expanduser().resolve()), e.name))
 
 
 def _resolve_target_epics(
@@ -726,8 +841,9 @@ def _plan_card_mutation(
 
     cs = _storage_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    card_loc = _card_location(card)
     read_provider, read_ref = _resolve_store_and_ref(
-        card.path,
+        card_loc,
         store=store,
         repo_root=root,
         for_write=False,
@@ -752,8 +868,8 @@ def _plan_card_mutation(
         "uid": f"{epic.name}/{card.id}",
         "epic": epic.name,
         "card_id": card.id,
-        "path": epic.display(card.path),
-        "abs_path": card.path,
+        "path": _card_display_path(epic, card),
+        "abs_path": card_loc,
         "orig_sha256": orig_sha256,
         "changes": diff_summary,
         "history_entry": history_entry,
@@ -878,18 +994,38 @@ def run_bulk_card_operation(
     persona_set = _normalize_filter_set(persona_filter, lower=True)
     match_text_low = str(match_text).strip().lower() if match_text and str(match_text).strip() else None
 
+    cs = _storage_spi()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    eff_caps = eff_store.capabilities()
+    is_non_posix = not bool(eff_caps.posix_path_backed)
+    supports_git = bool(eff_caps.supports_git_history)
+    if viewer is None:
+        eff_viewer = cs.ViewerContext.from_exclude_private(not bool(include_private))
+    else:
+        eff_viewer = viewer
+
     policy = cns_privacy.load_privacy_policy(root)
     configured_streams = cns_privacy._load_all_configured_streams(root)
 
-    target_epics = _resolve_target_epics(
-        root,
-        em,
-        epic_paths=epic_paths,
-        all_epics=bool(all_epics),
-        include_private=bool(include_private),
-        policy=policy,
-        configured_streams=configured_streams,
-    )
+    if is_non_posix:
+        target_epics = _resolve_target_epics_non_posix(
+            root,
+            em,
+            store=eff_store,
+            viewer=eff_viewer,
+            epic_paths=epic_paths,
+            all_epics=bool(all_epics),
+        )
+    else:
+        target_epics = _resolve_target_epics(
+            root,
+            em,
+            epic_paths=epic_paths,
+            all_epics=bool(all_epics),
+            include_private=bool(include_private),
+            policy=policy,
+            configured_streams=configured_streams,
+        )
 
     now = em.now_et()
     stamp_str = now.strftime("%Y-%m-%d %H:%M ET")
@@ -916,12 +1052,69 @@ def run_bulk_card_operation(
 
         epics_scanned += 1
         eff_stages = em._effective_stages(root, include_local=ep_is_priv, epic_root=ep.root)
-        cards, load_errs = em.load_cards(ep)
+        load_prefix: str | None = None
+        if is_non_posix:
+            ep_rel_p = Path(ep.root).expanduser().resolve().relative_to(root).as_posix()
+            load_prefix = f"{ep_rel_p}/_cns/work"
+        cards, load_errs = em.load_cards(ep, store=eff_store, viewer=eff_viewer, prefix=load_prefix)
+        if is_non_posix and not cards and not load_errs:
+            ep_rel_p = Path(ep.root).expanduser().resolve().relative_to(root).as_posix()
+            cards, load_errs = em.load_cards(ep, store=eff_store, viewer=eff_viewer, prefix=f"{ep_rel_p}/_eos/work")
         if load_errs:
             raise em.CnsError(f"Cannot load epic {ep.name}: {'; '.join(load_errs[:3])}")
+        if is_non_posix and include_private and not cards and ep.work.is_dir():
+            # When caller explicitly opts into include_private=True and store.list_refs
+            # omitted cards hidden from viewer, probe disk-listed sibling keys via SPI so
+            # unauthorized viewers still fail closed with ArtifactLockedError/ArtifactRedactedError.
+            for disk_md in sorted(ep.work.glob("*.md")):
+                if disk_md.is_symlink():
+                    continue
+                probe_prov, probe_ref = _resolve_store_and_ref(
+                    disk_md,
+                    store=eff_store,
+                    repo_root=root,
+                    for_write=False,
+                )
+                try:
+                    probe_res = probe_prov.read(probe_ref, viewer=eff_viewer)
+                except cs.ArtifactNotFoundError:
+                    continue
+                cs.unwrap_readable(probe_res)
 
         ep_plans: list[dict[str, Any]] = []
         for card in cards.values():
+            c_read_state = str(getattr(card, "read_state", "readable") or "readable")
+            c_scope = str(
+                getattr(card, "scope_id", None)
+                or (card.meta.get("scope_id") if isinstance(getattr(card, "meta", None), dict) else None)
+                or ""
+            ).strip()
+            if c_read_state == "redacted":
+                if include_private:
+                    raise cs.ArtifactRedactedError(
+                        card.error or f"Artifact redacted for {ep.name}/{card.id}",
+                        ref=getattr(card, "ref", None),
+                        scope_id=c_scope or cs.SCOPE_LOCAL_PRIVATE,
+                    )
+                skipped_private_count += 1
+                continue
+            if c_read_state == "locked":
+                if include_private:
+                    raise cs.ArtifactLockedError(
+                        card.error or f"Artifact locked for {ep.name}/{card.id}",
+                        ref=getattr(card, "ref", None),
+                        scope_id=c_scope or cs.SCOPE_LOCAL_PRIVATE,
+                    )
+                skipped_private_count += 1
+                continue
+            if c_scope:
+                try:
+                    if not eff_viewer.can_see(cs.validate_scope_id(c_scope)):
+                        skipped_private_count += 1
+                        continue
+                except ValueError:
+                    skipped_private_count += 1
+                    continue
             if card.error:
                 continue
             if card.meta.get("archived") is True or card.meta.get("trashed") is True:
@@ -953,7 +1146,7 @@ def run_bulk_card_operation(
                 "uid": f"{ep.name}/{card.id}",
                 "epic": ep.name,
                 "card_id": card.id,
-                "path": ep.display(card.path),
+                "path": _card_display_path(ep, card),
                 "status": card.status,
             })
 
@@ -993,8 +1186,8 @@ def run_bulk_card_operation(
                 today_str=today_str,
                 force=bool(force),
                 repo_cfg=repo_cfg,
-                store=store,
-                viewer=viewer,
+                store=eff_store,
+                viewer=eff_viewer,
             )
             if plan is None:
                 unchanged_count += 1
@@ -1002,6 +1195,7 @@ def run_bulk_card_operation(
 
             # Fail-closed PRIV-06 + write-privacy validation BEFORE writing anything
             if not c_is_priv:
+                priv_card_path = card.path if isinstance(card.path, Path) else (root / card.ref.logical_key)
                 write_priv = cns_privacy.enforce_card_write_privacy(
                     root,
                     epic_root=ep.root,
@@ -1019,7 +1213,7 @@ def run_bulk_card_operation(
                     )
                 p6_hits = cns_privacy.check_priv06_references(
                     root,
-                    card_path=card.path,
+                    card_path=priv_card_path,
                     meta=plan["new_meta"],
                     body=plan["new_body"],
                     policy=policy,
@@ -1051,13 +1245,10 @@ def run_bulk_card_operation(
     modified_cards: list[dict[str, Any]] = []
 
     if apply and plans_by_epic:
-        cs = _storage_spi()
-        eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
         for _ep_res in sorted(plans_by_epic):
             ep, ep_plans = plans_by_epic[_ep_res]
-            with _acquire_epic_mutex(ep, em, leases=leases, store=store):
-                target_paths = tuple(p["abs_path"] for p in ep_plans)
-                supports_git = store is None or bool(store.capabilities().supports_git_history)
+            with _acquire_epic_mutex(ep, em, leases=leases, store=eff_store):
+                target_paths = tuple(p["abs_path"] for p in ep_plans if isinstance(p["abs_path"], Path))
                 snap = cns_backlog._snapshot_epic_files(ep, extra_paths=target_paths) if supports_git else None
                 spi_preimages: list[tuple[Any, Any, str, str, int | None]] = []
                 try:
@@ -1070,11 +1261,12 @@ def run_bulk_card_operation(
 
                     for plan in ep_plans:
                         cpath = plan["abs_path"]
-                        if os.path.islink(str(cpath)) or cpath.is_symlink() or cpath.parent.is_symlink():
-                            raise em.PathContainmentError(f"Refusing symlinked card path {cpath}")
+                        if not is_non_posix and isinstance(cpath, Path):
+                            if os.path.islink(str(cpath)) or cpath.is_symlink() or cpath.parent.is_symlink():
+                                raise em.PathContainmentError(f"Refusing symlinked card path {cpath}")
                         read_provider, read_ref = _resolve_store_and_ref(
                             cpath,
-                            store=store,
+                            store=eff_store,
                             repo_root=root,
                             for_write=False,
                         )
@@ -1086,9 +1278,13 @@ def run_bulk_card_operation(
                                 f"Concurrent modification conflict on {plan['uid']}: "
                                 "card changed since planning snapshot; re-run bulk operation."
                             )
-                        fresh = em._card_from_read_result(cur_readable, path=cpath if supports_git else None)
+                        fresh = em._card_from_read_result(
+                            cur_readable,
+                            path=cpath if (supports_git and isinstance(cpath, Path)) else None,
+                        )
                         if fresh.error:
-                            raise em.CnsError(f"{cpath.name}: {fresh.error}")
+                            err_lbl = cpath.name if isinstance(cpath, Path) else cpath.logical_key
+                            raise em.CnsError(f"{err_lbl}: {fresh.error}")
                         if em.is_card_claimed(fresh):
                             skipped_claimed.append({
                                 "uid": plan["uid"],
@@ -1135,7 +1331,7 @@ def run_bulk_card_operation(
                                 )
                             p6_hits = cns_privacy.check_priv06_references(
                                 root,
-                                card_path=cpath,
+                                card_path=cpath if isinstance(cpath, Path) else (root / cpath.logical_key),
                                 meta=plan["new_meta"],
                                 body=plan["new_body"],
                                 policy=policy,
@@ -1149,7 +1345,7 @@ def run_bulk_card_operation(
                                 )
                         write_provider, write_ref = _resolve_store_and_ref(
                             cpath,
-                            store=store,
+                            store=eff_store,
                             repo_root=root,
                             for_write=True,
                         )

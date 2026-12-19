@@ -96,15 +96,19 @@ def _leases_spi() -> Any:
     return _csl
 
 
-def _is_posix_store(store: Any | None) -> bool:
+def _is_posix_store(store: Any | None, repo_root: Path | str | None = None) -> bool:
     if store is None:
-        return True
+        if repo_root is None:
+            return True
+        store = _storage_spi().StoreRegistry.for_repo(Path(repo_root).expanduser().resolve()).get_provider()
     return bool(store.capabilities().posix_path_backed)
 
 
-def _is_git_mount(store: Any | None) -> bool:
+def _is_git_mount(store: Any | None, repo_root: Path | str | None = None) -> bool:
     if store is None:
-        return True
+        if repo_root is None:
+            return True
+        store = _storage_spi().StoreRegistry.for_repo(Path(repo_root).expanduser().resolve()).get_provider()
     caps = store.capabilities()
     return bool(caps.supports_git_history and caps.posix_path_backed)
 
@@ -1736,7 +1740,8 @@ def plan_chain(
 ) -> dict[str, Any]:
     """Validate and preview a chain manifest (dry-run by default), optionally saving to `.cns-board/chains/`."""
     cs = _storage_spi()
-    is_posix = _is_posix_store(store)
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(Path(repo_root).expanduser().resolve()).get_provider()
+    is_posix = _is_posix_store(eff_store)
     primary = cns_worktree.resolve_primary_repo_root(repo_root) if is_posix else Path(repo_root).expanduser().resolve()
     raw_obj: Mapping[str, Any]
     if isinstance(manifest, (Path, str)) and manifest_path is None:
@@ -1752,7 +1757,7 @@ def plan_chain(
             raise ChainValidationError(f"Chain manifest file not found: {mpath}")
         try:
             m_root = primary if mpath.resolve().is_relative_to(primary) else mpath.parent.resolve()
-            raw_obj = json.loads(_spi_read_text(mpath, repo_root=m_root, viewer=viewer))
+            raw_obj = json.loads(_spi_read_text(mpath, repo_root=m_root, store=eff_store, viewer=viewer))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, cs.StorageError) as exc:
             raise ChainValidationError(f"Failed to parse chain manifest {mpath}: {exc}") from exc
     elif isinstance(manifest, Mapping):
@@ -1768,16 +1773,16 @@ def plan_chain(
     )
     cbytes = canonical_manifest_bytes(normalized)
     sha256_hex = compute_sha256_hex(cbytes)
-    if not is_posix and store is not None:
-        caps = store.capabilities()
-        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+    if not is_posix:
+        caps = eff_store.capabilities()
+        mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
         dref = cs.ObjRef(
             backend=caps.backend_id,
             mount=mount_id,
             logical_key=f".cns-board/chains/{normalized['chain_id']}.draft.json",
         )
         if save:
-            _spi_write_bytes(dref, cbytes, repo_root=primary, store=store, scope_id=cs.SCOPE_LOCAL_PRIVATE, mode=0o600)
+            _spi_write_bytes(dref, cbytes, repo_root=primary, store=eff_store, scope_id=cs.SCOPE_LOCAL_PRIVATE, mode=0o600)
         draft_path_str = dref.uri
     else:
         dirs = _resolve_chain_dirs(primary)
@@ -1785,7 +1790,7 @@ def plan_chain(
         if save:
             dirs["draft_chains"].mkdir(parents=True, exist_ok=True)
             _assert_no_symlinks_to(primary, dpath, label="draft_manifest")
-            _spi_write_bytes(dpath, cbytes, repo_root=primary, store=store, scope_id=cs.SCOPE_LOCAL_PRIVATE, mode=0o600)
+            _spi_write_bytes(dpath, cbytes, repo_root=primary, store=eff_store, scope_id=cs.SCOPE_LOCAL_PRIVATE, mode=0o600)
         draft_path_str = str(dpath)
 
     return {
@@ -1826,16 +1831,17 @@ def approve_chain(
     clean_actor = str(actor or "owner").strip() or "owner"
     cs = _storage_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
-    if store is not None and not _is_posix_store(store):
-        caps = store.capabilities()
-        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(primary).get_provider()
+    if not _is_posix_store(eff_store):
+        caps = eff_store.capabilities()
+        mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
         dref = cs.ObjRef(
             backend=caps.backend_id,
             mount=mount_id,
             logical_key=f".cns-local/chains/{clean_id}.draft.json",
         )
         try:
-            draft_text = _spi_read_text(dref, repo_root=primary, store=store, viewer=eff_viewer)
+            draft_text = _spi_read_text(dref, repo_root=primary, store=eff_store, viewer=eff_viewer)
         except (cs.ArtifactNotFoundError, FileNotFoundError) as exc:
             raise ChainApprovalError(
                 f"Draft manifest not found at {dref.uri}; run `cns chain plan --save` first"
@@ -1869,14 +1875,14 @@ def approve_chain(
             mount=mount_id,
             logical_key=f".cns-local/chains/{clean_id}.state.json",
         )
-        store.write_cas(
+        eff_store.write_cas(
             aref,
             draft_text,
             expected_version=cs.UNCONDITIONAL,
             scope_id=cs.SCOPE_LOCAL_PRIVATE,
             mode=0o600,
         )
-        existing = _load_state_unlocked(primary, clean_id, store=store, viewer=eff_viewer)
+        existing = _load_state_unlocked(primary, clean_id, store=eff_store, viewer=eff_viewer)
         if existing and existing.get("manifest_sha256") == raw_sha and existing.get("status") not in ("cancelled",):
             existing["approved_by"] = clean_actor
             existing["approved_at"] = _utc_iso()
@@ -1889,7 +1895,7 @@ def approve_chain(
                 canonical_sha=canon_sha,
                 actor=clean_actor,
             )
-        store.write_cas(
+        eff_store.write_cas(
             sref,
             json.dumps(state, indent=2, ensure_ascii=False) + "\n",
             expected_version=cs.UNCONDITIONAL,
@@ -3040,7 +3046,7 @@ def tick_chain(
 ) -> dict[str, Any]:
     """Execute one deterministic ``$0`` poll tick for one chain or all approved/active chains."""
     del viewer, leases
-    if store is not None and not _is_git_mount(store):
+    if not _is_git_mount(store, repo_root):
         return {
             "ok": False,
             "status": "non_git_mount",
@@ -3158,9 +3164,10 @@ def get_chain_status(
     """Inspect chain state(s) safely without mutating disk (respecting ``exclude_private``)."""
     cs = _storage_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
-    if store is not None and not _is_posix_store(store):
-        caps = store.capabilities()
-        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(Path(repo_root).expanduser().resolve()).get_provider()
+    if not _is_posix_store(eff_store):
+        caps = eff_store.capabilities()
+        mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
         chains: list[dict[str, Any]] = []
         if chain_id is not None:
             clean_id = _validate_chain_token(chain_id, "chain_id")
@@ -3170,17 +3177,17 @@ def get_chain_status(
                 logical_key=f".cns-local/chains/{clean_id}.state.json",
             )
             try:
-                raw_text = _spi_read_text(ref, repo_root=Path(repo_root).expanduser().resolve(), store=store, viewer=eff_viewer)
+                raw_text = _spi_read_text(ref, repo_root=Path(repo_root).expanduser().resolve(), store=eff_store, viewer=eff_viewer)
                 st = json.loads(raw_text)
                 if isinstance(st, dict) and not (exclude_private and st.get("visibility") in ("repo_private", "local_private")):
                     chains.append(st)
             except (cs.ArtifactNotFoundError, FileNotFoundError):
                 pass
         else:
-            for entry in sorted(store.list_refs(".cns-local/chains", viewer=eff_viewer, recursive=False), key=lambda e: e.ref.logical_key):
+            for entry in sorted(eff_store.list_refs(".cns-local/chains", viewer=eff_viewer, recursive=False), key=lambda e: e.ref.logical_key):
                 if not entry.ref.logical_key.endswith(".state.json"):
                     continue
-                raw_text = _spi_read_text(entry.ref, repo_root=Path(repo_root).expanduser().resolve(), store=store, viewer=eff_viewer)
+                raw_text = _spi_read_text(entry.ref, repo_root=Path(repo_root).expanduser().resolve(), store=eff_store, viewer=eff_viewer)
                 st = json.loads(raw_text)
                 if isinstance(st, dict) and not (exclude_private and st.get("visibility") in ("repo_private", "local_private")):
                     chains.append(st)

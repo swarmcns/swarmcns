@@ -165,7 +165,8 @@ def _extract_highest_semver(texts: list[str]) -> tuple[str, tuple[int, int, int]
 
 
 def _list_git_tags(root: Path, *, store: Any = None) -> set[str]:
-    if store is not None and not store.capabilities().supports_git_history:
+    eff_store = store if store is not None else _storage_spi().StoreRegistry.for_repo(root).get_provider()
+    if not eff_store.capabilities().supports_git_history:
         return set()
     if not (root / ".git").exists():
         return set()
@@ -321,13 +322,14 @@ def _collect_repo_epics_and_cards(
     viewer: Any = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     cs = _storage_spi()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.from_exclude_private(not include_private)
     epics: list[dict[str, Any]] = []
     by_id: dict[str, dict[str, Any]] = {}
     policy = cns_privacy.load_privacy_policy(root)
 
-    if store is not None and not store.capabilities().posix_path_backed:
-        entries = store.list_refs("", viewer=eff_viewer, recursive=True)
+    if not eff_store.capabilities().posix_path_backed:
+        entries = eff_store.list_refs("", viewer=eff_viewer, recursive=True)
         epic_meta_refs: dict[str, tuple[str, Any]] = {}
         card_refs_by_epic: dict[str, list[Any]] = {}
         for entry in entries:
@@ -358,7 +360,7 @@ def _collect_repo_epics_and_cards(
                 is_priv = False
             if not include_private and is_priv:
                 continue
-            ep_res = store.read(epic_ref, viewer=eff_viewer)
+            ep_res = eff_store.read(epic_ref, viewer=eff_viewer)
             if not isinstance(ep_res, cs.Readable):
                 if not include_private:
                     continue
@@ -372,7 +374,7 @@ def _collect_repo_epics_and_cards(
             cards: list[dict[str, Any]] = []
             cards_by_id: dict[str, dict[str, Any]] = {}
             for cref in sorted(card_refs_by_epic.get(ep_rel, ()), key=lambda r: r.logical_key):
-                c_res = store.read(cref, viewer=eff_viewer)
+                c_res = eff_store.read(cref, viewer=eff_viewer)
                 if not isinstance(c_res, cs.Readable):
                     if not include_private:
                         continue
@@ -917,13 +919,14 @@ def run_shipped_gc(
 
     cs = _storage_spi()
     root = Path(repo_root).expanduser().resolve()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.from_exclude_private(not include_private)
-    is_non_posix = store is not None and not store.capabilities().posix_path_backed
+    is_non_posix = not eff_store.capabilities().posix_path_backed
     scan = scan_shipped_drift(
         root,
         include_private=include_private,
         epic_mod=epic_mod,
-        store=store,
+        store=eff_store,
         viewer=eff_viewer,
     )
     if not apply:
@@ -938,7 +941,7 @@ def run_shipped_gc(
     em = _resolve_epic_mod(epic_mod)
     applied: list[dict[str, Any]] = []
     touched_epics: dict[str, Path] = {}
-    mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT) if store is not None else cs.DEFAULT_MOUNT
+    mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
 
     def _epic_mutex(epic_key: str) -> Any:
         if lease_provider is not None:
@@ -952,7 +955,7 @@ def run_shipped_gc(
         card_target: Path | Any
         if is_non_posix:
             card_target = cs.ObjRef(
-                backend=store.capabilities().backend_id,
+                backend=eff_store.capabilities().backend_id,
                 mount=mount_id,
                 logical_key=str(item["card_rel"]),
             )
@@ -967,7 +970,7 @@ def run_shipped_gc(
                 old_status=item["current_status"],
                 reason=item["reason"],
                 repo_root=root,
-                store=store,
+                store=eff_store,
                 viewer=eff_viewer,
             ):
                 applied.append(
@@ -987,13 +990,13 @@ def run_shipped_gc(
         root,
         include_private=include_private,
         epic_mod=em,
-        store=store,
+        store=eff_store,
         viewer=eff_viewer,
     )
     epics_list_post, epics_by_id_post = _collect_repo_epics_and_cards(
         root,
         include_private=include_private,
-        store=store,
+        store=eff_store,
         viewer=eff_viewer,
     )
     del epics_list_post
@@ -1016,7 +1019,7 @@ def run_shipped_gc(
             if _close_epic_on_disk(
                 epic_target,
                 repo_root=root,
-                store=store,
+                store=eff_store,
                 viewer=eff_viewer,
             ):
                 applied.append(

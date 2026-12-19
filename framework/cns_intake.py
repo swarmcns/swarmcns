@@ -89,9 +89,11 @@ def _leases_spi() -> Any:
     return _csl
 
 
-def _is_posix_store(store: Any) -> bool:
+def _is_posix_store(store: Any, repo_root: Path | str | None = None) -> bool:
     if store is None:
-        return True
+        if repo_root is None:
+            return True
+        store = _storage_spi().StoreRegistry.for_repo(Path(repo_root).expanduser().resolve()).get_provider()
     return bool(store.capabilities().posix_path_backed)
 
 
@@ -1430,6 +1432,7 @@ def create_intake_drop(
     if raw_root.is_symlink():
         raise IntakeValidationError(f"Refusing symlinked repo_root: {raw_root}")
     root = raw_root.resolve()
+    store = store if store is not None else _storage_spi().StoreRegistry.for_repo(root).get_provider()
 
     clean_title = sanitize_intake_title(title, max_chars=MAX_CARD_TITLE_CHARS)
     if not clean_title:
@@ -1824,7 +1827,8 @@ def _assert_safe_bridge_config_path(
                     f"Refusing repo inbox bridge config outside {local_dir.name}/: {resolved}"
                 )
             # Also reject if tracked by git (only when mount supports git history)
-            supports_git = store is None or bool(store.capabilities().supports_git_history)
+            eff_store_cfg = store if store is not None else _storage_spi().StoreRegistry.for_repo(r_root).get_provider()
+            supports_git = bool(eff_store_cfg.capabilities().supports_git_history)
             if supports_git:
                 try:
                     rel = resolved.relative_to(r_root).as_posix()
@@ -2838,8 +2842,43 @@ def _extract_section_text(body: str, heading: str) -> str:
     return chunk.strip()
 
 
-def _find_intake_card_location(root: Path, card_id: str) -> tuple[Path, Path] | None:
+def _find_intake_card_location(
+    root: Path,
+    card_id: str,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+) -> tuple[Path, Path] | None:
     """Locate ``INB-*`` card in ``#1 Inbox`` or specialized private intake stream directories."""
+    cs = _storage_spi()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    if not _is_posix_store(eff_store):
+        eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+        target_name = f"{card_id}.md"
+        matches: list[tuple[int, str, str, str]] = []
+        inbox_rel = resolve_triage_inbox_epic_dir(root).relative_to(root).as_posix()
+        for entry in eff_store.list_refs("", viewer=eff_viewer, recursive=True):
+            lkey = entry.ref.logical_key
+            parts = lkey.split("/")
+            if len(parts) < 4 or parts[-1] != target_name or parts[-2] != "work" or parts[-3] not in ("_cns", "_eos"):
+                continue
+            ep_rel = "/".join(parts[:-3])
+            if not ep_rel:
+                continue
+            if ep_rel == inbox_rel:
+                prio = 0
+            elif ep_rel.startswith((".cns-local/streams/", ".eos-local/streams/")):
+                prio = 1
+            else:
+                prio = 2
+            meta_prio = 0 if parts[-3] == "_cns" else 1
+            matches.append((prio * 10 + meta_prio, ep_rel, lkey, parts[-3]))
+        if not matches:
+            return None
+        matches.sort(key=lambda item: (item[0], item[1], item[2]))
+        _prio, ep_rel, lkey, _md = matches[0]
+        return root / ep_rel, root / lkey
+
     inbox_dir = resolve_triage_inbox_epic_dir(root)
     inbox_meta = cns_config.resolve_epic_meta_dir(inbox_dir)
     if (inbox_meta / "work").is_dir():
@@ -2871,7 +2910,14 @@ def _find_intake_card_location(root: Path, card_id: str) -> tuple[Path, Path] | 
     return None
 
 
-def _load_inbox_card_for_triage(root: Path, card_id: str, actor: str) -> tuple[Any, Any, Any, Path]:
+def _load_inbox_card_for_triage(
+    root: Path,
+    card_id: str,
+    actor: str,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+) -> tuple[Any, Any, Any, Path]:
     clean_actor = str(actor or "").strip()
     if clean_actor not in VALID_INTAKE_ACTORS or clean_actor != "human_triage":
         raise IntakeQuarantineError(
@@ -2881,17 +2927,26 @@ def _load_inbox_card_for_triage(root: Path, card_id: str, actor: str) -> tuple[A
     if not clean_id or "\x00" in clean_id or "/" in clean_id or "\\" in clean_id or ".." in clean_id:
         raise IntakeValidationError(f"Invalid intake card ID {card_id!r}")
 
+    cs = _storage_spi()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    is_posix = _is_posix_store(eff_store)
     epic_mod = _import_sibling("epic")
-    found = _find_intake_card_location(root, clean_id)
+    found = _find_intake_card_location(root, clean_id, store=eff_store, viewer=eff_viewer)
     if found is None:
         inbox_dir = resolve_triage_inbox_epic_dir(root)
         inbox_meta = cns_config.resolve_epic_meta_dir(inbox_dir)
-        if not (inbox_meta / "work").is_dir():
+        if is_posix and not (inbox_meta / "work").is_dir():
             raise IntakeValidationError(f"Triage inbox epic not initialized at {inbox_dir}")
         raise IntakeValidationError(f"Intake card {clean_id!r} not found at {inbox_meta / 'work' / f'{clean_id}.md'}")
     stream_dir, card_path = found
     inbox_ep = epic_mod.Epic(stream_dir)
-    card = epic_mod.parse_card(card_path)
+    if is_posix:
+        card = epic_mod.parse_card(card_path, viewer=eff_viewer)
+    else:
+        c_prov, c_ref = _resolve_store_and_ref(card_path, store=eff_store, repo_root=root, for_write=False)
+        c_res = cs.unwrap_readable(c_prov.read(c_ref, viewer=eff_viewer))
+        card = epic_mod._card_from_read_result(c_res, path=None)
     if card.error:
         raise IntakeValidationError(f"{card_path.name}: {card.error}")
     if epic_mod.is_card_claimed(card):
@@ -2899,10 +2954,59 @@ def _load_inbox_card_for_triage(root: Path, card_id: str, actor: str) -> tuple[A
     return epic_mod, inbox_ep, card, card_path
 
 
-def _resolve_target_epic(root: Path, epic_arg: str, epic_mod: Any) -> Any:
+def _resolve_target_epic(
+    root: Path,
+    epic_arg: str,
+    epic_mod: Any,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+) -> Any:
     raw = str(epic_arg or "").strip()
     if not raw or "\x00" in raw or ".." in raw:
         raise IntakeValidationError(f"Invalid target epic {epic_arg!r}")
+    cs = _storage_spi()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    if not _is_posix_store(eff_store):
+        eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+        epic_rels: dict[str, tuple[str, Any]] = {}
+        for entry in eff_store.list_refs("", viewer=eff_viewer, recursive=True):
+            parts = entry.ref.logical_key.split("/")
+            if len(parts) >= 2 and parts[-1] == "EPIC.md" and parts[-2] in ("_cns", "_eos"):
+                ep_rel = "/".join(parts[:-2])
+                if not ep_rel:
+                    continue
+                prev = epic_rels.get(ep_rel)
+                if prev is None or (prev[0] == "_eos" and parts[-2] == "_cns"):
+                    epic_rels[ep_rel] = (parts[-2], entry.ref)
+        p_raw = Path(raw)
+        if p_raw.is_absolute():
+            cand_abs = _assert_safe_repo_subpath(root, p_raw, label="target epic")
+            norm_raw = cand_abs.relative_to(root).as_posix()
+        else:
+            norm_raw = raw.replace("\\", "/").strip("/")
+        if norm_raw in epic_rels:
+            return epic_mod.Epic(root / norm_raw)
+        if f"specs/{norm_raw}" in epic_rels:
+            return epic_mod.Epic(root / f"specs/{norm_raw}")
+        for ep_rel in sorted(epic_rels):
+            ep_name = ep_rel.rsplit("/", 1)[-1]
+            if ep_name == norm_raw or ep_name.startswith(norm_raw + "_"):
+                return epic_mod.Epic(root / ep_rel)
+        for ep_rel in sorted(epic_rels):
+            _md, ep_ref = epic_rels[ep_rel]
+            try:
+                ep_res = eff_store.read(ep_ref, viewer=eff_viewer)
+                if not isinstance(ep_res, cs.Readable):
+                    continue
+                fm_txt, _b, _n = epic_mod.split_front_matter(ep_res.as_text())
+                parsed = yaml.safe_load(fm_txt or "") or {}
+                if isinstance(parsed, dict) and str(parsed.get("id") or "").strip() == norm_raw:
+                    return epic_mod.Epic(root / ep_rel)
+            except Exception:  # noqa: BLE001
+                continue
+        raise IntakeValidationError(f"Target epic {epic_arg!r} not found in non-POSIX store under {root}")
+
     p = Path(raw)
     if p.is_absolute():
         cand = _assert_safe_repo_subpath(root, p, label="target epic")
@@ -2958,6 +3062,8 @@ def _write_transition_card(
     kf_txt: str,
     hist_entry: str,
     extra_meta: Mapping[str, Any],
+    store: Any = None,
+    repo_root: Path | None = None,
 ) -> Path:
     """Write a promoted or routed card atomically using ``yaml.safe_dump``."""
     today = _utc_date()
@@ -3025,39 +3131,130 @@ def _write_transition_card(
         or Path(target_id).name != target_id
     ):
         raise IntakeValidationError(f"Invalid target card ID {target_id!r}")
-    dest_ep.work.mkdir(parents=True, exist_ok=True)
-    dest_work_resolved = dest_ep.work.resolve()
-    dest_path = dest_ep.work / f"{target_id}.md"
-    if dest_path.resolve().parent != dest_work_resolved:
-        raise IntakeValidationError(f"Target card path escapes work directory: {target_id!r}")
-    mode = 0o600 if str(visibility or "").strip().lower() == "private" else None
     cs = _storage_spi()
+    eff_root = repo_root if repo_root is not None else (dest_ep.repo_root or dest_ep.root)
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(eff_root).get_provider()
+    is_posix = _is_posix_store(eff_store)
+    if is_posix:
+        dest_ep.work.mkdir(parents=True, exist_ok=True)
+        dest_work_resolved = dest_ep.work.resolve()
+        dest_path = dest_ep.work / f"{target_id}.md"
+        if dest_path.resolve().parent != dest_work_resolved:
+            raise IntakeValidationError(f"Target card path escapes work directory: {target_id!r}")
+    else:
+        dest_path = dest_ep.work / f"{target_id}.md"
+    mode = 0o600 if str(visibility or "").strip().lower() == "private" else None
     eff_scope = (
         cs.SCOPE_LOCAL_PRIVATE
         if str(visibility or "").strip().lower() == "private"
+        else cs.SCOPE_PUBLIC
+        if str(visibility or "").strip().lower() == "public"
         else cs.SCOPE_REPO_PRIVATE
     )
-    eff_root = dest_ep.repo_root or dest_ep.root
     _spi_write_text(
         dest_path,
         "\n".join(lines),
         repo_root=eff_root,
+        store=eff_store,
         scope_id=eff_scope,
         mode=mode,
     )
     return dest_path
 
 
-def _epic_uid_for_moved_to(dest_ep: Any, target_id: str, epic_mod: Any) -> str | None:
+def _read_src_card_spi(
+    src_path: Path,
+    *,
+    epic_mod: Any,
+    root: Path,
+    store: Any,
+    viewer: Any,
+) -> Any:
+    cs = _storage_spi()
+    if _is_posix_store(store):
+        return epic_mod.parse_card(src_path, viewer=viewer)
+    prov, ref = _resolve_store_and_ref(src_path, store=store, repo_root=root, for_write=False)
+    readable = cs.unwrap_readable(prov.read(ref, viewer=viewer))
+    return epic_mod._card_from_read_result(readable, path=None)
+
+
+def _set_card_status_spi(
+    src_ep: Any,
+    src_path: Path,
+    card_id: str,
+    status: str,
+    note: str,
+    *,
+    epic_mod: Any,
+    root: Path,
+    store: Any,
+    viewer: Any,
+    moved_to: str | None = None,
+) -> Path:
+    cs = _storage_spi()
+    if _is_posix_store(store) and bool(store.capabilities().supports_git_history):
+        if moved_to is not None:
+            return epic_mod._set_status_unlocked(src_ep, card_id, status, note, moved_to=moved_to)
+        return epic_mod._set_status_unlocked(src_ep, card_id, status, note)
+    prov, ref = _resolve_store_and_ref(src_path, store=store, repo_root=root, for_write=False)
+    readable = cs.unwrap_readable(prov.read(ref, viewer=viewer))
+    raw_text = readable.as_text()
+    fresh = epic_mod._card_from_read_result(readable, path=None)
+    if fresh.error:
+        raise IntakeValidationError(f"{src_path.name}: {fresh.error}")
+    prev_status = fresh.status
+    fm_txt, body_txt, _n = epic_mod.split_front_matter(raw_text)
+    fm_obj = yaml.safe_load(fm_txt or "") or {}
+    if not isinstance(fm_obj, dict):
+        raise IntakeValidationError(f"Malformed frontmatter in {src_path.name}")
+    updated_hm = _utc_datetime_hm()
+    fm_obj["status"] = status
+    if moved_to is not None:
+        fm_obj["moved_to"] = moved_to
+    fm_obj["updated"] = updated_hm
+    yaml_out = yaml.safe_dump(
+        fm_obj,
+        sort_keys=False,
+        allow_unicode=True,
+        default_flow_style=False,
+    ).strip()
+    hist_line = f"- {updated_hm} UTC — status {prev_status} -> {status}; {note}"
+    new_body = _append_history_line(body_txt, hist_line)
+    rendered = f"---\n{yaml_out}\n---\n\n{new_body.lstrip()}"
+    _spi_write_text(
+        src_path,
+        rendered,
+        repo_root=root,
+        store=store,
+        scope_id=readable.scope_id,
+        expected_version=readable.version_token,
+        mode=0o600 if readable.scope_id == cs.SCOPE_LOCAL_PRIVATE else None,
+    )
+    return src_path
+
+
+def _epic_uid_for_moved_to(
+    dest_ep: Any,
+    target_id: str,
+    epic_mod: Any,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+) -> str | None:
     """Return valid ``<EPIC_ID>/<CARD_ID>`` if ``dest_ep`` has a standard epic ID, else ``None``."""
     cand = f"{dest_ep.name}/{target_id}"
     repo_root = dest_ep.repo_root or dest_ep.root
     if epic_mod._effective_moved_to_re(repo_root).match(cand):
         return cand
     epic_md = dest_ep.eos / "EPIC.md"
-    if epic_md.is_file():
+    cs = _storage_spi()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(repo_root).get_provider()
+    can_try = (not _is_posix_store(eff_store)) or epic_md.is_file()
+    if can_try:
         try:
-            fm_txt, _b, _n = epic_mod.split_front_matter(_spi_read_text(epic_md, repo_root=repo_root))
+            fm_txt, _b, _n = epic_mod.split_front_matter(
+                _spi_read_text(epic_md, repo_root=repo_root, store=eff_store, viewer=viewer)
+            )
             parsed = yaml.safe_load(fm_txt or "") or {}
             if isinstance(parsed, dict) and parsed.get("id"):
                 cand2 = f"{parsed['id']}/{target_id}"
@@ -3111,6 +3308,9 @@ def promote_intake_card(
     confirm: bool = False,
     note: str | None = None,
     actor: str = "human_triage",
+    store: Any = None,
+    viewer: Any = None,
+    leases: Any = None,
 ) -> dict[str, Any]:
     """Promote a quarantined ``INB-*`` card into a target epic.
 
@@ -3127,8 +3327,15 @@ def promote_intake_card(
     if raw_root.is_symlink():
         raise IntakeValidationError(f"Refusing symlinked repo_root: {raw_root}")
     root = raw_root.resolve()
+    cs = _storage_spi()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    is_posix = _is_posix_store(eff_store)
+    supports_git = bool(eff_store.capabilities().supports_git_history)
 
-    epic_mod, src_ep, src_card, _src_path = _load_inbox_card_for_triage(root, card_id, actor)
+    epic_mod, src_ep, src_card, _src_path = _load_inbox_card_for_triage(
+        root, card_id, actor, store=eff_store, viewer=eff_viewer
+    )
     if src_card.status in ("done", "moved", "dropped"):
         raise IntakeValidationError(f"Intake card {src_card.id} already has status {src_card.status!r}")
 
@@ -3139,7 +3346,7 @@ def promote_intake_card(
             f"Explicit confirm=True is required to promote quarantined untrusted_external card {src_card.id}"
         )
 
-    dest_ep = _resolve_target_epic(root, to_epic, epic_mod)
+    dest_ep = _resolve_target_epic(root, to_epic, epic_mod, store=eff_store, viewer=eff_viewer)
     if dest_ep.root.resolve() == src_ep.root.resolve():
         raise IntakeValidationError("Target epic must differ from triage_inbox")
 
@@ -3195,16 +3402,22 @@ def promote_intake_card(
             res_ep = ep_item.root.resolve()
             if res_ep not in seen_roots:
                 seen_roots.add(res_ep)
-                stack.enter_context(epic_mod.epic_lock(ep_item))
+                stack.enter_context(_acquire_intake_epic_mutex(ep_item, epic_mod, leases=leases, store=eff_store))
 
         # Re-read under lock to prevent TOCTOU race
-        fresh_src = epic_mod.parse_card(src_ep.work / f"{src_card.id}.md")
+        fresh_src = _read_src_card_spi(_src_path, epic_mod=epic_mod, root=root, store=eff_store, viewer=eff_viewer)
         if fresh_src.status in ("done", "moved", "dropped"):
             raise IntakeValidationError(f"Intake card {fresh_src.id} is no longer open ({fresh_src.status})")
         if epic_mod.is_card_claimed(fresh_src):
             raise epic_mod.CardClaimedError(fresh_src.id, epic_mod.claimed_by(fresh_src) or "active worker")
 
-        dest_cards, dest_errs = epic_mod.load_cards(dest_ep)
+        dest_prefix = None if is_posix else f"{dest_ep.root.resolve().relative_to(root).as_posix()}/_cns/work"
+        dest_cards, dest_errs = epic_mod.load_cards(dest_ep, store=eff_store, viewer=eff_viewer, prefix=dest_prefix)
+        if not is_posix and not dest_cards and not dest_errs:
+            dest_cards, dest_errs = epic_mod.load_cards(
+                dest_ep, store=eff_store, viewer=eff_viewer,
+                prefix=f"{dest_ep.root.resolve().relative_to(root).as_posix()}/_eos/work",
+            )
         if dest_errs:
             raise IntakeError(f"Cannot load target epic {dest_ep.name}: {'; '.join(dest_errs[:3])}")
 
@@ -3213,27 +3426,29 @@ def promote_intake_card(
         else:
             target_id = epic_mod._next_card_id_unlocked(dest_ep, clean_stage, cards=dest_cards, repo_root=root)
 
-        dest_work_resolved = dest_ep.work.resolve()
         dest_card_path = dest_ep.work / f"{target_id}.md"
-        if dest_card_path.resolve().parent != dest_work_resolved:
-            raise IntakeValidationError(f"Target card path escapes work directory: {target_id!r}")
-        _assert_safe_repo_subpath(root, dest_card_path, label=f"target card {target_id}")
-        if target_id in dest_cards or dest_card_path.exists():
+        if is_posix:
+            dest_work_resolved = dest_ep.work.resolve()
+            if dest_card_path.resolve().parent != dest_work_resolved:
+                raise IntakeValidationError(f"Target card path escapes work directory: {target_id!r}")
+            _assert_safe_repo_subpath(root, dest_card_path, label=f"target card {target_id}")
+        if target_id in dest_cards or (is_posix and dest_card_path.exists()):
             raise IntakeValidationError(f"Target card {dest_ep.name}/{target_id} already exists")
 
-        privacy_res = cns_privacy.enforce_card_write_privacy(
-            root,
-            epic_root=dest_ep.root,
-            card_id=target_id,
-            visibility=eff_vis,
-            tags=eff_tags,
-        )
-        if privacy_res.get("decision") == "redirect_to_private_stream":
-            raise cns_privacy.PrivacyPolicyError(
-                f"Privacy guardrail blocked promoting private intake card {src_card.id} into tracked epic {dest_ep.name}",
-                decision="block_private_in_tracked_path",
-                details={"card_id": src_card.id, "dest_epic": dest_ep.name},
+        if is_posix:
+            privacy_res = cns_privacy.enforce_card_write_privacy(
+                root,
+                epic_root=dest_ep.root,
+                card_id=target_id,
+                visibility=eff_vis,
+                tags=eff_tags,
             )
+            if privacy_res.get("decision") == "redirect_to_private_stream":
+                raise cns_privacy.PrivacyPolicyError(
+                    f"Privacy guardrail blocked promoting private intake card {src_card.id} into tracked epic {dest_ep.name}",
+                    decision="block_private_in_tracked_path",
+                    details={"card_id": src_card.id, "dest_epic": dest_ep.name},
+                )
 
         extra_meta: dict[str, Any] = {
             "promoted_from": src_card.id,
@@ -3264,16 +3479,25 @@ def promote_intake_card(
             kf_txt=(f"{kf_txt}\n- Promoted from `{src_card.id}`." if kf_txt else f"- Promoted from `{src_card.id}`."),
             hist_entry=f"Promoted from `{src_card.id}`" + (f" — {note.strip()}" if note and note.strip() else "."),
             extra_meta=extra_meta,
+            store=eff_store,
+            repo_root=root,
         )
 
-        moved_to_uid = _epic_uid_for_moved_to(dest_ep, target_id, epic_mod)
+        moved_to_uid = _epic_uid_for_moved_to(dest_ep, target_id, epic_mod, store=eff_store, viewer=eff_viewer)
         hist_note = f"Promoted to {dest_uid}" + (f" — {note.strip()}" if note and note.strip() else "")
         if moved_to_uid is not None:
-            epic_mod._set_status_unlocked(src_ep, src_card.id, "moved", hist_note, moved_to=moved_to_uid)
+            _set_card_status_spi(
+                src_ep, _src_path, src_card.id, "moved", hist_note,
+                epic_mod=epic_mod, root=root, store=eff_store, viewer=eff_viewer, moved_to=moved_to_uid,
+            )
         else:
-            epic_mod._set_status_unlocked(src_ep, src_card.id, "done", hist_note)
-        epic_mod.render_epic(dest_ep)
-        epic_mod.render_epic(src_ep)
+            _set_card_status_spi(
+                src_ep, _src_path, src_card.id, "done", hist_note,
+                epic_mod=epic_mod, root=root, store=eff_store, viewer=eff_viewer,
+            )
+        if supports_git:
+            epic_mod.render_epic(dest_ep)
+            epic_mod.render_epic(src_ep)
 
     swarm_routing: dict[str, Any] | None = None
     board_notified = False
@@ -3364,14 +3588,24 @@ def route_intake_card(
     visibility: str | None = None,
     note: str | None = None,
     actor: str = "human_triage",
+    store: Any = None,
+    viewer: Any = None,
+    leases: Any = None,
 ) -> dict[str, Any]:
     """Route a quarantined ``INB-*`` card to a non-epic stream (preserving ``trust_tier``)."""
     raw_root = Path(repo_root).expanduser()
     if raw_root.is_symlink():
         raise IntakeValidationError(f"Refusing symlinked repo_root: {raw_root}")
     root = raw_root.resolve()
+    cs = _storage_spi()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    is_posix = _is_posix_store(eff_store)
+    supports_git = bool(eff_store.capabilities().supports_git_history)
 
-    epic_mod, src_ep, src_card, _src_path = _load_inbox_card_for_triage(root, card_id, actor)
+    epic_mod, src_ep, src_card, _src_path = _load_inbox_card_for_triage(
+        root, card_id, actor, store=eff_store, viewer=eff_viewer
+    )
     if src_card.status in ("done", "moved", "dropped"):
         raise IntakeValidationError(f"Intake card {src_card.id} already has status {src_card.status!r}")
 
@@ -3388,7 +3622,14 @@ def route_intake_card(
     scope_txt = _extract_section_text(src_card.body, "Scope")
     kf_txt = _extract_section_text(src_card.body, "Key facts")
 
-    if cns_config.has_epic_meta_dir(dest_dir) and (cns_config.resolve_epic_meta_dir(dest_dir) / "EPIC.md").is_file():
+    if is_posix:
+        dest_is_epic = cns_config.has_epic_meta_dir(dest_dir) and (cns_config.resolve_epic_meta_dir(dest_dir) / "EPIC.md").is_file()
+    else:
+        dest_rel = dest_dir.relative_to(root).as_posix()
+        dest_entries = {e.ref.logical_key for e in eff_store.list_refs(dest_rel, viewer=eff_viewer, recursive=True)}
+        dest_is_epic = (f"{dest_rel}/_cns/EPIC.md" in dest_entries) or (f"{dest_rel}/_eos/EPIC.md" in dest_entries)
+
+    if dest_is_epic:
         dest_ep = epic_mod.Epic(dest_dir)
         dest_stage = _stage_prefix_for_stream(dest_stream)
         lock_epics = sorted([src_ep, dest_ep], key=lambda e: str(e.root.resolve()))
@@ -3398,30 +3639,37 @@ def route_intake_card(
                 res_ep = ep_item.root.resolve()
                 if res_ep not in seen_roots:
                     seen_roots.add(res_ep)
-                    stack.enter_context(epic_mod.epic_lock(ep_item))
+                    stack.enter_context(_acquire_intake_epic_mutex(ep_item, epic_mod, leases=leases, store=eff_store))
 
-            fresh_src = epic_mod.parse_card(src_ep.work / f"{src_card.id}.md")
+            fresh_src = _read_src_card_spi(_src_path, epic_mod=epic_mod, root=root, store=eff_store, viewer=eff_viewer)
             if fresh_src.status in ("done", "moved", "dropped"):
                 raise IntakeValidationError(f"Intake card {fresh_src.id} is no longer open ({fresh_src.status})")
             if epic_mod.is_card_claimed(fresh_src):
                 raise epic_mod.CardClaimedError(fresh_src.id, epic_mod.claimed_by(fresh_src) or "active worker")
 
-            dest_cards, _errs = epic_mod.load_cards(dest_ep)
-            target_id = epic_mod._next_card_id_unlocked(dest_ep, dest_stage, cards=dest_cards, repo_root=root)
-            privacy_res = cns_privacy.enforce_card_write_privacy(
-                root,
-                epic_root=dest_ep.root,
-                card_id=target_id,
-                visibility=eff_vis,
-                stream_id=dest_sid,
-                tags=eff_tags,
-            )
-            if privacy_res.get("decision") == "redirect_to_private_stream":
-                raise cns_privacy.PrivacyPolicyError(
-                    f"Privacy guardrail blocked routing private card {src_card.id} to tracked stream {dest_sid}",
-                    decision="block_private_in_tracked_path",
-                    details={"card_id": src_card.id, "stream": dest_sid},
+            dest_prefix = None if is_posix else f"{dest_ep.root.resolve().relative_to(root).as_posix()}/_cns/work"
+            dest_cards, _errs = epic_mod.load_cards(dest_ep, store=eff_store, viewer=eff_viewer, prefix=dest_prefix)
+            if not is_posix and not dest_cards:
+                dest_cards, _errs = epic_mod.load_cards(
+                    dest_ep, store=eff_store, viewer=eff_viewer,
+                    prefix=f"{dest_ep.root.resolve().relative_to(root).as_posix()}/_eos/work",
                 )
+            target_id = epic_mod._next_card_id_unlocked(dest_ep, dest_stage, cards=dest_cards, repo_root=root)
+            if is_posix:
+                privacy_res = cns_privacy.enforce_card_write_privacy(
+                    root,
+                    epic_root=dest_ep.root,
+                    card_id=target_id,
+                    visibility=eff_vis,
+                    stream_id=dest_sid,
+                    tags=eff_tags,
+                )
+                if privacy_res.get("decision") == "redirect_to_private_stream":
+                    raise cns_privacy.PrivacyPolicyError(
+                        f"Privacy guardrail blocked routing private card {src_card.id} to tracked stream {dest_sid}",
+                        decision="block_private_in_tracked_path",
+                        details={"card_id": src_card.id, "stream": dest_sid},
+                    )
 
             extra_meta: dict[str, Any] = {
                 "routed_from": src_card.id,
@@ -3450,16 +3698,25 @@ def route_intake_card(
                 kf_txt=(f"{kf_txt}\n- Routed from `{src_card.id}`." if kf_txt else f"- Routed from `{src_card.id}`."),
                 hist_entry=f"Routed from `{src_card.id}` into stream `{dest_sid}`" + (f" — {note.strip()}" if note and note.strip() else "."),
                 extra_meta=extra_meta,
+                store=eff_store,
+                repo_root=root,
             )
 
-            moved_to_uid = _epic_uid_for_moved_to(dest_ep, target_id, epic_mod)
+            moved_to_uid = _epic_uid_for_moved_to(dest_ep, target_id, epic_mod, store=eff_store, viewer=eff_viewer)
             hist_note = f"Routed to stream {dest_sid} ({dest_uid})" + (f" — {note.strip()}" if note and note.strip() else "")
             if moved_to_uid is not None:
-                epic_mod._set_status_unlocked(src_ep, src_card.id, "moved", hist_note, moved_to=moved_to_uid)
+                _set_card_status_spi(
+                    src_ep, _src_path, src_card.id, "moved", hist_note,
+                    epic_mod=epic_mod, root=root, store=eff_store, viewer=eff_viewer, moved_to=moved_to_uid,
+                )
             else:
-                epic_mod._set_status_unlocked(src_ep, src_card.id, "done", hist_note)
-            epic_mod.render_epic(dest_ep)
-            epic_mod.render_epic(src_ep)
+                _set_card_status_spi(
+                    src_ep, _src_path, src_card.id, "done", hist_note,
+                    epic_mod=epic_mod, root=root, store=eff_store, viewer=eff_viewer,
+                )
+            if supports_git:
+                epic_mod.render_epic(dest_ep)
+                epic_mod.render_epic(src_ep)
         return {
             "ok": True,
             "action": "route",
@@ -3493,45 +3750,55 @@ def route_intake_card(
                 decision="block_private_in_tracked_path",
                 details={"card_id": src_card.id, "stream": dest_sid},
             )
-        rel_dir = cns_privacy._rel_posix(dest_dir, root)
-        rel_file = cns_privacy._rel_posix(dest_file, root)
-        is_git, tracked, staged = cns_privacy._git_tracked_and_staged_files(root)
-        combined_git = tracked | staged
-        is_staged_or_tracked = (
-            rel_file in combined_git
-            or bool(cns_privacy._path_has_tracked_or_staged_files(rel_file, combined_git))
-            or bool(cns_privacy._path_has_tracked_or_staged_files(rel_dir, combined_git))
-        )
-        if is_git:
-            ignored = cns_privacy._git_check_ignored(root, [rel_file, rel_dir])
-            target_is_gitignored = rel_file in ignored or (target_is_private_stream and rel_dir in ignored)
-        else:
-            target_is_gitignored = False
-        decision = cns_privacy.evaluate_card_privacy_gate(
-            matches_policy,
-            target_is_private_stream,
-            target_is_gitignored,
-            is_staged_or_tracked,
-            False,
-        )
-        if decision not in ("allow_tracked", "allow_private_gitignored"):
-            raise cns_privacy.PrivacyPolicyError(
-                f"Privacy guardrail blocked routing private card {src_card.id} to stream {dest_sid} ({decision})",
-                decision=decision,
-                details={"card_id": src_card.id, "stream": dest_sid, "path": rel_file},
+        if supports_git:
+            rel_dir = cns_privacy._rel_posix(dest_dir, root)
+            rel_file = cns_privacy._rel_posix(dest_file, root)
+            is_git, tracked, staged = cns_privacy._git_tracked_and_staged_files(root)
+            combined_git = tracked | staged
+            is_staged_or_tracked = (
+                rel_file in combined_git
+                or bool(cns_privacy._path_has_tracked_or_staged_files(rel_file, combined_git))
+                or bool(cns_privacy._path_has_tracked_or_staged_files(rel_dir, combined_git))
             )
+            if is_git:
+                ignored = cns_privacy._git_check_ignored(root, [rel_file, rel_dir])
+                target_is_gitignored = rel_file in ignored or (target_is_private_stream and rel_dir in ignored)
+            else:
+                target_is_gitignored = False
+            decision = cns_privacy.evaluate_card_privacy_gate(
+                matches_policy,
+                target_is_private_stream,
+                target_is_gitignored,
+                is_staged_or_tracked,
+                False,
+            )
+            if decision not in ("allow_tracked", "allow_private_gitignored"):
+                raise cns_privacy.PrivacyPolicyError(
+                    f"Privacy guardrail blocked routing private card {src_card.id} to stream {dest_sid} ({decision})",
+                    decision=decision,
+                    details={"card_id": src_card.id, "stream": dest_sid, "path": rel_file},
+                )
 
-    with epic_mod.epic_lock(src_ep):
-        fresh_src = epic_mod.parse_card(src_ep.work / f"{src_card.id}.md")
+    with _acquire_intake_epic_mutex(src_ep, epic_mod, leases=leases, store=eff_store):
+        fresh_src = _read_src_card_spi(_src_path, epic_mod=epic_mod, root=root, store=eff_store, viewer=eff_viewer)
         if fresh_src.status in ("done", "moved", "dropped"):
             raise IntakeValidationError(f"Intake card {fresh_src.id} is no longer open ({fresh_src.status})")
         if epic_mod.is_card_claimed(fresh_src):
             raise epic_mod.CardClaimedError(fresh_src.id, epic_mod.claimed_by(fresh_src) or "active worker")
 
-        dest_dir.mkdir(parents=True, exist_ok=True)
+        if is_posix:
+            dest_dir.mkdir(parents=True, exist_ok=True)
         dest_file = _assert_safe_repo_subpath(root, dest_dir / f"{fresh_src.id}.md", label=f"routed note {fresh_src.id}")
-        if dest_file.exists():
+        if is_posix and dest_file.exists():
             raise IntakeValidationError(f"Destination note {dest_file} already exists")
+        if not is_posix:
+            d_prov, d_ref = _resolve_store_and_ref(dest_file, store=eff_store, repo_root=root, for_write=False)
+            try:
+                d_prov.read(d_ref, viewer=eff_viewer)
+            except cs.ArtifactNotFoundError:
+                pass
+            else:
+                raise IntakeValidationError(f"Destination note {dest_file} already exists")
         fm_yaml = yaml.safe_dump(
             {
                 "id": fresh_src.id,
@@ -3549,7 +3816,6 @@ def route_intake_card(
             allow_unicode=True,
         ).strip()
         mode = 0o600 if eff_vis == "private" or target_is_private_stream else None
-        cs = _storage_spi()
         eff_scope = (
             cs.SCOPE_LOCAL_PRIVATE
             if (eff_vis == "private" or target_is_private_stream)
@@ -3559,12 +3825,17 @@ def route_intake_card(
             dest_file,
             f"---\n{fm_yaml}\n---\n\n# {fresh_src.title}\n\n{scope_txt}\n",
             repo_root=root,
+            store=eff_store,
             scope_id=eff_scope,
             mode=mode,
         )
         hist_note = f"Routed to stream {dest_sid} ({dest_file.name})" + (f" — {note.strip()}" if note and note.strip() else "")
-        epic_mod._set_status_unlocked(src_ep, fresh_src.id, "dropped", hist_note)
-        epic_mod.render_epic(src_ep)
+        _set_card_status_spi(
+            src_ep, _src_path, fresh_src.id, "dropped", hist_note,
+            epic_mod=epic_mod, root=root, store=eff_store, viewer=eff_viewer,
+        )
+        if supports_git:
+            epic_mod.render_epic(src_ep)
     return {
         "ok": True,
         "action": "route",
@@ -3583,6 +3854,9 @@ def drop_intake_card(
     card_id: str,
     rationale: str,
     actor: str = "human_triage",
+    store: Any = None,
+    viewer: Any = None,
+    leases: Any = None,
 ) -> dict[str, Any]:
     """Mark a quarantined ``INB-*`` card ``status: dropped`` with rationale in ``## History``."""
     clean_rationale = " ".join(cns_security.sanitize_untrusted_text(rationale).splitlines()).strip()
@@ -3593,22 +3867,34 @@ def drop_intake_card(
     if raw_root.is_symlink():
         raise IntakeValidationError(f"Refusing symlinked repo_root: {raw_root}")
     root = raw_root.resolve()
+    cs = _storage_spi()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    supports_git = bool(eff_store.capabilities().supports_git_history)
 
-    epic_mod, src_ep, src_card, _src_path = _load_inbox_card_for_triage(root, card_id, actor)
+    epic_mod, src_ep, src_card, _src_path = _load_inbox_card_for_triage(
+        root, card_id, actor, store=eff_store, viewer=eff_viewer
+    )
     if src_card.status in ("done", "moved", "dropped"):
         raise IntakeValidationError(f"Intake card {src_card.id} already has status {src_card.status!r}")
 
-    with epic_mod.epic_lock(src_ep):
-        fresh = epic_mod.parse_card(src_ep.work / f"{src_card.id}.md")
+    with _acquire_intake_epic_mutex(src_ep, epic_mod, leases=leases, store=eff_store):
+        fresh = _read_src_card_spi(_src_path, epic_mod=epic_mod, root=root, store=eff_store, viewer=eff_viewer)
         if epic_mod.is_card_claimed(fresh):
             raise epic_mod.CardClaimedError(fresh.id, epic_mod.claimed_by(fresh) or "active worker")
-        updated_path = epic_mod._set_status_unlocked(
+        updated_path = _set_card_status_spi(
             src_ep,
+            _src_path,
             src_card.id,
             "dropped",
             f"Dropped during intake triage — {clean_rationale}",
+            epic_mod=epic_mod,
+            root=root,
+            store=eff_store,
+            viewer=eff_viewer,
         )
-        epic_mod.render_epic(src_ep)
+        if supports_git:
+            epic_mod.render_epic(src_ep)
 
     return {
         "ok": True,
@@ -3727,14 +4013,16 @@ def resolve_intake_card(
     root = raw_root.resolve()
 
     epic_mod = _import_sibling("epic")
-    found = _find_intake_card_location(root, clean_id)
+    cs = _storage_spi()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    found = _find_intake_card_location(root, clean_id, store=eff_store, viewer=eff_viewer)
     if found is None:
         raise IntakeValidationError(f"Intake card {clean_id!r} not found in quarantined intake streams")
     stream_dir, card_path = found
     src_ep = epic_mod.Epic(stream_dir)
-    cs = _storage_spi()
-    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
-    posix_store = _is_posix_store(store)
+    posix_store = _is_posix_store(eff_store)
+    store = eff_store
 
     # Check SPI read authorization FIRST before acquiring mutex or parsing card content.
     card_prov, card_ref = _resolve_store_and_ref(
@@ -3825,7 +4113,7 @@ def resolve_intake_card(
             expected_version=readable.version_token,
             mode=0o600,
         )
-        if store is None or bool(store.capabilities().supports_git_history):
+        if bool(store.capabilities().supports_git_history):
             epic_mod.render_epic(src_ep)
 
     return {
@@ -3915,7 +4203,13 @@ def _extract_inb_id(raw_ref: Any) -> str | None:
     return m.group(1) if m else None
 
 
-def _resolve_card_meta_and_body(root: Path, card_or_ref: Any) -> tuple[dict[str, Any], str, str]:
+def _resolve_card_meta_and_body(
+    root: Path,
+    card_or_ref: Any,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+) -> tuple[dict[str, Any], str, str]:
     """Resolve a Card, mapping, path, or card ID into ``(meta_dict, body_text, card_id)``."""
     if isinstance(card_or_ref, Mapping):
         meta = dict(card_or_ref)
@@ -3924,10 +4218,14 @@ def _resolve_card_meta_and_body(root: Path, card_or_ref: Any) -> tuple[dict[str,
     if hasattr(card_or_ref, "meta") and hasattr(card_or_ref, "id"):
         return dict(getattr(card_or_ref, "meta") or {}), str(getattr(card_or_ref, "body") or ""), str(card_or_ref.id)
 
+    cs = _storage_spi()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    is_posix = _is_posix_store(eff_store)
     epic_mod = _import_sibling("epic")
     if isinstance(card_or_ref, Path):
         safe_p = _assert_safe_repo_subpath(root, card_or_ref, label="card path")
-        card = epic_mod.parse_card(safe_p)
+        card = _read_src_card_spi(safe_p, epic_mod=epic_mod, root=root, store=eff_store, viewer=eff_viewer)
         if card.error:
             raise IntakeValidationError(f"{safe_p.name}: {card.error}")
         return dict(card.meta), str(card.body or ""), card.id
@@ -3941,13 +4239,30 @@ def _resolve_card_meta_and_body(root: Path, card_or_ref: Any) -> tuple[dict[str,
         ep_hint, sub_id = None, raw_id
 
     if sub_id.startswith("INB-"):
-        found = _find_intake_card_location(root, sub_id)
+        found = _find_intake_card_location(root, sub_id, store=eff_store, viewer=eff_viewer)
         if found is not None:
             _, cand_inb = found
-            c = epic_mod.parse_card(cand_inb)
+            c = _read_src_card_spi(cand_inb, epic_mod=epic_mod, root=root, store=eff_store, viewer=eff_viewer)
             if c.error:
                 raise IntakeValidationError(f"{cand_inb.name}: {c.error}")
             return dict(c.meta), str(c.body or ""), c.id
+
+    if not is_posix:
+        target_name = f"{sub_id}.md"
+        for entry in eff_store.list_refs("", viewer=eff_viewer, recursive=True):
+            lkey = entry.ref.logical_key
+            parts = lkey.split("/")
+            if len(parts) < 4 or parts[-1] != target_name or parts[-2] != "work" or parts[-3] not in ("_cns", "_eos"):
+                continue
+            ep_name = parts[-4]
+            if ep_hint and ep_name != ep_hint:
+                continue
+            c_res = cs.unwrap_readable(eff_store.read(entry.ref, viewer=eff_viewer))
+            c = epic_mod._card_from_read_result(c_res, path=None)
+            if c.error:
+                raise IntakeValidationError(f"{target_name}: {c.error}")
+            return dict(c.meta), str(c.body or ""), c.id
+        raise IntakeValidationError(f"Card {raw_id!r} not found in non-POSIX store")
 
     streams = cns_privacy._load_all_configured_streams(root)
     policy = cns_privacy.load_privacy_policy(root)
@@ -3960,7 +4275,7 @@ def _resolve_card_meta_and_body(root: Path, card_or_ref: Any) -> tuple[dict[str,
             label=f"card {sub_id}",
         )
         if cand.is_file():
-            c = epic_mod.parse_card(cand)
+            c = epic_mod.parse_card(cand, viewer=eff_viewer)
             if c.error:
                 raise IntakeValidationError(f"{cand.name}: {c.error}")
             return dict(c.meta), str(c.body or ""), c.id
@@ -3979,6 +4294,9 @@ def _outbound_channel_and_visibility(src_channel: str, src_vis: str | None) -> t
 def resolve_ship_notify_targets(
     repo_root: Path | str,
     promoted_card: Any,
+    *,
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Resolve ``promoted_from: INB-...`` locally against gitignored private ``#1 Inbox``.
 
@@ -3988,8 +4306,11 @@ def resolve_ship_notify_targets(
     if raw_root.is_symlink():
         raise IntakeValidationError(f"Refusing symlinked repo_root: {raw_root}")
     root = raw_root.resolve()
+    cs = _storage_spi()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
 
-    meta, _body, cid = _resolve_card_meta_and_body(root, promoted_card)
+    meta, _body, cid = _resolve_card_meta_and_body(root, promoted_card, store=eff_store, viewer=eff_viewer)
     promoted_from_raw = meta.get("promoted_from")
     inb_id = _extract_inb_id(promoted_from_raw)
     if not inb_id and cid.startswith("INB-"):
@@ -4007,7 +4328,7 @@ def resolve_ship_notify_targets(
             "targets": [],
         }
 
-    found_inb = _find_intake_card_location(root, inb_id)
+    found_inb = _find_intake_card_location(root, inb_id, store=eff_store, viewer=eff_viewer)
     if found_inb is None:
         return {
             "ok": True,
@@ -4023,7 +4344,7 @@ def resolve_ship_notify_targets(
     _, inb_path = found_inb
 
     epic_mod = _import_sibling("epic")
-    inb_card = epic_mod.parse_card(inb_path)
+    inb_card = _read_src_card_spi(inb_path, epic_mod=epic_mod, root=root, store=eff_store, viewer=eff_viewer)
     if inb_card.error:
         raise IntakeValidationError(f"{inb_path.name}: {inb_card.error}")
     inb_meta = dict(inb_card.meta)
@@ -4087,6 +4408,9 @@ def draft_intake_reply(
     summary: str = "",
     use_recall: bool = True,
     now_ts: float | None = None,
+    store: Any = None,
+    viewer: Any = None,
+    leases: Any = None,
 ) -> dict[str, Any]:
     """Build a ``$0`` draft reply using ``cns_recall`` context and save to ``0o600`` ``.eos-local/intake_reply_drafts.json``.
 
@@ -4096,9 +4420,13 @@ def draft_intake_reply(
     if raw_root.is_symlink():
         raise IntakeValidationError(f"Refusing symlinked repo_root: {raw_root}")
     root = raw_root.resolve()
+    cs = _storage_spi()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    is_posix = _is_posix_store(eff_store)
 
-    meta, body_text, resolved_cid = _resolve_card_meta_and_body(root, card_id)
-    target_info = resolve_ship_notify_targets(root, meta if resolved_cid else card_id)
+    meta, body_text, resolved_cid = _resolve_card_meta_and_body(root, card_id, store=eff_store, viewer=eff_viewer)
+    target_info = resolve_ship_notify_targets(root, meta if resolved_cid else card_id, store=eff_store, viewer=eff_viewer)
     if not target_info.get("targets"):
         raise IntakeValidationError(
             f"No outbound reply target could be resolved for card {resolved_cid or card_id!r}"
@@ -4180,10 +4508,11 @@ def draft_intake_reply(
     date_compact = datetime.fromtimestamp(ts_val, tz=timezone.utc).strftime("%Y%m%d")
     now_iso = datetime.fromtimestamp(ts_val, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    drafts_path = _drafts_store_path(root)
+    drafts_target: Path | str = _drafts_store_path(root) if is_posix else ".cns-local/intake_reply_drafts.json"
+    drafts_path = drafts_target if isinstance(drafts_target, Path) else (root / drafts_target)
     lock_path = _drafts_lock_path(root)
-    with _local_state_lock(lock_path):
-        doc = _read_drafts_doc_unlocked(root)
+    with _local_state_lock(lock_path, repo_root=root, leases=leases, store=eff_store):
+        doc = _read_drafts_doc_unlocked(root, store=eff_store, viewer=eff_viewer)
         seq = int(doc["next_seq"])
         draft_id = f"DRF-{date_compact}-{seq:03d}"
         while draft_id in doc["drafts"]:
@@ -4212,7 +4541,7 @@ def draft_intake_reply(
         }
         doc["drafts"][draft_id] = draft_record
         doc["next_seq"] = seq + 1
-        _spi_write_json(drafts_path, doc, repo_root=root, mode=0o600)
+        _spi_write_json(drafts_target, doc, repo_root=root, store=eff_store, scope_id=cs.SCOPE_LOCAL_PRIVATE, mode=0o600)
 
     return {
         "ok": True,

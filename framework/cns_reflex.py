@@ -94,9 +94,11 @@ def _leases_spi() -> Any:
     return _csl
 
 
-def _is_posix_store(store: Any | None) -> bool:
+def _is_posix_store(store: Any | None, repo_root: Path | str | None = None) -> bool:
     if store is None:
-        return True
+        if repo_root is None:
+            return True
+        store = _storage_spi().StoreRegistry.for_repo(Path(repo_root).expanduser().resolve()).get_provider()
     return bool(store.capabilities().posix_path_backed)
 
 
@@ -1314,16 +1316,17 @@ def _load_reflex_state_readonly(
     Returns ``(state, exists, corrupt, mode_ok)``. Fails closed on ``Locked`` / ``Redacted``.
     """
     cs = _storage_spi()
-    if store is not None and not _is_posix_store(store):
-        caps = store.capabilities()
-        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    if not _is_posix_store(eff_store):
+        caps = eff_store.capabilities()
+        mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
         ref = cs.ObjRef(
             backend=caps.backend_id,
             mount=mount_id,
             logical_key=".cns-local/reflex_state.json",
         )
         try:
-            raw_text = _spi_read_text(ref, repo_root=root, store=store, viewer=viewer)
+            raw_text = _spi_read_text(ref, repo_root=root, store=eff_store, viewer=viewer)
         except (cs.ArtifactNotFoundError, FileNotFoundError):
             return _default_state(), False, False, True
         except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
@@ -1411,15 +1414,16 @@ def _save_reflex_state(
     state["private_keys"] = pk
 
     cs = _storage_spi()
-    if store is not None and not _is_posix_store(store):
-        caps = store.capabilities()
-        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    if not _is_posix_store(eff_store):
+        caps = eff_store.capabilities()
+        mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
         ref = cs.ObjRef(
             backend=caps.backend_id,
             mount=mount_id,
             logical_key=".cns-local/reflex_state.json",
         )
-        _spi_write_json(ref, state, repo_root=root, store=store, scope_id=cs.SCOPE_LOCAL_PRIVATE, mode=0o600)
+        _spi_write_json(ref, state, repo_root=root, store=eff_store, scope_id=cs.SCOPE_LOCAL_PRIVATE, mode=0o600)
         return ref.uri
     state_path = _validated_local_file(root, REFLEX_STATE_REL_PATH, create_dir=True)
     _spi_write_json(state_path, state, repo_root=root, store=store, scope_id=cs.SCOPE_LOCAL_PRIVATE, mode=0o600)
@@ -1435,13 +1439,14 @@ def reset_reflex_state(
 ) -> dict[str, Any]:
     """Atomically reset ``.cns-local/reflex_state.json`` (or legacy ``.eos-local/reflex_state.json``) to clean ``0o600`` state."""
     root = _resolve_repo_root(repo_root)
-    with _reflex_state_lock(root, leases=leases, store=store):
-        prev_state, existed, was_corrupt, _mode_ok = _load_reflex_state_readonly(root, store=store, viewer=viewer)
+    eff_store = store if store is not None else _storage_spi().StoreRegistry.for_repo(root).get_provider()
+    with _reflex_state_lock(root, leases=leases, store=eff_store):
+        prev_state, existed, was_corrupt, _mode_ok = _load_reflex_state_readonly(root, store=eff_store, viewer=viewer)
         fresh = _default_state()
         now_ts = time.time()
         fresh["updated_at"] = now_ts
         fresh["updated_iso"] = _utc_iso(now_ts)
-        _save_reflex_state(root, fresh, store=store)
+        _save_reflex_state(root, fresh, store=eff_store)
     return {
         "ok": True,
         "reset": True,
@@ -1460,9 +1465,10 @@ def _is_kill_switch_active_on_disk(
 ) -> bool:
     """Read ``.cns-local/kill_switch.json`` (or legacy ``.eos-local/kill_switch.json``) via Storage SPI; fail-closed."""
     cs = _storage_spi()
-    if store is not None and not _is_posix_store(store):
-        caps = store.capabilities()
-        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    if not _is_posix_store(eff_store):
+        caps = eff_store.capabilities()
+        mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
         for dir_name in (".cns-local", ".eos-local"):
             ref = cs.ObjRef(
                 backend=caps.backend_id,
@@ -1470,7 +1476,7 @@ def _is_kill_switch_active_on_disk(
                 logical_key=f"{dir_name}/kill_switch.json",
             )
             try:
-                raw_text = _spi_read_text(ref, repo_root=root, store=store, viewer=viewer)
+                raw_text = _spi_read_text(ref, repo_root=root, store=eff_store, viewer=viewer)
                 data = json.loads(raw_text)
             except (cs.ArtifactNotFoundError, FileNotFoundError):
                 continue

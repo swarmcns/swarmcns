@@ -86,9 +86,11 @@ def _leases_spi() -> Any:
     return _csl
 
 
-def _store_is_posix(store: Any = None) -> bool:
+def _store_is_posix(store: Any = None, repo_root: Path | str | None = None) -> bool:
     if store is None:
-        return True
+        if repo_root is None:
+            return True
+        store = _storage_spi().StoreRegistry.for_repo(Path(repo_root).expanduser().resolve()).get_provider()
     return bool(store.capabilities().posix_path_backed)
 
 
@@ -4438,17 +4440,18 @@ def _read_eos_local_json(
 ) -> Any:
     cs = _storage_spi()
     root = Path(repo_root).expanduser().resolve()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
-    if store is not None and not _store_is_posix(store):
-        caps = store.capabilities()
-        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+    if not _store_is_posix(eff_store):
+        caps = eff_store.capabilities()
+        mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
         ref = cs.ObjRef(
             backend=caps.backend_id,
             mount=mount_id,
             logical_key=f".cns-local/{filename}",
         )
         try:
-            res = store.read(ref, viewer=eff_viewer)
+            res = eff_store.read(ref, viewer=eff_viewer)
             raw = cs.unwrap_readable(res).as_text()
         except cs.ArtifactNotFoundError:
             return copy.deepcopy(default)
@@ -4511,16 +4514,17 @@ def _write_eos_local_json_0600(
 ) -> Path:
     cs = _storage_spi()
     root = Path(repo_root).expanduser().resolve()
-    if store is not None and not _store_is_posix(store):
-        caps = store.capabilities()
-        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    if not _store_is_posix(eff_store):
+        caps = eff_store.capabilities()
+        mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
         ref = cs.ObjRef(
             backend=caps.backend_id,
             mount=mount_id,
             logical_key=f".cns-local/{filename}",
         )
         serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
-        store.write_cas(
+        eff_store.write_cas(
             ref,
             serialized,
             expected_version=cs.UNCONDITIONAL,
