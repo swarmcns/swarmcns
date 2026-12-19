@@ -70,6 +70,7 @@ if __package__:
         Redacted,
         SCOPE_LOCAL_PRIVATE,
         SCOPE_PUBLIC,
+        SCOPE_REPO_PRIVATE,
         ScopeId,
         ScopeLattice,
         ScopeViolationError,
@@ -95,6 +96,7 @@ else:  # pragma: no cover - direct framework/ import path
         Redacted,
         SCOPE_LOCAL_PRIVATE,
         SCOPE_PUBLIC,
+        SCOPE_REPO_PRIVATE,
         ScopeId,
         ScopeLattice,
         ScopeViolationError,
@@ -452,8 +454,14 @@ class StoreBackedOpaqueShardStore:
     Uses ``read_blob`` / ``write_blob`` exclusively so backends with
     ``allow_plaintext_disk_index=False`` persist opaque/encrypted bytes with
     zero plaintext SQLite files on disk and honor the Zero-Deletion invariant
-    (``purge_shard`` overwrites with a purge tombstone and drops the scope from
-    the stored manifest).
+    (``purge_shard`` overwrites per-scope blobs with a purge tombstone).
+
+    Each scope's opaque shard blob (``.shard``) and per-scope marker
+    (``.scope.json``) are stored strictly under that scope's own ``scope_id`` —
+    there is NO shared ``manifest.json`` under ``local_private`` — so viewers
+    lacking ``local_private`` (e.g. ``{"public"}`` or ``{"mount:client_a"}``)
+    can save, load, purge, and list their own shards with zero
+    ``ArtifactLockedError``.
     """
 
     def __init__(
@@ -463,7 +471,7 @@ class StoreBackedOpaqueShardStore:
         prefix: str = DEFAULT_OPAQUE_PREFIX,
         backend: str | None = None,
         mount: str = DEFAULT_MOUNT,
-        manifest_scope: ScopeId = SCOPE_LOCAL_PRIVATE,
+        manifest_scope: ScopeId | None = None,
         viewer: ViewerContext | None = None,
     ) -> None:
         self._store = store
@@ -474,7 +482,10 @@ class StoreBackedOpaqueShardStore:
         if not clean_prefix or ".." in clean_prefix or "\\" in clean_prefix:
             raise ShardSecurityError(f"Invalid opaque shard prefix: {prefix!r}")
         self._prefix = clean_prefix
-        self._manifest_scope = validate_scope_id(manifest_scope)
+        # Kept only for signature compatibility; never used for shared manifests.
+        self._manifest_scope: ScopeId | None = (
+            validate_scope_id(manifest_scope) if manifest_scope is not None else None
+        )
         self._viewer = viewer
         self._known_scopes: set[ScopeId] = set()
 
@@ -485,11 +496,11 @@ class StoreBackedOpaqueShardStore:
             logical_key=f"{self._prefix}/{scope_shard_hash(scope_id)}.shard",
         )
 
-    def _manifest_ref(self) -> ObjRef:
+    def _scope_meta_ref(self, scope_id: ScopeId) -> ObjRef:
         return ObjRef(
             backend=self._backend,
             mount=self._mount,
-            logical_key=f"{self._prefix}/manifest.json",
+            logical_key=f"{self._prefix}/{scope_shard_hash(scope_id)}.scope.json",
         )
 
     def _viewer_for_scope(self, scope_id: ScopeId) -> ViewerContext:
@@ -500,45 +511,17 @@ class StoreBackedOpaqueShardStore:
             visible=frozenset({scope_id}),
         )
 
-    def _read_manifest_scopes(self) -> dict[ScopeId, dict[str, Any]]:
-        ref = self._manifest_ref()
-        viewer = self._viewer_for_scope(self._manifest_scope)
-        try:
-            res = self._store.read_blob(ref, viewer=viewer)
-        except ArtifactNotFoundError:
-            return {}
-        readable = unwrap_readable(res)
-        raw = readable.as_bytes()
-        if not raw or raw == _PURGED_TOMBSTONE:
-            return {}
-        try:
-            parsed = json.loads(raw.decode("utf-8"))
-        except Exception as exc:  # noqa: BLE001
-            raise ShardCodecError(f"Corrupt opaque shard manifest: {exc}") from exc
-        entries = parsed.get("scopes") if isinstance(parsed, dict) else None
-        if not isinstance(entries, dict):
-            return {}
-        out: dict[ScopeId, dict[str, Any]] = {}
-        for k, v in entries.items():
-            try:
-                sk = validate_scope_id(k)
-            except ScopeViolationError:
-                continue
-            out[sk] = dict(v) if isinstance(v, Mapping) else {}
-        return out
-
-    def _write_manifest_scopes(self, entries: Mapping[ScopeId, Mapping[str, Any]]) -> None:
-        payload = {
-            "format": "cns_opaque_shard_manifest",
-            "version": 1,
-            "scopes": {k: dict(entries[k]) for k in sorted(entries.keys())},
+    def _list_viewer(self) -> ViewerContext:
+        if self._viewer is not None:
+            return self._viewer
+        fallback_scopes = set(self._known_scopes) | {
+            SCOPE_PUBLIC,
+            SCOPE_REPO_PRIVATE,
+            SCOPE_LOCAL_PRIVATE,
         }
-        self._store.write_blob(
-            self._manifest_ref(),
-            _canonical_json_bytes(payload),
-            expected_version=UNCONDITIONAL,
-            scope_id=self._manifest_scope,
-            mode=0o600,
+        return ViewerContext(
+            viewer_id="opaque-shard-store",
+            visible=frozenset(fallback_scopes),
         )
 
     def save_shard_bytes(
@@ -559,13 +542,24 @@ class StoreBackedOpaqueShardStore:
             scope_id=valid,
             mode=0o600,
         )
-        self._known_scopes.add(valid)
-        entries = self._read_manifest_scopes()
         entry_meta = dict(meta or {})
-        entry_meta["sha256"] = hashlib.sha256(raw).hexdigest()
-        entry_meta["size_bytes"] = len(raw)
-        entries[valid] = entry_meta
-        self._write_manifest_scopes(entries)
+        marker = {
+            "format": "cns_opaque_shard_entry",
+            "version": 1,
+            "scope_id": valid,
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "size_bytes": len(raw),
+            "meta": entry_meta,
+            "purged": False,
+        }
+        self._store.write_blob(
+            self._scope_meta_ref(valid),
+            _canonical_json_bytes(marker),
+            expected_version=UNCONDITIONAL,
+            scope_id=valid,
+            mode=0o600,
+        )
+        self._known_scopes.add(valid)
 
     def load_shard_bytes(self, scope_id: ScopeId) -> bytes | None:
         valid = validate_scope_id(scope_id)
@@ -590,19 +584,73 @@ class StoreBackedOpaqueShardStore:
             scope_id=valid,
             mode=0o600,
         )
+        self._store.write_blob(
+            self._scope_meta_ref(valid),
+            _PURGED_TOMBSTONE,
+            expected_version=UNCONDITIONAL,
+            scope_id=valid,
+            mode=0o600,
+        )
         self._known_scopes.discard(valid)
-        entries = self._read_manifest_scopes()
-        if valid in entries:
-            entries.pop(valid, None)
-            self._write_manifest_scopes(entries)
+
+    def _read_scope_marker(self, ref: ObjRef, viewer: ViewerContext) -> ScopeId | None:
+        try:
+            res = self._store.read_blob(ref, viewer=viewer)
+        except ArtifactNotFoundError:
+            return None
+        if isinstance(res, (Locked, Redacted)):
+            return None
+        if not isinstance(res, Readable):
+            return None
+        raw = res.as_bytes()
+        if not raw or raw == _PURGED_TOMBSTONE:
+            return None
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(parsed, dict) or parsed.get("purged") is True:
+            return None
+        raw_sc = parsed.get("scope_id")
+        try:
+            sc = validate_scope_id(raw_sc)
+        except ScopeViolationError:
+            return None
+        if validate_scope_id(res.scope_id) != sc:
+            return None
+        if self._viewer is not None and not self._viewer.can_see(sc):
+            return None
+        return sc
 
     def list_stored_scopes(self) -> list[ScopeId]:
-        entries = self._read_manifest_scopes()
-        merged = set(entries.keys()) | set(self._known_scopes)
-        # Filter against manifest entries when manifest is populated; fallback to known cache
-        if entries:
-            return sorted(entries.keys())
-        return sorted(merged)
+        viewer = self._list_viewer()
+        if not viewer.visible:
+            return []
+        discovered: set[ScopeId] = set()
+        entries = self._store.list_refs(self._prefix, viewer=viewer, recursive=True)
+        for entry in entries:
+            if not entry.ref.logical_key.endswith(".scope.json"):
+                continue
+            try:
+                entry_sc = validate_scope_id(entry.scope_id)
+            except ScopeViolationError:
+                continue
+            if self._viewer is not None and not self._viewer.can_see(entry_sc):
+                continue
+            sc = self._read_scope_marker(entry.ref, viewer)
+            if sc is not None and sc == entry_sc:
+                discovered.add(sc)
+        # Also verify scopes recorded on this instance (covers stores whose list_refs
+        # may filter or remap dot-prefixed paths).
+        for known_sc in list(self._known_scopes):
+            if known_sc in discovered:
+                continue
+            if self._viewer is not None and not self._viewer.can_see(known_sc):
+                continue
+            sc = self._read_scope_marker(self._scope_meta_ref(known_sc), self._viewer_for_scope(known_sc))
+            if sc is not None:
+                discovered.add(sc)
+        return sorted(discovered)
 
 
 # ---------------------------------------------------------------------------
@@ -2635,6 +2683,20 @@ def _should_skip_ingest_entry(entry: ArtifactEntry, *, has_custom_builder: bool)
     return False
 
 
+def _clamp_scope_with_floor(
+    scope_id: ScopeId,
+    scope_floor: ScopeId | None,
+    lattice: ScopeLattice,
+) -> ScopeId:
+    """Enforce a mount's ``default_scope`` as a non-downgradable isolation floor."""
+    valid = validate_scope_id(scope_id)
+    if scope_floor is None or scope_floor == SCOPE_PUBLIC:
+        return valid
+    if lattice.leq(scope_floor, valid):
+        return valid
+    return scope_floor
+
+
 def ingest_store_into_shards(
     store: ArtifactStoreProvider,
     provider: SqliteRecallShardProvider,
@@ -2648,6 +2710,7 @@ def ingest_store_into_shards(
     force_full: bool = False,
     revoked_scopes: Iterable[ScopeId] = (),
     doc_builder: Any = None,
+    scope_floor: ScopeId | None = None,
 ) -> dict[str, Any]:
     """Incrementally ingest an :class:`ArtifactStoreProvider` into per-scope shards.
 
@@ -2692,6 +2755,24 @@ def ingest_store_into_shards(
         purged_scopes.append(rev_sc)
         revoked_set.add(rev_sc)
     eff_viewer = viewer.restrict(viewer.visible - revoked_set) if revoked_set else viewer
+    eff_scope_floor = validate_scope_id(scope_floor) if scope_floor is not None else None
+
+    if eff_scope_floor is not None and not eff_viewer.can_see(eff_scope_floor):
+        return {
+            "backend": eff_backend,
+            "mount": eff_mount,
+            "scopes_touched": [],
+            "ingested": 0,
+            "updated": 0,
+            "skipped_unchanged": 0,
+            "evicted": 0,
+            "locked_evicted": 0,
+            "redacted_evicted": 0,
+            "edges_materialized": 0,
+            "edges_rejected_priv06": 0,
+            "purged_scopes": sorted(set(purged_scopes)),
+            "reads_performed": 0,
+        }
 
     entries: list[ArtifactEntry] = store.list_refs(clean_prefix, viewer=eff_viewer, recursive=True)
     visible_unlocked = set(_visible_unlocked_shards(provider, eff_viewer))
@@ -2718,7 +2799,7 @@ def ingest_store_into_shards(
     for entry in entries:
         if _should_skip_ingest_entry(entry, has_custom_builder=has_custom_builder):
             continue
-        sc = validate_scope_id(entry.scope_id)
+        sc = _clamp_scope_with_floor(entry.scope_id, eff_scope_floor, eff_lattice)
         if sc not in visible_unlocked:
             continue
         by_scope.setdefault(sc, []).append(entry)
@@ -2798,7 +2879,7 @@ def ingest_store_into_shards(
             if not isinstance(res, Readable):
                 raise StorageError(f"Unexpected ReadResult type from store.read(): {type(res).__name__}")
 
-            actual_scope = validate_scope_id(res.scope_id)
+            actual_scope = _clamp_scope_with_floor(res.scope_id, eff_scope_floor, eff_lattice)
             if actual_scope != sc:
                 # Artifact changed scope mid-read; evict stale entry from old scope
                 if prev is not None:

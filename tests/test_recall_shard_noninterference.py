@@ -686,3 +686,48 @@ def test_cns_recall_shard_provider_integration(tmp_path: Path) -> None:
         assert ep_all["epics"][0]["total"] == 2
     finally:
         provider.close_all()
+
+
+def test_store_backed_opaque_shard_store_non_local_private_viewers(tmp_path: Path) -> None:
+    """P1-5: Viewers lacking local_private save/load/list/purge their own opaque shards with zero ArtifactLockedError."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    backing = cns_storage_sqlite.SqliteLocalStore(
+        mount_id="enc_mount",
+        repo_root=repo,
+        allow_plaintext_disk_index=False,
+        in_memory=True,
+    )
+    v_pub = cns_storage.ViewerContext.public_only()
+    v_a = cns_storage.ViewerContext.create(visible={"mount:client_a"})
+
+    pub_opaque = shards.StoreBackedOpaqueShardStore(backing, mount="enc_mount", viewer=v_pub)
+    a_opaque = shards.StoreBackedOpaqueShardStore(backing, mount="enc_mount", viewer=v_a)
+
+    pub_opaque.save_shard_bytes("public", b"pub-opaque-payload")
+    a_opaque.save_shard_bytes("mount:client_a", b"client-a-opaque-payload")
+
+    # Neither viewer requires local_private and neither sees the other's scope
+    assert pub_opaque.load_shard_bytes("public") == b"pub-opaque-payload"
+    assert a_opaque.load_shard_bytes("mount:client_a") == b"client-a-opaque-payload"
+    assert pub_opaque.list_stored_scopes() == ["public"]
+    assert a_opaque.list_stored_scopes() == ["mount:client_a"]
+
+    # No shared manifest.json blob exists under local_private
+    all_keys = {
+        e.ref.logical_key
+        for e in backing.list_refs(
+            shards.DEFAULT_OPAQUE_PREFIX,
+            viewer=cns_storage.ViewerContext.create(visible={"public", "local_private", "mount:client_a"}),
+            recursive=True,
+        )
+    }
+    assert not any(k.endswith("manifest.json") for k in all_keys)
+
+    # Purge works cleanly without local_private clearance
+    pub_opaque.purge_shard("public")
+    assert pub_opaque.load_shard_bytes("public") is None
+    assert pub_opaque.list_stored_scopes() == []
+    # mount:client_a remains intact
+    assert a_opaque.load_shard_bytes("mount:client_a") == b"client-a-opaque-payload"
+    assert a_opaque.list_stored_scopes() == ["mount:client_a"]

@@ -794,7 +794,50 @@ def test_companion_git_module_cache_keyed_by_common_dir(tmp_path: Path) -> None:
     s2 = cg.get_companion_git_store(comp, mount_id="ext", primary_repo_root=primary)
     assert s1 is s2
     assert s1.common_dir_key == str(Path(os.path.realpath(str(comp / ".git"))))
+    s3 = cg.get_companion_git_store(
+        comp, mount_id="ext", primary_repo_root=primary, default_scope="mount:ext"
+    )
+    assert s3 is not s1
     cg.clear_companion_git_store_cache()
+
+
+def test_p0_3_companion_mount_floor_and_front_matter_precedence(tmp_path: Path) -> None:
+    primary = tmp_path / "primary"
+    comp = tmp_path / "partner_repo"
+    _init_git_repo(primary)
+    _init_git_repo(comp)
+
+    work = comp / "specs/EPIC_P/_cns/work"
+    work.mkdir(parents=True)
+    (work / "PUB_FM.md").write_text(
+        "---\nid: PUB_FM\nvisibility: public\n---\n# Partner secret marked public\n",
+        encoding="utf-8",
+    )
+    (work / "LOCAL_FM.md").write_text(
+        '---\nvisibility: public\nscope_id: "local_private"\n---\n# Stricter local_private\n',
+        encoding="utf-8",
+    )
+
+    store = cg.CompanionGitStore(
+        comp, mount_id="partner", primary_repo_root=primary, default_scope="mount:partner"
+    )
+    pub_v = cns_storage.ViewerContext.public_only()
+    partner_v = cns_storage.ViewerContext.create(
+        "partner_agent", visible=frozenset({"public", "mount:partner"})
+    )
+    ref_pub = cns_storage.ObjRef("companion_git", "partner", "specs/EPIC_P/_cns/work/PUB_FM.md")
+    ref_loc = cns_storage.ObjRef("companion_git", "partner", "specs/EPIC_P/_cns/work/LOCAL_FM.md")
+
+    # Isolated mount default_scope cannot be downgraded by visibility: public.
+    lk = store.read(ref_pub, viewer=pub_v)
+    assert isinstance(lk, cns_storage.Locked) and lk.scope_id == "mount:partner"
+    assert store.list_refs("specs", viewer=pub_v) == []
+    rd = store.read(ref_pub, viewer=partner_v)
+    assert isinstance(rd, cns_storage.Readable) and rd.scope_id == "mount:partner"
+
+    # More restrictive scope_id: local_private stays locked even for partner_agent.
+    lk_loc = store.read(ref_loc, viewer=partner_v)
+    assert isinstance(lk_loc, cns_storage.Locked) and lk_loc.scope_id == "local_private"
 
 
 def test_companion_git_changeset_globs_special_filenames_and_three_dot_diff(tmp_path: Path) -> None:

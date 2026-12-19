@@ -389,6 +389,30 @@ def _derive_scope_id(
     return cns_storage.SCOPE_PUBLIC
 
 
+def _extract_locked_local_scope_for_indexer(root: Path, card_path: Path) -> str | None:
+    """Return the isolated ``scope_id`` of a local ``git_plain`` card locked from ``local_cli()``.
+
+    Used strictly by the local-disk recall/card indexer so cards declaring explicit
+    ``scope_id: mount:*`` / ``tenant:*`` / ``stream:*`` inside the local checkout are
+    indexed strictly under their own ``scope_id`` column (never leaked into other scopes
+    and always filtered by ``ViewerContext`` at query time).
+    """
+    try:
+        reg = cns_storage.StoreRegistry.for_repo(root)
+        ref = reg.to_ref(card_path, repo_root=root, for_write=False)
+        prov = reg.get_provider(ref.mount)
+        if prov.capabilities().backend_id != cns_storage.DEFAULT_BACKEND:
+            return None
+        res = prov.stat(ref, viewer=cns_storage.ViewerContext.public_only())
+        if isinstance(res, cns_storage.Locked):
+            sc = cns_storage.normalize_scope_id(res.scope_id)
+            if sc.startswith(("mount:", "tenant:", "stream:")):
+                return sc
+    except Exception:
+        return None
+    return None
+
+
 def _doc_row_scope_id(drow: sqlite3.Row | dict[str, Any], mdict: dict[str, Any] | None = None) -> str:
     """Extract canonical ``scope_id`` from a ``docs``/``card_index`` row and optional metadata dict."""
     meta = mdict or {}
@@ -2087,6 +2111,19 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
 
         cards, _errs, extras = streams_mod._load_cards_cached(ep, epic_mod)
         for cid, card in cards.items():
+            if getattr(card, "read_state", "readable") == "locked" and getattr(card, "path", None) is not None:
+                _locked_scope = _extract_locked_local_scope_for_indexer(root, card.path)
+                if _locked_scope is not None:
+                    _idx_viewer = cns_storage.ViewerContext.create(
+                        visible=frozenset({_locked_scope}),
+                        viewer_id="local_indexer",
+                    )
+                    card = epic_mod.parse_card(card.path, viewer=_idx_viewer)
+                    try:
+                        _ltxt, _ = streams_mod._safe_read_text(card.path, viewer=_idx_viewer, repo_root=root)
+                        extras[cid] = (0, 0, _ltxt)
+                    except Exception:
+                        pass
             if getattr(card, "error", None):
                 continue
             ok, rel_path = _is_safe_indexable_file(
@@ -2963,6 +3000,7 @@ def build_or_refresh_recall_index(repo_root: Path | str, *, force: bool = False)
                         and meta_rows.get("provenance_tier_v") == PROVENANCE_TIER_SCHEMA_MARKER
                         and _docs_has_review_columns(conn)
                         and _docs_has_provenance_columns(conn)
+                        and _docs_has_scope_column(conn)
                     ):
                         total_docs = int(conn.execute("SELECT COUNT(*) FROM docs").fetchone()[0])
                         public_docs = int(conn.execute("SELECT COUNT(*) FROM fts_public").fetchone()[0])
@@ -4324,6 +4362,971 @@ def _row_provenance_metadata(
     return author, tier, has_receipt, receipt_sha_valid
 
 
+def _scopes_require_shard_isolation(
+    db_scopes: Iterable[str],
+    viewer: cns_storage.ViewerContext,
+) -> bool:
+    """Return True when pooled ``fts_private`` / Hebbian tables cannot preserve noninterference.
+
+    Classic binary repos (only ``public`` + ``local_private``) with binary
+    viewers (``public_only`` or full ``local_cli``) keep the fast dual-table
+    path. Any corpus with multiple distinct non-public scopes (e.g.
+    ``repo_private`` + ``local_private`` or ``mount:client_a`` +
+    ``mount:client_b``), any namespaced scope (``mount:*``/``tenant:*``/
+    ``stream:*``), or any viewer with non-binary clearance (e.g.
+    ``{"public", "repo_private"}`` excluding ``"local_private"``) MUST route
+    through per-scope isolated ``SqliteRecallShardProvider`` shards.
+    """
+    non_public_db = {str(s) for s in db_scopes if s and str(s) != cns_storage.SCOPE_PUBLIC}
+    if len(non_public_db) > 1:
+        return True
+    if any(":" in s for s in non_public_db):
+        return True
+    non_public_viewer = {str(s) for s in viewer.visible if s and str(s) != cns_storage.SCOPE_PUBLIC}
+    if any(":" in s for s in non_public_viewer):
+        return True
+    if (
+        cns_storage.SCOPE_REPO_PRIVATE in non_public_viewer
+        and cns_storage.SCOPE_LOCAL_PRIVATE not in non_public_viewer
+    ):
+        return True
+    return False
+
+
+def _collect_distinct_table_scopes(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    """Return distinct ``scope_id`` values present in ``table_name`` if column exists."""
+    existing = _get_existing_tables(conn)
+    if table_name not in existing:
+        return set()
+    cols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
+    if "scope_id" not in cols:
+        return set()
+    out: set[str] = set()
+    for row in conn.execute(f"SELECT DISTINCT scope_id FROM {table_name}").fetchall():
+        raw = str(row[0] or "").strip()
+        if raw:
+            out.add(raw)
+    return out
+
+
+def _sync_visible_doc_scopes_to_shard_provider(
+    conn: sqlite3.Connection,
+    provider: Any,
+    visible_scopes: Sequence[str],
+    *,
+    lattice: cns_storage.ScopeLattice,
+) -> list[str]:
+    """Lazily mirror ONLY ``visible_scopes`` doc rows/chunks/edges into per-scope shards.
+
+    Never reads rows from scopes outside ``visible_scopes`` so hidden-scope
+    mutations leave visible shard signatures and bytes 100% untouched.
+    Preserves Hebbian tables (``edge_reinforcement``, ``recall_recent_exposures``,
+    ``consumed_exposures``) across corpus refreshes.
+    """
+    existing = _get_existing_tables(conn)
+    if "docs" not in existing:
+        return []
+    visible_set = set(visible_scopes)
+    has_scope_col = _docs_has_scope_column(conn)
+    if not has_scope_col:
+        return []
+
+    sc_sql, sc_params = _scope_in_sql("scope_id", visible_scopes)
+    all_visible_doc_scopes: dict[str, str] = {}
+    docs_by_scope: dict[str, list[dict[str, Any]]] = {sc: [] for sc in visible_scopes}
+    for drow in conn.execute(f"SELECT * FROM docs WHERE {sc_sql} ORDER BY doc_id ASC", sc_params).fetchall():
+        dd = dict(drow)
+        did = str(dd["doc_id"])
+        sc = str(dd.get("scope_id") or cns_storage.SCOPE_PUBLIC)
+        if sc not in visible_set:
+            continue
+        all_visible_doc_scopes[did] = sc
+        docs_by_scope.setdefault(sc, []).append(dd)
+
+    meta_by_id: dict[str, dict[str, Any]] = {}
+    if "doc_meta" in existing and all_visible_doc_scopes:
+        doc_ids_all = sorted(all_visible_doc_scopes.keys())
+        for chunk_start in range(0, len(doc_ids_all), 400):
+            batch = doc_ids_all[chunk_start : chunk_start + 400]
+            ph = ",".join("?" for _ in batch)
+            for mrow in conn.execute(
+                f"SELECT doc_id, meta_json FROM doc_meta WHERE doc_id IN ({ph})",
+                batch,
+            ).fetchall():
+                try:
+                    meta_by_id[str(mrow["doc_id"])] = json.loads(str(mrow["meta_json"] or "{}"))
+                except ValueError:
+                    meta_by_id[str(mrow["doc_id"])] = {}
+
+    chunks_by_id: dict[str, list[tuple[int, str, str, str]]] = {}
+    if all_visible_doc_scopes:
+        for ctbl, wanted_pub in (("doc_chunks", True), ("doc_chunks_private", False)):
+            if ctbl not in existing:
+                continue
+            target_ids = sorted(
+                did
+                for did, sc in all_visible_doc_scopes.items()
+                if (sc == cns_storage.SCOPE_PUBLIC) == wanted_pub
+            )
+            for chunk_start in range(0, len(target_ids), 400):
+                batch = target_ids[chunk_start : chunk_start + 400]
+                ph = ",".join("?" for _ in batch)
+                for crow in conn.execute(
+                    f"SELECT doc_id, chunk_idx, title, body, tokens_meta FROM {ctbl} "
+                    f"WHERE doc_id IN ({ph}) ORDER BY doc_id ASC, chunk_idx ASC",
+                    batch,
+                ).fetchall():
+                    chunks_by_id.setdefault(str(crow["doc_id"]), []).append(
+                        (
+                            int(crow["chunk_idx"]),
+                            str(crow["title"] or ""),
+                            str(crow["body"] or ""),
+                            str(crow["tokens_meta"] or ""),
+                        )
+                    )
+
+    edges_by_scope: dict[str, list[tuple[str, str, str, float, str]]] = {sc: [] for sc in visible_scopes}
+    if "edges" in existing and all_visible_doc_scopes:
+        doc_ids_all = sorted(all_visible_doc_scopes.keys())
+        for chunk_start in range(0, len(doc_ids_all), 400):
+            batch = doc_ids_all[chunk_start : chunk_start + 400]
+            ph = ",".join("?" for _ in batch)
+            for erow in conn.execute(
+                f"SELECT src_id, dst_id, rel, weight FROM edges "
+                f"WHERE src_id IN ({ph}) ORDER BY src_id ASC, dst_id ASC, rel ASC",
+                batch,
+            ).fetchall():
+                src_id = str(erow["src_id"])
+                dst_id = str(erow["dst_id"])
+                src_sc = all_visible_doc_scopes.get(src_id)
+                dst_sc = all_visible_doc_scopes.get(dst_id)
+                if src_sc is None or dst_sc is None:
+                    continue
+                if not lattice.allows_downward_ref(src_sc, dst_sc):
+                    continue
+                edges_by_scope.setdefault(src_sc, []).append(
+                    (src_id, dst_id, str(erow["rel"]), float(erow["weight"]), dst_sc)
+                )
+
+    synced: list[str] = []
+    for sc in sorted(visible_set):
+        sc_docs = docs_by_scope.get(sc, [])
+        sc_edges = edges_by_scope.get(sc, [])
+        h = hashlib.sha256()
+        h.update(f"scope:{sc}\n".encode("utf-8"))
+        for dd in sc_docs:
+            did = str(dd["doc_id"])
+            h.update(
+                json.dumps(
+                    [
+                        did,
+                        dd.get("sha256"),
+                        dd.get("mtime_ns"),
+                        dd.get("status"),
+                        dd.get("visibility"),
+                        dd.get("is_private"),
+                        dd.get("standing"),
+                        dd.get("updated_epoch"),
+                        dd.get("rel_path"),
+                        dd.get("title"),
+                        dd.get("body"),
+                        dd.get("tokens_meta"),
+                        dd.get("review_status"),
+                        dd.get("reviewed_by"),
+                        dd.get("reviewed_at"),
+                        dd.get("author"),
+                        dd.get("provenance_tier"),
+                        dd.get("has_receipt"),
+                        dd.get("receipt_sha_valid"),
+                        meta_by_id.get(did) or {},
+                        chunks_by_id.get(did) or [],
+                    ],
+                    sort_keys=True,
+                    ensure_ascii=False,
+                    default=str,
+                ).encode("utf-8")
+            )
+            h.update(b"\n")
+        for edge_tup in sc_edges:
+            h.update(json.dumps(list(edge_tup), ensure_ascii=False).encode("utf-8"))
+            h.update(b"\n")
+        sig = h.hexdigest()
+
+        sconn = provider.open_shard(sc)
+        prev_row = sconn.execute(
+            "SELECT value FROM shard_meta WHERE key = 'source_doc_sync_sig'"
+        ).fetchone()
+        if prev_row is not None and str(prev_row[0]) == sig:
+            continue
+
+        # Wipe only document/edge projection tables in this scope; preserve Hebbian state.
+        sconn.execute("DELETE FROM docs")
+        sconn.execute("DELETE FROM doc_meta")
+        sconn.execute("DELETE FROM doc_chunks")
+        sconn.execute("DELETE FROM fts_docs")
+        sconn.execute("DELETE FROM shard_edges")
+        sconn.commit()
+
+        for dd in sc_docs:
+            did = str(dd["doc_id"])
+            dd["scope_id"] = sc
+            ch_list = [
+                {
+                    "chunk_idx": c_idx,
+                    "title": c_t,
+                    "body": c_b,
+                    "tokens_meta": c_m,
+                }
+                for c_idx, c_t, c_b, c_m in chunks_by_id.get(did, ())
+            ]
+            provider.upsert_doc(sc, dd, meta=meta_by_id.get(did) or {}, chunks=ch_list or None)
+        for src_id, dst_id, rel, wt, dst_sc in sc_edges:
+            provider.upsert_edge(sc, src_id, dst_id, rel, wt, target_scope=dst_sc)
+        sconn.execute(
+            "INSERT OR REPLACE INTO shard_meta(key, value) VALUES ('source_doc_sync_sig', ?)",
+            (sig,),
+        )
+        sconn.commit()
+        provider.flush(sc)
+        synced.append(sc)
+    return synced
+
+
+def _sync_visible_card_scopes_to_shard_provider(
+    conn: sqlite3.Connection,
+    provider: Any,
+    visible_scopes: Sequence[str],
+) -> list[str]:
+    """Lazily mirror ONLY ``visible_scopes`` card/epic rows (+ FTS bodies) into per-scope shards."""
+    existing = _get_existing_tables(conn)
+    if "card_index" not in existing:
+        return []
+    visible_set = set(visible_scopes)
+    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(card_index)").fetchall()}
+    if "scope_id" not in cols:
+        return []
+
+    sc_sql, sc_params = _scope_in_sql("scope_id", visible_scopes)
+    cards_by_scope: dict[str, list[dict[str, Any]]] = {sc: [] for sc in visible_scopes}
+    rids_by_pub: dict[bool, list[int]] = {True: [], False: []}
+    for crow in conn.execute(
+        f"SELECT * FROM card_index WHERE {sc_sql} ORDER BY path ASC",
+        sc_params,
+    ).fetchall():
+        cd = dict(crow)
+        sc = str(cd.get("scope_id") or cns_storage.SCOPE_PUBLIC)
+        if sc not in visible_set:
+            continue
+        cards_by_scope.setdefault(sc, []).append(cd)
+        rids_by_pub[sc == cns_storage.SCOPE_PUBLIC].append(int(cd["rid"]))
+
+    fts_text_by_rid: dict[int, tuple[str, str]] = {}
+    for is_pub, ctbl in ((True, "card_fts_public"), (False, "card_fts_private")):
+        if ctbl not in existing:
+            continue
+        rids = sorted(set(rids_by_pub[is_pub]))
+        for chunk_start in range(0, len(rids), 400):
+            batch = rids[chunk_start : chunk_start + 400]
+            ph = ",".join("?" for _ in batch)
+            for frow in conn.execute(
+                f"SELECT rowid, body, tokens_meta FROM {ctbl} WHERE rowid IN ({ph})",
+                batch,
+            ).fetchall():
+                fts_text_by_rid[int(frow[0])] = (str(frow[1] or ""), str(frow[2] or ""))
+
+    epics_by_scope: dict[str, list[dict[str, Any]]] = {sc: [] for sc in visible_scopes}
+    if "epic_index" in existing:
+        ep_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(epic_index)").fetchall()}
+        if "scope_id" in ep_cols:
+            for erow in conn.execute(
+                f"SELECT * FROM epic_index WHERE {sc_sql} ORDER BY epic_dir ASC",
+                sc_params,
+            ).fetchall():
+                ed = dict(erow)
+                sc = str(ed.get("scope_id") or cns_storage.SCOPE_PUBLIC)
+                if sc in visible_set:
+                    epics_by_scope.setdefault(sc, []).append(ed)
+
+    synced: list[str] = []
+    for sc in sorted(visible_set):
+        sc_cards = cards_by_scope.get(sc, [])
+        sc_epics = epics_by_scope.get(sc, [])
+        h = hashlib.sha256()
+        h.update(f"cards_scope:{sc}\n".encode("utf-8"))
+        for cd in sc_cards:
+            b_txt, t_txt = fts_text_by_rid.get(int(cd["rid"]), ("", ""))
+            h.update(
+                json.dumps(
+                    [
+                        cd.get("path"),
+                        cd.get("uid"),
+                        cd.get("epic_id"),
+                        cd.get("card_id"),
+                        cd.get("title"),
+                        cd.get("status"),
+                        cd.get("stage"),
+                        cd.get("kind"),
+                        cd.get("severity"),
+                        cd.get("stream"),
+                        cd.get("stream_aliases_json"),
+                        cd.get("owner"),
+                        cd.get("agent"),
+                        cd.get("visibility"),
+                        cd.get("fast_filed"),
+                        cd.get("tags_json"),
+                        cd.get("updated"),
+                        cd.get("updated_epoch"),
+                        cd.get("provenance_tier"),
+                        cd.get("ord"),
+                        cd.get("mtime"),
+                        cd.get("size"),
+                        b_txt,
+                        t_txt,
+                    ],
+                    ensure_ascii=False,
+                    default=str,
+                ).encode("utf-8")
+            )
+            h.update(b"\n")
+        for ed in sc_epics:
+            h.update(
+                json.dumps(
+                    [ed.get("epic_dir"), ed.get("epic_id"), ed.get("title"), ed.get("status"), ed.get("mtime"), ed.get("size")],
+                    ensure_ascii=False,
+                    default=str,
+                ).encode("utf-8")
+            )
+            h.update(b"\n")
+        sig = h.hexdigest()
+
+        sconn = provider.open_shard(sc)
+        prev_row = sconn.execute(
+            "SELECT value FROM shard_meta WHERE key = 'source_card_sync_sig'"
+        ).fetchone()
+        if prev_row is not None and str(prev_row[0]) == sig:
+            continue
+
+        sconn.execute("DELETE FROM card_index")
+        sconn.execute("DELETE FROM card_fts")
+        sconn.execute("DELETE FROM epic_index")
+        sconn.commit()
+
+        for ed in sc_epics:
+            ed["scope_id"] = sc
+            provider.upsert_epic(sc, ed)
+        for cd in sc_cards:
+            b_txt, t_txt = fts_text_by_rid.get(int(cd["rid"]), ("", ""))
+            cd["scope_id"] = sc
+            provider.upsert_card(sc, cd, body=b_txt, tokens_meta=t_txt)
+        sconn.execute(
+            "INSERT OR REPLACE INTO shard_meta(key, value) VALUES ('source_card_sync_sig', ?)",
+            (sig,),
+        )
+        sconn.commit()
+        provider.flush(sc)
+        synced.append(sc)
+    return synced
+
+
+def _build_sharded_bridges(
+    *,
+    anchor_ids: Sequence[str],
+    doc_records: Mapping[str, Mapping[str, Any]],
+    doc_scopes: Mapping[str, str],
+    allowed_nodes: set[str],
+    allowed_edges: Sequence[tuple[str, str, str, float]],
+    lattice: cns_storage.ScopeLattice,
+    viewer: cns_storage.ViewerContext,
+    exclude_private: bool,
+    is_static_export: bool,
+    max_hops: int = DEFAULT_BRIDGE_MAX_HOPS,
+    max_fanout: int = DEFAULT_BRIDGE_MAX_FANOUT,
+    max_bridges: int = DEFAULT_BRIDGE_MAX_RESULTS,
+) -> list[dict[str, Any]]:
+    """Build downward-admissible 1-hop/2-hop bridges across visible shard edges."""
+    eff_max_hops = max(1, min(2, int(max_hops)))
+    eff_max_fanout = max(1, int(max_fanout))
+    eff_max_bridges = max(0, int(max_bridges))
+    if eff_max_bridges == 0 or not anchor_ids:
+        return []
+
+    adj: dict[str, list[tuple[str, str, str, float]]] = {}
+    for src, dst, rel, wt in allowed_edges:
+        if src not in allowed_nodes or dst not in allowed_nodes:
+            continue
+        src_sc = doc_scopes.get(src)
+        dst_sc = doc_scopes.get(dst)
+        if src_sc is None or dst_sc is None:
+            continue
+        if not lattice.allows_downward_ref(src_sc, dst_sc):
+            continue
+        adj.setdefault(src, []).append((dst, rel, "out", wt))
+        adj.setdefault(dst, []).append((src, rel, "in", wt))
+
+    for nid, nbrs in adj.items():
+        nbrs.sort(key=lambda item: (-item[3], item[1], item[2], item[0]))
+        if len(nbrs) > eff_max_fanout:
+            adj[nid] = nbrs[:eff_max_fanout]
+
+    def _short_label(did: str) -> str:
+        row = doc_records.get(did)
+        if row is not None and row.get("card_id"):
+            return str(row["card_id"])
+        return did.split("/")[-1]
+
+    def _render_path(nodes: list[str], steps: list[tuple[str, str, str, str]]) -> str:
+        parts = [_short_label(nodes[0])]
+        for _u, v, rel, direction in steps:
+            arrow = f"--[{rel}]-->" if direction == "out" else f"<--[{rel}]--"
+            parts.append(arrow)
+            parts.append(_short_label(v))
+        return " ".join(parts)
+
+    anchor_set = [aid for aid in anchor_ids[:DEFAULT_ANCHOR_TOP_K] if aid in allowed_nodes]
+    anchor_lookup = set(anchor_set)
+    anchor_paths: list[dict[str, Any]] = []
+    neighbor_paths: list[dict[str, Any]] = []
+    seen_keys: set[tuple[Any, ...]] = set()
+
+    for idx, start in enumerate(anchor_set):
+        queue: deque[tuple[str, list[str], list[tuple[str, str, str, str]]]] = deque([(start, [start], [])])
+        visited_at_depth: dict[str, int] = {start: 0}
+        while queue:
+            cur, nodes, steps = queue.popleft()
+            if len(steps) >= eff_max_hops:
+                continue
+            for nxt, rel, direction, _wt in adj.get(cur, ()):
+                if nxt in nodes:
+                    continue
+                next_depth = len(steps) + 1
+                prev_depth = visited_at_depth.get(nxt)
+                if prev_depth is not None and prev_depth < next_depth:
+                    continue
+                visited_at_depth[nxt] = next_depth
+                new_nodes = nodes + [nxt]
+                new_steps = steps + [(cur, nxt, rel, direction)]
+                if next_depth < eff_max_hops:
+                    queue.append((nxt, new_nodes, new_steps))
+
+                if next_depth == 1:
+                    canon_key: tuple[Any, ...] = ("1", tuple(sorted((start, nxt))), rel)
+                else:
+                    canon_key = ("2", tuple(sorted((start, nxt))), new_nodes[1])
+                if canon_key in seen_keys:
+                    continue
+
+                node_scopes = [doc_scopes[n] for n in new_nodes if n in doc_scopes]
+                bridge_lub = (
+                    lattice.least_upper_bound(*tuple(dict.fromkeys(node_scopes)))
+                    if node_scopes
+                    else cns_storage.SCOPE_PUBLIC
+                )
+                if node_scopes and bridge_lub is None:
+                    continue
+                any_priv_node = any(doc_scopes.get(n) != cns_storage.SCOPE_PUBLIC for n in new_nodes)
+                any_priv_hop = any(doc_scopes.get(n) != cns_storage.SCOPE_PUBLIC for n in new_nodes[1:-1]) or any_priv_node
+                gate_dec = evaluate_recall_visibility_gate(
+                    is_static_export=is_static_export,
+                    exclude_private=exclude_private,
+                    doc_is_private=any_priv_node,
+                    bridge_has_private_hop=any_priv_hop,
+                    viewer=viewer,
+                    doc_scope=bridge_lub or cns_storage.SCOPE_PUBLIC,
+                    bridge_scopes=node_scopes,
+                )
+                if gate_dec not in ("allow_public", "allow_private_local"):
+                    continue
+
+                seen_keys.add(canon_key)
+                bridge_obj = {
+                    "src_id": start,
+                    "dst_id": nxt,
+                    "src_label": _short_label(start),
+                    "dst_label": _short_label(nxt),
+                    "hops": next_depth,
+                    "nodes": new_nodes,
+                    "edges": [
+                        {"src_id": u, "dst_id": v, "rel": r, "direction": d}
+                        for u, v, r, d in new_steps
+                    ],
+                    "path_text": _render_path(new_nodes, new_steps),
+                    "visibility_decision": gate_dec,
+                    "connects_anchors": nxt in anchor_lookup and nxt != start,
+                    "anchor_rank": idx,
+                }
+                if bridge_obj["connects_anchors"]:
+                    anchor_paths.append(bridge_obj)
+                else:
+                    neighbor_paths.append(bridge_obj)
+
+    anchor_paths.sort(key=lambda b: (b["hops"], b["anchor_rank"], b["path_text"]))
+    neighbor_paths.sort(key=lambda b: (b["hops"], b["anchor_rank"], b["path_text"]))
+    return (anchor_paths + neighbor_paths)[:eff_max_bridges]
+
+
+def _query_recall_via_shard_provider(
+    *,
+    root: Path,
+    shard_provider: Any,
+    eff_viewer: cns_storage.ViewerContext,
+    query: str,
+    limit: int,
+    epic: str | None,
+    reviewed_only: bool,
+    no_decay: bool,
+    half_life_days: float,
+    eff_decay_floor: float,
+    eff_graph_weight: float,
+    eff_ppr_alpha: float,
+    eff_reinforce: bool,
+    eff_exclude_private: bool,
+    eff_static: bool,
+    gate_base: str,
+    caller_scope: str | None,
+    lattice: cns_storage.ScopeLattice | None,
+) -> dict[str, Any]:
+    """Execute full ``query_recall`` semantics over per-scope isolated shards.
+
+    Computes pre-truncation BM25 candidates strictly inside each visible shard,
+    fuses via scope-invariant RRF, resolves downward-admissible
+    ``superseded_redirects`` and ``bridges`` from ``shard_edges``, records
+    Hebbian reinforcement/exposures under the 7-input LUB noninterference rule,
+    and returns the full standard ``query_recall`` schema including
+    ``fenced_hits`` and ``meta["source_id"]``.
+    """
+    shards_mod = _load_recall_shards_module()
+    eff_lattice = lattice if lattice is not None else cns_storage.DEFAULT_SCOPE_LATTICE
+    eff_caller_scope = (
+        cns_storage.normalize_scope_id(caller_scope)
+        if caller_scope is not None and str(caller_scope).strip()
+        else None
+    )
+    eff_limit = max(1, int(limit))
+    eff_rrf_k = DEFAULT_RRF_K
+    now_epoch = datetime.now(timezone.utc).timestamp()
+
+    try:
+        eff_cfg = cns_config.load_repo_config(repo_root=root)
+        multi_user = cns_config.is_multi_user_mode(eff_cfg)
+        team_cfg = cns_config.load_team_config(eff_cfg) if multi_user else None
+        local_id = cns_config.resolve_local_identity(root, eff_cfg) if multi_user else {}
+        local_handle = str(local_id.get("handle") or "").strip()
+    except Exception:  # noqa: BLE001
+        team_cfg = None
+        local_handle = ""
+
+    visible_shards = shards_mod._visible_unlocked_shards(shard_provider, eff_viewer)
+    fts_query = shards_mod.tokenize_fts5_query(query)
+
+    doc_records: dict[str, dict[str, Any]] = {}
+    doc_scopes: dict[str, str] = {}
+    allowed_nodes: set[str] = set()
+    fused_pre_trunc: dict[str, dict[str, Any]] = {}
+    raw_shard_edges: list[tuple[str, str, str, float, str, str]] = []
+    hebbian_rows: dict[tuple[str, str, str], tuple[float, float]] = {}
+
+    if visible_shards:
+        per_shard_limit = max(eff_limit * 6, 60)
+        for sc in visible_shards:
+            sconn = shard_provider.open_shard(sc)
+            for drow in sconn.execute("SELECT * FROM docs WHERE scope_id = ?", (sc,)).fetchall():
+                dd = dict(drow)
+                did = str(dd["doc_id"])
+                if str(dd.get("scope_id")) != sc:
+                    continue
+                doc_records[did] = dd
+                doc_scopes[did] = sc
+                if reviewed_only and str(dd.get("review_status") or "") != "reviewed":
+                    continue
+                allowed_nodes.add(did)
+
+            if fts_query:
+                shard_hits = shards_mod._query_single_shard_docs(
+                    sconn,
+                    sc,
+                    fts_query=fts_query,
+                    epic=epic,
+                    reviewed_only=bool(reviewed_only),
+                    per_shard_limit=per_shard_limit,
+                )
+                for rank_idx, item in enumerate(shard_hits, start=1):
+                    rrf_contrib = 1.0 / float(eff_rrf_k + rank_idx)
+                    did = str(item["doc_id"])
+                    existing_h = fused_pre_trunc.get(did)
+                    if existing_h is None:
+                        entry = dict(item)
+                        entry["shard_rank"] = rank_idx
+                        entry["score"] = rrf_contrib
+                        entry["rrf_score"] = rrf_contrib
+                        entry["lexical_score"] = rrf_contrib
+                        entry["group"] = _classify_doc_group(
+                            kind=str(item.get("kind") or "doc"),
+                            status=str(item.get("status") or ""),
+                            standing=int(bool(item.get("standing", False))),
+                        )
+                        entry["visibility_decision"] = (
+                            "allow_public" if sc == cns_storage.SCOPE_PUBLIC else "allow_private_local"
+                        )
+                        fused_pre_trunc[did] = entry
+                    else:
+                        existing_h["score"] = float(existing_h["score"]) + rrf_contrib
+                        existing_h["rrf_score"] = float(existing_h["rrf_score"]) + rrf_contrib
+                        existing_h["lexical_score"] = float(existing_h["lexical_score"]) + rrf_contrib
+
+            for erow in sconn.execute(
+                "SELECT src_id, dst_id, rel, weight, target_scope FROM shard_edges"
+            ).fetchall():
+                raw_shard_edges.append(
+                    (
+                        str(erow["src_id"]),
+                        str(erow["dst_id"]),
+                        str(erow["rel"]),
+                        float(erow["weight"]),
+                        sc,
+                        str(erow["target_scope"] or sc),
+                    )
+                )
+
+            for hrow in sconn.execute(
+                "SELECT src_id, dst_id, rel, hits, last_traversed_epoch FROM edge_reinforcement"
+            ).fetchall():
+                hkey = (str(hrow["src_id"]), str(hrow["dst_id"]), str(hrow["rel"]))
+                h_hits = float(hrow["hits"])
+                h_ep = float(hrow["last_traversed_epoch"])
+                prev_h = hebbian_rows.get(hkey)
+                if prev_h is None or h_ep > prev_h[1]:
+                    hebbian_rows[hkey] = (h_hits, h_ep)
+
+    # Pre-truncation BM25 candidate scopes (ALL candidates before [:eff_limit]!)
+    bm25_cand_scopes = tuple(
+        doc_scopes[did] for did in fused_pre_trunc if did in doc_scopes
+    )
+
+    # Filter edges strictly to allowed_nodes AND PRIV-06 downward admissibility
+    allowed_edges: list[tuple[str, str, str, float]] = []
+    hebbian_edges_boosted = 0
+    superseded_by_map: dict[str, list[str]] = {}
+    contradicts_map: dict[str, set[str]] = {}
+    refutes_map: dict[str, set[str]] = {}
+    refuted_by_map: dict[str, set[str]] = {}
+    for src, dst, rel, wt, shard_sc, _tgt_sc in raw_shard_edges:
+        if src not in allowed_nodes or dst not in allowed_nodes:
+            continue
+        src_sc = doc_scopes.get(src)
+        dst_sc = doc_scopes.get(dst)
+        if src_sc is None or dst_sc is None or src_sc != shard_sc:
+            continue
+        if not eff_lattice.allows_downward_ref(src_sc, dst_sc):
+            continue
+        h_rec = hebbian_rows.get((src, dst, rel))
+        eff_wt = wt
+        if h_rec is not None:
+            _dh, boost = compute_hebbian_edge_boost(h_rec[0], last_traversed_epoch=h_rec[1], now_epoch=now_epoch)
+            eff_wt = wt * boost
+            hebbian_edges_boosted += 1
+        allowed_edges.append((src, dst, rel, eff_wt))
+        if rel == "superseded_by":
+            superseded_by_map.setdefault(src, []).append(dst)
+        elif rel == "contradicts":
+            contradicts_map.setdefault(src, set()).add(dst)
+            contradicts_map.setdefault(dst, set()).add(src)
+        elif rel == "refutes":
+            refutes_map.setdefault(src, set()).add(dst)
+            refuted_by_map.setdefault(dst, set()).add(src)
+
+    # Superseded terminal-head redirects strictly within allowed_nodes
+    epic_filter = str(epic or "").strip()
+
+    def _matches_epic_dict(drow: Mapping[str, Any]) -> bool:
+        if not epic_filter:
+            return True
+        return str(drow.get("epic_id") or "") == epic_filter or epic_filter in str(drow.get("rel_path") or "")
+
+    redirected_from_map: dict[str, list[str]] = {}
+    superseded_redirects: list[dict[str, str]] = []
+    for did in list(fused_pre_trunc.keys()):
+        if did not in superseded_by_map:
+            continue
+        head_did, _path, _cyc = _resolve_live_terminal_head(
+            did,
+            superseded_by_map=superseded_by_map,
+            doc_records=doc_records,  # type: ignore[arg-type]
+            allowed_nodes=allowed_nodes,
+        )
+        if head_did == did or head_did not in allowed_nodes or head_did not in doc_records:
+            continue
+        if not _matches_epic_dict(doc_records[head_did]):
+            continue
+        old_item = fused_pre_trunc.pop(did)
+        redirected_from_map.setdefault(head_did, []).append(did)
+        superseded_redirects.append(
+            {
+                "from_doc_id": did,
+                "to_doc_id": head_did,
+                "from_card_id": str(doc_records[did].get("card_id") or ""),
+                "to_card_id": str(doc_records[head_did].get("card_id") or ""),
+            }
+        )
+        inherited_score = float(old_item["score"]) * 0.95
+        if head_did not in fused_pre_trunc:
+            hd = doc_records[head_did]
+            h_sc = doc_scopes[head_did]
+            fused_pre_trunc[head_did] = {
+                "doc_id": head_did,
+                "kind": str(hd.get("kind") or "doc"),
+                "epic_id": str(hd.get("epic_id") or ""),
+                "card_id": str(hd.get("card_id") or ""),
+                "status": str(hd.get("status") or ""),
+                "visibility": str(hd.get("visibility") or h_sc),
+                "scope_id": h_sc,
+                "is_private": bool(hd.get("is_private")),
+                "standing": bool(hd.get("standing")),
+                "updated_epoch": float(hd.get("updated_epoch") or 0.0),
+                "rel_path": str(hd.get("rel_path") or ""),
+                "title": str(hd.get("title") or ""),
+                "snippet": str(hd.get("title") or ""),
+                "review_status": str(hd.get("review_status") or "unreviewed"),
+                "provenance_tier": str(hd.get("provenance_tier") or "unverified_claim"),
+                "author": str(hd.get("author") or ""),
+                "raw_bm25": float(old_item.get("raw_bm25") or 0.0),
+                "score": inherited_score,
+                "rrf_score": inherited_score,
+                "lexical_score": inherited_score,
+                "group": _classify_doc_group(
+                    kind=str(hd.get("kind") or "doc"),
+                    status=str(hd.get("status") or ""),
+                    standing=int(bool(hd.get("standing", False))),
+                ),
+                "visibility_decision": (
+                    "allow_public" if h_sc == cns_storage.SCOPE_PUBLIC else "allow_private_local"
+                ),
+            }
+        elif inherited_score > float(fused_pre_trunc[head_did]["score"]):
+            fused_pre_trunc[head_did]["score"] = inherited_score
+            fused_pre_trunc[head_did]["rrf_score"] = inherited_score
+
+    # Stage 5: ResultsLedger salience strictly scope-partitioned
+    ledger_entries = _load_results_ledger_entries_safe(root)
+    salience_by_doc = _compute_doc_salience(
+        ledger_entries=ledger_entries,
+        doc_records=doc_records,  # type: ignore[arg-type]
+        allowed_nodes=allowed_nodes,
+        exclude_private=eff_exclude_private,
+        viewer=eff_viewer,
+        doc_scopes=doc_scopes,
+    )
+
+    for did, item in fused_pre_trunc.items():
+        sal_info = salience_by_doc.get(did)
+        sal_mult = float(sal_info["multiplier"]) if sal_info is not None else 1.0
+        item["salience"] = round(sal_mult, 4)
+        item["tombstoned_by_rollback"] = bool(sal_info and sal_info["tombstoned"])
+        item["score"] = max(0.0, float(item["score"]) * sal_mult)
+        item["redirected_from"] = sorted(set(redirected_from_map.get(did, ())))
+        item["superseded_by"] = sorted(set(superseded_by_map.get(did, ())))
+        item["contradicts"] = sorted(contradicts_map.get(did, ()))
+        item["refutes"] = sorted(refutes_map.get(did, ()))
+        item["refuted_by"] = sorted(refuted_by_map.get(did, ()))
+        item["is_contested"] = bool(item["contradicts"])
+        item["is_refuted"] = bool(item["refuted_by"]) or str(item.get("status") or "").lower() == "refuted"
+
+    anchors_out = sorted(
+        fused_pre_trunc.values(),
+        key=lambda item: (-float(item["score"]), -float(item["updated_epoch"]), str(item["doc_id"])),
+    )[:eff_limit]
+
+    groups_out: dict[str, list[dict[str, Any]]] = {k: [] for k in _GROUP_KEYS}
+    for item in anchors_out:
+        groups_out.setdefault(str(item["group"]), []).append(item)
+
+    bridges = _build_sharded_bridges(
+        anchor_ids=[str(a["doc_id"]) for a in anchors_out],
+        doc_records=doc_records,
+        doc_scopes=doc_scopes,
+        allowed_nodes=allowed_nodes,
+        allowed_edges=allowed_edges,
+        lattice=eff_lattice,
+        viewer=eff_viewer,
+        exclude_private=eff_exclude_private,
+        is_static_export=eff_static,
+    )
+
+    # 7-input LUB Hebbian reinforcement & exposure recording (D-20261218-06)
+    hebbian_edges_reinforced = 0
+    hebbian_neighbor_exposures_recorded = 0
+    hebbian_decision: str | None = None
+    redir_scopes = tuple(
+        doc_scopes[d_id]
+        for r in superseded_redirects
+        for d_id in (r.get("from_doc_id", ""), r.get("to_doc_id", ""))
+        if d_id and d_id in doc_scopes
+    )
+    touched_anchor_scopes = tuple(
+        doc_scopes[str(a["doc_id"])]
+        for a in anchors_out
+        if str(a["doc_id"]) in doc_scopes
+    )
+
+    if eff_reinforce and not eff_static:
+        direct_matched_anchor_ids = {str(a["doc_id"]) for a in anchors_out}
+        sharded_anchor_edges: list[tuple[str, str, str, str, str]] = []
+        sharded_neighbor_exposures: list[tuple[str, str, str, str, str, str, str]] = []
+        for br in bridges:
+            br_src_id = str(br.get("src_id") or "")
+            target_doc_id = str(br.get("dst_id") or "")
+            br_src_direct = br_src_id in direct_matched_anchor_ids
+            br_dst_direct = target_doc_id in direct_matched_anchor_ids
+            is_anchor_bridge = bool(br.get("connects_anchors")) and br_src_direct and br_dst_direct
+            if not is_anchor_bridge and not (br_src_direct or br_dst_direct):
+                continue
+            if not is_anchor_bridge and not br_src_direct and br_dst_direct:
+                target_doc_id = br_src_id
+            for edge_obj in br.get("edges") or ():
+                u = str(edge_obj.get("src_id") or "")
+                v = str(edge_obj.get("dst_id") or "")
+                rel = str(edge_obj.get("rel") or "")
+                direction = str(edge_obj.get("direction") or "out")
+                if not u or not v or not rel:
+                    continue
+                canon_src, canon_dst = (v, u) if direction == "in" else (u, v)
+                u_sc = doc_scopes.get(canon_src)
+                v_sc = doc_scopes.get(canon_dst)
+                t_sc = doc_scopes.get(target_doc_id)
+                if u_sc is None or v_sc is None:
+                    continue
+                if is_anchor_bridge:
+                    sharded_anchor_edges.append((canon_src, canon_dst, rel, u_sc, v_sc))
+                elif target_doc_id and t_sc is not None:
+                    sharded_neighbor_exposures.append(
+                        (target_doc_id, canon_src, canon_dst, rel, t_sc, u_sc, v_sc)
+                    )
+
+        if sharded_anchor_edges or sharded_neighbor_exposures:
+            sh_out = shards_mod.record_sharded_hebbian_query_outcome(
+                shard_provider,
+                eff_viewer,
+                anchor_edges=sharded_anchor_edges,
+                neighbor_exposures=sharded_neighbor_exposures,
+                caller_scope=eff_caller_scope,
+                bm25_candidate_scopes=bm25_cand_scopes,
+                superseded_redirect_scopes=redir_scopes,
+                touched_anchor_scopes=touched_anchor_scopes,
+                now_epoch=now_epoch,
+                lattice=eff_lattice,
+            )
+            hebbian_decision = str(sh_out.get("decision") or "allow")
+            hebbian_edges_reinforced = int(sh_out.get("edges_reinforced") or 0)
+            hebbian_neighbor_exposures_recorded = int(sh_out.get("exposures_recorded") or 0)
+        else:
+            check_scopes: list[str] = []
+            if eff_caller_scope is not None:
+                check_scopes.append(eff_caller_scope)
+            check_scopes.extend(bm25_cand_scopes)
+            check_scopes.extend(redir_scopes)
+            check_scopes.extend(touched_anchor_scopes)
+            if check_scopes:
+                sh_lub = eff_lattice.least_upper_bound(*tuple(dict.fromkeys(check_scopes)))
+                if sh_lub is None:
+                    hebbian_decision = "deny_cross_scope_incomparable"
+                elif not eff_viewer.can_see(sh_lub):
+                    hebbian_decision = "deny_invisible_locked"
+                else:
+                    hebbian_decision = "allow"
+
+    fenced_hits = [
+        _build_fenced_hit(
+            doc=a,
+            author=str(a.get("author") or ""),
+            local_handle=local_handle,
+            team_cfg=team_cfg,
+        )
+        for a in anchors_out
+    ]
+
+    anchor_id_set = {str(a["doc_id"]) for a in anchors_out}
+    meta_contradictions: list[dict[str, str]] = []
+    seen_c_pairs: set[tuple[str, str]] = set()
+    for u in sorted(anchor_id_set):
+        for v in sorted(contradicts_map.get(u, ())):
+            pair = (u, v) if u < v else (v, u)
+            if pair in seen_c_pairs:
+                continue
+            seen_c_pairs.add(pair)
+            meta_contradictions.append(
+                {
+                    "src_id": pair[0],
+                    "dst_id": pair[1],
+                    "src_card_id": str(doc_records[pair[0]].get("card_id") or ""),
+                    "dst_card_id": str(doc_records[pair[1]].get("card_id") or ""),
+                }
+            )
+    meta_refutations: list[dict[str, str]] = []
+    seen_r_pairs: set[tuple[str, str]] = set()
+    for did in sorted(anchor_id_set):
+        for dst in sorted(refutes_map.get(did, ())):
+            if (did, dst) not in seen_r_pairs:
+                seen_r_pairs.add((did, dst))
+                meta_refutations.append(
+                    {
+                        "src_id": did,
+                        "dst_id": dst,
+                        "src_card_id": str(doc_records[did].get("card_id") or ""),
+                        "dst_card_id": str(doc_records[dst].get("card_id") or ""),
+                    }
+                )
+        for src in sorted(refuted_by_map.get(did, ())):
+            if (src, did) not in seen_r_pairs:
+                seen_r_pairs.add((src, did))
+                meta_refutations.append(
+                    {
+                        "src_id": src,
+                        "dst_id": did,
+                        "src_card_id": str(doc_records[src].get("card_id") or ""),
+                        "dst_card_id": str(doc_records[did].get("card_id") or ""),
+                    }
+                )
+
+    return {
+        "query": query,
+        "groups": groups_out,
+        "anchors": anchors_out,
+        "bridges": bridges,
+        "fenced_hits": fenced_hits,
+        "meta": {
+            "schema_version": SCHEMA_VERSION,
+            "source_id": cns_config.format_source_id(root, "recall"),
+            "total_hits": len(anchors_out),
+            "bridge_count": len(bridges),
+            "exclude_private": bool(eff_exclude_private),
+            "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
+            "visible_scopes": list(visible_shards),
+            "shards_queried": len(visible_shards) if fts_query else 0,
+            "rrf_k": eff_rrf_k,
+            "fusion": "scope_invariant_rrf",
+            "reviewed_only": bool(reviewed_only),
+            "is_static_export": bool(eff_static),
+            "no_decay": bool(no_decay),
+            "semantic_used": False,
+            "semantic_error": None,
+            "half_life_days": float(half_life_days),
+            "decay_floor": eff_decay_floor,
+            "graph_weight": eff_graph_weight,
+            "ppr_iters": 0,
+            "ppr_alpha": eff_ppr_alpha,
+            "reinforce_enabled": eff_reinforce,
+            "hebbian_edges_boosted": hebbian_edges_boosted,
+            "hebbian_edges_reinforced": hebbian_edges_reinforced,
+            "hebbian_neighbor_exposures_recorded": hebbian_neighbor_exposures_recorded,
+            "hebbian_decision": hebbian_decision,
+            "salience_applied": bool(salience_by_doc),
+            "contradictions": meta_contradictions,
+            "refutations": meta_refutations,
+            "superseded_redirects": superseded_redirects,
+            "visibility_decision": gate_base,
+        },
+    }
+
+
 def query_recall(
     repo_root: Path | str,
     query: str,
@@ -4457,74 +5460,26 @@ def query_recall(
     is_static_export = eff_static
 
     if shard_provider is not None:
-        shards_mod = _load_recall_shards_module()
-        sh_res = shards_mod.query_visible_shards(
-            shard_provider,
-            eff_viewer,
-            query,
-            top_k=max(1, int(limit)),
+        return _query_recall_via_shard_provider(
+            root=_resolve_repo_root(repo_root),
+            shard_provider=shard_provider,
+            eff_viewer=eff_viewer,
+            query=query,
+            limit=limit,
             epic=epic,
             reviewed_only=bool(reviewed_only),
-            rrf_k=DEFAULT_RRF_K,
+            no_decay=bool(no_decay),
+            half_life_days=half_life_days,
+            eff_decay_floor=eff_decay_floor,
+            eff_graph_weight=eff_graph_weight,
+            eff_ppr_alpha=eff_ppr_alpha,
+            eff_reinforce=eff_reinforce,
+            eff_exclude_private=eff_exclude_private,
+            eff_static=eff_static,
+            gate_base=gate_base,
+            caller_scope=caller_scope,
+            lattice=lattice,
         )
-        groups_out: dict[str, list[dict[str, Any]]] = {k: [] for k in _GROUP_KEYS}
-        anchors_out: list[dict[str, Any]] = []
-        for item in sh_res["results"]:
-            gkey = _classify_doc_group(
-                kind=str(item.get("kind") or "doc"),
-                status=str(item.get("status") or ""),
-                standing=int(bool(item.get("standing", False))),
-            )
-            enriched = dict(item)
-            enriched["group"] = gkey
-            enriched["visibility_decision"] = (
-                "allow_public" if item.get("scope_id") == cns_storage.SCOPE_PUBLIC else "allow_private_local"
-            )
-            groups_out.setdefault(gkey, []).append(enriched)
-            anchors_out.append(enriched)
-        sh_meta = dict(sh_res.get("meta") or {})
-        eff_lat = lattice if lattice is not None else cns_storage.DEFAULT_SCOPE_LATTICE
-        eff_call = (
-            cns_storage.normalize_scope_id(caller_scope)
-            if caller_scope is not None and str(caller_scope).strip()
-            else None
-        )
-        sh_scopes: list[str] = []
-        if eff_call is not None:
-            sh_scopes.append(eff_call)
-        for item in anchors_out:
-            sc_i = item.get("scope_id")
-            if sc_i:
-                sh_scopes.append(str(sc_i))
-        sh_heb_dec: str | None = None
-        if eff_reinforce and sh_scopes:
-            sh_lub = eff_lat.least_upper_bound(*tuple(dict.fromkeys(sh_scopes)))
-            if sh_lub is None:
-                sh_heb_dec = "deny_cross_scope_incomparable"
-        sh_meta.update(
-            {
-                "schema_version": SCHEMA_VERSION,
-                "exclude_private": eff_exclude_private,
-                "reviewed_only": bool(reviewed_only),
-                "is_static_export": eff_static,
-                "no_decay": bool(no_decay),
-                "semantic_used": False,
-                "semantic_error": None,
-                "bridge_count": 0,
-                "hebbian_edges_reinforced": 0,
-                "hebbian_neighbor_exposures_recorded": 0,
-                "hebbian_decision": sh_heb_dec,
-                "visibility_decision": gate_base,
-            }
-        )
-        return {
-            "query": query,
-            "groups": groups_out,
-            "anchors": anchors_out,
-            "bridges": [],
-            "fenced_hits": [],
-            "meta": sh_meta,
-        }
 
     root = _resolve_repo_root(repo_root)
     if refresh:
@@ -4540,6 +5495,58 @@ def query_recall(
                     chk_conn.close()
         if needs_migration:
             build_or_refresh_recall_index(root, force=True)
+
+    # Auto-route through per-scope isolated SqliteRecallShardProvider whenever
+    # non-binary scopes exist (e.g. repo_private + local_private, mount:a + mount:b)
+    # or viewer has non-binary clearance so BM25 IDF, LIMIT windows, and Hebbian
+    # tables NEVER bleed across scopes.
+    use_auto_shards = False
+    eff_auto_lattice = lattice if lattice is not None else cns_storage.DEFAULT_SCOPE_LATTICE
+    auto_provider: Any = None
+    with recall_index_lock(root):
+        probe_conn = _open_recall_db(root, create=False)
+        if probe_conn is not None:
+            try:
+                db_doc_scopes = _collect_distinct_table_scopes(probe_conn, "docs")
+                if _scopes_require_shard_isolation(db_doc_scopes, eff_viewer):
+                    use_auto_shards = True
+                    auto_provider = open_recall_shard_provider(
+                        root,
+                        default_mode="disk",
+                        unlocked_scopes=sorted(eff_viewer.visible),
+                    )
+                    _sync_visible_doc_scopes_to_shard_provider(
+                        probe_conn,
+                        auto_provider,
+                        sorted(eff_viewer.visible),
+                        lattice=eff_auto_lattice,
+                    )
+            finally:
+                probe_conn.close()
+    if use_auto_shards and auto_provider is not None:
+        try:
+            return _query_recall_via_shard_provider(
+                root=root,
+                shard_provider=auto_provider,
+                eff_viewer=eff_viewer,
+                query=query,
+                limit=limit,
+                epic=epic,
+                reviewed_only=bool(reviewed_only),
+                no_decay=bool(no_decay),
+                half_life_days=half_life_days,
+                eff_decay_floor=eff_decay_floor,
+                eff_graph_weight=eff_graph_weight,
+                eff_ppr_alpha=eff_ppr_alpha,
+                eff_reinforce=eff_reinforce,
+                eff_exclude_private=eff_exclude_private,
+                eff_static=eff_static,
+                gate_base=gate_base,
+                caller_scope=caller_scope,
+                lattice=eff_auto_lattice,
+            )
+        finally:
+            auto_provider.close_all()
 
     # Load live privacy, security, and ResultsLedger context OUTSIDE recall_index_lock
     is_doc_live_private = _build_live_privacy_checker(root)
@@ -5298,23 +6305,6 @@ def query_recall(
                         hebbian_decision = "deny_cross_scope_incomparable"
                         hebbian_edges_reinforced = 0
                         hebbian_neighbor_exposures_recorded = 0
-                    elif shard_provider is not None:
-                        shards_mod = _load_recall_shards_module()
-                        sh_out = shards_mod.record_sharded_hebbian_query_outcome(
-                            shard_provider,
-                            eff_viewer,
-                            anchor_edges=sharded_anchor_edges,
-                            neighbor_exposures=sharded_neighbor_exposures,
-                            caller_scope=eff_caller_scope,
-                            bm25_candidate_scopes=bm25_cand_scopes,
-                            superseded_redirect_scopes=redir_scopes,
-                            touched_anchor_scopes=touched_anchor_scopes,
-                            now_epoch=now_epoch,
-                            lattice=eff_lattice,
-                        )
-                        hebbian_decision = str(sh_out.get("decision") or "allow")
-                        hebbian_edges_reinforced = int(sh_out.get("edges_reinforced") or 0)
-                        hebbian_neighbor_exposures_recorded = int(sh_out.get("exposures_recorded") or 0)
                     else:
                         db_writable = _is_sqlite_writable(conn)
                         required_hebbian_tables = {
@@ -5596,6 +6586,90 @@ def confirm_hebbian_followup(
             "tombstones_recorded": 0,
             "lower_shards_mutated": 0,
         }
+
+    # Auto-route through per-scope isolated shards when non-binary scopes are active.
+    if shard_provider is None:
+        root = _resolve_repo_root(repo_root)
+        auto_confirm_provider: Any = None
+        auto_doc_scopes: dict[str, str] = {}
+        with recall_index_lock(root):
+            p_conn = _open_recall_db(root, create=False, init_schema=False)
+            if p_conn is not None:
+                try:
+                    db_doc_scopes = _collect_distinct_table_scopes(p_conn, "docs")
+                    if _scopes_require_shard_isolation(db_doc_scopes, eff_viewer):
+                        auto_confirm_provider = open_recall_shard_provider(
+                            root,
+                            default_mode="disk",
+                            unlocked_scopes=sorted(eff_viewer.visible),
+                        )
+                        _sync_visible_doc_scopes_to_shard_provider(
+                            p_conn,
+                            auto_confirm_provider,
+                            sorted(eff_viewer.visible),
+                            lattice=eff_lattice,
+                        )
+                        if eff_viewer.visible and _docs_has_scope_column(p_conn):
+                            sc_sql_c, sc_params_c = _scope_in_sql("scope_id", eff_viewer.visible)
+                            for drow in p_conn.execute(
+                                f"SELECT doc_id, scope_id FROM docs WHERE {sc_sql_c}",
+                                sc_params_c,
+                            ).fetchall():
+                                auto_doc_scopes[str(drow[0])] = str(drow[1])
+                finally:
+                    p_conn.close()
+        if auto_confirm_provider is not None:
+            try:
+                merged_inv = dict(auto_doc_scopes)
+                if involved_doc_scopes:
+                    merged_inv.update({str(k): str(v) for k, v in involved_doc_scopes.items()})
+                direct_t: list[str] = [str(d).strip() for d in (doc_ids or ()) if str(d).strip()]
+                ep_tag = str(epic_id or "").strip()
+                for raw_cid in card_ids or ():
+                    s = str(raw_cid or "").strip()
+                    if not s:
+                        continue
+                    if ":" in s:
+                        direct_t.append(s)
+                    elif "/" in s:
+                        direct_t.append(f"card:{s}")
+                    elif ep_tag:
+                        direct_t.append(f"card:{ep_tag}/{s}")
+                    else:
+                        direct_t.append(s)
+                for raw_dec in decision_ids or ():
+                    s = str(raw_dec or "").strip()
+                    if not s:
+                        continue
+                    if s.startswith("decision:"):
+                        direct_t.append(s)
+                    elif "/" in s:
+                        direct_t.append(f"decision:{s}")
+                    elif ep_tag:
+                        direct_t.append(f"decision:{ep_tag}/{s}")
+                    else:
+                        direct_t.append(s)
+                for raw_sp in spec_paths or ():
+                    norm = _normalize_spec_ref_token(raw_sp)
+                    if norm:
+                        direct_t.append(norm if norm.startswith("spec:") else f"spec:{norm}")
+                shards_mod = _load_recall_shards_module()
+                return shards_mod.confirm_sharded_hebbian_followup(
+                    auto_confirm_provider,
+                    eff_viewer,
+                    target_doc_ids=direct_t,
+                    signal_kind=eff_signal,
+                    caller_scope=eff_caller_scope,
+                    involved_doc_scopes=merged_inv or None,
+                    bm25_candidate_scopes=bm25_candidate_scopes,
+                    superseded_redirect_scopes=superseded_redirect_scopes,
+                    touched_anchor_scopes=touched_anchor_scopes,
+                    ttl_seconds=eff_ttl,
+                    now_epoch=eff_now,
+                    lattice=eff_lattice,
+                )
+            finally:
+                auto_confirm_provider.close_all()
 
     # Sharded confirmation fast path (lower-shard immutability + consumed_exposures tombstones)
     if shard_provider is not None:
@@ -6874,7 +7948,16 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
                     kept_skipped.add(rel_path)
                     continue
             try:
-                card = epic_mod.parse_card(cns_config.resolve_epic_meta_dir(ep_root) / "work" / name)
+                _card_path = cns_config.resolve_epic_meta_dir(ep_root) / "work" / name
+                card = epic_mod.parse_card(_card_path)
+                if card is not None and getattr(card, "read_state", "readable") == "locked":
+                    _locked_scope = _extract_locked_local_scope_for_indexer(root, _card_path)
+                    if _locked_scope is not None:
+                        _idx_viewer = cns_storage.ViewerContext.create(
+                            visible=frozenset({_locked_scope}),
+                            viewer_id="local_indexer",
+                        )
+                        card = epic_mod.parse_card(_card_path, viewer=_idx_viewer)
             except (OSError, UnicodeDecodeError):
                 card = None
             parsed += 1
@@ -7408,6 +8491,131 @@ def search_cards_index(
 
     def _op(conn: sqlite3.Connection, mode: str) -> dict[str, Any]:
         stats = _refresh_card_index(conn, root, mode=mode, force=force_refresh) if refresh else {}
+        card_db_scopes = _collect_distinct_table_scopes(conn, "card_index")
+        if eff_viewer.visible and _scopes_require_shard_isolation(card_db_scopes, eff_viewer):
+            shards_mod = _load_recall_shards_module()
+            auto_card_provider = open_recall_shard_provider(
+                root,
+                default_mode="disk",
+                unlocked_scopes=sorted(eff_viewer.visible),
+            )
+            try:
+                vis_sorted = sorted(eff_viewer.visible)
+                _sync_visible_card_scopes_to_shard_provider(conn, auto_card_provider, vis_sorted)
+                sh_clauses, sh_params = _card_filter_sql(
+                    epic=epic,
+                    stream=stream,
+                    statuses=statuses,
+                    kind=kind,
+                    severity=sev,
+                    tag=tag,
+                    owner=owner,
+                    fast_filed=bool(fast_filed),
+                    exclude_private=eff_exclude_private,
+                    viewer=None,
+                    min_updated_epoch=min_updated_epoch,
+                )
+                fused_cards: dict[str, tuple[float, float, int, str, int, str, dict[str, Any]]] = {}
+                total_indexed = 0
+                visible_unlocked = shards_mod._visible_unlocked_shards(auto_card_provider, eff_viewer)
+                fetch_cap = max(eff_limit * 4, 100)
+                for sc in visible_unlocked:
+                    sconn = auto_card_provider.open_shard(sc)
+                    total_indexed += int(
+                        sconn.execute("SELECT COUNT(*) FROM card_index WHERE scope_id = ?", (sc,)).fetchone()[0]
+                    )
+                    per_clauses = ["c.scope_id = ?", *sh_clauses]
+                    per_params: list[Any] = [sc, *sh_params]
+                    per_where = " AND ".join(per_clauses)
+                    if match_expr:
+                        shards_mod.ensure_card_fts_ready(sconn)
+                        fts_mode = shards_mod._get_meta(sconn, "fts_mode", "fts5")
+                        if fts_mode == "fts5":
+                            sc_sql = (
+                                f"SELECT c.*, bm25(card_fts) AS raw_bm25, "
+                                f"{_CARD_EFF_EPOCH_SQL} AS eff_ts "
+                                f"FROM card_fts JOIN card_index c ON c.rid = card_fts.rowid "
+                                f"WHERE card_fts MATCH ? AND {per_where} "
+                                f"ORDER BY (bm25(card_fts) * {_CARD_PROVENANCE_MULT_SQL}) ASC, "
+                                f"{_CARD_SEVERITY_ORDER_SQL}, c.epic_dir, c.ord LIMIT ?"
+                            )
+                            sc_rows = sconn.execute(sc_sql, [match_expr, *per_params, fetch_cap]).fetchall()
+                        else:
+                            plain_toks = [t.strip('"').rstrip("*").lower() for t in match_expr.split(" AND ") if t.strip()]
+                            like_sql = " AND ".join(
+                                "(LOWER(c.title) LIKE ? OR LOWER(c.body) LIKE ? OR LOWER(c.tokens_meta) LIKE ?)"
+                                for _ in plain_toks
+                            )
+                            lparams: list[Any] = []
+                            for tok in plain_toks:
+                                pat = f"%{tok}%"
+                                lparams.extend([pat, pat, pat])
+                            sc_sql = (
+                                f"SELECT c.*, -1.0 AS raw_bm25, {_CARD_EFF_EPOCH_SQL} AS eff_ts "
+                                f"FROM card_index c WHERE {per_where} AND {like_sql} "
+                                f"ORDER BY {_CARD_SEVERITY_ORDER_SQL}, c.epic_dir, c.ord LIMIT ?"
+                            )
+                            sc_rows = sconn.execute(sc_sql, [*per_params, *lparams, fetch_cap]).fetchall()
+                    else:
+                        order_sql = (
+                            f"{_CARD_EFF_EPOCH_SQL} DESC, {_CARD_SEVERITY_ORDER_SQL}, c.epic_dir, c.ord, c.card_id"
+                            if min_updated_epoch is not None
+                            else f"{_CARD_SEVERITY_ORDER_SQL}, c.epic_dir, c.ord, c.card_id"
+                        )
+                        sc_sql = (
+                            f"SELECT c.*, 0.0 AS raw_bm25, {_CARD_EFF_EPOCH_SQL} AS eff_ts "
+                            f"FROM card_index c WHERE {per_where} ORDER BY {order_sql} LIMIT ?"
+                        )
+                        sc_rows = sconn.execute(sc_sql, [*per_params, eff_limit + 1]).fetchall()
+
+                    for rank_idx, r in enumerate(sc_rows, start=1):
+                        item = _card_row_to_match(r)
+                        item["scope_id"] = sc
+                        uid_key = str(item["uid"] or item["path"])
+                        prov_mult = provenance_tier_multiplier(r["provenance_tier"])
+                        rrf_sc = (1.0 / float(DEFAULT_RRF_K + rank_idx)) * prov_mult if match_expr else 0.0
+                        if match_expr:
+                            item["score"] = round(rrf_sc, 6)
+                        prev = fused_cards.get(uid_key)
+                        sort_tuple = (
+                            float(item.get("score") or 0.0) if match_expr else 0.0,
+                            float(r["eff_ts"]),
+                            sev_rank_map.get(str(r["severity"]), 4),
+                            str(r["epic_dir"]),
+                            int(r["ord"]),
+                            str(r["card_id"]),
+                            item,
+                        )
+                        if prev is None:
+                            fused_cards[uid_key] = sort_tuple
+                        elif match_expr:
+                            combined = round(prev[0] + rrf_sc, 6)
+                            prev[6]["score"] = combined
+                            fused_cards[uid_key] = (combined, *prev[1:])
+
+                ordered = sorted(
+                    fused_cards.values(),
+                    key=lambda t: (-t[0], -t[1], t[2], t[3], t[4], t[5]),
+                )
+                truncated = len(ordered) > eff_limit
+                matches = [t[6] for t in ordered[:eff_limit]]
+                skipped_sql = f"SELECT COUNT(*) FROM card_index_skipped WHERE {cnt_sc_sql}"
+                skipped = int(conn.execute(skipped_sql, cnt_sc_params).fetchone()[0])
+                safe_stats = (
+                    {"privacy_config_changed": bool(stats.get("privacy_config_changed"))}
+                    if (eff_exclude_private and stats)
+                    else stats
+                )
+                return {
+                    "matches": matches,
+                    "truncated": truncated,
+                    "indexed_cards": total_indexed,
+                    "skipped_invalid": skipped,
+                    "refresh": safe_stats,
+                }
+            finally:
+                auto_card_provider.close_all()
+
         rows: list[tuple[float, sqlite3.Row]] = []
         if not eff_viewer.visible:
             rows = []
@@ -7983,11 +9191,18 @@ def sync_recall_shards_from_index(
                     touched_scopes.add(scope)
                     epics_synced += 1
             if "card_index" in existing:
+                card_fts_text: dict[tuple[bool, int], tuple[str, str]] = {}
+                for is_pub, ctbl in ((True, "card_fts_public"), (False, "card_fts_private")):
+                    if ctbl not in existing:
+                        continue
+                    for frow in conn.execute(f"SELECT rowid, body, tokens_meta FROM {ctbl}").fetchall():
+                        card_fts_text[(is_pub, int(frow[0]))] = (str(frow[1] or ""), str(frow[2] or ""))
                 for crow in conn.execute("SELECT * FROM card_index").fetchall():
                     cd = dict(crow)
                     scope = _doc_row_scope_id(crow)
                     cd["scope_id"] = scope
-                    eff_provider.upsert_card(scope, cd)
+                    b_txt, t_txt = card_fts_text.get((scope == cns_storage.SCOPE_PUBLIC, int(cd["rid"])), ("", ""))
+                    eff_provider.upsert_card(scope, cd, body=b_txt, tokens_meta=t_txt)
                     touched_scopes.add(scope)
                     cards_synced += 1
             if "edges" in existing:
@@ -8037,6 +9252,7 @@ def ingest_store_into_shards(
     force_full: bool = False,
     revoked_scopes: Sequence[str] = (),
     doc_builder: Any = None,
+    scope_floor: str | None = None,
 ) -> dict[str, Any]:
     """Incrementally ingest one ``ArtifactStoreProvider`` into per-scope shards via content hashes."""
     shards_mod = _load_recall_shards_module()
@@ -8052,6 +9268,7 @@ def ingest_store_into_shards(
         force_full=force_full,
         revoked_scopes=revoked_scopes,
         doc_builder=doc_builder,
+        scope_floor=scope_floor,
     )
 
 
@@ -8086,6 +9303,7 @@ def sync_mounts_to_recall_shards(
     eff_viewer = viewer.restrict(viewer.visible - revoked_set) if revoked_set else viewer
 
     per_mount: dict[str, dict[str, Any]] = {}
+    synced_mounts: list[str] = []
     totals = {
         "ingested": 0,
         "updated": 0,
@@ -8100,6 +9318,8 @@ def sync_mounts_to_recall_shards(
     ordered_mounts = registry.list_mounts()
     for mid in ordered_mounts:
         reg = registry.get_mount(mid)
+        if not eff_viewer.can_see(reg.default_scope):
+            continue
         caps = reg.provider.capabilities()
         pfx = str((prefixes_by_mount or {}).get(mid, ""))
         res = shards_mod.ingest_store_into_shards(
@@ -8113,13 +9333,15 @@ def sync_mounts_to_recall_shards(
             mode=mode,
             force_full=force_full,
             doc_builder=doc_builder,
+            scope_floor=reg.default_scope,
         )
+        synced_mounts.append(mid)
         per_mount[mid] = res
         for k in totals:
             totals[k] += int(res.get(k) or 0)
 
     return {
-        "mounts_synced": list(ordered_mounts),
+        "mounts_synced": synced_mounts,
         "per_mount": per_mount,
         "purged_scopes": sorted(set(purged)),
         **{f"total_{k}": v for k, v in totals.items()},

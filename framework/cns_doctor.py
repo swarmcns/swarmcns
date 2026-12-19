@@ -289,7 +289,7 @@ def _store_write_text(
             import cns_storage_git as _csg
         except ImportError:  # pragma: no cover
             from . import cns_storage_git as _csg  # type: ignore[no-redef]
-        eff_scope = _csg._default_scope_for_rel(ref.logical_key, cs.SCOPE_REPO_PRIVATE)
+        eff_scope = _csg._default_scope_for_rel(ref.logical_key, cs.SCOPE_PUBLIC)
     return reg.get_provider(ref.mount).write_cas(
         ref,
         text,

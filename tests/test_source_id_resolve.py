@@ -220,10 +220,19 @@ def test_git_plain_freshness_superseded_and_oracle_resistance(tmp_path: Path) ->
         visibility="public",
         extra_fm={"moved_to": "NEW-01"},
     )
+    _write_card(
+        repo,
+        "specs/EPIC_001_DEM/_cns/work/NEW-01.md",
+        card_id="NEW-01",
+        visibility="public",
+        body="Replacement public card.",
+    )
     (repo / dec_rel).write_text(
         "## DEC-20261218-01 Old Choice\n"
         "- Status: superseded\n"
-        "- Superseded by: DEC-20261218-02\n",
+        "- Superseded by: DEC-20261218-02\n\n"
+        "## DEC-20261218-02 New Choice\n"
+        "- Status: accepted\n",
         encoding="utf-8",
     )
     sha1 = _commit_all(repo, "rev1")
@@ -642,3 +651,143 @@ def test_mcp_resolve_source_id_profiles_and_allowed_scopes(tmp_path: Path) -> No
         "cos": 85,
         "full": 87,
     }
+
+
+def test_p2_1_superseded_ancestry_target_sanitization_and_repo_id(tmp_path: Path) -> None:
+    repo = tmp_path / "p21-repo"
+    _init_git_repo(repo)
+    (repo / "cns").mkdir(parents=True)
+    (repo / "cns/cns_repo_config.yaml").write_text("repo_id: real-app\n", encoding="utf-8")
+
+    # Unmarked public card (P1-2) and cross-epic visible replacement target.
+    unmarked = repo / "specs/EPIC_001_DEM/_cns/work/UNM-01.md"
+    unmarked.parent.mkdir(parents=True, exist_ok=True)
+    unmarked.write_text("---\nid: UNM-01\nstatus: todo\n---\n\n# UNM-01\n\nv1\n", encoding="utf-8")
+
+    _write_card(
+        repo,
+        "specs/EPIC_002_PUB/_cns/work/NEW-01.md",
+        card_id="NEW-01",
+        visibility="public",
+        body="Public replacement.",
+    )
+    _write_card(
+        repo,
+        "specs/EPIC_001_DEM/_cns/work/SECRET-PRIV-99.md",
+        card_id="SECRET-PRIV-99",
+        visibility="local_private",
+        body="HIDDEN_TARGET_BODY",
+    )
+    _write_card(
+        repo,
+        "specs/EPIC_001_DEM/_cns/work/SUP-CROSS.md",
+        card_id="SUP-CROSS",
+        status="moved",
+        visibility="public",
+        extra_fm={"moved_to": "EPIC_002_PUB/NEW-01"},
+    )
+    _write_card(
+        repo,
+        "specs/EPIC_001_DEM/_cns/work/SUP-SECRET.md",
+        card_id="SUP-SECRET",
+        status="superseded",
+        visibility="public",
+        extra_fm={"superseded_by": "SECRET-PRIV-99"},
+    )
+    _write_card(
+        repo,
+        "specs/EPIC_001_DEM/_cns/work/SUP-GHOST.md",
+        card_id="SUP-GHOST",
+        status="moved",
+        visibility="public",
+        extra_fm={"moved_to": "GHOST-99"},
+    )
+    _write_card(
+        repo,
+        "specs/EPIC_001_DEM/_cns/work/CYC-A.md",
+        card_id="CYC-A",
+        status="superseded",
+        visibility="public",
+        extra_fm={"superseded_by": "CYC-B"},
+    )
+    _write_card(
+        repo,
+        "specs/EPIC_001_DEM/_cns/work/CYC-B.md",
+        card_id="CYC-B",
+        status="superseded",
+        visibility="public",
+        extra_fm={"superseded_by": "CYC-A"},
+    )
+    sha1 = _commit_all(repo, "init p21")
+    unmarked.write_text("---\nid: UNM-01\nstatus: todo\n---\n\n# UNM-01\n\nv2\n", encoding="utf-8")
+    sha2 = _commit_all(repo, "edit unmarked")
+
+    pub_v = ViewerContext.public_only()
+    cli_v = ViewerContext.local_cli()
+
+    # P1-2: Unmarked tracked file resolves current at HEAD and stale across commits for public_only().
+    assert (
+        cns_source_resolve.resolve_source_id(
+            repo, f"real-app@{sha2}:card/EPIC_001_DEM/UNM-01", viewer=pub_v
+        )["verdict"]
+        == "current"
+    )
+    r_digest_stale = cns_source_resolve.resolve_source_id(
+        repo, f"real-app@{sha1}:digest", viewer=pub_v
+    )
+    assert r_digest_stale["verdict"] == "stale"
+    assert r_digest_stale["changed_count"] == 1
+
+    # P2-1a: Configured repo_id mismatch fails closed identically to nonexistent.
+    r_wrong_repo = cns_source_resolve.resolve_source_id(
+        repo, f"wrong-app@{sha2}:card/EPIC_001_DEM/UNM-01", viewer=pub_v
+    )
+    r_missing = cns_source_resolve.resolve_source_id(
+        repo, f"real-app@{sha2}:card/EPIC_001_DEM/NO-SUCH", viewer=pub_v
+    )
+    assert r_wrong_repo["verdict"] == "unknown"
+    assert {k: v for k, v in r_wrong_repo.items() if k not in ("source_id", "repo_id", "artifact_ref")} == {
+        k: v for k, v in r_missing.items() if k not in ("source_id", "repo_id", "artifact_ref")
+    }
+
+    # P2-1b: Forged/invalid revisions on superseded cards return unknown (no current_revision leak).
+    for bad_rev in ("deadbee", "nogit"):
+        r_bad = cns_source_resolve.resolve_source_id(
+            repo, f"real-app@{bad_rev}:card/EPIC_001_DEM/SUP-CROSS", viewer=pub_v
+        )
+        assert r_bad["verdict"] == "unknown"
+        assert r_bad["current_revision"] is None
+        assert r_bad["superseded_by"] is None
+
+    # P2-1c: Target sanitization checks actual store+viewer visibility.
+    r_cross = cns_source_resolve.resolve_source_id(
+        repo, f"real-app@{sha1}:card/EPIC_001_DEM/SUP-CROSS", viewer=pub_v
+    )
+    assert r_cross["verdict"] == "superseded"
+    assert r_cross["superseded_by"] == "EPIC_002_PUB/NEW-01"
+
+    r_sec_pub = cns_source_resolve.resolve_source_id(
+        repo, f"real-app@{sha1}:card/EPIC_001_DEM/SUP-SECRET", viewer=pub_v
+    )
+    assert r_sec_pub["verdict"] == "superseded"
+    assert r_sec_pub["superseded_by"] == "redacted"
+    assert "SECRET-PRIV-99" not in json.dumps(r_sec_pub)
+
+    r_sec_cli = cns_source_resolve.resolve_source_id(
+        repo, f"real-app@{sha1}:card/EPIC_001_DEM/SUP-SECRET", viewer=cli_v
+    )
+    assert r_sec_cli["verdict"] == "superseded"
+    assert r_sec_cli["superseded_by"] == "SECRET-PRIV-99"
+
+    r_ghost = cns_source_resolve.resolve_source_id(
+        repo, f"real-app@{sha1}:card/EPIC_001_DEM/SUP-GHOST", viewer=pub_v
+    )
+    assert r_ghost["verdict"] == "superseded"
+    assert r_ghost["superseded_by"] == "redacted"
+
+    # Cyclic supersession terminates cleanly without RecursionError.
+    r_cyc = cns_source_resolve.resolve_source_id(
+        repo, f"real-app@{sha1}:card/EPIC_001_DEM/CYC-A", viewer=pub_v
+    )
+    assert r_cyc["verdict"] == "superseded"
+    assert r_cyc["superseded_by"] == "CYC-B"

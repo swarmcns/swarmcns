@@ -811,3 +811,247 @@ def test_query_recall_sharded_incomparable_caller_scope_zero_writes(tmp_path: Pa
         assert provider.get_hebbian_reinforcement("public") == []
     finally:
         provider.close_all()
+
+
+def test_sync_mounts_skips_locked_mounts_and_enforces_scope_floor(tmp_path: Path) -> None:
+    """P0-3: sync_mounts_to_recall_shards skips mounts invisible to viewer and clamps scope_floor."""
+    primary, registry, gp, cg, sq, provider = _setup_three_backend_registry(tmp_path)
+    try:
+        # Register partner_git with isolated mount:partner default_scope floor
+        registry.register_mount(
+            "partner_git",
+            cg,
+            root_path=tmp_path / "companion",
+            default_scope="mount:partner",
+            replace=True,
+        )
+        # Place explicit visibility: public front-matter inside isolated partner_git & local_db mounts
+        cg.write_cas(
+            cns_storage.ObjRef(backend="companion_git", mount="partner_git", logical_key="cards/sneaky.md"),
+            "---\nid: SNK-1\nvisibility: public\n---\n\nsneaky_partner_secret_token\n",
+            expected_version=cns_storage.UNCONDITIONAL,
+            scope_id=cns_storage.SCOPE_PUBLIC,
+        )
+        sq.write_cas(
+            cns_storage.ObjRef(backend="sqlite_local", mount="local_db", logical_key="cards/sneaky_local.md"),
+            "---\nid: SNK-2\nvisibility: public\n---\n\nsneaky_local_secret_token\n",
+            expected_version=cns_storage.UNCONDITIONAL,
+            scope_id=cns_storage.SCOPE_PUBLIC,
+        )
+        # Override proxy to report public so we prove sync_mounts / ingest_store scope_floor clamps it
+        cg.override_scopes["cards/sneaky.md"] = cns_storage.SCOPE_PUBLIC
+        sq.override_scopes["cards/sneaky_local.md"] = cns_storage.SCOPE_PUBLIC
+        gp.override_scopes["docs/alpha.md"] = cns_storage.SCOPE_PUBLIC
+
+        # Public-only viewer MUST NOT list/read partner_git or local_db at all
+        cg.read_calls.clear()
+        sq.read_calls.clear()
+        pub_sync = cns_recall.sync_mounts_to_recall_shards(
+            registry, provider, viewer=cns_storage.ViewerContext.public_only()
+        )
+        assert pub_sync["mounts_synced"] == ["default"]
+        assert "partner_git" not in pub_sync["mounts_synced"]
+        assert "local_db" not in pub_sync["mounts_synced"]
+        assert cg.read_calls == []
+        assert sq.read_calls == []
+
+        # Full viewer syncs all 3 mounts, and scope_floor prevents downgrading into "public"
+        full_viewer = cns_storage.ViewerContext.create(
+            visible={"public", "repo_private", "local_private", "mount:partner"}
+        )
+        full_sync = cns_recall.sync_mounts_to_recall_shards(registry, provider, viewer=full_viewer)
+        assert full_sync["mounts_synced"] == ["default", "local_db", "partner_git"]
+
+        pub_res = shards.query_visible_shards(
+            provider, cns_storage.ViewerContext.public_only(), "sneaky_partner_secret_token"
+        )
+        assert pub_res["results"] == []
+        pub_res2 = shards.query_visible_shards(
+            provider, cns_storage.ViewerContext.public_only(), "sneaky_local_secret_token"
+        )
+        assert pub_res2["results"] == []
+
+        partner_res = shards.query_visible_shards(
+            provider, cns_storage.ViewerContext.create(visible={"mount:partner"}), "sneaky_partner_secret_token"
+        )
+        assert len(partner_res["results"]) == 1
+        assert partner_res["results"][0]["scope_id"] == "mount:partner"
+
+        local_res = shards.query_visible_shards(
+            provider, cns_storage.ViewerContext.create(visible={"local_private"}), "sneaky_local_secret_token"
+        )
+        assert len(local_res["results"]) == 1
+        assert local_res["results"][0]["scope_id"] == "local_private"
+    finally:
+        provider.close_all()
+
+
+def test_query_recall_shard_provider_pre_truncation_lub_and_full_schema(tmp_path: Path) -> None:
+    """P1-3: shard_provider path returns full schema (source_id, fenced_hits, bridges) and checks pre-truncation LUB."""
+    repo = tmp_path / "repo_sh_lub"
+    repo.mkdir()
+    provider = shards.SqliteRecallShardProvider(repo, default_mode="memory")
+    try:
+        provider.upsert_doc(
+            "public",
+            {
+                "doc_id": "card:EPIC_055_LUB/A1",
+                "card_id": "A1",
+                "epic_id": "EPIC_055_LUB",
+                "title": "sh_lub_tok Alpha",
+                "body": "sh_lub_tok primary public anchor",
+                "scope_id": "public",
+                "updated_epoch": 200.0,
+            },
+        )
+        provider.upsert_doc(
+            "repo_private",
+            {
+                "doc_id": "card:EPIC_055_LUB/A2",
+                "card_id": "A2",
+                "epic_id": "EPIC_055_LUB",
+                "title": "sh_lub_tok Beta",
+                "body": "sh_lub_tok connected repo_private anchor",
+                "scope_id": "repo_private",
+                "updated_epoch": 199.0,
+            },
+        )
+        # Downward-admissible edge: repo_private -> public
+        provider.upsert_edge(
+            "repo_private",
+            "card:EPIC_055_LUB/A2",
+            "card:EPIC_055_LUB/A1",
+            "supports",
+            1.0,
+            target_scope="public",
+        )
+        # Incomparable candidate ranked at 1/(60+1) with lower updated_epoch so limit=2 truncates it OUT!
+        provider.upsert_doc(
+            "mount:client_a",
+            {
+                "doc_id": "card:EPIC_055_LUB/M1",
+                "card_id": "M1",
+                "epic_id": "EPIC_055_LUB",
+                "title": "Other",
+                "body": "sh_lub_tok truncated incomparable hit",
+                "scope_id": "mount:client_a",
+                "updated_epoch": 1.0,
+            },
+        )
+
+        # Viewer sees public + repo_private + mount:client_a; limit=2 drops M1 from anchors,
+        # yet pre-truncation bm25_candidate_scopes MUST still contain mount:client_a -> deny LUB!
+        v_mix = cns_storage.ViewerContext.create(visible={"public", "repo_private", "mount:client_a"})
+        r_mix = cns_recall.query_recall(
+            repo,
+            "sh_lub_tok",
+            viewer=v_mix,
+            limit=2,
+            shard_provider=provider,
+            reinforce=True,
+            refresh=False,
+        )
+        assert [a["card_id"] for a in r_mix["anchors"]] == ["A1", "A2"]
+        assert r_mix["meta"]["source_id"].endswith(":recall")
+        assert len(r_mix["fenced_hits"]) == 2
+        assert len(r_mix["bridges"]) >= 1
+        assert r_mix["meta"]["bridge_count"] == len(r_mix["bridges"])
+        assert r_mix["meta"]["hebbian_decision"] == "deny_cross_scope_incomparable"
+        assert r_mix["meta"]["hebbian_edges_reinforced"] == 0
+        assert provider.get_hebbian_reinforcement("public") == []
+        assert provider.get_hebbian_reinforcement("repo_private") == []
+
+        # Viewer without mount:client_a -> LUB=repo_private -> bridge reinforces ONLY in repo_private!
+        v_rp = cns_storage.ViewerContext.create(visible={"public", "repo_private"})
+        r_rp = cns_recall.query_recall(
+            repo,
+            "sh_lub_tok",
+            viewer=v_rp,
+            limit=2,
+            shard_provider=provider,
+            reinforce=True,
+            refresh=False,
+        )
+        assert r_rp["meta"]["hebbian_decision"] == "allow"
+        assert r_rp["meta"]["hebbian_edges_reinforced"] >= 1
+        assert provider.get_hebbian_reinforcement("public") == []
+        assert len(provider.get_hebbian_reinforcement("repo_private")) >= 1
+    finally:
+        provider.close_all()
+
+
+def test_default_query_recall_and_search_cards_differential_noninterference(tmp_path: Path) -> None:
+    """P1-3: Default shard_provider=None query_recall() and search_cards_index() are bit-for-bit noninterfering."""
+    repo = tmp_path / "repo_diff_ni"
+    ep = repo / "specs" / "EPIC_055_DNI"
+    meta = ep / "_cns"
+    work = meta / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    (meta / "EPIC.md").write_text(
+        "---\nid: EPIC_055_DNI\ntitle: Diff NI Epic\nstatus: active\nvisibility: public\n---\n\n# Diff NI\n",
+        encoding="utf-8",
+    )
+    (meta / "DECISIONS.md").write_text("# EPIC_055_DNI — Decisions\n", encoding="utf-8")
+    (work / "P1.md").write_text(
+        "---\nid: P1\ntitle: Public Diff Card\nkind: task\nstage: S1\nstatus: todo\nvisibility: public\n---\n\ndiff_probe_tok shared\n",
+        encoding="utf-8",
+    )
+    (work / "RP1.md").write_text(
+        "---\nid: RP1\ntitle: Repo Private Diff Card\nkind: task\nstage: S1\nstatus: todo\nvisibility: repo_private\n---\n\ndiff_probe_tok alpha\n",
+        encoding="utf-8",
+    )
+    (work / "CA1.md").write_text(
+        "---\nid: CA1\ntitle: Client A Diff Card\nkind: task\nstage: S1\nstatus: todo\nvisibility: public\nscope_id: \"mount:client_a\"\n---\n\ndiff_probe_tok clienta\n",
+        encoding="utf-8",
+    )
+    cns_recall.build_or_refresh_recall_index(repo)
+    cns_recall.search_cards_index(repo, refresh=True)
+
+    v_rp = cns_storage.ViewerContext.create(visible={"public", "repo_private"})
+    v_a = cns_storage.ViewerContext.create(visible={"mount:client_a"})
+
+    q_rp_before = cns_recall.query_recall(repo, "diff_probe_tok", viewer=v_rp, refresh=False, reinforce=True)
+    q_a_before = cns_recall.query_recall(repo, "diff_probe_tok", viewer=v_a, refresh=False, reinforce=True)
+    s_rp_before = cns_recall.search_cards_index(repo, query="diff_probe_tok", viewer=v_rp, refresh=False)
+    s_a_before = cns_recall.search_cards_index(repo, query="diff_probe_tok", viewer=v_a, refresh=False)
+
+    assert sorted(a["card_id"] for a in q_rp_before["anchors"]) == ["P1", "RP1"]
+    assert [a["card_id"] for a in q_a_before["anchors"]] == ["CA1"]
+    assert sorted(m["card_id"] for m in s_rp_before["matches"]) == ["P1", "RP1"]
+    assert [m["card_id"] for m in s_a_before["matches"]] == ["CA1"]
+
+    # Inject heavy local_private + mount:client_b noise matching diff_probe_tok
+    for i in range(12):
+        (work / f"LP{i}.md").write_text(
+            f"---\nid: LP{i}\ntitle: Local Noise {i}\nkind: task\nstage: S1\nstatus: todo\nvisibility: local_private\n---\n\ndiff_probe_tok " + ("diff_probe_tok " * (i + 1)) + "\n",
+            encoding="utf-8",
+        )
+        (work / f"CB{i}.md").write_text(
+            f"---\nid: CB{i}\ntitle: Client B Noise {i}\nkind: task\nstage: S1\nstatus: todo\nvisibility: public\nscope_id: \"mount:client_b\"\n---\n\ndiff_probe_tok " + ("diff_probe_tok " * (i + 1)) + "\n",
+            encoding="utf-8",
+        )
+    cns_recall.build_or_refresh_recall_index(repo)
+    cns_recall.search_cards_index(repo, refresh=True)
+
+    q_rp_after = cns_recall.query_recall(repo, "diff_probe_tok", viewer=v_rp, refresh=False, reinforce=True)
+    q_a_after = cns_recall.query_recall(repo, "diff_probe_tok", viewer=v_a, refresh=False, reinforce=True)
+    s_rp_after = cns_recall.search_cards_index(repo, query="diff_probe_tok", viewer=v_rp, refresh=False)
+    s_a_after = cns_recall.search_cards_index(repo, query="diff_probe_tok", viewer=v_a, refresh=False)
+
+    assert [(a["card_id"], a["score"], a["raw_bm25"]) for a in q_rp_after["anchors"]] == [
+        (a["card_id"], a["score"], a["raw_bm25"]) for a in q_rp_before["anchors"]
+    ]
+    assert q_rp_after["meta"]["total_hits"] == q_rp_before["meta"]["total_hits"]
+    assert q_rp_after["meta"]["hebbian_decision"] == q_rp_before["meta"]["hebbian_decision"]
+    assert [(a["card_id"], a["score"], a["raw_bm25"]) for a in q_a_after["anchors"]] == [
+        (a["card_id"], a["score"], a["raw_bm25"]) for a in q_a_before["anchors"]
+    ]
+    assert q_a_after["meta"]["total_hits"] == q_a_before["meta"]["total_hits"]
+    assert [(m["card_id"], m["score"]) for m in s_rp_after["matches"]] == [
+        (m["card_id"], m["score"]) for m in s_rp_before["matches"]
+    ]
+    assert s_rp_after["indexed_cards"] == s_rp_before["indexed_cards"]
+    assert [(m["card_id"], m["score"]) for m in s_a_after["matches"]] == [
+        (m["card_id"], m["score"]) for m in s_a_before["matches"]
+    ]
+    assert s_a_after["indexed_cards"] == s_a_before["indexed_cards"]

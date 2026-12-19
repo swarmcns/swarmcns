@@ -1431,7 +1431,10 @@ def _find_epic_specs(
     repo_root: Path,
     *,
     lite: bool = False,
+    viewer: Any = None,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
     master_doc: dict[str, Any] | None = None
     specs: list[dict[str, Any]] = []
 
@@ -1442,7 +1445,10 @@ def _find_epic_specs(
     for p in top_mds:
         upper = p.name.upper()
         is_master = ("MASTER_ORCHESTRATION" in upper or "INDEX" in upper or len(top_mds) == 1)
-        doc = _build_spec_doc_cached(p, repo_root, is_master=is_master, lite=lite)
+        try:
+            doc = _build_spec_doc_cached(p, repo_root, is_master=is_master, lite=lite, viewer=eff_viewer)
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+            continue
         if master_doc is None and doc["is_master"]:
             master_doc = doc
         else:
@@ -1455,15 +1461,32 @@ def _find_epic_specs(
         for p in sorted(sub.rglob("*.md")):
             if not p.is_file() or p.is_symlink():
                 continue
-            specs.append(_build_spec_doc_cached(p, repo_root, folder=subdir_name, is_master=False, lite=lite))
+            try:
+                specs.append(
+                    _build_spec_doc_cached(
+                        p, repo_root, folder=subdir_name, is_master=False, lite=lite, viewer=eff_viewer
+                    )
+                )
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                continue
 
     return master_doc, specs
 
 
-def _extract_last_checkpoint(state_path: Path, *, repo_root: Path | None = None) -> str | None:
+def _extract_last_checkpoint(
+    state_path: Path,
+    *,
+    repo_root: Path | None = None,
+    viewer: Any = None,
+) -> str | None:
     if not state_path.is_file():
         return None
-    text, _ = _safe_read_text(state_path, repo_root=repo_root)
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    try:
+        text, _ = _safe_read_text(state_path, viewer=eff_viewer, repo_root=repo_root)
+    except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+        return None
     m = re.search(r"Last checkpoint:\s*\*\*([^*]+)\*\*", text)
     return m.group(1).strip() if m else None
 
@@ -1574,10 +1597,16 @@ def _load_decisions_cached(
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
     if store is not None:
         return epic_mod.load_decisions(ep, store=store, viewer=eff_viewer)
-    can_cache = getattr(getattr(epic_mod, "load_decisions", None), "__module__", "") == "epic"
+    can_cache = getattr(getattr(epic_mod, "load_decisions", None), "__module__", "") in (
+        "epic",
+        "framework.epic",
+    )
     dec_path = ep.eos / "DECISIONS.md"
     if not can_cache:
-        return epic_mod.load_decisions(ep)
+        try:
+            return epic_mod.load_decisions(ep, viewer=eff_viewer)
+        except TypeError:
+            return epic_mod.load_decisions(ep)
     sig = _stat_sig(dec_path)
     viewer_scope_key = _viewer_cache_scope_key(getattr(ep, "repo_root", None), eff_viewer)
     viewer_dec_key = (viewer_scope_key, str(dec_path.resolve()), sig)
@@ -3188,11 +3217,15 @@ def _collect_repo_snapshot_impl(
         if not eff_viewer.can_see(ep_scope_id):
             return 0
 
-        cards, card_errs, card_extras = _load_cards_cached(ep, epic_mod)
+        cards, card_errs, card_extras = _load_cards_cached(ep, epic_mod, viewer=eff_viewer)
         for err in card_errs:
             parse_errors.append(f"{ep.name}: {err}")
 
-        valid_cards = {cid: c for cid, c in cards.items() if not c.error}
+        valid_cards = {
+            cid: c
+            for cid, c in cards.items()
+            if not c.error and getattr(c, "read_state", "readable") == "readable"
+        }
         excluded_private_cids: set[str] = set()
         for cid, c in list(valid_cards.items()):
             c_priv = bool(eff_is_private) or _card_matches_private_policy(
@@ -3210,6 +3243,8 @@ def _collect_repo_snapshot_impl(
                 cid: c for cid, c in valid_cards.items() if cid not in excluded_private_cids
             }
         for cid, c in cards.items():
+            if getattr(c, "read_state", "readable") in ("locked", "redacted"):
+                continue
             if c.error:
                 if exclude_private and (
                     bool(eff_is_private) or _card_matches_private_policy(
@@ -3227,12 +3262,15 @@ def _collect_repo_snapshot_impl(
         ready_list = epic_mod.ready_cards(valid_cards, None, None, moved_map)
         ready_ids = {c.id for c in ready_list}
 
-        decisions, dec_errs = _load_decisions_cached(ep, epic_mod)
+        try:
+            decisions, dec_errs = _load_decisions_cached(ep, epic_mod, viewer=eff_viewer)
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+            decisions, dec_errs = [], []
         for err in dec_errs:
             parse_errors.append(f"{ep.name}: {err}")
 
-        master_doc, specs = _find_epic_specs(resolved, root, lite=lite)
-        last_cp = _extract_last_checkpoint(ep.eos / "STATE.md", repo_root=root)
+        master_doc, specs = _find_epic_specs(resolved, root, lite=lite, viewer=eff_viewer)
+        last_cp = _extract_last_checkpoint(ep.eos / "STATE.md", repo_root=root, viewer=eff_viewer)
         epic_num_val = _epic_num(ep.name)
         if last_cp:
             cp_utc = normalize_et_to_utc(last_cp)

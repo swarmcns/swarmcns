@@ -210,8 +210,48 @@ def _read_regular_nofollow(path: Path, *, max_bytes: int, ref_uri: str) -> tuple
         os.close(fd)
 
 
+_ISOLATED_SCOPE_PREFIXES: tuple[str, ...] = ("mount:", "tenant:", "stream:")
+
+
+def _is_isolated_scope(scope_id: ScopeId) -> bool:
+    return scope_id.startswith(_ISOLATED_SCOPE_PREFIXES)
+
+
+def _is_local_private_rel(rel_posix: str) -> bool:
+    for prefix in _LOCAL_PRIVATE_PREFIXES:
+        if rel_posix.startswith(prefix) or rel_posix == prefix.rstrip("/"):
+            return True
+    return False
+
+
+def _strip_yaml_scalar(raw_val: str) -> str:
+    val = raw_val.strip()
+    if not val:
+        return ""
+    if val[0] in ("'", '"'):
+        quote = val[0]
+        end = val.find(quote, 1)
+        if end != -1:
+            return val[1:end].strip()
+        return val.strip(quote).strip()
+    for idx, ch in enumerate(val):
+        if ch == "#" and idx > 0 and val[idx - 1].isspace():
+            val = val[:idx].rstrip()
+            break
+    return val.strip()
+
+
 def _infer_front_matter_scope(rel_posix: str, data: bytes) -> ScopeId | None:
-    """Inspect bounded YAML front-matter header without importing PyYAML."""
+    """Inspect full bounded YAML front-matter header without importing PyYAML.
+
+    Precedence (deterministic and line-order independent):
+      1. Explicit ``scope_id`` (validated / fail-closed via ``normalize_scope_id``).
+         Conflicting duplicate ``scope_id`` entries fail closed to ``local_private``.
+      2. Restrictive ``is_private`` / ``local_private`` / ``private: true`` or
+         ``visibility: local_private|private`` -> ``local_private``, then
+         ``visibility: repo_private`` -> ``repo_private``.
+      3. ``visibility: public`` -> ``public``.
+    """
     if not rel_posix.lower().endswith((".md", ".markdown")):
         return None
     head = data[:8192]
@@ -226,6 +266,12 @@ def _infer_front_matter_scope(rel_posix: str, data: bytes) -> ScopeId | None:
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
         return None
+
+    explicit_scope: ScopeId | None = None
+    saw_local_private = False
+    saw_repo_private = False
+    saw_public = False
+
     for line in lines[1:]:
         stripped = line.strip()
         if stripped == "---":
@@ -235,27 +281,41 @@ def _infer_front_matter_scope(rel_posix: str, data: bytes) -> ScopeId | None:
         if ":" not in line:
             continue
         key, raw_val = line.split(":", 1)
-        key_norm = key.strip()
-        val_norm = raw_val.strip().strip("\"'").strip()
-        if key_norm == "scope_id" and val_norm:
-            return normalize_scope_id(val_norm)
-        if key_norm == "visibility":
+        key_norm = key.strip().lower()
+        val_norm = _strip_yaml_scalar(raw_val)
+        if key_norm == "scope_id":
+            low = val_norm.lower()
+            if val_norm and low not in ("null", "none", "~"):
+                norm_sc = normalize_scope_id(val_norm)
+                if explicit_scope is None:
+                    explicit_scope = norm_sc
+                elif explicit_scope != norm_sc:
+                    explicit_scope = SCOPE_LOCAL_PRIVATE
+        elif key_norm == "visibility":
             low = val_norm.lower()
             if low in ("private", "local_private"):
-                return SCOPE_LOCAL_PRIVATE
-            if low == "repo_private":
-                return SCOPE_REPO_PRIVATE
-            if low == "public":
-                return SCOPE_PUBLIC
-        if key_norm in ("is_private", "local_private", "private") and val_norm.lower() == "true":
-            return SCOPE_LOCAL_PRIVATE
+                saw_local_private = True
+            elif low == "repo_private":
+                saw_repo_private = True
+            elif low == "public":
+                saw_public = True
+        elif key_norm in ("is_private", "local_private", "private") and val_norm.lower() == "true":
+            saw_local_private = True
+
+    if explicit_scope is not None:
+        return explicit_scope
+    if saw_local_private:
+        return SCOPE_LOCAL_PRIVATE
+    if saw_repo_private:
+        return SCOPE_REPO_PRIVATE
+    if saw_public:
+        return SCOPE_PUBLIC
     return None
 
 
 def _default_scope_for_rel(rel_posix: str, default_scope: ScopeId) -> ScopeId:
-    for prefix in _LOCAL_PRIVATE_PREFIXES:
-        if rel_posix.startswith(prefix) or rel_posix == prefix.rstrip("/"):
-            return SCOPE_LOCAL_PRIVATE
+    if _is_local_private_rel(rel_posix):
+        return SCOPE_LOCAL_PRIVATE
     return default_scope
 
 
@@ -288,14 +348,19 @@ class GitPlainStore:
         repo_root: Path | str,
         *,
         mount_id: str = DEFAULT_MOUNT,
-        default_scope: ScopeId = SCOPE_REPO_PRIVATE,
+        default_scope: ScopeId | None = None,
         scope_resolver: Callable[[ObjRef, Path], ScopeId] | None = None,
     ) -> None:
         validate_mount_id(mount_id)
-        validate_scope_id(default_scope)
+        if default_scope is None:
+            eff_default_scope: ScopeId = (
+                SCOPE_PUBLIC if mount_id == DEFAULT_MOUNT else SCOPE_REPO_PRIVATE
+            )
+        else:
+            eff_default_scope = validate_scope_id(default_scope)
         self._repo_root: Path = Path(repo_root).expanduser().resolve()
         self._mount_id: str = mount_id
-        self._default_scope: ScopeId = default_scope
+        self._default_scope: ScopeId = eff_default_scope
         self._scope_resolver = scope_resolver
         self._caps = StoreCapabilities(
             backend_id=DEFAULT_BACKEND,
@@ -420,11 +485,102 @@ class GitPlainStore:
         post_st = os.lstat(sidecar_path)
         self._scope_cache_sig = (sidecar_path, post_st.st_ino, post_st.st_mtime_ns, post_st.st_size)
 
+    def _apply_mount_scope_floor(self, candidate: ScopeId) -> ScopeId:
+        """Prevent front matter, sidecars, or resolvers from downgrading isolated/local_private mounts."""
+        floor = self._default_scope
+        if _is_isolated_scope(floor):
+            if candidate in (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE):
+                return floor
+            return candidate
+        if floor == SCOPE_LOCAL_PRIVATE and candidate != SCOPE_LOCAL_PRIVATE:
+            if _is_isolated_scope(candidate):
+                return candidate
+            return SCOPE_LOCAL_PRIVATE
+        return candidate
+
+    def _infer_parent_epic_scope(self, logical_key: str) -> ScopeId | None:
+        """Inherit scope from an enclosing epic's ``_cns/EPIC.md`` (or ``_eos/EPIC.md``).
+
+        Ensures unmarked epic-scoped artifacts (such as ``DECISIONS.md``,
+        ``STATE.md``, master/child specs, and evidence logs inside a
+        ``repo_private`` or ``local_private`` epic directory) fail closed to
+        their enclosing epic's visibility rather than defaulting to ``public``.
+        """
+        norm = logical_key.replace("\\", "/").strip("/")
+        if not norm or norm.endswith(("/_cns/EPIC.md", "/_eos/EPIC.md")) or norm in ("_cns/EPIC.md", "_eos/EPIC.md"):
+            return None
+        parts = norm.split("/")
+        # Walk up enclosing directories within repo_root (including repo_root itself
+        # at depth=0 for repos where repo_root == epic.root, e.g. "_cns/DECISIONS.md").
+        for depth in range(len(parts) - 1, -1, -1):
+            anc_parts = parts[:depth]
+            if anc_parts and anc_parts[-1] in ("_cns", "_eos", "work", "archive", "trash", "evidence"):
+                continue
+            anc_rel = "/".join(anc_parts)
+            for meta_dir in ("_cns", "_eos"):
+                epic_rel = f"{anc_rel}/{meta_dir}/EPIC.md" if anc_rel else f"{meta_dir}/EPIC.md"
+                try:
+                    epic_path = _check_confined_lexical_path(self._repo_root, Path(epic_rel))
+                except PathEscapeError:
+                    continue
+                if not epic_path.exists() or epic_path.is_symlink() or not epic_path.is_file():
+                    continue
+                try:
+                    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                    fd = os.open(str(epic_path), flags)
+                    try:
+                        st = os.fstat(fd)
+                        if not stat.S_ISREG(st.st_mode):
+                            continue
+                        raw_epic = os.read(fd, 8192)
+                    finally:
+                        os.close(fd)
+                except OSError:
+                    continue
+                epic_fm = _infer_front_matter_scope(epic_rel, raw_epic)
+                if epic_fm is not None:
+                    return self._apply_mount_scope_floor(epic_fm)
+                # Found the enclosing EPIC.md with no non-default scope; stop walking up.
+                return None
+        if self._repo_root.name in ("_cns", "_eos") and norm != "EPIC.md":
+            try:
+                epic_path = _check_confined_lexical_path(self._repo_root, Path("EPIC.md"))
+                if epic_path.exists() and not epic_path.is_symlink() and epic_path.is_file():
+                    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                    fd = os.open(str(epic_path), flags)
+                    try:
+                        st = os.fstat(fd)
+                        if stat.S_ISREG(st.st_mode):
+                            raw_epic = os.read(fd, 8192)
+                            epic_fm = _infer_front_matter_scope("EPIC.md", raw_epic)
+                            if epic_fm is not None:
+                                return self._apply_mount_scope_floor(epic_fm)
+                    finally:
+                        os.close(fd)
+            except (PathEscapeError, OSError):
+                pass
+        return None
+
+    def _native_scope_for_rel(self, logical_key: str, data: bytes | None) -> ScopeId:
+        base_scope = _default_scope_for_rel(logical_key, self._default_scope)
+        if data is not None:
+            fm_scope = _infer_front_matter_scope(logical_key, data)
+            if fm_scope is not None:
+                if base_scope == SCOPE_LOCAL_PRIVATE and fm_scope in (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE):
+                    return SCOPE_LOCAL_PRIVATE
+                return self._apply_mount_scope_floor(fm_scope)
+        if base_scope != SCOPE_LOCAL_PRIVATE:
+            epic_scope = self._infer_parent_epic_scope(logical_key)
+            if epic_scope is not None and (
+                DEFAULT_SCOPE_LATTICE.lt(base_scope, epic_scope)
+                or (_is_isolated_scope(epic_scope) and not _is_isolated_scope(base_scope))
+            ):
+                return epic_scope
+        return base_scope
+
     def _record_scope_locked(self, logical_key: str, scope_id: ScopeId, payload: bytes) -> None:
         scopes = self._load_scope_map_locked()
-        base_scope = _default_scope_for_rel(logical_key, self._default_scope)
-        fm_scope = _infer_front_matter_scope(logical_key, payload)
-        native_scope = fm_scope if fm_scope is not None else base_scope
+        native_scope = self._native_scope_for_rel(logical_key, payload)
         if scope_id == native_scope:
             if logical_key in scopes:
                 scopes.pop(logical_key, None)
@@ -442,9 +598,7 @@ class GitPlainStore:
         if src_key in scopes:
             scopes.pop(src_key, None)
             changed = True
-        base_scope = _default_scope_for_rel(dst_key, self._default_scope)
-        fm_scope = _infer_front_matter_scope(dst_key, dst_payload)
-        dst_native_scope = fm_scope if fm_scope is not None else base_scope
+        dst_native_scope = self._native_scope_for_rel(dst_key, dst_payload)
         if dst_scope == dst_native_scope:
             if dst_key in scopes:
                 scopes.pop(dst_key, None)
@@ -543,14 +697,12 @@ class GitPlainStore:
             with self._lock:
                 recorded = self._load_scope_map_locked().get(rel_posix)
             if recorded is not None:
-                scope_id = recorded
+                if _is_local_private_rel(rel_posix) and recorded in (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE):
+                    scope_id = SCOPE_LOCAL_PRIVATE
+                else:
+                    scope_id = self._apply_mount_scope_floor(recorded)
             else:
-                fm_scope = _infer_front_matter_scope(rel_posix, scope_head)
-                scope_id = (
-                    fm_scope
-                    if fm_scope is not None
-                    else _default_scope_for_rel(rel_posix, self._default_scope)
-                )
+                scope_id = self._native_scope_for_rel(rel_posix, scope_head)
             if not viewer.can_see(scope_id):
                 raise ArtifactLockedError(
                     f"Artifact {rel_posix} is locked (scope={scope_id!r})",
@@ -565,16 +717,17 @@ class GitPlainStore:
 
     def _resolve_scope(self, ref: ObjRef, target: Path, data: bytes | None = None) -> ScopeId:
         if self._scope_resolver is not None:
-            return normalize_scope_id(self._scope_resolver(ref, target))
+            cand = normalize_scope_id(self._scope_resolver(ref, target))
+            if _is_local_private_rel(ref.logical_key) and cand in (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE):
+                return SCOPE_LOCAL_PRIVATE
+            return self._apply_mount_scope_floor(cand)
         with self._lock:
             recorded = self._load_scope_map_locked().get(ref.logical_key)
         if recorded is not None:
-            return recorded
-        if data is not None:
-            fm_scope = _infer_front_matter_scope(ref.logical_key, data)
-            if fm_scope is not None:
-                return fm_scope
-        return _default_scope_for_rel(ref.logical_key, self._default_scope)
+            if _is_local_private_rel(ref.logical_key) and recorded in (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE):
+                return SCOPE_LOCAL_PRIVATE
+            return self._apply_mount_scope_floor(recorded)
+        return self._native_scope_for_rel(ref.logical_key, data)
 
     def _read_internal(
         self,

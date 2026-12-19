@@ -719,7 +719,11 @@ def get_companion_git_store(
     key = (common_dir, mount_id)
     with _COMPANION_LOCK:
         existing = _COMPANION_STORES.get(key)
-        if existing is not None and existing.mount_root == resolved_mount:
+        if (
+            existing is not None
+            and existing.mount_root == resolved_mount
+            and existing._default_scope == default_scope
+        ):
             return existing
         store = CompanionGitStore(
             resolved_mount,

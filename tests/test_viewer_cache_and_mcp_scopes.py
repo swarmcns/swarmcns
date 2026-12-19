@@ -459,15 +459,17 @@ def test_cns_site_x_cns_scopes_never_widens_and_invalid_fails_closed(tmp_path: P
         snap = json.loads(body.decode("utf-8"))
         assert snap["meta"]["visible_scopes"] == ["public"]
 
-        st_bad, _hdrs_bad, body_bad = _invoke_site_handler(
+        st_bad, hdrs_bad, body_bad = _invoke_site_handler(
             srv,
             "GET",
             "/api/snapshot.json",
             headers={"X-CNS-Scopes": "INVALID!!SCOPE"},
         )
-        assert st_bad == 200
-        snap_bad = json.loads(body_bad.decode("utf-8"))
-        assert snap_bad["meta"]["visible_scopes"] == []
+        assert st_bad == 400
+        assert "authorization" in hdrs_bad.get("vary", "").lower()
+        assert "x-cns-scopes" in hdrs_bad.get("vary", "").lower()
+        err_bad = json.loads(body_bad.decode("utf-8"))
+        assert err_bad["error"] == "invalid_scopes"
     finally:
         srv.server_close()
 
@@ -670,3 +672,349 @@ def test_canonical_cns_mcp_server_alias_and_all_six_profiles_intersection(tmp_pa
                         f"profile={profile} multi_user={multi_user} tok={tok_scopes} req={req_scopes}: "
                         f"got {eff.visible}, expected {expected}"
                     )
+
+
+# ---------------------------------------------------------------------------
+# 5. Stage-3 Cold @verifier regressions: P0-1, P0-2, P1-1, P1-4
+# ---------------------------------------------------------------------------
+
+
+def _make_multiscope_audit_repo(tmp_path: Path, name: str = "audit_repo") -> Path:
+    repo = tmp_path / name
+    (repo / "cns").mkdir(parents=True, exist_ok=True)
+    (repo / ".cns-local").mkdir(parents=True, exist_ok=True)
+    (repo / ".gitignore").write_text(".cns-local/\n.eos-local/\n", encoding="utf-8")
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "repo_id: audit-test\n"
+        "streams:\n"
+        "  - id: epics\n"
+        "    title: Epics\n"
+        "    kind: epics_dir\n"
+        "    path: specs\n",
+        encoding="utf-8",
+    )
+    ep = repo / "specs" / "EPIC_001_AUD"
+    (ep / "_cns" / "work").mkdir(parents=True, exist_ok=True)
+    (ep / "specs").mkdir(parents=True, exist_ok=True)
+    (ep / "_cns" / "EPIC.md").write_text(
+        '---\nid: EPIC_001_AUD\ntitle: "Audit Epic"\nstatus: active\nvisibility: public\n---\n\n# EPIC_001_AUD\n',
+        encoding="utf-8",
+    )
+    (ep / "001_000_AUD_MASTER_ORCHESTRATION.md").write_text(
+        "---\nvisibility: public\n---\n\n# Public Master Spec\n\nPUB_MASTER_VISIBLE\n",
+        encoding="utf-8",
+    )
+    (ep / "specs" / "pub_spec.md").write_text(
+        "---\nvisibility: public\n---\n\n# Public Child Spec\n\nPUB_CHILD_SPEC_TOKEN\n",
+        encoding="utf-8",
+    )
+    (ep / "specs" / "repo_priv_spec.md").write_text(
+        "---\nvisibility: repo_private\n---\n\n# Repo Private Child Spec\n\nREPO_PRIV_SPEC_SECRET\n",
+        encoding="utf-8",
+    )
+    (ep / "specs" / "scoped_repo_priv_doc.md").write_text(
+        "---\nscope_id: repo_private\n---\n\n# Scoped Repo Private Doc\n\nSCOPED_REPO_PRIV_SECRET\n",
+        encoding="utf-8",
+    )
+    (ep / "specs" / "local_priv_spec.md").write_text(
+        "---\nvisibility: local_private\n---\n\n# Local Private Child Spec\n\nLOCAL_PRIV_SPEC_SECRET\n",
+        encoding="utf-8",
+    )
+    (ep / "specs" / "mount_a_spec.md").write_text(
+        '---\nscope_id: "mount:client_a"\n---\n\n# Mount A Spec\n\nMOUNT_A_SPEC_SECRET\n',
+        encoding="utf-8",
+    )
+
+    def _card(cid: str, title: str, body: str, extra_fm: str = "") -> None:
+        (ep / "_cns" / "work" / f"{cid}.md").write_text(
+            "---\n"
+            f"id: {cid}\n"
+            f'title: "{title}"\n'
+            "kind: task\n"
+            "stage: S1\n"
+            "status: todo\n"
+            "owner: null\n"
+            "depends_on: []\n"
+            "decisions: []\n"
+            "spec: []\n"
+            "evidence: []\n"
+            f"{extra_fm}"
+            'created: "2026-12-18"\n'
+            "created_by: owner\n"
+            'updated: "2026-12-18"\n'
+            "---\n\n"
+            f"# {cid}\n\n{body}\n",
+            encoding="utf-8",
+        )
+
+    _card("S1-01", "Public Card", "SHARED_QUERY_TOK PUBLIC_CARD_TOK", "visibility: public\n")
+    _card("S1-02", "Repo Private Card", "SHARED_QUERY_TOK REPO_PRIV_CARD_TOK", "visibility: repo_private\n")
+    _card("S1-03", "Local Private Card", "SHARED_QUERY_TOK LOCAL_PRIV_CARD_TOK", "visibility: local_private\nprivate: true\n")
+    _card("S1-04", "Mount A Card", "SHARED_QUERY_TOK MOUNT_A_CARD_TOK", 'scope_id: "mount:client_a"\n')
+    _card("S1-05", "Mount B Card", "SHARED_QUERY_TOK MOUNT_B_CARD_TOK", 'scope_id: "mount:client_b"\n')
+
+    # Private epic with decision + inbox note for board/resources tests
+    priv_ep = repo / "specs" / "EPIC_002_PRIV"
+    (priv_ep / "_cns" / "work").mkdir(parents=True, exist_ok=True)
+    (priv_ep / "_cns" / "EPIC.md").write_text(
+        '---\nid: EPIC_002_PRIV\ntitle: "Private Audit Epic"\nstatus: active\nvisibility: local_private\n---\n\n# EPIC_002_PRIV\n',
+        encoding="utf-8",
+    )
+    (priv_ep / "_cns" / "DECISIONS.md").write_text(
+        "# Decisions\n\n"
+        "## D-20261218-99 — LOCAL_PRIV_DECISION_TOK\n\n"
+        "- **date/time (ET):** 2026-12-18 12:00\n"
+        "- **by:** owner\n"
+        "- **decision:** SHARED_QUERY_TOK keep confidential.\n"
+        "- **verbatim:** none recorded\n"
+        "- **rationale:** Isolation.\n"
+        "- **supersedes:** []\n"
+        "- **amends:** []\n"
+        "- **standing:** false\n"
+        "- **source:** private\n",
+        encoding="utf-8",
+    )
+    (priv_ep / "_cns" / "work" / "S1-01.md").write_text(
+        "---\nid: S1-01\ntitle: \"LOCAL_PRIV_EPIC_CARD_TOK\"\nkind: task\nstage: S1\nstatus: todo\n"
+        "visibility: local_private\nprivate: true\n---\n\nSHARED_QUERY_TOK private epic card\n",
+        encoding="utf-8",
+    )
+    return repo
+
+
+def test_p0_1_api_doc_never_widens_public_viewer_to_repo_private(tmp_path: Path) -> None:
+    repo = _make_multiscope_audit_repo(tmp_path, name="p0_1_doc")
+    srv = cns_site.create_live_server(
+        repo, host="127.0.0.1", port=0, exclude_private=False, writable=False, epic_mod=epic
+    )
+    try:
+        # Public doc is readable under X-CNS-Scopes: public and ?scopes=public
+        st_pub, h_pub, b_pub = _invoke_site_handler(
+            srv,
+            "GET",
+            "/api/doc?path=specs/EPIC_001_AUD/specs/pub_spec.md",
+            headers={"X-CNS-Scopes": "public"},
+        )
+        assert st_pub == 200
+        assert b"PUB_CHILD_SPEC_TOKEN" in b_pub
+        assert "x-cns-scopes" in h_pub.get("vary", "").lower()
+
+        # Explicit repo_private, scope_id: repo_private, local_private, and mount:* MUST be 403 for public viewer
+        for rel_path in (
+            "specs/EPIC_001_AUD/specs/repo_priv_spec.md",
+            "specs/EPIC_001_AUD/specs/scoped_repo_priv_doc.md",
+            "specs/EPIC_001_AUD/specs/local_priv_spec.md",
+            "specs/EPIC_001_AUD/specs/mount_a_spec.md",
+        ):
+            st_hdr, h_hdr, b_hdr = _invoke_site_handler(
+                srv, "GET", f"/api/doc?path={rel_path}", headers={"X-CNS-Scopes": "public"}
+            )
+            assert st_hdr == 403, f"expected 403 for {rel_path} via X-CNS-Scopes: public, got {st_hdr}: {b_hdr!r}"
+            assert "authorization" in h_hdr.get("vary", "").lower()
+            assert "x-cns-scopes" in h_hdr.get("vary", "").lower()
+
+            st_qs, h_qs, _ = _invoke_site_handler(
+                srv, "GET", f"/api/doc?path={rel_path}&scopes=public"
+            )
+            assert st_qs == 403, f"expected 403 for {rel_path} via ?scopes=public, got {st_qs}"
+            assert "x-cns-scopes" in h_qs.get("vary", "").lower()
+    finally:
+        srv.server_close()
+
+
+def test_p0_2_mcp_allowed_scopes_cannot_be_bypassed_with_exclude_private_false(tmp_path: Path) -> None:
+    repo = _make_multiscope_audit_repo(tmp_path, name="p0_2_mcp")
+
+    # 1. Token allowed_scopes = ["public", "repo_private"] with {"exclude_private": False}
+    srv_rp = cns_mcp.CnsMcpServer(
+        repo, profile="owner_readonly", agent="tester", allowed_scopes=("public", "repo_private")
+    )
+    # Allowed: public & repo_private
+    assert "PUBLIC_CARD_TOK" in json.dumps(
+        cns_mcp._tool_card_read(srv_rp, {"epic": "EPIC_001_AUD", "card_id": "S1-01", "exclude_private": False})
+    )
+    assert "REPO_PRIV_CARD_TOK" in json.dumps(
+        cns_mcp._tool_card_read(srv_rp, {"epic": "EPIC_001_AUD", "card_id": "S1-02", "exclude_private": False})
+    )
+    # Denied: local_private, mount:client_a, mount:client_b
+    for blocked_ep, blocked_cid in (
+        ("EPIC_001_AUD", "S1-03"),
+        ("EPIC_001_AUD", "S1-04"),
+        ("EPIC_001_AUD", "S1-05"),
+        ("EPIC_002_PRIV", "S1-01"),
+    ):
+        with pytest.raises(cns_mcp.cns_privacy.PrivacyPolicyError):
+            cns_mcp._tool_card_read(
+                srv_rp, {"epic": blocked_ep, "card_id": blocked_cid, "exclude_private": False}
+            )
+
+    ready_rp = json.dumps(cns_mcp._tool_ready(srv_rp, {"exclude_private": False}))
+    assert "Public Card" in ready_rp
+    assert "Repo Private Card" in ready_rp
+    assert "Local Private Card" not in ready_rp
+    assert "Mount A Card" not in ready_rp
+    assert "Mount B Card" not in ready_rp
+    assert "LOCAL_PRIV_EPIC_CARD_TOK" not in ready_rp
+
+    search_rp = json.dumps(
+        cns_mcp._tool_search(srv_rp, {"query": "SHARED_QUERY_TOK", "scope": "all", "exclude_private": False})
+    )
+    assert "LOCAL_PRIV_CARD_TOK" not in search_rp
+    assert "LOCAL_PRIV_DECISION_TOK" not in search_rp
+    assert "LOCAL_PRIV_EPIC_CARD_TOK" not in search_rp
+    assert "MOUNT_A_CARD_TOK" not in search_rp
+    assert "MOUNT_B_CARD_TOK" not in search_rp
+
+    board_rp = cns_mcp._tool_board_snapshot(srv_rp, {"exclude_private": False})
+    assert "LOCAL_PRIV_EPIC_CARD_TOK" not in json.dumps(board_rp)
+
+    for uri in ("cns://overview", "cns://board", "cns://decisions", "cns://active-scope", "cns://finops"):
+        res_txt = srv_rp._handle_resources_read({"uri": uri, "exclude_private": False})["contents"][0]["text"]
+        assert "LOCAL_PRIV_CARD_TOK" not in res_txt
+        assert "LOCAL_PRIV_DECISION_TOK" not in res_txt
+        assert "LOCAL_PRIV_EPIC_CARD_TOK" not in res_txt
+        assert "MOUNT_A_CARD_TOK" not in res_txt
+        assert "MOUNT_B_CARD_TOK" not in res_txt
+
+    # 2a. Token allowed_scopes = ["mount:client_a"] with default server.viewer=None (local_cli)
+    # intersects strictly to empty set -> NEVER mints mount:* clearance from allowed_scopes alone!
+    srv_ma_untrusted = cns_mcp.CnsMcpServer(
+        repo, profile="owner_readonly", agent="tester", allowed_scopes=("mount:client_a",)
+    )
+    assert srv_ma_untrusted.resolve_effective_viewer({"exclude_private": False}).visible == frozenset()
+    for blocked_cid in ("S1-01", "S1-02", "S1-03", "S1-04", "S1-05"):
+        with pytest.raises(cns_mcp.cns_privacy.PrivacyPolicyError):
+            cns_mcp._tool_card_read(
+                srv_ma_untrusted, {"epic": "EPIC_001_AUD", "card_id": blocked_cid, "exclude_private": False}
+            )
+
+    # 2b. Token allowed_scopes = ["mount:client_a"] with mount-cleared viewer allows ONLY mount:client_a
+    srv_ma = cns_mcp.CnsMcpServer(
+        repo, profile="owner_readonly", agent="tester", allowed_scopes=("mount:client_a",)
+    )
+    srv_ma.viewer = cns_storage.ViewerContext.create(visible=frozenset({"public", "mount:client_a"}))  # type: ignore[attr-defined]
+    assert "MOUNT_A_CARD_TOK" in json.dumps(
+        cns_mcp._tool_card_read(srv_ma, {"epic": "EPIC_001_AUD", "card_id": "S1-04", "exclude_private": False})
+    )
+    for blocked_cid in ("S1-01", "S1-02", "S1-03", "S1-05"):
+        with pytest.raises(cns_mcp.cns_privacy.PrivacyPolicyError):
+            cns_mcp._tool_card_read(
+                srv_ma, {"epic": "EPIC_001_AUD", "card_id": blocked_cid, "exclude_private": False}
+            )
+    search_ma = json.dumps(
+        cns_mcp._tool_search(srv_ma, {"query": "SHARED_QUERY_TOK", "scope": "all", "exclude_private": False})
+    )
+    assert "MOUNT_B_CARD_TOK" not in search_ma
+    assert "LOCAL_PRIV_CARD_TOK" not in search_ma
+    assert "REPO_PRIV_CARD_TOK" not in search_ma
+    ready_ma = json.dumps(cns_mcp._tool_ready(srv_ma, {"exclude_private": False}))
+    assert "Mount B Card" not in ready_ma
+    assert "Local Private Card" not in ready_ma
+    res_ov_ma = srv_ma._handle_resources_read({"uri": "cns://overview", "exclude_private": False})["contents"][0]["text"]
+    assert "LOCAL_PRIV_EPIC_CARD_TOK" not in res_ov_ma
+    assert "MOUNT_B_CARD_TOK" not in res_ov_ma
+
+
+def test_p1_1_streams_collect_snapshot_propagates_viewer_and_suppresses_locked_parse_errors(tmp_path: Path) -> None:
+    repo = _make_multiscope_audit_repo(tmp_path, name="p1_1_streams")
+    streams.clear_caches()
+
+    v_pub = cns_storage.ViewerContext.public_only()
+    snap_pub = streams.collect_repo_snapshot(repo, viewer=v_pub, epic_mod=epic, include_post_upgrade_notice=False)
+    pub_dump = json.dumps(snap_pub)
+    assert "PUB_CHILD_SPEC_TOKEN" in pub_dump
+    assert "REPO_PRIV_SPEC_SECRET" not in pub_dump
+    assert "LOCAL_PRIV_SPEC_SECRET" not in pub_dump
+    assert "MOUNT_A_SPEC_SECRET" not in pub_dump
+    assert "MOUNT_A_CARD_TOK" not in pub_dump
+    assert not any("artifact locked" in str(e).lower() for e in (snap_pub.get("parse_errors") or []))
+    assert not any("mount:client_a" in str(e).lower() for e in (snap_pub.get("parse_errors") or []))
+
+    v_local = cns_storage.ViewerContext.local_cli()
+    snap_local = streams.collect_repo_snapshot(repo, viewer=v_local, epic_mod=epic, include_post_upgrade_notice=False)
+    assert not any("artifact locked" in str(e).lower() for e in (snap_local.get("parse_errors") or []))
+    assert not any("mount:client_a" in str(e).lower() for e in (snap_local.get("parse_errors") or []))
+    assert "REPO_PRIV_SPEC_SECRET" in json.dumps(snap_local)
+    assert "LOCAL_PRIV_SPEC_SECRET" in json.dumps(snap_local)
+    assert "MOUNT_A_SPEC_SECRET" not in json.dumps(snap_local)
+
+    v_ma = cns_storage.ViewerContext.create(visible=frozenset({"public", "mount:client_a"}))
+    snap_ma = streams.collect_repo_snapshot(repo, viewer=v_ma, epic_mod=epic, include_post_upgrade_notice=False)
+    ma_ids = sorted(i["id"] for i in snap_ma["items"] if i["epic_id"] == "EPIC_001_AUD")
+    assert ma_ids == ["S1-01", "S1-04"]
+    assert "MOUNT_A_SPEC_SECRET" in json.dumps(snap_ma)
+    assert not any("artifact locked" in str(e).lower() for e in (snap_ma.get("parse_errors") or []))
+
+
+def test_p1_4_site_routes_unify_header_query_intersection_and_vary(tmp_path: Path) -> None:
+    repo = _make_multiscope_audit_repo(tmp_path, name="p1_4_site")
+    srv = cns_site.create_live_server(
+        repo, host="127.0.0.1", port=0, exclude_private=False, writable=False, epic_mod=epic
+    )
+    routes = (
+        "/",
+        "/api/snapshot.json",
+        "/api/state",
+        "/api/board",
+        "/api/doc?path=specs/EPIC_001_AUD/specs/pub_spec.md",
+        "/api/ambient/status",
+        "/api/chains/status",
+        "/api/followons",
+        "/api/upstream/status",
+        "/api/chronology",
+        "/api/board/search?q=test",
+        "/api/board/archive",
+    )
+    try:
+        for route in routes:
+            sep = "&" if "?" in route else "?"
+            st_ok, h_ok, _ = _invoke_site_handler(
+                srv,
+                "GET",
+                f"{route}{sep}scopes=public",
+                headers={"X-CNS-Scopes": "public,repo_private"},
+            )
+            assert st_ok == 200, f"{route} returned {st_ok}"
+            vary = h_ok.get("vary", "").lower()
+            assert "authorization" in vary, f"{route} missing Authorization in Vary: {vary!r}"
+            assert "x-cns-scopes" in vary, f"{route} missing X-CNS-Scopes in Vary: {vary!r}"
+
+            # Invalid scope token in X-CNS-Scopes OR ?scopes= MUST return 400 invalid_scopes with Vary
+            st_bad_h, h_bad_h, b_bad_h = _invoke_site_handler(
+                srv, "GET", route, headers={"X-CNS-Scopes": "../bad"}
+            )
+            assert st_bad_h == 400, f"{route} bad header expected 400, got {st_bad_h}"
+            assert json.loads(b_bad_h.decode("utf-8"))["error"] == "invalid_scopes"
+            assert "x-cns-scopes" in h_bad_h.get("vary", "").lower()
+
+            st_bad_q, h_bad_q, b_bad_q = _invoke_site_handler(
+                srv, "GET", f"{route}{sep}scopes=../bad"
+            )
+            assert st_bad_q == 400, f"{route} bad query expected 400, got {st_bad_q}"
+            assert json.loads(b_bad_q.decode("utf-8"))["error"] == "invalid_scopes"
+            assert "x-cns-scopes" in h_bad_q.get("vary", "").lower()
+
+        # Verify intersection across BOTH X-CNS-Scopes and ?scopes= on JSON routes
+        st_int, _h_int, b_int = _invoke_site_handler(
+            srv,
+            "GET",
+            "/api/snapshot.json?scopes=public,repo_private",
+            headers={"X-CNS-Scopes": "public"},
+        )
+        assert st_int == 200
+        snap_int = json.loads(b_int.decode("utf-8"))
+        assert snap_int["meta"]["visible_scopes"] == ["public"]
+        assert "REPO_PRIV_CARD_TOK" not in b_int.decode("utf-8")
+
+        st_chron, _h_chron, b_chron = _invoke_site_handler(
+            srv,
+            "GET",
+            "/api/chronology",
+            headers={"X-CNS-Scopes": "public"},
+        )
+        assert st_chron == 200
+        chron = json.loads(b_chron.decode("utf-8"))
+        assert chron["visible_scopes"] == ["public"]
+        assert "LOCAL_PRIV_EPIC_CARD_TOK" not in b_chron.decode("utf-8")
+    finally:
+        srv.server_close()

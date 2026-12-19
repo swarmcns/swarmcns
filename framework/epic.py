@@ -2398,7 +2398,7 @@ def _default_scope_for_store_write(
         fm_scope = _csg._infer_front_matter_scope(logical_key, text.encode("utf-8"))
         if fm_scope is not None:
             return fm_scope
-    return _csg._default_scope_for_rel(logical_key, cs.SCOPE_REPO_PRIVATE)
+    return _csg._default_scope_for_rel(logical_key, cs.SCOPE_PUBLIC)
 
 
 def _resolve_store_and_ref(
@@ -2869,7 +2869,8 @@ def load_decisions(
     path = epic.eos / "DECISIONS.md"
     if not path.exists():
         return [], []
-    return parse_decisions(_store_read_text(path, repo_root=epic.repo_root, viewer=viewer))
+    eff_root = epic.repo_root if epic.repo_root is not None else epic.root
+    return parse_decisions(_store_read_text(path, repo_root=eff_root, viewer=viewer))
 
 
 def git_show(path: Path, rev: str) -> str | None:

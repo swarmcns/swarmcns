@@ -382,8 +382,13 @@ def _is_private_visibility_card_file(path: Path, *, include_repo_private: bool =
         return True
     if not isinstance(parsed, dict):
         return True
-    if bool(parsed.get("private", False)):
+    if bool(parsed.get("private", False)) or bool(parsed.get("is_private", False)):
         return True
+    raw_scope = parsed.get("scope_id")
+    if raw_scope is not None and str(raw_scope).strip():
+        norm_scope = streams._storage_spi().normalize_scope_id(str(raw_scope).strip())
+        if norm_scope != "public" and (include_repo_private or norm_scope != "repo_private"):
+            return True
     raw_vis = parsed.get("visibility")
     if raw_vis is None or (isinstance(raw_vis, str) and not raw_vis.strip()):
         return False
@@ -7716,15 +7721,29 @@ def create_live_server(
                     ep_fm, _ = cns_privacy._split_card_front_matter(epic_md)
                     if streams._is_epic_meta_private(ep_fm):
                         return True
+                    ep_scope = streams._derive_item_scope_id(
+                        explicit_scope=ep_fm.get("scope_id"),
+                        visibility=ep_fm.get("visibility"),
+                        is_private=bool(ep_fm.get("private") or ep_fm.get("is_private")),
+                    )
+                    if ep_scope != "public":
+                        return True
                     break
                 if cur == repo_res:
                     break
                 cur = cur.parent
 
             if res_doc.is_file() and res_doc.suffix.lower() == ".md":
-                if _is_private_visibility_card_file(res_doc):
+                if _is_private_visibility_card_file(res_doc, include_repo_private=True):
                     return True
                 fm, _ = cns_privacy._split_card_front_matter(res_doc)
+                doc_scope = streams._derive_item_scope_id(
+                    explicit_scope=fm.get("scope_id"),
+                    visibility=fm.get("visibility"),
+                    is_private=bool(fm.get("private") or fm.get("is_private")),
+                )
+                if doc_scope != "public":
+                    return True
                 if streams._is_epic_meta_private(fm) or cns_privacy.card_matches_private_policy(
                     card_meta=fm,
                     policy=policy,
@@ -8301,28 +8320,56 @@ def create_live_server(
         def log_message(self, format: str, *args: Any) -> None:  # pragma: no cover
             return
 
-        def _resolve_request_viewer(self, ctx: _RepoContext) -> tuple[Any, bool]:
-            """Intersect optional ``X-CNS-Scopes`` request header strictly with ``ctx.viewer`` (never widens)."""
-            raw_hdr = str(self.headers.get("X-CNS-Scopes") or "").strip() if hasattr(self, "headers") and self.headers is not None else ""
-            if not raw_hdr:
-                return ctx.viewer, bool(ctx.exclude_private)
-            cs = streams._storage_spi()
-            parsed_scopes: list[str] = []
-            has_invalid = False
-            for tok in raw_hdr.split(","):
-                clean = tok.strip()
-                if not clean:
-                    continue
-                if cs.is_valid_scope_id(clean):
-                    parsed_scopes.append(clean)
-                else:
-                    has_invalid = True
-            if has_invalid or not parsed_scopes:
-                eff_viewer = ctx.viewer.intersect_scopes(frozenset())
-            else:
-                eff_viewer = ctx.viewer.intersect_scopes(tuple(dict.fromkeys(parsed_scopes)))
+        def _resolve_request_viewer(
+            self,
+            ctx: _RepoContext,
+            qs: dict[str, list[str]] | None = None,
+        ) -> tuple[Any, bool]:
+            """Intersect optional ``X-CNS-Scopes``, ``?scopes=``, and ``?exclude_private=`` strictly with ``ctx.viewer`` (never widens).
+
+            Raises ``ValueError`` when any scope token in ``X-CNS-Scopes`` or ``?scopes=`` is invalid.
+            """
+            raw_hdr = (
+                str(self.headers.get("X-CNS-Scopes") or "").strip()
+                if hasattr(self, "headers") and self.headers is not None
+                else ""
+            )
+            raw_ep = (qs.get("exclude_private") or [""])[0].strip().lower() if qs is not None else ""
+            raw_qs_scopes_list = [s for s in (qs.get("scopes") or []) if str(s or "").strip()] if qs is not None else []
+            qs_scopes_arg: str | None = ",".join(raw_qs_scopes_list) if raw_qs_scopes_list else None
+
+            eff_viewer = streams._resolve_viewer_context(
+                viewer=ctx.viewer,
+                exclude_private=True if (ctx.exclude_private or raw_ep in ("1", "true", "yes", "on")) else None,
+                requested_scopes=raw_hdr or None,
+            )
+            if raw_hdr and not [tok.strip() for tok in raw_hdr.split(",") if tok.strip()]:
+                eff_viewer = eff_viewer.intersect_scopes(frozenset())
+            if qs_scopes_arg is not None:
+                eff_viewer = streams._resolve_viewer_context(
+                    viewer=eff_viewer,
+                    requested_scopes=qs_scopes_arg,
+                )
             eff_excl = bool(eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"}))
             return eff_viewer, eff_excl
+
+        def _resolve_request_viewer_or_400(
+            self,
+            ctx: _RepoContext,
+            qs: dict[str, list[str]] | None = None,
+            *,
+            head_only: bool = False,
+        ) -> tuple[Any, bool] | None:
+            try:
+                return self._resolve_request_viewer(ctx, qs)
+            except ValueError as exc:
+                self._send_json(
+                    400,
+                    {"ok": False, "error": "invalid_scopes", "message": str(exc)},
+                    head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
+                )
+                return None
 
         def _send(
             self,
@@ -8568,8 +8615,19 @@ def create_live_server(
                     return False
             return True
 
-        def _render_repo_page(self, ctx: _RepoContext, *, force: bool, full_mode: bool, head_only: bool) -> None:
-            req_viewer, _req_excl = self._resolve_request_viewer(ctx)
+        def _render_repo_page(
+            self,
+            ctx: _RepoContext,
+            *,
+            qs: dict[str, list[str]] | None = None,
+            force: bool,
+            full_mode: bool,
+            head_only: bool,
+        ) -> None:
+            resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+            if resolved is None:
+                return
+            req_viewer, _req_excl = resolved
             snap = ctx.get_snapshot(force=force, lite=not full_mode, viewer=req_viewer)
             api_base = f"/api/repos/{ctx.repo_id}" if is_multi_repo else ""
             live_url = f"{api_base}/snapshot.json" if api_base else "/api/snapshot.json"
@@ -8646,7 +8704,7 @@ def create_live_server(
                 if ctx is None:
                     self._send_json(404, {"error": "unknown_repo", "repo_id": cand_id}, head_only=head_only)
                     return
-                self._render_repo_page(ctx, force=force, full_mode=full_mode, head_only=head_only)
+                self._render_repo_page(ctx, qs=qs, force=force, full_mode=full_mode, head_only=head_only)
                 return
 
             if parsed.path in ("/", "/index.html"):
@@ -8658,7 +8716,7 @@ def create_live_server(
                         return
                 else:
                     ctx = primary_ctx
-                self._render_repo_page(ctx, force=force, full_mode=full_mode, head_only=head_only)
+                self._render_repo_page(ctx, qs=qs, force=force, full_mode=full_mode, head_only=head_only)
                 return
 
             if parsed.path.startswith("/api/repos/"):
@@ -8736,7 +8794,10 @@ def create_live_server(
                 )
                 return
             if route_path == "/api/snapshot.json":
-                req_viewer, _req_excl = self._resolve_request_viewer(ctx)
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
                 req_clearance_hash = str(req_viewer.viewer_clearance_hash)
                 snap_entry = ctx.get_snapshot_entry(force=force, lite=not full_mode, viewer=req_viewer)
                 srv_port = int(self.server.server_address[1]) if hasattr(self, "server") and getattr(self.server, "server_address", None) else None
@@ -8794,7 +8855,10 @@ def create_live_server(
                 )
                 return
             if route_path == "/api/state":
-                req_viewer, _req_excl = self._resolve_request_viewer(ctx)
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
                 snap = ctx.get_snapshot(force=force, lite=not full_mode, viewer=req_viewer)
                 srv_port = int(self.server.server_address[1]) if hasattr(self, "server") and getattr(self.server, "server_address", None) else None
                 svs = _compute_server_version_status(
@@ -8816,7 +8880,10 @@ def create_live_server(
                 )
                 return
             if route_path == "/api/board":
-                req_viewer, _req_excl = self._resolve_request_viewer(ctx)
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
                 req_clearance_hash = str(req_viewer.viewer_clearance_hash)
                 payload = ctx.collect_enriched_board(viewer=req_viewer)
                 raw_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -8883,7 +8950,10 @@ def create_live_server(
                 )
                 return
             if route_path == "/api/doc":
-                req_viewer, req_exclude_private = self._resolve_request_viewer(ctx)
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, req_exclude_private = resolved
                 req_uid = (qs.get("uid") or [""])[0].strip()
                 req_path = (qs.get("path") or [""])[0].strip()
                 if not req_uid and not req_path:
@@ -9006,21 +9076,8 @@ def create_live_server(
                     return
                 import cns_storage as _doc_cns_storage  # noqa: PLC0415
 
-                _doc_viewer = req_viewer
-                if (
-                    req_viewer is not None
-                    and not req_viewer.is_static_export
-                    and req_viewer.can_see("public")
-                    and not _is_path_in_private_scope(ctx, resolved_doc)
-                ):
-                    _doc_viewer = _doc_cns_storage.ViewerContext.create(
-                        viewer_id=req_viewer.viewer_id,
-                        visible=req_viewer.visible | frozenset({_doc_cns_storage.SCOPE_REPO_PRIVATE}),
-                        is_static_export=False,
-                        multi_user=req_viewer.multi_user,
-                    )
                 try:
-                    text, truncated = streams._safe_read_text(resolved_doc, viewer=_doc_viewer, repo_root=ctx.repo_root)
+                    text, truncated = streams._safe_read_text(resolved_doc, viewer=req_viewer, repo_root=ctx.repo_root)
                 except (_doc_cns_storage.ArtifactLockedError, _doc_cns_storage.ArtifactRedactedError):
                     self._send_json(
                         403,
@@ -9063,11 +9120,17 @@ def create_live_server(
                 )
                 return
             if route_path == "/api/chronology":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                eff_bin_excl = bool(req_viewer.is_static_export or not req_viewer.can_see("local_private"))
                 chron = streams.collect_chronology(
                     ctx.repo_root,
                     config_path=ctx.config_path,
                     extra_streams_path=ctx.extra_streams_path,
-                    exclude_private=ctx.exclude_private,
+                    exclude_private=eff_bin_excl,
+                    viewer=req_viewer,
                     epic_mod=epic_mod,
                     include_board=True,
                 )
@@ -9104,11 +9167,19 @@ def create_live_server(
                         "total": total_filtered,
                         "static_count": chron.get("static_count", 0),
                         "board_count": chron.get("board_count", 0),
+                        "visible_scopes": sorted(req_viewer.visible),
+                        "viewer_clearance_hash": req_viewer.viewer_clearance_hash,
                     },
                     head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
                 )
                 return
             if route_path == "/api/board/search":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                eff_bin_excl = bool(req_viewer.is_static_export or not req_viewer.can_see("local_private"))
                 q = (qs.get("q") or [""])[0]
                 kind_f = (qs.get("kind") or [""])[0].strip() or None
                 inc_arc = (qs.get("include_archive") or ["1"])[0].lower() not in ("0", "false", "no")
@@ -9117,8 +9188,23 @@ def create_live_server(
                     lim = max(1, min(int(raw_lim), 100))
                 except ValueError:
                     lim = 40
+                if not req_viewer.visible:
+                    self._send_json(
+                        200,
+                        {
+                            "query": q,
+                            "include_archive": inc_arc,
+                            "count": 0,
+                            "hits": [],
+                            "visible_scopes": [],
+                            "viewer_clearance_hash": req_viewer.viewer_clearance_hash,
+                        },
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
                 try:
-                    search_lim = min(200, lim * 4) if ctx.exclude_private else lim
+                    search_lim = min(200, lim * 4) if eff_bin_excl else lim
                     hits = cns_board.search_messages(
                         ctx.repo_root,
                         q,
@@ -9127,22 +9213,56 @@ def create_live_server(
                         limit=search_lim,
                     )
                 except ValueError as exc:
-                    self._send_json(400, {"error": "invalid_board_search", "message": str(exc)}, head_only=head_only)
+                    self._send_json(
+                        400,
+                        {"error": "invalid_board_search", "message": str(exc)},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
                     return
-                if ctx.exclude_private:
+                if eff_bin_excl:
                     hits = streams.filter_board_records_for_private(
                         ctx.repo_root,
                         hits,
                         config_path=ctx.config_path,
                         extra_streams_path=ctx.extra_streams_path,
                     )[:lim]
-                self._send_json(200, {"query": q, "include_archive": inc_arc, "count": len(hits), "hits": hits}, head_only=head_only)
+                self._send_json(
+                    200,
+                    {
+                        "query": q,
+                        "include_archive": inc_arc,
+                        "count": len(hits),
+                        "hits": hits,
+                        "visible_scopes": sorted(req_viewer.visible),
+                        "viewer_clearance_hash": req_viewer.viewer_clearance_hash,
+                    },
+                    head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
+                )
                 return
             if route_path == "/api/board/archive":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                eff_bin_excl = bool(req_viewer.is_static_export or not req_viewer.can_see("local_private"))
                 arc_id = (qs.get("id") or [""])[0].strip()
                 if not arc_id:
+                    if not req_viewer.visible:
+                        self._send_json(
+                            200,
+                            {
+                                "archives": [],
+                                "visible_scopes": [],
+                                "viewer_clearance_hash": req_viewer.viewer_clearance_hash,
+                            },
+                            head_only=head_only,
+                            vary=_SCOPE_VARY_HEADERS,
+                        )
+                        return
                     archives = cns_board.list_archives(ctx.repo_root)
-                    if ctx.exclude_private:
+                    if eff_bin_excl:
                         scope = streams.collect_private_board_scope(
                             ctx.repo_root,
                             config_path=ctx.config_path,
@@ -9154,7 +9274,24 @@ def create_live_server(
                             if clean_arc is not None:
                                 filtered_arcs.append(clean_arc)
                         archives = filtered_arcs
-                    self._send_json(200, {"archives": archives}, head_only=head_only)
+                    self._send_json(
+                        200,
+                        {
+                            "archives": archives,
+                            "visible_scopes": sorted(req_viewer.visible),
+                            "viewer_clearance_hash": req_viewer.viewer_clearance_hash,
+                        },
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
+                if not req_viewer.visible:
+                    self._send_json(
+                        403,
+                        {"error": "forbidden_path", "message": "Access to private archive refused."},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
                     return
                 try:
                     lim = max(1, min(int((qs.get("limit") or ["100"])[0]), 250))
@@ -9165,14 +9302,19 @@ def create_live_server(
                 except ValueError:
                     off = 0
                 try:
-                    if ctx.exclude_private:
+                    if eff_bin_excl:
                         data = cns_board.read_archive(ctx.repo_root, arc_id, limit=100_000, offset=0)
                     else:
                         data = cns_board.read_archive(ctx.repo_root, arc_id, limit=lim, offset=off)
                 except ValueError as exc:
-                    self._send_json(404, {"error": "archive_not_found", "message": str(exc)}, head_only=head_only)
+                    self._send_json(
+                        404,
+                        {"error": "archive_not_found", "message": str(exc)},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
                     return
-                if ctx.exclude_private and isinstance(data, dict):
+                if eff_bin_excl and isinstance(data, dict):
                     scope = streams.collect_private_board_scope(
                         ctx.repo_root,
                         config_path=ctx.config_path,
@@ -9182,7 +9324,12 @@ def create_live_server(
                         ctx.repo_root, data.get("archive"), scope
                     )
                     if sanitized_arc is None:
-                        self._send_json(403, {"error": "forbidden_path", "message": "Access to private archive refused."}, head_only=head_only)
+                        self._send_json(
+                            403,
+                            {"error": "forbidden_path", "message": "Access to private archive refused."},
+                            head_only=head_only,
+                            vary=_SCOPE_VARY_HEADERS,
+                        )
                         return
                     data = dict(data)
                     data["archive"] = sanitized_arc
@@ -9197,7 +9344,11 @@ def create_live_server(
                         data["offset"] = off
                         data["limit"] = lim
                         data["has_more"] = start > 0
-                self._send_json(200, data, head_only=head_only)
+                if isinstance(data, dict):
+                    data = dict(data)
+                    data["visible_scopes"] = sorted(req_viewer.visible)
+                    data["viewer_clearance_hash"] = req_viewer.viewer_clearance_hash
+                self._send_json(200, data, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                 return
             if route_path == "/api/board/applications":
                 apps_enabled, is_leader = _repo_applications_access(ctx)
@@ -9408,18 +9559,11 @@ def create_live_server(
                 if cns_ambient is None:
                     self._send_json(503, {"ok": False, "error": "ambient_unavailable"}, head_only=head_only)
                     return
-                raw_ep = (qs.get("exclude_private") or [""])[0].strip().lower()
-                raw_scopes = (qs.get("scopes") or [""])[0].strip() or None
-                try:
-                    eff_viewer = streams._resolve_viewer_context(
-                        viewer=target_ctx.viewer,
-                        exclude_private=True if (target_ctx.exclude_private or raw_ep in ("1", "true", "yes", "on")) else None,
-                        requested_scopes=raw_scopes,
-                    )
-                except ValueError as exc:
-                    self._send_json(400, {"ok": False, "error": "invalid_scopes", "message": str(exc)}, head_only=head_only)
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                if resolved is None:
                     return
-                eff_exclude_private = bool(eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"}))
+                eff_viewer, _eff_excl = resolved
+                eff_exclude_private = bool(eff_viewer.is_static_export or not eff_viewer.can_see("local_private"))
                 sid = (qs.get("session_id") or [""])[0].strip() or None
                 payload = cns_ambient.get_ambient_status(
                     target_ctx.repo_root,
@@ -9430,7 +9574,7 @@ def create_live_server(
                 payload["exclude_private"] = eff_exclude_private
                 payload["visible_scopes"] = sorted(eff_viewer.visible)
                 payload["viewer_clearance_hash"] = eff_viewer.viewer_clearance_hash
-                self._send_json(200, payload, head_only=head_only)
+                self._send_json(200, payload, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                 return
             if route_path == "/api/chains/status":
                 req_repo = (qs.get("repo") or [""])[0].strip()
@@ -9444,18 +9588,11 @@ def create_live_server(
                 if cns_chain is None:
                     self._send_json(503, {"ok": False, "error": "chains_unavailable"}, head_only=head_only)
                     return
-                raw_ep = (qs.get("exclude_private") or [""])[0].strip().lower()
-                raw_scopes = (qs.get("scopes") or [""])[0].strip() or None
-                try:
-                    eff_viewer = streams._resolve_viewer_context(
-                        viewer=target_ctx.viewer,
-                        exclude_private=True if (target_ctx.exclude_private or raw_ep in ("1", "true", "yes", "on")) else None,
-                        requested_scopes=raw_scopes,
-                    )
-                except ValueError as exc:
-                    self._send_json(400, {"ok": False, "error": "invalid_scopes", "message": str(exc)}, head_only=head_only)
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                if resolved is None:
                     return
-                eff_exclude_private = bool(eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"}))
+                eff_viewer, _eff_excl = resolved
+                eff_exclude_private = bool(eff_viewer.is_static_export or not eff_viewer.can_see("local_private"))
                 chain_id_arg = (qs.get("chain_id") or [""])[0].strip() or None
                 try:
                     payload = _collect_chains_status_payload(
@@ -9464,11 +9601,16 @@ def create_live_server(
                         exclude_private=eff_exclude_private,
                     )
                 except cns_chain.ChainError as exc:
-                    self._send_json(400, {"ok": False, "error": "invalid_chain_query", "message": str(exc)}, head_only=head_only)
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "invalid_chain_query", "message": str(exc)},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
                     return
                 payload["visible_scopes"] = sorted(eff_viewer.visible)
                 payload["viewer_clearance_hash"] = eff_viewer.viewer_clearance_hash
-                self._send_json(200, payload, head_only=head_only)
+                self._send_json(200, payload, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                 return
             if route_path == "/api/followons":
                 req_repo = (qs.get("repo") or [""])[0].strip()
@@ -9482,18 +9624,11 @@ def create_live_server(
                 if cns_followon is None:
                     self._send_json(503, {"ok": False, "error": "followons_unavailable"}, head_only=head_only)
                     return
-                raw_ep = (qs.get("exclude_private") or [""])[0].strip().lower()
-                raw_scopes = (qs.get("scopes") or [""])[0].strip() or None
-                try:
-                    eff_viewer = streams._resolve_viewer_context(
-                        viewer=target_ctx.viewer,
-                        exclude_private=True if (target_ctx.exclude_private or raw_ep in ("1", "true", "yes", "on")) else None,
-                        requested_scopes=raw_scopes,
-                    )
-                except ValueError as exc:
-                    self._send_json(400, {"ok": False, "error": "invalid_scopes", "message": str(exc)}, head_only=head_only)
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                if resolved is None:
                     return
-                eff_exclude_private = bool(eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"}))
+                eff_viewer, _eff_excl = resolved
+                eff_exclude_private = bool(eff_viewer.is_static_export or not eff_viewer.can_see("local_private"))
                 status_arg = (qs.get("status") or ["open"])[0].strip().lower() or "open"
                 kind_arg = (qs.get("kind") or ["all"])[0].strip().lower() or "all"
                 epic_arg = (qs.get("epic") or [""])[0].strip() or None
@@ -9504,7 +9639,12 @@ def create_live_server(
                     try:
                         limit_val = max(1, min(500, int(raw_lim)))
                     except ValueError:
-                        self._send_json(400, {"ok": False, "error": "invalid_limit", "message": "limit must be an integer 1..500"}, head_only=head_only)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": "invalid_limit", "message": "limit must be an integer 1..500"},
+                            head_only=head_only,
+                            vary=_SCOPE_VARY_HEADERS,
+                        )
                         return
                 try:
                     payload = _collect_followons_payload(
@@ -9517,11 +9657,16 @@ def create_live_server(
                         limit=limit_val,
                     )
                 except cns_followon.FollowOnError as exc:
-                    self._send_json(400, {"ok": False, "error": "invalid_followon_query", "message": str(exc)}, head_only=head_only)
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "invalid_followon_query", "message": str(exc)},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
                     return
                 payload["visible_scopes"] = sorted(eff_viewer.visible)
                 payload["viewer_clearance_hash"] = eff_viewer.viewer_clearance_hash
-                self._send_json(200, payload, head_only=head_only)
+                self._send_json(200, payload, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                 return
             if route_path == "/api/openapi/specs":
                 req_repo = (qs.get("repo") or [""])[0].strip()
@@ -10030,18 +10175,11 @@ def create_live_server(
                 if _load_cns_upstream() is None:
                     self._send_json(503, {"ok": False, "error": "upstream_module_unavailable"}, head_only=head_only)
                     return
-                raw_ep = (qs.get("exclude_private") or [""])[0].strip().lower()
-                raw_scopes = (qs.get("scopes") or [""])[0].strip() or None
-                try:
-                    eff_viewer = streams._resolve_viewer_context(
-                        viewer=target_ctx.viewer,
-                        exclude_private=True if (target_ctx.exclude_private or raw_ep in ("1", "true", "yes", "on")) else None,
-                        requested_scopes=raw_scopes,
-                    )
-                except ValueError as exc:
-                    self._send_json(400, {"ok": False, "error": "invalid_scopes", "message": str(exc)}, head_only=head_only)
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                if resolved is None:
                     return
-                eff_exclude_private = bool(eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"}))
+                eff_viewer, _eff_excl = resolved
+                eff_exclude_private = bool(eff_viewer.is_static_export or not eff_viewer.can_see("local_private"))
                 payload = _collect_upstream_watch_summary(
                     target_ctx.repo_root,
                     exclude_private=eff_exclude_private,
@@ -10050,7 +10188,7 @@ def create_live_server(
                 payload["exclude_private"] = eff_exclude_private
                 payload["visible_scopes"] = sorted(eff_viewer.visible)
                 payload["viewer_clearance_hash"] = eff_viewer.viewer_clearance_hash
-                self._send_json(200, payload, head_only=head_only)
+                self._send_json(200, payload, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                 return
             if route_path.startswith("/api/ext/"):
                 if self._try_dispatch_extension_route(ctx, "GET", route_path, qs=qs, head_only=head_only):

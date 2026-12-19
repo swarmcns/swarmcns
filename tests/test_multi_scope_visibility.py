@@ -609,3 +609,65 @@ def test_epic_cli_scopes_flag_intersection_only(tmp_path: Path) -> None:
     # today --scopes public -> only public card
     t_res = _run("today", "--since", "2026-01-01", "--repo", str(repo), "--scopes", "public", "--json")
     assert [m["card_id"] for m in t_res["items"]] == ["S1-01"]
+
+
+def test_refresh_fast_path_migrates_missing_docs_scope_column(tmp_path: Path) -> None:
+    """P2-2: build_or_refresh_recall_index(force=False) migrates docs.scope_id even when corpus_stat_sig matches."""
+    repo, _ep = _make_multi_scope_repo(tmp_path)
+    cns_recall.build_or_refresh_recall_index(repo, force=True)
+    db_path = cns_recall.recall_index_path(repo)
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        # Rebuild docs WITHOUT scope_id while preserving matching recall_meta stat signature
+        conn.execute(
+            """
+            CREATE TABLE docs_old (
+                doc_id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                epic_id TEXT NOT NULL,
+                card_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                visibility TEXT NOT NULL,
+                is_private INTEGER NOT NULL,
+                standing INTEGER NOT NULL,
+                updated_epoch REAL NOT NULL,
+                rel_path TEXT NOT NULL,
+                mtime_ns INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                tokens_meta TEXT NOT NULL,
+                review_status TEXT NOT NULL DEFAULT 'unreviewed',
+                reviewed_by TEXT NOT NULL DEFAULT '',
+                reviewed_at TEXT NOT NULL DEFAULT '',
+                author TEXT NOT NULL DEFAULT '',
+                provenance_tier TEXT NOT NULL DEFAULT 'unverified_claim',
+                has_receipt INTEGER NOT NULL DEFAULT 0,
+                receipt_sha_valid INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO docs_old SELECT doc_id, kind, epic_id, card_id, status, visibility, "
+            "is_private, standing, updated_epoch, rel_path, mtime_ns, sha256, title, body, "
+            "tokens_meta, review_status, reviewed_by, reviewed_at, author, provenance_tier, "
+            "has_receipt, receipt_sha_valid FROM docs"
+        )
+        conn.execute("DROP TABLE docs")
+        conn.execute("ALTER TABLE docs_old RENAME TO docs")
+        conn.commit()
+        cols_before = {str(r[1]) for r in conn.execute("PRAGMA table_info(docs)").fetchall()}
+        assert "scope_id" not in cols_before
+    finally:
+        conn.close()
+
+    # Fast-path refresh MUST detect missing scope_id and run ALTER TABLE migration
+    cns_recall.build_or_refresh_recall_index(repo, force=False)
+
+    conn2 = sqlite3.connect(str(db_path))
+    try:
+        cols_after = {str(r[1]) for r in conn2.execute("PRAGMA table_info(docs)").fetchall()}
+        assert "scope_id" in cols_after
+    finally:
+        conn2.close()

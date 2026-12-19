@@ -520,7 +520,7 @@ def _atomic_move_card_text(
         eff_scope = (
             fm_scope
             if fm_scope is not None
-            else _csg._default_scope_for_rel(dst_ref.logical_key, cs.SCOPE_REPO_PRIVATE)
+            else _csg._default_scope_for_rel(dst_ref.logical_key, cs.SCOPE_PUBLIC)
         )
     eff_ver = cs.UNCONDITIONAL if expected_src_version is None else expected_src_version
     return provider.transition_bucket(

@@ -622,13 +622,15 @@ def test_durable_scope_sidecar_cross_process_and_mode_tightening(tmp_path: Path)
     tenant_viewer = ViewerContext.create("acme", visible={"tenant:acme"})
     mount_viewer = ViewerContext.create("client_a", visible={"mount:client_a"})
 
-    # Default-scope write does NOT lazily create a scope sidecar
+    # Default-scope write (public on mount="default") does NOT lazily create a scope sidecar
     default_ref = ObjRef.local("specs/EPIC_001/_cns/work/DEFAULT.md")
-    store_a.write_cas(default_ref, "# default", expected_version=CREATE_IF_ABSENT, scope_id=SCOPE_REPO_PRIVATE)
+    store_a.write_cas(default_ref, "# default", expected_version=CREATE_IF_ABSENT, scope_id=SCOPE_PUBLIC)
     sidecar = repo / ".cns-local" / "storage_scopes_default.json"
     assert not sidecar.exists()
 
     # Non-default scopes persist to 0o600 sidecar
+    repo_priv_ref = ObjRef.local("specs/EPIC_001/_cns/work/TEAM_ONLY.md")
+    store_a.write_cas(repo_priv_ref, "# team only", expected_version=CREATE_IF_ABSENT, scope_id=SCOPE_REPO_PRIVATE)
     tenant_ref = ObjRef.local("data/acme.json")
     mount_ref = ObjRef.local("data/client_a.bin")
     priv_ref = ObjRef.local("data/secret.jsonl")
@@ -831,3 +833,127 @@ def test_read_local_path_bounded_special_chars_and_truncation(tmp_path: Path) ->
     sym.symlink_to(outside)
     with pytest.raises(PathEscapeError):
         store.read_local_path_bounded(sym, viewer=ViewerContext.local_cli(), max_bytes=64)
+
+
+def test_p0_3_front_matter_precedence_and_mount_floor(tmp_path: Path) -> None:
+    import json
+
+    repo = tmp_path / "prec_repo"
+    (repo / "specs/EPIC_001/_cns/work").mkdir(parents=True)
+    (repo / ".cns-local").mkdir(parents=True)
+
+    # P1-2: Unmarked tracked file on default mount defaults to public;
+    # explicit default_scope is honored; non-default mount_id defaults to repo_private.
+    unmarked = repo / "specs/EPIC_001/_cns/work/UNMARKED.md"
+    unmarked.write_text("---\nid: UNMARKED\nstatus: todo\n---\n# Unmarked\n", encoding="utf-8")
+    default_store = GitPlainStore(repo)
+    assert unwrap_readable(
+        default_store.read(ObjRef.local("specs/EPIC_001/_cns/work/UNMARKED.md"), viewer=ViewerContext.public_only())
+    ).scope_id == SCOPE_PUBLIC
+
+    explicit_rp_store = GitPlainStore(repo, default_scope=SCOPE_REPO_PRIVATE)
+    rp_res = explicit_rp_store.read(
+        ObjRef.local("specs/EPIC_001/_cns/work/UNMARKED.md"), viewer=ViewerContext.public_only()
+    )
+    assert isinstance(rp_res, Locked) and rp_res.scope_id == SCOPE_REPO_PRIVATE
+
+    other_mount_store = GitPlainStore(repo, mount_id="secondary")
+    sec_res = other_mount_store.read(
+        ObjRef("git_plain", "secondary", "specs/EPIC_001/_cns/work/UNMARKED.md"),
+        viewer=ViewerContext.public_only(),
+    )
+    assert isinstance(sec_res, Locked) and sec_res.scope_id == SCOPE_REPO_PRIVATE
+
+    # P0-3: Full front-matter scan & deterministic precedence regardless of line order.
+    cases = [
+        (
+            "pub_then_mount.md",
+            '---\nvisibility: public # comment\nscope_id: "mount:client_a" # owner\n---\n# A\n',
+            "mount:client_a",
+        ),
+        (
+            "mount_then_pub.md",
+            '---\nscope_id: "mount:client_a"\nvisibility: public\n---\n# B\n',
+            "mount:client_a",
+        ),
+        (
+            "pub_then_local_priv.md",
+            '---\nvisibility: public\nscope_id: "local_private"\n---\n# C\n',
+            SCOPE_LOCAL_PRIVATE,
+        ),
+        (
+            "pub_then_invalid_scope.md",
+            '---\nvisibility: public\nscope_id: "bogus invalid!!"\n---\n# D\n',
+            SCOPE_LOCAL_PRIVATE,
+        ),
+        (
+            "pub_then_private_true.md",
+            "---\nvisibility: public\nprivate: true\n---\n# E\n",
+            SCOPE_LOCAL_PRIVATE,
+        ),
+        (
+            "pub_then_repo_priv.md",
+            "---\nvisibility: public\nvisibility: repo_private\n---\n# F\n",
+            SCOPE_REPO_PRIVATE,
+        ),
+        (
+            "conflict_dup_scope.md",
+            '---\nscope_id: "mount:client_a"\nscope_id: "mount:client_b"\n---\n# G\n',
+            SCOPE_LOCAL_PRIVATE,
+        ),
+        (
+            "null_scope_falls_through.md",
+            "---\nvisibility: public\nscope_id: null\n---\n# H\n",
+            SCOPE_PUBLIC,
+        ),
+    ]
+    pub_v = ViewerContext.public_only()
+    cli_v = ViewerContext.local_cli()
+    client_a_v = ViewerContext.create("ca", visible=frozenset({SCOPE_PUBLIC, "mount:client_a"}))
+    for fname, body, expected_scope in cases:
+        rel = f"specs/EPIC_001/_cns/work/{fname}"
+        (repo / rel).write_text(body, encoding="utf-8")
+        ref = ObjRef.local(rel)
+        if expected_scope == SCOPE_PUBLIC:
+            assert unwrap_readable(default_store.read(ref, viewer=pub_v)).scope_id == SCOPE_PUBLIC
+        elif expected_scope == "mount:client_a":
+            lk_pub = default_store.read(ref, viewer=pub_v)
+            assert isinstance(lk_pub, Locked) and lk_pub.scope_id == "mount:client_a", fname
+            lk_cli = default_store.read(ref, viewer=cli_v)
+            assert isinstance(lk_cli, Locked) and lk_cli.scope_id == "mount:client_a", fname
+            assert unwrap_readable(default_store.read(ref, viewer=client_a_v)).scope_id == "mount:client_a"
+        else:
+            lk = default_store.read(ref, viewer=pub_v)
+            assert isinstance(lk, Locked) and lk.scope_id == expected_scope, fname
+            with pytest.raises(ArtifactLockedError):
+                default_store.read_local_path_bounded(repo / rel, viewer=pub_v, max_bytes=64)
+
+    # .cns-local path cannot be downgraded to public via front matter.
+    local_pub = repo / ".cns-local/TRICK.md"
+    local_pub.write_text("---\nvisibility: public\n---\n# trick\n", encoding="utf-8")
+    lk_local = default_store.read(ObjRef.local(".cns-local/TRICK.md"), viewer=pub_v)
+    assert isinstance(lk_local, Locked) and lk_local.scope_id == SCOPE_LOCAL_PRIVATE
+
+    # Isolated / local_private mount default_scope acts as a non-downgradable floor.
+    iso_repo = tmp_path / "iso_repo"
+    (iso_repo / "specs/EPIC_I/_cns/work").mkdir(parents=True)
+    (iso_repo / ".cns-local").mkdir(parents=True)
+    iso_card = iso_repo / "specs/EPIC_I/_cns/work/C1.md"
+    iso_card.write_text("---\nid: C1\nvisibility: public\n---\n# Inside partner\n", encoding="utf-8")
+    (iso_repo / ".cns-local/storage_scopes_partner.json").write_text(
+        json.dumps({"version": 1, "scopes": {"specs/EPIC_I/_cns/work/C1.md": "public"}}),
+        encoding="utf-8",
+    )
+    partner_store = GitPlainStore(iso_repo, mount_id="partner", default_scope="mount:partner")
+    partner_ref = ObjRef("git_plain", "partner", "specs/EPIC_I/_cns/work/C1.md")
+    res_pub = partner_store.read(partner_ref, viewer=pub_v)
+    assert isinstance(res_pub, Locked) and res_pub.scope_id == "mount:partner"
+    partner_v = ViewerContext.create("p", visible=frozenset({SCOPE_PUBLIC, "mount:partner"}))
+    assert unwrap_readable(partner_store.read(partner_ref, viewer=partner_v)).scope_id == "mount:partner"
+    with pytest.raises(ArtifactLockedError):
+        partner_store.read_local_path_bounded(iso_card, viewer=pub_v, max_bytes=64)
+
+    lp_store = GitPlainStore(iso_repo, mount_id="sealed", default_scope=SCOPE_LOCAL_PRIVATE)
+    sealed_ref = ObjRef("git_plain", "sealed", "specs/EPIC_I/_cns/work/C1.md")
+    res_sealed = lp_store.read(sealed_ref, viewer=pub_v)
+    assert isinstance(res_sealed, Locked) and res_sealed.scope_id == SCOPE_LOCAL_PRIVATE

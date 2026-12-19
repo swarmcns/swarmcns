@@ -44,6 +44,7 @@ if __package__:
         ScopeId,
         StoreRegistry,
         ViewerContext,
+        normalize_scope_id,
         validate_mount_id,
     )
     from .cns_storage_leases import ChangeSetProvider, ScopedRefPattern
@@ -63,6 +64,7 @@ else:  # pragma: no cover - direct framework/ import path
         ScopeId,
         StoreRegistry,
         ViewerContext,
+        normalize_scope_id,
         validate_mount_id,
     )
     from cns_storage_leases import ChangeSetProvider, ScopedRefPattern  # type: ignore[no-redef]
@@ -72,6 +74,8 @@ MAX_SOURCE_ID_LEN: int = 256
 MAX_ARTIFACT_REF_LEN: int = 128
 
 _REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
+_SOURCE_ID_REPO_SANITIZE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_SOURCE_ID_MULTI_DASH_RE = re.compile(r"-{2,}")
 _REV_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _KIND_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -252,25 +256,69 @@ def _parse_frontmatter_kv(text: str) -> dict[str, str]:
     return out
 
 
+def _normalize_repo_id(raw: str) -> str:
+    return (
+        _SOURCE_ID_MULTI_DASH_RE.sub("-", _SOURCE_ID_REPO_SANITIZE_RE.sub("-", str(raw or "").strip()))
+        .strip("-.")[:48]
+        .strip("-")
+        or "repo"
+    )
+
+
+def _load_configured_repo_id(root: Path, repo_cfg: Mapping[str, Any] | None = None) -> str | None:
+    """Return the normalized explicitly configured ``repo_id`` for ``root``, or ``None``."""
+    try:
+        if __package__:
+            from . import cns_config as _cfg_mod
+        else:  # pragma: no cover - direct framework/ import path
+            import cns_config as _cfg_mod  # type: ignore[no-redef]
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        cfg_file = _cfg_mod.resolve_repo_config_file(root)
+    except Exception:  # noqa: BLE001
+        cfg_file = None
+    cfg: Mapping[str, Any] = {}
+    if repo_cfg is not None:
+        cfg = repo_cfg
+    else:
+        try:
+            loaded = _cfg_mod.load_repo_config(repo_root=root)
+            if isinstance(loaded, Mapping):
+                cfg = loaded
+        except Exception:  # noqa: BLE001
+            return None
+    raw_repo = str(cfg.get("repo_id") or "").strip()
+    if not raw_repo:
+        return None
+    # Ignore the uncustomized template config shipped under framework/ in the SwarmCNS repo itself.
+    if (
+        cfg_file is not None
+        and cfg_file.parent.name == "framework"
+        and raw_repo == "example-project"
+        and root.name != "example-project"
+    ):
+        return None
+    return _normalize_repo_id(raw_repo)
+
+
 def _frontmatter_scope_hint(text: str) -> ScopeId | None:
     fm = _parse_frontmatter_kv(text)
     if not fm:
         return None
-    raw_scope = fm.get("scope_id", "").strip().lower()
-    if raw_scope in (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE, SCOPE_LOCAL_PRIVATE):
-        return raw_scope
-    if raw_scope.startswith(_ISOLATED_SCOPE_PREFIXES):
-        return raw_scope
+    raw_scope = fm.get("scope_id", "").strip()
+    if raw_scope and raw_scope.lower() not in ("null", "none", "~"):
+        return normalize_scope_id(raw_scope)
     vis = fm.get("visibility", "").strip().lower()
     if vis in ("private", "local_private"):
         return SCOPE_LOCAL_PRIVATE
+    for flag_key in ("is_private", "local_private", "private"):
+        if fm.get(flag_key, "").strip().lower() == "true":
+            return SCOPE_LOCAL_PRIVATE
     if vis == "repo_private":
         return SCOPE_REPO_PRIVATE
     if vis == "public":
         return SCOPE_PUBLIC
-    for flag_key in ("is_private", "local_private", "private"):
-        if fm.get(flag_key, "").strip().lower() == "true":
-            return SCOPE_LOCAL_PRIVATE
     return None
 
 
@@ -279,7 +327,33 @@ def _is_local_private_path(logical_key: str) -> bool:
     return any(norm.startswith(prefix) or norm == prefix.rstrip("/") for prefix in _LOCAL_PRIVATE_PREFIXES)
 
 
-def _sanitize_superseded_target(raw_target: str | None, viewer: ViewerContext) -> str:
+def _is_safe_target_ref(raw_ref: str) -> bool:
+    if not raw_ref or len(raw_ref) > MAX_ARTIFACT_REF_LEN:
+        return False
+    if not _is_xml10_safe(raw_ref):
+        return False
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_ref):
+        return False
+    if "\\" in raw_ref or ".." in raw_ref or "\x00" in raw_ref:
+        return False
+    if "?" in raw_ref or "#" in raw_ref or "%" in raw_ref or ":" in raw_ref or "@" in raw_ref:
+        return False
+    if raw_ref.startswith("/") or raw_ref.endswith("/"):
+        return False
+    for seg in raw_ref.split("/"):
+        if not seg or seg in (".", "..") or not _REF_SEG_RE.fullmatch(seg):
+            return False
+    return True
+
+
+def _sanitize_superseded_target(
+    raw_target: str | None,
+    viewer: ViewerContext,
+    *,
+    store: Any = None,
+    backend_id: str = DEFAULT_BACKEND,
+    mount_id: str = DEFAULT_MOUNT,
+) -> str:
     if not raw_target:
         return "superseded"
     clean = str(raw_target).strip()
@@ -287,12 +361,45 @@ def _sanitize_superseded_target(raw_target: str | None, viewer: ViewerContext) -
         return "superseded"
     if _is_local_private_path(clean) and not viewer.can_see(SCOPE_LOCAL_PRIVATE):
         return "redacted"
-    if "/" in clean and not viewer.can_see(SCOPE_REPO_PRIVATE):
+    if not _is_safe_target_ref(clean):
         return "redacted"
-    return clean[:128]
+    if store is None:
+        return "redacted"
+    # Resolve target strictly through the viewer-scoped store; emit ONLY if visible to viewer.
+    # Pass _resolve_targets=False to prevent recursive loops on cyclic supersession chains.
+    for cand_kind in ("card", "epic"):
+        probe = ParsedSourceId(
+            raw=f"probe@0:{cand_kind}/{clean}",
+            repo_id="probe",
+            revision="0",
+            artifact_kind=cand_kind,
+            artifact_ref=clean,
+        )
+        t_status, _t_refs, _t_sup = _locate_artifact(
+            store,
+            backend_id,
+            mount_id,
+            probe,
+            viewer,
+            _resolve_targets=False,
+        )
+        if t_status in ("found", "superseded"):
+            return clean[:MAX_ARTIFACT_REF_LEN]
+        if "/" in clean:
+            break
+    return "redacted"
 
 
-def _check_card_superseded(text: str, bucket: str, viewer: ViewerContext) -> tuple[bool, str | None]:
+def _check_card_superseded(
+    text: str,
+    bucket: str,
+    viewer: ViewerContext,
+    *,
+    store: Any = None,
+    backend_id: str = DEFAULT_BACKEND,
+    mount_id: str = DEFAULT_MOUNT,
+    resolve_targets: bool = True,
+) -> tuple[bool, str | None]:
     fm = _parse_frontmatter_kv(text)
     status = fm.get("status", "").strip().lower()
     moved_to = fm.get("moved_to", "").strip()
@@ -300,9 +407,17 @@ def _check_card_superseded(text: str, bucket: str, viewer: ViewerContext) -> tup
     norm_bucket = str(bucket or "active").strip().lower()
 
     if superseded_by and superseded_by.lower() not in ("null", "none", "~"):
-        return True, _sanitize_superseded_target(superseded_by, viewer)
+        if not resolve_targets:
+            return True, "superseded"
+        return True, _sanitize_superseded_target(
+            superseded_by, viewer, store=store, backend_id=backend_id, mount_id=mount_id
+        )
     if moved_to and moved_to.lower() not in ("null", "none", "~"):
-        return True, _sanitize_superseded_target(moved_to, viewer)
+        if not resolve_targets:
+            return True, "superseded"
+        return True, _sanitize_superseded_target(
+            moved_to, viewer, store=store, backend_id=backend_id, mount_id=mount_id
+        )
     if status in _SUPERSEDED_STATUSES:
         return True, status
     if norm_bucket in _SUPERSEDED_BUCKETS:
@@ -310,7 +425,16 @@ def _check_card_superseded(text: str, bucket: str, viewer: ViewerContext) -> tup
     return False, None
 
 
-def _check_decision_in_text(text: str, dec_id: str, viewer: ViewerContext) -> tuple[bool, bool, str | None]:
+def _check_decision_in_text(
+    text: str,
+    dec_id: str,
+    viewer: ViewerContext,
+    *,
+    store: Any = None,
+    backend_id: str = DEFAULT_BACKEND,
+    mount_id: str = DEFAULT_MOUNT,
+    resolve_targets: bool = True,
+) -> tuple[bool, bool, str | None]:
     """Inspect ``DECISIONS.md`` text for ``dec_id``.
 
     Returns ``(found, is_superseded, superseded_by)``.
@@ -340,7 +464,11 @@ def _check_decision_in_text(text: str, dec_id: str, viewer: ViewerContext) -> tu
     if sup_match:
         target = sup_match.group(1).strip()
         if target.lower() not in ("null", "none", "~"):
-            return True, True, _sanitize_superseded_target(target, viewer)
+            if not resolve_targets:
+                return True, True, "superseded"
+            return True, True, _sanitize_superseded_target(
+                target, viewer, store=store, backend_id=backend_id, mount_id=mount_id
+            )
     if re.search(r"\bstatus\s*[:=]\s*[`'\"]?(superseded|rolled_back|replaced|archived)\b", low_section):
         m_st = re.search(
             r"\bstatus\s*[:=]\s*[`'\"]?(superseded|rolled_back|replaced|archived)\b",
@@ -567,6 +695,8 @@ def _locate_artifact(
     mount_id: str,
     parsed: ParsedSourceId,
     viewer: ViewerContext,
+    *,
+    _resolve_targets: bool = True,
 ) -> tuple[str, list[ObjRef], str | None]:
     """Locate visible artifact target(s) matching ``parsed``.
 
@@ -593,7 +723,15 @@ def _locate_artifact(
         if loaded is not None:
             text, meta = loaded
             bucket = _bucket_from_key(exact_ref.logical_key, meta.bucket if meta else "active")
-            is_sup, sup_by = _check_card_superseded(text, bucket, viewer)
+            is_sup, sup_by = _check_card_superseded(
+                text,
+                bucket,
+                viewer,
+                store=store,
+                backend_id=backend_id,
+                mount_id=mount_id,
+                resolve_targets=_resolve_targets,
+            )
             if is_sup:
                 return "superseded", [exact_ref], sup_by
             return "found", [exact_ref], None
@@ -609,7 +747,15 @@ def _locate_artifact(
             if sib_loaded is not None:
                 sib_text, sib_meta = sib_loaded
                 sib_bucket = _bucket_from_key(sib_key, sib_meta.bucket if sib_meta else bucket_dir)
-                _sup, sup_by = _check_card_superseded(sib_text, sib_bucket, viewer)
+                _sup, sup_by = _check_card_superseded(
+                    sib_text,
+                    sib_bucket,
+                    viewer,
+                    store=store,
+                    backend_id=backend_id,
+                    mount_id=mount_id,
+                    resolve_targets=_resolve_targets,
+                )
                 return "superseded", [sib_ref], sup_by or bucket_dir
 
     # 2. Structured lookup for EPIC/CARD, CARD, EPIC, and DEC-* references.
@@ -645,7 +791,15 @@ def _locate_artifact(
             if loaded is None:
                 continue
             text, _meta = loaded
-            found, is_sup, sup_by = _check_decision_in_text(text, item_id, viewer)
+            found, is_sup, sup_by = _check_decision_in_text(
+                text,
+                item_id,
+                viewer,
+                store=store,
+                backend_id=backend_id,
+                mount_id=mount_id,
+                resolve_targets=_resolve_targets,
+            )
             if found:
                 if is_sup:
                     return "superseded", [entry.ref], sup_by or "superseded"
@@ -681,7 +835,15 @@ def _locate_artifact(
                 continue
             text, meta = loaded
             bucket = _bucket_from_key(entry.ref.logical_key, meta.bucket if meta else entry.bucket)
-            is_sup, sup_by = _check_card_superseded(text, bucket, viewer)
+            is_sup, sup_by = _check_card_superseded(
+                text,
+                bucket,
+                viewer,
+                store=store,
+                backend_id=backend_id,
+                mount_id=mount_id,
+                resolve_targets=_resolve_targets,
+            )
             if is_sup:
                 sup_hits.append((entry.ref, sup_by))
             else:
@@ -699,7 +861,15 @@ def _locate_artifact(
                 continue
             text, meta = loaded
             bucket = _bucket_from_key(ref.logical_key, meta.bucket if meta else "active")
-            is_sup, sup_by = _check_card_superseded(text, bucket, viewer)
+            is_sup, sup_by = _check_card_superseded(
+                text,
+                bucket,
+                viewer,
+                store=store,
+                backend_id=backend_id,
+                mount_id=mount_id,
+                resolve_targets=_resolve_targets,
+            )
             if is_sup:
                 return "superseded", matched_refs, sup_by
         return "found", matched_refs, None
@@ -744,6 +914,7 @@ def resolve_source_id(
 
     eff_registry = registry
     eff_store = store
+    loaded_repo_cfg: Mapping[str, Any] | None = None
     if eff_store is None:
         if eff_registry is None:
             repo_cfg: dict[str, Any] = {}
@@ -757,6 +928,7 @@ def resolve_source_id(
                     repo_cfg = dict(loaded_cfg)
             except Exception:  # noqa: BLE001
                 repo_cfg = {}
+            loaded_repo_cfg = repo_cfg
             eff_registry = StoreRegistry.for_repo(resolved_root, config=repo_cfg)
         if not eff_registry.has_mount(eff_mount):
             return _unknown_result(parsed, eff_mount)
@@ -768,6 +940,26 @@ def resolve_source_id(
         ):
             return _locked_mount_result(parsed, eff_mount)
         eff_store = mount_reg.provider
+
+    # Validate parsed.repo_id against the target repo/mount's configured repo_id (fail-closed).
+    repo_id_root: Path | None
+    if eff_mount == DEFAULT_MOUNT:
+        repo_id_root = resolved_root
+    else:
+        repo_id_root = None
+        if eff_registry is not None and eff_registry.has_mount(eff_mount):
+            repo_id_root = eff_registry.get_mount_root(eff_mount)
+        if repo_id_root is None:
+            cand_root = getattr(eff_store, "mount_root", None)
+            if isinstance(cand_root, (str, Path)):
+                repo_id_root = Path(cand_root)
+    if repo_id_root is not None:
+        expected_repo_id = _load_configured_repo_id(
+            repo_id_root,
+            repo_cfg=loaded_repo_cfg if eff_mount == DEFAULT_MOUNT else None,
+        )
+        if expected_repo_id is not None and parsed.repo_id != expected_repo_id:
+            return _unknown_result(parsed, eff_mount)
 
     caps = eff_store.capabilities()
     backend_id = caps.backend_id
@@ -788,7 +980,8 @@ def resolve_source_id(
     if loc_status == "missing":
         return _unknown_result(parsed, eff_mount)
 
-    # Resolve HEAD revision cleanly from the backend ChangeSetProvider.
+    # Resolve HEAD revision cleanly from the backend ChangeSetProvider and verify ancestry
+    # BEFORE emitting superseded verdicts so forged/invalid revisions never leak metadata.
     head_rev: str | None = None
     try:
         if eff_cs.is_available():
@@ -796,6 +989,22 @@ def resolve_source_id(
     except Exception:  # noqa: BLE001
         head_rev = None
     head_short = _format_rev_short(head_rev)
+
+    if parsed.is_nogit or not head_rev:
+        return _unknown_result(parsed, eff_mount)
+
+    try:
+        resolved_base = eff_cs.resolve_base_revision(parsed.revision, head_rev)
+    except Exception:  # noqa: BLE001
+        return _unknown_result(parsed, eff_mount)
+
+    try:
+        is_anc = bool(eff_cs.is_ancestor(resolved_base, head_rev))
+    except Exception:  # noqa: BLE001
+        is_anc = False
+
+    if not is_anc:
+        return _unknown_result(parsed, eff_mount)
 
     if loc_status == "superseded":
         return {
@@ -814,23 +1023,6 @@ def resolve_source_id(
             "superseded_by": sup_by,
             "reason": "artifact_superseded",
         }
-
-    # For non-superseded artifacts and aggregate stamps, verify revision ancestry.
-    if parsed.is_nogit or not head_rev:
-        return _unknown_result(parsed, eff_mount)
-
-    try:
-        resolved_base = eff_cs.resolve_base_revision(parsed.revision, head_rev)
-    except Exception:  # noqa: BLE001
-        return _unknown_result(parsed, eff_mount)
-
-    try:
-        is_anc = bool(eff_cs.is_ancestor(resolved_base, head_rev))
-    except Exception:  # noqa: BLE001
-        is_anc = False
-
-    if not is_anc:
-        return _unknown_result(parsed, eff_mount)
 
     if _revisions_match(parsed.revision, head_rev):
         return {

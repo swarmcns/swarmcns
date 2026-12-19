@@ -293,6 +293,13 @@ def test_epic_reads_across_all_three_backends(tmp_path: Path, backend: str) -> N
     assert "no YAML front matter" not in locked_card.error
 
     # Locked DECISIONS.md fails closed instead of silently dropping decisions.
+    if backend == "git_plain":
+        store.write_cas(
+            dec_ref,
+            DECISIONS_TEMPLATE,
+            expected_version=cns_storage.UNCONDITIONAL,
+            scope_id=cns_storage.SCOPE_REPO_PRIVATE,
+        )
     with pytest.raises(cns_storage.ArtifactLockedError):
         epic.load_decisions(ep_obj, store=store, viewer=public_viewer, ref=dec_ref)
 
@@ -377,7 +384,15 @@ def test_streams_wave1_multi_backend_and_fail_closed(tmp_path: Path) -> None:
     assert cards_pub["S1-03"].read_state == "locked"
     assert "S1-03" not in extras_pub
 
-    # _load_decisions_cached fails closed for uncleared viewer.
+    # _load_decisions_cached fails closed for uncleared viewer when DECISIONS.md is repo_private.
+    _gp_reg = cns_storage.StoreRegistry.for_repo(repo)
+    _gp_dec_ref = _gp_reg.to_ref(ep_root / "_cns" / "DECISIONS.md", repo_root=repo, for_write=True)
+    _gp_reg.get_provider(_gp_dec_ref.mount).write_cas(
+        _gp_dec_ref,
+        DECISIONS_TEMPLATE,
+        expected_version=cns_storage.UNCONDITIONAL,
+        scope_id=cns_storage.SCOPE_REPO_PRIVATE,
+    )
     with pytest.raises(cns_storage.ArtifactLockedError):
         streams._load_decisions_cached(ep_obj, epic, viewer=public_viewer)
 

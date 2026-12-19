@@ -1757,6 +1757,52 @@ def _resolve_server_viewer(
     return eff_viewer
 
 
+def _resolve_binary_exclude_private(
+    server: "CnsMcpServer",
+    args: dict[str, Any],
+    *,
+    eff_viewer: Any = None,
+    for_resource: bool = False,
+    multi_user: bool = False,
+) -> bool:
+    """Return True for binary ``exclude_private`` helpers unless ``eff_viewer`` is cleared for ``local_private``."""
+    eff = (
+        eff_viewer
+        if eff_viewer is not None
+        else _resolve_server_viewer(server, args, for_resource=for_resource, multi_user=multi_user)
+    )
+    return bool(eff.is_static_export or not eff.can_see("local_private"))
+
+
+def _item_scope_for_row(
+    item_or_meta: Any,
+    *,
+    is_private: bool = False,
+    stream_visibility: str | None = None,
+) -> str:
+    """Derive canonical ScopeId for a card meta dict, snapshot row, decision, or inbox item."""
+    meta = item_or_meta if isinstance(item_or_meta, Mapping) else {}
+    return streams_mod._derive_item_scope_id(
+        explicit_scope=meta.get("scope_id"),
+        visibility=meta.get("visibility") or stream_visibility,
+        is_private=bool(is_private or meta.get("private") or meta.get("is_private")),
+    )
+
+
+def _item_visible_to_viewer(
+    item_or_meta: Any,
+    eff_viewer: Any,
+    *,
+    is_private: bool = False,
+    stream_visibility: str | None = None,
+) -> bool:
+    """Check whether ``item_or_meta`` is strictly visible to ``eff_viewer``."""
+    item_scope = _item_scope_for_row(
+        item_or_meta, is_private=is_private, stream_visibility=stream_visibility
+    )
+    return bool(eff_viewer.can_see(item_scope))
+
+
 def _tool_overview(
     server: "EosMcpServer",
     args: dict[str, Any],
@@ -1830,8 +1876,11 @@ def _tool_overview(
             or str(e.get("rel_path") or "").rstrip("/") == norm
             or Path(str(e.get("rel_path") or "")).name == norm
         ]
+    eff_bin_excl = _resolve_binary_exclude_private(
+        server, args, eff_viewer=eff_viewer, for_resource=_for_resource, multi_user=sec_ctx["multi_user"]
+    )
     board_snap = cns_board.collect_board_snapshot(server.repo_root, message_limit=10)
-    if exclude_private:
+    if eff_bin_excl:
         board_snap = streams_mod.redact_board_snapshot_for_private(
             server.repo_root,
             board_snap,
@@ -1842,8 +1891,18 @@ def _tool_overview(
         _fence_inbox_entry(e, sec_ctx)
         for e in (snap.get("owner_inbox") or [])
         if e.get("status") == "pending"
+        and _item_visible_to_viewer(
+            e,
+            eff_viewer,
+            is_private=bool(
+                e.get("private")
+                or _is_private_path_or_epic_ref(e.get("epic_id"), private_epic_ids, private_rel_prefixes)
+                or _is_private_path_or_epic_ref(e.get("rel_path"), private_epic_ids, private_rel_prefixes)
+                or _is_private_path_or_epic_ref(e.get("message"), private_epic_ids, private_rel_prefixes)
+            ),
+        )
         and not (
-            exclude_private
+            eff_bin_excl
             and (
                 bool(e.get("private"))
                 or _is_private_path_or_epic_ref(e.get("epic_id"), private_epic_ids, private_rel_prefixes)
@@ -1989,6 +2048,7 @@ def _tool_ready(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
         target_epics = _discover_repo_epics(server.repo_root)
 
     sec_ctx = _security_context(server.repo_root)
+    eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
     private_epic_ids, private_rel_prefixes, _ = _collect_private_epic_scope(server.repo_root)
     profile_dev = cns_device.load_effective_device_profile(server.repo_root, allow_detect=False)
     cards_out: list[dict[str, Any]] = []
@@ -2000,16 +2060,30 @@ def _tool_ready(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
             or _is_private_path_or_epic_ref(ep.name, private_epic_ids, private_rel_prefixes)
             or _is_private_path_or_epic_ref(ep.display(ep.root), private_epic_ids, private_rel_prefixes)
         )
+        ep_fm: dict[str, Any] = {}
+        ep_md = ep.eos / "EPIC.md"
+        if ep_md.is_file():
+            try:
+                ep_fm, _ = cns_privacy._split_card_front_matter(ep_md)
+            except Exception:  # noqa: BLE001
+                ep_fm = {}
+        ep_scope = _item_scope_for_row(ep_fm, is_private=ep_private)
         ep_gate = evaluate_mcp_resource_gate(
             profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
             is_multi_user=sec_ctx["multi_user"],
             is_private_stream=ep_private,
             exclude_private_requested=exclude_private_req,
+            viewer=eff_viewer,
+            item_scope=ep_scope,
         )
         if ep_gate == "filter_private":
             continue
-        cards, _ = epic_mod.load_cards(ep)
-        valid_cards = {k: c for k, c in cards.items() if not c.error}
+        cards, _ = epic_mod.load_cards(ep, viewer=eff_viewer)
+        valid_cards = {
+            k: c
+            for k, c in cards.items()
+            if not c.error and getattr(c, "read_state", "readable") == "readable"
+        }
         follow = epic_mod.moved_follow(ep, valid_cards)
         rc = epic_mod.ready_cards(
             valid_cards,
@@ -2025,11 +2099,16 @@ def _tool_ready(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
             card_private = ep_private or cns_rewind.is_private_card_context(
                 c.meta, repo_root=server.repo_root, epic_root=ep.root
             )
+            card_scope = _item_scope_for_row(c.meta, is_private=card_private)
+            if not _item_visible_to_viewer(c.meta, eff_viewer, is_private=card_private):
+                continue
             card_gate = evaluate_mcp_resource_gate(
                 profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
                 is_multi_user=sec_ctx["multi_user"],
                 is_private_stream=card_private,
                 exclude_private_requested=exclude_private_req,
+                viewer=eff_viewer,
+                item_scope=card_scope,
             )
             if card_gate == "filter_private":
                 continue
@@ -2123,34 +2202,41 @@ def _tool_card_read(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, A
     path = ep.work / f"{card_id}.md"
     if not path.is_file():
         raise epic_mod.CnsError(f"Card {card_id!r} not found at {ep.display(path)}")
-    card = epic_mod.parse_card(path)
+    sec_ctx = _security_context(server.repo_root)
+    exclude_private_req = _resolve_exclude_private_req(server, args)
+    eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    card = epic_mod.parse_card(path, viewer=eff_viewer)
+    if getattr(card, "read_state", "readable") in ("locked", "redacted"):
+        raise cns_privacy.PrivacyPolicyError(
+            f"Access to card {ep.name}/{card_id} is blocked under MCP profile={server.profile!r}"
+            + (" in multi_user mode." if sec_ctx["multi_user"] else ".")
+        )
     if card.error:
         raise epic_mod.CnsError(f"{path.name}: {card.error}")
 
-    sec_ctx = _security_context(server.repo_root)
-    exclude_private_req = _resolve_exclude_private_req(server, args)
     is_priv_card = cns_rewind.is_private_card_context(
         card.meta, repo_root=server.repo_root, epic_root=ep.root
     )
+    card_scope = _item_scope_for_row(card.meta, is_private=is_priv_card)
     priv_gate = evaluate_mcp_resource_gate(
         profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
         is_multi_user=sec_ctx["multi_user"],
         is_private_stream=is_priv_card,
         exclude_private_requested=exclude_private_req,
+        viewer=eff_viewer,
+        item_scope=card_scope,
     )
-    if priv_gate == "filter_private":
+    if priv_gate == "filter_private" or not _item_visible_to_viewer(
+        card.meta, eff_viewer, is_private=is_priv_card
+    ):
         raise cns_privacy.PrivacyPolicyError(
             f"Access to private card {ep.name}/{card.id} is blocked under MCP profile={server.profile!r}"
             + (" in multi_user mode." if sec_ctx["multi_user"] else ".")
         )
     try:
-        stream_gate = evaluate_mcp_resource_gate(
-            profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
-            is_multi_user=sec_ctx["multi_user"],
-            is_private_stream=True,
-            exclude_private_requested=exclude_private_req,
+        eff_exclude_private = _resolve_binary_exclude_private(
+            server, args, eff_viewer=eff_viewer, multi_user=sec_ctx["multi_user"]
         )
-        eff_exclude_private = stream_gate == "filter_private"
         _load_eos_recall().confirm_hebbian_followup(
             server.repo_root,
             epic_id=ep.name,
@@ -2342,13 +2428,10 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
     terms = [t for t in re.findall(r"[a-z0-9_./:-]+", query.lower()) if t]
 
     sec_ctx = _security_context(server.repo_root)
-    top_gate = evaluate_mcp_resource_gate(
-        profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
-        is_multi_user=sec_ctx["multi_user"],
-        is_private_stream=True,
-        exclude_private_requested=exclude_private_req,
+    eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    exclude_private = _resolve_binary_exclude_private(
+        server, args, eff_viewer=eff_viewer, multi_user=sec_ctx["multi_user"]
     )
-    exclude_private = top_gate == "filter_private"
     private_epic_ids, private_rel_prefixes, _ = _collect_private_epic_scope(server.repo_root)
     results: dict[str, Any] = {"query": query, "scope": scope}
 
@@ -2356,7 +2439,8 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
         snap = streams_mod.collect_repo_snapshot(
             server.repo_root,
             config_path=_resolve_repo_cfg_path(server.repo_root),
-            exclude_private=exclude_private,
+            exclude_private=bool(eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"})),
+            viewer=eff_viewer,
             epic_mod=epic_mod,
             lite=True,
         )
@@ -2384,9 +2468,11 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
                 ):
                     c_path = ep_obj.work / f"{cid_str}.md"
                     if c_path.is_file():
-                        cand_c = epic_mod.parse_card(c_path)
-                        if not cand_c.error:
+                        cand_c = epic_mod.parse_card(c_path, viewer=eff_viewer)
+                        if not cand_c.error and getattr(cand_c, "read_state", "readable") == "readable":
                             parsed_c = cand_c
+                        elif getattr(cand_c, "read_state", "readable") in ("locked", "redacted"):
+                            continue
                 is_priv_item = (
                     bool(it.get("private"))
                     or str(it.get("visibility") or "").strip().lower() in ("private", "local_private")
@@ -2406,11 +2492,17 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
                         )
                     )
                 )
+                item_meta = parsed_c.meta if parsed_c is not None else it
+                item_scope = _item_scope_for_row(item_meta, is_private=is_priv_item)
+                if not _item_visible_to_viewer(item_meta, eff_viewer, is_private=is_priv_item):
+                    continue
                 item_gate = evaluate_mcp_resource_gate(
                     profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
                     is_multi_user=sec_ctx["multi_user"],
                     is_private_stream=is_priv_item,
                     exclude_private_requested=exclude_private_req,
+                    viewer=eff_viewer,
+                    item_scope=item_scope,
                 )
                 if item_gate == "filter_private":
                     continue
@@ -2468,11 +2560,16 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
                     or _is_private_path_or_epic_ref(d.get("epic_id"), private_epic_ids, private_rel_prefixes)
                     or _is_private_path_or_epic_ref(d.get("rel_path"), private_epic_ids, private_rel_prefixes)
                 )
+                dec_scope = _item_scope_for_row(d, is_private=is_priv_dec)
+                if not _item_visible_to_viewer(d, eff_viewer, is_private=is_priv_dec):
+                    continue
                 dec_gate = evaluate_mcp_resource_gate(
                     profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
                     is_multi_user=sec_ctx["multi_user"],
                     is_private_stream=is_priv_dec,
                     exclude_private_requested=exclude_private_req,
+                    viewer=eff_viewer,
+                    item_scope=dec_scope,
                 )
                 if dec_gate == "filter_private":
                     continue
@@ -2528,11 +2625,16 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
                     or _is_private_path_or_epic_ref(ib.get("rel_path"), private_epic_ids, private_rel_prefixes)
                     or _is_private_path_or_epic_ref(ib.get("message"), private_epic_ids, private_rel_prefixes)
                 )
+                ib_scope = _item_scope_for_row(ib, is_private=is_priv_ib)
+                if not _item_visible_to_viewer(ib, eff_viewer, is_private=is_priv_ib):
+                    continue
                 ib_gate = evaluate_mcp_resource_gate(
                     profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
                     is_multi_user=sec_ctx["multi_user"],
                     is_private_stream=is_priv_ib,
                     exclude_private_requested=exclude_private_req,
+                    viewer=eff_viewer,
+                    item_scope=ib_scope,
                 )
                 if ib_gate == "filter_private":
                     continue
@@ -2546,30 +2648,33 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
             results["inbox"] = inbox_hits
 
     if scope in ("all", "board"):
-        fetch_limit = min(200, max(limit, limit * 4)) if exclude_private else limit
-        raw_board_hits = cns_board.search_messages(
-            server.repo_root,
-            query,
-            include_archive=include_archive,
-            limit=fetch_limit,
-            fence=True,
-        )
-        if exclude_private:
-            raw_board_hits = streams_mod.filter_board_records_for_private(
+        if not eff_viewer.visible:
+            results["board"] = []
+        else:
+            fetch_limit = min(200, max(limit, limit * 4)) if exclude_private else limit
+            raw_board_hits = cns_board.search_messages(
                 server.repo_root,
-                raw_board_hits,
-                config_path=_resolve_repo_cfg_path(server.repo_root),
+                query,
+                include_archive=include_archive,
+                limit=fetch_limit,
+                fence=True,
             )
-            filtered_board_hits: list[Any] = []
-            for bh in raw_board_hits:
-                if isinstance(bh, dict) and any(
-                    _is_private_path_or_epic_ref(bh.get(k), private_epic_ids, private_rel_prefixes)
-                    for k in ("epic", "card", "message", "raw_message", "target", "rel_path")
-                ):
-                    continue
-                filtered_board_hits.append(bh)
-            raw_board_hits = filtered_board_hits[:limit]
-        results["board"] = _strip_raw_messages(raw_board_hits)
+            if exclude_private:
+                raw_board_hits = streams_mod.filter_board_records_for_private(
+                    server.repo_root,
+                    raw_board_hits,
+                    config_path=_resolve_repo_cfg_path(server.repo_root),
+                )
+                filtered_board_hits: list[Any] = []
+                for bh in raw_board_hits:
+                    if isinstance(bh, dict) and any(
+                        _is_private_path_or_epic_ref(bh.get(k), private_epic_ids, private_rel_prefixes)
+                        for k in ("epic", "card", "message", "raw_message", "target", "rel_path")
+                    ):
+                        continue
+                    filtered_board_hits.append(bh)
+                raw_board_hits = filtered_board_hits[:limit]
+            results["board"] = _strip_raw_messages(raw_board_hits)
 
     return results
 
@@ -2874,27 +2979,26 @@ def _tool_board_snapshot(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
     message_limit = int(args.get("message_limit") or 50)
     for_agent = str(args.get("for_agent") or "").strip() or None
     unread_only = bool(args.get("unread_only", False))
-    exclude_private_req = _resolve_exclude_private_req(server, args)
     sec_ctx = _security_context(server.repo_root)
-    gate = evaluate_mcp_resource_gate(
-        profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
-        is_multi_user=sec_ctx["multi_user"],
-        is_private_stream=True,
-        exclude_private_requested=exclude_private_req,
+    eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    exclude_private = _resolve_binary_exclude_private(
+        server, args, eff_viewer=eff_viewer, multi_user=sec_ctx["multi_user"]
     )
-    exclude_private = gate == "filter_private"
     fetch_limit = min(200, max(message_limit, message_limit * 4)) if exclude_private else message_limit
 
     snap = cns_board.collect_board_snapshot(server.repo_root, message_limit=fetch_limit)
-    fenced_messages = _strip_raw_messages(
-        cns_board.read_messages(
-            server.repo_root,
-            for_agent=for_agent,
-            unread_only=unread_only,
-            limit=fetch_limit,
-            fence=True,
+    if not eff_viewer.visible:
+        fenced_messages: list[dict[str, Any]] = []
+    else:
+        fenced_messages = _strip_raw_messages(
+            cns_board.read_messages(
+                server.repo_root,
+                for_agent=for_agent,
+                unread_only=unread_only,
+                limit=fetch_limit,
+                fence=True,
+            )
         )
-    )
     if exclude_private:
         cfg_path = _resolve_repo_cfg_path(server.repo_root)
         private_epic_ids, private_rel_prefixes, _ = _collect_private_epic_scope(server.repo_root)
@@ -3100,15 +3204,10 @@ def _scrub_private_obj_recursive(
 
 def _tool_verify_repo(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     strict = bool(args.get("strict", False))
-    exclude_private_req = bool(args.get("exclude_private", False))
     sec_ctx = _security_context(server.repo_root)
-    gate_verdict = evaluate_mcp_resource_gate(
-        profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
-        is_multi_user=sec_ctx["multi_user"],
-        is_private_stream=True,
-        exclude_private_requested=exclude_private_req,
+    exclude_private = _resolve_binary_exclude_private(
+        server, args, multi_user=sec_ctx["multi_user"]
     )
-    exclude_private = gate_verdict == "filter_private"
     report = cns_trust.verify_repo_security(server.repo_root)
     clean_ok = bool(report.get("ok")) and (not strict or not report.get("warnings"))
     out = dict(report)
@@ -3128,15 +3227,9 @@ def _tool_trust_status(
     _for_resource: bool = False,
 ) -> dict[str, Any]:
     sec_ctx = _security_context(server.repo_root)
-    raw_exclude = args.get("exclude_private")
-    exclude_private_req = (True if _for_resource else False) if raw_exclude is None else bool(raw_exclude)
-    gate_verdict = evaluate_mcp_resource_gate(
-        profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
-        is_multi_user=sec_ctx["multi_user"],
-        is_private_stream=True,
-        exclude_private_requested=exclude_private_req,
+    exclude_private = _resolve_binary_exclude_private(
+        server, args, for_resource=_for_resource, multi_user=sec_ctx["multi_user"]
     )
-    exclude_private = gate_verdict == "filter_private"
     sec_report = cns_trust.verify_repo_security(server.repo_root)
     pol = cns_trust.load_local_trust_policy(server.repo_root)
     sandbox_env = cns_trust.detect_sandbox_environment()
@@ -3172,15 +3265,10 @@ def _tool_usage_show(
     _for_resource: bool = False,
 ) -> dict[str, Any]:
     sec_ctx = _security_context(server.repo_root)
-    raw_exclude = args.get("exclude_private")
-    exclude_private_req = (True if _for_resource else False) if raw_exclude is None else bool(raw_exclude)
-    top_gate = evaluate_mcp_resource_gate(
-        profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
-        is_multi_user=sec_ctx["multi_user"],
-        is_private_stream=True,
-        exclude_private_requested=exclude_private_req,
+    exclude_private_req = _resolve_exclude_private_req(server, args, for_resource=_for_resource)
+    exclude_private = _resolve_binary_exclude_private(
+        server, args, for_resource=_for_resource, multi_user=sec_ctx["multi_user"]
     )
-    exclude_private = top_gate == "filter_private"
     private_epic_ids, private_rel_prefixes, _ = _collect_private_epic_scope(server.repo_root)
 
     epic_arg = str(args.get("epic") or "").strip() or None
@@ -3286,8 +3374,11 @@ def _tool_usage_show(
 
 
 def _tool_validate(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
-    exclude_private_req = bool(args.get("exclude_private", False))
     sec_ctx = _security_context(server.repo_root)
+    eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    exclude_private_req = _resolve_binary_exclude_private(
+        server, args, eff_viewer=eff_viewer, multi_user=sec_ctx["multi_user"]
+    )
     private_epic_ids, private_rel_prefixes, _ = _collect_private_epic_scope(server.repo_root)
     epic_arg = args.get("epic")
     if epic_arg is not None and exclude_private_req and _is_private_path_or_epic_ref(
@@ -3302,24 +3393,28 @@ def _tool_validate(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, An
         or _is_private_path_or_epic_ref(ep.name, private_epic_ids, private_rel_prefixes)
         or _is_private_path_or_epic_ref(ep.display(ep.root), private_epic_ids, private_rel_prefixes)
     )
+    ep_fm: dict[str, Any] = {}
+    ep_md = ep.eos / "EPIC.md"
+    if ep_md.is_file():
+        try:
+            ep_fm, _ = cns_privacy._split_card_front_matter(ep_md)
+        except Exception:  # noqa: BLE001
+            ep_fm = {}
+    ep_scope = _item_scope_for_row(ep_fm, is_private=ep_private)
     ep_gate = evaluate_mcp_resource_gate(
         profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
         is_multi_user=sec_ctx["multi_user"],
         is_private_stream=ep_private,
         exclude_private_requested=exclude_private_req,
+        viewer=eff_viewer,
+        item_scope=ep_scope,
     )
     if ep_gate == "filter_private":
         raise cns_privacy.PrivacyPolicyError(
             f"Access to private epic {ep.name} validation is blocked under MCP profile={server.profile!r}"
             + (" in multi_user mode." if sec_ctx["multi_user"] else ".")
         )
-    top_gate = evaluate_mcp_resource_gate(
-        profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
-        is_multi_user=sec_ctx["multi_user"],
-        is_private_stream=True,
-        exclude_private_requested=exclude_private_req,
-    )
-    exclude_private = top_gate == "filter_private"
+    exclude_private = exclude_private_req
     strict = bool(args.get("strict", False))
     decisions_base = str(args.get("decisions_base") or "HEAD")
     rep = epic_mod.validate(ep, decisions_base=decisions_base, strict=strict)
@@ -3343,15 +3438,10 @@ def _tool_validate(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, An
 
 
 def _tool_preflight_check(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
-    exclude_private_req = _resolve_exclude_private_req(server, args)
     sec_ctx = _security_context(server.repo_root)
-    gate = evaluate_mcp_resource_gate(
-        profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
-        is_multi_user=sec_ctx["multi_user"],
-        is_private_stream=True,
-        exclude_private_requested=exclude_private_req,
+    exclude_private = _resolve_binary_exclude_private(
+        server, args, multi_user=sec_ctx["multi_user"]
     )
-    exclude_private = gate == "filter_private"
     return cns_preflight.run_preflight_check(
         server.repo_root,
         cards=args.get("cards"),
@@ -5451,7 +5541,9 @@ def _tool_list_worktrees(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
         server.repo_root, epic_arg=epic_arg
     )
     sec_ctx = _security_context(server.repo_root)
-    exclude_private_req = _resolve_exclude_private_req(server, args)
+    exclude_private_req = _resolve_binary_exclude_private(
+        server, args, multi_user=sec_ctx["multi_user"]
+    )
     profile_allows_private = server.profile in ("owner_readonly", "core", "cos", "full")
     private_epic_names, private_epic_rels, _ = _collect_private_epic_scope(server.repo_root)
 
@@ -5561,11 +5653,14 @@ def _tool_worktree_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[
         is_priv = cns_rewind.is_private_card_context(
             card.meta, repo_root=server.repo_root, epic_root=ep.root
         )
+        eff_wt_excl = _resolve_binary_exclude_private(
+            server, args, multi_user=sec_ctx["multi_user"]
+        )
         gate = evaluate_mcp_resource_gate(
             profile_allows_private_opt_in=profile_allows_private,
             is_multi_user=sec_ctx["multi_user"],
             is_private_stream=is_priv,
-            exclude_private_requested=bool(args.get("exclude_private", False)),
+            exclude_private_requested=eff_wt_excl,
         )
         filter_priv = gate == "filter_private"
         ep_name = "[redacted]" if filter_priv else ep.name
@@ -5638,11 +5733,14 @@ def _tool_worktree_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[
                 for p in (chk.get("dirty_eos_files") or [])
             )
         )
+        eff_wt_excl = _resolve_binary_exclude_private(
+            server, args, multi_user=sec_ctx["multi_user"]
+        )
         gate = evaluate_mcp_resource_gate(
             profile_allows_private_opt_in=profile_allows_private,
             is_multi_user=sec_ctx["multi_user"],
             is_private_stream=is_priv_wt,
-            exclude_private_requested=False,
+            exclude_private_requested=eff_wt_excl,
         )
         filter_priv = gate == "filter_private"
         if bound_meta is not None:
@@ -5789,16 +5887,12 @@ def _build_finops_payload(
 
 def _tool_finops_leaderboard(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     sec_ctx = _security_context(server.repo_root)
-    profile_allows_private = server.profile in ("owner_readonly", "core", "cos", "full")
-    exclude_private_req = bool(args.get("exclude_private", True))
     share_card = bool(args.get("share_card", False))
-    gate = evaluate_mcp_resource_gate(
-        profile_allows_private_opt_in=profile_allows_private,
-        is_multi_user=sec_ctx["multi_user"],
-        is_private_stream=True,
-        exclude_private_requested=(True if share_card else exclude_private_req),
+    eff_args = {**args, "exclude_private": True if share_card else bool(args.get("exclude_private", True))}
+    exclude_private = _resolve_binary_exclude_private(
+        server, eff_args, multi_user=sec_ctx["multi_user"]
     )
-    include_private = gate == "allow_private_local"
+    include_private = not exclude_private
     return _build_finops_payload(
         server,
         epic_arg=str(args.get("epic") or "").strip() or None,
@@ -6203,14 +6297,12 @@ def _resolve_mcp_exclude_private(
     sec_ctx: dict[str, Any] | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     ctx = sec_ctx if sec_ctx is not None else _security_context(server.repo_root)
-    exclude_private_req = bool(args.get("exclude_private", False))
-    gate_verdict = evaluate_mcp_resource_gate(
-        profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
-        is_multi_user=ctx["multi_user"],
-        is_private_stream=True,
-        exclude_private_requested=exclude_private_req,
+    eff_viewer = _resolve_server_viewer(server, args, multi_user=ctx["multi_user"])
+    exclude_private = _resolve_binary_exclude_private(
+        server, args, eff_viewer=eff_viewer, multi_user=ctx["multi_user"]
     )
-    return (gate_verdict == "filter_private"), gate_verdict, ctx
+    gate_verdict = "filter_private" if exclude_private else "allow_private_local"
+    return exclude_private, gate_verdict, ctx
 
 
 def _serialize_capability_profile(prof: Any) -> dict[str, Any]:
@@ -10960,40 +11052,44 @@ class CnsMcpServer:
             raise _JsonRpcError(-32602, "resources/read requires a string 'uri'")
         clean_uri = uri.strip()
         raw_ex = params.get("exclude_private")
-        if self.allowed_scopes is not None and self.allowed_scopes.issubset({"public"}):
-            exclude_private_req = True
-        elif raw_ex is None:
-            exclude_private_req = (
-                True
-                if getattr(self, "cns_mcp_http_profile", None) is not None
-                else (self.profile != "owner_readonly")
+        resource_args: dict[str, Any] = {}
+        if raw_ex is not None:
+            resource_args["exclude_private"] = bool(raw_ex)
+        if params.get("scopes") is not None:
+            resource_args["scopes"] = params["scopes"]
+        exclude_private_req = _resolve_exclude_private_req(self, resource_args, for_resource=True)
+        sec_ctx = _security_context(self.repo_root)
+        try:
+            eff_viewer = _resolve_server_viewer(
+                self, resource_args, for_resource=True, multi_user=sec_ctx["multi_user"]
             )
-        elif isinstance(raw_ex, bool):
-            exclude_private_req = raw_ex
-        else:
-            exclude_private_req = bool(raw_ex)
+        except ValueError as exc:
+            raise _JsonRpcError(-32602, f"Invalid scopes for resource {clean_uri!r}: {exc}") from exc
+        eff_bin_excl = bool(eff_viewer.is_static_export or not eff_viewer.can_see("local_private"))
+        if "exclude_private" not in resource_args:
+            resource_args["exclude_private"] = exclude_private_req
         readers: dict[str, Callable[[], dict[str, Any]]] = {
             "cns://overview": lambda: _tool_overview(
-                self, {"exclude_private": exclude_private_req}, _for_resource=True
+                self, dict(resource_args), _for_resource=True
             ),
-            "cns://board": lambda: _tool_board_snapshot(self, {"exclude_private": exclude_private_req}),
+            "cns://board": lambda: _tool_board_snapshot(self, dict(resource_args)),
             "cns://trust": lambda: _tool_trust_status(
-                self, {"exclude_private": exclude_private_req}, _for_resource=True
+                self, {**resource_args, "exclude_private": eff_bin_excl}, _for_resource=True
             ),
             "cns://usage": lambda: _tool_usage_show(
-                self, {"exclude_private": exclude_private_req}, _for_resource=True
+                self, {**resource_args, "exclude_private": eff_bin_excl}, _for_resource=True
             ),
             "cns://decisions": lambda: _read_resource_decisions(
-                self, exclude_private_requested=exclude_private_req
+                self, exclude_private_requested=eff_bin_excl
             ),
             "cns://proof-packets": lambda: _read_resource_proof_packets(
-                self, exclude_private_requested=exclude_private_req
+                self, exclude_private_requested=eff_bin_excl
             ),
             "cns://active-scope": lambda: _read_resource_active_scope(
-                self, exclude_private_requested=exclude_private_req
+                self, exclude_private_requested=eff_bin_excl
             ),
             "cns://finops": lambda: _read_resource_finops(
-                self, exclude_private_requested=exclude_private_req
+                self, exclude_private_requested=eff_bin_excl
             ),
         }
         reader = readers.get(clean_uri)

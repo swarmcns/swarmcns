@@ -1352,9 +1352,11 @@ def audit_backlog_reconciliation(
             continue
         epics.append(ep)
         epic_status_by_id[ep.name] = _read_epic_status(ep, em)
-        cards, _ = em.load_cards(ep)
+        cards, _ = em.load_cards(ep, viewer=eff_viewer)
         filtered_cards: dict[str, Any] = {}
         for cid, c in cards.items():
+            if getattr(c, "read_state", "readable") in ("locked", "redacted"):
+                continue
             if not c.error:
                 c_priv = _is_card_in_private_partition(
                     ep_is_priv,
