@@ -1548,6 +1548,18 @@ def _extract_last_checkpoint(
     return m.group(1).strip() if m else None
 
 
+def _card_rel_display(card: Any, repo_root: Path) -> str:
+    """Return repo-relative POSIX display path for a card, falling back to ``card.ref.logical_key``."""
+    c_path = getattr(card, "path", None)
+    if c_path is not None:
+        return _rel_display(c_path, repo_root)
+    c_ref = getattr(card, "ref", None)
+    lkey = getattr(c_ref, "logical_key", None) if c_ref is not None else None
+    if lkey:
+        return str(lkey).lstrip("/")
+    return ""
+
+
 def _load_cards_cached(
     ep: Any,
     epic_mod: Any,
@@ -1558,66 +1570,106 @@ def _load_cards_cached(
     """Load epic cards using per-file ``(mtime_ns, size, ino)`` + viewer cache when standard ``epic`` parser is used."""
     cs = _storage_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
-    can_cache = (
-        store is None
-        and getattr(getattr(epic_mod, "load_cards", None), "__module__", "") == "epic"
-        and getattr(getattr(epic_mod, "parse_card", None), "__module__", "") == "epic"
-    )
-    extras: dict[str, tuple[list[dict[str, Any]], list[dict[str, str]], str]] = {}
-    if not can_cache:
-        if store is not None:
-            cards, errs = epic_mod.load_cards(ep, store=store, viewer=eff_viewer)
-        else:
-            cards, errs = epic_mod.load_cards(ep)
-        for cid, card in cards.items():
-            if not card.error and getattr(card, "read_state", "readable") == "readable":
-                comments = parse_card_comments(card.body)
-                history = _parse_card_history(card.body)
-                read_target = card.ref if (store is not None and card.ref is not None) else card.path
-                full_md, _ = _safe_read_text(
-                    read_target,
-                    store=store,
-                    viewer=eff_viewer,
-                    repo_root=getattr(ep, "repo_root", None),
-                )
-                extras[cid] = (comments, history, full_md)
-        return cards, errs, extras
-
-    errors: list[str] = []
-    cards: dict[str, Any] = {}
-    if not ep.work.is_dir():
-        return cards, errors, extras
-
+    eff_store = store
     ep_repo_root = getattr(ep, "repo_root", None)
-    viewer_scope_key = _viewer_cache_scope_key(ep_repo_root, eff_viewer)
-    fast_store: Any = None
-    fast_backend: str = ""
-    fast_mount: str = ""
-    fast_work_prefix: str = ""
-    if hasattr(epic_mod, "_card_from_read_result"):
+    eff_rr_res: Path | None = None
+    pre_reg: Any = None
+    pre_mounts: list[str] = []
+    pre_store: Any = None
+    pre_caps: Any = None
+    if eff_store is None and hasattr(epic_mod, "_card_from_read_result"):
         try:
             eff_rr = ep_repo_root
             if eff_rr is None and hasattr(epic_mod, "find_repo_root"):
                 eff_rr = epic_mod.find_repo_root(ep.root)
             if eff_rr is not None:
                 eff_rr_res = Path(eff_rr).expanduser().resolve()
-                ep_reg = cs.StoreRegistry.for_repo(eff_rr_res)
-                mounts = ep_reg.list_mounts()
-                if len(mounts) == 1 and mounts[0] == cs.DEFAULT_MOUNT:
-                    cand_store = ep_reg.get_provider(cs.DEFAULT_MOUNT)
-                    cand_caps = cand_store.capabilities()
-                    if cand_caps.posix_path_backed:
-                        ep_work_res = ep.work.resolve()
-                        if (
-                            not ep.work.is_symlink()
-                            and not ep.eos.is_symlink()
-                            and not ep.root.is_symlink()
-                            and ep_work_res.is_relative_to(eff_rr_res)
-                        ):
-                            fast_store = cand_store
-                            fast_backend = cand_caps.backend_id
-                            fast_mount = cand_store.mount_id
-                            fast_work_prefix = ep_work_res.relative_to(eff_rr_res).as_posix().rstrip("/")
+                pre_reg = cs.StoreRegistry.for_repo(eff_rr_res)
+                pre_mounts = list(pre_reg.list_mounts())
+                if len(pre_mounts) == 1 and pre_mounts[0] == cs.DEFAULT_MOUNT:
+                    pre_store = pre_reg.get_provider(cs.DEFAULT_MOUNT)
+                else:
+                    cand_ref = pre_reg.to_ref(ep.work, repo_root=eff_rr_res, for_write=False)
+                    pre_store = pre_reg.get_provider(cand_ref.mount)
+                pre_caps = pre_store.capabilities()
+                if not pre_caps.posix_path_backed:
+                    eff_store = pre_store
+        except Exception:  # noqa: BLE001 — fall back to per-card resolution on non-standard roots
+            pre_store = None
+            pre_caps = None
+    can_cache = (
+        eff_store is None
+        and getattr(getattr(epic_mod, "load_cards", None), "__module__", "") == "epic"
+        and getattr(getattr(epic_mod, "parse_card", None), "__module__", "") == "epic"
+    )
+    extras: dict[str, tuple[list[dict[str, Any]], list[dict[str, str]], str]] = {}
+    if not can_cache:
+        if eff_store is not None:
+            ep_rel: str | None = None
+            if eff_rr_res is not None:
+                try:
+                    ep_rel = ep.root.resolve().relative_to(eff_rr_res).as_posix().rstrip("/")
+                except ValueError:
+                    ep_rel = None
+            if ep_rel:
+                cards = {}
+                errs = []
+                for pref in (f"{ep_rel}/_cns/work", f"{ep_rel}/_eos/work"):
+                    c_try, e_try = epic_mod.load_cards(ep, store=eff_store, viewer=eff_viewer, prefix=pref)
+                    if c_try or e_try:
+                        cards, errs = c_try, e_try
+                        break
+            else:
+                cards, errs = epic_mod.load_cards(ep, store=eff_store, viewer=eff_viewer)
+        else:
+            cards, errs = epic_mod.load_cards(ep)
+        for cid, card in cards.items():
+            if not card.error and getattr(card, "read_state", "readable") == "readable":
+                comments = parse_card_comments(card.body)
+                history = _parse_card_history(card.body)
+                read_target = card.ref if (eff_store is not None and card.ref is not None) else card.path
+                if read_target is not None:
+                    full_md, _ = _safe_read_text(
+                        read_target,
+                        store=eff_store,
+                        viewer=eff_viewer,
+                        repo_root=ep_repo_root,
+                    )
+                else:
+                    full_md = ""
+                extras[cid] = (comments, history, full_md)
+        return cards, errs, extras
+
+    errors: list[str] = []
+    cards = {}
+    if not ep.work.is_dir():
+        return cards, errors, extras
+
+    viewer_scope_key = _viewer_cache_scope_key(ep_repo_root, eff_viewer)
+    fast_store: Any = None
+    fast_backend: str = ""
+    fast_mount: str = ""
+    fast_work_prefix: str = ""
+    if (
+        pre_store is not None
+        and pre_caps is not None
+        and pre_caps.posix_path_backed
+        and eff_rr_res is not None
+        and len(pre_mounts) == 1
+        and pre_mounts[0] == cs.DEFAULT_MOUNT
+    ):
+        try:
+            ep_work_res = ep.work.resolve()
+            if (
+                not ep.work.is_symlink()
+                and not ep.eos.is_symlink()
+                and not ep.root.is_symlink()
+                and ep_work_res.is_relative_to(eff_rr_res)
+            ):
+                fast_store = pre_store
+                fast_backend = pre_caps.backend_id
+                fast_mount = pre_store.mount_id
+                fast_work_prefix = ep_work_res.relative_to(eff_rr_res).as_posix().rstrip("/")
         except Exception:  # noqa: BLE001 — fall back to per-card resolution on non-standard roots
             fast_store = None
     for path in sorted(ep.work.glob("*.md"), key=lambda p: epic_mod.natural_key(p.stem)):
@@ -1943,7 +1995,7 @@ def filter_orchestrator_for_private(
         requested_scopes=scopes,
         default_exclude_private=True,
     )
-    eff_exclude_private = eff_viewer.is_static_export or eff_viewer.visible.issubset({cs.SCOPE_PUBLIC})
+    eff_exclude_private = eff_viewer.is_static_export or not eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE)
     out = dict(orchestrator or {})
     if not eff_exclude_private or not out:
         return out
@@ -3085,6 +3137,7 @@ def _collect_repo_snapshot_impl(
         exclude_private=True if (exclude_private and viewer is None) else (True if exclude_private else None),
         default_exclude_private=bool(exclude_private),
     )
+    explicit_exclude_private = bool(exclude_private)
     exclude_private = bool(
         eff_viewer.is_static_export or not eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE)
     )
@@ -3100,6 +3153,23 @@ def _collect_repo_snapshot_impl(
     import cns_privacy as _eos_priv
 
     repo_full_cfg = cns_config.load_repo_config(config_path, repo_root=root)
+    snap_mount_id = str(getattr(cs, "DEFAULT_MOUNT", "default"))
+    snap_backend_id = str(getattr(cs, "DEFAULT_BACKEND", "git_plain"))
+    snap_mount_count = 1
+    snap_is_posix = True
+    try:
+        _snap_reg = cs.StoreRegistry.for_repo(root, config=repo_full_cfg)
+        _snap_mounts = list(_snap_reg.list_mounts())
+        if _snap_mounts:
+            snap_mount_count = len(_snap_mounts)
+        _default_prov = _snap_reg.get_provider(snap_mount_id)
+        if _default_prov is not None:
+            snap_mount_id = str(getattr(_default_prov, "mount_id", None) or snap_mount_id)
+            _default_caps = _default_prov.capabilities()
+            snap_backend_id = str(_default_caps.backend_id)
+            snap_is_posix = bool(_default_caps.posix_path_backed)
+    except Exception:  # noqa: BLE001
+        snap_is_posix = True
     privacy_policy = _eos_priv.load_privacy_policy(root)
     team_cfg = cns_config.load_team_config(repo_full_cfg)
     local_identity = cns_config.resolve_local_identity(root, repo_full_cfg)
@@ -3270,7 +3340,7 @@ def _collect_repo_snapshot_impl(
             ep_fp,
         )
         cached_ing = None
-        if not has_audit_claims:
+        if not has_audit_claims and snap_is_posix:
             with _STREAM_CACHE_LOCK:
                 cached_ing = _EPIC_INGEST_CACHE.get(viewer_ingest_key)
         if cached_ing is not None and cached_ing[0] == ep_fp:
@@ -3403,11 +3473,24 @@ def _collect_repo_snapshot_impl(
                 epic_root=None,
                 policy=privacy_policy,
             )
+            c_attr_scope = getattr(c, "scope_id", None)
             c_scope_id = _derive_item_scope_id(
-                explicit_scope=c.meta.get("scope_id"),
+                explicit_scope=c_attr_scope or c.meta.get("scope_id"),
                 visibility=c.meta.get("visibility") or ("local_private" if c_lp else stream_visibility),
                 is_private=c_lp,
             )
+            if c_attr_scope and c.meta.get("scope_id"):
+                c_fm_scope = _derive_item_scope_id(
+                    explicit_scope=c.meta.get("scope_id"),
+                    visibility=c.meta.get("visibility") or ("local_private" if c_lp else stream_visibility),
+                    is_private=c_lp,
+                )
+                try:
+                    import cns_storage_git as _cs_git_sc
+
+                    c_scope_id = _cs_git_sc._more_restrictive_scope(c_scope_id, c_fm_scope)
+                except Exception:  # noqa: BLE001
+                    pass
             if c_scope_id == cs.SCOPE_PUBLIC and ep_scope_id != cs.SCOPE_PUBLIC:
                 c_scope_id = ep_scope_id
             elif c_scope_id == cs.SCOPE_REPO_PRIVATE and ep_scope_id not in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
@@ -3540,7 +3623,7 @@ def _collect_repo_snapshot_impl(
         card_updated_map: dict[str, str] = {}
         cand_dates = [_fuse_date_and_mtime(last_cp, ep.eos / "STATE.md")]
         for _cid, _c in valid_cards.items():
-            _cu = _fuse_date_and_mtime(_c.opt("updated") or _c.opt("created"), _c.path)
+            _cu = _fuse_date_and_mtime(_c.opt("updated") or _c.opt("created"), getattr(_c, "path", None))
             card_updated_map[_cid] = _cu
             cand_dates.append(_cu)
         for _d in decisions:
@@ -3656,7 +3739,7 @@ def _collect_repo_snapshot_impl(
                     "stream_id": stream_id,
                     "title": card.title,
                     "reasons": stale_reasons,
-                    "rel_path": _rel_display(card.path, root),
+                    "rel_path": _card_rel_display(card, root),
                 })
 
             awaiting_who = card.opt("awaiting")
@@ -3670,7 +3753,7 @@ def _collect_repo_snapshot_impl(
                     "title": card.title,
                     "awaiting": awaiting_who,
                     "question": question_txt or "",
-                    "rel_path": _rel_display(card.path, root),
+                    "rel_path": _card_rel_display(card, root),
                 })
 
             next_due = card.opt("next_due")
@@ -3691,7 +3774,7 @@ def _collect_repo_snapshot_impl(
                                 "pipeline_stage": card.opt("pipeline_stage") or "",
                                 "org": card.opt("org") or "",
                                 "contact": card.opt("contact") or "",
-                                "rel_path": _rel_display(card.path, root),
+                                "rel_path": _card_rel_display(card, root),
                             })
                     except ValueError:
                         pass
@@ -3762,7 +3845,11 @@ def _collect_repo_snapshot_impl(
                 card_comments = parse_card_comments(card.body)
                 card_history = _parse_card_history(card.body)
                 if not lite:
-                    full_card_md, _ = _safe_read_text(card.path, repo_root=root)
+                    _read_t = card.path if card.path is not None else getattr(card, "ref", None)
+                    if _read_t is not None:
+                        full_card_md, _ = _safe_read_text(_read_t, repo_root=root, viewer=eff_viewer)
+                    else:
+                        full_card_md = ""
             for h_idx, h_entry in enumerate(card_history):
                 if not h_entry.get("ts_utc"):
                     continue
@@ -3781,7 +3868,7 @@ def _collect_repo_snapshot_impl(
                     "title": f"{cid}: {card.title}",
                     "summary": h_entry.get("text", ""),
                     "status": card.status,
-                    "rel_path": _rel_display(card.path, root),
+                    "rel_path": _card_rel_display(card, root),
                     "private": item_private,
                 })
             card_is_bug = bool(epic_mod.is_bug_card(card))
@@ -3844,8 +3931,13 @@ def _collect_repo_snapshot_impl(
                 or card.meta.get("quarantine") is True
             )
             card_auto_dispatch = False if (stream_id == "inbox" or card_quarantined) else bool(card.meta.get("auto_dispatch", True))
-            card_path_str = str(card.path) if card.path.is_absolute() else str(card.path.resolve())
-            card_rel_path = _rel_display(card.path, root)
+            _c_path_obj = getattr(card, "path", None)
+            if _c_path_obj is not None:
+                card_path_str = str(_c_path_obj) if _c_path_obj.is_absolute() else str(_c_path_obj.resolve())
+                card_rel_path = _rel_display(_c_path_obj, root)
+            else:
+                card_rel_path = _card_rel_display(card, root)
+                card_path_str = str(root / card_rel_path) if card_rel_path else ""
             item_record = {
                 "uid": uid,
                 "id": cid,
@@ -3915,7 +4007,7 @@ def _collect_repo_snapshot_impl(
                 "next_due": next_due or "",
                 "external_refs": card.lst("external_refs"),
                 "epic_num": epic_num_val,
-                "updated_at": card_updated_map.get(cid) or _fuse_date_and_mtime(card.opt("updated") or card.opt("created"), card.path),
+                "updated_at": card_updated_map.get(cid) or _fuse_date_and_mtime(card.opt("updated") or card.opt("created"), getattr(card, "path", None)),
                 "created_at": card_created_at,
                 "claimed_at": card_claimed_at,
                 "declared_updated_at": card_declared_updated_at,
@@ -4957,20 +5049,6 @@ def _collect_repo_snapshot_impl(
         _cit["stalled"] = _stalled_val
 
     owner_inbox_out.sort(key=lambda e: (e.get("status") != "pending", e.get("id", "")), reverse=False)
-    snap_mount_id = str(getattr(cs, "DEFAULT_MOUNT", "default"))
-    snap_backend_id = str(getattr(cs, "DEFAULT_BACKEND", "git_plain"))
-    snap_mount_count = 1
-    try:
-        _snap_reg = cs.StoreRegistry.for_repo(root, config=repo_full_cfg)
-        _snap_mounts = list(_snap_reg.list_mounts())
-        if _snap_mounts:
-            snap_mount_count = len(_snap_mounts)
-        _default_prov = _snap_reg.get_provider(snap_mount_id)
-        if _default_prov is not None:
-            snap_mount_id = str(getattr(_default_prov, "mount_id", None) or snap_mount_id)
-            snap_backend_id = str(_default_prov.capabilities().backend_id)
-    except Exception:  # noqa: BLE001
-        pass
     digest_payload = json.dumps(
         {
             "mount_id": snap_mount_id,
@@ -5102,7 +5180,9 @@ def _collect_repo_snapshot_impl(
                 _sig = _inspect.signature(_hooks.site_snapshot)
                 _mod_kwargs: dict[str, Any] = {}
                 if "exclude_private" in _sig.parameters:
-                    _mod_kwargs["exclude_private"] = exclude_private
+                    _mod_kwargs["exclude_private"] = (
+                        explicit_exclude_private if "viewer" in _sig.parameters else exclude_private
+                    )
                 if "viewer" in _sig.parameters:
                     _mod_kwargs["viewer"] = eff_viewer
                 proj = _hooks.site_snapshot(root, **_mod_kwargs)
@@ -5137,12 +5217,12 @@ def collect_chronology(
         requested_scopes=scopes,
         default_exclude_private=False,
     )
-    eff_exclude_private = eff_viewer.is_static_export or eff_viewer.visible.issubset({cs.SCOPE_PUBLIC})
+    eff_exclude_private = eff_viewer.is_static_export or not eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE)
     snap = collect_repo_snapshot(
         repo_root,
         config_path=config_path,
         extra_streams_path=extra_streams_path,
-        exclude_private=eff_exclude_private,
+        exclude_private=None,
         viewer=eff_viewer,
         epic_mod=epic_mod,
         lite=False,

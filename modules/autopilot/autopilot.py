@@ -6977,7 +6977,8 @@ def _site_snapshot_reporting_summary(
             since="24h",
             history=5,
             include_markdown=False,
-            exclude_private=eff_excl_binary,
+            exclude_private=bool(exclude_private),
+            viewer=viewer,
             repo_config=repo_config,
         )
     except (cns_autopilot_kernel.AutopilotKernelError, cns_config.SwarmCNSConfigError) as exc:
@@ -7064,7 +7065,7 @@ def site_snapshot(
     rep_summary = _site_snapshot_reporting_summary(
         root,
         repo_config=rc,
-        exclude_private=eff_excl_binary,
+        exclude_private=bool(exclude_private),
         viewer=viewer,
     )
     rep_brk = rep_summary.get("breakers") if isinstance(rep_summary.get("breakers"), Mapping) else {}

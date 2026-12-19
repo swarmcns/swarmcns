@@ -38,9 +38,14 @@ def register_cli(subparsers: Any, common_parent: Any) -> None:
     autopilot.register_cli(subparsers, common_parent)
 
 
-def site_snapshot(repo_root: Any, *, exclude_private: bool = False) -> dict[str, Any]:
+def site_snapshot(
+    repo_root: Any,
+    *,
+    exclude_private: bool = False,
+    viewer: Any = None,
+) -> dict[str, Any]:
     """Return JSON-primitive Dashboard projection under ``snapshot['modules']['autopilot']``."""
-    return autopilot.site_snapshot(repo_root, exclude_private=exclude_private)
+    return autopilot.site_snapshot(repo_root, exclude_private=exclude_private, viewer=viewer)
 
 
 dispatch_epic = autopilot.dispatch_epic

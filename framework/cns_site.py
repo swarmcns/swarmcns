@@ -3864,7 +3864,8 @@ def _collect_autopilot_report_payload(
         history=history,
         epic=epic_id,
         include_markdown=include_markdown,
-        exclude_private=excl_priv,
+        exclude_private=bool(exclude_private is True),
+        viewer=eff_v,
         repo_config=site_repo_cfg,
         live_state=live_state,
     )
@@ -4406,7 +4407,7 @@ def _collect_autopilot_status_payload(
             history=10,
             include_markdown=False,
             site_repo_cfg=site_repo_cfg_for_rep,
-            exclude_private=excl_priv,
+            exclude_private=bool(exclude_private is True),
             viewer=_eff_v,
             live_state={
                 "kill_switch_active": bool(kill_switch.get("active", False)),
@@ -9795,12 +9796,13 @@ def create_live_server(
                 if resolved is None:
                     return
                 req_viewer, _req_excl = resolved
-                eff_bin_excl = bool(req_viewer.is_static_export or not req_viewer.can_see("local_private"))
+                raw_ep = (qs.get("exclude_private") or [""])[0].strip().lower()
+                explicit_excl = bool(ctx.exclude_private or raw_ep in ("1", "true", "yes", "on"))
                 chron = streams.collect_chronology(
                     ctx.repo_root,
                     config_path=ctx.config_path,
                     extra_streams_path=ctx.extra_streams_path,
-                    exclude_private=eff_bin_excl,
+                    exclude_private=explicit_excl,
                     viewer=req_viewer,
                     epic_mod=epic_mod,
                     include_board=True,
@@ -10835,9 +10837,11 @@ def create_live_server(
                 resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
                 if resolved is None:
                     return
-                req_viewer, req_excl = resolved
+                req_viewer, _req_excl = resolved
+                raw_ep = (qs.get("exclude_private") or [""])[0].strip().lower()
+                explicit_excl = bool(target_ctx.exclude_private or raw_ep in ("1", "true", "yes", "on"))
                 ap_payload = _collect_autopilot_status_payload(
-                    target_ctx, exclude_private=req_excl, viewer=req_viewer
+                    target_ctx, exclude_private=explicit_excl, viewer=req_viewer
                 )
                 self._send_json(200, ap_payload, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                 return
@@ -10853,7 +10857,9 @@ def create_live_server(
                 resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
                 if resolved is None:
                     return
-                req_viewer, req_excl = resolved
+                req_viewer, _req_excl = resolved
+                raw_ep = (qs.get("exclude_private") or [""])[0].strip().lower()
+                explicit_excl = bool(target_ctx.exclude_private or raw_ep in ("1", "true", "yes", "on"))
                 since_arg = (qs.get("since") or ["24h"])[0].strip() or "24h"
                 raw_hist = (qs.get("history") or ["10"])[0].strip()
                 try:
@@ -10875,7 +10881,7 @@ def create_live_server(
                         history=hist_val,
                         epic_id=epic_arg,
                         include_markdown=inc_md,
-                        exclude_private=req_excl,
+                        exclude_private=explicit_excl,
                         viewer=req_viewer,
                     )
                 except ValueError as exc:
