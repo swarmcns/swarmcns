@@ -171,23 +171,32 @@ def test_p1_r31_1_repro2a_repo_default_scope_mount_vault_blocks_local_private(tm
         visible=frozenset({"public", "repo_private", "local_private", "mount:vault", "mount:other"}),
     )
 
+    # Under Round-36 P1-R36-4, root storage.default_scope: mount:vault does NOT apply to _LOCAL_PRIVATE_PREFIXES
+    # (`.cns-local/streams/EPIC_003_LPE`), which stays local_private for local_cli, whereas non-local-private
+    # `EPIC_001_PUB/S2-SIDECAR-LP` and `EPIC_006_MNT/S1-MNT` collide with mount:vault and remain blocked for ALL viewers.
     sr_cli = cns_recall.search_cards_index(repo_c, viewer=v_cli, refresh=True)
-    assert sr_cli.get("matches") == [], f"local_cli saw cards under mount:vault repo floor: {sr_cli['matches']}"
-    assert sr_cli.get("indexed_cards") == 0
+    cli_uids = {m["uid"] for m in sr_cli.get("matches", [])}
+    assert "EPIC_001_PUB/S2-SIDECAR-LP" not in cli_uids
+    assert "EPIC_001_PUB/S1-PUB" not in cli_uids
+    assert "EPIC_006_MNT/S1-MNT" not in cli_uids
+    assert "EPIC_003_LPE/S1-LPE" in cli_uids
 
     act_cli = cns_recall.get_today_activity(repo_c, since="2020-01-01", viewer=v_cli, refresh=True)
-    assert act_cli.get("items") == [], f"local_cli saw activity under mount:vault repo floor: {act_cli['items']}"
-    assert act_cli.get("indexed_cards") == 0
+    act_cli_uids = {item["uid"] for item in act_cli.get("items", [])}
+    assert "EPIC_001_PUB/S2-SIDECAR-LP" not in act_cli_uids
+    assert "EPIC_006_MNT/S1-MNT" not in act_cli_uids
 
     ep_cli = cns_recall.list_epics_index(repo_c, viewer=v_cli, refresh=True)
-    assert ep_cli.get("epics") == [], f"local_cli saw epics under mount:vault repo floor: {ep_cli['epics']}"
-    assert ep_cli.get("indexed_cards") == 0
+    ep_cli_ids = {e["epic_id"] for e in ep_cli.get("epics", [])}
+    assert "EPIC_001_PUB" not in ep_cli_ids
+    assert "EPIC_006_MNT" not in ep_cli_ids
+    assert "EPIC_003_LPE" in ep_cli_ids
 
-    # Even v_all must not see incomparable local_private cards/epics under mount:vault floor.
+    # Even v_all must not see incomparable non-local-private local_private sidecar cards under mount:vault floor.
     sr_all = cns_recall.search_cards_index(repo_c, viewer=v_all, refresh=False)
     all_uids = {m["uid"] for m in sr_all.get("matches", [])}
     assert "EPIC_001_PUB/S2-SIDECAR-LP" not in all_uids
-    assert "EPIC_003_LPE/S1-LPE" not in all_uids
+    assert "EPIC_003_LPE/S1-LPE" in all_uids
     # Public card EPIC_001_PUB/S1-PUB is clamped up to mount:vault and visible to v_mnt.
     sr_mnt = cns_recall.search_cards_index(repo_c, viewer=v_mnt, refresh=False)
     mnt_uids = {m["uid"]: m["scope_id"] for m in sr_mnt.get("matches", [])}
@@ -218,12 +227,11 @@ def test_p1_r31_1_repro2b_refresh_false_live_guard_blocks_mount_conflict(tmp_pat
     act = cns_recall.get_today_activity(repo, since="2020-01-01", viewer=v_vault, refresh=False)
     act_uids = {item["uid"] for item in act.get("items", [])}
     assert "EPIC_006_MNT/S1-MNT" not in act_uids
-    assert "EPIC_003_LPE/S1-LPE" not in act_uids
+    assert "EPIC_001_PUB/S2-SIDECAR-LP" not in act_uids
 
     ep = cns_recall.list_epics_index(repo, viewer=v_vault, refresh=False)
     ep_ids = {e["epic_id"] for e in ep.get("epics", [])}
     assert "EPIC_006_MNT" not in ep_ids
-    assert "EPIC_003_LPE" not in ep_ids
 
     # Direct resolver unit check
     live_smap, _live_sok, live_reg, live_mounts_ok, has_non_pub = cns_recall._load_live_card_index_scope_guards(repo)

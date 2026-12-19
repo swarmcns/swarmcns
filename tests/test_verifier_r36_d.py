@@ -191,13 +191,6 @@ def test_p1_r36_4_mcp_local_private_prefixes_exempt_from_root_vault_default_scop
         assert ("V1-VLT" in rd_ids) is expect_vault, (viewer.viewer_id, rd_ids)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Out-of-scope framework/streams.py:4433-4448 (collect_repo_snapshot) still applies root "
-        "storage.default_scope: mount:vault onto _LOCAL_PRIVATE_PREFIXES and drops them for local_cli."
-    ),
-)
 def test_p1_r36_4_mcp_overview_local_cli_awaits_streams_py_fix(tmp_path: Path) -> None:
     """Consumer-path guard: _tool_overview for local_cli awaits streams.py local-private exemption."""
     repo = _make_vault_default_repo(tmp_path)
