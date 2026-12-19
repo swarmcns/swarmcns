@@ -487,6 +487,18 @@ def _is_git_tracked(root: Path, candidate: Path, *, store: Any = None) -> bool:
     except ValueError:
         return False
     try:
+        try:
+            import cns_worktree as _cns_wt
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_worktree as _cns_wt  # type: ignore[no-redef]
+    except ImportError:
+        return False
+    try:
+        if _cns_wt.resolve_git_common_dir(root) is None:
+            return False
+    except Exception:
+        return False
+    try:
         proc = subprocess.run(
             ["git", "-C", str(root), "ls-files", "--error-unmatch", "--", rel],
             capture_output=True,

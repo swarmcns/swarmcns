@@ -359,6 +359,18 @@ def _list_git_tags(repo_root: Path) -> set[str]:
     """Return exact set of git tags via ``git tag --list`` (no shell, no untrusted args)."""
     resolved = repo_root.expanduser().resolve()
     try:
+        try:
+            import cns_worktree as _cns_wt
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_worktree as _cns_wt  # type: ignore[no-redef]
+    except ImportError:
+        return set()
+    try:
+        if _cns_wt.resolve_git_common_dir(resolved) is None:
+            return set()
+    except Exception:
+        return set()
+    try:
         proc = subprocess.run(
             ["git", "-C", str(resolved), "tag", "--list"],
             capture_output=True,

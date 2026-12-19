@@ -171,6 +171,18 @@ def _list_git_tags(root: Path, *, store: Any = None) -> set[str]:
     if not (root / ".git").exists():
         return set()
     try:
+        try:
+            import cns_worktree as _cns_wt
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_worktree as _cns_wt  # type: ignore[no-redef]
+    except ImportError:
+        return set()
+    try:
+        if _cns_wt.resolve_git_common_dir(root) is None:
+            return set()
+    except Exception:
+        return set()
+    try:
         proc = subprocess.run(
             ["git", "-C", str(root), "tag", "--list"],
             capture_output=True,

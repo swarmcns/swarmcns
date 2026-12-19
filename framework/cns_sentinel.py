@@ -111,9 +111,22 @@ def _detect_git_head(repo_root: Path | str, *, store: Any = None) -> str:
                 return ""
         except Exception:
             return ""
+    resolved_root = Path(repo_root).expanduser().resolve()
+    try:
+        try:
+            import cns_worktree as _cns_wt
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_worktree as _cns_wt  # type: ignore[no-redef]
+    except ImportError:
+        return ""
+    try:
+        if _cns_wt.resolve_git_common_dir(resolved_root) is None:
+            return ""
+    except Exception:
+        return ""
     try:
         proc = subprocess.run(
-            ["git", "-C", str(Path(repo_root).expanduser().resolve()), "rev-parse", "HEAD"],
+            ["git", "-C", str(resolved_root), "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
             timeout=5,

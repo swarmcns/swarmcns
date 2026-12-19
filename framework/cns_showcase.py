@@ -58,6 +58,18 @@ def _git_short_sha(path: Path, repo_root: Path | None) -> str:
     except ValueError:
         return ""
     try:
+        try:
+            import cns_worktree as _cns_wt
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_worktree as _cns_wt  # type: ignore[no-redef]
+    except ImportError:
+        return ""
+    try:
+        if _cns_wt.resolve_git_common_dir(repo_root) is None:
+            return ""
+    except Exception:
+        return ""
+    try:
         proc = subprocess.run(
             ["git", "-C", str(repo_root), "log", "-n", "1", "--format=%h", "--", rel],
             capture_output=True,

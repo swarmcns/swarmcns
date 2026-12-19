@@ -1279,11 +1279,14 @@ def _collect_safe_yaml_files(root: Path, *rel_parts: str) -> list[Path]:
 
 
 def _has_local_git_root(root: Path) -> bool:
-    """Return True iff ``root / '.git'`` exists directly (prevents walking up to parent/host repo)."""
+    """Return True iff ``root / '.git'`` exists and resolves to a non-``$HOME`` Git repo."""
     try:
         os.lstat(root / ".git")
-        return True
     except OSError:
+        return False
+    try:
+        return cns_worktree.resolve_git_common_dir(root) is not None
+    except Exception:
         return False
 
 
@@ -2067,14 +2070,18 @@ def _scan_finops_hygiene_doc15(
     applied: list[str] = []
 
     doc15_local_dir_name = cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local").name
-    ls_proc = subprocess.run(
-        ["git", "-C", str(root), "ls-files", "--", *FINOPS_LOCAL_FILES],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
+    ls_proc = (
+        subprocess.run(
+            ["git", "-C", str(root), "ls-files", "--", *FINOPS_LOCAL_FILES],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if _has_local_git_root(root)
+        else None
     )
-    if ls_proc.returncode == 0:
+    if ls_proc is not None and ls_proc.returncode == 0:
         tracked = [ln.strip() for ln in ls_proc.stdout.splitlines() if ln.strip()]
         if tracked:
             tracked_dir_hint = ".eos-local/" if all(p.startswith(".eos-local/") for p in tracked) else f"{doc15_local_dir_name}/"

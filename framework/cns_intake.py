@@ -1852,6 +1852,19 @@ def _assert_safe_bridge_config_path(
             supports_git = bool(eff_store_cfg.capabilities().supports_git_history)
             if supports_git:
                 try:
+                    try:
+                        import cns_worktree as _cns_wt
+                    except ImportError:  # pragma: no cover - package-relative fallback
+                        from . import cns_worktree as _cns_wt  # type: ignore[no-redef]
+                except ImportError:
+                    supports_git = False
+                else:
+                    try:
+                        supports_git = _cns_wt.resolve_git_common_dir(r_root) is not None
+                    except Exception:
+                        supports_git = False
+            if supports_git:
+                try:
                     rel = resolved.relative_to(r_root).as_posix()
                     proc = subprocess.run(
                         ["git", "-C", str(r_root), "ls-files", "--error-unmatch", "--", rel],
