@@ -8753,6 +8753,41 @@ def _resolve_reflex_epic_scope(
     return ep.root
 
 
+def _strip_reflex_target_prefixes(val: str) -> str:
+    cur = str(val or "").strip()
+    changed = True
+    while changed:
+        changed = False
+        for pfx in ("wake_on:", "board:", "card:"):
+            if cur.startswith(pfx):
+                cur = cur[len(pfx) :]
+                changed = True
+    return cur
+
+
+def _is_reflex_key_out_of_scope(
+    key: Any,
+    oos_epic_names: set[str],
+    oos_rel_prefixes: list[str],
+    oos_card_uids: set[str],
+    oos_only_card_ids: set[str],
+) -> bool:
+    raw = str(key or "").strip()
+    if not raw:
+        return False
+    for part in (raw, *raw.split("::")):
+        cleaned = _strip_reflex_target_prefixes(part)
+        if not cleaned:
+            continue
+        if cleaned in oos_card_uids or cleaned in oos_epic_names:
+            return True
+        if _text_mentions_out_of_scope_card(
+            cleaned, oos_epic_names, oos_rel_prefixes, oos_card_uids, oos_only_card_ids
+        ):
+            return True
+    return False
+
+
 def _sanitize_reflex_items_list(
     server: "EosMcpServer",
     items: list[dict[str, Any]],
@@ -8761,11 +8796,69 @@ def _sanitize_reflex_items_list(
     sec_ctx: dict[str, Any],
     private_epic_names: set[str],
     private_rel_prefixes: list[str],
+    oos_epic_names: set[str] | None = None,
+    oos_rel_prefixes: list[str] | None = None,
+    oos_card_uids: set[str] | None = None,
+    oos_only_card_ids: set[str] | None = None,
+    viewer: Any = None,
+    use_binary_priv_sets: bool | None = None,
 ) -> list[dict[str, Any]]:
+    filt_ep_names = set(private_epic_names) | set(oos_epic_names or ())
+    filt_rel_prefixes = list(dict.fromkeys([*private_rel_prefixes, *(oos_rel_prefixes or ())]))
+    filt_card_uids = set(oos_card_uids or ())
+    filt_only_cids = set(oos_only_card_ids or ())
+    eff_binary_priv = bool(exclude_private) if use_binary_priv_sets is None else bool(use_binary_priv_sets)
+    need_oos_filter = bool(
+        eff_binary_priv or filt_ep_names or filt_rel_prefixes or filt_card_uids or filt_only_cids
+    )
+    can_see_lp = True if viewer is None else bool(viewer.can_see("local_private"))
+    _id_fields = (
+        "target_key",
+        "hop_key",
+        "card_hop_key",
+        "dedup_key",
+        "chain_id",
+        "card_uid",
+        "epic_id",
+        "epic",
+        "card_id",
+        "card",
+    )
     out: list[dict[str, Any]] = []
     for item in items:
         if not isinstance(item, dict):
             continue
+        item_scope = str(item.get("scope_id") or "").strip()
+        if viewer is not None and item_scope and not viewer.can_see(item_scope):
+            continue
+        if eff_binary_priv and bool(item.get("private", False)):
+            continue
+        if need_oos_filter:
+            drop_item = False
+            for fk in _id_fields:
+                fval = item.get(fk)
+                if fval and _is_reflex_key_out_of_scope(
+                    fval, filt_ep_names, filt_rel_prefixes, filt_card_uids, filt_only_cids
+                ):
+                    drop_item = True
+                    break
+            if not drop_item:
+                for txt_key in ("summary", "title", "reason", "message"):
+                    tval = item.get(txt_key)
+                    if isinstance(tval, str) and tval and _text_mentions_out_of_scope_card(
+                        tval, filt_ep_names, filt_rel_prefixes, filt_card_uids, filt_only_cids
+                    ):
+                        drop_item = True
+                        break
+            if drop_item:
+                continue
+        if bool(item.get("private", False)) and not can_see_lp:
+            ep_a = str(item.get("epic_id") or item.get("epic") or "").strip()
+            cid_a = str(item.get("card_id") or item.get("card") or "").strip()
+            uid_a = str(item.get("card_uid") or "").strip() or (f"{ep_a}/{cid_a}" if ep_a and cid_a else "")
+            tk_a = _strip_reflex_target_prefixes(str(item.get("target_key") or ""))
+            if not (uid_a or ("/" in tk_a)):
+                continue
         row = dict(item)
         author = str(row.get("author") or row.get("from_agent") or "")
         tier = (
@@ -8778,10 +8871,15 @@ def _sanitize_reflex_items_list(
         for txt_key in ("summary", "title", "reason", "message"):
             if isinstance(row.get(txt_key), str) and row[txt_key]:
                 val = (
-                    _scrub_private_refs(
-                        row[txt_key], server.repo_root, private_epic_names, private_rel_prefixes
+                    _scrub_oos_text(
+                        row[txt_key],
+                        server.repo_root,
+                        filt_ep_names,
+                        filt_rel_prefixes,
+                        filt_card_uids,
+                        filt_only_cids,
                     )
-                    if exclude_private
+                    if need_oos_filter
                     else row[txt_key]
                 )
                 if tier != "local_self":
@@ -8801,10 +8899,31 @@ def _tool_reflex_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
     epic_root = _resolve_reflex_epic_scope(server, epic_arg, exclude_private=exclude_private)
 
     eff_viewer_rx = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    rx_has_isolated = _viewer_has_isolated_scope(eff_viewer_rx)
+    use_binary_priv_sets = bool(exclude_private and not rx_has_isolated)
+    oos_ep_names, oos_rel_prefixes, oos_card_uids, oos_only_cids = _collect_out_of_scope_for_viewer(
+        server.repo_root, eff_viewer_rx
+    )
+    private_epic_names, private_rel_prefixes, private_epic_dirs = (
+        _collect_private_epic_scope(server.repo_root) if use_binary_priv_sets else (set(), [], [])
+    )
+    private_card_uids, private_only_cids = (
+        _collect_private_card_scope(server.repo_root, private_epic_names, private_rel_prefixes, private_epic_dirs)
+        if use_binary_priv_sets
+        else (set(), set())
+    )
+    filt_ep_names = set(oos_ep_names) | set(private_epic_names)
+    filt_rel_prefixes = list(dict.fromkeys([*oos_rel_prefixes, *private_rel_prefixes]))
+    filt_card_uids = set(oos_card_uids) | set(private_card_uids)
+    filt_only_cids = set(oos_only_cids) | set(private_only_cids)
+    need_rx_filter = bool(
+        use_binary_priv_sets or filt_ep_names or filt_rel_prefixes or filt_card_uids or filt_only_cids
+    )
+
     status_res = _call_with_optional_viewer(
         cns_reflex.get_reflex_status,
         server.repo_root,
-        exclude_private=exclude_private,
+        exclude_private=use_binary_priv_sets,
         viewer=eff_viewer_rx,
     )
     budget_band = cns_device.get_current_budget_band(server.repo_root, repo_config=sec_ctx["cfg"])
@@ -8814,16 +8933,12 @@ def _tool_reflex_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
         server.repo_root,
         epic_dir=epic_root,
         dry_run=True,
-        exclude_private=exclude_private,
+        exclude_private=use_binary_priv_sets,
         budget_band=str(budget_band.get("spend_band") or "green"),
         kill_switch_active=bool(budget_band.get("kill_switch_active", False)),
         board_paused=bool(ctrl.get("paused", False)),
         trust_tier="local_self" if not sec_ctx["multi_user"] else "verified_peer",
         viewer=eff_viewer_rx,
-    )
-
-    private_epic_names, private_rel_prefixes, _ = (
-        _collect_private_epic_scope(server.repo_root) if exclude_private else (set(), [], [])
     )
 
     def _sanitize_reflex_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -8834,13 +8949,45 @@ def _tool_reflex_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
             sec_ctx=sec_ctx,
             private_epic_names=private_epic_names,
             private_rel_prefixes=private_rel_prefixes,
+            oos_epic_names=filt_ep_names,
+            oos_rel_prefixes=filt_rel_prefixes,
+            oos_card_uids=filt_card_uids,
+            oos_only_card_ids=filt_only_cids,
+            viewer=eff_viewer_rx,
+            use_binary_priv_sets=use_binary_priv_sets,
         )
 
-    wake_recs = _sanitize_reflex_items(list(eval_res.get("wake_recommendations") or []))
-    recent_events = _sanitize_reflex_items(list(status_res.get("recent_events") or []))
+    def _filter_reflex_map(raw_map: Any) -> dict[str, Any]:
+        if not isinstance(raw_map, Mapping):
+            return {}
+        if not need_rx_filter:
+            return dict(raw_map)
+        return {
+            k: v
+            for k, v in raw_map.items()
+            if not _is_reflex_key_out_of_scope(
+                k, filt_ep_names, filt_rel_prefixes, filt_card_uids, filt_only_cids
+            )
+        }
+
+    sidecar_corrupt = bool(status_res.get("sidecar_corrupt", False))
+    if sidecar_corrupt:
+        hop_counts_out: dict[str, Any] = {}
+        last_fired_out: dict[str, Any] = {}
+        recent_events: list[dict[str, Any]] = []
+        wake_recs: list[dict[str, Any]] = []
+        dedup_count_out = 0
+    else:
+        raw_recent = list(status_res.get("recent_events") or [])
+        recent_events = _sanitize_reflex_items(raw_recent)
+        dropped_recent = max(0, len(raw_recent) - len(recent_events))
+        dedup_count_out = max(0, int(status_res.get("dedup_history_count") or 0) - dropped_recent)
+        hop_counts_out = _filter_reflex_map(status_res.get("hop_counts"))
+        last_fired_out = _filter_reflex_map(status_res.get("last_fired_at"))
+        wake_recs = _sanitize_reflex_items(list(eval_res.get("wake_recommendations") or []))
 
     payload: dict[str, Any] = {
-        "ok": bool(status_res.get("ok", True)) and bool(eval_res.get("ok", True)),
+        "ok": bool(status_res.get("ok", True)) and bool(eval_res.get("ok", True)) and not sidecar_corrupt,
         "dry_run": True,
         "exclude_private": exclude_private,
         "gate_verdict": gate_verdict,
@@ -8856,9 +9003,9 @@ def _tool_reflex_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
         "state_corrupt": bool(status_res.get("state_corrupt")),
         "state_mode_ok": bool(status_res.get("state_mode_ok")),
         "config": status_res.get("config"),
-        "hop_counts": status_res.get("hop_counts"),
-        "last_fired_at": status_res.get("last_fired_at"),
-        "dedup_history_count": int(status_res.get("dedup_history_count") or 0),
+        "hop_counts": hop_counts_out,
+        "last_fired_at": last_fired_out,
+        "dedup_history_count": dedup_count_out,
         "counters": status_res.get("counters"),
         "rules": status_res.get("rules"),
         "recent_events": recent_events,
@@ -8867,7 +9014,7 @@ def _tool_reflex_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
         "config_warnings": status_res.get("config_warnings"),
     }
     if include_events:
-        payload["events"] = _sanitize_reflex_items(list(eval_res.get("events") or []))
+        payload["events"] = [] if sidecar_corrupt else _sanitize_reflex_items(list(eval_res.get("events") or []))
     if any(r.get("peer_cannot_authorize_execution") for r in wake_recs + recent_events):
         payload["peer_cannot_authorize_execution"] = True
     return _scrub_host_paths_obj(payload, server.repo_root)
