@@ -1,0 +1,154 @@
+"""Regression tests for Verifier Round-23 finding P1-R23-1 (framework/cns_recall.py)."""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+FW = ROOT / "framework"
+for _p in (str(FW), str(ROOT / "tests")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import cns_recall  # noqa: E402
+import cns_recall_shards  # noqa: E402
+import cns_storage  # noqa: E402
+import cns_storage_git  # noqa: E402
+from test_verifier_r12_v260_b import _make_r12_b_repo  # noqa: E402
+
+
+def _recall_body_blob(payload: dict[str, Any]) -> str:
+    return json.dumps({k: v for k, v in payload.items() if k != "query"})
+
+
+def test_p1_r23_1_derive_scope_id_and_ledger_fail_closed_on_unknown_visibility() -> None:
+    """Unknown non-empty visibility strings MUST fail closed to local_private."""
+    assert cns_recall._derive_scope_id(visibility="") == cns_storage.SCOPE_PUBLIC
+    assert cns_recall._derive_scope_id(visibility=None) == cns_storage.SCOPE_PUBLIC
+    assert cns_recall._derive_scope_id(visibility="public") == cns_storage.SCOPE_PUBLIC
+    assert cns_recall._derive_scope_id(visibility="repo_private") == cns_storage.SCOPE_REPO_PRIVATE
+    assert cns_recall._derive_scope_id(visibility="tracked") == cns_storage.SCOPE_REPO_PRIVATE
+    assert cns_recall._derive_scope_id(visibility="local_private") == cns_storage.SCOPE_LOCAL_PRIVATE
+    assert cns_recall._derive_scope_id(visibility="private") == cns_storage.SCOPE_LOCAL_PRIVATE
+    assert cns_recall._derive_scope_id(visibility="mount:vault") == "mount:vault"
+
+    for unknown in ("internal", "confidential", "true", "secret", "restricted", "false"):
+        assert cns_recall._derive_scope_id(visibility=unknown, is_private=False) == cns_storage.SCOPE_LOCAL_PRIVATE
+        assert cns_recall._derive_ledger_entry_scope({"visibility": unknown}) == cns_storage.SCOPE_LOCAL_PRIVATE
+
+
+def test_p1_r23_1_unknown_and_duplicate_visibility_order_independent_in_corpus_and_shards(tmp_path: Path) -> None:
+    """Unknown & duplicate Visibility lines MUST fail closed to local_private in any order across corpus and shards."""
+    repo = _make_r12_b_repo(tmp_path)
+    dec_path = repo / "specs" / "EPIC_001_PUB" / "_cns" / "DECISIONS.md"
+    dec_path.write_text(
+        "# Decisions\n\n"
+        "## D-20261219-90 — Internal-only decision\n"
+        "- **Status:** active\n"
+        "- **Visibility:** internal\n"
+        "- **Rationale:** Secret token TOK_INT_90.\n\n"
+        "## D-20261219-91 — Duplicate internal then repo_private\n"
+        "- **Status:** active\n"
+        "- **Visibility:** internal\n"
+        "- **Visibility:** repo_private\n"
+        "- **Rationale:** Secret token TOK_INT_91.\n\n"
+        "## D-20261219-92 — Duplicate repo_private then internal\n"
+        "- **Status:** active\n"
+        "- **Visibility:** repo_private\n"
+        "- **Visibility:** internal\n"
+        "- **Rationale:** Secret token TOK_INT_92.\n\n"
+        "## D-20261219-93 — Authorized repo_private decision\n"
+        "- **Status:** active\n"
+        "- **Visibility:** repo_private\n"
+        "- **Rationale:** Allowed token TOK_RP_93.\n\n"
+        "## D-20261219-94 — Duplicate public then confidential\n"
+        "- **Status:** active\n"
+        "- **Visibility:** public\n"
+        "- **Visibility:** confidential\n"
+        "- **Rationale:** Secret token TOK_CONF_94.\n",
+        encoding="utf-8",
+    )
+
+    # Narrow DECISIONS.md to repo_private via sidecar to exercise repo_private shard isolation.
+    sc_dir = repo / ".cns-local"
+    sc_dir.mkdir(parents=True, exist_ok=True)
+    (sc_dir / "storage_scopes_default.json").write_text(
+        json.dumps({"specs/EPIC_001_PUB/_cns/DECISIONS.md": "repo_private"}),
+        encoding="utf-8",
+    )
+
+    v_pub = cns_storage.ViewerContext.public_only()
+    v_rp = cns_storage.ViewerContext.create(visible={"public", "repo_private"})
+    v_lp = cns_storage.ViewerContext.create(visible={"public", "repo_private", "local_private"})
+    v_all = cns_storage.ViewerContext.create(
+        visible={"public", "repo_private", "local_private", "mount:vault"}
+    )
+
+    # 1. Direct _SidecarNarrowingStoreWrapper.read must strip D-90/91/92/94 while keeping D-93.
+    reg = cns_storage.StoreRegistry.for_repo(repo)
+    gp = cns_storage_git.get_git_plain_store(repo)
+    wrapper = cns_recall._SidecarNarrowingStoreWrapper(
+        gp,
+        repo_root=repo,
+        mount_root_path=repo,
+        scope_map={"specs/EPIC_001_PUB/_cns/DECISIONS.md": "repo_private"},
+        sidecar_ok=True,
+        lattice=cns_storage.DEFAULT_SCOPE_LATTICE,
+    )
+    ref = cns_storage.ObjRef(
+        backend="git_plain",
+        mount=cns_storage.DEFAULT_MOUNT,
+        logical_key="specs/EPIC_001_PUB/_cns/DECISIONS.md",
+    )
+    res = wrapper.read(ref, viewer=v_rp)
+    assert isinstance(res, cns_storage.Readable)
+    body = res.content.decode("utf-8") if isinstance(res.content, bytes) else str(res.content)
+    assert "TOK_RP_93" in body
+    for leaked in ("TOK_INT_90", "TOK_INT_91", "TOK_INT_92", "TOK_CONF_94"):
+        assert leaked not in body
+
+    # 2. Explicit shard provider sync + query_recall(..., shard_provider=sp) must not leak to repo_private or public.
+    sp = cns_recall_shards.SqliteRecallShardProvider(repo)
+    cns_recall.sync_mounts_to_recall_shards(
+        reg,
+        sp,
+        viewer=v_all,
+        sidecar_map={"specs/EPIC_001_PUB/_cns/DECISIONS.md": "repo_private"},
+        sidecar_ok=True,
+    )
+    tok_to_dec = {
+        "TOK_INT_90": "decision:EPIC_001_PUB/D-20261219-90",
+        "TOK_INT_91": "decision:EPIC_001_PUB/D-20261219-91",
+        "TOK_INT_92": "decision:EPIC_001_PUB/D-20261219-92",
+        "TOK_CONF_94": "decision:EPIC_001_PUB/D-20261219-94",
+    }
+    for tok, dec_doc_id in tok_to_dec.items():
+        rp_hits = cns_recall.query_recall(repo, tok, viewer=v_rp, exclude_private=False, refresh=True, shard_provider=sp)
+        assert not (rp_hits.get("anchors") or []), f"{tok} leaked anchor to repo_private via shard_provider"
+        assert tok not in _recall_body_blob(rp_hits), f"{tok} leaked to repo_private via shard_provider"
+        pub_hits = cns_recall.query_recall(repo, tok, viewer=v_pub, exclude_private=False, refresh=False, shard_provider=sp)
+        assert not (pub_hits.get("anchors") or []), f"{tok} leaked anchor to public via shard_provider"
+        assert tok not in _recall_body_blob(pub_hits), f"{tok} leaked to public via shard_provider"
+
+    rp_allowed = cns_recall.query_recall(repo, "TOK_RP_93", viewer=v_rp, exclude_private=False, refresh=False, shard_provider=sp)
+    assert any(a.get("doc_id") == "decision:EPIC_001_PUB/D-20261219-93" or "DECISIONS.md" in str(a.get("doc_id", "")) for a in (rp_allowed.get("anchors") or []))
+
+    # 3. Standard query_recall (_collect_repo_corpus) must be order-independent for duplicate Visibility lines.
+    for tok, dec_doc_id in tok_to_dec.items():
+        rp_res = cns_recall.query_recall(repo, tok, viewer=v_rp, exclude_private=False, refresh=True)
+        assert not (rp_res.get("anchors") or []), f"{tok} leaked anchor to repo_private via corpus"
+        assert tok not in _recall_body_blob(rp_res), f"{tok} leaked to repo_private via corpus"
+        pub_res = cns_recall.query_recall(repo, tok, viewer=v_pub, exclude_private=False, refresh=False)
+        assert not (pub_res.get("anchors") or []), f"{tok} leaked anchor to public via corpus"
+        assert tok not in _recall_body_blob(pub_res), f"{tok} leaked to public via corpus"
+        lp_res = cns_recall.query_recall(repo, tok, viewer=v_lp, exclude_private=False, refresh=False)
+        lp_anchors = {a.get("doc_id"): a for a in (lp_res.get("anchors") or [])}
+        assert dec_doc_id in lp_anchors, f"{dec_doc_id} missing for authorized local_private viewer"
+        assert lp_anchors[dec_doc_id].get("scope_id") == cns_storage.SCOPE_LOCAL_PRIVATE
+
+    rp_ok = cns_recall.query_recall(repo, "TOK_RP_93", viewer=v_rp, exclude_private=False, refresh=False)
+    rp_anchors = {a.get("doc_id"): a for a in (rp_ok.get("anchors") or [])}
+    assert "decision:EPIC_001_PUB/D-20261219-93" in rp_anchors
+    assert rp_anchors["decision:EPIC_001_PUB/D-20261219-93"].get("scope_id") == cns_storage.SCOPE_REPO_PRIVATE

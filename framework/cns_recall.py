@@ -404,6 +404,8 @@ def _derive_scope_id(
         return cns_storage.SCOPE_REPO_PRIVATE
     if vis in ("local_private", "private"):
         return cns_storage.SCOPE_LOCAL_PRIVATE
+    if vis and vis != "public":
+        return cns_storage.SCOPE_LOCAL_PRIVATE
     if is_private:
         return cns_storage.SCOPE_LOCAL_PRIVATE
     return cns_storage.SCOPE_PUBLIC
@@ -1020,6 +1022,13 @@ class _SidecarNarrowingStoreWrapper:
                     for dp_val in dec_depts:
                         if cns_privacy.card_has_local_private_policy(
                             None, self._repo_root_res, department=dp_val, policy=policy
+                        ):
+                            has_lp = True
+                            break
+                if not has_lp:
+                    for vis_val in dec_vis_vals:
+                        if cns_privacy.card_has_local_private_policy(
+                            {"visibility": vis_val}, self._repo_root_res, policy=policy
                         ):
                             has_lp = True
                             break
@@ -3721,8 +3730,16 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                     for v in _dec_scalar_values(dec, k)
                 )
                 _dec_vis_fields = [v.lower() for v in _dec_scalar_values(dec, "visibility")]
-                _dec_vis_field = _dec_vis_fields[0] if _dec_vis_fields else ""
-                vis_raw = _dec_vis_field or (
+                _dec_vis_field_scopes = [
+                    _derive_scope_id(explicit_scope=None, visibility=vv, is_private=False)
+                    for vv in _dec_vis_fields
+                ]
+                _dec_vis_monotonic = (
+                    _clamp_monotonic_scope(*_dec_vis_field_scopes)
+                    if _dec_vis_field_scopes
+                    else ""
+                )
+                vis_raw = _dec_vis_monotonic or (
                     "private" if (ep_is_private or _dec_priv_flag) else "public"
                 )
                 dec_tags = _dec_tags_list(dec)
@@ -3748,6 +3765,12 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                             None, root, department=dp_v, policy=policy
                         )
                         for dp_v in dec_depts
+                    )
+                    or any(
+                        cns_privacy.card_has_local_private_policy(
+                            {"visibility": vv}, root, policy=policy
+                        )
+                        for vv in _dec_vis_fields
                     )
                 )
                 dec_matches_priv_policy = bool(
@@ -3838,10 +3861,6 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                     )
                 )
                 _dec_scope_fields = _dec_scalar_values(dec, "scope_id")
-                _dec_vis_field_scopes = [
-                    _derive_scope_id(explicit_scope=None, visibility=vv, is_private=False)
-                    for vv in _dec_vis_fields
-                ]
                 _dec_base_scope = _derive_scope_id(
                     explicit_scope=None,
                     visibility=vis_raw,
@@ -3859,7 +3878,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 )
                 if _dec_eff_scope != cns_storage.SCOPE_PUBLIC:
                     is_priv = True
-                    if vis_raw == "public":
+                    if vis_raw == "public" or _dec_eff_scope == cns_storage.SCOPE_LOCAL_PRIVATE:
                         vis_raw = _dec_eff_scope
                 meta_dict = {
                     "author": author,
