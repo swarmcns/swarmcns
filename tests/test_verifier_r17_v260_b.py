@@ -193,7 +193,9 @@ def test_p1_r17_1_auto_shards_cross_mount_meet_local_private(
         assert not is_err, pay
         assert "MNT_CROSS_MEET_SENTINEL_TOKEN" not in _recall_body_blob(pay), (narrow_rel, scopes)
 
-    # Viewer holding local_private AND mount:vault (and vault_b) can still see it as local_private.
+    # Under Round-30+ fail-closed conflict semantics, incomparable mount scopes
+    # (mount:vault vs mount:vault_b) MUST fail closed (_SCOPE_CONFLICT) instead of
+    # cross-routing into local_private, even for viewers holding every scope.
     all_res = cns_recall.query_recall(
         repo,
         "MNT_CROSS_MEET_SENTINEL_TOKEN",
@@ -203,10 +205,8 @@ def test_p1_r17_1_auto_shards_cross_mount_meet_local_private(
         exclude_private=False,
         refresh=True,
     )
-    assert "MNT_CROSS_MEET_SENTINEL_TOKEN" in _recall_body_blob(all_res)
-    for anc in all_res["anchors"]:
-        assert anc["scope_id"] == "local_private"
-        assert anc["is_private"] is True
+    assert "MNT_CROSS_MEET_SENTINEL_TOKEN" not in _recall_body_blob(all_res)
+    assert all_res["anchors"] == []
 
 
 def test_p1_r17_1_sync_mounts_and_explicit_shard_provider_enforce_live_sidecar(

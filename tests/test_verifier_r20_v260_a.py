@@ -152,12 +152,11 @@ def test_p1_r20_1_decisions_is_private_and_policy_tags_stream_stripped(tmp_path:
         assert secret_tok not in _recall_body_blob(mnt_leak)
         assert mnt_leak["anchors"] == []
 
-        # Individual decision rows are clamped to local_private (never leaked via vault ref blob).
-        lp_ok = cns_recall.query_recall(repo, secret_tok, viewer=v_lp_only, exclude_private=False, refresh=False)
-        assert secret_tok in _recall_body_blob(lp_ok)
-        lp_anchors = {a["doc_id"]: a["scope_id"] for a in lp_ok["anchors"]}
-        assert lp_anchors.get(dec_id) == "local_private"
-        assert not any(d.startswith("ref:cns://git_plain/vault/") for d in lp_anchors)
+        # Round-30+ fail-closed: conflicting local_private decision sections inside
+        # mount:vault MUST fail closed (_SCOPE_CONFLICT) instead of cross-routing to local_private.
+        lp_blocked = cns_recall.query_recall(repo, secret_tok, viewer=v_lp_only, exclude_private=False, refresh=False)
+        assert secret_tok not in _recall_body_blob(lp_blocked)
+        assert lp_blocked["anchors"] == []
 
     # Public default mount DECISIONS.md MUST keep D-11 and strip D-12 / D-13.
     pub_ok = cns_recall.query_recall(repo, tok_pub_keep, viewer=v_pub, refresh=False)

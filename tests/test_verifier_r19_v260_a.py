@@ -106,19 +106,14 @@ def test_p1_r19_1_decisions_strip_narrower_sections_no_vault_to_lp_leak(tmp_path
         assert tok_secret not in _recall_body_blob(mnt_leak)
         assert mnt_leak["anchors"] == []
 
-    # Per-decision rows for narrower sections remain indexed individually in local_private
-    # (never via the raw vault DECISIONS.md ref blob).
-    for tok_lp, dec_id in (
-        (tok_priv, "decision:EPIC_006_MNT/D-20261219-02"),
-        (tok_vb, "decision:EPIC_006_MNT/D-20261219-03"),
-    ):
-        lp_ok = cns_recall.query_recall(
+    # Round-30+ fail-closed: conflicting decision sections inside mount:vault
+    # fail closed (_SCOPE_CONFLICT) instead of cross-routing into local_private.
+    for tok_lp in (tok_priv, tok_vb):
+        lp_blocked = cns_recall.query_recall(
             repo, tok_lp, viewer=v_lp_only, exclude_private=False, refresh=False
         )
-        assert tok_lp in _recall_body_blob(lp_ok)
-        lp_ids = {a["doc_id"] for a in lp_ok["anchors"]}
-        assert dec_id in lp_ids
-        assert not any(d.startswith("ref:cns://git_plain/vault/") for d in lp_ids)
+        assert tok_lp not in _recall_body_blob(lp_blocked)
+        assert lp_blocked["anchors"] == []
 
 
 def test_p1_r19_1_decisions_second_sync_no_self_eviction_and_update_strips(tmp_path: Path) -> None:
@@ -276,19 +271,19 @@ def test_p1_r19_1_ingest_cross_bucket_redirect_never_self_evicts(
     )
     store = _DesyncStore()
     try:
+        # Round-30+ fail-closed: incomparable list_scope vs read_scope conflicts
+        # are rejected instead of cross-routing across buckets.
         r1 = cns_recall_shards.ingest_store_into_shards(store, provider, viewer=viewer)
-        assert r1["ingested"] == 1
+        assert r1["ingested"] == 0
         assert r1["evicted"] == 0
         h1 = cns_recall_shards.query_visible_shards(provider, viewer, "DESYNC_REDIRECT_SENTINEL_881")
-        assert len(h1["results"]) == 1
-        assert h1["results"][0]["scope_id"] == read_scope
+        assert h1["results"] == []
 
         r2 = cns_recall_shards.ingest_store_into_shards(store, provider, viewer=viewer)
+        assert r2["ingested"] == 0
         assert r2["evicted"] == 0
-        assert r2["skipped_unchanged"] == 1
         h2 = cns_recall_shards.query_visible_shards(provider, viewer, "DESYNC_REDIRECT_SENTINEL_881")
-        assert len(h2["results"]) == 1
-        assert h2["results"][0]["scope_id"] == read_scope
+        assert h2["results"] == []
     finally:
         provider.close_all()
 

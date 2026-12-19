@@ -174,8 +174,10 @@ def test_p1_r18_1_decisions_unlock_fallback_clamps_locked_scope_and_fields(
     )
     assert sentinel_fm not in _recall_body_blob(pub_res)
     assert _read_doc_row(repo, "decision:EPIC_001_PUB/D-20261219-02") == ("mount:vault", 1)
-    assert _read_doc_row(repo, "decision:EPIC_006_MNT/D-20261219-03") == ("local_private", 1)
-    assert _read_doc_row(repo, "decision:EPIC_006_MNT/D-20261219-04") == ("local_private", 1)
+    # Round-30+ fail-closed: incomparable decision overrides inside mount:vault
+    # conflict (_SCOPE_CONFLICT) and are omitted instead of routed to local_private.
+    assert _read_doc_row(repo, "decision:EPIC_006_MNT/D-20261219-03") is None
+    assert _read_doc_row(repo, "decision:EPIC_006_MNT/D-20261219-04") is None
 
     vault_res = cns_recall.query_recall(
         repo,
@@ -202,7 +204,8 @@ def test_p1_r18_1_decisions_unlock_fallback_clamps_locked_scope_and_fields(
             exclude_private=False,
             refresh=False,
         )
-        assert tok in _recall_body_blob(lp_ok)
+        assert tok not in _recall_body_blob(lp_ok)
+        assert lp_ok["anchors"] == []
 
 
 def test_p1_r18_1_epic_frontmatter_and_mount_floor_on_specs_and_epic_index(tmp_path: Path) -> None:
@@ -374,7 +377,7 @@ def test_p1_r18_1_sidecar_scope_for_rel_ancestor_walk_unit() -> None:
     )
     assert (
         cns_recall._sidecar_scope_for_rel("specs/EPIC_005_DUAL/005_000_DUAL_MASTER.md", smap)
-        == "local_private"
+        == cns_recall._SCOPE_CONFLICT
     )
     assert cns_recall._sidecar_scope_for_rel("_cns/work/S1.md", smap) == "repo_private"
     # Sibling public epic MUST NOT inherit root _cns/EPIC.md or other epics' sidecars.
@@ -467,5 +470,5 @@ def test_p1_r18_1_epic_root_spec_sidecar_narrowing_refresh_true_and_false(
                 exclude_private=False,
                 refresh=True,
             )
-            assert mnt_sentinel in _recall_body_blob(mnt_lp)
-            assert all(a["scope_id"] == "local_private" and a["is_private"] is True for a in mnt_lp["anchors"])
+            assert mnt_sentinel not in _recall_body_blob(mnt_lp)
+            assert mnt_lp["anchors"] == []

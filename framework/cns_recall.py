@@ -684,14 +684,20 @@ def _load_sidecar_scope_map_fail_closed(root: Path) -> tuple[dict[str, str], boo
             for k, v in raw_map.items():
                 if not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip():
                     return {}, False
-                clean_k = k.replace("\\", "/").lstrip("/")
+                clean_k = k.replace("\\", "/").strip("/")
                 if not clean_k:
                     return {}, False
                 norm_v = cns_storage.normalize_scope_id(v)
+                if not cns_storage.is_valid_scope_id(norm_v):
+                    return {}, False
                 prev = merged.get(clean_k)
-                merged[clean_k] = (
-                    _cs_git._more_restrictive_scope(prev, norm_v) if prev is not None else norm_v
-                )
+                if prev is None:
+                    merged[clean_k] = norm_v
+                elif prev == _SCOPE_CONFLICT:
+                    continue
+                else:
+                    clamped = _clamp_scope_with_floor_or_none(prev, norm_v)
+                    merged[clean_k] = _SCOPE_CONFLICT if clamped is None else clamped
         return merged, True
     except Exception:
         return {}, False
@@ -1082,6 +1088,7 @@ class _SidecarNarrowingStoreWrapper:
                         ep_meta_dir_name=None,
                         registry=None,
                         policy=self._get_policy(),
+                        mount_scope_floor=self._scope_floor,
                     )
                 except Exception:  # noqa: BLE001
                     sc_val = cns_storage.SCOPE_LOCAL_PRIVATE
@@ -1145,18 +1152,17 @@ class _SidecarNarrowingStoreWrapper:
         entry_ref: cns_storage.ObjRef | None = None,
         viewer: cns_storage.ViewerContext | None = None,
     ) -> str:
-        if eff_sc not in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE):
-            return eff_sc
+        # Always check epic-floor and explicit frontmatter conflicts even when
+        # eff_sc is already local_private or isolated, because GitPlainStore
+        # collapses incomparable (default_scope/epic, fm) pairs to local_private.
         ep_sc = self._epic_policy_scope_for_key(clean_k)
         if ep_sc is not None:
             if ep_sc == _SCOPE_CONFLICT:
                 return _SCOPE_CONFLICT
-            clamped_ep = _clamp_scope_with_floor_or_none(eff_sc, ep_sc)
+            clamped_ep = _clamp_scope_with_floor_or_none(eff_sc, ep_sc, self._lattice)
             if clamped_ep is None:
                 return _SCOPE_CONFLICT
             eff_sc = clamped_ep
-            if eff_sc not in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE):
-                return eff_sc
         clean_k_low = clean_k.lower()
         is_decisions = clean_k_low == "decisions.md" or clean_k_low.endswith("/decisions.md")
         is_md = is_decisions or clean_k_low.endswith((".md", ".markdown"))
@@ -1197,7 +1203,11 @@ class _SidecarNarrowingStoreWrapper:
             )
             eff_sc = clamped_exc if clamped_exc is not None else _SCOPE_CONFLICT
         except Exception:  # noqa: BLE001
-            eff_sc = cns_storage.SCOPE_LOCAL_PRIVATE
+            eff_sc = (
+                cns_storage.SCOPE_LOCAL_PRIVATE
+                if eff_sc in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE)
+                else _SCOPE_CONFLICT
+            )
         return eff_sc
 
     def _get_policy(self) -> dict[str, Any]:
@@ -1286,7 +1296,7 @@ class _SidecarNarrowingStoreWrapper:
         return res
 
     def _decision_section_effective_scope(self, section_lines: list[str], doc_sc: str) -> str:
-        cands: list[str] = [doc_sc]
+        cands: list[str] = []
         in_fence = False
         pending_key: str | None = None
         saw_tag_bullet = False
@@ -1376,15 +1386,18 @@ class _SidecarNarrowingStoreWrapper:
                 pending_key = None
                 saw_tag_bullet = False
 
-        pre_sc = _clamp_many_scopes_or_none(*cands, lattice=self._lattice)
-        if pre_sc is None:
-            return cns_storage.SCOPE_LOCAL_PRIVATE
-        if pre_sc == _SCOPE_CONFLICT:
+        # Evaluate policy tags/streams/departments on the section's OWN intrinsic
+        # scope first so explicit section scope_id: mount:vault + Tags: crm stays
+        # mount:vault while unmarked policy-tagged/local-stream sections inside a
+        # mount:vault file clamp to local_private and then conflict with doc_sc.
+        sec_sc = _clamp_many_scopes_or_none(*cands, lattice=self._lattice) if cands else None
+        if sec_sc == _SCOPE_CONFLICT:
             return _SCOPE_CONFLICT
-        if pre_sc not in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE):
-            return pre_sc
-        eff_sc = pre_sc
-        if dec_tags or dec_streams or dec_depts or dec_vis_vals:
+        sec_eff: str | None = sec_sc
+        if (
+            sec_sc is None
+            or sec_sc in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE)
+        ) and (dec_tags or dec_streams or dec_depts or dec_vis_vals):
             try:
                 policy = self._get_policy()
                 # Evaluate every seen stream/department/visibility value monotonically so
@@ -1418,51 +1431,67 @@ class _SidecarNarrowingStoreWrapper:
                             has_lp = True
                             break
                 if has_lp:
-                    return cns_storage.SCOPE_LOCAL_PRIVATE
-                has_rp = bool(
-                    dec_tags
-                    and cns_privacy.card_matches_private_policy(
-                        tags=dec_tags,
-                        policy=policy,
-                        repo_root=self._repo_root_res,
+                    sec_eff = cns_storage.SCOPE_LOCAL_PRIVATE
+                else:
+                    has_rp = bool(
+                        dec_tags
+                        and cns_privacy.card_matches_private_policy(
+                            tags=dec_tags,
+                            policy=policy,
+                            repo_root=self._repo_root_res,
+                        )
                     )
-                )
-                if not has_rp:
-                    for st_val in dec_streams:
-                        if cns_privacy.card_matches_private_policy(
-                            stream_id=st_val,
-                            policy=policy,
-                            repo_root=self._repo_root_res,
-                        ):
-                            has_rp = True
-                            break
-                if not has_rp:
-                    for dp_val in dec_depts:
-                        if cns_privacy.card_matches_private_policy(
-                            department=dp_val,
-                            policy=policy,
-                            repo_root=self._repo_root_res,
-                        ):
-                            has_rp = True
-                            break
-                if not has_rp:
-                    for vis_val in dec_vis_vals:
-                        if _is_valid_isolated_scope(vis_val):
-                            continue
-                        if cns_privacy.card_matches_private_policy(
-                            visibility=vis_val,
-                            policy=policy,
-                            repo_root=self._repo_root_res,
-                        ):
-                            has_rp = True
-                            break
-                if has_rp:
-                    clamped_rp = _clamp_scope_with_floor_or_none(
-                        eff_sc, cns_storage.SCOPE_REPO_PRIVATE, self._lattice
-                    )
-                    return clamped_rp if clamped_rp is not None else _SCOPE_CONFLICT
+                    if not has_rp:
+                        for st_val in dec_streams:
+                            if cns_privacy.card_matches_private_policy(
+                                stream_id=st_val,
+                                policy=policy,
+                                repo_root=self._repo_root_res,
+                            ):
+                                has_rp = True
+                                break
+                    if not has_rp:
+                        for dp_val in dec_depts:
+                            if cns_privacy.card_matches_private_policy(
+                                department=dp_val,
+                                policy=policy,
+                                repo_root=self._repo_root_res,
+                            ):
+                                has_rp = True
+                                break
+                    if not has_rp:
+                        for vis_val in dec_vis_vals:
+                            if _is_valid_isolated_scope(vis_val):
+                                continue
+                            if cns_privacy.card_matches_private_policy(
+                                visibility=vis_val,
+                                policy=policy,
+                                repo_root=self._repo_root_res,
+                            ):
+                                has_rp = True
+                                break
+                    if has_rp:
+                        clamped_rp = _clamp_scope_with_floor_or_none(
+                            sec_sc or cns_storage.SCOPE_PUBLIC,
+                            cns_storage.SCOPE_REPO_PRIVATE,
+                            self._lattice,
+                        )
+                        if clamped_rp is None:
+                            return _SCOPE_CONFLICT
+                        sec_eff = clamped_rp
             except Exception:  # noqa: BLE001 — fail closed on privacy policy errors
-                return cns_storage.SCOPE_LOCAL_PRIVATE
+                return (
+                    cns_storage.SCOPE_LOCAL_PRIVATE
+                    if doc_sc in (
+                        cns_storage.SCOPE_PUBLIC,
+                        cns_storage.SCOPE_REPO_PRIVATE,
+                        cns_storage.SCOPE_LOCAL_PRIVATE,
+                    )
+                    else _SCOPE_CONFLICT
+                )
+        eff_sc = _clamp_many_scopes_or_none(doc_sc, sec_eff, lattice=self._lattice)
+        if eff_sc is None:
+            return cns_storage.SCOPE_LOCAL_PRIVATE
         return eff_sc
 
     def _strip_narrower_decision_sections(self, raw_text: str, doc_sc: str) -> str:
@@ -1597,10 +1626,7 @@ class _SidecarNarrowingStoreWrapper:
                         scope_id=cns_storage.SCOPE_LOCAL_PRIVATE,
                         reason="sidecar_scope_narrowed",
                     )
-            elif is_md and eff_sc in (
-                cns_storage.SCOPE_PUBLIC,
-                cns_storage.SCOPE_REPO_PRIVATE,
-            ):
+            elif is_md:
                 try:
                     raw_md_txt = (
                         res.content.decode(res.encoding or "utf-8", errors="replace")
@@ -1610,10 +1636,7 @@ class _SidecarNarrowingStoreWrapper:
                 except Exception:  # noqa: BLE001
                     raw_md_txt = ""
                 eff_sc = self._narrow_policy_scope(clean_k, eff_sc, raw_text=raw_md_txt)
-            elif eff_sc in (
-                cns_storage.SCOPE_PUBLIC,
-                cns_storage.SCOPE_REPO_PRIVATE,
-            ):
+            else:
                 eff_sc = self._narrow_policy_scope(clean_k, eff_sc)
             if eff_sc == _SCOPE_CONFLICT:
                 return cns_storage.Locked(
@@ -1808,11 +1831,19 @@ def _open_local_scope_lookup_for_indexer(root: Path) -> tuple[Any, Any, dict[str
                 else:
                     raw_map = dict(prov._load_scope_map_locked())
                 for k, v in raw_map.items():
-                    ck = str(k).replace("\\", "/").lstrip("/")
+                    ck = str(k).replace("\\", "/").strip("/")
                     if ck:
                         nv = cns_storage.normalize_scope_id(v)
+                        if not cns_storage.is_valid_scope_id(nv):
+                            return reg, prov, {}, is_gp, False
                         prev = smap.get(ck)
-                        smap[ck] = _clamp_monotonic_scope(prev, nv) if prev is not None else nv
+                        if prev is None:
+                            smap[ck] = nv
+                        elif prev == _SCOPE_CONFLICT:
+                            continue
+                        else:
+                            clamped = _clamp_scope_with_floor_or_none(prev, nv)
+                            smap[ck] = _SCOPE_CONFLICT if clamped is None else clamped
             except Exception:
                 return reg, prov, {}, is_gp, False
         return reg, prov, smap, is_gp, sidecar_ok
@@ -2052,6 +2083,7 @@ def _epic_frontmatter_and_mount_scope(
     ep_meta_dir_name: str | None = None,
     registry: Any = None,
     policy: Mapping[str, Any] | None = None,
+    mount_scope_floor: str | None = None,
 ) -> str | None:
     """Return epic scope floor from ``EPIC.md`` frontmatter and mount ``default_scope``.
 
@@ -2062,6 +2094,10 @@ def _epic_frontmatter_and_mount_scope(
     mount_sc = _mount_default_scope_for_path(registry, ep_root)
     if mount_sc == _SCOPE_CONFLICT:
         return _SCOPE_CONFLICT
+    if mount_scope_floor:
+        mount_sc = _clamp_many_scopes_or_none(mount_sc, mount_scope_floor)
+        if mount_sc == _SCOPE_CONFLICT:
+            return _SCOPE_CONFLICT
     if mount_sc:
         candidates.append(mount_sc)
 
@@ -2162,6 +2198,9 @@ def _epic_frontmatter_and_mount_scope(
                         if extra_sc:
                             candidates.append(extra_sc)
                         if (
+                            mount_sc is None
+                            or mount_sc in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE)
+                        ) and (
                             extra_sc is None
                             or extra_sc in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE)
                         ) and (
@@ -3579,7 +3618,87 @@ def _collect_private_scope(repo_root: Path) -> tuple[dict[str, Any], set[str], l
     except Exception:  # noqa: BLE001
         priv_names, priv_rels, priv_dirs_list = set(), [], []
     priv_dirs = {Path(os.path.realpath(str(p))) for p in priv_dirs_list}
-    return policy, set(priv_names), list(priv_rels), priv_dirs, all_streams
+    # cns_mcp._collect_private_epic_scope does not account for storage.default_scope /
+    # mount-inherited isolated scopes when classifying tags:[crm] epics, which can add
+    # an isolated repo_private epic into priv_names/priv_rels/priv_dirs and falsely
+    # collide into _SCOPE_CONFLICT. Exclude only epics whose mount/EPIC.md/sidecar
+    # scope is unambiguously isolated and that are not under a local_private path or
+    # local_private stream.
+    out_names = set(priv_names)
+    out_rels = list(priv_rels)
+    out_dirs = set(priv_dirs)
+    if out_dirs:
+        try:
+            _sc_reg, _sc_prov, _sc_map, _is_gp, _sc_ok = _open_local_scope_lookup_for_indexer(root)
+            if _sc_ok and _sc_reg is not None:
+                _core = (
+                    cns_storage.SCOPE_PUBLIC,
+                    cns_storage.SCOPE_REPO_PRIVATE,
+                    cns_storage.SCOPE_LOCAL_PRIVATE,
+                )
+                _priv_root_norm = cns_board.normalize_owned_path(
+                    str(policy.get("private_storage_root") or cns_privacy.DEFAULT_PRIVATE_STORAGE_ROOT)
+                )
+                _lp_prefixes = [
+                    p
+                    for p in (
+                        _priv_root_norm,
+                        ".cns-local/streams",
+                        ".cns-local/private",
+                        ".eos-local/streams",
+                        ".eos-local/private",
+                        "internal/founder-private",
+                    )
+                    if p
+                ]
+                _real_root = Path(os.path.realpath(str(root)))
+                _iso_rels: set[str] = set()
+                _iso_names: set[str] = set()
+                _iso_dirs: set[Path] = set()
+                for _ep_d in list(out_dirs):
+                    try:
+                        _ep_rel = _ep_d.relative_to(_real_root).as_posix()
+                    except ValueError:
+                        continue
+                    _ep_rel_norm = cns_board.normalize_owned_path(_ep_rel)
+                    if any(_ep_rel_norm == p or _ep_rel_norm.startswith(p + "/") for p in _lp_prefixes):
+                        continue
+                    _owning_st = cns_privacy._resolve_stream_for_epic(_ep_d, _real_root, all_streams)
+                    _st_vis = str(
+                        (_owning_st or {}).get("_normalized_visibility")
+                        or (_owning_st or {}).get("visibility")
+                        or ""
+                    ).strip().lower()
+                    if bool((_owning_st or {}).get("private")) or _st_vis in ("private", "local_private"):
+                        continue
+                    if cns_privacy.is_epic_in_private_stream(
+                        _real_root, _ep_d, policy=policy, configured_streams=all_streams
+                    ):
+                        continue
+                    _ep_fm_sc = _epic_frontmatter_and_mount_scope(
+                        _real_root, _ep_d, registry=_sc_reg, policy=policy
+                    )
+                    _ep_side_sc = _sidecar_scope_for_epic(_ep_rel, _sc_map) if _is_gp else None
+                    _eff_ep_sc = _clamp_many_scopes_or_none(_ep_fm_sc, _ep_side_sc)
+                    if (
+                        _eff_ep_sc
+                        and _eff_ep_sc != _SCOPE_CONFLICT
+                        and _eff_ep_sc not in _core
+                        and cns_storage.is_valid_scope_id(_eff_ep_sc)
+                    ):
+                        _iso_dirs.add(_ep_d)
+                        _iso_rels.add(_ep_rel_norm)
+                        _iso_names.add(_ep_d.name)
+                        _iso_names.add(cns_config.epic_display_name(_ep_d))
+                if _iso_dirs:
+                    out_dirs -= _iso_dirs
+                    out_names -= _iso_names
+                    out_rels = [
+                        r for r in out_rels if cns_board.normalize_owned_path(str(r)) not in _iso_rels
+                    ]
+        except Exception:  # noqa: BLE001 — fail closed: retain original private scope sets
+            pass
+    return policy, out_names, out_rels, out_dirs, all_streams
 
 
 def _rel_matches_private_prefixes(rel_path: str, priv_prefixes: list[str], policy: dict[str, Any]) -> bool:
@@ -4448,23 +4567,29 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                     visibility=vis_raw,
                     is_private=bool(is_priv_non_policy),
                 )
+                _dec_self_scope = _clamp_many_scopes_or_none(
+                    *_dec_scope_fields,
+                    *_dec_vis_field_scopes,
+                    cns_storage.SCOPE_LOCAL_PRIVATE if _dec_priv_flag else None,
+                )
+                if _dec_self_scope == _SCOPE_CONFLICT:
+                    continue
+                if (
+                    _dec_self_scope is None
+                    or _dec_self_scope in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE)
+                ) and (dec_has_lp_policy or dec_matches_priv_policy):
+                    _dec_self_scope = cns_storage.SCOPE_LOCAL_PRIVATE
                 _dec_eff_scope = _clamp_many_scopes_or_none(
                     _ep_scope_id,
                     _dec_locked_sc,
                     _dec_file_fm_scope,
-                    *_dec_scope_fields,
-                    *_dec_vis_field_scopes,
-                    cns_storage.SCOPE_LOCAL_PRIVATE if _dec_priv_flag else None,
+                    _dec_self_scope,
                     _dec_base_scope,
                     _dec_sidecar_scope,
                     _dec_mount_scope,
                 )
                 if _dec_eff_scope is None or _dec_eff_scope == _SCOPE_CONFLICT:
                     continue
-                if _dec_eff_scope in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE) and (
-                    dec_has_lp_policy or dec_matches_priv_policy
-                ):
-                    _dec_eff_scope = cns_storage.SCOPE_LOCAL_PRIVATE
                 if _dec_eff_scope != cns_storage.SCOPE_PUBLIC:
                     is_priv = True
                     if vis_raw == "public" or _dec_eff_scope == cns_storage.SCOPE_LOCAL_PRIVATE:
@@ -4612,12 +4737,14 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
             if _md_vis_iso
             else fm_meta
         )
-        is_priv = bool(
+        is_priv_non_policy = bool(
             ep_priv_owner
             or stream_privacy_by_rel.get(rel_path, False)
             or _is_private_or_repo_private_visibility(vis_raw)
             or _rel_matches_private_prefixes(rel_path, priv_rels, policy)
-            or cns_privacy.card_matches_private_policy(
+        )
+        _md_pol_priv = bool(
+            cns_privacy.card_matches_private_policy(
                 visibility=None if _md_vis_iso else vis_raw,
                 stream_id=str(fm_meta.get("stream") or "") or None,
                 tags=tags,
@@ -4626,6 +4753,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 repo_root=root,
             )
         )
+        is_priv = bool(is_priv_non_policy or _md_pol_priv)
         raw_status = str(fm_meta.get("status") or "").strip().lower()
         rel_parts = Path(rel_path).parts
         if not raw_status:
@@ -4695,7 +4823,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
             _derive_scope_id(
                 explicit_scope=fm_meta.get("scope_id"),
                 visibility=vis_raw,
-                is_private=bool(is_priv),
+                is_private=bool(is_priv_non_policy),
             ),
             _md_raw_fm_scope,
         )
@@ -4709,13 +4837,16 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
         _md_eff_scope = _clamp_scope_with_floor_or_none(_md_doc_scope, _md_floor_scope)
         if _md_eff_scope is None:
             return
-        if _md_eff_scope in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE) and _meta_has_local_private_policy(
-            fm_meta,
-            root,
-            tags=tags,
-            stream_id=str(fm_meta.get("stream") or "") or None,
-            department=str(fm_meta.get("department") or "") or None,
-            policy=policy,
+        if _md_eff_scope in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE) and (
+            _md_pol_priv
+            or _meta_has_local_private_policy(
+                fm_meta,
+                root,
+                tags=tags,
+                stream_id=str(fm_meta.get("stream") or "") or None,
+                department=str(fm_meta.get("department") or "") or None,
+                policy=policy,
+            )
         ):
             _md_eff_scope = cns_storage.SCOPE_LOCAL_PRIVATE
         if _md_eff_scope != cns_storage.SCOPE_PUBLIC:
