@@ -748,24 +748,40 @@ def _read_yaml_mapping(
         path_obj = Path(path)
         if path_obj.is_file():
             resolved_p = path_obj.resolve()
+            root_res = Path(repo_root).expanduser().resolve() if repo_root is not None else None
             use_supplied_posix = False
             if store is not None and _is_posix_store(store, repo_root):
                 base_root = (
                     getattr(store, "mount_root", None)
                     or getattr(store, "repo_root", None)
-                    or repo_root
+                    or root_res
                 )
-                if base_root is not None and resolved_p.is_relative_to(Path(base_root).resolve()):
-                    use_supplied_posix = True
+                if base_root is not None:
+                    base_res = Path(base_root).resolve()
+                    if resolved_p.is_relative_to(base_res) and (
+                        root_res is None or root_res.is_relative_to(base_res)
+                    ):
+                        use_supplied_posix = True
             if use_supplied_posix:
                 provider, ref = _resolve_store_and_ref(
                     resolved_p,
                     store=store,
-                    repo_root=repo_root,
+                    repo_root=root_res,
+                    for_write=False,
+                )
+            elif root_res is not None and resolved_p.is_relative_to(root_res):
+                posix_store = _git_plain_store_cls()(root_res)
+                provider, ref = _resolve_store_and_ref(
+                    resolved_p,
+                    store=posix_store,
+                    repo_root=root_res,
                     for_write=False,
                 )
             else:
-                posix_store = _git_plain_store_cls()(resolved_p.parent)
+                posix_store = _git_plain_store_cls()(
+                    resolved_p.parent,
+                    default_scope=cs.SCOPE_LOCAL_PRIVATE,
+                )
                 provider, ref = _resolve_store_and_ref(
                     resolved_p,
                     store=posix_store,
@@ -1115,7 +1131,7 @@ def load_routing_config(
             acc["sources"].append(str(checked_cp))
             _merge_yaml_doc_into_routing(
                 acc,
-                _read_yaml_mapping(checked_cp, label="explicit cns_routing.yaml", store=store, viewer=viewer, repo_root=checked_cp.parent),
+                _read_yaml_mapping(checked_cp, label="explicit cns_routing.yaml", store=store, viewer=viewer, repo_root=root),
                 repo_root=root,
                 source=str(checked_cp),
             )
@@ -1142,7 +1158,7 @@ def load_routing_config(
         b_path = Path(bridge_path_str)
         if b_path.is_file():
             acc["sources"].append(str(b_path))
-            b_doc = _read_yaml_mapping(b_path, label="inbox_bridge.yaml", store=store, viewer=viewer, repo_root=b_path.parent)
+            b_doc = _read_yaml_mapping(b_path, label="inbox_bridge.yaml", store=store, viewer=viewer, repo_root=root)
             _merge_yaml_doc_into_routing(acc, b_doc, repo_root=root, source=str(b_path))
         else:
             rel_bp: str | None = None

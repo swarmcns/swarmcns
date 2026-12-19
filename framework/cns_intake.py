@@ -1966,15 +1966,34 @@ def load_inbox_bridge_config(
                 return defaults
             raise
         if is_cfg_file:
-            if store is not None and checked.is_relative_to(root) and _is_posix_store(store, root):
+            resolved_cfg = checked.resolve()
+            in_repo = resolved_cfg.is_relative_to(root)
+            use_supplied_posix = False
+            if store is not None and in_repo and _is_posix_store(store, root):
+                base_root = (
+                    getattr(store, "mount_root", None)
+                    or getattr(store, "repo_root", None)
+                    or root
+                )
+                base_res = Path(base_root).resolve()
+                if resolved_cfg.is_relative_to(base_res) and root.is_relative_to(base_res):
+                    use_supplied_posix = True
+            if use_supplied_posix:
                 cfg_store = store
                 cfg_root = root
+            elif in_repo:
+                cfg_store = _git_plain_store_cls()(root)
+                cfg_root = root
             else:
-                cfg_store = _git_plain_store_cls()(checked.parent)
-                cfg_root = checked.parent
+                cs_cfg = _storage_spi()
+                cfg_store = _git_plain_store_cls()(
+                    resolved_cfg.parent,
+                    default_scope=cs_cfg.SCOPE_LOCAL_PRIVATE,
+                )
+                cfg_root = resolved_cfg.parent
             try:
                 raw_text = _spi_read_text(
-                    checked,
+                    resolved_cfg,
                     repo_root=cfg_root,
                     store=cfg_store,
                     viewer=viewer,
@@ -2713,15 +2732,33 @@ def sync_email_inbox(
             raise IntakeValidationError(f"{label} does not exist: {resolved}")
         return resolved
 
+    def _posix_input_store_and_root(target_file: Path) -> tuple[Any, Path]:
+        if target_file.is_relative_to(root):
+            return _git_plain_store_cls()(root), root
+        if any(
+            part.lower() in (".cns", ".eos") or part.lower().startswith((".cns-", ".eos-"))
+            for part in target_file.parts
+        ) or "/internal/private/" in target_file.as_posix().lower():
+            return (
+                _git_plain_store_cls()(
+                    target_file.parent,
+                    default_scope=cs.SCOPE_LOCAL_PRIVATE,
+                ),
+                target_file.parent,
+            )
+        return _git_plain_store_cls()(target_file.parent), target_file.parent
+
     if from_json is not None:
         jf = _safe_input_file(from_json, "from_json")
-        jf_store = _git_plain_store_cls()(jf.parent)
-        records.extend(_parse_json_records(_spi_read_text(jf, repo_root=jf.parent, store=jf_store)))
+        jf_store, jf_root = _posix_input_store_and_root(jf)
+        records.extend(
+            _parse_json_records(_spi_read_text(jf, repo_root=jf_root, store=jf_store, viewer=viewer))
+        )
     elif from_eml is not None:
         ef = _safe_input_file(from_eml, "from_eml")
-        ef_store = _git_plain_store_cls()(ef.parent)
+        ef_store, ef_root = _posix_input_store_and_root(ef)
         msg = email.message_from_bytes(
-            _spi_read_bytes(ef, repo_root=ef.parent, store=ef_store),
+            _spi_read_bytes(ef, repo_root=ef_root, store=ef_store, viewer=viewer),
             policy=email.policy.default,
         )
         records.append(_extract_email_message_record(msg))

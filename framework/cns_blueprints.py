@@ -205,6 +205,15 @@ def _resolve_store_and_ref(
     return reg.get_provider(ref.mount), ref
 
 
+def _git_plain_store_cls() -> Any:
+    """Return ``GitPlainStore`` class for reading local POSIX disk files under non-POSIX stores."""
+    try:
+        from cns_storage_git import GitPlainStore
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from .cns_storage_git import GitPlainStore  # type: ignore[no-redef]
+    return GitPlainStore
+
+
 def _read_text_spi(
     path: Path,
     *,
@@ -216,8 +225,77 @@ def _read_text_spi(
     cs = _storage_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
     eff_store, ref = _resolve_store_and_ref(path, root_dir=root_dir, store=store, for_write=False)
-    res = eff_store.read(ref, viewer=eff_viewer)
-    return cs.unwrap_readable(res).as_text()
+    try:
+        res = eff_store.read(ref, viewer=eff_viewer)
+        return cs.unwrap_readable(res).as_text()
+    except cs.ArtifactNotFoundError:
+        if store is not None or eff_store.capabilities().posix_path_backed:
+            raise
+        raw_p = Path(path)
+        if not raw_p.is_file():
+            raise
+        base_res = Path(root_dir).expanduser().resolve()
+        resolved_p = raw_p.resolve()
+        if resolved_p.is_relative_to(base_res):
+            posix_store = _git_plain_store_cls()(base_res)
+            posix_root = base_res
+        else:
+            posix_store = _git_plain_store_cls()(
+                resolved_p.parent,
+                default_scope=cs.SCOPE_LOCAL_PRIVATE,
+            )
+            posix_root = resolved_p.parent
+        _, posix_ref = _resolve_store_and_ref(
+            resolved_p,
+            root_dir=posix_root,
+            store=posix_store,
+            for_write=False,
+        )
+        return cs.unwrap_readable(posix_store.read(posix_ref, viewer=eff_viewer)).as_text()
+
+
+def _read_repo_config_text_spi(
+    path: Path,
+    *,
+    root_dir: Path,
+    store: Any = None,
+    viewer: Any = None,
+) -> str | None:
+    """Read a repo config/streams YAML via SPI, preferring POSIX disk when present.
+
+    When a POSIX file exists under a non-POSIX default backend (e.g. ``sqlite_local``),
+    reads via ``GitPlainStore(root_dir)`` so ``.cns-local/`` scope isolation stays enforced.
+    When absent on POSIX disk, falls back to the configured store and returns ``None`` if absent.
+    """
+    cs = _storage_spi()
+    rr = Path(root_dir).expanduser().resolve()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    if path.is_file():
+        resolved_p = path.resolve()
+        if store is not None and bool(store.capabilities().posix_path_backed):
+            eff_store = store
+            eff_root = rr
+        elif resolved_p.is_relative_to(rr):
+            eff_store = _git_plain_store_cls()(rr)
+            eff_root = rr
+        else:
+            eff_store = _git_plain_store_cls()(
+                resolved_p.parent,
+                default_scope=cs.SCOPE_LOCAL_PRIVATE,
+            )
+            eff_root = resolved_p.parent
+        return _read_text_spi(resolved_p, root_dir=eff_root, store=eff_store, viewer=eff_viewer)
+    eff_store = (
+        store
+        if store is not None
+        else cs.StoreRegistry.for_repo(rr).get_provider(cs.DEFAULT_MOUNT)
+    )
+    if eff_store.capabilities().posix_path_backed:
+        return None
+    try:
+        return _read_text_spi(path, root_dir=rr, store=eff_store, viewer=eff_viewer)
+    except cs.ArtifactNotFoundError:
+        return None
 
 
 def _load_yaml_file(path: Path, *, root_dir: Path) -> dict[str, Any]:
@@ -734,8 +812,9 @@ def enable_persona_template(
         raise BlueprintError(f"Refusing symlinked repo config: {cfg_path}")
 
     existing_cfg: dict[str, Any] = {}
-    if cfg_path.is_file():
-        loaded = cns_config.yaml_safe_load(_read_text_spi(cfg_path, root_dir=rr))
+    raw_cfg = _read_repo_config_text_spi(cfg_path, root_dir=rr)
+    if raw_cfg is not None:
+        loaded = cns_config.yaml_safe_load(raw_cfg)
         if isinstance(loaded, dict):
             existing_cfg = loaded
     raw_personas = existing_cfg.get("personas")
@@ -1664,14 +1743,31 @@ def _existing_card_ids_spi(
     return set(existing_cards.keys())
 
 
+def _is_truthy_flag(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        return val == 1
+    if isinstance(val, str):
+        return val.strip().lower() in ("true", "yes", "1")
+    return False
+
+
 def _card_scope_from_meta(parsed_fm: dict[str, Any]) -> str:
-    cs = _storage_spi()
-    raw_vis = str(parsed_fm.get("visibility") or "").strip().lower()
-    if raw_vis == "local_private" or parsed_fm.get("private") is True:
-        return cs.SCOPE_LOCAL_PRIVATE
-    if raw_vis in ("repo_private", "private"):
-        return cs.SCOPE_REPO_PRIVATE
-    return cs.SCOPE_PUBLIC
+    try:
+        import streams as _streams_mod
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import streams as _streams_mod  # type: ignore[no-redef]
+    is_priv = (
+        _is_truthy_flag(parsed_fm.get("private"))
+        or _is_truthy_flag(parsed_fm.get("is_private"))
+        or _is_truthy_flag(parsed_fm.get("local_private"))
+    )
+    return _streams_mod._derive_item_scope_id(
+        explicit_scope=parsed_fm.get("scope_id"),
+        visibility=parsed_fm.get("visibility"),
+        is_private=is_priv,
+    )
 
 
 def _write_plan_atomically(
@@ -1846,16 +1942,18 @@ def _plan_stream_presets(
         raise BlueprintError(f"Refusing symlinked local streams config: {local_cfg}")
 
     shared_doc: dict[str, Any] = {}
-    if shared_cfg.is_file():
-        loaded_shared = cns_config.yaml_safe_load(_read_text_spi(shared_cfg, root_dir=rr))
+    raw_shared = _read_repo_config_text_spi(shared_cfg, root_dir=rr)
+    if raw_shared is not None:
+        loaded_shared = cns_config.yaml_safe_load(raw_shared)
         if loaded_shared is not None:
             if not isinstance(loaded_shared, dict):
                 raise BlueprintError(f"Repo config {shared_cfg} must be a YAML mapping")
             shared_doc = dict(loaded_shared)
 
     local_doc: dict[str, Any] = {}
-    if local_cfg.is_file():
-        loaded_local = cns_config.yaml_safe_load(_read_text_spi(local_cfg, root_dir=rr))
+    raw_local = _read_repo_config_text_spi(local_cfg, root_dir=rr)
+    if raw_local is not None:
+        loaded_local = cns_config.yaml_safe_load(raw_local)
         if loaded_local is not None:
             if not isinstance(loaded_local, dict):
                 raise BlueprintError(f"Local streams config {local_cfg} must be a YAML mapping")
@@ -1872,8 +1970,9 @@ def _plan_stream_presets(
     for lf in cns_config._iter_local_stream_files(repo_root=rr):
         if lf.is_symlink():
             raise BlueprintError(f"Refusing symlinked local streams config: {lf}")
-        if lf.is_file():
-            loaded_lf = cns_config.yaml_safe_load(_read_text_spi(lf, root_dir=rr))
+        raw_lf = _read_repo_config_text_spi(lf, root_dir=rr)
+        if raw_lf is not None:
+            loaded_lf = cns_config.yaml_safe_load(raw_lf)
             if isinstance(loaded_lf, dict) and isinstance(loaded_lf.get("streams"), list):
                 for entry in loaded_lf["streams"]:
                     if isinstance(entry, dict) and entry.get("id"):
