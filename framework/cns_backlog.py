@@ -11,7 +11,7 @@ import contextlib
 import os
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 try:
     from _atomic import atomic_write_text
@@ -905,10 +905,17 @@ def _is_epic_in_private_partition(
             ):
                 return True
             if ep_root.is_relative_to(resolved_root):
-                rel_posix = ep_root.relative_to(resolved_root).as_posix().lower()
-                if rel_posix.startswith((".cns-local/", ".eos-local/", "internal/private/", "internal/founder-private/")):
+                rel_posix = ep_root.relative_to(resolved_root).as_posix()
+                rel_low = rel_posix.lower()
+                if rel_low.startswith((".cns-local/", ".eos-local/", ".cns-board/", ".eos-board/", ".cns-chat/", ".eos-chat/", "internal/private/", "internal/founder-private/")):
                     return True
-                return any(part in (".cns-local", ".eos-local", "founder-private") for part in ep_root.relative_to(resolved_root).parts)
+                try:
+                    import cns_storage_git as _cs_git_part
+                except ImportError:  # pragma: no cover - package-relative fallback
+                    from . import cns_storage_git as _cs_git_part
+                if _cs_git_part._is_local_private_rel(rel_posix):
+                    return True
+                return any(part in (".cns-local", ".eos-local", ".cns-board", ".eos-board", ".cns-chat", ".eos-chat", "founder-private") for part in ep_root.relative_to(resolved_root).parts)
             return False
         if cns_privacy.is_epic_meta_private(ep_root):
             return True
@@ -959,6 +966,127 @@ def _viewer_can_see_scope(viewer: Any, scope_id: str | None) -> bool:
     return bool(viewer.can_see(scope_id))
 
 
+def _normalize_sidecar_scope_map(
+    raw_map: Mapping[str, str] | None,
+    cs_git_mod: Any,
+) -> dict[str, str]:
+    """Normalize sidecar keys with ``.strip('/')`` and merge duplicates preserving ``_SCOPE_CONFLICT``."""
+    if not raw_map:
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw_map.items():
+        if not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip():
+            raise ValueError("Invalid sidecar scope entry")
+        norm_k = k.replace("\\", "/").strip("/")
+        if not norm_k:
+            raise ValueError("Empty sidecar scope key")
+        norm_v = _SCOPE_CONFLICT if v == _SCOPE_CONFLICT else cs_git_mod.normalize_scope_id(v)
+        prev = out.get(norm_k)
+        out[norm_k] = cs_git_mod._clamp_boundary_scope(prev, norm_v) if prev is not None else norm_v
+    return out
+
+
+def _mount_scope_floor_for_path(
+    target_path: Path,
+    mount_scope_roots: Sequence[tuple[Path, str]] | None,
+    *,
+    repo_root: Path | None,
+    cs_git_mod: Any,
+) -> str | None:
+    """Return boundary-clamped mount ``default_scope`` floor covering ``target_path``.
+
+    Skips root ``storage.default_scope`` entries (``mr == repo_root``) for
+    ``_is_local_private_rel`` paths (``.cns-local/``, ``.eos-local/``, ``.cns-board/``,
+    ``.eos-board/``, ``.cns-chat/``, ``.eos-chat/``, ``internal/private/``) and
+    ``internal/founder-private/``, preserving ``_SCOPE_CONFLICT`` across overlapping mounts.
+    """
+    if not mount_scope_roots:
+        return None
+    try:
+        tp_res = target_path.expanduser().resolve()
+    except OSError:
+        return _SCOPE_CONFLICT
+    repo_res: Path | None = None
+    if repo_root is not None:
+        try:
+            repo_res = Path(repo_root).expanduser().resolve()
+        except OSError:
+            return _SCOPE_CONFLICT
+    eff: str | None = None
+    for mr, m_scope in mount_scope_roots:
+        try:
+            mr_res = Path(mr).expanduser().resolve()
+        except OSError:
+            return _SCOPE_CONFLICT
+        if tp_res == mr_res or tp_res.is_relative_to(mr_res):
+            if repo_res is not None and mr_res == repo_res and tp_res.is_relative_to(repo_res):
+                rel_posix = tp_res.relative_to(repo_res).as_posix()
+                if cs_git_mod._is_local_private_rel(rel_posix) or rel_posix.startswith("internal/founder-private/") or rel_posix == "internal/founder-private":
+                    continue
+            norm_ms = _SCOPE_CONFLICT if m_scope == _SCOPE_CONFLICT else cs_git_mod.normalize_scope_id(m_scope)
+            eff = norm_ms if eff is None else cs_git_mod._clamp_boundary_scope(eff, norm_ms)
+    return eff
+
+
+def _sidecar_epic_scope_floor_strict(
+    epic: Any,
+    sidecar_map: Mapping[str, str] | None,
+    *,
+    repo_root: Path | None,
+    cs_git_mod: Any,
+) -> str | None:
+    """Clamp epic-level entries in ``sidecar_map`` preserving ``_SCOPE_CONFLICT``."""
+    if not sidecar_map or repo_root is None:
+        return None
+    rel_cands: list[str] = []
+    seen: set[str] = set()
+
+    def _add(rel_posix: str) -> None:
+        norm = rel_posix.replace("\\", "/").strip("/")
+        if norm and norm not in seen:
+            seen.add(norm)
+            rel_cands.append(norm)
+
+    try:
+        repo_res = Path(repo_root).expanduser().resolve()
+        ep_res = Path(epic.root).expanduser().resolve()
+        if ep_res.is_relative_to(repo_res):
+            ep_rel = ep_res.relative_to(repo_res).as_posix()
+            _add(ep_rel)
+            _add(f"{ep_rel}/_cns/EPIC.md")
+            _add(f"{ep_rel}/_eos/EPIC.md")
+            _add(f"{ep_rel}/EPIC.md")
+        meta_dir = getattr(epic, "meta_dir", getattr(epic, "eos", None))
+        if meta_dir is not None:
+            md_res = (Path(meta_dir) / "EPIC.md").expanduser().resolve()
+            if md_res.is_relative_to(repo_res):
+                _add(md_res.relative_to(repo_res).as_posix())
+    except OSError:
+        return _SCOPE_CONFLICT
+
+    eff: str | None = None
+    for cand in rel_cands:
+        vals: list[str] = []
+        v_hit = sidecar_map.get(cand)
+        if v_hit:
+            vals.append(v_hit)
+        if "/_cns/" in cand:
+            v_alt = sidecar_map.get(cand.replace("/_cns/", "/_eos/", 1))
+            if v_alt:
+                vals.append(v_alt)
+        elif "/_eos/" in cand:
+            v_alt = sidecar_map.get(cand.replace("/_eos/", "/_cns/", 1))
+            if v_alt:
+                vals.append(v_alt)
+        for raw_v in vals:
+            try:
+                norm_v = _SCOPE_CONFLICT if raw_v == _SCOPE_CONFLICT else cs_git_mod.normalize_scope_id(raw_v)
+            except Exception:  # noqa: BLE001 — fail closed on invalid sidecar scope token
+                return _SCOPE_CONFLICT
+            eff = norm_v if eff is None else cs_git_mod._clamp_boundary_scope(eff, norm_v)
+    return eff
+
+
 def _resolve_epic_effective_scope(
     epic: Any,
     ep_meta: dict[str, Any],
@@ -967,15 +1095,54 @@ def _resolve_epic_effective_scope(
     policy: dict[str, Any] | None = None,
     configured_streams: list[dict[str, Any]] | None = None,
     streams_mod: Any = None,
+    mount_scope_roots: Sequence[tuple[Path, str]] | None = None,
+    mount_scope_ok: bool | None = None,
+    sidecar_map: Mapping[str, str] | None = None,
+    sidecar_failed: bool = False,
 ) -> tuple[bool, str]:
-    """Return ``(ep_is_local_private, ep_scope_id)`` including EPIC.md and owning stream visibility."""
+    """Return ``(ep_is_local_private, ep_scope_id)`` including EPIC.md, owning stream, mounts, and sidecar."""
+    if sidecar_failed or mount_scope_ok is False:
+        return True, _SCOPE_CONFLICT
     if streams_mod is None:
         try:
             import streams as streams_mod
         except ImportError:
             from . import streams as streams_mod
+    try:
+        import cns_storage_git as _cs_git_bl
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage_git as _cs_git_bl
+
+    eff_mount_roots: Sequence[tuple[Path, str]] | None = mount_scope_roots
+    eff_sidecar_map: Mapping[str, str] | None = sidecar_map
+    repo_res: Path | None = None
+    if repo_root is not None:
+        try:
+            repo_res = Path(repo_root).expanduser().resolve()
+        except OSError:
+            return True, _SCOPE_CONFLICT
+        if eff_mount_roots is None and mount_scope_ok is None and hasattr(streams_mod, "_load_mount_scope_roots"):
+            try:
+                m_ok, loaded_mounts = streams_mod._load_mount_scope_roots(repo_res)
+            except Exception:  # noqa: BLE001 — fail closed on mount config errors
+                return True, _SCOPE_CONFLICT
+            if not m_ok:
+                return True, _SCOPE_CONFLICT
+            eff_mount_roots = loaded_mounts
+        if eff_sidecar_map is None and hasattr(streams_mod, "_load_sidecar_scope_map"):
+            try:
+                raw_sc = streams_mod._load_sidecar_scope_map(repo_res)
+                eff_sidecar_map = _normalize_sidecar_scope_map(raw_sc, _cs_git_bl)
+            except Exception:  # noqa: BLE001 — fail closed on sidecar errors
+                return True, _SCOPE_CONFLICT
+        elif eff_sidecar_map is not None:
+            try:
+                eff_sidecar_map = _normalize_sidecar_scope_map(eff_sidecar_map, _cs_git_bl)
+            except Exception:  # noqa: BLE001 — fail closed on invalid sidecar map
+                return True, _SCOPE_CONFLICT
+
     st_is_lp, st_is_rp, st_vis_norm, st_scope_raw = _resolve_owning_stream_scope(
-        epic, repo_root=repo_root, configured_streams=configured_streams
+        epic, repo_root=repo_res, configured_streams=configured_streams
     )
     ep_vis_raw = ep_meta.get("visibility")
     ep_vis_norm = str(ep_vis_raw or "").strip().lower() if ep_vis_raw is not True else "private"
@@ -991,49 +1158,75 @@ def _resolve_epic_effective_scope(
         or ep_vis_norm in ("private", "local_private")
         or ep_explicit_scope == "local_private"
     )
-    ep_is_priv = bool(
+    ep_part_priv = bool(
         _is_epic_in_private_partition(
             epic,
-            repo_root=repo_root,
+            repo_root=repo_res,
             policy=policy,
             configured_streams=configured_streams,
         )
-        or st_is_lp
-        or ep_meta_is_priv
     )
-    ep_scope = streams_mod._derive_item_scope_id(
-        explicit_scope=ep_meta.get("scope_id") or (st_scope_raw or None),
-        visibility=ep_meta.get("visibility") or (st_vis_norm or None),
-        is_private=ep_is_priv,
-    )
-    if ep_is_priv and ep_scope in ("public", "repo_private"):
-        ep_scope = "local_private"
-    elif (st_is_rp or ep_vis_norm in ("repo_private", "tracked")) and ep_scope == "public":
-        ep_scope = "repo_private"
-    st_is_iso = cns_privacy._is_isolated_visibility(st_vis_norm)
-    if st_is_iso or (st_scope_raw and st_scope_raw != "public") or st_is_lp or (
-        st_vis_norm and st_vis_norm not in ("public", "repo_private", "tracked", "private", "local_private")
-    ):
-        try:
-            import cns_storage_git as _cs_git_bl
-        except ImportError:  # pragma: no cover - package-relative fallback
-            from . import cns_storage_git as _cs_git_bl
+    ep_is_priv = bool(ep_part_priv or st_is_lp or ep_meta_is_priv)
+    try:
+        ep_scope = streams_mod._derive_item_scope_id(
+            explicit_scope=ep_meta.get("scope_id") or (st_scope_raw or None),
+            visibility=ep_meta.get("visibility") or (st_vis_norm or None),
+            is_private=ep_is_priv,
+        )
+        if ep_vis_norm and cns_privacy._is_isolated_visibility(ep_vis_norm):
+            ep_scope = _cs_git_bl._clamp_boundary_scope(
+                ep_scope, _cs_git_bl.normalize_scope_id(ep_vis_norm)
+            )
+        elif ep_vis_norm and ep_vis_norm not in ("public", "repo_private", "tracked", "private", "local_private"):
+            ep_scope = _cs_git_bl._clamp_boundary_scope(ep_scope, "local_private")
+        if ep_explicit_scope:
+            ep_scope = _cs_git_bl._clamp_boundary_scope(
+                ep_scope, _cs_git_bl.normalize_scope_id(ep_explicit_scope)
+            )
+        if ep_is_priv:
+            ep_scope = _cs_git_bl._clamp_boundary_scope(ep_scope, "local_private")
+        elif (st_is_rp or ep_vis_norm in ("repo_private", "tracked")) and ep_scope == "public":
+            ep_scope = "repo_private"
+        st_is_iso = cns_privacy._is_isolated_visibility(st_vis_norm)
         if st_is_iso:
-            ep_scope = _cs_git_bl._clamp_boundary_scope(ep_scope, st_vis_norm)
+            ep_scope = _cs_git_bl._clamp_boundary_scope(
+                ep_scope, _cs_git_bl.normalize_scope_id(st_vis_norm)
+            )
         elif st_vis_norm and st_vis_norm not in ("public", "repo_private", "tracked", "private", "local_private"):
             ep_scope = _cs_git_bl._clamp_boundary_scope(ep_scope, "local_private")
         if st_scope_raw and st_scope_raw != "public":
-            ep_scope = _cs_git_bl._clamp_boundary_scope(ep_scope, st_scope_raw)
+            ep_scope = _cs_git_bl._clamp_boundary_scope(
+                ep_scope, _cs_git_bl.normalize_scope_id(st_scope_raw)
+            )
         if st_is_lp:
             ep_scope = _cs_git_bl._clamp_boundary_scope(ep_scope, "local_private")
-        if ep_scope in ("local_private", _SCOPE_CONFLICT):
-            ep_is_priv = True
+        if eff_mount_roots and repo_res is not None:
+            mnt_floor = _mount_scope_floor_for_path(
+                Path(epic.root),
+                eff_mount_roots,
+                repo_root=repo_res,
+                cs_git_mod=_cs_git_bl,
+            )
+            if mnt_floor:
+                ep_scope = _cs_git_bl._clamp_boundary_scope(ep_scope, mnt_floor)
+        if eff_sidecar_map and repo_res is not None:
+            sc_floor = _sidecar_epic_scope_floor_strict(
+                epic,
+                eff_sidecar_map,
+                repo_root=repo_res,
+                cs_git_mod=_cs_git_bl,
+            )
+            if sc_floor:
+                ep_scope = _cs_git_bl._clamp_boundary_scope(ep_scope, sc_floor)
+    except Exception:  # noqa: BLE001 — fail closed on scope normalization/clamping errors
+        return True, _SCOPE_CONFLICT
+    ep_is_priv = ep_scope in ("local_private", _SCOPE_CONFLICT)
     if ep_scope in ("public", "repo_private") and ep_meta:
         try:
             ep_pol_lp = bool(
                 cns_privacy.card_has_local_private_policy(
                     ep_meta,
-                    repo_root,
+                    repo_res,
                     epic_root=getattr(epic, "root", None),
                     policy=policy,
                 )
@@ -1093,40 +1286,41 @@ def _resolve_card_effective_scope(
         visibility=c_vis or ("local_private" if c_explicit_lp else None),
         is_private=c_explicit_lp,
     )
-    if c_attr_scope and c_raw_sc:
-        c_scope_id = _cs_git_bl._clamp_boundary_scope(
-            c_scope_id,
-            streams_mod._derive_item_scope_id(
-                explicit_scope=c_raw_sc,
-                visibility=c_vis or ("local_private" if c_explicit_lp else None),
-                is_private=c_explicit_lp,
-            ),
-        )
-    if c_explicit_lp:
-        c_scope_id = _cs_git_bl._clamp_boundary_scope(c_scope_id, "local_private")
-    if cns_privacy._is_isolated_visibility(c_vis):
-        c_scope_id = _cs_git_bl._clamp_boundary_scope(
-            c_scope_id, _cs_git_bl.normalize_scope_id(c_vis)
-        )
+    try:
+        if c_attr_scope:
+            norm_attr = _SCOPE_CONFLICT if str(c_attr_scope) == _SCOPE_CONFLICT else _cs_git_bl.normalize_scope_id(str(c_attr_scope))
+            c_scope_id = _cs_git_bl._clamp_boundary_scope(c_scope_id, norm_attr)
+        if c_raw_sc:
+            norm_raw = _SCOPE_CONFLICT if c_raw_sc == _SCOPE_CONFLICT else _cs_git_bl.normalize_scope_id(c_raw_sc)
+            c_scope_id = _cs_git_bl._clamp_boundary_scope(c_scope_id, norm_raw)
+        if c_explicit_lp:
+            c_scope_id = _cs_git_bl._clamp_boundary_scope(c_scope_id, "local_private")
+        if cns_privacy._is_isolated_visibility(c_vis):
+            c_scope_id = _cs_git_bl._clamp_boundary_scope(
+                c_scope_id, _cs_git_bl.normalize_scope_id(c_vis)
+            )
+        elif c_vis and c_vis not in ("public", "repo_private", "tracked", "private", "local_private", "true", "yes", "1"):
+            c_scope_id = _cs_git_bl._clamp_boundary_scope(c_scope_id, "local_private")
+    except Exception:  # noqa: BLE001 — fail closed on invalid explicit card scope
+        return _SCOPE_CONFLICT
     c_path = getattr(card, "path", None)
     if c_path is not None and repo_root is not None and sidecar_map:
         try:
             cp_res = Path(c_path).resolve()
             repo_res = Path(repo_root).resolve()
             if cp_res.is_relative_to(repo_res):
-                rel_cp = cp_res.relative_to(repo_res).as_posix()
-                sc_val = sidecar_map.get(rel_cp)
+                rel_cp = cp_res.relative_to(repo_res).as_posix().strip("/")
+                norm_sc_map = _normalize_sidecar_scope_map(sidecar_map, _cs_git_bl)
+                sc_val = norm_sc_map.get(rel_cp)
                 alt_val: str | None = None
                 if "/_cns/" in rel_cp:
-                    alt_val = sidecar_map.get(rel_cp.replace("/_cns/", "/_eos/", 1))
+                    alt_val = norm_sc_map.get(rel_cp.replace("/_cns/", "/_eos/", 1))
                 elif "/_eos/" in rel_cp:
-                    alt_val = sidecar_map.get(rel_cp.replace("/_eos/", "/_cns/", 1))
+                    alt_val = norm_sc_map.get(rel_cp.replace("/_eos/", "/_cns/", 1))
                 if sc_val:
-                    norm_sc = _SCOPE_CONFLICT if sc_val == _SCOPE_CONFLICT else _cs_git_bl.normalize_scope_id(sc_val)
-                    c_scope_id = _cs_git_bl._clamp_boundary_scope(c_scope_id, norm_sc)
+                    c_scope_id = _cs_git_bl._clamp_boundary_scope(c_scope_id, sc_val)
                 if alt_val:
-                    norm_alt = _SCOPE_CONFLICT if alt_val == _SCOPE_CONFLICT else _cs_git_bl.normalize_scope_id(alt_val)
-                    c_scope_id = _cs_git_bl._clamp_boundary_scope(c_scope_id, norm_alt)
+                    c_scope_id = _cs_git_bl._clamp_boundary_scope(c_scope_id, alt_val)
         except Exception:  # noqa: BLE001 — fail closed on sidecar lookup errors
             return _SCOPE_CONFLICT
     c_scope_id = _cs_git_bl._clamp_boundary_scope(ep_scope_id, c_scope_id)
@@ -1141,6 +1335,17 @@ def _resolve_card_effective_scope(
             c_pol_lp = True
         if c_pol_lp:
             c_scope_id = "local_private"
+        elif c_scope_id == "public":
+            try:
+                c_pol_rp = bool(
+                    cns_privacy.card_matches_private_policy(
+                        card_meta=c_meta, policy=policy, repo_root=repo_root
+                    )
+                )
+            except Exception:  # noqa: BLE001 — fail closed on privacy policy check errors
+                c_pol_rp = True
+            if c_pol_rp:
+                c_scope_id = "repo_private"
     return c_scope_id
 
 
@@ -1556,12 +1761,24 @@ def audit_backlog_reconciliation(
     eff_moved_re = em._effective_moved_to_re(root)
     policy = cns_privacy.load_privacy_policy(root)
     configured_streams = cns_privacy._load_all_configured_streams(root)
+    import cns_storage_git as _cs_git_rec
+
     bl_sidecar_map: dict[str, str] = {}
     bl_sidecar_failed = False
     try:
-        bl_sidecar_map = _streams_bl._load_sidecar_scope_map(root)
+        bl_sidecar_map = _normalize_sidecar_scope_map(
+            _streams_bl._load_sidecar_scope_map(root), _cs_git_rec
+        )
     except Exception:  # noqa: BLE001 — fail closed on symlink/corrupt sidecar
         bl_sidecar_failed = True
+    bl_mount_ok = True
+    bl_mount_roots: list[tuple[Path, str]] = []
+    if hasattr(_streams_bl, "_load_mount_scope_roots"):
+        try:
+            bl_mount_ok, bl_mount_roots = _streams_bl._load_mount_scope_roots(root)
+        except Exception:  # noqa: BLE001 — fail closed on invalid mount config
+            bl_mount_ok = False
+            bl_mount_roots = []
 
     raw_epics = _discover_all_epics(root, em)
     epics: list[Any] = []
@@ -1579,6 +1796,10 @@ def audit_backlog_reconciliation(
             policy=policy,
             configured_streams=configured_streams,
             streams_mod=_streams_bl,
+            mount_scope_roots=bl_mount_roots,
+            mount_scope_ok=bl_mount_ok,
+            sidecar_map=bl_sidecar_map,
+            sidecar_failed=bl_sidecar_failed,
         )
         if not _viewer_can_see_scope(eff_viewer, ep_scope_id):
             continue
@@ -2057,6 +2278,7 @@ def _discover_epics_and_streams_for_audit(
     configured_streams: list[dict[str, Any]],
     exclude_private: bool,
     skip_repo_private: bool | None = None,
+    viewer: Any = None,
 ) -> list[Any]:
     eff_skip_rp = bool(exclude_private) if skip_repo_private is None else bool(skip_repo_private)
     epics_by_root: dict[Path, Any] = {}
@@ -2129,9 +2351,25 @@ def _discover_epics_and_streams_for_audit(
         st_is_rp = st_vis_norm in ("repo_private", "tracked") or (
             (st_is_iso or bool(st_scope_raw and st_scope_raw != "public")) and not st_is_lp
         )
-        if exclude_private and (st_is_lp or st_is_iso):
+        if st_is_lp and exclude_private:
             continue
-        if eff_skip_rp and st_is_rp:
+        if st_is_iso:
+            if viewer is not None and not st_is_lp:
+                try:
+                    import cns_storage_git as _cs_git_disc
+
+                    st_eff = _cs_git_disc.normalize_scope_id(st_vis_norm)
+                    if st_scope_raw and st_scope_raw != "public":
+                        st_eff = _cs_git_disc._clamp_boundary_scope(
+                            st_eff, _cs_git_disc.normalize_scope_id(st_scope_raw)
+                        )
+                except Exception:  # noqa: BLE001 — fail closed on invalid stream scope
+                    continue
+                if not _viewer_can_see_scope(viewer, st_eff):
+                    continue
+            elif exclude_private or eff_skip_rp:
+                continue
+        elif eff_skip_rp and st_is_rp:
             continue
         raw_paths: list[str] = []
         if st.get("path"):
@@ -2348,14 +2586,29 @@ def build_next_batch_audit(
     autopilot_enabled = norm_mode == "autopilot"
     eff_limit = max(0, int(limit))
 
+    try:
+        import cns_storage_git as _cs_git_nb
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage_git as _cs_git_nb
+
     policy = cns_privacy.load_privacy_policy(root)
     configured_streams = cns_privacy._load_all_configured_streams(root)
     nb_sidecar_map: dict[str, str] = {}
     nb_sidecar_failed = False
     try:
-        nb_sidecar_map = _cns_streams._load_sidecar_scope_map(root)
+        nb_sidecar_map = _normalize_sidecar_scope_map(
+            _cns_streams._load_sidecar_scope_map(root), _cs_git_nb
+        )
     except Exception:  # noqa: BLE001 — fail closed on symlink/corrupt sidecar
         nb_sidecar_failed = True
+    nb_mount_ok = True
+    nb_mount_roots: list[tuple[Path, str]] = []
+    if hasattr(_cns_streams, "_load_mount_scope_roots"):
+        try:
+            nb_mount_ok, nb_mount_roots = _cns_streams._load_mount_scope_roots(root)
+        except Exception:  # noqa: BLE001 — fail closed on invalid mount config
+            nb_mount_ok = False
+            nb_mount_roots = []
     epics = _discover_epics_and_streams_for_audit(
         root,
         em,
@@ -2366,6 +2619,7 @@ def build_next_batch_audit(
             or eff_viewer.is_static_export
             or not eff_viewer.can_see("repo_private")
         ),
+        viewer=eff_viewer,
     )
 
     quarantine_epic_cache: dict[str, tuple[dict[str, Any], bool, bool]] = {}
@@ -2430,6 +2684,10 @@ def build_next_batch_audit(
             policy=policy,
             configured_streams=configured_streams,
             streams_mod=_cns_streams,
+            mount_scope_roots=nb_mount_roots,
+            mount_scope_ok=nb_mount_ok,
+            sidecar_map=nb_sidecar_map,
+            sidecar_failed=nb_sidecar_failed,
         )
         if eff_exclude_private and ep_is_priv:
             continue
@@ -2458,12 +2716,6 @@ def build_next_batch_audit(
                 continue
             if c.meta.get("archived") is True or c.meta.get("trashed") is True:
                 continue
-            c_is_priv = _is_card_in_private_partition(
-                ep_is_priv,
-                c,
-                policy=policy,
-                repo_root=root,
-            )
             c_scope = _resolve_card_effective_scope(
                 ep,
                 c,
@@ -2477,9 +2729,12 @@ def build_next_batch_audit(
             if not _viewer_can_see_scope(eff_viewer, c_scope):
                 locked_card_count += 1
                 continue
+            c_is_priv = bool(
+                c_scope in ("local_private", _SCOPE_CONFLICT) or c_scope == "repo_private"
+            )
             if exclude_private and c_is_priv:
                 continue
-            visible_cards[cid] = (c, c_is_priv)
+            visible_cards[cid] = (c, c_is_priv, c_scope)
 
         total_open_card_count = locked_card_count + sum(
             1
@@ -2492,10 +2747,10 @@ def build_next_batch_audit(
         )
         open_card_count = sum(
             1
-            for c, _cp in visible_cards.values()
+            for c, _cp, _cs in visible_cards.values()
             if c.status in ("open", "todo", "in_progress", "blocked")
         )
-        done_card_count = sum(1 for c, _cp in visible_cards.values() if c.status == "done")
+        done_card_count = sum(1 for c, _cp, _cs in visible_cards.values() if c.status == "done")
 
         is_standing_inbox = (
             ep_kind in ("triage_inbox", "standing_stream")
@@ -2503,7 +2758,11 @@ def build_next_batch_audit(
             or ep.name.lower() == "inbox"
         )
         if ep_status == "active" and not is_standing_inbox and done_card_count >= 1 and total_open_card_count == 0:
-            ep_vis = _normalize_item_visibility(ep_is_priv=ep_is_priv, raw_vis=ep_meta.get("visibility"))
+            ep_vis = (
+                ep_scope
+                if ep_scope.startswith(("mount:", "tenant:", "stream:"))
+                else _normalize_item_visibility(ep_is_priv=ep_is_priv, raw_vis=ep_meta.get("visibility"))
+            )
             built = _build_entry(
                 item_id=ep.name,
                 uid=ep.name,
@@ -2530,14 +2789,18 @@ def build_next_batch_audit(
             or "bug" in ep.name.lower()
         )
 
-        for cid, (c, c_is_priv) in visible_cards.items():
+        for cid, (c, c_is_priv, c_scope) in visible_cards.items():
             if c.status in ("moved", "dropped"):
                 continue
             uid = f"{ep.name}/{c.id}"
             sev = _normalize_card_severity(c, em)
             prio = em.card_priority(c)
             rev_status = _normalize_item_review_status(c)
-            vis = _normalize_item_visibility(ep_is_priv=ep_is_priv or c_is_priv, card=c)
+            vis = (
+                c_scope
+                if c_scope.startswith(("mount:", "tenant:", "stream:"))
+                else _normalize_item_visibility(ep_is_priv=ep_is_priv or c_is_priv, card=c)
+            )
             is_open_status = c.status in em.OPEN_STATUSES or c.status == "open"
 
             is_quarantined = is_open_status and _is_card_quarantined_for_audit(

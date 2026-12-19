@@ -7883,7 +7883,7 @@ def _load_merged_sidecar_scope_map(
         for k, v in raw_entries.items():
             if not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip():
                 return {}, False
-            clean_k = k.replace("\\", "/").lstrip("/")
+            clean_k = k.replace("\\", "/").strip("/")
             if not clean_k:
                 return {}, False
             norm_v = cs_git_mod.normalize_scope_id(v)
@@ -7902,6 +7902,100 @@ def _viewer_can_see_scope(viewer: Any, scope_id: str | None) -> bool:
     if not scope_id or scope_id == _SCOPE_CONFLICT:
         return False
     return bool(viewer.can_see(scope_id))
+
+
+def _mount_scope_floor_for_path(
+    target_path: Path,
+    mount_roots: Sequence[tuple[Path, str]] | None,
+    *,
+    repo_root: Path,
+    cs_git_mod: Any,
+) -> str | None:
+    """Clamp mount ``default_scope`` floors covering ``target_path``, preserving ``_SCOPE_CONFLICT``.
+
+    Skips root ``storage.default_scope`` entries (``mr == repo_root``) for
+    ``_is_local_private_rel`` paths and ``internal/founder-private/``.
+    """
+    if not mount_roots:
+        return None
+    try:
+        tp_res = target_path.expanduser().resolve()
+        repo_res = repo_root.expanduser().resolve()
+    except OSError:
+        return _SCOPE_CONFLICT
+    eff: str | None = None
+    for mr, m_scope in mount_roots:
+        try:
+            mr_res = Path(mr).expanduser().resolve()
+        except OSError:
+            return _SCOPE_CONFLICT
+        if tp_res == mr_res or tp_res.is_relative_to(mr_res):
+            if mr_res == repo_res and tp_res.is_relative_to(repo_res):
+                rel_posix = tp_res.relative_to(repo_res).as_posix()
+                if cs_git_mod._is_local_private_rel(rel_posix) or rel_posix.startswith("internal/founder-private/") or rel_posix == "internal/founder-private":
+                    continue
+            norm_ms = _SCOPE_CONFLICT if m_scope == _SCOPE_CONFLICT else cs_git_mod.normalize_scope_id(m_scope)
+            eff = norm_ms if eff is None else cs_git_mod._clamp_boundary_scope(eff, norm_ms)
+    return eff
+
+
+def _sidecar_epic_scope_floor_strict(
+    ep: Any,
+    sidecar_map: Mapping[str, str] | None,
+    *,
+    repo_root: Path,
+    cs_git_mod: Any,
+) -> str | None:
+    """Clamp epic-level entries in ``sidecar_map`` preserving ``_SCOPE_CONFLICT``."""
+    if not sidecar_map:
+        return None
+    rel_cands: list[str] = []
+    seen: set[str] = set()
+
+    def _add(rel_posix: str) -> None:
+        norm = rel_posix.replace("\\", "/").strip("/")
+        if norm and norm not in seen:
+            seen.add(norm)
+            rel_cands.append(norm)
+
+    try:
+        repo_res = repo_root.expanduser().resolve()
+        ep_res = Path(ep.root).expanduser().resolve()
+        if ep_res.is_relative_to(repo_res):
+            ep_rel = ep_res.relative_to(repo_res).as_posix()
+            _add(ep_rel)
+            _add(f"{ep_rel}/_cns/EPIC.md")
+            _add(f"{ep_rel}/_eos/EPIC.md")
+            _add(f"{ep_rel}/EPIC.md")
+        meta_dir = getattr(ep, "meta_dir", getattr(ep, "eos", None))
+        if meta_dir is not None:
+            md_res = (Path(meta_dir) / "EPIC.md").expanduser().resolve()
+            if md_res.is_relative_to(repo_res):
+                _add(md_res.relative_to(repo_res).as_posix())
+    except OSError:
+        return _SCOPE_CONFLICT
+
+    eff: str | None = None
+    for cand in rel_cands:
+        vals: list[str] = []
+        v_hit = sidecar_map.get(cand)
+        if v_hit:
+            vals.append(v_hit)
+        if "/_cns/" in cand:
+            v_alt = sidecar_map.get(cand.replace("/_cns/", "/_eos/", 1))
+            if v_alt:
+                vals.append(v_alt)
+        elif "/_eos/" in cand:
+            v_alt = sidecar_map.get(cand.replace("/_eos/", "/_cns/", 1))
+            if v_alt:
+                vals.append(v_alt)
+        for raw_v in vals:
+            try:
+                norm_v = _SCOPE_CONFLICT if raw_v == _SCOPE_CONFLICT else cs_git_mod.normalize_scope_id(raw_v)
+            except Exception:  # noqa: BLE001 — fail closed on invalid sidecar scope token
+                return _SCOPE_CONFLICT
+            eff = norm_v if eff is None else cs_git_mod._clamp_boundary_scope(eff, norm_v)
+    return eff
 
 
 def _filter_quarantined_cards_for_viewer(
@@ -7966,6 +8060,12 @@ def _filter_quarantined_cards_for_viewer(
         )
         if not sidecar_ok:
             return []
+        mount_ok = True
+        mount_roots: list[tuple[Path, str]] = []
+        if hasattr(_streams_q, "_load_mount_scope_roots"):
+            mount_ok, mount_roots = _streams_q._load_mount_scope_roots(repo_res)
+        if not mount_ok:
+            return []
         blocked_scope = _streams_q.collect_private_board_scope(repo_res, viewer=eff_viewer)
     except Exception:  # noqa: BLE001 — fail closed on scope resolution error
         return []
@@ -8018,17 +8118,17 @@ def _filter_quarantined_cards_for_viewer(
             )
             if ep_md is not None:
                 if ep_md.is_symlink():
-                    ep_scopes_by_viewer[ep_ck] = (True, cs.SCOPE_LOCAL_PRIVATE)
+                    ep_scopes_by_viewer[ep_ck] = (True, _SCOPE_CONFLICT)
                     continue
                 try:
                     parsed, _ = cns_privacy._split_card_front_matter(ep_md)
                     if isinstance(parsed, dict):
                         ep_meta = parsed
                     else:
-                        ep_scopes_by_viewer[ep_ck] = (True, cs.SCOPE_LOCAL_PRIVATE)
+                        ep_scopes_by_viewer[ep_ck] = (True, _SCOPE_CONFLICT)
                         continue
                 except Exception:  # noqa: BLE001
-                    ep_scopes_by_viewer[ep_ck] = (True, cs.SCOPE_LOCAL_PRIVATE)
+                    ep_scopes_by_viewer[ep_ck] = (True, _SCOPE_CONFLICT)
                     continue
             if _cns_backlog_q is not None and hasattr(_cns_backlog_q, "_resolve_epic_effective_scope"):
                 try:
@@ -8039,40 +8139,96 @@ def _filter_quarantined_cards_for_viewer(
                         policy=policy,
                         configured_streams=cfg_streams,
                         streams_mod=_streams_q,
+                        mount_scope_roots=mount_roots,
+                        mount_scope_ok=mount_ok,
+                        sidecar_map=sidecar_map,
+                        sidecar_failed=(not sidecar_ok),
                     )
                 except Exception:  # noqa: BLE001
-                    ep_scopes_by_viewer[ep_ck] = (True, cs.SCOPE_LOCAL_PRIVATE)
+                    ep_scopes_by_viewer[ep_ck] = (True, _SCOPE_CONFLICT)
             else:
-                owning_st = cns_privacy._resolve_stream_for_epic(ep.root, repo_res, cfg_streams)
-                st_vis_raw = (owning_st or {}).get("_normalized_visibility")
-                if st_vis_raw is None:
-                    st_vis_raw = (owning_st or {}).get("visibility")
-                st_vis = str(st_vis_raw or "").strip().lower() if st_vis_raw is not True else "private"
-                st_is_lp = bool((owning_st or {}).get("private")) or st_vis in ("private", "local_private")
-                st_is_iso = cns_privacy._is_isolated_visibility(st_vis)
-                st_scope_raw = str((owning_st or {}).get("scope_id") or "").strip()
-                ep_is_priv = bool(
-                    cns_privacy.is_epic_in_private_stream(repo_res, ep.root, configured_streams=cfg_streams)
-                    or st_is_lp
-                    or _streams_q._is_epic_meta_private(ep_meta)
-                )
-                ep_sc = _streams_q._derive_item_scope_id(
-                    explicit_scope=ep_meta.get("scope_id") or (st_scope_raw or None),
-                    visibility=ep_meta.get("visibility") or (st_vis or None),
-                    is_private=ep_is_priv,
-                )
-                if st_vis in ("repo_private", "tracked") and ep_sc == cs.SCOPE_PUBLIC:
-                    ep_sc = cs.SCOPE_REPO_PRIVATE
-                if st_is_iso:
-                    ep_sc = _cs_git_q._clamp_boundary_scope(ep_sc, st_vis)
-                elif st_vis and st_vis not in ("public", "repo_private", "tracked", "private", "local_private"):
-                    ep_sc = _cs_git_q._clamp_boundary_scope(ep_sc, cs.SCOPE_LOCAL_PRIVATE)
-                if st_scope_raw and st_scope_raw.lower() != "public":
-                    ep_sc = _cs_git_q._clamp_boundary_scope(ep_sc, st_scope_raw)
-                if st_is_lp:
-                    ep_sc = _cs_git_q._clamp_boundary_scope(ep_sc, cs.SCOPE_LOCAL_PRIVATE)
-                if ep_sc in (cs.SCOPE_LOCAL_PRIVATE, _SCOPE_CONFLICT):
-                    ep_is_priv = True
+                try:
+                    owning_st = cns_privacy._resolve_stream_for_epic(ep.root, repo_res, cfg_streams)
+                    st_vis_raw = (owning_st or {}).get("_normalized_visibility")
+                    if st_vis_raw is None:
+                        st_vis_raw = (owning_st or {}).get("visibility")
+                    st_vis = str(st_vis_raw or "").strip().lower() if st_vis_raw is not True else "private"
+                    st_is_lp = bool((owning_st or {}).get("private")) or st_vis in ("private", "local_private")
+                    st_is_iso = cns_privacy._is_isolated_visibility(st_vis)
+                    st_scope_raw = str((owning_st or {}).get("scope_id") or "").strip().lower()
+                    ep_vis_raw = ep_meta.get("visibility")
+                    ep_vis_norm = str(ep_vis_raw or "").strip().lower() if ep_vis_raw is not True else "private"
+                    ep_explicit_scope = str(ep_meta.get("scope_id") or "").strip().lower()
+                    ep_part_priv = bool(
+                        cns_privacy.is_epic_in_private_stream(repo_res, ep.root, configured_streams=cfg_streams)
+                    )
+                    if not ep_part_priv:
+                        ep_res_check = Path(ep.root).expanduser().resolve()
+                        if ep_res_check.is_relative_to(repo_res):
+                            rel_ep_check = ep_res_check.relative_to(repo_res).as_posix()
+                            if (
+                                _cs_git_q._is_local_private_rel(rel_ep_check)
+                                or rel_ep_check.startswith("internal/founder-private/")
+                                or rel_ep_check == "internal/founder-private"
+                            ):
+                                ep_part_priv = True
+                    ep_is_priv = bool(
+                        ep_part_priv
+                        or st_is_lp
+                        or _streams_q._is_epic_meta_private(ep_meta)
+                    )
+                    ep_sc = _streams_q._derive_item_scope_id(
+                        explicit_scope=ep_meta.get("scope_id") or (st_scope_raw or None),
+                        visibility=ep_meta.get("visibility") or (st_vis or None),
+                        is_private=ep_is_priv,
+                    )
+                    if ep_vis_norm and cns_privacy._is_isolated_visibility(ep_vis_norm):
+                        ep_sc = _cs_git_q._clamp_boundary_scope(
+                            ep_sc, _cs_git_q.normalize_scope_id(ep_vis_norm)
+                        )
+                    elif ep_vis_norm and ep_vis_norm not in ("public", "repo_private", "tracked", "private", "local_private"):
+                        ep_sc = _cs_git_q._clamp_boundary_scope(ep_sc, cs.SCOPE_LOCAL_PRIVATE)
+                    if ep_explicit_scope:
+                        ep_sc = _cs_git_q._clamp_boundary_scope(
+                            ep_sc, _cs_git_q.normalize_scope_id(ep_explicit_scope)
+                        )
+                    if ep_is_priv:
+                        ep_sc = _cs_git_q._clamp_boundary_scope(ep_sc, cs.SCOPE_LOCAL_PRIVATE)
+                    elif st_vis in ("repo_private", "tracked") and ep_sc == cs.SCOPE_PUBLIC:
+                        ep_sc = cs.SCOPE_REPO_PRIVATE
+                    if st_is_iso:
+                        ep_sc = _cs_git_q._clamp_boundary_scope(
+                            ep_sc, _cs_git_q.normalize_scope_id(st_vis)
+                        )
+                    elif st_vis and st_vis not in ("public", "repo_private", "tracked", "private", "local_private"):
+                        ep_sc = _cs_git_q._clamp_boundary_scope(ep_sc, cs.SCOPE_LOCAL_PRIVATE)
+                    if st_scope_raw and st_scope_raw != "public":
+                        ep_sc = _cs_git_q._clamp_boundary_scope(
+                            ep_sc, _cs_git_q.normalize_scope_id(st_scope_raw)
+                        )
+                    if st_is_lp:
+                        ep_sc = _cs_git_q._clamp_boundary_scope(ep_sc, cs.SCOPE_LOCAL_PRIVATE)
+                    if mount_roots:
+                        mnt_floor = _mount_scope_floor_for_path(
+                            Path(ep.root),
+                            mount_roots,
+                            repo_root=repo_res,
+                            cs_git_mod=_cs_git_q,
+                        )
+                        if mnt_floor:
+                            ep_sc = _cs_git_q._clamp_boundary_scope(ep_sc, mnt_floor)
+                    if sidecar_map:
+                        sc_floor = _sidecar_epic_scope_floor_strict(
+                            ep,
+                            sidecar_map,
+                            repo_root=repo_res,
+                            cs_git_mod=_cs_git_q,
+                        )
+                        if sc_floor:
+                            ep_sc = _cs_git_q._clamp_boundary_scope(ep_sc, sc_floor)
+                except Exception:  # noqa: BLE001 — fail closed on scope normalization/clamping errors
+                    ep_sc = _SCOPE_CONFLICT
+                ep_is_priv = ep_sc in (cs.SCOPE_LOCAL_PRIVATE, _SCOPE_CONFLICT)
                 if ep_sc in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE) and ep_meta:
                     try:
                         if cns_privacy.card_has_local_private_policy(
@@ -8099,6 +8255,26 @@ def _filter_quarantined_cards_for_viewer(
         card = cards_by_viewer_ep[ep_ck].get(cid)
         if card is None:
             if not need_strict:
+                if sidecar_map and cid:
+                    try:
+                        ep_res_m = Path(ep.root).expanduser().resolve()
+                        if ep_res_m.is_relative_to(repo_res):
+                            ep_rel_m = ep_res_m.relative_to(repo_res).as_posix().strip("/")
+                            miss_blocked = False
+                            for miss_k in (
+                                f"{ep_rel_m}/_cns/work/{cid}.md",
+                                f"{ep_rel_m}/_eos/work/{cid}.md",
+                                f"{ep_rel_m}/work/{cid}.md",
+                                f"{ep_rel_m}/{cid}.md",
+                            ):
+                                miss_sc = sidecar_map.get(miss_k)
+                                if miss_sc and not _viewer_can_see_scope(eff_viewer, miss_sc):
+                                    miss_blocked = True
+                                    break
+                            if miss_blocked:
+                                continue
+                    except Exception:  # noqa: BLE001
+                        continue
                 kept.append(uid)
             continue
         if str(getattr(card, "read_state", "readable") or "readable") in ("locked", "redacted"):
@@ -8107,6 +8283,7 @@ def _filter_quarantined_cards_for_viewer(
         c_vis_raw = c_meta.get("visibility")
         c_vis = "private" if c_vis_raw is True else str(c_vis_raw or "").strip().lower()
         c_attr_scope = getattr(card, "scope_id", None)
+        c_raw_sc = str(c_meta.get("scope_id") or "").strip()
         c_explicit_lp = bool(
             ep_is_lp
             or ep_scope == cs.SCOPE_LOCAL_PRIVATE
@@ -8114,27 +8291,29 @@ def _filter_quarantined_cards_for_viewer(
             or _streams_q._claim_truthy(c_meta.get("is_private"))
             or c_vis_raw is True
             or c_vis in ("private", "local_private", "true", "yes", "1")
-            or str(c_meta.get("scope_id") or "").strip().lower() in ("local_private", "private")
+            or c_raw_sc.lower() in ("local_private", "private")
             or str(c_attr_scope or "").strip().lower() in ("local_private", "private")
         )
         c_scope = _streams_q._derive_item_scope_id(
-            explicit_scope=c_attr_scope or c_meta.get("scope_id"),
+            explicit_scope=c_attr_scope or c_raw_sc or None,
             visibility=c_vis,
             is_private=c_explicit_lp,
         )
-        if c_attr_scope and c_meta.get("scope_id"):
-            c_scope = _cs_git_q._clamp_boundary_scope(
-                c_scope,
-                _streams_q._derive_item_scope_id(
-                    explicit_scope=c_meta.get("scope_id"),
-                    visibility=c_vis,
-                    is_private=c_explicit_lp,
-                ),
-            )
-        if c_explicit_lp:
-            c_scope = _cs_git_q._clamp_boundary_scope(c_scope, cs.SCOPE_LOCAL_PRIVATE)
-        if cns_privacy._is_isolated_visibility(c_vis):
-            c_scope = _cs_git_q._clamp_boundary_scope(c_scope, cs.normalize_scope_id(c_vis))
+        try:
+            if c_attr_scope:
+                norm_attr = _SCOPE_CONFLICT if str(c_attr_scope) == _SCOPE_CONFLICT else _cs_git_q.normalize_scope_id(str(c_attr_scope))
+                c_scope = _cs_git_q._clamp_boundary_scope(c_scope, norm_attr)
+            if c_raw_sc:
+                norm_raw = _SCOPE_CONFLICT if c_raw_sc == _SCOPE_CONFLICT else _cs_git_q.normalize_scope_id(c_raw_sc)
+                c_scope = _cs_git_q._clamp_boundary_scope(c_scope, norm_raw)
+            if c_explicit_lp:
+                c_scope = _cs_git_q._clamp_boundary_scope(c_scope, cs.SCOPE_LOCAL_PRIVATE)
+            if cns_privacy._is_isolated_visibility(c_vis):
+                c_scope = _cs_git_q._clamp_boundary_scope(c_scope, cs.normalize_scope_id(c_vis))
+            elif c_vis and c_vis not in ("public", "repo_private", "tracked", "private", "local_private", "true", "yes", "1"):
+                c_scope = _cs_git_q._clamp_boundary_scope(c_scope, cs.SCOPE_LOCAL_PRIVATE)
+        except Exception:  # noqa: BLE001 — fail closed on invalid explicit card scope
+            continue
         c_path = getattr(card, "path", None)
         if c_path is not None and sidecar_map:
             try:
