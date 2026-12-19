@@ -264,12 +264,25 @@ def resolve_git_dir(path: Path | str) -> Path | None:
     has_git, _marker_root, home_resolved = _find_git_boundary_or_workspace_root(base)
     if not has_git:
         return None
-    proc = _run_git(base, ["rev-parse", "--git-dir"])
+    proc = _run_git(base, ["rev-parse", "--git-dir", "--git-common-dir"])
     if proc.returncode != 0:
         return None
-    git_dir = _resolve_git_rev_parse_path(base, proc.stdout)
-    if git_dir is not None and git_dir.name == ".git" and _is_uninitialized_home(git_dir.parent, home_resolved):
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    if not lines:
         return None
+    git_dir = _resolve_git_rev_parse_path(base, lines[0])
+    if git_dir is None:
+        return None
+    if git_dir.name == ".git" and _is_uninitialized_home(git_dir.parent, home_resolved):
+        return None
+    if len(lines) >= 2:
+        common_dir = _resolve_git_rev_parse_path(base, lines[1])
+        if (
+            common_dir is not None
+            and common_dir.name == ".git"
+            and _is_uninitialized_home(common_dir.parent, home_resolved)
+        ):
+            return None
     return git_dir
 
 

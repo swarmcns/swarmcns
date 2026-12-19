@@ -246,9 +246,24 @@ def _resolve_primary_root(repo_root: Path | str) -> Path:
         common_dir = _realpath_path(base / common_dir)
     else:
         common_dir = _realpath_path(common_dir)
+    cand_root = _realpath_path(cand)
     if common_dir.name == ".git":
-        return _realpath_path(common_dir.parent)
-    return _realpath_path(top_raw)
+        common_parent = _realpath_path(common_dir.parent)
+        if (
+            home_resolved is not None
+            and common_parent == home_resolved
+            and not _has_marker_file(common_parent, _EXPLICIT_HOME_CNS_MARKERS)
+        ):
+            return cand_root
+        return common_parent
+    top_dir = _realpath_path(top_raw)
+    if (
+        home_resolved is not None
+        and top_dir == home_resolved
+        and not _has_marker_file(top_dir, _EXPLICIT_HOME_CNS_MARKERS)
+    ):
+        return cand_root
+    return top_dir
 
 
 def _git_run(

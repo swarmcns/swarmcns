@@ -679,7 +679,14 @@ def _resolve_primary_root(repo_root: Path | str) -> Path:
                     gd = gd.resolve()
                 # Worktree gitdir is typically <primary>/.git/worktrees/<name>
                 if gd.parent.name == "worktrees" and gd.parent.parent.name == ".git":
-                    return gd.parent.parent.parent.resolve()
+                    primary_cand = gd.parent.parent.parent.resolve()
+                    if (
+                        home_resolved is not None
+                        and primary_cand == home_resolved
+                        and not cns_board._has_explicit_home_cns_marker(primary_cand)
+                    ):
+                        return cand
+                    return primary_cand
             return cand
         if cns_board._has_non_git_workspace_root_marker(cand):
             return cand

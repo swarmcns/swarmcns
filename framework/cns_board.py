@@ -754,8 +754,22 @@ def _resolve_primary_repo_root_cached(resolved_base: str, resolved_home: str | N
     else:
         common_dir = common_dir.resolve()
     if common_dir.name == ".git":
-        return common_dir.parent.resolve()
-    return Path(top_raw).resolve()
+        common_parent = common_dir.parent.resolve()
+        if (
+            home_resolved is not None
+            and common_parent == home_resolved
+            and not _has_explicit_home_cns_marker(common_parent)
+        ):
+            return p
+        return common_parent
+    top_dir = Path(top_raw).resolve()
+    if (
+        home_resolved is not None
+        and top_dir == home_resolved
+        and not _has_explicit_home_cns_marker(top_dir)
+    ):
+        return p
+    return top_dir
 
 
 def resolve_primary_repo_root(start: Path | str) -> Path:
