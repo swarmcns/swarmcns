@@ -36,9 +36,11 @@ def _storage_spi() -> Any:
     return _cs
 
 
-def _store_is_posix(store: Any = None) -> bool:
+def _store_is_posix(store: Any = None, repo_root: Path | str | None = None) -> bool:
     if store is None:
-        return True
+        if repo_root is None:
+            return True
+        store = _storage_spi().StoreRegistry.for_repo(Path(repo_root).expanduser().resolve()).get_provider()
     return bool(store.capabilities().posix_path_backed)
 
 
@@ -973,8 +975,10 @@ def xray_repo(
     """Perform a strictly read-only 10-second Repo X-Ray over ``repo_root``."""
     raw_root = Path(repo_root).expanduser()
     resolved_root = raw_root.resolve()
+    cs = _storage_spi()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(resolved_root).get_provider()
 
-    if store is not None and not _store_is_posix(store):
+    if not _store_is_posix(eff_store, resolved_root):
         git_info: dict[str, Any] = {
             "is_git": False,
             "is_worktree": False,
@@ -994,10 +998,10 @@ def xray_repo(
         raw_root,
         resolved_root,
         rule_targets,
-        store=store,
+        store=eff_store,
         viewer=viewer,
     )
-    docs_info = _inspect_repo_docs_and_manifests(resolved_root, store=store, viewer=viewer) if resolved_root.is_dir() else {
+    docs_info = _inspect_repo_docs_and_manifests(resolved_root, store=eff_store, viewer=viewer) if resolved_root.is_dir() else {
         "project_name": resolved_root.name,
         "docs_found": [],
         "manifests": [],
@@ -1014,7 +1018,7 @@ def xray_repo(
         todos, files_scanned = _scan_source_todos(
             resolved_root,
             is_git=bool(git_info["is_git"]),
-            store=store,
+            store=eff_store,
             viewer=viewer,
         )
     else:
@@ -1169,7 +1173,7 @@ def _atomic_copy_bytes(
     store: Any = None,
 ) -> None:
     cs = _storage_spi()
-    if _store_is_posix(store):
+    if _store_is_posix(store, repo_root):
         dest.parent.mkdir(parents=True, exist_ok=True)
         if dest.exists() and not dest.is_symlink():
             try:
@@ -2270,21 +2274,22 @@ def load_hints_state(
 ) -> dict[str, Any]:
     cs = _storage_spi()
     root = Path(repo_root).expanduser().resolve()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
     base: dict[str, Any] = {
         "schema_version": 1,
         "global_last_shown_epoch": 0.0,
         "hints": {},
     }
-    if store is not None and not _store_is_posix(store):
-        caps = store.capabilities()
-        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+    if not _store_is_posix(eff_store, root):
+        caps = eff_store.capabilities()
+        mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
         ref = cs.ObjRef(
             backend=caps.backend_id,
             mount=mount_id,
             logical_key=f".cns-local/{HINTS_STATE_FILENAME}",
         )
         try:
-            raw_text = _spi_read_text(ref, repo_root=root, store=store, viewer=viewer)
+            raw_text = _spi_read_text(ref, repo_root=root, store=eff_store, viewer=viewer)
         except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
             raise
         except (cs.ArtifactNotFoundError, cs.StorageError):
@@ -2298,7 +2303,7 @@ def load_hints_state(
         if not path.is_file() or path.is_symlink():
             return base
         try:
-            raw = json.loads(_spi_read_text(path, repo_root=root, store=store, viewer=viewer))
+            raw = json.loads(_spi_read_text(path, repo_root=root, store=eff_store, viewer=viewer))
         except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
             raise
         except (OSError, json.JSONDecodeError, cs.StorageError):
@@ -2320,10 +2325,11 @@ def _save_hints_state(
 ) -> Path | str:
     cs = _storage_spi()
     root = Path(repo_root).expanduser().resolve()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
     payload = json.dumps(state, indent=2, sort_keys=True) + "\n"
-    if store is not None and not _store_is_posix(store):
-        caps = store.capabilities()
-        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+    if not _store_is_posix(eff_store, root):
+        caps = eff_store.capabilities()
+        mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
         ref = cs.ObjRef(
             backend=caps.backend_id,
             mount=mount_id,
@@ -2333,7 +2339,7 @@ def _save_hints_state(
             ref,
             payload,
             repo_root=root,
-            store=store,
+            store=eff_store,
             scope_id=cs.SCOPE_LOCAL_PRIVATE,
             mode=0o600,
         )
@@ -2454,13 +2460,14 @@ def upgrade_repo_profile(
             "error": f"Invalid target profile {target_profile!r}; expected 'light' or 'full'.",
         }
     root = Path(repo_root).expanduser().resolve()
-    is_posix = _store_is_posix(store)
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    is_posix = _store_is_posix(eff_store, root)
     cfg_exists = False
     raw_text = ""
     loaded: dict[str, Any] = {}
-    if not is_posix and store is not None:
-        caps = store.capabilities()
-        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+    if not is_posix and eff_store is not None:
+        caps = eff_store.capabilities()
+        mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
         cfg_ref = cs.ObjRef(
             backend=caps.backend_id,
             mount=mount_id,
@@ -2468,7 +2475,7 @@ def upgrade_repo_profile(
         )
         cfg_path: Any = cfg_ref.uri
         try:
-            raw_text = _spi_read_text(cfg_ref, repo_root=root, store=store, viewer=viewer)
+            raw_text = _spi_read_text(cfg_ref, repo_root=root, store=eff_store, viewer=viewer)
             cfg_exists = True
         except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
             raise
@@ -2487,7 +2494,7 @@ def upgrade_repo_profile(
             return {"ok": False, "exit_code": 2, "error": f"Refusing symlinked config path: {cfg_path_obj}"}
         cfg_path = cfg_path_obj
         if cfg_path_obj.is_file():
-            raw_text = _spi_read_text(cfg_path_obj, repo_root=root, store=store, viewer=viewer)
+            raw_text = _spi_read_text(cfg_path_obj, repo_root=root, store=eff_store, viewer=viewer)
             parsed = cns_config.yaml_safe_load(raw_text) or {}
             if not isinstance(parsed, dict):
                 return {"ok": False, "exit_code": 2, "error": f"Config file is not a YAML mapping: {cfg_path_obj}"}
@@ -2545,9 +2552,9 @@ def upgrade_repo_profile(
     if apply:
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         rendered_cfg = yaml.safe_dump(updated, sort_keys=False, allow_unicode=True)
-        if not is_posix and store is not None:
-            caps = store.capabilities()
-            mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        if not is_posix and eff_store is not None:
+            caps = eff_store.capabilities()
+            mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
             if cfg_exists:
                 b_ref = cs.ObjRef(
                     backend=caps.backend_id,
@@ -2558,7 +2565,7 @@ def upgrade_repo_profile(
                     b_ref,
                     raw_text,
                     repo_root=root,
-                    store=store,
+                    store=eff_store,
                     scope_id=cs.SCOPE_LOCAL_PRIVATE,
                     mode=0o600,
                 )
@@ -2567,7 +2574,7 @@ def upgrade_repo_profile(
                 cfg_ref,
                 rendered_cfg,
                 repo_root=root,
-                store=store,
+                store=eff_store,
                 scope_id=cs.SCOPE_PUBLIC,
             )
         else:

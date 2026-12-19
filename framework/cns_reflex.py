@@ -675,7 +675,8 @@ def _reflex_state_lock(
 ) -> Iterator[Path]:
     """Acquire dedicated non-nested reflex state mutex via ``LeaseProvider``."""
     cs = _storage_spi()
-    if _is_posix_store(store):
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    if _is_posix_store(eff_store, root):
         local_dir = _ensure_safe_local_dir(root, create=True)
         lock_path = local_dir / "reflex_state.lock"
         if lock_path.is_symlink():
@@ -686,11 +687,11 @@ def _reflex_state_lock(
     with inproc:
         eff_leases = leases
         if eff_leases is None:
-            if store is not None and callable(getattr(store, "lease_provider", None)):
-                eff_leases = store.lease_provider()
+            if eff_store is not None and callable(getattr(eff_store, "lease_provider", None)):
+                eff_leases = eff_store.lease_provider()
             else:
                 eff_leases = _leases_spi().GitPlainLeaseProvider(root)
-        mount_id = str(getattr(store, "mount_id", None) or getattr(eff_leases, "mount_id", None) or cs.DEFAULT_MOUNT)
+        mount_id = str(getattr(eff_store, "mount_id", None) or getattr(eff_leases, "mount_id", None) or cs.DEFAULT_MOUNT)
         with eff_leases.acquire_mutex(mount_id, "guard", key=f"reflex_state:{root}"):
             yield lock_path
 

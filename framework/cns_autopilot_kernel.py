@@ -2038,7 +2038,8 @@ def results_ledger_lock(
     """Acquire dedicated ``results_ledger`` mutex via ``LeaseProvider`` (NEVER nested with epic/board locks)."""
     cs = _storage_spi()
     root = Path(repo_root).expanduser().resolve()
-    is_posix = _store_is_posix(store)
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    is_posix = _store_is_posix(eff_store, root)
     if is_posix:
         local_dir = _ensure_safe_eos_local_dir(root, create=True)
         lock_path = local_dir / "results_ledger.lock"
@@ -2053,7 +2054,7 @@ def results_ledger_lock(
                     lock_path,
                     "",
                     repo_root=root,
-                    store=store,
+                    store=eff_store,
                     scope_id=cs.SCOPE_LOCAL_PRIVATE,
                     expected_version=cs.CREATE_IF_ABSENT,
                     mode=0o600,
@@ -2069,7 +2070,7 @@ def results_ledger_lock(
     eff_lp, eff_mount = _resolve_lease_provider(
         root,
         lease_provider=lease_provider,
-        store=store,
+        store=eff_store,
         mount_id=mount_id,
     )
     with eff_lp.acquire_mutex(eff_mount, "guard", key=f"results_ledger:{root}"):
@@ -2134,9 +2135,10 @@ class ResultsLedger:
 
     def _load_unlocked(self) -> dict[str, Any]:
         cs = _storage_spi()
-        if self._store is not None and not _store_is_posix(self._store):
-            caps = self._store.capabilities()
-            mount_id = str(getattr(self._store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        eff_store = self._store if self._store is not None else cs.StoreRegistry.for_repo(self.repo_root).get_provider()
+        if not _store_is_posix(eff_store, self.repo_root):
+            caps = eff_store.capabilities()
+            mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
             ref = cs.ObjRef(
                 backend=caps.backend_id,
                 mount=mount_id,
@@ -2144,7 +2146,7 @@ class ResultsLedger:
             )
             eff_viewer = self._viewer if self._viewer is not None else cs.ViewerContext.local_cli()
             try:
-                res = self._store.read(ref, viewer=eff_viewer)
+                res = eff_store.read(ref, viewer=eff_viewer)
                 raw_text = cs.unwrap_readable(res).as_text()
             except cs.ArtifactNotFoundError:
                 return self._empty_doc()
@@ -2308,18 +2310,19 @@ class ResultsLedger:
             else:
                 doc["total_losses"] = int(doc["total_losses"]) + 1
 
-            if self._store is not None and not _store_is_posix(self._store):
+            eff_store = self._store if self._store is not None else _storage_spi().StoreRegistry.for_repo(self.repo_root).get_provider()
+            if not _store_is_posix(eff_store, self.repo_root):
                 _write_eos_local_json_0600(
                     self.repo_root,
                     "results_ledger.json",
                     doc,
-                    store=self._store,
+                    store=eff_store,
                 )
             else:
                 _atomic_write_json_0600(
                     self.path,
                     doc,
-                    store=self._store,
+                    store=eff_store,
                     repo_root=self.repo_root,
                 )
             return dict(entry)
@@ -2470,18 +2473,19 @@ class ResultsLedger:
                             pass
                 entries.append(entry)
             doc["entries"] = entries
-            if self._store is not None and not _store_is_posix(self._store):
+            eff_store = self._store if self._store is not None else _storage_spi().StoreRegistry.for_repo(self.repo_root).get_provider()
+            if not _store_is_posix(eff_store, self.repo_root):
                 _write_eos_local_json_0600(
                     self.repo_root,
                     "results_ledger.json",
                     doc,
-                    store=self._store,
+                    store=eff_store,
                 )
             else:
                 _atomic_write_json_0600(
                     self.path,
                     doc,
-                    store=self._store,
+                    store=eff_store,
                     repo_root=self.repo_root,
                 )
 
@@ -4343,7 +4347,8 @@ def _non_nested_eos_local_lock(
             f"Forbidden nested autopilot lock acquisition: {' -> '.join(held)} -> {lock_kind}"
         )
     root = Path(repo_root).expanduser().resolve()
-    is_posix = _store_is_posix(store)
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    is_posix = _store_is_posix(eff_store, root)
     if is_posix:
         local_dir = _ensure_safe_eos_local_dir(root, create=True)
         if os.name != "nt":
@@ -4363,7 +4368,7 @@ def _non_nested_eos_local_lock(
                     lock_path,
                     "",
                     repo_root=root,
-                    store=store,
+                    store=eff_store,
                     scope_id=cs.SCOPE_LOCAL_PRIVATE,
                     expected_version=cs.CREATE_IF_ABSENT,
                     mode=0o600,
@@ -4386,7 +4391,7 @@ def _non_nested_eos_local_lock(
     eff_lp, eff_mount = _resolve_lease_provider(
         root,
         lease_provider=lease_provider,
-        store=store,
+        store=eff_store,
         mount_id=mount_id,
     )
     with inproc:
@@ -4695,9 +4700,10 @@ def acquire_epic_autopilot_lock(
     cs = _storage_spi()
     csl = _leases_spi()
     root = Path(repo_root).expanduser().resolve()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
     slug = _normalize_epic_lock_slug(epic_id)
     fname = f"autopilot_{slug}.lock" if slug else "autopilot_repo.lock"
-    is_posix = _store_is_posix(store)
+    is_posix = _store_is_posix(eff_store, root)
     if is_posix:
         local_dir = _ensure_safe_eos_local_dir(root, create=True)
         if os.name != "nt":
@@ -4724,18 +4730,18 @@ def acquire_epic_autopilot_lock(
         lock_path = _repo_local_dir(root) / "locks" / fname
 
     # TTL-capable LeaseProvider fast path (e.g. sqlite_local / remote CAS leases).
-    if lease_provider is not None or (store is not None and not is_posix):
+    if lease_provider is not None or (eff_store is not None and not is_posix):
         eff_lp, eff_mount = _resolve_lease_provider(
             root,
             lease_provider=lease_provider,
-            store=store,
+            store=eff_store,
             mount_id=mount_id,
         )
         lp_caps = eff_lp.capabilities()
         if getattr(lp_caps, "supports_ttl", False):
             backend_id = (
-                store.capabilities().backend_id
-                if store is not None
+                eff_store.capabilities().backend_id
+                if eff_store is not None
                 else cs.DEFAULT_BACKEND
             )
             res_ref = cs.ObjRef(
@@ -6554,22 +6560,23 @@ def _read_status_log_unlocked(
 ) -> list[dict[str, Any]]:
     cs = _storage_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
-    if store is not None and not _store_is_posix(store):
-        caps = store.capabilities()
-        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(repo_root).get_provider()
+    if not _store_is_posix(eff_store, repo_root):
+        caps = eff_store.capabilities()
+        mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
         ref = cs.ObjRef(
             backend=caps.backend_id,
             mount=mount_id,
             logical_key=f".cns-local/{AUTOPILOT_STATUS_LOG_FILENAME}",
         )
         try:
-            raw_text = _spi_read_text(ref, repo_root=repo_root, store=store, viewer=eff_viewer)
+            raw_text = _spi_read_text(ref, repo_root=repo_root, store=eff_store, viewer=eff_viewer)
         except cs.ArtifactNotFoundError:
-            if hasattr(store, "read_append_log"):
+            if hasattr(eff_store, "read_append_log"):
                 try:
-                    rows = store.read_append_log(ref, viewer=eff_viewer, limit=MAX_LEDGER_ENTRIES_CAP)
+                    rows = eff_store.read_append_log(ref, viewer=eff_viewer, limit=MAX_LEDGER_ENTRIES_CAP)
                 except TypeError:
-                    rows = store.read_append_log(ref, viewer=eff_viewer)
+                    rows = eff_store.read_append_log(ref, viewer=eff_viewer)
                 parts: list[str] = []
                 for r in rows:
                     if isinstance(r, Mapping) and (
@@ -7010,9 +7017,10 @@ def write_tracked_autopilot_status_md(
 
     out_path = tracked_autopilot_status_md_path(root, epic_root=target_ep if not epic_is_private else None)
     cs = _storage_spi()
-    if store is not None and not _store_is_posix(store):
-        caps = store.capabilities()
-        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    if not _store_is_posix(eff_store, root):
+        caps = eff_store.capabilities()
+        mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
         try:
             rel_key = out_path.relative_to(root).as_posix()
         except ValueError:
@@ -7022,7 +7030,7 @@ def write_tracked_autopilot_status_md(
             out_ref,
             rendered,
             repo_root=root,
-            store=store,
+            store=eff_store,
             scope_id=cs.SCOPE_PUBLIC,
         )
         return res.local_path if getattr(res, "local_path", None) is not None else out_path
@@ -7031,7 +7039,7 @@ def write_tracked_autopilot_status_md(
         out_path,
         rendered,
         repo_root=root,
-        store=store,
+        store=eff_store,
         scope_id=cs.SCOPE_PUBLIC,
     )
     return res.local_path if getattr(res, "local_path", None) is not None else out_path
@@ -7052,15 +7060,16 @@ def append_autopilot_status_entry(
     root = Path(repo_root).expanduser().resolve()
     cs = _storage_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
     priv_epics, priv_uids = _collect_private_epic_scope(root)
     eff_limit = max(50, min(int(history_limit), MAX_LEDGER_ENTRIES_CAP))
 
-    if store is not None and not _store_is_posix(store):
-        caps = store.capabilities()
-        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+    if not _store_is_posix(eff_store, root):
+        caps = eff_store.capabilities()
+        mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
         eff_leases = lease_provider
-        if eff_leases is None and callable(getattr(store, "lease_provider", None)):
-            eff_leases = store.lease_provider()
+        if eff_leases is None and callable(getattr(eff_store, "lease_provider", None)):
+            eff_leases = eff_store.lease_provider()
         lock_ctx = (
             eff_leases.acquire_mutex(mount_id, "guard", key=AUTOPILOT_STATUS_LOG_FILENAME)
             if eff_leases is not None
@@ -7077,7 +7086,7 @@ def append_autopilot_status_entry(
             logical_key=f".cns-local/{AUTOPILOT_STATUS_MD_FILENAME}",
         )
         with lock_ctx:
-            existing = _read_status_log_unlocked(root, store=store, viewer=eff_viewer)
+            existing = _read_status_log_unlocked(root, store=eff_store, viewer=eff_viewer)
             next_seq = max((int(e.get("seq") or 0) for e in existing), default=0) + 1
             norm_entry = _normalize_status_record(
                 record,
@@ -7089,7 +7098,7 @@ def append_autopilot_status_entry(
             all_entries = existing + [norm_entry]
             kept = all_entries[-eff_limit:] if len(all_entries) > eff_limit else all_entries
             body = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in kept)
-            store.write_cas(
+            eff_store.write_cas(
                 log_ref,
                 body,
                 expected_version=cs.UNCONDITIONAL,
@@ -7102,7 +7111,7 @@ def append_autopilot_status_entry(
                 repo_name=root.name,
                 exclude_private=False,
             )
-            store.write_cas(
+            eff_store.write_cas(
                 md_ref,
                 local_md,
                 expected_version=cs.UNCONDITIONAL,
@@ -7114,7 +7123,7 @@ def append_autopilot_status_entry(
                 root,
                 norm_entry,
                 epic_root=epic_root,
-                store=store,
+                store=eff_store,
                 viewer=eff_viewer,
             )
         return dict(norm_entry)

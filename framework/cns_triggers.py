@@ -412,13 +412,16 @@ def _split_front_matter(
     """Read YAML front matter mapping from ``path`` via Storage SPI (fail-closed on Locked/Redacted)."""
     cs = _storage_spi()
     is_ref = isinstance(path, cs.ObjRef)
-    is_posix = _is_posix_store(store) and not is_ref
+    eff_store = store
+    if eff_store is None and repo_root is not None:
+        eff_store = cs.StoreRegistry.for_repo(Path(repo_root).expanduser().resolve()).get_provider()
+    is_posix = _is_posix_store(eff_store, repo_root) and not is_ref
     if is_posix:
         p = Path(path)
         if p.is_symlink() or not p.is_file():
             return {}
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
-    provider, ref = _resolve_store_and_ref(path, store=store, repo_root=repo_root, for_write=False)
+    provider, ref = _resolve_store_and_ref(path, store=eff_store, repo_root=repo_root, for_write=False)
     try:
         read_res = provider.read(ref, viewer=eff_viewer)
     except (cs.ArtifactNotFoundError, OSError):

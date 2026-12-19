@@ -1983,7 +1983,36 @@ def find_repo_root(start: Path) -> Path | None:
     for p in [start, *start.parents]:
         if (p / ".git").exists():
             return p
+    for p in [start, *start.parents]:
+        if (
+            (p / "cns" / "cns_repo_config.yaml").is_file()
+            or (p / "eos" / "cns_repo_config.yaml").is_file()
+            or (p / "eos" / "eos_repo_config.yaml").is_file()
+            or (p / "framework" / "cns_repo_config.yaml").is_file()
+            or (p / ".cns-local").is_dir()
+            or (p / ".eos-local").is_dir()
+        ):
+            return p
     return None
+
+
+def _has_configured_storage_mounts(root: Path) -> bool:
+    """Return True iff repo config declares explicit non-default backend or ``storage.mounts`` (zero sqlite3/SPI import)."""
+    cfg = cns_config.load_repo_config(repo_root=root)
+    storage_cfg = cfg.get("storage") if isinstance(cfg, dict) else None
+    if not isinstance(storage_cfg, dict):
+        return False
+    default_backend = str(
+        storage_cfg.get("default_backend") or storage_cfg.get("backend") or ""
+    ).strip()
+    if default_backend and default_backend != "git_plain":
+        return True
+    mounts = storage_cfg.get("mounts")
+    if isinstance(mounts, dict):
+        return bool(mounts)
+    if isinstance(mounts, list):
+        return any(isinstance(m, dict) and bool(str(m.get("mount_id") or m.get("id") or "").strip()) for m in mounts)
+    return False
 
 
 def short_doc_id(path: Path) -> str:
@@ -2703,15 +2732,23 @@ def load_cards(
 ) -> tuple[dict[str, Card], list[str]]:
     errors: list[str] = []
     cards: dict[str, Card] = {}
-    if store is not None:
+    eff_store = store
+    if eff_store is None:
+        eff_root = epic.repo_root if epic.repo_root is not None else find_repo_root(epic.root.expanduser().resolve())
+        if eff_root is not None and _has_configured_storage_mounts(eff_root):
+            cs = _storage_spi()
+            reg = cs.StoreRegistry.for_repo(eff_root)
+            ref = reg.to_ref(epic.work, repo_root=eff_root, for_write=False)
+            eff_store = reg.get_provider(ref.mount)
+    if eff_store is not None:
         cs = _storage_spi()
         eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
-        caps = store.capabilities()
+        caps = eff_store.capabilities()
         cand_prefixes: list[str] = []
         if prefix is not None:
             cand_prefixes.append(prefix.strip("/"))
         else:
-            mount_root = getattr(store, "mount_root", None) or getattr(store, "repo_root", None) or epic.repo_root
+            mount_root = getattr(eff_store, "mount_root", None) or getattr(eff_store, "repo_root", None) or epic.repo_root
             if mount_root is not None and epic.work.is_absolute():
                 try:
                     rel_work = epic.work.resolve().relative_to(Path(mount_root).resolve()).as_posix()
@@ -2724,17 +2761,17 @@ def load_cards(
                 cand_prefixes.append(f"{epic_rel}/_eos/work")
         entries: list[Any] = []
         for pref in cand_prefixes:
-            found = store.list_refs(pref, viewer=eff_viewer, recursive=False)
+            found = eff_store.list_refs(pref, viewer=eff_viewer, recursive=False)
             if found:
                 entries = [e for e in found if str(e.ref.logical_key).endswith(".md")]
                 break
         entries.sort(key=lambda e: natural_key(Path(e.ref.logical_key).stem))
-        base_root = getattr(store, "mount_root", None) or getattr(store, "repo_root", None)
+        base_root = getattr(eff_store, "mount_root", None) or getattr(eff_store, "repo_root", None)
         for entry in entries:
             local_p: Path | None = None
             if caps.posix_path_backed and base_root is not None:
                 local_p = Path(base_root) / entry.ref.logical_key
-            card = parse_card_from_store(entry.ref, store=store, viewer=eff_viewer, local_path=local_p)
+            card = parse_card_from_store(entry.ref, store=eff_store, viewer=eff_viewer, local_path=local_p)
             if card.id in cards:
                 existing_label = cards[card.id].path.name if cards[card.id].path else str(cards[card.id].ref)
                 cur_label = Path(entry.ref.logical_key).name

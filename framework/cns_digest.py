@@ -325,14 +325,15 @@ def _collect_private_stream_prefixes(
         ".cns-local/cns_local_streams.yaml",
         ".eos-local/cns_local_streams.yaml",
     )
-    if _is_non_posix_store(store):
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(repo_root).get_provider()
+    if _is_non_posix_store(eff_store, repo_root):
         eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
-        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
-        backend_id = store.capabilities().backend_id
+        mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        backend_id = eff_store.capabilities().backend_id
         for rel in rel_cands:
             ref = cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel)
             try:
-                raw_text = _read_text_spi(ref, repo_root=repo_root, store=store, viewer=eff_viewer, errors="replace")
+                raw_text = _read_text_spi(ref, repo_root=repo_root, store=eff_store, viewer=eff_viewer, errors="replace")
                 doc = cns_config.yaml_safe_load(raw_text)
             except cs.ArtifactNotFoundError:
                 doc = None
@@ -385,15 +386,16 @@ def _discover_epics(
 ) -> tuple[list[Path], set[str]]:
     """Return ``(included_epic_dirs, private_epic_ids)``."""
     cs = _storage_spi()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(repo_root).get_provider()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.from_exclude_private(exclude_private)
     included: list[Path] = []
     private_epic_ids: set[str] = set()
     seen_epics: set[Path] = set()
     skip_dirs = {".git", ".pytest_cache", "__pycache__", "node_modules", ".venv", "venv", ".cns-site", ".cns-board", ".eos-site", ".eos-board"}
 
-    if _is_non_posix_store(store):
+    if _is_non_posix_store(eff_store, repo_root):
         epic_meta_refs: dict[str, tuple[str, Any]] = {}
-        for entry in store.list_refs("", viewer=eff_viewer, recursive=True):
+        for entry in eff_store.list_refs("", viewer=eff_viewer, recursive=True):
             parts = entry.ref.logical_key.split("/")
             if len(parts) >= 2 and parts[-1] == "EPIC.md" and parts[-2] in ("_cns", "_eos"):
                 ep_rel = "/".join(parts[:-2])
@@ -408,7 +410,7 @@ def _discover_epics(
             is_priv = _is_private_rel_path(ep_rel, private_prefixes)
             if not is_priv:
                 try:
-                    ep_fm, _ = _parse_markdown_front_matter(epic_ref, repo_root=repo_root, store=store, viewer=eff_viewer)
+                    ep_fm, _ = _parse_markdown_front_matter(epic_ref, repo_root=repo_root, store=eff_store, viewer=eff_viewer)
                 except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
                     if exclude_private:
                         private_epic_ids.add(epic_dir.name)
@@ -505,11 +507,12 @@ def _collect_completed_cards_and_prior_attempts(
     viewer: Any = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[str]]:
     cs = _storage_spi()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(repo_root).get_provider()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.from_exclude_private(exclude_private)
     completed_cards: list[dict[str, Any]] = []
     card_lessons: list[dict[str, Any]] = []
     private_card_uids: set[str] = set()
-    is_non_posix = _is_non_posix_store(store)
+    is_non_posix = _is_non_posix_store(eff_store, repo_root)
 
     for epic_dir in epic_dirs:
         epic_id = epic_dir.name
@@ -521,7 +524,7 @@ def _collect_completed_cards_and_prior_attempts(
             card_items: list[tuple[Any, str]] = []
             for meta_name in ("_cns", "_eos"):
                 prefix = f"{ep_rel}/{meta_name}/work" if ep_rel else f"{meta_name}/work"
-                entries = store.list_refs(prefix, viewer=eff_viewer, recursive=False)
+                entries = eff_store.list_refs(prefix, viewer=eff_viewer, recursive=False)
                 if entries:
                     card_items = [
                         (e.ref, Path(e.ref.logical_key).stem)
@@ -541,7 +544,7 @@ def _collect_completed_cards_and_prior_attempts(
         for card_target, card_stem in card_items:
             try:
                 fm, body = _parse_markdown_front_matter(
-                    card_target, repo_root=repo_root, store=store, viewer=eff_viewer
+                    card_target, repo_root=repo_root, store=eff_store, viewer=eff_viewer
                 )
             except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
                 if exclude_private:
@@ -606,23 +609,24 @@ def _collect_recent_decisions(
 ) -> list[dict[str, Any]]:
     cs = _storage_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
-    is_non_posix = _is_non_posix_store(store)
     decisions: list[dict[str, Any]] = []
     for epic_dir in epic_dirs:
         eff_root = repo_root if repo_root is not None else epic_dir.parent
+        eff_store = store if store is not None else cs.StoreRegistry.for_repo(eff_root).get_provider()
+        is_non_posix = _is_non_posix_store(eff_store, eff_root)
         if is_non_posix:
             try:
                 ep_rel = epic_dir.relative_to(eff_root).as_posix()
             except ValueError:
                 ep_rel = epic_dir.as_posix().strip("/")
-            mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
-            backend_id = store.capabilities().backend_id
+            mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
+            backend_id = eff_store.capabilities().backend_id
             raw_text: str | None = None
             for meta_name in ("_cns", "_eos"):
                 dec_key = f"{ep_rel}/{meta_name}/DECISIONS.md" if ep_rel else f"{meta_name}/DECISIONS.md"
                 dec_ref = cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=dec_key)
                 try:
-                    raw_text = _read_text_spi(dec_ref, repo_root=eff_root, store=store, viewer=eff_viewer, errors="replace")
+                    raw_text = _read_text_spi(dec_ref, repo_root=eff_root, store=eff_store, viewer=eff_viewer, errors="replace")
                     break
                 except cs.ArtifactNotFoundError:
                     continue
@@ -765,10 +769,11 @@ def _collect_rewind_attempts(
     else:
         eff_viewer = cs.ViewerContext.from_exclude_private(exclude_private)
     lessons: list[dict[str, Any]] = []
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(repo_root).get_provider()
 
-    if _is_non_posix_store(store):
+    if _is_non_posix_store(eff_store, repo_root):
         for prefix in (".cns-local/attempts", ".eos-local/attempts"):
-            for entry in store.list_refs(prefix, viewer=eff_viewer, recursive=True):
+            for entry in eff_store.list_refs(prefix, viewer=eff_viewer, recursive=True):
                 parts = entry.ref.logical_key.split("/")
                 if len(parts) < 5 or not parts[-1].startswith("epoch_") or not parts[-1].endswith(".json"):
                     continue
@@ -777,7 +782,7 @@ def _collect_rewind_attempts(
                 if exclude_private and (epic_id in private_epic_ids or card_uid in private_card_uids):
                     continue
                 try:
-                    data = json.loads(_read_text_spi(entry.ref, repo_root=repo_root, store=store, viewer=eff_viewer))
+                    data = json.loads(_read_text_spi(entry.ref, repo_root=repo_root, store=eff_store, viewer=eff_viewer))
                 except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
                     if exclude_private:
                         continue
@@ -883,14 +888,15 @@ def _collect_finops_totals(
         "output_tokens": 0,
         "cache_read_tokens": 0,
     }
-    if _is_non_posix_store(store):
-        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
-        backend_id = store.capabilities().backend_id
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(repo_root).get_provider()
+    if _is_non_posix_store(eff_store, repo_root):
+        mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        backend_id = eff_store.capabilities().backend_id
         raw: Any = None
         for lkey in (".cns-local/usage_ledger.json", ".eos-local/usage_ledger.json"):
             lref = cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=lkey)
             try:
-                raw = json.loads(_read_text_spi(lref, repo_root=repo_root, store=store, viewer=eff_viewer))
+                raw = json.loads(_read_text_spi(lref, repo_root=repo_root, store=eff_store, viewer=eff_viewer))
                 break
             except cs.ArtifactNotFoundError:
                 continue
@@ -1453,27 +1459,28 @@ def _collect_strategy_epic_and_card_state(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     cs = _storage_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.from_exclude_private(exclude_private)
-    is_non_posix = _is_non_posix_store(store)
     active_epics: list[dict[str, Any]] = []
     blockers: list[dict[str, Any]] = []
 
     for epic_dir in epic_dirs:
         eff_root = repo_root if repo_root is not None else epic_dir.parent
+        eff_store = store if store is not None else cs.StoreRegistry.for_repo(eff_root).get_provider()
+        is_non_posix = _is_non_posix_store(eff_store, eff_root)
         epic_id = epic_dir.name
         if is_non_posix:
             try:
                 ep_rel = epic_dir.relative_to(eff_root).as_posix()
             except ValueError:
                 ep_rel = epic_dir.as_posix().strip("/")
-            mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
-            backend_id = store.capabilities().backend_id
+            mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
+            backend_id = eff_store.capabilities().backend_id
             ep_fm: dict[str, Any] = {}
             chosen_meta = "_cns"
             for meta_name in ("_cns", "_eos"):
                 ep_key = f"{ep_rel}/{meta_name}/EPIC.md" if ep_rel else f"{meta_name}/EPIC.md"
                 ep_ref = cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=ep_key)
                 try:
-                    ep_fm, _ = _parse_markdown_front_matter(ep_ref, repo_root=eff_root, store=store, viewer=eff_viewer)
+                    ep_fm, _ = _parse_markdown_front_matter(ep_ref, repo_root=eff_root, store=eff_store, viewer=eff_viewer)
                     chosen_meta = meta_name
                     break
                 except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
@@ -1486,14 +1493,14 @@ def _collect_strategy_epic_and_card_state(
             work_prefix = f"{ep_rel}/{chosen_meta}/work" if ep_rel else f"{chosen_meta}/work"
             card_items: list[tuple[Any, str]] = [
                 (e.ref, Path(e.ref.logical_key).stem)
-                for e in store.list_refs(work_prefix, viewer=eff_viewer, recursive=False)
+                for e in eff_store.list_refs(work_prefix, viewer=eff_viewer, recursive=False)
                 if e.ref.logical_key.endswith(".md")
             ]
         else:
             cns_dir = cns_config.resolve_epic_meta_dir(epic_dir)
             try:
                 ep_fm, _ = _parse_markdown_front_matter(
-                    cns_dir / "EPIC.md", repo_root=eff_root, store=store, viewer=eff_viewer
+                    cns_dir / "EPIC.md", repo_root=eff_root, store=eff_store, viewer=eff_viewer
                 )
             except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
                 if exclude_private:
@@ -1522,7 +1529,7 @@ def _collect_strategy_epic_and_card_state(
         for card_target, card_stem in card_items:
             try:
                 fm, _body = _parse_markdown_front_matter(
-                    card_target, repo_root=eff_root, store=store, viewer=eff_viewer
+                    card_target, repo_root=eff_root, store=eff_store, viewer=eff_viewer
                 )
             except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
                 if exclude_private:
@@ -2070,15 +2077,16 @@ def build_strategy_digest(
             digest["llm_status"] = f"fallback_zero_cost:{exc}"
 
     if write and validated_out is not None:
-        if _is_non_posix_store(store):
+        eff_store = store if store is not None else cs.StoreRegistry.for_repo(resolved_root).get_provider()
+        if _is_non_posix_store(eff_store, resolved_root):
             rel_key = validated_out.relative_to(resolved_root).as_posix()
-            mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+            mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
             out_ref = cs.ObjRef(
-                backend=store.capabilities().backend_id,
+                backend=eff_store.capabilities().backend_id,
                 mount=mount_id,
                 logical_key=rel_key,
             )
-            store.write_cas(
+            eff_store.write_cas(
                 out_ref,
                 digest["markdown"],
                 expected_version=cs.UNCONDITIONAL,

@@ -59,9 +59,11 @@ def _storage_spi() -> Any:
     return _cs
 
 
-def _is_posix_store(store: Any) -> bool:
+def _is_posix_store(store: Any, repo_root: Path | str | None = None) -> bool:
     if store is None:
-        return True
+        if repo_root is None:
+            return True
+        store = _storage_spi().StoreRegistry.for_repo(Path(repo_root).expanduser().resolve()).get_provider()
     return bool(store.capabilities().posix_path_backed)
 
 
@@ -1881,7 +1883,8 @@ def record_routing_audit_event(
     cs = _storage_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
     root = _validate_repo_root(repo_root)
-    is_posix = _is_posix_store(store)
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    is_posix = _is_posix_store(eff_store, root)
     if is_posix:
         state_dir = cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local")
         rel_state = state_dir.relative_to(root)
@@ -1893,7 +1896,7 @@ def record_routing_audit_event(
         audit_path = root / ".cns-local" / "intake_routing_audit.json"
         read_target = ".cns-local/intake_routing_audit.json"
 
-    provider, ref = _resolve_store_and_ref(read_target, store=store, repo_root=root, for_write=False)
+    provider, ref = _resolve_store_and_ref(read_target, store=eff_store, repo_root=root, for_write=False)
     entries: list[dict[str, Any]] = []
     try:
         read_res = provider.read(ref, viewer=eff_viewer)
@@ -1918,7 +1921,7 @@ def record_routing_audit_event(
         indent=2,
         ensure_ascii=False,
     ) + "\n"
-    w_provider, w_ref = _resolve_store_and_ref(read_target, store=store, repo_root=root, for_write=True)
+    w_provider, w_ref = _resolve_store_and_ref(read_target, store=eff_store, repo_root=root, for_write=True)
     res = w_provider.write_cas(
         w_ref,
         payload,

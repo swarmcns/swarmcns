@@ -488,7 +488,7 @@ def _read_bytes_nofollow(
     viewer: Any = None,
 ) -> bytes:
     cs = _storage_spi()
-    if _is_posix_store(store):
+    if _is_posix_store(store, boundary_root):
         _assert_no_symlinks_to(boundary_root, path, label=label)
     try:
         return _spi_read_bytes(
@@ -513,7 +513,8 @@ def _write_bytes_0600_nofollow(
     store: Any = None,
 ) -> Path:
     cs = _storage_spi()
-    if _is_posix_store(store):
+    is_posix = _is_posix_store(store, boundary_root)
+    if is_posix:
         path.parent.mkdir(parents=True, exist_ok=True)
         _assert_no_symlinks_to(boundary_root, path, label=label)
     _spi_write_bytes(
@@ -524,7 +525,7 @@ def _write_bytes_0600_nofollow(
         scope_id=cs.SCOPE_LOCAL_PRIVATE,
         mode=0o600,
     )
-    if _is_posix_store(store) and os.name != "nt":
+    if is_posix and os.name != "nt":
         try:
             if stat.S_IMODE(path.stat().st_mode) != 0o600:
                 os.chmod(path, 0o600)
@@ -542,7 +543,8 @@ def _write_json_0600_nofollow(
     store: Any = None,
 ) -> Path:
     cs = _storage_spi()
-    if _is_posix_store(store):
+    is_posix = _is_posix_store(store, boundary_root)
+    if is_posix:
         path.parent.mkdir(parents=True, exist_ok=True)
         _assert_no_symlinks_to(boundary_root, path, label=label)
     _spi_write_json(
@@ -553,7 +555,7 @@ def _write_json_0600_nofollow(
         scope_id=cs.SCOPE_LOCAL_PRIVATE,
         mode=0o600,
     )
-    if _is_posix_store(store) and os.name != "nt":
+    if is_posix and os.name != "nt":
         try:
             if stat.S_IMODE(path.stat().st_mode) != 0o600:
                 os.chmod(path, 0o600)
@@ -598,7 +600,9 @@ def chain_lock(
 ) -> Iterator[Path]:
     """Acquire dedicated non-nested chain mutex via ``LeaseProvider`` (NEVER nested with other locks)."""
     cs = _storage_spi()
-    if _is_posix_store(store):
+    raw_root = Path(repo_root).expanduser().resolve()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(raw_root).get_provider()
+    if _is_posix_store(eff_store, raw_root):
         primary = cns_worktree.resolve_primary_repo_root(repo_root)
         dirs = _resolve_chain_dirs(primary)
         local_chains = dirs["local_chains"]
@@ -611,7 +615,7 @@ def chain_lock(
         lock_path = local_chains / ".chain.lock"
         _assert_no_symlinks_to(primary, lock_path, label="chain_lock")
     else:
-        primary = Path(repo_root).expanduser().resolve()
+        primary = raw_root
         lock_path = primary / ".cns-local" / "chains" / ".chain.lock"
 
     held: list[str] = getattr(_CHAIN_HELD_TLS, "locks", None)
@@ -625,11 +629,11 @@ def chain_lock(
     with inproc:
         eff_leases = leases
         if eff_leases is None:
-            if store is not None and callable(getattr(store, "lease_provider", None)):
-                eff_leases = store.lease_provider()
+            if eff_store is not None and callable(getattr(eff_store, "lease_provider", None)):
+                eff_leases = eff_store.lease_provider()
             else:
                 eff_leases = _leases_spi().GitPlainLeaseProvider(primary)
-        mount_id = str(getattr(store, "mount_id", None) or getattr(eff_leases, "mount_id", None) or cs.DEFAULT_MOUNT)
+        mount_id = str(getattr(eff_store, "mount_id", None) or getattr(eff_leases, "mount_id", None) or cs.DEFAULT_MOUNT)
         with eff_leases.acquire_mutex(mount_id, "guard", key=f"chain:{primary}"):
             held.append("chain_lock")
             try:
@@ -1756,8 +1760,10 @@ def plan_chain(
         if not mpath.is_file():
             raise ChainValidationError(f"Chain manifest file not found: {mpath}")
         try:
-            m_root = primary if mpath.resolve().is_relative_to(primary) else mpath.parent.resolve()
-            raw_obj = json.loads(_spi_read_text(mpath, repo_root=m_root, store=eff_store, viewer=viewer))
+            in_primary = mpath.resolve().is_relative_to(primary)
+            m_root = primary if in_primary else mpath.parent.resolve()
+            m_store = eff_store if in_primary else None
+            raw_obj = json.loads(_spi_read_text(mpath, repo_root=m_root, store=m_store, viewer=viewer))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, cs.StorageError) as exc:
             raise ChainValidationError(f"Failed to parse chain manifest {mpath}: {exc}") from exc
     elif isinstance(manifest, Mapping):
@@ -1821,7 +1827,11 @@ def approve_chain(
     viewer: Any = None,
 ) -> dict[str, Any]:
     """Verify exact draft manifest SHA-256 and write ``0o600`` ``.approved.json`` snapshot."""
-    primary = cns_worktree.resolve_primary_repo_root(repo_root)
+    cs = _storage_spi()
+    raw_root = Path(repo_root).expanduser().resolve()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(raw_root).get_provider()
+    is_posix = _is_posix_store(eff_store, raw_root)
+    primary = cns_worktree.resolve_primary_repo_root(repo_root) if is_posix else raw_root
     clean_id = _validate_chain_token(chain_id, "chain_id")
     clean_sha = str(confirm_sha or "").strip().lower()
     if not _HEX_PREFIX_RE.fullmatch(clean_sha):
@@ -1829,23 +1839,32 @@ def approve_chain(
             "confirm_sha must be an 8..64 character hexadecimal SHA-256 prefix or full digest"
         )
     clean_actor = str(actor or "owner").strip() or "owner"
-    cs = _storage_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
-    eff_store = store if store is not None else cs.StoreRegistry.for_repo(primary).get_provider()
-    if not _is_posix_store(eff_store):
+    if not is_posix:
         caps = eff_store.capabilities()
         mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
         dref = cs.ObjRef(
             backend=caps.backend_id,
             mount=mount_id,
+            logical_key=f".cns-board/chains/{clean_id}.draft.json",
+        )
+        legacy_dref = cs.ObjRef(
+            backend=caps.backend_id,
+            mount=mount_id,
             logical_key=f".cns-local/chains/{clean_id}.draft.json",
         )
-        try:
-            draft_text = _spi_read_text(dref, repo_root=primary, store=eff_store, viewer=eff_viewer)
-        except (cs.ArtifactNotFoundError, FileNotFoundError) as exc:
+        draft_text: str | None = None
+        for cand_ref in (dref, legacy_dref):
+            try:
+                draft_text = _spi_read_text(cand_ref, repo_root=primary, store=eff_store, viewer=eff_viewer)
+                dref = cand_ref
+                break
+            except (cs.ArtifactNotFoundError, FileNotFoundError):
+                continue
+        if draft_text is None:
             raise ChainApprovalError(
                 f"Draft manifest not found at {dref.uri}; run `cns chain plan --save` first"
-            ) from exc
+            )
         draft_bytes = draft_text.encode("utf-8")
         raw_sha = compute_sha256_hex(draft_bytes)
         try:
@@ -1875,33 +1894,34 @@ def approve_chain(
             mount=mount_id,
             logical_key=f".cns-local/chains/{clean_id}.state.json",
         )
-        eff_store.write_cas(
-            aref,
-            draft_text,
-            expected_version=cs.UNCONDITIONAL,
-            scope_id=cs.SCOPE_LOCAL_PRIVATE,
-            mode=0o600,
-        )
-        existing = _load_state_unlocked(primary, clean_id, store=eff_store, viewer=eff_viewer)
-        if existing and existing.get("manifest_sha256") == raw_sha and existing.get("status") not in ("cancelled",):
-            existing["approved_by"] = clean_actor
-            existing["approved_at"] = _utc_iso()
-            existing["updated_at"] = _utc_iso()
-            state = existing
-        else:
-            state = _init_state_from_manifest(
-                normalized,
-                approved_sha=raw_sha,
-                canonical_sha=canon_sha,
-                actor=clean_actor,
+        with chain_lock(primary, store=eff_store):
+            eff_store.write_cas(
+                aref,
+                draft_text,
+                expected_version=cs.UNCONDITIONAL,
+                scope_id=cs.SCOPE_LOCAL_PRIVATE,
+                mode=0o600,
             )
-        eff_store.write_cas(
-            sref,
-            json.dumps(state, indent=2, ensure_ascii=False) + "\n",
-            expected_version=cs.UNCONDITIONAL,
-            scope_id=cs.SCOPE_LOCAL_PRIVATE,
-            mode=0o600,
-        )
+            existing = _load_state_unlocked(primary, clean_id, store=eff_store, viewer=eff_viewer)
+            if existing and existing.get("manifest_sha256") == raw_sha and existing.get("status") not in ("cancelled",):
+                existing["approved_by"] = clean_actor
+                existing["approved_at"] = _utc_iso()
+                existing["updated_at"] = _utc_iso()
+                state = existing
+            else:
+                state = _init_state_from_manifest(
+                    normalized,
+                    approved_sha=raw_sha,
+                    canonical_sha=canon_sha,
+                    actor=clean_actor,
+                )
+            eff_store.write_cas(
+                sref,
+                json.dumps(state, indent=2, ensure_ascii=False) + "\n",
+                expected_version=cs.UNCONDITIONAL,
+                scope_id=cs.SCOPE_LOCAL_PRIVATE,
+                mode=0o600,
+            )
         return {
             "ok": True,
             "chain_id": clean_id,
@@ -1942,10 +1962,10 @@ def approve_chain(
             f"got draft={raw_sha[:16]}..."
         )
 
-    with chain_lock(primary):
+    with chain_lock(primary, store=eff_store):
         apath = _approved_path(dirs, clean_id)
         _write_bytes_0600_nofollow(apath, draft_bytes, boundary_root=primary, label="approved_manifest")
-        existing = _load_state_unlocked(primary, clean_id, store=store, viewer=eff_viewer)
+        existing = _load_state_unlocked(primary, clean_id, store=eff_store, viewer=eff_viewer)
         if existing and existing.get("manifest_sha256") == raw_sha and existing.get("status") not in ("cancelled",):
             existing["approved_by"] = clean_actor
             existing["approved_at"] = _utc_iso()

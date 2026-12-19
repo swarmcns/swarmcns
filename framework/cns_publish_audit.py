@@ -620,7 +620,10 @@ def _read_text_bounded(
     (never coerces non-readable results to ``""``).
     """
     cs = _storage_spi()
-    is_posix = _store_is_posix(store)
+    eff_store = store
+    if eff_store is None and repo_root is not None:
+        eff_store = cs.StoreRegistry.for_repo(Path(repo_root).expanduser().resolve()).get_provider()
+    is_posix = _store_is_posix(eff_store, repo_root)
     if is_posix and not isinstance(path, cs.ObjRef):
         p = Path(path)
         if p.is_symlink() or not p.is_file():
@@ -635,7 +638,7 @@ def _read_text_bounded(
         raw = _spi_read_bytes(
             path,
             repo_root=repo_root,
-            store=store,
+            store=eff_store,
             viewer=viewer,
             max_bytes=max_bytes,
         )
@@ -818,7 +821,8 @@ def _scan_plane1_working_tree(
 ) -> dict[str, Any]:
     cs = _storage_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
-    is_posix = _store_is_posix(store)
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    is_posix = _store_is_posix(eff_store, root)
     allowed_emails = (
         frozenset(
             str(e).strip().lower() for e in (policy.get("allowed_public_emails") or []) if str(e).strip()
@@ -826,8 +830,8 @@ def _scan_plane1_working_tree(
         | cns_privacy.DEFAULT_PUBLIC_ROLE_EMAILS
     )
     posture = str(policy.get("repo_posture") or "private_may_publish").strip().lower()
-    if not is_posix and store is not None:
-        candidate_files = _list_store_candidate_files(store, viewer=eff_viewer)
+    if not is_posix and eff_store is not None:
+        candidate_files = _list_store_candidate_files(eff_store, viewer=eff_viewer)
     elif is_git:
         candidate_files = sorted(tracked_files | staged_files)
     else:
@@ -925,18 +929,18 @@ def _scan_plane1_working_tree(
         try:
             read_target: Any = (
                 cs.ObjRef(
-                    backend=store.capabilities().backend_id,
-                    mount=str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT),
+                    backend=eff_store.capabilities().backend_id,
+                    mount=str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT),
                     logical_key=norm,
                 )
-                if not is_posix and store is not None
+                if not is_posix and eff_store is not None
                 else full_path
             )
             text, is_bin, is_oversize = _read_text_bounded(
                 read_target,
                 max_bytes,
                 repo_root=root,
-                store=store,
+                store=eff_store,
                 viewer=eff_viewer,
             )
         except cs.ArtifactLockedError as exc:
@@ -2059,9 +2063,10 @@ def _scan_plane4_cross_boundary_impl(
 ) -> dict[str, Any]:
     cs = _storage_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
-    is_posix = _store_is_posix(store)
-    if not is_posix and store is not None:
-        candidate_files = _list_store_candidate_files(store, viewer=eff_viewer)
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    is_posix = _store_is_posix(eff_store, root)
+    if not is_posix and eff_store is not None:
+        candidate_files = _list_store_candidate_files(eff_store, viewer=eff_viewer)
     elif is_git:
         candidate_files = sorted(tracked_files | staged_files)
     else:
@@ -2079,11 +2084,11 @@ def _scan_plane4_cross_boundary_impl(
         full_p = root / norm
         read_target: Any = (
             cs.ObjRef(
-                backend=store.capabilities().backend_id,
-                mount=str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT),
+                backend=eff_store.capabilities().backend_id,
+                mount=str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT),
                 logical_key=norm,
             )
-            if not is_posix and store is not None
+            if not is_posix and eff_store is not None
             else full_p
         )
         try:
@@ -2091,7 +2096,7 @@ def _scan_plane4_cross_boundary_impl(
                 read_target,
                 max_bytes,
                 repo_root=root,
-                store=store,
+                store=eff_store,
                 viewer=eff_viewer,
             )
         except cs.ArtifactLockedError as exc:
@@ -2610,10 +2615,11 @@ def run_publish_audit(
     cs = _storage_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
     root = Path(repo_root).expanduser().resolve()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
     exc_path = Path(exceptions_path).expanduser().resolve() if exceptions_path is not None else None
     collector = _FindingCollector()
 
-    git_capable = _store_is_git_capable(store, root)
+    git_capable = _store_is_git_capable(eff_store, root)
     if git_capable:
         is_git, tracked_files, staged_files = cns_privacy._git_tracked_and_staged_files(root)
     else:
@@ -2653,7 +2659,7 @@ def run_publish_audit(
         max_bytes=max_bytes,
         exceptions_path=exc_path,
         collector=collector,
-        store=store,
+        store=eff_store,
         viewer=eff_viewer,
     )
     plane2, history_stats = _scan_plane2_git_history(
@@ -2677,7 +2683,7 @@ def run_publish_audit(
         collector=collector,
         strict=strict,
         allow_truncated_history=allow_truncated_history,
-        store=store,
+        store=eff_store,
         viewer=eff_viewer,
         git_capable=git_capable,
     )
@@ -2691,7 +2697,7 @@ def run_publish_audit(
         exceptions_path=exc_path,
         ledger_path=ledger_path,
         collector=collector,
-        store=store,
+        store=eff_store,
         viewer=eff_viewer,
     )
     plane5 = _build_plane5_hosting_checklist(collector)

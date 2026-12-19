@@ -1400,23 +1400,24 @@ def evaluate_human_wait_reminder(
         state_path, state = _read_state_file(root, create_dir=False, store=store, viewer=viewer)
         return _evaluate_unlocked(state_path, state, allow_write=False)
 
-    if _is_posix_store(store):
+    cs = _storage_spi()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    if _is_posix_store(eff_store, root):
         local_dir = _ensure_safe_local_dir(root, create=False)
         if not (local_dir / "human_wait_state.json").exists():
-            state_path, state = _read_state_file(root, create_dir=False, store=store, viewer=viewer)
+            state_path, state = _read_state_file(root, create_dir=False, store=eff_store, viewer=viewer)
             return _evaluate_unlocked(state_path, state, allow_write=False)
     else:
-        cs = _storage_spi()
         eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
-        prov, ref = _resolve_store_and_ref(root, HUMAN_WAIT_STATE_REL, store=store, for_write=False)
+        prov, ref = _resolve_store_and_ref(root, HUMAN_WAIT_STATE_REL, store=eff_store, for_write=False)
         st = prov.stat(ref, viewer=eff_viewer)
         if st is None:
             return _evaluate_unlocked(root / HUMAN_WAIT_STATE_REL, _default_state(), allow_write=False)
         if not isinstance(st, cs.ArtifactMeta):
             cs.unwrap_readable(st)
 
-    with _human_wait_lock(root, leases=leases, store=store):
-        state_path, state = _read_state_file(root, create_dir=False, store=store, viewer=viewer)
+    with _human_wait_lock(root, leases=leases, store=eff_store):
+        state_path, state = _read_state_file(root, create_dir=False, store=eff_store, viewer=viewer)
         return _evaluate_unlocked(state_path, state, allow_write=True)
 
 
