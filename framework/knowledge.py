@@ -1006,16 +1006,33 @@ def compute_provenance_coverage(
         for dec in raw_decisions:
             dec_vis_raw = dec.field_norm("visibility").strip().lower()
             vis_raw = dec_vis_raw or ("private" if ep_priv else "public")
+            dec_priv_flag = _truthy(dec.field_norm("private").strip().strip("*_`"))
+            dec_is_priv_flag = (
+                _truthy(dec.field_norm("is_private").strip().strip("*_`"))
+                or _truthy(dec.field_norm("is private").strip().strip("*_`"))
+            )
+            dec_any_priv = dec_priv_flag or dec_is_priv_flag
             dec_tags = [t.strip() for t in re.split(r"[,\s]+", dec.field_norm("tags").strip("[]")) if t.strip()]
+            dec_stream = dec.field_norm("stream").strip() or None
+            dec_scope_raw = dec.field_norm("scope_id").strip() or None
+            dec_meta_dict: dict[str, Any] = {
+                "visibility": dec_vis_raw,
+                "tags": dec_tags,
+                "stream": dec_stream,
+                "private": dec_priv_flag,
+                "is_private": dec_is_priv_flag,
+                "scope_id": dec_scope_raw,
+            }
             is_priv = bool(
                 ep_priv
                 or vis_raw in _PRIVATE_VISIBILITIES
+                or dec_any_priv
                 or _rel_matches_private_prefix(dec_rel, priv_rels_list, policy)
                 or cns_privacy.card_matches_private_policy(
                     visibility=dec_vis_raw,
-                    stream_id=dec.field_norm("stream") or None,
+                    stream_id=dec_stream,
                     tags=dec_tags,
-                    card_meta=None,
+                    card_meta=dec_meta_dict,
                     policy=policy,
                     repo_root=root,
                 )
@@ -1023,10 +1040,11 @@ def compute_provenance_coverage(
             if use_viewer:
                 d_is_lp = bool(
                     ep_scope == "local_private"
+                    or dec_any_priv
                     or dec_vis_raw in ("private", "local_private")
                     or _rel_matches_private_prefix(dec_rel, priv_rels_list, policy)
                     or cns_privacy.card_has_local_private_policy(
-                        {"visibility": dec_vis_raw, "tags": dec_tags, "stream": dec.field_norm("stream") or None},
+                        dec_meta_dict,
                         root,
                         epic_root=ep.root,
                         tags=dec_tags,
@@ -1034,7 +1052,7 @@ def compute_provenance_coverage(
                     )
                 )
                 d_scope = _derive_coverage_scope(
-                    explicit_scope=dec.field_norm("scope_id") or None,
+                    explicit_scope=dec_scope_raw,
                     visibility=dec_vis_raw,
                     is_local_private=d_is_lp,
                     parent_scope=ep_scope,

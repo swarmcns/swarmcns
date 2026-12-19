@@ -2394,15 +2394,30 @@ def collect_private_board_scope(
     except Exception:  # noqa: BLE001 — fail closed on symlink/corrupt sidecar
         sidecar_map = {}
         sidecar_failed = True
+    mount_ok = True
+    mount_scope_roots: list[tuple[Path, str]] = []
+    mount_cfg_doc: dict[str, Any] | None = None
     policy = _eos_priv.load_privacy_policy(root)
     all_cfg_streams: list[dict[str, Any]] = list(_eos_priv._load_all_configured_streams(root))
     if config_path is not None:
         cfg_p = Path(config_path)
         if cfg_p.is_file() and not cfg_p.is_symlink():
-            cfg_doc = _eos_priv._load_yaml_mapping(cfg_p, label=cfg_p.name)
-            for raw_st in cfg_doc.get("streams") or []:
-                if isinstance(raw_st, dict):
-                    all_cfg_streams.append(dict(raw_st))
+            try:
+                cfg_doc = _eos_priv._load_yaml_mapping(cfg_p, label=cfg_p.name)
+            except Exception:  # noqa: BLE001 — fail closed on unreadable/corrupt config
+                cfg_doc = None
+                mount_ok = False
+            if isinstance(cfg_doc, dict):
+                mount_cfg_doc = cfg_doc
+                for raw_st in cfg_doc.get("streams") or []:
+                    if isinstance(raw_st, dict):
+                        all_cfg_streams.append(dict(raw_st))
+    if mount_ok:
+        if isinstance(mount_cfg_doc, dict) and "storage" in mount_cfg_doc:
+            mount_ok, mount_scope_roots = _load_mount_scope_roots(root, cfg_doc=mount_cfg_doc)
+        else:
+            mount_ok, mount_scope_roots = _load_mount_scope_roots(root)
+    fail_closed = sidecar_failed or not mount_ok
     if extra_streams_path is not None:
         extra_p = Path(extra_streams_path)
         if extra_p.is_file() and not extra_p.is_symlink():
@@ -2412,6 +2427,18 @@ def collect_private_board_scope(
                     item = dict(raw_st)
                     item.setdefault("private", True)
                     all_cfg_streams.append(item)
+
+    def _looks_like_epic_dir(cand: Path) -> bool:
+        for _m in ("_cns", "_eos"):
+            _md = cand / _m
+            if _md.is_symlink():
+                return True
+            if not _md.is_dir():
+                continue
+            _em = _md / "EPIC.md"
+            if _em.is_file() or _em.is_symlink() or (_md / "work").is_dir():
+                return True
+        return False
 
     priv_epic_names: set[str] = set()
     priv_epic_dirs: set[Path] = set()
@@ -2459,14 +2486,12 @@ def collect_private_board_scope(
             rel_sp = _rel_display(sp, root)
             if rel_sp:
                 priv_rel_paths.add(rel_sp)
-            if (sp / "_cns" / "EPIC.md").is_file() or (sp / "_eos" / "EPIC.md").is_file():
+            if _looks_like_epic_dir(sp):
                 _register_priv_epic_dir(sp)
             elif sp.is_dir():
                 try:
                     for child in sp.iterdir():
-                        if child.is_dir() and not child.is_symlink() and (
-                            (child / "_cns" / "EPIC.md").is_file() or (child / "_eos" / "EPIC.md").is_file()
-                        ):
+                        if child.is_dir() and not child.is_symlink() and _looks_like_epic_dir(child):
                             _register_priv_epic_dir(child)
                 except OSError:
                     pass
@@ -2497,10 +2522,93 @@ def collect_private_board_scope(
             rel_sp = _rel_display(sp, root)
             if rel_sp:
                 priv_rel_paths.add(rel_sp)
-            if (sp / "_cns" / "EPIC.md").is_file() or (sp / "_eos" / "EPIC.md").is_file():
+            if _looks_like_epic_dir(sp):
                 _register_priv_epic_dir(sp)
 
-    discovered_epics = _eos_priv._discover_epic_dirs_for_privacy(root, all_cfg_streams, policy)
+    seen_epics: set[Path] = set()
+    discovered_epics: list[Path] = []
+    for _ep in _eos_priv._discover_epic_dirs_for_privacy(root, all_cfg_streams, policy):
+        try:
+            _ep_res = _ep.resolve()
+        except OSError:
+            continue
+        if _ep_res not in seen_epics and _ep_res.is_relative_to(root):
+            seen_epics.add(_ep_res)
+            discovered_epics.append(_ep_res)
+
+    def _add_epic_cand(cand: Path) -> None:
+        if cand.is_symlink() or not cand.is_dir():
+            return
+        try:
+            res_c = cand.resolve()
+        except OSError:
+            return
+        if res_c in seen_epics or not res_c.is_relative_to(root):
+            return
+        if _looks_like_epic_dir(res_c):
+            seen_epics.add(res_c)
+            discovered_epics.append(res_c)
+
+    def _walk_epic_cands(base: Path, *, max_depth: int = 4) -> None:
+        if base.is_symlink() or not base.is_dir():
+            return
+        try:
+            base_res = base.resolve()
+        except OSError:
+            return
+        if not base_res.is_relative_to(root):
+            return
+        if _looks_like_epic_dir(base_res):
+            _add_epic_cand(base_res)
+            return
+        base_depth = len(base_res.parts)
+        for dirpath, dirnames, _filenames in os.walk(base_res, followlinks=False):
+            cur = Path(dirpath)
+            if cur != base_res and (cur / ".git").exists():
+                dirnames[:] = []
+                continue
+            if _looks_like_epic_dir(cur):
+                _add_epic_cand(cur)
+                dirnames[:] = [d for d in sorted(dirnames) if d not in SKIP_DIRS and d not in ("_cns", "_eos")]
+                continue
+            try:
+                depth = len(cur.resolve().parts) - base_depth
+            except OSError:
+                dirnames[:] = []
+                continue
+            if depth >= max_depth:
+                dirnames[:] = []
+                continue
+            dirnames[:] = [
+                d for d in sorted(dirnames)
+                if d not in SKIP_DIRS and not (cur / d).is_symlink()
+            ]
+
+    # Discover absent-EPIC.md (work-only or dangling-symlink EPIC.md) epics under configured streams and mounts.
+    for s_def in all_cfg_streams:
+        s_kind = str(s_def.get("kind") or "epics_dir").strip()
+        try:
+            s_max_depth = int(s_def.get("max_depth", 4))
+        except (TypeError, ValueError):
+            s_max_depth = 4
+        if s_kind == "epics_list":
+            for rel_s in s_def.get("paths") or []:
+                rp = str(rel_s or "").strip()
+                if rp:
+                    _add_epic_cand(root / rp)
+        elif s_kind in ("epics_dir", "cns_epics", "epic_stream", "triage_inbox"):
+            for rel_s in _eos_priv._stream_paths(s_def, root):
+                rp = str(rel_s or "").strip()
+                if rp:
+                    _walk_epic_cands(root / rp, max_depth=s_max_depth)
+    for mr, m_scope in mount_scope_roots:
+        if _is_scope_blocked(m_scope) and mr.is_relative_to(root):
+            rel_mr = _rel_display(mr, root)
+            if rel_mr:
+                priv_rel_paths.add(rel_mr)
+        if mr != root:
+            _walk_epic_cands(mr, max_depth=4)
+
     for ep_dir in discovered_epics:
         ep_res = ep_dir.resolve()
         if not ep_res.is_relative_to(root):
@@ -2509,7 +2617,13 @@ def collect_private_board_scope(
         epic_md = ep_meta_dir / "EPIC.md"
         ep_fm: dict[str, Any] = {}
         ep_fm_failed = False
-        if epic_md.is_symlink():
+        if (
+            (ep_res / "_cns").is_symlink()
+            or (ep_res / "_eos").is_symlink()
+            or (ep_res / "_cns" / "EPIC.md").is_symlink()
+            or (ep_res / "_eos" / "EPIC.md").is_symlink()
+            or epic_md.is_symlink()
+        ):
             ep_fm_failed = True
         elif epic_md.is_file():
             try:
@@ -2548,24 +2662,18 @@ def collect_private_board_scope(
             is_private=ep_is_lp,
         )
         ep_eff_scope = _cs_git._more_restrictive_scope(ep_eff_scope, ep_st_eff)
+        if mount_scope_roots:
+            ep_mnt_floor = _mount_default_scope_for_path(ep_res, mount_scope_roots)
+            if ep_mnt_floor is not None:
+                ep_eff_scope = _cs_git._more_restrictive_scope(ep_eff_scope, ep_mnt_floor)
         if sidecar_map:
-            for ep_sc_cand in (epic_md, ep_res):
-                rel_ep_cand = _rel_display(ep_sc_cand, root)
-                if not rel_ep_cand:
-                    continue
-                ep_sc_cands = [rel_ep_cand]
-                if "/_cns/" in rel_ep_cand:
-                    ep_sc_cands.append(rel_ep_cand.replace("/_cns/", "/_eos/", 1))
-                elif "/_eos/" in rel_ep_cand:
-                    ep_sc_cands.append(rel_ep_cand.replace("/_eos/", "/_cns/", 1))
-                for cand_key in ep_sc_cands:
-                    if cand_key in sidecar_map:
-                        ep_eff_scope = _cs_git._more_restrictive_scope(
-                            ep_eff_scope, _cs_git.normalize_scope_id(sidecar_map[cand_key])
-                        )
-        if sidecar_failed:
+            ep_rel_sc = _rel_display(ep_res, root).replace("\\", "/").strip("/")
+            ep_sc_floor = _sidecar_epic_scope_floor(sidecar_map, ep_rel_sc, _cs_git)
+            if ep_sc_floor is not None:
+                ep_eff_scope = _cs_git._more_restrictive_scope(ep_eff_scope, ep_sc_floor)
+        if fail_closed:
             ep_eff_scope = _cs_git._more_restrictive_scope(ep_eff_scope, cs.SCOPE_LOCAL_PRIVATE)
-        ep_private = sidecar_failed or (ep_res in priv_epic_dirs) or _is_scope_blocked(ep_eff_scope)
+        ep_private = fail_closed or ep_fm_failed or (ep_res in priv_epic_dirs) or _is_scope_blocked(ep_eff_scope)
         if ep_private:
             _register_priv_epic_dir(ep_res)
         work_dir = ep_meta_dir / "work"
@@ -2675,6 +2783,10 @@ def collect_private_board_scope(
                 ep_tok = parts[-3]
                 if ep_tok:
                     priv_epic_names.add(ep_tok)
+            elif len(parts) >= 2 and parts[-1] == "EPIC.md" and parts[-2] not in ("_cns", "_eos"):
+                ep_tok = parts[-2]
+                if ep_tok:
+                    priv_epic_names.add(ep_tok)
 
     unique_priv_cids = priv_card_ids - pub_card_ids
     token_alts = sorted(
@@ -2694,6 +2806,7 @@ def collect_private_board_scope(
         "unique_priv_cids": unique_priv_cids,
         "priv_rel_paths": priv_rel_paths,
         "token_re": token_re,
+        "fail_closed": fail_closed,
     }
 
 
@@ -2725,6 +2838,8 @@ def is_board_record_private(row: Any, scope: dict[str, Any]) -> bool:
     """Return True if a board presence/message/reservation/archive record touches private scope."""
     if not isinstance(row, dict):
         return False
+    if scope.get("fail_closed"):
+        return True
     priv_epics: set[str] = scope.get("priv_epic_names") or set()
     priv_uids: set[str] = scope.get("priv_card_uids") or set()
     priv_cids: set[str] = scope.get("priv_card_ids") or set()
@@ -2893,6 +3008,8 @@ def filter_board_records_for_private(
         extra_streams_path=extra_streams_path,
         viewer=viewer,
     )
+    if eff_scope.get("fail_closed"):
+        return []
     if not (
         eff_scope.get("priv_epic_names")
         or eff_scope.get("priv_card_uids")
@@ -2944,7 +3061,8 @@ def redact_board_snapshot_for_private(
         viewer=viewer,
     )
     if not (
-        eff_scope.get("priv_epic_names")
+        eff_scope.get("fail_closed")
+        or eff_scope.get("priv_epic_names")
         or eff_scope.get("priv_card_uids")
         or eff_scope.get("priv_card_ids")
         or eff_scope.get("priv_rel_paths")
@@ -4759,7 +4877,7 @@ def _collect_repo_snapshot_impl(
             import cns_storage_git as _cs_git_dec
 
             for dec in decisions:
-                dec_vis_raw = str(dec.fields.get("visibility") or "").strip().lower()
+                dec_vis_raw = str(dec.field_norm("visibility") or "").strip().lower()
                 if dec_vis_raw:
                     try:
                         dec_vis_norm = _eos_priv.normalize_visibility(dec_vis_raw)
@@ -4767,16 +4885,19 @@ def _collect_repo_snapshot_impl(
                         dec_vis_norm = "local_private"
                 else:
                     dec_vis_norm = "local_private" if eff_is_private else (stream_visibility or "public")
-                dec_priv_flag = _claim_truthy(dec.fields.get("private"))
-                dec_is_lp_flag = _claim_truthy(dec.fields.get("is_private"))
-                dec_tags = _extract_privacy_tags(dec.fields.get("tags"))
+                dec_priv_flag = _claim_truthy(dec.field_norm("private").strip().strip("*_`"))
+                dec_is_lp_flag = (
+                    _claim_truthy(dec.field_norm("is_private").strip().strip("*_`"))
+                    or _claim_truthy(dec.field_norm("is private").strip().strip("*_`"))
+                )
+                dec_tags = _extract_privacy_tags(dec.field_norm("tags"))
                 dec_meta_dict: dict[str, Any] = {
                     "visibility": dec_vis_raw,
                     "tags": dec_tags,
-                    "stream": str(dec.fields.get("stream") or "") or None,
+                    "stream": str(dec.field_norm("stream") or "").strip() or None,
                     "private": dec_priv_flag,
                     "is_private": dec_is_lp_flag,
-                    "scope_id": str(dec.fields.get("scope_id") or "").strip() or None,
+                    "scope_id": str(dec.field_norm("scope_id") or "").strip() or None,
                 }
                 dec_matches_priv = bool(
                     eff_is_private
