@@ -342,6 +342,7 @@ def _infer_front_matter_scope(rel_posix: str, data: bytes) -> ScopeId | None:
         return None
 
     explicit_scope: ScopeId | None = None
+    vis_isolated_scope: ScopeId | None = None
     saw_local_private = False
     saw_repo_private = False
     saw_public = False
@@ -367,25 +368,43 @@ def _infer_front_matter_scope(rel_posix: str, data: bytes) -> ScopeId | None:
                     explicit_scope = SCOPE_LOCAL_PRIVATE
         elif key_norm == "visibility":
             low = val_norm.lower()
+            if not low or low in ("null", "none", "~", "tracked", "false"):
+                continue
             if low in ("private", "local_private"):
                 saw_local_private = True
             elif low == "repo_private":
                 saw_repo_private = True
             elif low == "public":
                 saw_public = True
+            elif low.startswith(("mount:", "tenant:", "stream:")):
+                iso_sc = normalize_scope_id(val_norm)
+                if iso_sc == SCOPE_LOCAL_PRIVATE:
+                    saw_local_private = True
+                elif vis_isolated_scope is None:
+                    vis_isolated_scope = iso_sc
+                elif vis_isolated_scope != iso_sc:
+                    saw_local_private = True
+            else:
+                saw_local_private = True
         elif key_norm in ("is_private", "local_private", "private") and val_norm.lower() == "true":
             saw_local_private = True
 
     if explicit_scope is not None:
         if _is_isolated_scope(explicit_scope):
+            if vis_isolated_scope is not None and vis_isolated_scope != explicit_scope:
+                return SCOPE_LOCAL_PRIVATE
             return explicit_scope
         if saw_local_private:
             return SCOPE_LOCAL_PRIVATE
+        if vis_isolated_scope is not None:
+            return vis_isolated_scope
         if saw_repo_private and explicit_scope == SCOPE_PUBLIC:
             return SCOPE_REPO_PRIVATE
         return explicit_scope
     if saw_local_private:
         return SCOPE_LOCAL_PRIVATE
+    if vis_isolated_scope is not None:
+        return vis_isolated_scope
     if saw_repo_private:
         return SCOPE_REPO_PRIVATE
     if saw_public:

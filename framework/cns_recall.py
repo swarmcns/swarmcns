@@ -393,6 +393,39 @@ def _is_valid_isolated_scope(val: Any) -> bool:
     return text.startswith(("mount:", "tenant:", "stream:")) and cns_storage.is_valid_scope_id(text)
 
 
+def _meta_has_local_private_policy(
+    meta: Any,
+    root: Path,
+    *,
+    tags: Any = None,
+    stream_id: Any = None,
+    department: Any = None,
+    policy: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True when frontmatter/tags/stream/department trigger a ``local_private`` privacy policy.
+
+    Valid isolated scopes (``mount:*``, ``tenant:*``, ``stream:*``) in ``visibility`` are stripped
+    before delegating to :func:`cns_privacy.card_has_local_private_policy` so isolated mounts are
+    never collapsed to ``local_private``.
+    """
+    sanitized: dict[str, Any] | None = None
+    if isinstance(meta, dict):
+        sanitized = dict(meta)
+        raw_vis = sanitized.get("visibility")
+        if _is_valid_isolated_scope(raw_vis):
+            sanitized.pop("visibility", None)
+    return bool(
+        cns_privacy.card_has_local_private_policy(
+            sanitized,
+            root,
+            tags=tags,
+            stream_id=stream_id,
+            department=department,
+            policy=policy,
+        )
+    )
+
+
 def _derive_scope_id(
     *,
     explicit_scope: Any = None,
@@ -418,7 +451,16 @@ def _derive_scope_id(
     raw_scope = str(explicit_scope or "").strip()
     if raw_scope:
         exp_scope = cns_storage.normalize_scope_id(raw_scope)
-        if exp_scope in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE) and vis_scope is not None:
+        if exp_scope == cns_storage.SCOPE_PUBLIC:
+            if vis_scope is not None:
+                clamped = _clamp_monotonic_scope(exp_scope, vis_scope)
+                if clamped == cns_storage.SCOPE_PUBLIC and is_private:
+                    return cns_storage.SCOPE_LOCAL_PRIVATE
+                return clamped
+            if is_private:
+                return cns_storage.SCOPE_LOCAL_PRIVATE
+            return exp_scope
+        if exp_scope == cns_storage.SCOPE_REPO_PRIVATE and vis_scope is not None:
             return _clamp_monotonic_scope(exp_scope, vis_scope)
         return exp_scope
 
@@ -1204,6 +1246,37 @@ class _SidecarNarrowingStoreWrapper:
                         scope_id=eff_sc,
                         reason="sidecar_scope_narrowed",
                     )
+            elif clean_k.endswith(".md") and eff_sc in (
+                cns_storage.SCOPE_PUBLIC,
+                cns_storage.SCOPE_REPO_PRIVATE,
+            ):
+                try:
+                    raw_md_txt = (
+                        res.content.decode(res.encoding or "utf-8", errors="replace")
+                        if isinstance(res.content, bytes)
+                        else str(res.content)
+                    )
+                except Exception:  # noqa: BLE001
+                    raw_md_txt = ""
+                if raw_md_txt.lstrip("\ufeff").startswith("---"):
+                    try:
+                        fm_text, _b, _n = epic_mod.split_front_matter(raw_md_txt[:65536])
+                        if fm_text:
+                            loaded_md = cns_config.yaml_safe_load(fm_text)
+                            if isinstance(loaded_md, dict):
+                                raw_tags = loaded_md.get("tags")
+                                md_tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
+                                if _meta_has_local_private_policy(
+                                    loaded_md,
+                                    self._repo_root_res,
+                                    tags=md_tags or None,
+                                    stream_id=str(loaded_md.get("stream") or "") or None,
+                                    department=str(loaded_md.get("department") or "") or None,
+                                    policy=self._get_policy(),
+                                ):
+                                    eff_sc = cns_storage.SCOPE_LOCAL_PRIVATE
+                    except Exception:  # noqa: BLE001
+                        eff_sc = cns_storage.SCOPE_LOCAL_PRIVATE
             if not viewer.can_see(eff_sc):
                 return cns_storage.Locked(
                     ref=res.ref,
@@ -1681,9 +1754,12 @@ def _epic_frontmatter_and_mount_scope(
             fm_sc = _cs_git._infer_front_matter_scope(f"{mname}/EPIC.md", raw_epic)
         if fm_sc:
             candidates.append(fm_sc)
-        if fm_sc is None or (
-            fm_sc == cns_storage.SCOPE_PUBLIC
-            and any(tok in raw_epic for tok in (b"mount:", b"tenant:", b"stream:"))
+        if fm_sc in (None, cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE) and (
+            fm_sc is None
+            or any(
+                tok in raw_epic
+                for tok in (b"mount:", b"tenant:", b"stream:", b"visibility:", b"scope_id:")
+            )
         ):
             try:
                 txt = raw_epic.decode("utf-8", errors="replace")
@@ -3599,6 +3675,26 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 root=root,
                 ep_root=ep.root,
             )
+            _card_final_scope = _clamp_monotonic_scope(
+                _derive_scope_id(
+                    explicit_scope=card.meta.get("scope_id"),
+                    visibility=vis_raw or "public",
+                    is_private=bool(is_priv),
+                ),
+                _card_eff_scope,
+            )
+            if _card_final_scope in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE) and _meta_has_local_private_policy(
+                card.meta,
+                root,
+                tags=tags,
+                stream_id=card.opt("stream") or None,
+                department=card.opt("department") or None,
+                policy=policy,
+            ):
+                _card_final_scope = cns_storage.SCOPE_LOCAL_PRIVATE
+                is_priv = True
+                if vis_raw in ("", "public", "repo_private"):
+                    vis_raw = cns_storage.SCOPE_LOCAL_PRIVATE
             meta_dict = {
                 "author": card_author,
                 "stream": str(card.opt("stream") or "").strip(),
@@ -3623,14 +3719,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 "provenance_tier": card_prov["provenance_tier"],
                 "has_receipt": card_prov["has_receipt"],
                 "receipt_sha_valid": card_prov["receipt_sha_valid"],
-                "scope_id": _clamp_monotonic_scope(
-                    _derive_scope_id(
-                        explicit_scope=card.meta.get("scope_id"),
-                        visibility=vis_raw or "public",
-                        is_private=bool(is_priv),
-                    ),
-                    _card_eff_scope,
-                ),
+                "scope_id": _card_final_scope,
             }
             docs_by_id[doc_id] = {
                 "doc_id": doc_id,
@@ -3700,6 +3789,8 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
             _dec_idx_scopes = set(cns_storage.ViewerContext.local_cli().visible)
             if _ep_scope_id and _ep_scope_id != cns_storage.SCOPE_PUBLIC:
                 _dec_idx_scopes.add(_ep_scope_id)
+            if _dec_file_fm_scope and _dec_file_fm_scope != cns_storage.SCOPE_PUBLIC:
+                _dec_idx_scopes.add(_dec_file_fm_scope)
             if _dec_load_sidecar and _dec_load_sidecar != cns_storage.SCOPE_PUBLIC:
                 _dec_idx_scopes.add(_dec_load_sidecar)
             _dec_idx_viewer = cns_storage.ViewerContext.create(
@@ -4112,9 +4203,18 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
             _md_mount_scope,
             _md_sidecar_scope,
         )
+        if _md_eff_scope in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE) and _meta_has_local_private_policy(
+            fm_meta,
+            root,
+            tags=tags,
+            stream_id=str(fm_meta.get("stream") or "") or None,
+            department=str(fm_meta.get("department") or "") or None,
+            policy=policy,
+        ):
+            _md_eff_scope = cns_storage.SCOPE_LOCAL_PRIVATE
         if _md_eff_scope != cns_storage.SCOPE_PUBLIC:
             is_priv = True
-            if vis_raw == "public":
+            if vis_raw == "public" or _md_eff_scope == cns_storage.SCOPE_LOCAL_PRIVATE:
                 vis_raw = _md_eff_scope
         meta_dict = {
             "author": author,
@@ -9613,6 +9713,27 @@ def _build_card_index_record(
     for alias in ep_stream_aliases:
         _add_stream_alias_tokens(card_aliases, seen_aliases, alias)
     title = " ".join((card.title or card.id).split())
+    card_final_scope = _clamp_monotonic_scope(
+        _derive_scope_id(
+            explicit_scope=card.meta.get("scope_id"),
+            visibility=vis_raw or "public",
+            is_private=bool(is_priv),
+        ),
+        getattr(card, "scope_id", None),
+        explicit_scope,
+    )
+    if card_final_scope in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE) and _meta_has_local_private_policy(
+        card.meta,
+        root,
+        tags=tags,
+        stream_id=explicit_stream or None,
+        department=card.opt("department") or None,
+        policy=policy,
+    ):
+        card_final_scope = cns_storage.SCOPE_LOCAL_PRIVATE
+        is_priv = True
+        if vis_raw in ("", "public", "repo_private"):
+            vis_raw = cns_storage.SCOPE_LOCAL_PRIVATE
     record = {
         "path": rel_path,
         "uid": f"{epic_id}/{card.id}",
@@ -9631,15 +9752,7 @@ def _build_card_index_record(
         "author": author,
         "visibility": vis_raw or "public",
         "is_private": 1 if is_priv else 0,
-        "scope_id": _clamp_monotonic_scope(
-            _derive_scope_id(
-                explicit_scope=card.meta.get("scope_id"),
-                visibility=vis_raw or "public",
-                is_private=bool(is_priv),
-            ),
-            getattr(card, "scope_id", None),
-            explicit_scope,
-        ),
+        "scope_id": card_final_scope,
         "fast_filed": 1 if _truthy_flag(card.meta.get("fast_filed")) else 0,
         "source_repo": (card.opt("source_repo") or "").strip(),
         "tags_json": json.dumps(tags, ensure_ascii=False),

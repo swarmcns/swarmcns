@@ -310,3 +310,174 @@ def test_p1_r24_2_explicit_public_or_repo_private_clamped_by_stricter_visibility
         repo, query="RepoPrivateWithInternalVisibility", viewer=v_lp, exclude_private=False, refresh=False
     )
     assert any(c.get("card_id") == "S1-RP-INT" for c in (lp_cards.get("matches") or []))
+
+
+def test_p1_r25_1_frontmatter_visibility_unknown_and_isolated_across_git_store_shards_and_epics(tmp_path: Path) -> None:
+    """P1-R25-1: _infer_front_matter_scope, shards, DECISIONS.md, and EPIC.md frontmatter MUST honor internal & mount:*."""
+    import yaml
+
+    repo = _make_r12_b_repo(tmp_path)
+    ep_pub = repo / "specs" / "EPIC_001_PUB"
+    (ep_pub / "_cns" / "work" / "S1-RP-INT.md").write_text(
+        "---\nid: S1-RP-INT\ntitle: RpInt\nstatus: todo\nstage: S1\nscope_id: repo_private\nvisibility: internal\n---\nTOK_R25_RP_INT_1\n",
+        encoding="utf-8",
+    )
+    (ep_pub / "SPEC_RP_INT.md").write_text(
+        "---\ntitle: PubInt\nscope_id: public\nvisibility: internal\n---\nTOK_R25_PUB_INT_2\n",
+        encoding="utf-8",
+    )
+    (ep_pub / "_cns" / "work" / "S1-ONLY-INT.md").write_text(
+        "---\nid: S1-ONLY-INT\ntitle: OnlyInt\nstatus: todo\nstage: S1\nvisibility: internal\n---\nTOK_R25_ONLY_INT_3\n",
+        encoding="utf-8",
+    )
+    (ep_pub / "_cns" / "work" / "S1-MNT-VIS.md").write_text(
+        "---\nid: S1-MNT-VIS\ntitle: MntVis\nstatus: todo\nstage: S1\nvisibility: mount:vault\n---\nTOK_R25_MNT_VIS_4\n",
+        encoding="utf-8",
+    )
+
+    # DECISIONS.md with YAML frontmatter visibility: mount:vault
+    (ep_pub / "_cns" / "DECISIONS.md").write_text(
+        "---\nvisibility: mount:vault\n---\n# Decisions\n\n"
+        "## D-20261219-89 — Unmarked vault frontmatter decision\n"
+        "- **Status:** active\n"
+        "- **Rationale:** Secret TOK_R25_DEC_FM_MNT_89.\n",
+        encoding="utf-8",
+    )
+
+    # Second public epic with DECISIONS.md frontmatter scope_id: repo_private + visibility: internal
+    ep_rpi = repo / "specs" / "EPIC_008_RPI"
+    (ep_rpi / "_cns" / "work").mkdir(parents=True, exist_ok=True)
+    (ep_rpi / "_cns" / "EPIC.md").write_text(
+        "---\nid: EPIC_008_RPI\ntitle: EpicRpInt\nscope_id: repo_private\nvisibility: internal\n---\n",
+        encoding="utf-8",
+    )
+    (ep_rpi / "_cns" / "work" / "S1-CHILD.md").write_text(
+        "---\nid: S1-CHILD\ntitle: ChildOfRpInt\nstatus: todo\nstage: S1\n---\nTOK_R25_EPIC_RPI_CHILD\n",
+        encoding="utf-8",
+    )
+    (ep_rpi / "008_SPEC.md").write_text("# Spec\nTOK_R25_EPIC_RPI_SPEC\n", encoding="utf-8")
+    (ep_rpi / "_cns" / "DECISIONS.md").write_text(
+        "---\nscope_id: repo_private\nvisibility: internal\n---\n# Decisions\n\n"
+        "## D-20261219-88 — Unmarked rp+int frontmatter decision\n"
+        "- **Status:** active\n"
+        "- **Rationale:** Secret TOK_R25_DEC_FM_RPI_88.\n",
+        encoding="utf-8",
+    )
+
+    # Third epic with EPIC.md frontmatter scope_id: repo_private + visibility: mount:vault
+    ep_rpm = repo / "specs" / "EPIC_009_RPM"
+    (ep_rpm / "_cns" / "work").mkdir(parents=True, exist_ok=True)
+    (ep_rpm / "_cns" / "EPIC.md").write_text(
+        "---\nid: EPIC_009_RPM\ntitle: EpicRpMnt\nscope_id: repo_private\nvisibility: mount:vault\n---\n",
+        encoding="utf-8",
+    )
+    (ep_rpm / "_cns" / "work" / "S1-MNTCHILD.md").write_text(
+        "---\nid: S1-MNTCHILD\ntitle: ChildOfRpMnt\nstatus: todo\nstage: S1\n---\nTOK_R25_EPIC_RPM_CHILD\n",
+        encoding="utf-8",
+    )
+
+    # Ensure repo config includes EPIC_008_RPI and EPIC_009_RPM under specs/
+    cfg_path = repo / "cns" / "cns_repo_config.yaml"
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+    v_pub = cns_storage.ViewerContext.public_only()
+    v_rp = cns_storage.ViewerContext.create(visible={"public", "repo_private"})
+    v_lp = cns_storage.ViewerContext.create(visible={"public", "repo_private", "local_private"})
+    v_mnt = cns_storage.ViewerContext.create(visible={"public", "mount:vault"})
+    v_all = cns_storage.ViewerContext.create(
+        visible={"public", "repo_private", "local_private", "mount:vault"}
+    )
+
+    # 1. Direct GitPlainStore.read must lock internal & mount:vault files for public_only()
+    gp = cns_storage_git.get_git_plain_store(repo)
+    for rel in (
+        "specs/EPIC_001_PUB/SPEC_RP_INT.md",
+        "specs/EPIC_001_PUB/_cns/work/S1-ONLY-INT.md",
+        "specs/EPIC_001_PUB/_cns/work/S1-MNT-VIS.md",
+    ):
+        ref = cns_storage.ObjRef(backend="git_plain", mount=cns_storage.DEFAULT_MOUNT, logical_key=rel)
+        assert isinstance(gp.read(ref, viewer=v_pub), cns_storage.Locked), f"{rel} readable by public!"
+
+    # 2. Explicit shard provider sync + query_recall(..., shard_provider=sp)
+    reg = cns_storage.StoreRegistry.for_repo(repo)
+    sp = cns_recall_shards.SqliteRecallShardProvider(repo)
+    cns_recall.sync_mounts_to_recall_shards(reg, sp, viewer=v_all)
+    for tok in ("TOK_R25_RP_INT_1", "TOK_R25_PUB_INT_2", "TOK_R25_ONLY_INT_3"):
+        rp_res = cns_recall.query_recall(repo, tok, viewer=v_rp, exclude_private=False, refresh=True, shard_provider=sp)
+        assert not (rp_res.get("anchors") or []), f"{tok} leaked to repo_private via shard_provider"
+    mnt_vis_rp = cns_recall.query_recall(repo, "TOK_R25_MNT_VIS_4", viewer=v_rp, exclude_private=False, refresh=False, shard_provider=sp)
+    assert not (mnt_vis_rp.get("anchors") or []), "TOK_R25_MNT_VIS_4 leaked to repo_private via shard_provider"
+    mnt_vis_ok = cns_recall.query_recall(repo, "TOK_R25_MNT_VIS_4", viewer=v_mnt, exclude_private=False, refresh=False, shard_provider=sp)
+    assert mnt_vis_ok.get("anchors"), "TOK_R25_MNT_VIS_4 missing for mount:vault via shard_provider"
+
+    # 3. DECISIONS.md & EPIC.md frontmatter inheritance in query_recall
+    assert not (cns_recall.query_recall(repo, "TOK_R25_DEC_FM_MNT_89", viewer=v_pub, exclude_private=False, refresh=True).get("anchors") or [])
+    assert not (cns_recall.query_recall(repo, "TOK_R25_DEC_FM_MNT_89", viewer=v_lp, exclude_private=False, refresh=False).get("anchors") or [])
+    assert cns_recall.query_recall(repo, "TOK_R25_DEC_FM_MNT_89", viewer=v_mnt, exclude_private=False, refresh=False).get("anchors")
+
+    for tok in ("TOK_R25_EPIC_RPI_CHILD", "TOK_R25_EPIC_RPI_SPEC", "TOK_R25_DEC_FM_RPI_88"):
+        assert not (cns_recall.query_recall(repo, tok, viewer=v_rp, exclude_private=False, refresh=False).get("anchors") or []), f"{tok} leaked to repo_private"
+        assert cns_recall.query_recall(repo, tok, viewer=v_lp, exclude_private=False, refresh=False).get("anchors"), f"{tok} missing for local_private"
+
+    assert not (cns_recall.query_recall(repo, "TOK_R25_EPIC_RPM_CHILD", viewer=v_rp, exclude_private=False, refresh=False).get("anchors") or [])
+    assert not (cns_recall.query_recall(repo, "TOK_R25_EPIC_RPM_CHILD", viewer=v_lp, exclude_private=False, refresh=False).get("anchors") or [])
+    assert cns_recall.query_recall(repo, "TOK_R25_EPIC_RPM_CHILD", viewer=v_mnt, exclude_private=False, refresh=False).get("anchors")
+
+
+def test_p1_r25_2_explicit_public_or_repo_private_clamped_by_force_private_tags_and_is_private(tmp_path: Path) -> None:
+    """P1-R25-2: scope_id: public|repo_private MUST clamp to local_private on tags:[crm]/force_private_tags & ledger is_private."""
+    import yaml
+
+    assert cns_recall._derive_ledger_entry_scope({"scope_id": "public", "is_private": True}) == cns_storage.SCOPE_LOCAL_PRIVATE
+    assert cns_recall._derive_ledger_entry_scope({"scope_id": "mount:vault", "is_private": True}) == "mount:vault"
+    assert cns_recall._derive_scope_id(explicit_scope="repo_private", visibility=None, is_private=True) == cns_storage.SCOPE_REPO_PRIVATE
+
+    repo = _make_r12_b_repo(tmp_path)
+    cfg_path = repo / "cns" / "cns_repo_config.yaml"
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    cfg.setdefault("privacy", {})["repo_posture"] = "public"
+    cfg.setdefault("privacy", {})["force_private_tags"] = ["secret-lp-tag"]
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+    ep_pub = repo / "specs" / "EPIC_001_PUB"
+    (ep_pub / "_cns" / "work" / "S1-PUB-BUILTIN.md").write_text(
+        "---\nid: S1-PUB-BUILTIN\ntitle: PubBuiltinCrm\nstatus: todo\nstage: S1\nscope_id: public\ntags: [crm]\n---\nTOK_R25_PUB_CRM_1\n",
+        encoding="utf-8",
+    )
+    (ep_pub / "SPEC_PUB_BUILTIN.md").write_text(
+        "---\ntitle: SpecPubBuiltinCrm\nscope_id: public\ntags: [crm]\n---\nTOK_R25_SPEC_CRM_2\n",
+        encoding="utf-8",
+    )
+    (ep_pub / "_cns" / "work" / "S1-RP-BUILTIN.md").write_text(
+        "---\nid: S1-RP-BUILTIN\ntitle: RpBuiltinCrm\nstatus: todo\nstage: S1\nscope_id: repo_private\ntags: [crm]\n---\nTOK_R25_RP_CRM_3\n",
+        encoding="utf-8",
+    )
+    (ep_pub / "SPEC_RP_TAG.md").write_text(
+        "---\ntitle: SpecRpSecretTag\nscope_id: repo_private\ntags: [secret-lp-tag]\n---\nTOK_R25_SPEC_TAG_4\n",
+        encoding="utf-8",
+    )
+
+    v_pub = cns_storage.ViewerContext.public_only()
+    v_rp = cns_storage.ViewerContext.create(visible={"public", "repo_private"})
+    v_lp = cns_storage.ViewerContext.create(visible={"public", "repo_private", "local_private"})
+    v_all = cns_storage.ViewerContext.create(
+        visible={"public", "repo_private", "local_private", "mount:vault"}
+    )
+
+    reg = cns_storage.StoreRegistry.for_repo(repo)
+    sp = cns_recall_shards.SqliteRecallShardProvider(repo)
+    cns_recall.sync_mounts_to_recall_shards(reg, sp, viewer=v_all)
+
+    for tok in ("TOK_R25_PUB_CRM_1", "TOK_R25_SPEC_CRM_2", "TOK_R25_RP_CRM_3", "TOK_R25_SPEC_TAG_4"):
+        assert not (cns_recall.query_recall(repo, tok, viewer=v_pub, exclude_private=False, refresh=True).get("anchors") or []), f"{tok} leaked to public"
+        assert not (cns_recall.query_recall(repo, tok, viewer=v_rp, exclude_private=False, refresh=False).get("anchors") or []), f"{tok} leaked to repo_private"
+        assert not (cns_recall.query_recall(repo, tok, viewer=v_rp, exclude_private=False, refresh=False, shard_provider=sp).get("anchors") or []), f"{tok} leaked to repo_private via shards"
+        lp_res = cns_recall.query_recall(repo, tok, viewer=v_lp, exclude_private=False, refresh=False)
+        assert lp_res.get("anchors"), f"{tok} missing for local_private"
+        assert all(a.get("scope_id") == cns_storage.SCOPE_LOCAL_PRIVATE for a in lp_res["anchors"])
+
+    for q_title, cid in (("PubBuiltinCrm", "S1-PUB-BUILTIN"), ("RpBuiltinCrm", "S1-RP-BUILTIN")):
+        assert not any(c.get("card_id") == cid for c in (cns_recall.search_cards_index(repo, query=q_title, viewer=v_pub, exclude_private=False, refresh=True).get("matches") or []))
+        assert not any(c.get("card_id") == cid for c in (cns_recall.search_cards_index(repo, query=q_title, viewer=v_rp, exclude_private=False, refresh=False).get("matches") or []))
+        assert any(c.get("card_id") == cid for c in (cns_recall.search_cards_index(repo, query=q_title, viewer=v_lp, exclude_private=False, refresh=False).get("matches") or []))
