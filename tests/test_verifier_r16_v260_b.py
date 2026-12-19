@@ -239,8 +239,10 @@ def test_p1_r16_1_part3_dual_isolated_sidecar_and_corrupt_sidecar_fail_closed(tm
     assert "EPIC_004_PB2" not in json.dumps(res_both)
     assert "S1-PUB2" not in json.dumps(res_both)
 
+    # Round-34 fail-closed: conflicting isolated sidecars (mount:vault vs mount:vault_b) lock for ALL viewers (never widen to local_private).
     res_lp = cns_reflex.evaluate_reflexes(repo, dry_run=True, exclude_private=False, viewer=lp_viewer)
-    assert "EPIC_004_PB2" in json.dumps(res_lp)
+    assert "EPIC_004_PB2" not in json.dumps(res_lp)
+    assert "S1-PUB2" not in json.dumps(res_lp)
 
     # Corrupt sidecar fails closed in _collect_repo_events / evaluate_reflexes and get_reflex_status.
     (repo / ".cns-local" / "storage_scopes_default.json").write_text("{not valid json", encoding="utf-8")

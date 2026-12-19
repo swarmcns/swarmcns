@@ -1574,20 +1574,38 @@ class StoreRegistry:
         provider = default_provider
         default_root_override: Path | None = None
         default_scope_override: ScopeId | None = None
+        if isinstance(storage_cfg, Mapping):
+            raw_def_sc = storage_cfg.get("default_scope")
+            if isinstance(raw_def_sc, str) and raw_def_sc.strip():
+                default_scope_override = validate_scope_id(raw_def_sc.strip())
         if provider is None:
             if not default_backend_val or default_backend_val == DEFAULT_BACKEND:
-                factory = _DEFAULT_GIT_PLAIN_FACTORY
-                if factory is None:
+                if default_scope_override is not None:
                     try:
                         if __package__:
                             from . import cns_storage_git as _git_plain_mod
                         else:
                             import cns_storage_git as _git_plain_mod  # type: ignore[no-redef]
-                        factory = getattr(_git_plain_mod, "get_git_plain_store", None)
+                        provider = _git_plain_mod.GitPlainStore(
+                            root,
+                            mount_id=DEFAULT_MOUNT,
+                            default_scope=default_scope_override,
+                        )
                     except ImportError:
-                        factory = None
-                if factory is not None:
-                    provider = factory(root)
+                        provider = None
+                else:
+                    factory = _DEFAULT_GIT_PLAIN_FACTORY
+                    if factory is None:
+                        try:
+                            if __package__:
+                                from . import cns_storage_git as _git_plain_mod
+                            else:
+                                import cns_storage_git as _git_plain_mod  # type: ignore[no-redef]
+                            factory = getattr(_git_plain_mod, "get_git_plain_store", None)
+                        except ImportError:
+                            factory = None
+                    if factory is not None:
+                        provider = factory(root)
             else:
                 default_spec = (
                     dict(storage_cfg.get("default_mount"))

@@ -221,7 +221,7 @@ def test_r33_2_conflicting_and_invalid_stream_visibility_fail_closed(
         stream_extra_yaml="    scope_id: mount:other\n",
     )
     assert cns_housekeep._resolve_epic_scope_id(repo_conflict, ep_conflict) == cns_housekeep._SCOPE_CONFLICT
-    assert cns_mcp._epic_scope_info(repo_conflict, ep_conflict) == (True, cs.SCOPE_LOCAL_PRIVATE)
+    assert cns_mcp._epic_scope_info(repo_conflict, ep_conflict) == (True, cns_mcp._SCOPE_CONFLICT)
     store_c = cns_storage_git.GitPlainStore(repo_root=repo_conflict)
     v_vault = cs.ViewerContext(viewer_id="vault", visible=frozenset({"public", "mount:vault"}))
     ref_obj = cs.ObjRef(backend="git_plain", mount="default", logical_key="specs/EPIC_030_STI/_cns/work/S1-STI.md")
@@ -236,7 +236,7 @@ def test_r33_2_conflicting_and_invalid_stream_visibility_fail_closed(
         stream_extra_yaml="    private: true\n",
     )
     assert cns_housekeep._resolve_epic_scope_id(repo_priv, ep_priv) == cns_housekeep._SCOPE_CONFLICT
-    assert cns_mcp._epic_scope_info(repo_priv, ep_priv) == (True, cs.SCOPE_LOCAL_PRIVATE)
+    assert cns_mcp._epic_scope_info(repo_priv, ep_priv) == (True, cns_mcp._SCOPE_CONFLICT)
     store_p = cns_storage_git.GitPlainStore(repo_root=repo_priv)
     assert isinstance(
         store_p.read(ref_obj, viewer=v_vault),

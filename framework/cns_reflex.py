@@ -1732,8 +1732,10 @@ def _resolve_card_trust_tier(
 
 
 def _should_skip_locked_scope(exc: BaseException, *, exclude_private: bool, viewer: Any) -> bool:
-    """Return True if a locked/redacted error is out of ``viewer`` scope or excluded."""
+    """Return True if a locked/redacted error is out of ``viewer`` scope, excluded, or a scope conflict."""
     if exclude_private:
+        return True
+    if getattr(exc, "reason", None) == "scope_conflict":
         return True
     exc_scope = getattr(exc, "scope_id", None)
     return bool(exc_scope and viewer is not None and not viewer.can_see(exc_scope))

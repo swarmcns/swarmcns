@@ -163,6 +163,8 @@ def _is_broadening_scope_change(old_scope: ScopeId, new_scope: ScopeId) -> bool:
     """Return True when ``new_scope`` widens visibility relative to ``old_scope``."""
     if old_scope == new_scope:
         return False
+    if old_scope == _SCOPE_CONFLICT or new_scope == _SCOPE_CONFLICT:
+        return True
     if DEFAULT_SCOPE_LATTICE.lt(new_scope, old_scope):
         return True
     if new_scope in (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE) and old_scope not in (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE):

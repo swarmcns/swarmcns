@@ -152,13 +152,13 @@ def test_p1_r18_2_gitplainstore_epic_md_sidecar_floors_and_write_cas_preservatio
     assert isinstance(r_ep_bare, cns_storage.Readable)
     assert r_ep_bare.scope_id == "mount:vault"
 
-    # 3. Dual-dotdir epic meet: .cns-local _cns/EPIC.md -> mount:vault + .eos-local <ep_rel> -> mount:vault_b => local_private.
+    # 3. Dual-dotdir epic conflict: .cns-local _cns/EPIC.md -> mount:vault + .eos-local <ep_rel> -> mount:vault_b => fail-closed Locked for all viewers (Round 34).
     _write_sidecar(repo, ".cns-local", {epic_rel: "mount:vault"})
     _write_sidecar(repo, ".eos-local", {"specs/EPIC_004_PB2": "mount:vault_b"})
     assert isinstance(store.read(epic_ref, viewer=_viewer(["public", "mount:vault", "mount:vault_b"])), cns_storage.Locked)
     r_lp = store.read(epic_ref, viewer=_viewer(["public", "local_private"]))
-    assert isinstance(r_lp, cns_storage.Readable)
-    assert r_lp.scope_id == cns_storage.SCOPE_LOCAL_PRIVATE
+    assert isinstance(r_lp, cns_storage.Locked)
+    assert r_lp.reason == "scope_conflict"
 
     # 4. write_cas on EPIC.md MUST NOT pop its own sidecar override.
     (repo / ".eos-local" / "storage_scopes_default.json").unlink()
