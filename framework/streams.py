@@ -156,11 +156,162 @@ def _claim_truthy(val: Any) -> bool:
     return str(val or "").strip().lower() in ("true", "yes", "1")
 
 
+_DEC_FIELD_LINE_RE = re.compile(r"^\s*[-*]\s+\*\*(?P<k>[^*]+?):\*\*\s*(?P<v>.*)$")
+_DEC_BULLET_LINE_RE = re.compile(r"^\s*[-*]\s+(.+)$")
+
+
+def _strip_md_scalar(raw: Any) -> str:
+    return str(raw or "").strip().strip("*_`\"'")
+
+
+def _split_decision_tags(raw: str) -> list[str]:
+    out: list[str] = []
+    for tok in re.split(r"[,\s]+", _strip_md_scalar(raw).strip("[]")):
+        clean = _strip_md_scalar(tok)
+        if clean:
+            out.append(clean)
+    return out
+
+
+def _is_md_fence(line: str) -> bool:
+    return line.lstrip().startswith(("```", "~~~"))
+
+
+def _extract_decision_meta(dec: Any) -> dict[str, Any]:
+    """Extract scalar privacy/scope metadata and bullet-stopping ``tags`` from a Decision.
+
+    Parses ``dec.text`` directly so blank lines, fences, and indentation terminate
+    multiline continuations before trailing prose. Falls back to ``dec.fields`` /
+    ``dec.full`` when ``dec.text`` is unavailable.
+    """
+    scalars: dict[str, str] = {}
+    tags: list[str] = []
+    raw_text = str(getattr(dec, "text", "") or "")
+    lines = raw_text.splitlines() if raw_text else []
+    parsed_from_text = False
+    if lines:
+        in_fence = False
+        pending_key: str | None = None
+        reading_tag_bullets = False
+        start_idx = 1 if lines[0].lstrip().startswith("#") else 0
+        for raw_ln in lines[start_idx:]:
+            if _is_md_fence(raw_ln):
+                in_fence = not in_fence
+                pending_key = None
+                reading_tag_bullets = False
+                continue
+            if in_fence:
+                continue
+            if not raw_ln.strip():
+                pending_key = None
+                reading_tag_bullets = False
+                continue
+            fm = _DEC_FIELD_LINE_RE.match(raw_ln)
+            if fm:
+                parsed_from_text = True
+                reading_tag_bullets = False
+                key_norm = fm.group("k").strip().lower().replace(" ", "_")
+                val_raw = fm.group("v").strip()
+                if key_norm == "tags":
+                    if val_raw:
+                        tags.extend(_split_decision_tags(val_raw))
+                        pending_key = None
+                    else:
+                        pending_key = "tags"
+                elif key_norm in ("visibility", "stream", "department", "scope_id", "private", "is_private"):
+                    if val_raw:
+                        clean_val = _strip_md_scalar(val_raw)
+                        if key_norm in ("private", "is_private"):
+                            prev = scalars.get(key_norm, "")
+                            if not prev or _claim_truthy(clean_val):
+                                scalars[key_norm] = clean_val
+                        else:
+                            scalars.setdefault(key_norm, clean_val)
+                        pending_key = None
+                    else:
+                        pending_key = key_norm
+                else:
+                    pending_key = None
+                continue
+            if reading_tag_bullets:
+                bm = _DEC_BULLET_LINE_RE.match(raw_ln)
+                if bm:
+                    tags.extend(_split_decision_tags(bm.group(1)))
+                    continue
+                reading_tag_bullets = False
+                pending_key = None
+                continue
+            if pending_key is not None:
+                if pending_key == "tags":
+                    bm = _DEC_BULLET_LINE_RE.match(raw_ln)
+                    if bm:
+                        tags.extend(_split_decision_tags(bm.group(1)))
+                        reading_tag_bullets = True
+                        pending_key = None
+                    else:
+                        tags.extend(_split_decision_tags(raw_ln))
+                        pending_key = None
+                else:
+                    clean_val = _strip_md_scalar(raw_ln)
+                    if pending_key in ("private", "is_private"):
+                        prev = scalars.get(pending_key, "")
+                        if not prev or _claim_truthy(clean_val):
+                            scalars[pending_key] = clean_val
+                    else:
+                        scalars.setdefault(pending_key, clean_val)
+                    pending_key = None
+
+    if not parsed_from_text:
+        full_map = getattr(dec, "full", None) or {}
+        fields_map = getattr(dec, "fields", None) or {}
+
+        def _fallback_lines(name: str) -> list[str]:
+            want = name.lower().replace(" ", "_")
+            for src in (fields_map, full_map):
+                for fk, fv in src.items():
+                    if str(fk).lower().replace(" ", "_") == want:
+                        lns = [ln.strip() for ln in str(fv or "").splitlines() if ln.strip()]
+                        if lns:
+                            return lns
+            return []
+
+        for sk in ("visibility", "stream", "department", "scope_id", "private", "is_private"):
+            lns = _fallback_lines(sk)
+            if lns:
+                scalars[sk] = _strip_md_scalar(lns[0])
+        f_tags = ""
+        for fk, fv in fields_map.items():
+            if str(fk).lower().replace(" ", "_") == "tags":
+                f_tags = str(fv or "").strip()
+                break
+        if f_tags:
+            tags.extend(_split_decision_tags(f_tags))
+        else:
+            for fk, fv in full_map.items():
+                if str(fk).lower().replace(" ", "_") == "tags":
+                    for ln in str(fv or "").splitlines():
+                        bm = _DEC_BULLET_LINE_RE.match(ln)
+                        if bm:
+                            tags.extend(_split_decision_tags(bm.group(1)))
+                        else:
+                            break
+                    break
+    return {
+        "visibility": scalars.get("visibility", "").lower(),
+        "stream": scalars.get("stream", "") or None,
+        "department": scalars.get("department", "") or None,
+        "scope_id": scalars.get("scope_id", "") or None,
+        "private": scalars.get("private", ""),
+        "is_private": scalars.get("is_private", ""),
+        "tags": tags,
+    }
+
+
 def _extract_privacy_tags(raw_tags: Any) -> list[str]:
     if isinstance(raw_tags, (list, tuple, set)):
-        return [str(t).strip() for t in raw_tags if str(t).strip()]
+        return [tok for t in raw_tags for tok in [_strip_md_scalar(t)] if tok]
     if isinstance(raw_tags, str):
-        return [t.strip() for t in re.split(r"[,\s]+", raw_tags.strip("[]")) if t.strip()]
+        return _split_decision_tags(raw_tags)
     return []
 
 
@@ -2436,7 +2587,17 @@ def collect_private_board_scope(
             if not _md.is_dir():
                 continue
             _em = _md / "EPIC.md"
-            if _em.is_file() or _em.is_symlink() or (_md / "work").is_dir():
+            _sm = _md / "STATE.md"
+            _dm = _md / "DECISIONS.md"
+            if (
+                _em.is_file()
+                or _em.is_symlink()
+                or _sm.is_file()
+                or _sm.is_symlink()
+                or _dm.is_file()
+                or _dm.is_symlink()
+                or (_md / "work").is_dir()
+            ):
                 return True
         return False
 
@@ -2622,6 +2783,10 @@ def collect_private_board_scope(
             or (ep_res / "_eos").is_symlink()
             or (ep_res / "_cns" / "EPIC.md").is_symlink()
             or (ep_res / "_eos" / "EPIC.md").is_symlink()
+            or (ep_res / "_cns" / "STATE.md").is_symlink()
+            or (ep_res / "_eos" / "STATE.md").is_symlink()
+            or (ep_res / "_cns" / "DECISIONS.md").is_symlink()
+            or (ep_res / "_eos" / "DECISIONS.md").is_symlink()
             or epic_md.is_symlink()
         ):
             ep_fm_failed = True
@@ -2765,10 +2930,14 @@ def collect_private_board_scope(
                 pub_card_ids.add(cid)
 
     if sidecar_map:
+        _non_epic_dir_names = {
+            "_cns", "_eos", "work", "specs", "docs", "src", "tests",
+            "INCOMPLETE", "COMPLETE", "DEFERRED", "IN-PROCESS",
+        }
         for rel_k, sc_val in sidecar_map.items():
             if not _is_scope_blocked(_cs_git.normalize_scope_id(sc_val)):
                 continue
-            rk_norm = str(rel_k or "").strip().replace("\\", "/").lstrip("/")
+            rk_norm = str(rel_k or "").strip().replace("\\", "/").strip("/")
             if not rk_norm:
                 continue
             priv_rel_paths.add(rk_norm)
@@ -2779,14 +2948,24 @@ def collect_private_board_scope(
                 if ep_tok and cid_tok:
                     priv_card_uids.add(f"{ep_tok}/{cid_tok}")
                     priv_card_ids.add(cid_tok)
-            elif len(parts) >= 3 and parts[-1] == "EPIC.md" and parts[-2] in ("_cns", "_eos"):
+            elif len(parts) >= 3 and parts[-1] in ("EPIC.md", "STATE.md", "DECISIONS.md") and parts[-2] in ("_cns", "_eos"):
                 ep_tok = parts[-3]
                 if ep_tok:
                     priv_epic_names.add(ep_tok)
-            elif len(parts) >= 2 and parts[-1] == "EPIC.md" and parts[-2] not in ("_cns", "_eos"):
+                    priv_rel_paths.add("/".join(parts[:-2]))
+            elif len(parts) >= 2 and parts[-1] in ("EPIC.md", "STATE.md", "DECISIONS.md") and parts[-2] not in ("_cns", "_eos"):
                 ep_tok = parts[-2]
                 if ep_tok:
                     priv_epic_names.add(ep_tok)
+                    priv_rel_paths.add("/".join(parts[:-1]))
+            elif len(parts) >= 2 and parts[-1] in ("_cns", "_eos"):
+                ep_tok = parts[-2]
+                if ep_tok:
+                    priv_epic_names.add(ep_tok)
+                    priv_rel_paths.add("/".join(parts[:-1]))
+            elif len(parts) >= 1 and parts[-1] and "." not in parts[-1] and parts[-1] not in _non_epic_dir_names:
+                if parts[-1].startswith("EPIC_") or (len(parts) >= 2 and parts[-2] == "specs"):
+                    priv_epic_names.add(parts[-1])
 
     unique_priv_cids = priv_card_ids - pub_card_ids
     token_alts = sorted(
@@ -2905,6 +3084,8 @@ def sanitize_archive_entry_for_private(
     any private preview with the last public message preview (or empty string).
     """
     if not isinstance(arc, dict):
+        return None
+    if scope.get("fail_closed"):
         return None
     priv_epics: set[str] = scope.get("priv_epic_names") or set()
     priv_uids: set[str] = scope.get("priv_card_uids") or set()
@@ -4877,7 +5058,8 @@ def _collect_repo_snapshot_impl(
             import cns_storage_git as _cs_git_dec
 
             for dec in decisions:
-                dec_vis_raw = str(dec.field_norm("visibility") or "").strip().lower()
+                dec_meta = _extract_decision_meta(dec)
+                dec_vis_raw = dec_meta["visibility"]
                 if dec_vis_raw:
                     try:
                         dec_vis_norm = _eos_priv.normalize_visibility(dec_vis_raw)
@@ -4885,19 +5067,19 @@ def _collect_repo_snapshot_impl(
                         dec_vis_norm = "local_private"
                 else:
                     dec_vis_norm = "local_private" if eff_is_private else (stream_visibility or "public")
-                dec_priv_flag = _claim_truthy(dec.field_norm("private").strip().strip("*_`"))
-                dec_is_lp_flag = (
-                    _claim_truthy(dec.field_norm("is_private").strip().strip("*_`"))
-                    or _claim_truthy(dec.field_norm("is private").strip().strip("*_`"))
-                )
-                dec_tags = _extract_privacy_tags(dec.field_norm("tags"))
+                dec_priv_flag = _claim_truthy(dec_meta["private"])
+                dec_is_lp_flag = _claim_truthy(dec_meta["is_private"])
+                dec_tags = dec_meta["tags"]
+                dec_stream = dec_meta["stream"]
+                dec_dept = dec_meta["department"]
                 dec_meta_dict: dict[str, Any] = {
                     "visibility": dec_vis_raw,
                     "tags": dec_tags,
-                    "stream": str(dec.field_norm("stream") or "").strip() or None,
+                    "stream": dec_stream,
+                    "department": dec_dept,
                     "private": dec_priv_flag,
                     "is_private": dec_is_lp_flag,
-                    "scope_id": str(dec.field_norm("scope_id") or "").strip() or None,
+                    "scope_id": dec_meta["scope_id"],
                 }
                 dec_matches_priv = bool(
                     eff_is_private
@@ -4906,7 +5088,8 @@ def _collect_repo_snapshot_impl(
                     or dec_is_lp_flag
                     or _eos_priv.card_matches_private_policy(
                         visibility=dec_vis_raw,
-                        stream_id=dec_meta_dict["stream"],
+                        stream_id=dec_stream,
+                        department=dec_dept,
                         tags=dec_tags,
                         card_meta=dec_meta_dict,
                         policy=privacy_policy,
@@ -4923,6 +5106,8 @@ def _collect_repo_snapshot_impl(
                         dec_meta_dict,
                         root,
                         epic_root=ep.root,
+                        stream_id=dec_stream,
+                        department=dec_dept,
                         tags=dec_tags,
                         policy=privacy_policy,
                     )
@@ -5705,7 +5890,7 @@ def _collect_repo_snapshot_impl(
 
     # Sentinels, Orchestrator, and Community counts (zero PII)
     sentinels_out: list[dict[str, Any]] = []
-    if _eos_sentinel is not None:
+    if _eos_sentinel is not None and not snapshot_sidecar_failed and snapshot_mount_ok:
         try:
             raw_sents = _eos_sentinel.list_sentinels(root, viewer=eff_viewer)
             sentinels_out = filter_sentinels_for_private(root, raw_sents, viewer=eff_viewer)
@@ -5723,7 +5908,7 @@ def _collect_repo_snapshot_impl(
         "recent_skeptic_audits": [],
         "pending_escalations": [],
     }
-    if _eos_orchestrator is not None:
+    if _eos_orchestrator is not None and not snapshot_sidecar_failed and snapshot_mount_ok:
         try:
             raw_orch = _eos_orchestrator.orchestrator_status(root)
             if isinstance(raw_orch, dict):
