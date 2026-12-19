@@ -665,6 +665,148 @@ def _sidecar_scope_for_shard_doc(
     return _clamp_monotonic_scope(*found)
 
 
+def _dec_strip_md_scalar(raw: str) -> str:
+    """Strip surrounding whitespace and inline Markdown emphasis/code/quote delimiters."""
+    return raw.strip().strip("*_`\"'").strip()
+
+
+def _parse_decision_tags_value(raw_val: str) -> list[str]:
+    """Split an inline or bulleted decision ``Tags:`` value into clean tag tokens."""
+    cleaned = raw_val.strip().strip("*_`\"'").strip("[]").strip()
+    return [
+        tok
+        for tok in (t.strip().strip("*_`\"'") for t in re.split(r"[,\s]+", cleaned))
+        if tok
+    ]
+
+
+def _dec_scalar_value(dec: Any, *keys: str) -> str:
+    """Extract the first scalar value for ``keys`` from a Decision without trailing prose.
+
+    Uses line-1 values first; if line 1 is empty, consumes only the immediately
+    following indented continuation line before any blank line, fence, heading,
+    or next field. Falls back to ``dec.fields`` / ``dec.full`` when ``dec.text``
+    is absent.
+    """
+    wants = {k.strip().lower().replace(" ", "_") for k in keys if k and k.strip()}
+    if not wants:
+        return ""
+    raw_text = str(getattr(dec, "text", "") or "")
+    if raw_text:
+        in_fence = False
+        pending = False
+        for raw in raw_text.splitlines():
+            if epic_mod.is_fence(raw):
+                in_fence = not in_fence
+                pending = False
+                continue
+            if in_fence:
+                continue
+            fm = epic_mod.DECISION_FIELD_RE.match(raw)
+            if fm:
+                key_norm = fm.group("k").strip().lower().replace(" ", "_")
+                if key_norm in wants:
+                    val = _dec_strip_md_scalar(fm.group("v"))
+                    if val:
+                        return val
+                    pending = True
+                    continue
+                pending = False
+                continue
+            if pending:
+                if not raw.strip() or re.match(r"^#{1,6}\s", raw):
+                    pending = False
+                    continue
+                if raw[:1].isspace():
+                    cand_raw = re.sub(r"^\s*[-*]\s+", "", raw)
+                    val = _dec_strip_md_scalar(cand_raw)
+                    if val:
+                        return val
+                pending = False
+        return ""
+    for name in keys:
+        fval = _dec_strip_md_scalar(str(dec.field_norm(name) or ""))
+        if fval:
+            return fval
+    full_map = getattr(dec, "full", None) or {}
+    for fk, fv in full_map.items():
+        if str(fk).strip().lower().replace(" ", "_") in wants:
+            first_lines = [ln for ln in str(fv or "").splitlines() if ln.strip()]
+            if first_lines:
+                first_raw = re.sub(r"^\s*[-*]\s+", "", first_lines[0])
+                val = _dec_strip_md_scalar(first_raw)
+                if val:
+                    return val
+    return ""
+
+
+def _dec_tags_list(dec: Any) -> list[str]:
+    """Extract inline or bulleted ``Tags:`` values from a Decision without trailing prose."""
+    raw_text = str(getattr(dec, "text", "") or "")
+    tags: list[str] = []
+    if raw_text:
+        in_fence = False
+        pending_tags = False
+        saw_bullet = False
+        for raw in raw_text.splitlines():
+            if epic_mod.is_fence(raw):
+                in_fence = not in_fence
+                pending_tags = False
+                saw_bullet = False
+                continue
+            if in_fence:
+                continue
+            fm = epic_mod.DECISION_FIELD_RE.match(raw)
+            if fm:
+                key_norm = fm.group("k").strip().lower().replace(" ", "_")
+                if key_norm == "tags":
+                    inline = fm.group("v").strip()
+                    if inline:
+                        tags.extend(_parse_decision_tags_value(inline))
+                        pending_tags = False
+                        saw_bullet = False
+                    else:
+                        pending_tags = True
+                        saw_bullet = False
+                else:
+                    pending_tags = False
+                    saw_bullet = False
+                continue
+            if pending_tags:
+                if not raw.strip() or re.match(r"^#{1,6}\s", raw):
+                    pending_tags = False
+                    saw_bullet = False
+                    continue
+                bullet_m = re.match(r"^\s*[-*]\s+(.+)$", raw)
+                if bullet_m:
+                    saw_bullet = True
+                    tags.extend(_parse_decision_tags_value(bullet_m.group(1)))
+                    continue
+                if not saw_bullet and raw[:1].isspace():
+                    tags.extend(_parse_decision_tags_value(raw.strip()))
+                    pending_tags = False
+                    continue
+                pending_tags = False
+                saw_bullet = False
+        return tags
+    inline = str(dec.field_norm("tags") or "").strip()
+    if inline:
+        return _parse_decision_tags_value(inline)
+    full_map = getattr(dec, "full", None) or {}
+    for fk, fv in full_map.items():
+        if str(fk).strip().lower().replace(" ", "_") == "tags":
+            for ln in str(fv or "").splitlines():
+                if not ln.strip():
+                    break
+                bullet_m = re.match(r"^\s*[-*]\s+(.+)$", ln)
+                if bullet_m:
+                    tags.extend(_parse_decision_tags_value(bullet_m.group(1)))
+                    continue
+                break
+            break
+    return tags
+
+
 class _SidecarNarrowingStoreWrapper:
     """Monotonically narrow ``list_refs``/``read`` scopes against live repo sidecars."""
 
@@ -738,17 +880,11 @@ class _SidecarNarrowingStoreWrapper:
         cands: list[str] = [doc_sc]
         in_fence = False
         pending_key: str | None = None
+        saw_tag_bullet = False
         dec_tags: list[str] = []
         dec_stream = ""
         dec_dept = ""
         dec_vis = ""
-
-        def _parse_tags(raw_val: str) -> list[str]:
-            return [
-                tok
-                for tok in (t.strip().strip("*_`\"'") for t in re.split(r"[,\s]+", raw_val.strip("[]")))
-                if tok
-            ]
 
         def _apply_field(k_norm: str, val_clean: str) -> None:
             nonlocal dec_stream, dec_dept, dec_vis
@@ -766,7 +902,7 @@ class _SidecarNarrowingStoreWrapper:
             elif k_norm in ("private", "is_private") and val_clean.lower().startswith(("true", "yes", "1")):
                 cands.append(cns_storage.SCOPE_LOCAL_PRIVATE)
             elif k_norm == "tags":
-                dec_tags.extend(_parse_tags(val_clean))
+                dec_tags.extend(_parse_decision_tags_value(val_clean))
             elif k_norm == "stream":
                 dec_stream = val_clean
             elif k_norm == "department":
@@ -777,30 +913,59 @@ class _SidecarNarrowingStoreWrapper:
             if epic_mod.is_fence(raw):
                 in_fence = not in_fence
                 pending_key = None
+                saw_tag_bullet = False
                 continue
             if in_fence:
                 continue
             fm = epic_mod.DECISION_FIELD_RE.match(raw)
             if fm:
                 key_norm = fm.group("k").strip().lower().replace(" ", "_")
-                val_clean = fm.group("v").strip().strip("*_`")
+                raw_v = fm.group("v").strip()
                 if key_norm in tracked_keys:
-                    if not val_clean:
-                        pending_key = key_norm
-                        continue
-                    pending_key = None
-                    _apply_field(key_norm, val_clean)
+                    if key_norm == "tags":
+                        if not raw_v:
+                            pending_key = key_norm
+                            saw_tag_bullet = False
+                            continue
+                        pending_key = None
+                        saw_tag_bullet = False
+                        _apply_field(key_norm, raw_v)
+                    else:
+                        val_clean = _dec_strip_md_scalar(raw_v)
+                        if not val_clean:
+                            pending_key = key_norm
+                            saw_tag_bullet = False
+                            continue
+                        pending_key = None
+                        saw_tag_bullet = False
+                        _apply_field(key_norm, val_clean)
                 else:
                     pending_key = None
+                    saw_tag_bullet = False
                 continue
-            if pending_key is not None and raw.strip():
+            if pending_key is not None:
+                if not raw.strip() or re.match(r"^#{1,6}\s", raw):
+                    pending_key = None
+                    saw_tag_bullet = False
+                    continue
                 if pending_key == "tags":
                     bullet_m = re.match(r"^\s*[-*]\s+(.+)$", raw)
                     if bullet_m:
-                        dec_tags.extend(_parse_tags(bullet_m.group(1)))
+                        saw_tag_bullet = True
+                        dec_tags.extend(_parse_decision_tags_value(bullet_m.group(1)))
                         continue
-                _apply_field(pending_key, raw.strip().strip("*_`"))
+                    if not saw_tag_bullet and raw[:1].isspace():
+                        dec_tags.extend(_parse_decision_tags_value(raw.strip()))
+                    pending_key = None
+                    saw_tag_bullet = False
+                    continue
+                if raw[:1].isspace():
+                    cand_raw = re.sub(r"^\s*[-*]\s+", "", raw)
+                    val_clean = _dec_strip_md_scalar(cand_raw)
+                    if val_clean:
+                        _apply_field(pending_key, val_clean)
                 pending_key = None
+                saw_tag_bullet = False
 
         if dec_tags or dec_stream or dec_dept:
             try:
@@ -1011,6 +1176,8 @@ def _registry_has_non_public_posix_mount(registry: Any) -> bool:
     """Return True if ``registry`` defines any non-public POSIX-backed mount scope floor."""
     if registry is None:
         return False
+    if getattr(registry, "_cns_default_repo_scope_floor", None):
+        return True
     try:
         for mid in registry.list_mounts():
             m_reg = registry.get_mount(mid)
@@ -1047,6 +1214,8 @@ def _load_live_card_index_scope_guards(root: Path) -> tuple[dict[str, str], bool
     live_smap, live_sok = _load_sidecar_scope_map_fail_closed(root)
     live_reg: Any = None
     live_mounts_ok = True
+    default_repo_scope: str | None = None
+    default_backend_name = ""
     cfg_candidates = (
         "cns/cns_repo_config.yaml",
         "eos/cns_repo_config.yaml",
@@ -1093,22 +1262,57 @@ def _load_live_card_index_scope_guards(root: Path) -> tuple[dict[str, str], bool
             if st_cfg is not None and not isinstance(st_cfg, dict):
                 live_mounts_ok = False
                 break
-            if isinstance(st_cfg, dict) and st_cfg.get("mounts") is not None:
-                m_cfg = st_cfg.get("mounts")
-                if not isinstance(m_cfg, (dict, list)):
-                    live_mounts_ok = False
-                    break
-                if isinstance(m_cfg, dict) and not all(isinstance(v, dict) for v in m_cfg.values()):
-                    live_mounts_ok = False
-                    break
-                if isinstance(m_cfg, list) and not all(isinstance(v, dict) for v in m_cfg):
-                    live_mounts_ok = False
-                    break
+            if isinstance(st_cfg, dict):
+                default_backend_name = str(
+                    st_cfg.get("default_backend") or st_cfg.get("backend") or ""
+                ).strip()
+                raw_def_sc = st_cfg.get("default_scope")
+                if raw_def_sc is not None:
+                    if not isinstance(raw_def_sc, str):
+                        live_mounts_ok = False
+                        break
+                    clean_def_sc = raw_def_sc.strip()
+                    if clean_def_sc:
+                        try:
+                            norm_def_sc = cns_storage.validate_scope_id(clean_def_sc)
+                        except Exception:  # noqa: BLE001 — fail closed on invalid storage.default_scope
+                            live_mounts_ok = False
+                            break
+                        if norm_def_sc != cns_storage.SCOPE_PUBLIC:
+                            default_repo_scope = norm_def_sc
+                if st_cfg.get("mounts") is not None:
+                    m_cfg = st_cfg.get("mounts")
+                    if not isinstance(m_cfg, (dict, list)):
+                        live_mounts_ok = False
+                        break
+                    if isinstance(m_cfg, dict) and not all(isinstance(v, dict) for v in m_cfg.values()):
+                        live_mounts_ok = False
+                        break
+                    if isinstance(m_cfg, list) and not all(isinstance(v, dict) for v in m_cfg):
+                        live_mounts_ok = False
+                        break
             parsed_cfg = loaded
         break
     if live_mounts_ok:
         try:
-            live_reg = cns_storage.StoreRegistry.for_repo(root, config=parsed_cfg)
+            default_prov_override: Any = None
+            if default_repo_scope and (
+                not default_backend_name or default_backend_name == cns_storage.DEFAULT_BACKEND
+            ):
+                import cns_storage_git as _cs_git_def  # noqa: PLC0415
+
+                default_prov_override = _cs_git_def.GitPlainStore(
+                    root,
+                    mount_id=cns_storage.DEFAULT_MOUNT,
+                    default_scope=default_repo_scope,
+                )
+            live_reg = cns_storage.StoreRegistry.for_repo(
+                root,
+                default_provider=default_prov_override,
+                config=parsed_cfg,
+            )
+            if default_repo_scope and default_prov_override is None:
+                live_reg._cns_default_repo_scope_floor = default_repo_scope  # type: ignore[attr-defined]
         except Exception:  # noqa: BLE001 — fail closed on invalid mount config
             live_reg = None
             live_mounts_ok = False
@@ -1237,6 +1441,9 @@ def _mount_default_scope_for_path(registry: Any, target_path: Path) -> str | Non
         m_sc = cns_storage.normalize_scope_id(m_reg.default_scope)
         candidates.append((-len(m_root_res.parts), mid, m_sc))
     matched_scopes: list[str] = []
+    repo_floor = getattr(registry, "_cns_default_repo_scope_floor", None)
+    if repo_floor:
+        matched_scopes.append(cns_storage.normalize_scope_id(repo_floor))
     if default_mount_scope and default_mount_scope != cns_storage.SCOPE_PUBLIC:
         matched_scopes.append(default_mount_scope)
     if candidates:
@@ -3385,46 +3592,17 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 else:
                     status = "active"
                 standing_val = 1 if dec.flag("standing") else 0
-                def _dec_full_norm(d_obj: Any, name: str) -> str:
-                    want = name.lower().replace(" ", "_")
-                    full_map = getattr(d_obj, "full", None) or {}
-                    for fk, fv in full_map.items():
-                        if str(fk).lower().replace(" ", "_") == want:
-                            return str(fv)
-                    return d_obj.field_norm(name)
-
-                _dec_priv_flag = (
-                    _dec_full_norm(dec, "private")
-                    .strip()
-                    .strip("*_`")
-                    .lower()
-                    .startswith(("true", "yes", "1"))
-                    or _dec_full_norm(dec, "is_private")
-                    .strip()
-                    .strip("*_`")
-                    .lower()
-                    .startswith(("true", "yes", "1"))
-                    or _dec_full_norm(dec, "is private")
-                    .strip()
-                    .strip("*_`")
-                    .lower()
-                    .startswith(("true", "yes", "1"))
+                _dec_priv_flag = any(
+                    _dec_scalar_value(dec, k).lower().startswith(("true", "yes", "1"))
+                    for k in ("private", "is_private", "is private")
                 )
-                vis_raw = _dec_full_norm(dec, "visibility").strip().strip("*_`").lower() or (
+                _dec_vis_field = _dec_scalar_value(dec, "visibility").lower()
+                vis_raw = _dec_vis_field or (
                     "private" if (ep_is_private or _dec_priv_flag) else "public"
                 )
-                dec_tags_raw = _dec_full_norm(dec, "tags")
-                dec_tags = [
-                    tok
-                    for ln in dec_tags_raw.splitlines()
-                    for tok in (
-                        t.strip().strip("*_`\"'")
-                        for t in re.split(r"[,\s]+", re.sub(r"^\s*[-*]\s+", "", ln).strip("[]"))
-                    )
-                    if tok
-                ]
-                dec_stream = _dec_full_norm(dec, "stream").strip().strip("*_`")
-                dec_dept = _dec_full_norm(dec, "department").strip().strip("*_`")
+                dec_tags = _dec_tags_list(dec)
+                dec_stream = _dec_scalar_value(dec, "stream")
+                dec_dept = _dec_scalar_value(dec, "department")
                 dec_has_lp_policy = cns_privacy.card_has_local_private_policy(
                     None,
                     root,
@@ -3502,8 +3680,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                         _scope_map.get(dec_rel) if _is_gp_scope else None,
                     )
                 )
-                _dec_scope_field = dec.field_norm("scope_id").strip().strip("*_`") or None
-                _dec_vis_field = dec.field_norm("visibility").strip().strip("*_`").lower()
+                _dec_scope_field = _dec_scalar_value(dec, "scope_id") or None
                 _dec_vis_field_scope = (
                     _derive_scope_id(explicit_scope=None, visibility=_dec_vis_field, is_private=False)
                     if _dec_vis_field
@@ -3530,7 +3707,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                         vis_raw = _dec_eff_scope
                 meta_dict = {
                     "author": author,
-                    "stream": dec.field_norm("stream").strip(),
+                    "stream": dec_stream,
                     "tags": dec_tags,
                     "visibility": vis_raw,
                     "short_label": dec.id,
