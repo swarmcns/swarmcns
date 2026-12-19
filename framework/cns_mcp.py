@@ -1768,6 +1768,106 @@ def _sidecar_scope_for_card(
     return narrowed
 
 
+def _resolve_locked_card_scope(
+    repo_root: Path,
+    ep: epic_mod.Epic,
+    cid: str,
+    card: Any,
+    ep_scope: str,
+    sidecar_map: Mapping[str, str],
+    sidecar_ok: bool,
+    *,
+    card_lp: bool = False,
+) -> tuple[str, bool]:
+    """Return ``(effective_scope, has_verified_scope)`` for a locked or redacted card.
+
+    Extracts ``(scope=...)`` from ``card.error`` (falling back to
+    ``card.scope_id`` / ``card.ref.scope_id`` when present), narrows
+    monotonically against ``card.meta``, sidecar overrides, and ``ep_scope``,
+    and fails closed to ``(SCOPE_LOCAL_PRIVATE, False)`` when no valid scope
+    can be verified or sidecar loading failed.
+    """
+    cs = streams_mod._storage_spi()
+    if not sidecar_ok:
+        return cs.SCOPE_LOCAL_PRIVATE, False
+    cand_sc = ""
+    err_txt = str(getattr(card, "error", "") or "")
+    m_sc = re.search(r"\(scope=([^)]+)\)", err_txt)
+    if m_sc:
+        cand_sc = m_sc.group(1).strip()
+    if not cand_sc:
+        for obj in (card, getattr(card, "ref", None)):
+            if obj is not None:
+                raw_s = str(getattr(obj, "scope_id", "") or "").strip()
+                if raw_s:
+                    cand_sc = raw_s
+                    break
+    has_verified = bool(cand_sc and cs.is_valid_scope_id(cand_sc))
+    locked_scope = cs.normalize_scope_id(cand_sc) if has_verified else cs.SCOPE_LOCAL_PRIVATE
+    card_meta = getattr(card, "meta", None)
+    if isinstance(card_meta, Mapping) and card_meta:
+        meta_sc = _derive_effective_card_scope(card_meta, ep_scope, card_private=card_lp)
+        locked_scope = _narrow_card_scope(locked_scope, meta_sc)
+    elif card_lp:
+        locked_scope = cs.SCOPE_LOCAL_PRIVATE
+    sidecar_sc = _sidecar_scope_for_card(repo_root, ep, cid, card, sidecar_map)
+    if sidecar_sc is not None:
+        locked_scope = _narrow_card_scope(locked_scope, sidecar_sc)
+    locked_scope = _narrow_card_scope(locked_scope, ep_scope)
+    # When a sidecar locked the card before frontmatter was read, intersect its
+    # frontmatter scope monotonically so cross-mount meets (e.g. sidecar
+    # mount:vault + frontmatter mount:vault_b -> local_private) are enforced.
+    c_path = getattr(card, "path", None)
+    if c_path is not None and has_verified:
+        try:
+            cp = Path(c_path)
+            st_c = os.lstat(str(cp))
+            if stat.S_ISLNK(st_c.st_mode) or not stat.S_ISREG(st_c.st_mode):
+                return cs.SCOPE_LOCAL_PRIVATE, False
+            cp_res = cp.resolve()
+            rr_res = repo_root.resolve()
+            if not cp_res.is_relative_to(rr_res):
+                return cs.SCOPE_LOCAL_PRIVATE, False
+            rel_posix = cp_res.relative_to(rr_res).as_posix()
+            import cns_storage_git as _cs_git_lk  # noqa: PLC0415
+
+            _bind_viewer = cs.ViewerContext.create(
+                "mcp_internal_scope_meet",
+                visible=frozenset(cs.CORE_SCOPE_TIERS) | frozenset({locked_scope}),
+                is_static_export=False,
+                multi_user=False,
+            )
+            _gp_lk = _cs_git_lk.GitPlainStore(rr_res)
+            _ref_lk = cs.ObjRef(
+                backend="git_plain",
+                mount="default",
+                logical_key=rel_posix,
+            )
+            _res_lk = _gp_lk.read(_ref_lk, viewer=_bind_viewer)
+            if isinstance(_res_lk, (cs.Locked, cs.Redacted)):
+                _inner_sc = str(getattr(_res_lk, "scope_id", "") or "").strip()
+                if _inner_sc and cs.is_valid_scope_id(_inner_sc):
+                    locked_scope = _narrow_card_scope(locked_scope, _inner_sc)
+                else:
+                    return cs.SCOPE_LOCAL_PRIVATE, False
+            elif isinstance(_res_lk, cs.Readable):
+                _inner_sc = str(getattr(_res_lk, "scope_id", "") or "").strip()
+                if _inner_sc and cs.is_valid_scope_id(_inner_sc):
+                    locked_scope = _narrow_card_scope(locked_scope, _inner_sc)
+                _raw_c = _res_lk.content
+                _raw_b = (
+                    bytes(_raw_c)
+                    if isinstance(_raw_c, (bytes, bytearray))
+                    else str(_raw_c).encode(_res_lk.encoding or "utf-8")
+                )
+                fm_sc = _cs_git_lk._infer_front_matter_scope(rel_posix, _raw_b)
+                if fm_sc is not None:
+                    locked_scope = _narrow_card_scope(locked_scope, fm_sc)
+        except Exception:  # noqa: BLE001 — fail closed on unreadable/unsafe locked card path
+            return cs.SCOPE_LOCAL_PRIVATE, False
+    return locked_scope, has_verified
+
+
 def _collect_private_card_scope(
     repo_root: Path,
     private_epic_names: set[str],
@@ -1814,20 +1914,26 @@ def _collect_private_card_scope(
             continue
         for cid, card in cards.items():
             uid = f"{ep.name}/{cid}"
-            sidecar_sc = _sidecar_scope_for_card(repo_root, ep, cid, card, sidecar_map)
             card_meta = getattr(card, "meta", None)
-            card_sc = _derive_effective_card_scope(card_meta, ep_scope, card_private=ep_is_priv)
-            if sidecar_sc is not None:
-                card_sc = _narrow_card_scope(card_sc, sidecar_sc)
-            is_priv = (
-                (not sidecar_ok)
-                or ep_is_priv
-                or card_sc != cs.SCOPE_PUBLIC
-                or cns_privacy.card_matches_private_policy(
-                    card_meta=card_meta,
-                    repo_root=repo_root,
+            if getattr(card, "read_state", "readable") in ("locked", "redacted"):
+                card_sc, _ = _resolve_locked_card_scope(
+                    repo_root, ep, cid, card, ep_scope, sidecar_map, sidecar_ok, card_lp=ep_is_priv
                 )
-            )
+                is_priv = True
+            else:
+                sidecar_sc = _sidecar_scope_for_card(repo_root, ep, cid, card, sidecar_map)
+                card_sc = _derive_effective_card_scope(card_meta, ep_scope, card_private=ep_is_priv)
+                if sidecar_sc is not None:
+                    card_sc = _narrow_card_scope(card_sc, sidecar_sc)
+                is_priv = (
+                    (not sidecar_ok)
+                    or ep_is_priv
+                    or card_sc != cs.SCOPE_PUBLIC
+                    or cns_privacy.card_matches_private_policy(
+                        card_meta=card_meta,
+                        repo_root=repo_root,
+                    )
+                )
             if is_priv:
                 private_card_uids.add(uid)
                 priv_cids.add(cid)
@@ -1933,11 +2039,17 @@ def _collect_out_of_scope_for_viewer(
             card_lp = (ep_scope == cs.SCOPE_LOCAL_PRIVATE) or _card_has_local_private_policy(
                 card_meta, repo_root, epic_root=ep.root
             )
-            card_sc = _derive_effective_card_scope(card_meta, ep_scope, card_private=card_lp)
-            sidecar_sc = _sidecar_scope_for_card(repo_root, ep, cid, card, sidecar_map)
-            if sidecar_sc is not None:
-                card_sc = _narrow_card_scope(card_sc, sidecar_sc)
-            card_visible = bool(sidecar_ok and ep_visible and eff_viewer.can_see(card_sc))
+            if getattr(card, "read_state", "readable") in ("locked", "redacted"):
+                card_sc, has_verified_sc = _resolve_locked_card_scope(
+                    repo_root, ep, cid, card, ep_scope, sidecar_map, sidecar_ok, card_lp=card_lp
+                )
+                card_visible = bool(sidecar_ok and ep_visible and has_verified_sc and eff_viewer.can_see(card_sc))
+            else:
+                card_sc = _derive_effective_card_scope(card_meta, ep_scope, card_private=card_lp)
+                sidecar_sc = _sidecar_scope_for_card(repo_root, ep, cid, card, sidecar_map)
+                if sidecar_sc is not None:
+                    card_sc = _narrow_card_scope(card_sc, sidecar_sc)
+                card_visible = bool(sidecar_ok and ep_visible and eff_viewer.can_see(card_sc))
             if not card_visible:
                 oos_card_uids.add(uid)
                 oos_cids.add(cid)
@@ -2018,6 +2130,16 @@ def _collect_visible_isolated_anchors(
             card_lp = (ep_scope == cs.SCOPE_LOCAL_PRIVATE) or _card_has_local_private_policy(
                 card_meta, repo_root, epic_root=ep.root
             )
+            if getattr(card, "read_state", "readable") in ("locked", "redacted"):
+                card_sc, has_verified_sc = _resolve_locked_card_scope(
+                    repo_root, ep, cid, card, ep_scope, sidecar_map, sidecar_ok, card_lp=card_lp
+                )
+                if has_verified_sc and eff_viewer.can_see(card_sc) and card_sc not in cs.CORE_SCOPE_TIERS:
+                    iso_card_uids.add(uid)
+                    iso_cids.add(cid)
+                else:
+                    non_iso_cids.add(cid)
+                continue
             card_sc = _derive_effective_card_scope(card_meta, ep_scope, card_private=card_lp)
             sidecar_sc = _sidecar_scope_for_card(repo_root, ep, cid, card, sidecar_map)
             if sidecar_sc is not None:
