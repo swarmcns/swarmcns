@@ -651,7 +651,17 @@ MAX_POLICY_SNAPSHOTS = 50
 def _resolve_primary_root(repo_root: Path | str) -> Path:
     """Resolve primary repository root offline (handling linked git worktrees without subprocess)."""
     base = Path(repo_root).expanduser().resolve()
+    try:
+        home_resolved: Path | None = Path.home().resolve()
+    except OSError:
+        home_resolved = None
     for cand in (base, *base.parents):
+        if (
+            home_resolved is not None
+            and cand == home_resolved
+            and not cns_board._has_explicit_home_cns_marker(cand)
+        ):
+            continue
         git_entry = cand / ".git"
         if git_entry.is_dir():
             return cand
@@ -670,6 +680,8 @@ def _resolve_primary_root(repo_root: Path | str) -> Path:
                 # Worktree gitdir is typically <primary>/.git/worktrees/<name>
                 if gd.parent.name == "worktrees" and gd.parent.parent.name == ".git":
                     return gd.parent.parent.parent.resolve()
+            return cand
+        if cns_board._has_non_git_workspace_root_marker(cand):
             return cand
     return base
 

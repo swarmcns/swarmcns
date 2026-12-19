@@ -1979,21 +1979,61 @@ def md_cell(text: Any) -> str:
     return str(text if text is not None else "").replace("|", "\\|").replace("\n", " ").strip()
 
 
+_EXPLICIT_HOME_CNS_MARKERS: tuple[tuple[str, ...], ...] = (
+    ("specs", "CNS_HOME.md"),
+    ("specs", "EOS_HOME.md"),
+    ("cns", "cns_repo_config.yaml"),
+    ("eos", "cns_repo_config.yaml"),
+    ("eos", "eos_repo_config.yaml"),
+)
+_NON_GIT_WORKSPACE_ROOT_MARKERS: tuple[tuple[str, ...], ...] = (
+    *_EXPLICIT_HOME_CNS_MARKERS,
+    ("framework", "cns_repo_config.yaml"),
+)
+
+
+def _has_marker_file(path: Path, markers: tuple[tuple[str, ...], ...]) -> bool:
+    for parts in markers:
+        try:
+            if path.joinpath(*parts).is_file():
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def find_repo_root(start: Path) -> Path | None:
-    for p in [start, *start.parents]:
-        if (p / ".git").exists():
+    home_resolved: Path | None = None
+    try:
+        home_resolved = Path.home().resolve()
+    except OSError:
+        home_resolved = None
+
+    ancestors = [start, *start.parents]
+
+    def _is_uninitialized_home(cand: Path) -> bool:
+        if home_resolved is None:
+            return False
+        if cand != home_resolved and cand.name != home_resolved.name:
+            return False
+        try:
+            cand_resolved = cand.resolve()
+        except OSError:
+            return False
+        return cand_resolved == home_resolved and not _has_marker_file(cand, _EXPLICIT_HOME_CNS_MARKERS)
+
+    # Pass 1: innermost project marker (Git or SwarmCNS workspace root), skipping uninitialized $HOME.
+    for p in ancestors:
+        if _is_uninitialized_home(p):
+            continue
+        if (p / ".git").exists() or _has_marker_file(p, _NON_GIT_WORKSPACE_ROOT_MARKERS):
             return p
-    for p in [start, *start.parents]:
-        if (
-            (p / "specs" / "CNS_HOME.md").is_file()
-            or (p / "specs" / "EOS_HOME.md").is_file()
-            or (p / "cns" / "cns_repo_config.yaml").is_file()
-            or (p / "eos" / "cns_repo_config.yaml").is_file()
-            or (p / "eos" / "eos_repo_config.yaml").is_file()
-            or (p / "framework" / "cns_repo_config.yaml").is_file()
-            or (p / ".cns-local").is_dir()
-            or (p / ".eos-local").is_dir()
-        ):
+
+    # Pass 2: fallback local state markers, skipping uninitialized $HOME.
+    for p in ancestors:
+        if _is_uninitialized_home(p):
+            continue
+        if (p / ".cns-local").is_dir() or (p / ".eos-local").is_dir():
             return p
     return None
 

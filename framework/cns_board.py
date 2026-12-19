@@ -673,16 +673,63 @@ def _resolve_repo_shared_additive_paths(
     return validate_shared_additive_paths(raw)
 
 
+_EXPLICIT_HOME_CNS_MARKERS: tuple[tuple[str, ...], ...] = (
+    ("specs", "CNS_HOME.md"),
+    ("specs", "EOS_HOME.md"),
+    ("cns", "cns_repo_config.yaml"),
+    ("eos", "cns_repo_config.yaml"),
+    ("eos", "eos_repo_config.yaml"),
+)
+_NON_GIT_WORKSPACE_ROOT_MARKERS: tuple[tuple[str, ...], ...] = (
+    *_EXPLICIT_HOME_CNS_MARKERS,
+    ("framework", "cns_repo_config.yaml"),
+)
+
+
+def _has_marker_file(path: Path, markers: tuple[tuple[str, ...], ...]) -> bool:
+    for parts in markers:
+        try:
+            if path.joinpath(*parts).is_file():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _has_explicit_home_cns_marker(path: Path) -> bool:
+    return _has_marker_file(path, _EXPLICIT_HOME_CNS_MARKERS)
+
+
+def _has_non_git_workspace_root_marker(path: Path) -> bool:
+    return _has_marker_file(path, _NON_GIT_WORKSPACE_ROOT_MARKERS)
+
+
+def _current_home_resolved() -> Path | None:
+    try:
+        return Path.home().resolve()
+    except OSError:
+        return None
+
+
 @functools.lru_cache(maxsize=128)
-def _resolve_primary_repo_root_cached(resolved_base: str) -> Path:
+def _resolve_primary_repo_root_cached(resolved_base: str, resolved_home: str | None = None) -> Path:
     base = Path(resolved_base)
+    if resolved_home is None:
+        home_resolved = _current_home_resolved()
+    else:
+        home_resolved = Path(resolved_home) if resolved_home else None
     # Fast path: primary Git checkouts have a .git directory; linked worktrees have a .git file.
+    # Skip uninitialized $HOME/.git and stop at explicit non-Git SwarmCNS workspace roots.
     for p in (base, *base.parents):
+        if home_resolved is not None and p == home_resolved and not _has_explicit_home_cns_marker(p):
+            continue
         git_entry = p / ".git"
         if git_entry.is_dir():
             return p
         if git_entry.is_file():
             break
+        if _has_non_git_workspace_root_marker(p):
+            return p
     else:
         return base
     try:
@@ -716,7 +763,8 @@ def resolve_primary_repo_root(start: Path | str) -> Path:
     base = Path(start).expanduser().resolve()
     if base.is_file():
         base = base.parent
-    return _resolve_primary_repo_root_cached(str(base))
+    home = _current_home_resolved()
+    return _resolve_primary_repo_root_cached(str(base), str(home) if home is not None else "")
 
 
 def clear_caches() -> None:

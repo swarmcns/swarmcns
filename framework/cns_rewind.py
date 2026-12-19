@@ -176,17 +176,52 @@ def _validate_epoch(epoch: int) -> int:
     return epoch
 
 
+_EXPLICIT_HOME_CNS_MARKERS: tuple[tuple[str, ...], ...] = (
+    ("specs", "CNS_HOME.md"),
+    ("specs", "EOS_HOME.md"),
+    ("cns", "cns_repo_config.yaml"),
+    ("eos", "cns_repo_config.yaml"),
+    ("eos", "eos_repo_config.yaml"),
+)
+_NON_GIT_WORKSPACE_ROOT_MARKERS: tuple[tuple[str, ...], ...] = (
+    *_EXPLICIT_HOME_CNS_MARKERS,
+    ("framework", "cns_repo_config.yaml"),
+)
+
+
+def _has_marker_file(path: Path, markers: tuple[tuple[str, ...], ...]) -> bool:
+    for parts in markers:
+        try:
+            if path.joinpath(*parts).is_file():
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _resolve_primary_root(repo_root: Path | str) -> Path:
     """Resolve the primary Git checkout root via ``--git-common-dir``."""
     base = _realpath_path(repo_root)
     if base.is_file():
         base = base.parent
+    try:
+        home_resolved: Path | None = _realpath_path(Path.home())
+    except OSError:
+        home_resolved = None
     for cand in (base, *base.parents):
+        if (
+            home_resolved is not None
+            and cand == home_resolved
+            and not _has_marker_file(cand, _EXPLICIT_HOME_CNS_MARKERS)
+        ):
+            continue
         git_entry = cand / ".git"
         if git_entry.is_dir():
             return _realpath_path(cand)
         if git_entry.is_file():
             break
+        if _has_marker_file(cand, _NON_GIT_WORKSPACE_ROOT_MARKERS):
+            return _realpath_path(cand)
     else:
         return base
 
