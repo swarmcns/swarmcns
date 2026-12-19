@@ -2989,18 +2989,28 @@ def _read_git_email(repo_root: Path) -> str:
     if hit is not None and hit[0] == sig:
         return hit[1]
     email = ""
+    git_ok = False
     try:
-        proc = subprocess.run(
-            ["git", "-C", str(repo_root), "config", "--get", "user.email"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=5,
-        )
-        if proc.returncode == 0:
-            email = proc.stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        email = ""
+        try:
+            import cns_worktree as _cns_wt
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_worktree as _cns_wt  # type: ignore[no-redef]
+        git_ok = _cns_wt.resolve_git_common_dir(repo_root) is not None
+    except Exception:  # noqa: BLE001
+        git_ok = False
+    if git_ok:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo_root), "config", "--get", "user.email"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+            if proc.returncode == 0:
+                email = proc.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            email = ""
     with _GIT_EMAIL_CACHE_LOCK:
         if len(_GIT_EMAIL_CACHE) > 256:
             _GIT_EMAIL_CACHE.clear()

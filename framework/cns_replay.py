@@ -381,6 +381,15 @@ def _read_git_commits(resolved_root: Path) -> list[dict[str, str]]:
     if not (resolved_root / ".git").exists():
         return []
     try:
+        try:
+            import cns_worktree as _cns_wt
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_worktree as _cns_wt  # type: ignore[no-redef]
+        if _cns_wt.resolve_git_common_dir(resolved_root) is None:
+            return []
+    except Exception:  # noqa: BLE001
+        return []
+    try:
         proc = subprocess.run(
             [
                 "git",
