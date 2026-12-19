@@ -464,11 +464,21 @@ class GitPlainStore:
         )
         self._stream_dir_cache: tuple[tuple[tuple[int, int, int] | None, ...], tuple[tuple[str, str], ...]] | None = None
         self._sidecar_raw_rel: str = f".cns-local/storage_scopes_{self._mount_id}.json"
+        self._sidecar_cns_rel: str = self._sidecar_raw_rel
+        self._sidecar_eos_rel: str = f".eos-local/storage_scopes_{self._mount_id}.json"
         self._sidecar_cns_dir: str = os.path.join(self._repo_root_str, ".cns-local")
         self._sidecar_eos_dir: str = os.path.join(self._repo_root_str, ".eos-local")
+        self._sidecar_cns_path_str: str = os.path.join(
+            self._sidecar_cns_dir, f"storage_scopes_{self._mount_id}.json"
+        )
+        self._sidecar_eos_path_str: str = os.path.join(
+            self._sidecar_eos_dir, f"storage_scopes_{self._mount_id}.json"
+        )
+        self._sidecar_cns_path: Path = Path(self._sidecar_cns_path_str)
+        self._sidecar_eos_path: Path = Path(self._sidecar_eos_path_str)
         self._sidecar_path_cache: tuple[tuple[int, int, int], tuple[int, int, int], str, Path] | None = None
         self._scope_map: dict[str, ScopeId] = {}
-        self._scope_cache_sig: tuple[Path, int, int, int] | None = None
+        self._scope_cache_sig: tuple[tuple[int, int, int] | None, tuple[int, int, int] | None] | None = None
         self._epic_scope_cache: dict[str, tuple[tuple[int, int, int] | None, ScopeId | None]] = {}
         self._stream_scope_cache: tuple[tuple[Any, ...], tuple[tuple[str, ScopeId], ...], bool] | None = None
         self._idempotency_map: dict[tuple[str, str, str], AppendResult] = {}
@@ -616,81 +626,52 @@ class GitPlainStore:
         target = _check_confined_lexical_path(self._repo_root, Path(eff_rel))
         return eff_rel, target
 
-    def _load_scope_map_locked(self) -> dict[str, ScopeId]:
-        """Lazily load and stat-invalidate the durable ``0o600`` per-mount scope sidecar."""
-        cns_sig: tuple[int, int, int] | None = None
-        eos_sig: tuple[int, int, int] | None = None
-        has_symlink_dir = False
+    def _stat_scope_sidecar_pair(
+        self,
+        dir_str: str,
+        rel_path: str,
+        file_str: str,
+        file_path: Path,
+    ) -> tuple[int, int, int] | None:
         try:
-            st_c = os.lstat(self._sidecar_cns_dir)
-            if stat.S_ISLNK(st_c.st_mode):
-                has_symlink_dir = True
-            else:
-                cns_sig = (int(st_c.st_ino), int(st_c.st_mtime_ns), int(st_c.st_size))
-        except OSError:
-            cns_sig = None
-        try:
-            st_e = os.lstat(self._sidecar_eos_dir)
-            if stat.S_ISLNK(st_e.st_mode):
-                has_symlink_dir = True
-            else:
-                eos_sig = (int(st_e.st_ino), int(st_e.st_mtime_ns), int(st_e.st_size))
-        except OSError:
-            eos_sig = None
-
-        if not has_symlink_dir and cns_sig is None and eos_sig is None:
-            self._sidecar_path_cache = None
-            self._scope_map = {}
-            self._scope_cache_sig = None
-            return self._scope_map
-
-        cached_sp = self._sidecar_path_cache
-        if (
-            not has_symlink_dir
-            and cached_sp is not None
-            and cached_sp[0] == (cns_sig or (0, 0, 0))
-            and cached_sp[1] == (eos_sig or (0, 0, 0))
-        ):
-            eff_rel, sidecar_path = cached_sp[2], cached_sp[3]
-        else:
-            eff_rel, sidecar_path = self._scope_sidecar_path(for_write=False)
-            if not has_symlink_dir:
-                self._sidecar_path_cache = (
-                    cns_sig or (0, 0, 0),
-                    eos_sig or (0, 0, 0),
-                    eff_rel,
-                    sidecar_path,
-                )
-        try:
-            st = os.lstat(sidecar_path)
+            st_d = os.lstat(dir_str)
         except FileNotFoundError:
-            self._scope_map = {}
-            self._scope_cache_sig = None
-            return self._scope_map
+            return None
         except OSError as exc:
-            raise StorageError(f"Failed to stat scope sidecar {eff_rel}: {exc}") from exc
+            raise StorageError(f"Failed to stat scope sidecar directory for {rel_path}: {exc}") from exc
+        if stat.S_ISLNK(st_d.st_mode):
+            raise PathEscapeError(f"Symlink scope sidecar directory rejected: {dir_str}")
+        if not stat.S_ISDIR(st_d.st_mode):
+            raise StorageError(f"Scope sidecar parent for {rel_path} is not a directory")
+        try:
+            st_f = os.lstat(file_str)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise StorageError(f"Failed to stat scope sidecar {rel_path}: {exc}") from exc
+        if stat.S_ISLNK(st_f.st_mode):
+            raise PathEscapeError(f"Symlink scope sidecar rejected: {file_path}")
+        if not stat.S_ISREG(st_f.st_mode):
+            raise StorageError(f"Scope sidecar {rel_path} is not a regular file")
+        return (int(st_f.st_ino), int(st_f.st_mtime_ns), int(st_f.st_size))
 
-        if stat.S_ISLNK(st.st_mode):
-            raise PathEscapeError(f"Symlink scope sidecar rejected: {sidecar_path}")
-        if not stat.S_ISREG(st.st_mode):
-            raise StorageError(f"Scope sidecar {eff_rel} is not a regular file")
-
-        sig = (sidecar_path, st.st_ino, st.st_mtime_ns, st.st_size)
-        if self._scope_cache_sig == sig:
-            return self._scope_map
-
+    def _read_scope_sidecar_entries(
+        self,
+        rel_path: str,
+        file_path: Path,
+    ) -> tuple[dict[str, ScopeId], tuple[int, int, int]]:
         raw_bytes, read_st = _read_regular_nofollow(
-            sidecar_path,
+            file_path,
             max_bytes=self._caps.max_artifact_bytes,
-            ref_uri=f"cns://{DEFAULT_BACKEND}/{self._mount_id}/{eff_rel}",
+            ref_uri=f"cns://{DEFAULT_BACKEND}/{self._mount_id}/{rel_path}",
         )
         try:
             decoded = json.loads(raw_bytes.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise StorageError(f"Corrupt scope sidecar {eff_rel}: {exc}") from exc
+            raise StorageError(f"Corrupt scope sidecar {rel_path}: {exc}") from exc
 
         if not isinstance(decoded, dict):
-            raise StorageError(f"Scope sidecar {eff_rel} must contain a JSON object")
+            raise StorageError(f"Scope sidecar {rel_path} must contain a JSON object")
 
         if (
             "scopes" in decoded
@@ -704,11 +685,64 @@ class GitPlainStore:
         loaded: dict[str, ScopeId] = {}
         for key, val in raw_entries.items():
             if not isinstance(key, str) or not key:
-                raise StorageError(f"Invalid key in scope sidecar {eff_rel}: {key!r}")
+                raise StorageError(f"Invalid key in scope sidecar {rel_path}: {key!r}")
             loaded[key] = normalize_scope_id(val)
+        return loaded, (int(read_st.st_ino), int(read_st.st_mtime_ns), int(read_st.st_size))
 
-        self._scope_map = loaded
-        self._scope_cache_sig = (sidecar_path, read_st.st_ino, read_st.st_mtime_ns, read_st.st_size)
+    def _load_scope_map_locked(self) -> dict[str, ScopeId]:
+        """Lazily load, stat-invalidate, and monotonically merge ``.cns-local`` and legacy ``.eos-local`` scope sidecars."""
+        try:
+            cns_sig = self._stat_scope_sidecar_pair(
+                self._sidecar_cns_dir,
+                self._sidecar_cns_rel,
+                self._sidecar_cns_path_str,
+                self._sidecar_cns_path,
+            )
+            eos_sig = self._stat_scope_sidecar_pair(
+                self._sidecar_eos_dir,
+                self._sidecar_eos_rel,
+                self._sidecar_eos_path_str,
+                self._sidecar_eos_path,
+            )
+        except StorageError:
+            self._scope_map = {}
+            self._scope_cache_sig = None
+            raise
+
+        if cns_sig is None and eos_sig is None:
+            self._scope_map = {}
+            self._scope_cache_sig = None
+            return self._scope_map
+
+        sig = (cns_sig, eos_sig)
+        if self._scope_cache_sig == sig:
+            return self._scope_map
+
+        merged: dict[str, ScopeId] = {}
+        read_cns_sig: tuple[int, int, int] | None = None
+        read_eos_sig: tuple[int, int, int] | None = None
+        try:
+            if cns_sig is not None:
+                cns_entries, read_cns_sig = self._read_scope_sidecar_entries(
+                    self._sidecar_cns_rel, self._sidecar_cns_path
+                )
+                for key, val in cns_entries.items():
+                    prev = merged.get(key)
+                    merged[key] = _more_restrictive_scope(prev, val) if prev is not None else val
+            if eos_sig is not None:
+                eos_entries, read_eos_sig = self._read_scope_sidecar_entries(
+                    self._sidecar_eos_rel, self._sidecar_eos_path
+                )
+                for key, val in eos_entries.items():
+                    prev = merged.get(key)
+                    merged[key] = _more_restrictive_scope(prev, val) if prev is not None else val
+        except StorageError:
+            self._scope_map = {}
+            self._scope_cache_sig = None
+            raise
+
+        self._scope_map = merged
+        self._scope_cache_sig = (read_cns_sig, read_eos_sig)
         return self._scope_map
 
     def _persist_scope_map_locked(self) -> None:
@@ -720,8 +754,19 @@ class GitPlainStore:
             "scopes": dict(sorted(self._scope_map.items())),
         }
         atomic.atomic_write_json(sidecar_path, payload, mode=0o600)
-        post_st = os.lstat(sidecar_path)
-        self._scope_cache_sig = (sidecar_path, post_st.st_ino, post_st.st_mtime_ns, post_st.st_size)
+        cns_sig = self._stat_scope_sidecar_pair(
+            self._sidecar_cns_dir,
+            self._sidecar_cns_rel,
+            self._sidecar_cns_path_str,
+            self._sidecar_cns_path,
+        )
+        eos_sig = self._stat_scope_sidecar_pair(
+            self._sidecar_eos_dir,
+            self._sidecar_eos_rel,
+            self._sidecar_eos_path_str,
+            self._sidecar_eos_path,
+        )
+        self._scope_cache_sig = (cns_sig, eos_sig)
 
     def _apply_mount_scope_floor(self, candidate: ScopeId) -> ScopeId:
         """Prevent front matter, sidecars, or resolvers from downgrading isolated/local_private mounts."""

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import functools
+import os
 import hashlib
 from pathlib import Path
 import re
@@ -1166,9 +1167,19 @@ def _dual_read_meta_key(rel_posix: str, base_resolved: Path, *, for_write: bool)
         other = legacy if first == canon else canon
         exact_first = base_resolved.joinpath(*parts)
         exact_first_parent = exact_first.parent
-        # Preserve caller's explicit .cns-*/.eos-* directory when the target or its
-        # parent subdir already exists there so repos with both dirs never misroute.
-        if exact_first.exists() or (len(parts) > 2 and exact_first_parent.is_dir()):
+        canon_target = base_resolved.joinpath(canon, *parts[1:])
+        legacy_target = base_resolved.joinpath(legacy, *parts[1:])
+        # Preserve caller's explicit .cns-*/.eos-* directory when the target (or symlink)
+        # exists there, or when writing into an existing parent subdir. On reads, check
+        # target file presence before falling back to directory presence so a legacy
+        # .eos-local/<file> is still discovered when .cns-local/ directory already exists.
+        if os.path.lexists(exact_first) or (for_write and len(parts) > 2 and exact_first_parent.is_dir()):
+            resolved_parts[0] = first
+        elif not for_write and os.path.lexists(canon_target):
+            resolved_parts[0] = canon
+        elif not for_write and os.path.lexists(legacy_target):
+            resolved_parts[0] = legacy
+        elif len(parts) > 2 and exact_first_parent.is_dir():
             resolved_parts[0] = first
         elif (base_resolved / first).exists() and not base_resolved.joinpath(other, *parts[1:]).exists():
             resolved_parts[0] = first
@@ -1195,16 +1206,26 @@ def _dual_read_meta_key(rel_posix: str, base_resolved: Path, *, for_write: bool)
     if for_write:
         return resolved_rel
 
-    if (base_resolved / resolved_rel).exists():
+    if os.path.lexists(base_resolved / resolved_rel):
         return resolved_rel
-    if (base_resolved / rel_posix).exists():
+    if os.path.lexists(base_resolved / rel_posix):
         return rel_posix
+    if has_state_dir and len(resolved_parts) >= 2:
+        st_first = resolved_parts[0]
+        st_canon = st_first if st_first in _REPO_STATE_DIR_CANON_TO_LEGACY else _REPO_STATE_DIR_LEGACY_TO_CANON[st_first]
+        st_legacy = _REPO_STATE_DIR_CANON_TO_LEGACY[st_canon]
+        st_canon_rel = "/".join([st_canon, *resolved_parts[1:]])
+        st_legacy_rel = "/".join([st_legacy, *resolved_parts[1:]])
+        if os.path.lexists(base_resolved / st_canon_rel):
+            return st_canon_rel
+        if os.path.lexists(base_resolved / st_legacy_rel):
+            return st_legacy_rel
     if has_cns or has_eos:
         cns_rel = "/".join("_cns" if p == "_eos" else p for p in resolved_parts)
         eos_rel = "/".join("_eos" if p == "_cns" else p for p in resolved_parts)
-        if (base_resolved / eos_rel).exists():
+        if os.path.lexists(base_resolved / eos_rel):
             return eos_rel
-        if (base_resolved / cns_rel).exists():
+        if os.path.lexists(base_resolved / cns_rel):
             return cns_rel
     return resolved_rel
 

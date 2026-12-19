@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import stat
 import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -1900,41 +1901,44 @@ def _card_matches_private_policy(
 
 
 def _load_sidecar_scope_map(repo_root: Path) -> dict[str, str]:
-    """Load ``.cns-local/storage_scopes_default.json`` (or legacy ``.eos-local/``) if present."""
-    sc_p = repo_root / ".cns-local" / "storage_scopes_default.json"
-    legacy_sc_p = repo_root / ".eos-local" / "storage_scopes_default.json"
-    has_cns = sc_p.is_file() and not sc_p.is_symlink()
-    has_legacy = legacy_sc_p.is_file() and not legacy_sc_p.is_symlink()
-    if not has_cns and not has_legacy:
-        return {}
+    """Load and monotonically merge ``.cns-local`` and legacy ``.eos-local`` ``storage_scopes_default.json``.
+
+    Detects symlinked/non-directory state dirs and symlinked/non-regular/corrupt
+    sidecar files via ``os.lstat`` and raises ``StorageError`` / ``PathEscapeError``
+    rather than failing open to ``{}``.
+    """
     import cns_storage_git as _cs_git
 
-    if has_cns:
-        sc_store = _cs_git.GitPlainStore(repo_root)
-        with sc_store._lock:
-            return dict(sc_store._load_scope_map_locked())
-    raw_bytes, _st = _cs_git._read_regular_nofollow(
-        legacy_sc_p,
-        max_bytes=16 * 1024 * 1024,
-        ref_uri="cns://git_plain/default/.eos-local/storage_scopes_default.json",
-    )
-    decoded = json.loads(raw_bytes.decode("utf-8"))
-    if not isinstance(decoded, dict):
+    has_any = False
+    for dir_name in (".cns-local", ".eos-local"):
+        d_path = repo_root / dir_name
+        try:
+            st_d = os.lstat(str(d_path))
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise _cs_git.StorageError(f"Failed to stat {dir_name}: {exc}") from exc
+        if stat.S_ISLNK(st_d.st_mode):
+            raise _cs_git.PathEscapeError(f"Symlink scope sidecar directory rejected: {d_path}")
+        if not stat.S_ISDIR(st_d.st_mode):
+            raise _cs_git.StorageError(f"Scope sidecar parent {d_path} is not a directory")
+        sc_p = d_path / "storage_scopes_default.json"
+        try:
+            st_f = os.lstat(str(sc_p))
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise _cs_git.StorageError(f"Failed to stat scope sidecar {sc_p}: {exc}") from exc
+        if stat.S_ISLNK(st_f.st_mode):
+            raise _cs_git.PathEscapeError(f"Symlink scope sidecar rejected: {sc_p}")
+        if not stat.S_ISREG(st_f.st_mode):
+            raise _cs_git.StorageError(f"Scope sidecar {sc_p} is not a regular file")
+        has_any = True
+    if not has_any:
         return {}
-    raw_entries = (
-        decoded["scopes"]
-        if (
-            "scopes" in decoded
-            and isinstance(decoded.get("scopes"), dict)
-            and set(decoded.keys()) <= {"version", "scopes"}
-        )
-        else decoded
-    )
-    return {
-        str(k): _cs_git.normalize_scope_id(v)
-        for k, v in raw_entries.items()
-        if isinstance(k, str) and k
-    }
+    sc_store = _cs_git.GitPlainStore(repo_root)
+    with sc_store._lock:
+        return dict(sc_store._load_scope_map_locked())
 
 
 def _private_epic_matchers(
@@ -2128,7 +2132,12 @@ def collect_private_board_scope(
             return True
         return not viewer.can_see(norm)
 
-    sidecar_map = _load_sidecar_scope_map(root)
+    sidecar_failed = False
+    try:
+        sidecar_map = _load_sidecar_scope_map(root)
+    except Exception:  # noqa: BLE001 — fail closed on symlink/corrupt sidecar
+        sidecar_map = {}
+        sidecar_failed = True
     policy = _eos_priv.load_privacy_policy(root)
     all_cfg_streams: list[dict[str, Any]] = list(_eos_priv._load_all_configured_streams(root))
     if config_path is not None:
@@ -2286,11 +2295,21 @@ def collect_private_board_scope(
         if sidecar_map:
             for ep_sc_cand in (epic_md, ep_res):
                 rel_ep_cand = _rel_display(ep_sc_cand, root)
-                if rel_ep_cand and rel_ep_cand in sidecar_map:
-                    ep_eff_scope = _cs_git._more_restrictive_scope(
-                        ep_eff_scope, _cs_git.normalize_scope_id(sidecar_map[rel_ep_cand])
-                    )
-        ep_private = (ep_res in priv_epic_dirs) or _is_scope_blocked(ep_eff_scope)
+                if not rel_ep_cand:
+                    continue
+                ep_sc_cands = [rel_ep_cand]
+                if "/_cns/" in rel_ep_cand:
+                    ep_sc_cands.append(rel_ep_cand.replace("/_cns/", "/_eos/", 1))
+                elif "/_eos/" in rel_ep_cand:
+                    ep_sc_cands.append(rel_ep_cand.replace("/_eos/", "/_cns/", 1))
+                for cand_key in ep_sc_cands:
+                    if cand_key in sidecar_map:
+                        ep_eff_scope = _cs_git._more_restrictive_scope(
+                            ep_eff_scope, _cs_git.normalize_scope_id(sidecar_map[cand_key])
+                        )
+        if sidecar_failed:
+            ep_eff_scope = _cs_git._more_restrictive_scope(ep_eff_scope, cs.SCOPE_LOCAL_PRIVATE)
+        ep_private = sidecar_failed or (ep_res in priv_epic_dirs) or _is_scope_blocked(ep_eff_scope)
         if ep_private:
             _register_priv_epic_dir(ep_res)
         work_dir = ep_meta_dir / "work"
@@ -2312,7 +2331,21 @@ def collect_private_board_scope(
                 if rel_cf:
                     priv_rel_paths.add(rel_cf)
                 continue
-            sc_scope = sidecar_map.get(rel_cf) if (sidecar_map and rel_cf) else None
+            sc_scope: str | None = None
+            if sidecar_map and rel_cf:
+                cf_hit = sidecar_map.get(rel_cf)
+                cf_alt: str | None = None
+                if "/_cns/" in rel_cf:
+                    cf_alt = sidecar_map.get(rel_cf.replace("/_cns/", "/_eos/", 1))
+                elif "/_eos/" in rel_cf:
+                    cf_alt = sidecar_map.get(rel_cf.replace("/_eos/", "/_cns/", 1))
+                if cf_hit and cf_alt:
+                    sc_scope = _cs_git._more_restrictive_scope(
+                        _cs_git.normalize_scope_id(cf_hit),
+                        _cs_git.normalize_scope_id(cf_alt),
+                    )
+                else:
+                    sc_scope = cf_hit or cf_alt
             c_sc_norm = _cs_git.normalize_scope_id(sc_scope) if sc_scope else cs.SCOPE_PUBLIC
             if viewer_sees_core and not _is_scope_blocked(c_sc_norm):
                 try:

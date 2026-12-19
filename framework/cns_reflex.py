@@ -1946,34 +1946,49 @@ def _narrow_scope_monotonic(base_scope: str, extra_scope: str | None) -> str:
     e = str(extra_scope or "").strip()
     if not e or e == b:
         return b
+    if b == "local_private" or e == "local_private":
+        return "local_private"
     rank = {"public": 0, "repo_private": 1, "local_private": 2}
     b_iso = b not in rank
     e_iso = e not in rank
-    if e_iso and not b_iso:
+    if b_iso and e_iso:
+        return "local_private"
+    if e_iso:
         return e
-    if b_iso and not e_iso:
+    if b_iso:
         return b
-    if not b_iso and not e_iso:
-        return e if rank[e] > rank[b] else b
-    return e
+    return e if rank[e] > rank[b] else b
 
 
 def _load_sidecar_scope_map_readonly(root: Path) -> tuple[bool, dict[str, str]]:
-    """Read ``.cns-local`` / legacy ``.eos-local`` ``storage_scopes_default.json`` via GitPlainStore.
+    """Read and monotonically merge ``.cns-local`` and legacy ``.eos-local`` ``storage_scopes_default.json``.
 
-    Returns ``(ok, scopes)``. When the file is absent returns ``(True, {})``.
-    When a sidecar exists but is a symlink/corrupt/unreadable returns ``(False, {})``
-    so callers fail closed for scoped records.
+    Returns ``(ok, scopes)``. When both files are absent returns ``(True, {})``.
+    When either directory or sidecar file is a symlink, non-directory/non-regular,
+    corrupt, or unreadable returns ``(False, {})`` so callers fail closed.
     """
-    cns_dir = root / ".cns-local"
-    eos_dir = root / ".eos-local"
-    if os.path.islink(str(cns_dir)) or os.path.islink(str(eos_dir)):
-        return False, {}
-    cns_sc = cns_dir / "storage_scopes_default.json"
-    eos_sc = eos_dir / "storage_scopes_default.json"
-    has_cns = cns_sc.is_file() or cns_sc.is_symlink()
-    has_eos = eos_sc.is_file() or eos_sc.is_symlink()
-    if not has_cns and not has_eos:
+    has_any = False
+    for dir_name in (".cns-local", ".eos-local"):
+        d_path = root / dir_name
+        try:
+            st_d = os.lstat(str(d_path))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False, {}
+        if stat.S_ISLNK(st_d.st_mode) or not stat.S_ISDIR(st_d.st_mode):
+            return False, {}
+        sc_p = d_path / "storage_scopes_default.json"
+        try:
+            st_f = os.lstat(str(sc_p))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False, {}
+        if stat.S_ISLNK(st_f.st_mode) or not stat.S_ISREG(st_f.st_mode):
+            return False, {}
+        has_any = True
+    if not has_any:
         return True, {}
     try:
         import cns_storage_git as _cs_git_sc
