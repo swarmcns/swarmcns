@@ -1583,6 +1583,36 @@ def _load_cards_cached(
 
     ep_repo_root = getattr(ep, "repo_root", None)
     viewer_scope_key = _viewer_cache_scope_key(ep_repo_root, eff_viewer)
+    fast_store: Any = None
+    fast_backend: str = ""
+    fast_mount: str = ""
+    fast_work_prefix: str = ""
+    if hasattr(epic_mod, "_card_from_read_result"):
+        try:
+            eff_rr = ep_repo_root
+            if eff_rr is None and hasattr(epic_mod, "find_repo_root"):
+                eff_rr = epic_mod.find_repo_root(ep.root)
+            if eff_rr is not None:
+                eff_rr_res = Path(eff_rr).expanduser().resolve()
+                ep_reg = cs.StoreRegistry.for_repo(eff_rr_res)
+                mounts = ep_reg.list_mounts()
+                if len(mounts) == 1 and mounts[0] == cs.DEFAULT_MOUNT:
+                    cand_store = ep_reg.get_provider(cs.DEFAULT_MOUNT)
+                    cand_caps = cand_store.capabilities()
+                    if cand_caps.posix_path_backed:
+                        ep_work_res = ep.work.resolve()
+                        if (
+                            not ep.work.is_symlink()
+                            and not ep.eos.is_symlink()
+                            and not ep.root.is_symlink()
+                            and ep_work_res.is_relative_to(eff_rr_res)
+                        ):
+                            fast_store = cand_store
+                            fast_backend = cand_caps.backend_id
+                            fast_mount = cand_store.mount_id
+                            fast_work_prefix = ep_work_res.relative_to(eff_rr_res).as_posix().rstrip("/")
+        except Exception:  # noqa: BLE001 — fall back to per-card resolution on non-standard roots
+            fast_store = None
     for path in sorted(ep.work.glob("*.md"), key=lambda p: epic_mod.natural_key(p.stem)):
         sig = _stat_sig(path)
         path_key = str(path) if path.is_absolute() else str(path.resolve())
@@ -1596,15 +1626,41 @@ def _load_cards_cached(
         if cached_entry is not None:
             _, card, comments, history, full_md = cached_entry
         else:
-            card = epic_mod.parse_card(path, viewer=eff_viewer)
-            if not card.error and getattr(card, "read_state", "readable") == "readable":
-                comments = parse_card_comments(card.body)
-                history = _parse_card_history(card.body)
-                full_md, _ = _safe_read_text(path, viewer=eff_viewer, repo_root=ep_repo_root)
-            else:
-                comments = []
-                history = []
-                full_md = ""
+            card = None
+            full_md = ""
+            if fast_store is not None and not path.is_symlink():
+                rel_key = f"{fast_work_prefix}/{path.name}" if fast_work_prefix else path.name
+                try:
+                    card_ref = cs.ObjRef(backend=fast_backend, mount=fast_mount, logical_key=rel_key)
+                    read_res = fast_store.read(card_ref, viewer=eff_viewer, max_bytes=None)
+                    card = epic_mod._card_from_read_result(read_res, path=path)
+                    if (
+                        not card.error
+                        and getattr(card, "read_state", "readable") == "readable"
+                        and isinstance(read_res, cs.Readable)
+                    ):
+                        comments = parse_card_comments(card.body)
+                        history = _parse_card_history(card.body)
+                        raw_bytes = read_res.as_bytes()
+                        if len(raw_bytes) > MAX_EMBEDDED_MD_BYTES:
+                            raw_bytes = raw_bytes[:MAX_EMBEDDED_MD_BYTES]
+                        full_md = raw_bytes.decode("utf-8", errors="replace")
+                    else:
+                        comments = []
+                        history = []
+                        full_md = ""
+                except (cs.InvalidObjRefError, cs.PathEscapeError, cs.StorageError):
+                    card = None
+            if card is None:
+                card = epic_mod.parse_card(path, viewer=eff_viewer)
+                if not card.error and getattr(card, "read_state", "readable") == "readable":
+                    comments = parse_card_comments(card.body)
+                    history = _parse_card_history(card.body)
+                    full_md, _ = _safe_read_text(path, viewer=eff_viewer, repo_root=ep_repo_root)
+                else:
+                    comments = []
+                    history = []
+                    full_md = ""
             if sig is not None and getattr(card, "read_state", "readable") == "readable":
                 with _STREAM_CACHE_LOCK:
                     _trim_cache(_CARD_CACHE)
@@ -1987,7 +2043,7 @@ def collect_private_board_scope(
         s_scope = str(s_def.get("scope_id") or "").strip().lower()
         is_non_public_stream = bool(
             s_def.get("private")
-            or s_vis in ("private", "local_private", "repo_private", "tracked")
+            or s_vis in ("private", "local_private", "repo_private")
             or (s_scope and s_scope != "public")
         )
         if not is_non_public_stream:
@@ -2048,10 +2104,10 @@ def collect_private_board_scope(
             ep_res in priv_epic_dirs
             or _eos_priv.is_epic_in_private_stream(root, ep_res)
             or _is_epic_meta_private(ep_fm)
-            or ep_vis_raw in ("private", "local_private", "repo_private", "tracked")
+            or ep_vis_raw in ("private", "local_private", "repo_private")
             or bool(ep_scope_raw and ep_scope_raw != "public")
             or bool((ep_owning or {}).get("private"))
-            or ep_st_vis in ("private", "local_private", "repo_private", "tracked")
+            or ep_st_vis in ("private", "local_private", "repo_private")
             or bool(ep_st_scope and ep_st_scope != "public")
         )
         if ep_private:
@@ -2069,9 +2125,11 @@ def collect_private_board_scope(
             cid = cf.stem
             uid = f"{ep_res.name}/{cid}"
             cfm, _ = _eos_priv._split_card_front_matter(cf)
+            c_vis_raw = cfm.get("visibility")
+            c_vis_norm = str(c_vis_raw or "").strip().lower() if c_vis_raw is not True else "private"
             c_scope_val = _derive_item_scope_id(
                 explicit_scope=cfm.get("scope_id"),
-                visibility=cfm.get("visibility"),
+                visibility=None if c_vis_norm == "tracked" else c_vis_raw,
                 is_private=bool(cfm.get("private") or cfm.get("is_private")),
             )
             c_private = (
@@ -3305,7 +3363,7 @@ def _collect_repo_snapshot_impl(
             eff_is_private = (
                 bool(is_private)
                 or _is_epic_meta_private(epic_meta)
-                or _eos_priv.is_epic_in_private_stream(root, resolved)
+                or _eos_priv.is_epic_in_private_stream(root, resolved, policy=privacy_policy)
             )
         ep_scope_id = _derive_item_scope_id(
             explicit_scope=epic_meta.get("scope_id"),
@@ -3328,11 +3386,14 @@ def _collect_repo_snapshot_impl(
         }
         excluded_private_cids: set[str] = set()
         card_scopes_by_cid: dict[str, str] = {}
+        ep_in_priv_stream = bool(eff_is_private) or _eos_priv.is_epic_in_private_stream(
+            root, resolved, policy=privacy_policy
+        )
         for cid, c in list(valid_cards.items()):
-            c_lp = bool(eff_is_private) or _eos_priv.card_has_local_private_policy(
+            c_lp = ep_in_priv_stream or _eos_priv.card_has_local_private_policy(
                 getattr(c, "meta", None),
                 root,
-                epic_root=resolved,
+                epic_root=None,
                 policy=privacy_policy,
             )
             c_scope_id = _derive_item_scope_id(

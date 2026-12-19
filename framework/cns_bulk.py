@@ -1089,6 +1089,27 @@ def run_bulk_card_operation(
     planned_changes: list[dict[str, Any]] = []
     skipped_claimed: list[dict[str, Any]] = []
     skipped_private_count = 0
+    if all_epics and not include_private and not is_non_posix:
+        seen_target_roots = {Path(e.root).expanduser().resolve() for e in target_epics}
+        for ep_dir in cns_privacy._discover_epic_dirs_for_privacy(root, configured_streams, policy):
+            if os.path.islink(str(ep_dir)) or ep_dir.is_symlink():
+                continue
+            try:
+                ep_res = ep_dir.resolve()
+            except OSError:
+                continue
+            if ep_res in seen_target_roots:
+                continue
+            if not any((ep_res / m / "EPIC.md").is_file() and (ep_res / m / "work").is_dir() for m in ("_cns", "_eos")):
+                continue
+            if cns_backlog._is_epic_in_private_partition(
+                em.Epic(ep_res),
+                repo_root=root,
+                policy=policy,
+                configured_streams=configured_streams,
+            ):
+                skipped_private_count += 1
+                seen_target_roots.add(ep_res)
     unchanged_count = 0
     epics_scanned = 0
     plans_by_epic: dict[Path, tuple[Any, list[dict[str, Any]]]] = {}

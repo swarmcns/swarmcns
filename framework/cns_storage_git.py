@@ -425,6 +425,19 @@ class GitPlainStore:
             allow_plaintext_disk_index=True,
         )
         self._lock = _repo_lock_for(self._repo_root)
+        self._repo_root_str: str = str(self._repo_root)
+        self._stream_cfg_strs: tuple[tuple[str, str], ...] = tuple(
+            (rel, os.path.join(self._repo_root_str, rel))
+            for rel in _STREAM_CONFIG_CANDIDATES
+        )
+        self._stream_parent_dirs: tuple[str, ...] = tuple(
+            dict.fromkeys(os.path.dirname(full) or self._repo_root_str for _, full in self._stream_cfg_strs)
+        )
+        self._stream_dir_cache: tuple[tuple[tuple[int, int, int] | None, ...], tuple[tuple[str, str], ...]] | None = None
+        self._sidecar_raw_rel: str = f".cns-local/storage_scopes_{self._mount_id}.json"
+        self._sidecar_cns_dir: str = os.path.join(self._repo_root_str, ".cns-local")
+        self._sidecar_eos_dir: str = os.path.join(self._repo_root_str, ".eos-local")
+        self._sidecar_path_cache: tuple[tuple[int, int, int], tuple[int, int, int], str, Path] | None = None
         self._scope_map: dict[str, ScopeId] = {}
         self._scope_cache_sig: tuple[Path, int, int, int] | None = None
         self._epic_scope_cache: dict[str, tuple[tuple[int, int, int] | None, ScopeId | None]] = {}
@@ -559,22 +572,66 @@ class GitPlainStore:
         """Resolve ``ref`` with confinement and ``_cns``/``_eos`` dual-read."""
         self._validate_ref_target(ref)
         # First verify the raw logical key itself has no traversal or symlinks.
-        _check_confined_lexical_path(self._repo_root, Path(ref.logical_key))
+        raw_target = _check_confined_lexical_path(self._repo_root, Path(ref.logical_key))
         eff_rel = _dual_read_meta_key(ref.logical_key, self._repo_root, for_write=for_write)
-        target = _check_confined_lexical_path(self._repo_root, Path(eff_rel))
+        if eff_rel == ref.logical_key:
+            target = raw_target
+        else:
+            target = _check_confined_lexical_path(self._repo_root, Path(eff_rel))
         eff_ref = ObjRef(backend=ref.backend, mount=ref.mount, logical_key=eff_rel)
         legacy_path = target if "_eos" in eff_rel.split("/") else None
         return eff_ref, target, legacy_path
 
     def _scope_sidecar_path(self, *, for_write: bool) -> tuple[str, Path]:
-        raw_rel = f".cns-local/storage_scopes_{self._mount_id}.json"
-        eff_rel = _dual_read_meta_key(raw_rel, self._repo_root, for_write=for_write)
+        eff_rel = _dual_read_meta_key(self._sidecar_raw_rel, self._repo_root, for_write=for_write)
         target = _check_confined_lexical_path(self._repo_root, Path(eff_rel))
         return eff_rel, target
 
     def _load_scope_map_locked(self) -> dict[str, ScopeId]:
         """Lazily load and stat-invalidate the durable ``0o600`` per-mount scope sidecar."""
-        eff_rel, sidecar_path = self._scope_sidecar_path(for_write=False)
+        cns_sig: tuple[int, int, int] | None = None
+        eos_sig: tuple[int, int, int] | None = None
+        has_symlink_dir = False
+        try:
+            st_c = os.lstat(self._sidecar_cns_dir)
+            if stat.S_ISLNK(st_c.st_mode):
+                has_symlink_dir = True
+            else:
+                cns_sig = (int(st_c.st_ino), int(st_c.st_mtime_ns), int(st_c.st_size))
+        except OSError:
+            cns_sig = None
+        try:
+            st_e = os.lstat(self._sidecar_eos_dir)
+            if stat.S_ISLNK(st_e.st_mode):
+                has_symlink_dir = True
+            else:
+                eos_sig = (int(st_e.st_ino), int(st_e.st_mtime_ns), int(st_e.st_size))
+        except OSError:
+            eos_sig = None
+
+        if not has_symlink_dir and cns_sig is None and eos_sig is None:
+            self._sidecar_path_cache = None
+            self._scope_map = {}
+            self._scope_cache_sig = None
+            return self._scope_map
+
+        cached_sp = self._sidecar_path_cache
+        if (
+            not has_symlink_dir
+            and cached_sp is not None
+            and cached_sp[0] == (cns_sig or (0, 0, 0))
+            and cached_sp[1] == (eos_sig or (0, 0, 0))
+        ):
+            eff_rel, sidecar_path = cached_sp[2], cached_sp[3]
+        else:
+            eff_rel, sidecar_path = self._scope_sidecar_path(for_write=False)
+            if not has_symlink_dir:
+                self._sidecar_path_cache = (
+                    cns_sig or (0, 0, 0),
+                    eos_sig or (0, 0, 0),
+                    eff_rel,
+                    sidecar_path,
+                )
         try:
             st = os.lstat(sidecar_path)
         except FileNotFoundError:
@@ -652,9 +709,9 @@ class GitPlainStore:
 
     def _read_epic_fm_scope_cached(self, epic_rel: str) -> tuple[bool, ScopeId | None]:
         """Return ``(found_epic_file, inferred_scope)`` with stat-validated caching."""
-        cand = self._repo_root / epic_rel
+        cand_str = os.path.join(self._repo_root_str, epic_rel)
         try:
-            st_l = os.lstat(cand)
+            st_l = os.lstat(cand_str)
         except OSError:
             self._epic_scope_cache.pop(epic_rel, None)
             return False, None
@@ -726,20 +783,49 @@ class GitPlainStore:
         Returns ``(rules, fail_closed)``. Performs zero ``cns_privacy``/``yaml``
         imports when no stream config files exist in ``self._repo_root``.
         """
-        sig_parts: list[Any] = []
-        any_present = False
-        for rel in _STREAM_CONFIG_CANDIDATES:
-            cand = self._repo_root / rel
+        dir_sigs_list: list[tuple[int, int, int] | None] = []
+        for parent_dir in self._stream_parent_dirs:
             try:
-                st = os.lstat(cand)
+                st_d = os.lstat(parent_dir)
+            except OSError:
+                dir_sigs_list.append(None)
+                continue
+            if stat.S_ISLNK(st_d.st_mode):
+                dir_sigs_list.append((-1, int(st_d.st_ino), int(st_d.st_mtime_ns)))
+            else:
+                dir_sigs_list.append((int(st_d.st_ino), int(st_d.st_mtime_ns), int(st_d.st_size)))
+        dir_sigs = tuple(dir_sigs_list)
+
+        dir_cached = self._stream_dir_cache
+        if dir_cached is not None and dir_cached[0] == dir_sigs:
+            present_candidates = dir_cached[1]
+        else:
+            found_cands: list[tuple[str, str]] = []
+            for rel, full_str in self._stream_cfg_strs:
+                try:
+                    os.lstat(full_str)
+                except OSError:
+                    continue
+                found_cands.append((rel, full_str))
+            present_candidates = tuple(found_cands)
+            self._stream_dir_cache = (dir_sigs, present_candidates)
+
+        if not present_candidates:
+            self._stream_scope_cache = ((), (), False)
+            return (), False
+
+        sig_parts: list[Any] = []
+        for rel, full_str in present_candidates:
+            try:
+                st = os.lstat(full_str)
             except OSError:
                 continue
-            any_present = True
             if stat.S_ISLNK(st.st_mode):
                 sig_parts.append((rel, "symlink"))
             else:
                 sig_parts.append((rel, int(st.st_ino), int(st.st_mtime_ns), int(st.st_size)))
-        if not any_present:
+        if not sig_parts:
+            self._stream_dir_cache = None
             self._stream_scope_cache = ((), (), False)
             return (), False
         sig = tuple(sig_parts)
@@ -771,7 +857,7 @@ class GitPlainStore:
             sc: ScopeId | None = None
             if is_priv or vis_str in ("private", "local_private"):
                 sc = SCOPE_LOCAL_PRIVATE
-            elif vis_str in ("repo_private", "tracked"):
+            elif vis_str == "repo_private":
                 sc = SCOPE_REPO_PRIVATE
             if raw_scope:
                 try:
