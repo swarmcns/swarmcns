@@ -1167,6 +1167,92 @@ def _read_events_readonly(path: Path) -> list[dict[str, Any]]:
     return [dict(ev) for ev in cached]
 
 
+def _scope_dir_hash(scope_id: str) -> str:
+    return hashlib.sha256(str(scope_id).encode("utf-8")).hexdigest()[:16]
+
+
+def _scoped_events_logical_key(scope_id: str) -> str:
+    return f".cns-board/scopes/{_scope_dir_hash(scope_id)}/events.jsonl"
+
+
+def _event_effective_scope(ev: dict[str, Any]) -> str:
+    raw = ev.get("scope_id")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return "local_private" if bool(ev.get("private")) else "public"
+
+
+def _parse_events_text(raw_text: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for line in raw_text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and obj.get("event") in VALID_CARD_EVENT_TYPES and obj.get("card_id"):
+            out.append(obj)
+    return out
+
+
+def _resolve_board_registry(root: Path, registry: Any = None) -> Any:
+    if registry is not None:
+        return registry
+    try:
+        import cns_storage  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover
+        from . import cns_storage  # type: ignore[no-redef]
+    return cns_storage.StoreRegistry.for_repo(root)
+
+
+def _read_scoped_board_events(
+    root: Path,
+    *,
+    viewer: Any,
+    registry: Any = None,
+) -> list[dict[str, Any]]:
+    try:
+        import cns_storage  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover
+        from . import cns_storage  # type: ignore[no-redef]
+    non_public = [s for s in viewer.visible if s != cns_storage.SCOPE_PUBLIC]
+    if not non_public:
+        return []
+    if registry is None:
+        scopes_dir = board_dir(root) / "scopes"
+        if not scopes_dir.exists() or scopes_dir.is_symlink():
+            return []
+    reg = _resolve_board_registry(root, registry)
+    out: list[dict[str, Any]] = []
+    for mid in reg.list_mounts():
+        provider = reg.get_provider(mid)
+        try:
+            refs = provider.list_refs(".cns-board/scopes", viewer=viewer, recursive=True)
+        except Exception:
+            continue
+        for ent in refs:
+            if not ent.ref.logical_key.endswith("/events.jsonl"):
+                continue
+            if not viewer.can_see(ent.scope_id):
+                continue
+            try:
+                res = provider.read(ent.ref, viewer=viewer)
+            except Exception:
+                continue
+            if not isinstance(res, cns_storage.Readable):
+                continue
+            for ev in _parse_events_text(res.as_text()):
+                ev_scope = _event_effective_scope(ev)
+                if not viewer.can_see(ev_scope):
+                    continue
+                if "scope_id" not in ev:
+                    ev["scope_id"] = ev_scope
+                out.append(ev)
+    return out
+
+
 def emit_card_event(
     repo_root: Path | str,
     *,
@@ -1178,9 +1264,16 @@ def emit_card_event(
     trigger_card_id: str | None = None,
     source: str = "release",
     private: bool = False,
+    scope_id: str | None = None,
+    registry: Any = None,
+    mount_id: str | None = None,
 ) -> dict[str, Any]:
-    """Append a compact metadata-only ``card_freed`` or ``card_unblocked`` event to ``.eos-board/events.jsonl``.
+    """Append a compact metadata-only ``card_freed`` or ``card_unblocked`` event.
 
+    - ``"public"`` stays on ``.cns-board/events.jsonl`` (zero-overhead compatibility).
+    - Non-public scopes (or ``private=True``) route through ``cns_storage.StoreRegistry`` /
+      ``ArtifactStoreProvider`` to ``.cns-board/scopes/<scope_hash>/events.jsonl`` with
+      ``0o600`` mode.
     - Strictly separated from ``messages.jsonl`` so ``board read --unread`` and pre-push checks stay at 0.
     - Privacy-safe: NEVER records card titles, bodies, notes, or ``owns_paths``.
     - Zero-nested-lock invariant: caller MUST NOT hold ``epic_lock`` when calling this function.
@@ -1196,6 +1289,81 @@ def emit_card_event(
         raise ValueError("epic and card_id are required for emit_card_event")
 
     root = resolve_primary_repo_root(repo_root)
+    eff_scope = "local_private" if private else "public"
+    if scope_id is not None:
+        try:
+            import cns_storage  # type: ignore[import-not-found]
+        except ImportError:  # pragma: no cover
+            from . import cns_storage  # type: ignore[no-redef]
+        eff_scope = cns_storage.validate_scope_id(str(scope_id).strip())
+
+    if eff_scope != "public":
+        try:
+            import cns_storage  # type: ignore[import-not-found]
+        except ImportError:  # pragma: no cover
+            from . import cns_storage  # type: ignore[no-redef]
+        reg = _resolve_board_registry(root, registry)
+        eff_mount = str(mount_id).strip() if mount_id else cns_storage.DEFAULT_MOUNT
+        provider = reg.get_provider(eff_mount)
+        caps = provider.capabilities()
+        ref = cns_storage.ObjRef(
+            backend=caps.backend_id,
+            mount=eff_mount,
+            logical_key=_scoped_events_logical_key(eff_scope),
+        )
+        writer_viewer = cns_storage.ViewerContext.create(
+            viewer_id="board-event-writer",
+            visible=frozenset({eff_scope}),
+        )
+        for _attempt in range(8):
+            try:
+                cur = provider.read(ref, viewer=writer_viewer)
+            except cns_storage.ArtifactNotFoundError:
+                cur = None
+            if cur is None:
+                existing: list[dict[str, Any]] = []
+                expected_ver: Any = cns_storage.CREATE_IF_ABSENT
+            elif isinstance(cur, cns_storage.Readable):
+                existing = _parse_events_text(cur.as_text())
+                expected_ver = cur.version_token
+            else:
+                raise cns_storage.ArtifactLockedError(
+                    f"Scoped board events log {ref.uri} is not readable for writer",
+                    ref=ref,
+                    scope_id=eff_scope,
+                    reason="writer_clearance_mismatch",
+                )
+            next_seq = max((int(e.get("seq") or 0) for e in existing), default=0) + 1
+            now = _utc_now()
+            entry: dict[str, Any] = {
+                "id": f"EVT-{now.strftime('%Y%m%dT%H%M%SZ')}-{next_seq:06d}-{secrets.token_hex(3)}",
+                "seq": next_seq,
+                "ts": _utc_iso(now),
+                "event": clean_event,
+                "epic": clean_epic,
+                "card_id": clean_card,
+                "status": clean_status,
+                "claim_epoch": int(claim_epoch or 0),
+                "trigger_card_id": str(trigger_card_id).strip() if trigger_card_id else None,
+                "source": clean_source,
+                "private": True,
+                "scope_id": eff_scope,
+            }
+            updated = (existing + [entry])[-MAX_BOARD_EVENTS:]
+            body = "".join(json.dumps(e, ensure_ascii=False, separators=(",", ":")) + "\n" for e in updated)
+            try:
+                provider.write_cas(
+                    ref,
+                    body,
+                    expected_version=expected_ver,
+                    scope_id=eff_scope,
+                    mode=0o600,
+                )
+                return entry
+            except cns_storage.VersionConflictError:
+                continue
+        raise BoardPolicyError(f"Failed to append scoped board event after CAS retries: {ref.uri}")
+
     with board_lock(root) as bdir:
         if bdir is None:
             bdir = board_dir(root)
@@ -1205,7 +1373,7 @@ def emit_card_event(
         existing = _read_events_readonly(ev_path)
         next_seq = max((int(e.get("seq") or 0) for e in existing), default=0) + 1
         now = _utc_now()
-        entry: dict[str, Any] = {
+        entry = {
             "id": f"EVT-{now.strftime('%Y%m%dT%H%M%SZ')}-{next_seq:06d}-{secrets.token_hex(3)}",
             "seq": next_seq,
             "ts": _utc_iso(now),
@@ -1216,7 +1384,7 @@ def emit_card_event(
             "claim_epoch": int(claim_epoch or 0),
             "trigger_card_id": str(trigger_card_id).strip() if trigger_card_id else None,
             "source": clean_source,
-            "private": bool(private),
+            "private": False,
         }
         updated = (existing + [entry])[-MAX_BOARD_EVENTS:]
         body = "".join(json.dumps(e, ensure_ascii=False, separators=(",", ":")) + "\n" for e in updated)
@@ -1232,11 +1400,32 @@ def read_board_events(
     event_types: tuple[str, ...] | list[str] | None = None,
     since_seq: int | None = None,
     limit: int = 200,
+    viewer: Any = None,
+    registry: Any = None,
 ) -> list[dict[str, Any]]:
-    """Read compact metadata-only board release/unblock events from ``.eos-board/events.jsonl``."""
+    """Read compact metadata-only board release/unblock events filtered by ``ViewerContext``."""
     root = resolve_primary_repo_root(repo_root)
-    ev_path = _events_path(board_dir(root))
-    events = _read_events_readonly(ev_path)
+    if viewer is None:
+        try:
+            import cns_storage  # type: ignore[import-not-found]
+        except ImportError:  # pragma: no cover
+            from . import cns_storage  # type: ignore[no-redef]
+        eff_viewer = cns_storage.ViewerContext.local_cli()
+    else:
+        eff_viewer = viewer
+
+    events: list[dict[str, Any]] = []
+    if eff_viewer.can_see("public"):
+        ev_path = _events_path(board_dir(root))
+        for ev in _read_events_readonly(ev_path):
+            if eff_viewer.can_see(_event_effective_scope(ev)):
+                events.append(ev)
+    if any(s != "public" for s in eff_viewer.visible):
+        scoped_events = _read_scoped_board_events(root, viewer=eff_viewer, registry=registry)
+        if scoped_events:
+            events.extend(scoped_events)
+            events.sort(key=lambda e: (str(e.get("ts") or ""), int(e.get("seq") or 0), str(e.get("id") or "")))
+
     epic_filter = Path(str(epic)).name if (epic and ("/" in str(epic) or "\\" in str(epic))) else (str(epic).strip() if epic else None)
     card_filter = str(card_id).strip() if card_id else None
     type_filter = {str(t).strip().lower() for t in event_types if str(t).strip()} if event_types else None
@@ -7109,6 +7298,8 @@ def _watch_board_wake_on_message(
     since_event_seq: int | None = None,
     worktree_path: Path | str | None = None,
     ignore_git_op: bool = False,
+    viewer: Any = None,
+    registry: Any = None,
 ) -> tuple[int, dict[str, Any]]:
     ctrl_path = _control_path(bdir)
     msgs_path = _messages_path(bdir)
@@ -7117,6 +7308,24 @@ def _watch_board_wake_on_message(
     presence_path = _presence_path(bdir)
     eff_wt = worktree_path if worktree_path is not None else root
 
+    def _filter_msgs_for_viewer(raw_msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if viewer is None:
+            return raw_msgs
+        return [m for m in raw_msgs if viewer.can_see(_event_effective_scope(m))]
+
+    def _load_visible_events() -> list[dict[str, Any]]:
+        if viewer is None and registry is None:
+            return _read_events_readonly(events_path)
+        return read_board_events(root, viewer=viewer, registry=registry, limit=MAX_BOARD_EVENTS)
+
+    poll_scoped_events = bool(
+        wake_on_release
+        and (
+            registry is not None
+            or (viewer is not None and any(s != "public" for s in viewer.visible))
+        )
+    )
+
     # Stat BEFORE reading so a concurrent write between stat and read is never
     # masked by recording a post-write stat signature for pre-write contents.
     last_ctrl_sig = _file_stat_sig(ctrl_path)
@@ -7124,9 +7333,9 @@ def _watch_board_wake_on_message(
     last_cursors_sig = _file_stat_sig(cursors_path)
     last_events_sig = _file_stat_sig(events_path) if wake_on_release else None
     ctrl = _load_control_readonly(ctrl_path)
-    messages = _read_messages_readonly(msgs_path)
+    messages = _filter_msgs_for_viewer(_read_messages_readonly(msgs_path))
     cursors = _load_cursors_unlocked(bdir)
-    events = _read_events_readonly(events_path) if wake_on_release else []
+    events = _load_visible_events() if wake_on_release else []
     presence = _load_presence_unlocked(bdir) if wake_on_release else {}
     was_paused = bool(ctrl.get("paused"))
     baseline_event_seq = (
@@ -7281,7 +7490,7 @@ def _watch_board_wake_on_message(
                 ctrl = _load_control_readonly(ctrl_path)
                 last_ctrl_sig = cur_ctrl_sig
             if wake_on_message and cur_msgs_sig != last_msgs_sig:
-                messages = _read_messages_readonly(msgs_path)
+                messages = _filter_msgs_for_viewer(_read_messages_readonly(msgs_path))
                 last_msgs_sig = cur_msgs_sig
                 msgs_or_cursors_changed = True
             if wake_on_message and cur_cursors_sig != last_cursors_sig:
@@ -7301,7 +7510,7 @@ def _watch_board_wake_on_message(
                 if unread:
                     return _wake_payload(unread, ctrl)
             if wake_on_release and cur_events_sig != last_events_sig:
-                events = _read_events_readonly(events_path)
+                events = _load_visible_events()
                 presence = _load_presence_unlocked(bdir)
                 last_events_sig = cur_events_sig
             is_paused = bool(ctrl.get("paused"))
@@ -7326,6 +7535,9 @@ def _watch_board_wake_on_message(
             was_paused = is_paused
 
         if wake_on_release:
+            if poll_scoped_events:
+                events = _load_visible_events()
+                presence = _load_presence_unlocked(bdir)
             active_git_op = None if ignore_git_op else detect_active_git_op(eff_wt)
             if active_git_op is None:
                 ready_rel = _check_release_ready()
@@ -7380,6 +7592,8 @@ def watch_board(
     since_event_seq: int | None = None,
     worktree_path: Path | str | None = None,
     ignore_git_op: bool = False,
+    viewer: Any = None,
+    registry: Any = None,
 ) -> tuple[int, dict[str, Any]]:
     """Stat-gated reactive pause, unread-message, or wake-on-release watch loop (zero subprocesses inside polling loop).
 
@@ -7423,6 +7637,8 @@ def watch_board(
             since_event_seq=since_event_seq,
             worktree_path=worktree_path,
             ignore_git_op=ignore_git_op,
+            viewer=viewer,
+            registry=registry,
         )
     ctrl_path = _control_path(bdir)
     msgs_path = _messages_path(bdir)

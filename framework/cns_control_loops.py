@@ -1267,6 +1267,13 @@ def route_control_event(
     reflex_enabled: bool = False,
     watcher_active: bool = True,
     explicit_human_override: bool | None = None,
+    target_scope: str | None = None,
+    verifier_clearance: Iterable[str] | None = None,
+    actor_clearance: Iterable[str] | None = None,
+    is_verifier: bool = False,
+    is_root_human_escape: bool = False,
+    has_cleared_parent: bool = False,
+    direct_routing_enabled: bool = True,
 ) -> dict[str, Any]:
     """Plan and adjudicate a control-loop routing decision across topologies and swarms.
 
@@ -1333,6 +1340,76 @@ def route_control_event(
     cyclic_detected = bool(cycle_info["cyclic_loop_detected"])
 
     authority = resolve_single_owner_authority(topology, norm_event)
+
+    eff_is_verifier = bool(
+        is_verifier
+        or norm_event in ("verifier_dispatch", "skeptic_audit", "skeptic_spot_check", "cross_model_audit", "verify_card")
+        or norm_actor == "verifier"
+    )
+    eff_scope: str | None = None
+    scope_gate: str | None = None
+    eff_clearance = verifier_clearance if (eff_is_verifier and verifier_clearance is not None) else actor_clearance
+    if target_scope is not None or eff_clearance is not None:
+        try:
+            import cns_storage  # type: ignore[import-not-found]
+        except ImportError:  # pragma: no cover
+            from . import cns_storage  # type: ignore[no-redef]
+        if target_scope is not None and str(target_scope).strip():
+            eff_scope = cns_storage.normalize_scope_id(str(target_scope).strip())
+        else:
+            eff_scope = "public"
+        if eff_clearance is not None:
+            cleared_scopes = frozenset(
+                str(s).strip()
+                for s in eff_clearance
+                if isinstance(s, str) and cns_storage.is_valid_scope_id(str(s).strip())
+            )
+            actor_kind = (
+                "verifier"
+                if eff_is_verifier
+                else ("root_human" if norm_actor == "human" else "parent_orchestrator")
+            )
+            scope_gate = cns_orchestrator.evaluate_scope_matched_dispatch_gate(
+                cns_orchestrator.scope_id_to_target_tier(eff_scope),
+                actor_kind,
+                eff_scope in cleared_scopes,
+                bool(is_root_human_escape),
+                bool(has_cleared_parent),
+                bool(direct_routing_enabled),
+            )
+            if scope_gate != "allow_dispatch":
+                return {
+                    "decision": scope_gate,
+                    "allowed": False,
+                    "owner": "human" if scope_gate in ("blocked_no_cleared_verifier", "bypass_to_root_human") else str(authority["primary_owner"]),
+                    "primary_authority": str(authority["primary_owner"]),
+                    "route_target": (
+                        "owner_inbox_hold"
+                        if scope_gate in ("blocked_no_cleared_verifier", "bypass_to_root_human")
+                        else ("cleared_parent_bypass" if scope_gate == "bypass_to_cleared_parent" else "redacted_escalation_summary")
+                    ),
+                    "target_epic": clean_target_epic or None,
+                    "target_swarm_active": target_swarm_active,
+                    "target_has_active_swarm": target_swarm_active,
+                    "autopilot_supervises_target": eff_ap_supervises,
+                    "target_swarm_post_verify": eff_post_verify,
+                    "item_quarantined": eff_quarantined,
+                    "cyclic_loop_detected": cyclic_detected,
+                    "cycle_count": int(cycle_info["cycle_count"]),
+                    "watcher_active": bool(watcher_active),
+                    "topology": topology,
+                    "actor": norm_actor,
+                    "event_kind": norm_event,
+                    "scope_id": eff_scope,
+                    "scope_gate": scope_gate,
+                    "escalation_path": list(authority["escalation_path"]),
+                    "requires_explicit_override": False,
+                    "reason": (
+                        f"No cleared verifier available for scope {eff_scope!r}; dispatch blocked fail-closed."
+                        if scope_gate == "blocked_no_cleared_verifier"
+                        else f"Scope-matched dispatch gate returned {scope_gate!r} for scope {eff_scope!r}."
+                    ),
+                }
 
     gate_decision = evaluate_control_loop_authority_gate(
         topology=topology,
@@ -1448,6 +1525,8 @@ def route_control_event(
         "actor": norm_actor,
         "event_kind": norm_event,
         "escalation_path": list(authority["escalation_path"]),
+        "scope_id": eff_scope,
+        "scope_gate": scope_gate,
         "requires_explicit_override": decision == "allow_human_override",
         "reason": reason,
     }

@@ -31,6 +31,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import threading
 import warnings
@@ -980,6 +981,199 @@ def _fence_followon_record(item: Mapping[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _scope_dir_hash(scope_id: str) -> str:
+    return hashlib.sha256(str(scope_id).encode("utf-8")).hexdigest()[:16]
+
+
+def _scoped_followons_logical_key(scope_id: str) -> str:
+    return f".cns-board/scopes/{_scope_dir_hash(scope_id)}/followons.json"
+
+
+def _followon_effective_scope(item: Mapping[str, Any]) -> str:
+    raw = item.get("scope_id")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    vis = str(item.get("visibility") or "public").strip().lower()
+    return vis if vis in ("public", "repo_private", "local_private") else "local_private"
+
+
+def _resolve_followon_registry(root: Path, registry: Any = None) -> Any:
+    if registry is not None:
+        return registry
+    try:
+        import cns_storage  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover
+        from . import cns_storage  # type: ignore[no-redef]
+    return cns_storage.StoreRegistry.for_repo(root)
+
+
+def _load_scoped_ledger_via_provider(
+    root: Path,
+    scope_id: str,
+    *,
+    registry: Any = None,
+    mount_id: str | None = None,
+) -> tuple[Any, Any, dict[str, Any], Any]:
+    """Return ``(provider, ref, ledger, expected_version)`` for a non-public scope."""
+    try:
+        import cns_storage  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover
+        from . import cns_storage  # type: ignore[no-redef]
+    reg = _resolve_followon_registry(root, registry)
+    eff_mount = str(mount_id).strip() if mount_id else cns_storage.DEFAULT_MOUNT
+    provider = reg.get_provider(eff_mount)
+    caps = provider.capabilities()
+    ref = cns_storage.ObjRef(
+        backend=caps.backend_id,
+        mount=eff_mount,
+        logical_key=_scoped_followons_logical_key(scope_id),
+    )
+    writer_viewer = cns_storage.ViewerContext.create(
+        viewer_id="followon-writer",
+        visible=frozenset({scope_id}),
+    )
+    try:
+        cur = provider.read(ref, viewer=writer_viewer)
+    except cns_storage.ArtifactNotFoundError:
+        return provider, ref, _empty_ledger(), cns_storage.CREATE_IF_ABSENT
+    if not isinstance(cur, cns_storage.Readable):
+        raise cns_storage.ArtifactLockedError(
+            f"Scoped follow-on ledger {ref.uri} is not readable for writer",
+            ref=ref,
+            scope_id=scope_id,
+            reason="writer_clearance_mismatch",
+        )
+    raw_text = cur.as_text()
+    if not raw_text.strip():
+        return provider, ref, _empty_ledger(), cur.version_token
+    try:
+        loaded = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise FollowOnValidationError(f"Corrupt JSON in scoped follow-on ledger {ref.uri}: {exc}") from exc
+    if not isinstance(loaded, dict):
+        raise FollowOnValidationError(f"Invalid scoped follow-on ledger format in {ref.uri}")
+    items = loaded.get("items")
+    counters = loaded.get("daily_counters")
+    ledger = {
+        "schema_version": int(loaded.get("schema_version") or SCHEMA_VERSION),
+        "daily_counters": dict(counters) if isinstance(counters, dict) else {},
+        "overflow_alert": loaded.get("overflow_alert"),
+        "items": [copy.deepcopy(it) for it in (items if isinstance(items, list) else []) if isinstance(it, dict)],
+    }
+    return provider, ref, ledger, cur.version_token
+
+
+def _save_scoped_ledger_via_provider(
+    provider: Any,
+    ref: Any,
+    scope_id: str,
+    ledger: dict[str, Any],
+    *,
+    expected_version: Any,
+    max_closed_entries: int = MAX_CLOSED_ENTRIES,
+) -> None:
+    items = list(ledger.get("items") or [])
+    open_items = [it for it in items if str(it.get("status") or "open") == "open"]
+    closed_items = [it for it in items if str(it.get("status") or "open") != "open"]
+    cap = max(0, int(max_closed_entries))
+    if len(closed_items) > cap:
+        closed_items.sort(
+            key=lambda it: (
+                str(it.get("resolved_at") or it.get("updated_at") or it.get("created_at") or ""),
+                str(it.get("id") or ""),
+            )
+        )
+        closed_items = closed_items[len(closed_items) - cap :]
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "scope_id": scope_id,
+        "daily_counters": dict(ledger.get("daily_counters") or {}),
+        "overflow_alert": ledger.get("overflow_alert"),
+        "items": open_items + closed_items,
+    }
+    provider.write_cas(
+        ref,
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        expected_version=expected_version,
+        scope_id=scope_id,
+        mode=0o600,
+    )
+
+
+def _read_scoped_followon_entries(
+    root: Path,
+    *,
+    viewer: Any,
+    registry: Any = None,
+) -> list[tuple[Any, Any, str, dict[str, Any], str]]:
+    """Return ``[(provider, ref, scope_id, ledger, version_token), ...]`` visible to ``viewer``."""
+    try:
+        import cns_storage  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover
+        from . import cns_storage  # type: ignore[no-redef]
+    non_public = [s for s in viewer.visible if s != cns_storage.SCOPE_PUBLIC]
+    if not non_public:
+        return []
+    if registry is None:
+        scopes_dir = cns_board.board_dir(root) / "scopes"
+        if not scopes_dir.exists() or scopes_dir.is_symlink():
+            return []
+    reg = _resolve_followon_registry(root, registry)
+    out: list[tuple[Any, Any, str, dict[str, Any], str]] = []
+    for mid in reg.list_mounts():
+        provider = reg.get_provider(mid)
+        try:
+            refs = provider.list_refs(".cns-board/scopes", viewer=viewer, recursive=True)
+        except Exception:
+            continue
+        for ent in refs:
+            if not ent.ref.logical_key.endswith("/followons.json"):
+                continue
+            if not viewer.can_see(ent.scope_id):
+                continue
+            try:
+                res = provider.read(ent.ref, viewer=viewer)
+            except Exception:
+                continue
+            if not isinstance(res, cns_storage.Readable):
+                continue
+            try:
+                loaded = json.loads(res.as_text())
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(loaded, dict):
+                continue
+            items = loaded.get("items")
+            counters = loaded.get("daily_counters")
+            ledger = {
+                "schema_version": int(loaded.get("schema_version") or SCHEMA_VERSION),
+                "daily_counters": dict(counters) if isinstance(counters, dict) else {},
+                "overflow_alert": loaded.get("overflow_alert"),
+                "items": [copy.deepcopy(it) for it in (items if isinstance(items, list) else []) if isinstance(it, dict)],
+            }
+            rec_scope = str(loaded.get("scope_id") or ent.scope_id).strip() or ent.scope_id
+            if not viewer.can_see(rec_scope):
+                continue
+            out.append((provider, ent.ref, rec_scope, ledger, res.version_token))
+    return out
+
+
+def _effective_followon_viewer(
+    *,
+    viewer: Any = None,
+    exclude_private: bool = False,
+) -> Any:
+    try:
+        import cns_storage  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover
+        from . import cns_storage  # type: ignore[no-redef]
+    if viewer is not None:
+        return viewer.restrict(["public"]) if exclude_private else viewer
+    if exclude_private:
+        return cns_storage.ViewerContext.public_only()
+    return cns_storage.ViewerContext.local_cli()
+
+
 def add_followon(
     repo_root: Path | str,
     *,
@@ -1006,6 +1200,9 @@ def add_followon(
     worktree_diff_paths: Sequence[str] = (),
     max_open_entries: int = MAX_OPEN_ENTRIES,
     max_closed_entries: int = MAX_CLOSED_ENTRIES,
+    scope_id: str | None = None,
+    registry: Any = None,
+    mount_id: str | None = None,
 ) -> dict[str, Any]:
     """Create or deduplicate a structured follow-on in ``0o600 .cns-board/followons.json``."""
     root = _resolve_root(repo_root)
@@ -1072,10 +1269,18 @@ def add_followon(
     now_iso = _utc_iso(now_dt)
     open_cap = max(1, int(max_open_entries))
 
-    with followon_lock(root):
-        ledger = _load_ledger_unlocked(root)
-        items = ledger["items"]
+    eff_scope = eff_vis
+    if scope_id is not None:
+        try:
+            import cns_storage  # type: ignore[import-not-found]
+        except ImportError:  # pragma: no cover
+            from . import cns_storage  # type: ignore[no-redef]
+        eff_scope = cns_storage.validate_scope_id(str(scope_id).strip())
+        if eff_scope != "public" and eff_vis == "public":
+            eff_vis = "local_private"
 
+    def _apply_to_ledger(ledger: dict[str, Any]) -> tuple[dict[str, Any], bool, str | None]:
+        items = ledger["items"]
         for existing in items:
             if (
                 str(existing.get("status") or "open") == "open"
@@ -1085,18 +1290,17 @@ def add_followon(
                 existing["updated_at"] = now_iso
                 existing["severity"] = _min_severity(existing.get("severity"), norm_sev)
                 existing["visibility"] = _max_visibility(existing.get("visibility"), eff_vis)
-                merged_owns = list(
+                if eff_scope != "public":
+                    existing["scope_id"] = eff_scope
+                existing["owns_paths"] = list(
                     dict.fromkeys([*(existing.get("owns_paths") or ()), *clean_owns])
                 )
-                existing["owns_paths"] = merged_owns
-                merged_tags = list(
+                existing["tags"] = list(
                     dict.fromkeys([*(existing.get("tags") or ()), *clean_tags])
                 )
-                existing["tags"] = merged_tags
                 if touches_protected:
                     existing["touches_protected_path"] = True
                 if existing.get("trust_tier") != "local_self" or norm_trust != "local_self":
-                    # Never elevate untrusted to trusted on dedup; keep most restrictive trust.
                     if norm_trust != "local_self" and existing.get("trust_tier") == "local_self":
                         existing["trust_tier"] = norm_trust
                 existing["autopilot_tier"] = _compute_autopilot_tier(
@@ -1112,12 +1316,11 @@ def add_followon(
                     existing["options"] = clean_opts
                 if clean_src_run_id:
                     existing["last_seen_run_id"] = clean_src_run_id
-                _save_ledger_unlocked(root, ledger, max_closed_entries=max_closed_entries)
-                return {
-                    "ok": True,
-                    "deduplicated": True,
-                    "followon": copy.deepcopy(existing),
-                }
+                return (
+                    {"ok": True, "deduplicated": True, "followon": copy.deepcopy(existing)},
+                    False,
+                    None,
+                )
 
         open_count = sum(1 for it in items if str(it.get("status") or "open") == "open")
         if open_count >= open_cap:
@@ -1132,11 +1335,16 @@ def add_followon(
                 "at": now_iso,
                 "message": alert_msg,
             }
-            _save_ledger_unlocked(root, ledger, max_closed_entries=max_closed_entries)
-            warnings.warn(alert_msg, RuntimeWarning, stacklevel=2)
-            raise FollowOnOverflowError(alert_msg)
+            return ({}, True, alert_msg)
 
-        fid = _next_followon_id_unlocked(ledger, now_dt)
+        if eff_scope != "public":
+            day = now_dt.strftime("%Y%m%d")
+            existing_ids = {str(it.get("id") or "") for it in items}
+            fid = f"FO-{day}-{100000 + secrets.randbelow(900000):06d}"
+            while fid in existing_ids:
+                fid = f"FO-{day}-{100000 + secrets.randbelow(900000):06d}"
+        else:
+            fid = _next_followon_id_unlocked(ledger, now_dt)
         record: dict[str, Any] = {
             "id": fid,
             "schema_version": SCHEMA_VERSION,
@@ -1173,14 +1381,53 @@ def add_followon(
             "decision_id": None,
             "dedup_fingerprint": fingerprint,
         }
+        if eff_scope != "public":
+            record["scope_id"] = eff_scope
         items.append(record)
         ledger["overflow_alert"] = None
+        return (
+            {"ok": True, "deduplicated": False, "followon": copy.deepcopy(record)},
+            False,
+            None,
+        )
+
+    if eff_scope != "public":
+        try:
+            import cns_storage  # type: ignore[import-not-found]
+        except ImportError:  # pragma: no cover
+            from . import cns_storage  # type: ignore[no-redef]
+        for _attempt in range(8):
+            provider, ref, ledger, expected_ver = _load_scoped_ledger_via_provider(
+                root, eff_scope, registry=registry, mount_id=mount_id
+            )
+            result, overflowed, alert_msg = _apply_to_ledger(ledger)
+            try:
+                _save_scoped_ledger_via_provider(
+                    provider,
+                    ref,
+                    eff_scope,
+                    ledger,
+                    expected_version=expected_ver,
+                    max_closed_entries=max_closed_entries,
+                )
+            except cns_storage.VersionConflictError:
+                continue
+            if overflowed and alert_msg is not None:
+                warnings.warn(alert_msg, RuntimeWarning, stacklevel=2)
+                raise FollowOnOverflowError(alert_msg)
+            return result
+        raise FollowOnValidationError(
+            f"Failed to persist scoped follow-on after CAS retries (scope={eff_scope!r})"
+        )
+
+    with followon_lock(root):
+        ledger = _load_ledger_unlocked(root)
+        result, overflowed, alert_msg = _apply_to_ledger(ledger)
         _save_ledger_unlocked(root, ledger, max_closed_entries=max_closed_entries)
-        return {
-            "ok": True,
-            "deduplicated": False,
-            "followon": copy.deepcopy(record),
-        }
+        if overflowed and alert_msg is not None:
+            warnings.warn(alert_msg, RuntimeWarning, stacklevel=2)
+            raise FollowOnOverflowError(alert_msg)
+        return result
 
 
 def _extract_fenced_followons(raw_str: str) -> list[dict[str, Any]]:
@@ -1946,9 +2193,12 @@ def list_followons(
     exclude_private: bool = False,
     fence_untrusted: bool = False,
     limit: int | None = None,
+    viewer: Any = None,
+    registry: Any = None,
 ) -> list[dict[str, Any]]:
-    """Return sorted follow-ons matching filters, honoring ``exclude_private`` and ``fence_untrusted``."""
+    """Return sorted follow-ons matching filters, honoring ``ViewerContext``, ``exclude_private``, and ``fence_untrusted``."""
     root = _resolve_root(repo_root)
+    eff_viewer = _effective_followon_viewer(viewer=viewer, exclude_private=exclude_private)
 
     def _to_set(val: str | Sequence[str] | None, *, upper: bool = False) -> set[str] | None:
         if val is None:
@@ -1971,8 +2221,21 @@ def list_followons(
     kinds = _to_set(kind)
     severities = _to_set(severity, upper=True)
 
-    ledger = _read_ledger_readonly(root)
-    items = list(ledger.get("items") or [])
+    items: list[dict[str, Any]] = []
+    if eff_viewer.can_see("public"):
+        ledger = _read_ledger_readonly(root)
+        for it in ledger.get("items") or []:
+            if eff_viewer.can_see(_followon_effective_scope(it)):
+                items.append(it)
+    if any(s != "public" for s in eff_viewer.visible):
+        for _prov, _ref, rec_scope, scoped_ledger, _ver in _read_scoped_followon_entries(
+            root, viewer=eff_viewer, registry=registry
+        ):
+            for it in scoped_ledger.get("items") or []:
+                it_scope = _followon_effective_scope(it) if it.get("scope_id") else rec_scope
+                if eff_viewer.can_see(it_scope):
+                    it.setdefault("scope_id", it_scope)
+                    items.append(it)
 
     matched = [
         copy.deepcopy(it)
@@ -2002,17 +2265,38 @@ def get_followon(
     *,
     exclude_private: bool = False,
     fence_untrusted: bool = False,
+    viewer: Any = None,
+    registry: Any = None,
 ) -> dict[str, Any] | None:
-    """Return a single follow-on record by ID (or ``None`` if missing or excluded by privacy)."""
+    """Return a single follow-on record by ID (or ``None`` if missing or excluded by privacy/clearance)."""
     root = _resolve_root(repo_root)
     clean_id = str(followon_id or "").strip()
     if not clean_id:
         return None
-    ledger = _read_ledger_readonly(root)
-    found = next(
-        (copy.deepcopy(it) for it in (ledger.get("items") or []) if str(it.get("id") or "") == clean_id),
-        None,
-    )
+    eff_viewer = _effective_followon_viewer(viewer=viewer, exclude_private=exclude_private)
+    found: dict[str, Any] | None = None
+    if eff_viewer.can_see("public"):
+        ledger = _read_ledger_readonly(root)
+        found = next(
+            (copy.deepcopy(it) for it in (ledger.get("items") or []) if str(it.get("id") or "") == clean_id),
+            None,
+        )
+        if found is not None and not eff_viewer.can_see(_followon_effective_scope(found)):
+            found = None
+    if found is None and any(s != "public" for s in eff_viewer.visible):
+        for _prov, _ref, rec_scope, scoped_ledger, _ver in _read_scoped_followon_entries(
+            root, viewer=eff_viewer, registry=registry
+        ):
+            cand = next(
+                (copy.deepcopy(it) for it in (scoped_ledger.get("items") or []) if str(it.get("id") or "") == clean_id),
+                None,
+            )
+            if cand is not None:
+                cand_scope = _followon_effective_scope(cand) if cand.get("scope_id") else rec_scope
+                if eff_viewer.can_see(cand_scope):
+                    cand.setdefault("scope_id", cand_scope)
+                    found = cand
+                    break
     if found is None:
         return None
     if exclude_private and str(found.get("visibility") or "public") != "public":
@@ -2253,12 +2537,24 @@ def resolve_followon(
     now_iso = _utc_iso()
 
     # Pre-validate PRIV-06 before mutating ledger if record_decision=True on a private follow-on.
+    scoped_target_ctx: tuple[Any, Any, str] | None = None
+    eff_res_viewer = _effective_followon_viewer()
     if record_decision:
         pre_ledger = _read_ledger_readonly(root)
         pre_target = next(
             (it for it in pre_ledger.get("items", ()) if str(it.get("id") or "") == clean_id),
             None,
         )
+        if pre_target is None:
+            for _prov, _ref, _sc, _sld, _ver in _read_scoped_followon_entries(root, viewer=eff_res_viewer):
+                cand = next(
+                    (it for it in _sld.get("items", ()) if str(it.get("id") or "") == clean_id),
+                    None,
+                )
+                if cand is not None:
+                    pre_target = cand
+                    scoped_target_ctx = (_prov, _ref, _sc)
+                    break
         if pre_target is None:
             raise FollowOnValidationError(f"Unknown follow-on {clean_id!r}")
         pre_priv = str(pre_target.get("visibility") or "public").strip().lower() != "public"
@@ -2276,24 +2572,43 @@ def resolve_followon(
                     )
                 epic_mod._verify_gitignored_private_epic(root, pre_ep.root)
 
-    with followon_lock(root):
-        ledger = _load_ledger_unlocked(root)
-        target: dict[str, Any] | None = None
-        for it in ledger["items"]:
-            if str(it.get("id") or "") == clean_id:
-                target = it
+    snapshot: dict[str, Any] | None = None
+    if scoped_target_ctx is None:
+        with followon_lock(root):
+            ledger = _load_ledger_unlocked(root)
+            target: dict[str, Any] | None = None
+            for it in ledger["items"]:
+                if str(it.get("id") or "") == clean_id:
+                    target = it
+                    break
+            if target is not None:
+                target["status"] = target_status
+                target["resolution"] = clean_res
+                target["resolved_by"] = eff_actor
+                target["resolved_via"] = eff_via
+                target["resolved_at"] = now_iso
+                target["updated_at"] = now_iso
+                _save_ledger_unlocked(root, ledger)
+                snapshot = copy.deepcopy(target)
+    if snapshot is None:
+        for _prov, _ref, _sc, _sld, _ver in _read_scoped_followon_entries(root, viewer=eff_res_viewer):
+            target = next(
+                (it for it in _sld.get("items", ()) if str(it.get("id") or "") == clean_id),
+                None,
+            )
+            if target is not None:
+                target["status"] = target_status
+                target["resolution"] = clean_res
+                target["resolved_by"] = eff_actor
+                target["resolved_via"] = eff_via
+                target["resolved_at"] = now_iso
+                target["updated_at"] = now_iso
+                _save_scoped_ledger_via_provider(_prov, _ref, _sc, _sld, expected_version=_ver)
+                scoped_target_ctx = (_prov, _ref, _sc)
+                snapshot = copy.deepcopy(target)
                 break
-        if target is None:
-            raise FollowOnValidationError(f"Unknown follow-on {clean_id!r}")
-
-        target["status"] = target_status
-        target["resolution"] = clean_res
-        target["resolved_by"] = eff_actor
-        target["resolved_via"] = eff_via
-        target["resolved_at"] = now_iso
-        target["updated_at"] = now_iso
-        _save_ledger_unlocked(root, ledger)
-        snapshot = copy.deepcopy(target)
+    if snapshot is None:
+        raise FollowOnValidationError(f"Unknown follow-on {clean_id!r}")
 
     # All cross-lock operations run strictly OUTSIDE followon_lock.
     is_private = str(snapshot.get("visibility") or "public") != "public"
@@ -2348,15 +2663,26 @@ def resolve_followon(
                 via=eff_via,
             )
             decision_id = dec_id
-            with followon_lock(root):
-                ledger2 = _load_ledger_unlocked(root)
+            if scoped_target_ctx is not None:
+                _sc_prov, _sc_ref, _sc_id = scoped_target_ctx
+                _p2, _r2, ledger2, ver2 = _load_scoped_ledger_via_provider(root, _sc_id)
                 for it in ledger2["items"]:
                     if str(it.get("id") or "") == clean_id:
                         it["decision_id"] = dec_id
                         it["updated_at"] = _utc_iso()
                         snapshot = copy.deepcopy(it)
                         break
-                _save_ledger_unlocked(root, ledger2)
+                _save_scoped_ledger_via_provider(_p2, _r2, _sc_id, ledger2, expected_version=ver2)
+            else:
+                with followon_lock(root):
+                    ledger2 = _load_ledger_unlocked(root)
+                    for it in ledger2["items"]:
+                        if str(it.get("id") or "") == clean_id:
+                            it["decision_id"] = dec_id
+                            it["updated_at"] = _utc_iso()
+                            snapshot = copy.deepcopy(it)
+                            break
+                    _save_ledger_unlocked(root, ledger2)
 
     human_wait_resumed = False
     human_wait_warning: str | None = None
@@ -2473,23 +2799,45 @@ def promote_followon(
         )
     eff_actor = _scrub_text(created_by or "owner", max_chars=128, single_line=True) or "owner"
 
+    scoped_promote_ctx: str | None = None
+    snapshot: dict[str, Any] | None = None
     with followon_lock(root):
         ledger = _load_ledger_unlocked(root)
         target = next((it for it in ledger["items"] if str(it.get("id") or "") == clean_id), None)
-        if target is None:
-            raise FollowOnValidationError(f"Unknown follow-on {clean_id!r}")
-        if str(target.get("status") or "") == "carded" and target.get("promoted_card_ref"):
-            return {
-                "ok": True,
-                "already_promoted": True,
-                "card_ref": str(target["promoted_card_ref"]),
-                "followon": copy.deepcopy(target),
-            }
-        if str(target.get("status") or "") in ("done", "dropped"):
-            raise FollowOnValidationError(
-                f"Cannot promote follow-on {clean_id!r} with closed status {target.get('status')!r}"
-            )
-        snapshot = copy.deepcopy(target)
+        if target is not None:
+            if str(target.get("status") or "") == "carded" and target.get("promoted_card_ref"):
+                return {
+                    "ok": True,
+                    "already_promoted": True,
+                    "card_ref": str(target["promoted_card_ref"]),
+                    "followon": copy.deepcopy(target),
+                }
+            if str(target.get("status") or "") in ("done", "dropped"):
+                raise FollowOnValidationError(
+                    f"Cannot promote follow-on {clean_id!r} with closed status {target.get('status')!r}"
+                )
+            snapshot = copy.deepcopy(target)
+    if snapshot is None:
+        eff_prom_viewer = _effective_followon_viewer()
+        for _prov, _ref, _sc, _sld, _ver in _read_scoped_followon_entries(root, viewer=eff_prom_viewer):
+            cand = next((it for it in _sld.get("items", ()) if str(it.get("id") or "") == clean_id), None)
+            if cand is not None:
+                if str(cand.get("status") or "") == "carded" and cand.get("promoted_card_ref"):
+                    return {
+                        "ok": True,
+                        "already_promoted": True,
+                        "card_ref": str(cand["promoted_card_ref"]),
+                        "followon": copy.deepcopy(cand),
+                    }
+                if str(cand.get("status") or "") in ("done", "dropped"):
+                    raise FollowOnValidationError(
+                        f"Cannot promote follow-on {clean_id!r} with closed status {cand.get('status')!r}"
+                    )
+                scoped_promote_ctx = _sc
+                snapshot = copy.deepcopy(cand)
+                break
+    if snapshot is None:
+        raise FollowOnValidationError(f"Unknown follow-on {clean_id!r}")
 
     is_priv_fo = (str(snapshot.get("visibility") or "public") != "public") or bool(private)
     target_epic, target_stream = _resolve_promotion_target_epic(
@@ -2579,8 +2927,8 @@ def promote_followon(
 
     card_ref = f"{target_epic.name}/{card_id}"
     now_iso = _utc_iso()
-    with followon_lock(root):
-        ledger2 = _load_ledger_unlocked(root)
+    if scoped_promote_ctx is not None:
+        _p2, _r2, ledger2, ver2 = _load_scoped_ledger_via_provider(root, scoped_promote_ctx)
         target2 = next((it for it in ledger2["items"] if str(it.get("id") or "") == clean_id), None)
         if target2 is None:
             raise FollowOnValidationError(f"Follow-on {clean_id!r} disappeared during promotion")
@@ -2597,8 +2945,29 @@ def promote_followon(
         target2["resolved_via"] = eff_via
         target2["resolved_at"] = now_iso
         target2["updated_at"] = now_iso
-        _save_ledger_unlocked(root, ledger2)
+        _save_scoped_ledger_via_provider(_p2, _r2, scoped_promote_ctx, ledger2, expected_version=ver2)
         updated_rec = copy.deepcopy(target2)
+    else:
+        with followon_lock(root):
+            ledger2 = _load_ledger_unlocked(root)
+            target2 = next((it for it in ledger2["items"] if str(it.get("id") or "") == clean_id), None)
+            if target2 is None:
+                raise FollowOnValidationError(f"Follow-on {clean_id!r} disappeared during promotion")
+            if str(target2.get("status") or "") == "carded" and target2.get("promoted_card_ref"):
+                return {
+                    "ok": True,
+                    "already_promoted": True,
+                    "card_ref": str(target2["promoted_card_ref"]),
+                    "followon": copy.deepcopy(target2),
+                }
+            target2["status"] = "carded"
+            target2["promoted_card_ref"] = card_ref
+            target2["resolved_by"] = eff_actor
+            target2["resolved_via"] = eff_via
+            target2["resolved_at"] = now_iso
+            target2["updated_at"] = now_iso
+            _save_ledger_unlocked(root, ledger2)
+            updated_rec = copy.deepcopy(target2)
 
     board_warning: str | None = None
     if post_to_board:

@@ -80,3 +80,4 @@ import CnsFormal.SpiPluginMonotonicGateMatrix
 import CnsFormal.MultiScopeVisibilityMatrix
 import CnsFormal.MultiMountLeaseGateMatrix
 import CnsFormal.TriStateValidationGateMatrix
+import CnsFormal.ScopeMatchedDispatchMatrix

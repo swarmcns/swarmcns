@@ -45,9 +45,11 @@ import shlex
 import shutil
 import stat
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+import secrets
 from typing import Any
 
 try:
@@ -1228,6 +1230,263 @@ def action_authority(policy: dict[str, Any], action: str) -> str:
     return _normalize_authority(matrix.get(norm), default="escalate_and_wait")
 
 
+SCOPE_MATCHED_TARGET_TIERS: tuple[str, ...] = (
+    "public",
+    "repo_private",
+    "local_private",
+    "isolated_mount",
+)
+SCOPE_MATCHED_ACTOR_KINDS: tuple[str, ...] = (
+    "verifier",
+    "parent_orchestrator",
+    "root_human",
+)
+SCOPE_MATCHED_VERDICTS: tuple[str, ...] = (
+    "allow_dispatch",
+    "blocked_no_cleared_verifier",
+    "bypass_to_root_human",
+    "bypass_to_cleared_parent",
+    "forward_redacted_summary",
+)
+
+
+@dataclass(frozen=True)
+class RedactedEscalation:
+    """Metadata-only escalation envelope forwarded when direct cleared-seat routing is disabled.
+
+    Carries zero ``reason``, ``details``, ``card_id``, or ``epic`` plaintext so an
+    uncleared parent agent can track escalation flow without inspecting sensitive payloads.
+    """
+
+    escalation_id: str
+    scope_id: str
+    opaque_ref: str
+    action_class: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "escalation_id": self.escalation_id,
+            "scope_id": self.scope_id,
+            "opaque_ref": self.opaque_ref,
+            "action_class": self.action_class,
+        }
+
+
+def scope_id_to_target_tier(scope_id: str | None) -> str:
+    """Map any canonical ``ScopeId`` into the 4-tier Lean domain (fail-closed to ``isolated_mount``)."""
+    clean = str(scope_id or "").strip()
+    if clean in ("public", "repo_private", "local_private"):
+        return clean
+    if not clean:
+        return "local_private"
+    return "isolated_mount"
+
+
+def evaluate_scope_matched_dispatch_gate(
+    target_scope_tier: str,
+    actor_kind: str,
+    actor_cleared: bool,
+    is_root_human_escape: bool,
+    has_cleared_parent: bool,
+    bypass_enabled: bool,
+) -> str:
+    """Pure 192-state finite decision gate for scope-matched dispatch & escalation routing.
+
+    Domain: ``target_scope_tier`` (4) x ``actor_kind`` (3) x ``actor_cleared`` (2)
+    x ``is_root_human_escape`` (2) x ``has_cleared_parent`` (2) x ``bypass_enabled`` (2)
+    = 192 states, exported directly to
+    ``formal/lean/CnsFormal/ScopeMatchedDispatchMatrix.lean``.
+
+    Safety invariants enforced across all 192 states:
+      1. ``is_root_human_escape=True`` ALWAYS bypasses directly to ``"bypass_to_root_human"``.
+      2. Uncleared ``verifier`` (``actor_cleared=False``) NEVER dispatches
+         (``"blocked_no_cleared_verifier"``).
+      3. Uncleared ``parent_orchestrator`` NEVER receives raw payloads:
+         routes directly to a cleared ancestor (``"bypass_to_cleared_parent"``) or
+         ``root_human`` (``"bypass_to_root_human"``) when ``bypass_enabled=True``,
+         otherwise emits a metadata-only ``"forward_redacted_summary"``.
+      4. Cleared actors and non-escape ``root_human`` dispatch cleanly (``"allow_dispatch"``).
+    """
+    if target_scope_tier not in SCOPE_MATCHED_TARGET_TIERS:
+        raise ValueError(
+            f"Invalid target_scope_tier {target_scope_tier!r}; "
+            f"expected one of {', '.join(SCOPE_MATCHED_TARGET_TIERS)}"
+        )
+    if actor_kind not in SCOPE_MATCHED_ACTOR_KINDS:
+        raise ValueError(
+            f"Invalid actor_kind {actor_kind!r}; "
+            f"expected one of {', '.join(SCOPE_MATCHED_ACTOR_KINDS)}"
+        )
+    if bool(is_root_human_escape):
+        return "bypass_to_root_human"
+    if actor_kind == "verifier":
+        return "allow_dispatch" if bool(actor_cleared) else "blocked_no_cleared_verifier"
+    if actor_kind == "parent_orchestrator":
+        if bool(actor_cleared):
+            return "allow_dispatch"
+        if bool(bypass_enabled):
+            return "bypass_to_cleared_parent" if bool(has_cleared_parent) else "bypass_to_root_human"
+        return "forward_redacted_summary"
+    return "allow_dispatch"
+
+
+def _build_redacted_escalation(
+    *,
+    scope_id: str,
+    action: str,
+    epic: str | None,
+    card_id: str | None,
+) -> RedactedEscalation:
+    """Construct a metadata-only ``RedactedEscalation`` with zero plaintext leak."""
+    clean_scope = str(scope_id or "local_private").strip() or "local_private"
+    clean_action = _normalize_action_name(action) or "governance_action"
+    digest_input = f"{clean_scope}|{epic or ''}|{card_id or ''}|{clean_action}"
+    opaque_ref = hashlib.sha256(digest_input.encode("utf-8")).hexdigest()[:16]
+    return RedactedEscalation(
+        escalation_id=f"ESC-{secrets.token_hex(6)}",
+        scope_id=clean_scope,
+        opaque_ref=opaque_ref,
+        action_class=clean_action,
+    )
+
+
+def _normalize_clearance_set(raw_clearance: Iterable[str] | None) -> frozenset[str] | None:
+    if raw_clearance is None:
+        return None
+    try:
+        import cns_storage  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover
+        from . import cns_storage  # type: ignore[no-redef]
+    return frozenset(
+        str(s).strip()
+        for s in raw_clearance
+        if isinstance(s, str) and cns_storage.is_valid_scope_id(str(s).strip())
+    )
+
+
+def _resolve_node_clearance(
+    node_root: Path,
+    pol: Mapping[str, Any],
+    *,
+    explicit_clearance: Iterable[str] | None = None,
+    ancestor_clearances: Mapping[str, Iterable[str]] | None = None,
+    source_scope: str = "public",
+) -> frozenset[str]:
+    """Determine a node's effective scope clearance (fail-closed for non-public scopes)."""
+    norm_root = str(node_root.expanduser().resolve())
+    if ancestor_clearances is not None:
+        for cand_key in (norm_root, node_root.name):
+            if cand_key in ancestor_clearances:
+                parsed = _normalize_clearance_set(ancestor_clearances[cand_key])
+                return parsed if parsed is not None else frozenset({"public"})
+    for key in ("clearance", "allowed_scopes"):
+        raw = pol.get(key)
+        if isinstance(raw, (list, tuple, set, frozenset)):
+            parsed = _normalize_clearance_set(raw)
+            return parsed if parsed is not None else frozenset({"public"})
+    try:
+        eff_cfg = epic_mod._effective_repo_config(node_root)
+        raw_orch = eff_cfg.get("orchestrator") if isinstance(eff_cfg, Mapping) else None
+        if isinstance(raw_orch, Mapping):
+            for key in ("clearance", "allowed_scopes"):
+                raw = raw_orch.get(key)
+                if isinstance(raw, (list, tuple, set, frozenset)):
+                    parsed = _normalize_clearance_set(raw)
+                    return parsed if parsed is not None else frozenset({"public"})
+    except Exception:
+        pass
+    if explicit_clearance is not None:
+        parsed = _normalize_clearance_set(explicit_clearance)
+        return parsed if parsed is not None else frozenset({"public"})
+    if source_scope == "public":
+        return frozenset({"public"})
+    # Fail closed: an uncleared/unconfigured parent node is never assumed cleared for non-public scopes.
+    return frozenset({"public"})
+
+
+def _resolve_card_scope_id(
+    root: Path,
+    ep: epic_mod.Epic,
+    card: Any,
+    *,
+    default_scope_id: str | None = None,
+) -> str:
+    """Resolve a card's canonical ``ScopeId`` fail-closed for verifier clearance matching."""
+    raw_scope = card.opt("scope_id")
+    if raw_scope is not None and str(raw_scope).strip():
+        try:
+            import cns_storage  # type: ignore[import-not-found]
+        except ImportError:  # pragma: no cover
+            from . import cns_storage  # type: ignore[no-redef]
+        return cns_storage.normalize_scope_id(str(raw_scope).strip())
+    raw_vis = str(card.opt("visibility") or "").strip().lower()
+    if raw_vis in ("public", "repo_private", "local_private"):
+        return raw_vis
+    try:
+        import cns_privacy  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover
+        from . import cns_privacy  # type: ignore[no-redef]
+    try:
+        if cns_privacy.is_epic_in_private_stream(root, ep.root):
+            return "local_private"
+    except Exception:
+        pass
+    if default_scope_id is not None and str(default_scope_id).strip():
+        try:
+            import cns_storage  # type: ignore[import-not-found]
+        except ImportError:  # pragma: no cover
+            from . import cns_storage  # type: ignore[no-redef]
+        return cns_storage.normalize_scope_id(str(default_scope_id).strip())
+    return "public"
+
+
+def _peek_has_cleared_ancestor(
+    start_root: Path,
+    source_scope: str,
+    *,
+    visited: set[str],
+    remaining_depth: int,
+    master_policy: dict[str, Any] | None = None,
+    master_policy_path: Path | str | None = None,
+    ancestor_clearances: Mapping[str, Iterable[str]] | None = None,
+) -> bool:
+    """Return True iff some reachable ancestor within remaining depth is cleared for ``source_scope``."""
+    cur_root = start_root
+    seen = set(visited)
+    depth_left = remaining_depth
+    while depth_left > 0:
+        cur_pol = effective_policy(
+            cur_root,
+            master_policy=master_policy,
+            master_policy_path=master_policy_path,
+        )
+        if cur_pol["escalation_target"] != "parent_orchestrator" or not cur_pol.get("parent_repo"):
+            return False
+        next_path = Path(cur_pol["parent_repo"]).resolve()
+        next_str = str(next_path)
+        if next_str in seen or not next_path.is_dir():
+            return False
+        seen.add(next_str)
+        next_pol = effective_policy(
+            next_path,
+            master_policy=master_policy,
+            master_policy_path=master_policy_path,
+        )
+        if next_pol["leader_type"] == "human":
+            return False
+        next_clearance = _resolve_node_clearance(
+            next_path,
+            next_pol,
+            ancestor_clearances=ancestor_clearances,
+            source_scope=source_scope,
+        )
+        if source_scope in next_clearance:
+            return True
+        cur_root = next_path
+        depth_left -= 1
+    return False
+
+
 def route_escalation(
     repo_root: Path | str,
     action: str,
@@ -1242,21 +1501,56 @@ def route_escalation(
     master_policy: dict[str, Any] | None = None,
     master_policy_path: Path | str | None = None,
     deliver: bool = False,
+    source_scope: str | None = None,
+    parent_clearance: Iterable[str] | None = None,
+    ancestor_clearances: Mapping[str, Iterable[str]] | None = None,
+    direct_routing_enabled: bool = True,
+    _bypassed_parents: list[str] | None = None,
 ) -> dict[str, Any]:
     """Route an escalated action through the recursive Metaswarm escalation tree.
 
     Guarantees:
       1. Non-delegable Root Human Escapes unconditionally bypass intermediate agents
          straight to ``root_human``.
-      2. Agent sub-leaders (``leader_type: agent``) may resolve an item ONLY if it lies
-         within their own effective monotonic ceiling (``auto_decide`` or ``decide_and_notify``).
-      3. Cycle detection (``escalation_chain``) and ``max_escalation_depth`` (default ``3``)
+      2. Every escalation is tagged with ``source_scope``. If ``source_scope`` is not
+         in a parent node's clearance, the router either (a) bypasses directly to the
+         nearest cleared ancestor or ``root_human`` inbox (``direct_routing_enabled=True``),
+         or (b) forwards only a metadata-only :class:`RedactedEscalation` envelope with
+         zero ``reason``/``details``/``card_id``/``epic`` plaintext.
+      3. Agent sub-leaders (``leader_type: agent``) may resolve an item ONLY if it lies
+         within their own effective monotonic ceiling (``auto_decide`` or ``decide_and_notify``)
+         AND they are cleared for ``source_scope``.
+      4. Cycle detection (``escalation_chain``) and ``max_escalation_depth`` (default ``3``)
          guarantee clean termination at the Root Human Owner Inbox.
     """
     root = Path(repo_root).expanduser().resolve()
     node_id = str(root)
     norm_action = _normalize_action_name(action)
     chain = list(escalation_chain or [])
+    bypassed_parents = list(_bypassed_parents or [])
+
+    if source_scope is not None and str(source_scope).strip():
+        try:
+            import cns_storage  # type: ignore[import-not-found]
+        except ImportError:  # pragma: no cover
+            from . import cns_storage  # type: ignore[no-redef]
+        eff_scope = cns_storage.normalize_scope_id(str(source_scope).strip())
+    elif epic:
+        eff_scope = "public"
+        try:
+            import cns_privacy  # type: ignore[import-not-found]
+        except ImportError:  # pragma: no cover
+            from . import cns_privacy  # type: ignore[no-redef]
+        try:
+            ep_matches = _resolve_target_epics(root, epic)
+            if ep_matches and cns_privacy.is_epic_in_private_stream(root, ep_matches[0].root):
+                eff_scope = "local_private"
+        except Exception:
+            eff_scope = "public"
+    else:
+        eff_scope = "public"
+
+    scope_tier = scope_id_to_target_tier(eff_scope)
 
     pol = effective_policy(
         root,
@@ -1285,9 +1579,19 @@ def route_escalation(
             try:
                 ep_list = _resolve_target_epics(root, epic)
             except epic_mod.CnsError:
-                ep_list = _discover_epics(root) if (epic and out_depth > 0) else []
-            if not ep_list and out_depth > 0:
+                ep_list = _discover_epics(root) if (epic and out_depth > 0 and eff_scope == "public") else []
+            if not ep_list and out_depth > 0 and eff_scope == "public":
                 ep_list = _discover_epics(root)
+            if ep_list and eff_scope != "public":
+                try:
+                    import cns_privacy  # type: ignore[import-not-found]
+                except ImportError:  # pragma: no cover
+                    from . import cns_privacy  # type: ignore[no-redef]
+                try:
+                    if not cns_privacy.is_epic_in_private_stream(root, ep_list[0].root):
+                        ep_list = []
+                except Exception:
+                    ep_list = []
             if ep_list:
                 try:
                     msg = f"[Master Orchestrator -> Root Human ({norm_action})] {reason or term_reason}"
@@ -1300,8 +1604,9 @@ def route_escalation(
                     )
                 except Exception:
                     delivered_entry = None
-        return {
+        out: dict[str, Any] = {
             "action": norm_action,
+            "source_scope": eff_scope,
             "reason": reason,
             "epic": epic,
             "card_id": card_id,
@@ -1317,11 +1622,16 @@ def route_escalation(
             "depth_limit_reached": depth_limit_reached,
             "bypassed_intermediate_agents": bypassed_intermediate,
             "non_delegable_escape": non_delegable,
+            "redacted": False,
+            "redacted_escalation": None,
             "depth": out_depth,
             "max_escalation_depth": eff_max_depth,
             "escalation_chain": out_chain,
             "inbox_entry": delivered_entry,
         }
+        if bypassed_parents:
+            out["bypassed_uncleared_parents"] = list(bypassed_parents)
+        return out
 
     # 1. Unconditional Root Human Escape bypass
     if is_root_human_escape(norm_action):
@@ -1373,16 +1683,110 @@ def route_escalation(
                 out_chain=[*new_chain, "root_human"],
                 out_depth=depth,
                 depth_limit_reached=True,
+                bypassed_intermediate=bool(bypassed_parents),
             )
 
-    # 4. If we arrived at a parent node (depth > 0), inspect whether parent handles it
+    # 4. If we arrived at a parent node (depth > 0), check scope clearance BEFORE authority/payload inspection
     if depth > 0:
         if pol["leader_type"] == "human":
             return _finish_root_human(
-                term_reason="parent_is_human_leader",
+                term_reason="uncleared_parent_bypass_to_root_human" if bypassed_parents else "parent_is_human_leader",
                 out_chain=[*new_chain, "root_human"],
                 out_depth=depth,
+                bypassed_intermediate=bool(bypassed_parents),
             )
+        node_clearance = _resolve_node_clearance(
+            root,
+            pol,
+            explicit_clearance=parent_clearance,
+            ancestor_clearances=ancestor_clearances,
+            source_scope=eff_scope,
+        )
+        actor_cleared = eff_scope in node_clearance
+        if not actor_cleared:
+            has_cleared_parent = _peek_has_cleared_ancestor(
+                root,
+                eff_scope,
+                visited=set(new_chain),
+                remaining_depth=max(0, eff_max_depth - depth),
+                master_policy=master_policy,
+                master_policy_path=master_policy_path,
+                ancestor_clearances=ancestor_clearances,
+            )
+            scope_gate = evaluate_scope_matched_dispatch_gate(
+                scope_tier,
+                "parent_orchestrator",
+                False,
+                False,
+                has_cleared_parent,
+                bool(direct_routing_enabled),
+            )
+            if scope_gate == "forward_redacted_summary":
+                env = _build_redacted_escalation(
+                    scope_id=eff_scope,
+                    action=norm_action,
+                    epic=epic,
+                    card_id=card_id,
+                )
+                return {
+                    "action": norm_action,
+                    "action_class": env.action_class,
+                    "source_scope": eff_scope,
+                    "reason": "",
+                    "epic": None,
+                    "card_id": None,
+                    "details": {},
+                    "final_target": "parent_orchestrator",
+                    "root_human_handle": pol["root_human_handle"],
+                    "resolved": False,
+                    "resolved_by": None,
+                    "resolved_by_type": None,
+                    "authority_used": "redacted_summary",
+                    "termination_reason": "forward_redacted_summary",
+                    "scope_gate": scope_gate,
+                    "redacted": True,
+                    "redacted_escalation": env.to_dict(),
+                    "escalation_id": env.escalation_id,
+                    "opaque_ref": env.opaque_ref,
+                    "parent_repo": str(root),
+                    "parent_channel": pol.get("parent_channel"),
+                    "cycle_detected": False,
+                    "depth_limit_reached": False,
+                    "bypassed_intermediate_agents": False,
+                    "non_delegable_escape": False,
+                    "depth": depth,
+                    "max_escalation_depth": eff_max_depth,
+                    "escalation_chain": new_chain,
+                    "inbox_entry": None,
+                }
+            if scope_gate == "bypass_to_cleared_parent" and pol.get("parent_repo"):
+                parent_path = Path(pol["parent_repo"]).resolve()
+                return route_escalation(
+                    parent_path,
+                    norm_action,
+                    reason=reason,
+                    card_id=card_id,
+                    epic=epic,
+                    details=details,
+                    escalation_chain=new_chain,
+                    depth=depth + 1,
+                    max_depth_ceiling=eff_max_depth,
+                    master_policy=master_policy,
+                    master_policy_path=master_policy_path,
+                    deliver=deliver,
+                    source_scope=eff_scope,
+                    parent_clearance=parent_clearance,
+                    ancestor_clearances=ancestor_clearances,
+                    direct_routing_enabled=direct_routing_enabled,
+                    _bypassed_parents=[*bypassed_parents, str(root)],
+                )
+            return _finish_root_human(
+                term_reason="uncleared_parent_bypass_to_root_human",
+                out_chain=[*new_chain, "root_human"],
+                out_depth=depth,
+                bypassed_intermediate=True,
+            )
+
         parent_auth = action_authority(pol, norm_action)
         parent_gate = evaluate_orchestrator_authority_gate(
             parent_auth,
@@ -1396,8 +1800,9 @@ def route_escalation(
         )
         if parent_gate in ("auto_decide", "decide_and_notify"):
             agent_id = pol.get("leader_id") or pol.get("parent_agent_id") or f"orchestrator@{root.name}"
-            return {
+            out_parent: dict[str, Any] = {
                 "action": norm_action,
+                "source_scope": eff_scope,
                 "reason": reason,
                 "epic": epic,
                 "card_id": card_id,
@@ -1408,19 +1813,26 @@ def route_escalation(
                 "resolved_by": agent_id,
                 "resolved_by_type": "agent",
                 "authority_used": parent_auth,
-                "termination_reason": "resolved_by_parent_agent",
+                "termination_reason": (
+                    "bypassed_to_cleared_ancestor" if bypassed_parents else "resolved_by_parent_agent"
+                ),
                 "parent_repo": str(root),
                 "parent_channel": pol.get("parent_channel"),
                 "parent_agent_id": agent_id,
                 "cycle_detected": False,
                 "depth_limit_reached": False,
-                "bypassed_intermediate_agents": False,
+                "bypassed_intermediate_agents": bool(bypassed_parents),
                 "non_delegable_escape": False,
+                "redacted": False,
+                "redacted_escalation": None,
                 "depth": depth,
                 "max_escalation_depth": eff_max_depth,
                 "escalation_chain": new_chain,
                 "inbox_entry": None,
             }
+            if bypassed_parents:
+                out_parent["bypassed_uncleared_parents"] = list(bypassed_parents)
+            return out_parent
 
     # 5. Bubble upward if parent_orchestrator is configured and reachable
     if pol["escalation_target"] == "parent_orchestrator" and pol.get("parent_repo"):
@@ -1431,12 +1843,14 @@ def route_escalation(
                 out_chain=[*new_chain, str(parent_path), "root_human"],
                 out_depth=depth + 1,
                 cycle_detected=True,
+                bypassed_intermediate=bool(bypassed_parents),
             )
         if not parent_path.is_dir():
             return _finish_root_human(
                 term_reason="unreachable_parent_fallback_to_human",
                 out_chain=[*new_chain, "root_human"],
                 out_depth=depth,
+                bypassed_intermediate=bool(bypassed_parents),
             )
         return route_escalation(
             parent_path,
@@ -1451,13 +1865,19 @@ def route_escalation(
             master_policy=master_policy,
             master_policy_path=master_policy_path,
             deliver=deliver,
+            source_scope=eff_scope,
+            parent_clearance=parent_clearance,
+            ancestor_clearances=ancestor_clearances,
+            direct_routing_enabled=direct_routing_enabled,
+            _bypassed_parents=bypassed_parents,
         )
 
     # Default termination at Root Human Owner Inbox
     return _finish_root_human(
-        term_reason="human_escalation_target",
+        term_reason="uncleared_parent_bypass_to_root_human" if bypassed_parents else "human_escalation_target",
         out_chain=[*new_chain, "root_human"],
         out_depth=depth,
+        bypassed_intermediate=bool(bypassed_parents),
     )
 
 
@@ -2982,6 +3402,8 @@ def skeptic_audit(
     master_policy_path: Path | str | None = None,
     allow_solo: bool = False,
     card_ids: set[str] | None = None,
+    verifier_clearance: Iterable[str] | None = None,
+    default_scope_id: str | None = None,
 ) -> dict[str, Any]:
     """Run Skeptical QA audit over ``done`` cards for fresh evidence, acceptance, test runs, and agent/model separation."""
     root = Path(repo_root).expanduser().resolve()
@@ -3029,19 +3451,57 @@ def skeptic_audit(
 
     findings: list[dict[str, Any]] = []
     cross_model_notices: list[dict[str, Any]] = []
+    blocked_verifiers: list[dict[str, Any]] = []
     audited_count = 0
     reopened_cards: list[dict[str, Any]] = []
     bug_cards_created: list[dict[str, Any]] = []
     escalations: list[dict[str, Any]] = []
     ledger_stages = cns_config.all_ledger_stages(repo_root=root)
+    cleared_scopes = _normalize_clearance_set(verifier_clearance)
+    load_viewer: Any = None
+    if cleared_scopes is not None:
+        try:
+            import cns_storage  # type: ignore[import-not-found]
+        except ImportError:  # pragma: no cover
+            from . import cns_storage  # type: ignore[no-redef]
+        load_viewer = cns_storage.ViewerContext.create(
+            viewer_id="skeptic-verifier",
+            visible=cleared_scopes,
+        )
 
     for ep in epics:
-        cards, _ = epic_mod.load_cards(ep)
+        cards, _ = epic_mod.load_cards(ep, viewer=load_viewer) if load_viewer is not None else epic_mod.load_cards(ep)
         for cid in sorted(cards, key=lambda x: epic_mod.card_sort_key(x)):
             if card_ids is not None and cid not in card_ids:
                 continue
             card = cards[cid]
-            if card.error or card.status != "done":
+            if card.error:
+                if cleared_scopes is not None and "artifact locked (scope=" in str(card.error):
+                    m_scope = re.search(r"artifact locked \(scope=([^)]+)\)", str(card.error))
+                    locked_scope = m_scope.group(1).strip() if m_scope else "local_private"
+                    opaque_ref = hashlib.sha256(f"{locked_scope}|{ep.name}|{cid}".encode("utf-8")).hexdigest()[:16]
+                    blocked_rec = {
+                        "scope_id": locked_scope,
+                        "opaque_ref": opaque_ref,
+                        "reason": "blocked_no_cleared_verifier",
+                        "gate_verdict": "blocked_no_cleared_verifier",
+                    }
+                    blocked_verifiers.append(blocked_rec)
+                    if apply:
+                        esc = route_escalation(
+                            root,
+                            "skeptic_spot_check",
+                            reason=f"No cleared verifier available for scope {locked_scope}",
+                            card_id=cid,
+                            epic=ep.name,
+                            details={"gate_verdict": "blocked_no_cleared_verifier", "opaque_ref": opaque_ref},
+                            source_scope=locked_scope,
+                            master_policy_path=master_policy_path,
+                            deliver=True,
+                        )
+                        escalations.append(esc)
+                continue
+            if card.status != "done":
                 continue
             eff_card_pol = effective_skeptic_policy(root, epic=ep, card=card, policy=pol)
             if (
@@ -3057,6 +3517,39 @@ def skeptic_audit(
                 )
             ):
                 continue
+            if cleared_scopes is not None:
+                card_scope = _resolve_card_scope_id(root, ep, card, default_scope_id=default_scope_id)
+                dispatch_verdict = evaluate_scope_matched_dispatch_gate(
+                    scope_id_to_target_tier(card_scope),
+                    "verifier",
+                    card_scope in cleared_scopes,
+                    False,
+                    False,
+                    True,
+                )
+                if dispatch_verdict == "blocked_no_cleared_verifier":
+                    opaque_ref = hashlib.sha256(f"{card_scope}|{ep.name}|{card.id}".encode("utf-8")).hexdigest()[:16]
+                    blocked_rec = {
+                        "scope_id": card_scope,
+                        "opaque_ref": opaque_ref,
+                        "reason": "blocked_no_cleared_verifier",
+                        "gate_verdict": dispatch_verdict,
+                    }
+                    blocked_verifiers.append(blocked_rec)
+                    if apply:
+                        esc = route_escalation(
+                            root,
+                            "skeptic_spot_check",
+                            reason=f"No cleared verifier available for scope {card_scope}",
+                            card_id=card.id,
+                            epic=ep.name,
+                            details={"gate_verdict": dispatch_verdict, "opaque_ref": opaque_ref},
+                            source_scope=card_scope,
+                            master_policy_path=master_policy_path,
+                            deliver=True,
+                        )
+                        escalations.append(esc)
+                    continue
             audited_count += 1
             defects = _audit_single_done_card(
                 ep,
@@ -3103,6 +3596,7 @@ def skeptic_audit(
 
             if apply:
                 if skeptic_auth == "escalate_and_wait":
+                    card_scope_esc = _resolve_card_scope_id(root, ep, card, default_scope_id=default_scope_id)
                     esc = route_escalation(
                         root,
                         "skeptic_spot_check",
@@ -3110,6 +3604,7 @@ def skeptic_audit(
                         card_id=card.id,
                         epic=ep.name,
                         details={"defects": defects},
+                        source_scope=card_scope_esc,
                         master_policy_path=master_policy_path,
                         deliver=apply,
                     )
@@ -3172,12 +3667,15 @@ def skeptic_audit(
             pass
 
     return {
-        "ok": True,
+        "ok": len(blocked_verifiers) == 0,
         "enabled": True,
+        "status": "blocked_no_cleared_verifier" if blocked_verifiers else "ok",
         "repo_root": str(root),
         "audited_count": audited_count,
         "flagged_count": len(findings),
-        "clean": len(findings) == 0,
+        "blocked_verifier_count": len(blocked_verifiers),
+        "blocked_verifiers": blocked_verifiers,
+        "clean": len(findings) == 0 and len(blocked_verifiers) == 0,
         "findings": findings,
         "reopened_cards": reopened_cards,
         "bug_cards_created": bug_cards_created,
@@ -3201,6 +3699,8 @@ def skeptic_audit_card(
     apply: bool = True,
     allow_solo: bool = True,
     open_bugs: bool = False,
+    verifier_clearance: Iterable[str] | None = None,
+    default_scope_id: str | None = None,
 ) -> dict[str, Any]:
     """Run targeted Skeptic QA on a single ``done`` card (used by opt-in ``skeptic.auto_on_done``)."""
     clean_by = (by or "").strip()
@@ -3224,6 +3724,8 @@ def skeptic_audit_card(
         skip_cross_model=skip_cross_model,
         allow_solo=allow_solo,
         card_ids={card_id},
+        verifier_clearance=verifier_clearance,
+        default_scope_id=default_scope_id,
     )
 
 
@@ -4715,6 +5217,10 @@ __all__ = [
     "DEFAULT_SKEPTIC_CONFIG",
     "DISALLOWED_MERGE_DRIVER_BINARIES",
     "MODEL_FAMILIES",
+    "RedactedEscalation",
+    "SCOPE_MATCHED_ACTOR_KINDS",
+    "SCOPE_MATCHED_TARGET_TIERS",
+    "SCOPE_MATCHED_VERDICTS",
     "SKEPTIC_DONE_GATE_DECISIONS_V194",
     "VALID_ORCHESTRATOR_GATE_DECISIONS",
     "VALID_ORCHESTRATOR_LEADER_TYPES",
@@ -4729,6 +5235,7 @@ __all__ = [
     "effective_skeptic_policy",
     "evaluate_cross_model_audit_gate",
     "evaluate_orchestrator_authority_gate",
+    "evaluate_scope_matched_dispatch_gate",
     "evaluate_skeptic_done_gate",
     "is_root_human_escape",
     "min_authority",
@@ -4739,5 +5246,7 @@ __all__ = [
     "resolve_model_family",
     "route_escalation",
     "run_merge_driver_hook",
+    "scope_id_to_target_tier",
     "skeptic_audit",
+    "skeptic_audit_card",
 ]
