@@ -1,7 +1,7 @@
 """Declarative Multi-Address & Multi-Stream Intake Routing, Reflex/LLM Classification & Cloudflare Worker Generator.
 
 Pure Python 3.9+ stdlib + PyYAML (``yaml.safe_load`` / ``yaml.safe_dump`` only) + sibling
-SwarmCNS safety modules (``_atomic``, ``cns_config``, ``cns_privacy``, ``cns_security``).
+SwarmCNS safety modules (``cns_config``, ``cns_privacy``, ``cns_security``) + Storage SPI.
 Zero network imports at module level, zero ``shell=True``, zero ``framework/ -> modules/``
 imports, and zero nested ``epic_lock`` / ``board_lock`` acquisitions.
 
@@ -41,16 +41,73 @@ from typing import Any, Mapping, Sequence
 import yaml
 
 try:
-    from _atomic import atomic_write_json, atomic_write_text
-except ImportError:  # pragma: no cover - package-relative fallback
-    from ._atomic import atomic_write_json, atomic_write_text
-
-try:
     import cns_config
     import cns_privacy
     import cns_security
 except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_config, cns_privacy, cns_security
+
+
+def _storage_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage`` (+ default ``git_plain`` factory)."""
+    try:
+        import cns_storage as _cs
+        import cns_storage_git as _csg  # noqa: F401
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as _cs  # type: ignore[no-redef]
+        from . import cns_storage_git as _csg  # type: ignore[no-redef,F401]
+    return _cs
+
+
+def _is_posix_store(store: Any) -> bool:
+    if store is None:
+        return True
+    return bool(store.capabilities().posix_path_backed)
+
+
+def _resolve_store_and_ref(
+    path_or_ref: Path | str | Any,
+    *,
+    store: Any = None,
+    repo_root: Path | None = None,
+    for_write: bool = False,
+) -> tuple[Any, Any]:
+    cs = _storage_spi()
+    if isinstance(path_or_ref, cs.ObjRef):
+        if store is not None:
+            return store, path_or_ref
+        eff_root = Path(repo_root).expanduser().resolve() if repo_root is not None else Path.cwd().resolve()
+        reg = cs.StoreRegistry.for_repo(eff_root)
+        return reg.provider_for(path_or_ref), path_or_ref
+
+    path = Path(path_or_ref)
+    if store is not None:
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        backend_id = caps.backend_id
+        base_root = (
+            getattr(store, "mount_root", None)
+            or getattr(store, "repo_root", None)
+            or repo_root
+        )
+        if base_root is not None and path.is_absolute():
+            try:
+                rel_posix = path.resolve().relative_to(Path(base_root).resolve()).as_posix()
+            except ValueError:
+                rel_posix = path.as_posix().lstrip("/")
+        else:
+            rel_posix = path.as_posix().lstrip("/")
+        return store, cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel_posix)
+
+    eff_root = Path(repo_root).expanduser().resolve() if repo_root is not None else path.parent.resolve()
+    try:
+        if not path.expanduser().resolve().is_relative_to(eff_root):
+            eff_root = path.parent.resolve()
+    except OSError:
+        eff_root = path.parent.resolve()
+    reg = cs.StoreRegistry.for_repo(eff_root)
+    ref = reg.to_ref(path, repo_root=eff_root, for_write=for_write)
+    return reg.get_provider(ref.mount), ref
 
 
 # ---------------------------------------------------------------------------
@@ -410,7 +467,9 @@ def _assert_safe_non_repo_path(candidate: Path, *, label: str) -> Path:
     return raw.resolve()
 
 
-def _is_git_tracked(root: Path, candidate: Path) -> bool:
+def _is_git_tracked(root: Path, candidate: Path, *, store: Any = None) -> bool:
+    if store is not None and not bool(store.capabilities().supports_git_history):
+        return False
     try:
         rel = candidate.resolve().relative_to(root.resolve()).as_posix()
     except ValueError:
@@ -656,11 +715,28 @@ def _normalize_reflex_rule(raw_rule: Mapping[str, Any], *, idx: int, repo_root: 
     }
 
 
-def _read_yaml_mapping(path: Path, *, label: str) -> dict[str, Any]:
+def _read_yaml_mapping(
+    path: Path,
+    *,
+    label: str,
+    store: Any = None,
+    viewer: Any = None,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    provider, ref = _resolve_store_and_ref(
+        path,
+        store=store,
+        repo_root=repo_root,
+        for_write=False,
+    )
     try:
-        raw_text = path.read_text(encoding="utf-8")
+        read_res = provider.read(ref, viewer=eff_viewer)
     except OSError as exc:
         raise RoutingConfigError(f"Failed reading {label} at {path}: {exc}") from exc
+    readable = cs.unwrap_readable(read_res)
+    raw_text = readable.as_text()
     if not raw_text.strip():
         return {}
     try:
@@ -686,7 +762,7 @@ def _find_shared_routing_yaml(root: Path) -> Path | None:
     return None
 
 
-def _find_local_routing_yaml(root: Path) -> Path | None:
+def _find_local_routing_yaml(root: Path, *, store: Any = None) -> Path | None:
     for state_name in (".cns-local", ".eos-local"):
         state_dir = root / state_name
         if state_dir.is_symlink():
@@ -696,7 +772,7 @@ def _find_local_routing_yaml(root: Path) -> Path | None:
             raise RoutingConfigError(f"Refusing symlinked local routing config: {cand}")
         if cand.is_file():
             checked = _assert_safe_repo_subpath(root, cand, label=f"{state_name}/cns_routing.yaml")
-            if _is_git_tracked(root, checked):
+            if _is_git_tracked(root, checked, store=store):
                 raise RoutingConfigError(f"Refusing Git-tracked local routing config: {checked}")
             return checked
     return None
@@ -836,6 +912,8 @@ def load_routing_config(
     config_path: Path | str | None = None,
     bridge_config_path: Path | str | None = None,
     require_0600_bridge: bool = True,
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Load and merge multi-address/multi-stream routing config for ``repo_root``.
 
@@ -851,6 +929,8 @@ def load_routing_config(
         root,
         config_path=bridge_config_path,
         require_0600=require_0600_bridge,
+        store=store,
+        viewer=viewer,
     )
 
     acc: dict[str, Any] = {
@@ -890,17 +970,17 @@ def load_routing_config(
         acc["sources"].append(str(shared_path))
         _merge_yaml_doc_into_routing(
             acc,
-            _read_yaml_mapping(shared_path, label="cns_routing.yaml"),
+            _read_yaml_mapping(shared_path, label="cns_routing.yaml", store=store, viewer=viewer, repo_root=root),
             repo_root=root,
             source=str(shared_path),
         )
 
-    local_path = _find_local_routing_yaml(root)
+    local_path = _find_local_routing_yaml(root, store=store)
     if local_path is not None:
         acc["sources"].append(str(local_path))
         _merge_yaml_doc_into_routing(
             acc,
-            _read_yaml_mapping(local_path, label="local cns_routing.yaml"),
+            _read_yaml_mapping(local_path, label="local cns_routing.yaml", store=store, viewer=viewer, repo_root=root),
             repo_root=root,
             source=str(local_path),
         )
@@ -917,7 +997,7 @@ def load_routing_config(
             acc["sources"].append(str(checked_cp))
             _merge_yaml_doc_into_routing(
                 acc,
-                _read_yaml_mapping(checked_cp, label="explicit cns_routing.yaml"),
+                _read_yaml_mapping(checked_cp, label="explicit cns_routing.yaml", store=store, viewer=viewer, repo_root=checked_cp.parent),
                 repo_root=root,
                 source=str(checked_cp),
             )
@@ -927,7 +1007,7 @@ def load_routing_config(
         b_path = Path(bridge_path_str)
         if b_path.is_file():
             acc["sources"].append(str(b_path))
-            b_doc = _read_yaml_mapping(b_path, label="inbox_bridge.yaml")
+            b_doc = _read_yaml_mapping(b_path, label="inbox_bridge.yaml", store=store, viewer=viewer, repo_root=b_path.parent)
             _merge_yaml_doc_into_routing(acc, b_doc, repo_root=root, source=str(b_path))
 
     # Populate default Reflex rules ONLY when reflex_rules wasn't explicitly set and use_default_rules is True
@@ -1781,22 +1861,38 @@ def record_routing_audit_event(
     audit_record: Mapping[str, Any],
     *,
     card_id: str | None = None,
+    store: Any = None,
+    viewer: Any = None,
 ) -> Path:
     """Append a metadata-only routing audit record to ``0o600`` ``.cns-local/intake_routing_audit.json``."""
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
     root = _validate_repo_root(repo_root)
-    state_dir = cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local")
-    rel_state = state_dir.relative_to(root)
-    safe_dir = _assert_safe_repo_subpath(root, rel_state, label=rel_state.name)
-    safe_dir.mkdir(parents=True, exist_ok=True)
-    audit_path = _assert_safe_repo_subpath(root, safe_dir / "intake_routing_audit.json", label="intake_routing_audit.json")
+    is_posix = _is_posix_store(store)
+    if is_posix:
+        state_dir = cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local")
+        rel_state = state_dir.relative_to(root)
+        safe_dir = _assert_safe_repo_subpath(root, rel_state, label=rel_state.name)
+        safe_dir.mkdir(parents=True, exist_ok=True)
+        audit_path = _assert_safe_repo_subpath(root, safe_dir / "intake_routing_audit.json", label="intake_routing_audit.json")
+        read_target: Path | str = audit_path
+    else:
+        audit_path = root / ".cns-local" / "intake_routing_audit.json"
+        read_target = ".cns-local/intake_routing_audit.json"
 
+    provider, ref = _resolve_store_and_ref(read_target, store=store, repo_root=root, for_write=False)
     entries: list[dict[str, Any]] = []
-    if audit_path.is_file():
+    try:
+        read_res = provider.read(ref, viewer=eff_viewer)
+    except (cs.ArtifactNotFoundError, OSError):
+        read_res = None
+    if read_res is not None:
+        readable = cs.unwrap_readable(read_res)
         try:
-            loaded = json.loads(audit_path.read_text(encoding="utf-8"))
+            loaded = json.loads(readable.as_text())
             if isinstance(loaded, dict) and isinstance(loaded.get("events"), list):
                 entries = [dict(e) for e in loaded["events"] if isinstance(e, Mapping)]
-        except (OSError, json.JSONDecodeError):
+        except json.JSONDecodeError:
             entries = []
 
     rec = dict(audit_record)
@@ -1804,12 +1900,20 @@ def record_routing_audit_event(
         rec["card_id"] = str(card_id)
     entries.append(rec)
     bounded = entries[-MAX_AUDIT_LOG_ENTRIES:]
-    atomic_write_json(
-        audit_path,
+    payload = json.dumps(
         {"version": 1, "capacity": MAX_AUDIT_LOG_ENTRIES, "events": bounded},
+        indent=2,
+        ensure_ascii=False,
+    ) + "\n"
+    w_provider, w_ref = _resolve_store_and_ref(read_target, store=store, repo_root=root, for_write=True)
+    res = w_provider.write_cas(
+        w_ref,
+        payload,
+        expected_version=cs.UNCONDITIONAL,
+        scope_id=cs.SCOPE_LOCAL_PRIVATE,
         mode=0o600,
     )
-    return audit_path
+    return res.local_path if res.local_path is not None else audit_path
 
 
 # ---------------------------------------------------------------------------
@@ -2309,12 +2413,28 @@ def render_cloudflare_email_worker(
 
     written_files: list[str] = []
     if write_dir is not None:
+        cs = _storage_spi()
         safe_out = _assert_safe_non_repo_path(Path(write_dir), label="write_dir")
         safe_out.mkdir(parents=True, exist_ok=True)
         w_js_path = _assert_safe_non_repo_path(safe_out / "worker.js", label="worker.js")
         w_toml_path = _assert_safe_non_repo_path(safe_out / "wrangler.toml", label="wrangler.toml")
-        atomic_write_text(w_js_path, worker_js, mode=0o644)
-        atomic_write_text(w_toml_path, wrangler_toml, mode=0o644)
+        out_reg = cs.StoreRegistry.for_repo(safe_out)
+        js_ref = out_reg.to_ref(w_js_path, repo_root=safe_out, for_write=True)
+        toml_ref = out_reg.to_ref(w_toml_path, repo_root=safe_out, for_write=True)
+        out_reg.provider_for(js_ref).write_cas(
+            js_ref,
+            worker_js,
+            expected_version=cs.UNCONDITIONAL,
+            scope_id=cs.SCOPE_PUBLIC,
+            mode=0o644,
+        )
+        out_reg.provider_for(toml_ref).write_cas(
+            toml_ref,
+            wrangler_toml,
+            expected_version=cs.UNCONDITIONAL,
+            scope_id=cs.SCOPE_PUBLIC,
+            mode=0o644,
+        )
         written_files = [str(w_js_path), str(w_toml_path)]
 
     return {

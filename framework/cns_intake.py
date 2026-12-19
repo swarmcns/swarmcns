@@ -1,8 +1,8 @@
 """Quarantined Inbox Intake Core, Finite Gates, Notice Formatter & Dual Email Bridge (EOS v1.8.0).
 
 Pure Python 3.9+ stdlib + PyYAML (``yaml.safe_load`` / ``yaml.safe_dump`` only) + sibling
-EOS safety modules (``_atomic``, ``cns_config``, ``cns_privacy``, ``cns_security``,
-``cns_autopilot_kernel``). Zero network imports, zero ``shell=True``, zero ``framework/ ->
+EOS safety modules (``cns_config``, ``cns_privacy``, ``cns_security``,
+``cns_autopilot_kernel``) + Storage SPI. Zero network imports, zero ``shell=True``, zero ``framework/ ->
 modules/`` imports, and zero nested ``epic_lock`` / ``board_lock`` acquisitions.
 
 Provides:
@@ -52,16 +52,6 @@ from typing import Any, Iterator, Mapping, Sequence
 import yaml
 
 try:
-    import fcntl as _fcntl
-except ImportError:  # pragma: no cover - non-POSIX fallback
-    _fcntl = None  # type: ignore[assignment]
-
-try:
-    from _atomic import atomic_write_json, atomic_write_text
-except ImportError:  # pragma: no cover - package-relative fallback
-    from ._atomic import atomic_write_json, atomic_write_text
-
-try:
     import cns_autopilot_kernel
     import cns_config
     import cns_privacy
@@ -77,6 +67,148 @@ except ImportError:  # pragma: no cover - package-relative fallback
         cns_security,
         cns_v19_gates,
     )
+
+
+def _storage_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage`` (+ default ``git_plain`` factory)."""
+    try:
+        import cns_storage as _cs
+        import cns_storage_git as _csg  # noqa: F401
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as _cs  # type: ignore[no-redef]
+        from . import cns_storage_git as _csg  # type: ignore[no-redef,F401]
+    return _cs
+
+
+def _leases_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage_leases``."""
+    try:
+        import cns_storage_leases as _csl
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage_leases as _csl  # type: ignore[no-redef]
+    return _csl
+
+
+def _is_posix_store(store: Any) -> bool:
+    if store is None:
+        return True
+    return bool(store.capabilities().posix_path_backed)
+
+
+def _resolve_store_and_ref(
+    path_or_ref: Path | str | Any,
+    *,
+    store: Any = None,
+    repo_root: Path | None = None,
+    for_write: bool = False,
+) -> tuple[Any, Any]:
+    cs = _storage_spi()
+    if isinstance(path_or_ref, cs.ObjRef):
+        if store is not None:
+            return store, path_or_ref
+        eff_root = Path(repo_root).expanduser().resolve() if repo_root is not None else Path.cwd().resolve()
+        reg = cs.StoreRegistry.for_repo(eff_root)
+        return reg.provider_for(path_or_ref), path_or_ref
+
+    path = Path(path_or_ref)
+    if store is not None:
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        backend_id = caps.backend_id
+        base_root = (
+            getattr(store, "mount_root", None)
+            or getattr(store, "repo_root", None)
+            or repo_root
+        )
+        if base_root is not None and path.is_absolute():
+            try:
+                rel_posix = path.resolve().relative_to(Path(base_root).resolve()).as_posix()
+            except ValueError:
+                rel_posix = path.as_posix().lstrip("/")
+        else:
+            rel_posix = path.as_posix().lstrip("/")
+        return store, cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel_posix)
+
+    eff_root = Path(repo_root).expanduser().resolve() if repo_root is not None else path.parent.resolve()
+    try:
+        if not path.expanduser().resolve().is_relative_to(eff_root):
+            eff_root = path.parent.resolve()
+    except OSError:
+        eff_root = path.parent.resolve()
+    reg = cs.StoreRegistry.for_repo(eff_root)
+    ref = reg.to_ref(path, repo_root=eff_root, for_write=for_write)
+    return reg.get_provider(ref.mount), ref
+
+
+def _spi_write_text(
+    path: Path | Any,
+    content: str,
+    *,
+    repo_root: Path | None = None,
+    store: Any = None,
+    scope_id: str | None = None,
+    expected_version: Any = None,
+    mode: int | None = None,
+) -> Any:
+    cs = _storage_spi()
+    provider, ref = _resolve_store_and_ref(path, store=store, repo_root=repo_root, for_write=True)
+    eff_scope = scope_id if scope_id is not None else cs.SCOPE_LOCAL_PRIVATE
+    eff_ver = cs.UNCONDITIONAL if expected_version is None else expected_version
+    return provider.write_cas(
+        ref,
+        content,
+        expected_version=eff_ver,
+        scope_id=eff_scope,
+        mode=mode,
+    )
+
+
+def _spi_write_json(
+    path: Path | Any,
+    payload: Any,
+    *,
+    repo_root: Path | None = None,
+    store: Any = None,
+    scope_id: str | None = None,
+    mode: int | None = 0o600,
+) -> Any:
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    return _spi_write_text(
+        path,
+        serialized,
+        repo_root=repo_root,
+        store=store,
+        scope_id=scope_id,
+        mode=mode,
+    )
+
+
+def _spi_read_text(
+    path: Path | Any,
+    *,
+    repo_root: Path | None = None,
+    store: Any = None,
+    viewer: Any = None,
+) -> str:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    provider, ref = _resolve_store_and_ref(path, store=store, repo_root=repo_root, for_write=False)
+    readable = cs.unwrap_readable(provider.read(ref, viewer=eff_viewer))
+    return readable.as_text()
+
+
+def _spi_read_bytes(
+    path: Path | Any,
+    *,
+    repo_root: Path | None = None,
+    store: Any = None,
+    viewer: Any = None,
+) -> bytes:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    provider, ref = _resolve_store_and_ref(path, store=store, repo_root=repo_root, for_write=False)
+    readable = cs.unwrap_readable(provider.read_blob(ref, viewer=eff_viewer))
+    return readable.as_bytes()
 
 
 # ---------------------------------------------------------------------------
@@ -578,17 +710,31 @@ def resolve_triage_inbox_epic_dir(repo_root: Path | str) -> Path:
     return _assert_safe_repo_subpath(root, local_dir / "streams" / "inbox", label="triage_inbox default")
 
 
-def _ensure_triage_inbox_scaffold(epic_dir: Path, root: Path) -> None:
+def _ensure_triage_inbox_scaffold(
+    epic_dir: Path,
+    root: Path,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+) -> None:
     """Create minimal ``_cns/`` (or existing ``_eos/``) scaffolding inside a verified-safe triage inbox directory."""
-    _assert_safe_repo_subpath(root, epic_dir, label="triage_inbox epic_dir")
-    cns_dir = cns_config.resolve_epic_meta_dir(epic_dir)
-    work_dir = cns_dir / "work"
-    work_dir.mkdir(parents=True, exist_ok=True)
-    _assert_safe_repo_subpath(root, work_dir, label="triage_inbox work_dir")
+    cs = _storage_spi()
+    is_posix = _is_posix_store(store)
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    if is_posix:
+        _assert_safe_repo_subpath(root, epic_dir, label="triage_inbox epic_dir")
+        cns_dir = cns_config.resolve_epic_meta_dir(epic_dir)
+        work_dir = cns_dir / "work"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        _assert_safe_repo_subpath(root, work_dir, label="triage_inbox work_dir")
+    else:
+        cns_dir = epic_dir / "_cns"
 
     today = _utc_date()
     epic_md = cns_dir / "EPIC.md"
-    if not epic_md.exists():
+    ep_prov, ep_ref = _resolve_store_and_ref(epic_md, store=store, repo_root=root, for_write=False)
+    ep_exists = epic_md.exists() if is_posix else (ep_prov.stat(ep_ref, viewer=eff_viewer) is not None)
+    if not ep_exists:
         fm = yaml.safe_dump(
             {
                 "id": "EPIC_000_INB",
@@ -604,34 +750,70 @@ def _ensure_triage_inbox_scaffold(epic_dir: Path, root: Path) -> None:
             sort_keys=False,
             allow_unicode=True,
         )
-        atomic_write_text(
+        _spi_write_text(
             epic_md,
             f"---\n{fm}---\n\n# EPIC_000_INB — Inbox Triage Quarantine\n\nQuarantined untrusted intake drops.\n",
+            repo_root=root,
+            store=store,
+            scope_id=cs.SCOPE_LOCAL_PRIVATE,
             mode=0o600,
         )
     decisions_md = cns_dir / "DECISIONS.md"
-    if not decisions_md.exists():
-        atomic_write_text(decisions_md, "# Inbox Decisions\n", mode=0o600)
+    dec_prov, dec_ref = _resolve_store_and_ref(decisions_md, store=store, repo_root=root, for_write=False)
+    dec_exists = decisions_md.exists() if is_posix else (dec_prov.stat(dec_ref, viewer=eff_viewer) is not None)
+    if not dec_exists:
+        _spi_write_text(
+            decisions_md,
+            "# Inbox Decisions\n",
+            repo_root=root,
+            store=store,
+            scope_id=cs.SCOPE_LOCAL_PRIVATE,
+            mode=0o600,
+        )
     state_md = cns_dir / "STATE.md"
-    if not state_md.exists():
-        atomic_write_text(state_md, "# Inbox State\n", mode=0o600)
+    st_prov, st_ref = _resolve_store_and_ref(state_md, store=store, repo_root=root, for_write=False)
+    st_exists = state_md.exists() if is_posix else (st_prov.stat(st_ref, viewer=eff_viewer) is not None)
+    if not st_exists:
+        _spi_write_text(
+            state_md,
+            "# Inbox State\n",
+            repo_root=root,
+            store=store,
+            scope_id=cs.SCOPE_LOCAL_PRIVATE,
+            mode=0o600,
+        )
 
 
-def _ensure_intake_stream_scaffold(epic_dir: Path, root: Path, *, stream_id: str = "inbox") -> None:
+def _ensure_intake_stream_scaffold(
+    epic_dir: Path,
+    root: Path,
+    *,
+    stream_id: str = "inbox",
+    store: Any = None,
+    viewer: Any = None,
+) -> None:
     """Create minimal quarantined ``_cns/`` scaffolding for ``inbox`` or a specialized intake stream."""
+    cs = _storage_spi()
     clean_sid = str(stream_id or "inbox").strip().lower() or "inbox"
     if clean_sid == "inbox":
-        _ensure_triage_inbox_scaffold(epic_dir, root)
+        _ensure_triage_inbox_scaffold(epic_dir, root, store=store, viewer=viewer)
         return
-    _assert_safe_repo_subpath(root, epic_dir, label=f"intake stream {clean_sid} epic_dir")
-    cns_dir = cns_config.resolve_epic_meta_dir(epic_dir)
-    work_dir = cns_dir / "work"
-    work_dir.mkdir(parents=True, exist_ok=True)
-    _assert_safe_repo_subpath(root, work_dir, label=f"intake stream {clean_sid} work_dir")
+    is_posix = _is_posix_store(store)
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    if is_posix:
+        _assert_safe_repo_subpath(root, epic_dir, label=f"intake stream {clean_sid} epic_dir")
+        cns_dir = cns_config.resolve_epic_meta_dir(epic_dir)
+        work_dir = cns_dir / "work"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        _assert_safe_repo_subpath(root, work_dir, label=f"intake stream {clean_sid} work_dir")
+    else:
+        cns_dir = epic_dir / "_cns"
 
     today = _utc_date()
     epic_md = cns_dir / "EPIC.md"
-    if not epic_md.exists():
+    ep_prov, ep_ref = _resolve_store_and_ref(epic_md, store=store, repo_root=root, for_write=False)
+    ep_exists = epic_md.exists() if is_posix else (ep_prov.stat(ep_ref, viewer=eff_viewer) is not None)
+    if not ep_exists:
         safe_tag = re.sub(r"[^A-Z0-9]", "", clean_sid.upper())[:6] or "STR"
         fm = yaml.safe_dump(
             {
@@ -649,17 +831,38 @@ def _ensure_intake_stream_scaffold(epic_dir: Path, root: Path, *, stream_id: str
             sort_keys=False,
             allow_unicode=True,
         )
-        atomic_write_text(
+        _spi_write_text(
             epic_md,
             f"---\n{fm}---\n\n# EPIC_000_{safe_tag} — Intake Stream ({clean_sid})\n\nQuarantined non-code intake stream.\n",
+            repo_root=root,
+            store=store,
+            scope_id=cs.SCOPE_LOCAL_PRIVATE,
             mode=0o600,
         )
     decisions_md = cns_dir / "DECISIONS.md"
-    if not decisions_md.exists():
-        atomic_write_text(decisions_md, f"# {clean_sid} Decisions\n", mode=0o600)
+    dec_prov, dec_ref = _resolve_store_and_ref(decisions_md, store=store, repo_root=root, for_write=False)
+    dec_exists = decisions_md.exists() if is_posix else (dec_prov.stat(dec_ref, viewer=eff_viewer) is not None)
+    if not dec_exists:
+        _spi_write_text(
+            decisions_md,
+            f"# {clean_sid} Decisions\n",
+            repo_root=root,
+            store=store,
+            scope_id=cs.SCOPE_LOCAL_PRIVATE,
+            mode=0o600,
+        )
     state_md = cns_dir / "STATE.md"
-    if not state_md.exists():
-        atomic_write_text(state_md, f"# {clean_sid} State\n", mode=0o600)
+    st_prov, st_ref = _resolve_store_and_ref(state_md, store=store, repo_root=root, for_write=False)
+    st_exists = state_md.exists() if is_posix else (st_prov.stat(st_ref, viewer=eff_viewer) is not None)
+    if not st_exists:
+        _spi_write_text(
+            state_md,
+            f"# {clean_sid} State\n",
+            repo_root=root,
+            store=store,
+            scope_id=cs.SCOPE_LOCAL_PRIVATE,
+            mode=0o600,
+        )
 
 
 def _resolve_intake_stream_destination(
@@ -671,9 +874,15 @@ def _resolve_intake_stream_destination(
     eff_src_vis: str | None,
     clean_dept: str | None,
     tags: Sequence[str] | None,
+    store: Any = None,
 ) -> tuple[Path, str]:
     """Resolve verified gitignored private destination directory for ``stream_id``."""
     clean_sid = str(stream_id or "inbox").strip().lower() or "inbox"
+    if not _is_posix_store(store):
+        # Non-POSIX store backends (e.g. sqlite_local) have no Git worktree or .gitignore;
+        # quarantine strictly inside logical .cns-local/streams/<sid> with SCOPE_LOCAL_PRIVATE.
+        dest_sid = "inbox" if clean_sid == "inbox" else clean_sid
+        return root / ".cns-local" / "streams" / dest_sid, dest_sid
     if clean_sid == "inbox":
         inbox_dir = resolve_triage_inbox_epic_dir(root)
         privacy_res = cns_privacy.enforce_card_write_privacy(
@@ -751,16 +960,26 @@ def _resolve_intake_stream_destination(
 
 
 @contextlib.contextmanager
-def _local_state_lock(lock_path: Path) -> Iterator[None]:
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+", encoding="utf-8") as fh:
-        if _fcntl is not None:
-            _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            if _fcntl is not None:
-                _fcntl.flock(fh.fileno(), _fcntl.LOCK_UN)
+def _local_state_lock(
+    lock_path: Path,
+    *,
+    repo_root: Path | None = None,
+    leases: Any = None,
+    store: Any = None,
+) -> Iterator[None]:
+    """Acquire non-nested local intake mutex via ``LeaseProvider``."""
+    cs = _storage_spi()
+    eff_root = repo_root if repo_root is not None else lock_path.parent.parent
+    eff_leases = leases
+    if eff_leases is None:
+        if store is not None and callable(getattr(store, "lease_provider", None)):
+            eff_leases = store.lease_provider()
+        else:
+            eff_leases = _leases_spi().GitPlainLeaseProvider(eff_root)
+    mount_id = str(getattr(store, "mount_id", None) or getattr(eff_leases, "mount_id", None) or cs.DEFAULT_MOUNT)
+    lock_key = f"intake_state:{lock_path.name}:{eff_root}"
+    with eff_leases.acquire_mutex(mount_id, "guard", key=lock_key):
+        yield
 
 
 def _check_and_record_rate_limit(
@@ -769,28 +988,44 @@ def _check_and_record_rate_limit(
     source_channel: str,
     max_per_hour: int = DEFAULT_RATE_LIMIT_PER_HOUR,
     now_ts: float | None = None,
+    store: Any = None,
+    viewer: Any = None,
+    leases: Any = None,
 ) -> dict[str, Any]:
     """Enforce and record hourly drop rate limit in ``0o600`` ``.eos-local/intake_rate.json``."""
+    cs = _storage_spi()
     limit = max(1, int(max_per_hour))
-    local_rel = cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local").relative_to(root)
-    local_dir = _assert_safe_repo_subpath(root, local_rel, label=".cns-local")
-    rate_path = _assert_safe_repo_subpath(root, local_dir / "intake_rate.json", label="intake_rate.json")
-    lock_path = _assert_safe_repo_subpath(root, local_dir / ".intake_rate.lock", label=".intake_rate.lock")
+    is_posix = _is_posix_store(store)
+    if is_posix:
+        local_rel = cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local").relative_to(root)
+        local_dir = _assert_safe_repo_subpath(root, local_rel, label=".cns-local")
+        rate_path = _assert_safe_repo_subpath(root, local_dir / "intake_rate.json", label="intake_rate.json")
+        lock_path = _assert_safe_repo_subpath(root, local_dir / ".intake_rate.lock", label=".intake_rate.lock")
+        rate_target: Path | str = rate_path
+    else:
+        rate_path = root / ".cns-local" / "intake_rate.json"
+        lock_path = root / ".cns-local" / ".intake_rate.lock"
+        rate_target = ".cns-local/intake_rate.json"
 
     ts = float(now_ts if now_ts is not None else time.time())
     cutoff = ts - RATE_WINDOW_SECONDS
 
-    with _local_state_lock(lock_path):
+    with _local_state_lock(lock_path, repo_root=root, leases=leases, store=store):
         events: list[dict[str, Any]] = []
-        if rate_path.is_file():
+        raw_rate: str | None = None
+        try:
+            raw_rate = _spi_read_text(rate_target, repo_root=root, store=store, viewer=viewer)
+        except (cs.ArtifactNotFoundError, OSError):
+            raw_rate = None
+        if raw_rate is not None:
             try:
-                loaded = json.loads(rate_path.read_text(encoding="utf-8"))
+                loaded = json.loads(raw_rate)
                 if isinstance(loaded, dict) and isinstance(loaded.get("events"), list):
                     for item in loaded["events"]:
                         if isinstance(item, dict) and isinstance(item.get("ts"), (int, float)):
                             if float(item["ts"]) >= cutoff:
                                 events.append({"ts": float(item["ts"]), "channel": str(item.get("channel") or "")})
-            except (OSError, json.JSONDecodeError):
+            except json.JSONDecodeError:
                 events = []
 
         if len(events) >= limit:
@@ -800,7 +1035,14 @@ def _check_and_record_rate_limit(
 
         events.append({"ts": ts, "channel": source_channel})
         payload = {"version": 1, "limit_per_hour": limit, "events": events}
-        atomic_write_json(rate_path, payload, mode=0o600)
+        _spi_write_json(
+            rate_target,
+            payload,
+            repo_root=root,
+            store=store,
+            scope_id=cs.SCOPE_LOCAL_PRIVATE,
+            mode=0o600,
+        )
         return {"count": len(events), "limit": limit, "path": str(rate_path)}
 
 
@@ -888,8 +1130,24 @@ def _best_effort_post_board_intake_notice(
 # ---------------------------------------------------------------------------
 
 
-def _next_intake_sequence(work_dir: Path, date_compact: str, *, root: Path | None = None) -> int:
+def _next_intake_sequence(
+    work_dir: Path,
+    date_compact: str,
+    *,
+    root: Path | None = None,
+    store: Any = None,
+    viewer: Any = None,
+) -> int:
     max_seq = 0
+    if not _is_posix_store(store):
+        cs = _storage_spi()
+        eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+        for entry in store.list_refs(".cns-local/streams", viewer=eff_viewer, recursive=True):
+            fname = Path(entry.ref.logical_key).name
+            m = _INB_CARD_FILENAME_RE.match(fname)
+            if m and m.group(1) == date_compact:
+                max_seq = max(max_seq, int(m.group(2)))
+        return max_seq + 1
     dirs_to_scan: list[Path] = [work_dir]
     if root is not None:
         inbox_dir = resolve_triage_inbox_epic_dir(root)
@@ -1085,6 +1343,28 @@ def _render_intake_card_markdown(
     return "\n".join(lines)
 
 
+@contextlib.contextmanager
+def _acquire_intake_epic_mutex(
+    dest_ep: Any,
+    epic_mod: Any,
+    *,
+    leases: Any = None,
+    store: Any = None,
+) -> Iterator[None]:
+    if leases is not None or not _is_posix_store(store):
+        cs = _storage_spi()
+        eff_leases = leases
+        if eff_leases is None and store is not None and callable(getattr(store, "lease_provider", None)):
+            eff_leases = store.lease_provider()
+        if eff_leases is not None:
+            mount_id = str(getattr(store, "mount_id", None) or getattr(eff_leases, "mount_id", None) or cs.DEFAULT_MOUNT)
+            with eff_leases.acquire_mutex(mount_id, "epic", key=str(dest_ep.root)):
+                yield
+            return
+    with epic_mod.epic_lock(dest_ep):
+        yield
+
+
 def create_intake_drop(
     repo_root: Path | str,
     *,
@@ -1120,6 +1400,9 @@ def create_intake_drop(
     owns_paths: Sequence[str] | None = None,
     severity: str | None = None,
     now_ts: float | None = None,
+    store: Any = None,
+    viewer: Any = None,
+    leases: Any = None,
 ) -> dict[str, Any]:
     """Create a quarantined ``INB-YYYYMMDD-NNN.md`` card atomically and emit metadata notice.
 
@@ -1283,6 +1566,7 @@ def create_intake_drop(
         eff_src_vis=eff_src_vis,
         clean_dept=clean_dept,
         tags=eff_tags,
+        store=store,
     )
 
     if enforce_rate_limit:
@@ -1291,33 +1575,42 @@ def create_intake_drop(
             source_channel=clean_channel,
             max_per_hour=rate_limit_per_hour,
             now_ts=now_ts,
+            store=store,
+            viewer=viewer,
+            leases=leases,
         )
 
-    _ensure_intake_stream_scaffold(dest_epic_dir, root, stream_id=eff_stream)
+    _ensure_intake_stream_scaffold(dest_epic_dir, root, stream_id=eff_stream, store=store, viewer=viewer)
     epic_mod = _import_sibling("epic")
     dest_ep = epic_mod.Epic(dest_epic_dir)
+    is_posix = _is_posix_store(store)
 
     written_path: Path | None = None
     allocated_id = ""
-    with epic_mod.epic_lock(dest_ep):
-        work_dir = _assert_safe_repo_subpath(root, dest_ep.work, label="intake stream work_dir")
-        seq = _next_intake_sequence(work_dir, date_compact, root=root)
+    with _acquire_intake_epic_mutex(dest_ep, epic_mod, leases=leases, store=store):
+        work_dir = (
+            _assert_safe_repo_subpath(root, dest_ep.work, label="intake stream work_dir")
+            if is_posix
+            else dest_epic_dir / "_cns" / "work"
+        )
+        seq = _next_intake_sequence(work_dir, date_compact, root=root, store=store, viewer=viewer)
         for attempt in range(512):
             cand_id = f"INB-{date_compact}-{seq + attempt:03d}"
             cand_path = work_dir / f"{cand_id}.md"
-            if cand_path.is_symlink():
+            if is_posix and cand_path.is_symlink():
                 raise IntakeValidationError(f"Refusing symlinked intake card destination: {cand_path}")
             # Double-check privacy for exact allocated filename
-            cns_privacy.enforce_card_write_privacy(
-                root,
-                epic_root=dest_epic_dir,
-                card_id=cand_id,
-                visibility="private",
-                stream_id=eff_stream,
-                department=clean_dept,
-                source_visibility=eff_src_vis,
-                tags=["intake", clean_channel, *eff_tags],
-            )
+            if is_posix:
+                cns_privacy.enforce_card_write_privacy(
+                    root,
+                    epic_root=dest_epic_dir,
+                    card_id=cand_id,
+                    visibility="private",
+                    stream_id=eff_stream,
+                    department=clean_dept,
+                    source_visibility=eff_src_vis,
+                    tags=["intake", clean_channel, *eff_tags],
+                )
             card_md = _render_intake_card_markdown(
                 card_id=cand_id,
                 title=clean_title,
@@ -1346,30 +1639,23 @@ def create_intake_drop(
                 now_date=datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%d") if now_ts is not None else None,
                 now_hm=datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M") if now_ts is not None else None,
             )
-            open_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+            cs = _storage_spi()
+            cand_provider, cand_ref = _resolve_store_and_ref(
+                cand_path,
+                store=store,
+                repo_root=root,
+                for_write=True,
+            )
             try:
-                fd = os.open(str(cand_path), open_flags, 0o600)
-            except FileExistsError:
+                cand_provider.write_cas(
+                    cand_ref,
+                    card_md,
+                    expected_version=cs.CREATE_IF_ABSENT,
+                    scope_id=cs.SCOPE_LOCAL_PRIVATE,
+                    mode=0o600,
+                )
+            except cs.VersionConflictError:
                 continue
-            try:
-                if os.name != "nt":
-                    try:
-                        os.fchmod(fd, 0o600)
-                    except OSError:
-                        pass
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(card_md)
-                    fh.flush()
-                    try:
-                        os.fsync(fh.fileno())
-                    except OSError:
-                        pass
-            except BaseException:
-                try:
-                    cand_path.unlink()
-                except OSError:
-                    pass
-                raise
             written_path = cand_path
             allocated_id = cand_id
             break
@@ -1382,6 +1668,8 @@ def create_intake_drop(
             root,
             routing_res["audit_record"],
             card_id=allocated_id,
+            store=store,
+            viewer=viewer,
         )
 
     notice_text = format_intake_board_notice(
@@ -1563,6 +1851,8 @@ def load_inbox_bridge_config(
     *,
     config_path: Path | str | None = None,
     require_0600: bool = True,
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Load local-only ``.eos-local/inbox_bridge.yaml`` or ``~/.eos/inbox_bridge.yaml``."""
     raw_root = Path(repo_root).expanduser()
@@ -1609,7 +1899,12 @@ def load_inbox_bridge_config(
         return defaults
 
     try:
-        raw_text = checked.read_text(encoding="utf-8")
+        raw_text = _spi_read_text(
+            checked,
+            repo_root=checked.parent,
+            store=store if checked.is_relative_to(root) else None,
+            viewer=viewer,
+        )
     except OSError as exc:
         raise IntakeConfigError(f"Failed to read inbox bridge config {checked}: {exc}") from exc
     if not raw_text.strip():
@@ -1878,23 +2173,47 @@ def _dedup_path(root: Path) -> Path:
     return _assert_safe_repo_subpath(root, local_dir / "inbox_dedup.json", label="inbox_dedup.json")
 
 
-def _load_dedup_ids(root: Path) -> list[str]:
-    path = _dedup_path(root)
-    if not path.is_file():
+def _load_dedup_ids(
+    root: Path,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+) -> list[str]:
+    cs = _storage_spi()
+    is_posix = _is_posix_store(store)
+    target: Path | str = _dedup_path(root) if is_posix else ".cns-local/inbox_dedup.json"
+    if is_posix and not Path(target).is_file():
         return []
     try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
+        raw_text = _spi_read_text(target, repo_root=root, store=store, viewer=viewer)
+    except (cs.ArtifactNotFoundError, OSError):
+        return []
+    try:
+        loaded = json.loads(raw_text)
         if isinstance(loaded, dict) and isinstance(loaded.get("ids"), list):
             return [str(x) for x in loaded["ids"] if str(x).strip()][-DEFAULT_DEDUP_CAPACITY:]
-    except (OSError, json.JSONDecodeError):
+    except json.JSONDecodeError:
         return []
     return []
 
 
-def _save_dedup_ids(root: Path, ids: list[str]) -> None:
-    path = _dedup_path(root)
+def _save_dedup_ids(
+    root: Path,
+    ids: list[str],
+    *,
+    store: Any = None,
+) -> None:
+    cs = _storage_spi()
+    target: Path | str = _dedup_path(root) if _is_posix_store(store) else ".cns-local/inbox_dedup.json"
     bounded = ids[-DEFAULT_DEDUP_CAPACITY:]
-    atomic_write_json(path, {"version": 1, "capacity": DEFAULT_DEDUP_CAPACITY, "ids": bounded}, mode=0o600)
+    _spi_write_json(
+        target,
+        {"version": 1, "capacity": DEFAULT_DEDUP_CAPACITY, "ids": bounded},
+        repo_root=root,
+        store=store,
+        scope_id=cs.SCOPE_LOCAL_PRIVATE,
+        mode=0o600,
+    )
 
 
 def has_dedup_id(repo_root: Path | str, dedup_id: str) -> bool:
@@ -2264,10 +2583,10 @@ def sync_email_inbox(
 
     if from_json is not None:
         jf = _safe_input_file(from_json, "from_json")
-        records.extend(_parse_json_records(jf.read_text(encoding="utf-8")))
+        records.extend(_parse_json_records(_spi_read_text(jf, repo_root=jf.parent)))
     elif from_eml is not None:
         ef = _safe_input_file(from_eml, "from_eml")
-        msg = email.message_from_bytes(ef.read_bytes(), policy=email.policy.default)
+        msg = email.message_from_bytes(_spi_read_bytes(ef, repo_root=ef.parent), policy=email.policy.default)
         records.append(_extract_email_message_record(msg))
     elif from_mbox is not None:
         mf = _safe_input_file(from_mbox, "from_mbox")
@@ -2589,7 +2908,7 @@ def _resolve_target_epic(root: Path, epic_arg: str, epic_mod: Any) -> Any:
             ep_md = cns_config.resolve_epic_meta_dir(ep_dir) / "EPIC.md"
             if ep_md.is_file() and not ep_md.is_symlink():
                 try:
-                    fm_txt, _b, _n = epic_mod.split_front_matter(ep_md.read_text(encoding="utf-8"))
+                    fm_txt, _b, _n = epic_mod.split_front_matter(_spi_read_text(ep_md, repo_root=root))
                     parsed = yaml.safe_load(fm_txt or "") or {}
                     if isinstance(parsed, dict) and str(parsed.get("id") or "").strip() == raw:
                         _assert_safe_repo_subpath(root, ep_dir, label="target epic")
@@ -2689,7 +3008,20 @@ def _write_transition_card(
     if dest_path.resolve().parent != dest_work_resolved:
         raise IntakeValidationError(f"Target card path escapes work directory: {target_id!r}")
     mode = 0o600 if str(visibility or "").strip().lower() == "private" else None
-    atomic_write_text(dest_path, "\n".join(lines), encoding="utf-8", mode=mode)
+    cs = _storage_spi()
+    eff_scope = (
+        cs.SCOPE_LOCAL_PRIVATE
+        if str(visibility or "").strip().lower() == "private"
+        else cs.SCOPE_REPO_PRIVATE
+    )
+    eff_root = dest_ep.repo_root or dest_ep.root
+    _spi_write_text(
+        dest_path,
+        "\n".join(lines),
+        repo_root=eff_root,
+        scope_id=eff_scope,
+        mode=mode,
+    )
     return dest_path
 
 
@@ -2702,7 +3034,7 @@ def _epic_uid_for_moved_to(dest_ep: Any, target_id: str, epic_mod: Any) -> str |
     epic_md = dest_ep.eos / "EPIC.md"
     if epic_md.is_file():
         try:
-            fm_txt, _b, _n = epic_mod.split_front_matter(epic_md.read_text(encoding="utf-8"))
+            fm_txt, _b, _n = epic_mod.split_front_matter(_spi_read_text(epic_md, repo_root=repo_root))
             parsed = yaml.safe_load(fm_txt or "") or {}
             if isinstance(parsed, dict) and parsed.get("id"):
                 cand2 = f"{parsed['id']}/{target_id}"
@@ -3194,7 +3526,19 @@ def route_intake_card(
             allow_unicode=True,
         ).strip()
         mode = 0o600 if eff_vis == "private" or target_is_private_stream else None
-        atomic_write_text(dest_file, f"---\n{fm_yaml}\n---\n\n# {fresh_src.title}\n\n{scope_txt}\n", mode=mode)
+        cs = _storage_spi()
+        eff_scope = (
+            cs.SCOPE_LOCAL_PRIVATE
+            if (eff_vis == "private" or target_is_private_stream)
+            else cs.SCOPE_PUBLIC if eff_vis == "public" else cs.SCOPE_REPO_PRIVATE
+        )
+        _spi_write_text(
+            dest_file,
+            f"---\n{fm_yaml}\n---\n\n# {fresh_src.title}\n\n{scope_txt}\n",
+            repo_root=root,
+            scope_id=eff_scope,
+            mode=mode,
+        )
         hist_note = f"Routed to stream {dest_sid} ({dest_file.name})" + (f" — {note.strip()}" if note and note.strip() else "")
         epic_mod._set_status_unlocked(src_ep, fresh_src.id, "dropped", hist_note)
         epic_mod.render_epic(src_ep)
@@ -3322,6 +3666,8 @@ def resolve_intake_card(
     caller_identity: str | None = None,
     caller_label: str | None = None,
     require_creator_match: bool = False,
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Mark a quarantined ``INB-*`` intake card resolved/replied (`status: done`) with zero deletions.
 
@@ -3399,7 +3745,16 @@ def resolve_intake_card(
             raise IntakeValidationError(f"Intake card {fresh.id} already has status {fresh.status!r}")
 
         prev_status = fresh.status
-        raw_text = card_path.read_text(encoding="utf-8")
+        cs = _storage_spi()
+        eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+        card_prov, card_ref = _resolve_store_and_ref(
+            card_path,
+            store=store,
+            repo_root=root,
+            for_write=False,
+        )
+        readable = cs.unwrap_readable(card_prov.read(card_ref, viewer=eff_viewer))
+        raw_text = readable.as_text()
         fm_txt, body_txt, _n = epic_mod.split_front_matter(raw_text)
         fm_obj = yaml.safe_load(fm_txt or "") or {}
         if not isinstance(fm_obj, dict):
@@ -3434,7 +3789,15 @@ def resolve_intake_card(
         )
         new_body = _append_history_line(body_txt, hist_line)
         rendered = f"---\n{yaml_out}\n---\n\n{new_body.lstrip()}"
-        atomic_write_text(card_path, rendered, encoding="utf-8", mode=0o600)
+        _spi_write_text(
+            card_path,
+            rendered,
+            repo_root=root,
+            store=store,
+            scope_id=cs.SCOPE_LOCAL_PRIVATE,
+            expected_version=readable.version_token,
+            mode=0o600,
+        )
         epic_mod.render_epic(src_ep)
 
     return {
@@ -3470,34 +3833,40 @@ def _drafts_lock_path(root: Path) -> Path:
     return _assert_safe_repo_subpath(root, local_dir / ".intake_reply_drafts.lock", label=".intake_reply_drafts.lock")
 
 
-def _read_drafts_doc_unlocked(root: Path) -> dict[str, Any]:
-    path = _drafts_store_path(root)
-    if path.is_symlink():
-        raise IntakeValidationError(f"Refusing symlinked intake reply drafts store: {path}")
-    if not path.exists():
-        return {"version": 1, "next_seq": 1, "drafts": {}}
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(str(path), flags)
-    except OSError as exc:
-        raise IntakeValidationError(f"Failed opening intake reply drafts store {path}: {exc}") from exc
-    try:
-        st = os.fstat(fd)
+def _read_drafts_doc_unlocked(
+    root: Path,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+) -> dict[str, Any]:
+    cs = _storage_spi()
+    is_posix = _is_posix_store(store)
+    if is_posix:
+        path = _drafts_store_path(root)
+        if path.is_symlink():
+            raise IntakeValidationError(f"Refusing symlinked intake reply drafts store: {path}")
+        if not path.exists():
+            return {"version": 1, "next_seq": 1, "drafts": {}}
+        try:
+            st = path.stat()
+        except OSError as exc:
+            raise IntakeValidationError(f"Failed stating intake reply drafts store {path}: {exc}") from exc
         if not stat.S_ISREG(st.st_mode):
             raise IntakeValidationError(f"Intake reply drafts store is not a regular file: {path}")
         if os.name != "nt" and (stat.S_IMODE(st.st_mode) & 0o077):
             raise IntakeConfigError(
                 f"Unsafe permissions {oct(stat.S_IMODE(st.st_mode))} on {path}; expected 0o600"
             )
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
-            fd = -1
-            raw = fh.read()
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        target: Path | str = path
+    else:
+        target = ".cns-local/intake_reply_drafts.json"
+        path = root / target
+    try:
+        raw = _spi_read_text(target, repo_root=root, store=store, viewer=viewer)
+    except cs.ArtifactNotFoundError:
+        return {"version": 1, "next_seq": 1, "drafts": {}}
+    except OSError as exc:
+        raise IntakeValidationError(f"Failed reading intake reply drafts store {path}: {exc}") from exc
     if not raw.strip():
         return {"version": 1, "next_seq": 1, "drafts": {}}
     loaded = json.loads(raw)
@@ -3815,7 +4184,7 @@ def draft_intake_reply(
         }
         doc["drafts"][draft_id] = draft_record
         doc["next_seq"] = seq + 1
-        atomic_write_json(drafts_path, doc, mode=0o600)
+        _spi_write_json(drafts_path, doc, repo_root=root, mode=0o600)
 
     return {
         "ok": True,
@@ -4014,7 +4383,7 @@ def send_intake_reply(
             doc2["drafts"][clean_draft_id]["status"] = "sent"
             doc2["drafts"][clean_draft_id]["sent_at"] = sent_iso
             doc2["drafts"][clean_draft_id]["effect_id"] = effect_rec.get("effect_id")
-            atomic_write_json(drafts_path, doc2, mode=0o600)
+            _spi_write_json(drafts_path, doc2, repo_root=root, mode=0o600)
 
     return {
         "ok": True,

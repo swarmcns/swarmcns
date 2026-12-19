@@ -1,7 +1,7 @@
 """Safe, dry-run-by-default bulk card operations engine for EOS (v1.10.0).
 
-Pure Python 3.9+ stdlib + sibling EOS modules (``_atomic``, ``cns_backlog``,
-``cns_config``, ``cns_privacy``, ``epic``). Zero network imports, zero
+Pure Python 3.9+ stdlib + sibling EOS modules (``cns_backlog``,
+``cns_config``, ``cns_privacy``, ``epic``) + Storage SPI. Zero network imports, zero
 ``framework -> modules`` imports, zero ``shell=True``, zero nested locks, and
 ZERO delete/trash capability.
 
@@ -26,16 +26,12 @@ Hard safety guardrails (fail-closed):
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 from pathlib import Path
 import re
-from typing import Any, Sequence
-
-try:
-    from _atomic import atomic_write_text
-except ImportError:  # pragma: no cover - package-relative fallback
-    from ._atomic import atomic_write_text
+from typing import Any, Iterator, Sequence
 
 try:
     import cns_backlog
@@ -68,6 +64,74 @@ _REQUIRED_NULLABLE_KEYS: frozenset[str] = frozenset({"owner", "lane", "gate"})
 
 def _resolve_epic_mod(epic_mod: Any | None = None) -> Any:
     return cns_backlog._resolve_epic_mod(epic_mod)
+
+
+def _storage_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage`` (+ default ``git_plain`` factory)."""
+    try:
+        import cns_storage as _cs
+        import cns_storage_git as _csg  # noqa: F401
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as _cs  # type: ignore[no-redef]
+        from . import cns_storage_git as _csg  # type: ignore[no-redef,F401]
+    return _cs
+
+
+def _resolve_store_and_ref(
+    path_or_ref: Path | str | Any,
+    *,
+    store: Any = None,
+    repo_root: Path | None = None,
+    for_write: bool = False,
+) -> tuple[Any, Any]:
+    cs = _storage_spi()
+    if isinstance(path_or_ref, cs.ObjRef):
+        if store is not None:
+            return store, path_or_ref
+        eff_root = Path(repo_root).expanduser().resolve() if repo_root is not None else Path.cwd().resolve()
+        reg = cs.StoreRegistry.for_repo(eff_root)
+        return reg.provider_for(path_or_ref), path_or_ref
+
+    path = Path(path_or_ref)
+    if store is not None:
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        backend_id = caps.backend_id
+        base_root = (
+            getattr(store, "mount_root", None)
+            or getattr(store, "repo_root", None)
+            or repo_root
+        )
+        if base_root is not None and path.is_absolute():
+            try:
+                rel_posix = path.resolve().relative_to(Path(base_root).resolve()).as_posix()
+            except ValueError:
+                rel_posix = path.as_posix().lstrip("/")
+        else:
+            rel_posix = path.as_posix().lstrip("/")
+        return store, cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel_posix)
+
+    eff_root = Path(repo_root).expanduser().resolve() if repo_root is not None else path.parent.resolve()
+    try:
+        if not path.expanduser().resolve().is_relative_to(eff_root):
+            eff_root = path.parent.resolve()
+    except OSError:
+        eff_root = path.parent.resolve()
+    reg = cs.StoreRegistry.for_repo(eff_root)
+    ref = reg.to_ref(path, repo_root=eff_root, for_write=for_write)
+    return reg.get_provider(ref.mount), ref
+
+
+@contextlib.contextmanager
+def _acquire_epic_mutex(ep: Any, em: Any, *, leases: Any = None, store: Any = None) -> Iterator[None]:
+    if leases is not None:
+        cs = _storage_spi()
+        mount_id = str(getattr(store, "mount_id", None) or getattr(leases, "mount_id", None) or cs.DEFAULT_MOUNT)
+        with leases.acquire_mutex(mount_id, "epic", key=str(ep.root)):
+            yield
+        return
+    with em.epic_lock(ep):
+        yield
 
 
 def _normalize_filter_set(
@@ -490,6 +554,8 @@ def _plan_card_mutation(
     today_str: str,
     force: bool = False,
     repo_cfg: dict[str, Any] | None = None,
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any] | None:
     """Compute planned front-matter + body changes for a single card without writing."""
     updates: dict[str, Any] = {}
@@ -658,7 +724,16 @@ def _plan_card_mutation(
     history_entry = f"- {stamp_str} — bulk update: {desc}"
     final_body = _append_history_line(new_body, history_entry)
 
-    raw_text = card.path.read_text(encoding="utf-8")
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    read_provider, read_ref = _resolve_store_and_ref(
+        card.path,
+        store=store,
+        repo_root=root,
+        for_write=False,
+    )
+    readable = cs.unwrap_readable(read_provider.read(read_ref, viewer=eff_viewer))
+    raw_text = readable.as_text()
     orig_sha256 = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
     _fm_txt, _body_txt, fm_line_count = em.split_front_matter(raw_text)
     raw_lines = raw_text.split("\n")
@@ -720,6 +795,9 @@ def run_bulk_card_operation(
     apply: bool = False,
     force: bool = False,
     epic_mod: Any | None = None,
+    store: Any = None,
+    viewer: Any = None,
+    leases: Any = None,
 ) -> dict[str, Any]:
     """Preview (``apply=False``) or atomically apply (``apply=True``) safe bulk card updates."""
     em = _resolve_epic_mod(epic_mod)
@@ -915,6 +993,8 @@ def run_bulk_card_operation(
                 today_str=today_str,
                 force=bool(force),
                 repo_cfg=repo_cfg,
+                store=store,
+                viewer=viewer,
             )
             if plan is None:
                 unchanged_count += 1
@@ -971,21 +1051,34 @@ def run_bulk_card_operation(
     modified_cards: list[dict[str, Any]] = []
 
     if apply and plans_by_epic:
+        cs = _storage_spi()
+        eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
         for _ep_res in sorted(plans_by_epic):
             ep, ep_plans = plans_by_epic[_ep_res]
-            with em.epic_lock(ep):
+            with _acquire_epic_mutex(ep, em, leases=leases, store=store):
                 target_paths = tuple(p["abs_path"] for p in ep_plans)
                 snap = cns_backlog._snapshot_epic_files(ep, extra_paths=target_paths)
                 try:
-                    pre_val = em.validate(ep, strict=False)
-                    pre_errors = set(pre_val.errors)
+                    supports_git = store is None or bool(store.capabilities().supports_git_history)
+                    if supports_git:
+                        pre_val = em.validate(ep, strict=False)
+                        pre_errors = set(pre_val.errors)
+                    else:
+                        pre_errors = set()
                     applied_for_ep: list[dict[str, Any]] = []
 
                     for plan in ep_plans:
                         cpath = plan["abs_path"]
                         if os.path.islink(str(cpath)) or cpath.is_symlink() or cpath.parent.is_symlink():
                             raise em.PathContainmentError(f"Refusing symlinked card path {cpath}")
-                        current_text = cpath.read_text(encoding="utf-8")
+                        read_provider, read_ref = _resolve_store_and_ref(
+                            cpath,
+                            store=store,
+                            repo_root=root,
+                            for_write=False,
+                        )
+                        cur_readable = cs.unwrap_readable(read_provider.read(read_ref, viewer=eff_viewer))
+                        current_text = cur_readable.as_text()
                         current_sha = hashlib.sha256(current_text.encode("utf-8")).hexdigest()
                         if current_sha != plan["orig_sha256"]:
                             raise em.CnsError(
@@ -1053,7 +1146,18 @@ def run_bulk_card_operation(
                                     decision="PRIV-06",
                                     details={"uid": plan["uid"], "priv06": p6_hits},
                                 )
-                        atomic_write_text(cpath, plan["new_text"], encoding="utf-8")
+                        write_provider, write_ref = _resolve_store_and_ref(
+                            cpath,
+                            store=store,
+                            repo_root=root,
+                            for_write=True,
+                        )
+                        write_provider.write_cas(
+                            write_ref,
+                            plan["new_text"],
+                            expected_version=cur_readable.version_token,
+                            scope_id=cur_readable.scope_id,
+                        )
                         applied_for_ep.append({
                             "uid": plan["uid"],
                             "epic": plan["epic"],
@@ -1064,27 +1168,35 @@ def run_bulk_card_operation(
                         })
 
                     if applied_for_ep:
-                        rendered_results[ep.name] = em.render_epic(ep)
-                        rep = em.validate(ep, strict=True)
-                        applied_ids = {item["card_id"] for item in applied_for_ep}
-                        new_card_errors = [
-                            err
-                            for err in rep.errors
-                            if err not in pre_errors
-                            and any(
-                                err.startswith(f"{cid}:") or err.startswith(f"{cid}.md:")
-                                for cid in applied_ids
-                            )
-                        ]
-                        if new_card_errors:
-                            raise em.CnsError(
-                                f"Bulk edit validation failed for {ep.name}: {'; '.join(new_card_errors[:3])}"
-                            )
-                        validation_results[ep.name] = {
-                            "ok": bool(rep.ok),
-                            "errors": list(rep.errors),
-                            "warnings": list(rep.warnings),
-                        }
+                        if supports_git:
+                            rendered_results[ep.name] = em.render_epic(ep)
+                            rep = em.validate(ep, strict=True)
+                            applied_ids = {item["card_id"] for item in applied_for_ep}
+                            new_card_errors = [
+                                err
+                                for err in rep.errors
+                                if err not in pre_errors
+                                and any(
+                                    err.startswith(f"{cid}:") or err.startswith(f"{cid}.md:")
+                                    for cid in applied_ids
+                                )
+                            ]
+                            if new_card_errors:
+                                raise em.CnsError(
+                                    f"Bulk edit validation failed for {ep.name}: {'; '.join(new_card_errors[:3])}"
+                                )
+                            validation_results[ep.name] = {
+                                "ok": bool(rep.ok),
+                                "errors": list(rep.errors),
+                                "warnings": list(rep.warnings),
+                            }
+                        else:
+                            validation_results[ep.name] = {
+                                "ok": True,
+                                "skipped": "non_git_mount",
+                                "errors": [],
+                                "warnings": [],
+                            }
                         modified_cards.extend(applied_for_ep)
                 except BaseException:
                     cns_backlog._restore_snapshot(snap, root, (ep,))

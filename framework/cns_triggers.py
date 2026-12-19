@@ -19,7 +19,6 @@ from pathlib import Path
 import re
 import stat
 import subprocess
-import tempfile
 import threading
 from typing import Any, Iterable, Iterator
 from zoneinfo import ZoneInfo
@@ -27,24 +26,82 @@ from zoneinfo import ZoneInfo
 import yaml
 
 try:
-    import fcntl
-except ImportError:  # pragma: no cover - Windows fallback
-    fcntl = None  # type: ignore[assignment]
-
-try:
-    from _atomic import atomic_write_json
-except ImportError:  # pragma: no cover - package-relative fallback
-    try:
-        from ._atomic import atomic_write_json
-    except ImportError:  # pragma: no cover
-        atomic_write_json = None  # type: ignore[assignment]
-
-try:
     import cns_config
     import cns_privacy
     import cns_sentinel
 except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_config, cns_privacy, cns_sentinel
+
+
+def _storage_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage`` (+ default ``git_plain`` factory)."""
+    try:
+        import cns_storage as _cs
+        import cns_storage_git as _csg  # noqa: F401
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as _cs  # type: ignore[no-redef]
+        from . import cns_storage_git as _csg  # type: ignore[no-redef,F401]
+    return _cs
+
+
+def _leases_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage_leases``."""
+    try:
+        import cns_storage_leases as _csl
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage_leases as _csl  # type: ignore[no-redef]
+    return _csl
+
+
+def _is_posix_store(store: Any) -> bool:
+    if store is None:
+        return True
+    return bool(store.capabilities().posix_path_backed)
+
+
+def _resolve_store_and_ref(
+    path_or_ref: Path | str | Any,
+    *,
+    store: Any = None,
+    repo_root: Path | None = None,
+    for_write: bool = False,
+) -> tuple[Any, Any]:
+    cs = _storage_spi()
+    if isinstance(path_or_ref, cs.ObjRef):
+        if store is not None:
+            return store, path_or_ref
+        eff_root = Path(repo_root).expanduser().resolve() if repo_root is not None else Path.cwd().resolve()
+        reg = cs.StoreRegistry.for_repo(eff_root)
+        return reg.provider_for(path_or_ref), path_or_ref
+
+    path = Path(path_or_ref)
+    if store is not None:
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        backend_id = caps.backend_id
+        base_root = (
+            getattr(store, "mount_root", None)
+            or getattr(store, "repo_root", None)
+            or repo_root
+        )
+        if base_root is not None and path.is_absolute():
+            try:
+                rel_posix = path.resolve().relative_to(Path(base_root).resolve()).as_posix()
+            except ValueError:
+                rel_posix = path.as_posix().lstrip("/")
+        else:
+            rel_posix = path.as_posix().lstrip("/")
+        return store, cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel_posix)
+
+    eff_root = Path(repo_root).expanduser().resolve() if repo_root is not None else path.parent.resolve()
+    try:
+        if not path.expanduser().resolve().is_relative_to(eff_root):
+            eff_root = path.parent.resolve()
+    except OSError:
+        eff_root = path.parent.resolve()
+    reg = cs.StoreRegistry.for_repo(eff_root)
+    ref = reg.to_ref(path, repo_root=eff_root, for_write=for_write)
+    return reg.get_provider(ref.mount), ref
 
 
 ET_ZONE = ZoneInfo("America/New_York")
@@ -343,14 +400,29 @@ def _check_sentinel_ready(repo_root: Path, slug: str) -> tuple[bool, str, str]:
     return False, st, f"sentinel_ready {clean_slug} ({st})"
 
 
-def _split_front_matter(path: Path) -> dict[str, Any]:
-    """Read YAML front matter mapping from ``path`` without mutating files or following symlinks."""
-    if path.is_symlink() or not path.is_file():
-        return {}
+def _split_front_matter(
+    path: Path | Any,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Read YAML front matter mapping from ``path`` via Storage SPI (fail-closed on Locked/Redacted)."""
+    cs = _storage_spi()
+    is_ref = isinstance(path, cs.ObjRef)
+    is_posix = _is_posix_store(store) and not is_ref
+    if is_posix:
+        p = Path(path)
+        if p.is_symlink() or not p.is_file():
+            return {}
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    provider, ref = _resolve_store_and_ref(path, store=store, repo_root=repo_root, for_write=False)
     try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
+        read_res = provider.read(ref, viewer=eff_viewer)
+    except (cs.ArtifactNotFoundError, OSError):
         return {}
+    readable = cs.unwrap_readable(read_res)
+    text = readable.as_text()
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
         return {}
@@ -367,10 +439,10 @@ def _split_front_matter(path: Path) -> dict[str, Any]:
     return {}
 
 
-def _epic_id_for_dir(ep_dir: Path) -> str:
+def _epic_id_for_dir(ep_dir: Path, *, store: Any = None, viewer: Any = None, repo_root: Path | None = None) -> str:
     ep_md = cns_config.resolve_epic_meta_dir(ep_dir) / "EPIC.md"
     if ep_md.is_file() and not ep_md.is_symlink():
-        fm = _split_front_matter(ep_md)
+        fm = _split_front_matter(ep_md, store=store, viewer=viewer, repo_root=repo_root)
         raw_id = fm.get("id")
         if isinstance(raw_id, str) and raw_id.strip():
             return raw_id.strip()
@@ -467,7 +539,13 @@ def _discover_epic_dirs(
     return sorted(found, key=lambda p: p.as_posix())
 
 
-def _read_epic_cards(ep_dir: Path) -> list[dict[str, Any]]:
+def _read_epic_cards(
+    ep_dir: Path,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+    repo_root: Path | None = None,
+) -> list[dict[str, Any]]:
     """Read all card front matter dicts under ``<ep_dir>/_cns/work/*.md`` (or ``_eos/work/*.md``) safely."""
     work_dir = cns_config.resolve_epic_meta_dir(ep_dir) / "work"
     if work_dir.is_symlink() or not work_dir.is_dir():
@@ -483,7 +561,7 @@ def _read_epic_cards(ep_dir: Path) -> list[dict[str, Any]]:
             continue
         if not cf_res.is_relative_to(ep_res):
             continue
-        fm = _split_front_matter(cf)
+        fm = _split_front_matter(cf, store=store, viewer=viewer, repo_root=repo_root)
         if not fm:
             continue
         meta = dict(fm)
@@ -492,6 +570,62 @@ def _read_epic_cards(ep_dir: Path) -> list[dict[str, Any]]:
         meta["_card_path"] = cf_res
         cards.append(meta)
     return cards
+
+
+def _scan_non_posix_epics(
+    store: Any,
+    viewer: Any,
+    *,
+    exclude_private: bool,
+    epic_filter: str | None = None,
+) -> tuple[dict[str, dict[str, str]], list[tuple[Path, str, list[dict[str, Any]]]]]:
+    """Enumerate epics and cards directly from a non-POSIX ``ArtifactStoreProvider``."""
+    cs = _storage_spi()
+    entries = store.list_refs("specs", viewer=viewer, recursive=True)
+    ep_card_refs: dict[str, list[Any]] = {}
+    ep_md_refs: dict[str, Any] = {}
+    for entry in entries:
+        key = entry.ref.logical_key
+        parts = key.split("/")
+        if len(parts) >= 4 and parts[0] == "specs" and parts[2] in ("_cns", "_eos"):
+            ep_name = parts[1]
+            if epic_filter and not (ep_name == epic_filter or ep_name.startswith(epic_filter + "_")):
+                continue
+            if parts[3] == "EPIC.md" and len(parts) == 4:
+                ep_md_refs[ep_name] = entry.ref
+            elif parts[3] == "work" and len(parts) == 5 and parts[4].endswith(".md"):
+                if exclude_private and entry.scope_id != cs.SCOPE_PUBLIC:
+                    continue
+                ep_card_refs.setdefault(ep_name, []).append(entry.ref)
+
+    epics_index: dict[str, dict[str, str]] = {}
+    scanned_epics: list[tuple[Path, str, list[dict[str, Any]]]] = []
+    for ep_name in sorted(set(ep_card_refs) | set(ep_md_refs)):
+        ep_id = ep_name
+        if ep_name in ep_md_refs:
+            fm_ep = _split_front_matter(ep_md_refs[ep_name], store=store, viewer=viewer)
+            raw_id = fm_ep.get("id")
+            if isinstance(raw_id, str) and raw_id.strip():
+                ep_id = raw_id.strip()
+        cards: list[dict[str, Any]] = []
+        statuses: dict[str, str] = {}
+        for cref in sorted(ep_card_refs.get(ep_name, ()), key=lambda r: r.logical_key):
+            fm = _split_front_matter(cref, store=store, viewer=viewer)
+            if not fm:
+                continue
+            meta = dict(fm)
+            if not meta.get("id"):
+                meta["id"] = Path(cref.logical_key).stem
+            meta["_card_path"] = cref.uri
+            cards.append(meta)
+            cid = str(meta.get("id") or "").strip()
+            if cid:
+                statuses[cid] = str(meta.get("status") or "").strip().lower()
+        epics_index[ep_id] = statuses
+        if ep_name != ep_id:
+            epics_index.setdefault(ep_name, statuses)
+        scanned_epics.append((Path("specs") / ep_name, ep_id, cards))
+    return epics_index, scanned_epics
 
 
 def _extract_epic_card_statuses(epics_index: dict[str, Any], target_epic: str) -> dict[str, str] | None:
@@ -528,8 +662,15 @@ def _build_epics_index(
     repo_root: Path,
     *,
     exclude_private: bool = False,
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, dict[str, str]]:
     """Build ``{epic_id: {card_id: status}}`` across discovered repo epics."""
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    if not _is_posix_store(store):
+        idx, _ = _scan_non_posix_epics(store, eff_viewer, exclude_private=exclude_private)
+        return idx
     root_res = repo_root.expanduser().resolve()
     policy = cns_privacy.load_privacy_policy(root_res)
     configured_streams = cns_privacy._load_all_configured_streams(root_res)
@@ -539,9 +680,9 @@ def _build_epics_index(
     for ep_dir in epic_dirs:
         if exclude_private and cns_privacy.is_epic_in_private_stream(root_res, ep_dir):
             continue
-        eid = _epic_id_for_dir(ep_dir)
+        eid = _epic_id_for_dir(ep_dir, store=store, viewer=eff_viewer, repo_root=root_res)
         statuses: dict[str, str] = {}
-        for meta in _read_epic_cards(ep_dir):
+        for meta in _read_epic_cards(ep_dir, store=store, viewer=eff_viewer, repo_root=root_res):
             if exclude_private and cns_privacy.card_matches_private_policy(
                 card_meta=meta,
                 policy=policy,
@@ -623,6 +764,8 @@ def evaluate_wake_on(
     epics_index: dict[str, Any] | None = None,
     git_tags: set[str] | None = None,
     today: date | None = None,
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Read-only evaluation of a card's ``wake_on:`` conditional trigger.
 
@@ -689,13 +832,21 @@ def evaluate_wake_on(
 
     eff_epics_index = epics_index
     if eff_epics_index is None and any(k in wake_on for k in ("epic_complete", "card_done")):
-        eff_epics_index = _build_epics_index(resolved_root, exclude_private=False)
+        eff_epics_index = _build_epics_index(
+            resolved_root,
+            exclude_private=False,
+            store=store,
+            viewer=viewer,
+        )
     elif eff_epics_index is None:
         eff_epics_index = {}
 
     eff_git_tags = git_tags
     if eff_git_tags is None and "git_tag" in wake_on:
-        eff_git_tags = _list_git_tags(resolved_root)
+        if store is None or bool(store.capabilities().supports_git_history):
+            eff_git_tags = _list_git_tags(resolved_root)
+        else:
+            eff_git_tags = set()
     elif eff_git_tags is None:
         eff_git_tags = set()
 
@@ -795,6 +946,8 @@ def scan_repo_wake_triggers(
     epic_filter: str | None = None,
     exclude_private: bool = True,
     today: date | None = None,
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Scan repo epics and evaluate ``wake_on:`` triggers without mutating files.
 
@@ -802,55 +955,72 @@ def scan_repo_wake_triggers(
     private epics, and ``visibility: private`` cards). Returns
     ``{woken_candidates, waiting_triggers, invalid_triggers, summary}``.
     """
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
     resolved_root = Path(repo_root).expanduser().resolve()
     eff_today = today if today is not None else _local_today()
-    policy = cns_privacy.load_privacy_policy(resolved_root)
-    configured_streams = cns_privacy._load_all_configured_streams(resolved_root)
-
-    all_epic_dirs = _discover_epic_dirs(
-        resolved_root,
-        configured_streams,
-        policy,
-        epic_filter=epic_filter,
-    )
 
     epics_index: dict[str, dict[str, str]] = {}
     scanned_epics: list[tuple[Path, str, list[dict[str, Any]]]] = []
     needs_git_tags = False
 
-    for ep_dir in all_epic_dirs:
-        if exclude_private and cns_privacy.is_epic_in_private_stream(resolved_root, ep_dir):
-            continue
-        eid = _epic_id_for_dir(ep_dir)
-        cards = _read_epic_cards(ep_dir)
-        visible_cards: list[dict[str, Any]] = []
-        statuses: dict[str, str] = {}
-        for meta in cards:
-            if exclude_private and cns_privacy.card_matches_private_policy(
-                card_meta=meta,
-                policy=policy,
-                repo_root=resolved_root,
-            ):
+    if not _is_posix_store(store):
+        epics_index, scanned_epics = _scan_non_posix_epics(
+            store,
+            eff_viewer,
+            exclude_private=exclude_private,
+            epic_filter=epic_filter,
+        )
+        for _ep_dir, _eid, visible_cards in scanned_epics:
+            for meta in visible_cards:
+                wo = meta.get("wake_on")
+                if isinstance(wo, dict) and "git_tag" in wo:
+                    needs_git_tags = True
+    else:
+        policy = cns_privacy.load_privacy_policy(resolved_root)
+        configured_streams = cns_privacy._load_all_configured_streams(resolved_root)
+
+        all_epic_dirs = _discover_epic_dirs(
+            resolved_root,
+            configured_streams,
+            policy,
+            epic_filter=epic_filter,
+        )
+
+        for ep_dir in all_epic_dirs:
+            if exclude_private and cns_privacy.is_epic_in_private_stream(resolved_root, ep_dir):
                 continue
-            visible_cards.append(meta)
-            cid = str(meta.get("id") or "").strip()
-            if cid:
-                statuses[cid] = str(meta.get("status") or "").strip().lower()
+            eid = _epic_id_for_dir(ep_dir, store=store, viewer=eff_viewer, repo_root=resolved_root)
+            cards = _read_epic_cards(ep_dir, store=store, viewer=eff_viewer, repo_root=resolved_root)
+            visible_cards = []
+            statuses: dict[str, str] = {}
+            for meta in cards:
+                if exclude_private and cns_privacy.card_matches_private_policy(
+                    card_meta=meta,
+                    policy=policy,
+                    repo_root=resolved_root,
+                ):
+                    continue
+                visible_cards.append(meta)
+                cid = str(meta.get("id") or "").strip()
+                if cid:
+                    statuses[cid] = str(meta.get("status") or "").strip().lower()
 
-        epics_index[eid] = statuses
-        if ep_dir.name != eid:
-            epics_index.setdefault(ep_dir.name, statuses)
+            epics_index[eid] = statuses
+            if ep_dir.name != eid:
+                epics_index.setdefault(ep_dir.name, statuses)
 
-        if epic_filter and not _epic_matches_filter(ep_dir, eid, epic_filter, resolved_root):
-            continue
+            if epic_filter and not _epic_matches_filter(ep_dir, eid, epic_filter, resolved_root):
+                continue
 
-        scanned_epics.append((ep_dir, eid, visible_cards))
-        for meta in visible_cards:
-            wo = meta.get("wake_on")
-            if isinstance(wo, dict) and "git_tag" in wo:
-                needs_git_tags = True
+            scanned_epics.append((ep_dir, eid, visible_cards))
+            for meta in visible_cards:
+                wo = meta.get("wake_on")
+                if isinstance(wo, dict) and "git_tag" in wo:
+                    needs_git_tags = True
 
-    git_tags = _list_git_tags(resolved_root) if needs_git_tags else set()
+    can_git_tags = needs_git_tags and (store is None or bool(store.capabilities().supports_git_history))
+    git_tags = _list_git_tags(resolved_root) if can_git_tags else set()
 
     woken_candidates: list[dict[str, Any]] = []
     waiting_triggers: list[dict[str, Any]] = []
@@ -1491,29 +1661,52 @@ def _inproc_schedule_lock_for(path: Path) -> threading.Lock:
 
 
 @contextlib.contextmanager
-def _schedule_state_lock(root: Path) -> Iterator[Path]:
-    """Acquire dedicated ``.eos-local/schedule_state.lock`` (never nested with other locks)."""
-    lock_path = _assert_safe_schedule_path(root, SCHEDULE_LOCK_REL_PATH, create_dir=True)
+def _schedule_state_lock(
+    root: Path,
+    *,
+    leases: Any = None,
+    store: Any = None,
+) -> Iterator[Path]:
+    """Acquire dedicated ``schedule_state`` mutex via ``LeaseProvider``."""
+    cs = _storage_spi()
+    is_posix = _is_posix_store(store)
+    if is_posix:
+        lock_path = _assert_safe_schedule_path(root, SCHEDULE_LOCK_REL_PATH, create_dir=True)
+    else:
+        lock_path = root / SCHEDULE_LOCK_REL_PATH
     inproc = _inproc_schedule_lock_for(lock_path)
     with inproc:
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(str(lock_path), flags, 0o600)
-        try:
-            if os.name != "nt":
+        eff_leases = leases
+        if eff_leases is None:
+            if store is not None and callable(getattr(store, "lease_provider", None)):
+                eff_leases = store.lease_provider()
+            else:
+                eff_leases = _leases_spi().GitPlainLeaseProvider(root)
+        mount_id = str(getattr(store, "mount_id", None) or getattr(eff_leases, "mount_id", None) or cs.DEFAULT_MOUNT)
+        with eff_leases.acquire_mutex(mount_id, "guard", key=f"schedule_state:{root}"):
+            if is_posix:
+                provider, lock_ref = _resolve_store_and_ref(
+                    lock_path,
+                    store=store,
+                    repo_root=root,
+                    for_write=True,
+                )
                 try:
-                    os.fchmod(fd, 0o600)
-                except OSError:
+                    provider.write_cas(
+                        lock_ref,
+                        "",
+                        expected_version=cs.CREATE_IF_ABSENT,
+                        scope_id=cs.SCOPE_LOCAL_PRIVATE,
+                        mode=0o600,
+                    )
+                except cs.VersionConflictError:
                     pass
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_EX)
+                if os.name != "nt":
+                    try:
+                        os.chmod(lock_path, 0o600)
+                    except OSError:
+                        pass
             yield lock_path
-        finally:
-            if fcntl is not None:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-            os.close(fd)
 
 
 def _default_schedule_state() -> dict[str, Any]:
@@ -1524,25 +1717,41 @@ def _default_schedule_state() -> dict[str, Any]:
     }
 
 
-def _load_schedule_state(root: Path) -> dict[str, Any]:
-    state_path = _assert_safe_schedule_path(root, SCHEDULE_STATE_REL_PATH, create_dir=False)
-    if not state_path.exists():
-        return _default_schedule_state()
-
-    if os.name != "nt":
-        try:
-            st_mode = stat.S_IMODE(state_path.stat().st_mode)
-        except OSError as exc:
-            raise ScheduleStateError(f"Failed to stat {state_path}: {exc}") from exc
-        if st_mode & 0o077:
-            raise ScheduleStateError(
-                f"Unsafe permissions 0o{st_mode:03o} on {state_path}; expected 0o600"
-            )
+def _load_schedule_state(
+    root: Path,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+) -> dict[str, Any]:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    is_posix = _is_posix_store(store)
+    if is_posix:
+        state_path = _assert_safe_schedule_path(root, SCHEDULE_STATE_REL_PATH, create_dir=False)
+        if not state_path.exists():
+            return _default_schedule_state()
+        if os.name != "nt":
+            try:
+                st_mode = stat.S_IMODE(state_path.stat().st_mode)
+            except OSError as exc:
+                raise ScheduleStateError(f"Failed to stat {state_path}: {exc}") from exc
+            if st_mode & 0o077:
+                raise ScheduleStateError(
+                    f"Unsafe permissions 0o{st_mode:03o} on {state_path}; expected 0o600"
+                )
+        provider, ref = _resolve_store_and_ref(state_path, store=store, repo_root=root, for_write=False)
+    else:
+        state_path = root / SCHEDULE_STATE_REL_PATH
+        provider, ref = _resolve_store_and_ref(SCHEDULE_STATE_REL_PATH, store=store, repo_root=root, for_write=False)
 
     try:
-        raw_text = state_path.read_text(encoding="utf-8")
+        read_res = provider.read(ref, viewer=eff_viewer)
+    except cs.ArtifactNotFoundError:
+        return _default_schedule_state()
     except OSError as exc:
         raise ScheduleStateError(f"Failed to read {state_path}: {exc}") from exc
+    readable = cs.unwrap_readable(read_res)
+    raw_text = readable.as_text()
     if not raw_text.strip():
         raise ScheduleStateError(f"Corrupt empty schedule state file: {state_path}")
     try:
@@ -1575,30 +1784,30 @@ def _load_schedule_state(root: Path) -> dict[str, Any]:
     }
 
 
-def _atomic_write_schedule_state(root: Path, state: dict[str, Any]) -> Path:
-    state_path = _assert_safe_schedule_path(root, SCHEDULE_STATE_REL_PATH, create_dir=True)
-    if atomic_write_json is not None:
-        return atomic_write_json(state_path, state, indent=2, ensure_ascii=False, mode=0o600)
-    fd, raw_temp = tempfile.mkstemp(prefix=".eos-sched.", suffix=".tmp", dir=str(state_path.parent))
-    temp_path = Path(raw_temp)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(state, handle, indent=2, ensure_ascii=False)
-            handle.write("\n")
-            handle.flush()
-            try:
-                os.fsync(handle.fileno())
-            except OSError:
-                pass
-        os.chmod(temp_path, 0o600)
-        os.replace(temp_path, state_path)
-        return state_path
-    except BaseException:
-        try:
-            temp_path.unlink()
-        except OSError:
-            pass
-        raise
+def _atomic_write_schedule_state(
+    root: Path,
+    state: dict[str, Any],
+    *,
+    store: Any = None,
+) -> Path:
+    cs = _storage_spi()
+    is_posix = _is_posix_store(store)
+    if is_posix:
+        state_path = _assert_safe_schedule_path(root, SCHEDULE_STATE_REL_PATH, create_dir=True)
+        target_key: Path | str = state_path
+    else:
+        state_path = root / SCHEDULE_STATE_REL_PATH
+        target_key = SCHEDULE_STATE_REL_PATH
+    serialized = json.dumps(state, indent=2, ensure_ascii=False) + "\n"
+    provider, ref = _resolve_store_and_ref(target_key, store=store, repo_root=root, for_write=True)
+    res = provider.write_cas(
+        ref,
+        serialized,
+        expected_version=cs.UNCONDITIONAL,
+        scope_id=cs.SCOPE_LOCAL_PRIVATE,
+        mode=0o600,
+    )
+    return res.local_path if res.local_path is not None else state_path
 
 
 def _evaluate_schedule_with_state(
@@ -1682,6 +1891,9 @@ def evaluate_schedule_due(
     now_utc: datetime | str | int | float | None = None,
     last_fired_utc: datetime | str | int | float | None = None,
     record: bool = True,
+    store: Any = None,
+    viewer: Any = None,
+    leases: Any = None,
 ) -> dict[str, Any]:
     """Evaluate whether ``schedule_id`` (with 5-field UTC cron ``expr``) is due.
 
@@ -1709,7 +1921,7 @@ def evaluate_schedule_due(
 
     root = _resolve_safe_repo_root(repo_root)
     if not record:
-        state = _load_schedule_state(root)
+        state = _load_schedule_state(root, store=store, viewer=viewer)
         res, _mutated = _evaluate_schedule_with_state(
             clean_id,
             sched,
@@ -1719,8 +1931,8 @@ def evaluate_schedule_due(
         )
         return res
 
-    with _schedule_state_lock(root):
-        state = _load_schedule_state(root)
+    with _schedule_state_lock(root, leases=leases, store=store):
+        state = _load_schedule_state(root, store=store, viewer=viewer)
         schedules = state.setdefault("schedules", {})
         res, mutated = _evaluate_schedule_with_state(
             clean_id,
@@ -1731,7 +1943,7 @@ def evaluate_schedule_due(
         )
         if mutated:
             state["updated_at_utc"] = _format_utc_iso(eff_now)
-            _atomic_write_schedule_state(root, state)
+            _atomic_write_schedule_state(root, state, store=store)
             res["recorded"] = True
     return res
 
@@ -1795,6 +2007,9 @@ def evaluate_card_schedules(
     *,
     now_utc: datetime | str | int | float | None = None,
     record: bool = True,
+    store: Any = None,
+    viewer: Any = None,
+    leases: Any = None,
 ) -> dict[str, Any]:
     """Evaluate ``schedule:`` definitions across cards/rules for ``cns_reflex`` and ``epic validate``.
 
@@ -1897,15 +2112,15 @@ def evaluate_card_schedules(
     else:
         root = _resolve_safe_repo_root(repo_root)
         if not record or not candidates:
-            state = _load_schedule_state(root)
+            state = _load_schedule_state(root, store=store, viewer=viewer)
             _run_candidates(dict(state.get("schedules") or {}))
         else:
-            with _schedule_state_lock(root):
-                state = _load_schedule_state(root)
+            with _schedule_state_lock(root, leases=leases, store=store):
+                state = _load_schedule_state(root, store=store, viewer=viewer)
                 schedules = state.setdefault("schedules", {})
                 if _run_candidates(schedules):
                     state["updated_at_utc"] = _format_utc_iso(eff_now)
-                    _atomic_write_schedule_state(root, state)
+                    _atomic_write_schedule_state(root, state, store=store)
                     for item in due_schedules:
                         item["recorded"] = True
 

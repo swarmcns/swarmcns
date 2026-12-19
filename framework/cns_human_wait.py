@@ -31,19 +31,66 @@ import time
 from typing import Any, Iterator, Mapping
 
 try:
-    import fcntl as _fcntl
-except ImportError:  # pragma: no cover - Windows fallback
-    _fcntl = None  # type: ignore[assignment]
-
-try:
-    from _atomic import atomic_write_json
-except ImportError:  # pragma: no cover - package-relative fallback
-    from ._atomic import atomic_write_json
-
-try:
     import cns_config
 except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_config
+
+
+def _storage_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage`` (+ default ``git_plain`` factory)."""
+    try:
+        import cns_storage as _cs
+        import cns_storage_git as _csg  # noqa: F401
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as _cs  # type: ignore[no-redef]
+        from . import cns_storage_git as _csg  # type: ignore[no-redef,F401]
+    return _cs
+
+
+def _leases_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage_leases``."""
+    try:
+        import cns_storage_leases as _csl
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage_leases as _csl  # type: ignore[no-redef]
+    return _csl
+
+
+def _resolve_store_and_ref(
+    root: Path,
+    state_path: Path | str,
+    *,
+    store: Any = None,
+    for_write: bool = False,
+) -> tuple[Any, Any]:
+    cs = _storage_spi()
+    if isinstance(state_path, cs.ObjRef):
+        if store is not None:
+            return store, state_path
+        reg = cs.StoreRegistry.for_repo(root)
+        return reg.provider_for(state_path), state_path
+    if store is not None:
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        backend_id = caps.backend_id
+        p = Path(state_path)
+        if p.is_absolute():
+            try:
+                rel_posix = p.resolve().relative_to(root.resolve()).as_posix()
+            except ValueError:
+                rel_posix = p.as_posix().lstrip("/")
+        else:
+            rel_posix = p.as_posix().lstrip("/")
+        return store, cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel_posix)
+    reg = cs.StoreRegistry.for_repo(root)
+    ref = reg.to_ref(Path(state_path), repo_root=root, for_write=for_write)
+    return reg.get_provider(ref.mount), ref
+
+
+def _is_posix_store(store: Any) -> bool:
+    if store is None:
+        return True
+    return bool(store.capabilities().posix_path_backed)
 
 
 SCHEMA_VERSION = 1
@@ -469,32 +516,33 @@ def _safe_local_file_path(root: Path, rel_path: str, *, create_dir: bool) -> Pat
 
 
 @contextlib.contextmanager
-def _human_wait_lock(root: Path) -> Iterator[Path]:
-    """Acquire dedicated non-nested ``.eos-local/human_wait.lock`` (mode ``0o600``)."""
-    local_dir = _ensure_safe_local_dir(root, create=True)
-    lock_path = local_dir / "human_wait.lock"
-    if os.path.islink(str(lock_path)) or lock_path.is_symlink():
-        raise HumanWaitStateError(f"Refusing symlinked human_wait.lock: {lock_path}")
+def _human_wait_lock(
+    root: Path,
+    *,
+    leases: Any = None,
+    store: Any = None,
+) -> Iterator[Path]:
+    """Acquire dedicated non-nested ``human_wait`` mutex via ``LeaseProvider``."""
+    cs = _storage_spi()
+    is_posix = _is_posix_store(store)
+    if is_posix:
+        local_dir = _ensure_safe_local_dir(root, create=True)
+        lock_path = local_dir / "human_wait.lock"
+        if os.path.islink(str(lock_path)) or lock_path.is_symlink():
+            raise HumanWaitStateError(f"Refusing symlinked human_wait.lock: {lock_path}")
+    else:
+        lock_path = root / HUMAN_WAIT_LOCK_REL
     inproc = _inproc_lock_for(lock_path)
     with inproc:
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(str(lock_path), flags, 0o600)
-        try:
-            if os.name != "nt" and hasattr(os, "fchmod"):
-                try:
-                    os.fchmod(fd, 0o600)
-                except OSError:
-                    pass
-            if _fcntl is not None:
-                _fcntl.flock(fd, _fcntl.LOCK_EX)
+        eff_leases = leases
+        if eff_leases is None:
+            if store is not None and callable(getattr(store, "lease_provider", None)):
+                eff_leases = store.lease_provider()
+            else:
+                eff_leases = _leases_spi().GitPlainLeaseProvider(root)
+        mount_id = str(getattr(store, "mount_id", None) or getattr(eff_leases, "mount_id", None) or cs.DEFAULT_MOUNT)
+        with eff_leases.acquire_mutex(mount_id, "guard", key=f"human_wait:{root}"):
             yield lock_path
-        finally:
-            if _fcntl is not None:
-                try:
-                    _fcntl.flock(fd, _fcntl.LOCK_UN)
-                except OSError:
-                    pass
-            os.close(fd)
 
 
 def _default_state() -> dict[str, Any]:
@@ -504,35 +552,54 @@ def _default_state() -> dict[str, Any]:
     }
 
 
-def _read_state_file(root: Path, *, create_dir: bool) -> tuple[Path, dict[str, Any]]:
-    state_path = _safe_local_file_path(root, HUMAN_WAIT_STATE_REL, create_dir=create_dir)
-    if (
-        not create_dir
-        and not state_path.exists()
-        and not state_path.is_symlink()
-        and state_path.parent.name == ".cns-local"
-    ):
-        legacy_dir = root / ".eos-local"
-        legacy_state = legacy_dir / "human_wait_state.json"
-        if legacy_state.exists() or legacy_state.is_symlink():
-            if os.path.islink(str(legacy_dir)) or legacy_dir.is_symlink():
-                raise HumanWaitStateError(f"Refusing symlinked .eos-local directory: {legacy_dir}")
-            if os.path.islink(str(legacy_state)) or legacy_state.is_symlink():
-                raise HumanWaitStateError(f"Refusing symlinked human-wait path: {legacy_state}")
-            state_path = legacy_state
-    if not state_path.exists():
-        return state_path, _default_state()
-    if os.name != "nt":
-        try:
-            mode_bits = stat.S_IMODE(state_path.stat().st_mode)
-            if mode_bits & 0o077:
-                os.chmod(state_path, 0o600)
-        except OSError:
-            pass
+def _read_state_file(
+    root: Path,
+    *,
+    create_dir: bool,
+    store: Any = None,
+    viewer: Any = None,
+) -> tuple[Path, dict[str, Any]]:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    is_posix = _is_posix_store(store)
+    if is_posix:
+        state_path = _safe_local_file_path(root, HUMAN_WAIT_STATE_REL, create_dir=create_dir)
+        if (
+            not create_dir
+            and not state_path.exists()
+            and not state_path.is_symlink()
+            and state_path.parent.name == ".cns-local"
+        ):
+            legacy_dir = root / ".eos-local"
+            legacy_state = legacy_dir / "human_wait_state.json"
+            if legacy_state.exists() or legacy_state.is_symlink():
+                if os.path.islink(str(legacy_dir)) or legacy_dir.is_symlink():
+                    raise HumanWaitStateError(f"Refusing symlinked .eos-local directory: {legacy_dir}")
+                if os.path.islink(str(legacy_state)) or legacy_state.is_symlink():
+                    raise HumanWaitStateError(f"Refusing symlinked human-wait path: {legacy_state}")
+                state_path = legacy_state
+        if not state_path.exists():
+            return state_path, _default_state()
+        if os.name != "nt":
+            try:
+                mode_bits = stat.S_IMODE(state_path.stat().st_mode)
+                if mode_bits & 0o077:
+                    os.chmod(state_path, 0o600)
+            except OSError:
+                pass
+        provider, ref = _resolve_store_and_ref(root, state_path, store=store, for_write=False)
+    else:
+        state_path = root / HUMAN_WAIT_STATE_REL
+        provider, ref = _resolve_store_and_ref(root, HUMAN_WAIT_STATE_REL, store=store, for_write=False)
+
     try:
-        raw_text = state_path.read_text(encoding="utf-8")
+        read_res = provider.read(ref, viewer=eff_viewer)
+    except cs.ArtifactNotFoundError:
+        return state_path, _default_state()
     except OSError as exc:
         raise HumanWaitStateError(f"Failed to read {state_path}: {exc}") from exc
+    readable = cs.unwrap_readable(read_res)
+    raw_text = readable.as_text()
     if not raw_text.strip():
         return state_path, _default_state()
     try:
@@ -556,20 +623,32 @@ def _read_state_file(root: Path, *, create_dir: bool) -> tuple[Path, dict[str, A
     }
 
 
-def _write_state_file(state_path: Path, state: dict[str, Any]) -> Path:
+def _write_state_file(
+    state_path: Path,
+    state: dict[str, Any],
+    *,
+    root: Path | None = None,
+    store: Any = None,
+) -> Path:
+    cs = _storage_spi()
     payload = {
         "schema_version": SCHEMA_VERSION,
         "records": state.get("records") or {},
     }
-    written = atomic_write_json(
-        state_path,
-        payload,
-        indent=2,
-        ensure_ascii=False,
-        encoding="utf-8",
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    is_posix = _is_posix_store(store)
+    eff_root = root if root is not None else state_path.parent.parent
+    target_key: Path | str = state_path if is_posix else HUMAN_WAIT_STATE_REL
+    provider, ref = _resolve_store_and_ref(eff_root, target_key, store=store, for_write=True)
+    res = provider.write_cas(
+        ref,
+        serialized,
+        expected_version=cs.UNCONDITIONAL,
+        scope_id=cs.SCOPE_LOCAL_PRIVATE,
         mode=0o600,
     )
-    if os.name != "nt":
+    written = res.local_path if res.local_path is not None else state_path
+    if is_posix and os.name != "nt":
         try:
             os.chmod(written, 0o600)
         except OSError:
@@ -689,6 +768,9 @@ def request_human_wait(
     actor: str = "agent",
     reminder_threshold_minutes: float = DEFAULT_REMINDER_THRESHOLD_MINUTES,
     now_ts: float | int | datetime | str | None = None,
+    store: Any = None,
+    viewer: Any = None,
+    leases: Any = None,
 ) -> dict[str, Any]:
     """Transition a card into ``waiting_for_human`` and persist ``0o600`` state.
 
@@ -725,8 +807,8 @@ def request_human_wait(
     root = _resolve_safe_repo_root(repo_root)
     key = _record_key(clean_epic_id, clean_card_id)
 
-    with _human_wait_lock(root):
-        state_path, state = _read_state_file(root, create_dir=True)
+    with _human_wait_lock(root, leases=leases, store=store):
+        state_path, state = _read_state_file(root, create_dir=True, store=store, viewer=viewer)
         records = state["records"]
         existing = records.get(key)
         already_waiting = bool(isinstance(existing, dict) and existing.get("active"))
@@ -804,7 +886,7 @@ def request_human_wait(
             }
 
         records[key] = rec
-        _write_state_file(state_path, state)
+        _write_state_file(state_path, state, root=root, store=store)
 
     inbox_entry, inbox_block = _build_owner_inbox_payload(
         card_id=clean_card_id,
@@ -878,6 +960,9 @@ def resume_human_wait(
     now_ts: float | int | datetime | str | None = None,
     card_meta: Any = None,
     commit: bool = True,
+    store: Any = None,
+    viewer: Any = None,
+    leases: Any = None,
 ) -> dict[str, Any]:
     """Human-only resume from ``waiting_for_human``, accumulating ``paused_wall_seconds``."""
     clean_epic_id = _normalize_id(epic_id, "epic_id")
@@ -890,8 +975,8 @@ def resume_human_wait(
     key = _record_key(clean_epic_id, clean_card_id)
     meta_dict = _extract_meta_dict(card_meta)
 
-    with _human_wait_lock(root):
-        state_path, state = _read_state_file(root, create_dir=False)
+    with _human_wait_lock(root, leases=leases, store=store):
+        state_path, state = _read_state_file(root, create_dir=False, store=store, viewer=viewer)
         records = state["records"]
         rec = records.get(key)
         is_waiting = bool(isinstance(rec, dict) and rec.get("active"))
@@ -1036,7 +1121,7 @@ def resume_human_wait(
 
             if commit:
                 records[key] = rec
-                _write_state_file(state_path, state)
+                _write_state_file(state_path, state, root=root, store=store)
 
     webhook_payload = _build_webhook_payload(
         root,
@@ -1091,12 +1176,15 @@ def get_human_wait_record(
     repo_root: Path | str,
     epic_id: str,
     card_id: str,
+    *,
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any] | None:
     """Return a copy of the stored human-wait record for ``(epic_id, card_id)`` if present."""
     clean_epic_id = _normalize_id(epic_id, "epic_id")
     clean_card_id = _normalize_id(card_id, "card_id")
     root = _resolve_safe_repo_root(repo_root)
-    _, state = _read_state_file(root, create_dir=False)
+    _, state = _read_state_file(root, create_dir=False, store=store, viewer=viewer)
     rec = state["records"].get(_record_key(clean_epic_id, clean_card_id))
     return copy.deepcopy(rec) if isinstance(rec, dict) else None
 
@@ -1107,12 +1195,14 @@ def is_human_wait_exempt_from_reclaim(
     card_id: str,
     *,
     card_meta: Any = None,
+    store: Any = None,
+    viewer: Any = None,
 ) -> bool:
     """Return ``True`` when a card is waiting on a human and MUST NOT be stale-reclaimed."""
     clean_epic_id = _normalize_id(epic_id, "epic_id")
     clean_card_id = _normalize_id(card_id, "card_id")
     root = _resolve_safe_repo_root(repo_root)
-    _, state = _read_state_file(root, create_dir=False)
+    _, state = _read_state_file(root, create_dir=False, store=store, viewer=viewer)
     rec = state["records"].get(_record_key(clean_epic_id, clean_card_id))
     state_waiting = bool(isinstance(rec, dict) and rec.get("active"))
     meta_waiting = _card_meta_indicates_human_wait(card_meta)
@@ -1136,13 +1226,15 @@ def compute_effective_wall_minutes(
     total_elapsed_seconds: float | int,
     now_ts: float | int | datetime | str | None = None,
     card_meta: Any = None,
+    store: Any = None,
+    viewer: Any = None,
 ) -> float:
     """Compute effective agent wall minutes excluding completed + active human-wait intervals."""
     clean_epic_id = _normalize_id(epic_id, "epic_id")
     clean_card_id = _normalize_id(card_id, "card_id")
     total_sec = _coerce_elapsed_seconds(total_elapsed_seconds)
     root = _resolve_safe_repo_root(repo_root)
-    _, state = _read_state_file(root, create_dir=False)
+    _, state = _read_state_file(root, create_dir=False, store=store, viewer=viewer)
     rec = state["records"].get(_record_key(clean_epic_id, clean_card_id))
     meta_dict = _extract_meta_dict(card_meta)
 
@@ -1185,6 +1277,9 @@ def evaluate_human_wait_reminder(
     *,
     now_ts: float | int | datetime | str | None = None,
     record_sent: bool = True,
+    store: Any = None,
+    viewer: Any = None,
+    leases: Any = None,
 ) -> dict[str, Any]:
     """Evaluate (and optionally latch) at most ONE ``$0`` reminder per wait episode."""
     clean_epic_id = _normalize_id(epic_id, "epic_id")
@@ -1255,7 +1350,7 @@ def evaluate_human_wait_reminder(
                 if isinstance(episodes, list) and episodes:
                     episodes[-1]["reminder_sent"] = True
                 records[key] = rec
-                _write_state_file(state_path, state)
+                _write_state_file(state_path, state, root=root, store=store)
                 recorded = True
             return {
                 "ok": True,
@@ -1297,16 +1392,26 @@ def evaluate_human_wait_reminder(
         }
 
     if not record_sent:
-        state_path, state = _read_state_file(root, create_dir=False)
+        state_path, state = _read_state_file(root, create_dir=False, store=store, viewer=viewer)
         return _evaluate_unlocked(state_path, state, allow_write=False)
 
-    local_dir = _ensure_safe_local_dir(root, create=False)
-    if not (local_dir / "human_wait_state.json").exists():
-        state_path, state = _read_state_file(root, create_dir=False)
-        return _evaluate_unlocked(state_path, state, allow_write=False)
+    if _is_posix_store(store):
+        local_dir = _ensure_safe_local_dir(root, create=False)
+        if not (local_dir / "human_wait_state.json").exists():
+            state_path, state = _read_state_file(root, create_dir=False, store=store, viewer=viewer)
+            return _evaluate_unlocked(state_path, state, allow_write=False)
+    else:
+        cs = _storage_spi()
+        eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+        prov, ref = _resolve_store_and_ref(root, HUMAN_WAIT_STATE_REL, store=store, for_write=False)
+        st = prov.stat(ref, viewer=eff_viewer)
+        if st is None:
+            return _evaluate_unlocked(root / HUMAN_WAIT_STATE_REL, _default_state(), allow_write=False)
+        if not isinstance(st, cs.ArtifactMeta):
+            cs.unwrap_readable(st)
 
-    with _human_wait_lock(root):
-        state_path, state = _read_state_file(root, create_dir=False)
+    with _human_wait_lock(root, leases=leases, store=store):
+        state_path, state = _read_state_file(root, create_dir=False, store=store, viewer=viewer)
         return _evaluate_unlocked(state_path, state, allow_write=True)
 
 
@@ -1401,10 +1506,15 @@ def check_card_capability_preflight(
     }
 
 
-def list_active_human_waits(repo_root: Path | str) -> list[dict[str, Any]]:
+def list_active_human_waits(
+    repo_root: Path | str,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+) -> list[dict[str, Any]]:
     """Return all currently active ``waiting_for_human`` records sorted deterministically."""
     root = _resolve_safe_repo_root(repo_root)
-    _, state = _read_state_file(root, create_dir=False)
+    _, state = _read_state_file(root, create_dir=False, store=store, viewer=viewer)
     active_items: list[dict[str, Any]] = []
     for rec in state["records"].values():
         if isinstance(rec, dict) and rec.get("active"):
@@ -1424,11 +1534,14 @@ def evaluate_all_human_wait_reminders(
     *,
     now_ts: float | int | datetime | str | None = None,
     record_sent: bool = True,
+    store: Any = None,
+    viewer: Any = None,
+    leases: Any = None,
 ) -> list[dict[str, Any]]:
     """Evaluate reminders across all active human-wait cards deterministically."""
     root = _resolve_safe_repo_root(repo_root)
     cur_ts = _coerce_now_ts(now_ts)
-    active = list_active_human_waits(root)
+    active = list_active_human_waits(root, store=store, viewer=viewer)
     results: list[dict[str, Any]] = []
     for item in active:
         ep = str(item.get("epic_id") or "").strip()
@@ -1442,6 +1555,9 @@ def evaluate_all_human_wait_reminders(
                 cid,
                 now_ts=cur_ts,
                 record_sent=record_sent,
+                store=store,
+                viewer=viewer,
+                leases=leases,
             )
         )
     return results

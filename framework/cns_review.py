@@ -1,6 +1,6 @@
 """Explicit review_status lifecycle & provenance guardrails (SwarmCNS v2.3.2).
 
-Pure Python 3.9+ stdlib + PyYAML (via ``cns_config``) + ``_atomic`` only.
+Pure Python 3.9+ stdlib + PyYAML (via ``cns_config``) + Storage SPI only.
 Zero network imports, zero subprocesses, zero ``shell=True``, zero locks.
 
 Provides:
@@ -21,14 +21,65 @@ import re
 from typing import Any
 
 try:
-    from _atomic import atomic_write_text
-except ImportError:  # pragma: no cover - package-relative fallback
-    from ._atomic import atomic_write_text  # type: ignore[no-redef]
-
-try:
     import cns_config
 except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_config  # type: ignore[no-redef]
+
+
+def _storage_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage`` (+ default ``git_plain`` factory)."""
+    try:
+        import cns_storage as _cs
+        import cns_storage_git as _csg  # noqa: F401
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as _cs  # type: ignore[no-redef]
+        from . import cns_storage_git as _csg  # type: ignore[no-redef,F401]
+    return _cs
+
+
+def _resolve_store_and_ref(
+    path_or_ref: Path | str | Any,
+    *,
+    store: Any = None,
+    repo_root: Path | str | None = None,
+    for_write: bool = False,
+) -> tuple[Any, Any]:
+    cs = _storage_spi()
+    if isinstance(path_or_ref, cs.ObjRef):
+        if store is not None:
+            return store, path_or_ref
+        eff_root = Path(repo_root).expanduser().resolve() if repo_root is not None else Path.cwd().resolve()
+        reg = cs.StoreRegistry.for_repo(eff_root)
+        return reg.provider_for(path_or_ref), path_or_ref
+
+    path = Path(path_or_ref)
+    if store is not None:
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        backend_id = caps.backend_id
+        base_root = (
+            getattr(store, "mount_root", None)
+            or getattr(store, "repo_root", None)
+            or repo_root
+        )
+        if base_root is not None and path.is_absolute():
+            try:
+                rel_posix = path.resolve().relative_to(Path(base_root).resolve()).as_posix()
+            except ValueError:
+                rel_posix = path.as_posix().lstrip("/")
+        else:
+            rel_posix = path.as_posix().lstrip("/")
+        return store, cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel_posix)
+
+    eff_root = Path(repo_root).expanduser().resolve() if repo_root is not None else path.parent.resolve()
+    try:
+        if not path.expanduser().resolve().is_relative_to(eff_root):
+            eff_root = path.parent.resolve()
+    except OSError:
+        eff_root = path.parent.resolve()
+    reg = cs.StoreRegistry.for_repo(eff_root)
+    ref = reg.to_ref(path, repo_root=eff_root, for_write=for_write)
+    return reg.get_provider(ref.mount), ref
 
 
 REVIEW_STATUSES: tuple[str, ...] = ("draft", "reviewed", "unreviewed")
@@ -350,33 +401,63 @@ def _resolve_card_author(meta: dict[str, Any], reviewer: str) -> str:
 
 
 def mark_card_review_status(
-    card_path: Path,
+    card_path: Path | Any,
     *,
     review_status: str,
     reviewer: str,
     owner_override: bool = False,
     note: str = "",
+    store: Any = None,
+    viewer: Any = None,
+    repo_root: Path | str | None = None,
 ) -> dict[str, Any]:
     """Validate and atomically persist ``review_status`` on a card or markdown note.
 
     Updates ``review_status``, ``reviewed_by``, and ``reviewed_at`` (UTC ISO-8601) —
     or clears ``reviewed_by``/``reviewed_at`` when setting ``"draft"`` — appends a
-    timestamped entry under ``## History``, and writes atomically via
-    ``_atomic.atomic_write_text``.
+    timestamped entry under ``## History``, and writes via
+    ``ArtifactStoreProvider.write_cas`` with fail-closed 3-state reads.
     """
-    path = Path(card_path)
-    if os.path.islink(str(path)) or path.is_symlink():
-        raise ReviewError(f"Refusing symlinked card path: {path}")
-    if not path.is_file():
-        raise FileNotFoundError(f"Card or note file does not exist: {path}")
+    cs = _storage_spi()
+    is_ref = isinstance(card_path, cs.ObjRef)
+    is_posix_pre = not is_ref and (store is None or bool(store.capabilities().posix_path_backed))
+    if is_posix_pre:
+        pre_path = Path(card_path)
+        if os.path.islink(str(pre_path)) or pre_path.is_symlink():
+            raise ReviewError(f"Refusing symlinked card path: {pre_path}")
+        if not pre_path.is_file():
+            raise FileNotFoundError(f"Card or note file does not exist: {pre_path}")
+    provider, ref = _resolve_store_and_ref(
+        card_path,
+        store=store,
+        repo_root=repo_root,
+        for_write=False,
+    )
+    is_posix = bool(provider.capabilities().posix_path_backed) and not is_ref
+    if is_posix:
+        path = Path(card_path)
+        display_path = str(path)
+        card_name = path.name
+        card_stem = path.stem
+    else:
+        display_path = ref.uri
+        card_name = Path(ref.logical_key).name
+        card_stem = Path(ref.logical_key).stem
 
-    raw_text = path.read_text(encoding="utf-8")
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    try:
+        read_res = provider.read(ref, viewer=eff_viewer)
+    except cs.ArtifactNotFoundError as exc:
+        raise FileNotFoundError(f"Card or note file does not exist: {display_path}") from exc
+    readable = cs.unwrap_readable(read_res)
+    raw_text = readable.as_text()
+
     fm_text, _body, fm_lines = _split_frontmatter(raw_text)
     meta: dict[str, Any] = {}
     if fm_text is not None and fm_text.strip():
         loaded = cns_config.yaml_safe_load(fm_text)
         if not isinstance(loaded, dict):
-            raise ReviewError(f"Frontmatter in {path} is not a YAML mapping")
+            raise ReviewError(f"Frontmatter in {display_path} is not a YAML mapping")
         meta = {str(k): v for k, v in loaded.items()}
 
     current_status = normalize_review_status(meta)
@@ -400,7 +481,7 @@ def mark_card_review_status(
     )
     if not decision["allowed"]:
         raise ReviewTransitionError(
-            f"Cannot transition review_status on {path.name} ({current_status} -> {target_status}): {decision['reason']}",
+            f"Cannot transition review_status on {card_name} ({current_status} -> {target_status}): {decision['reason']}",
             reason=str(decision["reason"]),
             details=decision,
         )
@@ -438,12 +519,23 @@ def mark_card_review_status(
     if raw_text.endswith("\n") and not final_text.endswith("\n"):
         final_text += "\n"
 
-    atomic_write_text(path, final_text, encoding="utf-8")
+    write_provider, write_ref = _resolve_store_and_ref(
+        card_path,
+        store=store,
+        repo_root=repo_root,
+        for_write=True,
+    )
+    write_provider.write_cas(
+        write_ref,
+        final_text,
+        expected_version=readable.version_token,
+        scope_id=readable.scope_id,
+    )
 
     return {
         "ok": True,
-        "path": str(path),
-        "card_id": str(meta.get("id") or path.stem),
+        "path": display_path,
+        "card_id": str(meta.get("id") or card_stem),
         "previous_status": current_status,
         "review_status": target_status,
         "reviewed_by": reviewed_by_val,
