@@ -28,6 +28,7 @@ import json
 import math
 import os
 import re
+import stat
 import shutil
 import sys
 from dataclasses import dataclass, field
@@ -1085,7 +1086,7 @@ def _compute_card_trust(
         canonical_sha,
         actor_uid=sec_ctx["local_uid"],
     )
-    if not author:
+    if not author and card.path is not None:
         author = epic_mod._git_card_author(repo_root, card.path)
 
     matches_local = epic_mod._author_matches_local(
@@ -1249,6 +1250,24 @@ def _strip_raw_messages(obj: Any) -> Any:
     if isinstance(obj, list):
         return [_strip_raw_messages(x) for x in obj]
     return obj
+
+
+def _resolve_server_epic_and_card(
+    server: "EosMcpServer",
+    args: dict[str, Any],
+    epic_arg: str | None = None,
+    *,
+    card_id: str | None = None,
+    viewer: Any = None,
+) -> tuple[epic_mod.Epic, str | None]:
+    """Resolve ``(epic, card_id)`` scoped to the effective viewer for ``(server, args)``."""
+    eff_viewer = viewer
+    if eff_viewer is None:
+        sec_ctx = _security_context(server.repo_root)
+        eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    return _resolve_epic_and_card(
+        server.repo_root, epic_arg, card_id=card_id, viewer=eff_viewer
+    )
 
 
 def _resolve_epic_and_card(
@@ -1580,6 +1599,140 @@ def _collect_private_epic_scope(repo_root: Path) -> tuple[set[str], list[str], l
     return names, rels, ep_dirs
 
 
+def _load_sidecar_scope_map(repo_root: Path) -> tuple[dict[str, str], bool]:
+    """Load ``.cns-local`` (or legacy ``.eos-local``) sidecar scope map for default mount.
+
+    Returns ``(scope_map, ok)``. When neither sidecar file exists (and neither
+    is a symlink), returns ``({}, True)``. On symlink/corruption/IO failure,
+    returns ``({}, False)`` so callers fail closed.
+    """
+    cs = streams_mod._storage_spi()
+    try:
+        repo_res = Path(repo_root).expanduser().resolve()
+        cns_dir = repo_res / ".cns-local"
+        eos_dir = repo_res / ".eos-local"
+        for d_cand in (cns_dir, eos_dir):
+            try:
+                dst = os.lstat(d_cand)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(dst.st_mode):
+                return {}, False
+        sc_p = cns_dir / "storage_scopes_default.json"
+        legacy_sc_p = eos_dir / "storage_scopes_default.json"
+        chosen: Path | None = None
+        for cand in (sc_p, legacy_sc_p):
+            try:
+                st = os.lstat(cand)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                return {}, False
+            if not stat.S_ISREG(st.st_mode):
+                return {}, False
+            if chosen is None:
+                chosen = cand
+        if chosen is None:
+            return {}, True
+        import cns_storage_git as _cs_git  # noqa: PLC0415
+
+        if chosen == sc_p:
+            sc_store = _cs_git.GitPlainStore(repo_res)
+            with sc_store._lock:
+                raw_map = dict(sc_store._load_scope_map_locked())
+        else:
+            raw_bytes, _st_r = _cs_git._read_regular_nofollow(
+                chosen,
+                max_bytes=int(getattr(cs, "DEFAULT_MAX_ARTIFACT_BYTES", 8 * 1024 * 1024)),
+                ref_uri=f"cns://git_plain/{cs.DEFAULT_MOUNT}/.eos-local/storage_scopes_default.json",
+            )
+            decoded = json.loads(raw_bytes.decode("utf-8"))
+            if not isinstance(decoded, dict):
+                return {}, False
+            if (
+                "scopes" in decoded
+                and isinstance(decoded.get("scopes"), dict)
+                and set(decoded.keys()) <= {"version", "scopes"}
+            ):
+                raw_map = dict(decoded["scopes"])
+            else:
+                raw_map = decoded
+        norm_map: dict[str, str] = {}
+        for k, v in raw_map.items():
+            clean_k = str(k or "").replace("\\", "/").lstrip("/")
+            if clean_k and v is not None:
+                norm_map[clean_k] = cs.normalize_scope_id(str(v))
+        return norm_map, True
+    except Exception:  # noqa: BLE001 — fail closed on sidecar read/parse error
+        return {}, False
+
+
+def _narrow_card_scope(base_scope: str, extra_scope: str | None) -> str:
+    """Monotonically narrow ``base_scope`` with ``extra_scope`` without widening."""
+    cs = streams_mod._storage_spi()
+    cur = cs.normalize_scope_id(base_scope) if base_scope else cs.SCOPE_PUBLIC
+    if not extra_scope:
+        return cur
+    ext = cs.normalize_scope_id(extra_scope)
+    if cur == cs.SCOPE_LOCAL_PRIVATE or ext == cs.SCOPE_LOCAL_PRIVATE:
+        return cs.SCOPE_LOCAL_PRIVATE
+    if ext in (cs.SCOPE_PUBLIC,):
+        return cur
+    if cur == cs.SCOPE_PUBLIC:
+        return ext
+    if cur == cs.SCOPE_REPO_PRIVATE and ext != cs.SCOPE_REPO_PRIVATE:
+        return ext
+    return cur
+
+
+def _sidecar_scope_for_card(
+    repo_root: Path,
+    ep: epic_mod.Epic,
+    cid: str,
+    card: Any,
+    sidecar_map: Mapping[str, str],
+) -> str | None:
+    """Look up any sidecar scope override matching ``card`` / ``(ep, cid)``."""
+    if not sidecar_map:
+        return None
+    cand_keys: list[str] = []
+    c_path = getattr(card, "path", None)
+    if c_path is not None:
+        try:
+            cand_keys.append(Path(c_path).resolve().relative_to(repo_root.resolve()).as_posix())
+        except Exception:  # noqa: BLE001
+            pass
+    c_ref = getattr(card, "ref", None)
+    if c_ref is not None:
+        lkey = str(getattr(c_ref, "logical_key", "") or "").replace("\\", "/").lstrip("/")
+        if lkey:
+            cand_keys.append(lkey)
+    try:
+        ep_rel = ep.root.resolve().relative_to(repo_root.resolve()).as_posix().strip("/")
+    except Exception:  # noqa: BLE001
+        ep_rel = str(ep.display(ep.root) or "").replace("\\", "/").strip("/")
+    if ep_rel:
+        cand_keys.append(f"{ep_rel}/_cns/work/{cid}.md")
+        cand_keys.append(f"{ep_rel}/_eos/work/{cid}.md")
+    try:
+        work_rel = ep.work.resolve().relative_to(repo_root.resolve()).as_posix().strip("/")
+        if work_rel:
+            cand_keys.append(f"{work_rel}/{cid}.md")
+    except Exception:  # noqa: BLE001
+        pass
+    seen: set[str] = set()
+    narrowed: str | None = None
+    for key in cand_keys:
+        norm_k = key.replace("\\", "/").lstrip("/")
+        if not norm_k or norm_k in seen:
+            continue
+        seen.add(norm_k)
+        sc = sidecar_map.get(norm_k)
+        if sc:
+            narrowed = sc if narrowed is None else _narrow_card_scope(narrowed, sc)
+    return narrowed
+
+
 def _collect_private_card_scope(
     repo_root: Path,
     private_epic_names: set[str],
@@ -1587,6 +1740,8 @@ def _collect_private_card_scope(
     private_epic_dirs: list[Path],
 ) -> tuple[set[str], set[str]]:
     """Return ``(private_card_uids, private_only_card_ids)`` across repo and private-stream epics."""
+    cs = streams_mod._storage_spi()
+    sidecar_map, sidecar_ok = _load_sidecar_scope_map(repo_root)
     epics = _discover_repo_epics(repo_root)
     seen_roots = {ep.root.resolve() for ep in epics}
     for pdir in private_epic_dirs:
@@ -1603,8 +1758,16 @@ def _collect_private_card_scope(
     pub_cids: set[str] = set()
     for ep in epics:
         ep_rel = ep.display(ep.root)
+        ep_priv_info, ep_scope = _epic_scope_info(
+            repo_root,
+            ep,
+            private_epic_ids=private_epic_names,
+            private_rel_prefixes=private_rel_prefixes,
+        )
         ep_is_priv = (
-            cns_privacy.is_epic_in_private_stream(repo_root, ep.root)
+            bool(ep_priv_info)
+            or ep_scope != cs.SCOPE_PUBLIC
+            or cns_privacy.is_epic_in_private_stream(repo_root, ep.root)
             or _is_private_path_or_epic_ref(ep.name, private_epic_names, private_rel_prefixes)
             or _is_private_path_or_epic_ref(ep_rel, private_epic_names, private_rel_prefixes)
         )
@@ -1614,9 +1777,19 @@ def _collect_private_card_scope(
             continue
         for cid, card in cards.items():
             uid = f"{ep.name}/{cid}"
-            is_priv = ep_is_priv or cns_privacy.card_matches_private_policy(
-                card_meta=getattr(card, "meta", None),
-                repo_root=repo_root,
+            sidecar_sc = _sidecar_scope_for_card(repo_root, ep, cid, card, sidecar_map)
+            card_meta = getattr(card, "meta", None)
+            card_sc = _derive_effective_card_scope(card_meta, ep_scope, card_private=ep_is_priv)
+            if sidecar_sc is not None:
+                card_sc = _narrow_card_scope(card_sc, sidecar_sc)
+            is_priv = (
+                (not sidecar_ok)
+                or ep_is_priv
+                or card_sc != cs.SCOPE_PUBLIC
+                or cns_privacy.card_matches_private_policy(
+                    card_meta=card_meta,
+                    repo_root=repo_root,
+                )
             )
             if is_priv:
                 private_card_uids.add(uid)
@@ -1626,20 +1799,311 @@ def _collect_private_card_scope(
     return private_card_uids, (priv_cids - pub_cids)
 
 
+def _collect_out_of_scope_for_viewer(
+    repo_root: Path,
+    eff_viewer: Any,
+) -> tuple[set[str], list[str], set[str], set[str]]:
+    """Return ``(oos_epic_names, oos_rel_prefixes, oos_card_uids, oos_only_card_ids)`` for ``eff_viewer``.
+
+    Consults epic scope metadata, card frontmatter, and ``.cns-local`` /
+    ``.eos-local`` sidecar scope maps so ``local_private``, ``repo_private``,
+    and isolated ``mount:*`` / ``tenant:*`` / ``stream:*`` epics and cards are
+    identified accurately even when ``eff_viewer`` can see ``local_private``.
+    """
+    cs = streams_mod._storage_spi()
+    sidecar_map, sidecar_ok = _load_sidecar_scope_map(repo_root)
+    private_epic_names, private_rel_prefixes, private_epic_dirs = _collect_private_epic_scope(repo_root)
+    epics = _discover_repo_epics(repo_root)
+    seen_roots = {ep.root.resolve() for ep in epics}
+    for pdir in private_epic_dirs:
+        try:
+            res_p = pdir.resolve()
+            if res_p not in seen_roots and ((res_p / "_cns" / "work").is_dir() or (res_p / "_eos" / "work").is_dir()):
+                epics.append(epic_mod.load_epic(res_p))
+                seen_roots.add(res_p)
+        except Exception:  # noqa: BLE001
+            continue
+
+    oos_epic_names: set[str] = set()
+    oos_rel_prefixes: list[str] = []
+    oos_rel_seen: set[str] = set()
+
+    def _add_oos_rel(val: str) -> None:
+        clean = str(val or "").replace("\\", "/").strip().rstrip("/")
+        if clean and clean not in oos_rel_seen:
+            oos_rel_seen.add(clean)
+            oos_rel_prefixes.append(clean)
+
+    oos_card_uids: set[str] = set()
+    oos_cids: set[str] = set()
+    vis_cids: set[str] = set()
+    res_root = repo_root.resolve()
+    local_cli_viewer = cs.ViewerContext.local_cli()
+    for ep in epics:
+        ep_priv, ep_scope = _epic_scope_info(
+            repo_root,
+            ep,
+            private_epic_ids=private_epic_names,
+            private_rel_prefixes=private_rel_prefixes,
+        )
+        ep_visible = bool(eff_viewer.can_see(ep_scope))
+        if not ep_visible:
+            if ep.name:
+                oos_epic_names.add(ep.name)
+            if ep.root.name:
+                oos_epic_names.add(ep.root.name)
+            _add_oos_rel(ep.display(ep.root))
+            try:
+                _add_oos_rel(ep.root.resolve().relative_to(res_root).as_posix())
+            except ValueError:
+                pass
+        try:
+            cards, _ = epic_mod.load_cards(ep, viewer=local_cli_viewer)
+        except Exception:  # noqa: BLE001
+            continue
+        for cid, card in cards.items():
+            uid = f"{ep.name}/{cid}"
+            card_meta = getattr(card, "meta", None)
+            card_lp = (ep_scope == cs.SCOPE_LOCAL_PRIVATE) or _card_has_local_private_policy(
+                card_meta, repo_root, epic_root=ep.root
+            )
+            card_sc = _derive_effective_card_scope(card_meta, ep_scope, card_private=card_lp)
+            sidecar_sc = _sidecar_scope_for_card(repo_root, ep, cid, card, sidecar_map)
+            if sidecar_sc is not None:
+                card_sc = _narrow_card_scope(card_sc, sidecar_sc)
+            card_visible = bool(sidecar_ok and ep_visible and eff_viewer.can_see(card_sc))
+            if not card_visible:
+                oos_card_uids.add(uid)
+                oos_cids.add(cid)
+            else:
+                vis_cids.add(cid)
+    return oos_epic_names, oos_rel_prefixes, oos_card_uids, (oos_cids - vis_cids)
+
+
+def _text_mentions_out_of_scope_card(
+    text: Any,
+    oos_epic_names: set[str],
+    oos_rel_prefixes: list[str],
+    oos_card_uids: set[str],
+    oos_only_card_ids: set[str],
+    extra_terms: Sequence[str] = (),
+) -> bool:
+    """Return True if ``text`` references any out-of-scope epic, path, card UID, bare ID, or term."""
+    s = str(text or "").strip()
+    if not s:
+        return False
+    if _is_private_path_or_epic_ref(s, oos_epic_names, oos_rel_prefixes):
+        return True
+    for uid in oos_card_uids:
+        if uid and uid in s:
+            return True
+    for cid in oos_only_card_ids:
+        if cid and len(cid) >= 2 and re.search(rf"(?<![A-Za-z0-9_-]){re.escape(cid)}(?![A-Za-z0-9_-])", s):
+            return True
+    for term in extra_terms:
+        t = str(term or "").strip()
+        if len(t) >= 4 and t in s:
+            return True
+    return False
+
+
+def _is_board_row_out_of_scope(
+    row: Any,
+    oos_epic_names: set[str],
+    oos_rel_prefixes: list[str],
+    oos_card_uids: set[str],
+    oos_only_card_ids: set[str],
+) -> bool:
+    """Return True when a board message/presence/reservation/moderation row references an out-of-scope epic or card."""
+    if not isinstance(row, Mapping):
+        return False
+    ep_val = str(row.get("epic") or row.get("epic_id") or "").strip()
+    if ep_val and _is_private_path_or_epic_ref(ep_val, oos_epic_names, oos_rel_prefixes):
+        return True
+    for uid_k in ("card_uid", "uid"):
+        uid_val = str(row.get(uid_k) or "").strip()
+        if not uid_val:
+            continue
+        if uid_val in oos_card_uids:
+            return True
+        if "/" in uid_val:
+            u_ep, _ = uid_val.split("/", 1)
+            if _is_private_path_or_epic_ref(u_ep, oos_epic_names, oos_rel_prefixes):
+                return True
+        elif uid_val in oos_only_card_ids:
+            return True
+    for cid_k in ("card", "card_id"):
+        cid_val = str(row.get(cid_k) or "").strip()
+        if not cid_val:
+            continue
+        if "/" in cid_val:
+            c_ep, c_tail = cid_val.split("/", 1)
+            if cid_val in oos_card_uids or _is_private_path_or_epic_ref(c_ep, oos_epic_names, oos_rel_prefixes):
+                return True
+            if c_tail.strip() in oos_only_card_ids and ep_val == c_ep:
+                return True
+        elif ep_val:
+            if f"{ep_val}/{cid_val}" in oos_card_uids:
+                return True
+        elif cid_val in oos_only_card_ids:
+            return True
+    for p in row.get("paths") or ():
+        if _is_private_path_or_epic_ref(p, oos_epic_names, oos_rel_prefixes):
+            return True
+    for txt_k in ("epic", "epic_id", "card", "card_id", "target", "rel_path", "message", "raw_message", "note", "summary", "reason", "text", "body"):
+        val = row.get(txt_k)
+        if val and _text_mentions_out_of_scope_card(
+            val, oos_epic_names, oos_rel_prefixes, oos_card_uids, oos_only_card_ids
+        ):
+            return True
+    return False
+
+
+def _viewer_has_isolated_scope(eff_viewer: Any) -> bool:
+    """Return True when ``eff_viewer`` holds any scope outside core tiers (e.g. ``mount:*``)."""
+    cs = streams_mod._storage_spi()
+    vis = getattr(eff_viewer, "visible", None) or ()
+    return any(s not in cs.CORE_SCOPE_TIERS for s in vis)
+
+
+def _fn_accepts_viewer(fn: Any) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return "viewer" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _filter_board_messages_and_snapshot_for_viewer(
+    repo_root: Path,
+    *,
+    eff_viewer: Any,
+    exclude_private: bool,
+    messages: list[dict[str, Any]] | None = None,
+    board_snap: dict[str, Any] | None = None,
+    oos_scope: tuple[set[str], list[str], set[str], set[str]] | None = None,
+) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None]:
+    """Defensively filter board messages and snapshot sections against ``eff_viewer`` out-of-scope sets."""
+    if oos_scope is None:
+        oos_epic_names, oos_rel_prefixes, oos_card_uids, oos_only_card_ids = (
+            _collect_out_of_scope_for_viewer(repo_root, eff_viewer)
+        )
+    else:
+        oos_epic_names, oos_rel_prefixes, oos_card_uids, oos_only_card_ids = oos_scope
+    if exclude_private and not _viewer_has_isolated_scope(eff_viewer):
+        priv_ep_names, priv_rel_prefixes, priv_ep_dirs = _collect_private_epic_scope(repo_root)
+        priv_uids, priv_only_cids = _collect_private_card_scope(
+            repo_root, priv_ep_names, priv_rel_prefixes, priv_ep_dirs
+        )
+        oos_epic_names = set(oos_epic_names) | set(priv_ep_names)
+        oos_rel_prefixes = list(dict.fromkeys([*oos_rel_prefixes, *priv_rel_prefixes]))
+        oos_card_uids = set(oos_card_uids) | set(priv_uids)
+        oos_only_card_ids = set(oos_only_card_ids) | set(priv_only_cids)
+    has_oos = bool(oos_epic_names or oos_rel_prefixes or oos_card_uids or oos_only_card_ids)
+    out_msgs = messages
+    if messages is not None and has_oos:
+        out_msgs = [
+            row
+            for row in messages
+            if not _is_board_row_out_of_scope(
+                row, oos_epic_names, oos_rel_prefixes, oos_card_uids, oos_only_card_ids
+            )
+        ]
+    out_snap = board_snap
+    if isinstance(board_snap, dict) and has_oos:
+        red = dict(board_snap)
+        for bkey in ("presence", "recently_completed", "reservations", "human_attention_items", "moderation_queue"):
+            rows_b = red.get(bkey)
+            if isinstance(rows_b, list):
+                red[bkey] = [
+                    r
+                    for r in rows_b
+                    if not _is_board_row_out_of_scope(
+                        r, oos_epic_names, oos_rel_prefixes, oos_card_uids, oos_only_card_ids
+                    )
+                ]
+        if isinstance(red.get("moderation_queue"), list):
+            red["moderation_queue_count"] = sum(
+                1 for row in red["moderation_queue"]
+                if isinstance(row, dict)
+                and str(row.get("approval_state") or "pending_moderation").strip().lower() == "pending_moderation"
+            )
+        if isinstance(red.get("human_attention_items"), list):
+            red["unread_human_count"] = sum(
+                1 for row in red["human_attention_items"]
+                if isinstance(row, dict)
+                and (bool(row.get("unread")) if "unread" in row else not bool(row.get("read", False)))
+            )
+        if isinstance(red.get("presence"), list):
+            red["active_count"] = sum(
+                1 for row in red["presence"]
+                if isinstance(row, dict)
+                and bool(row.get("is_active", row.get("status") in ("active", "paused")))
+            )
+        ctrl_b = red.get("control")
+        if isinstance(ctrl_b, dict):
+            ctrl_copy = dict(ctrl_b)
+            for ck, repl in (
+                ("reason", "[redacted private pause reason]"),
+                ("resume_message", "[redacted private resume message]"),
+                ("paused_by", "[redacted]"),
+                ("resumed_by", "[redacted]"),
+            ):
+                if ctrl_copy.get(ck) and _text_mentions_out_of_scope_card(
+                    ctrl_copy.get(ck), oos_epic_names, oos_rel_prefixes, oos_card_uids, oos_only_card_ids
+                ):
+                    ctrl_copy[ck] = repl
+            raw_ck = ctrl_copy.get("checkins")
+            if isinstance(raw_ck, dict):
+                ctrl_copy["checkins"] = {
+                    k: v
+                    for k, v in raw_ck.items()
+                    if isinstance(v, dict)
+                    and not _is_board_row_out_of_scope(
+                        v, oos_epic_names, oos_rel_prefixes, oos_card_uids, oos_only_card_ids
+                    )
+                    and not _text_mentions_out_of_scope_card(
+                        k, oos_epic_names, oos_rel_prefixes, oos_card_uids, oos_only_card_ids
+                    )
+                }
+            red["control"] = ctrl_copy
+        top_ck = red.get("checkins")
+        if isinstance(top_ck, dict):
+            red["checkins"] = {
+                k: v
+                for k, v in top_ck.items()
+                if isinstance(v, dict)
+                and not _is_board_row_out_of_scope(
+                    v, oos_epic_names, oos_rel_prefixes, oos_card_uids, oos_only_card_ids
+                )
+                and not _text_mentions_out_of_scope_card(
+                    k, oos_epic_names, oos_rel_prefixes, oos_card_uids, oos_only_card_ids
+                )
+            }
+        out_snap = red
+    return out_msgs, out_snap
+
+
 def _is_autopilot_record_private(
     rec: Mapping[str, Any],
     private_epic_names: set[str],
     private_rel_prefixes: list[str],
     private_card_uids: set[str],
     private_only_card_ids: set[str],
+    *,
+    check_is_private_flag: bool = True,
 ) -> bool:
-    """Return True if a skill/observation/ledger record references any private epic, card, or path."""
-    if bool(rec.get("is_private")) or str(rec.get("visibility") or "").strip().lower() == "private":
+    """Return True if a skill/observation/ledger/blocker record references any private/out-of-scope epic, card, or path."""
+    if check_is_private_flag and (
+        bool(rec.get("is_private")) or str(rec.get("visibility") or "").strip().lower() == "private"
+    ):
         return True
     ep_val = str(rec.get("epic_id") or rec.get("epic") or "").strip()
     if ep_val and _is_private_path_or_epic_ref(ep_val, private_epic_names, private_rel_prefixes):
         return True
-    for uid_field in ("card_uid", "source_card_uid"):
+    for uid_field in ("card_uid", "source_card_uid", "uid"):
         uid_val = str(rec.get(uid_field) or "").strip()
         if not uid_val:
             continue
@@ -1653,9 +2117,17 @@ def _is_autopilot_record_private(
             return True
         if _is_private_path_or_epic_ref(uid_val, private_epic_names, private_rel_prefixes):
             return True
-    cid_val = str(rec.get("card_id") or "").strip()
-    if cid_val:
-        if ep_val:
+    for cid_field in ("card_id", "card"):
+        cid_val = str(rec.get(cid_field) or "").strip()
+        if not cid_val:
+            continue
+        if "/" in cid_val:
+            c_ep, _ = cid_val.split("/", 1)
+            if cid_val in private_card_uids or _is_private_path_or_epic_ref(
+                c_ep, private_epic_names, private_rel_prefixes
+            ):
+                return True
+        elif ep_val:
             if f"{ep_val}/{cid_val}" in private_card_uids:
                 return True
         elif cid_val in private_only_card_ids:
@@ -1894,7 +2366,7 @@ def _enforce_intake_card_viewer_access(
     if "/" in clean_ref:
         ep_part, cid_part = clean_ref.rsplit("/", 1)
         try:
-            target_ep, _ = _resolve_epic_and_card(server.repo_root, ep_part.strip())
+            target_ep, _ = _resolve_epic_and_card(server.repo_root, ep_part.strip(), viewer=eff_viewer)
             target_cid = cid_part.strip()
         except Exception:  # noqa: BLE001 — fall through to repo epic scan
             target_ep = None
@@ -2274,12 +2746,25 @@ def _tool_overview(
         server, args, eff_viewer=eff_viewer, for_resource=_for_resource, multi_user=sec_ctx["multi_user"]
     )
     board_snap = cns_board.collect_board_snapshot(server.repo_root, message_limit=10)
-    if eff_bin_excl:
-        board_snap = streams_mod.redact_board_snapshot_for_private(
+    if eff_bin_excl and (
+        _fn_accepts_viewer(streams_mod.redact_board_snapshot_for_private)
+        or not _viewer_has_isolated_scope(eff_viewer)
+    ):
+        board_snap = _call_with_optional_viewer(
+            streams_mod.redact_board_snapshot_for_private,
             server.repo_root,
             board_snap,
             config_path=_resolve_repo_cfg_path(server.repo_root),
+            viewer=eff_viewer,
         )
+    _, board_snap_f = _filter_board_messages_and_snapshot_for_viewer(
+        server.repo_root,
+        eff_viewer=eff_viewer,
+        exclude_private=eff_bin_excl,
+        board_snap=board_snap,
+    )
+    if isinstance(board_snap_f, dict):
+        board_snap = board_snap_f
     control = board_snap.get("control") or {}
     inbox_items = [
         _fence_inbox_entry(e, sec_ctx)
@@ -2436,7 +2921,7 @@ def _tool_ready(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     exclude_private_req = _resolve_exclude_private_req(server, args)
 
     if epic_arg:
-        ep, _ = _resolve_epic_and_card(server.repo_root, epic_arg)
+        ep, _ = _resolve_server_epic_and_card(server, args, epic_arg)
         target_epics = [ep]
     else:
         target_epics = _discover_repo_epics(server.repo_root)
@@ -2589,15 +3074,58 @@ def _summarize_card_attempts(
 
 
 def _tool_card_read(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
-    ep, card_id = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=args["card_id"])
-    assert card_id is not None
-    path = ep.work / f"{card_id}.md"
-    if not path.is_file():
-        raise epic_mod.CnsError(f"Card {card_id!r} not found at {ep.display(path)}")
     sec_ctx = _security_context(server.repo_root)
     exclude_private_req = _resolve_exclude_private_req(server, args)
     eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
-    card = epic_mod.parse_card(path, viewer=eff_viewer)
+    ep, card_id = _resolve_epic_and_card(
+        server.repo_root, args.get("epic"), card_id=args["card_id"], viewer=eff_viewer
+    )
+    assert card_id is not None
+    cs = streams_mod._storage_spi()
+    path = ep.work / f"{card_id}.md"
+    stored_scope_from_store: str | None = None
+    card_on_disk = path.is_file()
+    if card_on_disk:
+        try:
+            card = epic_mod.parse_card(path, viewer=eff_viewer)
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+            raise cns_privacy.PrivacyPolicyError(
+                f"Access to card {ep.name}/{card_id} is blocked under MCP profile={server.profile!r}"
+                + (" in multi_user mode." if sec_ctx["multi_user"] else ".")
+            ) from exc
+    else:
+        card = None
+        provider: Any = None
+        ref: Any = None
+        try:
+            reg = cs.StoreRegistry.for_repo(server.repo_root)
+            ref = reg.to_ref(path, repo_root=server.repo_root, for_write=False)
+            provider = reg.get_provider(ref.mount)
+        except Exception:  # noqa: BLE001 — fall through to not-found error
+            provider = None
+            ref = None
+        if provider is not None and ref is not None and not provider.capabilities().posix_path_backed:
+            try:
+                raw_res = provider.read(ref, viewer=eff_viewer)
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+                raise cns_privacy.PrivacyPolicyError(
+                    f"Access to card {ep.name}/{card_id} is blocked under MCP profile={server.profile!r}"
+                    + (" in multi_user mode." if sec_ctx["multi_user"] else ".")
+                ) from exc
+            except (cs.ArtifactNotFoundError, FileNotFoundError):
+                raw_res = None
+            if raw_res is not None:
+                if isinstance(raw_res, (cs.Locked, cs.Redacted)):
+                    raise cns_privacy.PrivacyPolicyError(
+                        f"Access to card {ep.name}/{card_id} is blocked under MCP profile={server.profile!r}"
+                        + (" in multi_user mode." if sec_ctx["multi_user"] else ".")
+                    )
+                res_sc = getattr(raw_res, "scope_id", None)
+                if res_sc:
+                    stored_scope_from_store = cs.normalize_scope_id(str(res_sc))
+                card = epic_mod._card_from_read_result(raw_res, path=None)
+        if card is None:
+            raise epic_mod.CnsError(f"Card {card_id!r} not found at {ep.display(path)}")
     if getattr(card, "read_state", "readable") in ("locked", "redacted"):
         raise cns_privacy.PrivacyPolicyError(
             f"Access to card {ep.name}/{card_id} is blocked under MCP profile={server.profile!r}"
@@ -2606,7 +3134,6 @@ def _tool_card_read(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, A
     if card.error:
         raise epic_mod.CnsError(f"{path.name}: {card.error}")
 
-    cs = streams_mod._storage_spi()
     _ep_priv, ep_scope = _epic_scope_info(server.repo_root, ep)
     ep_is_lp = ep_scope == cs.SCOPE_LOCAL_PRIVATE
     is_priv_card_lp = ep_is_lp or _card_has_local_private_policy(
@@ -2615,6 +3142,15 @@ def _tool_card_read(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, A
     card_scope = _derive_effective_card_scope(
         card.meta, ep_scope, card_private=is_priv_card_lp
     )
+    if stored_scope_from_store is not None:
+        card_scope = _narrow_card_scope(card_scope, stored_scope_from_store)
+    sidecar_map_cr, sidecar_ok_cr = _load_sidecar_scope_map(server.repo_root)
+    if not sidecar_ok_cr:
+        card_scope = cs.SCOPE_LOCAL_PRIVATE
+    else:
+        sc_ov = _sidecar_scope_for_card(server.repo_root, ep, card_id, card, sidecar_map_cr)
+        if sc_ov is not None:
+            card_scope = _narrow_card_scope(card_scope, sc_ov)
     card_is_lp = bool(is_priv_card_lp or card_scope == cs.SCOPE_LOCAL_PRIVATE)
     priv_gate = evaluate_mcp_resource_gate(
         profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
@@ -2739,7 +3275,7 @@ def _tool_card_read(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, A
             if mk in pre_fenced_keys:
                 sanitized_meta[mk] = mv
             elif mk == "id" and isinstance(mv, str) and (
-                cns_config.is_safe_existing_card_id(mv, work_dir=ep.work, require_on_disk=True)
+                cns_config.is_safe_existing_card_id(mv, work_dir=ep.work, require_on_disk=card_on_disk)
                 or (
                     not cns_config.D_ID_RE.match(mv)
                     and cns_config.card_id_re(
@@ -3058,7 +3594,7 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
         if not eff_viewer.visible:
             results["board"] = []
         else:
-            fetch_limit = min(200, max(limit, limit * 4)) if exclude_private else limit
+            fetch_limit = min(200, max(limit, limit * 4))
             raw_board_hits = cns_board.search_messages(
                 server.repo_root,
                 query,
@@ -3066,21 +3602,24 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
                 limit=fetch_limit,
                 fence=True,
             )
-            if exclude_private:
-                raw_board_hits = streams_mod.filter_board_records_for_private(
+            if exclude_private and (
+                _fn_accepts_viewer(streams_mod.filter_board_records_for_private)
+                or not _viewer_has_isolated_scope(eff_viewer)
+            ):
+                raw_board_hits = _call_with_optional_viewer(
+                    streams_mod.filter_board_records_for_private,
                     server.repo_root,
                     raw_board_hits,
                     config_path=_resolve_repo_cfg_path(server.repo_root),
+                    viewer=eff_viewer,
                 )
-                filtered_board_hits: list[Any] = []
-                for bh in raw_board_hits:
-                    if isinstance(bh, dict) and any(
-                        _is_private_path_or_epic_ref(bh.get(k), private_epic_ids, private_rel_prefixes)
-                        for k in ("epic", "card", "message", "raw_message", "target", "rel_path")
-                    ):
-                        continue
-                    filtered_board_hits.append(bh)
-                raw_board_hits = filtered_board_hits[:limit]
+            raw_board_hits_f, _ = _filter_board_messages_and_snapshot_for_viewer(
+                server.repo_root,
+                eff_viewer=eff_viewer,
+                exclude_private=exclude_private,
+                messages=raw_board_hits,
+            )
+            raw_board_hits = (raw_board_hits_f if raw_board_hits_f is not None else raw_board_hits)[:limit]
             results["board"] = _strip_raw_messages(raw_board_hits)
 
     return results
@@ -3391,7 +3930,9 @@ def _tool_board_snapshot(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
     exclude_private = _resolve_binary_exclude_private(
         server, args, eff_viewer=eff_viewer, multi_user=sec_ctx["multi_user"]
     )
-    fetch_limit = min(200, max(message_limit, message_limit * 4)) if exclude_private else message_limit
+    oos_board_scope = _collect_out_of_scope_for_viewer(server.repo_root, eff_viewer)
+    need_board_filter = bool(exclude_private or any(oos_board_scope))
+    fetch_limit = min(200, max(message_limit, message_limit * 4)) if need_board_filter else message_limit
 
     snap = cns_board.collect_board_snapshot(server.repo_root, message_limit=fetch_limit)
     if not eff_viewer.visible:
@@ -3406,29 +3947,37 @@ def _tool_board_snapshot(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
                 fence=True,
             )
         )
+    cfg_path = _resolve_repo_cfg_path(server.repo_root)
     if exclude_private:
-        cfg_path = _resolve_repo_cfg_path(server.repo_root)
-        private_epic_ids, private_rel_prefixes, _ = _collect_private_epic_scope(server.repo_root)
-        fenced_messages = streams_mod.filter_board_records_for_private(
-            server.repo_root,
-            fenced_messages,
-            config_path=cfg_path,
-        )
-        fenced_messages = [
-            row for row in fenced_messages
-            if not (
-                isinstance(row, dict)
-                and any(
-                    _is_private_path_or_epic_ref(row.get(k), private_epic_ids, private_rel_prefixes)
-                    for k in ("epic", "card", "message", "raw_message", "target", "rel_path")
-                )
+        if _fn_accepts_viewer(streams_mod.filter_board_records_for_private) or not _viewer_has_isolated_scope(eff_viewer):
+            fenced_messages = _call_with_optional_viewer(
+                streams_mod.filter_board_records_for_private,
+                server.repo_root,
+                fenced_messages,
+                config_path=cfg_path,
+                viewer=eff_viewer,
             )
-        ][-max(1, message_limit):]
-        snap = streams_mod.redact_board_snapshot_for_private(
+        if _fn_accepts_viewer(streams_mod.redact_board_snapshot_for_private) or not _viewer_has_isolated_scope(eff_viewer):
+            snap = _call_with_optional_viewer(
+                streams_mod.redact_board_snapshot_for_private,
+                server.repo_root,
+                snap,
+                config_path=cfg_path,
+                viewer=eff_viewer,
+            )
+    if need_board_filter:
+        msgs_f, snap_f = _filter_board_messages_and_snapshot_for_viewer(
             server.repo_root,
-            snap,
-            config_path=cfg_path,
+            eff_viewer=eff_viewer,
+            exclude_private=exclude_private,
+            messages=fenced_messages,
+            board_snap=snap,
+            oos_scope=oos_board_scope,
         )
+        if msgs_f is not None:
+            fenced_messages = msgs_f[-max(1, message_limit):]
+        if isinstance(snap_f, dict):
+            snap = snap_f
     snap["messages"] = fenced_messages
     snap["messages_fenced"] = True
 
@@ -3690,7 +4239,7 @@ def _tool_usage_show(
             raise cns_privacy.PrivacyPolicyError(
                 f"Access to private epic {epic_arg!r} usage is blocked under MCP profile={server.profile!r}."
             )
-        ep_chk, _ = _resolve_epic_and_card(server.repo_root, epic_arg)
+        ep_chk, _ = _resolve_epic_and_card(server.repo_root, epic_arg, viewer=eff_viewer)
         resolved_ep_for_card = ep_chk
         ep_priv, ep_scope = _epic_scope_info(
             server.repo_root,
@@ -3750,7 +4299,7 @@ def _tool_usage_show(
         )
         if eff_ep_arg is None and "/" in card_ref:
             try:
-                resolved_ep_for_card, _ = _resolve_epic_and_card(server.repo_root, None, card_id=card_ref)
+                resolved_ep_for_card, _ = _resolve_epic_and_card(server.repo_root, None, card_id=card_ref, viewer=eff_viewer)
                 eff_ep_arg = resolved_ep_for_card.root
             except Exception:  # noqa: BLE001
                 pass
@@ -3762,6 +4311,7 @@ def _tool_usage_show(
                 server.repo_root,
                 eff_ep_arg,
                 card_id=card_ref,
+                viewer=eff_viewer,
             )
         except Exception:  # noqa: BLE001
             pre_ep, pre_cid = None, None
@@ -4104,7 +4654,7 @@ def _tool_sentinel_set(server: "EosMcpServer", args: dict[str, Any]) -> dict[str
 
 
 def _tool_new_card(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
-    ep, card_id = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=args["card_id"])
+    ep, card_id = _resolve_server_epic_and_card(server, args, args.get("epic"), card_id=args["card_id"])
     assert card_id is not None
     _enforce_epic_viewer_access(server, ep, args, op_label="card creation")
     _check_new_card_pause_gate(server.repo_root, f"create card {card_id}")
@@ -4237,7 +4787,7 @@ def _tool_new_card(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, An
 
 def _tool_bug(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     raw_cid = args.get("card_id")
-    ep, card_id = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=raw_cid)
+    ep, card_id = _resolve_server_epic_and_card(server, args, args.get("epic"), card_id=raw_cid)
     eff_viewer_bug = _enforce_epic_viewer_access(server, ep, args, op_label="bug creation")
     _check_new_card_pause_gate(server.repo_root, f"create bug {card_id or 'BUG'}")
     safe_owns = _validate_repo_relative_paths(args.get("owns_paths"), field_name="owns_paths")
@@ -4328,7 +4878,7 @@ def _tool_bug(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _tool_comment(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
-    ep, card_id = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=args["card_id"])
+    ep, card_id = _resolve_server_epic_and_card(server, args, args.get("epic"), card_id=args["card_id"])
     assert card_id is not None
     _enforce_card_lifecycle_privacy(server, ep, card_id, args)
     author = str(args.get("by") or "").strip() or server.agent
@@ -4341,7 +4891,7 @@ def _tool_comment(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any
 
 
 def _tool_inbox_add(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
-    ep, card_id = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=args.get("card_id"))
+    ep, card_id = _resolve_server_epic_and_card(server, args, args.get("epic"), card_id=args.get("card_id"))
     _enforce_epic_viewer_access(server, ep, args, op_label="inbox append")
     if card_id:
         _enforce_card_lifecycle_privacy(server, ep, card_id, args)
@@ -4457,7 +5007,7 @@ def _tool_intake_resolve(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
 
 
 def _tool_inbox_ack(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
-    ep, _ = _resolve_epic_and_card(server.repo_root, args.get("epic"))
+    ep, _ = _resolve_server_epic_and_card(server, args, args.get("epic"))
     _enforce_epic_viewer_access(server, ep, args, op_label="inbox ack")
     by = str(args.get("by") or "").strip() or server.agent
     entry = epic_mod.ack_owner_inbox(
@@ -4593,7 +5143,7 @@ def _tool_promote_card(server: "EosMcpServer", args: dict[str, Any]) -> dict[str
 
 
 def _tool_checkpoint(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
-    ep, _ = _resolve_epic_and_card(server.repo_root, args.get("epic"))
+    ep, _ = _resolve_server_epic_and_card(server, args, args.get("epic"))
     _enforce_epic_viewer_access(server, ep, args, op_label="checkpoint")
     code, report_lines = epic_mod.run_checkpoint(ep)
     return {
@@ -4628,7 +5178,7 @@ def _tool_usage_record(server: "EosMcpServer", args: dict[str, Any]) -> dict[str
             ep_chk: Any = None
             cid_chk: str | None = None
             try:
-                ep_chk, cid_chk = _resolve_epic_and_card(server.repo_root, probe_epic, card_id=probe_cid)
+                ep_chk, cid_chk = _resolve_server_epic_and_card(server, args, probe_epic, card_id=probe_cid)
             except epic_mod.CnsError:
                 if epic_arg is not None:
                     raise
@@ -4693,7 +5243,7 @@ def _tool_usage_record(server: "EosMcpServer", args: dict[str, Any]) -> dict[str
 
 
 def _tool_claim(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
-    ep, card_id = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=args["card_id"])
+    ep, card_id = _resolve_server_epic_and_card(server, args, args.get("epic"), card_id=args["card_id"])
     assert card_id is not None
     _enforce_card_lifecycle_privacy(server, ep, card_id, args)
     sec_ctx_claim = _security_context(server.repo_root)
@@ -4830,7 +5380,7 @@ def _tool_claim(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _tool_release(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
-    ep, card_id = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=args["card_id"])
+    ep, card_id = _resolve_server_epic_and_card(server, args, args.get("epic"), card_id=args["card_id"])
     assert card_id is not None
     _enforce_card_lifecycle_privacy(server, ep, card_id, args)
     eff_agent = _scrub_mcp_lifecycle_actor(
@@ -5125,7 +5675,7 @@ def _tool_orchestrator_tick(server: "EosMcpServer", args: dict[str, Any]) -> dic
     epic_arg = args.get("epic")
     epic_filter: str | None = None
     if epic_arg:
-        ep, _ = _resolve_epic_and_card(server.repo_root, epic_arg)
+        ep, _ = _resolve_epic_and_card(server.repo_root, epic_arg, viewer=eff_viewer)
         ep_priv, ep_scope = _epic_scope_info(
             server.repo_root,
             ep,
@@ -5181,7 +5731,7 @@ def _tool_adjudicate_conflict(server: "EosMcpServer", args: dict[str, Any]) -> d
     epic_arg = args.get("epic")
     epic_filter: str | None = None
     if epic_arg:
-        ep, _ = _resolve_epic_and_card(server.repo_root, epic_arg)
+        ep, _ = _resolve_epic_and_card(server.repo_root, epic_arg, viewer=eff_viewer)
         _enforce_epic_viewer_access(server, ep, args, op_label="conflict adjudication")
         epic_filter = ep.display(ep.root)
 
@@ -5190,8 +5740,8 @@ def _tool_adjudicate_conflict(server: "EosMcpServer", args: dict[str, Any]) -> d
     if card_a is not None or card_b is not None:
         if not (card_a and card_b):
             raise ValueError("Both 'card_a' and 'card_b' must be supplied together")
-        ep_res, safe_a = _resolve_epic_and_card(server.repo_root, epic_filter, card_id=str(card_a))
-        _, safe_b = _resolve_epic_and_card(server.repo_root, ep_res.display(ep_res.root), card_id=str(card_b))
+        ep_res, safe_a = _resolve_epic_and_card(server.repo_root, epic_filter, card_id=str(card_a), viewer=eff_viewer)
+        _, safe_b = _resolve_epic_and_card(server.repo_root, ep_res.display(ep_res.root), card_id=str(card_b), viewer=eff_viewer)
         _enforce_card_lifecycle_privacy(server, ep_res, safe_a, args)
         _enforce_card_lifecycle_privacy(server, ep_res, safe_b, args)
         epic_filter = ep_res.display(ep_res.root)
@@ -5235,7 +5785,7 @@ def _tool_skeptic_audit(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
     epic_arg = args.get("epic")
     epic_filter: str | None = None
     if epic_arg:
-        ep, _ = _resolve_epic_and_card(server.repo_root, epic_arg)
+        ep, _ = _resolve_epic_and_card(server.repo_root, epic_arg, viewer=eff_viewer)
         _enforce_epic_viewer_access(server, ep, args, op_label="skeptic audit")
         epic_filter = ep.display(ep.root)
 
@@ -5267,14 +5817,16 @@ def _tool_notify_status(server: "EosMcpServer", _args: dict[str, Any]) -> dict[s
 
 def _tool_get_card_dirty_diff(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     cs = streams_mod._storage_spi()
-    ep, card_id = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=args["card_id"])
+    sec_ctx = _security_context(server.repo_root)
+    exclude_private_req = _resolve_exclude_private_req(server, args)
+    eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    ep, card_id = _resolve_epic_and_card(
+        server.repo_root, args.get("epic"), card_id=args["card_id"], viewer=eff_viewer
+    )
     assert card_id is not None
     path = ep.work / f"{card_id}.md"
     if not path.is_file():
         raise epic_mod.CnsError(f"Card {card_id!r} not found at {ep.display(path)}")
-    sec_ctx = _security_context(server.repo_root)
-    exclude_private_req = _resolve_exclude_private_req(server, args)
-    eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
     try:
         card = epic_mod.parse_card(path, viewer=eff_viewer)
     except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
@@ -5370,7 +5922,7 @@ def _tool_check_pr_proof(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
     epic_arg = str(args.get("epic") or "").strip() or None
     epic_path: Path | None = None
     if epic_arg:
-        ep, _ = _resolve_epic_and_card(server.repo_root, epic_arg)
+        ep, _ = _resolve_server_epic_and_card(server, args, epic_arg)
         epic_path = ep.root
 
     cards = _validate_proof_card_ids(args.get("cards"), repo_root=server.repo_root)
@@ -5431,7 +5983,7 @@ def _tool_check_pr_proof(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
         if c_ep:
             if c_ep not in _ep_scope_cache:
                 try:
-                    ep_obj_pr, _ = _resolve_epic_and_card(server.repo_root, c_ep)
+                    ep_obj_pr, _ = _resolve_epic_and_card(server.repo_root, c_ep, viewer=eff_viewer)
                     ep_p, ep_s = _epic_scope_info(
                         server.repo_root,
                         ep_obj_pr,
@@ -6619,7 +7171,7 @@ def _tool_worktree_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[
     filter_priv = False
 
     if card_arg is not None:
-        ep, clean_cid = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=card_arg)
+        ep, clean_cid = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=card_arg, viewer=eff_viewer)
         assert clean_cid is not None
         _enforce_card_lifecycle_privacy(server, ep, clean_cid, args)
         card_path = ep.work / f"{clean_cid}.md"
@@ -6904,16 +7456,17 @@ def _build_finops_payload(
     include_private: bool = False,
     share_card: bool = False,
     anonymize: bool = True,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     epic_filter: str | None = None
     if epic_arg:
-        ep, _ = _resolve_epic_and_card(server.repo_root, epic_arg)
+        ep, _ = _resolve_epic_and_card(server.repo_root, epic_arg, viewer=viewer)
         epic_filter = ep.name
     card_filter: str | None = None
     if card_arg:
         clean_card = str(card_arg).strip()
         if "/" in clean_card or epic_filter:
-            ep_c, cid_c = _resolve_epic_and_card(server.repo_root, epic_arg, card_id=clean_card)
+            ep_c, cid_c = _resolve_epic_and_card(server.repo_root, epic_arg, card_id=clean_card, viewer=viewer)
             assert cid_c is not None
             card_filter = f"{ep_c.name}/{cid_c}"
         else:
@@ -6961,6 +7514,7 @@ def _tool_finops_leaderboard(server: "EosMcpServer", args: dict[str, Any]) -> di
         include_private=include_private,
         share_card=share_card,
         anonymize=bool(args.get("anonymize", True)),
+        viewer=_resolve_server_viewer(server, eff_args, multi_user=sec_ctx["multi_user"]),
     )
 
 
@@ -7185,7 +7739,7 @@ def _rewind_card_standalone(
 
 
 def _tool_rewind_card(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
-    ep, card_id = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=args["card_id"])
+    ep, card_id = _resolve_server_epic_and_card(server, args, args.get("epic"), card_id=args["card_id"])
     assert card_id is not None
     _enforce_card_lifecycle_privacy(server, ep, card_id, args)
     if hasattr(epic_mod, "rewind_card"):
@@ -7694,31 +8248,47 @@ def _tool_autopilot_report(server: "EosMcpServer", args: dict[str, Any]) -> dict
     epic_arg = str(args.get("epic") or "").strip() or None
     include_markdown = bool(args.get("include_markdown", True))
 
+    eff_viewer_rep = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    rep_has_isolated = _viewer_has_isolated_scope(eff_viewer_rep)
+    oos_ep_names, oos_rel_prefixes, oos_card_uids, oos_only_cids = _collect_out_of_scope_for_viewer(
+        server.repo_root, eff_viewer_rep
+    )
+    use_binary_priv_sets = bool(exclude_private and not rep_has_isolated)
     private_epic_names, private_rel_prefixes, private_epic_dirs = (
-        _collect_private_epic_scope(server.repo_root) if exclude_private else (set(), [], [])
+        _collect_private_epic_scope(server.repo_root) if use_binary_priv_sets else (set(), [], [])
     )
     private_card_uids, private_only_card_ids = (
         _collect_private_card_scope(server.repo_root, private_epic_names, private_rel_prefixes, private_epic_dirs)
-        if exclude_private
+        if use_binary_priv_sets
         else (set(), set())
     )
+    filt_epic_names = set(oos_ep_names) | set(private_epic_names)
+    filt_rel_prefixes = list(dict.fromkeys([*oos_rel_prefixes, *private_rel_prefixes]))
+    filt_card_uids = set(oos_card_uids) | set(private_card_uids)
+    filt_only_card_ids = set(oos_only_cids) | set(private_only_card_ids)
+    need_ap_filter = bool(
+        exclude_private or filt_epic_names or filt_rel_prefixes or filt_card_uids or filt_only_card_ids
+    )
 
-    if epic_arg is not None and exclude_private:
+    if epic_arg is not None and need_ap_filter:
         matched_priv = any(
             pdir.name == epic_arg.rstrip("/")
             or _sanitize_repo_relative_path(pdir, server.repo_root) == epic_arg.rstrip("/")
             for pdir in private_epic_dirs
         )
-        if matched_priv or _is_private_path_or_epic_ref(epic_arg, private_epic_names, private_rel_prefixes):
+        if matched_priv or _is_private_path_or_epic_ref(epic_arg, filt_epic_names, filt_rel_prefixes):
             raise cns_privacy.PrivacyPolicyError(
-                f"Epic {epic_arg!r} belongs to a private stream and cannot be inspected with exclude_private=True",
+                f"Epic {epic_arg!r} is outside caller scope and cannot be inspected",
                 decision="deny_private_epic",
             )
         try:
-            ep_obj, _ = _resolve_epic_and_card(server.repo_root, epic_arg)
-            if cns_privacy.is_epic_in_private_stream(server.repo_root, ep_obj.root):
+            ep_obj, _ = _resolve_epic_and_card(server.repo_root, epic_arg, viewer=eff_viewer_rep)
+            _ep_p_ap, ep_sc_ap = _epic_scope_info(server.repo_root, ep_obj)
+            if (exclude_private and cns_privacy.is_epic_in_private_stream(server.repo_root, ep_obj.root)) or (
+                not eff_viewer_rep.can_see(ep_sc_ap)
+            ):
                 raise cns_privacy.PrivacyPolicyError(
-                    f"Epic {ep_obj.name!r} belongs to a private stream and cannot be inspected with exclude_private=True",
+                    f"Epic {ep_obj.name!r} is outside caller scope and cannot be inspected",
                     decision="deny_private_epic",
                 )
         except cns_privacy.PrivacyPolicyError:
@@ -7726,7 +8296,6 @@ def _tool_autopilot_report(server: "EosMcpServer", args: dict[str, Any]) -> dict
         except Exception:  # noqa: BLE001
             pass
 
-    eff_viewer_rep = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
     explicit_excl_rep = _resolve_exclude_private_req(server, args)
     try:
         _rep_sig = inspect.signature(cns_autopilot_kernel.build_autopilot_status_report)
@@ -7748,28 +8317,138 @@ def _tool_autopilot_report(server: "EosMcpServer", args: dict[str, Any]) -> dict
         viewer=eff_viewer_rep,
     )
 
+    dropped_terms: list[str] = []
+
+    def _collect_dropped_from_blocker(blk_obj: Mapping[str, Any]) -> None:
+        for k in ("card_uid", "uid", "source_card_uid", "card_id", "card", "epic", "epic_id", "reason"):
+            tv = str(blk_obj.get(k) or "").strip()
+            if len(tv) >= 4:
+                dropped_terms.append(tv)
+
+    def _record_is_filtered(rec: Mapping[str, Any]) -> bool:
+        return _is_autopilot_record_private(
+            rec,
+            filt_epic_names,
+            filt_rel_prefixes,
+            filt_card_uids,
+            filt_only_card_ids,
+            check_is_private_flag=exclude_private,
+        )
+
+    def _uid_is_filtered(uid_val: Any) -> bool:
+        u = str(uid_val or "").strip()
+        if not u:
+            return False
+        if _record_is_filtered({"card_uid": u}):
+            return True
+        if _text_mentions_out_of_scope_card(
+            u, filt_epic_names, filt_rel_prefixes, filt_card_uids, filt_only_card_ids
+        ):
+            return True
+        return False
+
     raw_hist = list(report.get("history") or [])
-    if exclude_private:
-        raw_hist = [
-            dict(entry)
-            for entry in raw_hist
-            if isinstance(entry, Mapping)
-            and not _is_autopilot_record_private(
-                entry,
-                private_epic_names,
-                private_rel_prefixes,
-                private_card_uids,
-                private_only_card_ids,
+    if need_ap_filter:
+        filtered_hist: list[dict[str, Any]] = []
+        for entry in raw_hist:
+            if not isinstance(entry, Mapping):
+                continue
+            if _record_is_filtered(entry):
+                _collect_dropped_from_blocker(entry)
+                continue
+            e_copy = dict(entry)
+            if isinstance(e_copy.get("blockers"), list):
+                kept_hb: list[Any] = []
+                for hb in e_copy["blockers"]:
+                    if isinstance(hb, Mapping) and (
+                        _record_is_filtered(hb)
+                        or _text_mentions_out_of_scope_card(
+                            hb.get("reason"), filt_epic_names, filt_rel_prefixes, filt_card_uids, filt_only_card_ids
+                        )
+                    ):
+                        _collect_dropped_from_blocker(hb)
+                        continue
+                    kept_hb.append(hb)
+                e_copy["blockers"] = kept_hb
+            if isinstance(e_copy.get("what_succeeded"), list):
+                kept_ws: list[Any] = []
+                for ws_item in e_copy["what_succeeded"]:
+                    if _uid_is_filtered(ws_item):
+                        ws_s = str(ws_item).strip()
+                        if len(ws_s) >= 4:
+                            dropped_terms.append(ws_s)
+                        continue
+                    kept_ws.append(ws_item)
+                e_copy["what_succeeded"] = kept_ws
+            if isinstance(e_copy.get("quarantined_cards"), list):
+                e_copy["quarantined_cards"] = [
+                    qc for qc in e_copy["quarantined_cards"] if not _uid_is_filtered(qc)
+                ]
+            filtered_hist.append(e_copy)
+        raw_hist = filtered_hist
+
+    # Collect dropped terms from top-level blockers / what_succeeded before scrubbing summary/markdown.
+    blockers_pre = list(report.get("blockers") or [])
+    kept_blockers_pre: list[Mapping[str, Any]] = []
+    for blk in blockers_pre:
+        if not isinstance(blk, Mapping):
+            continue
+        if need_ap_filter and (
+            _record_is_filtered(blk)
+            or _text_mentions_out_of_scope_card(
+                blk.get("reason"), filt_epic_names, filt_rel_prefixes, filt_card_uids, filt_only_card_ids
             )
-        ]
+        ):
+            _collect_dropped_from_blocker(blk)
+            continue
+        kept_blockers_pre.append(blk)
+
+    what_succeeded_pre: list[str] = []
+    for uid in report.get("what_succeeded") or []:
+        u_s = str(uid or "").strip()
+        if not u_s:
+            continue
+        if need_ap_filter and _uid_is_filtered(u_s):
+            if len(u_s) >= 4:
+                dropped_terms.append(u_s)
+            continue
+        what_succeeded_pre.append(u_s)
+
+    extra_scrub_terms = list(dict.fromkeys([*filt_card_uids, *filt_only_card_ids, *dropped_terms]))
 
     def _scrub_val(val: Any) -> str:
         if val is None:
             return ""
         s = str(val)
-        if exclude_private:
-            s = _scrub_private_refs(s, server.repo_root, private_epic_names, private_rel_prefixes)
+        if need_ap_filter:
+            s = _scrub_private_refs(
+                s,
+                server.repo_root,
+                filt_epic_names,
+                filt_rel_prefixes,
+                extra_terms=extra_scrub_terms,
+            )
         return s
+
+    def _filter_md_lines(md_val: Any) -> str:
+        if md_val is None:
+            return ""
+        txt = str(md_val)
+        if not need_ap_filter:
+            return txt
+        kept_lines = [
+            line
+            for line in txt.splitlines()
+            if not _text_mentions_out_of_scope_card(
+                line,
+                filt_epic_names,
+                filt_rel_prefixes,
+                filt_card_uids,
+                filt_only_card_ids,
+                extra_terms=dropped_terms,
+            )
+        ]
+        return _scrub_val("\n".join(kept_lines))
 
     is_multi_user = bool(sec_ctx.get("multi_user"))
     local_handle = sec_ctx.get("local_handle") or None
@@ -7814,17 +8493,7 @@ def _tool_autopilot_report(server: "EosMcpServer", args: dict[str, Any]) -> dict
             )
 
     blockers_out: list[dict[str, Any]] = []
-    for blk in report.get("blockers") or []:
-        if not isinstance(blk, Mapping):
-            continue
-        if exclude_private and _is_autopilot_record_private(
-            blk,
-            private_epic_names,
-            private_rel_prefixes,
-            private_card_uids,
-            private_only_card_ids,
-        ):
-            continue
+    for blk in kept_blockers_pre:
         b_row = dict(blk)
         b_author = str(b_row.get("actor") or b_row.get("author") or top_author)
         b_tier = _trust_tier_for(b_author)
@@ -7844,29 +8513,34 @@ def _tool_autopilot_report(server: "EosMcpServer", args: dict[str, Any]) -> dict
             h_row["question_for_human"] = _maybe_fence(
                 h_row["question_for_human"], author=h_author, tier=h_tier
             )
+        if h_row.get("summary_one_liner"):
+            h_row["summary_one_liner"] = _maybe_fence(
+                h_row["summary_one_liner"], author=h_author, tier=h_tier
+            )
+        if h_row.get("status_markdown"):
+            h_row["status_markdown"] = _maybe_fence(
+                _filter_md_lines(h_row["status_markdown"]), author=h_author, tier=h_tier
+            )
         if isinstance(h_row.get("why_stopped"), Mapping) and h_row["why_stopped"].get("summary"):
             ws_copy = dict(h_row["why_stopped"])
             ws_copy["summary"] = _maybe_fence(ws_copy["summary"], author=h_author, tier=h_tier)
             h_row["why_stopped"] = ws_copy
+        if isinstance(h_row.get("blockers"), list):
+            hb_out: list[Any] = []
+            for hb in h_row["blockers"]:
+                if isinstance(hb, Mapping):
+                    hb_row = dict(hb)
+                    if hb_row.get("reason"):
+                        hb_row["reason"] = _maybe_fence(hb_row["reason"], author=h_author, tier=h_tier)
+                    hb_out.append(hb_row)
+                else:
+                    hb_out.append(hb)
+            h_row["blockers"] = hb_out
         if is_multi_user and h_tier != "local_self":
             h_row["peer_cannot_authorize_execution"] = True
         history_out.append(h_row)
 
-    what_succeeded_out = [
-        _scrub_val(uid)
-        for uid in (report.get("what_succeeded") or [])
-        if str(uid or "").strip()
-        and (
-            not exclude_private
-            or not _is_autopilot_record_private(
-                {"card_uid": str(uid)},
-                private_epic_names,
-                private_rel_prefixes,
-                private_card_uids,
-                private_only_card_ids,
-            )
-        )
-    ]
+    what_succeeded_out = [_scrub_val(uid) for uid in what_succeeded_pre]
 
     summary_one_liner_out = _maybe_fence(
         report.get("summary_one_liner") or "", author=top_author, tier=top_tier
@@ -7876,7 +8550,7 @@ def _tool_autopilot_report(server: "EosMcpServer", args: dict[str, Any]) -> dict
     )
     resume_out = _scrub_val(report.get("resume_command")) if report.get("resume_command") else None
     status_md_out = (
-        _maybe_fence(report.get("status_markdown"), author=top_author, tier=top_tier)
+        _maybe_fence(_filter_md_lines(report.get("status_markdown")), author=top_author, tier=top_tier)
         if include_markdown
         else None
     )
@@ -7938,7 +8612,15 @@ def _resolve_reflex_epic_scope(
             )
         if matched_priv is not None:
             return matched_priv
-    ep, _ = _resolve_epic_and_card(server.repo_root, epic_arg)
+    ep, _ = _resolve_epic_and_card(
+        server.repo_root,
+        epic_arg,
+        viewer=_resolve_server_viewer(
+            server,
+            {"exclude_private": exclude_private},
+            multi_user=_security_context(server.repo_root)["multi_user"],
+        ),
+    )
     if exclude_private and cns_privacy.is_epic_in_private_stream(server.repo_root, ep.root):
         raise cns_privacy.PrivacyPolicyError(
             f"Epic {ep.name!r} belongs to a private stream and cannot be inspected with exclude_private=True",
@@ -8524,7 +9206,7 @@ def _tool_intake_reply_draft(server: "EosMcpServer", args: dict[str, Any]) -> di
     if not raw_card:
         raise ValueError("card_id must not be empty")
     if args.get("epic"):
-        ep, cid = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=raw_card)
+        ep, cid = _resolve_server_epic_and_card(server, args, args.get("epic"), card_id=raw_card)
         assert cid is not None
         card_ref = f"{ep.name}/{cid}"
     else:
@@ -8551,12 +9233,14 @@ def _load_optional_card_dict_for_mandate(
     *,
     card_id: str | None,
     epic_arg: str | None,
+    args: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     if not card_id:
         return None
-    ep, cid = _resolve_epic_and_card(server.repo_root, epic_arg, card_id=card_id)
-    assert cid is not None
     sec_ctx = _security_context(server.repo_root)
+    eff_viewer = _resolve_server_viewer(server, args or {}, multi_user=sec_ctx["multi_user"])
+    ep, cid = _resolve_epic_and_card(server.repo_root, epic_arg, card_id=card_id, viewer=eff_viewer)
+    assert cid is not None
     if sec_ctx["multi_user"] and cns_privacy.is_epic_in_private_stream(server.repo_root, ep.root):
         raise cns_privacy.PrivacyPolicyError(
             f"Epic {ep.name!r} is private and cannot be inspected in multi_user mode",
@@ -8602,6 +9286,7 @@ def _tool_mandate_decide(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
         server,
         card_id=str(args.get("card_id") or "").strip() or None,
         epic_arg=str(args.get("epic") or "").strip() or None,
+        args=args,
     )
     stage_eval = cns_mandates.evaluate_dispute_stage(
         server.repo_root,
@@ -8681,6 +9366,7 @@ def _tool_mandate_cosign(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
         server,
         card_id=raw_card,
         epic_arg=str(args.get("epic") or "").strip() or None,
+        args=args,
     )
     if card_dict is not None:
         c_agent = str(card_dict.get("agent") or "").strip()
@@ -8946,7 +9632,7 @@ def _tool_knowledge_flag(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
     if raw_cid is not None and not str(raw_cid).strip().upper().startswith("KFL-"):
         raise ValueError("cns_knowledge_flag card_id must start with 'KFL-'")
 
-    ep, card_id = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=raw_cid)
+    ep, card_id = _resolve_server_epic_and_card(server, args, args.get("epic"), card_id=raw_cid)
     eff_viewer_kf = _enforce_epic_viewer_access(server, ep, args, op_label="knowledge flag")
     _check_new_card_pause_gate(server.repo_root, f"create knowledge flag {card_id or 'KFL'}")
 
@@ -8997,7 +9683,7 @@ def _tool_knowledge_flag(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
     target_quarantined = False
     target_card = str(args.get("target_card") or "").strip() or None
     if target_card:
-        _, tgt_cid = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=target_card)
+        _, tgt_cid = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=target_card, viewer=eff_viewer_kf)
         if tgt_cid:
             _enforce_card_lifecycle_privacy(server, ep, tgt_cid, args)
             t_path = ep.work / f"{tgt_cid}.md"
@@ -9132,7 +9818,7 @@ def _tool_knowledge_flag(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
 
 
 def _tool_request_human_permission(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
-    ep, card_id = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=args["card_id"])
+    ep, card_id = _resolve_server_epic_and_card(server, args, args.get("epic"), card_id=args["card_id"])
     assert card_id is not None
     _enforce_card_lifecycle_privacy(server, ep, card_id, args)
     awaiting_kind = str(args.get("awaiting_kind") or "").strip().lower()
@@ -9237,7 +9923,7 @@ def _enforce_card_lifecycle_privacy(
 
 
 def _tool_card_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
-    ep, card_id = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=args["card_id"])
+    ep, card_id = _resolve_server_epic_and_card(server, args, args.get("epic"), card_id=args["card_id"])
     assert card_id is not None
     _enforce_card_lifecycle_privacy(server, ep, card_id, args)
     target_status = str(args.get("status") or "").strip().lower()
@@ -9326,7 +10012,7 @@ def _tool_card_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
 
 
 def _tool_card_archive(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
-    ep, card_id = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=args["card_id"])
+    ep, card_id = _resolve_server_epic_and_card(server, args, args.get("epic"), card_id=args["card_id"])
     assert card_id is not None
     _enforce_card_lifecycle_privacy(server, ep, card_id, args)
     actor = _scrub_mcp_lifecycle_actor(server.agent)
@@ -9342,7 +10028,7 @@ def _tool_card_archive(server: "EosMcpServer", args: dict[str, Any]) -> dict[str
 
 
 def _tool_card_unarchive(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
-    ep, card_id = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=args["card_id"])
+    ep, card_id = _resolve_server_epic_and_card(server, args, args.get("epic"), card_id=args["card_id"])
     assert card_id is not None
     _enforce_card_lifecycle_privacy(server, ep, card_id, args)
     actor = _scrub_mcp_lifecycle_actor(server.agent)
@@ -9357,7 +10043,7 @@ def _tool_card_unarchive(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
 
 
 def _tool_card_trash(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
-    ep, card_id = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=args["card_id"])
+    ep, card_id = _resolve_server_epic_and_card(server, args, args.get("epic"), card_id=args["card_id"])
     assert card_id is not None
     _enforce_card_lifecycle_privacy(server, ep, card_id, args)
     actor = _scrub_mcp_lifecycle_actor(server.agent)
@@ -9373,7 +10059,7 @@ def _tool_card_trash(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, 
 
 
 def _tool_card_restore(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
-    ep, card_id = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=args["card_id"])
+    ep, card_id = _resolve_server_epic_and_card(server, args, args.get("epic"), card_id=args["card_id"])
     assert card_id is not None
     _enforce_card_lifecycle_privacy(server, ep, card_id, args)
     actor = _scrub_mcp_lifecycle_actor(server.agent)
@@ -9392,7 +10078,7 @@ def _tool_email_draft_outbound(server: "EosMcpServer", args: dict[str, Any]) -> 
     card_ref = str(args.get("card_id") or "").strip()
     if card_ref and exclude_private:
         try:
-            ep, cid = _resolve_epic_and_card(server.repo_root, None, card_id=card_ref)
+            ep, cid = _resolve_server_epic_and_card(server, args, None, card_id=card_ref)
             if cid is not None:
                 _enforce_card_lifecycle_privacy(server, ep, cid, {"exclude_private": True})
         except cns_privacy.PrivacyPolicyError:
@@ -9514,7 +10200,7 @@ def _tool_workflow_plan(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
     eff_viewer_wf = _resolve_server_viewer(server, args, multi_user=sec_ctx_wf["multi_user"])
     ep = None
     if args.get("epic"):
-        ep, _ = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=None)
+        ep, _ = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=None, viewer=eff_viewer_wf)
         if ep is not None:
             eff_viewer_wf = _enforce_epic_viewer_access(server, ep, args, op_label="workflow plan")
     raw_vars = args.get("variables")
@@ -9719,7 +10405,7 @@ def _tool_bulk_preview(server: "EosMcpServer", args: dict[str, Any]) -> dict[str
                 raise cns_privacy.PrivacyPolicyError(
                     f"Access to private epic {epic_arg!r} is blocked under MCP profile={server.profile!r}."
                 )
-            ep_chk, _ = _resolve_epic_and_card(server.repo_root, epic_arg.strip(), card_id=None)
+            ep_chk, _ = _resolve_epic_and_card(server.repo_root, epic_arg.strip(), card_id=None, viewer=eff_viewer)
             if ep_chk is not None and cns_privacy.is_epic_in_private_stream(server.repo_root, ep_chk.root):
                 raise cns_privacy.PrivacyPolicyError(
                     f"Access to private epic {ep_chk.name!r} is blocked under MCP profile={server.profile!r}."
@@ -12379,7 +13065,7 @@ class CnsMcpServer:
                 ep_root_arg: Path | None = None
                 if isinstance(raw_ep_arg, str) and raw_ep_arg.strip():
                     try:
-                        resolved_ep, _ = _resolve_epic_and_card(self.repo_root, raw_ep_arg.strip())
+                        resolved_ep, _ = _resolve_server_epic_and_card(self, arguments, raw_ep_arg.strip())
                         ep_root_arg = resolved_ep.root
                     except Exception:  # noqa: BLE001
                         ep_root_arg = None
