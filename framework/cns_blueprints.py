@@ -1770,6 +1770,224 @@ def _card_scope_from_meta(parsed_fm: dict[str, Any]) -> str:
     )
 
 
+_LOCAL_PRIVATE_EPIC_PREFIXES: tuple[str, ...] = (
+    ".cns-local/",
+    ".eos-local/",
+    ".cns-board/",
+    ".eos-board/",
+    ".cns-chat/",
+    ".eos-chat/",
+    "internal/private/",
+)
+
+
+def _clamp_scope(base_scope: str, floor_scope: str) -> str:
+    """Monotonically clamp ``base_scope`` against ``floor_scope`` (local_private > isolated > repo_private > public)."""
+    cs = _storage_spi()
+    base = cs.normalize_scope_id(base_scope)
+    floor = cs.normalize_scope_id(floor_scope)
+    if base == cs.SCOPE_LOCAL_PRIVATE or floor == cs.SCOPE_LOCAL_PRIVATE:
+        return cs.SCOPE_LOCAL_PRIVATE
+    core_low = (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE)
+    base_iso = base not in core_low
+    floor_iso = floor not in core_low
+    if base_iso and floor_iso:
+        if base == floor:
+            return base
+        if cs.DEFAULT_SCOPE_LATTICE.leq(base, floor):
+            return floor
+        if cs.DEFAULT_SCOPE_LATTICE.leq(floor, base):
+            return base
+        return cs.SCOPE_LOCAL_PRIVATE
+    if floor_iso:
+        return floor
+    if base_iso:
+        return base
+    if base == cs.SCOPE_REPO_PRIVATE or floor == cs.SCOPE_REPO_PRIVATE:
+        return cs.SCOPE_REPO_PRIVATE
+    return cs.SCOPE_PUBLIC
+
+
+def _stream_entry_scope(entry: dict[str, Any]) -> str:
+    try:
+        import streams as _streams_mod
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import streams as _streams_mod  # type: ignore[no-redef]
+    raw_vis = entry.get("_normalized_visibility")
+    if raw_vis is None:
+        raw_vis = entry.get("visibility")
+    is_priv = (
+        _is_truthy_flag(entry.get("private"))
+        or _is_truthy_flag(entry.get("is_private"))
+        or _is_truthy_flag(entry.get("local_private"))
+    )
+    return _streams_mod._derive_item_scope_id(
+        explicit_scope=entry.get("scope_id"),
+        visibility=raw_vis,
+        is_private=is_priv,
+    )
+
+
+def _derive_epic_effective_scope(
+    epic: Any,
+    epic_mod: Any,
+    *,
+    repo_root: Path,
+    eff_store: Any,
+) -> str:
+    """Compute target epic's fail-closed effective scope from path, EPIC.md, and owning stream."""
+    cs = _storage_spi()
+    rr = Path(repo_root).expanduser().resolve()
+    ep_rel = _epic_rel_posix(epic, rr).replace("\\", "/").lstrip("/")
+    while ep_rel.startswith("./"):
+        ep_rel = ep_rel[2:]
+    ep_low = ep_rel.lower()
+    for pref in _LOCAL_PRIVATE_EPIC_PREFIXES:
+        if ep_low == pref.rstrip("/") or ep_low.startswith(pref):
+            return cs.SCOPE_LOCAL_PRIVATE
+
+    ep_scope = cs.SCOPE_PUBLIC
+    try:
+        eff_policy = cns_privacy.load_privacy_policy(rr)
+        if cns_privacy._is_under_private_storage(epic.root, rr, eff_policy):
+            return cs.SCOPE_LOCAL_PRIVATE
+    except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+        return cs.SCOPE_LOCAL_PRIVATE
+    except Exception:
+        pass
+
+    cli_viewer = cs.ViewerContext.local_cli()
+    is_non_posix = not eff_store.capabilities().posix_path_backed
+    mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
+    backend_id = eff_store.capabilities().backend_id
+
+    def _clamp_from_epic_md(raw_text: str) -> None:
+        nonlocal ep_scope
+        fm_text, _body, _line = epic_mod.split_front_matter(raw_text)
+        if fm_text is None or not str(fm_text).strip():
+            return
+        try:
+            parsed_ep_fm = cns_config.yaml_safe_load(fm_text)
+        except Exception:
+            ep_scope = cs.SCOPE_LOCAL_PRIVATE
+            return
+        if parsed_ep_fm is None:
+            return
+        if not isinstance(parsed_ep_fm, dict):
+            ep_scope = cs.SCOPE_LOCAL_PRIVATE
+            return
+        ep_scope = _clamp_scope(ep_scope, _card_scope_from_meta(parsed_ep_fm))
+
+    if is_non_posix:
+        for meta_dir in ("_cns", "_eos"):
+            ep_md_key = f"{ep_rel}/{meta_dir}/EPIC.md" if ep_rel else f"{meta_dir}/EPIC.md"
+            ep_ref = cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=ep_md_key)
+            try:
+                raw_ep = cs.unwrap_readable(eff_store.read(ep_ref, viewer=cli_viewer)).as_text()
+            except cs.ArtifactNotFoundError:
+                continue
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                return cs.SCOPE_LOCAL_PRIVATE
+            _clamp_from_epic_md(raw_ep)
+            if ep_scope == cs.SCOPE_LOCAL_PRIVATE:
+                return ep_scope
+
+    for meta_dir in ("_cns", "_eos"):
+        cand_md = Path(epic.root) / meta_dir / "EPIC.md"
+        if cand_md.is_symlink():
+            return cs.SCOPE_LOCAL_PRIVATE
+        if cand_md.is_file():
+            resolved_md = cand_md.resolve()
+            if resolved_md.is_relative_to(rr):
+                posix_store = _git_plain_store_cls()(rr)
+                posix_root = rr
+            else:
+                posix_store = _git_plain_store_cls()(
+                    resolved_md.parent,
+                    default_scope=cs.SCOPE_LOCAL_PRIVATE,
+                )
+                posix_root = resolved_md.parent
+            try:
+                raw_ep = _read_text_spi(resolved_md, root_dir=posix_root, store=posix_store, viewer=cli_viewer)
+            except cs.ArtifactNotFoundError:
+                continue
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                return cs.SCOPE_LOCAL_PRIVATE
+            _clamp_from_epic_md(raw_ep)
+            if ep_scope == cs.SCOPE_LOCAL_PRIVATE:
+                return ep_scope
+
+    try:
+        configured_streams = cns_privacy._load_all_configured_streams(rr)
+        stream_obj = cns_privacy._resolve_stream_for_epic(epic.root, rr, configured_streams)
+        if stream_obj is not None:
+            ep_scope = _clamp_scope(ep_scope, _stream_entry_scope(stream_obj))
+            if ep_scope == cs.SCOPE_LOCAL_PRIVATE:
+                return ep_scope
+    except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+        return cs.SCOPE_LOCAL_PRIVATE
+    except Exception:
+        pass
+
+    if is_non_posix:
+        store_streams: list[dict[str, Any]] = []
+        store_stream_cands: tuple[tuple[str, bool], ...] = (
+            ("cns/cns_repo_config.yaml", False),
+            ("eos/cns_repo_config.yaml", False),
+            ("eos/eos_repo_config.yaml", False),
+            ("cns/cns_local_streams.yaml", True),
+            ("eos/cns_local_streams.yaml", True),
+            ("eos/eos_local_streams.yaml", True),
+            (".cns-local/cns_local_streams.yaml", True),
+            (".cns-local/eos_local_streams.yaml", True),
+            (".eos-local/cns_local_streams.yaml", True),
+            (".eos-local/eos_local_streams.yaml", True),
+        )
+        for rel_cfg, default_priv in store_stream_cands:
+            cfg_ref = cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel_cfg)
+            try:
+                raw_cfg = cs.unwrap_readable(eff_store.read(cfg_ref, viewer=cli_viewer)).as_text()
+            except cs.ArtifactNotFoundError:
+                continue
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                return cs.SCOPE_LOCAL_PRIVATE
+            try:
+                loaded_cfg = cns_config.yaml_safe_load(raw_cfg)
+            except Exception:
+                return cs.SCOPE_LOCAL_PRIVATE
+            if not isinstance(loaded_cfg, dict):
+                continue
+            raw_list = loaded_cfg.get("streams")
+            if not isinstance(raw_list, list):
+                continue
+            for item in raw_list:
+                if not isinstance(item, dict):
+                    continue
+                norm_item = dict(item)
+                if "visibility" in norm_item and norm_item["visibility"] is not None:
+                    norm_item["_normalized_visibility"] = cns_privacy.normalize_visibility_fail_closed(
+                        norm_item["visibility"],
+                        context=f"configured stream {str(norm_item.get('id') or '<unnamed>')!r}",
+                    )
+                    if "private" not in norm_item:
+                        norm_item["private"] = norm_item["_normalized_visibility"] == "local_private"
+                elif "private" not in norm_item and default_priv:
+                    norm_item["private"] = True
+                    norm_item["_normalized_visibility"] = "local_private"
+                elif _is_truthy_flag(norm_item.get("private")):
+                    norm_item["_normalized_visibility"] = "local_private"
+                store_streams.append(norm_item)
+        if store_streams:
+            try:
+                s_obj = cns_privacy._resolve_stream_for_epic(epic.root, rr, store_streams)
+            except Exception:
+                return cs.SCOPE_LOCAL_PRIVATE
+            if s_obj is not None:
+                ep_scope = _clamp_scope(ep_scope, _stream_entry_scope(s_obj))
+
+    return ep_scope
+
+
 def _write_plan_atomically(
     epic: Any,
     epic_mod: Any,
@@ -1795,6 +2013,9 @@ def _write_plan_atomically(
     else:
         eff_store = cs.StoreRegistry.for_repo(repo_root).get_provider(cs.DEFAULT_MOUNT)
     is_non_posix = not eff_store.capabilities().posix_path_backed
+    ep_scope = _derive_epic_effective_scope(
+        epic, epic_mod, repo_root=repo_root, eff_store=eff_store
+    )
 
     if lease_provider is not None:
         mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
@@ -1858,7 +2079,7 @@ def _write_plan_atomically(
                         "hits": priv06_hits,
                     },
                 )
-            card_scope = _card_scope_from_meta(parsed_fm)
+            card_scope = _clamp_scope(_card_scope_from_meta(parsed_fm), ep_scope)
             staged.append((dest, dest_ref, md_text, c, card_scope))
 
         if not is_non_posix:

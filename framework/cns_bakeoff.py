@@ -418,7 +418,50 @@ DEFAULT_BAKEOFF_RUBRIC = RubricSpec(
 )
 
 
-def load_rubric_spec(source: RubricSpec | Mapping[str, Any] | Path | str) -> RubricSpec:
+def _git_plain_store_cls() -> Any:
+    """Return ``GitPlainStore`` class for reading local POSIX disk files under non-POSIX stores."""
+    try:
+        from cns_storage_git import GitPlainStore
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from .cns_storage_git import GitPlainStore  # type: ignore[no-redef]
+    return GitPlainStore
+
+
+def _find_enclosing_repo_root(target: Path) -> Path | None:
+    """Return nearest enclosing repo root for ``target``, or ``None`` if outside any repo."""
+    for cand in (target.parent, *target.parent.parents):
+        if (
+            (cand / "cns" / "cns_repo_config.yaml").is_file()
+            or (cand / "eos" / "cns_repo_config.yaml").is_file()
+            or (cand / "eos" / "eos_repo_config.yaml").is_file()
+            or (cand / ".cns-local").is_dir()
+            or (cand / ".eos-local").is_dir()
+            or (cand / ".git").exists()
+        ):
+            return cand
+    return None
+
+
+def _is_private_outside_repo_path(target: Path) -> bool:
+    """Return True if an outside-repo POSIX path sits inside a private dotdir or folder."""
+    if "/internal/private/" in target.as_posix().lower():
+        return True
+    for idx, part in enumerate(target.parts):
+        low = part.lower()
+        if low in (".cns", ".eos") or low.startswith((".cns-", ".eos-")):
+            return True
+        # Ignore macOS top-level /private/{var,tmp,...} system symlink prefix.
+        if low == "private" and idx > 1:
+            return True
+    return False
+
+
+def load_rubric_spec(
+    source: RubricSpec | Mapping[str, Any] | Path | str,
+    *,
+    repo_root: Path | None = None,
+    viewer: Any = None,
+) -> RubricSpec:
     """Load a declarative :class:`RubricSpec` from an object, mapping, or symlink-checked JSON/YAML file."""
     if isinstance(source, RubricSpec):
         return source
@@ -430,7 +473,31 @@ def load_rubric_spec(source: RubricSpec | Mapping[str, Any] | Path | str) -> Rub
             raise RubricError(f"Refusing symlinked rubric file: {p}")
         if not p.is_file():
             raise RubricError(f"Rubric file not found: {p}")
-        raw_text = _spi_read_text(p, repo_root=p.parent)
+        cs = _storage_spi()
+        eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+        resolved_p = p.resolve()
+        eff_root: Path | None = None
+        if repo_root is not None:
+            rr = Path(repo_root).expanduser().resolve()
+            if resolved_p.is_relative_to(rr):
+                eff_root = rr
+        if eff_root is None:
+            found_root = _find_enclosing_repo_root(resolved_p)
+            if found_root is not None and resolved_p.is_relative_to(found_root):
+                eff_root = found_root
+        if eff_root is not None:
+            posix_store = _git_plain_store_cls()(eff_root)
+            posix_root = eff_root
+        elif _is_private_outside_repo_path(resolved_p):
+            posix_store = _git_plain_store_cls()(
+                resolved_p.parent,
+                default_scope=cs.SCOPE_LOCAL_PRIVATE,
+            )
+            posix_root = resolved_p.parent
+        else:
+            posix_store = _git_plain_store_cls()(resolved_p.parent)
+            posix_root = resolved_p.parent
+        raw_text = _spi_read_text(resolved_p, repo_root=posix_root, store=posix_store, viewer=eff_viewer)
         if p.suffix.lower() == ".json":
             loaded = json.loads(raw_text)
         else:
@@ -1502,7 +1569,11 @@ def _collect_attempt_diff_stats(
                     if cand.is_file() and not cand.is_symlink():
                         cs = _storage_spi()
                         try:
-                            data = _spi_read_bytes(cand, repo_root=wt_path)
+                            data = _spi_read_bytes(
+                                cand,
+                                repo_root=wt_path,
+                                store=_git_plain_store_cls()(wt_path),
+                            )
                             if b"\x00" not in data[:4096]:
                                 lines_added += len(data.decode("utf-8", errors="replace").splitlines())
                         except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
@@ -1531,7 +1602,11 @@ def _read_artifact_text(
         if cand.is_file() and not cand.is_symlink():
             resolved = _realpath_path(cand)
             if resolved.is_relative_to(_realpath_path(wt_path)):
-                raw_bytes = _spi_read_bytes(resolved, repo_root=wt_path)
+                raw_bytes = _spi_read_bytes(
+                    resolved,
+                    repo_root=wt_path,
+                    store=_git_plain_store_cls()(wt_path),
+                )
                 return raw_bytes.decode("utf-8", errors="replace"), raw_bytes
         return None, None
     proc = _run_git(primary, ["show", f"{head_sha}:{rel_path}"], text=False)

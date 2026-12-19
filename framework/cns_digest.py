@@ -91,6 +91,15 @@ def _read_text_spi(
     return readable.as_bytes().decode("utf-8", errors=errors)
 
 
+def _git_plain_store_cls() -> Any:
+    """Return ``GitPlainStore`` class for reading local POSIX disk files under non-POSIX stores."""
+    try:
+        from cns_storage_git import GitPlainStore
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from .cns_storage_git import GitPlainStore  # type: ignore[no-redef]
+    return GitPlainStore
+
+
 def _is_non_posix_store(store: Any = None, repo_root: Path | None = None) -> bool:
     if store is None:
         if repo_root is None:
@@ -330,6 +339,7 @@ def _collect_private_stream_prefixes(
         eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
         mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
         backend_id = eff_store.capabilities().backend_id
+        posix_store: Any = None
         for rel in rel_cands:
             ref = cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel)
             try:
@@ -345,6 +355,24 @@ def _collect_private_stream_prefixes(
                 doc = None
             if isinstance(doc, Mapping):
                 _ingest_streams(doc.get("streams"), default_private=True)
+
+            cand = repo_root / rel
+            if cand.is_file() and not cand.is_symlink():
+                if posix_store is None:
+                    posix_store = _git_plain_store_cls()(repo_root)
+                try:
+                    raw_text = _read_text_spi(cand, repo_root=repo_root, store=posix_store, viewer=eff_viewer, errors="replace")
+                    doc = cns_config.yaml_safe_load(raw_text)
+                except cs.ArtifactNotFoundError:
+                    doc = None
+                except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                    raise
+                except cs.StorageError:
+                    raise
+                except Exception:
+                    doc = None
+                if isinstance(doc, Mapping):
+                    _ingest_streams(doc.get("streams"), default_private=True)
     else:
         for rel in rel_cands:
             cand = repo_root / rel
