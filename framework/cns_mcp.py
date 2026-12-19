@@ -9455,6 +9455,12 @@ def _tool_backlog_hygiene(server: "EosMcpServer", args: dict[str, Any]) -> dict[
 
     exclude_private, _gate_verdict, sec_ctx = _resolve_mcp_exclude_private(server, args)
     eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    explicit_excl = _resolve_exclude_private_req(server, args)
+    has_non_public_scope = (not eff_viewer.is_static_export) and any(
+        s != "public" for s in eff_viewer.visible
+    )
+    call_exclude_private = bool(explicit_excl or (not has_non_public_scope))
+    call_include_private = bool(args.get("include_private", False)) and (not call_exclude_private)
     epic_filter = str(args.get("epic") or "").strip() or None
     if exclude_private and epic_filter:
         priv_ids, priv_rels, _ = _collect_private_epic_scope(server.repo_root)
@@ -9468,8 +9474,8 @@ def _tool_backlog_hygiene(server: "EosMcpServer", args: dict[str, Any]) -> dict[
         stale_days=int(args.get("stale_days", 90)),
         duplicate_threshold=float(args.get("duplicate_threshold", 0.55)),
         check_gherkin=bool(args.get("check_gherkin", False)),
-        exclude_private=exclude_private,
-        include_private=bool(args.get("include_private", False)) and (not exclude_private),
+        exclude_private=call_exclude_private,
+        include_private=call_include_private,
         epic_mod=epic_mod,
         viewer=eff_viewer,
     )
@@ -9486,6 +9492,11 @@ def _tool_next_batch(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, 
 
     exclude_private, _gate_verdict, sec_ctx = _resolve_mcp_exclude_private(server, args)
     eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    explicit_excl = _resolve_exclude_private_req(server, args)
+    has_non_public_scope = (not eff_viewer.is_static_export) and any(
+        s != "public" for s in eff_viewer.visible
+    )
+    call_exclude_private = bool(explicit_excl or (not has_non_public_scope))
     mode = str(args.get("mode") or "interactive").strip().lower()
     if mode not in ("interactive", "autopilot"):
         raise ValueError(f"mode must be 'interactive' or 'autopilot', got {mode!r}")
@@ -9499,7 +9510,7 @@ def _tool_next_batch(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, 
         server.repo_root,
         limit=limit,
         mode=mode,
-        exclude_private=exclude_private,
+        exclude_private=call_exclude_private,
         include_planned_epics=include_planned_epics,
         autopilot_tier2_allowed=autopilot_tier2_allowed,
         epic_mod=epic_mod,
@@ -9579,6 +9590,12 @@ def _tool_bulk_preview(server: "EosMcpServer", args: dict[str, Any]) -> dict[str
 
     exclude_private, _gate_verdict, sec_ctx = _resolve_mcp_exclude_private(server, args)
     eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    explicit_excl = _resolve_exclude_private_req(server, args)
+    has_non_public_scope = (not eff_viewer.is_static_export) and any(
+        s != "public" for s in eff_viewer.visible
+    )
+    call_exclude_private = bool(explicit_excl or (not has_non_public_scope))
+    call_include_private = bool(args.get("include_private", False)) and (not call_exclude_private)
     epic_arg = args.get("epic")
     epic_paths: list[str] | None = None
     if isinstance(epic_arg, str) and epic_arg.strip():
@@ -9598,7 +9615,7 @@ def _tool_bulk_preview(server: "EosMcpServer", args: dict[str, Any]) -> dict[str
         server.repo_root,
         epic_paths=epic_paths,
         all_epics=bool(args.get("all_epics", False)),
-        include_private=bool(args.get("include_private", False)) and (not exclude_private),
+        include_private=call_include_private,
         viewer=eff_viewer,
         ids=list(args.get("ids") or []),
         status_filter=args.get("status"),

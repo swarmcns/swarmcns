@@ -1266,7 +1266,7 @@ def run_bulk_card_operation(
             except ValueError:
                 skipped_private_count += 1
                 continue
-            if c_is_priv and not include_private:
+            if (c_is_lp or (c_is_priv and derived_scope != cs.SCOPE_REPO_PRIVATE)) and not include_private:
                 skipped_private_count += 1
                 continue
 
