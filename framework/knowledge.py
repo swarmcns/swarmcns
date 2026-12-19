@@ -642,6 +642,21 @@ def _epic_scope_for_coverage(
         ep_scope = _narrow_epic_scope_with_sidecar(
             real_root, ep, ep_rel, ep_scope, sidecar_scope_map
         )
+    if ep_scope in ("public", "repo_private") and ep_fm:
+        try:
+            ep_pol_lp = bool(
+                cns_privacy.card_has_local_private_policy(
+                    ep_fm,
+                    root,
+                    epic_root=ep.root,
+                    policy=policy,
+                )
+            )
+        except Exception:  # noqa: BLE001 — fail closed on privacy policy check errors
+            ep_pol_lp = True
+        if ep_pol_lp:
+            ep_scope = "local_private"
+            ep_is_lp = True
     ep_priv = bool(ep_is_lp or ep_scope != "public")
     return ep_priv, ep_scope
 

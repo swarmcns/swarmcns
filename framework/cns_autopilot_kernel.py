@@ -8052,6 +8052,19 @@ def _filter_quarantined_cards_for_viewer(
                 )
                 if st_vis in ("repo_private", "tracked") and ep_sc == cs.SCOPE_PUBLIC:
                     ep_sc = cs.SCOPE_REPO_PRIVATE
+                if ep_sc in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE) and ep_meta:
+                    try:
+                        if cns_privacy.card_has_local_private_policy(
+                            ep_meta,
+                            repo_res,
+                            epic_root=ep.root,
+                            policy=policy,
+                        ):
+                            ep_sc = cs.SCOPE_LOCAL_PRIVATE
+                            ep_is_priv = True
+                    except Exception:  # noqa: BLE001 — fail closed on privacy policy check errors
+                        ep_sc = cs.SCOPE_LOCAL_PRIVATE
+                        ep_is_priv = True
                 ep_scopes_by_viewer[ep_ck] = (ep_is_priv, ep_sc)
         ep_is_lp, ep_scope = ep_scopes_by_viewer[ep_ck]
         if not eff_viewer.can_see(ep_scope):

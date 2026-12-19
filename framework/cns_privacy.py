@@ -1277,6 +1277,19 @@ def _path_has_tracked_or_staged_files(rel_path: str, tracked_or_staged: set[str]
     return sorted(f for f in tracked_or_staged if f == norm or f.startswith(prefix))
 
 
+def _is_valid_isolated_scope_id(value: str) -> bool:
+    """Validate an isolated ScopeId (``mount:*``/``tenant:*``/``stream:*``) via ``cns_storage``.
+
+    Lazy-imported so default ``git_plain`` CLI invocations avoid unnecessary startup imports
+    while keeping a single canonical validator (zero ``sqlite3``/``entry_points`` overhead).
+    """
+    try:
+        import cns_storage as _cs
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as _cs
+    return bool(_cs.is_valid_scope_id(value))
+
+
 def _explain_private_policy_match(
     *,
     visibility: str | None = None,
@@ -1359,9 +1372,7 @@ def _explain_private_policy_match(
             reasons.append(f"visibility 'repo_private' is blocked in {posture!r} posture")
         elif posture in ("public", "private_may_publish"):
             reasons.append(f"visibility 'repo_private' is blocked in {posture!r} posture")
-    elif vis_low.startswith(("mount:", "tenant:", "stream:")) and bool(
-        re.fullmatch(r"(?:mount|tenant|stream):[a-z0-9][a-z0-9._-]{0,63}", vis_low)
-    ):
+    elif vis_low.startswith(("mount:", "tenant:", "stream:")) and _is_valid_isolated_scope_id(vis_low):
         reasons.append(f"visibility is non-public ({vis_low!r})")
     elif eff_vis is not None and vis_low not in ("", "public", "tracked"):
         # Unrecognized (or non-string) visibility never classifies as public: clamp fail-closed.

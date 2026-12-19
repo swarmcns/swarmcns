@@ -1005,6 +1005,21 @@ def _resolve_epic_effective_scope(
             ep_scope = st_scope_raw
         elif ep_scope == "repo_private" and st_scope_raw not in ("public", "repo_private"):
             ep_scope = st_scope_raw
+    if ep_scope in ("public", "repo_private") and ep_meta:
+        try:
+            ep_pol_lp = bool(
+                cns_privacy.card_has_local_private_policy(
+                    ep_meta,
+                    repo_root,
+                    epic_root=getattr(epic, "root", None),
+                    policy=policy,
+                )
+            )
+        except Exception:  # noqa: BLE001 — fail closed on privacy policy check errors
+            ep_pol_lp = True
+        if ep_pol_lp:
+            ep_scope = "local_private"
+            ep_is_priv = True
     return ep_is_priv, ep_scope
 
 

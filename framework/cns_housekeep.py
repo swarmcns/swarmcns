@@ -598,8 +598,14 @@ def _resolve_epic_scope_id(
         return cs.SCOPE_LOCAL_PRIVATE
 
     ep_md: Path | None = None
+    ep_fm: dict[str, Any] | None = None
     for meta_name in ("_cns", "_eos"):
-        cand = ep_dir / meta_name / "EPIC.md"
+        cand_dir = ep_dir / meta_name
+        if cand_dir.is_symlink():
+            return cs.SCOPE_LOCAL_PRIVATE
+        cand = cand_dir / "EPIC.md"
+        if cand.is_symlink():
+            return cs.SCOPE_LOCAL_PRIVATE
         if cand.is_file():
             ep_md = cand
             break
@@ -616,6 +622,18 @@ def _resolve_epic_scope_id(
                 rel_md = ""
             if rel_md and rel_md in scope_map:
                 ep_scope = _narrow_scope_id(ep_scope, scope_map[rel_md], cs)
+
+    if ep_scope in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE) and ep_fm:
+        try:
+            if cns_privacy.card_has_local_private_policy(
+                ep_fm,
+                root,
+                epic_root=ep_dir,
+                policy=policy,
+            ):
+                return cs.SCOPE_LOCAL_PRIVATE
+        except Exception:
+            return cs.SCOPE_LOCAL_PRIVATE
 
     try:
         if cns_privacy.is_epic_meta_private(ep_dir):
@@ -777,14 +795,40 @@ def _collect_private_scope(root: Path) -> tuple[set[str], list[str]]:
                 norm = rel_p.replace("\\", "/").strip("/")
                 if norm:
                     priv_rels.append(norm)
+        cs = _storage_spi()
         for ep_dir in cns_gc._discover_epic_dirs(root, include_private=True):
             try:
                 is_ep_priv = bool(
                     cns_privacy.is_epic_in_private_stream(root, ep_dir)
                     or cns_privacy.is_epic_meta_private(ep_dir)
                 )
+                if not is_ep_priv:
+                    ep_md: Path | None = None
+                    for meta_name in ("_cns", "_eos"):
+                        cand_dir = ep_dir / meta_name
+                        if cand_dir.is_symlink():
+                            is_ep_priv = True
+                            break
+                        cand = cand_dir / "EPIC.md"
+                        if cand.is_symlink():
+                            is_ep_priv = True
+                            break
+                        if cand.is_file():
+                            ep_md = cand
+                            break
+                    if not is_ep_priv and ep_md is not None:
+                        ep_fm, _ = cns_privacy._split_card_front_matter(ep_md)
+                        if ep_fm:
+                            ep_fm_sc = _scope_from_frontmatter(ep_fm, cs)
+                            if ep_fm_sc in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE) and cns_privacy.card_has_local_private_policy(
+                                ep_fm,
+                                root,
+                                epic_root=ep_dir,
+                                policy=policy,
+                            ):
+                                is_ep_priv = True
             except Exception:
-                is_ep_priv = False
+                is_ep_priv = True
             if is_ep_priv:
                 priv_ids.add(ep_dir.name)
                 try:

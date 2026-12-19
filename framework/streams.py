@@ -3058,11 +3058,14 @@ def collect_private_board_scope(
                 policy=policy,
                 repo_root=root,
             )
-            if c_matches_pol and c_scope_val == cs.SCOPE_PUBLIC:
+            if c_matches_pol and c_scope_val in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
                 c_is_lp = _eos_priv.card_has_local_private_policy(
                     cfm, root, epic_root=ep_res, policy=policy
                 )
-                c_scope_val = cs.SCOPE_LOCAL_PRIVATE if c_is_lp else cs.SCOPE_REPO_PRIVATE
+                if c_is_lp:
+                    c_scope_val = cs.SCOPE_LOCAL_PRIVATE
+                elif c_scope_val == cs.SCOPE_PUBLIC:
+                    c_scope_val = cs.SCOPE_REPO_PRIVATE
             if sc_scope:
                 c_scope_val = _cs_git._more_restrictive_scope(c_scope_val, c_sc_norm)
             c_eff_scope = _cs_git._more_restrictive_scope(ep_eff_scope, c_scope_val)

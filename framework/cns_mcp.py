@@ -1796,7 +1796,31 @@ def _collect_private_epic_scope(repo_root: Path) -> tuple[set[str], list[str], l
             _add_ep_dir(nep)
 
     for ep in _discover_repo_epics(resolved_root):
-        if cns_privacy.is_epic_in_private_stream(resolved_root, ep.root):
+        ep_is_priv = cns_privacy.is_epic_in_private_stream(resolved_root, ep.root)
+        if not ep_is_priv:
+            if _has_symlink_epic_meta_dir(ep.root) or _has_symlink_epic_md(ep):
+                ep_is_priv = True
+            else:
+                ep_md: Path | None = None
+                for meta_dir in ("_cns", "_eos"):
+                    cand = ep.root / meta_dir / "EPIC.md"
+                    if cand.is_file():
+                        ep_md = cand
+                        break
+                if ep_md is not None:
+                    try:
+                        ep_fm, _ = cns_privacy._split_card_front_matter(ep_md)
+                    except Exception:  # noqa: BLE001 — fail closed on unreadable EPIC.md
+                        ep_is_priv = True
+                        ep_fm = None
+                    if ep_fm:
+                        cs_mcp = streams_mod._storage_spi()
+                        ep_fm_sc = _item_scope_for_row(ep_fm, is_private=False)
+                        if ep_fm_sc in (cs_mcp.SCOPE_PUBLIC, cs_mcp.SCOPE_REPO_PRIVATE) and _card_has_local_private_policy(
+                            ep_fm, resolved_root, epic_root=ep.root
+                        ):
+                            ep_is_priv = True
+        if ep_is_priv:
             _add_ep_dir(ep.root)
             ep_id_attr = str(getattr(ep, "epic_id", "") or getattr(ep, "id", "") or "").strip()
             if ep_id_attr:
