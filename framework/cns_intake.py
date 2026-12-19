@@ -2207,12 +2207,13 @@ def _load_dedup_ids(
     viewer: Any = None,
 ) -> list[str]:
     cs = _storage_spi()
-    is_posix = _is_posix_store(store)
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    is_posix = _is_posix_store(eff_store)
     target: Path | str = _dedup_path(root) if is_posix else ".cns-local/inbox_dedup.json"
     if is_posix and not Path(target).is_file():
         return []
     try:
-        raw_text = _spi_read_text(target, repo_root=root, store=store, viewer=viewer)
+        raw_text = _spi_read_text(target, repo_root=root, store=eff_store, viewer=viewer)
     except (cs.ArtifactNotFoundError, OSError):
         return []
     try:
@@ -2231,46 +2232,65 @@ def _save_dedup_ids(
     store: Any = None,
 ) -> None:
     cs = _storage_spi()
-    target: Path | str = _dedup_path(root) if _is_posix_store(store) else ".cns-local/inbox_dedup.json"
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    target: Path | str = _dedup_path(root) if _is_posix_store(eff_store) else ".cns-local/inbox_dedup.json"
     bounded = ids[-DEFAULT_DEDUP_CAPACITY:]
     _spi_write_json(
         target,
         {"version": 1, "capacity": DEFAULT_DEDUP_CAPACITY, "ids": bounded},
         repo_root=root,
-        store=store,
+        store=eff_store,
         scope_id=cs.SCOPE_LOCAL_PRIVATE,
         mode=0o600,
     )
 
 
-def has_dedup_id(repo_root: Path | str, dedup_id: str) -> bool:
+def has_dedup_id(
+    repo_root: Path | str,
+    dedup_id: str,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+) -> bool:
     """Return True if ``dedup_id`` is already recorded in ``.cns-local/inbox_dedup.json`` (0 disk writes)."""
     clean_id = str(dedup_id or "").strip()
     if not clean_id:
         return False
     root = Path(repo_root).expanduser().resolve()
-    local_dir = cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local")
-    dedup_file = local_dir / "inbox_dedup.json"
-    if not dedup_file.exists() or dedup_file.is_symlink():
-        return False
-    return clean_id in _load_dedup_ids(root)
+    cs = _storage_spi()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    if _is_posix_store(eff_store):
+        local_dir = cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local")
+        dedup_file = local_dir / "inbox_dedup.json"
+        if not dedup_file.exists() or dedup_file.is_symlink():
+            return False
+    return clean_id in _load_dedup_ids(root, store=eff_store, viewer=viewer)
 
 
-def record_dedup_id(repo_root: Path | str, dedup_id: str) -> bool:
+def record_dedup_id(
+    repo_root: Path | str,
+    dedup_id: str,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+    leases: Any = None,
+) -> bool:
     """Atomically record ``dedup_id`` in ``0o600`` ``.cns-local/inbox_dedup.json``."""
     clean_id = str(dedup_id or "").strip()
     if not clean_id:
         return False
     root = Path(repo_root).expanduser().resolve()
+    cs = _storage_spi()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
     local_rel = cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local").relative_to(root)
     local_dir = _assert_safe_repo_subpath(root, local_rel, label=".cns-local")
     lock_path = _assert_safe_repo_subpath(root, local_dir / ".inbox_dedup.lock", label=".inbox_dedup.lock")
-    with _local_state_lock(lock_path):
-        ids = _load_dedup_ids(root)
+    with _local_state_lock(lock_path, repo_root=root, leases=leases, store=eff_store):
+        ids = _load_dedup_ids(root, store=eff_store, viewer=viewer)
         if clean_id in ids:
             return False
         ids.append(clean_id)
-        _save_dedup_ids(root, ids)
+        _save_dedup_ids(root, ids, store=eff_store)
     return True
 
 
@@ -4229,7 +4249,8 @@ def _read_drafts_doc_unlocked(
     viewer: Any = None,
 ) -> dict[str, Any]:
     cs = _storage_spi()
-    is_posix = _is_posix_store(store)
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    is_posix = _is_posix_store(eff_store)
     if is_posix:
         path = _drafts_store_path(root)
         if path.is_symlink():
@@ -4251,7 +4272,7 @@ def _read_drafts_doc_unlocked(
         target = ".cns-local/intake_reply_drafts.json"
         path = root / target
     try:
-        raw = _spi_read_text(target, repo_root=root, store=store, viewer=viewer)
+        raw = _spi_read_text(target, repo_root=root, store=eff_store, viewer=viewer)
     except cs.ArtifactNotFoundError:
         return {"version": 1, "next_seq": 1, "drafts": {}}
     except OSError as exc:
@@ -4645,6 +4666,9 @@ def send_intake_reply(
     transport_fn: Any = None,
     dry_run: bool = False,
     now_ts: float | None = None,
+    store: Any = None,
+    viewer: Any = None,
+    leases: Any = None,
 ) -> dict[str, Any]:
     """Gate and send a drafted reply through ``cns_v19_gates`` + ``cns_remote_transport``.
 
@@ -4659,15 +4683,19 @@ def send_intake_reply(
     if raw_root.is_symlink():
         raise IntakeValidationError(f"Refusing symlinked repo_root: {raw_root}")
     root = raw_root.resolve()
+    cs = _storage_spi()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    is_posix = _is_posix_store(eff_store)
 
     clean_draft_id = str(draft_id or "").strip()
     if not clean_draft_id or not _DRAFT_ID_RE.fullmatch(clean_draft_id):
         raise IntakeValidationError(f"Invalid draft_id {draft_id!r}")
 
-    drafts_path = _drafts_store_path(root)
+    drafts_target: Path | str = _drafts_store_path(root) if is_posix else ".cns-local/intake_reply_drafts.json"
     lock_path = _drafts_lock_path(root)
-    with _local_state_lock(lock_path):
-        doc = _read_drafts_doc_unlocked(root)
+    with _local_state_lock(lock_path, repo_root=root, leases=leases, store=eff_store):
+        doc = _read_drafts_doc_unlocked(root, store=eff_store, viewer=eff_viewer)
         raw_draft = doc["drafts"].get(clean_draft_id)
         if not isinstance(raw_draft, Mapping):
             raise IntakeValidationError(f"Draft reply {clean_draft_id!r} not found")
@@ -4807,13 +4835,20 @@ def send_intake_reply(
     )
 
     sent_iso = _utc_iso()
-    with _local_state_lock(lock_path):
-        doc2 = _read_drafts_doc_unlocked(root)
+    with _local_state_lock(lock_path, repo_root=root, leases=leases, store=eff_store):
+        doc2 = _read_drafts_doc_unlocked(root, store=eff_store, viewer=eff_viewer)
         if clean_draft_id in doc2["drafts"] and isinstance(doc2["drafts"][clean_draft_id], dict):
             doc2["drafts"][clean_draft_id]["status"] = "sent"
             doc2["drafts"][clean_draft_id]["sent_at"] = sent_iso
             doc2["drafts"][clean_draft_id]["effect_id"] = effect_rec.get("effect_id")
-            _spi_write_json(drafts_path, doc2, repo_root=root, mode=0o600)
+            _spi_write_json(
+                drafts_target,
+                doc2,
+                repo_root=root,
+                store=eff_store,
+                scope_id=cs.SCOPE_LOCAL_PRIVATE,
+                mode=0o600,
+            )
 
     return {
         "ok": True,

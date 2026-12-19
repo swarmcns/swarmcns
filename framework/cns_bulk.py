@@ -250,6 +250,50 @@ def _card_display_path(ep: Any, card: Any) -> str:
     return str(getattr(ref, "logical_key", "") or card.id)
 
 
+def _parse_epic_frontmatter_text(raw_text: str, em: Any) -> dict[str, Any]:
+    """Parse ``EPIC.md`` YAML frontmatter; fail closed as local_private on malformed YAML."""
+    ep_fm_text, _ep_body, _ = em.split_front_matter(raw_text)
+    if raw_text.lstrip().startswith("---") and ep_fm_text is None:
+        return {"private": True, "visibility": "local_private"}
+    if not ep_fm_text:
+        return {}
+    try:
+        parsed = cns_config.yaml_safe_load(ep_fm_text)
+    except Exception:  # noqa: BLE001 - fail closed on malformed EPIC.md frontmatter
+        return {"private": True, "visibility": "local_private"}
+    if not isinstance(parsed, dict):
+        return {"private": True, "visibility": "local_private"}
+    return dict(parsed)
+
+
+def _read_epic_meta_non_posix(
+    ep: Any,
+    root: Path,
+    em: Any,
+    *,
+    store: Any,
+    viewer: Any,
+) -> dict[str, Any]:
+    cs = _storage_spi()
+    try:
+        ep_rel = Path(ep.root).expanduser().resolve().relative_to(root).as_posix()
+    except (ValueError, OSError):
+        return {"private": True, "visibility": "local_private"}
+    for meta_name in ("_cns", "_eos"):
+        key = f"{ep_rel}/{meta_name}/EPIC.md" if ep_rel else f"{meta_name}/EPIC.md"
+        prov, ref = _resolve_store_and_ref(key, store=store, repo_root=root, for_write=False)
+        try:
+            res = prov.read(ref, viewer=viewer)
+        except cs.ArtifactNotFoundError:
+            continue
+        except Exception:  # noqa: BLE001 - fail closed on inaccessible EPIC.md
+            return {"private": True, "visibility": "local_private"}
+        if not isinstance(res, cs.Readable):
+            return {"private": True, "visibility": "local_private"}
+        return _parse_epic_frontmatter_text(res.as_text(), em)
+    return {}
+
+
 def _resolve_target_epics_non_posix(
     root: Path,
     em: Any,
@@ -258,6 +302,7 @@ def _resolve_target_epics_non_posix(
     viewer: Any,
     epic_paths: Sequence[Path | str] | Path | str | None,
     all_epics: bool,
+    out_epic_meta: dict[str, dict[str, Any]] | None = None,
 ) -> list[Any]:
     cs = _storage_spi()
     entries = store.list_refs("", viewer=viewer, recursive=True)
@@ -287,6 +332,8 @@ def _resolve_target_epics_non_posix(
                 continue
             if not isinstance(ep_res, cs.Readable):
                 continue
+            if out_epic_meta is not None:
+                out_epic_meta[ep_rel] = _parse_epic_frontmatter_text(ep_res.as_text(), em)
         discovered[ep_rel] = em.Epic(root / ep_rel)
 
     selected: list[Any] = []
@@ -1007,6 +1054,7 @@ def run_bulk_card_operation(
     policy = cns_privacy.load_privacy_policy(root)
     configured_streams = cns_privacy._load_all_configured_streams(root)
 
+    non_posix_epic_meta: dict[str, dict[str, Any]] = {}
     if is_non_posix:
         target_epics = _resolve_target_epics_non_posix(
             root,
@@ -1015,6 +1063,7 @@ def run_bulk_card_operation(
             viewer=eff_viewer,
             epic_paths=epic_paths,
             all_epics=bool(all_epics),
+            out_epic_meta=non_posix_epic_meta,
         )
     else:
         target_epics = _resolve_target_epics(
@@ -1045,26 +1094,55 @@ def run_bulk_card_operation(
         from . import streams as _cns_streams
 
     for ep in target_epics:
-        ep_is_priv = cns_backlog._is_epic_in_private_partition(
-            ep,
-            repo_root=root,
-            policy=policy,
-            configured_streams=configured_streams,
+        if is_non_posix:
+            try:
+                _ep_rel_meta = Path(ep.root).expanduser().resolve().relative_to(root).as_posix()
+            except (ValueError, OSError):
+                _ep_rel_meta = ""
+            if _ep_rel_meta in non_posix_epic_meta:
+                ep_meta = non_posix_epic_meta[_ep_rel_meta]
+            else:
+                ep_meta = _read_epic_meta_non_posix(ep, root, em, store=eff_store, viewer=eff_viewer)
+        else:
+            ep_meta = cns_backlog._read_epic_meta_dict(ep, em)
+        ep_vis_raw = ep_meta.get("visibility")
+        ep_vis_norm = str(ep_vis_raw or "").strip().lower() if ep_vis_raw is not True else "private"
+        ep_explicit_scope = str(ep_meta.get("scope_id") or "").strip().lower()
+        ep_priv_raw = ep_meta.get("private")
+        ep_is_priv_raw = ep_meta.get("is_private")
+        ep_meta_is_priv = bool(
+            ep_priv_raw is True
+            or (isinstance(ep_priv_raw, str) and ep_priv_raw.strip().lower() in ("true", "yes", "1"))
+            or ep_is_priv_raw is True
+            or (isinstance(ep_is_priv_raw, str) and ep_is_priv_raw.strip().lower() in ("true", "yes", "1"))
+            or ep_vis_raw is True
+            or ep_vis_norm in ("private", "local_private")
+            or ep_explicit_scope == cs.SCOPE_LOCAL_PRIVATE
+        )
+        ep_is_priv = bool(
+            cns_backlog._is_epic_in_private_partition(
+                ep,
+                repo_root=root,
+                policy=policy,
+                configured_streams=configured_streams,
+            )
+            or ep_meta_is_priv
         )
         if ep_is_priv and not include_private:
             skipped_private_count += 1
             continue
-        ep_meta = cns_backlog._read_epic_meta_dict(ep, em) if not is_non_posix else {}
         ep_scope = _cns_streams._derive_item_scope_id(
             explicit_scope=ep_meta.get("scope_id"),
             visibility=ep_meta.get("visibility"),
-            is_private=bool(
-                ep_is_priv
-                or ep_meta.get("private") is True
-                or ep_meta.get("is_private") is True
-            ),
+            is_private=ep_is_priv,
         )
-        if not eff_viewer.can_see(ep_scope):
+        if ep_meta_is_priv and ep_scope in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
+            ep_scope = cs.SCOPE_LOCAL_PRIVATE
+        try:
+            if not eff_viewer.can_see(cs.validate_scope_id(ep_scope)):
+                skipped_private_count += 1
+                continue
+        except ValueError:
             skipped_private_count += 1
             continue
 

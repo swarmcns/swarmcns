@@ -6440,71 +6440,93 @@ def _tool_worktree_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[
         )
     chk["worktree_configured"] = True
     bound_meta: dict[str, Any] | None = None
-    if card_arg is None:
-        card_statuses, card_worktrees, meta_by_uid = _collect_repo_card_worktree_maps(server.repo_root)
-        wt_probe = {
-            "path": str(chk.get("worktree") or validated_wt),
-            "branch": chk.get("branch"),
-        }
-        bound_id = cns_worktree._match_bound_card_id(wt_probe, card_statuses, card_worktrees)
-        bound_meta = meta_by_uid.get(bound_id) if bound_id else None
-        if bound_meta is None and bound_id and "/" not in bound_id:
-            bound_meta = next((v for v in meta_by_uid.values() if v["card_id"] == bound_id), None)
-        if bound_meta is None and chk.get("branch"):
-            br_val = str(chk.get("branch") or "")
-            bound_meta = next(
-                (v for v in meta_by_uid.values() if v.get("branch") and v["branch"] == br_val),
-                None,
+    card_statuses, card_worktrees, meta_by_uid = _collect_repo_card_worktree_maps(server.repo_root)
+    wt_probe = {
+        "path": str(chk.get("worktree") or validated_wt),
+        "branch": chk.get("branch"),
+    }
+    bound_id = cns_worktree._match_bound_card_id(wt_probe, card_statuses, card_worktrees)
+    bound_meta = meta_by_uid.get(bound_id) if bound_id else None
+    if bound_meta is None and bound_id and "/" not in bound_id:
+        bound_meta = next((v for v in meta_by_uid.values() if v["card_id"] == bound_id), None)
+    if bound_meta is None and chk.get("branch"):
+        br_val = str(chk.get("branch") or "")
+        bound_meta = next(
+            (v for v in meta_by_uid.values() if v.get("branch") and v["branch"] == br_val),
+            None,
+        )
+    if bound_meta is None:
+        wt_norm = str(cns_worktree._realpath_path(Path(str(chk.get("worktree") or validated_wt))))
+        matched_uid = next(
+            (uid for uid, wp in card_worktrees.items() if wp == wt_norm),
+            None,
+        )
+        if matched_uid:
+            bound_meta = meta_by_uid.get(matched_uid)
+    is_priv_wt = (
+        bool(bound_meta and bound_meta.get("is_private"))
+        or _is_private_path_or_epic_ref(str(chk.get("branch") or ""), private_epic_names, private_epic_rels)
+        or _is_private_path_or_epic_ref(str(chk.get("worktree") or ""), private_epic_names, private_epic_rels)
+        or any(
+            _is_private_path_or_epic_ref(p, private_epic_names, private_epic_rels)
+            for p in (chk.get("dirty_eos_files") or [])
+        )
+    )
+    eff_wt_excl = _resolve_binary_exclude_private(
+        server, args, eff_viewer=eff_viewer, multi_user=sec_ctx["multi_user"]
+    )
+    bound_scope = str(bound_meta.get("scope_id") or "").strip() if bound_meta else ""
+    wt_gate = evaluate_mcp_resource_gate(
+        profile_allows_private_opt_in=profile_allows_private,
+        is_multi_user=sec_ctx["multi_user"],
+        is_private_stream=is_priv_wt,
+        exclude_private_requested=eff_wt_excl,
+        viewer=eff_viewer,
+        item_scope=(bound_scope or None),
+    )
+    wt_filter_priv = wt_gate == "filter_private"
+    filter_priv = filter_priv or wt_filter_priv
+    can_see_bound = True
+    if bound_scope:
+        try:
+            can_see_bound = bool(eff_viewer.can_see(bound_scope))
+        except ValueError:
+            can_see_bound = False
+    if bound_scope and bound_scope.lower() not in ("public", "repo_private", "local_private"):
+        if wt_filter_priv or not can_see_bound:
+            raise cns_privacy.PrivacyPolicyError(
+                f"Access to isolated-scope worktree status is blocked under MCP profile={server.profile!r}"
+                + (" in multi_user mode." if sec_ctx["multi_user"] else ".")
             )
-        is_priv_wt = (
-            bool(bound_meta and bound_meta.get("is_private"))
-            or _is_private_path_or_epic_ref(str(chk.get("branch") or ""), private_epic_names, private_epic_rels)
-            or _is_private_path_or_epic_ref(str(chk.get("worktree") or ""), private_epic_names, private_epic_rels)
-            or any(
-                _is_private_path_or_epic_ref(p, private_epic_names, private_epic_rels)
-                for p in (chk.get("dirty_eos_files") or [])
+    if card_arg is not None and (wt_filter_priv or not can_see_bound):
+        card_uid_full = f"{card_obj_ep}/{card_obj_id}" if (card_obj_ep and card_obj_id) else None
+        bound_is_other_card = bool(
+            bound_meta is not None
+            and card_uid_full is not None
+            and bound_meta.get("uid") != card_uid_full
+        )
+        if not can_see_bound or bound_is_other_card or (is_priv_wt and bound_meta is None):
+            raise cns_privacy.PrivacyPolicyError(
+                f"Access to out-of-scope worktree status is blocked under MCP profile={server.profile!r}"
+                + (" in multi_user mode." if sec_ctx["multi_user"] else ".")
             )
-        )
-        eff_wt_excl = _resolve_binary_exclude_private(
-            server, args, eff_viewer=eff_viewer, multi_user=sec_ctx["multi_user"]
-        )
-        bound_scope = str(bound_meta.get("scope_id") or "").strip() if bound_meta else ""
-        gate = evaluate_mcp_resource_gate(
-            profile_allows_private_opt_in=profile_allows_private,
-            is_multi_user=sec_ctx["multi_user"],
-            is_private_stream=is_priv_wt,
-            exclude_private_requested=eff_wt_excl,
-            viewer=eff_viewer,
-            item_scope=(bound_scope or None),
-        )
-        filter_priv = gate == "filter_private"
-        if bound_scope and bound_scope.lower() not in ("public", "repo_private", "local_private"):
-            try:
-                can_see_bound = bool(eff_viewer.can_see(bound_scope))
-            except ValueError:
-                can_see_bound = False
-            if filter_priv or not can_see_bound:
-                raise cns_privacy.PrivacyPolicyError(
-                    f"Access to isolated-scope worktree status is blocked under MCP profile={server.profile!r}"
-                    + (" in multi_user mode." if sec_ctx["multi_user"] else ".")
-                )
-        if bound_meta is not None:
-            if filter_priv:
-                chk["bound_card"] = {
-                    "uid": "[redacted]",
-                    "epic": "[redacted]",
-                    "card_id": "[redacted]",
-                    "status": bound_meta["status"],
-                    "is_private": True,
-                }
-            else:
-                chk["bound_card"] = {
-                    "uid": bound_meta["uid"],
-                    "epic": bound_meta["epic"],
-                    "card_id": bound_meta["card_id"],
-                    "status": bound_meta["status"],
-                    "is_private": bool(bound_meta["is_private"]),
-                }
+    if card_arg is None and bound_meta is not None:
+        if filter_priv:
+            chk["bound_card"] = {
+                "uid": "[redacted]",
+                "epic": "[redacted]",
+                "card_id": "[redacted]",
+                "status": bound_meta["status"],
+                "is_private": True,
+            }
+        else:
+            chk["bound_card"] = {
+                "uid": bound_meta["uid"],
+                "epic": bound_meta["epic"],
+                "card_id": bound_meta["card_id"],
+                "status": bound_meta["status"],
+                "is_private": bool(bound_meta["is_private"]),
+            }
     if ep_name is not None:
         chk["epic"] = ep_name
     if card_id_out is not None:
@@ -6926,14 +6948,6 @@ def _tool_worktree_gc(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
         for p in cns_board.list_presence(server.repo_root, include_inactive=False)
         if isinstance(p, dict) and p.get("worktree")
     ]
-    gc_res = cns_worktree.gc_worktrees(
-        server.repo_root,
-        card_statuses=card_statuses,
-        active_presence_worktrees=active_wts,
-        target_branch=clean_target,
-        confirm=confirm,
-        card_worktrees=card_worktrees,
-    )
     cs = streams_mod._storage_spi()
     sec_ctx = _security_context(server.repo_root)
     exclude_private_req = _resolve_exclude_private_req(server, args)
@@ -6952,11 +6966,152 @@ def _tool_worktree_gc(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
     }
     priv_uids = {uid for uid, info in meta_by_uid.items() if info.get("is_private")}
     priv_card_ids = {str(info["card_id"]) for info in meta_by_uid.values() if info.get("is_private")}
-    wt_branch_by_path = {
-        str(w.get("path") or ""): str(w.get("branch") or "")
+    bare_id_counts: dict[str, int] = {}
+    for _info in meta_by_uid.values():
+        _cid = str(_info.get("card_id") or "")
+        if _cid:
+            bare_id_counts[_cid] = bare_id_counts.get(_cid, 0) + 1
+    discovered_wts = [
+        w
         for w in cns_worktree.discover_worktrees(server.repo_root, target_branch=clean_target)
         if isinstance(w, dict)
+    ]
+    wt_branch_by_path = {
+        str(w.get("path") or ""): str(w.get("branch") or "")
+        for w in discovered_wts
     }
+    primary_wt_paths: set[str] = set()
+    for w in discovered_wts:
+        if w.get("is_primary") and w.get("path"):
+            _wp = str(w["path"])
+            primary_wt_paths.add(_wp)
+            primary_wt_paths.add(str(cns_worktree._realpath_path(Path(_wp))))
+
+    def _classify_gc_entry(
+        orig_path: str,
+        norm_path: str,
+        orig_branch: str,
+        bc: Any,
+        orig_reason: str,
+    ) -> tuple[dict[str, Any] | None, bool, str, bool, bool]:
+        bmeta = meta_by_uid.get(str(bc)) if bc else None
+        if bmeta is None and bc and "/" not in str(bc):
+            bmeta = next((v for v in meta_by_uid.values() if v["card_id"] == bc), None)
+        if bmeta is None and (orig_path or norm_path):
+            matched_uid = next(
+                (uid for uid, wp in card_worktrees.items() if wp in (orig_path, norm_path)),
+                None,
+            )
+            if matched_uid:
+                bmeta = meta_by_uid.get(matched_uid)
+        if bmeta is None and orig_branch:
+            bmeta = next(
+                (v for v in meta_by_uid.values() if v.get("branch") and v["branch"] == orig_branch),
+                None,
+            )
+        is_priv = (
+            bool(bmeta and bmeta.get("is_private"))
+            or orig_path in priv_wt_paths
+            or norm_path in priv_wt_paths
+            or (bool(orig_branch) and orig_branch in priv_branches)
+            or (bool(bc) and (str(bc) in priv_uids or str(bc) in priv_card_ids))
+            or _is_private_path_or_epic_ref(orig_path, private_epic_names, private_epic_rels)
+            or _is_private_path_or_epic_ref(orig_branch, private_epic_names, private_epic_rels)
+            or _is_private_path_or_epic_ref(orig_reason, private_epic_names, private_epic_rels)
+        )
+        item_scope = str((bmeta or {}).get("scope_id") or "").strip()
+        if not item_scope:
+            item_scope = cs.SCOPE_LOCAL_PRIVATE if is_priv else cs.SCOPE_PUBLIC
+        is_isolated = item_scope.lower() not in (
+            cs.SCOPE_PUBLIC,
+            cs.SCOPE_REPO_PRIVATE,
+            cs.SCOPE_LOCAL_PRIVATE,
+        )
+        gate = evaluate_mcp_resource_gate(
+            profile_allows_private_opt_in=profile_allows_private,
+            is_multi_user=sec_ctx["multi_user"],
+            is_private_stream=bool(is_priv or item_scope != cs.SCOPE_PUBLIC),
+            exclude_private_requested=exclude_private_req,
+            viewer=eff_viewer,
+            item_scope=item_scope,
+        )
+        try:
+            can_see = bool(eff_viewer.can_see(item_scope))
+        except ValueError:
+            can_see = False
+        blocked = (gate == "filter_private") or (not can_see)
+        return bmeta, is_priv, item_scope, is_isolated, blocked
+
+    # Pre-screen scopes BEFORE calling cns_worktree.gc_worktrees so confirm=True never
+    # removes or prunes out-of-scope worktrees from disk.
+    safe_card_statuses = dict(card_statuses)
+    protected_out_of_scope_wts: set[str] = set()
+    for uid, info in meta_by_uid.items():
+        _is_priv_m = bool(info.get("is_private"))
+        _sc_m = str(info.get("scope_id") or "").strip() or (
+            cs.SCOPE_LOCAL_PRIVATE if _is_priv_m else cs.SCOPE_PUBLIC
+        )
+        _gate_m = evaluate_mcp_resource_gate(
+            profile_allows_private_opt_in=profile_allows_private,
+            is_multi_user=sec_ctx["multi_user"],
+            is_private_stream=bool(_is_priv_m or _sc_m != cs.SCOPE_PUBLIC),
+            exclude_private_requested=exclude_private_req,
+            viewer=eff_viewer,
+            item_scope=_sc_m,
+        )
+        try:
+            _can_see_m = bool(eff_viewer.can_see(_sc_m))
+        except ValueError:
+            _can_see_m = False
+        if _gate_m == "filter_private" or not _can_see_m:
+            _st_m = str(safe_card_statuses.get(uid) or "").strip().lower()
+            if uid in safe_card_statuses and (not _st_m or _st_m in cns_worktree.CLOSED_CARD_STATUSES):
+                safe_card_statuses[uid] = "scope_protected"
+                _cid_m = str(info.get("card_id") or "")
+                if _cid_m and bare_id_counts.get(_cid_m) == 1 and _cid_m in safe_card_statuses:
+                    safe_card_statuses[_cid_m] = "scope_protected"
+
+    for wt in discovered_wts:
+        wt_path = str(wt.get("path") or "")
+        norm_path = str(cns_worktree._realpath_path(Path(wt_path))) if wt_path else ""
+        if wt.get("is_primary"):
+            continue
+        wt_branch = str(wt.get("branch") or "")
+        bound_id = cns_worktree._match_bound_card_id(wt, card_statuses, card_worktrees)
+        bmeta, _is_priv, _item_scope, is_isolated, blocked = _classify_gc_entry(
+            wt_path, norm_path, wt_branch, bound_id, ""
+        )
+        if not blocked:
+            continue
+        if is_isolated:
+            if wt_path:
+                protected_out_of_scope_wts.add(wt_path)
+            if norm_path:
+                protected_out_of_scope_wts.add(norm_path)
+            if bound_id is not None and bound_id in safe_card_statuses:
+                safe_card_statuses[bound_id] = "scope_protected"
+        elif bound_id is None or bound_id not in safe_card_statuses:
+            if wt_path:
+                protected_out_of_scope_wts.add(wt_path)
+            if norm_path:
+                protected_out_of_scope_wts.add(norm_path)
+        else:
+            st_b = str(safe_card_statuses.get(bound_id) or "").strip().lower()
+            if not st_b or st_b in cns_worktree.CLOSED_CARD_STATUSES:
+                safe_card_statuses[bound_id] = "scope_protected"
+                _cid_b = str((bmeta or {}).get("card_id") or "")
+                if _cid_b and bare_id_counts.get(_cid_b) == 1 and _cid_b in safe_card_statuses:
+                    safe_card_statuses[_cid_b] = "scope_protected"
+
+    effective_active_wts = list(active_wts) + sorted(protected_out_of_scope_wts)
+    gc_res = cns_worktree.gc_worktrees(
+        server.repo_root,
+        card_statuses=safe_card_statuses,
+        active_presence_worktrees=effective_active_wts,
+        target_branch=clean_target,
+        confirm=confirm,
+        card_worktrees=card_worktrees,
+    )
 
     def _scrub_gc_entries(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -6975,43 +7130,17 @@ def _tool_worktree_gc(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
             if not bc and orig_reason.startswith("active_card:"):
                 rest = orig_reason[len("active_card:"):]
                 bc = rest.rsplit(":", 1)[0] if ":" in rest else rest
-            bmeta = meta_by_uid.get(str(bc)) if bc else None
-            if bmeta is None and bc and "/" not in str(bc):
-                bmeta = next((v for v in meta_by_uid.values() if v["card_id"] == bc), None)
-            if bmeta is None and (orig_path in priv_wt_paths or norm_path in priv_wt_paths):
-                matched_uid = next(
-                    (uid for uid, wp in card_worktrees.items() if wp in (orig_path, norm_path)),
-                    None,
-                )
-                if matched_uid:
-                    bmeta = meta_by_uid.get(matched_uid)
-            if bmeta is None and orig_branch and orig_branch in priv_branches:
-                bmeta = next(
-                    (v for v in meta_by_uid.values() if v.get("is_private") and v.get("branch") == orig_branch),
-                    None,
-                )
-            is_priv = (
-                bool(bmeta and bmeta.get("is_private"))
-                or orig_path in priv_wt_paths
-                or norm_path in priv_wt_paths
-                or (bool(orig_branch) and orig_branch in priv_branches)
-                or (bool(bc) and (str(bc) in priv_uids or str(bc) in priv_card_ids))
-                or _is_private_path_or_epic_ref(orig_path, private_epic_names, private_epic_rels)
-                or _is_private_path_or_epic_ref(orig_branch, private_epic_names, private_epic_rels)
-                or _is_private_path_or_epic_ref(orig_reason, private_epic_names, private_epic_rels)
+            bmeta, _is_priv, _item_scope, is_isolated, blocked = _classify_gc_entry(
+                orig_path, norm_path, orig_branch, bc, orig_reason
             )
-            item_scope = str((bmeta or {}).get("scope_id") or "")
-            if not item_scope:
-                item_scope = cs.SCOPE_LOCAL_PRIVATE if is_priv else cs.SCOPE_PUBLIC
-            gate = evaluate_mcp_resource_gate(
-                profile_allows_private_opt_in=profile_allows_private,
-                is_multi_user=sec_ctx["multi_user"],
-                is_private_stream=bool(is_priv or item_scope != cs.SCOPE_PUBLIC),
-                exclude_private_requested=exclude_private_req,
-                viewer=eff_viewer,
-                item_scope=item_scope,
-            )
-            if gate == "filter_private" or not eff_viewer.can_see(item_scope):
+            if (
+                is_isolated
+                and blocked
+                and orig_path not in primary_wt_paths
+                and norm_path not in primary_wt_paths
+            ):
+                continue
+            if blocked:
                 if "path" in row and row["path"]:
                     row["path"] = "[redacted]"
                 if "bound_card" in row and row["bound_card"]:
@@ -7019,7 +7148,12 @@ def _tool_worktree_gc(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
                 if row.get("branch"):
                     row["branch"] = "[redacted]"
                 if orig_reason:
-                    if orig_reason.startswith("active_card:"):
+                    if (
+                        orig_reason == "active_presence"
+                        and (orig_path in protected_out_of_scope_wts or norm_path in protected_out_of_scope_wts)
+                    ):
+                        row["reason"] = "scope_protected"
+                    elif orig_reason.startswith("active_card:"):
                         rest = orig_reason[len("active_card:"):]
                         status_part = rest.rsplit(":", 1)[1] if ":" in rest else ""
                         row["reason"] = (

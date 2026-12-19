@@ -766,9 +766,17 @@ def _discover_epics_and_cards_non_posix(
             cs.unwrap_readable(ep_res)
         ep_text = ep_res.as_text()
         ep_fm_text, _ep_body, _ = em.split_front_matter(ep_text)
-        ep_fm = cns_config.yaml_safe_load(ep_fm_text or "") if ep_fm_text else {}
-        if not isinstance(ep_fm, dict):
-            ep_fm = {}
+        if ep_text.lstrip().startswith("---") and ep_fm_text is None:
+            ep_fm: dict[str, Any] = {"private": True, "visibility": "local_private"}
+        else:
+            try:
+                parsed_ep_fm = cns_config.yaml_safe_load(ep_fm_text or "") if ep_fm_text else {}
+            except Exception:  # noqa: BLE001 - fail closed on malformed EPIC.md frontmatter
+                parsed_ep_fm = {"private": True, "visibility": "local_private"}
+            if not isinstance(parsed_ep_fm, dict):
+                ep_fm = {"private": True, "visibility": "local_private"}
+            else:
+                ep_fm = parsed_ep_fm
         ep_root = root / ep_rel
         ep_name = ep_root.name
 
@@ -898,26 +906,48 @@ def audit_backlog_hygiene(
         from . import streams as _cns_streams
 
     for ep in all_epics:
-        ep_is_priv = cns_backlog._is_epic_in_private_partition(
-            ep,
-            repo_root=root,
-            policy=policy,
-            configured_streams=configured_streams,
+        ep_meta = (
+            dict(getattr(ep, "meta", None) or {})
+            if is_non_posix
+            else cns_backlog._read_epic_meta_dict(ep, em)
+        )
+        ep_vis_raw = ep_meta.get("visibility")
+        ep_vis_norm = str(ep_vis_raw or "").strip().lower() if ep_vis_raw is not True else "private"
+        ep_explicit_scope = str(ep_meta.get("scope_id") or "").strip().lower()
+        ep_priv_raw = ep_meta.get("private")
+        ep_is_priv_raw = ep_meta.get("is_private")
+        ep_meta_is_priv = bool(
+            ep_priv_raw is True
+            or (isinstance(ep_priv_raw, str) and ep_priv_raw.strip().lower() in ("true", "yes", "1"))
+            or ep_is_priv_raw is True
+            or (isinstance(ep_is_priv_raw, str) and ep_is_priv_raw.strip().lower() in ("true", "yes", "1"))
+            or ep_vis_raw is True
+            or ep_vis_norm in ("private", "local_private")
+            or ep_explicit_scope == cs.SCOPE_LOCAL_PRIVATE
+        )
+        ep_is_priv = bool(
+            cns_backlog._is_epic_in_private_partition(
+                ep,
+                repo_root=root,
+                policy=policy,
+                configured_streams=configured_streams,
+            )
+            or ep_meta_is_priv
         )
         # Never tokenize or retain private epics unless caller explicitly enabled BOTH flags.
         if ep_is_priv and not show_private:
             continue
-        ep_meta = cns_backlog._read_epic_meta_dict(ep, em) if not is_non_posix else {}
         ep_scope = _cns_streams._derive_item_scope_id(
             explicit_scope=ep_meta.get("scope_id"),
             visibility=ep_meta.get("visibility"),
-            is_private=bool(
-                ep_is_priv
-                or ep_meta.get("private") is True
-                or ep_meta.get("is_private") is True
-            ),
+            is_private=ep_is_priv,
         )
-        if not eff_viewer.can_see(ep_scope):
+        if ep_meta_is_priv and ep_scope in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
+            ep_scope = cs.SCOPE_LOCAL_PRIVATE
+        try:
+            if not eff_viewer.can_see(cs.validate_scope_id(ep_scope)):
+                continue
+        except ValueError:
             continue
 
         matches_filter = (not epic_filter) or _epic_matches_filter(ep, root, epic_filter)
