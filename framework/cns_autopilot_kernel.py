@@ -6890,6 +6890,306 @@ def _filter_status_record_for_privacy(
     return scrub_obj_secrets(rec)
 
 
+def _has_symlink_epic_meta_or_md(cand: Path) -> bool:
+    """Return True when ``cand`` has a symlinked ``_cns``/``_eos`` dir or ``EPIC.md`` (incl. dangling)."""
+    for rel in (
+        "_cns",
+        "_eos",
+        "_cns/EPIC.md",
+        "_eos/EPIC.md",
+        "EPIC.md",
+    ):
+        try:
+            if (cand / rel).is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _collect_symlink_meta_epics(
+    repo_root: Path,
+    *,
+    mount_roots: Sequence[tuple[Path, str]] = (),
+    streams_mod: Any = None,
+) -> tuple[set[str], set[str]]:
+    """Discover epic dirs with symlinked ``_cns``/``_eos`` or ``EPIC.md`` (including dangling symlinks)."""
+    sym_names: set[str] = set()
+    sym_rels: set[str] = set()
+    try:
+        res_root = Path(repo_root).expanduser().resolve()
+    except OSError:
+        return sym_names, sym_rels
+
+    skip_dirs = {
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        "dist",
+        "build",
+    }
+
+    def _record_if_symlinked(cand: Path) -> None:
+        if not _has_symlink_epic_meta_or_md(cand):
+            return
+        if cand != res_root and cand.name:
+            sym_names.add(cand.name)
+        try:
+            rel = cand.resolve().relative_to(res_root).as_posix()
+            if rel and rel != ".":
+                sym_rels.add(rel)
+        except (OSError, ValueError):
+            if cand != res_root:
+                try:
+                    rel_raw = cand.relative_to(res_root).as_posix()
+                    if rel_raw and rel_raw != ".":
+                        sym_rels.add(rel_raw)
+                except ValueError:
+                    pass
+
+    def _walk_root(base: Path, *, max_depth: int = 4) -> None:
+        try:
+            if base.is_symlink() or not base.is_dir():
+                return
+            base_res = base.resolve()
+        except OSError:
+            return
+        if not base_res.is_relative_to(res_root):
+            return
+        _record_if_symlinked(base_res)
+        base_depth = len(base_res.parts)
+        for dirpath, dirnames, _filenames in os.walk(base_res, followlinks=False):
+            cur = Path(dirpath)
+            if cur != base_res:
+                try:
+                    if (cur / ".git").exists():
+                        dirnames[:] = []
+                        continue
+                except OSError:
+                    dirnames[:] = []
+                    continue
+                _record_if_symlinked(cur)
+            try:
+                depth = len(cur.parts) - base_depth
+            except Exception:  # noqa: BLE001
+                dirnames[:] = []
+                continue
+            if depth >= max_depth:
+                dirnames[:] = []
+                continue
+            kept_dirs: list[str] = []
+            for d in sorted(dirnames):
+                if d in skip_dirs or d in ("_cns", "_eos"):
+                    continue
+                child = cur / d
+                try:
+                    if child.is_symlink():
+                        continue
+                except OSError:
+                    continue
+                kept_dirs.append(d)
+            dirnames[:] = kept_dirs
+
+    _record_if_symlinked(res_root)
+    scan_bases: list[Path] = [res_root / "specs", res_root / "examples"]
+    for mr, _m_scope in mount_roots:
+        if mr != res_root:
+            scan_bases.append(mr)
+    if cns_privacy is not None:
+        try:
+            cfg_streams = cns_privacy._load_all_configured_streams(res_root)
+            for s_def in cfg_streams:
+                if not isinstance(s_def, Mapping):
+                    continue
+                for rel_s in cns_privacy._stream_paths(dict(s_def), res_root):
+                    rp = str(rel_s or "").strip()
+                    if rp:
+                        scan_bases.append(res_root / rp)
+        except Exception:  # noqa: BLE001
+            pass
+    seen_bases: set[Path] = set()
+    for b in scan_bases:
+        try:
+            b_res = b.resolve()
+        except OSError:
+            continue
+        if b_res in seen_bases or b_res == res_root:
+            continue
+        seen_bases.add(b_res)
+        _walk_root(b_res, max_depth=4)
+    return sym_names, sym_rels
+
+
+def _collect_status_log_scope_guards(
+    repo_root: Path,
+    *,
+    viewer: Any = None,
+    streams_mod: Any = None,
+) -> tuple[bool, list[str], dict[str, Any], set[str]]:
+    """Return ``(fail_closed, warnings, blocked_scope, blocked_epics)`` for status-log reads.
+
+    Always fails closed across ALL viewers on invalid ``storage.mounts`` /
+    ``storage.default_scope`` config or corrupt/symlinked scope sidecars, and
+    always blocks symlinked-meta/``EPIC.md`` epics (even for ``local_private``
+    viewers).
+    """
+    cs = _storage_spi()
+    try:
+        import cns_storage_git as _cs_git_sg  # type: ignore[import-not-found]
+    except ImportError:
+        from . import cns_storage_git as _cs_git_sg  # type: ignore[no-redef]
+    if streams_mod is None:
+        try:
+            import streams as streams_mod  # type: ignore[import-not-found]
+        except ImportError:
+            try:
+                from . import streams as streams_mod  # type: ignore[no-redef]
+            except ImportError:
+                streams_mod = None  # type: ignore[assignment]
+
+    warnings: list[str] = []
+    try:
+        _sc_map, sc_ok = _load_merged_sidecar_scope_map(
+            repo_root,
+            cs_mod=cs,
+            cs_git_mod=_cs_git_sg,
+        )
+    except Exception:  # noqa: BLE001 — fail closed on sidecar error
+        sc_ok = False
+    if not sc_ok:
+        warnings.append("storage_scopes_sidecar_invalid_fail_closed")
+
+    mnt_ok = True
+    mount_roots: list[tuple[Path, str]] = []
+    if streams_mod is not None and hasattr(streams_mod, "_load_mount_scope_roots"):
+        try:
+            mnt_ok, mount_roots = streams_mod._load_mount_scope_roots(repo_root)
+        except Exception:  # noqa: BLE001 — fail closed on mount config error
+            mnt_ok = False
+            mount_roots = []
+    else:
+        try:
+            cns_cfg = _import_cns_config_mod()
+            cfg_doc = cns_cfg.load_repo_config(repo_root=repo_root)
+            if isinstance(cfg_doc, Mapping) and isinstance(cfg_doc.get("storage"), Mapping):
+                st_cfg = cfg_doc["storage"]
+                raw_def = str(st_cfg.get("default_scope") or "").strip()
+                if raw_def:
+                    cs.validate_scope_id(raw_def)
+                if st_cfg.get("mounts"):
+                    mounts_cfg = cns_cfg.load_storage_mounts_config(dict(cfg_doc), repo_root=repo_root)
+                    for mspec in mounts_cfg.values():
+                        if isinstance(mspec, Mapping):
+                            raw_ms = str(mspec.get("default_scope") or "").strip()
+                            if raw_ms:
+                                cs.validate_scope_id(raw_ms)
+        except Exception:  # noqa: BLE001
+            mnt_ok = False
+    if not mnt_ok:
+        warnings.append("storage_mounts_config_invalid_fail_closed")
+    if warnings:
+        return True, warnings, {"fail_closed": True}, set()
+
+    blocked_scope: dict[str, Any] = {}
+    if streams_mod is not None:
+        try:
+            raw_scope = streams_mod.collect_private_board_scope(repo_root, viewer=viewer)
+            if isinstance(raw_scope, Mapping):
+                blocked_scope = dict(raw_scope)
+            else:
+                return True, ["scope_resolution_failed_closed"], {"fail_closed": True}, set()
+        except Exception:  # noqa: BLE001 — fail closed on scope error
+            return True, ["scope_resolution_failed_closed"], {"fail_closed": True}, set()
+    if blocked_scope.get("fail_closed"):
+        return True, ["scope_config_fail_closed"], {"fail_closed": True}, set()
+
+    sym_names, sym_rels = _collect_symlink_meta_epics(
+        repo_root,
+        mount_roots=mount_roots,
+        streams_mod=streams_mod,
+    )
+    priv_epic_names = {str(x).strip() for x in (blocked_scope.get("priv_epic_names") or ()) if str(x or "").strip()}
+    priv_rel_paths = {str(x).strip() for x in (blocked_scope.get("priv_rel_paths") or ()) if str(x or "").strip()}
+    priv_card_uids = {str(x).strip() for x in (blocked_scope.get("priv_card_uids") or ()) if str(x or "").strip()}
+    unique_priv_cids = {str(x).strip() for x in (blocked_scope.get("unique_priv_cids") or ()) if str(x or "").strip()}
+    if sym_names or sym_rels:
+        priv_epic_names.update(sym_names)
+        priv_rel_paths.update(sym_rels)
+        token_alts = sorted(
+            {t for t in (priv_epic_names | priv_card_uids | unique_priv_cids) if t},
+            key=len,
+            reverse=True,
+        )
+        blocked_scope["priv_epic_names"] = priv_epic_names
+        blocked_scope["priv_rel_paths"] = priv_rel_paths
+        blocked_scope["token_re"] = (
+            re.compile(r"(?<![A-Za-z0-9_/-])(?:" + "|".join(re.escape(t) for t in token_alts) + r")(?![A-Za-z0-9_/-])")
+            if token_alts
+            else None
+        )
+    blocked_epics = priv_epic_names | priv_rel_paths
+    return False, [], blocked_scope, blocked_epics
+
+
+def _status_record_is_blocked_for_viewer(
+    record: Mapping[str, Any],
+    *,
+    viewer: Any = None,
+    blocked_scope: Mapping[str, Any] | None = None,
+    blocked_epics: set[str] | None = None,
+    streams_mod: Any = None,
+) -> bool:
+    """Return True when a status-log record belongs to an out-of-scope or symlinked-meta epic/card."""
+    if not isinstance(record, Mapping):
+        return False
+    if blocked_scope and blocked_scope.get("fail_closed"):
+        return True
+    eff_blocked_epics = set(blocked_epics or ())
+    if blocked_scope:
+        eff_blocked_epics.update(str(x).strip() for x in (blocked_scope.get("priv_epic_names") or ()) if str(x or "").strip())
+        eff_blocked_epics.update(str(x).strip() for x in (blocked_scope.get("priv_rel_paths") or ()) if str(x or "").strip())
+    priv_uids = {str(x).strip() for x in ((blocked_scope or {}).get("priv_card_uids") or ()) if str(x or "").strip()}
+    if viewer is not None:
+        raw_sc = str(record.get("scope_id") or "").strip()
+        if raw_sc:
+            try:
+                if not viewer.can_see(raw_sc):
+                    return True
+            except Exception:  # noqa: BLE001
+                return True
+        raw_vis = str(record.get("visibility") or "").strip().lower()
+        if raw_vis in ("private", "local_private") and not viewer.can_see("local_private"):
+            return True
+        if raw_vis == "repo_private" and not viewer.can_see("repo_private"):
+            return True
+    for ek in ("epic_id", "epic", "from_epic", "to_epic"):
+        ev = str(record.get(ek) or "").strip()
+        if ev and (ev in eff_blocked_epics or Path(ev).name in eff_blocked_epics):
+            return True
+    for uk in ("card_uid", "source_card_uid", "uid"):
+        uv = str(record.get(uk) or "").strip()
+        if not uv:
+            continue
+        if uv in priv_uids:
+            return True
+        if "/" in uv:
+            u_ep = uv.split("/", 1)[0].strip()
+            if u_ep and (u_ep in eff_blocked_epics or Path(u_ep).name in eff_blocked_epics):
+                return True
+    if streams_mod is not None and blocked_scope and _has_blocked_scope_tokens(blocked_scope):
+        try:
+            if streams_mod.is_board_record_private(dict(record), dict(blocked_scope)):
+                return True
+        except Exception:  # noqa: BLE001
+            return True
+    return False
+
+
 def load_autopilot_status_log(
     repo_root: Path | str,
     *,
@@ -6907,7 +7207,10 @@ def load_autopilot_status_log(
         _collect_private_epic_scope(root, viewer=viewer) if exclude_private else (set(), set())
     )
     log_blocked_scope: dict[str, Any] = {}
-    if exclude_private:
+    log_blocked_epics: set[str] = set()
+    _streams_log: Any = None
+    has_log_blocked = False
+    if exclude_private or viewer is not None:
         try:
             import streams as _streams_log  # type: ignore[import-not-found]
         except ImportError:
@@ -6915,11 +7218,14 @@ def load_autopilot_status_log(
                 from . import streams as _streams_log  # type: ignore[no-redef]
             except ImportError:
                 _streams_log = None  # type: ignore[assignment]
-        if _streams_log is not None:
-            try:
-                log_blocked_scope = _streams_log.collect_private_board_scope(root, viewer=viewer)
-            except Exception:  # noqa: BLE001 — fail closed on scope resolution error
-                return []
+        sg_fail_closed, _sg_warnings, log_blocked_scope, log_blocked_epics = _collect_status_log_scope_guards(
+            root,
+            viewer=viewer,
+            streams_mod=_streams_log,
+        )
+        if sg_fail_closed:
+            return []
+        has_log_blocked = bool(log_blocked_epics or _has_blocked_scope_tokens(log_blocked_scope))
 
     filtered: list[dict[str, Any]] = []
     for raw_entry in entries:
@@ -6931,6 +7237,14 @@ def load_autopilot_status_log(
             if ts_ep < float(since_epoch):
                 continue
         if epic_id and not _record_matches_epic_filter(raw_entry, epic_id):
+            continue
+        if (exclude_private or viewer is not None) and _status_record_is_blocked_for_viewer(
+            raw_entry,
+            viewer=viewer,
+            blocked_scope=log_blocked_scope,
+            blocked_epics=log_blocked_epics,
+            streams_mod=_streams_log,
+        ):
             continue
         if exclude_private:
             if _is_private_record(
@@ -6947,6 +7261,17 @@ def load_autopilot_status_log(
                     private_epic_ids=priv_epics,
                     private_card_uids=priv_uids,
                     blocked_scope=log_blocked_scope,
+                )
+            )
+        elif has_log_blocked:
+            filtered.append(
+                _scrub_status_history_row_for_viewer(
+                    raw_entry,
+                    repo_root=root,
+                    viewer=viewer,
+                    exclude_private=False,
+                    blocked_scope=log_blocked_scope,
+                    streams_mod=_streams_log,
                 )
             )
         else:
@@ -8016,6 +8341,66 @@ def build_autopilot_status_report(
     if isinstance(history, bool) or not isinstance(history, int) or history < 1 or history > 100:
         raise ValueError("history must be an integer between 1 and 100")
 
+    try:
+        import streams as _streams_rep  # type: ignore[import-not-found]
+    except ImportError:
+        from . import streams as _streams_rep  # type: ignore[no-redef]
+
+    viewer_blocked_scope: dict[str, Any] = {}
+    viewer_blocked_epics: set[str] = set()
+    viewer_scope_ok = True
+    viewer_scope_warnings: list[str] = []
+    if eff_viewer is not None or exclude_private:
+        sg_fail_closed, sg_warnings, viewer_blocked_scope, viewer_blocked_epics = (
+            _collect_status_log_scope_guards(
+                root,
+                viewer=eff_viewer,
+                streams_mod=_streams_rep,
+            )
+        )
+        if sg_fail_closed:
+            viewer_scope_ok = False
+            viewer_scope_warnings = list(sg_warnings)
+    if not viewer_scope_ok:
+        fail_msg = "; ".join(viewer_scope_warnings or ["scope_config_fail_closed"])
+        md_path_fc = autopilot_status_md_path(root)
+        log_path_fc = autopilot_status_log_path(root)
+        fc_out: dict[str, Any] = {
+            "ok": False,
+            "fail_closed": True,
+            "scope_warnings": list(viewer_scope_warnings or ["scope_config_fail_closed"]),
+            "repo_root": str(root),
+            "exclude_private": bool(eff_excl_binary),
+            "reporting_config": rep_cfg,
+            "state": "fail_closed",
+            "escalation_tier": 3,
+            "summary_one_liner": fail_msg,
+            "active_run": None,
+            "progress_since_last_report": None,
+            "budget": {},
+            "breakers": {
+                "kill_switch_active": False,
+                "board_paused": False,
+                "autopilot_frozen": False,
+                "canary_active": False,
+                "cooloff_active": False,
+                "consecutive_failures": 0,
+                "max_consecutive_failures": DEFAULT_MAX_CONSECUTIVE_FAILURES,
+                "consecutive_fuse_tripped": False,
+                "quarantined_cards": [],
+            },
+            "blockers": [],
+            "why_stopped": {"code": "scope_config_fail_closed", "summary": fail_msg},
+            "what_succeeded": [],
+            "question_for_human": None,
+            "resume_command": None,
+            "history": [],
+            "status_markdown": "" if include_markdown else None,
+            "status_md_path": "<local-only>" if eff_excl_binary else str(md_path_fc),
+            "log_path": "<local-only>" if eff_excl_binary else str(log_path_fc),
+        }
+        return fc_out
+
     since_epoch = parse_since_window(since)
     history_rows = load_autopilot_status_log(
         root,
@@ -8042,25 +8427,7 @@ def build_autopilot_status_report(
     priv_epics, priv_uids = (
         _collect_private_epic_scope(root, viewer=eff_viewer) if eff_excl_binary else (set(), set())
     )
-    try:
-        import streams as _streams_rep  # type: ignore[import-not-found]
-    except ImportError:
-        from . import streams as _streams_rep  # type: ignore[no-redef]
-    viewer_blocked_scope: dict[str, Any] = {}
-    viewer_scope_ok = True
-    if eff_viewer is not None or exclude_private:
-        try:
-            viewer_blocked_scope = _streams_rep.collect_private_board_scope(root, viewer=eff_viewer)
-        except Exception:  # noqa: BLE001 — fail closed on scope error
-            viewer_blocked_scope = {}
-            viewer_scope_ok = False
-    if not viewer_scope_ok:
-        history_rows = []
-        latest_any = None
-    has_viewer_blocked = _has_blocked_scope_tokens(viewer_blocked_scope)
-    viewer_blocked_epics = set(viewer_blocked_scope.get("priv_epic_names") or ()) | set(
-        viewer_blocked_scope.get("priv_rel_paths") or ()
-    )
+    has_viewer_blocked = bool(viewer_blocked_epics or _has_blocked_scope_tokens(viewer_blocked_scope))
 
     # Active journal runs
     journal = load_autopilot_journal(root)
@@ -8212,6 +8579,14 @@ def build_autopilot_status_report(
         filtered_hist: list[dict[str, Any]] = []
         for h_row in history_rows:
             if isinstance(h_row, Mapping):
+                if _status_record_is_blocked_for_viewer(
+                    h_row,
+                    viewer=eff_viewer,
+                    blocked_scope=viewer_blocked_scope,
+                    blocked_epics=viewer_blocked_epics,
+                    streams_mod=_streams_rep,
+                ):
+                    continue
                 filtered_hist.append(
                     _scrub_status_history_row_for_viewer(
                         h_row,
@@ -8225,6 +8600,14 @@ def build_autopilot_status_report(
             else:
                 filtered_hist.append(h_row)
         history_rows = filtered_hist
+        if latest_any is not None and _status_record_is_blocked_for_viewer(
+            latest_any,
+            viewer=eff_viewer,
+            blocked_scope=viewer_blocked_scope,
+            blocked_epics=viewer_blocked_epics,
+            streams_mod=_streams_rep,
+        ):
+            latest_any = history_rows[0] if history_rows else None
 
     if "consecutive_failures" in ls:
         consec_failures = int(ls.get("consecutive_failures") or 0)

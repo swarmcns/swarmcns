@@ -5183,6 +5183,42 @@ def _collect_autopilot_report_payload(
         except Exception:  # noqa: BLE001
             site_repo_cfg = {}
     rep_cfg = cns_config.load_autopilot_reporting_config(site_repo_cfg)
+    sc_ok_rep, _ = _load_merged_sidecar_scope_map(ctx.repo_root)
+    mnt_ok_rep, _ = _load_mount_scope_roots(ctx.repo_root)
+    rep_scope_warnings: list[str] = []
+    if not sc_ok_rep:
+        rep_scope_warnings.append("storage_scopes_sidecar_invalid_fail_closed")
+    if not mnt_ok_rep:
+        rep_scope_warnings.append("storage_mounts_config_invalid_fail_closed")
+    if rep_scope_warnings:
+        fail_msg = "; ".join(rep_scope_warnings)
+        out_fc: dict[str, Any] = {
+            "ok": False,
+            "fail_closed": True,
+            "scope_warnings": list(rep_scope_warnings),
+            "repo_id": ctx.repo_id,
+            "exclude_private": excl_priv,
+            "config": rep_cfg,
+            "state": "fail_closed",
+            "escalation_tier": 3,
+            "summary_one_liner": fail_msg,
+            "active_run": None,
+            "progress_since_last_report": None,
+            "budget": {},
+            "breakers": {"quarantined_cards": [], "consecutive_failures": 0},
+            "blockers": [],
+            "why_stopped": {"code": "scope_config_fail_closed", "summary": fail_msg},
+            "what_succeeded": [],
+            "question_for_human": None,
+            "resume_command": None,
+            "history": [],
+            "latest": None,
+            "status_markdown": "" if include_markdown else None,
+            "error": fail_msg,
+        }
+        if excl_priv:
+            out_fc = _redact_reporting_payload_for_privacy(out_fc)
+        return out_fc
     rep = cns_kern_mod.build_autopilot_status_report(
         ctx.repo_root,
         since=since,
@@ -5195,12 +5231,68 @@ def _collect_autopilot_report_payload(
         live_state=live_state,
     )
     rep_copy = dict(rep)
-    blocked_scope = streams.collect_private_board_scope(
+    if rep_copy.get("fail_closed"):
+        rep_fc_warns = list(rep_copy.get("scope_warnings") or ["scope_config_fail_closed"])
+        rep_fc_msg = "; ".join(str(w) for w in rep_fc_warns)
+        out_kfc: dict[str, Any] = {
+            "ok": False,
+            "fail_closed": True,
+            "scope_warnings": rep_fc_warns,
+            "repo_id": ctx.repo_id,
+            "exclude_private": excl_priv,
+            "config": rep_cfg,
+            "state": "fail_closed",
+            "escalation_tier": 3,
+            "summary_one_liner": rep_fc_msg,
+            "active_run": None,
+            "progress_since_last_report": None,
+            "budget": {},
+            "breakers": {"quarantined_cards": [], "consecutive_failures": 0},
+            "blockers": [],
+            "why_stopped": {"code": "scope_config_fail_closed", "summary": rep_fc_msg},
+            "what_succeeded": [],
+            "question_for_human": None,
+            "resume_command": None,
+            "history": [],
+            "latest": None,
+            "status_markdown": "" if include_markdown else None,
+            "error": rep_fc_msg,
+        }
+        if excl_priv:
+            out_kfc = _redact_reporting_payload_for_privacy(out_kfc)
+        return out_kfc
+    blocked_scope = dict(
+        streams.collect_private_board_scope(
+            ctx.repo_root,
+            config_path=ctx.config_path,
+            extra_streams_path=ctx.extra_streams_path,
+            viewer=eff_v,
+        )
+    )
+    priv_epics, priv_rels, priv_card_uids, priv_only_cids, iso_anchors = _collect_autopilot_scope_index(
         ctx.repo_root,
-        config_path=ctx.config_path,
-        extra_streams_path=ctx.extra_streams_path,
+        ctx.epic_mod,
         viewer=eff_v,
     )
+    if priv_epics or priv_rels or priv_card_uids or priv_only_cids:
+        b_ep = {str(x).strip() for x in (blocked_scope.get("priv_epic_names") or ()) if str(x or "").strip()}
+        b_rel = {str(x).strip() for x in (blocked_scope.get("priv_rel_paths") or ()) if str(x or "").strip()}
+        b_uids = {str(x).strip() for x in (blocked_scope.get("priv_card_uids") or ()) if str(x or "").strip()}
+        b_cids = {str(x).strip() for x in (blocked_scope.get("unique_priv_cids") or ()) if str(x or "").strip()}
+        b_ep.update(priv_epics)
+        b_rel.update(priv_rels)
+        b_uids.update(priv_card_uids)
+        b_cids.update(priv_only_cids)
+        blocked_scope["priv_epic_names"] = b_ep
+        blocked_scope["priv_rel_paths"] = b_rel
+        blocked_scope["priv_card_uids"] = b_uids
+        blocked_scope["unique_priv_cids"] = b_cids
+        tok_alts = sorted({t for t in (b_ep | b_uids | b_cids) if t}, key=len, reverse=True)
+        blocked_scope["token_re"] = (
+            re.compile(r"(?<![A-Za-z0-9_/-])(?:" + "|".join(re.escape(t) for t in tok_alts) + r")(?![A-Za-z0-9_/-])")
+            if tok_alts
+            else None
+        )
     eff_filter_excl = bool(excl_priv and eff_v is None)
     if isinstance(rep_copy.get("breakers"), Mapping):
         brk_c = dict(rep_copy["breakers"])
@@ -5229,10 +5321,24 @@ def _collect_autopilot_report_payload(
             exclude_private=eff_filter_excl,
             epic_mod=ctx.epic_mod,
         )
+    top_hist_dropped = False
     if isinstance(rep_copy.get("history"), list):
         hist_c: list[Any] = []
-        for hrow in rep_copy["history"]:
+        for h_idx, hrow in enumerate(rep_copy["history"]):
             if isinstance(hrow, Mapping):
+                if _is_autopilot_record_private(
+                    hrow,
+                    priv_epics,
+                    priv_rels,
+                    priv_card_uids,
+                    priv_only_cids,
+                    viewer=eff_v,
+                    check_is_private_flag=eff_filter_excl,
+                    isolated_anchors=iso_anchors,
+                ):
+                    if h_idx == 0:
+                        top_hist_dropped = True
+                    continue
                 if hasattr(cns_kern_mod, "_scrub_status_history_row_for_viewer"):
                     hr = cns_kern_mod._scrub_status_history_row_for_viewer(
                         hrow,
@@ -5258,11 +5364,34 @@ def _collect_autopilot_report_payload(
             else:
                 hist_c.append(hrow)
         rep_copy["history"] = hist_c
-    if rep_copy.get("status_markdown") and hasattr(cns_kern_mod, "_scrub_text_for_blocked_scope"):
-        rep_copy["status_markdown"] = cns_kern_mod._scrub_text_for_blocked_scope(
-            str(rep_copy["status_markdown"]),
-            blocked_scope,
-        )
+    if top_hist_dropped:
+        new_top = rep_copy["history"][0] if rep_copy.get("history") and isinstance(rep_copy["history"][0], Mapping) else {}
+        rep_copy["why_stopped"] = new_top.get("why_stopped")
+        rep_copy["question_for_human"] = new_top.get("question_for_human")
+    if hasattr(cns_kern_mod, "_scrub_text_for_blocked_scope"):
+        if isinstance(rep_copy.get("why_stopped"), Mapping):
+            ws_c = dict(rep_copy["why_stopped"])
+            if ws_c.get("summary"):
+                ws_c["summary"] = cns_kern_mod._scrub_text_for_blocked_scope(
+                    str(ws_c["summary"]),
+                    blocked_scope,
+                )
+            if ws_c.get("code"):
+                ws_c["code"] = cns_kern_mod._scrub_text_for_blocked_scope(
+                    str(ws_c["code"]),
+                    blocked_scope,
+                )
+            rep_copy["why_stopped"] = ws_c
+        if rep_copy.get("question_for_human"):
+            rep_copy["question_for_human"] = cns_kern_mod._scrub_text_for_blocked_scope(
+                str(rep_copy["question_for_human"]),
+                blocked_scope,
+            )
+        if rep_copy.get("status_markdown"):
+            rep_copy["status_markdown"] = cns_kern_mod._scrub_text_for_blocked_scope(
+                str(rep_copy["status_markdown"]),
+                blocked_scope,
+            )
     out: dict[str, Any] = {
         "ok": True,
         "repo_id": ctx.repo_id,
@@ -6035,9 +6164,20 @@ def _collect_autopilot_status_payload(
         "profiles": profiles,
         "model_routing": model_routing,
     }
-    if ap_fail_closed:
+    rep_fail_closed = bool(ap_fail_closed or reporting.get("fail_closed"))
+    eff_ap_warns = list(ap_scope_warnings or reporting.get("scope_warnings") or [])
+    if rep_fail_closed:
         out_payload["fail_closed"] = True
-        out_payload["scope_warnings"] = list(ap_scope_warnings)
+        out_payload["scope_warnings"] = eff_ap_warns
+        out_payload["quarantined_cards"] = []
+        out_payload["consecutive_failures"] = 0
+        out_payload["what_succeeded"] = []
+        out_payload["status"] = "fail_closed"
+        out_payload["escalation_tier"] = 3
+        if reporting.get("fail_closed"):
+            out_payload["why_stopped"] = reporting.get("why_stopped")
+            out_payload["question_for_human"] = None
+            out_payload["resume_command"] = None
     return out_payload
 
 

@@ -9327,10 +9327,35 @@ def _tool_autopilot_report(server: "EosMcpServer", args: dict[str, Any]) -> dict
     dropped_terms: list[str] = []
 
     def _collect_dropped_from_blocker(blk_obj: Mapping[str, Any]) -> None:
-        for k in ("card_uid", "uid", "source_card_uid", "card_id", "card", "epic", "epic_id", "reason"):
+        for k in (
+            "card_uid",
+            "uid",
+            "source_card_uid",
+            "card_id",
+            "card",
+            "epic",
+            "epic_id",
+            "reason",
+            "question_for_human",
+            "summary_one_liner",
+        ):
             tv = str(blk_obj.get(k) or "").strip()
             if len(tv) >= 4:
                 dropped_terms.append(tv)
+        ws_obj = blk_obj.get("why_stopped")
+        if isinstance(ws_obj, Mapping):
+            for wk in ("summary", "code"):
+                wv = str(ws_obj.get(wk) or "").strip()
+                if len(wv) >= 4:
+                    dropped_terms.append(wv)
+        elif isinstance(ws_obj, str):
+            wv = ws_obj.strip()
+            if len(wv) >= 4:
+                dropped_terms.append(wv)
+        if isinstance(blk_obj.get("blockers"), list):
+            for nested_blk in blk_obj["blockers"]:
+                if isinstance(nested_blk, Mapping):
+                    _collect_dropped_from_blocker(nested_blk)
 
     def _record_is_filtered(rec: Mapping[str, Any]) -> bool:
         return _is_autopilot_record_private(
@@ -9354,14 +9379,18 @@ def _tool_autopilot_report(server: "EosMcpServer", args: dict[str, Any]) -> dict
             return True
         return False
 
-    raw_hist = list(report.get("history") or [])
+    orig_hist = list(report.get("history") or [])
+    raw_hist = list(orig_hist)
+    top_hist_dropped = False
     if need_ap_filter:
         filtered_hist: list[dict[str, Any]] = []
-        for entry in raw_hist:
+        for h_idx, entry in enumerate(raw_hist):
             if not isinstance(entry, Mapping):
                 continue
             if _record_is_filtered(entry):
                 _collect_dropped_from_blocker(entry)
+                if h_idx == 0:
+                    top_hist_dropped = True
                 continue
             e_copy = dict(entry)
             if isinstance(e_copy.get("blockers"), list):
@@ -9491,13 +9520,50 @@ def _tool_autopilot_report(server: "EosMcpServer", args: dict[str, Any]) -> dict
     top_tier = _trust_tier_for(top_author)
     peer_flagged = is_multi_user and top_tier != "local_self"
 
-    why_stopped_out = report.get("why_stopped")
+    _synthetic_stop_codes = frozenset({
+        "kill_switch_active",
+        "autopilot_frozen",
+        "board_paused",
+        "consecutive_epic_failures_exceeded",
+        "budget_red",
+        "budget_orange",
+        "scope_config_fail_closed",
+    })
+    rep_why_stopped = report.get("why_stopped")
+    if top_hist_dropped:
+        if raw_hist and isinstance(latest_rec.get("why_stopped"), Mapping):
+            why_stopped_out = dict(latest_rec["why_stopped"])
+        elif isinstance(rep_why_stopped, Mapping) and str(rep_why_stopped.get("code") or "") in _synthetic_stop_codes:
+            why_stopped_out = dict(rep_why_stopped)
+        else:
+            why_stopped_out = None
+    else:
+        why_stopped_out = rep_why_stopped
     if isinstance(why_stopped_out, Mapping):
         why_stopped_out = dict(why_stopped_out)
         if why_stopped_out.get("summary"):
-            why_stopped_out["summary"] = _maybe_fence(
-                why_stopped_out["summary"], author=top_author, tier=top_tier
-            )
+            if need_ap_filter and _text_mentions_out_of_scope_card(
+                why_stopped_out["summary"],
+                filt_epic_names,
+                filt_rel_prefixes,
+                filt_card_uids,
+                filt_only_card_ids,
+                extra_terms=dropped_terms,
+            ):
+                why_stopped_out["summary"] = "[redacted]"
+            else:
+                why_stopped_out["summary"] = _maybe_fence(
+                    why_stopped_out["summary"], author=top_author, tier=top_tier
+                )
+        if why_stopped_out.get("code") and need_ap_filter and _text_mentions_out_of_scope_card(
+            why_stopped_out["code"],
+            filt_epic_names,
+            filt_rel_prefixes,
+            filt_card_uids,
+            filt_only_card_ids,
+            extra_terms=dropped_terms,
+        ):
+            why_stopped_out["code"] = "[redacted]"
 
     blockers_out: list[dict[str, Any]] = []
     for blk in kept_blockers_pre:
@@ -9552,8 +9618,26 @@ def _tool_autopilot_report(server: "EosMcpServer", args: dict[str, Any]) -> dict
     summary_one_liner_out = _maybe_fence(
         report.get("summary_one_liner") or "", author=top_author, tier=top_tier
     )
+    raw_question = (
+        (latest_rec.get("question_for_human") if raw_hist else None)
+        if top_hist_dropped
+        else report.get("question_for_human")
+    )
+    if (
+        raw_question is not None
+        and need_ap_filter
+        and _text_mentions_out_of_scope_card(
+            raw_question,
+            filt_epic_names,
+            filt_rel_prefixes,
+            filt_card_uids,
+            filt_only_card_ids,
+            extra_terms=dropped_terms,
+        )
+    ):
+        raw_question = "[redacted]"
     question_out = _maybe_fence(
-        report.get("question_for_human"), author=top_author, tier=top_tier
+        raw_question, author=top_author, tier=top_tier
     )
     resume_out = _scrub_val(report.get("resume_command")) if report.get("resume_command") else None
     status_md_out = (
@@ -9598,16 +9682,85 @@ def _resolve_reflex_epic_scope(
     epic_arg: str | None,
     *,
     exclude_private: bool,
+    viewer: Any = None,
+    oos_ep_names: set[str] | None = None,
+    oos_rel_prefixes: list[str] | None = None,
 ) -> Path | None:
     if epic_arg is None:
         return None
+    eff_viewer = (
+        viewer
+        if viewer is not None
+        else _resolve_server_viewer(
+            server,
+            {"exclude_private": exclude_private},
+            multi_user=_security_context(server.repo_root)["multi_user"],
+        )
+    )
+    clean_arg = epic_arg.rstrip("/")
+    clean_name = Path(clean_arg).name if clean_arg else ""
+    if oos_ep_names is None or oos_rel_prefixes is None:
+        calc_ep_names, calc_rel_prefixes, _, _ = _collect_out_of_scope_for_viewer(
+            server.repo_root, eff_viewer
+        )
+        eff_oos_names = set(calc_ep_names) if oos_ep_names is None else set(oos_ep_names)
+        eff_oos_rels = list(calc_rel_prefixes) if oos_rel_prefixes is None else list(oos_rel_prefixes)
+    else:
+        eff_oos_names = set(oos_ep_names)
+        eff_oos_rels = list(oos_rel_prefixes)
+
+    # Check direct candidate path for symlinked meta dir / EPIC.md before resolving.
+    repo_res = server.repo_root.resolve()
+    direct_cands: list[Path] = []
+    try:
+        raw_p = Path(clean_arg).expanduser()
+        cand_p = raw_p if raw_p.is_absolute() else (server.repo_root / raw_p)
+        direct_cands.append(cand_p)
+        if not raw_p.is_absolute() and "/" not in clean_arg:
+            direct_cands.append(server.repo_root / "specs" / clean_arg)
+    except Exception:  # noqa: BLE001
+        pass
+    for dc in direct_cands:
+        try:
+            dc_res = dc.resolve()
+            if dc_res.is_relative_to(repo_res) and (
+                _has_symlink_epic_meta_dir(dc_res) or _has_symlink_epic_md(dc_res)
+            ):
+                raise cns_privacy.PrivacyPolicyError(
+                    f"Epic {epic_arg!r} is outside caller scope and cannot be inspected",
+                    decision="deny_private_epic",
+                )
+        except cns_privacy.PrivacyPolicyError:
+            raise
+        except Exception:  # noqa: BLE001
+            pass
+
+    if (
+        clean_arg in eff_oos_names
+        or (clean_name and clean_name in eff_oos_names)
+        or _is_private_path_or_epic_ref(clean_arg, eff_oos_names, eff_oos_rels)
+    ):
+        raise cns_privacy.PrivacyPolicyError(
+            f"Epic {epic_arg!r} is outside caller scope and cannot be inspected",
+            decision="deny_private_epic",
+        )
+
+    _all_eps, sym_meta_dirs = _discover_repo_epics_and_symlink_meta(server.repo_root)
+    for sdir in sym_meta_dirs:
+        srel = _sanitize_repo_relative_path(sdir, server.repo_root).rstrip("/")
+        if sdir.name == clean_arg or (clean_name and sdir.name == clean_name) or srel == clean_arg:
+            raise cns_privacy.PrivacyPolicyError(
+                f"Epic {epic_arg!r} is outside caller scope and cannot be inspected",
+                decision="deny_private_epic",
+            )
+
     priv_names, priv_rels, priv_dirs = _collect_private_epic_scope(server.repo_root)
     matched_priv = next(
         (
             pdir
             for pdir in priv_dirs
-            if pdir.name == epic_arg.rstrip("/")
-            or _sanitize_repo_relative_path(pdir, server.repo_root) == epic_arg.rstrip("/")
+            if pdir.name == clean_arg
+            or _sanitize_repo_relative_path(pdir, server.repo_root) == clean_arg
         ),
         None,
     )
@@ -9618,16 +9771,55 @@ def _resolve_reflex_epic_scope(
                 decision="deny_private_epic",
             )
         if matched_priv is not None:
+            if _has_symlink_epic_meta_dir(matched_priv) or _has_symlink_epic_md(matched_priv):
+                raise cns_privacy.PrivacyPolicyError(
+                    f"Epic {epic_arg!r} is outside caller scope and cannot be inspected",
+                    decision="deny_private_epic",
+                )
+            _mp_p, mp_sc = _epic_scope_info(server.repo_root, matched_priv)
+            if not eff_viewer.can_see(mp_sc):
+                raise cns_privacy.PrivacyPolicyError(
+                    f"Epic {epic_arg!r} is outside caller scope and cannot be inspected",
+                    decision="deny_private_epic",
+                )
             return matched_priv
     ep, _ = _resolve_epic_and_card(
         server.repo_root,
         epic_arg,
-        viewer=_resolve_server_viewer(
-            server,
-            {"exclude_private": exclude_private},
-            multi_user=_security_context(server.repo_root)["multi_user"],
-        ),
+        viewer=eff_viewer,
     )
+    if _has_symlink_epic_meta_dir(ep.root) or _has_symlink_epic_md(ep):
+        raise cns_privacy.PrivacyPolicyError(
+            f"Epic {ep.name!r} is outside caller scope and cannot be inspected",
+            decision="deny_private_epic",
+        )
+    ep_disp = ep.display(ep.root).rstrip("/")
+    if (
+        ep.name in eff_oos_names
+        or ep.root.name in eff_oos_names
+        or _is_private_path_or_epic_ref(ep_disp, eff_oos_names, eff_oos_rels)
+    ):
+        raise cns_privacy.PrivacyPolicyError(
+            f"Epic {ep.name!r} is outside caller scope and cannot be inspected",
+            decision="deny_private_epic",
+        )
+    sc_map_rx, sc_ok_rx = _load_sidecar_scope_map(server.repo_root)
+    if not sc_ok_rx:
+        raise cns_privacy.PrivacyPolicyError(
+            f"Epic {ep.name!r} cannot be inspected while scope configuration is invalid",
+            decision="deny_private_epic",
+        )
+    _ep_p_rx, ep_sc_rx = _epic_scope_info(
+        server.repo_root,
+        ep,
+        sidecar_map=sc_map_rx,
+        sidecar_ok=sc_ok_rx,
+    )
+    if not eff_viewer.can_see(ep_sc_rx):
+        raise cns_privacy.PrivacyPolicyError(
+            f"Epic {ep.name!r} is outside caller scope and cannot be inspected",
+            decision="deny_private_epic",
+        )
     if exclude_private and cns_privacy.is_epic_in_private_stream(server.repo_root, ep.root):
         raise cns_privacy.PrivacyPolicyError(
             f"Epic {ep.name!r} belongs to a private stream and cannot be inspected with exclude_private=True",
@@ -9820,7 +10012,6 @@ def _tool_reflex_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
     exclude_private, gate_verdict, sec_ctx = _resolve_mcp_exclude_private(server, args)
     include_events = bool(args.get("include_events", False))
     epic_arg = str(args.get("epic") or "").strip() or None
-    epic_root = _resolve_reflex_epic_scope(server, epic_arg, exclude_private=exclude_private)
 
     eff_viewer_rx = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
     rx_fail_closed, rx_scope_warnings = _scope_config_fail_closed(server.repo_root)
@@ -9863,6 +10054,14 @@ def _tool_reflex_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
     use_binary_priv_sets = bool(exclude_private and not rx_has_isolated)
     oos_ep_names, oos_rel_prefixes, oos_card_uids, oos_only_cids = _collect_out_of_scope_for_viewer(
         server.repo_root, eff_viewer_rx
+    )
+    epic_root = _resolve_reflex_epic_scope(
+        server,
+        epic_arg,
+        exclude_private=exclude_private,
+        viewer=eff_viewer_rx,
+        oos_ep_names=oos_ep_names,
+        oos_rel_prefixes=oos_rel_prefixes,
     )
     rx_vis_iso_anchors = (
         _collect_visible_isolated_anchors(server.repo_root, eff_viewer_rx)
