@@ -1117,8 +1117,51 @@ def _compute_card_trust(
     return (tier, author, canonical_sha, approved_locally)
 
 
+def _has_symlink_epic_meta_dir(cand: Path) -> bool:
+    """Return True when ``cand/_cns`` or ``cand/_eos`` is a symlink (including dangling)."""
+    for m in ("_cns", "_eos"):
+        try:
+            if (cand / m).is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _has_symlink_epic_md(ep_or_root: Any) -> bool:
+    """Return True when an epic's ``EPIC.md`` candidate is a symlink (including dangling)."""
+    ep_root = (
+        Path(ep_or_root)
+        if isinstance(ep_or_root, (str, Path))
+        else (Path(ep_or_root.root) if hasattr(ep_or_root, "root") else Path(ep_or_root))
+    )
+    cands: list[Path] = []
+    if hasattr(ep_or_root, "eos"):
+        cands.append(Path(ep_or_root.eos) / "EPIC.md")
+    cands.extend((ep_root / "_cns" / "EPIC.md", ep_root / "_eos" / "EPIC.md", ep_root / "EPIC.md"))
+    for cand in cands:
+        try:
+            if cand.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _scope_config_fail_closed(repo_root: Path) -> tuple[bool, list[str]]:
+    """Return ``(fail_closed, warnings)`` when sidecar or mount scope config is invalid."""
+    warnings: list[str] = []
+    _, sidecar_ok = _load_sidecar_scope_map(repo_root)
+    if not sidecar_ok:
+        warnings.append("storage_scopes_sidecar_invalid_fail_closed")
+    mnt_ok, _ = _load_mount_scope_roots(repo_root)
+    if not mnt_ok:
+        warnings.append("storage_mounts_config_invalid_fail_closed")
+    return (not sidecar_ok or not mnt_ok), warnings
+
+
 def _is_discoverable_epic_dir(cand: Path) -> bool:
-    """Return True when ``cand`` has a non-symlink ``_cns``/``_eos`` dir with EPIC.md, work/, or STATE.md."""
+    """Return True when ``cand`` has a ``_cns``/``_eos`` dir (incl. symlinks) with EPIC.md, work/, or STATE.md."""
     try:
         if cand.is_symlink() or not cand.is_dir():
             return False
@@ -1127,7 +1170,9 @@ def _is_discoverable_epic_dir(cand: Path) -> bool:
     for m in ("_cns", "_eos"):
         meta = cand / m
         try:
-            if meta.is_symlink() or not meta.is_dir():
+            if meta.is_symlink():
+                return True
+            if not meta.is_dir():
                 continue
             ep_md = meta / "EPIC.md"
             st_md = meta / "STATE.md"
@@ -1144,9 +1189,15 @@ def _is_discoverable_epic_dir(cand: Path) -> bool:
     return False
 
 
-def _discover_repo_epics(repo_root: Path, *, include_configured_streams: bool = True) -> list[epic_mod.Epic]:
+def _discover_repo_epics_and_symlink_meta(
+    repo_root: Path,
+    *,
+    include_configured_streams: bool = True,
+) -> tuple[list[epic_mod.Epic], list[Path]]:
     epics: list[epic_mod.Epic] = []
     seen: set[Path] = set()
+    symlink_dirs: list[Path] = []
+    seen_symlink_dirs: set[Path] = set()
     repo_res = repo_root.resolve()
 
     def _add_ep(cand: Path) -> None:
@@ -1154,7 +1205,12 @@ def _discover_repo_epics(repo_root: Path, *, include_configured_streams: bool = 
             res = cand.resolve()
         except OSError:
             return
-        if res in seen or not _is_discoverable_epic_dir(res):
+        if not _is_discoverable_epic_dir(res):
+            return
+        if _has_symlink_epic_meta_dir(res) and res not in seen_symlink_dirs:
+            seen_symlink_dirs.add(res)
+            symlink_dirs.append(res)
+        if res in seen:
             return
         try:
             ep_obj = epic_mod.load_epic(res)
@@ -1214,6 +1270,9 @@ def _discover_repo_epics(repo_root: Path, *, include_configured_streams: bool = 
                 if d not in skip_dirs and not (cur / d).is_symlink()
             ]
 
+    if _has_symlink_epic_meta_dir(repo_root) and repo_res not in seen_symlink_dirs:
+        seen_symlink_dirs.add(repo_res)
+        symlink_dirs.append(repo_res)
     if (repo_root / "_cns" / "work").is_dir() or (repo_root / "_eos" / "work").is_dir():
         root_ep = epic_mod.load_epic(repo_root)
         seen.add(root_ep.root.resolve())
@@ -1283,6 +1342,13 @@ def _discover_repo_epics(repo_root: Path, *, include_configured_streams: bool = 
                         )
         except Exception:  # noqa: BLE001
             pass
+    return epics, symlink_dirs
+
+
+def _discover_repo_epics(repo_root: Path, *, include_configured_streams: bool = True) -> list[epic_mod.Epic]:
+    epics, _symlink_dirs = _discover_repo_epics_and_symlink_meta(
+        repo_root, include_configured_streams=include_configured_streams
+    )
     return epics
 
 
@@ -2047,6 +2113,7 @@ def _collect_private_card_scope(
     """Return ``(private_card_uids, private_only_card_ids)`` across repo and private-stream epics."""
     cs = streams_mod._storage_spi()
     sidecar_map, sidecar_ok = _load_sidecar_scope_map(repo_root)
+    mnt_ok, _mount_roots = _load_mount_scope_roots(repo_root)
     epics = _discover_repo_epics(repo_root)
     seen_roots = {ep.root.resolve() for ep in epics}
     for pdir in private_epic_dirs:
@@ -2063,6 +2130,7 @@ def _collect_private_card_scope(
     pub_cids: set[str] = set()
     for ep in epics:
         ep_rel = ep.display(ep.root)
+        ep_symlink_blocked = _has_symlink_epic_meta_dir(ep.root) or _has_symlink_epic_md(ep)
         ep_priv_info, ep_scope = _epic_scope_info(
             repo_root,
             ep,
@@ -2072,7 +2140,10 @@ def _collect_private_card_scope(
             sidecar_ok=sidecar_ok,
         )
         ep_is_priv = (
-            bool(ep_priv_info)
+            (not sidecar_ok)
+            or (not mnt_ok)
+            or ep_symlink_blocked
+            or bool(ep_priv_info)
             or ep_scope != cs.SCOPE_PUBLIC
             or cns_privacy.is_epic_in_private_stream(repo_root, ep.root)
             or _is_private_path_or_epic_ref(ep.name, private_epic_names, private_rel_prefixes)
@@ -2097,6 +2168,7 @@ def _collect_private_card_scope(
                     card_sc = _narrow_card_scope(card_sc, sidecar_sc)
                 is_priv = (
                     (not sidecar_ok)
+                    or (not mnt_ok)
                     or ep_is_priv
                     or card_sc != cs.SCOPE_PUBLIC
                     or cns_privacy.card_matches_private_policy(
@@ -2125,8 +2197,10 @@ def _collect_out_of_scope_for_viewer(
     """
     cs = streams_mod._storage_spi()
     sidecar_map, sidecar_ok = _load_sidecar_scope_map(repo_root)
+    mnt_ok, _mount_roots = _load_mount_scope_roots(repo_root)
+    fail_closed = (not sidecar_ok) or (not mnt_ok)
     private_epic_names, private_rel_prefixes, private_epic_dirs = _collect_private_epic_scope(repo_root)
-    epics = _discover_repo_epics(repo_root)
+    epics, symlink_meta_dirs = _discover_repo_epics_and_symlink_meta(repo_root)
     seen_roots = {ep.root.resolve() for ep in epics}
     for pdir in private_epic_dirs:
         try:
@@ -2151,8 +2225,16 @@ def _collect_out_of_scope_for_viewer(
     oos_cids: set[str] = set()
     vis_cids: set[str] = set()
     res_root = repo_root.resolve()
+    for sdir in symlink_meta_dirs:
+        if sdir.name:
+            oos_epic_names.add(sdir.name)
+        try:
+            _add_oos_rel(sdir.resolve().relative_to(res_root).as_posix())
+        except (OSError, ValueError):
+            pass
     local_cli_viewer = cs.ViewerContext.local_cli()
     for ep in epics:
+        ep_symlink_blocked = _has_symlink_epic_meta_dir(ep.root) or _has_symlink_epic_md(ep)
         ep_priv, ep_scope = _epic_scope_info(
             repo_root,
             ep,
@@ -2161,8 +2243,8 @@ def _collect_out_of_scope_for_viewer(
             sidecar_map=sidecar_map,
             sidecar_ok=sidecar_ok,
         )
-        ep_visible = bool(eff_viewer.can_see(ep_scope))
-        if not ep_visible or not sidecar_ok:
+        ep_visible = bool((not fail_closed) and (not ep_symlink_blocked) and eff_viewer.can_see(ep_scope))
+        if not ep_visible:
             if ep.name:
                 oos_epic_names.add(ep.name)
             if ep.root.name:
@@ -2213,13 +2295,13 @@ def _collect_out_of_scope_for_viewer(
                 card_sc, has_verified_sc = _resolve_locked_card_scope(
                     repo_root, ep, cid, card, ep_scope, sidecar_map, sidecar_ok, card_lp=card_lp
                 )
-                card_visible = bool(sidecar_ok and ep_visible and has_verified_sc and eff_viewer.can_see(card_sc))
+                card_visible = bool((not fail_closed) and ep_visible and has_verified_sc and eff_viewer.can_see(card_sc))
             else:
                 card_sc = _derive_effective_card_scope(card_meta, ep_scope, card_private=card_lp)
                 sidecar_sc = _sidecar_scope_for_card(repo_root, ep, cid, card, sidecar_map)
                 if sidecar_sc is not None:
                     card_sc = _narrow_card_scope(card_sc, sidecar_sc)
-                card_visible = bool(sidecar_ok and ep_visible and eff_viewer.can_see(card_sc))
+                card_visible = bool((not fail_closed) and ep_visible and eff_viewer.can_see(card_sc))
             if not card_visible:
                 oos_card_uids.add(uid)
                 oos_cids.add(cid)
@@ -2240,7 +2322,8 @@ def _collect_visible_isolated_anchors(
     """
     cs = streams_mod._storage_spi()
     sidecar_map, sidecar_ok = _load_sidecar_scope_map(repo_root)
-    if not sidecar_ok:
+    mnt_ok, _mount_roots = _load_mount_scope_roots(repo_root)
+    if not sidecar_ok or not mnt_ok:
         return set(), [], set(), set()
     private_epic_names, private_rel_prefixes, private_epic_dirs = _collect_private_epic_scope(repo_root)
     epics = _discover_repo_epics(repo_root)
@@ -3185,15 +3268,8 @@ def _epic_scope_info(
     )
     ep_fm: dict[str, Any] = {}
     ep_md: Path | None = None
-    symlink_check_cands: list[Path] = []
-    if hasattr(ep_or_root, "eos"):
-        symlink_check_cands.append(ep_or_root.eos / "EPIC.md")
-    symlink_check_cands.extend(
-        (ep_root / "_cns" / "EPIC.md", ep_root / "_eos" / "EPIC.md", ep_root / "EPIC.md")
-    )
-    for sc_cand in symlink_check_cands:
-        if sc_cand.is_symlink():
-            return (True, cs.SCOPE_LOCAL_PRIVATE)
+    if _has_symlink_epic_meta_dir(ep_root) or _has_symlink_epic_md(ep_or_root):
+        return (True, cs.SCOPE_LOCAL_PRIVATE)
     if hasattr(ep_or_root, "eos"):
         cand = ep_or_root.eos / "EPIC.md"
         if cand.is_file():
@@ -8923,13 +8999,14 @@ def _tool_autopilot_status(server: "EosMcpServer", args: dict[str, Any]) -> dict
             )
 
     eff_viewer_ap = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    ap_fail_closed, ap_scope_warnings = _scope_config_fail_closed(server.repo_root)
     ap_has_isolated = _viewer_has_isolated_scope(eff_viewer_ap)
     oos_ep_names, oos_rel_prefixes, oos_card_uids, oos_only_cids = _collect_out_of_scope_for_viewer(
         server.repo_root, eff_viewer_ap
     )
     ap_vis_iso_anchors = (
         _collect_visible_isolated_anchors(server.repo_root, eff_viewer_ap)
-        if not eff_viewer_ap.can_see("local_private") and ap_has_isolated
+        if not ap_fail_closed and not eff_viewer_ap.can_see("local_private") and ap_has_isolated
         else None
     )
     use_binary_priv_sets = bool(exclude_private and not ap_has_isolated)
@@ -8946,13 +9023,50 @@ def _tool_autopilot_status(server: "EosMcpServer", args: dict[str, Any]) -> dict
     filt_card_uids = set(oos_card_uids) | set(private_card_uids)
     filt_only_cids = set(oos_only_cids) | set(private_only_card_ids)
     need_ap_filter = bool(
-        exclude_private
+        ap_fail_closed
+        or exclude_private
         or filt_ep_names
         or filt_rel_prefixes
         or filt_card_uids
         or filt_only_cids
         or not eff_viewer_ap.can_see("local_private")
     )
+
+    if ap_fail_closed:
+        if isinstance(raw_ks.get("reason"), str) and raw_ks["reason"]:
+            raw_ks["reason"] = "[redacted_fail_closed]"
+        raw_agents = []
+        agents_out: list[dict[str, Any]] = []
+        ledger_ok = False
+        ledger_error: str | None = "; ".join(ap_scope_warnings)
+        ledger_summary: dict[str, Any] = {
+            "total_wins": 0,
+            "total_losses": 0,
+            "total_outcomes": 0,
+            "win_rate": 0.0,
+            "retained_count": 0,
+            "max_entries": cns_autopilot_kernel.DEFAULT_MAX_LEDGER_ENTRIES,
+            "exclude_private": exclude_private,
+            "recent": [],
+        }
+        payload: dict[str, Any] = {
+            "ok": True,
+            "fail_closed": True,
+            "scope_warnings": ap_scope_warnings,
+            "profile": server.profile,
+            "exclude_private": exclude_private,
+            "gate_verdict": gate_verdict,
+            "autopilot_module_enabled": autopilot_enabled,
+            "capability_profiles": profiles_out,
+            "budget": budget_band,
+            "kill_switch": raw_ks,
+            "agents": agents_out,
+            "agent_count": 0,
+            "ledger_ok": ledger_ok,
+            "ledger_error": ledger_error,
+            "ledger": ledger_summary,
+        }
+        return _scrub_host_paths_obj(payload, server.repo_root)
 
     if need_ap_filter and isinstance(raw_ks.get("reason"), str) and raw_ks["reason"]:
         raw_ks["reason"] = _scrub_oos_text(
@@ -9104,6 +9218,44 @@ def _tool_autopilot_report(server: "EosMcpServer", args: dict[str, Any]) -> dict
     include_markdown = bool(args.get("include_markdown", True))
 
     eff_viewer_rep = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    rep_fail_closed, rep_scope_warnings = _scope_config_fail_closed(server.repo_root)
+    if rep_fail_closed:
+        if epic_arg is not None:
+            raise cns_privacy.PrivacyPolicyError(
+                f"Epic {epic_arg!r} cannot be inspected while scope configuration is invalid",
+                decision="deny_private_epic",
+            )
+        return _scrub_host_paths_obj(
+            {
+                "ok": False,
+                "fail_closed": True,
+                "scope_warnings": rep_scope_warnings,
+                "profile": server.profile,
+                "exclude_private": exclude_private,
+                "gate_verdict": gate_verdict,
+                "state": "fail_closed",
+                "escalation_tier": 3,
+                "summary_one_liner": "; ".join(rep_scope_warnings),
+                "active_run": None,
+                "progress_since_last_report": None,
+                "budget": cns_device.get_current_budget_band(server.repo_root, repo_config=sec_ctx["cfg"]),
+                "breakers": {"quarantined_cards": [], "consecutive_failures": 0},
+                "blockers": [],
+                "why_stopped": {"summary": "; ".join(rep_scope_warnings)},
+                "what_succeeded": [],
+                "question_for_human": None,
+                "resume_command": None,
+                "history": [],
+                "status_markdown": "",
+                "status_md_path": _sanitize_repo_relative_path(
+                    cns_autopilot_kernel.autopilot_status_md_path(server.repo_root), server.repo_root
+                ),
+                "log_path": _sanitize_repo_relative_path(
+                    cns_autopilot_kernel.autopilot_status_log_path(server.repo_root), server.repo_root
+                ),
+            },
+            server.repo_root,
+        )
     rep_has_isolated = _viewer_has_isolated_scope(eff_viewer_rep)
     oos_ep_names, oos_rel_prefixes, oos_card_uids, oos_only_cids = _collect_out_of_scope_for_viewer(
         server.repo_root, eff_viewer_rep
@@ -9671,6 +9823,42 @@ def _tool_reflex_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
     epic_root = _resolve_reflex_epic_scope(server, epic_arg, exclude_private=exclude_private)
 
     eff_viewer_rx = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    rx_fail_closed, rx_scope_warnings = _scope_config_fail_closed(server.repo_root)
+    if rx_fail_closed:
+        budget_band = cns_device.get_current_budget_band(server.repo_root, repo_config=sec_ctx["cfg"])
+        ctrl = cns_board.get_control_state(server.repo_root)
+        payload = {
+            "ok": False,
+            "fail_closed": True,
+            "scope_warnings": rx_scope_warnings,
+            "dry_run": True,
+            "exclude_private": exclude_private,
+            "gate_verdict": gate_verdict,
+            "budget_band": budget_band.get("spend_band"),
+            "budget_band_allows": False,
+            "kill_switch_active": bool(budget_band.get("kill_switch_active", False)),
+            "board_paused": bool(ctrl.get("paused", False)),
+            "active_slots": 0,
+            "slot_cap": 0,
+            "within_slot_cap": True,
+            "llm_tokens_used": 0,
+            "state_exists": False,
+            "state_corrupt": False,
+            "state_mode_ok": True,
+            "config": {"rules_count": 0, "enabled_rules_count": 0},
+            "hop_counts": {},
+            "last_fired_at": {},
+            "dedup_history_count": 0,
+            "counters": {},
+            "rules": [],
+            "recent_events": [],
+            "wake_recommendations": [],
+            "evaluation_summary": None,
+            "config_warnings": list(rx_scope_warnings),
+        }
+        if include_events:
+            payload["events"] = []
+        return _scrub_host_paths_obj(payload, server.repo_root)
     rx_has_isolated = _viewer_has_isolated_scope(eff_viewer_rx)
     use_binary_priv_sets = bool(exclude_private and not rx_has_isolated)
     oos_ep_names, oos_rel_prefixes, oos_card_uids, oos_only_cids = _collect_out_of_scope_for_viewer(
@@ -9843,7 +10031,7 @@ def _tool_reflex_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
         "rules": status_res.get("rules"),
         "recent_events": recent_events,
         "wake_recommendations": wake_recs,
-        "evaluation_summary": eval_res.get("summary"),
+        "evaluation_summary": eval_res.get("summary") if not sidecar_corrupt else None,
         "config_warnings": status_res.get("config_warnings"),
     }
     if include_events:
@@ -9876,6 +10064,39 @@ def _tool_skills_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
     limit = int(args.get("limit") or 20)
 
     eff_viewer_sk = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    sk_fail_closed, sk_scope_warnings = _scope_config_fail_closed(server.repo_root)
+    if sk_fail_closed:
+        return _scrub_host_paths_obj(
+            {
+                "ok": False,
+                "fail_closed": True,
+                "scope_warnings": sk_scope_warnings,
+                "observations_count": 0,
+                "quarantined_count": 0,
+                "admitted_count": 0,
+                "verified_count": 0,
+                "revoked_count": 0,
+                "tampered_count": 0,
+                "external_proposals_count": 0,
+                "pending_external_proposals_count": 0,
+                "tampered": [],
+                "errors": list(sk_scope_warnings),
+                "verified_ids": [],
+                "observations": [],
+                "admitted_skills": [],
+                "verification": {
+                    "ok": False,
+                    "fail_closed": True,
+                    "verified_count": 0,
+                    "verified_ids": [],
+                    "tampered_count": 0,
+                    "tampered": [],
+                    "errors": list(sk_scope_warnings),
+                },
+                "gate_verdict": gate_verdict,
+            },
+            server.repo_root,
+        )
     sk_has_isolated = _viewer_has_isolated_scope(eff_viewer_sk)
     oos_ep_names, oos_rel_prefixes, oos_card_uids, oos_only_cids = _collect_out_of_scope_for_viewer(
         server.repo_root, eff_viewer_sk

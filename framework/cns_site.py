@@ -3188,8 +3188,19 @@ def _collect_autopilot_private_scope(
     return priv_epics, priv_rels, private_card_uids, priv_only_cids
 
 
+def _has_symlink_epic_meta_dir(cand: Path) -> bool:
+    """Return True when ``cand/_cns`` or ``cand/_eos`` is a symlink (including dangling)."""
+    for m in ("_cns", "_eos"):
+        try:
+            if (cand / m).is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
 def _is_discoverable_epic_dir(cand: Path) -> bool:
-    """Return True when ``cand`` has a non-symlink ``_cns``/``_eos`` dir with EPIC.md, work/, or STATE.md."""
+    """Return True when ``cand`` has a ``_cns``/``_eos`` dir (incl. symlinks) with EPIC.md, work/, or STATE.md."""
     try:
         if cand.is_symlink() or not cand.is_dir():
             return False
@@ -3198,7 +3209,9 @@ def _is_discoverable_epic_dir(cand: Path) -> bool:
     for m in ("_cns", "_eos"):
         meta = cand / m
         try:
-            if meta.is_symlink() or not meta.is_dir():
+            if meta.is_symlink():
+                return True
+            if not meta.is_dir():
                 continue
             ep_md = meta / "EPIC.md"
             st_md = meta / "STATE.md"
@@ -3224,19 +3237,28 @@ def _discover_extra_epics_for_scope(
     mount_scope_roots: list[tuple[Path, str]] | None = None,
     mount_scope_ok: bool = True,
     extra_rel_paths: list[str] | None = None,
+    out_symlink_epics: list[Path] | None = None,
 ) -> list[Any]:
-    """Discover work-only, absent-EPIC.md, and dangling-symlink-EPIC.md epics in streams/mounts/private roots."""
+    """Discover work-only, absent-EPIC.md, and symlinked-meta/EPIC.md epics in streams/mounts/private roots."""
     extras: list[Any] = []
     skip_base = set(cns_board._SCAN_SKIP_DIRS)
+    if out_symlink_epics is not None and _has_symlink_epic_meta_dir(resolved_root):
+        if resolved_root not in out_symlink_epics:
+            out_symlink_epics.append(resolved_root)
 
     def _add_ep(cand: Path) -> None:
         try:
             res_c = cand.resolve()
         except OSError:
             return
-        if res_c in seen_roots or not res_c.is_relative_to(resolved_root):
+        if not res_c.is_relative_to(resolved_root):
             return
         if not _is_discoverable_epic_dir(res_c):
+            return
+        if out_symlink_epics is not None and _has_symlink_epic_meta_dir(res_c):
+            if res_c not in out_symlink_epics:
+                out_symlink_epics.append(res_c)
+        if res_c in seen_roots:
             return
         try:
             extras.append(eff_epic_mod.load_epic(res_c))
@@ -3404,6 +3426,7 @@ def _collect_autopilot_scope_index(
 
     sc_ok, sidecar_map = _load_merged_sidecar_scope_map(resolved_root)
     mnt_ok, mount_scope_roots = _load_mount_scope_roots(resolved_root)
+    fail_closed = (not sc_ok) or (not mnt_ok)
 
     def _is_scope_blocked(eff_scope: str) -> bool:
         norm = _cs_git.normalize_scope_id(eff_scope)
@@ -3524,6 +3547,7 @@ def _collect_autopilot_scope_index(
                 norm_e = cns_board.normalize_owned_path(extra)
                 if norm_e and norm_e not in scan_rels:
                     scan_rels.append(norm_e)
+        symlink_meta_epics: list[Path] = []
         epics.extend(
             _discover_extra_epics_for_scope(
                 resolved_root,
@@ -3533,8 +3557,16 @@ def _collect_autopilot_scope_index(
                 mount_scope_roots=mount_scope_roots,
                 mount_scope_ok=mnt_ok,
                 extra_rel_paths=scan_rels,
+                out_symlink_epics=symlink_meta_epics,
             )
         )
+        for sdir in symlink_meta_epics:
+            if sdir.name:
+                priv_epics.add(sdir.name)
+            try:
+                _add_rel(sdir.resolve().relative_to(resolved_root).as_posix())
+            except (OSError, ValueError):
+                pass
         for ep in epics:
             ep_res = ep.root.resolve()
             meta_dir = getattr(ep, "meta_dir", ep.root)
@@ -3544,7 +3576,7 @@ def _collect_autopilot_scope_index(
                 ep.root / "_eos" / "EPIC.md",
                 ep.root / "EPIC.md",
             )
-            ep_md_symlink = any(cand.is_symlink() for cand in ep_md_cands)
+            ep_md_symlink = _has_symlink_epic_meta_dir(ep.root) or any(cand.is_symlink() for cand in ep_md_cands)
             ep_md = next(
                 (cand for cand in ep_md_cands if cand.exists() or cand.is_symlink()),
                 None,
@@ -3583,7 +3615,9 @@ def _collect_autopilot_scope_index(
                     meta_dir=meta_dir,
                     cs_git_mod=_cs_git,
                 )
-            if viewer is None:
+            if fail_closed or ep_md_failed:
+                ep_blocked = True
+            elif viewer is None:
                 ep_blocked = (
                     cns_privacy.is_epic_in_private_stream(resolved_root, ep.root)
                     or (ep.name in priv_epics)
@@ -3680,7 +3714,9 @@ def _collect_autopilot_scope_index(
                 if c_matches_pol and c_scope == "public":
                     c_scope = "local_private" if c_is_lp else "repo_private"
                 c_scope = _cs_git._more_restrictive_scope(ep_scope, c_scope)
-                if viewer is None:
+                if fail_closed or ep_md_failed:
+                    is_blocked = True
+                elif viewer is None:
                     is_blocked = ep_blocked or c_matches_pol or c_scope != "public"
                 else:
                     is_blocked = ep_blocked or _is_scope_blocked(c_scope)
@@ -3702,7 +3738,11 @@ def _collect_autopilot_scope_index(
                                 pass
                     else:
                         non_iso_vis_cids.add(cid)
-    iso_anchors = (iso_epics, iso_rels, iso_card_uids, (iso_cids - non_iso_vis_cids))
+    iso_anchors = (
+        (set(), [], set(), set())
+        if fail_closed
+        else (iso_epics, iso_rels, iso_card_uids, (iso_cids - non_iso_vis_cids))
+    )
     return priv_epics, priv_rels, private_card_uids, (priv_cids - pub_cids), iso_anchors
 
 
@@ -4928,6 +4968,7 @@ def _filter_quarantined_cards_for_viewer(
         if not mnt_ok:
             return []
         seen_ep_roots = {ep.root.resolve() for ep in epics}
+        symlink_meta_epics: list[Path] = []
         epics.extend(
             _discover_extra_epics_for_scope(
                 repo_res,
@@ -4936,14 +4977,17 @@ def _filter_quarantined_cards_for_viewer(
                 cfg_streams=cfg_streams,
                 mount_scope_roots=mount_scope_roots,
                 mount_scope_ok=mnt_ok,
+                out_symlink_epics=symlink_meta_epics,
             )
         )
+        symlink_blocked_names = {p.name for p in symlink_meta_epics if p.name}
         ep_by_name = {ep.name: ep for ep in epics}
     except Exception:  # noqa: BLE001 — fail closed on scope resolution error
         return []
 
     viewer_key = str(getattr(eff_viewer, "viewer_clearance_hash", "") or "")
     ep_scopes_by_viewer: dict[tuple[str, str], tuple[bool, str]] = {}
+    blocked_ep_cks: set[tuple[str, str]] = set()
     cards_by_viewer_ep: dict[tuple[str, str], dict[str, Any] | None] = {}
     kept: list[str] = []
     for uid in raw_list:
@@ -4951,6 +4995,8 @@ def _filter_quarantined_cards_for_viewer(
             ep_name, cid = uid.split("/", 1)
         else:
             ep_name, cid = "", uid
+        if ep_name and ep_name in symlink_blocked_names:
+            continue
         ep = ep_by_name.get(ep_name) if ep_name else None
         scan_failed = False
         if ep is None:
@@ -4974,6 +5020,8 @@ def _filter_quarantined_cards_for_viewer(
                 kept.append(uid)
             continue
         ep_ck = (viewer_key, ep.name)
+        if ep_ck in blocked_ep_cks:
+            continue
         if ep_ck not in ep_scopes_by_viewer:
             ep_meta: dict[str, Any] = {}
             meta_dir = getattr(ep, "meta_dir", ep.root)
@@ -4983,8 +5031,8 @@ def _filter_quarantined_cards_for_viewer(
                 ep.root / "_eos" / "EPIC.md",
                 ep.root / "EPIC.md",
             )
-            if any(cand.is_symlink() for cand in ep_md_cands):
-                ep_scopes_by_viewer[ep_ck] = (True, "local_private")
+            if _has_symlink_epic_meta_dir(ep.root) or any(cand.is_symlink() for cand in ep_md_cands):
+                blocked_ep_cks.add(ep_ck)
                 continue
             ep_md_cand = next((cand for cand in ep_md_cands if cand.is_file()), None)
             ep_md: Path | None = None
@@ -4995,10 +5043,10 @@ def _filter_quarantined_cards_for_viewer(
                     if isinstance(parsed, dict):
                         ep_meta = parsed
                     else:
-                        ep_scopes_by_viewer[ep_ck] = (True, "local_private")
+                        blocked_ep_cks.add(ep_ck)
                         continue
                 except Exception:  # noqa: BLE001
-                    ep_scopes_by_viewer[ep_ck] = (True, "local_private")
+                    blocked_ep_cks.add(ep_ck)
                     continue
             ep_is_lp_e, ep_scope_e = _resolve_epic_stream_scope(
                 repo_root,
@@ -5362,12 +5410,20 @@ def _collect_autopilot_status_payload(
     ap_has_isolated = _viewer_has_isolated_scope(_eff_v) and not bool(getattr(_eff_v, "is_static_export", False))
     use_binary_priv_sets = bool(excl_priv and not ap_has_isolated)
     block_local_dotdirs = _eff_v is None or bool(getattr(_eff_v, "is_static_export", False)) or not _eff_v.can_see("local_private")
+    sc_ok_ap, _ = _load_merged_sidecar_scope_map(repo_root)
+    mnt_ok_ap, _ = _load_mount_scope_roots(repo_root)
+    ap_scope_warnings: list[str] = []
+    if not sc_ok_ap:
+        ap_scope_warnings.append("storage_scopes_sidecar_invalid_fail_closed")
+    if not mnt_ok_ap:
+        ap_scope_warnings.append("storage_mounts_config_invalid_fail_closed")
+    ap_fail_closed = (not sc_ok_ap) or (not mnt_ok_ap)
     priv_epics, priv_rels, priv_card_uids, priv_only_cids, iso_anchors = _collect_autopilot_scope_index(
         repo_root,
         ctx.epic_mod,
         viewer=_eff_v,
     )
-    has_blocked_scope = bool(excl_priv or priv_epics or priv_rels or priv_card_uids or priv_only_cids)
+    has_blocked_scope = bool(ap_fail_closed or excl_priv or priv_epics or priv_rels or priv_card_uids or priv_only_cids)
 
     # 1. Kill-switch state
     try:
@@ -5382,7 +5438,14 @@ def _collect_autopilot_status_payload(
             "escalated_sigkill": [],
             "skipped_unmanaged": [],
         }
-    if has_blocked_scope:
+    if ap_fail_closed:
+        for ks_txt_k in ("reason", "clear_reason"):
+            if isinstance(kill_switch.get(ks_txt_k), str) and kill_switch[ks_txt_k]:
+                kill_switch[ks_txt_k] = "[redacted_fail_closed]"
+        for ks_list_k in ("terminated", "escalated_sigkill", "skipped_unmanaged"):
+            if isinstance(kill_switch.get(ks_list_k), list):
+                kill_switch[ks_list_k] = []
+    elif has_blocked_scope:
         for ks_txt_k in ("reason", "clear_reason"):
             if isinstance(kill_switch.get(ks_txt_k), str) and kill_switch[ks_txt_k]:
                 kill_switch[ks_txt_k] = _scrub_kill_switch_text(
@@ -5436,38 +5499,39 @@ def _collect_autopilot_status_payload(
 
     # 3. Active Agent Registry
     agents: list[dict[str, Any]] = []
-    try:
-        raw_agents = cns_board.list_agent_registry(
-            repo_root,
-            include_inactive=False,
-            exclude_private=use_binary_priv_sets,
-        )
-        for rec in raw_agents:
-            if not isinstance(rec, dict):
-                continue
-            if has_blocked_scope and _is_autopilot_record_private(
-                rec,
-                priv_epics,
-                priv_rels,
-                priv_card_uids,
-                priv_only_cids,
-                viewer=_eff_v,
-                check_is_private_flag=use_binary_priv_sets,
-                isolated_anchors=iso_anchors,
-            ):
-                continue
-            item = dict(rec)
-            if has_blocked_scope and isinstance(item.get("note"), str) and item["note"]:
-                item["note"] = _scrub_blocked_scope_text(
-                    item["note"], priv_epics, priv_rels, priv_card_uids, priv_only_cids
-                )
-            if excl_priv:
-                item.pop("worktree", None)
-                item.pop("host", None)
-                item.pop("user", None)
-            agents.append(item)
-    except Exception:  # noqa: BLE001
-        agents = []
+    if not ap_fail_closed:
+        try:
+            raw_agents = cns_board.list_agent_registry(
+                repo_root,
+                include_inactive=False,
+                exclude_private=use_binary_priv_sets,
+            )
+            for rec in raw_agents:
+                if not isinstance(rec, dict):
+                    continue
+                if has_blocked_scope and _is_autopilot_record_private(
+                    rec,
+                    priv_epics,
+                    priv_rels,
+                    priv_card_uids,
+                    priv_only_cids,
+                    viewer=_eff_v,
+                    check_is_private_flag=use_binary_priv_sets,
+                    isolated_anchors=iso_anchors,
+                ):
+                    continue
+                item = dict(rec)
+                if has_blocked_scope and isinstance(item.get("note"), str) and item["note"]:
+                    item["note"] = _scrub_blocked_scope_text(
+                        item["note"], priv_epics, priv_rels, priv_card_uids, priv_only_cids
+                    )
+                if excl_priv:
+                    item.pop("worktree", None)
+                    item.pop("host", None)
+                    item.pop("user", None)
+                agents.append(item)
+        except Exception:  # noqa: BLE001
+            agents = []
 
     # 4. Zero-Token Reflex status
     cns_ref_mod = _load_eos_reflex()
@@ -5480,7 +5544,9 @@ def _collect_autopilot_status_payload(
         "recent_events": [],
         "counters": {},
     }
-    if cns_ref_mod is not None:
+    if ap_fail_closed:
+        reflex["error"] = "; ".join(ap_scope_warnings)
+    elif cns_ref_mod is not None:
         try:
             reflex = cns_ref_mod.get_reflex_status(
                 repo_root,
@@ -5521,7 +5587,9 @@ def _collect_autopilot_status_payload(
         "observations": [],
         "admitted_skills": [],
     }
-    if cns_sk_mod is not None:
+    if ap_fail_closed:
+        skills["errors"] = list(ap_scope_warnings)
+    elif cns_sk_mod is not None:
         try:
             skills = cns_sk_mod.get_skills_status(repo_root, exclude_private=use_binary_priv_sets, limit=20)
             try:
@@ -5698,7 +5766,9 @@ def _collect_autopilot_status_payload(
         "exclude_private": excl_priv,
     }
     profiles: list[dict[str, Any]] = []
-    if cns_kern_mod is not None:
+    if ap_fail_closed:
+        ledger["error"] = "; ".join(ap_scope_warnings)
+    elif cns_kern_mod is not None:
         try:
             ledger_obj = cns_kern_mod.ResultsLedger(repo_root)
             ledger = ledger_obj.summarize(
@@ -5869,29 +5939,44 @@ def _collect_autopilot_status_payload(
         "history": [],
         "config": cns_config.load_autopilot_reporting_config(site_repo_cfg_for_rep),
     }
-    try:
-        reporting = _collect_autopilot_report_payload(
-            ctx,
-            since="24h",
-            history=10,
-            include_markdown=False,
-            site_repo_cfg=site_repo_cfg_for_rep,
-            exclude_private=bool(exclude_private is True),
-            viewer=_eff_v,
-            live_state={
-                "kill_switch_active": bool(kill_switch.get("active", False)),
-                "board_paused": board_paused,
-                "autopilot_frozen": autopilot_frozen,
-                "canary_active": canary_active,
-                "cooloff_active": cooloff_active,
-                "budget": budget,
-            },
-        )
-    except Exception as exc:  # noqa: BLE001
-        reporting["error"] = cns_secret_patterns.redact_secrets(str(exc))[:240]
+    if ap_fail_closed:
+        reporting = {
+            "ok": False,
+            "fail_closed": True,
+            "scope_warnings": list(ap_scope_warnings),
+            "state": "fail_closed",
+            "escalation_tier": 3,
+            "history": [],
+            "blockers": [],
+            "what_succeeded": [],
+            "breakers": {"quarantined_cards": [], "consecutive_failures": 0},
+            "config": cns_config.load_autopilot_reporting_config(site_repo_cfg_for_rep),
+            "error": "; ".join(ap_scope_warnings),
+        }
+    else:
+        try:
+            reporting = _collect_autopilot_report_payload(
+                ctx,
+                since="24h",
+                history=10,
+                include_markdown=False,
+                site_repo_cfg=site_repo_cfg_for_rep,
+                exclude_private=bool(exclude_private is True),
+                viewer=_eff_v,
+                live_state={
+                    "kill_switch_active": bool(kill_switch.get("active", False)),
+                    "board_paused": board_paused,
+                    "autopilot_frozen": autopilot_frozen,
+                    "canary_active": canary_active,
+                    "cooloff_active": cooloff_active,
+                    "budget": budget,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            reporting["error"] = cns_secret_patterns.redact_secrets(str(exc))[:240]
 
     wave_history_out: list[dict[str, Any]] = []
-    if cns_kern_mod is not None and hasattr(cns_kern_mod, "load_wave_history"):
+    if not ap_fail_closed and cns_kern_mod is not None and hasattr(cns_kern_mod, "load_wave_history"):
         try:
             wh_doc = cns_kern_mod.load_wave_history(repo_root)
             raw_waves = wh_doc.get("waves") if isinstance(wh_doc, Mapping) else []
@@ -5921,7 +6006,7 @@ def _collect_autopilot_status_payload(
             wave_history_out = []
 
     rep_breakers = reporting.get("breakers") if isinstance(reporting.get("breakers"), Mapping) else {}
-    return {
+    out_payload: dict[str, Any] = {
         "ok": True,
         "repo_id": ctx.repo_id,
         "writable": ctx.writable,
@@ -5932,10 +6017,10 @@ def _collect_autopilot_status_payload(
         "canary_active": canary_active,
         "cooloff_active": cooloff_active,
         "board_paused": board_paused,
-        "quarantined_cards": list(rep_breakers.get("quarantined_cards") or []),
-        "consecutive_failures": int(rep_breakers.get("consecutive_failures") or 0),
+        "quarantined_cards": [] if ap_fail_closed else list(rep_breakers.get("quarantined_cards") or []),
+        "consecutive_failures": 0 if ap_fail_closed else int(rep_breakers.get("consecutive_failures") or 0),
         "why_stopped": reporting.get("why_stopped"),
-        "what_succeeded": list(reporting.get("what_succeeded") or []),
+        "what_succeeded": [] if ap_fail_closed else list(reporting.get("what_succeeded") or []),
         "question_for_human": reporting.get("question_for_human"),
         "resume_command": reporting.get("resume_command"),
         "reporting": reporting,
@@ -5950,6 +6035,10 @@ def _collect_autopilot_status_payload(
         "profiles": profiles,
         "model_routing": model_routing,
     }
+    if ap_fail_closed:
+        out_payload["fail_closed"] = True
+        out_payload["scope_warnings"] = list(ap_scope_warnings)
+    return out_payload
 
 
 def _sanitize_governance_payload_for_privacy(
@@ -6306,7 +6395,9 @@ def _collect_external_skill_proposals_section(
     )
     cns_sk_mod = _load_eos_skills()
     proposals_out: list[dict[str, Any]] = []
-    if cns_sk_mod is not None:
+    sc_ok_ext, _ = _load_merged_sidecar_scope_map(repo_root)
+    mnt_ok_ext, _ = _load_mount_scope_roots(repo_root)
+    if sc_ok_ext and mnt_ok_ext and cns_sk_mod is not None:
         try:
             raw_ext = cns_sk_mod.list_external_skill_proposals(
                 repo_root,
@@ -9859,11 +9950,7 @@ def create_live_server(
             # (even when EPIC.md is absent or the requested file does not exist).
             mnt_ok_doc, mount_roots_doc = _load_mount_scope_roots(target_ctx.repo_root)
             if not mnt_ok_doc:
-                if eff_viewer is None:
-                    return True
-                doc_eff_scope = _site_storage_git._more_restrictive_scope(doc_eff_scope, "local_private")
-                if not eff_viewer.can_see(doc_eff_scope):
-                    return True
+                return True
             else:
                 for mr_doc, m_scope_doc in mount_roots_doc:
                     if res_doc == mr_doc or res_doc.is_relative_to(mr_doc):
@@ -9880,11 +9967,7 @@ def create_live_server(
             if res_doc.is_relative_to(repo_res):
                 sc_ok_doc, sidecar_map_doc = _load_merged_sidecar_scope_map(repo_res)
                 if not sc_ok_doc:
-                    if eff_viewer is None:
-                        return True
-                    doc_eff_scope = _site_storage_git._more_restrictive_scope(doc_eff_scope, "local_private")
-                    if not eff_viewer.can_see(doc_eff_scope):
-                        return True
+                    return True
 
             # Check owning epic directories and ancestor epic sidecars up to repo_root
             cur = res_doc if res_doc.is_dir() else res_doc.parent
@@ -9923,15 +10006,16 @@ def create_live_server(
                         cur / "EPIC.md",
                     )
                 )
-                has_symlink_ep_md = any(cand.is_symlink() for cand in ep_md_cands)
+                has_symlink_ep_md = _has_symlink_epic_meta_dir(cur) or any(cand.is_symlink() for cand in ep_md_cands)
                 epic_md = next((cand for cand in ep_md_cands if cand.is_file()), None)
                 is_cur_epic = has_symlink_ep_md or (epic_md is not None) or (
                     cur != repo_res and _is_discoverable_epic_dir(cur)
                 )
                 if is_cur_epic and not checked_nearest_epic_md:
+                    if has_symlink_ep_md:
+                        return True
                     if (
-                        has_symlink_ep_md
-                        or cns_privacy.is_epic_in_private_stream(target_ctx.repo_root, cur)
+                        cns_privacy.is_epic_in_private_stream(target_ctx.repo_root, cur)
                         or cns_control._is_private_epic_dir(target_ctx.repo_root, cur)
                     ):
                         if eff_viewer is None:
@@ -9942,11 +10026,7 @@ def create_live_server(
                     elif epic_md is not None:
                         ep_fm, _ = cns_privacy._split_card_front_matter(epic_md)
                         if not isinstance(ep_fm, dict):
-                            if eff_viewer is None:
-                                return True
-                            doc_eff_scope = _site_storage_git._more_restrictive_scope(doc_eff_scope, "local_private")
-                            if not eff_viewer.can_see(doc_eff_scope):
-                                return True
+                            return True
                         else:
                             ep_is_priv_doc, ep_scope = _resolve_epic_stream_scope(
                                 target_ctx.repo_root,

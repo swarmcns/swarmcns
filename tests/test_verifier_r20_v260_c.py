@@ -313,8 +313,13 @@ def test_p1_r20_3_dangling_symlink_epic_md_fails_closed(tmp_path: Path) -> None:
     assert cns_mcp._epic_scope_info(repo, dng_ep) == (True, "local_private")
     assert cns_mcp._epic_scope_info(repo, dual_ep) == (True, "local_private")
 
-    # MCP checks: hidden from public and mount:vault, visible to local_private.
-    for denied in (["public"], ["public", "mount:vault"], ["public", "repo_private"]):
+    # MCP checks: dangling-symlink EPIC.md fails closed across ALL viewers (including local_private).
+    for denied in (
+        ["public"],
+        ["public", "mount:vault"],
+        ["public", "repo_private"],
+        ["public", "repo_private", "local_private"],
+    ):
         srv = cns_mcp.CnsMcpServer(repo, profile="full", allowed_scopes=denied)
         for tool in ("cns_autopilot_status", "cns_skills_status"):
             is_err, pay = _call_tool(srv, tool, {"exclude_private": False})
@@ -323,15 +328,7 @@ def test_p1_r20_3_dangling_symlink_epic_md_fails_closed(tmp_path: Path) -> None:
             for s in all_sentinels:
                 assert s not in blob, (denied, tool, s)
 
-    srv_lp = cns_mcp.CnsMcpServer(
-        repo, profile="full", allowed_scopes=["public", "repo_private", "local_private"]
-    )
-    is_err_ap, pay_ap = _call_tool(srv_lp, "cns_autopilot_status", {"exclude_private": False})
-    assert not is_err_ap, pay_ap
-    for s in ("DNG801_EPIC_LEDGER", "DUAL802_EPIC_LEDGER", "DUAL802_CARD_LEDGER"):
-        assert s in json.dumps(pay_ap)
-
-    # HTTP checks: hidden from public & mount:vault, visible to local_private; /api/doc returns 403.
+    # HTTP checks: fails closed across ALL viewers (including local_private); /api/doc returns 403.
     site_srv = cns_site.create_live_server(
         repo,
         host="127.0.0.1",
@@ -342,7 +339,7 @@ def test_p1_r20_3_dangling_symlink_epic_md_fails_closed(tmp_path: Path) -> None:
         viewer=_viewer(["public", "repo_private", "local_private", "mount:vault"]),
     )
     try:
-        for hdr in ("public", "public,mount:vault"):
+        for hdr in ("public", "public,mount:vault", "public,repo_private,local_private"):
             st, _, body = _invoke_site(
                 site_srv,
                 "GET",
@@ -365,17 +362,6 @@ def test_p1_r20_3_dangling_symlink_epic_md_fails_closed(tmp_path: Path) -> None:
                     headers={"X-CNS-Scopes": hdr},
                 )
                 assert st_doc == 403, (hdr, p, st_doc)
-
-        st_lp, _, body_lp = _invoke_site(
-            site_srv,
-            "GET",
-            "/api/autopilot/status",
-            headers={"X-CNS-Scopes": "public,repo_private,local_private"},
-        )
-        assert st_lp == 200
-        raw_lp = body_lp.decode("utf-8")
-        for s in all_sentinels:
-            assert s in raw_lp, s
     finally:
         site_srv.server_close()
 
@@ -446,7 +432,7 @@ def test_p1_r20_3_is_path_in_private_scope_sidecar_and_invalid_mount_fail_closed
             "/api/doc?path=specs/EPIC_001_PUB/nonexistent.md",
             headers={"X-CNS-Scopes": "public,local_private"},
         )
-        assert st_bad_sc_lp == 404, st_bad_sc_lp
+        assert st_bad_sc_lp == 403, st_bad_sc_lp
 
         # Remove corrupt sidecar, then break storage.mounts default_scope -> fail closed.
         sc_path.write_text("{}", encoding="utf-8")
@@ -469,6 +455,6 @@ def test_p1_r20_3_is_path_in_private_scope_sidecar_and_invalid_mount_fail_closed
             "/api/doc?path=specs/EPIC_001_PUB/nonexistent.md",
             headers={"X-CNS-Scopes": "public,local_private"},
         )
-        assert st_bad_mnt_lp == 404, st_bad_mnt_lp
+        assert st_bad_mnt_lp == 403, st_bad_mnt_lp
     finally:
         site_srv.server_close()
