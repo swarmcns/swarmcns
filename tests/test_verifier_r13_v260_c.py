@@ -403,8 +403,7 @@ def test_p0_r13_1_merged_sidecars_and_symlink_corrupt_fail_closed(tmp_path: Path
     )
     assert k_ok is True
     assert k_map[lp_key] == "local_private"
-    # Note: cns_autopilot_kernel._load_merged_sidecar_scope_map still uses _more_restrictive_scope on this branch (fixed in P1-R35-3).
-    assert k_map[sc_key] == "local_private"
+    assert k_map[sc_key] == cns_storage_git._SCOPE_CONFLICT
 
     # Kernel filter rejects both S2-SIDECAR-LP and S2-SC for public, and S2-SC for mount:vault (conflict narrowed to lp).
     v_pub = cns_storage.ViewerContext.public_only()

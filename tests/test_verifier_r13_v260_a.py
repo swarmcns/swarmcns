@@ -295,9 +295,9 @@ def test_p0_r13_1_partial_migration_merges_both_sidecars_monotonically(tmp_path:
     assert "EPIC_001_PUB/S1-PUB" in sc_pub["priv_card_uids"]
     assert "S1-PUB" in sc_pub["unique_priv_cids"]
 
-    # Verify cns_reflex _narrow_scope_monotonic (note: still uses _more_restrictive_scope; reported to coordinator).
-    assert cns_reflex._narrow_scope_monotonic("local_private", "mount:vault") == "local_private"
-    assert cns_reflex._narrow_scope_monotonic("mount:vault", "mount:other") == "local_private"
+    # Verify cns_reflex _narrow_scope_monotonic fails closed with _SCOPE_CONFLICT on incomparable isolated conflicts.
+    assert cns_reflex._narrow_scope_monotonic("local_private", "mount:vault") == cns_storage_git._SCOPE_CONFLICT
+    assert cns_reflex._narrow_scope_monotonic("mount:vault", "mount:other") == cns_storage_git._SCOPE_CONFLICT
     assert cns_reflex._narrow_scope_monotonic("public", "mount:vault") == "mount:vault"
     assert cns_reflex._narrow_scope_monotonic("repo_private", "mount:vault") == "mount:vault"
     assert cns_reflex._narrow_scope_monotonic("public", "repo_private") == "repo_private"

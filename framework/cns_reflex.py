@@ -1950,7 +1950,9 @@ def _narrow_scope_monotonic(base_scope: str, extra_scope: str | None) -> str:
         return b
     import cns_storage_git as _cs_git_ns
 
-    return _cs_git_ns._more_restrictive_scope(
+    if b == _cs_git_ns._SCOPE_CONFLICT or e == _cs_git_ns._SCOPE_CONFLICT:
+        return _cs_git_ns._SCOPE_CONFLICT
+    return _cs_git_ns._clamp_boundary_scope(
         _cs_git_ns.normalize_scope_id(b),
         _cs_git_ns.normalize_scope_id(e),
     )
