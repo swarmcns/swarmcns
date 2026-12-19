@@ -600,6 +600,39 @@ def _clamp_scope_with_floor_or_none(
     return None
 
 
+_SCOPE_CONFLICT = "__cns_scope_conflict__"
+
+
+def _clamp_many_scopes_or_none(
+    *candidates: Any,
+    lattice: cns_storage.ScopeLattice | None = None,
+) -> str | None:
+    """Fold non-empty scope candidates with ``_clamp_scope_with_floor_or_none``.
+
+    Returns ``None`` when all candidates are ``None`` or blank (no constraint),
+    ``_SCOPE_CONFLICT`` when any candidate is invalid or incomparable with
+    another (never collapsing isolated conflicts into ``local_private``), and
+    otherwise the single effective canonical :data:`ScopeId`.
+    """
+    eff: str | None = None
+    for raw in candidates:
+        if raw is None:
+            continue
+        text = str(raw).strip()
+        if not text:
+            continue
+        if text == _SCOPE_CONFLICT or not cns_storage.is_valid_scope_id(text):
+            return _SCOPE_CONFLICT
+        if eff is None:
+            eff = text
+            continue
+        merged = _clamp_scope_with_floor_or_none(eff, text, lattice)
+        if merged is None:
+            return _SCOPE_CONFLICT
+        eff = merged
+    return eff
+
+
 def _load_sidecar_scope_map_fail_closed(root: Path) -> tuple[dict[str, str], bool]:
     """Monotonically merge ``.eos-local`` and ``.cns-local`` default-mount scope sidecars.
 
@@ -1054,7 +1087,7 @@ class _SidecarNarrowingStoreWrapper:
                 cands.append(cached_sc)
         if not cands:
             return None
-        return _clamp_monotonic_scope(*cands)
+        return _clamp_many_scopes_or_none(*cands)
 
     def _read_frontmatter_text_for_key(
         self,
@@ -1112,7 +1145,12 @@ class _SidecarNarrowingStoreWrapper:
             return eff_sc
         ep_sc = self._epic_policy_scope_for_key(clean_k)
         if ep_sc is not None:
-            eff_sc = _clamp_monotonic_scope(eff_sc, ep_sc)
+            if ep_sc == _SCOPE_CONFLICT:
+                return _SCOPE_CONFLICT
+            clamped_ep = _clamp_scope_with_floor_or_none(eff_sc, ep_sc)
+            if clamped_ep is None:
+                return _SCOPE_CONFLICT
+            eff_sc = clamped_ep
             if eff_sc not in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE):
                 return eff_sc
         clean_k_low = clean_k.lower()
@@ -1195,7 +1233,7 @@ class _SidecarNarrowingStoreWrapper:
             if eff_sc is None:
                 continue
             eff_sc = self._narrow_policy_scope(clean_k, eff_sc, entry_ref=entry.ref, viewer=viewer)
-            if not viewer.can_see(eff_sc):
+            if eff_sc == _SCOPE_CONFLICT or not viewer.can_see(eff_sc):
                 continue
             out.append(entry if eff_sc == entry.scope_id else _dc_replace(entry, scope_id=eff_sc))
         return out
@@ -1218,6 +1256,12 @@ class _SidecarNarrowingStoreWrapper:
                     reason="sidecar_scope_narrowed",
                 )
             eff_sc = self._narrow_policy_scope(clean_k, eff_sc, entry_ref=res.ref, viewer=viewer)
+            if eff_sc == _SCOPE_CONFLICT:
+                return cns_storage.Locked(
+                    ref=res.ref,
+                    scope_id=cns_storage.SCOPE_LOCAL_PRIVATE,
+                    reason="sidecar_scope_narrowed",
+                )
             if not viewer.can_see(eff_sc):
                 return cns_storage.Locked(
                     ref=res.ref,
@@ -1507,6 +1551,12 @@ class _SidecarNarrowingStoreWrapper:
                     except UnicodeDecodeError:
                         raw_txt = res.content.decode(res.encoding or "utf-8", errors="replace")
                     eff_sc = self._narrow_policy_scope(clean_k, eff_sc, raw_text=raw_txt)
+                    if eff_sc == _SCOPE_CONFLICT:
+                        return cns_storage.Locked(
+                            ref=res.ref,
+                            scope_id=cns_storage.SCOPE_LOCAL_PRIVATE,
+                            reason="sidecar_scope_narrowed",
+                        )
                     eff_sc, filtered_text = self._narrow_decisions_content(clean_k, raw_txt, eff_sc)
                 except Exception:  # noqa: BLE001
                     return cns_storage.Locked(
@@ -1538,6 +1588,12 @@ class _SidecarNarrowingStoreWrapper:
                 cns_storage.SCOPE_REPO_PRIVATE,
             ):
                 eff_sc = self._narrow_policy_scope(clean_k, eff_sc)
+            if eff_sc == _SCOPE_CONFLICT:
+                return cns_storage.Locked(
+                    ref=res.ref,
+                    scope_id=cns_storage.SCOPE_LOCAL_PRIVATE,
+                    reason="sidecar_scope_narrowed",
+                )
             if not viewer.can_see(eff_sc):
                 return cns_storage.Locked(
                     ref=res.ref,
@@ -1815,8 +1871,12 @@ def _make_live_index_scope_resolvers(
     live_smap: Mapping[str, str],
     live_reg: Any,
     has_non_public_mount: bool,
-) -> tuple[Callable[[str, str], str], Callable[[str, str, str], str]]:
-    """Build memoized ``(epic_scope_fn, card_scope_fn)`` for live sidecar + mount narrowing."""
+) -> tuple[Callable[[str, str], str | None], Callable[[str, str, str], str | None]]:
+    """Build memoized ``(epic_scope_fn, card_scope_fn)`` for live sidecar + mount narrowing.
+
+    Returns ``None`` on incomparable or invalid scope conflicts instead of
+    collapsing isolated scopes into ``local_private``.
+    """
     smap_dict = dict(live_smap) if live_smap else {}
     ep_sc_cache: dict[str, str | None] = {}
     mount_dir_cache: dict[str, str | None] = {}
@@ -1848,18 +1908,22 @@ def _make_live_index_scope_resolvers(
             m_ov = _mount_floor_for_rel(clean_ed)
             if m_ov is not None:
                 cands.append(m_ov)
-        res = _clamp_monotonic_scope(*cands) if cands else None
+        res = _clamp_many_scopes_or_none(*cands) if cands else None
         ep_sc_cache[clean_ed] = res
         return res
 
-    def _eff_epic_scope(epic_dir: str, raw_scope: str) -> str:
+    def _eff_epic_scope(epic_dir: str, raw_scope: str) -> str | None:
         base_sc = raw_scope or cns_storage.SCOPE_LOCAL_PRIVATE
         ep_ov = _epic_floor(epic_dir)
-        return _clamp_monotonic_scope(base_sc, ep_ov) if ep_ov is not None else base_sc
+        if ep_ov == _SCOPE_CONFLICT:
+            return None
+        return _clamp_scope_with_floor_or_none(base_sc, ep_ov) if ep_ov is not None else base_sc
 
-    def _eff_card_scope(card_path: str, epic_dir: str, raw_scope: str) -> str:
+    def _eff_card_scope(card_path: str, epic_dir: str, raw_scope: str) -> str | None:
         cands: list[Any] = [raw_scope or cns_storage.SCOPE_LOCAL_PRIVATE]
         ep_ov = _epic_floor(epic_dir)
+        if ep_ov == _SCOPE_CONFLICT:
+            return None
         if ep_ov is not None:
             cands.append(ep_ov)
         clean_p = str(card_path or "").replace("\\", "/").lstrip("/")
@@ -1872,9 +1936,14 @@ def _make_live_index_scope_resolvers(
                 parent_rel = clean_p.rsplit("/", 1)[0] if "/" in clean_p else ""
                 m_key = parent_rel if parent_rel else clean_p
                 m_ov = _mount_floor_for_rel(m_key)
+                if m_ov == _SCOPE_CONFLICT:
+                    return None
                 if m_ov is not None:
                     cands.append(m_ov)
-        return _clamp_monotonic_scope(*cands) if len(cands) > 1 else str(cands[0])
+        res = _clamp_many_scopes_or_none(*cands)
+        if res is None or res == _SCOPE_CONFLICT:
+            return None
+        return res
 
     return _eff_epic_scope, _eff_card_scope
 
@@ -1946,7 +2015,7 @@ def _mount_default_scope_for_path(registry: Any, target_path: Path) -> str | Non
                 break
     if not matched_scopes:
         return None
-    return _clamp_monotonic_scope(*matched_scopes)
+    return _clamp_many_scopes_or_none(*matched_scopes)
 
 
 def _epic_frontmatter_and_mount_scope(
@@ -1964,6 +2033,8 @@ def _epic_frontmatter_and_mount_scope(
     """
     candidates: list[str] = []
     mount_sc = _mount_default_scope_for_path(registry, ep_root)
+    if mount_sc == _SCOPE_CONFLICT:
+        return _SCOPE_CONFLICT
     if mount_sc:
         candidates.append(mount_sc)
 
@@ -2090,7 +2161,7 @@ def _epic_frontmatter_and_mount_scope(
                 return cns_storage.SCOPE_LOCAL_PRIVATE
     if not candidates:
         return None
-    return _clamp_monotonic_scope(*candidates)
+    return _clamp_many_scopes_or_none(*candidates)
 
 
 def _doc_row_scope_id(drow: sqlite3.Row | dict[str, Any], mdict: dict[str, Any] | None = None) -> str:
@@ -3727,14 +3798,22 @@ def _card_private_flag(
     """Return ``(is_private, visibility)`` for one card (single source of truth for recall + card index)."""
     raw_vis = str(card.opt("visibility") or "").strip().lower()
     base_vis = raw_vis or ("private" if ep_is_private else "public")
-    card_scope = _clamp_monotonic_scope(
+    card_intrinsic = _clamp_monotonic_scope(
         getattr(card, "scope_id", None),
         card.meta.get("scope_id") if isinstance(getattr(card, "meta", None), dict) else None,
-        explicit_scope,
     )
+    if explicit_scope is not None:
+        card_scope_opt = _clamp_many_scopes_or_none(card_intrinsic, explicit_scope)
+        if card_scope_opt is None or card_scope_opt == _SCOPE_CONFLICT:
+            return True, _SCOPE_CONFLICT
+        card_scope = card_scope_opt
+    else:
+        card_scope = card_intrinsic
     if card_scope != cns_storage.SCOPE_PUBLIC:
         if raw_vis:
             base_scope = _derive_scope_id(visibility=raw_vis, is_private=False)
+            if explicit_scope is not None and _clamp_scope_with_floor_or_none(base_scope, explicit_scope) is None:
+                return True, _SCOPE_CONFLICT
             eff_vis = _clamp_monotonic_scope(base_scope, card_scope)
         else:
             eff_vis = card_scope
@@ -3825,11 +3904,14 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
             registry=_scope_reg,
             policy=policy,
         )
-        _ep_scope_id = _clamp_monotonic_scope(
+        _ep_scope_id = _clamp_many_scopes_or_none(
             cns_storage.SCOPE_LOCAL_PRIVATE if ep_is_private else cns_storage.SCOPE_PUBLIC,
             _ep_fm_mount_scope,
             _ep_sidecar_scope,
         )
+        if _ep_scope_id is None or _ep_scope_id == _SCOPE_CONFLICT:
+            epic_by_rel.append((ep_rel, epic_id, ep_is_private, _ep_sidecar_scope, _SCOPE_CONFLICT))
+            continue
         epic_by_rel.append((ep_rel, epic_id, ep_is_private, _ep_sidecar_scope, _ep_scope_id))
 
         cards, _errs, extras = streams_mod._load_cards_cached(ep, epic_mod)
@@ -3879,15 +3961,28 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 if not _sidecar_ok
                 else (_scope_map.get(rel_path) if _is_gp_scope else None)
             )
-            _card_eff_scope = _clamp_monotonic_scope(
+            _card_mount_scope = _mount_default_scope_for_path(_scope_reg, card.path)
+            _card_intrinsic_scope = _clamp_monotonic_scope(
                 _orig_card_scope,
                 getattr(card, "scope_id", None),
                 _locked_scope,
+                card.meta.get("scope_id") if isinstance(getattr(card, "meta", None), dict) else None,
+            )
+            _card_floor_scope = _clamp_many_scopes_or_none(
                 _ep_scope_id,
                 _ep_sidecar_scope,
                 _sidecar_scope,
-                card.meta.get("scope_id") if isinstance(getattr(card, "meta", None), dict) else None,
+                _card_mount_scope,
             )
+            if _card_floor_scope == _SCOPE_CONFLICT:
+                continue
+            _card_eff_scope = (
+                _clamp_scope_with_floor_or_none(_card_intrinsic_scope, _card_floor_scope)
+                if _card_floor_scope is not None
+                else _card_intrinsic_scope
+            )
+            if _card_eff_scope is None:
+                continue
 
             is_ledger = epic_mod.is_ledger_card(card, repo_root=root)
             kind = "ledger" if is_ledger else "card"
@@ -3901,6 +3996,8 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 priv_rels=priv_rels,
                 explicit_scope=_card_eff_scope,
             )
+            if vis_raw == _SCOPE_CONFLICT:
+                continue
             standing_val = 1 if str(card.meta.get("standing") or "").strip().lower() in ("true", "yes", "1") else 0
             updated_raw = (
                 card.opt("updated")
@@ -3990,15 +4087,21 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                     )
                 except Exception:  # noqa: BLE001
                     _card_raw_fm_scope = cns_storage.SCOPE_LOCAL_PRIVATE
-            _card_final_scope = _clamp_monotonic_scope(
+            _card_final_intrinsic = _clamp_monotonic_scope(
                 _derive_scope_id(
                     explicit_scope=card.meta.get("scope_id"),
                     visibility=vis_raw or "public",
                     is_private=bool(is_priv),
                 ),
-                _card_eff_scope,
                 _card_raw_fm_scope,
             )
+            _card_final_scope = (
+                _clamp_scope_with_floor_or_none(_card_final_intrinsic, _card_floor_scope)
+                if _card_floor_scope is not None
+                else _card_final_intrinsic
+            )
+            if _card_final_scope is None:
+                continue
             if _card_final_scope in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE) and _meta_has_local_private_policy(
                 card.meta,
                 root,
@@ -4104,14 +4207,19 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                         _dec_file_fm_scope = cns_storage.SCOPE_LOCAL_PRIVATE
                 except Exception:  # noqa: BLE001
                     _dec_file_fm_scope = cns_storage.SCOPE_LOCAL_PRIVATE
+            _dec_mount_scope = _mount_default_scope_for_path(_scope_reg, dec_path)
+            if _dec_mount_scope == _SCOPE_CONFLICT:
+                continue
             _dec_load_sidecar = (
                 cns_storage.SCOPE_LOCAL_PRIVATE
                 if not _sidecar_ok
-                else _clamp_monotonic_scope(
+                else _clamp_many_scopes_or_none(
                     _ep_sidecar_scope,
                     _scope_map.get(dec_rel) if _is_gp_scope else None,
                 )
             )
+            if _dec_load_sidecar == _SCOPE_CONFLICT:
+                continue
             _dec_idx_scopes = set(cns_storage.ViewerContext.local_cli().visible)
             if _ep_scope_id and _ep_scope_id != cns_storage.SCOPE_PUBLIC:
                 _dec_idx_scopes.add(_ep_scope_id)
@@ -4173,10 +4281,12 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                     for vv in _dec_vis_fields
                 ]
                 _dec_vis_monotonic = (
-                    _clamp_monotonic_scope(*_dec_vis_field_scopes)
+                    _clamp_many_scopes_or_none(*_dec_vis_field_scopes)
                     if _dec_vis_field_scopes
                     else ""
                 )
+                if _dec_vis_monotonic == _SCOPE_CONFLICT:
+                    continue
                 vis_raw = _dec_vis_monotonic or (
                     "private" if (ep_is_private or _dec_priv_flag) else "public"
                 )
@@ -4295,18 +4405,20 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 _dec_sidecar_scope = (
                     cns_storage.SCOPE_LOCAL_PRIVATE
                     if not _sidecar_ok
-                    else _clamp_monotonic_scope(
+                    else _clamp_many_scopes_or_none(
                         _ep_sidecar_scope,
                         _scope_map.get(dec_rel) if _is_gp_scope else None,
                     )
                 )
+                if _dec_sidecar_scope == _SCOPE_CONFLICT:
+                    continue
                 _dec_scope_fields = _dec_scalar_values(dec, "scope_id")
                 _dec_base_scope = _derive_scope_id(
                     explicit_scope=None,
                     visibility=vis_raw,
                     is_private=bool(is_priv),
                 )
-                _dec_eff_scope = _clamp_monotonic_scope(
+                _dec_eff_scope = _clamp_many_scopes_or_none(
                     _ep_scope_id,
                     _dec_locked_sc,
                     _dec_file_fm_scope,
@@ -4315,7 +4427,10 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                     cns_storage.SCOPE_LOCAL_PRIVATE if (_dec_priv_flag or dec_has_lp_policy) else None,
                     _dec_base_scope,
                     _dec_sidecar_scope,
+                    _dec_mount_scope,
                 )
+                if _dec_eff_scope is None or _dec_eff_scope == _SCOPE_CONFLICT:
+                    continue
                 if _dec_eff_scope != cns_storage.SCOPE_PUBLIC:
                     is_priv = True
                     if vis_raw == "public" or _dec_eff_scope == cns_storage.SCOPE_LOCAL_PRIVATE:
@@ -4443,11 +4558,13 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 if ep_scope:
                     ep_scope_owners.append(ep_scope)
         ep_sidecar_owner: str | None = (
-            _clamp_monotonic_scope(*ep_sidecar_owners) if ep_sidecar_owners else None
+            _clamp_many_scopes_or_none(*ep_sidecar_owners) if ep_sidecar_owners else None
         )
         ep_scope_owner: str | None = (
-            _clamp_monotonic_scope(*ep_scope_owners) if ep_scope_owners else None
+            _clamp_many_scopes_or_none(*ep_scope_owners) if ep_scope_owners else None
         )
+        if ep_sidecar_owner == _SCOPE_CONFLICT or ep_scope_owner == _SCOPE_CONFLICT:
+            return
         vis_raw = str(fm_meta.get("visibility") or "").strip().lower()
         if not vis_raw and (fm_meta.get("private") is True or str(fm_meta.get("private") or "").lower() in ("true", "yes", "1")):
             vis_raw = "private"
@@ -4519,12 +4636,16 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
         _md_sidecar_scope = (
             cns_storage.SCOPE_LOCAL_PRIVATE
             if not _sidecar_ok
-            else _clamp_monotonic_scope(
+            else _clamp_many_scopes_or_none(
                 ep_sidecar_owner,
                 _sidecar_scope_for_rel(rel_path, _scope_map) if _is_gp_scope else None,
             )
         )
+        if _md_sidecar_scope == _SCOPE_CONFLICT:
+            return
         _md_mount_scope = _mount_default_scope_for_path(_scope_reg, path)
+        if _md_mount_scope == _SCOPE_CONFLICT:
+            return
         _md_raw_fm_scope: str | None = None
         if full_text.lstrip("\ufeff").startswith("---"):
             try:
@@ -4543,10 +4664,15 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 is_private=bool(is_priv),
             ),
             _md_raw_fm_scope,
+        )
+        _md_floor_scope = _clamp_many_scopes_or_none(
             ep_scope_owner,
             _md_sidecar_scope,
+            _md_mount_scope,
         )
-        _md_eff_scope = _clamp_scope_with_floor_or_none(_md_doc_scope, _md_mount_scope)
+        if _md_floor_scope == _SCOPE_CONFLICT:
+            return
+        _md_eff_scope = _clamp_scope_with_floor_or_none(_md_doc_scope, _md_floor_scope)
         if _md_eff_scope is None:
             return
         if _md_eff_scope in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE) and _meta_has_local_private_policy(
@@ -6435,6 +6561,8 @@ def _sync_visible_doc_scopes_to_shard_provider(
     sidecar_map: Mapping[str, str] | None = None,
     sidecar_ok: bool = True,
     scope_floor: str | None = None,
+    repo_root: Path | None = None,
+    mount_registry: Any = None,
 ) -> list[str]:
     """Lazily mirror ONLY ``visible_scopes`` doc rows/chunks/edges into per-scope shards.
 
@@ -6453,6 +6581,12 @@ def _sync_visible_doc_scopes_to_shard_provider(
     if not has_scope_col:
         return []
 
+    eff_has_non_public_mount = (
+        _registry_has_non_public_posix_mount(mount_registry)
+        if mount_registry is not None and repo_root is not None
+        else False
+    )
+    doc_mount_cache: dict[str, str | None] = {}
     sc_sql, sc_params = _scope_in_sql("scope_id", visible_scopes)
     all_visible_doc_scopes: dict[str, str] = {}
     orig_is_pub_by_id: dict[str, bool] = {}
@@ -6464,6 +6598,18 @@ def _sync_visible_doc_scopes_to_shard_provider(
         sc = _clamp_scope_with_floor_or_none(orig_sc, scope_floor, lattice)
         if sc is None:
             continue
+        if eff_has_non_public_mount and repo_root is not None and mount_registry is not None:
+            rel_p = str(dd.get("rel_path") or "").replace("\\", "/").lstrip("/")
+            if rel_p and not os.path.isabs(rel_p):
+                if rel_p not in doc_mount_cache:
+                    doc_mount_cache[rel_p] = _mount_default_scope_for_path(mount_registry, repo_root / rel_p)
+                m_ov = doc_mount_cache[rel_p]
+                if m_ov == _SCOPE_CONFLICT:
+                    continue
+                if m_ov is not None:
+                    sc = _clamp_scope_with_floor_or_none(sc, m_ov, lattice)
+                    if sc is None:
+                        continue
         if sidecar_map:
             sc_ov = _sidecar_scope_for_rel(str(dd.get("rel_path") or ""), sidecar_map)
             if sc_ov is not None:
@@ -6651,8 +6797,8 @@ def _sync_visible_card_scopes_to_shard_provider(
     provider: Any,
     visible_scopes: Sequence[str],
     *,
-    card_scope_fn: Callable[[str, str, str], str] | None = None,
-    epic_scope_fn: Callable[[str, str], str] | None = None,
+    card_scope_fn: Callable[[str, str, str], str | None] | None = None,
+    epic_scope_fn: Callable[[str, str], str | None] | None = None,
 ) -> list[str]:
     """Lazily mirror ONLY ``visible_scopes`` card/epic rows (+ FTS bodies) into per-scope shards."""
     existing = _get_existing_tables(conn)
@@ -6679,7 +6825,7 @@ def _sync_visible_card_scopes_to_shard_provider(
             if card_scope_fn is not None
             else orig_sc
         )
-        if eff_sc not in visible_set:
+        if eff_sc is None or eff_sc not in visible_set:
             continue
         cd["scope_id"] = eff_sc
         if eff_sc != cns_storage.SCOPE_PUBLIC:
@@ -6718,7 +6864,7 @@ def _sync_visible_card_scopes_to_shard_provider(
                     if epic_scope_fn is not None
                     else orig_sc
                 )
-                if eff_sc not in visible_set:
+                if eff_sc is None or eff_sc not in visible_set:
                     continue
                 ed["scope_id"] = eff_sc
                 if eff_sc != cns_storage.SCOPE_PUBLIC:
@@ -7046,6 +7192,12 @@ def _query_recall_via_shard_provider(
         }
 
     repo_scope_floor = _effective_default_repo_scope_floor(eff_mreg_loaded)
+    eff_has_non_public_mount = (
+        _registry_has_non_public_posix_mount(eff_mreg_loaded)
+        if eff_mreg_loaded is not None
+        else False
+    )
+    shard_doc_mount_cache: dict[str, str | None] = {}
     repo_root_res = Path(os.path.realpath(str(root)))
     mount_roots: dict[str, Path] = {}
     if eff_sidecar_map and eff_mreg_loaded is not None:
@@ -7090,6 +7242,20 @@ def _query_recall_via_shard_provider(
                 eff_doc_sc = _clamp_scope_with_floor_or_none(sc, repo_scope_floor, eff_lattice)
                 if eff_doc_sc is None:
                     continue
+                if eff_has_non_public_mount and eff_mreg_loaded is not None:
+                    rel_p_sh = str(dd.get("rel_path") or "").replace("\\", "/").lstrip("/")
+                    if rel_p_sh and not os.path.isabs(rel_p_sh):
+                        if rel_p_sh not in shard_doc_mount_cache:
+                            shard_doc_mount_cache[rel_p_sh] = _mount_default_scope_for_path(
+                                eff_mreg_loaded, root / rel_p_sh
+                            )
+                        m_ov_sh = shard_doc_mount_cache[rel_p_sh]
+                        if m_ov_sh == _SCOPE_CONFLICT:
+                            continue
+                        if m_ov_sh is not None:
+                            eff_doc_sc = _clamp_scope_with_floor_or_none(eff_doc_sc, m_ov_sh, eff_lattice)
+                            if eff_doc_sc is None:
+                                continue
                 if eff_sidecar_map:
                     sc_ov = _sidecar_scope_for_shard_doc(
                         dd,
@@ -7791,6 +7957,8 @@ def query_recall(
                             sidecar_map=live_sidecar_map,
                             sidecar_ok=live_sidecar_ok,
                             scope_floor=repo_scope_floor,
+                            repo_root=root,
+                            mount_registry=eff_reg,
                         )
             finally:
                 if probe_conn is not None:
@@ -8953,6 +9121,8 @@ def confirm_hebbian_followup(
                                 sidecar_map=smap_c,
                                 sidecar_ok=sok_c,
                                 scope_floor=_effective_default_repo_scope_floor(_reg_c),
+                                repo_root=root,
+                                mount_registry=_reg_c,
                             )
                             if eff_viewer.visible and _docs_has_scope_column(p_conn):
                                 sc_sql_c, sc_params_c = _scope_in_sql("scope_id", eff_viewer.visible)
@@ -10053,6 +10223,8 @@ def _build_card_index_record(
         priv_rels=priv_rels,
         explicit_scope=explicit_scope,
     )
+    if vis_raw == _SCOPE_CONFLICT:
+        return None
     kind = (card.opt("kind") or "").strip().lower()
     if not kind and epic_mod.is_bug_card(card):
         kind = "bug"
@@ -10093,15 +10265,20 @@ def _build_card_index_record(
     for alias in ep_stream_aliases:
         _add_stream_alias_tokens(card_aliases, seen_aliases, alias)
     title = " ".join((card.title or card.id).split())
-    card_final_scope = _clamp_monotonic_scope(
+    card_final_intrinsic = _clamp_monotonic_scope(
         _derive_scope_id(
             explicit_scope=card.meta.get("scope_id"),
             visibility=vis_raw or "public",
             is_private=bool(is_priv),
         ),
         getattr(card, "scope_id", None),
-        explicit_scope,
     )
+    if explicit_scope is not None:
+        card_final_scope = _clamp_scope_with_floor_or_none(card_final_intrinsic, explicit_scope)
+        if card_final_scope is None:
+            return None
+    else:
+        card_final_scope = card_final_intrinsic
     if card_final_scope in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE) and _meta_has_local_private_policy(
         card.meta,
         root,
@@ -10286,13 +10463,22 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
             registry=_scope_reg,
             policy=_policy_ctx()[0],
         )
-        _ep_floor_scope = _clamp_monotonic_scope(_ep_fm_mount_scope, _ep_sidecar_scope)
+        _ep_floor_scope = _clamp_many_scopes_or_none(_ep_fm_mount_scope, _ep_sidecar_scope)
+        if _ep_floor_scope == _SCOPE_CONFLICT:
+            seen_epics.discard(ep_rel)
+            continue
         prev_epic = old_epics.get(ep_rel)
         prev_epic_scope = prev_epic[6] if prev_epic is not None else None
+        _prev_clamped_floor = (
+            _clamp_scope_with_floor_or_none(prev_epic_scope, _ep_floor_scope)
+            if (prev_epic_scope is not None and _ep_floor_scope is not None)
+            else prev_epic_scope
+        )
         epic_sidecar_changed = bool(
             prev_epic_scope is not None
+            and _ep_floor_scope is not None
             and _ep_floor_scope != cns_storage.SCOPE_PUBLIC
-            and _clamp_monotonic_scope(prev_epic_scope, _ep_floor_scope) != prev_epic_scope
+            and _prev_clamped_floor != prev_epic_scope
         )
         epic_changed = bool(
             force
@@ -10318,7 +10504,7 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
             stream_kind = str((owning_stream or {}).get("kind") or "").strip()
             title, ep_status = _epic_index_descriptor(ep_root, epic_id)
             new_aliases_json = json.dumps(ep_stream_aliases, ensure_ascii=False)
-            ep_scope_id = _clamp_monotonic_scope(
+            ep_scope_id = _clamp_many_scopes_or_none(
                 _derive_scope_id(
                     explicit_scope=None,
                     visibility="private" if ep_is_private else "public",
@@ -10327,6 +10513,9 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
                 _ep_fm_mount_scope,
                 _ep_sidecar_scope,
             )
+            if ep_scope_id is None or ep_scope_id == _SCOPE_CONFLICT:
+                seen_epics.discard(ep_rel)
+                continue
             if ep_scope_id != cns_storage.SCOPE_PUBLIC:
                 ep_is_private = True
             upsert_epics.append(
@@ -10356,7 +10545,15 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
         else:
             assert prev_epic is not None
             ep_is_private = bool(prev_epic[2])
-            ep_scope_id = _clamp_monotonic_scope(prev_epic_scope, _ep_floor_scope)
+            _ep_merged = (
+                _clamp_scope_with_floor_or_none(prev_epic_scope, _ep_floor_scope)
+                if _ep_floor_scope is not None
+                else prev_epic_scope
+            )
+            if _ep_merged is None or _ep_merged == _SCOPE_CONFLICT:
+                seen_epics.discard(ep_rel)
+                continue
+            ep_scope_id = _ep_merged
             if ep_scope_id != cns_storage.SCOPE_PUBLIC:
                 ep_is_private = True
             stream_id = prev_epic[3]
@@ -10408,15 +10605,19 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
                 if not _sidecar_ok
                 else (_scope_map.get(rel_path) if _is_gp_scope else None)
             )
-            _card_eff_scope = _clamp_monotonic_scope(
+            _card_mount_scope = _mount_default_scope_for_path(_scope_reg, _card_path)
+            _card_eff_scope = _clamp_many_scopes_or_none(
                 _orig_card_scope,
                 getattr(card, "scope_id", None),
                 _locked_scope,
                 ep_scope_id,
                 _ep_sidecar_scope,
                 _sidecar_scope,
+                _card_mount_scope,
                 card.meta.get("scope_id") if isinstance(getattr(card, "meta", None), dict) else None,
             )
+            if _card_eff_scope is None or _card_eff_scope == _SCOPE_CONFLICT:
+                continue
             pol, _streams = _policy_ctx()
             m_by_sha, m_by_uid = _mirror_ctx()
             record = _build_card_index_record(
@@ -10437,6 +10638,8 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
                 mirror_by_uid=m_by_uid,
                 explicit_scope=_card_eff_scope,
             )
+            if record is None:
+                continue
             upsert_cards.append(record)
             kept_cards.add(rel_path)
 
@@ -10980,7 +11183,7 @@ def search_cards_index(
                         str(crow["epic_dir"] or "") if include_epic else "",
                         str(crow["scope_id"] or cns_storage.SCOPE_LOCAL_PRIVATE),
                     )
-                    if eff_viewer.can_see(c_sc):
+                    if c_sc is not None and eff_viewer.can_see(c_sc):
                         total += 1
             return total
 
@@ -11037,7 +11240,7 @@ def search_cards_index(
                                     str(cr_c["epic_dir"] or ""),
                                     sc,
                                 )
-                                if eff_viewer.can_see(c_eff_sc):
+                                if c_eff_sc is not None and eff_viewer.can_see(c_eff_sc):
                                     total_indexed += 1
                     else:
                         total_indexed += int(
@@ -11109,7 +11312,7 @@ def search_cards_index(
                                 if check_live_guards
                                 else sc
                             )
-                            if not eff_viewer.can_see(eff_r_sc):
+                            if eff_r_sc is None or not eff_viewer.can_see(eff_r_sc):
                                 continue
                             kept_sc_rows.append((r, eff_r_sc))
                             if len(kept_sc_rows) >= target_cap:
@@ -11194,7 +11397,7 @@ def search_cards_index(
                             if check_live_guards
                             else raw_sc
                         )
-                        if not eff_viewer.can_see(eff_r_sc):
+                        if eff_r_sc is None or not eff_viewer.can_see(eff_r_sc):
                             continue
                         raw_bm25 = float(r["raw_bm25"])
                         prov_mult = provenance_tier_multiplier(r["provenance_tier"])
@@ -11239,7 +11442,7 @@ def search_cards_index(
                         if check_live_guards
                         else raw_sc
                     )
-                    if not eff_viewer.can_see(eff_r_sc):
+                    if eff_r_sc is None or not eff_viewer.can_see(eff_r_sc):
                         continue
                     rows.append((0.0, r, eff_r_sc))
                     if len(rows) > eff_limit:
@@ -11397,7 +11600,7 @@ def get_today_activity(
                     if check_live_guards
                     else raw_sc
                 )
-                if not eff_viewer.can_see(eff_r_sc):
+                if eff_r_sc is None or not eff_viewer.can_see(eff_r_sc):
                     continue
                 kept.append((r, eff_r_sc))
                 if len(kept) > eff_limit:
@@ -11439,7 +11642,7 @@ def get_today_activity(
                         str(crow["epic_dir"] or ""),
                         str(crow["scope_id"] or cns_storage.SCOPE_LOCAL_PRIVATE),
                     )
-                    if eff_viewer.can_see(c_sc):
+                    if c_sc is not None and eff_viewer.can_see(c_sc):
                         indexed_cards_n += 1
         else:
             count_sql = f"SELECT COUNT(*) FROM card_index WHERE {cnt_sc_sql}"
@@ -11625,7 +11828,7 @@ def list_epics_index(
                     str(cr["epic_dir"] or ""),
                     str(cr["scope_id"] or cns_storage.SCOPE_LOCAL_PRIVATE),
                 )
-                if not eff_viewer.can_see(c_sc):
+                if c_sc is None or not eff_viewer.can_see(c_sc):
                     continue
                 indexed_cards_n += 1
                 ed = str(cr["epic_dir"])
@@ -11658,7 +11861,7 @@ def list_epics_index(
             eff_ep_sc = row_sc
             if check_live_sidecar:
                 eff_ep_sc = eff_epic_scope_fn(ed, row_sc)
-                if not eff_viewer.can_see(eff_ep_sc):
+                if eff_ep_sc is None or not eff_viewer.can_see(eff_ep_sc):
                     continue
             b = vis_counts.get(ed, {"todo": 0, "in_progress": 0, "blocked": 0, "done": 0, "total": 0})
             todo_n = b["todo"]
