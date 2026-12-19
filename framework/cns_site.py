@@ -4069,7 +4069,7 @@ def _collect_chains_status_payload(
     if cns_chain is None:
         return {"ok": False, "error": "chains_unavailable", "chains": [], "summary": {}}
     eff_viewer, _eff_bin_excl = ctx._resolve_eff_viewer(viewer)
-    if exclude_private:
+    if viewer is None and exclude_private:
         eff_viewer = eff_viewer.restrict(frozenset({"public"}))
     base = cns_chain.get_chain_status(
         ctx.repo_root,
@@ -9729,7 +9729,7 @@ def create_live_server(
                     payload = _collect_chains_status_payload(
                         target_ctx,
                         chain_id=chain_id_arg,
-                        exclude_private=bool(eff_viewer.is_static_export),
+                        exclude_private=bool(_eff_excl),
                         viewer=eff_viewer,
                     )
                 except cns_chain.ChainError as exc:

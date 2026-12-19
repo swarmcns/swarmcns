@@ -5250,7 +5250,7 @@ def _tool_check_pr_proof(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
         allow_unlinked_prs=args.get("allow_unlinked_prs"),
         require_signed_commits=args.get("require_signed_commits"),
         include_usage=False,
-        viewer=eff_viewer,
+        viewer=None if cards else eff_viewer,
     )
 
     profile_allows_private = server.profile in ("owner_readonly", "core", "cos", "full")

@@ -9,15 +9,15 @@
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | S1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 2 |
-| S2 | 1 | 0 | 0 | 2 | 0 | 0 | 0 | 3 |
+| S2 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 3 |
 | S3 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **2** | **0** | **0** | **4** | **0** | **0** | **0** | **6** |
+| **Total** | **1** | **0** | **0** | **5** | **0** | **0** | **0** | **6** |
 
 ## Spec coverage
 
 | Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
 |---|---|---|---|---|
-| 056_000_P2M_MASTER_ORCHESTRATION | 056_000_P2M_MASTER_ORCHESTRATION: 4 of 6 done | 6 of 6 | — | S1-01, S1-02, S2-01, S2-02, S2-03, S3-01 |
+| 056_000_P2M_MASTER_ORCHESTRATION | 056_000_P2M_MASTER_ORCHESTRATION: 5 of 6 done | 6 of 6 | — | S1-01, S1-02, S2-01, S2-02, S2-03, S3-01 |
 
 ## Cards
 
@@ -34,7 +34,7 @@
 |---|---|---|---|---|---|---|---|
 | [S2-01](../work/S2-01.md) | Migrate Rollback, Chains, Bakeoff, Autopilot, Reflexes, Cross-Repo, Init, and Publish Audit | done | — | — | — | G2-OUTERLOOP-PARITY | S1-01, S1-02 |
 | [S2-02](../work/S2-02.md) | Burn Down _LEGACY_RAW_IO_DEBT AST Ratchet to Zero for All 19 Modules and Ship Parity Suite | done | — | — | — | G2-OUTERLOOP-PARITY | S2-01 |
-| [S2-03](../work/S2-03.md) | Hardcore Cross-Epic Bug, Gap, and App-Wide Integration Hunt (EPIC_055_SUB + EPIC_056_P2M) | todo | — | — | — | G2-OUTERLOOP-PARITY | S2-02 |
+| [S2-03](../work/S2-03.md) | Hardcore Cross-Epic Bug, Gap, and App-Wide Integration Hunt (EPIC_055_SUB + EPIC_056_P2M) | done | — | — | — | G2-OUTERLOOP-PARITY | S2-02 |
 
 ### S3
 

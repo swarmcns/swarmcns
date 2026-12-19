@@ -8,7 +8,7 @@
 
 #### Stream (no stream)
 
-- [S2-03](../work/S2-03.md) — Hardcore Cross-Epic Bug, Gap, and App-Wide Integration Hunt (EPIC_055_SUB + EPIC_056_P2M) · gate G2-OUTERLOOP-PARITY
+- [S3-01](../work/S3-01.md) — Docs/Assistant/CNS_HOME Sync, Full Regression Gate, and Cold Cross-Model @verifier Sign-Off · gate G3-PARITY-VERIFY
 
 ## In progress
 
@@ -26,19 +26,17 @@ All 2 cards on this gate are done or dropped.
 
 ### G2-OUTERLOOP-PARITY
 
-Open cards on this gate: 1 of 3; open cards upstream of them: 0.
-
-Longest open chain (1 cards): S2-03 (todo)
+All 3 cards on this gate are done or dropped.
 
 ### G3-PARITY-VERIFY
 
-Open cards on this gate: 1 of 1; open cards upstream of them: 1.
+Open cards on this gate: 1 of 1; open cards upstream of them: 0.
 
-Longest open chain (2 cards): S2-03 (todo) → S3-01 (todo)
+Longest open chain (1 cards): S3-01 (todo)
 
 ### Longest open chain overall
 
-2 cards: S2-03 (todo) → S3-01 (todo)
+1 cards: S3-01 (todo)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -48,11 +46,7 @@ graph TD
   classDef in_progress fill:#dbeafe,stroke:#1d4ed8
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
-  subgraph stage_S2 [S2]
-    S2_03["S2-03 · Hardcore Cross-Epic Bug, Gap, and App-Wide Integration Hunt…"]:::todo
-  end
   subgraph stage_S3 [S3]
     S3_01["S3-01 · Docs/Assistant/CNS_HOME Sync, Full Regression Gate, and Col…"]:::todo
   end
-  S2_03 --> S3_01
 ```

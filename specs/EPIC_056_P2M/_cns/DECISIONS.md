@@ -46,3 +46,16 @@ Open questions for a person are not entries here: put them on the card they bloc
 - **standing:** true
 - **reviewed_by_owner:** yes
 - **source:** Project Owner chat amendment 2026-12-18 20:40 ET
+
+## D-20261218-03 — Authorization to Release SwarmCNS v2.6.0 End-to-End Through Gate 6
+
+- **date/time (ET):** 2026-12-18 23:41
+- **by:** Project Owner
+- **decision:** Authorize cutting minor release `v2.6.0` (covering `EPIC_055_SUB` + `EPIC_056_P2M` + `S2-03` cross-epic hardening) and executing full `docs/RELEASE_PLAYBOOK.md` Gates 0–6 unattended after full docs/handbooks/`SECURITY.md`/14-file `docs/i18n/` front-door sweep, full verification, Gate 5B live QA, and Cold Cross-Model `@verifier` PASS (`0 P0 / 0 P1 / 0 P2`). Overrides the prior `push_policy: no_push` hold for Gate 6 publish.
+- **verbatim:** Make sure, before you push, you do a full sweep on the docs, the handbooks, the README, and other sections of the site (including the security model section and any other sections of the GitHub site that should be updated after Epics 055 and 056)... We should update all the surfaces and the front doors in 14 languages as well, or however many languages we actually did them in... Ideally, I'd like you to finish the release and release it without having to wait for me to approve that, if that's possible. / Okay, that's good, and I do agree. v2.6.0 is the version it should be.
+- **rationale:** `EPIC_055_SUB` + `EPIC_056_P2M` ship the major Storage-Agnostic Multi-Backend Substrate SPI, 19-module Wave-2 parity, 87th MCP tool (`cns_resolve_source_id`), 5 Lean 4 modules, and 14th TLA+ model, warranting minor release `v2.6.0` with full multi-channel publication.
+- **supersedes:** []
+- **amends:** [D-20261218-01]
+- **standing:** true
+- **reviewed_by_owner:** yes
+- **source:** Project Owner chat authorization 2026-12-18 23:38–23:41 ET

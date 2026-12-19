@@ -819,8 +819,9 @@ def _collect_rewind_attempts(
             for entry in sorted(card_dir.glob("epoch_*.json")):
                 if entry.is_symlink() or not entry.is_file():
                     continue
+                read_viewer = cs.ViewerContext.local_cli() if store is None else eff_viewer
                 try:
-                    data = json.loads(_read_text_spi(entry, repo_root=repo_root, store=store, viewer=eff_viewer))
+                    data = json.loads(_read_text_spi(entry, repo_root=repo_root, store=store, viewer=read_viewer))
                 except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
                     if exclude_private:
                         continue
@@ -900,8 +901,9 @@ def _collect_finops_totals(
         ledger_path = cns_config.resolve_repo_state_dir(repo_root, ".cns-local", ".eos-local") / "usage_ledger.json"
         if not ledger_path.is_file() or ledger_path.is_symlink():
             return totals
+        read_viewer = cs.ViewerContext.local_cli() if store is None else eff_viewer
         try:
-            raw = json.loads(_read_text_spi(ledger_path, repo_root=repo_root, store=store, viewer=eff_viewer))
+            raw = json.loads(_read_text_spi(ledger_path, repo_root=repo_root, store=store, viewer=read_viewer))
         except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
             if exclude_private:
                 return totals
