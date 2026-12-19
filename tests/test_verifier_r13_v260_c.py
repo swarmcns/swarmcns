@@ -374,7 +374,7 @@ def test_p0_r13_1_merged_sidecars_and_symlink_corrupt_fail_closed(tmp_path: Path
     sc_key = "specs/EPIC_001_PUB/_cns/work/S2-SC.md"
 
     # 1. Partial migration: .cns-local/ dir exists (with ONLY S2-SC), legacy .eos-local/ has S2-SIDECAR-LP.
-    # Also verify conflicting isolated scopes (mount:vault vs mount:other) narrow monotonically to local_private.
+    # Round-34 fail-closed: conflicting isolated scopes (mount:vault vs mount:other) become _SCOPE_CONFLICT in cns_mcp.
     cns_sc.write_text(
         json.dumps({"version": 1, "scopes": {sc_key: "mount:vault"}}),
         encoding="utf-8",
@@ -394,7 +394,7 @@ def test_p0_r13_1_merged_sidecars_and_symlink_corrupt_fail_closed(tmp_path: Path
     mcp_map, mcp_ok = cns_mcp._load_sidecar_scope_map(repo)
     assert mcp_ok is True
     assert mcp_map[lp_key] == "local_private"
-    assert mcp_map[sc_key] == "local_private"
+    assert mcp_map[sc_key] == cns_mcp._SCOPE_CONFLICT
 
     k_map, k_ok = cns_autopilot_kernel._load_merged_sidecar_scope_map(
         repo,
@@ -403,6 +403,7 @@ def test_p0_r13_1_merged_sidecars_and_symlink_corrupt_fail_closed(tmp_path: Path
     )
     assert k_ok is True
     assert k_map[lp_key] == "local_private"
+    # Note: cns_autopilot_kernel._load_merged_sidecar_scope_map still uses _more_restrictive_scope on this branch (fixed in P1-R35-3).
     assert k_map[sc_key] == "local_private"
 
     # Kernel filter rejects both S2-SIDECAR-LP and S2-SC for public, and S2-SC for mount:vault (conflict narrowed to lp).

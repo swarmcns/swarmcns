@@ -82,7 +82,7 @@ def test_p1_r17_1_derive_effective_card_scope_sidecar_and_fail_closed(tmp_path: 
         == "local_private"
     )
 
-    # Monotonic meet: epic sidecar mount:vault + card sidecar mount:vault_b -> local_private.
+    # Round-34 fail-closed: epic sidecar mount:vault + card sidecar mount:vault_b -> _SCOPE_CONFLICT.
     _write_sidecar(
         repo,
         ".cns-local",
@@ -100,7 +100,7 @@ def test_p1_r17_1_derive_effective_card_scope_sidecar_and_fail_closed(tmp_path: 
             card_id="S1-PUB2",
             card=card_obj,
         )
-        == "local_private"
+        == cns_mcp._SCOPE_CONFLICT
     )
 
     # Corrupt sidecar fails closed when repo_root is passed.
@@ -224,16 +224,16 @@ def test_p1_r17_1_mnt_card_narrowed_via_write_cas_hidden_across_mcp_surfaces(tmp
         assert is_err_cs, (hidden_scopes, cs_pay)
         assert "VaultMountCard" not in json.dumps(cs_pay)
 
-    # Confirm authorized viewer with local_private + both mounts can still see S1-MNT and S2-MNT.
+    # Round-34 fail-closed: conflicting cross-mount scopes remain hidden even from local_private + both mounts.
     srv_all = cns_mcp.CnsMcpServer(
         repo,
         profile="full",
         allowed_scopes=["public", "repo_private", "local_private", "mount:vault", "mount:vault_b"],
     )
     pp_all = _read_resource(srv_all, "cns://proof-packets")
-    assert "S1-MNT" in pp_all
+    assert "S1-MNT" not in pp_all
     as_all = _read_resource(srv_all, "cns://active-scope")
-    assert "S2-MNT" in as_all
+    assert "S2-MNT" not in as_all
 
 
 def test_p1_r17_1_pb2_epic_and_card_sidecar_meet_hidden_without_local_private(tmp_path: Path) -> None:
@@ -277,17 +277,17 @@ def test_p1_r17_1_pb2_epic_and_card_sidecar_meet_hidden_without_local_private(tm
         assert "S2-CLM" not in rd_text, (scopes, rd_text)
         assert "PB2ReadySecretCard" not in rd_text, (scopes, rd_text)
 
-    # With local_private (no mounts needed because meet collapsed to local_private), authorized viewer sees them.
+    # Round-34 fail-closed: conflicting epic/card sidecar scopes stay hidden even with local_private + both mounts.
     srv_lp = cns_mcp.CnsMcpServer(
         repo,
         profile="full",
         allowed_scopes=["public", "repo_private", "local_private", "mount:vault", "mount:vault_b"],
     )
-    assert "S1-PUB2" in _read_resource(srv_lp, "cns://proof-packets")
-    assert "S2-CLM" in _read_resource(srv_lp, "cns://active-scope")
+    assert "S1-PUB2" not in _read_resource(srv_lp, "cns://proof-packets")
+    assert "S2-CLM" not in _read_resource(srv_lp, "cns://active-scope")
     is_err_rd_lp, rd_lp = _call_tool(srv_lp, "cns_ready", {"exclude_private": False})
     assert not is_err_rd_lp, rd_lp
-    assert "S1-PUB2" in json.dumps(rd_lp)
+    assert "S1-PUB2" not in json.dumps(rd_lp)
 
 
 @pytest.mark.parametrize("dotdir", [".cns-local", ".eos-local"])
@@ -320,24 +320,29 @@ def test_p1_r17_1_git_plain_infer_parent_epic_scope_honors_sidecar_floor(
     _write_sidecar(repo, dotdir, {epic_key: "mount:vault"})
     assert store._infer_parent_epic_scope(card_key) == "mount:vault"
 
-    # Merging the sibling dotdir with a distinct isolated scope meets at local_private.
+    # Round-34 fail-closed: merging the sibling dotdir with a distinct isolated scope yields _SCOPE_CONFLICT.
     other_dotdir = ".eos-local" if dotdir == ".cns-local" else ".cns-local"
     _write_sidecar(repo, other_dotdir, {"specs/EPIC_004_PB2": "mount:vault_b"})
-    assert store._infer_parent_epic_scope(card_key) == "local_private"
+    assert store._infer_parent_epic_scope(card_key) == cns_storage_git._SCOPE_CONFLICT
 
-    # Reading the card via GitPlainStore enforces the narrowed parent epic floor.
+    # Reading the card via GitPlainStore enforces fail-closed scope_conflict for all viewers including local_private.
     card_ref = cns_storage.ObjRef(backend="git_plain", mount="default", logical_key=card_key)
-    v_both = cns_storage.ViewerContext.create(
-        "both_mounts",
-        visible=frozenset({"public", "mount:vault", "mount:vault_b"}),
-        is_static_export=False,
-        multi_user=False,
-    )
-    read_res = store.read(card_ref, viewer=v_both)
-    assert isinstance(read_res, cns_storage.Locked)
-    assert read_res.scope_id == "local_private"
-    with pytest.raises(cns_storage.ArtifactLockedError):
-        cns_storage.unwrap_readable(read_res)
+    for viewer_id, vis in (
+        ("both_mounts", frozenset({"public", "mount:vault", "mount:vault_b"})),
+        ("lp_and_both", frozenset({"public", "repo_private", "local_private", "mount:vault", "mount:vault_b"})),
+    ):
+        v_chk = cns_storage.ViewerContext.create(
+            viewer_id,
+            visible=vis,
+            is_static_export=False,
+            multi_user=False,
+        )
+        read_res = store.read(card_ref, viewer=v_chk)
+        assert isinstance(read_res, cns_storage.Locked)
+        assert read_res.scope_id == "local_private"
+        assert read_res.reason == "scope_conflict"
+        with pytest.raises(cns_storage.ArtifactLockedError):
+            cns_storage.unwrap_readable(read_res)
 
 
 @pytest.mark.parametrize("dotdir", [".cns-local", ".eos-local"])

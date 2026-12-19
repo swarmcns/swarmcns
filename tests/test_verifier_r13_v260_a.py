@@ -267,17 +267,26 @@ def test_p0_r13_1_partial_migration_merges_both_sidecars_monotonically(tmp_path:
     with store._lock:
         merged = dict(store._load_scope_map_locked())
     assert merged["specs/EPIC_001_PUB/_cns/work/S2-SIDECAR-LP.md"] == "local_private"
-    # Conflicting isolated scopes (mount:vault vs mount:other) must narrow to local_private.
-    assert merged["specs/EPIC_001_PUB/_cns/work/S2-SC.md"] == "local_private"
+    # Round-34 fail-closed: conflicting isolated scopes (mount:vault vs mount:other) become _SCOPE_CONFLICT.
+    assert merged["specs/EPIC_001_PUB/_cns/work/S2-SC.md"] == cns_storage_git._SCOPE_CONFLICT
     assert merged["specs/EPIC_001_PUB/_eos/work/S1-PUB.md"] == "repo_private"
 
-    # Verify viewer with mount:vault alone cannot read conflicting S2-SC.
+    # Verify viewers with mount:vault or local_private cannot read conflicting S2-SC.
     v_vault = cns_storage.ViewerContext.create(
         viewer_id="vault-only",
         visible=frozenset({"public", "mount:vault"}),
     )
     ref_sc = cns_storage.ObjRef("git_plain", "default", "specs/EPIC_001_PUB/_cns/work/S2-SC.md")
-    assert isinstance(store.read(ref_sc, viewer=v_vault), cns_storage.Locked)
+    res_sc_vault = store.read(ref_sc, viewer=v_vault)
+    assert isinstance(res_sc_vault, cns_storage.Locked)
+    assert res_sc_vault.reason == "scope_conflict"
+    v_lp_only = cns_storage.ViewerContext.create(
+        viewer_id="lp-only",
+        visible=frozenset({"public", "repo_private", "local_private"}),
+    )
+    res_sc_lp = store.read(ref_sc, viewer=v_lp_only)
+    assert isinstance(res_sc_lp, cns_storage.Locked)
+    assert res_sc_lp.reason == "scope_conflict"
 
     # Verify streams checks both _cns and _eos aliases monotonically.
     sc_pub = streams.collect_private_board_scope(repo, viewer=cns_storage.ViewerContext.public_only())
@@ -286,7 +295,7 @@ def test_p0_r13_1_partial_migration_merges_both_sidecars_monotonically(tmp_path:
     assert "EPIC_001_PUB/S1-PUB" in sc_pub["priv_card_uids"]
     assert "S1-PUB" in sc_pub["unique_priv_cids"]
 
-    # Verify cns_reflex _narrow_scope_monotonic agrees with GitPlainStore lattice.
+    # Verify cns_reflex _narrow_scope_monotonic (note: still uses _more_restrictive_scope; reported to coordinator).
     assert cns_reflex._narrow_scope_monotonic("local_private", "mount:vault") == "local_private"
     assert cns_reflex._narrow_scope_monotonic("mount:vault", "mount:other") == "local_private"
     assert cns_reflex._narrow_scope_monotonic("public", "mount:vault") == "mount:vault"

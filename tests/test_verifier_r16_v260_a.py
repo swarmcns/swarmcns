@@ -76,9 +76,10 @@ def _add_pb2_epic(repo: Path, *, with_decision: bool = False) -> Path:
 
 
 def test_p1_r16_1_narrow_helpers_meet_distinct_isolated_scopes_at_local_private() -> None:
-    assert cns_mcp._narrow_card_scope("mount:vault", "mount:vault_b") == "local_private"
-    assert cns_mcp._narrow_card_scope("mount:vault_b", "mount:vault") == "local_private"
-    assert cns_mcp._narrow_card_scope("tenant:a", "stream:b") == "local_private"
+    # Round-34 fail-closed: distinct isolated scopes return _SCOPE_CONFLICT (never widen to local_private).
+    assert cns_mcp._narrow_card_scope("mount:vault", "mount:vault_b") == cns_mcp._SCOPE_CONFLICT
+    assert cns_mcp._narrow_card_scope("mount:vault_b", "mount:vault") == cns_mcp._SCOPE_CONFLICT
+    assert cns_mcp._narrow_card_scope("tenant:a", "stream:b") == cns_mcp._SCOPE_CONFLICT
     assert cns_mcp._narrow_card_scope("mount:vault", "mount:vault") == "mount:vault"
     assert cns_mcp._narrow_card_scope("public", "mount:vault") == "mount:vault"
     assert cns_mcp._narrow_card_scope("repo_private", "mount:vault") == "mount:vault"
@@ -87,7 +88,7 @@ def test_p1_r16_1_narrow_helpers_meet_distinct_isolated_scopes_at_local_private(
 
     assert (
         cns_mcp._derive_effective_card_scope({"scope_id": "mount:vault_b"}, "mount:vault")
-        == "local_private"
+        == cns_mcp._SCOPE_CONFLICT
     )
     assert (
         cns_mcp._derive_effective_card_scope({"scope_id": "mount:vault"}, "mount:vault")
@@ -160,29 +161,25 @@ def test_p1_r16_1_cross_mount_sidecar_narrowing_hides_records_from_vault_a_and_b
             assert "CROSS_MNT_SKILL_SECRET" not in blob, (narrow_rel, scopes, tool)
             assert "CROSS_MNT_LEDGER_SECRET" not in blob, (narrow_rel, scopes, tool)
 
-    # Distinct isolated scopes meet at local_private:
-    # - EPIC.md narrowed to mount:vault_b makes ep_scope=local_private (visible to lp).
-    # - S1-MNT.md narrowed to mount:vault_b keeps ep_scope=mount:vault (hidden from lp without mount:vault).
+    # Round-34 fail-closed: distinct isolated scopes conflict (_SCOPE_CONFLICT) and stay hidden
+    # from ALL viewers — including local_private and viewers holding both mount:vault and mount:vault_b.
     srv_lp = cns_mcp.CnsMcpServer(
         repo, profile="full", allowed_scopes=["public", "repo_private", "local_private"]
     )
     _, sk_lp = _call_tool(srv_lp, "cns_skills_status", {"exclude_private": False})
     _, ap_lp = _call_tool(srv_lp, "cns_autopilot_status", {"exclude_private": False})
-    if narrow_rel.endswith("EPIC.md"):
-        assert "CROSS_MNT_SKILL_SECRET" in json.dumps(sk_lp)
-        assert "CROSS_MNT_LEDGER_SECRET" in json.dumps(ap_lp)
-    else:
-        assert "CROSS_MNT_SKILL_SECRET" not in json.dumps(sk_lp)
-        assert "CROSS_MNT_LEDGER_SECRET" not in json.dumps(ap_lp)
-        srv_all = cns_mcp.CnsMcpServer(
-            repo,
-            profile="full",
-            allowed_scopes=["public", "repo_private", "local_private", "mount:vault", "mount:vault_b"],
-        )
-        _, sk_all = _call_tool(srv_all, "cns_skills_status", {"exclude_private": False})
-        _, ap_all = _call_tool(srv_all, "cns_autopilot_status", {"exclude_private": False})
-        assert "CROSS_MNT_SKILL_SECRET" in json.dumps(sk_all)
-        assert "CROSS_MNT_LEDGER_SECRET" in json.dumps(ap_all)
+    assert "CROSS_MNT_SKILL_SECRET" not in json.dumps(sk_lp)
+    assert "CROSS_MNT_LEDGER_SECRET" not in json.dumps(ap_lp)
+
+    srv_all = cns_mcp.CnsMcpServer(
+        repo,
+        profile="full",
+        allowed_scopes=["public", "repo_private", "local_private", "mount:vault", "mount:vault_b"],
+    )
+    _, sk_all = _call_tool(srv_all, "cns_skills_status", {"exclude_private": False})
+    _, ap_all = _call_tool(srv_all, "cns_autopilot_status", {"exclude_private": False})
+    assert "CROSS_MNT_SKILL_SECRET" not in json.dumps(sk_all)
+    assert "CROSS_MNT_LEDGER_SECRET" not in json.dumps(ap_all)
 
 
 @pytest.mark.parametrize("sidecar_dir", [".cns-local", ".eos-local"])

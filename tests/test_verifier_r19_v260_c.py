@@ -285,7 +285,7 @@ def test_p1_r19_3_resolve_locked_card_scope_external_companion_and_sqlite_mounts
         repo, ep_dummy, "S1-CMP", card_cmp_path_only, "mount:cmp", {}, True
     ) == ("mount:cmp", True)
 
-    # Cross-mount meet on external companion_git card: sidecar mount:cmp + frontmatter mount:vault_b -> local_private.
+    # Round-34 fail-closed: external companion_git card conflict (sidecar mount:cmp + frontmatter mount:vault_b -> _SCOPE_CONFLICT).
     cmp_meet_rel = "specs/EPIC_008_CMP/_cns/work/S2-MEET.md"
     cmp_meet_ref = cns_storage.ObjRef(backend="companion_git", mount="cmp", logical_key=cmp_meet_rel)
     cmp_store.write_cas(
@@ -303,7 +303,7 @@ def test_p1_r19_3_resolve_locked_card_scope_external_companion_and_sqlite_mounts
     )
     assert cns_mcp._resolve_locked_card_scope(
         repo, ep_dummy, "S2-MEET", card_cmp_meet, "mount:cmp", {}, True
-    ) == ("local_private", True)
+    ) == (cns_mcp._SCOPE_CONFLICT, True)
 
     # Unmounted external file MUST still fail closed to (local_private, False).
     unmounted_file = tmp_path / "unmounted.md"
@@ -375,4 +375,4 @@ def test_p1_r19_3_resolve_locked_card_scope_external_companion_and_sqlite_mounts
     )
     assert cns_mcp._resolve_locked_card_scope(
         repo, ep_sql, "S2-SQL-MEET", card_sql_meet, "mount:sqlm", {}, True
-    ) == ("local_private", True)
+    ) == (cns_mcp._SCOPE_CONFLICT, True)
