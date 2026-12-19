@@ -557,6 +557,49 @@ def _clamp_monotonic_scope(*candidates: Any) -> str:
     return eff
 
 
+def _clamp_scope_with_floor_or_none(
+    scope_id: Any,
+    scope_floor: Any,
+    lattice: cns_storage.ScopeLattice | None = None,
+) -> str | None:
+    """Enforce a non-downgradable scope floor; return ``None`` on incomparable conflicts.
+
+    Matches ``cns_recall_shards._clamp_scope_with_floor``: preserves
+    ``public``/``repo_private`` -> isolated (``mount:*``/``tenant:*``/``stream:*``)
+    narrowing, clamps core ``public``/``repo_private`` up to an isolated floor,
+    uses ``lattice.leq`` when comparable, and returns ``None`` on incomparable
+    conflicts (such as ``mount:vault`` vs ``local_private`` or ``mount:vault`` vs
+    ``mount:other``) instead of cross-routing into ``local_private``.
+    """
+    if not cns_storage.is_valid_scope_id(scope_id):
+        return None
+    valid = str(scope_id)
+    if scope_floor is None or str(scope_floor).strip() == "":
+        return valid
+    if not cns_storage.is_valid_scope_id(scope_floor):
+        return None
+    floor_valid = str(scope_floor)
+    if floor_valid == cns_storage.SCOPE_PUBLIC:
+        return valid
+    core_tiers = (
+        cns_storage.SCOPE_PUBLIC,
+        cns_storage.SCOPE_REPO_PRIVATE,
+        cns_storage.SCOPE_LOCAL_PRIVATE,
+    )
+    valid_isolated = valid not in core_tiers
+    floor_isolated = floor_valid not in core_tiers
+    if floor_valid in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE) and valid_isolated:
+        return valid
+    if floor_isolated and valid in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE):
+        return floor_valid
+    eff_lattice = lattice if lattice is not None else cns_storage.DEFAULT_SCOPE_LATTICE
+    if eff_lattice.leq(floor_valid, valid):
+        return valid
+    if eff_lattice.leq(valid, floor_valid):
+        return floor_valid
+    return None
+
+
 def _load_sidecar_scope_map_fail_closed(root: Path) -> tuple[dict[str, str], bool]:
     """Monotonically merge ``.eos-local`` and ``.cns-local`` default-mount scope sidecars.
 
@@ -1113,10 +1156,12 @@ class _SidecarNarrowingStoreWrapper:
             self._policy_loaded = True
         return self._policy if self._policy is not None else {}
 
-    def _narrow_scope(self, logical_key: str, raw_scope: str) -> str:
+    def _narrow_scope(self, logical_key: str, raw_scope: str) -> str | None:
         if not self._sidecar_ok:
             return cns_storage.SCOPE_LOCAL_PRIVATE
-        sc = _clamp_monotonic_scope(raw_scope, self._scope_floor)
+        sc = _clamp_scope_with_floor_or_none(raw_scope, self._scope_floor, self._lattice)
+        if sc is None:
+            return None
         if self._scope_map:
             ov = _sidecar_scope_for_mount_key(
                 self._repo_root_res,
@@ -1125,7 +1170,9 @@ class _SidecarNarrowingStoreWrapper:
                 self._scope_map,
             )
             if ov is not None:
-                sc = _clamp_monotonic_scope(sc, ov)
+                sc = _clamp_scope_with_floor_or_none(sc, ov, self._lattice)
+                if sc is None:
+                    return None
         return sc
 
     def capabilities(self) -> Any:
@@ -1145,6 +1192,8 @@ class _SidecarNarrowingStoreWrapper:
         for entry in raw_entries:
             clean_k = str(entry.ref.logical_key or "").replace("\\", "/").lstrip("/")
             eff_sc = self._narrow_scope(entry.ref.logical_key, entry.scope_id)
+            if eff_sc is None:
+                continue
             eff_sc = self._narrow_policy_scope(clean_k, eff_sc, entry_ref=entry.ref, viewer=viewer)
             if not viewer.can_see(eff_sc):
                 continue
@@ -1162,6 +1211,12 @@ class _SidecarNarrowingStoreWrapper:
         if isinstance(res, (cns_storage.ArtifactEntry, cns_storage.ArtifactMeta)):
             clean_k = str(res.ref.logical_key or "").replace("\\", "/").lstrip("/")
             eff_sc = self._narrow_scope(res.ref.logical_key, res.scope_id)
+            if eff_sc is None:
+                return cns_storage.Locked(
+                    ref=res.ref,
+                    scope_id=cns_storage.SCOPE_LOCAL_PRIVATE,
+                    reason="sidecar_scope_narrowed",
+                )
             eff_sc = self._narrow_policy_scope(clean_k, eff_sc, entry_ref=res.ref, viewer=viewer)
             if not viewer.can_see(eff_sc):
                 return cns_storage.Locked(
@@ -1433,6 +1488,12 @@ class _SidecarNarrowingStoreWrapper:
         res = self._inner.read(ref, viewer=viewer)
         if isinstance(res, cns_storage.Readable):
             eff_sc = self._narrow_scope(res.ref.logical_key, res.scope_id)
+            if eff_sc is None:
+                return cns_storage.Locked(
+                    ref=res.ref,
+                    scope_id=cns_storage.SCOPE_LOCAL_PRIVATE,
+                    reason="sidecar_scope_narrowed",
+                )
             clean_k = str(res.ref.logical_key or "").replace("\\", "/").lstrip("/")
             clean_k_low = clean_k.lower()
             is_decisions = clean_k_low == "decisions.md" or clean_k_low.endswith("/decisions.md")
@@ -4475,7 +4536,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 )
             except Exception:  # noqa: BLE001
                 _md_raw_fm_scope = cns_storage.SCOPE_LOCAL_PRIVATE
-        _md_eff_scope = _clamp_monotonic_scope(
+        _md_doc_scope = _clamp_monotonic_scope(
             _derive_scope_id(
                 explicit_scope=fm_meta.get("scope_id"),
                 visibility=vis_raw,
@@ -4483,9 +4544,11 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
             ),
             _md_raw_fm_scope,
             ep_scope_owner,
-            _md_mount_scope,
             _md_sidecar_scope,
         )
+        _md_eff_scope = _clamp_scope_with_floor_or_none(_md_doc_scope, _md_mount_scope)
+        if _md_eff_scope is None:
+            return
         if _md_eff_scope in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE) and _meta_has_local_private_policy(
             fm_meta,
             root,
@@ -6398,11 +6461,15 @@ def _sync_visible_doc_scopes_to_shard_provider(
         dd = dict(drow)
         did = str(dd["doc_id"])
         orig_sc = str(dd.get("scope_id") or cns_storage.SCOPE_PUBLIC)
-        sc = _clamp_monotonic_scope(orig_sc, scope_floor)
+        sc = _clamp_scope_with_floor_or_none(orig_sc, scope_floor, lattice)
+        if sc is None:
+            continue
         if sidecar_map:
             sc_ov = _sidecar_scope_for_rel(str(dd.get("rel_path") or ""), sidecar_map)
             if sc_ov is not None:
-                sc = _clamp_monotonic_scope(sc, sc_ov)
+                sc = _clamp_scope_with_floor_or_none(sc, sc_ov, lattice)
+                if sc is None:
+                    continue
         if sc != orig_sc:
             dd["scope_id"] = sc
             if sc != cns_storage.SCOPE_PUBLIC:
@@ -7020,7 +7087,9 @@ def _query_recall_via_shard_provider(
                     continue
                 if not eff_sidecar_ok:
                     continue
-                eff_doc_sc = _clamp_monotonic_scope(sc, repo_scope_floor)
+                eff_doc_sc = _clamp_scope_with_floor_or_none(sc, repo_scope_floor, eff_lattice)
+                if eff_doc_sc is None:
+                    continue
                 if eff_sidecar_map:
                     sc_ov = _sidecar_scope_for_shard_doc(
                         dd,
@@ -7030,7 +7099,9 @@ def _query_recall_via_shard_provider(
                         scope_map=eff_sidecar_map,
                     )
                     if sc_ov is not None:
-                        eff_doc_sc = _clamp_monotonic_scope(eff_doc_sc, sc_ov)
+                        eff_doc_sc = _clamp_scope_with_floor_or_none(eff_doc_sc, sc_ov, eff_lattice)
+                        if eff_doc_sc is None:
+                            continue
                 if eff_doc_sc != sc:
                     dd["scope_id"] = eff_doc_sc
                     if eff_doc_sc != cns_storage.SCOPE_PUBLIC:
@@ -7729,10 +7800,12 @@ def query_recall(
         for mid in non_default_mounts:
             mreg = eff_reg.get_mount(mid)
             eff_m_scope = (
-                _clamp_monotonic_scope(mreg.default_scope, repo_scope_floor)
+                _clamp_scope_with_floor_or_none(mreg.default_scope, repo_scope_floor, eff_auto_lattice)
                 if repo_scope_floor
                 else mreg.default_scope
             )
+            if eff_m_scope is None:
+                continue
             sub_reg.register_mount(
                 mid,
                 mreg.provider,
@@ -7855,11 +7928,19 @@ def query_recall(
                 priv = bool(is_doc_live_private(drow, mdict_cur, force_disk_check=False))
                 if not live_sidecar_ok:
                     continue
-                d_scope = _clamp_monotonic_scope(_doc_row_scope_id(drow, mdict_cur), repo_scope_floor)
+                d_scope = _clamp_scope_with_floor_or_none(
+                    _doc_row_scope_id(drow, mdict_cur),
+                    repo_scope_floor,
+                    eff_auto_lattice,
+                )
+                if d_scope is None:
+                    continue
                 if live_sidecar_map:
                     sc_ov = _sidecar_scope_for_rel(str(drow["rel_path"] or ""), live_sidecar_map)
                     if sc_ov is not None:
-                        d_scope = _clamp_monotonic_scope(d_scope, sc_ov)
+                        d_scope = _clamp_scope_with_floor_or_none(d_scope, sc_ov, eff_auto_lattice)
+                        if d_scope is None:
+                            continue
                 if d_scope != cns_storage.SCOPE_PUBLIC:
                     priv = True
                 if priv and d_scope == cns_storage.SCOPE_PUBLIC:
@@ -7973,11 +8054,21 @@ def query_recall(
                 if not live_sidecar_ok:
                     allowed_nodes.discard(did)
                     continue
-                d_scope = _clamp_monotonic_scope(_doc_row_scope_id(drow, mdict), repo_scope_floor)
+                d_scope = _clamp_scope_with_floor_or_none(
+                    _doc_row_scope_id(drow, mdict),
+                    repo_scope_floor,
+                    eff_auto_lattice,
+                )
+                if d_scope is None:
+                    allowed_nodes.discard(did)
+                    continue
                 if live_sidecar_map:
                     sc_ov = _sidecar_scope_for_rel(str(drow["rel_path"] or ""), live_sidecar_map)
                     if sc_ov is not None:
-                        d_scope = _clamp_monotonic_scope(d_scope, sc_ov)
+                        d_scope = _clamp_scope_with_floor_or_none(d_scope, sc_ov, eff_auto_lattice)
+                        if d_scope is None:
+                            allowed_nodes.discard(did)
+                            continue
                 if d_scope != cns_storage.SCOPE_PUBLIC:
                     doc_priv = True
                 if doc_priv and d_scope == cns_storage.SCOPE_PUBLIC:
@@ -12125,11 +12216,11 @@ def sync_mounts_to_recall_shards(
     for mid in ordered_mounts:
         reg = registry.get_mount(mid)
         eff_mount_floor = (
-            _clamp_monotonic_scope(reg.default_scope, repo_scope_floor)
+            _clamp_scope_with_floor_or_none(reg.default_scope, repo_scope_floor, lattice)
             if repo_scope_floor
             else reg.default_scope
         )
-        if not eff_viewer.can_see(eff_mount_floor):
+        if eff_mount_floor is None or not eff_viewer.can_see(eff_mount_floor):
             continue
         caps = reg.provider.capabilities()
         pfx = str((prefixes_by_mount or {}).get(mid, ""))
@@ -12143,7 +12234,7 @@ def sync_mounts_to_recall_shards(
                 scope_floor=eff_mount_floor,
                 lattice=lattice,
             )
-            eff_ingest_floor: str | None = None
+            eff_ingest_floor: str | None = eff_mount_floor
         else:
             store_for_ingest = reg.provider
             eff_ingest_floor = eff_mount_floor
