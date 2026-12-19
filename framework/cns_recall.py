@@ -680,19 +680,19 @@ def _parse_decision_tags_value(raw_val: str) -> list[str]:
     ]
 
 
-def _dec_scalar_value(dec: Any, *keys: str) -> str:
-    """Extract the first scalar value for ``keys`` from a Decision without trailing prose.
+def _dec_scalar_values(dec: Any, *keys: str) -> list[str]:
+    """Extract all single-line/multiline scalar values for ``keys`` from a Decision.
 
-    Uses line-1 values first; if line 1 is empty, consumes only the immediately
-    following indented continuation line before any blank line, fence, heading,
-    or next field. Falls back to ``dec.fields`` / ``dec.full`` when ``dec.text``
-    is absent.
+    Collects every occurrence in order (never letting a later weaker duplicate line
+    mask an earlier stricter one) and stops immediately on unindented prose,
+    headings, or fences so body text never leaks into metadata.
     """
     wants = {k.strip().lower().replace(" ", "_") for k in keys if k and k.strip()}
     if not wants:
-        return ""
+        return []
     raw_text = str(getattr(dec, "text", "") or "")
     if raw_text:
+        vals: list[str] = []
         in_fence = False
         pending = False
         for raw in raw_text.splitlines():
@@ -708,8 +708,10 @@ def _dec_scalar_value(dec: Any, *keys: str) -> str:
                 if key_norm in wants:
                     val = _dec_strip_md_scalar(fm.group("v"))
                     if val:
-                        return val
-                    pending = True
+                        vals.append(val)
+                        pending = False
+                    else:
+                        pending = True
                     continue
                 pending = False
                 continue
@@ -721,13 +723,16 @@ def _dec_scalar_value(dec: Any, *keys: str) -> str:
                     cand_raw = re.sub(r"^\s*[-*]\s+", "", raw)
                     val = _dec_strip_md_scalar(cand_raw)
                     if val:
-                        return val
+                        vals.append(val)
                 pending = False
-        return ""
+        return vals
+    vals_fb: list[str] = []
     for name in keys:
         fval = _dec_strip_md_scalar(str(dec.field_norm(name) or ""))
         if fval:
-            return fval
+            vals_fb.append(fval)
+    if vals_fb:
+        return vals_fb
     full_map = getattr(dec, "full", None) or {}
     for fk, fv in full_map.items():
         if str(fk).strip().lower().replace(" ", "_") in wants:
@@ -736,8 +741,14 @@ def _dec_scalar_value(dec: Any, *keys: str) -> str:
                 first_raw = re.sub(r"^\s*[-*]\s+", "", first_lines[0])
                 val = _dec_strip_md_scalar(first_raw)
                 if val:
-                    return val
-    return ""
+                    vals_fb.append(val)
+    return vals_fb
+
+
+def _dec_scalar_value(dec: Any, *keys: str) -> str:
+    """Extract the first single-line/multiline scalar value for ``keys`` from a Decision."""
+    vals = _dec_scalar_values(dec, *keys)
+    return vals[0] if vals else ""
 
 
 def _dec_tags_list(dec: Any) -> list[str]:
@@ -867,6 +878,8 @@ class _SidecarNarrowingStoreWrapper:
         viewer: cns_storage.ViewerContext,
         recursive: bool = True,
     ) -> list[Any]:
+        if not self._sidecar_ok:
+            return []
         raw_entries = self._inner.list_refs(prefix, viewer=viewer, recursive=recursive)
         out: list[Any] = []
         for entry in raw_entries:
@@ -876,26 +889,45 @@ class _SidecarNarrowingStoreWrapper:
             out.append(entry if eff_sc == entry.scope_id else _dc_replace(entry, scope_id=eff_sc))
         return out
 
+    def stat(self, ref: cns_storage.ObjRef, *, viewer: cns_storage.ViewerContext) -> Any:
+        if not self._sidecar_ok:
+            return cns_storage.Locked(
+                ref=ref,
+                scope_id=cns_storage.SCOPE_LOCAL_PRIVATE,
+                reason="sidecar_scope_corrupt",
+            )
+        res = self._inner.stat(ref, viewer=viewer)
+        if isinstance(res, cns_storage.ArtifactEntry):
+            eff_sc = self._narrow_scope(res.ref.logical_key, res.scope_id)
+            if not viewer.can_see(eff_sc):
+                return cns_storage.Locked(
+                    ref=res.ref,
+                    scope_id=eff_sc,
+                    reason="sidecar_scope_narrowed",
+                )
+            return res if eff_sc == res.scope_id else _dc_replace(res, scope_id=eff_sc)
+        return res
+
     def _decision_section_effective_scope(self, section_lines: list[str], doc_sc: str) -> str:
         cands: list[str] = [doc_sc]
         in_fence = False
         pending_key: str | None = None
         saw_tag_bullet = False
         dec_tags: list[str] = []
-        dec_stream = ""
-        dec_dept = ""
-        dec_vis = ""
+        dec_streams: list[str] = []
+        dec_depts: list[str] = []
+        dec_vis_vals: list[str] = []
 
         def _apply_field(k_norm: str, val_clean: str) -> None:
-            nonlocal dec_stream, dec_dept, dec_vis
             if k_norm == "scope_id":
                 cands.append(val_clean)
             elif k_norm == "visibility":
-                dec_vis = val_clean.lower()
+                vl = val_clean.lower()
+                dec_vis_vals.append(vl)
                 cands.append(
                     _derive_scope_id(
                         explicit_scope=None,
-                        visibility=dec_vis,
+                        visibility=vl,
                         is_private=False,
                     )
                 )
@@ -904,9 +936,9 @@ class _SidecarNarrowingStoreWrapper:
             elif k_norm == "tags":
                 dec_tags.extend(_parse_decision_tags_value(val_clean))
             elif k_norm == "stream":
-                dec_stream = val_clean
+                dec_streams.append(val_clean)
             elif k_norm == "department":
-                dec_dept = val_clean
+                dec_depts.append(val_clean)
 
         tracked_keys = ("scope_id", "visibility", "private", "is_private", "tags", "stream", "department")
         for raw in section_lines[1:]:
@@ -967,27 +999,70 @@ class _SidecarNarrowingStoreWrapper:
                 pending_key = None
                 saw_tag_bullet = False
 
-        if dec_tags or dec_stream or dec_dept:
+        if dec_tags or dec_streams or dec_depts or dec_vis_vals:
             try:
                 policy = self._get_policy()
-                if cns_privacy.card_has_local_private_policy(
-                    None,
-                    self._repo_root_res,
-                    stream_id=dec_stream or None,
-                    department=dec_dept or None,
-                    tags=dec_tags,
-                    policy=policy,
+                # Evaluate every seen stream/department/visibility value monotonically so
+                # duplicate weaker lines never overwrite earlier stricter ones.
+                has_lp = False
+                if dec_tags and cns_privacy.card_has_local_private_policy(
+                    None, self._repo_root_res, tags=dec_tags, policy=policy
                 ):
+                    has_lp = True
+                if not has_lp:
+                    for st_val in dec_streams:
+                        if cns_privacy.card_has_local_private_policy(
+                            None, self._repo_root_res, stream_id=st_val, policy=policy
+                        ):
+                            has_lp = True
+                            break
+                if not has_lp:
+                    for dp_val in dec_depts:
+                        if cns_privacy.card_has_local_private_policy(
+                            None, self._repo_root_res, department=dp_val, policy=policy
+                        ):
+                            has_lp = True
+                            break
+                if has_lp:
                     cands.append(cns_storage.SCOPE_LOCAL_PRIVATE)
-                elif cns_privacy.card_matches_private_policy(
-                    visibility=dec_vis or None,
-                    stream_id=dec_stream or None,
-                    department=dec_dept or None,
-                    tags=dec_tags,
-                    policy=policy,
-                    repo_root=self._repo_root_res,
-                ):
-                    cands.append(cns_storage.SCOPE_REPO_PRIVATE)
+                else:
+                    has_rp = bool(
+                        dec_tags
+                        and cns_privacy.card_matches_private_policy(
+                            tags=dec_tags,
+                            policy=policy,
+                            repo_root=self._repo_root_res,
+                        )
+                    )
+                    if not has_rp:
+                        for st_val in dec_streams:
+                            if cns_privacy.card_matches_private_policy(
+                                stream_id=st_val,
+                                policy=policy,
+                                repo_root=self._repo_root_res,
+                            ):
+                                has_rp = True
+                                break
+                    if not has_rp:
+                        for dp_val in dec_depts:
+                            if cns_privacy.card_matches_private_policy(
+                                department=dp_val,
+                                policy=policy,
+                                repo_root=self._repo_root_res,
+                            ):
+                                has_rp = True
+                                break
+                    if not has_rp:
+                        for vis_val in dec_vis_vals:
+                            if cns_privacy.card_matches_private_policy(
+                                visibility=vis_val,
+                                policy=policy,
+                                repo_root=self._repo_root_res,
+                            ):
+                                has_rp = True
+                                break
+                    if has_rp:
+                        cands.append(cns_storage.SCOPE_REPO_PRIVATE)
             except Exception:  # noqa: BLE001 — fail closed on privacy policy errors
                 cands.append(cns_storage.SCOPE_LOCAL_PRIVATE)
         return _clamp_monotonic_scope(*cands)
@@ -1065,6 +1140,12 @@ class _SidecarNarrowingStoreWrapper:
         return eff_doc_sc, filtered
 
     def read(self, ref: cns_storage.ObjRef, *, viewer: cns_storage.ViewerContext) -> Any:
+        if not self._sidecar_ok:
+            return cns_storage.Locked(
+                ref=ref,
+                scope_id=cns_storage.SCOPE_LOCAL_PRIVATE,
+                reason="sidecar_scope_corrupt",
+            )
         res = self._inner.read(ref, viewer=viewer)
         if isinstance(res, cns_storage.Readable):
             eff_sc = self._narrow_scope(res.ref.logical_key, res.scope_id)
@@ -1112,106 +1193,42 @@ class _SidecarNarrowingStoreWrapper:
         return getattr(self._inner, name)
 
 
-def _open_local_scope_lookup_for_indexer(root: Path) -> tuple[Any, Any, dict[str, str], bool, bool]:
-    """Load the repo's ``StoreRegistry``, default provider, and ``git_plain`` scope sidecar once per scan.
-
-    Returns ``(reg, prov, scope_map, is_gp, sidecar_ok)``. Fails closed
-    (``sidecar_ok = False``) on corrupt or symlinked sidecars.
-    """
-    smap, sidecar_ok = _load_sidecar_scope_map_fail_closed(root)
+def _effective_default_repo_scope_floor(registry: Any) -> str | None:
+    """Return the non-public repo-wide default scope floor for ``registry``, if any."""
+    if registry is None:
+        return None
+    explicit = getattr(registry, "_cns_default_repo_scope_floor", None)
+    if explicit:
+        norm = cns_storage.normalize_scope_id(explicit)
+        if norm != cns_storage.SCOPE_PUBLIC:
+            return norm
     try:
-        reg = cns_storage.StoreRegistry.for_repo(root)
-        prov = reg.get_provider(cns_storage.DEFAULT_MOUNT)
-        is_gp = prov.capabilities().backend_id == cns_storage.DEFAULT_BACKEND
-        if is_gp and sidecar_ok and hasattr(prov, "_load_scope_map_locked"):
-            try:
-                lock = getattr(prov, "_lock", None)
-                if lock is not None:
-                    with lock:
-                        raw_map = dict(prov._load_scope_map_locked())
-                else:
-                    raw_map = dict(prov._load_scope_map_locked())
-                for k, v in raw_map.items():
-                    ck = str(k).replace("\\", "/").lstrip("/")
-                    if ck:
-                        nv = cns_storage.normalize_scope_id(v)
-                        prev = smap.get(ck)
-                        smap[ck] = _clamp_monotonic_scope(prev, nv) if prev is not None else nv
-            except Exception:
-                return reg, prov, {}, is_gp, False
-        return reg, prov, smap, is_gp, sidecar_ok
-    except Exception:
-        return None, None, smap if sidecar_ok else {}, False, sidecar_ok
-
-
-def _extract_locked_local_scope_for_indexer(
-    root: Path,
-    card_path: Path,
-    *,
-    registry: Any = None,
-) -> str | None:
-    """Return the effective ``scope_id`` of a local ``git_plain`` card locked from ``public_only()``.
-
-    Used strictly by the local-disk recall/card indexer so cards declaring explicit
-    ``scope_id: mount:*`` / ``tenant:*`` / ``stream:*`` or sidecar-pinned
-    ``local_private`` / ``repo_private`` scopes inside the local checkout are
-    indexed strictly under their own ``scope_id`` column (never leaked into other scopes
-    and always filtered by ``ViewerContext`` at query time).
-    """
-    try:
-        reg = registry if registry is not None else cns_storage.StoreRegistry.for_repo(root)
-        ref = reg.to_ref(card_path, repo_root=root, for_write=False)
-        prov = reg.get_provider(ref.mount)
-        if prov.capabilities().backend_id != cns_storage.DEFAULT_BACKEND:
-            return None
-        res = prov.stat(ref, viewer=cns_storage.ViewerContext.public_only())
-        if isinstance(res, cns_storage.Locked):
-            return cns_storage.normalize_scope_id(res.scope_id)
-    except Exception:
+        m_reg = registry.get_mount(cns_storage.DEFAULT_MOUNT)
+        prov_sc = getattr(m_reg.provider, "_default_scope", None) or getattr(
+            m_reg.provider, "default_scope", None
+        )
+        if prov_sc:
+            norm = cns_storage.normalize_scope_id(prov_sc)
+            if norm != cns_storage.SCOPE_PUBLIC:
+                return norm
+        else:
+            caps = m_reg.provider.capabilities()
+            if getattr(caps, "backend_id", None) != cns_storage.DEFAULT_BACKEND:
+                norm = cns_storage.normalize_scope_id(m_reg.default_scope)
+                if norm != cns_storage.SCOPE_PUBLIC:
+                    return norm
+    except Exception:  # noqa: BLE001 — fail closed elsewhere when registry invalid
         return None
     return None
 
 
-def _registry_has_non_public_posix_mount(registry: Any) -> bool:
-    """Return True if ``registry`` defines any non-public POSIX-backed mount scope floor."""
-    if registry is None:
-        return False
-    if getattr(registry, "_cns_default_repo_scope_floor", None):
-        return True
-    try:
-        for mid in registry.list_mounts():
-            m_reg = registry.get_mount(mid)
-            caps = m_reg.provider.capabilities()
-            if not getattr(caps, "posix_path_backed", False) or m_reg.root_path is None:
-                continue
-            if mid == cns_storage.DEFAULT_MOUNT:
-                prov_sc = getattr(m_reg.provider, "_default_scope", None) or getattr(
-                    m_reg.provider, "default_scope", None
-                )
-                if prov_sc:
-                    if cns_storage.normalize_scope_id(prov_sc) != cns_storage.SCOPE_PUBLIC:
-                        return True
-                elif (
-                    getattr(caps, "backend_id", None) != cns_storage.DEFAULT_BACKEND
-                    and cns_storage.normalize_scope_id(m_reg.default_scope) != cns_storage.SCOPE_PUBLIC
-                ):
-                    return True
-                continue
-            if cns_storage.normalize_scope_id(m_reg.default_scope) != cns_storage.SCOPE_PUBLIC:
-                return True
-    except Exception:  # noqa: BLE001 — fail closed by enforcing mount lookups
-        return True
-    return False
+def _load_validated_repo_storage_registry(root: Path) -> tuple[Any, bool]:
+    """Validate ``storage:`` YAML directly and return ``(registry, mounts_ok)``.
 
-
-def _load_live_card_index_scope_guards(root: Path) -> tuple[dict[str, str], bool, Any, bool, bool]:
-    """Load live sidecar scope map and mount registry for fail-closed index reads.
-
-    Returns ``(sidecar_map, sidecar_ok, registry, mounts_ok, has_non_public_mount)``.
-    Validates ``storage:`` config directly because ``cns_config.load_repo_config``
-    returns ``{}`` on YAML errors.
+    Uses ``GitPlainStore`` to read config (no raw IO) and validates
+    ``storage.default_scope`` and ``storage.mounts`` because
+    ``cns_config.load_repo_config`` returns ``{}`` on YAML errors.
     """
-    live_smap, live_sok = _load_sidecar_scope_map_fail_closed(root)
     live_reg: Any = None
     live_mounts_ok = True
     default_repo_scope: str | None = None
@@ -1311,11 +1328,117 @@ def _load_live_card_index_scope_guards(root: Path) -> tuple[dict[str, str], bool
                 default_provider=default_prov_override,
                 config=parsed_cfg,
             )
-            if default_repo_scope and default_prov_override is None:
+            if default_repo_scope:
                 live_reg._cns_default_repo_scope_floor = default_repo_scope  # type: ignore[attr-defined]
         except Exception:  # noqa: BLE001 — fail closed on invalid mount config
             live_reg = None
             live_mounts_ok = False
+    return live_reg, live_mounts_ok
+
+
+def _open_local_scope_lookup_for_indexer(root: Path) -> tuple[Any, Any, dict[str, str], bool, bool]:
+    """Load the repo's ``StoreRegistry``, default provider, and ``git_plain`` scope sidecar once per scan.
+
+    Returns ``(reg, prov, scope_map, is_gp, sidecar_ok)``. Fails closed
+    (``sidecar_ok = False``) on corrupt or symlinked sidecars or invalid storage config.
+    """
+    smap, sidecar_ok = _load_sidecar_scope_map_fail_closed(root)
+    try:
+        reg, mounts_ok = _load_validated_repo_storage_registry(root)
+        if not mounts_ok or reg is None:
+            return None, None, {}, False, False
+        prov = reg.get_provider(cns_storage.DEFAULT_MOUNT)
+        is_gp = prov.capabilities().backend_id == cns_storage.DEFAULT_BACKEND
+        if is_gp and sidecar_ok and hasattr(prov, "_load_scope_map_locked"):
+            try:
+                lock = getattr(prov, "_lock", None)
+                if lock is not None:
+                    with lock:
+                        raw_map = dict(prov._load_scope_map_locked())
+                else:
+                    raw_map = dict(prov._load_scope_map_locked())
+                for k, v in raw_map.items():
+                    ck = str(k).replace("\\", "/").lstrip("/")
+                    if ck:
+                        nv = cns_storage.normalize_scope_id(v)
+                        prev = smap.get(ck)
+                        smap[ck] = _clamp_monotonic_scope(prev, nv) if prev is not None else nv
+            except Exception:
+                return reg, prov, {}, is_gp, False
+        return reg, prov, smap, is_gp, sidecar_ok
+    except Exception:
+        return None, None, smap if sidecar_ok else {}, False, sidecar_ok
+
+
+def _extract_locked_local_scope_for_indexer(
+    root: Path,
+    card_path: Path,
+    *,
+    registry: Any = None,
+) -> str | None:
+    """Return the effective ``scope_id`` of a local ``git_plain`` card locked from ``public_only()``.
+
+    Used strictly by the local-disk recall/card indexer so cards declaring explicit
+    ``scope_id: mount:*`` / ``tenant:*`` / ``stream:*`` or sidecar-pinned
+    ``local_private`` / ``repo_private`` scopes inside the local checkout are
+    indexed strictly under their own ``scope_id`` column (never leaked into other scopes
+    and always filtered by ``ViewerContext`` at query time).
+    """
+    try:
+        reg = registry if registry is not None else cns_storage.StoreRegistry.for_repo(root)
+        ref = reg.to_ref(card_path, repo_root=root, for_write=False)
+        prov = reg.get_provider(ref.mount)
+        if prov.capabilities().backend_id != cns_storage.DEFAULT_BACKEND:
+            return None
+        res = prov.stat(ref, viewer=cns_storage.ViewerContext.public_only())
+        if isinstance(res, cns_storage.Locked):
+            return cns_storage.normalize_scope_id(res.scope_id)
+    except Exception:
+        return None
+    return None
+
+
+def _registry_has_non_public_posix_mount(registry: Any) -> bool:
+    """Return True if ``registry`` defines any non-public POSIX-backed mount scope floor."""
+    if registry is None:
+        return False
+    if getattr(registry, "_cns_default_repo_scope_floor", None):
+        return True
+    try:
+        for mid in registry.list_mounts():
+            m_reg = registry.get_mount(mid)
+            caps = m_reg.provider.capabilities()
+            if not getattr(caps, "posix_path_backed", False) or m_reg.root_path is None:
+                continue
+            if mid == cns_storage.DEFAULT_MOUNT:
+                prov_sc = getattr(m_reg.provider, "_default_scope", None) or getattr(
+                    m_reg.provider, "default_scope", None
+                )
+                if prov_sc:
+                    if cns_storage.normalize_scope_id(prov_sc) != cns_storage.SCOPE_PUBLIC:
+                        return True
+                elif (
+                    getattr(caps, "backend_id", None) != cns_storage.DEFAULT_BACKEND
+                    and cns_storage.normalize_scope_id(m_reg.default_scope) != cns_storage.SCOPE_PUBLIC
+                ):
+                    return True
+                continue
+            if cns_storage.normalize_scope_id(m_reg.default_scope) != cns_storage.SCOPE_PUBLIC:
+                return True
+    except Exception:  # noqa: BLE001 — fail closed by enforcing mount lookups
+        return True
+    return False
+
+
+def _load_live_card_index_scope_guards(root: Path) -> tuple[dict[str, str], bool, Any, bool, bool]:
+    """Load live sidecar scope map and mount registry for fail-closed index reads.
+
+    Returns ``(sidecar_map, sidecar_ok, registry, mounts_ok, has_non_public_mount)``.
+    Validates ``storage:`` config directly because ``cns_config.load_repo_config``
+    returns ``{}`` on YAML errors.
+    """
+    live_smap, live_sok = _load_sidecar_scope_map_fail_closed(root)
+    live_reg, live_mounts_ok = _load_validated_repo_storage_registry(root)
     has_non_public_mount = _registry_has_non_public_posix_mount(live_reg) if live_mounts_ok else False
     return live_smap, live_sok, live_reg, live_mounts_ok, has_non_public_mount
 
@@ -3593,23 +3716,65 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                     status = "active"
                 standing_val = 1 if dec.flag("standing") else 0
                 _dec_priv_flag = any(
-                    _dec_scalar_value(dec, k).lower().startswith(("true", "yes", "1"))
+                    v.lower().startswith(("true", "yes", "1"))
                     for k in ("private", "is_private", "is private")
+                    for v in _dec_scalar_values(dec, k)
                 )
-                _dec_vis_field = _dec_scalar_value(dec, "visibility").lower()
+                _dec_vis_fields = [v.lower() for v in _dec_scalar_values(dec, "visibility")]
+                _dec_vis_field = _dec_vis_fields[0] if _dec_vis_fields else ""
                 vis_raw = _dec_vis_field or (
                     "private" if (ep_is_private or _dec_priv_flag) else "public"
                 )
                 dec_tags = _dec_tags_list(dec)
-                dec_stream = _dec_scalar_value(dec, "stream")
-                dec_dept = _dec_scalar_value(dec, "department")
-                dec_has_lp_policy = cns_privacy.card_has_local_private_policy(
-                    None,
-                    root,
-                    stream_id=dec_stream or None,
-                    department=dec_dept or None,
-                    tags=dec_tags,
-                    policy=policy,
+                dec_streams = _dec_scalar_values(dec, "stream")
+                dec_depts = _dec_scalar_values(dec, "department")
+                dec_stream = dec_streams[0] if dec_streams else ""
+                dec_dept = dec_depts[0] if dec_depts else ""
+                dec_has_lp_policy = bool(
+                    (
+                        dec_tags
+                        and cns_privacy.card_has_local_private_policy(
+                            None, root, tags=dec_tags, policy=policy
+                        )
+                    )
+                    or any(
+                        cns_privacy.card_has_local_private_policy(
+                            None, root, stream_id=st_v, policy=policy
+                        )
+                        for st_v in dec_streams
+                    )
+                    or any(
+                        cns_privacy.card_has_local_private_policy(
+                            None, root, department=dp_v, policy=policy
+                        )
+                        for dp_v in dec_depts
+                    )
+                )
+                dec_matches_priv_policy = bool(
+                    (
+                        dec_tags
+                        and cns_privacy.card_matches_private_policy(
+                            tags=dec_tags, policy=policy, repo_root=root
+                        )
+                    )
+                    or any(
+                        cns_privacy.card_matches_private_policy(
+                            stream_id=st_v, policy=policy, repo_root=root
+                        )
+                        for st_v in dec_streams
+                    )
+                    or any(
+                        cns_privacy.card_matches_private_policy(
+                            department=dp_v, policy=policy, repo_root=root
+                        )
+                        for dp_v in dec_depts
+                    )
+                    or any(
+                        cns_privacy.card_matches_private_policy(
+                            visibility=vv, policy=policy, repo_root=root
+                        )
+                        for vv in (_dec_vis_fields or [vis_raw])
+                    )
                 )
                 is_priv = bool(
                     ep_is_private
@@ -3617,15 +3782,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                     or dec_has_lp_policy
                     or vis_raw == "private"
                     or _rel_matches_private_prefixes(dec_rel, priv_rels, policy)
-                    or cns_privacy.card_matches_private_policy(
-                        visibility=vis_raw,
-                        stream_id=dec_stream or None,
-                        department=dec_dept or None,
-                        tags=dec_tags,
-                        card_meta=None,
-                        policy=policy,
-                        repo_root=root,
-                    )
+                    or dec_matches_priv_policy
                 )
                 date_raw = (
                     dec.field_norm("date/time (ET)")
@@ -3680,12 +3837,11 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                         _scope_map.get(dec_rel) if _is_gp_scope else None,
                     )
                 )
-                _dec_scope_field = _dec_scalar_value(dec, "scope_id") or None
-                _dec_vis_field_scope = (
-                    _derive_scope_id(explicit_scope=None, visibility=_dec_vis_field, is_private=False)
-                    if _dec_vis_field
-                    else None
-                )
+                _dec_scope_fields = _dec_scalar_values(dec, "scope_id")
+                _dec_vis_field_scopes = [
+                    _derive_scope_id(explicit_scope=None, visibility=vv, is_private=False)
+                    for vv in _dec_vis_fields
+                ]
                 _dec_base_scope = _derive_scope_id(
                     explicit_scope=None,
                     visibility=vis_raw,
@@ -3695,8 +3851,8 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                     _ep_scope_id,
                     _dec_locked_sc,
                     _dec_file_fm_scope,
-                    _dec_scope_field,
-                    _dec_vis_field_scope,
+                    *_dec_scope_fields,
+                    *_dec_vis_field_scopes,
                     cns_storage.SCOPE_LOCAL_PRIVATE if (_dec_priv_flag or dec_has_lp_policy) else None,
                     _dec_base_scope,
                     _dec_sidecar_scope,
@@ -5784,6 +5940,7 @@ def _sync_visible_doc_scopes_to_shard_provider(
     lattice: cns_storage.ScopeLattice,
     sidecar_map: Mapping[str, str] | None = None,
     sidecar_ok: bool = True,
+    scope_floor: str | None = None,
 ) -> list[str]:
     """Lazily mirror ONLY ``visible_scopes`` doc rows/chunks/edges into per-scope shards.
 
@@ -5792,6 +5949,8 @@ def _sync_visible_doc_scopes_to_shard_provider(
     Preserves Hebbian tables (``edge_reinforcement``, ``recall_recent_exposures``,
     ``consumed_exposures``) across corpus refreshes.
     """
+    if not sidecar_ok:
+        return []
     existing = _get_existing_tables(conn)
     if "docs" not in existing:
         return []
@@ -5808,10 +5967,8 @@ def _sync_visible_doc_scopes_to_shard_provider(
         dd = dict(drow)
         did = str(dd["doc_id"])
         orig_sc = str(dd.get("scope_id") or cns_storage.SCOPE_PUBLIC)
-        sc = orig_sc
-        if not sidecar_ok:
-            sc = cns_storage.SCOPE_LOCAL_PRIVATE
-        elif sidecar_map:
+        sc = _clamp_monotonic_scope(orig_sc, scope_floor)
+        if sidecar_map:
             sc_ov = _sidecar_scope_for_rel(str(dd.get("rel_path") or ""), sidecar_map)
             if sc_ov is not None:
                 sc = _clamp_monotonic_scope(sc, sc_ov)
@@ -6341,15 +6498,21 @@ def _query_recall_via_shard_provider(
         team_cfg = None
         local_handle = ""
 
-    if live_sidecar_map is None or live_sidecar_ok is None:
-        loaded_smap, loaded_sok = _load_sidecar_scope_map_fail_closed(root)
+    if live_sidecar_map is None or live_sidecar_ok is None or mount_registry is None:
+        loaded_smap, loaded_sok, loaded_reg, loaded_mounts_ok, _loaded_non_pub = (
+            _load_live_card_index_scope_guards(root)
+        )
         eff_sidecar_map: Mapping[str, str] = live_sidecar_map if live_sidecar_map is not None else loaded_smap
         eff_sidecar_ok = bool(live_sidecar_ok) if live_sidecar_ok is not None else loaded_sok
+        eff_mreg_loaded = mount_registry if mount_registry is not None else loaded_reg
+        eff_mounts_ok = True if mount_registry is not None else loaded_mounts_ok
     else:
         eff_sidecar_map = live_sidecar_map
         eff_sidecar_ok = bool(live_sidecar_ok)
+        eff_mreg_loaded = mount_registry
+        eff_mounts_ok = True
 
-    if not eff_sidecar_ok and not eff_viewer.can_see(cns_storage.SCOPE_LOCAL_PRIVATE):
+    if not eff_sidecar_ok or not eff_mounts_ok:
         return {
             "query": query,
             "groups": {k: [] for k in _GROUP_KEYS},
@@ -6384,24 +6547,18 @@ def _query_recall_via_shard_provider(
             },
         }
 
+    repo_scope_floor = _effective_default_repo_scope_floor(eff_mreg_loaded)
     repo_root_res = Path(os.path.realpath(str(root)))
     mount_roots: dict[str, Path] = {}
-    if eff_sidecar_map:
-        eff_mreg = mount_registry
-        if eff_mreg is None:
-            try:
-                eff_mreg = cns_storage.StoreRegistry.for_repo(root)
-            except Exception:  # noqa: BLE001
-                eff_mreg = None
-        if eff_mreg is not None:
-            try:
-                for mid in eff_mreg.list_mounts():
-                    mreg = eff_mreg.get_mount(mid)
-                    m_rp = getattr(mreg, "root_path", None)
-                    if m_rp is not None:
-                        mount_roots[str(mid)] = Path(os.path.realpath(str(m_rp)))
-            except Exception:  # noqa: BLE001
-                mount_roots = {}
+    if eff_sidecar_map and eff_mreg_loaded is not None:
+        try:
+            for mid in eff_mreg_loaded.list_mounts():
+                mreg = eff_mreg_loaded.get_mount(mid)
+                m_rp = getattr(mreg, "root_path", None)
+                if m_rp is not None:
+                    mount_roots[str(mid)] = Path(os.path.realpath(str(m_rp)))
+        except Exception:  # noqa: BLE001
+            mount_roots = {}
 
     visible_shards = shards_mod._visible_unlocked_shards(shard_provider, eff_viewer)
     fts_query = shards_mod.tokenize_fts5_query(query)
@@ -6430,10 +6587,10 @@ def _query_recall_via_shard_provider(
                 did = str(dd["doc_id"])
                 if str(dd.get("scope_id")) != sc:
                     continue
-                eff_doc_sc = sc
                 if not eff_sidecar_ok:
-                    eff_doc_sc = cns_storage.SCOPE_LOCAL_PRIVATE
-                elif eff_sidecar_map:
+                    continue
+                eff_doc_sc = _clamp_monotonic_scope(sc, repo_scope_floor)
+                if eff_sidecar_map:
                     sc_ov = _sidecar_scope_for_shard_doc(
                         dd,
                         shard_meta_by_id.get(did),
@@ -7003,22 +7160,10 @@ def query_recall(
         )
 
     root = _resolve_repo_root(repo_root)
-    if refresh:
-        build_or_refresh_recall_index(root)
-    else:
-        needs_migration = False
-        with recall_index_lock(root):
-            chk_conn = _open_recall_db(root, create=False)
-            if chk_conn is not None:
-                try:
-                    needs_migration = _db_needs_migration(chk_conn)
-                finally:
-                    chk_conn.close()
-        if needs_migration:
-            build_or_refresh_recall_index(root, force=True)
-
-    live_sidecar_map, live_sidecar_ok = _load_sidecar_scope_map_fail_closed(root)
-    if not live_sidecar_ok and not eff_viewer.can_see(cns_storage.SCOPE_LOCAL_PRIVATE):
+    live_sidecar_map, live_sidecar_ok, live_reg, live_mounts_ok, _live_non_pub = (
+        _load_live_card_index_scope_guards(root)
+    )
+    if not live_sidecar_ok or not live_mounts_ok:
         return {
             "query": query,
             "groups": empty_groups,
@@ -7053,6 +7198,20 @@ def query_recall(
             },
         }
 
+    if refresh:
+        build_or_refresh_recall_index(root)
+    else:
+        needs_migration = False
+        with recall_index_lock(root):
+            chk_conn = _open_recall_db(root, create=False)
+            if chk_conn is not None:
+                try:
+                    needs_migration = _db_needs_migration(chk_conn)
+                finally:
+                    chk_conn.close()
+        if needs_migration:
+            build_or_refresh_recall_index(root, force=True)
+
     # Auto-route through per-scope isolated SqliteRecallShardProvider whenever
     # non-binary scopes exist (e.g. repo_private + local_private, mount:a + mount:b)
     # or viewer has non-binary clearance so BM25 IDF, LIMIT windows, and Hebbian
@@ -7060,7 +7219,44 @@ def query_recall(
     use_auto_shards = False
     eff_auto_lattice = lattice if lattice is not None else cns_storage.DEFAULT_SCOPE_LATTICE
     auto_provider: Any = None
-    allow_disk_idx, eff_shard_mode, eff_reg = _resolve_repo_shard_disk_policy(root)
+    allow_disk_idx, eff_shard_mode, eff_reg = _resolve_repo_shard_disk_policy(
+        root, registry=live_reg
+    )
+    if eff_reg is None:
+        return {
+            "query": query,
+            "groups": empty_groups,
+            "anchors": [],
+            "bridges": [],
+            "fenced_hits": [],
+            "meta": {
+                "schema_version": SCHEMA_VERSION,
+                "source_id": cns_config.format_source_id(root, "recall"),
+                "total_hits": 0,
+                "bridge_count": 0,
+                "exclude_private": bool(exclude_private),
+                "reviewed_only": bool(reviewed_only),
+                "is_static_export": False,
+                "no_decay": bool(no_decay),
+                "semantic_used": False,
+                "semantic_error": None,
+                "half_life_days": float(half_life_days),
+                "decay_floor": eff_decay_floor,
+                "graph_weight": eff_graph_weight,
+                "ppr_iters": 0,
+                "ppr_alpha": eff_ppr_alpha,
+                "reinforce_enabled": eff_reinforce,
+                "hebbian_edges_boosted": 0,
+                "hebbian_edges_reinforced": 0,
+                "hebbian_neighbor_exposures_recorded": 0,
+                "salience_applied": False,
+                "contradictions": [],
+                "refutations": [],
+                "superseded_redirects": [],
+                "visibility_decision": "deny_private_doc",
+            },
+        }
+    repo_scope_floor = _effective_default_repo_scope_floor(eff_reg)
     non_default_mounts = [m for m in eff_reg.list_mounts() if m != cns_storage.DEFAULT_MOUNT]
     has_non_default_mounts = bool(non_default_mounts)
     with recall_index_lock(root):
@@ -7072,7 +7268,11 @@ def query_recall(
                     if probe_conn is not None
                     else set()
                 )
-                if has_non_default_mounts or _scopes_require_shard_isolation(db_doc_scopes, eff_viewer):
+                if (
+                    has_non_default_mounts
+                    or bool(repo_scope_floor)
+                    or _scopes_require_shard_isolation(db_doc_scopes, eff_viewer)
+                ):
                     use_auto_shards = True
                     auto_provider = open_recall_shard_provider(
                         root,
@@ -7088,6 +7288,7 @@ def query_recall(
                             lattice=eff_auto_lattice,
                             sidecar_map=live_sidecar_map,
                             sidecar_ok=live_sidecar_ok,
+                            scope_floor=repo_scope_floor,
                         )
             finally:
                 if probe_conn is not None:
@@ -7096,11 +7297,16 @@ def query_recall(
         sub_reg = cns_storage.StoreRegistry(repo_root=root)
         for mid in non_default_mounts:
             mreg = eff_reg.get_mount(mid)
+            eff_m_scope = (
+                _clamp_monotonic_scope(mreg.default_scope, repo_scope_floor)
+                if repo_scope_floor
+                else mreg.default_scope
+            )
             sub_reg.register_mount(
                 mid,
                 mreg.provider,
                 root_path=mreg.root_path,
-                default_scope=mreg.default_scope,
+                default_scope=eff_m_scope,
             )
         sync_mounts_to_recall_shards(
             sub_reg,
@@ -7216,16 +7422,15 @@ def query_recall(
             for did, drow in doc_records.items():
                 mdict_cur = meta_by_id.get(did) or {}
                 priv = bool(is_doc_live_private(drow, mdict_cur, force_disk_check=False))
-                d_scope = _doc_row_scope_id(drow, mdict_cur)
                 if not live_sidecar_ok:
-                    d_scope = cns_storage.SCOPE_LOCAL_PRIVATE
-                    priv = True
-                elif live_sidecar_map:
+                    continue
+                d_scope = _clamp_monotonic_scope(_doc_row_scope_id(drow, mdict_cur), repo_scope_floor)
+                if live_sidecar_map:
                     sc_ov = _sidecar_scope_for_rel(str(drow["rel_path"] or ""), live_sidecar_map)
                     if sc_ov is not None:
                         d_scope = _clamp_monotonic_scope(d_scope, sc_ov)
-                        if d_scope != cns_storage.SCOPE_PUBLIC:
-                            priv = True
+                if d_scope != cns_storage.SCOPE_PUBLIC:
+                    priv = True
                 if priv and d_scope == cns_storage.SCOPE_PUBLIC:
                     d_scope = _derive_scope_id(
                         visibility=mdict_cur.get("visibility") or drow["visibility"],
@@ -7334,16 +7539,16 @@ def query_recall(
                     continue
                 mdict = meta_by_id.get(did) or {}
                 doc_priv = is_doc_live_private(drow, mdict, force_disk_check=True)
-                d_scope = _doc_row_scope_id(drow, mdict)
                 if not live_sidecar_ok:
-                    d_scope = cns_storage.SCOPE_LOCAL_PRIVATE
-                    doc_priv = True
-                elif live_sidecar_map:
+                    allowed_nodes.discard(did)
+                    continue
+                d_scope = _clamp_monotonic_scope(_doc_row_scope_id(drow, mdict), repo_scope_floor)
+                if live_sidecar_map:
                     sc_ov = _sidecar_scope_for_rel(str(drow["rel_path"] or ""), live_sidecar_map)
                     if sc_ov is not None:
                         d_scope = _clamp_monotonic_scope(d_scope, sc_ov)
-                        if d_scope != cns_storage.SCOPE_PUBLIC:
-                            doc_priv = True
+                if d_scope != cns_storage.SCOPE_PUBLIC:
+                    doc_priv = True
                 if doc_priv and d_scope == cns_storage.SCOPE_PUBLIC:
                     d_scope = _derive_scope_id(
                         visibility=mdict.get("visibility") or drow["visibility"],
@@ -8207,26 +8412,33 @@ def confirm_hebbian_followup(
                 try:
                     db_doc_scopes = _collect_distinct_table_scopes(p_conn, "docs")
                     if _scopes_require_shard_isolation(db_doc_scopes, eff_viewer):
-                        allow_disk_c, mode_c, _reg_c = _resolve_repo_shard_disk_policy(root)
-                        auto_confirm_provider = open_recall_shard_provider(
-                            root,
-                            allow_plaintext_disk_index=allow_disk_c,
-                            default_mode=mode_c,
-                            unlocked_scopes=sorted(eff_viewer.visible),
-                        )
-                        _sync_visible_doc_scopes_to_shard_provider(
-                            p_conn,
-                            auto_confirm_provider,
-                            sorted(eff_viewer.visible),
-                            lattice=eff_lattice,
-                        )
-                        if eff_viewer.visible and _docs_has_scope_column(p_conn):
-                            sc_sql_c, sc_params_c = _scope_in_sql("scope_id", eff_viewer.visible)
-                            for drow in p_conn.execute(
-                                f"SELECT doc_id, scope_id FROM docs WHERE {sc_sql_c}",
-                                sc_params_c,
-                            ).fetchall():
-                                auto_doc_scopes[str(drow[0])] = str(drow[1])
+                        smap_c, sok_c, reg_c_in, m_ok_c, _ = _load_live_card_index_scope_guards(root)
+                        if sok_c and m_ok_c and reg_c_in is not None:
+                            allow_disk_c, mode_c, _reg_c = _resolve_repo_shard_disk_policy(
+                                root, registry=reg_c_in
+                            )
+                            auto_confirm_provider = open_recall_shard_provider(
+                                root,
+                                allow_plaintext_disk_index=allow_disk_c,
+                                default_mode=mode_c,
+                                unlocked_scopes=sorted(eff_viewer.visible),
+                            )
+                            _sync_visible_doc_scopes_to_shard_provider(
+                                p_conn,
+                                auto_confirm_provider,
+                                sorted(eff_viewer.visible),
+                                lattice=eff_lattice,
+                                sidecar_map=smap_c,
+                                sidecar_ok=sok_c,
+                                scope_floor=_effective_default_repo_scope_floor(_reg_c),
+                            )
+                            if eff_viewer.visible and _docs_has_scope_column(p_conn):
+                                sc_sql_c, sc_params_c = _scope_in_sql("scope_id", eff_viewer.visible)
+                                for drow in p_conn.execute(
+                                    f"SELECT doc_id, scope_id FROM docs WHERE {sc_sql_c}",
+                                    sc_params_c,
+                                ).fetchall():
+                                    auto_doc_scopes[str(drow[0])] = str(drow[1])
                 finally:
                     p_conn.close()
         if auto_confirm_provider is not None:
@@ -10239,7 +10451,7 @@ def search_cards_index(
         card_db_scopes = _collect_distinct_table_scopes(conn, "card_index")
         if eff_viewer.visible and _scopes_require_shard_isolation(card_db_scopes, eff_viewer):
             shards_mod = _load_recall_shards_module()
-            allow_disk_s, mode_s, _reg_s = _resolve_repo_shard_disk_policy(root)
+            allow_disk_s, mode_s, _reg_s = _resolve_repo_shard_disk_policy(root, registry=live_reg)
             auto_card_provider = open_recall_shard_provider(
                 root,
                 allow_plaintext_disk_index=allow_disk_s,
@@ -11068,9 +11280,21 @@ def _load_recall_shards_module() -> Any:
 
 def _resolve_repo_shard_disk_policy(
     repo_root: Path,
-) -> tuple[bool, str, cns_storage.StoreRegistry]:
-    """Return ``(allow_plaintext_disk_index, default_mode, registry)`` for ``repo_root``."""
-    reg = cns_storage.StoreRegistry.for_repo(repo_root)
+    *,
+    registry: cns_storage.StoreRegistry | None = None,
+) -> tuple[bool, str, cns_storage.StoreRegistry | None]:
+    """Return ``(allow_plaintext_disk_index, default_mode, registry)`` for ``repo_root``.
+
+    Validates ``storage:`` YAML via :func:`_load_validated_repo_storage_registry` when
+    ``registry`` is not supplied; fails closed (``allow_disk=False, mode='memory', reg=None``)
+    on invalid storage configuration.
+    """
+    if registry is not None:
+        reg: cns_storage.StoreRegistry | None = registry
+    else:
+        reg, mounts_ok = _load_validated_repo_storage_registry(repo_root)
+        if not mounts_ok or reg is None:
+            return False, "memory", None
     allow_disk = True
     for mid in reg.list_mounts():
         try:
@@ -11442,11 +11666,25 @@ def sync_mounts_to_recall_shards(
         eff_sidecar_map = sidecar_map
         eff_sidecar_ok = bool(sidecar_ok)
     wrap_sidecar = reg_root is not None
+    if not eff_sidecar_ok:
+        return {
+            "mounts_synced": [],
+            "per_mount": {},
+            "purged_scopes": sorted(set(purged)),
+            "fail_closed": True,
+            **{f"total_{k}": v for k, v in totals.items()},
+        }
 
+    repo_scope_floor = _effective_default_repo_scope_floor(registry)
     ordered_mounts = registry.list_mounts()
     for mid in ordered_mounts:
         reg = registry.get_mount(mid)
-        if not eff_viewer.can_see(reg.default_scope):
+        eff_mount_floor = (
+            _clamp_monotonic_scope(reg.default_scope, repo_scope_floor)
+            if repo_scope_floor
+            else reg.default_scope
+        )
+        if not eff_viewer.can_see(eff_mount_floor):
             continue
         caps = reg.provider.capabilities()
         pfx = str((prefixes_by_mount or {}).get(mid, ""))
@@ -11457,13 +11695,13 @@ def sync_mounts_to_recall_shards(
                 mount_root_path=getattr(reg, "root_path", None),
                 scope_map=eff_sidecar_map,
                 sidecar_ok=eff_sidecar_ok,
-                scope_floor=reg.default_scope,
+                scope_floor=eff_mount_floor,
                 lattice=lattice,
             )
             eff_ingest_floor: str | None = None
         else:
             store_for_ingest = reg.provider
-            eff_ingest_floor = reg.default_scope
+            eff_ingest_floor = eff_mount_floor
         res = shards_mod.ingest_store_into_shards(
             store_for_ingest,
             provider,
