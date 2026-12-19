@@ -2739,7 +2739,9 @@ def load_cards(
             cs = _storage_spi()
             reg = cs.StoreRegistry.for_repo(eff_root)
             ref = reg.to_ref(epic.work, repo_root=eff_root, for_write=False)
-            eff_store = reg.get_provider(ref.mount)
+            cand_store = reg.get_provider(ref.mount)
+            if not cand_store.capabilities().posix_path_backed:
+                eff_store = cand_store
     if eff_store is not None:
         cs = _storage_spi()
         eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
