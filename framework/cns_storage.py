@@ -1455,6 +1455,25 @@ class StoreRegistry:
         ) -> tuple[ArtifactStoreProvider, Path | None, ScopeId]:
             nonlocal companion_mod, sqlite_mod
             m_scope_raw = mspec.get("default_scope")
+            if backend_name == DEFAULT_BACKEND:
+                raw_path = mspec.get("path")
+                if isinstance(raw_path, str) and raw_path.strip():
+                    mount_path = Path(raw_path.strip()).expanduser()
+                    if not mount_path.is_absolute():
+                        mount_path = root / mount_path
+                else:
+                    mount_path = root
+                m_scope = validate_scope_id(m_scope_raw or SCOPE_PUBLIC)
+                if __package__:
+                    from . import cns_storage_git as _gp_mod
+                else:
+                    import cns_storage_git as _gp_mod  # type: ignore[no-redef]
+                store = _gp_mod.GitPlainStore(
+                    mount_path,
+                    mount_id=mid,
+                    default_scope=m_scope,
+                )
+                return store, mount_path, m_scope
             if backend_name == "companion_git":
                 raw_path = mspec.get("path")
                 if not isinstance(raw_path, str) or not raw_path.strip():
