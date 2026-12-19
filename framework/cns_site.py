@@ -3712,6 +3712,33 @@ def _filter_reflex_status_for_viewer(
             block_local_dotdirs=block_local_dotdirs,
         )
 
+    def _strip_reflex_prefixes(val: str) -> str:
+        cur = str(val or "").strip()
+        changed = True
+        while changed:
+            changed = False
+            for pfx in ("wake_on:", "board:", "card:"):
+                if cur.startswith(pfx):
+                    cur = cur[len(pfx) :]
+                    changed = True
+        return cur
+
+    def _record_blocked_key(target_set: set[str], raw_val: Any) -> None:
+        rv = str(raw_val or "").strip()
+        if not rv:
+            return
+        target_set.add(rv)
+        stripped = _strip_reflex_prefixes(rv)
+        if stripped:
+            target_set.add(stripped)
+        if "::" in rv:
+            suffix = rv.split("::", 1)[1].strip()
+            if suffix:
+                target_set.add(suffix)
+                ss = _strip_reflex_prefixes(suffix)
+                if ss:
+                    target_set.add(ss)
+
     out = dict(reflex)
     blocked_hop_keys: set[str] = set()
     blocked_targets: set[str] = set()
@@ -3745,12 +3772,10 @@ def _filter_reflex_status_for_viewer(
                     for k in ("summary", "reason", "note", "message", "card_uid", "epic_id", "epic", "card")
                 )
             ):
-                if hk:
-                    blocked_hop_keys.add(hk)
-                if chk:
-                    blocked_hop_keys.add(chk)
-                if tk:
-                    blocked_targets.add(tk)
+                _record_blocked_key(blocked_hop_keys, hk)
+                _record_blocked_key(blocked_hop_keys, chk)
+                for tk_name in ("target_key", "dedup_key", "chain_id", "card_uid"):
+                    _record_blocked_key(blocked_targets, ev.get(tk_name))
                 dropped_events += 1
                 continue
             clean_events.append(
@@ -3764,22 +3789,43 @@ def _filter_reflex_status_for_viewer(
             if out["dedup_history_count"] > len(clean_events):
                 out["dedup_history_count"] = len(clean_events)
 
+    all_blocked_keys = blocked_hop_keys | blocked_targets
+
+    def _is_key_in_blocked(key_val: Any) -> bool:
+        ks = str(key_val or "").strip()
+        if not ks:
+            return False
+        if ks in all_blocked_keys:
+            return True
+        sk = _strip_reflex_prefixes(ks)
+        if sk and sk in all_blocked_keys:
+            return True
+        if "::" in ks:
+            for part in ks.split("::"):
+                ps = part.strip()
+                if not ps:
+                    continue
+                if ps in all_blocked_keys:
+                    return True
+                sp = _strip_reflex_prefixes(ps)
+                if sp and sp in all_blocked_keys:
+                    return True
+        return False
+
     for hop_k in ("card_hops", "hop_counts"):
         raw_map = out.get(hop_k)
         if isinstance(raw_map, dict):
             out[hop_k] = {
                 k: v
                 for k, v in raw_map.items()
-                if k not in blocked_hop_keys and not _tok_blocked(k)
+                if not _is_key_in_blocked(k) and not _tok_blocked(k)
             }
     raw_cd = out.get("last_fired_at")
     if isinstance(raw_cd, dict):
         out["last_fired_at"] = {
             k: v
             for k, v in raw_cd.items()
-            if k not in blocked_targets
-            and not _tok_blocked(k)
-            and not ("::" in str(k) and str(k).split("::", 1)[1] in blocked_targets)
+            if not _is_key_in_blocked(k) and not _tok_blocked(k)
         }
     raw_rules = out.get("rules")
     if isinstance(raw_rules, list):

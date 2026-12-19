@@ -1944,20 +1944,14 @@ def compute_inbox_drop_suggestion(
 def _narrow_scope_monotonic(base_scope: str, extra_scope: str | None) -> str:
     b = str(base_scope or "public").strip() or "public"
     e = str(extra_scope or "").strip()
-    if not e or e == b:
+    if not e:
         return b
-    if b == "local_private" or e == "local_private":
-        return "local_private"
-    rank = {"public": 0, "repo_private": 1, "local_private": 2}
-    b_iso = b not in rank
-    e_iso = e not in rank
-    if b_iso and e_iso:
-        return "local_private"
-    if e_iso:
-        return e
-    if b_iso:
-        return b
-    return e if rank[e] > rank[b] else b
+    import cns_storage_git as _cs_git_ns
+
+    return _cs_git_ns._more_restrictive_scope(
+        _cs_git_ns.normalize_scope_id(b),
+        _cs_git_ns.normalize_scope_id(e),
+    )
 
 
 def _load_sidecar_scope_map_readonly(root: Path) -> tuple[bool, dict[str, str]]:
@@ -2025,6 +2019,88 @@ def _sidecar_scope_for_rel(sidecar_scopes: dict[str, str], rel_posix: str) -> st
     if hit and alt:
         return _narrow_scope_monotonic(hit, alt)
     return hit or alt
+
+
+def _epic_sidecar_scope(
+    root: Path,
+    ep_dir: Path,
+    ep_rel: str,
+    sidecar_scopes: dict[str, str],
+) -> str | None:
+    """Monotonically narrow epic-level sidecar scope across bare ``<ep_rel>`` and ``EPIC.md`` variants."""
+    if not sidecar_scopes:
+        return None
+    rel_cands: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_rel: str) -> None:
+        norm = raw_rel.replace("\\", "/").strip("/")
+        if norm and norm not in seen:
+            seen.add(norm)
+            rel_cands.append(norm)
+
+    _add(ep_rel)
+    _add(f"{ep_rel}/_cns/EPIC.md")
+    _add(f"{ep_rel}/_eos/EPIC.md")
+    _add(f"{ep_rel}/EPIC.md")
+    try:
+        meta_dir = cns_config.resolve_epic_meta_dir(ep_dir)
+        md_res = (meta_dir / "EPIC.md").resolve()
+        if md_res.is_relative_to(root):
+            _add(md_res.relative_to(root).as_posix())
+    except OSError:
+        return "local_private"
+
+    eff: str | None = None
+    for cand_rel in rel_cands:
+        try:
+            sc_val = _sidecar_scope_for_rel(sidecar_scopes, cand_rel)
+        except Exception:  # noqa: BLE001 — fail closed on invalid sidecar scope token
+            return "local_private"
+        if sc_val:
+            eff = _narrow_scope_monotonic(eff, sc_val) if eff is not None else _narrow_scope_monotonic("public", sc_val)
+    return eff
+
+
+def _parse_sidecar_scope_key(
+    sidecar_key: str,
+    *,
+    known_epic_rels: set[str] | None = None,
+) -> tuple[str, str, str] | None:
+    """Classify a normalized sidecar key as ``('epic', ep_name, ep_rel)`` or ``('card', ep_name, card_id)``."""
+    norm = str(sidecar_key or "").replace("\\", "/").strip("/")
+    if not norm:
+        return None
+    parts = norm.split("/")
+    if len(parts) >= 3 and parts[-2] in ("_cns", "_eos") and parts[-1] == "EPIC.md":
+        ep_tok = parts[-3].strip()
+        ep_rel = "/".join(parts[:-2]).strip("/")
+        if ep_tok:
+            return ("epic", ep_tok, ep_rel)
+        return None
+    if len(parts) >= 2 and parts[-1] == "EPIC.md":
+        ep_tok = parts[-2].strip()
+        ep_rel = "/".join(parts[:-1]).strip("/")
+        if ep_tok and ep_tok not in ("_cns", "_eos"):
+            return ("epic", ep_tok, ep_rel)
+        return None
+    if len(parts) >= 4 and parts[-3] in ("_cns", "_eos") and parts[-2] == "work" and parts[-1].endswith(".md"):
+        ep_tok = parts[-4].strip()
+        cid_tok = parts[-1][:-3].strip()
+        if ep_tok and cid_tok:
+            return ("card", ep_tok, cid_tok)
+        return None
+    if (
+        len(parts) >= 2
+        and "_cns" not in parts
+        and "_eos" not in parts
+        and "." not in parts[-1]
+        and (parts[-1].startswith("EPIC_") or (known_epic_rels is not None and norm in known_epic_rels))
+    ):
+        ep_tok = parts[-1].strip()
+        if ep_tok:
+            return ("epic", ep_tok, norm)
+    return None
 
 
 def _collect_repo_events(
@@ -2096,18 +2172,89 @@ def _collect_repo_events(
         if matches_filter and inbox_res not in known_res:
             all_epic_dirs.append(inbox_ep_dir)
 
-    visible_epics: list[tuple[Path, str, list[dict[str, Any]], bool]] = []
+    sc_ok, sidecar_scopes = _load_sidecar_scope_map_readonly(root)
+    if not sc_ok:
+        for _ep_d in all_epic_dirs:
+            private_epic_ids.add(_ep_d.name)
+            local_oos_epics.add(_ep_d.name)
+            if out_of_scope_epic_ids is not None:
+                out_of_scope_epic_ids.add(_ep_d.name)
+        return [], private_epic_ids
+
+    known_epic_rels: set[str] = set()
+    for _ep_d in all_epic_dirs:
+        try:
+            _ep_res = _ep_d.resolve()
+            if _ep_res.is_relative_to(root):
+                known_epic_rels.add(_ep_res.relative_to(root).as_posix())
+        except OSError:
+            continue
+
+    def _record_oos_epic_card_stems(ep_d: Path, ep_names: tuple[str, ...]) -> None:
+        try:
+            wdir = cns_config.resolve_epic_meta_dir(ep_d) / "work"
+            if wdir.is_symlink() or not wdir.is_dir():
+                return
+            for cf in sorted(wdir.glob("*.md")):
+                if cf.is_symlink() or not cf.is_file():
+                    continue
+                cid_s = cf.stem.strip()
+                if not cid_s:
+                    continue
+                oos_ep_card_ids.add(cid_s)
+                for en in ep_names:
+                    if en:
+                        out_of_scope_card_uids.add(f"{en}/{cid_s}")
+        except OSError:
+            return
+
+    oos_ep_card_ids: set[str] = set()
+    visible_epic_scopes: dict[str, str] = {}
+    visible_epics: list[tuple[Path, str, list[dict[str, Any]], bool, str]] = []
     existing_non_inbox_titles: list[tuple[str, str]] = []
     for ep_dir in all_epic_dirs:
+        try:
+            ep_res = ep_dir.resolve()
+        except OSError:
+            private_epic_ids.add(ep_dir.name)
+            local_oos_epics.add(ep_dir.name)
+            if out_of_scope_epic_ids is not None:
+                out_of_scope_epic_ids.add(ep_dir.name)
+            continue
+        try:
+            ep_rel = ep_res.relative_to(root).as_posix()
+        except ValueError:
+            ep_rel = ep_dir.name
+        ep_sc_val = _epic_sidecar_scope(root, ep_dir, ep_rel, sidecar_scopes)
+        if ep_sc_val is not None:
+            if not eff_viewer.can_see(ep_sc_val):
+                private_epic_ids.add(ep_dir.name)
+                private_epic_ids.add(ep_rel)
+                local_oos_epics.add(ep_dir.name)
+                local_oos_epics.add(ep_rel)
+                if out_of_scope_epic_ids is not None:
+                    out_of_scope_epic_ids.add(ep_dir.name)
+                    out_of_scope_epic_ids.add(ep_rel)
+                _record_oos_epic_card_stems(ep_dir, (ep_dir.name, ep_rel))
+                continue
+            if exclude_private and ep_sc_val != cs.SCOPE_PUBLIC:
+                private_epic_ids.add(ep_dir.name)
+                private_epic_ids.add(ep_rel)
+                _record_oos_epic_card_stems(ep_dir, (ep_dir.name, ep_rel))
+                continue
         try:
             eid = cns_triggers._epic_id_for_dir(ep_dir, viewer=eff_viewer, repo_root=root)
             ep_is_triage = _is_epic_triage_inbox(ep_dir, inbox_ep_dir, viewer=eff_viewer, repo_root=root)
         except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
             if _should_skip_locked_scope(exc, exclude_private=exclude_private, viewer=eff_viewer):
                 private_epic_ids.add(ep_dir.name)
+                private_epic_ids.add(ep_rel)
                 local_oos_epics.add(ep_dir.name)
+                local_oos_epics.add(ep_rel)
                 if out_of_scope_epic_ids is not None:
                     out_of_scope_epic_ids.add(ep_dir.name)
+                    out_of_scope_epic_ids.add(ep_rel)
+                _record_oos_epic_card_stems(ep_dir, (ep_dir.name, ep_rel))
                 continue
             raise
         is_priv_ep = ep_is_triage or cns_privacy.is_epic_in_private_stream(root, ep_dir)
@@ -2116,7 +2263,7 @@ def _collect_repo_events(
             private_epic_ids.add(ep_dir.name)
             if exclude_private:
                 continue
-        if explicit_ep_res is not None and ep_dir.resolve() != explicit_ep_res:
+        if explicit_ep_res is not None and ep_res != explicit_ep_res:
             continue
         try:
             cards = cns_triggers._read_epic_cards(ep_dir, viewer=eff_viewer, repo_root=root)
@@ -2124,16 +2271,25 @@ def _collect_repo_events(
             if _should_skip_locked_scope(exc, exclude_private=exclude_private, viewer=eff_viewer):
                 private_epic_ids.add(eid)
                 private_epic_ids.add(ep_dir.name)
+                private_epic_ids.add(ep_rel)
                 local_oos_epics.add(eid)
                 local_oos_epics.add(ep_dir.name)
+                local_oos_epics.add(ep_rel)
                 if out_of_scope_epic_ids is not None:
                     out_of_scope_epic_ids.add(eid)
                     out_of_scope_epic_ids.add(ep_dir.name)
+                    out_of_scope_epic_ids.add(ep_rel)
+                _record_oos_epic_card_stems(ep_dir, (eid, ep_dir.name, ep_rel))
                 continue
             raise
+        ep_eff_sc = ep_sc_val or cs.SCOPE_PUBLIC
+        if ep_eff_sc != cs.SCOPE_PUBLIC:
+            visible_epic_scopes[eid] = _narrow_scope_monotonic(visible_epic_scopes.get(eid, cs.SCOPE_PUBLIC), ep_eff_sc)
+            visible_epic_scopes[ep_dir.name] = _narrow_scope_monotonic(visible_epic_scopes.get(ep_dir.name, cs.SCOPE_PUBLIC), ep_eff_sc)
+            visible_epic_scopes[ep_rel] = _narrow_scope_monotonic(visible_epic_scopes.get(ep_rel, cs.SCOPE_PUBLIC), ep_eff_sc)
         visible_epic_dirs[eid] = ep_dir
         visible_epic_dirs[ep_dir.name] = ep_dir
-        visible_epics.append((ep_dir, eid, cards, ep_is_triage))
+        visible_epics.append((ep_dir, eid, cards, ep_is_triage, ep_eff_sc))
         for m in cards:
             mcid = str(m.get("id") or "").strip()
             if mcid:
@@ -2145,8 +2301,8 @@ def _collect_repo_events(
                 if mcid and mtitle:
                     existing_non_inbox_titles.append((f"{eid}/{mcid}", mtitle))
 
-    for ep_dir, eid, cards, ep_is_triage in visible_epics:
-        is_priv_ep = eid in private_epic_ids
+    for ep_dir, eid, cards, ep_is_triage, ep_eff_sc in visible_epics:
+        is_priv_ep = (eid in private_epic_ids) or (ep_eff_sc != cs.SCOPE_PUBLIC)
         statuses: dict[str, str] = {}
         for meta in cards:
             cid = str(meta.get("id") or "").strip()
@@ -2160,6 +2316,13 @@ def _collect_repo_events(
                 repo_root=root,
             )
             if exclude_private and card_priv:
+                continue
+
+            card_eff_sc = ep_eff_sc
+            raw_card_sc = str(meta.get("scope_id") or "").strip()
+            if raw_card_sc:
+                card_eff_sc = _narrow_scope_monotonic(card_eff_sc, raw_card_sc)
+            if card_eff_sc != cs.SCOPE_PUBLIC and not eff_viewer.can_see(card_eff_sc):
                 continue
 
             cid = str(meta.get("id") or "").strip()
@@ -2205,6 +2368,8 @@ def _collect_repo_events(
                 "chain_id": f"{eid}/{cid}" if cid else eid,
                 "dedup_key": f"{rel_card_path}:{status}:{meta.get('updated') or ''}:{meta.get('claim_epoch') or 0}",
             }
+            if card_eff_sc != cs.SCOPE_PUBLIC:
+                base_meta["scope_id"] = card_eff_sc
 
             if is_intake_drop:
                 if status == "todo":
@@ -2297,6 +2462,15 @@ def _collect_repo_events(
         eid = str(cand.get("epic_id") or "")
         cid = str(cand.get("card_id") or "")
         cand_path = str(cand.get("card_path") or "")
+        cand_path_norm = cand_path.replace("\\", "/").strip("/")
+        if eid in local_oos_epics or any(
+            cand_path_norm == oos_p or cand_path_norm.startswith(oos_p + "/")
+            for oos_p in local_oos_epics
+            if oos_p
+        ):
+            continue
+        if exclude_private and eid in private_epic_ids:
+            continue
         cand_meta = {
             "id": cid,
             "card_path": cand_path,
@@ -2314,18 +2488,24 @@ def _collect_repo_events(
             trust_tier=cand_tier,
         ) != "allow_dispatch":
             continue
-        events.append({
+        cand_scope = visible_epic_scopes.get(eid, cs.SCOPE_PUBLIC)
+        if cand_scope != cs.SCOPE_PUBLIC and not eff_viewer.can_see(cand_scope):
+            continue
+        ev_wake: dict[str, Any] = {
             "event_type": "wake_on_ready",
             "epic_id": eid,
             "card_id": cid,
             "card_path": cand_path,
-            "private": eid in private_epic_ids,
+            "private": (eid in private_epic_ids) or (cand_scope != cs.SCOPE_PUBLIC),
             "trust_tier": cand_tier,
             "target_key": f"{eid}/{cid}" if cid else eid,
             "chain_id": f"wake_on:{eid}/{cid}",
             "dedup_key": f"wake_on:{eid}/{cid}:{cand.get('summary') or ''}",
             "summary": str(cand.get("summary") or f"wake_on ready for {eid}/{cid}"),
-        })
+        }
+        if cand_scope != cs.SCOPE_PUBLIC:
+            ev_wake["scope_id"] = cand_scope
+        events.append(ev_wake)
 
     # Scan board messages lock-free when present
     try:
@@ -2343,22 +2523,25 @@ def _collect_repo_events(
             if cfg_doc
             else None
         )
-        sc_ok, sidecar_scopes = _load_sidecar_scope_map_readonly(root)
-        sc_epic_scopes: dict[str, set[str]] = {}
-        sc_card_scopes_by_uid: dict[str, set[str]] = {}
-        sc_card_scopes_by_id: dict[str, set[str]] = {}
+        sc_epic_scopes: dict[str, str] = {}
+        sc_card_scopes_by_uid: dict[str, str] = {}
+        sc_card_scopes_by_id: dict[str, str] = {}
         for _sk, _sv in sidecar_scopes.items():
-            _parts = _sk.split("/")
-            if len(_parts) >= 3 and _parts[-2] in ("_cns", "_eos") and _parts[-1] == "EPIC.md":
-                _ep_tok = _parts[-3]
-                if _ep_tok:
-                    sc_epic_scopes.setdefault(_ep_tok, set()).add(_sv)
-            elif len(_parts) >= 4 and _parts[-3] in ("_cns", "_eos") and _parts[-2] == "work" and _parts[-1].endswith(".md"):
-                _ep_tok = _parts[-4]
-                _cid_tok = _parts[-1][:-3]
-                if _ep_tok and _cid_tok:
-                    sc_card_scopes_by_uid.setdefault(f"{_ep_tok}/{_cid_tok}", set()).add(_sv)
-                    sc_card_scopes_by_id.setdefault(_cid_tok, set()).add(_sv)
+            _parsed = _parse_sidecar_scope_key(_sk, known_epic_rels=known_epic_rels)
+            if _parsed is None:
+                continue
+            _kind, _ep_tok, _val_tok = _parsed
+            if _kind == "epic":
+                for _tok in (_ep_tok, _val_tok):
+                    if _tok:
+                        _prev = sc_epic_scopes.get(_tok)
+                        sc_epic_scopes[_tok] = _narrow_scope_monotonic(_prev, _sv) if _prev else _narrow_scope_monotonic("public", _sv)
+            elif _kind == "card":
+                _uid_tok = f"{_ep_tok}/{_val_tok}"
+                _prev_u = sc_card_scopes_by_uid.get(_uid_tok)
+                sc_card_scopes_by_uid[_uid_tok] = _narrow_scope_monotonic(_prev_u, _sv) if _prev_u else _narrow_scope_monotonic("public", _sv)
+                _prev_c = sc_card_scopes_by_id.get(_val_tok)
+                sc_card_scopes_by_id[_val_tok] = _narrow_scope_monotonic(_prev_c, _sv) if _prev_c else _narrow_scope_monotonic("public", _sv)
         card_probe_cache: dict[tuple[str, str], tuple[bool, bool]] = {}
         _store_reg: Any = None
         for msg in messages[-50:]:
@@ -2378,6 +2561,7 @@ def _collect_repo_events(
             raw_msg_scope = str(msg.get("scope_id") or "").strip()
             if raw_msg_scope and not eff_viewer.can_see(raw_msg_scope):
                 continue
+            eff_msg_scope = _narrow_scope_monotonic(cs.SCOPE_PUBLIC, raw_msg_scope) if raw_msg_scope else cs.SCOPE_PUBLIC
             msg_vis = str(msg.get("visibility") or "").strip().lower()
             if msg_vis == "repo_private" and not eff_viewer.can_see(cs.SCOPE_REPO_PRIVATE):
                 continue
@@ -2385,31 +2569,40 @@ def _collect_repo_events(
                 continue
             # Out-of-scope epics (enforced even when exclude_private=False)
             if msg_epic:
-                if msg_epic in local_oos_epics:
+                msg_epic_norm = msg_epic.replace("\\", "/").strip("/")
+                if msg_epic in local_oos_epics or msg_epic_norm in local_oos_epics:
                     continue
-                _ep_sc_set = sc_epic_scopes.get(msg_epic)
-                if _ep_sc_set and any(not eff_viewer.can_see(_sv) for _sv in _ep_sc_set):
-                    local_oos_epics.add(msg_epic)
-                    if out_of_scope_epic_ids is not None:
-                        out_of_scope_epic_ids.add(msg_epic)
-                    continue
+                _ep_sc_val = sc_epic_scopes.get(msg_epic) or sc_epic_scopes.get(msg_epic_norm)
+                if _ep_sc_val:
+                    eff_msg_scope = _narrow_scope_monotonic(eff_msg_scope, _ep_sc_val)
+                    if not eff_viewer.can_see(eff_msg_scope):
+                        local_oos_epics.add(msg_epic)
+                        local_oos_epics.add(msg_epic_norm)
+                        if out_of_scope_epic_ids is not None:
+                            out_of_scope_epic_ids.add(msg_epic)
+                            out_of_scope_epic_ids.add(msg_epic_norm)
+                        continue
             # Out-of-scope cards & sidecar card scopes (enforced even when exclude_private=False)
             card_non_public = False
             if msg_card:
                 if msg_card_uid and msg_card_uid in out_of_scope_card_uids:
                     continue
+                if not msg_epic and msg_card in oos_ep_card_ids and msg_card not in visible_card_ids:
+                    continue
                 if msg_card_uid and msg_card_uid in sc_card_scopes_by_uid:
-                    _c_sc_set = sc_card_scopes_by_uid[msg_card_uid]
-                    if any(not eff_viewer.can_see(_sv) for _sv in _c_sc_set):
+                    _c_sc_val = sc_card_scopes_by_uid[msg_card_uid]
+                    eff_msg_scope = _narrow_scope_monotonic(eff_msg_scope, _c_sc_val)
+                    if not eff_viewer.can_see(eff_msg_scope):
                         out_of_scope_card_uids.add(msg_card_uid)
                         continue
-                    if any(_sv != "public" for _sv in _c_sc_set):
+                    if _c_sc_val != cs.SCOPE_PUBLIC:
                         card_non_public = True
                 elif not msg_epic and msg_card in sc_card_scopes_by_id and msg_card not in visible_card_ids:
-                    _c_sc_set = sc_card_scopes_by_id[msg_card]
-                    if any(not eff_viewer.can_see(_sv) for _sv in _c_sc_set):
+                    _c_sc_val = sc_card_scopes_by_id[msg_card]
+                    eff_msg_scope = _narrow_scope_monotonic(eff_msg_scope, _c_sc_val)
+                    if not eff_viewer.can_see(eff_msg_scope):
                         continue
-                    if any(_sv != "public" for _sv in _c_sc_set):
+                    if _c_sc_val != cs.SCOPE_PUBLIC:
                         card_non_public = True
                 if msg_epic and msg_epic in visible_epic_dirs:
                     _ep_d = visible_epic_dirs[msg_epic]
@@ -2421,10 +2614,11 @@ def _collect_repo_events(
                     _c_rel = f"{_ep_rel}/{_meta_d.name}/work/{msg_card}.md"
                     _c_sc = _sidecar_scope_for_rel(sidecar_scopes, _c_rel)
                     if _c_sc:
-                        if not eff_viewer.can_see(_c_sc):
+                        eff_msg_scope = _narrow_scope_monotonic(eff_msg_scope, _c_sc)
+                        if not eff_viewer.can_see(eff_msg_scope):
                             out_of_scope_card_uids.add(msg_card_uid)
                             continue
-                        if _c_sc != "public":
+                        if _c_sc != cs.SCOPE_PUBLIC:
                             card_non_public = True
                     if msg_card_uid not in visible_card_uids:
                         _probe_key = (msg_epic, msg_card)
@@ -2461,7 +2655,7 @@ def _collect_repo_events(
                 or msg_vis in ("private", "local_private", "internal", "repo_private")
                 or (bool(msg_epic) and msg_epic in private_epic_ids)
                 or card_non_public
-                or (bool(msg_epic) and any(_sv != "public" for _sv in sc_epic_scopes.get(msg_epic, ())))
+                or eff_msg_scope != cs.SCOPE_PUBLIC
             )
             if exclude_private and msg_priv:
                 continue
@@ -2524,7 +2718,7 @@ def _collect_repo_events(
                 if tier != "local_self"
                 else cns_security.sanitize_untrusted_text(raw_body[:160])
             )
-            events.append({
+            ev_msg: dict[str, Any] = {
                 "event_id": msg_id,
                 "event_type": ev_type,
                 "epic_id": msg_epic,
@@ -2535,7 +2729,10 @@ def _collect_repo_events(
                 "chain_id": f"board:{msg_id or to_field or 'stream'}",
                 "dedup_key": f"board:{msg_id}" if msg_id else "",
                 "summary": safe_summary,
-            })
+            }
+            if eff_msg_scope != cs.SCOPE_PUBLIC:
+                ev_msg["scope_id"] = eff_msg_scope
+            events.append(ev_msg)
 
     if budget_band == "orange":
         events.append({
@@ -2644,15 +2841,49 @@ def _collect_repo_cards_index(
         if matches_filter and inbox_res not in known_res:
             all_epic_dirs.append(inbox_ep_dir)
 
+    sc_ok, sidecar_scopes = _load_sidecar_scope_map_readonly(root)
+    if not sc_ok:
+        for _ep_d in all_epic_dirs:
+            private_epic_ids.add(_ep_d.name)
+            if out_of_scope_epic_ids is not None:
+                out_of_scope_epic_ids.add(_ep_d.name)
+        return cards_out, cards_by_id, private_epic_ids
+
     for ep_dir in all_epic_dirs:
+        try:
+            ep_res = ep_dir.resolve()
+        except OSError:
+            private_epic_ids.add(ep_dir.name)
+            if out_of_scope_epic_ids is not None:
+                out_of_scope_epic_ids.add(ep_dir.name)
+            continue
+        try:
+            ep_rel = ep_res.relative_to(root).as_posix()
+        except ValueError:
+            ep_rel = ep_dir.name
+        ep_sc_val = _epic_sidecar_scope(root, ep_dir, ep_rel, sidecar_scopes)
+        if ep_sc_val is not None:
+            if not eff_viewer.can_see(ep_sc_val):
+                private_epic_ids.add(ep_dir.name)
+                private_epic_ids.add(ep_rel)
+                if out_of_scope_epic_ids is not None:
+                    out_of_scope_epic_ids.add(ep_dir.name)
+                    out_of_scope_epic_ids.add(ep_rel)
+                continue
+            if exclude_private and ep_sc_val != cs.SCOPE_PUBLIC:
+                private_epic_ids.add(ep_dir.name)
+                private_epic_ids.add(ep_rel)
+                continue
         try:
             eid = cns_triggers._epic_id_for_dir(ep_dir, viewer=eff_viewer, repo_root=root)
             ep_is_triage = _is_epic_triage_inbox(ep_dir, inbox_ep_dir, viewer=eff_viewer, repo_root=root)
         except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
             if _should_skip_locked_scope(exc, exclude_private=exclude_private, viewer=eff_viewer):
                 private_epic_ids.add(ep_dir.name)
+                private_epic_ids.add(ep_rel)
                 if out_of_scope_epic_ids is not None:
                     out_of_scope_epic_ids.add(ep_dir.name)
+                    out_of_scope_epic_ids.add(ep_rel)
                 continue
             raise
         is_priv_ep = ep_is_triage or cns_privacy.is_epic_in_private_stream(root, ep_dir)
@@ -2661,7 +2892,7 @@ def _collect_repo_cards_index(
             private_epic_ids.add(ep_dir.name)
             if exclude_private:
                 continue
-        if explicit_ep_res is not None and ep_dir.resolve() != explicit_ep_res:
+        if explicit_ep_res is not None and ep_res != explicit_ep_res:
             continue
         try:
             ep_cards = cns_triggers._read_epic_cards(ep_dir, viewer=eff_viewer, repo_root=root)
@@ -2669,13 +2900,21 @@ def _collect_repo_cards_index(
             if _should_skip_locked_scope(exc, exclude_private=exclude_private, viewer=eff_viewer):
                 private_epic_ids.add(eid)
                 private_epic_ids.add(ep_dir.name)
+                private_epic_ids.add(ep_rel)
                 if out_of_scope_epic_ids is not None:
                     out_of_scope_epic_ids.add(eid)
                     out_of_scope_epic_ids.add(ep_dir.name)
+                    out_of_scope_epic_ids.add(ep_rel)
                 continue
             raise
         for meta in ep_cards:
-            card_priv = is_priv_ep or cns_privacy.card_matches_private_policy(
+            card_eff_sc = ep_sc_val or cs.SCOPE_PUBLIC
+            raw_card_sc = str(meta.get("scope_id") or "").strip()
+            if raw_card_sc:
+                card_eff_sc = _narrow_scope_monotonic(card_eff_sc, raw_card_sc)
+            if card_eff_sc != cs.SCOPE_PUBLIC and not eff_viewer.can_see(card_eff_sc):
+                continue
+            card_priv = is_priv_ep or (card_eff_sc != cs.SCOPE_PUBLIC) or cns_privacy.card_matches_private_policy(
                 card_meta=meta,
                 policy=policy,
                 repo_root=root,
@@ -3111,7 +3350,7 @@ def _evaluate_events_against_state(
                 _left_ch, _right_ch = card_hop_key[len("card:") :].split("/", 1)
                 _ev_eid = _ev_eid or _left_ch.strip()
                 _ev_cid = _right_ch.strip()
-            dedup_history.append({
+            _hist_row: dict[str, Any] = {
                 "fingerprint": fingerprint,
                 "rule_id": rule_id,
                 "event_type": ev_type,
@@ -3127,7 +3366,11 @@ def _evaluate_events_against_state(
                 "decision": gate_reason,
                 "timestamp": eff_now,
                 "timestamp_iso": _utc_iso(eff_now),
-            })
+            }
+            _ev_scope = str(ev.get("scope_id") or "").strip()
+            if _ev_scope:
+                _hist_row["scope_id"] = _ev_scope
+            dedup_history.append(_hist_row)
 
         sup_reason = ""
         if not should_wake and is_wake_cls:
@@ -4459,36 +4702,57 @@ def get_reflex_status(
                 except OSError:
                     return
 
-            # Seed out-of-scope and private scopes directly from merged sidecar map
-            # (covers deleted cards or legacy _eos/_cns paths not discovered on disk).
-            for _sk, _sv in sidecar_scopes.items():
-                _parts = _sk.split("/")
-                if len(_parts) >= 3 and _parts[-2] in ("_cns", "_eos") and _parts[-1] == "EPIC.md":
-                    _ep_tok = _parts[-3].strip()
-                    if _ep_tok:
-                        if not eff_viewer.can_see(_sv):
-                            out_of_scope_prefixes.add(_ep_tok)
-                        if exclude_private and _sv != "public":
-                            private_prefixes.add(_ep_tok)
-                elif (
-                    len(_parts) >= 4
-                    and _parts[-3] in ("_cns", "_eos")
-                    and _parts[-2] == "work"
-                    and _parts[-1].endswith(".md")
-                ):
-                    _ep_tok = _parts[-4].strip()
-                    _cid_tok = _parts[-1][:-3].strip()
-                    if _ep_tok and _cid_tok:
-                        _uid_tok = f"{_ep_tok}/{_cid_tok}"
-                        if not eff_viewer.can_see(_sv):
-                            out_of_scope_card_uids.add(_uid_tok)
-                            out_of_scope_prefixes.add(_uid_tok)
-                            oos_cids.add(_cid_tok)
-                        if exclude_private and _sv != "public":
-                            private_prefixes.add(_uid_tok)
-                            priv_cids.add(_cid_tok)
+            discovered_ep_dirs = list(cns_triggers._discover_epic_dirs(root, configured_streams, policy))
+            known_ep_rels_status: set[str] = set()
+            for _ed in discovered_ep_dirs:
+                try:
+                    _er = _ed.resolve()
+                    if _er.is_relative_to(root):
+                        known_ep_rels_status.add(_er.relative_to(root).as_posix())
+                except OSError:
+                    continue
 
-            for ep_d in cns_triggers._discover_epic_dirs(root, configured_streams, policy):
+            # Seed out-of-scope and private scopes directly from merged sidecar map
+            # (covers bare <ep_rel>, EPIC.md, deleted cards, or legacy _eos/_cns paths not discovered on disk).
+            _seed_ep_scopes: dict[str, str] = {}
+            _seed_card_scopes: dict[str, tuple[str, str, str]] = {}
+            for _sk, _sv in sidecar_scopes.items():
+                _parsed = _parse_sidecar_scope_key(_sk, known_epic_rels=known_ep_rels_status)
+                if _parsed is None:
+                    continue
+                _kind, _ep_tok, _val_tok = _parsed
+                if _kind == "epic":
+                    for _tok in (_ep_tok, _val_tok):
+                        if _tok:
+                            _prev = _seed_ep_scopes.get(_tok)
+                            _seed_ep_scopes[_tok] = (
+                                _narrow_scope_monotonic(_prev, _sv) if _prev else _narrow_scope_monotonic("public", _sv)
+                            )
+                elif _kind == "card":
+                    _uid_tok = f"{_ep_tok}/{_val_tok}"
+                    _prev_entry = _seed_card_scopes.get(_uid_tok)
+                    _merged_sv = (
+                        _narrow_scope_monotonic(_prev_entry[2], _sv)
+                        if _prev_entry
+                        else _narrow_scope_monotonic("public", _sv)
+                    )
+                    _seed_card_scopes[_uid_tok] = (_ep_tok, _val_tok, _merged_sv)
+
+            for _tok, _sv in _seed_ep_scopes.items():
+                if not eff_viewer.can_see(_sv):
+                    out_of_scope_prefixes.add(_tok)
+                if exclude_private and _sv != "public":
+                    private_prefixes.add(_tok)
+            for _uid_tok, (_ep_tok, _cid_tok, _sv) in _seed_card_scopes.items():
+                if not eff_viewer.can_see(_sv):
+                    out_of_scope_card_uids.add(_uid_tok)
+                    out_of_scope_prefixes.add(_uid_tok)
+                    oos_cids.add(_cid_tok)
+                if exclude_private and _sv != "public":
+                    private_prefixes.add(_uid_tok)
+                    priv_cids.add(_cid_tok)
+
+            for ep_d in discovered_ep_dirs:
                 try:
                     ep_res = ep_d.resolve()
                 except OSError:
@@ -4501,10 +4765,7 @@ def get_reflex_status(
                 except ValueError:
                     ep_rel = ep_d.name
                 meta_dir = cns_config.resolve_epic_meta_dir(ep_d)
-                ep_sc_val = _sidecar_scope_for_rel(sidecar_scopes, f"{ep_rel}/{meta_dir.name}/EPIC.md")
-                ep_sc_dir = _sidecar_scope_for_rel(sidecar_scopes, ep_rel)
-                if ep_sc_dir is not None:
-                    ep_sc_val = _narrow_scope_monotonic(ep_sc_val, ep_sc_dir) if ep_sc_val else ep_sc_dir
+                ep_sc_val = _epic_sidecar_scope(root, ep_d, ep_rel, sidecar_scopes)
                 ep_is_priv = cns_privacy.is_epic_in_private_stream(root, ep_d)
                 ep_names_base = (ep_d.name, ep_rel)
                 if ep_sc_val is not None and not eff_viewer.can_see(ep_sc_val):

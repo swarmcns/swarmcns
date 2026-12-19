@@ -920,14 +920,15 @@ def compute_provenance_coverage(
         dec_path = ep.eos / "DECISIONS.md"
         dec_rel = ep.display(dec_path) if dec_path.exists() else f"{ep_rel}/DECISIONS.md"
         for dec in raw_decisions:
-            vis_raw = dec.field_norm("visibility").strip().lower() or ("private" if ep_priv else "public")
+            dec_vis_raw = dec.field_norm("visibility").strip().lower()
+            vis_raw = dec_vis_raw or ("private" if ep_priv else "public")
             dec_tags = [t.strip() for t in re.split(r"[,\s]+", dec.field_norm("tags").strip("[]")) if t.strip()]
             is_priv = bool(
                 ep_priv
                 or vis_raw in _PRIVATE_VISIBILITIES
                 or _rel_matches_private_prefix(dec_rel, priv_rels_list, policy)
                 or cns_privacy.card_matches_private_policy(
-                    visibility=vis_raw,
+                    visibility=dec_vis_raw,
                     stream_id=dec.field_norm("stream") or None,
                     tags=dec_tags,
                     card_meta=None,
@@ -938,10 +939,10 @@ def compute_provenance_coverage(
             if use_viewer:
                 d_is_lp = bool(
                     ep_scope == "local_private"
-                    or vis_raw in ("private", "local_private")
+                    or dec_vis_raw in ("private", "local_private")
                     or _rel_matches_private_prefix(dec_rel, priv_rels_list, policy)
                     or cns_privacy.card_has_local_private_policy(
-                        {"visibility": vis_raw, "tags": dec_tags, "stream": dec.field_norm("stream") or None},
+                        {"visibility": dec_vis_raw, "tags": dec_tags, "stream": dec.field_norm("stream") or None},
                         root,
                         epic_root=ep.root,
                         tags=dec_tags,
@@ -950,7 +951,7 @@ def compute_provenance_coverage(
                 )
                 d_scope = _derive_coverage_scope(
                     explicit_scope=dec.field_norm("scope_id") or None,
-                    visibility=vis_raw,
+                    visibility=dec_vis_raw,
                     is_local_private=d_is_lp,
                     parent_scope=ep_scope,
                 )
@@ -991,7 +992,8 @@ def compute_provenance_coverage(
                 for raw_c in raw_claims:
                     if not isinstance(raw_c, dict) or not raw_c.get("id"):
                         continue
-                    c_vis = str(raw_c.get("visibility") or ("private" if ep_priv else "public")).strip().lower()
+                    c_vis_raw = str(raw_c.get("visibility") or "").strip().lower()
+                    c_vis = c_vis_raw or ("private" if ep_priv else "public")
                     c_tags = _extract_str_list(raw_c.get("tags"))
                     c_priv = bool(
                         ep_priv
@@ -999,7 +1001,7 @@ def compute_provenance_coverage(
                         or _truthy(raw_c.get("private"))
                         or _rel_matches_private_prefix(aud_rel, priv_rels_list, policy)
                         or cns_privacy.card_matches_private_policy(
-                            visibility=c_vis,
+                            visibility=c_vis_raw,
                             stream_id=str(raw_c.get("stream") or "") or None,
                             tags=c_tags,
                             card_meta=raw_c,
@@ -1012,7 +1014,7 @@ def compute_provenance_coverage(
                             ep_scope == "local_private"
                             or _truthy(raw_c.get("private"))
                             or _truthy(raw_c.get("is_private"))
-                            or c_vis in ("private", "local_private")
+                            or c_vis_raw in ("private", "local_private")
                             or _rel_matches_private_prefix(aud_rel, priv_rels_list, policy)
                             or cns_privacy.card_has_local_private_policy(
                                 raw_c,
@@ -1024,7 +1026,7 @@ def compute_provenance_coverage(
                         )
                         cl_scope = _derive_coverage_scope(
                             explicit_scope=raw_c.get("scope_id") or None,
-                            visibility=c_vis,
+                            visibility=c_vis_raw,
                             is_local_private=cl_is_lp,
                             parent_scope=ep_scope,
                         )
