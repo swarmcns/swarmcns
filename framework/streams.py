@@ -22,7 +22,7 @@ import stat
 import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Mapping
 from zoneinfo import ZoneInfo
 
 import yaml
@@ -2018,6 +2018,58 @@ def _load_sidecar_scope_map(repo_root: Path) -> dict[str, str]:
         return dict(sc_store._load_scope_map_locked())
 
 
+def _sidecar_epic_scope_floor(
+    sidecar_map: Mapping[str, str],
+    ep_rel: str,
+    cs_git_mod: Any,
+) -> str | None:
+    """Monotonically fold epic-level sidecar entries for ``<ep_rel>``."""
+    if not sidecar_map:
+        return None
+    norm = ep_rel.replace("\\", "/").strip("/")
+    if norm == ".":
+        norm = ""
+    cands = (
+        (norm, f"{norm}/_cns/EPIC.md", f"{norm}/_eos/EPIC.md", f"{norm}/EPIC.md")
+        if norm
+        else ("_cns/EPIC.md", "_eos/EPIC.md", "EPIC.md")
+    )
+    eff: str | None = None
+    for cand in cands:
+        raw_val = sidecar_map.get(cand)
+        if not raw_val:
+            continue
+        norm_val = cs_git_mod.normalize_scope_id(raw_val)
+        eff = norm_val if eff is None else cs_git_mod._more_restrictive_scope(eff, norm_val)
+    return eff
+
+
+def _sidecar_card_scope_floor(
+    sidecar_map: Mapping[str, str],
+    card_rel: str,
+    cs_git_mod: Any,
+) -> str | None:
+    """Monotonically fold card-level sidecar entries across ``_cns``/``_eos`` aliases."""
+    if not sidecar_map:
+        return None
+    norm = card_rel.replace("\\", "/").strip("/")
+    if not norm:
+        return None
+    cands = [norm]
+    if "/_cns/" in norm:
+        cands.append(norm.replace("/_cns/", "/_eos/", 1))
+    elif "/_eos/" in norm:
+        cands.append(norm.replace("/_eos/", "/_cns/", 1))
+    eff: str | None = None
+    for cand in cands:
+        raw_val = sidecar_map.get(cand)
+        if not raw_val:
+            continue
+        norm_val = cs_git_mod.normalize_scope_id(raw_val)
+        eff = norm_val if eff is None else cs_git_mod._more_restrictive_scope(eff, norm_val)
+    return eff
+
+
 def _private_epic_matchers(
     repo_root: Path | str,
     *,
@@ -3504,6 +3556,21 @@ def _collect_repo_snapshot_impl(
     except Exception:  # noqa: BLE001
         snap_is_posix = True
     privacy_policy = _eos_priv.load_privacy_policy(root)
+    snapshot_sidecar_map: dict[str, str] = {}
+    snapshot_sidecar_failed = False
+    try:
+        snapshot_sidecar_map = _load_sidecar_scope_map(root)
+    except Exception:  # noqa: BLE001 — fail closed on symlink/corrupt sidecar
+        snapshot_sidecar_failed = True
+    sidecar_sig = (
+        (
+            snapshot_sidecar_failed,
+            _stat_sig(root / ".cns-local" / "storage_scopes_default.json"),
+            _stat_sig(root / ".eos-local" / "storage_scopes_default.json"),
+        )
+        if (snapshot_sidecar_failed or snapshot_sidecar_map)
+        else (False, None, None)
+    )
     team_cfg = cns_config.load_team_config(repo_full_cfg)
     local_identity = cns_config.resolve_local_identity(root, repo_full_cfg)
     local_handle = str(local_identity.get("handle") or "").strip()
@@ -3670,10 +3737,11 @@ def _collect_repo_snapshot_impl(
             lite,
             tracked_only,
             cfg_sig,
+            sidecar_sig,
             ep_fp,
         )
         cached_ing = None
-        if not has_audit_claims and snap_is_posix:
+        if not has_audit_claims and snap_is_posix and not snapshot_sidecar_failed:
             with _STREAM_CACHE_LOCK:
                 cached_ing = _EPIC_INGEST_CACHE.get(viewer_ingest_key)
         if cached_ing is not None and cached_ing[0] == ep_fp:
@@ -3735,6 +3803,18 @@ def _collect_repo_snapshot_impl(
             parse_errors.append(f"{_rel_display(resolved, root)}: {exc}")
             return 0
 
+        if snapshot_sidecar_failed:
+            return 0
+        ep_sc_floor: str | None = None
+        _cs_git_sc_ing: Any = None
+        if snapshot_sidecar_map:
+            import cns_storage_git as _cs_git_sc_ing
+
+            ep_rel_sc = _rel_display(resolved, root).replace("\\", "/").strip("/")
+            ep_sc_floor = _sidecar_epic_scope_floor(snapshot_sidecar_map, ep_rel_sc, _cs_git_sc_ing)
+            if ep_sc_floor is not None and not eff_viewer.can_see(ep_sc_floor):
+                return 0
+
         epic_md = ep.eos / "EPIC.md"
         epic_meta: dict[str, Any] = {}
         epic_title = ep.name
@@ -3782,8 +3862,15 @@ def _collect_repo_snapshot_impl(
         )
         if stream_visibility == "repo_private" and ep_scope_id == cs.SCOPE_PUBLIC:
             ep_scope_id = cs.SCOPE_REPO_PRIVATE
+        if ep_sc_floor is not None:
+            if _cs_git_sc_ing is None:
+                import cns_storage_git as _cs_git_sc_ing
+            ep_scope_id = _cs_git_sc_ing._more_restrictive_scope(ep_scope_id, ep_sc_floor)
         if not eff_viewer.can_see(ep_scope_id):
             return 0
+        ep_output_private = bool(eff_is_private) or (
+            ep_scope_id != cs.SCOPE_PUBLIC and ep_scope_id != cs.SCOPE_REPO_PRIVATE
+        )
 
         cards, card_errs, card_extras = _load_cards_cached(ep, epic_mod, viewer=eff_viewer)
         for err in card_errs:
@@ -3818,16 +3905,21 @@ def _collect_repo_snapshot_impl(
                     visibility=c.meta.get("visibility") or ("local_private" if c_lp else stream_visibility),
                     is_private=c_lp,
                 )
-                try:
-                    import cns_storage_git as _cs_git_sc
-
-                    c_scope_id = _cs_git_sc._more_restrictive_scope(c_scope_id, c_fm_scope)
-                except Exception:  # noqa: BLE001
-                    pass
-            if c_scope_id == cs.SCOPE_PUBLIC and ep_scope_id != cs.SCOPE_PUBLIC:
-                c_scope_id = ep_scope_id
-            elif c_scope_id == cs.SCOPE_REPO_PRIVATE and ep_scope_id not in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
-                c_scope_id = ep_scope_id
+                if _cs_git_sc_ing is None:
+                    import cns_storage_git as _cs_git_sc_ing
+                c_scope_id = _cs_git_sc_ing._more_restrictive_scope(c_scope_id, c_fm_scope)
+            if snapshot_sidecar_map:
+                if _cs_git_sc_ing is None:
+                    import cns_storage_git as _cs_git_sc_ing
+                c_rel_sc = _card_rel_display(c, root)
+                if c_rel_sc:
+                    c_sc_floor = _sidecar_card_scope_floor(snapshot_sidecar_map, c_rel_sc, _cs_git_sc_ing)
+                    if c_sc_floor is not None:
+                        c_scope_id = _cs_git_sc_ing._more_restrictive_scope(c_scope_id, c_sc_floor)
+            if ep_scope_id and ep_scope_id != cs.SCOPE_PUBLIC:
+                if _cs_git_sc_ing is None:
+                    import cns_storage_git as _cs_git_sc_ing
+                c_scope_id = _cs_git_sc_ing._more_restrictive_scope(c_scope_id, ep_scope_id)
             card_scopes_by_cid[cid] = c_scope_id
             if not eff_viewer.can_see(c_scope_id):
                 excluded_private_cids.add(cid)
@@ -3884,7 +3976,8 @@ def _collect_repo_snapshot_impl(
                     "summary": f"Last checkpoint: {last_cp}",
                     "status": "checkpoint",
                     "rel_path": _rel_display(ep.eos / "STATE.md", root),
-                    "private": eff_is_private,
+                    "private": ep_output_private,
+                    "scope_id": ep_scope_id,
                 })
 
         # Audit claims (if _cns/audit or _eos/audit registry exists)
@@ -4014,7 +4107,8 @@ def _collect_repo_snapshot_impl(
             "updated_at": epic_updated_at,
             "stale": epic_stale_claims > 0,
             "summary": epic_scope,
-            "private": eff_is_private,
+            "private": ep_output_private,
+            "scope_id": ep_scope_id,
         })
 
         all_epic_specs = ([master_doc] if master_doc else []) + specs
@@ -4032,7 +4126,8 @@ def _collect_repo_snapshot_impl(
                 "rel_path": sp["rel_path"],
                 "stale": False,
                 "summary": sp.get("excerpt", ""),
-                "private": eff_is_private,
+                "private": ep_output_private,
+                "scope_id": ep_scope_id,
             })
             kg_edges.append({"from": sp_node_id, "to": epic_node_id, "rel": "spec_of"})
 
@@ -4043,8 +4138,13 @@ def _collect_repo_snapshot_impl(
         for cid, card in valid_cards.items():
             uid = f"{ep.name}/{cid}"
             card_visibility = str(card.opt("visibility") or "").strip().lower()
-            item_private = bool(eff_is_private) or _card_matches_private_policy(
-                card, privacy_policy, root, cns_priv_mod=_eos_priv
+            c_eff_scope_out = card_scopes_by_cid.get(cid, ep_scope_id)
+            item_private = (
+                bool(eff_is_private)
+                or (c_eff_scope_out != cs.SCOPE_PUBLIC and c_eff_scope_out != cs.SCOPE_REPO_PRIVATE)
+                or _card_matches_private_policy(
+                    card, privacy_policy, root, cns_priv_mod=_eos_priv
+                )
             )
             is_claimed = bool(epic_mod.is_card_claimed(card))
             if is_claimed and getattr(getattr(epic_mod, "claimed_by", None), "__module__", "") == "epic":
@@ -4103,6 +4203,8 @@ def _collect_repo_snapshot_impl(
                     "title": card.title,
                     "reasons": stale_reasons,
                     "rel_path": _card_rel_display(card, root),
+                    "private": item_private,
+                    "scope_id": c_eff_scope_out,
                 })
 
             awaiting_who = card.opt("awaiting")
@@ -4428,6 +4530,7 @@ def _collect_repo_snapshot_impl(
                 "stale_evidence": is_stale,
                 "visibility": card_visibility,
                 "private": item_private,
+                "scope_id": c_eff_scope_out,
             })
 
             card_updated_at = item_record["updated_at"]
@@ -4445,6 +4548,7 @@ def _collect_repo_snapshot_impl(
                 "stale": is_stale,
                 "summary": scope_excerpt,
                 "private": item_private,
+                "scope_id": c_eff_scope_out,
                 "item_uid": uid,
             })
             kg_edges.append({"from": f"card/{uid}", "to": epic_node_id, "rel": "card_of"})
@@ -4475,7 +4579,7 @@ def _collect_repo_snapshot_impl(
                 "epic_id": ep.name,
                 "epic_title": epic_title,
                 "stream_id": stream_id,
-                "private": eff_is_private,
+                "private": ep_output_private,
                 "rel_path": ib_rel,
             })
             if ib_ts_utc:
@@ -4495,7 +4599,7 @@ def _collect_repo_snapshot_impl(
                     "summary": str(ib.get("message") or ""),
                     "status": str(ib.get("status") or "pending"),
                     "rel_path": ib_rel,
-                    "private": eff_is_private,
+                    "private": ep_output_private,
                 })
 
         dec_path = ep.eos / "DECISIONS.md"
@@ -4568,6 +4672,7 @@ def _collect_repo_snapshot_impl(
                     or dec_is_lp_flag
                     or dec_vis_norm == "local_private"
                     or dec_scope_id == cs.SCOPE_LOCAL_PRIVATE
+                    or (dec_scope_id != cs.SCOPE_PUBLIC and dec_scope_id != cs.SCOPE_REPO_PRIVATE)
                     or (dec_matches_priv and dec_scope_id != cs.SCOPE_REPO_PRIVATE)
                 )
                 if (explicit_exclude_private and (dec_is_private or dec_matches_priv)) or not eff_viewer.can_see(dec_scope_id):
@@ -4691,7 +4796,7 @@ def _collect_repo_snapshot_impl(
             "stream_kind": stream_kind,
             "category": category,
             "visibility": epic_visibility,
-            "private": eff_is_private,
+            "private": ep_output_private,
             "scope_id": ep_scope_id,
             "path": str(resolved),
             "rel_path": _rel_display(resolved, root),
@@ -5843,11 +5948,10 @@ def scan_repo_stale_evidence(
     epic_targets: list[tuple[str, Path]] = []
     epic_stream_vis_map: dict[Path, str] = {}
     scan_sidecar_map: dict[str, str] = {}
-    if explicit_exclude_private or viewer is not None:
-        try:
-            scan_sidecar_map = _load_sidecar_scope_map(root)
-        except Exception:  # noqa: BLE001 — fail closed on symlink/corrupt sidecar
-            return []
+    try:
+        scan_sidecar_map = _load_sidecar_scope_map(root)
+    except Exception:  # noqa: BLE001 — fail closed on symlink/corrupt sidecar
+        return []
 
     for raw_stream in configured_streams:
         if explicit_exclude_private and bool(raw_stream.get("private", False)):
@@ -5914,48 +6018,96 @@ def scan_repo_stale_evidence(
     stale_evidence_out: list[dict[str, Any]] = []
     ordered_entries: list[tuple[str, Any]] = []
     missing_rel_candidates: list[str] = []
-    loaded_epics: list[tuple[str, Any, dict[str, Any]]] = []
+    loaded_epics: list[tuple[str, Any, dict[str, Any], dict[str, str], dict[str, bool]]] = []
 
     for stream_id, ep_dir in epic_targets:
         ep_md = cns_config.resolve_epic_meta_dir(ep_dir) / "EPIC.md"
         ep_is_priv_scan = False
         ep_scope_id_scan = cs.SCOPE_PUBLIC
-        if explicit_exclude_private or viewer is not None:
+        ep_sv_scan = epic_stream_vis_map.get(ep_dir, "")
+        if ep_md.is_symlink():
+            ep_is_priv_scan = True
+            ep_scope_id_scan = cs.SCOPE_LOCAL_PRIVATE
+        else:
             ep_fm, _ = _eos_priv._split_card_front_matter(ep_md) if ep_md.is_file() else ({}, "")
-            ep_sv = epic_stream_vis_map.get(ep_dir, "")
             ep_is_priv_scan = _is_epic_meta_private(ep_fm) or _eos_priv.is_epic_in_private_stream(
                 root, ep_dir, policy=privacy_policy
             )
             ep_scope_id_scan = _derive_item_scope_id(
                 explicit_scope=ep_fm.get("scope_id") if isinstance(ep_fm, dict) else None,
-                visibility=(ep_fm.get("visibility") if isinstance(ep_fm, dict) else None) or ep_sv or None,
+                visibility=(ep_fm.get("visibility") if isinstance(ep_fm, dict) else None) or ep_sv_scan or None,
                 is_private=ep_is_priv_scan,
             )
-            if ep_sv == "repo_private" and ep_scope_id_scan == cs.SCOPE_PUBLIC:
+            if ep_sv_scan == "repo_private" and ep_scope_id_scan == cs.SCOPE_PUBLIC:
                 ep_scope_id_scan = cs.SCOPE_REPO_PRIVATE
-            if scan_sidecar_map:
-                import cns_storage_git as _cs_git_ep_sc
+        import cns_storage_git as _cs_git_sc
 
-                ep_rel_scan = _rel_display(ep_dir, root).replace("\\", "/").strip("/")
-                for _sc_rel in (
-                    ep_rel_scan,
-                    f"{ep_rel_scan}/_cns/EPIC.md",
-                    f"{ep_rel_scan}/_eos/EPIC.md",
-                    f"{ep_rel_scan}/EPIC.md",
-                ):
-                    _sc_val = scan_sidecar_map.get(_sc_rel)
-                    if _sc_val:
-                        ep_scope_id_scan = _cs_git_ep_sc._more_restrictive_scope(ep_scope_id_scan, _sc_val)
-            if (explicit_exclude_private and ep_is_priv_scan) or not eff_viewer.can_see(ep_scope_id_scan):
-                continue
+        if scan_sidecar_map:
+            ep_rel_scan = _rel_display(ep_dir, root).replace("\\", "/").strip("/")
+            ep_sc_floor = _sidecar_epic_scope_floor(scan_sidecar_map, ep_rel_scan, _cs_git_sc)
+            if ep_sc_floor is not None:
+                ep_scope_id_scan = _cs_git_sc._more_restrictive_scope(ep_scope_id_scan, ep_sc_floor)
+        if (explicit_exclude_private and ep_is_priv_scan) or not eff_viewer.can_see(ep_scope_id_scan):
+            continue
         try:
             ep = epic_mod.load_epic(ep_dir)
         except Exception:
             continue
 
-        cards, _card_errs = epic_mod.load_cards(ep)
-        valid_cards = {cid: c for cid, c in cards.items() if not c.error}
-        loaded_epics.append((stream_id, ep, valid_cards))
+        cards, _card_errs = epic_mod.load_cards(ep, viewer=eff_viewer)
+        valid_cards: dict[str, Any] = {}
+        card_scopes_scan: dict[str, str] = {}
+        card_priv_scan: dict[str, bool] = {}
+        for cid, card in cards.items():
+            if card.error or getattr(card, "read_state", "readable") != "readable":
+                continue
+            c_meta = getattr(card, "meta", None) or {}
+            c_matches_priv = _card_matches_private_policy(
+                card, privacy_policy, root, cns_priv_mod=_eos_priv
+            )
+            c_lp = (
+                ep_is_priv_scan
+                or _eos_priv.card_has_local_private_policy(
+                    c_meta,
+                    root,
+                    epic_root=ep.root,
+                    policy=privacy_policy,
+                )
+            )
+            c_attr_scope = getattr(card, "scope_id", None)
+            c_scope_id = _derive_item_scope_id(
+                explicit_scope=c_attr_scope or c_meta.get("scope_id"),
+                visibility=c_meta.get("visibility") or ("local_private" if c_lp else (ep_sv_scan or None)),
+                is_private=c_lp,
+            )
+            if c_attr_scope and c_meta.get("scope_id"):
+                c_fm_scope = _derive_item_scope_id(
+                    explicit_scope=c_meta.get("scope_id"),
+                    visibility=c_meta.get("visibility") or ("local_private" if c_lp else (ep_sv_scan or None)),
+                    is_private=c_lp,
+                )
+                c_scope_id = _cs_git_sc._more_restrictive_scope(c_scope_id, c_fm_scope)
+            if scan_sidecar_map:
+                c_rel_scan = _card_rel_display(card, root)
+                if c_rel_scan:
+                    c_sc_floor = _sidecar_card_scope_floor(scan_sidecar_map, c_rel_scan, _cs_git_sc)
+                    if c_sc_floor is not None:
+                        c_scope_id = _cs_git_sc._more_restrictive_scope(c_scope_id, c_sc_floor)
+            if ep_scope_id_scan and ep_scope_id_scan != cs.SCOPE_PUBLIC:
+                c_scope_id = _cs_git_sc._more_restrictive_scope(c_scope_id, ep_scope_id_scan)
+            if c_matches_priv and c_scope_id == cs.SCOPE_PUBLIC:
+                c_scope_id = cs.SCOPE_LOCAL_PRIVATE if c_lp else cs.SCOPE_REPO_PRIVATE
+            c_is_priv_out = bool(
+                ep_is_priv_scan
+                or c_matches_priv
+                or (c_scope_id != cs.SCOPE_PUBLIC and c_scope_id != cs.SCOPE_REPO_PRIVATE)
+            )
+            if (explicit_exclude_private and (c_is_priv_out or c_matches_priv)) or not eff_viewer.can_see(c_scope_id):
+                continue
+            valid_cards[cid] = card
+            card_scopes_scan[cid] = c_scope_id
+            card_priv_scan[cid] = c_is_priv_out
+        loaded_epics.append((stream_id, ep, valid_cards, card_scopes_scan, card_priv_scan))
 
         audit_dir = (
             _audit_state._resolve_audit_dir(ep.root)
@@ -6042,6 +6194,8 @@ def scan_repo_stale_evidence(
                         "title": card.title,
                         "reasons": stale_reasons,
                         "rel_path": _rel_display(card.path, root),
+                        "private": card_priv_scan.get(cid, False),
+                        "scope_id": card_scopes_scan.get(cid, cs.SCOPE_PUBLIC),
                     })
             else:
                 unhashed_raw: list[str] = []
@@ -6064,7 +6218,16 @@ def scan_repo_stale_evidence(
                             repo_rel = _repo_rel_evidence_candidate(ep, root, cand)
                             if repo_rel:
                                 missing_rel_candidates.append(repo_rel)
-                    ordered_entries.append(("card", (stream_id, ep, card)))
+                    ordered_entries.append((
+                        "card",
+                        (
+                            stream_id,
+                            ep,
+                            card,
+                            card_priv_scan.get(cid, False),
+                            card_scopes_scan.get(cid, cs.SCOPE_PUBLIC),
+                        ),
+                    ))
 
     ignored: set[str] = set()
     if tracked_only:
@@ -6073,7 +6236,7 @@ def scan_repo_stale_evidence(
             if kind_tag == "claim":
                 stale_evidence_out.append(payload)
             else:
-                stream_id, ep, card = payload
+                stream_id, ep, card, card_priv_t, card_scope_t = payload
                 unhashed_refs_t: list[str] = []
                 is_stale, stale_reasons = _check_card_evidence(
                     epic_mod,
@@ -6105,6 +6268,8 @@ def scan_repo_stale_evidence(
                         "title": card.title,
                         "reasons": stale_reasons,
                         "rel_path": _rel_display(card.path, root),
+                        "private": card_priv_t,
+                        "scope_id": card_scope_t,
                     })
 
     # Unified verify-receipt integrity check (cns_proof.check_receipt_integrity):
@@ -6113,7 +6278,7 @@ def scan_repo_stale_evidence(
     import cns_proof as _cns_proof
 
     by_uid = {item["uid"]: item for item in stale_evidence_out if isinstance(item, dict) and item.get("uid")}
-    for stream_id, ep, valid_cards in loaded_epics:
+    for stream_id, ep, valid_cards, card_scopes_scan, card_priv_scan in loaded_epics:
         for cid, card in valid_cards.items():
             if card.status != "done":
                 continue
@@ -6179,6 +6344,8 @@ def scan_repo_stale_evidence(
                         "title": card.title,
                         "reasons": receipt_reasons,
                         "rel_path": _rel_display(card.path, root),
+                        "private": card_priv_scan.get(cid, False),
+                        "scope_id": card_scopes_scan.get(cid, cs.SCOPE_PUBLIC),
                     }
                     stale_evidence_out.append(entry)
                     by_uid[uid] = entry

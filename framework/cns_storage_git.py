@@ -789,7 +789,10 @@ class GitPlainStore:
         except OSError:
             self._epic_scope_cache.pop(epic_rel, None)
             return False, None
-        if stat.S_ISLNK(st_l.st_mode) or not stat.S_ISREG(st_l.st_mode):
+        if stat.S_ISLNK(st_l.st_mode):
+            self._epic_scope_cache.pop(epic_rel, None)
+            return True, SCOPE_LOCAL_PRIVATE
+        if not stat.S_ISREG(st_l.st_mode):
             self._epic_scope_cache.pop(epic_rel, None)
             return False, None
         sig = (int(st_l.st_ino), int(st_l.st_mtime_ns), int(st_l.st_size))
@@ -800,7 +803,7 @@ class GitPlainStore:
             epic_path = _check_confined_lexical_path(self._repo_root, Path(epic_rel))
         except PathEscapeError:
             self._epic_scope_cache.pop(epic_rel, None)
-            return False, None
+            return True, SCOPE_LOCAL_PRIVATE
         try:
             flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
             fd = os.open(str(epic_path), flags)
@@ -812,7 +815,10 @@ class GitPlainStore:
                 post_sig = (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
             finally:
                 os.close(fd)
-        except OSError:
+        except OSError as exc:
+            if getattr(exc, "errno", None) == errno.ELOOP:
+                self._epic_scope_cache.pop(epic_rel, None)
+                return True, SCOPE_LOCAL_PRIVATE
             return False, None
         epic_fm = _infer_front_matter_scope(epic_rel, raw_epic)
         resolved = self._apply_mount_scope_floor(epic_fm) if epic_fm is not None else None
@@ -826,6 +832,8 @@ class GitPlainStore:
         logical_key: str,
         *,
         scope_map: Mapping[str, ScopeId] | None = None,
+        exclude_self: bool = False,
+        skip_self_fm: bool = False,
     ) -> ScopeId | None:
         """Inherit scope from an enclosing epic's ``_cns/EPIC.md`` (or ``_eos/EPIC.md``).
 
@@ -835,11 +843,12 @@ class GitPlainStore:
         their enclosing epic's visibility rather than defaulting to ``public``.
         Also monotonically narrows against merged ``.eos-local`` + ``.cns-local``
         scope sidecar entries for ``<ep_rel>/_cns/EPIC.md``,
-        ``<ep_rel>/_eos/EPIC.md``, and ``<ep_rel>`` (failing closed on corrupt
-        or symlinked sidecars).
+        ``<ep_rel>/_eos/EPIC.md``, ``<ep_rel>/EPIC.md``, and ``<ep_rel>``
+        (including when reading ``*/_cns/EPIC.md`` or ``*/_eos/EPIC.md`` itself,
+        and failing closed on corrupt or symlinked sidecars).
         """
         norm = logical_key.replace("\\", "/").strip("/")
-        if not norm or norm.endswith(("/_cns/EPIC.md", "/_eos/EPIC.md")) or norm in ("_cns/EPIC.md", "_eos/EPIC.md"):
+        if not norm:
             return None
         if scope_map is None:
             with self._lock:
@@ -858,11 +867,14 @@ class GitPlainStore:
             epic_scope: ScopeId | None = None
             for meta_dir in ("_cns", "_eos"):
                 epic_rel = f"{anc_rel}/{meta_dir}/EPIC.md" if anc_rel else f"{meta_dir}/EPIC.md"
-                found, fm_sc = self._read_epic_fm_scope_cached(epic_rel)
-                if found:
-                    found_any = True
-                    if fm_sc is not None:
-                        epic_scope = fm_sc if epic_scope is None else _more_restrictive_scope(epic_scope, fm_sc)
+                if exclude_self and epic_rel == norm:
+                    continue
+                if not (skip_self_fm and epic_rel == norm):
+                    found, fm_sc = self._read_epic_fm_scope_cached(epic_rel)
+                    if found:
+                        found_any = True
+                        if fm_sc is not None:
+                            epic_scope = fm_sc if epic_scope is None else _more_restrictive_scope(epic_scope, fm_sc)
                 if eff_scope_map:
                     sc_ov = eff_scope_map.get(epic_rel)
                     if sc_ov is not None:
@@ -871,17 +883,27 @@ class GitPlainStore:
                             _clamp_local_private_override(epic_rel, sc_ov)
                         )
                         epic_scope = ov_floor if epic_scope is None else _more_restrictive_scope(epic_scope, ov_floor)
-            if anc_rel and eff_scope_map:
-                bare_ov = eff_scope_map.get(anc_rel)
-                if bare_ov is not None:
-                    found_any = True
-                    ov_floor = self._apply_mount_scope_floor(
-                        _clamp_local_private_override(anc_rel, bare_ov)
-                    )
-                    epic_scope = ov_floor if epic_scope is None else _more_restrictive_scope(epic_scope, ov_floor)
+            if eff_scope_map:
+                bare_epic_rel = f"{anc_rel}/EPIC.md" if anc_rel else "EPIC.md"
+                if not (exclude_self and bare_epic_rel == norm):
+                    bare_epic_ov = eff_scope_map.get(bare_epic_rel)
+                    if bare_epic_ov is not None:
+                        found_any = True
+                        ov_floor = self._apply_mount_scope_floor(
+                            _clamp_local_private_override(bare_epic_rel, bare_epic_ov)
+                        )
+                        epic_scope = ov_floor if epic_scope is None else _more_restrictive_scope(epic_scope, ov_floor)
+                if anc_rel and not (exclude_self and anc_rel == norm):
+                    bare_ov = eff_scope_map.get(anc_rel)
+                    if bare_ov is not None:
+                        found_any = True
+                        ov_floor = self._apply_mount_scope_floor(
+                            _clamp_local_private_override(anc_rel, bare_ov)
+                        )
+                        epic_scope = ov_floor if epic_scope is None else _more_restrictive_scope(epic_scope, ov_floor)
             if found_any:
                 return epic_scope
-        if self._repo_root.name in ("_cns", "_eos") and norm != "EPIC.md":
+        if self._repo_root.name in ("_cns", "_eos") and not (exclude_self and norm == "EPIC.md"):
             found, fm_sc = self._read_epic_fm_scope_cached("EPIC.md")
             sc_ov = eff_scope_map.get("EPIC.md") if eff_scope_map else None
             epic_scope = fm_sc
@@ -1026,12 +1048,18 @@ class GitPlainStore:
         data: bytes | None,
         *,
         scope_map: Mapping[str, ScopeId] | None = None,
+        exclude_self_epic: bool = False,
     ) -> ScopeId:
         eff = _default_scope_for_rel(logical_key, self._default_scope)
         stream_scope = self._infer_stream_scope(logical_key)
         if stream_scope is not None:
             eff = _more_restrictive_scope(eff, stream_scope)
-        epic_scope = self._infer_parent_epic_scope(logical_key, scope_map=scope_map)
+        epic_scope = self._infer_parent_epic_scope(
+            logical_key,
+            scope_map=scope_map,
+            exclude_self=exclude_self_epic,
+            skip_self_fm=(data is not None),
+        )
         if epic_scope is not None:
             eff = _more_restrictive_scope(eff, epic_scope)
         if data is not None:
@@ -1043,7 +1071,15 @@ class GitPlainStore:
 
     def _record_scope_locked(self, logical_key: str, scope_id: ScopeId, payload: bytes) -> None:
         scopes = self._load_scope_map_locked()
-        native_scope = self._native_scope_for_rel(logical_key, payload, scope_map=scopes)
+        norm_key = logical_key.replace("\\", "/").strip("/")
+        parent_scopes = (
+            {k: v for k, v in scopes.items() if k.replace("\\", "/").strip("/") != norm_key}
+            if scopes
+            else scopes
+        )
+        native_scope = self._native_scope_for_rel(
+            logical_key, payload, scope_map=parent_scopes, exclude_self_epic=True
+        )
         eff_scope = _clamp_local_private_override(logical_key, scope_id)
         if eff_scope == native_scope:
             if logical_key in scopes:
@@ -1062,7 +1098,15 @@ class GitPlainStore:
         if src_key in scopes:
             scopes.pop(src_key, None)
             changed = True
-        dst_native_scope = self._native_scope_for_rel(dst_key, dst_payload, scope_map=scopes)
+        norm_dst_key = dst_key.replace("\\", "/").strip("/")
+        dst_parent_scopes = (
+            {k: v for k, v in scopes.items() if k.replace("\\", "/").strip("/") != norm_dst_key}
+            if scopes
+            else scopes
+        )
+        dst_native_scope = self._native_scope_for_rel(
+            dst_key, dst_payload, scope_map=dst_parent_scopes, exclude_self_epic=True
+        )
         eff_dst_scope = _clamp_local_private_override(dst_key, dst_scope)
         if eff_dst_scope == dst_native_scope:
             if dst_key in scopes:
