@@ -8833,6 +8833,51 @@ def _effective_claim_card_scope(
             )
         except Exception:
             return cs.SCOPE_LOCAL_PRIVATE
+    if eff in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE) and rr_res is not None:
+        try:
+            def _meta_triggers_claim_private_policy(raw_meta: Any) -> bool:
+                if not isinstance(raw_meta, dict):
+                    return False
+                sanitized = dict(raw_meta)
+                raw_vis = sanitized.get("visibility")
+                if isinstance(raw_vis, str):
+                    v_low = raw_vis.strip().lower()
+                    if v_low.startswith(("mount:", "tenant:", "stream:")) and cs.is_valid_scope_id(v_low):
+                        sanitized.pop("visibility", None)
+                return bool(
+                    cns_privacy.card_has_local_private_policy(
+                        sanitized,
+                        rr_res,
+                        epic_root=ep_res,
+                        stream_id=str(sanitized.get("stream") or "").strip() or None,
+                        department=str(sanitized.get("department") or "").strip() or None,
+                    )
+                )
+
+            card_meta_dict = getattr(card_obj, "meta", None) if card_obj is not None else None
+            if card_meta_dict is None and eff_path is not None:
+                try:
+                    cp_fm = Path(eff_path)
+                    if cp_fm.is_file() and not cp_fm.is_symlink():
+                        parsed_cp = parse_card(cp_fm)
+                        if parsed_cp.read_state in ("locked", "redacted") or parsed_cp.error:
+                            return cs.SCOPE_LOCAL_PRIVATE
+                        if isinstance(parsed_cp.meta, dict):
+                            card_meta_dict = parsed_cp.meta
+                except Exception:  # noqa: BLE001 — fail closed on unreadable card frontmatter
+                    return cs.SCOPE_LOCAL_PRIVATE
+            if isinstance(card_meta_dict, dict) and _meta_triggers_claim_private_policy(card_meta_dict):
+                return cs.SCOPE_LOCAL_PRIVATE
+            ep_meta_dir = cns_config.resolve_epic_meta_dir(ep_res)
+            ep_md_path = ep_meta_dir / "EPIC.md"
+            if ep_md_path.is_file() and not ep_md_path.is_symlink():
+                parsed_ep = parse_card(ep_md_path)
+                if parsed_ep.read_state in ("locked", "redacted") or parsed_ep.error:
+                    return cs.SCOPE_LOCAL_PRIVATE
+                if isinstance(parsed_ep.meta, dict) and _meta_triggers_claim_private_policy(parsed_ep.meta):
+                    return cs.SCOPE_LOCAL_PRIVATE
+        except Exception:  # noqa: BLE001 — fail closed on privacy policy evaluation errors
+            return cs.SCOPE_LOCAL_PRIVATE
     return eff
 
 
@@ -25162,7 +25207,10 @@ def main(argv: list[str] | None = None) -> int:
                     allow_repo_override = False
                 else:
                     cwd_res = Path.cwd().resolve()
-                    if _eos_mcp._is_plugin_install_dir(cwd_res):
+                    if (
+                        _eos_mcp._is_plugin_install_dir(cwd_res)
+                        or _eos_mcp._find_workspace_repo_root(cwd_res) is None
+                    ):
                         repo_root = cwd_res
                     else:
                         repo_root = _resolve_cli_repo_root(None)

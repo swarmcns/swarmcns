@@ -1472,6 +1472,11 @@ class _SidecarNarrowingStoreWrapper:
                 except Exception:  # noqa: BLE001
                     raw_md_txt = ""
                 eff_sc = self._narrow_policy_scope(clean_k, eff_sc, raw_text=raw_md_txt)
+            elif eff_sc in (
+                cns_storage.SCOPE_PUBLIC,
+                cns_storage.SCOPE_REPO_PRIVATE,
+            ):
+                eff_sc = self._narrow_policy_scope(clean_k, eff_sc)
             if not viewer.can_see(eff_sc):
                 return cns_storage.Locked(
                     ref=res.ref,

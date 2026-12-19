@@ -335,3 +335,52 @@ def test_p1_r26_2_decisions_and_epic_frontmatter_policy_clamping(tmp_path: Path)
     assert not (cns_recall.query_recall(repo, "TOK_EPIC_MNT_CRM_CHILD", viewer=v_lp, exclude_private=False, refresh=False).get("anchors") or [])
     assert cns_recall.query_recall(repo, "TOK_EPIC_MNT_CRM_CHILD", viewer=v_mnt, exclude_private=False, refresh=False).get("anchors")
     assert cns_recall.query_recall(repo, "TOK_EPIC_MNT_CRM_CHILD", viewer=v_mnt, exclude_private=False, refresh=False, shard_provider=sp).get("anchors")
+
+
+def test_p1_r27_1_non_markdown_children_under_policy_clamped_epic(tmp_path: Path) -> None:
+    """P1-R27-1: .txt/.json children under a tags:[crm] epic must clamp in wrapper.read() and shards."""
+    repo = _make_r12_b_repo(tmp_path)
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "privacy:\n  repo_posture: public\n",
+        encoding="utf-8",
+    )
+    ep_dir = repo / "specs" / "EPIC_010_CRM"
+    (ep_dir / "_cns" / "work").mkdir(parents=True, exist_ok=True)
+    (ep_dir / "_cns" / "EPIC.md").write_text(
+        "---\nid: EPIC_010_CRM\ntitle: CRM Epic\nstatus: active\nscope_id: public\ntags: [crm]\n---\n# CRM\n",
+        encoding="utf-8",
+    )
+    (ep_dir / "notes.txt").write_text(
+        "Secret notes TOK_EPIC_PUB_CRM_TXT\n", encoding="utf-8"
+    )
+    (ep_dir / "data.json").write_text(
+        '{"secret": "TOK_EPIC_PUB_CRM_JSON"}\n', encoding="utf-8"
+    )
+
+    v_pub = cns_storage.ViewerContext.public_only()
+    v_rp = cns_storage.ViewerContext.create("rp", visible=frozenset({"public", "repo_private"}))
+    v_lp = cns_storage.ViewerContext.local_cli()
+    reg, wrapper = _make_wrapper(repo)
+
+    for rel in ("specs/EPIC_010_CRM/notes.txt", "specs/EPIC_010_CRM/data.json"):
+        ref = cns_storage.ObjRef(backend="git_plain", mount=cns_storage.DEFAULT_MOUNT, logical_key=rel)
+        assert isinstance(wrapper.stat(ref, viewer=v_rp), cns_storage.Locked), f"{rel} stat leaked"
+        assert isinstance(wrapper.read(ref, viewer=v_rp), cns_storage.Locked), f"{rel} read leaked"
+        res_lp = wrapper.read(ref, viewer=v_lp)
+        assert isinstance(res_lp, cns_storage.Readable)
+        assert res_lp.scope_id == cns_storage.SCOPE_LOCAL_PRIVATE
+
+    sp = cns_recall_shards.SqliteRecallShardProvider(repo)
+    cns_recall.sync_mounts_to_recall_shards(reg, sp, viewer=v_lp, force_full=True)
+    for tok in ("TOK_EPIC_PUB_CRM_TXT", "TOK_EPIC_PUB_CRM_JSON"):
+        assert not (
+            cns_recall.query_recall(repo, tok, viewer=v_pub, exclude_private=False, refresh=False, shard_provider=sp).get("anchors")
+            or []
+        ), f"{tok} leaked to public via shards"
+        assert not (
+            cns_recall.query_recall(repo, tok, viewer=v_rp, exclude_private=False, refresh=False, shard_provider=sp).get("anchors")
+            or []
+        ), f"{tok} leaked to repo_private via shards"
+        assert cns_recall.query_recall(repo, tok, viewer=v_lp, exclude_private=False, refresh=False, shard_provider=sp).get("anchors"), (
+            f"{tok} missing for local_private via shards"
+        )

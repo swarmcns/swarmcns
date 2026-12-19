@@ -447,3 +447,76 @@ def test_slug_collision_subdir_resolution_roots_changed_and_pinned_cli(
     assert pinned_call["result"]["isError"] is True
     pinned_payload = json.loads(pinned_call["result"]["content"][0]["text"])
     assert pinned_payload["error_type"] == "InvalidArgumentsError"
+
+
+def test_p1_r27_3_non_repo_home_cwd_and_workspace_plugin_subdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-R27-3: non-repo cwd (e.g. $HOME) honors env/initialize/roots/list, and workspace plugin subdirs resolve cleanly."""
+    for k in cns_mcp._WORKSPACE_ENV_VARS:
+        monkeypatch.delenv(k, raising=False)
+    fake_home = tmp_path / "fake_home"
+    fake_home.mkdir()
+    workspace = _make_workspace_repo(tmp_path, epic_id="EPIC_056_HOM")
+
+    # 1. Non-repo cwd honors CNS_REPO env var immediately
+    monkeypatch.setenv("CNS_REPO", str(workspace))
+    srv_env = cns_mcp.CnsMcpServer(fake_home, profile="cos", allow_repo_override=True)
+    assert srv_env._repo_unresolved is False
+    assert srv_env.repo_root == workspace.resolve()
+    monkeypatch.delenv("CNS_REPO", raising=False)
+
+    # 2. Non-repo cwd starts unresolved and resolves via initialize(rootUri=...)
+    srv_init = cns_mcp.CnsMcpServer(fake_home, profile="cos", allow_repo_override=True)
+    assert srv_init._repo_unresolved is True
+    srv_init.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "rootUri": workspace.as_uri()},
+        }
+    )
+    assert srv_init._repo_unresolved is False
+    assert srv_init.repo_root == workspace.resolve()
+
+    # 3. Non-repo cwd emits roots/list after notifications/initialized when client supports roots
+    srv_roots = cns_mcp.CnsMcpServer(fake_home, profile="cos", allow_repo_override=True)
+    srv_roots.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {"roots": {"listChanged": True}}},
+        }
+    )
+    srv_roots.handle_message({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    pending = srv_roots.drain_pending_client_requests()
+    assert len(pending) == 1 and pending[0]["method"] == "roots/list"
+    srv_roots.handle_client_response(
+        {"jsonrpc": "2.0", "id": pending[0]["id"], "result": {"roots": [{"uri": workspace.as_uri()}]}}
+    )
+    assert srv_roots._repo_unresolved is False
+    assert srv_roots.repo_root == workspace.resolve()
+
+    # 4. Workspace subdirectories containing plugin.json / .mcp.json / .eos-plugin.json resolve to enclosing workspace
+    pkg_plugin = workspace / "packages" / "my_plugin"
+    pkg_plugin.mkdir(parents=True)
+    (pkg_plugin / "plugin.json").write_text('{"name": "my-plugin"}\n', encoding="utf-8")
+    (pkg_plugin / ".mcp.json").write_text('{}\n', encoding="utf-8")
+    opencode_dir = workspace / ".opencode"
+    opencode_dir.mkdir(parents=True)
+    (opencode_dir / ".cns-plugin.json").write_text('{"name": "cns"}\n', encoding="utf-8")
+
+    for subdir in (pkg_plugin, opencode_dir):
+        resolved_ws, err = cns_mcp._validate_repo_override_path(str(subdir))
+        assert err is None, (subdir, err)
+        assert resolved_ws == workspace.resolve()
+
+    # 5. Standalone legacy .eos-plugin.json outside any repo is still rejected as a plugin install dir
+    legacy_plugin = tmp_path / "standalone_legacy_plugin"
+    legacy_plugin.mkdir()
+    (legacy_plugin / ".eos-plugin.json").write_text('{"name": "eos"}\n', encoding="utf-8")
+    assert cns_mcp._is_plugin_install_dir(legacy_plugin) is True
+    bad_ws, bad_err = cns_mcp._validate_repo_override_path(str(legacy_plugin))
+    assert bad_ws is None and bad_err is not None and "plugin installation directory" in bad_err

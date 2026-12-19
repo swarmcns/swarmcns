@@ -2950,6 +2950,16 @@ def ingest_store_into_shards(
 
             actual_scope = _clamp_scope_with_floor(res.scope_id, eff_scope_floor, eff_lattice)
             if actual_scope != sc:
+                # Monotonic read-vs-list_refs guard: read() may narrow or fail-closed, never broaden list_refs()'s scope.
+                if actual_scope == SCOPE_LOCAL_PRIVATE or sc == SCOPE_LOCAL_PRIVATE:
+                    actual_scope = SCOPE_LOCAL_PRIVATE
+                elif eff_lattice.leq(sc, actual_scope):
+                    pass
+                elif eff_lattice.leq(actual_scope, sc):
+                    actual_scope = sc
+                else:
+                    actual_scope = SCOPE_LOCAL_PRIVATE
+            if actual_scope != sc:
                 # Artifact changed scope mid-read; evict stale entry from old scope
                 if prev is not None:
                     provider.evict_doc_all_tables(

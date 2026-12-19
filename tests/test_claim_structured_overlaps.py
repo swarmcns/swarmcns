@@ -545,3 +545,104 @@ def test_direct_viewer_scope_redacts_repo_private_overlap(tmp_path: Path) -> Non
     assert "holder-1" not in joined
     assert "src/shared.py" not in joined
     assert "details redacted" in joined
+
+
+def test_p1_r27_2_policy_private_tags_redacted_in_cli_and_mcp_even_with_duplicate_bare_card_id(
+    tmp_path: Path,
+) -> None:
+    """P1-R27-2: tags:[crm] cards redact overlaps/errors in CLI & MCP even when another epic shares the bare card ID."""
+    repo = _init_repo(tmp_path)
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "privacy:\n  repo_posture: public\n",
+        encoding="utf-8",
+    )
+    ep_dir, ep = _create_epic(repo, "EPIC_001_MIX")
+    _pub2_dir, pub2 = _create_epic(repo, "EPIC_002_PUB")
+
+    # Card S1-99 in EPIC_001_MIX has NO explicit visibility: local_private, only tags: [crm]
+    _create_card(ep, "S1-99", owns_paths=["src/pkg/secret_crm.py"])
+    s99_path = ep.work / "S1-99.md"
+    s99_text = s99_path.read_text(encoding="utf-8")
+    assert s99_text.startswith("---\n")
+    s99_path.write_text(
+        s99_text.replace("---\n", "---\ntags: [crm]\n", 1),
+        encoding="utf-8",
+    )
+    _create_card(ep, "S1-01", owns_paths=["src/pkg"])
+    _create_card(ep, "S1-02", owns_paths=["src/pkg"])
+    # Duplicate bare card ID S1-99 in another public epic (tests oos_card_uids full-UID matching in cns_mcp)
+    _create_card(pub2, "S1-99", owns_paths=["src/other.py"])
+
+    wt1 = tmp_path / "r27_wt1"
+    wt2 = tmp_path / "r27_wt2"
+    wt3 = tmp_path / "r27_wt3"
+    for idx, wt in enumerate((wt1, wt2, wt3), start=1):
+        _git(repo, "worktree", "add", "-b", f"feat/r27_{idx}", str(wt))
+
+    epic.claim_card(
+        ep,
+        "S1-99",
+        agent="crm-secret-holder",
+        owns_paths=["src/pkg/secret_crm.py"],
+        worktree=str(wt1),
+        branch="feat/r27_1",
+    )
+
+    # 1. Same-worktree claim must NOT disclose S1-99, crm-secret-holder, or secret_crm.py
+    with pytest.raises(epic.CardClaimedError) as exc_info:
+        epic.claim_card(
+            ep,
+            "S1-02",
+            agent="pub-agent",
+            owns_paths=["src/pkg"],
+            worktree=str(wt1),
+            branch="feat/r27_1",
+            ack_precedence="test",
+            viewer=cns_storage.ViewerContext.public_only(),
+        )
+    msg = str(exc_info.value)
+    assert "S1-99" not in msg
+    assert "crm-secret-holder" not in msg
+    assert "secret_crm.py" not in msg
+
+    # 2. Separate worktree CLI claim redacts overlaps + warnings
+    p_cli = _cli_claim_json(
+        repo, ep_dir, "S1-01", "pub-agent",
+        "--owns-paths", "src/pkg",
+        "--worktree", str(wt2), "--branch", "feat/r27_2",
+    )
+    d_cli = json.loads(p_cli.stdout)
+    assert d_cli["overlaps"] == []
+    blob_cli = json.dumps(d_cli) + "\n" + p_cli.stderr
+    assert "S1-99" not in blob_cli
+    assert "crm-secret-holder" not in blob_cli
+    assert "secret_crm.py" not in blob_cli
+
+    # 3. MCP cns_claim with allowed_scopes={"public"} and duplicate bare S1-99 in EPIC_002_PUB
+    srv = cns_mcp.CnsMcpServer(repo, profile="full", allowed_scopes={"public"})
+    resp = srv.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "tools/call",
+            "params": {
+                "name": "cns_claim",
+                "arguments": {
+                    "epic": "EPIC_001_MIX",
+                    "card_id": "S1-02",
+                    "agent": "pub-mcp-agent",
+                    "owns_paths": ["src/pkg"],
+                    "worktree": str(wt3),
+                    "branch": "feat/r27_3",
+                },
+            },
+        }
+    )
+    assert resp is not None and not resp["result"].get("isError"), resp
+    mcp_res = json.loads(resp["result"]["content"][0]["text"])
+    assert [ov["card"] for ov in mcp_res["overlaps"]] == ["S1-01"]
+    blob_mcp = json.dumps(mcp_res)
+    assert "S1-99" not in blob_mcp
+    assert "crm-secret-holder" not in blob_mcp
+    assert "secret_crm.py" not in blob_mcp
+    assert any("details redacted" in w for w in mcp_res.get("warnings") or [])

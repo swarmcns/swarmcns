@@ -6235,9 +6235,15 @@ def _tool_claim(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
                 ov_epic = str(ov.get("epic") or "")
                 ov_path = str(ov.get("path") or "")
                 ov_other_path = str(ov.get("other_path") or "")
+                ov_uid = (
+                    ov_card
+                    if "/" in ov_card
+                    else (f"{ov_epic}/{ov_card}" if ov_epic else (f"{ep.name}/{ov_card}" if ov_card else ""))
+                )
                 is_oos = (
                     (ov_epic and _is_private_path_or_epic_ref(ov_epic, oos_ep_names, oos_rel_prefixes))
                     or ov_card in oos_card_uids
+                    or (bool(ov_uid) and ov_uid in oos_card_uids)
                     or ov_card in oos_only_cids
                     or (ov_card and _is_private_path_or_epic_ref(ov_card, oos_ep_names, oos_rel_prefixes))
                     or (ov_other_path and _is_private_path_or_epic_ref(ov_other_path, oos_ep_names, oos_rel_prefixes))
@@ -14483,6 +14489,7 @@ def _validate_server_allowed_scopes(allowed_scopes: Any) -> frozenset[str] | Non
 _PLUGIN_DIR_MARKERS: tuple[str, ...] = (
     "plugin.json",
     ".cns-plugin.json",
+    ".eos-plugin.json",
     "mcp_config.json",
     ".mcp.json",
 )
@@ -14550,6 +14557,37 @@ def _has_direct_repo_marker(path: Path) -> bool:
     return False
 
 
+def _is_under_global_plugin_or_cli_home(resolved: Path) -> bool:
+    """Return True when ``resolved`` sits inside global SwarmCNS CLI or IDE plugin homes."""
+    home_roots: list[Path] = []
+    try:
+        home_roots.append(cns_trust.global_eos_home().resolve())
+    except OSError:
+        pass
+    try:
+        user_home = Path.home().resolve()
+        home_roots.extend(
+            [
+                user_home / ".cns",
+                user_home / ".eos",
+                user_home / ".gemini" / "config" / "plugins",
+                user_home / ".claude" / "plugins",
+                user_home / ".cursor" / "plugins",
+                user_home / ".codex" / "plugins",
+            ]
+        )
+    except OSError:
+        pass
+    for base in home_roots:
+        try:
+            base_res = base.resolve()
+        except OSError:
+            base_res = base
+        if resolved == base_res or base_res in resolved.parents:
+            return True
+    return False
+
+
 def _is_plugin_install_dir(path: Path | str) -> bool:
     """Return True when ``path`` looks like an IDE plugin bundle or global CLI home, not a project repo."""
     try:
@@ -14560,25 +14598,31 @@ def _is_plugin_install_dir(path: Path | str) -> bool:
         return False
     if _has_direct_repo_marker(resolved):
         return False
+    if _is_under_global_plugin_or_cli_home(resolved):
+        return True
+    has_plugin_marker = False
     for marker in _PLUGIN_DIR_MARKERS:
         try:
             if (resolved / marker).is_file():
-                return True
+                has_plugin_marker = True
+                break
         except OSError:
             continue
-    for sub_dir, fname in _PLUGIN_NESTED_MARKERS:
-        try:
-            if (resolved / sub_dir / fname).is_file():
-                return True
-        except OSError:
-            continue
-    try:
-        global_home = cns_trust.global_eos_home().resolve()
-        if resolved == global_home or global_home in resolved.parents:
-            return True
-    except OSError:
-        pass
-    return False
+    if not has_plugin_marker:
+        for sub_dir, fname in _PLUGIN_NESTED_MARKERS:
+            try:
+                if (resolved / sub_dir / fname).is_file():
+                    has_plugin_marker = True
+                    break
+            except OSError:
+                continue
+    if not has_plugin_marker:
+        return False
+    # Workspace subdirectories (e.g. `<workspace>/packages/my_plugin` or `<workspace>/.opencode`)
+    # inside a real enclosing project repository resolve to that workspace instead of being rejected.
+    if _find_workspace_repo_root(resolved, _check_plugin=False) is not None:
+        return False
+    return True
 
 
 def _parse_file_uri_to_path(uri: Any) -> Path | None:
@@ -14603,7 +14647,7 @@ def _parse_file_uri_to_path(uri: Any) -> Path | None:
     return Path(decoded)
 
 
-def _find_workspace_repo_root(resolved: Path) -> Path | None:
+def _find_workspace_repo_root(resolved: Path, *, _check_plugin: bool = True) -> Path | None:
     """Locate the enclosing Git or SwarmCNS repo root without accidentally latching onto a home dotfiles repo."""
     home_resolved: Path | None = None
     try:
@@ -14620,7 +14664,7 @@ def _find_workspace_repo_root(resolved: Path) -> Path | None:
         if (
             str(found_res) not in _DISALLOWED_REPO_ROOTS
             and found_res != found_res.parent
-            and not _is_plugin_install_dir(found_res)
+            and (not _check_plugin or not _is_plugin_install_dir(found_res))
         ):
             # Guard against a dotfiles `.git` directly in `$HOME` hijacking arbitrary subdirectories unless
             # `$HOME` itself is explicitly initialized as a SwarmCNS repo.
@@ -14743,7 +14787,10 @@ class CnsMcpServer:
             and self.caller_identity is None
         )
         self._repo_unresolved: bool = False
-        if self.allow_repo_override and _is_plugin_install_dir(resolved_root):
+        if self.allow_repo_override and (
+            _is_plugin_install_dir(resolved_root)
+            or _find_workspace_repo_root(resolved_root) is None
+        ):
             env_repo = _resolve_workspace_env_repo()
             if env_repo is not None:
                 resolved_root = env_repo
@@ -15155,10 +15202,11 @@ class CnsMcpServer:
                 )
             target_server = self._with_repo_root(resolved_target)
         elif self._repo_unresolved:
+            dir_kind = "plugin directory" if _is_plugin_install_dir(self.repo_root) else "non-repository directory"
             return self._error_tool_result(
                 "RepoResolutionError",
                 (
-                    f"SwarmCNS MCP server started in plugin directory {str(self.repo_root)!r} "
+                    f"SwarmCNS MCP server started in {dir_kind} {str(self.repo_root)!r} "
                     f"without an active workspace repository. Pass {repo_param_name!r} with the "
                     "absolute path to your workspace repository (or set CNS_REPO / --repo)."
                 ),
