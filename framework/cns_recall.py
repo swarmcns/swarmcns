@@ -1228,6 +1228,14 @@ class _SidecarNarrowingStoreWrapper:
                 anc_dir = self._mount_root_res if not anc_rel else (self._mount_root_res / anc_rel)
                 try:
                     cns_storage._check_confined_lexical_path(self._mount_root_res, anc_dir)
+                    st_anc_sc = self._stream_floor_for_key(anc_rel)
+                    sc_anc_side: str | None = None
+                    if self._sidecar_ok and anc_rel:
+                        try:
+                            anc_repo_rel = anc_dir.relative_to(self._repo_root_res).as_posix()
+                        except ValueError:
+                            anc_repo_rel = anc_rel
+                        sc_anc_side = _sidecar_scope_for_epic(anc_repo_rel, self._scope_map)
                     sc_val = _epic_frontmatter_and_mount_scope(
                         self._repo_root_res,
                         anc_dir,
@@ -1235,8 +1243,10 @@ class _SidecarNarrowingStoreWrapper:
                         registry=None,
                         policy=self._get_policy(),
                         mount_scope_floor=self._scope_floor,
+                        stream_scope_floor=st_anc_sc,
+                        sidecar_scope_floor=sc_anc_side,
+                        lattice=self._lattice,
                     )
-                    st_anc_sc = self._stream_floor_for_key(anc_rel)
                     if st_anc_sc == _SCOPE_CONFLICT:
                         sc_val = _SCOPE_CONFLICT
                     elif st_anc_sc is not None:
@@ -2280,6 +2290,9 @@ def _epic_frontmatter_and_mount_scope(
     registry: Any = None,
     policy: Mapping[str, Any] | None = None,
     mount_scope_floor: str | None = None,
+    stream_scope_floor: str | None = None,
+    sidecar_scope_floor: str | None = None,
+    lattice: cns_storage.ScopeLattice | None = None,
 ) -> str | None:
     """Return epic scope floor from ``EPIC.md`` frontmatter and mount ``default_scope``.
 
@@ -2290,10 +2303,13 @@ def _epic_frontmatter_and_mount_scope(
     mount_sc = _mount_default_scope_for_path(registry, ep_root)
     if mount_sc == _SCOPE_CONFLICT:
         return _SCOPE_CONFLICT
-    if mount_scope_floor:
-        mount_sc = _clamp_many_scopes_or_none(mount_sc, mount_scope_floor)
-        if mount_sc == _SCOPE_CONFLICT:
+    for _extra_floor in (mount_scope_floor, stream_scope_floor, sidecar_scope_floor):
+        if _extra_floor == _SCOPE_CONFLICT:
             return _SCOPE_CONFLICT
+        if _extra_floor:
+            mount_sc = _clamp_many_scopes_or_none(mount_sc, _extra_floor, lattice=lattice)
+            if mount_sc == _SCOPE_CONFLICT:
+                return _SCOPE_CONFLICT
     if mount_sc:
         candidates.append(mount_sc)
 
@@ -3848,6 +3864,7 @@ def _collect_private_scope(repo_root: Path) -> tuple[dict[str, Any], set[str], l
                     if p
                 ]
                 _real_root = Path(os.path.realpath(str(root)))
+                _priv_stream_floors = _compile_non_public_stream_floors(_real_root, all_streams)
                 _iso_rels: set[str] = set()
                 _iso_names: set[str] = set()
                 _iso_dirs: set[Path] = set()
@@ -3871,11 +3888,17 @@ def _collect_private_scope(repo_root: Path) -> tuple[dict[str, Any], set[str], l
                         _real_root, _ep_d, policy=policy, configured_streams=all_streams
                     ):
                         continue
-                    _ep_fm_sc = _epic_frontmatter_and_mount_scope(
-                        _real_root, _ep_d, registry=_sc_reg, policy=policy
-                    )
                     _ep_side_sc = _sidecar_scope_for_epic(_ep_rel, _sc_map) if _is_gp else None
-                    _eff_ep_sc = _clamp_many_scopes_or_none(_ep_fm_sc, _ep_side_sc)
+                    _ep_st_sc = _stream_floor_for_targets(_ep_d, _priv_stream_floors)
+                    _ep_fm_sc = _epic_frontmatter_and_mount_scope(
+                        _real_root,
+                        _ep_d,
+                        registry=_sc_reg,
+                        policy=policy,
+                        stream_scope_floor=_ep_st_sc,
+                        sidecar_scope_floor=_ep_side_sc,
+                    )
+                    _eff_ep_sc = _clamp_many_scopes_or_none(_ep_st_sc, _ep_fm_sc, _ep_side_sc)
                     if (
                         _eff_ep_sc
                         and _eff_ep_sc != _SCOPE_CONFLICT
@@ -4240,17 +4263,19 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
             if not _sidecar_ok
             else _sidecar_scope_for_epic(ep_rel, _scope_map, ep_meta_dir_name=_ep_meta_name)
         )
+        _ep_stream_floor = _stream_floor_for_targets(ep.root, _corpus_stream_floors)
+        if _ep_stream_floor == _SCOPE_CONFLICT:
+            epic_by_rel.append((ep_rel, epic_id, True, _ep_sidecar_scope, _SCOPE_CONFLICT))
+            continue
         _ep_fm_mount_scope = _epic_frontmatter_and_mount_scope(
             root,
             ep.root,
             ep_meta_dir_name=_ep_meta_name,
             registry=_scope_reg,
             policy=policy,
+            stream_scope_floor=_ep_stream_floor,
+            sidecar_scope_floor=_ep_sidecar_scope,
         )
-        _ep_stream_floor = _stream_floor_for_targets(ep.root, _corpus_stream_floors)
-        if _ep_stream_floor == _SCOPE_CONFLICT:
-            epic_by_rel.append((ep_rel, epic_id, True, _ep_sidecar_scope, _SCOPE_CONFLICT))
-            continue
         _ep_scope_id = _clamp_many_scopes_or_none(
             cns_storage.SCOPE_LOCAL_PRIVATE if ep_is_private else cns_storage.SCOPE_PUBLIC,
             _ep_stream_floor,
@@ -10854,17 +10879,19 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
             if not _sidecar_ok
             else _sidecar_scope_for_epic(ep_rel, _scope_map, ep_meta_dir_name=meta_dir_name)
         )
+        _ep_stream_floor = _stream_floor_for_targets(ep_root, _idx_stream_floors)
+        if _ep_stream_floor == _SCOPE_CONFLICT:
+            seen_epics.discard(ep_rel)
+            continue
         _ep_fm_mount_scope = _epic_frontmatter_and_mount_scope(
             root,
             ep_root,
             ep_meta_dir_name=meta_dir_name,
             registry=_scope_reg,
             policy=_policy_ctx()[0],
+            stream_scope_floor=_ep_stream_floor,
+            sidecar_scope_floor=_ep_sidecar_scope,
         )
-        _ep_stream_floor = _stream_floor_for_targets(ep_root, _idx_stream_floors)
-        if _ep_stream_floor == _SCOPE_CONFLICT:
-            seen_epics.discard(ep_rel)
-            continue
         _ep_floor_scope = _clamp_many_scopes_or_none(
             _ep_stream_floor, _ep_fm_mount_scope, _ep_sidecar_scope
         )

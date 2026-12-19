@@ -2104,6 +2104,10 @@ def _resolve_locked_card_scope(
     m_sc = re.search(r"\(scope=([^)]+)\)", err_txt)
     if m_sc:
         cand_sc = m_sc.group(1).strip()
+    if getattr(card, "lock_reason", None) == "scope_conflict" or re.search(
+        r":\s*scope_conflict\s*$", err_txt
+    ):
+        return _SCOPE_CONFLICT, True
     if not cand_sc:
         for obj in (card, getattr(card, "ref", None)):
             if obj is not None:
@@ -2115,14 +2119,26 @@ def _resolve_locked_card_scope(
     locked_scope = cs.normalize_scope_id(cand_sc) if has_verified else cs.SCOPE_LOCAL_PRIVATE
     card_meta = getattr(card, "meta", None)
     if isinstance(card_meta, Mapping) and card_meta:
-        meta_sc = _derive_effective_card_scope(card_meta, ep_scope, card_private=card_lp)
+        meta_sc = _derive_effective_card_scope(
+            card_meta,
+            ep_scope,
+            card_private=card_lp,
+            repo_root=repo_root,
+            ep=ep,
+            card_id=cid,
+            card=card,
+            sidecar_map=sidecar_map,
+            sidecar_ok=sidecar_ok,
+        )
         locked_scope = _narrow_card_scope(locked_scope, meta_sc)
     elif card_lp:
-        locked_scope = cs.SCOPE_LOCAL_PRIVATE
+        locked_scope = _narrow_card_scope(locked_scope, cs.SCOPE_LOCAL_PRIVATE)
     sidecar_sc = _sidecar_scope_for_card(repo_root, ep, cid, card, sidecar_map)
     if sidecar_sc is not None:
         locked_scope = _narrow_card_scope(locked_scope, sidecar_sc)
     locked_scope = _narrow_card_scope(locked_scope, ep_scope)
+    if locked_scope == _SCOPE_CONFLICT:
+        return _SCOPE_CONFLICT, True
     # When a sidecar locked the card before frontmatter was read, intersect its
     # frontmatter scope monotonically so cross-mount meets (e.g. sidecar
     # mount:vault + frontmatter mount:vault_b -> local_private) are enforced.
@@ -2164,6 +2180,9 @@ def _resolve_locked_card_scope(
                 if m_def_sc and cs.is_valid_scope_id(m_def_sc):
                     locked_scope = _narrow_card_scope(locked_scope, m_def_sc)
 
+            if locked_scope == _SCOPE_CONFLICT:
+                return _SCOPE_CONFLICT, True
+
             import cns_storage_git as _cs_git_lk  # noqa: PLC0415
 
             _bind_viewer = cs.ViewerContext.create(
@@ -2174,15 +2193,21 @@ def _resolve_locked_card_scope(
             )
             _res_lk = prov_lk.read(ref_lk, viewer=_bind_viewer)
             if isinstance(_res_lk, (cs.Locked, cs.Redacted)):
+                if getattr(_res_lk, "reason", None) == "scope_conflict":
+                    return _SCOPE_CONFLICT, True
                 _inner_sc = str(getattr(_res_lk, "scope_id", "") or "").strip()
                 if _inner_sc and cs.is_valid_scope_id(_inner_sc):
                     locked_scope = _narrow_card_scope(locked_scope, _inner_sc)
+                    if locked_scope == _SCOPE_CONFLICT:
+                        return _SCOPE_CONFLICT, True
                 else:
                     return cs.SCOPE_LOCAL_PRIVATE, False
             elif isinstance(_res_lk, cs.Readable):
                 _inner_sc = str(getattr(_res_lk, "scope_id", "") or "").strip()
                 if _inner_sc and cs.is_valid_scope_id(_inner_sc):
                     locked_scope = _narrow_card_scope(locked_scope, _inner_sc)
+                    if locked_scope == _SCOPE_CONFLICT:
+                        return _SCOPE_CONFLICT, True
                 _raw_c = _res_lk.content
                 _raw_b = (
                     bytes(_raw_c)
@@ -2192,6 +2217,8 @@ def _resolve_locked_card_scope(
                 fm_sc = _cs_git_lk._infer_front_matter_scope(ref_lk.logical_key, _raw_b)
                 if fm_sc is not None:
                     locked_scope = _narrow_card_scope(locked_scope, fm_sc)
+                    if locked_scope == _SCOPE_CONFLICT:
+                        return _SCOPE_CONFLICT, True
         except Exception:  # noqa: BLE001 — fail closed on unreadable/unsafe locked card path
             return cs.SCOPE_LOCAL_PRIVATE, False
     return locked_scope, has_verified
@@ -2255,10 +2282,17 @@ def _collect_private_card_scope(
                 )
                 is_priv = True
             else:
-                sidecar_sc = _sidecar_scope_for_card(repo_root, ep, cid, card, sidecar_map)
-                card_sc = _derive_effective_card_scope(card_meta, ep_scope, card_private=ep_is_priv)
-                if sidecar_sc is not None:
-                    card_sc = _narrow_card_scope(card_sc, sidecar_sc)
+                card_sc = _derive_effective_card_scope(
+                    card_meta,
+                    ep_scope,
+                    card_private=ep_is_priv,
+                    repo_root=repo_root,
+                    ep=ep,
+                    card_id=cid,
+                    card=card,
+                    sidecar_map=sidecar_map,
+                    sidecar_ok=sidecar_ok,
+                )
                 is_priv = (
                     (not sidecar_ok)
                     or (not mnt_ok)
@@ -2392,13 +2426,20 @@ def _collect_out_of_scope_for_viewer(
                 card_sc, has_verified_sc = _resolve_locked_card_scope(
                     repo_root, ep, cid, card, ep_scope, sidecar_map, sidecar_ok, card_lp=card_lp
                 )
-                card_visible = bool((not fail_closed) and ep_visible and has_verified_sc and eff_viewer.can_see(card_sc))
+                card_visible = bool((not fail_closed) and ep_visible and has_verified_sc and _viewer_can_see_scope(eff_viewer, card_sc))
             else:
-                card_sc = _derive_effective_card_scope(card_meta, ep_scope, card_private=card_lp)
-                sidecar_sc = _sidecar_scope_for_card(repo_root, ep, cid, card, sidecar_map)
-                if sidecar_sc is not None:
-                    card_sc = _narrow_card_scope(card_sc, sidecar_sc)
-                card_visible = bool((not fail_closed) and ep_visible and eff_viewer.can_see(card_sc))
+                card_sc = _derive_effective_card_scope(
+                    card_meta,
+                    ep_scope,
+                    card_private=card_lp,
+                    repo_root=repo_root,
+                    ep=ep,
+                    card_id=cid,
+                    card=card,
+                    sidecar_map=sidecar_map,
+                    sidecar_ok=sidecar_ok,
+                )
+                card_visible = bool((not fail_closed) and ep_visible and _viewer_can_see_scope(eff_viewer, card_sc))
             if not card_visible:
                 oos_card_uids.add(uid)
                 oos_cids.add(cid)
@@ -2458,7 +2499,7 @@ def _collect_visible_isolated_anchors(
             sidecar_map=sidecar_map,
             sidecar_ok=sidecar_ok,
         )
-        if not eff_viewer.can_see(ep_scope):
+        if not _viewer_can_see_scope(eff_viewer, ep_scope):
             continue
         if ep_scope not in cs.CORE_SCOPE_TIERS:
             if ep.name:
@@ -2484,17 +2525,24 @@ def _collect_visible_isolated_anchors(
                 card_sc, has_verified_sc = _resolve_locked_card_scope(
                     repo_root, ep, cid, card, ep_scope, sidecar_map, sidecar_ok, card_lp=card_lp
                 )
-                if has_verified_sc and eff_viewer.can_see(card_sc) and card_sc not in cs.CORE_SCOPE_TIERS:
+                if has_verified_sc and _viewer_can_see_scope(eff_viewer, card_sc) and card_sc not in cs.CORE_SCOPE_TIERS:
                     iso_card_uids.add(uid)
                     iso_cids.add(cid)
                 else:
                     non_iso_cids.add(cid)
                 continue
-            card_sc = _derive_effective_card_scope(card_meta, ep_scope, card_private=card_lp)
-            sidecar_sc = _sidecar_scope_for_card(repo_root, ep, cid, card, sidecar_map)
-            if sidecar_sc is not None:
-                card_sc = _narrow_card_scope(card_sc, sidecar_sc)
-            if eff_viewer.can_see(card_sc) and card_sc not in cs.CORE_SCOPE_TIERS:
+            card_sc = _derive_effective_card_scope(
+                card_meta,
+                ep_scope,
+                card_private=card_lp,
+                repo_root=repo_root,
+                ep=ep,
+                card_id=cid,
+                card=card,
+                sidecar_map=sidecar_map,
+                sidecar_ok=sidecar_ok,
+            )
+            if _viewer_can_see_scope(eff_viewer, card_sc) and card_sc not in cs.CORE_SCOPE_TIERS:
                 iso_card_uids.add(uid)
                 iso_cids.add(cid)
             else:
@@ -3501,11 +3549,7 @@ def _derive_effective_card_scope(
     )
     if ep_scope == _SCOPE_CONFLICT:
         return _SCOPE_CONFLICT
-    if ep_scope == cs.SCOPE_LOCAL_PRIVATE or card_meta_is_priv:
-        return cs.SCOPE_LOCAL_PRIVATE
-    c_scope = _item_scope_for_row(meta, is_private=card_private)
-    if card_private and c_scope == cs.SCOPE_PUBLIC:
-        return cs.SCOPE_LOCAL_PRIVATE
+    c_scope = _item_scope_for_row(meta, is_private=card_meta_is_priv)
     if raw_vis in ("repo_private", "tracked") and c_scope == cs.SCOPE_PUBLIC:
         c_scope = cs.SCOPE_REPO_PRIVATE
     eff_scope = _narrow_card_scope(c_scope, ep_scope)
@@ -3515,6 +3559,8 @@ def _derive_effective_card_scope(
             sidecar_sc = _sidecar_scope_for_card(repo_root, ep, eff_cid, card, eff_sidecar_map)
             if sidecar_sc is not None:
                 eff_scope = _narrow_card_scope(eff_scope, sidecar_sc)
+    if card_private and eff_scope in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
+        eff_scope = cs.SCOPE_LOCAL_PRIVATE
     return eff_scope
 
 
@@ -3846,7 +3892,7 @@ def _tool_ready(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
             viewer=eff_viewer,
             item_scope=ep_scope,
         )
-        if ep_gate == "filter_private" or not eff_viewer.can_see(ep_scope):
+        if ep_gate == "filter_private" or not _viewer_can_see_scope(eff_viewer, ep_scope):
             continue
         cards, _ = epic_mod.load_cards(ep, viewer=eff_viewer)
         valid_cards = {
@@ -3881,7 +3927,7 @@ def _tool_ready(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
                 sidecar_ok=sidecar_ok_rd,
             )
             card_is_local_priv = bool(card_private or card_scope == cs.SCOPE_LOCAL_PRIVATE)
-            if not eff_viewer.can_see(card_scope):
+            if not _viewer_can_see_scope(eff_viewer, card_scope):
                 continue
             card_gate = evaluate_mcp_resource_gate(
                 profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
@@ -4050,16 +4096,20 @@ def _tool_card_read(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, A
         card.meta, server.repo_root, epic_root=ep.root
     )
     card_scope = _derive_effective_card_scope(
-        card.meta, ep_scope, card_private=is_priv_card_lp
+        card.meta,
+        ep_scope,
+        card_private=is_priv_card_lp,
+        repo_root=server.repo_root,
+        ep=ep,
+        card_id=card_id,
+        card=card,
+        sidecar_map=sidecar_map_cr,
+        sidecar_ok=sidecar_ok_cr,
     )
     if stored_scope_from_store is not None:
         card_scope = _narrow_card_scope(card_scope, stored_scope_from_store)
     if not sidecar_ok_cr:
         card_scope = cs.SCOPE_LOCAL_PRIVATE
-    else:
-        sc_ov = _sidecar_scope_for_card(server.repo_root, ep, card_id, card, sidecar_map_cr)
-        if sc_ov is not None:
-            card_scope = _narrow_card_scope(card_scope, sc_ov)
     card_is_lp = bool(is_priv_card_lp or card_scope == cs.SCOPE_LOCAL_PRIVATE)
     priv_gate = evaluate_mcp_resource_gate(
         profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
@@ -4357,7 +4407,7 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
                     sidecar_ok=sidecar_ok_sr,
                 )
                 item_is_lp = bool(is_priv_item or item_scope == cs.SCOPE_LOCAL_PRIVATE)
-                if not eff_viewer.can_see(item_scope):
+                if not _viewer_can_see_scope(eff_viewer, item_scope):
                     continue
                 item_gate = evaluate_mcp_resource_gate(
                     profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
@@ -5175,7 +5225,7 @@ def _tool_usage_show(
             viewer=eff_viewer,
             item_scope=ep_scope,
         )
-        if ep_gate == "filter_private" or not eff_viewer.can_see(ep_scope):
+        if ep_gate == "filter_private" or not _viewer_can_see_scope(eff_viewer, ep_scope):
             raise cns_privacy.PrivacyPolicyError(
                 f"Access to private epic {ep_chk.name} usage is blocked under MCP profile={server.profile!r}"
                 + (" in multi_user mode." if sec_ctx["multi_user"] else ".")
@@ -5360,7 +5410,7 @@ def _tool_validate(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, An
         viewer=eff_viewer,
         item_scope=ep_scope,
     )
-    if ep_gate == "filter_private" or not eff_viewer.can_see(ep_scope):
+    if ep_gate == "filter_private" or not _viewer_can_see_scope(eff_viewer, ep_scope):
         raise cns_privacy.PrivacyPolicyError(
             f"Access to private epic {ep.name} validation is blocked under MCP profile={server.profile!r}"
             + (" in multi_user mode." if sec_ctx["multi_user"] else ".")
@@ -6348,7 +6398,7 @@ def _tool_claim(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
                 sidecar_ok=sidecar_ok_cl,
             )
             if claim_scope_cl != cs_cl.SCOPE_LOCAL_PRIVATE:
-                if claim_scope_cl == cs_cl.SCOPE_PUBLIC:
+                if claim_scope_cl in (cs_cl.SCOPE_PUBLIC, _SCOPE_CONFLICT):
                     claim_viewer_cl = cs_cl.ViewerContext.public_only()
                 elif claim_scope_cl == cs_cl.SCOPE_REPO_PRIVATE:
                     claim_viewer_cl = cs_cl.ViewerContext.create(
@@ -6740,7 +6790,7 @@ def _tool_orchestrator_tick(server: "EosMcpServer", args: dict[str, Any]) -> dic
             viewer=eff_viewer,
             item_scope=ep_scope,
         )
-        if ep_gate == "filter_private" or not eff_viewer.can_see(ep_scope):
+        if ep_gate == "filter_private" or not _viewer_can_see_scope(eff_viewer, ep_scope):
             raise cns_privacy.PrivacyPolicyError(
                 f"Access to private epic {ep.name} orchestrator tick is blocked under MCP profile={server.profile!r}."
             )
@@ -7145,7 +7195,7 @@ def _tool_check_pr_proof(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
             viewer=eff_viewer,
             item_scope=c_scope,
         )
-        if (gate == "filter_private" and is_priv) or not eff_viewer.can_see(c_scope):
+        if (gate == "filter_private" and is_priv) or not _viewer_can_see_scope(eff_viewer, c_scope):
             redacted_card_indices.add(idx)
             if c.get("id"):
                 redacted_card_ids.add(str(c["id"]))
@@ -7404,7 +7454,7 @@ def _read_resource_decisions(
             private_epic_ids=private_epic_names,
             private_rel_prefixes=private_rel_prefixes,
         )
-        if not eff_viewer.can_see(ep_scope):
+        if not _viewer_can_see_scope(eff_viewer, ep_scope):
             continue
         dec_path = ep.eos / "DECISIONS.md"
         if not dec_path.is_file():
@@ -7459,7 +7509,7 @@ def _read_resource_decisions(
                 viewer=eff_viewer,
                 item_scope=dec_scope,
             )
-            if gate == "filter_private" or not eff_viewer.can_see(dec_scope) or not eff_viewer.can_see(ep_scope):
+            if gate == "filter_private" or not _viewer_can_see_scope(eff_viewer, dec_scope) or not _viewer_can_see_scope(eff_viewer, ep_scope):
                 continue
 
             d_by = str(dec.fields.get("by") or "").strip()
@@ -7682,7 +7732,7 @@ def _read_resource_proof_packets(
             viewer=eff_viewer,
             item_scope=card_scope,
         )
-        if gate == "filter_private" or not eff_viewer.can_see(card_scope):
+        if gate == "filter_private" or not _viewer_can_see_scope(eff_viewer, card_scope):
             continue
 
         row = dict(raw_c)
@@ -7829,7 +7879,7 @@ def _read_resource_active_scope(
                 viewer=eff_viewer,
                 item_scope=card_scope,
             )
-            if gate == "filter_private" or not eff_viewer.can_see(card_scope):
+            if gate == "filter_private" or not _viewer_can_see_scope(eff_viewer, card_scope):
                 continue
 
             owns = [
@@ -7907,7 +7957,7 @@ def _read_resource_active_scope(
             viewer=eff_viewer,
             item_scope=eff_res_scope,
         )
-        if gate == "filter_private" or not eff_viewer.can_see(eff_res_scope):
+        if gate == "filter_private" or not _viewer_can_see_scope(eff_viewer, eff_res_scope):
             continue
 
         r_author = str(rec.get("user") or rec.get("agent") or "")
@@ -8356,7 +8406,7 @@ def _tool_worktree_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[
             item_scope=card_scope_wt,
         )
         try:
-            can_see_card_wt = bool(eff_viewer.can_see(card_scope_wt)) and (
+            can_see_card_wt = _viewer_can_see_scope(eff_viewer, card_scope_wt) and (
                 not card_is_lp_wt or bool(eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE))
             )
         except ValueError:
@@ -9057,7 +9107,7 @@ def _tool_worktree_gc(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
             item_scope=_sc_m,
         )
         try:
-            _can_see_m = bool(eff_viewer.can_see(_sc_m)) and (
+            _can_see_m = _viewer_can_see_scope(eff_viewer, _sc_m) and (
                 not _is_lp_m or bool(eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE))
             )
         except ValueError:
@@ -9554,7 +9604,7 @@ def _tool_autopilot_report(server: "EosMcpServer", args: dict[str, Any]) -> dict
             ep_obj, _ = _resolve_epic_and_card(server.repo_root, epic_arg, viewer=eff_viewer_rep)
             _ep_p_ap, ep_sc_ap = _epic_scope_info(server.repo_root, ep_obj)
             if (exclude_private and cns_privacy.is_epic_in_private_stream(server.repo_root, ep_obj.root)) or (
-                not eff_viewer_rep.can_see(ep_sc_ap)
+                not _viewer_can_see_scope(eff_viewer_rep, ep_sc_ap)
             ):
                 raise cns_privacy.PrivacyPolicyError(
                     f"Epic {ep_obj.name!r} is outside caller scope and cannot be inspected",
@@ -10039,7 +10089,7 @@ def _resolve_reflex_epic_scope(
                     decision="deny_private_epic",
                 )
             _mp_p, mp_sc = _epic_scope_info(server.repo_root, matched_priv)
-            if not eff_viewer.can_see(mp_sc):
+            if not _viewer_can_see_scope(eff_viewer, mp_sc):
                 raise cns_privacy.PrivacyPolicyError(
                     f"Epic {epic_arg!r} is outside caller scope and cannot be inspected",
                     decision="deny_private_epic",
@@ -10077,7 +10127,7 @@ def _resolve_reflex_epic_scope(
         sidecar_map=sc_map_rx,
         sidecar_ok=sc_ok_rx,
     )
-    if not eff_viewer.can_see(ep_sc_rx):
+    if not _viewer_can_see_scope(eff_viewer, ep_sc_rx):
         raise cns_privacy.PrivacyPolicyError(
             f"Epic {ep.name!r} is outside caller scope and cannot be inspected",
             decision="deny_private_epic",
