@@ -3673,7 +3673,8 @@ def _collect_autopilot_dry_run_payload(
             once=True,
             profile_name=profile_name or "basic",
             max_workers=max_workers,
-            exclude_private=excl_priv,
+            exclude_private=bool(exclude_private is True),
+            viewer=_eff_v,
         )
         out = dict(res)
         out["repo_id"] = ctx.repo_id
@@ -7899,16 +7900,27 @@ def create_live_server(
     def _is_path_in_private_scope(
         target_ctx: _RepoContext,
         resolved_doc: Path,
+        *,
+        viewer: Any = None,
     ) -> bool:
-        """Fail-closed check whether ``resolved_doc`` falls under any private stream, epic, or card."""
+        """Fail-closed check whether ``resolved_doc`` is outside ``viewer``'s scope (or non-public when ``viewer is None``)."""
         try:
             res_doc = resolved_doc.resolve()
         except OSError:
             return True
         try:
+            eff_viewer: Any = None
+            if viewer is not None:
+                eff_viewer, _ = target_ctx._resolve_eff_viewer(viewer)
+                import cns_storage_git as _site_storage_git  # noqa: PLC0415
+                doc_eff_scope = "public"
             policy = cns_privacy.load_privacy_policy(target_ctx.repo_root)
             if cns_privacy._is_under_private_storage(res_doc, target_ctx.repo_root, policy):
-                return True
+                if eff_viewer is None:
+                    return True
+                doc_eff_scope = _site_storage_git._more_restrictive_scope(doc_eff_scope, "local_private")
+                if not eff_viewer.can_see(doc_eff_scope):
+                    return True
             scfg = cns_config.load_streams_config(
                 base_config_path=target_ctx.config_path,
                 extra_config_path=target_ctx.extra_streams_path,
@@ -7954,47 +7966,115 @@ def create_live_server(
                     except OSError:
                         return True
                     if res_doc == priv_res or res_doc.is_relative_to(priv_res):
-                        return True
+                        if eff_viewer is None:
+                            return True
+                        st_is_lp = bool(st_entry.get("private")) or st_vis in ("private", "local_private")
+                        st_is_rp = st_vis in ("repo_private", "tracked")
+                        st_scope = streams._derive_item_scope_id(
+                            explicit_scope=st_scope_raw or None,
+                            visibility=st_vis or None,
+                            is_private=st_is_lp,
+                        )
+                        if st_is_lp and st_scope in ("public", "repo_private"):
+                            st_scope = "local_private"
+                        elif st_is_rp and st_scope == "public":
+                            st_scope = "repo_private"
+                        doc_eff_scope = _site_storage_git._more_restrictive_scope(doc_eff_scope, st_scope)
+                        if not eff_viewer.can_see(doc_eff_scope):
+                            return True
 
             # Check nearest owning epic directory up to repo_root
             repo_res = target_ctx.repo_root.resolve()
             cur = res_doc if res_doc.is_dir() else res_doc.parent
             while cur.is_relative_to(repo_res):
                 epic_md = cns_config.resolve_epic_meta_dir(cur) / "EPIC.md"
-                if epic_md.is_file():
+                if epic_md.is_file() or epic_md.is_symlink():
                     if (
-                        cns_privacy.is_epic_in_private_stream(target_ctx.repo_root, cur)
+                        epic_md.is_symlink()
+                        or cns_privacy.is_epic_in_private_stream(target_ctx.repo_root, cur)
                         or cns_control._is_private_epic_dir(target_ctx.repo_root, cur)
                     ):
-                        return True
-                    ep_fm, _ = cns_privacy._split_card_front_matter(epic_md)
-                    ep_is_priv_doc, ep_scope = _resolve_epic_stream_scope(
-                        target_ctx.repo_root, cur, ep_fm, configured_streams=cfg_streams
-                    )
-                    if ep_is_priv_doc or ep_scope != "public":
-                        return True
+                        if eff_viewer is None:
+                            return True
+                        doc_eff_scope = _site_storage_git._more_restrictive_scope(doc_eff_scope, "local_private")
+                        if not eff_viewer.can_see(doc_eff_scope):
+                            return True
+                    else:
+                        ep_fm, _ = cns_privacy._split_card_front_matter(epic_md)
+                        ep_is_priv_doc, ep_scope = _resolve_epic_stream_scope(
+                            target_ctx.repo_root, cur, ep_fm, configured_streams=cfg_streams
+                        )
+                        if ep_is_priv_doc or ep_scope != "public":
+                            if eff_viewer is None:
+                                return True
+                            if ep_is_priv_doc:
+                                ep_scope = "local_private"
+                            doc_eff_scope = _site_storage_git._more_restrictive_scope(doc_eff_scope, ep_scope)
+                            if not eff_viewer.can_see(doc_eff_scope):
+                                return True
                     break
                 if cur == repo_res:
                     break
                 cur = cur.parent
 
-            if res_doc.is_file() and res_doc.suffix.lower() == ".md":
-                if _is_private_visibility_card_file(res_doc, include_repo_private=True):
+            if (res_doc.is_file() or res_doc.is_symlink()) and res_doc.suffix.lower() == ".md":
+                if res_doc.is_symlink():
                     return True
-                fm, _ = cns_privacy._split_card_front_matter(res_doc)
-                doc_scope = streams._derive_item_scope_id(
-                    explicit_scope=fm.get("scope_id"),
-                    visibility=fm.get("visibility"),
-                    is_private=bool(fm.get("private") or fm.get("is_private")),
-                )
-                if doc_scope != "public":
-                    return True
-                if streams._is_epic_meta_private(fm) or cns_privacy.card_matches_private_policy(
-                    card_meta=fm,
-                    policy=policy,
-                    repo_root=target_ctx.repo_root,
-                ):
-                    return True
+                if eff_viewer is None:
+                    if _is_private_visibility_card_file(res_doc, include_repo_private=True):
+                        return True
+                    fm, _ = cns_privacy._split_card_front_matter(res_doc)
+                    doc_scope = streams._derive_item_scope_id(
+                        explicit_scope=fm.get("scope_id"),
+                        visibility=fm.get("visibility"),
+                        is_private=bool(fm.get("private") or fm.get("is_private")),
+                    )
+                    if doc_scope != "public":
+                        return True
+                    if streams._is_epic_meta_private(fm) or cns_privacy.card_matches_private_policy(
+                        card_meta=fm,
+                        policy=policy,
+                        repo_root=target_ctx.repo_root,
+                    ):
+                        return True
+                else:
+                    fm, _ = cns_privacy._split_card_front_matter(res_doc)
+                    if not isinstance(fm, dict):
+                        return True
+                    file_is_lp = bool(
+                        streams._is_epic_meta_private(fm)
+                        or cns_privacy.card_has_local_private_policy(fm, target_ctx.repo_root, policy=policy)
+                    )
+                    file_scope = streams._derive_item_scope_id(
+                        explicit_scope=fm.get("scope_id"),
+                        visibility=fm.get("visibility"),
+                        is_private=file_is_lp,
+                    )
+                    if _is_private_visibility_card_file(res_doc, include_repo_private=False) and file_scope in ("public", "repo_private"):
+                        file_scope = "local_private"
+                    if cns_privacy.card_matches_private_policy(
+                        card_meta=fm,
+                        policy=policy,
+                        repo_root=target_ctx.repo_root,
+                    ) and file_scope == "public":
+                        file_scope = "local_private" if file_is_lp else "repo_private"
+                    doc_eff_scope = _site_storage_git._more_restrictive_scope(doc_eff_scope, file_scope)
+                    if not eff_viewer.can_see(doc_eff_scope):
+                        return True
+
+            if eff_viewer is not None:
+                if res_doc.is_relative_to(repo_res):
+                    sidecar_p = repo_res / ".cns-local" / "storage_scopes_default.json"
+                    if sidecar_p.is_file() and not sidecar_p.is_symlink():
+                        rel_posix = res_doc.relative_to(repo_res).as_posix()
+                        sc_store = _site_storage_git.GitPlainStore(repo_res)
+                        with sc_store._lock:
+                            sc_rec = sc_store._load_scope_map_locked().get(rel_posix)
+                        if sc_rec:
+                            doc_eff_scope = _site_storage_git._more_restrictive_scope(
+                                doc_eff_scope, _site_storage_git.normalize_scope_id(sc_rec)
+                            )
+                return not eff_viewer.can_see(doc_eff_scope)
         except Exception:  # noqa: BLE001 — fail closed on privacy config/parse errors
             return True
         return False
@@ -8005,8 +8085,14 @@ def create_live_server(
         card_id: str,
         *,
         exclude_private: bool | None = None,
+        viewer: Any = None,
     ) -> str | None:
-        eff_excl = target_ctx.exclude_private if exclude_private is None else bool(exclude_private)
+        eff_viewer: Any = None
+        if viewer is not None:
+            eff_viewer, eff_bin_excl = target_ctx._resolve_eff_viewer(viewer)
+            eff_excl = bool(eff_bin_excl if exclude_private is None else (exclude_private or eff_bin_excl))
+        else:
+            eff_excl = target_ctx.exclude_private if exclude_private is None else bool(exclude_private)
         if not eff_excl:
             return None
         clean_epic = str(epic_id or "").strip()
@@ -8021,7 +8107,9 @@ def create_live_server(
             card_part = card_part.strip()
             if not ep_part or not card_part:
                 return "Access to private card refused."
-            card_reason = _card_access_forbidden_reason(target_ctx, ep_part, card_part)
+            card_reason = _card_access_forbidden_reason(
+                target_ctx, ep_part, card_part, exclude_private=exclude_private, viewer=eff_viewer
+            )
             if card_reason:
                 return card_reason
             if not clean_epic:
@@ -8035,60 +8123,70 @@ def create_live_server(
         tok_epic_cf = tok_epic.casefold()
         norm_ep_cf = norm_ep.casefold()
         clean_card_cf = clean_card.casefold()
-        try:
-            priv_scope = streams.collect_private_board_scope(target_ctx.repo_root)
-            priv_epics_cf = {
-                str(e).strip().casefold()
-                for e in (priv_scope.get("priv_epic_names") or ())
-                if str(e).strip()
-            }
-            priv_rels_cf = set()
-            for _p in (priv_scope.get("priv_rel_paths") or ()):
-                _s = str(_p).strip().replace("\\", "/").lstrip("/")
-                while _s.startswith("./"):
-                    _s = _s[2:]
-                _s = _s.rstrip("/").casefold()
-                if _s:
-                    priv_rels_cf.add(_s)
-            priv_uids_cf = {
-                str(u).strip().casefold()
-                for u in (priv_scope.get("priv_card_uids") or ())
-                if str(u).strip()
-            }
-            priv_cids_cf = {
-                str(c).strip().casefold()
-                for c in (priv_scope.get("priv_card_ids") or ())
-                if str(c).strip()
-            }
-            if clean_epic:
-                if (
-                    clean_epic_cf in priv_epics_cf
-                    or (tok_epic_cf and tok_epic_cf in priv_epics_cf)
-                    or (
-                        norm_ep_cf
-                        and any(
-                            norm_ep_cf == rel_p or norm_ep_cf.startswith(rel_p + "/")
-                            for rel_p in priv_rels_cf
+
+        def _check_binary_priv_scope() -> str | None:
+            try:
+                priv_scope = streams.collect_private_board_scope(target_ctx.repo_root)
+                priv_epics_cf = {
+                    str(e).strip().casefold()
+                    for e in (priv_scope.get("priv_epic_names") or ())
+                    if str(e).strip()
+                }
+                priv_rels_cf = set()
+                for _p in (priv_scope.get("priv_rel_paths") or ()):
+                    _s = str(_p).strip().replace("\\", "/").lstrip("/")
+                    while _s.startswith("./"):
+                        _s = _s[2:]
+                    _s = _s.rstrip("/").casefold()
+                    if _s:
+                        priv_rels_cf.add(_s)
+                priv_uids_cf = {
+                    str(u).strip().casefold()
+                    for u in (priv_scope.get("priv_card_uids") or ())
+                    if str(u).strip()
+                }
+                priv_cids_cf = {
+                    str(c).strip().casefold()
+                    for c in (priv_scope.get("priv_card_ids") or ())
+                    if str(c).strip()
+                }
+                if clean_epic:
+                    if (
+                        clean_epic_cf in priv_epics_cf
+                        or (tok_epic_cf and tok_epic_cf in priv_epics_cf)
+                        or (
+                            norm_ep_cf
+                            and any(
+                                norm_ep_cf == rel_p or norm_ep_cf.startswith(rel_p + "/")
+                                for rel_p in priv_rels_cf
+                            )
                         )
-                    )
-                ):
-                    return "Access to private stream card refused."
-            if clean_card:
-                if clean_card_cf in priv_uids_cf:
-                    return "Access to private card refused."
-                if tok_epic_cf and f"{tok_epic_cf}/{clean_card_cf}" in priv_uids_cf:
-                    return "Access to private card refused."
-                if clean_epic_cf and f"{clean_epic_cf}/{clean_card_cf}" in priv_uids_cf:
-                    return "Access to private card refused."
-                if not clean_epic and clean_card_cf in priv_cids_cf:
-                    return "Access to private card refused."
-        except Exception:  # noqa: BLE001 — fail closed on privacy scope errors
-            return "Access to private card refused."
+                    ):
+                        return "Access to private stream card refused."
+                if clean_card:
+                    if clean_card_cf in priv_uids_cf:
+                        return "Access to private card refused."
+                    if tok_epic_cf and f"{tok_epic_cf}/{clean_card_cf}" in priv_uids_cf:
+                        return "Access to private card refused."
+                    if clean_epic_cf and f"{clean_epic_cf}/{clean_card_cf}" in priv_uids_cf:
+                        return "Access to private card refused."
+                    if not clean_epic and clean_card_cf in priv_cids_cf:
+                        return "Access to private card refused."
+            except Exception:  # noqa: BLE001 — fail closed on privacy scope errors
+                return "Access to private card refused."
+            return None
+
+        if eff_viewer is None:
+            bin_reason = _check_binary_priv_scope()
+            if bin_reason:
+                return bin_reason
         if not clean_epic:
+            if eff_viewer is not None:
+                return _check_binary_priv_scope()
             return None
         ep_obj = None
         try:
-            snap_hint = target_ctx.get_snapshot(force=False, lite=True)
+            snap_hint = target_ctx.get_snapshot(force=False, lite=True, viewer=eff_viewer) if eff_viewer is not None else target_ctx.get_snapshot(force=False, lite=True)
             ep_obj = cns_control._resolve_epic_including_private(
                 target_ctx.repo_root, tok_epic or clean_epic, epic_mod, snapshot=snap_hint
             )
@@ -8106,8 +8204,24 @@ def create_live_server(
             except Exception:  # noqa: BLE001
                 ep_obj = None
         if ep_obj is None:
+            if eff_viewer is not None:
+                return _check_binary_priv_scope()
             return None
         ep_res = ep_obj.root.resolve()
+        if eff_viewer is not None:
+            if _is_path_in_private_scope(target_ctx, ep_res, viewer=eff_viewer):
+                return "Access to private stream card refused."
+            if clean_card:
+                if any(ch in clean_card for ch in ("/", "\\", "..", "\x00")):
+                    return "Access to private card refused."
+                meta_dir = cns_config.resolve_epic_meta_dir(ep_obj.root)
+                for sub_dir in (ep_obj.work, meta_dir / "archive", meta_dir / "trash"):
+                    card_file = (sub_dir / f"{clean_card}.md").resolve()
+                    if not card_file.is_relative_to(ep_res) or _is_path_in_private_scope(
+                        target_ctx, card_file, viewer=eff_viewer
+                    ):
+                        return "Access to private card refused."
+            return None
         if _is_path_in_private_scope(target_ctx, ep_res) or cns_privacy.is_epic_in_private_stream(target_ctx.repo_root, ep_res):
             return "Access to private stream card refused."
         if clean_card:
@@ -8138,7 +8252,10 @@ def create_live_server(
         for ep in epics:
             if eff_excl:
                 try:
-                    if cns_privacy.is_epic_in_private_stream(target_ctx.repo_root, ep.root) or _is_path_in_private_scope(target_ctx, ep.root.resolve()):
+                    if (
+                        (not _eff_v_cl.can_see("local_private") and cns_privacy.is_epic_in_private_stream(target_ctx.repo_root, ep.root))
+                        or _is_path_in_private_scope(target_ctx, ep.root.resolve(), viewer=_eff_v_cl)
+                    ):
                         continue
                 except Exception:  # noqa: BLE001 — fail closed on privacy checks
                     continue
@@ -8150,7 +8267,10 @@ def create_live_server(
                 if not isinstance(row, dict):
                     continue
                 cid = str(row.get("id") or "").strip()
-                if eff_excl and (bool(row.get("is_private")) or _card_access_forbidden_reason(target_ctx, ep.name, cid, exclude_private=eff_excl)):
+                if eff_excl and (
+                    (bool(row.get("is_private")) and not _eff_v_cl.can_see("local_private"))
+                    or _card_access_forbidden_reason(target_ctx, ep.name, cid, exclude_private=eff_excl, viewer=_eff_v_cl)
+                ):
                     continue
                 item = dict(row)
                 item["epic_id"] = ep.name
@@ -8164,7 +8284,10 @@ def create_live_server(
                 if not isinstance(row, dict):
                     continue
                 cid = str(row.get("id") or "").strip()
-                if eff_excl and (bool(row.get("is_private")) or _card_access_forbidden_reason(target_ctx, ep.name, cid, exclude_private=eff_excl)):
+                if eff_excl and (
+                    (bool(row.get("is_private")) and not _eff_v_cl.can_see("local_private"))
+                    or _card_access_forbidden_reason(target_ctx, ep.name, cid, exclude_private=eff_excl, viewer=_eff_v_cl)
+                ):
                     continue
                 item = dict(row)
                 item["epic_id"] = ep.name
@@ -9325,7 +9448,7 @@ def create_live_server(
                         vary=_SCOPE_VARY_HEADERS,
                     )
                     return
-                if req_exclude_private and _is_path_in_private_scope(ctx, resolved_doc):
+                if req_exclude_private and _is_path_in_private_scope(ctx, resolved_doc, viewer=req_viewer):
                     self._send_json(
                         403,
                         {"error": "forbidden_path", "message": "Access to private stream or card document refused."},
@@ -9787,7 +9910,7 @@ def create_live_server(
                         vary=_SCOPE_VARY_HEADERS,
                     )
                     return
-                priv_reason = _card_access_forbidden_reason(target_ctx, epic_id, card_id, exclude_private=req_excl)
+                priv_reason = _card_access_forbidden_reason(target_ctx, epic_id, card_id, exclude_private=req_excl, viewer=req_viewer)
                 if priv_reason:
                     self._send_json(
                         403,
@@ -10092,7 +10215,7 @@ def create_live_server(
                             continue
                         w_ep = str(w.get("epic_id") or "")
                         w_cid = str(w.get("card_id") or "")
-                        if (w_ep or w_cid) and _card_access_forbidden_reason(target_ctx, w_ep, w_cid, exclude_private=True):
+                        if (w_ep or w_cid) and _card_access_forbidden_reason(target_ctx, w_ep, w_cid, exclude_private=True, viewer=_req_viewer):
                             continue
                         safe_wts.append(w)
                     payload["worktrees"] = safe_wts
@@ -10110,7 +10233,7 @@ def create_live_server(
                 resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
                 if resolved is None:
                     return
-                _req_viewer, req_excl = resolved
+                req_viewer, req_excl = resolved
                 epic_id = (qs.get("epic") or qs.get("epic_id") or [""])[0].strip()
                 card_id = (qs.get("card") or qs.get("card_id") or [""])[0].strip()
                 if not epic_id or not card_id:
@@ -10129,7 +10252,7 @@ def create_live_server(
                         vary=_SCOPE_VARY_HEADERS,
                     )
                     return
-                priv_reason = _card_access_forbidden_reason(target_ctx, epic_id, card_id, exclude_private=req_excl)
+                priv_reason = _card_access_forbidden_reason(target_ctx, epic_id, card_id, exclude_private=req_excl, viewer=req_viewer)
                 if priv_reason:
                     self._send_json(
                         403,
@@ -10371,7 +10494,7 @@ def create_live_server(
                             continue
                         if "/" in c_uid:
                             c_ep, c_id = c_uid.split("/", 1)
-                            if _card_access_forbidden_reason(target_ctx, c_ep, c_id, exclude_private=True):
+                            if _card_access_forbidden_reason(target_ctx, c_ep, c_id, exclude_private=True, viewer=_req_viewer):
                                 continue
                     clean_rep = dict(rep)
                     clean_rep.pop("report_path", None)
@@ -10492,13 +10615,15 @@ def create_live_server(
                             vary=_SCOPE_VARY_HEADERS,
                         )
                         return
+                raw_ep_dr = (qs.get("exclude_private") or [""])[0].strip().lower()
+                explicit_ep_dr = True if (target_ctx.exclude_private or raw_ep_dr in ("1", "true", "yes", "on")) else None
                 try:
                     dr_payload = _collect_autopilot_dry_run_payload(
                         target_ctx,
                         epic_id=epic_arg,
                         profile_name=profile_arg,
                         max_workers=mw_val,
-                        exclude_private=req_excl,
+                        exclude_private=explicit_ep_dr,
                         viewer=req_viewer,
                     )
                 except Exception as exc:  # noqa: BLE001
