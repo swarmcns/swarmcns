@@ -894,10 +894,23 @@ def compile_replay_bundle(
         is_ops_ep = ep_cat == "ops" or ep_stream_id.lower() == "ops"
         ep_vis = "private" if is_priv_ep else ("ops" if is_ops_ep else "public")
         ep_mod_t = "ops" if is_ops_ep else "core"
+        is_ep_lp = (
+            cns_privacy.is_epic_in_private_stream(resolved_root, ep_dir)
+            or ep_vis_raw in ("private", "local_private")
+            or bool(ep_fm.get("private"))
+            or cns_privacy.card_has_local_private_policy(
+                ep_fm,
+                resolved_root,
+                epic_root=ep_dir,
+                stream_id=ep_stream_id or None,
+                stream_category=ep_cat or None,
+                policy=policy,
+            )
+        )
         ep_scope_id = streams._derive_item_scope_id(
             explicit_scope=ep_fm.get("scope_id"),
-            visibility=ep_vis_raw or ("private" if is_priv_ep else "public"),
-            is_private=bool(is_priv_ep),
+            visibility=ep_vis_raw or ("local_private" if is_ep_lp else "public"),
+            is_private=is_ep_lp,
         )
         if evaluate_replay_export_filter(
             ep_vis, "card_transition", ep_mod_t, bool(include_cost), viewer=eff_viewer, scope_id=ep_scope_id
@@ -939,14 +952,29 @@ def compile_replay_bundle(
                     policy=policy,
                 )
             )
+            c_is_lp = bool(
+                is_ep_lp
+                or cns_privacy.card_has_local_private_policy(
+                    card.meta,
+                    resolved_root,
+                    epic_root=ep_dir,
+                    stream_id=c_stream or None,
+                    stream_category=c_cat or None,
+                    policy=policy,
+                )
+            )
             c_ops = c_cat == "ops" or c_stream == "ops" or card.stage.upper() == "CRM"
             c_stream_vis = "private" if c_priv else ("ops" if c_ops else "public")
             c_mod_t = "ops" if c_ops else "core"
             c_scope_id = streams._derive_item_scope_id(
                 explicit_scope=card.meta.get("scope_id"),
-                visibility=c_vis_raw or ("private" if c_priv else "public"),
-                is_private=bool(c_priv),
+                visibility=c_vis_raw or ("local_private" if c_is_lp else "public"),
+                is_private=c_is_lp,
             )
+            if c_scope_id == "public" and ep_scope_id != "public":
+                c_scope_id = ep_scope_id
+            elif c_scope_id == "repo_private" and ep_scope_id not in ("public", "repo_private"):
+                c_scope_id = ep_scope_id
 
             if evaluate_replay_export_filter(
                 c_stream_vis, "card_transition", c_mod_t, bool(include_cost), viewer=eff_viewer, scope_id=c_scope_id

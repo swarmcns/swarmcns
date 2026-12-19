@@ -1238,16 +1238,20 @@ def run_bulk_card_operation(
                 or c_vis_raw is True
                 or c_vis_norm in ("private", "local_private")
             )
+            c_is_lp = bool(
+                ep_scope == cs.SCOPE_LOCAL_PRIVATE
+                or cns_privacy.card_has_local_private_policy(
+                    c_meta, root, epic_root=ep.root, policy=policy
+                )
+            )
             derived_scope = _cns_streams._derive_item_scope_id(
                 explicit_scope=c_scope or None,
                 visibility=card.opt("visibility"),
-                is_private=bool(c_is_priv or c_meta_is_priv),
+                is_private=c_is_lp,
             )
-            if c_meta_is_priv and derived_scope in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
+            if c_is_lp and derived_scope in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
                 derived_scope = cs.SCOPE_LOCAL_PRIVATE
             elif ep_scope == cs.SCOPE_LOCAL_PRIVATE:
-                derived_scope = cs.SCOPE_LOCAL_PRIVATE
-            elif c_is_priv and derived_scope == cs.SCOPE_PUBLIC:
                 derived_scope = cs.SCOPE_LOCAL_PRIVATE
             elif c_vis_norm in ("repo_private", "tracked") and derived_scope == cs.SCOPE_PUBLIC:
                 derived_scope = cs.SCOPE_REPO_PRIVATE

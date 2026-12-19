@@ -3280,6 +3280,8 @@ def _collect_repo_snapshot_impl(
             visibility=epic_meta.get("visibility") or stream_visibility,
             is_private=bool(eff_is_private),
         )
+        if stream_visibility == "repo_private" and ep_scope_id == cs.SCOPE_PUBLIC:
+            ep_scope_id = cs.SCOPE_REPO_PRIVATE
         if not eff_viewer.can_see(ep_scope_id):
             return 0
 
@@ -3293,15 +3295,24 @@ def _collect_repo_snapshot_impl(
             if not c.error and getattr(c, "read_state", "readable") == "readable"
         }
         excluded_private_cids: set[str] = set()
+        card_scopes_by_cid: dict[str, str] = {}
         for cid, c in list(valid_cards.items()):
-            c_priv = bool(eff_is_private) or _card_matches_private_policy(
-                c, privacy_policy, root, cns_priv_mod=_eos_priv
+            c_lp = bool(eff_is_private) or _eos_priv.card_has_local_private_policy(
+                getattr(c, "meta", None),
+                root,
+                epic_root=resolved,
+                policy=privacy_policy,
             )
             c_scope_id = _derive_item_scope_id(
                 explicit_scope=c.meta.get("scope_id"),
-                visibility=c.meta.get("visibility") or ("local_private" if c_priv else stream_visibility),
-                is_private=c_priv,
+                visibility=c.meta.get("visibility") or ("local_private" if c_lp else stream_visibility),
+                is_private=c_lp,
             )
+            if c_scope_id == cs.SCOPE_PUBLIC and ep_scope_id != cs.SCOPE_PUBLIC:
+                c_scope_id = ep_scope_id
+            elif c_scope_id == cs.SCOPE_REPO_PRIVATE and ep_scope_id not in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
+                c_scope_id = ep_scope_id
+            card_scopes_by_cid[cid] = c_scope_id
             if not eff_viewer.can_see(c_scope_id):
                 excluded_private_cids.add(cid)
         if excluded_private_cids:
@@ -3758,6 +3769,7 @@ def _collect_repo_snapshot_impl(
                 "category": category,
                 "visibility": card_visibility,
                 "private": item_private,
+                "scope_id": card_scopes_by_cid.get(cid, ep_scope_id),
                 "title": card.title,
                 "status": card.status,
                 "effective_status": effective_status,
@@ -4058,6 +4070,7 @@ def _collect_repo_snapshot_impl(
             "category": category,
             "visibility": epic_visibility,
             "private": eff_is_private,
+            "scope_id": ep_scope_id,
             "path": str(resolved),
             "rel_path": _rel_display(resolved, root),
             "last_checkpoint": last_cp,

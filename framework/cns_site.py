@@ -3305,23 +3305,34 @@ def _collect_orchestration_snapshot(
                     or str(card.opt("stream") or "").strip().lower() == "private"
                     or cns_privacy.card_matches_private_policy(card_meta=c_meta, repo_root=root)
                 )
+                c_is_lp = bool(
+                    ep_is_priv
+                    or ep_scope == "local_private"
+                    or cns_privacy.card_has_local_private_policy(
+                        c_meta, root, epic_root=ep.root
+                    )
+                )
                 raw_c_scope = str(c_meta.get("scope_id") or "").strip()
                 if raw_c_scope:
                     c_scope = streams._derive_item_scope_id(
                         explicit_scope=raw_c_scope,
                         visibility=vis,
-                        is_private=c_is_priv,
+                        is_private=c_is_lp,
                     )
                 else:
                     c_scope = streams._derive_item_scope_id(
                         visibility=vis,
-                        is_private=c_is_priv,
+                        is_private=c_is_lp,
                     )
                     if c_scope == "public" and ep_scope != "public":
                         c_scope = ep_scope
+                if c_scope == "public" and ep_scope != "public":
+                    c_scope = ep_scope
+                elif c_scope == "repo_private" and ep_scope not in ("public", "repo_private"):
+                    c_scope = ep_scope
                 if not eff_viewer.can_see(c_scope):
                     continue
-                if eff_exclude_private and c_is_priv:
+                if (bool(exclude_private) and c_is_priv) or (eff_exclude_private and c_is_lp):
                     continue
                 c_persona = str(card.opt("persona") or "").strip()
                 c_team = str(card.opt("team") or "").strip()
@@ -3681,23 +3692,34 @@ def _collect_autopilot_dry_run_payload(
                         or rc_meta.get("is_private") is True
                         or cns_privacy.card_matches_private_policy(card_meta=rc_meta, repo_root=ctx.repo_root)
                     )
+                    rc_is_lp = bool(
+                        ep_is_priv
+                        or ep_scope == "local_private"
+                        or cns_privacy.card_has_local_private_policy(
+                            rc_meta, ctx.repo_root, epic_root=ep.root
+                        )
+                    )
                     raw_rc_scope = str(rc_meta.get("scope_id") or "").strip()
                     if raw_rc_scope:
                         rc_scope = streams._derive_item_scope_id(
                             explicit_scope=raw_rc_scope,
                             visibility=rc_vis,
-                            is_private=rc_is_priv,
+                            is_private=rc_is_lp,
                         )
                     else:
                         rc_scope = streams._derive_item_scope_id(
                             visibility=rc_vis,
-                            is_private=rc_is_priv,
+                            is_private=rc_is_lp,
                         )
                         if rc_scope == "public" and ep_scope != "public":
                             rc_scope = ep_scope
+                    if rc_scope == "public" and ep_scope != "public":
+                        rc_scope = ep_scope
+                    elif rc_scope == "repo_private" and ep_scope not in ("public", "repo_private"):
+                        rc_scope = ep_scope
                     if not _eff_v.can_see(rc_scope):
                         continue
-                    if excl_priv and rc_is_priv:
+                    if (exclude_private is True and rc_is_priv) or (excl_priv and rc_is_lp):
                         continue
                     ready_items.append({"card_uid": f"{ep.name}/{rc.id}", "outcome": "ready_preview", "reason": "autopilot_module_not_installed"})
         except Exception:  # noqa: BLE001

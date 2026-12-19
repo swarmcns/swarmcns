@@ -1951,31 +1951,9 @@ def _card_has_local_private_policy(
     epic_root: Path | None = None,
 ) -> bool:
     """Return True when card metadata triggers a local_private policy rule (not merely repo_private or mount:*)."""
-    meta = card_meta if isinstance(card_meta, Mapping) else {}
-    if _is_truthy_private_flag(meta.get("private")) or _is_truthy_private_flag(meta.get("is_private")):
-        return True
-    raw_vis_val = meta.get("visibility")
-    vis_low = "private" if raw_vis_val is True else str(raw_vis_val or "").strip().lower()
-    if vis_low in ("private", "local_private", "true", "yes", "1"):
-        return True
-    raw_sc = str(meta.get("scope_id") or "").strip().lower()
-    if raw_sc in ("local_private", "private"):
-        return True
-    try:
-        if epic_root is not None and cns_privacy.is_epic_in_private_stream(repo_root, epic_root):
-            return True
-        reasons = cns_privacy._explain_private_policy_match(card_meta=dict(meta), repo_root=repo_root)
-    except Exception:  # noqa: BLE001 — fail closed on privacy check errors
-        return True
-    for r in reasons:
-        if r.startswith("scope_id is non-public ("):
-            continue
-        if "visibility 'repo_private' is blocked in" in r:
-            continue
-        if "scope_id 'repo_private' is blocked in" in r:
-            continue
-        return True
-    return False
+    return cns_privacy.card_has_local_private_policy(
+        card_meta, repo_root, epic_root=epic_root
+    )
 
 
 def _item_scope_for_row(
@@ -2044,8 +2022,30 @@ def _epic_scope_info(
         return (True, cs.SCOPE_LOCAL_PRIVATE)
     if in_local_dir:
         return (True, cs.SCOPE_LOCAL_PRIVATE)
+    stream_vis: str | None = None
+    stream_is_local_priv = False
+    try:
+        configured_streams = cns_privacy._load_all_configured_streams(repo_root)
+        owning_stream = cns_privacy._resolve_stream_for_epic(
+            ep_root.resolve(), repo_root.resolve(), configured_streams
+        )
+    except Exception:  # noqa: BLE001 — fail closed on stream resolution errors
+        return (True, cs.SCOPE_LOCAL_PRIVATE)
+    if owning_stream is not None:
+        raw_sv = owning_stream.get("_normalized_visibility") or owning_stream.get("visibility")
+        if raw_sv is not None:
+            try:
+                stream_vis = cns_privacy.normalize_visibility_fail_closed(
+                    raw_sv,
+                    context=f"stream {str(owning_stream.get('id') or '<unnamed>')!r} visibility",
+                )
+            except Exception:  # noqa: BLE001
+                stream_vis = "local_private"
+        if bool(owning_stream.get("private", False)) or stream_vis == "local_private":
+            stream_is_local_priv = True
     ep_priv = (
-        cns_privacy.is_epic_in_private_stream(repo_root, ep_root)
+        stream_is_local_priv
+        or cns_privacy.is_epic_in_private_stream(repo_root, ep_root)
         or _is_private_path_or_epic_ref(ep_name, private_epic_ids, private_rel_prefixes)
         or _is_private_path_or_epic_ref(ep_disp, private_epic_ids, private_rel_prefixes)
     )
@@ -2080,9 +2080,11 @@ def _epic_scope_info(
     )
     if ep_meta_is_priv:
         return (True, cs.SCOPE_LOCAL_PRIVATE)
-    ep_scope = _item_scope_for_row(ep_fm, is_private=ep_priv)
-    if ep_priv and ep_scope == cs.SCOPE_PUBLIC:
+    ep_scope = _item_scope_for_row(ep_fm, is_private=ep_priv, stream_visibility=stream_vis)
+    if ep_priv:
         ep_scope = cs.SCOPE_LOCAL_PRIVATE
+    elif stream_vis == "repo_private" and ep_scope == cs.SCOPE_PUBLIC:
+        ep_scope = cs.SCOPE_REPO_PRIVATE
     elif raw_vis in ("repo_private", "tracked") and ep_scope == cs.SCOPE_PUBLIC:
         ep_scope = cs.SCOPE_REPO_PRIVATE
     return (bool(ep_priv or ep_scope != cs.SCOPE_PUBLIC), ep_scope)
@@ -2155,7 +2157,10 @@ def _resolve_resource_viewer(
                 requested_scopes=server_allowed,
             )
         gate_excl = excl_req
-    eff_bin_excl = bool(eff_viewer.is_static_export or not eff_viewer.can_see("local_private"))
+    eff_bin_excl = bool(
+        eff_viewer.is_static_export
+        or not (eff_viewer.can_see("local_private") and eff_viewer.can_see("repo_private"))
+    )
     return (eff_viewer, gate_excl, eff_bin_excl)
 
 
@@ -2568,20 +2573,26 @@ def _tool_card_read(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, A
     if card.error:
         raise epic_mod.CnsError(f"{path.name}: {card.error}")
 
-    is_priv_card = cns_rewind.is_private_card_context(
-        card.meta, repo_root=server.repo_root, epic_root=ep.root
+    cs = streams_mod._storage_spi()
+    _ep_priv, ep_scope = _epic_scope_info(server.repo_root, ep)
+    ep_is_lp = ep_scope == cs.SCOPE_LOCAL_PRIVATE
+    is_priv_card_lp = ep_is_lp or _card_has_local_private_policy(
+        card.meta, server.repo_root, epic_root=ep.root
     )
-    card_scope = _item_scope_for_row(card.meta, is_private=is_priv_card)
+    card_scope = _derive_effective_card_scope(
+        card.meta, ep_scope, card_private=is_priv_card_lp
+    )
+    card_is_lp = bool(is_priv_card_lp or card_scope == cs.SCOPE_LOCAL_PRIVATE)
     priv_gate = evaluate_mcp_resource_gate(
         profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
         is_multi_user=sec_ctx["multi_user"],
-        is_private_stream=is_priv_card,
+        is_private_stream=card_is_lp,
         exclude_private_requested=exclude_private_req,
         viewer=eff_viewer,
         item_scope=card_scope,
     )
     if priv_gate == "filter_private" or not _item_visible_to_viewer(
-        card.meta, eff_viewer, is_private=is_priv_card
+        {"scope_id": card_scope}, eff_viewer, is_private=card_is_lp
     ):
         raise cns_privacy.PrivacyPolicyError(
             f"Access to private card {ep.name}/{card.id} is blocked under MCP profile={server.profile!r}"
@@ -2597,7 +2608,7 @@ def _tool_card_read(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, A
             card_ids=[card.id],
             signal_kind="followup_open",
             exclude_private=eff_exclude_private,
-            caller_is_private=is_priv_card,
+            caller_is_private=bool(card_is_lp or card_scope != cs.SCOPE_PUBLIC),
         )
     except Exception:  # noqa: BLE001
         pass
@@ -2739,14 +2750,13 @@ def _tool_card_read(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, A
     if tier != "local_self":
         result["peer_cannot_authorize_execution"] = True
     else:
-        is_priv_card = cns_rewind.is_private_card_context(
-            card.meta, repo_root=server.repo_root, epic_root=ep.root
-        )
         priv_gate = evaluate_mcp_resource_gate(
             profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
             is_multi_user=sec_ctx["multi_user"],
-            is_private_stream=is_priv_card,
+            is_private_stream=card_is_lp,
             exclude_private_requested=exclude_private_req,
+            viewer=eff_viewer,
+            item_scope=card_scope,
         )
         if priv_gate != "filter_private":
             result["attempt_history"] = _summarize_card_attempts(server.repo_root, ep.name, card.id)
@@ -2809,6 +2819,7 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
             )
 
         if scope in ("all", "cards"):
+            cs = streams_mod._storage_spi()
             epics_by_name = {ep.name: ep for ep in _discover_repo_epics(server.repo_root)}
             card_hits: list[dict[str, Any]] = []
             for it in snap.get("items") or []:
@@ -2827,33 +2838,42 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
                             parsed_c = cand_c
                         elif getattr(cand_c, "read_state", "readable") in ("locked", "redacted"):
                             continue
+                ep_scope_item = cs.SCOPE_PUBLIC
+                if ep_obj is not None:
+                    _, ep_scope_item = _epic_scope_info(
+                        server.repo_root,
+                        ep_obj,
+                        private_epic_ids=private_epic_ids,
+                        private_rel_prefixes=private_rel_prefixes,
+                    )
+                item_meta = parsed_c.meta if parsed_c is not None else it
+                snap_is_lp = bool(
+                    it.get("private")
+                    and str(it.get("scope_id") or "").strip().lower() != cs.SCOPE_REPO_PRIVATE
+                )
                 is_priv_item = (
-                    bool(it.get("private"))
+                    ep_scope_item == cs.SCOPE_LOCAL_PRIVATE
+                    or (parsed_c is None and snap_is_lp)
                     or str(it.get("visibility") or "").strip().lower() in ("private", "local_private")
                     or _is_private_path_or_epic_ref(it.get("epic_id"), private_epic_ids, private_rel_prefixes)
                     or _is_private_path_or_epic_ref(it.get("rel_path"), private_epic_ids, private_rel_prefixes)
-                    or cns_privacy.card_matches_private_policy(
-                        visibility=it.get("visibility"),
+                    or cns_privacy.card_has_local_private_policy(
+                        item_meta,
+                        server.repo_root,
+                        epic_root=ep_obj.root if ep_obj is not None else None,
                         tags=it.get("tags") if isinstance(it.get("tags"), list) else None,
-                        repo_root=server.repo_root,
-                    )
-                    or (
-                        parsed_c is not None
-                        and cns_rewind.is_private_card_context(
-                            parsed_c.meta,
-                            repo_root=server.repo_root,
-                            epic_root=ep_obj.root if ep_obj is not None else None,
-                        )
                     )
                 )
-                item_meta = parsed_c.meta if parsed_c is not None else it
-                item_scope = _item_scope_for_row(item_meta, is_private=is_priv_item)
-                if not _item_visible_to_viewer(item_meta, eff_viewer, is_private=is_priv_item):
+                item_scope = _derive_effective_card_scope(
+                    item_meta, ep_scope_item, card_private=is_priv_item
+                )
+                item_is_lp = bool(is_priv_item or item_scope == cs.SCOPE_LOCAL_PRIVATE)
+                if not eff_viewer.can_see(item_scope):
                     continue
                 item_gate = evaluate_mcp_resource_gate(
                     profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
                     is_multi_user=sec_ctx["multi_user"],
-                    is_private_stream=is_priv_item,
+                    is_private_stream=item_is_lp,
                     exclude_private_requested=exclude_private_req,
                     viewer=eff_viewer,
                     item_scope=item_scope,
@@ -5239,8 +5259,8 @@ def _tool_get_card_dirty_diff(server: "EosMcpServer", args: dict[str, Any]) -> d
 
     _ep_priv, ep_scope = _epic_scope_info(server.repo_root, ep)
     ep_is_lp = ep_scope == cs.SCOPE_LOCAL_PRIVATE
-    is_priv_card = ep_is_lp or cns_rewind.is_private_card_context(
-        card.meta, repo_root=server.repo_root, epic_root=ep.root
+    is_priv_card = ep_is_lp or _card_has_local_private_policy(
+        card.meta, server.repo_root, epic_root=ep.root
     )
     card_scope = _derive_effective_card_scope(card.meta, ep_scope, card_private=is_priv_card)
     card_is_lp = bool(is_priv_card or card_scope == cs.SCOPE_LOCAL_PRIVATE)
@@ -12304,7 +12324,10 @@ class CnsMcpServer:
             )
         except ValueError as exc:
             raise _JsonRpcError(-32602, f"Invalid scopes for resource {clean_uri!r}: {exc}") from exc
-        eff_bin_excl = bool(eff_viewer.is_static_export or not eff_viewer.can_see("local_private"))
+        eff_bin_excl = bool(
+            eff_viewer.is_static_export
+            or not (eff_viewer.can_see("local_private") and eff_viewer.can_see("repo_private"))
+        )
         if "exclude_private" not in resource_args:
             resource_args["exclude_private"] = exclude_private_req
         readers: dict[str, Callable[[], dict[str, Any]]] = {

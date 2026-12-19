@@ -34,6 +34,7 @@ import subprocess
 import sys
 import threading
 import uuid
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -1508,6 +1509,71 @@ def _explain_private_policy_match(
                     break
 
     return reasons
+
+
+def _is_truthy_private_flag(val: Any) -> bool:
+    if val is True:
+        return True
+    if isinstance(val, str):
+        return val.strip().lower() in ("true", "yes", "1")
+    return False
+
+
+def card_has_local_private_policy(
+    card_meta: Any,
+    repo_root: Path | str | None = None,
+    *,
+    epic_root: Path | str | None = None,
+    stream_id: str | None = None,
+    stream_category: str | None = None,
+    stream_type: str | None = None,
+    department: str | None = None,
+    source_visibility: str | None = None,
+    tags: list[str] | tuple[str, ...] | None = None,
+    policy: dict[str, Any] | None = None,
+) -> bool:
+    """Return True only when card metadata triggers a genuine ``local_private`` policy rule.
+
+    Never conflates ``repo_private`` visibility/scope, ``mount:*``/``tenant:*``/``stream:*``
+    non-public scopes, or posture-block reasons for ``repo_private`` with ``local_private``.
+    """
+    meta = dict(card_meta) if isinstance(card_meta, Mapping) else {}
+    if _is_truthy_private_flag(meta.get("private")) or _is_truthy_private_flag(meta.get("is_private")):
+        return True
+    raw_vis_val = meta.get("visibility")
+    vis_low = "private" if raw_vis_val is True else str(raw_vis_val or "").strip().lower()
+    if vis_low in ("private", "local_private", "true", "yes", "1"):
+        return True
+    raw_sc = str(meta.get("scope_id") or "").strip().lower()
+    if raw_sc in ("local_private", "private"):
+        return True
+    try:
+        if epic_root is not None and repo_root is not None and is_epic_in_private_stream(
+            repo_root, epic_root, policy=policy
+        ):
+            return True
+        reasons = _explain_private_policy_match(
+            stream_id=stream_id,
+            stream_category=stream_category,
+            stream_type=stream_type,
+            department=department,
+            source_visibility=source_visibility,
+            tags=tags,
+            card_meta=meta,
+            policy=policy,
+            repo_root=repo_root,
+        )
+    except Exception:  # noqa: BLE001 — fail closed on privacy check errors
+        return True
+    for r in reasons:
+        if r.startswith("scope_id is non-public ("):
+            continue
+        if "visibility 'repo_private' is blocked in" in r:
+            continue
+        if "scope_id 'repo_private' is blocked in" in r:
+            continue
+        return True
+    return False
 
 
 def card_matches_private_policy(
@@ -5555,6 +5621,7 @@ __all__ = [
     "VISIBILITY_GATE_POSTURES",
     "VISIBILITY_GATE_SURFACES",
     "add_privacy_exception",
+    "card_has_local_private_policy",
     "card_matches_private_policy",
     "check_priv06_references",
     "check_privacy",

@@ -1364,11 +1364,21 @@ def audit_backlog_reconciliation(
                     policy=policy,
                     repo_root=root,
                 )
+                c_is_lp = bool(
+                    ep_scope_id == "local_private"
+                    or cns_privacy.card_has_local_private_policy(
+                        c.meta, root, epic_root=ep.root, policy=policy
+                    )
+                )
                 c_scope_id = _streams_bl._derive_item_scope_id(
                     explicit_scope=c.meta.get("scope_id"),
-                    visibility=c.meta.get("visibility") or ("private" if c_priv else "public"),
-                    is_private=bool(c_priv),
+                    visibility=c.meta.get("visibility") or ("local_private" if c_is_lp else "public"),
+                    is_private=c_is_lp,
                 )
+                if c_scope_id == "public" and ep_scope_id != "public":
+                    c_scope_id = ep_scope_id
+                elif c_scope_id == "repo_private" and ep_scope_id not in ("public", "repo_private"):
+                    c_scope_id = ep_scope_id
                 if not eff_viewer.can_see(c_scope_id):
                     continue
             filtered_cards[cid] = c
@@ -2217,24 +2227,30 @@ def build_next_batch_audit(
                 repo_root=root,
             )
             c_meta = c.meta if isinstance(getattr(c, "meta", None), dict) else {}
+            c_is_lp = bool(
+                ep_scope == "local_private"
+                or cns_privacy.card_has_local_private_policy(
+                    c_meta, root, epic_root=ep.root, policy=policy
+                )
+            )
             raw_c_scope = str(c_meta.get("scope_id") or "").strip()
             if raw_c_scope:
                 c_scope = _cns_streams._derive_item_scope_id(
                     explicit_scope=raw_c_scope,
                     visibility=c.opt("visibility"),
-                    is_private=c_is_priv,
+                    is_private=c_is_lp,
                 )
             else:
                 c_scope = _cns_streams._derive_item_scope_id(
                     visibility=c.opt("visibility"),
-                    is_private=bool(
-                        c_is_priv
-                        or c_meta.get("private") is True
-                        or c_meta.get("is_private") is True
-                    ),
+                    is_private=c_is_lp,
                 )
                 if c_scope == "public" and ep_scope != "public":
                     c_scope = ep_scope
+            if c_scope == "public" and ep_scope != "public":
+                c_scope = ep_scope
+            elif c_scope == "repo_private" and ep_scope not in ("public", "repo_private"):
+                c_scope = ep_scope
             if not eff_viewer.can_see(c_scope):
                 locked_card_count += 1
                 continue
