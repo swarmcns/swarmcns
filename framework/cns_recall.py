@@ -45,7 +45,7 @@ import sqlite3
 import stat
 import sys
 import time
-from typing import Any, Iterator, Sequence
+from typing import Any, Callable, Iterator, Sequence
 import urllib.parse
 from zoneinfo import ZoneInfo
 
@@ -678,6 +678,7 @@ class _SidecarNarrowingStoreWrapper:
         sidecar_ok: bool,
         scope_floor: str | None = None,
         lattice: cns_storage.ScopeLattice | None = None,
+        policy: Mapping[str, Any] | None = None,
     ) -> None:
         self._inner = inner
         self._repo_root_res = Path(os.path.realpath(str(repo_root)))
@@ -688,8 +689,16 @@ class _SidecarNarrowingStoreWrapper:
         self._sidecar_ok = bool(sidecar_ok)
         self._scope_floor = scope_floor
         self._lattice = lattice if lattice is not None else cns_storage.DEFAULT_SCOPE_LATTICE
+        self._policy: dict[str, Any] | None = dict(policy) if policy is not None else None
+        self._policy_loaded = policy is not None
         self.mount_id = getattr(inner, "mount_id", None)
         self._mount_id = getattr(inner, "_mount_id", None)
+
+    def _get_policy(self) -> dict[str, Any]:
+        if not self._policy_loaded:
+            self._policy = cns_privacy.load_privacy_policy(self._repo_root_res)
+            self._policy_loaded = True
+        return self._policy if self._policy is not None else {}
 
     def _narrow_scope(self, logical_key: str, raw_scope: str) -> str:
         if not self._sidecar_ok:
@@ -729,6 +738,41 @@ class _SidecarNarrowingStoreWrapper:
         cands: list[str] = [doc_sc]
         in_fence = False
         pending_key: str | None = None
+        dec_tags: list[str] = []
+        dec_stream = ""
+        dec_dept = ""
+        dec_vis = ""
+
+        def _parse_tags(raw_val: str) -> list[str]:
+            return [
+                tok
+                for tok in (t.strip().strip("*_`\"'") for t in re.split(r"[,\s]+", raw_val.strip("[]")))
+                if tok
+            ]
+
+        def _apply_field(k_norm: str, val_clean: str) -> None:
+            nonlocal dec_stream, dec_dept, dec_vis
+            if k_norm == "scope_id":
+                cands.append(val_clean)
+            elif k_norm == "visibility":
+                dec_vis = val_clean.lower()
+                cands.append(
+                    _derive_scope_id(
+                        explicit_scope=None,
+                        visibility=dec_vis,
+                        is_private=False,
+                    )
+                )
+            elif k_norm in ("private", "is_private") and val_clean.lower().startswith(("true", "yes", "1")):
+                cands.append(cns_storage.SCOPE_LOCAL_PRIVATE)
+            elif k_norm == "tags":
+                dec_tags.extend(_parse_tags(val_clean))
+            elif k_norm == "stream":
+                dec_stream = val_clean
+            elif k_norm == "department":
+                dec_dept = val_clean
+
+        tracked_keys = ("scope_id", "visibility", "private", "is_private", "tags", "stream", "department")
         for raw in section_lines[1:]:
             if epic_mod.is_fence(raw):
                 in_fence = not in_fence
@@ -740,41 +784,47 @@ class _SidecarNarrowingStoreWrapper:
             if fm:
                 key_norm = fm.group("k").strip().lower().replace(" ", "_")
                 val_clean = fm.group("v").strip().strip("*_`")
-                if key_norm in ("scope_id", "visibility", "private"):
+                if key_norm in tracked_keys:
                     if not val_clean:
                         pending_key = key_norm
                         continue
                     pending_key = None
-                    if key_norm == "scope_id":
-                        cands.append(val_clean)
-                    elif key_norm == "visibility":
-                        cands.append(
-                            _derive_scope_id(
-                                explicit_scope=None,
-                                visibility=val_clean.lower(),
-                                is_private=False,
-                            )
-                        )
-                    elif key_norm == "private" and val_clean.lower().startswith(("true", "yes", "1")):
-                        cands.append(cns_storage.SCOPE_LOCAL_PRIVATE)
+                    _apply_field(key_norm, val_clean)
                 else:
                     pending_key = None
                 continue
             if pending_key is not None and raw.strip():
-                val_clean = raw.strip().strip("*_`")
-                if pending_key == "scope_id":
-                    cands.append(val_clean)
-                elif pending_key == "visibility":
-                    cands.append(
-                        _derive_scope_id(
-                            explicit_scope=None,
-                            visibility=val_clean.lower(),
-                            is_private=False,
-                        )
-                    )
-                elif pending_key == "private" and val_clean.lower().startswith(("true", "yes", "1")):
-                    cands.append(cns_storage.SCOPE_LOCAL_PRIVATE)
+                if pending_key == "tags":
+                    bullet_m = re.match(r"^\s*[-*]\s+(.+)$", raw)
+                    if bullet_m:
+                        dec_tags.extend(_parse_tags(bullet_m.group(1)))
+                        continue
+                _apply_field(pending_key, raw.strip().strip("*_`"))
                 pending_key = None
+
+        if dec_tags or dec_stream or dec_dept:
+            try:
+                policy = self._get_policy()
+                if cns_privacy.card_has_local_private_policy(
+                    None,
+                    self._repo_root_res,
+                    stream_id=dec_stream or None,
+                    department=dec_dept or None,
+                    tags=dec_tags,
+                    policy=policy,
+                ):
+                    cands.append(cns_storage.SCOPE_LOCAL_PRIVATE)
+                elif cns_privacy.card_matches_private_policy(
+                    visibility=dec_vis or None,
+                    stream_id=dec_stream or None,
+                    department=dec_dept or None,
+                    tags=dec_tags,
+                    policy=policy,
+                    repo_root=self._repo_root_res,
+                ):
+                    cands.append(cns_storage.SCOPE_REPO_PRIVATE)
+            except Exception:  # noqa: BLE001 — fail closed on privacy policy errors
+                cands.append(cns_storage.SCOPE_LOCAL_PRIVATE)
         return _clamp_monotonic_scope(*cands)
 
     def _strip_narrower_decision_sections(self, raw_text: str, doc_sc: str) -> str:
@@ -955,6 +1005,184 @@ def _extract_locked_local_scope_for_indexer(
     except Exception:
         return None
     return None
+
+
+def _registry_has_non_public_posix_mount(registry: Any) -> bool:
+    """Return True if ``registry`` defines any non-public POSIX-backed mount scope floor."""
+    if registry is None:
+        return False
+    try:
+        for mid in registry.list_mounts():
+            m_reg = registry.get_mount(mid)
+            caps = m_reg.provider.capabilities()
+            if not getattr(caps, "posix_path_backed", False) or m_reg.root_path is None:
+                continue
+            if mid == cns_storage.DEFAULT_MOUNT:
+                prov_sc = getattr(m_reg.provider, "_default_scope", None) or getattr(
+                    m_reg.provider, "default_scope", None
+                )
+                if prov_sc:
+                    if cns_storage.normalize_scope_id(prov_sc) != cns_storage.SCOPE_PUBLIC:
+                        return True
+                elif (
+                    getattr(caps, "backend_id", None) != cns_storage.DEFAULT_BACKEND
+                    and cns_storage.normalize_scope_id(m_reg.default_scope) != cns_storage.SCOPE_PUBLIC
+                ):
+                    return True
+                continue
+            if cns_storage.normalize_scope_id(m_reg.default_scope) != cns_storage.SCOPE_PUBLIC:
+                return True
+    except Exception:  # noqa: BLE001 — fail closed by enforcing mount lookups
+        return True
+    return False
+
+
+def _load_live_card_index_scope_guards(root: Path) -> tuple[dict[str, str], bool, Any, bool, bool]:
+    """Load live sidecar scope map and mount registry for fail-closed index reads.
+
+    Returns ``(sidecar_map, sidecar_ok, registry, mounts_ok, has_non_public_mount)``.
+    Validates ``storage:`` config directly because ``cns_config.load_repo_config``
+    returns ``{}`` on YAML errors.
+    """
+    live_smap, live_sok = _load_sidecar_scope_map_fail_closed(root)
+    live_reg: Any = None
+    live_mounts_ok = True
+    cfg_candidates = (
+        "cns/cns_repo_config.yaml",
+        "eos/cns_repo_config.yaml",
+        "eos/eos_repo_config.yaml",
+        "framework/cns_repo_config.yaml",
+        "framework/eos_repo_config.yaml",
+        "cns_repo_config.yaml",
+    )
+    parsed_cfg: dict[str, Any] | None = None
+    for rel in cfg_candidates:
+        cand = root / rel
+        if cand.is_symlink():
+            live_mounts_ok = False
+            break
+        try:
+            if not cand.is_file():
+                continue
+            import cns_storage_git as _cs_git_cfg  # noqa: PLC0415
+
+            _gp_cfg = _cs_git_cfg.get_git_plain_store(root)
+            _cfg_ref = cns_storage.ObjRef(
+                backend=cns_storage.DEFAULT_BACKEND,
+                mount=cns_storage.DEFAULT_MOUNT,
+                logical_key=rel,
+            )
+            _cfg_rd = _gp_cfg.read(_cfg_ref, viewer=cns_storage.ViewerContext.local_cli())
+            if not isinstance(_cfg_rd, cns_storage.Readable):
+                live_mounts_ok = False
+                break
+            raw_text = _cfg_rd.as_text()
+        except Exception:  # noqa: BLE001 — fail closed on unreadable storage config
+            live_mounts_ok = False
+            break
+        if re.search(r"^(?:storage|extensions)\s*:", raw_text, re.MULTILINE):
+            try:
+                loaded = yaml.safe_load(raw_text)
+            except Exception:  # noqa: BLE001 — fail closed on corrupt storage YAML
+                live_mounts_ok = False
+                break
+            if not isinstance(loaded, dict):
+                live_mounts_ok = False
+                break
+            st_cfg = loaded.get("storage")
+            if st_cfg is not None and not isinstance(st_cfg, dict):
+                live_mounts_ok = False
+                break
+            if isinstance(st_cfg, dict) and st_cfg.get("mounts") is not None:
+                m_cfg = st_cfg.get("mounts")
+                if not isinstance(m_cfg, (dict, list)):
+                    live_mounts_ok = False
+                    break
+                if isinstance(m_cfg, dict) and not all(isinstance(v, dict) for v in m_cfg.values()):
+                    live_mounts_ok = False
+                    break
+                if isinstance(m_cfg, list) and not all(isinstance(v, dict) for v in m_cfg):
+                    live_mounts_ok = False
+                    break
+            parsed_cfg = loaded
+        break
+    if live_mounts_ok:
+        try:
+            live_reg = cns_storage.StoreRegistry.for_repo(root, config=parsed_cfg)
+        except Exception:  # noqa: BLE001 — fail closed on invalid mount config
+            live_reg = None
+            live_mounts_ok = False
+    has_non_public_mount = _registry_has_non_public_posix_mount(live_reg) if live_mounts_ok else False
+    return live_smap, live_sok, live_reg, live_mounts_ok, has_non_public_mount
+
+
+def _make_live_index_scope_resolvers(
+    root: Path,
+    live_smap: Mapping[str, str],
+    live_reg: Any,
+    has_non_public_mount: bool,
+) -> tuple[Callable[[str, str], str], Callable[[str, str, str], str]]:
+    """Build memoized ``(epic_scope_fn, card_scope_fn)`` for live sidecar + mount narrowing."""
+    smap_dict = dict(live_smap) if live_smap else {}
+    ep_sc_cache: dict[str, str | None] = {}
+    mount_dir_cache: dict[str, str | None] = {}
+
+    def _mount_floor_for_rel(rel_path: str) -> str | None:
+        if not has_non_public_mount or live_reg is None or not rel_path:
+            return None
+        clean = str(rel_path).replace("\\", "/").lstrip("/")
+        if not clean or os.path.isabs(clean):
+            return None
+        if clean in mount_dir_cache:
+            return mount_dir_cache[clean]
+        m_sc = _mount_default_scope_for_path(live_reg, root / clean)
+        mount_dir_cache[clean] = m_sc
+        return m_sc
+
+    def _epic_floor(epic_dir: str) -> str | None:
+        clean_ed = str(epic_dir or "").replace("\\", "/").strip("/")
+        if not clean_ed:
+            return None
+        if clean_ed in ep_sc_cache:
+            return ep_sc_cache[clean_ed]
+        cands: list[Any] = []
+        if smap_dict:
+            ov = _sidecar_scope_for_epic(clean_ed, smap_dict)
+            if ov is not None:
+                cands.append(ov)
+        if has_non_public_mount:
+            m_ov = _mount_floor_for_rel(clean_ed)
+            if m_ov is not None:
+                cands.append(m_ov)
+        res = _clamp_monotonic_scope(*cands) if cands else None
+        ep_sc_cache[clean_ed] = res
+        return res
+
+    def _eff_epic_scope(epic_dir: str, raw_scope: str) -> str:
+        base_sc = raw_scope or cns_storage.SCOPE_LOCAL_PRIVATE
+        ep_ov = _epic_floor(epic_dir)
+        return _clamp_monotonic_scope(base_sc, ep_ov) if ep_ov is not None else base_sc
+
+    def _eff_card_scope(card_path: str, epic_dir: str, raw_scope: str) -> str:
+        cands: list[Any] = [raw_scope or cns_storage.SCOPE_LOCAL_PRIVATE]
+        ep_ov = _epic_floor(epic_dir)
+        if ep_ov is not None:
+            cands.append(ep_ov)
+        clean_p = str(card_path or "").replace("\\", "/").lstrip("/")
+        if clean_p:
+            if smap_dict:
+                ov_p = _sidecar_scope_for_rel(clean_p, smap_dict)
+                if ov_p is not None:
+                    cands.append(ov_p)
+            if has_non_public_mount:
+                parent_rel = clean_p.rsplit("/", 1)[0] if "/" in clean_p else ""
+                m_key = parent_rel if parent_rel else clean_p
+                m_ov = _mount_floor_for_rel(m_key)
+                if m_ov is not None:
+                    cands.append(m_ov)
+        return _clamp_monotonic_scope(*cands) if len(cands) > 1 else str(cands[0])
+
+    return _eff_epic_scope, _eff_card_scope
 
 
 def _mount_default_scope_for_path(registry: Any, target_path: Path) -> str | None:
@@ -3157,26 +3385,64 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 else:
                     status = "active"
                 standing_val = 1 if dec.flag("standing") else 0
+                def _dec_full_norm(d_obj: Any, name: str) -> str:
+                    want = name.lower().replace(" ", "_")
+                    full_map = getattr(d_obj, "full", None) or {}
+                    for fk, fv in full_map.items():
+                        if str(fk).lower().replace(" ", "_") == want:
+                            return str(fv)
+                    return d_obj.field_norm(name)
+
                 _dec_priv_flag = (
-                    dec.field_norm("private")
+                    _dec_full_norm(dec, "private")
+                    .strip()
+                    .strip("*_`")
+                    .lower()
+                    .startswith(("true", "yes", "1"))
+                    or _dec_full_norm(dec, "is_private")
+                    .strip()
+                    .strip("*_`")
+                    .lower()
+                    .startswith(("true", "yes", "1"))
+                    or _dec_full_norm(dec, "is private")
                     .strip()
                     .strip("*_`")
                     .lower()
                     .startswith(("true", "yes", "1"))
                 )
-                vis_raw = dec.field_norm("visibility").strip().strip("*_`").lower() or (
+                vis_raw = _dec_full_norm(dec, "visibility").strip().strip("*_`").lower() or (
                     "private" if (ep_is_private or _dec_priv_flag) else "public"
                 )
-                dec_tags_raw = dec.field_norm("tags")
-                dec_tags = [t.strip() for t in re.split(r"[,\s]+", dec_tags_raw.strip("[]")) if t.strip()]
+                dec_tags_raw = _dec_full_norm(dec, "tags")
+                dec_tags = [
+                    tok
+                    for ln in dec_tags_raw.splitlines()
+                    for tok in (
+                        t.strip().strip("*_`\"'")
+                        for t in re.split(r"[,\s]+", re.sub(r"^\s*[-*]\s+", "", ln).strip("[]"))
+                    )
+                    if tok
+                ]
+                dec_stream = _dec_full_norm(dec, "stream").strip().strip("*_`")
+                dec_dept = _dec_full_norm(dec, "department").strip().strip("*_`")
+                dec_has_lp_policy = cns_privacy.card_has_local_private_policy(
+                    None,
+                    root,
+                    stream_id=dec_stream or None,
+                    department=dec_dept or None,
+                    tags=dec_tags,
+                    policy=policy,
+                )
                 is_priv = bool(
                     ep_is_private
                     or _dec_priv_flag
+                    or dec_has_lp_policy
                     or vis_raw == "private"
                     or _rel_matches_private_prefixes(dec_rel, priv_rels, policy)
                     or cns_privacy.card_matches_private_policy(
                         visibility=vis_raw,
-                        stream_id=dec.field_norm("stream") or None,
+                        stream_id=dec_stream or None,
+                        department=dec_dept or None,
                         tags=dec_tags,
                         card_meta=None,
                         policy=policy,
@@ -3254,7 +3520,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                     _dec_file_fm_scope,
                     _dec_scope_field,
                     _dec_vis_field_scope,
-                    cns_storage.SCOPE_LOCAL_PRIVATE if _dec_priv_flag else None,
+                    cns_storage.SCOPE_LOCAL_PRIVATE if (_dec_priv_flag or dec_has_lp_policy) else None,
                     _dec_base_scope,
                     _dec_sidecar_scope,
                 )
@@ -5552,6 +5818,9 @@ def _sync_visible_card_scopes_to_shard_provider(
     conn: sqlite3.Connection,
     provider: Any,
     visible_scopes: Sequence[str],
+    *,
+    card_scope_fn: Callable[[str, str, str], str] | None = None,
+    epic_scope_fn: Callable[[str, str], str] | None = None,
 ) -> list[str]:
     """Lazily mirror ONLY ``visible_scopes`` card/epic rows (+ FTS bodies) into per-scope shards."""
     existing = _get_existing_tables(conn)
@@ -5570,11 +5839,21 @@ def _sync_visible_card_scopes_to_shard_provider(
         sc_params,
     ).fetchall():
         cd = dict(crow)
-        sc = str(cd.get("scope_id") or cns_storage.SCOPE_PUBLIC)
-        if sc not in visible_set:
+        orig_sc = str(cd.get("scope_id") or cns_storage.SCOPE_PUBLIC)
+        if orig_sc not in visible_set:
             continue
-        cards_by_scope.setdefault(sc, []).append(cd)
-        rids_by_pub[sc == cns_storage.SCOPE_PUBLIC].append(int(cd["rid"]))
+        eff_sc = (
+            card_scope_fn(str(cd.get("path") or ""), str(cd.get("epic_dir") or ""), orig_sc)
+            if card_scope_fn is not None
+            else orig_sc
+        )
+        if eff_sc not in visible_set:
+            continue
+        cd["scope_id"] = eff_sc
+        if eff_sc != cns_storage.SCOPE_PUBLIC:
+            cd["is_private"] = 1
+        cards_by_scope.setdefault(eff_sc, []).append(cd)
+        rids_by_pub[orig_sc == cns_storage.SCOPE_PUBLIC].append(int(cd["rid"]))
 
     fts_text_by_rid: dict[int, tuple[str, str]] = {}
     for is_pub, ctbl in ((True, "card_fts_public"), (False, "card_fts_private")):
@@ -5599,9 +5878,20 @@ def _sync_visible_card_scopes_to_shard_provider(
                 sc_params,
             ).fetchall():
                 ed = dict(erow)
-                sc = str(ed.get("scope_id") or cns_storage.SCOPE_PUBLIC)
-                if sc in visible_set:
-                    epics_by_scope.setdefault(sc, []).append(ed)
+                orig_sc = str(ed.get("scope_id") or cns_storage.SCOPE_PUBLIC)
+                if orig_sc not in visible_set:
+                    continue
+                eff_sc = (
+                    epic_scope_fn(str(ed.get("epic_dir") or ""), orig_sc)
+                    if epic_scope_fn is not None
+                    else orig_sc
+                )
+                if eff_sc not in visible_set:
+                    continue
+                ed["scope_id"] = eff_sc
+                if eff_sc != cns_storage.SCOPE_PUBLIC:
+                    ed["is_private"] = 1
+                epics_by_scope.setdefault(eff_sc, []).append(ed)
 
     synced: list[str] = []
     for sc in sorted(visible_set):
@@ -9728,6 +10018,47 @@ def search_cards_index(
 
     def _op(conn: sqlite3.Connection, mode: str) -> dict[str, Any]:
         stats = _refresh_card_index(conn, root, mode=mode, force=force_refresh) if refresh else {}
+        safe_stats = (
+            {"privacy_config_changed": bool(stats.get("privacy_config_changed"))}
+            if (eff_exclude_private and stats)
+            else stats
+        )
+        live_smap, live_sok, live_reg, live_mounts_ok, has_non_public_mount = (
+            _load_live_card_index_scope_guards(root)
+        )
+        if not eff_viewer.visible or not live_sok or not live_mounts_ok:
+            return {
+                "matches": [],
+                "truncated": False,
+                "indexed_cards": 0,
+                "skipped_invalid": 0,
+                "refresh": safe_stats,
+            }
+        check_live_guards = bool(live_smap) or has_non_public_mount
+        eff_epic_scope_fn, eff_card_scope_fn = _make_live_index_scope_resolvers(
+            root, live_smap, live_reg, has_non_public_mount
+        )
+
+        def _count_live_visible(table: str, *, include_epic: bool) -> int:
+            if not check_live_guards:
+                return int(conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {cnt_sc_sql}", cnt_sc_params).fetchone()[0])
+            sel_cols = "epic_dir, path, scope_id" if include_epic else "path, scope_id"
+            cur_cnt = conn.execute(f"SELECT {sel_cols} FROM {table} WHERE {cnt_sc_sql}", cnt_sc_params)
+            total = 0
+            while True:
+                batch = cur_cnt.fetchmany(512)
+                if not batch:
+                    break
+                for crow in batch:
+                    c_sc = eff_card_scope_fn(
+                        str(crow["path"] or ""),
+                        str(crow["epic_dir"] or "") if include_epic else "",
+                        str(crow["scope_id"] or cns_storage.SCOPE_LOCAL_PRIVATE),
+                    )
+                    if eff_viewer.can_see(c_sc):
+                        total += 1
+            return total
+
         card_db_scopes = _collect_distinct_table_scopes(conn, "card_index")
         if eff_viewer.visible and _scopes_require_shard_isolation(card_db_scopes, eff_viewer):
             shards_mod = _load_recall_shards_module()
@@ -9740,7 +10071,13 @@ def search_cards_index(
             )
             try:
                 vis_sorted = sorted(eff_viewer.visible)
-                _sync_visible_card_scopes_to_shard_provider(conn, auto_card_provider, vis_sorted)
+                _sync_visible_card_scopes_to_shard_provider(
+                    conn,
+                    auto_card_provider,
+                    vis_sorted,
+                    card_scope_fn=eff_card_scope_fn if check_live_guards else None,
+                    epic_scope_fn=eff_epic_scope_fn if check_live_guards else None,
+                )
                 sh_clauses, sh_params = _card_filter_sql(
                     epic=epic,
                     stream=stream,
@@ -9760,12 +10097,31 @@ def search_cards_index(
                 fetch_cap = max(eff_limit * 4, 100)
                 for sc in visible_unlocked:
                     sconn = auto_card_provider.open_shard(sc)
-                    total_indexed += int(
-                        sconn.execute("SELECT COUNT(*) FROM card_index WHERE scope_id = ?", (sc,)).fetchone()[0]
-                    )
+                    if check_live_guards:
+                        sc_cur_cnt = sconn.execute(
+                            "SELECT epic_dir, path, scope_id FROM card_index WHERE scope_id = ?",
+                            (sc,),
+                        )
+                        while True:
+                            cbatch = sc_cur_cnt.fetchmany(512)
+                            if not cbatch:
+                                break
+                            for cr_c in cbatch:
+                                c_eff_sc = eff_card_scope_fn(
+                                    str(cr_c["path"] or ""),
+                                    str(cr_c["epic_dir"] or ""),
+                                    sc,
+                                )
+                                if eff_viewer.can_see(c_eff_sc):
+                                    total_indexed += 1
+                    else:
+                        total_indexed += int(
+                            sconn.execute("SELECT COUNT(*) FROM card_index WHERE scope_id = ?", (sc,)).fetchone()[0]
+                        )
                     per_clauses = ["c.scope_id = ?", *sh_clauses]
                     per_params: list[Any] = [sc, *sh_params]
                     per_where = " AND ".join(per_clauses)
+                    target_cap = fetch_cap if match_expr else (eff_limit + 1)
                     if match_expr:
                         shards_mod.ensure_card_fts_ready(sconn)
                         fts_mode = shards_mod._get_meta(sconn, "fts_mode", "fts5")
@@ -9776,9 +10132,12 @@ def search_cards_index(
                                 f"FROM card_fts JOIN card_index c ON c.rid = card_fts.rowid "
                                 f"WHERE card_fts MATCH ? AND {per_where} "
                                 f"ORDER BY (bm25(card_fts) * {_CARD_PROVENANCE_MULT_SQL}) ASC, "
-                                f"{_CARD_SEVERITY_ORDER_SQL}, c.epic_dir, c.ord LIMIT ?"
+                                f"{_CARD_SEVERITY_ORDER_SQL}, c.epic_dir, c.ord"
+                                + ("" if check_live_guards else " LIMIT ?")
                             )
-                            sc_rows = sconn.execute(sc_sql, [match_expr, *per_params, fetch_cap]).fetchall()
+                            sc_exec_params: list[Any] = [match_expr, *per_params]
+                            if not check_live_guards:
+                                sc_exec_params.append(fetch_cap)
                         else:
                             plain_toks = [t.strip('"').rstrip("*").lower() for t in match_expr.split(" AND ") if t.strip()]
                             like_sql = " AND ".join(
@@ -9792,9 +10151,12 @@ def search_cards_index(
                             sc_sql = (
                                 f"SELECT c.*, -1.0 AS raw_bm25, {_CARD_EFF_EPOCH_SQL} AS eff_ts "
                                 f"FROM card_index c WHERE {per_where} AND {like_sql} "
-                                f"ORDER BY {_CARD_SEVERITY_ORDER_SQL}, c.epic_dir, c.ord LIMIT ?"
+                                f"ORDER BY {_CARD_SEVERITY_ORDER_SQL}, c.epic_dir, c.ord"
+                                + ("" if check_live_guards else " LIMIT ?")
                             )
-                            sc_rows = sconn.execute(sc_sql, [*per_params, *lparams, fetch_cap]).fetchall()
+                            sc_exec_params = [*per_params, *lparams]
+                            if not check_live_guards:
+                                sc_exec_params.append(fetch_cap)
                     else:
                         order_sql = (
                             f"{_CARD_EFF_EPOCH_SQL} DESC, {_CARD_SEVERITY_ORDER_SQL}, c.epic_dir, c.ord, c.card_id"
@@ -9803,13 +10165,36 @@ def search_cards_index(
                         )
                         sc_sql = (
                             f"SELECT c.*, 0.0 AS raw_bm25, {_CARD_EFF_EPOCH_SQL} AS eff_ts "
-                            f"FROM card_index c WHERE {per_where} ORDER BY {order_sql} LIMIT ?"
+                            f"FROM card_index c WHERE {per_where} ORDER BY {order_sql}"
+                            + ("" if check_live_guards else " LIMIT ?")
                         )
-                        sc_rows = sconn.execute(sc_sql, [*per_params, eff_limit + 1]).fetchall()
+                        sc_exec_params = list(per_params)
+                        if not check_live_guards:
+                            sc_exec_params.append(eff_limit + 1)
 
-                    for rank_idx, r in enumerate(sc_rows, start=1):
+                    sc_cur = sconn.execute(sc_sql, sc_exec_params)
+                    kept_sc_rows: list[tuple[sqlite3.Row, str]] = []
+                    while len(kept_sc_rows) < target_cap:
+                        batch = sc_cur.fetchmany(256)
+                        if not batch:
+                            break
+                        for r in batch:
+                            eff_r_sc = (
+                                eff_card_scope_fn(str(r["path"] or ""), str(r["epic_dir"] or ""), sc)
+                                if check_live_guards
+                                else sc
+                            )
+                            if not eff_viewer.can_see(eff_r_sc):
+                                continue
+                            kept_sc_rows.append((r, eff_r_sc))
+                            if len(kept_sc_rows) >= target_cap:
+                                break
+
+                    for rank_idx, (r, eff_r_sc) in enumerate(kept_sc_rows, start=1):
                         item = _card_row_to_match(r)
-                        item["scope_id"] = sc
+                        item["scope_id"] = eff_r_sc
+                        if eff_r_sc != cns_storage.SCOPE_PUBLIC:
+                            item["private"] = True
                         uid_key = str(item["uid"] or item["path"])
                         prov_mult = provenance_tier_multiplier(r["provenance_tier"])
                         rrf_sc = (1.0 / float(DEFAULT_RRF_K + rank_idx)) * prov_mult if match_expr else 0.0
@@ -9838,13 +10223,7 @@ def search_cards_index(
                 )
                 truncated = len(ordered) > eff_limit
                 matches = [t[6] for t in ordered[:eff_limit]]
-                skipped_sql = f"SELECT COUNT(*) FROM card_index_skipped WHERE {cnt_sc_sql}"
-                skipped = int(conn.execute(skipped_sql, cnt_sc_params).fetchone()[0])
-                safe_stats = (
-                    {"privacy_config_changed": bool(stats.get("privacy_config_changed"))}
-                    if (eff_exclude_private and stats)
-                    else stats
-                )
+                skipped = _count_live_visible("card_index_skipped", include_epic=False)
                 return {
                     "matches": matches,
                     "truncated": truncated,
@@ -9855,7 +10234,7 @@ def search_cards_index(
             finally:
                 auto_card_provider.close_all()
 
-        rows: list[tuple[float, sqlite3.Row]] = []
+        rows: list[tuple[float, sqlite3.Row, str]] = []
         if not eff_viewer.visible:
             rows = []
         elif match_expr:
@@ -9871,13 +10250,34 @@ def search_cards_index(
                     f"JOIN card_index c ON c.rid = {tbl}.rowid "
                     f"WHERE {tbl} MATCH ?{where_sql} "
                     f"ORDER BY (bm25({tbl}) * {_CARD_PROVENANCE_MULT_SQL}) ASC, "
-                    f"{_CARD_SEVERITY_ORDER_SQL}, c.epic_dir, c.ord LIMIT ?"
+                    f"{_CARD_SEVERITY_ORDER_SQL}, c.epic_dir, c.ord"
+                    + ("" if check_live_guards else " LIMIT ?")
                 )
-                for r in conn.execute(sql, [match_expr, *params, fetch_cap]).fetchall():
-                    raw_bm25 = float(r["raw_bm25"])
-                    prov_mult = provenance_tier_multiplier(r["provenance_tier"])
-                    weighted = max(1e-4, -raw_bm25) * prov_mult
-                    rows.append((weighted, r))
+                exec_params: list[Any] = [match_expr, *params]
+                if not check_live_guards:
+                    exec_params.append(fetch_cap)
+                cur = conn.execute(sql, exec_params)
+                kept_tbl = 0
+                while kept_tbl < fetch_cap:
+                    batch = cur.fetchmany(256)
+                    if not batch:
+                        break
+                    for r in batch:
+                        raw_sc = str(r["scope_id"] or cns_storage.SCOPE_LOCAL_PRIVATE)
+                        eff_r_sc = (
+                            eff_card_scope_fn(str(r["path"] or ""), str(r["epic_dir"] or ""), raw_sc)
+                            if check_live_guards
+                            else raw_sc
+                        )
+                        if not eff_viewer.can_see(eff_r_sc):
+                            continue
+                        raw_bm25 = float(r["raw_bm25"])
+                        prov_mult = provenance_tier_multiplier(r["provenance_tier"])
+                        weighted = max(1e-4, -raw_bm25) * prov_mult
+                        rows.append((weighted, r, eff_r_sc))
+                        kept_tbl += 1
+                        if kept_tbl >= fetch_cap:
+                            break
             rows.sort(
                 key=lambda item: (
                     -item[0],
@@ -9896,28 +10296,45 @@ def search_cards_index(
             )
             sql = (
                 f"SELECT c.* FROM card_index c WHERE 1=1{where_sql} "
-                f"ORDER BY {order_sql} LIMIT ?"
+                f"ORDER BY {order_sql}"
+                + ("" if check_live_guards else " LIMIT ?")
             )
-            rows = [(0.0, r) for r in conn.execute(sql, [*params, eff_limit + 1]).fetchall()]
+            exec_params = list(params)
+            if not check_live_guards:
+                exec_params.append(eff_limit + 1)
+            cur = conn.execute(sql, exec_params)
+            while len(rows) <= eff_limit:
+                batch = cur.fetchmany(256)
+                if not batch:
+                    break
+                for r in batch:
+                    raw_sc = str(r["scope_id"] or cns_storage.SCOPE_LOCAL_PRIVATE)
+                    eff_r_sc = (
+                        eff_card_scope_fn(str(r["path"] or ""), str(r["epic_dir"] or ""), raw_sc)
+                        if check_live_guards
+                        else raw_sc
+                    )
+                    if not eff_viewer.can_see(eff_r_sc):
+                        continue
+                    rows.append((0.0, r, eff_r_sc))
+                    if len(rows) > eff_limit:
+                        break
         truncated = len(rows) > eff_limit
         matches = []
-        for score, r in rows[:eff_limit]:
+        for score, r, eff_r_sc in rows[:eff_limit]:
             item = _card_row_to_match(r)
+            item["scope_id"] = eff_r_sc
+            if eff_r_sc != cns_storage.SCOPE_PUBLIC:
+                item["private"] = True
             if match_expr:
                 item["score"] = round(score, 6)
             matches.append(item)
-        count_sql = f"SELECT COUNT(*) FROM card_index WHERE {cnt_sc_sql}"
-        skipped_sql = f"SELECT COUNT(*) FROM card_index_skipped WHERE {cnt_sc_sql}"
-        skipped = int(conn.execute(skipped_sql, cnt_sc_params).fetchone()[0])
-        safe_stats = (
-            {"privacy_config_changed": bool(stats.get("privacy_config_changed"))}
-            if (eff_exclude_private and stats)
-            else stats
-        )
+        indexed_cards_n = _count_live_visible("card_index", include_epic=True)
+        skipped = _count_live_visible("card_index_skipped", include_epic=False)
         return {
             "matches": matches,
             "truncated": truncated,
-            "indexed_cards": int(conn.execute(count_sql, cnt_sc_params).fetchone()[0]),
+            "indexed_cards": indexed_cards_n,
             "skipped_invalid": skipped,
             "refresh": safe_stats,
         }
@@ -10000,13 +10417,74 @@ def get_today_activity(
 
     def _op(conn: sqlite3.Connection, mode: str) -> dict[str, Any]:
         stats = _refresh_card_index(conn, root, mode=mode, force=force_refresh) if refresh else {}
+        safe_stats = (
+            {"privacy_config_changed": bool(stats.get("privacy_config_changed"))}
+            if (eff_exclude_private and stats)
+            else stats
+        )
+        live_smap, live_sok, live_reg, live_mounts_ok, has_non_public_mount = (
+            _load_live_card_index_scope_guards(root)
+        )
+        if not eff_viewer.visible or not live_sok or not live_mounts_ok:
+            return {
+                "items": [],
+                "claimed_active": [],
+                "completed_today": [],
+                "updated_or_filed_today": [],
+                "groups": {
+                    "claimed_active": [],
+                    "completed_today": [],
+                    "updated_or_filed_today": [],
+                },
+                "counts": {
+                    "claimed_active": 0,
+                    "completed_today": 0,
+                    "updated_or_filed_today": 0,
+                    "total": 0,
+                },
+                "total_count": 0,
+                "truncated": False,
+                "indexed_cards": 0,
+                "refresh": safe_stats,
+            }
+        check_live_guards = bool(live_smap) or has_non_public_mount
+        _eff_epic_scope_fn, eff_card_scope_fn = _make_live_index_scope_resolvers(
+            root, live_smap, live_reg, has_non_public_mount
+        )
         sql = (
             f"SELECT c.* FROM card_index c WHERE 1=1{where_sql} "
-            f"ORDER BY {_CARD_EFF_EPOCH_SQL} DESC, {_CARD_SEVERITY_ORDER_SQL}, c.epic_dir, c.ord, c.card_id LIMIT ?"
+            f"ORDER BY {_CARD_EFF_EPOCH_SQL} DESC, {_CARD_SEVERITY_ORDER_SQL}, c.epic_dir, c.ord, c.card_id"
+            + ("" if check_live_guards else " LIMIT ?")
         )
-        fetched = conn.execute(sql, [*params, eff_limit + 1]).fetchall() if eff_viewer.visible else []
-        truncated = len(fetched) > eff_limit
-        items = [_card_row_to_match(r) for r in fetched[:eff_limit]]
+        exec_params = list(params)
+        if not check_live_guards:
+            exec_params.append(eff_limit + 1)
+        kept: list[tuple[sqlite3.Row, str]] = []
+        cur = conn.execute(sql, exec_params)
+        while len(kept) <= eff_limit:
+            batch = cur.fetchmany(256)
+            if not batch:
+                break
+            for r in batch:
+                raw_sc = str(r["scope_id"] or cns_storage.SCOPE_LOCAL_PRIVATE)
+                eff_r_sc = (
+                    eff_card_scope_fn(str(r["path"] or ""), str(r["epic_dir"] or ""), raw_sc)
+                    if check_live_guards
+                    else raw_sc
+                )
+                if not eff_viewer.can_see(eff_r_sc):
+                    continue
+                kept.append((r, eff_r_sc))
+                if len(kept) > eff_limit:
+                    break
+        truncated = len(kept) > eff_limit
+        items: list[dict[str, Any]] = []
+        for r, eff_r_sc in kept[:eff_limit]:
+            item = _card_row_to_match(r)
+            item["scope_id"] = eff_r_sc
+            if eff_r_sc != cns_storage.SCOPE_PUBLIC:
+                item["private"] = True
+            items.append(item)
         claimed_active: list[dict[str, Any]] = []
         completed_today: list[dict[str, Any]] = []
         updated_or_filed_today: list[dict[str, Any]] = []
@@ -10020,12 +10498,27 @@ def get_today_activity(
                 claimed_active.append(item)
             else:
                 updated_or_filed_today.append(item)
-        count_sql = f"SELECT COUNT(*) FROM card_index WHERE {cnt_sc_sql}"
-        safe_stats = (
-            {"privacy_config_changed": bool(stats.get("privacy_config_changed"))}
-            if (eff_exclude_private and stats)
-            else stats
-        )
+        if check_live_guards:
+            indexed_cards_n = 0
+            cur_cnt = conn.execute(
+                f"SELECT epic_dir, path, scope_id FROM card_index WHERE {cnt_sc_sql}",
+                cnt_sc_params,
+            )
+            while True:
+                batch = cur_cnt.fetchmany(512)
+                if not batch:
+                    break
+                for crow in batch:
+                    c_sc = eff_card_scope_fn(
+                        str(crow["path"] or ""),
+                        str(crow["epic_dir"] or ""),
+                        str(crow["scope_id"] or cns_storage.SCOPE_LOCAL_PRIVATE),
+                    )
+                    if eff_viewer.can_see(c_sc):
+                        indexed_cards_n += 1
+        else:
+            count_sql = f"SELECT COUNT(*) FROM card_index WHERE {cnt_sc_sql}"
+            indexed_cards_n = int(conn.execute(count_sql, cnt_sc_params).fetchone()[0])
         return {
             "items": items,
             "claimed_active": claimed_active,
@@ -10044,7 +10537,7 @@ def get_today_activity(
             },
             "total_count": len(items),
             "truncated": truncated,
-            "indexed_cards": int(conn.execute(count_sql, cnt_sc_params).fetchone()[0]),
+            "indexed_cards": indexed_cards_n,
             "refresh": safe_stats,
         }
 
@@ -10176,46 +10669,59 @@ def list_epics_index(
             clauses.append(f"lower(status) NOT IN ({', '.join('?' for _ in closed)})")
             params.extend(closed)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        live_smap, live_sok = _load_sidecar_scope_map_fail_closed(root)
-        check_live_sidecar = (not live_sok) or bool(live_smap)
+        live_smap, live_sok, live_reg, live_mounts_ok, has_non_public_mount = (
+            _load_live_card_index_scope_guards(root)
+        )
+        safe_stats = (
+            {"privacy_config_changed": bool(stats.get("privacy_config_changed"))}
+            if (eff_exclude_private and stats)
+            else stats
+        )
+        if not eff_viewer.visible or not live_sok or not live_mounts_ok:
+            return {
+                "epics": [],
+                "indexed_cards": 0,
+                "indexed_epics": 0,
+                "refresh": safe_stats,
+            }
+        check_live_sidecar = bool(live_smap) or has_non_public_mount
+        eff_epic_scope_fn, eff_card_scope_fn = _make_live_index_scope_resolvers(
+            root, live_smap, live_reg, has_non_public_mount
+        )
         vis_counts: dict[str, dict[str, int]] = {}
         indexed_cards_n = 0
-        if eff_viewer.visible:
-            if check_live_sidecar:
-                for cr in conn.execute(
-                    f"SELECT epic_dir, path, status, scope_id FROM card_index WHERE {sc_sql}",
-                    sc_params,
-                ).fetchall():
-                    c_sc = (
-                        cns_storage.SCOPE_LOCAL_PRIVATE
-                        if not live_sok
-                        else _clamp_monotonic_scope(
-                            str(cr["scope_id"] or cns_storage.SCOPE_LOCAL_PRIVATE),
-                            _sidecar_scope_for_rel(str(cr["path"] or ""), live_smap),
-                        )
-                    )
-                    if not eff_viewer.can_see(c_sc):
-                        continue
-                    indexed_cards_n += 1
-                    ed = str(cr["epic_dir"])
-                    st_key = str(cr["status"]).lower()
-                    bucket = vis_counts.setdefault(ed, {"todo": 0, "in_progress": 0, "blocked": 0, "done": 0, "total": 0})
-                    bucket["total"] += 1
-                    if st_key in bucket:
-                        bucket[st_key] += 1
-            else:
-                for cr in conn.execute(
-                    f"SELECT epic_dir, status, COUNT(*) AS cnt FROM card_index WHERE {sc_sql} GROUP BY epic_dir, status",
-                    sc_params,
-                ).fetchall():
-                    ed = str(cr["epic_dir"])
-                    st_key = str(cr["status"]).lower()
-                    cnt = int(cr["cnt"])
-                    indexed_cards_n += cnt
-                    bucket = vis_counts.setdefault(ed, {"todo": 0, "in_progress": 0, "blocked": 0, "done": 0, "total": 0})
-                    bucket["total"] += cnt
-                    if st_key in bucket:
-                        bucket[st_key] += cnt
+        if check_live_sidecar:
+            for cr in conn.execute(
+                f"SELECT epic_dir, path, status, scope_id FROM card_index WHERE {sc_sql}",
+                sc_params,
+            ).fetchall():
+                c_sc = eff_card_scope_fn(
+                    str(cr["path"] or ""),
+                    str(cr["epic_dir"] or ""),
+                    str(cr["scope_id"] or cns_storage.SCOPE_LOCAL_PRIVATE),
+                )
+                if not eff_viewer.can_see(c_sc):
+                    continue
+                indexed_cards_n += 1
+                ed = str(cr["epic_dir"])
+                st_key = str(cr["status"]).lower()
+                bucket = vis_counts.setdefault(ed, {"todo": 0, "in_progress": 0, "blocked": 0, "done": 0, "total": 0})
+                bucket["total"] += 1
+                if st_key in bucket:
+                    bucket[st_key] += 1
+        else:
+            for cr in conn.execute(
+                f"SELECT epic_dir, status, COUNT(*) AS cnt FROM card_index WHERE {sc_sql} GROUP BY epic_dir, status",
+                sc_params,
+            ).fetchall():
+                ed = str(cr["epic_dir"])
+                st_key = str(cr["status"]).lower()
+                cnt = int(cr["cnt"])
+                indexed_cards_n += cnt
+                bucket = vis_counts.setdefault(ed, {"todo": 0, "in_progress": 0, "blocked": 0, "done": 0, "total": 0})
+                bucket["total"] += cnt
+                if st_key in bucket:
+                    bucket[st_key] += cnt
         epics = []
         for r in conn.execute(f"SELECT * FROM epic_index{where} ORDER BY epic_dir", params).fetchall():
             ed = str(r["epic_dir"])
@@ -10226,11 +10732,7 @@ def list_epics_index(
             )
             eff_ep_sc = row_sc
             if check_live_sidecar:
-                eff_ep_sc = (
-                    cns_storage.SCOPE_LOCAL_PRIVATE
-                    if not live_sok
-                    else _clamp_monotonic_scope(row_sc, _sidecar_scope_for_epic(ed, live_smap))
-                )
+                eff_ep_sc = eff_epic_scope_fn(ed, row_sc)
                 if not eff_viewer.can_see(eff_ep_sc):
                     continue
             b = vis_counts.get(ed, {"todo": 0, "in_progress": 0, "blocked": 0, "done": 0, "total": 0})
@@ -10264,24 +10766,15 @@ def list_epics_index(
                 f"SELECT epic_dir, scope_id FROM epic_index WHERE {sc_sql}",
                 sc_params,
             ).fetchall():
-                eff_er_sc = (
-                    cns_storage.SCOPE_LOCAL_PRIVATE
-                    if not live_sok
-                    else _clamp_monotonic_scope(
-                        str(er["scope_id"] or cns_storage.SCOPE_LOCAL_PRIVATE),
-                        _sidecar_scope_for_epic(str(er["epic_dir"] or ""), live_smap),
-                    )
+                eff_er_sc = eff_epic_scope_fn(
+                    str(er["epic_dir"] or ""),
+                    str(er["scope_id"] or cns_storage.SCOPE_LOCAL_PRIVATE),
                 )
                 if eff_viewer.can_see(eff_er_sc):
                     indexed_epics_n += 1
         else:
             epic_count_sql = f"SELECT COUNT(*) FROM epic_index WHERE {sc_sql}"
             indexed_epics_n = int(conn.execute(epic_count_sql, sc_params).fetchone()[0])
-        safe_stats = (
-            {"privacy_config_changed": bool(stats.get("privacy_config_changed"))}
-            if (eff_exclude_private and stats)
-            else stats
-        )
         return {
             "epics": epics,
             "indexed_cards": indexed_cards_n,
