@@ -75,8 +75,8 @@ def test_v240_lean_export_check_and_zero_sorry_axiom() -> None:
         assert not re.search(r"\baxiom\b", txt), f"Found axiom in {lean_path}"
 
     all_mods = sorted((LEAN_DIR / "CnsFormal").glob("*.lean"))
-    assert len(all_mods) == 78
-    assert len(exporter.generate_lean_files()) == 78
+    assert len(all_mods) == 83
+    assert len(exporter.generate_lean_files()) == 83
 
 
 def test_preflight_coherence_gate_matrix_74_exhaustive_parity() -> None:
@@ -330,8 +330,13 @@ def test_chaos_preflight_priv06_and_cyclic_inputs(tmp_path: Path) -> None:
             exclude_private=excl_priv,
         )
         txt = cns_preflight.format_preflight_text(res)
-        assert res["decision"] in cns_preflight.PREFLIGHT_DECISIONS
-        assert res["exit_code"] == (0 if res["allow"] else 2)
+        if res["decision"] == "incomplete_boundary_crossed":
+            assert res["exit_code"] == 3
+            assert res["verdict"] == "INCOMPLETE"
+            assert res["allow"] is False
+        else:
+            assert res["decision"] in cns_preflight.PREFLIGHT_DECISIONS
+            assert res["exit_code"] == (0 if res["allow"] else 2)
 
         # PRIV-06 leak invariance when exclude_private=True
         if excl_priv:
@@ -340,19 +345,20 @@ def test_chaos_preflight_priv06_and_cyclic_inputs(tmp_path: Path) -> None:
                 assert tok not in serialized, f"Iter {i}: PRIV-06 leak of {tok!r} in JSON"
                 assert tok not in txt, f"Iter {i}: PRIV-06 leak of {tok!r} in text"
 
-        # Verify gate parity with pure 256-state evaluator
-        expected_gate = cns_preflight.evaluate_preflight_gate(
-            privacy_partition_ok=("PRIVACY_PARTITION_ERROR" not in res["hard_blocker_codes"]),
-            preflight_enabled=(res["mode"] != "off"),
-            skip_requested=skip_pf,
-            force_requested=force_pf,
-            has_valid_receipt=bool(res["receipt_matched"]),
-            has_hard_blocker=bool(res["hard_blockers"]),
-            has_warning=bool(res["warnings"]),
-            block_on_warnings=(res["block_on"] == "warn_only"),
-        )
-        assert res["decision"] == expected_gate["decision"]
-        assert res["allow"] == expected_gate["allow"]
+        # Verify gate parity with pure 256-state evaluator (tri-state boundary closure upgrades clean PASS -> INCOMPLETE/3)
+        if res["decision"] != "incomplete_boundary_crossed":
+            expected_gate = cns_preflight.evaluate_preflight_gate(
+                privacy_partition_ok=("PRIVACY_PARTITION_ERROR" not in res["hard_blocker_codes"]),
+                preflight_enabled=(res["mode"] != "off"),
+                skip_requested=skip_pf,
+                force_requested=force_pf,
+                has_valid_receipt=bool(res["receipt_matched"]),
+                has_hard_blocker=bool(res["hard_blockers"]),
+                has_warning=bool(res["warnings"]),
+                block_on_warnings=(res["block_on"] == "warn_only"),
+            )
+            assert res["decision"] == expected_gate["decision"]
+            assert res["allow"] == expected_gate["allow"]
 
 
 def test_chaos_worktree_cow_seed_hostile_paths_symlinks_and_secrets(tmp_path: Path) -> None:

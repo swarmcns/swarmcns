@@ -1163,7 +1163,16 @@ def _dual_read_meta_key(rel_posix: str, base_resolved: Path, *, for_write: bool)
         first = parts[0]
         canon = first if first in _REPO_STATE_DIR_CANON_TO_LEGACY else _REPO_STATE_DIR_LEGACY_TO_CANON[first]
         legacy = _REPO_STATE_DIR_CANON_TO_LEGACY[canon]
-        if (base_resolved / canon).exists():
+        other = legacy if first == canon else canon
+        exact_first = base_resolved.joinpath(*parts)
+        exact_first_parent = exact_first.parent
+        # Preserve caller's explicit .cns-*/.eos-* directory when the target or its
+        # parent subdir already exists there so repos with both dirs never misroute.
+        if exact_first.exists() or (len(parts) > 2 and exact_first_parent.is_dir()):
+            resolved_parts[0] = first
+        elif (base_resolved / first).exists() and not base_resolved.joinpath(other, *parts[1:]).exists():
+            resolved_parts[0] = first
+        elif (base_resolved / canon).exists():
             resolved_parts[0] = canon
         elif (base_resolved / legacy).exists():
             resolved_parts[0] = legacy

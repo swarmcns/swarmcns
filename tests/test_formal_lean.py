@@ -801,13 +801,15 @@ def test_skeptic_done_gate_matrix_theorems_and_live_python_parity() -> None:
 def test_visibility_exception_gate_matrix_theorems_and_live_python_parity() -> None:
     root_lean = (LEAN_DIR / "CnsFormal.lean").read_text(encoding="utf-8")
     all_mods = sorted((LEAN_DIR / "CnsFormal").glob("*.lean"))
-    assert len(all_mods) == 81
-    assert len(exporter.generate_lean_files()) == 81
+    assert len(all_mods) == 83
+    assert len(exporter.generate_lean_files()) == 83
     assert re.search(r"^import\s+CnsFormal\.HebbianSignalGateMatrix\s*$", root_lean, flags=re.MULTILINE)
     assert re.search(r"^import\s+CnsFormal\.VisibilityExceptionGateMatrix\s*$", root_lean, flags=re.MULTILINE)
     assert re.search(r"^import\s+CnsFormal\.SpiPluginMonotonicGateMatrix\s*$", root_lean, flags=re.MULTILINE)
     assert re.search(r"^import\s+CnsFormal\.MultiScopeVisibilityMatrix\s*$", root_lean, flags=re.MULTILINE)
     assert re.search(r"^import\s+CnsFormal\.MultiMountLeaseGateMatrix\s*$", root_lean, flags=re.MULTILINE)
+    assert re.search(r"^import\s+CnsFormal\.TriStateValidationGateMatrix\s*$", root_lean, flags=re.MULTILINE)
+    assert re.search(r"^import\s+CnsFormal\.ScopeMatchedDispatchMatrix\s*$", root_lean, flags=re.MULTILINE)
 
     txt = (LEAN_DIR / "CnsFormal" / "VisibilityExceptionGateMatrix.lean").read_text(encoding="utf-8")
     required_theorems = (

@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 9263d140bda8c86e5fa53ba9f3bfefc81afca5f96827f28c917c99cd81f8e17d -->
+<!-- cns-i18n-source-sha256: 4d15e3b62670c2660370e7de8eff9f2fc74c07d4c5c12ad12601e55fa23ba3b5 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 코딩 에이전트를 위한 중앙 신경계](../../docs/images/swarmcns-cover.png)
 
@@ -17,7 +17,7 @@
 
 어떤 코딩 에이전트에서든 *"card this in your CNS"*라고 말해 보세요 — **SwarmCNS™ (`CNS`)**(`pip install swarmcns`, CLI: `cns` / `swarmcns`)는 이미 비용을 지불해 사용 중인 AI 코딩 에이전트들을 채팅, IDE, 머신 너머로 순수 Git 파일 안에서 연결합니다. 모델과 IDE가 **두뇌**라면 SwarmCNS는 이를 잇는 **중앙 신경계(CNS)**로서 클라우드 서버·DB·API 키 없이 영구 **기억**, 실시간 **신경 및 감각**, `$0` **안전 반사**, 그리고 선택형 **고차 오케스트레이션**을 제공합니다.
 
-[빠른 시작](QUICKSTART.ko.md) · [설치 및 플러그인](../../docs/INSTALLATION.md) · [CLI 레퍼런스](../../docs/CLI_REFERENCE.md) · [대시보드 투어](../../docs/DASHBOARD_TOUR.md) · [플랫폼 아키텍처 맵](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [비교 매트릭스](../../docs/COMPARISON_MATRIX.md) · [핸드북 (47개 가이드)](../../docs/handbooks/README.md) · [FAQ (112 문답)](../../docs/FAQ.md) · [보안 모델](../../SECURITY.md) · [검증 기록](../../docs/VERIFICATION.md)
+[빠른 시작](QUICKSTART.ko.md) · [설치 및 플러그인](../../docs/INSTALLATION.md) · [CLI 레퍼런스](../../docs/CLI_REFERENCE.md) · [대시보드 투어](../../docs/DASHBOARD_TOUR.md) · [플랫폼 아키텍처 맵](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [비교 매트릭스](../../docs/COMPARISON_MATRIX.md) · [핸드북 (48개 가이드)](../../docs/handbooks/README.md) · [FAQ (112 문답)](../../docs/FAQ.md) · [보안 모델](../../SECURITY.md) · [검증 기록](../../docs/VERIFICATION.md)
 
 **X 팔로우:** **[@swarmcns](https://x.com/swarmcns)** · **[@novaspivack](https://x.com/novaspivack)** | **Star·등록·구독:** **[GitHub Star](https://github.com/swarmcns/swarmcns)** · **[updates.swarmcns.ai](https://updates.swarmcns.ai)** ([공지 Atom](https://updates.swarmcns.ai/feed.atom) · [릴리스 Atom](https://github.com/swarmcns/swarmcns/releases.atom) · [Discussions](https://github.com/swarmcns/swarmcns/discussions))
 
@@ -81,11 +81,12 @@ Antigravity, Claude Code, Codex, Cursor의 내장 스웜은 일회성이며 단�
 ## 핵심 혁신 기능
 
 - **순수 Git 기반 크로스 IDE Metaswarm 및 앰비언트 탐색:** Claude Code, Codex, Antigravity, Cursor(Grok Build), Gemini CLI, OpenClaw를 하나의 저장소에서 동시에 조율하며 **앰비언트 교차 채팅 탐색**, 편집 전 충돌 협상 및 단일 대변인 중재(`cns ambient`)를 제공합니다 — 서버·DB·API 키 불필요([로컬 Metaswarm 핸드북](../../docs/handbooks/LOCAL_METASWARM_HANDBOOK.md)).
-- **형식 검증과 라이브 테스트 랩으로 입증된 안정성:** 20~50개의 동시 에이전트에 의도적인 정체, 잠금 경합, 독성 카드, 웨이브 중간 킬 스위치를 주입해도 **점유 손실 0건, 상태 손상 0건, `<= 5s` 강제 정지, `<40ms` p95 지연**을 유지했습니다(Autopilot 테스트 랩 `8/8` 스위트, `cns sim-lab`). 프롬프트 수준의 기대가 아닌 수학적 증명이 뒷받침합니다: **`78`개 `sorry` 제로 Lean 4 증명 모듈(`863`개 정리)**, **`13`개 TLA+ 모델(`26`개 구성, `299만+` 상태)**, `<1s` AST 래칫([docs/VERIFICATION.md](../../docs/VERIFICATION.md)).
+- **형식 검증과 라이브 테스트 랩으로 입증된 안정성:** 20~50개의 동시 에이전트에 의도적인 정체, 잠금 경합, 독성 카드, 웨이브 중간 킬 스위치를 주입해도 **점유 손실 0건, 상태 손상 0건, `<= 5s` 강제 정지, `<40ms` p95 지연**을 유지했습니다(Autopilot 테스트 랩 `8/8` 스위트, `cns sim-lab`). 프롬프트 수준의 기대가 아닌 수학적 증명이 뒷받침합니다: **`83`개 `sorry` 제로 Lean 4 증명 모듈(`903`개 정리)**, **`14`개 TLA+ 모델(`28`개 구성, `299만+` 상태)**, `<1s` AST 래칫([docs/VERIFICATION.md](../../docs/VERIFICATION.md)).
+- **스토리지 비의존 Substrate SPI 및 멀티 스코프 격리:** 오버헤드 없는 기본 Git(`git_plain`)을 유지하면서 외부 Git 저장소(`companion_git`), 로컬 SQLite(`sqlite_local` 3-DB WAL), `swarmcns.plugins` 백엔드를 타입 지정 3-상태 읽기, 스코프별 리콜 샤드, `cns resolve`, 3치 `0|1|2|3` 검증, 스코프 격리 보드/검증기/에스컬레이션으로 통합합니다([스토리지 Substrate SPI 핸드북](../../docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md)).
 - **단일 오케스트레이터 체인, 영속 후속 원장 및 선택형 오케스트레이션:** 단독 코딩에서는 제로 오버헤드로 시작하거나, 단일 오케스트레이터 채팅에서 멀티 스트림 **백그라운드 스웜 체인**(`cns chain`)을 실행하고 채팅·14개 언어 대시보드·**Autopilot v2** 전반에서 누락 없는 **후속 작업 원장**(`cns followon`)을 추적하세요. **`13`개 전문가 페르소나**, **`5`개 팀**, **조합형 워크플로우**(`/cns-flow`), **변증법 패널**(`/cns-panel`), **순수 YAML 블루프린트**(`24`개 루프: `19`개 엔지니어링 + `5`개 버티컬 / `28`개 템플릿), **Layer 0.5 AI 헌법**, 원격 Git CAS 리스, `$0` **자가 정리**(`cns housekeep`)도 함께 제공합니다([자율 라이프사이클 핸드북](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md)).
 - **로컬 GraphRAG 리콜, `<100ms` 검색 및 로컬 전략 브리프:** 로컬 SQLite FTS5 + Personalized PageRank(`cns recall`), 고속 검색(`cns find`), 풀 방식 로컬 전용 **전략 다이제스트**(`cns digest --strategy`)로 과거 수정·결정·모순을 즉시 조회합니다([지식 팩토리 핸드북](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md)).
 - **코드를 넘어선 외부 봇·멀티 스트림 & OpenAPI 3.x 허브:** `cns_routing.yaml`, `cns_intake_add` / `cns_intake_resolve`, 기본 dry-run **거버넌스 적용 OpenAPI 3.x 브리지**(`cns openapi`), 서명된 웹훅으로 X·이메일·CRM·지원 알림을 격리된 워크플로우로 연결합니다([외부 봇 핸드북](../../docs/handbooks/EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md)).
-- **14개 언어 오프라인 대시보드, FinOps 및 컴팩트 MCP/ACP 서버:** 제로 CDN UI(아랍어/히브리어 RTL 포함 `14`개 로케일 × `2,731`개 UI 키, 서브웨이 맵, 체인·후속 작업 조종실, 지식 그래프 및 커버리지 보고서, 앰비언트 피어 충돌 해결기, 업스트림 드리프트 레이더), 실증 카드당 비용 FinOps, `cns_extensions` SPI, `cns acp serve`, **`86`개 MCP 도구**(기본 `core` `20`개 도구)([Chief of Staff MCP 핸드북](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md)).
+- **14개 언어 오프라인 대시보드, FinOps 및 컴팩트 MCP/ACP 서버:** 제로 CDN UI(아랍어/히브리어 RTL 포함 `14`개 로케일 × `2,742`개 UI 키, 서브웨이 맵, 체인·후속 작업 조종실, 지식 그래프 및 커버리지 보고서, 앰비언트 피어 충돌 해결기, 업스트림 드리프트 레이더), 실증 카드당 비용 FinOps, `swarmcns.plugins` SPI, `cns acp serve`, **`87`개 MCP 도구**(기본 `core` `20`개 도구, `cns_resolve_source_id` 포함)([Chief of Staff MCP 핸드북](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md)).
 - **제로 트러스트 프라이버시(`PRIV-06`) 및 Fair Source 자유:** 4가지 프라이버시 포스처, OCI 샌드박스, `FSL-1.1-Apache-2.0` Core + `Apache-2.0` Edge — **개인·연구·기업 내부 사용 100% 무료**([SECURITY.md](../../SECURITY.md) · [docs/LICENSING.md](../../docs/LICENSING.md)).
 
 ---
@@ -142,11 +143,11 @@ cns ui
 
 | 역량 | SwarmCNS 제공 기능 | 자세히 보기 |
 | :--- | :--- | :--- |
-| **형식 검증 및 라이브 테스트 랩** | **78개 Lean 4 모듈**(`683` 공개 / `863` 전체 정리, `0 sorry`), **13개 TLA+ 모델**(`26` 구성, `299만+` 상태), `<1s` AST 래칫, `$0` **Autopilot 테스트 랩**(`8/8` 스위트, `36/36` 체크, `cns sim-lab`), **20~50 에이전트 규모 시뮬레이션**(이중 점유 `0`, 손상 `0`, 누락 `0`, `p95 <= 36ms`). | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [형식 검증 핸드북](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
-| **네이티브 MCP & ACP 서버** | 제로 의존성 `stdio` & 루프백 HTTP MCP(**`6`개 프로필·`86`개 도구**: 기본 `core` `20`, `readonly` `43`, `owner_readonly` `43`, `inbox_only` `2`, `cos` `84`, `full` `86`), `16` `--client` 프리셋, 에이전트 프레임워크 레시피(`LangGraph`, `CrewAI`, `Google ADK`, `OpenAI Agents SDK`), 네이티브 `cns acp serve`. | [Chief of Staff MCP](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [MCP 프로필](../../docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
+| **형식 검증 및 라이브 테스트 랩** | **83개 Lean 4 모듈**(`723` 공개 / `903` 전체 정리, `0 sorry`), **14개 TLA+ 모델**(`28` 구성, `299만+` 상태), `<1s` AST 래칫, `$0` **Autopilot 테스트 랩**(`8/8` 스위트, `36/36` 체크, `cns sim-lab`), **20~50 에이전트 규모 시뮬레이션**(이중 점유 `0`, 손상 `0`, 누락 `0`, `p95 <= 36ms`). | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [형식 검증 핸드북](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
+| **네이티브 MCP & ACP 서버** | 제로 의존성 `stdio` & 루프백 HTTP MCP(**`6`개 프로필·`87`개 도구**: 기본 `core` `20`, `readonly` `44`, `owner_readonly` `44`, `inbox_only` `2`, `cos` `85`, `full` `87`), `16` `--client` 프리셋, 에이전트 프레임워크 레시피(`LangGraph`, `CrewAI`, `Google ADK`, `OpenAI Agents SDK`), 네이티브 `cns acp serve`. | [Chief of Staff MCP](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [MCP 프로필](../../docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
 | **공식 IDE 플러그인 및 업그레이드** | **10개 IDE 생태계** 및 **6개 마켓플레이스**용 비충돌 **3계층 설치**(`17`개 `/cns*` 명령, `18`개 스킬, 상시 컨텍스트 부담 제로) 및 `<5s` `--upgrade`. | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE 플러그인 핸드북](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **로컬 GraphRAG 리콜 & 고속 검색** | `0o600` SQLite FTS5 + 2-hop 그래프 리콜(`cns recall`) 및 `cns find`, `<100ms` 지연 증분 갱신, 엄격한 `PRIV-06` 프라이버시 분할. | [지식 팩토리](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [리콜 핸드북](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
-| **모듈, 블루프린트 & `cns_extensions` SPI** | 경량 코어(`PyYAML` + 표준 라이브러리만) + `8`개 선택 모듈, `28`개 템플릿, `24`개 블루프린트(`19`개 엔지니어링 + `5`개 버티컬), `13`개 페르소나, `5`개 팀, `4`개 워크플로우, `47`개 운영 핸드북. | [아키텍처 맵](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [47개 핸드북](../../docs/handbooks/README.md) |
+| **모듈, 블루프린트 & Substrate SPI** | 경량 코어(`PyYAML` + 표준 라이브러리만) + `git_plain`/`companion_git`/`sqlite_local`/`swarmcns.plugins` SPI, `8`개 선택 모듈, `28`개 템플릿, `24`개 블루프린트(`19`개 엔지니어링 + `5`개 버티컬), `13`개 페르소나, `5`개 팀, `4`개 워크플로우, `48`개 운영 핸드북. | [아키텍처 맵](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [48개 핸드북](../../docs/handbooks/README.md) |
 
 ---
 
@@ -156,7 +157,7 @@ cns ui
 
 ### 최근 릴리스
 
-- **네이티브 OpenCode 라이프사이클 훅, FinOps 캐시 적중률 및 자동 귀속, 옵트인 비용 자동 가져오기 및 상시 대시보드 서비스(`v2.5.1`):** 제로 의존성 TypeScript OpenCode 플러그인(`plugins/opencode-swarmcns/cns.ts`, `scripts/install_plugin.py --target opencode` 설치, `tool.execute.before` 카드 가드·실시간 `.cns-board/` 지시 및 후속 항목 주입·`cns doctor` `DOC-10`·`cns verify-repo` 공급망 감사)을 제공합니다. Antigravity·Claude Code·Codex 벤더별 정확한 프롬프트 캐시 적중률(`cns usage leaderboard --json` 및 14개 언어 대시보드 KPI/열, `2,731`개 키), 자동 IDE 세션/단일 클레임 창 귀속, `gemini-4-hydrogen-tiered-high` 등 계층형 Gemini 4 요금, 기본 OFF **Auto-Import IDE Costs** 설정, 루프백 전용 `cns site service install|uninstall|status|restart`(`launchd`/`systemd --user`, `~/.cns` 업그레이드 시 자동 재시작), 원격 전송 IP 고정 및 모바일 헤더 개선을 포함합니다([`CHANGELOG.md#251--2026-12-17`](../../CHANGELOG.md#251--2026-12-17)).
+- **네이티브 OpenCode 라이프사이클 훅, FinOps 캐시 적중률 및 자동 귀속, 옵트인 비용 자동 가져오기 및 상시 대시보드 서비스(`v2.5.1`):** 제로 의존성 TypeScript OpenCode 플러그인(`plugins/opencode-swarmcns/cns.ts`, `scripts/install_plugin.py --target opencode` 설치, `tool.execute.before` 카드 가드·실시간 `.cns-board/` 지시 및 후속 항목 주입·`cns doctor` `DOC-10`·`cns verify-repo` 공급망 감사)을 제공합니다. Antigravity·Claude Code·Codex 벤더별 정확한 프롬프트 캐시 적중률(`cns usage leaderboard --json` 및 14개 언어 대시보드 KPI/열, `2,742`개 키), 자동 IDE 세션/단일 클레임 창 귀속, `gemini-4-hydrogen-tiered-high` 등 계층형 Gemini 4 요금, 기본 OFF **Auto-Import IDE Costs** 설정, 루프백 전용 `cns site service install|uninstall|status|restart`(`launchd`/`systemd --user`, `~/.cns` 업그레이드 시 자동 재시작), 원격 전송 IP 고정 및 모바일 헤더 개선을 포함합니다([`CHANGELOG.md#251--2026-12-17`](../../CHANGELOG.md#251--2026-12-17)).
 
 - **옵트인 제로 노이즈 업스트림 드리프트 레이더 및 단계적 자동 유지보수(`v2.5.0`):** 제로 의존성 외부 CLI, MCP 사양, IDE 통합 및 SDK 어댑터를 옵트인(기본 비활성)으로 감시하고 일반 릴리스 노이즈를 걸러 호환성 파괴·프로토콜·보안 드리프트만 중복 제거된 수신함 알림으로 생성합니다. `report_only`, `approve_pr`, 옵트인 `autopilot_patch` 모드 전반에서 엄격한 코어 경계 및 Lean 4(`78`개 모듈 / `683` 공개 / `863` 전체 정리) 게이트로 소비 저장소를 보호하며, 주간 격리 Live-SDK 카나리 CI(`LangGraph`, `CrewAI`, `Google ADK`, `OpenAI Agents SDK`), 읽기 전용 `cns_upstream_status` MCP 도구(총 `86`개 도구, `core=20` 유지), 14개 언어 대시보드 레이더 제어를 추가하고 Ubuntu CI 안정성을 개선했습니다([`CHANGELOG.md#250--2026-12-16`](../../CHANGELOG.md#250--2026-12-16) · [업스트림 드리프트 레이더 핸드북](../../docs/handbooks/UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md)).
 

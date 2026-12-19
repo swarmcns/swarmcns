@@ -2681,10 +2681,16 @@ def parse_card(
     ref: Any = None,
 ) -> Card:
     target = ref if (ref is not None and store is not None) else path
-    res = _store_read_result(target, store=store, viewer=viewer)
     local_p: Path | None = path
     if store is not None and not store.capabilities().posix_path_backed:
         local_p = None
+    cs = _storage_spi()
+    try:
+        res = _store_read_result(target, store=store, viewer=viewer)
+    except cs.PathEscapeError as exc:
+        if store is not None:
+            raise
+        return Card(path=local_p, meta={}, body="", error=f"unsafe card path: {exc}", read_state="locked")
     return _card_from_read_result(res, path=local_p)
 
 

@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 9263d140bda8c86e5fa53ba9f3bfefc81afca5f96827f28c917c99cd81f8e17d -->
+<!-- cns-i18n-source-sha256: 4d15e3b62670c2660370e7de8eff9f2fc74c07d4c5c12ad12601e55fa23ba3b5 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -17,7 +17,7 @@
 
 在任意编程智能体中说一句 *“card this in your CNS”* —— **SwarmCNS™ (`CNS`)**（`pip install swarmcns`，CLI：`cns` / `swarmcns`）用纯 Git 文件连接你已在付费使用的跨对话、跨 IDE、跨机器 AI 编程智能体。你的模型和 IDE 是**大脑**；SwarmCNS 则是连接它们的**中枢神经系统（CNS）**——提供持久**记忆**、实时**神经与感官**、`$0` **安全反射**以及按需启用的**高阶编排**，零云服务器、零数据库、零强制 API 密钥。
 
-[快速开始](QUICKSTART.zh-CN.md) · [安装与插件](../../docs/INSTALLATION.md) · [CLI 参考](../../docs/CLI_REFERENCE.md) · [仪表盘导览](../../docs/DASHBOARD_TOUR.md) · [平台架构图谱](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [对比矩阵](../../docs/COMPARISON_MATRIX.md) · [操作手册（47 篇指南）](../../docs/handbooks/README.md) · [常见问题（112 问）](../../docs/FAQ.md) · [安全模型](../../SECURITY.md) · [验证报告](../../docs/VERIFICATION.md)
+[快速开始](QUICKSTART.zh-CN.md) · [安装与插件](../../docs/INSTALLATION.md) · [CLI 参考](../../docs/CLI_REFERENCE.md) · [仪表盘导览](../../docs/DASHBOARD_TOUR.md) · [平台架构图谱](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [对比矩阵](../../docs/COMPARISON_MATRIX.md) · [操作手册（48 篇指南）](../../docs/handbooks/README.md) · [常见问题（112 问）](../../docs/FAQ.md) · [安全模型](../../SECURITY.md) · [验证报告](../../docs/VERIFICATION.md)
 
 **在 X 上关注我们：** **[@swarmcns](https://x.com/swarmcns)** · **[@novaspivack](https://x.com/novaspivack)** | **Star、登记与动态：** **[GitHub Star](https://github.com/swarmcns/swarmcns)** · **[updates.swarmcns.ai](https://updates.swarmcns.ai)**（[公告 Atom](https://updates.swarmcns.ai/feed.atom) · [发布 Atom](https://github.com/swarmcns/swarmcns/releases.atom) · [Discussions](https://github.com/swarmcns/swarmcns/discussions)）
 
@@ -81,11 +81,12 @@ Antigravity、Claude Code、Codex 与 Cursor 内置的集群是短暂且困在�
 ## 突破性核心能力
 
 - **纯 Git 跨 IDE Metaswarm 与环境发现：** 同时在同一仓库上协同 Claude Code、Codex、Antigravity、Cursor（Grok Build）、Gemini CLI 与 OpenClaw，具备**环境跨聊天发现**、编辑前重叠协商与单发言人冲突仲裁（`cns ambient`）—— 零云服务器、零数据库、零 API 密钥（[本地 Metaswarm 手册](../../docs/handbooks/LOCAL_METASWARM_HANDBOOK.md)）。
-- **形式化验证 + 真实压测实验室双重背书：** 我们向它并发投入 20–50 个真实智能体 —— 故意注入卡顿、锁争用、毒卡片与波次中途急停 —— 它依然做到**零丢失认领、零状态损坏、`<= 5s` 硬停与 `<40ms` p95 查询延迟**（`8/8` Autopilot 测试实验室套件、`cns sim-lab`）。底层更有数学证明而非“提示词许愿”：**`78` 个零 `sorry` Lean 4 证明模块（`863` 条定理）**、**`13` 个 TLA+ 模型检验规范（`26` 套配置、`299 万+` 状态）**与 `<1s` 静态 AST 棘轮（[docs/VERIFICATION.md](../../docs/VERIFICATION.md)）。
+- **形式化验证 + 真实压测实验室双重背书：** 我们向它并发投入 20–50 个真实智能体 —— 故意注入卡顿、锁争用、毒卡片与波次中途急停 —— 它依然做到**零丢失认领、零状态损坏、`<= 5s` 硬停与 `<40ms` p95 查询延迟**（`8/8` Autopilot 测试实验室套件、`cns sim-lab`）。底层更有数学证明而非“提示词许愿”：**`83` 个零 `sorry` Lean 4 证明模块（`903` 条定理）**、**`14` 个 TLA+ 模型检验规范（`28` 套配置、`299 万+` 状态）**与 `<1s` 静态 AST 棘轮（[docs/VERIFICATION.md](../../docs/VERIFICATION.md)）。
+- **存储无关基底 SPI 与多作用域隔离：** 保持零开销默认 Git（`git_plain`），或挂载外部 Git 仓库（`companion_git`）、本地 SQLite（`sqlite_local` 3-DB WAL）与 `swarmcns.plugins` 插件，配合类型化三态读取、按作用域隔离的召回分片、`cns resolve` 新鲜度解析、三值 `0|1|2|3` 校验及作用域隔离的看板/验证器/升级路由（[存储基底 SPI 手册](../../docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md)）。
 - **单编排器后台集群链、持久后续台账与按需编排：** 单人编码零仪式感，或从单一编排器对话运行多流**后台集群链**（`cns chain`），跨对话、14 语言仪表盘与 **Autopilot v2** 追踪零遗漏**后续任务台账**（`cns followon`）—— 同时配备 **`13` 种专家人格**、**`5` 个命名团队**、**可组合工作流**（`/cns-flow`）、**辩证小组**（`/cns-panel`）、**纯 YAML 蓝图**（`24` 套循环：`19` 个工程 + `5` 个垂直领域 / `28` 种模板）、**Layer 0.5 AI 宪法**、远程 Git CAS 租约与 `$0` **自整理**（`cns housekeep`）（[自主生命周期手册](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md)）。
 - **本地 GraphRAG 召回、`<100ms` 检索与本地策略简报：** 基于本地 SQLite FTS5 + 个性化 PageRank 的混合召回（`cns recall`）、`cns find` 检索以及按需拉取的纯本地**策略摘要**（`cns digest --strategy`），即时定位历史修复、决策与矛盾（[知识工厂手册](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md)）。
 - **超越编程的外部机器人、多流与 OpenAPI 3.x 中心：** 通过声明式 `cns_routing.yaml`、`cns_intake_add` / `cns_intake_resolve`、默认空跑试运行的**受治理 OpenAPI 3.x 工具桥**（`cns openapi`）与签名 Webhook，将 X 书签、邮件桥、CRM 与支持警报路由至隔离工作流（[外部机器人手册](../../docs/handbooks/EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md)）。
-- **14 语言离线仪表盘、FinOps 与精简 MCP/ACP 服务：** 零 CDN 本地界面（`2,731` 个 UI 键 × `14` 种语言含阿拉伯/希伯来语 RTL、地铁图、后台链与后续台账驾驶舱、知识图谱与覆盖率报告、环境同伴冲突解决器、上游漂移雷达）、实证单卡成本 FinOps、`cns_extensions` SPI、`cns acp serve` 与 **`86` 个 MCP 工具**（默认精简 `core` `20` 工具）（[幕僚长 MCP 手册](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md)）。
+- **14 语言离线仪表盘、FinOps 与精简 MCP/ACP 服务：** 零 CDN 本地界面（`2,742` 个 UI 键 × `14` 种语言含阿拉伯/希伯来语 RTL、地铁图、后台链与后续台账驾驶舱、知识图谱与覆盖率报告、环境同伴冲突解决器、上游漂移雷达）、实证单卡成本 FinOps、`swarmcns.plugins` SPI、`cns acp serve` 与 **`87` 个 MCP 工具**（默认精简 `core` `20` 工具，含 `cns_resolve_source_id`）（[幕僚长 MCP 手册](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md)）。
 - **零信任隐私（`PRIV-06`）与 Fair Source 自由：** 四种仓库隐私姿态、加入者 OCI 沙箱与 `FSL-1.1-Apache-2.0` 核心 + `Apache-2.0` 边缘许可 —— **个人、科研与企业内部 100% 免费使用**（[SECURITY.md](../../SECURITY.md) · [docs/LICENSING.md](../../docs/LICENSING.md)）。
 
 ---
@@ -142,11 +143,11 @@ cns ui
 
 | 能力 | SwarmCNS 为你提供什么 | 深入阅读 |
 | :--- | :--- | :--- |
-| **形式化验证与实战测试实验室** | **78 个 Lean 4 模块**（`683` 条公开 / `863` 条总定理，`0 sorry`）、**13 个 TLA+ 模型**（`26` 套配置、`299 万+` 状态）、`<1s` AST 棘轮、`$0` **Autopilot 测试实验室**（`8/8` 套件、`36/36` 检查、`cns sim-lab`）与 **20–50 智能体规模压测**（`0` 双重认领、`0` 损坏、`0` 丢消息、`p95 <= 36ms`）。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
-| **原生 MCP 与 ACP 服务器** | 零依赖 `stdio` 与回环 Streamable-HTTP MCP 服务器，提供 **`86` 个工具与 `6` 个 Lean 4 验证权限档**（默认 `core` `20`、`readonly` `43`、`owner_readonly` `43`、`inbox_only` `2`、`cos` `84`、`full` `86`）、`16` 种 `--client` 预设、智能体框架配方（`LangGraph`、`CrewAI`、`Google ADK`、`OpenAI Agents SDK`）与原生 `cns acp serve`。 | [幕僚长 MCP 手册](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [MCP 权限档](../../docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
+| **形式化验证与实战测试实验室** | **83 个 Lean 4 模块**（`723` 条公开 / `903` 条总定理，`0 sorry`）、**14 个 TLA+ 模型**（`28` 套配置、`299 万+` 状态）、`<1s` AST 棘轮、`$0` **Autopilot 测试实验室**（`8/8` 套件、`36/36` 检查、`cns sim-lab`）与 **20–50 智能体规模压测**（`0` 双重认领、`0` 损坏、`0` 丢消息、`p95 <= 36ms`）。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
+| **原生 MCP 与 ACP 服务器** | 零依赖 `stdio` 与回环 Streamable-HTTP MCP 服务器，提供 **`87` 个工具与 `6` 个 Lean 4 验证权限档**（默认 `core` `20`、`readonly` `44`、`owner_readonly` `44`、`inbox_only` `2`、`cos` `85`、`full` `87`）、`16` 种 `--client` 预设、智能体框架配方（`LangGraph`、`CrewAI`、`Google ADK`、`OpenAI Agents SDK`）与原生 `cns acp serve`。 | [幕僚长 MCP 手册](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [MCP 权限档](../../docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
 | **官方 IDE 插件与安全升级** | 覆盖 **10 大 IDE 生态**与 **6 大插件市场/注册表**的零冲突 **3 层安装**（`17` 条 `/cns*` 斜杠命令、`18` 个技能、`0` 常驻上下文膨胀）与 `<5s` `--upgrade`。 | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE 插件手册](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **本地 GraphRAG 召回与检索** | 本地 `0o600` SQLite FTS5 + 2 跳图召回（`cns recall`）与高速索引检索（`cns find`），`<100ms` 懒增量刷新与严格 `PRIV-06` 隐私分区。 | [知识工厂手册](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [召回手册](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
-| **可组合模块、蓝图与 `cns_extensions` SPI** | 默认轻量核心（仅 `PyYAML` + 标准库），外加 `8` 个按需模块（`autopilot`、`theory`、`lean`、`experiments`、`releases`、`ops`、`github_bridge`、`trackers`）、`28` 模板、`24` 蓝图（`19` 工程 + `5` 垂直）、`13` 人格、`5` 团队、`4` 工作流与 `47` 篇操作手册。 | [平台架构图谱](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [47 篇手册](../../docs/handbooks/README.md) |
+| **可组合模块、蓝图与存储基底 SPI** | 默认轻量核心（仅 `PyYAML` + 标准库），外加 `git_plain`/`companion_git`/`sqlite_local`/`swarmcns.plugins` SPI、`8` 个按需模块（`autopilot`、`theory`、`lean`、`experiments`、`releases`、`ops`、`github_bridge`、`trackers`）、`28` 模板、`24` 蓝图（`19` 工程 + `5` 垂直）、`13` 人格、`5` 团队、`4` 工作流与 `48` 篇操作手册。 | [平台架构图谱](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [48 篇手册](../../docs/handbooks/README.md) |
 
 ---
 
@@ -156,7 +157,7 @@ cns ui
 
 ### 近期版本
 
-- **原生 OpenCode 生命周期钩子、FinOps 提示缓存命中率与自动归因、按需自动导入成本与常驻仪表盘服务（`v2.5.1`）：** 推出零依赖 TypeScript OpenCode 插件（`plugins/opencode-swarmcns/cns.ts`，通过 `scripts/install_plugin.py --target opencode` 安装，提供 `tool.execute.before` 卡片保护、实时 `.cns-board/` 指令与后续事项注入，以及 `cns doctor` `DOC-10` 与 `cns verify-repo` 供应链审计）；在 `cns usage leaderboard --json` 与 14 语言仪表盘（`2,731` 键）中新增按厂商精准计算的提示缓存命中率（Antigravity、Claude Code、Codex）、IDE 会话与单卡认领窗口自动归因及 `gemini-4-hydrogen-tiered-high` 等分级 Gemini 4 定价；新增默认关闭的仪表盘 **Auto-Import IDE Costs** 开关和仅限回环的常驻 `cns site service install|uninstall|status|restart`（`launchd`/`systemd --user`，升级 `~/.cns` 时平滑自动重启），并加固远程传输 IP 固定与移动端标题栏（[`CHANGELOG.md#251--2026-12-17`](../../CHANGELOG.md#251--2026-12-17)）。
+- **原生 OpenCode 生命周期钩子、FinOps 提示缓存命中率与自动归因、按需自动导入成本与常驻仪表盘服务（`v2.5.1`）：** 推出零依赖 TypeScript OpenCode 插件（`plugins/opencode-swarmcns/cns.ts`，通过 `scripts/install_plugin.py --target opencode` 安装，提供 `tool.execute.before` 卡片保护、实时 `.cns-board/` 指令与后续事项注入，以及 `cns doctor` `DOC-10` 与 `cns verify-repo` 供应链审计）；在 `cns usage leaderboard --json` 与 14 语言仪表盘（`2,742` 键）中新增按厂商精准计算的提示缓存命中率（Antigravity、Claude Code、Codex）、IDE 会话与单卡认领窗口自动归因及 `gemini-4-hydrogen-tiered-high` 等分级 Gemini 4 定价；新增默认关闭的仪表盘 **Auto-Import IDE Costs** 开关和仅限回环的常驻 `cns site service install|uninstall|status|restart`（`launchd`/`systemd --user`，升级 `~/.cns` 时平滑自动重启），并加固远程传输 IP 固定与移动端标题栏（[`CHANGELOG.md#251--2026-12-17`](../../CHANGELOG.md#251--2026-12-17)）。
 
 - **按需零噪音上游漂移雷达与分级自动维护（`v2.5.0`）：** 按需（默认关闭）监测零依赖外部 CLI、MCP 规范、IDE 集成与 SDK 适配器，过滤常规发布噪音，仅在出现破坏性变更、协议漂移或安全漂移时开启去重收件箱告警；在 `report_only`、`approve_pr` 与按需启用的 `autopilot_patch` 模式下通过严格核心边界与 Lean 4（`78` 个模块 / `683` 条公开 / `863` 条总定理）门控保护消费仓库；新增每周隔离的 Live-SDK 金丝雀 CI（`LangGraph`、`CrewAI`、`Google ADK`、`OpenAI Agents SDK`）、只读 `cns_upstream_status` MCP 工具（共 `86` 个工具，保持 `core=20`）、14 语言仪表盘雷达控件并提升 Ubuntu CI 稳定性（[`CHANGELOG.md#250--2026-12-16`](../../CHANGELOG.md#250--2026-12-16) · [上游漂移雷达手册](../../docs/handbooks/UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md)）。
 

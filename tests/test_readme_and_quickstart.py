@@ -315,7 +315,13 @@ def test_readme_formal_section_branding_and_credits() -> None:
         "NextBatchPolicyGateMatrix.lean",
         "CnsChainFollowOnLifecycle.tla",
         "UpstreamDriftGateMatrix.lean",
-        "78 Lean 4 modules with `683` public theorems",
+        "SpiPluginMonotonicGateMatrix.lean",
+        "MultiScopeVisibilityMatrix.lean",
+        "MultiMountLeaseGateMatrix.lean",
+        "TriStateValidationGateMatrix.lean",
+        "ScopeMatchedDispatchMatrix.lean",
+        "CnsMultiMountLeaseFencing.tla",
+        "83 Lean 4 modules with `723` public theorems",
         "scripts/run_tlc.py",
         "scripts/export_cns_tables_to_lean.py",
         "scripts/check_cns_invariants.py",
@@ -351,8 +357,8 @@ def test_quickstart_modernized_and_synchronized_with_readme() -> None:
 
     assert f"v{CNS_VERSION}" in quickstart
     assert f"v{CNS_VERSION}" in readme
-    assert "47" in readme and "Handbooks" in readme
-    assert "47 Operational Handbooks" in quickstart
+    assert "48" in readme and "Handbooks" in readme
+    assert "48 Operational Handbooks" in quickstart
     assert "docs/CLI_REFERENCE.md" in readme
     assert "docs/INSTALLATION.md" in readme
     assert "WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md" in readme
@@ -569,7 +575,7 @@ def test_runbook_cli_commands_and_blueprint_vars_parse_cleanly(tmp_path: Path) -
     assert checked_cmds >= 40
     assert checked_bp_vars >= 4
 
-    # CLI Reference readonly MCP profile table must enumerate every read-tier tool (43 total)
+    # CLI Reference readonly MCP profile table must enumerate every read-tier tool (44 total)
     cli_ref_text = (ROOT / "docs" / "CLI_REFERENCE.md").read_text(encoding="utf-8")
     readonly_row = next(
         (ln for ln in cli_ref_text.splitlines() if ln.startswith("| **`readonly`** |")),
@@ -577,7 +583,7 @@ def test_runbook_cli_commands_and_blueprint_vars_parse_cleanly(tmp_path: Path) -
     )
     assert readonly_row, "docs/CLI_REFERENCE.md missing **`readonly`** MCP profile row"
     read_tools = sorted(k for k, spec in cns_mcp._build_tool_registry().items() if spec.tier == "read")
-    assert len(read_tools) == 43
+    assert len(read_tools) == 44
     for tool_name in read_tools:
         assert f"`{tool_name}`" in readonly_row, f"docs/CLI_REFERENCE.md readonly table missing MCP tool {tool_name!r}"
 

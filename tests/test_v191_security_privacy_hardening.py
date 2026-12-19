@@ -87,7 +87,7 @@ def _create_epic_with_card(
     card_id: str,
     *,
     title: str = "Sample Task",
-    visibility: str = "tracked",
+    visibility: str = "public",
     private_meta: bool = False,
 ) -> Any:
     ep_dir = repo / epic_rel
@@ -773,7 +773,7 @@ def test_res01_mcp_card_lifecycle_email_cos_and_protocol_version(tmp_path: Path)
     assert init_res["protocolVersion"] == "2025-06-18"
 
     tools_cos = cos_srv.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
-    assert len(tools_cos) == 84
+    assert len(tools_cos) == 85
     cos_names = {t["name"] for t in tools_cos}
     for expected_tool in (
         "cns_card_archive",

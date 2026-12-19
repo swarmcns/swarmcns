@@ -15449,6 +15449,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       <section id="overviewActiveEpicsHost">${activeEpicsProgressHtml}</section>
       <section id="overviewWakeTriggersHost"></section>
       <section id="overviewUpstreamRadarHost"></section>
+      <section id="overviewStorageSpiHost"></section>
       <section id="overviewWorktreeHost" class="wt-health-panel"></section>
 
       ${
@@ -15775,7 +15776,74 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     if (overviewUpstreamHost) {
       renderOverviewUpstreamRadar(overviewUpstreamHost);
     }
+    const overviewStorageSpiHost = document.getElementById("overviewStorageSpiHost");
+    if (overviewStorageSpiHost) {
+      renderOverviewStorageSpiStrip(overviewStorageSpiHost, SNAP);
+    }
     applyCollapsiblePanes(el);
+  }
+
+  function renderOverviewStorageSpiStrip(host, snap) {
+    if (!host) return;
+    const meta = snap && snap.meta && typeof snap.meta === "object" ? snap.meta : {};
+    const storage = meta.storage && typeof meta.storage === "object" ? meta.storage : {};
+    const backendRaw = String(storage.backend || meta.storage_backend || "git_plain").trim() || "git_plain";
+    const mountsList = Array.isArray(storage.mounts)
+      ? storage.mounts
+      : Array.isArray(meta.storage_mounts)
+        ? meta.storage_mounts
+        : [];
+    const mountCount = mountsList.length > 0 ? mountsList.length : Number(storage.mount_count || 1);
+
+    const scopesList = Array.isArray(storage.viewer_scopes)
+      ? storage.viewer_scopes
+      : Array.isArray(meta.viewer_scopes)
+        ? meta.viewer_scopes
+        : [];
+    const scopeLabel = scopesList.length > 0
+      ? scopesList.map((s) => String(s || "").trim()).filter(Boolean).join(", ")
+      : String(storage.scope_clearance || meta.scope_clearance || "public").trim() || "public";
+
+    const cov = (storage.coverage && typeof storage.coverage === "object")
+      ? storage.coverage
+      : (meta.tristate_coverage && typeof meta.tristate_coverage === "object")
+        ? meta.tristate_coverage
+        : (snap && snap.audit && snap.audit.coverage && typeof snap.audit.coverage === "object")
+          ? snap.audit.coverage
+          : {};
+    const verdict = String(cov.verdict || storage.verdict || "PASS").trim().toUpperCase();
+    const lockedCount = Array.isArray(cov.locked_skipped_scopes) ? cov.locked_skipped_scopes.length : 0;
+
+    let covCls = "pill-ready";
+    let covText = t("storage_spi.coverage_pass");
+    if (verdict === "ERROR") {
+      covCls = "pill-danger";
+      covText = t("storage_spi.coverage_error");
+    } else if (verdict === "FAIL") {
+      covCls = "pill-danger";
+      covText = t("storage_spi.coverage_fail");
+    } else if (verdict === "INCOMPLETE") {
+      covCls = "pill-held";
+      covText = lockedCount > 0
+        ? t("storage_spi.coverage_incomplete_scopes", { count: formatLocalizedNumber(lockedCount) })
+        : t("storage_spi.coverage_incomplete");
+    }
+
+    host.innerHTML = `
+      <div id="overviewStorageSpiStrip" class="storage-spi-strip" role="region" aria-label="${esc(t("storage_spi.aria_label"))}">
+        <div class="storage-spi-group">
+          <strong class="storage-spi-title">${esc(t("storage_spi.title"))}</strong>
+          <span class="pill pill-mono" id="storageSpiBackendBadge">${esc(t("storage_spi.backend_badge", { backend: backendRaw }))}</span>
+          ${mountCount > 1 ? `<span class="pill pill-mono" id="storageSpiMountsBadge">${esc(t("storage_spi.mounts_badge", { count: formatLocalizedNumber(mountCount) }))}</span>` : ""}
+          <span class="pill pill-mono" id="storageSpiScopeBadge">${esc(t("storage_spi.scope_badge", { scope: scopeLabel }))}</span>
+          <span class="pill ${covCls}" id="storageSpiCoverageBadge">${esc(covText)}</span>
+        </div>
+        <div class="storage-spi-resolve" id="storageSpiResolveHint">
+          <span>${esc(t("storage_spi.resolve_hint"))}</span>
+          <code class="storage-spi-code" dir="ltr">cns resolve &lt;source_id&gt;</code>
+        </div>
+      </div>
+    `;
   }
 
   function renderCardReviewBadgeHtml(it) {

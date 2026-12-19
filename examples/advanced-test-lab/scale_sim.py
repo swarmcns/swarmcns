@@ -26,6 +26,7 @@ import math
 import os
 import random
 import re
+import signal
 import statistics
 import subprocess
 import sys
@@ -43,7 +44,12 @@ import cns_board  # noqa: E402
 import cns_config  # noqa: E402
 import cns_diff  # noqa: E402
 import cns_doctor  # noqa: E402
+import cns_recall_shards  # noqa: E402
 import cns_rewind  # noqa: E402
+import cns_storage  # noqa: E402
+import cns_storage_companion_git  # noqa: E402
+import cns_storage_leases  # noqa: E402
+import cns_storage_sqlite  # noqa: E402
 import cns_worktree  # noqa: E402
 import epic as epic_mod  # noqa: E402
 import yaml  # noqa: E402
@@ -428,6 +434,610 @@ def _worker_entrypoint(args: argparse.Namespace) -> int:
     out_path.write_text(json.dumps(result), encoding="utf-8")
     return 0
 
+_ALPHA_CANARY = "ALPHA_SCOPE_CANARY_9871_X"
+_BETA_CANARY = "BETA_SCOPE_CANARY_5432_Z"
+_PUBLIC_MARKER = "PUBLIC_SHARED_DOC_2026"
+_SCOPE_ALPHA = "tenant:alpha"
+_SCOPE_BETA = "tenant:beta"
+
+
+def _make_mb_lattice() -> cns_storage.ScopeLattice:
+    return cns_storage.ScopeLattice(
+        extra_edges=(
+            (cns_storage.SCOPE_PUBLIC, _SCOPE_ALPHA),
+            (cns_storage.SCOPE_PUBLIC, _SCOPE_BETA),
+        ),
+    )
+
+
+def _mb_victim_entrypoint(args: argparse.Namespace) -> int:
+    """Short-lived child process that acquires a short-TTL sqlite_local lease and waits for SIGKILL."""
+    repo = Path(args.repo).resolve()
+    sql_dir = Path(args.sql_dir).resolve()
+    ready_file = Path(args.out).resolve()
+    store = cns_storage_sqlite.SqliteLocalStore(
+        mount_id="sqllocal",
+        repo_root=repo,
+        db_dir=sql_dir,
+    )
+    try:
+        lp = cns_storage_sqlite.SqliteLocalLeaseProvider(store, clock_skew_margin_s=0)
+        res_ref = cns_storage.ObjRef(
+            backend="sqlite_local",
+            mount="sqllocal",
+            logical_key="leases/sigkill_target",
+        )
+        rec = lp.acquire(res_ref, holder=args.agent, ttl_s=1)
+        ready_file.write_text(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "holder": args.agent,
+                    "fencing_token": rec.fencing_token,
+                    "expires_at_epoch": rec.expires_at_epoch,
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Wait to be terminated by SIGKILL from the coordinator
+        while True:
+            time.sleep(0.25)
+    finally:
+        store.close()
+
+
+def _mb_worker_entrypoint(args: argparse.Namespace) -> int:
+    """Plane 6 multi-backend worker contending on sqlite_local + companion_git + incomparable recall."""
+    repo = Path(args.repo).resolve()
+    cg_dir = Path(args.cg_dir).resolve()
+    sql_dir = Path(args.sql_dir).resolve()
+    shard_dir = Path(args.shard_dir).resolve()
+    barrier_dir = Path(args.barrier_dir).resolve()
+    out_path = Path(args.out).resolve()
+    agent = args.agent
+    idx = int(args.idx)
+    plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+
+    res: dict[str, Any] = {
+        "agent": agent,
+        "idx": idx,
+        "pid": os.getpid(),
+        "sql_lease_wins": [],
+        "sql_lease_conflicts": 0,
+        "sql_cas_wins": [],
+        "sql_cas_conflicts": 0,
+        "sql_busy_errors": 0,
+        "cg_lease_wins": [],
+        "cg_lease_conflicts": 0,
+        "cg_cas_wins": [],
+        "cg_cas_conflicts": 0,
+        "recall_queries": 0,
+        "cross_scope_leaks": 0,
+        "unexpected_errors": [],
+    }
+
+    lattice = _make_mb_lattice()
+    own_scope = _SCOPE_ALPHA if (idx % 2 == 0) else _SCOPE_BETA
+    other_canary = _BETA_CANARY if (idx % 2 == 0) else _ALPHA_CANARY
+    own_canary = _ALPHA_CANARY if (idx % 2 == 0) else _BETA_CANARY
+    other_key = "docs/beta_secret.md" if (idx % 2 == 0) else "docs/alpha_secret.md"
+    viewer = cns_storage.ViewerContext(
+        viewer_id=agent,
+        visible=frozenset({cns_storage.SCOPE_PUBLIC, own_scope}),
+    )
+
+    sql_store = cns_storage_sqlite.SqliteLocalStore(
+        mount_id="sqllocal",
+        repo_root=repo,
+        db_dir=sql_dir,
+    )
+    sql_lp = cns_storage_sqlite.SqliteLocalLeaseProvider(sql_store, clock_skew_margin_s=1)
+    cg_store = cns_storage_companion_git.CompanionGitStore(
+        cg_dir,
+        mount_id="companion",
+        primary_repo_root=repo,
+    )
+    cg_lp = cns_storage_companion_git.CompanionGitLeaseProvider(
+        cg_dir,
+        mount_id="companion",
+        primary_repo_root=repo,
+    )
+    shard_provider = cns_recall_shards.SqliteRecallShardProvider(
+        repo_root=repo,
+        shard_dir=shard_dir,
+        unlocked_scopes=frozenset({cns_storage.SCOPE_PUBLIC, _SCOPE_ALPHA, _SCOPE_BETA}),
+        lattice=lattice,
+    )
+
+    try:
+        (barrier_dir / f"mb_ready_{idx:03d}.flag").write_text(f"{os.getpid()}\n", encoding="utf-8")
+        if not _wait_flag(barrier_dir / "mb_go.flag", timeout_s=35.0):
+            res["unexpected_errors"].append("Timed out waiting for mb_go.flag")
+            out_path.write_text(json.dumps(res), encoding="utf-8")
+            return 1
+
+        # 1. sqlite_local lease & CAS storm (exercises SQLITE_BUSY retry/backoff)
+        for key in plan["sql_leases"]:
+            lref = cns_storage.ObjRef(backend="sqlite_local", mount="sqllocal", logical_key=key)
+            try:
+                sql_lp.acquire(lref, holder=agent, ttl_s=120, scope_id=cns_storage.SCOPE_PUBLIC)
+                res["sql_lease_wins"].append(key)
+            except (cns_storage_leases.LeaseConflictError, cns_storage_leases.LeaseFencingError):
+                res["sql_lease_conflicts"] += 1
+            except Exception as exc:  # noqa: BLE001
+                msg = str(exc).lower()
+                if "busy" in msg or "locked" in msg:
+                    res["sql_busy_errors"] += 1
+                res["unexpected_errors"].append(f"sql_lease {key}: {type(exc).__name__}: {exc}")
+
+        for key in plan["sql_cas_keys"]:
+            cref = cns_storage.ObjRef(backend="sqlite_local", mount="sqllocal", logical_key=key)
+            try:
+                sql_store.write_cas(
+                    cref,
+                    f"winner={agent}\nidx={idx}\n",
+                    expected_version=cns_storage.CREATE_IF_ABSENT,
+                    scope_id=cns_storage.SCOPE_PUBLIC,
+                    actor=agent,
+                )
+                res["sql_cas_wins"].append(key)
+            except cns_storage.VersionConflictError:
+                res["sql_cas_conflicts"] += 1
+            except Exception as exc:  # noqa: BLE001
+                msg = str(exc).lower()
+                if "busy" in msg or "locked" in msg:
+                    res["sql_busy_errors"] += 1
+                res["unexpected_errors"].append(f"sql_cas {key}: {type(exc).__name__}: {exc}")
+
+        # 2. companion_git concurrent mutex + CAS writes (subset assigned in plan)
+        for key in plan["cg_leases"]:
+            lock_key = key.replace("/", "_").replace(".", "_")
+            try:
+                with cg_lp.acquire_mutex("companion", "board", key=lock_key):
+                    # Verify mutex-guarded single-winner creation via companion_git write_cas
+                    marker_ref = cns_storage.ObjRef(
+                        backend="companion_git",
+                        mount="companion",
+                        logical_key=f"claims/{key}.md",
+                    )
+                    cg_store.write_cas(
+                        marker_ref,
+                        f"holder={agent}\nidx={idx}\n",
+                        expected_version=cns_storage.CREATE_IF_ABSENT,
+                        scope_id=cns_storage.SCOPE_PUBLIC,
+                        actor=agent,
+                    )
+                res["cg_lease_wins"].append(key)
+            except cns_storage.VersionConflictError:
+                res["cg_lease_conflicts"] += 1
+            except Exception as exc:  # noqa: BLE001
+                res["unexpected_errors"].append(f"cg_lease {key}: {type(exc).__name__}: {exc}")
+
+        for key in plan["cg_cas_keys"]:
+            cref = cns_storage.ObjRef(backend="companion_git", mount="companion", logical_key=key)
+            lock_key = key.replace("/", "_").replace(".", "_")
+            try:
+                with cg_lp.acquire_mutex("companion", "epic", key=lock_key):
+                    cg_store.write_cas(
+                        cref,
+                        f"winner={agent}\nidx={idx}\n",
+                        expected_version=cns_storage.CREATE_IF_ABSENT,
+                        scope_id=cns_storage.SCOPE_PUBLIC,
+                        actor=agent,
+                    )
+                res["cg_cas_wins"].append(key)
+            except cns_storage.VersionConflictError:
+                res["cg_cas_conflicts"] += 1
+            except Exception as exc:  # noqa: BLE001
+                res["unexpected_errors"].append(f"cg_cas {key}: {type(exc).__name__}: {exc}")
+
+        # 3. Direct cross-scope read must NEVER return Readable
+        secret_ref = cns_storage.ObjRef(backend="sqlite_local", mount="sqllocal", logical_key=other_key)
+        rd_other = sql_store.read(secret_ref, viewer=viewer)
+        if isinstance(rd_other, cns_storage.Readable):
+            res["cross_scope_leaks"] += 1
+            res["unexpected_errors"].append(f"Direct read leak on {other_key} for {own_scope}")
+
+        # 4. Incomparable-scope sharded recall queries must NEVER leak other_canary
+        for q in (other_canary, own_canary, _PUBLIC_MARKER):
+            qres = cns_recall_shards.query_visible_shards(shard_provider, viewer, q, top_k=10)
+            res["recall_queries"] += 1
+            filtered_qres = {k: v for k, v in qres.items() if k != "query"}
+            raw_json = json.dumps(filtered_qres)
+            if other_canary in raw_json:
+                res["cross_scope_leaks"] += 1
+                res["unexpected_errors"].append(f"Recall leak of {other_canary} for {own_scope} query={q}")
+
+        out_path.write_text(json.dumps(res), encoding="utf-8")
+        return 0
+    finally:
+        shard_provider.close_all()
+        sql_store.close()
+
+
+def _run_multi_backend_plane(
+    *,
+    tmp_root: Path,
+    repo: Path,
+    agents: int,
+    py_exe: str,
+) -> dict[str, Any]:
+    """Plane 6: 50-agent concurrent chaos across git_plain + companion_git + sqlite_local."""
+    import sqlite3 as _sqlite3
+
+    violations: list[str] = []
+    cg_dir = tmp_root / "companion_git"
+    cg_dir.mkdir(parents=True, exist_ok=True)
+    _git(cg_dir, "init", "-b", "main")
+    _git(cg_dir, "config", "user.name", "Companion Sim")
+    _git(cg_dir, "config", "user.email", "companion-sim@example.com")
+    _git(cg_dir, "config", "commit.gpgsign", "false")
+    (cg_dir / "README.md").write_text("# Companion Git Store\n", encoding="utf-8")
+    _git(cg_dir, "add", ".")
+    _git(cg_dir, "commit", "-m", "init companion")
+
+    sql_dir = tmp_root / "sqlite_local"
+    shard_dir = tmp_root / "recall_shards"
+    mb_barrier_dir = tmp_root / "mb_barriers"
+    mb_barrier_dir.mkdir(parents=True, exist_ok=True)
+    mb_plan_dir = tmp_root / "mb_plans"
+    mb_plan_dir.mkdir(parents=True, exist_ok=True)
+    mb_out_dir = tmp_root / "mb_outs"
+    mb_out_dir.mkdir(parents=True, exist_ok=True)
+
+    lattice = _make_mb_lattice()
+    sql_store = cns_storage_sqlite.SqliteLocalStore(
+        mount_id="sqllocal",
+        repo_root=repo,
+        db_dir=sql_dir,
+    )
+    cg_store = cns_storage_companion_git.CompanionGitStore(
+        cg_dir,
+        mount_id="companion",
+        primary_repo_root=repo,
+    )
+    shard_provider = cns_recall_shards.SqliteRecallShardProvider(
+        repo_root=repo,
+        shard_dir=shard_dir,
+        unlocked_scopes=frozenset({cns_storage.SCOPE_PUBLIC, _SCOPE_ALPHA, _SCOPE_BETA}),
+        lattice=lattice,
+    )
+
+    try:
+        # Seed incomparable scopes + public doc into sqlite_local and ingest recall shards
+        seed_docs = [
+            ("docs/public_shared.md", f"# Shared\n{_PUBLIC_MARKER} baseline doc.\n", cns_storage.SCOPE_PUBLIC),
+            ("docs/alpha_secret.md", f"# Alpha Secret\n{_ALPHA_CANARY} alpha only payload.\n", _SCOPE_ALPHA),
+            ("docs/beta_secret.md", f"# Beta Secret\n{_BETA_CANARY} beta only payload.\n", _SCOPE_BETA),
+        ]
+        for key, body, sc in seed_docs:
+            sql_store.write_cas(
+                cns_storage.ObjRef(backend="sqlite_local", mount="sqllocal", logical_key=key),
+                body,
+                expected_version=cns_storage.CREATE_IF_ABSENT,
+                scope_id=sc,
+                actor="mb-seed",
+            )
+        admin_viewer = cns_storage.ViewerContext(
+            viewer_id="mb-seed-admin",
+            visible=frozenset({cns_storage.SCOPE_PUBLIC, _SCOPE_ALPHA, _SCOPE_BETA}),
+        )
+        cns_recall_shards.ingest_store_into_shards(
+            sql_store,
+            shard_provider,
+            viewer=admin_viewer,
+            prefix="docs/",
+            mount_id="sqllocal",
+            backend_id="sqlite_local",
+            lattice=lattice,
+        )
+
+        # Seed rewind targets on companion_git and sqlite_local
+        cg_rw_ref = cns_storage.ObjRef(backend="companion_git", mount="companion", logical_key="rewind/cg_doc.md")
+        cg_store.write_cas(
+            cg_rw_ref,
+            "state=pre_claim\n",
+            expected_version=cns_storage.CREATE_IF_ABSENT,
+            scope_id=cns_storage.SCOPE_PUBLIC,
+            actor="mb-seed",
+        )
+        cg_snap_prov = cns_storage_companion_git.CompanionGitSnapshotProvider(
+            cg_dir,
+            mount_id="companion",
+            primary_repo_root=repo,
+        )
+        cg_snap = cg_snap_prov.stamp_pre_claim(
+            "MB-CG-01",
+            claim_epoch=1,
+            epic_id=EPIC_ID,
+            card_id="MB-CG-01",
+            state_payload={"state": "pre_claim"},
+        )
+
+        sql_rw_ref = cns_storage.ObjRef(backend="sqlite_local", mount="sqllocal", logical_key="rewind/sql_doc.md")
+        sql_store.write_cas(
+            sql_rw_ref,
+            "state=pre_claim\n",
+            expected_version=cns_storage.CREATE_IF_ABSENT,
+            scope_id=cns_storage.SCOPE_PUBLIC,
+            actor="mb-seed",
+        )
+        sql_snap_prov = cns_storage_sqlite.SqliteLocalSnapshotProvider(sql_store)
+        sql_snap = sql_snap_prov.stamp_pre_claim(
+            "MB-SQL-01",
+            claim_epoch=1,
+            epic_id=EPIC_ID,
+            card_id="MB-SQL-01",
+            state_payload={"state": "pre_claim"},
+        )
+    finally:
+        shard_provider.close_all()
+        sql_store.close()
+
+    # Spawn N concurrent OS workers hammering sqlite_local + companion_git + incomparable recall
+    sql_lease_keys = [f"leases/sql_{i:02d}" for i in range(5)]
+    sql_cas_keys = [f"cas/sql_{i:02d}.md" for i in range(5)]
+    cg_lease_keys = [f"leases/cg_{i:02d}" for i in range(3)]
+    cg_cas_keys = [f"cas/cg_{i:02d}.md" for i in range(3)]
+
+    procs: list[tuple[str, subprocess.Popen[str], Path]] = []
+    ready_flags: list[Path] = []
+    for idx in range(agents):
+        agent = f"mb-agent-{idx + 1:02d}"
+        # Keep companion_git subprocess count bounded per key so git ref locks finish cleanly while all N hit sqlite_local
+        cg_subset_l = [cg_lease_keys[idx % len(cg_lease_keys)]] if idx < 12 else []
+        cg_subset_c = [cg_cas_keys[idx % len(cg_cas_keys)]] if idx < 12 else []
+        plan = {
+            "sql_leases": sql_lease_keys,
+            "sql_cas_keys": sql_cas_keys,
+            "cg_leases": cg_subset_l,
+            "cg_cas_keys": cg_subset_c,
+        }
+        plan_file = mb_plan_dir / f"plan_{idx:03d}.json"
+        plan_file.write_text(json.dumps(plan), encoding="utf-8")
+        out_file = mb_out_dir / f"out_{idx:03d}.json"
+        ready_flags.append(mb_barrier_dir / f"mb_ready_{idx:03d}.flag")
+        proc = subprocess.Popen(
+            [
+                py_exe,
+                str(Path(__file__).resolve()),
+                "--_mb_worker",
+                "--repo", str(repo),
+                "--cg-dir", str(cg_dir),
+                "--sql-dir", str(sql_dir),
+                "--shard-dir", str(shard_dir),
+                "--barrier-dir", str(mb_barrier_dir),
+                "--plan", str(plan_file),
+                "--out", str(out_file),
+                "--agent", agent,
+                "--idx", str(idx),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_build_worker_env(tmp_root, repo, agent, idx + 200),
+        )
+        procs.append((agent, proc, out_file))
+
+    if not _wait_all_flags(ready_flags, timeout_s=45.0):
+        violations.append("Plane 6 workers timed out reaching mb_ready barrier")
+
+    t_storm_start = time.perf_counter()
+    (mb_barrier_dir / "mb_go.flag").write_text("1\n", encoding="utf-8")
+
+    mb_results: list[dict[str, Any]] = []
+    for agent, proc, out_file in procs:
+        stdout_txt, stderr_txt = proc.communicate(timeout=60)
+        if proc.returncode != 0 or not out_file.is_file():
+            violations.append(f"Plane 6 worker {agent} failed rc={proc.returncode}: {stderr_txt or stdout_txt}")
+            continue
+        mb_results.append(json.loads(out_file.read_text(encoding="utf-8")))
+    storm_wall_s = round(time.perf_counter() - t_storm_start, 3)
+
+    # Audit multi-backend claim uniqueness & cross-scope isolation
+    sql_lease_winners: dict[str, list[str]] = {k: [] for k in sql_lease_keys}
+    sql_cas_winners: dict[str, list[str]] = {k: [] for k in sql_cas_keys}
+    cg_lease_winners: dict[str, list[str]] = {k: [] for k in cg_lease_keys}
+    cg_cas_winners: dict[str, list[str]] = {k: [] for k in cg_cas_keys}
+    cross_scope_leaks = 0
+    recall_queries = 0
+    sql_busy_errors = 0
+    sql_lease_conflicts = 0
+    sql_cas_conflicts = 0
+    cg_lease_conflicts = 0
+    cg_cas_conflicts = 0
+
+    for r in mb_results:
+        for k in r["sql_lease_wins"]:
+            sql_lease_winners[k].append(r["agent"])
+        for k in r["sql_cas_wins"]:
+            sql_cas_winners[k].append(r["agent"])
+        for k in r["cg_lease_wins"]:
+            cg_lease_winners[k].append(r["agent"])
+        for k in r["cg_cas_wins"]:
+            cg_cas_winners[k].append(r["agent"])
+        cross_scope_leaks += int(r["cross_scope_leaks"])
+        recall_queries += int(r["recall_queries"])
+        sql_busy_errors += int(r["sql_busy_errors"])
+        sql_lease_conflicts += int(r["sql_lease_conflicts"])
+        sql_cas_conflicts += int(r["sql_cas_conflicts"])
+        cg_lease_conflicts += int(r["cg_lease_conflicts"])
+        cg_cas_conflicts += int(r["cg_cas_conflicts"])
+        violations.extend(f"Plane 6 {r['agent']}: {e}" for e in r["unexpected_errors"])
+
+    mb_double_claims = 0
+    for label, buckets in (
+        ("sqlite_local_lease", sql_lease_winners),
+        ("sqlite_local_cas", sql_cas_winners),
+        ("companion_git_lease", cg_lease_winners),
+        ("companion_git_cas", cg_cas_winners),
+    ):
+        for k, winners in buckets.items():
+            if len(winners) != 1:
+                mb_double_claims += max(0, len(winners) - 1)
+                violations.append(f"Plane 6 {label} {k} expected 1 winner, got {len(winners)}: {winners}")
+
+    # Real SIGKILL + expired-lease recovery check on sqlite_local
+    victim_ready = mb_out_dir / "sigkill_victim.json"
+    victim_proc = subprocess.Popen(
+        [
+            py_exe,
+            str(Path(__file__).resolve()),
+            "--_mb_victim",
+            "--repo", str(repo),
+            "--sql-dir", str(sql_dir),
+            "--agent", "mb-sigkill-victim",
+            "--out", str(victim_ready),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_build_worker_env(tmp_root, repo, "mb-sigkill-victim", 995),
+    )
+    sigkill_recovered = False
+    stale_token_rejected = False
+    if _wait_flag(victim_ready, timeout_s=15.0):
+        victim_info = json.loads(victim_ready.read_text(encoding="utf-8"))
+        old_token = int(victim_info["fencing_token"])
+        os.kill(victim_proc.pid, signal.SIGKILL)
+        victim_proc.wait(timeout=10)
+        # Wait cleanly past expires_at_epoch + clock_skew_margin_s (integer epoch boundary)
+        target_exp = float(victim_info.get("expires_at_epoch") or (time.time() + 1.0))
+        wait_s = max(0.2, (target_exp - time.time()) + 1.15)
+        time.sleep(min(wait_s, 4.0))
+        sql_store2 = cns_storage_sqlite.SqliteLocalStore(
+            mount_id="sqllocal",
+            repo_root=repo,
+            db_dir=sql_dir,
+        )
+        try:
+            lp2 = cns_storage_sqlite.SqliteLocalLeaseProvider(sql_store2, clock_skew_margin_s=0)
+            target_ref = cns_storage.ObjRef(
+                backend="sqlite_local",
+                mount="sqllocal",
+                logical_key="leases/sigkill_target",
+            )
+            recovered = lp2.acquire(target_ref, holder="mb-recovery-worker", ttl_s=60)
+            sigkill_recovered = recovered.fencing_token > old_token and recovered.holder == "mb-recovery-worker"
+            try:
+                lp2.renew(target_ref, holder="mb-sigkill-victim", fencing_token=old_token, ttl_s=60)
+            except (cns_storage_leases.LeaseFencingError, cns_storage_leases.LeaseConflictError):
+                stale_token_rejected = True
+        finally:
+            sql_store2.close()
+    else:
+        victim_proc.kill()
+        victim_proc.wait(timeout=5)
+        violations.append("Plane 6 SIGKILL victim failed to acquire lease")
+
+    if not (sigkill_recovered and stale_token_rejected):
+        violations.append(
+            f"Plane 6 SIGKILL expired-lease recovery failed (recovered={sigkill_recovered}, stale_rejected={stale_token_rejected})"
+        )
+
+    # Rewind verification across companion_git & sqlite_local
+    restored_state: dict[str, Any] = {}
+    sql_store3 = cns_storage_sqlite.SqliteLocalStore(
+        mount_id="sqllocal",
+        repo_root=repo,
+        db_dir=sql_dir,
+    )
+    try:
+        # Verify fail-closed refusal without allow_primary_reset, then execute real disposable-repo reset
+        cg_refused = cg_snap_prov.restore_snapshot(
+            cg_snap,
+            preserve_negative_memory=True,
+            negative_memory_entry={"reason": "multi-backend rewind guard probe"},
+        )
+        cg_rw_res = cg_snap_prov.restore_snapshot(
+            cg_snap,
+            allow_primary_reset=True,
+            preserve_negative_memory=True,
+            negative_memory_entry={"reason": "multi-backend rewind chaos"},
+        )
+        sql_snap_prov3 = cns_storage_sqlite.SqliteLocalSnapshotProvider(sql_store3)
+        sql_snap_prov3.set_state_applier(lambda payload: restored_state.update(payload))
+        sql_rw_res = sql_snap_prov3.restore_snapshot(
+            sql_snap,
+            preserve_negative_memory=True,
+            negative_memory_entry={"reason": "multi-backend rewind chaos"},
+        )
+        companion_rewind_ok = bool(
+            (not cg_refused.get("ok"))
+            and cg_refused.get("decision") == "deny_primary_checkout_reset"
+            and cg_rw_res.get("ok")
+        )
+        sqlite_rewind_ok = bool((sql_rw_res.get("ok") or sql_rw_res.get("restored")) and restored_state.get("state") == "pre_claim")
+    finally:
+        sql_store3.close()
+    if not (companion_rewind_ok and sqlite_rewind_ok):
+        violations.append(
+            f"Plane 6 rewind check failed (companion={companion_rewind_ok}, sqlite={sqlite_rewind_ok})"
+        )
+
+    # Artifact corruption / integrity audit across sqlite_local 3-DBs and companion_git
+    corrupted_artifacts = 0
+    db_integrity: dict[str, str] = {}
+    for db_name in ("state.sqlite", "leases.sqlite", "board.sqlite"):
+        db_path = sql_dir / db_name
+        if not db_path.is_file():
+            corrupted_artifacts += 1
+            db_integrity[db_name] = "missing"
+            continue
+        conn = _sqlite3.connect(str(db_path))
+        try:
+            row = conn.execute("PRAGMA integrity_check").fetchone()
+            status = str(row[0]) if row else "error"
+            db_integrity[db_name] = status
+            if status != "ok":
+                corrupted_artifacts += 1
+                violations.append(f"Plane 6 SQLite integrity failure in {db_name}: {status}")
+        finally:
+            conn.close()
+
+    fsck = _git(cg_dir, "fsck", "--full", "--no-dangling", check=False)
+    companion_fsck_ok = fsck.returncode == 0
+    if not companion_fsck_ok:
+        corrupted_artifacts += 1
+        violations.append(f"Plane 6 companion_git fsck failed: {fsck.stderr or fsck.stdout}")
+
+    return {
+        "enabled": True,
+        "backends": ["git_plain", "companion_git", "sqlite_local"],
+        "agents": agents,
+        "distinct_pids": len({int(r["pid"]) for r in mb_results}),
+        "storm_wall_seconds": storm_wall_s,
+        "sqlite_local": {
+            "lease_keys": len(sql_lease_keys),
+            "lease_unique_winners": sum(1 for v in sql_lease_winners.values() if len(v) == 1),
+            "lease_conflicts": sql_lease_conflicts,
+            "cas_keys": len(sql_cas_keys),
+            "cas_unique_winners": sum(1 for v in sql_cas_winners.values() if len(v) == 1),
+            "cas_conflicts": sql_cas_conflicts,
+            "unrecovered_busy_errors": sql_busy_errors,
+            "db_integrity": db_integrity,
+        },
+        "companion_git": {
+            "lease_keys": len(cg_lease_keys),
+            "lease_unique_winners": sum(1 for v in cg_lease_winners.values() if len(v) == 1),
+            "lease_conflicts": cg_lease_conflicts,
+            "cas_keys": len(cg_cas_keys),
+            "cas_unique_winners": sum(1 for v in cg_cas_winners.values() if len(v) == 1),
+            "cas_conflicts": cg_cas_conflicts,
+            "fsck_ok": companion_fsck_ok,
+        },
+        "recall_queries": recall_queries,
+        "double_claims": mb_double_claims,
+        "cross_scope_leaks": cross_scope_leaks,
+        "corrupted_artifacts": corrupted_artifacts,
+        "sigkill_expired_lease_recovered": sigkill_recovered,
+        "stale_fencing_token_rejected": stale_token_rejected,
+        "companion_rewind_ok": companion_rewind_ok,
+        "sqlite_rewind_ok": sqlite_rewind_ok,
+        "violations": violations,
+    }
+
+
 
 def _audit_board_storage(
     repo: Path,
@@ -731,6 +1341,15 @@ def _build_markdown_report(res: dict[str, Any]) -> str:
         f"- **Plane 5 (Chaos & Validation):** enabled={res['chaos']}, "
         f"chaos_recovered={res['chaos_recovered']}, validate_strict={res['validate_strict_ok']}",
     ]
+    p6 = res.get("planes", {}).get("plane6") or {}
+    if p6.get("enabled"):
+        lines.append(
+            f"- **Plane 6 (Multi-Backend Chaos):** backends={','.join(p6['backends'])}, "
+            f"double_claims={p6['double_claims']}, cross_scope_leaks={p6['cross_scope_leaks']}, "
+            f"corrupted_artifacts={p6['corrupted_artifacts']}, "
+            f"sigkill_recovered={p6['sigkill_expired_lease_recovered']}, "
+            f"recall_queries={p6['recall_queries']}"
+        )
     if res["violations"]:
         lines.extend(["", "## Violations", ""])
         for v in res["violations"]:
@@ -744,9 +1363,10 @@ def run_scale_sim(
     cards: int = 40,
     seed: int = 42,
     chaos: bool = False,
+    multi_backend: bool = False,
     python_executable: str | None = None,
 ) -> dict[str, Any]:
-    """Execute the 5-plane multi-process SwarmCNS scale & chaos simulation."""
+    """Execute the 5- or 6-plane multi-process SwarmCNS scale & chaos simulation."""
     if agents < 4:
         raise ValueError("agents must be >= 4")
     if cards < 4:
@@ -1165,6 +1785,26 @@ def run_scale_sim(
                 plane5_res = {"enabled": False, "recovered": True, "violations": []}
             p5_wall = time.perf_counter() - t_p5_start
 
+            # Plane 6: Multi-Backend Chaos (--multi-backend)
+            t_p6_start = time.perf_counter()
+            if multi_backend:
+                plane6_res = _run_multi_backend_plane(
+                    tmp_root=tmp_root,
+                    repo=repo,
+                    agents=agents,
+                    py_exe=py_exe,
+                )
+                violations.extend(plane6_res["violations"])
+            else:
+                plane6_res = {
+                    "enabled": False,
+                    "double_claims": 0,
+                    "cross_scope_leaks": 0,
+                    "corrupted_artifacts": 0,
+                    "violations": [],
+                }
+            p6_wall = time.perf_counter() - t_p6_start
+
             # Final render + strict validation via real epic.py CLI subprocess
             t_val_start = time.perf_counter()
             epic_mod.render_epic(ep)
@@ -1200,13 +1840,16 @@ def run_scale_sim(
                 "cards": cards,
                 "seed": seed,
                 "chaos": bool(chaos),
+                "multi_backend": bool(multi_backend),
                 "wall_seconds": wall_seconds,
                 "claim_ops_per_sec": claim_ops_per_sec,
                 "p50_ms": p50_ms,
                 "p95_ms": p95_ms,
                 "p99_ms": p99_ms,
-                "double_claims": double_claims,
+                "double_claims": double_claims + int(plane6_res.get("double_claims", 0)),
                 "corrupted_cards": corrupted_cards,
+                "cross_scope_leaks": int(plane6_res.get("cross_scope_leaks", 0)),
+                "corrupted_artifacts": corrupted_cards + int(plane6_res.get("corrupted_artifacts", 0)),
                 "lost_board_msgs": int(board_audit["lost_board_msgs"]),
                 "chaos_recovered": bool(plane5_res["recovered"]),
                 "validate_strict_ok": validate_strict_ok,
@@ -1217,6 +1860,7 @@ def run_scale_sim(
                     "plane3": round(p3_wall, 3),
                     "plane4": round(p4_wall, 3),
                     "plane5": round(p5_wall, 3),
+                    "plane6": round(p6_wall, 3),
                     "validate": round(val_wall, 3),
                 },
                 "planes": {
@@ -1247,6 +1891,7 @@ def run_scale_sim(
                     },
                     "plane4": board_audit,
                     "plane5": plane5_res,
+                    "plane6": plane6_res,
                 },
                 "violations": violations,
             }
@@ -1271,11 +1916,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cards", type=int, default=40, help="Contended ready cards in Plane 1 (default: 40)")
     parser.add_argument("--seed", type=int, default=42, help="Deterministic PRNG seed (default: 42)")
     parser.add_argument("--chaos", action="store_true", help="Enable Plane 5 chaos fault injection & recovery")
+    parser.add_argument("--multi-backend", action="store_true", help="Enable Plane 6 multi-backend chaos across git_plain, companion_git, and sqlite_local")
     parser.add_argument("--json", dest="as_json", action="store_true", help="Emit structured JSON report")
 
     # Internal worker process flags
     parser.add_argument("--_worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--_mb_worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--_mb_victim", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--repo", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--cg-dir", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--sql-dir", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--shard-dir", default="", help=argparse.SUPPRESS)
     parser.add_argument("--agent", default="", help=argparse.SUPPRESS)
     parser.add_argument("--idx", type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument("--barrier-dir", default="", help=argparse.SUPPRESS)
@@ -1285,12 +1936,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args._worker:
         return _worker_entrypoint(args)
+    if args._mb_worker:
+        return _mb_worker_entrypoint(args)
+    if args._mb_victim:
+        return _mb_victim_entrypoint(args)
 
     res = run_scale_sim(
         agents=args.agents,
         cards=args.cards,
         seed=args.seed,
         chaos=args.chaos,
+        multi_backend=args.multi_backend,
     )
     if args.as_json:
         print(json.dumps(res, indent=2))

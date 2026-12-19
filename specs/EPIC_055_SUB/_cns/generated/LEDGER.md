@@ -11,15 +11,15 @@
 | S1 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 4 |
 | S2 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 4 |
 | S3 | 0 | 0 | 0 | 5 | 0 | 0 | 0 | 5 |
-| S4 | 1 | 0 | 0 | 2 | 0 | 0 | 0 | 3 |
+| S4 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 3 |
 | BUG | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
-| **Total** | **1** | **0** | **0** | **16** | **0** | **0** | **0** | **17** |
+| **Total** | **0** | **0** | **0** | **17** | **0** | **0** | **0** | **17** |
 
 ## Spec coverage
 
 | Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
 |---|---|---|---|---|
-| 055_000_SUB_MASTER_ORCHESTRATION | 055_000_SUB_MASTER_ORCHESTRATION: 15 of 16 done | 16 of 16 | — | S1-01, S1-02, S1-03, S1-04, S2-01, S2-02, S2-03, S2-04, S3-01, S3-02, S3-03, S3-04, S3-05, S4-01, S4-02, S4-03 |
+| 055_000_SUB_MASTER_ORCHESTRATION | 055_000_SUB_MASTER_ORCHESTRATION: 16 of 16 done | 16 of 16 | — | S1-01, S1-02, S1-03, S1-04, S2-01, S2-02, S2-03, S2-04, S3-01, S3-02, S3-03, S3-04, S3-05, S4-01, S4-02, S4-03 |
 
 ## Cards
 
@@ -57,7 +57,7 @@
 |---|---|---|---|---|---|---|---|
 | [S4-01](../work/S4-01.md) | PrivacyGateProvider, ValidateProvider, Tri-State Exit Codes, Touched-Scope Decidability, and Lean 4 Proof | done | — | — | — | G4-GOV-E2E | S1-01, S3-01, S3-05 |
 | [S4-02](../work/S4-02.md) | Scope-Isolated .cns-board/, Clearance-Matched @verifier, MetaSwarm Escalation, and Lean 4 Proof | done | — | — | — | G4-GOV-E2E | S3-01, S4-01 |
-| [S4-03](../work/S4-03.md) | Assistant/14-Locale UI/Docs Sync, 50-Agent Multi-Backend Chaos Sim-Lab, and Cold @verifier Gate | todo | — | — | — | G4-GOV-E2E | S2-04, S3-03, S3-04, S3-05, S4-02 |
+| [S4-03](../work/S4-03.md) | Assistant/14-Locale UI/Docs Sync, 50-Agent Multi-Backend Chaos Sim-Lab, and Cold @verifier Gate | done | — | — | — | G4-GOV-E2E | S2-04, S3-03, S3-04, S3-05, S4-02 |
 
 ### BUG
 

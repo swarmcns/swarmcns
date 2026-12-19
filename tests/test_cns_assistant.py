@@ -46,7 +46,7 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "epic.py intake",
         "ForkedSessionError",
         "reclaim.retry_loop_threshold",
-        "78 Lean 4 modules with `683` public theorems",
+        "83 Lean 4 modules with `723` public theorems",
         "AmbientConflictGateMatrix.lean",
         "OpenApiCallGateMatrix.lean",
         "HousekeepActionGateMatrix.lean",
@@ -75,7 +75,7 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "cns_followon_resolve",
         "cns_strategy_digest",
         "cns_next_batch",
-        "43/43/2/20/84/86",
+        "44/44/2/20/85/87",
         "cns_upstream_status",
         "framework/cns_upstream.py",
         "UpstreamDriftGateMatrix.lean",
@@ -126,7 +126,7 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "PRIV-06",
         "private_may_publish",
         "private_team",
-        "2,712",
+        "2,742",
         "cns_followon_harvest.py",
         "execution_state",
         "release --followon",
@@ -262,7 +262,7 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "--client gemini-cli",
         "Default (Recommended)",
         "check_dashboard_i18n_parity()",
-        "47` step-by-step operational handbooks",
+        "48` step-by-step operational handbooks",
         "UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md",
         "AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md",
         "COMMUNITY_SUPPORT_CONTROL_PLANE_HANDBOOK.md",
@@ -327,9 +327,12 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "sentry",
         "epic.py promote",
         "DOC-01`..`DOC-21",
-        "`43` readonly / `43` owner_readonly / `2` inbox_only / `20` core / `84` cos / `86` full",
-        "78 Lean 4",
-        "683",
+        "`44` readonly / `44` owner_readonly / `2` inbox_only / `20` core / `85` cos / `87` full",
+        "83 Lean 4",
+        "723",
+        "14 TLA+",
+        "cns_resolve_source_id",
+        "Storage-Agnostic Substrate SPI",
         "UpstreamDriftGateMatrix.lean",
         "cns_upstream_status",
         "PreflightCoherenceGateMatrix.lean",
@@ -337,7 +340,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "cns_preflight_check",
         "HebbianSignalGateMatrix.lean",
         "Utility-Confirmed Hebbian GraphRAG Traversal Hardening",
-        "13 TLA+",
+        "14 TLA+",
         "cns autopilot unquarantine",
         "antigravity-swarm",
         "16` `--client` presets",
@@ -350,7 +353,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "epic.py sync",
         "ForkedSessionError",
         "reclaim.retry_loop_threshold",
-        "47 operational handbooks",
+        "48 operational handbooks",
         "eos guard",
         "DestructiveGuardGateMatrix.lean",
         "BACKGROUND_SERVICES_AND_AUTOSTART_HANDBOOK.md",
@@ -372,7 +375,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "Posture-Aware Defensive Privacy",
         "eos audit-public",
         "cns_yaml_fallback.py",
-        "2,712",
+        "2,742",
         "cns_followon_harvest.py",
         "execution_state",
         "release --followon",
@@ -597,7 +600,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "How do the core MCP profile, cns-mcp, and cns_extensions SPI work?",
         writable=False,
     )
-    for tok in ("CORE_PROFILE_TOOLS", "20", "43/43/2/20/84/86", "cns_card_status", "cns_extensions", "HUMAN_ONLY_ESCAPE_TOOLS"):
+    for tok in ("CORE_PROFILE_TOOLS", "20", "44/44/2/20/85/87", "cns_card_status", "cns_extensions", "HUMAN_ONLY_ESCAPE_TOOLS"):
         assert tok.lower() in res_core_ext["reply"].lower(), f"Missing {tok!r}: {res_core_ext['reply']}"
 
     res_housekeep = cns_control.handle_chat_message(
@@ -612,7 +615,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "576",
         "cns_housekeep_plan",
         "cns_housekeep_run",
-        "43/43/2/20/84/86",
+        "44/44/2/20/85/87",
     ):
         assert tok.lower() in res_housekeep["reply"].lower(), f"Missing {tok!r}: {res_housekeep['reply']}"
 
@@ -685,10 +688,36 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "validate_owned_adapters()",
         "UpstreamDriftGateMatrix.lean",
         "cns_upstream_status",
-        "43/43/2/20/84/86",
-        "47 operational handbooks",
+        "44/44/2/20/85/87",
+        "48 operational handbooks",
     ):
         assert tok.lower() in res_upstream["reply"].lower(), f"Missing {tok!r}: {res_upstream['reply']}"
+
+    res_spi = cns_control.handle_chat_message(
+        repo,
+        snap,
+        "How do the Storage Substrate SPI, git_plain, companion_git, sqlite_local, cns resolve, and tri-state exit codes work?",
+        writable=False,
+    )
+    for tok in (
+        "git_plain",
+        "companion_git",
+        "sqlite_local",
+        "swarmcns.plugins",
+        "ObjRef",
+        "ViewerContext",
+        "RecallShardProvider",
+        "cns_resolve_source_id",
+        "44/44/2/20/85/87",
+        "0=PASS | 1=FAIL | 2=ERROR | 3=INCOMPLETE",
+        "blocked_no_cleared_verifier",
+        "RedactedEscalation",
+        "83",
+        "723",
+        "CnsMultiMountLeaseFencing.tla",
+        "STORAGE_SUBSTRATE_SPI_HANDBOOK.md",
+    ):
+        assert tok in res_spi["reply"], f"Missing {tok!r}: {res_spi['reply']}"
 
 
 def test_assistant_knowledge_and_chat_cover_privacy_hook_and_audit_hardening(tmp_path: Path) -> None:

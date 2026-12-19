@@ -96,7 +96,7 @@ Why user-level registration matters:
 
 ### Step 2: Generate Client Configuration in One Command
 
-`cns mcp config` prints ready-to-paste configuration JSON (or TOML for Codex) without writing any files into the target repository. When `--profile` is omitted, `cns-mcp` and `cns mcp serve` default to the compact **20-tool `core` profile** (`CORE_PROFILE_TOOLS`), while `--profile cos` (`84` tools) and `--profile full` (`86` tools) remain explicit opt-ins:
+`cns mcp config` prints ready-to-paste configuration JSON (or TOML for Codex) without writing any files into the target repository. When `--profile` is omitted, `cns-mcp` and `cns mcp serve` default to the compact **20-tool `core` profile** (`CORE_PROFILE_TOOLS`), while `--profile cos` (`85` tools) and `--profile full` (`87` tools) remain explicit opt-ins:
 
 ```sh
 # 1. Default compact 20-tool core profile (lowest LLM context footprint)
@@ -144,7 +144,7 @@ To launch the server directly for manual testing or custom process supervisors:
 # Start the stdio MCP server directly (--repo works before or after mcp; defaults to --profile core)
 ~/.cns/bin/cns --repo /path/to/your-repo mcp serve --agent core-agent
 
-# Or pass an explicit profile such as cos (84 tools) or full (86 tools)
+# Or pass an explicit profile such as cos (85 tools) or full (87 tools)
 ~/.cns/bin/cns --repo /path/to/your-repo mcp serve --profile cos --agent cos-agent
 ```
 
@@ -369,16 +369,16 @@ SwarmCNS splits MCP access into six least-privilege profiles (with the compact 2
 
 | Profile | Permitted Tiers | Tool Count | Intended Use |
 | :--- | :--- | :---: | :--- |
-| **`readonly`** | `read` | `43` tools | Executive briefings, upstream drift radar (`cns_upstream_status`), preflight coherence (`cns_preflight_check`), next-batch triage (`cns_next_batch`), background chain status (`cns_chain_status`), follow-on ledger (`cns_followon_list`), local strategy digest (`cns_strategy_digest`), ambient peer/conflict inspection (`cns_ambient_status`), OpenAPI spec/operation discovery (`cns_openapi_list`), one-call Autopilot status digests (`cns_autopilot_report`), self-housekeeping dry-run plan (`cns_housekeep_plan`), hybrid recall (`cns_recall_related`), model router inspection (`cns_models_status`), Autopilot/Reflex/Skills inspection (`cns_autopilot_status`, `cns_reflex_status`, `cns_skills_status`, `cns_skills_catalog_search`), cross-repo status (`cns_cross_repo_status`), `L0..L4` mandate check (`cns_mandate_check_change`), PR Proof Readiness, linked worktree inspection, empirical FinOps leaderboard, portfolio status monitors, bounded dirty worktree diffs, rule-conflict, sentinel, Master Orchestrator watchdog, CRM due radar, webhook status, and external repo audits |
-| **`owner_readonly`** | `read` (incl. owner private streams) | `43` tools | Authenticated remote personal assistants over loopback Streamable-HTTP MCP (`cns mcp serve --transport http`) + zero-open-port Cloudflare Tunnel |
+| **`readonly`** | `read` | `44` tools | Executive briefings, exported `source_id` freshness resolution (`cns_resolve_source_id`), upstream drift radar (`cns_upstream_status`), preflight coherence (`cns_preflight_check`), next-batch triage (`cns_next_batch`), background chain status (`cns_chain_status`), follow-on ledger (`cns_followon_list`), local strategy digest (`cns_strategy_digest`), ambient peer/conflict inspection (`cns_ambient_status`), OpenAPI spec/operation discovery (`cns_openapi_list`), one-call Autopilot status digests (`cns_autopilot_report`), self-housekeeping dry-run plan (`cns_housekeep_plan`), hybrid recall (`cns_recall_related`), model router inspection (`cns_models_status`), Autopilot/Reflex/Skills inspection (`cns_autopilot_status`, `cns_reflex_status`, `cns_skills_status`, `cns_skills_catalog_search`), cross-repo status (`cns_cross_repo_status`), `L0..L4` mandate check (`cns_mandate_check_change`), PR Proof Readiness, linked worktree inspection, empirical FinOps leaderboard, portfolio status monitors, bounded dirty worktree diffs, rule-conflict, sentinel, Master Orchestrator watchdog, CRM due radar, webhook status, and external repo audits |
+| **`owner_readonly`** | `read` (incl. owner private streams) | `44` tools | Authenticated remote personal assistants over loopback Streamable-HTTP MCP (`cns mcp serve --transport http` with per-token `allowed_scopes` intersection; default `["public"]`) + zero-open-port Cloudflare Tunnel |
 | **`inbox_only`** | `inbox_intake` | `2` tools | Blind external intake & creator-scoped closeout (`cns_intake_add`, `cns_intake_resolve`) — drops quarantined `INB-*` items into Stream #1 `Inbox` and lets the same authenticated bot/token close its own replied items with a note & `http(s)` `reply_url`, while denying all reads, `cos_write`, `execution_claim`, and `human_only_escape` |
 | **`core`** *(default)* | `CORE_PROFILE_TOOLS` (`read` + `inbox_intake` + `cos_write` + `execution_claim`) | `20` tools | Compact everyday coding and swarm surface (`cns-mcp` / `cns mcp serve` default): `8` read (`cns_overview`, `cns_ready`, `cns_card_read`, `cns_search`, `cns_recall_related`, `cns_board_snapshot`, `cns_validate`, `cns_verify_repo`), `2` intake (`cns_intake_add`, `cns_intake_resolve`), `8` CoS write (`cns_new_card`, `cns_bug`, `cns_comment`, `cns_card_status`, `cns_card_archive`, `cns_inbox_add`, `cns_board_post`, `cns_checkpoint`), and `2` claim/release (`cns_claim`, `cns_release`) |
-| **`cos`** | `read` + `inbox_intake` + `cos_write` | `84` tools | Full Chief of Staff orchestration — carding work, card status transitions (`cns_card_status`), follow-on ledger capture & resolution (`cns_followon_add`, `cns_followon_resolve`), ambient conflict resolution (`cns_ambient_conflict_resolve`), governed OpenAPI preview/execution (`cns_openapi_call`), quarantined intake drops & resolution, external skill proposal quarantine (`cns_skills_propose_external`), atomic card promotion, opt-in `$0` self-housekeeping (`cns_housekeep_run`), safe worktree GC & `cns rewind`, reversible card `archive`/`unarchive`/`trash`/`restore`, Owner Email-to-CoS (`cns_email_*`), comments, Owner Inbox directives, board coordination, Pause/Resume, sentinels, conflict adjudication, Skeptic QA, `<= 5s` global kill-switch (`cns_kill_switch_trigger`), policy proposals, `DEC-*` resolution, `wait-human`, `$0` reply drafts, and checkpoints |
-| **`full`** | `read` + `inbox_intake` + `cos_write` + `execution_claim` | `86` tools | Full operator surface adding `cns_claim` and `cns_release` alongside every `cos` tool |
+| **`cos`** | `read` + `inbox_intake` + `cos_write` | `85` tools | Full Chief of Staff orchestration — carding work, card status transitions (`cns_card_status`), follow-on ledger capture & resolution (`cns_followon_add`, `cns_followon_resolve`), ambient conflict resolution (`cns_ambient_conflict_resolve`), governed OpenAPI preview/execution (`cns_openapi_call`), quarantined intake drops & resolution, external skill proposal quarantine (`cns_skills_propose_external`), atomic card promotion, opt-in `$0` self-housekeeping (`cns_housekeep_run`), safe worktree GC & `cns rewind`, reversible card `archive`/`unarchive`/`trash`/`restore`, Owner Email-to-CoS (`cns_email_*`), comments, Owner Inbox directives, board coordination, Pause/Resume, sentinels, conflict adjudication, Skeptic QA, `<= 5s` global kill-switch (`cns_kill_switch_trigger`), policy proposals, `DEC-*` resolution, `wait-human`, `$0` reply drafts, and checkpoints |
+| **`full`** | `read` + `inbox_intake` + `cos_write` + `execution_claim` | `87` tools | Full operator surface adding `cns_claim` and `cns_release` alongside every `cos` tool |
 
-#### Extending MCP Tools Safely via `cns_extensions` SPI (`framework/cns_extensions.py`)
+#### Extending MCP Tools & Storage Backends Safely via `swarmcns.plugins` SPI (`framework/cns_extensions.py`)
 
-External packages depending on `swarmcns` can register domain-specific MCP tools via the `EXTENSION_API_VERSION = "1.0"` Service Provider Interface (`importlib.metadata.entry_points(group="cns_extensions")`, hook `register_mcp_tools(server)`):
+External packages depending on `swarmcns` can register domain-specific MCP tools and Storage Substrate SPI providers via the `EXTENSION_API_VERSION = "1.1"` Service Provider Interface (canonical entry-point group `swarmcns.plugins`, dual-discovering legacy `cns_extensions`, with hooks including `register_mcp_tools`, `register_storage_backends`, `register_lease_providers`, `register_recall_shard_providers`, `register_privacy_gate_providers`, and `register_validate_providers`). See the [Storage-Agnostic Substrate SPI Handbook](STORAGE_SUBSTRATE_SPI_HANDBOOK.md) for local-first trust bootstrapping and monotonic-hardening contracts.
 
 - **Zero overhead when unused:** Discovery returns empty in `O(1)` when no extensions are installed.
 - **Zero-trust & `repo_posture` gate:** `evaluate_extension_trust()` rejects in-repo code, untrusted extensions, unsandboxed multi-user non-leader callers, and unallowlisted extensions under `public` posture.
@@ -388,7 +388,7 @@ External packages depending on `swarmcns` can register domain-specific MCP tools
 
 When running SwarmCNS alongside other MCP servers in a repository `.mcp.json` (or sibling IDE MCP config), never co-mount root-write `filesystem` or `git` MCP servers alongside `/freeze` or read-only personas (`can_edit_code: false`). Both `cns doctor` (`DOC-19`) and `cns guard` run `check_mcp_sibling_configs()` automatically: it stays silent when no repo `.mcp.json` exists and emits actionable warnings when an unrestricted sibling `filesystem`/`git` server could bypass SwarmCNS edit fences. Prefer scoped read-only mounts or SwarmCNS's own least-privilege MCP profiles (`core` / `readonly` / `cos`).
 
-#### Complete Tool Matrix (`86` Tools)
+#### Complete Tool Matrix (`87` Tools)
 
 | Tool Name | Tier | `readonly` | `owner_readonly` | `inbox_only` | `cos` | `full` | Key Parameters / Notes |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -476,6 +476,7 @@ When running SwarmCNS alongside other MCP servers in a repository `.mcp.json` (o
 | `cns_openapi_call` | `cos_write` | No | No | No | Yes | Yes | `spec`, `operation_id` *(required)*; `path_params`, `query_params`, `header_params`, `json_body`, `execute` *(default `false`)* (`openWorldHint: true`; dry-run default or live call behind SSRF, env-var auth & human gate) |
 | `cns_followon_add` | `cos_write` | No | No | No | Yes | Yes | `title` *(required)*; `kind`, `epic`, `priority`, `notes`, `exclude_private` (append a durable follow-on item to `.cns-board/followons.json`) |
 | `cns_followon_resolve` | `cos_write` | No | No | No | Yes | Yes | `followon_id` *(required)*; `status`, `resolution_note`, `exclude_private` (resolve/defer non-decision follow-ons; `decision` items require human CLI/Dashboard resolution) |
+| `cns_resolve_source_id` | `read` | Yes | Yes | No | Yes | Yes | `source_id` *(required)*; `mount_id`, `scopes`, `exclude_private` (`openWorldHint: false`; fail-closed `current \| stale \| superseded \| locked \| unknown` freshness verdict across Git & non-Git mounts) |
 | `cns_claim` | `execution_claim` | No | No | No | No | Yes | `card_id` *(required)*; hardcodes `override_quota=False` & `accept_remote_card=False` |
 | `cns_release` | `execution_claim` | No | No | No | No | Yes | `card_id` *(required)*, `status` (`todo`, `done`, `blocked`, `deferred`) |
 

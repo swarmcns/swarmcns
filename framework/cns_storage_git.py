@@ -376,6 +376,7 @@ class GitPlainStore:
         self._lock = _repo_lock_for(self._repo_root)
         self._scope_map: dict[str, ScopeId] = {}
         self._scope_cache_sig: tuple[Path, int, int, int] | None = None
+        self._epic_scope_cache: dict[str, tuple[tuple[int, int, int] | None, ScopeId | None]] = {}
         self._idempotency_map: dict[tuple[str, str], AppendResult] = {}
 
     @property
@@ -498,6 +499,46 @@ class GitPlainStore:
             return SCOPE_LOCAL_PRIVATE
         return candidate
 
+    def _read_epic_fm_scope_cached(self, epic_rel: str) -> tuple[bool, ScopeId | None]:
+        """Return ``(found_epic_file, inferred_scope)`` with stat-validated caching."""
+        cand = self._repo_root / epic_rel
+        try:
+            st_l = os.lstat(cand)
+        except OSError:
+            self._epic_scope_cache.pop(epic_rel, None)
+            return False, None
+        if stat.S_ISLNK(st_l.st_mode) or not stat.S_ISREG(st_l.st_mode):
+            self._epic_scope_cache.pop(epic_rel, None)
+            return False, None
+        sig = (int(st_l.st_ino), int(st_l.st_mtime_ns), int(st_l.st_size))
+        cached = self._epic_scope_cache.get(epic_rel)
+        if cached is not None and cached[0] == sig:
+            return True, cached[1]
+        try:
+            epic_path = _check_confined_lexical_path(self._repo_root, Path(epic_rel))
+        except PathEscapeError:
+            self._epic_scope_cache.pop(epic_rel, None)
+            return False, None
+        try:
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(epic_path), flags)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    return False, None
+                raw_epic = os.read(fd, 8192)
+                post_sig = (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+            finally:
+                os.close(fd)
+        except OSError:
+            return False, None
+        epic_fm = _infer_front_matter_scope(epic_rel, raw_epic)
+        resolved = self._apply_mount_scope_floor(epic_fm) if epic_fm is not None else None
+        if len(self._epic_scope_cache) >= 512:
+            self._epic_scope_cache.clear()
+        self._epic_scope_cache[epic_rel] = (post_sig, resolved)
+        return True, resolved
+
     def _infer_parent_epic_scope(self, logical_key: str) -> ScopeId | None:
         """Inherit scope from an enclosing epic's ``_cns/EPIC.md`` (or ``_eos/EPIC.md``).
 
@@ -519,46 +560,13 @@ class GitPlainStore:
             anc_rel = "/".join(anc_parts)
             for meta_dir in ("_cns", "_eos"):
                 epic_rel = f"{anc_rel}/{meta_dir}/EPIC.md" if anc_rel else f"{meta_dir}/EPIC.md"
-                try:
-                    epic_path = _check_confined_lexical_path(self._repo_root, Path(epic_rel))
-                except PathEscapeError:
-                    continue
-                if not epic_path.exists() or epic_path.is_symlink() or not epic_path.is_file():
-                    continue
-                try:
-                    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                    fd = os.open(str(epic_path), flags)
-                    try:
-                        st = os.fstat(fd)
-                        if not stat.S_ISREG(st.st_mode):
-                            continue
-                        raw_epic = os.read(fd, 8192)
-                    finally:
-                        os.close(fd)
-                except OSError:
-                    continue
-                epic_fm = _infer_front_matter_scope(epic_rel, raw_epic)
-                if epic_fm is not None:
-                    return self._apply_mount_scope_floor(epic_fm)
-                # Found the enclosing EPIC.md with no non-default scope; stop walking up.
-                return None
+                found, epic_scope = self._read_epic_fm_scope_cached(epic_rel)
+                if found:
+                    return epic_scope
         if self._repo_root.name in ("_cns", "_eos") and norm != "EPIC.md":
-            try:
-                epic_path = _check_confined_lexical_path(self._repo_root, Path("EPIC.md"))
-                if epic_path.exists() and not epic_path.is_symlink() and epic_path.is_file():
-                    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                    fd = os.open(str(epic_path), flags)
-                    try:
-                        st = os.fstat(fd)
-                        if stat.S_ISREG(st.st_mode):
-                            raw_epic = os.read(fd, 8192)
-                            epic_fm = _infer_front_matter_scope("EPIC.md", raw_epic)
-                            if epic_fm is not None:
-                                return self._apply_mount_scope_floor(epic_fm)
-                    finally:
-                        os.close(fd)
-            except (PathEscapeError, OSError):
-                pass
+            found, epic_scope = self._read_epic_fm_scope_cached("EPIC.md")
+            if found:
+                return epic_scope
         return None
 
     def _native_scope_for_rel(self, logical_key: str, data: bytes | None) -> ScopeId:
