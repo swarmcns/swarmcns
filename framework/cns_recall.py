@@ -408,25 +408,78 @@ def _derive_scope_id(
     return cns_storage.SCOPE_PUBLIC
 
 
-def _extract_locked_local_scope_for_indexer(root: Path, card_path: Path) -> str | None:
-    """Return the isolated ``scope_id`` of a local ``git_plain`` card locked from ``local_cli()``.
+def _clamp_monotonic_scope(*candidates: Any) -> str:
+    """Clamp scope candidates monotonically: local_private > isolated > repo_private > public."""
+    eff = cns_storage.SCOPE_PUBLIC
+    iso_prefixes = ("mount:", "tenant:", "stream:")
+    for raw in candidates:
+        if raw is None:
+            continue
+        text = str(raw).strip()
+        if not text:
+            continue
+        sc = cns_storage.normalize_scope_id(text)
+        if sc == eff:
+            continue
+        if eff == cns_storage.SCOPE_LOCAL_PRIVATE or sc == cns_storage.SCOPE_LOCAL_PRIVATE:
+            eff = cns_storage.SCOPE_LOCAL_PRIVATE
+            break
+        eff_iso = eff.startswith(iso_prefixes)
+        sc_iso = sc.startswith(iso_prefixes)
+        if eff_iso and sc_iso:
+            eff = cns_storage.SCOPE_LOCAL_PRIVATE
+            break
+        if sc_iso:
+            eff = sc
+        elif eff_iso:
+            continue
+        elif eff == cns_storage.SCOPE_REPO_PRIVATE or sc == cns_storage.SCOPE_REPO_PRIVATE:
+            eff = cns_storage.SCOPE_REPO_PRIVATE
+    return eff
+
+
+def _open_local_scope_lookup_for_indexer(root: Path) -> tuple[Any, Any, dict[str, str], bool]:
+    """Load the repo's ``StoreRegistry``, default provider, and ``git_plain`` scope sidecar once per scan."""
+    try:
+        reg = cns_storage.StoreRegistry.for_repo(root)
+        prov = reg.get_provider(cns_storage.DEFAULT_MOUNT)
+        is_gp = prov.capabilities().backend_id == cns_storage.DEFAULT_BACKEND
+        smap: dict[str, str] = {}
+        if is_gp and hasattr(prov, "_load_scope_map_locked"):
+            lock = getattr(prov, "_lock", None)
+            if lock is not None:
+                with lock:
+                    smap = dict(prov._load_scope_map_locked())
+            else:
+                smap = dict(prov._load_scope_map_locked())
+        return reg, prov, smap, is_gp
+    except Exception:
+        return None, None, {}, False
+
+
+def _extract_locked_local_scope_for_indexer(
+    root: Path,
+    card_path: Path,
+    *,
+    registry: Any = None,
+) -> str | None:
+    """Return the effective ``scope_id`` of a local ``git_plain`` card locked from ``public_only()``.
 
     Used strictly by the local-disk recall/card indexer so cards declaring explicit
-    ``scope_id: mount:*`` / ``tenant:*`` / ``stream:*`` inside the local checkout are
+    ``scope_id: mount:*`` / ``tenant:*`` / ``stream:*`` or sidecar-pinned
+    ``local_private`` / ``repo_private`` scopes inside the local checkout are
     indexed strictly under their own ``scope_id`` column (never leaked into other scopes
     and always filtered by ``ViewerContext`` at query time).
     """
     try:
-        reg = cns_storage.StoreRegistry.for_repo(root)
+        reg = registry if registry is not None else cns_storage.StoreRegistry.for_repo(root)
         ref = reg.to_ref(card_path, repo_root=root, for_write=False)
         prov = reg.get_provider(ref.mount)
         if prov.capabilities().backend_id != cns_storage.DEFAULT_BACKEND:
             return None
         res = prov.stat(ref, viewer=cns_storage.ViewerContext.public_only())
         if isinstance(res, cns_storage.Locked):
-            sc = cns_storage.normalize_scope_id(res.scope_id)
-            if sc.startswith(("mount:", "tenant:", "stream:")):
-                return sc
+            return cns_storage.normalize_scope_id(res.scope_id)
     except Exception:
         return None
     return None
@@ -2064,11 +2117,28 @@ def _card_private_flag(
     ep_is_private: bool,
     policy: dict[str, Any],
     priv_rels: list[str],
+    explicit_scope: Any = None,
 ) -> tuple[bool, str]:
     """Return ``(is_private, visibility)`` for one card (single source of truth for recall + card index)."""
-    vis_raw = str(card.opt("visibility") or ("private" if ep_is_private else "public")).strip().lower()
+    raw_vis = str(card.opt("visibility") or "").strip().lower()
+    base_vis = raw_vis or ("private" if ep_is_private else "public")
+    card_scope = _clamp_monotonic_scope(
+        getattr(card, "scope_id", None),
+        card.meta.get("scope_id") if isinstance(getattr(card, "meta", None), dict) else None,
+        explicit_scope,
+    )
+    if card_scope != cns_storage.SCOPE_PUBLIC:
+        base_scope = _derive_scope_id(visibility=base_vis, is_private=False)
+        eff_vis = _clamp_monotonic_scope(base_scope, card_scope)
+        if eff_vis == cns_storage.SCOPE_LOCAL_PRIVATE and raw_vis in ("", "private"):
+            vis_raw = "private"
+        else:
+            vis_raw = eff_vis
+    else:
+        vis_raw = base_vis
     is_priv = bool(
         ep_is_private
+        or card_scope != cns_storage.SCOPE_PUBLIC
         or _is_private_or_repo_private_visibility(vis_raw)
         or _rel_matches_private_prefixes(rel_path, priv_rels, policy)
         or cns_privacy.card_matches_private_policy(
@@ -2112,6 +2182,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
             edges[key] = weight
 
     epic_by_rel: list[tuple[str, str, bool]] = []
+    _scope_reg, _scope_prov, _scope_map, _is_gp_scope = _open_local_scope_lookup_for_indexer(root)
 
     for ep in epics:
         ep_real = Path(os.path.realpath(str(ep.root)))
@@ -2130,8 +2201,10 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
 
         cards, _errs, extras = streams_mod._load_cards_cached(ep, epic_mod)
         for cid, card in cards.items():
+            _locked_scope: str | None = None
+            _orig_card_scope: str | None = getattr(card, "scope_id", None)
             if getattr(card, "read_state", "readable") == "locked" and getattr(card, "path", None) is not None:
-                _locked_scope = _extract_locked_local_scope_for_indexer(root, card.path)
+                _locked_scope = _extract_locked_local_scope_for_indexer(root, card.path, registry=_scope_reg)
                 if _locked_scope is not None:
                     _idx_viewer = cns_storage.ViewerContext.create(
                         visible=frozenset({_locked_scope}),
@@ -2168,6 +2241,15 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 except OSError:
                     continue
 
+            _sidecar_scope = _scope_map.get(rel_path) if _is_gp_scope else None
+            _card_eff_scope = _clamp_monotonic_scope(
+                _orig_card_scope,
+                getattr(card, "scope_id", None),
+                _locked_scope,
+                _sidecar_scope,
+                card.meta.get("scope_id") if isinstance(getattr(card, "meta", None), dict) else None,
+            )
+
             is_ledger = epic_mod.is_ledger_card(card, repo_root=root)
             kind = "ledger" if is_ledger else "card"
             doc_id = f"{kind}:{epic_id}/{card.id}"
@@ -2178,6 +2260,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 ep_is_private=ep_is_private,
                 policy=policy,
                 priv_rels=priv_rels,
+                explicit_scope=_card_eff_scope,
             )
             standing_val = 1 if str(card.meta.get("standing") or "").strip().lower() in ("true", "yes", "1") else 0
             updated_raw = (
@@ -2281,10 +2364,13 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 "provenance_tier": card_prov["provenance_tier"],
                 "has_receipt": card_prov["has_receipt"],
                 "receipt_sha_valid": card_prov["receipt_sha_valid"],
-                "scope_id": _derive_scope_id(
-                    explicit_scope=card.meta.get("scope_id"),
-                    visibility=vis_raw or "public",
-                    is_private=bool(is_priv),
+                "scope_id": _clamp_monotonic_scope(
+                    _derive_scope_id(
+                        explicit_scope=card.meta.get("scope_id"),
+                        visibility=vis_raw or "public",
+                        is_private=bool(is_priv),
+                    ),
+                    _card_eff_scope,
                 ),
             }
             docs_by_id[doc_id] = {
@@ -7474,6 +7560,20 @@ def _card_index_cfg_sig(root: Path) -> str:
             parts.append(f"{rel}:{int(st.st_mtime_ns)}:{int(st.st_size)}")
         except OSError:
             parts.append(f"{rel}:-")
+    for local_rel in (".cns-local", ".eos-local"):
+        ldir = root / local_rel
+        try:
+            if not ldir.is_symlink() and ldir.is_dir():
+                for fn in sorted(os.listdir(ldir)):
+                    if fn.startswith("storage_scopes_") and fn.endswith(".json"):
+                        p = ldir / fn
+                        try:
+                            st = os.lstat(str(p))
+                            parts.append(f"{local_rel}/{fn}:{int(st.st_mtime_ns)}:{int(st.st_size)}")
+                        except OSError:
+                            parts.append(f"{local_rel}/{fn}:-")
+        except OSError:
+            pass
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
 
 
@@ -7742,9 +7842,16 @@ def _build_card_index_record(
     priv_rels: list[str],
     mirror_by_sha: dict[str, Any] | None = None,
     mirror_by_uid: dict[str, list[dict[str, Any]]] | None = None,
+    explicit_scope: Any = None,
 ) -> tuple[dict[str, Any], tuple[str, str, str]]:
     is_priv, vis_raw = _card_private_flag(
-        root, card, rel_path, ep_is_private=ep_is_private, policy=policy, priv_rels=priv_rels
+        root,
+        card,
+        rel_path,
+        ep_is_private=ep_is_private,
+        policy=policy,
+        priv_rels=priv_rels,
+        explicit_scope=explicit_scope,
     )
     kind = (card.opt("kind") or "").strip().lower()
     if not kind and epic_mod.is_bug_card(card):
@@ -7804,10 +7911,14 @@ def _build_card_index_record(
         "author": author,
         "visibility": vis_raw or "public",
         "is_private": 1 if is_priv else 0,
-        "scope_id": _derive_scope_id(
-            explicit_scope=card.meta.get("scope_id"),
-            visibility=vis_raw or "public",
-            is_private=bool(is_priv),
+        "scope_id": _clamp_monotonic_scope(
+            _derive_scope_id(
+                explicit_scope=card.meta.get("scope_id"),
+                visibility=vis_raw or "public",
+                is_private=bool(is_priv),
+            ),
+            getattr(card, "scope_id", None),
+            explicit_scope,
         ),
         "fast_filed": 1 if _truthy_flag(card.meta.get("fast_filed")) else 0,
         "source_repo": (card.opt("source_repo") or "").strip(),
@@ -7935,6 +8046,7 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
             mirror_cache = _load_verify_receipts_mirror_for_recall(root)
         return mirror_cache
 
+    _scope_reg, _scope_prov, _scope_map, _is_gp_scope = _open_local_scope_lookup_for_indexer(root)
     for ep_root in epic_roots:
         try:
             ep_rel = ep_root.relative_to(real_root).as_posix()
@@ -8012,11 +8124,14 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
                 if old_skipped.get(rel_path) == sig:
                     kept_skipped.add(rel_path)
                     continue
+            _locked_scope: str | None = None
+            _orig_card_scope: str | None = None
             try:
                 _card_path = cns_config.resolve_epic_meta_dir(ep_root) / "work" / name
                 card = epic_mod.parse_card(_card_path)
+                _orig_card_scope = getattr(card, "scope_id", None) if card is not None else None
                 if card is not None and getattr(card, "read_state", "readable") == "locked":
-                    _locked_scope = _extract_locked_local_scope_for_indexer(root, _card_path)
+                    _locked_scope = _extract_locked_local_scope_for_indexer(root, _card_path, registry=_scope_reg)
                     if _locked_scope is not None:
                         _idx_viewer = cns_storage.ViewerContext.create(
                             visible=frozenset({_locked_scope}),
@@ -8031,6 +8146,14 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
                 upsert_skipped.append((rel_path, 1 if ep_is_private else 0, mtime_ns, size))
                 kept_skipped.add(rel_path)
                 continue
+            _sidecar_scope = _scope_map.get(rel_path) if _is_gp_scope else None
+            _card_eff_scope = _clamp_monotonic_scope(
+                _orig_card_scope,
+                getattr(card, "scope_id", None),
+                _locked_scope,
+                _sidecar_scope,
+                card.meta.get("scope_id") if isinstance(getattr(card, "meta", None), dict) else None,
+            )
             pol, _streams = _policy_ctx()
             m_by_sha, m_by_uid = _mirror_ctx()
             record = _build_card_index_record(
@@ -8049,6 +8172,7 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
                 priv_rels=priv_rels,
                 mirror_by_sha=m_by_sha,
                 mirror_by_uid=m_by_uid,
+                explicit_scope=_card_eff_scope,
             )
             upsert_cards.append(record)
             kept_cards.add(rel_path)

@@ -362,7 +362,8 @@ def _collect_repo_epics_and_cards(
                 continue
             ep_res = eff_store.read(epic_ref, viewer=eff_viewer)
             if not isinstance(ep_res, cs.Readable):
-                if not include_private:
+                res_scope = getattr(ep_res, "scope_id", None)
+                if not include_private or (res_scope and not eff_viewer.can_see(res_scope)):
                     continue
                 cs.unwrap_readable(ep_res)
             parsed_ep = _split_yaml_frontmatter(ep_res.as_text())
@@ -376,7 +377,8 @@ def _collect_repo_epics_and_cards(
             for cref in sorted(card_refs_by_epic.get(ep_rel, ()), key=lambda r: r.logical_key):
                 c_res = eff_store.read(cref, viewer=eff_viewer)
                 if not isinstance(c_res, cs.Readable):
-                    if not include_private:
+                    res_scope = getattr(c_res, "scope_id", None)
+                    if not include_private or (res_scope and not eff_viewer.can_see(res_scope)):
                         continue
                     cs.unwrap_readable(c_res)
                 parsed_c = _split_yaml_frontmatter(c_res.as_text())
@@ -453,8 +455,9 @@ def _collect_repo_epics_and_cards(
         try:
             ep_readable = _read_readable_spi(epic_md, repo_root=root, store=store, viewer=eff_viewer)
             epic_text = ep_readable.as_text()
-        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
-            if not include_private:
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+            exc_scope = getattr(exc, "scope_id", None)
+            if not include_private or (exc_scope and not eff_viewer.can_see(exc_scope)):
                 continue
             raise
         except (OSError, cs.StorageError):
@@ -476,8 +479,9 @@ def _collect_repo_epics_and_cards(
                 try:
                     c_readable = _read_readable_spi(cf, repo_root=root, store=store, viewer=eff_viewer)
                     ctext = c_readable.as_text()
-                except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
-                    if not include_private:
+                except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+                    exc_scope = getattr(exc, "scope_id", None)
+                    if not include_private or (exc_scope and not eff_viewer.can_see(exc_scope)):
                         continue
                     raise
                 except (OSError, cs.StorageError):

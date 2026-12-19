@@ -552,6 +552,7 @@ def _read_epic_cards(
     repo_root: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Read all card front matter dicts under ``<ep_dir>/_cns/work/*.md`` (or ``_eos/work/*.md``) safely."""
+    cs = _storage_spi()
     work_dir = cns_config.resolve_epic_meta_dir(ep_dir) / "work"
     if work_dir.is_symlink() or not work_dir.is_dir():
         return []
@@ -566,7 +567,10 @@ def _read_epic_cards(
             continue
         if not cf_res.is_relative_to(ep_res):
             continue
-        fm = _split_front_matter(cf, store=store, viewer=viewer, repo_root=repo_root)
+        try:
+            fm = _split_front_matter(cf, store=store, viewer=viewer, repo_root=repo_root)
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+            continue
         if not fm:
             continue
         meta = dict(fm)
@@ -608,14 +612,20 @@ def _scan_non_posix_epics(
     for ep_name in sorted(set(ep_card_refs) | set(ep_md_refs)):
         ep_id = ep_name
         if ep_name in ep_md_refs:
-            fm_ep = _split_front_matter(ep_md_refs[ep_name], store=store, viewer=viewer)
+            try:
+                fm_ep = _split_front_matter(ep_md_refs[ep_name], store=store, viewer=viewer)
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                continue
             raw_id = fm_ep.get("id")
             if isinstance(raw_id, str) and raw_id.strip():
                 ep_id = raw_id.strip()
         cards: list[dict[str, Any]] = []
         statuses: dict[str, str] = {}
         for cref in sorted(ep_card_refs.get(ep_name, ()), key=lambda r: r.logical_key):
-            fm = _split_front_matter(cref, store=store, viewer=viewer)
+            try:
+                fm = _split_front_matter(cref, store=store, viewer=viewer)
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                continue
             if not fm:
                 continue
             meta = dict(fm)
@@ -686,7 +696,10 @@ def _build_epics_index(
     for ep_dir in epic_dirs:
         if exclude_private and cns_privacy.is_epic_in_private_stream(root_res, ep_dir):
             continue
-        eid = _epic_id_for_dir(ep_dir, store=store, viewer=eff_viewer, repo_root=root_res)
+        try:
+            eid = _epic_id_for_dir(ep_dir, store=store, viewer=eff_viewer, repo_root=root_res)
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+            continue
         statuses: dict[str, str] = {}
         for meta in _read_epic_cards(ep_dir, store=store, viewer=eff_viewer, repo_root=root_res):
             if exclude_private and cns_privacy.card_matches_private_policy(
@@ -998,7 +1011,10 @@ def scan_repo_wake_triggers(
         for ep_dir in all_epic_dirs:
             if exclude_private and cns_privacy.is_epic_in_private_stream(resolved_root, ep_dir):
                 continue
-            eid = _epic_id_for_dir(ep_dir, store=store, viewer=eff_viewer, repo_root=resolved_root)
+            try:
+                eid = _epic_id_for_dir(ep_dir, store=store, viewer=eff_viewer, repo_root=resolved_root)
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                continue
             cards = _read_epic_cards(ep_dir, store=store, viewer=eff_viewer, repo_root=resolved_root)
             visible_cards = []
             statuses: dict[str, str] = {}
