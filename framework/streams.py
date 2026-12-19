@@ -1899,14 +1899,59 @@ def _card_matches_private_policy(
     )
 
 
-def _private_epic_matchers(repo_root: Path | str) -> tuple[set[str], set[str], set[str], list[re.Pattern[str]]]:
-    scope = collect_private_board_scope(repo_root)
+def _load_sidecar_scope_map(repo_root: Path) -> dict[str, str]:
+    """Load ``.cns-local/storage_scopes_default.json`` (or legacy ``.eos-local/``) if present."""
+    sc_p = repo_root / ".cns-local" / "storage_scopes_default.json"
+    legacy_sc_p = repo_root / ".eos-local" / "storage_scopes_default.json"
+    has_cns = sc_p.is_file() and not sc_p.is_symlink()
+    has_legacy = legacy_sc_p.is_file() and not legacy_sc_p.is_symlink()
+    if not has_cns and not has_legacy:
+        return {}
+    import cns_storage_git as _cs_git
+
+    if has_cns:
+        sc_store = _cs_git.GitPlainStore(repo_root)
+        with sc_store._lock:
+            return dict(sc_store._load_scope_map_locked())
+    raw_bytes, _st = _cs_git._read_regular_nofollow(
+        legacy_sc_p,
+        max_bytes=16 * 1024 * 1024,
+        ref_uri="cns://git_plain/default/.eos-local/storage_scopes_default.json",
+    )
+    decoded = json.loads(raw_bytes.decode("utf-8"))
+    if not isinstance(decoded, dict):
+        return {}
+    raw_entries = (
+        decoded["scopes"]
+        if (
+            "scopes" in decoded
+            and isinstance(decoded.get("scopes"), dict)
+            and set(decoded.keys()) <= {"version", "scopes"}
+        )
+        else decoded
+    )
+    return {
+        str(k): _cs_git.normalize_scope_id(v)
+        for k, v in raw_entries.items()
+        if isinstance(k, str) and k
+    }
+
+
+def _private_epic_matchers(
+    repo_root: Path | str,
+    *,
+    viewer: Any = None,
+) -> tuple[set[str], set[str], set[str], list[re.Pattern[str]]]:
+    scope = collect_private_board_scope(repo_root, viewer=viewer)
     priv_epics = {str(e).strip().casefold() for e in (scope.get("priv_epic_names") or ()) if str(e).strip()}
     priv_uids = {str(u).strip().casefold() for u in (scope.get("priv_card_uids") or ()) if str(u).strip()}
     priv_cids = {str(c).strip().casefold() for c in (scope.get("priv_card_ids") or ()) if str(c).strip()}
     pats: list[re.Pattern[str]] = []
     for ep in sorted(priv_epics):
         pats.append(re.compile(rf"(?<![A-Za-z0-9_]){re.escape(ep)}(?![A-Za-z0-9_])", re.IGNORECASE))
+    tok_re = scope.get("token_re")
+    if tok_re is not None:
+        pats.append(tok_re)
     return priv_epics, priv_uids, priv_cids, pats
 
 
@@ -1995,12 +2040,11 @@ def filter_orchestrator_for_private(
         requested_scopes=scopes,
         default_exclude_private=True,
     )
-    eff_exclude_private = eff_viewer.is_static_export or not eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE)
     out = dict(orchestrator or {})
-    if not eff_exclude_private or not out:
+    if not out:
         return out
     try:
-        priv_epics, priv_uids, priv_cids, pats = _private_epic_matchers(repo_root)
+        priv_epics, priv_uids, priv_cids, pats = _private_epic_matchers(repo_root, viewer=eff_viewer)
     except Exception:  # noqa: BLE001 — fail closed on privacy scope errors
         return {
             "ok": False,
@@ -2013,6 +2057,8 @@ def filter_orchestrator_for_private(
             "recent_skeptic_audits": [],
             "pending_escalations": [],
         }
+    if not priv_epics and not priv_uids and not priv_cids and not pats:
+        return out
 
     def _item_is_private(entry: Any) -> bool:
         if isinstance(entry, dict):
@@ -2050,11 +2096,39 @@ def collect_private_board_scope(
     *,
     config_path: Path | None = None,
     extra_streams_path: Path | None = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
-    """Collect private epic names, card UIDs/IDs, and rel-paths for board/chat redaction."""
-    import cns_privacy as _eos_priv
+    """Collect out-of-scope epic names, card UIDs/IDs, and rel-paths for board/chat/orchestrator redaction.
 
+    Always consults ``.cns-local/storage_scopes_default.json`` (and legacy ``.eos-local/``)
+    so sidecar-scoped ``local_private`` and isolated ``mount:*`` / ``tenant:*`` / ``stream:*``
+    cards and epics are classified with their true effective scopes.
+    When ``viewer`` is supplied, only epics/cards where ``not viewer.can_see(eff_scope)``
+    (or non-public on static export) are marked out of scope.
+    """
+    import cns_privacy as _eos_priv
+    import cns_storage_git as _cs_git
+
+    cs = _storage_spi()
     root = Path(repo_root).expanduser().resolve()
+    viewer_is_static = bool(getattr(viewer, "is_static_export", False)) if viewer is not None else False
+    viewer_sees_core = bool(
+        viewer is not None
+        and not viewer_is_static
+        and viewer.can_see(cs.SCOPE_PUBLIC)
+        and viewer.can_see(cs.SCOPE_REPO_PRIVATE)
+        and viewer.can_see(cs.SCOPE_LOCAL_PRIVATE)
+    )
+
+    def _is_scope_blocked(eff_scope: str) -> bool:
+        norm = _cs_git.normalize_scope_id(eff_scope)
+        if viewer is None:
+            return norm != cs.SCOPE_PUBLIC
+        if viewer_is_static and norm != cs.SCOPE_PUBLIC:
+            return True
+        return not viewer.can_see(norm)
+
+    sidecar_map = _load_sidecar_scope_map(root)
     policy = _eos_priv.load_privacy_policy(root)
     all_cfg_streams: list[dict[str, Any]] = list(_eos_priv._load_all_configured_streams(root))
     if config_path is not None:
@@ -2100,12 +2174,15 @@ def collect_private_board_scope(
             s_vis_raw = s_def.get("visibility")
         s_vis = str(s_vis_raw or "").strip().lower() if s_vis_raw is not True else "private"
         s_scope = str(s_def.get("scope_id") or "").strip().lower()
-        is_non_public_stream = bool(
-            s_def.get("private")
-            or s_vis in ("private", "local_private", "repo_private")
-            or (s_scope and s_scope != "public")
+        s_is_lp = bool(s_def.get("private")) or s_vis in ("private", "local_private")
+        s_eff_scope = _derive_item_scope_id(
+            explicit_scope=s_scope or None,
+            visibility=s_vis or None,
+            is_private=s_is_lp,
         )
-        if not is_non_public_stream:
+        if s_vis in ("repo_private", "tracked") and s_eff_scope == cs.SCOPE_PUBLIC:
+            s_eff_scope = cs.SCOPE_REPO_PRIVATE
+        if not _is_scope_blocked(s_eff_scope):
             continue
         raw_cands = list(_eos_priv._stream_paths(s_def, root))
         if s_def.get("epic_dir"):
@@ -2130,6 +2207,21 @@ def collect_private_board_scope(
                     pass
 
     for ps in _eos_priv.list_private_streams(root):
+        ps_vis_raw = ps.get("_normalized_visibility")
+        if ps_vis_raw is None:
+            ps_vis_raw = ps.get("visibility")
+        ps_vis = str(ps_vis_raw or "").strip().lower() if ps_vis_raw is not True else "private"
+        ps_scope = str(ps.get("scope_id") or "").strip().lower()
+        ps_is_lp = bool(ps.get("private", True)) or ps_vis in ("private", "local_private")
+        ps_eff_scope = _derive_item_scope_id(
+            explicit_scope=ps_scope or None,
+            visibility=ps_vis or None,
+            is_private=ps_is_lp,
+        )
+        if ps_vis in ("repo_private", "tracked") and ps_eff_scope == cs.SCOPE_PUBLIC:
+            ps_eff_scope = cs.SCOPE_REPO_PRIVATE
+        if not _is_scope_blocked(ps_eff_scope):
+            continue
         for rel_p in list(ps.get("paths") or []) + ([ps["epic_dir"]] if ps.get("epic_dir") else []):
             rp = str(rel_p or "").strip()
             if not rp:
@@ -2150,25 +2242,55 @@ def collect_private_board_scope(
             continue
         ep_meta_dir = cns_config.resolve_epic_meta_dir(ep_res)
         epic_md = ep_meta_dir / "EPIC.md"
-        ep_fm, _ = _eos_priv._split_card_front_matter(epic_md) if epic_md.is_file() else ({}, "")
+        ep_fm: dict[str, Any] = {}
+        ep_fm_failed = False
+        if epic_md.is_symlink():
+            ep_fm_failed = True
+        elif epic_md.is_file():
+            try:
+                parsed_ep, _ = _eos_priv._split_card_front_matter(epic_md)
+                if isinstance(parsed_ep, dict):
+                    ep_fm = parsed_ep
+                else:
+                    ep_fm_failed = True
+            except Exception:  # noqa: BLE001 — fail closed
+                ep_fm_failed = True
         ep_owning = _eos_priv._resolve_stream_for_epic(ep_res, root, all_cfg_streams)
         ep_st_vis_raw = (ep_owning or {}).get("_normalized_visibility")
         if ep_st_vis_raw is None:
             ep_st_vis_raw = (ep_owning or {}).get("visibility")
         ep_st_vis = str(ep_st_vis_raw or "").strip().lower() if ep_st_vis_raw is not True else "private"
         ep_st_scope = str((ep_owning or {}).get("scope_id") or "").strip().lower()
+        ep_st_is_lp = bool((ep_owning or {}).get("private")) or ep_st_vis in ("private", "local_private")
+        ep_st_eff = _derive_item_scope_id(
+            explicit_scope=ep_st_scope or None,
+            visibility=ep_st_vis or None,
+            is_private=ep_st_is_lp,
+        )
+        if ep_st_vis in ("repo_private", "tracked") and ep_st_eff == cs.SCOPE_PUBLIC:
+            ep_st_eff = cs.SCOPE_REPO_PRIVATE
         ep_vis_raw = str(ep_fm.get("visibility") or "").strip().lower() if ep_fm.get("visibility") is not True else "private"
         ep_scope_raw = str(ep_fm.get("scope_id") or "").strip().lower()
-        ep_private = (
-            ep_res in priv_epic_dirs
-            or _eos_priv.is_epic_in_private_stream(root, ep_res)
+        ep_is_lp = bool(
+            ep_fm_failed
+            or _eos_priv.is_epic_in_private_stream(root, ep_res, policy=policy, configured_streams=all_cfg_streams)
             or _is_epic_meta_private(ep_fm)
-            or ep_vis_raw in ("private", "local_private", "repo_private")
-            or bool(ep_scope_raw and ep_scope_raw != "public")
-            or bool((ep_owning or {}).get("private"))
-            or ep_st_vis in ("private", "local_private", "repo_private")
-            or bool(ep_st_scope and ep_st_scope != "public")
+            or ep_vis_raw in ("private", "local_private")
         )
+        ep_eff_scope = _derive_item_scope_id(
+            explicit_scope=ep_scope_raw or None,
+            visibility=ep_vis_raw or None,
+            is_private=ep_is_lp,
+        )
+        ep_eff_scope = _cs_git._more_restrictive_scope(ep_eff_scope, ep_st_eff)
+        if sidecar_map:
+            for ep_sc_cand in (epic_md, ep_res):
+                rel_ep_cand = _rel_display(ep_sc_cand, root)
+                if rel_ep_cand and rel_ep_cand in sidecar_map:
+                    ep_eff_scope = _cs_git._more_restrictive_scope(
+                        ep_eff_scope, _cs_git.normalize_scope_id(sidecar_map[rel_ep_cand])
+                    )
+        ep_private = (ep_res in priv_epic_dirs) or _is_scope_blocked(ep_eff_scope)
         if ep_private:
             _register_priv_epic_dir(ep_res)
         work_dir = ep_meta_dir / "work"
@@ -2183,6 +2305,39 @@ def collect_private_board_scope(
                 continue
             cid = cf.stem
             uid = f"{ep_res.name}/{cid}"
+            rel_cf = _rel_display(cf, root)
+            if ep_private:
+                priv_card_uids.add(uid)
+                priv_card_ids.add(cid)
+                if rel_cf:
+                    priv_rel_paths.add(rel_cf)
+                continue
+            sc_scope = sidecar_map.get(rel_cf) if (sidecar_map and rel_cf) else None
+            c_sc_norm = _cs_git.normalize_scope_id(sc_scope) if sc_scope else cs.SCOPE_PUBLIC
+            if viewer_sees_core and not _is_scope_blocked(c_sc_norm):
+                try:
+                    raw_card, _st = _cs_git._read_regular_nofollow(
+                        cf,
+                        max_bytes=1024 * 1024,
+                        ref_uri=f"cns://git_plain/default/{rel_cf or cf.name}",
+                    )
+                except _cs_git.StorageError:
+                    raw_card = b"scope_id"
+                except OSError:
+                    priv_card_uids.add(uid)
+                    priv_card_ids.add(cid)
+                    if rel_cf:
+                        priv_rel_paths.add(rel_cf)
+                    continue
+                low_head = raw_card.lower()
+                if (
+                    b"scope_id" not in low_head
+                    and b"mount:" not in low_head
+                    and b"tenant:" not in low_head
+                    and b"stream:" not in low_head
+                ):
+                    pub_card_ids.add(cid)
+                    continue
             cfm, _ = _eos_priv._split_card_front_matter(cf)
             c_vis_raw = cfm.get("visibility")
             c_vis_norm = str(c_vis_raw or "").strip().lower() if c_vis_raw is not True else "private"
@@ -2191,23 +2346,46 @@ def collect_private_board_scope(
                 visibility=None if c_vis_norm == "tracked" else c_vis_raw,
                 is_private=bool(cfm.get("private") or cfm.get("is_private")),
             )
-            c_private = (
-                ep_private
-                or c_scope_val != "public"
-                or _eos_priv.card_matches_private_policy(
-                    card_meta=cfm,
-                    policy=policy,
-                    repo_root=root,
-                )
+            c_matches_pol = _eos_priv.card_matches_private_policy(
+                card_meta=cfm,
+                policy=policy,
+                repo_root=root,
             )
-            if c_private:
+            if c_matches_pol and c_scope_val == cs.SCOPE_PUBLIC:
+                c_is_lp = _eos_priv.card_has_local_private_policy(
+                    cfm, root, epic_root=ep_res, policy=policy
+                )
+                c_scope_val = cs.SCOPE_LOCAL_PRIVATE if c_is_lp else cs.SCOPE_REPO_PRIVATE
+            if sc_scope:
+                c_scope_val = _cs_git._more_restrictive_scope(c_scope_val, c_sc_norm)
+            c_eff_scope = _cs_git._more_restrictive_scope(ep_eff_scope, c_scope_val)
+            if _is_scope_blocked(c_eff_scope):
                 priv_card_uids.add(uid)
                 priv_card_ids.add(cid)
-                rel_cf = _rel_display(cf, root)
                 if rel_cf:
                     priv_rel_paths.add(rel_cf)
             else:
                 pub_card_ids.add(cid)
+
+    if sidecar_map:
+        for rel_k, sc_val in sidecar_map.items():
+            if not _is_scope_blocked(_cs_git.normalize_scope_id(sc_val)):
+                continue
+            rk_norm = str(rel_k or "").strip().replace("\\", "/").lstrip("/")
+            if not rk_norm:
+                continue
+            priv_rel_paths.add(rk_norm)
+            parts = rk_norm.split("/")
+            if len(parts) >= 4 and parts[-2] == "work" and parts[-3] in ("_cns", "_eos") and parts[-1].endswith(".md"):
+                ep_tok = parts[-4]
+                cid_tok = parts[-1][:-3]
+                if ep_tok and cid_tok:
+                    priv_card_uids.add(f"{ep_tok}/{cid_tok}")
+                    priv_card_ids.add(cid_tok)
+            elif len(parts) >= 3 and parts[-1] == "EPIC.md" and parts[-2] in ("_cns", "_eos"):
+                ep_tok = parts[-3]
+                if ep_tok:
+                    priv_epic_names.add(ep_tok)
 
     unique_priv_cids = priv_card_ids - pub_card_ids
     token_alts = sorted(
@@ -2415,13 +2593,25 @@ def filter_board_records_for_private(
     config_path: Path | None = None,
     extra_streams_path: Path | None = None,
     scope: dict[str, Any] | None = None,
+    viewer: Any = None,
 ) -> list[dict[str, Any]]:
-    """Filter a list of board messages, search hits, or archive metadata dicts for ``exclude_private``."""
+    """Filter a list of board messages, search hits, or archive metadata dicts for ``viewer`` / ``exclude_private``."""
+    if not records:
+        return []
     eff_scope = scope if scope is not None else collect_private_board_scope(
         repo_root,
         config_path=config_path,
         extra_streams_path=extra_streams_path,
+        viewer=viewer,
     )
+    if not (
+        eff_scope.get("priv_epic_names")
+        or eff_scope.get("priv_card_uids")
+        or eff_scope.get("priv_card_ids")
+        or eff_scope.get("priv_rel_paths")
+        or eff_scope.get("token_re") is not None
+    ):
+        return list(records)
     return [r for r in records if not is_board_record_private(r, eff_scope)]
 
 
@@ -2431,15 +2621,48 @@ def redact_board_snapshot_for_private(
     *,
     config_path: Path | None = None,
     extra_streams_path: Path | None = None,
+    viewer: Any = None,
+    scope: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Redact private epic and private card activity from a board snapshot."""
+    """Redact out-of-scope epic and card activity from a board snapshot for ``viewer`` / ``exclude_private``."""
     if not isinstance(board_snap, dict):
         return board_snap
-    scope = collect_private_board_scope(
+    has_records = any(
+        bool(board_snap.get(bkey))
+        for bkey in (
+            "presence",
+            "recently_completed",
+            "reservations",
+            "human_attention_items",
+            "moderation_queue",
+            "messages",
+            "archives",
+            "checkins",
+        )
+    )
+    ctrl_raw = board_snap.get("control")
+    if not has_records and isinstance(ctrl_raw, dict):
+        has_records = any(
+            bool(ctrl_raw.get(ck))
+            for ck in ("reason", "resume_message", "paused_by", "resumed_by", "checkins")
+        )
+    if not has_records:
+        return board_snap
+    eff_scope = scope if scope is not None else collect_private_board_scope(
         repo_root,
         config_path=config_path,
         extra_streams_path=extra_streams_path,
+        viewer=viewer,
     )
+    if not (
+        eff_scope.get("priv_epic_names")
+        or eff_scope.get("priv_card_uids")
+        or eff_scope.get("priv_card_ids")
+        or eff_scope.get("priv_rel_paths")
+        or eff_scope.get("token_re") is not None
+    ):
+        return board_snap
+    scope = eff_scope
     redacted = dict(board_snap)
     for bkey in ("presence", "recently_completed", "reservations", "human_attention_items", "moderation_queue"):
         rows_b = redacted.get(bkey)
@@ -4929,7 +5152,11 @@ def _collect_repo_snapshot_impl(
                 orchestrator_out.setdefault("recent_adjudications", [])
                 orchestrator_out.setdefault("recent_skeptic_audits", [])
                 orchestrator_out.setdefault("pending_escalations", [])
-                orchestrator_out = filter_orchestrator_for_private(root, orchestrator_out, exclude_private=exclude_private)
+                orchestrator_out = filter_orchestrator_for_private(
+                    root,
+                    orchestrator_out,
+                    viewer=eff_viewer,
+                )
         except Exception:  # noqa: BLE001
             pass
 
@@ -4990,12 +5217,13 @@ def _collect_repo_snapshot_impl(
 
         board_seed = (cfg.get("board") or {}).get("seed_file")
         board_snap = _eos_board.collect_board_snapshot(root, seed_file=board_seed)
-        if exclude_private and isinstance(board_snap, dict):
+        if isinstance(board_snap, dict):
             board_snap = redact_board_snapshot_for_private(
                 root,
                 board_snap,
                 config_path=config_path,
                 extra_streams_path=extra_streams_path,
+                viewer=eff_viewer,
             )
     except Exception:  # noqa: BLE001
         board_snap = {
@@ -5245,13 +5473,13 @@ def collect_chronology(
                 msgs = list(board.get("messages") or [])
         except Exception:  # noqa: BLE001
             msgs = list(board.get("messages") or [])
-        if eff_exclude_private:
-            msgs = filter_board_records_for_private(
-                root,
-                msgs,
-                config_path=config_path,
-                extra_streams_path=extra_streams_path,
-            )
+        msgs = filter_board_records_for_private(
+            root,
+            msgs,
+            config_path=config_path,
+            extra_streams_path=extra_streams_path,
+            viewer=eff_viewer,
+        )
 
         for msg in msgs:
             ts_raw = str(msg.get("ts") or "")

@@ -2646,14 +2646,23 @@ def tombstone_results_ledger(
 # ---------------------------------------------------------------------------
 
 
-def _collect_private_epic_scope(repo_root: Path | None) -> tuple[set[str], set[str]]:
-    """Return ``(private_epic_ids, private_card_uids)`` for cross-filtering when ``exclude_private=True``."""
+def _collect_private_epic_scope(
+    repo_root: Path | None,
+    *,
+    viewer: Any = None,
+) -> tuple[set[str], set[str]]:
+    """Return ``(out_of_scope_epic_ids, out_of_scope_card_uids)`` for cross-filtering."""
     priv_epics: set[str] = set()
     priv_card_uids: set[str] = set()
     if repo_root is None:
         return priv_epics, priv_card_uids
     root = Path(repo_root).expanduser().resolve()
-    if cns_privacy is not None:
+    viewer_sees_lp = bool(
+        viewer is not None
+        and not bool(getattr(viewer, "is_static_export", False))
+        and viewer.can_see("local_private")
+    )
+    if viewer is None and cns_privacy is not None:
         try:
             policy = cns_privacy.load_privacy_policy(root)
             streams_cfg = cns_privacy._load_all_configured_streams(root)
@@ -2683,21 +2692,22 @@ def _collect_private_epic_scope(repo_root: Path | None) -> tuple[set[str], set[s
             _streams_mod = None  # type: ignore[assignment]
     if _streams_mod is not None:
         try:
-            scope = _streams_mod.collect_private_board_scope(root)
+            scope = _streams_mod.collect_private_board_scope(root, viewer=viewer)
             priv_epics.update(str(x) for x in (scope.get("priv_epic_names") or ()) if x)
             priv_epics.update(str(x) for x in (scope.get("priv_rel_paths") or ()) if x)
             priv_card_uids.update(str(x) for x in (scope.get("priv_card_uids") or ()) if x)
         except Exception:  # noqa: BLE001
             pass
-    priv_root = _repo_local_dir(root) / "private"
-    if priv_root.is_dir() and not priv_root.is_symlink():
-        for child in priv_root.iterdir():
-            if child.is_dir() and not child.is_symlink() and ((child / "_cns").is_dir() or (child / "_eos").is_dir()):
-                priv_epics.add(child.name)
-                try:
-                    priv_epics.add(child.resolve().relative_to(root).as_posix())
-                except ValueError:
-                    pass
+    if not viewer_sees_lp:
+        priv_root = _repo_local_dir(root) / "private"
+        if priv_root.is_dir() and not priv_root.is_symlink():
+            for child in priv_root.iterdir():
+                if child.is_dir() and not child.is_symlink() and ((child / "_cns").is_dir() or (child / "_eos").is_dir()):
+                    priv_epics.add(child.name)
+                    try:
+                        priv_epics.add(child.resolve().relative_to(root).as_posix())
+                    except ValueError:
+                        pass
     return priv_epics, priv_card_uids
 
 
@@ -2711,7 +2721,10 @@ def _is_private_record(
     if bool(item.get("is_private")):
         return True
     vis = str(item.get("visibility") or "").strip().lower()
-    if vis == "private":
+    if vis in ("private", "local_private", "repo_private"):
+        return True
+    sc_id = str(item.get("scope_id") or "").strip().lower()
+    if sc_id and sc_id != "public":
         return True
     for key in ("path", "epic_id", "card_uid", "source_card_uid", "uid", "stream"):
         val = str(item.get(key) or "")
@@ -6662,7 +6675,7 @@ def _normalize_status_record(
                     ):
                         rec["is_private"] = True
                         break
-            if not rec["is_private"] and private_epic_ids:
+            if not rec["is_private"] and (private_epic_ids or private_card_uids):
                 hints = " ".join(
                     str(x)
                     for x in (
@@ -7488,7 +7501,7 @@ def _filter_quarantined_cards_for_viewer(
 
     eff_viewer = _streams_q._resolve_viewer_context(
         viewer=viewer,
-        exclude_private=True if exclude_private else None,
+        exclude_private=True if (exclude_private and viewer is None) else None,
         default_exclude_private=bool(exclude_private),
         repo_root=repo_root,
     )
@@ -7500,12 +7513,14 @@ def _filter_quarantined_cards_for_viewer(
     )
     if cns_privacy is None:
         return [] if need_strict else raw_list
+    blocked_scope: dict[str, Any] = {}
     try:
         repo_res = Path(repo_root).expanduser().resolve()
         policy = cns_privacy.load_privacy_policy(repo_res)
         cfg_streams = cns_privacy._load_all_configured_streams(repo_res)
         epics = list(_ep_mod_q._iter_repo_epics_for_board(repo_res))
         ep_by_name = {ep.name: ep for ep in epics}
+        blocked_scope = _streams_q.collect_private_board_scope(repo_res, viewer=eff_viewer)
         sidecar_map: dict[str, str] = {}
         sc_p = repo_res / ".cns-local" / "storage_scopes_default.json"
         legacy_sc_p = repo_res / ".eos-local" / "storage_scopes_default.json"
@@ -7518,6 +7533,10 @@ def _filter_quarantined_cards_for_viewer(
     except Exception:  # noqa: BLE001 — fail closed on scope resolution error
         return [] if need_strict else raw_list
 
+    blocked_epics = set(blocked_scope.get("priv_epic_names") or ())
+    blocked_uids = set(blocked_scope.get("priv_card_uids") or ())
+    blocked_unique_cids = set(blocked_scope.get("unique_priv_cids") or ())
+    blocked_cids = set(blocked_scope.get("priv_card_ids") or ())
     viewer_key = str(getattr(eff_viewer, "viewer_clearance_hash", "") or "")
     ep_scopes_by_viewer: dict[tuple[str, str], tuple[bool, str]] = {}
     cards_by_viewer_ep: dict[tuple[str, str], dict[str, Any]] = {}
@@ -7527,6 +7546,10 @@ def _filter_quarantined_cards_for_viewer(
             ep_name, cid = uid.split("/", 1)
         else:
             ep_name, cid = "", uid
+        if uid in blocked_uids or (ep_name and ep_name in blocked_epics):
+            continue
+        if not ep_name and (cid in blocked_unique_cids or cid in blocked_cids):
+            continue
         ep = ep_by_name.get(ep_name) if ep_name else None
         if ep is None:
             for cand_ep in epics:
@@ -7669,6 +7692,149 @@ def _filter_quarantined_cards_for_viewer(
     return kept
 
 
+def _has_blocked_scope_tokens(blocked_scope: Mapping[str, Any] | None) -> bool:
+    if not isinstance(blocked_scope, Mapping):
+        return False
+    return bool(
+        blocked_scope.get("priv_epic_names")
+        or blocked_scope.get("priv_card_uids")
+        or blocked_scope.get("priv_card_ids")
+        or blocked_scope.get("priv_rel_paths")
+        or blocked_scope.get("token_re") is not None
+    )
+
+
+def _scrub_text_for_blocked_scope(
+    text: str | None,
+    blocked_scope: Mapping[str, Any] | None,
+) -> str:
+    s = str(text or "")
+    if not s or not _has_blocked_scope_tokens(blocked_scope):
+        return s
+    assert blocked_scope is not None
+    tok_re = blocked_scope.get("token_re")
+    if tok_re is not None:
+        s = tok_re.sub("[redacted]", s)
+    for rel_p in sorted(
+        {str(p) for p in (blocked_scope.get("priv_rel_paths") or ()) if str(p or "").strip()},
+        key=len,
+        reverse=True,
+    ):
+        if rel_p in s:
+            s = s.replace(rel_p, "[redacted]")
+    return s
+
+
+def _filter_status_blockers_for_viewer(
+    repo_root: Path,
+    blockers: Any,
+    *,
+    viewer: Any = None,
+    exclude_private: bool = False,
+    blocked_scope: Mapping[str, Any] | None = None,
+    streams_mod: Any = None,
+) -> list[dict[str, Any]]:
+    raw_rows = [b for b in (blockers or ()) if isinstance(b, Mapping)]
+    if not raw_rows:
+        return []
+    if viewer is None and not exclude_private:
+        return [dict(b) for b in raw_rows]
+    if streams_mod is None:
+        try:
+            import streams as streams_mod  # type: ignore[import-not-found]
+        except ImportError:
+            from . import streams as streams_mod  # type: ignore[no-redef]
+    eff_scope = (
+        dict(blocked_scope)
+        if isinstance(blocked_scope, Mapping)
+        else streams_mod.collect_private_board_scope(repo_root, viewer=viewer)
+    )
+    uids = [str(b.get("card_uid") or b.get("uid") or "").strip() for b in raw_rows]
+    non_empty_uids = [u for u in uids if u]
+    allowed_uids = set(
+        _filter_quarantined_cards_for_viewer(
+            repo_root,
+            non_empty_uids,
+            viewer=viewer,
+            exclude_private=exclude_private,
+        )
+    ) if non_empty_uids else set()
+    has_blocked = _has_blocked_scope_tokens(eff_scope)
+    kept: list[dict[str, Any]] = []
+    for blk, b_uid in zip(raw_rows, uids):
+        if b_uid and b_uid not in allowed_uids:
+            continue
+        if has_blocked:
+            probe: dict[str, Any] = dict(blk)
+            if b_uid and "/" in b_uid:
+                b_ep, b_cid = b_uid.split("/", 1)
+                probe.setdefault("epic", b_ep)
+                probe.setdefault("card", b_cid)
+            elif b_uid:
+                probe.setdefault("card", b_uid)
+            if streams_mod.is_board_record_private(probe, eff_scope):
+                continue
+        kept.append(dict(blk))
+    return kept
+
+
+def _scrub_status_history_row_for_viewer(
+    row: Mapping[str, Any],
+    *,
+    repo_root: Path,
+    viewer: Any = None,
+    exclude_private: bool = False,
+    blocked_scope: Mapping[str, Any] | None = None,
+    streams_mod: Any = None,
+) -> dict[str, Any]:
+    hc = dict(row)
+    if isinstance(hc.get("breakers"), Mapping):
+        hb = dict(hc["breakers"])
+        hb["quarantined_cards"] = _filter_quarantined_cards_for_viewer(
+            repo_root,
+            hb.get("quarantined_cards"),
+            viewer=viewer,
+            exclude_private=exclude_private,
+        )
+        hc["breakers"] = hb
+    if "blockers" in hc:
+        hc["blockers"] = _filter_status_blockers_for_viewer(
+            repo_root,
+            hc.get("blockers"),
+            viewer=viewer,
+            exclude_private=exclude_private,
+            blocked_scope=blocked_scope,
+            streams_mod=streams_mod,
+        )
+    if "what_succeeded" in hc:
+        hc["what_succeeded"] = _filter_quarantined_cards_for_viewer(
+            repo_root,
+            hc.get("what_succeeded"),
+            viewer=viewer,
+            exclude_private=exclude_private,
+        )
+    if _has_blocked_scope_tokens(blocked_scope):
+        assert blocked_scope is not None
+        if isinstance(hc.get("why_stopped"), Mapping):
+            ws = dict(hc["why_stopped"])
+            if ws.get("summary"):
+                ws["summary"] = _scrub_text_for_blocked_scope(str(ws["summary"]), blocked_scope)
+            if ws.get("code"):
+                ws["code"] = _scrub_text_for_blocked_scope(str(ws["code"]), blocked_scope)
+            hc["why_stopped"] = ws
+        if hc.get("question_for_human"):
+            hc["question_for_human"] = _scrub_text_for_blocked_scope(str(hc["question_for_human"]), blocked_scope)
+        if hc.get("resume_command"):
+            hc["resume_command"] = _scrub_text_for_blocked_scope(str(hc["resume_command"]), blocked_scope)
+        if hc.get("epic_id"):
+            ep_v = str(hc["epic_id"]).strip()
+            if ep_v in (blocked_scope.get("priv_epic_names") or ()) or ep_v in (blocked_scope.get("priv_rel_paths") or ()):
+                hc["epic_id"] = "[redacted]"
+            else:
+                hc["epic_id"] = _scrub_text_for_blocked_scope(ep_v, blocked_scope)
+    return hc
+
+
 def build_autopilot_status_report(
     repo_root: Path | str,
     *,
@@ -7729,6 +7895,20 @@ def build_autopilot_status_report(
         latest_any = fallback_rows[0] if fallback_rows else None
 
     priv_epics, priv_uids = _collect_private_epic_scope(root) if eff_excl_binary else (set(), set())
+    try:
+        import streams as _streams_rep  # type: ignore[import-not-found]
+    except ImportError:
+        from . import streams as _streams_rep  # type: ignore[no-redef]
+    viewer_blocked_scope: dict[str, Any] = {}
+    if eff_viewer is not None or exclude_private:
+        try:
+            viewer_blocked_scope = _streams_rep.collect_private_board_scope(root, viewer=eff_viewer)
+        except Exception:  # noqa: BLE001 — fail closed on scope error
+            viewer_blocked_scope = {}
+    has_viewer_blocked = _has_blocked_scope_tokens(viewer_blocked_scope)
+    viewer_blocked_epics = set(viewer_blocked_scope.get("priv_epic_names") or ()) | set(
+        viewer_blocked_scope.get("priv_rel_paths") or ()
+    )
 
     # Active journal runs
     journal = load_autopilot_journal(root)
@@ -7747,6 +7927,18 @@ def build_autopilot_status_report(
             repo_root=root,
         ):
             continue
+        if (eff_viewer is not None or exclude_private) and has_viewer_blocked:
+            r_ep = str(r_item.get("epic_id") or "").strip()
+            r_uid = str(r_item.get("card_uid") or "").strip()
+            if r_ep and r_ep in viewer_blocked_epics:
+                continue
+            if r_uid and not _filter_quarantined_cards_for_viewer(
+                root,
+                [r_uid],
+                viewer=eff_viewer,
+                exclude_private=bool(exclude_private),
+            ):
+                continue
         active_runs.append(
             {
                 "run_id": str(r_item.get("run_id") or ""),
@@ -7867,19 +8059,19 @@ def build_autopilot_status_report(
         )
         filtered_hist: list[dict[str, Any]] = []
         for h_row in history_rows:
-            if isinstance(h_row, Mapping) and isinstance(h_row.get("breakers"), Mapping):
-                hc = dict(h_row)
-                hb = dict(h_row["breakers"])
-                hb["quarantined_cards"] = _filter_quarantined_cards_for_viewer(
-                    root,
-                    hb.get("quarantined_cards"),
-                    viewer=eff_viewer,
-                    exclude_private=bool(exclude_private),
+            if isinstance(h_row, Mapping):
+                filtered_hist.append(
+                    _scrub_status_history_row_for_viewer(
+                        h_row,
+                        repo_root=root,
+                        viewer=eff_viewer,
+                        exclude_private=bool(exclude_private),
+                        blocked_scope=viewer_blocked_scope,
+                        streams_mod=_streams_rep,
+                    )
                 )
-                hc["breakers"] = hb
-                filtered_hist.append(hc)
             else:
-                filtered_hist.append(dict(h_row) if isinstance(h_row, Mapping) else h_row)
+                filtered_hist.append(h_row)
         history_rows = filtered_hist
 
     if "consecutive_failures" in ls:
@@ -7908,6 +8100,15 @@ def build_autopilot_status_report(
     }
 
     blockers = list(ls.get("blockers") if ls.get("blockers") is not None else ((latest_any or {}).get("blockers") or []))
+    if eff_viewer is not None or exclude_private:
+        blockers = _filter_status_blockers_for_viewer(
+            root,
+            blockers,
+            viewer=eff_viewer,
+            exclude_private=bool(exclude_private),
+            blocked_scope=viewer_blocked_scope,
+            streams_mod=_streams_rep,
+        )
     if eff_excl_binary:
         blockers = [
             _scrub_private_status_obj(
@@ -7941,6 +8142,13 @@ def build_autopilot_status_report(
             }
         elif budget["spend_band"] in ("red", "orange"):
             why_stopped = {"code": f"budget_{budget['spend_band']}", "summary": f"Budget band is {budget['spend_band']}."}
+    elif has_viewer_blocked and isinstance(why_stopped, Mapping):
+        ws_c = dict(why_stopped)
+        if ws_c.get("summary"):
+            ws_c["summary"] = _scrub_text_for_blocked_scope(str(ws_c["summary"]), viewer_blocked_scope)
+        if ws_c.get("code"):
+            ws_c["code"] = _scrub_text_for_blocked_scope(str(ws_c["code"]), viewer_blocked_scope)
+        why_stopped = ws_c
 
     what_succeeded = list((latest_any or {}).get("what_succeeded") or [])
     if not what_succeeded:
@@ -7955,6 +8163,13 @@ def build_autopilot_status_report(
             what_succeeded = seen_wins
         except AutopilotLedgerError:
             what_succeeded = []
+    if eff_viewer is not None or exclude_private:
+        what_succeeded = _filter_quarantined_cards_for_viewer(
+            root,
+            what_succeeded,
+            viewer=eff_viewer,
+            exclude_private=bool(exclude_private),
+        )
     if eff_excl_binary:
         what_succeeded = [
             u
@@ -7970,6 +8185,8 @@ def build_autopilot_status_report(
     question_for_human = (
         ls.get("question_for_human") if "question_for_human" in ls else (latest_any or {}).get("question_for_human")
     )
+    if question_for_human and has_viewer_blocked:
+        question_for_human = _scrub_text_for_blocked_scope(str(question_for_human), viewer_blocked_scope)
     if question_for_human is None and ks_active:
         question_for_human = "Clear kill-switch (`cns kill-switch clear`) and resume board (`cns board resume`) before resuming?"
     elif question_for_human is None and board_paused:
@@ -8008,15 +8225,25 @@ def build_autopilot_status_report(
     if not resume_command:
         epic_flag = f" --epic {epic}" if epic else ""
         resume_command = f"cns dispatch{epic_flag} --multi-wave"
+    elif has_viewer_blocked:
+        resume_command = _scrub_text_for_blocked_scope(str(resume_command), viewer_blocked_scope)
 
     epic_display = str((latest_any or {}).get("epic_id") or epic or root.name)
-    if eff_excl_binary and _is_private_record(
-        {"epic_id": epic_display},
-        private_epic_ids=priv_epics,
-        private_card_uids=priv_uids,
-        repo_root=root,
+    if (
+        (
+            eff_excl_binary
+            and _is_private_record(
+                {"epic_id": epic_display},
+                private_epic_ids=priv_epics,
+                private_card_uids=priv_uids,
+                repo_root=root,
+            )
+        )
+        or (has_viewer_blocked and epic_display in viewer_blocked_epics)
     ):
         epic_display = "[redacted]"
+    elif has_viewer_blocked:
+        epic_display = _scrub_text_for_blocked_scope(epic_display, viewer_blocked_scope)
 
     summary_one_liner = (
         f"state={state} tier={escalation_tier} epic={epic_display} "
@@ -8055,6 +8282,8 @@ def build_autopilot_status_report(
             repo_name=root.name,
             exclude_private=eff_excl_binary,
         )
+        if has_viewer_blocked and status_markdown:
+            status_markdown = _scrub_text_for_blocked_scope(status_markdown, viewer_blocked_scope)
 
     out: dict[str, Any] = {
         "ok": True,

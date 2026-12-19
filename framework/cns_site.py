@@ -3870,34 +3870,74 @@ def _collect_autopilot_report_payload(
         live_state=live_state,
     )
     rep_copy = dict(rep)
+    blocked_scope = streams.collect_private_board_scope(
+        ctx.repo_root,
+        config_path=ctx.config_path,
+        extra_streams_path=ctx.extra_streams_path,
+        viewer=eff_v,
+    )
+    eff_filter_excl = bool(excl_priv and eff_v is None)
     if isinstance(rep_copy.get("breakers"), Mapping):
         brk_c = dict(rep_copy["breakers"])
         brk_c["quarantined_cards"] = _filter_quarantined_cards_for_viewer(
             ctx.repo_root,
             brk_c.get("quarantined_cards"),
             viewer=eff_v,
-            exclude_private=excl_priv,
+            exclude_private=eff_filter_excl,
             epic_mod=ctx.epic_mod,
         )
         rep_copy["breakers"] = brk_c
+    if "blockers" in rep_copy and hasattr(cns_kern_mod, "_filter_status_blockers_for_viewer"):
+        rep_copy["blockers"] = cns_kern_mod._filter_status_blockers_for_viewer(
+            ctx.repo_root,
+            rep_copy.get("blockers"),
+            viewer=eff_v,
+            exclude_private=eff_filter_excl,
+            blocked_scope=blocked_scope,
+            streams_mod=streams,
+        )
+    if "what_succeeded" in rep_copy:
+        rep_copy["what_succeeded"] = _filter_quarantined_cards_for_viewer(
+            ctx.repo_root,
+            rep_copy.get("what_succeeded"),
+            viewer=eff_v,
+            exclude_private=eff_filter_excl,
+            epic_mod=ctx.epic_mod,
+        )
     if isinstance(rep_copy.get("history"), list):
         hist_c: list[Any] = []
         for hrow in rep_copy["history"]:
-            if isinstance(hrow, Mapping) and isinstance(hrow.get("breakers"), Mapping):
-                hr = dict(hrow)
-                hb = dict(hrow["breakers"])
-                hb["quarantined_cards"] = _filter_quarantined_cards_for_viewer(
-                    ctx.repo_root,
-                    hb.get("quarantined_cards"),
-                    viewer=eff_v,
-                    exclude_private=excl_priv,
-                    epic_mod=ctx.epic_mod,
-                )
-                hr["breakers"] = hb
+            if isinstance(hrow, Mapping):
+                if hasattr(cns_kern_mod, "_scrub_status_history_row_for_viewer"):
+                    hr = cns_kern_mod._scrub_status_history_row_for_viewer(
+                        hrow,
+                        repo_root=ctx.repo_root,
+                        viewer=eff_v,
+                        exclude_private=eff_filter_excl,
+                        blocked_scope=blocked_scope,
+                        streams_mod=streams,
+                    )
+                else:
+                    hr = dict(hrow)
+                if isinstance(hr.get("breakers"), Mapping):
+                    hb = dict(hr["breakers"])
+                    hb["quarantined_cards"] = _filter_quarantined_cards_for_viewer(
+                        ctx.repo_root,
+                        hb.get("quarantined_cards"),
+                        viewer=eff_v,
+                        exclude_private=eff_filter_excl,
+                        epic_mod=ctx.epic_mod,
+                    )
+                    hr["breakers"] = hb
                 hist_c.append(hr)
             else:
                 hist_c.append(hrow)
         rep_copy["history"] = hist_c
+    if rep_copy.get("status_markdown") and hasattr(cns_kern_mod, "_scrub_text_for_blocked_scope"):
+        rep_copy["status_markdown"] = cns_kern_mod._scrub_text_for_blocked_scope(
+            str(rep_copy["status_markdown"]),
+            blocked_scope,
+        )
     out: dict[str, Any] = {
         "ok": True,
         "repo_id": ctx.repo_id,
@@ -7679,15 +7719,15 @@ class _RepoContext:
         return enriched
 
     def collect_enriched_board(self, *, viewer: Any = None) -> dict[str, Any]:
-        eff_viewer, eff_exclude_private = self._resolve_eff_viewer(viewer)
+        eff_viewer, _eff_exclude_private = self._resolve_eff_viewer(viewer)
         payload = cns_board.collect_board_snapshot(self.repo_root, seed_file=self.board_seed_file)
-        if eff_exclude_private:
-            payload = streams.redact_board_snapshot_for_private(
-                self.repo_root,
-                payload,
-                config_path=self.config_path,
-                extra_streams_path=self.extra_streams_path,
-            )
+        payload = streams.redact_board_snapshot_for_private(
+            self.repo_root,
+            payload,
+            config_path=self.config_path,
+            extra_streams_path=self.extra_streams_path,
+            viewer=eff_viewer,
+        )
         return self.enrich_board_payload(payload, viewer=eff_viewer)
 
     def get_snapshot_entry(
@@ -9876,8 +9916,21 @@ def create_live_server(
                         vary=_SCOPE_VARY_HEADERS,
                     )
                     return
+                search_scope = streams.collect_private_board_scope(
+                    ctx.repo_root,
+                    config_path=ctx.config_path,
+                    extra_streams_path=ctx.extra_streams_path,
+                    viewer=req_viewer,
+                )
+                has_search_blocked = bool(
+                    search_scope.get("priv_epic_names")
+                    or search_scope.get("priv_card_uids")
+                    or search_scope.get("priv_card_ids")
+                    or search_scope.get("priv_rel_paths")
+                    or search_scope.get("token_re") is not None
+                )
                 try:
-                    search_lim = min(200, lim * 4) if eff_bin_excl else lim
+                    search_lim = min(200, lim * 4) if (eff_bin_excl or has_search_blocked) else lim
                     hits = cns_board.search_messages(
                         ctx.repo_root,
                         q,
@@ -9893,12 +9946,13 @@ def create_live_server(
                         vary=_SCOPE_VARY_HEADERS,
                     )
                     return
-                if eff_bin_excl:
+                if eff_bin_excl or has_search_blocked:
                     hits = streams.filter_board_records_for_private(
                         ctx.repo_root,
                         hits,
                         config_path=ctx.config_path,
                         extra_streams_path=ctx.extra_streams_path,
+                        scope=search_scope,
                     )[:lim]
                 self._send_json(
                     200,
@@ -9935,12 +9989,20 @@ def create_live_server(
                         )
                         return
                     archives = cns_board.list_archives(ctx.repo_root)
-                    if eff_bin_excl:
-                        scope = streams.collect_private_board_scope(
-                            ctx.repo_root,
-                            config_path=ctx.config_path,
-                            extra_streams_path=ctx.extra_streams_path,
-                        )
+                    scope = streams.collect_private_board_scope(
+                        ctx.repo_root,
+                        config_path=ctx.config_path,
+                        extra_streams_path=ctx.extra_streams_path,
+                        viewer=req_viewer,
+                    )
+                    has_arc_blocked = bool(
+                        scope.get("priv_epic_names")
+                        or scope.get("priv_card_uids")
+                        or scope.get("priv_card_ids")
+                        or scope.get("priv_rel_paths")
+                        or scope.get("token_re") is not None
+                    )
+                    if eff_bin_excl or has_arc_blocked:
                         filtered_arcs = []
                         for arc_row in archives:
                             clean_arc = streams.sanitize_archive_entry_for_private(ctx.repo_root, arc_row, scope)
@@ -9974,8 +10036,21 @@ def create_live_server(
                     off = max(0, int((qs.get("offset") or ["0"])[0]))
                 except ValueError:
                     off = 0
+                scope = streams.collect_private_board_scope(
+                    ctx.repo_root,
+                    config_path=ctx.config_path,
+                    extra_streams_path=ctx.extra_streams_path,
+                    viewer=req_viewer,
+                )
+                has_arc_blocked = bool(
+                    scope.get("priv_epic_names")
+                    or scope.get("priv_card_uids")
+                    or scope.get("priv_card_ids")
+                    or scope.get("priv_rel_paths")
+                    or scope.get("token_re") is not None
+                )
                 try:
-                    if eff_bin_excl:
+                    if eff_bin_excl or has_arc_blocked:
                         data = cns_board.read_archive(ctx.repo_root, arc_id, limit=100_000, offset=0)
                     else:
                         data = cns_board.read_archive(ctx.repo_root, arc_id, limit=lim, offset=off)
@@ -9987,12 +10062,7 @@ def create_live_server(
                         vary=_SCOPE_VARY_HEADERS,
                     )
                     return
-                if eff_bin_excl and isinstance(data, dict):
-                    scope = streams.collect_private_board_scope(
-                        ctx.repo_root,
-                        config_path=ctx.config_path,
-                        extra_streams_path=ctx.extra_streams_path,
-                    )
+                if (eff_bin_excl or has_arc_blocked) and isinstance(data, dict):
                     sanitized_arc = streams.sanitize_archive_entry_for_private(
                         ctx.repo_root, data.get("archive"), scope
                     )

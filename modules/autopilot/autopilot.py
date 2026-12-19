@@ -6991,24 +6991,42 @@ def _site_snapshot_reporting_summary(
             "escalation_tier": 3,
             "history": [],
         }
+    eff_filter_excl = bool(eff_excl_binary and viewer is None)
     brk_copy = dict(rep["breakers"]) if isinstance(rep.get("breakers"), Mapping) else {}
     brk_copy["quarantined_cards"] = _filter_quarantined_cards_for_viewer(
         root,
         brk_copy.get("quarantined_cards"),
         viewer=viewer,
-        exclude_private=eff_excl_binary,
+        exclude_private=eff_filter_excl,
+    )
+    filtered_blockers = cns_autopilot_kernel._filter_status_blockers_for_viewer(
+        root,
+        rep.get("blockers"),
+        viewer=viewer,
+        exclude_private=eff_filter_excl,
+    )
+    filtered_wins = cns_autopilot_kernel._filter_quarantined_cards_for_viewer(
+        root,
+        rep.get("what_succeeded"),
+        viewer=viewer,
+        exclude_private=eff_filter_excl,
     )
     hist_out: list[Any] = []
     for row in rep["history"] or ():
         if isinstance(row, dict):
-            rcopy = dict(row)
+            rcopy = cns_autopilot_kernel._scrub_status_history_row_for_viewer(
+                row,
+                repo_root=root,
+                viewer=viewer,
+                exclude_private=eff_filter_excl,
+            )
             if isinstance(rcopy.get("breakers"), Mapping):
                 rb = dict(rcopy["breakers"])
                 rb["quarantined_cards"] = _filter_quarantined_cards_for_viewer(
                     root,
                     rb.get("quarantined_cards"),
                     viewer=viewer,
-                    exclude_private=eff_excl_binary,
+                    exclude_private=eff_filter_excl,
                 )
                 rcopy["breakers"] = rb
             hist_out.append(rcopy)
@@ -7024,9 +7042,9 @@ def _site_snapshot_reporting_summary(
         "active_run": rep["active_run"],
         "progress_since_last_report": rep["progress_since_last_report"],
         "breakers": brk_copy,
-        "blockers": rep["blockers"],
+        "blockers": filtered_blockers,
         "why_stopped": rep["why_stopped"],
-        "what_succeeded": rep["what_succeeded"],
+        "what_succeeded": filtered_wins,
         "question_for_human": rep["question_for_human"],
         "resume_command": rep["resume_command"],
         "history": hist_out,
