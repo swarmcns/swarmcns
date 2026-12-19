@@ -732,7 +732,7 @@ def _sidecar_scope_for_epic(
             found.append(sc)
     if not found:
         return None
-    return _clamp_monotonic_scope(*found)
+    return _clamp_many_scopes_or_none(*found)
 
 
 def _sidecar_scope_for_rel(rel_path: str, scope_map: dict[str, str]) -> str | None:
@@ -759,18 +759,22 @@ def _sidecar_scope_for_rel(rel_path: str, scope_map: dict[str, str]) -> str | No
         seen_anc.add(anc_rel)
         ep_meta = parts[idx] if parts[idx] in ("_cns", "_eos") else None
         ep_sc = _sidecar_scope_for_epic(anc_rel, scope_map, ep_meta_dir_name=ep_meta)
+        if ep_sc == _SCOPE_CONFLICT:
+            return _SCOPE_CONFLICT
         if ep_sc:
             found.append(ep_sc)
     for marker in ("_cns", "_eos"):
         if marker in parts:
             if parts.index(marker) == 0:
                 ep_sc = _sidecar_scope_for_epic("", scope_map, ep_meta_dir_name=marker)
+                if ep_sc == _SCOPE_CONFLICT:
+                    return _SCOPE_CONFLICT
                 if ep_sc:
                     found.append(ep_sc)
             break
     if not found:
         return None
-    return _clamp_monotonic_scope(*found)
+    return _clamp_many_scopes_or_none(*found)
 
 
 def _sidecar_scope_for_mount_key(
@@ -856,7 +860,7 @@ def _sidecar_scope_for_shard_doc(
                 found.append(ov_k)
     if not found:
         return None
-    return _clamp_monotonic_scope(*found)
+    return _clamp_many_scopes_or_none(*found)
 
 
 def _dec_strip_md_scalar(raw: str) -> str:
@@ -1172,7 +1176,10 @@ class _SidecarNarrowingStoreWrapper:
                         text_for_fm.encode("utf-8", errors="ignore"),
                     )
                     if fm_sc:
-                        eff_sc = _clamp_monotonic_scope(eff_sc, fm_sc)
+                        clamped_fm = _clamp_scope_with_floor_or_none(eff_sc, fm_sc, self._lattice)
+                        if clamped_fm is None:
+                            return _SCOPE_CONFLICT
+                        eff_sc = clamped_fm
                 if eff_sc in (
                     cns_storage.SCOPE_PUBLIC,
                     cns_storage.SCOPE_REPO_PRIVATE,
@@ -1183,7 +1190,12 @@ class _SidecarNarrowingStoreWrapper:
                 ):
                     eff_sc = cns_storage.SCOPE_LOCAL_PRIVATE
         except cns_storage.ArtifactLockedError as exc:
-            eff_sc = _clamp_monotonic_scope(eff_sc, getattr(exc, "scope_id", cns_storage.SCOPE_LOCAL_PRIVATE))
+            clamped_exc = _clamp_scope_with_floor_or_none(
+                eff_sc,
+                getattr(exc, "scope_id", cns_storage.SCOPE_LOCAL_PRIVATE),
+                self._lattice,
+            )
+            eff_sc = clamped_exc if clamped_exc is not None else _SCOPE_CONFLICT
         except Exception:  # noqa: BLE001
             eff_sc = cns_storage.SCOPE_LOCAL_PRIVATE
         return eff_sc
@@ -1207,6 +1219,8 @@ class _SidecarNarrowingStoreWrapper:
                 logical_key,
                 self._scope_map,
             )
+            if ov == _SCOPE_CONFLICT:
+                return None
             if ov is not None:
                 sc = _clamp_scope_with_floor_or_none(sc, ov, self._lattice)
                 if sc is None:
@@ -1362,6 +1376,14 @@ class _SidecarNarrowingStoreWrapper:
                 pending_key = None
                 saw_tag_bullet = False
 
+        pre_sc = _clamp_many_scopes_or_none(*cands, lattice=self._lattice)
+        if pre_sc is None:
+            return cns_storage.SCOPE_LOCAL_PRIVATE
+        if pre_sc == _SCOPE_CONFLICT:
+            return _SCOPE_CONFLICT
+        if pre_sc not in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE):
+            return pre_sc
+        eff_sc = pre_sc
         if dec_tags or dec_streams or dec_depts or dec_vis_vals:
             try:
                 policy = self._get_policy()
@@ -1396,50 +1418,52 @@ class _SidecarNarrowingStoreWrapper:
                             has_lp = True
                             break
                 if has_lp:
-                    cands.append(cns_storage.SCOPE_LOCAL_PRIVATE)
-                else:
-                    has_rp = bool(
-                        dec_tags
-                        and cns_privacy.card_matches_private_policy(
-                            tags=dec_tags,
+                    return cns_storage.SCOPE_LOCAL_PRIVATE
+                has_rp = bool(
+                    dec_tags
+                    and cns_privacy.card_matches_private_policy(
+                        tags=dec_tags,
+                        policy=policy,
+                        repo_root=self._repo_root_res,
+                    )
+                )
+                if not has_rp:
+                    for st_val in dec_streams:
+                        if cns_privacy.card_matches_private_policy(
+                            stream_id=st_val,
                             policy=policy,
                             repo_root=self._repo_root_res,
-                        )
+                        ):
+                            has_rp = True
+                            break
+                if not has_rp:
+                    for dp_val in dec_depts:
+                        if cns_privacy.card_matches_private_policy(
+                            department=dp_val,
+                            policy=policy,
+                            repo_root=self._repo_root_res,
+                        ):
+                            has_rp = True
+                            break
+                if not has_rp:
+                    for vis_val in dec_vis_vals:
+                        if _is_valid_isolated_scope(vis_val):
+                            continue
+                        if cns_privacy.card_matches_private_policy(
+                            visibility=vis_val,
+                            policy=policy,
+                            repo_root=self._repo_root_res,
+                        ):
+                            has_rp = True
+                            break
+                if has_rp:
+                    clamped_rp = _clamp_scope_with_floor_or_none(
+                        eff_sc, cns_storage.SCOPE_REPO_PRIVATE, self._lattice
                     )
-                    if not has_rp:
-                        for st_val in dec_streams:
-                            if cns_privacy.card_matches_private_policy(
-                                stream_id=st_val,
-                                policy=policy,
-                                repo_root=self._repo_root_res,
-                            ):
-                                has_rp = True
-                                break
-                    if not has_rp:
-                        for dp_val in dec_depts:
-                            if cns_privacy.card_matches_private_policy(
-                                department=dp_val,
-                                policy=policy,
-                                repo_root=self._repo_root_res,
-                            ):
-                                has_rp = True
-                                break
-                    if not has_rp:
-                        for vis_val in dec_vis_vals:
-                            if _is_valid_isolated_scope(vis_val):
-                                continue
-                            if cns_privacy.card_matches_private_policy(
-                                visibility=vis_val,
-                                policy=policy,
-                                repo_root=self._repo_root_res,
-                            ):
-                                has_rp = True
-                                break
-                    if has_rp:
-                        cands.append(cns_storage.SCOPE_REPO_PRIVATE)
+                    return clamped_rp if clamped_rp is not None else _SCOPE_CONFLICT
             except Exception:  # noqa: BLE001 — fail closed on privacy policy errors
-                cands.append(cns_storage.SCOPE_LOCAL_PRIVATE)
-        return _clamp_monotonic_scope(*cands)
+                return cns_storage.SCOPE_LOCAL_PRIVATE
+        return eff_sc
 
     def _strip_narrower_decision_sections(self, raw_text: str, doc_sc: str) -> str:
         lines = raw_text.split("\n")
@@ -1466,7 +1490,7 @@ class _SidecarNarrowingStoreWrapper:
                     kept_lines.extend(cur_lines)
                 else:
                     dec_sc = self._decision_section_effective_scope(cur_lines, doc_sc)
-                    if self._lattice.allows_downward_ref(doc_sc, dec_sc):
+                    if dec_sc != _SCOPE_CONFLICT and self._lattice.allows_downward_ref(doc_sc, dec_sc):
                         kept_lines.extend(cur_lines)
                     else:
                         any_stripped = True
@@ -1504,7 +1528,10 @@ class _SidecarNarrowingStoreWrapper:
                         raw_text.encode("utf-8", errors="ignore"),
                     )
                     if fm_sc:
-                        eff_doc_sc = _clamp_monotonic_scope(eff_doc_sc, fm_sc)
+                        clamped_fm = _clamp_scope_with_floor_or_none(eff_doc_sc, fm_sc, self._lattice)
+                        if clamped_fm is None:
+                            return _SCOPE_CONFLICT, None
+                        eff_doc_sc = clamped_fm
                 if eff_doc_sc in (
                     cns_storage.SCOPE_PUBLIC,
                     cns_storage.SCOPE_REPO_PRIVATE,
@@ -1564,10 +1591,10 @@ class _SidecarNarrowingStoreWrapper:
                         scope_id=cns_storage.SCOPE_LOCAL_PRIVATE,
                         reason="sidecar_scope_narrowed",
                     )
-                if filtered_text is None:
+                if eff_sc == _SCOPE_CONFLICT or filtered_text is None:
                     return cns_storage.Locked(
                         ref=res.ref,
-                        scope_id=eff_sc,
+                        scope_id=cns_storage.SCOPE_LOCAL_PRIVATE,
                         reason="sidecar_scope_narrowed",
                     )
             elif is_md and eff_sc in (
@@ -4349,12 +4376,15 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                         if not _is_valid_isolated_scope(vv)
                     )
                 )
-                is_priv = bool(
+                is_priv_non_policy = bool(
                     ep_is_private
                     or _dec_priv_flag
-                    or dec_has_lp_policy
                     or vis_raw == "private"
                     or _rel_matches_private_prefixes(dec_rel, priv_rels, policy)
+                )
+                is_priv = bool(
+                    is_priv_non_policy
+                    or dec_has_lp_policy
                     or dec_matches_priv_policy
                 )
                 date_raw = (
@@ -4416,7 +4446,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 _dec_base_scope = _derive_scope_id(
                     explicit_scope=None,
                     visibility=vis_raw,
-                    is_private=bool(is_priv),
+                    is_private=bool(is_priv_non_policy),
                 )
                 _dec_eff_scope = _clamp_many_scopes_or_none(
                     _ep_scope_id,
@@ -4424,13 +4454,17 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                     _dec_file_fm_scope,
                     *_dec_scope_fields,
                     *_dec_vis_field_scopes,
-                    cns_storage.SCOPE_LOCAL_PRIVATE if (_dec_priv_flag or dec_has_lp_policy) else None,
+                    cns_storage.SCOPE_LOCAL_PRIVATE if _dec_priv_flag else None,
                     _dec_base_scope,
                     _dec_sidecar_scope,
                     _dec_mount_scope,
                 )
                 if _dec_eff_scope is None or _dec_eff_scope == _SCOPE_CONFLICT:
                     continue
+                if _dec_eff_scope in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE) and (
+                    dec_has_lp_policy or dec_matches_priv_policy
+                ):
+                    _dec_eff_scope = cns_storage.SCOPE_LOCAL_PRIVATE
                 if _dec_eff_scope != cns_storage.SCOPE_PUBLIC:
                     is_priv = True
                     if vis_raw == "public" or _dec_eff_scope == cns_storage.SCOPE_LOCAL_PRIVATE:
@@ -6612,6 +6646,8 @@ def _sync_visible_doc_scopes_to_shard_provider(
                         continue
         if sidecar_map:
             sc_ov = _sidecar_scope_for_rel(str(dd.get("rel_path") or ""), sidecar_map)
+            if sc_ov == _SCOPE_CONFLICT:
+                continue
             if sc_ov is not None:
                 sc = _clamp_scope_with_floor_or_none(sc, sc_ov, lattice)
                 if sc is None:
@@ -7264,6 +7300,8 @@ def _query_recall_via_shard_provider(
                         mount_roots=mount_roots,
                         scope_map=eff_sidecar_map,
                     )
+                    if sc_ov == _SCOPE_CONFLICT:
+                        continue
                     if sc_ov is not None:
                         eff_doc_sc = _clamp_scope_with_floor_or_none(eff_doc_sc, sc_ov, eff_lattice)
                         if eff_doc_sc is None:
@@ -8105,6 +8143,8 @@ def query_recall(
                     continue
                 if live_sidecar_map:
                     sc_ov = _sidecar_scope_for_rel(str(drow["rel_path"] or ""), live_sidecar_map)
+                    if sc_ov == _SCOPE_CONFLICT:
+                        continue
                     if sc_ov is not None:
                         d_scope = _clamp_scope_with_floor_or_none(d_scope, sc_ov, eff_auto_lattice)
                         if d_scope is None:
@@ -8232,6 +8272,9 @@ def query_recall(
                     continue
                 if live_sidecar_map:
                     sc_ov = _sidecar_scope_for_rel(str(drow["rel_path"] or ""), live_sidecar_map)
+                    if sc_ov == _SCOPE_CONFLICT:
+                        allowed_nodes.discard(did)
+                        continue
                     if sc_ov is not None:
                         d_scope = _clamp_scope_with_floor_or_none(d_scope, sc_ov, eff_auto_lattice)
                         if d_scope is None:
