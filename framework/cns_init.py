@@ -2192,16 +2192,27 @@ def build_verified_badge_snippet(
     Purely offline (reads local ``git remote get-url origin`` if present and supported by the store,
     falling back to ``<owner>/<repo>`` placeholders when no GitHub remote is configured).
     """
+    resolved_root = Path(repo_root).expanduser().resolve()
     owner_repo = "<owner>/<repo>"
     try:
-        eff_store = store if store is not None else _storage_spi().StoreRegistry.for_repo(Path(repo_root).expanduser().resolve()).get_provider()
+        eff_store = store if store is not None else _storage_spi().StoreRegistry.for_repo(resolved_root).get_provider()
         supports_git = bool(eff_store.capabilities().supports_git_history)
     except Exception:
         supports_git = False
     if supports_git:
         try:
+            try:
+                import cns_worktree as _cns_wt
+            except ImportError:  # pragma: no cover - package-relative fallback
+                from . import cns_worktree as _cns_wt  # type: ignore[no-redef]
+            if _cns_wt.resolve_git_common_dir(resolved_root) is None:
+                supports_git = False
+        except Exception:
+            supports_git = False
+    if supports_git:
+        try:
             proc = subprocess.run(
-                ["git", "-C", str(Path(repo_root).expanduser().resolve()), "remote", "get-url", "origin"],
+                ["git", "-C", str(resolved_root), "remote", "get-url", "origin"],
                 capture_output=True,
                 text=True,
                 timeout=5,

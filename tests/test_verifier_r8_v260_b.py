@@ -33,6 +33,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -382,16 +383,18 @@ def test_p0_r8_2_isolated_scope_preserved_and_conflict_escalates_to_local_privat
     assert isinstance(st, cns_storage.ArtifactMeta)
     assert st.scope_id == "mount:alpha"
 
-    # Conflicting isolated scope in updated frontmatter (mount:beta vs existing mount:alpha) -> local_private.
-    epic._store_write_text(
-        card_path,
-        _card_md("S1-01", extra_fm={"scope_id": "mount:beta"}),
-        store=sq_store,
-        repo_root=repo,
-    )
-    st2 = sq_store.stat(card_ref, viewer=cns_storage.ViewerContext.local_cli())
+    # Conflicting isolated scope in updated frontmatter (mount:beta vs existing mount:alpha) fails closed.
+    with pytest.raises(cns_storage.ScopeViolationError):
+        epic._store_write_text(
+            card_path,
+            _card_md("S1-01", extra_fm={"scope_id": "mount:beta"}),
+            store=sq_store,
+            repo_root=repo,
+        )
+    # Existing isolated artifact must remain untouched under mount:alpha.
+    st2 = sq_store.stat(card_ref, viewer=iso_alpha)
     assert isinstance(st2, cns_storage.ArtifactMeta)
-    assert st2.scope_id == cns_storage.SCOPE_LOCAL_PRIVATE
+    assert st2.scope_id == "mount:alpha"
 
 
 # ---------------------------------------------------------------------------

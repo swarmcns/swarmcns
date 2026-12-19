@@ -931,6 +931,18 @@ def detect_playbook_bundle(
 
 def _run_git_readonly(repo_root: Path, args: list[str]) -> tuple[int, str]:
     try:
+        try:
+            import cns_worktree as _cns_wt
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_worktree as _cns_wt  # type: ignore[no-redef]
+    except ImportError:
+        return 1, ""
+    try:
+        if _cns_wt.resolve_git_common_dir(repo_root) is None:
+            return 1, ""
+    except Exception:
+        return 1, ""
+    try:
         proc = subprocess.run(
             ["git", "-C", str(repo_root), *args],
             capture_output=True,

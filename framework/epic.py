@@ -1059,16 +1059,21 @@ def run_card_verification(
     board_root = (target_epic.repo_root or target_epic.root).resolve()
     git_head = "unknown"
     try:
-        hp = subprocess.run(
-            ["git", "-C", str(exec_root), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        if hp.returncode == 0 and hp.stdout.strip():
-            git_head = hp.stdout.strip()
-    except OSError:
+        try:
+            import cns_worktree as _cns_wt
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_worktree as _cns_wt  # type: ignore[no-redef]
+        if _cns_wt.resolve_git_common_dir(exec_root) is not None:
+            hp = subprocess.run(
+                ["git", "-C", str(exec_root), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if hp.returncode == 0 and hp.stdout.strip():
+                git_head = hp.stdout.strip()
+    except Exception:
         pass
 
     started_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -8519,6 +8524,18 @@ def _git_card_author(repo_root: Path, card_path: Path) -> str:
     """Resolve the last commit author email for ``card_path`` (MUST be called outside ``epic_lock``)."""
     root = Path(repo_root).expanduser().resolve()
     if not (root / ".git").exists():
+        return ""
+    try:
+        try:
+            import cns_worktree as _cns_wt
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_worktree as _cns_wt  # type: ignore[no-redef]
+    except ImportError:
+        return ""
+    try:
+        if _cns_wt.resolve_git_common_dir(root) is None:
+            return ""
+    except Exception:
         return ""
     try:
         rel_path: Path | str = card_path.resolve().relative_to(root)

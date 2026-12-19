@@ -149,11 +149,23 @@ def _clamp_timeout(raw: Any) -> float:
 
 
 def _find_git_root(start_dir: Path) -> Path | None:
+    try:
+        try:
+            import cns_worktree as _cns_wt
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_worktree as _cns_wt  # type: ignore[no-redef]
+    except ImportError:
+        return None
     cur = start_dir.resolve()
-    for candidate in (cur, *cur.parents):
-        if (candidate / ".git").exists():
-            return candidate
-    return None
+    try:
+        has_git, marker_root, _home = _cns_wt._find_git_boundary_or_workspace_root(cur)
+        if not has_git or marker_root is None:
+            return None
+        if _cns_wt.resolve_git_common_dir(marker_root) is None:
+            return None
+        return marker_root
+    except Exception:
+        return None
 
 
 def _is_git_tracked(path: Path, *, repo_root: Path | None = None) -> bool:
@@ -161,6 +173,16 @@ def _is_git_tracked(path: Path, *, repo_root: Path | None = None) -> bool:
     git_root = repo_root.resolve() if repo_root is not None else _find_git_root(resolved.parent)
     if git_root is None or not (git_root / ".git").exists():
         return False
+    if repo_root is not None:
+        try:
+            try:
+                import cns_worktree as _cns_wt
+            except ImportError:  # pragma: no cover - package-relative fallback
+                from . import cns_worktree as _cns_wt  # type: ignore[no-redef]
+            if _cns_wt.resolve_git_common_dir(git_root) is None:
+                return False
+        except Exception:
+            return False
     try:
         rel = resolved.relative_to(git_root)
     except ValueError:

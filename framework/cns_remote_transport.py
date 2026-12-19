@@ -394,14 +394,29 @@ def _ensure_safe_eos_local_dir(repo_root: Path, *, create: bool = True) -> Path:
 
 
 def _is_git_tracked(path: Path, *, repo_root: Path | None = None) -> bool:
+    try:
+        try:
+            import cns_worktree as _cns_wt
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_worktree as _cns_wt  # type: ignore[no-redef]
+    except ImportError:
+        return False
     resolved = path.resolve()
     git_root = repo_root.resolve() if repo_root is not None else None
     if git_root is None:
-        for cand in (resolved.parent, *resolved.parent.parents):
-            if (cand / ".git").exists():
-                git_root = cand
-                break
+        try:
+            has_git, marker_root, _home = _cns_wt._find_git_boundary_or_workspace_root(resolved.parent)
+            if not has_git or marker_root is None:
+                return False
+            git_root = marker_root
+        except Exception:
+            return False
     if git_root is None or not (git_root / ".git").exists():
+        return False
+    try:
+        if _cns_wt.resolve_git_common_dir(git_root) is None:
+            return False
+    except Exception:
         return False
     try:
         rel = resolved.relative_to(git_root)

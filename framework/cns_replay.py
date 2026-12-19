@@ -776,6 +776,176 @@ def _collect_board_telemetry(
     return counters, events
 
 
+def _resolve_epic_scope_for_replay(
+    *,
+    resolved_root: Path,
+    ep_dir: Path,
+    ep_fm: dict[str, Any],
+    owning_stream: dict[str, Any] | None,
+    ep_stream_id: str,
+    ep_cat: str,
+    st_vis_norm: str,
+    st_is_lp: bool,
+    st_is_rp: bool,
+    st_is_iso: bool,
+    st_scope_raw: str,
+    ep_vis_raw: str,
+    ep_vis_eff: str,
+    policy: dict[str, Any],
+    sc_ok: bool,
+    sidecar_map: dict[str, str],
+    mnt_ok: bool,
+    mount_scope_roots: Sequence[tuple[Path, str]],
+    streams_mod: Any,
+    cns_site_mod: Any,
+    cs_git_mod: Any,
+) -> tuple[str, bool, bool]:
+    """Resolve an epic's effective replay scope without turning policy-only tags into isolated conflicts."""
+    _ = owning_stream
+    try:
+        ep_res = ep_dir.resolve()
+        ep_rel = ep_res.relative_to(resolved_root).as_posix()
+    except (OSError, ValueError):
+        ep_res = ep_dir
+        ep_rel = ""
+    ep_is_lp_path = bool(ep_rel and cs_git_mod._is_local_private_rel(ep_rel))
+
+    ep_lp_explicit = bool(
+        ep_is_lp_path
+        or cns_privacy.is_epic_in_private_stream(resolved_root, ep_dir)
+        or st_is_lp
+        or ep_vis_raw in ("private", "local_private")
+        or ep_fm.get("private")
+        or ep_fm.get("is_private")
+    )
+    ep_lp_policy = bool(
+        cns_privacy.card_has_local_private_policy(
+            ep_fm,
+            resolved_root,
+            epic_root=ep_dir,
+            stream_id=ep_stream_id or None,
+            stream_category=ep_cat or None,
+            policy=policy,
+        )
+    )
+    ep_scope_id = streams_mod._derive_item_scope_id(
+        explicit_scope=ep_fm.get("scope_id") or (st_scope_raw or None),
+        visibility=ep_vis_eff or ("local_private" if ep_lp_explicit else "public"),
+        is_private=ep_lp_explicit,
+    )
+    if ep_lp_explicit and ep_scope_id in ("public", "repo_private"):
+        ep_scope_id = "local_private"
+    elif st_is_rp and ep_scope_id == "public":
+        ep_scope_id = "repo_private"
+    if st_is_iso:
+        ep_scope_id = cs_git_mod._clamp_boundary_scope(ep_scope_id, st_vis_norm)
+    elif st_vis_norm and st_vis_norm not in ("public", "repo_private", "tracked", "private", "local_private"):
+        ep_scope_id = cs_git_mod._clamp_boundary_scope(ep_scope_id, "local_private")
+    if st_scope_raw and st_scope_raw.lower() != "public":
+        ep_scope_id = cs_git_mod._clamp_boundary_scope(ep_scope_id, st_scope_raw)
+    if st_is_lp:
+        ep_scope_id = cs_git_mod._clamp_boundary_scope(ep_scope_id, "local_private")
+    if not sc_ok:
+        ep_scope_id = cs_git_mod._clamp_boundary_scope(ep_scope_id, "local_private")
+    elif sidecar_map:
+        for ep_sc_cand in (cns_config.resolve_epic_meta_dir(ep_dir) / "EPIC.md", ep_dir):
+            try:
+                ep_sc_res = ep_sc_cand.resolve()
+                if ep_sc_res.is_relative_to(resolved_root):
+                    ep_sc_val = cns_site_mod._sidecar_scope_lookup(
+                        sidecar_map, ep_sc_res.relative_to(resolved_root).as_posix()
+                    )
+                    if ep_sc_val:
+                        ep_scope_id = cs_git_mod._clamp_boundary_scope(ep_scope_id, ep_sc_val)
+            except OSError:
+                ep_scope_id = cs_git_mod._clamp_boundary_scope(ep_scope_id, "local_private")
+    if not mnt_ok:
+        ep_scope_id = cs_git_mod._clamp_boundary_scope(ep_scope_id, "local_private")
+    elif mount_scope_roots:
+        for mr, m_scope in mount_scope_roots:
+            # Root storage.default_scope does not override _LOCAL_PRIVATE_PREFIXES.
+            if ep_is_lp_path and mr == resolved_root:
+                continue
+            if ep_res == mr or ep_res.is_relative_to(mr):
+                ep_scope_id = cs_git_mod._clamp_boundary_scope(ep_scope_id, m_scope)
+    if ep_lp_policy and ep_scope_id in ("public", "repo_private"):
+        ep_scope_id = "local_private"
+    return ep_scope_id, ep_lp_explicit, ep_lp_policy
+
+
+def _resolve_card_scope_for_replay(
+    *,
+    resolved_root: Path,
+    ep_dir: Path,
+    cpath: Path,
+    card_meta: dict[str, Any],
+    card_attr_scope: Any,
+    c_vis_raw: str,
+    c_stream: str,
+    c_cat: str,
+    ep_scope_id: str,
+    ep_lp_explicit: bool,
+    ep_lp_policy: bool,
+    policy: dict[str, Any],
+    sc_ok: bool,
+    sidecar_map: dict[str, str],
+    streams_mod: Any,
+    cns_site_mod: Any,
+    cs_git_mod: Any,
+) -> str:
+    """Resolve a card's effective replay scope, deferring policy-only local_private narrowing."""
+    c_lp_explicit = bool(
+        ep_lp_explicit
+        or c_vis_raw in ("private", "local_private")
+        or card_meta.get("private")
+        or card_meta.get("is_private")
+    )
+    c_lp_policy = bool(
+        ep_lp_policy
+        or cns_privacy.card_has_local_private_policy(
+            card_meta,
+            resolved_root,
+            epic_root=ep_dir,
+            stream_id=c_stream or None,
+            stream_category=c_cat or None,
+            policy=policy,
+        )
+    )
+    c_scope_id = streams_mod._derive_item_scope_id(
+        explicit_scope=card_attr_scope or card_meta.get("scope_id"),
+        visibility=c_vis_raw or ("local_private" if c_lp_explicit else "public"),
+        is_private=c_lp_explicit,
+    )
+    if card_attr_scope and card_meta.get("scope_id"):
+        c_scope_id = cs_git_mod._clamp_boundary_scope(
+            c_scope_id,
+            streams_mod._derive_item_scope_id(
+                explicit_scope=card_meta.get("scope_id"),
+                visibility=c_vis_raw or ("local_private" if c_lp_explicit else "public"),
+                is_private=c_lp_explicit,
+            ),
+        )
+    if not sc_ok:
+        c_scope_id = cs_git_mod._clamp_boundary_scope(c_scope_id, "local_private")
+    elif sidecar_map:
+        try:
+            cp_res = cpath.resolve()
+            if cp_res.is_relative_to(resolved_root):
+                c_sc_val = cns_site_mod._sidecar_scope_lookup(
+                    sidecar_map, cp_res.relative_to(resolved_root).as_posix()
+                )
+                if c_sc_val:
+                    c_scope_id = cs_git_mod._clamp_boundary_scope(c_scope_id, c_sc_val)
+        except OSError:
+            c_scope_id = cs_git_mod._clamp_boundary_scope(c_scope_id, "local_private")
+    if c_lp_explicit and c_scope_id in ("public", "repo_private"):
+        c_scope_id = "local_private"
+    c_scope_id = cs_git_mod._clamp_boundary_scope(ep_scope_id, c_scope_id)
+    if c_lp_policy and c_scope_id in ("public", "repo_private"):
+        c_scope_id = "local_private"
+    return c_scope_id
+
+
 def compile_replay_bundle(
     repo_root: Path | str,
     epic_dirs: Sequence[Path | str] | None = None,
@@ -805,6 +975,7 @@ def compile_replay_bundle(
     import cns_storage_git as _cs_git_rp  # noqa: PLC0415
 
     sc_ok, sidecar_map = cns_site._load_merged_sidecar_scope_map(resolved_root)
+    mnt_ok, mount_scope_roots = cns_site._load_mount_scope_roots(resolved_root)
     policy = cns_privacy.load_privacy_policy(resolved_root)
     configured_streams = cns_privacy._load_all_configured_streams(resolved_root)
 
@@ -935,52 +1106,29 @@ def compile_replay_bundle(
         is_ops_ep = ep_cat == "ops" or ep_stream_id.lower() == "ops"
         ep_vis = "private" if is_priv_ep else ("ops" if is_ops_ep else "public")
         ep_mod_t = "ops" if is_ops_ep else "core"
-        is_ep_lp = (
-            cns_privacy.is_epic_in_private_stream(resolved_root, ep_dir)
-            or st_is_lp
-            or ep_vis_raw in ("private", "local_private")
-            or bool(ep_fm.get("private"))
-            or bool(ep_fm.get("is_private"))
-            or cns_privacy.card_has_local_private_policy(
-                ep_fm,
-                resolved_root,
-                epic_root=ep_dir,
-                stream_id=ep_stream_id or None,
-                stream_category=ep_cat or None,
-                policy=policy,
-            )
+        ep_scope_id, ep_lp_explicit, ep_lp_policy = _resolve_epic_scope_for_replay(
+            resolved_root=resolved_root,
+            ep_dir=ep_dir,
+            ep_fm=ep_fm,
+            owning_stream=owning_stream,
+            ep_stream_id=ep_stream_id,
+            ep_cat=ep_cat,
+            st_vis_norm=st_vis_norm,
+            st_is_lp=st_is_lp,
+            st_is_rp=st_is_rp,
+            st_is_iso=st_is_iso,
+            st_scope_raw=st_scope_raw,
+            ep_vis_raw=ep_vis_raw,
+            ep_vis_eff=ep_vis_eff,
+            policy=policy,
+            sc_ok=sc_ok,
+            sidecar_map=sidecar_map,
+            mnt_ok=mnt_ok,
+            mount_scope_roots=mount_scope_roots,
+            streams_mod=streams,
+            cns_site_mod=cns_site,
+            cs_git_mod=_cs_git_rp,
         )
-        ep_scope_id = streams._derive_item_scope_id(
-            explicit_scope=ep_fm.get("scope_id") or (st_scope_raw or None),
-            visibility=ep_vis_eff or ("local_private" if is_ep_lp else "public"),
-            is_private=is_ep_lp,
-        )
-        if is_ep_lp and ep_scope_id in ("public", "repo_private"):
-            ep_scope_id = "local_private"
-        elif st_is_rp and ep_scope_id == "public":
-            ep_scope_id = "repo_private"
-        if st_is_iso:
-            ep_scope_id = _cs_git_rp._clamp_boundary_scope(ep_scope_id, st_vis_norm)
-        elif st_vis_norm and st_vis_norm not in ("public", "repo_private", "tracked", "private", "local_private"):
-            ep_scope_id = _cs_git_rp._clamp_boundary_scope(ep_scope_id, "local_private")
-        if st_scope_raw and st_scope_raw.lower() != "public":
-            ep_scope_id = _cs_git_rp._clamp_boundary_scope(ep_scope_id, st_scope_raw)
-        if st_is_lp:
-            ep_scope_id = _cs_git_rp._clamp_boundary_scope(ep_scope_id, "local_private")
-        if not sc_ok:
-            ep_scope_id = _cs_git_rp._clamp_boundary_scope(ep_scope_id, "local_private")
-        elif sidecar_map:
-            for ep_sc_cand in (cns_config.resolve_epic_meta_dir(ep_dir) / "EPIC.md", ep_dir):
-                try:
-                    ep_sc_res = ep_sc_cand.resolve()
-                    if ep_sc_res.is_relative_to(resolved_root):
-                        ep_sc_val = cns_site._sidecar_scope_lookup(
-                            sidecar_map, ep_sc_res.relative_to(resolved_root).as_posix()
-                        )
-                        if ep_sc_val:
-                            ep_scope_id = _cs_git_rp._clamp_boundary_scope(ep_scope_id, ep_sc_val)
-                except OSError:
-                    ep_scope_id = _cs_git_rp._clamp_boundary_scope(ep_scope_id, "local_private")
         if ep_scope_id == _SCOPE_CONFLICT or evaluate_replay_export_filter(
             ep_vis, "card_transition", ep_mod_t, bool(include_cost), viewer=eff_viewer, scope_id=ep_scope_id
         ) != "include_event":
@@ -1004,9 +1152,11 @@ def compile_replay_bundle(
                 continue
             card = epic_mod.parse_card(cpath, viewer=eff_viewer)
             cid_hint = str(getattr(card, "id", "") or cpath.stem)
-            if card.error:
-                continue
             if str(getattr(card, "read_state", "readable") or "readable") in ("locked", "redacted"):
+                excluded_card_uids.add(f"{ep_id}/{cid_hint}")
+                excluded_card_ids.add(cid_hint)
+                continue
+            if card.error:
                 excluded_card_uids.add(f"{ep_id}/{cid_hint}")
                 excluded_card_ids.add(cid_hint)
                 continue
@@ -1028,51 +1178,28 @@ def compile_replay_bundle(
                     policy=policy,
                 )
             )
-            c_is_lp = bool(
-                is_ep_lp
-                or cns_privacy.card_has_local_private_policy(
-                    card.meta,
-                    resolved_root,
-                    epic_root=ep_dir,
-                    stream_id=c_stream or None,
-                    stream_category=c_cat or None,
-                    policy=policy,
-                )
-            )
             c_ops = c_cat == "ops" or c_stream == "ops" or card.stage.upper() == "CRM"
             c_stream_vis = "private" if c_priv else ("ops" if c_ops else "public")
             c_mod_t = "ops" if c_ops else "core"
-            c_attr_scope = getattr(card, "scope_id", None)
-            c_scope_id = streams._derive_item_scope_id(
-                explicit_scope=c_attr_scope or card.meta.get("scope_id"),
-                visibility=c_vis_raw or ("local_private" if c_is_lp else "public"),
-                is_private=c_is_lp,
+            c_scope_id = _resolve_card_scope_for_replay(
+                resolved_root=resolved_root,
+                ep_dir=ep_dir,
+                cpath=cpath,
+                card_meta=card.meta,
+                card_attr_scope=getattr(card, "scope_id", None),
+                c_vis_raw=c_vis_raw,
+                c_stream=c_stream,
+                c_cat=c_cat,
+                ep_scope_id=ep_scope_id,
+                ep_lp_explicit=ep_lp_explicit,
+                ep_lp_policy=ep_lp_policy,
+                policy=policy,
+                sc_ok=sc_ok,
+                sidecar_map=sidecar_map,
+                streams_mod=streams,
+                cns_site_mod=cns_site,
+                cs_git_mod=_cs_git_rp,
             )
-            if c_attr_scope and card.meta.get("scope_id"):
-                c_scope_id = _cs_git_rp._clamp_boundary_scope(
-                    c_scope_id,
-                    streams._derive_item_scope_id(
-                        explicit_scope=card.meta.get("scope_id"),
-                        visibility=c_vis_raw or ("local_private" if c_is_lp else "public"),
-                        is_private=c_is_lp,
-                    ),
-                )
-            if not sc_ok:
-                c_scope_id = _cs_git_rp._clamp_boundary_scope(c_scope_id, "local_private")
-            elif sidecar_map:
-                try:
-                    cp_res = cpath.resolve()
-                    if cp_res.is_relative_to(resolved_root):
-                        c_sc_val = cns_site._sidecar_scope_lookup(
-                            sidecar_map, cp_res.relative_to(resolved_root).as_posix()
-                        )
-                        if c_sc_val:
-                            c_scope_id = _cs_git_rp._clamp_boundary_scope(c_scope_id, c_sc_val)
-                except OSError:
-                    c_scope_id = _cs_git_rp._clamp_boundary_scope(c_scope_id, "local_private")
-            if c_is_lp and c_scope_id in ("public", "repo_private"):
-                c_scope_id = "local_private"
-            c_scope_id = _cs_git_rp._clamp_boundary_scope(ep_scope_id, c_scope_id)
 
             if c_scope_id == _SCOPE_CONFLICT or evaluate_replay_export_filter(
                 c_stream_vis, "card_transition", c_mod_t, bool(include_cost), viewer=eff_viewer, scope_id=c_scope_id
