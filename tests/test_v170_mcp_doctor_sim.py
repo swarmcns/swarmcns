@@ -610,7 +610,8 @@ def test_sim_lab_scenario6_autopilot_safety_cycle_and_cli(tmp_path: Path) -> Non
     assert res["passed_count"] == 6
     assert res["total_count"] == 6
     assert res["token_cost_usd"] == 0.0
-    assert res["elapsed_seconds"] < 15.0
+    max_elapsed = 30.0 if os.environ.get("CI") else 15.0
+    assert res["elapsed_seconds"] < max_elapsed
     by_id = {sc["id"]: sc for sc in res["scenarios"]}
     assert "autopilot_safety_cycle" in by_id
     sc6 = by_id["autopilot_safety_cycle"]

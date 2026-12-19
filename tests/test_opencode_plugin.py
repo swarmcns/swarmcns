@@ -217,6 +217,61 @@ results.blockShellDd = await expectBlocked(() =>
 results.blockShellCpToWorkDir = await expectBlocked(() =>
   hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "cp /tmp/x.md specs/E/_cns/work/" }} }})
 );
+// INB-027: git checkout, git restore, install, ln (+ flag permutations)
+results.blockGitCheckoutDashDash = await expectBlocked(() =>
+  hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "git checkout -- specs/E/_cns/work/S1-01.md" }} }})
+);
+results.blockGitCheckoutHead = await expectBlocked(() =>
+  hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "git checkout HEAD -- specs/E/_eos/EPIC.md" }} }})
+);
+results.blockGitCheckoutBranchFlag = await expectBlocked(() =>
+  hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "git checkout -b fix/tmp -- specs/E/_cns/work/S1-02.md" }} }})
+);
+results.blockGitCheckoutDir = await expectBlocked(() =>
+  hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "git checkout HEAD -- specs/E/_cns/work/" }} }})
+);
+results.blockGitCheckoutDashC = await expectBlocked(() =>
+  hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "git -C specs/E/_cns/work checkout -- S1-01.md" }} }})
+);
+results.blockGitRestoreCard = await expectBlocked(() =>
+  hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "git restore specs/E/_cns/work/S1-01.md" }} }})
+);
+results.blockGitRestoreSourceEq = await expectBlocked(() =>
+  hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "git restore --source=HEAD~1 specs/E/_eos/work/S1-01.md" }} }})
+);
+results.blockGitRestoreSourceFlag = await expectBlocked(() =>
+  hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "git restore -s origin/main -SW -- specs/E/_cns/EPIC.md" }} }})
+);
+results.blockInstallBasic = await expectBlocked(() =>
+  hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "install /tmp/evil.md specs/E/_cns/work/S1-01.md" }} }})
+);
+results.blockInstallMode = await expectBlocked(() =>
+  hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "install -m 644 /tmp/evil.md specs/E/_eos/EPIC.md" }} }})
+);
+results.blockInstallTargetDir = await expectBlocked(() =>
+  hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "install -m 0644 -t specs/E/_cns/work /tmp/evil.md" }} }})
+);
+results.blockInstallOwnerMode = await expectBlocked(() =>
+  hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "install -o root -g wheel -m 644 /tmp/evil.md specs/E/_eos/work/S1-01.md" }} }})
+);
+results.blockLnSf = await expectBlocked(() =>
+  hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "ln -sf /tmp/evil.md specs/E/_cns/work/S1-01.md" }} }})
+);
+results.blockLnFs = await expectBlocked(() =>
+  hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "ln -fs /tmp/evil.md specs/E/_eos/EPIC.md" }} }})
+);
+results.blockLnSplitFlags = await expectBlocked(() =>
+  hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "ln -s -f /tmp/evil.md specs/E/_cns/work/S1-01.md" }} }})
+);
+results.blockLnLongFlags = await expectBlocked(() =>
+  hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "ln --symbolic --force -- /tmp/evil.md specs/E/_eos/work/S1-01.md" }} }})
+);
+results.blockLnTargetDir = await expectBlocked(() =>
+  hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "ln -sf --target-directory=specs/E/_cns/work /tmp/evil.md" }} }})
+);
+results.blockLnHard = await expectBlocked(() =>
+  hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "ln /tmp/evil.md specs/E/_cns/EPIC.md" }} }})
+);
 
 // Targeted edit on an EXISTING compliant card is allowed (P2-2 parity with cns_card_guard.py)
 const realRepoHooks = await SwarmCnsPlugin({{ directory: {json.dumps(str(ROOT))} }});
@@ -241,6 +296,18 @@ try {{
   await hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "git diff -- specs/E/_cns/work/S1-01.md 2>/dev/null" }} }});
   await hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "grep status specs/E/_cns/work/S1-01.md 2>&1" }} }});
   await hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "cp specs/E/_cns/work/S1-01.md /tmp/backup.md" }} }});
+  await hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "git checkout main" }} }});
+  await hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "git checkout -- framework/cns_site.py" }} }});
+  await hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "git checkout HEAD -- README.md" }} }});
+  await hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "git restore framework/cns_site.py" }} }});
+  await hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "git restore --source=HEAD~1 docs/ARCHITECTURE.md" }} }});
+  await hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "git restore --source specs/E/_cns/work/S1-01.md" }} }});
+  await hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "install -m 644 docs/a.md docs/b.md" }} }});
+  await hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "install -m 644 specs/E/_cns/work/S1-01.md /tmp/backup.md" }} }});
+  await hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "install -t /tmp/out specs/E/_cns/work/S1-01.md" }} }});
+  await hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "ln -sf docs/a.md docs/b.md" }} }});
+  await hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "ln -sf specs/E/_cns/work/S1-01.md /tmp/link.md" }} }});
+  await hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "ln -s -f -t /tmp/out specs/E/_cns/work/S1-01.md" }} }});
   await hooks["tool.execute.before"]({{ tool: "bash" }}, {{ args: {{ command: "cns show specs/E/_cns/work/S1-01.md > /tmp/out.txt" }} }});
   await hooks["tool.execute.before"]({{ tool: "" }}, {{ args: {{}} }});
 }} catch (err) {{
@@ -281,6 +348,24 @@ console.log(JSON.stringify(results));
     assert out["blockShellClobber"] is True
     assert out["blockShellDd"] is True
     assert out["blockShellCpToWorkDir"] is True
+    assert out["blockGitCheckoutDashDash"] is True
+    assert out["blockGitCheckoutHead"] is True
+    assert out["blockGitCheckoutBranchFlag"] is True
+    assert out["blockGitCheckoutDir"] is True
+    assert out["blockGitCheckoutDashC"] is True
+    assert out["blockGitRestoreCard"] is True
+    assert out["blockGitRestoreSourceEq"] is True
+    assert out["blockGitRestoreSourceFlag"] is True
+    assert out["blockInstallBasic"] is True
+    assert out["blockInstallMode"] is True
+    assert out["blockInstallTargetDir"] is True
+    assert out["blockInstallOwnerMode"] is True
+    assert out["blockLnSf"] is True
+    assert out["blockLnFs"] is True
+    assert out["blockLnSplitFlags"] is True
+    assert out["blockLnLongFlags"] is True
+    assert out["blockLnTargetDir"] is True
+    assert out["blockLnHard"] is True
     assert out["allowedExistingEdit"] is True, out.get("existingEditError")
     assert out["allowedNormal"] is True, out.get("allowedError")
     assert out["plainSystemLen"] == 1

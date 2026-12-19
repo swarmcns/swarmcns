@@ -6947,6 +6947,33 @@ def _is_global_settings_blocked(ctx: _RepoContext) -> bool:
     return bool(is_joined or is_non_leader_mu or unverified_trusted_rt or ctx.forced_readonly)
 
 
+def _prevalidate_chat_settings(
+    repo_root: Path,
+    body_for_chat: dict[str, Any],
+    *,
+    scope: str,
+) -> None:
+    """Validate chat settings before writing repo config so 400 leaves no partial writes."""
+    raw_in = {k: v for k, v in body_for_chat.items() if k != "scope"}
+    if scope == "clear_repo":
+        merged_in = raw_in
+    else:
+        if scope == "repo":
+            existing = cns_chat_store._read_json_file(cns_chat_store._repo_settings_path(repo_root))
+        else:
+            existing = cns_chat_store._read_json_file(cns_chat_store._global_settings_path())
+        if "provider" in raw_in:
+            merged_in = dict(raw_in)
+            if (
+                "registration_banner_dismissed" not in merged_in
+                and "registration_banner_dismissed" in existing
+            ):
+                merged_in["registration_banner_dismissed"] = existing["registration_banner_dismissed"]
+        else:
+            merged_in = {**existing, **raw_in}
+    cns_chat_store._sanitize_settings(merged_in)
+
+
 def _reject_raw_secret_fields(obj: Any, router_mod: Any) -> None:
     """Fail closed if a request payload contains raw API keys or secret values."""
     if not isinstance(obj, dict):
@@ -14137,6 +14164,19 @@ def create_live_server(
                         self._send_json(400, {"error": "invalid_finops_settings", "message": "; ".join(fn_errs)})
                         return
 
+                _repo_cfg_post_keys = {
+                    "preflight",
+                    "finops",
+                    "finops_auto_ingest_enabled",
+                    "finops_auto_ingest_cooldown_minutes",
+                }
+                body_for_chat = {k: v for k, v in body.items() if k not in _repo_cfg_post_keys}
+                has_chat_updates = any(k not in ("scope",) for k in body_for_chat)
+
+                # Pre-validate repo config target and chat settings BEFORE writing either file
+                # so a 400/403 error never leaves a partial write to cns/cns_repo_config.yaml.
+                cfg_p: Path | None = None
+                cur_cfg_to_write: dict[str, Any] | None = None
                 if pf_in is not None or finops_in is not None:
                     cfg_p = cns_config.resolve_repo_config_file(ctx.repo_root)
                     if cfg_p is None:
@@ -14157,27 +14197,31 @@ def create_live_server(
                         merged_finops = dict(cur_cfg.get("finops")) if isinstance(cur_cfg.get("finops"), dict) else {}
                         merged_finops.update(finops_in)
                         cur_cfg["finops"] = cns_config.load_finops_config({"finops": merged_finops})
-                    cfg_p.parent.mkdir(parents=True, exist_ok=True)
-                    import yaml as _yaml_pf  # noqa: PLC0415
-                    from _atomic import atomic_write_text as _awt_pf  # noqa: PLC0415
+                    cur_cfg_to_write = cur_cfg
 
-                    _awt_pf(cfg_p, _yaml_pf.safe_dump(cur_cfg, sort_keys=False, allow_unicode=True), encoding="utf-8")
+                if has_chat_updates:
+                    try:
+                        _prevalidate_chat_settings(ctx.repo_root, body_for_chat, scope=scope)
+                    except ValueError as exc:
+                        self._send_json(400, {"error": "invalid_settings", "message": str(exc)})
+                        return
 
-                _repo_cfg_post_keys = {
-                    "preflight",
-                    "finops",
-                    "finops_auto_ingest_enabled",
-                    "finops_auto_ingest_cooldown_minutes",
-                }
-                body_for_chat = {k: v for k, v in body.items() if k not in _repo_cfg_post_keys}
                 try:
-                    if any(k not in ("scope",) for k in body_for_chat):
+                    if has_chat_updates:
                         updated = cns_chat_store.save_settings(ctx.repo_root, body_for_chat, scope=scope)
                     else:
                         updated = cns_chat_store.load_settings(ctx.repo_root)
                 except ValueError as exc:
                     self._send_json(400, {"error": "invalid_settings", "message": str(exc)})
                     return
+
+                if cfg_p is not None and cur_cfg_to_write is not None:
+                    cfg_p.parent.mkdir(parents=True, exist_ok=True)
+                    import yaml as _yaml_pf  # noqa: PLC0415
+                    from _atomic import atomic_write_text as _awt_pf  # noqa: PLC0415
+
+                    _awt_pf(cfg_p, _yaml_pf.safe_dump(cur_cfg_to_write, sort_keys=False, allow_unicode=True), encoding="utf-8")
+
                 self._send_json(200, {"ok": True, "settings": _enrich_settings_payload(updated, repo_root=ctx.repo_root)})
                 return
 

@@ -424,7 +424,127 @@ export function isShellMutatingProtectedCnsCard(command: string, cwd?: string): 
       continue;
     }
 
-    // 7. Inline script writers (`python -c` / `node -e`) targeting a protected card with write primitives.
+    // 7. `git checkout` / `git restore` targeting protected card/epic paths or `_cns/work/` dir.
+    if (bin === "git") {
+      let gitCwd = cwd;
+      let subIdx = 0;
+      const gitGlobalValOpts = new Set([
+        "-C",
+        "-c",
+        "--git-dir",
+        "--work-tree",
+        "--namespace",
+        "--super-prefix",
+        "--config-env",
+      ]);
+      while (subIdx < rest.length) {
+        const t = rest[subIdx];
+        if (t === "--") {
+          subIdx += 1;
+          break;
+        }
+        if (gitGlobalValOpts.has(t)) {
+          if (t === "-C" && rest[subIdx + 1]) {
+            gitCwd = normalizePosixPath(rest[subIdx + 1], gitCwd);
+          }
+          subIdx += 2;
+          continue;
+        }
+        if (t.startsWith("-")) {
+          subIdx += 1;
+          continue;
+        }
+        break;
+      }
+      const subCmd = (rest[subIdx] || "").toLowerCase();
+      if (subCmd === "checkout" || subCmd === "restore") {
+        const subArgs = rest.slice(subIdx + 1);
+        const valOpts =
+          subCmd === "restore"
+            ? new Set(["-s", "--source", "--pathspec-from-file"])
+            : new Set(["-b", "-B", "--orphan", "--conflict", "--pathspec-from-file"]);
+        const pathArgs: string[] = [];
+        let afterDashDash = false;
+        for (let i = 0; i < subArgs.length; i += 1) {
+          const t = subArgs[i];
+          if (!afterDashDash && t === "--") {
+            afterDashDash = true;
+            continue;
+          }
+          if (!afterDashDash && valOpts.has(t)) {
+            i += 1;
+            continue;
+          }
+          if (!afterDashDash && t.startsWith("-")) {
+            continue;
+          }
+          pathArgs.push(t);
+        }
+        if (
+          pathArgs.some(
+            (p) => isProtectedCnsCardPath(p, gitCwd) || isProtectedCnsWorkDirPath(p, gitCwd),
+          )
+        ) {
+          return true;
+        }
+      }
+      continue;
+    }
+
+    // 8. `install` / `ln` writing or linking onto protected card/epic paths or `_cns/work/` dir.
+    if (bin === "install" || bin === "ln") {
+      const valOpts =
+        bin === "install"
+          ? new Set(["-m", "--mode", "-o", "--owner", "-g", "--group", "-S", "--suffix", "-t", "--target-directory", "-B", "-f"])
+          : new Set(["-t", "--target-directory", "-S", "--suffix"]);
+      let targetDirOpt = "";
+      let isDirCreate = false;
+      const posArgs: string[] = [];
+      let afterDashDash = false;
+      for (let i = 0; i < rest.length; i += 1) {
+        const t = rest[i];
+        if (!afterDashDash && t === "--") {
+          afterDashDash = true;
+          continue;
+        }
+        if (!afterDashDash && (t === "-t" || t === "--target-directory")) {
+          targetDirOpt = rest[i + 1] || "";
+          i += 1;
+          continue;
+        }
+        if (!afterDashDash && t.startsWith("--target-directory=")) {
+          targetDirOpt = t.slice("--target-directory=".length);
+          continue;
+        }
+        if (!afterDashDash && bin === "install" && (t === "-d" || t === "--directory")) {
+          isDirCreate = true;
+          continue;
+        }
+        if (!afterDashDash && valOpts.has(t)) {
+          i += 1;
+          continue;
+        }
+        if (!afterDashDash && t.startsWith("-") && t.length > 1) {
+          continue;
+        }
+        posArgs.push(t);
+      }
+      if (targetDirOpt && (isProtectedCnsCardPath(targetDirOpt, cwd) || isProtectedCnsWorkDirPath(targetDirOpt, cwd))) {
+        return true;
+      }
+      if (isDirCreate && posArgs.some((op) => isProtectedCnsCardPath(op, cwd) || isProtectedCnsWorkDirPath(op, cwd))) {
+        return true;
+      }
+      if (!targetDirOpt && posArgs.length >= 2) {
+        const dest = posArgs[posArgs.length - 1];
+        if (isProtectedCnsCardPath(dest, cwd) || isProtectedCnsWorkDirPath(dest, cwd)) {
+          return true;
+        }
+      }
+      continue;
+    }
+
+    // 9. Inline script writers (`python -c` / `node -e`) targeting a protected card with write primitives.
     if (/^python3?(?:\.\d+)?$/.test(bin) || bin === "node") {
       const hasInline = rest.some((t) => t === "-c" || t === "-e");
       const hasWriteOp = /\b(?:open|write|write_text|write_bytes|writeFile|unlink|rename|replace|truncate)\b/i.test(
