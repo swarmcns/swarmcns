@@ -1290,6 +1290,94 @@ class StoreRegistry:
         return reg.root_path
 
     @classmethod
+    def _lazy_load_repo_storage_config(cls, root: Path) -> Mapping[str, Any] | None:
+        """Lazily read local ``cns_repo_config.yaml`` only if it declares ``storage:`` or ``extensions:``.
+
+        Preserves zero ``yaml``/``sqlite3``/``cns_extensions``/``entry_points()`` overhead on
+        default ``git_plain`` repositories.
+        """
+        candidates = (
+            "cns/cns_repo_config.yaml",
+            "eos/cns_repo_config.yaml",
+            "eos/eos_repo_config.yaml",
+            "framework/cns_repo_config.yaml",
+            "framework/eos_repo_config.yaml",
+            "cns_repo_config.yaml",
+        )
+        cfg_rel: str | None = None
+        cfg_path: Path | None = None
+        for rel in candidates:
+            cand = root / rel
+            try:
+                if cand.is_file() and not cand.is_symlink():
+                    cfg_rel = rel
+                    cfg_path = cand
+                    break
+            except OSError:
+                continue
+        if cfg_rel is None or cfg_path is None:
+            return None
+        factory = _DEFAULT_GIT_PLAIN_FACTORY
+        if factory is None:
+            try:
+                if __package__:
+                    from . import cns_storage_git as _git_plain_mod
+                else:
+                    import cns_storage_git as _git_plain_mod  # type: ignore[no-redef]
+                factory = getattr(_git_plain_mod, "get_git_plain_store", None)
+            except ImportError:
+                factory = None
+        if factory is None:
+            return None
+        try:
+            gp_store = factory(root)
+            cfg_ref = ObjRef(backend=DEFAULT_BACKEND, mount=DEFAULT_MOUNT, logical_key=cfg_rel)
+            read_res = gp_store.read(cfg_ref, viewer=ViewerContext.local_cli())
+            if not isinstance(read_res, Readable):
+                return None
+            raw_text = read_res.as_text()
+        except Exception:  # noqa: BLE001
+            return None
+        if not re.search(r"^(?:storage|extensions)\s*:", raw_text, re.MULTILINE):
+            return None
+        try:
+            if __package__:
+                from . import cns_config as _cfg_mod
+            else:
+                import cns_config as _cfg_mod  # type: ignore[no-redef]
+            loaded = _cfg_mod.load_repo_config(cfg_path, repo_root=root)
+        except Exception as exc:  # noqa: BLE001
+            raise StorageError(f"Failed to load storage config from {cfg_path}: {exc}") from exc
+        return loaded if isinstance(loaded, Mapping) else None
+
+    @classmethod
+    def _instantiate_plugin_store(
+        cls,
+        plugin_entry: Mapping[str, Any],
+        *,
+        mount_id: str,
+        root: Path,
+        mspec: Mapping[str, Any],
+        default_scope: ScopeId,
+    ) -> ArtifactStoreProvider:
+        factory = plugin_entry.get("factory")
+        provider = plugin_entry.get("provider")
+        if callable(factory):
+            try:
+                inst = factory(
+                    mount_id=mount_id,
+                    repo_root=root,
+                    config=dict(mspec),
+                    default_scope=default_scope,
+                )
+            except TypeError:
+                inst = factory(dict(mspec))
+            return inst
+        if provider is not None:
+            return provider
+        raise StorageError(f"Storage plugin backend for mount {mount_id!r} provides neither factory nor provider")
+
+    @classmethod
     def for_repo(
         cls,
         repo_root: Path | str,
@@ -1301,39 +1389,140 @@ class StoreRegistry:
         root = Path(repo_root).expanduser().resolve()
         registry = cls(repo_root=root)
 
-        storage_cfg = config.get("storage") if isinstance(config, Mapping) else None
-        has_non_default_storage = False
+        eff_config = config
+        if eff_config is None:
+            eff_config = cls._lazy_load_repo_storage_config(root)
+
+        storage_cfg = eff_config.get("storage") if isinstance(eff_config, Mapping) else None
+        ext_cfg = eff_config.get("extensions") if isinstance(eff_config, Mapping) else None
+        ext_enabled = bool(isinstance(ext_cfg, Mapping) and ext_cfg.get("enabled") is True)
+        has_storage_plugins = bool(ext_enabled and isinstance(ext_cfg, Mapping) and ext_cfg.get("storage_plugins"))
+
+        default_backend_val = ""
         if isinstance(storage_cfg, Mapping):
-            default_backend_cfg = str(
+            default_backend_val = str(
                 storage_cfg.get("default_backend") or storage_cfg.get("backend") or ""
             ).strip()
-            if (
-                storage_cfg.get("mounts")
-                or storage_cfg.get("backends")
-                or storage_cfg.get("plugins")
-                or (default_backend_cfg and default_backend_cfg != DEFAULT_BACKEND)
-            ):
-                has_non_default_storage = True
 
-        ext_cfg = config.get("extensions") if isinstance(config, Mapping) else None
-        has_storage_plugins = bool(
-            isinstance(ext_cfg, Mapping)
-            and ext_cfg.get("enabled") is True
-            and ext_cfg.get("storage_plugins")
+        raw_mounts = storage_cfg.get("mounts") if isinstance(storage_cfg, Mapping) else None
+        mount_entries: list[tuple[str, Mapping[str, Any]]] = []
+        if raw_mounts:
+            if isinstance(raw_mounts, Mapping):
+                for mid, mspec in sorted(raw_mounts.items()):
+                    if isinstance(mspec, Mapping):
+                        mount_entries.append((str(mid), mspec))
+            elif isinstance(raw_mounts, Sequence) and not isinstance(raw_mounts, (str, bytes)):
+                for mspec in raw_mounts:
+                    if isinstance(mspec, Mapping):
+                        mid = str(mspec.get("mount_id") or mspec.get("id") or "").strip()
+                        if mid:
+                            mount_entries.append((mid, mspec))
+
+        builtin_backends = {DEFAULT_BACKEND, "companion_git", "sqlite_local"}
+        needs_plugin_lookup = has_storage_plugins or (
+            ext_enabled
+            and (
+                (default_backend_val and default_backend_val not in builtin_backends)
+                or any(
+                    str(mspec.get("backend") or "companion_git").strip() not in builtin_backends
+                    for _, mspec in mount_entries
+                )
+            )
         )
 
+        plugin_backends: dict[str, dict[str, Any]] = {}
+        if needs_plugin_lookup:
+            try:
+                if __package__:
+                    from . import cns_extensions as _ext_mod
+                else:
+                    import cns_extensions as _ext_mod  # type: ignore[no-redef]
+                accepted_plugins, _rejections = _ext_mod.invoke_storage_backend_hooks(
+                    context={"repo_root": str(root), "storage_config": dict(storage_cfg or {})},
+                    repo_root=root,
+                )
+                plugin_backends = dict(accepted_plugins or {})
+            except ImportError as exc:
+                raise StorageError(f"extensions.storage_plugins requires cns_extensions: {exc}") from exc
+
+        companion_mod: Any = None
+        sqlite_mod: Any = None
+
+        def _build_configured_store(
+            backend_name: str,
+            mid: str,
+            mspec: Mapping[str, Any],
+        ) -> tuple[ArtifactStoreProvider, Path | None, ScopeId]:
+            nonlocal companion_mod, sqlite_mod
+            m_scope_raw = mspec.get("default_scope")
+            if backend_name == "companion_git":
+                raw_path = mspec.get("path")
+                if not isinstance(raw_path, str) or not raw_path.strip():
+                    raise StorageError(f"companion_git mount {mid!r} requires a non-empty 'path'")
+                mount_path = Path(raw_path).expanduser()
+                if not mount_path.is_absolute():
+                    mount_path = root / mount_path
+                m_scope = validate_scope_id(m_scope_raw or SCOPE_REPO_PRIVATE)
+                if companion_mod is None:
+                    if __package__:
+                        from . import cns_storage_companion_git as companion_mod
+                    else:
+                        import cns_storage_companion_git as companion_mod  # type: ignore[no-redef]
+                store = companion_mod.CompanionGitStore(
+                    mount_path,
+                    mount_id=mid,
+                    primary_repo_root=root,
+                    default_scope=m_scope,
+                )
+                return store, store.mount_root, m_scope
+            if backend_name == "sqlite_local":
+                raw_db_dir = mspec.get("db_dir")
+                if raw_db_dir is None:
+                    raw_db_dir = mspec.get("path")
+                db_dir_path: Path | None = None
+                in_mem = bool(mspec.get("in_memory", False))
+                if isinstance(raw_db_dir, str) and raw_db_dir.strip():
+                    if raw_db_dir.strip() == ":memory:":
+                        in_mem = True
+                    else:
+                        cand = Path(raw_db_dir.strip()).expanduser()
+                        db_dir_path = cand if cand.is_absolute() else (root / cand)
+                m_scope = validate_scope_id(m_scope_raw or SCOPE_REPO_PRIVATE)
+                allow_disk_idx = bool(mspec.get("allow_plaintext_disk_index", True))
+                if sqlite_mod is None:
+                    if __package__:
+                        from . import cns_storage_sqlite as sqlite_mod
+                    else:
+                        import cns_storage_sqlite as sqlite_mod  # type: ignore[no-redef]
+                store = sqlite_mod.SqliteLocalStore(
+                    mount_id=mid,
+                    repo_root=root,
+                    db_dir=db_dir_path,
+                    default_scope=m_scope,
+                    allow_plaintext_disk_index=allow_disk_idx,
+                    in_memory=in_mem,
+                    lazy_open=True,
+                )
+                return store, None, m_scope
+            if backend_name in plugin_backends:
+                m_scope = validate_scope_id(m_scope_raw or SCOPE_REPO_PRIVATE)
+                store = cls._instantiate_plugin_store(
+                    plugin_backends[backend_name],
+                    mount_id=mid,
+                    root=root,
+                    mspec=mspec,
+                    default_scope=m_scope,
+                )
+                s_caps = store.capabilities()
+                s_root = getattr(store, "mount_root", None) if s_caps.posix_path_backed else None
+                return store, (Path(s_root) if s_root is not None else None), m_scope
+            raise StorageError(f"Unknown storage backend {backend_name!r} for mount {mid!r}")
+
         provider = default_provider
-        if provider is None and not has_storage_plugins:
-            default_backend_val = ""
-            if isinstance(storage_cfg, Mapping):
-                default_backend_val = str(
-                    storage_cfg.get("default_backend") or storage_cfg.get("backend") or ""
-                ).strip()
-            has_non_default_primary = bool(
-                (isinstance(storage_cfg, Mapping) and (storage_cfg.get("backends") or storage_cfg.get("plugins")))
-                or (default_backend_val and default_backend_val != DEFAULT_BACKEND)
-            )
-            if not has_non_default_primary:
+        default_root_override: Path | None = None
+        default_scope_override: ScopeId | None = None
+        if provider is None:
+            if not default_backend_val or default_backend_val == DEFAULT_BACKEND:
                 factory = _DEFAULT_GIT_PLAIN_FACTORY
                 if factory is None:
                     try:
@@ -1346,96 +1535,49 @@ class StoreRegistry:
                         factory = None
                 if factory is not None:
                     provider = factory(root)
+            else:
+                default_spec = (
+                    dict(storage_cfg.get("default_mount"))
+                    if isinstance(storage_cfg, Mapping) and isinstance(storage_cfg.get("default_mount"), Mapping)
+                    else dict(storage_cfg or {})
+                    if isinstance(storage_cfg, Mapping)
+                    else {}
+                )
+                provider, default_root_override, default_scope_override = _build_configured_store(
+                    default_backend_val,
+                    DEFAULT_MOUNT,
+                    default_spec,
+                )
         if provider is None:
             provider = _GitPlainPathOnlyMount(root)
 
         caps = provider.capabilities()
-        registry.register_mount(
-            DEFAULT_MOUNT,
-            provider,
-            root_path=root if caps.posix_path_backed else None,
-        )
+        if default_scope_override is not None:
+            registry.register_mount(
+                DEFAULT_MOUNT,
+                provider,
+                root_path=(default_root_override if default_root_override is not None else (root if caps.posix_path_backed else None)),
+                default_scope=default_scope_override,
+            )
+        else:
+            registry.register_mount(
+                DEFAULT_MOUNT,
+                provider,
+                root_path=root if caps.posix_path_backed else None,
+            )
 
-        raw_mounts = storage_cfg.get("mounts") if isinstance(storage_cfg, Mapping) else None
-        if raw_mounts:
-            mount_entries: list[tuple[str, Mapping[str, Any]]] = []
-            if isinstance(raw_mounts, Mapping):
-                for mid, mspec in sorted(raw_mounts.items()):
-                    if isinstance(mspec, Mapping):
-                        mount_entries.append((str(mid), mspec))
-            elif isinstance(raw_mounts, Sequence) and not isinstance(raw_mounts, (str, bytes)):
-                for mspec in raw_mounts:
-                    if isinstance(mspec, Mapping):
-                        mid = str(mspec.get("mount_id") or mspec.get("id") or "").strip()
-                        if mid:
-                            mount_entries.append((mid, mspec))
-            companion_mod: Any = None
-            sqlite_mod: Any = None
-            for mid, mspec in mount_entries:
-                validate_mount_id(mid)
-                if mid == DEFAULT_MOUNT:
-                    raise StorageError(f"storage.mounts cannot override reserved mount_id {DEFAULT_MOUNT!r}")
-                backend = str(mspec.get("backend") or "companion_git").strip()
-                if backend == "companion_git":
-                    raw_path = mspec.get("path")
-                    if not isinstance(raw_path, str) or not raw_path.strip():
-                        raise StorageError(f"companion_git mount {mid!r} requires a non-empty 'path'")
-                    mount_path = Path(raw_path).expanduser()
-                    if not mount_path.is_absolute():
-                        mount_path = root / mount_path
-                    m_scope = validate_scope_id(mspec.get("default_scope") or SCOPE_REPO_PRIVATE)
-                    if companion_mod is None:
-                        if __package__:
-                            from . import cns_storage_companion_git as companion_mod
-                        else:
-                            import cns_storage_companion_git as companion_mod  # type: ignore[no-redef]
-                    store = companion_mod.CompanionGitStore(
-                        mount_path,
-                        mount_id=mid,
-                        primary_repo_root=root,
-                        default_scope=m_scope,
-                    )
-                    registry.register_mount(
-                        mid,
-                        store,
-                        root_path=store.mount_root,
-                        default_scope=m_scope,
-                    )
-                elif backend == "sqlite_local":
-                    raw_db_dir = mspec.get("db_dir")
-                    if raw_db_dir is None:
-                        raw_db_dir = mspec.get("path")
-                    db_dir_path: Path | None = None
-                    in_mem = bool(mspec.get("in_memory", False))
-                    if isinstance(raw_db_dir, str) and raw_db_dir.strip():
-                        if raw_db_dir.strip() == ":memory:":
-                            in_mem = True
-                        else:
-                            cand = Path(raw_db_dir.strip()).expanduser()
-                            db_dir_path = cand if cand.is_absolute() else (root / cand)
-                    m_scope = validate_scope_id(mspec.get("default_scope") or SCOPE_REPO_PRIVATE)
-                    allow_disk_idx = bool(mspec.get("allow_plaintext_disk_index", True))
-                    if sqlite_mod is None:
-                        if __package__:
-                            from . import cns_storage_sqlite as sqlite_mod
-                        else:
-                            import cns_storage_sqlite as sqlite_mod  # type: ignore[no-redef]
-                    store = sqlite_mod.SqliteLocalStore(
-                        mount_id=mid,
-                        repo_root=root,
-                        db_dir=db_dir_path,
-                        default_scope=m_scope,
-                        allow_plaintext_disk_index=allow_disk_idx,
-                        in_memory=in_mem,
-                    )
-                    registry.register_mount(
-                        mid,
-                        store,
-                        root_path=None,
-                        default_scope=m_scope,
-                    )
-                else:
-                    continue
+        for mid, mspec in mount_entries:
+            validate_mount_id(mid)
+            if mid == DEFAULT_MOUNT:
+                raise StorageError(f"storage.mounts cannot override reserved mount_id {DEFAULT_MOUNT!r}")
+            backend = str(mspec.get("backend") or "companion_git").strip()
+            store, m_root, m_scope = _build_configured_store(backend, mid, mspec)
+            registry.register_mount(
+                mid,
+                store,
+                root_path=m_root,
+                default_scope=m_scope,
+            )
         return registry
 
     @staticmethod

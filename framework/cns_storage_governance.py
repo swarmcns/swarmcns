@@ -823,9 +823,10 @@ def compose_privacy_gate_providers(
                 }
             )
 
-    # 2. Installed entry-point plugins via cns_extensions (lazy-loaded only when present)
-    ext_mod = _lazy_cns_extensions()
-    if ext_mod is not None and getattr(ext_mod, "has_installed_extensions", lambda: False)():
+    # 2. Installed entry-point plugins via cns_extensions (gated on extensions.enabled / programmatic)
+    allow_ep_priv, has_prog_priv = _extensions_discovery_allowed(repo_root, {"extensions": eff_policy.get("extensions")} if isinstance(eff_policy, Mapping) else None)
+    ext_mod = _lazy_cns_extensions() if (allow_ep_priv or has_prog_priv) else None
+    if ext_mod is not None and (has_prog_priv or getattr(ext_mod, "has_installed_extensions", lambda: False)()):
         hook_out = ext_mod.run_privacy_gate_hooks(
             {
                 "allow": eff_result["allow"],
@@ -1046,7 +1047,11 @@ class CoreValidateProvider:
             )
 
         outcome = evaluate_tristate_validation_gate(
-            has_usage_or_config_error=bool(base.get("has_usage_or_config_error") or ctx.get("has_usage_or_config_error", False)),
+            has_usage_or_config_error=bool(
+                base.get("has_usage_or_config_error")
+                or ctx.get("has_usage_or_config_error", False)
+                or (base.get("verdict") == VERDICT_ERROR)
+            ),
             has_pin_or_trust_error=bool(base.get("has_pin_or_trust_error") or ctx.get("has_pin_or_trust_error", False)),
             has_visible_core_fail=bool(
                 base.get("has_visible_core_fail")
@@ -1055,8 +1060,17 @@ class CoreValidateProvider:
                 or (base.get("allow") is False and base.get("verdict") not in (VERDICT_INCOMPLETE, VERDICT_ERROR))
             ),
             has_plugin_fail=bool(base.get("has_plugin_fail", False)),
-            has_locked_silos=bool(cov.locked_skipped_scopes or base.get("has_locked_silos", False)),
-            boundary_crosses_locked=bool(cov.boundary_crossed_scopes or base.get("boundary_crosses_locked", False)),
+            has_locked_silos=bool(
+                cov.locked_skipped_scopes
+                or base.get("has_locked_silos", False)
+                or (base.get("verdict") == VERDICT_INCOMPLETE)
+            ),
+            boundary_crosses_locked=bool(
+                cov.boundary_crossed_scopes
+                or base.get("boundary_crosses_locked", False)
+                or (base.get("boundary_crossed_scopes") or ())
+                or (base.get("verdict") == VERDICT_INCOMPLETE)
+            ),
             allow_incomplete_scopes=bool(ctx.get("allow_incomplete_scopes", base.get("allow_incomplete_scopes", False))),
             plugin_requests_incomplete=bool(base.get("plugin_requests_incomplete", False)),
         )
@@ -1246,9 +1260,10 @@ def compose_validate_providers(
 
         eff_result["extension_hooks"].append({"provider_id": pid, "status": "ok"})
 
-    # Also invoke entry-point ValidateProvider hooks if extensions are installed.
-    ext_mod = _lazy_cns_extensions()
-    if ext_mod is not None and getattr(ext_mod, "has_installed_extensions", lambda: False)():
+    # Also invoke entry-point ValidateProvider hooks only when enabled or programmatic extensions exist.
+    allow_ep_val, has_prog_val = _extensions_discovery_allowed(repo_root, ctx)
+    ext_mod = _lazy_cns_extensions() if (allow_ep_val or has_prog_val) else None
+    if ext_mod is not None and (has_prog_val or getattr(ext_mod, "has_installed_extensions", lambda: False)()):
         hook_out = ext_mod.run_validate_provider_hooks(
             eff_result,
             context=ctx,
@@ -1257,6 +1272,17 @@ def compose_validate_providers(
             repo_posture=repo_posture,
             trust_policy=trust_policy,
         )
+        if "coverage" in eff_result and "coverage" in hook_out:
+            if _coverage_weakens(eff_result["coverage"], hook_out["coverage"]):
+                eff_result["extension_hooks"].append(
+                    {
+                        "provider_id": "entry_points",
+                        "status": "rejected_security_override",
+                        "error": "ValidateProvider cannot delete or weaken Core coverage.",
+                    }
+                )
+            else:
+                eff_result["coverage"] = dict(hook_out["coverage"])
         next_v = combine_verdicts(eff_result["verdict"], str(hook_out.get("verdict") or eff_result["verdict"]))
         if next_v == VERDICT_INCOMPLETE and allow_incomplete and eff_result["verdict"] == VERDICT_PASS:
             next_v = VERDICT_PASS
@@ -1304,6 +1330,80 @@ class BoundaryClosureResult:
         }
 
 
+def _extensions_discovery_allowed(repo_root: Path | str | None, ctx: Mapping[str, Any] | None = None) -> tuple[bool, bool]:
+    """Return ``(allow_entry_points, has_programmatic)`` without scanning ``entry_points()``.
+
+    Entry-point scans are strictly gated behind explicit ``extensions.enabled: true``
+    in caller context or local ``cns_repo_config.yaml``. In-process programmatic
+    extensions registered via ``cns_extensions.register_extension()`` are always honored.
+    """
+    import sys
+
+    ext_loaded = sys.modules.get("cns_extensions") or sys.modules.get("framework.cns_extensions")
+    has_prog = bool(ext_loaded is not None and getattr(ext_loaded, "_PROGRAMMATIC_EXTENSIONS", None))
+
+    if isinstance(ctx, Mapping):
+        if ctx.get("extensions_enabled") is True:
+            return True, has_prog
+        ext_cfg = ctx.get("extensions")
+        if isinstance(ext_cfg, Mapping) and ext_cfg.get("enabled") is True:
+            return True, has_prog
+        if ctx.get("extensions_enabled") is False:
+            return False, has_prog
+
+    if repo_root is not None:
+        root = Path(repo_root).expanduser().resolve()
+        try:
+            if __package__:
+                from . import cns_storage_git as _gp_mod
+                from .cns_storage import DEFAULT_BACKEND, DEFAULT_MOUNT, ObjRef, Readable
+            else:
+                import cns_storage_git as _gp_mod  # type: ignore[no-redef]
+                from cns_storage import DEFAULT_BACKEND, DEFAULT_MOUNT, ObjRef, Readable  # type: ignore[no-redef]
+        except ImportError:
+            return False, has_prog
+        gp_store = _gp_mod.get_git_plain_store(root)
+        for rel in (
+            "cns/cns_repo_config.yaml",
+            "eos/cns_repo_config.yaml",
+            "eos/eos_repo_config.yaml",
+            "framework/cns_repo_config.yaml",
+            "framework/eos_repo_config.yaml",
+            "cns_repo_config.yaml",
+        ):
+            cand = root / rel
+            try:
+                if cand.is_file() and not cand.is_symlink():
+                    res = gp_store.read(
+                        ObjRef(backend=DEFAULT_BACKEND, mount=DEFAULT_MOUNT, logical_key=rel),
+                        viewer=ViewerContext.local_cli(),
+                    )
+                    if isinstance(res, Readable):
+                        txt = res.as_text()
+                        if "\nextensions:" in ("\n" + txt):
+                            import re as _re
+                            block_m = _re.search(r"^extensions\s*:\s*\n((?:[ \t]+.*\n?)*)", txt, _re.MULTILINE)
+                            if block_m and _re.search(r"^[ \t]+enabled\s*:\s*true\b", block_m.group(1), _re.MULTILINE | _re.IGNORECASE):
+                                return True, has_prog
+                    break
+            except Exception:  # noqa: BLE001
+                continue
+    return False, has_prog
+
+
+def _norm_cns_uri_or_path(raw: str) -> tuple[tuple[str, str] | None, str]:
+    """Parse optional ``cns://<backend>/<mount>/<key>`` URI into ``((backend, mount), norm_key)``."""
+    text = str(raw or "").strip()
+    if text.startswith("cns://"):
+        rest = text[len("cns://"):]
+        parts = rest.split("/", 2)
+        if len(parts) == 3 and parts[0] and parts[1]:
+            return (parts[0], parts[1]), _norm_rel_path(parts[2])
+        if len(parts) == 2 and parts[0] and parts[1]:
+            return (parts[0], parts[1]), ""
+    return None, _norm_rel_path(text)
+
+
 def _norm_rel_path(raw: str) -> str:
     text = str(raw or "").strip().replace("\\", "/")
     while text.startswith("./"):
@@ -1317,9 +1417,11 @@ def _norm_rel_path(raw: str) -> str:
 
 
 def _paths_overlap_coarse(path_a: str, path_b: str) -> bool:
-    """Return True if two normalized POSIX paths, directory prefixes, or globs overlap."""
-    a = _norm_rel_path(path_a)
-    b = _norm_rel_path(path_b)
+    """Return True if two normalized POSIX paths, ``cns://`` URIs, directory prefixes, or globs overlap."""
+    uri_a, a = _norm_cns_uri_or_path(path_a)
+    uri_b, b = _norm_cns_uri_or_path(path_b)
+    if uri_a is not None and uri_b is not None and uri_a != uri_b:
+        return False
     if not a or not b:
         return False
     if a == b:
@@ -1331,11 +1433,31 @@ def _paths_overlap_coarse(path_a: str, path_b: str) -> bool:
     if b_glob and not a_glob:
         return fnmatch.fnmatchcase(a, b) or (b.endswith("/**") and (a == b[:-3] or a.startswith(b[:-2])))
     if a_glob and b_glob:
-        a_base = a.split("*", 1)[0].split("?", 1)[0].split("[", 1)[0].rstrip("/")
-        b_base = b.split("*", 1)[0].split("?", 1)[0].split("[", 1)[0].rstrip("/")
+        a_cut = min((i for i in (a.find(ch) for ch in "*?[") if i >= 0))
+        b_cut = min((i for i in (b.find(ch) for ch in "*?[") if i >= 0))
+        a_pre = a[:a_cut]
+        b_pre = b[:b_cut]
+        a_base = a_pre.rstrip("/")
+        b_base = b_pre.rstrip("/")
         if not a_base or not b_base:
             return True
-        return a_base == b_base or a_base.startswith(b_base + "/") or b_base.startswith(a_base + "/")
+        if a_base == b_base or a_base.startswith(b_base + "/") or b_base.startswith(a_base + "/"):
+            return True
+        # Conservative segment-prefix overlap (e.g. framework/f*.py vs framework/foo/*.py).
+        a_dir, _, a_leaf = a_pre.rpartition("/")
+        b_dir, _, b_leaf = b_pre.rpartition("/")
+        if a_dir == b_dir and (a_leaf.startswith(b_leaf) or b_leaf.startswith(a_leaf)):
+            return True
+        if a_dir and b_dir:
+            if b_dir.startswith(a_dir + "/"):
+                b_next = b_dir[len(a_dir) + 1 :].split("/", 1)[0]
+                if not a_leaf or b_next.startswith(a_leaf):
+                    return True
+            if a_dir.startswith(b_dir + "/"):
+                a_next = a_dir[len(b_dir) + 1 :].split("/", 1)[0]
+                if not b_leaf or a_next.startswith(b_leaf):
+                    return True
+        return False
     return a.startswith(b + "/") or b.startswith(a + "/")
 
 
@@ -1429,7 +1551,14 @@ def compute_boundary_closure(
                     queue.append(nxt_str)
 
     # 3. Path/envelope overlap checks (owns_paths, owns_refs, reads_paths, resolved_diff)
-    norm_touched = [_norm_rel_path(p) for p in (touched_paths or ()) if _norm_rel_path(p)]
+    norm_touched: list[str] = []
+    for p in touched_paths or ():
+        s = str(p or "").strip()
+        if not s:
+            continue
+        _u, _k = _norm_cns_uri_or_path(s)
+        if _k:
+            norm_touched.append(s)
     if norm_touched:
         if locked_path_prefixes:
             for scope_key, prefixes in locked_path_prefixes.items():

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -59,6 +60,7 @@ if __package__:
         StorageError,
         StoreCapabilities,
         UnsupportedCapabilityError,
+        VersionConflictError,
         ViewerContext,
         WriteResult,
         _check_confined_lexical_path,
@@ -75,6 +77,7 @@ if __package__:
         LeaseRecord,
         MutexHandle,
         MutexScope,
+        NON_GIT_NEGATIVE_MEMORY_PREFIX,
         ScopedRefPattern,
         SnapshotDiffStat,
         SnapshotRecord,
@@ -106,6 +109,7 @@ else:  # pragma: no cover - direct framework/ import path
         StorageError,
         StoreCapabilities,
         UnsupportedCapabilityError,
+        VersionConflictError,
         ViewerContext,
         WriteResult,
         _check_confined_lexical_path,
@@ -122,6 +126,7 @@ else:  # pragma: no cover - direct framework/ import path
         LeaseRecord,
         MutexHandle,
         MutexScope,
+        NON_GIT_NEGATIVE_MEMORY_PREFIX,
         ScopedRefPattern,
         SnapshotDiffStat,
         SnapshotRecord,
@@ -960,10 +965,19 @@ class CompanionGitSnapshotProvider:
             )
         sha = rev_proc.stdout.strip()
         ref_name = self._ref_name(ep_id, cid, claim_epoch)
-        upd_proc = run_companion_git(self._mount_root, ["update-ref", ref_name, sha])
+        zero_oid = "0" * (len(sha) if len(sha) in (40, 64) else 40)
+        upd_proc = run_companion_git(self._mount_root, ["update-ref", ref_name, sha, zero_oid])
         if upd_proc.returncode != 0:
+            err_msg = upd_proc.stderr.strip()
+            exists_proc = run_companion_git(
+                self._mount_root, ["rev-parse", "--verify", "--quiet", ref_name]
+            )
+            if exists_proc.returncode == 0 and exists_proc.stdout.strip():
+                raise VersionConflictError(
+                    f"Immutable pre-claim snapshot ref {ref_name} already exists in mount {self._mount_id!r}"
+                )
             raise StorageError(
-                f"Failed to update {ref_name} in companion mount {self._mount_id!r}: {upd_proc.stderr.strip()}"
+                f"Failed to update {ref_name} in companion mount {self._mount_id!r}: {err_msg}"
             )
         return SnapshotRecord(
             snapshot_id=f"{ep_id}:{cid}:epoch_{int(claim_epoch)}",
@@ -1093,7 +1107,6 @@ class CompanionGitSnapshotProvider:
         preserve_negative_memory: bool = True,
         negative_memory_entry: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        del preserve_negative_memory, negative_memory_entry
         if gate_decision not in ("allow_rewind_clean", "allow_rewind_archived"):
             return {
                 "ok": False,
@@ -1125,6 +1138,39 @@ class CompanionGitSnapshotProvider:
                 "decision": "git_reset_failed",
                 "error": proc.stderr.strip(),
             }
+        neg_mem_ref: str | None = None
+        if preserve_negative_memory and negative_memory_entry is not None:
+            safe_uid = "".join(
+                ch if ch.isalnum() or ch in "._-" else "_" for ch in str(snapshot.card_uid or "card")
+            )
+            rel_nm = f"{NON_GIT_NEGATIVE_MEMORY_PREFIX}/{safe_uid}/epoch_{int(snapshot.claim_epoch)}.json"
+            nm_path = _check_confined_lexical_path(self._mount_root, Path(rel_nm))
+            nm_path.parent.mkdir(parents=True, exist_ok=True)
+            nm_payload = {
+                "version": 1,
+                "card_uid": snapshot.card_uid,
+                "claim_epoch": int(snapshot.claim_epoch),
+                "recorded_at_epoch": time.time(),
+                "summary": dict(negative_memory_entry),
+            }
+            nm_bytes = (json.dumps(nm_payload, sort_keys=True, indent=2) + "\n").encode("utf-8")
+            fd = os.open(
+                str(nm_path),
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            try:
+                os.write(fd, nm_bytes)
+                os.fsync(fd)
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+            neg_mem_ref = ObjRef(
+                backend=COMPANION_GIT_BACKEND,
+                mount=self._mount_id,
+                logical_key=rel_nm,
+            ).uri
         return {
             "ok": True,
             "reset": True,
@@ -1132,6 +1178,7 @@ class CompanionGitSnapshotProvider:
             "snapshot_id": snapshot.snapshot_id,
             "revision_token": snapshot.revision_token,
             "mount_id": self._mount_id,
+            "negative_memory_ref": neg_mem_ref,
         }
 
 

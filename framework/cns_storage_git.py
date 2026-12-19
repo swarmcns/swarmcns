@@ -22,6 +22,7 @@ Guarantees:
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import json
@@ -29,8 +30,14 @@ import os
 from pathlib import Path
 import re
 import stat
+import tempfile
 import threading
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    _fcntl = None  # type: ignore[assignment]
 
 if __package__:
     from .cns_storage import (
@@ -121,7 +128,7 @@ _LOCAL_PRIVATE_PREFIXES: tuple[str, ...] = (
     "internal/private/",
 )
 
-_SCOPE_SIDECAR_NAME_RE = re.compile(r"^storage_scopes_[a-z0-9][a-z0-9._-]*\.json$")
+_SCOPE_SIDECAR_NAME_RE = re.compile(r"^storage_(?:scopes|idem)_[a-z0-9][a-z0-9._-]*\.json$")
 
 
 def _is_scope_sidecar_path(repo_root: Path, candidate: Path) -> bool:
@@ -244,13 +251,17 @@ def _strip_yaml_scalar(raw_val: str) -> str:
 def _infer_front_matter_scope(rel_posix: str, data: bytes) -> ScopeId | None:
     """Inspect full bounded YAML front-matter header without importing PyYAML.
 
-    Precedence (deterministic and line-order independent):
-      1. Explicit ``scope_id`` (validated / fail-closed via ``normalize_scope_id``).
-         Conflicting duplicate ``scope_id`` entries fail closed to ``local_private``.
-      2. Restrictive ``is_private`` / ``local_private`` / ``private: true`` or
-         ``visibility: local_private|private`` -> ``local_private``, then
-         ``visibility: repo_private`` -> ``repo_private``.
-      3. ``visibility: public`` -> ``public``.
+    Precedence (deterministic, line-order independent, fail-closed):
+      1. Evaluate explicit ``scope_id`` (validated via ``normalize_scope_id``;
+         conflicting duplicate ``scope_id`` entries fail closed to ``local_private``)
+         AND restrictive boolean/visibility markers (``is_private`` /
+         ``local_private`` / ``private: true``, ``visibility: local_private|private``,
+         ``visibility: repo_private``).
+      2. Never allow a broader explicit ``scope_id`` (e.g. ``public`` or
+         ``repo_private``) to downgrade a stricter privacy marker. Isolated
+         ``mount:*`` / ``tenant:*`` / ``stream:*`` scopes are preserved so they
+         cannot be collapsed into ``local_private``.
+      3. Otherwise ``visibility: public`` -> ``public``.
     """
     if not rel_posix.lower().endswith((".md", ".markdown")):
         return None
@@ -303,6 +314,12 @@ def _infer_front_matter_scope(rel_posix: str, data: bytes) -> ScopeId | None:
             saw_local_private = True
 
     if explicit_scope is not None:
+        if _is_isolated_scope(explicit_scope):
+            return explicit_scope
+        if saw_local_private:
+            return SCOPE_LOCAL_PRIVATE
+        if saw_repo_private and explicit_scope == SCOPE_PUBLIC:
+            return SCOPE_REPO_PRIVATE
         return explicit_scope
     if saw_local_private:
         return SCOPE_LOCAL_PRIVATE
@@ -377,7 +394,106 @@ class GitPlainStore:
         self._scope_map: dict[str, ScopeId] = {}
         self._scope_cache_sig: tuple[Path, int, int, int] | None = None
         self._epic_scope_cache: dict[str, tuple[tuple[int, int, int] | None, ScopeId | None]] = {}
-        self._idempotency_map: dict[tuple[str, str], AppendResult] = {}
+        self._idempotency_map: dict[tuple[str, str, str], AppendResult] = {}
+        self._idem_cache_sig: tuple[Path, int, int, int] | None = None
+
+    @contextlib.contextmanager
+    def _mount_mutex(self) -> Iterator[None]:
+        """Acquire both in-process RLock and cross-process POSIX ``flock`` for this mount."""
+        with self._lock:
+            if _fcntl is None:
+                yield
+                return
+            lock_hash = hashlib.sha256(f"{self._repo_root}:{self._mount_id}".encode("utf-8")).hexdigest()[:24]
+            lock_path = Path(tempfile.gettempdir()) / f"cns_git_plain_{lock_hash}.lock"
+            flags = os.O_CREAT | os.O_RDWR
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(str(lock_path), flags, 0o600)
+            try:
+                _fcntl.flock(fd, _fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    try:
+                        _fcntl.flock(fd, _fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+            finally:
+                os.close(fd)
+
+    def _idem_sidecar_path(self, *, for_write: bool) -> tuple[str, Path]:
+        raw_rel = f".cns-local/storage_idem_{self._mount_id}.json"
+        eff_rel = _dual_read_meta_key(raw_rel, self._repo_root, for_write=for_write)
+        target = _check_confined_lexical_path(self._repo_root, Path(eff_rel))
+        return eff_rel, target
+
+    def _load_idem_map_locked(self) -> dict[tuple[str, str, str], AppendResult]:
+        eff_rel, sidecar_path = self._idem_sidecar_path(for_write=False)
+        try:
+            st = os.lstat(sidecar_path)
+        except FileNotFoundError:
+            self._idempotency_map = {}
+            self._idem_cache_sig = None
+            return self._idempotency_map
+        except OSError:
+            return self._idempotency_map
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return self._idempotency_map
+        sig = (sidecar_path, st.st_ino, st.st_mtime_ns, st.st_size)
+        if self._idem_cache_sig == sig:
+            return self._idempotency_map
+        try:
+            raw_bytes, read_st = _read_regular_nofollow(
+                sidecar_path,
+                max_bytes=self._caps.max_artifact_bytes,
+                ref_uri=f"cns://{DEFAULT_BACKEND}/{self._mount_id}/{eff_rel}",
+            )
+            decoded = json.loads(raw_bytes.decode("utf-8"))
+        except (StorageError, UnicodeDecodeError, json.JSONDecodeError):
+            return self._idempotency_map
+        entries_raw = decoded.get("entries") if isinstance(decoded, dict) else None
+        loaded: dict[tuple[str, str, str], AppendResult] = {}
+        if isinstance(entries_raw, dict):
+            for packed_key, meta in entries_raw.items():
+                if not isinstance(packed_key, str) or not isinstance(meta, dict):
+                    continue
+                parts = packed_key.split("\x00", 2)
+                if len(parts) != 3:
+                    continue
+                lkey, sc_id, idem_k = parts
+                ref = ObjRef(backend=DEFAULT_BACKEND, mount=self._mount_id, logical_key=lkey)
+                loaded[(lkey, sc_id, idem_k)] = AppendResult(
+                    ref=ref,
+                    scope_id=normalize_scope_id(meta.get("scope_id") or sc_id),
+                    seq=int(meta.get("seq") or 0),
+                    version_token=str(meta.get("version_token") or ""),
+                    content_hash=str(meta.get("content_hash") or ""),
+                    idempotency_key=idem_k,
+                    deduplicated=True,
+                )
+        self._idempotency_map = loaded
+        self._idem_cache_sig = (sidecar_path, read_st.st_ino, read_st.st_mtime_ns, read_st.st_size)
+        return self._idempotency_map
+
+    def _persist_idem_map_locked(self) -> None:
+        eff_rel, sidecar_path = self._idem_sidecar_path(for_write=True)
+        _check_confined_lexical_path(self._repo_root, Path(eff_rel))
+        serial: dict[str, dict[str, Any]] = {}
+        for (lkey, sc_id, idem_k), res in self._idempotency_map.items():
+            serial[f"{lkey}\x00{sc_id}\x00{idem_k}"] = {
+                "scope_id": res.scope_id,
+                "seq": res.seq,
+                "version_token": res.version_token,
+                "content_hash": res.content_hash,
+            }
+        atomic = _import_atomic()
+        atomic.atomic_write_json(sidecar_path, {"version": 1, "entries": serial}, mode=0o600)
+        try:
+            post_st = os.lstat(sidecar_path)
+            self._idem_cache_sig = (sidecar_path, post_st.st_ino, post_st.st_mtime_ns, post_st.st_size)
+        except OSError:
+            self._idem_cache_sig = None
 
     @property
     def repo_root(self) -> Path:
@@ -911,9 +1027,16 @@ class GitPlainStore:
         for fpath in file_paths:
             rel_posix = fpath.resolve().relative_to(self._repo_root).as_posix()
             ref = ObjRef(backend=DEFAULT_BACKEND, mount=self._mount_id, logical_key=rel_posix)
-            raw_bytes, st = _read_regular_nofollow(
-                fpath, max_bytes=self._caps.max_artifact_bytes, ref_uri=ref.uri
-            )
+            try:
+                raw_bytes, st = _read_regular_nofollow(
+                    fpath, max_bytes=self._caps.max_artifact_bytes, ref_uri=ref.uri
+                )
+            except (ArtifactNotFoundError, PathEscapeError):
+                continue
+            except StorageError as exc:
+                if "exceeds max_bytes=" in str(exc):
+                    continue
+                raise
             scope_id = self._resolve_scope(ref, fpath, raw_bytes)
             if not viewer.can_see(scope_id):
                 continue
@@ -970,10 +1093,11 @@ class GitPlainStore:
                 f"Artifact {ref.uri} exceeds max_artifact_bytes={self._caps.max_artifact_bytes}"
             )
 
-        with self._lock:
+        with self._mount_mutex():
             eff_ref, target, _legacy = self._resolve_confined(ref, for_write=True)
             existed = target.exists()
             prev_version: str | None = None
+            existing_bytes = b""
 
             if existed:
                 if target.is_symlink():
@@ -1018,11 +1142,43 @@ class GitPlainStore:
             if not defer_scope_record:
                 self._record_scope_locked(eff_ref.logical_key, validated_scope, payload)
 
-            atomic = _import_atomic()
-            if isinstance(content, str):
-                atomic.atomic_write_text(target, content, encoding="utf-8", mode=eff_mode)
+            if expected_version == CREATE_IF_ABSENT:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                create_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+                if hasattr(os, "O_NOFOLLOW"):
+                    create_flags |= os.O_NOFOLLOW
+                create_mode = 0o666 if eff_mode is None else eff_mode
+                try:
+                    fd = os.open(str(target), create_flags, create_mode)
+                except FileExistsError as exc:
+                    raise VersionConflictError(
+                        f"Artifact {eff_ref.uri} already exists (expected CREATE_IF_ABSENT)"
+                    ) from exc
+                try:
+                    view = memoryview(payload)
+                    written = 0
+                    while written < len(view):
+                        written += os.write(fd, view[written:])
+                    os.fsync(fd)
+                    if eff_mode is not None and hasattr(os, "fchmod"):
+                        os.fchmod(fd, eff_mode)
+                except Exception:
+                    try:
+                        os.close(fd)
+                    finally:
+                        try:
+                            target.unlink()
+                        except OSError:
+                            pass
+                    raise
+                else:
+                    os.close(fd)
             else:
-                atomic.atomic_write_bytes(target, payload, mode=eff_mode)
+                atomic = _import_atomic()
+                if isinstance(content, str):
+                    atomic.atomic_write_text(target, content, encoding="utf-8", mode=eff_mode)
+                else:
+                    atomic.atomic_write_bytes(target, payload, mode=eff_mode)
 
             if defer_scope_record:
                 self._record_scope_locked(eff_ref.logical_key, validated_scope, payload)
@@ -1065,11 +1221,12 @@ class GitPlainStore:
         else:
             raise TypeError(f"Unsupported append_record entry type: {type(entry).__name__}")
 
-        with self._lock:
+        with self._mount_mutex():
             eff_ref, target, _legacy = self._resolve_confined(ref, for_write=True)
 
             if idempotency_key is not None:
-                cached = self._idempotency_map.get((eff_ref.logical_key, idempotency_key))
+                idem_map = self._load_idem_map_locked()
+                cached = idem_map.get((eff_ref.logical_key, validated_scope, idempotency_key))
                 if cached is not None and target.exists():
                     return AppendResult(
                         ref=eff_ref,
@@ -1107,7 +1264,8 @@ class GitPlainStore:
                                 idempotency_key=idempotency_key,
                                 deduplicated=True,
                             )
-                            self._idempotency_map[(eff_ref.logical_key, idempotency_key)] = res
+                            self._load_idem_map_locked()[(eff_ref.logical_key, validated_scope, idempotency_key)] = res
+                            self._persist_idem_map_locked()
                             return res
 
             prefix_bytes = existing
@@ -1152,7 +1310,8 @@ class GitPlainStore:
                 deduplicated=False,
             )
             if idempotency_key is not None:
-                self._idempotency_map[(eff_ref.logical_key, idempotency_key)] = result
+                self._load_idem_map_locked()[(eff_ref.logical_key, validated_scope, idempotency_key)] = result
+                self._persist_idem_map_locked()
             return result
 
     def transition_bucket(
@@ -1168,7 +1327,7 @@ class GitPlainStore:
         if expected_src_version == CREATE_IF_ABSENT:
             raise VersionConflictError("CREATE_IF_ABSENT is invalid for transition_bucket()")
 
-        with self._lock:
+        with self._mount_mutex():
             eff_src, src_path, _src_legacy = self._resolve_confined(src_ref, for_write=False)
             eff_dst, dst_path, _dst_legacy = self._resolve_confined(dst_ref, for_write=True)
             if src_path == dst_path:
@@ -1269,7 +1428,7 @@ class GitPlainStore:
         gate_verdict: str,
     ) -> None:
         validate_purge_trashed_only(actor=actor, reason=reason, gate_verdict=gate_verdict)
-        with self._lock:
+        with self._mount_mutex():
             eff_ref, target, _legacy = self._resolve_confined(ref, for_write=False)
             parent_parts = eff_ref.logical_key.split("/")[:-1]
             if "trash" not in parent_parts:

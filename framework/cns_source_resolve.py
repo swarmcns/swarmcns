@@ -580,7 +580,23 @@ def _effective_viewer(
     viewer: ViewerContext | None,
     scopes: Iterable[ScopeId] | None,
 ) -> ViewerContext:
-    eff = viewer if viewer is not None else ViewerContext.local_cli()
+    if viewer is None:
+        base = ViewerContext.local_cli()
+        if scopes is not None:
+            req_list = [normalize_scope_id(s) for s in scopes if str(s or "").strip()]
+            # Allow explicit solo-CLI operator isolated scopes (mount:/tenant:/stream:)
+            # in the local CLI ceiling before intersecting.
+            isolated_req = [s for s in req_list if s.startswith(_ISOLATED_SCOPE_PREFIXES)]
+            if isolated_req:
+                base = ViewerContext.create(
+                    base.viewer_id,
+                    visible=base.visible | frozenset(isolated_req),
+                    is_static_export=base.is_static_export,
+                    multi_user=base.multi_user,
+                )
+            return base.intersect_scopes(frozenset(req_list))
+        return base
+    eff = viewer
     if scopes is not None:
         eff = eff.restrict(scopes)
     return eff
@@ -695,6 +711,41 @@ def _is_changed_ref_visible(
     hint = _frontmatter_scope_hint(old_text)
     if hint is not None:
         return viewer.can_see(hint)
+    # Check owning epic's EPIC.md/STATE.md scope (both at HEAD and base_rev) so a
+    # deleted file inside a local_private epic never falls back to repo_private.
+    parts = lkey.split("/")
+    epic_dir_prefix: str | None = None
+    for idx, seg in enumerate(parts):
+        if seg in ("_cns", "_eos") and idx > 0:
+            epic_dir_prefix = "/".join(parts[:idx])
+            break
+    if epic_dir_prefix is None and len(parts) >= 2 and parts[0] in ("specs", "epics"):
+        epic_dir_prefix = "/".join(parts[:2])
+    if epic_dir_prefix is not None:
+        for marker_name in ("EPIC.md", "STATE.md"):
+            for sub in ("_cns", "_eos"):
+                marker_key = f"{epic_dir_prefix}/{sub}/{marker_name}"
+                try:
+                    marker_ref = ObjRef(backend=backend_id, mount=mount_id, logical_key=marker_key)
+                except InvalidObjRefError:
+                    continue
+                marker_scope: ScopeId | None = None
+                try:
+                    mst = store.stat(marker_ref, viewer=ViewerContext.local_cli())
+                    if isinstance(mst, ArtifactMeta):
+                        marker_scope = mst.scope_id
+                except Exception:  # noqa: BLE001
+                    marker_scope = None
+                if marker_scope is None:
+                    try:
+                        mblob = changeset_provider.read_blob(base_rev, marker_ref)
+                        if mblob is not None:
+                            marker_scope = _frontmatter_scope_hint(mblob.decode("utf-8", errors="ignore"))
+                    except Exception:  # noqa: BLE001
+                        marker_scope = None
+                if marker_scope is not None:
+                    if not viewer.can_see(marker_scope):
+                        return False
     # Without an explicit public scope marker, require repo_private clearance.
     return viewer.can_see(SCOPE_REPO_PRIVATE)
 
@@ -849,18 +900,29 @@ def _locate_artifact(
     search_prefixes = ("specs", "cards", "epics")
     card_hits: list[ArtifactEntry] = []
     epic_hits: list[ArtifactEntry] = []
+    def _matches_exact_segment(logical_key: str, target_seg: str) -> bool:
+        tl = target_seg.lower()
+        return any(seg.lower() == tl for seg in logical_key.split("/"))
+
     for prefix in search_prefixes:
         for entry in _list_visible_entries(store, viewer, prefix):
             key = entry.ref.logical_key
-            if epic_filter and epic_filter.lower() not in key.lower():
+            if epic_filter and not _matches_exact_segment(key, epic_filter):
                 continue
             if _matches_card_filename(key, item_id):
                 card_hits.append(entry)
             elif (
                 parsed.artifact_kind in ("epic", "brief", "digest")
                 and len(parts) == 1
-                and item_id.lower() in key.lower()
-                and key.endswith(("/EPIC.md", "/STATE.md"))
+                and _matches_exact_segment(key, item_id)
+                and (
+                    key.endswith(("/EPIC.md", "/STATE.md"))
+                    or (
+                        parsed.artifact_kind == "epic"
+                        and ("/_cns/work/" in key or "/_eos/work/" in key or "/cards/" in key)
+                        and key.lower().endswith(".md")
+                    )
+                )
             ):
                 epic_hits.append(entry)
 
@@ -973,6 +1035,18 @@ def resolve_source_id(
             return _unknown_result(parsed, eff_mount)
         mount_reg = eff_registry.get_mount(eff_mount)
         if (
+            viewer is None
+            and scopes is None
+            and eff_mount != DEFAULT_MOUNT
+            and mount_reg.default_scope.startswith(_ISOLATED_SCOPE_PREFIXES)
+        ):
+            eff_viewer = ViewerContext.create(
+                eff_viewer.viewer_id,
+                visible=eff_viewer.visible | frozenset({mount_reg.default_scope}),
+                is_static_export=eff_viewer.is_static_export,
+                multi_user=eff_viewer.multi_user,
+            )
+        if (
             eff_mount != DEFAULT_MOUNT
             and mount_reg.default_scope.startswith(_ISOLATED_SCOPE_PREFIXES)
             and not eff_viewer.can_see(mount_reg.default_scope)
@@ -992,13 +1066,39 @@ def resolve_source_id(
             cand_root = getattr(eff_store, "mount_root", None)
             if isinstance(cand_root, (str, Path)):
                 repo_id_root = Path(cand_root)
+    expected_repo_id: str | None = None
     if repo_id_root is not None:
         expected_repo_id = _load_configured_repo_id(
             repo_id_root,
             repo_cfg=loaded_repo_cfg if eff_mount == DEFAULT_MOUNT else None,
         )
-        if expected_repo_id is not None and parsed.repo_id != expected_repo_id:
-            return _unknown_result(parsed, eff_mount)
+    elif eff_store is not None:
+        # Non-POSIX mount (e.g. sqlite_local): read repo config directly from store if present.
+        store_caps = eff_store.capabilities()
+        for cfg_key in ("cns/cns_repo_config.yaml", "cns_repo_config.yaml", "eos/cns_repo_config.yaml", "framework/cns_repo_config.yaml"):
+            try:
+                cfg_ref = ObjRef(backend=store_caps.backend_id, mount=eff_mount, logical_key=cfg_key)
+                loaded_cfg_txt = _safe_read_text(eff_store, cfg_ref, ViewerContext.local_cli())
+                if loaded_cfg_txt is None:
+                    continue
+                cfg_text, _ = loaded_cfg_txt
+                import yaml  # type: ignore[import-untyped]
+                parsed_cfg = yaml.safe_load(cfg_text)
+                if isinstance(parsed_cfg, Mapping):
+                    raw_rid = parsed_cfg.get("repo_id") or (
+                        parsed_cfg.get("repo", {}).get("id")
+                        if isinstance(parsed_cfg.get("repo"), Mapping)
+                        else None
+                    )
+                    if isinstance(raw_rid, str) and raw_rid.strip():
+                        expected_repo_id = raw_rid.strip()
+                        break
+            except Exception:  # noqa: BLE001
+                continue
+        if expected_repo_id is None:
+            expected_repo_id = _load_configured_repo_id(resolved_root, repo_cfg=loaded_repo_cfg)
+    if expected_repo_id is not None and parsed.repo_id != expected_repo_id:
+        return _unknown_result(parsed, eff_mount)
 
     caps = eff_store.capabilities()
     backend_id = caps.backend_id
@@ -1038,7 +1138,9 @@ def resolve_source_id(
         return _unknown_result(parsed, eff_mount)
 
     try:
-        is_anc = bool(eff_cs.is_ancestor(resolved_base, head_rev))
+        is_anc = bool(eff_cs.is_ancestor(parsed.revision, head_rev)) and bool(
+            eff_cs.is_ancestor(resolved_base, head_rev)
+        )
     except Exception:  # noqa: BLE001
         is_anc = False
 
@@ -1089,7 +1191,22 @@ def resolve_source_id(
 
     if loc_status == "found":
         target_keys = {r.logical_key for r in target_refs}
-        relevant_items = [item for item in raw_changed if item.logical_key in target_keys]
+        epic_dir_prefixes: tuple[str, ...] = ()
+        if parsed.artifact_kind == "epic":
+            ep_dirs: set[str] = set()
+            for r in target_refs:
+                rk_parts = r.logical_key.split("/")
+                for idx, seg in enumerate(rk_parts):
+                    if seg in ("_cns", "_eos") and idx > 0:
+                        ep_dirs.add("/".join(rk_parts[:idx]) + "/")
+                        break
+            epic_dir_prefixes = tuple(sorted(ep_dirs))
+        relevant_items = [
+            item
+            for item in raw_changed
+            if item.logical_key in target_keys
+            or (epic_dir_prefixes and item.logical_key.startswith(epic_dir_prefixes))
+        ]
     else:
         relevant_items = list(raw_changed)
 

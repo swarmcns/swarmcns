@@ -438,7 +438,22 @@ def _extract_declared_hooks(ext_obj: Any) -> tuple[str, ...]:
     return tuple(found)
 
 
-def _query_entry_points(group: str = CANONICAL_PLUGIN_ENTRY_POINT_GROUP) -> tuple[Any, ...]:
+def _select_from_all_entry_points(all_eps: Any, group: str) -> tuple[Any, ...]:
+    if isinstance(all_eps, Mapping):
+        return tuple(all_eps.get(group, ()))
+    select = getattr(all_eps, "select", None)
+    if callable(select):
+        return tuple(select(group=group))
+    return ()
+
+
+def _query_entry_points(
+    group: str = CANONICAL_PLUGIN_ENTRY_POINT_GROUP,
+    *,
+    _all_eps_cache: list[Any] | None = None,
+) -> tuple[Any, ...]:
+    if _all_eps_cache is not None and _all_eps_cache:
+        return _select_from_all_entry_points(_all_eps_cache[0], group)
     import importlib.metadata
 
     try:
@@ -448,12 +463,9 @@ def _query_entry_points(group: str = CANONICAL_PLUGIN_ENTRY_POINT_GROUP) -> tupl
         return tuple(eps)
     except TypeError:
         all_eps = importlib.metadata.entry_points()
-        if isinstance(all_eps, Mapping):
-            return tuple(all_eps.get(group, ()))
-        select = getattr(all_eps, "select", None)
-        if callable(select):
-            return tuple(select(group=group))
-        return ()
+        if _all_eps_cache is not None:
+            _all_eps_cache.append(all_eps)
+        return _select_from_all_entry_points(all_eps, group)
 
 
 def _entry_point_dedup_key(ep: Any) -> tuple[str, str]:
@@ -472,8 +484,9 @@ def _query_dual_entry_points() -> tuple[Any, ...]:
     """
     seen_keys: set[tuple[str, str]] = set()
     merged: list[Any] = []
+    all_eps_cache: list[Any] = []
     for group in PLUGIN_ENTRY_POINT_GROUPS:
-        for ep in _query_entry_points(group):
+        for ep in _query_entry_points(group, _all_eps_cache=all_eps_cache):
             key = _entry_point_dedup_key(ep)
             if key in seen_keys:
                 continue

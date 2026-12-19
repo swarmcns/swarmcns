@@ -205,7 +205,7 @@ _STATE_SCHEMA_SQL: tuple[str, ...] = (
         entry_text TEXT NOT NULL,
         idempotency_key TEXT,
         created_at TEXT NOT NULL,
-        UNIQUE (mount_id, logical_key, idempotency_key)
+        UNIQUE (mount_id, logical_key, scope_id, idempotency_key)
     )
     """,
     """
@@ -325,9 +325,10 @@ _BOARD_SCHEMA_SQL: tuple[str, ...] = (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         mount_id TEXT NOT NULL,
         scope_id TEXT NOT NULL,
-        event_id TEXT UNIQUE,
+        event_id TEXT,
         payload_json TEXT NOT NULL,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        UNIQUE (mount_id, event_id)
     )
     """,
     """
@@ -335,9 +336,10 @@ _BOARD_SCHEMA_SQL: tuple[str, ...] = (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         mount_id TEXT NOT NULL,
         scope_id TEXT NOT NULL,
-        msg_id TEXT UNIQUE,
+        msg_id TEXT,
         payload_json TEXT NOT NULL,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        UNIQUE (mount_id, msg_id)
     )
     """,
     """
@@ -583,30 +585,58 @@ def _harden_sidecars(db_path: Path, *, conn: sqlite3.Connection | None = None) -
             _chmod_safe(sc, 0o600)
 
 
-def _open_hardened_db(db_path: Path, schema_sql: Sequence[str]) -> sqlite3.Connection:
+_INITIALIZED_DB_LOCK = threading.RLock()
+_INITIALIZED_DB_SIGNATURES: dict[Path, tuple[int, int]] = {}
+
+
+def _open_hardened_db(
+    db_path: Path,
+    schema_sql: Sequence[str],
+    *,
+    force_init: bool = False,
+) -> sqlite3.Connection:
     """Open a hardened ``0o600`` WAL SQLite database with ``O_NOFOLLOW`` and no extensions."""
     if os.path.islink(str(db_path)) or db_path.is_symlink():
         raise PathEscapeError(f"Refusing symlinked sqlite_local DB path: {db_path}")
-    _harden_sidecars(db_path)
 
-    open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(str(db_path), open_flags, 0o600)
-    except OSError as exc:
-        if getattr(exc, "errno", None) == errno.ELOOP:
-            raise PathEscapeError(f"Symlink traversal rejected for sqlite_local DB: {db_path}") from exc
-        raise StorageError(f"Failed to open sqlite_local DB {db_path}: {exc}") from exc
+    resolved_path = db_path.resolve()
+    schema_sig = hash(tuple(schema_sql))
+    need_init = force_init
 
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise PathEscapeError(f"sqlite_local DB path is not a regular file: {db_path}")
+    if not need_init:
         try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            pass
-    finally:
-        os.close(fd)
+            pre_st = os.lstat(db_path)
+            if stat.S_ISLNK(pre_st.st_mode) or not stat.S_ISREG(pre_st.st_mode):
+                raise PathEscapeError(f"Refusing non-regular sqlite_local DB path: {db_path}")
+            with _INITIALIZED_DB_LOCK:
+                if _INITIALIZED_DB_SIGNATURES.get(resolved_path) != (pre_st.st_ino, schema_sig):
+                    need_init = True
+        except FileNotFoundError:
+            need_init = True
+
+    if need_init:
+        _harden_sidecars(db_path)
+        open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(db_path), open_flags, 0o600)
+        except OSError as exc:
+            if getattr(exc, "errno", None) == errno.ELOOP:
+                raise PathEscapeError(f"Symlink traversal rejected for sqlite_local DB: {db_path}") from exc
+            raise StorageError(f"Failed to open sqlite_local DB {db_path}: {exc}") from exc
+
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise PathEscapeError(f"sqlite_local DB path is not a regular file: {db_path}")
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            cur_ino = st.st_ino
+        finally:
+            os.close(fd)
+    else:
+        cur_ino = pre_st.st_ino
 
     if os.path.islink(str(db_path)) or db_path.is_symlink():
         raise PathEscapeError(f"Refusing symlinked sqlite_local DB path: {db_path}")
@@ -624,10 +654,11 @@ def _open_hardened_db(db_path: Path, schema_sql: Sequence[str]) -> sqlite3.Conne
     def _init() -> None:
         conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS};")
         conn.execute("PRAGMA foreign_keys=ON;")
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        for stmt in schema_sql:
-            conn.execute(stmt)
+        if need_init:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            for stmt in schema_sql:
+                conn.execute(stmt)
 
     try:
         _run_with_retry(_init)
@@ -635,7 +666,10 @@ def _open_hardened_db(db_path: Path, schema_sql: Sequence[str]) -> sqlite3.Conne
         conn.close()
         raise
 
-    _harden_sidecars(db_path, conn=conn)
+    if need_init:
+        _harden_sidecars(db_path, conn=conn)
+        with _INITIALIZED_DB_LOCK:
+            _INITIALIZED_DB_SIGNATURES[resolved_path] = (cur_ino, schema_sig)
     return conn
 
 
@@ -711,18 +745,37 @@ class _DbHandle:
         db_path: Path | None,
         schema_sql: Sequence[str],
         in_memory: bool,
+        lazy_open: bool = False,
+        dir_initializer: Callable[[], Path] | None = None,
     ) -> None:
         self._db_path = db_path
         self._schema_sql = tuple(schema_sql)
         self._in_memory = bool(in_memory)
+        self._lazy_open = bool(lazy_open)
+        self._dir_initializer = dir_initializer
+        self._initialized = False
         self._lock = threading.RLock()
         self._mem_conn: sqlite3.Connection | None = None
         if self._in_memory:
             self._mem_conn = _open_memory_db(self._schema_sql)
-        else:
+            self._initialized = True
+        elif not self._lazy_open:
             assert self._db_path is not None
             conn = _open_hardened_db(self._db_path, self._schema_sql)
             conn.close()
+            self._initialized = True
+
+    def _ensure_ready(self) -> Path:
+        with self._lock:
+            if not self._initialized:
+                if self._dir_initializer is not None:
+                    self._dir_initializer()
+                assert self._db_path is not None
+                conn = _open_hardened_db(self._db_path, self._schema_sql)
+                conn.close()
+                self._initialized = True
+            assert self._db_path is not None
+            return self._db_path
 
     @property
     def db_path(self) -> Path | None:
@@ -733,14 +786,14 @@ class _DbHandle:
             with self._lock:
                 assert self._mem_conn is not None
                 return _run_with_retry(lambda: fn(self._mem_conn))
-        assert self._db_path is not None
+        db_path = self._ensure_ready()
 
         def _exec() -> Any:
-            conn = _open_hardened_db(self._db_path, self._schema_sql)
+            conn = _open_hardened_db(db_path, self._schema_sql)
             try:
                 return fn(conn)
             finally:
-                _harden_sidecars(self._db_path)
+                _harden_sidecars(db_path)
                 conn.close()
 
         return _run_with_retry(_exec)
@@ -767,10 +820,10 @@ class _DbHandle:
 
                 return _run_with_retry(_exec_mem)
 
-        assert self._db_path is not None
+        db_path = self._ensure_ready()
 
         def _exec_disk() -> Any:
-            conn = _open_hardened_db(self._db_path, self._schema_sql)
+            conn = _open_hardened_db(db_path, self._schema_sql)
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
@@ -784,7 +837,7 @@ class _DbHandle:
                         pass
                     raise
             finally:
-                _harden_sidecars(self._db_path)
+                _harden_sidecars(db_path)
                 conn.close()
 
         return _run_with_retry(_exec_disk)
@@ -817,6 +870,7 @@ class SqliteLocalStore:
         allow_plaintext_disk_index: bool = True,
         in_memory: bool = False,
         max_artifact_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES,
+        lazy_open: bool = False,
     ) -> None:
         validate_mount_id(mount_id)
         validate_scope_id(default_scope)
@@ -827,6 +881,7 @@ class SqliteLocalStore:
         )
         self._in_memory = bool(in_memory) or (isinstance(db_dir, str) and db_dir.strip() == ":memory:")
 
+        dir_init_cb: Callable[[], Path] | None = None
         if self._in_memory:
             self._db_dir: Path | None = None
             state_path: Path | None = None
@@ -839,7 +894,11 @@ class SqliteLocalStore:
                 raw_dir = self._repo_root / ".cns-local" / "mounts" / mount_id
             else:
                 raise StorageError("sqlite_local requires either repo_root, db_dir, or in_memory=True")
-            self._db_dir = _ensure_mount_dir(raw_dir, repo_root=self._repo_root)
+            if lazy_open:
+                self._db_dir = raw_dir.expanduser().resolve()
+                dir_init_cb = lambda: _ensure_mount_dir(raw_dir, repo_root=self._repo_root)
+            else:
+                self._db_dir = _ensure_mount_dir(raw_dir, repo_root=self._repo_root)
             state_path = self._db_dir / STATE_DB_NAME
             leases_path = self._db_dir / LEASES_DB_NAME
             board_path = self._db_dir / BOARD_DB_NAME
@@ -862,9 +921,27 @@ class SqliteLocalStore:
             supports_signed_commits=False,
         )
 
-        self._state_db = _DbHandle(db_path=state_path, schema_sql=_STATE_SCHEMA_SQL, in_memory=self._in_memory)
-        self._leases_db = _DbHandle(db_path=leases_path, schema_sql=_LEASES_SCHEMA_SQL, in_memory=self._in_memory)
-        self._board_db = _DbHandle(db_path=board_path, schema_sql=_BOARD_SCHEMA_SQL, in_memory=self._in_memory)
+        self._state_db = _DbHandle(
+            db_path=state_path,
+            schema_sql=_STATE_SCHEMA_SQL,
+            in_memory=self._in_memory,
+            lazy_open=lazy_open,
+            dir_initializer=dir_init_cb,
+        )
+        self._leases_db = _DbHandle(
+            db_path=leases_path,
+            schema_sql=_LEASES_SCHEMA_SQL,
+            in_memory=self._in_memory,
+            lazy_open=lazy_open,
+            dir_initializer=dir_init_cb,
+        )
+        self._board_db = _DbHandle(
+            db_path=board_path,
+            schema_sql=_BOARD_SCHEMA_SQL,
+            in_memory=self._in_memory,
+            lazy_open=lazy_open,
+            dir_initializer=dir_init_cb,
+        )
 
     @property
     def backend_id(self) -> str:
@@ -1009,7 +1086,63 @@ class SqliteLocalStore:
 
         row = self._state_db.run_read(_query)
         if row is None:
-            raise ArtifactNotFoundError(f"Artifact not found: {ref.uri}")
+            def _query_log(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+                return conn.execute(
+                    """
+                    SELECT seq, scope_id, entry_text, created_at
+                    FROM append_log
+                    WHERE mount_id = ? AND logical_key = ?
+                    ORDER BY seq ASC
+                    """,
+                    (self._mount_id, ref.logical_key),
+                ).fetchall()
+
+            log_rows = self._state_db.run_read(_query_log)
+            if not log_rows:
+                raise ArtifactNotFoundError(f"Artifact not found: {ref.uri}")
+            visible_rows = [r for r in log_rows if v.can_see(str(r["scope_id"]))]
+            has_gaps = len(visible_rows) < len(log_rows)
+            if not visible_rows:
+                locked_scope = str(log_rows[0]["scope_id"])
+                return Locked(
+                    ref=ref,
+                    scope_id=locked_scope,
+                    reason=f"scope {locked_scope!r} is not visible to viewer {v.viewer_id!r}",
+                    unlock_hint=f"Grant clearance for scope {locked_scope!r}",
+                )
+            joined_text = "\n".join(str(r["entry_text"]) for r in visible_rows) + "\n"
+            raw_joined = joined_text.encode("utf-8")
+            limit = self._caps.max_artifact_bytes if max_bytes is None else min(int(max_bytes), self._caps.max_artifact_bytes)
+            if len(raw_joined) > limit:
+                raise StorageError(f"Artifact {ref.uri} exceeds max_bytes={limit} ({len(raw_joined)} bytes)")
+            last_row = visible_rows[-1]
+            c_hash = _sha256_hex(raw_joined)
+            v_tok = f"log-{int(last_row['seq'])}:{c_hash[:16]}"
+            eff_scope = str(last_row["scope_id"])
+            extra: dict[str, Any] = {"source": "append_log"}
+            if has_gaps:
+                extra["has_locked_gaps"] = True
+            meta = ArtifactMeta(
+                ref=ref,
+                scope_id=eff_scope,
+                size_bytes=len(raw_joined),
+                version_token=v_tok,
+                content_hash=c_hash,
+                updated_epoch=_parse_iso_epoch(last_row["created_at"]),
+                media_type="application/x-ndjson",
+                is_binary=False,
+                bucket=_infer_bucket(ref.logical_key),
+                legacy_path=None,
+                extra=extra,
+            )
+            return Readable(
+                ref=ref,
+                scope_id=eff_scope,
+                content=joined_text,
+                meta=meta,
+                version_token=v_tok,
+                content_hash=c_hash,
+            )
         scope_id = str(row["scope_id"])
         if not v.can_see(scope_id):
             return Locked(
@@ -1172,8 +1305,14 @@ class SqliteLocalStore:
     ) -> WriteResult:
         self._validate_ref(ref)
         clean_scope = validate_scope_id(scope_id)
-        is_binary = isinstance(content, bytes)
-        raw_bytes = content if is_binary else str(content).encode("utf-8")
+        if isinstance(content, (bytes, bytearray)):
+            is_binary = True
+            raw_bytes = bytes(content)
+        elif isinstance(content, str):
+            is_binary = False
+            raw_bytes = content.encode("utf-8")
+        else:
+            raise TypeError(f"Expected bytes or str content, got {type(content).__name__}")
         if len(raw_bytes) > self._caps.max_artifact_bytes:
             raise StorageError(
                 f"Artifact {ref.uri} exceeds max_artifact_bytes={self._caps.max_artifact_bytes}"
@@ -1302,12 +1441,24 @@ class SqliteLocalStore:
         clean_scope = validate_scope_id(scope_id)
         if isinstance(entry, Mapping):
             entry_text = json.dumps(dict(entry), sort_keys=True, separators=(",", ":"), default=str)
-        elif isinstance(entry, bytes):
-            entry_text = entry.decode("utf-8", errors="strict")
+        elif isinstance(entry, (bytes, bytearray)):
+            entry_text = bytes(entry).decode("utf-8", errors="strict")
+        elif isinstance(entry, str):
+            entry_text = entry
         else:
-            entry_text = str(entry)
-        content_hash = _sha256_hex(entry_text.encode("utf-8"))
-        clean_idem = None if idempotency_key is None else str(idempotency_key)
+            raise TypeError(f"Unsupported append_record entry type: {type(entry).__name__}")
+        encoded_entry = entry_text.encode("utf-8")
+        if len(encoded_entry) > self._caps.max_artifact_bytes:
+            raise StorageError(
+                f"Append entry for {ref.uri} exceeds max_artifact_bytes={self._caps.max_artifact_bytes}"
+            )
+        if idempotency_key is not None:
+            if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+                raise StorageError("idempotency_key must be a non-empty string when provided")
+            clean_idem: str | None = idempotency_key
+        else:
+            clean_idem = None
+        content_hash = _sha256_hex(encoded_entry)
         now_iso = _utc_now_iso()
 
         def _tx(conn: sqlite3.Connection) -> AppendResult:
@@ -1316,9 +1467,9 @@ class SqliteLocalStore:
                     """
                     SELECT seq, scope_id, entry_text
                     FROM append_log
-                    WHERE mount_id = ? AND logical_key = ? AND idempotency_key = ?
+                    WHERE mount_id = ? AND logical_key = ? AND scope_id = ? AND idempotency_key = ?
                     """,
-                    (self._mount_id, ref.logical_key, clean_idem),
+                    (self._mount_id, ref.logical_key, clean_scope, clean_idem),
                 ).fetchone()
                 if dup is not None:
                     dup_hash = _sha256_hex(str(dup["entry_text"]).encode("utf-8"))
@@ -1333,14 +1484,19 @@ class SqliteLocalStore:
                         deduplicated=True,
                     )
 
-            cur = conn.execute(
-                """
-                INSERT INTO append_log (
-                    mount_id, logical_key, scope_id, entry_text, idempotency_key, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (self._mount_id, ref.logical_key, clean_scope, entry_text, clean_idem, now_iso),
-            )
+            try:
+                cur = conn.execute(
+                    """
+                    INSERT INTO append_log (
+                        mount_id, logical_key, scope_id, entry_text, idempotency_key, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (self._mount_id, ref.logical_key, clean_scope, entry_text, clean_idem, now_iso),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise StorageError(
+                    f"Idempotency key conflict for {ref.uri} within requested scope"
+                ) from exc
             seq = int(cur.lastrowid or 0)
             return AppendResult(
                 ref=ref,
@@ -1361,39 +1517,85 @@ class SqliteLocalStore:
         viewer: ViewerContext,
         after_seq: int = 0,
         limit: int = 500,
+        include_locked: bool = False,
     ) -> list[dict[str, Any]]:
-        """Read scope-filtered entries from ``append_log`` for ``ref``."""
+        """Read scope-filtered entries from ``append_log`` for ``ref``.
+
+        When ``include_locked=True``, rows outside ``viewer.visible`` are returned
+        as metadata-only gap sentinels (``locked=True, entry_text=None``) in
+        sequence order instead of being silently omitted.
+        """
         self._validate_ref(ref)
         v = _require_viewer(viewer)
-        if not v.visible:
-            return []
-        visible_sorted = sorted(v.visible)
-        placeholders = ",".join("?" for _ in visible_sorted)
+        if not include_locked:
+            if not v.visible:
+                return []
+            visible_sorted = sorted(v.visible)
+            placeholders = ",".join("?" for _ in visible_sorted)
 
-        def _query(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+            def _query(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+                return conn.execute(
+                    f"""
+                    SELECT seq, scope_id, entry_text, idempotency_key, created_at
+                    FROM append_log
+                    WHERE mount_id = ? AND logical_key = ? AND seq > ?
+                      AND scope_id IN ({placeholders})
+                    ORDER BY seq ASC
+                    LIMIT ?
+                    """,
+                    (self._mount_id, ref.logical_key, int(after_seq), *visible_sorted, max(1, int(limit))),
+                ).fetchall()
+
+            rows = self._state_db.run_read(_query)
+            return [
+                {
+                    "seq": int(r["seq"]),
+                    "scope_id": str(r["scope_id"]),
+                    "entry_text": str(r["entry_text"]),
+                    "idempotency_key": r["idempotency_key"],
+                    "created_at": str(r["created_at"]),
+                }
+                for r in rows
+            ]
+
+        def _query_all(conn: sqlite3.Connection) -> list[sqlite3.Row]:
             return conn.execute(
-                f"""
+                """
                 SELECT seq, scope_id, entry_text, idempotency_key, created_at
                 FROM append_log
                 WHERE mount_id = ? AND logical_key = ? AND seq > ?
-                  AND scope_id IN ({placeholders})
                 ORDER BY seq ASC
                 LIMIT ?
                 """,
-                (self._mount_id, ref.logical_key, int(after_seq), *visible_sorted, max(1, int(limit))),
+                (self._mount_id, ref.logical_key, int(after_seq), max(1, int(limit))),
             ).fetchall()
 
-        rows = self._state_db.run_read(_query)
-        return [
-            {
-                "seq": int(r["seq"]),
-                "scope_id": str(r["scope_id"]),
-                "entry_text": str(r["entry_text"]),
-                "idempotency_key": r["idempotency_key"],
-                "created_at": str(r["created_at"]),
-            }
-            for r in rows
-        ]
+        out: list[dict[str, Any]] = []
+        for r in self._state_db.run_read(_query_all):
+            sc = str(r["scope_id"])
+            if v.can_see(sc):
+                out.append(
+                    {
+                        "seq": int(r["seq"]),
+                        "scope_id": sc,
+                        "entry_text": str(r["entry_text"]),
+                        "idempotency_key": r["idempotency_key"],
+                        "created_at": str(r["created_at"]),
+                        "locked": False,
+                    }
+                )
+            else:
+                out.append(
+                    {
+                        "seq": int(r["seq"]),
+                        "scope_id": sc,
+                        "entry_text": None,
+                        "idempotency_key": None,
+                        "created_at": str(r["created_at"]),
+                        "locked": True,
+                    }
+                )
+        return out
 
     def transition_bucket(
         self,
@@ -1760,8 +1962,12 @@ class SqliteLocalStore:
 
         def _tx(conn: sqlite3.Connection) -> dict[str, Any]:
             existing = conn.execute(
-                "SELECT seq, scope_id, payload_json, created_at FROM board_events WHERE event_id = ?",
-                (clean_id,),
+                """
+                SELECT seq, scope_id, payload_json, created_at
+                FROM board_events
+                WHERE mount_id = ? AND event_id = ?
+                """,
+                (self._mount_id, clean_id),
             ).fetchone()
             if existing is not None:
                 if str(existing["scope_id"]) != clean_scope:
@@ -1776,13 +1982,18 @@ class SqliteLocalStore:
                     "created_at": str(existing["created_at"]),
                     "deduplicated": True,
                 }
-            cur = conn.execute(
-                """
-                INSERT INTO board_events (mount_id, scope_id, event_id, payload_json, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (self._mount_id, clean_scope, clean_id, payload_json, now_iso),
-            )
+            try:
+                cur = conn.execute(
+                    """
+                    INSERT INTO board_events (mount_id, scope_id, event_id, payload_json, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (self._mount_id, clean_scope, clean_id, payload_json, now_iso),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ScopeViolationError(
+                    f"event_id {clean_id!r} already exists in a different scope"
+                ) from exc
             return {
                 "seq": int(cur.lastrowid or 0),
                 "event_id": clean_id,
@@ -1846,8 +2057,12 @@ class SqliteLocalStore:
 
         def _tx(conn: sqlite3.Connection) -> dict[str, Any]:
             existing = conn.execute(
-                "SELECT seq, scope_id, payload_json, created_at FROM board_messages WHERE msg_id = ?",
-                (clean_id,),
+                """
+                SELECT seq, scope_id, payload_json, created_at
+                FROM board_messages
+                WHERE mount_id = ? AND msg_id = ?
+                """,
+                (self._mount_id, clean_id),
             ).fetchone()
             if existing is not None:
                 if str(existing["scope_id"]) != clean_scope:
@@ -1862,13 +2077,18 @@ class SqliteLocalStore:
                     "created_at": str(existing["created_at"]),
                     "deduplicated": True,
                 }
-            cur = conn.execute(
-                """
-                INSERT INTO board_messages (mount_id, scope_id, msg_id, payload_json, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (self._mount_id, clean_scope, clean_id, payload_json, now_iso),
-            )
+            try:
+                cur = conn.execute(
+                    """
+                    INSERT INTO board_messages (mount_id, scope_id, msg_id, payload_json, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (self._mount_id, clean_scope, clean_id, payload_json, now_iso),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ScopeViolationError(
+                    f"msg_id {clean_id!r} already exists in a different scope"
+                ) from exc
             return {
                 "seq": int(cur.lastrowid or 0),
                 "msg_id": clean_id,
@@ -2210,7 +2430,14 @@ class SqliteLocalLeaseProvider:
                         mount_id, scope, mutex_key, owner_token, shared, expires_at_epoch
                     ) VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                    (self._mount_id, scope, clean_key, owner_token, is_shared, now_s + DEFAULT_MUTEX_TTL_S),
+                    (
+                        self._mount_id,
+                        scope,
+                        clean_key,
+                        owner_token,
+                        is_shared,
+                        now_s + DEFAULT_MUTEX_TTL_S + self._clock_skew_margin_s,
+                    ),
                 )
                 return now_s
 
@@ -2226,6 +2453,39 @@ class SqliteLocalLeaseProvider:
             time.sleep(random.uniform(SQLITE_RETRY_MIN_S, 0.080))
 
         # No SQLite transaction is held across the yielded critical section.
+        # Keep the TTL mutex renewed via a daemon heartbeat thread for long sections.
+        stop_heartbeat = threading.Event()
+        renew_interval = max(1.0, float(DEFAULT_MUTEX_TTL_S) / 3.0)
+
+        def _heartbeat() -> None:
+            while not stop_heartbeat.wait(renew_interval):
+                def _extend(conn: sqlite3.Connection) -> None:
+                    now_hb = self._server_now_epoch(conn)
+                    conn.execute(
+                        """
+                        UPDATE cns_mutexes
+                        SET expires_at_epoch = ?
+                        WHERE mount_id = ? AND scope = ? AND mutex_key = ? AND owner_token = ?
+                        """,
+                        (
+                            now_hb + DEFAULT_MUTEX_TTL_S + self._clock_skew_margin_s,
+                            self._mount_id,
+                            scope,
+                            clean_key,
+                            owner_token,
+                        ),
+                    )
+                try:
+                    self._db.run_write(_extend)
+                except Exception:
+                    return
+
+        hb_thread = threading.Thread(
+            target=_heartbeat,
+            name=f"cns-mutex-hb-{self._mount_id}-{clean_key[:16]}",
+            daemon=True,
+        )
+        hb_thread.start()
         try:
             yield MutexHandle(
                 mount_id=mid,
@@ -2237,6 +2497,8 @@ class SqliteLocalLeaseProvider:
                 token=owner_token,
             )
         finally:
+            stop_heartbeat.set()
+            hb_thread.join(timeout=1.0)
             def _release(conn: sqlite3.Connection) -> None:
                 conn.execute(
                     """
@@ -2295,7 +2557,11 @@ class SqliteLocalLeaseProvider:
                 prev_epoch = int(existing["claim_epoch"]) if existing["claim_epoch"] is not None else None
                 is_currently_active = not self._is_lease_expired(prev_status, prev_expires, now_s)
                 if is_currently_active:
-                    if expected_token is None or int(expected_token) != prev_token:
+                    if (
+                        expected_token is None
+                        or int(expected_token) != prev_token
+                        or str(existing["holder"]) != clean_holder
+                    ):
                         raise LeaseConflictError(
                             f"Resource {resource.uri} is actively leased by {existing['holder']!r} "
                             f"(token={prev_token}, expires_at_epoch={prev_expires})",
@@ -2466,6 +2732,11 @@ class SqliteLocalLeaseProvider:
             row = self._fetch_lease_row(conn, resource.logical_key)
             if row is None:
                 raise LeaseConflictError(f"Lease {resource.uri} does not exist", code="deny_missing_lease")
+            if str(row["status"]) == "revoked":
+                raise LeaseConflictError(
+                    f"Cannot release lease {resource.uri}: lease is revoked",
+                    code="deny_lease_revoked",
+                )
             if str(row["holder"]) != clean_holder:
                 raise LeaseConflictError(
                     f"Cannot release lease {resource.uri}: holder mismatch",
@@ -2700,6 +2971,7 @@ class SqliteLocalSnapshotProvider:
                 "revision_token": rev_tok,
                 "state_blob": blob_dict,
             }
+            content_sha = f"sha256:{_sha256_hex(_canonical_json_bytes(envelope))}"
             envelope_json = json.dumps(envelope, sort_keys=True, separators=(",", ":"), default=str)
             try:
                 conn.execute(
@@ -2848,14 +3120,36 @@ class SqliteLocalSnapshotProvider:
                 "error": f"Snapshot {snapshot.snapshot_id} not found",
             }
         rec, state_blob = self._row_to_snapshot(row)
-        actual_sha = f"sha256:{_sha256_hex(_canonical_json_bytes(state_blob))}"
-        if actual_sha != rec.content_sha256:
+        raw_envelope = json.loads(str(row["state_blob_json"]))
+        env_sha = f"sha256:{_sha256_hex(_canonical_json_bytes(raw_envelope))}"
+        blob_sha = f"sha256:{_sha256_hex(_canonical_json_bytes(state_blob))}"
+        # Accept either full envelope hash (new snapshots) or legacy state_blob-only hash
+        # while verifying caller-supplied snapshot.content_sha256 when provided.
+        if rec.content_sha256 not in (env_sha, blob_sha):
             return {
                 "ok": False,
                 "reset": False,
                 "decision": "deny_corrupt_snapshot",
                 "error": f"Snapshot {snapshot.snapshot_id} checksum mismatch",
             }
+        if snapshot.content_sha256 and str(snapshot.content_sha256) != rec.content_sha256:
+            return {
+                "ok": False,
+                "reset": False,
+                "decision": "deny_corrupt_snapshot",
+                "error": f"Snapshot {snapshot.snapshot_id} content_sha256 mismatch with caller record",
+            }
+        if (
+            str(raw_envelope.get("card_uid") or "") != rec.card_uid
+            or int(raw_envelope.get("claim_epoch") or -1) != rec.claim_epoch
+        ):
+            return {
+                "ok": False,
+                "reset": False,
+                "decision": "deny_corrupt_snapshot",
+                "error": f"Snapshot {snapshot.snapshot_id} identity metadata mismatch",
+            }
+        actual_sha = rec.content_sha256
 
         neg_mem_uri: str | None = None
         if preserve_negative_memory and negative_memory_entry is not None:
@@ -2890,7 +3184,28 @@ class SqliteLocalSnapshotProvider:
                 mount=self._mount_id,
                 logical_key=target_key.strip(),
             )
-            t_scope = validate_scope_id(state_blob.get("scope_id") or self._store._default_scope)
+            snap_scope = validate_scope_id(state_blob.get("scope_id") or self._store._default_scope)
+
+            def _cur_scope(conn: sqlite3.Connection) -> str | None:
+                r = conn.execute(
+                    "SELECT scope_id FROM artifacts WHERE mount_id = ? AND logical_key = ?",
+                    (self._mount_id, target_key.strip()),
+                ).fetchone()
+                return str(r["scope_id"]) if r is not None else None
+
+            existing_scope = self._db.run_read(_cur_scope)
+            if existing_scope is not None:
+                # Monotonic scope floor: never downgrade current artifact scope on restore.
+                if existing_scope.startswith(("mount:", "tenant:", "stream:")):
+                    t_scope = existing_scope
+                elif existing_scope == SCOPE_LOCAL_PRIVATE or snap_scope == SCOPE_LOCAL_PRIVATE:
+                    t_scope = SCOPE_LOCAL_PRIVATE
+                elif existing_scope == SCOPE_REPO_PRIVATE or snap_scope == SCOPE_REPO_PRIVATE:
+                    t_scope = SCOPE_REPO_PRIVATE
+                else:
+                    t_scope = snap_scope
+            else:
+                t_scope = snap_scope
             self._store.write_cas(
                 t_ref,
                 state_blob["content"],
@@ -3128,6 +3443,22 @@ class SqliteLocalChangeSetProvider:
                         if isinstance(parsed, dict):
                             return parsed, f"{_format_rev_token(seq)}:{candidate}"
                     except (ValueError, UnicodeDecodeError):
+                        pass
+            for candidate in (
+                "cns/cns_repo_config.yaml",
+                "cns/cns_repo_config.yml",
+                "framework/cns_repo_config.yaml",
+                "cns_repo_config.yaml",
+                "cns_repo_config.yml",
+            ):
+                blob = self._blob_at_seq(conn, seq, candidate)
+                if blob is not None:
+                    try:
+                        import yaml  # type: ignore[import-untyped]
+                        parsed = yaml.safe_load(blob.decode("utf-8"))
+                        if isinstance(parsed, dict):
+                            return parsed, f"{_format_rev_token(seq)}:{candidate}"
+                    except Exception:
                         pass
             return None, None
 

@@ -39,6 +39,7 @@ import base64
 import errno
 import gzip
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -470,14 +471,14 @@ class StoreBackedOpaqueShardStore:
         *,
         prefix: str = DEFAULT_OPAQUE_PREFIX,
         backend: str | None = None,
-        mount: str = DEFAULT_MOUNT,
+        mount: str | None = None,
         manifest_scope: ScopeId | None = None,
         viewer: ViewerContext | None = None,
     ) -> None:
         self._store = store
         caps = store.capabilities()
         self._backend = str(backend or caps.backend_id or DEFAULT_BACKEND)
-        self._mount = str(mount or DEFAULT_MOUNT)
+        self._mount = str(mount or getattr(store, "mount_id", None) or DEFAULT_MOUNT)
         clean_prefix = str(prefix or DEFAULT_OPAQUE_PREFIX).strip().strip("/")
         if not clean_prefix or ".." in clean_prefix or "\\" in clean_prefix:
             raise ShardSecurityError(f"Invalid opaque shard prefix: {prefix!r}")
@@ -961,12 +962,13 @@ def deserialize_shard_gzip_bundle(
     if not data.startswith(GZIP_BUNDLE_MAGIC):
         raise ShardCodecError("Invalid gzip_bundle recall shard header")
     try:
-        decompressed = gzip.decompress(data[len(GZIP_BUNDLE_MAGIC) :])
+        with gzip.GzipFile(fileobj=io.BytesIO(data[len(GZIP_BUNDLE_MAGIC) :]), mode="rb") as gzf:
+            decompressed = gzf.read(MAX_BUNDLE_UNCOMPRESSED_BYTES + 1)
     except Exception as exc:  # noqa: BLE001
         raise ShardCodecError(f"Failed to decompress gzip_bundle shard: {exc}") from exc
     if len(decompressed) > MAX_BUNDLE_UNCOMPRESSED_BYTES:
         raise ShardCodecError(
-            f"Decompressed shard bundle exceeds safety cap ({len(decompressed)} bytes)"
+            f"Decompressed shard bundle exceeds safety cap ({MAX_BUNDLE_UNCOMPRESSED_BYTES} bytes)"
         )
     try:
         bundle = json.loads(decompressed.decode("utf-8"))
@@ -1831,11 +1833,14 @@ class SqliteRecallShardProvider:
             except ValueError:
                 continue
             if isinstance(parsed, dict):
-                out[ref_uri] = {
+                entry_meta = {
                     "doc_id": str(parsed.get("doc_id") or ""),
                     "content_hash": str(parsed.get("content_hash") or ""),
                     "version_token": str(parsed.get("version_token") or ""),
                 }
+                if parsed.get("card_path"):
+                    entry_meta["card_path"] = str(parsed["card_path"])
+                out[ref_uri] = entry_meta
         return out
 
     def set_ingest_state(
@@ -1846,18 +1851,22 @@ class SqliteRecallShardProvider:
         doc_id: str,
         content_hash: str,
         version_token: str,
+        card_path: str | None = None,
         mode: ShardMode | None = None,
     ) -> None:
         """Persist per-doc ``(ref_uri, content_hash, version_token)`` in ``shard_meta``."""
         valid = validate_scope_id(scope_id)
         conn = self.open_shard(valid, mode=mode)
+        meta_obj: dict[str, str] = {
+            "doc_id": str(doc_id),
+            "ref_uri": str(ref_uri),
+            "content_hash": str(content_hash),
+            "version_token": str(version_token),
+        }
+        if card_path:
+            meta_obj["card_path"] = str(card_path)
         payload = json.dumps(
-            {
-                "doc_id": str(doc_id),
-                "ref_uri": str(ref_uri),
-                "content_hash": str(content_hash),
-                "version_token": str(version_token),
-            },
+            meta_obj,
             sort_keys=True,
             separators=(",", ":"),
         )
@@ -2243,12 +2252,13 @@ def _query_single_shard_docs(
             ][:8]
             if plain_tokens:
                 like_clauses = " OR ".join(
-                    "(LOWER(title) LIKE ? OR LOWER(body) LIKE ? OR LOWER(tokens_meta) LIKE ?)"
+                    "(LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(body) LIKE ? ESCAPE '\\' OR LOWER(tokens_meta) LIKE ? ESCAPE '\\')"
                     for _ in plain_tokens
                 )
                 params: list[Any] = []
                 for tok in plain_tokens:
-                    pat = f"%{tok}%"
+                    esc = tok.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                    pat = f"%{esc}%"
                     params.extend([pat, pat, pat])
                 rows = conn.execute(
                     f"SELECT doc_id, title, body FROM fts_docs WHERE {like_clauses} LIMIT ?",
@@ -2463,12 +2473,13 @@ def search_cards_visible_shards(
             else:
                 tokens = [t.strip('"').rstrip("*").lower() for t in fts_expr.split(" AND ") if t.strip()]
                 like_sql = " AND ".join(
-                    "(LOWER(c.title) LIKE ? OR LOWER(c.body) LIKE ? OR LOWER(c.tokens_meta) LIKE ?)"
+                    "(LOWER(c.title) LIKE ? ESCAPE '\\' OR LOWER(c.body) LIKE ? ESCAPE '\\' OR LOWER(c.tokens_meta) LIKE ? ESCAPE '\\')"
                     for _ in tokens
                 )
                 like_params: list[Any] = []
                 for tok in tokens:
-                    pat = f"%{tok}%"
+                    esc = tok.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                    pat = f"%{esc}%"
                     like_params.extend([pat, pat, pat])
                 sql = (
                     f"SELECT c.*, -1.0 AS raw_bm25 FROM card_index c "
@@ -2887,7 +2898,9 @@ def ingest_store_into_shards(
             # Trashed artifacts are evicted immediately
             if str(entry.bucket or "active").lower() == "trash":
                 if prev is not None:
-                    provider.evict_doc_all_tables(sc, prev["doc_id"], ref_uri=ref_uri, mode=mode)
+                    provider.evict_doc_all_tables(
+                        sc, prev["doc_id"], ref_uri=ref_uri, card_path=prev.get("card_path"), mode=mode
+                    )
                     evicted += 1
                     evicted_uris.add(ref_uri)
                     scope_modified = True
@@ -2911,7 +2924,9 @@ def ingest_store_into_shards(
             # Fail-closed Locked / Redacted handling (never coerce to "")
             if isinstance(res, Locked):
                 if prev is not None:
-                    provider.evict_doc_all_tables(sc, prev["doc_id"], ref_uri=ref_uri, mode=mode)
+                    provider.evict_doc_all_tables(
+                        sc, prev["doc_id"], ref_uri=ref_uri, card_path=prev.get("card_path"), mode=mode
+                    )
                     evicted += 1
                     locked_evicted += 1
                     evicted_uris.add(ref_uri)
@@ -2919,7 +2934,9 @@ def ingest_store_into_shards(
                 continue
             if isinstance(res, Redacted):
                 if prev is not None:
-                    provider.evict_doc_all_tables(sc, prev["doc_id"], ref_uri=ref_uri, mode=mode)
+                    provider.evict_doc_all_tables(
+                        sc, prev["doc_id"], ref_uri=ref_uri, card_path=prev.get("card_path"), mode=mode
+                    )
                     evicted += 1
                     redacted_evicted += 1
                     evicted_uris.add(ref_uri)
@@ -2932,7 +2949,9 @@ def ingest_store_into_shards(
             if actual_scope != sc:
                 # Artifact changed scope mid-read; evict stale entry from old scope
                 if prev is not None:
-                    provider.evict_doc_all_tables(sc, prev["doc_id"], ref_uri=ref_uri, mode=mode)
+                    provider.evict_doc_all_tables(
+                        sc, prev["doc_id"], ref_uri=ref_uri, card_path=prev.get("card_path"), mode=mode
+                    )
                     evicted += 1
                     evicted_uris.add(ref_uri)
                     scope_modified = True
@@ -2966,17 +2985,33 @@ def ingest_store_into_shards(
             meta_dict.setdefault("version_token", str(res.version_token))
             chunks = built.get("chunks")
 
-            provider.upsert_doc(target_sc, doc_dict, meta=meta_dict, chunks=chunks, mode=mode)
-            provider.set_ingest_state(
-                target_sc,
-                ref_uri,
-                doc_id=doc_id,
-                content_hash=str(res.content_hash),
-                version_token=str(res.version_token),
-                mode=mode,
-            )
-
             card_payload = built.get("card")
+            custom_card_path = (
+                str(card_payload.get("path")).strip()
+                if isinstance(card_payload, Mapping) and card_payload.get("path")
+                else None
+            )
+            provider.upsert_doc(target_sc, doc_dict, meta=meta_dict, chunks=chunks, mode=mode)
+            try:
+                provider.set_ingest_state(
+                    target_sc,
+                    ref_uri,
+                    doc_id=doc_id,
+                    content_hash=str(res.content_hash),
+                    version_token=str(res.version_token),
+                    card_path=custom_card_path,
+                    mode=mode,
+                )
+            except TypeError:
+                provider.set_ingest_state(
+                    target_sc,
+                    ref_uri,
+                    doc_id=doc_id,
+                    content_hash=str(res.content_hash),
+                    version_token=str(res.version_token),
+                    mode=mode,
+                )
+
             if isinstance(card_payload, Mapping):
                 cd = dict(card_payload)
                 cd["scope_id"] = target_sc
@@ -3020,7 +3055,9 @@ def ingest_store_into_shards(
             if not _matches_scan_prefix(prev_uri):
                 continue
             if prev_uri not in seen_uris and prev_uri not in evicted_uris:
-                provider.evict_doc_all_tables(sc, prev_info["doc_id"], ref_uri=prev_uri, mode=mode)
+                provider.evict_doc_all_tables(
+                    sc, prev_info["doc_id"], ref_uri=prev_uri, card_path=prev_info.get("card_path"), mode=mode
+                )
                 evicted += 1
                 scope_modified = True
 

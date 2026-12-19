@@ -362,6 +362,25 @@ def resolve_viewer_context(
                 multi_user=bool(multi_user),
             )
     parsed_req = parse_scopes_arg(requested_scopes)
+    if (
+        viewer is None
+        and not is_static_export
+        and not multi_user
+        and not (exclude_private is True or (exclude_private is None and default_exclude_private))
+        and parsed_req is not None
+    ):
+        # Solo local CLI: permit explicit operator-requested isolated scopes
+        # (mount:/tenant:/stream:) in the local base ceiling before intersecting.
+        isolated_req = frozenset(
+            s for s in parsed_req if s.startswith(("mount:", "tenant:", "stream:"))
+        )
+        if isolated_req:
+            eff = cns_storage.ViewerContext.create(
+                eff.viewer_id,
+                visible=eff.visible | isolated_req,
+                is_static_export=eff.is_static_export,
+                multi_user=eff.multi_user,
+            )
     if parsed_req is not None:
         eff = eff.intersect_scopes(parsed_req)
     return eff
@@ -5520,26 +5539,53 @@ def query_recall(
     use_auto_shards = False
     eff_auto_lattice = lattice if lattice is not None else cns_storage.DEFAULT_SCOPE_LATTICE
     auto_provider: Any = None
+    allow_disk_idx, eff_shard_mode, eff_reg = _resolve_repo_shard_disk_policy(root)
+    non_default_mounts = [m for m in eff_reg.list_mounts() if m != cns_storage.DEFAULT_MOUNT]
+    has_non_default_mounts = bool(non_default_mounts)
     with recall_index_lock(root):
         probe_conn = _open_recall_db(root, create=False)
-        if probe_conn is not None:
+        if probe_conn is not None or has_non_default_mounts:
             try:
-                db_doc_scopes = _collect_distinct_table_scopes(probe_conn, "docs")
-                if _scopes_require_shard_isolation(db_doc_scopes, eff_viewer):
+                db_doc_scopes = (
+                    _collect_distinct_table_scopes(probe_conn, "docs")
+                    if probe_conn is not None
+                    else set()
+                )
+                if has_non_default_mounts or _scopes_require_shard_isolation(db_doc_scopes, eff_viewer):
                     use_auto_shards = True
                     auto_provider = open_recall_shard_provider(
                         root,
-                        default_mode="disk",
+                        allow_plaintext_disk_index=allow_disk_idx,
+                        default_mode=eff_shard_mode,
                         unlocked_scopes=sorted(eff_viewer.visible),
                     )
-                    _sync_visible_doc_scopes_to_shard_provider(
-                        probe_conn,
-                        auto_provider,
-                        sorted(eff_viewer.visible),
-                        lattice=eff_auto_lattice,
-                    )
+                    if probe_conn is not None:
+                        _sync_visible_doc_scopes_to_shard_provider(
+                            probe_conn,
+                            auto_provider,
+                            sorted(eff_viewer.visible),
+                            lattice=eff_auto_lattice,
+                        )
             finally:
-                probe_conn.close()
+                if probe_conn is not None:
+                    probe_conn.close()
+    if use_auto_shards and auto_provider is not None and has_non_default_mounts:
+        sub_reg = cns_storage.StoreRegistry(repo_root=root)
+        for mid in non_default_mounts:
+            mreg = eff_reg.get_mount(mid)
+            sub_reg.register_mount(
+                mid,
+                mreg.provider,
+                root_path=mreg.root_path,
+                default_scope=mreg.default_scope,
+            )
+        sync_mounts_to_recall_shards(
+            sub_reg,
+            auto_provider,
+            viewer=eff_viewer,
+            lattice=eff_auto_lattice,
+            mode=eff_shard_mode,
+        )
     if use_auto_shards and auto_provider is not None:
         try:
             return _query_recall_via_shard_provider(
@@ -6615,9 +6661,11 @@ def confirm_hebbian_followup(
                 try:
                     db_doc_scopes = _collect_distinct_table_scopes(p_conn, "docs")
                     if _scopes_require_shard_isolation(db_doc_scopes, eff_viewer):
+                        allow_disk_c, mode_c, _reg_c = _resolve_repo_shard_disk_policy(root)
                         auto_confirm_provider = open_recall_shard_provider(
                             root,
-                            default_mode="disk",
+                            allow_plaintext_disk_index=allow_disk_c,
+                            default_mode=mode_c,
                             unlocked_scopes=sorted(eff_viewer.visible),
                         )
                         _sync_visible_doc_scopes_to_shard_provider(
@@ -8511,9 +8559,11 @@ def search_cards_index(
         card_db_scopes = _collect_distinct_table_scopes(conn, "card_index")
         if eff_viewer.visible and _scopes_require_shard_isolation(card_db_scopes, eff_viewer):
             shards_mod = _load_recall_shards_module()
+            allow_disk_s, mode_s, _reg_s = _resolve_repo_shard_disk_policy(root)
             auto_card_provider = open_recall_shard_provider(
                 root,
-                default_mode="disk",
+                allow_plaintext_disk_index=allow_disk_s,
+                default_mode=mode_s,
                 unlocked_scopes=sorted(eff_viewer.visible),
             )
             try:
@@ -9114,6 +9164,23 @@ def _load_recall_shards_module() -> Any:
     except ImportError:  # pragma: no cover - package-relative fallback
         from . import cns_recall_shards as _shards_mod  # type: ignore[no-redef]
     return _shards_mod
+
+
+def _resolve_repo_shard_disk_policy(
+    repo_root: Path,
+) -> tuple[bool, str, cns_storage.StoreRegistry]:
+    """Return ``(allow_plaintext_disk_index, default_mode, registry)`` for ``repo_root``."""
+    reg = cns_storage.StoreRegistry.for_repo(repo_root)
+    allow_disk = True
+    for mid in reg.list_mounts():
+        try:
+            caps = reg.get_provider(mid).capabilities()
+            if not getattr(caps, "allow_plaintext_disk_index", True):
+                allow_disk = False
+                break
+        except Exception:
+            continue
+    return allow_disk, ("disk" if allow_disk else "memory"), reg
 
 
 def open_recall_shard_provider(

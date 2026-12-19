@@ -49,15 +49,19 @@ import uuid
 
 if __package__:
     from .cns_storage import (
+        ArtifactLockedError,
         ArtifactNotFoundError,
+        ArtifactRedactedError,
         ArtifactStoreProvider,
         CNS_URI_SCHEME,
         CREATE_IF_ABSENT,
         DEFAULT_BACKEND,
         DEFAULT_MOUNT,
         InvalidObjRefError,
+        Locked,
         ObjRef,
         Readable,
+        Redacted,
         SCOPE_LOCAL_PRIVATE,
         ScopeId,
         StorageError,
@@ -72,15 +76,19 @@ if __package__:
     )
 else:  # pragma: no cover - direct framework/ import path
     from cns_storage import (  # type: ignore[no-redef]
+        ArtifactLockedError,
         ArtifactNotFoundError,
+        ArtifactRedactedError,
         ArtifactStoreProvider,
         CNS_URI_SCHEME,
         CREATE_IF_ABSENT,
         DEFAULT_BACKEND,
         DEFAULT_MOUNT,
         InvalidObjRefError,
+        Locked,
         ObjRef,
         Readable,
+        Redacted,
         SCOPE_LOCAL_PRIVATE,
         ScopeId,
         StorageError,
@@ -1222,9 +1230,33 @@ class RemoteGitCasLeaseAdapter:
         expected_epoch: int | None = None,
         expected_token: int | None = None,
     ) -> LeaseRecord:
-        del expected_epoch, expected_token
         rl = _import_remote_leases()
         epic_id, card_id = _split_lease_resource(resource)
+        if expected_epoch is not None or expected_token is not None:
+            existing = self.inspect(resource)
+            if expected_token is not None:
+                if existing is None:
+                    raise LeaseConflictError(
+                        f"Lease {resource.uri} missing; expected_token={expected_token}",
+                        code="deny_missing_lease",
+                    )
+                if int(existing.fencing_token) != int(expected_token):
+                    raise LeaseConflictError(
+                        f"Lease {resource.uri} token mismatch: expected {expected_token}, "
+                        f"found {existing.fencing_token}",
+                        code="deny_stale_fencing_token",
+                    )
+            if (
+                expected_epoch is not None
+                and existing is not None
+                and existing.claim_epoch is not None
+                and int(expected_epoch) < int(existing.claim_epoch)
+            ):
+                raise LeaseConflictError(
+                    f"Lease {resource.uri} claim_epoch regression: "
+                    f"expected {expected_epoch} < {existing.claim_epoch}",
+                    code="deny_epoch_regression",
+                )
         try:
             res = rl.acquire_remote_lease(
                 self._repo_root,
@@ -1245,7 +1277,25 @@ class RemoteGitCasLeaseAdapter:
                 code=str(res.get("decision") or "deny_remote_disabled"),
                 details=res,
             )
-        return _record_from_remote_dict(resource, res)
+        rec = _record_from_remote_dict(resource, res)
+        if expected_epoch is not None and rec.claim_epoch is None:
+            return LeaseRecord(
+                resource=rec.resource,
+                holder=rec.holder,
+                fencing_token=rec.fencing_token,
+                status=rec.status,
+                claim_epoch=int(expected_epoch),
+                ttl_s=rec.ttl_s,
+                acquired_at_epoch=rec.acquired_at_epoch,
+                renewed_at_epoch=rec.renewed_at_epoch,
+                expires_at_epoch=rec.expires_at_epoch,
+                lease_id=rec.lease_id,
+                revoked_by=rec.revoked_by,
+                revoke_reason=rec.revoke_reason,
+                lock_kind=rec.lock_kind,
+                raw_ref=rec.raw_ref,
+            )
+        return rec
 
     def renew(
         self,
@@ -1384,10 +1434,25 @@ class RemoteGitCasLeaseAdapter:
             else None
         )
         current_token = lease_rec.fencing_token if lease_rec is not None else None
+        allowed = bool(res.get("valid"))
+        code = str(res.get("code") or "fence_denied")
+        reason = str(res.get("reason") or "")
+        if (
+            allowed
+            and claim_epoch is not None
+            and lease_rec is not None
+            and lease_rec.claim_epoch is not None
+            and int(claim_epoch) < int(lease_rec.claim_epoch)
+        ):
+            allowed = False
+            code = "deny_stale_claim_epoch"
+            reason = (
+                f"Stale claim_epoch {claim_epoch} < current lease claim_epoch {lease_rec.claim_epoch}"
+            )
         return FenceVerdict(
-            allowed=bool(res.get("valid")),
-            code=str(res.get("code") or "fence_denied"),
-            reason=str(res.get("reason") or ""),
+            allowed=allowed,
+            code=code,
+            reason=reason,
             resource=resource,
             holder=holder,
             fencing_token=fencing_token,
@@ -1700,7 +1765,7 @@ class StoreBackedSnapshotProvider:
         self._store = store
         caps = store.capabilities()
         self._backend_id = caps.backend_id
-        self._mount_id = validate_mount_id(mount_id or DEFAULT_MOUNT)
+        self._mount_id = validate_mount_id(mount_id or getattr(store, "mount_id", None) or DEFAULT_MOUNT)
         self._scope_id = scope_id
         self._viewer = viewer or ViewerContext.local_cli()
         self._state_applier: Callable[[dict[str, Any]], None] | None = None
@@ -1781,15 +1846,32 @@ class StoreBackedSnapshotProvider:
     def _read_envelope(self, ref: ObjRef) -> dict[str, Any] | None:
         try:
             res = self._store.read(ref, viewer=self._viewer)
-        except Exception:
+        except (ArtifactNotFoundError, FileNotFoundError):
             return None
+        if isinstance(res, Locked):
+            raise ArtifactLockedError(
+                f"Snapshot {ref.uri} is locked (scope={res.scope_id!r})",
+                ref=ref,
+                scope_id=res.scope_id,
+                reason=res.reason,
+                unlock_hint=res.unlock_hint,
+            )
+        if isinstance(res, Redacted):
+            raise ArtifactRedactedError(
+                f"Snapshot {ref.uri} is redacted (scope={res.scope_id!r})",
+                ref=ref,
+                scope_id=res.scope_id,
+                reason=res.reason,
+            )
         if not isinstance(res, Readable):
-            return None
+            raise StorageError(f"Snapshot {ref.uri} is not readable by current viewer")
         try:
             data = json.loads(res.as_text())
-        except (ValueError, TypeError):
-            return None
-        return data if isinstance(data, dict) else None
+        except (ValueError, TypeError) as exc:
+            raise StorageError(f"Corrupt snapshot envelope {ref.uri}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise StorageError(f"Corrupt snapshot envelope {ref.uri}: expected JSON object")
+        return data
 
     def resolve_snapshot(
         self,
@@ -1876,7 +1958,15 @@ class StoreBackedSnapshotProvider:
                 "error": f"Rewind blocked by gate decision: {gate_decision}",
             }
         ref = self._snapshot_ref(snapshot.card_uid, snapshot.claim_epoch)
-        env = self._read_envelope(ref)
+        try:
+            env = self._read_envelope(ref)
+        except (ArtifactLockedError, ArtifactRedactedError) as exc:
+            return {
+                "ok": False,
+                "reset": False,
+                "decision": "deny_locked_snapshot",
+                "error": str(exc),
+            }
         if env is None:
             return {
                 "ok": False,
@@ -1886,12 +1976,20 @@ class StoreBackedSnapshotProvider:
             }
         state_blob = dict(env.get("state_blob") or {})
         actual_sha = f"sha256:{hashlib.sha256(_canonical_json_bytes(state_blob)).hexdigest()}"
-        if actual_sha != str(env.get("content_sha256") or ""):
+        env_sha = str(env.get("content_sha256") or "")
+        if actual_sha != env_sha:
             return {
                 "ok": False,
                 "reset": False,
                 "decision": "deny_corrupt_snapshot",
                 "error": f"Snapshot {snapshot.snapshot_id} checksum mismatch",
+            }
+        if snapshot.content_sha256 and str(snapshot.content_sha256) != env_sha:
+            return {
+                "ok": False,
+                "reset": False,
+                "decision": "deny_corrupt_snapshot",
+                "error": f"Snapshot {snapshot.snapshot_id} content_sha256 mismatch with caller record",
             }
 
         neg_mem_uri: str | None = None
@@ -1961,7 +2059,7 @@ class StoreBackedChangeSetProvider:
         self._store = store
         caps = store.capabilities()
         self._backend_id = caps.backend_id
-        self._mount_id = validate_mount_id(mount_id or DEFAULT_MOUNT)
+        self._mount_id = validate_mount_id(mount_id or getattr(store, "mount_id", None) or DEFAULT_MOUNT)
         self._scope_id = scope_id
         self._viewer = viewer or ViewerContext.local_cli()
         self._ledger_ref = ObjRef(
@@ -1975,6 +2073,21 @@ class StoreBackedChangeSetProvider:
             res = self._store.read(self._ledger_ref, viewer=self._viewer)
         except (ArtifactNotFoundError, FileNotFoundError):
             return [], None
+        if isinstance(res, Locked):
+            raise ArtifactLockedError(
+                f"Revision ledger {self._ledger_ref.uri} is locked (scope={res.scope_id!r})",
+                ref=self._ledger_ref,
+                scope_id=res.scope_id,
+                reason=res.reason,
+                unlock_hint=res.unlock_hint,
+            )
+        if isinstance(res, Redacted):
+            raise ArtifactRedactedError(
+                f"Revision ledger {self._ledger_ref.uri} is redacted (scope={res.scope_id!r})",
+                ref=self._ledger_ref,
+                scope_id=res.scope_id,
+                reason=res.reason,
+            )
         if not isinstance(res, Readable):
             raise StorageError(
                 f"Revision ledger {self._ledger_ref.uri} is not readable by current viewer"
@@ -1989,11 +2102,8 @@ class StoreBackedChangeSetProvider:
         return [dict(r) for r in revs if isinstance(r, Mapping)], res.version_token
 
     def _load_ledger(self) -> list[dict[str, Any]]:
-        try:
-            revs, _version = self._load_ledger_with_version()
-            return revs
-        except Exception:
-            return []
+        revs, _version = self._load_ledger_with_version()
+        return revs
 
     def _save_ledger(self, revisions: list[dict[str, Any]], *, expected_version: str | None = None) -> None:
         eff_expected = CREATE_IF_ABSENT if expected_version is None else expected_version
@@ -2228,6 +2338,49 @@ class StoreBackedChangeSetProvider:
 # ---------------------------------------------------------------------------
 
 
+def resolve_lease_provider(
+    repo_root: Path | str,
+    *,
+    provider_id: str | None = None,
+    config: Mapping[str, Any] | None = None,
+) -> LeaseProvider:
+    """Resolve the active :class:`LeaseProvider`, invoking plugin hooks only when enabled.
+
+    Default ``git_plain`` repositories never import ``cns_extensions`` or scan
+    ``importlib.metadata.entry_points()``.
+    """
+    root = Path(repo_root).expanduser().resolve()
+    ext_cfg = config.get("extensions") if isinstance(config, Mapping) else None
+    ext_enabled = bool(isinstance(ext_cfg, Mapping) and ext_cfg.get("enabled") is True)
+    clean_pid = str(provider_id or "").strip()
+    if ext_enabled and (clean_pid not in ("", "git_plain") or (isinstance(ext_cfg, Mapping) and ext_cfg.get("lease_plugins"))):
+        try:
+            if __package__:
+                from . import cns_extensions as _ext_mod
+            else:
+                import cns_extensions as _ext_mod  # type: ignore[no-redef]
+            accepted, _rejections = _ext_mod.invoke_lease_provider_hooks(
+                context={"repo_root": str(root), "provider_id": clean_pid},
+                repo_root=root,
+            )
+            if clean_pid and clean_pid in accepted:
+                entry = accepted[clean_pid]
+                prov = entry.get("provider")
+                factory = entry.get("factory")
+                if callable(factory):
+                    try:
+                        return factory(repo_root=root, config=dict(config or {}))
+                    except TypeError:
+                        return factory(dict(config or {}))
+                if prov is not None:
+                    return prov
+            elif clean_pid and clean_pid not in ("", "git_plain"):
+                raise LeaseError(f"Lease provider plugin {clean_pid!r} is not registered or failed validation")
+        except ImportError as exc:
+            raise LeaseError(f"extensions.lease_plugins requires cns_extensions: {exc}") from exc
+    return GitPlainLeaseProvider(root)
+
+
 def default_workspace_capabilities(supports_worktrees: bool) -> WorkspaceCapabilities:
     """Construct a :class:`WorkspaceCapabilities` descriptor for Git vs non-Git mounts."""
     flag = bool(supports_worktrees)
@@ -2287,6 +2440,7 @@ __all__ = [
     "parse_scoped_ref_pattern",
     "pattern_matches_ref",
     "refs_overlap",
+    "resolve_lease_provider",
     "scoped_paths_overlap",
     "validate_ref_pattern",
 ]
