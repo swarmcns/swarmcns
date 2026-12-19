@@ -1117,9 +1117,103 @@ def _compute_card_trust(
     return (tier, author, canonical_sha, approved_locally)
 
 
+def _is_discoverable_epic_dir(cand: Path) -> bool:
+    """Return True when ``cand`` has a non-symlink ``_cns``/``_eos`` dir with EPIC.md, work/, or STATE.md."""
+    try:
+        if cand.is_symlink() or not cand.is_dir():
+            return False
+    except OSError:
+        return False
+    for m in ("_cns", "_eos"):
+        meta = cand / m
+        try:
+            if meta.is_symlink() or not meta.is_dir():
+                continue
+            ep_md = meta / "EPIC.md"
+            st_md = meta / "STATE.md"
+            if (
+                ep_md.is_file()
+                or ep_md.is_symlink()
+                or (meta / "work").is_dir()
+                or st_md.is_file()
+                or st_md.is_symlink()
+            ):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _discover_repo_epics(repo_root: Path, *, include_configured_streams: bool = True) -> list[epic_mod.Epic]:
     epics: list[epic_mod.Epic] = []
     seen: set[Path] = set()
+    repo_res = repo_root.resolve()
+
+    def _add_ep(cand: Path) -> None:
+        try:
+            res = cand.resolve()
+        except OSError:
+            return
+        if res in seen or not _is_discoverable_epic_dir(res):
+            return
+        try:
+            ep_obj = epic_mod.load_epic(res)
+            seen.add(res)
+            epics.append(ep_obj)
+        except epic_mod.CnsError:
+            pass
+
+    def _walk_epics(
+        base_dir: Path,
+        *,
+        max_depth: int = 4,
+        skip_examples: bool = True,
+        skip_local_dotdirs: bool = False,
+    ) -> None:
+        try:
+            if base_dir.is_symlink() or not base_dir.is_dir():
+                return
+            res_base = base_dir.resolve()
+            if not res_base.is_relative_to(repo_res):
+                return
+        except OSError:
+            return
+        skip_dirs = set(cns_board._SCAN_SKIP_DIRS)
+        if skip_examples:
+            skip_dirs.add("examples")
+        if skip_local_dotdirs:
+            skip_dirs.update((".cns-local", ".eos-local"))
+        base_depth = len(res_base.parts)
+        for dirpath, dirnames, _filenames in os.walk(res_base, followlinks=False):
+            cur = Path(dirpath)
+            try:
+                res_cur = cur.resolve()
+            except OSError:
+                dirnames[:] = []
+                continue
+            if not res_cur.is_relative_to(repo_res):
+                dirnames[:] = []
+                continue
+            if res_cur != repo_res and (res_cur / ".git").exists():
+                dirnames[:] = []
+                continue
+            if res_cur != repo_res and _is_discoverable_epic_dir(res_cur):
+                _add_ep(res_cur)
+                dirnames[:] = [
+                    d
+                    for d in sorted(dirnames)
+                    if d not in skip_dirs and d not in ("_cns", "_eos") and not (cur / d).is_symlink()
+                ]
+                continue
+            if len(res_cur.parts) - base_depth >= max_depth:
+                dirnames[:] = []
+                continue
+            dirnames[:] = [
+                d
+                for d in sorted(dirnames)
+                if d not in skip_dirs and not (cur / d).is_symlink()
+            ]
+
     if (repo_root / "_cns" / "work").is_dir() or (repo_root / "_eos" / "work").is_dir():
         root_ep = epic_mod.load_epic(repo_root)
         seen.add(root_ep.root.resolve())
@@ -1129,19 +1223,64 @@ def _discover_repo_epics(repo_root: Path, *, include_configured_streams: bool = 
         if resolved not in seen:
             seen.add(resolved)
             epics.append(ep)
+    for base in cns_board._active_card_search_roots(repo_res):
+        if base != repo_res and _is_discoverable_epic_dir(base):
+            _add_ep(base)
+        elif base.is_dir() and base.is_relative_to(repo_res):
+            _walk_epics(
+                base,
+                max_depth=4,
+                skip_examples=True,
+                skip_local_dotdirs=(base == repo_res),
+            )
     if include_configured_streams:
         try:
             all_streams = cns_privacy._load_all_configured_streams(repo_root)
             policy = cns_privacy.load_privacy_policy(repo_root)
             for ep_dir in cns_privacy._discover_epic_dirs_for_privacy(repo_root, all_streams, policy):
-                resolved = ep_dir.resolve()
-                if resolved not in seen and any((resolved / m / "EPIC.md").is_file() and (resolved / m / "work").is_dir() for m in ("_cns", "_eos")):
+                _add_ep(ep_dir)
+            for st in all_streams:
+                if not isinstance(st, dict):
+                    continue
+                kind = str(st.get("kind") or "epics_dir")
+                try:
+                    max_depth = int(st.get("max_depth", 4) or 4)
+                except (TypeError, ValueError):
+                    max_depth = 4
+                for rel_p in cns_privacy._stream_paths(st, repo_root):
+                    raw_cand = repo_root / str(rel_p)
                     try:
-                        ep_obj = epic_mod.load_epic(resolved)
-                        seen.add(resolved)
-                        epics.append(ep_obj)
-                    except epic_mod.CnsError:
-                        pass
+                        if raw_cand.is_symlink():
+                            continue
+                        cand = raw_cand.resolve()
+                    except OSError:
+                        continue
+                    if not cand.is_relative_to(repo_res):
+                        continue
+                    if cand != repo_res and _is_discoverable_epic_dir(cand):
+                        _add_ep(cand)
+                    elif cand.is_dir() and kind in ("epics_dir", "cns_epics", "epics_list"):
+                        _walk_epics(
+                            cand,
+                            max_depth=max_depth,
+                            skip_examples=("examples" not in Path(str(rel_p)).parts),
+                            skip_local_dotdirs=(cand == repo_res),
+                        )
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            mnt_ok, mnt_roots = _load_mount_scope_roots(repo_root)
+            if mnt_ok:
+                for mr, _m_sc in mnt_roots:
+                    if mr != repo_res and _is_discoverable_epic_dir(mr):
+                        _add_ep(mr)
+                    elif mr.is_dir() and mr.is_relative_to(repo_res):
+                        _walk_epics(
+                            mr,
+                            max_depth=4,
+                            skip_examples=True,
+                            skip_local_dotdirs=(mr == repo_res),
+                        )
         except Exception:  # noqa: BLE001
             pass
     return epics
@@ -3046,17 +3185,22 @@ def _epic_scope_info(
     )
     ep_fm: dict[str, Any] = {}
     ep_md: Path | None = None
+    symlink_check_cands: list[Path] = []
+    if hasattr(ep_or_root, "eos"):
+        symlink_check_cands.append(ep_or_root.eos / "EPIC.md")
+    symlink_check_cands.extend(
+        (ep_root / "_cns" / "EPIC.md", ep_root / "_eos" / "EPIC.md", ep_root / "EPIC.md")
+    )
+    for sc_cand in symlink_check_cands:
+        if sc_cand.is_symlink():
+            return (True, cs.SCOPE_LOCAL_PRIVATE)
     if hasattr(ep_or_root, "eos"):
         cand = ep_or_root.eos / "EPIC.md"
-        if cand.is_symlink():
-            return (True, cs.SCOPE_LOCAL_PRIVATE)
         if cand.is_file():
             ep_md = cand
     else:
         for meta_dir in ("_cns", "_eos"):
             cand = ep_root / meta_dir / "EPIC.md"
-            if cand.is_symlink():
-                return (True, cs.SCOPE_LOCAL_PRIVATE)
             if cand.is_file():
                 ep_md = cand
                 break

@@ -3188,6 +3188,193 @@ def _collect_autopilot_private_scope(
     return priv_epics, priv_rels, private_card_uids, priv_only_cids
 
 
+def _is_discoverable_epic_dir(cand: Path) -> bool:
+    """Return True when ``cand`` has a non-symlink ``_cns``/``_eos`` dir with EPIC.md, work/, or STATE.md."""
+    try:
+        if cand.is_symlink() or not cand.is_dir():
+            return False
+    except OSError:
+        return False
+    for m in ("_cns", "_eos"):
+        meta = cand / m
+        try:
+            if meta.is_symlink() or not meta.is_dir():
+                continue
+            ep_md = meta / "EPIC.md"
+            st_md = meta / "STATE.md"
+            if (
+                ep_md.is_file()
+                or ep_md.is_symlink()
+                or (meta / "work").is_dir()
+                or st_md.is_file()
+                or st_md.is_symlink()
+            ):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _discover_extra_epics_for_scope(
+    resolved_root: Path,
+    eff_epic_mod: Any,
+    *,
+    seen_roots: set[Path],
+    cfg_streams: list[dict[str, Any]] | None = None,
+    mount_scope_roots: list[tuple[Path, str]] | None = None,
+    mount_scope_ok: bool = True,
+    extra_rel_paths: list[str] | None = None,
+) -> list[Any]:
+    """Discover work-only, absent-EPIC.md, and dangling-symlink-EPIC.md epics in streams/mounts/private roots."""
+    extras: list[Any] = []
+    skip_base = set(cns_board._SCAN_SKIP_DIRS)
+
+    def _add_ep(cand: Path) -> None:
+        try:
+            res_c = cand.resolve()
+        except OSError:
+            return
+        if res_c in seen_roots or not res_c.is_relative_to(resolved_root):
+            return
+        if not _is_discoverable_epic_dir(res_c):
+            return
+        try:
+            extras.append(eff_epic_mod.load_epic(res_c))
+            seen_roots.add(res_c)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _walk_epics(
+        base_dir: Path,
+        *,
+        max_depth: int = 4,
+        skip_examples: bool = True,
+        skip_local_dotdirs: bool = False,
+    ) -> None:
+        try:
+            if base_dir.is_symlink() or not base_dir.is_dir():
+                return
+            res_base = base_dir.resolve()
+            if not res_base.is_relative_to(resolved_root):
+                return
+        except OSError:
+            return
+        skip_dirs = set(skip_base)
+        if skip_examples:
+            skip_dirs.add("examples")
+        if skip_local_dotdirs:
+            skip_dirs.update((".cns-local", ".eos-local"))
+        base_depth = len(res_base.parts)
+        for dirpath, dirnames, _filenames in os.walk(res_base, followlinks=False):
+            cur = Path(dirpath)
+            try:
+                res_cur = cur.resolve()
+            except OSError:
+                dirnames[:] = []
+                continue
+            if not res_cur.is_relative_to(resolved_root):
+                dirnames[:] = []
+                continue
+            if res_cur != resolved_root and (res_cur / ".git").exists():
+                dirnames[:] = []
+                continue
+            if res_cur != resolved_root and _is_discoverable_epic_dir(res_cur):
+                _add_ep(res_cur)
+                dirnames[:] = [
+                    d
+                    for d in sorted(dirnames)
+                    if d not in skip_dirs and d not in ("_cns", "_eos") and not (cur / d).is_symlink()
+                ]
+                continue
+            if len(res_cur.parts) - base_depth >= max_depth:
+                dirnames[:] = []
+                continue
+            dirnames[:] = [
+                d
+                for d in sorted(dirnames)
+                if d not in skip_dirs and not (cur / d).is_symlink()
+            ]
+
+    for base in cns_board._active_card_search_roots(resolved_root):
+        if base != resolved_root and _is_discoverable_epic_dir(base):
+            _add_ep(base)
+        elif base.is_dir() and base.is_relative_to(resolved_root):
+            _walk_epics(
+                base,
+                max_depth=4,
+                skip_examples=True,
+                skip_local_dotdirs=(base == resolved_root),
+            )
+
+    for rel_p in extra_rel_paths or ():
+        raw_base = resolved_root / rel_p
+        try:
+            if raw_base.is_symlink() or not raw_base.is_dir():
+                continue
+            base_dir = raw_base.resolve()
+        except OSError:
+            continue
+        if not base_dir.is_relative_to(resolved_root):
+            continue
+        if base_dir != resolved_root and _is_discoverable_epic_dir(base_dir):
+            _add_ep(base_dir)
+        else:
+            _walk_epics(
+                base_dir,
+                max_depth=6,
+                skip_examples=("examples" not in Path(rel_p).parts),
+                skip_local_dotdirs=(base_dir == resolved_root),
+            )
+
+    for st in cfg_streams or ():
+        if not isinstance(st, dict):
+            continue
+        kind = str(st.get("kind") or "epics_dir")
+        try:
+            max_depth = int(st.get("max_depth", 4) or 4)
+        except (TypeError, ValueError):
+            max_depth = 4
+        for rel_p in cns_privacy._stream_paths(st, resolved_root):
+            raw_cand = resolved_root / str(rel_p)
+            try:
+                if raw_cand.is_symlink():
+                    continue
+                cand = raw_cand.resolve()
+            except OSError:
+                continue
+            if not cand.is_relative_to(resolved_root):
+                continue
+            if cand != resolved_root and _is_discoverable_epic_dir(cand):
+                _add_ep(cand)
+            elif cand.is_dir() and kind in ("epics_dir", "cns_epics", "epics_list"):
+                _walk_epics(
+                    cand,
+                    max_depth=max_depth,
+                    skip_examples=("examples" not in Path(str(rel_p)).parts),
+                    skip_local_dotdirs=(cand == resolved_root),
+                )
+
+    if mount_scope_ok and mount_scope_roots:
+        for mr, _m_sc in mount_scope_roots:
+            try:
+                mr_res = mr.resolve()
+            except OSError:
+                continue
+            if not mr_res.is_relative_to(resolved_root):
+                continue
+            if mr_res != resolved_root and _is_discoverable_epic_dir(mr_res):
+                _add_ep(mr_res)
+            elif mr_res.is_dir():
+                _walk_epics(
+                    mr_res,
+                    max_depth=4,
+                    skip_examples=True,
+                    skip_local_dotdirs=(mr_res == resolved_root),
+                )
+
+    return extras
+
+
 def _collect_autopilot_scope_index(
     repo_root: Path,
     epic_mod: Any | None = None,
@@ -3337,58 +3524,42 @@ def _collect_autopilot_scope_index(
                 norm_e = cns_board.normalize_owned_path(extra)
                 if norm_e and norm_e not in scan_rels:
                     scan_rels.append(norm_e)
-        for rel_p in scan_rels:
-            base_dir = (resolved_root / rel_p).resolve()
-            if not base_dir.is_dir():
-                continue
-            cands = (
-                [base_dir]
-                if ((base_dir / "_cns" / "work").is_dir() or (base_dir / "_eos" / "work").is_dir())
-                else []
+        epics.extend(
+            _discover_extra_epics_for_scope(
+                resolved_root,
+                eff_epic_mod,
+                seen_roots=seen_roots,
+                cfg_streams=cfg_streams,
+                mount_scope_roots=mount_scope_roots,
+                mount_scope_ok=mnt_ok,
+                extra_rel_paths=scan_rels,
             )
-            if not cands:
-                try:
-                    cands = [
-                        p.parent.parent
-                        for pat in ("_cns/work", "_eos/work")
-                        for p in base_dir.rglob(pat)
-                        if p.is_dir()
-                    ]
-                except OSError:
-                    cands = []
-            for cand_dir in cands:
-                try:
-                    res_c = cand_dir.resolve()
-                    if res_c not in seen_roots and res_c.is_relative_to(resolved_root):
-                        epics.append(eff_epic_mod.load_epic(res_c))
-                        seen_roots.add(res_c)
-                except Exception:  # noqa: BLE001
-                    continue
+        )
         for ep in epics:
             ep_res = ep.root.resolve()
             meta_dir = getattr(ep, "meta_dir", ep.root)
+            ep_md_cands = (
+                meta_dir / "EPIC.md",
+                ep.root / "_cns" / "EPIC.md",
+                ep.root / "_eos" / "EPIC.md",
+                ep.root / "EPIC.md",
+            )
+            ep_md_symlink = any(cand.is_symlink() for cand in ep_md_cands)
             ep_md = next(
-                (
-                    cand
-                    for cand in (meta_dir / "EPIC.md", ep.root / "EPIC.md")
-                    if cand.exists() or cand.is_symlink()
-                ),
+                (cand for cand in ep_md_cands if cand.exists() or cand.is_symlink()),
                 None,
             )
             ep_meta: dict[str, Any] = {}
-            ep_md_failed = False
-            if ep_md is not None:
-                if ep_md.is_symlink():
-                    ep_md_failed = True
-                else:
-                    try:
-                        parsed_ep, _ = cns_privacy._split_card_front_matter(ep_md)
-                        if isinstance(parsed_ep, dict):
-                            ep_meta = parsed_ep
-                        else:
-                            ep_md_failed = True
-                    except Exception:  # noqa: BLE001
+            ep_md_failed = ep_md_symlink
+            if ep_md is not None and not ep_md_failed:
+                try:
+                    parsed_ep, _ = cns_privacy._split_card_front_matter(ep_md)
+                    if isinstance(parsed_ep, dict):
+                        ep_meta = parsed_ep
+                    else:
                         ep_md_failed = True
+                except Exception:  # noqa: BLE001
+                    ep_md_failed = True
             ep_is_lp, ep_scope = _resolve_epic_stream_scope(
                 resolved_root,
                 ep.root,
@@ -4186,15 +4357,18 @@ def _load_mount_scope_roots(repo_root: Path) -> tuple[bool, list[tuple[Path, str
     rr_res = repo_root.resolve()
     out: list[tuple[Path, str]] = []
     storage_cfg = cfg_doc.get("storage")
-    if isinstance(storage_cfg, dict):
-        raw_def_sc = str(storage_cfg.get("default_scope") or "").strip()
-        if raw_def_sc:
-            try:
-                norm_def_sc = cs.validate_scope_id(raw_def_sc)
-            except Exception:  # noqa: BLE001
-                return False, []
-            if norm_def_sc != cs.SCOPE_PUBLIC:
-                out.append((rr_res, norm_def_sc))
+    if not isinstance(storage_cfg, dict):
+        return True, []
+    raw_def_sc = str(storage_cfg.get("default_scope") or "").strip()
+    if raw_def_sc:
+        try:
+            norm_def_sc = cs.validate_scope_id(raw_def_sc)
+        except Exception:  # noqa: BLE001
+            return False, []
+        if norm_def_sc != cs.SCOPE_PUBLIC:
+            out.append((rr_res, norm_def_sc))
+    if not storage_cfg.get("mounts"):
+        return True, out
     try:
         mounts_cfg = cns_config.load_storage_mounts_config(cfg_doc, repo_root=rr_res)
     except Exception:  # noqa: BLE001 — fail closed on invalid storage.mounts config
@@ -4746,7 +4920,6 @@ def _filter_quarantined_cards_for_viewer(
         policy = cns_privacy.load_privacy_policy(repo_root)
         cfg_streams = cns_privacy._load_all_configured_streams(repo_root)
         epics = list(em._iter_repo_epics_for_board(repo_root))
-        ep_by_name = {ep.name: ep for ep in epics}
         repo_res = repo_root.resolve()
         sc_ok, sidecar_map = _load_merged_sidecar_scope_map(repo_res)
         if not sc_ok:
@@ -4754,6 +4927,18 @@ def _filter_quarantined_cards_for_viewer(
         mnt_ok, mount_scope_roots = _load_mount_scope_roots(repo_res)
         if not mnt_ok:
             return []
+        seen_ep_roots = {ep.root.resolve() for ep in epics}
+        epics.extend(
+            _discover_extra_epics_for_scope(
+                repo_res,
+                em,
+                seen_roots=seen_ep_roots,
+                cfg_streams=cfg_streams,
+                mount_scope_roots=mount_scope_roots,
+                mount_scope_ok=mnt_ok,
+            )
+        )
+        ep_by_name = {ep.name: ep for ep in epics}
     except Exception:  # noqa: BLE001 — fail closed on scope resolution error
         return []
 
@@ -4792,19 +4977,18 @@ def _filter_quarantined_cards_for_viewer(
         if ep_ck not in ep_scopes_by_viewer:
             ep_meta: dict[str, Any] = {}
             meta_dir = getattr(ep, "meta_dir", ep.root)
-            ep_md_cand = next(
-                (
-                    cand
-                    for cand in (meta_dir / "EPIC.md", ep.root / "EPIC.md")
-                    if cand.is_file() or cand.is_symlink()
-                ),
-                None,
+            ep_md_cands = (
+                meta_dir / "EPIC.md",
+                ep.root / "_cns" / "EPIC.md",
+                ep.root / "_eos" / "EPIC.md",
+                ep.root / "EPIC.md",
             )
+            if any(cand.is_symlink() for cand in ep_md_cands):
+                ep_scopes_by_viewer[ep_ck] = (True, "local_private")
+                continue
+            ep_md_cand = next((cand for cand in ep_md_cands if cand.is_file()), None)
             ep_md: Path | None = None
             if ep_md_cand is not None:
-                if ep_md_cand.is_symlink():
-                    ep_scopes_by_viewer[ep_ck] = (True, "local_private")
-                    continue
                 ep_md = ep_md_cand
                 try:
                     parsed, _ = cns_privacy._split_card_front_matter(ep_md)
@@ -9671,14 +9855,82 @@ def create_live_server(
                         if not eff_viewer.can_see(doc_eff_scope):
                             return True
 
-            # Check nearest owning epic directory up to repo_root
+            # Always fold configured mount default_scope floors directly onto res_doc
+            # (even when EPIC.md is absent or the requested file does not exist).
+            mnt_ok_doc, mount_roots_doc = _load_mount_scope_roots(target_ctx.repo_root)
+            if not mnt_ok_doc:
+                if eff_viewer is None:
+                    return True
+                doc_eff_scope = _site_storage_git._more_restrictive_scope(doc_eff_scope, "local_private")
+                if not eff_viewer.can_see(doc_eff_scope):
+                    return True
+            else:
+                for mr_doc, m_scope_doc in mount_roots_doc:
+                    if res_doc == mr_doc or res_doc.is_relative_to(mr_doc):
+                        if eff_viewer is None:
+                            return True
+                        doc_eff_scope = _site_storage_git._more_restrictive_scope(doc_eff_scope, m_scope_doc)
+                        if not eff_viewer.can_see(doc_eff_scope):
+                            return True
+
+            # Check sidecar scope map (exact path + ancestor epic sidecars) up to repo_root.
             repo_res = target_ctx.repo_root.resolve()
+            sc_ok_doc = True
+            sidecar_map_doc: dict[str, str] = {}
+            if res_doc.is_relative_to(repo_res):
+                sc_ok_doc, sidecar_map_doc = _load_merged_sidecar_scope_map(repo_res)
+                if not sc_ok_doc:
+                    if eff_viewer is None:
+                        return True
+                    doc_eff_scope = _site_storage_git._more_restrictive_scope(doc_eff_scope, "local_private")
+                    if not eff_viewer.can_see(doc_eff_scope):
+                        return True
+
+            # Check owning epic directories and ancestor epic sidecars up to repo_root
             cur = res_doc if res_doc.is_dir() else res_doc.parent
+            checked_nearest_epic_md = False
             while cur.is_relative_to(repo_res):
-                epic_md = cns_config.resolve_epic_meta_dir(cur) / "EPIC.md"
-                if epic_md.is_file() or epic_md.is_symlink():
+                if sidecar_map_doc:
+                    if cur == repo_res:
+                        anc_sidecar_keys: tuple[str, ...] = ("EPIC.md", "_cns/EPIC.md", "_eos/EPIC.md")
+                    else:
+                        cur_rel = cur.relative_to(repo_res).as_posix()
+                        anc_sidecar_keys = (
+                            cur_rel,
+                            f"{cur_rel}/EPIC.md",
+                            f"{cur_rel}/_cns/EPIC.md",
+                            f"{cur_rel}/_eos/EPIC.md",
+                        )
+                    for sc_key in anc_sidecar_keys:
+                        sc_anc = _sidecar_scope_lookup(sidecar_map_doc, sc_key)
+                        if sc_anc and sc_anc != "public":
+                            if eff_viewer is None:
+                                return True
+                            doc_eff_scope = _site_storage_git._more_restrictive_scope(doc_eff_scope, sc_anc)
+                            if not eff_viewer.can_see(doc_eff_scope):
+                                return True
+                ep_md_cands = (
+                    (
+                        cns_config.resolve_epic_meta_dir(cur) / "EPIC.md",
+                        cur / "_cns" / "EPIC.md",
+                        cur / "_eos" / "EPIC.md",
+                    )
+                    if cur == repo_res
+                    else (
+                        cns_config.resolve_epic_meta_dir(cur) / "EPIC.md",
+                        cur / "_cns" / "EPIC.md",
+                        cur / "_eos" / "EPIC.md",
+                        cur / "EPIC.md",
+                    )
+                )
+                has_symlink_ep_md = any(cand.is_symlink() for cand in ep_md_cands)
+                epic_md = next((cand for cand in ep_md_cands if cand.is_file()), None)
+                is_cur_epic = has_symlink_ep_md or (epic_md is not None) or (
+                    cur != repo_res and _is_discoverable_epic_dir(cur)
+                )
+                if is_cur_epic and not checked_nearest_epic_md:
                     if (
-                        epic_md.is_symlink()
+                        has_symlink_ep_md
                         or cns_privacy.is_epic_in_private_stream(target_ctx.repo_root, cur)
                         or cns_control._is_private_epic_dir(target_ctx.repo_root, cur)
                     ):
@@ -9687,20 +9939,33 @@ def create_live_server(
                         doc_eff_scope = _site_storage_git._more_restrictive_scope(doc_eff_scope, "local_private")
                         if not eff_viewer.can_see(doc_eff_scope):
                             return True
-                    else:
+                    elif epic_md is not None:
                         ep_fm, _ = cns_privacy._split_card_front_matter(epic_md)
-                        ep_is_priv_doc, ep_scope = _resolve_epic_stream_scope(
-                            target_ctx.repo_root, cur, ep_fm, configured_streams=cfg_streams
-                        )
-                        if ep_is_priv_doc or ep_scope != "public":
+                        if not isinstance(ep_fm, dict):
                             if eff_viewer is None:
                                 return True
-                            if ep_is_priv_doc:
-                                ep_scope = "local_private"
-                            doc_eff_scope = _site_storage_git._more_restrictive_scope(doc_eff_scope, ep_scope)
+                            doc_eff_scope = _site_storage_git._more_restrictive_scope(doc_eff_scope, "local_private")
                             if not eff_viewer.can_see(doc_eff_scope):
                                 return True
-                    break
+                        else:
+                            ep_is_priv_doc, ep_scope = _resolve_epic_stream_scope(
+                                target_ctx.repo_root,
+                                cur,
+                                ep_fm,
+                                configured_streams=cfg_streams,
+                                mount_scope_roots=mount_roots_doc,
+                                mount_scope_ok=mnt_ok_doc,
+                            )
+                            if ep_is_priv_doc or ep_scope != "public":
+                                if eff_viewer is None:
+                                    return True
+                                if ep_is_priv_doc:
+                                    ep_scope = "local_private"
+                                doc_eff_scope = _site_storage_git._more_restrictive_scope(doc_eff_scope, ep_scope)
+                                if not eff_viewer.can_see(doc_eff_scope):
+                                    return True
+                    if has_symlink_ep_md or epic_md is not None:
+                        checked_nearest_epic_md = True
                 if cur == repo_res:
                     break
                 cur = cur.parent
@@ -9750,20 +10015,14 @@ def create_live_server(
                     if not eff_viewer.can_see(doc_eff_scope):
                         return True
 
+            if res_doc.is_relative_to(repo_res) and sidecar_map_doc:
+                rel_posix = res_doc.relative_to(repo_res).as_posix()
+                sc_rec = _sidecar_scope_lookup(sidecar_map_doc, rel_posix)
+                if sc_rec and sc_rec != "public":
+                    if eff_viewer is None:
+                        return True
+                    doc_eff_scope = _site_storage_git._more_restrictive_scope(doc_eff_scope, sc_rec)
             if eff_viewer is not None:
-                if res_doc.is_relative_to(repo_res):
-                    sc_ok_doc, sidecar_map_doc = _load_merged_sidecar_scope_map(repo_res)
-                    if not sc_ok_doc:
-                        doc_eff_scope = _site_storage_git._more_restrictive_scope(
-                            doc_eff_scope, "local_private"
-                        )
-                    elif sidecar_map_doc:
-                        rel_posix = res_doc.relative_to(repo_res).as_posix()
-                        sc_rec = _sidecar_scope_lookup(sidecar_map_doc, rel_posix)
-                        if sc_rec:
-                            doc_eff_scope = _site_storage_git._more_restrictive_scope(
-                                doc_eff_scope, sc_rec
-                            )
                 return not eff_viewer.can_see(doc_eff_scope)
         except Exception:  # noqa: BLE001 — fail closed on privacy config/parse errors
             return True
