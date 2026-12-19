@@ -218,8 +218,12 @@ def _resolve_repo_root(repo_root: Path | str) -> Path:
     return raw.resolve()
 
 
-def _assert_safe_eos_local_file(root: Path, filename: str) -> Path:
-    local_dir = cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local")
+def _assert_safe_eos_local_file(root: Path, filename: str, *, state_dirname: str | None = None) -> Path:
+    local_dir = (
+        root / state_dirname
+        if state_dirname is not None
+        else cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local")
+    )
     try:
         cns_privacy._validate_no_symlink_components(root, Path(local_dir.name) / filename, label=filename)
     except cns_privacy.PrivacyPolicyError as exc:
@@ -425,8 +429,13 @@ def _check_payload_scrubbed(subject: str, body: str) -> tuple[bool, list[str]]:
 
 
 def _load_local_bridge_raw(root: Path) -> dict[str, Any]:
-    path = _assert_safe_eos_local_file(root, "inbox_bridge.yaml")
-    if not path.is_file():
+    path: Path | None = None
+    for dirname in (".cns-local", ".eos-local"):
+        cand = _assert_safe_eos_local_file(root, "inbox_bridge.yaml", state_dirname=dirname)
+        if cand.is_file():
+            path = cand
+            break
+    if path is None:
         return {}
     if os.name != "nt":
         mode_bits = stat.S_IMODE(path.stat().st_mode)

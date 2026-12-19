@@ -786,6 +786,7 @@ def _collect_rewind_attempts(
     private_card_uids: set[str],
     store: Any = None,
     viewer: Any = None,
+    _allow_local_operational_read: bool = False,
 ) -> list[dict[str, Any]]:
     cs = _storage_spi()
     if viewer is not None:
@@ -857,7 +858,11 @@ def _collect_rewind_attempts(
             for entry in sorted(card_dir.glob("epoch_*.json")):
                 if entry.is_symlink() or not entry.is_file():
                     continue
-                read_viewer = cs.ViewerContext.local_cli() if store is None else eff_viewer
+                read_viewer = (
+                    cs.ViewerContext.local_cli()
+                    if (store is None and _allow_local_operational_read)
+                    else eff_viewer
+                )
                 try:
                     data = json.loads(_read_text_spi(entry, repo_root=repo_root, store=store, viewer=read_viewer))
                 except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
@@ -897,6 +902,7 @@ def _collect_finops_totals(
     private_card_uids: set[str],
     store: Any = None,
     viewer: Any = None,
+    _allow_local_operational_read: bool = False,
 ) -> dict[str, Any]:
     cs = _storage_spi()
     if viewer is not None:
@@ -940,7 +946,11 @@ def _collect_finops_totals(
         ledger_path = cns_config.resolve_repo_state_dir(repo_root, ".cns-local", ".eos-local") / "usage_ledger.json"
         if not ledger_path.is_file() or ledger_path.is_symlink():
             return totals
-        read_viewer = cs.ViewerContext.local_cli() if store is None else eff_viewer
+        read_viewer = (
+            cs.ViewerContext.local_cli()
+            if (store is None and _allow_local_operational_read)
+            else eff_viewer
+        )
         try:
             raw = json.loads(_read_text_spi(ledger_path, repo_root=repo_root, store=store, viewer=read_viewer))
         except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
@@ -1001,6 +1011,8 @@ def extract_merged_pr_lessons(
     """Extract ``$0`` merged-PR, fix/revert commit, and rewind negative-memory lessons."""
     cs = _storage_spi()
     resolved_root = _resolve_repo_root(repo_root)
+    caller_store = store
+    caller_viewer = viewer
     store = store if store is not None else cs.StoreRegistry.for_repo(resolved_root).get_provider()
     eff_days = _validate_days(days)
     now = _validate_now_epoch(now_epoch)
@@ -1035,8 +1047,9 @@ def extract_merged_pr_lessons(
             exclude_private=bool(exclude_private),
             private_epic_ids=private_epic_ids,
             private_card_uids=private_card_uids,
-            store=store,
+            store=caller_store,
             viewer=eff_viewer,
+            _allow_local_operational_read=(caller_store is None and caller_viewer is None),
         )
     commits = _collect_git_commits(
         resolved_root,
@@ -1179,6 +1192,8 @@ def build_weekly_digest(
     """Build a ``$0`` deterministic weekly maintainer digest strictly honoring ``PRIV-06``."""
     cs = _storage_spi()
     resolved_root = _resolve_repo_root(repo_root)
+    caller_store = store
+    caller_viewer = viewer
     store = store if store is not None else cs.StoreRegistry.for_repo(resolved_root).get_provider()
     eff_days = _validate_days(days)
     now = _validate_now_epoch(now_epoch)
@@ -1225,8 +1240,9 @@ def build_weekly_digest(
         exclude_private=bool(exclude_private),
         private_epic_ids=private_epic_ids,
         private_card_uids=private_card_uids,
-        store=store,
+        store=caller_store,
         viewer=eff_viewer,
+        _allow_local_operational_read=(caller_store is None and caller_viewer is None),
     )
     lessons_res = extract_merged_pr_lessons(
         resolved_root,
@@ -1243,8 +1259,9 @@ def build_weekly_digest(
         exclude_private=bool(exclude_private),
         private_epic_ids=private_epic_ids,
         private_card_uids=private_card_uids,
-        store=store,
+        store=caller_store,
         viewer=eff_viewer,
+        _allow_local_operational_read=(caller_store is None and caller_viewer is None),
     )
 
     digest: dict[str, Any] = {
@@ -1961,6 +1978,8 @@ def build_strategy_digest(
     """Build a pull-based, bounded-token ``$0`` strategy digest strictly honoring ``PRIV-06``."""
     cs = _storage_spi()
     resolved_root = _resolve_repo_root(repo_root)
+    caller_store = store
+    caller_viewer = viewer
     store = store if store is not None else cs.StoreRegistry.for_repo(resolved_root).get_provider()
     eff_days = _validate_days(days)
     eff_lines, eff_tokens = _validate_strategy_budgets(max_lines, max_tokens)
@@ -2017,8 +2036,9 @@ def build_strategy_digest(
         exclude_private=bool(exclude_private),
         private_epic_ids=private_epic_ids,
         private_card_uids=private_card_uids,
-        store=store,
+        store=caller_store,
         viewer=eff_viewer,
+        _allow_local_operational_read=(caller_store is None and caller_viewer is None),
     )
     negative_memory = [*rewind_lessons, *card_lessons]
     open_followons = _collect_open_followons(

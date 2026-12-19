@@ -420,6 +420,10 @@ def mark_card_review_status(
     """
     cs = _storage_spi()
     is_ref = isinstance(card_path, cs.ObjRef)
+    if not is_ref:
+        pre_link = Path(card_path)
+        if os.path.islink(str(pre_link)) or pre_link.is_symlink():
+            raise ReviewError(f"Refusing symlinked card path: {pre_link}")
     provider, ref = _resolve_store_and_ref(
         card_path,
         store=store,
@@ -429,8 +433,6 @@ def mark_card_review_status(
     is_posix = bool(provider.capabilities().posix_path_backed) and not is_ref
     if is_posix:
         pre_path = Path(card_path)
-        if os.path.islink(str(pre_path)) or pre_path.is_symlink():
-            raise ReviewError(f"Refusing symlinked card path: {pre_path}")
         if not pre_path.is_file():
             raise FileNotFoundError(f"Card or note file does not exist: {pre_path}")
         path = pre_path

@@ -878,6 +878,7 @@ def run_housekeep(
     """Run SwarmCNS self-housekeeping (defaults to safe non-mutating report mode)."""
     root = _resolve_repo_root(repo_root, store=store)
     cns_storage = _import_sibling("cns_storage")
+    caller_store = store
     store = store if store is not None else cns_storage.StoreRegistry.for_repo(root).get_provider()
     is_non_posix = not store.capabilities().posix_path_backed
     if viewer is None:
@@ -926,7 +927,7 @@ def run_housekeep(
     # Step 1: Fast cooldown / periodic interval pre-check (read-only unlocked read — never creates .cns-local/housekeep.lock!)
     # Internal runner metadata (.cns-local/housekeep_state.json) holds only timestamps/counts (zero private card content).
     # Pass caller's viewer straight through whenever an explicit store is supplied so Locked/Redacted fails closed.
-    state_viewer = eff_viewer if store is not None else cns_storage.ViewerContext.local_cli()
+    state_viewer = eff_viewer if caller_store is not None else cns_storage.ViewerContext.local_cli()
     state = _read_housekeep_state_unlocked(root, store=store, viewer=state_viewer)
 
     last_run_epoch = state.get("last_run_epoch")
@@ -1412,7 +1413,7 @@ def run_housekeep(
         root,
         exclude_private=bool(exclude_private),
         viewer=eff_viewer,
-        store=store,
+        store=caller_store,
     )
     max_cards = int(hk_cfg["max_auto_cards_per_run"])
     tier2_evaluated: list[dict[str, Any]] = []
