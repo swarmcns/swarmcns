@@ -790,6 +790,9 @@ def compile_replay_bundle(
     )
 
     resolved_root = Path(repo_root).expanduser().resolve()
+    import cns_storage_git as _cs_git_rp  # noqa: PLC0415
+
+    sc_ok, sidecar_map = cns_site._load_merged_sidecar_scope_map(resolved_root)
     policy = cns_privacy.load_privacy_policy(resolved_root)
     configured_streams = cns_privacy._load_all_configured_streams(resolved_root)
 
@@ -945,6 +948,20 @@ def compile_replay_bundle(
                 ep_scope_id = st_scope_raw
             elif ep_scope_id == "repo_private" and st_scope_raw.lower() not in ("public", "repo_private"):
                 ep_scope_id = st_scope_raw
+        if not sc_ok:
+            ep_scope_id = _cs_git_rp._more_restrictive_scope(ep_scope_id, "local_private")
+        elif sidecar_map:
+            for ep_sc_cand in (cns_config.resolve_epic_meta_dir(ep_dir) / "EPIC.md", ep_dir):
+                try:
+                    ep_sc_res = ep_sc_cand.resolve()
+                    if ep_sc_res.is_relative_to(resolved_root):
+                        ep_sc_val = cns_site._sidecar_scope_lookup(
+                            sidecar_map, ep_sc_res.relative_to(resolved_root).as_posix()
+                        )
+                        if ep_sc_val:
+                            ep_scope_id = _cs_git_rp._more_restrictive_scope(ep_scope_id, ep_sc_val)
+                except OSError:
+                    ep_scope_id = _cs_git_rp._more_restrictive_scope(ep_scope_id, "local_private")
         if evaluate_replay_export_filter(
             ep_vis, "card_transition", ep_mod_t, bool(include_cost), viewer=eff_viewer, scope_id=ep_scope_id
         ) != "include_event":
@@ -966,8 +983,13 @@ def compile_replay_bundle(
         for cpath in sorted(work_dir.glob("*.md")):
             if cpath.is_symlink() or not cpath.is_file():
                 continue
-            card = epic_mod.parse_card(cpath)
+            card = epic_mod.parse_card(cpath, viewer=eff_viewer)
+            cid_hint = str(getattr(card, "id", "") or cpath.stem)
             if card.error:
+                continue
+            if str(getattr(card, "read_state", "readable") or "readable") in ("locked", "redacted"):
+                excluded_card_uids.add(f"{ep_id}/{cid_hint}")
+                excluded_card_ids.add(cid_hint)
                 continue
             cid = card.id
             uid = f"{ep_id}/{cid}"
@@ -1001,17 +1023,37 @@ def compile_replay_bundle(
             c_ops = c_cat == "ops" or c_stream == "ops" or card.stage.upper() == "CRM"
             c_stream_vis = "private" if c_priv else ("ops" if c_ops else "public")
             c_mod_t = "ops" if c_ops else "core"
+            c_attr_scope = getattr(card, "scope_id", None)
             c_scope_id = streams._derive_item_scope_id(
-                explicit_scope=card.meta.get("scope_id"),
+                explicit_scope=c_attr_scope or card.meta.get("scope_id"),
                 visibility=c_vis_raw or ("local_private" if c_is_lp else "public"),
                 is_private=c_is_lp,
             )
+            if c_attr_scope and card.meta.get("scope_id"):
+                c_scope_id = _cs_git_rp._more_restrictive_scope(
+                    c_scope_id,
+                    streams._derive_item_scope_id(
+                        explicit_scope=card.meta.get("scope_id"),
+                        visibility=c_vis_raw or ("local_private" if c_is_lp else "public"),
+                        is_private=c_is_lp,
+                    ),
+                )
+            if not sc_ok:
+                c_scope_id = _cs_git_rp._more_restrictive_scope(c_scope_id, "local_private")
+            elif sidecar_map:
+                try:
+                    cp_res = cpath.resolve()
+                    if cp_res.is_relative_to(resolved_root):
+                        c_sc_val = cns_site._sidecar_scope_lookup(
+                            sidecar_map, cp_res.relative_to(resolved_root).as_posix()
+                        )
+                        if c_sc_val:
+                            c_scope_id = _cs_git_rp._more_restrictive_scope(c_scope_id, c_sc_val)
+                except OSError:
+                    c_scope_id = _cs_git_rp._more_restrictive_scope(c_scope_id, "local_private")
             if c_is_lp and c_scope_id in ("public", "repo_private"):
                 c_scope_id = "local_private"
-            if c_scope_id == "public" and ep_scope_id != "public":
-                c_scope_id = ep_scope_id
-            elif c_scope_id == "repo_private" and ep_scope_id not in ("public", "repo_private"):
-                c_scope_id = ep_scope_id
+            c_scope_id = _cs_git_rp._more_restrictive_scope(ep_scope_id, c_scope_id)
 
             if evaluate_replay_export_filter(
                 c_stream_vis, "card_transition", c_mod_t, bool(include_cost), viewer=eff_viewer, scope_id=c_scope_id

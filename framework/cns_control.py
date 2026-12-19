@@ -6356,6 +6356,7 @@ def build_replay_artifact(
     theme: str = "auto",
     include_cost: bool = False,
     exclude_private: bool = False,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Compile a sanitized HTML build movie or SVG summary card for Dashboard download/export."""
     import cns_replay
@@ -6410,6 +6411,7 @@ def build_replay_artifact(
             epic_dirs=epic_dirs,
             include_cost=inc_cost,
             theme=theme_norm,
+            viewer=viewer,
         )
         if fmt_norm == "svg":
             content = cns_replay.render_replay_summary_svg(bundle, theme=theme_norm)

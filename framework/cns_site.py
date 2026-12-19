@@ -2917,13 +2917,229 @@ def _sanitize_kill_switch_payload(raw_ks: dict[str, Any] | None) -> dict[str, An
     }
 
 
+def _load_merged_sidecar_scope_map(repo_root: Path) -> tuple[bool, dict[str, str]]:
+    """Monotonically merge ``.eos-local/`` and ``.cns-local/`` ``storage_scopes_default.json``.
+
+    Returns ``(True, merged_map)`` when all present sidecars are regular non-symlink valid JSON
+    objects, or ``(False, {})`` on symlinked directory/file, read failure, or corrupt JSON so
+    callers fail closed.
+    """
+    import cns_storage_git as _cs_git  # noqa: PLC0415
+
+    merged: dict[str, str] = {}
+    try:
+        repo_res = repo_root.resolve()
+    except OSError:
+        return False, {}
+    for dname in (".eos-local", ".cns-local"):
+        ldir = repo_res / dname
+        if os.path.islink(str(ldir)):
+            return False, {}
+        if not ldir.is_dir():
+            continue
+        sc_p = ldir / "storage_scopes_default.json"
+        if os.path.islink(str(sc_p)):
+            return False, {}
+        if not sc_p.exists():
+            continue
+        if not sc_p.is_file():
+            return False, {}
+        try:
+            raw_bytes, _st = _cs_git._read_regular_nofollow(
+                sc_p,
+                max_bytes=16 * 1024 * 1024,
+                ref_uri=f"cns://git_plain/default/{dname}/storage_scopes_default.json",
+            )
+            decoded = json.loads(raw_bytes.decode("utf-8"))
+        except Exception:  # noqa: BLE001 — fail closed on unreadable/corrupt/symlinked sidecar
+            return False, {}
+        if not isinstance(decoded, dict):
+            return False, {}
+        raw_entries = (
+            decoded["scopes"]
+            if (
+                "scopes" in decoded
+                and isinstance(decoded.get("scopes"), dict)
+                and set(decoded.keys()) <= {"version", "scopes"}
+            )
+            else decoded
+        )
+        for k, v in raw_entries.items():
+            if not isinstance(k, str) or not k.strip():
+                return False, {}
+            try:
+                norm_v = _cs_git.normalize_scope_id(v)
+            except Exception:  # noqa: BLE001 — fail closed on invalid scope value
+                return False, {}
+            norm_k = k.replace("\\", "/").strip("/")
+            if norm_k:
+                prev = merged.get(norm_k)
+                merged[norm_k] = _cs_git._more_restrictive_scope(prev, norm_v) if prev else norm_v
+    return True, merged
+
+
+def _sidecar_scope_lookup(sidecar_map: Mapping[str, str], rel_posix: str) -> str | None:
+    """Look up ``rel_posix`` (and ``_cns/`` <-> ``_eos/`` alternate) monotonically in ``sidecar_map``."""
+    if not sidecar_map or not rel_posix:
+        return None
+    import cns_storage_git as _cs_git  # noqa: PLC0415
+
+    norm = rel_posix.replace("\\", "/").strip("/")
+    hit = sidecar_map.get(norm)
+    alt: str | None = None
+    if "/_cns/" in norm:
+        alt = sidecar_map.get(norm.replace("/_cns/", "/_eos/", 1))
+    elif "/_eos/" in norm:
+        alt = sidecar_map.get(norm.replace("/_eos/", "/_cns/", 1))
+    if hit and alt:
+        return _cs_git._more_restrictive_scope(
+            _cs_git.normalize_scope_id(hit), _cs_git.normalize_scope_id(alt)
+        )
+    raw = hit or alt
+    return _cs_git.normalize_scope_id(raw) if raw else None
+
+
+def _text_mentions_blocked_scope(
+    text: Any,
+    private_epic_names: set[str],
+    private_rel_prefixes: list[str],
+    private_card_uids: set[str],
+    private_only_card_ids: set[str],
+) -> bool:
+    s = str(text or "")
+    if not s:
+        return False
+    if _is_autopilot_ref_private(s, private_epic_names, private_rel_prefixes, block_local_dotdirs=False):
+        return True
+    for uid in private_card_uids:
+        if uid and uid in s:
+            return True
+    for cid in private_only_card_ids:
+        if cid and re.search(rf"(?<![A-Za-z0-9_-]){re.escape(cid)}(?![A-Za-z0-9_-])", s):
+            return True
+    return False
+
+
+def _blocked_chat_message_ids(
+    messages: Any,
+    private_epic_names: set[str],
+    private_rel_prefixes: list[str],
+    private_card_uids: set[str],
+    private_only_card_ids: set[str],
+) -> set[str]:
+    """Identify blocked chat message IDs, including the paired assistant reply for a blocked user turn."""
+    blocked_ids: set[str] = set()
+    drop_next_assistant = False
+    for m in messages or ():
+        if not isinstance(m, dict):
+            continue
+        mid = str(m.get("id") or "")
+        role = str(m.get("role") or "").lower()
+        txt = str(m.get("text") or "")
+        props_txt = json.dumps(m.get("proposals") or [], ensure_ascii=False) if m.get("proposals") else ""
+        hit = _text_mentions_blocked_scope(
+            txt, private_epic_names, private_rel_prefixes, private_card_uids, private_only_card_ids
+        ) or (
+            bool(props_txt)
+            and _text_mentions_blocked_scope(
+                props_txt, private_epic_names, private_rel_prefixes, private_card_uids, private_only_card_ids
+            )
+        )
+        if role == "assistant" and drop_next_assistant:
+            if mid:
+                blocked_ids.add(mid)
+            drop_next_assistant = False
+            continue
+        drop_next_assistant = False
+        if hit:
+            if mid:
+                blocked_ids.add(mid)
+            if role == "user":
+                drop_next_assistant = True
+    return blocked_ids
+
+
+def _scrub_blocked_scope_text(
+    text: Any,
+    private_epic_names: set[str],
+    private_rel_prefixes: list[str],
+    private_card_uids: set[str] | None = None,
+    private_only_card_ids: set[str] | None = None,
+) -> str:
+    s = str(text or "")
+    if not s:
+        return ""
+    for prefix in sorted({p for p in private_rel_prefixes if p}, key=len, reverse=True):
+        s = s.replace(prefix, "[redacted]")
+    for uid in sorted({u for u in (private_card_uids or ()) if u}, key=len, reverse=True):
+        s = s.replace(uid, "[redacted]")
+    for ep_name in sorted({n for n in private_epic_names if n}, key=len, reverse=True):
+        s = re.sub(rf"(?<![A-Za-z0-9_]){re.escape(ep_name)}(?![A-Za-z0-9_])", "[redacted]", s)
+    for cid in sorted({c for c in (private_only_card_ids or ()) if c}, key=len, reverse=True):
+        s = re.sub(rf"(?<![A-Za-z0-9_-]){re.escape(cid)}(?![A-Za-z0-9_-])", "[redacted]", s)
+    return s
+
+
+def _scrub_blocked_refs_in_payload(
+    payload: Any,
+    private_epic_names: set[str],
+    private_rel_prefixes: list[str],
+    private_card_uids: set[str] | None = None,
+    private_only_card_ids: set[str] | None = None,
+) -> Any:
+    if not (private_epic_names or private_rel_prefixes or private_card_uids or private_only_card_ids):
+        return payload
+    if isinstance(payload, str):
+        return _scrub_blocked_scope_text(
+            payload, private_epic_names, private_rel_prefixes, private_card_uids, private_only_card_ids
+        )
+    if isinstance(payload, list):
+        return [
+            _scrub_blocked_refs_in_payload(
+                x, private_epic_names, private_rel_prefixes, private_card_uids, private_only_card_ids
+            )
+            for x in payload
+        ]
+    if isinstance(payload, dict):
+        return {
+            k: _scrub_blocked_refs_in_payload(
+                v, private_epic_names, private_rel_prefixes, private_card_uids, private_only_card_ids
+            )
+            for k, v in payload.items()
+        }
+    return payload
+
+
 def _collect_autopilot_private_scope(
     repo_root: Path,
     epic_mod: Any | None = None,
+    *,
+    viewer: Any = None,
 ) -> tuple[set[str], list[str], set[str], set[str]]:
-    """Return ``(private_epic_names, private_rel_prefixes, private_card_uids, private_only_card_ids)``."""
+    """Return ``(blocked_epic_names, blocked_rel_prefixes, blocked_card_uids, blocked_only_card_ids)``.
+
+    When ``viewer`` is provided, only epics/cards/paths blocked for ``viewer`` (consulting both
+    ``.eos-local/`` and ``.cns-local/`` ``storage_scopes_default.json``, failing closed on
+    symlinked or corrupt sidecars) are returned.
+    """
+    import cns_storage_git as _cs_git  # noqa: PLC0415
+
     resolved_root = repo_root.expanduser().resolve()
-    priv_epics: set[str] = set(cns_control._find_configured_private_epic_names(resolved_root))
+    viewer_is_static = bool(getattr(viewer, "is_static_export", False)) if viewer is not None else False
+    viewer_sees_lp = bool(viewer is not None and not viewer_is_static and viewer.can_see("local_private"))
+    restrict_local_dotdirs = viewer is None or not viewer_sees_lp
+
+    sc_ok, sidecar_map = _load_merged_sidecar_scope_map(resolved_root)
+
+    def _is_scope_blocked(eff_scope: str) -> bool:
+        norm = _cs_git.normalize_scope_id(eff_scope)
+        if viewer is None:
+            return norm != "public"
+        if viewer_is_static and norm != "public":
+            return True
+        return not viewer.can_see(norm)
+
+    priv_epics: set[str] = set()
     priv_rels: list[str] = []
     seen_rels: set[str] = set()
 
@@ -2933,30 +3149,54 @@ def _collect_autopilot_private_scope(
             seen_rels.add(norm)
             priv_rels.append(norm)
 
-    for st in cns_privacy._load_all_configured_streams(resolved_root):
-        if not bool(st.get("private", False)):
-            continue
-        for rp in cns_privacy._stream_paths(st, resolved_root):
+    private_card_uids: set[str] = set()
+    priv_cids: set[str] = set()
+    pub_cids: set[str] = set()
+
+    if viewer is not None:
+        try:
+            bscope = streams.collect_private_board_scope(resolved_root, viewer=viewer)
+        except Exception:  # noqa: BLE001 — fail closed on scope collection error
+            bscope = {}
+        priv_epics.update(str(e).strip() for e in (bscope.get("priv_epic_names") or ()) if str(e).strip())
+        for rp in bscope.get("priv_rel_paths") or ():
             _add_rel(str(rp))
-            cand = (resolved_root / str(rp)).resolve()
-            if cns_config.has_epic_meta_dir(cand) or str(st.get("kind") or "") == "epic_stream" or cand.name.upper().startswith("EPIC_"):
-                if cand.name:
-                    priv_epics.add(cand.name)
-    for s in cns_privacy.list_private_streams(resolved_root):
-        for sp in s.get("paths") or []:
-            _add_rel(str(sp))
-        if s.get("epic_dir"):
-            _add_rel(str(s["epic_dir"]))
-            cand_ep = (resolved_root / str(s["epic_dir"])).resolve()
-            if cand_ep.name:
-                priv_epics.add(cand_ep.name)
+        private_card_uids.update(str(u).strip() for u in (bscope.get("priv_card_uids") or ()) if str(u).strip())
+        priv_cids.update(str(c).strip() for c in (bscope.get("priv_card_ids") or ()) if str(c).strip())
+
+    cfg_streams = cns_privacy._load_all_configured_streams(resolved_root)
     try:
         policy = cns_privacy.load_privacy_policy(resolved_root)
         priv_root = str(policy.get("private_storage_root") or cns_privacy.DEFAULT_PRIVATE_STORAGE_ROOT)
     except Exception:  # noqa: BLE001
+        policy = {}
         priv_root = cns_privacy.DEFAULT_PRIVATE_STORAGE_ROOT
-    for extra in (priv_root, ".cns-local/streams", ".eos-local/streams", "internal/founder-private"):
-        _add_rel(extra)
+
+    if restrict_local_dotdirs:
+        priv_epics.update(cns_control._find_configured_private_epic_names(resolved_root))
+        for st in cfg_streams:
+            if not bool(st.get("private", False)):
+                continue
+            for rp in cns_privacy._stream_paths(st, resolved_root):
+                _add_rel(str(rp))
+                cand = (resolved_root / str(rp)).resolve()
+                if (
+                    cns_config.has_epic_meta_dir(cand)
+                    or str(st.get("kind") or "") == "epic_stream"
+                    or cand.name.upper().startswith("EPIC_")
+                ):
+                    if cand.name:
+                        priv_epics.add(cand.name)
+        for s in cns_privacy.list_private_streams(resolved_root):
+            for sp in s.get("paths") or []:
+                _add_rel(str(sp))
+            if s.get("epic_dir"):
+                _add_rel(str(s["epic_dir"]))
+                cand_ep = (resolved_root / str(s["epic_dir"])).resolve()
+                if cand_ep.name:
+                    priv_epics.add(cand_ep.name)
+        for extra in (priv_root, ".cns-local/streams", ".eos-local/streams", "internal/founder-private"):
+            _add_rel(extra)
 
     eff_epic_mod = epic_mod
     if eff_epic_mod is None:
@@ -2966,9 +3206,6 @@ def _collect_autopilot_private_scope(
         except ImportError:
             eff_epic_mod = None
 
-    private_card_uids: set[str] = set()
-    priv_cids: set[str] = set()
-    pub_cids: set[str] = set()
     if eff_epic_mod is not None:
         epics: list[Any] = []
         seen_roots: set[Path] = set()
@@ -2987,11 +3224,21 @@ def _collect_autopilot_private_scope(
                     epics.append(ep)
         except Exception:  # noqa: BLE001
             pass
-        for rel_p in list(priv_rels):
+        scan_rels = list(priv_rels)
+        if restrict_local_dotdirs:
+            for extra in (priv_root, ".cns-local/streams", ".eos-local/streams", "internal/founder-private"):
+                norm_e = cns_board.normalize_owned_path(extra)
+                if norm_e and norm_e not in scan_rels:
+                    scan_rels.append(norm_e)
+        for rel_p in scan_rels:
             base_dir = (resolved_root / rel_p).resolve()
             if not base_dir.is_dir():
                 continue
-            cands = [base_dir] if ((base_dir / "_cns" / "work").is_dir() or (base_dir / "_eos" / "work").is_dir()) else []
+            cands = (
+                [base_dir]
+                if ((base_dir / "_cns" / "work").is_dir() or (base_dir / "_eos" / "work").is_dir())
+                else []
+            )
             if not cands:
                 try:
                     cands = [
@@ -3011,16 +3258,67 @@ def _collect_autopilot_private_scope(
                 except Exception:  # noqa: BLE001
                     continue
         for ep in epics:
-            ep_is_priv = cns_privacy.is_epic_in_private_stream(resolved_root, ep.root) or (
-                ep.name in priv_epics
+            ep_res = ep.root.resolve()
+            meta_dir = getattr(ep, "meta_dir", ep.root)
+            ep_md = next(
+                (
+                    cand
+                    for cand in (meta_dir / "EPIC.md", ep.root / "EPIC.md")
+                    if cand.exists() or cand.is_symlink()
+                ),
+                None,
             )
-            if ep_is_priv:
+            ep_meta: dict[str, Any] = {}
+            ep_md_failed = False
+            if ep_md is not None:
+                if ep_md.is_symlink():
+                    ep_md_failed = True
+                else:
+                    try:
+                        parsed_ep, _ = cns_privacy._split_card_front_matter(ep_md)
+                        if isinstance(parsed_ep, dict):
+                            ep_meta = parsed_ep
+                        else:
+                            ep_md_failed = True
+                    except Exception:  # noqa: BLE001
+                        ep_md_failed = True
+            ep_is_lp, ep_scope = _resolve_epic_stream_scope(
+                resolved_root, ep.root, ep_meta, configured_streams=cfg_streams
+            )
+            if ep_md_failed:
+                ep_is_lp = True
+                ep_scope = _cs_git._more_restrictive_scope(ep_scope, "local_private")
+            if not sc_ok:
+                ep_scope = _cs_git._more_restrictive_scope(ep_scope, "local_private")
+            elif sidecar_map:
+                for sc_cand in (ep_md, ep_res):
+                    if sc_cand is None:
+                        continue
+                    try:
+                        cand_res = sc_cand.resolve()
+                        if cand_res.is_relative_to(resolved_root):
+                            sc_val = _sidecar_scope_lookup(
+                                sidecar_map, cand_res.relative_to(resolved_root).as_posix()
+                            )
+                            if sc_val:
+                                ep_scope = _cs_git._more_restrictive_scope(ep_scope, sc_val)
+                    except OSError:
+                        ep_scope = _cs_git._more_restrictive_scope(ep_scope, "local_private")
+            if viewer is None:
+                ep_blocked = (
+                    cns_privacy.is_epic_in_private_stream(resolved_root, ep.root)
+                    or (ep.name in priv_epics)
+                    or ep_scope != "public"
+                )
+            else:
+                ep_blocked = (ep.name in priv_epics) or _is_scope_blocked(ep_scope)
+            if ep_blocked:
                 priv_epics.add(ep.name)
                 ep_id_attr = str(getattr(ep, "epic_id", "") or getattr(ep, "id", "") or "").strip()
                 if ep_id_attr:
                     priv_epics.add(ep_id_attr)
                 try:
-                    _add_rel(ep.root.resolve().relative_to(resolved_root).as_posix())
+                    _add_rel(ep_res.relative_to(resolved_root).as_posix())
                 except ValueError:
                     pass
             try:
@@ -3029,11 +3327,58 @@ def _collect_autopilot_private_scope(
                 continue
             for cid, card in cards.items():
                 uid = f"{ep.name}/{cid}"
-                is_priv = ep_is_priv or cns_privacy.card_matches_private_policy(
-                    card_meta=getattr(card, "meta", None),
-                    repo_root=resolved_root,
+                c_meta = card.meta if isinstance(getattr(card, "meta", None), dict) else {}
+                c_vis = str(c_meta.get("visibility") or "").strip().lower()
+                c_is_lp = bool(
+                    ep_is_lp
+                    or ep_scope == "local_private"
+                    or cns_privacy.card_has_local_private_policy(
+                        c_meta, resolved_root, epic_root=ep.root, policy=policy
+                    )
                 )
-                if is_priv:
+                c_matches_pol = bool(
+                    cns_privacy.card_matches_private_policy(
+                        card_meta=c_meta, repo_root=resolved_root, policy=policy
+                    )
+                )
+                c_attr_scope = getattr(card, "scope_id", None)
+                c_scope = streams._derive_item_scope_id(
+                    explicit_scope=c_attr_scope or c_meta.get("scope_id"),
+                    visibility=c_vis,
+                    is_private=c_is_lp,
+                )
+                if c_attr_scope and c_meta.get("scope_id"):
+                    c_scope = _cs_git._more_restrictive_scope(
+                        c_scope,
+                        streams._derive_item_scope_id(
+                            explicit_scope=c_meta.get("scope_id"),
+                            visibility=c_vis,
+                            is_private=c_is_lp,
+                        ),
+                    )
+                if not sc_ok:
+                    c_scope = _cs_git._more_restrictive_scope(c_scope, "local_private")
+                else:
+                    c_path = getattr(card, "path", None)
+                    if c_path is not None and sidecar_map:
+                        try:
+                            cp_res = Path(c_path).resolve()
+                            if cp_res.is_relative_to(resolved_root):
+                                sc_val = _sidecar_scope_lookup(
+                                    sidecar_map, cp_res.relative_to(resolved_root).as_posix()
+                                )
+                                if sc_val:
+                                    c_scope = _cs_git._more_restrictive_scope(c_scope, sc_val)
+                        except OSError:
+                            c_scope = _cs_git._more_restrictive_scope(c_scope, "local_private")
+                if c_matches_pol and c_scope == "public":
+                    c_scope = "local_private" if c_is_lp else "repo_private"
+                c_scope = _cs_git._more_restrictive_scope(ep_scope, c_scope)
+                if viewer is None:
+                    is_blocked = ep_blocked or c_matches_pol or c_scope != "public"
+                else:
+                    is_blocked = ep_blocked or _is_scope_blocked(c_scope)
+                if is_blocked:
                     private_card_uids.add(uid)
                     priv_cids.add(cid)
                 else:
@@ -3045,13 +3390,15 @@ def _is_autopilot_ref_private(
     value: Any,
     private_epic_names: set[str],
     private_rel_prefixes: list[str],
+    *,
+    block_local_dotdirs: bool = True,
 ) -> bool:
     s = str(value or "").strip()
     if not s:
         return False
     norm = cns_board.normalize_owned_path(s)
     parts = [p for p in norm.split("/") if p]
-    if ".cns-local" in parts or ".eos-local" in parts:
+    if block_local_dotdirs and (".cns-local" in parts or ".eos-local" in parts):
         return True
     if any(
         norm == p or norm.startswith(p.rstrip("/") + "/") or p.rstrip("/") in norm
@@ -3077,35 +3424,83 @@ def _is_autopilot_record_private(
     private_rel_prefixes: list[str],
     private_card_uids: set[str],
     private_only_card_ids: set[str],
+    *,
+    viewer: Any = None,
 ) -> bool:
-    if bool(rec.get("is_private")) or str(rec.get("visibility") or "").strip().lower() == "private":
+    import cns_storage_git as _cs_git  # noqa: PLC0415
+
+    viewer_is_static = bool(getattr(viewer, "is_static_export", False)) if viewer is not None else False
+    viewer_sees_lp = bool(viewer is not None and not viewer_is_static and viewer.can_see("local_private"))
+    block_local_dotdirs = viewer is None or not viewer_sees_lp
+
+    rec_scope = str(rec.get("scope_id") or "").strip()
+    if rec_scope:
+        try:
+            norm_rs = _cs_git.normalize_scope_id(rec_scope)
+        except Exception:  # noqa: BLE001 — fail closed on invalid scope token
+            return True
+        if viewer is None:
+            if norm_rs != "public":
+                return True
+        elif (viewer_is_static and norm_rs != "public") or not viewer.can_see(norm_rs):
+            return True
+
+    if block_local_dotdirs and (
+        bool(rec.get("is_private")) or str(rec.get("visibility") or "").strip().lower() == "private"
+    ):
         return True
+
+    def _ref_blocked(val: Any) -> bool:
+        return _is_autopilot_ref_private(
+            val,
+            private_epic_names,
+            private_rel_prefixes,
+            block_local_dotdirs=block_local_dotdirs,
+        )
+
+    def _card_token_blocked(token: Any, ep_hint: str = "") -> bool:
+        tok = str(token or "").strip()
+        if not tok:
+            return False
+        if tok in private_card_uids:
+            return True
+        if "/" in tok:
+            u_ep, _ = tok.split("/", 1)
+            if _ref_blocked(u_ep):
+                return True
+        elif ep_hint and f"{ep_hint}/{tok}" in private_card_uids:
+            return True
+        elif tok in private_only_card_ids:
+            return True
+        if _ref_blocked(tok):
+            return True
+        return False
+
     ep_val = str(rec.get("epic_id") or rec.get("epic") or "").strip()
-    if ep_val and _is_autopilot_ref_private(ep_val, private_epic_names, private_rel_prefixes):
+    if ep_val and _ref_blocked(ep_val):
         return True
-    for uid_field in ("card_uid", "source_card_uid"):
-        uid_val = str(rec.get(uid_field) or "").strip()
-        if not uid_val:
-            continue
-        if uid_val in private_card_uids:
+    for uid_field in ("card_uid", "source_card_uid", "card_id"):
+        if _card_token_blocked(rec.get(uid_field), ep_val):
             return True
-        if "/" in uid_val:
-            u_ep, _ = uid_val.split("/", 1)
-            if _is_autopilot_ref_private(u_ep, private_epic_names, private_rel_prefixes):
-                return True
-        elif uid_val in private_only_card_ids:
-            return True
-        if _is_autopilot_ref_private(uid_val, private_epic_names, private_rel_prefixes):
-            return True
-    cid_val = str(rec.get("card_id") or "").strip()
-    if cid_val:
-        if ep_val:
-            if f"{ep_val}/{cid_val}" in private_card_uids:
-                return True
-        elif cid_val in private_only_card_ids:
-            return True
+    for list_field in ("blocked_cards", "affected_cards", "cards"):
+        vals = rec.get(list_field)
+        if isinstance(vals, (list, tuple, set)):
+            for cv in vals:
+                if _card_token_blocked(cv, ep_val):
+                    return True
     for tp in rec.get("target_paths") or ():
-        if _is_autopilot_ref_private(tp, private_epic_names, private_rel_prefixes):
+        if _ref_blocked(tp):
+            return True
+    meta = rec.get("metadata")
+    if isinstance(meta, Mapping):
+        if _is_autopilot_record_private(
+            meta,
+            private_epic_names,
+            private_rel_prefixes,
+            private_card_uids,
+            private_only_card_ids,
+            viewer=viewer,
+        ):
             return True
     return False
 
@@ -3689,16 +4084,10 @@ def _filter_quarantined_cards_for_viewer(
         cfg_streams = cns_privacy._load_all_configured_streams(repo_root)
         epics = list(em._iter_repo_epics_for_board(repo_root))
         ep_by_name = {ep.name: ep for ep in epics}
-        sidecar_map: dict[str, str] = {}
         repo_res = repo_root.resolve()
-        sc_p = repo_res / ".cns-local" / "storage_scopes_default.json"
-        legacy_sc_p = repo_res / ".eos-local" / "storage_scopes_default.json"
-        if (sc_p.is_file() and not sc_p.is_symlink()) or (
-            legacy_sc_p.is_file() and not legacy_sc_p.is_symlink()
-        ):
-            sc_store = _cs_git_q.GitPlainStore(repo_res)
-            with sc_store._lock:
-                sidecar_map = dict(sc_store._load_scope_map_locked())
+        sc_ok, sidecar_map = _load_merged_sidecar_scope_map(repo_res)
+        if not sc_ok and (eff_viewer.is_static_export or not eff_viewer.can_see("local_private")):
+            return []
     except Exception:  # noqa: BLE001 — fail closed on scope resolution error
         return [] if need_strict else raw_list
 
@@ -3797,15 +4186,17 @@ def _filter_quarantined_cards_for_viewer(
                 ),
             )
         c_path = getattr(card, "path", None)
-        if c_path is not None and sidecar_map:
+        if not sc_ok:
+            c_scope = _cs_git_q._more_restrictive_scope(c_scope, "local_private")
+        elif c_path is not None and sidecar_map:
             try:
                 cp_res = Path(c_path).resolve()
                 if cp_res.is_relative_to(repo_res):
-                    sc_val = sidecar_map.get(cp_res.relative_to(repo_res).as_posix())
+                    sc_val = _sidecar_scope_lookup(
+                        sidecar_map, cp_res.relative_to(repo_res).as_posix()
+                    )
                     if sc_val:
-                        c_scope = _cs_git_q._more_restrictive_scope(
-                            c_scope, _cs_git_q.normalize_scope_id(sc_val)
-                        )
+                        c_scope = _cs_git_q._more_restrictive_scope(c_scope, sc_val)
             except Exception:  # noqa: BLE001
                 continue
         if c_matches_pol and c_scope == "public":
@@ -4082,11 +4473,12 @@ def _collect_autopilot_status_payload(
     repo_root = ctx.repo_root
     _eff_v, eff_bin_excl = ctx._resolve_eff_viewer(viewer)
     excl_priv = bool(eff_bin_excl if exclude_private is None else (exclude_private or eff_bin_excl))
-    priv_epics, priv_rels, priv_card_uids, priv_only_cids = (
-        _collect_autopilot_private_scope(repo_root, ctx.epic_mod)
-        if excl_priv
-        else (set(), [], set(), set())
+    priv_epics, priv_rels, priv_card_uids, priv_only_cids = _collect_autopilot_private_scope(
+        repo_root,
+        ctx.epic_mod,
+        viewer=_eff_v,
     )
+    has_blocked_scope = bool(excl_priv or priv_epics or priv_rels or priv_card_uids or priv_only_cids)
 
     # 1. Kill-switch state
     try:
@@ -4187,84 +4579,96 @@ def _collect_autopilot_status_payload(
     if cns_sk_mod is not None:
         try:
             skills = cns_sk_mod.get_skills_status(repo_root, exclude_private=excl_priv, limit=20)
-            if excl_priv:
-                try:
-                    all_obs = cns_sk_mod.list_observations(
-                        repo_root, exclude_private=True, include_fenced=True, limit=0
-                    )
-                except Exception:  # noqa: BLE001
-                    all_obs = list(skills.get("observations") or [])
-                filtered_obs = [
-                    o
-                    for o in all_obs
-                    if isinstance(o, dict)
-                    and not _is_autopilot_record_private(
-                        o, priv_epics, priv_rels, priv_card_uids, priv_only_cids
-                    )
-                ]
-                excluded_obs_ids = {
-                    str(o.get("observation_id") or "").strip()
-                    for o in all_obs
-                    if isinstance(o, dict)
-                    and _is_autopilot_record_private(
-                        o, priv_epics, priv_rels, priv_card_uids, priv_only_cids
-                    )
-                    and str(o.get("observation_id") or "").strip()
-                }
-                skills["observations"] = filtered_obs[:20]
-                skills["observations_count"] = len(filtered_obs)
-                skills["quarantined_count"] = sum(
-                    1 for o in filtered_obs if str(o.get("status") or "").lower() == "quarantined"
+            try:
+                all_obs = cns_sk_mod.list_observations(
+                    repo_root, exclude_private=excl_priv, include_fenced=True, limit=0
                 )
+            except Exception:  # noqa: BLE001
+                all_obs = list(skills.get("observations") or [])
+            filtered_obs = [
+                o
+                for o in all_obs
+                if isinstance(o, dict)
+                and not _is_autopilot_record_private(
+                    o, priv_epics, priv_rels, priv_card_uids, priv_only_cids, viewer=_eff_v
+                )
+            ]
+            excluded_obs_ids = {
+                str(o.get("observation_id") or "").strip()
+                for o in all_obs
+                if isinstance(o, dict)
+                and _is_autopilot_record_private(
+                    o, priv_epics, priv_rels, priv_card_uids, priv_only_cids, viewer=_eff_v
+                )
+                and str(o.get("observation_id") or "").strip()
+            }
+            skills["observations"] = filtered_obs[:20]
+            skills["observations_count"] = len(filtered_obs)
+            skills["quarantined_count"] = sum(
+                1 for o in filtered_obs if str(o.get("status") or "").lower() == "quarantined"
+            )
 
-                try:
-                    all_sk = cns_sk_mod.list_admitted_skills(
-                        repo_root, include_revoked=False, exclude_private=True, include_fenced=True, limit=0
-                    )
-                except Exception:  # noqa: BLE001
-                    all_sk = list(skills.get("admitted_skills") or [])
-                filtered_sk = [
-                    s
-                    for s in all_sk
-                    if isinstance(s, dict)
-                    and not _is_autopilot_record_private(
-                        s, priv_epics, priv_rels, priv_card_uids, priv_only_cids
-                    )
+            try:
+                all_sk = cns_sk_mod.list_admitted_skills(
+                    repo_root, include_revoked=False, exclude_private=excl_priv, include_fenced=True, limit=0
+                )
+            except Exception:  # noqa: BLE001
+                all_sk = list(skills.get("admitted_skills") or [])
+            filtered_sk = [
+                s
+                for s in all_sk
+                if isinstance(s, dict)
+                and not _is_autopilot_record_private(
+                    s, priv_epics, priv_rels, priv_card_uids, priv_only_cids, viewer=_eff_v
+                )
+            ]
+            excluded_skill_ids = {
+                str(s.get("skill_id") or "").strip()
+                for s in all_sk
+                if isinstance(s, dict)
+                and _is_autopilot_record_private(
+                    s, priv_epics, priv_rels, priv_card_uids, priv_only_cids, viewer=_eff_v
+                )
+                and str(s.get("skill_id") or "").strip()
+            }
+            for s in all_sk:
+                if isinstance(s, dict):
+                    sid_v = str(s.get("skill_id") or "").strip()
+                    oid_v = str(s.get("observation_id") or "").strip()
+                    if sid_v in excluded_skill_ids and oid_v:
+                        excluded_obs_ids.add(oid_v)
+            skills["admitted_skills"] = filtered_sk[:20]
+            if excluded_skill_ids or excluded_obs_ids:
+                skills["admitted_count"] = len(filtered_sk)
+                clean_vids = [
+                    vid for vid in (skills.get("verified_ids") or []) if vid not in excluded_skill_ids
                 ]
-                excluded_skill_ids = {
-                    str(s.get("skill_id") or "").strip()
-                    for s in all_sk
-                    if isinstance(s, dict)
-                    and _is_autopilot_record_private(
+                skills["verified_ids"] = clean_vids
+                skills["verified_count"] = len(clean_vids)
+                tamp_list = skills.get("tampered")
+                if isinstance(tamp_list, list):
+                    for t_item in tamp_list:
+                        if not isinstance(t_item, dict):
+                            continue
+                        if (
+                            str(t_item.get("skill_id") or "") in excluded_skill_ids
+                            or str(t_item.get("observation_id") or "") in excluded_obs_ids
+                        ):
+                            t_item["skill_id"] = "[redacted_private]"
+                            t_item["observation_id"] = "[redacted_private]"
+            if has_blocked_scope:
+                skills["observations"] = [
+                    _scrub_blocked_refs_in_payload(
+                        o, priv_epics, priv_rels, priv_card_uids, priv_only_cids
+                    )
+                    for o in (skills.get("observations") or [])
+                ]
+                skills["admitted_skills"] = [
+                    _scrub_blocked_refs_in_payload(
                         s, priv_epics, priv_rels, priv_card_uids, priv_only_cids
                     )
-                    and str(s.get("skill_id") or "").strip()
-                }
-                for s in all_sk:
-                    if isinstance(s, dict):
-                        sid_v = str(s.get("skill_id") or "").strip()
-                        oid_v = str(s.get("observation_id") or "").strip()
-                        if sid_v in excluded_skill_ids and oid_v:
-                            excluded_obs_ids.add(oid_v)
-                skills["admitted_skills"] = filtered_sk[:20]
-                if excluded_skill_ids or excluded_obs_ids:
-                    skills["admitted_count"] = len(filtered_sk)
-                    clean_vids = [
-                        vid for vid in (skills.get("verified_ids") or []) if vid not in excluded_skill_ids
-                    ]
-                    skills["verified_ids"] = clean_vids
-                    skills["verified_count"] = len(clean_vids)
-                    tamp_list = skills.get("tampered")
-                    if isinstance(tamp_list, list):
-                        for t_item in tamp_list:
-                            if not isinstance(t_item, dict):
-                                continue
-                            if (
-                                str(t_item.get("skill_id") or "") in excluded_skill_ids
-                                or str(t_item.get("observation_id") or "") in excluded_obs_ids
-                            ):
-                                t_item["skill_id"] = "[redacted_private]"
-                                t_item["observation_id"] = "[redacted_private]"
+                    for s in (skills.get("admitted_skills") or [])
+                ]
         except Exception as exc:  # noqa: BLE001
             skills["errors"] = [str(exc)[:240]]
 
@@ -4287,32 +4691,36 @@ def _collect_autopilot_status_payload(
                 exclude_private=excl_priv,
                 limit=15,
             )
-            if excl_priv:
-                all_ledger = ledger_obj.list_entries(limit=0, exclude_private=True)
-                visible_ledger = []
-                for raw_e in all_ledger:
-                    if not isinstance(raw_e, dict):
-                        continue
-                    if _is_autopilot_record_private(
-                        raw_e, priv_epics, priv_rels, priv_card_uids, priv_only_cids
-                    ):
-                        continue
-                    e_out = dict(raw_e)
-                    for txt_k in ("summary", "reason"):
-                        if isinstance(e_out.get(txt_k), str) and e_out[txt_k]:
+            all_ledger = ledger_obj.list_entries(limit=0, exclude_private=excl_priv)
+            visible_ledger = []
+            for raw_e in all_ledger:
+                if not isinstance(raw_e, dict):
+                    continue
+                if _is_autopilot_record_private(
+                    raw_e, priv_epics, priv_rels, priv_card_uids, priv_only_cids, viewer=_eff_v
+                ):
+                    continue
+                e_out = dict(raw_e)
+                for txt_k in ("summary", "reason"):
+                    if isinstance(e_out.get(txt_k), str) and e_out[txt_k]:
+                        if excl_priv:
                             e_out[txt_k] = _scrub_autopilot_private_text(
                                 e_out[txt_k], repo_root, priv_epics, priv_rels
                             )
-                    visible_ledger.append(e_out)
-                wins = sum(1 for e in visible_ledger if e.get("outcome") == "win")
-                losses = sum(1 for e in visible_ledger if e.get("outcome") == "loss")
-                total = wins + losses
-                ledger["total_wins"] = wins
-                ledger["total_losses"] = losses
-                ledger["total_outcomes"] = total
-                ledger["win_rate"] = round(wins / total, 4) if total > 0 else 0.0
-                ledger["retained_count"] = len(visible_ledger)
-                ledger["recent"] = visible_ledger[:15]
+                        elif has_blocked_scope:
+                            e_out[txt_k] = _scrub_blocked_scope_text(
+                                e_out[txt_k], priv_epics, priv_rels, priv_card_uids, priv_only_cids
+                            )
+                visible_ledger.append(e_out)
+            wins = sum(1 for e in visible_ledger if e.get("outcome") == "win")
+            losses = sum(1 for e in visible_ledger if e.get("outcome") == "loss")
+            total = wins + losses
+            ledger["total_wins"] = wins
+            ledger["total_losses"] = losses
+            ledger["total_outcomes"] = total
+            ledger["win_rate"] = round(wins / total, 4) if total > 0 else 0.0
+            ledger["retained_count"] = len(visible_ledger)
+            ledger["recent"] = visible_ledger[:15]
         except Exception as exc:  # noqa: BLE001
             ledger["error"] = str(exc)[:240]
 
@@ -4470,13 +4878,17 @@ def _collect_autopilot_status_payload(
                 for w in raw_waves[-10:]:
                     if not isinstance(w, Mapping):
                         continue
-                    if excl_priv and _is_autopilot_record_private(
-                        w, priv_epics, priv_rels, priv_card_uids, priv_only_cids
+                    if _is_autopilot_record_private(
+                        w, priv_epics, priv_rels, priv_card_uids, priv_only_cids, viewer=_eff_v
                     ):
                         continue
                     w_copy = dict(w)
                     if excl_priv and "cost_usd" in w_copy:
                         w_copy["cost_usd"] = None
+                    if has_blocked_scope:
+                        w_copy = _scrub_blocked_refs_in_payload(
+                            w_copy, priv_epics, priv_rels, priv_card_uids, priv_only_cids
+                        )
                     wave_history_out.append(w_copy)
         except Exception:  # noqa: BLE001
             wave_history_out = []
@@ -4841,10 +5253,17 @@ def _collect_privacy_posture_payload(ctx: _RepoContext) -> dict[str, Any]:
     }
 
 
-def _collect_external_skill_proposals_section(ctx: _RepoContext) -> tuple[list[dict[str, Any]], int, int]:
+def _collect_external_skill_proposals_section(
+    ctx: _RepoContext,
+    *,
+    exclude_private: bool | None = None,
+    viewer: Any = None,
+    blocked_scope: tuple[set[str], list[str], set[str], set[str]] | None = None,
+) -> tuple[list[dict[str, Any]], int, int]:
     """Load quarantined external skill proposals and trusted catalog count with privacy scrubbing."""
     repo_root = ctx.repo_root
-    excl_priv = bool(ctx.exclude_private)
+    eff_v, eff_bin_excl = ctx._resolve_eff_viewer(viewer)
+    excl_priv = bool(eff_bin_excl if exclude_private is None else (exclude_private or eff_bin_excl))
     trusted_catalogs_count = 0
     try:
         eff_cfg = cns_config.load_repo_config(path=ctx.config_path, repo_root=repo_root)
@@ -4853,6 +5272,11 @@ def _collect_external_skill_proposals_section(ctx: _RepoContext) -> tuple[list[d
     except Exception:  # noqa: BLE001
         trusted_catalogs_count = 0
 
+    priv_epics, priv_rels, priv_card_uids, priv_only_cids = (
+        blocked_scope
+        if blocked_scope is not None
+        else _collect_autopilot_private_scope(repo_root, ctx.epic_mod, viewer=eff_v)
+    )
     cns_sk_mod = _load_eos_skills()
     proposals_out: list[dict[str, Any]] = []
     if cns_sk_mod is not None:
@@ -4868,20 +5292,43 @@ def _collect_external_skill_proposals_section(ctx: _RepoContext) -> tuple[list[d
         for entry in raw_ext:
             if not isinstance(entry, dict):
                 continue
+            if _is_autopilot_record_private(
+                entry, priv_epics, priv_rels, priv_card_uids, priv_only_cids, viewer=eff_v
+            ):
+                continue
             item = dict(entry)
             if excl_priv:
                 item = _sanitize_governance_payload_for_privacy(item, repo_root, exclude_private=True)
+            elif priv_epics or priv_rels or priv_card_uids or priv_only_cids:
+                item = _scrub_blocked_refs_in_payload(
+                    item, priv_epics, priv_rels, priv_card_uids, priv_only_cids
+                )
             proposals_out.append(item)
     pending_count = sum(1 for p in proposals_out if str(p.get("status") or "").strip().lower() == "pending")
     return proposals_out, trusted_catalogs_count, pending_count
 
 
-def _collect_governance_state_payload(ctx: _RepoContext) -> dict[str, Any]:
+def _collect_governance_state_payload(
+    ctx: _RepoContext,
+    *,
+    viewer: Any = None,
+) -> dict[str, Any]:
     mand_mod = _load_eos_mandates()
     repo_root = ctx.repo_root
-    excl_priv = bool(ctx.exclude_private)
+    eff_v, eff_bin_excl = ctx._resolve_eff_viewer(viewer)
+    excl_priv = bool(eff_bin_excl)
+    priv_scope = _collect_autopilot_private_scope(repo_root, ctx.epic_mod, viewer=eff_v)
+    priv_epics, priv_rels, priv_card_uids, priv_only_cids = priv_scope
+    has_blocked = bool(excl_priv or priv_epics or priv_rels or priv_card_uids or priv_only_cids)
     gov_flags = _compute_governance_runtime_flags(repo_root, config_path=ctx.config_path)
-    ext_skill_proposals, trusted_catalogs_count, pending_ext_skill_cnt = _collect_external_skill_proposals_section(ctx)
+    ext_skill_proposals, trusted_catalogs_count, pending_ext_skill_cnt = (
+        _collect_external_skill_proposals_section(
+            ctx,
+            exclude_private=excl_priv,
+            viewer=eff_v,
+            blocked_scope=priv_scope,
+        )
+    )
 
     if mand_mod is None:
         return {
@@ -4936,12 +5383,6 @@ def _collect_governance_state_payload(ctx: _RepoContext) -> dict[str, Any]:
     except Exception:  # noqa: BLE001
         shadow_info = {"ok": False, "exercised_rules": 0, "total_new_rules": 0, "warnings": []}
 
-    priv_epics, priv_rels, priv_card_uids, priv_only_cids = (
-        _collect_autopilot_private_scope(repo_root, ctx.epic_mod)
-        if excl_priv
-        else (set(), [], set(), set())
-    )
-
     try:
         raw_proposals = mand_mod.list_policy_proposals(repo_root)
     except Exception:  # noqa: BLE001
@@ -4950,12 +5391,16 @@ def _collect_governance_state_payload(ctx: _RepoContext) -> dict[str, Any]:
     for prop in raw_proposals:
         if not isinstance(prop, dict):
             continue
-        if excl_priv and (
-            str(prop.get("target_layer") or "") == "private"
-            or _is_autopilot_record_private(prop, priv_epics, priv_rels, priv_card_uids, priv_only_cids)
+        if (excl_priv and str(prop.get("target_layer") or "") == "private") or _is_autopilot_record_private(
+            prop, priv_epics, priv_rels, priv_card_uids, priv_only_cids, viewer=eff_v
         ):
             continue
-        proposals.append(_sanitize_governance_payload_for_privacy(prop, repo_root, exclude_private=excl_priv))
+        item_prop = _sanitize_governance_payload_for_privacy(prop, repo_root, exclude_private=excl_priv)
+        if has_blocked:
+            item_prop = _scrub_blocked_refs_in_payload(
+                item_prop, priv_epics, priv_rels, priv_card_uids, priv_only_cids
+            )
+        proposals.append(item_prop)
 
     try:
         raw_decisions = mand_mod.list_decisions(repo_root)
@@ -4965,9 +5410,16 @@ def _collect_governance_state_payload(ctx: _RepoContext) -> dict[str, Any]:
     for dec in raw_decisions:
         if not isinstance(dec, dict):
             continue
-        if excl_priv and _is_autopilot_record_private(dec, priv_epics, priv_rels, priv_card_uids, priv_only_cids):
+        if _is_autopilot_record_private(
+            dec, priv_epics, priv_rels, priv_card_uids, priv_only_cids, viewer=eff_v
+        ):
             continue
-        decisions.append(_sanitize_governance_payload_for_privacy(dec, repo_root, exclude_private=excl_priv))
+        item_dec = _sanitize_governance_payload_for_privacy(dec, repo_root, exclude_private=excl_priv)
+        if has_blocked:
+            item_dec = _scrub_blocked_refs_in_payload(
+                item_dec, priv_epics, priv_rels, priv_card_uids, priv_only_cids
+            )
+        decisions.append(item_dec)
 
     pending_cnt = sum(1 for d in decisions if str(d.get("status") or "").lower() in ("pending", "open"))
 
@@ -4982,6 +5434,16 @@ def _collect_governance_state_payload(ctx: _RepoContext) -> dict[str, Any]:
         safe_gov.pop("private_policies", None)
         safe_gov.pop("private_departments", None)
         safe_gov = _sanitize_governance_payload_for_privacy(safe_gov, repo_root, exclude_private=True)
+    if has_blocked:
+        safe_gov = _scrub_blocked_refs_in_payload(
+            safe_gov, priv_epics, priv_rels, priv_card_uids, priv_only_cids
+        )
+        shadow_info = _scrub_blocked_refs_in_payload(
+            shadow_info, priv_epics, priv_rels, priv_card_uids, priv_only_cids
+        )
+        lint_info = _scrub_blocked_refs_in_payload(
+            lint_info, priv_epics, priv_rels, priv_card_uids, priv_only_cids
+        )
 
     return {
         "ok": True,
@@ -5007,26 +5469,33 @@ def _collect_governance_state_payload(ctx: _RepoContext) -> dict[str, Any]:
     }
 
 
-def _collect_flight_recorder_payload(ctx: _RepoContext, *, limit: int = 100) -> dict[str, Any]:
+def _collect_flight_recorder_payload(
+    ctx: _RepoContext,
+    *,
+    limit: int = 100,
+    viewer: Any = None,
+) -> dict[str, Any]:
     mand_mod = _load_eos_mandates()
     repo_root = ctx.repo_root
-    excl_priv = bool(ctx.exclude_private)
+    eff_v, eff_bin_excl = ctx._resolve_eff_viewer(viewer)
+    excl_priv = bool(eff_bin_excl)
     if mand_mod is None:
         return {"ok": False, "error": "mandates_module_unavailable", "events": [], "mandate_epoch": 0}
 
     mandate_epoch = int(mand_mod.get_mandate_epoch(repo_root))
     raw_rows = mand_mod.read_flight_recorder(repo_root, limit=max(1, min(500, int(limit))))
-    priv_epics, priv_rels, priv_card_uids, priv_only_cids = (
-        _collect_autopilot_private_scope(repo_root, ctx.epic_mod)
-        if excl_priv
-        else (set(), [], set(), set())
+    priv_epics, priv_rels, priv_card_uids, priv_only_cids = _collect_autopilot_private_scope(
+        repo_root, ctx.epic_mod, viewer=eff_v
     )
+    has_blocked = bool(excl_priv or priv_epics or priv_rels or priv_card_uids or priv_only_cids)
 
     events: list[dict[str, Any]] = []
     for row in raw_rows:
         if not isinstance(row, dict):
             continue
-        if excl_priv and _is_autopilot_record_private(row, priv_epics, priv_rels, priv_card_uids, priv_only_cids):
+        if _is_autopilot_record_private(
+            row, priv_epics, priv_rels, priv_card_uids, priv_only_cids, viewer=eff_v
+        ):
             continue
         item = dict(row)
         ep_num = int(item.get("mandate_epoch") or mandate_epoch or 0)
@@ -5035,6 +5504,10 @@ def _collect_flight_recorder_payload(ctx: _RepoContext, *, limit: int = 100) -> 
             if item.get("summary"):
                 item["summary"] = _scrub_autopilot_private_text(item["summary"], repo_root, priv_epics, priv_rels)
             item = _sanitize_governance_payload_for_privacy(item, repo_root, exclude_private=True)
+        if has_blocked:
+            item = _scrub_blocked_refs_in_payload(
+                item, priv_epics, priv_rels, priv_card_uids, priv_only_cids
+            )
         events.append(item)
 
     return {
@@ -8392,15 +8865,17 @@ def create_live_server(
 
             if eff_viewer is not None:
                 if res_doc.is_relative_to(repo_res):
-                    sidecar_p = repo_res / ".cns-local" / "storage_scopes_default.json"
-                    if sidecar_p.is_file() and not sidecar_p.is_symlink():
+                    sc_ok_doc, sidecar_map_doc = _load_merged_sidecar_scope_map(repo_res)
+                    if not sc_ok_doc:
+                        doc_eff_scope = _site_storage_git._more_restrictive_scope(
+                            doc_eff_scope, "local_private"
+                        )
+                    elif sidecar_map_doc:
                         rel_posix = res_doc.relative_to(repo_res).as_posix()
-                        sc_store = _site_storage_git.GitPlainStore(repo_res)
-                        with sc_store._lock:
-                            sc_rec = sc_store._load_scope_map_locked().get(rel_posix)
+                        sc_rec = _sidecar_scope_lookup(sidecar_map_doc, rel_posix)
                         if sc_rec:
                             doc_eff_scope = _site_storage_git._more_restrictive_scope(
-                                doc_eff_scope, _site_storage_git.normalize_scope_id(sc_rec)
+                                doc_eff_scope, sc_rec
                             )
                 return not eff_viewer.can_see(doc_eff_scope)
         except Exception:  # noqa: BLE001 — fail closed on privacy config/parse errors
@@ -10183,15 +10658,13 @@ def create_live_server(
                 self._send_json(200, payload, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                 return
             if route_path == "/api/chat/state":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, req_excl = resolved
                 phase_id = (qs.get("phase") or [""])[0].strip() or None
                 settings = cns_chat_store.load_settings(ctx.repo_root)
-                archive = cns_chat_store.ChatArchive(ctx.repo_root)
-                state_payload = archive.get_state(
-                    phase_id=phase_id,
-                    budget_tokens=settings["context_budget_tokens"],
-                    rollover_ratio=settings["auto_rollover_ratio"],
-                )
-                state_payload["settings"] = {
+                settings_summary = {
                     "provider": settings["provider"],
                     "provider_label": settings["provider_label"],
                     "model": settings["model"],
@@ -10200,13 +10673,166 @@ def create_live_server(
                     "api_key_env": settings["api_key_env"],
                     "local_slash_fast_path": bool(settings.get("local_slash_fast_path", True)),
                 }
-                self._send_json(200, state_payload, head_only=head_only)
+                if req_excl or req_viewer.is_static_export or not req_viewer.can_see("local_private"):
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "redacted": True,
+                            "exclude_private": True,
+                            "active_phase": None,
+                            "selected_phase": None,
+                            "is_viewing_archive": False,
+                            "messages": [],
+                            "selected_summary": "",
+                            "phases": [],
+                            "token_meter": {
+                                "message_tokens": 0,
+                                "effective_tokens": 0,
+                                "budget_tokens": settings["context_budget_tokens"],
+                                "rollover_at_tokens": int(
+                                    settings["context_budget_tokens"] * settings["auto_rollover_ratio"]
+                                ),
+                                "percent": 0,
+                            },
+                            "archive_dir": "<redacted>",
+                            "settings": settings_summary,
+                        },
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
+                archive = cns_chat_store.ChatArchive(ctx.repo_root)
+                state_payload = archive.get_state(
+                    phase_id=phase_id,
+                    budget_tokens=settings["context_budget_tokens"],
+                    rollover_ratio=settings["auto_rollover_ratio"],
+                )
+                priv_epics, priv_rels, priv_card_uids, priv_only_cids = _collect_autopilot_private_scope(
+                    ctx.repo_root, ctx.epic_mod, viewer=req_viewer
+                )
+                if priv_epics or priv_rels or priv_card_uids or priv_only_cids:
+                    raw_msgs = list(state_payload.get("messages") or [])
+                    blocked_mids = _blocked_chat_message_ids(
+                        raw_msgs, priv_epics, priv_rels, priv_card_uids, priv_only_cids
+                    )
+                    drop_next_asst = False
+                    kept_msgs: list[dict[str, Any]] = []
+                    for m in raw_msgs:
+                        if not isinstance(m, dict):
+                            continue
+                        mid = str(m.get("id") or "")
+                        role = str(m.get("role") or "").lower()
+                        if role == "assistant" and drop_next_asst:
+                            drop_next_asst = False
+                            continue
+                        drop_next_asst = False
+                        if mid and mid in blocked_mids:
+                            if role == "user":
+                                drop_next_asst = True
+                            continue
+                        if _text_mentions_blocked_scope(
+                            str(m.get("text") or ""),
+                            priv_epics,
+                            priv_rels,
+                            priv_card_uids,
+                            priv_only_cids,
+                        ):
+                            if role == "user":
+                                drop_next_asst = True
+                            continue
+                        kept_msgs.append(m)
+                    state_payload["messages"] = kept_msgs
+                    if state_payload.get("selected_summary"):
+                        state_payload["selected_summary"] = _scrub_blocked_scope_text(
+                            state_payload["selected_summary"],
+                            priv_epics,
+                            priv_rels,
+                            priv_card_uids,
+                            priv_only_cids,
+                        )
+                    scrubbed_phases = []
+                    for ph in state_payload.get("phases") or []:
+                        if isinstance(ph, dict):
+                            ph_c = dict(ph)
+                            if ph_c.get("summary_preview"):
+                                ph_c["summary_preview"] = _scrub_blocked_scope_text(
+                                    ph_c["summary_preview"],
+                                    priv_epics,
+                                    priv_rels,
+                                    priv_card_uids,
+                                    priv_only_cids,
+                                )
+                            if ph_c.get("title"):
+                                ph_c["title"] = _scrub_blocked_scope_text(
+                                    ph_c["title"],
+                                    priv_epics,
+                                    priv_rels,
+                                    priv_card_uids,
+                                    priv_only_cids,
+                                )
+                            scrubbed_phases.append(ph_c)
+                    state_payload["phases"] = scrubbed_phases
+                state_payload["settings"] = settings_summary
+                self._send_json(200, state_payload, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                 return
             if route_path == "/api/chat/search":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, req_excl = resolved
                 q = (qs.get("q") or [""])[0]
+                if req_excl or req_viewer.is_static_export or not req_viewer.can_see("local_private"):
+                    self._send_json(
+                        200,
+                        {"query": q, "hits": [], "redacted": True, "exclude_private": True},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
                 archive = cns_chat_store.ChatArchive(ctx.repo_root)
                 hits = archive.search_history(q, limit=20)
-                self._send_json(200, {"query": q, "hits": hits}, head_only=head_only)
+                priv_epics, priv_rels, priv_card_uids, priv_only_cids = _collect_autopilot_private_scope(
+                    ctx.repo_root, ctx.epic_mod, viewer=req_viewer
+                )
+                if priv_epics or priv_rels or priv_card_uids or priv_only_cids:
+                    blocked_by_phase: dict[str, set[str]] = {}
+                    filtered_hits: list[dict[str, Any]] = []
+                    for h in hits:
+                        if not isinstance(h, dict):
+                            continue
+                        pid = str(h.get("phase_id") or "")
+                        if pid and pid not in blocked_by_phase:
+                            blocked_by_phase[pid] = _blocked_chat_message_ids(
+                                archive.read_phase_messages(pid),
+                                priv_epics,
+                                priv_rels,
+                                priv_card_uids,
+                                priv_only_cids,
+                            )
+                        mid = str(h.get("message_id") or "")
+                        if pid and mid and mid in blocked_by_phase.get(pid, set()):
+                            continue
+                        if _text_mentions_blocked_scope(
+                            str(h.get("excerpt") or ""),
+                            priv_epics,
+                            priv_rels,
+                            priv_card_uids,
+                            priv_only_cids,
+                        ):
+                            continue
+                        h_c = dict(h)
+                        if h_c.get("phase_title"):
+                            h_c["phase_title"] = _scrub_blocked_scope_text(
+                                h_c["phase_title"],
+                                priv_epics,
+                                priv_rels,
+                                priv_card_uids,
+                                priv_only_cids,
+                            )
+                        filtered_hits.append(h_c)
+                    hits = filtered_hits
+                self._send_json(200, {"query": q, "hits": hits}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                 return
             if route_path == "/api/settings":
                 self._send_json(
@@ -10504,7 +11130,7 @@ def create_live_server(
                 resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
                 if resolved is None:
                     return
-                _req_viewer, req_excl = resolved
+                req_viewer, req_excl = resolved
                 fmt = (qs.get("format") or ["html"])[0].strip().lower()
                 epic_param = (qs.get("epic") or qs.get("epic_id") or [""])[0].strip() or None
                 theme = (qs.get("theme") or ["auto"])[0].strip().lower()
@@ -10529,6 +11155,7 @@ def create_live_server(
                         theme=theme,
                         include_cost=inc_cost,
                         exclude_private=req_excl,
+                        viewer=req_viewer,
                     )
                 except cns_control.ControlError as exc:
                     self._send_json(
@@ -11022,7 +11649,16 @@ def create_live_server(
                         self._send_json(404, {"error": "unknown_repo", "repo_id": req_repo}, head_only=head_only)
                         return
                     target_ctx = found_ctx
-                self._send_json(200, _collect_governance_state_payload(target_ctx), head_only=head_only)
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                self._send_json(
+                    200,
+                    _collect_governance_state_payload(target_ctx, viewer=req_viewer),
+                    head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
+                )
                 return
             if route_path == "/api/flight-recorder":
                 req_repo = (qs.get("repo") or [""])[0].strip()
@@ -11033,12 +11669,21 @@ def create_live_server(
                         self._send_json(404, {"error": "unknown_repo", "repo_id": req_repo}, head_only=head_only)
                         return
                     target_ctx = found_ctx
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
                 raw_lim = (qs.get("limit") or ["100"])[0]
                 try:
                     lim_val = max(1, min(500, int(raw_lim)))
                 except (TypeError, ValueError):
                     lim_val = 100
-                self._send_json(200, _collect_flight_recorder_payload(target_ctx, limit=lim_val), head_only=head_only)
+                self._send_json(
+                    200,
+                    _collect_flight_recorder_payload(target_ctx, limit=lim_val, viewer=req_viewer),
+                    head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
+                )
                 return
             if route_path == "/api/health":
                 snap = ctx.get_snapshot(force=False)
