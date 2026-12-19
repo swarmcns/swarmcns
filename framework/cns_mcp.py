@@ -1256,6 +1256,7 @@ def _resolve_epic_and_card(
     epic_arg: str | None = None,
     *,
     card_id: str | None = None,
+    viewer: Any = None,
 ) -> tuple[epic_mod.Epic, str | None]:
     clean_card = str(card_id).strip() if card_id is not None else None
     clean_epic = str(epic_arg or "").strip() or None
@@ -1294,6 +1295,19 @@ def _resolve_epic_and_card(
         epics = _discover_repo_epics(repo_root, include_configured_streams=False)
         if not epics:
             epics = _discover_repo_epics(repo_root, include_configured_streams=True)
+        if viewer is not None:
+            priv_ids_res, priv_rels_res, _ = _collect_private_epic_scope(repo_root)
+            visible_epics: list[epic_mod.Epic] = []
+            for cand_ep in epics:
+                _ep_p, cand_sc = _epic_scope_info(
+                    repo_root,
+                    cand_ep,
+                    private_epic_ids=priv_ids_res,
+                    private_rel_prefixes=priv_rels_res,
+                )
+                if viewer.can_see(cand_sc):
+                    visible_epics.append(cand_ep)
+            epics = visible_epics
         if len(epics) == 1:
             resolved_ep = epics[0]
         elif not epics:
@@ -1917,22 +1931,41 @@ def _enforce_intake_card_viewer_access(
     return eff_viewer
 
 
+def _scrub_cns_uris(text: str) -> str:
+    """Redact raw ``cns://...`` storage URIs from error strings across all viewer scopes."""
+    out = str(text or "")
+    if not out:
+        return out
+    return re.sub(
+        r"cns://[^\s'\"`\)\]},;]+",
+        "cns://<redacted>",
+        out,
+        flags=re.IGNORECASE,
+    )
+
+
+def _scrub_cns_uris_obj(val: Any) -> Any:
+    """Recursively redact raw ``cns://...`` storage URIs inside structured error extras."""
+    if isinstance(val, str):
+        return _scrub_cns_uris(val)
+    if isinstance(val, list):
+        return [_scrub_cns_uris_obj(item) for item in val]
+    if isinstance(val, dict):
+        return {k: _scrub_cns_uris_obj(v) for k, v in val.items()}
+    return val
+
+
 def _scrub_private_error_text(server: "CnsMcpServer", text: str) -> str:
     """Scrub ``cns://`` URIs and private relative paths from error text for non-private viewers."""
     out = str(text or "")
     if not out:
         return out
     try:
-        out = re.sub(
-            r"cns://[^\s'\"`\)\]},;]+",
-            "cns://<redacted>",
-            out,
-            flags=re.IGNORECASE,
-        )
+        out = _scrub_cns_uris(out)
         priv_ids, priv_rels, _ = _collect_private_epic_scope(server.repo_root)
         out = _scrub_private_refs(out, server.repo_root, priv_ids, priv_rels)
     except Exception:  # noqa: BLE001 — fail closed on scrubber error
-        out = re.sub(r"cns://[^\s'\"`\)\]},;]+", "cns://<redacted>", out, flags=re.IGNORECASE)
+        out = _scrub_cns_uris(out)
     return out
 
 
@@ -3830,7 +3863,7 @@ def _tool_validate(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, An
             f"Access to private epic {epic_arg!r} validation is blocked under MCP profile={server.profile!r}."
         )
     cs = streams_mod._storage_spi()
-    ep, _ = _resolve_epic_and_card(server.repo_root, epic_arg)
+    ep, _ = _resolve_epic_and_card(server.repo_root, epic_arg, viewer=eff_viewer)
     _ep_private, ep_scope = _epic_scope_info(
         server.repo_root,
         ep,
@@ -5863,10 +5896,16 @@ def _read_resource_proof_packets(
         multi_user=sec_ctx["multi_user"],
     )
 
-    snap = cns_proof.compute_proof_readiness_snapshot(server.repo_root)
+    snap = cns_proof.compute_proof_readiness_snapshot(server.repo_root, viewer=eff_viewer)
     epics_by_name = {ep.name: ep for ep in _discover_repo_epics(server.repo_root)}
     private_epic_names, private_rel_prefixes, _ = _collect_private_epic_scope(server.repo_root)
     ep_scope_cache: dict[str, tuple[bool, str]] = {}
+    store_reg_pp: Any = None
+    if epic_mod._has_configured_storage_mounts(server.repo_root):
+        try:
+            store_reg_pp = cs.StoreRegistry.for_repo(server.repo_root)
+        except Exception:
+            store_reg_pp = None
 
     cards_out: list[dict[str, Any]] = []
     done_cards = 0
@@ -5895,6 +5934,10 @@ def _read_resource_proof_packets(
             ep_is_lp = ep_scope == cs.SCOPE_LOCAL_PRIVATE
             is_lp = ep_is_lp
             c_path = ep_obj.work / f"{cid_str}.md" if cid_str else None
+            stored_scope_pp: str | None = None
+            raw_row_scope = str(raw_c.get("scope_id") or "").strip()
+            if raw_row_scope:
+                stored_scope_pp = cs.normalize_scope_id(raw_row_scope)
             if c_path is not None and c_path.is_file():
                 try:
                     parsed_c = epic_mod.parse_card(c_path, viewer=eff_viewer)
@@ -5907,9 +5950,63 @@ def _read_resource_proof_packets(
                     is_lp = is_lp or _card_has_local_private_policy(
                         card_meta, server.repo_root, epic_root=ep_obj.root
                     )
+            elif c_path is not None and store_reg_pp is not None:
+                try:
+                    c_ref_pp = store_reg_pp.to_ref(c_path, repo_root=server.repo_root, for_write=False)
+                    c_store_pp = store_reg_pp.get_provider(c_ref_pp.mount)
+                    c_stat_pp = c_store_pp.stat(c_ref_pp, viewer=cs.ViewerContext.local_cli())
+                except Exception:
+                    continue
+                stat_scope_raw = getattr(c_stat_pp, "scope_id", None)
+                if stat_scope_raw:
+                    stored_scope_pp = cs.normalize_scope_id(stat_scope_raw)
+                    if not eff_viewer.can_see(stored_scope_pp):
+                        continue
+                    try:
+                        parsed_c = epic_mod.parse_card_from_store(
+                            c_ref_pp,
+                            store=c_store_pp,
+                            viewer=eff_viewer,
+                            local_path=None,
+                        )
+                    except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                        continue
+                    if getattr(parsed_c, "read_state", "readable") in ("locked", "redacted"):
+                        continue
+                    if not parsed_c.error:
+                        card_meta = dict(parsed_c.meta)
+                        is_lp = (
+                            is_lp
+                            or stored_scope_pp == cs.SCOPE_LOCAL_PRIVATE
+                            or _card_has_local_private_policy(
+                                card_meta, server.repo_root, epic_root=ep_obj.root
+                            )
+                        )
+                    elif stored_scope_pp == cs.SCOPE_LOCAL_PRIVATE:
+                        is_lp = True
+                elif stored_scope_pp is not None:
+                    if not eff_viewer.can_see(stored_scope_pp):
+                        continue
+                    if stored_scope_pp == cs.SCOPE_LOCAL_PRIVATE:
+                        is_lp = True
+                else:
+                    is_lp = is_lp or bool(raw_c.get("is_private"))
             else:
-                is_lp = is_lp or bool(raw_c.get("is_private"))
+                if stored_scope_pp is not None:
+                    if not eff_viewer.can_see(stored_scope_pp):
+                        continue
+                    if stored_scope_pp == cs.SCOPE_LOCAL_PRIVATE:
+                        is_lp = True
+                else:
+                    is_lp = is_lp or bool(raw_c.get("is_private"))
             card_scope = _derive_effective_card_scope(card_meta, ep_scope, card_private=is_lp)
+            if stored_scope_pp is not None:
+                if stored_scope_pp == cs.SCOPE_LOCAL_PRIVATE:
+                    card_scope = cs.SCOPE_LOCAL_PRIVATE
+                elif card_scope == cs.SCOPE_PUBLIC or (
+                    card_scope == cs.SCOPE_REPO_PRIVATE and stored_scope_pp != cs.SCOPE_REPO_PRIVATE
+                ):
+                    card_scope = stored_scope_pp
             is_lp = bool(is_lp or card_scope == cs.SCOPE_LOCAL_PRIVATE)
             is_priv = bool(is_lp or card_scope != cs.SCOPE_PUBLIC)
         else:
@@ -7630,6 +7727,15 @@ def _tool_autopilot_report(server: "EosMcpServer", args: dict[str, Any]) -> dict
             pass
 
     eff_viewer_rep = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    explicit_excl_rep = _resolve_exclude_private_req(server, args)
+    try:
+        _rep_sig = inspect.signature(cns_autopilot_kernel.build_autopilot_status_report)
+        rep_accepts_viewer = "viewer" in _rep_sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in _rep_sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        rep_accepts_viewer = False
+    rep_excl = bool(explicit_excl_rep) if rep_accepts_viewer else bool(exclude_private)
     report = _call_with_optional_viewer(
         cns_autopilot_kernel.build_autopilot_status_report,
         server.repo_root,
@@ -7637,7 +7743,7 @@ def _tool_autopilot_report(server: "EosMcpServer", args: dict[str, Any]) -> dict
         history=history_limit,
         epic=epic_arg,
         include_markdown=include_markdown,
-        exclude_private=exclude_private,
+        exclude_private=rep_excl,
         repo_config=sec_ctx["cfg"],
         viewer=eff_viewer_rep,
     )
@@ -9527,15 +9633,17 @@ def _tool_next_batch(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, 
 def _tool_housekeep_plan(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     exclude_private, gate_verdict, sec_ctx = _resolve_mcp_exclude_private(server, args)
     eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    explicit_excl = _resolve_exclude_private_req(server, args)
     plan = cns_housekeep.run_housekeep(
         server.repo_root,
         apply=False,
         mode=str(args["mode"]) if args.get("mode") else None,
         trigger=str(args.get("trigger") or "manual"),
         respect_cooldown=bool(args.get("respect_cooldown", False)),
-        exclude_private=exclude_private,
+        exclude_private=bool(explicit_excl),
         viewer=eff_viewer,
     )
+    eff_excl_out = bool(plan.get("exclude_private", exclude_private))
     hk_status = cns_housekeep.get_housekeep_status(server.repo_root)
     payload: dict[str, Any] = {
         **plan,
@@ -9545,16 +9653,17 @@ def _tool_housekeep_plan(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
         "outcome_state": "done",
     }
     out = _scrub_host_paths_obj(payload, server.repo_root)
-    if exclude_private:
+    if eff_excl_out:
         priv_ids, priv_rels, _ = _collect_private_epic_scope(server.repo_root)
         out = _scrub_private_obj_recursive(out, server.repo_root, priv_ids, priv_rels)
-    out["exclude_private"] = exclude_private
+    out["exclude_private"] = eff_excl_out
     return out
 
 
 def _tool_housekeep_run(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     exclude_private, gate_verdict, sec_ctx = _resolve_mcp_exclude_private(server, args)
     eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    explicit_excl = _resolve_exclude_private_req(server, args)
     apply = bool(args.get("apply", False))
     res = cns_housekeep.run_housekeep(
         server.repo_root,
@@ -9562,9 +9671,10 @@ def _tool_housekeep_run(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
         mode=str(args["mode"]) if args.get("mode") else None,
         trigger=str(args.get("trigger") or "manual"),
         respect_cooldown=bool(args.get("respect_cooldown", False)),
-        exclude_private=exclude_private,
+        exclude_private=bool(explicit_excl),
         viewer=eff_viewer,
     )
+    eff_excl_out = bool(res.get("exclude_private", exclude_private))
     res_status = str(res.get("status") or "")
     if res_status == "blocked_by_breaker":
         outcome = "refused"
@@ -9578,10 +9688,10 @@ def _tool_housekeep_run(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
         "outcome_state": outcome,
     }
     out = _scrub_host_paths_obj(payload, server.repo_root)
-    if exclude_private:
+    if eff_excl_out:
         priv_ids, priv_rels, _ = _collect_private_epic_scope(server.repo_root)
         out = _scrub_private_obj_recursive(out, server.repo_root, priv_ids, priv_rels)
-    out["exclude_private"] = exclude_private
+    out["exclude_private"] = eff_excl_out
     return out
 
 
@@ -12147,6 +12257,7 @@ class CnsMcpServer:
             else _classify_mcp_outcome_state(error_type, is_error=True)
         )
         scrub_private = False
+        scrub_uris = error_type in ("ArtifactLockedError", "ArtifactRedactedError", "PrivacyPolicyError")
         if self.profile != "inbox_only":
             try:
                 eff_v = viewer if viewer is not None else _resolve_server_viewer(self, {})
@@ -12155,8 +12266,12 @@ class CnsMcpServer:
                 scrub_private = True
         if self.profile == "inbox_only":
             eff_message = self._scrub_inbox_only_text(message)
+            if scrub_uris:
+                eff_message = _scrub_cns_uris(eff_message)
         elif scrub_private:
             eff_message = _scrub_private_error_text(self, message)
+        elif scrub_uris:
+            eff_message = _scrub_cns_uris(message)
         else:
             eff_message = message
         payload: dict[str, Any] = {
@@ -12171,14 +12286,17 @@ class CnsMcpServer:
                     if k == "details":
                         continue
                     if isinstance(v, str):
-                        payload[k] = self._scrub_inbox_only_text(v)
+                        val_out = self._scrub_inbox_only_text(v)
+                        payload[k] = _scrub_cns_uris(val_out) if scrub_uris else val_out
                     elif isinstance(v, list):
                         payload[k] = [
-                            self._scrub_inbox_only_text(item) if isinstance(item, str) else item
+                            (_scrub_cns_uris(self._scrub_inbox_only_text(item)) if scrub_uris else self._scrub_inbox_only_text(item))
+                            if isinstance(item, str)
+                            else (_scrub_cns_uris_obj(item) if scrub_uris else item)
                             for item in v
                         ]
                     else:
-                        payload[k] = v
+                        payload[k] = _scrub_cns_uris_obj(v) if scrub_uris else v
             elif scrub_private:
                 for k, v in extra.items():
                     if k == "details":
@@ -12191,7 +12309,10 @@ class CnsMcpServer:
                             for item in v
                         ]
                     else:
-                        payload[k] = v
+                        payload[k] = _scrub_cns_uris_obj(v) if scrub_uris else v
+            elif scrub_uris:
+                for k, v in extra.items():
+                    payload[k] = _scrub_cns_uris_obj(v)
             else:
                 payload.update(extra)
         return {
@@ -12381,7 +12502,10 @@ class CnsMcpServer:
         try:
             payload = self._run_silently(reader)
         except Exception as exc:  # noqa: BLE001
-            raise _JsonRpcError(-32603, f"Failed to read resource {clean_uri!r}: {exc}") from exc
+            err_txt = str(exc)
+            if type(exc).__name__ in ("ArtifactLockedError", "ArtifactRedactedError", "PrivacyPolicyError"):
+                err_txt = _scrub_cns_uris(err_txt)
+            raise _JsonRpcError(-32603, f"Failed to read resource {clean_uri!r}: {err_txt}") from exc
         return {
             "contents": [
                 {

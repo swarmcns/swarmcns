@@ -5742,6 +5742,18 @@ def compute_proof_readiness_snapshot(
 
     import cns_storage_governance as _gov
 
+    cs_snap: Any = None
+    store_reg_snap: Any = None
+    if epic_mod._has_configured_storage_mounts(root):
+        try:
+            import cns_storage as _cs_mod  # noqa: PLC0415
+
+            cs_snap = _cs_mod
+            store_reg_snap = _cs_mod.StoreRegistry.for_repo(root)
+        except Exception:
+            cs_snap = None
+            store_reg_snap = None
+
     if viewer is not None:
         eff_visible = frozenset(str(s) for s in getattr(viewer, "visible", ("public",)))
         viewer_hash: str | None = str(getattr(viewer, "viewer_clearance_hash", "") or "") or None
@@ -5793,6 +5805,23 @@ def compute_proof_readiness_snapshot(
                                 ep_scope_snap = "local_private"
                         elif bool(_em_snap.get("private", False)):
                             ep_scope_snap = "local_private"
+            elif store_reg_snap is not None and cs_snap is not None:
+                _ep_ref_snap = store_reg_snap.to_ref(_ep_md_snap, repo_root=root, for_write=False)
+                _ep_store_snap = store_reg_snap.get_provider(_ep_ref_snap.mount)
+                _ep_stat_snap = _ep_store_snap.stat(
+                    _ep_ref_snap,
+                    viewer=cs_snap.ViewerContext.local_cli(),
+                )
+                _ep_stored_sc = getattr(_ep_stat_snap, "scope_id", None)
+                if _ep_stored_sc:
+                    _ep_norm_sc = cs_snap.normalize_scope_id(_ep_stored_sc)
+                    if _ep_norm_sc == "local_private":
+                        ep_scope_snap = "local_private"
+                        is_ep_priv = True
+                    elif ep_scope_snap == "public" or (
+                        ep_scope_snap == "repo_private" and _ep_norm_sc != "repo_private"
+                    ):
+                        ep_scope_snap = _ep_norm_sc
         except Exception:
             pass
         for cid in sorted(cards.keys()):
@@ -5838,6 +5867,32 @@ def compute_proof_readiness_snapshot(
                     c_scope_snap = "repo_private"
                 else:
                     c_scope_snap = "local_private" if is_priv else ep_scope_snap
+            if (
+                store_reg_snap is not None
+                and cs_snap is not None
+                and getattr(c, "ref", None) is not None
+                and getattr(c, "path", None) is None
+            ):
+                try:
+                    _c_store_snap = store_reg_snap.get_provider(c.ref.mount)
+                    _c_stat_snap = _c_store_snap.stat(
+                        c.ref,
+                        viewer=cs_snap.ViewerContext.local_cli(),
+                    )
+                    _c_stored_sc = getattr(_c_stat_snap, "scope_id", None)
+                    if _c_stored_sc:
+                        _c_norm_sc = cs_snap.normalize_scope_id(_c_stored_sc)
+                        if _c_norm_sc == "local_private":
+                            c_scope_snap = "local_private"
+                            is_priv = True
+                        elif c_scope_snap == "public" or (
+                            c_scope_snap == "repo_private" and _c_norm_sc != "repo_private"
+                        ):
+                            c_scope_snap = _c_norm_sc
+                except Exception:
+                    # Fail closed on non-POSIX stat error so out-of-scope cards cannot leak.
+                    c_scope_snap = "local_private"
+                    is_priv = True
             if eff_visible is not None and c_scope_snap not in eff_visible:
                 locked_scopes_snap.add(c_scope_snap)
                 locked_artifact_count_snap += 1
@@ -5917,6 +5972,7 @@ def compute_proof_readiness_snapshot(
                 "id": c.id,
                 "title": title,
                 "status": c.status,
+                "scope_id": c_scope_snap,
                 "is_private": is_priv,
                 "proof_ready": proof_ready,
                 "has_valid_receipt": all_rec_valid,

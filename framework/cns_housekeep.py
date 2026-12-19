@@ -478,6 +478,286 @@ def _write_housekeep_state_unlocked(
 # ---------------------------------------------------------------------------
 
 
+def _narrow_scope_id(base_scope: str, other_scope: str, cs: Any) -> str:
+    """Return the stricter of two canonical scope IDs without ever widening."""
+    a = cs.normalize_scope_id(base_scope)
+    b = cs.normalize_scope_id(other_scope)
+    if a == cs.SCOPE_LOCAL_PRIVATE or b == cs.SCOPE_LOCAL_PRIVATE:
+        return cs.SCOPE_LOCAL_PRIVATE
+    if a == cs.SCOPE_PUBLIC:
+        return b
+    if b == cs.SCOPE_PUBLIC:
+        return a
+    if a == cs.SCOPE_REPO_PRIVATE:
+        return b
+    if b == cs.SCOPE_REPO_PRIVATE:
+        return a
+    return a
+
+
+def _load_local_scope_map(root: Path) -> dict[str, str]:
+    """Load the ``git_plain`` scope sidecar map once per housekeeping scan."""
+    try:
+        cs = _storage_spi()
+        reg = cs.StoreRegistry.for_repo(root)
+        prov = reg.get_provider(cs.DEFAULT_MOUNT)
+        if prov.capabilities().backend_id != cs.DEFAULT_BACKEND:
+            return {}
+        if not hasattr(prov, "_load_scope_map_locked"):
+            return {}
+        lock = getattr(prov, "_lock", None)
+        if lock is not None:
+            with lock:
+                return dict(prov._load_scope_map_locked())
+        return dict(prov._load_scope_map_locked())
+    except Exception:
+        return {}
+
+
+def _scope_from_frontmatter(meta: Any, cs: Any) -> str:
+    """Derive canonical ScopeId from EPIC.md or card frontmatter without widening."""
+    if not isinstance(meta, Mapping):
+        return cs.SCOPE_PUBLIC
+    raw_vis_val = meta.get("visibility")
+    raw_vis = "private" if raw_vis_val is True else str(raw_vis_val or "").strip().lower()
+    priv_raw = meta.get("private")
+    is_priv_raw = meta.get("is_private")
+    if (
+        priv_raw is True
+        or (isinstance(priv_raw, str) and priv_raw.strip().lower() in ("true", "yes", "1"))
+        or is_priv_raw is True
+        or (isinstance(is_priv_raw, str) and is_priv_raw.strip().lower() in ("true", "yes", "1"))
+        or raw_vis in ("private", "local_private", "internal", "founder_private")
+    ):
+        return cs.SCOPE_LOCAL_PRIVATE
+    scope = cs.SCOPE_PUBLIC
+    raw_sc = str(meta.get("scope_id") or "").strip()
+    if raw_sc:
+        scope = _narrow_scope_id(scope, raw_sc, cs)
+    if raw_vis in ("repo_private", "tracked"):
+        scope = _narrow_scope_id(scope, cs.SCOPE_REPO_PRIVATE, cs)
+    return scope
+
+
+def _resolve_epic_scope_id(
+    root: Path,
+    ep_dir: Path,
+    *,
+    policy: dict[str, Any] | None = None,
+    configured_streams: list[dict[str, Any]] | None = None,
+    scope_map: dict[str, str] | None = None,
+) -> str:
+    """Resolve canonical ScopeId for an epic using stream, EPIC.md, policy, and sidecar scope."""
+    cs = _storage_spi()
+    try:
+        rr_res = root.resolve()
+        ep_res = ep_dir.resolve()
+        for local_name in (".cns-local", ".eos-local"):
+            res_local = (rr_res / local_name).resolve()
+            if ep_res == res_local or ep_res.is_relative_to(res_local):
+                return cs.SCOPE_LOCAL_PRIVATE
+    except OSError:
+        return cs.SCOPE_LOCAL_PRIVATE
+
+    ep_scope = cs.SCOPE_PUBLIC
+    try:
+        streams_list = (
+            configured_streams
+            if configured_streams is not None
+            else cns_privacy._load_all_configured_streams(root)
+        )
+        owning = cns_privacy._resolve_stream_for_epic(ep_dir.resolve(), root.resolve(), streams_list)
+    except Exception:
+        return cs.SCOPE_LOCAL_PRIVATE
+    if owning is not None:
+        if bool(owning.get("private", False)) or str(owning.get("kind") or "").strip().lower() == "triage_inbox":
+            return cs.SCOPE_LOCAL_PRIVATE
+        raw_st_sc = str(owning.get("scope_id") or "").strip()
+        if raw_st_sc:
+            ep_scope = _narrow_scope_id(ep_scope, raw_st_sc, cs)
+        raw_sv = owning.get("_normalized_visibility") or owning.get("visibility")
+        if raw_sv is not None:
+            try:
+                norm_sv = cns_privacy.normalize_visibility_fail_closed(
+                    raw_sv,
+                    context=f"stream {str(owning.get('id') or '<unnamed>')!r} visibility",
+                )
+            except Exception:
+                return cs.SCOPE_LOCAL_PRIVATE
+            if norm_sv == "local_private":
+                return cs.SCOPE_LOCAL_PRIVATE
+            if norm_sv == "repo_private":
+                ep_scope = _narrow_scope_id(ep_scope, cs.SCOPE_REPO_PRIVATE, cs)
+            elif norm_sv not in ("public", ""):
+                ep_scope = _narrow_scope_id(ep_scope, norm_sv, cs)
+
+    try:
+        if cns_privacy.is_epic_in_private_stream(root, ep_dir, policy=policy, configured_streams=configured_streams):
+            return cs.SCOPE_LOCAL_PRIVATE
+    except Exception:
+        return cs.SCOPE_LOCAL_PRIVATE
+
+    ep_md: Path | None = None
+    for meta_name in ("_cns", "_eos"):
+        cand = ep_dir / meta_name / "EPIC.md"
+        if cand.is_file():
+            ep_md = cand
+            break
+    if ep_md is not None:
+        try:
+            ep_fm, _ = cns_privacy._split_card_front_matter(ep_md)
+        except Exception:
+            return cs.SCOPE_LOCAL_PRIVATE
+        ep_scope = _narrow_scope_id(ep_scope, _scope_from_frontmatter(ep_fm, cs), cs)
+        if scope_map:
+            try:
+                rel_md = ep_md.resolve().relative_to(root.resolve()).as_posix()
+            except ValueError:
+                rel_md = ""
+            if rel_md and rel_md in scope_map:
+                ep_scope = _narrow_scope_id(ep_scope, scope_map[rel_md], cs)
+
+    try:
+        if cns_privacy.is_epic_meta_private(ep_dir):
+            return cs.SCOPE_LOCAL_PRIVATE
+    except Exception:
+        return cs.SCOPE_LOCAL_PRIVATE
+    return ep_scope
+
+
+def _collect_scope_visibility_index(root: Path, eff_viewer: Any) -> dict[str, Any]:
+    """Collect out-of-scope epics, streams, and cards (including sidecar scopes) for ``eff_viewer``."""
+    cs = _storage_spi()
+    cns_gc = _import_sibling("cns_gc")
+    epic_mod = _import_sibling("epic")
+    oos_ids: set[str] = set()
+    oos_rels: list[str] = []
+    oos_card_uids: set[str] = set()
+    oos_cards_by_epic: dict[str, set[str]] = {}
+    epic_scopes: dict[str, str] = {}
+    card_scopes: dict[str, str] = {}
+    scope_map = _load_local_scope_map(root)
+    rr_res = root.resolve()
+
+    def _add_rel(rel_p: str) -> None:
+        norm = str(rel_p or "").replace("\\", "/").strip("/")
+        if norm and norm not in oos_rels:
+            oos_rels.append(norm)
+
+    try:
+        policy = cns_privacy.load_privacy_policy(root)
+        configured_streams = cns_privacy._load_all_configured_streams(root)
+        for st in configured_streams:
+            if not isinstance(st, dict):
+                continue
+            st_scope = cs.SCOPE_PUBLIC
+            if bool(st.get("private")) or str(st.get("kind") or "").strip().lower() == "triage_inbox":
+                st_scope = cs.SCOPE_LOCAL_PRIVATE
+            else:
+                raw_sc = str(st.get("scope_id") or "").strip()
+                if raw_sc:
+                    st_scope = _narrow_scope_id(st_scope, raw_sc, cs)
+                raw_sv = st.get("_normalized_visibility") or st.get("visibility")
+                if raw_sv is not None:
+                    try:
+                        norm_sv = cns_privacy.normalize_visibility_fail_closed(
+                            raw_sv,
+                            context=f"stream {str(st.get('id') or '<unnamed>')!r} visibility",
+                        )
+                    except Exception:
+                        norm_sv = cs.SCOPE_LOCAL_PRIVATE
+                    if norm_sv == "local_private":
+                        st_scope = cs.SCOPE_LOCAL_PRIVATE
+                    elif norm_sv == "repo_private":
+                        st_scope = _narrow_scope_id(st_scope, cs.SCOPE_REPO_PRIVATE, cs)
+                    elif norm_sv not in ("public", ""):
+                        st_scope = _narrow_scope_id(st_scope, norm_sv, cs)
+            if not eff_viewer.can_see(st_scope):
+                sid = str(st.get("id") or "").strip()
+                if sid:
+                    oos_ids.add(sid)
+                for rel_p in cns_privacy._stream_paths(st, root):
+                    _add_rel(rel_p)
+
+        for ep_dir in cns_gc._discover_epic_dirs(root, include_private=True):
+            ep_name = ep_dir.name
+            try:
+                ep_rel = ep_dir.resolve().relative_to(rr_res).as_posix()
+            except ValueError:
+                ep_rel = ""
+            ep_scope = _resolve_epic_scope_id(
+                root,
+                ep_dir,
+                policy=policy,
+                configured_streams=configured_streams,
+                scope_map=scope_map,
+            )
+            epic_scopes[ep_name] = ep_scope
+            if ep_rel:
+                epic_scopes[ep_rel] = ep_scope
+            if not eff_viewer.can_see(ep_scope):
+                oos_ids.add(ep_name)
+                if ep_rel:
+                    _add_rel(ep_rel)
+
+            work_dir = None
+            for m in ("_cns", "_eos"):
+                cand = ep_dir / m / "work"
+                if cand.is_dir() and not cand.is_symlink():
+                    work_dir = cand
+                    break
+            if work_dir is None:
+                continue
+            for cf in sorted(work_dir.glob("*.md")):
+                if cf.is_symlink() or not cf.is_file():
+                    continue
+                cid = cf.stem
+                try:
+                    cf_rel = cf.resolve().relative_to(rr_res).as_posix()
+                except ValueError:
+                    cf_rel = ""
+                c_scope = ep_scope
+                if cf_rel and cf_rel in scope_map:
+                    c_scope = _narrow_scope_id(c_scope, scope_map[cf_rel], cs)
+                try:
+                    parsed = epic_mod.parse_card(cf)
+                    if not getattr(parsed, "error", None):
+                        cid = str(getattr(parsed, "id", "") or cf.stem).strip() or cf.stem
+                        meta = getattr(parsed, "meta", None) or {}
+                        c_scope = _narrow_scope_id(c_scope, _scope_from_frontmatter(meta, cs), cs)
+                        tags = parsed.lst("tags") if hasattr(parsed, "lst") else []
+                        stream_id = str(meta.get("stream") or "").strip() or None
+                        if cns_privacy.card_has_local_private_policy(
+                            meta,
+                            root,
+                            epic_root=ep_dir,
+                            stream_id=stream_id,
+                            tags=tags,
+                            policy=policy,
+                        ):
+                            c_scope = cs.SCOPE_LOCAL_PRIVATE
+                except Exception:
+                    c_scope = cs.SCOPE_LOCAL_PRIVATE
+                uid = f"{ep_name}/{cid}"
+                card_scopes[uid] = c_scope
+                if not eff_viewer.can_see(c_scope):
+                    oos_card_uids.add(uid)
+                    oos_cards_by_epic.setdefault(ep_name, set()).add(cid)
+                    if cf_rel:
+                        _add_rel(cf_rel)
+    except Exception:
+        pass
+
+    return {
+        "epic_scopes": epic_scopes,
+        "card_scopes": card_scopes,
+        "out_of_scope_ids": oos_ids,
+        "out_of_scope_rels": oos_rels,
+        "out_of_scope_card_uids": oos_card_uids,
+        "out_of_scope_cards_by_epic": oos_cards_by_epic,
+    }
+
+
 def _collect_private_scope(root: Path) -> tuple[set[str], list[str]]:
     cns_gc = _import_sibling("cns_gc")
     priv_ids: set[str] = set()
@@ -501,7 +781,7 @@ def _collect_private_scope(root: Path) -> tuple[set[str], list[str]]:
             try:
                 is_ep_priv = bool(
                     cns_privacy.is_epic_in_private_stream(root, ep_dir)
-                    or cns_privacy.is_epic_meta_private(ep_dir, repo_root=root, policy=policy)
+                    or cns_privacy.is_epic_meta_private(ep_dir)
                 )
             except Exception:
                 is_ep_priv = False
@@ -548,16 +828,16 @@ def _collect_private_card_scope(root: Path) -> tuple[set[str], dict[str, set[str
                     tags = parsed.lst("tags") if hasattr(parsed, "lst") else []
                     stream_id = str(meta.get("stream") or "").strip() or None
                     is_priv = bool(
-                        vis in ("private", "local_private", "repo_private", "founder_private")
+                        vis in ("private", "local_private", "founder_private")
                         or meta.get("private") is True
                         or str(meta.get("private") or "").strip().lower() in ("true", "yes", "1")
-                        or cns_privacy.card_matches_private_policy(
-                            visibility=vis or None,
+                        or cns_privacy.card_has_local_private_policy(
+                            meta,
+                            root,
+                            epic_root=ep_dir,
                             stream_id=stream_id,
                             tags=tags,
-                            card_meta=meta,
                             policy=policy,
-                            repo_root=root,
                         )
                     )
                     if is_priv and cid:
@@ -574,15 +854,18 @@ def _is_private_ref(
     raw: Any,
     priv_ids: set[str],
     priv_rels: list[str],
+    *,
+    check_local_dirs: bool = True,
 ) -> bool:
     if not raw:
         return False
     txt = str(raw).replace("\\", "/").strip()
     if not txt:
         return False
-    low = txt.lower()
-    if ".cns-local/" in low or ".eos-local/" in low or "internal/private/" in low or "internal/founder-private/" in low:
-        return True
+    if check_local_dirs:
+        low = txt.lower()
+        if ".cns-local/" in low or ".eos-local/" in low or "internal/private/" in low or "internal/founder-private/" in low:
+            return True
     for pid in priv_ids:
         if txt == pid or txt.startswith(f"{pid}/") or f"/{pid}/" in txt or txt.endswith(f"/{pid}"):
             return True
@@ -902,7 +1185,7 @@ def run_housekeep(
                 if t.strip()
             ]
             eff_viewer = eff_viewer.intersect_scopes(tuple(dict.fromkeys(parsed_sc)))
-    exclude_private = bool(eff_viewer.is_static_export or eff_viewer.visible.issubset({cns_storage.SCOPE_PUBLIC}))
+    exclude_private = bool(eff_viewer.is_static_export or not eff_viewer.can_see(cns_storage.SCOPE_LOCAL_PRIVATE))
     clean_trigger = str(trigger or "manual").strip().lower()
     if clean_trigger not in HOUSEKEEP_TRIGGERS:
         raise ValueError(f"Unknown housekeeping trigger {trigger!r}; expected one of {', '.join(HOUSEKEEP_TRIGGERS)}")
@@ -1078,7 +1361,26 @@ def run_housekeep(
     kill_switch_active = bool(ks_state.get("active", False))
     board_paused = bool(ctrl_state.get("paused", False))
 
+    vis_idx = _collect_scope_visibility_index(root, eff_viewer) if not is_non_posix else {
+        "epic_scopes": {},
+        "card_scopes": {},
+        "out_of_scope_ids": set(),
+        "out_of_scope_rels": [],
+        "out_of_scope_card_uids": set(),
+        "out_of_scope_cards_by_epic": {},
+    }
     priv_ids, priv_rels = _collect_private_scope(root) if exclude_private else (set(), [])
+    oos_ids: set[str] = set(priv_ids) | set(vis_idx["out_of_scope_ids"])
+    oos_rels: list[str] = list(dict.fromkeys([*priv_rels, *vis_idx["out_of_scope_rels"]]))
+    oos_epic_scopes: dict[str, str] = vis_idx["epic_scopes"]
+    oos_card_scopes: dict[str, str] = vis_idx["card_scopes"]
+    oos_card_uids: set[str] = set(vis_idx["out_of_scope_card_uids"])
+    oos_cards_by_epic: dict[str, set[str]] = {
+        k: set(v) for k, v in vis_idx["out_of_scope_cards_by_epic"].items()
+    }
+    has_scope_filter = bool(
+        exclude_private or oos_ids or oos_rels or oos_card_uids or oos_cards_by_epic
+    )
 
     tier1_actions: list[dict[str, Any]] = []
     tier2_candidates: list[dict[str, Any]] = []
@@ -1102,6 +1404,27 @@ def run_housekeep(
             viewer=eff_viewer,
         )
         drift_items = list(drift_scan.get("items") or [])
+        if has_scope_filter and drift_items:
+            drift_items = [
+                it
+                for it in drift_items
+                if not (
+                    _is_private_ref(it.get("epic_id"), oos_ids, oos_rels, check_local_dirs=exclude_private)
+                    or (
+                        it.get("epic_id")
+                        and it.get("epic_id") in oos_epic_scopes
+                        and not eff_viewer.can_see(oos_epic_scopes[str(it.get("epic_id"))])
+                    )
+                    or (
+                        it.get("epic_id")
+                        and it.get("card_id")
+                        and (
+                            f"{it.get('epic_id')}/{it.get('card_id')}" in oos_card_uids
+                            or str(it.get("card_id")) in oos_cards_by_epic.get(str(it.get("epic_id")), ())
+                        )
+                    )
+                )
+            ]
         if drift_items:
             verdict = evaluate_housekeep_action_gate(
                 "tier1_auto_do",
@@ -1147,14 +1470,14 @@ def run_housekeep(
     if bool(t1_cfg.get("prune_stale_board")):
         all_res = cns_board.list_reservations(root, include_expired=True)
         expired_res = [r for r in all_res if not r.get("is_active", False)]
-        if exclude_private:
+        if has_scope_filter:
             expired_res = [
                 r
                 for r in expired_res
                 if not (
-                    _is_private_ref(r.get("epic"), priv_ids, priv_rels)
-                    or _is_private_ref(r.get("resource"), priv_ids, priv_rels)
-                    or _is_private_ref(r.get("key"), priv_ids, priv_rels)
+                    _is_private_ref(r.get("epic"), oos_ids, oos_rels, check_local_dirs=exclude_private)
+                    or _is_private_ref(r.get("resource"), oos_ids, oos_rels, check_local_dirs=exclude_private)
+                    or _is_private_ref(r.get("key"), oos_ids, oos_rels, check_local_dirs=exclude_private)
                 )
             ]
         if expired_res:
@@ -1179,7 +1502,7 @@ def run_housekeep(
             if verdict == "execute_auto_do":
                 allowed_res_keys = (
                     {str(r.get("key") or "") for r in expired_res if str(r.get("key") or "")}
-                    if exclude_private
+                    if has_scope_filter
                     else None
                 )
                 pruned = cns_board.prune_expired_reservations(root, allowed_keys=allowed_res_keys)
@@ -1236,6 +1559,13 @@ def run_housekeep(
         )
         doc_findings = list(doc_report.get("findings") or [])
         priv_card_uids, priv_cards_by_epic = _collect_private_card_scope(root) if exclude_private else (set(), {})
+        for _u in priv_card_uids:
+            oos_card_uids.add(_u)
+        for _ep_k, _cids in priv_cards_by_epic.items():
+            oos_cards_by_epic.setdefault(_ep_k, set()).update(_cids)
+        has_scope_filter = bool(
+            exclude_private or oos_ids or oos_rels or oos_card_uids or oos_cards_by_epic
+        )
 
     # Tier 2: DOC-06 forgotten_cards
     if bool(t2_cfg.get("forgotten_cards")):
@@ -1249,11 +1579,21 @@ def run_housekeep(
                 ep_name = str(card_hit.get("epic") or "").strip()
                 ep_rel = str(card_hit.get("epic_rel") or "").strip()
                 cid = str(card_hit.get("id") or "").strip()
-                if exclude_private and (
-                    _is_private_ref(ep_name, priv_ids, priv_rels)
-                    or _is_private_ref(ep_rel, priv_ids, priv_rels)
-                    or (ep_name and cid and cid in priv_cards_by_epic.get(ep_name, ()))
-                    or (ep_name and cid and f"{ep_name}/{cid}" in priv_card_uids)
+                uid = f"{ep_name}/{cid}" if (ep_name and cid) else ""
+                ep_sc = oos_epic_scopes.get(ep_name) or oos_epic_scopes.get(ep_rel)
+                card_sc = oos_card_scopes.get(uid) if uid else None
+                if (
+                    (ep_sc is not None and not eff_viewer.can_see(ep_sc))
+                    or (card_sc is not None and not eff_viewer.can_see(card_sc))
+                    or (
+                        has_scope_filter
+                        and (
+                            _is_private_ref(ep_name, oos_ids, oos_rels, check_local_dirs=exclude_private)
+                            or _is_private_ref(ep_rel, oos_ids, oos_rels, check_local_dirs=exclude_private)
+                            or (ep_name and cid and cid in oos_cards_by_epic.get(ep_name, ()))
+                            or (uid and uid in oos_card_uids)
+                        )
+                    )
                 ):
                     continue
                 if ep_name:
@@ -1284,23 +1624,27 @@ def run_housekeep(
                 ep_name = str(fail_ep.get("epic") or "").strip()
                 if not ep_name:
                     continue
-                if exclude_private and _is_private_ref(ep_name, priv_ids, priv_rels):
+                ep_sc = oos_epic_scopes.get(ep_name)
+                if (ep_sc is not None and not eff_viewer.can_see(ep_sc)) or (
+                    has_scope_filter
+                    and _is_private_ref(ep_name, oos_ids, oos_rels, check_local_dirs=exclude_private)
+                ):
                     continue
                 fp = f"hk:invalid_epic:{ep_name}"
                 err_cnt = int(fail_ep.get("error_count") or len(fail_ep.get("errors") or []) or 1)
                 raw_errs = [str(x) for x in (fail_ep.get("sample") or fail_ep.get("errors") or [])]
-                if exclude_private:
-                    ep_priv_cids = priv_cards_by_epic.get(ep_name, set())
+                if has_scope_filter:
+                    ep_oos_cids = oos_cards_by_epic.get(ep_name, set())
                     safe_errs: list[str] = []
                     for err_txt in raw_errs:
-                        if _is_private_ref(err_txt, priv_ids, priv_rels):
+                        if _is_private_ref(err_txt, oos_ids, oos_rels, check_local_dirs=exclude_private):
                             continue
                         if any(
                             re.search(rf"(?<![A-Za-z0-9_-]){re.escape(pcid)}(?![A-Za-z0-9_-])", err_txt)
-                            for pcid in ep_priv_cids
+                            for pcid in ep_oos_cids
                         ):
                             continue
-                        safe_errs.append(_scrub_host_text(err_txt, root))
+                        safe_errs.append(_scrub_host_text(err_txt, root) if exclude_private else err_txt)
                     sample_err = "; ".join(safe_errs[:3])
                 else:
                     sample_err = "; ".join(raw_errs[:3])
@@ -1329,20 +1673,20 @@ def run_housekeep(
                 wt_bound = str(wt.get("bound_card") or "")
                 wt_path = str(wt.get("path") or "")
                 dirty_cns = list(wt.get("dirty_eos_files") or wt.get("dirty_cns_files") or [])
-                if exclude_private and (
-                    _is_private_ref(wt_branch, priv_ids, priv_rels)
-                    or _is_private_ref(wt_bound, priv_ids, priv_rels)
-                    or _is_private_ref(wt_path, priv_ids, priv_rels)
-                    or any(_is_private_ref(p, priv_ids, priv_rels) for p in dirty_cns)
-                    or (wt_bound and wt_bound in priv_card_uids)
+                if has_scope_filter and (
+                    _is_private_ref(wt_branch, oos_ids, oos_rels, check_local_dirs=exclude_private)
+                    or _is_private_ref(wt_bound, oos_ids, oos_rels, check_local_dirs=exclude_private)
+                    or _is_private_ref(wt_path, oos_ids, oos_rels, check_local_dirs=exclude_private)
+                    or any(_is_private_ref(p, oos_ids, oos_rels, check_local_dirs=exclude_private) for p in dirty_cns)
+                    or (wt_bound and wt_bound in oos_card_uids)
                     or any(
                         wt_bound and (wt_bound == pcid or wt_bound.endswith(f"/{pcid}"))
-                        for pcids in priv_cards_by_epic.values()
+                        for pcids in oos_cards_by_epic.values()
                         for pcid in pcids
                     )
                     or any(
                         any(f"/{pcid}.md" in str(p).replace("\\", "/") or str(p).endswith(f"{pcid}.md") for pcid in pcids)
-                        for pcids in priv_cards_by_epic.values()
+                        for pcids in oos_cards_by_epic.values()
                         for p in dirty_cns
                     )
                 ):
@@ -1385,10 +1729,20 @@ def run_housekeep(
                 continue
             uid = str(item.get("uid") or "")
             ep_name = str(item.get("epic") or (uid.split("/", 1)[0] if "/" in uid else "")).strip() or "repo"
-            if exclude_private and (
-                bool(item.get("private"))
-                or _is_private_ref(ep_name, priv_ids, priv_rels)
-                or _is_private_ref(uid, priv_ids, priv_rels)
+            ep_sc = oos_epic_scopes.get(ep_name)
+            card_sc = oos_card_scopes.get(uid) if uid else None
+            if (
+                (ep_sc is not None and not eff_viewer.can_see(ep_sc))
+                or (card_sc is not None and not eff_viewer.can_see(card_sc))
+                or (
+                    has_scope_filter
+                    and (
+                        (exclude_private and bool(item.get("private")))
+                        or _is_private_ref(ep_name, oos_ids, oos_rels, check_local_dirs=exclude_private)
+                        or _is_private_ref(uid, oos_ids, oos_rels, check_local_dirs=exclude_private)
+                        or uid in oos_card_uids
+                    )
+                )
             ):
                 continue
             stale_by_epic.setdefault(ep_name, []).append(item)
@@ -1498,15 +1852,15 @@ def run_housekeep(
         raw_path = str(df.get("path") or "")
         raw_sum = str(df.get("summary") or "")
         raw_rec = str(df.get("recommendation") or "")
-        if exclude_private and (
-            _is_private_ref(raw_path, priv_ids, priv_rels)
-            or _is_private_ref(raw_sum, priv_ids, priv_rels)
-            or _is_private_ref(raw_rec, priv_ids, priv_rels)
+        if has_scope_filter and (
+            _is_private_ref(raw_path, oos_ids, oos_rels, check_local_dirs=exclude_private)
+            or _is_private_ref(raw_sum, oos_ids, oos_rels, check_local_dirs=exclude_private)
+            or _is_private_ref(raw_rec, oos_ids, oos_rels, check_local_dirs=exclude_private)
             or any(
                 f"/{pcid}.md" in txt.replace("\\", "/")
                 or re.search(rf"(?<![A-Za-z0-9_-]){re.escape(pcid)}(?![A-Za-z0-9_-])", txt)
                 for txt in (raw_path, raw_sum, raw_rec)
-                for pcids in priv_cards_by_epic.values()
+                for pcids in oos_cards_by_epic.values()
                 for pcid in pcids
             )
         ):
