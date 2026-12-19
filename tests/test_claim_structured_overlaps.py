@@ -690,3 +690,56 @@ def test_p1_r28_2_mcp_epic_scope_info_clamps_policy_private_epic_and_scalar_tags
     assert cl_resp is not None and cl_resp["result"].get("isError") is True
     cl_payload = json.loads(cl_resp["result"]["content"][0]["text"])
     assert cl_payload["error_type"] in ("PrivacyPolicyError", "ArtifactLockedError", "CnsError")
+
+
+def test_p1_r29_2_board_scope_stale_site_and_isolated_visibility_narrowing(
+    tmp_path: Path,
+) -> None:
+    """P1-R29-2: policy-private EPIC.md clamps collect_private_board_scope/cns_site, and scope_id:public + visibility:mount:vault narrows to mount:vault."""
+    import cns_privacy
+    import cns_site
+    import streams as streams_mod
+
+    repo = _init_repo(tmp_path)
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "privacy:\n  repo_posture: public\n",
+        encoding="utf-8",
+    )
+    ep_crm_dir, ep_crm = _create_epic(repo, "EPIC_010_CRM")
+    crm_md = ep_crm_dir / "_cns" / "EPIC.md"
+    crm_md.write_text(
+        crm_md.read_text(encoding="utf-8").replace("---\n", "---\nscope_id: public\ntags: \"public, crm\"\n", 1),
+        encoding="utf-8",
+    )
+    _create_card(ep_crm, "S1-CRM-ONLY", owns_paths=["src/crm.py"])
+
+    ep_mnt_dir, ep_mnt = _create_epic(repo, "EPIC_020_MNT")
+    mnt_md = ep_mnt_dir / "_cns" / "EPIC.md"
+    mnt_md.write_text(
+        mnt_md.read_text(encoding="utf-8").replace("---\n", "---\nscope_id: public\nvisibility: mount:vault\n", 1),
+        encoding="utf-8",
+    )
+
+    # 1. streams._derive_item_scope_id narrows public + visibility:mount:vault -> mount:vault and unknown -> local_private
+    assert streams_mod._derive_item_scope_id(explicit_scope="public", visibility="mount:vault") == "mount:vault"
+    assert streams_mod._derive_item_scope_id(explicit_scope="mount:vault", visibility="mount:other") == "local_private"
+    assert streams_mod._derive_item_scope_id(explicit_scope=None, visibility="confidential") == "local_private"
+    assert cns_privacy.card_has_local_private_policy({"visibility": "mount:vault"}, repo) is False
+
+    # 2. _epic_scope_info preserves mount:vault (NOT public!) for EPIC_020_MNT
+    is_priv_m, sc_m = cns_mcp._epic_scope_info(repo, ep_mnt)
+    assert is_priv_m is True
+    assert sc_m == "mount:vault"
+
+    # 3. collect_private_board_scope & cns_site._resolve_epic_stream_scope clamp EPIC_010_CRM
+    pub_v = cns_storage.ViewerContext.public_only()
+    board_scope = streams_mod.collect_private_board_scope(repo, viewer=pub_v)
+    assert "EPIC_010_CRM" in board_scope["priv_epic_names"]
+    assert "EPIC_010_CRM/S1-CRM-ONLY" in board_scope["priv_card_uids"]
+    assert "EPIC_020_MNT" in board_scope["priv_epic_names"]
+
+    site_priv, site_sc = cns_site._resolve_epic_stream_scope(
+        repo, ep_crm_dir, {"scope_id": "public", "tags": "public, crm"}
+    )
+    assert site_priv is True
+    assert site_sc == "local_private"

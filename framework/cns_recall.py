@@ -428,7 +428,7 @@ def _frontmatter_text_triggers_policy(
     if isinstance(raw_tags, list):
         md_tags = [str(t) for t in raw_tags]
     elif isinstance(raw_tags, str) and raw_tags.strip():
-        md_tags = [raw_tags.strip()]
+        md_tags = [t.strip() for t in raw_tags.split(",") if t.strip()]
     else:
         md_tags = []
     return _meta_has_local_private_policy(

@@ -566,3 +566,43 @@ def test_p1_r28_3_subdir_normalization_and_dotfiles_home_git_isolation(
     (fake_home / ".config" / ".git").mkdir(exist_ok=True)
     (opencode_global / ".cns-plugin.json").write_text('{"name": "cns"}\n', encoding="utf-8")
     assert cns_mcp._is_plugin_install_dir(opencode_global) is True
+
+
+def test_p1_r29_3_non_git_cns_workspace_and_subdirs_under_dotfiles_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-R29-3: Non-Git SwarmCNS workspaces (specs/CNS_HOME.md) and their plugin subdirs resolve even when $HOME/.git exists."""
+    for k in cns_mcp._WORKSPACE_ENV_VARS:
+        monkeypatch.delenv(k, raising=False)
+    fake_home = tmp_path / "fake_home"
+    (fake_home / ".git").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    # Non-Git SwarmCNS workspace inside $HOME (which has dotfiles $HOME/.git)
+    cns_ws = fake_home / "projects" / "cns_only_ws"
+    (cns_ws / "specs").mkdir(parents=True)
+    (cns_ws / "specs" / "CNS_HOME.md").write_text("# CNS Home\n", encoding="utf-8")
+    (cns_ws / "cns").mkdir(parents=True)
+    (cns_ws / "cns" / "cns_repo_config.yaml").write_text("repo_id: cns-only\n", encoding="utf-8")
+    epic_mod.init_epic(cns_ws / "specs" / "EPIC_058_NGT", "EPIC_058_NGT", "Non-Git Workspace")
+
+    # 1. Direct non-Git workspace resolves cleanly despite $HOME/.git
+    res_ws, err_ws = cns_mcp._validate_repo_override_path(str(cns_ws))
+    assert err_ws is None, err_ws
+    assert res_ws == cns_ws.resolve()
+
+    # 2. Plugin subdirectory inside specs/CNS_HOME.md-only workspace (no .git) resolves to cns_ws
+    pkg_plugin = cns_ws / "packages" / "my_plugin"
+    pkg_plugin.mkdir(parents=True)
+    (pkg_plugin / "plugin.json").write_text('{"name": "my-plugin"}\n', encoding="utf-8")
+    assert cns_mcp._is_plugin_install_dir(pkg_plugin) is False
+    res_sub, err_sub = cns_mcp._validate_repo_override_path(str(pkg_plugin))
+    assert err_sub is None, err_sub
+    assert res_sub == cns_ws.resolve()
+
+    srv = cns_mcp.CnsMcpServer(pkg_plugin, profile="cos", allow_repo_override=True)
+    assert srv._repo_unresolved is False
+    assert srv.repo_root == cns_ws.resolve()
+    is_err, ov = _call_tool(srv, "cns_overview", {})
+    assert is_err is False, ov
+    assert any(e.get("id") == "EPIC_058_NGT" for e in ov.get("epics") or [])

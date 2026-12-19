@@ -131,23 +131,50 @@ def _derive_item_scope_id(
     is_private: bool = False,
 ) -> str:
     cs = _storage_spi()
+    if __package__:
+        from . import cns_storage_git as _cs_git_sc
+    else:
+        import cns_storage_git as _cs_git_sc
+
     vis_is_true = visibility is True
     vis = "private" if vis_is_true else str(visibility or "").strip().lower()
-    vis_is_local_priv = vis_is_true or vis in ("local_private", "private", "true", "yes", "1")
-    local_priv_marker = bool(is_private or vis_is_local_priv)
+    vis_scope: str | None = None
+    if vis:
+        if vis.startswith(("mount:", "tenant:", "stream:")):
+            vis_scope = cs.normalize_scope_id(vis)
+        elif vis in ("repo_private", "tracked"):
+            vis_scope = cs.SCOPE_REPO_PRIVATE
+        elif vis in ("local_private", "private", "true", "yes", "1"):
+            vis_scope = cs.SCOPE_LOCAL_PRIVATE
+        elif vis == "public":
+            vis_scope = cs.SCOPE_PUBLIC
+        else:
+            vis_scope = cs.SCOPE_LOCAL_PRIVATE
+
     raw = str(explicit_scope or "").strip()
     if raw:
-        norm = cs.normalize_scope_id(raw)
-        if local_priv_marker and norm in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
+        exp_scope = cs.normalize_scope_id(raw)
+        if exp_scope == cs.SCOPE_PUBLIC:
+            clamped = _cs_git_sc._more_restrictive_scope(exp_scope, vis_scope) if vis_scope is not None else exp_scope
+            return cs.SCOPE_LOCAL_PRIVATE if (clamped == cs.SCOPE_PUBLIC and is_private) else clamped
+        if exp_scope == cs.SCOPE_REPO_PRIVATE:
+            clamped = _cs_git_sc._more_restrictive_scope(exp_scope, vis_scope) if vis_scope is not None else exp_scope
+            return cs.SCOPE_LOCAL_PRIVATE if (clamped == cs.SCOPE_REPO_PRIVATE and is_private) else clamped
+        if exp_scope == cs.SCOPE_LOCAL_PRIVATE:
             return cs.SCOPE_LOCAL_PRIVATE
-        return norm
-    if vis.startswith(("mount:", "tenant:", "stream:")):
-        return cs.normalize_scope_id(vis)
-    if vis in ("repo_private", "tracked"):
-        return cs.SCOPE_LOCAL_PRIVATE if bool(is_private) else cs.SCOPE_REPO_PRIVATE
-    if vis_is_local_priv or is_private:
-        return cs.SCOPE_LOCAL_PRIVATE
-    return cs.SCOPE_PUBLIC
+        # Isolated exp_scope (mount:*/tenant:*/stream:*): fail closed on conflicting isolated or invalid visibility.
+        if vis_scope is not None and (
+            (vis.startswith(("mount:", "tenant:", "stream:")) and vis_scope != exp_scope)
+            or (vis_scope == cs.SCOPE_LOCAL_PRIVATE and vis not in ("local_private", "private", "true", "yes", "1"))
+        ):
+            return cs.SCOPE_LOCAL_PRIVATE
+        return exp_scope
+
+    if vis_scope is not None:
+        if vis_scope in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE) and is_private:
+            return cs.SCOPE_LOCAL_PRIVATE
+        return vis_scope
+    return cs.SCOPE_LOCAL_PRIVATE if is_private else cs.SCOPE_PUBLIC
 
 
 def _claim_truthy(val: Any) -> bool:
@@ -2946,6 +2973,14 @@ def collect_private_board_scope(
             ep_sc_floor = _sidecar_epic_scope_floor(sidecar_map, ep_rel_sc, _cs_git)
             if ep_sc_floor is not None:
                 ep_eff_scope = _cs_git._more_restrictive_scope(ep_eff_scope, ep_sc_floor)
+        if ep_eff_scope in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE) and ep_fm:
+            if _eos_priv.card_has_local_private_policy(
+                ep_fm,
+                root,
+                epic_root=ep_res,
+                policy=policy,
+            ):
+                ep_eff_scope = cs.SCOPE_LOCAL_PRIVATE
         if fail_closed:
             ep_eff_scope = _cs_git._more_restrictive_scope(ep_eff_scope, cs.SCOPE_LOCAL_PRIVATE)
         ep_private = fail_closed or ep_fm_failed or (ep_res in priv_epic_dirs) or _is_scope_blocked(ep_eff_scope)
@@ -6675,6 +6710,15 @@ def scan_repo_stale_evidence(
                 )
         if ep_floor_scan is not None:
             ep_scope_id_scan = _cs_git_sc._more_restrictive_scope(ep_scope_id_scan, ep_floor_scan)
+        if ep_scope_id_scan in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE) and isinstance(ep_fm, dict) and ep_fm:
+            if _eos_priv.card_has_local_private_policy(
+                ep_fm,
+                root,
+                epic_root=ep_dir,
+                policy=privacy_policy,
+            ):
+                ep_scope_id_scan = cs.SCOPE_LOCAL_PRIVATE
+                ep_is_priv_scan = True
         if (
             explicit_exclude_private
             and (ep_is_priv_scan or ep_scope_id_scan != cs.SCOPE_PUBLIC)

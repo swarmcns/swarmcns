@@ -14689,36 +14689,68 @@ def _is_explicit_home_cns_repo(home_path: Path) -> bool:
     )
 
 
+_WORKSPACE_PROJECT_MARKERS: tuple[tuple[str, ...], ...] = (
+    (".git",),
+    ("specs", "CNS_HOME.md"),
+    ("specs", "EOS_HOME.md"),
+    ("cns", "cns_repo_config.yaml"),
+    ("eos", "cns_repo_config.yaml"),
+    ("eos", "eos_repo_config.yaml"),
+    ("framework", "cns_repo_config.yaml"),
+    ("cns", "epic.py"),
+    ("eos", "epic.py"),
+)
+_WORKSPACE_FALLBACK_MARKERS: tuple[tuple[str, ...], ...] = (
+    ("_cns", "EPIC.md"),
+    ("_eos", "EPIC.md"),
+    (".cns-local",),
+    (".eos-local",),
+)
+
+
+def _has_any_marker(path: Path, markers: tuple[tuple[str, ...], ...]) -> bool:
+    for parts in markers:
+        try:
+            if path.joinpath(*parts).exists():
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _find_workspace_repo_root(resolved: Path, *, _check_plugin: bool = True) -> Path | None:
-    """Locate the enclosing Git or SwarmCNS repo root without accidentally latching onto a home dotfiles repo."""
+    """Locate the enclosing Git or SwarmCNS repo root innermost-first without latching onto a home dotfiles repo."""
     home_resolved: Path | None = None
     try:
         home_resolved = Path.home().resolve()
     except OSError:
         home_resolved = None
 
-    found = epic_mod.find_repo_root(resolved)
-    if found is not None:
-        try:
-            found_res = found.resolve()
-        except OSError:
-            found_res = found
-        if (
-            str(found_res) not in _DISALLOWED_REPO_ROOTS
-            and found_res != found_res.parent
-            and (not _check_plugin or not _is_plugin_install_dir(found_res))
-        ):
-            # Guard against a dotfiles `.git` directly in `$HOME` hijacking arbitrary subdirectories unless
-            # `$HOME` itself is explicitly initialized as a SwarmCNS repo.
-            if home_resolved is not None and found_res == home_resolved:
-                return found_res if _is_explicit_home_cns_repo(found_res) else None
-            return found_res
+    ancestors = [resolved, *resolved.parents]
 
-    if _has_direct_repo_marker(resolved):
-        if str(resolved) not in _DISALLOWED_REPO_ROOTS and resolved != resolved.parent:
-            if home_resolved is not None and resolved == home_resolved and not _is_explicit_home_cns_repo(resolved):
-                return None
-            return resolved
+    # Pass 1: innermost project-level marker (Git or SwarmCNS workspace root), skipping uninitialized $HOME/.git.
+    for cand in ancestors:
+        if str(cand) in _DISALLOWED_REPO_ROOTS or cand == cand.parent:
+            continue
+        if _check_plugin and _is_plugin_install_dir(cand):
+            continue
+        if home_resolved is not None and cand == home_resolved:
+            if _is_explicit_home_cns_repo(cand):
+                return cand
+            continue
+        if _has_any_marker(cand, _WORKSPACE_PROJECT_MARKERS):
+            return cand
+
+    # Pass 2: fallback standalone epic or local state markers.
+    for cand in ancestors:
+        if str(cand) in _DISALLOWED_REPO_ROOTS or cand == cand.parent:
+            continue
+        if _check_plugin and _is_plugin_install_dir(cand):
+            continue
+        if home_resolved is not None and cand == home_resolved and not _is_explicit_home_cns_repo(cand):
+            continue
+        if _has_any_marker(cand, _WORKSPACE_FALLBACK_MARKERS):
+            return cand
     return None
 
 

@@ -451,3 +451,45 @@ def test_p1_r28_1_isolated_scope_narrowing_and_incomparable_conflict_in_shards(t
     assert cns_recall.query_recall(repo, "TOK_R28_VAULT_NARROW", viewer=v_mnt, exclude_private=False, refresh=False, shard_provider=sp).get("anchors")
     # Incomparable mount:vault vs mount:other must NOT leak into local_private or mount:other
     assert not (cns_recall.query_recall(repo, "TOK_R28_INCOMP_CONFLICT", viewer=v_all, exclude_private=False, refresh=False, shard_provider=sp).get("anchors") or [])
+
+
+def test_p1_r29_1_clamp_scope_with_floor_preserves_isolated_and_fails_closed_on_conflicts(tmp_path: Path) -> None:
+    """P1-R29-1: scope_floor='repo_private' preserves mount:vault; scope_floor='mount:vault' fails closed on local_private/mount:other."""
+    lat = cns_storage.ScopeLattice()
+    assert cns_recall_shards._clamp_scope_with_floor("mount:vault", "repo_private", lat) == "mount:vault"
+    assert cns_recall_shards._clamp_scope_with_floor("public", "mount:vault", lat) == "mount:vault"
+    assert cns_recall_shards._clamp_scope_with_floor("repo_private", "mount:vault", lat) == "mount:vault"
+    assert cns_recall_shards._clamp_scope_with_floor("local_private", "mount:vault", lat) is None
+    assert cns_recall_shards._clamp_scope_with_floor("mount:other", "mount:vault", lat) is None
+    assert cns_recall_shards._clamp_scope_with_floor("mount:vault", "local_private", lat) is None
+
+    repo = _make_r12_b_repo(tmp_path)
+    (repo / "specs" / "v.md").write_text("---\nscope_id: mount:vault\n---\nTOK_R29_MNT_FLOOR_RP\n", encoding="utf-8")
+    (repo / "specs" / "lp.md").write_text("---\nvisibility: local_private\n---\nTOK_R29_ISO_FLOOR_LP\n", encoding="utf-8")
+    (repo / "specs" / "other.md").write_text("---\nscope_id: mount:other\n---\nTOK_R29_ISO_FLOOR_OTHER\n", encoding="utf-8")
+
+    v_all = cns_storage.ViewerContext.create("all", visible=frozenset({"public", "repo_private", "local_private", "mount:vault", "mount:other"}))
+    v_rp = cns_storage.ViewerContext.create("rp", visible=frozenset({"public", "repo_private"}))
+    v_mnt = cns_storage.ViewerContext.create("mnt", visible=frozenset({"public", "mount:vault"}))
+
+    # 1. default_scope='repo_private' must NOT downgrade mount:vault to repo_private
+    sp1 = cns_recall_shards.SqliteRecallShardProvider(repo)
+    store_rp = cns_storage_git.GitPlainStore(repo, default_scope="repo_private")
+    res_rp = cns_recall_shards.ingest_store_into_shards(
+        store_rp, sp1, viewer=v_all, scope_floor="repo_private", force_full=True
+    )
+    assert "mount:vault" in res_rp["scopes_touched"]
+    assert not (cns_recall.query_recall(repo, "TOK_R29_MNT_FLOOR_RP", viewer=v_rp, exclude_private=False, refresh=False, shard_provider=sp1).get("anchors") or [])
+    assert cns_recall.query_recall(repo, "TOK_R29_MNT_FLOOR_RP", viewer=v_mnt, exclude_private=False, refresh=False, shard_provider=sp1).get("anchors")
+
+    # 2. default_scope='mount:vault' must NOT cross-route local_private or mount:other into mount:vault
+    sp2 = cns_recall_shards.SqliteRecallShardProvider(tmp_path / "repo_iso")
+    (tmp_path / "repo_iso").mkdir()
+    store_mnt = cns_storage_git.GitPlainStore(repo, default_scope="mount:vault")
+    cns_recall_shards.ingest_store_into_shards(
+        store_mnt, sp2, viewer=v_all, scope_floor="mount:vault", force_full=True
+    )
+    for tok in ("TOK_R29_ISO_FLOOR_LP", "TOK_R29_ISO_FLOOR_OTHER"):
+        assert not (cns_recall.query_recall(repo, tok, viewer=v_mnt, exclude_private=False, refresh=False, shard_provider=sp2).get("anchors") or []), (
+            f"{tok} leaked into mount:vault"
+        )

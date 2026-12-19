@@ -4508,6 +4508,9 @@ def _resolve_epic_stream_scope(
                 ep_scope = _cs_git_ms._more_restrictive_scope(ep_scope, m_scope)
     except Exception:  # noqa: BLE001 — fail closed on invalid mount path/scope
         return True, "local_private"
+    if ep_scope in ("public", "repo_private") and ep_meta:
+        if cns_privacy.card_has_local_private_policy(ep_meta, repo_root, epic_root=epic_root):
+            ep_scope = "local_private"
     if ep_scope == "local_private":
         ep_is_priv = True
     return ep_is_priv, ep_scope

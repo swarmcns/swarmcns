@@ -1985,7 +1985,9 @@ def find_repo_root(start: Path) -> Path | None:
             return p
     for p in [start, *start.parents]:
         if (
-            (p / "cns" / "cns_repo_config.yaml").is_file()
+            (p / "specs" / "CNS_HOME.md").is_file()
+            or (p / "specs" / "EOS_HOME.md").is_file()
+            or (p / "cns" / "cns_repo_config.yaml").is_file()
             or (p / "eos" / "cns_repo_config.yaml").is_file()
             or (p / "eos" / "eos_repo_config.yaml").is_file()
             or (p / "framework" / "cns_repo_config.yaml").is_file()

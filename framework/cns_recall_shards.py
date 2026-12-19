@@ -2747,14 +2747,23 @@ def _clamp_scope_with_floor(
     scope_id: ScopeId,
     scope_floor: ScopeId | None,
     lattice: ScopeLattice,
-) -> ScopeId:
-    """Enforce a mount's ``default_scope`` as a non-downgradable isolation floor."""
+) -> ScopeId | None:
+    """Enforce a mount's ``default_scope`` as a non-downgradable isolation floor (fail-closed on incomparable conflicts)."""
     valid = validate_scope_id(scope_id)
     if scope_floor is None or scope_floor == SCOPE_PUBLIC:
         return valid
+    core_tiers = (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE, SCOPE_LOCAL_PRIVATE)
+    valid_isolated = valid not in core_tiers
+    floor_isolated = scope_floor not in core_tiers
+    if scope_floor in (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE) and valid_isolated:
+        return valid
+    if floor_isolated and valid in (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE):
+        return scope_floor
     if lattice.leq(scope_floor, valid):
         return valid
-    return scope_floor
+    if lattice.leq(valid, scope_floor):
+        return scope_floor
+    return None
 
 
 def ingest_store_into_shards(
@@ -2860,7 +2869,7 @@ def ingest_store_into_shards(
         if _should_skip_ingest_entry(entry, has_custom_builder=has_custom_builder):
             continue
         sc = _clamp_scope_with_floor(entry.scope_id, eff_scope_floor, eff_lattice)
-        if sc not in visible_unlocked:
+        if sc is None or sc not in visible_unlocked:
             continue
         by_scope.setdefault(sc, []).append(entry)
 
@@ -2949,6 +2958,15 @@ def ingest_store_into_shards(
                 raise StorageError(f"Unexpected ReadResult type from store.read(): {type(res).__name__}")
 
             actual_scope = _clamp_scope_with_floor(res.scope_id, eff_scope_floor, eff_lattice)
+            if actual_scope is None:
+                if prev is not None:
+                    provider.evict_doc_all_tables(
+                        sc, prev["doc_id"], ref_uri=ref_uri, card_path=prev.get("card_path"), mode=mode
+                    )
+                    evicted += 1
+                    evicted_uris.add(ref_uri)
+                    scope_modified = True
+                continue
             if actual_scope != sc:
                 # Monotonic read-vs-list_refs guard: read() may narrow core -> stricter core or
                 # core (public/repo_private) -> isolated (mount:*/tenant:*/stream:*), never broaden

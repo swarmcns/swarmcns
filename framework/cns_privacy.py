@@ -1359,6 +1359,10 @@ def _explain_private_policy_match(
             reasons.append(f"visibility 'repo_private' is blocked in {posture!r} posture")
         elif posture in ("public", "private_may_publish"):
             reasons.append(f"visibility 'repo_private' is blocked in {posture!r} posture")
+    elif vis_low.startswith(("mount:", "tenant:", "stream:")) and bool(
+        re.fullmatch(r"(?:mount|tenant|stream):[a-z0-9][a-z0-9._-]{0,63}", vis_low)
+    ):
+        reasons.append(f"visibility is non-public ({vis_low!r})")
     elif eff_vis is not None and vis_low not in ("", "public", "tracked"):
         # Unrecognized (or non-string) visibility never classifies as public: clamp fail-closed.
         if normalize_visibility_fail_closed(eff_vis, context="card/stream privacy classification") == "local_private":
@@ -1571,7 +1575,7 @@ def card_has_local_private_policy(
     except Exception:  # noqa: BLE001 — fail closed on privacy check errors
         return True
     for r in reasons:
-        if r.startswith("scope_id is non-public ("):
+        if r.startswith("scope_id is non-public (") or r.startswith("visibility is non-public ("):
             continue
         if "visibility 'repo_private' is blocked in" in r:
             continue
