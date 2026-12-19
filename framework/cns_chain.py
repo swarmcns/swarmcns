@@ -1566,7 +1566,34 @@ def _verify_approved_snapshot(
     return (True, normalized, approved_sha, "ok")
 
 
-def _load_state_unlocked(primary: Path, chain_id: str) -> dict[str, Any] | None:
+def _load_state_unlocked(
+    primary: Path,
+    chain_id: str,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+) -> dict[str, Any] | None:
+    if store is not None:
+        cs = _storage_spi()
+        eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        ref = cs.ObjRef(
+            backend=caps.backend_id,
+            mount=mount_id,
+            logical_key=f".cns-local/chains/{chain_id}.state.json",
+        )
+        try:
+            raw_text = _spi_read_text(ref, repo_root=primary, store=store, viewer=eff_viewer)
+        except (cs.ArtifactNotFoundError, FileNotFoundError):
+            return None
+        try:
+            loaded = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise ChainError(f"Corrupt chain state JSON at {ref.uri}: {exc}") from exc
+        if not isinstance(loaded, dict):
+            raise ChainError(f"Chain state must be a JSON object: {ref.uri}")
+        return loaded
     dirs = _resolve_chain_dirs(primary)
     spath = _state_path(dirs, chain_id)
     if not spath.exists():
@@ -1785,6 +1812,8 @@ def approve_chain(
     *,
     confirm_sha: str,
     actor: str = "owner",
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Verify exact draft manifest SHA-256 and write ``0o600`` ``.approved.json`` snapshot."""
     primary = cns_worktree.resolve_primary_repo_root(repo_root)
@@ -1795,6 +1824,90 @@ def approve_chain(
             "confirm_sha must be an 8..64 character hexadecimal SHA-256 prefix or full digest"
         )
     clean_actor = str(actor or "owner").strip() or "owner"
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    if store is not None and not _is_posix_store(store):
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        dref = cs.ObjRef(
+            backend=caps.backend_id,
+            mount=mount_id,
+            logical_key=f".cns-local/chains/{clean_id}.draft.json",
+        )
+        try:
+            draft_text = _spi_read_text(dref, repo_root=primary, store=store, viewer=eff_viewer)
+        except (cs.ArtifactNotFoundError, FileNotFoundError) as exc:
+            raise ChainApprovalError(
+                f"Draft manifest not found at {dref.uri}; run `cns chain plan --save` first"
+            ) from exc
+        draft_bytes = draft_text.encode("utf-8")
+        raw_sha = compute_sha256_hex(draft_bytes)
+        try:
+            parsed = json.loads(draft_text)
+        except json.JSONDecodeError as exc:
+            raise ChainValidationError(f"Draft manifest {dref.uri} is not valid JSON: {exc}") from exc
+        normalized, topo_order, warnings_out = validate_and_normalize_manifest(primary, parsed)
+        if normalized["chain_id"] != clean_id:
+            raise ChainValidationError(
+                f"Draft manifest chain_id {normalized['chain_id']!r} does not match {clean_id!r}"
+            )
+        canon_sha = compute_sha256_hex(canonical_manifest_bytes(normalized))
+        matched_raw = hmac.compare_digest(raw_sha[: len(clean_sha)], clean_sha)
+        matched_canon = hmac.compare_digest(canon_sha[: len(clean_sha)], clean_sha)
+        if not (matched_raw or matched_canon):
+            raise ChainApprovalError(
+                f"SHA-256 mismatch for chain {clean_id!r}: expected prefix {clean_sha}, "
+                f"got draft={raw_sha[:16]}..."
+            )
+        aref = cs.ObjRef(
+            backend=caps.backend_id,
+            mount=mount_id,
+            logical_key=f".cns-local/chains/{clean_id}.approved.json",
+        )
+        sref = cs.ObjRef(
+            backend=caps.backend_id,
+            mount=mount_id,
+            logical_key=f".cns-local/chains/{clean_id}.state.json",
+        )
+        store.write_cas(
+            aref,
+            draft_text,
+            expected_version=cs.UNCONDITIONAL,
+            scope_id=cs.SCOPE_LOCAL_PRIVATE,
+            mode=0o600,
+        )
+        existing = _load_state_unlocked(primary, clean_id, store=store, viewer=eff_viewer)
+        if existing and existing.get("manifest_sha256") == raw_sha and existing.get("status") not in ("cancelled",):
+            existing["approved_by"] = clean_actor
+            existing["approved_at"] = _utc_iso()
+            existing["updated_at"] = _utc_iso()
+            state = existing
+        else:
+            state = _init_state_from_manifest(
+                normalized,
+                approved_sha=raw_sha,
+                canonical_sha=canon_sha,
+                actor=clean_actor,
+            )
+        store.write_cas(
+            sref,
+            json.dumps(state, indent=2, ensure_ascii=False) + "\n",
+            expected_version=cs.UNCONDITIONAL,
+            scope_id=cs.SCOPE_LOCAL_PRIVATE,
+            mode=0o600,
+        )
+        return {
+            "ok": True,
+            "chain_id": clean_id,
+            "mode": normalized["mode"],
+            "visibility": normalized["visibility"],
+            "manifest_sha256": raw_sha,
+            "canonical_sha256": canon_sha,
+            "approved_path": aref.uri,
+            "state_path": sref.uri,
+            "topo_order": topo_order,
+            "warnings": warnings_out,
+        }
 
     dirs = _resolve_chain_dirs(primary)
     dpath = _draft_path(dirs, clean_id)
@@ -1826,7 +1939,7 @@ def approve_chain(
     with chain_lock(primary):
         apath = _approved_path(dirs, clean_id)
         _write_bytes_0600_nofollow(apath, draft_bytes, boundary_root=primary, label="approved_manifest")
-        existing = _load_state_unlocked(primary, clean_id)
+        existing = _load_state_unlocked(primary, clean_id, store=store, viewer=eff_viewer)
         if existing and existing.get("manifest_sha256") == raw_sha and existing.get("status") not in ("cancelled",):
             existing["approved_by"] = clean_actor
             existing["approved_at"] = _utc_iso()
@@ -3086,7 +3199,7 @@ def get_chain_status(
     chains: list[dict[str, Any]] = []
     if chain_id is not None:
         clean_id = _validate_chain_token(chain_id, "chain_id")
-        st = _load_state_unlocked(primary, clean_id)
+        st = _load_state_unlocked(primary, clean_id, store=store, viewer=eff_viewer)
         if st is not None:
             if not (exclude_private and st.get("visibility") in ("repo_private", "local_private")):
                 chains.append(st)
@@ -3098,7 +3211,7 @@ def get_chain_status(
             if not CHAIN_ID_RE.fullmatch(cid):
                 continue
             try:
-                st = _load_state_unlocked(primary, cid)
+                st = _load_state_unlocked(primary, cid, store=store, viewer=eff_viewer)
             except ChainError:
                 continue
             if st is None:

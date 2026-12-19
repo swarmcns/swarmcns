@@ -329,8 +329,12 @@ def _collect_private_stream_prefixes(
             try:
                 raw_text = _read_text_spi(ref, repo_root=repo_root, store=store, viewer=eff_viewer, errors="replace")
                 doc = cns_config.yaml_safe_load(raw_text)
-            except (cs.ArtifactNotFoundError, cs.ArtifactLockedError, cs.ArtifactRedactedError):
+            except cs.ArtifactNotFoundError:
                 doc = None
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                raise
+            except cs.StorageError:
+                raise
             except Exception:
                 doc = None
             if isinstance(doc, Mapping):
@@ -343,7 +347,9 @@ def _collect_private_stream_prefixes(
                     raw_text = _read_text_spi(cand, repo_root=repo_root, store=store, viewer=viewer, errors="replace")
                     doc = cns_config.yaml_safe_load(raw_text)
                 except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
-                    doc = None
+                    raise
+                except cs.StorageError:
+                    raise
                 except Exception:
                     doc = None
                 if isinstance(doc, Mapping):
@@ -880,8 +886,12 @@ def _collect_finops_totals(
             try:
                 raw = json.loads(_read_text_spi(lref, repo_root=repo_root, store=store, viewer=eff_viewer))
                 break
-            except (cs.ArtifactNotFoundError, cs.ArtifactLockedError, cs.ArtifactRedactedError):
+            except cs.ArtifactNotFoundError:
                 continue
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                if exclude_private:
+                    continue
+                raise
             except (OSError, json.JSONDecodeError, cs.StorageError):
                 return totals
         if raw is None:
@@ -945,6 +955,7 @@ def extract_merged_pr_lessons(
     now_epoch: float | None = None,
     store: Any = None,
     viewer: Any = None,
+    _precomputed_rewind_lessons: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Extract ``$0`` merged-PR, fix/revert commit, and rewind negative-memory lessons."""
     cs = _storage_spi()
@@ -973,15 +984,18 @@ def extract_merged_pr_lessons(
         store=store,
         viewer=eff_viewer,
     )
-    rewind_lessons = _collect_rewind_attempts(
-        resolved_root,
-        cutoff_epoch=cutoff_epoch,
-        exclude_private=bool(exclude_private),
-        private_epic_ids=private_epic_ids,
-        private_card_uids=private_card_uids,
-        store=store,
-        viewer=viewer,
-    )
+    if _precomputed_rewind_lessons is not None:
+        rewind_lessons = _precomputed_rewind_lessons
+    else:
+        rewind_lessons = _collect_rewind_attempts(
+            resolved_root,
+            cutoff_epoch=cutoff_epoch,
+            exclude_private=bool(exclude_private),
+            private_epic_ids=private_epic_ids,
+            private_card_uids=private_card_uids,
+            store=store,
+            viewer=eff_viewer,
+        )
     commits = _collect_git_commits(
         resolved_root,
         days=eff_days,
@@ -1169,7 +1183,7 @@ def build_weekly_digest(
         private_epic_ids=private_epic_ids,
         private_card_uids=private_card_uids,
         store=store,
-        viewer=viewer,
+        viewer=eff_viewer,
     )
     lessons_res = extract_merged_pr_lessons(
         resolved_root,
@@ -1177,7 +1191,8 @@ def build_weekly_digest(
         exclude_private=bool(exclude_private),
         now_epoch=now,
         store=store,
-        viewer=viewer,
+        viewer=eff_viewer,
+        _precomputed_rewind_lessons=rewind_lessons,
     )
     finops = _collect_finops_totals(
         resolved_root,
@@ -1186,7 +1201,7 @@ def build_weekly_digest(
         private_epic_ids=private_epic_ids,
         private_card_uids=private_card_uids,
         store=store,
-        viewer=viewer,
+        viewer=eff_viewer,
     )
 
     digest: dict[str, Any] = {
@@ -1559,6 +1574,8 @@ def _collect_open_followons(
     exclude_private: bool,
     private_epic_ids: set[str],
     private_card_uids: set[str],
+    store: Any = None,
+    viewer: Any = None,
 ) -> list[dict[str, Any]]:
     try:
         import cns_followon as _cns_followon  # noqa: PLC0415
@@ -1579,6 +1596,10 @@ def _collect_open_followons(
             kwargs["exclude_private"] = bool(exclude_private)
         if "fence_untrusted" in params:
             kwargs["fence_untrusted"] = False
+        if "viewer" in params and viewer is not None:
+            kwargs["viewer"] = viewer
+        if "registry" in params and store is not None and hasattr(store, "list_mounts"):
+            kwargs["registry"] = store
     except (TypeError, ValueError):
         pass
 
@@ -1650,9 +1671,8 @@ def _collect_active_chains(
     exclude_private: bool,
     private_epic_ids: set[str],
     store: Any = None,
+    viewer: Any = None,
 ) -> list[dict[str, Any]]:
-    if _is_non_posix_store(store):
-        return []
     try:
         import cns_chain as _cns_chain  # noqa: PLC0415
     except ImportError:
@@ -1671,6 +1691,10 @@ def _collect_active_chains(
         params = inspect.signature(list_fn).parameters
         if "exclude_private" in params:
             kwargs["exclude_private"] = bool(exclude_private)
+        if "store" in params and store is not None:
+            kwargs["store"] = store
+        if "viewer" in params and viewer is not None:
+            kwargs["viewer"] = viewer
     except (TypeError, ValueError):
         pass
 
@@ -1949,7 +1973,7 @@ def build_strategy_digest(
         private_epic_ids=private_epic_ids,
         private_card_uids=private_card_uids,
         store=store,
-        viewer=viewer,
+        viewer=eff_viewer,
     )
     negative_memory = [*rewind_lessons, *card_lessons]
     open_followons = _collect_open_followons(
@@ -1957,12 +1981,15 @@ def build_strategy_digest(
         exclude_private=bool(exclude_private),
         private_epic_ids=private_epic_ids,
         private_card_uids=private_card_uids,
+        store=store,
+        viewer=eff_viewer,
     )
     active_chains = _collect_active_chains(
         resolved_root,
         exclude_private=bool(exclude_private),
         private_epic_ids=private_epic_ids,
         store=store,
+        viewer=eff_viewer,
     )
 
     digest: dict[str, Any] = {

@@ -2113,27 +2113,39 @@ def _parse_github_owner_repo(raw_url: str) -> str | None:
     return f"{owner}/{repo}"
 
 
-def build_verified_badge_snippet(repo_root: Path | str, *, workflow_file: str = "cns-pr-proof.yml") -> str:
+def build_verified_badge_snippet(
+    repo_root: Path | str,
+    *,
+    workflow_file: str = "cns-pr-proof.yml",
+    store: Any = None,
+) -> str:
     """Return a copy-ready Markdown ``Verified by SwarmCNS`` live GitHub Actions badge for ``README.md``.
 
-    Purely offline (reads local ``git remote get-url origin`` if present, falling back to
-    ``<owner>/<repo>`` placeholders when no GitHub remote is configured).
+    Purely offline (reads local ``git remote get-url origin`` if present and supported by the store,
+    falling back to ``<owner>/<repo>`` placeholders when no GitHub remote is configured).
     """
     owner_repo = "<owner>/<repo>"
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(Path(repo_root).expanduser().resolve()), "remote", "get-url", "origin"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        if proc.returncode == 0:
-            parsed_repo = _parse_github_owner_repo(proc.stdout.strip())
-            if parsed_repo:
-                owner_repo = parsed_repo
-    except (OSError, subprocess.SubprocessError):
-        pass
+    supports_git = store is None
+    if store is not None:
+        try:
+            supports_git = bool(store.capabilities().supports_git_history)
+        except Exception:
+            supports_git = False
+    if supports_git:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(Path(repo_root).expanduser().resolve()), "remote", "get-url", "origin"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                parsed_repo = _parse_github_owner_repo(proc.stdout.strip())
+                if parsed_repo:
+                    owner_repo = parsed_repo
+        except (OSError, subprocess.SubprocessError):
+            pass
     safe_wf = re.sub(r"[^A-Za-z0-9._-]+", "", str(workflow_file or "cns-pr-proof.yml")) or "cns-pr-proof.yml"
     badge_img = f"https://github.com/{owner_repo}/actions/workflows/{safe_wf}/badge.svg"
     return f"[![Verified by SwarmCNS]({badge_img})](https://github.com/{DEFAULT_UPSTREAM_REPO})"

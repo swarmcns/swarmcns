@@ -748,11 +748,20 @@ def _collect_open_housekeep_fingerprints(
                     try:
                         eff_s, cref = _resolve_store_and_ref(cp, root=root, store=store, for_write=False)
                         cres = eff_s.read(cref, viewer=eff_viewer)
-                        if isinstance(cres, cs.Readable):
+                        if not isinstance(cres, cs.Readable):
+                            if store is not None and not exclude_private:
+                                cs.unwrap_readable(cres)
+                        else:
                             raw_bytes = cres.as_bytes()
                             seen.update(_extract_fingerprints_from_text(raw_bytes.decode("utf-8", errors="replace")))
+                    except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                        if store is not None and not exclude_private:
+                            raise
                     except (OSError, cs.StorageError):
                         pass
+    except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+        if store is not None and not exclude_private:
+            raise
     except Exception:
         pass
 
@@ -789,8 +798,14 @@ def _collect_open_housekeep_fingerprints(
                     eff_s, cref = _resolve_store_and_ref(cf, root=root, store=store, for_write=False)
                     cres = eff_s.read(cref, viewer=dedup_viewer)
                     if not isinstance(cres, cs.Readable):
+                        if store is not None and not exclude_private:
+                            cs.unwrap_readable(cres)
                         continue
                     text = cres.as_bytes().decode("utf-8", errors="replace")
+                except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                    if store is not None and not exclude_private:
+                        raise
+                    continue
                 except (OSError, cs.StorageError):
                     continue
                 parsed = cns_gc._split_yaml_frontmatter(text)

@@ -1816,7 +1816,19 @@ def resolve_intake_route(
     }
     try:
         _cns_ext = _import_sibling("cns_extensions")
-        if _cns_ext is not None and _cns_ext.has_installed_extensions():
+        if _cns_ext is not None:
+            _repo_cfg = (
+                cns_config.load_repo_config(repo_root=root)
+                if hasattr(cns_config, "load_repo_config")
+                else {}
+            )
+            _ext_cfg = _repo_cfg.get("extensions") if isinstance(_repo_cfg, Mapping) else None
+            _ext_enabled = isinstance(_ext_cfg, Mapping) and bool(_ext_cfg.get("enabled", False))
+            _has_prog_ext = bool(getattr(_cns_ext, "_PROGRAMMATIC_EXTENSIONS", None))
+            _should_run_ext = _has_prog_ext or (_ext_enabled and _cns_ext.has_installed_extensions())
+        else:
+            _should_run_ext = False
+        if _cns_ext is not None and _should_run_ext:
             ext_out = _cns_ext.run_intake_route_hooks(
                 {
                     "source_channel": str(source_channel or "cli"),

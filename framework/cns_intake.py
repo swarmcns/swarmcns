@@ -1796,6 +1796,7 @@ def _assert_safe_bridge_config_path(
     *,
     repo_root: Path | None,
     require_0600: bool = True,
+    store: Any = None,
 ) -> Path:
     """Validate bridge config is symlink-free across ancestors, local-only, and ``0o600``."""
     raw = cand.expanduser()
@@ -1822,20 +1823,22 @@ def _assert_safe_bridge_config_path(
                 raise IntakeConfigError(
                     f"Refusing repo inbox bridge config outside {local_dir.name}/: {resolved}"
                 )
-            # Also reject if tracked by git
-            try:
-                rel = resolved.relative_to(r_root).as_posix()
-                proc = subprocess.run(
-                    ["git", "-C", str(r_root), "ls-files", "--error-unmatch", "--", rel],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                    check=False,
-                )
-                if proc.returncode == 0:
-                    raise IntakeConfigError(f"Refusing Git-tracked inbox bridge config: {resolved}")
-            except (OSError, subprocess.SubprocessError):
-                pass
+            # Also reject if tracked by git (only when mount supports git history)
+            supports_git = store is None or bool(store.capabilities().supports_git_history)
+            if supports_git:
+                try:
+                    rel = resolved.relative_to(r_root).as_posix()
+                    proc = subprocess.run(
+                        ["git", "-C", str(r_root), "ls-files", "--error-unmatch", "--", rel],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                        check=False,
+                    )
+                    if proc.returncode == 0:
+                        raise IntakeConfigError(f"Refusing Git-tracked inbox bridge config: {resolved}")
+                except (OSError, subprocess.SubprocessError):
+                    pass
 
     if require_0600 and resolved.exists() and os.name != "nt":
         mode_bits = stat.S_IMODE(resolved.stat().st_mode)
@@ -1866,7 +1869,11 @@ def load_inbox_bridge_config(
         local_dir = cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local")
         local_cand = local_dir / "inbox_bridge.yaml"
         global_cand = cns_config.resolve_global_file("inbox_bridge.yaml", for_write=False)
-        selected = local_cand if (local_cand.exists() or local_cand.is_symlink()) else global_cand
+        try:
+            local_present = local_cand.exists() or local_cand.is_symlink()
+        except PermissionError:
+            local_present = False
+        selected = local_cand if local_present else global_cand
 
     community_cfg = cns_config.load_community_config(cns_config.load_repo_config(repo_root=root))
     base_support_mode = str(community_cfg.get("support_mode") or "support_public_quarantined").strip().lower()
@@ -1894,8 +1901,24 @@ def load_inbox_bridge_config(
         "cloudflare": {},
     }
 
-    checked = _assert_safe_bridge_config_path(selected, repo_root=root, require_0600=require_0600)
-    if not checked.is_file():
+    try:
+        checked = _assert_safe_bridge_config_path(
+            selected,
+            repo_root=root,
+            require_0600=require_0600,
+            store=store if selected.is_relative_to(root) else None,
+        )
+    except PermissionError:
+        if config_path is None:
+            return defaults
+        raise
+    try:
+        is_cfg_file = checked.is_file()
+    except PermissionError:
+        if config_path is None:
+            return defaults
+        raise
+    if not is_cfg_file:
         return defaults
 
     try:
@@ -3668,6 +3691,7 @@ def resolve_intake_card(
     require_creator_match: bool = False,
     store: Any = None,
     viewer: Any = None,
+    leases: Any = None,
 ) -> dict[str, Any]:
     """Mark a quarantined ``INB-*`` intake card resolved/replied (`status: done`) with zero deletions.
 
@@ -3708,11 +3732,24 @@ def resolve_intake_card(
         raise IntakeValidationError(f"Intake card {clean_id!r} not found in quarantined intake streams")
     stream_dir, card_path = found
     src_ep = epic_mod.Epic(stream_dir)
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    posix_store = _is_posix_store(store)
 
-    with epic_mod.epic_lock(src_ep):
-        if card_path.is_symlink():
+    # Check SPI read authorization FIRST before acquiring mutex or parsing card content.
+    card_prov, card_ref = _resolve_store_and_ref(
+        card_path,
+        store=store,
+        repo_root=root,
+        for_write=False,
+    )
+    cs.unwrap_readable(card_prov.read(card_ref, viewer=eff_viewer))
+    with _acquire_intake_epic_mutex(src_ep, epic_mod, leases=leases, store=store):
+        if posix_store and card_path.is_symlink():
             raise IntakeValidationError(f"Refusing symlinked intake card: {card_path}")
-        fresh = epic_mod.parse_card(card_path)
+        readable = cs.unwrap_readable(card_prov.read(card_ref, viewer=eff_viewer))
+        raw_text = readable.as_text()
+        fresh = epic_mod._card_from_read_result(readable, path=card_path if posix_store else None)
         if fresh.error:
             raise IntakeValidationError(f"{card_path.name}: {fresh.error}")
         if fresh.meta.get("quarantine") is not True or not str(fresh.id).startswith("INB-"):
@@ -3745,16 +3782,6 @@ def resolve_intake_card(
             raise IntakeValidationError(f"Intake card {fresh.id} already has status {fresh.status!r}")
 
         prev_status = fresh.status
-        cs = _storage_spi()
-        eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
-        card_prov, card_ref = _resolve_store_and_ref(
-            card_path,
-            store=store,
-            repo_root=root,
-            for_write=False,
-        )
-        readable = cs.unwrap_readable(card_prov.read(card_ref, viewer=eff_viewer))
-        raw_text = readable.as_text()
         fm_txt, body_txt, _n = epic_mod.split_front_matter(raw_text)
         fm_obj = yaml.safe_load(fm_txt or "") or {}
         if not isinstance(fm_obj, dict):
@@ -3798,7 +3825,8 @@ def resolve_intake_card(
             expected_version=readable.version_token,
             mode=0o600,
         )
-        epic_mod.render_epic(src_ep)
+        if store is None or bool(store.capabilities().supports_git_history):
+            epic_mod.render_epic(src_ep)
 
     return {
         "ok": True,

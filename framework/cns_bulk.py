@@ -1057,9 +1057,10 @@ def run_bulk_card_operation(
             ep, ep_plans = plans_by_epic[_ep_res]
             with _acquire_epic_mutex(ep, em, leases=leases, store=store):
                 target_paths = tuple(p["abs_path"] for p in ep_plans)
-                snap = cns_backlog._snapshot_epic_files(ep, extra_paths=target_paths)
+                supports_git = store is None or bool(store.capabilities().supports_git_history)
+                snap = cns_backlog._snapshot_epic_files(ep, extra_paths=target_paths) if supports_git else None
+                spi_preimages: list[tuple[Any, Any, str, str, int | None]] = []
                 try:
-                    supports_git = store is None or bool(store.capabilities().supports_git_history)
                     if supports_git:
                         pre_val = em.validate(ep, strict=False)
                         pre_errors = set(pre_val.errors)
@@ -1085,7 +1086,7 @@ def run_bulk_card_operation(
                                 f"Concurrent modification conflict on {plan['uid']}: "
                                 "card changed since planning snapshot; re-run bulk operation."
                             )
-                        fresh = em.parse_card(cpath)
+                        fresh = em._card_from_read_result(cur_readable, path=cpath if supports_git else None)
                         if fresh.error:
                             raise em.CnsError(f"{cpath.name}: {fresh.error}")
                         if em.is_card_claimed(fresh):
@@ -1152,12 +1153,20 @@ def run_bulk_card_operation(
                             repo_root=root,
                             for_write=True,
                         )
+                        cur_mode = getattr(cur_readable, "mode", None)
                         write_provider.write_cas(
                             write_ref,
                             plan["new_text"],
                             expected_version=cur_readable.version_token,
                             scope_id=cur_readable.scope_id,
                         )
+                        spi_preimages.append((
+                            write_provider,
+                            write_ref,
+                            current_text,
+                            cur_readable.scope_id,
+                            cur_mode if isinstance(cur_mode, int) else None,
+                        ))
                         applied_for_ep.append({
                             "uid": plan["uid"],
                             "epic": plan["epic"],
@@ -1199,7 +1208,20 @@ def run_bulk_card_operation(
                             }
                         modified_cards.extend(applied_for_ep)
                 except BaseException:
-                    cns_backlog._restore_snapshot(snap, root, (ep,))
+                    if supports_git and snap is not None:
+                        cns_backlog._restore_snapshot(snap, root, (ep,))
+                    else:
+                        for w_prov, w_ref, prev_text, prev_scope, prev_mode in reversed(spi_preimages):
+                            try:
+                                w_prov.write_cas(
+                                    w_ref,
+                                    prev_text,
+                                    expected_version=cs.UNCONDITIONAL,
+                                    scope_id=prev_scope,
+                                    mode=prev_mode,
+                                )
+                            except Exception:
+                                pass
                     raise
 
     return {

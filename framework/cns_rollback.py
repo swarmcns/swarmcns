@@ -148,21 +148,21 @@ def _spi_write_json(
 
 
 def evaluate_decision_rollback_gate(
-    decision_known: bool,
-    preview_sha_matches: bool,
-    human_commit_guard_clear: bool,
-    diamond_dependency_clear: bool,
-    all_external_effects_reversible: bool,
-    has_unmerged_in_progress_cards: bool,
+    actor_is_human: bool,
+    preview_sha_matched: bool,
+    epoch_matched: bool,
+    no_unrecorded_human_commits: bool,
+    non_destructive_if_merged_main: bool,
+    diamond_preserved: bool,
 ) -> str:
     """Delegate to the 64-state Causal Decision Rollback finite gate."""
     return cns_v19_gates.evaluate_decision_rollback_gate(
-        decision_known=decision_known,
-        preview_sha_matches=preview_sha_matches,
-        human_commit_guard_clear=human_commit_guard_clear,
-        diamond_dependency_clear=diamond_dependency_clear,
-        all_external_effects_reversible=all_external_effects_reversible,
-        has_unmerged_in_progress_cards=has_unmerged_in_progress_cards,
+        actor_is_human=actor_is_human,
+        preview_sha_matched=preview_sha_matched,
+        epoch_matched=epoch_matched,
+        no_unrecorded_human_commits=no_unrecorded_human_commits,
+        non_destructive_if_merged_main=non_destructive_if_merged_main,
+        diamond_preserved=diamond_preserved,
     )
 
 
@@ -212,7 +212,14 @@ def _execute_non_git_decision_rollback(
     external_effects: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Execute snapshot/revision rollback on non-Git mounts with zero ``git`` subprocess calls."""
-    del narrow_rule, resume
+    if narrow_rule:
+        raise NotImplementedError(
+            "narrow_rule is not yet supported for non-Git decision rollback mounts"
+        )
+    if resume:
+        raise NotImplementedError(
+            "resume is not yet supported for non-Git decision rollback mounts"
+        )
     cs = _storage_spi()
     csl = _leases_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
@@ -265,17 +272,26 @@ def _execute_non_git_decision_rollback(
         json.dumps(preview_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()[:16]
 
-    confirm_clean = str(confirm_sha or "").strip()
-    sha_matches = dry_run or bool(confirm_clean and preview_sha.startswith(confirm_clean))
-
-    gate_verdict = cns_v19_gates.evaluate_decision_rollback_gate(
-        actor_is_human=(str(actor or "").strip().lower() == "human"),
-        preview_sha_matched=sha_matches,
-        epoch_matched=True,
-        no_unrecorded_human_commits=human_guard_clear,
-        non_destructive_if_merged_main=ext_reversible,
-        diamond_preserved=True,
+    confirm_clean = str(confirm_sha or "").strip().lower()
+    confirm_hex_valid = (
+        8 <= len(confirm_clean) <= 64
+        and all(ch in "0123456789abcdef" for ch in confirm_clean)
     )
+    sha_matches = dry_run or bool(confirm_hex_valid and preview_sha.startswith(confirm_clean))
+    actor_norm = str(actor or "").strip().lower()
+    actor_is_human = actor_norm in ("human", "owner", "human_owner")
+
+    if not decision_known:
+        gate_verdict = "deny_unknown_decision"
+    else:
+        gate_verdict = cns_v19_gates.evaluate_decision_rollback_gate(
+            actor_is_human=actor_is_human,
+            preview_sha_matched=sha_matches,
+            epoch_matched=True,
+            no_unrecorded_human_commits=human_guard_clear,
+            non_destructive_if_merged_main=ext_reversible,
+            diamond_preserved=True,
+        )
 
     if dry_run:
         return {
@@ -361,12 +377,32 @@ def _execute_non_git_decision_rollback(
                 if isinstance(ch_ref, cs.ObjRef):
                     blob = eff_changesets.read_blob(resolved_rev, ch_ref)
                     if blob is not None:
+                        orig_scope: str | None = None
+                        orig_mode: int | None = None
+                        try:
+                            existing_st = store.stat(ch_ref, viewer=eff_viewer)
+                            if existing_st is not None and getattr(existing_st, "exists", True):
+                                st_scope = getattr(existing_st, "scope_id", None)
+                                if st_scope:
+                                    orig_scope = str(st_scope)
+                                st_mode = getattr(existing_st, "mode", None)
+                                if isinstance(st_mode, int):
+                                    orig_mode = st_mode
+                        except (cs.ArtifactNotFoundError, FileNotFoundError):
+                            pass
+                        if orig_scope is None:
+                            orig_scope = str(
+                                getattr(store, "default_scope", None)
+                                or cs.SCOPE_LOCAL_PRIVATE
+                            )
+                        if orig_mode is None and orig_scope == cs.SCOPE_LOCAL_PRIVATE:
+                            orig_mode = 0o600
                         store.write_cas(
                             ch_ref,
                             blob,
                             expected_version=cs.UNCONDITIONAL,
-                            scope_id=cs.SCOPE_LOCAL_PRIVATE,
-                            mode=0o600,
+                            scope_id=orig_scope,
+                            mode=orig_mode,
                         )
                         restored_files.append(ch_ref.uri)
             restored_rev = resolved_rev

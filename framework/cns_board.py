@@ -1207,6 +1207,16 @@ def _resolve_board_registry(root: Path, registry: Any = None) -> Any:
     return cns_storage.StoreRegistry.for_repo(root)
 
 
+def _has_configured_storage_mounts(root: Path) -> bool:
+    """Return True iff repo config declares explicit ``storage.mounts`` (zero sqlite3/SPI import)."""
+    cfg = _load_repo_cfg(root)
+    storage_cfg = cfg.get("storage")
+    if not isinstance(storage_cfg, dict):
+        return False
+    mounts = storage_cfg.get("mounts")
+    return isinstance(mounts, dict) and bool(mounts)
+
+
 def _read_scoped_board_events(
     root: Path,
     *,
@@ -1220,7 +1230,7 @@ def _read_scoped_board_events(
     non_public = [s for s in viewer.visible if s != cns_storage.SCOPE_PUBLIC]
     if not non_public:
         return []
-    if registry is None:
+    if registry is None and not _has_configured_storage_mounts(root):
         scopes_dir = board_dir(root) / "scopes"
         if not scopes_dir.exists() or scopes_dir.is_symlink():
             return []
@@ -1295,7 +1305,12 @@ def emit_card_event(
             import cns_storage  # type: ignore[import-not-found]
         except ImportError:  # pragma: no cover
             from . import cns_storage  # type: ignore[no-redef]
-        eff_scope = cns_storage.validate_scope_id(str(scope_id).strip())
+        req_scope = cns_storage.validate_scope_id(str(scope_id).strip())
+        # Never allow an explicit ``scope_id="public"`` to downgrade ``private=True``.
+        if private and req_scope == "public":
+            eff_scope = "local_private"
+        else:
+            eff_scope = req_scope
 
     if eff_scope != "public":
         try:
@@ -1429,10 +1444,14 @@ def read_board_events(
     epic_filter = Path(str(epic)).name if (epic and ("/" in str(epic) or "\\" in str(epic))) else (str(epic).strip() if epic else None)
     card_filter = str(card_id).strip() if card_id else None
     type_filter = {str(t).strip().lower() for t in event_types if str(t).strip()} if event_types else None
+    non_pub_scopes = {_event_effective_scope(e) for e in events if _event_effective_scope(e) != "public"}
+    single_non_pub_only = (not eff_viewer.can_see("public")) and len(non_pub_scopes) == 1
     out: list[dict[str, Any]] = []
     for ev in events:
-        if since_seq is not None and int(ev.get("seq") or 0) <= int(since_seq):
-            continue
+        if since_seq is not None:
+            ev_scope = _event_effective_scope(ev)
+            if (ev_scope == "public" or single_non_pub_only) and int(ev.get("seq") or 0) <= int(since_seq):
+                continue
         if epic_filter and str(ev.get("epic") or "").strip() != epic_filter:
             continue
         if card_filter and str(ev.get("card_id") or "").strip() != card_filter:
@@ -7363,11 +7382,13 @@ def _watch_board_wake_on_message(
     deferred_by_git_op = bool(active_git_op)
 
     eff_inbox_poll = max(MIN_INBOX_POLL_INTERVAL_SECONDS, float(inbox_poll_interval))
+    # #1 Inbox drops are always local_private; suppress inbox watching for uncleared viewers.
+    eff_watch_inbox = bool(watch_inbox and eff_viewer.can_see("local_private"))
     inbox_work_dir: Path | None = None
     last_inbox_sig: tuple[int, int, int] | None = None
     baseline_inbox_files: set[str] = set()
     next_inbox_check = float("inf")
-    if watch_inbox:
+    if eff_watch_inbox:
         inbox_work_dir = _resolve_triage_inbox_work_dir_no_subproc(root)
         last_inbox_sig = _stat_inbox_work_dir(inbox_work_dir)
         baseline_inbox_files = _list_inbox_drop_filenames(inbox_work_dir)
@@ -7486,7 +7507,7 @@ def _watch_board_wake_on_message(
         if remaining <= 0:
             break
         sleep_cap = min(eff_poll, remaining)
-        if watch_inbox and next_inbox_check > now_mono:
+        if eff_watch_inbox and next_inbox_check > now_mono:
             sleep_cap = min(sleep_cap, max(0.01, next_inbox_check - now_mono))
         time.sleep(sleep_cap)
 
@@ -7562,7 +7583,7 @@ def _watch_board_wake_on_message(
             else:
                 deferred_by_git_op = True
 
-        if watch_inbox and inbox_work_dir is not None and time.monotonic() >= next_inbox_check:
+        if eff_watch_inbox and inbox_work_dir is not None and time.monotonic() >= next_inbox_check:
             next_inbox_check = time.monotonic() + eff_inbox_poll
             cur_inbox_sig = _stat_inbox_work_dir(inbox_work_dir)
             if cur_inbox_sig != last_inbox_sig:

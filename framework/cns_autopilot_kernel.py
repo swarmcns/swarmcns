@@ -6561,8 +6561,23 @@ def _read_status_log_unlocked(
             raw_text = _spi_read_text(ref, repo_root=repo_root, store=store, viewer=eff_viewer)
         except cs.ArtifactNotFoundError:
             if hasattr(store, "read_append_log"):
-                rows = store.read_append_log(ref, viewer=eff_viewer)
-                raw_text = "".join(str(r.get("entry_text") or "") for r in rows)
+                try:
+                    rows = store.read_append_log(ref, viewer=eff_viewer, limit=MAX_LEDGER_ENTRIES_CAP)
+                except TypeError:
+                    rows = store.read_append_log(ref, viewer=eff_viewer)
+                parts: list[str] = []
+                for r in rows:
+                    if isinstance(r, Mapping) and (
+                        r.get("locked") is True or str(r.get("read_state") or "").lower() == "locked"
+                    ):
+                        raise cs.ArtifactLockedError(
+                            f"Autopilot status log {ref.uri} contains locked entries",
+                            ref=ref,
+                            scope_id=str(r.get("scope_id") or cs.SCOPE_LOCAL_PRIVATE),
+                            reason="locked_append_log_entry",
+                        )
+                    parts.append(str(r.get("entry_text") or ""))
+                raw_text = "".join(parts)
             else:
                 return []
         except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
@@ -6892,6 +6907,8 @@ def write_tracked_autopilot_status_md(
     record: Mapping[str, Any] | None = None,
     *,
     epic_root: Path | str | None = None,
+    store: Any = None,
+    viewer: Any = None,
 ) -> Path | None:
     """Write opt-in ``PRIV-06``-filtered tracked ``<epic>/_cns/generated/AUTOPILOT_STATUS.md`` (never for private epics in public repos)."""
     root = Path(repo_root).expanduser().resolve()
@@ -6987,12 +7004,29 @@ def write_tracked_autopilot_status_md(
     )
 
     out_path = tracked_autopilot_status_md_path(root, epic_root=target_ep if not epic_is_private else None)
-    _assert_safe_boundary_file(out_path, boundary_root=root, label="tracked AUTOPILOT_STATUS.md")
     cs = _storage_spi()
+    if store is not None and not _store_is_posix(store):
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        try:
+            rel_key = out_path.relative_to(root).as_posix()
+        except ValueError:
+            rel_key = out_path.name
+        out_ref = cs.ObjRef(backend=caps.backend_id, mount=mount_id, logical_key=rel_key)
+        res = _spi_write_text(
+            out_ref,
+            rendered,
+            repo_root=root,
+            store=store,
+            scope_id=cs.SCOPE_PUBLIC,
+        )
+        return res.local_path if getattr(res, "local_path", None) is not None else out_path
+    _assert_safe_boundary_file(out_path, boundary_root=root, label="tracked AUTOPILOT_STATUS.md")
     res = _spi_write_text(
         out_path,
         rendered,
         repo_root=root,
+        store=store,
         scope_id=cs.SCOPE_PUBLIC,
     )
     return res.local_path if getattr(res, "local_path", None) is not None else out_path
@@ -7005,11 +7039,80 @@ def append_autopilot_status_entry(
     history_limit: int = 200,
     render_tracked_status_md: bool = False,
     epic_root: Path | str | None = None,
+    store: Any = None,
+    viewer: Any = None,
+    lease_provider: Any = None,
 ) -> dict[str, Any]:
     """Append a secret-scrubbed status entry to ``0o600`` ``.cns-local/autopilot_status_log.jsonl`` and update ``AUTOPILOT_STATUS.md``."""
     root = Path(repo_root).expanduser().resolve()
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
     priv_epics, priv_uids = _collect_private_epic_scope(root)
     eff_limit = max(50, min(int(history_limit), MAX_LEDGER_ENTRIES_CAP))
+
+    if store is not None and not _store_is_posix(store):
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        eff_leases = lease_provider
+        if eff_leases is None and callable(getattr(store, "lease_provider", None)):
+            eff_leases = store.lease_provider()
+        lock_ctx = (
+            eff_leases.acquire_mutex(mount_id, "guard", key=AUTOPILOT_STATUS_LOG_FILENAME)
+            if eff_leases is not None
+            else contextlib.nullcontext()
+        )
+        log_ref = cs.ObjRef(
+            backend=caps.backend_id,
+            mount=mount_id,
+            logical_key=f".cns-local/{AUTOPILOT_STATUS_LOG_FILENAME}",
+        )
+        md_ref = cs.ObjRef(
+            backend=caps.backend_id,
+            mount=mount_id,
+            logical_key=f".cns-local/{AUTOPILOT_STATUS_MD_FILENAME}",
+        )
+        with lock_ctx:
+            existing = _read_status_log_unlocked(root, store=store, viewer=eff_viewer)
+            next_seq = max((int(e.get("seq") or 0) for e in existing), default=0) + 1
+            norm_entry = _normalize_status_record(
+                record,
+                seq=next_seq,
+                repo_root=root,
+                private_epic_ids=frozenset(priv_epics),
+                private_card_uids=frozenset(priv_uids),
+            )
+            all_entries = existing + [norm_entry]
+            kept = all_entries[-eff_limit:] if len(all_entries) > eff_limit else all_entries
+            body = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in kept)
+            store.write_cas(
+                log_ref,
+                body,
+                expected_version=cs.UNCONDITIONAL,
+                scope_id=cs.SCOPE_LOCAL_PRIVATE,
+                mode=0o600,
+            )
+            local_md = render_autopilot_status_markdown(
+                norm_entry,
+                repo_root=root,
+                repo_name=root.name,
+                exclude_private=False,
+            )
+            store.write_cas(
+                md_ref,
+                local_md,
+                expected_version=cs.UNCONDITIONAL,
+                scope_id=cs.SCOPE_LOCAL_PRIVATE,
+                mode=0o600,
+            )
+        if render_tracked_status_md:
+            write_tracked_autopilot_status_md(
+                root,
+                norm_entry,
+                epic_root=epic_root,
+                store=store,
+                viewer=eff_viewer,
+            )
+        return dict(norm_entry)
 
     with autopilot_status_lock(root):
         local_dir = _ensure_safe_eos_local_dir(root, create=True)
@@ -7018,7 +7121,7 @@ def append_autopilot_status_entry(
         _assert_safe_boundary_file(log_path, boundary_root=local_dir, label=AUTOPILOT_STATUS_LOG_FILENAME)
         _assert_safe_boundary_file(md_path, boundary_root=local_dir, label=AUTOPILOT_STATUS_MD_FILENAME)
 
-        existing = _read_status_log_unlocked(root)
+        existing = _read_status_log_unlocked(root, store=store, viewer=eff_viewer)
         next_seq = max((int(e.get("seq") or 0) for e in existing), default=0) + 1
         norm_entry = _normalize_status_record(
             record,
@@ -7031,9 +7134,9 @@ def append_autopilot_status_entry(
         if len(all_entries) > eff_limit:
             kept = all_entries[-eff_limit:]
             body = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in kept)
-            _atomic_write_text_0600(log_path, body)
+            _atomic_write_text_0600(log_path, body, store=store, repo_root=root)
         else:
-            _spi_append_jsonl(log_path, norm_entry, repo_root=root)
+            _spi_append_jsonl(log_path, norm_entry, store=store, repo_root=root)
 
         local_md = render_autopilot_status_markdown(
             norm_entry,
@@ -7041,10 +7144,16 @@ def append_autopilot_status_entry(
             repo_name=root.name,
             exclude_private=False,
         )
-        _atomic_write_text_0600(md_path, local_md)
+        _atomic_write_text_0600(md_path, local_md, store=store, repo_root=root)
 
     if render_tracked_status_md:
-        write_tracked_autopilot_status_md(root, norm_entry, epic_root=epic_root)
+        write_tracked_autopilot_status_md(
+            root,
+            norm_entry,
+            epic_root=epic_root,
+            store=store,
+            viewer=eff_viewer,
+        )
 
     return dict(norm_entry)
 

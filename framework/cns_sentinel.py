@@ -104,7 +104,13 @@ def sentinel_path(repo_root: Path | str, slug: str) -> Path:
     return candidate
 
 
-def _detect_git_head(repo_root: Path | str) -> str:
+def _detect_git_head(repo_root: Path | str, *, store: Any = None) -> str:
+    if store is not None:
+        try:
+            if not bool(store.capabilities().supports_git_history):
+                return ""
+        except Exception:
+            return ""
     try:
         proc = subprocess.run(
             ["git", "-C", str(Path(repo_root).expanduser().resolve()), "rev-parse", "HEAD"],
@@ -164,40 +170,44 @@ def _read_scoped_sentinel(
     *,
     viewer: Any = None,
     registry: Any = None,
+    store: Any = None,
     mount_id: str | None = None,
 ) -> dict[str, Any] | None:
     try:
         import cns_storage  # type: ignore[import-not-found]
     except ImportError:  # pragma: no cover
         from . import cns_storage  # type: ignore[no-redef]
-    reg = _resolve_sentinel_registry(repo_root, registry)
-    eff_mount = str(mount_id).strip() if mount_id else cns_storage.DEFAULT_MOUNT
-    provider = reg.get_provider(eff_mount)
-    caps = provider.capabilities()
-    ref = cns_storage.ObjRef(
-        backend=caps.backend_id,
-        mount=eff_mount,
-        logical_key=_scoped_sentinel_logical_key(scope_id, slug),
-    )
     eff_viewer = viewer if viewer is not None else cns_storage.ViewerContext.create(
         viewer_id="sentinel-reader",
         visible=frozenset({scope_id}),
     )
     if not eff_viewer.can_see(scope_id):
         return None
-    try:
-        res = provider.read(ref, viewer=eff_viewer)
-    except cns_storage.ArtifactNotFoundError:
-        return None
-    if not isinstance(res, cns_storage.Readable):
-        return None
-    try:
-        raw = json.loads(res.as_text())
-    except json.JSONDecodeError as exc:
-        raise SentinelError(f"Corrupted scoped sentinel JSON at {ref.uri}: {exc}") from exc
-    if not isinstance(raw, dict):
-        raise SentinelError(f"Scoped sentinel payload must be a JSON object: {ref.uri}")
-    return raw
+    for provider in _sentinel_providers(repo_root, registry=registry, store=store, mount_id=mount_id):
+        caps = provider.capabilities()
+        prov_mount = str(
+            getattr(provider, "mount_id", None)
+            or (str(mount_id).strip() if mount_id else cns_storage.DEFAULT_MOUNT)
+        )
+        ref = cns_storage.ObjRef(
+            backend=caps.backend_id,
+            mount=prov_mount,
+            logical_key=_scoped_sentinel_logical_key(scope_id, slug),
+        )
+        try:
+            res = provider.read(ref, viewer=eff_viewer)
+        except cns_storage.ArtifactNotFoundError:
+            continue
+        if not isinstance(res, cns_storage.Readable):
+            continue
+        try:
+            raw = json.loads(res.as_text())
+        except json.JSONDecodeError as exc:
+            raise SentinelError(f"Corrupted scoped sentinel JSON at {ref.uri}: {exc}") from exc
+        if not isinstance(raw, dict):
+            raise SentinelError(f"Scoped sentinel payload must be a JSON object: {ref.uri}")
+        return raw
+    return None
 
 
 def set_sentinel(
@@ -219,6 +229,7 @@ def set_sentinel(
     origin: str = ORIGIN_EXPLICIT,
     scope_id: str | None = None,
     registry: Any = None,
+    store: Any = None,
     mount_id: str | None = None,
 ) -> dict[str, Any]:
     """Atomically write a Swarm Chaining Sentinel JSON record.
@@ -236,7 +247,11 @@ def set_sentinel(
     clean_origin = str(origin or ORIGIN_EXPLICIT).strip().lower()
     if clean_origin not in VALID_SENTINEL_ORIGINS:
         raise SentinelError(f"origin must be one of {VALID_SENTINEL_ORIGINS}, got {origin!r}")
-    resolved_head = str(head_sha).strip() if head_sha is not None and str(head_sha).strip() else _detect_git_head(repo_root)
+    resolved_head = (
+        str(head_sha).strip()
+        if head_sha is not None and str(head_sha).strip()
+        else _detect_git_head(repo_root, store=store)
+    )
 
     if clean_status == "BLOCKED" and not str(error_summary or "").strip():
         raise SentinelError("status='BLOCKED' requires a non-empty error_summary")
@@ -273,13 +288,16 @@ def set_sentinel(
         except ImportError:  # pragma: no cover
             from . import cns_storage  # type: ignore[no-redef]
         record["scope_id"] = eff_scope
-        reg = _resolve_sentinel_registry(repo_root, registry)
-        eff_mount = str(mount_id).strip() if mount_id else cns_storage.DEFAULT_MOUNT
-        provider = reg.get_provider(eff_mount)
+        providers = _sentinel_providers(repo_root, registry=registry, store=store, mount_id=mount_id)
+        provider = providers[0]
         caps = provider.capabilities()
+        prov_mount = str(
+            getattr(provider, "mount_id", None)
+            or (str(mount_id).strip() if mount_id else cns_storage.DEFAULT_MOUNT)
+        )
         ref = cns_storage.ObjRef(
             backend=caps.backend_id,
-            mount=eff_mount,
+            mount=prov_mount,
             logical_key=_scoped_sentinel_logical_key(eff_scope, clean_slug),
         )
         payload = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
@@ -369,11 +387,12 @@ def _evaluate_sentinel_record(
     require_ci: bool = False,
     verify_head: bool = False,
     scope_id: str | None = None,
+    store: Any = None,
 ) -> dict[str, Any]:
     st = str(rec.get("status") or "PENDING").strip().upper()
     ci_ok = bool(rec.get("ci_verified_green", False))
     sentinel_head = str(rec.get("head_sha") or "").strip()
-    local_head = _detect_git_head(repo_root) if verify_head else ""
+    local_head = _detect_git_head(repo_root, store=store) if verify_head else ""
     head_matches = (not verify_head) or (bool(sentinel_head) and sentinel_head == local_head)
 
     extra_scope: dict[str, Any] = {}
@@ -528,12 +547,15 @@ def check_sentinel(
                 rec,
                 require_ci=require_ci,
                 verify_head=verify_head,
+                store=store,
             )
         # Explicit non-public scope via ArtifactStoreProvider / StoreRegistry.
-        eff_mount = str(mount_id).strip() if mount_id else cns_storage.DEFAULT_MOUNT
-        for provider in _sentinel_providers(repo_root, registry=registry, store=store, mount_id=eff_mount):
+        for provider in _sentinel_providers(repo_root, registry=registry, store=store, mount_id=mount_id):
             caps = provider.capabilities()
-            prov_mount = str(getattr(provider, "mount_id", None) or eff_mount)
+            prov_mount = str(
+                getattr(provider, "mount_id", None)
+                or (str(mount_id).strip() if mount_id else cns_storage.DEFAULT_MOUNT)
+            )
             ref = cns_storage.ObjRef(
                 backend=caps.backend_id,
                 mount=prov_mount,
@@ -563,6 +585,7 @@ def check_sentinel(
                 require_ci=require_ci,
                 verify_head=verify_head,
                 scope_id=rec_scope,
+                store=store,
             )
         return _missing_sentinel_result(clean_slug, f"scope:{clean_scope}/sentinels/{clean_slug}.json")
 
@@ -578,11 +601,16 @@ def check_sentinel(
                 rec,
                 require_ci=require_ci,
                 verify_head=verify_head,
+                store=store,
             )
 
     if any(s != "public" for s in eff_viewer.visible):
         root = cns_board.resolve_primary_repo_root(repo_root)
-        should_scan = (registry is not None) or (store is not None)
+        should_scan = (
+            (registry is not None)
+            or (store is not None)
+            or cns_board._has_configured_storage_mounts(root)
+        )
         if not should_scan:
             scopes_dir = cns_board.board_dir(root) / "scopes"
             should_scan = scopes_dir.exists() and not scopes_dir.is_symlink()
@@ -595,7 +623,7 @@ def check_sentinel(
                     continue
                 for ent in refs:
                     lkey = ent.ref.logical_key
-                    if not lkey.endswith(target_suffix):
+                    if not lkey.endswith(target_suffix) or "/sentinels/trash/" in lkey:
                         continue
                     if not eff_viewer.can_see(ent.scope_id):
                         continue
@@ -623,6 +651,7 @@ def check_sentinel(
                         require_ci=require_ci,
                         verify_head=verify_head,
                         scope_id=rec_scope,
+                        store=store,
                     )
 
     return _missing_sentinel_result(clean_slug, str(pub_path))
@@ -656,7 +685,7 @@ def list_sentinels(
 
     if any(s != "public" for s in eff_viewer.visible):
         root = cns_board.resolve_primary_repo_root(repo_root)
-        should_scan = registry is not None
+        should_scan = (registry is not None) or cns_board._has_configured_storage_mounts(root)
         if not should_scan:
             scopes_dir = cns_board.board_dir(root) / "scopes"
             should_scan = scopes_dir.exists() and not scopes_dir.is_symlink()
@@ -670,7 +699,7 @@ def list_sentinels(
                     continue
                 for ent in refs:
                     lkey = ent.ref.logical_key
-                    if "/sentinels/" not in lkey or not lkey.endswith(".json"):
+                    if "/sentinels/" not in lkey or "/sentinels/trash/" in lkey or not lkey.endswith(".json"):
                         continue
                     if not eff_viewer.can_see(ent.scope_id):
                         continue
@@ -694,8 +723,89 @@ def list_sentinels(
     return out
 
 
-def clear_sentinel(repo_root: Path | str, slug: str) -> dict[str, Any]:
+def clear_sentinel(
+    repo_root: Path | str,
+    slug: str,
+    *,
+    scope_id: str | None = None,
+    viewer: Any = None,
+    registry: Any = None,
+    store: Any = None,
+    mount_id: str | None = None,
+) -> dict[str, Any]:
     clean_slug = validate_slug(slug)
+    if scope_id is not None:
+        try:
+            import cns_storage  # type: ignore[import-not-found]
+        except ImportError:  # pragma: no cover
+            from . import cns_storage  # type: ignore[no-redef]
+        clean_scope = cns_storage.validate_scope_id(str(scope_id).strip())
+        eff_viewer = viewer if viewer is not None else cns_storage.ViewerContext.local_cli()
+        if not eff_viewer.can_see(clean_scope):
+            raise cns_storage.ScopeViolationError(
+                f"Viewer is not cleared to clear sentinel in scope {clean_scope!r}"
+            )
+        if clean_scope != "public":
+            root = cns_board.resolve_primary_repo_root(repo_root)
+            trash_key = (
+                f".cns-board/scopes/{_scope_dir_hash(clean_scope)}/sentinels/trash/"
+                f"{clean_slug}.{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.json"
+            )
+            for provider in _sentinel_providers(root, registry=registry, store=store, mount_id=mount_id):
+                caps = provider.capabilities()
+                prov_mount = str(
+                    getattr(provider, "mount_id", None)
+                    or (str(mount_id).strip() if mount_id else cns_storage.DEFAULT_MOUNT)
+                )
+                src_ref = cns_storage.ObjRef(
+                    backend=caps.backend_id,
+                    mount=prov_mount,
+                    logical_key=_scoped_sentinel_logical_key(clean_scope, clean_slug),
+                )
+                try:
+                    res = provider.read(src_ref, viewer=eff_viewer)
+                except cns_storage.ArtifactNotFoundError:
+                    continue
+                if not isinstance(res, cns_storage.Readable):
+                    raise cns_storage.ArtifactLockedError(
+                        f"Scoped sentinel {src_ref.uri} is not readable for clear",
+                        ref=src_ref,
+                        scope_id=clean_scope,
+                        reason="viewer_clearance_mismatch",
+                    )
+                dst_ref = cns_storage.ObjRef(
+                    backend=caps.backend_id,
+                    mount=prov_mount,
+                    logical_key=trash_key,
+                )
+                provider.transition_bucket(
+                    src_ref,
+                    dst_ref,
+                    None,
+                    expected_src_version=res.version_token,
+                    scope_id=clean_scope,
+                )
+                return {
+                    "ok": True,
+                    "slug": clean_slug,
+                    "scope_id": clean_scope,
+                    "cleared": True,
+                    "path": src_ref.uri,
+                    "trash_ref": dst_ref.uri,
+                }
+            return {
+                "ok": True,
+                "slug": clean_slug,
+                "scope_id": clean_scope,
+                "cleared": False,
+                "path": f"scope:{clean_scope}/sentinels/{clean_slug}.json",
+            }
+    elif viewer is not None and not viewer.can_see("public"):
+        try:
+            import cns_storage  # type: ignore[import-not-found]
+        except ImportError:  # pragma: no cover
+            from . import cns_storage  # type: ignore[no-redef]
+        raise cns_storage.ScopeViolationError("Viewer is not cleared to clear public sentinels")
     path = sentinel_path(repo_root, clean_slug)
     existed = path.is_file() and not path.is_symlink()
     if existed:
@@ -931,6 +1041,7 @@ def sync_epic_auto_sentinel(
     scope_id: str | None = None,
     viewer: Any = None,
     registry: Any = None,
+    store: Any = None,
     mount_id: str | None = None,
 ) -> dict[str, Any]:
     """Maintain canonical gitignored ``.eos-board/sentinels/<epic_id_lower>.json``.
@@ -967,21 +1078,95 @@ def sync_epic_auto_sentinel(
         clean_slug = re.sub(r"[^a-z0-9._-]+", "-", raw_slug).strip("._-") or "epic"
         clean_slug = validate_slug(clean_slug[:64])
 
-    eff_scope = "public"
+    derived_scope = "public"
+    if cns_config is not None:
+        try:
+            if cns_config._is_private_epic_root(resolved_epic, repo_root=resolved_root):
+                derived_scope = "local_private"
+        except Exception:
+            pass
+    epic_md_cands: list[Path] = []
+    if cns_config is not None:
+        try:
+            meta_dir = cns_config.resolve_epic_meta_dir(resolved_epic)
+            epic_md_cands.append(meta_dir / "EPIC.md")
+        except Exception:
+            pass
+    for fallback_meta in (resolved_epic / "_cns" / "EPIC.md", resolved_epic / "_eos" / "EPIC.md", resolved_epic / "EPIC.md"):
+        if fallback_meta not in epic_md_cands:
+            epic_md_cands.append(fallback_meta)
+    for epic_md_path in epic_md_cands:
+        if epic_md_path.is_file() and not epic_md_path.is_symlink():
+            try:
+                import cns_storage  # type: ignore[import-not-found]
+            except ImportError:  # pragma: no cover
+                from . import cns_storage  # type: ignore[no-redef]
+            try:
+                rel_epic_md = epic_md_path.resolve().relative_to(resolved_root).as_posix()
+                fm_data: dict[str, Any] = {}
+                spi_viewer = cns_storage.ViewerContext.local_cli()
+                for prov in _sentinel_providers(resolved_root, registry=registry, store=store, mount_id=mount_id):
+                    caps = prov.capabilities()
+                    pm = str(getattr(prov, "mount_id", None) or cns_storage.DEFAULT_MOUNT)
+                    eref = cns_storage.ObjRef(backend=caps.backend_id, mount=pm, logical_key=rel_epic_md)
+                    try:
+                        eres = prov.read(eref, viewer=spi_viewer)
+                    except cns_storage.ArtifactNotFoundError:
+                        continue
+                    if isinstance(eres, cns_storage.Readable):
+                        fm_data = _split_frontmatter_yaml(eres.as_text())
+                        break
+                    if isinstance(eres, cns_storage.Locked):
+                        sc = str(eres.scope_id or "local_private").strip()
+                        if sc != "public" and derived_scope == "public":
+                            derived_scope = sc
+                        break
+                if fm_data:
+                    fm_vis = str(fm_data.get("visibility") or "").strip().lower()
+                    fm_scope = str(fm_data.get("scope_id") or "").strip()
+                    if fm_data.get("is_private") is True or fm_data.get("private") is True or fm_vis in ("local_private", "private"):
+                        derived_scope = "local_private"
+                    elif fm_vis == "repo_private" and derived_scope == "public":
+                        derived_scope = "repo_private"
+                    if fm_scope and fm_scope != "public":
+                        valid_fm_scope = cns_storage.validate_scope_id(fm_scope)
+                        if derived_scope != "local_private":
+                            derived_scope = valid_fm_scope
+                break
+            except Exception:
+                pass
+
+    eff_scope = derived_scope
     if scope_id is not None:
         try:
             import cns_storage  # type: ignore[import-not-found]
         except ImportError:  # pragma: no cover
             from . import cns_storage  # type: ignore[no-redef]
-        eff_scope = cns_storage.validate_scope_id(str(scope_id).strip())
-    elif cns_config is not None:
-        try:
-            if cns_config._is_private_epic_root(resolved_epic, repo_root=resolved_root):
-                eff_scope = "local_private"
-        except Exception:
-            pass
+        req_scope = cns_storage.validate_scope_id(str(scope_id).strip())
+        # Monotonic clamp: never let caller scope_id downgrade a private epic's scope.
+        if derived_scope == "local_private" and req_scope in ("public", "repo_private"):
+            eff_scope = "local_private"
+        elif derived_scope == "repo_private" and req_scope == "public":
+            eff_scope = "repo_private"
+        else:
+            eff_scope = req_scope
 
-    head_sha = _detect_git_head(resolved_root)
+    # Fail closed before reading/writing if viewer is not cleared for the effective scope.
+    if eff_scope != "public" and viewer is not None and not viewer.can_see(eff_scope):
+        print(
+            f"WARN: auto-sentinel skipped for {clean_slug}: viewer not cleared for scope {eff_scope!r}",
+            file=sys.stderr,
+        )
+        return {
+            "ok": False,
+            "slug": clean_slug,
+            "epic_id": epic_id,
+            "scope_id": eff_scope,
+            "warning": "viewer_not_cleared",
+            "error": "viewer_not_cleared",
+        }
+
+    head_sha = _detect_git_head(resolved_root, store=store)
     existing: dict[str, Any] | None = None
     try:
         if eff_scope != "public":
@@ -991,6 +1176,7 @@ def sync_epic_auto_sentinel(
                 eff_scope,
                 viewer=viewer,
                 registry=registry,
+                store=store,
                 mount_id=mount_id,
             )
         else:
@@ -1077,6 +1263,7 @@ def sync_epic_auto_sentinel(
             origin=target_origin,
             scope_id=eff_scope if eff_scope != "public" else None,
             registry=registry,
+            store=store,
             mount_id=mount_id,
         )
         res["epic_id"] = epic_id

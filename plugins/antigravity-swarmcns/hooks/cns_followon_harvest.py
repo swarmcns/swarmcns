@@ -263,7 +263,12 @@ def _discover_cns_root(payload: dict[str, Any]) -> Path | None:
 def _is_strict_mode(repo_root: Path) -> bool:
     if os.environ.get("CNS_FOLLOWON_STRICT", "").strip() == "1":
         return True
-    for rel in ("cns/cns_repo_config.yaml", "eos/eos_repo_config.yaml"):
+    for rel in (
+        "cns/cns_repo_config.yaml",
+        "eos/eos_repo_config.yaml",
+        "framework/cns_repo_config.yaml",
+        "cns_repo_config.yaml",
+    ):
         cfg_path = repo_root / rel
         try:
             if cfg_path.is_file() and not cfg_path.is_symlink():
@@ -687,8 +692,57 @@ def _followons_read_path(repo_root: Path) -> Path:
     return primary
 
 
-def _load_ledger_unlocked(repo_root: Path) -> dict[str, Any]:
-    path = _followons_read_path(repo_root)
+_SAFE_SCOPE_ID_RE = re.compile(
+    r"^(?:public|repo_private|local_private|(?:mount|tenant|stream):[A-Za-z0-9._-]{1,64})$"
+)
+
+
+def _scope_dir_hash(scope_id: str) -> str:
+    return hashlib.sha256(str(scope_id).encode("utf-8")).hexdigest()[:16]
+
+
+def _resolve_item_scope_and_vis(raw: dict[str, Any], owns_paths: list[str]) -> tuple[str, str]:
+    vis = "public"
+    raw_vis = str(raw.get("visibility") or "").strip().lower()
+    if raw_vis:
+        if raw_vis == "public":
+            vis = "public"
+        elif raw_vis == "repo_private":
+            vis = "repo_private"
+        else:
+            # local_private, private, or any unknown visibility fails closed to local_private
+            vis = "local_private"
+    for op in owns_paths:
+        low_op = op.lstrip("./").lower()
+        if low_op.startswith((".cns-local/", ".eos-local/", "internal/private/", "internal/founder-private/")):
+            vis = "local_private"
+            break
+
+    raw_scope = str(raw.get("scope_id") or "").strip()
+    if not raw_scope:
+        return (vis, vis)
+    if not _SAFE_SCOPE_ID_RE.match(raw_scope):
+        return ("local_private", "local_private")
+    if raw_scope == "public":
+        return (vis, vis)
+    if raw_scope == "repo_private":
+        if vis == "local_private":
+            return ("local_private", "local_private")
+        return ("repo_private", "repo_private")
+    if raw_scope == "local_private":
+        return ("local_private", "local_private")
+    # Isolated scope (mount:* / tenant:* / stream:*): never leave visibility public
+    eff_vis = "local_private" if vis == "public" else vis
+    return (raw_scope, eff_vis)
+
+
+def _scope_followons_path(bdir: Path, scope_id: str) -> Path:
+    if scope_id == "public":
+        return bdir / "followons.json"
+    return bdir / "scopes" / _scope_dir_hash(scope_id) / "followons.json"
+
+
+def _load_ledger_from_path(path: Path) -> dict[str, Any]:
     if not path.is_file() or path.is_symlink():
         return {"schema_version": _SCHEMA_VERSION, "daily_counters": {}, "overflow_alert": None, "items": []}
     try:
@@ -700,14 +754,54 @@ def _load_ledger_unlocked(repo_root: Path) -> dict[str, Any]:
             return {"schema_version": _SCHEMA_VERSION, "daily_counters": {}, "overflow_alert": None, "items": []}
         items = data.get("items") if isinstance(data.get("items"), list) else []
         counters = data.get("daily_counters") if isinstance(data.get("daily_counters"), dict) else {}
-        return {
+        out: dict[str, Any] = {
             "schema_version": int(data.get("schema_version") or _SCHEMA_VERSION),
             "daily_counters": dict(counters),
             "overflow_alert": data.get("overflow_alert"),
             "items": [dict(it) for it in items if isinstance(it, dict)],
         }
+        if isinstance(data.get("scope_id"), str) and data["scope_id"].strip():
+            out["scope_id"] = data["scope_id"].strip()
+        return out
     except (OSError, ValueError):
         return {"schema_version": _SCHEMA_VERSION, "daily_counters": {}, "overflow_alert": None, "items": []}
+
+
+def _load_ledger_unlocked(repo_root: Path) -> dict[str, Any]:
+    return _load_ledger_from_path(_followons_read_path(repo_root))
+
+
+def _iter_all_followon_ledger_paths(repo_root: Path) -> list[Path]:
+    paths: list[Path] = []
+    pub_path = _followons_read_path(repo_root)
+    if pub_path.is_file() and not pub_path.is_symlink():
+        paths.append(pub_path)
+    seen: set[Path] = {p.resolve() for p in paths}
+    for bname in (".cns-board", ".eos-board"):
+        bdir = repo_root / bname
+        if bdir.is_symlink() or not bdir.is_dir():
+            continue
+        sdir = bdir / "scopes"
+        if sdir.is_symlink() or not sdir.is_dir():
+            continue
+        try:
+            entries = sorted(sdir.iterdir())
+        except OSError:
+            continue
+        for child in entries:
+            if child.is_symlink() or not child.is_dir():
+                continue
+            cand = child / "followons.json"
+            if cand.is_symlink() or not cand.is_file():
+                continue
+            try:
+                rcand = cand.resolve()
+            except OSError:
+                continue
+            if rcand not in seen:
+                seen.add(rcand)
+                paths.append(cand)
+    return paths
 
 
 @contextlib.contextmanager
@@ -790,9 +884,6 @@ def _auto_harvest_items(
     bdir = repo_root / ".cns-board"
     if bdir.is_symlink():
         return 0
-    write_path = bdir / "followons.json"
-    if write_path.is_symlink():
-        return 0
 
     now_dt = _utc_now()
     now_iso = _utc_iso(now_dt)
@@ -801,26 +892,43 @@ def _auto_harvest_items(
 
     added = 0
     with _followon_flock(bdir):
-        ledger = _load_ledger_unlocked(repo_root)
-        items = ledger["items"]
-        existing_harvest_keys = {
-            str(it.get("harvest_key") or "").strip()
-            for it in items
-            if str(it.get("harvest_key") or "").strip()
-        }
-        existing_open_fps = {
-            str(it.get("dedup_fingerprint") or "").strip()
-            for it in items
-            if str(it.get("status") or "open") == "open"
-            and str(it.get("dedup_fingerprint") or "").strip()
-        }
-        existing_open_titles = {
-            " ".join(str(it.get("title") or "").lower().split())
-            for it in items
-            if str(it.get("status") or "open") == "open" and str(it.get("title") or "").strip()
-        }
-        open_count = sum(1 for it in items if str(it.get("status") or "open") == "open")
-        dirty = False
+        ledgers_by_scope: dict[str, tuple[Path, dict[str, Any], set[str], set[str], set[str], int, bool]] = {}
+
+        def _get_scope_bucket(scope_id: str) -> tuple[Path, dict[str, Any], set[str], set[str], set[str], int, bool] | None:
+            if scope_id in ledgers_by_scope:
+                return ledgers_by_scope[scope_id]
+            wpath = _scope_followons_path(bdir, scope_id)
+            if wpath.is_symlink() or wpath.parent.is_symlink():
+                return None
+            if scope_id != "public" and (bdir / "scopes").is_symlink():
+                return None
+            if scope_id == "public" and not wpath.exists():
+                ldg = _load_ledger_unlocked(repo_root)
+            else:
+                ldg = _load_ledger_from_path(wpath)
+            if scope_id != "public":
+                ldg["scope_id"] = scope_id
+            items_list = ldg["items"]
+            hkeys = {
+                str(it.get("harvest_key") or "").strip()
+                for it in items_list
+                if str(it.get("harvest_key") or "").strip()
+            }
+            fps = {
+                str(it.get("dedup_fingerprint") or "").strip()
+                for it in items_list
+                if str(it.get("status") or "open") == "open"
+                and str(it.get("dedup_fingerprint") or "").strip()
+            }
+            titles = {
+                " ".join(str(it.get("title") or "").lower().split())
+                for it in items_list
+                if str(it.get("status") or "open") == "open" and str(it.get("title") or "").strip()
+            }
+            ocnt = sum(1 for it in items_list if str(it.get("status") or "open") == "open")
+            bucket = (wpath, ldg, hkeys, fps, titles, ocnt, False)
+            ledgers_by_scope[scope_id] = bucket
+            return bucket
 
         for raw in extracted:
             raw_kind = str(raw.get("kind") or "implied").strip().lower()
@@ -831,22 +939,29 @@ def _auto_harvest_items(
             if not clean_title:
                 continue
 
-            harvest_key = _compute_harvest_key(clean_session, clean_title)
-            norm_title = " ".join(clean_title.lower().split())
-            if harvest_key in existing_harvest_keys or norm_title in existing_open_titles:
-                continue
-
             owns_raw = raw.get("owns_paths")
             owns_paths = (
                 [str(p).strip().replace("\\", "/") for p in owns_raw if str(p).strip()]
                 if isinstance(owns_raw, list)
                 else []
             )
+            eff_scope, vis = _resolve_item_scope_and_vis(raw, owns_paths)
+            bucket = _get_scope_bucket(eff_scope)
+            if bucket is None:
+                continue
+            wpath, ledger, existing_harvest_keys, existing_open_fps, existing_open_titles, open_count, dirty = bucket
+            items = ledger["items"]
+
+            harvest_key = _compute_harvest_key(clean_session, clean_title)
+            norm_title = " ".join(clean_title.lower().split())
+            if harvest_key in existing_harvest_keys or norm_title in existing_open_titles:
+                continue
+
             fingerprint = _compute_dedup_fingerprint(norm_kind, clean_title, owns_paths)
             if fingerprint in existing_open_fps:
                 continue
             if open_count >= _MAX_OPEN_ENTRIES:
-                break
+                continue
 
             clean_summary = _scrub_text(raw.get("summary"), max_chars=_MAX_TEXT_CHARS, single_line=False)
             clean_rec = _scrub_text(raw.get("recommendation"), max_chars=_MAX_TEXT_CHARS, single_line=False)
@@ -863,17 +978,18 @@ def _auto_harvest_items(
                 if _scrub_text(t, max_chars=64, single_line=True)
             ]
 
-            vis = "public"
-            raw_vis = str(raw.get("visibility") or "").strip().lower()
-            if raw_vis in ("repo_private", "local_private", "private"):
-                vis = "local_private" if raw_vis in ("local_private", "private") else "repo_private"
-            for op in owns_paths:
-                low_op = op.lstrip("./").lower()
-                if low_op.startswith((".cns-local/", ".eos-local/", "internal/private/", "internal/founder-private/")):
-                    vis = "local_private"
-                    break
-
-            fid = _next_followon_id_unlocked(ledger, now_dt)
+            if eff_scope != "public":
+                day = now_dt.strftime("%Y%m%d")
+                existing_ids = {str(it.get("id") or "") for it in items}
+                rand_tail = int.from_bytes(hashlib.sha256(f"{harvest_key}:{now_iso}:{len(items)}".encode("utf-8")).digest()[:4], "big") % 900000
+                fid = f"FO-{day}-{100000 + rand_tail:06d}"
+                salt = 1
+                while fid in existing_ids:
+                    rand_tail = (rand_tail + salt) % 900000
+                    fid = f"FO-{day}-{100000 + rand_tail:06d}"
+                    salt += 1
+            else:
+                fid = _next_followon_id_unlocked(ledger, now_dt)
             record = {
                 "id": fid,
                 "schema_version": _SCHEMA_VERSION,
@@ -912,6 +1028,8 @@ def _auto_harvest_items(
                 "dedup_fingerprint": fingerprint,
                 "harvest_key": harvest_key,
             }
+            if eff_scope != "public":
+                record["scope_id"] = eff_scope
             items.append(record)
             existing_harvest_keys.add(harvest_key)
             existing_open_fps.add(fingerprint)
@@ -919,26 +1037,36 @@ def _auto_harvest_items(
             open_count += 1
             added += 1
             dirty = True
+            ledgers_by_scope[eff_scope] = (
+                wpath,
+                ledger,
+                existing_harvest_keys,
+                existing_open_fps,
+                existing_open_titles,
+                open_count,
+                dirty,
+            )
 
-        if dirty:
-            ledger["overflow_alert"] = None
-            _atomic_write_json_0600(write_path, ledger)
+        for wpath, ledger, _hkeys, _fps, _titles, _ocnt, dirty in ledgers_by_scope.values():
+            if dirty:
+                ledger["overflow_alert"] = None
+                _atomic_write_json_0600(wpath, ledger)
     return added
 
 
 def _find_unlogged_items(repo_root: Path, extracted: list[dict[str, Any]], *, session_id: str) -> list[dict[str, Any]]:
-    ledger = _load_ledger_unlocked(repo_root)
-    items = ledger.get("items") or []
-    existing_harvest_keys = {
-        str(it.get("harvest_key") or "").strip()
-        for it in items
-        if str(it.get("harvest_key") or "").strip()
-    }
-    existing_open_titles = {
-        " ".join(str(it.get("title") or "").lower().split())
-        for it in items
-        if str(it.get("status") or "open") == "open" and str(it.get("title") or "").strip()
-    }
+    existing_harvest_keys: set[str] = set()
+    existing_open_titles: set[str] = set()
+    for lpath in _iter_all_followon_ledger_paths(repo_root):
+        ledger = _load_ledger_from_path(lpath)
+        for it in (ledger.get("items") or ()):
+            hk = str(it.get("harvest_key") or "").strip()
+            if hk:
+                existing_harvest_keys.add(hk)
+            if str(it.get("status") or "open") == "open":
+                t = " ".join(str(it.get("title") or "").lower().split())
+                if t:
+                    existing_open_titles.add(t)
     unlogged: list[dict[str, Any]] = []
     for raw in extracted:
         clean_title = _scrub_text(raw.get("title"), max_chars=_MAX_TITLE_CHARS, single_line=True)

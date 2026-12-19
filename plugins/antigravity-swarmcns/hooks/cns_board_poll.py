@@ -794,28 +794,45 @@ def _sweep_transcript_incremental(
 
 def _inspect_followon_radar(repo_root: Path) -> str:
     try:
+        ledger_paths: list[Path] = []
         fo_path = repo_root / ".cns-board" / "followons.json"
         if not fo_path.is_file():
             legacy_fo = repo_root / ".eos-board" / "followons.json"
             if legacy_fo.is_file():
                 fo_path = legacy_fo
-        if not fo_path.is_file() or fo_path.is_symlink():
-            return ""
-        doc = _safe_load_json_dict(fo_path)
-        items = doc.get("items")
-        if not isinstance(items, list) or not items:
+        if fo_path.is_file() and not fo_path.is_symlink():
+            ledger_paths.append(fo_path)
+        for bname in (".cns-board", ".eos-board"):
+            bdir = repo_root / bname
+            if bdir.is_symlink() or not bdir.is_dir():
+                continue
+            sdir = bdir / "scopes"
+            if sdir.is_symlink() or not sdir.is_dir():
+                continue
+            for child in sorted(sdir.iterdir()):
+                if child.is_symlink() or not child.is_dir():
+                    continue
+                cand = child / "followons.json"
+                if cand.is_file() and not cand.is_symlink():
+                    ledger_paths.append(cand)
+        if not ledger_paths:
             return ""
         open_count = 0
         high_count = 0
-        for it in items:
-            if not isinstance(it, dict):
+        for lpath in ledger_paths:
+            doc = _safe_load_json_dict(lpath)
+            items = doc.get("items")
+            if not isinstance(items, list) or not items:
                 continue
-            if str(it.get("status") or "open").strip().lower() != "open":
-                continue
-            open_count += 1
-            sev = str(it.get("severity") or "P2").strip().upper()
-            if sev in ("P0", "P1", "HIGH", "CRITICAL"):
-                high_count += 1
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                if str(it.get("status") or "open").strip().lower() != "open":
+                    continue
+                open_count += 1
+                sev = str(it.get("severity") or "P2").strip().upper()
+                if sev in ("P0", "P1", "HIGH", "CRITICAL"):
+                    high_count += 1
         if open_count <= 0:
             return ""
         return f"[CNS FOLLOW-ONS] open={open_count} (high={high_count})"

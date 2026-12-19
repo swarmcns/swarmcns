@@ -1042,6 +1042,8 @@ def scan_repo_wake_triggers(
                 epics_index=epics_index,
                 git_tags=git_tags,
                 today=eff_today,
+                store=store,
+                viewer=eff_viewer,
             )
             card_path = meta.get("_card_path")
             try:

@@ -1114,7 +1114,7 @@ def _read_scoped_followon_entries(
     non_public = [s for s in viewer.visible if s != cns_storage.SCOPE_PUBLIC]
     if not non_public:
         return []
-    if registry is None:
+    if registry is None and not cns_board._has_configured_storage_mounts(root):
         scopes_dir = cns_board.board_dir(root) / "scopes"
         if not scopes_dir.exists() or scopes_dir.is_symlink():
             return []
@@ -1275,9 +1275,16 @@ def add_followon(
             import cns_storage  # type: ignore[import-not-found]
         except ImportError:  # pragma: no cover
             from . import cns_storage  # type: ignore[no-redef]
-        eff_scope = cns_storage.validate_scope_id(str(scope_id).strip())
-        if eff_scope != "public" and eff_vis == "public":
-            eff_vis = "local_private"
+        req_scope = cns_storage.validate_scope_id(str(scope_id).strip())
+        # Monotonic clamp: never allow scope_id to downgrade visibility/scope ceiling.
+        if eff_vis == "local_private" and req_scope in ("public", "repo_private"):
+            eff_scope = "local_private"
+        elif eff_vis == "repo_private" and req_scope == "public":
+            eff_scope = "repo_private"
+        else:
+            eff_scope = req_scope
+            if eff_scope != "public" and eff_vis == "public":
+                eff_vis = "local_private"
 
     def _apply_to_ledger(ledger: dict[str, Any]) -> tuple[dict[str, Any], bool, str | None]:
         items = ledger["items"]
