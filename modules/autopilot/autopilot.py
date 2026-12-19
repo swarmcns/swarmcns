@@ -6888,6 +6888,7 @@ def _filter_quarantined_cards_for_viewer(
         import cns_storage_git as _cs_git_q  # noqa: PLC0415
 
         repo_res = root.resolve()
+        sidecar_map: dict[str, str] = {}
         for dname in (".eos-local", ".cns-local"):
             ldir = repo_res / dname
             if os.path.islink(str(ldir)):
@@ -6921,13 +6922,74 @@ def _filter_quarantined_cards_for_viewer(
             for k, v in raw_entries.items():
                 if not isinstance(k, str) or not k.strip():
                     return []
-                _cs_git_q.normalize_scope_id(v)
+                norm_v = _cs_git_q.normalize_scope_id(v)
+                norm_k = k.replace("\\", "/").strip("/")
+                if norm_k:
+                    prev = sidecar_map.get(norm_k)
+                    sidecar_map[norm_k] = (
+                        _cs_git_q._more_restrictive_scope(prev, norm_v) if prev else norm_v
+                    )
         policy = cns_privacy.load_privacy_policy(root)
         cfg_streams = cns_privacy._load_all_configured_streams(root)
         epics = _resolve_target_epics(root, None)
         ep_by_name = {ep.name: ep for ep in epics}
     except Exception:  # noqa: BLE001 — fail closed on scope resolution error
         return []
+
+    def _sc_lookup(rel_posix: str) -> str | None:
+        if not sidecar_map or not rel_posix:
+            return None
+        norm = rel_posix.replace("\\", "/").strip("/")
+        hit = sidecar_map.get(norm)
+        alt: str | None = None
+        if "/_cns/" in norm:
+            alt = sidecar_map.get(norm.replace("/_cns/", "/_eos/", 1))
+        elif "/_eos/" in norm:
+            alt = sidecar_map.get(norm.replace("/_eos/", "/_cns/", 1))
+        if hit and alt:
+            return _cs_git_q._more_restrictive_scope(
+                _cs_git_q.normalize_scope_id(hit),
+                _cs_git_q.normalize_scope_id(alt),
+            )
+        raw = hit or alt
+        return _cs_git_q.normalize_scope_id(raw) if raw else None
+
+    def _narrow_ep_scope(ep_obj: Any, base_scope: str) -> str:
+        if not sidecar_map:
+            return base_scope
+        eff_scope = base_scope
+        cands: list[str] = []
+        seen_c: set[str] = set()
+
+        def _add_c(rel_p: str) -> None:
+            norm = rel_p.replace("\\", "/").strip("/")
+            if norm and norm not in seen_c:
+                seen_c.add(norm)
+                cands.append(norm)
+
+        try:
+            ep_res = ep_obj.root.resolve()
+            if ep_res.is_relative_to(repo_res):
+                ep_rel = ep_res.relative_to(repo_res).as_posix()
+                _add_c(ep_rel)
+                _add_c(f"{ep_rel}/_cns/EPIC.md")
+                _add_c(f"{ep_rel}/_eos/EPIC.md")
+                _add_c(f"{ep_rel}/EPIC.md")
+            meta_dir = getattr(ep_obj, "meta_dir", None)
+            if meta_dir is not None:
+                md_res = (Path(meta_dir) / "EPIC.md").resolve()
+                if md_res.is_relative_to(repo_res):
+                    _add_c(md_res.relative_to(repo_res).as_posix())
+        except OSError:
+            return _cs_git_q._more_restrictive_scope(eff_scope, "local_private")
+        for rel_p in cands:
+            try:
+                sc_val = _sc_lookup(rel_p)
+            except Exception:  # noqa: BLE001 — fail closed on invalid sidecar scope token
+                return _cs_git_q._more_restrictive_scope(eff_scope, "local_private")
+            if sc_val:
+                eff_scope = _cs_git_q._more_restrictive_scope(eff_scope, sc_val)
+        return eff_scope
 
     viewer_key = str(getattr(eff_viewer, "viewer_clearance_hash", "") or "")
     ep_scopes_by_viewer: dict[tuple[str, str], tuple[bool, str]] = {}
@@ -6962,12 +7024,16 @@ def _filter_quarantined_cards_for_viewer(
             continue
         ep_ck = (viewer_key, ep.name)
         if ep_ck not in ep_scopes_by_viewer:
-            ep_scopes_by_viewer[ep_ck] = _resolve_epic_scope_for_autopilot(
+            ep_is_lp_e, ep_scope_e = _resolve_epic_scope_for_autopilot(
                 ep,
                 repo_root=root,
                 policy=policy,
                 configured_streams=cfg_streams,
             )
+            if sidecar_map:
+                ep_scope_e = _narrow_ep_scope(ep, ep_scope_e)
+            ep_is_lp_e = bool(ep_is_lp_e or ep_scope_e == "local_private")
+            ep_scopes_by_viewer[ep_ck] = (ep_is_lp_e, ep_scope_e)
         ep_is_lp, ep_scope = ep_scopes_by_viewer[ep_ck]
         if not eff_viewer.can_see(ep_scope):
             continue

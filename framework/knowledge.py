@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+from collections.abc import Mapping
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -444,6 +445,72 @@ def _derive_coverage_scope(
     return scope
 
 
+def _sidecar_scope_lookup(sidecar_scope_map: Mapping[str, str] | None, rel_posix: str) -> str | None:
+    """Look up ``rel_posix`` (and ``_cns/`` <-> ``_eos/`` alternate) monotonically."""
+    if not sidecar_scope_map or not rel_posix:
+        return None
+    import cns_storage_git as _cs_git_sc_lk
+
+    norm = rel_posix.replace("\\", "/").strip("/")
+    hit = sidecar_scope_map.get(norm)
+    alt: str | None = None
+    if "/_cns/" in norm:
+        alt = sidecar_scope_map.get(norm.replace("/_cns/", "/_eos/", 1))
+    elif "/_eos/" in norm:
+        alt = sidecar_scope_map.get(norm.replace("/_eos/", "/_cns/", 1))
+    if hit and alt:
+        return _cs_git_sc_lk._more_restrictive_scope(
+            _cs_git_sc_lk.normalize_scope_id(hit),
+            _cs_git_sc_lk.normalize_scope_id(alt),
+        )
+    raw = hit or alt
+    return _cs_git_sc_lk.normalize_scope_id(raw) if raw else None
+
+
+def _narrow_epic_scope_with_sidecar(
+    real_root: Path,
+    ep: Any,
+    ep_rel: str,
+    ep_scope: str,
+    sidecar_scope_map: Mapping[str, str] | None,
+) -> str:
+    """Monotonically narrow ``ep_scope`` against epic-level sidecar entries."""
+    if not sidecar_scope_map:
+        return ep_scope
+    import cns_storage_git as _cs_git_sc_ep
+
+    eff_scope = ep_scope
+    rel_cands: list[str] = []
+    seen_rels: set[str] = set()
+
+    def _add_rel(raw: str) -> None:
+        norm = raw.replace("\\", "/").strip("/")
+        if norm and norm not in seen_rels:
+            seen_rels.add(norm)
+            rel_cands.append(norm)
+
+    _add_rel(ep_rel)
+    _add_rel(f"{ep_rel}/_cns/EPIC.md")
+    _add_rel(f"{ep_rel}/_eos/EPIC.md")
+    _add_rel(f"{ep_rel}/EPIC.md")
+    meta_dir = getattr(ep, "meta_dir", None)
+    if meta_dir is not None:
+        try:
+            md_real = Path(os.path.realpath(str(meta_dir / "EPIC.md")))
+            if md_real.is_relative_to(real_root):
+                _add_rel(md_real.relative_to(real_root).as_posix())
+        except OSError:
+            return _cs_git_sc_ep._more_restrictive_scope(eff_scope, "local_private")
+    for rel_posix in rel_cands:
+        try:
+            sc_val = _sidecar_scope_lookup(sidecar_scope_map, rel_posix)
+        except Exception:  # noqa: BLE001 — fail closed on invalid sidecar scope token
+            return _cs_git_sc_ep._more_restrictive_scope(eff_scope, "local_private")
+        if sc_val:
+            eff_scope = _cs_git_sc_ep._more_restrictive_scope(eff_scope, sc_val)
+    return eff_scope
+
+
 def _epic_scope_for_coverage(
     root: Path,
     ep: Any,
@@ -453,6 +520,7 @@ def _epic_scope_for_coverage(
     priv_names: set[str],
     priv_dirs: set[Path],
     priv_rels: list[str],
+    sidecar_scope_map: Mapping[str, str] | None = None,
 ) -> tuple[bool, str]:
     ep_real = Path(os.path.realpath(str(ep.root)))
     real_root = Path(os.path.realpath(str(root)))
@@ -491,6 +559,10 @@ def _epic_scope_for_coverage(
         is_local_private=ep_is_lp,
         parent_scope=stream_scope,
     )
+    if sidecar_scope_map:
+        ep_scope = _narrow_epic_scope_with_sidecar(
+            real_root, ep, ep_rel, ep_scope, sidecar_scope_map
+        )
     ep_priv = bool(ep_is_lp or ep_scope != "public")
     return ep_priv, ep_scope
 
@@ -729,6 +801,7 @@ def compute_provenance_coverage(
                 priv_names=priv_names_set,
                 priv_dirs=priv_dirs,
                 priv_rels=priv_rels_list,
+                sidecar_scope_map=sidecar_scope_map,
             )
             if exclude_private and ep_priv:
                 continue
@@ -777,7 +850,8 @@ def compute_provenance_coverage(
                     card_rel = Path(os.path.realpath(str(card_path))).relative_to(real_root).as_posix()
                 except ValueError:
                     card_rel = card_path.name
-            vis_raw = str(card.opt("visibility") or ("private" if ep_priv else "public")).strip().lower()
+            card_vis_raw = str(card.opt("visibility") or "").strip().lower()
+            vis_raw = card_vis_raw or ("private" if ep_priv else "public")
             is_priv = bool(
                 ep_priv
                 or vis_raw in _PRIVATE_VISIBILITIES
@@ -797,7 +871,7 @@ def compute_provenance_coverage(
                     ep_scope == "local_private"
                     or _truthy(card.meta.get("private"))
                     or _truthy(card.meta.get("is_private"))
-                    or vis_raw in ("private", "local_private")
+                    or card_vis_raw in ("private", "local_private")
                     or _rel_matches_private_prefix(card_rel, priv_rels_list, policy)
                     or cns_privacy.card_has_local_private_policy(
                         card.meta,
@@ -809,18 +883,7 @@ def compute_provenance_coverage(
                     )
                 )
                 c_explicit_scope = getattr(card, "scope_id", None) or card.meta.get("scope_id")
-                c_sidecar = sidecar_scope_map.get(card_rel)
-                c_sidecar_alt = None
-                if "/_cns/" in card_rel:
-                    c_sidecar_alt = sidecar_scope_map.get(card_rel.replace("/_cns/", "/_eos/", 1))
-                elif "/_eos/" in card_rel:
-                    c_sidecar_alt = sidecar_scope_map.get(card_rel.replace("/_eos/", "/_cns/", 1))
-                if c_sidecar and c_sidecar_alt:
-                    import cns_storage_git as _cs_git_sc_lk
-
-                    c_sidecar = _cs_git_sc_lk._more_restrictive_scope(c_sidecar, c_sidecar_alt)
-                elif not c_sidecar:
-                    c_sidecar = c_sidecar_alt
+                c_sidecar = _sidecar_scope_lookup(sidecar_scope_map, card_rel)
                 c_scope = _derive_coverage_scope(
                     explicit_scope=c_explicit_scope,
                     visibility=card.opt("visibility"),

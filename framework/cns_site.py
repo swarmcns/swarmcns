@@ -2999,6 +2999,66 @@ def _sidecar_scope_lookup(sidecar_map: Mapping[str, str], rel_posix: str) -> str
     return _cs_git.normalize_scope_id(raw) if raw else None
 
 
+def _narrow_epic_scope_with_sidecar(
+    repo_res: Path,
+    ep_root: Path,
+    ep_scope: str,
+    sidecar_map: Mapping[str, str] | None,
+    *,
+    ep_md: Path | None = None,
+    meta_dir: Path | None = None,
+    cs_git_mod: Any = None,
+) -> str:
+    """Monotonically narrow ``ep_scope`` using epic-level entries in ``sidecar_map``."""
+    if not sidecar_map:
+        return ep_scope
+    _cs_git = cs_git_mod
+    if _cs_git is None:
+        import cns_storage_git as _cs_git  # noqa: PLC0415
+    eff_scope = ep_scope
+    rel_cands: list[str] = []
+    seen_rels: set[str] = set()
+
+    def _add_rel_cand(rel_posix: str) -> None:
+        norm = rel_posix.replace("\\", "/").strip("/")
+        if norm and norm not in seen_rels:
+            seen_rels.add(norm)
+            rel_cands.append(norm)
+
+    try:
+        ep_res = ep_root.resolve()
+        if ep_res.is_relative_to(repo_res):
+            ep_rel = ep_res.relative_to(repo_res).as_posix()
+            _add_rel_cand(ep_rel)
+            _add_rel_cand(f"{ep_rel}/_cns/EPIC.md")
+            _add_rel_cand(f"{ep_rel}/_eos/EPIC.md")
+            _add_rel_cand(f"{ep_rel}/EPIC.md")
+        for p_cand in (ep_md, (meta_dir / "EPIC.md") if meta_dir is not None else None):
+            if p_cand is None:
+                continue
+            cand_res = p_cand.resolve()
+            if cand_res.is_relative_to(repo_res):
+                _add_rel_cand(cand_res.relative_to(repo_res).as_posix())
+    except OSError:
+        return _cs_git._more_restrictive_scope(eff_scope, "local_private")
+    for rel_posix in rel_cands:
+        try:
+            sc_val = _sidecar_scope_lookup(sidecar_map, rel_posix)
+        except Exception:  # noqa: BLE001 — fail closed on invalid sidecar scope token
+            return _cs_git._more_restrictive_scope(eff_scope, "local_private")
+        if sc_val:
+            eff_scope = _cs_git._more_restrictive_scope(eff_scope, sc_val)
+    return eff_scope
+
+
+def _is_truthy_priv_flag(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in ("true", "yes", "1")
+    return bool(val)
+
+
 def _text_mentions_blocked_scope(
     text: Any,
     private_epic_names: set[str],
@@ -3122,12 +3182,38 @@ def _collect_autopilot_private_scope(
     ``.eos-local/`` and ``.cns-local/`` ``storage_scopes_default.json``, failing closed on
     symlinked or corrupt sidecars) are returned.
     """
+    priv_epics, priv_rels, private_card_uids, priv_only_cids, _iso = _collect_autopilot_scope_index(
+        repo_root, epic_mod=epic_mod, viewer=viewer
+    )
+    return priv_epics, priv_rels, private_card_uids, priv_only_cids
+
+
+def _collect_autopilot_scope_index(
+    repo_root: Path,
+    epic_mod: Any | None = None,
+    *,
+    viewer: Any = None,
+) -> tuple[
+    set[str],
+    list[str],
+    set[str],
+    set[str],
+    tuple[set[str], list[str], set[str], set[str]],
+]:
+    """Return blocked scope sets plus visible isolated-scope (non-core) anchor sets for ``viewer``."""
     import cns_storage_git as _cs_git  # noqa: PLC0415
 
+    cs = streams._storage_spi()
     resolved_root = repo_root.expanduser().resolve()
     viewer_is_static = bool(getattr(viewer, "is_static_export", False)) if viewer is not None else False
     viewer_sees_lp = bool(viewer is not None and not viewer_is_static and viewer.can_see("local_private"))
     restrict_local_dotdirs = viewer is None or not viewer_sees_lp
+    track_iso_anchors = bool(
+        viewer is not None
+        and not viewer_is_static
+        and not viewer_sees_lp
+        and _viewer_has_isolated_scope(viewer)
+    )
 
     sc_ok, sidecar_map = _load_merged_sidecar_scope_map(resolved_root)
 
@@ -3138,6 +3224,12 @@ def _collect_autopilot_private_scope(
         if viewer_is_static and norm != "public":
             return True
         return not viewer.can_see(norm)
+
+    def _is_visible_isolated_scope(eff_scope: str) -> bool:
+        if not track_iso_anchors:
+            return False
+        norm = _cs_git.normalize_scope_id(eff_scope)
+        return norm not in cs.CORE_SCOPE_TIERS and bool(viewer.can_see(norm))
 
     priv_epics: set[str] = set()
     priv_rels: list[str] = []
@@ -3152,6 +3244,20 @@ def _collect_autopilot_private_scope(
     private_card_uids: set[str] = set()
     priv_cids: set[str] = set()
     pub_cids: set[str] = set()
+
+    iso_epics: set[str] = set()
+    iso_rels: list[str] = []
+    seen_iso_rels: set[str] = set()
+
+    def _add_iso_rel(raw: str) -> None:
+        norm = cns_board.normalize_owned_path(raw)
+        if norm and norm not in seen_iso_rels:
+            seen_iso_rels.add(norm)
+            iso_rels.append(norm)
+
+    iso_card_uids: set[str] = set()
+    iso_cids: set[str] = set()
+    non_iso_vis_cids: set[str] = set()
 
     if viewer is not None:
         try:
@@ -3291,19 +3397,15 @@ def _collect_autopilot_private_scope(
             if not sc_ok:
                 ep_scope = _cs_git._more_restrictive_scope(ep_scope, "local_private")
             elif sidecar_map:
-                for sc_cand in (ep_md, ep_res):
-                    if sc_cand is None:
-                        continue
-                    try:
-                        cand_res = sc_cand.resolve()
-                        if cand_res.is_relative_to(resolved_root):
-                            sc_val = _sidecar_scope_lookup(
-                                sidecar_map, cand_res.relative_to(resolved_root).as_posix()
-                            )
-                            if sc_val:
-                                ep_scope = _cs_git._more_restrictive_scope(ep_scope, sc_val)
-                    except OSError:
-                        ep_scope = _cs_git._more_restrictive_scope(ep_scope, "local_private")
+                ep_scope = _narrow_epic_scope_with_sidecar(
+                    resolved_root,
+                    ep.root,
+                    ep_scope,
+                    sidecar_map,
+                    ep_md=ep_md,
+                    meta_dir=meta_dir,
+                    cs_git_mod=_cs_git,
+                )
             if viewer is None:
                 ep_blocked = (
                     cns_privacy.is_epic_in_private_stream(resolved_root, ep.root)
@@ -3319,6 +3421,15 @@ def _collect_autopilot_private_scope(
                     priv_epics.add(ep_id_attr)
                 try:
                     _add_rel(ep_res.relative_to(resolved_root).as_posix())
+                except ValueError:
+                    pass
+            elif _is_visible_isolated_scope(ep_scope):
+                iso_epics.add(ep.name)
+                ep_id_attr = str(getattr(ep, "epic_id", "") or getattr(ep, "id", "") or "").strip()
+                if ep_id_attr:
+                    iso_epics.add(ep_id_attr)
+                try:
+                    _add_iso_rel(ep_res.relative_to(resolved_root).as_posix())
                 except ValueError:
                     pass
             try:
@@ -3383,7 +3494,21 @@ def _collect_autopilot_private_scope(
                     priv_cids.add(cid)
                 else:
                     pub_cids.add(cid)
-    return priv_epics, priv_rels, private_card_uids, (priv_cids - pub_cids)
+                    if _is_visible_isolated_scope(c_scope):
+                        iso_card_uids.add(uid)
+                        iso_cids.add(cid)
+                        c_path_iso = getattr(card, "path", None)
+                        if c_path_iso is not None:
+                            try:
+                                cp_iso = Path(c_path_iso).resolve()
+                                if cp_iso.is_relative_to(resolved_root):
+                                    _add_iso_rel(cp_iso.relative_to(resolved_root).as_posix())
+                            except OSError:
+                                pass
+                    else:
+                        non_iso_vis_cids.add(cid)
+    iso_anchors = (iso_epics, iso_rels, iso_card_uids, (iso_cids - non_iso_vis_cids))
+    return priv_epics, priv_rels, private_card_uids, (priv_cids - pub_cids), iso_anchors
 
 
 def _is_autopilot_ref_private(
@@ -3568,6 +3693,7 @@ def _filter_reflex_status_for_viewer(
     *,
     viewer: Any = None,
     check_is_private_flag: bool = True,
+    isolated_anchors: tuple[set[str], list[str], set[str], set[str]] | None = None,
 ) -> dict[str, Any]:
     """Defensively filter reflex status maps/events/rules against viewer-blocked scopes."""
     if not isinstance(reflex, dict):
@@ -3609,6 +3735,7 @@ def _filter_reflex_status_for_viewer(
                     private_only_card_ids,
                     viewer=viewer,
                     check_is_private_flag=check_is_private_flag,
+                    isolated_anchors=isolated_anchors,
                 )
                 or _tok_blocked(tk)
                 or _tok_blocked(hk)
@@ -3670,6 +3797,7 @@ def _filter_reflex_status_for_viewer(
                 private_only_card_ids,
                 viewer=viewer,
                 check_is_private_flag=check_is_private_flag,
+                isolated_anchors=isolated_anchors,
             )
         ]
         if len(clean_rules) != len(raw_rules) and isinstance(out.get("config"), dict):
@@ -3694,6 +3822,89 @@ def _filter_reflex_status_for_viewer(
     return out
 
 
+def _record_has_isolated_visible_anchor(
+    rec: Mapping[str, Any],
+    *,
+    viewer: Any,
+    norm_rec_scope: str | None,
+    isolated_anchors: tuple[set[str], list[str], set[str], set[str]] | None,
+) -> bool:
+    """Return True only when ``rec`` anchors to a non-core (isolated) scope visible to ``viewer``."""
+    if viewer is None or bool(getattr(viewer, "is_static_export", False)):
+        return False
+    cs = streams._storage_spi()
+    if norm_rec_scope and norm_rec_scope not in cs.CORE_SCOPE_TIERS and viewer.can_see(norm_rec_scope):
+        return True
+    if isolated_anchors is None:
+        return False
+    iso_epics, iso_rels, iso_card_uids, iso_only_cids = isolated_anchors
+    if not (iso_epics or iso_rels or iso_card_uids or iso_only_cids):
+        return False
+    iso_epics_low = {n.lower() for n in iso_epics if n}
+
+    def _path_in_iso(val: Any) -> bool:
+        s = str(val or "").strip()
+        if not s:
+            return False
+        norm = cns_board.normalize_owned_path(s)
+        if not norm:
+            return False
+        return any(
+            norm == p or norm.startswith(p.rstrip("/") + "/")
+            for p in iso_rels
+            if p
+        )
+
+    ep_val = str(rec.get("epic_id") or rec.get("epic") or "").strip()
+    if ep_val and (ep_val.lower() in iso_epics_low or _path_in_iso(ep_val)):
+        return True
+
+    def _card_tok_in_iso(token: Any) -> bool:
+        tok = str(token or "").strip()
+        if not tok:
+            return False
+        if tok in iso_card_uids:
+            return True
+        if "/" in tok:
+            u_ep, _ = tok.split("/", 1)
+            if u_ep.lower() in iso_epics_low:
+                return True
+        elif ep_val and f"{ep_val}/{tok}" in iso_card_uids:
+            return True
+        elif not ep_val and tok in iso_only_cids:
+            return True
+        return False
+
+    for uid_field in ("card_uid", "source_card_uid", "uid", "card_id", "card"):
+        if _card_tok_in_iso(rec.get(uid_field)):
+            return True
+    for list_field in ("blocked_cards", "affected_cards", "cards", "wave_card_ids"):
+        vals = rec.get(list_field)
+        if isinstance(vals, (list, tuple, set)):
+            if any(_card_tok_in_iso(cv) for cv in vals):
+                return True
+    for path_field in ("target_paths", "owns_paths"):
+        p_vals = rec.get(path_field)
+        if isinstance(p_vals, (list, tuple, set)):
+            if any(_path_in_iso(tp) for tp in p_vals):
+                return True
+    for key_field in ("target_key", "hop_key", "card_hop_key"):
+        raw_k = str(rec.get(key_field) or "").strip()
+        if not raw_k:
+            continue
+        cur = raw_k
+        changed = True
+        while changed:
+            changed = False
+            for pfx in ("wake_on:", "card:"):
+                if cur.startswith(pfx):
+                    cur = cur[len(pfx) :]
+                    changed = True
+        if cur and cur in iso_card_uids:
+            return True
+    return False
+
+
 def _is_autopilot_record_private(
     rec: Mapping[str, Any],
     private_epic_names: set[str],
@@ -3703,6 +3914,7 @@ def _is_autopilot_record_private(
     *,
     viewer: Any = None,
     check_is_private_flag: bool | None = None,
+    isolated_anchors: tuple[set[str], list[str], set[str], set[str]] | None = None,
 ) -> bool:
     import cns_storage_git as _cs_git  # noqa: PLC0415
 
@@ -3717,6 +3929,7 @@ def _is_autopilot_record_private(
     )
 
     rec_scope = str(rec.get("scope_id") or "").strip()
+    norm_rs: str | None = None
     if rec_scope:
         try:
             norm_rs = _cs_git.normalize_scope_id(rec_scope)
@@ -3728,16 +3941,24 @@ def _is_autopilot_record_private(
         elif (viewer_is_static and norm_rs != "public") or not viewer.can_see(norm_rs):
             return True
 
-    if bool(rec.get("is_private")) or str(rec.get("visibility") or "").strip().lower() == "private":
+    parent_has_iso_anchor = False
+    is_rec_priv = (
+        _is_truthy_priv_flag(rec.get("is_private"))
+        or _is_truthy_priv_flag(rec.get("private"))
+        or str(rec.get("visibility") or "").strip().lower() in ("private", "local_private")
+    )
+    if block_local_dotdirs and not eff_check_priv:
+        parent_has_iso_anchor = _record_has_isolated_visible_anchor(
+            rec,
+            viewer=viewer,
+            norm_rec_scope=norm_rs,
+            isolated_anchors=isolated_anchors,
+        )
+    if is_rec_priv:
         if eff_check_priv:
             return True
-        if block_local_dotdirs:
-            has_scope_anchor = any(
-                str(rec.get(k) or "").strip()
-                for k in ("epic_id", "epic", "card_uid", "source_card_uid", "uid", "card_id", "card")
-            ) or bool(rec.get("target_paths"))
-            if not has_scope_anchor:
-                return True
+        if block_local_dotdirs and not parent_has_iso_anchor:
+            return True
 
     def _ref_blocked(val: Any) -> bool:
         return _is_autopilot_ref_private(
@@ -3785,14 +4006,11 @@ def _is_autopilot_record_private(
                     return True
     meta = rec.get("metadata")
     if isinstance(meta, Mapping):
-        parent_has_anchor = any(
-            str(rec.get(k) or "").strip()
-            for k in ("epic_id", "epic", "card_uid", "source_card_uid", "uid", "card_id", "card")
-        ) or bool(rec.get("target_paths"))
         meta_to_check = dict(meta)
-        if parent_has_anchor and not eff_check_priv:
+        if parent_has_iso_anchor and not eff_check_priv:
             meta_to_check.pop("is_private", None)
-            if str(meta_to_check.get("visibility") or "").strip().lower() == "private":
+            meta_to_check.pop("private", None)
+            if str(meta_to_check.get("visibility") or "").strip().lower() in ("private", "local_private"):
                 meta_to_check.pop("visibility", None)
         if _is_autopilot_record_private(
             meta_to_check,
@@ -3802,6 +4020,7 @@ def _is_autopilot_record_private(
             private_only_card_ids,
             viewer=viewer,
             check_is_private_flag=eff_check_priv,
+            isolated_anchors=isolated_anchors,
         ):
             return True
     return False
@@ -4428,25 +4647,45 @@ def _filter_quarantined_cards_for_viewer(
         if ep_ck not in ep_scopes_by_viewer:
             ep_meta: dict[str, Any] = {}
             meta_dir = getattr(ep, "meta_dir", ep.root)
-            ep_md = next(
+            ep_md_cand = next(
                 (
                     cand
                     for cand in (meta_dir / "EPIC.md", ep.root / "EPIC.md")
-                    if cand.is_file() and not cand.is_symlink()
+                    if cand.is_file() or cand.is_symlink()
                 ),
                 None,
             )
-            if ep_md is not None:
+            ep_md: Path | None = None
+            if ep_md_cand is not None:
+                if ep_md_cand.is_symlink():
+                    ep_scopes_by_viewer[ep_ck] = (True, "local_private")
+                    continue
+                ep_md = ep_md_cand
                 try:
                     parsed, _ = cns_privacy._split_card_front_matter(ep_md)
                     if isinstance(parsed, dict):
                         ep_meta = parsed
+                    else:
+                        ep_scopes_by_viewer[ep_ck] = (True, "local_private")
+                        continue
                 except Exception:  # noqa: BLE001
                     ep_scopes_by_viewer[ep_ck] = (True, "local_private")
                     continue
-            ep_scopes_by_viewer[ep_ck] = _resolve_epic_stream_scope(
+            ep_is_lp_e, ep_scope_e = _resolve_epic_stream_scope(
                 repo_root, ep.root, ep_meta, configured_streams=cfg_streams
             )
+            if sidecar_map:
+                ep_scope_e = _narrow_epic_scope_with_sidecar(
+                    repo_res,
+                    ep.root,
+                    ep_scope_e,
+                    sidecar_map,
+                    ep_md=ep_md,
+                    meta_dir=meta_dir,
+                    cs_git_mod=_cs_git_q,
+                )
+            ep_is_lp_e = bool(ep_is_lp_e or ep_scope_e == "local_private")
+            ep_scopes_by_viewer[ep_ck] = (ep_is_lp_e, ep_scope_e)
         ep_is_lp, ep_scope = ep_scopes_by_viewer[ep_ck]
         if not eff_viewer.can_see(ep_scope):
             continue
@@ -4786,7 +5025,7 @@ def _collect_autopilot_status_payload(
     ap_has_isolated = _viewer_has_isolated_scope(_eff_v) and not bool(getattr(_eff_v, "is_static_export", False))
     use_binary_priv_sets = bool(excl_priv and not ap_has_isolated)
     block_local_dotdirs = _eff_v is None or bool(getattr(_eff_v, "is_static_export", False)) or not _eff_v.can_see("local_private")
-    priv_epics, priv_rels, priv_card_uids, priv_only_cids = _collect_autopilot_private_scope(
+    priv_epics, priv_rels, priv_card_uids, priv_only_cids, iso_anchors = _collect_autopilot_scope_index(
         repo_root,
         ctx.epic_mod,
         viewer=_eff_v,
@@ -4877,6 +5116,7 @@ def _collect_autopilot_status_payload(
                 priv_only_cids,
                 viewer=_eff_v,
                 check_is_private_flag=use_binary_priv_sets,
+                isolated_anchors=iso_anchors,
             ):
                 continue
             item = dict(rec)
@@ -4919,6 +5159,7 @@ def _collect_autopilot_status_payload(
                     priv_only_cids,
                     viewer=_eff_v,
                     check_is_private_flag=use_binary_priv_sets,
+                    isolated_anchors=iso_anchors,
                 )
         except Exception as exc:  # noqa: BLE001
             reflex["error"] = str(exc)[:240]
@@ -4964,6 +5205,7 @@ def _collect_autopilot_status_payload(
                     priv_only_cids,
                     viewer=_eff_v,
                     check_is_private_flag=use_binary_priv_sets,
+                    isolated_anchors=iso_anchors,
                 )
             ]
             excluded_obs_ids = {
@@ -4978,6 +5220,7 @@ def _collect_autopilot_status_payload(
                     priv_only_cids,
                     viewer=_eff_v,
                     check_is_private_flag=use_binary_priv_sets,
+                    isolated_anchors=iso_anchors,
                 )
                 and str(o.get("observation_id") or "").strip()
             }
@@ -5009,6 +5252,7 @@ def _collect_autopilot_status_payload(
                     priv_only_cids,
                     viewer=_eff_v,
                     check_is_private_flag=use_binary_priv_sets,
+                    isolated_anchors=iso_anchors,
                 )
             ]
             excluded_skill_ids = {
@@ -5023,6 +5267,7 @@ def _collect_autopilot_status_payload(
                     priv_only_cids,
                     viewer=_eff_v,
                     check_is_private_flag=use_binary_priv_sets,
+                    isolated_anchors=iso_anchors,
                 )
                 and str(s.get("skill_id") or "").strip()
             }
@@ -5056,6 +5301,7 @@ def _collect_autopilot_status_payload(
                                 priv_only_cids,
                                 viewer=_eff_v,
                                 check_is_private_flag=use_binary_priv_sets,
+                                isolated_anchors=iso_anchors,
                             )
                         ):
                             t_item["skill_id"] = "[redacted_private]"
@@ -5135,6 +5381,7 @@ def _collect_autopilot_status_payload(
                     priv_only_cids,
                     viewer=_eff_v,
                     check_is_private_flag=use_binary_priv_sets,
+                    isolated_anchors=iso_anchors,
                 ):
                     continue
                 e_out = dict(raw_e)
@@ -5316,7 +5563,13 @@ def _collect_autopilot_status_payload(
                     if not isinstance(w, Mapping):
                         continue
                     if _is_autopilot_record_private(
-                        w, priv_epics, priv_rels, priv_card_uids, priv_only_cids, viewer=_eff_v
+                        w,
+                        priv_epics,
+                        priv_rels,
+                        priv_card_uids,
+                        priv_only_cids,
+                        viewer=_eff_v,
+                        isolated_anchors=iso_anchors,
                     ):
                         continue
                     w_copy = dict(w)
