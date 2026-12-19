@@ -343,6 +343,7 @@ def _infer_front_matter_scope(rel_posix: str, data: bytes) -> ScopeId | None:
 
     explicit_scope: ScopeId | None = None
     vis_isolated_scope: ScopeId | None = None
+    vis_isolated_conflict = False
     saw_local_private = False
     saw_repo_private = False
     saw_public = False
@@ -377,13 +378,15 @@ def _infer_front_matter_scope(rel_posix: str, data: bytes) -> ScopeId | None:
             elif low == "public":
                 saw_public = True
             elif low.startswith(("mount:", "tenant:", "stream:")):
-                iso_sc = normalize_scope_id(val_norm)
+                iso_sc = normalize_scope_id(low)
                 if iso_sc == SCOPE_LOCAL_PRIVATE:
                     saw_local_private = True
+                    vis_isolated_conflict = True
                 elif vis_isolated_scope is None:
                     vis_isolated_scope = iso_sc
                 elif vis_isolated_scope != iso_sc:
                     saw_local_private = True
+                    vis_isolated_conflict = True
             else:
                 saw_local_private = True
         elif key_norm in ("is_private", "local_private", "private") and val_norm.lower() == "true":
@@ -391,7 +394,9 @@ def _infer_front_matter_scope(rel_posix: str, data: bytes) -> ScopeId | None:
 
     if explicit_scope is not None:
         if _is_isolated_scope(explicit_scope):
-            if vis_isolated_scope is not None and vis_isolated_scope != explicit_scope:
+            if vis_isolated_conflict or (
+                vis_isolated_scope is not None and vis_isolated_scope != explicit_scope
+            ):
                 return SCOPE_LOCAL_PRIVATE
             return explicit_scope
         if saw_local_private:

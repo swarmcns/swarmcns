@@ -389,8 +389,56 @@ def resolve_viewer_context(
 
 def _is_valid_isolated_scope(val: Any) -> bool:
     """Return True iff ``val`` is a syntactically valid isolated scope (``mount:*``, ``tenant:*``, ``stream:*``)."""
-    text = str(val or "").strip()
+    text = str(val or "").strip().lower()
     return text.startswith(("mount:", "tenant:", "stream:")) and cns_storage.is_valid_scope_id(text)
+
+
+_MD_POLICY_FM_TOKENS: tuple[str, ...] = (
+    "tags",
+    "stream",
+    "department",
+    "visibility",
+    "scope_id",
+    "source_visibility",
+    "private",
+    "category",
+    "categories",
+)
+
+
+def _frontmatter_text_triggers_policy(
+    raw_text: str,
+    repo_root: Path,
+    *,
+    policy: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True when YAML frontmatter in ``raw_text`` triggers a ``local_private`` privacy policy."""
+    if not raw_text.lstrip("\ufeff").startswith("---"):
+        return False
+    fm_text, _b, _n = epic_mod.split_front_matter(raw_text[:65536])
+    if not fm_text:
+        return False
+    fm_low = fm_text.lower()
+    if not any(tok in fm_low for tok in _MD_POLICY_FM_TOKENS):
+        return False
+    loaded_md = cns_config.yaml_safe_load(fm_text)
+    if not isinstance(loaded_md, dict):
+        return False
+    raw_tags = loaded_md.get("tags")
+    if isinstance(raw_tags, list):
+        md_tags = [str(t) for t in raw_tags]
+    elif isinstance(raw_tags, str) and raw_tags.strip():
+        md_tags = [raw_tags.strip()]
+    else:
+        md_tags = []
+    return _meta_has_local_private_policy(
+        loaded_md,
+        repo_root,
+        tags=md_tags or None,
+        stream_id=str(loaded_md.get("stream") or "") or None,
+        department=str(loaded_md.get("department") or "") or None,
+        policy=policy,
+    )
 
 
 def _meta_has_local_private_policy(
@@ -462,6 +510,12 @@ def _derive_scope_id(
             return exp_scope
         if exp_scope == cns_storage.SCOPE_REPO_PRIVATE and vis_scope is not None:
             return _clamp_monotonic_scope(exp_scope, vis_scope)
+        if (
+            exp_scope.startswith(("mount:", "tenant:", "stream:"))
+            and vis.startswith(("mount:", "tenant:", "stream:"))
+            and vis_scope != exp_scope
+        ):
+            return cns_storage.SCOPE_LOCAL_PRIVATE
         return exp_scope
 
     if vis_scope is not None:
@@ -908,8 +962,150 @@ class _SidecarNarrowingStoreWrapper:
         self._lattice = lattice if lattice is not None else cns_storage.DEFAULT_SCOPE_LATTICE
         self._policy: dict[str, Any] | None = dict(policy) if policy is not None else None
         self._policy_loaded = policy is not None
+        self._epic_policy_cache: dict[str, str | None] = {}
+        self._cs_git_mod: Any = False
         self.mount_id = getattr(inner, "mount_id", None)
         self._mount_id = getattr(inner, "_mount_id", None)
+
+    def _get_cs_git(self) -> Any:
+        if self._cs_git_mod is False:
+            try:
+                import cns_storage_git as _cs_git_mod  # noqa: PLC0415
+
+                self._cs_git_mod = _cs_git_mod
+            except Exception:  # noqa: BLE001
+                self._cs_git_mod = None
+        return self._cs_git_mod
+
+    def _epic_policy_scope_for_key(self, clean_k: str) -> str | None:
+        if self._mount_root_res is None:
+            return None
+        parts = [p for p in clean_k.split("/") if p]
+        if not parts:
+            return None
+        anc_rels = [""]
+        prefix: list[str] = []
+        for seg in parts[:-1]:
+            if seg in ("_cns", "_eos"):
+                break
+            prefix.append(seg)
+            anc_rels.append("/".join(prefix))
+        cands: list[str] = []
+        for anc_rel in anc_rels:
+            if anc_rel not in self._epic_policy_cache:
+                anc_dir = self._mount_root_res if not anc_rel else (self._mount_root_res / anc_rel)
+                try:
+                    cns_storage._check_confined_lexical_path(self._mount_root_res, anc_dir)
+                    sc_val = _epic_frontmatter_and_mount_scope(
+                        self._repo_root_res,
+                        anc_dir,
+                        ep_meta_dir_name=None,
+                        registry=None,
+                        policy=self._get_policy(),
+                    )
+                except Exception:  # noqa: BLE001
+                    sc_val = cns_storage.SCOPE_LOCAL_PRIVATE
+                self._epic_policy_cache[anc_rel] = sc_val
+            cached_sc = self._epic_policy_cache[anc_rel]
+            if cached_sc is not None:
+                cands.append(cached_sc)
+        if not cands:
+            return None
+        return _clamp_monotonic_scope(*cands)
+
+    def _read_frontmatter_text_for_key(
+        self,
+        clean_k: str,
+        *,
+        entry_ref: cns_storage.ObjRef | None = None,
+        viewer: cns_storage.ViewerContext | None = None,
+    ) -> str | None:
+        cs_git = self._get_cs_git()
+        if self._mount_root_res is not None and cs_git is not None and hasattr(cs_git, "_read_regular_nofollow"):
+            resolved_k = cns_storage._dual_read_meta_key(
+                clean_k, self._mount_root_res, for_write=False
+            )
+            rel_candidates = [resolved_k]
+            if clean_k != resolved_k:
+                rel_candidates.append(clean_k)
+            max_bytes = int(getattr(cns_storage, "DEFAULT_MAX_ARTIFACT_BYTES", 8 * 1024 * 1024))
+            for rel_c in rel_candidates:
+                cand = self._mount_root_res / rel_c
+                cns_storage._check_confined_lexical_path(self._mount_root_res, cand)
+                try:
+                    raw_bytes, _st_r = cs_git._read_regular_nofollow(
+                        cand,
+                        max_bytes=max_bytes,
+                        ref_uri=f"cns://git_plain/{self.mount_id or cns_storage.DEFAULT_MOUNT}/{rel_c}",
+                    )
+                except cns_storage.ArtifactNotFoundError:
+                    continue
+                return raw_bytes[:65536].decode("utf-8", errors="replace")
+        if entry_ref is not None and viewer is not None:
+            inner_res = self._inner.read(entry_ref, viewer=viewer)
+            if isinstance(inner_res, cns_storage.Readable):
+                try:
+                    return inner_res.as_text()[:65536]
+                except UnicodeDecodeError:
+                    return inner_res.content[:65536].decode(inner_res.encoding or "utf-8", errors="replace")
+            if isinstance(inner_res, cns_storage.Locked):
+                raise cns_storage.ArtifactLockedError(
+                    f"Artifact locked while inspecting frontmatter policy: {clean_k}",
+                    ref=entry_ref,
+                    scope_id=inner_res.scope_id,
+                )
+        return None
+
+    def _narrow_policy_scope(
+        self,
+        clean_k: str,
+        eff_sc: str,
+        *,
+        raw_text: str | None = None,
+        entry_ref: cns_storage.ObjRef | None = None,
+        viewer: cns_storage.ViewerContext | None = None,
+    ) -> str:
+        if eff_sc not in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE):
+            return eff_sc
+        ep_sc = self._epic_policy_scope_for_key(clean_k)
+        if ep_sc is not None:
+            eff_sc = _clamp_monotonic_scope(eff_sc, ep_sc)
+            if eff_sc not in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE):
+                return eff_sc
+        clean_k_low = clean_k.lower()
+        is_decisions = clean_k_low == "decisions.md" or clean_k_low.endswith("/decisions.md")
+        is_md = is_decisions or clean_k_low.endswith((".md", ".markdown"))
+        if not is_md:
+            return eff_sc
+        try:
+            text_for_fm = raw_text
+            if text_for_fm is None:
+                text_for_fm = self._read_frontmatter_text_for_key(
+                    clean_k, entry_ref=entry_ref, viewer=viewer
+                )
+            if text_for_fm and text_for_fm.lstrip("\ufeff").startswith("---"):
+                cs_git = self._get_cs_git()
+                if cs_git is not None and hasattr(cs_git, "_infer_front_matter_scope"):
+                    fm_sc = cs_git._infer_front_matter_scope(
+                        clean_k,
+                        text_for_fm.encode("utf-8", errors="ignore"),
+                    )
+                    if fm_sc:
+                        eff_sc = _clamp_monotonic_scope(eff_sc, fm_sc)
+                if eff_sc in (
+                    cns_storage.SCOPE_PUBLIC,
+                    cns_storage.SCOPE_REPO_PRIVATE,
+                ) and _frontmatter_text_triggers_policy(
+                    text_for_fm,
+                    self._repo_root_res,
+                    policy=self._get_policy(),
+                ):
+                    eff_sc = cns_storage.SCOPE_LOCAL_PRIVATE
+        except cns_storage.ArtifactLockedError as exc:
+            eff_sc = _clamp_monotonic_scope(eff_sc, getattr(exc, "scope_id", cns_storage.SCOPE_LOCAL_PRIVATE))
+        except Exception:  # noqa: BLE001
+            eff_sc = cns_storage.SCOPE_LOCAL_PRIVATE
+        return eff_sc
 
     def _get_policy(self) -> dict[str, Any]:
         if not self._policy_loaded:
@@ -947,7 +1143,9 @@ class _SidecarNarrowingStoreWrapper:
         raw_entries = self._inner.list_refs(prefix, viewer=viewer, recursive=recursive)
         out: list[Any] = []
         for entry in raw_entries:
+            clean_k = str(entry.ref.logical_key or "").replace("\\", "/").lstrip("/")
             eff_sc = self._narrow_scope(entry.ref.logical_key, entry.scope_id)
+            eff_sc = self._narrow_policy_scope(clean_k, eff_sc, entry_ref=entry.ref, viewer=viewer)
             if not viewer.can_see(eff_sc):
                 continue
             out.append(entry if eff_sc == entry.scope_id else _dc_replace(entry, scope_id=eff_sc))
@@ -961,8 +1159,10 @@ class _SidecarNarrowingStoreWrapper:
                 reason="sidecar_scope_corrupt",
             )
         res = self._inner.stat(ref, viewer=viewer)
-        if isinstance(res, cns_storage.ArtifactEntry):
+        if isinstance(res, (cns_storage.ArtifactEntry, cns_storage.ArtifactMeta)):
+            clean_k = str(res.ref.logical_key or "").replace("\\", "/").lstrip("/")
             eff_sc = self._narrow_scope(res.ref.logical_key, res.scope_id)
+            eff_sc = self._narrow_policy_scope(clean_k, eff_sc, entry_ref=res.ref, viewer=viewer)
             if not viewer.can_see(eff_sc):
                 return cns_storage.Locked(
                     ref=res.ref,
@@ -1198,14 +1398,23 @@ class _SidecarNarrowingStoreWrapper:
         eff_doc_sc = doc_sc
         if raw_text.lstrip("\ufeff").startswith("---"):
             try:
-                import cns_storage_git as _cs_git_dec  # noqa: PLC0415
-
-                fm_sc = _cs_git_dec._infer_front_matter_scope(
-                    clean_k,
-                    raw_text.encode("utf-8", errors="ignore"),
-                )
-                if fm_sc:
-                    eff_doc_sc = _clamp_monotonic_scope(eff_doc_sc, fm_sc)
+                _cs_git_dec = self._get_cs_git()
+                if _cs_git_dec is not None:
+                    fm_sc = _cs_git_dec._infer_front_matter_scope(
+                        clean_k,
+                        raw_text.encode("utf-8", errors="ignore"),
+                    )
+                    if fm_sc:
+                        eff_doc_sc = _clamp_monotonic_scope(eff_doc_sc, fm_sc)
+                if eff_doc_sc in (
+                    cns_storage.SCOPE_PUBLIC,
+                    cns_storage.SCOPE_REPO_PRIVATE,
+                ) and _frontmatter_text_triggers_policy(
+                    raw_text,
+                    self._repo_root_res,
+                    policy=self._get_policy(),
+                ):
+                    eff_doc_sc = cns_storage.SCOPE_LOCAL_PRIVATE
             except Exception:  # noqa: BLE001
                 return cns_storage.SCOPE_LOCAL_PRIVATE, None
         try:
@@ -1225,14 +1434,18 @@ class _SidecarNarrowingStoreWrapper:
         if isinstance(res, cns_storage.Readable):
             eff_sc = self._narrow_scope(res.ref.logical_key, res.scope_id)
             clean_k = str(res.ref.logical_key or "").replace("\\", "/").lstrip("/")
+            clean_k_low = clean_k.lower()
+            is_decisions = clean_k_low == "decisions.md" or clean_k_low.endswith("/decisions.md")
+            is_md = is_decisions or clean_k_low.endswith((".md", ".markdown"))
             filtered_text: str | None = None
             raw_txt: str | None = None
-            if clean_k == "DECISIONS.md" or clean_k.endswith("/DECISIONS.md"):
+            if is_decisions:
                 try:
                     try:
                         raw_txt = res.as_text()
                     except UnicodeDecodeError:
                         raw_txt = res.content.decode(res.encoding or "utf-8", errors="replace")
+                    eff_sc = self._narrow_policy_scope(clean_k, eff_sc, raw_text=raw_txt)
                     eff_sc, filtered_text = self._narrow_decisions_content(clean_k, raw_txt, eff_sc)
                 except Exception:  # noqa: BLE001
                     return cns_storage.Locked(
@@ -1246,7 +1459,7 @@ class _SidecarNarrowingStoreWrapper:
                         scope_id=eff_sc,
                         reason="sidecar_scope_narrowed",
                     )
-            elif clean_k.endswith(".md") and eff_sc in (
+            elif is_md and eff_sc in (
                 cns_storage.SCOPE_PUBLIC,
                 cns_storage.SCOPE_REPO_PRIVATE,
             ):
@@ -1258,25 +1471,7 @@ class _SidecarNarrowingStoreWrapper:
                     )
                 except Exception:  # noqa: BLE001
                     raw_md_txt = ""
-                if raw_md_txt.lstrip("\ufeff").startswith("---"):
-                    try:
-                        fm_text, _b, _n = epic_mod.split_front_matter(raw_md_txt[:65536])
-                        if fm_text:
-                            loaded_md = cns_config.yaml_safe_load(fm_text)
-                            if isinstance(loaded_md, dict):
-                                raw_tags = loaded_md.get("tags")
-                                md_tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
-                                if _meta_has_local_private_policy(
-                                    loaded_md,
-                                    self._repo_root_res,
-                                    tags=md_tags or None,
-                                    stream_id=str(loaded_md.get("stream") or "") or None,
-                                    department=str(loaded_md.get("department") or "") or None,
-                                    policy=self._get_policy(),
-                                ):
-                                    eff_sc = cns_storage.SCOPE_LOCAL_PRIVATE
-                    except Exception:  # noqa: BLE001
-                        eff_sc = cns_storage.SCOPE_LOCAL_PRIVATE
+                eff_sc = self._narrow_policy_scope(clean_k, eff_sc, raw_text=raw_md_txt)
             if not viewer.can_see(eff_sc):
                 return cns_storage.Locked(
                     ref=res.ref,
@@ -1694,6 +1889,7 @@ def _epic_frontmatter_and_mount_scope(
     *,
     ep_meta_dir_name: str | None = None,
     registry: Any = None,
+    policy: Mapping[str, Any] | None = None,
 ) -> str | None:
     """Return epic scope floor from ``EPIC.md`` frontmatter and mount ``default_scope``.
 
@@ -1757,8 +1953,19 @@ def _epic_frontmatter_and_mount_scope(
         if fm_sc in (None, cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE) and (
             fm_sc is None
             or any(
-                tok in raw_epic
-                for tok in (b"mount:", b"tenant:", b"stream:", b"visibility:", b"scope_id:")
+                tok in raw_epic.lower()
+                for tok in (
+                    b"mount:",
+                    b"tenant:",
+                    b"stream:",
+                    b"visibility:",
+                    b"scope_id:",
+                    b"tags",
+                    b"department",
+                    b"category",
+                    b"categories",
+                    b"private",
+                )
             )
         ):
             try:
@@ -1790,6 +1997,29 @@ def _epic_frontmatter_and_mount_scope(
                             )
                         if extra_sc:
                             candidates.append(extra_sc)
+                        if (
+                            extra_sc is None
+                            or extra_sc in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE)
+                        ) and (
+                            fm_sc is None
+                            or fm_sc in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE)
+                        ):
+                            raw_tags = loaded.get("tags")
+                            if isinstance(raw_tags, list):
+                                ep_tags = [str(t) for t in raw_tags]
+                            elif isinstance(raw_tags, str) and raw_tags.strip():
+                                ep_tags = [raw_tags.strip()]
+                            else:
+                                ep_tags = []
+                            if _meta_has_local_private_policy(
+                                fm_meta,
+                                root,
+                                tags=ep_tags or None,
+                                stream_id=str(fm_meta.get("stream") or "") or None,
+                                department=str(fm_meta.get("department") or "") or None,
+                                policy=policy,
+                            ):
+                                candidates.append(cns_storage.SCOPE_LOCAL_PRIVATE)
             except Exception:  # noqa: BLE001
                 return cns_storage.SCOPE_LOCAL_PRIVATE
     if not candidates:
@@ -3448,16 +3678,23 @@ def _card_private_flag(
             vis_raw = eff_vis
     else:
         vis_raw = base_vis
+    _raw_card_vis = card.opt("visibility")
+    _card_vis_iso = _is_valid_isolated_scope(_raw_card_vis)
+    _card_meta_for_pol = (
+        {k: v for k, v in card.meta.items() if k != "visibility"}
+        if (_card_vis_iso and isinstance(getattr(card, "meta", None), dict))
+        else card.meta
+    )
     is_priv = bool(
         ep_is_private
         or card_scope != cns_storage.SCOPE_PUBLIC
         or _is_private_or_repo_private_visibility(vis_raw)
         or _rel_matches_private_prefixes(rel_path, priv_rels, policy)
         or cns_privacy.card_matches_private_policy(
-            visibility=card.opt("visibility"),
+            visibility=None if _card_vis_iso else _raw_card_vis,
             stream_id=card.opt("stream"),
             tags=card.lst("tags"),
-            card_meta=card.meta,
+            card_meta=_card_meta_for_pol,
             policy=policy,
             repo_root=root,
         )
@@ -3520,6 +3757,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
             ep.root,
             ep_meta_dir_name=_ep_meta_name,
             registry=_scope_reg,
+            policy=policy,
         )
         _ep_scope_id = _clamp_monotonic_scope(
             cns_storage.SCOPE_LOCAL_PRIVATE if ep_is_private else cns_storage.SCOPE_PUBLIC,
@@ -3675,6 +3913,17 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 root=root,
                 ep_root=ep.root,
             )
+            _card_raw_fm_scope: str | None = None
+            if raw_text.lstrip("\ufeff").startswith("---"):
+                try:
+                    import cns_storage_git as _cs_git_card  # noqa: PLC0415
+
+                    _card_raw_fm_scope = _cs_git_card._infer_front_matter_scope(
+                        rel_path,
+                        raw_text.encode("utf-8", errors="ignore"),
+                    )
+                except Exception:  # noqa: BLE001
+                    _card_raw_fm_scope = cns_storage.SCOPE_LOCAL_PRIVATE
             _card_final_scope = _clamp_monotonic_scope(
                 _derive_scope_id(
                     explicit_scope=card.meta.get("scope_id"),
@@ -3682,6 +3931,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                     is_private=bool(is_priv),
                 ),
                 _card_eff_scope,
+                _card_raw_fm_scope,
             )
             if _card_final_scope in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE) and _meta_has_local_private_policy(
                 card.meta,
@@ -3776,6 +4026,16 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                         dec_rel,
                         dec_file_text.encode("utf-8", errors="ignore"),
                     )
+                    if _dec_file_fm_scope in (
+                        None,
+                        cns_storage.SCOPE_PUBLIC,
+                        cns_storage.SCOPE_REPO_PRIVATE,
+                    ) and _frontmatter_text_triggers_policy(
+                        dec_file_text,
+                        root,
+                        policy=policy,
+                    ):
+                        _dec_file_fm_scope = cns_storage.SCOPE_LOCAL_PRIVATE
                 except Exception:  # noqa: BLE001
                     _dec_file_fm_scope = cns_storage.SCOPE_LOCAL_PRIVATE
             _dec_load_sidecar = (
@@ -4129,16 +4389,22 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
             vis_raw = "private" if (ep_priv_owner or stream_privacy_by_rel.get(rel_path, False)) else "public"
         raw_tags = fm_meta.get("tags")
         tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
+        _md_vis_iso = _is_valid_isolated_scope(vis_raw)
+        _md_meta_for_pol = (
+            {k: v for k, v in fm_meta.items() if k != "visibility"}
+            if _md_vis_iso
+            else fm_meta
+        )
         is_priv = bool(
             ep_priv_owner
             or stream_privacy_by_rel.get(rel_path, False)
             or _is_private_or_repo_private_visibility(vis_raw)
             or _rel_matches_private_prefixes(rel_path, priv_rels, policy)
             or cns_privacy.card_matches_private_policy(
-                visibility=vis_raw,
+                visibility=None if _md_vis_iso else vis_raw,
                 stream_id=str(fm_meta.get("stream") or "") or None,
                 tags=tags,
-                card_meta=fm_meta,
+                card_meta=_md_meta_for_pol,
                 policy=policy,
                 repo_root=root,
             )
@@ -4193,12 +4459,24 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
             )
         )
         _md_mount_scope = _mount_default_scope_for_path(_scope_reg, path)
+        _md_raw_fm_scope: str | None = None
+        if full_text.lstrip("\ufeff").startswith("---"):
+            try:
+                import cns_storage_git as _cs_git_md  # noqa: PLC0415
+
+                _md_raw_fm_scope = _cs_git_md._infer_front_matter_scope(
+                    rel_path,
+                    full_text.encode("utf-8", errors="ignore"),
+                )
+            except Exception:  # noqa: BLE001
+                _md_raw_fm_scope = cns_storage.SCOPE_LOCAL_PRIVATE
         _md_eff_scope = _clamp_monotonic_scope(
             _derive_scope_id(
                 explicit_scope=fm_meta.get("scope_id"),
                 visibility=vis_raw,
                 is_private=bool(is_priv),
             ),
+            _md_raw_fm_scope,
             ep_scope_owner,
             _md_mount_scope,
             _md_sidecar_scope,
@@ -5251,11 +5529,17 @@ def _build_live_privacy_checker(repo_root: Path):
                         if cns_site._is_private_visibility_card_file(disk_path, include_repo_private=True):
                             return True
                         fm, _title, _txt = _extract_md_frontmatter_and_heading(disk_path)
+                        _fm_vis_iso = bool(fm and _is_valid_isolated_scope(fm.get("visibility")))
+                        _fm_for_pol = (
+                            {k: v for k, v in fm.items() if k != "visibility"}
+                            if (_fm_vis_iso and isinstance(fm, dict))
+                            else fm
+                        )
                         if fm and cns_privacy.card_matches_private_policy(
-                            visibility=str(fm.get("visibility") or "") or None,
+                            visibility=None if _fm_vis_iso else (str(fm.get("visibility") or "") or None),
                             stream_id=str(fm.get("stream") or "") or None,
                             tags=[str(t) for t in (fm.get("tags") or [])] if isinstance(fm.get("tags"), list) else [],
-                            card_meta=fm,
+                            card_meta=_fm_for_pol,
                             policy=policy,
                             repo_root=root,
                         ):
@@ -9904,6 +10188,7 @@ def _plan_card_index_refresh(conn: sqlite3.Connection, root: Path, *, force: boo
             ep_root,
             ep_meta_dir_name=meta_dir_name,
             registry=_scope_reg,
+            policy=_policy_ctx()[0],
         )
         _ep_floor_scope = _clamp_monotonic_scope(_ep_fm_mount_scope, _ep_sidecar_scope)
         prev_epic = old_epics.get(ep_rel)
