@@ -1876,6 +1876,7 @@ def load_inbox_bridge_config(
         raise IntakeConfigError(f"Refusing symlinked repo_root: {raw_root}")
     root = raw_root.resolve()
 
+    selected_store_ref: tuple[Any, Any] | None = None
     if config_path is not None:
         selected = Path(config_path)
     else:
@@ -1886,7 +1887,31 @@ def load_inbox_bridge_config(
             local_present = local_cand.exists() or local_cand.is_symlink()
         except PermissionError:
             local_present = False
-        selected = local_cand if local_present else global_cand
+        if not local_present:
+            eff_store_lookup = store if store is not None else _storage_spi().StoreRegistry.for_repo(root).get_provider()
+            if not _is_posix_store(eff_store_lookup, root):
+                cs_lookup = _storage_spi()
+                eff_v_lookup = viewer if viewer is not None else cs_lookup.ViewerContext.local_cli()
+                rel_key = f"{local_dir.name}/inbox_bridge.yaml"
+                prov_l, ref_l = _resolve_store_and_ref(
+                    rel_key,
+                    store=eff_store_lookup,
+                    repo_root=root,
+                    for_write=False,
+                )
+                try:
+                    st_res = prov_l.stat(ref_l, viewer=eff_v_lookup)
+                except (cs_lookup.ArtifactNotFoundError, OSError):
+                    st_res = None
+                if st_res is not None:
+                    selected = root / rel_key
+                    selected_store_ref = (prov_l, ref_l)
+                else:
+                    selected = global_cand
+            else:
+                selected = global_cand
+        else:
+            selected = local_cand
 
     community_cfg = cns_config.load_community_config(cns_config.load_repo_config(repo_root=root))
     base_support_mode = str(community_cfg.get("support_mode") or "support_public_quarantined").strip().lower()
@@ -1925,24 +1950,58 @@ def load_inbox_bridge_config(
         if config_path is None:
             return defaults
         raise
-    try:
-        is_cfg_file = checked.is_file()
-    except PermissionError:
-        if config_path is None:
-            return defaults
-        raise
-    if not is_cfg_file:
-        return defaults
-
-    try:
-        raw_text = _spi_read_text(
-            checked,
-            repo_root=checked.parent,
-            store=store if checked.is_relative_to(root) else None,
-            viewer=viewer,
-        )
-    except OSError as exc:
-        raise IntakeConfigError(f"Failed to read inbox bridge config {checked}: {exc}") from exc
+    if selected_store_ref is not None:
+        prov_s, ref_s = selected_store_ref
+        cs_s = _storage_spi()
+        eff_v_s = viewer if viewer is not None else cs_s.ViewerContext.local_cli()
+        try:
+            raw_text = cs_s.unwrap_readable(prov_s.read(ref_s, viewer=eff_v_s)).as_text()
+        except OSError as exc:
+            raise IntakeConfigError(f"Failed to read inbox bridge config {checked}: {exc}") from exc
+    else:
+        try:
+            is_cfg_file = checked.is_file()
+        except PermissionError:
+            if config_path is None:
+                return defaults
+            raise
+        if is_cfg_file:
+            if store is not None and checked.is_relative_to(root) and _is_posix_store(store, root):
+                cfg_store = store
+                cfg_root = root
+            else:
+                cfg_store = _git_plain_store_cls()(checked.parent)
+                cfg_root = checked.parent
+            try:
+                raw_text = _spi_read_text(
+                    checked,
+                    repo_root=cfg_root,
+                    store=cfg_store,
+                    viewer=viewer,
+                )
+            except OSError as exc:
+                raise IntakeConfigError(f"Failed to read inbox bridge config {checked}: {exc}") from exc
+        else:
+            if not checked.is_relative_to(root):
+                return defaults
+            eff_store_fb = store if store is not None else _storage_spi().StoreRegistry.for_repo(root).get_provider()
+            if _is_posix_store(eff_store_fb, root):
+                return defaults
+            rel_key = checked.relative_to(root).as_posix()
+            prov_fb, ref_fb = _resolve_store_and_ref(
+                rel_key,
+                store=eff_store_fb,
+                repo_root=root,
+                for_write=False,
+            )
+            cs_fb = _storage_spi()
+            eff_v_fb = viewer if viewer is not None else cs_fb.ViewerContext.local_cli()
+            try:
+                raw_text = cs_fb.unwrap_readable(prov_fb.read(ref_fb, viewer=eff_v_fb)).as_text()
+            except cs_fb.ArtifactNotFoundError:
+                return defaults
+            except OSError as exc:
+                raise IntakeConfigError(f"Failed to read inbox bridge config {checked}: {exc}") from exc
     if not raw_text.strip():
         defaults["config_path"] = str(checked)
         return defaults
@@ -2633,7 +2692,13 @@ def sync_email_inbox(
     cs = _storage_spi()
     eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
 
-    cfg = load_inbox_bridge_config(root, config_path=config_path, require_0600=require_0600_config)
+    cfg = load_inbox_bridge_config(
+        root,
+        config_path=config_path,
+        require_0600=require_0600_config,
+        store=eff_store,
+        viewer=viewer,
+    )
     records: list[dict[str, Any]] = []
 
     def _safe_input_file(p: Path | str, label: str) -> Path:
@@ -2709,6 +2774,8 @@ def sync_email_inbox(
             root,
             bridge_config_path=config_path,
             require_0600_bridge=require_0600_config,
+            store=eff_store,
+            viewer=viewer,
         )
     except cns_routing_mod.RoutingError as exc:
         raise IntakeConfigError(str(exc)) from exc

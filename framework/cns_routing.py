@@ -59,6 +59,15 @@ def _storage_spi() -> Any:
     return _cs
 
 
+def _git_plain_store_cls() -> Any:
+    """Return ``GitPlainStore`` class for reading local POSIX disk files when configured store is non-POSIX."""
+    try:
+        from cns_storage_git import GitPlainStore
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from .cns_storage_git import GitPlainStore  # type: ignore[no-redef]
+    return GitPlainStore
+
+
 def _is_posix_store(store: Any, repo_root: Path | str | None = None) -> bool:
     if store is None:
         if repo_root is None:
@@ -719,7 +728,7 @@ def _normalize_reflex_rule(raw_rule: Mapping[str, Any], *, idx: int, repo_root: 
 
 
 def _read_yaml_mapping(
-    path: Path,
+    path: Path | str | Any,
     *,
     label: str,
     store: Any = None,
@@ -728,12 +737,48 @@ def _read_yaml_mapping(
 ) -> dict[str, Any]:
     cs = _storage_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
-    provider, ref = _resolve_store_and_ref(
-        path,
-        store=store,
-        repo_root=repo_root,
-        for_write=False,
-    )
+    if isinstance(path, cs.ObjRef):
+        provider, ref = _resolve_store_and_ref(
+            path,
+            store=store,
+            repo_root=repo_root,
+            for_write=False,
+        )
+    else:
+        path_obj = Path(path)
+        if path_obj.is_file():
+            resolved_p = path_obj.resolve()
+            use_supplied_posix = False
+            if store is not None and _is_posix_store(store, repo_root):
+                base_root = (
+                    getattr(store, "mount_root", None)
+                    or getattr(store, "repo_root", None)
+                    or repo_root
+                )
+                if base_root is not None and resolved_p.is_relative_to(Path(base_root).resolve()):
+                    use_supplied_posix = True
+            if use_supplied_posix:
+                provider, ref = _resolve_store_and_ref(
+                    resolved_p,
+                    store=store,
+                    repo_root=repo_root,
+                    for_write=False,
+                )
+            else:
+                posix_store = _git_plain_store_cls()(resolved_p.parent)
+                provider, ref = _resolve_store_and_ref(
+                    resolved_p,
+                    store=posix_store,
+                    repo_root=resolved_p.parent,
+                    for_write=False,
+                )
+        else:
+            provider, ref = _resolve_store_and_ref(
+                path_obj,
+                store=store,
+                repo_root=repo_root,
+                for_write=False,
+            )
     try:
         read_res = provider.read(ref, viewer=eff_viewer)
     except OSError as exc:
@@ -749,6 +794,33 @@ def _read_yaml_mapping(
     if not isinstance(loaded, dict):
         raise RoutingConfigError(f"{label} ({path}) must be a YAML mapping")
     return loaded
+
+
+def _store_find_routing_ref(
+    rel_keys: Sequence[str],
+    *,
+    store: Any,
+    repo_root: Path,
+    viewer: Any = None,
+) -> tuple[str, Any] | None:
+    if store is None or _is_posix_store(store, repo_root):
+        return None
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    for rel_key in rel_keys:
+        provider, ref = _resolve_store_and_ref(
+            rel_key,
+            store=store,
+            repo_root=repo_root,
+            for_write=False,
+        )
+        try:
+            st_res = provider.stat(ref, viewer=eff_viewer)
+        except (cs.ArtifactNotFoundError, OSError):
+            st_res = None
+        if st_res is not None:
+            return rel_key, ref
+    return None
 
 
 def _find_shared_routing_yaml(root: Path) -> Path | None:
@@ -968,6 +1040,15 @@ def load_routing_config(
         "bridge_config": bridge_cfg,
     }
 
+    eff_store_cache: list[Any] = []
+
+    def _get_eff_store() -> Any:
+        if not eff_store_cache:
+            eff_store_cache.append(
+                store if store is not None else _storage_spi().StoreRegistry.for_repo(root).get_provider()
+            )
+        return eff_store_cache[0]
+
     shared_path = _find_shared_routing_yaml(root)
     if shared_path is not None:
         acc["sources"].append(str(shared_path))
@@ -977,6 +1058,23 @@ def load_routing_config(
             repo_root=root,
             source=str(shared_path),
         )
+    else:
+        found_shared = _store_find_routing_ref(
+            ("cns/cns_routing.yaml", "eos/cns_routing.yaml", "framework/cns_routing.yaml"),
+            store=_get_eff_store(),
+            repo_root=root,
+            viewer=viewer,
+        )
+        if found_shared is not None:
+            rel_key, ref = found_shared
+            src_label = str(root / rel_key)
+            acc["sources"].append(src_label)
+            _merge_yaml_doc_into_routing(
+                acc,
+                _read_yaml_mapping(ref, label="cns_routing.yaml", store=_get_eff_store(), viewer=viewer, repo_root=root),
+                repo_root=root,
+                source=src_label,
+            )
 
     local_path = _find_local_routing_yaml(root, store=store)
     if local_path is not None:
@@ -987,6 +1085,23 @@ def load_routing_config(
             repo_root=root,
             source=str(local_path),
         )
+    else:
+        found_local = _store_find_routing_ref(
+            (".cns-local/cns_routing.yaml", ".eos-local/cns_routing.yaml"),
+            store=_get_eff_store(),
+            repo_root=root,
+            viewer=viewer,
+        )
+        if found_local is not None:
+            rel_key, ref = found_local
+            src_label = str(root / rel_key)
+            acc["sources"].append(src_label)
+            _merge_yaml_doc_into_routing(
+                acc,
+                _read_yaml_mapping(ref, label="local cns_routing.yaml", store=_get_eff_store(), viewer=viewer, repo_root=root),
+                repo_root=root,
+                source=src_label,
+            )
 
     if config_path is not None:
         raw_cp = Path(config_path)
@@ -1004,6 +1119,23 @@ def load_routing_config(
                 repo_root=root,
                 source=str(checked_cp),
             )
+        elif checked_cp.is_relative_to(root):
+            rel_cp = checked_cp.relative_to(root).as_posix()
+            found_cp = _store_find_routing_ref(
+                (rel_cp,),
+                store=_get_eff_store(),
+                repo_root=root,
+                viewer=viewer,
+            )
+            if found_cp is not None:
+                _rk, ref = found_cp
+                acc["sources"].append(str(checked_cp))
+                _merge_yaml_doc_into_routing(
+                    acc,
+                    _read_yaml_mapping(ref, label="explicit cns_routing.yaml", store=_get_eff_store(), viewer=viewer, repo_root=root),
+                    repo_root=root,
+                    source=str(checked_cp),
+                )
 
     bridge_path_str = bridge_cfg.get("config_path")
     if bridge_path_str:
@@ -1012,6 +1144,25 @@ def load_routing_config(
             acc["sources"].append(str(b_path))
             b_doc = _read_yaml_mapping(b_path, label="inbox_bridge.yaml", store=store, viewer=viewer, repo_root=b_path.parent)
             _merge_yaml_doc_into_routing(acc, b_doc, repo_root=root, source=str(b_path))
+        else:
+            rel_bp: str | None = None
+            if b_path.is_absolute() and b_path.is_relative_to(root):
+                rel_bp = b_path.relative_to(root).as_posix()
+            elif not b_path.is_absolute():
+                rel_bp = b_path.as_posix().lstrip("/")
+            if rel_bp:
+                found_bp = _store_find_routing_ref(
+                    (rel_bp,),
+                    store=_get_eff_store(),
+                    repo_root=root,
+                    viewer=viewer,
+                )
+                if found_bp is not None:
+                    _rk, ref = found_bp
+                    src_label = str(root / rel_bp) if not b_path.is_absolute() else str(b_path)
+                    acc["sources"].append(src_label)
+                    b_doc = _read_yaml_mapping(ref, label="inbox_bridge.yaml", store=_get_eff_store(), viewer=viewer, repo_root=root)
+                    _merge_yaml_doc_into_routing(acc, b_doc, repo_root=root, source=src_label)
 
     # Populate default Reflex rules ONLY when reflex_rules wasn't explicitly set and use_default_rules is True
     cls_cfg = acc["classifier"]
