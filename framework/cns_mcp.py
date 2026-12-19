@@ -2894,9 +2894,30 @@ def _derive_effective_card_scope(
     ep_scope: str,
     *,
     card_private: bool = False,
+    repo_root: Path | None = None,
+    ep: Any = None,
+    card_id: str | None = None,
+    card: Any = None,
+    sidecar_map: Mapping[str, str] | None = None,
+    sidecar_ok: bool | None = None,
 ) -> str:
-    """Derive effective ScopeId for a card within an epic without widening."""
+    """Derive effective ScopeId for a card within an epic without widening.
+
+    When ``repo_root`` or ``sidecar_ok`` is provided, monotonically narrows
+    against merged ``.eos-local`` + ``.cns-local`` card-level sidecar entries
+    via ``_sidecar_scope_for_card`` and fails closed to ``local_private`` on
+    corrupt or symlinked sidecars.
+    """
     cs = streams_mod._storage_spi()
+    if sidecar_ok is False:
+        return cs.SCOPE_LOCAL_PRIVATE
+    eff_sidecar_map = sidecar_map
+    if repo_root is not None and (eff_sidecar_map is None or sidecar_ok is None):
+        loaded_map, loaded_ok = _load_sidecar_scope_map(repo_root)
+        if not loaded_ok:
+            return cs.SCOPE_LOCAL_PRIVATE
+        if eff_sidecar_map is None:
+            eff_sidecar_map = loaded_map
     meta = card_meta if isinstance(card_meta, Mapping) else {}
     raw_vis_val = meta.get("visibility")
     raw_vis = str(raw_vis_val or "").strip().lower() if raw_vis_val is not True else "private"
@@ -2917,7 +2938,14 @@ def _derive_effective_card_scope(
         return cs.SCOPE_LOCAL_PRIVATE
     if raw_vis in ("repo_private", "tracked") and c_scope == cs.SCOPE_PUBLIC:
         c_scope = cs.SCOPE_REPO_PRIVATE
-    return _narrow_card_scope(c_scope, ep_scope)
+    eff_scope = _narrow_card_scope(c_scope, ep_scope)
+    if repo_root is not None and ep is not None and eff_sidecar_map:
+        eff_cid = str(card_id or getattr(card, "id", "") or "").strip()
+        if eff_cid:
+            sidecar_sc = _sidecar_scope_for_card(repo_root, ep, eff_cid, card, eff_sidecar_map)
+            if sidecar_sc is not None:
+                eff_scope = _narrow_card_scope(eff_scope, sidecar_sc)
+    return eff_scope
 
 
 def _resolve_resource_viewer(
@@ -3224,12 +3252,15 @@ def _tool_ready(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     queue_revs: dict[str, str] = {}
 
     cs = streams_mod._storage_spi()
+    sidecar_map_rd, sidecar_ok_rd = _load_sidecar_scope_map(server.repo_root)
     for ep in target_epics:
         _ep_private, ep_scope = _epic_scope_info(
             server.repo_root,
             ep,
             private_epic_ids=private_epic_ids,
             private_rel_prefixes=private_rel_prefixes,
+            sidecar_map=sidecar_map_rd,
+            sidecar_ok=sidecar_ok_rd,
         )
         ep_is_local_priv = ep_scope == cs.SCOPE_LOCAL_PRIVATE
         ep_gate = evaluate_mcp_resource_gate(
@@ -3264,7 +3295,15 @@ def _tool_ready(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
                 c.meta, server.repo_root, epic_root=ep.root
             )
             card_scope = _derive_effective_card_scope(
-                c.meta, ep_scope, card_private=card_private
+                c.meta,
+                ep_scope,
+                card_private=card_private,
+                repo_root=server.repo_root,
+                ep=ep,
+                card_id=c.id,
+                card=c,
+                sidecar_map=sidecar_map_rd,
+                sidecar_ok=sidecar_ok_rd,
             )
             card_is_local_priv = bool(card_private or card_scope == cs.SCOPE_LOCAL_PRIVATE)
             if not eff_viewer.can_see(card_scope):
@@ -3684,6 +3723,7 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
 
         if scope in ("all", "cards"):
             cs = streams_mod._storage_spi()
+            sidecar_map_sr, sidecar_ok_sr = _load_sidecar_scope_map(server.repo_root)
             epics_by_name = {ep.name: ep for ep in _discover_repo_epics(server.repo_root)}
             card_hits: list[dict[str, Any]] = []
             for it in snap.get("items") or []:
@@ -3702,13 +3742,15 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
                             parsed_c = cand_c
                         elif getattr(cand_c, "read_state", "readable") in ("locked", "redacted"):
                             continue
-                ep_scope_item = cs.SCOPE_PUBLIC
+                ep_scope_item = cs.SCOPE_PUBLIC if sidecar_ok_sr else cs.SCOPE_LOCAL_PRIVATE
                 if ep_obj is not None:
                     _, ep_scope_item = _epic_scope_info(
                         server.repo_root,
                         ep_obj,
                         private_epic_ids=private_epic_ids,
                         private_rel_prefixes=private_rel_prefixes,
+                        sidecar_map=sidecar_map_sr,
+                        sidecar_ok=sidecar_ok_sr,
                     )
                 item_meta = parsed_c.meta if parsed_c is not None else it
                 snap_is_lp = bool(
@@ -3729,7 +3771,15 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
                     )
                 )
                 item_scope = _derive_effective_card_scope(
-                    item_meta, ep_scope_item, card_private=is_priv_item
+                    item_meta,
+                    ep_scope_item,
+                    card_private=is_priv_item,
+                    repo_root=server.repo_root,
+                    ep=ep_obj,
+                    card_id=cid_str,
+                    card=parsed_c,
+                    sidecar_map=sidecar_map_sr,
+                    sidecar_ok=sidecar_ok_sr,
                 )
                 item_is_lp = bool(is_priv_item or item_scope == cs.SCOPE_LOCAL_PRIVATE)
                 if not eff_viewer.can_see(item_scope):
@@ -4637,14 +4687,17 @@ def _tool_usage_show(
                 f"Access to private card {card_ref!r} budget is blocked under MCP profile={server.profile!r}"
                 + (" in multi_user mode." if sec_ctx["multi_user"] else ".")
             ) from exc
+        sidecar_map_bg, sidecar_ok_bg = _load_sidecar_scope_map(server.repo_root)
         ep_priv_c = False
-        ep_scope_c = cs.SCOPE_PUBLIC
+        ep_scope_c = cs.SCOPE_PUBLIC if sidecar_ok_bg else cs.SCOPE_LOCAL_PRIVATE
         if ep_obj is not None:
             ep_priv_c, ep_scope_c = _epic_scope_info(
                 server.repo_root,
                 ep_obj,
                 private_epic_ids=private_epic_ids,
                 private_rel_prefixes=private_rel_prefixes,
+                sidecar_map=sidecar_map_bg,
+                sidecar_ok=sidecar_ok_bg,
             )
         card_meta_for_scope: dict[str, Any] = {}
         is_lp_card = ep_scope_c == cs.SCOPE_LOCAL_PRIVATE
@@ -4670,7 +4723,15 @@ def _tool_usage_show(
                 card_meta_for_scope, server.repo_root, epic_root=ep_obj.root
             )
         card_scope = _derive_effective_card_scope(
-            card_meta_for_scope, ep_scope_c, card_private=is_lp_card
+            card_meta_for_scope,
+            ep_scope_c,
+            card_private=is_lp_card,
+            repo_root=server.repo_root,
+            ep=ep_obj,
+            card_id=getattr(card_obj, "id", None) if card_obj is not None else card_ref,
+            card=card_obj,
+            sidecar_map=sidecar_map_bg,
+            sidecar_ok=sidecar_ok_bg,
         )
         is_lp_card = bool(is_lp_card or card_scope == cs.SCOPE_LOCAL_PRIVATE)
         card_gate = evaluate_mcp_resource_gate(
@@ -6137,12 +6198,28 @@ def _tool_get_card_dirty_diff(server: "EosMcpServer", args: dict[str, Any]) -> d
     if card.error:
         raise epic_mod.CnsError(f"{path.name}: {card.error}")
 
-    _ep_priv, ep_scope = _epic_scope_info(server.repo_root, ep)
+    sidecar_map_dd, sidecar_ok_dd = _load_sidecar_scope_map(server.repo_root)
+    _ep_priv, ep_scope = _epic_scope_info(
+        server.repo_root,
+        ep,
+        sidecar_map=sidecar_map_dd,
+        sidecar_ok=sidecar_ok_dd,
+    )
     ep_is_lp = ep_scope == cs.SCOPE_LOCAL_PRIVATE
     is_priv_card = ep_is_lp or _card_has_local_private_policy(
         card.meta, server.repo_root, epic_root=ep.root
     )
-    card_scope = _derive_effective_card_scope(card.meta, ep_scope, card_private=is_priv_card)
+    card_scope = _derive_effective_card_scope(
+        card.meta,
+        ep_scope,
+        card_private=is_priv_card,
+        repo_root=server.repo_root,
+        ep=ep,
+        card_id=card_id,
+        card=card,
+        sidecar_map=sidecar_map_dd,
+        sidecar_ok=sidecar_ok_dd,
+    )
     card_is_lp = bool(is_priv_card or card_scope == cs.SCOPE_LOCAL_PRIVATE)
     priv_gate = evaluate_mcp_resource_gate(
         profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
@@ -6270,11 +6347,15 @@ def _tool_check_pr_proof(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
     card_scopes: list[str] = []
     _ep_scope_cache: dict[str, tuple[bool, str, Any]] = {}
     cs_pr = streams_mod._storage_spi()
+    sidecar_map_pr, sidecar_ok_pr = _load_sidecar_scope_map(server.repo_root)
     for raw_c in raw_cards:
         c_ep = str(raw_c.get("epic") or "").strip()
         c_id = str(raw_c.get("id") or "").strip()
         c_scope = _item_scope_for_row(raw_c, is_private=bool(raw_c.get("is_private")))
         ep_priv_flag = False
+        if not sidecar_ok_pr:
+            c_scope = cs_pr.SCOPE_LOCAL_PRIVATE
+            ep_priv_flag = True
         if c_ep:
             if c_ep not in _ep_scope_cache:
                 try:
@@ -6284,6 +6365,8 @@ def _tool_check_pr_proof(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
                         ep_obj_pr,
                         private_epic_ids=private_epic_names,
                         private_rel_prefixes=private_rel_prefixes,
+                        sidecar_map=sidecar_map_pr,
+                        sidecar_ok=sidecar_ok_pr,
                     )
                     _ep_scope_cache[c_ep] = (ep_p, ep_s, ep_obj_pr)
                 except Exception:  # noqa: BLE001 — fail closed if epic unresolvable
@@ -6293,6 +6376,9 @@ def _tool_check_pr_proof(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
                         None,
                     )
             ep_priv_flag, ep_s_pr, ep_obj_pr = _ep_scope_cache[c_ep]
+            if not sidecar_ok_pr:
+                ep_priv_flag = True
+                ep_s_pr = cs_pr.SCOPE_LOCAL_PRIVATE
             if c_scope == "public" and ep_s_pr != "public":
                 c_scope = ep_s_pr
             if ep_obj_pr is not None and c_id:
@@ -6305,7 +6391,15 @@ def _tool_check_pr_proof(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
                             ep_priv_flag = True
                         elif not parsed_pr.error:
                             c_scope = _derive_effective_card_scope(
-                                parsed_pr.meta, ep_s_pr, card_private=ep_priv_flag
+                                parsed_pr.meta,
+                                ep_s_pr,
+                                card_private=ep_priv_flag,
+                                repo_root=server.repo_root,
+                                ep=ep_obj_pr,
+                                card_id=c_id,
+                                card=parsed_pr,
+                                sidecar_map=sidecar_map_pr,
+                                sidecar_ok=sidecar_ok_pr,
                             )
                     except (cs_pr.ArtifactLockedError, cs_pr.ArtifactRedactedError):
                         c_scope = cs_pr.SCOPE_LOCAL_PRIVATE if ep_s_pr == "public" else ep_s_pr
@@ -6313,6 +6407,18 @@ def _tool_check_pr_proof(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
                     except Exception:  # noqa: BLE001 — fail closed
                         c_scope = cs_pr.SCOPE_LOCAL_PRIVATE
                         ep_priv_flag = True
+                else:
+                    c_scope = _derive_effective_card_scope(
+                        {},
+                        ep_s_pr,
+                        card_private=ep_priv_flag,
+                        repo_root=server.repo_root,
+                        ep=ep_obj_pr,
+                        card_id=c_id,
+                        card=None,
+                        sidecar_map=sidecar_map_pr,
+                        sidecar_ok=sidecar_ok_pr,
+                    )
         is_priv = (
             bool(raw_c.get("is_private"))
             or ep_priv_flag
@@ -6746,6 +6852,7 @@ def _read_resource_proof_packets(
     snap = cns_proof.compute_proof_readiness_snapshot(server.repo_root, viewer=eff_viewer)
     epics_by_name = {ep.name: ep for ep in _discover_repo_epics(server.repo_root)}
     private_epic_names, private_rel_prefixes, _ = _collect_private_epic_scope(server.repo_root)
+    sidecar_map_pp, sidecar_ok_pp = _load_sidecar_scope_map(server.repo_root)
     ep_scope_cache: dict[str, tuple[bool, str]] = {}
     store_reg_pp: Any = None
     if epic_mod._has_configured_storage_mounts(server.repo_root):
@@ -6775,6 +6882,8 @@ def _read_resource_proof_packets(
                     ep_obj,
                     private_epic_ids=private_epic_names,
                     private_rel_prefixes=private_rel_prefixes,
+                    sidecar_map=sidecar_map_pp,
+                    sidecar_ok=sidecar_ok_pp,
                 )
             _ep_priv, ep_scope = ep_scope_cache[ep_obj.name]
             card_meta: dict[str, Any] = {}
@@ -6846,14 +6955,25 @@ def _read_resource_proof_packets(
                         is_lp = True
                 else:
                     is_lp = is_lp or bool(raw_c.get("is_private"))
-            card_scope = _derive_effective_card_scope(card_meta, ep_scope, card_private=is_lp)
+            card_scope = _derive_effective_card_scope(
+                card_meta,
+                ep_scope,
+                card_private=is_lp,
+                repo_root=server.repo_root,
+                ep=ep_obj,
+                card_id=cid_str,
+                card=parsed_c,
+                sidecar_map=sidecar_map_pp,
+                sidecar_ok=sidecar_ok_pp,
+            )
             if stored_scope_pp is not None:
                 card_scope = _narrow_card_scope(card_scope, stored_scope_pp)
             is_lp = bool(is_lp or card_scope == cs.SCOPE_LOCAL_PRIVATE)
             is_priv = bool(is_lp or card_scope != cs.SCOPE_PUBLIC)
         else:
             is_lp = (
-                ep_name_raw == "[REDACTED PRIVATE EPIC]"
+                (not sidecar_ok_pp)
+                or ep_name_raw == "[REDACTED PRIVATE EPIC]"
                 or bool(raw_c.get("is_private"))
                 or _is_private_path_or_epic_ref(ep_name_raw, private_epic_names, private_rel_prefixes)
             )
@@ -6954,12 +7074,15 @@ def _read_resource_active_scope(
     private_card_uids: set[str] = set()
     card_scope_by_uid: dict[str, str] = {}
     ep_scope_by_name: dict[str, str] = {}
+    sidecar_map_as, sidecar_ok_as = _load_sidecar_scope_map(server.repo_root)
     for ep in epics:
         ep_private, ep_scope = _epic_scope_info(
             server.repo_root,
             ep,
             private_epic_ids=private_epic_names,
             private_rel_prefixes=private_epic_rels,
+            sidecar_map=sidecar_map_as,
+            sidecar_ok=sidecar_ok_as,
         )
         ep_scope_by_name[ep.name] = ep_scope
         ep_rel = _sanitize_repo_relative_path(ep.display(ep.root), server.repo_root) or ep.name
@@ -6987,7 +7110,15 @@ def _read_resource_active_scope(
                 or _card_has_local_private_policy(card.meta, server.repo_root, epic_root=ep.root)
             )
             card_scope = _derive_effective_card_scope(
-                card.meta, ep_scope, card_private=card_lp
+                card.meta,
+                ep_scope,
+                card_private=card_lp,
+                repo_root=server.repo_root,
+                ep=ep,
+                card_id=cid,
+                card=card,
+                sidecar_map=sidecar_map_as,
+                sidecar_ok=sidecar_ok_as,
             )
             card_lp = bool(card_lp or card_scope == cs.SCOPE_LOCAL_PRIVATE)
             uid_key = f"{ep.name}/{card.id}"
@@ -7158,12 +7289,15 @@ def _collect_repo_card_worktree_maps(
     card_worktrees: dict[str, str] = {}
     meta_by_uid: dict[str, dict[str, Any]] = {}
 
+    sidecar_map_wtm, sidecar_ok_wtm = _load_sidecar_scope_map(repo_root)
     for ep in target_epics:
         ep_is_priv, ep_scope = _epic_scope_info(
             repo_root,
             ep,
             private_epic_ids=private_epic_names,
             private_rel_prefixes=private_epic_rels,
+            sidecar_map=sidecar_map_wtm,
+            sidecar_ok=sidecar_ok_wtm,
         )
         cards, _ = epic_mod.load_cards(ep)
         for cid, card in cards.items():
@@ -7174,6 +7308,13 @@ def _collect_repo_card_worktree_maps(
                 m_sc = re.search(r"\(scope=([^)]+)\)", err_txt)
                 cand_sc = m_sc.group(1).strip() if m_sc else ""
                 locked_scope = cand_sc if cs.is_valid_scope_id(cand_sc) else cs.SCOPE_LOCAL_PRIVATE
+                if not sidecar_ok_wtm:
+                    locked_scope = cs.SCOPE_LOCAL_PRIVATE
+                else:
+                    sc_ov_lk = _sidecar_scope_for_card(repo_root, ep, cid, card, sidecar_map_wtm)
+                    if sc_ov_lk is not None:
+                        locked_scope = _narrow_card_scope(locked_scope, sc_ov_lk)
+                locked_scope = _narrow_card_scope(locked_scope, ep_scope)
                 bind_branch: str | None = None
                 bind_status = "locked"
                 if card.path is not None and cs.is_valid_scope_id(locked_scope):
@@ -7218,7 +7359,17 @@ def _collect_repo_card_worktree_maps(
                 ep_scope == cs.SCOPE_LOCAL_PRIVATE
                 or _card_has_local_private_policy(card.meta, repo_root, epic_root=ep.root)
             )
-            card_scope = _derive_effective_card_scope(card.meta, ep_scope, card_private=is_local_priv)
+            card_scope = _derive_effective_card_scope(
+                card.meta,
+                ep_scope,
+                card_private=is_local_priv,
+                repo_root=repo_root,
+                ep=ep,
+                card_id=cid,
+                card=card,
+                sidecar_map=sidecar_map_wtm,
+                sidecar_ok=sidecar_ok_wtm,
+            )
             if card_scope == cs.SCOPE_LOCAL_PRIVATE:
                 is_local_priv = True
             is_priv = bool(is_local_priv or card_scope != cs.SCOPE_PUBLIC)
@@ -7479,15 +7630,26 @@ def _tool_worktree_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[
         is_priv = _card_has_local_private_policy(
             card.meta, server.repo_root, epic_root=ep.root
         )
+        sidecar_map_wt, sidecar_ok_wt = _load_sidecar_scope_map(server.repo_root)
         _ep_priv_wt, ep_scope_wt = _epic_scope_info(
             server.repo_root,
             ep,
             private_epic_ids=private_epic_names,
             private_rel_prefixes=private_epic_rels,
+            sidecar_map=sidecar_map_wt,
+            sidecar_ok=sidecar_ok_wt,
         )
         ep_is_lp_wt = ep_scope_wt == cs.SCOPE_LOCAL_PRIVATE
         card_scope_wt = _derive_effective_card_scope(
-            card.meta, ep_scope_wt, card_private=(is_priv or ep_is_lp_wt)
+            card.meta,
+            ep_scope_wt,
+            card_private=(is_priv or ep_is_lp_wt),
+            repo_root=server.repo_root,
+            ep=ep,
+            card_id=clean_cid,
+            card=card,
+            sidecar_map=sidecar_map_wt,
+            sidecar_ok=sidecar_ok_wt,
         )
         card_is_lp_wt = bool(is_priv or ep_is_lp_wt or card_scope_wt == cs.SCOPE_LOCAL_PRIVATE)
         eff_wt_excl = _resolve_exclude_private_req(server, args)
@@ -10513,17 +10675,22 @@ def _enforce_card_lifecycle_privacy(
     exclude_private_req = _resolve_exclude_private_req(server, args)
     eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
     private_epic_ids, private_rel_prefixes, _ = _collect_private_epic_scope(server.repo_root)
+    sidecar_map_lc, sidecar_ok_lc = _load_sidecar_scope_map(server.repo_root)
     _ep_priv, ep_scope = _epic_scope_info(
         server.repo_root,
         ep,
         private_epic_ids=private_epic_ids,
         private_rel_prefixes=private_rel_prefixes,
+        sidecar_map=sidecar_map_lc,
+        sidecar_ok=sidecar_ok_lc,
     )
     is_priv = ep_scope == cs.SCOPE_LOCAL_PRIVATE
     item_scope = ep_scope
+    found_card_file = False
     for sub_dir in (ep.work, ep.eos / "archive", ep.eos / "trash"):
         cpath = sub_dir / f"{card_id}.md"
         if cpath.is_file():
+            found_card_file = True
             try:
                 parsed = epic_mod.parse_card(cpath, viewer=eff_viewer)
             except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
@@ -10545,10 +10712,31 @@ def _enforce_card_lifecycle_privacy(
                     parsed.meta, server.repo_root, epic_root=ep.root
                 )
                 item_scope = _derive_effective_card_scope(
-                    parsed.meta, ep_scope, card_private=card_priv
+                    parsed.meta,
+                    ep_scope,
+                    card_private=card_priv,
+                    repo_root=server.repo_root,
+                    ep=ep,
+                    card_id=card_id,
+                    card=parsed,
+                    sidecar_map=sidecar_map_lc,
+                    sidecar_ok=sidecar_ok_lc,
                 )
                 is_priv = bool(card_priv or item_scope == cs.SCOPE_LOCAL_PRIVATE)
                 break
+    if not found_card_file:
+        item_scope = _derive_effective_card_scope(
+            {},
+            ep_scope,
+            card_private=is_priv,
+            repo_root=server.repo_root,
+            ep=ep,
+            card_id=card_id,
+            card=None,
+            sidecar_map=sidecar_map_lc,
+            sidecar_ok=sidecar_ok_lc,
+        )
+        is_priv = bool(is_priv or item_scope == cs.SCOPE_LOCAL_PRIVATE)
     gate = evaluate_mcp_resource_gate(
         profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
         is_multi_user=sec_ctx["multi_user"],

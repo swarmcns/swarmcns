@@ -821,17 +821,31 @@ class GitPlainStore:
         self._epic_scope_cache[epic_rel] = (post_sig, resolved)
         return True, resolved
 
-    def _infer_parent_epic_scope(self, logical_key: str) -> ScopeId | None:
+    def _infer_parent_epic_scope(
+        self,
+        logical_key: str,
+        *,
+        scope_map: Mapping[str, ScopeId] | None = None,
+    ) -> ScopeId | None:
         """Inherit scope from an enclosing epic's ``_cns/EPIC.md`` (or ``_eos/EPIC.md``).
 
         Ensures unmarked epic-scoped artifacts (such as ``DECISIONS.md``,
         ``STATE.md``, master/child specs, and evidence logs inside a
         ``repo_private`` or ``local_private`` epic directory) fail closed to
         their enclosing epic's visibility rather than defaulting to ``public``.
+        Also monotonically narrows against merged ``.eos-local`` + ``.cns-local``
+        scope sidecar entries for ``<ep_rel>/_cns/EPIC.md``,
+        ``<ep_rel>/_eos/EPIC.md``, and ``<ep_rel>`` (failing closed on corrupt
+        or symlinked sidecars).
         """
         norm = logical_key.replace("\\", "/").strip("/")
         if not norm or norm.endswith(("/_cns/EPIC.md", "/_eos/EPIC.md")) or norm in ("_cns/EPIC.md", "_eos/EPIC.md"):
             return None
+        if scope_map is None:
+            with self._lock:
+                eff_scope_map: Mapping[str, ScopeId] = self._load_scope_map_locked()
+        else:
+            eff_scope_map = scope_map
         parts = norm.split("/")
         # Walk up enclosing directories within repo_root (including repo_root itself
         # at depth=0 for repos where repo_root == epic.root, e.g. "_cns/DECISIONS.md").
@@ -840,14 +854,43 @@ class GitPlainStore:
             if anc_parts and anc_parts[-1] in ("_cns", "_eos", "work", "archive", "trash", "evidence"):
                 continue
             anc_rel = "/".join(anc_parts)
+            found_any = False
+            epic_scope: ScopeId | None = None
             for meta_dir in ("_cns", "_eos"):
                 epic_rel = f"{anc_rel}/{meta_dir}/EPIC.md" if anc_rel else f"{meta_dir}/EPIC.md"
-                found, epic_scope = self._read_epic_fm_scope_cached(epic_rel)
+                found, fm_sc = self._read_epic_fm_scope_cached(epic_rel)
                 if found:
-                    return epic_scope
+                    found_any = True
+                    if fm_sc is not None:
+                        epic_scope = fm_sc if epic_scope is None else _more_restrictive_scope(epic_scope, fm_sc)
+                if eff_scope_map:
+                    sc_ov = eff_scope_map.get(epic_rel)
+                    if sc_ov is not None:
+                        found_any = True
+                        ov_floor = self._apply_mount_scope_floor(
+                            _clamp_local_private_override(epic_rel, sc_ov)
+                        )
+                        epic_scope = ov_floor if epic_scope is None else _more_restrictive_scope(epic_scope, ov_floor)
+            if anc_rel and eff_scope_map:
+                bare_ov = eff_scope_map.get(anc_rel)
+                if bare_ov is not None:
+                    found_any = True
+                    ov_floor = self._apply_mount_scope_floor(
+                        _clamp_local_private_override(anc_rel, bare_ov)
+                    )
+                    epic_scope = ov_floor if epic_scope is None else _more_restrictive_scope(epic_scope, ov_floor)
+            if found_any:
+                return epic_scope
         if self._repo_root.name in ("_cns", "_eos") and norm != "EPIC.md":
-            found, epic_scope = self._read_epic_fm_scope_cached("EPIC.md")
-            if found:
+            found, fm_sc = self._read_epic_fm_scope_cached("EPIC.md")
+            sc_ov = eff_scope_map.get("EPIC.md") if eff_scope_map else None
+            epic_scope = fm_sc
+            if sc_ov is not None:
+                ov_floor = self._apply_mount_scope_floor(
+                    _clamp_local_private_override("EPIC.md", sc_ov)
+                )
+                epic_scope = ov_floor if epic_scope is None else _more_restrictive_scope(epic_scope, ov_floor)
+            if found or sc_ov is not None:
                 return epic_scope
         return None
 
@@ -977,12 +1020,18 @@ class GitPlainStore:
                 eff = sc if eff is None else _more_restrictive_scope(eff, sc)
         return eff
 
-    def _native_scope_for_rel(self, logical_key: str, data: bytes | None) -> ScopeId:
+    def _native_scope_for_rel(
+        self,
+        logical_key: str,
+        data: bytes | None,
+        *,
+        scope_map: Mapping[str, ScopeId] | None = None,
+    ) -> ScopeId:
         eff = _default_scope_for_rel(logical_key, self._default_scope)
         stream_scope = self._infer_stream_scope(logical_key)
         if stream_scope is not None:
             eff = _more_restrictive_scope(eff, stream_scope)
-        epic_scope = self._infer_parent_epic_scope(logical_key)
+        epic_scope = self._infer_parent_epic_scope(logical_key, scope_map=scope_map)
         if epic_scope is not None:
             eff = _more_restrictive_scope(eff, epic_scope)
         if data is not None:
@@ -994,7 +1043,7 @@ class GitPlainStore:
 
     def _record_scope_locked(self, logical_key: str, scope_id: ScopeId, payload: bytes) -> None:
         scopes = self._load_scope_map_locked()
-        native_scope = self._native_scope_for_rel(logical_key, payload)
+        native_scope = self._native_scope_for_rel(logical_key, payload, scope_map=scopes)
         eff_scope = _clamp_local_private_override(logical_key, scope_id)
         if eff_scope == native_scope:
             if logical_key in scopes:
@@ -1013,7 +1062,7 @@ class GitPlainStore:
         if src_key in scopes:
             scopes.pop(src_key, None)
             changed = True
-        dst_native_scope = self._native_scope_for_rel(dst_key, dst_payload)
+        dst_native_scope = self._native_scope_for_rel(dst_key, dst_payload, scope_map=scopes)
         eff_dst_scope = _clamp_local_private_override(dst_key, dst_scope)
         if eff_dst_scope == dst_native_scope:
             if dst_key in scopes:
@@ -1111,18 +1160,19 @@ class GitPlainStore:
                     scope_head = scope_head + extra
 
             with self._lock:
-                recorded = self._load_scope_map_locked().get(rel_posix)
-            if recorded is not None:
-                clamped_recorded = _clamp_local_private_override(rel_posix, recorded)
-                scope_id = self._apply_mount_scope_floor(clamped_recorded)
-                stream_floor = self._infer_stream_scope(rel_posix)
-                if stream_floor is not None:
-                    scope_id = _more_restrictive_scope(scope_id, stream_floor)
-                epic_floor = self._infer_parent_epic_scope(rel_posix)
-                if epic_floor is not None:
-                    scope_id = _more_restrictive_scope(scope_id, epic_floor)
-            else:
-                scope_id = self._native_scope_for_rel(rel_posix, scope_head)
+                scope_map_local = self._load_scope_map_locked()
+                recorded = scope_map_local.get(rel_posix)
+                if recorded is not None:
+                    clamped_recorded = _clamp_local_private_override(rel_posix, recorded)
+                    scope_id = self._apply_mount_scope_floor(clamped_recorded)
+                    stream_floor = self._infer_stream_scope(rel_posix)
+                    if stream_floor is not None:
+                        scope_id = _more_restrictive_scope(scope_id, stream_floor)
+                    epic_floor = self._infer_parent_epic_scope(rel_posix, scope_map=scope_map_local)
+                    if epic_floor is not None:
+                        scope_id = _more_restrictive_scope(scope_id, epic_floor)
+                else:
+                    scope_id = self._native_scope_for_rel(rel_posix, scope_head, scope_map=scope_map_local)
             if not viewer.can_see(scope_id):
                 raise ArtifactLockedError(
                     f"Artifact {rel_posix} is locked (scope={scope_id!r})",
@@ -1141,18 +1191,19 @@ class GitPlainStore:
             clamped = _clamp_local_private_override(ref.logical_key, cand)
             return self._apply_mount_scope_floor(clamped)
         with self._lock:
-            recorded = self._load_scope_map_locked().get(ref.logical_key)
-        if recorded is not None:
-            clamped_recorded = _clamp_local_private_override(ref.logical_key, recorded)
-            scope_id = self._apply_mount_scope_floor(clamped_recorded)
-            stream_floor = self._infer_stream_scope(ref.logical_key)
-            if stream_floor is not None:
-                scope_id = _more_restrictive_scope(scope_id, stream_floor)
-            epic_floor = self._infer_parent_epic_scope(ref.logical_key)
-            if epic_floor is not None:
-                scope_id = _more_restrictive_scope(scope_id, epic_floor)
-            return scope_id
-        return self._native_scope_for_rel(ref.logical_key, data)
+            scope_map_res = self._load_scope_map_locked()
+            recorded = scope_map_res.get(ref.logical_key)
+            if recorded is not None:
+                clamped_recorded = _clamp_local_private_override(ref.logical_key, recorded)
+                scope_id = self._apply_mount_scope_floor(clamped_recorded)
+                stream_floor = self._infer_stream_scope(ref.logical_key)
+                if stream_floor is not None:
+                    scope_id = _more_restrictive_scope(scope_id, stream_floor)
+                epic_floor = self._infer_parent_epic_scope(ref.logical_key, scope_map=scope_map_res)
+                if epic_floor is not None:
+                    scope_id = _more_restrictive_scope(scope_id, epic_floor)
+                return scope_id
+            return self._native_scope_for_rel(ref.logical_key, data, scope_map=scope_map_res)
 
     def _read_internal(
         self,
