@@ -128,6 +128,8 @@ _LOCAL_PRIVATE_PREFIXES: tuple[str, ...] = (
     "internal/private/",
 )
 
+_SCOPED_BOARD_SHARD_RE = re.compile(r"^(?:\.cns-board|\.eos-board)/scopes/[0-9a-f]{16}/[^/]")
+
 _STREAM_CONFIG_CANDIDATES: tuple[str, ...] = (
     "cns/cns_repo_config.yaml",
     "eos/cns_repo_config.yaml",
@@ -263,6 +265,33 @@ def _is_local_private_rel(rel_posix: str) -> bool:
         if rel_posix.startswith(prefix) or rel_posix == prefix.rstrip("/"):
             return True
     return False
+
+
+def _is_scoped_board_shard_rel(rel_posix: str) -> bool:
+    """Return True only for explicit ``(.cns-board|.eos-board)/scopes/<16-hex>/<file>`` shards."""
+    return bool(_SCOPED_BOARD_SHARD_RE.match(rel_posix))
+
+
+def _clamp_local_private_override(rel_posix: str, candidate: ScopeId) -> ScopeId:
+    """Clamp scope overrides on local-private paths fail-closed.
+
+    - Non-local-private paths: return ``candidate`` unchanged.
+    - Explicit board scope shards (``^(\\.cns-board|\\.eos-board)/scopes/[0-9a-f]{16}/[^/]``):
+      honor any explicit non-public ``scope_id`` (``repo_private``, ``mount:*``,
+      ``tenant:*``, ``stream:*``, ``local_private``); never allow ``public``.
+    - All other ``.cns-board/`` and ``.eos-board/`` paths: unconditionally ``local_private``.
+    - Other local-private prefixes: reject ``public`` / ``repo_private`` overrides
+      (clamping to ``local_private``) while preserving isolated mount/tenant/stream scopes.
+    """
+    if not _is_local_private_rel(rel_posix):
+        return candidate
+    if _is_scoped_board_shard_rel(rel_posix):
+        return SCOPE_LOCAL_PRIVATE if candidate == SCOPE_PUBLIC else candidate
+    if rel_posix.startswith((".cns-board/", ".eos-board/")) or rel_posix in (".cns-board", ".eos-board"):
+        return SCOPE_LOCAL_PRIVATE
+    if candidate in (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE):
+        return SCOPE_LOCAL_PRIVATE
+    return candidate
 
 
 def _strip_yaml_scalar(raw_val: str) -> str:
@@ -921,13 +950,14 @@ class GitPlainStore:
     def _record_scope_locked(self, logical_key: str, scope_id: ScopeId, payload: bytes) -> None:
         scopes = self._load_scope_map_locked()
         native_scope = self._native_scope_for_rel(logical_key, payload)
-        if scope_id == native_scope:
+        eff_scope = _clamp_local_private_override(logical_key, scope_id)
+        if eff_scope == native_scope:
             if logical_key in scopes:
                 scopes.pop(logical_key, None)
                 self._persist_scope_map_locked()
             return
-        if scopes.get(logical_key) != scope_id:
-            scopes[logical_key] = scope_id
+        if scopes.get(logical_key) != eff_scope:
+            scopes[logical_key] = eff_scope
             self._persist_scope_map_locked()
 
     def _record_transition_scope_locked(
@@ -939,12 +969,13 @@ class GitPlainStore:
             scopes.pop(src_key, None)
             changed = True
         dst_native_scope = self._native_scope_for_rel(dst_key, dst_payload)
-        if dst_scope == dst_native_scope:
+        eff_dst_scope = _clamp_local_private_override(dst_key, dst_scope)
+        if eff_dst_scope == dst_native_scope:
             if dst_key in scopes:
                 scopes.pop(dst_key, None)
                 changed = True
-        elif scopes.get(dst_key) != dst_scope:
-            scopes[dst_key] = dst_scope
+        elif scopes.get(dst_key) != eff_dst_scope:
+            scopes[dst_key] = eff_dst_scope
             changed = True
         if changed:
             self._persist_scope_map_locked()
@@ -1037,10 +1068,8 @@ class GitPlainStore:
             with self._lock:
                 recorded = self._load_scope_map_locked().get(rel_posix)
             if recorded is not None:
-                if _is_local_private_rel(rel_posix) and recorded in (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE):
-                    scope_id = SCOPE_LOCAL_PRIVATE
-                else:
-                    scope_id = self._apply_mount_scope_floor(recorded)
+                clamped_recorded = _clamp_local_private_override(rel_posix, recorded)
+                scope_id = self._apply_mount_scope_floor(clamped_recorded)
                 stream_floor = self._infer_stream_scope(rel_posix)
                 if stream_floor is not None:
                     scope_id = _more_restrictive_scope(scope_id, stream_floor)
@@ -1064,16 +1093,13 @@ class GitPlainStore:
     def _resolve_scope(self, ref: ObjRef, target: Path, data: bytes | None = None) -> ScopeId:
         if self._scope_resolver is not None:
             cand = normalize_scope_id(self._scope_resolver(ref, target))
-            if _is_local_private_rel(ref.logical_key) and cand in (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE):
-                return SCOPE_LOCAL_PRIVATE
-            return self._apply_mount_scope_floor(cand)
+            clamped = _clamp_local_private_override(ref.logical_key, cand)
+            return self._apply_mount_scope_floor(clamped)
         with self._lock:
             recorded = self._load_scope_map_locked().get(ref.logical_key)
         if recorded is not None:
-            if _is_local_private_rel(ref.logical_key) and recorded in (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE):
-                scope_id = SCOPE_LOCAL_PRIVATE
-            else:
-                scope_id = self._apply_mount_scope_floor(recorded)
+            clamped_recorded = _clamp_local_private_override(ref.logical_key, recorded)
+            scope_id = self._apply_mount_scope_floor(clamped_recorded)
             stream_floor = self._infer_stream_scope(ref.logical_key)
             if stream_floor is not None:
                 scope_id = _more_restrictive_scope(scope_id, stream_floor)
@@ -1325,6 +1351,7 @@ class GitPlainStore:
 
         with self._mount_mutex():
             eff_ref, target, _legacy = self._resolve_confined(ref, for_write=True)
+            eff_write_scope = _clamp_local_private_override(eff_ref.logical_key, validated_scope)
             existed = target.exists()
             prev_version: str | None = None
             existing_bytes = b""
@@ -1358,7 +1385,7 @@ class GitPlainStore:
                 raise TypeError(f"Invalid expected_version {expected_version!r}")
 
             eff_mode = mode
-            if eff_mode is None and validated_scope == SCOPE_LOCAL_PRIVATE:
+            if eff_mode is None and eff_write_scope == SCOPE_LOCAL_PRIVATE:
                 eff_mode = 0o600
 
             prev_scope = (
@@ -1367,10 +1394,10 @@ class GitPlainStore:
             defer_scope_record = (
                 existed
                 and prev_scope is not None
-                and _is_broadening_scope_change(prev_scope, validated_scope)
+                and _is_broadening_scope_change(prev_scope, eff_write_scope)
             )
             if not defer_scope_record:
-                self._record_scope_locked(eff_ref.logical_key, validated_scope, payload)
+                self._record_scope_locked(eff_ref.logical_key, eff_write_scope, payload)
 
             if expected_version == CREATE_IF_ABSENT:
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -1411,7 +1438,7 @@ class GitPlainStore:
                     atomic.atomic_write_bytes(target, payload, mode=eff_mode)
 
             if defer_scope_record:
-                self._record_scope_locked(eff_ref.logical_key, validated_scope, payload)
+                self._record_scope_locked(eff_ref.logical_key, eff_write_scope, payload)
 
             post_st = target.stat()
             new_hash = hashlib.sha256(payload).hexdigest()
@@ -1420,7 +1447,7 @@ class GitPlainStore:
                 ref=eff_ref,
                 version_token=new_version,
                 content_hash=new_hash,
-                scope_id=validated_scope,
+                scope_id=eff_write_scope,
                 size_bytes=len(payload),
                 created=not existed,
                 previous_version_token=prev_version,
@@ -1453,10 +1480,11 @@ class GitPlainStore:
 
         with self._mount_mutex():
             eff_ref, target, _legacy = self._resolve_confined(ref, for_write=True)
+            eff_write_scope = _clamp_local_private_override(eff_ref.logical_key, validated_scope)
 
             if idempotency_key is not None:
                 idem_map = self._load_idem_map_locked()
-                cached = idem_map.get((eff_ref.logical_key, validated_scope, idempotency_key))
+                cached = idem_map.get((eff_ref.logical_key, eff_write_scope, idempotency_key))
                 if cached is not None and target.exists():
                     return AppendResult(
                         ref=eff_ref,
@@ -1487,14 +1515,14 @@ class GitPlainStore:
                             existing_ver = _compute_version_token(existing_st, existing_hash)
                             res = AppendResult(
                                 ref=eff_ref,
-                                scope_id=validated_scope,
+                                scope_id=eff_write_scope,
                                 seq=idx,
                                 version_token=existing_ver,
                                 content_hash=existing_hash,
                                 idempotency_key=idempotency_key,
                                 deduplicated=True,
                             )
-                            self._load_idem_map_locked()[(eff_ref.logical_key, validated_scope, idempotency_key)] = res
+                            self._load_idem_map_locked()[(eff_ref.logical_key, eff_write_scope, idempotency_key)] = res
                             self._persist_idem_map_locked()
                             return res
 
@@ -1514,17 +1542,17 @@ class GitPlainStore:
             defer_append_scope = (
                 existed_for_append
                 and prev_scope_append is not None
-                and _is_broadening_scope_change(prev_scope_append, validated_scope)
+                and _is_broadening_scope_change(prev_scope_append, eff_write_scope)
             )
             if not defer_append_scope:
-                self._record_scope_locked(eff_ref.logical_key, validated_scope, new_bytes)
+                self._record_scope_locked(eff_ref.logical_key, eff_write_scope, new_bytes)
 
-            eff_mode = 0o600 if validated_scope == SCOPE_LOCAL_PRIVATE else None
+            eff_mode = 0o600 if eff_write_scope == SCOPE_LOCAL_PRIVATE else None
             atomic = _import_atomic()
             atomic.atomic_write_bytes(target, new_bytes, mode=eff_mode)
 
             if defer_append_scope:
-                self._record_scope_locked(eff_ref.logical_key, validated_scope, new_bytes)
+                self._record_scope_locked(eff_ref.logical_key, eff_write_scope, new_bytes)
 
             post_st = target.stat()
             new_hash = hashlib.sha256(new_bytes).hexdigest()
@@ -1532,7 +1560,7 @@ class GitPlainStore:
             seq = sum(1 for ln in new_bytes.splitlines() if ln)
             result = AppendResult(
                 ref=eff_ref,
-                scope_id=validated_scope,
+                scope_id=eff_write_scope,
                 seq=seq,
                 version_token=new_ver,
                 content_hash=new_hash,
@@ -1540,7 +1568,7 @@ class GitPlainStore:
                 deduplicated=False,
             )
             if idempotency_key is not None:
-                self._load_idem_map_locked()[(eff_ref.logical_key, validated_scope, idempotency_key)] = result
+                self._load_idem_map_locked()[(eff_ref.logical_key, eff_write_scope, idempotency_key)] = result
                 self._persist_idem_map_locked()
             return result
 
@@ -1588,12 +1616,13 @@ class GitPlainStore:
                 )
 
             src_scope = self._resolve_scope(eff_src, src_path, src_bytes)
-            defer_dst_scope = _is_broadening_scope_change(src_scope, validated_scope)
+            eff_dst_scope = _clamp_local_private_override(eff_dst.logical_key, validated_scope)
+            defer_dst_scope = _is_broadening_scope_change(src_scope, eff_dst_scope)
             if not defer_dst_scope:
                 # Fail-closed: record destination scope before creating destination file.
-                self._record_scope_locked(eff_dst.logical_key, validated_scope, payload)
+                self._record_scope_locked(eff_dst.logical_key, eff_dst_scope, payload)
 
-            eff_mode = 0o600 if validated_scope == SCOPE_LOCAL_PRIVATE else stat.S_IMODE(src_st.st_mode)
+            eff_mode = 0o600 if eff_dst_scope == SCOPE_LOCAL_PRIVATE else stat.S_IMODE(src_st.st_mode)
             atomic = _import_atomic()
             if isinstance(updated_content, str):
                 atomic.atomic_write_text(dst_path, updated_content, encoding="utf-8", mode=eff_mode)
@@ -1610,7 +1639,7 @@ class GitPlainStore:
                 raise
 
             self._record_transition_scope_locked(
-                eff_src.logical_key, eff_dst.logical_key, validated_scope, payload
+                eff_src.logical_key, eff_dst.logical_key, eff_dst_scope, payload
             )
 
             dst_st = dst_path.stat()
@@ -1620,7 +1649,7 @@ class GitPlainStore:
                 ref=eff_dst,
                 version_token=dst_version,
                 content_hash=dst_hash,
-                scope_id=validated_scope,
+                scope_id=eff_dst_scope,
                 size_bytes=len(payload),
                 created=True,
                 previous_version_token=src_version,
