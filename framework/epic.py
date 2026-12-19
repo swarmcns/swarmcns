@@ -4924,7 +4924,7 @@ def validate(
                         watch_paths.append(p_watch.resolve().relative_to(primary_sig).as_posix())
                     except ValueError:
                         pass
-                for cfg_rel in ("eos/cns_repo_config.yaml", "framework/cns_repo_config.yaml", "cns_repo_config.yaml"):
+                for cfg_rel in ("cns/cns_repo_config.yaml", "eos/cns_repo_config.yaml", "framework/cns_repo_config.yaml", "cns_repo_config.yaml"):
                     if (primary_sig / cfg_rel).is_file():
                         watch_paths.append(cfg_rel)
                 if watch_paths:

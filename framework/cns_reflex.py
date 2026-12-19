@@ -149,6 +149,34 @@ def _spi_read_text(
     return cs.unwrap_readable(provider.read(ref, viewer=eff_viewer)).as_text()
 
 
+def _spi_read_posix_text(
+    path: Path,
+    *,
+    repo_root: Path,
+    store: Any = None,
+    viewer: Any = None,
+) -> str:
+    """Read a verified POSIX file; root ``GitPlainStore`` at ``repo_root`` under non-POSIX stores."""
+    cs = _storage_spi()
+    root_res = Path(repo_root).expanduser().resolve()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root_res).get_provider()
+    if bool(eff_store.capabilities().posix_path_backed):
+        return _spi_read_text(path, repo_root=root_res, store=eff_store, viewer=viewer)
+    try:
+        import cns_storage_git as _csg
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage_git as _csg  # type: ignore[no-redef]
+    resolved_p = Path(path).resolve()
+    if resolved_p.is_relative_to(root_res):
+        if root_res.name in (".cns", ".eos", ".cns-local", ".eos-local"):
+            posix_store = _csg.GitPlainStore(root_res, default_scope=cs.SCOPE_LOCAL_PRIVATE)
+        else:
+            posix_store = _csg.GitPlainStore(root_res)
+        return _spi_read_text(resolved_p, repo_root=root_res, store=posix_store, viewer=viewer)
+    posix_store = _csg.GitPlainStore(resolved_p.parent, default_scope=cs.SCOPE_LOCAL_PRIVATE)
+    return _spi_read_text(resolved_p, repo_root=resolved_p.parent, store=posix_store, viewer=viewer)
+
+
 def _spi_write_json(
     path_or_ref: Path | str | Any,
     payload: Any,
@@ -697,7 +725,7 @@ def _reflex_state_lock(
 
 
 def _find_shared_repo_config_path(root: Path) -> Path | None:
-    for rel in ("eos/cns_repo_config.yaml", "framework/cns_repo_config.yaml", "cns_repo_config.yaml"):
+    for rel in ("cns/cns_repo_config.yaml", "eos/cns_repo_config.yaml", "framework/cns_repo_config.yaml", "cns_repo_config.yaml"):
         cand = root / rel
         if cand.is_symlink() or cand.is_file():
             return cand
@@ -715,15 +743,27 @@ def _safe_load_yaml_dict(
     cs = _storage_spi()
     if path.is_symlink():
         return {}, [f"Refused symlinked {label} at {path.name}"]
-    if not path.is_file():
-        return {}, []
     eff_root = repo_root if repo_root is not None else path.parent
-    try:
-        raw_text = _spi_read_text(path, repo_root=eff_root, store=store, viewer=viewer)
-    except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
-        raise
-    except (OSError, cs.StorageError) as exc:
-        return {}, [f"Failed to read {label}: {exc}"]
+    if not path.is_file():
+        eff_store = store if store is not None else cs.StoreRegistry.for_repo(eff_root).get_provider()
+        if not bool(eff_store.capabilities().posix_path_backed):
+            try:
+                raw_text = _spi_read_text(path, repo_root=eff_root, store=eff_store, viewer=viewer)
+            except (cs.ArtifactNotFoundError, FileNotFoundError):
+                return {}, []
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                raise
+            except (OSError, cs.StorageError) as exc:
+                return {}, [f"Failed to read {label}: {exc}"]
+        else:
+            return {}, []
+    else:
+        try:
+            raw_text = _spi_read_posix_text(path, repo_root=eff_root, store=store, viewer=viewer)
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+            raise
+        except (OSError, cs.StorageError) as exc:
+            return {}, [f"Failed to read {label}: {exc}"]
     if not raw_text.strip():
         return {}, []
     try:
@@ -892,7 +932,7 @@ def _load_reflex_config(root: Path) -> tuple[dict[str, Any], list[dict[str, Any]
 
     shared_path = _find_shared_repo_config_path(root)
     shared_doc, shared_warns = (
-        _safe_load_yaml_dict(shared_path, label=shared_path.name) if shared_path else ({}, [])
+        _safe_load_yaml_dict(shared_path, label=shared_path.name, repo_root=root) if shared_path else ({}, [])
     )
     warnings.extend(shared_warns)
 
@@ -912,7 +952,11 @@ def _load_reflex_config(root: Path) -> tuple[dict[str, Any], list[dict[str, Any]
             alt_dir = root / (".eos-local" if local_dir.name == ".cns-local" else ".cns-local")
             if (alt_dir / "reflex.yaml").exists():
                 local_path = alt_dir / "reflex.yaml"
-        local_doc, local_warns = _safe_load_yaml_dict(local_path, label=f"{local_path.parent.name}/reflex.yaml")
+        local_doc, local_warns = _safe_load_yaml_dict(
+            local_path,
+            label=f"{local_path.parent.name}/reflex.yaml",
+            repo_root=root,
+        )
         warnings.extend(local_warns)
 
     local_nested = local_doc.get("reflex")
@@ -1375,7 +1419,7 @@ def _load_reflex_state_readonly(
         return _default_state(), True, True, False
 
     try:
-        raw_text = _spi_read_text(state_path, repo_root=root, store=store, viewer=viewer)
+        raw_text = _spi_read_text(state_path, repo_root=root, store=eff_store, viewer=viewer)
     except (cs.ArtifactNotFoundError, FileNotFoundError):
         return _default_state(), False, False, True
     except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
@@ -1512,7 +1556,7 @@ def _is_kill_switch_active_on_disk(
         try:
             if not ks_path.resolve().is_relative_to(root):
                 return True
-            raw_text = _spi_read_text(ks_path, repo_root=root, store=store, viewer=viewer)
+            raw_text = _spi_read_text(ks_path, repo_root=root, store=eff_store, viewer=viewer)
             data = json.loads(raw_text)
         except Exception:  # noqa: BLE001 - fail closed on Locked/Redacted/corrupt
             return True

@@ -108,6 +108,34 @@ def _spi_read_text(
     return cs.unwrap_readable(res).as_text()
 
 
+def _spi_read_posix_text(
+    path: Path,
+    *,
+    repo_root: Path,
+    store: Any = None,
+    viewer: Any = None,
+) -> str:
+    """Read a verified POSIX file; root ``GitPlainStore`` at ``repo_root`` under non-POSIX stores."""
+    cs = _storage_spi()
+    root_res = Path(repo_root).expanduser().resolve()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root_res).get_provider()
+    if bool(eff_store.capabilities().posix_path_backed):
+        return _spi_read_text(path, repo_root=root_res, store=eff_store, viewer=viewer)
+    try:
+        import cns_storage_git as _csg
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage_git as _csg  # type: ignore[no-redef]
+    resolved_p = Path(path).resolve()
+    if resolved_p.is_relative_to(root_res):
+        if root_res.name in (".cns", ".eos", ".cns-local", ".eos-local"):
+            posix_store = _csg.GitPlainStore(root_res, default_scope=cs.SCOPE_LOCAL_PRIVATE)
+        else:
+            posix_store = _csg.GitPlainStore(root_res)
+        return _spi_read_text(resolved_p, repo_root=root_res, store=posix_store, viewer=viewer)
+    posix_store = _csg.GitPlainStore(resolved_p.parent, default_scope=cs.SCOPE_LOCAL_PRIVATE)
+    return _spi_read_text(resolved_p, repo_root=resolved_p.parent, store=posix_store, viewer=viewer)
+
+
 def _parse_front_matter_text(text: str) -> tuple[dict[str, Any], str]:
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
@@ -1841,7 +1869,7 @@ def _detect_raw_local_path_reason(value: str, *, strict_path_like: bool = False)
 
 
 def _find_tracked_repo_config_path(repo_root: Path) -> Path | None:
-    for rel in ("eos/cns_repo_config.yaml", "framework/cns_repo_config.yaml"):
+    for rel in ("cns/cns_repo_config.yaml", "eos/cns_repo_config.yaml", "framework/cns_repo_config.yaml"):
         cand = repo_root / rel
         if cand.is_symlink() or cand.exists():
             return cand
@@ -1866,6 +1894,8 @@ def _read_yaml_mapping_or_list_readonly(
     path: Path,
     *,
     repo_root: Path,
+    store: Any = None,
+    viewer: Any = None,
 ) -> tuple[Any, str | None]:
     """Read YAML safely without following symlinks or escaping ``repo_root``."""
     if os.path.islink(str(path)) or path.is_symlink():
@@ -1881,11 +1911,22 @@ def _read_yaml_mapping_or_list_readonly(
     if not resolved.is_relative_to(root_resolved):
         return None, f"Refusing config path outside repository root: {path}"
     if not resolved.is_file():
-        return None, None
-    try:
-        raw_text = _spi_read_text(resolved, repo_root=root_resolved)
-    except Exception as exc:  # noqa: BLE001
-        return None, f"Failed to read {path}: {exc}"
+        cs = _storage_spi()
+        eff_store = store if store is not None else cs.StoreRegistry.for_repo(root_resolved).get_provider()
+        if not bool(eff_store.capabilities().posix_path_backed):
+            try:
+                raw_text = _spi_read_text(resolved, repo_root=root_resolved, store=eff_store, viewer=viewer)
+            except (cs.ArtifactNotFoundError, FileNotFoundError):
+                return None, None
+            except Exception as exc:  # noqa: BLE001
+                return None, f"Failed to read {path}: {exc}"
+        else:
+            return None, None
+    else:
+        try:
+            raw_text = _spi_read_posix_text(resolved, repo_root=root_resolved, store=store, viewer=viewer)
+        except Exception as exc:  # noqa: BLE001
+            return None, f"Failed to read {path}: {exc}"
     if not raw_text.strip():
         return {}, None
     try:

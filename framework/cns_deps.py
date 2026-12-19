@@ -801,7 +801,7 @@ def _split_yaml_kv(line: str) -> tuple[str, str] | None:
 def _load_dependency_policy_from_repo_config(repo_root: Path) -> dict[str, Any]:
     """Read optional ``dependency_policy:`` section from tracked repo config using pure stdlib."""
     cfg_path: Path | None = None
-    for rel in ("eos/cns_repo_config.yaml", "framework/cns_repo_config.yaml"):
+    for rel in ("cns/cns_repo_config.yaml", "eos/cns_repo_config.yaml", "framework/cns_repo_config.yaml"):
         cand = repo_root / rel
         if cand.is_file() and _is_symlink_free_within(cand, repo_root):
             cfg_path = cand

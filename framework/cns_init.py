@@ -117,6 +117,57 @@ def _spi_read_text(
     return readable.as_bytes().decode("utf-8", errors=errors)
 
 
+def _posix_store_for_workspace_path(
+    path: Path,
+    *,
+    repo_root: Path,
+    store: Any = None,
+) -> tuple[Any, Path]:
+    """Return ``(store_to_use, eff_root)`` so verified POSIX files remain readable on non-POSIX backends."""
+    cs = _storage_spi()
+    root_res = Path(repo_root).expanduser().resolve()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root_res).get_provider()
+    if bool(eff_store.capabilities().posix_path_backed):
+        return eff_store, root_res
+    try:
+        import cns_storage_git as _csg
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage_git as _csg  # type: ignore[no-redef]
+    resolved_p = Path(path).resolve()
+    if resolved_p.is_relative_to(root_res):
+        if root_res.name in (".cns", ".eos", ".cns-local", ".eos-local"):
+            return _csg.GitPlainStore(root_res, default_scope=cs.SCOPE_LOCAL_PRIVATE), root_res
+        return _csg.GitPlainStore(root_res), root_res
+    return (
+        _csg.GitPlainStore(resolved_p.parent, default_scope=cs.SCOPE_LOCAL_PRIVATE),
+        resolved_p.parent,
+    )
+
+
+def _spi_read_posix_bytes(
+    path: Path,
+    *,
+    repo_root: Path,
+    store: Any = None,
+    viewer: Any = None,
+    max_bytes: int | None = None,
+) -> bytes:
+    eff_store, eff_root = _posix_store_for_workspace_path(path, repo_root=repo_root, store=store)
+    return _spi_read_bytes(path, repo_root=eff_root, store=eff_store, viewer=viewer, max_bytes=max_bytes)
+
+
+def _spi_read_posix_text(
+    path: Path,
+    *,
+    repo_root: Path,
+    store: Any = None,
+    viewer: Any = None,
+    errors: str = "strict",
+) -> str:
+    eff_store, eff_root = _posix_store_for_workspace_path(path, repo_root=repo_root, store=store)
+    return _spi_read_text(path, repo_root=eff_root, store=eff_store, viewer=viewer, errors=errors)
+
+
 def _spi_write_text(
     path_or_ref: Path | str | Any,
     content: str,
@@ -735,7 +786,7 @@ def _scan_source_todos(
     for file_path in candidates:
         files_scanned += 1
         try:
-            raw_bytes = _spi_read_bytes(
+            raw_bytes = _spi_read_posix_bytes(
                 file_path,
                 repo_root=root,
                 store=store,
@@ -792,7 +843,7 @@ def _inspect_repo_docs_and_manifests(
         docs_found.append(rel)
         if rel in ("ROADMAP.md", "TODO.md") and len(roadmap_items) < MAX_TODO_ITEMS:
             try:
-                txt = _spi_read_text(p, repo_root=root, store=store, viewer=viewer, errors="replace")
+                txt = _spi_read_posix_text(p, repo_root=root, store=store, viewer=viewer, errors="replace")
             except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
                 raise
             except (OSError, cs.StorageError):
@@ -827,7 +878,7 @@ def _inspect_repo_docs_and_manifests(
             stacks.append(stack)
         if rel == "package.json":
             try:
-                pkg = json.loads(_spi_read_text(p, repo_root=root, store=store, viewer=viewer, errors="replace"))
+                pkg = json.loads(_spi_read_posix_text(p, repo_root=root, store=store, viewer=viewer, errors="replace"))
                 if isinstance(pkg, dict) and isinstance(pkg.get("name"), str) and pkg["name"].strip():
                     project_name = pkg["name"].strip()
             except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
@@ -836,7 +887,7 @@ def _inspect_repo_docs_and_manifests(
                 pass
         elif rel == "pyproject.toml":
             try:
-                py_txt = _spi_read_text(p, repo_root=root, store=store, viewer=viewer, errors="replace")
+                py_txt = _spi_read_posix_text(p, repo_root=root, store=store, viewer=viewer, errors="replace")
                 m = re.search(r'^\s*name\s*=\s*"([^"]+)"', py_txt, re.MULTILINE)
                 if m and m.group(1).strip():
                     project_name = m.group(1).strip()
@@ -943,7 +994,7 @@ def _inspect_target_symlinks_and_markers(
             try:
                 if not p.resolve().is_relative_to(resolved_root):
                     return True, "absent", per_file
-                txt = _spi_read_text(p, repo_root=resolved_root, store=store, viewer=viewer, errors="replace")
+                txt = _spi_read_posix_text(p, repo_root=resolved_root, store=store, viewer=viewer, errors="replace")
             except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
                 raise
             except (OSError, cs.StorageError):

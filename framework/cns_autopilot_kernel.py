@@ -163,6 +163,62 @@ def _spi_read_text(
     return raw.decode("utf-8", errors=errors)
 
 
+def _spi_read_posix_text(
+    path: Path,
+    *,
+    repo_root: Path | None = None,
+    store: Any = None,
+    viewer: Any = None,
+    default_scope: str | None = None,
+    errors: str = "strict",
+) -> str:
+    """Read a verified POSIX file; root ``GitPlainStore`` at ``repo_root`` under non-POSIX stores."""
+    cs = _storage_spi()
+    resolved_p = Path(path).resolve()
+    root_res = Path(repo_root).expanduser().resolve() if repo_root is not None else None
+    if store is not None:
+        eff_store = store
+    elif root_res is not None:
+        eff_store = cs.StoreRegistry.for_repo(root_res).get_provider()
+    else:
+        eff_store = cs.StoreRegistry.for_repo(resolved_p.parent).get_provider()
+    if bool(eff_store.capabilities().posix_path_backed):
+        return _spi_read_text(
+            path,
+            repo_root=root_res,
+            store=eff_store,
+            viewer=viewer,
+            errors=errors,
+        )
+    try:
+        import cns_storage_git as _csg
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage_git as _csg  # type: ignore[no-redef]
+    if root_res is not None and resolved_p.is_relative_to(root_res):
+        if default_scope is not None:
+            posix_store = _csg.GitPlainStore(root_res, default_scope=default_scope)
+        elif root_res.name in (".cns", ".eos", ".cns-local", ".eos-local"):
+            posix_store = _csg.GitPlainStore(root_res, default_scope=cs.SCOPE_LOCAL_PRIVATE)
+        else:
+            posix_store = _csg.GitPlainStore(root_res)
+        return _spi_read_text(
+            resolved_p,
+            repo_root=root_res,
+            store=posix_store,
+            viewer=viewer,
+            errors=errors,
+        )
+    eff_scope = default_scope if default_scope is not None else cs.SCOPE_LOCAL_PRIVATE
+    posix_store = _csg.GitPlainStore(resolved_p.parent, default_scope=eff_scope)
+    return _spi_read_text(
+        resolved_p,
+        repo_root=resolved_p.parent,
+        store=posix_store,
+        viewer=viewer,
+        errors=errors,
+    )
+
+
 def _spi_write_text(
     path_or_ref: Path | str | Any,
     content: str,
@@ -1539,7 +1595,7 @@ def _load_repo_config_safe(repo_root: Path | str | None) -> dict[str, Any]:
         if os.path.islink(str(cand)) or cand.is_symlink():
             continue
         if cand.is_file():
-            loaded = _safe_yaml_load(_spi_read_text(cand, repo_root=root), source_label=str(cand))
+            loaded = _safe_yaml_load(_spi_read_posix_text(cand, repo_root=root), source_label=str(cand))
             return dict(loaded) if isinstance(loaded, dict) else {}
     return {}
 
@@ -1927,7 +1983,11 @@ def load_capability_profile(
         )
         if not cand.is_file():
             raise AutopilotPolicyError(f"Capability profile path is not a file: {cand}")
-        loaded = _safe_yaml_load(_spi_read_text(cand, repo_root=anchor_root), source_label=str(cand))
+        def_scope = _storage_spi().SCOPE_LOCAL_PRIVATE if source_label == "global" else None
+        loaded = _safe_yaml_load(
+            _spi_read_posix_text(cand, repo_root=anchor_root, default_scope=def_scope),
+            source_label=str(cand),
+        )
         if not isinstance(loaded, dict):
             raise AutopilotPolicyError(f"Capability profile {cand} must be a YAML mapping")
         base_profile = _profile_from_mapping(clean_name, loaded, source=source_label)
@@ -2222,7 +2282,7 @@ class ResultsLedger:
             raw_text = _spi_read_text(
                 target,
                 repo_root=self.repo_root,
-                store=self._store,
+                store=eff_store,
                 viewer=self._viewer,
             )
         if not raw_text.strip():
@@ -2432,9 +2492,25 @@ class ResultsLedger:
         try:
             local_dir = _repo_local_dir(self.repo_root)
             dl_path = local_dir / "decision_ledger.json"
-            if dl_path.is_symlink() or not dl_path.is_file():
+            if dl_path.is_symlink():
                 return ""
-            raw = json.loads(_spi_read_text(dl_path, repo_root=self.repo_root))
+            if dl_path.is_file():
+                dl_text = _spi_read_posix_text(
+                    dl_path,
+                    repo_root=self.repo_root,
+                    store=self._store,
+                    viewer=self._viewer,
+                )
+            elif not _store_is_posix(self._store, self.repo_root):
+                dl_text = _spi_read_text(
+                    dl_path,
+                    repo_root=self.repo_root,
+                    store=self._store,
+                    viewer=self._viewer,
+                )
+            else:
+                return ""
+            raw = json.loads(dl_text)
             decs = raw.get("decisions") if isinstance(raw, dict) else None
             if isinstance(decs, dict):
                 entry = decs.get(decision_id)
