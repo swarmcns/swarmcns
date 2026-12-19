@@ -1814,7 +1814,7 @@ def site_snapshot(
         snapshot=snapshot,
         epic_mod=epic_mod,
         config_path=config_path,
-        exclude_private=eff_exclude_private,
+        exclude_private=bool(eff_viewer.is_static_export),
         viewer=eff_viewer,
     )
     snapshot["whats_new"] = _build_whats_new_payload()
@@ -4692,7 +4692,7 @@ def _collect_orchestration_snapshot(
             slug = str(slug_raw or "").strip()
             if not slug or not isinstance(pcfg, Mapping):
                 continue
-            if exclude_private and bool(pcfg.get("private")):
+            if eff_exclude_private and bool(pcfg.get("private")):
                 continue
             personas_map[slug] = {
                 "name": slug,
@@ -4752,25 +4752,61 @@ def _collect_orchestration_snapshot(
 
     # 3. Scan non-private epics & cards for active persona, team, panel, workflow, and loop_contract usage
     if eff_epic_mod is not None and hasattr(eff_epic_mod, "load_cards"):
+        import cns_storage_git as _cs_git_orch  # noqa: PLC0415
+
         orch_cfg_streams = cns_privacy._load_all_configured_streams(root)
+        orch_sc_ok, orch_sidecar_map = _load_merged_sidecar_scope_map(root)
+        orch_mnt_ok, orch_mount_roots = _load_mount_scope_roots(root)
         epics = _discover_epics_for_site(root, eff_epic_mod)
         for ep in epics:
-            if exclude_private and cns_privacy.is_epic_in_private_stream(root, ep.root, configured_streams=orch_cfg_streams):
+            if eff_exclude_private and cns_privacy.is_epic_in_private_stream(root, ep.root, configured_streams=orch_cfg_streams):
                 continue
             ep_meta: dict[str, Any] = {}
-            epic_md = next(
-                (cand for cand in (getattr(ep, "meta_dir", ep.root) / "EPIC.md", ep.root / "EPIC.md") if cand.is_file() and not cand.is_symlink()),
-                None,
-            )
+            ep_md_failed = False
+            epic_md: Path | None = None
+            for cand in (getattr(ep, "meta_dir", ep.root) / "EPIC.md", ep.root / "EPIC.md"):
+                if os.path.islink(str(cand)):
+                    ep_md_failed = True
+                    epic_md = None
+                    break
+                if cand.is_file():
+                    epic_md = cand
+                    break
+            if ep_md_failed:
+                continue
             if epic_md is not None:
                 try:
-                    raw_ep = epic_md.read_text(encoding="utf-8", errors="replace")
-                    ep_meta, _ = streams._split_front_matter(raw_ep)
-                except Exception:  # noqa: BLE001
+                    ep_meta, _ = cns_privacy._split_card_front_matter(epic_md)
+                    if not isinstance(ep_meta, dict):
+                        ep_meta = {}
+                        ep_md_failed = True
+                except Exception:  # noqa: BLE001 — fail closed on unreadable EPIC.md
                     ep_meta = {}
+                    ep_md_failed = True
+            if ep_md_failed:
+                continue
             ep_is_priv, ep_scope = _resolve_epic_stream_scope(
-                root, ep.root, ep_meta, configured_streams=orch_cfg_streams
+                root,
+                ep.root,
+                ep_meta,
+                configured_streams=orch_cfg_streams,
+                mount_scope_roots=orch_mount_roots,
+                mount_scope_ok=orch_mnt_ok,
             )
+            if not orch_sc_ok:
+                ep_scope = _cs_git_orch._clamp_boundary_scope(ep_scope, "local_private")
+            elif orch_sidecar_map:
+                ep_scope = _narrow_epic_scope_with_sidecar(
+                    root,
+                    ep.root,
+                    ep_scope,
+                    orch_sidecar_map,
+                    ep_md=epic_md,
+                    meta_dir=getattr(ep, "meta_dir", ep.root),
+                    cs_git_mod=_cs_git_orch,
+                )
+            if ep_scope in ("local_private", _SCOPE_CONFLICT):
+                ep_is_priv = True
             if eff_exclude_private and ep_is_priv:
                 continue
             if not _viewer_can_see_scope(eff_viewer, ep_scope):
@@ -4800,9 +4836,12 @@ def _collect_orchestration_snapshot(
                     or str(card.opt("stream") or "").strip().lower() == "private"
                     or c_matches_pol
                 )
+                c_raw_priv = c_meta.get("private")
                 c_raw_is_priv = c_meta.get("is_private")
                 c_explicit_lp = bool(
                     streams._is_epic_meta_private(c_meta)
+                    or c_raw_priv is True
+                    or (isinstance(c_raw_priv, str) and c_raw_priv.strip().lower() in ("true", "yes", "1"))
                     or c_raw_is_priv is True
                     or (isinstance(c_raw_is_priv, str) and c_raw_is_priv.strip().lower() in ("true", "yes", "1"))
                     or str(card.opt("stream") or "").strip().lower() == "private"
@@ -4812,7 +4851,6 @@ def _collect_orchestration_snapshot(
                         c_meta, root, epic_root=ep.root
                     )
                 )
-                import cns_storage_git as _cs_git_orch  # noqa: PLC0415
 
                 raw_c_scope = str(c_meta.get("scope_id") or "").strip()
                 c_scope = streams._derive_item_scope_id(
@@ -4822,6 +4860,27 @@ def _collect_orchestration_snapshot(
                 )
                 if c_explicit_lp:
                     c_scope = _cs_git_orch._clamp_boundary_scope(c_scope, "local_private")
+                if not orch_sc_ok or not orch_mnt_ok:
+                    c_scope = _cs_git_orch._clamp_boundary_scope(c_scope, "local_private")
+                else:
+                    c_path = getattr(card, "path", None)
+                    if c_path is not None:
+                        try:
+                            if os.path.islink(str(c_path)):
+                                c_scope = _cs_git_orch._clamp_boundary_scope(c_scope, "local_private")
+                            else:
+                                cp_res = Path(c_path).resolve()
+                                if orch_sidecar_map and cp_res.is_relative_to(root):
+                                    c_sc_val = _sidecar_scope_lookup(
+                                        orch_sidecar_map, cp_res.relative_to(root).as_posix()
+                                    )
+                                    if c_sc_val:
+                                        c_scope = _cs_git_orch._clamp_boundary_scope(c_scope, c_sc_val)
+                                for mr, m_scope in orch_mount_roots:
+                                    if _mount_root_applies(root, cp_res, mr, _cs_git_orch):
+                                        c_scope = _cs_git_orch._clamp_boundary_scope(c_scope, m_scope)
+                        except OSError:
+                            c_scope = _cs_git_orch._clamp_boundary_scope(c_scope, "local_private")
                 c_scope = _cs_git_orch._clamp_boundary_scope(ep_scope, c_scope)
                 if c_scope in ("public", "repo_private") and c_policy_lp:
                     c_scope = "local_private"
@@ -4850,7 +4909,7 @@ def _collect_orchestration_snapshot(
                         if cns_blueprints is not None:
                             try:
                                 cand_p = cns_blueprints.load_persona_template(c_persona, repo_root=root)
-                                if not (exclude_private and str(cand_p.get("_source") or "") == "repo"):
+                                if not (eff_exclude_private and str(cand_p.get("_source") or "") == "repo"):
                                     loaded_p = cand_p
                             except Exception:  # noqa: BLE001
                                 loaded_p = None
@@ -4947,7 +5006,7 @@ def _collect_orchestration_snapshot(
             if cns_blueprints is not None:
                 try:
                     cand_t = cns_blueprints.load_team(tslug, repo_root=root)
-                    if not (exclude_private and str(cand_t.get("_source") or "") == "repo"):
+                    if not (eff_exclude_private and str(cand_t.get("_source") or "") == "repo"):
                         loaded_t = cand_t
                 except Exception:  # noqa: BLE001
                     loaded_t = None
@@ -4970,8 +5029,8 @@ def _collect_orchestration_snapshot(
         tinfo["epics"] = sorted(set(team_epics.get(tslug, [])))
         tinfo["cards"] = sorted(set(team_cards.get(tslug, [])))
 
-    # Repo-local custom workflows (cns/workflows/*.yaml) when not exclude_private
-    if not exclude_private:
+    # Repo-local custom workflows (cns/workflows/*.yaml) when not eff_exclude_private
+    if not eff_exclude_private:
         try:
             wf_dir = cns_config.resolve_runtime_dir(root) / "workflows"
             if wf_dir.is_dir() and not wf_dir.is_symlink():

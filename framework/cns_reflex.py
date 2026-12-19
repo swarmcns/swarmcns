@@ -2066,19 +2066,82 @@ def _epic_sidecar_scope(
     return eff
 
 
+def _is_truthy_priv(val: Any) -> bool:
+    if val is True:
+        return True
+    if isinstance(val, str):
+        return val.strip().lower() in ("true", "yes", "1")
+    return False
+
+
+def _owning_stream_scope_for_epic(
+    root: Path,
+    ep_dir: Path,
+    configured_streams: list[dict[str, Any]] | None = None,
+) -> tuple[bool, bool, str | None]:
+    """Return ``(ok, stream_is_lp, stream_scope_floor)`` for the stream owning ``ep_dir``."""
+    cs = _storage_spi()
+    try:
+        eff_streams = (
+            configured_streams
+            if configured_streams is not None
+            else cns_privacy._load_all_configured_streams(root)
+        )
+        owning_st = cns_privacy._resolve_stream_for_epic(ep_dir, root, eff_streams)
+    except Exception:  # noqa: BLE001 — fail closed on unreadable/invalid stream config
+        return False, True, cs.SCOPE_LOCAL_PRIVATE
+    if not isinstance(owning_st, dict):
+        return True, False, None
+    st_vis_raw = owning_st.get("_normalized_visibility")
+    if st_vis_raw is None:
+        st_vis_raw = owning_st.get("visibility")
+    st_vis = "private" if st_vis_raw is True else str(st_vis_raw or "").strip().lower()
+    st_is_lp = (
+        bool(owning_st.get("private"))
+        or bool(owning_st.get("is_private"))
+        or bool(owning_st.get("local_private"))
+        or st_vis in ("private", "local_private")
+    )
+    st_is_rp = st_vis in ("repo_private", "tracked")
+    st_is_iso = cns_privacy._is_isolated_visibility(st_vis)
+    st_scope_raw = str(owning_st.get("scope_id") or "").strip()
+    eff_sc = cs.SCOPE_PUBLIC
+    try:
+        if st_is_rp:
+            eff_sc = _narrow_scope_monotonic(eff_sc, cs.SCOPE_REPO_PRIVATE)
+        if st_is_iso:
+            eff_sc = _narrow_scope_monotonic(eff_sc, st_vis)
+        elif st_vis and st_vis not in ("public", "repo_private", "tracked", "private", "local_private"):
+            eff_sc = _narrow_scope_monotonic(eff_sc, cs.SCOPE_LOCAL_PRIVATE)
+        if st_scope_raw and st_scope_raw.lower() != "public":
+            eff_sc = _narrow_scope_monotonic(eff_sc, st_scope_raw)
+        if st_is_lp:
+            eff_sc = _narrow_scope_monotonic(eff_sc, cs.SCOPE_LOCAL_PRIVATE)
+    except Exception:  # noqa: BLE001 — fail closed on invalid stream scope/visibility token
+        return False, True, cs.SCOPE_LOCAL_PRIVATE
+    return True, st_is_lp, (eff_sc if eff_sc != cs.SCOPE_PUBLIC else None)
+
+
 def _card_rel_and_effective_scope(
     root: Path,
     meta: dict[str, Any],
     ep_eff_sc: str,
     sidecar_scopes: dict[str, str],
+    *,
+    policy: dict[str, Any] | None = None,
+    ep_dir: Path | None = None,
+    mount_scope_roots: list[tuple[Path, str]] | None = None,
 ) -> tuple[bool, str, str]:
     """Return ``(ok, rel_card_path, card_eff_scope)`` with fail-closed monotonic narrowing.
 
     Returns ``ok=False`` when ``_card_path`` is a symlink or escapes ``root``.
+    Applies deferred policy-only narrowing (``force_private_tags`` / ``card_matches_private_policy``)
+    only AFTER explicit, epic, stream, mount, and sidecar boundary clamping.
     """
     cs = _storage_spi()
     card_path_obj = meta.get("_card_path")
     rel_card_path = ""
+    cp_res: Path | None = None
     if card_path_obj:
         raw_p = str(card_path_obj)
         if isinstance(card_path_obj, Path) or "://" not in raw_p:
@@ -2099,6 +2162,11 @@ def _card_rel_and_effective_scope(
 
     try:
         card_eff_sc = _narrow_scope_monotonic(cs.SCOPE_PUBLIC, ep_eff_sc or cs.SCOPE_PUBLIC)
+        if mount_scope_roots and cp_res is not None:
+            root_res = root.resolve()
+            for mr, m_scope in mount_scope_roots:
+                if _mount_root_applies(root_res, cp_res, mr):
+                    card_eff_sc = _narrow_scope_monotonic(card_eff_sc, m_scope)
         raw_card_sc = str(meta.get("scope_id") or "").strip()
         if raw_card_sc:
             card_eff_sc = _narrow_scope_monotonic(card_eff_sc, raw_card_sc)
@@ -2106,11 +2174,30 @@ def _card_rel_and_effective_scope(
             c_sc_val = _sidecar_scope_for_rel(sidecar_scopes, rel_card_path)
             if c_sc_val is not None:
                 card_eff_sc = _narrow_scope_monotonic(card_eff_sc, c_sc_val)
-        card_vis_fm = str(meta.get("visibility") or "").strip().lower()
+        raw_card_vis = meta.get("visibility")
+        card_vis_fm = "private" if raw_card_vis is True else str(raw_card_vis or "").strip().lower()
         if card_vis_fm == "repo_private":
             card_eff_sc = _narrow_scope_monotonic(card_eff_sc, cs.SCOPE_REPO_PRIVATE)
-        if (meta.get("private") is True) or card_vis_fm in ("private", "local_private", "internal"):
+        elif cns_privacy._is_isolated_visibility(card_vis_fm):
+            card_eff_sc = _narrow_scope_monotonic(card_eff_sc, card_vis_fm)
+        elif card_vis_fm and card_vis_fm not in ("public", "private", "local_private", "internal"):
             card_eff_sc = _narrow_scope_monotonic(card_eff_sc, cs.SCOPE_LOCAL_PRIVATE)
+        if (
+            _is_truthy_priv(meta.get("private"))
+            or _is_truthy_priv(meta.get("is_private"))
+            or card_vis_fm in ("private", "local_private", "internal")
+            or str(meta.get("stream") or "").strip().lower() == "private"
+        ):
+            card_eff_sc = _narrow_scope_monotonic(card_eff_sc, cs.SCOPE_LOCAL_PRIVATE)
+        if card_eff_sc in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
+            if cns_privacy.card_has_local_private_policy(
+                meta, root, epic_root=ep_dir, policy=policy
+            ):
+                card_eff_sc = cs.SCOPE_LOCAL_PRIVATE
+            elif card_eff_sc == cs.SCOPE_PUBLIC and cns_privacy.card_matches_private_policy(
+                card_meta=meta, policy=policy, repo_root=root
+            ):
+                card_eff_sc = cs.SCOPE_REPO_PRIVATE
     except Exception:  # noqa: BLE001 — fail closed on invalid scope tokens
         return True, rel_card_path, cs.SCOPE_LOCAL_PRIVATE
     return True, rel_card_path, card_eff_sc
@@ -2192,8 +2279,10 @@ def _compute_epic_effective_scope(
     is_policy_triage_ep: bool = False,
     eff_viewer: Any,
     mount_scope_roots: list[tuple[Path, str]],
+    configured_streams: list[dict[str, Any]] | None = None,
+    policy: dict[str, Any] | None = None,
 ) -> tuple[bool, str]:
-    """Return ``(ok, ep_eff_scope)`` narrowing EPIC.md frontmatter, mount default_scope, privacy, and sidecar.
+    """Return ``(ok, ep_eff_scope)`` narrowing EPIC.md frontmatter, stream, mount default_scope, privacy, and sidecar.
 
     Returns ``(False, SCOPE_LOCAL_PRIVATE)`` when ``EPIC.md`` is a symlink,
     non-regular file, or has invalid scope metadata; propagates
@@ -2208,6 +2297,16 @@ def _compute_epic_effective_scope(
             if _mount_root_applies(root_res, ep_res, mr):
                 ep_eff_sc = _narrow_scope_monotonic(ep_eff_sc, m_scope)
         except Exception:  # noqa: BLE001 — fail closed on invalid mount scope token
+            return False, cs.SCOPE_LOCAL_PRIVATE
+    st_ok, st_is_lp, st_scope_floor = _owning_stream_scope_for_epic(
+        root, ep_dir, configured_streams=configured_streams
+    )
+    if not st_ok:
+        return False, cs.SCOPE_LOCAL_PRIVATE
+    if st_scope_floor:
+        try:
+            ep_eff_sc = _narrow_scope_monotonic(ep_eff_sc, st_scope_floor)
+        except Exception:  # noqa: BLE001 — fail closed on invalid stream scope token
             return False, cs.SCOPE_LOCAL_PRIVATE
     if ep_sc_val is not None:
         try:
@@ -2233,10 +2332,11 @@ def _compute_epic_effective_scope(
     if isinstance(ep_fm, dict):
         try:
             ep_fm_scope = str(ep_fm.get("scope_id") or "").strip()
-            ep_vis_fm = str(ep_fm.get("visibility") or "").strip().lower()
+            raw_ep_vis = ep_fm.get("visibility")
+            ep_vis_fm = "private" if raw_ep_vis is True else str(raw_ep_vis or "").strip().lower()
             ep_fm_is_lp = (
-                (ep_fm.get("private") is True)
-                or (ep_fm.get("is_private") is True)
+                _is_truthy_priv(ep_fm.get("private"))
+                or _is_truthy_priv(ep_fm.get("is_private"))
                 or ep_vis_fm in ("private", "local_private", "internal")
             )
             ep_fm_is_rp = ep_vis_fm == "repo_private"
@@ -2244,14 +2344,30 @@ def _compute_epic_effective_scope(
                 ep_eff_sc = _narrow_scope_monotonic(ep_eff_sc, ep_fm_scope)
             if ep_fm_is_rp:
                 ep_eff_sc = _narrow_scope_monotonic(ep_eff_sc, cs.SCOPE_REPO_PRIVATE)
+            elif cns_privacy._is_isolated_visibility(ep_vis_fm):
+                ep_eff_sc = _narrow_scope_monotonic(ep_eff_sc, ep_vis_fm)
+            elif ep_vis_fm and ep_vis_fm not in ("public", "private", "local_private", "internal"):
+                ep_eff_sc = _narrow_scope_monotonic(ep_eff_sc, cs.SCOPE_LOCAL_PRIVATE)
             if ep_fm_is_lp:
                 ep_eff_sc = _narrow_scope_monotonic(ep_eff_sc, cs.SCOPE_LOCAL_PRIVATE)
         except Exception:  # noqa: BLE001 — fail closed on invalid frontmatter scope token
             return False, cs.SCOPE_LOCAL_PRIVATE
-    if is_priv_ep:
+    if is_priv_ep or st_is_lp:
         ep_eff_sc = _narrow_scope_monotonic(ep_eff_sc, cs.SCOPE_LOCAL_PRIVATE)
     elif is_policy_triage_ep and ep_eff_sc in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
         ep_eff_sc = cs.SCOPE_LOCAL_PRIVATE
+    elif isinstance(ep_fm, dict) and ep_eff_sc in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
+        try:
+            if cns_privacy.card_has_local_private_policy(
+                ep_fm, root, epic_root=ep_dir, policy=policy
+            ):
+                ep_eff_sc = cs.SCOPE_LOCAL_PRIVATE
+            elif ep_eff_sc == cs.SCOPE_PUBLIC and cns_privacy.card_matches_private_policy(
+                card_meta=ep_fm, policy=policy, repo_root=root
+            ):
+                ep_eff_sc = cs.SCOPE_REPO_PRIVATE
+        except Exception:  # noqa: BLE001 — fail closed on policy check error
+            return False, cs.SCOPE_LOCAL_PRIVATE
     return True, ep_eff_sc
 
 
@@ -2458,7 +2574,9 @@ def _collect_repo_events(
                 _record_oos_epic_card_stems(ep_dir, (ep_dir.name, ep_rel))
                 continue
             raise
-        ep_in_priv_stream = cns_privacy.is_epic_in_private_stream(root, ep_dir)
+        ep_in_priv_stream = cns_privacy.is_epic_in_private_stream(
+            root, ep_dir, configured_streams=configured_streams
+        )
         is_priv_ep = ep_is_triage or ep_in_priv_stream
         try:
             ep_sc_ok, ep_eff_sc = _compute_epic_effective_scope(
@@ -2470,6 +2588,8 @@ def _collect_repo_events(
                 is_policy_triage_ep=ep_is_triage,
                 eff_viewer=eff_viewer,
                 mount_scope_roots=mount_scope_roots,
+                configured_streams=configured_streams,
+                policy=policy,
             )
         except (cs.ArtifactLockedError, cs.ArtifactRedactedError, cs.PathEscapeError) as exc:
             if isinstance(exc, cs.PathEscapeError) or _should_skip_locked_scope(
@@ -2551,7 +2671,13 @@ def _collect_repo_events(
         for m in cards:
             mcid = str(m.get("id") or "").strip()
             c_ok, rel_cp, c_eff_sc = _card_rel_and_effective_scope(
-                root, m, ep_eff_sc, sidecar_scopes
+                root,
+                m,
+                ep_eff_sc,
+                sidecar_scopes,
+                policy=policy,
+                ep_dir=ep_dir,
+                mount_scope_roots=mount_scope_roots,
             )
             c_priv = (
                 ep_is_priv_for_vis
@@ -2914,8 +3040,24 @@ def _collect_repo_events(
                                         _probe_allowed = False
                                     else:
                                         _fm, _ = cns_privacy._split_card_front_matter(_c_path)
-                                        if isinstance(_fm, dict) and cns_privacy.card_matches_private_policy(card_meta=_fm, policy=policy, repo_root=root):
-                                            _probe_priv = True
+                                        if isinstance(_fm, dict):
+                                            _p_meta = dict(_fm)
+                                            _p_meta["_card_path"] = _c_path
+                                            _p_c_ok, _, _p_c_sc = _card_rel_and_effective_scope(
+                                                root,
+                                                _p_meta,
+                                                eff_msg_scope,
+                                                sidecar_scopes,
+                                                policy=policy,
+                                                ep_dir=_ep_d,
+                                                mount_scope_roots=mount_scope_roots,
+                                            )
+                                            if not _p_c_ok or not eff_viewer.can_see(_p_c_sc):
+                                                _probe_allowed = False
+                                            if _p_c_sc != cs.SCOPE_PUBLIC or cns_privacy.card_matches_private_policy(
+                                                card_meta=_fm, policy=policy, repo_root=root
+                                            ):
+                                                _probe_priv = True
                                 except (cs.ArtifactLockedError, cs.ArtifactRedactedError, cs.PathEscapeError):
                                     _probe_allowed = False
                                 except Exception:  # noqa: BLE001
@@ -3170,7 +3312,9 @@ def _collect_repo_cards_index(
                     out_of_scope_epic_ids.add(ep_rel)
                 continue
             raise
-        ep_in_priv_stream = cns_privacy.is_epic_in_private_stream(root, ep_dir)
+        ep_in_priv_stream = cns_privacy.is_epic_in_private_stream(
+            root, ep_dir, configured_streams=configured_streams
+        )
         is_priv_ep = ep_is_triage or ep_in_priv_stream
         try:
             ep_sc_ok, ep_eff_sc = _compute_epic_effective_scope(
@@ -3182,6 +3326,8 @@ def _collect_repo_cards_index(
                 is_policy_triage_ep=ep_is_triage,
                 eff_viewer=eff_viewer,
                 mount_scope_roots=mount_scope_roots,
+                configured_streams=configured_streams,
+                policy=policy,
             )
         except (cs.ArtifactLockedError, cs.ArtifactRedactedError, cs.PathEscapeError) as exc:
             if isinstance(exc, cs.PathEscapeError) or _should_skip_locked_scope(
@@ -3229,7 +3375,13 @@ def _collect_repo_cards_index(
         for meta in ep_cards:
             cid = str(meta.get("id") or "").strip()
             c_ok, _rel_cp, card_eff_sc = _card_rel_and_effective_scope(
-                root, meta, ep_eff_sc, sidecar_scopes
+                root,
+                meta,
+                ep_eff_sc,
+                sidecar_scopes,
+                policy=policy,
+                ep_dir=ep_dir,
+                mount_scope_roots=mount_scope_roots,
             )
             if not c_ok or (card_eff_sc != cs.SCOPE_PUBLIC and not eff_viewer.can_see(card_eff_sc)):
                 if cid:
@@ -5101,7 +5253,9 @@ def get_reflex_status(
                     ep_rel = ep_d.name
                 meta_dir = cns_config.resolve_epic_meta_dir(ep_d)
                 ep_sc_val = _epic_sidecar_scope(root, ep_d, ep_rel, sidecar_scopes)
-                ep_is_priv = cns_privacy.is_epic_in_private_stream(root, ep_d)
+                ep_is_priv = cns_privacy.is_epic_in_private_stream(
+                    root, ep_d, configured_streams=configured_streams
+                )
                 ep_names_base = (ep_d.name, ep_rel)
                 if ep_sc_val is not None and not eff_viewer.can_see(ep_sc_val):
                     out_of_scope_prefixes.add(ep_d.name)
@@ -5125,10 +5279,20 @@ def get_reflex_status(
                     raise
                 ep_names_all = tuple(dict.fromkeys([eid_pub, ep_d.name, ep_rel]))
                 ep_fm_scope = ""
+                ep_vis_fm = ""
                 ep_fm_is_lp = False
                 ep_fm_is_rp = False
+                ep_fm_dict: dict[str, Any] | None = None
                 ep_md_path = meta_dir / "EPIC.md"
-                if ep_md_path.is_file() and not ep_md_path.is_symlink():
+                if ep_md_path.is_symlink():
+                    for en in ep_names_all:
+                        if en:
+                            out_of_scope_prefixes.add(en)
+                            if exclude_private:
+                                private_prefixes.add(en)
+                    _record_work_dir_stems(ep_d, ep_names_all, mark_oos=True, mark_priv=bool(exclude_private))
+                    continue
+                if ep_md_path.is_file():
                     try:
                         ep_fm = cns_triggers._split_front_matter(ep_md_path, viewer=eff_viewer, repo_root=root)
                     except (cs.ArtifactLockedError, cs.ArtifactRedactedError, cs.PathEscapeError) as exc:
@@ -5144,31 +5308,53 @@ def get_reflex_status(
                             continue
                         raise
                     if isinstance(ep_fm, dict):
+                        ep_fm_dict = ep_fm
                         ep_fm_scope = str(ep_fm.get("scope_id") or "").strip()
-                        ep_vis_fm = str(ep_fm.get("visibility") or "").strip().lower()
-                        ep_fm_is_lp = (ep_fm.get("private") is True) or (ep_fm.get("is_private") is True) or ep_vis_fm in (
-                            "private",
-                            "local_private",
-                            "internal",
+                        raw_ep_vis = ep_fm.get("visibility")
+                        ep_vis_fm = "private" if raw_ep_vis is True else str(raw_ep_vis or "").strip().lower()
+                        ep_fm_is_lp = (
+                            _is_truthy_priv(ep_fm.get("private"))
+                            or _is_truthy_priv(ep_fm.get("is_private"))
+                            or ep_vis_fm in ("private", "local_private", "internal")
                         )
                         ep_fm_is_rp = ep_vis_fm == "repo_private"
                 ep_eff_scope = cs.SCOPE_PUBLIC
-                if not status_mnt_ok:
-                    ep_eff_scope = _narrow_scope_monotonic(ep_eff_scope, cs.SCOPE_LOCAL_PRIVATE)
-                else:
-                    for _mr, _m_scope in status_mount_roots:
-                        try:
+                try:
+                    if not status_mnt_ok:
+                        ep_eff_scope = _narrow_scope_monotonic(ep_eff_scope, cs.SCOPE_LOCAL_PRIVATE)
+                    else:
+                        for _mr, _m_scope in status_mount_roots:
                             if _mount_root_applies(status_root_res, ep_res, _mr):
                                 ep_eff_scope = _narrow_scope_monotonic(ep_eff_scope, _m_scope)
-                        except Exception:  # noqa: BLE001 — fail closed on invalid mount scope token
-                            ep_eff_scope = _narrow_scope_monotonic(ep_eff_scope, cs.SCOPE_LOCAL_PRIVATE)
-                if ep_fm_scope:
-                    ep_eff_scope = _narrow_scope_monotonic(ep_eff_scope, ep_fm_scope)
-                if ep_sc_val is not None:
-                    ep_eff_scope = _narrow_scope_monotonic(ep_eff_scope, ep_sc_val)
-                if ep_fm_is_rp:
-                    ep_eff_scope = _narrow_scope_monotonic(ep_eff_scope, cs.SCOPE_REPO_PRIVATE)
-                if ep_is_priv or ep_fm_is_lp:
+                    st_ok, st_is_lp, st_scope_floor = _owning_stream_scope_for_epic(
+                        root, ep_d, configured_streams=configured_streams
+                    )
+                    if not st_ok:
+                        ep_eff_scope = _narrow_scope_monotonic(ep_eff_scope, cs.SCOPE_LOCAL_PRIVATE)
+                    elif st_scope_floor:
+                        ep_eff_scope = _narrow_scope_monotonic(ep_eff_scope, st_scope_floor)
+                    if ep_fm_scope:
+                        ep_eff_scope = _narrow_scope_monotonic(ep_eff_scope, ep_fm_scope)
+                    if ep_sc_val is not None:
+                        ep_eff_scope = _narrow_scope_monotonic(ep_eff_scope, ep_sc_val)
+                    if ep_fm_is_rp:
+                        ep_eff_scope = _narrow_scope_monotonic(ep_eff_scope, cs.SCOPE_REPO_PRIVATE)
+                    elif cns_privacy._is_isolated_visibility(ep_vis_fm):
+                        ep_eff_scope = _narrow_scope_monotonic(ep_eff_scope, ep_vis_fm)
+                    elif ep_vis_fm and ep_vis_fm not in ("public", "private", "local_private", "internal"):
+                        ep_eff_scope = _narrow_scope_monotonic(ep_eff_scope, cs.SCOPE_LOCAL_PRIVATE)
+                    if ep_is_priv or st_is_lp or ep_fm_is_lp:
+                        ep_eff_scope = _narrow_scope_monotonic(ep_eff_scope, cs.SCOPE_LOCAL_PRIVATE)
+                    if ep_fm_dict is not None and ep_eff_scope in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
+                        if cns_privacy.card_has_local_private_policy(
+                            ep_fm_dict, root, epic_root=ep_d, policy=policy
+                        ):
+                            ep_eff_scope = cs.SCOPE_LOCAL_PRIVATE
+                        elif ep_eff_scope == cs.SCOPE_PUBLIC and cns_privacy.card_matches_private_policy(
+                            card_meta=ep_fm_dict, policy=policy, repo_root=root
+                        ):
+                            ep_eff_scope = cs.SCOPE_REPO_PRIVATE
+                except Exception:  # noqa: BLE001 — fail closed on invalid scope/visibility token
                     ep_eff_scope = _narrow_scope_monotonic(ep_eff_scope, cs.SCOPE_LOCAL_PRIVATE)
                 ep_oos = bool(not eff_viewer.can_see(ep_eff_scope))
                 if ep_oos:
@@ -5246,17 +5432,43 @@ def get_reflex_status(
                     cid_val = str(meta.get("id") or cid_stem).strip() or cid_stem
                     cids_both = tuple(dict.fromkeys([cid_val, cid_stem]))
                     card_fm_scope = str(meta.get("scope_id") or "").strip()
-                    card_vis_fm = str(meta.get("visibility") or "").strip().lower()
-                    card_is_lp = (meta.get("private") is True) or card_vis_fm in ("private", "local_private", "internal")
+                    raw_card_vis = meta.get("visibility")
+                    card_vis_fm = "private" if raw_card_vis is True else str(raw_card_vis or "").strip().lower()
+                    card_is_lp = (
+                        _is_truthy_priv(meta.get("private"))
+                        or _is_truthy_priv(meta.get("is_private"))
+                        or card_vis_fm in ("private", "local_private", "internal")
+                        or str(meta.get("stream") or "").strip().lower() == "private"
+                    )
                     card_is_rp = card_vis_fm == "repo_private"
                     card_eff_scope = ep_eff_scope
-                    if card_fm_scope:
-                        card_eff_scope = _narrow_scope_monotonic(card_eff_scope, card_fm_scope)
-                    if c_sc_val is not None:
-                        card_eff_scope = _narrow_scope_monotonic(card_eff_scope, c_sc_val)
-                    if card_is_rp:
-                        card_eff_scope = _narrow_scope_monotonic(card_eff_scope, cs.SCOPE_REPO_PRIVATE)
-                    if card_is_lp:
+                    try:
+                        if status_mnt_ok:
+                            for _mr, _m_scope in status_mount_roots:
+                                if _mount_root_applies(status_root_res, cf_res, _mr):
+                                    card_eff_scope = _narrow_scope_monotonic(card_eff_scope, _m_scope)
+                        if card_fm_scope:
+                            card_eff_scope = _narrow_scope_monotonic(card_eff_scope, card_fm_scope)
+                        if c_sc_val is not None:
+                            card_eff_scope = _narrow_scope_monotonic(card_eff_scope, c_sc_val)
+                        if card_is_rp:
+                            card_eff_scope = _narrow_scope_monotonic(card_eff_scope, cs.SCOPE_REPO_PRIVATE)
+                        elif cns_privacy._is_isolated_visibility(card_vis_fm):
+                            card_eff_scope = _narrow_scope_monotonic(card_eff_scope, card_vis_fm)
+                        elif card_vis_fm and card_vis_fm not in ("public", "private", "local_private", "internal"):
+                            card_eff_scope = _narrow_scope_monotonic(card_eff_scope, cs.SCOPE_LOCAL_PRIVATE)
+                        if card_is_lp:
+                            card_eff_scope = _narrow_scope_monotonic(card_eff_scope, cs.SCOPE_LOCAL_PRIVATE)
+                        if card_eff_scope in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
+                            if cns_privacy.card_has_local_private_policy(
+                                meta, root, epic_root=ep_d, policy=policy
+                            ):
+                                card_eff_scope = cs.SCOPE_LOCAL_PRIVATE
+                            elif card_eff_scope == cs.SCOPE_PUBLIC and cns_privacy.card_matches_private_policy(
+                                card_meta=meta, policy=policy, repo_root=root
+                            ):
+                                card_eff_scope = cs.SCOPE_REPO_PRIVATE
+                    except Exception:  # noqa: BLE001 — fail closed on invalid scope/visibility token
                         card_eff_scope = _narrow_scope_monotonic(card_eff_scope, cs.SCOPE_LOCAL_PRIVATE)
                     card_oos = bool(not eff_viewer.can_see(card_eff_scope))
                     if card_oos:
@@ -5278,6 +5490,7 @@ def get_reflex_status(
                     if exclude_private:
                         card_priv = bool(
                             ep_is_priv
+                            or card_eff_scope != cs.SCOPE_PUBLIC
                             or cns_privacy.card_matches_private_policy(card_meta=meta, policy=policy, repo_root=root)
                             or (c_sc_val is not None and c_sc_val != "public")
                             or (card_fm_scope and card_fm_scope != "public")
