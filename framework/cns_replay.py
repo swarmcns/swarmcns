@@ -96,6 +96,16 @@ _KIND_SORT_ORDER: dict[str, int] = {
 }
 
 
+_SCOPE_CONFLICT = "__cns_scope_conflict__"
+
+
+def _viewer_can_see_scope(viewer: Any, scope_id: str | None) -> bool:
+    """Return False for ``None`` or ``_SCOPE_CONFLICT``; never expose boundary conflicts."""
+    if not scope_id or scope_id == _SCOPE_CONFLICT:
+        return False
+    return bool(viewer.can_see(scope_id))
+
+
 def evaluate_replay_export_filter(
     stream_visibility: str,
     event_class: str,
@@ -128,6 +138,8 @@ def evaluate_replay_export_filter(
     if viewer is not None or scope_id is not None:
         import cns_storage  # local import keeps replay zero-overhead
 
+        if scope_id is not None and str(scope_id).strip() == _SCOPE_CONFLICT:
+            return "strip_event"
         eff_scope = (
             cns_storage.normalize_scope_id(str(scope_id).strip())
             if scope_id is not None and str(scope_id).strip()
@@ -138,7 +150,7 @@ def evaluate_replay_export_filter(
             if viewer is not None
             else cns_storage.ViewerContext.for_static_export()
         )
-        if not eff_viewer.can_see(eff_scope):
+        if not _viewer_can_see_scope(eff_viewer, eff_scope):
             return "strip_event"
 
     if stream_visibility != "public":
@@ -948,15 +960,15 @@ def compile_replay_bundle(
         elif st_is_rp and ep_scope_id == "public":
             ep_scope_id = "repo_private"
         if st_is_iso:
-            ep_scope_id = _cs_git_rp._more_restrictive_scope(ep_scope_id, st_vis_norm)
+            ep_scope_id = _cs_git_rp._clamp_boundary_scope(ep_scope_id, st_vis_norm)
         elif st_vis_norm and st_vis_norm not in ("public", "repo_private", "tracked", "private", "local_private"):
-            ep_scope_id = _cs_git_rp._more_restrictive_scope(ep_scope_id, "local_private")
+            ep_scope_id = _cs_git_rp._clamp_boundary_scope(ep_scope_id, "local_private")
         if st_scope_raw and st_scope_raw.lower() != "public":
-            ep_scope_id = _cs_git_rp._more_restrictive_scope(ep_scope_id, st_scope_raw)
+            ep_scope_id = _cs_git_rp._clamp_boundary_scope(ep_scope_id, st_scope_raw)
         if st_is_lp:
-            ep_scope_id = _cs_git_rp._more_restrictive_scope(ep_scope_id, "local_private")
+            ep_scope_id = _cs_git_rp._clamp_boundary_scope(ep_scope_id, "local_private")
         if not sc_ok:
-            ep_scope_id = _cs_git_rp._more_restrictive_scope(ep_scope_id, "local_private")
+            ep_scope_id = _cs_git_rp._clamp_boundary_scope(ep_scope_id, "local_private")
         elif sidecar_map:
             for ep_sc_cand in (cns_config.resolve_epic_meta_dir(ep_dir) / "EPIC.md", ep_dir):
                 try:
@@ -966,10 +978,10 @@ def compile_replay_bundle(
                             sidecar_map, ep_sc_res.relative_to(resolved_root).as_posix()
                         )
                         if ep_sc_val:
-                            ep_scope_id = _cs_git_rp._more_restrictive_scope(ep_scope_id, ep_sc_val)
+                            ep_scope_id = _cs_git_rp._clamp_boundary_scope(ep_scope_id, ep_sc_val)
                 except OSError:
-                    ep_scope_id = _cs_git_rp._more_restrictive_scope(ep_scope_id, "local_private")
-        if evaluate_replay_export_filter(
+                    ep_scope_id = _cs_git_rp._clamp_boundary_scope(ep_scope_id, "local_private")
+        if ep_scope_id == _SCOPE_CONFLICT or evaluate_replay_export_filter(
             ep_vis, "card_transition", ep_mod_t, bool(include_cost), viewer=eff_viewer, scope_id=ep_scope_id
         ) != "include_event":
             excluded_epic_ids.add(ep_id)
@@ -1037,7 +1049,7 @@ def compile_replay_bundle(
                 is_private=c_is_lp,
             )
             if c_attr_scope and card.meta.get("scope_id"):
-                c_scope_id = _cs_git_rp._more_restrictive_scope(
+                c_scope_id = _cs_git_rp._clamp_boundary_scope(
                     c_scope_id,
                     streams._derive_item_scope_id(
                         explicit_scope=card.meta.get("scope_id"),
@@ -1046,7 +1058,7 @@ def compile_replay_bundle(
                     ),
                 )
             if not sc_ok:
-                c_scope_id = _cs_git_rp._more_restrictive_scope(c_scope_id, "local_private")
+                c_scope_id = _cs_git_rp._clamp_boundary_scope(c_scope_id, "local_private")
             elif sidecar_map:
                 try:
                     cp_res = cpath.resolve()
@@ -1055,14 +1067,14 @@ def compile_replay_bundle(
                             sidecar_map, cp_res.relative_to(resolved_root).as_posix()
                         )
                         if c_sc_val:
-                            c_scope_id = _cs_git_rp._more_restrictive_scope(c_scope_id, c_sc_val)
+                            c_scope_id = _cs_git_rp._clamp_boundary_scope(c_scope_id, c_sc_val)
                 except OSError:
-                    c_scope_id = _cs_git_rp._more_restrictive_scope(c_scope_id, "local_private")
+                    c_scope_id = _cs_git_rp._clamp_boundary_scope(c_scope_id, "local_private")
             if c_is_lp and c_scope_id in ("public", "repo_private"):
                 c_scope_id = "local_private"
-            c_scope_id = _cs_git_rp._more_restrictive_scope(ep_scope_id, c_scope_id)
+            c_scope_id = _cs_git_rp._clamp_boundary_scope(ep_scope_id, c_scope_id)
 
-            if evaluate_replay_export_filter(
+            if c_scope_id == _SCOPE_CONFLICT or evaluate_replay_export_filter(
                 c_stream_vis, "card_transition", c_mod_t, bool(include_cost), viewer=eff_viewer, scope_id=c_scope_id
             ) != "include_event":
                 excluded_card_uids.add(uid)

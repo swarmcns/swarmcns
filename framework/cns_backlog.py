@@ -949,6 +949,16 @@ def _resolve_owning_stream_scope(
     return st_is_lp, st_is_rp, st_vis_norm, st_scope_raw
 
 
+_SCOPE_CONFLICT = "__cns_scope_conflict__"
+
+
+def _viewer_can_see_scope(viewer: Any, scope_id: str | None) -> bool:
+    """Return False for ``None`` or ``_SCOPE_CONFLICT``; never expose boundary conflicts."""
+    if not scope_id or scope_id == _SCOPE_CONFLICT:
+        return False
+    return bool(viewer.can_see(scope_id))
+
+
 def _resolve_epic_effective_scope(
     epic: Any,
     ep_meta: dict[str, Any],
@@ -1009,14 +1019,14 @@ def _resolve_epic_effective_scope(
         except ImportError:  # pragma: no cover - package-relative fallback
             from . import cns_storage_git as _cs_git_bl
         if st_is_iso:
-            ep_scope = _cs_git_bl._more_restrictive_scope(ep_scope, st_vis_norm)
+            ep_scope = _cs_git_bl._clamp_boundary_scope(ep_scope, st_vis_norm)
         elif st_vis_norm and st_vis_norm not in ("public", "repo_private", "tracked", "private", "local_private"):
-            ep_scope = _cs_git_bl._more_restrictive_scope(ep_scope, "local_private")
+            ep_scope = _cs_git_bl._clamp_boundary_scope(ep_scope, "local_private")
         if st_scope_raw and st_scope_raw != "public":
-            ep_scope = _cs_git_bl._more_restrictive_scope(ep_scope, st_scope_raw)
+            ep_scope = _cs_git_bl._clamp_boundary_scope(ep_scope, st_scope_raw)
         if st_is_lp:
-            ep_scope = _cs_git_bl._more_restrictive_scope(ep_scope, "local_private")
-        if ep_scope == "local_private":
+            ep_scope = _cs_git_bl._clamp_boundary_scope(ep_scope, "local_private")
+        if ep_scope in ("local_private", _SCOPE_CONFLICT):
             ep_is_priv = True
     if ep_scope in ("public", "repo_private") and ep_meta:
         try:
@@ -1466,7 +1476,7 @@ def audit_backlog_reconciliation(
             configured_streams=configured_streams,
             streams_mod=_streams_bl,
         )
-        if not eff_viewer.can_see(ep_scope_id):
+        if not _viewer_can_see_scope(eff_viewer, ep_scope_id):
             continue
         epics.append(ep)
         epic_status_by_id[ep.name] = _read_epic_status(ep, em)
@@ -1497,7 +1507,7 @@ def audit_backlog_reconciliation(
                     c_scope_id = ep_scope_id
                 elif c_scope_id == "repo_private" and ep_scope_id not in ("public", "repo_private"):
                     c_scope_id = ep_scope_id
-                if not eff_viewer.can_see(c_scope_id):
+                if not _viewer_can_see_scope(eff_viewer, c_scope_id):
                     continue
             filtered_cards[cid] = c
             if c.error:
@@ -1852,7 +1862,7 @@ def classify_next_batch_tier(
             explicit_scope=scope_id,
             is_private=bool(is_private),
         )
-        if not eff_viewer.can_see(eff_scope):
+        if not _viewer_can_see_scope(eff_viewer, eff_scope):
             return {
                 "allowed": False,
                 "tier": "filtered_private",
@@ -2324,7 +2334,7 @@ def build_next_batch_audit(
         )
         if eff_exclude_private and ep_is_priv:
             continue
-        if not eff_viewer.can_see(ep_scope):
+        if not _viewer_can_see_scope(eff_viewer, ep_scope):
             continue
         ep_status = str(ep_meta.get("status") or "").strip().lower()
         ep_kind = str(ep_meta.get("kind") or "").strip().lower()
@@ -2380,7 +2390,7 @@ def build_next_batch_audit(
                 c_scope = ep_scope
             elif c_scope == "repo_private" and ep_scope not in ("public", "repo_private"):
                 c_scope = ep_scope
-            if not eff_viewer.can_see(c_scope):
+            if not _viewer_can_see_scope(eff_viewer, c_scope):
                 locked_card_count += 1
                 continue
             if exclude_private and c_is_priv:

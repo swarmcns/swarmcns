@@ -7889,9 +7889,19 @@ def _load_merged_sidecar_scope_map(
             norm_v = cs_git_mod.normalize_scope_id(v)
             prev = merged.get(clean_k)
             merged[clean_k] = (
-                cs_git_mod._more_restrictive_scope(prev, norm_v) if prev is not None else norm_v
+                cs_git_mod._clamp_boundary_scope(prev, norm_v) if prev is not None else norm_v
             )
     return merged, True
+
+
+_SCOPE_CONFLICT = "__cns_scope_conflict__"
+
+
+def _viewer_can_see_scope(viewer: Any, scope_id: str | None) -> bool:
+    """Return False for ``None`` or ``_SCOPE_CONFLICT``; never expose boundary conflicts."""
+    if not scope_id or scope_id == _SCOPE_CONFLICT:
+        return False
+    return bool(viewer.can_see(scope_id))
 
 
 def _filter_quarantined_cards_for_viewer(
@@ -8054,14 +8064,14 @@ def _filter_quarantined_cards_for_viewer(
                 if st_vis in ("repo_private", "tracked") and ep_sc == cs.SCOPE_PUBLIC:
                     ep_sc = cs.SCOPE_REPO_PRIVATE
                 if st_is_iso:
-                    ep_sc = _cs_git_q._more_restrictive_scope(ep_sc, st_vis)
+                    ep_sc = _cs_git_q._clamp_boundary_scope(ep_sc, st_vis)
                 elif st_vis and st_vis not in ("public", "repo_private", "tracked", "private", "local_private"):
-                    ep_sc = _cs_git_q._more_restrictive_scope(ep_sc, cs.SCOPE_LOCAL_PRIVATE)
+                    ep_sc = _cs_git_q._clamp_boundary_scope(ep_sc, cs.SCOPE_LOCAL_PRIVATE)
                 if st_scope_raw and st_scope_raw.lower() != "public":
-                    ep_sc = _cs_git_q._more_restrictive_scope(ep_sc, st_scope_raw)
+                    ep_sc = _cs_git_q._clamp_boundary_scope(ep_sc, st_scope_raw)
                 if st_is_lp:
-                    ep_sc = _cs_git_q._more_restrictive_scope(ep_sc, cs.SCOPE_LOCAL_PRIVATE)
-                if ep_sc == cs.SCOPE_LOCAL_PRIVATE:
+                    ep_sc = _cs_git_q._clamp_boundary_scope(ep_sc, cs.SCOPE_LOCAL_PRIVATE)
+                if ep_sc in (cs.SCOPE_LOCAL_PRIVATE, _SCOPE_CONFLICT):
                     ep_is_priv = True
                 if ep_sc in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE) and ep_meta:
                     try:
@@ -8078,7 +8088,7 @@ def _filter_quarantined_cards_for_viewer(
                         ep_is_priv = True
                 ep_scopes_by_viewer[ep_ck] = (ep_is_priv, ep_sc)
         ep_is_lp, ep_scope = ep_scopes_by_viewer[ep_ck]
-        if not eff_viewer.can_see(ep_scope):
+        if not _viewer_can_see_scope(eff_viewer, ep_scope):
             continue
         if ep_ck not in cards_by_viewer_ep:
             try:
@@ -8114,7 +8124,7 @@ def _filter_quarantined_cards_for_viewer(
             is_private=c_is_lp,
         )
         if c_attr_scope and c_meta.get("scope_id"):
-            c_scope = _cs_git_q._more_restrictive_scope(
+            c_scope = _cs_git_q._clamp_boundary_scope(
                 c_scope,
                 _streams_q._derive_item_scope_id(
                     explicit_scope=c_meta.get("scope_id"),
@@ -8135,19 +8145,17 @@ def _filter_quarantined_cards_for_viewer(
                     elif "/_eos/" in rel_cp:
                         alt_val = sidecar_map.get(rel_cp.replace("/_eos/", "/_cns/", 1))
                     if sc_val:
-                        c_scope = _cs_git_q._more_restrictive_scope(
-                            c_scope, _cs_git_q.normalize_scope_id(sc_val)
-                        )
+                        norm_sc = _SCOPE_CONFLICT if sc_val == _SCOPE_CONFLICT else _cs_git_q.normalize_scope_id(sc_val)
+                        c_scope = _cs_git_q._clamp_boundary_scope(c_scope, norm_sc)
                     if alt_val:
-                        c_scope = _cs_git_q._more_restrictive_scope(
-                            c_scope, _cs_git_q.normalize_scope_id(alt_val)
-                        )
+                        norm_alt = _SCOPE_CONFLICT if alt_val == _SCOPE_CONFLICT else _cs_git_q.normalize_scope_id(alt_val)
+                        c_scope = _cs_git_q._clamp_boundary_scope(c_scope, norm_alt)
             except Exception:  # noqa: BLE001
                 continue
         if c_matches_pol and c_scope == cs.SCOPE_PUBLIC:
             c_scope = cs.SCOPE_LOCAL_PRIVATE if c_is_lp else cs.SCOPE_REPO_PRIVATE
-        c_scope = _cs_git_q._more_restrictive_scope(ep_scope, c_scope)
-        if not eff_viewer.can_see(c_scope):
+        c_scope = _cs_git_q._clamp_boundary_scope(ep_scope, c_scope)
+        if not _viewer_can_see_scope(eff_viewer, c_scope):
             continue
         kept.append(uid)
     return kept

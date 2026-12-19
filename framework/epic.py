@@ -2464,8 +2464,11 @@ def _storage_spi() -> Any:
 
 
 def _clamp_monotonic_scope(a: str, b: str, *, cs_mod: Any, csg_mod: Any) -> str:
-    """Monotonic scope floor: local_private > isolated > repo_private > public; conflicting isolated -> local_private."""
-    return csg_mod._more_restrictive_scope(
+    """Monotonic cross-boundary scope clamp: conflicting isolated/local_private pairs yield ``_SCOPE_CONFLICT``."""
+    _conflict = getattr(csg_mod, "_SCOPE_CONFLICT", "__cns_scope_conflict__")
+    if a == _conflict or b == _conflict:
+        return _conflict
+    return csg_mod._clamp_boundary_scope(
         cs_mod.normalize_scope_id(a),
         cs_mod.normalize_scope_id(b),
     )
@@ -2593,8 +2596,9 @@ def _infer_epic_and_stream_scope_floor(
 
     def _clamp_from_read_result(epic_md_key: str, res: Any) -> bool:
         nonlocal eff
+        _conflict = getattr(csg_mod, "_SCOPE_CONFLICT", "__cns_scope_conflict__")
         if isinstance(res, (cs_mod.Locked, cs_mod.Redacted)):
-            sc = getattr(res, "scope_id", None) or cs_mod.SCOPE_LOCAL_PRIVATE
+            sc = _conflict if getattr(res, "reason", None) == "scope_conflict" else (getattr(res, "scope_id", None) or cs_mod.SCOPE_LOCAL_PRIVATE)
             eff = _clamp_monotonic_scope(eff, sc, cs_mod=cs_mod, csg_mod=csg_mod)
             return True
         if isinstance(res, cs_mod.Readable):
@@ -2627,7 +2631,8 @@ def _infer_epic_and_stream_scope_floor(
                     except cs_mod.ArtifactNotFoundError:
                         pass
                     except (cs_mod.ArtifactLockedError, cs_mod.ArtifactRedactedError) as exc:
-                        sc = getattr(exc, "scope_id", None) or cs_mod.SCOPE_LOCAL_PRIVATE
+                        _conflict = getattr(csg_mod, "_SCOPE_CONFLICT", "__cns_scope_conflict__")
+                        sc = _conflict if getattr(exc, "reason", None) == "scope_conflict" else (getattr(exc, "scope_id", None) or cs_mod.SCOPE_LOCAL_PRIVATE)
                         eff = _clamp_monotonic_scope(eff, sc, cs_mod=cs_mod, csg_mod=csg_mod)
                         found_in_provider = True
                         found_here = True
@@ -2637,8 +2642,8 @@ def _infer_epic_and_stream_scope_floor(
                         if _clamp_from_read_result(epic_md_key, res):
                             found_in_provider = True
                             found_here = True
-                    if eff == cs_mod.SCOPE_LOCAL_PRIVATE:
-                        return cs_mod.SCOPE_LOCAL_PRIVATE
+                    if eff in (cs_mod.SCOPE_LOCAL_PRIVATE, getattr(csg_mod, "_SCOPE_CONFLICT", "__cns_scope_conflict__")):
+                        return eff
 
                 if eff_root is not None and (provider is None or is_non_posix or not found_in_provider):
                     cand_md = eff_root / epic_md_key
@@ -2662,7 +2667,8 @@ def _infer_epic_and_stream_scope_floor(
                         except cs_mod.ArtifactNotFoundError:
                             pass
                         except (cs_mod.ArtifactLockedError, cs_mod.ArtifactRedactedError) as exc:
-                            sc = getattr(exc, "scope_id", None) or cs_mod.SCOPE_LOCAL_PRIVATE
+                            _conflict = getattr(csg_mod, "_SCOPE_CONFLICT", "__cns_scope_conflict__")
+                            sc = _conflict if getattr(exc, "reason", None) == "scope_conflict" else (getattr(exc, "scope_id", None) or cs_mod.SCOPE_LOCAL_PRIVATE)
                             eff = _clamp_monotonic_scope(eff, sc, cs_mod=cs_mod, csg_mod=csg_mod)
                             found_here = True
                         except (cs_mod.PathEscapeError, OSError):
@@ -2670,8 +2676,8 @@ def _infer_epic_and_stream_scope_floor(
                         else:
                             if _clamp_from_read_result(epic_md_key, disk_res):
                                 found_here = True
-                        if eff == cs_mod.SCOPE_LOCAL_PRIVATE:
-                            return cs_mod.SCOPE_LOCAL_PRIVATE
+                        if eff in (cs_mod.SCOPE_LOCAL_PRIVATE, getattr(csg_mod, "_SCOPE_CONFLICT", "__cns_scope_conflict__")):
+                            return eff
             if found_here:
                 epic_dir_rel = anc_rel
                 break
@@ -2692,14 +2698,15 @@ def _infer_epic_and_stream_scope_floor(
                 except cs_mod.ArtifactNotFoundError:
                     pass
                 except (cs_mod.ArtifactLockedError, cs_mod.ArtifactRedactedError) as exc:
-                    sc = getattr(exc, "scope_id", None) or cs_mod.SCOPE_LOCAL_PRIVATE
+                    _conflict = getattr(csg_mod, "_SCOPE_CONFLICT", "__cns_scope_conflict__")
+                    sc = _conflict if getattr(exc, "reason", None) == "scope_conflict" else (getattr(exc, "scope_id", None) or cs_mod.SCOPE_LOCAL_PRIVATE)
                     eff = _clamp_monotonic_scope(eff, sc, cs_mod=cs_mod, csg_mod=csg_mod)
                 except (cs_mod.PathEscapeError, OSError):
                     return cs_mod.SCOPE_LOCAL_PRIVATE
                 else:
                     _clamp_from_read_result("EPIC.md", disk_res)
-                if eff == cs_mod.SCOPE_LOCAL_PRIVATE:
-                    return cs_mod.SCOPE_LOCAL_PRIVATE
+                if eff in (cs_mod.SCOPE_LOCAL_PRIVATE, getattr(csg_mod, "_SCOPE_CONFLICT", "__cns_scope_conflict__")):
+                    return eff
 
     if eff_root is None:
         return eff
@@ -2754,8 +2761,8 @@ def _infer_epic_and_stream_scope_floor(
                         cs_mod=cs_mod,
                         csg_mod=csg_mod,
                     )
-                    if eff == cs_mod.SCOPE_LOCAL_PRIVATE:
-                        return cs_mod.SCOPE_LOCAL_PRIVATE
+                    if eff in (cs_mod.SCOPE_LOCAL_PRIVATE, getattr(csg_mod, "_SCOPE_CONFLICT", "__cns_scope_conflict__")):
+                        return eff
         except Exception:
             return cs_mod.SCOPE_LOCAL_PRIVATE
 
@@ -2849,7 +2856,8 @@ def _default_scope_for_store_write(
         except cs.ArtifactNotFoundError:
             st = None
         except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
-            sc = getattr(exc, "scope_id", None) or cs.SCOPE_LOCAL_PRIVATE
+            _conflict = getattr(_csg, "_SCOPE_CONFLICT", "__cns_scope_conflict__")
+            sc = _conflict if getattr(exc, "reason", None) == "scope_conflict" else (getattr(exc, "scope_id", None) or cs.SCOPE_LOCAL_PRIVATE)
             eff = _clamp_monotonic_scope(eff, sc, cs_mod=cs, csg_mod=_csg)
             st = None
         except (cs.PathEscapeError, OSError):
@@ -2858,6 +2866,11 @@ def _default_scope_for_store_write(
             existing_scope = getattr(st, "scope_id", None)
             if existing_scope:
                 eff = _clamp_monotonic_scope(eff, existing_scope, cs_mod=cs, csg_mod=_csg)
+        _conflict = getattr(_csg, "_SCOPE_CONFLICT", "__cns_scope_conflict__")
+        if eff == _conflict:
+            raise cs.ScopeViolationError(
+                f"Conflicting boundary scope for {logical_key!r}; refusing write until scope conflict is resolved."
+            )
         if eff == cs.SCOPE_LOCAL_PRIVATE:
             return eff
     # (4) Enclosing EPIC.md frontmatter and configured owning stream visibility.
@@ -2869,6 +2882,11 @@ def _default_scope_for_store_write(
         repo_root=repo_root,
     )
     eff = _clamp_monotonic_scope(eff, floor_scope, cs_mod=cs, csg_mod=_csg)
+    _conflict = getattr(_csg, "_SCOPE_CONFLICT", "__cns_scope_conflict__")
+    if eff == _conflict:
+        raise cs.ScopeViolationError(
+            f"Conflicting boundary scope for {logical_key!r}; refusing write until scope conflict is resolved."
+        )
     return eff
 
 
@@ -8856,7 +8874,7 @@ def _effective_claim_card_scope(
             cs_mod=cs,
             csg_mod=_csg,
         )
-        if eff == cs.SCOPE_LOCAL_PRIVATE:
+        if eff in (cs.SCOPE_LOCAL_PRIVATE, getattr(_csg, "_SCOPE_CONFLICT", "__cns_scope_conflict__")):
             return eff
         eff = _clamp_monotonic_scope(
             eff,
@@ -8864,7 +8882,7 @@ def _effective_claim_card_scope(
             cs_mod=cs,
             csg_mod=_csg,
         )
-        if eff == cs.SCOPE_LOCAL_PRIVATE:
+        if eff in (cs.SCOPE_LOCAL_PRIVATE, getattr(_csg, "_SCOPE_CONFLICT", "__cns_scope_conflict__")):
             return eff
     if card_obj is not None:
         if getattr(card_obj, "read_state", "readable") in ("locked", "redacted") or card_obj.error:
@@ -8877,7 +8895,7 @@ def _effective_claim_card_scope(
                 cs_mod=cs,
                 csg_mod=_csg,
             )
-            if eff == cs.SCOPE_LOCAL_PRIVATE:
+            if eff in (cs.SCOPE_LOCAL_PRIVATE, getattr(_csg, "_SCOPE_CONFLICT", "__cns_scope_conflict__")):
                 return eff
         card_stream = card_obj.opt("stream")
         if card_stream and rr_res is not None:
@@ -8908,9 +8926,11 @@ def _effective_claim_card_scope(
                 )
                 disk_res = posix_store.read(posix_ref, viewer=cs.ViewerContext.local_cli())
                 if isinstance(disk_res, (cs.Locked, cs.Redacted)):
+                    _conflict = getattr(_csg, "_SCOPE_CONFLICT", "__cns_scope_conflict__")
+                    sc_d = _conflict if getattr(disk_res, "reason", None) == "scope_conflict" else (getattr(disk_res, "scope_id", None) or cs.SCOPE_LOCAL_PRIVATE)
                     return _clamp_monotonic_scope(
                         eff,
-                        getattr(disk_res, "scope_id", None) or cs.SCOPE_LOCAL_PRIVATE,
+                        sc_d,
                         cs_mod=cs,
                         csg_mod=_csg,
                     )
@@ -8922,9 +8942,11 @@ def _effective_claim_card_scope(
                     if fm_sc is not None:
                         eff = _clamp_monotonic_scope(eff, fm_sc, cs_mod=cs, csg_mod=_csg)
         except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+            _conflict = getattr(_csg, "_SCOPE_CONFLICT", "__cns_scope_conflict__")
+            sc_e = _conflict if getattr(exc, "reason", None) == "scope_conflict" else (getattr(exc, "scope_id", None) or cs.SCOPE_LOCAL_PRIVATE)
             return _clamp_monotonic_scope(
                 eff,
-                getattr(exc, "scope_id", None) or cs.SCOPE_LOCAL_PRIVATE,
+                sc_e,
                 cs_mod=cs,
                 csg_mod=_csg,
             )
@@ -8985,6 +9007,8 @@ def _can_disclose_overlap_card(
 ) -> bool:
     """Return True only when PRIV-06 and viewer scope allow disclosing ``other_scope`` to ``claiming_scope``."""
     cs = _storage_spi()
+    if claiming_scope == "__cns_scope_conflict__" or other_scope == "__cns_scope_conflict__":
+        return False
     claim_sc = cs.normalize_scope_id(claiming_scope)
     other_sc = cs.normalize_scope_id(other_scope)
     if viewer is not None and not viewer.can_see(other_sc):

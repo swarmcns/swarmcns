@@ -306,16 +306,16 @@ def test_r34_1_part2_cns_site_isolated_stream_and_no_epic_widening(tmp_path: Pat
 
     site_src = inspect.getsource(cns_site.create_live_server)
     assert "st_is_iso = cns_privacy._is_isolated_visibility(st_vis)" in site_src
-    assert "st_scope = _site_storage_git._more_restrictive_scope(st_scope, st_vis)" in site_src
+    assert "st_scope = _site_storage_git._clamp_boundary_scope(st_scope, st_vis)" in site_src
 
-    # Conflicting stream fails closed to local_private in _resolve_epic_stream_scope
+    # Conflicting stream fails closed to _SCOPE_CONFLICT in _resolve_epic_stream_scope
     repo_c, ep_c, _, _, _ = _make_iso_repo(
         tmp_path / "conflict",
         stream_extra_yaml="    scope_id: mount:other\n",
     )
     assert cns_site._resolve_epic_stream_scope(repo_c, ep_c, {"visibility": "public"}) == (
         True,
-        "local_private",
+        cns_storage_git._SCOPE_CONFLICT,
     )
 
 
@@ -336,12 +336,12 @@ def test_r34_1_part3_epic_and_blueprints_stream_floor_and_store_write(tmp_path: 
         {"visibility": "mount:vault", "scope_id": "mount:other", "private": False},
         cs_mod=cs,
         csg_mod=csg,
-    ) == "local_private"
+    ) == csg._SCOPE_CONFLICT
     assert epic._stream_entry_scope_floor(
         {"visibility": "mount:vault", "private": True},
         cs_mod=cs,
         csg_mod=csg,
-    ) == "local_private"
+    ) == csg._SCOPE_CONFLICT
 
     repo, _ep_dir, _card_p, _spec_p, _ledger_p = _make_iso_repo(
         tmp_path,
@@ -354,8 +354,10 @@ def test_r34_1_part3_epic_and_blueprints_stream_floor_and_store_write(tmp_path: 
         tmp_path / "conflict",
         stream_extra_yaml="    scope_id: mount:other\n",
     )
-    assert epic._default_scope_for_store_write("notes/vault/NEW.md", repo_root=repo_c) == "local_private"
-    assert epic._default_scope_for_store_write("specs/EPIC_030_STI/_cns/EPIC.md", repo_root=repo_c) == "local_private"
+    with pytest.raises(cs.ScopeViolationError):
+        epic._default_scope_for_store_write("notes/vault/NEW.md", repo_root=repo_c)
+    with pytest.raises(cs.ScopeViolationError):
+        epic._default_scope_for_store_write("specs/EPIC_030_STI/_cns/EPIC.md", repo_root=repo_c)
 
     # Verify non-POSIX stream loader in epic.py and cns_blueprints.py checks _is_isolated_visibility
     import inspect
