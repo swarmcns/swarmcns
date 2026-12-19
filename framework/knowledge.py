@@ -511,6 +511,82 @@ def _narrow_epic_scope_with_sidecar(
     return eff_scope
 
 
+def _load_mount_scope_roots(root: Path) -> tuple[bool, list[tuple[Path, str]]]:
+    """Return ``(ok, [(resolved_mount_root, default_scope), ...])`` for non-public configured mounts.
+
+    Skips implicit unconfigured default-mount ``repo_private`` so unconfigured repos
+    incur near-zero overhead. Fails closed ``(False, [])`` on invalid mount/scope config.
+    """
+    try:
+        cfg_doc = cns_config.load_repo_config(repo_root=root)
+    except Exception:  # noqa: BLE001 — fail closed on unreadable/corrupt repo config
+        return False, []
+    if not isinstance(cfg_doc, Mapping):
+        return True, []
+    storage_cfg = cfg_doc.get("storage")
+    if not isinstance(storage_cfg, Mapping):
+        return True, []
+    try:
+        import cns_storage as _cs_st
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as _cs_st  # type: ignore[no-redef]
+    out: list[tuple[Path, str]] = []
+    raw_def_sc = str(storage_cfg.get("default_scope") or "").strip()
+    if raw_def_sc:
+        try:
+            norm_def_sc = _cs_st.validate_scope_id(raw_def_sc)
+        except Exception:  # noqa: BLE001
+            return False, []
+        if norm_def_sc != _cs_st.SCOPE_PUBLIC:
+            out.append((root, norm_def_sc))
+    if not storage_cfg.get("mounts"):
+        return True, out
+    try:
+        mounts_cfg = cns_config.load_storage_mounts_config(cfg_doc, repo_root=root)
+    except Exception:  # noqa: BLE001 — fail closed on invalid storage.mounts config
+        return False, []
+    for mspec in mounts_cfg.values():
+        if not isinstance(mspec, Mapping):
+            continue
+        raw_ms = str(mspec.get("default_scope") or "").strip()
+        if not raw_ms:
+            continue
+        try:
+            norm_ms = _cs_st.validate_scope_id(raw_ms)
+        except Exception:  # noqa: BLE001
+            return False, []
+        if norm_ms == _cs_st.SCOPE_PUBLIC:
+            continue
+        raw_p = mspec.get("path") or mspec.get("root")
+        if not isinstance(raw_p, str) or not raw_p.strip():
+            continue
+        mp = Path(raw_p.strip()).expanduser()
+        if not mp.is_absolute():
+            mp = root / mp
+        try:
+            out.append((Path(os.path.realpath(str(mp))), norm_ms))
+        except OSError:
+            return False, []
+    return True, out
+
+
+def _narrow_epic_scope_with_mounts(
+    ep_real: Path,
+    ep_scope: str,
+    mount_scope_roots: list[tuple[Path, str]] | None,
+) -> str:
+    """Monotonically narrow ``ep_scope`` against configured mount ``default_scope`` floors."""
+    if not mount_scope_roots:
+        return ep_scope
+    import cns_storage_git as _cs_git_mnt
+
+    eff_scope = ep_scope
+    for mr, m_scope in mount_scope_roots:
+        if ep_real == mr or ep_real.is_relative_to(mr):
+            eff_scope = _cs_git_mnt._more_restrictive_scope(eff_scope, m_scope)
+    return eff_scope
+
+
 def _epic_scope_for_coverage(
     root: Path,
     ep: Any,
@@ -521,6 +597,7 @@ def _epic_scope_for_coverage(
     priv_dirs: set[Path],
     priv_rels: list[str],
     sidecar_scope_map: Mapping[str, str] | None = None,
+    mount_scope_roots: list[tuple[Path, str]] | None = None,
 ) -> tuple[bool, str]:
     ep_real = Path(os.path.realpath(str(ep.root)))
     real_root = Path(os.path.realpath(str(root)))
@@ -559,6 +636,8 @@ def _epic_scope_for_coverage(
         is_local_private=ep_is_lp,
         parent_scope=stream_scope,
     )
+    if mount_scope_roots:
+        ep_scope = _narrow_epic_scope_with_mounts(ep_real, ep_scope, mount_scope_roots)
     if sidecar_scope_map:
         ep_scope = _narrow_epic_scope_with_sidecar(
             real_root, ep, ep_rel, ep_scope, sidecar_scope_map
@@ -702,6 +781,10 @@ def compute_provenance_coverage(
         )
     )
     use_viewer = eff_viewer is not None
+    mount_scope_ok = True
+    mount_scope_roots: list[tuple[Path, str]] = []
+    if use_viewer or eff_excl_private:
+        mount_scope_ok, mount_scope_roots = _load_mount_scope_roots(root)
     # Monotonically merge .eos-local/ and .cns-local/ sidecar scope maps; fail closed on symlink/corrupt sidecar.
     sidecar_ok = True
     sidecar_scope_map: dict[str, str] = {}
@@ -784,7 +867,7 @@ def compute_provenance_coverage(
     private_spec_paths: set[Path] = set()
 
     epic_payloads: list[dict[str, Any]] = []
-    if (use_viewer or eff_excl_private) and not sidecar_ok:
+    if (use_viewer or eff_excl_private) and (not sidecar_ok or not mount_scope_ok):
         epics = []
     for ep in epics:
         ep_real = Path(os.path.realpath(str(ep.root)))
@@ -802,6 +885,7 @@ def compute_provenance_coverage(
                 priv_dirs=priv_dirs,
                 priv_rels=priv_rels_list,
                 sidecar_scope_map=sidecar_scope_map,
+                mount_scope_roots=mount_scope_roots,
             )
             if exclude_private and ep_priv:
                 continue

@@ -1079,7 +1079,7 @@ def _effective_root_for_path(path: Path, repo_root: Path | None) -> Path:
     return path.parent.resolve()
 
 
-def _safe_read_text(
+def _safe_read_text_impl(
     path: Path | Any,
     max_bytes: int = MAX_EMBEDDED_MD_BYTES,
     *,
@@ -1087,13 +1087,14 @@ def _safe_read_text(
     viewer: Any = None,
     repo_root: Path | None = None,
     strict_utf8: bool = False,
-) -> tuple[str, bool]:
+    skip_cache: bool = False,
+) -> tuple[str, bool, str | None]:
     cs = _storage_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
     is_ref = isinstance(path, cs.ObjRef)
     sig = _stat_sig(path) if (not is_ref and store is None) else None
     viewer_cache_key: tuple[Any, ...] | None = None
-    if sig is not None:
+    if sig is not None and not skip_cache:
         eff_cache_root = _effective_root_for_path(Path(path), repo_root)
         viewer_scope_key = _viewer_cache_scope_key(eff_cache_root, eff_viewer)
         viewer_cache_key = (
@@ -1106,16 +1107,20 @@ def _safe_read_text(
         with _STREAM_CACHE_LOCK:
             hit = _TEXT_CACHE.get(viewer_cache_key)
             if hit is not None and hit[0] == sig:
-                return hit[1], hit[2]
+                return hit[1], hit[2], None
 
     raw: bytes
     truncated: bool
+    read_scope_id: str | None = None
     try:
         provider, ref = _resolve_store_and_ref(path, store=store, repo_root=repo_root)
         # Read within the provider's max_artifact_bytes cap and slice locally for
         # bounded previews so truncated reads still return ``truncated=True``.
         res = provider.read(ref, viewer=eff_viewer, max_bytes=None)
         readable = cs.unwrap_readable(res)
+        raw_sc = getattr(readable, "scope_id", None)
+        if isinstance(raw_sc, str) and raw_sc.strip():
+            read_scope_id = raw_sc.strip()
         raw = readable.as_bytes()
         truncated = len(raw) > max_bytes
         if truncated:
@@ -1149,11 +1154,52 @@ def _safe_read_text(
     text = raw.decode("utf-8", errors="strict" if strict_utf8 else "replace")
     if truncated:
         text += "\n\n_(Truncated for site preview; open source file for full content.)_"
-    if sig is not None and viewer_cache_key is not None:
+    if sig is not None and viewer_cache_key is not None and not skip_cache:
         with _STREAM_CACHE_LOCK:
             _trim_cache(_TEXT_CACHE)
             _TEXT_CACHE[viewer_cache_key] = (sig, text, truncated)
+    return text, truncated, read_scope_id
+
+
+def _safe_read_text(
+    path: Path | Any,
+    max_bytes: int = MAX_EMBEDDED_MD_BYTES,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+    repo_root: Path | None = None,
+    strict_utf8: bool = False,
+) -> tuple[str, bool]:
+    text, truncated, _scope_id = _safe_read_text_impl(
+        path,
+        max_bytes=max_bytes,
+        store=store,
+        viewer=viewer,
+        repo_root=repo_root,
+        strict_utf8=strict_utf8,
+    )
     return text, truncated
+
+
+def _safe_read_text_with_scope(
+    path: Path | Any,
+    max_bytes: int = MAX_EMBEDDED_MD_BYTES,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+    repo_root: Path | None = None,
+    strict_utf8: bool = False,
+    skip_cache: bool = False,
+) -> tuple[str, bool, str | None]:
+    return _safe_read_text_impl(
+        path,
+        max_bytes=max_bytes,
+        store=store,
+        viewer=viewer,
+        repo_root=repo_root,
+        strict_utf8=strict_utf8,
+        skip_cache=skip_cache,
+    )
 
 
 def _strip_md_inline(text: str) -> str:
@@ -2016,6 +2062,87 @@ def _load_sidecar_scope_map(repo_root: Path) -> dict[str, str]:
     sc_store = _cs_git.GitPlainStore(repo_root)
     with sc_store._lock:
         return dict(sc_store._load_scope_map_locked())
+
+
+def _load_mount_scope_roots(
+    root: Path,
+    *,
+    cfg_doc: Mapping[str, Any] | None = None,
+) -> tuple[bool, list[tuple[Path, str]]]:
+    """Return ``(ok, [(resolved_mount_root, default_scope), ...])`` for non-public configured mounts.
+
+    Skips implicit unconfigured default-mount ``repo_private`` so unconfigured repos
+    incur near-zero overhead. Fails closed ``(False, [])`` on invalid mount/scope config.
+    """
+    cs = _storage_spi()
+    if cfg_doc is None:
+        try:
+            cfg_doc = cns_config.load_repo_config(repo_root=root)
+        except Exception:  # noqa: BLE001 — fail closed on unreadable/corrupt repo config
+            return False, []
+    if not isinstance(cfg_doc, Mapping):
+        return True, []
+    storage_cfg = cfg_doc.get("storage")
+    if not isinstance(storage_cfg, Mapping):
+        return True, []
+    out: list[tuple[Path, str]] = []
+    raw_def_sc = str(storage_cfg.get("default_scope") or "").strip()
+    if raw_def_sc:
+        try:
+            norm_def_sc = cs.validate_scope_id(raw_def_sc)
+        except Exception:  # noqa: BLE001
+            return False, []
+        if norm_def_sc != cs.SCOPE_PUBLIC:
+            out.append((root, norm_def_sc))
+    if not storage_cfg.get("mounts"):
+        return True, out
+    try:
+        mounts_cfg = cns_config.load_storage_mounts_config(cfg_doc, repo_root=root)
+    except Exception:  # noqa: BLE001 — fail closed on invalid storage.mounts config
+        return False, []
+    for mspec in mounts_cfg.values():
+        if not isinstance(mspec, Mapping):
+            continue
+        raw_ms = str(mspec.get("default_scope") or "").strip()
+        if not raw_ms:
+            continue
+        try:
+            norm_ms = cs.validate_scope_id(raw_ms)
+        except Exception:  # noqa: BLE001
+            return False, []
+        if norm_ms == cs.SCOPE_PUBLIC:
+            continue
+        raw_p = mspec.get("path") or mspec.get("root")
+        if not isinstance(raw_p, str) or not raw_p.strip():
+            continue
+        mp = Path(raw_p.strip()).expanduser()
+        if not mp.is_absolute():
+            mp = root / mp
+        try:
+            out.append((mp.resolve(), norm_ms))
+        except OSError:
+            return False, []
+    return True, out
+
+
+def _mount_default_scope_for_path(
+    ep_root: Path,
+    mount_roots: list[tuple[Path, str]],
+) -> str | None:
+    """Return the monotonic meet of configured mount ``default_scope`` floors covering ``ep_root``."""
+    if not mount_roots:
+        return None
+    try:
+        ep_res = ep_root.resolve()
+    except OSError:
+        return _storage_spi().SCOPE_LOCAL_PRIVATE
+    import cns_storage_git as _cs_git_mnt
+
+    eff: str | None = None
+    for mr, m_scope in mount_roots:
+        if ep_res == mr or ep_res.is_relative_to(mr):
+            eff = m_scope if eff is None else _cs_git_mnt._more_restrictive_scope(eff, m_scope)
+    return eff
 
 
 def _sidecar_epic_scope_floor(
@@ -3556,6 +3683,7 @@ def _collect_repo_snapshot_impl(
     except Exception:  # noqa: BLE001
         snap_is_posix = True
     privacy_policy = _eos_priv.load_privacy_policy(root)
+    snapshot_mount_ok, snapshot_mount_roots = _load_mount_scope_roots(root, cfg_doc=repo_full_cfg)
     snapshot_sidecar_map: dict[str, str] = {}
     snapshot_sidecar_failed = False
     try:
@@ -3581,6 +3709,8 @@ def _collect_repo_snapshot_impl(
             "local_handle": local_handle,
             "team": repo_full_cfg.get("team") if isinstance(repo_full_cfg, dict) else None,
             "privacy_policy": privacy_policy,
+            "mount_scope_roots": [[str(p), s] for p, s in snapshot_mount_roots],
+            "mount_scope_failed": not snapshot_mount_ok,
         },
         sort_keys=True,
         default=str,
@@ -3741,7 +3871,7 @@ def _collect_repo_snapshot_impl(
             ep_fp,
         )
         cached_ing = None
-        if not has_audit_claims and snap_is_posix and not snapshot_sidecar_failed:
+        if not has_audit_claims and snap_is_posix and not snapshot_sidecar_failed and snapshot_mount_ok:
             with _STREAM_CACHE_LOCK:
                 cached_ing = _EPIC_INGEST_CACHE.get(viewer_ingest_key)
         if cached_ing is not None and cached_ing[0] == ep_fp:
@@ -3803,27 +3933,40 @@ def _collect_repo_snapshot_impl(
             parse_errors.append(f"{_rel_display(resolved, root)}: {exc}")
             return 0
 
-        if snapshot_sidecar_failed:
+        if snapshot_sidecar_failed or not snapshot_mount_ok:
             return 0
         ep_sc_floor: str | None = None
         _cs_git_sc_ing: Any = None
+        if snapshot_mount_roots:
+            ep_mnt_floor = _mount_default_scope_for_path(resolved, snapshot_mount_roots)
+            if ep_mnt_floor is not None:
+                ep_sc_floor = ep_mnt_floor
         if snapshot_sidecar_map:
             import cns_storage_git as _cs_git_sc_ing
 
             ep_rel_sc = _rel_display(resolved, root).replace("\\", "/").strip("/")
-            ep_sc_floor = _sidecar_epic_scope_floor(snapshot_sidecar_map, ep_rel_sc, _cs_git_sc_ing)
-            if ep_sc_floor is not None and not eff_viewer.can_see(ep_sc_floor):
-                return 0
+            ep_sc_sc_floor = _sidecar_epic_scope_floor(snapshot_sidecar_map, ep_rel_sc, _cs_git_sc_ing)
+            if ep_sc_sc_floor is not None:
+                ep_sc_floor = (
+                    ep_sc_sc_floor
+                    if ep_sc_floor is None
+                    else _cs_git_sc_ing._more_restrictive_scope(ep_sc_floor, ep_sc_sc_floor)
+                )
+        if ep_sc_floor is not None and not eff_viewer.can_see(ep_sc_floor):
+            return 0
 
         epic_md = ep.eos / "EPIC.md"
         epic_meta: dict[str, Any] = {}
         epic_title = ep.name
         epic_scope = ""
         epic_closed_flag = False
+        epic_read_scope_id: str | None = None
         if epic_md.is_file():
             try:
-                raw_epic, _ = _safe_read_text(epic_md, repo_root=root, viewer=eff_viewer)
-            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                raw_epic, _trunc_ep, epic_read_scope_id = _safe_read_text_with_scope(
+                    epic_md, repo_root=root, viewer=eff_viewer, skip_cache=True
+                )
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError, cs.PathEscapeError):
                 return 0
             epic_meta, epic_body = _split_front_matter(raw_epic)
             t_fallback, _h, exc_txt = _extract_title_and_headings(epic_body, ep.name)
@@ -3862,6 +4005,12 @@ def _collect_repo_snapshot_impl(
         )
         if stream_visibility == "repo_private" and ep_scope_id == cs.SCOPE_PUBLIC:
             ep_scope_id = cs.SCOPE_REPO_PRIVATE
+        if epic_read_scope_id:
+            if _cs_git_sc_ing is None:
+                import cns_storage_git as _cs_git_sc_ing
+            ep_scope_id = _cs_git_sc_ing._more_restrictive_scope(
+                ep_scope_id, cs.normalize_scope_id(epic_read_scope_id)
+            )
         if ep_sc_floor is not None:
             if _cs_git_sc_ing is None:
                 import cns_storage_git as _cs_git_sc_ing
@@ -5947,6 +6096,9 @@ def scan_repo_stale_evidence(
     seen_epic_dirs: set[Path] = set()
     epic_targets: list[tuple[str, Path]] = []
     epic_stream_vis_map: dict[Path, str] = {}
+    scan_mount_ok, scan_mount_roots = _load_mount_scope_roots(root)
+    if not scan_mount_ok:
+        return []
     scan_sidecar_map: dict[str, str] = {}
     try:
         scan_sidecar_map = _load_sidecar_scope_map(root)
@@ -6021,15 +6173,43 @@ def scan_repo_stale_evidence(
     loaded_epics: list[tuple[str, Any, dict[str, Any], dict[str, str], dict[str, bool]]] = []
 
     for stream_id, ep_dir in epic_targets:
+        import cns_storage_git as _cs_git_sc
+
         ep_md = cns_config.resolve_epic_meta_dir(ep_dir) / "EPIC.md"
         ep_is_priv_scan = False
         ep_scope_id_scan = cs.SCOPE_PUBLIC
         ep_sv_scan = epic_stream_vis_map.get(ep_dir, "")
+        ep_floor_scan: str | None = None
+        if scan_mount_roots:
+            ep_mnt_floor_scan = _mount_default_scope_for_path(ep_dir, scan_mount_roots)
+            if ep_mnt_floor_scan is not None:
+                ep_floor_scan = ep_mnt_floor_scan
+        if scan_sidecar_map:
+            ep_rel_scan = _rel_display(ep_dir, root).replace("\\", "/").strip("/")
+            ep_sc_floor = _sidecar_epic_scope_floor(scan_sidecar_map, ep_rel_scan, _cs_git_sc)
+            if ep_sc_floor is not None:
+                ep_floor_scan = (
+                    ep_sc_floor
+                    if ep_floor_scan is None
+                    else _cs_git_sc._more_restrictive_scope(ep_floor_scan, ep_sc_floor)
+                )
+        if ep_floor_scan is not None:
+            if (explicit_exclude_private and ep_floor_scan != cs.SCOPE_PUBLIC) or not eff_viewer.can_see(ep_floor_scan):
+                continue
         if ep_md.is_symlink():
             ep_is_priv_scan = True
             ep_scope_id_scan = cs.SCOPE_LOCAL_PRIVATE
         else:
-            ep_fm, _ = _eos_priv._split_card_front_matter(ep_md) if ep_md.is_file() else ({}, "")
+            ep_fm: dict[str, Any] = {}
+            ep_read_scope_scan: str | None = None
+            if ep_md.is_file():
+                try:
+                    raw_ep_scan, _trunc_ep_scan, ep_read_scope_scan = _safe_read_text_with_scope(
+                        ep_md, repo_root=root, viewer=eff_viewer, skip_cache=True
+                    )
+                except (cs.ArtifactLockedError, cs.ArtifactRedactedError, cs.PathEscapeError):
+                    continue
+                ep_fm, _ = _split_front_matter(raw_ep_scan)
             ep_is_priv_scan = _is_epic_meta_private(ep_fm) or _eos_priv.is_epic_in_private_stream(
                 root, ep_dir, policy=privacy_policy
             )
@@ -6040,14 +6220,16 @@ def scan_repo_stale_evidence(
             )
             if ep_sv_scan == "repo_private" and ep_scope_id_scan == cs.SCOPE_PUBLIC:
                 ep_scope_id_scan = cs.SCOPE_REPO_PRIVATE
-        import cns_storage_git as _cs_git_sc
-
-        if scan_sidecar_map:
-            ep_rel_scan = _rel_display(ep_dir, root).replace("\\", "/").strip("/")
-            ep_sc_floor = _sidecar_epic_scope_floor(scan_sidecar_map, ep_rel_scan, _cs_git_sc)
-            if ep_sc_floor is not None:
-                ep_scope_id_scan = _cs_git_sc._more_restrictive_scope(ep_scope_id_scan, ep_sc_floor)
-        if (explicit_exclude_private and ep_is_priv_scan) or not eff_viewer.can_see(ep_scope_id_scan):
+            if ep_read_scope_scan:
+                ep_scope_id_scan = _cs_git_sc._more_restrictive_scope(
+                    ep_scope_id_scan, cs.normalize_scope_id(ep_read_scope_scan)
+                )
+        if ep_floor_scan is not None:
+            ep_scope_id_scan = _cs_git_sc._more_restrictive_scope(ep_scope_id_scan, ep_floor_scan)
+        if (
+            explicit_exclude_private
+            and (ep_is_priv_scan or ep_scope_id_scan != cs.SCOPE_PUBLIC)
+        ) or not eff_viewer.can_see(ep_scope_id_scan):
             continue
         try:
             ep = epic_mod.load_epic(ep_dir)
