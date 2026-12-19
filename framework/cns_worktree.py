@@ -379,11 +379,11 @@ def resolve_primary_repo_root(path: Path | str) -> Path:
     if common_dir is not None and common_dir.name == ".git":
         common_parent = _realpath_path(common_dir.parent)
         if _is_uninitialized_home(common_parent, home_resolved):
-            return base
+            return marker_root if marker_root is not None else base
         return common_parent
     if top_dir is not None:
         if _is_uninitialized_home(top_dir, home_resolved):
-            return base
+            return marker_root if marker_root is not None else base
         return top_dir
     return base
 

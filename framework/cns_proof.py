@@ -666,6 +666,11 @@ def _run_git(
 
 def _is_git_repo(repo_root: Path) -> bool:
     try:
+        if cns_worktree.resolve_git_common_dir(repo_root) is None:
+            return False
+    except Exception:
+        return False
+    try:
         proc = _run_git(repo_root, ["rev-parse", "--is-inside-work-tree"], timeout=5.0)
     except (OSError, subprocess.SubprocessError):
         return False

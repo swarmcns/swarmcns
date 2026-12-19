@@ -1427,6 +1427,15 @@ def check_receipt_head_drift(
             "reasons": [],
         }
 
+    if cns_worktree.resolve_git_common_dir(eff_root) is None:
+        return {
+            "checked": False,
+            "drifted": False,
+            "drifted_files": [],
+            "receipt_git_heads": {},
+            "reasons": [],
+        }
+
     try:
         wt_chk = subprocess.run(
             ["git", "-C", str(eff_root), "rev-parse", "--is-inside-work-tree"],

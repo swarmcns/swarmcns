@@ -210,10 +210,17 @@ def _resolve_primary_root_fast(repo_root: Path | str) -> Path:
     root = Path(repo_root).expanduser().resolve()
     if root.is_file():
         root = root.parent
-    git_entry = root / ".git"
+    try:
+        import cns_worktree as _cns_wt
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_worktree as _cns_wt  # type: ignore[no-redef]
+    has_git, marker_root, home_resolved = _cns_wt._find_git_boundary_or_workspace_root(root)
+    if not has_git or marker_root is None:
+        return marker_root if marker_root is not None else root
+    git_entry = marker_root / ".git"
     try:
         if git_entry.is_symlink():
-            return root
+            return marker_root
         if git_entry.is_file():
             raw = git_entry.read_text(encoding="utf-8", errors="replace")[:4096]
             first = raw.splitlines()[0].strip() if raw.splitlines() else ""
@@ -222,7 +229,7 @@ def _resolve_primary_root_fast(repo_root: Path | str) -> Path:
                 if raw_gd and "\x00" not in raw_gd and "\n" not in raw_gd:
                     gd = Path(raw_gd)
                     if not gd.is_absolute():
-                        gd = root / gd
+                        gd = marker_root / gd
                     gd_res = Path(os.path.realpath(str(gd)))
                     cfile = gd_res / "commondir"
                     if cfile.is_file() and not cfile.is_symlink():
@@ -233,10 +240,13 @@ def _resolve_primary_root_fast(repo_root: Path | str) -> Path:
                                 cd = gd_res / cd
                             cd_res = Path(os.path.realpath(str(cd)))
                             if cd_res.name == ".git":
-                                return cd_res.parent
+                                common_parent = Path(os.path.realpath(str(cd_res.parent)))
+                                if _cns_wt._is_uninitialized_home(common_parent, home_resolved):
+                                    return marker_root
+                                return common_parent
     except OSError:
-        return root
-    return root
+        return marker_root
+    return marker_root
 
 
 def _read_bounded_nofollow(path: Path, max_bytes: int = _FAST_READ_BYTES) -> tuple[bytes, int, int]:

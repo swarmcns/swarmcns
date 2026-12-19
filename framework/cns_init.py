@@ -654,6 +654,19 @@ def _run_git(root: Path, args: list[str], *, input_bytes: bytes | None = None, t
 
 def _inspect_git_repo(root: Path) -> dict[str, Any]:
     try:
+        try:
+            import cns_worktree as _cns_wt
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_worktree as _cns_wt  # type: ignore[no-redef]
+    except ImportError:
+        _cns_wt = None
+    if _cns_wt is not None:
+        try:
+            if _cns_wt.resolve_git_common_dir(root) is None:
+                return {"is_git": False, "is_worktree": False, "toplevel": None, "branch": None}
+        except Exception:
+            return {"is_git": False, "is_worktree": False, "toplevel": None, "branch": None}
+    try:
         inside = _run_git(root, ["rev-parse", "--is-inside-work-tree"], timeout=5)
     except (OSError, subprocess.SubprocessError):
         return {"is_git": False, "is_worktree": False, "toplevel": None, "branch": None}

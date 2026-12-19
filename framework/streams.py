@@ -2178,6 +2178,20 @@ def _is_gitignored(repo_root: Path, rel_path: str) -> bool:
     import subprocess
 
     try:
+        try:
+            import cns_worktree as _cns_wt
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_worktree as _cns_wt  # type: ignore[no-redef]
+    except ImportError:
+        _cns_wt = None
+    if _cns_wt is not None:
+        try:
+            if _cns_wt.resolve_git_common_dir(repo_root) is None:
+                return False
+        except Exception:
+            return False
+
+    try:
         res = subprocess.run(
             ["git", "-C", str(repo_root), "check-ignore", "-q", "--", rel_path],
             stdout=subprocess.DEVNULL,
@@ -3504,6 +3518,19 @@ def _is_git_untracked_or_ignored(repo_root: Path, rel_paths: list[str]) -> bool:
     cands = [p for p in rel_paths if p]
     if not cands:
         return False
+    try:
+        try:
+            import cns_worktree as _cns_wt
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_worktree as _cns_wt  # type: ignore[no-redef]
+    except ImportError:
+        _cns_wt = None
+    if _cns_wt is not None:
+        try:
+            if _cns_wt.resolve_git_common_dir(repo_root) is None:
+                return False
+        except Exception:
+            return False
     if any(_is_gitignored(repo_root, p) for p in cands):
         return True
     try:

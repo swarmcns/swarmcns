@@ -775,6 +775,19 @@ def find_modified_holdout_paths(
     if not holdout_paths:
         return []
     root = Path(repo_root).expanduser().resolve()
+    try:
+        try:
+            import cns_worktree as _cns_wt
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_worktree as _cns_wt  # type: ignore[no-redef]
+    except ImportError:
+        _cns_wt = None
+    if _cns_wt is not None:
+        try:
+            if _cns_wt.resolve_git_common_dir(root) is None:
+                return []
+        except Exception:
+            return []
     if not (root / ".git").exists():
         # Check if inside a git worktree via rev-parse
         try:
