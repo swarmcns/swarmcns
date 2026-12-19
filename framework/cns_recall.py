@@ -387,6 +387,12 @@ def resolve_viewer_context(
     return eff
 
 
+def _is_valid_isolated_scope(val: Any) -> bool:
+    """Return True iff ``val`` is a syntactically valid isolated scope (``mount:*``, ``tenant:*``, ``stream:*``)."""
+    text = str(val or "").strip()
+    return text.startswith(("mount:", "tenant:", "stream:")) and cns_storage.is_valid_scope_id(text)
+
+
 def _derive_scope_id(
     *,
     explicit_scope: Any = None,
@@ -394,18 +400,32 @@ def _derive_scope_id(
     is_private: bool = False,
 ) -> str:
     """Derive canonical :data:`ScopeId`, failing closed to ``'local_private'`` for unknown values."""
+    vis_is_true = visibility is True
+    vis = "private" if vis_is_true else str(visibility or "").strip().lower()
+    vis_scope: str | None = None
+    if vis:
+        if vis.startswith(("mount:", "tenant:", "stream:")):
+            vis_scope = cns_storage.normalize_scope_id(vis)
+        elif vis in ("repo_private", "tracked"):
+            vis_scope = cns_storage.SCOPE_REPO_PRIVATE
+        elif vis in ("local_private", "private"):
+            vis_scope = cns_storage.SCOPE_LOCAL_PRIVATE
+        elif vis == "public":
+            vis_scope = cns_storage.SCOPE_PUBLIC
+        else:
+            vis_scope = cns_storage.SCOPE_LOCAL_PRIVATE
+
     raw_scope = str(explicit_scope or "").strip()
     if raw_scope:
-        return cns_storage.normalize_scope_id(raw_scope)
-    vis = str(visibility or "").strip().lower()
-    if vis.startswith(("mount:", "tenant:", "stream:")):
-        return cns_storage.normalize_scope_id(vis)
-    if vis in ("repo_private", "tracked"):
-        return cns_storage.SCOPE_REPO_PRIVATE
-    if vis in ("local_private", "private"):
-        return cns_storage.SCOPE_LOCAL_PRIVATE
-    if vis and vis != "public":
-        return cns_storage.SCOPE_LOCAL_PRIVATE
+        exp_scope = cns_storage.normalize_scope_id(raw_scope)
+        if exp_scope in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE) and vis_scope is not None:
+            return _clamp_monotonic_scope(exp_scope, vis_scope)
+        return exp_scope
+
+    if vis_scope is not None:
+        if vis_scope == cns_storage.SCOPE_PUBLIC and is_private:
+            return cns_storage.SCOPE_LOCAL_PRIVATE
+        return vis_scope
     if is_private:
         return cns_storage.SCOPE_LOCAL_PRIVATE
     return cns_storage.SCOPE_PUBLIC
@@ -1027,6 +1047,8 @@ class _SidecarNarrowingStoreWrapper:
                             break
                 if not has_lp:
                     for vis_val in dec_vis_vals:
+                        if _is_valid_isolated_scope(vis_val):
+                            continue
                         if cns_privacy.card_has_local_private_policy(
                             {"visibility": vis_val}, self._repo_root_res, policy=policy
                         ):
@@ -1063,6 +1085,8 @@ class _SidecarNarrowingStoreWrapper:
                                 break
                     if not has_rp:
                         for vis_val in dec_vis_vals:
+                            if _is_valid_isolated_scope(vis_val):
+                                continue
                             if cns_privacy.card_matches_private_policy(
                                 visibility=vis_val,
                                 policy=policy,
@@ -1721,11 +1745,8 @@ def _doc_row_scope_id(drow: sqlite3.Row | dict[str, Any], mdict: dict[str, Any] 
 
 def _derive_ledger_entry_scope(entry: dict[str, Any]) -> str:
     """Derive canonical ``scope_id`` for a ``results_ledger`` entry (fail-closed on unknown scope)."""
-    explicit = entry.get("scope_id")
-    if explicit is not None and str(explicit).strip():
-        return cns_storage.normalize_scope_id(str(explicit).strip())
     return _derive_scope_id(
-        explicit_scope=None,
+        explicit_scope=entry.get("scope_id"),
         visibility=entry.get("visibility"),
         is_private=bool(entry.get("is_private", False)),
     )
@@ -3771,6 +3792,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                             {"visibility": vv}, root, policy=policy
                         )
                         for vv in _dec_vis_fields
+                        if not _is_valid_isolated_scope(vv)
                     )
                 )
                 dec_matches_priv_policy = bool(
@@ -3797,6 +3819,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                             visibility=vv, policy=policy, repo_root=root
                         )
                         for vv in (_dec_vis_fields or [vis_raw])
+                        if not _is_valid_isolated_scope(vv)
                     )
                 )
                 is_priv = bool(

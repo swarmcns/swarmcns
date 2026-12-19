@@ -152,3 +152,161 @@ def test_p1_r23_1_unknown_and_duplicate_visibility_order_independent_in_corpus_a
     rp_anchors = {a.get("doc_id"): a for a in (rp_ok.get("anchors") or [])}
     assert "decision:EPIC_001_PUB/D-20261219-93" in rp_anchors
     assert rp_anchors["decision:EPIC_001_PUB/D-20261219-93"].get("scope_id") == cns_storage.SCOPE_REPO_PRIVATE
+
+
+def test_p1_r24_1_isolated_visibility_decisions_preserved_without_local_private_leak(tmp_path: Path) -> None:
+    """P1-R24-1: Visibility: mount:vault decisions MUST stay mount:vault (never collapse to local_private)."""
+    repo = _make_r12_b_repo(tmp_path)
+
+    # Isolated epic DECISIONS.md with Visibility: mount:vault
+    mnt_dec = repo / "specs" / "EPIC_006_MNT" / "_cns" / "DECISIONS.md"
+    mnt_dec.write_text(
+        "# Decisions\n\n"
+        "## D-20261219-66 — Vault-scoped decision inside isolated epic\n"
+        "- **Status:** active\n"
+        "- **Visibility:** mount:vault\n"
+        "- **Rationale:** Isolated token TOK_EPIC006_MNT_66.\n",
+        encoding="utf-8",
+    )
+
+    # Public epic DECISIONS.md narrowed to mount:vault via sidecar, carrying Visibility: mount:vault
+    pub_dec = repo / "specs" / "EPIC_001_PUB" / "_cns" / "DECISIONS.md"
+    pub_dec.write_text(
+        "# Decisions\n\n"
+        "## D-20261219-67 — Vault-scoped decision inside public epic\n"
+        "- **Status:** active\n"
+        "- **Visibility:** mount:vault\n"
+        "- **Rationale:** Isolated token TOK_PUB_MNT_67.\n",
+        encoding="utf-8",
+    )
+    sc_dir = repo / ".cns-local"
+    sc_dir.mkdir(parents=True, exist_ok=True)
+    (sc_dir / "storage_scopes_default.json").write_text(
+        json.dumps({"specs/EPIC_001_PUB/_cns/DECISIONS.md": "mount:vault"}),
+        encoding="utf-8",
+    )
+
+    v_pub = cns_storage.ViewerContext.public_only()
+    v_lp = cns_storage.ViewerContext.create(visible={"public", "repo_private", "local_private"})
+    v_mnt = cns_storage.ViewerContext.create(visible={"public", "mount:vault"})
+    v_all = cns_storage.ViewerContext.create(
+        visible={"public", "repo_private", "local_private", "mount:vault"}
+    )
+
+    # 1. Corpus query_recall: zero leak to local_private-only viewer; visible to mount:vault viewer.
+    for tok, doc_id in (
+        ("TOK_EPIC006_MNT_66", "decision:EPIC_006_MNT/D-20261219-66"),
+        ("TOK_PUB_MNT_67", "decision:EPIC_001_PUB/D-20261219-67"),
+    ):
+        lp_res = cns_recall.query_recall(repo, tok, viewer=v_lp, exclude_private=False, refresh=True)
+        assert not (lp_res.get("anchors") or []), f"{tok} leaked to local_private-only viewer"
+        assert tok not in _recall_body_blob(lp_res)
+
+        pub_res = cns_recall.query_recall(repo, tok, viewer=v_pub, exclude_private=False, refresh=False)
+        assert not (pub_res.get("anchors") or []), f"{tok} leaked to public viewer"
+
+        mnt_res = cns_recall.query_recall(repo, tok, viewer=v_mnt, exclude_private=False, refresh=False)
+        mnt_anchors = {a.get("doc_id"): a for a in (mnt_res.get("anchors") or [])}
+        assert doc_id in mnt_anchors, f"{doc_id} missing for authorized mount:vault viewer"
+        assert mnt_anchors[doc_id].get("scope_id") == "mount:vault"
+
+    # 2. _SidecarNarrowingStoreWrapper.read & shard sync must preserve TOK_PUB_MNT_67 for mount:vault.
+    reg = cns_storage.StoreRegistry.for_repo(repo)
+    gp = cns_storage_git.get_git_plain_store(repo)
+    wrapper = cns_recall._SidecarNarrowingStoreWrapper(
+        gp,
+        repo_root=repo,
+        mount_root_path=repo,
+        scope_map={"specs/EPIC_001_PUB/_cns/DECISIONS.md": "mount:vault"},
+        sidecar_ok=True,
+        lattice=cns_storage.DEFAULT_SCOPE_LATTICE,
+    )
+    ref = cns_storage.ObjRef(
+        backend="git_plain",
+        mount=cns_storage.DEFAULT_MOUNT,
+        logical_key="specs/EPIC_001_PUB/_cns/DECISIONS.md",
+    )
+    res = wrapper.read(ref, viewer=v_mnt)
+    assert isinstance(res, cns_storage.Readable)
+    body = res.content.decode("utf-8") if isinstance(res.content, bytes) else str(res.content)
+    assert "TOK_PUB_MNT_67" in body
+
+    sp = cns_recall_shards.SqliteRecallShardProvider(repo)
+    cns_recall.sync_mounts_to_recall_shards(
+        reg,
+        sp,
+        viewer=v_all,
+        sidecar_map={"specs/EPIC_001_PUB/_cns/DECISIONS.md": "mount:vault"},
+        sidecar_ok=True,
+    )
+    mnt_shard_res = cns_recall.query_recall(
+        repo, "TOK_PUB_MNT_67", viewer=v_mnt, exclude_private=False, refresh=False, shard_provider=sp
+    )
+    assert mnt_shard_res.get("anchors"), "TOK_PUB_MNT_67 stripped from mount:vault shard"
+    lp_shard_res = cns_recall.query_recall(
+        repo, "TOK_PUB_MNT_67", viewer=v_lp, exclude_private=False, refresh=False, shard_provider=sp
+    )
+    assert not (lp_shard_res.get("anchors") or []), "TOK_PUB_MNT_67 leaked into local_private shard"
+
+
+def test_p1_r24_2_explicit_public_or_repo_private_clamped_by_stricter_visibility(tmp_path: Path) -> None:
+    """P1-R24-2: explicit public/repo_private scope_id MUST clamp monotonically against stricter visibility."""
+    assert cns_recall._derive_scope_id(explicit_scope="public", visibility="internal") == cns_storage.SCOPE_LOCAL_PRIVATE
+    assert cns_recall._derive_scope_id(explicit_scope="repo_private", visibility="internal") == cns_storage.SCOPE_LOCAL_PRIVATE
+    assert cns_recall._derive_scope_id(explicit_scope="public", visibility="local_private") == cns_storage.SCOPE_LOCAL_PRIVATE
+    assert cns_recall._derive_scope_id(explicit_scope="public", visibility="repo_private") == cns_storage.SCOPE_REPO_PRIVATE
+    assert cns_recall._derive_scope_id(explicit_scope="repo_private", visibility="public") == cns_storage.SCOPE_REPO_PRIVATE
+    # Isolated explicit_scope remains untouched by fallback visibility="private"
+    assert cns_recall._derive_scope_id(explicit_scope="mount:vault", visibility="private") == "mount:vault"
+    assert cns_recall._derive_ledger_entry_scope({"scope_id": "public", "visibility": "internal"}) == cns_storage.SCOPE_LOCAL_PRIVATE
+    assert cns_recall._derive_ledger_entry_scope({"scope_id": "repo_private", "visibility": "internal"}) == cns_storage.SCOPE_LOCAL_PRIVATE
+
+    repo = _make_r12_b_repo(tmp_path)
+    ep_pub = repo / "specs" / "EPIC_001_PUB"
+    (ep_pub / "_cns" / "work" / "S1-RP-INT.md").write_text(
+        "---\n"
+        "id: S1-RP-INT\n"
+        "title: RepoPrivateWithInternalVisibility\n"
+        "status: todo\n"
+        "stage: S1\n"
+        "scope_id: repo_private\n"
+        "visibility: internal\n"
+        "---\n\n"
+        "Card secret TOK_CARD_RP_INT_71.\n",
+        encoding="utf-8",
+    )
+    (ep_pub / "SPEC_RP_INT.md").write_text(
+        "---\n"
+        "title: PublicScopeWithInternalVisibility\n"
+        "scope_id: public\n"
+        "visibility: internal\n"
+        "---\n\n"
+        "Spec secret TOK_SPEC_PUB_INT_72.\n",
+        encoding="utf-8",
+    )
+
+    v_pub = cns_storage.ViewerContext.public_only()
+    v_rp = cns_storage.ViewerContext.create(visible={"public", "repo_private"})
+    v_lp = cns_storage.ViewerContext.create(visible={"public", "repo_private", "local_private"})
+
+    for tok in ("TOK_CARD_RP_INT_71", "TOK_SPEC_PUB_INT_72"):
+        rp_res = cns_recall.query_recall(repo, tok, viewer=v_rp, exclude_private=False, refresh=True)
+        assert not (rp_res.get("anchors") or []), f"{tok} leaked to repo_private via query_recall"
+        pub_res = cns_recall.query_recall(repo, tok, viewer=v_pub, exclude_private=False, refresh=False)
+        assert not (pub_res.get("anchors") or []), f"{tok} leaked to public via query_recall"
+        lp_res = cns_recall.query_recall(repo, tok, viewer=v_lp, exclude_private=False, refresh=False)
+        assert lp_res.get("anchors"), f"{tok} missing for local_private viewer"
+        assert all(a.get("scope_id") == cns_storage.SCOPE_LOCAL_PRIVATE for a in lp_res["anchors"])
+
+    rp_cards = cns_recall.search_cards_index(
+        repo, query="RepoPrivateWithInternalVisibility", viewer=v_rp, exclude_private=False, refresh=True
+    )
+    assert not any(c.get("card_id") == "S1-RP-INT" for c in (rp_cards.get("matches") or []))
+    pub_cards = cns_recall.search_cards_index(
+        repo, query="RepoPrivateWithInternalVisibility", viewer=v_pub, exclude_private=False, refresh=False
+    )
+    assert not any(c.get("card_id") == "S1-RP-INT" for c in (pub_cards.get("matches") or []))
+    lp_cards = cns_recall.search_cards_index(
+        repo, query="RepoPrivateWithInternalVisibility", viewer=v_lp, exclude_private=False, refresh=False
+    )
+    assert any(c.get("card_id") == "S1-RP-INT" for c in (lp_cards.get("matches") or []))
