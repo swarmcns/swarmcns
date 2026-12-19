@@ -2062,6 +2062,56 @@ def _epic_sidecar_scope(
     return eff
 
 
+def _card_rel_and_effective_scope(
+    root: Path,
+    meta: dict[str, Any],
+    ep_eff_sc: str,
+    sidecar_scopes: dict[str, str],
+) -> tuple[bool, str, str]:
+    """Return ``(ok, rel_card_path, card_eff_scope)`` with fail-closed monotonic narrowing.
+
+    Returns ``ok=False`` when ``_card_path`` is a symlink or escapes ``root``.
+    """
+    cs = _storage_spi()
+    card_path_obj = meta.get("_card_path")
+    rel_card_path = ""
+    if card_path_obj:
+        raw_p = str(card_path_obj)
+        if isinstance(card_path_obj, Path) or "://" not in raw_p:
+            cp = Path(card_path_obj)
+            if not cp.is_absolute():
+                cp = root / cp
+            try:
+                if cp.is_symlink():
+                    return False, "", cs.SCOPE_LOCAL_PRIVATE
+                cp_res = cp.resolve()
+                if not cp_res.is_relative_to(root):
+                    return False, "", cs.SCOPE_LOCAL_PRIVATE
+                rel_card_path = cp_res.relative_to(root).as_posix()
+            except OSError:
+                return False, "", cs.SCOPE_LOCAL_PRIVATE
+        else:
+            rel_card_path = raw_p
+
+    try:
+        card_eff_sc = _narrow_scope_monotonic(cs.SCOPE_PUBLIC, ep_eff_sc or cs.SCOPE_PUBLIC)
+        raw_card_sc = str(meta.get("scope_id") or "").strip()
+        if raw_card_sc:
+            card_eff_sc = _narrow_scope_monotonic(card_eff_sc, raw_card_sc)
+        if rel_card_path:
+            c_sc_val = _sidecar_scope_for_rel(sidecar_scopes, rel_card_path)
+            if c_sc_val is not None:
+                card_eff_sc = _narrow_scope_monotonic(card_eff_sc, c_sc_val)
+        card_vis_fm = str(meta.get("visibility") or "").strip().lower()
+        if card_vis_fm == "repo_private":
+            card_eff_sc = _narrow_scope_monotonic(card_eff_sc, cs.SCOPE_REPO_PRIVATE)
+        if (meta.get("private") is True) or card_vis_fm in ("private", "local_private", "internal"):
+            card_eff_sc = _narrow_scope_monotonic(card_eff_sc, cs.SCOPE_LOCAL_PRIVATE)
+    except Exception:  # noqa: BLE001 — fail closed on invalid scope tokens
+        return True, rel_card_path, cs.SCOPE_LOCAL_PRIVATE
+    return True, rel_card_path, card_eff_sc
+
+
 def _parse_sidecar_scope_key(
     sidecar_key: str,
     *,
@@ -2210,7 +2260,7 @@ def _collect_repo_events(
 
     oos_ep_card_ids: set[str] = set()
     visible_epic_scopes: dict[str, str] = {}
-    visible_epics: list[tuple[Path, str, list[dict[str, Any]], bool, str]] = []
+    visible_epics: list[tuple[Path, str, list[dict[str, Any]], bool, str, dict[int, tuple[bool, str, str, bool]]]] = []
     existing_non_inbox_titles: list[tuple[str, str]] = []
     for ep_dir in all_epic_dirs:
         try:
@@ -2289,9 +2339,33 @@ def _collect_repo_events(
             visible_epic_scopes[ep_rel] = _narrow_scope_monotonic(visible_epic_scopes.get(ep_rel, cs.SCOPE_PUBLIC), ep_eff_sc)
         visible_epic_dirs[eid] = ep_dir
         visible_epic_dirs[ep_dir.name] = ep_dir
-        visible_epics.append((ep_dir, eid, cards, ep_is_triage, ep_eff_sc))
+        card_scope_cache: dict[int, tuple[bool, str, str, bool]] = {}
+        ep_is_priv_for_vis = (eid in private_epic_ids) or (ep_eff_sc != cs.SCOPE_PUBLIC)
         for m in cards:
             mcid = str(m.get("id") or "").strip()
+            c_ok, rel_cp, c_eff_sc = _card_rel_and_effective_scope(
+                root, m, ep_eff_sc, sidecar_scopes
+            )
+            c_priv = (
+                ep_is_priv_for_vis
+                or (not c_ok)
+                or (c_eff_sc != cs.SCOPE_PUBLIC)
+                or cns_privacy.card_matches_private_policy(
+                    card_meta=m,
+                    policy=policy,
+                    repo_root=root,
+                )
+            )
+            card_scope_cache[id(m)] = (c_ok, rel_cp, c_eff_sc, c_priv)
+            if not c_ok or (c_eff_sc != cs.SCOPE_PUBLIC and not eff_viewer.can_see(c_eff_sc)):
+                cid_stem = Path(rel_cp).stem.strip() if rel_cp else ""
+                for _tok in dict.fromkeys(t for t in (mcid, cid_stem) if t):
+                    for _en in (eid, ep_dir.name, ep_rel):
+                        if _en:
+                            out_of_scope_card_uids.add(f"{_en}/{_tok}")
+                continue
+            if exclude_private and c_priv:
+                continue
             if mcid:
                 visible_card_uids.add(f"{eid}/{mcid}")
                 visible_card_uids.add(f"{ep_dir.name}/{mcid}")
@@ -2300,9 +2374,9 @@ def _collect_repo_events(
                 mtitle = str(m.get("title") or "").strip()
                 if mcid and mtitle:
                     existing_non_inbox_titles.append((f"{eid}/{mcid}", mtitle))
+        visible_epics.append((ep_dir, eid, cards, ep_is_triage, ep_eff_sc, card_scope_cache))
 
-    for ep_dir, eid, cards, ep_is_triage, ep_eff_sc in visible_epics:
-        is_priv_ep = (eid in private_epic_ids) or (ep_eff_sc != cs.SCOPE_PUBLIC)
+    for ep_dir, eid, cards, ep_is_triage, ep_eff_sc, card_scope_cache in visible_epics:
         statuses: dict[str, str] = {}
         for meta in cards:
             cid = str(meta.get("id") or "").strip()
@@ -2310,18 +2384,11 @@ def _collect_repo_events(
                 statuses[cid] = str(meta.get("status") or "").strip().lower()
 
         for meta in cards:
-            card_priv = is_priv_ep or cns_privacy.card_matches_private_policy(
-                card_meta=meta,
-                policy=policy,
-                repo_root=root,
-            )
+            c_ok, rel_card_path, card_eff_sc, card_priv = card_scope_cache[id(meta)]
+            if not c_ok:
+                continue
             if exclude_private and card_priv:
                 continue
-
-            card_eff_sc = ep_eff_sc
-            raw_card_sc = str(meta.get("scope_id") or "").strip()
-            if raw_card_sc:
-                card_eff_sc = _narrow_scope_monotonic(card_eff_sc, raw_card_sc)
             if card_eff_sc != cs.SCOPE_PUBLIC and not eff_viewer.can_see(card_eff_sc):
                 continue
 
@@ -2329,15 +2396,6 @@ def _collect_repo_events(
             status = str(meta.get("status") or "").strip().lower()
             hold = meta.get("hold") is True
             agent = meta.get("agent")
-            card_path_obj = meta.get("_card_path")
-            try:
-                rel_card_path = (
-                    Path(card_path_obj).relative_to(root).as_posix()
-                    if card_path_obj
-                    else ""
-                )
-            except ValueError:
-                rel_card_path = str(card_path_obj or "")
 
             card_trust_tier = _resolve_card_trust_tier(meta, is_triage_inbox=ep_is_triage)
             quarantine_gate = _evaluate_card_quarantine_for_coding_worker(
@@ -2488,8 +2546,20 @@ def _collect_repo_events(
             trust_tier=cand_tier,
         ) != "allow_dispatch":
             continue
+        cand_uid = f"{eid}/{cid}" if (eid and cid) else ""
+        if cand_uid and cand_uid in out_of_scope_card_uids:
+            continue
         cand_scope = visible_epic_scopes.get(eid, cs.SCOPE_PUBLIC)
+        if cand_path_norm:
+            try:
+                _cand_sc_val = _sidecar_scope_for_rel(sidecar_scopes, cand_path_norm)
+                if _cand_sc_val is not None:
+                    cand_scope = _narrow_scope_monotonic(cand_scope, _cand_sc_val)
+            except Exception:  # noqa: BLE001 — fail closed on invalid sidecar scope token
+                cand_scope = cs.SCOPE_LOCAL_PRIVATE
         if cand_scope != cs.SCOPE_PUBLIC and not eff_viewer.can_see(cand_scope):
+            continue
+        if exclude_private and cand_scope != cs.SCOPE_PUBLIC:
             continue
         ev_wake: dict[str, Any] = {
             "event_type": "wake_on_ready",
@@ -2908,11 +2978,15 @@ def _collect_repo_cards_index(
                 continue
             raise
         for meta in ep_cards:
-            card_eff_sc = ep_sc_val or cs.SCOPE_PUBLIC
-            raw_card_sc = str(meta.get("scope_id") or "").strip()
-            if raw_card_sc:
-                card_eff_sc = _narrow_scope_monotonic(card_eff_sc, raw_card_sc)
-            if card_eff_sc != cs.SCOPE_PUBLIC and not eff_viewer.can_see(card_eff_sc):
+            cid = str(meta.get("id") or "").strip()
+            c_ok, _rel_cp, card_eff_sc = _card_rel_and_effective_scope(
+                root, meta, ep_sc_val or cs.SCOPE_PUBLIC, sidecar_scopes
+            )
+            if not c_ok or (card_eff_sc != cs.SCOPE_PUBLIC and not eff_viewer.can_see(card_eff_sc)):
+                if cid:
+                    private_epic_ids.add(f"{eid}/{cid}")
+                    private_epic_ids.add(f"{ep_dir.name}/{cid}")
+                    private_epic_ids.add(canonical_card_hop_key(eid, cid))
                 continue
             card_priv = is_priv_ep or (card_eff_sc != cs.SCOPE_PUBLIC) or cns_privacy.card_matches_private_policy(
                 card_meta=meta,
@@ -2920,13 +2994,18 @@ def _collect_repo_cards_index(
                 repo_root=root,
             )
             if exclude_private and card_priv:
+                if cid:
+                    private_epic_ids.add(f"{eid}/{cid}")
+                    private_epic_ids.add(f"{ep_dir.name}/{cid}")
+                    private_epic_ids.add(canonical_card_hop_key(eid, cid))
                 continue
             cdict = dict(meta)
             cdict.setdefault("epic_id", eid)
             cdict["private"] = card_priv
+            if card_eff_sc != cs.SCOPE_PUBLIC:
+                cdict["scope_id"] = card_eff_sc
             cdict["_is_triage_inbox"] = ep_is_triage
             cdict["_epic_dir"] = str(ep_dir)
-            cid = str(cdict.get("id") or "").strip()
             if card_priv and cid:
                 private_epic_ids.add(f"{eid}/{cid}")
                 private_epic_ids.add(f"{ep_dir.name}/{cid}")
