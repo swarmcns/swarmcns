@@ -267,15 +267,78 @@ def resolve_git_dir(path: Path | str) -> Path | None:
     return _resolve_git_rev_parse_path(base, proc.stdout)
 
 
+_EXPLICIT_HOME_CNS_MARKERS: tuple[tuple[str, ...], ...] = (
+    ("specs", "CNS_HOME.md"),
+    ("specs", "EOS_HOME.md"),
+    ("cns", "cns_repo_config.yaml"),
+    ("eos", "cns_repo_config.yaml"),
+    ("eos", "eos_repo_config.yaml"),
+)
+_NON_GIT_WORKSPACE_ROOT_MARKERS: tuple[tuple[str, ...], ...] = (
+    *_EXPLICIT_HOME_CNS_MARKERS,
+    ("framework", "cns_repo_config.yaml"),
+)
+
+
+def _has_marker_file(path: Path, markers: tuple[tuple[str, ...], ...]) -> bool:
+    for parts in markers:
+        try:
+            if path.joinpath(*parts).is_file():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _current_home_resolved() -> Path | None:
+    try:
+        return _realpath_path(Path.home())
+    except (OSError, RuntimeError):
+        return None
+
+
+def _is_uninitialized_home(path: Path, home_resolved: Path | None) -> bool:
+    if home_resolved is None:
+        return False
+    return _realpath_path(path) == home_resolved and not _has_marker_file(path, _EXPLICIT_HOME_CNS_MARKERS)
+
+
+def _find_git_boundary_or_workspace_root(base: Path) -> tuple[bool, Path | None, Path | None]:
+    """Walk ``(base, *base.parents)`` innermost-first before invoking ``git``.
+
+    Skips uninitialized ``$HOME`` (unless it carries explicit CNS home markers) and
+    stops at explicit non-Git SwarmCNS workspace root markers before any outer ``.git``.
+    """
+    home_resolved = _current_home_resolved()
+    for p in (base, *base.parents):
+        if home_resolved is not None and p == home_resolved and not _has_marker_file(p, _EXPLICIT_HOME_CNS_MARKERS):
+            continue
+        git_entry = p / ".git"
+        try:
+            if git_entry.is_dir() or git_entry.is_file():
+                return (True, p, home_resolved)
+        except OSError:
+            continue
+        if _has_marker_file(p, _NON_GIT_WORKSPACE_ROOT_MARKERS):
+            return (False, p, home_resolved)
+    return (False, None, home_resolved)
+
+
 def resolve_git_common_dir(path: Path | str) -> Path | None:
     """Resolve the shared ``--git-common-dir`` for ``path``."""
     base = _coerce_existing_dir(path)
     if not base.is_dir():
         return None
+    has_git, _marker_root, home_resolved = _find_git_boundary_or_workspace_root(base)
+    if not has_git:
+        return None
     proc = _run_git(base, ["rev-parse", "--git-common-dir"])
     if proc.returncode != 0:
         return None
-    return _resolve_git_rev_parse_path(base, proc.stdout)
+    common_dir = _resolve_git_rev_parse_path(base, proc.stdout)
+    if common_dir is not None and common_dir.name == ".git" and _is_uninitialized_home(common_dir.parent, home_resolved):
+        return None
+    return common_dir
 
 
 def resolve_primary_repo_root(path: Path | str) -> Path:
@@ -283,6 +346,9 @@ def resolve_primary_repo_root(path: Path | str) -> Path:
     base = _coerce_existing_dir(path)
     if not base.is_dir():
         return base
+    has_git, marker_root, home_resolved = _find_git_boundary_or_workspace_root(base)
+    if not has_git:
+        return marker_root if marker_root is not None else base
     proc = _run_git(base, ["rev-parse", "--git-common-dir", "--show-toplevel"])
     if proc.returncode != 0:
         return base
@@ -292,8 +358,13 @@ def resolve_primary_repo_root(path: Path | str) -> Path:
     common_dir = _resolve_git_rev_parse_path(base, lines[0])
     top_dir = _resolve_git_rev_parse_path(base, lines[1]) if len(lines) >= 2 else None
     if common_dir is not None and common_dir.name == ".git":
-        return _realpath_path(common_dir.parent)
+        common_parent = _realpath_path(common_dir.parent)
+        if _is_uninitialized_home(common_parent, home_resolved):
+            return base
+        return common_parent
     if top_dir is not None:
+        if _is_uninitialized_home(top_dir, home_resolved):
+            return base
         return top_dir
     return base
 

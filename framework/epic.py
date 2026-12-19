@@ -6046,11 +6046,14 @@ def _counts_table(label: str, groups: dict[str, list[Card]]) -> list[str]:
 
 
 def _is_private_card_visibility(card: Card) -> bool:
-    """True when the card's visibility is local_private, including unknown tiers (fail-closed clamp)."""
+    """True when the card's visibility is local_private or isolated scope, including unknown tiers (fail-closed clamp)."""
     raw = card.opt("visibility")
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return False
-    if str(raw).strip().lower() == "local_private_gitignored":
+    vis_low = raw.strip().lower() if isinstance(raw, str) else ""
+    if vis_low == "local_private_gitignored":
+        return True
+    if vis_low.startswith(("mount:", "tenant:", "stream:")) and cns_privacy._is_valid_isolated_scope_id(vis_low):
         return True
     return (
         cns_privacy.normalize_visibility_fail_closed(raw, context=f"tracked render card {card.id}") == "local_private"
@@ -8111,16 +8114,35 @@ def _find_path_overlaps(paths_a: list[str], paths_b: list[str]) -> list[tuple[st
     return hits
 
 
+def _current_home_resolved() -> Path | None:
+    try:
+        return Path.home().resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
 @functools.lru_cache(maxsize=128)
-def _resolve_shared_epic_root_cached(resolved_epic_root: str) -> str | None:
+def _resolve_shared_epic_root_cached(resolved_epic_root: str, resolved_home: str | None = None) -> str | None:
     ep_root = Path(resolved_epic_root)
+    if resolved_home is None:
+        home_resolved = _current_home_resolved()
+    else:
+        home_resolved = Path(resolved_home) if resolved_home else None
     # Fast path: in a primary checkout, .git is a directory (linked worktrees have .git as a file).
+    # Skip uninitialized $HOME/.git and stop at explicit non-Git SwarmCNS workspace roots.
     for p in (ep_root, *ep_root.parents):
+        if home_resolved is not None and p == home_resolved and not _has_marker_file(p, _EXPLICIT_HOME_CNS_MARKERS):
+            continue
         git_entry = p / ".git"
-        if git_entry.is_dir():
+        try:
+            if git_entry.is_dir():
+                return None
+            if git_entry.is_file():
+                break
+        except OSError:
+            continue
+        if _has_marker_file(p, _NON_GIT_WORKSPACE_ROOT_MARKERS):
             return None
-        if git_entry.is_file():
-            break
     else:
         return None
     try:
@@ -8153,6 +8175,11 @@ def _resolve_shared_epic_root_cached(resolved_epic_root: str) -> str | None:
         return None
     primary_root = common_dir.parent.resolve()
     toplevel = Path(top_raw).resolve()
+    if home_resolved is not None and (
+        (primary_root == home_resolved and not _has_marker_file(primary_root, _EXPLICIT_HOME_CNS_MARKERS))
+        or (toplevel == home_resolved and not _has_marker_file(toplevel, _EXPLICIT_HOME_CNS_MARKERS))
+    ):
+        return None
     if primary_root == toplevel:
         return None
     try:
@@ -8172,7 +8199,11 @@ def resolve_shared_epic_for_claim(epic: Epic) -> Epic:
     always synchronize on the single shared primary checkout's ``_eos/.eos.lock`` and ``_eos/work/<ID>.md``
     rather than silently locking or mutating a worktree-local copy.
     """
-    target = _resolve_shared_epic_root_cached(str(epic.root.resolve()))
+    home = _current_home_resolved()
+    target = _resolve_shared_epic_root_cached(
+        str(epic.root.resolve()),
+        str(home) if home is not None else "",
+    )
     return Epic(Path(target)) if target is not None else epic
 
 
