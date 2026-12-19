@@ -4508,7 +4508,14 @@ class MovedTarget:
     warnings: list[str] = field(default_factory=list)
 
 
-def resolve_moved_to(epic: Epic, moved_to: str | None, label: str, hops: int = 0) -> MovedTarget:
+def resolve_moved_to(
+    epic: Epic,
+    moved_to: str | None,
+    label: str,
+    hops: int = 0,
+    *,
+    viewer: Any = None,
+) -> MovedTarget:
     """Resolve `moved_to`. A target epic without `_eos/` (or not found) is a warning; a missing card is an error."""
     if not moved_to:
         return MovedTarget(None, [f"{label}: status moved needs 'moved_to: <EPIC_ID>/<card id>'"])
@@ -4531,17 +4538,28 @@ def resolve_moved_to(epic: Epic, moved_to: str | None, label: str, hops: int = 0
     path = meta_dir / "work" / f"{target_card}.md"
     if not path.is_file():
         return MovedTarget(None, [f"{label}: moved_to {moved_to!r}: no card {target_card} in {target_epic}'s {meta_dir.name}/work/"])
-    tc = parse_card(path)
+    tc = parse_card(path, viewer=viewer)
+    if viewer is not None and str(getattr(tc, "read_state", "readable") or "readable") in ("locked", "redacted"):
+        return MovedTarget(None, warnings=[f"{label}: target epic {target_epic} was not found under specs/; the move cannot be verified"])
     if tc.error:
         return MovedTarget(None, [f"{label}: moved_to {moved_to!r}: target card is unreadable ({tc.error})"])
     if tc.status == "moved":
-        return resolve_moved_to(Epic(folder), tc.opt("moved_to"), f"{label} -> {moved_to}", hops + 1)
+        return resolve_moved_to(Epic(folder), tc.opt("moved_to"), f"{label} -> {moved_to}", hops + 1, viewer=viewer)
     return MovedTarget(tc.status)
 
 
-def moved_follow(epic: Epic, cards: dict[str, Card]) -> dict[str, str | None]:
+def moved_follow(
+    epic: Epic,
+    cards: dict[str, Card],
+    *,
+    viewer: Any = None,
+) -> dict[str, str | None]:
     """For each moved card, the status of the card it moved to (None when it cannot be read)."""
-    return {c.id: resolve_moved_to(epic, c.opt("moved_to"), c.id).status for c in cards.values() if c.status == "moved" and not c.error}
+    return {
+        c.id: resolve_moved_to(epic, c.opt("moved_to"), c.id, viewer=viewer).status
+        for c in cards.values()
+        if c.status == "moved" and not c.error
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -5021,6 +5039,7 @@ def validate(
     *,
     cards: dict[str, Card] | None = None,
     follow: dict[str, str | None] | None = None,
+    viewer: Any = None,
 ) -> Report:
     """Check the epic. Currency of derived files (generated/, the STATE.md auto section) is a warning, because
     agents do not render (D-20261010-03); with `strict=True` (the orchestrator's checkpoint) it is an error."""
@@ -5034,17 +5053,51 @@ def validate(
     rep.errors.extend(check_epic_front_matter(epic))
 
     if cards is None:
-        cards, load_errs = load_cards(epic)
+        cards, load_errs = load_cards(epic, viewer=viewer)
     else:
         load_errs = []
+    if viewer is not None or any(
+        str(getattr(_c, "read_state", "readable") or "readable") in ("locked", "redacted")
+        for _c in cards.values()
+    ):
+        _hidden_tokens: set[str] = set()
+        _visible_cards: dict[str, Card] = {}
+        for _cid, _c in cards.items():
+            if str(getattr(_c, "read_state", "readable") or "readable") in ("locked", "redacted"):
+                if _cid:
+                    _hidden_tokens.add(_cid)
+                if _c.path is not None:
+                    _hidden_tokens.add(_c.path.name)
+                    _hidden_tokens.add(_c.path.stem)
+                continue
+            _visible_cards[_cid] = _c
+        cards = _visible_cards
+        if _hidden_tokens and load_errs:
+            _hidden_res = [
+                re.compile(rf"(?<![\w-]){re.escape(_tok)}(?![\w-])")
+                for _tok in _hidden_tokens
+            ]
+            load_errs = [
+                _err for _err in load_errs if not any(rx.search(_err) for rx in _hidden_res)
+            ]
     rep.errors.extend(load_errs)
-    decisions, dec_errs = load_decisions(epic)
+    decisions_locked = False
+    if viewer is not None:
+        cs = _storage_spi()
+        try:
+            decisions, dec_errs = load_decisions(epic, viewer=viewer)
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+            decisions, dec_errs = [], []
+            decisions_locked = True
+    else:
+        decisions, dec_errs = load_decisions(epic)
     rep.errors.extend(dec_errs)
-    rep.errors.extend(validate_decisions(epic, decisions, decisions_base, warnings=rep.warnings))
-    rep.errors.extend(check_decision_fields(decisions))
+    if not decisions_locked:
+        rep.errors.extend(validate_decisions(epic, decisions, decisions_base, warnings=rep.warnings))
+        rep.errors.extend(check_decision_fields(decisions))
     decision_ids = {d.id for d in decisions}
     if follow is None:
-        follow = moved_follow(epic, cards)
+        follow = moved_follow(epic, cards, viewer=viewer)
 
     rr_val = epic.repo_root or epic.root
     is_priv_val = _is_private_epic_context(epic, rr_val)
@@ -5083,7 +5136,7 @@ def validate(
             for ww in wo_warns:
                 rep.warnings.append(f"{c.id}: {ww}")
         if c.status == "moved" and _effective_moved_to_re(rr_val, include_local=is_priv_val, epic_root=epic.root).match(c.opt("moved_to") or ""):
-            mt = resolve_moved_to(epic, c.opt("moved_to"), c.id)
+            mt = resolve_moved_to(epic, c.opt("moved_to"), c.id, viewer=viewer)
             rep.errors.extend(mt.errors)
             rep.warnings.extend(mt.warnings)
         for label, ph in (("Scope", PLACEHOLDER_SCOPE), ("Acceptance", PLACEHOLDER_ACCEPTANCE)):

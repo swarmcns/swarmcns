@@ -520,6 +520,84 @@ def _is_meta_private(meta: Mapping[str, Any]) -> bool:
     return vis in ("private", "local_private", "internal")
 
 
+def _narrow_scope_monotonic(base_scope: str, extra_scope: str | None) -> str:
+    """Monotonically narrow ``base_scope`` with ``extra_scope`` (never widen)."""
+    b = str(base_scope or "public").strip() or "public"
+    e = str(extra_scope or "").strip()
+    if not e or e == b:
+        return b
+    rank = {"public": 0, "repo_private": 1, "local_private": 2}
+    b_iso = b not in rank
+    e_iso = e not in rank
+    if e_iso and not b_iso:
+        return e
+    if b_iso and not e_iso:
+        return b
+    if not b_iso and not e_iso:
+        return e if rank[e] > rank[b] else b
+    return e
+
+
+def _load_sidecar_scope_map_fast(root: Path) -> tuple[bool, dict[str, str], str | None]:
+    """Load ``.cns-local`` / legacy ``.eos-local`` ``storage_scopes_default.json`` once, lock-free."""
+    merged: dict[str, str] = {}
+    for dname in (".eos-local", ".cns-local"):
+        ldir = root / dname
+        if os.path.islink(str(ldir)):
+            return False, {}, f"Symlink local metadata directory rejected: {dname}"
+        if not ldir.is_dir():
+            continue
+        sc_path = ldir / "storage_scopes_default.json"
+        if os.path.islink(str(sc_path)):
+            return False, {}, f"Symlink scope sidecar rejected: {dname}/storage_scopes_default.json"
+        if not sc_path.is_file():
+            continue
+        try:
+            raw, _, _ = _read_bounded_nofollow(sc_path, 4 * 1024 * 1024)
+        except OSError as exc:
+            return False, {}, f"Failed to read scope sidecar {dname}/storage_scopes_default.json: {exc}"
+        try:
+            decoded = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return False, {}, f"Corrupt scope sidecar {dname}/storage_scopes_default.json: {exc}"
+        if not isinstance(decoded, dict):
+            return False, {}, f"Scope sidecar {dname}/storage_scopes_default.json must contain a JSON object"
+        if (
+            "scopes" in decoded
+            and isinstance(decoded.get("scopes"), dict)
+            and set(decoded.keys()) <= {"version", "scopes"}
+        ):
+            raw_entries = decoded["scopes"]
+        else:
+            raw_entries = decoded
+        for k, v in raw_entries.items():
+            if not isinstance(k, str) or not k.strip():
+                return False, {}, f"Invalid key in scope sidecar {dname}/storage_scopes_default.json"
+            val = str(v or "").strip()
+            if not val:
+                return False, {}, f"Invalid scope value in scope sidecar {dname}/storage_scopes_default.json"
+            norm_k = k.replace("\\", "/").strip("/")
+            if norm_k:
+                prev = merged.get(norm_k)
+                merged[norm_k] = _narrow_scope_monotonic(prev, val) if prev else val
+    return True, merged, None
+
+
+def _sidecar_scope_for_rel(sidecar_scopes: Mapping[str, str], rel_posix: str) -> str | None:
+    if not sidecar_scopes:
+        return None
+    norm = rel_posix.replace("\\", "/").strip("/")
+    hit = sidecar_scopes.get(norm)
+    alt: str | None = None
+    if "/_cns/" in norm:
+        alt = sidecar_scopes.get(norm.replace("/_cns/", "/_eos/", 1))
+    elif "/_eos/" in norm:
+        alt = sidecar_scopes.get(norm.replace("/_eos/", "/_cns/", 1))
+    if hit and alt:
+        return _narrow_scope_monotonic(hit, alt)
+    return hit or alt
+
+
 def _resolve_scope_from_meta(
     meta: Mapping[str, Any],
     *,
@@ -902,8 +980,15 @@ def run_preflight_check(
     block_on_warnings = eff_block_on == "warn_only"
     privacy_partition = "public" if exclude_private else "full"
 
-    # 1. Privacy partition pre-check (PRIV-06)
+    # 1. Privacy partition pre-check (PRIV-06) + durable sidecar scopes loaded once per call
     priv_ok, policy, all_streams, priv_names, priv_prefixes, priv_err = _collect_private_scope_fast(root)
+    if priv_ok:
+        sc_ok, sidecar_scopes, sc_err = _load_sidecar_scope_map_fast(root)
+        if not sc_ok:
+            priv_ok = False
+            priv_err = sc_err
+    else:
+        sidecar_scopes = {}
     if not priv_ok:
         gate = evaluate_preflight_gate(
             privacy_partition_ok=False,
@@ -1082,15 +1167,26 @@ def run_preflight_check(
                     configured_streams=all_streams,
                 )
             )
-            _ep_scope_eff = _resolve_scope_from_meta(
+            _ep_scope_base = _resolve_scope_from_meta(
                 _ep_meta,
                 fallback_scope="public",
                 is_local_priv=_ep_priv_stream,
             )
-            _ep_locked = _ep_scope_eff not in eff_visible
+            _ep_rel_md = f"{_rel_ep}/{_meta_dir.name}/EPIC.md" if _rel_ep != "." else f"{_meta_dir.name}/EPIC.md"
+            _ep_sc_scope = _sidecar_scope_for_rel(sidecar_scopes, _ep_rel_md)
+            _ep_scope_eff = _narrow_scope_monotonic(_ep_scope_base, _ep_sc_scope)
+            _ep_locked = (
+                (_ep_scope_eff not in eff_visible)
+                or (_ep_scope_base not in eff_visible)
+                or (bool(_ep_sc_scope) and _ep_sc_scope not in eff_visible)
+            )
             _ep_id = str(_ep_meta.get("id") or _ep_dir.name).strip() or _ep_dir.name
             if _ep_locked:
                 locked_scopes_set.add(_ep_scope_eff)
+                if _ep_sc_scope and _ep_sc_scope not in eff_visible:
+                    locked_scopes_set.add(_ep_sc_scope)
+                if _ep_scope_base not in eff_visible:
+                    locked_scopes_set.add(_ep_scope_base)
                 locked_path_prefixes[_ep_scope_eff].append(_rel_ep)
                 node_scopes_map[_ep_id] = _ep_scope_eff
                 node_scopes_map[_rel_ep] = _ep_scope_eff
@@ -1119,15 +1215,32 @@ def run_preflight_check(
                         policy=policy,
                     )
                 )
-                _lc_scope = _resolve_scope_from_meta(
+                _lc_scope_base = _resolve_scope_from_meta(
                     _cm,
                     fallback_scope=_ep_scope_eff,
                     is_local_priv=_c_priv_policy,
                 )
+                try:
+                    _c_rel_md = Path(_de.path).relative_to(root).as_posix()
+                except ValueError:
+                    _c_rel_md = _de.name
+                _lc_sc_scope = _sidecar_scope_for_rel(sidecar_scopes, _c_rel_md)
+                _lc_scope = _narrow_scope_monotonic(_lc_scope_base, _lc_sc_scope)
                 if _ep_locked and _lc_scope in eff_visible:
                     _lc_scope = _ep_scope_eff
-                if _lc_scope in eff_visible:
+                _lc_locked = (
+                    _ep_locked
+                    or (_lc_scope not in eff_visible)
+                    or (_lc_scope_base not in eff_visible)
+                    or (bool(_lc_sc_scope) and _lc_sc_scope not in eff_visible)
+                )
+                if not _lc_locked:
                     continue
+                if _lc_scope in eff_visible:
+                    if _lc_sc_scope and _lc_sc_scope not in eff_visible:
+                        _lc_scope = _lc_sc_scope
+                    elif _lc_scope_base not in eff_visible:
+                        _lc_scope = _lc_scope_base
                 locked_scopes_set.add(_lc_scope)
                 locked_artifact_count += 1
                 node_scopes_map[_uid] = _lc_scope
@@ -1182,13 +1295,22 @@ def run_preflight_check(
                 configured_streams=all_streams,
             )
         )
-        ep_scope = _resolve_scope_from_meta(
+        ep_scope_base = _resolve_scope_from_meta(
             ep_meta,
             fallback_scope="public",
             is_local_priv=ep_is_priv,
         )
-        ep_locked = ep_scope not in eff_visible
+        ep_rel_md = f"{rel_ep}/{meta_dir.name}/EPIC.md" if rel_ep != "." else f"{meta_dir.name}/EPIC.md"
+        ep_sc_scope = _sidecar_scope_for_rel(sidecar_scopes, ep_rel_md)
+        ep_scope = _narrow_scope_monotonic(ep_scope_base, ep_sc_scope)
+        ep_locked = (
+            (ep_scope not in eff_visible)
+            or (ep_scope_base not in eff_visible)
+            or (bool(ep_sc_scope) and ep_sc_scope not in eff_visible)
+        )
         if ep_locked:
+            if ep_scope in eff_visible:
+                ep_scope = ep_sc_scope if (ep_sc_scope and ep_sc_scope not in eff_visible) else ep_scope_base
             private_tokens_for_scrub.add(epic_id)
             private_tokens_for_scrub.add(rel_ep)
             locked_scopes_set.add(ep_scope)
@@ -1245,12 +1367,25 @@ def run_preflight_check(
                     policy=policy,
                 )
             )
-            c_scope_eff = _resolve_scope_from_meta(
+            c_scope_base = _resolve_scope_from_meta(
                 cmeta,
                 fallback_scope=ep_scope,
                 is_local_priv=c_is_priv,
             )
-            if c_scope_eff not in eff_visible:
+            try:
+                c_rel_md = cpath.relative_to(root).as_posix()
+            except ValueError:
+                c_rel_md = cpath.name
+            c_sc_scope = _sidecar_scope_for_rel(sidecar_scopes, c_rel_md)
+            c_scope_eff = _narrow_scope_monotonic(c_scope_base, c_sc_scope)
+            c_locked = (
+                (c_scope_eff not in eff_visible)
+                or (c_scope_base not in eff_visible)
+                or (bool(c_sc_scope) and c_sc_scope not in eff_visible)
+            )
+            if c_locked:
+                if c_scope_eff in eff_visible:
+                    c_scope_eff = c_sc_scope if (c_sc_scope and c_sc_scope not in eff_visible) else c_scope_base
                 private_tokens_for_scrub.add(uid)
                 private_tokens_for_scrub.add(cid)
                 try:
