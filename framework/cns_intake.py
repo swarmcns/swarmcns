@@ -80,6 +80,15 @@ def _storage_spi() -> Any:
     return _cs
 
 
+def _git_plain_store_cls() -> Any:
+    """Return ``GitPlainStore`` class for reading local POSIX disk inputs outside repo storage."""
+    try:
+        from cns_storage_git import GitPlainStore
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from .cns_storage_git import GitPlainStore  # type: ignore[no-redef]
+    return GitPlainStore
+
+
 def _leases_spi() -> Any:
     """Lazy-load pure-stdlib ``cns_storage_leases``."""
     try:
@@ -2575,9 +2584,15 @@ def _matches_support_public_address(
     return None
 
 
-def _check_triage_dest_gitignored_private(root: Path) -> bool:
+def _check_triage_dest_gitignored_private(root: Path, *, store: Any = None) -> bool:
     """Verify the configured ``triage_inbox`` destination passes privacy/gitignore checks."""
     try:
+        cs = _storage_spi()
+        eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
+        if not _is_posix_store(eff_store):
+            # Non-POSIX store backends (e.g. sqlite_local) have no Git worktree or .gitignore;
+            # intake drops are quarantined strictly inside logical .cns-local/streams/* with SCOPE_LOCAL_PRIVATE.
+            return True
         inbox_ep = resolve_triage_inbox_epic_dir(root)
         res = cns_privacy.enforce_card_write_privacy(
             root,
@@ -2602,6 +2617,9 @@ def sync_email_inbox(
     config_path: Path | str | None = None,
     require_0600_config: bool = True,
     now_ts: float | None = None,
+    store: Any = None,
+    viewer: Any = None,
+    leases: Any = None,
 ) -> dict[str, Any]:
     """Ingest emails from JSON, EML, mbox, stdin, or configured ``pull_command_argv``.
 
@@ -2612,6 +2630,8 @@ def sync_email_inbox(
     if raw_root.is_symlink():
         raise IntakeValidationError(f"Refusing symlinked repo_root: {raw_root}")
     root = raw_root.resolve()
+    cs = _storage_spi()
+    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root).get_provider()
 
     cfg = load_inbox_bridge_config(root, config_path=config_path, require_0600=require_0600_config)
     records: list[dict[str, Any]] = []
@@ -2630,10 +2650,15 @@ def sync_email_inbox(
 
     if from_json is not None:
         jf = _safe_input_file(from_json, "from_json")
-        records.extend(_parse_json_records(_spi_read_text(jf, repo_root=jf.parent)))
+        jf_store = _git_plain_store_cls()(jf.parent)
+        records.extend(_parse_json_records(_spi_read_text(jf, repo_root=jf.parent, store=jf_store)))
     elif from_eml is not None:
         ef = _safe_input_file(from_eml, "from_eml")
-        msg = email.message_from_bytes(_spi_read_bytes(ef, repo_root=ef.parent), policy=email.policy.default)
+        ef_store = _git_plain_store_cls()(ef.parent)
+        msg = email.message_from_bytes(
+            _spi_read_bytes(ef, repo_root=ef.parent, store=ef_store),
+            policy=email.policy.default,
+        )
         records.append(_extract_email_message_record(msg))
     elif from_mbox is not None:
         mf = _safe_input_file(from_mbox, "from_mbox")
@@ -2673,9 +2698,9 @@ def sync_email_inbox(
             "Provide one of from_json, from_eml, from_mbox, stdin_text, or configure pull_command_argv"
         )
 
-    dedup_ids = _load_dedup_ids(root)
+    dedup_ids = _load_dedup_ids(root, store=eff_store, viewer=viewer)
     dedup_set = set(dedup_ids)
-    dest_ok = _check_triage_dest_gitignored_private(root)
+    dest_ok = _check_triage_dest_gitignored_private(root, store=eff_store)
     max_body = int(cfg["max_body_bytes"])
 
     cns_routing_mod = _import_sibling("cns_routing")
@@ -2814,6 +2839,9 @@ def sync_email_inbox(
             max_body_bytes=max_body,
             rate_limit_per_hour=int(cfg["rate_limit_per_hour"]),
             now_ts=now_ts,
+            store=eff_store,
+            viewer=viewer,
+            leases=leases,
             **drop_kwargs,
         )
         dedup_ids.append(dedup_key)
@@ -2833,7 +2861,7 @@ def sync_email_inbox(
             "decision": gate_decision,
         })
 
-    _save_dedup_ids(root, dedup_ids)
+    _save_dedup_ids(root, dedup_ids, store=eff_store)
     return {
         "ok": True,
         "ingested": ingested,

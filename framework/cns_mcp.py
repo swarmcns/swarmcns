@@ -789,14 +789,19 @@ def evaluate_mcp_resource_gate(
         ``ViewerContext.can_see(item_scope)`` (never widens beyond profile/multi-user ceiling).
     """
     if viewer is not None or item_scope is not None:
+        cs = streams_mod._storage_spi()
         eff_scope = (
             streams_mod._derive_item_scope_id(explicit_scope=item_scope, is_private=bool(is_private_stream))
         )
+        if bool(is_private_stream) and eff_scope == cs.SCOPE_PUBLIC:
+            eff_scope = cs.SCOPE_LOCAL_PRIVATE
         profile_ceiling = (
             bool(profile_allows_private_opt_in)
             and not bool(is_multi_user)
             and not bool(exclude_private_requested)
         )
+        if bool(is_private_stream) and not profile_ceiling:
+            return "filter_private"
         eff_viewer = streams_mod._resolve_viewer_context(
             viewer=viewer,
             exclude_private=True if not profile_ceiling else None,
@@ -805,7 +810,7 @@ def evaluate_mcp_resource_gate(
         )
         if not eff_viewer.can_see(eff_scope):
             return "filter_private"
-        return "allow_private_local" if (eff_scope != "public" or is_private_stream) else "allow_public"
+        return "allow_private_local" if (eff_scope != cs.SCOPE_PUBLIC or is_private_stream) else "allow_public"
     if not bool(is_private_stream):
         return "allow_public"
     if (
@@ -2013,12 +2018,25 @@ def _epic_scope_info(
             ep_fm, _ = cns_privacy._split_card_front_matter(ep_md)
         except Exception:  # noqa: BLE001 — fail closed on unreadable EPIC.md
             return (True, cs.SCOPE_LOCAL_PRIVATE)
-    raw_vis = str(ep_fm.get("visibility") or "").strip().lower()
-    if bool(ep_fm.get("private")) or raw_vis in ("private", "local_private"):
+    raw_vis_val = ep_fm.get("visibility")
+    raw_vis = str(raw_vis_val or "").strip().lower() if raw_vis_val is not True else "private"
+    ep_priv_raw = ep_fm.get("private")
+    ep_is_priv_raw = ep_fm.get("is_private")
+    ep_meta_is_priv = bool(
+        ep_priv_raw is True
+        or (isinstance(ep_priv_raw, str) and ep_priv_raw.strip().lower() in ("true", "yes", "1"))
+        or ep_is_priv_raw is True
+        or (isinstance(ep_is_priv_raw, str) and ep_is_priv_raw.strip().lower() in ("true", "yes", "1"))
+        or raw_vis_val is True
+        or raw_vis in ("private", "local_private")
+    )
+    if ep_meta_is_priv:
         return (True, cs.SCOPE_LOCAL_PRIVATE)
     ep_scope = _item_scope_for_row(ep_fm, is_private=ep_priv)
     if ep_priv and ep_scope == cs.SCOPE_PUBLIC:
         ep_scope = cs.SCOPE_LOCAL_PRIVATE
+    elif raw_vis in ("repo_private", "tracked") and ep_scope == cs.SCOPE_PUBLIC:
+        ep_scope = cs.SCOPE_REPO_PRIVATE
     return (bool(ep_priv or ep_scope != cs.SCOPE_PUBLIC), ep_scope)
 
 
@@ -2031,11 +2049,28 @@ def _derive_effective_card_scope(
     """Derive effective ScopeId for a card within an epic without widening."""
     cs = streams_mod._storage_spi()
     meta = card_meta if isinstance(card_meta, Mapping) else {}
-    raw_vis = str(meta.get("visibility") or "").strip().lower()
-    if ep_scope == cs.SCOPE_LOCAL_PRIVATE or bool(meta.get("private")) or raw_vis in ("private", "local_private"):
+    raw_vis_val = meta.get("visibility")
+    raw_vis = str(raw_vis_val or "").strip().lower() if raw_vis_val is not True else "private"
+    priv_raw = meta.get("private")
+    is_priv_raw = meta.get("is_private")
+    card_meta_is_priv = bool(
+        priv_raw is True
+        or (isinstance(priv_raw, str) and priv_raw.strip().lower() in ("true", "yes", "1"))
+        or is_priv_raw is True
+        or (isinstance(is_priv_raw, str) and is_priv_raw.strip().lower() in ("true", "yes", "1"))
+        or raw_vis_val is True
+        or raw_vis in ("private", "local_private")
+    )
+    if ep_scope == cs.SCOPE_LOCAL_PRIVATE or card_meta_is_priv:
         return cs.SCOPE_LOCAL_PRIVATE
     c_scope = _item_scope_for_row(meta, is_private=card_private)
+    if card_private and c_scope == cs.SCOPE_PUBLIC:
+        return cs.SCOPE_LOCAL_PRIVATE
+    if raw_vis in ("repo_private", "tracked") and c_scope == cs.SCOPE_PUBLIC:
+        c_scope = cs.SCOPE_REPO_PRIVATE
     if c_scope == cs.SCOPE_PUBLIC and ep_scope != cs.SCOPE_PUBLIC:
+        return ep_scope
+    if c_scope == cs.SCOPE_REPO_PRIVATE and ep_scope not in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
         return ep_scope
     return c_scope
 
@@ -6226,8 +6261,14 @@ def _tool_list_worktrees(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
                     bound_meta = info
                     break
         bound_scope = str(bound_meta.get("scope_id") or "").strip() if bound_meta else None
-        is_priv_wt = bool(bound_meta and bound_meta.get("is_private")) or _is_private_path_or_epic_ref(
-            str(wt.get("branch") or ""), private_epic_names, private_epic_rels
+        is_priv_wt = (
+            bool(bound_meta and bound_meta.get("is_private"))
+            or _is_private_path_or_epic_ref(str(wt.get("branch") or ""), private_epic_names, private_epic_rels)
+            or _is_private_path_or_epic_ref(str(wt.get("path") or ""), private_epic_names, private_epic_rels)
+            or any(
+                _is_private_path_or_epic_ref(str(p), private_epic_names, private_epic_rels)
+                for p in (wt.get("dirty_eos_files") or [])
+            )
         )
         gate = evaluate_mcp_resource_gate(
             profile_allows_private_opt_in=profile_allows_private,
@@ -6293,15 +6334,19 @@ def _tool_list_worktrees(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
                 if x
             )
         dirty_eos_out = [
-            _scrub_private_refs(
-                p,
-                server.repo_root,
-                private_epic_names,
-                private_epic_rels,
-                extra_terms=priv_extra_terms,
+            "[redacted]"
+            if (filter_priv and _is_private_path_or_epic_ref(p, private_epic_names, private_epic_rels))
+            else (
+                _scrub_private_refs(
+                    p,
+                    server.repo_root,
+                    private_epic_names,
+                    private_epic_rels,
+                    extra_terms=priv_extra_terms,
+                )
+                if filter_priv
+                else p
             )
-            if filter_priv
-            else p
             for p in (wt.get("dirty_eos_files") or [])
         ]
         rows.append(
@@ -6564,7 +6609,9 @@ def _tool_worktree_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[
                 str(x) for x in (card_obj_ep, card_obj_id, card_branch) if x
             )
         chk["dirty_eos_files"] = [
-            _scrub_private_refs(
+            "[redacted]"
+            if _is_private_path_or_epic_ref(p, private_epic_names, private_epic_rels)
+            else _scrub_private_refs(
                 p,
                 server.repo_root,
                 private_epic_names,
@@ -6976,10 +7023,19 @@ def _tool_worktree_gc(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
         for w in cns_worktree.discover_worktrees(server.repo_root, target_branch=clean_target)
         if isinstance(w, dict)
     ]
-    wt_branch_by_path = {
-        str(w.get("path") or ""): str(w.get("branch") or "")
-        for w in discovered_wts
-    }
+    wt_branch_by_path: dict[str, str] = {}
+    wt_dirty_eos_by_path: dict[str, list[str]] = {}
+    for w in discovered_wts:
+        _wp_raw = str(w.get("path") or "")
+        _wp_norm = str(cns_worktree._realpath_path(Path(_wp_raw))) if _wp_raw else ""
+        _wb = str(w.get("branch") or "")
+        _wd = [str(p) for p in (w.get("dirty_eos_files") or [])]
+        if _wp_raw:
+            wt_branch_by_path[_wp_raw] = _wb
+            wt_dirty_eos_by_path[_wp_raw] = _wd
+        if _wp_norm:
+            wt_branch_by_path[_wp_norm] = _wb
+            wt_dirty_eos_by_path[_wp_norm] = _wd
     primary_wt_paths: set[str] = set()
     for w in discovered_wts:
         if w.get("is_primary") and w.get("path"):
@@ -7009,6 +7065,11 @@ def _tool_worktree_gc(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
                 (v for v in meta_by_uid.values() if v.get("branch") and v["branch"] == orig_branch),
                 None,
             )
+        dirty_files = (
+            wt_dirty_eos_by_path.get(orig_path)
+            or wt_dirty_eos_by_path.get(norm_path)
+            or []
+        )
         is_priv = (
             bool(bmeta and bmeta.get("is_private"))
             or orig_path in priv_wt_paths
@@ -7018,9 +7079,13 @@ def _tool_worktree_gc(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
             or _is_private_path_or_epic_ref(orig_path, private_epic_names, private_epic_rels)
             or _is_private_path_or_epic_ref(orig_branch, private_epic_names, private_epic_rels)
             or _is_private_path_or_epic_ref(orig_reason, private_epic_names, private_epic_rels)
+            or any(
+                _is_private_path_or_epic_ref(p, private_epic_names, private_epic_rels)
+                for p in dirty_files
+            )
         )
         item_scope = str((bmeta or {}).get("scope_id") or "").strip()
-        if not item_scope:
+        if not item_scope or (is_priv and item_scope == cs.SCOPE_PUBLIC):
             item_scope = cs.SCOPE_LOCAL_PRIVATE if is_priv else cs.SCOPE_PUBLIC
         is_isolated = item_scope.lower() not in (
             cs.SCOPE_PUBLIC,
@@ -7090,7 +7155,11 @@ def _tool_worktree_gc(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
                 protected_out_of_scope_wts.add(norm_path)
             if bound_id is not None and bound_id in safe_card_statuses:
                 safe_card_statuses[bound_id] = "scope_protected"
-        elif bound_id is None or bound_id not in safe_card_statuses:
+        elif (
+            bound_id is None
+            or bound_id not in safe_card_statuses
+            or (_is_priv and not (bmeta and bmeta.get("is_private")))
+        ):
             if wt_path:
                 protected_out_of_scope_wts.add(wt_path)
             if norm_path:
@@ -12576,10 +12645,14 @@ def build_mcp_client_config(
 
     global_cns = cns_trust.global_eos_home() / "bin" / "cns"
     global_eos = cns_trust.global_eos_home() / "bin" / "eos"
-    global_bin = global_cns if global_cns.is_file() else global_eos
     serve_args = ["--repo", str(repo), "mcp", "serve", "--profile", profile, "--agent", clean_agent]
+    global_bin = global_eos
     try:
-        has_global_bin = global_bin.is_file()
+        if global_cns.is_file():
+            global_bin = global_cns
+            has_global_bin = True
+        else:
+            has_global_bin = global_eos.is_file()
     except OSError:
         has_global_bin = False
     if has_global_bin:

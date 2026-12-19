@@ -944,6 +944,10 @@ def audit_backlog_hygiene(
         )
         if ep_meta_is_priv and ep_scope in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
             ep_scope = cs.SCOPE_LOCAL_PRIVATE
+        elif ep_is_priv and ep_scope == cs.SCOPE_PUBLIC:
+            ep_scope = cs.SCOPE_LOCAL_PRIVATE
+        elif ep_vis_norm in ("repo_private", "tracked") and ep_scope == cs.SCOPE_PUBLIC:
+            ep_scope = cs.SCOPE_REPO_PRIVATE
         try:
             if not eff_viewer.can_see(cs.validate_scope_id(ep_scope)):
                 continue
@@ -984,16 +988,34 @@ def audit_backlog_hygiene(
                 repo_root=root,
             )
             c_meta = c.meta if isinstance(getattr(c, "meta", None), dict) else {}
+            c_vis_raw = c_meta.get("visibility")
+            c_vis_norm = str(c_vis_raw or "").strip().lower() if c_vis_raw is not True else "private"
+            c_priv_raw = c_meta.get("private")
+            c_is_priv_raw = c_meta.get("is_private")
+            c_meta_is_priv = bool(
+                c_priv_raw is True
+                or (isinstance(c_priv_raw, str) and c_priv_raw.strip().lower() in ("true", "yes", "1"))
+                or c_is_priv_raw is True
+                or (isinstance(c_is_priv_raw, str) and c_is_priv_raw.strip().lower() in ("true", "yes", "1"))
+                or c_vis_raw is True
+                or c_vis_norm in ("private", "local_private")
+            )
             derived_scope = _cns_streams._derive_item_scope_id(
                 explicit_scope=c_scope or None,
                 visibility=c.opt("visibility"),
-                is_private=bool(
-                    c_is_priv
-                    or c_meta.get("private") is True
-                    or c_meta.get("is_private") is True
-                ),
+                is_private=bool(c_is_priv or c_meta_is_priv),
             )
-            if not c_scope and derived_scope == cs.SCOPE_PUBLIC and ep_scope != cs.SCOPE_PUBLIC:
+            if c_meta_is_priv and derived_scope in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
+                derived_scope = cs.SCOPE_LOCAL_PRIVATE
+            elif ep_scope == cs.SCOPE_LOCAL_PRIVATE:
+                derived_scope = cs.SCOPE_LOCAL_PRIVATE
+            elif c_is_priv and derived_scope == cs.SCOPE_PUBLIC:
+                derived_scope = cs.SCOPE_LOCAL_PRIVATE
+            elif c_vis_norm in ("repo_private", "tracked") and derived_scope == cs.SCOPE_PUBLIC:
+                derived_scope = cs.SCOPE_REPO_PRIVATE
+            if derived_scope == cs.SCOPE_PUBLIC and ep_scope != cs.SCOPE_PUBLIC:
+                derived_scope = ep_scope
+            elif derived_scope == cs.SCOPE_REPO_PRIVATE and ep_scope not in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
                 derived_scope = ep_scope
             try:
                 if not eff_viewer.can_see(cs.validate_scope_id(derived_scope)):
