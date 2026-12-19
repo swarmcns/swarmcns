@@ -3748,10 +3748,14 @@ def _collect_autopilot_scope_index(
                     continue
                 c_meta = card.meta if isinstance(getattr(card, "meta", None), dict) else {}
                 c_vis = str(c_meta.get("visibility") or "").strip().lower()
-                c_is_lp = bool(
-                    ep_is_lp
-                    or ep_scope == "local_private"
-                    or cns_privacy.card_has_local_private_policy(
+                c_raw_is_priv = c_meta.get("is_private")
+                c_explicit_lp = bool(
+                    streams._is_epic_meta_private(c_meta)
+                    or c_raw_is_priv is True
+                    or (isinstance(c_raw_is_priv, str) and c_raw_is_priv.strip().lower() in ("true", "yes", "1"))
+                )
+                c_policy_lp = bool(
+                    cns_privacy.card_has_local_private_policy(
                         c_meta, resolved_root, epic_root=ep.root, policy=policy
                     )
                 )
@@ -3764,7 +3768,7 @@ def _collect_autopilot_scope_index(
                 c_scope = streams._derive_item_scope_id(
                     explicit_scope=c_attr_scope or c_meta.get("scope_id"),
                     visibility=c_vis,
-                    is_private=c_is_lp,
+                    is_private=c_explicit_lp,
                 )
                 if c_attr_scope and c_meta.get("scope_id"):
                     c_scope = _cs_git._clamp_boundary_scope(
@@ -3772,9 +3776,11 @@ def _collect_autopilot_scope_index(
                         streams._derive_item_scope_id(
                             explicit_scope=c_meta.get("scope_id"),
                             visibility=c_vis,
-                            is_private=c_is_lp,
+                            is_private=c_explicit_lp,
                         ),
                     )
+                if c_explicit_lp:
+                    c_scope = _cs_git._clamp_boundary_scope(c_scope, "local_private")
                 if not sc_ok or not mnt_ok:
                     c_scope = _cs_git._clamp_boundary_scope(c_scope, "local_private")
                 else:
@@ -3789,13 +3795,15 @@ def _collect_autopilot_scope_index(
                                 if sc_val:
                                     c_scope = _cs_git._clamp_boundary_scope(c_scope, sc_val)
                             for mr, m_scope in mount_scope_roots:
-                                if cp_res == mr or cp_res.is_relative_to(mr):
+                                if _mount_root_applies(resolved_root, cp_res, mr, _cs_git):
                                     c_scope = _cs_git._clamp_boundary_scope(c_scope, m_scope)
                         except OSError:
                             c_scope = _cs_git._clamp_boundary_scope(c_scope, "local_private")
-                if c_matches_pol and c_scope == "public":
-                    c_scope = "local_private" if c_is_lp else "repo_private"
                 c_scope = _cs_git._clamp_boundary_scope(ep_scope, c_scope)
+                if c_scope in ("public", "repo_private") and c_policy_lp:
+                    c_scope = "local_private"
+                elif c_matches_pol and c_scope == "public":
+                    c_scope = "repo_private"
                 if fail_closed or ep_md_failed:
                     is_blocked = True
                 elif viewer is None:
@@ -4520,6 +4528,26 @@ def _load_mount_scope_roots(repo_root: Path) -> tuple[bool, list[tuple[Path, str
     return True, out
 
 
+def _mount_root_applies(
+    repo_res: Path,
+    target_res: Path,
+    mr: Path,
+    cs_git_mod: Any,
+) -> bool:
+    """Return True when a configured mount floor ``mr`` applies to ``target_res``.
+
+    Mirrors ``GitPlainStore._default_scope_for_rel``: root ``storage.default_scope``
+    (``mr == repo_res``) does not override ``_LOCAL_PRIVATE_PREFIXES``.
+    """
+    if target_res != mr and not target_res.is_relative_to(mr):
+        return False
+    if mr == repo_res and target_res.is_relative_to(repo_res):
+        rel_posix = target_res.relative_to(repo_res).as_posix()
+        if cs_git_mod._is_local_private_rel(rel_posix):
+            return False
+    return True
+
+
 def _resolve_epic_stream_scope(
     repo_root: Path,
     epic_root: Path,
@@ -4588,9 +4616,10 @@ def _resolve_epic_stream_scope(
     if not eff_m_ok:
         return True, "local_private"
     try:
+        rr_res = repo_root.resolve()
         ep_res = epic_root.resolve()
         for mr, m_scope in eff_m_roots:
-            if ep_res == mr or ep_res.is_relative_to(mr):
+            if _mount_root_applies(rr_res, ep_res, mr, _cs_git_ms):
                 ep_scope = _cs_git_ms._clamp_boundary_scope(ep_scope, m_scope)
     except Exception:  # noqa: BLE001 — fail closed on invalid mount path/scope
         return True, "local_private"
@@ -4762,40 +4791,44 @@ def _collect_orchestration_snapshot(
                 uid = f"{ep.name}/{cid}"
                 vis = str(card.opt("visibility") or "").strip().lower()
                 c_meta = getattr(card, "meta", None) if isinstance(getattr(card, "meta", None), dict) else {}
+                c_matches_pol = bool(cns_privacy.card_matches_private_policy(card_meta=c_meta, repo_root=root))
                 c_is_priv = bool(
                     ep_is_priv
                     or vis in ("private", "local_private", "repo_private")
                     or c_meta.get("private") is True
                     or c_meta.get("is_private") is True
                     or str(card.opt("stream") or "").strip().lower() == "private"
-                    or cns_privacy.card_matches_private_policy(card_meta=c_meta, repo_root=root)
+                    or c_matches_pol
                 )
-                c_is_lp = bool(
-                    ep_is_priv
-                    or ep_scope == "local_private"
-                    or cns_privacy.card_has_local_private_policy(
+                c_raw_is_priv = c_meta.get("is_private")
+                c_explicit_lp = bool(
+                    streams._is_epic_meta_private(c_meta)
+                    or c_raw_is_priv is True
+                    or (isinstance(c_raw_is_priv, str) and c_raw_is_priv.strip().lower() in ("true", "yes", "1"))
+                    or str(card.opt("stream") or "").strip().lower() == "private"
+                )
+                c_policy_lp = bool(
+                    cns_privacy.card_has_local_private_policy(
                         c_meta, root, epic_root=ep.root
                     )
                 )
+                import cns_storage_git as _cs_git_orch  # noqa: PLC0415
+
                 raw_c_scope = str(c_meta.get("scope_id") or "").strip()
-                if raw_c_scope:
-                    c_scope = streams._derive_item_scope_id(
-                        explicit_scope=raw_c_scope,
-                        visibility=vis,
-                        is_private=c_is_lp,
-                    )
-                else:
-                    c_scope = streams._derive_item_scope_id(
-                        visibility=vis,
-                        is_private=c_is_lp,
-                    )
-                    if c_scope == "public" and ep_scope != "public":
-                        c_scope = ep_scope
-                if c_scope == "public" and ep_scope != "public":
-                    c_scope = ep_scope
-                elif c_scope == "repo_private" and ep_scope not in ("public", "repo_private"):
-                    c_scope = ep_scope
-                if not eff_viewer.can_see(c_scope):
+                c_scope = streams._derive_item_scope_id(
+                    explicit_scope=raw_c_scope or None,
+                    visibility=vis,
+                    is_private=c_explicit_lp,
+                )
+                if c_explicit_lp:
+                    c_scope = _cs_git_orch._clamp_boundary_scope(c_scope, "local_private")
+                c_scope = _cs_git_orch._clamp_boundary_scope(ep_scope, c_scope)
+                if c_scope in ("public", "repo_private") and c_policy_lp:
+                    c_scope = "local_private"
+                elif c_matches_pol and c_scope == "public":
+                    c_scope = "repo_private"
+                c_is_lp = bool(ep_is_priv or c_explicit_lp or c_scope == "local_private")
+                if not _viewer_can_see_scope(eff_viewer, c_scope):
                     continue
                 if (bool(exclude_private) and c_is_priv) or (eff_exclude_private and c_is_lp):
                     continue
@@ -5178,10 +5211,14 @@ def _filter_quarantined_cards_for_viewer(
             continue
         c_meta = card.meta if isinstance(getattr(card, "meta", None), dict) else {}
         c_vis = str(c_meta.get("visibility") or "").strip().lower()
-        c_is_lp = bool(
-            ep_is_lp
-            or ep_scope == "local_private"
-            or cns_privacy.card_has_local_private_policy(
+        c_raw_is_priv = c_meta.get("is_private")
+        c_explicit_lp = bool(
+            streams._is_epic_meta_private(c_meta)
+            or c_raw_is_priv is True
+            or (isinstance(c_raw_is_priv, str) and c_raw_is_priv.strip().lower() in ("true", "yes", "1"))
+        )
+        c_policy_lp = bool(
+            cns_privacy.card_has_local_private_policy(
                 c_meta, repo_root, epic_root=ep.root, policy=policy
             )
         )
@@ -5194,7 +5231,7 @@ def _filter_quarantined_cards_for_viewer(
         c_scope = streams._derive_item_scope_id(
             explicit_scope=c_attr_scope or c_meta.get("scope_id"),
             visibility=c_vis,
-            is_private=c_is_lp,
+            is_private=c_explicit_lp,
         )
         if c_attr_scope and c_meta.get("scope_id"):
             c_scope = _cs_git_q._clamp_boundary_scope(
@@ -5202,9 +5239,11 @@ def _filter_quarantined_cards_for_viewer(
                 streams._derive_item_scope_id(
                     explicit_scope=c_meta.get("scope_id"),
                     visibility=c_vis,
-                    is_private=c_is_lp,
+                    is_private=c_explicit_lp,
                 ),
             )
+        if c_explicit_lp:
+            c_scope = _cs_git_q._clamp_boundary_scope(c_scope, "local_private")
         c_path = getattr(card, "path", None)
         if not sc_ok or not mnt_ok:
             c_scope = _cs_git_q._clamp_boundary_scope(c_scope, "local_private")
@@ -5218,13 +5257,15 @@ def _filter_quarantined_cards_for_viewer(
                     if sc_val:
                         c_scope = _cs_git_q._clamp_boundary_scope(c_scope, sc_val)
                 for mr, m_scope in mount_scope_roots:
-                    if cp_res == mr or cp_res.is_relative_to(mr):
+                    if _mount_root_applies(repo_res, cp_res, mr, _cs_git_q):
                         c_scope = _cs_git_q._clamp_boundary_scope(c_scope, m_scope)
             except Exception:  # noqa: BLE001
                 continue
-        if c_matches_pol and c_scope == "public":
-            c_scope = "local_private" if c_is_lp else "repo_private"
         c_scope = _cs_git_q._clamp_boundary_scope(ep_scope, c_scope)
+        if c_scope in ("public", "repo_private") and c_policy_lp:
+            c_scope = "local_private"
+        elif c_matches_pol and c_scope == "public":
+            c_scope = "repo_private"
         if not _viewer_can_see_scope(eff_viewer, c_scope):
             continue
         kept.append(uid)
@@ -5532,6 +5573,11 @@ def _collect_autopilot_dry_run_payload(
     ready_items: list[dict[str, Any]] = []
     if ctx.epic_mod is not None:
         try:
+            import cns_storage_git as _cs_git_dr  # noqa: PLC0415
+
+            dr_repo_res = ctx.repo_root.resolve()
+            dr_sc_ok, dr_sidecar_map = _load_merged_sidecar_scope_map(dr_repo_res)
+            dr_mnt_ok, dr_mount_roots = _load_mount_scope_roots(dr_repo_res)
             dr_cfg_streams = cns_privacy._load_all_configured_streams(ctx.repo_root)
             for ep in _discover_epics_for_site(ctx.repo_root, ctx.epic_mod):
                 if epic_id and ep.name != epic_id:
@@ -5553,8 +5599,25 @@ def _collect_autopilot_dry_run_payload(
                     except Exception:  # noqa: BLE001
                         ep_meta_dr = {}
                 ep_is_priv, ep_scope = _resolve_epic_stream_scope(
-                    ctx.repo_root, ep.root, ep_meta_dr, configured_streams=dr_cfg_streams
+                    ctx.repo_root,
+                    ep.root,
+                    ep_meta_dr,
+                    configured_streams=dr_cfg_streams,
+                    mount_scope_roots=dr_mount_roots,
+                    mount_scope_ok=dr_mnt_ok,
                 )
+                if not dr_sc_ok:
+                    ep_scope = _cs_git_dr._clamp_boundary_scope(ep_scope, "local_private")
+                elif dr_sidecar_map:
+                    ep_scope = _narrow_epic_scope_with_sidecar(
+                        dr_repo_res,
+                        ep.root,
+                        ep_scope,
+                        dr_sidecar_map,
+                        ep_md=ep_md,
+                        meta_dir=getattr(ep, "meta_dir", ep.root),
+                        cs_git_mod=_cs_git_dr,
+                    )
                 if excl_priv and ep_is_priv:
                     continue
                 if not _viewer_can_see_scope(_eff_v, ep_scope):
@@ -5565,38 +5628,60 @@ def _collect_autopilot_dry_run_payload(
                         continue
                     rc_meta = getattr(rc, "meta", None) if isinstance(getattr(rc, "meta", None), dict) else {}
                     rc_vis = str(rc.opt("visibility") or "").strip().lower()
+                    rc_matches_pol = bool(
+                        cns_privacy.card_matches_private_policy(card_meta=rc_meta, repo_root=ctx.repo_root)
+                    )
+                    rc_vis_is_priv = rc_vis in ("private", "local_private", "repo_private")
                     rc_is_priv = bool(
                         ep_is_priv
-                        or rc_vis in ("private", "local_private", "repo_private")
+                        or rc_vis_is_priv
                         or rc_meta.get("private") is True
                         or rc_meta.get("is_private") is True
-                        or cns_privacy.card_matches_private_policy(card_meta=rc_meta, repo_root=ctx.repo_root)
+                        or rc_matches_pol
                     )
-                    rc_is_lp = bool(
-                        ep_is_priv
-                        or ep_scope == "local_private"
-                        or cns_privacy.card_has_local_private_policy(
+                    rc_raw_is_priv = rc_meta.get("is_private")
+                    rc_explicit_lp = bool(
+                        streams._is_epic_meta_private(rc_meta)
+                        or rc_raw_is_priv is True
+                        or (isinstance(rc_raw_is_priv, str) and rc_raw_is_priv.strip().lower() in ("true", "yes", "1"))
+                    )
+                    rc_policy_lp = bool(
+                        cns_privacy.card_has_local_private_policy(
                             rc_meta, ctx.repo_root, epic_root=ep.root
                         )
                     )
                     raw_rc_scope = str(rc_meta.get("scope_id") or "").strip()
-                    if raw_rc_scope:
-                        rc_scope = streams._derive_item_scope_id(
-                            explicit_scope=raw_rc_scope,
-                            visibility=rc_vis,
-                            is_private=rc_is_lp,
-                        )
+                    rc_scope = streams._derive_item_scope_id(
+                        explicit_scope=raw_rc_scope or None,
+                        visibility=rc_vis,
+                        is_private=rc_explicit_lp,
+                    )
+                    if rc_explicit_lp:
+                        rc_scope = _cs_git_dr._clamp_boundary_scope(rc_scope, "local_private")
+                    if not dr_sc_ok or not dr_mnt_ok:
+                        rc_scope = _cs_git_dr._clamp_boundary_scope(rc_scope, "local_private")
                     else:
-                        rc_scope = streams._derive_item_scope_id(
-                            visibility=rc_vis,
-                            is_private=rc_is_lp,
-                        )
-                        if rc_scope == "public" and ep_scope != "public":
-                            rc_scope = ep_scope
-                    if rc_scope == "public" and ep_scope != "public":
-                        rc_scope = ep_scope
-                    elif rc_scope == "repo_private" and ep_scope not in ("public", "repo_private"):
-                        rc_scope = ep_scope
+                        rc_path = getattr(rc, "path", None)
+                        if rc_path is not None:
+                            try:
+                                rcp_res = Path(rc_path).resolve()
+                                if dr_sidecar_map and rcp_res.is_relative_to(dr_repo_res):
+                                    rc_sc_val = _sidecar_scope_lookup(
+                                        dr_sidecar_map, rcp_res.relative_to(dr_repo_res).as_posix()
+                                    )
+                                    if rc_sc_val:
+                                        rc_scope = _cs_git_dr._clamp_boundary_scope(rc_scope, rc_sc_val)
+                                for mr, m_scope in dr_mount_roots:
+                                    if _mount_root_applies(dr_repo_res, rcp_res, mr, _cs_git_dr):
+                                        rc_scope = _cs_git_dr._clamp_boundary_scope(rc_scope, m_scope)
+                            except OSError:
+                                rc_scope = _cs_git_dr._clamp_boundary_scope(rc_scope, "local_private")
+                    rc_scope = _cs_git_dr._clamp_boundary_scope(ep_scope, rc_scope)
+                    if rc_scope in ("public", "repo_private") and rc_policy_lp:
+                        rc_scope = "local_private"
+                    elif rc_matches_pol and rc_scope == "public":
+                        rc_scope = "repo_private"
+                    rc_is_lp = bool(ep_is_priv or rc_explicit_lp or rc_scope == "local_private")
                     if not _viewer_can_see_scope(_eff_v, rc_scope):
                         continue
                     if (exclude_private is True and rc_is_priv) or (excl_priv and rc_is_lp):
@@ -10130,10 +10215,11 @@ def create_live_server(
         except OSError:
             return True
         try:
+            import cns_storage_git as _site_storage_git  # noqa: PLC0415
+
             eff_viewer: Any = None
             if viewer is not None:
                 eff_viewer, _ = target_ctx._resolve_eff_viewer(viewer)
-                import cns_storage_git as _site_storage_git  # noqa: PLC0415
                 doc_eff_scope = "public"
             policy = cns_privacy.load_privacy_policy(target_ctx.repo_root)
             if cns_privacy._is_under_private_storage(res_doc, target_ctx.repo_root, policy):
@@ -10220,12 +10306,13 @@ def create_live_server(
 
             # Always fold configured mount default_scope floors directly onto res_doc
             # (even when EPIC.md is absent or the requested file does not exist).
+            repo_res = target_ctx.repo_root.resolve()
             mnt_ok_doc, mount_roots_doc = _load_mount_scope_roots(target_ctx.repo_root)
             if not mnt_ok_doc:
                 return True
             else:
                 for mr_doc, m_scope_doc in mount_roots_doc:
-                    if res_doc == mr_doc or res_doc.is_relative_to(mr_doc):
+                    if _mount_root_applies(repo_res, res_doc, mr_doc, _site_storage_git):
                         if eff_viewer is None:
                             return True
                         doc_eff_scope = _site_storage_git._clamp_boundary_scope(doc_eff_scope, m_scope_doc)
@@ -10233,7 +10320,6 @@ def create_live_server(
                             return True
 
             # Check sidecar scope map (exact path + ancestor epic sidecars) up to repo_root.
-            repo_res = target_ctx.repo_root.resolve()
             sc_ok_doc = True
             sidecar_map_doc: dict[str, str] = {}
             if res_doc.is_relative_to(repo_res):
@@ -10314,7 +10400,7 @@ def create_live_server(
                                 if ep_scope == _SCOPE_CONFLICT:
                                     return True
                                 if ep_is_priv_doc:
-                                    ep_scope = "local_private"
+                                    doc_eff_scope = _site_storage_git._clamp_boundary_scope(doc_eff_scope, "local_private")
                                 doc_eff_scope = _site_storage_git._clamp_boundary_scope(doc_eff_scope, ep_scope)
                                 if not _viewer_can_see_scope(eff_viewer, doc_eff_scope):
                                     return True
@@ -10348,24 +10434,41 @@ def create_live_server(
                     fm, _ = cns_privacy._split_card_front_matter(res_doc)
                     if not isinstance(fm, dict):
                         return True
-                    file_is_lp = bool(
+                    file_raw_is_priv = fm.get("is_private")
+                    file_explicit_lp = bool(
                         streams._is_epic_meta_private(fm)
-                        or cns_privacy.card_has_local_private_policy(fm, target_ctx.repo_root, policy=policy)
+                        or file_raw_is_priv is True
+                        or (isinstance(file_raw_is_priv, str) and file_raw_is_priv.strip().lower() in ("true", "yes", "1"))
+                    )
+                    file_policy_lp = bool(
+                        cns_privacy.card_has_local_private_policy(fm, target_ctx.repo_root, policy=policy)
+                    )
+                    file_matches_pol = bool(
+                        cns_privacy.card_matches_private_policy(
+                            card_meta=fm,
+                            policy=policy,
+                            repo_root=target_ctx.repo_root,
+                        )
                     )
                     file_scope = streams._derive_item_scope_id(
                         explicit_scope=fm.get("scope_id"),
                         visibility=fm.get("visibility"),
-                        is_private=file_is_lp,
+                        is_private=file_explicit_lp,
                     )
+                    if file_explicit_lp:
+                        file_scope = _site_storage_git._clamp_boundary_scope(file_scope, "local_private")
                     if _is_private_visibility_card_file(res_doc, include_repo_private=False) and file_scope in ("public", "repo_private"):
                         file_scope = "local_private"
-                    if cns_privacy.card_matches_private_policy(
-                        card_meta=fm,
-                        policy=policy,
-                        repo_root=target_ctx.repo_root,
-                    ) and file_scope == "public":
-                        file_scope = "local_private" if file_is_lp else "repo_private"
                     doc_eff_scope = _site_storage_git._clamp_boundary_scope(doc_eff_scope, file_scope)
+                    if res_doc.is_relative_to(repo_res) and sidecar_map_doc:
+                        rel_posix_fm = res_doc.relative_to(repo_res).as_posix()
+                        sc_rec_fm = _sidecar_scope_lookup(sidecar_map_doc, rel_posix_fm)
+                        if sc_rec_fm and sc_rec_fm != "public":
+                            doc_eff_scope = _site_storage_git._clamp_boundary_scope(doc_eff_scope, sc_rec_fm)
+                    if doc_eff_scope in ("public", "repo_private") and file_policy_lp:
+                        doc_eff_scope = "local_private"
+                    elif file_matches_pol and doc_eff_scope == "public":
+                        doc_eff_scope = "repo_private"
                     if not _viewer_can_see_scope(eff_viewer, doc_eff_scope):
                         return True
 

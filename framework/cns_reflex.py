@@ -2165,6 +2165,23 @@ def _load_mount_scope_roots(root: Path) -> tuple[bool, list[tuple[Path, str]]]:
     return True, out
 
 
+def _mount_root_applies(root_res: Path, target_res: Path, mr: Path) -> bool:
+    """Return True when a configured mount floor ``mr`` applies to ``target_res``.
+
+    Mirrors ``GitPlainStore._default_scope_for_rel``: root ``storage.default_scope``
+    (``mr == root_res``) does not override ``_LOCAL_PRIVATE_PREFIXES``.
+    """
+    if target_res != mr and not target_res.is_relative_to(mr):
+        return False
+    if mr == root_res and target_res.is_relative_to(root_res):
+        import cns_storage_git as _cs_git_mr  # noqa: PLC0415
+
+        rel_posix = target_res.relative_to(root_res).as_posix()
+        if _cs_git_mr._is_local_private_rel(rel_posix):
+            return False
+    return True
+
+
 def _compute_epic_effective_scope(
     root: Path,
     ep_dir: Path,
@@ -2172,6 +2189,7 @@ def _compute_epic_effective_scope(
     ep_sc_val: str | None,
     *,
     is_priv_ep: bool,
+    is_policy_triage_ep: bool = False,
     eff_viewer: Any,
     mount_scope_roots: list[tuple[Path, str]],
 ) -> tuple[bool, str]:
@@ -2184,9 +2202,10 @@ def _compute_epic_effective_scope(
     """
     cs = _storage_spi()
     ep_eff_sc = cs.SCOPE_PUBLIC
+    root_res = root.resolve()
     for mr, m_scope in mount_scope_roots:
         try:
-            if ep_res == mr or ep_res.is_relative_to(mr):
+            if _mount_root_applies(root_res, ep_res, mr):
                 ep_eff_sc = _narrow_scope_monotonic(ep_eff_sc, m_scope)
         except Exception:  # noqa: BLE001 — fail closed on invalid mount scope token
             return False, cs.SCOPE_LOCAL_PRIVATE
@@ -2231,6 +2250,8 @@ def _compute_epic_effective_scope(
             return False, cs.SCOPE_LOCAL_PRIVATE
     if is_priv_ep:
         ep_eff_sc = _narrow_scope_monotonic(ep_eff_sc, cs.SCOPE_LOCAL_PRIVATE)
+    elif is_policy_triage_ep and ep_eff_sc in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
+        ep_eff_sc = cs.SCOPE_LOCAL_PRIVATE
     return True, ep_eff_sc
 
 
@@ -2437,14 +2458,16 @@ def _collect_repo_events(
                 _record_oos_epic_card_stems(ep_dir, (ep_dir.name, ep_rel))
                 continue
             raise
-        is_priv_ep = ep_is_triage or cns_privacy.is_epic_in_private_stream(root, ep_dir)
+        ep_in_priv_stream = cns_privacy.is_epic_in_private_stream(root, ep_dir)
+        is_priv_ep = ep_is_triage or ep_in_priv_stream
         try:
             ep_sc_ok, ep_eff_sc = _compute_epic_effective_scope(
                 root,
                 ep_dir,
                 ep_res,
                 ep_sc_val,
-                is_priv_ep=is_priv_ep,
+                is_priv_ep=ep_in_priv_stream,
+                is_policy_triage_ep=ep_is_triage,
                 eff_viewer=eff_viewer,
                 mount_scope_roots=mount_scope_roots,
             )
@@ -3147,14 +3170,16 @@ def _collect_repo_cards_index(
                     out_of_scope_epic_ids.add(ep_rel)
                 continue
             raise
-        is_priv_ep = ep_is_triage or cns_privacy.is_epic_in_private_stream(root, ep_dir)
+        ep_in_priv_stream = cns_privacy.is_epic_in_private_stream(root, ep_dir)
+        is_priv_ep = ep_is_triage or ep_in_priv_stream
         try:
             ep_sc_ok, ep_eff_sc = _compute_epic_effective_scope(
                 root,
                 ep_dir,
                 ep_res,
                 ep_sc_val,
-                is_priv_ep=is_priv_ep,
+                is_priv_ep=ep_in_priv_stream,
+                is_policy_triage_ep=ep_is_triage,
                 eff_viewer=eff_viewer,
                 mount_scope_roots=mount_scope_roots,
             )
@@ -5011,6 +5036,8 @@ def get_reflex_status(
                     return
 
             discovered_ep_dirs = list(cns_triggers._discover_epic_dirs(root, configured_streams, policy))
+            status_mnt_ok, status_mount_roots = _load_mount_scope_roots(root)
+            status_root_res = root.resolve()
             known_ep_rels_status: set[str] = set()
             for _ed in discovered_ep_dirs:
                 try:
@@ -5126,6 +5153,15 @@ def get_reflex_status(
                         )
                         ep_fm_is_rp = ep_vis_fm == "repo_private"
                 ep_eff_scope = cs.SCOPE_PUBLIC
+                if not status_mnt_ok:
+                    ep_eff_scope = _narrow_scope_monotonic(ep_eff_scope, cs.SCOPE_LOCAL_PRIVATE)
+                else:
+                    for _mr, _m_scope in status_mount_roots:
+                        try:
+                            if _mount_root_applies(status_root_res, ep_res, _mr):
+                                ep_eff_scope = _narrow_scope_monotonic(ep_eff_scope, _m_scope)
+                        except Exception:  # noqa: BLE001 — fail closed on invalid mount scope token
+                            ep_eff_scope = _narrow_scope_monotonic(ep_eff_scope, cs.SCOPE_LOCAL_PRIVATE)
                 if ep_fm_scope:
                     ep_eff_scope = _narrow_scope_monotonic(ep_eff_scope, ep_fm_scope)
                 if ep_sc_val is not None:
