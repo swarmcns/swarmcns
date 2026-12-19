@@ -563,3 +563,158 @@ def test_evaluate_scope_matched_dispatch_gate_192_states() -> None:
                             else:
                                 assert v == "allow_dispatch"
     assert count == 192
+
+
+def test_skeptic_audit_blocks_visibility_private_and_redacts_escalations(tmp_path: Path) -> None:
+    """Finding #4: visibility: private / internal / inherited EPIC.md scope fail-closed & redacted escalations."""
+    repo = _init_git_repo(tmp_path)
+    ep = _create_epic_with_card(
+        repo,
+        epic_id="EPIC_055_PRIV",
+        card_id="S1-01",
+        title="PrivateBoardStrategy",
+        status="done",
+        visibility="private",
+    )
+    # Also add an unmarked card inside an epic whose EPIC.md declares scope_id: mount:alpha
+    ep_mt = _create_epic_with_card(
+        repo,
+        epic_id="EPIC_055_MT",
+        card_id="M1-01",
+        title="MountInheritedSecret",
+        status="done",
+    )
+    (ep_mt.eos / "EPIC.md").write_text(
+        "---\nid: EPIC_055_MT\ntitle: Mount Epic\nstatus: active\nscope_id: mount:alpha\n---\n\n# MT\n",
+        encoding="utf-8",
+    )
+
+    res_priv = cns_orchestrator.skeptic_audit(
+        repo,
+        epic=ep.root,
+        allow_solo=True,
+        apply=True,
+        verifier_clearance=["public"],
+    )
+    assert res_priv["ok"] is False
+    assert res_priv["status"] == "blocked_no_cleared_verifier"
+    assert res_priv["audited_count"] == 0
+    assert res_priv["blocked_verifier_count"] == 1
+    assert res_priv["blocked_verifiers"][0]["scope_id"] == "local_private"
+    # Escalations returned to uncleared caller MUST be redacted (no raw card_id / epic / title / details)
+    assert len(res_priv["escalations"]) == 1
+    esc = res_priv["escalations"][0]
+    assert esc["redacted"] is True
+    assert esc["card_id"] is None
+    assert esc["epic"] is None
+    assert esc["details"] == {}
+    raw_esc = json.dumps(res_priv["escalations"])
+    assert "S1-01" not in raw_esc
+    assert "EPIC_055_PRIV" not in raw_esc
+    assert "PrivateBoardStrategy" not in raw_esc
+
+    # visibility: internal also fails closed to local_private
+    (ep.eos / "work" / "S1-01.md").write_text(
+        (ep.eos / "work" / "S1-01.md").read_text(encoding="utf-8").replace("visibility: private", "visibility: internal"),
+        encoding="utf-8",
+    )
+    card_internal = epic_mod.parse_card(ep.eos / "work" / "S1-01.md")
+    assert cns_orchestrator._resolve_card_scope_id(repo, ep, card_internal) == "local_private"
+
+    # Unmarked card inherits enclosing EPIC.md scope_id: mount:alpha
+    res_mt = cns_orchestrator.skeptic_audit(
+        repo,
+        epic=ep_mt.root,
+        allow_solo=True,
+        apply=True,
+        verifier_clearance=["public", "local_private"],
+    )
+    assert res_mt["ok"] is False
+    assert res_mt["blocked_verifier_count"] == 1
+    assert res_mt["blocked_verifiers"][0]["scope_id"] == "mount:alpha"
+    assert "M1-01" not in json.dumps(res_mt["escalations"])
+    assert "EPIC_055_MT" not in json.dumps(res_mt["escalations"])
+
+
+def test_wake_events_scope_routing_and_watch_per_scope_cursors(tmp_path: Path) -> None:
+    """Finding #5: epic.py wake emitters forward scope_id & watch_board uses per-scope seq cursors."""
+    repo = _init_git_repo(tmp_path)
+    ep = _create_epic_with_card(
+        repo,
+        epic_id="EPIC_055_WAKE",
+        card_id="W1-01",
+        title="Repo Private Wake",
+        status="in_progress",
+        visibility="repo_private",
+    )
+    # Seed 5 public events so public max seq (5) > first scoped event seq (1)
+    for idx in range(5):
+        cns_board.emit_card_event(
+            repo, event="card_freed", epic="EPIC_001_PUB", card_id=f"P-{idx}", status="todo", source="release"
+        )
+
+    # Emit wake event through epic._emit_wake_events_best_effort for a repo_private card
+    # (and verify EPIC.md scope_id inheritance for an unmarked card in mount:alpha)
+    epic_mod._emit_wake_events_best_effort(
+        repo,
+        ep,
+        freed_card={"card_id": "W1-01", "status": "todo", "claim_epoch": 1, "private": True, "scope_id": "repo_private"},
+        source="release",
+    )
+    pub_raw = cns_board._events_path(cns_board.board_dir(repo)).read_text(encoding="utf-8")
+    assert "W1-01" not in pub_raw
+
+    v_pub = cns_storage.ViewerContext.public_only()
+    pub_read = cns_board.read_board_events(repo, viewer=v_pub)
+    assert len(pub_read) == 5
+    assert all(e["card_id"].startswith("P-") for e in pub_read)
+    # Note: GitPlainStore clamps `.cns-board/` non-isolated scopes to `local_private`,
+    # so local_cli sees the repo_private event with its preserved `scope_id="repo_private"`
+    # while public-only viewers never see it.
+    v_local = cns_storage.ViewerContext.local_cli()
+    rp_events = [e for e in cns_board.read_board_events(repo, viewer=v_local) if e["card_id"] == "W1-01"]
+    assert len(rp_events) == 1
+    assert rp_events[0]["scope_id"] == "repo_private"
+    assert rp_events[0]["seq"] == 1  # strictly less than public max seq (5)
+
+    # Verify per-scope baseline cursor matching does NOT drop scoped seq=1 when public max seq=5
+    matched = cns_board._match_release_events(
+        cns_board.read_board_events(repo, viewer=v_local),
+        min_seq_by_scope={"public": 5},
+    )
+    assert [e["card_id"] for e in matched] == ["W1-01"]
+
+    # Local CLI watch_board (viewer=None) observes scoped local_private wake event with seq=1 < public seq=5
+    priv_ep = _create_epic_with_card(
+        repo,
+        epic_id="EPIC_055_LPRV",
+        private_epic=True,
+        card_id="L1-01",
+        status="in_progress",
+    )
+    import threading
+    import time
+
+    def _emit_later() -> None:
+        time.sleep(0.05)
+        epic_mod._emit_wake_events_best_effort(
+            repo,
+            priv_ep,
+            freed_card={"card_id": "L1-01", "status": "todo", "claim_epoch": 1},
+            source="release",
+        )
+
+    t = threading.Thread(target=_emit_later, daemon=True)
+    t.start()
+    rc_watch, payload_watch = cns_board.watch_board(
+        repo,
+        agent="cli-watcher",
+        wake_on_release=True,
+        timeout_seconds=1.0,
+        poll_interval=0.02,
+    )
+    t.join(timeout=2.0)
+    assert rc_watch == 14, payload_watch
+    assert payload_watch["card_id"] == "L1-01"
+    assert payload_watch["latest_event"]["scope_id"] == "local_private"
+    assert payload_watch["latest_event"]["seq"] == 1

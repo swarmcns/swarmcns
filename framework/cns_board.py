@@ -7239,12 +7239,18 @@ def _match_release_events(
     card_id: str | None = None,
     epic_id: str | None = None,
     min_seq: int = 0,
+    min_seq_by_scope: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     clean_card = str(card_id or "").strip() or None
     clean_epic = Path(str(epic_id)).name if (epic_id and ("/" in str(epic_id) or "\\" in str(epic_id))) else (str(epic_id).strip() if epic_id else None)
     matched: list[dict[str, Any]] = []
     for ev in events:
-        if int(ev.get("seq") or 0) <= min_seq:
+        ev_seq = int(ev.get("seq") or 0)
+        if min_seq_by_scope is not None:
+            ev_scope = _event_effective_scope(ev)
+            if ev_seq <= int(min_seq_by_scope.get(ev_scope, 0)):
+                continue
+        elif ev_seq <= min_seq:
             continue
         if str(ev.get("event") or "").strip().lower() not in VALID_CARD_EVENT_TYPES:
             continue
@@ -7308,21 +7314,28 @@ def _watch_board_wake_on_message(
     presence_path = _presence_path(bdir)
     eff_wt = worktree_path if worktree_path is not None else root
 
+    if viewer is None:
+        try:
+            import cns_storage  # type: ignore[import-not-found]
+        except ImportError:  # pragma: no cover
+            from . import cns_storage  # type: ignore[no-redef]
+        eff_viewer = cns_storage.ViewerContext.local_cli()
+    else:
+        eff_viewer = viewer
+
     def _filter_msgs_for_viewer(raw_msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if viewer is None:
             return raw_msgs
-        return [m for m in raw_msgs if viewer.can_see(_event_effective_scope(m))]
+        return [m for m in raw_msgs if eff_viewer.can_see(_event_effective_scope(m))]
 
     def _load_visible_events() -> list[dict[str, Any]]:
-        if viewer is None and registry is None:
-            return _read_events_readonly(events_path)
-        return read_board_events(root, viewer=viewer, registry=registry, limit=MAX_BOARD_EVENTS)
+        return read_board_events(root, viewer=eff_viewer, registry=registry, limit=MAX_BOARD_EVENTS)
 
     poll_scoped_events = bool(
         wake_on_release
         and (
             registry is not None
-            or (viewer is not None and any(s != "public" for s in viewer.visible))
+            or any(s != "public" for s in eff_viewer.visible)
         )
     )
 
@@ -7338,11 +7351,14 @@ def _watch_board_wake_on_message(
     events = _load_visible_events() if wake_on_release else []
     presence = _load_presence_unlocked(bdir) if wake_on_release else {}
     was_paused = bool(ctrl.get("paused"))
-    baseline_event_seq = (
-        int(since_event_seq)
-        if since_event_seq is not None
-        else max((int(e.get("seq") or 0) for e in events), default=0)
-    )
+    baseline_event_seq = int(since_event_seq) if since_event_seq is not None else 0
+    baseline_seq_by_scope: dict[str, int] = {}
+    if since_event_seq is None:
+        for _ev in events:
+            _ev_scope = _event_effective_scope(_ev)
+            _ev_seq = int(_ev.get("seq") or 0)
+            if _ev_seq > baseline_seq_by_scope.get(_ev_scope, 0):
+                baseline_seq_by_scope[_ev_scope] = _ev_seq
     active_git_op = None if (not wake_on_release or ignore_git_op) else detect_active_git_op(eff_wt)
     deferred_by_git_op = bool(active_git_op)
 
@@ -7435,7 +7451,7 @@ def _watch_board_wake_on_message(
             events,
             card_id=card_id,
             epic_id=epic_id,
-            min_seq=baseline_event_seq,
+            min_seq_by_scope=baseline_seq_by_scope,
         )
         if new_matches:
             return _release_wake_payload(new_matches, ctrl)

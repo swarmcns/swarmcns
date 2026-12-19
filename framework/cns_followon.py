@@ -2312,6 +2312,8 @@ def count_open_followons(
     epic: str | None = None,
     chain: str | None = None,
     exclude_private: bool = False,
+    viewer: Any = None,
+    registry: Any = None,
 ) -> dict[str, Any]:
     """Return counts of open follow-ons broken down by kind, severity, and chain-blocking decisions."""
     open_items = list_followons(
@@ -2321,6 +2323,8 @@ def count_open_followons(
         chain=chain,
         exclude_private=exclude_private,
         fence_untrusted=False,
+        viewer=viewer,
+        registry=registry,
     )
     by_kind: dict[str, int] = {k: 0 for k in FOLLOWON_KINDS}
     by_severity: dict[str, int] = {s: 0 for s in FOLLOWON_SEVERITIES}
@@ -2496,6 +2500,8 @@ def resolve_followon(
     epic: str | Path | None = None,
     link_card_id: str | None = None,
     post_to_board: bool = True,
+    viewer: Any = None,
+    registry: Any = None,
 ) -> dict[str, Any]:
     """Resolve, complete, defer, or drop a follow-on, syncing board ``kind='answer'`` outside locks."""
     root = _resolve_root(repo_root)
@@ -2538,23 +2544,31 @@ def resolve_followon(
 
     # Pre-validate PRIV-06 before mutating ledger if record_decision=True on a private follow-on.
     scoped_target_ctx: tuple[Any, Any, str] | None = None
-    eff_res_viewer = _effective_followon_viewer()
+    eff_res_viewer = _effective_followon_viewer(viewer=viewer)
     if record_decision:
-        pre_ledger = _read_ledger_readonly(root)
-        pre_target = next(
-            (it for it in pre_ledger.get("items", ()) if str(it.get("id") or "") == clean_id),
-            None,
-        )
-        if pre_target is None:
-            for _prov, _ref, _sc, _sld, _ver in _read_scoped_followon_entries(root, viewer=eff_res_viewer):
+        pre_target: dict[str, Any] | None = None
+        if eff_res_viewer.can_see("public"):
+            pre_ledger = _read_ledger_readonly(root)
+            pre_cand = next(
+                (it for it in pre_ledger.get("items", ()) if str(it.get("id") or "") == clean_id),
+                None,
+            )
+            if pre_cand is not None and eff_res_viewer.can_see(_followon_effective_scope(pre_cand)):
+                pre_target = pre_cand
+        if pre_target is None and any(s != "public" for s in eff_res_viewer.visible):
+            for _prov, _ref, _sc, _sld, _ver in _read_scoped_followon_entries(
+                root, viewer=eff_res_viewer, registry=registry
+            ):
                 cand = next(
                     (it for it in _sld.get("items", ()) if str(it.get("id") or "") == clean_id),
                     None,
                 )
                 if cand is not None:
-                    pre_target = cand
-                    scoped_target_ctx = (_prov, _ref, _sc)
-                    break
+                    cand_scope = _followon_effective_scope(cand) if cand.get("scope_id") else _sc
+                    if eff_res_viewer.can_see(cand_scope):
+                        pre_target = cand
+                        scoped_target_ctx = (_prov, _ref, _sc)
+                        break
         if pre_target is None:
             raise FollowOnValidationError(f"Unknown follow-on {clean_id!r}")
         pre_priv = str(pre_target.get("visibility") or "public").strip().lower() != "public"
@@ -2573,7 +2587,7 @@ def resolve_followon(
                 epic_mod._verify_gitignored_private_epic(root, pre_ep.root)
 
     snapshot: dict[str, Any] | None = None
-    if scoped_target_ctx is None:
+    if scoped_target_ctx is None and eff_res_viewer.can_see("public"):
         with followon_lock(root):
             ledger = _load_ledger_unlocked(root)
             target: dict[str, Any] | None = None
@@ -2581,7 +2595,7 @@ def resolve_followon(
                 if str(it.get("id") or "") == clean_id:
                     target = it
                     break
-            if target is not None:
+            if target is not None and eff_res_viewer.can_see(_followon_effective_scope(target)):
                 target["status"] = target_status
                 target["resolution"] = clean_res
                 target["resolved_by"] = eff_actor
@@ -2590,13 +2604,18 @@ def resolve_followon(
                 target["updated_at"] = now_iso
                 _save_ledger_unlocked(root, ledger)
                 snapshot = copy.deepcopy(target)
-    if snapshot is None:
-        for _prov, _ref, _sc, _sld, _ver in _read_scoped_followon_entries(root, viewer=eff_res_viewer):
+    if snapshot is None and any(s != "public" for s in eff_res_viewer.visible):
+        for _prov, _ref, _sc, _sld, _ver in _read_scoped_followon_entries(
+            root, viewer=eff_res_viewer, registry=registry
+        ):
             target = next(
                 (it for it in _sld.get("items", ()) if str(it.get("id") or "") == clean_id),
                 None,
             )
             if target is not None:
+                cand_scope = _followon_effective_scope(target) if target.get("scope_id") else _sc
+                if not eff_res_viewer.can_see(cand_scope):
+                    continue
                 target["status"] = target_status
                 target["resolution"] = clean_res
                 target["resolved_by"] = eff_actor
@@ -2780,6 +2799,8 @@ def promote_followon(
     created_by: str = "owner",
     via: str = "cli",
     post_to_board: bool = False,
+    viewer: Any = None,
+    registry: Any = None,
 ) -> dict[str, Any]:
     """Promote an open follow-on into a CNS card cleanly with idempotency and PRIV-06 enforcement.
 
@@ -2801,27 +2822,33 @@ def promote_followon(
 
     scoped_promote_ctx: str | None = None
     snapshot: dict[str, Any] | None = None
-    with followon_lock(root):
-        ledger = _load_ledger_unlocked(root)
-        target = next((it for it in ledger["items"] if str(it.get("id") or "") == clean_id), None)
-        if target is not None:
-            if str(target.get("status") or "") == "carded" and target.get("promoted_card_ref"):
-                return {
-                    "ok": True,
-                    "already_promoted": True,
-                    "card_ref": str(target["promoted_card_ref"]),
-                    "followon": copy.deepcopy(target),
-                }
-            if str(target.get("status") or "") in ("done", "dropped"):
-                raise FollowOnValidationError(
-                    f"Cannot promote follow-on {clean_id!r} with closed status {target.get('status')!r}"
-                )
-            snapshot = copy.deepcopy(target)
-    if snapshot is None:
-        eff_prom_viewer = _effective_followon_viewer()
-        for _prov, _ref, _sc, _sld, _ver in _read_scoped_followon_entries(root, viewer=eff_prom_viewer):
+    eff_prom_viewer = _effective_followon_viewer(viewer=viewer)
+    if eff_prom_viewer.can_see("public"):
+        with followon_lock(root):
+            ledger = _load_ledger_unlocked(root)
+            target = next((it for it in ledger["items"] if str(it.get("id") or "") == clean_id), None)
+            if target is not None and eff_prom_viewer.can_see(_followon_effective_scope(target)):
+                if str(target.get("status") or "") == "carded" and target.get("promoted_card_ref"):
+                    return {
+                        "ok": True,
+                        "already_promoted": True,
+                        "card_ref": str(target["promoted_card_ref"]),
+                        "followon": copy.deepcopy(target),
+                    }
+                if str(target.get("status") or "") in ("done", "dropped"):
+                    raise FollowOnValidationError(
+                        f"Cannot promote follow-on {clean_id!r} with closed status {target.get('status')!r}"
+                    )
+                snapshot = copy.deepcopy(target)
+    if snapshot is None and any(s != "public" for s in eff_prom_viewer.visible):
+        for _prov, _ref, _sc, _sld, _ver in _read_scoped_followon_entries(
+            root, viewer=eff_prom_viewer, registry=registry
+        ):
             cand = next((it for it in _sld.get("items", ()) if str(it.get("id") or "") == clean_id), None)
             if cand is not None:
+                cand_scope = _followon_effective_scope(cand) if cand.get("scope_id") else _sc
+                if not eff_prom_viewer.can_see(cand_scope):
+                    continue
                 if str(cand.get("status") or "") == "carded" and cand.get("promoted_card_ref"):
                     return {
                         "ok": True,
@@ -3009,6 +3036,8 @@ def summarize_followons(
     epic: str | None = None,
     exclude_private: bool = False,
     fence_untrusted: bool = True,
+    viewer: Any = None,
+    registry: Any = None,
 ) -> dict[str, Any]:
     """Build a consolidated, privacy-filtered, fenced summary of follow-ons and open decisions."""
     root = _resolve_root(repo_root)
@@ -3022,12 +3051,16 @@ def summarize_followons(
         chain=chain,
         exclude_private=exclude_private,
         fence_untrusted=fence_untrusted,
+        viewer=viewer,
+        registry=registry,
     )
     counts = count_open_followons(
         root,
         epic=epic,
         chain=chain,
         exclude_private=exclude_private,
+        viewer=viewer,
+        registry=registry,
     )
     decisions = [it for it in open_items if str(it.get("kind") or "") == "decision"]
     bugs = [it for it in open_items if str(it.get("kind") or "") == "bug"]

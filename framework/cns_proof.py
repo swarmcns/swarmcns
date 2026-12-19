@@ -5313,17 +5313,45 @@ def run_pr_proof_check(
     bc_approved_base_scope: str | None = None
     pin_or_trust_error = False
 
+    def _scope_from_vis(_raw_v: Any) -> str | None:
+        if _raw_v is True:
+            return "local_private"
+        if isinstance(_raw_v, str) and _raw_v.strip():
+            _vis = _raw_v.strip().lower()
+            if _vis == "repo_private":
+                return "repo_private"
+            if _vis in ("private", "local_private", "internal"):
+                return "local_private"
+        return None
+
     def _epic_scope_id_bc(_ep_obj: Any, _is_priv: bool) -> str:
         try:
             _ep_md = Path(_ep_obj.eos) / "EPIC.md"
             if _ep_md.is_file() and not _ep_md.is_symlink():
                 _em, _ = cns_privacy._split_card_front_matter(_ep_md)
-                _raw_s = str(_em.get("scope_id") or "").strip() if isinstance(_em, dict) else ""
-                if _raw_s:
-                    return _raw_s
+                if isinstance(_em, dict):
+                    _raw_s = str(_em.get("scope_id") or "").strip()
+                    if _raw_s:
+                        return _raw_s
+                    _vs = _scope_from_vis(_em.get("visibility"))
+                    if _vs is not None:
+                        return _vs
+                    if bool(_em.get("private", False)):
+                        return "local_private"
         except Exception:
             pass
         return "local_private" if _is_priv else "public"
+
+    def _card_scope_id_bc(_meta: dict[str, Any], _ep_scope: str, _is_priv: bool) -> str:
+        _raw_s = str(_meta.get("scope_id") or "").strip()
+        if _raw_s:
+            return _raw_s
+        _vs = _scope_from_vis(_meta.get("visibility"))
+        if _vs is not None:
+            return _vs
+        if bool(_meta.get("private", False)):
+            return "local_private"
+        return "local_private" if _is_priv else _ep_scope
 
     privacy_policy_bc = cns_privacy.load_privacy_policy(eff_root)
     configured_streams_bc = cns_privacy._load_all_configured_streams(eff_root)
@@ -5386,8 +5414,7 @@ def run_pr_proof_check(
                     epic_is_private=_ep_priv,
                 )
                 _c_meta = getattr(_cobj, "meta", None) if isinstance(getattr(_cobj, "meta", None), dict) else {}
-                _c_scope_raw = str(_c_meta.get("scope_id") or "").strip()
-                _c_scope = _c_scope_raw or ("local_private" if _c_priv else _ep_scope)
+                _c_scope = _card_scope_id_bc(_c_meta, _ep_scope, _c_priv)
                 bc_node_scopes[_uid] = _c_scope
                 _c_deps: list[str] = []
                 for _d in _cobj.lst("depends_on"):
@@ -5448,7 +5475,8 @@ def run_pr_proof_check(
             configured_streams=configured_streams_bc,
             epic_is_private=_ep_priv,
         )
-        _c_scope = str(_c_meta.get("scope_id") or "").strip() or ("local_private" if _c_priv else "public")
+        _ep_scope_lnk = _epic_scope_id_bc(_ep, _ep_priv)
+        _c_scope = _card_scope_id_bc(_c_meta, _ep_scope_lnk, _c_priv)
         bc_target_scopes.append(_c_scope)
         if _c_scope in eff_visible_scopes:
             bc_scanned_scopes.add(_c_scope)
@@ -5718,9 +5746,22 @@ def compute_proof_readiness_snapshot(
             _ep_md_snap = Path(ep.eos) / "EPIC.md"
             if _ep_md_snap.is_file() and not _ep_md_snap.is_symlink():
                 _em_snap, _ = cns_privacy._split_card_front_matter(_ep_md_snap)
-                _raw_snap = str(_em_snap.get("scope_id") or "").strip() if isinstance(_em_snap, dict) else ""
-                if _raw_snap:
-                    ep_scope_snap = _raw_snap
+                if isinstance(_em_snap, dict):
+                    _raw_snap = str(_em_snap.get("scope_id") or "").strip()
+                    if _raw_snap:
+                        ep_scope_snap = _raw_snap
+                    else:
+                        _rv_snap = _em_snap.get("visibility")
+                        if _rv_snap is True:
+                            ep_scope_snap = "local_private"
+                        elif isinstance(_rv_snap, str) and _rv_snap.strip():
+                            _vs_snap = _rv_snap.strip().lower()
+                            if _vs_snap == "repo_private":
+                                ep_scope_snap = "repo_private"
+                            elif _vs_snap in ("private", "local_private", "internal"):
+                                ep_scope_snap = "local_private"
+                        elif bool(_em_snap.get("private", False)):
+                            ep_scope_snap = "local_private"
         except Exception:
             pass
         for cid in sorted(cards.keys()):
@@ -5736,7 +5777,18 @@ def compute_proof_readiness_snapshot(
                 epic_is_private=is_ep_priv,
             )
             c_meta_snap = getattr(c, "meta", None) if isinstance(getattr(c, "meta", None), dict) else {}
-            c_scope_snap = str(c_meta_snap.get("scope_id") or "").strip() or ("local_private" if is_priv else ep_scope_snap)
+            _raw_cs_snap = str(c_meta_snap.get("scope_id") or "").strip()
+            if _raw_cs_snap:
+                c_scope_snap = _raw_cs_snap
+            else:
+                _rv_c_snap = c_meta_snap.get("visibility")
+                _c_vis_low = _rv_c_snap.strip().lower() if isinstance(_rv_c_snap, str) else ""
+                if _rv_c_snap is True or _c_vis_low in ("private", "local_private", "internal") or bool(c_meta_snap.get("private", False)):
+                    c_scope_snap = "local_private"
+                elif _c_vis_low == "repo_private":
+                    c_scope_snap = "repo_private"
+                else:
+                    c_scope_snap = "local_private" if is_priv else ep_scope_snap
             if eff_visible is not None and c_scope_snap not in eff_visible:
                 locked_scopes_snap.add(c_scope_snap)
                 locked_artifact_count_snap += 1

@@ -7199,6 +7199,62 @@ def _maybe_run_auto_skeptic_on_done(
     return res
 
 
+def _resolve_scope_from_front_matter(
+    meta: Mapping[str, Any] | None,
+    *,
+    fallback_scope: str = "public",
+    is_priv: bool = False,
+) -> str:
+    """Resolve canonical scope_id from epic/card front matter."""
+    m = meta if isinstance(meta, Mapping) else {}
+    raw_scope = str(m.get("scope_id") or "").strip()
+    if raw_scope:
+        return raw_scope
+    raw_vis = m.get("visibility")
+    if raw_vis is True:
+        return "local_private"
+    if isinstance(raw_vis, str) and raw_vis.strip():
+        vis = raw_vis.strip().lower()
+        if vis == "repo_private":
+            return "repo_private"
+        if vis in ("private", "local_private", "internal"):
+            return "local_private"
+        if vis == "public":
+            return fallback_scope if fallback_scope not in ("", "public") else "public"
+    if bool(m.get("private", False)):
+        return "local_private"
+    return "local_private" if is_priv else fallback_scope
+
+
+def _resolve_epic_scope_from_disk(
+    board_root: Path,
+    target_epic: Epic,
+    *,
+    is_priv: bool | None = None,
+) -> str:
+    """Resolve an epic's effective ``scope_id`` from ``EPIC.md`` or private-stream policy."""
+    ep_priv = (
+        bool(is_priv)
+        if is_priv is not None
+        else bool(cns_config._is_private_epic_root(target_epic.root, repo_root=board_root))
+    )
+    try:
+        import cns_privacy as _priv_mod  # noqa: PLC0415
+
+        ep_md = Path(target_epic.eos) / "EPIC.md"
+        if ep_md.is_file() and not ep_md.is_symlink():
+            ep_meta, _ = _priv_mod._split_card_front_matter(ep_md)
+            if isinstance(ep_meta, dict):
+                return _resolve_scope_from_front_matter(
+                    ep_meta,
+                    fallback_scope="local_private" if ep_priv else "public",
+                    is_priv=ep_priv,
+                )
+    except Exception:
+        pass
+    return "local_private" if ep_priv else "public"
+
+
 def _collect_newly_unblocked_cards_unlocked(
     target_epic: Epic,
     completed_card_id: str,
@@ -7218,12 +7274,18 @@ def _collect_newly_unblocked_cards_unlocked(
         if completed_card_id not in cand.deps:
             continue
         if all(dep_done(cards_now, d, follow_now) for d in cand.deps):
+            c_scope = _resolve_scope_from_front_matter(
+                getattr(cand, "meta", None),
+                fallback_scope="",
+                is_priv=False,
+            )
             out.append(
                 {
                     "card_id": cid,
                     "status": cand.status,
                     "claim_epoch": card_claim_epoch(cand),
-                    "private": str(cand.opt("visibility") or "").strip().lower() == "private",
+                    "private": c_scope not in ("", "public"),
+                    "scope_id": c_scope or None,
                 }
             )
     return out
@@ -7244,8 +7306,18 @@ def _emit_wake_events_best_effort(
     try:
         import cns_board as _eos_board  # noqa: PLC0415
 
-        epic_priv = bool(cns_config._is_private_epic_root(target_epic.root, repo_root=board_root))
+        epic_scope = _resolve_epic_scope_from_disk(board_root, target_epic)
+
+        def _eff_item_scope(rec: dict[str, Any]) -> str:
+            raw_s = str(rec.get("scope_id") or "").strip()
+            if raw_s:
+                return epic_scope if (epic_scope != "public" and raw_s == "public") else raw_s
+            if rec.get("private") and epic_scope == "public":
+                return "local_private"
+            return epic_scope
+
         if freed_card:
+            freed_scope = _eff_item_scope(freed_card)
             _eos_board.emit_card_event(
                 board_root,
                 event="card_freed",
@@ -7254,9 +7326,11 @@ def _emit_wake_events_best_effort(
                 status=str(freed_card.get("status") or "todo"),
                 claim_epoch=int(freed_card.get("claim_epoch") or 0),
                 source=source,
-                private=bool(epic_priv or freed_card.get("private")),
+                private=(freed_scope != "public"),
+                scope_id=freed_scope,
             )
         for item in unblocked_cards:
+            item_scope = _eff_item_scope(item)
             _eos_board.emit_card_event(
                 board_root,
                 event="card_unblocked",
@@ -7266,7 +7340,8 @@ def _emit_wake_events_best_effort(
                 claim_epoch=int(item.get("claim_epoch") or 0),
                 trigger_card_id=trigger_card_id,
                 source=source,
-                private=bool(epic_priv or item.get("private")),
+                private=(item_scope != "public"),
+                scope_id=item_scope,
             )
     except Exception:  # noqa: BLE001 — wake events are best-effort and never break core card transitions
         pass
@@ -9908,6 +9983,7 @@ def release_card(
     card_uid_rel = ""
     prev_status_rel = ""
     card_priv_rel = False
+    card_scope_rel = ""
     newly_unblocked_rel: list[dict[str, Any]] = []
     stale_epoch_err: StaleClaimEpochError | None = None
     updated_path: Path | None = None
@@ -9918,7 +9994,12 @@ def release_card(
         if card.error:
             raise CnsError(f"{path.name}: {card.error}")
         prev_status_rel = card.status
-        card_priv_rel = str(card.opt("visibility") or "").strip().lower() == "private"
+        card_scope_rel = _resolve_scope_from_front_matter(
+            getattr(card, "meta", None),
+            fallback_scope="",
+            is_priv=False,
+        )
+        card_priv_rel = card_scope_rel not in ("", "public")
         holder = claimed_by(card)
         cur_epoch = card_claim_epoch(card)
         card_uid_rel = f"{target_epic.name}/{card_id}"
@@ -10178,6 +10259,7 @@ def release_card(
                 "status": "todo",
                 "claim_epoch": cur_epoch,
                 "private": card_priv_rel,
+                "scope_id": card_scope_rel or None,
             },
             source="release",
         )
@@ -11920,6 +12002,11 @@ def reclaim_card(
         session_id=card_sid or caller_sid or "",
     )
     if dest_status == "todo":
+        reclaim_scope = _resolve_scope_from_front_matter(
+            card_meta_copy,
+            fallback_scope="",
+            is_priv=False,
+        )
         _emit_wake_events_best_effort(
             board_root,
             target_epic,
@@ -11927,7 +12014,8 @@ def reclaim_card(
                 "card_id": card_id,
                 "status": dest_status,
                 "claim_epoch": new_epoch,
-                "private": str(card_meta_copy.get("visibility") or "").strip().lower() == "private",
+                "private": reclaim_scope not in ("", "public"),
+                "scope_id": reclaim_scope or None,
             },
             source="reclaim",
         )
@@ -29327,15 +29415,7 @@ def main(argv: list[str] | None = None) -> int:
             v_ep_is_priv = cns_privacy.is_epic_in_private_stream(
                 val_root, shared_epic.root, policy=v_privacy_policy, configured_streams=v_streams
             )
-            v_ep_scope = "local_private" if v_ep_is_priv else "public"
-            try:
-                _ep_md_v = Path(shared_epic.eos) / "EPIC.md"
-                if _ep_md_v.is_file() and not _ep_md_v.is_symlink():
-                    _em_v, _ = cns_privacy._split_card_front_matter(_ep_md_v)
-                    if isinstance(_em_v, dict) and str(_em_v.get("scope_id") or "").strip():
-                        v_ep_scope = str(_em_v["scope_id"]).strip()
-            except Exception:
-                pass
+            v_ep_scope = _resolve_epic_scope_from_disk(val_root, shared_epic, is_priv=v_ep_is_priv)
             if v_ep_scope not in v_visible:
                 v_locked_scopes.add(v_ep_scope)
                 v_target_scopes.append(v_ep_scope)
@@ -29345,11 +29425,17 @@ def main(argv: list[str] | None = None) -> int:
                 _uid_v = f"{shared_epic.name}/{_cid_v}"
                 _cm_v = getattr(_c_v, "meta", None) if isinstance(getattr(_c_v, "meta", None), dict) else {}
                 _c_priv_v = (
-                    v_ep_is_priv
-                    or str(_cm_v.get("visibility") or "").strip().lower() in ("private", "local_private")
+                    str(_cm_v.get("visibility") or "").strip().lower() in ("private", "local_private", "internal")
+                    or bool(_cm_v.get("private", False))
                     or cns_privacy.card_matches_private_policy(card_meta=_cm_v, repo_root=val_root, policy=v_privacy_policy)
                 )
-                _c_scope_v = str(_cm_v.get("scope_id") or "").strip() or ("local_private" if _c_priv_v else v_ep_scope)
+                _c_scope_v = _resolve_scope_from_front_matter(
+                    _cm_v,
+                    fallback_scope=v_ep_scope,
+                    is_priv=_c_priv_v,
+                )
+                if v_ep_is_priv and _c_scope_v == "public":
+                    _c_scope_v = v_ep_scope
                 v_node_scopes[_uid_v] = _c_scope_v
                 _deps_v = [str(d).strip() if "/" in str(d).strip() else f"{shared_epic.name}/{str(d).strip()}" for d in _c_v.lst("depends_on") if str(d).strip()]
                 _mv_v = str(_cm_v.get("moved_to") or "").strip()
@@ -29412,7 +29498,7 @@ def main(argv: list[str] | None = None) -> int:
                     _sib_priv = cns_privacy.is_epic_in_private_stream(
                         val_root, _sib_ep.root, policy=v_privacy_policy, configured_streams=v_streams
                     )
-                    _sib_scope = "local_private" if _sib_priv else "public"
+                    _sib_scope = _resolve_epic_scope_from_disk(val_root, _sib_ep, is_priv=_sib_priv)
                     if _sib_scope not in v_visible:
                         v_locked_scopes.add(_sib_scope)
                         try:
@@ -29425,11 +29511,17 @@ def main(argv: list[str] | None = None) -> int:
                         _suid = f"{_sib_ep.name}/{_scid}"
                         _scm = getattr(_sc, "meta", None) if isinstance(getattr(_sc, "meta", None), dict) else {}
                         _sc_priv = (
-                            _sib_priv
-                            or str(_scm.get("visibility") or "").strip().lower() in ("private", "local_private")
+                            str(_scm.get("visibility") or "").strip().lower() in ("private", "local_private", "internal")
+                            or bool(_scm.get("private", False))
                             or cns_privacy.card_matches_private_policy(card_meta=_scm, repo_root=val_root, policy=v_privacy_policy)
                         )
-                        _sc_scope = str(_scm.get("scope_id") or "").strip() or ("local_private" if _sc_priv else _sib_scope)
+                        _sc_scope = _resolve_scope_from_front_matter(
+                            _scm,
+                            fallback_scope=_sib_scope,
+                            is_priv=_sc_priv,
+                        )
+                        if _sib_priv and _sc_scope == "public":
+                            _sc_scope = _sib_scope
                         v_node_scopes[_suid] = _sc_scope
                         if _sc_scope not in v_visible:
                             v_locked_scopes.add(_sc_scope)
@@ -29517,7 +29609,7 @@ def main(argv: list[str] | None = None) -> int:
                             "epic": shared_epic.name,
                             "verdict": v_final_verdict,
                             "exit_code": v_final_exit,
-                            "coverage": v_cov.to_dict(),
+                            "coverage": v_hooked.get("coverage", v_cov.to_dict()),
                             "boundary_crossed_scope": v_crossed_list[0] if v_crossed_list else None,
                             "boundary_crossed_scopes": v_crossed_list,
                             "cards_count": len(v_target_nodes),

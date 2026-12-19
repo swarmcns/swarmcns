@@ -784,3 +784,167 @@ def test_plan_gate_exit_codes_untouched() -> None:
     assert cns_plan_gate.EXIT_AWAITING_HUMAN == 3
     assert cns_plan_gate.EXIT_AWAITING_APPROVAL == 4
     assert cns_plan_gate.EXIT_GOVERNANCE_BLOCKED == 5
+
+
+def test_preflight_partial_scopes_and_inherited_epic_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Finding #1: partial ViewerContext (local_private visible, repo_private/mount:* locked) + inherited EPIC.md scope."""
+    _isolate_home(tmp_path, monkeypatch)
+    repo = _make_git_repo(tmp_path)
+
+    # Public epic with cards touching disjoint vs locked repo_private & mount:alpha paths and deps
+    _seed_epic(
+        repo,
+        "specs/EPIC_001_PUB",
+        epic_id="EPIC_001_PUB",
+        cards={
+            "S1-01": {"status": "todo", "owns_paths": ["src/pub_only.py"]},
+            "S1-02": {"status": "todo", "owns_paths": ["src/shared_rp.py"]},
+            "S1-03": {"status": "todo", "owns_paths": ["src/pub_dep.py"], "depends_on": ["EPIC_002_RP/R1-01"]},
+            "S1-04": {"status": "todo", "owns_paths": ["src/shared_mount.py"]},
+        },
+    )
+    # Epic with visibility: repo_private and unmarked card (inherits repo_private, no explicit scope_id)
+    rp_dir = repo / "specs" / "EPIC_002_RP" / "_cns" / "work"
+    rp_dir.mkdir(parents=True, exist_ok=True)
+    _write_file(
+        repo / "specs" / "EPIC_002_RP" / "_cns" / "EPIC.md",
+        "---\nid: EPIC_002_RP\ntitle: Repo Private Epic\nstatus: active\nvisibility: repo_private\n---\n\n# RP\n",
+    )
+    _write_file(repo / "specs" / "EPIC_002_RP" / "_cns" / "STATE.md", "# State\n")
+    _write_file(repo / "specs" / "EPIC_002_RP" / "_cns" / "DECISIONS.md", "# Decisions\n")
+    _write_file(
+        rp_dir / "R1-01.md",
+        "---\nid: R1-01\ntitle: Secret RP Card\nstatus: in_progress\nowns_paths:\n  - src/shared_rp.py\n---\n\n# R1-01\n",
+    )
+    # Epic with custom scope_id: mount:alpha and unmarked card
+    mt_dir = repo / "specs" / "EPIC_003_MT" / "_cns" / "work"
+    mt_dir.mkdir(parents=True, exist_ok=True)
+    _write_file(
+        repo / "specs" / "EPIC_003_MT" / "_cns" / "EPIC.md",
+        "---\nid: EPIC_003_MT\ntitle: Mount Epic\nstatus: active\nscope_id: mount:alpha\n---\n\n# MT\n",
+    )
+    _write_file(repo / "specs" / "EPIC_003_MT" / "_cns" / "STATE.md", "# State\n")
+    _write_file(repo / "specs" / "EPIC_003_MT" / "_cns" / "DECISIONS.md", "# Decisions\n")
+    _write_file(
+        mt_dir / "M1-01.md",
+        "---\nid: M1-01\ntitle: Secret Mount Card\nstatus: in_progress\nowns_paths:\n  - src/shared_mount.py\n---\n\n# M1-01\n",
+    )
+
+    partial_viewer = cns_storage.ViewerContext.create(
+        viewer_id="partial-local",
+        visible=frozenset({"public", "local_private"}),
+    )
+
+    # Disjoint public target stays PASS (0) while locked scopes are recorded without leaking counts
+    r_ok = cns_preflight.run_preflight_check(repo, cards=["EPIC_001_PUB/S1-01"], viewer=partial_viewer)
+    assert r_ok["verdict"] == "PASS", r_ok
+    assert r_ok["exit_code"] == 0
+    assert "repo_private" in r_ok["coverage"]["locked_skipped_scopes"]
+    assert "mount:alpha" in r_ok["coverage"]["locked_skipped_scopes"]
+    assert r_ok["coverage"]["locked_skipped_artifacts"] is None
+
+    # Crossing active repo_private card (inherited scope!) -> INCOMPLETE (3), no ID leak
+    r_rp = cns_preflight.run_preflight_check(repo, cards=["EPIC_001_PUB/S1-02"], viewer=partial_viewer)
+    assert r_rp["verdict"] == "INCOMPLETE", r_rp
+    assert r_rp["exit_code"] == 3
+    assert "repo_private" in r_rp["boundary_crossed_scopes"]
+    assert "R1-01" not in json.dumps(r_rp)
+
+    # Missing-dep pointing at locked repo_private card -> scrubbed to INCOMPLETE (3), not hard FAIL
+    r_dep = cns_preflight.run_preflight_check(repo, cards=["EPIC_001_PUB/S1-03"], viewer=partial_viewer)
+    assert r_dep["verdict"] == "INCOMPLETE", r_dep
+    assert r_dep["exit_code"] == 3
+    assert "R1-01" not in json.dumps(r_dep)
+
+    # Crossing active mount:alpha card (inherited scope!) -> INCOMPLETE (3), no ID leak
+    r_mt = cns_preflight.run_preflight_check(repo, cards=["EPIC_001_PUB/S1-04"], viewer=partial_viewer)
+    assert r_mt["verdict"] == "INCOMPLETE", r_mt
+    assert r_mt["exit_code"] == 3
+    assert "mount:alpha" in r_mt["boundary_crossed_scopes"]
+    assert "M1-01" not in json.dumps(r_mt)
+
+    # Legacy binary exclude_private=True also respects inherited visibility: repo_private
+    r_pub = cns_preflight.run_preflight_check(repo, cards=["EPIC_001_PUB/S1-02"], exclude_private=True)
+    assert r_pub["verdict"] == "INCOMPLETE", r_pub
+    assert r_pub["exit_code"] == 3
+    assert "repo_private" in r_pub["boundary_crossed_scopes"]
+
+
+def test_validate_and_proof_sibling_scope_id_and_repo_private(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Finding #6: validate --scopes & cns_proof read sibling EPIC.md scope_id, visibility: repo_private, and hooked coverage."""
+    _isolate_home(tmp_path, monkeypatch)
+    repo = _make_git_repo(tmp_path)
+    pub_ep = _seed_valid_epic(
+        repo,
+        "specs/EPIC_001_PUB",
+        epic_id="EPIC_001_PUB",
+        cards={"S1-01": {"status": "todo", "owns_paths": ["src/rp_overlap.py"]}},
+    )
+    assert epic.main(["render", "--epic", str(pub_ep)]) == 0
+    _ = capsys.readouterr()
+
+    # Sibling epic with visibility: repo_private (no explicit scope_id)
+    rp_ep = repo / "specs" / "EPIC_002_RP"
+    rp_work = rp_ep / "_cns" / "work"
+    rp_work.mkdir(parents=True, exist_ok=True)
+    _write_file(
+        rp_ep / "_cns" / "EPIC.md",
+        "---\nid: EPIC_002_RP\ntitle: Repo Private\nstatus: active\nvisibility: repo_private\n---\n\n# RP\n",
+    )
+    _write_file(rp_ep / "_cns" / "STATE.md", "# State\n")
+    _write_file(rp_ep / "_cns" / "DECISIONS.md", "# Decisions\n")
+    _write_file(
+        rp_work / "R1-01.md",
+        "---\nid: R1-01\ntitle: RP Card\nstatus: in_progress\nowns_paths:\n  - src/rp_overlap.py\n---\n\n# R1-01\n",
+    )
+
+    rc = epic.main(["validate", "--epic", str(pub_ep), "--strict", "--scopes", "public,local_private", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 3, payload
+    assert payload["verdict"] == "INCOMPLETE"
+    assert "repo_private" in payload["boundary_crossed_scopes"]
+    assert "R1-01" not in json.dumps(payload)
+
+    # cns_proof readiness snapshot maps visibility: repo_private -> "repo_private"
+    v_pub = cns_storage.ViewerContext.public_only("ci-pub")
+    snap = cns_proof.compute_proof_readiness_snapshot(repo, viewer=v_pub)
+    assert "repo_private" in snap["coverage"]["locked_skipped_scopes"]
+    assert all(row["id"] != "R1-01" for row in snap["cards"])
+
+    # Sibling epic with explicit scope_id: mount:tenant_z inside validate --scopes
+    tz_ep = repo / "specs" / "EPIC_003_TZ"
+    tz_work = tz_ep / "_cns" / "work"
+    tz_work.mkdir(parents=True, exist_ok=True)
+    _write_file(
+        tz_ep / "_cns" / "EPIC.md",
+        "---\nid: EPIC_003_TZ\ntitle: Tenant Z\nstatus: active\nscope_id: mount:tenant_z\n---\n\n# TZ\n",
+    )
+    _write_file(tz_ep / "_cns" / "STATE.md", "# State\n")
+    _write_file(tz_ep / "_cns" / "DECISIONS.md", "# Decisions\n")
+    _write_file(
+        tz_work / "Z1-01.md",
+        "---\nid: Z1-01\ntitle: TZ Card\nstatus: in_progress\nowns_paths:\n  - src/tz_only.py\n---\n\n# Z1-01\n",
+    )
+    rc_tz = epic.main(["validate", "--epic", str(pub_ep), "--strict", "--scopes", "public,repo_private", "--json"])
+    payload_tz = json.loads(capsys.readouterr().out)
+    assert rc_tz == 0, payload_tz
+    assert "mount:tenant_z" in payload_tz["coverage"]["locked_skipped_scopes"]
+
+    # Hooked coverage from compose_validate_providers is serialized (not stale v_cov.to_dict())
+    custom_cov = dict(payload_tz["coverage"])
+    custom_cov["provider_tag"] = "hooked-ok"
+
+    def _fake_compose(base: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        out = dict(base)
+        out["coverage"] = custom_cov
+        return out
+
+    import cns_storage_governance
+
+    monkeypatch.setattr(cns_storage_governance, "compose_validate_providers", _fake_compose)
+    rc_hk = epic.main(["validate", "--epic", str(pub_ep), "--strict", "--scopes", "public,repo_private", "--json"])
+    payload_hk = json.loads(capsys.readouterr().out)
+    assert rc_hk == 0, payload_hk
+    assert payload_hk["coverage"].get("provider_tag") == "hooked-ok"

@@ -1445,3 +1445,321 @@ def test_r2_p1_1_resources_honor_exact_viewer_across_scopes(tmp_path: Path) -> N
         assert "LOCAL_PRIV_DECISION_TOK" not in legacy_out
         assert "LOCAL_PRIV_EPIC_CARD_TOK" not in legacy_out
         assert "Mount A Card" not in legacy_out
+
+
+# ---------------------------------------------------------------------------
+# G4 regressions: Findings #2 (sentinels), #3 (follow-ons), #7 (meta.storage)
+# ---------------------------------------------------------------------------
+
+
+def _make_clean_public_repo(tmp_path: Path, name: str = "clean_pub") -> Path:
+    repo = tmp_path / name
+    (repo / "cns").mkdir(parents=True, exist_ok=True)
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "repo_id: clean-pub\n"
+        "streams:\n"
+        "  - id: epics\n"
+        "    title: Public Epics\n"
+        "    kind: epics_dir\n"
+        "    path: specs\n",
+        encoding="utf-8",
+    )
+    ep = repo / "specs" / "EPIC_001_PUB"
+    (ep / "_cns" / "work").mkdir(parents=True, exist_ok=True)
+    (ep / "_cns" / "EPIC.md").write_text(
+        "---\nid: EPIC_001_PUB\ntitle: \"Public Epic\"\nstatus: active\nvisibility: public\n---\n\n# EPIC_001_PUB\n",
+        encoding="utf-8",
+    )
+    (ep / "_cns" / "work" / "S1-01.md").write_text(
+        "---\nid: S1-01\ntitle: \"Public Task\"\nkind: task\nstage: S1\nstatus: todo\n---\n\nBody.\n",
+        encoding="utf-8",
+    )
+    return repo
+
+
+def _invoke_site_post(
+    server: Any,
+    path: str,
+    payload: dict[str, Any],
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    body_bytes = json.dumps(payload).encode("utf-8")
+    raw_lines = [
+        f"POST {path} HTTP/1.1",
+        "Host: 127.0.0.1:8765",
+        "Content-Type: application/json",
+        f"Content-Length: {len(body_bytes)}",
+    ]
+    for k, v in (headers or {}).items():
+        raw_lines.append(f"{k}: {v}")
+    raw_req = ("\r\n".join(raw_lines) + "\r\n\r\n").encode("latin-1") + body_bytes
+
+    class _MemSock:
+        def __init__(self, data: bytes) -> None:
+            self._rfile = io.BytesIO(data)
+            self._wfile = io.BytesIO()
+
+        def makefile(self, mode: str, *args: Any, **kwargs: Any) -> io.BytesIO:
+            if "r" in mode:
+                return self._rfile
+            return self._wfile
+
+        def sendall(self, data: bytes) -> None:
+            self._wfile.write(data)
+
+        def close(self) -> None:
+            pass
+
+    sock = _MemSock(raw_req)
+    server.RequestHandlerClass(sock, ("127.0.0.1", 54321), server)
+    raw_resp = sock._wfile.getvalue()
+    head_bytes, _, resp_body = raw_resp.partition(b"\r\n\r\n")
+    head_lines = head_bytes.decode("latin-1").split("\r\n")
+    status = int(head_lines[0].split(" ", 2)[1])
+    msg = email.message.Message()
+    for line in head_lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            msg[k.strip()] = v.strip()
+    hdrs = {k.lower(): v for k, v in msg.items()}
+    return status, hdrs, resp_body
+
+
+def test_g4_scoped_sentinels_check_snapshot_site_and_mcp(tmp_path: Path) -> None:
+    """Finding #2: scoped sentinels resolve for cleared callers and never leak to uncleared callers."""
+    import cns_sentinel
+
+    repo = _make_clean_public_repo(tmp_path, name="g4_sent_repo")
+    # Public, repo_private, local_private, and mount:alpha sentinels (note: zero private epics in repo!)
+    cns_sentinel.set_sentinel(repo, "pub-ready", status="READY", head_sha="a" * 40, notes="PUBLIC_SENT_TOK")
+    cns_sentinel.set_sentinel(
+        repo, "rp-ready", status="READY", head_sha="b" * 40, notes="REPO_PRIV_SENT_TOK", scope_id="repo_private"
+    )
+    cns_sentinel.set_sentinel(
+        repo, "lp-ready", status="READY", head_sha="c" * 40, notes="LOCAL_PRIV_SENT_TOK", scope_id="local_private"
+    )
+    cns_sentinel.set_sentinel(
+        repo, "ma-ready", status="READY", head_sha="d" * 40, notes="MOUNT_ALPHA_SENT_TOK", scope_id="mount:alpha"
+    )
+
+    v_pub = cns_storage.ViewerContext.public_only()
+    v_local = cns_storage.ViewerContext.local_cli()
+    v_alpha = cns_storage.ViewerContext.create("alpha", visible=frozenset({"public", "mount:alpha"}))
+    reg = cns_storage.StoreRegistry.for_repo(repo)
+    prov = reg.get_provider(cns_storage.DEFAULT_MOUNT)
+
+    # 1. check_sentinel honors viewer + scope_id + store (fail-closed -> MISSING)
+    assert cns_sentinel.check_sentinel(repo, "lp-ready", viewer=v_local)["status"] == "READY"
+    assert cns_sentinel.check_sentinel(repo, "lp-ready", viewer=v_local, scope_id="local_private")["exit_code"] == 0
+    assert cns_sentinel.check_sentinel(repo, "lp-ready", viewer=v_pub)["status"] == "MISSING"
+    assert cns_sentinel.check_sentinel(repo, "lp-ready", viewer=v_pub, scope_id="local_private")["exit_code"] == 2
+    assert cns_sentinel.check_sentinel(repo, "lp-ready", viewer=v_alpha)["status"] == "MISSING"
+    assert cns_sentinel.check_sentinel(repo, "ma-ready", viewer=v_alpha)["status"] == "READY"
+    assert cns_sentinel.check_sentinel(repo, "ma-ready", viewer=v_alpha, scope_id="mount:alpha", store=prov)["status"] == "READY"
+    assert cns_sentinel.check_sentinel(repo, "ma-ready", viewer=v_pub, scope_id="mount:alpha", store=prov)["status"] == "MISSING"
+
+    # 2. filter_sentinels_for_private ALWAYS enforces item scope_id even when repo has zero private epics
+    mixed = [
+        {"slug": "pub-ready", "status": "READY"},
+        {"slug": "lp-ready", "status": "READY", "scope_id": "local_private"},
+        {"slug": "ma-ready", "status": "READY", "scope_id": "mount:alpha"},
+    ]
+    assert [s["slug"] for s in streams.filter_sentinels_for_private(repo, mixed, viewer=v_pub)] == ["pub-ready"]
+    assert [s["slug"] for s in streams.filter_sentinels_for_private(repo, mixed, viewer=v_alpha)] == [
+        "pub-ready",
+        "ma-ready",
+    ]
+    assert [s["slug"] for s in streams.filter_sentinels_for_private(repo, mixed, viewer=v_local)] == [
+        "pub-ready",
+        "lp-ready",
+    ]
+
+    # 3. collect_repo_snapshot passes eff_viewer into list_sentinels + filter_sentinels_for_private
+    s_pub = streams.collect_repo_snapshot(repo, viewer=v_pub, epic_mod=epic, include_post_upgrade_notice=False)
+    s_alpha = streams.collect_repo_snapshot(repo, viewer=v_alpha, epic_mod=epic, include_post_upgrade_notice=False)
+    s_local = streams.collect_repo_snapshot(repo, viewer=v_local, epic_mod=epic, include_post_upgrade_notice=False)
+    assert [s["slug"] for s in s_pub["sentinels"]] == ["pub-ready"]
+    assert {s["slug"] for s in s_alpha["sentinels"]} == {"pub-ready", "ma-ready"}
+    assert {s["slug"] for s in s_local["sentinels"]} == {"pub-ready", "rp-ready", "lp-ready"}
+    assert "LOCAL_PRIV_SENT_TOK" not in json.dumps(s_alpha["sentinels"])
+    assert "MOUNT_ALPHA_SENT_TOK" not in json.dumps(s_pub["sentinels"])
+
+    # 4. GET /api/sentinels emits Vary and enforces viewer clearance
+    srv = cns_site.create_live_server(
+        repo,
+        host="127.0.0.1",
+        port=0,
+        exclude_private=False,
+        writable=False,
+        epic_mod=epic,
+    )
+    next(iter(srv.cns_repo_registry.values())).viewer = cns_storage.ViewerContext.create(  # type: ignore[attr-defined]
+        "all", visible=frozenset({"public", "repo_private", "local_private", "mount:alpha"})
+    )
+    try:
+        st_p, h_p, b_p = _invoke_site_handler(srv, "GET", "/api/sentinels", headers={"X-CNS-Scopes": "public"})
+        assert st_p == 200
+        assert "authorization" in h_p.get("vary", "").lower()
+        assert "x-cns-scopes" in h_p.get("vary", "").lower()
+        assert [s["slug"] for s in json.loads(b_p)["sentinels"]] == ["pub-ready"]
+
+        st_a, h_a, b_a = _invoke_site_handler(srv, "GET", "/api/sentinels", headers={"X-CNS-Scopes": "public,mount:alpha"})
+        assert st_a == 200
+        assert "x-cns-scopes" in h_a.get("vary", "").lower()
+        assert {s["slug"] for s in json.loads(b_a)["sentinels"]} == {"pub-ready", "ma-ready"}
+        assert "LOCAL_PRIV_SENT_TOK" not in b_a.decode("utf-8")
+    finally:
+        srv.server_close()
+
+    # 5. MCP cns_sentinel_check (list + single) honors server.viewer ∩ allowed_scopes
+    v_all = cns_storage.ViewerContext.create(
+        "all", visible=frozenset({"public", "repo_private", "local_private", "mount:alpha"})
+    )
+    mcp_alpha = cns_mcp.CnsMcpServer(
+        repo_root=repo,
+        profile="full",
+        viewer=v_all,
+        allowed_scopes=frozenset({"public", "mount:alpha"}),
+    )
+    list_res = cns_mcp._tool_sentinel_check(mcp_alpha, {})
+    assert {s["slug"] for s in list_res["sentinels"]} == {"pub-ready", "ma-ready"}
+    assert "LOCAL_PRIV_SENT_TOK" not in json.dumps(list_res)
+    assert cns_mcp._tool_sentinel_check(mcp_alpha, {"slug": "ma-ready"})["status"] == "READY"
+    assert cns_mcp._tool_sentinel_check(mcp_alpha, {"slug": "lp-ready"})["status"] == "MISSING"
+
+
+def test_g4_followons_honor_exact_allowed_scopes_mcp_and_site(tmp_path: Path) -> None:
+    """Finding #3: MCP & Dashboard follow-on endpoints enforce exact allowed_scopes."""
+    import cns_followon
+    import cns_privacy
+
+    repo = _make_clean_public_repo(tmp_path, name="g4_fo_repo")
+    fo_pub = cns_followon.add_followon(repo, kind="explicit", title="PUB_FO_TOK")["followon"]
+    fo_lp = cns_followon.add_followon(
+        repo, kind="explicit", title="LP_FO_TOK", visibility="local_private", scope_id="local_private"
+    )["followon"]
+    fo_ma = cns_followon.add_followon(
+        repo, kind="explicit", title="MA_FO_TOK", visibility="local_private", scope_id="mount:alpha"
+    )["followon"]
+    fo_lp_inline = cns_followon.add_followon(
+        repo, kind="explicit", title="LP_INLINE_FO_TOK", visibility="local_private"
+    )["followon"]
+
+    v_alpha = cns_storage.ViewerContext.create("alpha", visible=frozenset({"public", "mount:alpha"}))
+    # Direct cns_followon helpers honor viewer=
+    assert cns_followon.count_open_followons(repo, viewer=v_alpha)["total"] == 2
+    sum_alpha = cns_followon.summarize_followons(repo, viewer=v_alpha, fence_untrusted=False)
+    assert {it["id"] for it in sum_alpha["items"]} == {fo_pub["id"], fo_ma["id"]}
+    with pytest.raises(cns_followon.FollowOnValidationError):
+        cns_followon.resolve_followon(repo, fo_lp["id"], action="done", by="alpha", viewer=v_alpha)
+
+    # MCP server with viewer=all ∩ allowed_scopes=["public", "mount:alpha"]
+    v_all = cns_storage.ViewerContext.create(
+        "all", visible=frozenset({"public", "repo_private", "local_private", "mount:alpha"})
+    )
+    mcp_alpha = cns_mcp.CnsMcpServer(
+        repo_root=repo,
+        profile="full",
+        viewer=v_all,
+        allowed_scopes=frozenset({"public", "mount:alpha"}),
+    )
+    list_res = cns_mcp._tool_followon_list(mcp_alpha, {"status": "open"})
+    assert {it["id"] for it in list_res["items"]} == {fo_pub["id"], fo_ma["id"]}
+    assert list_res["open_counts"]["total"] == 2
+    blob = json.dumps(list_res)
+    assert "LP_FO_TOK" not in blob and "LP_INLINE_FO_TOK" not in blob and "MA_FO_TOK" in blob
+
+    # Cannot add into uncleared local_private scope, CAN add into mount:alpha
+    with pytest.raises(cns_privacy.PrivacyPolicyError):
+        cns_mcp._tool_followon_add(mcp_alpha, {"kind": "explicit", "title": "Blocked LP", "scope_id": "local_private"})
+    added_ma = cns_mcp._tool_followon_add(
+        mcp_alpha, {"kind": "explicit", "title": "MA_ADDED_TOK", "scope_id": "mount:alpha"}
+    )
+    assert added_ma["ok"] is True
+
+    # Cannot resolve local_private follow-ons; CAN resolve mount:alpha follow-on
+    with pytest.raises(cns_privacy.PrivacyPolicyError):
+        cns_mcp._tool_followon_resolve(mcp_alpha, {"followon_id": fo_lp["id"], "action": "done", "by": "alpha"})
+    with pytest.raises(cns_privacy.PrivacyPolicyError):
+        cns_mcp._tool_followon_resolve(mcp_alpha, {"followon_id": fo_lp_inline["id"], "action": "done", "by": "alpha"})
+    res_ma = cns_mcp._tool_followon_resolve(mcp_alpha, {"followon_id": fo_ma["id"], "action": "done", "by": "alpha"})
+    assert res_ma["ok"] is True and res_ma["followon"]["status"] == "done"
+
+    # Default viewer=None with allowed_scopes=["public", "repo_private"] hides local_private AND never mints mount:alpha
+    mcp_rp = cns_mcp.CnsMcpServer(
+        repo_root=repo,
+        profile="full",
+        allowed_scopes=frozenset({"public", "repo_private"}),
+    )
+    rp_list = cns_mcp._tool_followon_list(mcp_rp, {"status": "open"})
+    assert {it["id"] for it in rp_list["items"]} == {fo_pub["id"]}
+    with pytest.raises(cns_privacy.PrivacyPolicyError):
+        cns_mcp._tool_followon_resolve(mcp_rp, {"followon_id": fo_lp["id"], "action": "done", "by": "rp"})
+
+    # Dashboard GET /api/followons & POST /api/followons/resolve + /add honor X-CNS-Scopes
+    fo_ma2 = cns_followon.add_followon(
+        repo, kind="explicit", title="MA_FO2_TOK", visibility="local_private", scope_id="mount:alpha"
+    )["followon"]
+    srv = cns_site.create_live_server(
+        repo,
+        host="127.0.0.1",
+        port=0,
+        exclude_private=False,
+        writable=True,
+        epic_mod=epic,
+    )
+    next(iter(srv.cns_repo_registry.values())).viewer = v_all  # type: ignore[attr-defined]
+    try:
+        st_g, h_g, b_g = _invoke_site_handler(
+            srv, "GET", "/api/followons?status=open", headers={"X-CNS-Scopes": "public,mount:alpha"}
+        )
+        assert st_g == 200
+        assert "x-cns-scopes" in h_g.get("vary", "").lower()
+        got = json.loads(b_g)
+        got_ids = {it["id"] for it in got["items"]}
+        assert fo_ma2["id"] in got_ids and fo_pub["id"] in got_ids
+        assert fo_lp["id"] not in got_ids and fo_lp_inline["id"] not in got_ids
+        assert "LP_FO_TOK" not in b_g.decode("utf-8")
+
+        csrf = srv.cns_csrf_token  # type: ignore[attr-defined]
+        st_add_deny, _h, b_add_deny = _invoke_site_post(
+            srv,
+            "/api/followons/add",
+            {"kind": "explicit", "title": "Deny LP", "scope_id": "local_private"},
+            headers={"X-SwarmCNS-CSRF": csrf, "X-CNS-Scopes": "public,mount:alpha"},
+        )
+        assert st_add_deny == 403
+        assert json.loads(b_add_deny)["error"] == "scope_forbidden"
+
+        st_res_deny, _h, b_res_deny = _invoke_site_post(
+            srv,
+            "/api/followons/resolve",
+            {"followon_id": fo_lp["id"], "action": "done"},
+            headers={"X-SwarmCNS-CSRF": csrf, "X-CNS-Scopes": "public,mount:alpha"},
+        )
+        assert st_res_deny == 400
+        assert json.loads(b_res_deny)["error"] == "followon_resolve_failed"
+
+        st_res_ok, _h, b_ok = _invoke_site_post(
+            srv,
+            "/api/followons/resolve",
+            {"followon_id": fo_ma2["id"], "action": "done"},
+            headers={"X-SwarmCNS-CSRF": csrf, "X-CNS-Scopes": "public,mount:alpha"},
+        )
+        assert st_res_ok == 200 and json.loads(b_ok)["followon"]["status"] == "done"
+    finally:
+        srv.server_close()
+
+
+def test_g4_snapshot_emits_meta_storage_and_visible_scopes(tmp_path: Path) -> None:
+    """Finding #7: collect_repo_snapshot emits meta['storage'] alongside meta['visible_scopes']."""
+    repo = _make_clean_public_repo(tmp_path, name="g4_storage_meta")
+    v_alpha = cns_storage.ViewerContext.create("alpha", visible=frozenset({"public", "mount:alpha"}))
+    snap = streams.collect_repo_snapshot(repo, viewer=v_alpha, epic_mod=epic, include_post_upgrade_notice=False)
+    meta = snap["meta"]
+    assert meta["visible_scopes"] == ["mount:alpha", "public"]
+    assert isinstance(meta.get("storage"), dict)
+    assert meta["storage"]["backend_id"] == cns_storage.DEFAULT_BACKEND
+    assert meta["storage"]["mount_id"] == cns_storage.DEFAULT_MOUNT
+    assert int(meta["storage"]["mount_count"]) >= 1
+

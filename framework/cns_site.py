@@ -4228,15 +4228,23 @@ def _collect_followons_payload(
     chain: str | None = None,
     exclude_private: bool = False,
     limit: int | None = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     if cns_followon is None:
         return {"ok": False, "error": "followons_unavailable", "items": [], "counts": {}}
+    eff_excl_call = False if viewer is not None else bool(exclude_private)
+    eff_excl_out = (
+        bool(viewer.is_static_export or not viewer.can_see("local_private"))
+        if viewer is not None
+        else bool(exclude_private)
+    )
     summary = cns_followon.summarize_followons(
         ctx.repo_root,
         chain=chain,
         epic=epic,
-        exclude_private=exclude_private,
+        exclude_private=eff_excl_call,
         fence_untrusted=False,
+        viewer=viewer,
     )
     if status == "open" and kind in ("", "all") and limit is None:
         items = list(summary.get("items") or [])
@@ -4247,14 +4255,15 @@ def _collect_followons_payload(
             kind=None if kind in ("", "all") else kind,
             epic=epic,
             chain=chain,
-            exclude_private=exclude_private,
+            exclude_private=eff_excl_call,
             fence_untrusted=False,
             limit=limit,
+            viewer=viewer,
         )
     return {
         "ok": True,
         "repo_id": ctx.repo_id,
-        "exclude_private": bool(exclude_private),
+        "exclude_private": eff_excl_out,
         "status_filter": status,
         "kind_filter": kind,
         "items": items,
@@ -9378,9 +9387,22 @@ def create_live_server(
                 self._send_json(200, {"ok": True, "report": report}, head_only=head_only)
                 return
             if route_path == "/api/sentinels":
-                sents = cns_sentinel.list_sentinels(ctx.repo_root) if cns_sentinel is not None else []
-                sents = streams.filter_sentinels_for_private(ctx.repo_root, sents, exclude_private=ctx.exclude_private)
-                self._send_json(200, {"ok": True, "sentinels": sents}, head_only=head_only)
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                sents = (
+                    cns_sentinel.list_sentinels(ctx.repo_root, viewer=req_viewer)
+                    if cns_sentinel is not None
+                    else []
+                )
+                sents = streams.filter_sentinels_for_private(ctx.repo_root, sents, viewer=req_viewer)
+                self._send_json(
+                    200,
+                    {"ok": True, "sentinels": sents},
+                    head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
+                )
                 return
             if route_path == "/api/orchestrator":
                 orch = _collect_orchestrator_payload(ctx.repo_root, exclude_private=ctx.exclude_private)
@@ -9655,6 +9677,7 @@ def create_live_server(
                         chain=chain_arg,
                         exclude_private=eff_exclude_private,
                         limit=limit_val,
+                        viewer=eff_viewer,
                     )
                 except cns_followon.FollowOnError as exc:
                     self._send_json(
@@ -10665,6 +10688,35 @@ def create_live_server(
                     tags_seq = [str(tg).strip() for tg in raw_tags if str(tg).strip()]
                 else:
                     tags_seq = []
+                resolved_post = self._resolve_request_viewer_or_400(ctx, urllib.parse.parse_qs(parsed.query))
+                if resolved_post is None:
+                    return
+                req_viewer, _req_excl = resolved_post
+                req_vis_raw = str(body.get("visibility")).strip() if body.get("visibility") is not None else None
+                raw_scope_post = str(body.get("scope_id") or "").strip() or None
+                req_scope_post: str | None = None
+                if raw_scope_post is not None:
+                    import cns_storage as _post_cs  # noqa: PLC0415
+
+                    try:
+                        req_scope_post = _post_cs.validate_scope_id(raw_scope_post)
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": "invalid_scope", "message": str(exc)})
+                        return
+                    if not req_viewer.can_see(req_scope_post):
+                        self._send_json(
+                            403,
+                            {"ok": False, "error": "scope_forbidden", "message": f"Scope {req_scope_post!r} is outside viewer clearance."},
+                            vary=_SCOPE_VARY_HEADERS,
+                        )
+                        return
+                elif req_vis_raw and req_vis_raw.lower() in ("repo_private", "local_private") and not req_viewer.can_see(req_vis_raw.lower()):
+                    self._send_json(
+                        403,
+                        {"ok": False, "error": "scope_forbidden", "message": f"Visibility {req_vis_raw!r} is outside viewer clearance."},
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
                 try:
                     res = cns_followon.add_followon(
                         ctx.repo_root,
@@ -10680,11 +10732,12 @@ def create_live_server(
                         source_swarm=str(body.get("source_swarm") or "").strip(),
                         source_chain=str(body.get("source_chain") or "").strip(),
                         created_by="owner",
-                        visibility=(str(body.get("visibility")).strip() if body.get("visibility") is not None else None),
+                        visibility=req_vis_raw,
                         owns_paths=owns_seq,
                         tags=tags_seq,
                         unblocks_chain=str(body.get("unblocks_chain") or "").strip(),
                         unblocks_stream=str(body.get("unblocks_stream") or "").strip(),
+                        scope_id=req_scope_post,
                     )
                 except cns_privacy.PrivacyPolicyError as exc:
                     self._send_json(403, {"ok": False, "error": exc.decision, "message": str(exc)})
@@ -10719,6 +10772,10 @@ def create_live_server(
                 actor = str(body.get("actor") or body.get("by") or "owner").strip() or "owner"
                 record_decision = bool(body.get("record_decision", False))
                 epic_arg = str(body.get("epic") or "").strip() or None
+                resolved_post = self._resolve_request_viewer_or_400(ctx, urllib.parse.parse_qs(parsed.query))
+                if resolved_post is None:
+                    return
+                req_viewer, _req_excl = resolved_post
                 try:
                     res = cns_followon.resolve_followon(
                         ctx.repo_root,
@@ -10731,6 +10788,7 @@ def create_live_server(
                         via="dashboard",
                         record_decision=record_decision,
                         epic=epic_arg,
+                        viewer=req_viewer,
                     )
                 except cns_privacy.PrivacyPolicyError as exc:
                     self._send_json(403, {"ok": False, "error": exc.decision, "message": str(exc)})
@@ -10763,6 +10821,10 @@ def create_live_server(
                 priv_arg = body.get("private")
                 priv_bool: bool | None = bool(priv_arg) if priv_arg is not None else None
                 actor = str(body.get("actor") or body.get("created_by") or "owner").strip() or "owner"
+                resolved_post = self._resolve_request_viewer_or_400(ctx, urllib.parse.parse_qs(parsed.query))
+                if resolved_post is None:
+                    return
+                req_viewer, _req_excl = resolved_post
                 try:
                     res = cns_followon.promote_followon(
                         ctx.repo_root,
@@ -10773,6 +10835,7 @@ def create_live_server(
                         created_by=actor,
                         via="dashboard",
                         post_to_board=True,
+                        viewer=req_viewer,
                     )
                 except cns_privacy.PrivacyPolicyError as exc:
                     self._send_json(403, {"ok": False, "error": exc.decision, "message": str(exc)})

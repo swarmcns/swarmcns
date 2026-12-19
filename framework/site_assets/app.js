@@ -15787,7 +15787,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     if (!host) return;
     const meta = snap && snap.meta && typeof snap.meta === "object" ? snap.meta : {};
     const storage = meta.storage && typeof meta.storage === "object" ? meta.storage : {};
-    const backendRaw = String(storage.backend || meta.storage_backend || "git_plain").trim() || "git_plain";
+    const backendRaw = String(storage.backend_id || storage.backend || meta.storage_backend || "git_plain").trim() || "git_plain";
     const mountsList = Array.isArray(storage.mounts)
       ? storage.mounts
       : Array.isArray(meta.storage_mounts)
@@ -15797,9 +15797,11 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
 
     const scopesList = Array.isArray(storage.viewer_scopes)
       ? storage.viewer_scopes
-      : Array.isArray(meta.viewer_scopes)
-        ? meta.viewer_scopes
-        : [];
+      : Array.isArray(meta.visible_scopes)
+        ? meta.visible_scopes
+        : Array.isArray(meta.viewer_scopes)
+          ? meta.viewer_scopes
+          : [];
     const scopeLabel = scopesList.length > 0
       ? scopesList.map((s) => String(s || "").trim()).filter(Boolean).join(", ")
       : String(storage.scope_clearance || meta.scope_clearance || "public").trim() || "public";

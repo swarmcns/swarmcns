@@ -517,7 +517,30 @@ def _is_meta_private(meta: Mapping[str, Any]) -> bool:
     if raw_vis is True:
         return True
     vis = str(raw_vis or "").strip().lower()
-    return vis in ("private", "local_private")
+    return vis in ("private", "local_private", "internal")
+
+
+def _resolve_scope_from_meta(
+    meta: Mapping[str, Any],
+    *,
+    fallback_scope: str = "public",
+    is_local_priv: bool = False,
+) -> str:
+    """Resolve canonical scope_id from front matter, honoring visibility and enclosing scope."""
+    raw_scope = str(meta.get("scope_id") or "").strip()
+    if raw_scope:
+        return raw_scope
+    raw_vis = meta.get("visibility")
+    if raw_vis is True:
+        return "local_private"
+    vis = str(raw_vis or "").strip().lower()
+    if vis == "repo_private":
+        return "repo_private"
+    if vis in ("private", "local_private", "internal") or bool(meta.get("private", False)):
+        return "local_private"
+    if is_local_priv:
+        return "local_private"
+    return fallback_scope
 
 
 # ---------------------------------------------------------------------------
@@ -842,8 +865,10 @@ def run_preflight_check(
     if viewer is not None:
         eff_visible = frozenset(str(s) for s in getattr(viewer, "visible", ("public",)))
         exclude_private = bool(exclude_private) or ("local_private" not in eff_visible)
+        scoped_prepass = True
     else:
         eff_visible = frozenset({"public"} if exclude_private else {"public", "repo_private", "local_private"})
+        scoped_prepass = bool(exclude_private)
     scanned_scopes_set: set[str] = set(eff_visible) if eff_visible else {"public"}
     locked_scopes_set: set[str] = set()
     locked_artifact_count = 0
@@ -982,7 +1007,7 @@ def run_preflight_check(
     # 2. Discover & parse epics/cards (PRIV-06 pre-partitioned, bounded 4 KiB reads)
     hard_blockers: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
-    private_tokens_for_scrub: set[str] = set(priv_names) | set(priv_prefixes)
+    private_tokens_for_scrub: set[str] = set() if "local_private" in eff_visible else (set(priv_names) | set(priv_prefixes))
 
     ks_info, ctrl_info = _check_kill_switch_and_board_pause(root)
     if ks_info.get("active"):
@@ -1023,17 +1048,18 @@ def run_preflight_check(
 
     # Collect locked-scope envelopes/active cards in-memory strictly for Boundary Closure
     # (never exposed as IDs, paths, or counts unless explicit admin opt-in).
-    if exclude_private:
+    if scoped_prepass:
         all_epic_dirs_for_bc = _discover_epic_dirs_fast(
             root,
             all_streams=all_streams,
             priv_prefixes=priv_prefixes,
             exclude_private=False,
         )
-        for _pref in priv_prefixes:
-            if _pref:
-                locked_scopes_set.add("local_private")
-                locked_path_prefixes["local_private"].append(str(_pref))
+        if "local_private" not in eff_visible:
+            for _pref in priv_prefixes:
+                if _pref:
+                    locked_scopes_set.add("local_private")
+                    locked_path_prefixes["local_private"].append(str(_pref))
         for _ep_dir in all_epic_dirs_for_bc:
             _meta_dir = _resolve_epic_meta_dir_fast(_ep_dir)
             if _meta_dir is None:
@@ -1046,10 +1072,9 @@ def run_preflight_check(
                 _rel_ep = _ep_dir.relative_to(root).as_posix()
             except ValueError:
                 _rel_ep = _ep_dir.name
-            _ep_scope = str(_ep_meta.get("scope_id") or "").strip()
-            _ep_is_priv = (
+            _ep_priv_stream = (
                 _is_meta_private(_ep_meta)
-                or (_ep_scope and _ep_scope not in eff_visible)
+                or _rel_is_under_private_prefix(_rel_ep, priv_prefixes)
                 or cns_privacy.is_epic_in_private_stream(
                     root,
                     _ep_dir,
@@ -1057,13 +1082,20 @@ def run_preflight_check(
                     configured_streams=all_streams,
                 )
             )
-            _locked_scope_id = _ep_scope if (_ep_scope and _ep_scope not in eff_visible) else "local_private"
+            _ep_scope_eff = _resolve_scope_from_meta(
+                _ep_meta,
+                fallback_scope="public",
+                is_local_priv=_ep_priv_stream,
+            )
+            _ep_locked = _ep_scope_eff not in eff_visible
             _ep_id = str(_ep_meta.get("id") or _ep_dir.name).strip() or _ep_dir.name
-            if _ep_is_priv:
-                locked_scopes_set.add(_locked_scope_id)
-                locked_path_prefixes[_locked_scope_id].append(_rel_ep)
-                node_scopes_map[_ep_id] = _locked_scope_id
-                node_scopes_map[_rel_ep] = _locked_scope_id
+            if _ep_locked:
+                locked_scopes_set.add(_ep_scope_eff)
+                locked_path_prefixes[_ep_scope_eff].append(_rel_ep)
+                node_scopes_map[_ep_id] = _ep_scope_eff
+                node_scopes_map[_rel_ep] = _ep_scope_eff
+                private_tokens_for_scrub.add(_ep_id)
+                private_tokens_for_scrub.add(_rel_ep)
             _work_dir = _meta_dir / "work"
             if not _work_dir.is_dir() or os.path.islink(str(_work_dir)):
                 continue
@@ -1079,23 +1111,32 @@ def run_preflight_check(
                     continue
                 _cid = str(_cm.get("id") or _de.name[:-3]).strip() or _de.name[:-3]
                 _uid = f"{_ep_id}/{_cid}"
-                _c_scope = str(_cm.get("scope_id") or "").strip()
-                _c_is_priv = (
-                    _ep_is_priv
-                    or _is_meta_private(_cm)
-                    or (_c_scope and _c_scope not in eff_visible)
+                _c_priv_policy = (
+                    _is_meta_private(_cm)
                     or cns_privacy.card_matches_private_policy(
                         card_meta=_cm,
                         repo_root=root,
                         policy=policy,
                     )
                 )
-                if not _c_is_priv:
+                _lc_scope = _resolve_scope_from_meta(
+                    _cm,
+                    fallback_scope=_ep_scope_eff,
+                    is_local_priv=_c_priv_policy,
+                )
+                if _ep_locked and _lc_scope in eff_visible:
+                    _lc_scope = _ep_scope_eff
+                if _lc_scope in eff_visible:
                     continue
-                _lc_scope = _c_scope if (_c_scope and _c_scope not in eff_visible) else _locked_scope_id
                 locked_scopes_set.add(_lc_scope)
                 locked_artifact_count += 1
                 node_scopes_map[_uid] = _lc_scope
+                private_tokens_for_scrub.add(_uid)
+                private_tokens_for_scrub.add(_cid)
+                try:
+                    private_tokens_for_scrub.add(Path(_de.path).relative_to(root).as_posix())
+                except ValueError:
+                    pass
                 _c_status = str(_cm.get("status") or "todo").strip().lower()
                 if _c_status == "in_progress":
                     active_locked_cards.append(
@@ -1141,11 +1182,21 @@ def run_preflight_check(
                 configured_streams=all_streams,
             )
         )
-        if ep_is_priv:
+        ep_scope = _resolve_scope_from_meta(
+            ep_meta,
+            fallback_scope="public",
+            is_local_priv=ep_is_priv,
+        )
+        ep_locked = ep_scope not in eff_visible
+        if ep_locked:
             private_tokens_for_scrub.add(epic_id)
             private_tokens_for_scrub.add(rel_ep)
-            if exclude_private:
-                continue
+            locked_scopes_set.add(ep_scope)
+            if not scoped_prepass:
+                locked_path_prefixes[ep_scope].append(rel_ep)
+            node_scopes_map[epic_id] = ep_scope
+            node_scopes_map[rel_ep] = ep_scope
+            continue
 
         ep_status = str(ep_meta.get("status") or "active").strip().lower()
         ep_deps = _coerce_str_list(ep_meta.get("depends_on"))
@@ -1186,28 +1237,42 @@ def run_preflight_check(
 
             cid = str(cmeta.get("id") or de.name[:-3]).strip() or de.name[:-3]
             uid = f"{epic_id}/{cid}"
-            c_scope_raw = str(cmeta.get("scope_id") or "").strip()
             c_is_priv = (
                 _is_meta_private(cmeta)
-                or (c_scope_raw and c_scope_raw not in eff_visible)
                 or cns_privacy.card_matches_private_policy(
                     card_meta=cmeta,
                     repo_root=root,
                     policy=policy,
                 )
             )
-            if c_is_priv:
+            c_scope_eff = _resolve_scope_from_meta(
+                cmeta,
+                fallback_scope=ep_scope,
+                is_local_priv=c_is_priv,
+            )
+            if c_scope_eff not in eff_visible:
                 private_tokens_for_scrub.add(uid)
                 private_tokens_for_scrub.add(cid)
                 try:
                     private_tokens_for_scrub.add(cpath.relative_to(root).as_posix())
                 except ValueError:
                     pass
-                if exclude_private:
-                    _lc_s = c_scope_raw if (c_scope_raw and c_scope_raw not in eff_visible) else "local_private"
-                    locked_scopes_set.add(_lc_s)
-                    node_scopes_map[uid] = _lc_s
-                    continue
+                locked_scopes_set.add(c_scope_eff)
+                node_scopes_map[uid] = c_scope_eff
+                if not scoped_prepass:
+                    locked_artifact_count += 1
+                    _cs_lc = str(cmeta.get("status") or "todo").strip().lower()
+                    if _cs_lc == "in_progress":
+                        active_locked_cards.append(
+                            {
+                                "scope_id": c_scope_eff,
+                                "status": _cs_lc,
+                                "owns_paths": cns_board.normalize_owned_paths(_coerce_str_list(cmeta.get("owns_paths"))),
+                                "owns_refs": _coerce_str_list(cmeta.get("owns_refs")),
+                                "reads_paths": cns_board.normalize_owned_paths(_coerce_str_list(cmeta.get("reads_paths"))),
+                            }
+                        )
+                continue
 
             cstatus = str(cmeta.get("status") or "todo").strip().lower()
             cstage = str(cmeta.get("stage") or "").strip().upper()
@@ -1229,7 +1294,7 @@ def run_preflight_check(
                 "epic_id": epic_id,
                 "epic_rel": rel_ep,
                 "epic_status": ep_status,
-                "scope_id": c_scope_raw or ("local_private" if (ep_is_priv or c_is_priv) else "public"),
+                "scope_id": c_scope_eff,
                 "path": cpath,
                 "mtime_ns": cmtime,
                 "size": csize,
@@ -1369,6 +1434,7 @@ def run_preflight_check(
                         "code": "MISSING_PREREQUISITE",
                         "severity": "hard",
                         "target": uid,
+                        "_dep_uid": dep_uid,
                         "message": _scrub_diagnostic_text(
                             f"{uid} depends on missing/unknown prerequisite {dep_uid}.",
                             root,
@@ -1882,14 +1948,19 @@ def run_preflight_check(
     # Visible hard blockers (e.g. OWNS_PATHS_COLLISION, CYCLIC_DEPENDENCY, BLOCKED_OR_AWAITING)
     # strictly win (precedence 2 > 1 > 3 > 0).
     effective_hard_blockers = list(hard_blockers)
-    if exclude_private and boundary_res.crossed and effective_hard_blockers:
+    if (exclude_private or locked_scopes_set) and boundary_res.crossed and effective_hard_blockers:
         filtered_hb: list[dict[str, Any]] = []
         for hb in effective_hard_blockers:
             if hb.get("code") == "MISSING_PREREQUISITE":
+                dep_ref = str(hb.get("_dep_uid") or "")
                 hb_msg = str(hb.get("message") or "")
-                matches_locked_node = any(
+                matches_locked_node = (
+                    dep_ref in node_scopes_map and node_scopes_map[dep_ref] not in eff_visible
+                ) or any(
                     ns_scope not in eff_visible and (
-                        ns_id in hb_msg
+                        (dep_ref and dep_ref == ns_id)
+                        or (dep_ref and "/" in ns_id and ns_id.rsplit("/", 1)[1] not in cards_by_id and dep_ref == ns_id.rsplit("/", 1)[1])
+                        or ns_id in hb_msg
                         or ("/" in ns_id and ns_id.rsplit("/", 1)[1] not in cards_by_id and ns_id.rsplit("/", 1)[1] in hb_msg)
                     )
                     for ns_id, ns_scope in node_scopes_map.items()
@@ -1912,6 +1983,9 @@ def run_preflight_check(
                 block_on_warnings=block_on_warnings,
             )
 
+    for _hb in hard_blockers:
+        _hb.pop("_dep_uid", None)
+
     tristate_outcome = _gov.evaluate_tristate_validation_gate(
         has_usage_or_config_error=False,
         has_pin_or_trust_error=False,
@@ -1931,6 +2005,16 @@ def run_preflight_check(
         final_decision = "incomplete_boundary_crossed"
         final_allow = False
         final_exit_code = _gov.PREFLIGHT_EXIT_INCOMPLETE  # 3
+
+    if locked_scopes_set and not exclude_private and private_tokens_for_scrub:
+        for _diag in hard_blockers:
+            _diag["message"] = _scrub_diagnostic_text(
+                str(_diag.get("message") or ""), root, private_tokens_for_scrub, exclude_private=True
+            )
+        for _diag in warnings:
+            _diag["message"] = _scrub_diagnostic_text(
+                str(_diag.get("message") or ""), root, private_tokens_for_scrub, exclude_private=True
+            )
 
     recommend_deep = (tier == "light") and (len(distinct_epics) >= 2)
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)

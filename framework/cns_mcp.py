@@ -3715,19 +3715,24 @@ def _fence_sentinel_record(rec: dict[str, Any] | None, sec_ctx: dict[str, Any]) 
 def _tool_sentinel_check(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     import cns_sentinel as _eos_sentinel
 
-    exclude_private, _gate_verdict, sec_ctx = _resolve_mcp_exclude_private(server, args)
+    sec_ctx = _security_context(server.repo_root)
+    eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    exclude_private = _resolve_binary_exclude_private(
+        server, args, eff_viewer=eff_viewer, multi_user=sec_ctx["multi_user"]
+    )
     private_epic_ids, private_rel_prefixes, _ = (
         _collect_private_epic_scope(server.repo_root) if exclude_private else (set(), [], [])
     )
     slug = args.get("slug")
     if slug is None or not str(slug).strip():
-        raw_sents = _eos_sentinel.list_sentinels(server.repo_root)
+        raw_sents = _eos_sentinel.list_sentinels(server.repo_root, viewer=eff_viewer)
         raw_sents = streams_mod.filter_sentinels_for_private(
-            server.repo_root, raw_sents, exclude_private=exclude_private
+            server.repo_root, raw_sents, viewer=eff_viewer
         )
         items = [_fence_sentinel_record(it, sec_ctx) for it in raw_sents]
         return {"sentinels": [x for x in items if x is not None], "exclude_private": exclude_private}
     slug_str = str(slug)
+    req_scope = str(args.get("scope_id") or "").strip() or None
     if exclude_private and _is_private_path_or_epic_ref(slug_str, private_epic_ids, private_rel_prefixes):
         raise cns_privacy.PrivacyPolicyError(
             f"Access to private sentinel {slug_str!r} is blocked under MCP profile={server.profile!r}."
@@ -3737,10 +3742,12 @@ def _tool_sentinel_check(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
         slug_str,
         require_ci=bool(args.get("require_ci", False)),
         verify_head=bool(args.get("verify_head", False)),
+        viewer=eff_viewer,
+        scope_id=req_scope,
     )
     sent_obj = res.get("sentinel")
-    if exclude_private and isinstance(sent_obj, dict):
-        if not streams_mod.filter_sentinels_for_private(server.repo_root, [sent_obj], exclude_private=True):
+    if isinstance(sent_obj, dict):
+        if not streams_mod.filter_sentinels_for_private(server.repo_root, [sent_obj], viewer=eff_viewer):
             raise cns_privacy.PrivacyPolicyError(
                 f"Access to private sentinel {slug_str!r} is blocked under MCP profile={server.profile!r}."
             )
@@ -8984,7 +8991,12 @@ def _tool_chain_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[str
 
 
 def _tool_followon_list(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
-    exclude_private, gate_verdict, _sec_ctx = _resolve_mcp_exclude_private(server, args)
+    sec_ctx = _security_context(server.repo_root)
+    eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    exclude_private = _resolve_binary_exclude_private(
+        server, args, eff_viewer=eff_viewer, multi_user=sec_ctx["multi_user"]
+    )
+    gate_verdict = "filter_private" if exclude_private else "allow_private_local"
     status_val = str(args.get("status") or "open").strip().lower()
     kind_val = str(args.get("kind") or "").strip().lower() or None
     sev_val = str(args.get("severity") or "").strip().upper() or None
@@ -8999,15 +9011,17 @@ def _tool_followon_list(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
         severity=sev_val,
         epic=epic_val,
         chain=chain_val,
-        exclude_private=exclude_private,
+        exclude_private=False,
         fence_untrusted=True,
         limit=limit_val,
+        viewer=eff_viewer,
     )
     counts = cns_followon.count_open_followons(
         server.repo_root,
         epic=epic_val,
         chain=chain_val,
-        exclude_private=exclude_private,
+        exclude_private=False,
+        viewer=eff_viewer,
     )
     payload: dict[str, Any] = {
         "ok": True,
@@ -9101,18 +9115,39 @@ def _tool_upstream_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[
 
 
 def _tool_followon_add(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
-    exclude_private, gate_verdict, sec_ctx = _resolve_mcp_exclude_private(server, args)
+    sec_ctx = _security_context(server.repo_root)
+    eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    exclude_private = _resolve_binary_exclude_private(
+        server, args, eff_viewer=eff_viewer, multi_user=sec_ctx["multi_user"]
+    )
+    gate_verdict = "filter_private" if exclude_private else "allow_private_local"
     raw_created_by = str(args.get("created_by") or "").strip() or server.agent
     _reject_reserved_human_handle(raw_created_by, field_name="created_by")
 
     safe_owns = _validate_repo_relative_paths(args.get("owns_paths"), field_name="owns_paths") or []
     src_epic = str(args.get("source_epic") or "").strip()
     req_vis = str(args.get("visibility") or "").strip().lower() or None
+    raw_scope = str(args.get("scope_id") or "").strip() or None
+    req_scope: str | None = None
+    if raw_scope is not None:
+        import cns_storage as _cs  # noqa: PLC0415
+
+        req_scope = _cs.validate_scope_id(raw_scope)
+        if not eff_viewer.can_see(req_scope):
+            raise cns_privacy.PrivacyPolicyError(
+                f"Creating follow-on in uncleared scope {req_scope!r} is blocked under MCP profile={server.profile!r}.",
+                decision="block_private_mcp",
+            )
+    if req_vis in ("repo_private", "local_private") and not eff_viewer.can_see(req_vis) and req_scope is None:
+        raise cns_privacy.PrivacyPolicyError(
+            f"Creating private follow-on ({req_vis}) is blocked under MCP profile={server.profile!r}.",
+            decision="block_private_mcp",
+        )
 
     if sec_ctx["multi_user"]:
-        if req_vis in ("repo_private", "local_private"):
+        if req_vis in ("repo_private", "local_private") or (req_scope is not None and req_scope != "public"):
             raise cns_privacy.PrivacyPolicyError(
-                f"Creating private follow-on ({req_vis}) is blocked over multi-user MCP.",
+                f"Creating private follow-on ({req_scope or req_vis}) is blocked over multi-user MCP.",
                 decision="block_private_mcp",
             )
         if src_epic:
@@ -9152,6 +9187,7 @@ def _tool_followon_add(server: "EosMcpServer", args: dict[str, Any]) -> dict[str
         tags=list(args.get("tags") or []),
         unblocks_chain=str(args.get("unblocks_chain") or ""),
         unblocks_stream=str(args.get("unblocks_stream") or ""),
+        scope_id=req_scope,
     )
     payload: dict[str, Any] = {
         **res,
@@ -9178,13 +9214,30 @@ def _tool_followon_resolve(server: "EosMcpServer", args: dict[str, Any]) -> dict
         field_name="resolved_by" if args.get("resolved_by") is not None else "actor",
     )
 
-    exclude_private, gate_verdict, _sec_ctx = _resolve_mcp_exclude_private(server, args)
+    sec_ctx = _security_context(server.repo_root)
+    eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    exclude_private = _resolve_binary_exclude_private(
+        server, args, eff_viewer=eff_viewer, multi_user=sec_ctx["multi_user"]
+    )
+    gate_verdict = "filter_private" if exclude_private else "allow_private_local"
     followon_id = str(args.get("followon_id") or "").strip()
-    target = cns_followon.get_followon(server.repo_root, followon_id, exclude_private=False)
+    target = cns_followon.get_followon(
+        server.repo_root, followon_id, exclude_private=False, viewer=eff_viewer
+    )
     if target is None:
+        if exclude_private or not eff_viewer.can_see("local_private"):
+            raw_probe = cns_followon.get_followon(server.repo_root, followon_id, exclude_private=False)
+            if raw_probe is not None and not eff_viewer.can_see(
+                cns_followon._followon_effective_scope(raw_probe)
+            ):
+                raise cns_privacy.PrivacyPolicyError(
+                    f"Access to private follow-on {followon_id!r} is blocked under MCP profile={server.profile!r}.",
+                    decision="block_private_mcp",
+                )
         raise cns_followon.FollowOnValidationError(f"Unknown follow-on {followon_id!r}")
 
-    if exclude_private and str(target.get("visibility") or "public") != "public":
+    target_scope = cns_followon._followon_effective_scope(target)
+    if not eff_viewer.can_see(target_scope):
         raise cns_privacy.PrivacyPolicyError(
             f"Access to private follow-on {followon_id!r} is blocked under MCP profile={server.profile!r}.",
             decision="block_private_mcp",
@@ -9210,6 +9263,7 @@ def _tool_followon_resolve(server: "EosMcpServer", args: dict[str, Any]) -> dict
         via="mcp",
         record_decision=bool(args.get("record_decision", False)),
         epic=str(args.get("epic") or "").strip() or None,
+        viewer=eff_viewer,
     )
     payload: dict[str, Any] = {
         **res,

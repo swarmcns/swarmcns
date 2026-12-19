@@ -1761,16 +1761,29 @@ def filter_sentinels_for_private(
         requested_scopes=scopes,
         default_exclude_private=True,
     )
-    eff_exclude_private = eff_viewer.is_static_export or eff_viewer.visible.issubset({cs.SCOPE_PUBLIC})
     rows = [dict(s) for s in (sentinels or ()) if isinstance(s, dict)]
-    if not eff_exclude_private or not rows:
-        return rows
+    if not rows:
+        return []
+    # Always enforce exact ViewerContext scope clearance first, even when
+    # ``priv_epics`` is empty or ``viewer`` holds a non-public subset.
+    scoped_rows: list[dict[str, Any]] = []
+    for item in rows:
+        raw_scope = item.get("scope_id")
+        item_scope = str(raw_scope).strip() if isinstance(raw_scope, str) and raw_scope.strip() else cs.SCOPE_PUBLIC
+        if not eff_viewer.can_see(item_scope):
+            continue
+        scoped_rows.append(item)
+    if not scoped_rows:
+        return []
+    needs_priv_scrub = eff_viewer.is_static_export or not eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE)
+    if not needs_priv_scrub:
+        return scoped_rows
     try:
         priv_epics, _priv_uids, _priv_cids, pats = _private_epic_matchers(repo_root)
     except Exception:  # noqa: BLE001 — fail closed on privacy scope errors
         return []
     if not priv_epics:
-        return rows
+        return scoped_rows
 
     def _mentions_private(val: Any) -> bool:
         if val is None:
@@ -1783,7 +1796,7 @@ def filter_sentinels_for_private(
         return any(p.search(s) for p in pats)
 
     filtered: list[dict[str, Any]] = []
-    for item in rows:
+    for item in scoped_rows:
         comp_eps = item.get("completed_epics") or []
         hwm = item.get("high_water_marks") or {}
         if any(_mentions_private(ep) for ep in comp_eps):
@@ -4608,8 +4621,8 @@ def _collect_repo_snapshot_impl(
     sentinels_out: list[dict[str, Any]] = []
     if _eos_sentinel is not None:
         try:
-            raw_sents = _eos_sentinel.list_sentinels(root)
-            sentinels_out = filter_sentinels_for_private(root, raw_sents, exclude_private=exclude_private)
+            raw_sents = _eos_sentinel.list_sentinels(root, viewer=eff_viewer)
+            sentinels_out = filter_sentinels_for_private(root, raw_sents, viewer=eff_viewer)
         except Exception:  # noqa: BLE001
             sentinels_out = []
 
@@ -4757,8 +4770,13 @@ def _collect_repo_snapshot_impl(
     owner_inbox_out.sort(key=lambda e: (e.get("status") != "pending", e.get("id", "")), reverse=False)
     snap_mount_id = str(getattr(cs, "DEFAULT_MOUNT", "default"))
     snap_backend_id = str(getattr(cs, "DEFAULT_BACKEND", "git_plain"))
+    snap_mount_count = 1
     try:
-        _default_prov = cs.StoreRegistry.for_repo(root).get_provider(snap_mount_id)
+        _snap_reg = cs.StoreRegistry.for_repo(root)
+        _snap_mounts = list(_snap_reg.list_mounts())
+        if _snap_mounts:
+            snap_mount_count = len(_snap_mounts)
+        _default_prov = _snap_reg.get_provider(snap_mount_id)
         if _default_prov is not None:
             snap_mount_id = str(getattr(_default_prov, "mount_id", None) or snap_mount_id)
             snap_backend_id = str(_default_prov.capabilities().backend_id)
@@ -4835,6 +4853,11 @@ def _collect_repo_snapshot_impl(
             "exclude_private": exclude_private,
             "visible_scopes": sorted(eff_viewer.visible),
             "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
+            "storage": {
+                "backend_id": snap_backend_id,
+                "mount_id": snap_mount_id,
+                "mount_count": snap_mount_count,
+            },
             "private_streams_omitted": private_streams_omitted,
             "repo_posture": _repo_posture_val,
             "privacy_pin_valid": _pin_valid,

@@ -57,11 +57,26 @@ Sub-second Python stdlib checks enforce:
 
 | Suite | Coverage |
 | :--- | :--- |
-| [`examples/advanced-test-lab/`](../examples/advanced-test-lab/README.md) | Shippable 7+1 `$0` Autopilot & Orchestration Test Lab (`8/8` suites, `36/36` checks in `47–51s`) plus 20–50 agent POSIX `flock` + `--chaos` swarm scale harness (`0` double-claims, `0` corrupted cards, `0` lost messages) |
+| [`examples/advanced-test-lab/`](../examples/advanced-test-lab/README.md) | Shippable 7+1 `$0` Autopilot & Orchestration Test Lab (`8/8` suites, `36/36` checks in `47–51s`) plus 20–50 agent POSIX `flock` + `--chaos` swarm scale harness (including Plane 6 `--multi-backend` across `git_plain`, `companion_git`, and `sqlite_local`; `0` double-claims, `0` cross-scope leaks, `0` corrupted cards, `0` lost messages) |
 | [`tests/test_chaos_and_sim.py`](../tests/test_chaos_and_sim.py) | `256`-op deterministic backend trace fuzzer, `120`-payload Node UI XSS/reducer chaos, and multi-process simulator smoke |
 | [`examples/collision-lab/metaswarm_sim.py`](../examples/collision-lab/metaswarm_sim.py) | `6`-process OS collision simulator (`623` concurrent ops, `0` violations) and `50`-epic / `1,500`-card `--scale-bench` |
 | [`tests/test_v191_eval_regression_gate.py`](../tests/test_v191_eval_regression_gate.py), [`tests/test_v191_hardening_chaos.py`](../tests/test_v191_hardening_chaos.py), [`tests/test_v191_stress_sim_and_wheel_e2e.py`](../tests/test_v191_stress_sim_and_wheel_e2e.py) | Quantitative Eval Regression Gate, Hostile Seeded Chaos Fuzz, 12-agent worktree stress lab, `12`-scenario `$0` Sim-Lab, and isolated-venv wheel Stranger E2E |
 | [`tests/test_v194_formal_and_chaos.py`](../tests/test_v194_formal_and_chaos.py), [`tests/test_v194_router_skills_formal_chaos.py`](../tests/test_v194_router_skills_formal_chaos.py), [`tests/test_v193_privacy_chaos.py`](../tests/test_v193_privacy_chaos.py), [`tests/test_v18_chaos_fuzz.py`](../tests/test_v18_chaos_fuzz.py), [`tests/test_v170_formal_and_chaos.py`](../tests/test_v170_formal_and_chaos.py), [`tests/test_v160_formal_and_chaos.py`](../tests/test_v160_formal_and_chaos.py), [`tests/test_top_finops_chaos.py`](../tests/test_top_finops_chaos.py), [`tests/test_worktree_rewind_chaos.py`](../tests/test_worktree_rewind_chaos.py), [`tests/test_v140_chaos_fuzz.py`](../tests/test_v140_chaos_fuzz.py), [`tests/test_v130_formal_and_chaos.py`](../tests/test_v130_formal_and_chaos.py), [`tests/test_v120_formal_and_fuzz.py`](../tests/test_v120_formal_and_fuzz.py) | Release-wave seeded chaos fuzzers covering model routing, external skills, privacy postures/TOCTOU exceptions, intake/email bridges, Autopilot/kill-switch/self-heal, Recall/OTLP/triggers, worktree/rewind, Top/FinOps, PR proofs/replay/init, tracker/fork/retry loops, and webhook SSRF/HMAC (`1,670+` trials) |
+
+---
+
+## `EPIC_055_SUB` verification (Storage-Agnostic Substrate SPI & Multi-Scope Isolation)
+
+Verified 2026-12-18 on macOS across the full pytest suite (`310` test files), Lean 4 (`83` modules), TLA+ / TLC (`14` models / `28` paired configs), 50-agent multi-backend chaos simulation, static AST/i18n/privacy/brand invariants, and Cold Independent Read-Only `@verifier` audits:
+
+- **Full Pytest Suite (`310` test files):** `310/310` pytest test files green covering `git_plain`, `companion_git`, zero-dep 3-DB WAL `sqlite_local`, `swarmcns.plugins` entry points, typed 3-state `ReadResult`, per-scope SQLite FTS5 `RecallShardProvider` + `OpaqueShardStore`, `cns resolve` / `cns_resolve_source_id`, tri-state `0|1|2|3` validation + Boundary Closure, viewer-keyed caches/ETags/`Vary`, and scope-isolated board/sentinel/follow-on/verifier/escalation paths.
+- **Formal Proofs (`formal/lean/`, `formal/tla/`):**
+  - `scripts/export_cns_tables_to_lean.py --check`: PASS (`83` Lean 4 modules / `723` public / `903` total theorems, `0 sorry`, `0` drift), including the 5 Storage SPI matrices (`SpiPluginMonotonicGateMatrix.lean`, `MultiScopeVisibilityMatrix.lean`, `MultiMountLeaseGateMatrix.lean`, `TriStateValidationGateMatrix.lean`, `ScopeMatchedDispatchMatrix.lean`).
+  - `scripts/run_tlc.py --workers auto`: PASS (`14` TLA+ models / `28/28` paired Fixed + Buggy configs, `3.0M+` Fixed states), including `CnsMultiMountLeaseFencing.tla`.
+- **50-Agent Multi-Backend Chaos Simulation & Static Ratchets:**
+  - `examples/advanced-test-lab/scale_sim.py --multi-backend --chaos` (50 agents across `git_plain`, `companion_git`, and `sqlite_local`): PASS (`0` double-claims, `0` cross-scope leaks, `0` corrupted artifacts, `0` lost messages).
+  - `scripts/check_cns_invariants.py`: PASS (`0` errors; `2,742` Dashboard UI keys × `14` locales with RTL safety, `48` operational handbooks including `STORAGE_SUBSTRATE_SPI_HANDBOOK.md`, `14/14` `docs/i18n/` SHA-256 parity).
+- **Untested Limits:** External cloud object-storage backends installed via third-party `swarmcns.plugins` entry points are verified through the conformance harness and synthetic adapters rather than live vendor buckets; multi-host distributed consensus remains outside the local/Git-CAS SPI contract; and formal CI runs remain gated on GitHub Actions `formal.yml` for Linux parity prior to any release tag.
 
 ---
 

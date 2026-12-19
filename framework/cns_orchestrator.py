@@ -1412,30 +1412,83 @@ def _resolve_card_scope_id(
     default_scope_id: str | None = None,
 ) -> str:
     """Resolve a card's canonical ``ScopeId`` fail-closed for verifier clearance matching."""
-    raw_scope = card.opt("scope_id")
-    if raw_scope is not None and str(raw_scope).strip():
-        try:
-            import cns_storage  # type: ignore[import-not-found]
-        except ImportError:  # pragma: no cover
-            from . import cns_storage  # type: ignore[no-redef]
-        return cns_storage.normalize_scope_id(str(raw_scope).strip())
-    raw_vis = str(card.opt("visibility") or "").strip().lower()
-    if raw_vis in ("public", "repo_private", "local_private"):
-        return raw_vis
+    try:
+        import cns_storage  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover
+        from . import cns_storage  # type: ignore[no-redef]
     try:
         import cns_privacy  # type: ignore[import-not-found]
     except ImportError:  # pragma: no cover
         from . import cns_privacy  # type: ignore[no-redef]
+
+    def _vis_to_scope(raw_vis: Any, *, ctx: str) -> str | None:
+        if raw_vis is True:
+            return "local_private"
+        if isinstance(raw_vis, str):
+            clean = raw_vis.strip().lower()
+            if not clean:
+                return None
+            if clean == "internal":
+                return "local_private"
+            return cns_privacy.normalize_visibility_fail_closed(raw_vis, context=ctx)
+        if raw_vis is False:
+            return "public"
+        return None
+
+    # Resolve enclosing epic scope/privacy first so private streams fail closed.
+    ep_is_priv = False
     try:
-        if cns_privacy.is_epic_in_private_stream(root, ep.root):
+        ep_is_priv = bool(cns_privacy.is_epic_in_private_stream(root, ep.root))
+    except Exception:
+        ep_is_priv = False
+
+    ep_scope: str | None = None
+    try:
+        ep_md = Path(ep.eos) / "EPIC.md"
+        if ep_md.is_file() and not ep_md.is_symlink():
+            ep_meta, _ = cns_privacy._split_card_front_matter(ep_md)
+            if isinstance(ep_meta, dict):
+                raw_ep_scope = str(ep_meta.get("scope_id") or "").strip()
+                if raw_ep_scope:
+                    ep_scope = cns_storage.normalize_scope_id(raw_ep_scope)
+                else:
+                    ep_vis_scope = _vis_to_scope(ep_meta.get("visibility"), ctx=f"{ep.name}/EPIC.md")
+                    if ep_vis_scope is not None:
+                        ep_scope = ep_vis_scope
+                    elif bool(ep_meta.get("private", False)):
+                        ep_scope = "local_private"
+    except Exception:
+        ep_scope = None
+
+    raw_scope = card.opt("scope_id")
+    if raw_scope is not None and str(raw_scope).strip():
+        return cns_storage.normalize_scope_id(str(raw_scope).strip())
+
+    c_meta = getattr(card, "meta", None) if isinstance(getattr(card, "meta", None), dict) else {}
+    card_vis_scope = _vis_to_scope(card.opt("visibility"), ctx=f"{ep.name}/{getattr(card, 'id', '?')}")
+    if card_vis_scope is not None:
+        if card_vis_scope != "public":
+            return card_vis_scope
+        if ep_is_priv:
+            return ep_scope if (ep_scope and ep_scope != "public") else "local_private"
+        if ep_scope and ep_scope != "public":
+            return ep_scope
+        return "public"
+
+    if bool(c_meta.get("private", False)):
+        return "local_private"
+
+    try:
+        if cns_privacy.card_matches_private_policy(card_meta=c_meta, repo_root=root):
             return "local_private"
     except Exception:
         pass
+
+    if ep_is_priv:
+        return ep_scope if (ep_scope and ep_scope != "public") else "local_private"
+    if ep_scope is not None:
+        return ep_scope
     if default_scope_id is not None and str(default_scope_id).strip():
-        try:
-            import cns_storage  # type: ignore[import-not-found]
-        except ImportError:  # pragma: no cover
-            from . import cns_storage  # type: ignore[no-redef]
         return cns_storage.normalize_scope_id(str(default_scope_id).strip())
     return "public"
 
@@ -3499,7 +3552,31 @@ def skeptic_audit(
                             master_policy_path=master_policy_path,
                             deliver=True,
                         )
-                        escalations.append(esc)
+                        red_env = _build_redacted_escalation(
+                            scope_id=locked_scope,
+                            action="skeptic_spot_check",
+                            epic=ep.name,
+                            card_id=cid,
+                        )
+                        escalations.append(
+                            {
+                                "action": "skeptic_spot_check",
+                                "action_class": red_env.action_class,
+                                "source_scope": locked_scope,
+                                "scope_id": locked_scope,
+                                "escalation_id": red_env.escalation_id,
+                                "opaque_ref": opaque_ref,
+                                "reason": "blocked_no_cleared_verifier",
+                                "gate_verdict": "blocked_no_cleared_verifier",
+                                "final_target": str(esc.get("final_target") or "root_human"),
+                                "termination_reason": str(esc.get("termination_reason") or ""),
+                                "redacted": True,
+                                "redacted_escalation": red_env.to_dict(),
+                                "card_id": None,
+                                "epic": None,
+                                "details": {},
+                            }
+                        )
                 continue
             if card.status != "done":
                 continue
@@ -3548,7 +3625,31 @@ def skeptic_audit(
                             master_policy_path=master_policy_path,
                             deliver=True,
                         )
-                        escalations.append(esc)
+                        red_env = _build_redacted_escalation(
+                            scope_id=card_scope,
+                            action="skeptic_spot_check",
+                            epic=ep.name,
+                            card_id=card.id,
+                        )
+                        escalations.append(
+                            {
+                                "action": "skeptic_spot_check",
+                                "action_class": red_env.action_class,
+                                "source_scope": card_scope,
+                                "scope_id": card_scope,
+                                "escalation_id": red_env.escalation_id,
+                                "opaque_ref": opaque_ref,
+                                "reason": "blocked_no_cleared_verifier",
+                                "gate_verdict": dispatch_verdict,
+                                "final_target": str(esc.get("final_target") or "root_human"),
+                                "termination_reason": str(esc.get("termination_reason") or ""),
+                                "redacted": True,
+                                "redacted_escalation": red_env.to_dict(),
+                                "card_id": None,
+                                "epic": None,
+                                "details": {},
+                            }
+                        )
                     continue
             audited_count += 1
             defects = _audit_single_done_card(
