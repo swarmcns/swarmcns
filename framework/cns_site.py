@@ -3489,9 +3489,12 @@ def _collect_autopilot_report_payload(
     include_markdown: bool = False,
     site_repo_cfg: dict[str, Any] | None = None,
     live_state: Mapping[str, Any] | None = None,
+    exclude_private: bool | None = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     cns_kern_mod = _load_eos_autopilot_kernel()
-    excl_priv = bool(ctx.exclude_private)
+    eff_v, eff_bin_excl = ctx._resolve_eff_viewer(viewer)
+    excl_priv = bool(eff_bin_excl if exclude_private is None else (exclude_private or eff_bin_excl))
     if cns_kern_mod is None or not hasattr(cns_kern_mod, "build_autopilot_status_report"):
         return {
             "ok": False,
@@ -3541,8 +3544,11 @@ def _collect_autopilot_dry_run_payload(
     epic_id: str | None = None,
     profile_name: str = "basic",
     max_workers: int | None = None,
+    exclude_private: bool | None = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
-    excl_priv = bool(ctx.exclude_private)
+    _eff_v, eff_bin_excl = ctx._resolve_eff_viewer(viewer)
+    excl_priv = bool(eff_bin_excl if exclude_private is None else (exclude_private or eff_bin_excl))
     ap_mod = _load_cns_autopilot_module(ctx.repo_root)
     if ap_mod is not None and hasattr(ap_mod, "dispatch_epic"):
         res = ap_mod.dispatch_epic(
@@ -3591,9 +3597,15 @@ def _collect_autopilot_dry_run_payload(
     }
 
 
-def _collect_autopilot_status_payload(ctx: _RepoContext) -> dict[str, Any]:
+def _collect_autopilot_status_payload(
+    ctx: _RepoContext,
+    *,
+    exclude_private: bool | None = None,
+    viewer: Any = None,
+) -> dict[str, Any]:
     repo_root = ctx.repo_root
-    excl_priv = bool(ctx.exclude_private)
+    _eff_v, eff_bin_excl = ctx._resolve_eff_viewer(viewer)
+    excl_priv = bool(eff_bin_excl if exclude_private is None else (exclude_private or eff_bin_excl))
     priv_epics, priv_rels, priv_card_uids, priv_only_cids = (
         _collect_autopilot_private_scope(repo_root, ctx.epic_mod)
         if excl_priv
@@ -4052,13 +4064,18 @@ def _collect_chains_status_payload(
     *,
     chain_id: str | None = None,
     exclude_private: bool = False,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     if cns_chain is None:
         return {"ok": False, "error": "chains_unavailable", "chains": [], "summary": {}}
+    eff_viewer, _eff_bin_excl = ctx._resolve_eff_viewer(viewer)
+    if exclude_private:
+        eff_viewer = eff_viewer.restrict(frozenset({"public"}))
     base = cns_chain.get_chain_status(
         ctx.repo_root,
         chain_id=chain_id,
-        exclude_private=exclude_private,
+        exclude_private=bool(exclude_private or eff_viewer.is_static_export),
+        viewer=eff_viewer,
     )
     chains_list: list[dict[str, Any]] = [
         dict(c) for c in (base.get("chains") or []) if isinstance(c, dict)
@@ -4069,8 +4086,13 @@ def _collect_chains_status_payload(
 
     primary = cns_worktree.resolve_primary_repo_root(ctx.repo_root) if cns_worktree is not None else ctx.repo_root
     try:
+        import cns_storage as _cs_chain  # noqa: PLC0415
+    except ImportError:  # pragma: no cover
+        _cs_chain = None  # type: ignore[assignment]
+    try:
         dirs = cns_chain._resolve_chain_dirs(primary)
         draft_dir = dirs["draft_chains"]
+        store_chain = _cs_chain.StoreRegistry.for_repo(primary).get_provider() if _cs_chain is not None else None
         if draft_dir.is_dir() and not draft_dir.is_symlink():
             for mfile in sorted(draft_dir.glob("*.json")):
                 if mfile.is_symlink() or not mfile.is_file():
@@ -4078,9 +4100,27 @@ def _collect_chains_status_payload(
                 if chain_id and mfile.stem != chain_id:
                     continue
                 try:
-                    draft_bytes = cns_chain._read_bytes_nofollow(
-                        mfile, boundary_root=primary, label="draft_manifest"
-                    )
+                    draft_bytes: bytes | None = None
+                    if store_chain is not None and _cs_chain is not None:
+                        try:
+                            ref_draft = _cs_chain.StoreRegistry.to_ref(mfile, repo_root=primary)
+                            read_viewer = (
+                                _cs_chain.ViewerContext.local_cli()
+                                if getattr(ref_draft, "backend", "") == _cs_chain.DEFAULT_BACKEND
+                                else eff_viewer
+                            )
+                            read_res = store_chain.read(ref_draft, viewer=read_viewer)
+                            if isinstance(read_res, (_cs_chain.Locked, _cs_chain.Redacted)):
+                                continue
+                            draft_bytes = read_res.as_bytes()
+                        except (_cs_chain.ArtifactLockedError, _cs_chain.ArtifactRedactedError):
+                            continue
+                        except (ValueError, _cs_chain.StorageError):
+                            draft_bytes = None
+                    if draft_bytes is None:
+                        draft_bytes = cns_chain._read_bytes_nofollow(
+                            mfile, boundary_root=primary, label="draft_manifest"
+                        )
                     raw_sha = cns_chain.compute_sha256_hex(draft_bytes)
                     parsed = json.loads(draft_bytes.decode("utf-8"))
                     normalized, _topo, _warns = cns_chain.validate_and_normalize_manifest(primary, parsed)
@@ -4092,8 +4132,9 @@ def _collect_chains_status_payload(
                 cid = str(normalized.get("chain_id") or "")
                 if not cid or (chain_id and cid != chain_id):
                     continue
-                vis = str(normalized.get("visibility") or "public")
-                if exclude_private and vis in ("repo_private", "local_private"):
+                vis = str(normalized.get("visibility") or "public").strip()
+                draft_scope = "local_private" if vis in ("private", "local_private") else ("repo_private" if vis == "repo_private" else vis)
+                if not eff_viewer.can_see(draft_scope):
                     continue
                 if cid in by_id:
                     existing = by_id[cid]
@@ -4887,7 +4928,12 @@ def _rel_routing_source(src_str: str, repo_root: Path) -> str:
         return Path(clean).name
 
 
-def _collect_intake_routes_payload(ctx: "_RepoContext") -> tuple[int, dict[str, Any]]:
+def _collect_intake_routes_payload(
+    ctx: "_RepoContext",
+    *,
+    exclude_private: bool | None = None,
+    viewer: Any = None,
+) -> tuple[int, dict[str, Any]]:
     routing_mod = _load_cns_routing()
     if routing_mod is None:
         return 503, {"ok": False, "error": "routing_module_unavailable"}
@@ -4922,7 +4968,8 @@ def _collect_intake_routes_payload(ctx: "_RepoContext") -> tuple[int, dict[str, 
     except Exception:  # noqa: BLE001
         private_stream_ids = set()
 
-    excl_priv = bool(ctx.exclude_private)
+    _eff_v_ir, eff_bin_excl_ir = ctx._resolve_eff_viewer(viewer)
+    excl_priv = bool(eff_bin_excl_ir if exclude_private is None else (exclude_private or eff_bin_excl_ir))
     sources_out: list[str] = []
     for raw_src in cfg.get("sources") or ():
         src_str = str(raw_src or "")
@@ -6948,7 +6995,10 @@ class _RepoContext:
             is_static_export=bool(getattr(viewer, "is_static_export", False)),
             multi_user=bool(getattr(viewer, "multi_user", False)),
         )
-        eff_excl = bool(eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"}))
+        eff_excl = bool(
+            eff_viewer.is_static_export
+            or not (eff_viewer.can_see("local_private") and eff_viewer.can_see("repo_private"))
+        )
         return eff_viewer, eff_excl
 
     def _snapshot_viewer_cache_key(self, lite: bool, viewer: Any = None) -> tuple[str, str]:
@@ -7080,7 +7130,7 @@ class _RepoContext:
         if "human_waits" not in enriched and cns_human_wait is not None:
             waits_list: list[dict[str, Any]] = []
             try:
-                raw_waits = cns_human_wait.list_active_human_waits(self.repo_root)
+                raw_waits = cns_human_wait.list_active_human_waits(self.repo_root, viewer=_eff_viewer)
                 if eff_exclude_private:
                     try:
                         priv_scope = streams.collect_private_board_scope(self.repo_root)
@@ -7211,7 +7261,7 @@ class _RepoContext:
                 self.repo_root,
                 config_path=self.config_path,
                 extra_streams_path=self.extra_streams_path,
-                exclude_private=eff_exclude_private,
+                exclude_private=bool(eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"})),
                 viewer=eff_viewer,
                 epic_mod=self.epic_mod,
                 lite=lite,
@@ -7767,8 +7817,11 @@ def create_live_server(
         target_ctx: _RepoContext,
         epic_id: str,
         card_id: str,
+        *,
+        exclude_private: bool | None = None,
     ) -> str | None:
-        if not target_ctx.exclude_private:
+        eff_excl = target_ctx.exclude_private if exclude_private is None else bool(exclude_private)
+        if not eff_excl:
             return None
         clean_epic = str(epic_id or "").strip()
         clean_card = str(card_id or "").strip()
@@ -7881,16 +7934,23 @@ def create_live_server(
                     return "Access to private card refused."
         return None
 
-    def _collect_cards_lifecycle_payload(target_ctx: _RepoContext) -> dict[str, Any]:
+    def _collect_cards_lifecycle_payload(
+        target_ctx: _RepoContext,
+        *,
+        exclude_private: bool | None = None,
+        viewer: Any = None,
+    ) -> dict[str, Any]:
         if cns_card_lifecycle is None:
             return {"ok": False, "archived": [], "trashed": [], "archived_count": 0, "trashed_count": 0}
+        _eff_v_cl, eff_bin_excl_cl = target_ctx._resolve_eff_viewer(viewer)
+        eff_excl = bool(eff_bin_excl_cl if exclude_private is None else (exclude_private or eff_bin_excl_cl))
         archived_all: list[dict[str, Any]] = []
         trashed_all: list[dict[str, Any]] = []
         em = target_ctx.epic_mod
         iter_fn = getattr(em, "_iter_repo_epics_for_board", None)
         epics = iter_fn(target_ctx.repo_root) if callable(iter_fn) else []
         for ep in epics:
-            if target_ctx.exclude_private:
+            if eff_excl:
                 try:
                     if cns_privacy.is_epic_in_private_stream(target_ctx.repo_root, ep.root) or _is_path_in_private_scope(target_ctx, ep.root.resolve()):
                         continue
@@ -7904,7 +7964,7 @@ def create_live_server(
                 if not isinstance(row, dict):
                     continue
                 cid = str(row.get("id") or "").strip()
-                if target_ctx.exclude_private and (bool(row.get("is_private")) or _card_access_forbidden_reason(target_ctx, ep.name, cid)):
+                if eff_excl and (bool(row.get("is_private")) or _card_access_forbidden_reason(target_ctx, ep.name, cid, exclude_private=eff_excl)):
                     continue
                 item = dict(row)
                 item["epic_id"] = ep.name
@@ -7918,7 +7978,7 @@ def create_live_server(
                 if not isinstance(row, dict):
                     continue
                 cid = str(row.get("id") or "").strip()
-                if target_ctx.exclude_private and (bool(row.get("is_private")) or _card_access_forbidden_reason(target_ctx, ep.name, cid)):
+                if eff_excl and (bool(row.get("is_private")) or _card_access_forbidden_reason(target_ctx, ep.name, cid, exclude_private=eff_excl)):
                     continue
                 item = dict(row)
                 item["epic_id"] = ep.name
@@ -8338,12 +8398,14 @@ def create_live_server(
 
             Raises ``ValueError`` when any scope token in ``X-CNS-Scopes`` or ``?scopes=`` is invalid.
             """
+            has_hdr = hasattr(self, "headers") and self.headers is not None and "X-CNS-Scopes" in self.headers
             raw_hdr = (
                 str(self.headers.get("X-CNS-Scopes") or "").strip()
-                if hasattr(self, "headers") and self.headers is not None
+                if has_hdr
                 else ""
             )
             raw_ep = (qs.get("exclude_private") or [""])[0].strip().lower() if qs is not None else ""
+            has_qs_scopes = qs is not None and "scopes" in qs
             raw_qs_scopes_list = [s for s in (qs.get("scopes") or []) if str(s or "").strip()] if qs is not None else []
             qs_scopes_arg: str | None = ",".join(raw_qs_scopes_list) if raw_qs_scopes_list else None
 
@@ -8352,14 +8414,19 @@ def create_live_server(
                 exclude_private=True if (ctx.exclude_private or raw_ep in ("1", "true", "yes", "on")) else None,
                 requested_scopes=raw_hdr or None,
             )
-            if raw_hdr and not [tok.strip() for tok in raw_hdr.split(",") if tok.strip()]:
+            if has_hdr and not [tok.strip() for tok in raw_hdr.split(",") if tok.strip()]:
                 eff_viewer = eff_viewer.intersect_scopes(frozenset())
             if qs_scopes_arg is not None:
                 eff_viewer = streams._resolve_viewer_context(
                     viewer=eff_viewer,
                     requested_scopes=qs_scopes_arg,
                 )
-            eff_excl = bool(eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"}))
+            elif has_qs_scopes:
+                eff_viewer = eff_viewer.intersect_scopes(frozenset())
+            eff_excl = bool(
+                eff_viewer.is_static_export
+                or not (eff_viewer.can_see("local_private") and eff_viewer.can_see("repo_private"))
+            )
             return eff_viewer, eff_excl
 
         def _resolve_request_viewer_or_400(
@@ -9405,26 +9472,48 @@ def create_live_server(
                 )
                 return
             if route_path == "/api/orchestrator":
-                orch = _collect_orchestrator_payload(ctx.repo_root, exclude_private=ctx.exclude_private)
-                self._send_json(200, {"ok": True, "orchestrator": orch}, head_only=head_only)
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, req_excl = resolved
+                orch = _collect_orchestrator_payload(
+                    ctx.repo_root,
+                    exclude_private=req_excl,
+                    viewer=req_viewer,
+                )
+                self._send_json(
+                    200,
+                    {"ok": True, "orchestrator": orch},
+                    head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
+                )
                 return
             if route_path == "/api/templates":
                 self._send_json(200, _collect_templates_payload(ctx), head_only=head_only)
                 return
             if route_path == "/api/transcript":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
                 uid = (qs.get("uid") or [""])[0]
                 raw_lim = (qs.get("limit") or ["15"])[0]
                 try:
                     limit = max(1, min(int(raw_lim), 40))
                 except ValueError:
                     limit = 15
-                snap = ctx.get_snapshot(force=False)
+                snap = ctx.get_snapshot(force=False, viewer=req_viewer)
                 try:
                     payload = cns_control.read_session_transcript(snap, uid, limit=limit)
                 except cns_control.ControlError as exc:
-                    self._send_json(exc.status, {"error": exc.code, "message": str(exc)}, head_only=head_only)
+                    self._send_json(
+                        exc.status,
+                        {"error": exc.code, "message": str(exc)},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
                     return
-                self._send_json(200, payload, head_only=head_only)
+                self._send_json(200, payload, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                 return
             if route_path == "/api/chat/state":
                 phase_id = (qs.get("phase") or [""])[0].strip() or None
@@ -9498,6 +9587,10 @@ def create_live_server(
                         self._send_json(404, {"error": "unknown_repo", "repo_id": req_repo}, head_only=head_only)
                         return
                     target_ctx = found_ctx
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, req_excl = resolved
                 epic_id = (qs.get("epic") or qs.get("epic_id") or [""])[0].strip()
                 card_id = (qs.get("card") or qs.get("card_id") or [""])[0].strip()
                 if not epic_id or not card_id:
@@ -9505,17 +9598,19 @@ def create_live_server(
                         400,
                         {"error": "missing_card_selector", "message": "Provide ?epic=<EPIC>&card=<ID>."},
                         head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
                     )
                     return
-                priv_reason = _card_access_forbidden_reason(target_ctx, epic_id, card_id)
+                priv_reason = _card_access_forbidden_reason(target_ctx, epic_id, card_id, exclude_private=req_excl)
                 if priv_reason:
                     self._send_json(
                         403,
                         {"error": "forbidden_path", "message": priv_reason},
                         head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
                     )
                     return
-                snap = target_ctx.get_snapshot(force=False, lite=True)
+                snap = target_ctx.get_snapshot(force=False, lite=True, viewer=req_viewer)
                 try:
                     payload = cns_control.get_card_dirty_diff(
                         target_ctx.repo_root,
@@ -9525,9 +9620,14 @@ def create_live_server(
                         snapshot=snap,
                     )
                 except cns_control.ControlError as exc:
-                    self._send_json(exc.status, {"error": exc.code, "message": str(exc), **exc.extra}, head_only=head_only)
+                    self._send_json(
+                        exc.status,
+                        {"error": exc.code, "message": str(exc), **exc.extra},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
                     return
-                self._send_json(200, payload, head_only=head_only)
+                self._send_json(200, payload, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                 return
             if route_path == "/api/streams/settings":
                 req_repo = (qs.get("repo") or [""])[0].strip()
@@ -9549,14 +9649,24 @@ def create_live_server(
                         self._send_json(404, {"error": "unknown_repo", "repo_id": req_repo}, head_only=head_only)
                         return
                     target_ctx = found_ctx
-                if target_ctx.exclude_private:
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                _req_viewer, req_excl = resolved
+                if req_excl:
                     self._send_json(
                         200,
                         {"ok": True, "private_streams": [], "count": 0, "exclude_private": True},
                         head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
                     )
                     return
-                self._send_json(200, cns_control.list_private_streams(target_ctx.repo_root), head_only=head_only)
+                self._send_json(
+                    200,
+                    cns_control.list_private_streams(target_ctx.repo_root),
+                    head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
+                )
                 return
             if route_path == "/api/privacy/posture":
                 req_repo = (qs.get("repo") or [""])[0].strip()
@@ -9614,13 +9724,13 @@ def create_live_server(
                 if resolved is None:
                     return
                 eff_viewer, _eff_excl = resolved
-                eff_exclude_private = bool(eff_viewer.is_static_export or not eff_viewer.can_see("local_private"))
                 chain_id_arg = (qs.get("chain_id") or [""])[0].strip() or None
                 try:
                     payload = _collect_chains_status_payload(
                         target_ctx,
                         chain_id=chain_id_arg,
-                        exclude_private=eff_exclude_private,
+                        exclude_private=bool(eff_viewer.is_static_export),
+                        viewer=eff_viewer,
                     )
                 except cns_chain.ChainError as exc:
                     self._send_json(
@@ -9715,6 +9825,10 @@ def create_live_server(
                         self._send_json(404, {"error": "unknown_repo", "repo_id": req_repo}, head_only=head_only)
                         return
                     target_ctx = found_ctx
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                _req_viewer, req_excl = resolved
                 fmt = (qs.get("format") or ["html"])[0].strip().lower()
                 epic_param = (qs.get("epic") or qs.get("epic_id") or [""])[0].strip() or None
                 theme = (qs.get("theme") or ["auto"])[0].strip().lower()
@@ -9728,6 +9842,7 @@ def create_live_server(
                         400,
                         {"error": "invalid_include_cost", "message": "include_cost must be 0 or 1."},
                         head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
                     )
                     return
                 try:
@@ -9737,10 +9852,15 @@ def create_live_server(
                         epic_id=epic_param,
                         theme=theme,
                         include_cost=inc_cost,
-                        exclude_private=target_ctx.exclude_private,
+                        exclude_private=req_excl,
                     )
                 except cns_control.ControlError as exc:
-                    self._send_json(exc.status, {"error": exc.code, "message": str(exc), **exc.extra}, head_only=head_only)
+                    self._send_json(
+                        exc.status,
+                        {"error": exc.code, "message": str(exc), **exc.extra},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
                     return
                 want_dl = (qs.get("download") or ["0"])[0].strip().lower() in ("1", "true", "yes")
                 disp = f'attachment; filename="{artifact["filename"]}"' if want_dl else None
@@ -9750,6 +9870,7 @@ def create_live_server(
                     artifact["bytes_data"],
                     head_only=head_only,
                     content_disposition=disp,
+                    vary=_SCOPE_VARY_HEADERS,
                 )
                 return
             if route_path == "/api/worktrees":
@@ -9761,13 +9882,35 @@ def create_live_server(
                         self._send_json(404, {"error": "unknown_repo", "repo_id": req_repo}, head_only=head_only)
                         return
                     target_ctx = found_ctx
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                _req_viewer, req_excl = resolved
                 try:
                     t_branch = _validate_safe_git_ref((qs.get("target_branch") or [""])[0])
                 except ValueError as exc:
-                    self._send_json(400, {"error": "invalid_target_branch", "message": str(exc)}, head_only=head_only)
+                    self._send_json(
+                        400,
+                        {"error": "invalid_target_branch", "message": str(exc)},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
                     return
                 payload = _collect_worktrees_payload(target_ctx, target_branch=t_branch)
-                self._send_json(200, payload, head_only=head_only)
+                if req_excl:
+                    payload = dict(payload)
+                    payload["exclude_private"] = True
+                    safe_wts: list[dict[str, Any]] = []
+                    for w in payload.get("worktrees") or []:
+                        if not isinstance(w, dict):
+                            continue
+                        w_ep = str(w.get("epic_id") or "")
+                        w_cid = str(w.get("card_id") or "")
+                        if (w_ep or w_cid) and _card_access_forbidden_reason(target_ctx, w_ep, w_cid, exclude_private=True):
+                            continue
+                        safe_wts.append(w)
+                    payload["worktrees"] = safe_wts
+                self._send_json(200, payload, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                 return
             if route_path == "/api/card/attempts":
                 req_repo = (qs.get("repo") or [""])[0].strip()
@@ -9778,6 +9921,10 @@ def create_live_server(
                         self._send_json(404, {"error": "unknown_repo", "repo_id": req_repo}, head_only=head_only)
                         return
                     target_ctx = found_ctx
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                _req_viewer, req_excl = resolved
                 epic_id = (qs.get("epic") or qs.get("epic_id") or [""])[0].strip()
                 card_id = (qs.get("card") or qs.get("card_id") or [""])[0].strip()
                 if not epic_id or not card_id:
@@ -9785,26 +9932,42 @@ def create_live_server(
                         400,
                         {"error": "missing_card_selector", "message": "Provide ?epic=<EPIC>&card=<ID>."},
                         head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
                     )
                     return
                 if any(ch in card_id for ch in ("/", "\\", "..", "\x00")) or any(ch in epic_id for ch in ("/", "\\", "..", "\x00")):
-                    self._send_json(400, {"error": "invalid_card_selector", "message": "Invalid epic or card selector."}, head_only=head_only)
+                    self._send_json(
+                        400,
+                        {"error": "invalid_card_selector", "message": "Invalid epic or card selector."},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
                     return
-                priv_reason = _card_access_forbidden_reason(target_ctx, epic_id, card_id)
+                priv_reason = _card_access_forbidden_reason(target_ctx, epic_id, card_id, exclude_private=req_excl)
                 if priv_reason:
-                    self._send_json(403, {"error": "forbidden_path", "message": priv_reason}, head_only=head_only)
+                    self._send_json(
+                        403,
+                        {"error": "forbidden_path", "message": priv_reason},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
                     return
                 if cns_rewind is None:
-                    self._send_json(503, {"error": "rewind_module_unavailable"}, head_only=head_only)
+                    self._send_json(503, {"error": "rewind_module_unavailable"}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                     return
                 try:
                     ep_obj = (
                         cns_control._resolve_epic(target_ctx.repo_root, epic_id, epic_mod)
-                        if target_ctx.exclude_private
+                        if req_excl
                         else cns_control._resolve_epic_including_private(target_ctx.repo_root, epic_id, epic_mod)
                     )
                 except cns_control.ControlError as exc:
-                    self._send_json(exc.status, {"error": exc.code, "message": str(exc), **exc.extra}, head_only=head_only)
+                    self._send_json(
+                        exc.status,
+                        {"error": exc.code, "message": str(exc), **exc.extra},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
                     return
                 raw_attempts = cns_rewind.load_card_attempts(
                     target_ctx.repo_root,
@@ -9827,6 +9990,7 @@ def create_live_server(
                         "has_pre_claim_ref": has_pre_ref,
                     },
                     head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
                 )
                 return
             if route_path == "/api/finops/leaderboard":
@@ -9838,8 +10002,12 @@ def create_live_server(
                         self._send_json(404, {"error": "unknown_repo", "repo_id": req_repo}, head_only=head_only)
                         return
                     target_ctx = found_ctx
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                _req_viewer, req_excl = resolved
                 if cns_finops is None:
-                    self._send_json(503, {"error": "finops_module_unavailable"}, head_only=head_only)
+                    self._send_json(503, {"error": "finops_module_unavailable"}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                     return
                 epic_param = (qs.get("epic") or qs.get("epic_id") or [""])[0].strip() or None
                 card_param = (qs.get("card") or qs.get("card_id") or [""])[0].strip() or None
@@ -9849,7 +10017,7 @@ def create_live_server(
                     target_ctx.repo_root,
                     epic_filter=epic_param,
                     card_filter=card_param,
-                    include_private=not target_ctx.exclude_private,
+                    include_private=not req_excl,
                 )
                 p_status = dict(lb.get("pricing_status") or {})
                 p_status.pop("pricing_path", None)
@@ -9861,6 +10029,7 @@ def create_live_server(
                     "ok": True,
                     "version": lb.get("version", 1),
                     "generated_at": lb.get("generated_at", ""),
+                    "exclude_private": req_excl,
                     "filters": lb.get("filters") or {},
                     "rows": lb.get("rows") or [],
                     "by_stage": lb.get("by_stage") or [],
@@ -9875,7 +10044,7 @@ def create_live_server(
                         anonymize=anonymize,
                         include_repo_name=False,
                     )
-                self._send_json(200, payload_out, head_only=head_only)
+                self._send_json(200, payload_out, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                 return
             if route_path == "/api/recall":
                 cns_recall_mod = _load_eos_recall()
@@ -9887,8 +10056,12 @@ def create_live_server(
                         self._send_json(404, {"error": "unknown_repo", "repo_id": req_repo}, head_only=head_only)
                         return
                     target_ctx = found_ctx
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, req_excl = resolved
                 if cns_recall_mod is None:
-                    self._send_json(503, {"error": "recall_module_unavailable"}, head_only=head_only)
+                    self._send_json(503, {"error": "recall_module_unavailable"}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                     return
                 q_param = (qs.get("q") or [""])[0]
                 epic_param = (qs.get("epic") or qs.get("epic_id") or [""])[0].strip() or None
@@ -9897,7 +10070,12 @@ def create_live_server(
                 try:
                     limit_val = max(1, min(100, int(raw_limit)))
                 except ValueError:
-                    self._send_json(400, {"error": "invalid_limit", "message": "limit must be an integer."}, head_only=head_only)
+                    self._send_json(
+                        400,
+                        {"error": "invalid_limit", "message": "limit must be an integer."},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
                     return
                 try:
                     recall_res = cns_recall_mod.query_recall(
@@ -9906,21 +10084,29 @@ def create_live_server(
                         epic=epic_param,
                         no_decay=no_decay,
                         limit=limit_val,
-                        exclude_private=target_ctx.exclude_private,
-                        is_static_export=False,
+                        exclude_private=bool(req_viewer.is_static_export or req_viewer.visible.issubset({"public"})),
+                        viewer=req_viewer,
+                        is_static_export=bool(req_viewer.is_static_export),
                     )
                 except (cns_recall_mod.RecallError, ValueError) as exc:
-                    self._send_json(400, {"error": "recall_failed", "message": str(exc)}, head_only=head_only)
+                    self._send_json(
+                        400,
+                        {"error": "recall_failed", "message": str(exc)},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
                     return
                 self._send_json(
                     200,
                     {
                         "ok": True,
                         "repo_id": target_ctx.repo_id,
-                        "exclude_private": target_ctx.exclude_private,
+                        "exclude_private": req_excl,
+                        "visible_scopes": sorted(req_viewer.visible),
                         **recall_res,
                     },
                     head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
                 )
                 return
             if route_path == "/api/wake-triggers":
@@ -9933,14 +10119,19 @@ def create_live_server(
                         self._send_json(404, {"error": "unknown_repo", "repo_id": req_repo}, head_only=head_only)
                         return
                     target_ctx = found_ctx
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, req_excl = resolved
                 if cns_triggers_mod is None:
-                    self._send_json(503, {"error": "triggers_module_unavailable"}, head_only=head_only)
+                    self._send_json(503, {"error": "triggers_module_unavailable"}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                     return
                 epic_param = (qs.get("epic") or qs.get("epic_id") or [""])[0].strip() or None
                 trig_res = cns_triggers_mod.scan_repo_wake_triggers(
                     target_ctx.repo_root,
                     epic_filter=epic_param,
-                    exclude_private=target_ctx.exclude_private,
+                    exclude_private=req_excl,
+                    viewer=req_viewer,
                 )
                 self._send_json(
                     200,
@@ -9948,9 +10139,11 @@ def create_live_server(
                         "ok": True,
                         "repo_id": target_ctx.repo_id,
                         "writable": target_ctx.writable,
+                        "exclude_private": req_excl,
                         **trig_res,
                     },
                     head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
                 )
                 return
             if route_path == "/api/bakeoffs":
@@ -9963,14 +10156,23 @@ def create_live_server(
                         self._send_json(404, {"error": "unknown_repo", "repo_id": req_repo}, head_only=head_only)
                         return
                     target_ctx = found_ctx
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                _req_viewer, req_excl = resolved
                 if cns_bakeoff_mod is None:
-                    self._send_json(503, {"error": "bakeoff_module_unavailable"}, head_only=head_only)
+                    self._send_json(503, {"error": "bakeoff_module_unavailable"}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                     return
                 raw_limit = (qs.get("limit") or ["20"])[0].strip()
                 try:
                     limit_val = max(1, min(50, int(raw_limit)))
                 except ValueError:
-                    self._send_json(400, {"error": "invalid_limit", "message": "limit must be an integer."}, head_only=head_only)
+                    self._send_json(
+                        400,
+                        {"error": "invalid_limit", "message": "limit must be an integer."},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
                     return
                 raw_reports = cns_bakeoff_mod.list_bakeoff_reports(target_ctx.repo_root, limit=limit_val)
                 safe_reports: list[dict[str, Any]] = []
@@ -9978,12 +10180,12 @@ def create_live_server(
                     if not isinstance(rep, dict):
                         continue
                     c_uid = str(rep.get("card_uid") or "").strip()
-                    if target_ctx.exclude_private:
+                    if req_excl:
                         if rep.get("card_is_private"):
                             continue
                         if "/" in c_uid:
                             c_ep, c_id = c_uid.split("/", 1)
-                            if _card_access_forbidden_reason(target_ctx, c_ep, c_id):
+                            if _card_access_forbidden_reason(target_ctx, c_ep, c_id, exclude_private=True):
                                 continue
                     clean_rep = dict(rep)
                     clean_rep.pop("report_path", None)
@@ -10003,11 +10205,12 @@ def create_live_server(
                     {
                         "ok": True,
                         "repo_id": target_ctx.repo_id,
-                        "exclude_private": target_ctx.exclude_private,
+                        "exclude_private": req_excl,
                         "count": len(safe_reports),
                         "reports": safe_reports,
                     },
                     head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
                 )
                 return
             if route_path == "/api/autopilot/status":
@@ -10019,8 +10222,14 @@ def create_live_server(
                         self._send_json(404, {"error": "unknown_repo", "repo_id": req_repo}, head_only=head_only)
                         return
                     target_ctx = found_ctx
-                ap_payload = _collect_autopilot_status_payload(target_ctx)
-                self._send_json(200, ap_payload, head_only=head_only)
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, req_excl = resolved
+                ap_payload = _collect_autopilot_status_payload(
+                    target_ctx, exclude_private=req_excl, viewer=req_viewer
+                )
+                self._send_json(200, ap_payload, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                 return
             if route_path == "/api/autopilot/report":
                 req_repo = (qs.get("repo") or [""])[0].strip()
@@ -10031,12 +10240,21 @@ def create_live_server(
                         self._send_json(404, {"error": "unknown_repo", "repo_id": req_repo}, head_only=head_only)
                         return
                     target_ctx = found_ctx
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, req_excl = resolved
                 since_arg = (qs.get("since") or ["24h"])[0].strip() or "24h"
                 raw_hist = (qs.get("history") or ["10"])[0].strip()
                 try:
                     hist_val = max(1, min(100, int(raw_hist)))
                 except (TypeError, ValueError):
-                    self._send_json(400, {"error": "invalid_history", "message": "history must be an integer 1..100"}, head_only=head_only)
+                    self._send_json(
+                        400,
+                        {"error": "invalid_history", "message": "history must be an integer 1..100"},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
                     return
                 epic_arg = (qs.get("epic") or [""])[0].strip() or None
                 inc_md = (qs.get("include_markdown") or ["0"])[0].strip().lower() in ("1", "true", "yes")
@@ -10047,11 +10265,18 @@ def create_live_server(
                         history=hist_val,
                         epic_id=epic_arg,
                         include_markdown=inc_md,
+                        exclude_private=req_excl,
+                        viewer=req_viewer,
                     )
                 except ValueError as exc:
-                    self._send_json(400, {"error": "invalid_report_query", "message": str(exc)}, head_only=head_only)
+                    self._send_json(
+                        400,
+                        {"error": "invalid_report_query", "message": str(exc)},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
                     return
-                self._send_json(200, rep_payload, head_only=head_only)
+                self._send_json(200, rep_payload, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                 return
             if route_path == "/api/autopilot/dry-run":
                 req_repo = (qs.get("repo") or [""])[0].strip()
@@ -10062,6 +10287,10 @@ def create_live_server(
                         self._send_json(404, {"error": "unknown_repo", "repo_id": req_repo}, head_only=head_only)
                         return
                     target_ctx = found_ctx
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, req_excl = resolved
                 epic_arg = (qs.get("epic") or [""])[0].strip() or None
                 profile_arg = (qs.get("profile") or ["basic"])[0].strip() or "basic"
                 raw_mw = (qs.get("max_workers") or [""])[0].strip()
@@ -10070,7 +10299,12 @@ def create_live_server(
                     try:
                         mw_val = max(1, int(raw_mw))
                     except (TypeError, ValueError):
-                        self._send_json(400, {"error": "invalid_max_workers", "message": "max_workers must be >= 1"}, head_only=head_only)
+                        self._send_json(
+                            400,
+                            {"error": "invalid_max_workers", "message": "max_workers must be >= 1"},
+                            head_only=head_only,
+                            vary=_SCOPE_VARY_HEADERS,
+                        )
                         return
                 try:
                     dr_payload = _collect_autopilot_dry_run_payload(
@@ -10078,11 +10312,18 @@ def create_live_server(
                         epic_id=epic_arg,
                         profile_name=profile_arg,
                         max_workers=mw_val,
+                        exclude_private=req_excl,
+                        viewer=req_viewer,
                     )
                 except Exception as exc:  # noqa: BLE001
-                    self._send_json(400, {"error": "dry_run_failed", "message": cns_secret_patterns.redact_secrets(str(exc))[:240]}, head_only=head_only)
+                    self._send_json(
+                        400,
+                        {"error": "dry_run_failed", "message": cns_secret_patterns.redact_secrets(str(exc))[:240]},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
                     return
-                self._send_json(200, dr_payload, head_only=head_only)
+                self._send_json(200, dr_payload, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                 return
             if route_path == "/api/governance/state":
                 req_repo = (qs.get("repo") or [""])[0].strip()
@@ -10144,7 +10385,16 @@ def create_live_server(
                 if cns_card_lifecycle is None:
                     self._send_json(503, {"error": "card_lifecycle_unavailable"}, head_only=head_only)
                     return
-                self._send_json(200, _collect_cards_lifecycle_payload(ctx), head_only=head_only)
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, req_excl = resolved
+                self._send_json(
+                    200,
+                    _collect_cards_lifecycle_payload(ctx, exclude_private=req_excl, viewer=req_viewer),
+                    head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
+                )
                 return
             if route_path == "/api/intake/routes":
                 req_repo = (qs.get("repo") or [""])[0].strip()
@@ -10155,8 +10405,14 @@ def create_live_server(
                         self._send_json(404, {"error": "unknown_repo", "repo_id": req_repo}, head_only=head_only)
                         return
                     target_ctx = found_ctx
-                st_code, payload = _collect_intake_routes_payload(target_ctx)
-                self._send_json(st_code, payload, head_only=head_only)
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, req_excl = resolved
+                st_code, payload = _collect_intake_routes_payload(
+                    target_ctx, exclude_private=req_excl, viewer=req_viewer
+                )
+                self._send_json(st_code, payload, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                 return
             if route_path == "/api/gc/shipped":
                 req_repo = (qs.get("repo") or [""])[0].strip()
@@ -10167,23 +10423,29 @@ def create_live_server(
                         self._send_json(404, {"error": "unknown_repo", "repo_id": req_repo}, head_only=head_only)
                         return
                     target_ctx = found_ctx
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, req_excl = resolved
                 gc_mod = _load_cns_gc()
                 if gc_mod is None:
-                    self._send_json(503, {"error": "gc_module_unavailable"}, head_only=head_only)
+                    self._send_json(503, {"error": "gc_module_unavailable"}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                     return
                 report = gc_mod.scan_shipped_drift(
                     target_ctx.repo_root,
-                    include_private=not target_ctx.exclude_private,
+                    include_private=not req_excl,
                     epic_mod=epic_mod,
+                    viewer=req_viewer,
                 )
                 self._send_json(
                     200,
                     _sanitize_gc_report(
                         report,
                         repo_id=target_ctx.repo_id,
-                        exclude_private=target_ctx.exclude_private,
+                        exclude_private=req_excl,
                     ),
                     head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
                 )
                 return
             if route_path == "/api/upstream/status":
@@ -10352,17 +10614,43 @@ def create_live_server(
                     return
             self._send_json(405, {"error": "read_only_server" if not ctx.writable else "method_not_allowed"})
 
+        def _try_send_storage_error(self, exc: Exception, *, head_only: bool = False) -> bool:
+            try:
+                se = cns_control._storage_error_to_control_error(exc)
+            except Exception:  # noqa: BLE001
+                return False
+            if se is None:
+                return False
+            self._send_json(
+                se.status,
+                {"ok": False, "error": se.code, "message": str(se)},
+                head_only=head_only,
+                vary=_SCOPE_VARY_HEADERS,
+            )
+            return True
+
         def do_GET(self) -> None:
-            self._dispatch(head_only=False)
+            try:
+                self._dispatch(head_only=False)
+            except Exception as exc:  # noqa: BLE001
+                if not self._try_send_storage_error(exc, head_only=False):
+                    raise
 
         def do_HEAD(self) -> None:
-            self._dispatch(head_only=True)
+            try:
+                self._dispatch(head_only=True)
+            except Exception as exc:  # noqa: BLE001
+                if not self._try_send_storage_error(exc, head_only=True):
+                    raise
 
         def do_POST(self) -> None:
             try:
                 self._handle_post()
             except LocalActorError as exc:
                 self._send_json(403, {"error": "forbidden", "reason": "actor_mismatch", "message": str(exc)})
+            except Exception as exc:  # noqa: BLE001
+                if not self._try_send_storage_error(exc, head_only=False):
+                    raise
 
         def _handle_post(self) -> None:
             if not self._check_host():

@@ -2796,10 +2796,41 @@ def compute_card_readiness_score(
     }
 
 
+def _storage_error_to_control_error(exc: Exception) -> ControlError | None:
+    """Translate ``cns_storage.StorageError`` subclasses into HTTP ``ControlError`` (403/409/422)."""
+    try:
+        import cns_storage as cs  # noqa: PLC0415
+    except ImportError:  # pragma: no cover - package-relative fallback
+        try:
+            from . import cns_storage as cs  # noqa: PLC0415
+        except ImportError:
+            return None
+    if not isinstance(exc, cs.StorageError):
+        return None
+    if isinstance(exc, cs.ArtifactLockedError):
+        return ControlError(str(exc), status=403, code="artifact_locked")
+    if isinstance(exc, cs.ArtifactRedactedError):
+        return ControlError(str(exc), status=403, code="artifact_redacted")
+    if isinstance(exc, cs.ScopeViolationError):
+        return ControlError(str(exc), status=403, code="scope_violation")
+    if isinstance(exc, cs.VersionConflictError):
+        return ControlError(str(exc), status=409, code="version_conflict")
+    if isinstance(exc, cs.InvalidObjRefError):
+        return ControlError(str(exc), status=422, code="invalid_obj_ref")
+    if isinstance(exc, cs.UnsupportedCapabilityError):
+        return ControlError(str(exc), status=422, code="unsupported_capability")
+    if isinstance(exc, cs.MountNotFoundError):
+        return ControlError(str(exc), status=422, code="mount_not_found")
+    return ControlError(str(exc), status=422, code="storage_error")
+
+
 def _raise_intake_control_error(exc: Exception, em: Any) -> None:
-    """Translate ``cns_intake`` / ``cns_privacy`` / ``epic`` exceptions into HTTP ``ControlError``."""
+    """Translate ``cns_intake`` / ``cns_privacy`` / ``cns_storage`` / ``epic`` exceptions into HTTP ``ControlError``."""
     if isinstance(exc, ControlError):
         raise exc
+    storage_err = _storage_error_to_control_error(exc)
+    if storage_err is not None:
+        raise storage_err from exc
     if cns_intake is not None and isinstance(exc, cns_intake.IntakeQuarantineError):
         raise ControlError(str(exc), status=403, code="quarantine_confirmation_required") from exc
     if isinstance(exc, cns_privacy.PrivacyPolicyError):
@@ -3258,6 +3289,11 @@ def execute_action(
         raise _privacy_policy_control_error(exc) from exc
     except epic_mod.CnsError as exc:
         raise ControlError(str(exc), status=400, code="cns_error") from exc
+    except Exception as exc:
+        storage_err = _storage_error_to_control_error(exc)
+        if storage_err is not None:
+            raise storage_err from exc
+        raise
 
     raise ControlError(f"Unhandled action {action_type!r}", status=400, code="unhandled_action")
 
