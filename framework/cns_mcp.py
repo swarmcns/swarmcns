@@ -1691,15 +1691,26 @@ def _sidecar_scope_for_epic(
         if isinstance(ep, (str, Path))
         else (Path(ep.root) if hasattr(ep, "root") else Path(ep))
     )
+    is_in_repo = False
     try:
         ep_rel = ep_root.resolve().relative_to(repo_root.resolve()).as_posix().strip("/")
+        if ep_rel == ".":
+            ep_rel = ""
+        is_in_repo = True
     except Exception:  # noqa: BLE001
         disp_val = ep.display(ep_root) if hasattr(ep, "display") else str(ep_root)
         ep_rel = str(disp_val or "").replace("\\", "/").strip("/")
+        if ep_rel == ".":
+            ep_rel = ""
     if ep_rel:
         cand_keys.append(f"{ep_rel}/_cns/EPIC.md")
         cand_keys.append(f"{ep_rel}/_eos/EPIC.md")
+        cand_keys.append(f"{ep_rel}/EPIC.md")
         cand_keys.append(ep_rel)
+    elif is_in_repo:
+        cand_keys.append("_cns/EPIC.md")
+        cand_keys.append("_eos/EPIC.md")
+        cand_keys.append("EPIC.md")
     if hasattr(ep, "eos"):
         try:
             eos_rel = Path(ep.eos).resolve().relative_to(repo_root.resolve()).as_posix().strip("/")
@@ -1818,17 +1829,43 @@ def _resolve_locked_card_scope(
     # frontmatter scope monotonically so cross-mount meets (e.g. sidecar
     # mount:vault + frontmatter mount:vault_b -> local_private) are enforced.
     c_path = getattr(card, "path", None)
-    if c_path is not None and has_verified:
+    c_ref = getattr(card, "ref", None)
+    if has_verified and (c_path is not None or c_ref is not None):
         try:
-            cp = Path(c_path)
-            st_c = os.lstat(str(cp))
-            if stat.S_ISLNK(st_c.st_mode) or not stat.S_ISREG(st_c.st_mode):
-                return cs.SCOPE_LOCAL_PRIVATE, False
-            cp_res = cp.resolve()
             rr_res = repo_root.resolve()
-            if not cp_res.is_relative_to(rr_res):
+            reg_lk = cs.StoreRegistry.for_repo(rr_res)
+            ref_lk: Any = None
+            if isinstance(c_ref, cs.ObjRef):
+                ref_lk = c_ref
+            elif isinstance(c_ref, str) and c_ref.strip():
+                ref_lk = cs.parse_obj_ref(c_ref.strip())
+
+            if ref_lk is not None:
+                m_reg_lk = reg_lk.get_mount(ref_lk.mount)
+                prov_lk = reg_lk.provider_for(ref_lk)
+                caps_lk = prov_lk.capabilities()
+                if caps_lk.posix_path_backed and c_path is not None:
+                    cp = Path(c_path)
+                    st_c = os.lstat(str(cp))
+                    if stat.S_ISLNK(st_c.st_mode) or not stat.S_ISREG(st_c.st_mode):
+                        return cs.SCOPE_LOCAL_PRIVATE, False
+            elif c_path is not None:
+                cp = Path(c_path)
+                st_c = os.lstat(str(cp))
+                if stat.S_ISLNK(st_c.st_mode) or not stat.S_ISREG(st_c.st_mode):
+                    return cs.SCOPE_LOCAL_PRIVATE, False
+                cp_res = cp.resolve()
+                ref_lk = reg_lk.to_ref(cp_res, repo_root=rr_res, for_write=False)
+                m_reg_lk = reg_lk.get_mount(ref_lk.mount)
+                prov_lk = reg_lk.provider_for(ref_lk)
+            else:
                 return cs.SCOPE_LOCAL_PRIVATE, False
-            rel_posix = cp_res.relative_to(rr_res).as_posix()
+
+            if ref_lk.mount != cs.DEFAULT_MOUNT and getattr(m_reg_lk, "default_scope", None):
+                m_def_sc = str(m_reg_lk.default_scope).strip()
+                if m_def_sc and cs.is_valid_scope_id(m_def_sc):
+                    locked_scope = _narrow_card_scope(locked_scope, m_def_sc)
+
             import cns_storage_git as _cs_git_lk  # noqa: PLC0415
 
             _bind_viewer = cs.ViewerContext.create(
@@ -1837,13 +1874,7 @@ def _resolve_locked_card_scope(
                 is_static_export=False,
                 multi_user=False,
             )
-            _gp_lk = _cs_git_lk.GitPlainStore(rr_res)
-            _ref_lk = cs.ObjRef(
-                backend="git_plain",
-                mount="default",
-                logical_key=rel_posix,
-            )
-            _res_lk = _gp_lk.read(_ref_lk, viewer=_bind_viewer)
+            _res_lk = prov_lk.read(ref_lk, viewer=_bind_viewer)
             if isinstance(_res_lk, (cs.Locked, cs.Redacted)):
                 _inner_sc = str(getattr(_res_lk, "scope_id", "") or "").strip()
                 if _inner_sc and cs.is_valid_scope_id(_inner_sc):
@@ -1860,7 +1891,7 @@ def _resolve_locked_card_scope(
                     if isinstance(_raw_c, (bytes, bytearray))
                     else str(_raw_c).encode(_res_lk.encoding or "utf-8")
                 )
-                fm_sc = _cs_git_lk._infer_front_matter_scope(rel_posix, _raw_b)
+                fm_sc = _cs_git_lk._infer_front_matter_scope(ref_lk.logical_key, _raw_b)
                 if fm_sc is not None:
                     locked_scope = _narrow_card_scope(locked_scope, fm_sc)
         except Exception:  # noqa: BLE001 — fail closed on unreadable/unsafe locked card path
@@ -2888,6 +2919,56 @@ def _item_visible_to_viewer(
     return bool(eff_viewer.can_see(item_scope))
 
 
+def _load_mount_scope_roots(repo_root: Path) -> tuple[bool, list[tuple[Path, str]]]:
+    """Return ``(ok, [(resolved_mount_root, default_scope), ...])`` for non-public configured mounts."""
+    cs = streams_mod._storage_spi()
+    try:
+        cfg_doc = cns_config.load_repo_config(repo_root=repo_root)
+    except Exception:  # noqa: BLE001 — fail closed on unreadable/corrupt repo config
+        return False, []
+    if not isinstance(cfg_doc, dict):
+        return True, []
+    rr_res = repo_root.resolve()
+    out: list[tuple[Path, str]] = []
+    storage_cfg = cfg_doc.get("storage")
+    if isinstance(storage_cfg, dict):
+        raw_def_sc = str(storage_cfg.get("default_scope") or "").strip()
+        if raw_def_sc:
+            try:
+                norm_def_sc = cs.validate_scope_id(raw_def_sc)
+            except Exception:  # noqa: BLE001
+                return False, []
+            if norm_def_sc != cs.SCOPE_PUBLIC:
+                out.append((rr_res, norm_def_sc))
+    try:
+        mounts_cfg = cns_config.load_storage_mounts_config(cfg_doc, repo_root=rr_res)
+    except Exception:  # noqa: BLE001 — fail closed on invalid storage.mounts config
+        return False, []
+    for mspec in mounts_cfg.values():
+        if not isinstance(mspec, dict):
+            continue
+        raw_ms = str(mspec.get("default_scope") or "").strip()
+        if not raw_ms:
+            continue
+        try:
+            norm_ms = cs.validate_scope_id(raw_ms)
+        except Exception:  # noqa: BLE001
+            return False, []
+        if norm_ms == cs.SCOPE_PUBLIC:
+            continue
+        raw_p = mspec.get("path") or mspec.get("root")
+        if not isinstance(raw_p, str) or not raw_p.strip():
+            continue
+        mp = Path(raw_p.strip()).expanduser()
+        if not mp.is_absolute():
+            mp = rr_res / mp
+        try:
+            out.append((mp.resolve(), norm_ms))
+        except OSError:
+            return False, []
+    return True, out
+
+
 def _epic_scope_info(
     repo_root: Path,
     ep_or_root: Any,
@@ -3005,6 +3086,15 @@ def _epic_scope_info(
         ep_scope = cs.SCOPE_REPO_PRIVATE
     elif raw_vis in ("repo_private", "tracked") and ep_scope == cs.SCOPE_PUBLIC:
         ep_scope = cs.SCOPE_REPO_PRIVATE
+    mnt_ok, mount_scope_roots = _load_mount_scope_roots(repo_root)
+    if not mnt_ok:
+        return (True, cs.SCOPE_LOCAL_PRIVATE)
+    for mr, m_scope in mount_scope_roots:
+        try:
+            if ep_res == mr or ep_res.is_relative_to(mr):
+                ep_scope = _narrow_card_scope(ep_scope, m_scope)
+        except Exception:  # noqa: BLE001 — fail closed on invalid mount scope token
+            return (True, cs.SCOPE_LOCAL_PRIVATE)
     ep_sidecar_sc = _sidecar_scope_for_epic(repo_root, ep_or_root, eff_sidecar_map)
     if ep_sidecar_sc is not None:
         ep_scope = _narrow_card_scope(ep_scope, ep_sidecar_sc)

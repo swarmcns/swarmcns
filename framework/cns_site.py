@@ -3216,6 +3216,7 @@ def _collect_autopilot_scope_index(
     )
 
     sc_ok, sidecar_map = _load_merged_sidecar_scope_map(resolved_root)
+    mnt_ok, mount_scope_roots = _load_mount_scope_roots(resolved_root)
 
     def _is_scope_blocked(eff_scope: str) -> bool:
         norm = _cs_git.normalize_scope_id(eff_scope)
@@ -3389,7 +3390,12 @@ def _collect_autopilot_scope_index(
                     except Exception:  # noqa: BLE001
                         ep_md_failed = True
             ep_is_lp, ep_scope = _resolve_epic_stream_scope(
-                resolved_root, ep.root, ep_meta, configured_streams=cfg_streams
+                resolved_root,
+                ep.root,
+                ep_meta,
+                configured_streams=cfg_streams,
+                mount_scope_roots=mount_scope_roots,
+                mount_scope_ok=mnt_ok,
             )
             if ep_md_failed:
                 ep_is_lp = True
@@ -3482,19 +3488,22 @@ def _collect_autopilot_scope_index(
                             is_private=c_is_lp,
                         ),
                     )
-                if not sc_ok:
+                if not sc_ok or not mnt_ok:
                     c_scope = _cs_git._more_restrictive_scope(c_scope, "local_private")
                 else:
                     c_path = getattr(card, "path", None)
-                    if c_path is not None and sidecar_map:
+                    if c_path is not None:
                         try:
                             cp_res = Path(c_path).resolve()
-                            if cp_res.is_relative_to(resolved_root):
+                            if sidecar_map and cp_res.is_relative_to(resolved_root):
                                 sc_val = _sidecar_scope_lookup(
                                     sidecar_map, cp_res.relative_to(resolved_root).as_posix()
                                 )
                                 if sc_val:
                                     c_scope = _cs_git._more_restrictive_scope(c_scope, sc_val)
+                            for mr, m_scope in mount_scope_roots:
+                                if cp_res == mr or cp_res.is_relative_to(mr):
+                                    c_scope = _cs_git._more_restrictive_scope(c_scope, m_scope)
                         except OSError:
                             c_scope = _cs_git._more_restrictive_scope(c_scope, "local_private")
                 if c_matches_pol and c_scope == "public":
@@ -4165,14 +4174,68 @@ def _discover_epics_for_site(repo_root: Path, epic_mod: Any) -> list[Any]:
     return found
 
 
+def _load_mount_scope_roots(repo_root: Path) -> tuple[bool, list[tuple[Path, str]]]:
+    """Return ``(ok, [(resolved_mount_root, default_scope), ...])`` for non-public configured mounts."""
+    cs = streams._storage_spi()
+    try:
+        cfg_doc = cns_config.load_repo_config(repo_root=repo_root)
+    except Exception:  # noqa: BLE001 — fail closed on unreadable/corrupt repo config
+        return False, []
+    if not isinstance(cfg_doc, dict):
+        return True, []
+    rr_res = repo_root.resolve()
+    out: list[tuple[Path, str]] = []
+    storage_cfg = cfg_doc.get("storage")
+    if isinstance(storage_cfg, dict):
+        raw_def_sc = str(storage_cfg.get("default_scope") or "").strip()
+        if raw_def_sc:
+            try:
+                norm_def_sc = cs.validate_scope_id(raw_def_sc)
+            except Exception:  # noqa: BLE001
+                return False, []
+            if norm_def_sc != cs.SCOPE_PUBLIC:
+                out.append((rr_res, norm_def_sc))
+    try:
+        mounts_cfg = cns_config.load_storage_mounts_config(cfg_doc, repo_root=rr_res)
+    except Exception:  # noqa: BLE001 — fail closed on invalid storage.mounts config
+        return False, []
+    for mspec in mounts_cfg.values():
+        if not isinstance(mspec, dict):
+            continue
+        raw_ms = str(mspec.get("default_scope") or "").strip()
+        if not raw_ms:
+            continue
+        try:
+            norm_ms = cs.validate_scope_id(raw_ms)
+        except Exception:  # noqa: BLE001
+            return False, []
+        if norm_ms == cs.SCOPE_PUBLIC:
+            continue
+        raw_p = mspec.get("path") or mspec.get("root")
+        if not isinstance(raw_p, str) or not raw_p.strip():
+            continue
+        mp = Path(raw_p.strip()).expanduser()
+        if not mp.is_absolute():
+            mp = rr_res / mp
+        try:
+            out.append((mp.resolve(), norm_ms))
+        except OSError:
+            return False, []
+    return True, out
+
+
 def _resolve_epic_stream_scope(
     repo_root: Path,
     epic_root: Path,
     ep_meta: dict[str, Any],
     *,
     configured_streams: list[dict[str, Any]] | None = None,
+    mount_scope_roots: list[tuple[Path, str]] | None = None,
+    mount_scope_ok: bool | None = None,
 ) -> tuple[bool, str]:
-    """Return ``(ep_is_local_private, ep_scope_id)`` including owning stream visibility."""
+    """Return ``(ep_is_local_private, ep_scope_id)`` including owning stream visibility and mount default_scope."""
+    import cns_storage_git as _cs_git_ms  # noqa: PLC0415
+
     eff_streams = (
         configured_streams
         if configured_streams is not None
@@ -4215,6 +4278,24 @@ def _resolve_epic_stream_scope(
             ep_scope = st_scope_raw
         elif ep_scope == "repo_private" and st_scope_raw.lower() not in ("public", "repo_private"):
             ep_scope = st_scope_raw
+    if mount_scope_roots is None or mount_scope_ok is None:
+        m_ok, m_roots = _load_mount_scope_roots(repo_root)
+        eff_m_ok = m_ok if mount_scope_ok is None else bool(mount_scope_ok)
+        eff_m_roots = m_roots if mount_scope_roots is None else mount_scope_roots
+    else:
+        eff_m_ok = bool(mount_scope_ok)
+        eff_m_roots = mount_scope_roots
+    if not eff_m_ok:
+        return True, "local_private"
+    try:
+        ep_res = epic_root.resolve()
+        for mr, m_scope in eff_m_roots:
+            if ep_res == mr or ep_res.is_relative_to(mr):
+                ep_scope = _cs_git_ms._more_restrictive_scope(ep_scope, m_scope)
+    except Exception:  # noqa: BLE001 — fail closed on invalid mount path/scope
+        return True, "local_private"
+    if ep_scope == "local_private":
+        ep_is_priv = True
     return ep_is_priv, ep_scope
 
 
@@ -4670,6 +4751,9 @@ def _filter_quarantined_cards_for_viewer(
         sc_ok, sidecar_map = _load_merged_sidecar_scope_map(repo_res)
         if not sc_ok:
             return []
+        mnt_ok, mount_scope_roots = _load_mount_scope_roots(repo_res)
+        if not mnt_ok:
+            return []
     except Exception:  # noqa: BLE001 — fail closed on scope resolution error
         return []
 
@@ -4733,7 +4817,12 @@ def _filter_quarantined_cards_for_viewer(
                     ep_scopes_by_viewer[ep_ck] = (True, "local_private")
                     continue
             ep_is_lp_e, ep_scope_e = _resolve_epic_stream_scope(
-                repo_root, ep.root, ep_meta, configured_streams=cfg_streams
+                repo_root,
+                ep.root,
+                ep_meta,
+                configured_streams=cfg_streams,
+                mount_scope_roots=mount_scope_roots,
+                mount_scope_ok=mnt_ok,
             )
             if sidecar_map:
                 ep_scope_e = _narrow_epic_scope_with_sidecar(
@@ -4796,17 +4885,20 @@ def _filter_quarantined_cards_for_viewer(
                 ),
             )
         c_path = getattr(card, "path", None)
-        if not sc_ok:
+        if not sc_ok or not mnt_ok:
             c_scope = _cs_git_q._more_restrictive_scope(c_scope, "local_private")
-        elif c_path is not None and sidecar_map:
+        elif c_path is not None:
             try:
                 cp_res = Path(c_path).resolve()
-                if cp_res.is_relative_to(repo_res):
+                if sidecar_map and cp_res.is_relative_to(repo_res):
                     sc_val = _sidecar_scope_lookup(
                         sidecar_map, cp_res.relative_to(repo_res).as_posix()
                     )
                     if sc_val:
                         c_scope = _cs_git_q._more_restrictive_scope(c_scope, sc_val)
+                for mr, m_scope in mount_scope_roots:
+                    if cp_res == mr or cp_res.is_relative_to(mr):
+                        c_scope = _cs_git_q._more_restrictive_scope(c_scope, m_scope)
             except Exception:  # noqa: BLE001
                 continue
         if c_matches_pol and c_scope == "public":
