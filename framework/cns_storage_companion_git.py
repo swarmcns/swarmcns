@@ -223,17 +223,39 @@ def resolve_companion_git_common_dir(mount_root: Path | str) -> Path | None:
     base = _realpath_path(Path(raw).expanduser())
     if not base.is_dir():
         return None
-    proc = run_companion_git(base, ["rev-parse", "--git-common-dir"])
-    if proc.returncode != 0:
-        return None
     try:
         if __package__:
             from . import cns_worktree
         else:  # pragma: no cover - direct framework/ import path
             import cns_worktree  # type: ignore[no-redef]
-        return cns_worktree._resolve_git_rev_parse_path(base, proc.stdout)
+    except ImportError:
+        cns_worktree = None  # type: ignore[assignment]
+    home_resolved: Path | None = None
+    if cns_worktree is not None:
+        try:
+            has_git, _marker_root, home_resolved = cns_worktree._find_git_boundary_or_workspace_root(base)
+            if not has_git:
+                return None
+        except Exception:
+            return None
+    proc = run_companion_git(base, ["rev-parse", "--git-common-dir"])
+    if proc.returncode != 0:
+        return None
+    try:
+        if cns_worktree is not None:
+            common_dir = cns_worktree._resolve_git_rev_parse_path(base, proc.stdout)
+        else:
+            common_dir = _resolve_rev_parse_path(base, proc.stdout)
     except Exception:
-        return _resolve_rev_parse_path(base, proc.stdout)
+        common_dir = _resolve_rev_parse_path(base, proc.stdout)
+    if (
+        common_dir is not None
+        and cns_worktree is not None
+        and common_dir.name == ".git"
+        and cns_worktree._is_uninitialized_home(common_dir.parent, home_resolved)
+    ):
+        return None
+    return common_dir
 
 
 def _reject_intermediate_symlinks(

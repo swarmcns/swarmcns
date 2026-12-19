@@ -581,6 +581,19 @@ def _git_ignored_paths(repo_root: Path, rel_paths: list[str]) -> set[str]:
     if not (repo_root / ".git").exists():
         return set()
     try:
+        try:
+            import cns_worktree as _cns_wt
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_worktree as _cns_wt  # type: ignore[no-redef]
+    except ImportError:
+        _cns_wt = None
+    if _cns_wt is not None:
+        try:
+            if _cns_wt.resolve_git_common_dir(repo_root) is None:
+                return set()
+        except Exception:
+            return set()
+    try:
         import subprocess
         proc = subprocess.run(
             ["git", "-C", str(repo_root), "check-ignore", "--stdin"],

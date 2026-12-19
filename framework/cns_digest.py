@@ -70,7 +70,21 @@ def _store_supports_git(repo_root: Path, store: Any = None) -> bool:
     eff_store = store if store is not None else _storage_spi().StoreRegistry.for_repo(repo_root).get_provider()
     if not eff_store.capabilities().supports_git_history:
         return False
-    return (repo_root / ".git").exists()
+    if not (repo_root / ".git").exists():
+        return False
+    try:
+        try:
+            import cns_worktree as _cns_wt
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_worktree as _cns_wt  # type: ignore[no-redef]
+    except ImportError:
+        _cns_wt = None
+    if _cns_wt is not None:
+        try:
+            return _cns_wt.resolve_git_common_dir(repo_root) is not None
+        except Exception:
+            return False
+    return True
 
 
 def _read_text_spi(

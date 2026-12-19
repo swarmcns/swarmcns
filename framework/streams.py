@@ -2212,6 +2212,19 @@ def _batch_gitignored(repo_root: Path, rel_paths: list[str]) -> set[str]:
     if not unique:
         return set()
     try:
+        try:
+            import cns_worktree as _cns_wt
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_worktree as _cns_wt  # type: ignore[no-redef]
+    except ImportError:
+        _cns_wt = None
+    if _cns_wt is not None:
+        try:
+            if _cns_wt.resolve_git_common_dir(repo_root) is None:
+                return set()
+        except Exception:
+            return set()
+    try:
         res = subprocess.run(
             ["git", "-C", str(repo_root), "check-ignore", "--stdin", "-z"],
             input=b"\0".join(p.encode("utf-8") for p in unique) + b"\0",

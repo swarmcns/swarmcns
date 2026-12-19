@@ -7421,19 +7421,33 @@ def format_source_id(
         except Exception:  # noqa: BLE001
             clean_sha = ""
     if not clean_sha and resolved_root is not None:
+        _git_ok = True
         try:
-            proc = subprocess.run(
-                ["git", "-C", str(resolved_root), "rev-parse", "--short=7", "HEAD"],
-                capture_output=True,
-                text=True,
-                timeout=2,
-                check=False,
-            )
-            cand = (proc.stdout or "").strip()
-            if proc.returncode == 0 and _SOURCE_ID_SHA_RE.match(cand):
-                clean_sha = cand[:7].lower()
-        except Exception:  # noqa: BLE001
-            clean_sha = ""
+            try:
+                import cns_worktree as _cns_wt
+            except ImportError:  # pragma: no cover - package-relative fallback
+                from . import cns_worktree as _cns_wt  # type: ignore[no-redef]
+        except ImportError:
+            _cns_wt = None
+        if _cns_wt is not None:
+            try:
+                _git_ok = _cns_wt.resolve_git_common_dir(resolved_root) is not None
+            except Exception:  # noqa: BLE001
+                _git_ok = False
+        if _git_ok:
+            try:
+                proc = subprocess.run(
+                    ["git", "-C", str(resolved_root), "rev-parse", "--short=7", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                    check=False,
+                )
+                cand = (proc.stdout or "").strip()
+                if proc.returncode == 0 and _SOURCE_ID_SHA_RE.match(cand):
+                    clean_sha = cand[:7].lower()
+            except Exception:  # noqa: BLE001
+                clean_sha = ""
     if not clean_sha:
         clean_sha = "nogit"
 
