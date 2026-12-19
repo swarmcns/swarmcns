@@ -158,6 +158,7 @@ def _claim_truthy(val: Any) -> bool:
 
 _DEC_FIELD_LINE_RE = re.compile(r"^\s*[-*]\s+\*\*(?P<k>[^*]+?):\*\*\s*(?P<v>.*)$")
 _DEC_BULLET_LINE_RE = re.compile(r"^\s*[-*]\s+(.+)$")
+_DEC_BULLET_PREFIX_RE = re.compile(r"^\s*[-*]\s+")
 
 
 def _strip_md_scalar(raw: Any) -> str:
@@ -177,15 +178,94 @@ def _is_md_fence(line: str) -> bool:
     return line.lstrip().startswith(("```", "~~~"))
 
 
-def _extract_decision_meta(dec: Any) -> dict[str, Any]:
-    """Extract scalar privacy/scope metadata and bullet-stopping ``tags`` from a Decision.
+def _more_restrictive_decision_scope(a: str, b: str) -> str:
+    """Monotonically combine two raw decision ``scope_id`` values."""
+    a_clean = str(a or "").strip()
+    b_clean = str(b or "").strip()
+    if not a_clean:
+        return b_clean
+    if not b_clean or a_clean == b_clean:
+        return a_clean
+    import cns_storage_git as _cs_git_dec_m
 
-    Parses ``dec.text`` directly so blank lines, fences, and indentation terminate
-    multiline continuations before trailing prose. Falls back to ``dec.fields`` /
-    ``dec.full`` when ``dec.text`` is unavailable.
+    return _cs_git_dec_m._more_restrictive_scope(
+        _cs_git_dec_m.normalize_scope_id(a_clean.lower()),
+        _cs_git_dec_m.normalize_scope_id(b_clean.lower()),
+    )
+
+
+def _more_restrictive_decision_visibility(a: str, b: str) -> str:
+    """Monotonically combine two raw decision ``visibility`` values."""
+    a_low = str(a or "").strip().lower()
+    b_low = str(b or "").strip().lower()
+    if not a_low:
+        return b_low
+    if not b_low or a_low == b_low:
+        return a_low
+
+    def _vis_bucket(v: str) -> str:
+        if v == "public":
+            return "public"
+        if v in ("repo_private", "tracked"):
+            return "repo_private"
+        if v.startswith(("mount:", "tenant:", "stream:")):
+            return v
+        return "local_private"
+
+    import cns_storage_git as _cs_git_vis_m
+
+    ba = _vis_bucket(a_low)
+    bb = _vis_bucket(b_low)
+    merged = _cs_git_vis_m._more_restrictive_scope(
+        _cs_git_vis_m.normalize_scope_id(ba),
+        _cs_git_vis_m.normalize_scope_id(bb),
+    )
+    if merged == ba:
+        return a_low
+    if merged == bb:
+        return b_low
+    return merged
+
+
+def _extract_decision_meta(dec: Any) -> dict[str, Any]:
+    """Extract monotonic scalar privacy/scope metadata and bullet-stopping ``tags`` from a Decision.
+
+    Parses ``dec.text`` directly so blank lines, fences, headings, and indentation
+    terminate multiline continuations before trailing prose. Falls back to
+    ``dec.fields`` / ``dec.full`` when ``dec.text`` is unavailable.
     """
     scalars: dict[str, str] = {}
+    streams_seen: list[str] = []
+    depts_seen: list[str] = []
+    scope_ids_seen: list[str] = []
+    vis_seen: list[str] = []
     tags: list[str] = []
+
+    def _record_scalar(key_norm: str, clean_val: str) -> None:
+        if not clean_val:
+            return
+        if key_norm in ("private", "is_private"):
+            prev = scalars.get(key_norm, "")
+            if not prev or _claim_truthy(clean_val):
+                scalars[key_norm] = clean_val
+        elif key_norm == "stream":
+            if clean_val not in streams_seen:
+                streams_seen.append(clean_val)
+            scalars.setdefault("stream", clean_val)
+        elif key_norm == "department":
+            if clean_val not in depts_seen:
+                depts_seen.append(clean_val)
+            scalars.setdefault("department", clean_val)
+        elif key_norm == "scope_id":
+            if clean_val not in scope_ids_seen:
+                scope_ids_seen.append(clean_val)
+            scalars["scope_id"] = _more_restrictive_decision_scope(scalars.get("scope_id", ""), clean_val)
+        elif key_norm == "visibility":
+            vis_low = clean_val.lower()
+            if vis_low not in vis_seen:
+                vis_seen.append(vis_low)
+            scalars["visibility"] = _more_restrictive_decision_visibility(scalars.get("visibility", ""), vis_low)
+
     raw_text = str(getattr(dec, "text", "") or "")
     lines = raw_text.splitlines() if raw_text else []
     parsed_from_text = False
@@ -202,7 +282,7 @@ def _extract_decision_meta(dec: Any) -> dict[str, Any]:
                 continue
             if in_fence:
                 continue
-            if not raw_ln.strip():
+            if not raw_ln.strip() or raw_ln.lstrip().startswith("#"):
                 pending_key = None
                 reading_tag_bullets = False
                 continue
@@ -220,13 +300,7 @@ def _extract_decision_meta(dec: Any) -> dict[str, Any]:
                         pending_key = "tags"
                 elif key_norm in ("visibility", "stream", "department", "scope_id", "private", "is_private"):
                     if val_raw:
-                        clean_val = _strip_md_scalar(val_raw)
-                        if key_norm in ("private", "is_private"):
-                            prev = scalars.get(key_norm, "")
-                            if not prev or _claim_truthy(clean_val):
-                                scalars[key_norm] = clean_val
-                        else:
-                            scalars.setdefault(key_norm, clean_val)
+                        _record_scalar(key_norm, _strip_md_scalar(val_raw))
                         pending_key = None
                     else:
                         pending_key = key_norm
@@ -248,37 +322,36 @@ def _extract_decision_meta(dec: Any) -> dict[str, Any]:
                         tags.extend(_split_decision_tags(bm.group(1)))
                         reading_tag_bullets = True
                         pending_key = None
-                    else:
+                    elif raw_ln[:1].isspace():
                         tags.extend(_split_decision_tags(raw_ln))
                         pending_key = None
-                else:
-                    clean_val = _strip_md_scalar(raw_ln)
-                    if pending_key in ("private", "is_private"):
-                        prev = scalars.get(pending_key, "")
-                        if not prev or _claim_truthy(clean_val):
-                            scalars[pending_key] = clean_val
                     else:
-                        scalars.setdefault(pending_key, clean_val)
+                        pending_key = None
+                else:
+                    if raw_ln[:1].isspace():
+                        cand_raw = _DEC_BULLET_PREFIX_RE.sub("", raw_ln)
+                        _record_scalar(pending_key, _strip_md_scalar(cand_raw))
                     pending_key = None
 
     if not parsed_from_text:
         full_map = getattr(dec, "full", None) or {}
         fields_map = getattr(dec, "fields", None) or {}
 
-        def _fallback_lines(name: str) -> list[str]:
+        def _fallback_first_lines(name: str) -> list[str]:
             want = name.lower().replace(" ", "_")
+            out_lines: list[str] = []
             for src in (fields_map, full_map):
                 for fk, fv in src.items():
                     if str(fk).lower().replace(" ", "_") == want:
-                        lns = [ln.strip() for ln in str(fv or "").splitlines() if ln.strip()]
+                        lns = [ln for ln in str(fv or "").splitlines() if ln.strip()]
                         if lns:
-                            return lns
-            return []
+                            out_lines.append(lns[0])
+            return out_lines
 
         for sk in ("visibility", "stream", "department", "scope_id", "private", "is_private"):
-            lns = _fallback_lines(sk)
-            if lns:
-                scalars[sk] = _strip_md_scalar(lns[0])
+            for fl in _fallback_first_lines(sk):
+                cand_raw = _DEC_BULLET_PREFIX_RE.sub("", fl)
+                _record_scalar(sk, _strip_md_scalar(cand_raw))
         f_tags = ""
         for fk, fv in fields_map.items():
             if str(fk).lower().replace(" ", "_") == "tags":
@@ -298,9 +371,13 @@ def _extract_decision_meta(dec: Any) -> dict[str, Any]:
                     break
     return {
         "visibility": scalars.get("visibility", "").lower(),
-        "stream": scalars.get("stream", "") or None,
-        "department": scalars.get("department", "") or None,
+        "stream": streams_seen[0] if streams_seen else None,
+        "streams": streams_seen,
+        "department": depts_seen[0] if depts_seen else None,
+        "departments": depts_seen,
         "scope_id": scalars.get("scope_id", "") or None,
+        "scope_ids": scope_ids_seen,
+        "visibilities": vis_seen,
         "private": scalars.get("private", ""),
         "is_private": scalars.get("is_private", ""),
         "tags": tags,
@@ -2745,6 +2822,25 @@ def collect_private_board_scope(
                 if d not in SKIP_DIRS and not (cur / d).is_symlink()
             ]
 
+    def _norm_rel_root(raw: Any) -> str:
+        s = str(raw or "").strip().replace("\\", "/")
+        if s:
+            sp = Path(s)
+            if sp.is_absolute():
+                try:
+                    s = _rel_display(sp, root).replace("\\", "/")
+                except Exception:  # noqa: BLE001 — ignore out-of-root absolute roots
+                    return ""
+        while s.startswith("./"):
+            s = s[2:]
+        s = s.strip("/")
+        if not s or s == ".":
+            return ""
+        return s
+
+    configured_parent_roots: set[str] = set()
+    configured_exact_epics: set[str] = set()
+
     # Discover absent-EPIC.md (work-only or dangling-symlink EPIC.md) epics under configured streams and mounts.
     for s_def in all_cfg_streams:
         s_kind = str(s_def.get("kind") or "epics_dir").strip()
@@ -2752,15 +2848,25 @@ def collect_private_board_scope(
             s_max_depth = int(s_def.get("max_depth", 4))
         except (TypeError, ValueError):
             s_max_depth = 4
+        if s_def.get("epic_dir"):
+            _ed_rel = _norm_rel_root(s_def["epic_dir"])
+            if _ed_rel:
+                configured_exact_epics.add(_ed_rel)
         if s_kind == "epics_list":
             for rel_s in s_def.get("paths") or []:
                 rp = str(rel_s or "").strip()
                 if rp:
+                    _rp_rel = _norm_rel_root(rp)
+                    if _rp_rel:
+                        configured_exact_epics.add(_rp_rel)
                     _add_epic_cand(root / rp)
         elif s_kind in ("epics_dir", "cns_epics", "epic_stream", "triage_inbox"):
             for rel_s in _eos_priv._stream_paths(s_def, root):
                 rp = str(rel_s or "").strip()
                 if rp:
+                    _rp_rel = _norm_rel_root(rp)
+                    if _rp_rel:
+                        configured_parent_roots.add(_rp_rel)
                     _walk_epic_cands(root / rp, max_depth=s_max_depth)
     for mr, m_scope in mount_scope_roots:
         if _is_scope_blocked(m_scope) and mr.is_relative_to(root):
@@ -2768,6 +2874,10 @@ def collect_private_board_scope(
             if rel_mr:
                 priv_rel_paths.add(rel_mr)
         if mr != root:
+            if mr.is_relative_to(root):
+                _mr_rel = _norm_rel_root(_rel_display(mr, root))
+                if _mr_rel:
+                    configured_parent_roots.add(_mr_rel)
             _walk_epic_cands(mr, max_depth=4)
 
     for ep_dir in discovered_epics:
@@ -2937,7 +3047,7 @@ def collect_private_board_scope(
         for rel_k, sc_val in sidecar_map.items():
             if not _is_scope_blocked(_cs_git.normalize_scope_id(sc_val)):
                 continue
-            rk_norm = str(rel_k or "").strip().replace("\\", "/").strip("/")
+            rk_norm = _norm_rel_root(rel_k)
             if not rk_norm:
                 continue
             priv_rel_paths.add(rk_norm)
@@ -2964,7 +3074,12 @@ def collect_private_board_scope(
                     priv_epic_names.add(ep_tok)
                     priv_rel_paths.add("/".join(parts[:-1]))
             elif len(parts) >= 1 and parts[-1] and "." not in parts[-1] and parts[-1] not in _non_epic_dir_names:
-                if parts[-1].startswith("EPIC_") or (len(parts) >= 2 and parts[-2] == "specs"):
+                _under_specs = len(parts) >= 2 and parts[0] == "specs"
+                _under_cfg_root = (
+                    rk_norm in configured_exact_epics
+                    or any(rk_norm.startswith(_sr + "/") for _sr in configured_parent_roots)
+                )
+                if parts[-1].startswith("EPIC_") or _under_specs or _under_cfg_root:
                     priv_epic_names.add(parts[-1])
 
     unique_priv_cids = priv_card_ids - pub_card_ids
@@ -5071,7 +5186,9 @@ def _collect_repo_snapshot_impl(
                 dec_is_lp_flag = _claim_truthy(dec_meta["is_private"])
                 dec_tags = dec_meta["tags"]
                 dec_stream = dec_meta["stream"]
+                dec_streams = dec_meta.get("streams") or ([dec_stream] if dec_stream else [])
                 dec_dept = dec_meta["department"]
+                dec_depts = dec_meta.get("departments") or ([dec_dept] if dec_dept else [])
                 dec_meta_dict: dict[str, Any] = {
                     "visibility": dec_vis_raw,
                     "tags": dec_tags,
@@ -5081,19 +5198,27 @@ def _collect_repo_snapshot_impl(
                     "is_private": dec_is_lp_flag,
                     "scope_id": dec_meta["scope_id"],
                 }
+                _st_dp_pairs: list[tuple[str | None, str | None]] = [(dec_stream, dec_dept)]
+                for _extra_st in dec_streams[1:]:
+                    _st_dp_pairs.append((_extra_st, dec_dept))
+                for _extra_dp in dec_depts[1:]:
+                    _st_dp_pairs.append((dec_stream, _extra_dp))
                 dec_matches_priv = bool(
                     eff_is_private
                     or dec_vis_norm in ("private", "local_private", "repo_private", "tracked")
                     or dec_priv_flag
                     or dec_is_lp_flag
-                    or _eos_priv.card_matches_private_policy(
-                        visibility=dec_vis_raw,
-                        stream_id=dec_stream,
-                        department=dec_dept,
-                        tags=dec_tags,
-                        card_meta=dec_meta_dict,
-                        policy=privacy_policy,
-                        repo_root=root,
+                    or any(
+                        _eos_priv.card_matches_private_policy(
+                            visibility=dec_vis_raw,
+                            stream_id=_st,
+                            department=_dp,
+                            tags=dec_tags,
+                            card_meta={**dec_meta_dict, "stream": _st, "department": _dp},
+                            policy=privacy_policy,
+                            repo_root=root,
+                        )
+                        for _st, _dp in _st_dp_pairs
                     )
                 )
                 dec_is_lp = bool(
@@ -5102,14 +5227,17 @@ def _collect_repo_snapshot_impl(
                     or dec_priv_flag
                     or dec_is_lp_flag
                     or dec_vis_raw in ("private", "local_private", "internal")
-                    or _eos_priv.card_has_local_private_policy(
-                        dec_meta_dict,
-                        root,
-                        epic_root=ep.root,
-                        stream_id=dec_stream,
-                        department=dec_dept,
-                        tags=dec_tags,
-                        policy=privacy_policy,
+                    or any(
+                        _eos_priv.card_has_local_private_policy(
+                            {**dec_meta_dict, "stream": _st, "department": _dp},
+                            root,
+                            epic_root=ep.root,
+                            stream_id=_st,
+                            department=_dp,
+                            tags=dec_tags,
+                            policy=privacy_policy,
+                        )
+                        for _st, _dp in _st_dp_pairs
                     )
                 )
                 dec_scope_id = _derive_item_scope_id(

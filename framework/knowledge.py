@@ -648,6 +648,7 @@ def _epic_scope_for_coverage(
 
 _DEC_FIELD_LINE_RE = re.compile(r"^\s*[-*]\s+\*\*(?P<k>[^*]+?):\*\*\s*(?P<v>.*)$")
 _DEC_BULLET_LINE_RE = re.compile(r"^\s*[-*]\s+(.+)$")
+_DEC_BULLET_PREFIX_RE = re.compile(r"^\s*[-*]\s+")
 
 
 def _strip_md_scalar(raw: Any) -> str:
@@ -667,15 +668,94 @@ def _is_md_fence(line: str) -> bool:
     return line.lstrip().startswith(("```", "~~~"))
 
 
-def _extract_decision_meta(dec: Any) -> dict[str, Any]:
-    """Extract scalar privacy/scope metadata and bullet-stopping ``tags`` from a Decision.
+def _more_restrictive_decision_scope(a: str, b: str) -> str:
+    """Monotonically combine two raw decision ``scope_id`` values."""
+    a_clean = str(a or "").strip()
+    b_clean = str(b or "").strip()
+    if not a_clean:
+        return b_clean
+    if not b_clean or a_clean == b_clean:
+        return a_clean
+    import cns_storage_git as _cs_git_dec_m
 
-    Parses ``dec.text`` directly so blank lines, fences, and indentation terminate
-    multiline continuations before trailing prose. Falls back to ``dec.fields`` /
-    ``dec.full`` when ``dec.text`` is unavailable.
+    return _cs_git_dec_m._more_restrictive_scope(
+        _cs_git_dec_m.normalize_scope_id(a_clean.lower()),
+        _cs_git_dec_m.normalize_scope_id(b_clean.lower()),
+    )
+
+
+def _more_restrictive_decision_visibility(a: str, b: str) -> str:
+    """Monotonically combine two raw decision ``visibility`` values."""
+    a_low = str(a or "").strip().lower()
+    b_low = str(b or "").strip().lower()
+    if not a_low:
+        return b_low
+    if not b_low or a_low == b_low:
+        return a_low
+
+    def _vis_bucket(v: str) -> str:
+        if v == "public":
+            return "public"
+        if v in ("repo_private", "tracked"):
+            return "repo_private"
+        if v.startswith(("mount:", "tenant:", "stream:")):
+            return v
+        return "local_private"
+
+    import cns_storage_git as _cs_git_vis_m
+
+    ba = _vis_bucket(a_low)
+    bb = _vis_bucket(b_low)
+    merged = _cs_git_vis_m._more_restrictive_scope(
+        _cs_git_vis_m.normalize_scope_id(ba),
+        _cs_git_vis_m.normalize_scope_id(bb),
+    )
+    if merged == ba:
+        return a_low
+    if merged == bb:
+        return b_low
+    return merged
+
+
+def _extract_decision_meta(dec: Any) -> dict[str, Any]:
+    """Extract monotonic scalar privacy/scope metadata and bullet-stopping ``tags`` from a Decision.
+
+    Parses ``dec.text`` directly so blank lines, fences, headings, and indentation
+    terminate multiline continuations before trailing prose. Falls back to
+    ``dec.fields`` / ``dec.full`` when ``dec.text`` is unavailable.
     """
     scalars: dict[str, str] = {}
+    streams_seen: list[str] = []
+    depts_seen: list[str] = []
+    scope_ids_seen: list[str] = []
+    vis_seen: list[str] = []
     tags: list[str] = []
+
+    def _record_scalar(key_norm: str, clean_val: str) -> None:
+        if not clean_val:
+            return
+        if key_norm in ("private", "is_private"):
+            prev = scalars.get(key_norm, "")
+            if not prev or _truthy(clean_val):
+                scalars[key_norm] = clean_val
+        elif key_norm == "stream":
+            if clean_val not in streams_seen:
+                streams_seen.append(clean_val)
+            scalars.setdefault("stream", clean_val)
+        elif key_norm == "department":
+            if clean_val not in depts_seen:
+                depts_seen.append(clean_val)
+            scalars.setdefault("department", clean_val)
+        elif key_norm == "scope_id":
+            if clean_val not in scope_ids_seen:
+                scope_ids_seen.append(clean_val)
+            scalars["scope_id"] = _more_restrictive_decision_scope(scalars.get("scope_id", ""), clean_val)
+        elif key_norm == "visibility":
+            vis_low = clean_val.lower()
+            if vis_low not in vis_seen:
+                vis_seen.append(vis_low)
+            scalars["visibility"] = _more_restrictive_decision_visibility(scalars.get("visibility", ""), vis_low)
+
     raw_text = str(getattr(dec, "text", "") or "")
     lines = raw_text.splitlines() if raw_text else []
     parsed_from_text = False
@@ -692,7 +772,7 @@ def _extract_decision_meta(dec: Any) -> dict[str, Any]:
                 continue
             if in_fence:
                 continue
-            if not raw_ln.strip():
+            if not raw_ln.strip() or raw_ln.lstrip().startswith("#"):
                 pending_key = None
                 reading_tag_bullets = False
                 continue
@@ -710,13 +790,7 @@ def _extract_decision_meta(dec: Any) -> dict[str, Any]:
                         pending_key = "tags"
                 elif key_norm in ("visibility", "stream", "department", "scope_id", "private", "is_private"):
                     if val_raw:
-                        clean_val = _strip_md_scalar(val_raw)
-                        if key_norm in ("private", "is_private"):
-                            prev = scalars.get(key_norm, "")
-                            if not prev or _truthy(clean_val):
-                                scalars[key_norm] = clean_val
-                        else:
-                            scalars.setdefault(key_norm, clean_val)
+                        _record_scalar(key_norm, _strip_md_scalar(val_raw))
                         pending_key = None
                     else:
                         pending_key = key_norm
@@ -738,37 +812,36 @@ def _extract_decision_meta(dec: Any) -> dict[str, Any]:
                         tags.extend(_split_decision_tags(bm.group(1)))
                         reading_tag_bullets = True
                         pending_key = None
-                    else:
+                    elif raw_ln[:1].isspace():
                         tags.extend(_split_decision_tags(raw_ln))
                         pending_key = None
-                else:
-                    clean_val = _strip_md_scalar(raw_ln)
-                    if pending_key in ("private", "is_private"):
-                        prev = scalars.get(pending_key, "")
-                        if not prev or _truthy(clean_val):
-                            scalars[pending_key] = clean_val
                     else:
-                        scalars.setdefault(pending_key, clean_val)
+                        pending_key = None
+                else:
+                    if raw_ln[:1].isspace():
+                        cand_raw = _DEC_BULLET_PREFIX_RE.sub("", raw_ln)
+                        _record_scalar(pending_key, _strip_md_scalar(cand_raw))
                     pending_key = None
 
     if not parsed_from_text:
         full_map = getattr(dec, "full", None) or {}
         fields_map = getattr(dec, "fields", None) or {}
 
-        def _fallback_lines(name: str) -> list[str]:
+        def _fallback_first_lines(name: str) -> list[str]:
             want = name.lower().replace(" ", "_")
+            out_lines: list[str] = []
             for src in (fields_map, full_map):
                 for fk, fv in src.items():
                     if str(fk).lower().replace(" ", "_") == want:
-                        lns = [ln.strip() for ln in str(fv or "").splitlines() if ln.strip()]
+                        lns = [ln for ln in str(fv or "").splitlines() if ln.strip()]
                         if lns:
-                            return lns
-            return []
+                            out_lines.append(lns[0])
+            return out_lines
 
         for sk in ("visibility", "stream", "department", "scope_id", "private", "is_private"):
-            lns = _fallback_lines(sk)
-            if lns:
-                scalars[sk] = _strip_md_scalar(lns[0])
+            for fl in _fallback_first_lines(sk):
+                cand_raw = _DEC_BULLET_PREFIX_RE.sub("", fl)
+                _record_scalar(sk, _strip_md_scalar(cand_raw))
         f_tags = ""
         for fk, fv in fields_map.items():
             if str(fk).lower().replace(" ", "_") == "tags":
@@ -788,9 +861,13 @@ def _extract_decision_meta(dec: Any) -> dict[str, Any]:
                     break
     return {
         "visibility": scalars.get("visibility", "").lower(),
-        "stream": scalars.get("stream", "") or None,
-        "department": scalars.get("department", "") or None,
+        "stream": streams_seen[0] if streams_seen else None,
+        "streams": streams_seen,
+        "department": depts_seen[0] if depts_seen else None,
+        "departments": depts_seen,
         "scope_id": scalars.get("scope_id", "") or None,
+        "scope_ids": scope_ids_seen,
+        "visibilities": vis_seen,
         "private": scalars.get("private", ""),
         "is_private": scalars.get("is_private", ""),
         "tags": tags,
@@ -1163,7 +1240,9 @@ def compute_provenance_coverage(
             dec_any_priv = dec_priv_flag or dec_is_priv_flag
             dec_tags = dec_meta["tags"]
             dec_stream = dec_meta["stream"]
+            dec_streams = dec_meta.get("streams") or ([dec_stream] if dec_stream else [])
             dec_dept = dec_meta["department"]
+            dec_depts = dec_meta.get("departments") or ([dec_dept] if dec_dept else [])
             dec_scope_raw = dec_meta["scope_id"]
             dec_meta_dict: dict[str, Any] = {
                 "visibility": dec_vis_raw,
@@ -1174,19 +1253,27 @@ def compute_provenance_coverage(
                 "is_private": dec_is_priv_flag,
                 "scope_id": dec_scope_raw,
             }
+            _st_dp_pairs: list[tuple[str | None, str | None]] = [(dec_stream, dec_dept)]
+            for _extra_st in dec_streams[1:]:
+                _st_dp_pairs.append((_extra_st, dec_dept))
+            for _extra_dp in dec_depts[1:]:
+                _st_dp_pairs.append((dec_stream, _extra_dp))
             is_priv = bool(
                 ep_priv
                 or vis_raw in _PRIVATE_VISIBILITIES
                 or dec_any_priv
                 or _rel_matches_private_prefix(dec_rel, priv_rels_list, policy)
-                or cns_privacy.card_matches_private_policy(
-                    visibility=dec_vis_raw,
-                    stream_id=dec_stream,
-                    department=dec_dept,
-                    tags=dec_tags,
-                    card_meta=dec_meta_dict,
-                    policy=policy,
-                    repo_root=root,
+                or any(
+                    cns_privacy.card_matches_private_policy(
+                        visibility=dec_vis_raw,
+                        stream_id=_st,
+                        department=_dp,
+                        tags=dec_tags,
+                        card_meta={**dec_meta_dict, "stream": _st, "department": _dp},
+                        policy=policy,
+                        repo_root=root,
+                    )
+                    for _st, _dp in _st_dp_pairs
                 )
             )
             if use_viewer:
@@ -1195,14 +1282,17 @@ def compute_provenance_coverage(
                     or dec_any_priv
                     or dec_vis_raw in ("private", "local_private")
                     or _rel_matches_private_prefix(dec_rel, priv_rels_list, policy)
-                    or cns_privacy.card_has_local_private_policy(
-                        dec_meta_dict,
-                        root,
-                        epic_root=ep.root,
-                        stream_id=dec_stream,
-                        department=dec_dept,
-                        tags=dec_tags,
-                        policy=policy,
+                    or any(
+                        cns_privacy.card_has_local_private_policy(
+                            {**dec_meta_dict, "stream": _st, "department": _dp},
+                            root,
+                            epic_root=ep.root,
+                            stream_id=_st,
+                            department=_dp,
+                            tags=dec_tags,
+                            policy=policy,
+                        )
+                        for _st, _dp in _st_dp_pairs
                     )
                 )
                 d_scope = _derive_coverage_scope(
