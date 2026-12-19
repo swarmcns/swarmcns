@@ -2278,10 +2278,10 @@ def _default_ledger_path(ledger_path: Path | None, *, allow_permission_error: bo
     return (_raw_global_eos_dir(allow_permission_error=allow_permission_error) / "repo_privacy_ledger.json").expanduser()
 
 
-def _default_exceptions_path(exceptions_path: Path | None) -> Path:
+def _default_exceptions_path(exceptions_path: Path | None, *, allow_permission_error: bool = False) -> Path:
     if exceptions_path is not None:
         return Path(exceptions_path).expanduser().resolve()
-    return (_raw_global_eos_dir() / "privacy_exceptions.json").expanduser()
+    return (_raw_global_eos_dir(allow_permission_error=allow_permission_error) / "privacy_exceptions.json").expanduser()
 
 
 def _upsert_repo_posture_in_config(root: Path, posture: str) -> None:
@@ -2601,8 +2601,11 @@ def list_privacy_exceptions(
 ) -> list[dict[str, Any]]:
     """List out-of-band human privacy exceptions bound to ``repo_root``."""
     root = Path(repo_root).expanduser().resolve()
-    target_exc = _default_exceptions_path(exceptions_path)
-    doc = _read_out_of_band_json(target_exc, label="privacy_exceptions.json")
+    target_exc = _default_exceptions_path(exceptions_path, allow_permission_error=True)
+    try:
+        doc = _read_out_of_band_json(target_exc, label="privacy_exceptions.json")
+    except PermissionError:
+        return []
     items = doc.get("exceptions") if isinstance(doc.get("exceptions"), list) else []
     now_dt = datetime.now(timezone.utc)
     out: list[dict[str, Any]] = []
@@ -2681,10 +2684,10 @@ def has_valid_privacy_exception(
             return {"valid": False, "reason": "missing_or_symlinked_file", "exception": None}
         live_sha = hashlib.sha256(target_file.read_bytes()).hexdigest().lower()
 
-    target_exc = _default_exceptions_path(exceptions_path)
+    target_exc = _default_exceptions_path(exceptions_path, allow_permission_error=True)
     try:
         doc = _read_out_of_band_json(target_exc, label="privacy_exceptions.json")
-    except PrivacyPolicyError:
+    except (PrivacyPolicyError, PermissionError):
         return {"valid": False, "reason": "deny_policy_pin_tampered", "exception": None}
 
     items = doc.get("exceptions") if isinstance(doc.get("exceptions"), list) else []

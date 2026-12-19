@@ -3143,12 +3143,24 @@ def _write_transition_card(
             raise IntakeValidationError(f"Target card path escapes work directory: {target_id!r}")
     else:
         dest_path = dest_ep.work / f"{target_id}.md"
-    mode = 0o600 if str(visibility or "").strip().lower() == "private" else None
+    eff_policy = cns_privacy.load_privacy_policy(eff_root)
+    dest_is_priv_ep = cns_privacy.is_epic_in_private_stream(eff_root, dest_ep.root, policy=eff_policy)
+    matches_priv_policy = cns_privacy.card_matches_private_policy(
+        visibility=visibility,
+        stream_id=stream,
+        tags=tags,
+        card_meta=dict(extra_meta),
+        policy=eff_policy,
+        repo_root=eff_root,
+    )
+    vis_low = str(visibility or "").strip().lower()
+    is_priv_write = vis_low == "private" or dest_is_priv_ep or matches_priv_policy
+    mode = 0o600 if is_priv_write else None
     eff_scope = (
         cs.SCOPE_LOCAL_PRIVATE
-        if str(visibility or "").strip().lower() == "private"
+        if is_priv_write
         else cs.SCOPE_PUBLIC
-        if str(visibility or "").strip().lower() == "public"
+        if vis_low == "public"
         else cs.SCOPE_REPO_PRIVATE
     )
     _spi_write_text(
@@ -3449,6 +3461,39 @@ def promote_intake_card(
                     decision="block_private_in_tracked_path",
                     details={"card_id": src_card.id, "dest_epic": dest_ep.name},
                 )
+        else:
+            dest_policy = cns_privacy.load_privacy_policy(root)
+            dest_streams = cns_privacy._load_all_configured_streams(root)
+            dest_is_priv_ep = cns_privacy.is_epic_in_private_stream(
+                root, dest_ep.root, policy=dest_policy, configured_streams=dest_streams
+            )
+            dest_owning = cns_privacy._resolve_stream_for_epic(dest_ep.root, root, dest_streams)
+            dest_owning_sid = str((dest_owning or {}).get("id") or "").strip() or None
+            dest_explicit_cat = str((dest_owning or {}).get("category") or "").strip() or None
+            dest_owning_cat = dest_explicit_cat or cns_privacy._infer_epic_category(
+                dest_ep.root.name, cns_privacy._rel_posix(dest_ep.root, root)
+            )
+            dest_owning_stype = str(
+                (dest_owning or {}).get("stream_type")
+                or (dest_owning or {}).get("type")
+                or (dest_owning or {}).get("kind")
+                or ""
+            ).strip() or None
+            matches_dest_policy = cns_privacy.card_matches_private_policy(
+                visibility=eff_vis,
+                stream_id=dest_owning_sid,
+                stream_category=dest_owning_cat,
+                stream_type=dest_owning_stype,
+                tags=eff_tags,
+                policy=dest_policy,
+                repo_root=root,
+            )
+            if matches_dest_policy and not dest_is_priv_ep:
+                raise cns_privacy.PrivacyPolicyError(
+                    f"Privacy guardrail blocked promoting private intake card {src_card.id} into tracked epic {dest_ep.name}",
+                    decision="block_private_in_tracked_path",
+                    details={"card_id": src_card.id, "dest_epic": dest_ep.name},
+                )
 
         extra_meta: dict[str, Any] = {
             "promoted_from": src_card.id,
@@ -3670,6 +3715,33 @@ def route_intake_card(
                         decision="block_private_in_tracked_path",
                         details={"card_id": src_card.id, "stream": dest_sid},
                     )
+            else:
+                dest_policy = cns_privacy.load_privacy_policy(root)
+                dest_is_priv_stream = bool(dest_stream.get("private", False)) or cns_privacy.is_epic_in_private_stream(
+                    root, dest_ep.root, policy=dest_policy
+                )
+                dest_cat = str(dest_stream.get("category") or "").strip() or None
+                dest_stype = str(
+                    dest_stream.get("stream_type")
+                    or dest_stream.get("type")
+                    or dest_stream.get("kind")
+                    or ""
+                ).strip() or None
+                matches_dest_policy = cns_privacy.card_matches_private_policy(
+                    visibility=eff_vis,
+                    stream_id=dest_sid,
+                    stream_category=dest_cat,
+                    stream_type=dest_stype,
+                    tags=eff_tags,
+                    policy=dest_policy,
+                    repo_root=root,
+                )
+                if matches_dest_policy and not dest_is_priv_stream:
+                    raise cns_privacy.PrivacyPolicyError(
+                        f"Privacy guardrail blocked routing private card {src_card.id} to tracked stream {dest_sid}",
+                        decision="block_private_in_tracked_path",
+                        details={"card_id": src_card.id, "stream": dest_sid},
+                    )
 
             extra_meta: dict[str, Any] = {
                 "routed_from": src_card.id,
@@ -3815,10 +3887,11 @@ def route_intake_card(
             sort_keys=False,
             allow_unicode=True,
         ).strip()
-        mode = 0o600 if eff_vis == "private" or target_is_private_stream else None
+        is_priv_write = eff_vis == "private" or target_is_private_stream or matches_policy
+        mode = 0o600 if is_priv_write else None
         eff_scope = (
             cs.SCOPE_LOCAL_PRIVATE
-            if (eff_vis == "private" or target_is_private_stream)
+            if is_priv_write
             else cs.SCOPE_PUBLIC if eff_vis == "public" else cs.SCOPE_REPO_PRIVATE
         )
         _spi_write_text(

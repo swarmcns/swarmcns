@@ -1039,6 +1039,11 @@ def run_bulk_card_operation(
     epics_scanned = 0
     plans_by_epic: dict[Path, tuple[Any, list[dict[str, Any]]]] = {}
 
+    try:
+        import streams as _cns_streams
+    except ImportError:
+        from . import streams as _cns_streams
+
     for ep in target_epics:
         ep_is_priv = cns_backlog._is_epic_in_private_partition(
             ep,
@@ -1047,6 +1052,19 @@ def run_bulk_card_operation(
             configured_streams=configured_streams,
         )
         if ep_is_priv and not include_private:
+            skipped_private_count += 1
+            continue
+        ep_meta = cns_backlog._read_epic_meta_dict(ep, em) if not is_non_posix else {}
+        ep_scope = _cns_streams._derive_item_scope_id(
+            explicit_scope=ep_meta.get("scope_id"),
+            visibility=ep_meta.get("visibility"),
+            is_private=bool(
+                ep_is_priv
+                or ep_meta.get("private") is True
+                or ep_meta.get("is_private") is True
+            ),
+        )
+        if not eff_viewer.can_see(ep_scope):
             skipped_private_count += 1
             continue
 
@@ -1125,6 +1143,25 @@ def run_bulk_card_operation(
                 policy=policy,
                 repo_root=root,
             )
+            c_meta = card.meta if isinstance(getattr(card, "meta", None), dict) else {}
+            derived_scope = _cns_streams._derive_item_scope_id(
+                explicit_scope=c_scope or None,
+                visibility=card.opt("visibility"),
+                is_private=bool(
+                    c_is_priv
+                    or c_meta.get("private") is True
+                    or c_meta.get("is_private") is True
+                ),
+            )
+            if not c_scope and derived_scope == cs.SCOPE_PUBLIC and ep_scope != cs.SCOPE_PUBLIC:
+                derived_scope = ep_scope
+            try:
+                if not eff_viewer.can_see(cs.validate_scope_id(derived_scope)):
+                    skipped_private_count += 1
+                    continue
+            except ValueError:
+                skipped_private_count += 1
+                continue
             if c_is_priv and not include_private:
                 skipped_private_count += 1
                 continue

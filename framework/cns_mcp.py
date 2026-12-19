@@ -4480,7 +4480,7 @@ def _tool_usage_record(server: "EosMcpServer", args: dict[str, Any]) -> dict[str
     try:
         cfg = epic_mod._effective_repo_config(server.repo_root)
         actor_name = str(cns_config.resolve_local_identity(server.repo_root, cfg).get("handle") or "").strip()
-    except cns_config.SwarmCNSConfigError:
+    except (cns_config.SwarmCNSConfigError, PermissionError):
         actor_name = ""
     raw_card = str(args.get("card_id") or "").strip()
     epic_arg = str(args.get("epic") or "").strip() or None
@@ -6468,15 +6468,26 @@ def _tool_worktree_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[
         eff_wt_excl = _resolve_binary_exclude_private(
             server, args, eff_viewer=eff_viewer, multi_user=sec_ctx["multi_user"]
         )
+        bound_scope = str(bound_meta.get("scope_id") or "").strip() if bound_meta else ""
         gate = evaluate_mcp_resource_gate(
             profile_allows_private_opt_in=profile_allows_private,
             is_multi_user=sec_ctx["multi_user"],
             is_private_stream=is_priv_wt,
             exclude_private_requested=eff_wt_excl,
             viewer=eff_viewer,
-            item_scope=(str(bound_meta.get("scope_id") or "").strip() if bound_meta else None),
+            item_scope=(bound_scope or None),
         )
         filter_priv = gate == "filter_private"
+        if bound_scope and bound_scope.lower() not in ("public", "repo_private", "local_private"):
+            try:
+                can_see_bound = bool(eff_viewer.can_see(bound_scope))
+            except ValueError:
+                can_see_bound = False
+            if filter_priv or not can_see_bound:
+                raise cns_privacy.PrivacyPolicyError(
+                    f"Access to isolated-scope worktree status is blocked under MCP profile={server.profile!r}"
+                    + (" in multi_user mode." if sec_ctx["multi_user"] else ".")
+                )
         if bound_meta is not None:
             if filter_priv:
                 chk["bound_card"] = {
@@ -6499,6 +6510,19 @@ def _tool_worktree_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[
     if card_id_out is not None:
         chk["card_id"] = card_id_out
     if filter_priv:
+        primary_root_wt = cns_worktree.resolve_primary_repo_root(server.repo_root).resolve()
+        wt_path_raw = str(chk.get("worktree") or validated_wt or "")
+        try:
+            is_primary_wt = bool(chk.get("is_primary")) or (
+                bool(wt_path_raw) and Path(wt_path_raw).expanduser().resolve() == primary_root_wt
+            )
+        except OSError:
+            is_primary_wt = bool(chk.get("is_primary"))
+        if not is_primary_wt:
+            chk["worktree"] = "[redacted]"
+            chk["head_sha"] = None
+            if isinstance(chk.get("merge"), dict) and "head_sha" in chk["merge"]:
+                chk["merge"] = {**chk["merge"], "head_sha": None}
         if chk.get("branch"):
             chk["branch"] = "[redacted]"
         priv_extra_terms: tuple[str, ...] = ()

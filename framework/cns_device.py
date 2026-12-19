@@ -587,9 +587,9 @@ def save_device_profile(profile: dict[str, Any], path: Path | None = None) -> Pa
 
 
 def _read_json_dict(path: Path) -> dict[str, Any] | None:
-    if not path.is_file():
-        return None
     try:
+        if not path.is_file():
+            return None
         raw = path.read_text(encoding="utf-8")
         data = json.loads(raw)
     except (OSError, json.JSONDecodeError, UnicodeDecodeError):
