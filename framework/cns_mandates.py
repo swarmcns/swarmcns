@@ -1949,11 +1949,15 @@ def load_effective_governance(
     errors: list[str] = []
     warnings: list[str] = []
 
-    # Layer 1: Master policy (~/.eos/master_policy.yaml)
+    # Layer 1: Master policy (~/.cns/master_policy.yaml)
     master_raw: dict[str, Any] = {}
     if master_policy is not None:
         master_raw = dict(master_policy) if isinstance(master_policy, dict) else {}
     else:
+        is_default_global_mp = (
+            master_policy_path is None
+            and not cns_config.get_env("CNS_MASTER_POLICY_PATH", "EOS_MASTER_POLICY_PATH").strip()
+        )
         try:
             if os.path.islink(str(raw_mp.parent)) or raw_mp.parent.is_symlink():
                 raise MandateError(f"Refusing symlinked global EOS directory: {raw_mp.parent}")
@@ -1961,8 +1965,19 @@ def load_effective_governance(
                 raise MandateError(f"Refusing symlinked master_policy.yaml: {raw_mp}")
             if raw_mp.exists():
                 master_raw = _load_yaml_mapping_strict(raw_mp)
+        except PermissionError:
+            if not is_default_global_mp:
+                raise
+            master_raw = {}
+        except OSError:
+            if not is_default_global_mp:
+                raise
+            master_raw = {}
         except MandateError as exc:
-            errors.append(str(exc))
+            if is_default_global_mp and isinstance(exc.__cause__, PermissionError):
+                master_raw = {}
+            else:
+                errors.append(str(exc))
 
     # Layer 0.5: Default EOS AI Constitution + optional human eos/constitution.yaml
     constitution, const_errs = _load_constitution_layer(root, master_raw)

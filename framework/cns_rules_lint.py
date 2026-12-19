@@ -242,7 +242,11 @@ def _discover_global_rule_files(
     *,
     skipped: list[str] | None = None,
 ) -> list[Path]:
-    home = (home_dir or Path.home()).expanduser().resolve()
+    raw_home = (home_dir or Path.home()).expanduser()
+    try:
+        home = raw_home.resolve()
+    except OSError:
+        home = raw_home
     candidates: list[Path] = []
     for single in (
         home / ".claude" / "CLAUDE.md",

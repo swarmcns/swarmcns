@@ -3715,7 +3715,10 @@ def _expand_home_skill_dirs() -> list[tuple[Path, Path]]:
             for seg in parts:
                 next_dirs: list[Path] = []
                 for cur in cur_dirs:
-                    if os.path.islink(str(cur)) or cur.is_symlink() or not cur.is_dir():
+                    try:
+                        if os.path.islink(str(cur)) or cur.is_symlink() or not cur.is_dir():
+                            continue
+                    except OSError:
                         continue
                     if _has_symlink_component(home_raw, cur):
                         continue
@@ -3731,8 +3734,11 @@ def _expand_home_skill_dirs() -> list[tuple[Path, Path]]:
                             continue
                     else:
                         nxt = cur / seg
-                        if not os.path.islink(str(nxt)) and not nxt.is_symlink() and nxt.is_dir():
-                            next_dirs.append(nxt)
+                        try:
+                            if not os.path.islink(str(nxt)) and not nxt.is_symlink() and nxt.is_dir():
+                                next_dirs.append(nxt)
+                        except OSError:
+                            continue
                 cur_dirs = next_dirs
             for d in cur_dirs:
                 try:
@@ -3744,7 +3750,11 @@ def _expand_home_skill_dirs() -> list[tuple[Path, Path]]:
                     continue
         else:
             cand = home_raw / rel
-            if not os.path.islink(str(cand)) and not cand.is_symlink() and cand.is_dir():
+            try:
+                cand_ok = not os.path.islink(str(cand)) and not cand.is_symlink() and cand.is_dir()
+            except OSError:
+                cand_ok = False
+            if cand_ok:
                 try:
                     rc = cand.resolve()
                     if rc.is_relative_to(home_res) and not _has_symlink_component(home_raw, cand) and rc not in seen:

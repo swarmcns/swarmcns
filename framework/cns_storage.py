@@ -1463,6 +1463,15 @@ class StoreRegistry:
                     mount_path = Path(raw_path.strip()).expanduser()
                     if not mount_path.is_absolute():
                         mount_path = root / mount_path
+                    if mid != DEFAULT_MOUNT:
+                        try:
+                            same_as_root = mount_path.expanduser().resolve() == root.expanduser().resolve()
+                        except OSError:
+                            same_as_root = False
+                        if same_as_root:
+                            raise StorageError(
+                                f"git_plain mount {mid!r} cannot alias the default repository root: {mount_path}"
+                            )
                 elif mid != DEFAULT_MOUNT:
                     raise StorageError(f"git_plain mount {mid!r} requires a non-empty 'path'")
                 else:

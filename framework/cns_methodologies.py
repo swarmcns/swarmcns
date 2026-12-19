@@ -632,7 +632,10 @@ def _expand_skill_root_patterns(
     )
     resolved_repo = repo_root.resolve()
     home_raw = Path.home()
-    home_resolved = home_raw.resolve()
+    try:
+        home_resolved: Path | None = home_raw.resolve()
+    except OSError:
+        home_resolved = None
 
     results: list[tuple[Path, Path, str]] = []
     seen_resolved: set[Path] = set()
@@ -662,7 +665,7 @@ def _expand_skill_root_patterns(
 
         is_home_pattern = raw_str == "~" or raw_str.startswith("~/") or raw_str.startswith("~\\")
         if is_home_pattern:
-            if not include_user_homes:
+            if not include_user_homes or home_resolved is None:
                 continue
             rel_from_home = raw_str[2:] if len(raw_str) > 2 else ""
             norm_rel = _normalize_rel_path(rel_from_home)
@@ -673,7 +676,10 @@ def _expand_skill_root_patterns(
                 for seg in parts:
                     next_dirs: list[Path] = []
                     for cur in cur_dirs:
-                        if os.path.islink(str(cur)) or cur.is_symlink() or not cur.is_dir():
+                        try:
+                            if os.path.islink(str(cur)) or cur.is_symlink() or not cur.is_dir():
+                                continue
+                        except OSError:
                             continue
                         if not _is_safe_path_under_base(home_raw, cur):
                             continue
@@ -689,12 +695,18 @@ def _expand_skill_root_patterns(
                                 continue
                         else:
                             nxt = cur / seg
-                            if not os.path.islink(str(nxt)) and not nxt.is_symlink() and nxt.is_dir():
-                                next_dirs.append(nxt)
+                            try:
+                                if not os.path.islink(str(nxt)) and not nxt.is_symlink() and nxt.is_dir():
+                                    next_dirs.append(nxt)
+                            except OSError:
+                                continue
                     cur_dirs = next_dirs
                 for d in cur_dirs:
-                    if d.resolve().is_relative_to(home_resolved):
-                        _add_candidate(home_raw, d, "user_home")
+                    try:
+                        if d.resolve().is_relative_to(home_resolved):
+                            _add_candidate(home_raw, d, "user_home")
+                    except OSError:
+                        continue
             else:
                 cand = home_raw / norm_rel if norm_rel else home_raw
                 _add_candidate(home_raw, cand, "user_home")

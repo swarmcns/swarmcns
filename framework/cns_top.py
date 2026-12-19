@@ -1283,12 +1283,24 @@ def discover_portfolio_repos(
 
     if global_home is not None:
         gh = Path(global_home).expanduser().resolve()
-        eff_home = gh / ".eos" if (gh / ".eos").exists() and not (gh / ".cns").exists() else gh / ".cns"
+        try:
+            use_legacy = (gh / ".eos").exists() and not (gh / ".cns").exists()
+        except OSError:
+            use_legacy = False
+        eff_home = gh / ".eos" if use_legacy else gh / ".cns"
     else:
         eff_home = cns_config.global_home_dir() if hasattr(cns_config, "global_home_dir") else cns_trust.global_eos_home()
-    if eff_home.is_dir() and not eff_home.is_symlink():
+    try:
+        eff_home_ok = eff_home.is_dir() and not eff_home.is_symlink()
+    except OSError:
+        eff_home_ok = False
+    if eff_home_ok:
         repos_json = eff_home / "repos.json"
-        if repos_json.is_file() and not repos_json.is_symlink():
+        try:
+            repos_json_ok = repos_json.is_file() and not repos_json.is_symlink()
+        except OSError:
+            repos_json_ok = False
+        if repos_json_ok:
             try:
                 loaded_json = json.loads(repos_json.read_text(encoding="utf-8"))
                 for p in _extract_registry_paths(loaded_json, eff_home):
@@ -1298,7 +1310,11 @@ def discover_portfolio_repos(
 
         for yaml_name in ("portfolio.yaml", "portfolio.yml"):
             pf_yaml = eff_home / yaml_name
-            if pf_yaml.is_file() and not pf_yaml.is_symlink():
+            try:
+                pf_yaml_ok = pf_yaml.is_file() and not pf_yaml.is_symlink()
+            except OSError:
+                pf_yaml_ok = False
+            if pf_yaml_ok:
                 try:
                     loaded_yaml = cns_config.yaml_safe_load(pf_yaml.read_text(encoding="utf-8"))
                     for p in _extract_registry_paths(loaded_yaml, eff_home):

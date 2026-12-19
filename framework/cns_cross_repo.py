@@ -401,11 +401,25 @@ def load_user_repo_registry(
     else:
         if global_home is not None:
             gh_raw = Path(global_home).expanduser()
-            eff_home = gh_raw / ".cns" if (gh_raw / ".cns").exists() or not (gh_raw / ".eos").exists() else gh_raw / ".eos"
+            try:
+                use_cns = (gh_raw / ".cns").exists() or not (gh_raw / ".eos").exists()
+            except OSError:
+                use_cns = True
+            eff_home = gh_raw / ".cns" if use_cns else gh_raw / ".eos"
         else:
             eff_home = cns_config.global_home_dir() if hasattr(cns_config, "global_home_dir") else cns_trust.global_eos_home()
         home_sym_err = _validate_symlink_free(eff_home)
         if home_sym_err:
+            if global_home is None and home_sym_err.startswith("Unable to inspect path "):
+                return {
+                    "ok": True,
+                    "repos": {},
+                    "rejected": {},
+                    "sources": [],
+                    "warnings": [],
+                    "errors": [],
+                    "permission_ok": True,
+                }
             return {
                 "ok": False,
                 "repos": {},
@@ -417,8 +431,11 @@ def load_user_repo_registry(
             }
         for name in ("repos.json", "portfolio.yaml", "portfolio.yml"):
             cand = eff_home / name
-            if cand.is_symlink() or cand.exists():
-                candidates.append(cand)
+            try:
+                if cand.is_symlink() or cand.exists():
+                    candidates.append(cand)
+            except OSError:
+                continue
 
     repos: dict[str, Path] = {}
     rejected: dict[str, str] = {}

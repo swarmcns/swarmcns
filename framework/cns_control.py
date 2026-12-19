@@ -6093,35 +6093,44 @@ def _resolve_transcript_file(session_tool: str, session_id: str) -> Path | None:
         return None
     tool = session_tool.strip().lower()
     if tool == "antigravity":
-        base = Path(
-            cns_config.get_env("CNS_ANTIGRAVITY_BRAIN_DIR", "EOS_ANTIGRAVITY_BRAIN_DIR")
-            or (Path.home() / ".gemini" / "antigravity" / "brain")
-        ).expanduser().resolve()
-        candidate = (base / session_id / ".system_generated" / "logs" / "transcript.jsonl").resolve()
-        if str(candidate).startswith(str(base) + os.sep) and candidate.is_file():
-            return candidate
+        try:
+            base = Path(
+                cns_config.get_env("CNS_ANTIGRAVITY_BRAIN_DIR", "EOS_ANTIGRAVITY_BRAIN_DIR")
+                or (Path.home() / ".gemini" / "antigravity" / "brain")
+            ).expanduser().resolve()
+            candidate = (base / session_id / ".system_generated" / "logs" / "transcript.jsonl").resolve()
+            if str(candidate).startswith(str(base) + os.sep) and candidate.is_file():
+                return candidate
+        except OSError:
+            return None
         return None
     if tool in ("claude-code", "claude"):
-        base = Path(
-            cns_config.get_env("CNS_CLAUDE_PROJECTS_DIR", "EOS_CLAUDE_PROJECTS_DIR")
-            or (Path.home() / ".claude" / "projects")
-        ).expanduser().resolve()
-        if base.is_dir():
-            for match in base.glob(f"*/{session_id}.jsonl"):
-                resolved = match.resolve()
-                if str(resolved).startswith(str(base) + os.sep) and resolved.is_file():
-                    return resolved
+        try:
+            base = Path(
+                cns_config.get_env("CNS_CLAUDE_PROJECTS_DIR", "EOS_CLAUDE_PROJECTS_DIR")
+                or (Path.home() / ".claude" / "projects")
+            ).expanduser().resolve()
+            if base.is_dir():
+                for match in base.glob(f"*/{session_id}.jsonl"):
+                    resolved = match.resolve()
+                    if str(resolved).startswith(str(base) + os.sep) and resolved.is_file():
+                        return resolved
+        except OSError:
+            return None
         return None
     if tool == "codex":
-        base = Path(
-            cns_config.get_env("CNS_CODEX_SESSIONS_DIR", "EOS_CODEX_SESSIONS_DIR")
-            or (Path.home() / ".codex" / "sessions")
-        ).expanduser().resolve()
-        if base.is_dir():
-            for match in base.rglob(f"*{session_id}*.jsonl"):
-                resolved = match.resolve()
-                if str(resolved).startswith(str(base) + os.sep) and resolved.is_file():
-                    return resolved
+        try:
+            base = Path(
+                cns_config.get_env("CNS_CODEX_SESSIONS_DIR", "EOS_CODEX_SESSIONS_DIR")
+                or (Path.home() / ".codex" / "sessions")
+            ).expanduser().resolve()
+            if base.is_dir():
+                for match in base.rglob(f"*{session_id}*.jsonl"):
+                    resolved = match.resolve()
+                    if str(resolved).startswith(str(base) + os.sep) and resolved.is_file():
+                        return resolved
+        except OSError:
+            return None
         return None
     return None
 

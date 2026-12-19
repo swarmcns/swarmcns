@@ -7662,16 +7662,45 @@ def _normalize_single_storage_mount(
     if not raw_backend or ".." in raw_backend or not _STORAGE_MOUNT_ID_RE.fullmatch(raw_backend):
         raise SwarmCNSConfigError(f"Invalid backend for storage mount {clean_id!r}: {raw_backend!r}")
     raw_path = raw_spec.get("path")
+    if raw_path is None and raw_backend == "git_plain" and "root" in raw_spec:
+        raw_path = raw_spec.get("root")
     resolved_path: str | None = None
     if raw_path is not None:
         if not isinstance(raw_path, str) or not raw_path.strip():
             raise SwarmCNSConfigError(f"storage.mounts.{clean_id}.path must be a non-empty string")
-        p = Path(raw_path.strip()).expanduser()
+        clean_path = raw_path.strip()
+        p = Path(clean_path).expanduser()
+        if raw_backend == "git_plain" and not p.is_absolute() and not p.parts:
+            raise SwarmCNSConfigError(
+                f"storage.mounts.{clean_id}.path cannot resolve to the default repository root"
+            )
         if not p.is_absolute() and repo_root is not None:
-            p = repo_root.expanduser().resolve() / p
+            repo_res = repo_root.expanduser().resolve()
+            p = repo_res / p
+            if raw_backend == "git_plain":
+                try:
+                    same_as_root = p.resolve() == repo_res
+                except OSError:
+                    same_as_root = False
+                if same_as_root:
+                    raise SwarmCNSConfigError(
+                        f"storage.mounts.{clean_id}.path cannot resolve to the default repository root"
+                    )
+        elif raw_backend == "git_plain" and repo_root is not None:
+            repo_res = repo_root.expanduser().resolve()
+            try:
+                same_as_root = p.resolve() == repo_res
+            except OSError:
+                same_as_root = False
+            if same_as_root:
+                raise SwarmCNSConfigError(
+                    f"storage.mounts.{clean_id}.path cannot resolve to the default repository root"
+                )
         resolved_path = str(p)
     elif raw_backend == "companion_git":
         raise SwarmCNSConfigError(f"storage.mounts.{clean_id}.path is required for companion_git mounts")
+    elif raw_backend == "git_plain":
+        raise SwarmCNSConfigError(f"storage.mounts.{clean_id}.path (or root) is required for git_plain mounts")
 
     if "default_scope" in raw_spec and raw_spec["default_scope"] is not None:
         if not isinstance(raw_spec["default_scope"], str):

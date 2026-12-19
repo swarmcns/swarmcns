@@ -315,11 +315,17 @@ def load_webhooks_config(
                     selected_path = None
         if selected_path is None:
             global_cand_raw = user_webhooks_path()
-            if global_cand_raw.is_symlink() or global_cand_raw.exists():
-                selected_path = assert_local_only_config_path(global_cand_raw, repo_root=repo_root)
-                if selected_path.is_file():
-                    source = "user_global"
-                else:
+            try:
+                global_present = global_cand_raw.is_symlink() or global_cand_raw.exists()
+            except OSError:
+                global_present = False
+            if global_present:
+                try:
+                    cand_checked = assert_local_only_config_path(global_cand_raw, repo_root=repo_root)
+                    if cand_checked.is_file():
+                        selected_path = cand_checked
+                        source = "user_global"
+                except OSError:
                     selected_path = None
 
     if selected_path is None:
@@ -328,6 +334,10 @@ def load_webhooks_config(
     try:
         raw_text = selected_path.read_text(encoding="utf-8")
         loaded = cns_config.yaml_safe_load(raw_text)
+    except PermissionError as exc:
+        if source == "user_global" and config_path is None:
+            return _default_config(source="none", config_path=None)
+        raise WebhookConfigError(f"Failed to read webhook config {selected_path}: {exc}") from exc
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         raise WebhookConfigError(f"Failed to read webhook config {selected_path}: {exc}") from exc
 

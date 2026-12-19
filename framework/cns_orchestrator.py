@@ -691,8 +691,13 @@ def _effective_policy_impl(
         master_src = "<inline>"
     else:
         mp_path = Path(master_policy_path).expanduser().resolve() if master_policy_path else cns_config.master_policy_path()
-        master_raw = cns_config.load_master_policy(mp_path)
-        master_src = str(mp_path) if mp_path.is_file() else ""
+        master_raw = cns_config.load_master_policy(mp_path if master_policy_path else None)
+        try:
+            master_src = str(mp_path) if mp_path.is_file() else ""
+        except PermissionError:
+            if master_policy_path:
+                raise
+            master_src = ""
 
     parent_repo_resolved = _resolve_parent_repo_path(root, proj_orch.get("parent_repo"))
     parent_meta: dict[str, Any] | None = None

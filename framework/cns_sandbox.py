@@ -282,8 +282,13 @@ def build_docker_run_args(
                     )
 
     trusted_dir = cns_trust.global_eos_home() / "trusted"
-    if trusted_dir.is_dir() and not trusted_dir.is_symlink():
-        trusted_resolved = str(trusted_dir.resolve())
+    try:
+        trusted_ok = trusted_dir.is_dir() and not trusted_dir.is_symlink()
+        trusted_resolved = str(trusted_dir.resolve()) if trusted_ok else None
+    except OSError:
+        trusted_ok = False
+        trusted_resolved = None
+    if trusted_ok and trusted_resolved is not None:
         _reject_unsafe_chars(trusted_resolved, "trusted_dir")
         args.extend(
             [
@@ -603,6 +608,10 @@ def sandbox_status(repo_root: Path | str) -> dict[str, Any]:
     policy = cns_trust.load_local_trust_policy(resolved_root)
     trusted_dir = cns_trust.global_eos_home() / "trusted"
 
+    try:
+        trusted_runtime_path = str(trusted_dir.resolve()) if trusted_dir.is_dir() else None
+    except OSError:
+        trusted_runtime_path = None
     return {
         "repo_root": str(resolved_root),
         "image": SANDBOX_IMAGE,
@@ -618,7 +627,7 @@ def sandbox_status(repo_root: Path | str) -> dict[str, Any]:
             (resolved_root / local_name / "devcontainer" / "devcontainer.json").is_file()
             for local_name in (".cns-local", ".eos-local")
         ),
-        "trusted_runtime_path": str(trusted_dir.resolve()) if trusted_dir.is_dir() else None,
+        "trusted_runtime_path": trusted_runtime_path,
     }
 
 
