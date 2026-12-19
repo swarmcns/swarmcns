@@ -2428,9 +2428,17 @@ def render_launchd_plist(
             global_eos = Path.home() / ".eos" / "bin" / "eos"
             which_mg = shutil.which("cns")
             which_eos = shutil.which("eos")
-            if global_mg.is_file() and not _is_ephemeral_path(str(global_mg)):
+            try:
+                mg_is_file = global_mg.is_file()
+            except OSError:
+                mg_is_file = False
+            try:
+                eos_is_file = global_eos.is_file()
+            except OSError:
+                eos_is_file = False
+            if mg_is_file and not _is_ephemeral_path(str(global_mg)):
                 cmd_prefix = [str(global_mg)]
-            elif global_eos.is_file() and not _is_ephemeral_path(str(global_eos)):
+            elif eos_is_file and not _is_ephemeral_path(str(global_eos)):
                 cmd_prefix = [str(global_eos)]
             elif which_mg and not _is_ephemeral_path(which_mg):
                 cmd_prefix = [which_mg]

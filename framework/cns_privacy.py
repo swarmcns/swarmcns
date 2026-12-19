@@ -530,12 +530,22 @@ def _global_eos_dir() -> Path:
         raw = os.environ.get(env_key, "").strip()
         if raw:
             return Path(raw).expanduser().resolve()
-    cand_new = (Path.home() / ".cns").resolve()
-    if cand_new.exists():
+    raw_new = Path.home() / ".cns"
+    try:
+        cand_new = raw_new.resolve()
+    except PermissionError:
+        return raw_new
+    try:
+        if cand_new.exists():
+            return cand_new
+    except PermissionError:
         return cand_new
-    cand_old = (Path.home() / ".eos").resolve()
-    if cand_old.exists():
-        return cand_old
+    try:
+        cand_old = (Path.home() / ".eos").resolve()
+        if cand_old.exists():
+            return cand_old
+    except PermissionError:
+        return cand_new
     return cand_new
 
 

@@ -970,12 +970,22 @@ def _global_settings_path() -> Path:
     )
     if env_home:
         return (Path(env_home).expanduser().resolve() / "settings.json").resolve()
-    cand_new = (Path.home() / ".cns" / "settings.json").resolve()
-    if cand_new.exists():
+    raw_new = Path.home() / ".cns" / "settings.json"
+    try:
+        cand_new = raw_new.resolve()
+    except PermissionError:
+        return raw_new
+    try:
+        if cand_new.exists():
+            return cand_new
+    except PermissionError:
         return cand_new
-    cand_old = (Path.home() / ".eos" / "settings.json").resolve()
-    if cand_old.exists():
-        return cand_old
+    try:
+        cand_old = (Path.home() / ".eos" / "settings.json").resolve()
+        if cand_old.exists():
+            return cand_old
+    except PermissionError:
+        return cand_new
     return cand_new
 
 
@@ -1320,7 +1330,12 @@ def load_effective_models_config(
     legacy_repo_path = _legacy_repo_chat_settings_path(primary_root)
     models_path = models_config_path(primary_root)
 
-    global_raw = _read_json_mapping_safe(global_path) if global_path.exists() else {}
+    try:
+        global_raw = _read_json_mapping_safe(global_path) if global_path.exists() else {}
+    except (PermissionError, LlmRouterConfigError) as exc:
+        if isinstance(exc, LlmRouterConfigError) and not isinstance(exc.__cause__, PermissionError):
+            raise
+        global_raw = {}
     legacy_repo_raw = _read_json_mapping_safe(legacy_repo_path) if legacy_repo_path.exists() else {}
     repo_models_raw = _read_json_mapping_safe(models_path) if models_path.exists() else {}
 

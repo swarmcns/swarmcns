@@ -92,12 +92,22 @@ def _global_settings_path() -> Path:
     )
     if env_home:
         return (Path(env_home).expanduser().resolve() / "settings.json").resolve()
-    cand_new = (Path.home() / ".cns" / "settings.json").resolve()
-    if cand_new.exists():
+    raw_new = Path.home() / ".cns" / "settings.json"
+    try:
+        cand_new = raw_new.resolve()
+    except PermissionError:
+        return raw_new
+    try:
+        if cand_new.exists():
+            return cand_new
+    except PermissionError:
         return cand_new
-    cand_old = (Path.home() / ".eos" / "settings.json").resolve()
-    if cand_old.exists():
-        return cand_old
+    try:
+        cand_old = (Path.home() / ".eos" / "settings.json").resolve()
+        if cand_old.exists():
+            return cand_old
+    except PermissionError:
+        return cand_new
     return cand_new
 
 
@@ -169,9 +179,9 @@ def chat_lock(repo_root: Path | str) -> contextlib.AbstractContextManager[Path]:
 
 
 def _read_json_file(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
     try:
+        if not path.is_file():
+            return {}
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}

@@ -616,11 +616,17 @@ def _raw_master_policy_path() -> Path:
     if global_home:
         return Path(global_home).expanduser() / "master_policy.yaml"
     cand_new = Path.home() / ".cns" / "master_policy.yaml"
-    if cand_new.exists() or cand_new.is_symlink():
+    try:
+        if cand_new.exists() or cand_new.is_symlink():
+            return cand_new
+    except PermissionError:
         return cand_new
     cand_old = Path.home() / ".eos" / "master_policy.yaml"
-    if cand_old.exists() or cand_old.is_symlink():
-        return cand_old
+    try:
+        if cand_old.exists() or cand_old.is_symlink():
+            return cand_old
+    except PermissionError:
+        return cand_new
     return cand_new
 
 
@@ -638,13 +644,28 @@ def _resolve_master_policy_safe(master_policy: Mapping[str, Any] | None) -> dict
     else:
         check_dirs.extend([Path.home() / ".cns", Path.home() / ".eos"])
     for cand in check_dirs:
-        if os.path.islink(str(cand)) or cand.is_symlink():
+        try:
+            cand_sym = os.path.islink(str(cand)) or cand.is_symlink()
+        except PermissionError:
+            cand_sym = False
+        if cand_sym:
             raise FactorySymlinkError(f"Refusing symlinked Master Policy directory at {cand}")
-    if os.path.islink(str(raw_mp)) or raw_mp.is_symlink():
+    try:
+        raw_sym = os.path.islink(str(raw_mp)) or raw_mp.is_symlink()
+    except PermissionError:
+        raw_sym = False
+    if raw_sym:
         raise FactorySymlinkError(f"Refusing symlinked Master Policy at {raw_mp}")
-    if not raw_mp.exists():
+    try:
+        mp_exists = raw_mp.exists()
+    except PermissionError:
         return {}
-    raw_text = _read_text_nofollow(raw_mp, label="master_policy.yaml")
+    if not mp_exists:
+        return {}
+    try:
+        raw_text = _read_text_nofollow(raw_mp, label="master_policy.yaml")
+    except PermissionError:
+        return {}
     if not raw_text.strip():
         return {}
     loaded = yaml.safe_load(raw_text)

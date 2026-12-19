@@ -1045,8 +1045,12 @@ def _scan_installed_ide_plugins(
     installed: list[dict[str, Any]] = []
 
     ag_dir = eff_home / ".gemini" / "config" / "plugins" / "cns"
-    if not ag_dir.exists() and (eff_home / ".gemini" / "config" / "plugins" / "eos").exists():
-        ag_dir = eff_home / ".gemini" / "config" / "plugins" / "eos"
+    try:
+        if not ag_dir.exists() and (eff_home / ".gemini" / "config" / "plugins" / "eos").exists():
+            ag_dir = eff_home / ".gemini" / "config" / "plugins" / "eos"
+    except OSError as exc:
+        if skipped is not None:
+            skipped.append(f"{ag_dir} ({type(exc).__name__})")
     ag_manifest = ag_dir / "plugin.json"
     has_ag_manifest, ag_ver = _read_stamp_version(ag_manifest)
     if has_ag_manifest:
@@ -5128,7 +5132,13 @@ def run_doctor(
             eff_trusted = cns_trust.trusted_manifest_default_path()
     else:
         eff_trusted = None
-    if eff_trusted is not None and not eff_trusted.is_symlink() and eff_trusted.is_file():
+    try:
+        eff_trusted_readable = (
+            eff_trusted is not None and not eff_trusted.is_symlink() and eff_trusted.is_file()
+        )
+    except PermissionError:
+        eff_trusted_readable = False
+    if eff_trusted_readable and eff_trusted is not None:
         try:
             ref_manifest = json.loads(eff_trusted.read_text(encoding="utf-8"))
             ref_ver = str(ref_manifest.get("cns_version") or "").strip()

@@ -825,31 +825,42 @@ def _raw_master_policy_path() -> Path:
     if global_home:
         return Path(global_home).expanduser() / "master_policy.yaml"
     cand_new = Path.home() / ".cns" / "master_policy.yaml"
-    if cand_new.exists() or cand_new.is_symlink():
+    try:
+        if cand_new.exists() or cand_new.is_symlink():
+            return cand_new
+    except PermissionError:
         return cand_new
     cand_old = Path.home() / ".eos" / "master_policy.yaml"
-    if cand_old.exists() or cand_old.is_symlink():
-        return cand_old
+    try:
+        if cand_old.exists() or cand_old.is_symlink():
+            return cand_old
+    except PermissionError:
+        return cand_new
     return cand_new
 
 
 def _load_master_policy_for_reflex() -> dict[str, Any]:
     raw_mp = _raw_master_policy_path()
     parent = raw_mp.parent
-    if os.path.islink(str(raw_mp)) or raw_mp.is_symlink():
-        raise ReflexError(f"Refusing symlinked master_policy.yaml: {raw_mp}")
-    if parent.name in (".cns", ".cns-local", ".eos", ".eos-local") or (
-        os.environ.get("CNS_GLOBAL_HOME", "").strip()
-        or os.environ.get("EOS_GLOBAL_HOME", "").strip()
-    ):
-        if os.path.islink(str(parent)) or parent.is_symlink():
-            raise ReflexError(f"Refusing symlinked master_policy directory: {parent}")
-    if not raw_mp.exists():
+    try:
+        if os.path.islink(str(raw_mp)) or raw_mp.is_symlink():
+            raise ReflexError(f"Refusing symlinked master_policy.yaml: {raw_mp}")
+        if parent.name in (".cns", ".cns-local", ".eos", ".eos-local") or (
+            os.environ.get("CNS_GLOBAL_HOME", "").strip()
+            or os.environ.get("EOS_GLOBAL_HOME", "").strip()
+        ):
+            if os.path.islink(str(parent)) or parent.is_symlink():
+                raise ReflexError(f"Refusing symlinked master_policy directory: {parent}")
+        if not raw_mp.exists():
+            return {}
+        if not raw_mp.is_file():
+            raise ReflexError(f"master_policy.yaml is not a regular file: {raw_mp}")
+    except PermissionError:
         return {}
-    if not raw_mp.is_file():
-        raise ReflexError(f"master_policy.yaml is not a regular file: {raw_mp}")
     try:
         raw_text = _spi_read_text(raw_mp, repo_root=raw_mp.parent)
+    except PermissionError:
+        return {}
     except Exception as exc:  # noqa: BLE001
         raise ReflexError(f"Failed to read master_policy.yaml ({raw_mp}): {exc}") from exc
     if not raw_text.strip():

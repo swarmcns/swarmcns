@@ -728,11 +728,17 @@ def global_pricing_path() -> Path:
     if env_home:
         return Path(env_home).expanduser() / "pricing.json"
     cand_new = Path.home() / ".cns" / "pricing.json"
-    if cand_new.exists():
+    try:
+        if cand_new.exists():
+            return cand_new
+    except PermissionError:
         return cand_new
     cand_old = Path.home() / ".eos" / "pricing.json"
-    if cand_old.exists():
-        return cand_old
+    try:
+        if cand_old.exists():
+            return cand_old
+    except PermissionError:
+        return cand_new
     return cand_new
 
 
@@ -1003,10 +1009,21 @@ def _normalize_pricing_model_entry(raw: Any, *, origin: str) -> dict[str, Any]:
     return out_entry
 
 
-def _read_pricing_file(path: Path) -> dict[str, Any] | None:
-    if not path.is_file():
+def _read_pricing_file(path: Path, *, allow_permission_error: bool = False) -> dict[str, Any] | None:
+    try:
+        is_file = path.is_file()
+    except PermissionError:
+        if allow_permission_error:
+            return None
+        raise
+    if not is_file:
         return None
-    raw = path.read_text(encoding="utf-8")
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except PermissionError:
+        if allow_permission_error:
+            return None
+        raise
     if not raw.strip():
         return {}
     try:
@@ -1021,7 +1038,7 @@ def _read_pricing_file(path: Path) -> dict[str, Any] | None:
 def load_pricing_table(repo_root: Path | str | None = None) -> dict[str, Any]:
     """Load effective pricing table with precedence: repo local -> user global -> DEFAULT_PRICING_FALLBACK."""
     global_path = global_pricing_path()
-    global_raw = _read_pricing_file(global_path)
+    global_raw = _read_pricing_file(global_path, allow_permission_error=True)
     local_path = local_pricing_path(repo_root) if repo_root is not None else None
     local_raw = _read_pricing_file(local_path) if local_path is not None else None
 

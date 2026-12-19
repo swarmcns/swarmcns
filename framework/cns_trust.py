@@ -472,8 +472,16 @@ def global_eos_home() -> Path:
         return Path(env_home).expanduser().resolve()
     canonical = Path.home() / ".cns"
     legacy = Path.home() / ".eos"
-    if not canonical.exists() and legacy.exists():
-        return legacy
+    try:
+        if canonical.exists():
+            return canonical
+    except PermissionError:
+        return canonical
+    try:
+        if legacy.exists():
+            return legacy
+    except PermissionError:
+        return canonical
     return canonical
 
 

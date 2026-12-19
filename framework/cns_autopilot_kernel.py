@@ -563,11 +563,17 @@ def _raw_global_eos_dir() -> Path:
     if env_home:
         return Path(env_home).expanduser()
     cand_new = Path.home() / ".cns"
-    if cand_new.exists() or cand_new.is_symlink():
+    try:
+        if cand_new.exists() or cand_new.is_symlink():
+            return cand_new
+    except PermissionError:
         return cand_new
     cand_old = Path.home() / ".eos"
-    if cand_old.exists() or cand_old.is_symlink():
-        return cand_old
+    try:
+        if cand_old.exists() or cand_old.is_symlink():
+            return cand_old
+    except PermissionError:
+        return cand_new
     return cand_new
 
 
@@ -581,14 +587,32 @@ def _repo_local_dir(repo_root: Path | str) -> Path:
 
 def _ensure_safe_global_eos_dir(*, create: bool = False) -> Path:
     raw = _raw_global_eos_dir()
-    if os.path.islink(str(raw)) or raw.is_symlink():
-        raise AutopilotPolicyError(f"Refusing symlinked global EOS directory: {raw}")
-    if raw.exists():
-        if not raw.is_dir():
-            raise AutopilotPolicyError(f"Global EOS path is not a directory: {raw}")
+    try:
+        if os.path.islink(str(raw)) or raw.is_symlink():
+            raise AutopilotPolicyError(f"Refusing symlinked global EOS directory: {raw}")
+        raw_exists = raw.exists()
+    except PermissionError:
+        if create:
+            raise
+        return raw
+    if raw_exists:
+        try:
+            if not raw.is_dir():
+                raise AutopilotPolicyError(f"Global EOS path is not a directory: {raw}")
+        except PermissionError:
+            if create:
+                raise
+            return raw
     elif create:
         raw.mkdir(parents=True, exist_ok=True)
-    return raw.resolve() if raw.exists() else raw
+    if not raw_exists:
+        return raw
+    try:
+        return raw.resolve()
+    except PermissionError:
+        if create:
+            raise
+        return raw
 
 
 def _global_eos_dir() -> Path:
@@ -1349,10 +1373,14 @@ def validate_profile_name(name: str) -> str:
 
 def profile_search_dirs(repo_root: Path | str | None = None) -> tuple[Path | None, Path]:
     """Return ``(repo_local_profiles_dir, global_profiles_dir)`` without dereferencing symlinks."""
-    raw_global = _raw_global_eos_dir() / "autopilot_profiles"
-    if not (os.path.islink(str(_raw_global_eos_dir())) or _raw_global_eos_dir().is_symlink()) and _raw_global_eos_dir().exists():
-        global_dir = _raw_global_eos_dir().resolve() / "autopilot_profiles"
-    else:
+    raw_eos_dir = _raw_global_eos_dir()
+    raw_global = raw_eos_dir / "autopilot_profiles"
+    try:
+        if not (os.path.islink(str(raw_eos_dir)) or raw_eos_dir.is_symlink()) and raw_eos_dir.exists():
+            global_dir = raw_eos_dir.resolve() / "autopilot_profiles"
+        else:
+            global_dir = raw_global
+    except PermissionError:
         global_dir = raw_global
     repo_dir: Path | None = None
     if repo_root is not None:
@@ -1458,6 +1486,7 @@ def _effective_master_policy_dict(
     if master_policy is not None:
         return dict(master_policy)
     raw_target: Path
+    is_default_global = False
     if master_policy_path is not None:
         raw_target = Path(master_policy_path).expanduser()
     else:
@@ -1469,15 +1498,25 @@ def _effective_master_policy_dict(
             raw_target = Path(env_mp).expanduser()
         else:
             raw_target = _global_eos_dir() / "master_policy.yaml"
-    _assert_no_symlinked_eos_ancestors(raw_target, label="master_policy.yaml")
-    if os.path.islink(str(raw_target)) or raw_target.is_symlink():
-        raise AutopilotPolicyError(f"Refusing symlinked master_policy.yaml: {raw_target}")
-    if not raw_target.exists():
-        return {}
-    target = raw_target.resolve()
-    if not target.is_file():
-        return {}
-    raw = _spi_read_text(target, repo_root=target.parent)
+            is_default_global = True
+    try:
+        _assert_no_symlinked_eos_ancestors(raw_target, label="master_policy.yaml")
+        if os.path.islink(str(raw_target)) or raw_target.is_symlink():
+            raise AutopilotPolicyError(f"Refusing symlinked master_policy.yaml: {raw_target}")
+        if not raw_target.exists():
+            return {}
+        target = raw_target.resolve()
+        if not target.is_file():
+            return {}
+        raw = _spi_read_text(target, repo_root=target.parent)
+    except AutopilotPolicyError as exc:
+        if is_default_global and isinstance(exc.__cause__, PermissionError):
+            return {}
+        raise
+    except PermissionError:
+        if is_default_global:
+            return {}
+        raise
     loaded = _safe_yaml_load(raw, source_label=str(target))
     if loaded is None:
         return {}
@@ -1857,12 +1896,29 @@ def load_capability_profile(
     candidates.append(("global", global_dir, _raw_global_eos_dir()))
 
     for source_label, parent_dir, anchor_root in candidates:
-        _assert_no_symlinked_eos_ancestors(parent_dir, boundary_root=anchor_root, label="autopilot_profiles")
-        if os.path.islink(str(parent_dir)) or parent_dir.is_symlink():
-            raise AutopilotPolicyError(f"Refusing symlinked autopilot_profiles directory: {parent_dir}")
+        if not (source_label == "global"):
+            _assert_no_symlinked_eos_ancestors(parent_dir, boundary_root=anchor_root, label="autopilot_profiles")
+            if os.path.islink(str(parent_dir)) or parent_dir.is_symlink():
+                raise AutopilotPolicyError(f"Refusing symlinked autopilot_profiles directory: {parent_dir}")
+        else:
+            try:
+                _assert_no_symlinked_eos_ancestors(parent_dir, boundary_root=anchor_root, label="autopilot_profiles")
+                if os.path.islink(str(parent_dir)) or parent_dir.is_symlink():
+                    raise AutopilotPolicyError(f"Refusing symlinked autopilot_profiles directory: {parent_dir}")
+            except AutopilotPolicyError as exc:
+                if isinstance(exc.__cause__, PermissionError):
+                    continue
+                raise
+            except PermissionError:
+                continue
         cand = parent_dir / f"{clean_name}.yaml"
-        if not cand.exists() and not cand.is_symlink():
-            continue
+        try:
+            if not cand.exists() and not cand.is_symlink():
+                continue
+        except PermissionError:
+            if source_label == "global":
+                continue
+            raise
         _assert_safe_boundary_file(
             cand,
             boundary_root=parent_dir,

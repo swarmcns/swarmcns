@@ -75,10 +75,23 @@ def global_home_dir(*, for_write: bool = False) -> Path:
     env = get_env("CNS_GLOBAL_HOME", "EOS_GLOBAL_HOME")
     if env:
         return Path(env).expanduser().resolve()
-    canonical = (Path.home() / ".cns").resolve()
-    legacy = (Path.home() / ".eos").resolve()
-    if not for_write and not canonical.exists() and legacy.exists():
-        return legacy
+    raw_canonical = Path.home() / ".cns"
+    try:
+        canonical = raw_canonical.resolve()
+    except PermissionError:
+        return raw_canonical
+    if not for_write:
+        try:
+            if canonical.exists():
+                return canonical
+        except PermissionError:
+            return canonical
+        try:
+            legacy = (Path.home() / ".eos").resolve()
+            if legacy.exists():
+                return legacy
+        except PermissionError:
+            return canonical
     return canonical
 
 
@@ -87,12 +100,24 @@ def resolve_global_file(filename: str, *, for_write: bool = False) -> Path:
     env = get_env("CNS_GLOBAL_HOME", "EOS_GLOBAL_HOME")
     if env:
         return (Path(env).expanduser().resolve() / filename).resolve()
-    canonical = (Path.home() / ".cns" / filename).resolve()
-    if for_write or canonical.exists():
+    raw_canonical = Path.home() / ".cns" / filename
+    try:
+        canonical = raw_canonical.resolve()
+    except PermissionError:
+        return raw_canonical
+    if for_write:
         return canonical
-    legacy = (Path.home() / ".eos" / filename).resolve()
-    if legacy.exists():
-        return legacy
+    try:
+        if canonical.exists():
+            return canonical
+    except PermissionError:
+        return canonical
+    try:
+        legacy = (Path.home() / ".eos" / filename).resolve()
+        if legacy.exists():
+            return legacy
+    except PermissionError:
+        return canonical
     return canonical
 
 
@@ -2457,11 +2482,21 @@ def all_ledger_stages(*, repo_root: Path | None = None, config: dict[str, Any] |
     return CORE_LEDGER_STAGES | extras
 
 
-def _read_policy_json(path: Path) -> dict[str, Any]:
-    if not path.is_file():
+def _read_policy_json(path: Path, *, allow_permission_error: bool = False) -> dict[str, Any]:
+    try:
+        is_file = path.is_file()
+    except PermissionError:
+        if allow_permission_error:
+            return {}
+        raise
+    if not is_file:
         return {}
     try:
         raw = path.read_text(encoding="utf-8")
+    except PermissionError:
+        if allow_permission_error:
+            return {}
+        raise
     except OSError as exc:
         raise SwarmCNSConfigError(f"Failed to read local policy at {path}: {exc}") from exc
     if not raw.strip():
@@ -2511,7 +2546,7 @@ def load_local_policy(repo_root: Path | str | None = None) -> dict[str, Any]:
         sources.append(local_dir / "policy.json")
 
     for src in sources:
-        data = _read_policy_json(src)
+        data = _read_policy_json(src, allow_permission_error=(src == global_path))
         if not data:
             continue
         for k, v in data.items():
@@ -2886,9 +2921,9 @@ def _sanitize_handle_fallback(raw: str) -> str:
 
 
 def _read_optional_json_dict(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
     try:
+        if not path.is_file():
+            return {}
         loaded = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
@@ -3300,10 +3335,20 @@ def load_master_policy(
         if path is not None
         else master_policy_path(allow_env_override=allow_env_override)
     )
-    if not target.is_file():
+    try:
+        is_file = target.is_file()
+    except PermissionError:
+        if path is None:
+            return {}
+        raise
+    if not is_file:
         return {}
     try:
         raw_text = target.read_text(encoding="utf-8")
+    except PermissionError:
+        if path is None:
+            return {}
+        raise
     except OSError as exc:
         raise SwarmCNSConfigError(f"Failed to read Master Policy at {target}: {exc}") from exc
     if not raw_text.strip():
@@ -3961,11 +4006,17 @@ def _raw_master_policy_path(*, allow_env_override: bool | None = None) -> Path:
     if global_home:
         return Path(global_home).expanduser() / "master_policy.yaml"
     canonical = Path.home() / ".cns" / "master_policy.yaml"
-    if canonical.exists() or canonical.is_symlink():
+    try:
+        if canonical.exists() or canonical.is_symlink():
+            return canonical
+    except PermissionError:
         return canonical
     legacy = Path.home() / ".eos" / "master_policy.yaml"
-    if legacy.exists() or legacy.is_symlink():
-        return legacy
+    try:
+        if legacy.exists() or legacy.is_symlink():
+            return legacy
+    except PermissionError:
+        return canonical
     return canonical
 
 
