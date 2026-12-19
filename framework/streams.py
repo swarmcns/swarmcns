@@ -130,17 +130,21 @@ def _derive_item_scope_id(
     is_private: bool = False,
 ) -> str:
     cs = _storage_spi()
+    vis_is_true = visibility is True
+    vis = "private" if vis_is_true else str(visibility or "").strip().lower()
+    vis_is_local_priv = vis_is_true or vis in ("local_private", "private", "true", "yes", "1")
+    local_priv_marker = bool(is_private or vis_is_local_priv)
     raw = str(explicit_scope or "").strip()
     if raw:
-        return cs.normalize_scope_id(raw)
-    vis = str(visibility or "").strip().lower()
+        norm = cs.normalize_scope_id(raw)
+        if local_priv_marker and norm in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
+            return cs.SCOPE_LOCAL_PRIVATE
+        return norm
     if vis.startswith(("mount:", "tenant:", "stream:")):
         return cs.normalize_scope_id(vis)
     if vis in ("repo_private", "tracked"):
-        return cs.SCOPE_REPO_PRIVATE
-    if vis in ("local_private", "private"):
-        return cs.SCOPE_LOCAL_PRIVATE
-    if is_private:
+        return cs.SCOPE_LOCAL_PRIVATE if bool(is_private) else cs.SCOPE_REPO_PRIVATE
+    if vis_is_local_priv or is_private:
         return cs.SCOPE_LOCAL_PRIVATE
     return cs.SCOPE_PUBLIC
 
