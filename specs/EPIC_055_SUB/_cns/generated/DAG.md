@@ -8,7 +8,7 @@
 
 #### Stream (no stream)
 
-- [S4-01](../work/S4-01.md) — PrivacyGateProvider, ValidateProvider, Tri-State Exit Codes, Touched-Scope Decidability, and Lean 4 Proof · gate G4-GOV-E2E
+- [S4-02](../work/S4-02.md) — Scope-Isolated .cns-board/, Clearance-Matched @verifier, MetaSwarm Escalation, and Lean 4 Proof · gate G4-GOV-E2E
 
 ## In progress
 
@@ -34,13 +34,13 @@ All 5 cards on this gate are done or dropped.
 
 ### G4-GOV-E2E
 
-Open cards on this gate: 3 of 3; open cards upstream of them: 0.
+Open cards on this gate: 2 of 3; open cards upstream of them: 0.
 
-Longest open chain (3 cards): S4-01 (todo) → S4-02 (todo) → S4-03 (todo)
+Longest open chain (2 cards): S4-02 (todo) → S4-03 (todo)
 
 ### Longest open chain overall
 
-3 cards: S4-01 (todo) → S4-02 (todo) → S4-03 (todo)
+2 cards: S4-02 (todo) → S4-03 (todo)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -51,10 +51,8 @@ graph TD
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
   subgraph stage_S4 [S4]
-    S4_01["S4-01 · PrivacyGateProvider, ValidateProvider, Tri-State Exit Codes…"]:::todo
     S4_02["S4-02 · Scope-Isolated .cns-board/, Clearance-Matched @verifier, Me…"]:::todo
     S4_03["S4-03 · Assistant/14-Locale UI/Docs Sync, 50-Agent Multi-Backend Ch…"]:::todo
   end
-  S4_01 --> S4_02
   S4_02 --> S4_03
 ```

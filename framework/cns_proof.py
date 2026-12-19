@@ -4485,6 +4485,9 @@ def run_pr_proof_check(
     actor_tier: str | None = None,
     include_usage: bool = False,
     trusted_receipt_shas: Sequence[str] | Mapping[str, Any] | None = None,
+    viewer: Any = None,
+    allow_incomplete_scopes: bool = False,
+    include_locked_artifact_count: bool = False,
 ) -> dict[str, Any]:
     """Run the complete offline-deterministic EOS PR Proof Gate evaluation."""
     epic_mod = _epic_mod()
@@ -5288,6 +5291,244 @@ def run_pr_proof_check(
     else:
         exit_code = 0 if (passed or unlinked_docs_opt_out or not strict) else 1
 
+    # 8. Touched-Scope Decidability (Boundary Closure), Coverage & Tri-State Verdict
+    import cns_storage_governance as _gov
+
+    if viewer is not None:
+        eff_visible_scopes = frozenset(str(s) for s in getattr(viewer, "visible", ("public",)))
+    else:
+        eff_visible_scopes = frozenset({"public", "repo_private", "local_private"})
+    bc_scanned_scopes: set[str] = set(eff_visible_scopes) if eff_visible_scopes else {"public"}
+    bc_locked_scopes: set[str] = set()
+    bc_locked_artifact_count = 0
+    bc_locked_prefixes: dict[str, list[str]] = {}
+    bc_active_locked_cards: list[dict[str, Any]] = []
+    bc_governed_protected: dict[str, list[str]] = {}
+    bc_target_scopes: list[str] = []
+    bc_target_nodes: list[str] = []
+    bc_edge_graph: dict[str, list[str]] = {}
+    bc_node_scopes: dict[str, str] = {}
+    bc_touched_paths: list[str] = list(resolved_diff)
+    bc_privacy_pin_scope: str | None = None
+    bc_approved_base_scope: str | None = None
+    pin_or_trust_error = False
+
+    def _epic_scope_id_bc(_ep_obj: Any, _is_priv: bool) -> str:
+        try:
+            _ep_md = Path(_ep_obj.eos) / "EPIC.md"
+            if _ep_md.is_file() and not _ep_md.is_symlink():
+                _em, _ = cns_privacy._split_card_front_matter(_ep_md)
+                _raw_s = str(_em.get("scope_id") or "").strip() if isinstance(_em, dict) else ""
+                if _raw_s:
+                    return _raw_s
+        except Exception:
+            pass
+        return "local_private" if _is_priv else "public"
+
+    privacy_policy_bc = cns_privacy.load_privacy_policy(eff_root)
+    configured_streams_bc = cns_privacy._load_all_configured_streams(eff_root)
+    if viewer is not None:
+        try:
+            pin_chk = cns_privacy.verify_repo_privacy_pin(eff_root, policy=privacy_policy_bc)
+            if isinstance(pin_chk, dict) and pin_chk.get("reason") == "deny_policy_pin_tampered":
+                pin_or_trust_error = True
+        except Exception:
+            pin_or_trust_error = True
+
+        # Register private-stream prefix envelopes as locked when viewer lacks local_private
+        if "local_private" not in eff_visible_scopes:
+            for _st in configured_streams_bc or ():
+                if not isinstance(_st, dict):
+                    continue
+                _is_priv_st = bool(_st.get("private")) or str(_st.get("visibility") or "").lower() in ("local_private", "private")
+                if _is_priv_st:
+                    _st_scope = str(_st.get("scope_id") or "local_private").strip() or "local_private"
+                    if _st_scope not in eff_visible_scopes:
+                        bc_locked_scopes.add(_st_scope)
+                        for _pkey in ("path", "path_prefix", "root", "dir"):
+                            _pval = _st.get(_pkey)
+                            if _pval:
+                                bc_locked_prefixes.setdefault(_st_scope, []).append(str(_pval))
+                        if effective_protected_paths:
+                            bc_governed_protected.setdefault(_st_scope, []).extend(
+                                p for p in effective_protected_paths
+                                if str(p).startswith((".cns-local", ".eos-local", "internal/private"))
+                            )
+
+        # Inspect repo epics/cards in-memory strictly for Boundary Closure (never emit hidden IDs)
+        for _ep in _discover_epics(eff_root, epic_mod):
+            try:
+                _ep_cards, _ = epic_mod.load_cards(_ep)
+            except Exception:
+                continue
+            _ep_priv = _is_epic_private(
+                eff_root,
+                _ep,
+                policy=privacy_policy_bc,
+                configured_streams=configured_streams_bc,
+            )
+            _ep_scope = _epic_scope_id_bc(_ep, _ep_priv)
+            _ep_rel = cns_board.normalize_owned_path(str(_ep.root.relative_to(eff_root))) if str(_ep.root).startswith(str(eff_root)) else _ep.name
+            if _ep_scope not in eff_visible_scopes:
+                bc_locked_scopes.add(_ep_scope)
+                bc_locked_prefixes.setdefault(_ep_scope, []).append(_ep_rel)
+                bc_node_scopes[_ep.name] = _ep_scope
+            for _cid, _cobj in _ep_cards.items():
+                if getattr(_cobj, "error", None):
+                    continue
+                _uid = f"{_ep.name}/{_cid}"
+                _c_priv = _ep_priv or _is_card_or_epic_private(
+                    eff_root,
+                    _ep,
+                    _cobj,
+                    policy=privacy_policy_bc,
+                    configured_streams=configured_streams_bc,
+                    epic_is_private=_ep_priv,
+                )
+                _c_meta = getattr(_cobj, "meta", None) if isinstance(getattr(_cobj, "meta", None), dict) else {}
+                _c_scope_raw = str(_c_meta.get("scope_id") or "").strip()
+                _c_scope = _c_scope_raw or ("local_private" if _c_priv else _ep_scope)
+                bc_node_scopes[_uid] = _c_scope
+                _c_deps: list[str] = []
+                for _d in _cobj.lst("depends_on"):
+                    _ds = str(_d).strip()
+                    if _ds:
+                        _c_deps.append(_ds if "/" in _ds else f"{_ep.name}/{_ds}")
+                _mv = str(_c_meta.get("moved_to") or "").strip()
+                if _mv:
+                    _c_deps.append(_mv)
+                for _sp in _cobj.lst("specs") + _cobj.lst("spec"):
+                    if str(_sp).strip():
+                        _c_deps.append(str(_sp).strip())
+                bc_edge_graph[_uid] = _c_deps
+                if _c_scope not in eff_visible_scopes:
+                    bc_locked_scopes.add(_c_scope)
+                    bc_locked_artifact_count += 1
+                    if str(_cobj.status or "").strip().lower() == "in_progress":
+                        bc_active_locked_cards.append(
+                            {
+                                "scope_id": _c_scope,
+                                "status": "in_progress",
+                                "owns_paths": cns_board.normalize_owned_paths(_cobj.lst("owns_paths")),
+                                "owns_refs": list(_cobj.lst("owns_refs")),
+                                "reads_paths": cns_board.normalize_owned_paths(_cobj.lst("reads_paths")),
+                            }
+                        )
+                else:
+                    bc_scanned_scopes.add(_c_scope)
+
+        # Also check governed protected/holdout paths belonging to locked prefixes
+        for _prot in effective_protected_paths:
+            _ps = str(_prot).replace("\\", "/")
+            if _ps.startswith((".cns-local", ".eos-local", "internal/private")) and "local_private" not in eff_visible_scopes:
+                bc_locked_scopes.add("local_private")
+                bc_governed_protected.setdefault("local_private", []).append(_ps)
+
+        # Check approved_base config path scope (if private config path is locked)
+        if base_config_path and str(base_config_path).replace("\\", "/").startswith((".cns-local", ".eos-local", "internal/private")):
+            bc_approved_base_scope = "local_private"
+
+    # Linked cards contribute target scopes, nodes, and touched paths
+    bc_scanned_artifacts = 0
+    for _ep, _c in linked:
+        _uid = f"{_ep.name}/{_c.id}"
+        bc_target_nodes.append(_uid)
+        _c_meta = getattr(_c, "meta", None) if isinstance(getattr(_c, "meta", None), dict) else {}
+        _ep_priv = _is_epic_private(
+            eff_root,
+            _ep,
+            policy=privacy_policy_bc,
+            configured_streams=configured_streams_bc,
+        )
+        _c_priv = _ep_priv or _is_card_or_epic_private(
+            eff_root,
+            _ep,
+            _c,
+            policy=privacy_policy_bc,
+            configured_streams=configured_streams_bc,
+            epic_is_private=_ep_priv,
+        )
+        _c_scope = str(_c_meta.get("scope_id") or "").strip() or ("local_private" if _c_priv else "public")
+        bc_target_scopes.append(_c_scope)
+        if _c_scope in eff_visible_scopes:
+            bc_scanned_scopes.add(_c_scope)
+            bc_scanned_artifacts += 1
+        bc_touched_paths.extend(cns_board.normalize_owned_paths(_c.lst("owns_paths")))
+        bc_touched_paths.extend(str(x) for x in _c.lst("owns_refs") if str(x).strip())
+        bc_touched_paths.extend(cns_board.normalize_owned_paths(_c.lst("reads_paths")))
+
+    bc_res = _gov.compute_boundary_closure(
+        eff_visible_scopes,
+        locked_scopes=bc_locked_scopes,
+        target_scopes=bc_target_scopes,
+        approved_base_scope=bc_approved_base_scope,
+        privacy_pin_scope=bc_privacy_pin_scope,
+        target_nodes=bc_target_nodes,
+        edge_graph=bc_edge_graph,
+        node_scopes=bc_node_scopes,
+        touched_paths=bc_touched_paths,
+        locked_path_prefixes=bc_locked_prefixes,
+        active_locked_cards=bc_active_locked_cards,
+        governed_protected_paths=bc_governed_protected,
+    )
+    coverage = _gov.build_coverage(
+        scanned_scopes=bc_scanned_scopes,
+        locked_skipped_scopes=bc_locked_scopes,
+        scanned_artifacts=bc_scanned_artifacts if viewer is not None else len(linked),
+        locked_artifact_count=bc_locked_artifact_count,
+        include_locked_artifact_count=include_locked_artifact_count,
+        boundary_crossed_scopes=bc_res.boundary_crossed_scopes,
+    )
+
+    tristate_outcome = _gov.evaluate_tristate_validation_gate(
+        has_usage_or_config_error=False,
+        has_pin_or_trust_error=pin_or_trust_error,
+        has_visible_core_fail=(not passed) and not unlinked_docs_opt_out and not base_policy_error_detected,
+        has_plugin_fail=False,
+        has_locked_silos=bool(bc_locked_scopes),
+        boundary_crosses_locked=bc_res.crossed,
+        allow_incomplete_scopes=bool(allow_incomplete_scopes),
+        plugin_requests_incomplete=False,
+    )
+    tristate_verdict = _gov.OUTCOME_TO_VERDICT[tristate_outcome]
+    if base_policy_error_detected:
+        tristate_verdict = _gov.VERDICT_ERROR
+        # Preserve exit_code = 1 for existing unresolvable-base tests.
+    elif pin_or_trust_error:
+        tristate_verdict = _gov.VERDICT_ERROR
+        exit_code = _gov.EXIT_ERROR
+        passed = False
+        overall_status = "error_privacy_pin"
+    elif tristate_verdict == _gov.VERDICT_INCOMPLETE:
+        overall_status = "incomplete_boundary_crossed"
+        passed = False
+        exit_code = _gov.EXIT_INCOMPLETE
+
+    # Run ValidateProvider plugin hooks strictly post-core under 2 > 1 > 3 > 0
+    ext_hook_res = _gov.compose_validate_providers(
+        {
+            "verdict": tristate_verdict,
+            "exit_code": exit_code,
+            "allow": passed,
+            "coverage": coverage.to_dict(),
+            "findings": [],
+            "errors": [base_policy_error] if base_policy_error else [],
+            "warnings": [],
+            "reasons": [],
+        },
+        context={
+            "repo_root": str(eff_root),
+            "allow_incomplete_scopes": bool(allow_incomplete_scopes),
+            "strict": bool(strict),
+        },
+        repo_root=eff_root,
+    )
+    if ext_hook_res["verdict"] != tristate_verdict:
+        tristate_verdict = ext_hook_res["verdict"]
+        if not (base_policy_error_detected and tristate_verdict == _gov.VERDICT_ERROR):
+            exit_code = int(ext_hook_res["exit_code"])
+        passed = bool(ext_hook_res["allow"]) and passed
+
     eff_dict: dict[str, Any] = {
         "total_verify_duration_s": round(total_verify_duration_s, 3),
         "retry_loops": total_retry_loops,
@@ -5325,13 +5566,18 @@ def run_pr_proof_check(
                 clean_wf = clean_wf.replace(priv_ep, "[REDACTED PRIVATE EPIC]")
         sanitized_weakening_findings.append(clean_wf)
 
+    crossed_scopes_list = list(bc_res.boundary_crossed_scopes)
     out: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "marker": PR_COMMENT_MARKER,
         "verdict": verdict,
+        "tristate_verdict": tristate_verdict,
         "overall_status": overall_status,
         "passed": passed,
         "exit_code": exit_code,
+        "coverage": coverage.to_dict(),
+        "boundary_crossed_scope": crossed_scopes_list[0] if crossed_scopes_list else None,
+        "boundary_crossed_scopes": crossed_scopes_list,
         "strict": bool(strict),
         "strict_scope": eff_strict_scope,
         "require_scope_within_owns_paths": eff_strict_scope,
@@ -5413,7 +5659,12 @@ def run_pr_proof_check(
     return out
 
 
-def compute_proof_readiness_snapshot(repo_root: Path | str) -> dict[str, Any]:
+def compute_proof_readiness_snapshot(
+    repo_root: Path | str,
+    *,
+    viewer: Any = None,
+    include_locked_artifact_count: bool = False,
+) -> dict[str, Any]:
     """Return strictly JSON-primitive PR Proof readiness summary for Dashboard and MCP."""
     epic_mod = _epic_mod()
     root = Path(repo_root).expanduser().resolve()
@@ -5429,6 +5680,18 @@ def compute_proof_readiness_snapshot(repo_root: Path | str) -> dict[str, Any]:
     epics = _discover_epics(root, epic_mod)
     privacy_policy = cns_privacy.load_privacy_policy(root)
     configured_streams = cns_privacy._load_all_configured_streams(root)
+
+    import cns_storage_governance as _gov
+
+    if viewer is not None:
+        eff_visible = frozenset(str(s) for s in getattr(viewer, "visible", ("public",)))
+        viewer_hash: str | None = str(getattr(viewer, "viewer_clearance_hash", "") or "") or None
+    else:
+        eff_visible = None
+        viewer_hash = None
+    scanned_scopes_snap: set[str] = set(eff_visible) if eff_visible else {"public", "repo_private", "local_private"}
+    locked_scopes_snap: set[str] = set()
+    locked_artifact_count_snap = 0
 
     card_items: list[dict[str, Any]] = []
     done_cards = 0
@@ -5450,6 +5713,16 @@ def compute_proof_readiness_snapshot(repo_root: Path | str) -> dict[str, Any]:
             policy=privacy_policy,
             configured_streams=configured_streams,
         )
+        ep_scope_snap = "local_private" if is_ep_priv else "public"
+        try:
+            _ep_md_snap = Path(ep.eos) / "EPIC.md"
+            if _ep_md_snap.is_file() and not _ep_md_snap.is_symlink():
+                _em_snap, _ = cns_privacy._split_card_front_matter(_ep_md_snap)
+                _raw_snap = str(_em_snap.get("scope_id") or "").strip() if isinstance(_em_snap, dict) else ""
+                if _raw_snap:
+                    ep_scope_snap = _raw_snap
+        except Exception:
+            pass
         for cid in sorted(cards.keys()):
             c = cards[cid]
             if getattr(c, "error", None):
@@ -5462,6 +5735,13 @@ def compute_proof_readiness_snapshot(repo_root: Path | str) -> dict[str, Any]:
                 configured_streams=configured_streams,
                 epic_is_private=is_ep_priv,
             )
+            c_meta_snap = getattr(c, "meta", None) if isinstance(getattr(c, "meta", None), dict) else {}
+            c_scope_snap = str(c_meta_snap.get("scope_id") or "").strip() or ("local_private" if is_priv else ep_scope_snap)
+            if eff_visible is not None and c_scope_snap not in eff_visible:
+                locked_scopes_snap.add(c_scope_snap)
+                locked_artifact_count_snap += 1
+                continue
+            scanned_scopes_snap.add(c_scope_snap)
             title = "[REDACTED PRIVATE CARD]" if is_priv else " ".join(
                 sanitize_public_text(c.title, repo_root=root).splitlines()
             ).strip()
@@ -5551,7 +5831,14 @@ def compute_proof_readiness_snapshot(repo_root: Path | str) -> dict[str, Any]:
                 "issues": issues,
             })
 
-    return {
+    cov_snap = _gov.build_coverage(
+        scanned_scopes=scanned_scopes_snap,
+        locked_skipped_scopes=locked_scopes_snap,
+        scanned_artifacts=len(card_items),
+        locked_artifact_count=locked_artifact_count_snap,
+        include_locked_artifact_count=include_locked_artifact_count,
+    )
+    snap_out: dict[str, Any] = {
         "total_cards": len(card_items),
         "done_cards": done_cards,
         "ready_cards": ready_cards,
@@ -5560,6 +5847,7 @@ def compute_proof_readiness_snapshot(repo_root: Path | str) -> dict[str, Any]:
         "stale_or_invalid_receipts": stale_or_invalid,
         "cross_model_cards": cross_model_cards,
         "self_audit_cards": self_audit_cards,
+        "coverage": cov_snap.to_dict(),
         "config": {
             "strict_scope": bool(proof_cfg["strict_scope"]),
             "require_cross_model": bool(proof_cfg["require_cross_model"]),
@@ -5569,6 +5857,9 @@ def compute_proof_readiness_snapshot(repo_root: Path | str) -> dict[str, Any]:
         },
         "cards": card_items,
     }
+    if viewer_hash is not None:
+        snap_out["viewer_clearance_hash"] = viewer_hash
+    return snap_out
 
 
 STALE_RERUN_MAX_COMMANDS = 50

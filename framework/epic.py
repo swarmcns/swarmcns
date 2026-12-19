@@ -141,7 +141,7 @@ REQUIRED_KEYS = (
     "depends_on", "decisions", "spec", "evidence", "created", "updated",
 )
 _BASE_OPTIONAL_KEYS = (
-    "kind", "severity", "visibility",
+    "kind", "severity", "visibility", "scope_id",
     "stream", "moved_to", "promoted_from", "created_by", "agent", "completed_by", "skeptic_by", "reviewer_model",
     "skeptic_override_by", "skeptic_override_actor_kind", "skeptic_override_reason", "skeptic_override_at",
     "writer_model", "writer_model_family", "writer_tool", "auditor_model", "auditor_model_family", "auditor_tool", "cross_model_attestation",
@@ -168,7 +168,7 @@ OPTIONAL_KEYS = tuple(dict.fromkeys((*_BASE_OPTIONAL_KEYS, *cns_config.V19_CARD_
 KNOWN_CARD_FIELDS: frozenset[str] = frozenset(REQUIRED_KEYS) | frozenset(OPTIONAL_KEYS)
 LIST_KEYS = ("depends_on", "decisions", "spec", "evidence", "owns_paths", "tags", "related", "external_refs", "papers", "audit_papers")
 NULLABLE_STR_KEYS = (
-    "kind", "severity", "visibility",
+    "kind", "severity", "visibility", "scope_id",
     "lane", "gate", "owner", "created_by", "stream", "agent", "completed_by", "skeptic_by", "reviewer_model",
     "review_status", "reviewed_by", "reviewed_at",
     "skeptic_override_by", "skeptic_override_actor_kind", "skeptic_override_reason", "skeptic_override_at",
@@ -192,7 +192,7 @@ BODY_SECTIONS = ("Scope", "Acceptance", "Key facts", "History", "Remaining")
 # agent / worktree / branch / started: who is working the card now (shown by `state`).
 # awaiting + question: the card is waiting on a person (`awaiting: owner`); `question` is the one line to put to them.
 _BASE_FRONT_MATTER_ORDER = (
-    "id", "title", "kind", "severity", "stage", "stream", "visibility", "lane", "gate", "status", "priority", "hold", "hold_reason", "wake_on",
+    "id", "title", "kind", "severity", "stage", "stream", "visibility", "scope_id", "lane", "gate", "status", "priority", "hold", "hold_reason", "wake_on",
     "quarantine", "auto_dispatch", "trust_tier", "human_promoted", "source_channel", "routed_from", "sender", "source_ref", "suggested_stream", "attachments",
     "fast_filed", "source_repo",
     "moved_to", "promoted_from", "owner", "agent", "completed_by", "skeptic_by", "reviewer_model",
@@ -20671,6 +20671,9 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     pf_p.add_argument("--receipt", default=None, help="optional preflight_ok:<sha> receipt token to validate")
     pf_p.add_argument("--block-on", dest="block_on", choices=("hard_only", "warn_only"), default=None, help="override block_on policy (hard_only|warn_only)")
     pf_p.add_argument("--exclude-private", dest="exclude_private", action="store_true", help="enforce PRIV-06 public partition")
+    pf_p.add_argument("--scopes", default=None, help="optional comma-separated cleared scopes (e.g. public,repo_private)")
+    pf_p.add_argument("--allow-incomplete-scopes", dest="allow_incomplete_scopes", action="store_true", help="allow exit 0 when locked boundary closure is crossed (never overrides FAIL/ERROR)")
+    pf_p.add_argument("--include-locked-artifact-count", dest="include_locked_artifact_count", action="store_true", help="local admin/debug opt-in to emit locked_skipped_artifacts integer in Coverage")
     pf_p.add_argument("--repo", type=Path, default=None, help="repository root")
     pf_p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
@@ -20698,6 +20701,10 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     v.add_argument("--strict", action="store_true",
                    help="the orchestrator's checkpoint: a stale or missing generated/ or STATE.md auto section is an error (a warning by default, because agents do not render)")
     v.add_argument("--fail-on-warnings", action="store_true", help="treat every warning as an error")
+    v.add_argument("--scopes", default=None, help="optional comma-separated cleared scopes (e.g. public,repo_private)")
+    v.add_argument("--allow-incomplete-scopes", dest="allow_incomplete_scopes", action="store_true", help="allow exit 0 when locked boundary closure is crossed (never overrides FAIL/ERROR)")
+    v.add_argument("--include-locked-artifact-count", dest="include_locked_artifact_count", action="store_true", help="local admin/debug opt-in to emit locked_skipped_artifacts integer in Coverage")
+    v.add_argument("--json", dest="as_json", action="store_true", help="emit structured JSON verdict and Coverage")
     sub.add_parser("render", parents=[common], help="write generated/LEDGER.md and generated/DAG.md, then the STATE.md auto section")
     sub.add_parser("checkpoint", parents=[common],
                    help="render, validate --strict, stamp STATE.md 'Last checkpoint' (only after both succeed), STATE.md freshness, stale in_progress cards, and cross-epic stale evidence scan (never deletes or applies anything)")
@@ -21961,6 +21968,9 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     chk_pr.add_argument("--fail-on-test-weakening", dest="fail_on_test_weakening", action="store_true", help="fail check-pr if the diff deletes tests, adds skip/xfail markers, drops assertions, or loosens numeric thresholds")
     chk_pr.add_argument("--include-usage", dest="include_usage", action="store_true", help="include numeric-only rolling 24h usage aggregates")
     chk_pr.add_argument("--format", dest="output_format", choices=["md", "json", "check-run"], default="md", help="output format (md|json|check-run)")
+    chk_pr.add_argument("--scopes", default=None, help="optional comma-separated cleared scopes (e.g. public,repo_private)")
+    chk_pr.add_argument("--allow-incomplete-scopes", dest="allow_incomplete_scopes", action="store_true", help="allow exit 0 when locked boundary closure is crossed (never overrides FAIL/ERROR)")
+    chk_pr.add_argument("--include-locked-artifact-count", dest="include_locked_artifact_count", action="store_true", help="local admin/debug opt-in to emit locked_skipped_artifacts integer in Coverage")
     chk_pr.add_argument("--json-out", dest="json_out", type=Path, default=None, help="write full JSON proof packet to path")
 
     wt_p = sub.add_parser("worktree", help="manage isolated git worktrees, IDE auto-bind, release checks, and safe GC")
@@ -23352,6 +23362,13 @@ def main(argv: list[str] | None = None) -> int:
             import cns_preflight as _cns_pf
 
             pf_repo = _resolve_cli_repo_root(getattr(args, "repo", None))
+            pf_viewer = None
+            raw_pf_scopes = getattr(args, "scopes", None)
+            if raw_pf_scopes is not None:
+                import cns_storage as _cns_st
+
+                pf_scope_list = [s.strip() for s in str(raw_pf_scopes).split(",") if s.strip()]
+                pf_viewer = _cns_st.ViewerContext.create("cli_preflight", visible=pf_scope_list)
             pf_mode = "deep" if getattr(args, "deep_preflight", False) else ("light" if getattr(args, "light", False) else None)
             pf_res = _cns_pf.run_preflight_check(
                 pf_repo,
@@ -23365,6 +23382,9 @@ def main(argv: list[str] | None = None) -> int:
                 receipt_token=getattr(args, "receipt", None),
                 exclude_private=bool(getattr(args, "exclude_private", False)),
                 deep=bool(getattr(args, "deep_preflight", False)),
+                viewer=pf_viewer,
+                allow_incomplete_scopes=bool(getattr(args, "allow_incomplete_scopes", False)),
+                include_locked_artifact_count=bool(getattr(args, "include_locked_artifact_count", False)),
             )
             if args.as_json:
                 print(json.dumps(pf_res, indent=2))
@@ -24305,6 +24325,13 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 eff_repo = _resolve_cli_repo_root(None)
 
+            chk_viewer = None
+            raw_chk_scopes = getattr(args, "scopes", None)
+            if raw_chk_scopes is not None:
+                import cns_storage as _cns_st
+
+                chk_scope_list = [s.strip() for s in str(raw_chk_scopes).split(",") if s.strip()]
+                chk_viewer = _cns_st.ViewerContext.create("cli_check_pr", visible=chk_scope_list)
             res = _eos_proof.run_pr_proof_check(
                 eff_repo,
                 epic_path=getattr(args, "epic", None),
@@ -24321,6 +24348,9 @@ def main(argv: list[str] | None = None) -> int:
                 require_signed_commits=True if getattr(args, "require_signed_commits", False) else None,
                 strict_test_weakening=True if getattr(args, "fail_on_test_weakening", False) else None,
                 include_usage=bool(getattr(args, "include_usage", False)),
+                viewer=chk_viewer,
+                allow_incomplete_scopes=bool(getattr(args, "allow_incomplete_scopes", False)),
+                include_locked_artifact_count=bool(getattr(args, "include_locked_artifact_count", False)),
             )
             if getattr(args, "json_out", None) is not None:
                 out_p = Path(args.json_out).expanduser().resolve()
@@ -29234,12 +29264,285 @@ def main(argv: list[str] | None = None) -> int:
         epic = load_epic(args.epic, repo_root=epic_repo_hint)
         shared_epic = resolve_shared_epic(epic)
         if args.cmd == "validate":
+            import cns_storage_governance as _gov
+
             rep = validate(shared_epic, args.decisions_base, strict=args.strict)
             if args.fail_on_warnings:
                 rep.errors.extend(f"(fail-on-warnings) {w}" for w in rep.warnings)
                 rep.warnings = []
             cards, _ = load_cards(shared_epic)
-            return _print_report(rep, f"{shared_epic.name}: {len(cards)} cards, {len(load_decisions(shared_epic)[0])} decisions")
+            decisions_loaded, _ = load_decisions(shared_epic)
+
+            val_root = shared_epic.repo_root or find_repo_root(shared_epic.root) or shared_epic.root
+            raw_v_scopes = getattr(args, "scopes", None)
+            if raw_v_scopes is not None:
+                import cns_storage as _cns_st
+
+                v_scope_list = [s.strip() for s in str(raw_v_scopes).split(",") if s.strip()]
+                v_viewer = _cns_st.ViewerContext.create("cli_validate", visible=v_scope_list)
+                v_visible = frozenset(v_viewer.visible)
+            else:
+                v_visible = frozenset({"public", "repo_private", "local_private"})
+            allow_inc = bool(getattr(args, "allow_incomplete_scopes", False))
+            inc_locked_cnt = bool(getattr(args, "include_locked_artifact_count", False))
+
+            pin_err = False
+            if raw_v_scopes is not None or args.strict:
+                try:
+                    pin_chk = cns_privacy.verify_repo_privacy_pin(val_root)
+                    if isinstance(pin_chk, dict) and pin_chk.get("reason") == "deny_policy_pin_tampered":
+                        pin_err = True
+                        rep.errors.append("Privacy posture pin verification failed (deny_policy_pin_tampered).")
+                except PermissionError as _pin_perm_exc:
+                    # OS sandboxes may block stat/read of out-of-repo ~/.cns when strict_pinning is off.
+                    try:
+                        _pol_strict_pin = bool(cns_privacy.load_privacy_policy(val_root).get("strict_pinning"))
+                    except Exception:  # noqa: BLE001
+                        _pol_strict_pin = True
+                    if _pol_strict_pin:
+                        pin_err = True
+                        rep.errors.append(f"Privacy posture pin verification error: {_pin_perm_exc}")
+                except Exception as _pin_exc:  # noqa: BLE001
+                    pin_err = True
+                    rep.errors.append(f"Privacy posture pin verification error: {_pin_exc}")
+
+            v_scanned_scopes: set[str] = set(v_visible) if v_visible else {"public"}
+            v_locked_scopes: set[str] = set()
+            v_locked_count = 0
+            v_target_scopes: list[str] = []
+            v_target_nodes: list[str] = []
+            v_edge_graph: dict[str, list[str]] = {}
+            v_node_scopes: dict[str, str] = {}
+            v_touched_paths: list[str] = []
+            v_active_locked: list[dict[str, Any]] = []
+            v_locked_prefixes: dict[str, list[str]] = {}
+            v_privacy_policy = cns_privacy.load_privacy_policy(val_root)
+            v_streams = cns_privacy._load_all_configured_streams(val_root)
+            v_ep_is_priv = cns_privacy.is_epic_in_private_stream(
+                val_root, shared_epic.root, policy=v_privacy_policy, configured_streams=v_streams
+            )
+            v_ep_scope = "local_private" if v_ep_is_priv else "public"
+            try:
+                _ep_md_v = Path(shared_epic.eos) / "EPIC.md"
+                if _ep_md_v.is_file() and not _ep_md_v.is_symlink():
+                    _em_v, _ = cns_privacy._split_card_front_matter(_ep_md_v)
+                    if isinstance(_em_v, dict) and str(_em_v.get("scope_id") or "").strip():
+                        v_ep_scope = str(_em_v["scope_id"]).strip()
+            except Exception:
+                pass
+            if v_ep_scope not in v_visible:
+                v_locked_scopes.add(v_ep_scope)
+                v_target_scopes.append(v_ep_scope)
+            for _cid_v, _c_v in cards.items():
+                if getattr(_c_v, "error", None):
+                    continue
+                _uid_v = f"{shared_epic.name}/{_cid_v}"
+                _cm_v = getattr(_c_v, "meta", None) if isinstance(getattr(_c_v, "meta", None), dict) else {}
+                _c_priv_v = (
+                    v_ep_is_priv
+                    or str(_cm_v.get("visibility") or "").strip().lower() in ("private", "local_private")
+                    or cns_privacy.card_matches_private_policy(card_meta=_cm_v, repo_root=val_root, policy=v_privacy_policy)
+                )
+                _c_scope_v = str(_cm_v.get("scope_id") or "").strip() or ("local_private" if _c_priv_v else v_ep_scope)
+                v_node_scopes[_uid_v] = _c_scope_v
+                _deps_v = [str(d).strip() if "/" in str(d).strip() else f"{shared_epic.name}/{str(d).strip()}" for d in _c_v.lst("depends_on") if str(d).strip()]
+                _mv_v = str(_cm_v.get("moved_to") or "").strip()
+                if _mv_v:
+                    _deps_v.append(_mv_v)
+                v_edge_graph[_uid_v] = _deps_v
+                if _c_scope_v not in v_visible:
+                    v_locked_scopes.add(_c_scope_v)
+                    v_locked_count += 1
+                    if str(_c_v.status or "").strip().lower() == "in_progress":
+                        v_active_locked.append(
+                            {
+                                "scope_id": _c_scope_v,
+                                "status": "in_progress",
+                                "owns_paths": _c_v.lst("owns_paths"),
+                                "owns_refs": _c_v.lst("owns_refs"),
+                                "reads_paths": _c_v.lst("reads_paths"),
+                            }
+                        )
+                else:
+                    v_scanned_scopes.add(_c_scope_v)
+                    v_target_nodes.append(_uid_v)
+                    v_target_scopes.append(_c_scope_v)
+                    v_touched_paths.extend(_c_v.lst("owns_paths"))
+                    v_touched_paths.extend(_c_v.lst("owns_refs"))
+                    v_touched_paths.extend(_c_v.lst("reads_paths"))
+
+            # Discover sibling repo epics when scoped so cross-epic locked deps/active peers are detected
+            if raw_v_scopes is not None:
+                _sib_roots: list[Epic] = list(_iter_repo_epics_for_board(val_root))
+                _seen_sib_paths: set[Path] = {se.root.resolve() for se in _sib_roots}
+                _extra_scan_bases: list[Path] = [
+                    val_root / "internal" / "private",
+                    val_root / ".cns-local",
+                    val_root / ".eos-local",
+                ]
+                for _st_v in v_streams or ():
+                    if isinstance(_st_v, dict):
+                        for _pk_v in ("path", "root", "dir"):
+                            if _st_v.get(_pk_v):
+                                _extra_scan_bases.append(val_root / str(_st_v[_pk_v]))
+                for _base_v in _extra_scan_bases:
+                    if not _base_v.is_dir() or _base_v.is_symlink():
+                        continue
+                    for _child_v in sorted(_base_v.iterdir()):
+                        if not _child_v.is_dir() or _child_v.is_symlink():
+                            continue
+                        if (_child_v / "_cns" / "EPIC.md").is_file() or (_child_v / "_eos" / "EPIC.md").is_file():
+                            _cr_v = _child_v.resolve()
+                            if _cr_v not in _seen_sib_paths:
+                                _seen_sib_paths.add(_cr_v)
+                                _sib_roots.append(Epic(_child_v))
+                for _sib_ep in _sib_roots:
+                    if _sib_ep.root.resolve() == shared_epic.root.resolve():
+                        continue
+                    try:
+                        _sib_cards, _ = load_cards(_sib_ep)
+                    except Exception:
+                        continue
+                    _sib_priv = cns_privacy.is_epic_in_private_stream(
+                        val_root, _sib_ep.root, policy=v_privacy_policy, configured_streams=v_streams
+                    )
+                    _sib_scope = "local_private" if _sib_priv else "public"
+                    if _sib_scope not in v_visible:
+                        v_locked_scopes.add(_sib_scope)
+                        try:
+                            v_locked_prefixes.setdefault(_sib_scope, []).append(_sib_ep.root.relative_to(val_root).as_posix())
+                        except ValueError:
+                            pass
+                    for _scid, _sc in _sib_cards.items():
+                        if getattr(_sc, "error", None):
+                            continue
+                        _suid = f"{_sib_ep.name}/{_scid}"
+                        _scm = getattr(_sc, "meta", None) if isinstance(getattr(_sc, "meta", None), dict) else {}
+                        _sc_priv = (
+                            _sib_priv
+                            or str(_scm.get("visibility") or "").strip().lower() in ("private", "local_private")
+                            or cns_privacy.card_matches_private_policy(card_meta=_scm, repo_root=val_root, policy=v_privacy_policy)
+                        )
+                        _sc_scope = str(_scm.get("scope_id") or "").strip() or ("local_private" if _sc_priv else _sib_scope)
+                        v_node_scopes[_suid] = _sc_scope
+                        if _sc_scope not in v_visible:
+                            v_locked_scopes.add(_sc_scope)
+                            v_locked_count += 1
+                            if str(_sc.status or "").strip().lower() == "in_progress":
+                                v_active_locked.append(
+                                    {
+                                        "scope_id": _sc_scope,
+                                        "status": "in_progress",
+                                        "owns_paths": _sc.lst("owns_paths"),
+                                        "owns_refs": _sc.lst("owns_refs"),
+                                        "reads_paths": _sc.lst("reads_paths"),
+                                    }
+                                )
+
+            # Scrub synthetic errors mentioning locked nodes so boundary crossing emits coarse INCOMPLETE (3)
+            filtered_v_errors: list[str] = []
+            for _err_msg in rep.errors:
+                if v_locked_scopes and any(
+                    ns_scope not in v_visible and ns_id in _err_msg
+                    for ns_id, ns_scope in v_node_scopes.items()
+                ) and ("missing" in _err_msg.lower() or "unknown" in _err_msg.lower() or "depends_on" in _err_msg.lower()):
+                    continue
+                filtered_v_errors.append(_err_msg)
+            visible_core_fail = bool(filtered_v_errors) and not pin_err
+
+            v_bc = _gov.compute_boundary_closure(
+                v_visible,
+                locked_scopes=v_locked_scopes,
+                target_scopes=v_target_scopes,
+                target_nodes=v_target_nodes,
+                edge_graph=v_edge_graph,
+                node_scopes=v_node_scopes,
+                touched_paths=v_touched_paths,
+                locked_path_prefixes=v_locked_prefixes,
+                active_locked_cards=v_active_locked,
+            )
+            v_cov = _gov.build_coverage(
+                scanned_scopes=v_scanned_scopes,
+                locked_skipped_scopes=v_locked_scopes,
+                scanned_artifacts=len(v_target_nodes),
+                locked_artifact_count=v_locked_count,
+                include_locked_artifact_count=inc_locked_cnt,
+                boundary_crossed_scopes=v_bc.boundary_crossed_scopes,
+            )
+            v_outcome = _gov.evaluate_tristate_validation_gate(
+                has_usage_or_config_error=False,
+                has_pin_or_trust_error=pin_err,
+                has_visible_core_fail=visible_core_fail,
+                has_plugin_fail=False,
+                has_locked_silos=bool(v_locked_scopes),
+                boundary_crosses_locked=v_bc.crossed,
+                allow_incomplete_scopes=allow_inc,
+                plugin_requests_incomplete=False,
+            )
+            v_verdict = _gov.OUTCOME_TO_VERDICT[v_outcome]
+            v_exit = _gov.VERDICT_EXIT_CODES[v_verdict]
+            v_hooked = _gov.compose_validate_providers(
+                {
+                    "verdict": v_verdict,
+                    "exit_code": v_exit,
+                    "allow": v_verdict == _gov.VERDICT_PASS,
+                    "coverage": v_cov.to_dict(),
+                    "findings": [],
+                    "errors": list(filtered_v_errors),
+                    "warnings": list(rep.warnings),
+                    "reasons": list(v_bc.reason_codes),
+                },
+                context={
+                    "repo_root": str(val_root),
+                    "epic": shared_epic.name,
+                    "strict": bool(args.strict),
+                    "allow_incomplete_scopes": allow_inc,
+                },
+                repo_root=val_root,
+            )
+            v_final_verdict = str(v_hooked["verdict"])
+            v_final_exit = int(v_hooked["exit_code"])
+            v_crossed_list = list(v_bc.boundary_crossed_scopes)
+            if getattr(args, "as_json", False):
+                print(
+                    json.dumps(
+                        {
+                            "ok": v_final_verdict == _gov.VERDICT_PASS,
+                            "epic": shared_epic.name,
+                            "verdict": v_final_verdict,
+                            "exit_code": v_final_exit,
+                            "coverage": v_cov.to_dict(),
+                            "boundary_crossed_scope": v_crossed_list[0] if v_crossed_list else None,
+                            "boundary_crossed_scopes": v_crossed_list,
+                            "cards_count": len(v_target_nodes),
+                            "decisions_count": len(decisions_loaded),
+                            "errors": list(v_hooked["errors"]),
+                            "warnings": list(v_hooked["warnings"]),
+                            "info": list(rep.info),
+                        },
+                        indent=2,
+                    )
+                )
+                return v_final_exit
+            if v_final_verdict == _gov.VERDICT_INCOMPLETE:
+                for info_line in rep.info:
+                    print(f"INFO: {info_line}")
+                for warn_line in rep.warnings:
+                    print(f"WARN: {warn_line}")
+                print(
+                    f"INCOMPLETE: {shared_epic.name} crosses locked boundary "
+                    f"(boundary_crossed_scope={v_crossed_list[0] if v_crossed_list else 'unknown'})"
+                )
+                return _gov.EXIT_INCOMPLETE
+            rc_print = _print_report(
+                rep if not (v_bc.crossed and not filtered_v_errors and not pin_err) else Report(
+                    errors=list(v_hooked["errors"]),
+                    warnings=list(v_hooked["warnings"]),
+                    info=list(rep.info),
+                ),
+                f"{shared_epic.name}: {len(v_target_nodes)} cards, {len(decisions_loaded)} decisions",
+            )
+            return v_final_exit if v_final_exit != 0 else rc_print
         if args.cmd == "render":
             for line in render_epic(shared_epic):
                 print(line)

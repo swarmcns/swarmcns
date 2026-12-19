@@ -5331,6 +5331,51 @@ def move_card_to_private_stream(
     return out
 
 
+def evaluate_privacy_gate_with_plugins(
+    core_decision: dict[str, Any],
+    *,
+    ref_or_meta: Any = None,
+    policy: dict[str, Any] | None = None,
+    source_scope: str | None = None,
+    target_refs: list[Any] | tuple[Any, ...] = (),
+    lattice: Any = None,
+    payload: Any = None,
+    viewer_scopes: Any = None,
+    plugins: Any = None,
+    repo_root: Path | str | None = None,
+    actor_handle: str | None = None,
+    repo_posture: str | None = None,
+    trust_policy: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run ``PrivacyGateProvider`` plugins strictly post-core with monotonic hardening.
+
+    Lazy-imports ``cns_storage_governance`` so default CLI startup pays zero
+    overhead. Plugins may only tighten scope classification, append findings,
+    or further scrub payloads; they can NEVER weaken Core denials or
+    ``_LAYER0_NON_EXCEPTABLE_RULES``.
+    """
+    try:
+        import cns_storage_governance as _gov
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage_governance as _gov  # type: ignore[no-redef]
+
+    return _gov.compose_privacy_gate_providers(
+        plugins=plugins,
+        core_decision=core_decision,
+        ref_or_meta=ref_or_meta,
+        policy=policy,
+        source_scope=source_scope,
+        target_refs=target_refs,
+        lattice=lattice,
+        payload=payload,
+        viewer_scopes=viewer_scopes,
+        repo_root=repo_root,
+        actor_handle=actor_handle,
+        repo_posture=repo_posture,
+        trust_policy=trust_policy,
+    )
+
+
 __all__ = [
     "DEFAULT_FORCE_PRIVATE_CATEGORIES",
     "DEFAULT_FORCE_PRIVATE_TAGS",
@@ -5355,6 +5400,7 @@ __all__ = [
     "compute_privacy_policy_sha256",
     "enforce_card_write_privacy",
     "evaluate_card_privacy_gate",
+    "evaluate_privacy_gate_with_plugins",
     "evaluate_visibility_exception_gate",
     "format_posture_banner",
     "format_privacy_report",
