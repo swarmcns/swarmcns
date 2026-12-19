@@ -1431,7 +1431,12 @@ def _extract_audit_bucket_count(sources: tuple[Mapping[str, Any], ...], keys: tu
     return None
 
 
-def _build_next_batch_summary(repo_root: Path | str, *, exclude_private: bool = False) -> dict[str, Any]:
+def _build_next_batch_summary(
+    repo_root: Path | str,
+    *,
+    exclude_private: bool = False,
+    viewer: Any = None,
+) -> dict[str, Any]:
     """Return a compact ``next_batch_summary`` dict via ``cns_backlog.build_next_batch_audit`` if available."""
     backlog_mod = _load_cns_backlog()
     if backlog_mod is None:
@@ -1444,6 +1449,8 @@ def _build_next_batch_summary(repo_root: Path | str, *, exclude_private: bool = 
         kwargs: dict[str, Any] = {}
         if "exclude_private" in sig.parameters:
             kwargs["exclude_private"] = exclude_private
+        if viewer is not None and "viewer" in sig.parameters:
+            kwargs["viewer"] = viewer
         res = audit_fn(repo_root, **kwargs)
     except Exception:  # noqa: BLE001
         return {}
@@ -1720,12 +1727,14 @@ def site_snapshot(
         snapshot=snapshot,
         epic_mod=epic_mod,
         config_path=config_path,
-        exclude_private=exclude_private,
+        exclude_private=eff_exclude_private,
+        viewer=eff_viewer,
     )
     snapshot["whats_new"] = _build_whats_new_payload()
     snapshot["next_batch_summary"] = _build_next_batch_summary(
         repo_root,
-        exclude_private=exclude_private,
+        exclude_private=eff_exclude_private,
+        viewer=eff_viewer,
     )
     snapshot["upstream_watch"] = _collect_upstream_watch_summary(
         repo_root,
@@ -3128,9 +3137,20 @@ def _collect_orchestration_snapshot(
     epic_mod: Any | None = None,
     config_path: Path | None = None,
     exclude_private: bool = False,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Collect Zero-Tax read-only orchestration metadata (personas, teams, panels, workflows, loops)."""
     root = Path(repo_root).expanduser().resolve()
+    eff_viewer = streams._resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=True if exclude_private else None,
+        default_exclude_private=bool(exclude_private),
+    )
+    eff_exclude_private = bool(
+        exclude_private
+        or eff_viewer.is_static_export
+        or not (eff_viewer.can_see("local_private") and eff_viewer.can_see("repo_private"))
+    )
     empty: dict[str, Any] = {
         "opted_in": False,
         "personas": [],
@@ -3246,24 +3266,62 @@ def _collect_orchestration_snapshot(
                     ep_meta, _ = streams._split_front_matter(raw_ep)
                 except Exception:  # noqa: BLE001
                     ep_meta = {}
-            if exclude_private and streams._is_epic_meta_private(ep_meta):
+            ep_is_priv = bool(
+                cns_privacy.is_epic_in_private_stream(root, ep.root)
+                or streams._is_epic_meta_private(ep_meta)
+                or ep_meta.get("is_private") is True
+                or ep_meta.get("private") is True
+            )
+            ep_scope = streams._derive_item_scope_id(
+                explicit_scope=ep_meta.get("scope_id"),
+                visibility=ep_meta.get("visibility"),
+                is_private=ep_is_priv,
+            )
+            if eff_exclude_private and ep_is_priv:
+                continue
+            if not eff_viewer.can_see(ep_scope):
                 continue
             ep_team = str(ep_meta.get("team") or "").strip()
             if ep_team:
                 team_epics.setdefault(ep_team, []).append(ep.name)
 
             try:
-                cards, _ = eff_epic_mod.load_cards(ep)
+                cards, _ = eff_epic_mod.load_cards(ep, viewer=eff_viewer)
             except Exception:  # noqa: BLE001
                 continue
             for cid, card in cards.items():
+                if str(getattr(card, "read_state", "readable") or "readable") in ("locked", "redacted"):
+                    continue
+                if getattr(card, "error", None):
+                    continue
                 uid = f"{ep.name}/{cid}"
                 vis = str(card.opt("visibility") or "").strip().lower()
-                if exclude_private and (
-                    vis in ("private", "local_private")
-                    or bool(card.meta.get("private") is True)
+                c_meta = getattr(card, "meta", None) if isinstance(getattr(card, "meta", None), dict) else {}
+                c_is_priv = bool(
+                    ep_is_priv
+                    or vis in ("private", "local_private", "repo_private")
+                    or c_meta.get("private") is True
+                    or c_meta.get("is_private") is True
                     or str(card.opt("stream") or "").strip().lower() == "private"
-                ):
+                    or cns_privacy.card_matches_private_policy(card_meta=c_meta, repo_root=root)
+                )
+                raw_c_scope = str(c_meta.get("scope_id") or "").strip()
+                if raw_c_scope:
+                    c_scope = streams._derive_item_scope_id(
+                        explicit_scope=raw_c_scope,
+                        visibility=vis,
+                        is_private=c_is_priv,
+                    )
+                else:
+                    c_scope = streams._derive_item_scope_id(
+                        visibility=vis,
+                        is_private=c_is_priv,
+                    )
+                    if c_scope == "public" and ep_scope != "public":
+                        c_scope = ep_scope
+                if not eff_viewer.can_see(c_scope):
+                    continue
+                if eff_exclude_private and c_is_priv:
                     continue
                 c_persona = str(card.opt("persona") or "").strip()
                 c_team = str(card.opt("team") or "").strip()
@@ -3578,10 +3636,69 @@ def _collect_autopilot_dry_run_payload(
             for ep in _discover_epics_for_site(ctx.repo_root, ctx.epic_mod):
                 if epic_id and ep.name != epic_id:
                     continue
-                if excl_priv and cns_privacy.is_epic_in_private_stream(ctx.repo_root, ep.root):
+                ep_is_priv = bool(cns_privacy.is_epic_in_private_stream(ctx.repo_root, ep.root))
+                ep_scope = "local_private" if ep_is_priv else "public"
+                ep_md = next(
+                    (
+                        cand
+                        for cand in (getattr(ep, "meta_dir", ep.root) / "EPIC.md", ep.root / "EPIC.md")
+                        if cand.is_file() and not cand.is_symlink()
+                    ),
+                    None,
+                )
+                if ep_md is not None:
+                    try:
+                        ep_meta_dr, _ = cns_privacy._split_card_front_matter(ep_md)
+                        if not isinstance(ep_meta_dr, dict):
+                            ep_meta_dr = {}
+                    except Exception:  # noqa: BLE001
+                        ep_meta_dr = {}
+                    ep_is_priv = bool(
+                        ep_is_priv
+                        or streams._is_epic_meta_private(ep_meta_dr)
+                        or ep_meta_dr.get("is_private") is True
+                        or ep_meta_dr.get("private") is True
+                    )
+                    ep_scope = streams._derive_item_scope_id(
+                        explicit_scope=ep_meta_dr.get("scope_id"),
+                        visibility=ep_meta_dr.get("visibility"),
+                        is_private=ep_is_priv,
+                    )
+                if excl_priv and ep_is_priv:
                     continue
-                cards, _ = ctx.epic_mod.load_cards(ep)
+                if not _eff_v.can_see(ep_scope):
+                    continue
+                cards, _ = ctx.epic_mod.load_cards(ep, viewer=_eff_v)
                 for rc in ctx.epic_mod.ready_cards(cards, repo_root=ctx.repo_root):
+                    if str(getattr(rc, "read_state", "readable") or "readable") in ("locked", "redacted"):
+                        continue
+                    rc_meta = getattr(rc, "meta", None) if isinstance(getattr(rc, "meta", None), dict) else {}
+                    rc_vis = str(rc.opt("visibility") or "").strip().lower()
+                    rc_is_priv = bool(
+                        ep_is_priv
+                        or rc_vis in ("private", "local_private", "repo_private")
+                        or rc_meta.get("private") is True
+                        or rc_meta.get("is_private") is True
+                        or cns_privacy.card_matches_private_policy(card_meta=rc_meta, repo_root=ctx.repo_root)
+                    )
+                    raw_rc_scope = str(rc_meta.get("scope_id") or "").strip()
+                    if raw_rc_scope:
+                        rc_scope = streams._derive_item_scope_id(
+                            explicit_scope=raw_rc_scope,
+                            visibility=rc_vis,
+                            is_private=rc_is_priv,
+                        )
+                    else:
+                        rc_scope = streams._derive_item_scope_id(
+                            visibility=rc_vis,
+                            is_private=rc_is_priv,
+                        )
+                        if rc_scope == "public" and ep_scope != "public":
+                            rc_scope = ep_scope
+                    if not _eff_v.can_see(rc_scope):
+                        continue
+                    if excl_priv and rc_is_priv:
+                        continue
                     ready_items.append({"card_uid": f"{ep.name}/{rc.id}", "outcome": "ready_preview", "reason": "autopilot_module_not_installed"})
         except Exception:  # noqa: BLE001
             pass

@@ -2068,16 +2068,34 @@ def build_next_batch_audit(
     include_planned_epics: bool = True,
     autopilot_tier2_allowed: bool = False,
     epic_mod: Any | None = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Build a deterministic, offline 6-bucket next-batch triage audit for ``repo_root``.
 
     Scans all repository epics/streams (respecting ``cns_privacy`` boundaries when
-    ``exclude_private=True``) and open follow-ons (via ``cns_followon.list_followons``),
-    classifies every actionable item through ``classify_next_batch_tier()``, and
-    returns a JSON-serializable summary, bucketed items, and an Autopilot plan.
+    ``exclude_private=True`` and ``viewer`` scope clearance when supplied) and open
+    follow-ons (via ``cns_followon.list_followons``), classifies every actionable item
+    through ``classify_next_batch_tier()``, and returns a JSON-serializable summary,
+    bucketed items, and an Autopilot plan.
     """
     em = _resolve_epic_mod(epic_mod)
     root = Path(repo_root).expanduser().resolve()
+
+    try:
+        import streams as _cns_streams
+    except ImportError:
+        from . import streams as _cns_streams
+
+    eff_viewer = _cns_streams._resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=True if exclude_private else None,
+        default_exclude_private=bool(exclude_private),
+    )
+    eff_exclude_private = bool(
+        exclude_private
+        or eff_viewer.is_static_export
+        or not (eff_viewer.can_see("local_private") and eff_viewer.can_see("repo_private"))
+    )
 
     norm_mode = str(mode or "interactive").strip().lower()
     if norm_mode not in ("interactive", "autopilot"):
@@ -2091,7 +2109,7 @@ def build_next_batch_audit(
         root,
         em,
         configured_streams=configured_streams,
-        exclude_private=bool(exclude_private),
+        exclude_private=eff_exclude_private,
     )
 
     quarantine_epic_cache: dict[str, tuple[dict[str, Any], bool, bool]] = {}
@@ -2154,15 +2172,26 @@ def build_next_batch_audit(
             policy=policy,
             configured_streams=configured_streams,
         )
-        if exclude_private and ep_is_priv:
+        if eff_exclude_private and ep_is_priv:
             continue
 
         ep_meta = _read_epic_meta_dict(ep, em)
+        ep_scope = _cns_streams._derive_item_scope_id(
+            explicit_scope=ep_meta.get("scope_id"),
+            visibility=ep_meta.get("visibility"),
+            is_private=bool(
+                ep_is_priv
+                or ep_meta.get("private") is True
+                or ep_meta.get("is_private") is True
+            ),
+        )
+        if not eff_viewer.can_see(ep_scope):
+            continue
         ep_status = str(ep_meta.get("status") or "").strip().lower()
         ep_kind = str(ep_meta.get("kind") or "").strip().lower()
         ep_stream = str(ep_meta.get("stream") or "").strip().lower()
         ep_title = _extract_epic_title(ep, ep_meta, em)
-        cards, _errs = em.load_cards(ep)
+        cards, _errs = em.load_cards(ep, viewer=eff_viewer)
         follow_map: dict[str, str | None] | None = None
         moved_follow_fn = getattr(em, "moved_follow", None)
         if callable(moved_follow_fn):
@@ -2172,7 +2201,11 @@ def build_next_batch_audit(
                 follow_map = None
 
         visible_cards: dict[str, Any] = {}
+        locked_card_count = 0
         for cid, c in cards.items():
+            if str(getattr(c, "read_state", "readable") or "readable") in ("locked", "redacted"):
+                locked_card_count += 1
+                continue
             if c.error:
                 continue
             if c.meta.get("archived") is True or c.meta.get("trashed") is True:
@@ -2183,14 +2216,38 @@ def build_next_batch_audit(
                 policy=policy,
                 repo_root=root,
             )
+            c_meta = c.meta if isinstance(getattr(c, "meta", None), dict) else {}
+            raw_c_scope = str(c_meta.get("scope_id") or "").strip()
+            if raw_c_scope:
+                c_scope = _cns_streams._derive_item_scope_id(
+                    explicit_scope=raw_c_scope,
+                    visibility=c.opt("visibility"),
+                    is_private=c_is_priv,
+                )
+            else:
+                c_scope = _cns_streams._derive_item_scope_id(
+                    visibility=c.opt("visibility"),
+                    is_private=bool(
+                        c_is_priv
+                        or c_meta.get("private") is True
+                        or c_meta.get("is_private") is True
+                    ),
+                )
+                if c_scope == "public" and ep_scope != "public":
+                    c_scope = ep_scope
+            if not eff_viewer.can_see(c_scope):
+                locked_card_count += 1
+                continue
             if exclude_private and c_is_priv:
                 continue
             visible_cards[cid] = (c, c_is_priv)
 
-        total_open_card_count = sum(
+        total_open_card_count = locked_card_count + sum(
             1
             for c in cards.values()
-            if c.meta.get("archived") is not True
+            if str(getattr(c, "read_state", "readable") or "readable") not in ("locked", "redacted")
+            and not c.error
+            and c.meta.get("archived") is not True
             and c.meta.get("trashed") is not True
             and c.status in ("open", "todo", "in_progress", "blocked")
         )
@@ -2403,7 +2460,7 @@ def build_next_batch_audit(
             open_fos = cns_followon.list_followons(
                 root,
                 status="open",
-                exclude_private=bool(exclude_private),
+                exclude_private=eff_exclude_private,
             )
         except Exception:
             open_fos = []

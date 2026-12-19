@@ -1643,19 +1643,24 @@ def _existing_card_ids_spi(
     store: Any = None,
     viewer: Any = None,
 ) -> set[str]:
-    if store is not None and not store.capabilities().posix_path_backed:
-        cs = _storage_spi()
-        eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    eff_store = (
+        store
+        if store is not None
+        else cs.StoreRegistry.for_repo(repo_root).get_provider(cs.DEFAULT_MOUNT)
+    )
+    if eff_store is not None and not eff_store.capabilities().posix_path_backed:
         ep_rel = _epic_rel_posix(epic, repo_root)
         ids: set[str] = set()
         for meta_name in ("_cns", "_eos"):
             prefix = f"{ep_rel}/{meta_name}/work" if ep_rel else f"{meta_name}/work"
-            for entry in store.list_refs(prefix, viewer=eff_viewer, recursive=False):
+            for entry in eff_store.list_refs(prefix, viewer=eff_viewer, recursive=False):
                 lkey = entry.ref.logical_key
                 if lkey.endswith(".md"):
                     ids.add(Path(lkey).stem)
         return ids
-    existing_cards, _ = epic_mod.load_cards(epic)
+    existing_cards, _ = epic_mod.load_cards(epic, viewer=eff_viewer)
     return set(existing_cards.keys())
 
 
@@ -1689,11 +1694,11 @@ def _write_plan_atomically(
     today = epic_mod.today_et()
     eff_cfg = epic_mod._effective_repo_config(repo_root)
     local_handle = str(cns_config.resolve_local_identity(repo_root, eff_cfg).get("handle") or "").strip() or None
-    is_non_posix = store is not None and not store.capabilities().posix_path_backed
     if store is not None:
         eff_store = store
     else:
         eff_store = cs.StoreRegistry.for_repo(repo_root).get_provider(cs.DEFAULT_MOUNT)
+    is_non_posix = not eff_store.capabilities().posix_path_backed
 
     if lease_provider is not None:
         mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)

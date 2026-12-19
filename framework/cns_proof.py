@@ -5763,7 +5763,7 @@ def compute_proof_readiness_snapshot(
 
     for ep in epics:
         try:
-            cards, _ = epic_mod.load_cards(ep)
+            cards, _ = epic_mod.load_cards(ep, viewer=viewer)
         except Exception:
             continue
         is_ep_priv = _is_epic_private(
@@ -5797,6 +5797,19 @@ def compute_proof_readiness_snapshot(
             pass
         for cid in sorted(cards.keys()):
             c = cards[cid]
+            c_rstate_snap = str(getattr(c, "read_state", "readable") or "readable")
+            if c_rstate_snap in ("locked", "redacted"):
+                _lk_match_snap = re.search(r"\(scope=([^)]+)\)", str(getattr(c, "error", "") or ""))
+                _lk_meta_snap = getattr(c, "meta", None) if isinstance(getattr(c, "meta", None), dict) else {}
+                _lk_scope_snap = (
+                    _lk_match_snap.group(1).strip()
+                    if _lk_match_snap
+                    else str(_lk_meta_snap.get("scope_id") or ep_scope_snap).strip() or ep_scope_snap
+                )
+                if eff_visible is None or _lk_scope_snap not in eff_visible:
+                    locked_scopes_snap.add(_lk_scope_snap)
+                    locked_artifact_count_snap += 1
+                continue
             if getattr(c, "error", None):
                 continue
             is_priv = is_ep_priv or _is_card_or_epic_private(
@@ -5814,7 +5827,12 @@ def compute_proof_readiness_snapshot(
             else:
                 _rv_c_snap = c_meta_snap.get("visibility")
                 _c_vis_low = _rv_c_snap.strip().lower() if isinstance(_rv_c_snap, str) else ""
-                if _rv_c_snap is True or _c_vis_low in ("private", "local_private", "internal") or bool(c_meta_snap.get("private", False)):
+                if (
+                    _rv_c_snap is True
+                    or _c_vis_low in ("private", "local_private", "internal")
+                    or bool(c_meta_snap.get("private", False))
+                    or c_meta_snap.get("is_private") is True
+                ):
                     c_scope_snap = "local_private"
                 elif _c_vis_low == "repo_private":
                     c_scope_snap = "repo_private"

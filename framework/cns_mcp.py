@@ -4108,7 +4108,7 @@ def _tool_new_card(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, An
 def _tool_bug(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     raw_cid = args.get("card_id")
     ep, card_id = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=raw_cid)
-    _enforce_epic_viewer_access(server, ep, args, op_label="bug creation")
+    eff_viewer_bug = _enforce_epic_viewer_access(server, ep, args, op_label="bug creation")
     _check_new_card_pause_gate(server.repo_root, f"create bug {card_id or 'BUG'}")
     safe_owns = _validate_repo_relative_paths(args.get("owns_paths"), field_name="owns_paths")
     sec_ctx = _security_context(server.repo_root)
@@ -4143,13 +4143,15 @@ def _tool_bug(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     if privacy_probe.get("decision") == "redirect_to_private_stream" and privacy_probe.get("target_epic_dir"):
         target_dir = Path(privacy_probe["target_epic_dir"]).resolve()
         if target_dir != ep.root.resolve():
-            ep = epic_mod.load_epic(target_dir)
+            redir_ep = epic_mod.load_epic(target_dir)
+            eff_viewer_bug = _enforce_epic_viewer_access(server, redir_ep, args, op_label="bug creation")
+            ep = redir_ep
             if privacy_probe.get("redirected_stream_id"):
                 target_stream = str(privacy_probe["redirected_stream_id"])
 
     with epic_mod.epic_lock(ep):
         if not card_id:
-            existing, _ = epic_mod.load_cards(ep)
+            existing, _ = epic_mod.load_cards(ep, viewer=eff_viewer_bug)
             card_id = epic_mod._next_card_id_unlocked(
                 ep,
                 "BUG",
@@ -4487,6 +4489,28 @@ def _tool_usage_record(server: "EosMcpServer", args: dict[str, Any]) -> dict[str
         if raw_card
         else (None, None, "", "")
     )
+    if target_ep is not None:
+        _enforce_card_lifecycle_privacy(server, target_ep, resolved_cid or raw_card, args)
+    elif raw_card:
+        probe_epic = epic_arg or (raw_card.rsplit("/", 1)[0].strip() if "/" in raw_card else None)
+        probe_cid = raw_card.rsplit("/", 1)[-1].strip() if "/" in raw_card else raw_card
+        if probe_epic:
+            ep_chk: Any = None
+            cid_chk: str | None = None
+            try:
+                ep_chk, cid_chk = _resolve_epic_and_card(server.repo_root, probe_epic, card_id=probe_cid)
+            except epic_mod.CnsError:
+                if epic_arg is not None:
+                    raise
+                priv_names, priv_rels, _ = _collect_private_epic_scope(server.repo_root)
+                if _is_private_path_or_epic_ref(probe_epic, priv_names, priv_rels):
+                    eff_excl_u, _gv_u, _sc_u = _resolve_mcp_exclude_private(server, args)
+                    if eff_excl_u:
+                        raise cns_privacy.PrivacyPolicyError(
+                            f"Access to private epic {probe_epic!r} usage record is blocked under MCP profile={server.profile!r}."
+                        )
+            if ep_chk is not None:
+                _enforce_card_lifecycle_privacy(server, ep_chk, cid_chk or probe_cid, args)
     ev = cns_device.record_usage_event(
         server.repo_root,
         kind=str(args.get("kind") or "usage"),
@@ -6109,12 +6133,38 @@ def _collect_repo_card_worktree_maps(
                 m_sc = re.search(r"\(scope=([^)]+)\)", err_txt)
                 cand_sc = m_sc.group(1).strip() if m_sc else ""
                 locked_scope = cand_sc if cs.is_valid_scope_id(cand_sc) else cs.SCOPE_LOCAL_PRIVATE
+                bind_branch: str | None = None
+                bind_status = "locked"
+                if card.path is not None and cs.is_valid_scope_id(locked_scope):
+                    try:
+                        # Internal binding-only read: keeps worktree/branch tagged with locked_scope
+                        # so list_worktrees/worktree_status/worktree_gc redact or hide isolated-scope
+                        # worktrees instead of exposing them as unbound public worktrees.
+                        _bind_viewer = cs.ViewerContext.create(
+                            "mcp_internal_bind",
+                            visible=frozenset(cs.CORE_SCOPE_TIERS) | frozenset({locked_scope}),
+                            is_static_export=False,
+                            multi_user=False,
+                        )
+                        _bind_card = epic_mod.parse_card(card.path, viewer=_bind_viewer)
+                        if not _bind_card.error:
+                            bind_branch = _bind_card.opt("branch")
+                            raw_wt_lk = _bind_card.opt("worktree")
+                            if raw_wt_lk:
+                                cand_lk = Path(str(raw_wt_lk).strip()).expanduser()
+                                if not cand_lk.is_absolute():
+                                    cand_lk = primary / cand_lk
+                                card_worktrees[uid] = str(cns_worktree._realpath_path(cand_lk))
+                            if _bind_card.status:
+                                bind_status = _bind_card.status
+                    except Exception:  # noqa: BLE001 — fail closed as locked
+                        pass
                 meta_by_uid[uid] = {
                     "uid": uid,
                     "epic": ep.name,
                     "card_id": cid,
-                    "status": "locked",
-                    "branch": None,
+                    "status": bind_status,
+                    "branch": bind_branch,
                     "is_private": True,
                     "scope_id": locked_scope,
                 }
@@ -6159,8 +6209,9 @@ def _tool_list_worktrees(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
         server.repo_root, epic_arg=epic_arg
     )
     sec_ctx = _security_context(server.repo_root)
+    eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
     exclude_private_req = _resolve_binary_exclude_private(
-        server, args, multi_user=sec_ctx["multi_user"]
+        server, args, eff_viewer=eff_viewer, multi_user=sec_ctx["multi_user"]
     )
     profile_allows_private = server.profile in ("owner_readonly", "core", "cos", "full")
     private_epic_names, private_epic_rels, _ = _collect_private_epic_scope(server.repo_root)
@@ -6174,6 +6225,7 @@ def _tool_list_worktrees(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
                 if info["card_id"] == bound_id:
                     bound_meta = info
                     break
+        bound_scope = str(bound_meta.get("scope_id") or "").strip() if bound_meta else None
         is_priv_wt = bool(bound_meta and bound_meta.get("is_private")) or _is_private_path_or_epic_ref(
             str(wt.get("branch") or ""), private_epic_names, private_epic_rels
         )
@@ -6182,8 +6234,19 @@ def _tool_list_worktrees(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
             is_multi_user=sec_ctx["multi_user"],
             is_private_stream=is_priv_wt,
             exclude_private_requested=exclude_private_req,
+            viewer=eff_viewer,
+            item_scope=bound_scope,
         )
         filter_priv = gate == "filter_private"
+        # Hide non-primary worktrees bound to isolated scopes (e.g. mount:*, tenant:*, stream:*)
+        # when the caller's token lacks clearance for that scope.
+        if (
+            filter_priv
+            and not bool(wt.get("is_primary"))
+            and bound_scope
+            and bound_scope not in ("public", "repo_private", "local_private")
+        ):
+            continue
         bound_out: dict[str, Any] | None = None
         if bound_meta is not None:
             if filter_priv:
@@ -6207,21 +6270,49 @@ def _tool_list_worktrees(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
             if (filter_priv and wt.get("branch"))
             else wt.get("branch")
         )
+        path_out = (
+            "[redacted]"
+            if (filter_priv and not bool(wt.get("is_primary")))
+            else wt["path"]
+        )
+        head_sha_out = (
+            None
+            if (filter_priv and not bool(wt.get("is_primary")))
+            else wt.get("head_sha")
+        )
+        priv_extra_terms: tuple[str, ...] = ()
+        if filter_priv and bound_meta is not None:
+            priv_extra_terms = tuple(
+                str(x)
+                for x in (
+                    bound_meta.get("uid"),
+                    bound_meta.get("card_id"),
+                    bound_meta.get("epic"),
+                    bound_meta.get("branch"),
+                )
+                if x
+            )
         dirty_eos_out = [
-            _scrub_private_refs(p, server.repo_root, private_epic_names, private_epic_rels)
+            _scrub_private_refs(
+                p,
+                server.repo_root,
+                private_epic_names,
+                private_epic_rels,
+                extra_terms=priv_extra_terms,
+            )
             if filter_priv
             else p
             for p in (wt.get("dirty_eos_files") or [])
         ]
         rows.append(
             {
-                "path": wt["path"],
+                "path": path_out,
                 "exists": bool(wt["exists"]),
                 "is_primary": bool(wt["is_primary"]),
                 "is_linked": bool(wt["is_linked"]),
                 "provider": wt["provider"],
                 "branch": branch_out,
-                "head_sha": wt.get("head_sha"),
+                "head_sha": head_sha_out,
                 "detached": bool(wt.get("detached")),
                 "locked": bool(wt.get("locked")),
                 "prunable": bool(wt.get("prunable")),
@@ -6249,6 +6340,7 @@ def _tool_worktree_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[
     wt_arg = str(args.get("worktree") or "").strip() or None
 
     sec_ctx = _security_context(server.repo_root)
+    eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
     profile_allows_private = server.profile in ("owner_readonly", "core", "cos", "full")
     private_epic_names, private_epic_rels, _ = _collect_private_epic_scope(server.repo_root)
 
@@ -6262,27 +6354,49 @@ def _tool_worktree_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[
     if card_arg is not None:
         ep, clean_cid = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=card_arg)
         assert clean_cid is not None
+        _enforce_card_lifecycle_privacy(server, ep, clean_cid, args)
         card_path = ep.work / f"{clean_cid}.md"
         if not card_path.is_file():
             raise epic_mod.CnsError(f"Card {clean_cid!r} not found at {ep.display(card_path)}")
-        card = epic_mod.parse_card(card_path)
+        card = epic_mod.parse_card(card_path, viewer=eff_viewer)
+        if getattr(card, "read_state", "readable") in ("locked", "redacted"):
+            raise cns_privacy.PrivacyPolicyError(
+                f"Access to private card {ep.name}/{clean_cid} worktree status is blocked under MCP profile={server.profile!r}"
+                + (" in multi_user mode." if sec_ctx["multi_user"] else ".")
+            )
         if card.error:
             raise epic_mod.CnsError(f"{card_path.name}: {card.error}")
         is_priv = cns_rewind.is_private_card_context(
             card.meta, repo_root=server.repo_root, epic_root=ep.root
         )
+        ep_priv_wt, ep_scope_wt = _epic_scope_info(
+            server.repo_root,
+            ep,
+            private_epic_ids=private_epic_names,
+            private_rel_prefixes=private_epic_rels,
+        )
+        card_scope_wt = _derive_effective_card_scope(
+            card.meta, ep_scope_wt, card_private=(is_priv or ep_priv_wt)
+        )
         eff_wt_excl = _resolve_binary_exclude_private(
-            server, args, multi_user=sec_ctx["multi_user"]
+            server, args, eff_viewer=eff_viewer, multi_user=sec_ctx["multi_user"]
         )
         gate = evaluate_mcp_resource_gate(
             profile_allows_private_opt_in=profile_allows_private,
             is_multi_user=sec_ctx["multi_user"],
-            is_private_stream=is_priv,
+            is_private_stream=bool(is_priv or ep_priv_wt or card_scope_wt != "public"),
             exclude_private_requested=eff_wt_excl,
+            viewer=eff_viewer,
+            item_scope=card_scope_wt,
         )
-        filter_priv = gate == "filter_private"
-        ep_name = "[redacted]" if filter_priv else ep.name
-        card_id_out = "[redacted]" if filter_priv else card.id
+        if gate == "filter_private" or not eff_viewer.can_see(card_scope_wt):
+            raise cns_privacy.PrivacyPolicyError(
+                f"Access to private card {ep.name}/{clean_cid} worktree status is blocked under MCP profile={server.profile!r}"
+                + (" in multi_user mode." if sec_ctx["multi_user"] else ".")
+            )
+        filter_priv = False
+        ep_name = ep.name
+        card_id_out = card.id
         card_obj_id = card.id
         card_obj_ep = ep.name
         card_branch = card.opt("branch")
@@ -6352,13 +6466,15 @@ def _tool_worktree_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[
             )
         )
         eff_wt_excl = _resolve_binary_exclude_private(
-            server, args, multi_user=sec_ctx["multi_user"]
+            server, args, eff_viewer=eff_viewer, multi_user=sec_ctx["multi_user"]
         )
         gate = evaluate_mcp_resource_gate(
             profile_allows_private_opt_in=profile_allows_private,
             is_multi_user=sec_ctx["multi_user"],
             is_private_stream=is_priv_wt,
             exclude_private_requested=eff_wt_excl,
+            viewer=eff_viewer,
+            item_scope=(str(bound_meta.get("scope_id") or "").strip() if bound_meta else None),
         )
         filter_priv = gate == "filter_private"
         if bound_meta is not None:
@@ -8363,6 +8479,7 @@ def _tool_knowledge_flag(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
         raise ValueError("cns_knowledge_flag card_id must start with 'KFL-'")
 
     ep, card_id = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=raw_cid)
+    eff_viewer_kf = _enforce_epic_viewer_access(server, ep, args, op_label="knowledge flag")
     _check_new_card_pause_gate(server.repo_root, f"create knowledge flag {card_id or 'KFL'}")
 
     safe_owns = _validate_repo_relative_paths(args.get("owns_paths"), field_name="owns_paths") or []
@@ -8414,9 +8531,14 @@ def _tool_knowledge_flag(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
     if target_card:
         _, tgt_cid = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=target_card)
         if tgt_cid:
+            _enforce_card_lifecycle_privacy(server, ep, tgt_cid, args)
             t_path = ep.work / f"{tgt_cid}.md"
             if t_path.is_file() and not t_path.is_symlink():
-                t_obj = epic_mod.parse_card(t_path)
+                t_obj = epic_mod.parse_card(t_path, viewer=eff_viewer_kf)
+                if getattr(t_obj, "read_state", "readable") in ("locked", "redacted"):
+                    raise cns_privacy.PrivacyPolicyError(
+                        f"Access to private card {ep.name}/{tgt_cid} knowledge flag is blocked under MCP profile={server.profile!r}."
+                    )
                 if not t_obj.error and t_obj.meta.get("quarantine") is True:
                     target_quarantined = True
 
@@ -8465,7 +8587,9 @@ def _tool_knowledge_flag(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
     if privacy_probe.get("decision") == "redirect_to_private_stream" and privacy_probe.get("target_epic_dir"):
         target_dir = Path(privacy_probe["target_epic_dir"]).resolve()
         if target_dir != ep.root.resolve():
-            ep = epic_mod.load_epic(target_dir)
+            redir_ep = epic_mod.load_epic(target_dir)
+            eff_viewer_kf = _enforce_epic_viewer_access(server, redir_ep, args, op_label="knowledge flag")
+            ep = redir_ep
             if privacy_probe.get("redirected_stream_id"):
                 target_stream = str(privacy_probe["redirected_stream_id"])
 
@@ -8486,7 +8610,7 @@ def _tool_knowledge_flag(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
 
     with epic_mod.epic_lock(ep):
         if not card_id:
-            existing, _ = epic_mod.load_cards(ep)
+            existing, _ = epic_mod.load_cards(ep, viewer=eff_viewer_kf)
             card_id = epic_mod._next_card_id_unlocked(
                 ep,
                 "KFL",
@@ -8917,14 +9041,13 @@ def _tool_workflows_list(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
 def _tool_workflow_plan(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     import cns_blueprints as _eos_bp  # noqa: PLC0415
 
-    exclude_private, _gate_verdict, _sec_ctx = _resolve_mcp_exclude_private(server, args)
+    _exclude_private, _gate_verdict, sec_ctx_wf = _resolve_mcp_exclude_private(server, args)
+    eff_viewer_wf = _resolve_server_viewer(server, args, multi_user=sec_ctx_wf["multi_user"])
     ep = None
     if args.get("epic"):
         ep, _ = _resolve_epic_and_card(server.repo_root, args.get("epic"), card_id=None)
-        if exclude_private and ep is not None and cns_privacy.is_epic_in_private_stream(server.repo_root, ep.root):
-            raise cns_privacy.PrivacyPolicyError(
-                f"Access to private epic {ep.name!r} is blocked under MCP profile={server.profile!r}."
-            )
+        if ep is not None:
+            eff_viewer_wf = _enforce_epic_viewer_access(server, ep, args, op_label="workflow plan")
     raw_vars = args.get("variables")
     variables: dict[str, str] | None = None
     if raw_vars is not None:
@@ -8933,7 +9056,8 @@ def _tool_workflow_plan(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
         variables = {str(k): str(v) for k, v in raw_vars.items()}
     max_depth = int(args.get("max_depth", _eos_bp.DEFAULT_MAX_WORKFLOW_DEPTH))
     team = str(args["team"]).strip() if args.get("team") else None
-    res = _eos_bp.plan_workflow(
+    res = _call_with_optional_viewer(
+        _eos_bp.plan_workflow,
         str(args["name"]),
         repo_root=server.repo_root,
         variables=variables,
@@ -8941,6 +9065,7 @@ def _tool_workflow_plan(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
         epic=ep,
         epic_mod=epic_mod if ep is not None else None,
         team=team,
+        viewer=eff_viewer_wf,
     )
     return _scrub_host_paths_obj(res, server.repo_root)
 

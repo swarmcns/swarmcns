@@ -539,17 +539,20 @@ def _global_eos_dir() -> Path:
     return cand_new
 
 
-def _raw_global_eos_dir() -> Path:
+def _raw_global_eos_dir(*, allow_permission_error: bool = False) -> Path:
     for env_key in ("CNS_HOME", "CNS_GLOBAL_HOME", "EOS_HOME", "EOS_GLOBAL_HOME"):
         raw = os.environ.get(env_key, "").strip()
         if raw:
             return Path(raw).expanduser()
     cand_new = Path.home() / ".cns"
-    if cand_new.exists() or cand_new.is_symlink():
-        return cand_new
     cand_old = Path.home() / ".eos"
-    if cand_old.exists() or cand_old.is_symlink():
-        return cand_old
+    for cand in (cand_new, cand_old):
+        try:
+            if cand.exists() or cand.is_symlink():
+                return cand
+        except PermissionError:
+            if not allow_permission_error:
+                raise
     return cand_new
 
 
@@ -1358,6 +1361,25 @@ def _explain_private_policy_match(
     src_vis_low = str(eff_src_vis or "").strip().lower()
     if src_vis_low == "private_email":
         reasons.append("source_visibility is 'private_email'")
+
+    raw_scope_id = meta.get("scope_id")
+    if raw_scope_id is not None:
+        scope_id_str = str(raw_scope_id).strip()
+        scope_id_low = scope_id_str.lower()
+        if scope_id_low and scope_id_low not in ("public", "tracked"):
+            if scope_id_low in ("private", "local_private"):
+                reasons.append(f"scope_id is {scope_id_str!r}")
+            elif scope_id_low == "repo_private":
+                if posture in ("public", "private_may_publish"):
+                    reasons.append(f"scope_id 'repo_private' is blocked in {posture!r} posture")
+            else:
+                # Non-public scope_id (e.g. mount:*, tenant:*, or unrecognized) never classifies as public.
+                reasons.append(f"scope_id is non-public ({scope_id_str!r})")
+
+    if meta.get("is_private") is True:
+        reasons.append("is_private is true")
+    if meta.get("private") is True:
+        reasons.append("private is true")
 
     if meta.get("private_department") is True:
         reasons.append("private_department is true")
@@ -2250,10 +2272,10 @@ def compute_privacy_policy_sha256(repo_root: Path | str) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
-def _default_ledger_path(ledger_path: Path | None) -> Path:
+def _default_ledger_path(ledger_path: Path | None, *, allow_permission_error: bool = False) -> Path:
     if ledger_path is not None:
         return Path(ledger_path).expanduser().resolve()
-    return (_raw_global_eos_dir() / "repo_privacy_ledger.json").expanduser()
+    return (_raw_global_eos_dir(allow_permission_error=allow_permission_error) / "repo_privacy_ledger.json").expanduser()
 
 
 def _default_exceptions_path(exceptions_path: Path | None) -> Path:
@@ -2350,9 +2372,27 @@ def verify_repo_privacy_pin(
 ) -> dict[str, Any]:
     """Verify repository privacy posture and config hash against out-of-band human pin."""
     root = Path(repo_root).expanduser().resolve()
-    target_ledger = _default_ledger_path(ledger_path)
+    eff_strict = (
+        bool(strict_pinning)
+        if strict_pinning is not None
+        else bool(isinstance(policy, dict) and policy.get("strict_pinning"))
+    )
+    target_ledger: Path | None = None
     try:
+        target_ledger = _default_ledger_path(ledger_path, allow_permission_error=not eff_strict)
         doc = _read_out_of_band_json(target_ledger, label="repo_privacy_ledger.json")
+    except PermissionError as exc:
+        if eff_strict:
+            return {
+                "ok": False,
+                "valid": False,
+                "pinned": False,
+                "reason": "deny_policy_pin_tampered",
+                "message": f"Out-of-band privacy ledger unreachable under strict_pinning: {exc}",
+                "ledger_path": str(target_ledger) if target_ledger is not None else "",
+            }
+        # OS sandboxes may block stat/read of out-of-repo ~/.cns when strict_pinning is off.
+        doc = {}
     except PrivacyPolicyError as exc:
         return {
             "ok": False,
@@ -2360,7 +2400,7 @@ def verify_repo_privacy_pin(
             "pinned": False,
             "reason": "deny_policy_pin_tampered",
             "message": str(exc),
-            "ledger_path": str(target_ledger),
+            "ledger_path": str(target_ledger) if target_ledger is not None else "",
         }
 
     try:
@@ -2379,12 +2419,6 @@ def verify_repo_privacy_pin(
     current_sha = compute_privacy_policy_sha256(root)
     repos = doc.get("repos") if isinstance(doc.get("repos"), dict) else {}
     entry = repos.get(str(root))
-
-    eff_strict = (
-        bool(strict_pinning)
-        if strict_pinning is not None
-        else bool(isinstance(policy, dict) and policy.get("strict_pinning"))
-    )
 
     if isinstance(entry, dict):
         exp_posture = str(entry.get("repo_posture") or "").strip().lower()
