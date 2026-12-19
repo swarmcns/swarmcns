@@ -6875,11 +6875,14 @@ def load_autopilot_status_log(
     limit: int | None = None,
     exclude_private: bool = False,
     newest_first: bool = True,
+    viewer: Any = None,
 ) -> list[dict[str, Any]]:
     """Load status log entries from ``.cns-local/autopilot_status_log.jsonl`` with optional filters."""
     root = Path(repo_root).expanduser().resolve()
     entries = _read_status_log_unlocked(root)
-    priv_epics, priv_uids = _collect_private_epic_scope(root) if exclude_private else (set(), set())
+    priv_epics, priv_uids = (
+        _collect_private_epic_scope(root, viewer=viewer) if exclude_private else (set(), set())
+    )
 
     filtered: list[dict[str, Any]] = []
     for raw_entry in entries:
@@ -7713,16 +7716,34 @@ def _scrub_text_for_blocked_scope(
         return s
     assert blocked_scope is not None
     tok_re = blocked_scope.get("token_re")
-    if tok_re is not None:
-        s = tok_re.sub("[redacted]", s)
-    for rel_p in sorted(
+    rel_paths = sorted(
         {str(p) for p in (blocked_scope.get("priv_rel_paths") or ()) if str(p or "").strip()},
         key=len,
         reverse=True,
-    ):
-        if rel_p in s:
-            s = s.replace(rel_p, "[redacted]")
-    return s
+    )
+
+    def _has_blocked(seg: str) -> bool:
+        if tok_re is not None and tok_re.search(seg):
+            return True
+        return any(rel_p in seg for rel_p in rel_paths)
+
+    if not _has_blocked(s):
+        return s
+
+    out_lines: list[str] = []
+    for line in s.splitlines():
+        if not _has_blocked(line):
+            out_lines.append(line)
+            continue
+        if ";" in line:
+            clean_clauses = [c.strip() for c in line.split(";") if c.strip() and not _has_blocked(c)]
+            if clean_clauses:
+                out_lines.append("; ".join(clean_clauses))
+            else:
+                out_lines.append("[redacted]")
+        else:
+            out_lines.append("[redacted]")
+    return "\n".join(out_lines)
 
 
 def _filter_status_blockers_for_viewer(
@@ -7881,6 +7902,7 @@ def build_autopilot_status_report(
         limit=history,
         exclude_private=eff_excl_binary,
         newest_first=True,
+        viewer=eff_viewer,
     )
     latest_any = history_rows[0] if history_rows else None
     if latest_any is None:
@@ -7891,10 +7913,13 @@ def build_autopilot_status_report(
             limit=1,
             exclude_private=eff_excl_binary,
             newest_first=True,
+            viewer=eff_viewer,
         )
         latest_any = fallback_rows[0] if fallback_rows else None
 
-    priv_epics, priv_uids = _collect_private_epic_scope(root) if eff_excl_binary else (set(), set())
+    priv_epics, priv_uids = (
+        _collect_private_epic_scope(root, viewer=eff_viewer) if eff_excl_binary else (set(), set())
+    )
     try:
         import streams as _streams_rep  # type: ignore[import-not-found]
     except ImportError:

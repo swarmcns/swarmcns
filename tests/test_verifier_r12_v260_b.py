@@ -156,7 +156,23 @@ def test_p0_r12_1_collect_private_card_scope_includes_sidecars(tmp_path: Path) -
 
 def test_p0_r12_1_autopilot_report_filters_sidecar_and_isolated_scopes(tmp_path: Path) -> None:
     repo = _make_r12_b_repo(tmp_path)
+    # 1. Clean public entry (visible to all scopes including public).
     cns_autopilot_kernel.append_autopilot_status_entry(
+        repo,
+        {
+            "state": "running",
+            "escalation_tier": 0,
+            "is_private": False,
+            "summary_one_liner": "Public progress on S1-PUB",
+            "blockers": [{"card_uid": "EPIC_001_PUB/S1-PUB", "reason": "PUBLIC_REASON"}],
+            "what_succeeded": ["EPIC_001_PUB/S1-PUB"],
+            "status_markdown": "## Autopilot\n- OK: EPIC_001_PUB/S1-PUB (PUBLIC_REASON)\n",
+        },
+    )
+    # 2. Mixed sidecar entry written via append_autopilot_status_entry: automatically tagged is_private=True
+    # because it references sidecar-scoped S2-SIDECAR-LP and S2-SC, so public viewers never see it,
+    # while local_private viewers see S2-SIDECAR-LP and never S2-SC.
+    mixed_rec = cns_autopilot_kernel.append_autopilot_status_entry(
         repo,
         {
             "state": "paused",
@@ -182,6 +198,56 @@ def test_p0_r12_1_autopilot_report_filters_sidecar_and_isolated_scopes(tmp_path:
             ),
         },
     )
+    assert mixed_rec["is_private"] is True
+
+    # 3. Also test legacy raw is_private=False status_log lines (defense-in-depth read scrubbing):
+    # one referencing S2-SIDECAR-LP + S2-SC, and one referencing only S1-PUB + S2-SC (no local_private).
+    import time as _time_mod
+
+    now_ep = _time_mod.time()
+    log_path = cns_autopilot_kernel.autopilot_status_log_path(repo)
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "ts_epoch": now_ep,
+                    "state": "paused",
+                    "escalation_tier": 1,
+                    "is_private": False,
+                    "summary_one_liner": "Legacy entry S1-PUB S2-SIDECAR-LP S2-SC",
+                    "why_stopped": {"code": "blocked", "summary": "S2-SIDECAR-LP SECRET_LP_REASON; S2-SC SECRET_VAULT_REASON"},
+                    "blockers": [
+                        {"card_uid": "EPIC_001_PUB/S1-PUB", "reason": "PUBLIC_REASON"},
+                        {"card_uid": "EPIC_001_PUB/S2-SIDECAR-LP", "reason": "SECRET_LP_REASON"},
+                        {"card_uid": "EPIC_001_PUB/S2-SC", "reason": "SECRET_VAULT_REASON"},
+                    ],
+                    "what_succeeded": [
+                        "EPIC_001_PUB/S1-PUB",
+                        "EPIC_001_PUB/S2-SIDECAR-LP",
+                        "EPIC_001_PUB/S2-SC",
+                    ],
+                }
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "ts_epoch": now_ep + 1.0,
+                    "state": "paused",
+                    "escalation_tier": 1,
+                    "is_private": False,
+                    "summary_one_liner": "Vault entry S1-PUB S2-SC",
+                    "blockers": [
+                        {"card_uid": "EPIC_001_PUB/S1-PUB", "reason": "PUBLIC_REASON"},
+                        {"card_uid": "EPIC_001_PUB/S2-SC", "reason": "SECRET_VAULT_REASON"},
+                    ],
+                    "what_succeeded": [
+                        "EPIC_001_PUB/S1-PUB",
+                        "EPIC_001_PUB/S2-SC",
+                    ],
+                }
+            )
+            + "\n"
+        )
 
     for profile, req_args in (("readonly", {}), ("full", {"exclude_private": False})):
         srv_pub = cns_mcp.CnsMcpServer(repo, profile=profile, allowed_scopes=["public"])
@@ -208,7 +274,7 @@ def test_p0_r12_1_autopilot_report_filters_sidecar_and_isolated_scopes(tmp_path:
     assert is_err_ep
     assert "PrivacyPolicyError" in json.dumps(rep_ep)
 
-    # Viewer with mount:vault (NO local_private) sees S2-SC but NOT S2-SIDECAR-LP.
+    # Viewer with mount:vault (NO local_private) sees S1-PUB and S2-SC but NOT S2-SIDECAR-LP.
     srv_mnt = cns_mcp.CnsMcpServer(repo, profile="full", allowed_scopes=["public", "mount:vault"])
     is_err_mnt, rep_mnt = _call_tool(srv_mnt, "cns_autopilot_report", {"include_markdown": True, "exclude_private": False})
     assert not is_err_mnt, rep_mnt
