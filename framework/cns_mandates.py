@@ -3199,7 +3199,12 @@ def register_decision(
             summary=f"Registered blocking decision {dec_id}: {result_entry['title']}",
             actor=owner_agent or norm_actor_type,
             decision_id=dec_id,
-            metadata={"epic": epic, "dispute_stage": dispute_stage, "target_paths": clean_paths},
+            metadata={
+                "epic": epic,
+                "dispute_stage": dispute_stage,
+                "target_paths": clean_paths,
+                "blocked_cards": list(result_entry.get("blocked_cards") or []),
+            },
         )
     return {"ok": True, "deduplicated": deduplicated, "decision": result_entry}
 
@@ -3280,7 +3285,13 @@ def resolve_decision(
         summary=f"Decision {dec_id} resolved by {clean_actor}: {clean_res}",
         actor=clean_actor,
         decision_id=dec_id,
-        metadata={"stage": eff_stage, "actor_type": "human" if is_human else "agent"},
+        metadata={
+            "epic": str(out.get("epic") or ""),
+            "stage": eff_stage,
+            "actor_type": "human" if is_human else "agent",
+            "target_paths": list(out.get("target_paths") or []),
+            "blocked_cards": list(out.get("blocked_cards") or []),
+        },
     )
     return {"ok": True, "decision": out}
 
@@ -3334,7 +3345,13 @@ def lock_rolled_back_decision(
         summary=f"Decision {dec_id} rolled back & locked by human ({reversal_id or 'causal_rollback'})",
         actor=actor,
         decision_id=dec_id,
-        metadata={"reversal_id": reversal_id, "reason": reason},
+        metadata={
+            "epic": str(out.get("epic") or ""),
+            "reversal_id": reversal_id,
+            "reason": reason,
+            "target_paths": list(out.get("target_paths") or []),
+            "blocked_cards": list(out.get("blocked_cards") or []),
+        },
     )
     return {"ok": True, "decision": out}
 

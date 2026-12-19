@@ -3418,6 +3418,282 @@ def _is_autopilot_ref_private(
     return False
 
 
+def _viewer_has_isolated_scope(eff_viewer: Any) -> bool:
+    """Return True when ``eff_viewer`` holds any scope outside core tiers (e.g. ``mount:*``)."""
+    if eff_viewer is None:
+        return False
+    cs = streams._storage_spi()
+    vis = getattr(eff_viewer, "visible", None) or ()
+    return any(s not in cs.CORE_SCOPE_TIERS for s in vis)
+
+
+def _scrub_kill_switch_text(
+    text: Any,
+    private_epic_names: set[str],
+    private_rel_prefixes: list[str],
+    private_card_uids: set[str],
+    private_only_card_ids: set[str],
+    *,
+    block_local_dotdirs: bool,
+    repo_root: Path,
+    excl_priv: bool,
+) -> str:
+    """Redact any clause/line referencing blocked scopes so adjacent reason text never leaks."""
+    s = str(text or "")
+    if not s:
+        return ""
+
+    def _clause_has_blocked(clause: str) -> bool:
+        if not clause.strip():
+            return False
+        if block_local_dotdirs and (
+            ".cns-local" in clause or ".eos-local" in clause or "/private/" in clause.lower()
+        ):
+            return True
+        if any(p and p in clause for p in private_rel_prefixes):
+            return True
+        if any(uid and uid in clause for uid in private_card_uids):
+            return True
+        for ep_name in private_epic_names:
+            if ep_name and re.search(rf"(?<![A-Za-z0-9_]){re.escape(ep_name)}(?![A-Za-z0-9_])", clause):
+                return True
+        for cid in private_only_card_ids:
+            if cid and len(cid) >= 2 and re.search(
+                rf"(?<![A-Za-z0-9_-]){re.escape(cid)}(?![A-Za-z0-9_-])", clause
+            ):
+                return True
+        return False
+
+    def _split_top_level_clauses(raw: str) -> list[tuple[str, str]]:
+        # Returns list of (clause_text, trailing_separator) preserving original delimiters.
+        parts: list[tuple[str, str]] = []
+        buf: list[str] = []
+        depth = 0
+        i = 0
+        n = len(raw)
+        while i < n:
+            ch = raw[i]
+            if ch in "([{":
+                depth += 1
+                buf.append(ch)
+                i += 1
+                continue
+            if ch in ")]}" and depth > 0:
+                depth -= 1
+                buf.append(ch)
+                i += 1
+                continue
+            if ch in "\n;|":
+                sep_end = i + 1
+                while sep_end < n and raw[sep_end] in " \t":
+                    sep_end += 1
+                parts.append(("".join(buf), raw[i:sep_end]))
+                buf = []
+                i = sep_end
+                continue
+            if depth == 0:
+                m_and = re.match(r"(\s+and\s+)", raw[i:], re.IGNORECASE)
+                if m_and:
+                    parts.append(("".join(buf), m_and.group(1)))
+                    buf = []
+                    i += len(m_and.group(1))
+                    continue
+            buf.append(ch)
+            i += 1
+        parts.append(("".join(buf), ""))
+        return parts
+
+    out_chunks: list[str] = []
+    for clause, sep in _split_top_level_clauses(s):
+        if _clause_has_blocked(clause):
+            out_chunks.append("[redacted]")
+        else:
+            clean = cns_proof.sanitize_public_text(clause, repo_root=repo_root) if excl_priv else clause
+            out_chunks.append(clean)
+        if sep:
+            out_chunks.append(sep)
+    result = "".join(out_chunks)
+    result = re.sub(r"\[redacted\](\s+and\s+\[redacted\])+", "[redacted]", result, flags=re.IGNORECASE)
+    return result
+
+
+def _is_reflex_token_blocked(
+    token: Any,
+    private_epic_names: set[str],
+    private_rel_prefixes: list[str],
+    private_card_uids: set[str],
+    private_only_card_ids: set[str],
+    *,
+    block_local_dotdirs: bool,
+) -> bool:
+    """Return True if a reflex key/target/hop identifier references any viewer-blocked scope."""
+    raw = str(token or "").strip()
+    if not raw:
+        return False
+    if block_local_dotdirs and (".cns-local" in raw or ".eos-local" in raw or "/private/" in raw.lower()):
+        return True
+    candidates = [raw]
+    if "::" in raw:
+        candidates.extend(seg.strip() for seg in raw.split("::") if seg.strip())
+    for cand in candidates:
+        cur = cand
+        changed = True
+        while changed:
+            changed = False
+            for pfx in ("wake_on:", "board:", "card:"):
+                if cur.startswith(pfx):
+                    cur = cur[len(pfx) :]
+                    changed = True
+        if not cur:
+            continue
+        for uid in private_card_uids:
+            if uid and (cur == uid or cur.startswith(uid + "/") or cur.endswith("/" + uid)):
+                return True
+        if _is_autopilot_ref_private(
+            cur, private_epic_names, private_rel_prefixes, block_local_dotdirs=block_local_dotdirs
+        ):
+            return True
+        segs = [seg for seg in re.split(r"[:/\s]+", cur) if seg]
+        if any(seg in private_only_card_ids for seg in segs):
+            return True
+    return False
+
+
+def _filter_reflex_status_for_viewer(
+    reflex: dict[str, Any],
+    private_epic_names: set[str],
+    private_rel_prefixes: list[str],
+    private_card_uids: set[str],
+    private_only_card_ids: set[str],
+    *,
+    viewer: Any = None,
+    check_is_private_flag: bool = True,
+) -> dict[str, Any]:
+    """Defensively filter reflex status maps/events/rules against viewer-blocked scopes."""
+    if not isinstance(reflex, dict):
+        return reflex
+    viewer_is_static = bool(getattr(viewer, "is_static_export", False)) if viewer is not None else False
+    viewer_sees_lp = bool(viewer is not None and not viewer_is_static and viewer.can_see("local_private"))
+    block_local_dotdirs = viewer is None or not viewer_sees_lp
+
+    def _tok_blocked(val: Any) -> bool:
+        return _is_reflex_token_blocked(
+            val,
+            private_epic_names,
+            private_rel_prefixes,
+            private_card_uids,
+            private_only_card_ids,
+            block_local_dotdirs=block_local_dotdirs,
+        )
+
+    out = dict(reflex)
+    blocked_hop_keys: set[str] = set()
+    blocked_targets: set[str] = set()
+    raw_events = out.get("recent_events")
+    if isinstance(raw_events, list):
+        clean_events: list[Any] = []
+        dropped_events = 0
+        for ev in raw_events:
+            if not isinstance(ev, dict):
+                clean_events.append(ev)
+                continue
+            tk = str(ev.get("target_key") or "")
+            hk = str(ev.get("hop_key") or "")
+            chk = str(ev.get("card_hop_key") or "")
+            if (
+                _is_autopilot_record_private(
+                    ev,
+                    private_epic_names,
+                    private_rel_prefixes,
+                    private_card_uids,
+                    private_only_card_ids,
+                    viewer=viewer,
+                    check_is_private_flag=check_is_private_flag,
+                )
+                or _tok_blocked(tk)
+                or _tok_blocked(hk)
+                or _tok_blocked(chk)
+                or any(
+                    _tok_blocked(ev.get(k))
+                    for k in ("summary", "reason", "note", "message", "card_uid", "epic_id", "epic", "card")
+                )
+            ):
+                if hk:
+                    blocked_hop_keys.add(hk)
+                if chk:
+                    blocked_hop_keys.add(chk)
+                if tk:
+                    blocked_targets.add(tk)
+                dropped_events += 1
+                continue
+            clean_events.append(
+                _scrub_blocked_refs_in_payload(
+                    ev, private_epic_names, private_rel_prefixes, private_card_uids, private_only_card_ids
+                )
+            )
+        out["recent_events"] = clean_events
+        if dropped_events and isinstance(out.get("dedup_history_count"), int):
+            out["dedup_history_count"] = max(len(clean_events), out["dedup_history_count"] - dropped_events)
+            if out["dedup_history_count"] > len(clean_events):
+                out["dedup_history_count"] = len(clean_events)
+
+    for hop_k in ("card_hops", "hop_counts"):
+        raw_map = out.get(hop_k)
+        if isinstance(raw_map, dict):
+            out[hop_k] = {
+                k: v
+                for k, v in raw_map.items()
+                if k not in blocked_hop_keys and not _tok_blocked(k)
+            }
+    raw_cd = out.get("last_fired_at")
+    if isinstance(raw_cd, dict):
+        out["last_fired_at"] = {
+            k: v
+            for k, v in raw_cd.items()
+            if k not in blocked_targets
+            and not _tok_blocked(k)
+            and not ("::" in str(k) and str(k).split("::", 1)[1] in blocked_targets)
+        }
+    raw_rules = out.get("rules")
+    if isinstance(raw_rules, list):
+        clean_rules = [
+            _scrub_blocked_refs_in_payload(
+                r, private_epic_names, private_rel_prefixes, private_card_uids, private_only_card_ids
+            )
+            for r in raw_rules
+            if not isinstance(r, dict)
+            or not _is_autopilot_record_private(
+                r,
+                private_epic_names,
+                private_rel_prefixes,
+                private_card_uids,
+                private_only_card_ids,
+                viewer=viewer,
+                check_is_private_flag=check_is_private_flag,
+            )
+        ]
+        if len(clean_rules) != len(raw_rules) and isinstance(out.get("config"), dict):
+            cfg_copy = dict(out["config"])
+            cfg_copy["rules_count"] = len(clean_rules)
+            cfg_copy["enabled_rules_count"] = sum(
+                1 for r in clean_rules if isinstance(r, dict) and r.get("enabled", True)
+            )
+            out["config"] = cfg_copy
+        out["rules"] = clean_rules
+    if isinstance(out.get("config_warnings"), list):
+        out["config_warnings"] = [
+            _scrub_blocked_scope_text(
+                w, private_epic_names, private_rel_prefixes, private_card_uids, private_only_card_ids
+            )
+            for w in out["config_warnings"]
+        ]
+    if isinstance(out.get("error"), str) and out["error"]:
+        out["error"] = _scrub_blocked_scope_text(
+            out["error"], private_epic_names, private_rel_prefixes, private_card_uids, private_only_card_ids
+        )
+    return out
+
+
 def _is_autopilot_record_private(
     rec: Mapping[str, Any],
     private_epic_names: set[str],
@@ -3426,12 +3702,19 @@ def _is_autopilot_record_private(
     private_only_card_ids: set[str],
     *,
     viewer: Any = None,
+    check_is_private_flag: bool | None = None,
 ) -> bool:
     import cns_storage_git as _cs_git  # noqa: PLC0415
 
     viewer_is_static = bool(getattr(viewer, "is_static_export", False)) if viewer is not None else False
     viewer_sees_lp = bool(viewer is not None and not viewer_is_static and viewer.can_see("local_private"))
     block_local_dotdirs = viewer is None or not viewer_sees_lp
+    viewer_has_isolated = _viewer_has_isolated_scope(viewer) and not viewer_is_static
+    eff_check_priv = (
+        (block_local_dotdirs and not viewer_has_isolated)
+        if check_is_private_flag is None
+        else bool(check_is_private_flag)
+    )
 
     rec_scope = str(rec.get("scope_id") or "").strip()
     if rec_scope:
@@ -3445,10 +3728,16 @@ def _is_autopilot_record_private(
         elif (viewer_is_static and norm_rs != "public") or not viewer.can_see(norm_rs):
             return True
 
-    if block_local_dotdirs and (
-        bool(rec.get("is_private")) or str(rec.get("visibility") or "").strip().lower() == "private"
-    ):
-        return True
+    if bool(rec.get("is_private")) or str(rec.get("visibility") or "").strip().lower() == "private":
+        if eff_check_priv:
+            return True
+        if block_local_dotdirs:
+            has_scope_anchor = any(
+                str(rec.get(k) or "").strip()
+                for k in ("epic_id", "epic", "card_uid", "source_card_uid", "uid", "card_id", "card")
+            ) or bool(rec.get("target_paths"))
+            if not has_scope_anchor:
+                return True
 
     def _ref_blocked(val: Any) -> bool:
         return _is_autopilot_ref_private(
@@ -3479,27 +3768,40 @@ def _is_autopilot_record_private(
     ep_val = str(rec.get("epic_id") or rec.get("epic") or "").strip()
     if ep_val and _ref_blocked(ep_val):
         return True
-    for uid_field in ("card_uid", "source_card_uid", "card_id"):
+    for uid_field in ("card_uid", "source_card_uid", "uid", "card_id", "card"):
         if _card_token_blocked(rec.get(uid_field), ep_val):
             return True
-    for list_field in ("blocked_cards", "affected_cards", "cards"):
+    for list_field in ("blocked_cards", "affected_cards", "cards", "wave_card_ids"):
         vals = rec.get(list_field)
         if isinstance(vals, (list, tuple, set)):
             for cv in vals:
                 if _card_token_blocked(cv, ep_val):
                     return True
-    for tp in rec.get("target_paths") or ():
-        if _ref_blocked(tp):
-            return True
+    for path_field in ("target_paths", "owns_paths"):
+        p_vals = rec.get(path_field)
+        if isinstance(p_vals, (list, tuple, set)):
+            for tp in p_vals:
+                if _ref_blocked(tp):
+                    return True
     meta = rec.get("metadata")
     if isinstance(meta, Mapping):
+        parent_has_anchor = any(
+            str(rec.get(k) or "").strip()
+            for k in ("epic_id", "epic", "card_uid", "source_card_uid", "uid", "card_id", "card")
+        ) or bool(rec.get("target_paths"))
+        meta_to_check = dict(meta)
+        if parent_has_anchor and not eff_check_priv:
+            meta_to_check.pop("is_private", None)
+            if str(meta_to_check.get("visibility") or "").strip().lower() == "private":
+                meta_to_check.pop("visibility", None)
         if _is_autopilot_record_private(
-            meta,
+            meta_to_check,
             private_epic_names,
             private_rel_prefixes,
             private_card_uids,
             private_only_card_ids,
             viewer=viewer,
+            check_is_private_flag=eff_check_priv,
         ):
             return True
     return False
@@ -4086,14 +4388,14 @@ def _filter_quarantined_cards_for_viewer(
         ep_by_name = {ep.name: ep for ep in epics}
         repo_res = repo_root.resolve()
         sc_ok, sidecar_map = _load_merged_sidecar_scope_map(repo_res)
-        if not sc_ok and (eff_viewer.is_static_export or not eff_viewer.can_see("local_private")):
+        if not sc_ok:
             return []
     except Exception:  # noqa: BLE001 — fail closed on scope resolution error
-        return [] if need_strict else raw_list
+        return []
 
     viewer_key = str(getattr(eff_viewer, "viewer_clearance_hash", "") or "")
     ep_scopes_by_viewer: dict[tuple[str, str], tuple[bool, str]] = {}
-    cards_by_viewer_ep: dict[tuple[str, str], dict[str, Any]] = {}
+    cards_by_viewer_ep: dict[tuple[str, str], dict[str, Any] | None] = {}
     kept: list[str] = []
     for uid in raw_list:
         if "/" in uid:
@@ -4101,20 +4403,25 @@ def _filter_quarantined_cards_for_viewer(
         else:
             ep_name, cid = "", uid
         ep = ep_by_name.get(ep_name) if ep_name else None
+        scan_failed = False
         if ep is None:
             for cand_ep in epics:
                 v_ck = (viewer_key, cand_ep.name)
                 if v_ck not in cards_by_viewer_ep:
                     try:
                         c_map, _ = em.load_cards(cand_ep, viewer=eff_viewer)
-                    except Exception:  # noqa: BLE001
-                        c_map = {}
-                    cards_by_viewer_ep[v_ck] = c_map
-                if cid in cards_by_viewer_ep[v_ck]:
+                        cards_by_viewer_ep[v_ck] = c_map
+                    except Exception:  # noqa: BLE001 — fail closed on StorageError/read error
+                        cards_by_viewer_ep[v_ck] = None
+                cached_map = cards_by_viewer_ep[v_ck]
+                if cached_map is None:
+                    scan_failed = True
+                    continue
+                if cid in cached_map:
                     ep = cand_ep
                     break
         if ep is None:
-            if not need_strict:
+            if not need_strict and not scan_failed:
                 kept.append(uid)
             continue
         ep_ck = (viewer_key, ep.name)
@@ -4146,10 +4453,13 @@ def _filter_quarantined_cards_for_viewer(
         if ep_ck not in cards_by_viewer_ep:
             try:
                 c_map, _ = em.load_cards(ep, viewer=eff_viewer)
-            except Exception:  # noqa: BLE001
-                c_map = {}
-            cards_by_viewer_ep[ep_ck] = c_map
-        card = cards_by_viewer_ep[ep_ck].get(cid)
+                cards_by_viewer_ep[ep_ck] = c_map
+            except Exception:  # noqa: BLE001 — fail closed on StorageError/read error
+                cards_by_viewer_ep[ep_ck] = None
+        ep_cards = cards_by_viewer_ep[ep_ck]
+        if ep_cards is None:
+            continue
+        card = ep_cards.get(cid)
         if card is None:
             if not need_strict:
                 kept.append(uid)
@@ -4473,6 +4783,9 @@ def _collect_autopilot_status_payload(
     repo_root = ctx.repo_root
     _eff_v, eff_bin_excl = ctx._resolve_eff_viewer(viewer)
     excl_priv = bool(eff_bin_excl if exclude_private is None else (exclude_private or eff_bin_excl))
+    ap_has_isolated = _viewer_has_isolated_scope(_eff_v) and not bool(getattr(_eff_v, "is_static_export", False))
+    use_binary_priv_sets = bool(excl_priv and not ap_has_isolated)
+    block_local_dotdirs = _eff_v is None or bool(getattr(_eff_v, "is_static_export", False)) or not _eff_v.can_see("local_private")
     priv_epics, priv_rels, priv_card_uids, priv_only_cids = _collect_autopilot_private_scope(
         repo_root,
         ctx.epic_mod,
@@ -4493,6 +4806,28 @@ def _collect_autopilot_status_payload(
             "escalated_sigkill": [],
             "skipped_unmanaged": [],
         }
+    if has_blocked_scope:
+        for ks_txt_k in ("reason", "clear_reason"):
+            if isinstance(kill_switch.get(ks_txt_k), str) and kill_switch[ks_txt_k]:
+                kill_switch[ks_txt_k] = _scrub_kill_switch_text(
+                    kill_switch[ks_txt_k],
+                    priv_epics,
+                    priv_rels,
+                    priv_card_uids,
+                    priv_only_cids,
+                    block_local_dotdirs=block_local_dotdirs,
+                    repo_root=repo_root,
+                    excl_priv=use_binary_priv_sets,
+                )
+        for ks_list_k in ("terminated", "escalated_sigkill", "skipped_unmanaged"):
+            if isinstance(kill_switch.get(ks_list_k), list) and kill_switch[ks_list_k]:
+                kill_switch[ks_list_k] = _scrub_blocked_refs_in_payload(
+                    kill_switch[ks_list_k],
+                    priv_epics,
+                    priv_rels,
+                    priv_card_uids,
+                    priv_only_cids,
+                )
 
     # 2. Budget pacing state
     cns_dev_mod = _load_eos_device()
@@ -4529,12 +4864,26 @@ def _collect_autopilot_status_payload(
         raw_agents = cns_board.list_agent_registry(
             repo_root,
             include_inactive=False,
-            exclude_private=excl_priv,
+            exclude_private=use_binary_priv_sets,
         )
         for rec in raw_agents:
             if not isinstance(rec, dict):
                 continue
+            if has_blocked_scope and _is_autopilot_record_private(
+                rec,
+                priv_epics,
+                priv_rels,
+                priv_card_uids,
+                priv_only_cids,
+                viewer=_eff_v,
+                check_is_private_flag=use_binary_priv_sets,
+            ):
+                continue
             item = dict(rec)
+            if has_blocked_scope and isinstance(item.get("note"), str) and item["note"]:
+                item["note"] = _scrub_blocked_scope_text(
+                    item["note"], priv_epics, priv_rels, priv_card_uids, priv_only_cids
+                )
             if excl_priv:
                 item.pop("worktree", None)
                 item.pop("host", None)
@@ -4556,9 +4905,27 @@ def _collect_autopilot_status_payload(
     }
     if cns_ref_mod is not None:
         try:
-            reflex = cns_ref_mod.get_reflex_status(repo_root, exclude_private=excl_priv)
+            reflex = cns_ref_mod.get_reflex_status(
+                repo_root,
+                exclude_private=use_binary_priv_sets,
+                viewer=_eff_v,
+            )
+            if has_blocked_scope:
+                reflex = _filter_reflex_status_for_viewer(
+                    reflex,
+                    priv_epics,
+                    priv_rels,
+                    priv_card_uids,
+                    priv_only_cids,
+                    viewer=_eff_v,
+                    check_is_private_flag=use_binary_priv_sets,
+                )
         except Exception as exc:  # noqa: BLE001
             reflex["error"] = str(exc)[:240]
+            if has_blocked_scope:
+                reflex["error"] = _scrub_blocked_scope_text(
+                    reflex["error"], priv_epics, priv_rels, priv_card_uids, priv_only_cids
+                )
 
     # 5. Admitted Skills & Observations
     cns_sk_mod = _load_eos_skills()
@@ -4578,10 +4945,10 @@ def _collect_autopilot_status_payload(
     }
     if cns_sk_mod is not None:
         try:
-            skills = cns_sk_mod.get_skills_status(repo_root, exclude_private=excl_priv, limit=20)
+            skills = cns_sk_mod.get_skills_status(repo_root, exclude_private=use_binary_priv_sets, limit=20)
             try:
                 all_obs = cns_sk_mod.list_observations(
-                    repo_root, exclude_private=excl_priv, include_fenced=True, limit=0
+                    repo_root, exclude_private=use_binary_priv_sets, include_fenced=True, limit=0
                 )
             except Exception:  # noqa: BLE001
                 all_obs = list(skills.get("observations") or [])
@@ -4590,7 +4957,13 @@ def _collect_autopilot_status_payload(
                 for o in all_obs
                 if isinstance(o, dict)
                 and not _is_autopilot_record_private(
-                    o, priv_epics, priv_rels, priv_card_uids, priv_only_cids, viewer=_eff_v
+                    o,
+                    priv_epics,
+                    priv_rels,
+                    priv_card_uids,
+                    priv_only_cids,
+                    viewer=_eff_v,
+                    check_is_private_flag=use_binary_priv_sets,
                 )
             ]
             excluded_obs_ids = {
@@ -4598,7 +4971,13 @@ def _collect_autopilot_status_payload(
                 for o in all_obs
                 if isinstance(o, dict)
                 and _is_autopilot_record_private(
-                    o, priv_epics, priv_rels, priv_card_uids, priv_only_cids, viewer=_eff_v
+                    o,
+                    priv_epics,
+                    priv_rels,
+                    priv_card_uids,
+                    priv_only_cids,
+                    viewer=_eff_v,
+                    check_is_private_flag=use_binary_priv_sets,
                 )
                 and str(o.get("observation_id") or "").strip()
             }
@@ -4610,7 +4989,11 @@ def _collect_autopilot_status_payload(
 
             try:
                 all_sk = cns_sk_mod.list_admitted_skills(
-                    repo_root, include_revoked=False, exclude_private=excl_priv, include_fenced=True, limit=0
+                    repo_root,
+                    include_revoked=False,
+                    exclude_private=use_binary_priv_sets,
+                    include_fenced=True,
+                    limit=0,
                 )
             except Exception:  # noqa: BLE001
                 all_sk = list(skills.get("admitted_skills") or [])
@@ -4619,7 +5002,13 @@ def _collect_autopilot_status_payload(
                 for s in all_sk
                 if isinstance(s, dict)
                 and not _is_autopilot_record_private(
-                    s, priv_epics, priv_rels, priv_card_uids, priv_only_cids, viewer=_eff_v
+                    s,
+                    priv_epics,
+                    priv_rels,
+                    priv_card_uids,
+                    priv_only_cids,
+                    viewer=_eff_v,
+                    check_is_private_flag=use_binary_priv_sets,
                 )
             ]
             excluded_skill_ids = {
@@ -4627,7 +5016,13 @@ def _collect_autopilot_status_payload(
                 for s in all_sk
                 if isinstance(s, dict)
                 and _is_autopilot_record_private(
-                    s, priv_epics, priv_rels, priv_card_uids, priv_only_cids, viewer=_eff_v
+                    s,
+                    priv_epics,
+                    priv_rels,
+                    priv_card_uids,
+                    priv_only_cids,
+                    viewer=_eff_v,
+                    check_is_private_flag=use_binary_priv_sets,
                 )
                 and str(s.get("skill_id") or "").strip()
             }
@@ -4638,8 +5033,8 @@ def _collect_autopilot_status_payload(
                     if sid_v in excluded_skill_ids and oid_v:
                         excluded_obs_ids.add(oid_v)
             skills["admitted_skills"] = filtered_sk[:20]
-            if excluded_skill_ids or excluded_obs_ids:
-                skills["admitted_count"] = len(filtered_sk)
+            skills["admitted_count"] = len(filtered_sk)
+            if excluded_skill_ids or excluded_obs_ids or has_blocked_scope:
                 clean_vids = [
                     vid for vid in (skills.get("verified_ids") or []) if vid not in excluded_skill_ids
                 ]
@@ -4653,9 +5048,40 @@ def _collect_autopilot_status_payload(
                         if (
                             str(t_item.get("skill_id") or "") in excluded_skill_ids
                             or str(t_item.get("observation_id") or "") in excluded_obs_ids
+                            or _is_autopilot_record_private(
+                                t_item,
+                                priv_epics,
+                                priv_rels,
+                                priv_card_uids,
+                                priv_only_cids,
+                                viewer=_eff_v,
+                                check_is_private_flag=use_binary_priv_sets,
+                            )
                         ):
                             t_item["skill_id"] = "[redacted_private]"
                             t_item["observation_id"] = "[redacted_private]"
+                err_list = skills.get("errors")
+                if isinstance(err_list, list) and err_list:
+                    scrub_terms = sorted(
+                        {t for t in (*excluded_skill_ids, *excluded_obs_ids) if t},
+                        key=len,
+                        reverse=True,
+                    )
+                    clean_errs: list[str] = []
+                    for raw_e_msg in err_list:
+                        e_msg = str(raw_e_msg or "")
+                        for st in scrub_terms:
+                            e_msg = re.sub(
+                                rf"(?<![A-Za-z0-9_-]){re.escape(st)}(?![A-Za-z0-9_-])",
+                                "[redacted_private]",
+                                e_msg,
+                            )
+                        if has_blocked_scope:
+                            e_msg = _scrub_blocked_scope_text(
+                                e_msg, priv_epics, priv_rels, priv_card_uids, priv_only_cids
+                            )
+                        clean_errs.append(e_msg)
+                    skills["errors"] = clean_errs
             if has_blocked_scope:
                 skills["observations"] = [
                     _scrub_blocked_refs_in_payload(
@@ -4670,7 +5096,12 @@ def _collect_autopilot_status_payload(
                     for s in (skills.get("admitted_skills") or [])
                 ]
         except Exception as exc:  # noqa: BLE001
-            skills["errors"] = [str(exc)[:240]]
+            err_txt = str(exc)[:240]
+            if has_blocked_scope:
+                err_txt = _scrub_blocked_scope_text(
+                    err_txt, priv_epics, priv_rels, priv_card_uids, priv_only_cids
+                )
+            skills["errors"] = [err_txt]
 
     # 6. ResultsLedger & Capability Profiles
     cns_kern_mod = _load_eos_autopilot_kernel()
@@ -4688,22 +5119,28 @@ def _collect_autopilot_status_payload(
         try:
             ledger_obj = cns_kern_mod.ResultsLedger(repo_root)
             ledger = ledger_obj.summarize(
-                exclude_private=excl_priv,
+                exclude_private=use_binary_priv_sets,
                 limit=15,
             )
-            all_ledger = ledger_obj.list_entries(limit=0, exclude_private=excl_priv)
+            all_ledger = ledger_obj.list_entries(limit=0, exclude_private=use_binary_priv_sets)
             visible_ledger = []
             for raw_e in all_ledger:
                 if not isinstance(raw_e, dict):
                     continue
                 if _is_autopilot_record_private(
-                    raw_e, priv_epics, priv_rels, priv_card_uids, priv_only_cids, viewer=_eff_v
+                    raw_e,
+                    priv_epics,
+                    priv_rels,
+                    priv_card_uids,
+                    priv_only_cids,
+                    viewer=_eff_v,
+                    check_is_private_flag=use_binary_priv_sets,
                 ):
                     continue
                 e_out = dict(raw_e)
                 for txt_k in ("summary", "reason"):
                     if isinstance(e_out.get(txt_k), str) and e_out[txt_k]:
-                        if excl_priv:
+                        if use_binary_priv_sets:
                             e_out[txt_k] = _scrub_autopilot_private_text(
                                 e_out[txt_k], repo_root, priv_epics, priv_rels
                             )
@@ -5489,10 +5926,47 @@ def _collect_flight_recorder_payload(
     )
     has_blocked = bool(excl_priv or priv_epics or priv_rels or priv_card_uids or priv_only_cids)
 
+    excluded_decision_ids: set[str] = set()
+    excluded_decision_keys: set[tuple[str, str]] = set()
+    excluded_bare_dids: set[str] = set()
+    visible_bare_dids: set[str] = set()
+    decisions_load_failed = False
+    try:
+        for dec in mand_mod.list_decisions(repo_root):
+            if not isinstance(dec, dict):
+                continue
+            did = str(dec.get("id") or dec.get("decision_id") or "").strip()
+            d_ep = str(dec.get("epic") or "").strip()
+            if _is_autopilot_record_private(
+                dec, priv_epics, priv_rels, priv_card_uids, priv_only_cids, viewer=eff_v
+            ):
+                if did:
+                    excluded_bare_dids.add(did)
+                    if d_ep:
+                        excluded_decision_keys.add((d_ep, did))
+                        excluded_decision_ids.add(f"{d_ep}/{did}")
+            elif did:
+                visible_bare_dids.add(did)
+    except Exception:  # noqa: BLE001 — fail closed on decision-linked events when ledger unreadable
+        decisions_load_failed = True
+    excluded_only_dids = excluded_bare_dids - visible_bare_dids
+
     events: list[dict[str, Any]] = []
     for row in raw_rows:
         if not isinstance(row, dict):
             continue
+        row_did = str(row.get("decision_id") or "").strip()
+        row_meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
+        row_ep = str(row.get("epic") or row_meta.get("epic") or "").strip()
+        if row_did:
+            if decisions_load_failed and has_blocked:
+                continue
+            if row_did in excluded_decision_ids:
+                continue
+            if (row_ep, row_did) in excluded_decision_keys:
+                continue
+            if row_did in excluded_only_dids:
+                continue
         if _is_autopilot_record_private(
             row, priv_epics, priv_rels, priv_card_uids, priv_only_cids, viewer=eff_v
         ):
@@ -5508,6 +5982,13 @@ def _collect_flight_recorder_payload(
             item = _scrub_blocked_refs_in_payload(
                 item, priv_epics, priv_rels, priv_card_uids, priv_only_cids
             )
+            if excluded_only_dids and isinstance(item.get("summary"), str) and item["summary"]:
+                for edid in sorted(excluded_only_dids, key=len, reverse=True):
+                    item["summary"] = re.sub(
+                        rf"(?<![A-Za-z0-9_-]){re.escape(edid)}(?![A-Za-z0-9_-])",
+                        "[redacted]",
+                        item["summary"],
+                    )
         events.append(item)
 
     return {

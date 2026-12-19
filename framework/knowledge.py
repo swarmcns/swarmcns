@@ -615,26 +615,78 @@ def compute_provenance_coverage(
     root = Path(repo_root).expanduser().resolve()
     real_root = Path(os.path.realpath(str(root)))
     eff_limit = max(0, int(limit))
+    eff_viewer = viewer
+    if eff_viewer is None and exclude_private:
+        try:
+            import cns_storage as _cns_st
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_storage as _cns_st  # type: ignore[no-redef]
+        eff_viewer = _cns_st.ViewerContext.public_only()
     eff_excl_private = bool(
         exclude_private
-        or (viewer is not None and (getattr(viewer, "is_static_export", False) or not viewer.can_see("local_private")))
+        or (
+            eff_viewer is not None
+            and (getattr(eff_viewer, "is_static_export", False) or not eff_viewer.can_see("local_private"))
+        )
     )
-    use_viewer = viewer is not None
-    # Load GitPlainStore sidecar scope map once if present.
+    use_viewer = eff_viewer is not None
+    # Monotonically merge .eos-local/ and .cns-local/ sidecar scope maps; fail closed on symlink/corrupt sidecar.
+    sidecar_ok = True
     sidecar_scope_map: dict[str, str] = {}
     if use_viewer or eff_excl_private:
         try:
-            _sc_file = root / ".cns-local" / "storage_scopes_default.json"
-            _legacy_sc = root / ".eos-local" / "storage_scopes_default.json"
-            if (_sc_file.is_file() and not _sc_file.is_symlink()) or (
-                _legacy_sc.is_file() and not _legacy_sc.is_symlink()
-            ):
-                import cns_storage_git as _cs_git_sc
+            import cns_storage_git as _cs_git_sc
 
-                _sc_store = _cs_git_sc.GitPlainStore(root)
-                with _sc_store._lock:
-                    sidecar_scope_map = dict(_sc_store._load_scope_map_locked())
-        except Exception:  # noqa: BLE001
+            merged_sc: dict[str, str] = {}
+            for dname in (".eos-local", ".cns-local"):
+                ldir = real_root / dname
+                if os.path.islink(str(ldir)):
+                    sidecar_ok = False
+                    break
+                if not ldir.is_dir():
+                    continue
+                sc_p = ldir / "storage_scopes_default.json"
+                if os.path.islink(str(sc_p)):
+                    sidecar_ok = False
+                    break
+                if not sc_p.exists():
+                    continue
+                if not sc_p.is_file():
+                    sidecar_ok = False
+                    break
+                raw_bytes, _st = _cs_git_sc._read_regular_nofollow(
+                    sc_p,
+                    max_bytes=16 * 1024 * 1024,
+                    ref_uri=f"cns://git_plain/default/{dname}/storage_scopes_default.json",
+                )
+                decoded = json.loads(raw_bytes.decode("utf-8"))
+                if not isinstance(decoded, dict):
+                    sidecar_ok = False
+                    break
+                raw_entries = (
+                    decoded["scopes"]
+                    if (
+                        "scopes" in decoded
+                        and isinstance(decoded.get("scopes"), dict)
+                        and set(decoded.keys()) <= {"version", "scopes"}
+                    )
+                    else decoded
+                )
+                for k, v in raw_entries.items():
+                    if not isinstance(k, str) or not k.strip():
+                        sidecar_ok = False
+                        break
+                    norm_v = _cs_git_sc.normalize_scope_id(v)
+                    norm_k = k.replace("\\", "/").strip("/")
+                    if norm_k:
+                        prev = merged_sc.get(norm_k)
+                        merged_sc[norm_k] = _cs_git_sc._more_restrictive_scope(prev, norm_v) if prev else norm_v
+                if not sidecar_ok:
+                    break
+            if sidecar_ok:
+                sidecar_scope_map = merged_sc
+        except Exception:  # noqa: BLE001 — fail closed on unreadable/corrupt/symlinked sidecar
+            sidecar_ok = False
             sidecar_scope_map = {}
 
     policy = cns_privacy.load_privacy_policy(root)
@@ -660,6 +712,8 @@ def compute_provenance_coverage(
     private_spec_paths: set[Path] = set()
 
     epic_payloads: list[dict[str, Any]] = []
+    if (use_viewer or eff_excl_private) and not sidecar_ok:
+        epics = []
     for ep in epics:
         ep_real = Path(os.path.realpath(str(ep.root)))
         try:
@@ -678,7 +732,7 @@ def compute_provenance_coverage(
             )
             if exclude_private and ep_priv:
                 continue
-            if not viewer.can_see(ep_scope):
+            if not eff_viewer.can_see(ep_scope):
                 continue
         else:
             ep_priv = _epic_is_private(
@@ -698,7 +752,7 @@ def compute_provenance_coverage(
         matches_filter = _epic_matches_filter(ep, ep_rel, epic_filter)
 
         try:
-            raw_cards, _errs = epic_mod.load_cards(ep, viewer=viewer) if use_viewer else epic_mod.load_cards(ep)
+            raw_cards, _errs = epic_mod.load_cards(ep, viewer=eff_viewer) if use_viewer else epic_mod.load_cards(ep)
         except Exception:  # noqa: BLE001
             raw_cards = {}
         try:
@@ -756,6 +810,17 @@ def compute_provenance_coverage(
                 )
                 c_explicit_scope = getattr(card, "scope_id", None) or card.meta.get("scope_id")
                 c_sidecar = sidecar_scope_map.get(card_rel)
+                c_sidecar_alt = None
+                if "/_cns/" in card_rel:
+                    c_sidecar_alt = sidecar_scope_map.get(card_rel.replace("/_cns/", "/_eos/", 1))
+                elif "/_eos/" in card_rel:
+                    c_sidecar_alt = sidecar_scope_map.get(card_rel.replace("/_eos/", "/_cns/", 1))
+                if c_sidecar and c_sidecar_alt:
+                    import cns_storage_git as _cs_git_sc_lk
+
+                    c_sidecar = _cs_git_sc_lk._more_restrictive_scope(c_sidecar, c_sidecar_alt)
+                elif not c_sidecar:
+                    c_sidecar = c_sidecar_alt
                 c_scope = _derive_coverage_scope(
                     explicit_scope=c_explicit_scope,
                     visibility=card.opt("visibility"),
@@ -770,7 +835,7 @@ def compute_provenance_coverage(
                     )
                 if is_priv and c_scope == "public":
                     c_scope = "local_private" if c_is_lp else "repo_private"
-                if (exclude_private and is_priv) or not viewer.can_see(c_scope):
+                if (exclude_private and is_priv) or not eff_viewer.can_see(c_scope):
                     continue
                 is_priv = bool(is_priv or c_scope != "public")
             else:
@@ -828,7 +893,7 @@ def compute_provenance_coverage(
                 )
                 if is_priv and d_scope == "public":
                     d_scope = "local_private" if d_is_lp else "repo_private"
-                if (exclude_private and is_priv) or not viewer.can_see(d_scope):
+                if (exclude_private and is_priv) or not eff_viewer.can_see(d_scope):
                     continue
                 is_priv = bool(is_priv or d_scope != "public")
             else:
@@ -902,7 +967,7 @@ def compute_provenance_coverage(
                         )
                         if c_priv and cl_scope == "public":
                             cl_scope = "local_private" if cl_is_lp else "repo_private"
-                        if (exclude_private and c_priv) or not viewer.can_see(cl_scope):
+                        if (exclude_private and c_priv) or not eff_viewer.can_see(cl_scope):
                             continue
                         c_priv = bool(c_priv or cl_scope != "public")
                     else:

@@ -6885,16 +6885,53 @@ def _filter_quarantined_cards_for_viewer(
     if viewer is None and not exclude_private:
         return raw_list
     try:
+        import cns_storage_git as _cs_git_q  # noqa: PLC0415
+
+        repo_res = root.resolve()
+        for dname in (".eos-local", ".cns-local"):
+            ldir = repo_res / dname
+            if os.path.islink(str(ldir)):
+                return []
+            if not ldir.is_dir():
+                continue
+            sc_p = ldir / "storage_scopes_default.json"
+            if os.path.islink(str(sc_p)):
+                return []
+            if not sc_p.exists():
+                continue
+            if not sc_p.is_file():
+                return []
+            raw_bytes, _st = _cs_git_q._read_regular_nofollow(
+                sc_p,
+                max_bytes=16 * 1024 * 1024,
+                ref_uri=f"cns://git_plain/default/{dname}/storage_scopes_default.json",
+            )
+            decoded = json.loads(raw_bytes.decode("utf-8"))
+            if not isinstance(decoded, dict):
+                return []
+            raw_entries = (
+                decoded["scopes"]
+                if (
+                    "scopes" in decoded
+                    and isinstance(decoded.get("scopes"), dict)
+                    and set(decoded.keys()) <= {"version", "scopes"}
+                )
+                else decoded
+            )
+            for k, v in raw_entries.items():
+                if not isinstance(k, str) or not k.strip():
+                    return []
+                _cs_git_q.normalize_scope_id(v)
         policy = cns_privacy.load_privacy_policy(root)
         cfg_streams = cns_privacy._load_all_configured_streams(root)
         epics = _resolve_target_epics(root, None)
         ep_by_name = {ep.name: ep for ep in epics}
     except Exception:  # noqa: BLE001 — fail closed on scope resolution error
-        return [] if need_strict else raw_list
+        return []
 
     viewer_key = str(getattr(eff_viewer, "viewer_clearance_hash", "") or "")
     ep_scopes_by_viewer: dict[tuple[str, str], tuple[bool, str]] = {}
-    cards_by_viewer_ep: dict[tuple[str, str], dict[str, Any]] = {}
+    cards_by_viewer_ep: dict[tuple[str, str], dict[str, Any] | None] = {}
     kept: list[str] = []
     for uid in raw_list:
         if "/" in uid:
@@ -6902,20 +6939,25 @@ def _filter_quarantined_cards_for_viewer(
         else:
             ep_name, cid = "", uid
         ep = ep_by_name.get(ep_name) if ep_name else None
+        scan_failed = False
         if ep is None:
             for cand_ep in epics:
                 v_ck = (viewer_key, cand_ep.name)
                 if v_ck not in cards_by_viewer_ep:
                     try:
                         c_map, _ = epic_mod.load_cards(cand_ep, viewer=eff_viewer)
-                    except Exception:  # noqa: BLE001
-                        c_map = {}
-                    cards_by_viewer_ep[v_ck] = c_map
-                if cid in cards_by_viewer_ep[v_ck]:
+                        cards_by_viewer_ep[v_ck] = c_map
+                    except Exception:  # noqa: BLE001 — fail closed on StorageError/read error
+                        cards_by_viewer_ep[v_ck] = None
+                cached_map = cards_by_viewer_ep[v_ck]
+                if cached_map is None:
+                    scan_failed = True
+                    continue
+                if cid in cached_map:
                     ep = cand_ep
                     break
         if ep is None:
-            if not need_strict:
+            if not need_strict and not scan_failed:
                 kept.append(uid)
             continue
         ep_ck = (viewer_key, ep.name)
@@ -6932,10 +6974,13 @@ def _filter_quarantined_cards_for_viewer(
         if ep_ck not in cards_by_viewer_ep:
             try:
                 c_map, _ = epic_mod.load_cards(ep, viewer=eff_viewer)
-            except Exception:  # noqa: BLE001
-                c_map = {}
-            cards_by_viewer_ep[ep_ck] = c_map
-        card = cards_by_viewer_ep[ep_ck].get(cid)
+                cards_by_viewer_ep[ep_ck] = c_map
+            except Exception:  # noqa: BLE001 — fail closed on StorageError/read error
+                cards_by_viewer_ep[ep_ck] = None
+        ep_cards = cards_by_viewer_ep[ep_ck]
+        if ep_cards is None:
+            continue
+        card = ep_cards.get(cid)
         if card is None:
             if not need_strict:
                 kept.append(uid)
