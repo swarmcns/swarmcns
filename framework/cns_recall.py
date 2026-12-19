@@ -1209,6 +1209,13 @@ class _SidecarNarrowingStoreWrapper:
                 self._cs_git_mod = None
         return self._cs_git_mod
 
+    def _is_repo_root_local_private_key(self, clean_k: str) -> bool:
+        if self._mount_root_res is None or self._mount_root_res != self._repo_root_res:
+            return False
+        if not clean_k:
+            return False
+        return _is_local_private_rel_posix(clean_k)
+
     def _epic_policy_scope_for_key(self, clean_k: str) -> str | None:
         if self._mount_root_res is None:
             return None
@@ -1223,8 +1230,12 @@ class _SidecarNarrowingStoreWrapper:
             prefix.append(seg)
             anc_rels.append("/".join(prefix))
         cands: list[str] = []
+        key_is_root_lp = self._is_repo_root_local_private_key(clean_k)
         for anc_rel in anc_rels:
-            if anc_rel not in self._epic_policy_cache:
+            anc_is_lp = self._is_repo_root_local_private_key(anc_rel)
+            exempt_anc_floor = anc_is_lp or key_is_root_lp
+            cache_key = f"__lp_anc__:{anc_rel}" if (key_is_root_lp and not anc_is_lp) else anc_rel
+            if cache_key not in self._epic_policy_cache:
                 anc_dir = self._mount_root_res if not anc_rel else (self._mount_root_res / anc_rel)
                 try:
                     cns_storage._check_confined_lexical_path(self._mount_root_res, anc_dir)
@@ -1236,13 +1247,14 @@ class _SidecarNarrowingStoreWrapper:
                         except ValueError:
                             anc_repo_rel = anc_rel
                         sc_anc_side = _sidecar_scope_for_epic(anc_repo_rel, self._scope_map)
+                    eff_anc_mount_floor = None if exempt_anc_floor else self._scope_floor
                     sc_val = _epic_frontmatter_and_mount_scope(
                         self._repo_root_res,
                         anc_dir,
                         ep_meta_dir_name=None,
                         registry=None,
                         policy=self._get_policy(),
-                        mount_scope_floor=self._scope_floor,
+                        mount_scope_floor=eff_anc_mount_floor,
                         stream_scope_floor=st_anc_sc,
                         sidecar_scope_floor=sc_anc_side,
                         lattice=self._lattice,
@@ -1257,8 +1269,8 @@ class _SidecarNarrowingStoreWrapper:
                         )
                 except Exception:  # noqa: BLE001
                     sc_val = cns_storage.SCOPE_LOCAL_PRIVATE
-                self._epic_policy_cache[anc_rel] = sc_val
-            cached_sc = self._epic_policy_cache[anc_rel]
+                self._epic_policy_cache[cache_key] = sc_val
+            cached_sc = self._epic_policy_cache[cache_key]
             if cached_sc is not None:
                 cands.append(cached_sc)
         if not cands:
@@ -1392,7 +1404,9 @@ class _SidecarNarrowingStoreWrapper:
     def _narrow_scope(self, logical_key: str, raw_scope: str) -> str | None:
         if not self._sidecar_ok:
             return cns_storage.SCOPE_LOCAL_PRIVATE
-        sc = _clamp_scope_with_floor_or_none(raw_scope, self._scope_floor, self._lattice)
+        clean_k = str(logical_key or "").replace("\\", "/").lstrip("/")
+        eff_floor = None if self._is_repo_root_local_private_key(clean_k) else self._scope_floor
+        sc = _clamp_scope_with_floor_or_none(raw_scope, eff_floor, self._lattice)
         if sc is None:
             return None
         if self._scope_map:
@@ -2212,8 +2226,51 @@ def _make_live_index_scope_resolvers(
     return _eff_epic_scope, _eff_card_scope
 
 
+def _is_local_private_rel_posix(rel_posix: str) -> bool:
+    """Return True when a repo-relative POSIX path falls under ``GitPlainStore`` local-private prefixes."""
+    clean = str(rel_posix or "").replace("\\", "/")
+    while clean.startswith("./"):
+        clean = clean[2:]
+    clean = clean.lstrip("/")
+    if not clean:
+        return False
+    try:
+        import cns_storage_git as _cs_git_lp  # noqa: PLC0415
+
+        return bool(_cs_git_lp._is_local_private_rel(clean))
+    except Exception:  # noqa: BLE001 — fail closed (do not exempt on import error)
+        return False
+
+
+def _is_local_private_target(anchor_root: Path | None, target_res: Path) -> bool:
+    """Return True when ``target_res`` lies under a local-private prefix relative to ``anchor_root``."""
+    if anchor_root is None:
+        return False
+    anchors: list[Path] = []
+    try:
+        exp = Path(anchor_root).expanduser()
+        anchors.append(exp)
+        anchors.append(exp.resolve())
+    except OSError:
+        return False
+    for anchor in anchors:
+        try:
+            rel_posix = target_res.relative_to(anchor).as_posix()
+        except ValueError:
+            continue
+        if rel_posix and _is_local_private_rel_posix(rel_posix):
+            return True
+    return False
+
+
 def _mount_default_scope_for_path(registry: Any, target_path: Path) -> str | None:
-    """Return the effective POSIX mount ``default_scope`` covering ``target_path`` (if non-public)."""
+    """Return the effective POSIX mount ``default_scope`` covering ``target_path`` (if non-public).
+
+    Matching ``GitPlainStore._default_scope_for_rel``, root ``storage.default_scope``
+    (and ``DEFAULT_MOUNT``'s default scope) does not apply to ``_LOCAL_PRIVATE_PREFIXES``
+    (``.cns-local/*``, ``.eos-local/*``, ``.cns-board/*``, ``.eos-board/*``,
+    ``.cns-chat/*``, ``.eos-chat/*``, ``internal/private/*``).
+    """
     if registry is None:
         return None
     try:
@@ -2226,6 +2283,7 @@ def _mount_default_scope_for_path(registry: Any, target_path: Path) -> str | Non
         return None
     candidates: list[tuple[int, str, str]] = []
     default_mount_scope: str | None = None
+    is_default_mount_local_private = False
     for mid in mount_ids:
         try:
             m_reg = registry.get_mount(mid)
@@ -2239,9 +2297,10 @@ def _mount_default_scope_for_path(registry: Any, target_path: Path) -> str | Non
         except OSError:
             continue
         matched = False
+        matched_rel_posix = ""
         for anchor in (m_reg.root_path.expanduser(), m_root_res):
             try:
-                target_res.relative_to(anchor)
+                matched_rel_posix = target_res.relative_to(anchor).as_posix()
                 matched = True
                 break
             except ValueError:
@@ -2249,6 +2308,10 @@ def _mount_default_scope_for_path(registry: Any, target_path: Path) -> str | Non
         if not matched:
             continue
         if mid == cns_storage.DEFAULT_MOUNT:
+            if matched_rel_posix and _is_local_private_rel_posix(matched_rel_posix):
+                is_default_mount_local_private = True
+                default_mount_scope = None
+                continue
             # StoreRegistry.register_mount defaults DEFAULT_MOUNT's metadata to
             # SCOPE_REPO_PRIVATE even when GitPlainStore itself defaults to SCOPE_PUBLIC.
             prov_sc = getattr(m_reg.provider, "_default_scope", None) or getattr(
@@ -2265,7 +2328,10 @@ def _mount_default_scope_for_path(registry: Any, target_path: Path) -> str | Non
         candidates.append((-len(m_root_res.parts), mid, m_sc))
     matched_scopes: list[str] = []
     repo_floor = getattr(registry, "_cns_default_repo_scope_floor", None)
-    if repo_floor:
+    skip_repo_floor = is_default_mount_local_private or _is_local_private_target(
+        getattr(registry, "repo_root", None), target_res
+    )
+    if repo_floor and not skip_repo_floor:
         matched_scopes.append(cns_storage.normalize_scope_id(repo_floor))
     if default_mount_scope and default_mount_scope != cns_storage.SCOPE_PUBLIC:
         matched_scopes.append(default_mount_scope)
@@ -3874,7 +3940,9 @@ def _collect_private_scope(repo_root: Path) -> tuple[dict[str, Any], set[str], l
                     except ValueError:
                         continue
                     _ep_rel_norm = cns_board.normalize_owned_path(_ep_rel)
-                    if any(_ep_rel_norm == p or _ep_rel_norm.startswith(p + "/") for p in _lp_prefixes):
+                    if _is_local_private_rel_posix(_ep_rel_norm) or any(
+                        _ep_rel_norm == p or _ep_rel_norm.startswith(p + "/") for p in _lp_prefixes
+                    ):
                         continue
                     _owning_st = cns_privacy._resolve_stream_for_epic(_ep_d, _real_root, all_streams)
                     _st_vis = str(
@@ -7008,11 +7076,12 @@ def _sync_visible_doc_scopes_to_shard_provider(
         dd = dict(drow)
         did = str(dd["doc_id"])
         orig_sc = str(dd.get("scope_id") or cns_storage.SCOPE_PUBLIC)
-        sc = _clamp_scope_with_floor_or_none(orig_sc, scope_floor, lattice)
+        rel_p = str(dd.get("rel_path") or "").replace("\\", "/").lstrip("/")
+        eff_doc_floor = None if (rel_p and _is_local_private_rel_posix(rel_p)) else scope_floor
+        sc = _clamp_scope_with_floor_or_none(orig_sc, eff_doc_floor, lattice)
         if sc is None:
             continue
         if eff_has_non_public_mount and repo_root is not None and mount_registry is not None:
-            rel_p = str(dd.get("rel_path") or "").replace("\\", "/").lstrip("/")
             if rel_p and not os.path.isabs(rel_p):
                 if rel_p not in doc_mount_cache:
                     doc_mount_cache[rel_p] = _mount_default_scope_for_path(mount_registry, repo_root / rel_p)
@@ -7654,11 +7723,21 @@ def _query_recall_via_shard_provider(
                     continue
                 if not eff_sidecar_ok:
                     continue
-                eff_doc_sc = _clamp_scope_with_floor_or_none(sc, repo_scope_floor, eff_lattice)
+                rel_p_sh = str(dd.get("rel_path") or "").replace("\\", "/").lstrip("/")
+                doc_mount_id = str(dd.get("mount_id") or "")
+                eff_sh_floor = (
+                    None
+                    if (
+                        rel_p_sh
+                        and doc_mount_id in ("", cns_storage.DEFAULT_MOUNT)
+                        and _is_local_private_rel_posix(rel_p_sh)
+                    )
+                    else repo_scope_floor
+                )
+                eff_doc_sc = _clamp_scope_with_floor_or_none(sc, eff_sh_floor, eff_lattice)
                 if eff_doc_sc is None:
                     continue
                 if eff_has_non_public_mount and eff_mreg_loaded is not None:
-                    rel_p_sh = str(dd.get("rel_path") or "").replace("\\", "/").lstrip("/")
                     if rel_p_sh and not os.path.isabs(rel_p_sh):
                         if rel_p_sh not in shard_doc_mount_cache:
                             shard_doc_mount_cache[rel_p_sh] = _mount_default_scope_for_path(
@@ -12864,9 +12943,17 @@ def sync_mounts_to_recall_shards(
             if repo_scope_floor
             else reg.default_scope
         )
-        if eff_mount_floor is None or not eff_viewer.can_see(eff_mount_floor):
-            continue
         caps = reg.provider.capabilities()
+        is_default_git_plain = (
+            mid == cns_storage.DEFAULT_MOUNT
+            and caps.backend_id == cns_storage.DEFAULT_BACKEND
+        )
+        can_see_mount = eff_mount_floor is not None and (
+            eff_viewer.can_see(eff_mount_floor)
+            or (is_default_git_plain and eff_viewer.can_see(cns_storage.SCOPE_LOCAL_PRIVATE))
+        )
+        if not can_see_mount:
+            continue
         pfx = str((prefixes_by_mount or {}).get(mid, ""))
         if wrap_sidecar:
             store_for_ingest: Any = _SidecarNarrowingStoreWrapper(
@@ -12878,7 +12965,7 @@ def sync_mounts_to_recall_shards(
                 scope_floor=eff_mount_floor,
                 lattice=lattice,
             )
-            eff_ingest_floor: str | None = eff_mount_floor
+            eff_ingest_floor: str | None = None if is_default_git_plain else eff_mount_floor
         else:
             store_for_ingest = reg.provider
             eff_ingest_floor = eff_mount_floor

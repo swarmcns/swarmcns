@@ -1876,7 +1876,17 @@ def _collect_private_epic_scope(repo_root: Path) -> tuple[set[str], list[str], l
                             if bool(owning_st_ps.get("private", False)):
                                 ep_eff_sc = _narrow_card_scope(ep_eff_sc, cs_mcp.SCOPE_LOCAL_PRIVATE)
                         if ep_res_ps is not None:
+                            try:
+                                import cns_storage_git as _cs_git_ps  # noqa: PLC0415
+
+                                _ep_is_lp_ps = ep_res_ps.is_relative_to(resolved_root) and _cs_git_ps._is_local_private_rel(
+                                    ep_res_ps.relative_to(resolved_root).as_posix()
+                                )
+                            except Exception:  # noqa: BLE001 — fail closed if path check errors
+                                _ep_is_lp_ps = False
                             for mr_ps, m_sc_ps in mount_scope_roots_ps:
+                                if _ep_is_lp_ps and mr_ps == resolved_root:
+                                    continue
                                 if ep_res_ps == mr_ps or ep_res_ps.is_relative_to(mr_ps):
                                     ep_eff_sc = _narrow_card_scope(ep_eff_sc, m_sc_ps)
                         ep_sc_ov_ps = _sidecar_scope_for_epic(resolved_root, ep, sidecar_map_ps)
@@ -3361,10 +3371,13 @@ def _epic_scope_info(
 ) -> tuple[bool, str]:
     """Return ``(is_private_stream, canonical_scope_id)`` for an epic.
 
-    Paths under ``.cns-local/`` or ``.eos-local/`` are always pinned to
-    ``local_private``. Merged ``.eos-local`` + ``.cns-local`` epic sidecar
-    overrides narrow the scope monotonically; parse/IO/symlink/sidecar
-    failures fail closed to ``local_private``.
+    Paths under ``GitPlainStore`` local-private prefixes (``.cns-local/``,
+    ``.eos-local/``, ``.cns-board/``, ``.eos-board/``, ``.cns-chat/``,
+    ``.eos-chat/``, ``internal/private/``) are always pinned to
+    ``local_private`` and exempt from root ``storage.default_scope``.
+    Merged ``.eos-local`` + ``.cns-local`` epic sidecar overrides narrow the
+    scope monotonically; parse/IO/symlink/sidecar failures fail closed to
+    ``local_private``.
     """
     cs = streams_mod._storage_spi()
     if sidecar_map is None or sidecar_ok is None:
@@ -3387,6 +3400,8 @@ def _epic_scope_info(
         private_epic_ids, private_rel_prefixes, _ = _collect_private_epic_scope(repo_root)
     in_local_dir = False
     try:
+        import cns_storage_git as _cs_git_lp  # noqa: PLC0415
+
         rr_res = repo_root.resolve()
         ep_res = ep_root.resolve()
         for local_name in (".cns-local", ".eos-local"):
@@ -3394,6 +3409,10 @@ def _epic_scope_info(
             if ep_res == res_local or ep_res.is_relative_to(res_local):
                 in_local_dir = True
                 break
+        if not in_local_dir and ep_res.is_relative_to(rr_res):
+            ep_rel_posix = ep_res.relative_to(rr_res).as_posix()
+            if _cs_git_lp._is_local_private_rel(ep_rel_posix):
+                in_local_dir = True
     except OSError:
         return (True, cs.SCOPE_LOCAL_PRIVATE)
     if in_local_dir:
