@@ -1290,6 +1290,14 @@ def _is_valid_isolated_scope_id(value: str) -> bool:
     return bool(_cs.is_valid_scope_id(value))
 
 
+def _is_isolated_visibility(value: Any) -> bool:
+    """Return True if ``value`` is a valid isolated ScopeId (``mount:*``/``tenant:*``/``stream:*``)."""
+    if not isinstance(value, str):
+        return False
+    clean = value.strip().lower()
+    return clean.startswith(("mount:", "tenant:", "stream:")) and _is_valid_isolated_scope_id(clean)
+
+
 def _explain_private_policy_match(
     *,
     visibility: str | None = None,
@@ -1372,7 +1380,7 @@ def _explain_private_policy_match(
             reasons.append(f"visibility 'repo_private' is blocked in {posture!r} posture")
         elif posture in ("public", "private_may_publish"):
             reasons.append(f"visibility 'repo_private' is blocked in {posture!r} posture")
-    elif vis_low.startswith(("mount:", "tenant:", "stream:")) and _is_valid_isolated_scope_id(vis_low):
+    elif _is_isolated_visibility(eff_vis):
         reasons.append(f"visibility is non-public ({vis_low!r})")
     elif eff_vis is not None and vis_low not in ("", "public", "tracked"):
         # Unrecognized (or non-string) visibility never classifies as public: clamp fail-closed.
@@ -3324,13 +3332,18 @@ def check_priv06_references(
             if normalize_visibility(vis_raw) == "local_private":
                 return []
         except ValueError:
-            # A private-companion exemption must never be granted on an unrecognized tier:
-            # keep enforcing PRIV-06 and let check_privacy surface the unknown visibility.
-            _LOG.warning(
-                "Unrecognized visibility %r on card %r; PRIV-06 exemption denied (fail-closed)",
-                vis_raw,
-                rel_card or "<inline>",
-            )
+            if _is_isolated_visibility(vis_raw):
+                # Isolated mount/tenant/stream visibility is recognized without warning,
+                # while keeping PRIV-06 enforced against local_private path references.
+                pass
+            else:
+                # A private-companion exemption must never be granted on an unrecognized tier:
+                # keep enforcing PRIV-06 and let check_privacy surface the unknown visibility.
+                _LOG.warning(
+                    "Unrecognized visibility %r on card %r; PRIV-06 exemption denied (fail-closed)",
+                    vis_raw,
+                    rel_card or "<inline>",
+                )
     if card_p is not None:
         cur_epic = card_p.parent.parent.parent if card_p.parent.name == "work" and card_p.parent.parent.name in ("_cns", "_eos") else None
         if cur_epic is not None and (cur_epic / card_p.parent.parent.name / "EPIC.md").is_file():
@@ -4630,7 +4643,8 @@ def _check_privacy_impl(
                 try:
                     normalize_visibility(raw_card_vis)
                 except ValueError:
-                    card_vis_invalid = str(raw_card_vis)
+                    if not _is_isolated_visibility(raw_card_vis):
+                        card_vis_invalid = str(raw_card_vis)
             card_records.append({
                 "path": cf,
                 "rel_path": rel_card,

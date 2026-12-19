@@ -536,7 +536,44 @@ def _scope_from_frontmatter(meta: Any, cs: Any) -> str:
         scope = _narrow_scope_id(scope, raw_sc, cs)
     if raw_vis in ("repo_private", "tracked"):
         scope = _narrow_scope_id(scope, cs.SCOPE_REPO_PRIVATE, cs)
+    elif raw_vis and raw_vis != "public":
+        scope = _narrow_scope_id(scope, raw_vis, cs)
     return scope
+
+
+def _read_epic_frontmatter(ep_dir: Path) -> dict[str, Any]:
+    """Read ``EPIC.md`` frontmatter without following symlinks; returns ``{}`` if absent or unreadable."""
+    for meta_name in ("_cns", "_eos"):
+        cand_dir = ep_dir / meta_name
+        if cand_dir.is_symlink():
+            return {}
+        cand = cand_dir / "EPIC.md"
+        if cand.is_symlink():
+            return {}
+        if cand.is_file():
+            fm, _ = cns_privacy._split_card_front_matter(cand)
+            return fm if isinstance(fm, dict) else {}
+    return {}
+
+
+def _epic_aliases(ep_dir: Path, ep_fm: Mapping[str, Any] | None = None) -> list[str]:
+    """Return canonical epic lookup aliases (folder name, display name, and frontmatter IDs)."""
+    aliases: list[str] = []
+
+    def _add(val: Any) -> None:
+        s = str(val or "").strip()
+        if s and s not in aliases:
+            aliases.append(s)
+
+    _add(ep_dir.name)
+    try:
+        _add(cns_config.epic_display_name(ep_dir))
+    except Exception:
+        pass
+    if isinstance(ep_fm, Mapping):
+        _add(ep_fm.get("id"))
+        _add(ep_fm.get("epic_id"))
+    return aliases
 
 
 def _resolve_epic_scope_id(
@@ -698,7 +735,11 @@ def _collect_scope_visibility_index(root: Path, eff_viewer: Any) -> dict[str, An
                     _add_rel(rel_p)
 
         for ep_dir in cns_gc._discover_epic_dirs(root, include_private=True):
-            ep_name = ep_dir.name
+            try:
+                ep_fm = _read_epic_frontmatter(ep_dir)
+            except Exception:
+                ep_fm = {}
+            ep_aliases = _epic_aliases(ep_dir, ep_fm)
             try:
                 ep_rel = ep_dir.resolve().relative_to(rr_res).as_posix()
             except ValueError:
@@ -710,11 +751,20 @@ def _collect_scope_visibility_index(root: Path, eff_viewer: Any) -> dict[str, An
                 configured_streams=configured_streams,
                 scope_map=scope_map,
             )
-            epic_scopes[ep_name] = ep_scope
+            for alias in ep_aliases:
+                epic_scopes[alias] = (
+                    _narrow_scope_id(epic_scopes[alias], ep_scope, cs)
+                    if alias in epic_scopes
+                    else ep_scope
+                )
             if ep_rel:
-                epic_scopes[ep_rel] = ep_scope
+                epic_scopes[ep_rel] = (
+                    _narrow_scope_id(epic_scopes[ep_rel], ep_scope, cs)
+                    if ep_rel in epic_scopes
+                    else ep_scope
+                )
             if not eff_viewer.can_see(ep_scope):
-                oos_ids.add(ep_name)
+                oos_ids.update(ep_aliases)
                 if ep_rel:
                     _add_rel(ep_rel)
 
@@ -727,7 +777,22 @@ def _collect_scope_visibility_index(root: Path, eff_viewer: Any) -> dict[str, An
             if work_dir is None:
                 continue
             for cf in sorted(work_dir.glob("*.md")):
-                if cf.is_symlink() or not cf.is_file():
+                if cf.is_symlink():
+                    cid = cf.stem
+                    try:
+                        cf_rel = cf.relative_to(root).as_posix()
+                    except ValueError:
+                        cf_rel = ""
+                    for alias in ep_aliases:
+                        uid = f"{alias}/{cid}"
+                        card_scopes[uid] = cs.SCOPE_LOCAL_PRIVATE
+                        if not eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE):
+                            oos_card_uids.add(uid)
+                            oos_cards_by_epic.setdefault(alias, set()).add(cid)
+                    if not eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE) and cf_rel:
+                        _add_rel(cf_rel)
+                    continue
+                if not cf.is_file():
                     continue
                 cid = cf.stem
                 try:
@@ -737,15 +802,35 @@ def _collect_scope_visibility_index(root: Path, eff_viewer: Any) -> dict[str, An
                 c_scope = ep_scope
                 if cf_rel and cf_rel in scope_map:
                     c_scope = _narrow_scope_id(c_scope, scope_map[cf_rel], cs)
+                raw_meta: dict[str, Any] | None = None
+                try:
+                    parsed_fm, _ = cns_privacy._split_card_front_matter(cf)
+                    raw_meta = parsed_fm if isinstance(parsed_fm, dict) else {}
+                except Exception:
+                    raw_meta = None
                 try:
                     parsed = epic_mod.parse_card(cf)
-                    if not getattr(parsed, "error", None):
+                    parsed_err = getattr(parsed, "error", None)
+                    parsed_scope = getattr(parsed, "scope_id", None)
+                    if isinstance(parsed_scope, str) and parsed_scope.strip():
+                        c_scope = _narrow_scope_id(c_scope, parsed_scope.strip(), cs)
+                    if not parsed_err:
                         cid = str(getattr(parsed, "id", "") or cf.stem).strip() or cf.stem
-                        meta = getattr(parsed, "meta", None) or {}
+                        meta = getattr(parsed, "meta", None) or raw_meta or {}
+                        tags = parsed.lst("tags") if hasattr(parsed, "lst") else None
+                    elif isinstance(raw_meta, dict) and raw_meta:
+                        cid = str(raw_meta.get("id") or getattr(parsed, "id", "") or cf.stem).strip() or cf.stem
+                        meta = raw_meta
+                        tags = None
+                    else:
+                        cid = str(getattr(parsed, "id", "") or cf.stem).strip() or cf.stem
+                        meta = {}
+                        tags = None
+                        c_scope = cs.SCOPE_LOCAL_PRIVATE
+                    if meta:
                         c_scope = _narrow_scope_id(c_scope, _scope_from_frontmatter(meta, cs), cs)
-                        tags = parsed.lst("tags") if hasattr(parsed, "lst") else []
                         stream_id = str(meta.get("stream") or "").strip() or None
-                        if cns_privacy.card_has_local_private_policy(
+                        if c_scope in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE) and cns_privacy.card_has_local_private_policy(
                             meta,
                             root,
                             epic_root=ep_dir,
@@ -754,15 +839,23 @@ def _collect_scope_visibility_index(root: Path, eff_viewer: Any) -> dict[str, An
                             policy=policy,
                         ):
                             c_scope = cs.SCOPE_LOCAL_PRIVATE
+                    if parsed_err and c_scope in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
+                        # Locked or unreadable cards without an explicit isolated scope fail closed.
+                        c_scope = cs.SCOPE_LOCAL_PRIVATE
                 except Exception:
                     c_scope = cs.SCOPE_LOCAL_PRIVATE
-                uid = f"{ep_name}/{cid}"
-                card_scopes[uid] = c_scope
-                if not eff_viewer.can_see(c_scope):
-                    oos_card_uids.add(uid)
-                    oos_cards_by_epic.setdefault(ep_name, set()).add(cid)
-                    if cf_rel:
-                        _add_rel(cf_rel)
+                for alias in ep_aliases:
+                    uid = f"{alias}/{cid}"
+                    card_scopes[uid] = (
+                        _narrow_scope_id(card_scopes[uid], c_scope, cs)
+                        if uid in card_scopes
+                        else c_scope
+                    )
+                    if not eff_viewer.can_see(c_scope):
+                        oos_card_uids.add(uid)
+                        oos_cards_by_epic.setdefault(alias, set()).add(cid)
+                if not eff_viewer.can_see(c_scope) and cf_rel:
+                    _add_rel(cf_rel)
     except Exception:
         pass
 
@@ -798,6 +891,7 @@ def _collect_private_scope(root: Path) -> tuple[set[str], list[str]]:
         cs = _storage_spi()
         for ep_dir in cns_gc._discover_epic_dirs(root, include_private=True):
             try:
+                ep_fm: dict[str, Any] | None = None
                 is_ep_priv = bool(
                     cns_privacy.is_epic_in_private_stream(root, ep_dir)
                     or cns_privacy.is_epic_meta_private(ep_dir)
@@ -828,9 +922,15 @@ def _collect_private_scope(root: Path) -> tuple[set[str], list[str]]:
                             ):
                                 is_ep_priv = True
             except Exception:
+                ep_fm = None
                 is_ep_priv = True
             if is_ep_priv:
-                priv_ids.add(ep_dir.name)
+                if ep_fm is None:
+                    try:
+                        ep_fm = _read_epic_frontmatter(ep_dir)
+                    except Exception:
+                        ep_fm = {}
+                priv_ids.update(_epic_aliases(ep_dir, ep_fm))
                 try:
                     priv_rels.append(ep_dir.resolve().relative_to(root).as_posix())
                 except ValueError:
@@ -842,15 +942,30 @@ def _collect_private_scope(root: Path) -> tuple[set[str], list[str]]:
 
 def _collect_private_card_scope(root: Path) -> tuple[set[str], dict[str, set[str]]]:
     """Return ``(private_card_uids, private_card_ids_by_epic)`` for card-level privacy filtering (PRIV-06)."""
+    cs = _storage_spi()
     cns_gc = _import_sibling("cns_gc")
     cns_privacy = _import_sibling("cns_privacy")
     epic_mod = _import_sibling("epic")
     priv_uids: set[str] = set()
     priv_by_epic: dict[str, set[str]] = {}
+    scope_map = _load_local_scope_map(root)
+    rr_res = root.resolve()
     try:
         policy = cns_privacy.load_privacy_policy(root)
+        configured_streams = cns_privacy._load_all_configured_streams(root)
         for ep_dir in cns_gc._discover_epic_dirs(root, include_private=True):
-            ep_name = ep_dir.name
+            try:
+                ep_fm = _read_epic_frontmatter(ep_dir)
+            except Exception:
+                ep_fm = {}
+            ep_aliases = _epic_aliases(ep_dir, ep_fm)
+            ep_scope = _resolve_epic_scope_id(
+                root,
+                ep_dir,
+                policy=policy,
+                configured_streams=configured_streams,
+                scope_map=scope_map,
+            )
             meta_dir = None
             for m in ("_cns", "_eos"):
                 cand = ep_dir / m / "work"
@@ -860,35 +975,78 @@ def _collect_private_card_scope(root: Path) -> tuple[set[str], dict[str, set[str
             if meta_dir is None:
                 continue
             for cf in sorted(meta_dir.glob("*.md")):
-                if cf.is_symlink() or not cf.is_file():
+                if cf.is_symlink():
+                    cid = cf.stem
+                    for alias in ep_aliases:
+                        priv_uids.add(f"{alias}/{cid}")
+                        priv_by_epic.setdefault(alias, set()).add(cid)
+                    continue
+                if not cf.is_file():
                     continue
                 try:
+                    try:
+                        cf_rel = cf.resolve().relative_to(rr_res).as_posix()
+                    except ValueError:
+                        cf_rel = ""
+                    c_scope = ep_scope
+                    if cf_rel and cf_rel in scope_map:
+                        c_scope = _narrow_scope_id(c_scope, scope_map[cf_rel], cs)
+                    raw_meta: dict[str, Any] | None = None
+                    try:
+                        parsed_fm, _ = cns_privacy._split_card_front_matter(cf)
+                        raw_meta = parsed_fm if isinstance(parsed_fm, dict) else {}
+                    except Exception:
+                        raw_meta = None
                     parsed = epic_mod.parse_card(cf)
-                    if getattr(parsed, "error", None):
-                        continue
-                    cid = str(getattr(parsed, "id", "") or cf.stem).strip()
-                    meta = getattr(parsed, "meta", None) or {}
-                    vis = str(meta.get("visibility") or "").strip().lower()
-                    tags = parsed.lst("tags") if hasattr(parsed, "lst") else []
-                    stream_id = str(meta.get("stream") or "").strip() or None
+                    parsed_err = getattr(parsed, "error", None)
+                    parsed_scope = getattr(parsed, "scope_id", None)
+                    if not parsed_err:
+                        cid = str(getattr(parsed, "id", "") or cf.stem).strip() or cf.stem
+                        meta = getattr(parsed, "meta", None) or raw_meta or {}
+                        tags = parsed.lst("tags") if hasattr(parsed, "lst") else None
+                    elif isinstance(raw_meta, dict) and raw_meta:
+                        cid = str(raw_meta.get("id") or getattr(parsed, "id", "") or cf.stem).strip() or cf.stem
+                        meta = raw_meta
+                        tags = None
+                    else:
+                        cid = str(getattr(parsed, "id", "") or cf.stem).strip() or cf.stem
+                        meta = {}
+                        tags = None
+                    if isinstance(parsed_scope, str) and parsed_scope.strip():
+                        c_scope = _narrow_scope_id(c_scope, parsed_scope.strip(), cs)
+                    if meta:
+                        c_scope = _narrow_scope_id(c_scope, _scope_from_frontmatter(meta, cs), cs)
+                    stream_id = str(meta.get("stream") or "").strip() or None if meta else None
                     is_priv = bool(
-                        vis in ("private", "local_private", "founder_private")
-                        or meta.get("private") is True
-                        or str(meta.get("private") or "").strip().lower() in ("true", "yes", "1")
-                        or cns_privacy.card_has_local_private_policy(
-                            meta,
-                            root,
-                            epic_root=ep_dir,
-                            stream_id=stream_id,
-                            tags=tags,
-                            policy=policy,
+                        c_scope == cs.SCOPE_LOCAL_PRIVATE
+                        or (not meta and parsed_err)
+                        or (
+                            c_scope in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE)
+                            and (
+                                bool(parsed_err)
+                                or (
+                                    meta
+                                    and cns_privacy.card_has_local_private_policy(
+                                        meta,
+                                        root,
+                                        epic_root=ep_dir,
+                                        stream_id=stream_id,
+                                        tags=tags,
+                                        policy=policy,
+                                    )
+                                )
+                            )
                         )
                     )
                     if is_priv and cid:
-                        priv_uids.add(f"{ep_name}/{cid}")
-                        priv_by_epic.setdefault(ep_name, set()).add(cid)
+                        for alias in ep_aliases:
+                            priv_uids.add(f"{alias}/{cid}")
+                            priv_by_epic.setdefault(alias, set()).add(cid)
                 except Exception:
-                    continue
+                    cid = cf.stem
+                    for alias in ep_aliases:
+                        priv_uids.add(f"{alias}/{cid}")
+                        priv_by_epic.setdefault(alias, set()).add(cid)
     except Exception:
         pass
     return priv_uids, priv_by_epic
