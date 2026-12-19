@@ -2006,6 +2006,75 @@ def run_preflight_check(
         final_allow = False
         final_exit_code = _gov.PREFLIGHT_EXIT_INCOMPLETE  # 3
 
+    import sys as _sys
+
+    _ext_cfg = repo_cfg.get("extensions") if isinstance(repo_cfg, Mapping) else None
+    _ext_mod_loaded = _sys.modules.get("cns_extensions")
+    _should_run_validate_plugins = (
+        (isinstance(_ext_cfg, Mapping) and _ext_cfg.get("enabled") is True)
+        or bool(getattr(_ext_mod_loaded, "_PROGRAMMATIC_EXTENSIONS", None))
+    )
+    extension_hooks: list[dict[str, Any]] = []
+    if _should_run_validate_plugins:
+        _pf_hook_res = _gov.compose_validate_providers(
+            {
+                "verdict": tristate_verdict,
+                "exit_code": final_exit_code,
+                "allow": final_allow,
+                "coverage": coverage.to_dict(),
+                "findings": list(hard_blockers),
+                "errors": [str(h.get("message") or h.get("code") or "") for h in hard_blockers],
+                "warnings": [str(w.get("message") or w.get("code") or "") for w in warnings],
+                "reasons": list(hard_codes),
+            },
+            context={
+                "repo_root": str(root),
+                "allow_incomplete_scopes": bool(allow_incomplete_scopes),
+                "tier": tier,
+                "mode": eff_mode,
+            },
+            repo_root=root,
+        )
+        extension_hooks = list(_pf_hook_res.get("extension_hooks") or ())
+        _hook_verdict = str(_pf_hook_res.get("verdict") or tristate_verdict).strip().upper()
+        if _hook_verdict != tristate_verdict:
+            tristate_verdict = _hook_verdict
+            final_allow = bool(_pf_hook_res.get("allow", _hook_verdict == _gov.VERDICT_PASS))
+            if _hook_verdict == _gov.VERDICT_INCOMPLETE:
+                final_decision = "incomplete_boundary_crossed"
+                final_exit_code = _gov.PREFLIGHT_EXIT_INCOMPLETE
+            elif _hook_verdict in (_gov.VERDICT_FAIL, _gov.VERDICT_ERROR):
+                final_decision = "deny_plugin_blocker"
+                final_exit_code = 2
+            else:
+                final_exit_code = int(_pf_hook_res.get("exit_code", final_exit_code))
+        _base_err_len = len(hard_blockers)
+        for _extra_err in (_pf_hook_res.get("errors") or ())[ _base_err_len: ]:
+            hard_blockers.append(
+                {
+                    "code": "PLUGIN_VALIDATE_BLOCKER",
+                    "target": None,
+                    "message": str(_extra_err),
+                }
+            )
+            if "PLUGIN_VALIDATE_BLOCKER" not in hard_codes:
+                hard_codes.append("PLUGIN_VALIDATE_BLOCKER")
+        _base_warn_len = len(warnings)
+        for _extra_warn in (_pf_hook_res.get("warnings") or ())[ _base_warn_len: ]:
+            warnings.append(
+                {
+                    "code": "PLUGIN_VALIDATE_WARNING",
+                    "target": None,
+                    "message": str(_extra_warn),
+                }
+            )
+        if isinstance(_pf_hook_res.get("coverage"), Mapping):
+            _cov_out = dict(_pf_hook_res["coverage"])
+        else:
+            _cov_out = coverage.to_dict()
+    else:
+        _cov_out = coverage.to_dict()
+
     if locked_scopes_set and not exclude_private and private_tokens_for_scrub:
         for _diag in hard_blockers:
             _diag["message"] = _scrub_diagnostic_text(
@@ -2019,16 +2088,17 @@ def run_preflight_check(
     recommend_deep = (tier == "light") and (len(distinct_epics) >= 2)
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
-    crossed_list = list(boundary_res.boundary_crossed_scopes)
+    crossed_list = list(_cov_out.get("boundary_crossed_scopes") or boundary_res.boundary_crossed_scopes)
     return {
         "ok": final_allow,
         "decision": final_decision,
         "verdict": tristate_verdict,
         "allow": final_allow,
         "exit_code": final_exit_code,
-        "coverage": coverage.to_dict(),
+        "coverage": _cov_out,
         "boundary_crossed_scope": crossed_list[0] if crossed_list else None,
         "boundary_crossed_scopes": crossed_list,
+        "extension_hooks": extension_hooks,
         "tier": tier,
         "mode": eff_mode,
         "block_on": eff_block_on,

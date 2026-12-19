@@ -4131,13 +4131,16 @@ class Report:
 
 def validate_card_schema(card: Card, *, repo_root: Path | None = None) -> list[str]:
     errs: list[str] = []
-    name = card.path.name
+    read_state = str(getattr(card, "read_state", "readable") or "readable")
+    if read_state in ("locked", "redacted"):
+        return []
+    name = card.path.name if card.path is not None else (str(card.id) or str(card.ref or "card"))
     if card.error:
         return [f"{name}: {card.error}"]
     meta = card.meta
     ep_root = (
         card.path.parent.parent.parent
-        if card.path.parent.parent.name in ("_cns", "_eos")
+        if card.path is not None and card.path.parent.parent.name in ("_cns", "_eos")
         else None
     )
     is_priv = bool(ep_root is not None and cns_config._is_private_epic_root(ep_root, repo_root=repo_root))
@@ -4149,13 +4152,16 @@ def validate_card_schema(card: Card, *, repo_root: Path | None = None) -> list[s
         if k not in meta:
             errs.append(f"{name}: missing front-matter key '{k}'")
     cid = str(meta.get("id", ""))
-    if cid and cid != card.path.stem:
+    if cid and card.path is not None and cid != card.path.stem:
         errs.append(f"{name}: id {cid!r} does not match the file name")
     if cid and (
         D_ID_RE.match(cid)
         or (
             not eff_cid_re.match(cid)
-            and not cns_config.is_safe_existing_card_id(cid, work_dir=card.path.parent, require_on_disk=True)
+            and not (
+                card.path is not None
+                and cns_config.is_safe_existing_card_id(cid, work_dir=card.path.parent, require_on_disk=True)
+            )
         )
     ):
         errs.append(f"{name}: id {cid!r} is not a card id (stage prefix {', '.join(pub_stages)}, then '-' and letters/digits)")
@@ -4838,6 +4844,11 @@ def validate(
             "merge_driver" in repo_cfg and repo_cfg.get("merge_driver") is not None
         ):
             rep.errors.extend(cns_config.validate_shared_additive_paths_config(repo_cfg))
+        if isinstance(repo_cfg.get("storage"), dict) and repo_cfg["storage"].get("mounts") is not None:
+            try:
+                cns_config.load_storage_mounts_config(repo_cfg, repo_root=epic.repo_root or epic.root)
+            except cns_config.SwarmCNSConfigError as _sm_exc:
+                rep.errors.append(str(_sm_exc))
         if strict:
             import cns_cross_repo as _eos_cross_repo  # noqa: PLC0415
 
@@ -23459,10 +23470,13 @@ def main(argv: list[str] | None = None) -> int:
             pf_viewer = None
             raw_pf_scopes = getattr(args, "scopes", None)
             if raw_pf_scopes is not None:
-                import cns_storage as _cns_st
+                import streams as _cns_streams
 
-                pf_scope_list = [s.strip() for s in str(raw_pf_scopes).split(",") if s.strip()]
-                pf_viewer = _cns_st.ViewerContext.create("cli_preflight", visible=pf_scope_list)
+                pf_viewer = _cns_streams._resolve_viewer_context(
+                    exclude_private=bool(getattr(args, "exclude_private", False)),
+                    requested_scopes=str(raw_pf_scopes),
+                    repo_root=pf_repo,
+                )
             pf_mode = "deep" if getattr(args, "deep_preflight", False) else ("light" if getattr(args, "light", False) else None)
             pf_res = _cns_pf.run_preflight_check(
                 pf_repo,
@@ -24422,10 +24436,13 @@ def main(argv: list[str] | None = None) -> int:
             chk_viewer = None
             raw_chk_scopes = getattr(args, "scopes", None)
             if raw_chk_scopes is not None:
-                import cns_storage as _cns_st
+                import streams as _cns_streams
 
-                chk_scope_list = [s.strip() for s in str(raw_chk_scopes).split(",") if s.strip()]
-                chk_viewer = _cns_st.ViewerContext.create("cli_check_pr", visible=chk_scope_list)
+                chk_viewer = _cns_streams._resolve_viewer_context(
+                    exclude_private=bool(getattr(args, "exclude_private", False)),
+                    requested_scopes=str(raw_chk_scopes),
+                    repo_root=eff_repo,
+                )
             res = _eos_proof.run_pr_proof_check(
                 eff_repo,
                 epic_path=getattr(args, "epic", None),
@@ -29360,45 +29377,25 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "validate":
             import cns_storage_governance as _gov
 
-            rep = validate(shared_epic, args.decisions_base, strict=args.strict)
-            if args.fail_on_warnings:
-                rep.errors.extend(f"(fail-on-warnings) {w}" for w in rep.warnings)
-                rep.warnings = []
-            cards, _ = load_cards(shared_epic)
-            decisions_loaded, _ = load_decisions(shared_epic)
-
             val_root = shared_epic.repo_root or find_repo_root(shared_epic.root) or shared_epic.root
             raw_v_scopes = getattr(args, "scopes", None)
             if raw_v_scopes is not None:
-                import cns_storage as _cns_st
+                import streams as _cns_streams
 
-                v_scope_list = [s.strip() for s in str(raw_v_scopes).split(",") if s.strip()]
-                v_viewer = _cns_st.ViewerContext.create("cli_validate", visible=v_scope_list)
+                v_viewer = _cns_streams._resolve_viewer_context(
+                    exclude_private=False,
+                    requested_scopes=str(raw_v_scopes),
+                    repo_root=val_root,
+                )
                 v_visible = frozenset(v_viewer.visible)
             else:
+                v_viewer = None
                 v_visible = frozenset({"public", "repo_private", "local_private"})
             allow_inc = bool(getattr(args, "allow_incomplete_scopes", False))
             inc_locked_cnt = bool(getattr(args, "include_locked_artifact_count", False))
 
-            pin_err = False
-            if raw_v_scopes is not None or args.strict:
-                try:
-                    pin_chk = cns_privacy.verify_repo_privacy_pin(val_root)
-                    if isinstance(pin_chk, dict) and pin_chk.get("reason") == "deny_policy_pin_tampered":
-                        pin_err = True
-                        rep.errors.append("Privacy posture pin verification failed (deny_policy_pin_tampered).")
-                except PermissionError as _pin_perm_exc:
-                    # OS sandboxes may block stat/read of out-of-repo ~/.cns when strict_pinning is off.
-                    try:
-                        _pol_strict_pin = bool(cns_privacy.load_privacy_policy(val_root).get("strict_pinning"))
-                    except Exception:  # noqa: BLE001
-                        _pol_strict_pin = True
-                    if _pol_strict_pin:
-                        pin_err = True
-                        rep.errors.append(f"Privacy posture pin verification error: {_pin_perm_exc}")
-                except Exception as _pin_exc:  # noqa: BLE001
-                    pin_err = True
-                    rep.errors.append(f"Privacy posture pin verification error: {_pin_exc}")
+            cards, _ = load_cards(shared_epic)
+            decisions_loaded, _ = load_decisions(shared_epic)
 
             v_scanned_scopes: set[str] = set(v_visible) if v_visible else {"public"}
             v_locked_scopes: set[str] = set()
@@ -29419,10 +29416,24 @@ def main(argv: list[str] | None = None) -> int:
             if v_ep_scope not in v_visible:
                 v_locked_scopes.add(v_ep_scope)
                 v_target_scopes.append(v_ep_scope)
+            visible_shared_cards: dict[str, Card] = {}
             for _cid_v, _c_v in cards.items():
-                if getattr(_c_v, "error", None):
-                    continue
                 _uid_v = f"{shared_epic.name}/{_cid_v}"
+                _c_rstate_v = str(getattr(_c_v, "read_state", "readable") or "readable")
+                if _c_rstate_v in ("locked", "redacted"):
+                    _lk_m_v = re.search(r"\(scope=([^)]+)\)", str(getattr(_c_v, "error", "") or ""))
+                    _lk_scope_v = _lk_m_v.group(1).strip() if _lk_m_v else str(
+                        (getattr(_c_v, "meta", None) or {}).get("scope_id") or v_ep_scope
+                    ).strip() or v_ep_scope
+                    v_node_scopes[_uid_v] = _lk_scope_v
+                    if _lk_scope_v not in v_visible:
+                        v_locked_scopes.add(_lk_scope_v)
+                        v_locked_count += 1
+                    continue
+                if getattr(_c_v, "error", None):
+                    if v_ep_scope in v_visible:
+                        visible_shared_cards[_cid_v] = _c_v
+                    continue
                 _cm_v = getattr(_c_v, "meta", None) if isinstance(getattr(_c_v, "meta", None), dict) else {}
                 _c_priv_v = (
                     str(_cm_v.get("visibility") or "").strip().lower() in ("private", "local_private", "internal")
@@ -29456,12 +29467,47 @@ def main(argv: list[str] | None = None) -> int:
                             }
                         )
                 else:
+                    visible_shared_cards[_cid_v] = _c_v
                     v_scanned_scopes.add(_c_scope_v)
                     v_target_nodes.append(_uid_v)
                     v_target_scopes.append(_c_scope_v)
                     v_touched_paths.extend(_c_v.lst("owns_paths"))
                     v_touched_paths.extend(_c_v.lst("owns_refs"))
                     v_touched_paths.extend(_c_v.lst("reads_paths"))
+
+            if v_ep_scope not in v_visible and raw_v_scopes is not None:
+                rep = Report(strict=args.strict)
+                decisions_loaded = []
+            else:
+                rep = validate(
+                    shared_epic,
+                    args.decisions_base,
+                    strict=args.strict,
+                    cards=visible_shared_cards if raw_v_scopes is not None else cards,
+                )
+                if args.fail_on_warnings:
+                    rep.errors.extend(f"(fail-on-warnings) {w}" for w in rep.warnings)
+                    rep.warnings = []
+
+            pin_err = False
+            if raw_v_scopes is not None or args.strict:
+                try:
+                    pin_chk = cns_privacy.verify_repo_privacy_pin(val_root)
+                    if isinstance(pin_chk, dict) and pin_chk.get("reason") == "deny_policy_pin_tampered":
+                        pin_err = True
+                        rep.errors.append("Privacy posture pin verification failed (deny_policy_pin_tampered).")
+                except PermissionError as _pin_perm_exc:
+                    # OS sandboxes may block stat/read of out-of-repo ~/.cns when strict_pinning is off.
+                    try:
+                        _pol_strict_pin = bool(cns_privacy.load_privacy_policy(val_root).get("strict_pinning"))
+                    except Exception:  # noqa: BLE001
+                        _pol_strict_pin = True
+                    if _pol_strict_pin:
+                        pin_err = True
+                        rep.errors.append(f"Privacy posture pin verification error: {_pin_perm_exc}")
+                except Exception as _pin_exc:  # noqa: BLE001
+                    pin_err = True
+                    rep.errors.append(f"Privacy posture pin verification error: {_pin_exc}")
 
             # Discover sibling repo epics when scoped so cross-epic locked deps/active peers are detected
             if raw_v_scopes is not None:
@@ -29506,9 +29552,20 @@ def main(argv: list[str] | None = None) -> int:
                         except ValueError:
                             pass
                     for _scid, _sc in _sib_cards.items():
+                        _suid = f"{_sib_ep.name}/{_scid}"
+                        _sc_rstate = str(getattr(_sc, "read_state", "readable") or "readable")
+                        if _sc_rstate in ("locked", "redacted"):
+                            _slk_m = re.search(r"\(scope=([^)]+)\)", str(getattr(_sc, "error", "") or ""))
+                            _slk_scope = _slk_m.group(1).strip() if _slk_m else str(
+                                (getattr(_sc, "meta", None) or {}).get("scope_id") or _sib_scope
+                            ).strip() or _sib_scope
+                            v_node_scopes[_suid] = _slk_scope
+                            if _slk_scope not in v_visible:
+                                v_locked_scopes.add(_slk_scope)
+                                v_locked_count += 1
+                            continue
                         if getattr(_sc, "error", None):
                             continue
-                        _suid = f"{_sib_ep.name}/{_scid}"
                         _scm = getattr(_sc, "meta", None) if isinstance(getattr(_sc, "meta", None), dict) else {}
                         _sc_priv = (
                             str(_scm.get("visibility") or "").strip().lower() in ("private", "local_private", "internal")
@@ -29538,14 +29595,44 @@ def main(argv: list[str] | None = None) -> int:
                                 )
 
             # Scrub synthetic errors mentioning locked nodes so boundary crossing emits coarse INCOMPLETE (3)
+            _locked_node_ids = [ns_id for ns_id, ns_scope in v_node_scopes.items() if ns_scope not in v_visible]
+            _locked_bare_ids = {
+                ns_id.rsplit("/", 1)[1]
+                for ns_id in _locked_node_ids
+                if "/" in ns_id and ns_id.startswith(f"{shared_epic.name}/")
+            }
+
+            def _mentions_locked_card(msg: str) -> bool:
+                if not v_locked_scopes:
+                    return False
+                for ns_id in _locked_node_ids:
+                    if ns_id in msg:
+                        return True
+                for bare_id in _locked_bare_ids:
+                    if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(bare_id)}(?:\.md)?(?![A-Za-z0-9_-])", msg):
+                        return True
+                return False
+
+            def _owned_by_locked_card(msg: str) -> bool:
+                if not _locked_bare_ids:
+                    return False
+                for bare_id in _locked_bare_ids:
+                    if msg.startswith(f"{bare_id}:") or msg.startswith(f"{bare_id}.md:") or msg.startswith(f"(fail-on-warnings) {bare_id}:") or msg.startswith(f"(fail-on-warnings) {bare_id}.md:"):
+                        return True
+                return False
+
             filtered_v_errors: list[str] = []
             for _err_msg in rep.errors:
-                if v_locked_scopes and any(
-                    ns_scope not in v_visible and ns_id in _err_msg
-                    for ns_id, ns_scope in v_node_scopes.items()
-                ) and ("missing" in _err_msg.lower() or "unknown" in _err_msg.lower() or "depends_on" in _err_msg.lower()):
+                if _owned_by_locked_card(_err_msg):
+                    continue
+                if _mentions_locked_card(_err_msg) and ("missing" in _err_msg.lower() or "unknown" in _err_msg.lower() or "depends_on" in _err_msg.lower() or "does not exist" in _err_msg.lower()):
                     continue
                 filtered_v_errors.append(_err_msg)
+            filtered_v_warnings: list[str] = [
+                _w_msg for _w_msg in rep.warnings
+                if not _owned_by_locked_card(_w_msg) and not _mentions_locked_card(_w_msg)
+            ]
+            rep.warnings = filtered_v_warnings
             visible_core_fail = bool(filtered_v_errors) and not pin_err
 
             v_bc = _gov.compute_boundary_closure(
@@ -29633,10 +29720,11 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return _gov.EXIT_INCOMPLETE
             rc_print = _print_report(
-                rep if not (v_bc.crossed and not filtered_v_errors and not pin_err) else Report(
+                Report(
                     errors=list(v_hooked["errors"]),
                     warnings=list(v_hooked["warnings"]),
                     info=list(rep.info),
+                    strict=args.strict,
                 ),
                 f"{shared_epic.name}: {len(v_target_nodes)} cards, {len(decisions_loaded)} decisions",
             )
@@ -30396,7 +30484,27 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     except Exception as exc:
-        if exc.__class__.__name__ in (
+        _mro_names = {cls.__name__ for cls in type(exc).__mro__}
+        if "ScopeViolationError" in _mro_names:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        if _mro_names & {
+            "StorageError",
+            "InvalidObjRefError",
+            "PathEscapeError",
+            "ArtifactNotFoundError",
+            "ArtifactLockedError",
+            "ArtifactRedactedError",
+            "VersionConflictError",
+            "UnsupportedCapabilityError",
+            "MountNotFoundError",
+            "ReviewError",
+            "BulkError",
+            "HygieneError",
+            "BlueprintError",
+            "PublishAuditError",
+            "RollbackError",
+            "BakeoffError",
             "MandateError",
             "MandateConflictError",
             "CrossRepoError",
@@ -30444,7 +30552,7 @@ def main(argv: list[str] | None = None) -> int:
             "DigestValidationError",
             "ServiceError",
             "ServiceValidationError",
-        ):
+        }:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
         raise

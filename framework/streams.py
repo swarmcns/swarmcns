@@ -35,9 +35,39 @@ def _resolve_viewer_context(
     multi_user: bool = False,
     requested_scopes: Any = None,
     default_exclude_private: bool = False,
+    repo_root: Path | str | None = None,
 ) -> Any:
-    """Resolve effective ViewerContext strictly by intersection; never widens clearance."""
+    """Resolve effective ViewerContext strictly by intersection; never widens clearance.
+
+    On solo local CLI calls (``viewer is None``, ``exclude_private=False``,
+    ``is_static_export=False``, ``multi_user=False``), configured
+    ``storage.mounts`` ``default_scope`` entries (when ``repo_root`` is given)
+    and explicit operator-requested isolated scopes (``mount:*``, ``tenant:*``,
+    ``stream:*``) are included in the local operator ceiling so isolated mounts
+    are reachable. Empty/whitespace string ``requested_scopes`` fails closed by
+    raising ``ScopeViolationError``.
+    """
     cs = _storage_spi()
+    parsed_scopes: tuple[str, ...] | None = None
+    if requested_scopes is not None:
+        if isinstance(requested_scopes, str):
+            stripped = requested_scopes.strip()
+            if not stripped:
+                raise cs.ScopeViolationError("requested_scopes must not be empty or whitespace")
+            parsed_scopes = tuple(
+                dict.fromkeys(cs.validate_scope_id(tok.strip()) for tok in stripped.split(",") if tok.strip())
+            )
+            if not parsed_scopes:
+                raise cs.ScopeViolationError("requested_scopes must contain at least one valid scope")
+        else:
+            parsed_seq: list[str] = []
+            for item in requested_scopes:
+                for tok in str(item).split(","):
+                    clean = tok.strip()
+                    if clean:
+                        parsed_seq.append(cs.validate_scope_id(clean))
+            parsed_scopes = tuple(dict.fromkeys(parsed_seq))
+
     if viewer is None:
         eff_excl = bool(default_exclude_private) if exclude_private is None else bool(exclude_private)
         eff = cs.ViewerContext.from_exclude_private(
@@ -45,6 +75,36 @@ def _resolve_viewer_context(
             is_static_export=bool(is_static_export),
             multi_user=bool(multi_user),
         )
+        if not eff_excl and not is_static_export and not multi_user:
+            extra_scopes: set[str] = set()
+            if repo_root is not None:
+                try:
+                    import cns_config as _cfg_mod
+
+                    rr = Path(repo_root).expanduser().resolve()
+                    cfg_path = _cfg_mod.resolve_repo_config_file(rr)
+                    if cfg_path is not None and cfg_path.is_file() and not cfg_path.is_symlink():
+                        raw_cfg = _cfg_mod.load_repo_config(cfg_path, repo_root=rr)
+                        storage_cfg = raw_cfg.get("storage") if isinstance(raw_cfg, dict) else None
+                        if isinstance(storage_cfg, dict) and storage_cfg.get("mounts"):
+                            mounts_cfg = _cfg_mod.load_storage_mounts_config(raw_cfg, repo_root=rr)
+                            for m_spec in mounts_cfg.values():
+                                d_scope = str((m_spec or {}).get("default_scope") or "").strip()
+                                if d_scope:
+                                    extra_scopes.add(cs.validate_scope_id(d_scope))
+                except Exception:  # noqa: BLE001
+                    pass
+            if parsed_scopes:
+                for tok in parsed_scopes:
+                    if tok.startswith(("mount:", "tenant:", "stream:")):
+                        extra_scopes.add(tok)
+            if extra_scopes:
+                eff = cs.ViewerContext.create(
+                    eff.viewer_id,
+                    visible=frozenset(eff.visible) | frozenset(extra_scopes),
+                    is_static_export=False,
+                    multi_user=False,
+                )
     else:
         eff = viewer
         if exclude_private is True:
@@ -58,22 +118,8 @@ def _resolve_viewer_context(
                 is_static_export=bool(is_static_export),
                 multi_user=bool(multi_user),
             )
-    if requested_scopes is not None:
-        if isinstance(requested_scopes, str):
-            stripped = requested_scopes.strip()
-            if stripped:
-                parsed = tuple(
-                    dict.fromkeys(cs.validate_scope_id(tok.strip()) for tok in stripped.split(",") if tok.strip())
-                )
-                eff = eff.intersect_scopes(parsed)
-        else:
-            parsed_seq: list[str] = []
-            for item in requested_scopes:
-                for tok in str(item).split(","):
-                    clean = tok.strip()
-                    if clean:
-                        parsed_seq.append(cs.validate_scope_id(clean))
-            eff = eff.intersect_scopes(tuple(dict.fromkeys(parsed_seq)))
+    if parsed_scopes is not None:
+        eff = eff.intersect_scopes(parsed_scopes)
     return eff
 
 
@@ -4772,7 +4818,7 @@ def _collect_repo_snapshot_impl(
     snap_backend_id = str(getattr(cs, "DEFAULT_BACKEND", "git_plain"))
     snap_mount_count = 1
     try:
-        _snap_reg = cs.StoreRegistry.for_repo(root)
+        _snap_reg = cs.StoreRegistry.for_repo(root, config=repo_full_cfg)
         _snap_mounts = list(_snap_reg.list_mounts())
         if _snap_mounts:
             snap_mount_count = len(_snap_mounts)

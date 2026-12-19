@@ -1788,6 +1788,30 @@ def enforce_card_write_privacy(
 
     if not matches_policy and not target_is_private_stream:
         decision = evaluate_card_privacy_gate(False, False, False, False, auto_redirect)
+        if _should_invoke_privacy_plugins(root):
+            _pg_res = evaluate_privacy_gate_with_plugins(
+                {"allow": True, "scope_id": "public", "reasons": []},
+                ref_or_meta={
+                    "card_id": card_id,
+                    "visibility": visibility or "public",
+                    "stream_id": stream_id or owning_sid,
+                    "department": department,
+                    "source_visibility": source_visibility,
+                    "tags": list(tags or ()),
+                },
+                policy=policy,
+                source_scope="public",
+                repo_root=root,
+                repo_posture=str(policy.get("repo_posture") or ""),
+            )
+            if not bool(_pg_res.get("allow", True)):
+                _pg_reasons = [str(r) for r in (_pg_res.get("reasons") or ()) if str(r).strip()]
+                _pg_why = "; ".join(_pg_reasons) or "blocked by PrivacyGateProvider plugin"
+                raise PrivacyPolicyError(
+                    f"Privacy guardrail plugin blocked card {card_id!r}: {_pg_why}.",
+                    decision="block_privacy_plugin_denied",
+                    details={"card_id": card_id, "reasons": _pg_reasons, "extension_hooks": list(_pg_res.get("extension_hooks") or ())},
+                )
         return {"decision": decision, "target_epic_dir": ep_dir, "reasons": []}
 
     card_path = cns_config.resolve_epic_meta_dir(ep_dir) / "work" / f"{card_id}.md"
@@ -1817,6 +1841,31 @@ def enforce_card_write_privacy(
 
     why = "; ".join(reasons) if reasons else f"target epic {rel_ep!r} is inside a private stream"
     if decision in ("allow_tracked", "allow_private_gitignored"):
+        if _should_invoke_privacy_plugins(root):
+            _eff_scope_pg = "local_private" if target_is_private_stream else "public"
+            _pg_res = evaluate_privacy_gate_with_plugins(
+                {"allow": True, "scope_id": _eff_scope_pg, "reasons": list(reasons)},
+                ref_or_meta={
+                    "card_id": card_id,
+                    "visibility": visibility or ("local_private" if target_is_private_stream else "public"),
+                    "stream_id": stream_id or owning_sid,
+                    "department": department,
+                    "source_visibility": source_visibility,
+                    "tags": list(tags or ()),
+                },
+                policy=policy,
+                source_scope=_eff_scope_pg,
+                repo_root=root,
+                repo_posture=str(policy.get("repo_posture") or ""),
+            )
+            if not bool(_pg_res.get("allow", True)):
+                _pg_reasons = [str(r) for r in (_pg_res.get("reasons") or ()) if str(r).strip()]
+                _pg_why = "; ".join(_pg_reasons) or "blocked by PrivacyGateProvider plugin"
+                raise PrivacyPolicyError(
+                    f"Privacy guardrail plugin blocked card {card_id!r}: {_pg_why}.",
+                    decision="block_privacy_plugin_denied",
+                    details={"card_id": card_id, "reasons": _pg_reasons, "extension_hooks": list(_pg_res.get("extension_hooks") or ())},
+                )
         return {
             "decision": decision,
             "target_epic_dir": ep_dir,
@@ -4228,6 +4277,47 @@ def check_privacy(
         report["counts"] = {"errors": err_count, "warnings": warn_count, "total": len(report["findings"])}
         report["ok"] = err_count == 0 and (not strict or warn_count == 0)
         report["blobs_scanned"] = blob_report["blobs_scanned"]
+    if _should_invoke_privacy_plugins(repo_root):
+        _root_pg = Path(repo_root).expanduser().resolve()
+        _pol_pg = load_privacy_policy(_root_pg)
+        _pg_res = evaluate_privacy_gate_with_plugins(
+            {
+                "allow": bool(report.get("ok", True)),
+                "scope_id": "public",
+                "findings": list(report.get("findings") or ()),
+                "reasons": [],
+            },
+            policy=_pol_pg,
+            source_scope="public",
+            repo_root=_root_pg,
+            repo_posture=str(_pol_pg.get("repo_posture") or ""),
+        )
+        _existing_count = len(report.get("findings") or ())
+        _plugin_findings = list(_pg_res.get("findings") or ())
+        if len(_plugin_findings) > _existing_count:
+            for _pf in _plugin_findings[_existing_count:]:
+                if isinstance(_pf, dict):
+                    _fd = dict(_pf)
+                else:
+                    _fd = {
+                        "code": str(getattr(_pf, "rule_id", None) or "PRIV_PLUGIN"),
+                        "severity": str(getattr(_pf, "severity", None) or "error").lower(),
+                        "path": str(getattr(_pf, "target_ref", None) or ""),
+                        "reason": str(getattr(_pf, "message", None) or _pf),
+                        "remediation": "Resolve PrivacyGateProvider plugin finding.",
+                    }
+                _fd.setdefault("code", str(_fd.get("rule_id") or "PRIV_PLUGIN"))
+                _fd.setdefault("severity", "error")
+                _fd.setdefault("path", "")
+                _fd.setdefault("reason", str(_fd.get("message") or "PrivacyGateProvider plugin finding"))
+                _fd.setdefault("remediation", "Resolve PrivacyGateProvider plugin finding.")
+                report["findings"].append(_fd)
+        _err_c = sum(1 for f in report["findings"] if f.get("severity") == "error")
+        _warn_c = sum(1 for f in report["findings"] if f.get("severity") == "warning")
+        report["counts"] = {"errors": _err_c, "warnings": _warn_c, "total": len(report["findings"])}
+        report["ok"] = bool(report.get("ok", True)) and bool(_pg_res.get("allow", True)) and _err_c == 0 and (not strict or _warn_c == 0)
+        if _pg_res.get("extension_hooks"):
+            report["extension_hooks"] = list(_pg_res["extension_hooks"])
     return report
 
 
@@ -5329,6 +5419,31 @@ def move_card_to_private_stream(
             "run `cns audit-public` and scrub Git history before publishing this repo."
         )
     return out
+
+
+def _should_invoke_privacy_plugins(repo_root: Path | str | None) -> bool:
+    """Return True only when extensions are opted in or programmatically registered.
+
+    Guarantees literal zero ``importlib.metadata.entry_points()`` scans and zero
+    ``cns_extensions``/``cns_storage_governance`` imports on default ``git_plain`` repos.
+    """
+    import sys as _sys
+
+    ext_mod = _sys.modules.get("cns_extensions")
+    if ext_mod is not None and bool(getattr(ext_mod, "_PROGRAMMATIC_EXTENSIONS", None)):
+        return True
+    if repo_root is None:
+        return False
+    try:
+        rr = Path(repo_root).expanduser().resolve()
+        cfg_path = cns_config.resolve_repo_config_file(rr)
+        if cfg_path is None or not cfg_path.is_file() or cfg_path.is_symlink():
+            return False
+        repo_cfg = cns_config.load_repo_config(cfg_path, repo_root=rr)
+        ext_cfg = repo_cfg.get("extensions") if isinstance(repo_cfg, dict) else None
+        return isinstance(ext_cfg, dict) and ext_cfg.get("enabled") is True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def evaluate_privacy_gate_with_plugins(

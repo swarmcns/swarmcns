@@ -2786,6 +2786,7 @@ def _resolve_linked_cards(
     diff_paths: list[str],
     base_ref: str | None,
     head_ref: str | None,
+    viewer: Any = None,
 ) -> tuple[list[tuple[Any, Any]], list[str]]:
     """Resolve ``[(Epic, Card), ...]`` plus any explicit missing-card error strings."""
     epics: list[Any] = []
@@ -2797,7 +2798,7 @@ def _resolve_linked_cards(
     loaded: list[tuple[Any, dict[str, Any]]] = []
     for ep in epics:
         try:
-            cards, errs = epic_mod.load_cards(ep)
+            cards, errs = epic_mod.load_cards(ep, viewer=viewer)
             if not errs:
                 loaded.append((ep, cards))
         except Exception:
@@ -2886,7 +2887,9 @@ def _resolve_linked_cards(
         for ep, cards in loaded:
             for cid in sorted(cards.keys()):
                 c = cards[cid]
-                if getattr(c, "error", None):
+                if getattr(c, "error", None) or str(getattr(c, "read_state", "readable") or "readable") in ("locked", "redacted"):
+                    continue
+                if c.path is None:
                     continue
                 rel_c = cns_board.normalize_owned_path(ep.display(c.path))
                 if rel_c in diff_set:
@@ -4666,6 +4669,7 @@ def run_pr_proof_check(
         diff_paths=resolved_diff,
         base_ref=base,
         head_ref=head or "HEAD",
+        viewer=viewer,
     )
 
     has_linked_cards = bool(linked) and not missing_explicit
@@ -4675,7 +4679,7 @@ def run_pr_proof_check(
         for ow in cns_board.normalize_owned_paths(c.lst("owns_paths")):
             if ow not in combined_owns:
                 combined_owns.append(ow)
-        card_rel = cns_board.normalize_owned_path(ep.display(c.path))
+        card_rel = cns_board.normalize_owned_path(ep.display(c.path)) if c.path is not None else ""
         state_rel = cns_board.normalize_owned_path(ep.display(ep.eos / "STATE.md"))
         lock_mg_rel = cns_board.normalize_owned_path(ep.display(ep.eos / ".cns.lock"))
         lock_eos_rel = cns_board.normalize_owned_path(ep.display(ep.eos / ".eos.lock"))
@@ -5360,6 +5364,10 @@ def run_pr_proof_check(
             pin_chk = cns_privacy.verify_repo_privacy_pin(eff_root, policy=privacy_policy_bc)
             if isinstance(pin_chk, dict) and pin_chk.get("reason") == "deny_policy_pin_tampered":
                 pin_or_trust_error = True
+        except PermissionError:
+            # OS sandboxes may block stat/read of out-of-repo ~/.cns when strict_pinning is off.
+            if bool(privacy_policy_bc.get("strict_pinning")):
+                pin_or_trust_error = True
         except Exception:
             pin_or_trust_error = True
 
@@ -5402,6 +5410,17 @@ def run_pr_proof_check(
                 bc_locked_prefixes.setdefault(_ep_scope, []).append(_ep_rel)
                 bc_node_scopes[_ep.name] = _ep_scope
             for _cid, _cobj in _ep_cards.items():
+                _c_rstate = str(getattr(_cobj, "read_state", "readable") or "readable")
+                if _c_rstate in ("locked", "redacted"):
+                    _lk_match = re.search(r"\(scope=([^)]+)\)", str(getattr(_cobj, "error", "") or ""))
+                    _lk_scope = _lk_match.group(1).strip() if _lk_match else str(
+                        (getattr(_cobj, "meta", None) or {}).get("scope_id") or _ep_scope
+                    ).strip() or _ep_scope
+                    bc_node_scopes[f"{_ep.name}/{_cid}"] = _lk_scope
+                    if _lk_scope not in eff_visible_scopes:
+                        bc_locked_scopes.add(_lk_scope)
+                        bc_locked_artifact_count += 1
+                    continue
                 if getattr(_cobj, "error", None):
                     continue
                 _uid = f"{_ep.name}/{_cid}"
@@ -5521,13 +5540,16 @@ def run_pr_proof_check(
     tristate_verdict = _gov.OUTCOME_TO_VERDICT[tristate_outcome]
     if base_policy_error_detected:
         tristate_verdict = _gov.VERDICT_ERROR
+        verdict = "error"
         # Preserve exit_code = 1 for existing unresolvable-base tests.
     elif pin_or_trust_error:
         tristate_verdict = _gov.VERDICT_ERROR
+        verdict = "error"
         exit_code = _gov.EXIT_ERROR
         passed = False
         overall_status = "error_privacy_pin"
     elif tristate_verdict == _gov.VERDICT_INCOMPLETE:
+        verdict = "incomplete"
         overall_status = "incomplete_boundary_crossed"
         passed = False
         exit_code = _gov.EXIT_INCOMPLETE
@@ -5556,6 +5578,15 @@ def run_pr_proof_check(
         if not (base_policy_error_detected and tristate_verdict == _gov.VERDICT_ERROR):
             exit_code = int(ext_hook_res["exit_code"])
         passed = bool(ext_hook_res["allow"]) and passed
+        if tristate_verdict == _gov.VERDICT_ERROR:
+            verdict = "error"
+            overall_status = "error_plugin_blocker"
+        elif tristate_verdict == _gov.VERDICT_FAIL:
+            verdict = "fail"
+            overall_status = "fail_plugin_blocker"
+        elif tristate_verdict == _gov.VERDICT_INCOMPLETE:
+            verdict = "incomplete"
+            overall_status = "incomplete_boundary_crossed"
 
     eff_dict: dict[str, Any] = {
         "total_verify_duration_s": round(total_verify_duration_s, 3),

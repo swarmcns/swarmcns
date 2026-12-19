@@ -303,6 +303,7 @@ def _collect_configured_mount_ttl_leases(
     repo_root: Path,
     *,
     repo_cfg: dict[str, Any] | None = None,
+    errors: list[str] | None = None,
 ) -> list[Any]:
     """Collect active/inactive TTL leases from configured ``storage.mounts``.
 
@@ -317,7 +318,9 @@ def _collect_configured_mount_ttl_leases(
         try:
             raw_cfg = _store_read_text(cfg_path, repo_root=repo_root)
             loaded = cns_config.yaml_safe_load(raw_cfg)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            if errors is not None:
+                errors.append(f"Failed to parse repo config for storage.mounts: {exc}")
             return []
         cfg = loaded if isinstance(loaded, dict) else {}
 
@@ -328,7 +331,9 @@ def _collect_configured_mount_ttl_leases(
     cs = _storage_spi()
     try:
         reg = cs.StoreRegistry.for_repo(repo_root, config=cfg)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        if errors is not None:
+            errors.append(f"Invalid storage.mounts configuration: {exc}")
         return []
 
     collected: list[Any] = []
@@ -4424,6 +4429,44 @@ def _scan_governance_and_ledger_hygiene_doc19(
                 except OSError:
                     pass
 
+        # Also check sqlite_local mount DBs (<local_dir>/mounts/*/*.sqlite*) and recall shard DBs (<local_dir>/recall_shards/*.sqlite*)
+        for _sqlite_subdir in ("mounts", "recall_shards"):
+            _sq_root = local_dir / _sqlite_subdir
+            _sq_rel_base = f"{local_dir_name}/{_sqlite_subdir}"
+            if _sq_root.is_symlink():
+                summary["ledger_symlink_warnings"] += 1
+                findings.append(
+                    {
+                        "code": "DOC-19",
+                        "category": "governance_ledger_symlink",
+                        "severity": "warning",
+                        "path": _sq_rel_base,
+                        "summary": f"Sensitive SQLite storage directory `{_sq_rel_base}` is a symlink.",
+                        "recommendation": f"Remove symlink `{_sq_rel_base}` and use a real private directory.",
+                        "auto_fixable": False,
+                    }
+                )
+                continue
+            if not _sq_root.is_dir():
+                continue
+            try:
+                if _sqlite_subdir == "mounts":
+                    for _mdir in sorted(_sq_root.iterdir()):
+                        if _mdir.is_symlink():
+                            candidates.append((f"{_sq_rel_base}/{_mdir.name}", _mdir))
+                            continue
+                        if not _mdir.is_dir():
+                            continue
+                        for _mfile in sorted(_mdir.iterdir()):
+                            if ".sqlite" in _mfile.name:
+                                candidates.append((f"{_sq_rel_base}/{_mdir.name}/{_mfile.name}", _mfile))
+                else:
+                    for _sfile in sorted(_sq_root.iterdir()):
+                        if ".sqlite" in _sfile.name:
+                            candidates.append((f"{_sq_rel_base}/{_sfile.name}", _sfile))
+            except OSError:
+                pass
+
         for rel_p, cand in candidates:
             if cand.is_symlink():
                 summary["ledger_symlink_warnings"] += 1
@@ -4683,6 +4726,46 @@ def _scan_governance_and_ledger_hygiene_doc19(
                         )
             except OSError:
                 pass
+
+    # 6b. Validate storage.mounts config when declared (zero overhead on default git_plain repos)
+    _sm_cfg_path = cns_config.resolve_repo_config_file(root)
+    if _sm_cfg_path is not None and _sm_cfg_path.is_file() and not _sm_cfg_path.is_symlink():
+        try:
+            _sm_raw = _store_read_text(_sm_cfg_path, repo_root=root)
+            _sm_loaded = cns_config.yaml_safe_load(_sm_raw)
+            _sm_storage = _sm_loaded.get("storage") if isinstance(_sm_loaded, dict) else None
+            if isinstance(_sm_storage, dict) and _sm_storage.get("mounts") is not None:
+                _sm_rel = _sm_cfg_path.relative_to(root).as_posix()
+                try:
+                    cns_config.load_storage_mounts_config(_sm_loaded, repo_root=root)
+                    _cs_sm = _storage_spi()
+                    _cs_sm.StoreRegistry.for_repo(root, config=_sm_loaded)
+                except Exception as _sm_exc:  # noqa: BLE001
+                    summary["policy_errors"] += 1
+                    findings.append(
+                        {
+                            "code": "DOC-19",
+                            "category": "storage_mounts_config_error",
+                            "severity": "error",
+                            "path": _sm_rel,
+                            "summary": f"Invalid `storage.mounts` configuration in `{_sm_rel}`: {_sm_exc}",
+                            "recommendation": f"Fix `storage.mounts` schema/backend settings in `{_sm_rel}` and re-run `cns doctor --strict`.",
+                            "auto_fixable": False,
+                        }
+                    )
+        except Exception as _sm_read_exc:  # noqa: BLE001
+            summary["policy_errors"] += 1
+            findings.append(
+                {
+                    "code": "DOC-19",
+                    "category": "storage_mounts_config_error",
+                    "severity": "error",
+                    "path": _sm_cfg_path.name,
+                    "summary": f"Failed to load repository config for storage.mounts validation: {_sm_read_exc}",
+                    "recommendation": "Fix YAML syntax in repository config and re-run `cns doctor --strict`.",
+                    "auto_fixable": False,
+                }
+            )
 
     return findings, applied, summary
 
