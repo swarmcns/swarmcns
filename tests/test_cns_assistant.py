@@ -26,7 +26,7 @@ def _git(repo: Path, *args: str) -> None:
 
 def test_assistant_knowledge_contains_v130_surfaces() -> None:
     """CNS_ASSISTANT_KNOWLEDGE.md stays synchronized with CNS_VERSION and v2.3.3 capabilities."""
-    assert CNS_VERSION == "2.5.2"
+    assert CNS_VERSION == "2.6.0"
     knowledge = (FRAMEWORK / "CNS_ASSISTANT_KNOWLEDGE.md").read_text(encoding="utf-8")
     for needle in (
         f"**SwarmCNS Version:** `{CNS_VERSION}`",
@@ -332,6 +332,9 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "723",
         "14 TLA+",
         "cns_resolve_source_id",
+        "non_git_mount",
+        "cns_mcp_launch.py",
+        "3,005,283",
         "Storage-Agnostic Substrate SPI",
         "UpstreamDriftGateMatrix.lean",
         "cns_upstream_status",
@@ -716,6 +719,9 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "723",
         "CnsMultiMountLeaseFencing.tla",
         "STORAGE_SUBSTRATE_SPI_HANDBOOK.md",
+        "non_git_mount",
+        "X-CNS-Scopes",
+        "3,005,283",
     ):
         assert tok in res_spi["reply"], f"Missing {tok!r}: {res_spi['reply']}"
 

@@ -17,7 +17,7 @@ python3 -m pytest -q tests/test_formal_tla.py tests/test_formal_lean.py tests/te
 
 ### 1. TLA+ / TLC Concurrency Models (`formal/tla/`, `scripts/run_tlc.py`)
 
-Fourteen bounded TLC models (`28` paired Fixed + Buggy configs; `2,998,168+` Fixed states) verify lock ordering, atomic claims, pause/resume causal dominance, invite revocation, CSRF isolation, worktree rewind epochs, kill-switch/self-heal loops, stale-lock recovery, policy-epoch blocking, remote Git CAS leases, multi-mount lease fencing & clock-skew safety, Autopilot `/swarm` supervision ownership, ambient cross-chat conflict spokesperson arbitration, and background chain/follow-on lifecycle invariants:
+Fourteen bounded TLC models (`28` paired Fixed + Buggy configs; `3,005,283` Fixed states) verify lock ordering, atomic claims, pause/resume causal dominance, invite revocation, CSRF isolation, worktree rewind epochs, kill-switch/self-heal loops, stale-lock recovery, policy-epoch blocking, remote Git CAS leases, multi-mount lease fencing & clock-skew safety, Autopilot `/swarm` supervision ownership, ambient cross-chat conflict spokesperson arbitration, and background chain/follow-on lifecycle invariants:
 
 | Model | Fixed Result | Negative Counterexample (`*_Buggy.cfg`) |
 | :--- | :--- | :--- |
@@ -62,6 +62,22 @@ Sub-second Python stdlib checks enforce:
 | [`examples/collision-lab/metaswarm_sim.py`](../examples/collision-lab/metaswarm_sim.py) | `6`-process OS collision simulator (`623` concurrent ops, `0` violations) and `50`-epic / `1,500`-card `--scale-bench` |
 | [`tests/test_v191_eval_regression_gate.py`](../tests/test_v191_eval_regression_gate.py), [`tests/test_v191_hardening_chaos.py`](../tests/test_v191_hardening_chaos.py), [`tests/test_v191_stress_sim_and_wheel_e2e.py`](../tests/test_v191_stress_sim_and_wheel_e2e.py) | Quantitative Eval Regression Gate, Hostile Seeded Chaos Fuzz, 12-agent worktree stress lab, `12`-scenario `$0` Sim-Lab, and isolated-venv wheel Stranger E2E |
 | [`tests/test_v194_formal_and_chaos.py`](../tests/test_v194_formal_and_chaos.py), [`tests/test_v194_router_skills_formal_chaos.py`](../tests/test_v194_router_skills_formal_chaos.py), [`tests/test_v193_privacy_chaos.py`](../tests/test_v193_privacy_chaos.py), [`tests/test_v18_chaos_fuzz.py`](../tests/test_v18_chaos_fuzz.py), [`tests/test_v170_formal_and_chaos.py`](../tests/test_v170_formal_and_chaos.py), [`tests/test_v160_formal_and_chaos.py`](../tests/test_v160_formal_and_chaos.py), [`tests/test_top_finops_chaos.py`](../tests/test_top_finops_chaos.py), [`tests/test_worktree_rewind_chaos.py`](../tests/test_worktree_rewind_chaos.py), [`tests/test_v140_chaos_fuzz.py`](../tests/test_v140_chaos_fuzz.py), [`tests/test_v130_formal_and_chaos.py`](../tests/test_v130_formal_and_chaos.py), [`tests/test_v120_formal_and_fuzz.py`](../tests/test_v120_formal_and_fuzz.py) | Release-wave seeded chaos fuzzers covering model routing, external skills, privacy postures/TOCTOU exceptions, intake/email bridges, Autopilot/kill-switch/self-heal, Recall/OTLP/triggers, worktree/rewind, Top/FinOps, PR proofs/replay/init, tracker/fork/retry loops, and webhook SSRF/HMAC (`1,670+` trials) |
+
+---
+
+## v2.6.0 verification (`EPIC_055_SUB` + `EPIC_056_P2M` — Storage-Agnostic Substrate SPI, Full 19-Module Wave-2 Parity & Cross-Epic Multi-Scope Hardening)
+
+Verified 2026-12-19 across the full pytest suite (`4,175` tests across `319` test files), Lean 4 kernel build (`83` modules / `171` lake jobs / `0 sorry`), TLA+ / TLC (`14` models / `28/28` paired configs / `3,005,283` Fixed states), `$0` Sim-Lab (`6/6`), 50-agent multi-backend chaos simulation, and static AST/i18n/privacy/brand invariants:
+
+- **Full Pytest Suite (`319` test files):** **`4,175` tests green** covering Wave-1 Substrate SPI (`git_plain`, `companion_git`, zero-dep 3-DB WAL `sqlite_local`, `swarmcns.plugins` entry points, typed 3-state `ReadResult`, per-scope SQLite FTS5 `RecallShardProvider` + `OpaqueShardStore`, `cns resolve` / `cns_resolve_source_id`, tri-state `0|1|2|3` validation + Boundary Closure, viewer-keyed caches/ETags/`Vary`), Wave-2 full 19-module secondary parity (`tests/test_storage_spi_wave2_parity.py`, graceful `non_git_mount` fail-closed handling, zero `git` subprocess calls on `sqlite_local`), cross-epic multi-scope hardening across CLI/MCP/Dashboard/`GitPlainStore` `flock`/`SqliteLocalStore` fencing/scoped hooks, IDE plugin tilde-expansion fix (`cfb8358`, `f078209`), and Gemini Helium FinOps pricing/detection (`d9a3055`).
+- **Formal Proofs (`formal/lean/`, `formal/tla/`):**
+  - `scripts/export_cns_tables_to_lean.py --check` + `lake --dir formal/lean build`: PASS (**`83` Lean 4 modules / `723` public / `903` total theorems / `171` lake jobs / `0 sorry`**, `0` drift), including the 5 Storage SPI matrices (`SpiPluginMonotonicGateMatrix.lean`, `MultiScopeVisibilityMatrix.lean`, `MultiMountLeaseGateMatrix.lean`, `TriStateValidationGateMatrix.lean`, `ScopeMatchedDispatchMatrix.lean`).
+  - `scripts/run_tlc.py`: PASS (**`14` TLA+ models / `28/28` paired Fixed + Buggy configs / `3,005,283` Fixed states**), including `CnsMultiMountLeaseFencing.tla`.
+- **Sim-Lab, Chaos Simulation & Static Ratchets:**
+  - Gate 3B `$0` Digital-Twin Sim-Lab (`epic.py sim-lab --json`): **`6/6` scenarios PASS (`$0.00`)**.
+  - `examples/advanced-test-lab/scale_sim.py --multi-backend --chaos` (50 agents across `git_plain`, `companion_git`, and `sqlite_local`): PASS (`0` double-claims, `0` cross-scope leaks, `0` corrupted artifacts, `0` lost messages).
+  - `scripts/check_cns_invariants.py`: **EXIT `0`** (`0` raw-IO/atomic AST debt across all 19 Wave-2 secondary modules, `2,742` Dashboard UI keys × `14` locales RTL-safe, `48` operational handbooks, `14/14` `docs/i18n/` SHA-256 parity synced by Gate 4 Part 2).
+- **Pending Gate 5B & Final Sign-Off:** Gate 5B live `install.py --upgrade` timing, live writable Dashboard real-browser QA (Desktop, RTL, Mobile), and Cold Cross-Model `@verifier` PASS receipt will be appended here at Gate 5B prior to Gate 6 tag/publish.
 
 ---
 

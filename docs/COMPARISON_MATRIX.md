@@ -34,12 +34,12 @@ Most tools in the AI coding ecosystem fall into one of three layers:
 
 ## 2. At-a-Glance Category Matrix
 
-| Dimension | **SwarmCNS (`v2.5.0`)** | Hosted Software Factories *(SuperPlane, Factory.ai, Devin)* | Open-Source Agent Runtimes *(OpenHands, Gas Town/Beads)* | Native IDE / CLI Harnesses *(Claude Code, Codex, Cursor, Aider)* | Programmatic Frameworks *(LangGraph, CrewAI)* |
+| Dimension | **SwarmCNS (`v2.6.0`)** | Hosted Software Factories *(SuperPlane, Factory.ai, Devin)* | Open-Source Agent Runtimes *(OpenHands, Gas Town/Beads)* | Native IDE / CLI Harnesses *(Claude Code, Codex, Cursor, Aider)* | Programmatic Frameworks *(LangGraph, CrewAI)* |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Primary Role** | Git-native control plane (lightweight core + opt-in chains, follow-on ledger, workflows/teams/panels, memory, proof & local Autopilot) | Turnkey server/cloud pipelines that run agents and open PRs | Agent execution runtimes / terminal factories you self-host | Interactive & background coding agent harnesses | SDKs for building custom multi-agent apps & state machines |
 | **Runs Agents For You?** | **Optional** (`cns chain` background chains, `modules/autopilot` local `cns dispatch`, opt-in `cns models` router); coordinates any agent you run | **Yes** (managed cloud sandboxes or self-hosted runners) | **Yes** (Docker/VPC sandboxes or tmux/worktree loops) | **Yes** (each vendor's own model/runtime loop) | **Yes** (you write the agent graph & tool bindings in code) |
 | **Works Across Different IDEs & Models Simultaneously?** | **Yes** (`87` MCP tools, `16` `--client` presets + ACP + CLI; mix Claude, Codex, Antigravity, Cursor, Gemini, OpenClaw in one repo) | Varies (several support BYO models/keys; locked to one orchestration plane) | Mostly model-agnostic; single harness topology | Single vendor harness (e.g. Claude-only or Cursor-only) | Model-agnostic inside code you author and maintain |
-| **State Substrate** | Storage-Agnostic Substrate SPI: plain Git Markdown/YAML (`git_plain`, zero overhead), `companion_git`, zero-dep `sqlite_local` (3-DB WAL), or `swarmcns.plugins` entry points + per-scope `0600` SQLite FTS5 recall shards | Vendor database / SaaS control plane (some export YAML) | Docker runtime state or Git-backed Dolt SQL DB (Beads) | Ephemeral session transcripts + local JSON/task files | PostgreSQL / Redis / SQLite checkpointers you host |
+| **State Substrate** | Storage-Agnostic Substrate SPI (full Wave-2 parity across all 19 secondary modules): plain Git Markdown/YAML (`git_plain`, zero overhead), `companion_git`, zero-dep `sqlite_local` (3-DB WAL), or `swarmcns.plugins` entry points + per-scope `0600` SQLite FTS5 recall shards | Vendor database / SaaS control plane (some export YAML) | Docker runtime state or Git-backed Dolt SQL DB (Beads) | Ephemeral session transcripts + local JSON/task files | PostgreSQL / Redis / SQLite checkpointers you host |
 | **Multi-Agent File-Scope Locks & Atomic Claims** | **Built-in** (`flock`, `claim_epoch`, `owns_paths`, `protected_paths`, `/fork` guard, plus optional Remote Git CAS Leases) | Task-level sandbox isolation (few offer shared-repo file locks) | Worktree isolation (Gas Town) / per-task container (OpenHands) | Built-in worktrees (Codex/Claude Teams); no cross-IDE lock | Up to the application developer |
 | **Composable Workflows, Teams & Hybrid Panels** | **Built-in opt-in** (`24` blueprints [`19` engineering + `5` vertical], `13` contained personas, `5` named teams with human seats, `/cns-panel`, `/cns-flow` `max_depth <= 6` / `<= 40` cards) | Pipeline/workflow steps inside vendor cloud | Custom scripts / runtime loops | Ad-hoc prompt subagents | Authored manually in Python/TS graph code |
 | **Cryptographic Verify Receipts & PR Proof Gate** | **Built-in** (`Owned Files SHA-256`, `HEAD`-drift & `approved_base_commit` check, Holdouts, `Writer != Auditor`, opt-in `plan_gate`/`qa_gate`, SLSA provenance) | CI/preview feedback loops & merge-risk checks | Test execution inside sandbox; no standardized proof packet | Agent runs tests in session; no tamper-evident PR receipt | Up to the application developer |
@@ -56,7 +56,7 @@ Most tools in the AI coding ecosystem fall into one of three layers:
 
 Hosted and self-hosted software factories excel when you want a managed server to pick up routine backlog tickets asynchronously and deliver pull requests without anyone running an IDE locally. SwarmCNS excels when you want **multi-agent safety, cross-tool coordination, local sovereignty, and tamper-evident proof** across complex work using the subscriptions you already own.
 
-| Capability | **SwarmCNS (`v2.5.0`)** | **SuperPlane (`1.1`)** | **Factory.ai (Droids)** | **Cognition Devin** | **OpenHands** |
+| Capability | **SwarmCNS (`v2.6.0`)** | **SuperPlane (`1.1`)** | **Factory.ai (Droids)** | **Cognition Devin** | **OpenHands** |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Core Model** | Git-native control plane + opt-in local `cns dispatch` | Open-source automation engine with built-in agent runners | Multi-agent "Droids" & Missions (CLI, Desktop, CI, VPC) | Managed autonomous cloud AI software engineer | Open-source agent runtime & visual workspace (Docker/Cloud) |
 | **License & Cost** | Fair Source (`FSL-1.1-Apache-2.0` Core + `Apache-2.0` Edge), `$0`, zero usage markup | Apache 2.0 core + Enterprise `/ee`; `$0`–`$20`/seat + usage | Commercial (Pro ~$20/mo + metered usage; Enterprise VPC) | Commercial (Pro ~$20/mo; Teams/Enterprise tiers) | MIT OSS (BYO keys/infra) + OpenHands Cloud |
@@ -75,7 +75,7 @@ Hosted and self-hosted software factories excel when you want a managed server t
 
 Agent harnesses are the **workers** that actually read code, call LLMs, and edit files. SwarmCNS does not compete with them as an LLM editor — it sits directly beneath them as the shared operating system so multiple harnesses (or multiple sessions of the same harness) never collide or lose context.
 
-| Capability | **SwarmCNS (`v2.5.0`)** | **Claude Code & Agent Teams** | **OpenAI Codex (CLI / Cloud)** | **Cursor & Background Agents** | **Aider** | **`the-harness`** |
+| Capability | **SwarmCNS (`v2.6.0`)** | **Claude Code & Agent Teams** | **OpenAI Codex (CLI / Cloud)** | **Cursor & Background Agents** | **Aider** | **`the-harness`** |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Primary Role** | Cross-harness coordination, memory, proof & safety layer | Anthropic CLI coding harness + native multi-session teams | OpenAI CLI/IDE/Cloud coding harness with worktrees | AI-first IDE + cloud VM background agents | Git-first terminal pair programmer | Lightweight open-source agent execution harness |
 | **Works Across Vendors?** | **Yes** (unifies all 5 harnesses in one shared repo board) | Claude models/runtime | OpenAI models/runtime | Multi-model inside Cursor IDE/Cloud | Multi-model inside Aider CLI | Multi-model inside `the-harness` |
@@ -90,7 +90,7 @@ Agent harnesses are the **workers** that actually read code, call LLMs, and edit
 
 ## 5. SwarmCNS vs. Git-Native & Programmatic Multi-Agent Frameworks
 
-| Capability | **SwarmCNS (`v2.5.0`)** | **Gas Town / Beads / Gas City** | **LangGraph** | **CrewAI** |
+| Capability | **SwarmCNS (`v2.6.0`)** | **Gas Town / Beads / Gas City** | **LangGraph** | **CrewAI** |
 | :--- | :--- | :--- | :--- | :--- |
 | **Category** | Git-native AI software factory control plane | Terminal/tmux dark factory + Dolt SQL task graph (`bd`) | Stateful graph orchestration SDK (`StateGraph`) | Role-based multi-agent Python framework (`Crews` & `Flows`) |
 | **Setup & Runtime Footprint** | Pure Python 3.10+ stdlib + `PyYAML`; zero database, zero server | `tmux` + Dolt Git-versioned SQL database + CLI packs | Python/JS library + Postgres/Redis/SQLite checkpointers | Python framework + optional CrewAI Enterprise |

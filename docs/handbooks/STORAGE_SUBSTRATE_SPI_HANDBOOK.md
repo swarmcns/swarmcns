@@ -241,7 +241,28 @@ Precedence is strictly **`2 > 1 > 3 > 0`**: a visible `FAIL` is never downgraded
 | **Per-token HTTP MCP scopes** | `.cns-local/mcp_http_tokens.json` supports `allowed_scopes` (fail-closed default `["public"]`), bound into `McpHttpSessionStore` (`403 session_forbidden` if scopes narrow mid-session). |
 | **Formal Verification (`+5` Lean 4, `+1` TLA+)** | `SpiPluginMonotonicGateMatrix.lean` (`256` states), `MultiScopeVisibilityMatrix.lean` (`160` states), `MultiMountLeaseGateMatrix.lean` (`256` states), `TriStateValidationGateMatrix.lean` (`256` states), `ScopeMatchedDispatchMatrix.lean` (`192` states), and `CnsMultiMountLeaseFencing.tla` (`Fixed` PASS + `Buggy` FAIL). |
 
-### 5.10 Troubleshooting & Operational Limits
+### 5.10 Secondary Module Parity Matrix & `non_git_mount` Guidance (`v2.6.0`)
+
+All **19 secondary card- and epic-touching modules** route reads, writes, leases, snapshots, and change-set operations through the Substrate SPI (`_LEGACY_RAW_IO_DEBT = 0` and `_LEGACY_ATOMIC_DEBT = 0` across all 19 modules in `scripts/check_cns_invariants.py`), maintaining full parity across `git_plain`, `companion_git`, and `sqlite_local` (with zero `git` subprocess calls on `sqlite_local` and zero `sqlite3` imports / `entry_points()` scans on default `git_plain`):
+
+| Group | Modules (`19` total) | SPI Providers Used | `non_git_mount` Behavior |
+| :--- | :--- | :--- | :--- |
+| **Workflow & Intake (`6`)** | `intake` (`cns_intake.py`), `routing` (`cns_routing.py`), `bulk` (`cns_bulk.py`), `review` (`cns_review.py`), `human-wait` (`cns_human_wait.py`), `triggers` (`cns_triggers.py`) | `ArtifactStoreProvider`, `LeaseProvider`, `ViewerContext` | Full parity on `sqlite_local`; fail-closed 3-state reads (`Locked`/`Redacted` never coerced to `""`). |
+| **Templates, Hygiene & Digests (`5`)** | `blueprints` (`cns_blueprints.py`), `hygiene` (`cns_hygiene.py`), `gc` (`cns_gc.py`), `housekeep` (`cns_housekeep.py`), `digest` (`cns_digest.py`) | `ArtifactStoreProvider`, `LeaseProvider`, `ViewerContext` | Full parity on `sqlite_local`; zero-deletion GC/housekeeping and `0o600` local-private strategy digest confinement preserved. |
+| **Outer-Loop, Rollback & Repo Utilities (`8`)** | `rollback` (`cns_rollback.py`), `chain` (`cns_chain.py`), `bakeoff` (`cns_bakeoff.py`), `autopilot` (`cns_autopilot_kernel.py`), `reflex` (`cns_reflex.py`), `cross-repo` (`cns_cross_repo.py`), `init` (`cns_init.py`), `publish-audit` (`cns_publish_audit.py`) | `ArtifactStoreProvider`, `LeaseProvider`, `SnapshotProvider`, `ChangeSetProvider`, `ViewerContext` | See explicit `non_git_mount` rules below. |
+
+**Explicitly out-of-scope (inherently OS/network/legacy-research utilities):** Local OS services, containers, and IDE scanners (`cns_service.py`, `cns_sandbox.py`, `cns_device.py`, `cns_top.py`, `cns_finops.py`, `cns_finops_parsers.py`, `cns_clients.py`, `cns_trust.py`, `cns_skills.py`, `cns_rules_lint.py`, `cns_deps.py`), outbound network bridges (`cns_webhooks.py`, `cns_openapi.py`, `cns_email_cos.py`, `cns_remote_transport.py`, `cns_llm_router.py`, `cns_community.py`, `cns_upstream.py`, `cns_acp.py`), and legacy file-native research tools (`knowledge.py`, `audit_state.py`, `claim_store.py`, `paper_trail.py`).
+
+#### Practical `non_git_mount` Fail-Closed Guidance
+
+When a mount runs on a non-Git backend such as `sqlite_local`, operations requiring Git internals never crash with raw `git` subprocess errors — they either use backend-native SPI providers or return explicit `non_git_mount` capability status:
+
+- **`cns chain` worktree spawn:** Non-Git mounts declare `supports_worktrees = False`. Background chain steps that require isolated Git worktrees report explicit `non_git_mount` status and fail closed rather than spawning broken worktrees.
+- **`cns audit-public` Plane-2 Git history:** Planes operating on store artifacts run normally via `ArtifactStoreProvider`. Plane-2 Git history scanning reports explicit `non_git_mount` capability status (and strict audits flag the skipped Git history plane rather than passing silently).
+- **`cns rollback` snapshots & revisions:** Uses `SnapshotProvider` (`pre_claim_snapshots` on `sqlite_local`) and `ChangeSetProvider` (`rev-<n>` tokens) for revision rollback without invoking `git`.
+- **Zero-overhead & zero-subprocess invariants:** Running routine commands on default `git_plain` executes zero `sqlite3` imports and zero `entry_points()` scans. Running migrated secondary workflows on `sqlite_local` executes zero `git` subprocess calls.
+
+### 5.11 Troubleshooting & Operational Limits
 
 - **No cross-store 2PC:** An epic cannot span two authoritative writable mounts. Split cross-repo work into linked epics using read-only `ObjRef` / `depends_on_repo:` references.
 - **No dynamic `scope=` lock arguments:** Custom plugins or core code calling `acquire_mutex()` must pass a literal `scope="..."` constant; CI's AST ratchet rejects dynamic scope strings and nested same-kind `epic_lock` blocks.

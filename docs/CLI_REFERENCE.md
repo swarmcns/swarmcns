@@ -432,7 +432,7 @@ python3 cns/epic.py showcase build --epic specs/EPIC_001_APP --images-dir docs/i
 
 ## Storage Substrate SPI, `cns resolve` & Tri-State Scope Flags
 
-Resolve exported `source_id` provenance stamps for freshness across Git (`git_plain`, `companion_git`) and non-Git (`sqlite_local` `rev-<n>`) mounts, and constrain validation/search/recall to explicit scopes ([Storage-Agnostic Substrate SPI Handbook](handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md)):
+Resolve exported `source_id` provenance stamps for freshness across Git (`git_plain`, `companion_git`) and non-Git (`sqlite_local` `rev-<n>`) mounts (with full Wave-2 parity across all 19 secondary modules and graceful `non_git_mount` fail-closed handling), and constrain validation/search/recall to explicit scopes ([Storage-Agnostic Substrate SPI Handbook](handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md)):
 
 ```sh
 # Check freshness of an exported source_id stamp (current | stale | superseded | locked | unknown)
