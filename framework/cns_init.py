@@ -17,7 +17,7 @@ import os
 import re
 import stat
 import subprocess
-import tempfile
+import uuid
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,10 +25,197 @@ from typing import Any
 
 import yaml
 
-try:
-    from _atomic import atomic_write_text
-except ImportError:  # pragma: no cover - package-relative fallback
-    from ._atomic import atomic_write_text
+def _storage_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage`` (+ default ``git_plain`` factory)."""
+    try:
+        import cns_storage as _cs
+        import cns_storage_git as _csg  # noqa: F401
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as _cs  # type: ignore[no-redef]
+        from . import cns_storage_git as _csg  # type: ignore[no-redef,F401]
+    return _cs
+
+
+def _store_is_posix(store: Any = None) -> bool:
+    if store is None:
+        return True
+    return bool(store.capabilities().posix_path_backed)
+
+
+def _resolve_store_and_ref(
+    path_or_ref: Path | str | Any,
+    *,
+    repo_root: Path | None = None,
+    store: Any = None,
+    for_write: bool = False,
+) -> tuple[Any, Any]:
+    cs = _storage_spi()
+    if isinstance(path_or_ref, cs.ObjRef):
+        if store is not None:
+            return store, path_or_ref
+        eff_root = Path(repo_root).expanduser().resolve() if repo_root is not None else Path.cwd().resolve()
+        reg = cs.StoreRegistry.for_repo(eff_root)
+        return reg.provider_for(path_or_ref), path_or_ref
+
+    path = Path(path_or_ref)
+    if store is not None:
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        backend_id = caps.backend_id
+        store_root = getattr(store, "mount_root", None) or getattr(store, "repo_root", None) or repo_root
+        if path.is_absolute() and store_root is not None:
+            try:
+                rel_posix = path.resolve().relative_to(Path(store_root).expanduser().resolve()).as_posix()
+            except ValueError:
+                rel_posix = path.as_posix().lstrip("/")
+        else:
+            rel_posix = path.as_posix().lstrip("/")
+        return store, cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel_posix)
+
+    eff_root = Path(repo_root).expanduser().resolve() if repo_root is not None else path.parent.resolve()
+    try:
+        if not path.expanduser().resolve().is_relative_to(eff_root):
+            eff_root = path.parent.resolve()
+    except OSError:
+        eff_root = path.parent.resolve()
+    reg = cs.StoreRegistry.for_repo(eff_root)
+    ref = reg.to_ref(path, repo_root=eff_root, for_write=for_write)
+    return reg.get_provider(ref.mount), ref
+
+
+def _spi_read_bytes(
+    path_or_ref: Path | str | Any,
+    *,
+    repo_root: Path | None = None,
+    store: Any = None,
+    viewer: Any = None,
+    max_bytes: int | None = None,
+) -> bytes:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    provider, ref = _resolve_store_and_ref(path_or_ref, repo_root=repo_root, store=store, for_write=False)
+    res = provider.read_blob(ref, viewer=eff_viewer) if max_bytes is None else provider.read(ref, viewer=eff_viewer, max_bytes=max_bytes)
+    return cs.unwrap_readable(res).as_bytes()
+
+
+def _spi_read_text(
+    path_or_ref: Path | str | Any,
+    *,
+    repo_root: Path | None = None,
+    store: Any = None,
+    viewer: Any = None,
+    errors: str = "strict",
+) -> str:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    provider, ref = _resolve_store_and_ref(path_or_ref, repo_root=repo_root, store=store, for_write=False)
+    readable = cs.unwrap_readable(provider.read(ref, viewer=eff_viewer))
+    if errors == "strict":
+        return readable.as_text()
+    return readable.as_bytes().decode("utf-8", errors=errors)
+
+
+def _spi_write_text(
+    path_or_ref: Path | str | Any,
+    content: str,
+    *,
+    repo_root: Path | None = None,
+    store: Any = None,
+    scope_id: str | None = None,
+    mode: int | None = None,
+) -> Any:
+    cs = _storage_spi()
+    provider, ref = _resolve_store_and_ref(path_or_ref, repo_root=repo_root, store=store, for_write=True)
+    eff_scope = scope_id if scope_id is not None else cs.SCOPE_PUBLIC
+    return provider.write_cas(
+        ref,
+        content,
+        expected_version=cs.UNCONDITIONAL,
+        scope_id=eff_scope,
+        mode=mode,
+    )
+
+
+def _spi_write_bytes(
+    path_or_ref: Path | str | Any,
+    data: bytes,
+    *,
+    repo_root: Path | None = None,
+    store: Any = None,
+    scope_id: str | None = None,
+    mode: int | None = 0o644,
+) -> Any:
+    cs = _storage_spi()
+    provider, ref = _resolve_store_and_ref(path_or_ref, repo_root=repo_root, store=store, for_write=True)
+    eff_scope = scope_id if scope_id is not None else cs.SCOPE_PUBLIC
+    return provider.write_blob(
+        ref,
+        data,
+        expected_version=cs.UNCONDITIONAL,
+        scope_id=eff_scope,
+        mode=mode,
+    )
+
+
+def _spi_remove_managed_file(
+    target_root: Path,
+    path_or_ref: Path | str | Any,
+    *,
+    store: Any = None,
+    reason: str = "Explicit user cns init --uninstall",
+) -> None:
+    """Remove a SwarmCNS-managed file strictly via trash transition + human-gated purge."""
+    cs = _storage_spi()
+    provider, src_ref = _resolve_store_and_ref(path_or_ref, repo_root=target_root, store=store, for_write=False)
+    token = uuid.uuid4().hex[:12]
+    leaf = Path(src_ref.logical_key).name
+    trash_key = f".cns-local/trash/uninstall/{token}/{leaf}"
+    trash_ref = cs.ObjRef(backend=src_ref.backend, mount=src_ref.mount, logical_key=trash_key)
+    provider.transition_bucket(
+        src_ref,
+        trash_ref,
+        None,
+        expected_src_version=cs.UNCONDITIONAL,
+        scope_id=cs.SCOPE_LOCAL_PRIVATE,
+    )
+    provider.purge_trashed_only(
+        trash_ref,
+        actor="cns_init_uninstall",
+        reason=reason,
+        gate_verdict=cs.PURGE_ALLOWED_GATE_VERDICT,
+    )
+
+
+def _prune_empty_dir_confined(directory: Path, *, stop_parent: Path) -> None:
+    """Remove ``directory`` (and empty ancestors) strictly below ``stop_parent``."""
+    try:
+        dir_res = directory.resolve()
+        stop_res = stop_parent.resolve()
+    except OSError:
+        return
+    if dir_res == stop_res or not dir_res.is_relative_to(stop_res):
+        return
+    if not dir_res.is_dir() or directory.is_symlink():
+        return
+    try:
+        if any(dir_res.iterdir()):
+            return
+        # Ensure at least one ancestor strictly below stop_res's parent stays non-empty
+        # so os.removedirs never removes stop_res itself or climbs above it.
+        cur = dir_res
+        while cur != stop_res:
+            parent = cur.parent
+            if parent == cur:
+                return
+            siblings = sum(1 for _ in parent.iterdir())
+            if siblings >= 2:
+                break
+            if parent == stop_res:
+                return
+            cur = parent
+        os.removedirs(str(dir_res))
+    except OSError:
+        pass
 
 try:
     import cns_clients
@@ -532,15 +719,30 @@ def _collect_todo_scan_candidates(root: Path, *, is_git: bool) -> list[Path]:
     return out
 
 
-def _scan_source_todos(root: Path, *, is_git: bool) -> tuple[list[dict[str, Any]], int]:
+def _scan_source_todos(
+    root: Path,
+    *,
+    is_git: bool,
+    store: Any = None,
+    viewer: Any = None,
+) -> tuple[list[dict[str, Any]], int]:
+    cs = _storage_spi()
     candidates = _collect_todo_scan_candidates(root, is_git=is_git)
     items: list[dict[str, Any]] = []
     files_scanned = 0
     for file_path in candidates:
         files_scanned += 1
         try:
-            raw_bytes = file_path.read_bytes()
-        except OSError:
+            raw_bytes = _spi_read_bytes(
+                file_path,
+                repo_root=root,
+                store=store,
+                viewer=viewer,
+                max_bytes=MAX_TODO_FILE_BYTES,
+            )
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+            raise
+        except (OSError, cs.StorageError):
             continue
         if b"\x00" in raw_bytes[:4096]:
             continue
@@ -572,7 +774,13 @@ def _scan_source_todos(root: Path, *, is_git: bool) -> tuple[list[dict[str, Any]
     return items, files_scanned
 
 
-def _inspect_repo_docs_and_manifests(root: Path) -> dict[str, Any]:
+def _inspect_repo_docs_and_manifests(
+    root: Path,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+) -> dict[str, Any]:
+    cs = _storage_spi()
     docs_found: list[str] = []
     roadmap_items: list[dict[str, Any]] = []
     for rel in _DOC_CANDIDATES:
@@ -582,8 +790,10 @@ def _inspect_repo_docs_and_manifests(root: Path) -> dict[str, Any]:
         docs_found.append(rel)
         if rel in ("ROADMAP.md", "TODO.md") and len(roadmap_items) < MAX_TODO_ITEMS:
             try:
-                txt = p.read_text(encoding="utf-8", errors="replace")
-            except OSError:
+                txt = _spi_read_text(p, repo_root=root, store=store, viewer=viewer, errors="replace")
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                raise
+            except (OSError, cs.StorageError):
                 continue
             for lineno, line in enumerate(txt.splitlines(), 1):
                 m = _ROADMAP_CHECKBOX_RE.match(line)
@@ -615,18 +825,22 @@ def _inspect_repo_docs_and_manifests(root: Path) -> dict[str, Any]:
             stacks.append(stack)
         if rel == "package.json":
             try:
-                pkg = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+                pkg = json.loads(_spi_read_text(p, repo_root=root, store=store, viewer=viewer, errors="replace"))
                 if isinstance(pkg, dict) and isinstance(pkg.get("name"), str) and pkg["name"].strip():
                     project_name = pkg["name"].strip()
-            except (OSError, ValueError):
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                raise
+            except (OSError, ValueError, cs.StorageError):
                 pass
         elif rel == "pyproject.toml":
             try:
-                py_txt = p.read_text(encoding="utf-8", errors="replace")
+                py_txt = _spi_read_text(p, repo_root=root, store=store, viewer=viewer, errors="replace")
                 m = re.search(r'^\s*name\s*=\s*"([^"]+)"', py_txt, re.MULTILINE)
                 if m and m.group(1).strip():
                     project_name = m.group(1).strip()
-            except OSError:
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                raise
+            except (OSError, cs.StorageError):
                 pass
 
     return {
@@ -697,8 +911,12 @@ def _inspect_target_symlinks_and_markers(
     raw_root: Path,
     resolved_root: Path,
     rule_rels: list[str],
+    *,
+    store: Any = None,
+    viewer: Any = None,
 ) -> tuple[bool, str, dict[str, str]]:
     """Return ``(target_is_symlink, combined_marker_state, per_file_states)`` strictly read-only."""
+    cs = _storage_spi()
     if raw_root.is_symlink():
         return True, "absent", {}
 
@@ -723,8 +941,10 @@ def _inspect_target_symlinks_and_markers(
             try:
                 if not p.resolve().is_relative_to(resolved_root):
                     return True, "absent", per_file
-                txt = p.read_text(encoding="utf-8", errors="replace")
-            except OSError:
+                txt = _spi_read_text(p, repo_root=resolved_root, store=store, viewer=viewer, errors="replace")
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                raise
+            except (OSError, cs.StorageError):
                 continue
             state = cns_clients.inspect_marker_state(txt)
             per_file[rel] = state
@@ -747,25 +967,37 @@ def xray_repo(
     *,
     scan_todos: bool = False,
     home_dir: Path | str | None = None,
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Perform a strictly read-only 10-second Repo X-Ray over ``repo_root``."""
     raw_root = Path(repo_root).expanduser()
     resolved_root = raw_root.resolve()
 
-    git_info = _inspect_git_repo(resolved_root) if resolved_root.is_dir() else {
-        "is_git": False,
-        "is_worktree": False,
-        "toplevel": None,
-        "branch": None,
-    }
+    if store is not None and not _store_is_posix(store):
+        git_info: dict[str, Any] = {
+            "is_git": False,
+            "is_worktree": False,
+            "toplevel": None,
+            "branch": None,
+        }
+    else:
+        git_info = _inspect_git_repo(resolved_root) if resolved_root.is_dir() else {
+            "is_git": False,
+            "is_worktree": False,
+            "toplevel": None,
+            "branch": None,
+        }
     clients = cns_clients.detect_installed_clients(resolved_root, home_dir=home_dir)
     rule_targets = _candidate_rule_paths(resolved_root, clients)
     is_sym, marker_state, marker_states = _inspect_target_symlinks_and_markers(
         raw_root,
         resolved_root,
         rule_targets,
+        store=store,
+        viewer=viewer,
     )
-    docs_info = _inspect_repo_docs_and_manifests(resolved_root) if resolved_root.is_dir() else {
+    docs_info = _inspect_repo_docs_and_manifests(resolved_root, store=store, viewer=viewer) if resolved_root.is_dir() else {
         "project_name": resolved_root.name,
         "docs_found": [],
         "manifests": [],
@@ -779,7 +1011,12 @@ def xray_repo(
     )
 
     if scan_todos and resolved_root.is_dir():
-        todos, files_scanned = _scan_source_todos(resolved_root, is_git=bool(git_info["is_git"]))
+        todos, files_scanned = _scan_source_todos(
+            resolved_root,
+            is_git=bool(git_info["is_git"]),
+            store=store,
+            viewer=viewer,
+        )
     else:
         todos, files_scanned = [], 0
 
@@ -924,31 +1161,29 @@ def _is_excluded_from_manifest(rel_posix: str) -> bool:
     return False
 
 
-def _atomic_copy_bytes(dest: Path, data: bytes) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists() and not dest.is_symlink():
-        try:
-            os.chmod(dest, stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
-        except OSError:
-            pass
-    fd, tmp_raw = tempfile.mkstemp(prefix=".eos-init.", suffix=".tmp", dir=str(dest.parent))
-    tmp = Path(tmp_raw)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-            fh.flush()
+def _atomic_copy_bytes(
+    dest: Path,
+    data: bytes,
+    *,
+    repo_root: Path | None = None,
+    store: Any = None,
+) -> None:
+    cs = _storage_spi()
+    if _store_is_posix(store):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists() and not dest.is_symlink():
             try:
-                os.fsync(fh.fileno())
+                os.chmod(dest, stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
             except OSError:
                 pass
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, dest)
-    except BaseException:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-        raise
+    _spi_write_bytes(
+        dest,
+        data,
+        repo_root=repo_root,
+        store=store,
+        scope_id=cs.SCOPE_PUBLIC,
+        mode=0o644,
+    )
 
 
 def _copy_framework_into_repo(
@@ -998,8 +1233,8 @@ def _copy_framework_into_repo(
             continue
         if dest.is_symlink():
             raise ValueError(f"Refusing symlinked framework destination: {dest}")
-        data = src.read_bytes()
-        _atomic_copy_bytes(dest, data)
+        data = _spi_read_bytes(src, repo_root=fw_dir)
+        _atomic_copy_bytes(dest, data, repo_root=target_root)
         written.append(f"{runtime_rel}/{rel_posix}")
         if not _is_excluded_from_manifest(rel_posix):
             file_sha256[rel_posix] = hashlib.sha256(data).hexdigest()
@@ -1011,8 +1246,8 @@ def _copy_framework_into_repo(
                 dest = target_cns / extra_name
                 if dest.is_symlink():
                     raise ValueError(f"Refusing symlinked instruction destination: {dest}")
-                data = extra_src.read_bytes()
-                _atomic_copy_bytes(dest, data)
+                data = _spi_read_bytes(extra_src, repo_root=instr_dir)
+                _atomic_copy_bytes(dest, data, repo_root=target_root)
                 written.append(f"{runtime_rel}/{extra_name}")
                 file_sha256[extra_name] = hashlib.sha256(data).hexdigest()
 
@@ -1021,8 +1256,8 @@ def _copy_framework_into_repo(
             guide_name = "AGENTS.eos.example.md" if (runtime_rel == "eos" and (target_root / "AGENTS.eos.example.md").exists()) else "AGENTS.cns.example.md"
             guide_dest = target_root / guide_name
             if not guide_dest.exists() and not guide_dest.is_symlink():
-                guide_text = agents_ex.read_text(encoding="utf-8").replace("framework/", f"{runtime_rel}/")
-                atomic_write_text(guide_dest, guide_text, encoding="utf-8")
+                guide_text = _spi_read_text(agents_ex, repo_root=instr_dir).replace("framework/", f"{runtime_rel}/")
+                _spi_write_text(guide_dest, guide_text, repo_root=target_root)
                 written.append(guide_name)
 
     cfg_dest = target_cns / "cns_repo_config.yaml"
@@ -1038,7 +1273,7 @@ def _copy_framework_into_repo(
             repo_posture=repo_posture,
             profile=profile,
         )
-        atomic_write_text(cfg_dest, cfg_text, encoding="utf-8")
+        _spi_write_text(cfg_dest, cfg_text, repo_root=target_root)
         written.append(f"{runtime_rel}/cns_repo_config.yaml")
 
     manifest_payload = {
@@ -1049,20 +1284,20 @@ def _copy_framework_into_repo(
         "file_sha256": file_sha256,
     }
     manifest_dest = target_cns / MANIFEST_FILENAME
-    atomic_write_text(
+    _spi_write_text(
         manifest_dest,
         json.dumps(manifest_payload, indent=2) + "\n",
-        encoding="utf-8",
+        repo_root=target_root,
     )
     written.append(f"{runtime_rel}/{MANIFEST_FILENAME}")
     return written
 
 
-def _ensure_gitignore_entries(target_root: Path) -> bool:
+def _ensure_gitignore_entries(target_root: Path, *, store: Any = None, viewer: Any = None) -> bool:
     gi_path = target_root / ".gitignore"
     if gi_path.is_symlink():
         raise ValueError(f"Refusing symlinked .gitignore: {gi_path}")
-    existing = gi_path.read_text(encoding="utf-8") if gi_path.is_file() else ""
+    existing = _spi_read_text(gi_path, repo_root=target_root, store=store, viewer=viewer) if gi_path.is_file() else ""
     existing_lines = {line.strip() for line in existing.splitlines() if line.strip()}
     missing = [entry for entry in REQUIRED_GITIGNORE_ENTRIES if entry not in existing_lines]
     if not missing:
@@ -1073,7 +1308,7 @@ def _ensure_gitignore_entries(target_root: Path) -> bool:
     if prefix and not prefix.endswith("\n\n"):
         prefix += "\n"
     addition = "# SwarmCNS local runtime & private artifacts\n" + "\n".join(missing) + "\n"
-    atomic_write_text(gi_path, prefix + addition, encoding="utf-8")
+    _spi_write_text(gi_path, prefix + addition, repo_root=target_root, store=store)
     return True
 
 
@@ -1094,12 +1329,12 @@ def _scaffold_starter_epic(target_root: Path, xray: dict[str, Any]) -> dict[str,
     if xray.get("existing_epics"):
         first_epic = str(xray["existing_epics"][0])
         if not home_path.exists() and not legacy_home_path.exists():
-            atomic_write_text(
+            _spi_write_text(
                 home_path,
                 "# SwarmCNS Home\n\n"
                 f"- **Active Epic:** `{first_epic}`\n"
                 "- **Dashboard:** `python3 cns/epic.py site serve --writable --port 8765`\n",
-                encoding="utf-8",
+                repo_root=target_root,
             )
         return {"created": False, "epic_dir": first_epic, "cards": []}
 
@@ -1201,7 +1436,7 @@ def _scaffold_starter_epic(target_root: Path, xray: dict[str, Any]) -> dict[str,
     epic_mod.update_state(ep)
 
     if not home_path.exists() and not legacy_home_path.exists():
-        atomic_write_text(
+        _spi_write_text(
             home_path,
             "# SwarmCNS Home\n\n"
             "Short entrypoint for humans and AI agents. Rehydrate from here and the active epic's `_cns/STATE.md`.\n\n"
@@ -1209,7 +1444,7 @@ def _scaffold_starter_epic(target_root: Path, xray: dict[str, Any]) -> dict[str,
             f"- **Epic:** `specs/{starter_id}` — {epic_title}\n"
             f"- **Next authorized action:** Claim `{created_cards[0]}` via `python3 cns/epic.py claim {created_cards[0]} --agent <you> --epic specs/{starter_id}`.\n"
             "- **Dashboard:** `python3 cns/epic.py site serve --writable --port 8765`\n",
-            encoding="utf-8",
+            repo_root=target_root,
         )
 
     return {"created": True, "epic_dir": f"specs/{starter_id}", "cards": created_cards}
@@ -1260,7 +1495,7 @@ def _uninstall_repo_eos(target_root: Path, xray: dict[str, Any]) -> dict[str, An
         p = target_root / rel
         if not p.is_file() or p.is_symlink():
             continue
-        orig = p.read_text(encoding="utf-8")
+        orig = _spi_read_text(p, repo_root=target_root)
         state = cns_clients.inspect_marker_state(orig)
         if state == "malformed":
             raise cns_clients.MarkerRuleError(f"Malformed SwarmCNS markers in {rel}; aborting uninstall.")
@@ -1272,22 +1507,19 @@ def _uninstall_repo_eos(target_root: Path, xray: dict[str, Any]) -> dict[str, An
             and (not stripped.strip() or stripped.strip() == _CURSOR_RULE_FRONTMATTER.strip())
         )
         if stripped == "" or is_dedicated_empty:
-            p.resolve().unlink()
+            _spi_remove_managed_file(target_root, p)
             removed_files.append(rel)
             if rel in dedicated_rules:
-                try:
-                    p.parent.rmdir()
-                    p.parent.parent.rmdir()
-                except OSError:
-                    pass
+                _prune_empty_dir_confined(p.parent, stop_parent=target_root)
+                _prune_empty_dir_confined(p.parent.parent, stop_parent=target_root)
         else:
-            atomic_write_text(p, stripped, encoding="utf-8")
+            _spi_write_text(p, stripped, repo_root=target_root)
             updated_files.append(rel)
 
     for guide_name in ("AGENTS.cns.example.md", "AGENTS.eos.example.md"):
         guide = target_root / guide_name
         if guide.is_file() and not guide.is_symlink():
-            guide.resolve().unlink()
+            _spi_remove_managed_file(target_root, guide)
             removed_files.append(guide_name)
 
     fw_dir = resolve_framework_dir()
@@ -1305,14 +1537,17 @@ def _uninstall_repo_eos(target_root: Path, xray: dict[str, Any]) -> dict[str, An
                 "EOS_AGENT_RULES.md",
                 "EPIC_DEVELOPMENT_DISCIPLINE.md",
             }
+            cs = _storage_spi()
             for m_name in (MANIFEST_FILENAME, "EOS_MANIFEST.json"):
                 manifest_path = cns_dir / m_name
                 if manifest_path.is_file() and not manifest_path.is_symlink():
                     try:
-                        m_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                        m_data = json.loads(_spi_read_text(manifest_path, repo_root=target_root))
                         if isinstance(m_data, dict) and isinstance(m_data.get("file_sha256"), dict):
                             known_rels.update(str(k) for k in m_data["file_sha256"].keys())
-                    except (OSError, ValueError):
+                    except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                        raise
+                    except (OSError, ValueError, cs.StorageError):
                         pass
             for src in fw_dir.rglob("*"):
                 if src.is_file() and not src.is_symlink() and "__pycache__" not in src.parts:
@@ -1324,7 +1559,7 @@ def _uninstall_repo_eos(target_root: Path, xray: dict[str, Any]) -> dict[str, An
                     continue
                 cand_res = cand.resolve()
                 if cand_res.is_relative_to(cns_res):
-                    cand_res.unlink()
+                    _spi_remove_managed_file(target_root, cand_res)
                     removed_files.append(f"{runtime_rel}/{rel_cns}")
 
             # Prune __pycache__ and empty directories inside runtime dir
@@ -1334,11 +1569,8 @@ def _uninstall_repo_eos(target_root: Path, xray: dict[str, Any]) -> dict[str, An
                     for fn in filenames:
                         fp = cur / fn
                         if not fp.is_symlink() and fp.resolve().is_relative_to(cns_res):
-                            fp.unlink()
-                try:
-                    cur.rmdir()
-                except OSError:
-                    pass
+                            _spi_remove_managed_file(target_root, fp, reason="Prune __pycache__ on cns init --uninstall")
+                _prune_empty_dir_confined(cur, stop_parent=target_root)
 
     return {
         "removed_files": removed_files,
@@ -1713,7 +1945,7 @@ def run_repo_init(
                 "xray": xray,
                 "error": f"Refusing symlinked rule file: {dest}",
             }
-        existing_txt = dest.read_text(encoding="utf-8") if dest.is_file() else ""
+        existing_txt = _spi_read_text(dest, repo_root=target_root) if dest.is_file() else ""
         try:
             updated_txt = build_rule_file_content(rel, existing_txt)
         except (ValueError, cns_clients.MarkerRuleError) as exc:
@@ -1770,7 +2002,7 @@ def run_repo_init(
 
     for dest, rel, updated_txt in prepared_rules:
         dest.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(dest, updated_txt, encoding="utf-8")
+        _spi_write_text(dest, updated_txt, repo_root=target_root)
         written_files.append(rel)
 
     target_xray = xray_repo(target_root, scan_todos=scan_todos, home_dir=home_dir)
@@ -2019,19 +2251,47 @@ def hints_state_path(repo_root: Path | str) -> Path:
     return cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local") / HINTS_STATE_FILENAME
 
 
-def load_hints_state(repo_root: Path | str) -> dict[str, Any]:
-    path = hints_state_path(repo_root)
+def load_hints_state(
+    repo_root: Path | str,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+) -> dict[str, Any]:
+    cs = _storage_spi()
+    root = Path(repo_root).expanduser().resolve()
     base: dict[str, Any] = {
         "schema_version": 1,
         "global_last_shown_epoch": 0.0,
         "hints": {},
     }
-    if not path.is_file() or path.is_symlink():
-        return base
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return base
+    if store is not None and not _store_is_posix(store):
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        ref = cs.ObjRef(
+            backend=caps.backend_id,
+            mount=mount_id,
+            logical_key=f".cns-local/{HINTS_STATE_FILENAME}",
+        )
+        try:
+            raw_text = _spi_read_text(ref, repo_root=root, store=store, viewer=viewer)
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+            raise
+        except (cs.ArtifactNotFoundError, cs.StorageError):
+            return base
+        try:
+            raw = json.loads(raw_text)
+        except json.JSONDecodeError:
+            return base
+    else:
+        path = hints_state_path(root)
+        if not path.is_file() or path.is_symlink():
+            return base
+        try:
+            raw = json.loads(_spi_read_text(path, repo_root=root, store=store, viewer=viewer))
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+            raise
+        except (OSError, json.JSONDecodeError, cs.StorageError):
+            return base
     if not isinstance(raw, dict):
         return base
     out = dict(base)
@@ -2041,12 +2301,44 @@ def load_hints_state(repo_root: Path | str) -> dict[str, Any]:
     return out
 
 
-def _save_hints_state(repo_root: Path | str, state: dict[str, Any]) -> Path:
-    path = hints_state_path(repo_root)
+def _save_hints_state(
+    repo_root: Path | str,
+    state: dict[str, Any],
+    *,
+    store: Any = None,
+) -> Path | str:
+    cs = _storage_spi()
+    root = Path(repo_root).expanduser().resolve()
+    payload = json.dumps(state, indent=2, sort_keys=True) + "\n"
+    if store is not None and not _store_is_posix(store):
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        ref = cs.ObjRef(
+            backend=caps.backend_id,
+            mount=mount_id,
+            logical_key=f".cns-local/{HINTS_STATE_FILENAME}",
+        )
+        _spi_write_text(
+            ref,
+            payload,
+            repo_root=root,
+            store=store,
+            scope_id=cs.SCOPE_LOCAL_PRIVATE,
+            mode=0o600,
+        )
+        return ref.uri
+    path = hints_state_path(root)
     if path.is_symlink():
         raise ValueError(f"Refusing symlinked hints state file: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(path, json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _spi_write_text(
+        path,
+        payload,
+        repo_root=root,
+        store=store,
+        scope_id=cs.SCOPE_LOCAL_PRIVATE,
+        mode=0o600,
+    )
     try:
         os.chmod(path, 0o600)
     except OSError:
@@ -2134,12 +2426,15 @@ def upgrade_repo_profile(
     target_profile: str,
     *,
     apply: bool = False,
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Preview or reversibly apply a Light <-> Full adoption profile transition.
 
     Never deletes any `_cns/` / `_eos/` cards, decisions, receipts, or modules.
     Writes a `0o600` backup under `.cns-local/profile_backup_<ts>.yaml` before applying.
     """
+    cs = _storage_spi()
     clean_target = str(target_profile or "").strip().lower()
     if clean_target not in ("light", "full"):
         return {
@@ -2148,20 +2443,45 @@ def upgrade_repo_profile(
             "error": f"Invalid target profile {target_profile!r}; expected 'light' or 'full'.",
         }
     root = Path(repo_root).expanduser().resolve()
-    cfg_path = cns_config.resolve_repo_config_file(root)
-    if cfg_path is None:
-        cfg_path = root / "cns" / "cns_repo_config.yaml"
-    if cfg_path.is_symlink():
-        return {"ok": False, "exit_code": 2, "error": f"Refusing symlinked config path: {cfg_path}"}
-
-    if cfg_path.is_file():
-        raw_text = cfg_path.read_text(encoding="utf-8")
-        loaded = cns_config.yaml_safe_load(raw_text) or {}
-        if not isinstance(loaded, dict):
-            return {"ok": False, "exit_code": 2, "error": f"Config file is not a YAML mapping: {cfg_path}"}
+    is_posix = _store_is_posix(store)
+    cfg_exists = False
+    raw_text = ""
+    loaded: dict[str, Any] = {}
+    if not is_posix and store is not None:
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        cfg_ref = cs.ObjRef(
+            backend=caps.backend_id,
+            mount=mount_id,
+            logical_key="cns/cns_repo_config.yaml",
+        )
+        cfg_path: Any = cfg_ref.uri
+        try:
+            raw_text = _spi_read_text(cfg_ref, repo_root=root, store=store, viewer=viewer)
+            cfg_exists = True
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+            raise
+        except cs.ArtifactNotFoundError:
+            cfg_exists = False
+        if cfg_exists:
+            parsed = cns_config.yaml_safe_load(raw_text) or {}
+            if not isinstance(parsed, dict):
+                return {"ok": False, "exit_code": 2, "error": f"Config file is not a YAML mapping: {cfg_path}"}
+            loaded = parsed
     else:
-        raw_text = ""
-        loaded = {}
+        cfg_path_obj = cns_config.resolve_repo_config_file(root)
+        if cfg_path_obj is None:
+            cfg_path_obj = root / "cns" / "cns_repo_config.yaml"
+        if cfg_path_obj.is_symlink():
+            return {"ok": False, "exit_code": 2, "error": f"Refusing symlinked config path: {cfg_path_obj}"}
+        cfg_path = cfg_path_obj
+        if cfg_path_obj.is_file():
+            raw_text = _spi_read_text(cfg_path_obj, repo_root=root, store=store, viewer=viewer)
+            parsed = cns_config.yaml_safe_load(raw_text) or {}
+            if not isinstance(parsed, dict):
+                return {"ok": False, "exit_code": 2, "error": f"Config file is not a YAML mapping: {cfg_path_obj}"}
+            loaded = parsed
+            cfg_exists = True
 
     before_profile = str((loaded.get("adoption") or {}).get("profile") or "light").strip().lower()
     updated = json.loads(json.dumps(loaded))
@@ -2212,23 +2532,59 @@ def upgrade_repo_profile(
 
     backup_path: str | None = None
     if apply:
-        local_dir = cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local")
-        local_dir.mkdir(parents=True, exist_ok=True)
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        b_path = local_dir / f"profile_backup_{ts}.yaml"
-        if cfg_path.is_file():
-            atomic_write_text(b_path, raw_text, encoding="utf-8")
-            try:
-                os.chmod(b_path, 0o600)
-            except OSError:
-                pass
-            backup_path = str(b_path)
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(
-            cfg_path,
-            yaml.safe_dump(updated, sort_keys=False, allow_unicode=True),
-            encoding="utf-8",
-        )
+        rendered_cfg = yaml.safe_dump(updated, sort_keys=False, allow_unicode=True)
+        if not is_posix and store is not None:
+            caps = store.capabilities()
+            mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+            if cfg_exists:
+                b_ref = cs.ObjRef(
+                    backend=caps.backend_id,
+                    mount=mount_id,
+                    logical_key=f".cns-local/profile_backup_{ts}.yaml",
+                )
+                _spi_write_text(
+                    b_ref,
+                    raw_text,
+                    repo_root=root,
+                    store=store,
+                    scope_id=cs.SCOPE_LOCAL_PRIVATE,
+                    mode=0o600,
+                )
+                backup_path = b_ref.uri
+            _spi_write_text(
+                cfg_ref,
+                rendered_cfg,
+                repo_root=root,
+                store=store,
+                scope_id=cs.SCOPE_PUBLIC,
+            )
+        else:
+            local_dir = cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local")
+            local_dir.mkdir(parents=True, exist_ok=True)
+            b_path = local_dir / f"profile_backup_{ts}.yaml"
+            if cfg_exists:
+                _spi_write_text(
+                    b_path,
+                    raw_text,
+                    repo_root=root,
+                    store=store,
+                    scope_id=cs.SCOPE_LOCAL_PRIVATE,
+                    mode=0o600,
+                )
+                try:
+                    os.chmod(b_path, 0o600)
+                except OSError:
+                    pass
+                backup_path = str(b_path)
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            _spi_write_text(
+                cfg_path,
+                rendered_cfg,
+                repo_root=root,
+                store=store,
+                scope_id=cs.SCOPE_PUBLIC,
+            )
 
     return {
         "ok": True,

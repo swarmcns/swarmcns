@@ -23,10 +23,166 @@ from typing import Any
 
 _LOG = logging.getLogger(__name__)
 
-try:
-    from _atomic import atomic_write_text
-except ImportError:  # pragma: no cover - package-relative fallback
-    from ._atomic import atomic_write_text
+def _storage_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage`` (+ default ``git_plain`` factory)."""
+    try:
+        import cns_storage as _cs
+        import cns_storage_git as _csg  # noqa: F401
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as _cs  # type: ignore[no-redef]
+        from . import cns_storage_git as _csg  # type: ignore[no-redef,F401]
+    return _cs
+
+
+def _resolve_store_and_ref(
+    path_or_ref: Path | str | Any,
+    *,
+    repo_root: Path | None = None,
+    store: Any = None,
+    for_write: bool = False,
+) -> tuple[Any, Any]:
+    cs = _storage_spi()
+    if isinstance(path_or_ref, cs.ObjRef):
+        if store is not None:
+            return store, path_or_ref
+        eff_root = Path(repo_root).expanduser().resolve() if repo_root is not None else Path.cwd().resolve()
+        reg = cs.StoreRegistry.for_repo(eff_root)
+        return reg.provider_for(path_or_ref), path_or_ref
+
+    path = Path(path_or_ref)
+    if store is not None:
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        backend_id = caps.backend_id
+        store_root = getattr(store, "mount_root", None) or getattr(store, "repo_root", None) or repo_root
+        if path.is_absolute():
+            if store_root is not None:
+                try:
+                    rel_posix = path.resolve().relative_to(Path(store_root).expanduser().resolve()).as_posix()
+                except ValueError:
+                    rel_posix = path.as_posix().lstrip("/")
+            else:
+                rel_posix = path.as_posix().lstrip("/")
+        else:
+            rel_posix = path.as_posix().lstrip("/")
+        return store, cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel_posix)
+
+    eff_root = Path(repo_root).expanduser().resolve() if repo_root is not None else path.parent.resolve()
+    try:
+        if not path.expanduser().resolve().is_relative_to(eff_root):
+            eff_root = path.parent.resolve()
+    except OSError:
+        eff_root = path.parent.resolve()
+    reg = cs.StoreRegistry.for_repo(eff_root)
+    ref = reg.to_ref(path, repo_root=eff_root, for_write=for_write)
+    return reg.get_provider(ref.mount), ref
+
+
+def _store_is_git_capable(store: Any = None) -> bool:
+    if store is None:
+        return True
+    caps = store.capabilities()
+    return bool(caps.supports_git_history) and bool(caps.posix_path_backed)
+
+
+def _store_is_posix(store: Any = None) -> bool:
+    if store is None:
+        return True
+    return bool(store.capabilities().posix_path_backed)
+
+
+def _spi_read_bytes(
+    path_or_ref: Path | str | Any,
+    *,
+    repo_root: Path | None = None,
+    store: Any = None,
+    viewer: Any = None,
+    max_bytes: int | None = None,
+) -> bytes:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    provider, ref = _resolve_store_and_ref(path_or_ref, repo_root=repo_root, store=store, for_write=False)
+    try:
+        res = provider.read(ref, viewer=eff_viewer, max_bytes=max_bytes)
+    except TypeError:
+        res = provider.read_blob(ref, viewer=eff_viewer)
+    readable = cs.unwrap_readable(res)
+    return readable.as_bytes()
+
+
+def _spi_read_text(
+    path_or_ref: Path | str | Any,
+    *,
+    repo_root: Path | None = None,
+    store: Any = None,
+    viewer: Any = None,
+    errors: str = "replace",
+    max_bytes: int | None = None,
+) -> str:
+    raw = _spi_read_bytes(path_or_ref, repo_root=repo_root, store=store, viewer=viewer, max_bytes=max_bytes)
+    if errors == "strict":
+        return raw.decode("utf-8", errors="strict")
+    return raw.decode("utf-8", errors=errors)
+
+
+def _spi_write_text(
+    path_or_ref: Path | str | Any,
+    content: str,
+    *,
+    repo_root: Path | None = None,
+    store: Any = None,
+    scope_id: str | None = None,
+    mode: int | None = 0o600,
+) -> Any:
+    cs = _storage_spi()
+    provider, ref = _resolve_store_and_ref(path_or_ref, repo_root=repo_root, store=store, for_write=True)
+    eff_scope = scope_id if scope_id is not None else cs.SCOPE_LOCAL_PRIVATE
+    return provider.write_cas(
+        ref,
+        content,
+        expected_version=cs.UNCONDITIONAL,
+        scope_id=eff_scope,
+        mode=mode,
+    )
+
+
+def _list_store_candidate_files(store: Any, *, viewer: Any) -> list[str]:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    entries = store.list_refs("", viewer=eff_viewer, recursive=True)
+    rels: list[str] = []
+    for entry in entries:
+        key = _norm_rel(entry.ref.logical_key)
+        if not key:
+            continue
+        top_part = key.split("/", 1)[0]
+        if top_part in _WALK_SKIP_DIRS:
+            continue
+        rels.append(key)
+    return sorted(set(rels))
+
+
+def _split_front_matter_from_text(text: str) -> tuple[dict[str, Any], str]:
+    stripped = text.lstrip("\ufeff")
+    if not stripped.startswith("---"):
+        return {}, text
+    lines = stripped.splitlines(keepends=True)
+    if not lines or lines[0].strip() != "---":
+        return {}, text
+    end_idx = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        return {}, text
+    raw_fm = "".join(lines[1:end_idx])
+    body = "".join(lines[end_idx + 1 :])
+    try:
+        parsed = cns_config.yaml_safe_load(raw_fm) or {}
+    except Exception:  # noqa: BLE001
+        return {}, body
+    return (parsed if isinstance(parsed, dict) else {}), body
 
 try:
     import cns_config
@@ -446,20 +602,51 @@ class _FindingCollector:
             self.sensitive_paths.append(clean_path)
 
 
-def _read_text_bounded(path: Path, max_bytes: int) -> tuple[str | None, bool, bool]:
-    """Return ``(text, is_binary, is_oversize)`` for a working-tree file."""
-    if path.is_symlink() or not path.is_file():
-        return None, False, False
+def _read_text_bounded(
+    path: Path | Any,
+    max_bytes: int,
+    *,
+    repo_root: Path | None = None,
+    store: Any = None,
+    viewer: Any = None,
+) -> tuple[str | None, bool, bool]:
+    """Return ``(text, is_binary, is_oversize)`` via ``ArtifactStoreProvider``.
+
+    Raises ``ArtifactLockedError`` / ``ArtifactRedactedError`` fail-closed
+    (never coerces non-readable results to ``""``).
+    """
+    cs = _storage_spi()
+    is_posix = _store_is_posix(store)
+    if is_posix and not isinstance(path, cs.ObjRef):
+        p = Path(path)
+        if p.is_symlink() or not p.is_file():
+            return None, False, False
+        try:
+            st_size = p.stat().st_size
+        except OSError:
+            return None, False, False
+        if st_size > max_bytes:
+            return None, False, True
     try:
-        st_size = path.stat().st_size
+        raw = _spi_read_bytes(
+            path,
+            repo_root=repo_root,
+            store=store,
+            viewer=viewer,
+            max_bytes=max_bytes,
+        )
+    except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+        raise
+    except cs.ArtifactNotFoundError:
+        return None, False, False
+    except cs.StorageError as exc:
+        if "exceeds max_bytes" in str(exc):
+            return None, False, True
+        return None, False, False
     except OSError:
         return None, False, False
-    if st_size > max_bytes:
+    if len(raw) > max_bytes:
         return None, False, True
-    try:
-        raw = path.read_bytes()
-    except OSError:
-        return None, False, False
     if _looks_binary_bytes(raw):
         return None, True, False
     return raw.decode("utf-8", errors="replace"), False, False
@@ -622,7 +809,12 @@ def _scan_plane1_working_tree(
     max_bytes: int,
     exceptions_path: Path | None,
     collector: _FindingCollector,
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    is_posix = _store_is_posix(store)
     allowed_emails = (
         frozenset(
             str(e).strip().lower() for e in (policy.get("allowed_public_emails") or []) if str(e).strip()
@@ -630,7 +822,9 @@ def _scan_plane1_working_tree(
         | cns_privacy.DEFAULT_PUBLIC_ROLE_EMAILS
     )
     posture = str(policy.get("repo_posture") or "private_may_publish").strip().lower()
-    if is_git:
+    if not is_posix and store is not None:
+        candidate_files = _list_store_candidate_files(store, viewer=eff_viewer)
+    elif is_git:
         candidate_files = sorted(tracked_files | staged_files)
     else:
         candidate_files = _walk_non_git_files(root)
@@ -638,6 +832,8 @@ def _scan_plane1_working_tree(
     scanned_files = 0
     opaque_binaries: list[str] = []
     oversize_files: list[str] = []
+    locked_refs: list[str] = []
+    redacted_refs: list[str] = []
 
     # Configured streams audit in Plane 1
     for s in configured_streams:
@@ -722,7 +918,47 @@ def _scan_plane1_working_tree(
                 f"Inspect `{norm}` manually for EXIF/author metadata, embedded data, or confidential content before publishing.",
             )
 
-        text, is_bin, is_oversize = _read_text_bounded(full_path, max_bytes)
+        try:
+            read_target: Any = (
+                cs.ObjRef(
+                    backend=store.capabilities().backend_id,
+                    mount=str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT),
+                    logical_key=norm,
+                )
+                if not is_posix and store is not None
+                else full_path
+            )
+            text, is_bin, is_oversize = _read_text_bounded(
+                read_target,
+                max_bytes,
+                repo_root=root,
+                store=store,
+                viewer=eff_viewer,
+            )
+        except cs.ArtifactLockedError as exc:
+            locked_refs.append(norm)
+            collector.add(
+                "P1",
+                "plane1_working_tree",
+                "ARTIFACT_LOCKED",
+                norm,
+                f"Artifact {norm!r} is locked (scope={exc.scope_id}); fail-closed and not content-scanned.",
+                "Run audit with sufficient viewer clearance or review the locked artifact before publishing.",
+                details={"scope_id": exc.scope_id, "reason": exc.reason},
+            )
+            continue
+        except cs.ArtifactRedactedError as exc:
+            redacted_refs.append(norm)
+            collector.add(
+                "P1",
+                "plane1_working_tree",
+                "ARTIFACT_REDACTED",
+                norm,
+                f"Artifact {norm!r} is redacted (scope={exc.scope_id}); fail-closed and not content-scanned.",
+                "Run audit with sufficient viewer clearance or review the redacted artifact before publishing.",
+                details={"scope_id": exc.scope_id, "reason": exc.reason},
+            )
+            continue
         if is_oversize:
             oversize_files.append(norm)
             collector.add(
@@ -750,7 +986,10 @@ def _scan_plane1_working_tree(
 
         # 5. Card / EPIC frontmatter visibility checks
         if low.endswith(".md"):
-            fm, _body = cns_privacy._split_card_front_matter(full_path)
+            if not is_posix:
+                fm, _body = _split_front_matter_from_text(text)
+            else:
+                fm, _body = cns_privacy._split_card_front_matter(full_path)
             if fm:
                 vis_raw = fm.get("visibility")
                 norm_vis = ""
@@ -921,6 +1160,8 @@ def _scan_plane1_working_tree(
         "text_files_scanned": scanned_files,
         "opaque_binaries": opaque_binaries,
         "oversize_files": oversize_files,
+        "locked_refs": locked_refs,
+        "redacted_refs": redacted_refs,
     }
 
 
@@ -1095,6 +1336,7 @@ def _scan_plane2_git_history(
     collector: _FindingCollector,
     strict: bool = False,
     allow_truncated_history: bool = False,
+    git_capable: bool = True,
 ) -> tuple[dict[str, Any], dict[str, int]]:
     eff_max_blobs = max(0, int(max_blobs))
     eff_max_bytes = max(0, int(max_bytes))
@@ -1104,6 +1346,31 @@ def _scan_plane2_git_history(
         )
         | cns_privacy.DEFAULT_PUBLIC_ROLE_EMAILS
     )
+
+    if not git_capable:
+        stats = {
+            "total_unique_blobs": 0,
+            "scanned_blobs": 0,
+            "skipped_binary_blobs": 0,
+            "skipped_oversize_blobs": 0,
+            "unscanned_blobs": 0,
+            "max_blobs": eff_max_blobs,
+            "max_bytes": eff_max_bytes,
+        }
+        collector.add(
+            "P2",
+            "plane2_git_history",
+            "PLANE2_NON_GIT_MOUNT",
+            "<non-git-mount>",
+            "Storage mount does not support Git history (capability_status=non_git_mount); Plane-2 Git history scan skipped.",
+            "Audit Git history separately on a POSIX/Git-backed mount if this dataset is mirrored from Git.",
+            details={"capability_status": "non_git_mount"},
+        )
+        return {
+            "is_git_repo": False,
+            "capability_status": "non_git_mount",
+            "historical_findings_count": 0,
+        }, stats
 
     if not is_git or not _has_git_commits(root):
         stats = {
@@ -1115,7 +1382,11 @@ def _scan_plane2_git_history(
             "max_blobs": eff_max_blobs,
             "max_bytes": eff_max_bytes,
         }
-        return {"is_git_repo": is_git, "historical_findings_count": 0}, stats
+        return {
+            "is_git_repo": is_git,
+            "capability_status": "no_git_commits" if is_git else "non_git_mount",
+            "historical_findings_count": 0,
+        }, stats
 
     clone_state = _detect_incomplete_clone(root)
     all_blobs, enum_status = _collect_unique_git_blobs_with_status(
@@ -1475,6 +1746,9 @@ def _scan_plane3_git_metadata(
     max_commits: int = DEFAULT_MAX_COMMITS,
     strict: bool = False,
     allow_truncated_history: bool = False,
+    store: Any = None,
+    viewer: Any = None,
+    git_capable: bool = True,
 ) -> dict[str, Any]:
     truncation_severity = "P1" if (strict and not allow_truncated_history) else "P2"
     override_suffix = (
@@ -1503,9 +1777,10 @@ def _scan_plane3_git_metadata(
             if m:
                 private_epic_ids.add(m.group(1))
 
-    if not is_git or not _has_git_commits(root):
+    if not git_capable or not is_git or not _has_git_commits(root):
         return {
-            "is_git_repo": is_git,
+            "is_git_repo": False if not git_capable else is_git,
+            "capability_status": "non_git_mount" if (not git_capable or not is_git) else "no_git_commits",
             "commits_scanned": 0,
             "commits_truncated": False,
             "author_emails": [],
@@ -1675,8 +1950,21 @@ def _scan_plane3_git_metadata(
     submodules: list[dict[str, str]] = []
     gm_path = root / ".gitmodules"
     if gm_path.is_file() and not gm_path.is_symlink():
-        raw_gm = gm_path.read_text(encoding="utf-8", errors="replace")
-        if cns_secret_patterns.scan_secrets(raw_gm):
+        cs = _storage_spi()
+        try:
+            raw_gm = _spi_read_text(gm_path, repo_root=root, store=store, viewer=viewer, errors="replace")
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+            collector.add(
+                "P1",
+                "plane3_git_metadata",
+                "ARTIFACT_LOCKED" if isinstance(exc, cs.ArtifactLockedError) else "ARTIFACT_REDACTED",
+                ".gitmodules",
+                f"Submodule config `.gitmodules` is unreadable (scope={exc.scope_id}); fail-closed.",
+                "Run audit with sufficient viewer clearance to inspect `.gitmodules`.",
+                details={"scope_id": exc.scope_id, "reason": exc.reason},
+            )
+            raw_gm = None
+        if raw_gm is not None and cns_secret_patterns.scan_secrets(raw_gm):
             collector.add(
                 "P0",
                 "plane3_git_metadata",
@@ -1688,7 +1976,8 @@ def _scan_plane3_git_metadata(
             )
         cp = configparser.RawConfigParser()
         try:
-            cp.read_string(raw_gm)
+            if raw_gm is not None:
+                cp.read_string(raw_gm)
             for sec in cp.sections():
                 sm_url = cp.get(sec, "url", fallback="").strip()
                 sm_path = cp.get(sec, "path", fallback=sec).strip()
@@ -1761,23 +2050,78 @@ def _scan_plane4_cross_boundary_impl(
     exceptions_path: Path | None,
     ledger_path: Path | None,
     collector: _FindingCollector,
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
-    candidate_files = sorted(tracked_files | staged_files) if is_git else _walk_non_git_files(root)
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    is_posix = _store_is_posix(store)
+    if not is_posix and store is not None:
+        candidate_files = _list_store_candidate_files(store, viewer=eff_viewer)
+    elif is_git:
+        candidate_files = sorted(tracked_files | staged_files)
+    else:
+        candidate_files = _walk_non_git_files(root)
 
     priv06_count = 0
     local_home_count = 0
+    locked_refs: list[str] = []
+    redacted_refs: list[str] = []
 
     for rel in candidate_files:
         norm = _norm_rel(rel)
         if cns_secret_patterns.is_synthetic_fixture_path(norm):
             continue
         full_p = root / norm
-        text, is_bin, is_oversize = _read_text_bounded(full_p, max_bytes)
+        read_target: Any = (
+            cs.ObjRef(
+                backend=store.capabilities().backend_id,
+                mount=str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT),
+                logical_key=norm,
+            )
+            if not is_posix and store is not None
+            else full_p
+        )
+        try:
+            text, is_bin, is_oversize = _read_text_bounded(
+                read_target,
+                max_bytes,
+                repo_root=root,
+                store=store,
+                viewer=eff_viewer,
+            )
+        except cs.ArtifactLockedError as exc:
+            locked_refs.append(norm)
+            collector.add(
+                "P1",
+                "plane4_cross_boundary",
+                "ARTIFACT_LOCKED",
+                norm,
+                f"Artifact {norm!r} is locked (scope={exc.scope_id}); fail-closed and not cross-boundary scanned.",
+                "Run audit with sufficient viewer clearance or review the locked artifact before publishing.",
+                details={"scope_id": exc.scope_id, "reason": exc.reason},
+            )
+            continue
+        except cs.ArtifactRedactedError as exc:
+            redacted_refs.append(norm)
+            collector.add(
+                "P1",
+                "plane4_cross_boundary",
+                "ARTIFACT_REDACTED",
+                norm,
+                f"Artifact {norm!r} is redacted (scope={exc.scope_id}); fail-closed and not cross-boundary scanned.",
+                "Run audit with sufficient viewer clearance or review the redacted artifact before publishing.",
+                details={"scope_id": exc.scope_id, "reason": exc.reason},
+            )
+            continue
         if is_bin or is_oversize or text is None:
             continue
 
         if norm.lower().endswith(".md"):
-            fm, body = cns_privacy._split_card_front_matter(full_p)
+            if not is_posix:
+                fm, body = _split_front_matter_from_text(text)
+            else:
+                fm, body = cns_privacy._split_card_front_matter(full_p)
             p6_hits = cns_privacy.check_priv06_references(
                 root,
                 card_path=full_p,
@@ -1886,6 +2230,8 @@ def _scan_plane4_cross_boundary_impl(
         "exceptions_error": exceptions_error or None,
         "policy_pin_valid": bool(pin_status.get("valid", True)),
         "policy_pin_status": pin_status,
+        "locked_refs": locked_refs,
+        "redacted_refs": redacted_refs,
     }
 
 
@@ -1991,6 +2337,16 @@ def _build_remediation_paths(
 def _render_markdown_report(report: dict[str, Any]) -> str:
     counts = report["counts"]
     stats = report["history_stats"]
+    plane2_cap = str((report.get("planes") or {}).get("plane2_git_history", {}).get("capability_status") or "")
+    plane2_cov_line = (
+        f"- **Plane 2 History Coverage:** `{plane2_cap}` (Git history scan skipped on non-Git mount)"
+        if plane2_cap == "non_git_mount"
+        else (
+            f"- **Plane 2 History Coverage:** scanned `{stats['scanned_blobs']}` / `{stats['total_unique_blobs']}` "
+            f"unique blobs (`skipped_binary={stats['skipped_binary_blobs']}`, "
+            f"`skipped_oversize={stats['skipped_oversize_blobs']}`, `unscanned={stats['unscanned_blobs']}`)"
+        )
+    )
     lines: list[str] = [
         "# SwarmCNS 5-Plane Publication Audit Punch List",
         "",
@@ -1999,11 +2355,7 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
         f"- **Posture:** `{report['repo_posture']}` (`{report['repo_posture_source']}`)",
         f"- **Verdict:** `{report['verdict']}` (`ok={report['ok']}`)",
         f"- **Counts:** `P0={counts['P0']}` · `P1={counts['P1']}` · `P2={counts['P2']}`",
-        (
-            f"- **Plane 2 History Coverage:** scanned `{stats['scanned_blobs']}` / `{stats['total_unique_blobs']}` "
-            f"unique blobs (`skipped_binary={stats['skipped_binary_blobs']}`, "
-            f"`skipped_oversize={stats['skipped_oversize_blobs']}`, `unscanned={stats['unscanned_blobs']}`)"
-        ),
+        plane2_cov_line,
         f"- **Mode:** `strict={bool(report.get('strict'))}` · `allow_truncated_history={bool(report.get('allow_truncated_history'))}`",
         "",
     ]
@@ -2131,7 +2483,25 @@ def _write_audit_report(
     is_git: bool,
     tracked_or_staged: set[str],
     allow_tracked_output: bool,
-) -> Path:
+    store: Any = None,
+) -> Path | str:
+    cs = _storage_spi()
+    if store is not None and not _store_is_posix(store) and output_path is None:
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        ref = cs.ObjRef(
+            backend=caps.backend_id,
+            mount=mount_id,
+            logical_key=f".cns-local/publish_audit_{_utc_stamp()}.md",
+        )
+        store.write_cas(
+            ref,
+            markdown,
+            expected_version=cs.UNCONDITIONAL,
+            scope_id=cs.SCOPE_LOCAL_PRIVATE,
+            mode=0o600,
+        )
+        return ref.uri
     target = _resolve_safe_output_path(
         root,
         output_path=output_path,
@@ -2145,7 +2515,23 @@ def _write_audit_report(
             os.chmod(target.parent, 0o700)
         except OSError:
             pass
-    written = atomic_write_text(target, markdown, encoding="utf-8", mode=0o600)
+    eff_store = None
+    if store is not None and _store_is_posix(store):
+        store_root = getattr(store, "mount_root", None) or getattr(store, "repo_root", None) or root
+        try:
+            if target.resolve().is_relative_to(Path(store_root).expanduser().resolve()):
+                eff_store = store
+        except (OSError, ValueError):
+            eff_store = None
+    write_res = _spi_write_text(
+        target,
+        markdown,
+        repo_root=root if eff_store is not None else target.parent,
+        store=eff_store,
+        scope_id=cs.SCOPE_LOCAL_PRIVATE,
+        mode=0o600,
+    )
+    written = write_res.local_path if getattr(write_res, "local_path", None) is not None else target
     if os.name != "nt":
         try:
             os.chmod(written, 0o600)
@@ -2205,6 +2591,8 @@ def run_publish_audit(
     allow_tracked_output: bool = False,
     strict: bool = False,
     allow_truncated_history: bool = False,
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Run an offline, read-only 5-plane pre-publication audit on ``repo_root``.
 
@@ -2214,11 +2602,17 @@ def run_publish_audit(
     or a failed ``git log``. Passing ``allow_truncated_history=True`` keeps these ``P2`` warnings,
     logs a loud warning, and banners the override in the report header instead.
     """
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
     root = Path(repo_root).expanduser().resolve()
     exc_path = Path(exceptions_path).expanduser().resolve() if exceptions_path is not None else None
     collector = _FindingCollector()
 
-    is_git, tracked_files, staged_files = cns_privacy._git_tracked_and_staged_files(root)
+    git_capable = _store_is_git_capable(store)
+    if git_capable:
+        is_git, tracked_files, staged_files = cns_privacy._git_tracked_and_staged_files(root)
+    else:
+        is_git, tracked_files, staged_files = False, set(), set()
 
     try:
         policy = cns_privacy.load_privacy_policy(root)
@@ -2254,6 +2648,8 @@ def run_publish_audit(
         max_bytes=max_bytes,
         exceptions_path=exc_path,
         collector=collector,
+        store=store,
+        viewer=eff_viewer,
     )
     plane2, history_stats = _scan_plane2_git_history(
         root,
@@ -2266,6 +2662,7 @@ def run_publish_audit(
         collector=collector,
         strict=strict,
         allow_truncated_history=allow_truncated_history,
+        git_capable=git_capable,
     )
     plane3 = _scan_plane3_git_metadata(
         root,
@@ -2275,6 +2672,9 @@ def run_publish_audit(
         collector=collector,
         strict=strict,
         allow_truncated_history=allow_truncated_history,
+        store=store,
+        viewer=eff_viewer,
+        git_capable=git_capable,
     )
     plane4 = _scan_plane4_cross_boundary(
         root,
@@ -2286,6 +2686,8 @@ def run_publish_audit(
         exceptions_path=exc_path,
         ledger_path=ledger_path,
         collector=collector,
+        store=store,
+        viewer=eff_viewer,
     )
     plane5 = _build_plane5_hosting_checklist(collector)
 
@@ -2314,6 +2716,7 @@ def run_publish_audit(
         "generated_at_utc": _utc_now_iso(),
         "repo_root": str(root),
         "is_git_repo": is_git,
+        "capability_status": str(plane2.get("capability_status") or ("git_history" if is_git else "non_git_mount")),
         "repo_posture": str(policy.get("repo_posture") or "private_may_publish"),
         "repo_posture_source": str(policy.get("repo_posture_source") or "inferred"),
         "counts": {
@@ -2347,6 +2750,7 @@ def run_publish_audit(
             is_git=is_git,
             tracked_or_staged=(tracked_files | staged_files),
             allow_tracked_output=allow_tracked_output,
+            store=store,
         )
         report["report_path"] = str(written_path)
 
@@ -2358,16 +2762,22 @@ def format_publish_audit_report(report: dict[str, Any]) -> str:
     counts = report.get("counts") or {}
     stats = report.get("history_stats") or {}
     findings = report.get("findings") or {}
-    lines = [
-        f"SwarmCNS 5-Plane Publication Audit — {report.get('verdict', 'UNKNOWN')} (ok={report.get('ok')})",
-        f"Repository: {report.get('repo_root')} | Posture: {report.get('repo_posture')} ({report.get('repo_posture_source')})",
-        f"Findings:   P0={counts.get('P0', 0)} (Hard Blockers) | P1={counts.get('P1', 0)} (Must Split/Scrub) | P2={counts.get('P2', 0)} (Human Sign-Off)",
-        (
+    plane2_cap = str((report.get("planes") or {}).get("plane2_git_history", {}).get("capability_status") or "")
+    git_line = (
+        "Git Blobs:  capability_status=non_git_mount (Plane-2 Git history scan skipped)"
+        if plane2_cap == "non_git_mount"
+        else (
             f"Git Blobs:  scanned={stats.get('scanned_blobs', 0)}/{stats.get('total_unique_blobs', 0)} "
             f"| binary_skipped={stats.get('skipped_binary_blobs', 0)} "
             f"| oversize_skipped={stats.get('skipped_oversize_blobs', 0)} "
             f"| unscanned={stats.get('unscanned_blobs', 0)}"
-        ),
+        )
+    )
+    lines = [
+        f"SwarmCNS 5-Plane Publication Audit — {report.get('verdict', 'UNKNOWN')} (ok={report.get('ok')})",
+        f"Repository: {report.get('repo_root')} | Posture: {report.get('repo_posture')} ({report.get('repo_posture_source')})",
+        f"Findings:   P0={counts.get('P0', 0)} (Hard Blockers) | P1={counts.get('P1', 0)} (Must Split/Scrub) | P2={counts.get('P2', 0)} (Human Sign-Off)",
+        git_line,
     ]
     if report.get("allow_truncated_history"):
         lines.append(

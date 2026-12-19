@@ -46,7 +46,6 @@ import signal
 import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -66,14 +65,164 @@ try:
 except ImportError:  # pragma: no cover - optional PyYAML fallback
     yaml = None  # type: ignore[assignment]
 
-try:
-    from _atomic import atomic_write_json, atomic_write_text
-except ImportError:  # pragma: no cover - package-relative or no-yaml fallback
+def _storage_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage`` (+ default ``git_plain`` factory)."""
     try:
-        from ._atomic import atomic_write_json, atomic_write_text
-    except ImportError:  # pragma: no cover
-        atomic_write_json = None  # type: ignore[assignment]
-        atomic_write_text = None  # type: ignore[assignment]
+        import cns_storage as _cs
+        import cns_storage_git as _csg  # noqa: F401
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as _cs  # type: ignore[no-redef]
+        from . import cns_storage_git as _csg  # type: ignore[no-redef,F401]
+    return _cs
+
+
+def _leases_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage_leases``."""
+    try:
+        import cns_storage_leases as _csl
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage_leases as _csl  # type: ignore[no-redef]
+    return _csl
+
+
+def _store_is_posix(store: Any = None) -> bool:
+    if store is None:
+        return True
+    return bool(store.capabilities().posix_path_backed)
+
+
+def _resolve_store_and_ref(
+    path_or_ref: Path | str | Any,
+    *,
+    repo_root: Path | None = None,
+    store: Any = None,
+    for_write: bool = False,
+) -> tuple[Any, Any]:
+    cs = _storage_spi()
+    if isinstance(path_or_ref, cs.ObjRef):
+        if store is not None:
+            return store, path_or_ref
+        eff_root = Path(repo_root).expanduser().resolve() if repo_root is not None else Path.cwd().resolve()
+        reg = cs.StoreRegistry.for_repo(eff_root)
+        return reg.provider_for(path_or_ref), path_or_ref
+
+    path = Path(path_or_ref)
+    if store is not None:
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        backend_id = caps.backend_id
+        store_root = getattr(store, "mount_root", None) or getattr(store, "repo_root", None) or repo_root
+        if path.is_absolute() and store_root is not None:
+            try:
+                rel_posix = path.resolve().relative_to(Path(store_root).expanduser().resolve()).as_posix()
+            except ValueError:
+                rel_posix = path.as_posix().lstrip("/")
+        else:
+            rel_posix = path.as_posix().lstrip("/")
+        return store, cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel_posix)
+
+    eff_root = Path(repo_root).expanduser().resolve() if repo_root is not None else path.parent.resolve()
+    try:
+        if not path.expanduser().resolve().is_relative_to(eff_root):
+            eff_root = path.parent.resolve()
+    except OSError:
+        eff_root = path.parent.resolve()
+    reg = cs.StoreRegistry.for_repo(eff_root)
+    ref = reg.to_ref(path, repo_root=eff_root, for_write=for_write)
+    return reg.get_provider(ref.mount), ref
+
+
+def _spi_read_bytes(
+    path_or_ref: Path | str | Any,
+    *,
+    repo_root: Path | None = None,
+    store: Any = None,
+    viewer: Any = None,
+) -> bytes:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    provider, ref = _resolve_store_and_ref(path_or_ref, repo_root=repo_root, store=store, for_write=False)
+    res = provider.read(ref, viewer=eff_viewer)
+    return cs.unwrap_readable(res).as_bytes()
+
+
+def _spi_read_text(
+    path_or_ref: Path | str | Any,
+    *,
+    repo_root: Path | None = None,
+    store: Any = None,
+    viewer: Any = None,
+    errors: str = "strict",
+) -> str:
+    raw = _spi_read_bytes(path_or_ref, repo_root=repo_root, store=store, viewer=viewer)
+    if errors == "strict":
+        return raw.decode("utf-8", errors="strict")
+    return raw.decode("utf-8", errors=errors)
+
+
+def _spi_write_text(
+    path_or_ref: Path | str | Any,
+    content: str,
+    *,
+    repo_root: Path | None = None,
+    store: Any = None,
+    scope_id: str | None = None,
+    expected_version: Any = None,
+    mode: int | None = None,
+) -> Any:
+    cs = _storage_spi()
+    provider, ref = _resolve_store_and_ref(path_or_ref, repo_root=repo_root, store=store, for_write=True)
+    eff_scope = scope_id if scope_id is not None else cs.SCOPE_LOCAL_PRIVATE
+    eff_ver = cs.UNCONDITIONAL if expected_version is None else expected_version
+    return provider.write_cas(
+        ref,
+        content,
+        expected_version=eff_ver,
+        scope_id=eff_scope,
+        mode=mode,
+    )
+
+
+def _spi_append_jsonl(
+    path_or_ref: Path | str | Any,
+    entry: Mapping[str, Any],
+    *,
+    repo_root: Path | None = None,
+    store: Any = None,
+    scope_id: str | None = None,
+) -> Any:
+    cs = _storage_spi()
+    provider, ref = _resolve_store_and_ref(path_or_ref, repo_root=repo_root, store=store, for_write=True)
+    eff_scope = scope_id if scope_id is not None else cs.SCOPE_LOCAL_PRIVATE
+    res = provider.append_record(ref, entry, scope_id=eff_scope)
+    if _store_is_posix(provider) and os.name != "nt":
+        p = Path(path_or_ref)
+        if not isinstance(path_or_ref, cs.ObjRef) and p.exists():
+            try:
+                os.chmod(p, 0o600)
+            except OSError:
+                pass
+    return res
+
+
+def _resolve_lease_provider(
+    repo_root: Path,
+    *,
+    lease_provider: Any = None,
+    store: Any = None,
+    mount_id: str | None = None,
+) -> tuple[Any, str]:
+    cs = _storage_spi()
+    if lease_provider is not None:
+        eff_mount = str(mount_id or getattr(lease_provider, "mount_id", None) or getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        return lease_provider, eff_mount
+    if store is not None and hasattr(store, "lease_provider"):
+        lp = store.lease_provider()
+        eff_mount = str(mount_id or getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        return lp, eff_mount
+    csl = _leases_spi()
+    eff_mount = str(mount_id or cs.DEFAULT_MOUNT)
+    return csl.GitPlainLeaseProvider(repo_root, mount_id=eff_mount), eff_mount
 
 try:
     import cns_security  # type: ignore[import-not-found]
@@ -579,59 +728,47 @@ def _safe_yaml_load(raw_text: str, *, source_label: str = "yaml") -> Any:
         ) from exc
 
 
-def _atomic_write_json_0600(path: Path, data: Any) -> Path:
-    if atomic_write_json is not None:
-        return atomic_write_json(path, data, indent=2, ensure_ascii=False, mode=0o600)
+def _atomic_write_json_0600(path: Path, data: Any, *, store: Any = None, repo_root: Path | None = None) -> Path:
+    cs = _storage_spi()
+    payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
     target = Path(path)
-    directory = target.parent if str(target.parent) else Path(".")
-    directory.mkdir(parents=True, exist_ok=True)
-    fd, raw_temp = tempfile.mkstemp(prefix=".eos-kernel.", suffix=".tmp", dir=str(directory))
-    temp_path = Path(raw_temp)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2, ensure_ascii=False)
-            handle.write("\n")
-            handle.flush()
-            try:
-                os.fsync(handle.fileno())
-            except OSError:
-                pass
-        os.chmod(temp_path, 0o600)
-        os.replace(temp_path, target)
-        return target
-    except BaseException:
+    res = _spi_write_text(
+        target,
+        payload,
+        repo_root=repo_root,
+        store=store,
+        scope_id=cs.SCOPE_LOCAL_PRIVATE,
+        mode=0o600,
+    )
+    if _store_is_posix(store) and os.name != "nt":
+        written = res.local_path if getattr(res, "local_path", None) is not None else target
         try:
-            temp_path.unlink()
+            os.chmod(written, 0o600)
         except OSError:
             pass
-        raise
+        return Path(written)
+    return target
 
 
-def _atomic_write_text_0600(path: Path, text: str) -> Path:
-    if atomic_write_text is not None:
-        return atomic_write_text(path, text, encoding="utf-8", mode=0o600)
+def _atomic_write_text_0600(path: Path, text: str, *, store: Any = None, repo_root: Path | None = None) -> Path:
+    cs = _storage_spi()
     target = Path(path)
-    directory = target.parent if str(target.parent) else Path(".")
-    directory.mkdir(parents=True, exist_ok=True)
-    fd, raw_temp = tempfile.mkstemp(prefix=".eos-kernel.", suffix=".tmp", dir=str(directory))
-    temp_path = Path(raw_temp)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-            handle.flush()
-            try:
-                os.fsync(handle.fileno())
-            except OSError:
-                pass
-        os.chmod(temp_path, 0o600)
-        os.replace(temp_path, target)
-        return target
-    except BaseException:
+    res = _spi_write_text(
+        target,
+        text,
+        repo_root=repo_root,
+        store=store,
+        scope_id=cs.SCOPE_LOCAL_PRIVATE,
+        mode=0o600,
+    )
+    if _store_is_posix(store) and os.name != "nt":
+        written = res.local_path if getattr(res, "local_path", None) is not None else target
         try:
-            temp_path.unlink()
+            os.chmod(written, 0o600)
         except OSError:
             pass
-        raise
+        return Path(written)
+    return target
 
 
 def _assert_safe_boundary_file(
@@ -970,7 +1107,7 @@ def _read_epic_frontmatter_safe(epic_root: Path | None) -> dict[str, Any]:
     if epic_md is None or yaml is None:
         return {}
     try:
-        raw = epic_md.read_text(encoding="utf-8", errors="replace")
+        raw = _spi_read_text(epic_md, repo_root=epic_root, errors="replace")
         if not raw.startswith("---"):
             return {}
         parts = raw.split("---", 2)
@@ -1337,7 +1474,7 @@ def _effective_master_policy_dict(
     target = raw_target.resolve()
     if not target.is_file():
         return {}
-    raw = target.read_text(encoding="utf-8")
+    raw = _spi_read_text(target, repo_root=target.parent)
     loaded = _safe_yaml_load(raw, source_label=str(target))
     if loaded is None:
         return {}
@@ -1360,7 +1497,7 @@ def _load_repo_config_safe(repo_root: Path | str | None) -> dict[str, Any]:
         if os.path.islink(str(cand)) or cand.is_symlink():
             continue
         if cand.is_file():
-            loaded = _safe_yaml_load(cand.read_text(encoding="utf-8"), source_label=str(cand))
+            loaded = _safe_yaml_load(_spi_read_text(cand, repo_root=root), source_label=str(cand))
             return dict(loaded) if isinstance(loaded, dict) else {}
     return {}
 
@@ -1731,7 +1868,7 @@ def load_capability_profile(
         )
         if not cand.is_file():
             raise AutopilotPolicyError(f"Capability profile path is not a file: {cand}")
-        loaded = _safe_yaml_load(cand.read_text(encoding="utf-8"), source_label=str(cand))
+        loaded = _safe_yaml_load(_spi_read_text(cand, repo_root=anchor_root), source_label=str(cand))
         if not isinstance(loaded, dict):
             raise AutopilotPolicyError(f"Capability profile {cand} must be a YAML mapping")
         base_profile = _profile_from_mapping(clean_name, loaded, source=source_label)
@@ -1888,36 +2025,52 @@ def _ensure_safe_eos_local_dir(repo_root: Path, *, create: bool = True) -> Path:
 
 
 @contextmanager
-def results_ledger_lock(repo_root: Path | str) -> Iterator[None]:
-    """Acquire dedicated ``.eos-local/results_ledger.lock`` (NEVER nested with epic/board locks)."""
+def results_ledger_lock(
+    repo_root: Path | str,
+    *,
+    store: Any = None,
+    lease_provider: Any = None,
+    mount_id: str | None = None,
+) -> Iterator[None]:
+    """Acquire dedicated ``results_ledger`` mutex via ``LeaseProvider`` (NEVER nested with epic/board locks)."""
+    cs = _storage_spi()
     root = Path(repo_root).expanduser().resolve()
-    local_dir = _ensure_safe_eos_local_dir(root, create=True)
-    lock_path = local_dir / "results_ledger.lock"
-    if os.path.islink(str(lock_path)) or lock_path.is_symlink():
-        raise AutopilotLedgerError(f"Refusing symlinked results_ledger.lock: {lock_path}")
-    if lock_path.exists() and lock_path.is_dir():
-        raise AutopilotLedgerError(f"Refusing directory at results_ledger.lock: {lock_path}")
-    _assert_safe_boundary_file(lock_path, boundary_root=local_dir, label="results_ledger.lock")
+    is_posix = _store_is_posix(store)
+    if is_posix:
+        local_dir = _ensure_safe_eos_local_dir(root, create=True)
+        lock_path = local_dir / "results_ledger.lock"
+        if os.path.islink(str(lock_path)) or lock_path.is_symlink():
+            raise AutopilotLedgerError(f"Refusing symlinked results_ledger.lock: {lock_path}")
+        if lock_path.exists() and lock_path.is_dir():
+            raise AutopilotLedgerError(f"Refusing directory at results_ledger.lock: {lock_path}")
+        _assert_safe_boundary_file(lock_path, boundary_root=local_dir, label="results_ledger.lock")
+        if not lock_path.exists():
+            try:
+                _spi_write_text(
+                    lock_path,
+                    "",
+                    repo_root=root,
+                    store=store,
+                    scope_id=cs.SCOPE_LOCAL_PRIVATE,
+                    expected_version=cs.CREATE_IF_ABSENT,
+                    mode=0o600,
+                )
+            except cs.VersionConflictError:
+                pass
+        if os.name != "nt" and lock_path.exists():
+            try:
+                os.chmod(lock_path, 0o600)
+            except OSError:
+                pass
 
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(lock_path), flags, 0o600)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise AutopilotLedgerError(f"Results ledger lock target is not a regular file: {lock_path}")
-        try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            pass
-        if fcntl is not None:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
+    eff_lp, eff_mount = _resolve_lease_provider(
+        root,
+        lease_provider=lease_provider,
+        store=store,
+        mount_id=mount_id,
+    )
+    with eff_lp.acquire_mutex(eff_mount, "guard", key=f"results_ledger:{root}"):
+        yield
 
 
 def _normalize_outcome(raw: str) -> str:
@@ -1947,9 +2100,20 @@ def _sanitize_diffstat(diffstat: Mapping[str, Any] | None) -> dict[str, int]:
 class ResultsLedger:
     """Symmetric Positive + Negative durable outcome ledger under ``.eos-local/results_ledger.json``."""
 
-    def __init__(self, repo_root: Path | str, *, max_entries: int = DEFAULT_MAX_LEDGER_ENTRIES) -> None:
+    def __init__(
+        self,
+        repo_root: Path | str,
+        *,
+        max_entries: int = DEFAULT_MAX_LEDGER_ENTRIES,
+        store: Any = None,
+        viewer: Any = None,
+        lease_provider: Any = None,
+    ) -> None:
         self.repo_root = Path(repo_root).expanduser().resolve()
         self.max_entries = max(1, min(int(max_entries), MAX_LEDGER_ENTRIES_CAP))
+        self._store = store
+        self._viewer = viewer
+        self._lease_provider = lease_provider
 
     @property
     def path(self) -> Path:
@@ -1966,16 +2130,40 @@ class ResultsLedger:
         }
 
     def _load_unlocked(self) -> dict[str, Any]:
-        local_dir = _ensure_safe_eos_local_dir(self.repo_root, create=False)
-        target = self.path
-        if os.path.islink(str(target)) or target.is_symlink():
-            raise AutopilotLedgerError(f"Refusing symlinked results_ledger.json: {target}")
-        if not target.exists():
-            return self._empty_doc()
-        _assert_safe_boundary_file(target, boundary_root=local_dir, label="results_ledger.json")
-        if not target.is_file():
-            raise AutopilotLedgerError(f"Results ledger path is not a file: {target}")
-        raw_text = target.read_text(encoding="utf-8")
+        cs = _storage_spi()
+        if self._store is not None and not _store_is_posix(self._store):
+            caps = self._store.capabilities()
+            mount_id = str(getattr(self._store, "mount_id", None) or cs.DEFAULT_MOUNT)
+            ref = cs.ObjRef(
+                backend=caps.backend_id,
+                mount=mount_id,
+                logical_key=".cns-local/results_ledger.json",
+            )
+            eff_viewer = self._viewer if self._viewer is not None else cs.ViewerContext.local_cli()
+            try:
+                res = self._store.read(ref, viewer=eff_viewer)
+                raw_text = cs.unwrap_readable(res).as_text()
+            except cs.ArtifactNotFoundError:
+                return self._empty_doc()
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                raise
+            target: Any = ref.uri
+        else:
+            local_dir = _ensure_safe_eos_local_dir(self.repo_root, create=False)
+            target = self.path
+            if os.path.islink(str(target)) or target.is_symlink():
+                raise AutopilotLedgerError(f"Refusing symlinked results_ledger.json: {target}")
+            if not target.exists():
+                return self._empty_doc()
+            _assert_safe_boundary_file(target, boundary_root=local_dir, label="results_ledger.json")
+            if not target.is_file():
+                raise AutopilotLedgerError(f"Results ledger path is not a file: {target}")
+            raw_text = _spi_read_text(
+                target,
+                repo_root=self.repo_root,
+                store=self._store,
+                viewer=self._viewer,
+            )
         if not raw_text.strip():
             return self._empty_doc()
         try:
@@ -2078,7 +2266,11 @@ class ResultsLedger:
             except (TypeError, ValueError):
                 clean_epoch = None
 
-        with results_ledger_lock(self.repo_root):
+        with results_ledger_lock(
+            self.repo_root,
+            store=self._store,
+            lease_provider=self._lease_provider,
+        ):
             doc = self._load_unlocked()
             seq = int(doc["next_seq"])
             entry: dict[str, Any] = {
@@ -2113,7 +2305,20 @@ class ResultsLedger:
             else:
                 doc["total_losses"] = int(doc["total_losses"]) + 1
 
-            _atomic_write_json_0600(self.path, doc)
+            if self._store is not None and not _store_is_posix(self._store):
+                _write_eos_local_json_0600(
+                    self.repo_root,
+                    "results_ledger.json",
+                    doc,
+                    store=self._store,
+                )
+            else:
+                _atomic_write_json_0600(
+                    self.path,
+                    doc,
+                    store=self._store,
+                    repo_root=self.repo_root,
+                )
             return dict(entry)
 
     def list_entries(
@@ -2167,7 +2372,7 @@ class ResultsLedger:
             dl_path = local_dir / "decision_ledger.json"
             if dl_path.is_symlink() or not dl_path.is_file():
                 return ""
-            raw = json.loads(dl_path.read_text(encoding="utf-8"))
+            raw = json.loads(_spi_read_text(dl_path, repo_root=self.repo_root))
             decs = raw.get("decisions") if isinstance(raw, dict) else None
             if isinstance(decs, dict):
                 entry = decs.get(decision_id)
@@ -2218,7 +2423,11 @@ class ResultsLedger:
         tomb_ts = _utc_iso()
         clean_reason = scrub_secrets(reason).strip()[:240]
         tombstoned_seqs: list[int] = []
-        with results_ledger_lock(self.repo_root):
+        with results_ledger_lock(
+            self.repo_root,
+            store=self._store,
+            lease_provider=self._lease_provider,
+        ):
             doc = self._load_unlocked()
             entries: list[dict[str, Any]] = []
             for raw_entry in doc["entries"]:
@@ -2258,7 +2467,20 @@ class ResultsLedger:
                             pass
                 entries.append(entry)
             doc["entries"] = entries
-            _atomic_write_json_0600(self.path, doc)
+            if self._store is not None and not _store_is_posix(self._store):
+                _write_eos_local_json_0600(
+                    self.repo_root,
+                    "results_ledger.json",
+                    doc,
+                    store=self._store,
+                )
+            else:
+                _atomic_write_json_0600(
+                    self.path,
+                    doc,
+                    store=self._store,
+                    repo_root=self.repo_root,
+                )
 
         return {
             "ok": True,
@@ -2443,9 +2665,12 @@ def _count_cognitive_cards_on_disk(repo_root: Path, epic_dir_val: Any) -> tuple[
     for cpath in files:
         if cpath.is_symlink() or not cpath.is_file():
             continue
+        cs = _storage_spi()
         try:
-            raw = cpath.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+            raw = _spi_read_text(cpath, repo_root=ep_path, errors="replace")
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+            raise
+        except (OSError, cs.StorageError):
             continue
         if not raw.startswith("---"):
             continue
@@ -3161,7 +3386,7 @@ def load_spi_plugins(
         )
         if not policy_file.is_file():
             raise AutopilotSpiError(f"Policy path is not a regular file: {policy_file}")
-        raw_text = policy_file.read_text(encoding="utf-8")
+        raw_text = _spi_read_text(policy_file, repo_root=boundary_dir)
         if not raw_text.strip():
             continue
         try:
@@ -4099,45 +4324,70 @@ def autopilot_prs_path(repo_root: Path | str) -> Path:
 
 
 @contextmanager
-def _non_nested_eos_local_lock(repo_root: Path | str, lock_filename: str, lock_kind: str) -> Iterator[Path]:
+def _non_nested_eos_local_lock(
+    repo_root: Path | str,
+    lock_filename: str,
+    lock_kind: str,
+    *,
+    store: Any = None,
+    lease_provider: Any = None,
+    mount_id: str | None = None,
+) -> Iterator[Path]:
+    cs = _storage_spi()
     held = _kernel_held_locks()
     if any(k != lock_kind for k in held):
         raise AutopilotLedgerError(
             f"Forbidden nested autopilot lock acquisition: {' -> '.join(held)} -> {lock_kind}"
         )
     root = Path(repo_root).expanduser().resolve()
-    local_dir = _ensure_safe_eos_local_dir(root, create=True)
-    if os.name != "nt":
-        try:
-            os.chmod(local_dir, 0o700)
-        except OSError:
-            pass
-    lock_path = local_dir / lock_filename
-    if os.path.islink(str(lock_path)) or lock_path.is_symlink():
-        raise AutopilotLedgerError(f"Refusing symlinked {lock_filename}: {lock_path}")
-    if lock_path.exists() and lock_path.is_dir():
-        raise AutopilotLedgerError(f"Refusing directory at {lock_filename}: {lock_path}")
-    _assert_safe_boundary_file(lock_path, boundary_root=local_dir, label=lock_filename)
+    is_posix = _store_is_posix(store)
+    if is_posix:
+        local_dir = _ensure_safe_eos_local_dir(root, create=True)
+        if os.name != "nt":
+            try:
+                os.chmod(local_dir, 0o700)
+            except OSError:
+                pass
+        lock_path = local_dir / lock_filename
+        if os.path.islink(str(lock_path)) or lock_path.is_symlink():
+            raise AutopilotLedgerError(f"Refusing symlinked {lock_filename}: {lock_path}")
+        if lock_path.exists() and lock_path.is_dir():
+            raise AutopilotLedgerError(f"Refusing directory at {lock_filename}: {lock_path}")
+        _assert_safe_boundary_file(lock_path, boundary_root=local_dir, label=lock_filename)
+        if not lock_path.exists():
+            try:
+                _spi_write_text(
+                    lock_path,
+                    "",
+                    repo_root=root,
+                    store=store,
+                    scope_id=cs.SCOPE_LOCAL_PRIVATE,
+                    expected_version=cs.CREATE_IF_ABSENT,
+                    mode=0o600,
+                )
+            except cs.VersionConflictError:
+                pass
+        if os.name != "nt" and lock_path.exists():
+            try:
+                os.chmod(lock_path, 0o600)
+            except OSError:
+                pass
+    else:
+        lock_path = _repo_local_dir(root) / lock_filename
 
     if lock_kind in held:
         yield lock_path
         return
 
     inproc = _kernel_inproc_lock(lock_path)
+    eff_lp, eff_mount = _resolve_lease_provider(
+        root,
+        lease_provider=lease_provider,
+        store=store,
+        mount_id=mount_id,
+    )
     with inproc:
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(str(lock_path), flags, 0o600)
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise AutopilotLedgerError(f"Lock target is not a regular file: {lock_path}")
-            if os.name != "nt":
-                try:
-                    os.fchmod(fd, 0o600)
-                except OSError:
-                    pass
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_EX)
+        with eff_lp.acquire_mutex(eff_mount, "guard", key=f"{lock_kind}:{root}"):
             held.append(lock_kind)
             try:
                 yield lock_path
@@ -4146,13 +4396,6 @@ def _non_nested_eos_local_lock(repo_root: Path | str, lock_filename: str, lock_k
                     held.pop()
                 elif lock_kind in held:
                     held.remove(lock_kind)
-                if fcntl is not None:
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-                    except OSError:
-                        pass
-        finally:
-            os.close(fd)
 
 
 @contextmanager
@@ -4189,8 +4432,34 @@ def _read_eos_local_json(
     default: Any,
     *,
     strict_permissions: bool = False,
+    store: Any = None,
+    viewer: Any = None,
 ) -> Any:
+    cs = _storage_spi()
     root = Path(repo_root).expanduser().resolve()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    if store is not None and not _store_is_posix(store):
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        ref = cs.ObjRef(
+            backend=caps.backend_id,
+            mount=mount_id,
+            logical_key=f".cns-local/{filename}",
+        )
+        try:
+            res = store.read(ref, viewer=eff_viewer)
+            raw = cs.unwrap_readable(res).as_text()
+        except cs.ArtifactNotFoundError:
+            return copy.deepcopy(default)
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+            raise
+        if not raw.strip():
+            return copy.deepcopy(default)
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise AutopilotLedgerError(f"Corrupted JSON in {filename} ({ref.uri}): {exc}") from exc
+
     local_dir = _ensure_safe_eos_local_dir(root, create=False)
     target = local_dir / filename
     _assert_no_symlinked_eos_ancestors(target, boundary_root=root, label=filename)
@@ -4204,30 +4473,26 @@ def _read_eos_local_json(
         label=filename,
         strict_permissions=strict_permissions,
     )
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(str(target), flags)
+        st = os.lstat(str(target))
     except OSError as exc:
-        raise AutopilotLedgerError(f"Failed to open {filename} ({target}): {exc}") from exc
+        raise AutopilotLedgerError(f"Failed to stat {filename} ({target}): {exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise AutopilotLedgerError(f"{filename} is not a regular file: {target}")
+    if strict_permissions and os.name != "nt":
+        mode_bits = stat.S_IMODE(st.st_mode)
+        if mode_bits & 0o077:
+            raise AutopilotLedgerError(
+                f"Unsafe permissions 0o{mode_bits:03o} on {filename} ({target}); expected 0o600"
+            )
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise AutopilotLedgerError(f"{filename} is not a regular file: {target}")
-        if strict_permissions and os.name != "nt":
-            mode_bits = stat.S_IMODE(st.st_mode)
-            if mode_bits & 0o077:
-                raise AutopilotLedgerError(
-                    f"Unsafe permissions 0o{mode_bits:03o} on {filename} ({target}); expected 0o600"
-                )
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
-            fd = -1
-            raw = fh.read()
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        raw = _spi_read_text(target, repo_root=root, store=store, viewer=eff_viewer)
+    except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+        raise
+    except cs.ArtifactNotFoundError:
+        return copy.deepcopy(default)
+    except (OSError, cs.StorageError) as exc:
+        raise AutopilotLedgerError(f"Failed to read {filename} ({target}): {exc}") from exc
     if not raw.strip():
         return copy.deepcopy(default)
     try:
@@ -4236,8 +4501,32 @@ def _read_eos_local_json(
         raise AutopilotLedgerError(f"Corrupted JSON in {filename} ({target}): {exc}") from exc
 
 
-def _write_eos_local_json_0600(repo_root: Path | str, filename: str, payload: Any) -> Path:
+def _write_eos_local_json_0600(
+    repo_root: Path | str,
+    filename: str,
+    payload: Any,
+    *,
+    store: Any = None,
+) -> Path:
+    cs = _storage_spi()
     root = Path(repo_root).expanduser().resolve()
+    if store is not None and not _store_is_posix(store):
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        ref = cs.ObjRef(
+            backend=caps.backend_id,
+            mount=mount_id,
+            logical_key=f".cns-local/{filename}",
+        )
+        serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+        store.write_cas(
+            ref,
+            serialized,
+            expected_version=cs.UNCONDITIONAL,
+            scope_id=cs.SCOPE_LOCAL_PRIVATE,
+            mode=0o600,
+        )
+        return _repo_local_dir(root) / filename
     local_dir = _ensure_safe_eos_local_dir(root, create=True)
     if os.name != "nt":
         try:
@@ -4247,7 +4536,7 @@ def _write_eos_local_json_0600(repo_root: Path | str, filename: str, payload: An
     target = local_dir / filename
     _assert_no_symlinked_eos_ancestors(target, boundary_root=root, label=filename)
     _assert_safe_boundary_file(target, boundary_root=local_dir, label=filename)
-    return _atomic_write_json_0600(target, payload)
+    return _atomic_write_json_0600(target, payload, store=store, repo_root=root)
 
 
 def _is_pid_alive(pid: Any) -> bool:
@@ -4312,20 +4601,7 @@ def get_process_started_at(pid: Any) -> str | None:
     if pid_int <= 1:
         return None
 
-    # 1. Linux /proc/<pid>/stat field 22 (starttime in clock ticks since boot)
-    proc_stat = Path(f"/proc/{pid_int}/stat")
-    if proc_stat.is_file():
-        try:
-            raw = proc_stat.read_text(encoding="utf-8", errors="replace").strip()
-            rparen = raw.rfind(")")
-            if rparen >= 0:
-                after = raw[rparen + 1 :].strip().split()
-                if len(after) >= 20 and after[19].isdigit():
-                    return f"proc:{after[19]}"
-        except OSError:
-            pass
-
-    # 2. macOS libproc proc_pidinfo(..., PROC_PIDTBSDINFO) — zero-subprocess & sandbox-safe
+    # 1. macOS libproc proc_pidinfo(..., PROC_PIDTBSDINFO) — zero-subprocess & sandbox-safe
     if sys.platform == "darwin":
         global _MAC_LIBC, _MAC_LIBC_INIT
         if not _MAC_LIBC_INIT:
@@ -4406,89 +4682,176 @@ def acquire_epic_autopilot_lock(
     repo_root: Path | str,
     *,
     epic_id: str | None = None,
-) -> tuple[bool, tuple[int, Path] | None, Path]:
-    """Acquire non-blocking ``LOCK_EX | LOCK_NB`` per-epic (or repo) Autopilot lock."""
+    store: Any = None,
+    lease_provider: Any = None,
+    mount_id: str | None = None,
+) -> tuple[bool, Any | None, Path]:
+    """Acquire non-blocking per-epic (or repo) Autopilot lock via ``LeaseProvider`` / CAS lockfile."""
+    cs = _storage_spi()
+    csl = _leases_spi()
     root = Path(repo_root).expanduser().resolve()
-    local_dir = _ensure_safe_eos_local_dir(root, create=True)
-    if os.name != "nt":
-        try:
-            os.chmod(local_dir, 0o700)
-        except OSError:
-            pass
-    locks_dir = local_dir / "locks"
-    if os.path.islink(str(locks_dir)) or locks_dir.is_symlink():
-        raise AutopilotLedgerError(f"Refusing symlinked autopilot locks directory: {locks_dir}")
-    locks_dir.mkdir(parents=True, exist_ok=True)
-    if os.name != "nt":
-        try:
-            os.chmod(locks_dir, 0o700)
-        except OSError:
-            pass
     slug = _normalize_epic_lock_slug(epic_id)
     fname = f"autopilot_{slug}.lock" if slug else "autopilot_repo.lock"
-    lock_path = locks_dir / fname
-    if os.path.islink(str(lock_path)) or lock_path.is_symlink():
-        raise AutopilotLedgerError(f"Refusing symlinked autopilot lockfile: {lock_path}")
-    if lock_path.exists() and lock_path.is_dir():
-        raise AutopilotLedgerError(f"Refusing directory at autopilot lockfile: {lock_path}")
-    _assert_safe_boundary_file(lock_path, boundary_root=locks_dir, label=fname)
-
-    real_key = os.path.realpath(str(lock_path))
-    if fcntl is None:
-        with _EPIC_AUTOPILOT_LOCK_GUARD:
-            if real_key in _EPIC_AUTOPILOT_HELD_INPROC:
-                return False, None, lock_path
-            _EPIC_AUTOPILOT_HELD_INPROC.add(real_key)
-
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(lock_path), flags, 0o600)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise AutopilotLedgerError(f"Autopilot lock target is not a regular file: {lock_path}")
+    is_posix = _store_is_posix(store)
+    if is_posix:
+        local_dir = _ensure_safe_eos_local_dir(root, create=True)
         if os.name != "nt":
             try:
-                os.fchmod(fd, 0o600)
+                os.chmod(local_dir, 0o700)
             except OSError:
                 pass
-        if fcntl is not None:
+        locks_dir = local_dir / "locks"
+        if os.path.islink(str(locks_dir)) or locks_dir.is_symlink():
+            raise AutopilotLedgerError(f"Refusing symlinked autopilot locks directory: {locks_dir}")
+        locks_dir.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
-                    os.close(fd)
-                    return False, None, lock_path
-                raise
-        try:
-            meta = json.dumps(
-                {
-                    "pid": int(os.getpid()),
-                    "owner_pid_started_at": get_process_started_at(os.getpid()),
-                    "epic_id": str(epic_id or ""),
-                    "acquired_at": _utc_iso(),
-                },
-                sort_keys=True,
+                os.chmod(locks_dir, 0o700)
+            except OSError:
+                pass
+        lock_path = locks_dir / fname
+        if os.path.islink(str(lock_path)) or lock_path.is_symlink():
+            raise AutopilotLedgerError(f"Refusing symlinked autopilot lockfile: {lock_path}")
+        if lock_path.exists() and lock_path.is_dir():
+            raise AutopilotLedgerError(f"Refusing directory at autopilot lockfile: {lock_path}")
+        _assert_safe_boundary_file(lock_path, boundary_root=locks_dir, label=fname)
+    else:
+        lock_path = _repo_local_dir(root) / "locks" / fname
+
+    # TTL-capable LeaseProvider fast path (e.g. sqlite_local / remote CAS leases).
+    if lease_provider is not None or (store is not None and not is_posix):
+        eff_lp, eff_mount = _resolve_lease_provider(
+            root,
+            lease_provider=lease_provider,
+            store=store,
+            mount_id=mount_id,
+        )
+        lp_caps = eff_lp.capabilities()
+        if getattr(lp_caps, "supports_ttl", False):
+            backend_id = (
+                store.capabilities().backend_id
+                if store is not None
+                else cs.DEFAULT_BACKEND
             )
-            os.ftruncate(fd, 0)
-            os.lseek(fd, 0, os.SEEK_SET)
-            os.write(fd, (meta + "\n").encode("utf-8"))
-        except OSError:
-            pass
-        return True, (fd, lock_path), lock_path
-    except Exception:
-        if fcntl is None:
-            with _EPIC_AUTOPILOT_LOCK_GUARD:
-                _EPIC_AUTOPILOT_HELD_INPROC.discard(real_key)
+            res_ref = cs.ObjRef(
+                backend=backend_id,
+                mount=eff_mount,
+                logical_key=f".cns-local/locks/{fname}",
+            )
+            holder = f"autopilot:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+            try:
+                rec = eff_lp.acquire(res_ref, holder=holder, ttl_s=1800)
+            except csl.LeaseConflictError:
+                return False, None, lock_path
+            return True, ("lease", eff_lp, res_ref, rec), lock_path
+
+    provider, lock_ref = _resolve_store_and_ref(
+        f".cns-local/locks/{fname}" if not is_posix else lock_path,
+        repo_root=root,
+        store=store,
+        for_write=True,
+    )
+    token = uuid.uuid4().hex
+    meta_str = (
+        json.dumps(
+            {
+                "pid": int(os.getpid()),
+                "owner_pid_started_at": get_process_started_at(os.getpid()),
+                "epic_id": str(epic_id or ""),
+                "acquired_at": _utc_iso(),
+                "token": token,
+            },
+            sort_keys=True,
+        )
+        + "\n"
+    )
+    real_key = os.path.realpath(str(lock_path)) if is_posix else lock_ref.uri
+    with _EPIC_AUTOPILOT_LOCK_GUARD:
         try:
-            os.close(fd)
+            provider.write_cas(
+                lock_ref,
+                meta_str,
+                expected_version=cs.CREATE_IF_ABSENT,
+                scope_id=cs.SCOPE_LOCAL_PRIVATE,
+                mode=0o600,
+            )
+        except cs.VersionConflictError:
+            existing_res = provider.read(lock_ref, viewer=cs.ViewerContext.local_cli())
+            readable = cs.unwrap_readable(existing_res)
+            try:
+                existing_meta = json.loads(readable.as_text())
+            except json.JSONDecodeError:
+                existing_meta = {}
+            if not isinstance(existing_meta, dict):
+                existing_meta = {}
+            if _is_owner_process_alive(
+                existing_meta.get("pid"),
+                existing_meta.get("owner_pid_started_at"),
+            ):
+                return False, None, lock_path
+            try:
+                provider.write_cas(
+                    lock_ref,
+                    meta_str,
+                    expected_version=readable.version_token,
+                    scope_id=cs.SCOPE_LOCAL_PRIVATE,
+                    mode=0o600,
+                )
+            except cs.VersionConflictError:
+                return False, None, lock_path
+        _EPIC_AUTOPILOT_HELD_INPROC.add(real_key)
+    if is_posix and os.name != "nt" and lock_path.exists():
+        try:
+            os.chmod(lock_path, 0o600)
         except OSError:
             pass
-        raise
+    return True, ("cas_lock", provider, lock_ref, lock_path, token), lock_path
 
 
-def release_epic_autopilot_lock(handle: tuple[int, Path] | None) -> None:
+def release_epic_autopilot_lock(handle: Any | None) -> None:
     """Release a handle returned by ``acquire_epic_autopilot_lock``."""
     if not handle:
+        return
+    cs = _storage_spi()
+    if isinstance(handle, tuple) and len(handle) == 4 and handle[0] == "lease":
+        _kind, eff_lp, res_ref, rec = handle
+        try:
+            eff_lp.release(res_ref, holder=rec.holder, fencing_token=rec.fencing_token)
+        except Exception:  # noqa: BLE001
+            pass
+        return
+    if isinstance(handle, tuple) and len(handle) == 5 and handle[0] == "cas_lock":
+        _kind, provider, lock_ref, lock_path, token = handle
+        is_posix = _store_is_posix(provider)
+        real_key = os.path.realpath(str(lock_path)) if is_posix else lock_ref.uri
+        with _EPIC_AUTOPILOT_LOCK_GUARD:
+            _EPIC_AUTOPILOT_HELD_INPROC.discard(real_key)
+            try:
+                existing_res = provider.read(lock_ref, viewer=cs.ViewerContext.local_cli())
+                readable = cs.unwrap_readable(existing_res)
+                meta = json.loads(readable.as_text())
+                if isinstance(meta, dict) and meta.get("token") != token:
+                    return
+                trash_ref = cs.ObjRef(
+                    backend=lock_ref.backend,
+                    mount=lock_ref.mount,
+                    logical_key=f".cns-local/trash/locks/{uuid.uuid4().hex[:12]}_{Path(lock_ref.logical_key).name}",
+                )
+                provider.transition_bucket(
+                    lock_ref,
+                    trash_ref,
+                    None,
+                    expected_src_version=readable.version_token,
+                    scope_id=cs.SCOPE_LOCAL_PRIVATE,
+                )
+                provider.purge_trashed_only(
+                    trash_ref,
+                    actor="autopilot_lock_release",
+                    reason="Release acquired per-epic autopilot lockfile",
+                    gate_verdict=cs.PURGE_ALLOWED_GATE_VERDICT,
+                )
+            except (cs.ArtifactNotFoundError, cs.VersionConflictError, cs.StorageError, ValueError):
+                pass
         return
     fd, lock_path = handle
     real_key = os.path.realpath(str(lock_path))
@@ -6178,30 +6541,53 @@ def _normalize_status_record(
     return scrub_obj_secrets(rec)
 
 
-def _read_status_log_unlocked(repo_root: Path) -> list[dict[str, Any]]:
-    local_dir = _ensure_safe_eos_local_dir(repo_root, create=False)
-    log_path = autopilot_status_log_path(repo_root)
-    _assert_no_symlinked_eos_ancestors(log_path, boundary_root=repo_root, label=AUTOPILOT_STATUS_LOG_FILENAME)
-    if os.path.islink(str(log_path)) or log_path.is_symlink():
-        raise AutopilotLedgerError(f"Refusing symlinked {AUTOPILOT_STATUS_LOG_FILENAME}: {log_path}")
-    if not log_path.exists():
-        return []
-    _assert_safe_boundary_file(log_path, boundary_root=local_dir, label=AUTOPILOT_STATUS_LOG_FILENAME)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(str(log_path), flags)
-    except OSError as exc:
-        raise AutopilotLedgerError(f"Failed to open {AUTOPILOT_STATUS_LOG_FILENAME} ({log_path}): {exc}") from exc
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise AutopilotLedgerError(f"{AUTOPILOT_STATUS_LOG_FILENAME} is not a regular file: {log_path}")
-        with os.fdopen(fd, "r", encoding="utf-8") as handle:
-            raw_text = handle.read()
-    except AutopilotLedgerError:
-        raise
-    except Exception as exc:
-        raise AutopilotLedgerError(f"Failed to read {AUTOPILOT_STATUS_LOG_FILENAME} ({log_path}): {exc}") from exc
+def _read_status_log_unlocked(
+    repo_root: Path,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+) -> list[dict[str, Any]]:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    if store is not None and not _store_is_posix(store):
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        ref = cs.ObjRef(
+            backend=caps.backend_id,
+            mount=mount_id,
+            logical_key=f".cns-local/{AUTOPILOT_STATUS_LOG_FILENAME}",
+        )
+        try:
+            raw_text = _spi_read_text(ref, repo_root=repo_root, store=store, viewer=eff_viewer)
+        except cs.ArtifactNotFoundError:
+            if hasattr(store, "read_append_log"):
+                rows = store.read_append_log(ref, viewer=eff_viewer)
+                raw_text = "".join(str(r.get("entry_text") or "") for r in rows)
+            else:
+                return []
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+            raise
+        log_path: Any = ref.uri
+    else:
+        local_dir = _ensure_safe_eos_local_dir(repo_root, create=False)
+        log_path = autopilot_status_log_path(repo_root)
+        _assert_no_symlinked_eos_ancestors(log_path, boundary_root=repo_root, label=AUTOPILOT_STATUS_LOG_FILENAME)
+        if os.path.islink(str(log_path)) or log_path.is_symlink():
+            raise AutopilotLedgerError(f"Refusing symlinked {AUTOPILOT_STATUS_LOG_FILENAME}: {log_path}")
+        if not log_path.exists():
+            return []
+        _assert_safe_boundary_file(log_path, boundary_root=local_dir, label=AUTOPILOT_STATUS_LOG_FILENAME)
+        try:
+            st = os.lstat(str(log_path))
+            if not stat.S_ISREG(st.st_mode):
+                raise AutopilotLedgerError(f"{AUTOPILOT_STATUS_LOG_FILENAME} is not a regular file: {log_path}")
+            raw_text = _spi_read_text(log_path, repo_root=repo_root, store=store, viewer=eff_viewer)
+        except (AutopilotLedgerError, cs.ArtifactLockedError, cs.ArtifactRedactedError):
+            raise
+        except cs.ArtifactNotFoundError:
+            return []
+        except Exception as exc:
+            raise AutopilotLedgerError(f"Failed to read {AUTOPILOT_STATUS_LOG_FILENAME} ({log_path}): {exc}") from exc
 
     records: list[dict[str, Any]] = []
     for lineno, line in enumerate(raw_text.splitlines(), start=1):
@@ -6602,11 +6988,14 @@ def write_tracked_autopilot_status_md(
 
     out_path = tracked_autopilot_status_md_path(root, epic_root=target_ep if not epic_is_private else None)
     _assert_safe_boundary_file(out_path, boundary_root=root, label="tracked AUTOPILOT_STATUS.md")
-    if atomic_write_text is not None:
-        return atomic_write_text(out_path, rendered, encoding="utf-8")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(rendered, encoding="utf-8")
-    return out_path
+    cs = _storage_spi()
+    res = _spi_write_text(
+        out_path,
+        rendered,
+        repo_root=root,
+        scope_id=cs.SCOPE_PUBLIC,
+    )
+    return res.local_path if getattr(res, "local_path", None) is not None else out_path
 
 
 def append_autopilot_status_entry(
@@ -6644,28 +7033,7 @@ def append_autopilot_status_entry(
             body = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in kept)
             _atomic_write_text_0600(log_path, body)
         else:
-            line_text = json.dumps(norm_entry, ensure_ascii=False) + "\n"
-            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(str(log_path), flags, 0o600)
-            fh = None
-            try:
-                if os.name != "nt" and hasattr(os, "fchmod"):
-                    try:
-                        os.fchmod(fd, 0o600)
-                    except OSError:
-                        pass
-                fh = os.fdopen(fd, "a", encoding="utf-8")
-            except BaseException:
-                if fh is None:
-                    os.close(fd)
-                raise
-            with fh:
-                fh.write(line_text)
-                fh.flush()
-                try:
-                    os.fsync(fh.fileno())
-                except OSError:
-                    pass
+            _spi_append_jsonl(log_path, norm_entry, repo_root=root)
 
         local_md = render_autopilot_status_markdown(
             norm_entry,
@@ -6780,28 +7148,7 @@ def maybe_emit_scheduled_status_report(
             body = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in kept)
             _atomic_write_text_0600(log_path, body)
         else:
-            line_text = json.dumps(norm_entry, ensure_ascii=False) + "\n"
-            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(str(log_path), flags, 0o600)
-            fh = None
-            try:
-                if os.name != "nt" and hasattr(os, "fchmod"):
-                    try:
-                        os.fchmod(fd, 0o600)
-                    except OSError:
-                        pass
-                fh = os.fdopen(fd, "a", encoding="utf-8")
-            except BaseException:
-                if fh is None:
-                    os.close(fd)
-                raise
-            with fh:
-                fh.write(line_text)
-                fh.flush()
-                try:
-                    os.fsync(fh.fileno())
-                except OSError:
-                    pass
+            _spi_append_jsonl(log_path, norm_entry, repo_root=root)
 
         local_md = render_autopilot_status_markdown(
             norm_entry,
@@ -7356,33 +7703,22 @@ def _card_file_fingerprint(
         ep = Path(epic_root).expanduser().resolve()
         cpath = _resolve_card_file_in_epic(ep, card_id)
         if cpath is not None:
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            cs = _storage_spi()
             try:
-                fd = os.open(str(cpath), flags)
-            except OSError:
-                fd = -1
-            if fd >= 0:
-                try:
-                    st = os.fstat(fd)
-                    if stat.S_ISREG(st.st_mode):
-                        mtime_ns = int(st.st_mtime_ns)
-                        with os.fdopen(fd, "rb") as fh:
-                            fd = -1
-                            raw = fh.read()
-                        sha256 = hashlib.sha256(raw).hexdigest()
-                        if not isinstance(card_meta, Mapping):
-                            txt = raw.decode("utf-8", errors="replace")
-                            m = re.search(r"(?m)^claim_epoch:\s*(\d+)\s*$", txt)
-                            if m:
-                                claim_epoch = max(0, int(m.group(1)))
-                except (OSError, ValueError):
-                    pass
-                finally:
-                    if fd >= 0:
-                        try:
-                            os.close(fd)
-                        except OSError:
-                            pass
+                st = os.lstat(str(cpath))
+                if stat.S_ISREG(st.st_mode):
+                    mtime_ns = int(st.st_mtime_ns)
+                    raw = _spi_read_bytes(cpath, repo_root=ep)
+                    sha256 = hashlib.sha256(raw).hexdigest()
+                    if not isinstance(card_meta, Mapping):
+                        txt = raw.decode("utf-8", errors="replace")
+                        m = re.search(r"(?m)^claim_epoch:\s*(\d+)\s*$", txt)
+                        if m:
+                            claim_epoch = max(0, int(m.group(1)))
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                raise
+            except (OSError, ValueError, cs.StorageError):
+                pass
     return {
         "card_mtime_ns": mtime_ns,
         "card_sha256": sha256,
