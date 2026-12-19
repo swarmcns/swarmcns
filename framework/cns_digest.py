@@ -404,6 +404,14 @@ def _is_private_rel_path(rel_posix: str, private_prefixes: tuple[str, ...]) -> b
     return False
 
 
+def _should_skip_locked_scope(exc: BaseException, *, exclude_private: bool, viewer: Any) -> bool:
+    """Return True if a locked/redacted error is out of ``viewer`` scope or excluded."""
+    if exclude_private:
+        return True
+    exc_scope = getattr(exc, "scope_id", None)
+    return bool(exc_scope and viewer is not None and not viewer.can_see(exc_scope))
+
+
 def _discover_epics(
     repo_root: Path,
     *,
@@ -439,8 +447,8 @@ def _discover_epics(
             if not is_priv:
                 try:
                     ep_fm, _ = _parse_markdown_front_matter(epic_ref, repo_root=repo_root, store=eff_store, viewer=eff_viewer)
-                except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
-                    if exclude_private:
+                except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+                    if _should_skip_locked_scope(exc, exclude_private=exclude_private, viewer=eff_viewer):
                         private_epic_ids.add(epic_dir.name)
                         continue
                     raise
@@ -488,8 +496,8 @@ def _discover_epics(
         if not is_priv:
             try:
                 ep_fm, _ = _parse_markdown_front_matter(epic_md, repo_root=repo_root, store=store, viewer=eff_viewer)
-            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
-                if exclude_private:
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+                if _should_skip_locked_scope(exc, exclude_private=exclude_private, viewer=eff_viewer):
                     private_epic_ids.add(epic_dir.name)
                     continue
                 raise
@@ -574,8 +582,8 @@ def _collect_completed_cards_and_prior_attempts(
                 fm, body = _parse_markdown_front_matter(
                     card_target, repo_root=repo_root, store=eff_store, viewer=eff_viewer
                 )
-            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
-                if exclude_private:
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+                if _should_skip_locked_scope(exc, exclude_private=exclude_private, viewer=eff_viewer):
                     continue
                 raise
             if not fm:
@@ -631,12 +639,13 @@ def _collect_recent_decisions(
     epic_dirs: list[Path],
     *,
     cutoff_epoch: float,
+    exclude_private: bool = True,
     repo_root: Path | None = None,
     store: Any = None,
     viewer: Any = None,
 ) -> list[dict[str, Any]]:
     cs = _storage_spi()
-    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.from_exclude_private(exclude_private)
     decisions: list[dict[str, Any]] = []
     for epic_dir in epic_dirs:
         eff_root = repo_root if repo_root is not None else epic_dir.parent
@@ -658,9 +667,11 @@ def _collect_recent_decisions(
                     break
                 except cs.ArtifactNotFoundError:
                     continue
-                except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
-                    raw_text = None
-                    break
+                except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+                    if _should_skip_locked_scope(exc, exclude_private=exclude_private, viewer=eff_viewer):
+                        raw_text = None
+                        break
+                    raise
             if raw_text is None:
                 continue
             lines = raw_text.splitlines()
@@ -670,8 +681,10 @@ def _collect_recent_decisions(
                 continue
             try:
                 lines = _read_text_spi(dec_file, repo_root=eff_root, store=store, viewer=eff_viewer, errors="replace").splitlines()
-            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
-                continue
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+                if _should_skip_locked_scope(exc, exclude_private=exclude_private, viewer=eff_viewer):
+                    continue
+                raise
             except (OSError, cs.StorageError):
                 continue
 
@@ -812,8 +825,8 @@ def _collect_rewind_attempts(
                     continue
                 try:
                     data = json.loads(_read_text_spi(entry.ref, repo_root=repo_root, store=eff_store, viewer=eff_viewer))
-                except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
-                    if exclude_private:
+                except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+                    if _should_skip_locked_scope(exc, exclude_private=exclude_private, viewer=eff_viewer):
                         continue
                     raise
                 except (OSError, json.JSONDecodeError, cs.StorageError):
@@ -865,8 +878,8 @@ def _collect_rewind_attempts(
                 )
                 try:
                     data = json.loads(_read_text_spi(entry, repo_root=repo_root, store=store, viewer=read_viewer))
-                except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
-                    if exclude_private:
+                except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+                    if _should_skip_locked_scope(exc, exclude_private=exclude_private, viewer=read_viewer):
                         continue
                     raise
                 except (OSError, json.JSONDecodeError, cs.StorageError):
@@ -934,8 +947,8 @@ def _collect_finops_totals(
                 break
             except cs.ArtifactNotFoundError:
                 continue
-            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
-                if exclude_private:
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+                if _should_skip_locked_scope(exc, exclude_private=exclude_private, viewer=eff_viewer):
                     continue
                 raise
             except (OSError, json.JSONDecodeError, cs.StorageError):
@@ -953,8 +966,8 @@ def _collect_finops_totals(
         )
         try:
             raw = json.loads(_read_text_spi(ledger_path, repo_root=repo_root, store=store, viewer=read_viewer))
-        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
-            if exclude_private:
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+            if _should_skip_locked_scope(exc, exclude_private=exclude_private, viewer=read_viewer):
                 return totals
             raise
         except (OSError, json.JSONDecodeError, cs.StorageError):
@@ -1222,6 +1235,7 @@ def build_weekly_digest(
     recent_decisions = _collect_recent_decisions(
         epic_dirs,
         cutoff_epoch=cutoff_epoch,
+        exclude_private=bool(exclude_private),
         repo_root=resolved_root,
         store=store,
         viewer=eff_viewer,
@@ -1521,6 +1535,7 @@ def _collect_strategy_epic_and_card_state(
             backend_id = eff_store.capabilities().backend_id
             ep_fm: dict[str, Any] = {}
             chosen_meta = "_cns"
+            skip_epic = False
             for meta_name in ("_cns", "_eos"):
                 ep_key = f"{ep_rel}/{meta_name}/EPIC.md" if ep_rel else f"{meta_name}/EPIC.md"
                 ep_ref = cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=ep_key)
@@ -1528,13 +1543,15 @@ def _collect_strategy_epic_and_card_state(
                     ep_fm, _ = _parse_markdown_front_matter(ep_ref, repo_root=eff_root, store=eff_store, viewer=eff_viewer)
                     chosen_meta = meta_name
                     break
-                except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
-                    if exclude_private:
-                        ep_fm = {"status": "complete"}
+                except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+                    if _should_skip_locked_scope(exc, exclude_private=exclude_private, viewer=eff_viewer):
+                        skip_epic = True
                         break
                     raise
                 except cs.ArtifactNotFoundError:
                     continue
+            if skip_epic:
+                continue
             work_prefix = f"{ep_rel}/{chosen_meta}/work" if ep_rel else f"{chosen_meta}/work"
             card_items: list[tuple[Any, str]] = [
                 (e.ref, Path(e.ref.logical_key).stem)
@@ -1547,8 +1564,8 @@ def _collect_strategy_epic_and_card_state(
                 ep_fm, _ = _parse_markdown_front_matter(
                     cns_dir / "EPIC.md", repo_root=eff_root, store=eff_store, viewer=eff_viewer
                 )
-            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
-                if exclude_private:
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+                if _should_skip_locked_scope(exc, exclude_private=exclude_private, viewer=eff_viewer):
                     continue
                 raise
             work_dir = cns_dir / "work"
@@ -1576,8 +1593,8 @@ def _collect_strategy_epic_and_card_state(
                 fm, _body = _parse_markdown_front_matter(
                     card_target, repo_root=eff_root, store=eff_store, viewer=eff_viewer
                 )
-            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
-                if exclude_private:
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+                if _should_skip_locked_scope(exc, exclude_private=exclude_private, viewer=eff_viewer):
                     continue
                 raise
             if not fm:
@@ -2026,6 +2043,7 @@ def build_strategy_digest(
     recent_decisions = _collect_recent_decisions(
         epic_dirs,
         cutoff_epoch=cutoff_epoch,
+        exclude_private=bool(exclude_private),
         repo_root=resolved_root,
         store=store,
         viewer=eff_viewer,

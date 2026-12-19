@@ -1731,7 +1731,21 @@ def _resolve_card_trust_tier(
     return "untrusted_external"
 
 
-def _is_epic_triage_inbox(ep_dir: Path, inbox_ep_dir: Path | None) -> bool:
+def _should_skip_locked_scope(exc: BaseException, *, exclude_private: bool, viewer: Any) -> bool:
+    """Return True if a locked/redacted error is out of ``viewer`` scope or excluded."""
+    if exclude_private:
+        return True
+    exc_scope = getattr(exc, "scope_id", None)
+    return bool(exc_scope and viewer is not None and not viewer.can_see(exc_scope))
+
+
+def _is_epic_triage_inbox(
+    ep_dir: Path,
+    inbox_ep_dir: Path | None,
+    *,
+    viewer: Any = None,
+    repo_root: Path | None = None,
+) -> bool:
     """Return True if ``ep_dir`` is the configured or declared ``triage_inbox`` epic."""
     try:
         ep_res = ep_dir.resolve()
@@ -1745,7 +1759,7 @@ def _is_epic_triage_inbox(ep_dir: Path, inbox_ep_dir: Path | None) -> bool:
             pass
     epic_md = cns_config.resolve_epic_meta_dir(ep_dir) / "EPIC.md"
     if epic_md.is_file() and not epic_md.is_symlink():
-        fm = cns_triggers._split_front_matter(epic_md)
+        fm = cns_triggers._split_front_matter(epic_md, viewer=viewer, repo_root=repo_root)
         if str(fm.get("kind") or "").strip().lower() == "triage_inbox":
             return True
     return False
@@ -1937,7 +1951,11 @@ def _collect_repo_events(
     now_ts: float,
     policy: dict[str, Any],
     configured_streams: list[dict[str, Any]],
+    viewer: Any = None,
+    out_of_scope_epic_ids: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], set[str]]:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.from_exclude_private(bool(exclude_private))
     events: list[dict[str, Any]] = []
     private_epic_ids: set[str] = set()
 
@@ -1990,8 +2008,16 @@ def _collect_repo_events(
     visible_epics: list[tuple[Path, str, list[dict[str, Any]], bool]] = []
     existing_non_inbox_titles: list[tuple[str, str]] = []
     for ep_dir in all_epic_dirs:
-        eid = cns_triggers._epic_id_for_dir(ep_dir)
-        ep_is_triage = _is_epic_triage_inbox(ep_dir, inbox_ep_dir)
+        try:
+            eid = cns_triggers._epic_id_for_dir(ep_dir, viewer=eff_viewer, repo_root=root)
+            ep_is_triage = _is_epic_triage_inbox(ep_dir, inbox_ep_dir, viewer=eff_viewer, repo_root=root)
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+            if _should_skip_locked_scope(exc, exclude_private=exclude_private, viewer=eff_viewer):
+                private_epic_ids.add(ep_dir.name)
+                if out_of_scope_epic_ids is not None:
+                    out_of_scope_epic_ids.add(ep_dir.name)
+                continue
+            raise
         is_priv_ep = ep_is_triage or cns_privacy.is_epic_in_private_stream(root, ep_dir)
         if is_priv_ep:
             private_epic_ids.add(eid)
@@ -2000,7 +2026,17 @@ def _collect_repo_events(
                 continue
         if explicit_ep_res is not None and ep_dir.resolve() != explicit_ep_res:
             continue
-        cards = cns_triggers._read_epic_cards(ep_dir)
+        try:
+            cards = cns_triggers._read_epic_cards(ep_dir, viewer=eff_viewer, repo_root=root)
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+            if _should_skip_locked_scope(exc, exclude_private=exclude_private, viewer=eff_viewer):
+                private_epic_ids.add(eid)
+                private_epic_ids.add(ep_dir.name)
+                if out_of_scope_epic_ids is not None:
+                    out_of_scope_epic_ids.add(eid)
+                    out_of_scope_epic_ids.add(ep_dir.name)
+                continue
+            raise
         visible_epics.append((ep_dir, eid, cards, ep_is_triage))
         if not ep_is_triage:
             for m in cards:
@@ -2155,6 +2191,7 @@ def _collect_repo_events(
         root,
         epic_filter=epic_filter_str,
         exclude_private=exclude_private,
+        viewer=eff_viewer,
     )
     for cand in wake_scan.get("woken_candidates") or []:
         eid = str(cand.get("epic_id") or "")
@@ -2337,8 +2374,12 @@ def _collect_repo_cards_index(
     exclude_private: bool,
     policy: dict[str, Any],
     configured_streams: list[dict[str, Any]],
+    viewer: Any = None,
+    out_of_scope_epic_ids: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], set[str]]:
     """Collect repo cards lock-free for cron scheduling and DEC-* blocker resolution."""
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.from_exclude_private(bool(exclude_private))
     cards_out: list[dict[str, Any]] = []
     cards_by_id: dict[str, dict[str, Any]] = {}
     private_epic_ids: set[str] = set()
@@ -2390,8 +2431,16 @@ def _collect_repo_cards_index(
             all_epic_dirs.append(inbox_ep_dir)
 
     for ep_dir in all_epic_dirs:
-        eid = cns_triggers._epic_id_for_dir(ep_dir)
-        ep_is_triage = _is_epic_triage_inbox(ep_dir, inbox_ep_dir)
+        try:
+            eid = cns_triggers._epic_id_for_dir(ep_dir, viewer=eff_viewer, repo_root=root)
+            ep_is_triage = _is_epic_triage_inbox(ep_dir, inbox_ep_dir, viewer=eff_viewer, repo_root=root)
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+            if _should_skip_locked_scope(exc, exclude_private=exclude_private, viewer=eff_viewer):
+                private_epic_ids.add(ep_dir.name)
+                if out_of_scope_epic_ids is not None:
+                    out_of_scope_epic_ids.add(ep_dir.name)
+                continue
+            raise
         is_priv_ep = ep_is_triage or cns_privacy.is_epic_in_private_stream(root, ep_dir)
         if is_priv_ep:
             private_epic_ids.add(eid)
@@ -2400,7 +2449,18 @@ def _collect_repo_cards_index(
                 continue
         if explicit_ep_res is not None and ep_dir.resolve() != explicit_ep_res:
             continue
-        for meta in cns_triggers._read_epic_cards(ep_dir):
+        try:
+            ep_cards = cns_triggers._read_epic_cards(ep_dir, viewer=eff_viewer, repo_root=root)
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+            if _should_skip_locked_scope(exc, exclude_private=exclude_private, viewer=eff_viewer):
+                private_epic_ids.add(eid)
+                private_epic_ids.add(ep_dir.name)
+                if out_of_scope_epic_ids is not None:
+                    out_of_scope_epic_ids.add(eid)
+                    out_of_scope_epic_ids.add(ep_dir.name)
+                continue
+            raise
+        for meta in ep_cards:
             card_priv = is_priv_ep or cns_privacy.card_matches_private_policy(
                 card_meta=meta,
                 policy=policy,
@@ -3076,10 +3136,25 @@ def _redact_card_hops_for_private(
     exclude_private: bool,
     private_epic_ids: set[str] | None = None,
     state_private_keys: Iterable[str] = (),
+    out_of_scope_epic_ids: set[str] | None = None,
+    viewer: Any = None,
 ) -> dict[str, int]:
     if not exclude_private:
-        return dict(raw_card_hops)
+        if not out_of_scope_epic_ids:
+            return dict(raw_card_hops)
+        oos = set(out_of_scope_epic_ids)
+        out_oos: dict[str, int] = {}
+        for k, v in raw_card_hops.items():
+            stripped = k[len("card:") :] if k.startswith("card:") else k
+            if k in oos or stripped in oos or any(stripped == p or stripped.startswith(p + "/") for p in oos if p):
+                continue
+            out_oos[k] = v
+        return out_oos
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.from_exclude_private(True)
     priv_ids: set[str] = set(private_epic_ids or ())
+    if out_of_scope_epic_ids:
+        priv_ids.update(out_of_scope_epic_ids)
     for pk in state_private_keys:
         if isinstance(pk, str) and pk:
             priv_ids.add(pk)
@@ -3087,17 +3162,23 @@ def _redact_card_hops_for_private(
         policy = cns_privacy.load_privacy_policy(root)
         configured_streams = cns_privacy._load_all_configured_streams(root)
         for ep_d in cns_triggers._discover_epic_dirs(root, configured_streams, policy):
-            if cns_privacy.is_epic_in_private_stream(root, ep_d):
-                priv_ids.add(cns_triggers._epic_id_for_dir(ep_d))
-                priv_ids.add(ep_d.name)
-            else:
-                eid_pub = cns_triggers._epic_id_for_dir(ep_d)
-                for meta in cns_triggers._read_epic_cards(ep_d):
-                    if cns_privacy.card_matches_private_policy(card_meta=meta, policy=policy, repo_root=root):
-                        cid_priv = str(meta.get("id") or "").strip()
-                        if cid_priv:
-                            priv_ids.add(f"{eid_pub}/{cid_priv}")
-                            priv_ids.add(f"{ep_d.name}/{cid_priv}")
+            try:
+                if cns_privacy.is_epic_in_private_stream(root, ep_d):
+                    priv_ids.add(cns_triggers._epic_id_for_dir(ep_d, viewer=eff_viewer, repo_root=root))
+                    priv_ids.add(ep_d.name)
+                else:
+                    eid_pub = cns_triggers._epic_id_for_dir(ep_d, viewer=eff_viewer, repo_root=root)
+                    for meta in cns_triggers._read_epic_cards(ep_d, viewer=eff_viewer, repo_root=root):
+                        if cns_privacy.card_matches_private_policy(card_meta=meta, policy=policy, repo_root=root):
+                            cid_priv = str(meta.get("id") or "").strip()
+                            if cid_priv:
+                                priv_ids.add(f"{eid_pub}/{cid_priv}")
+                                priv_ids.add(f"{ep_d.name}/{cid_priv}")
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+                if _should_skip_locked_scope(exc, exclude_private=True, viewer=eff_viewer):
+                    priv_ids.add(ep_d.name)
+                    continue
+                raise
     out: dict[str, int] = {}
     for k, v in raw_card_hops.items():
         if k in priv_ids:
@@ -3307,6 +3388,8 @@ def _build_reflex_result(
     shadow_observations: list[dict[str, Any]],
     config_warnings: list[str],
     private_epic_ids: set[str] | None = None,
+    out_of_scope_epic_ids: set[str] | None = None,
+    viewer: Any = None,
     schedule_result: dict[str, Any] | None = None,
     human_wait_reminders: list[dict[str, Any]] | None = None,
     cyclic_deadlocks: list[dict[str, Any]] | None = None,
@@ -3322,6 +3405,8 @@ def _build_reflex_result(
         exclude_private=exclude_private,
         private_epic_ids=private_epic_ids,
         state_private_keys=state.get("private_keys") or (),
+        out_of_scope_epic_ids=out_of_scope_epic_ids,
+        viewer=viewer,
     )
     summary = {
         "total_events": len(evaluated),
@@ -3410,6 +3495,7 @@ def evaluate_reflexes(
     event_overrides: list[dict[str, Any]] | None = None,
     now: float | None = None,
     enforce_wake_rate_limit: bool | None = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Evaluate local ``$0`` reflexes against repo/board/card/budget events.
 
@@ -3418,6 +3504,10 @@ def evaluate_reflexes(
     approvals. When ``dry_run=True`` (default), performs read-only inspection
     without creating or mutating ``.eos-local/reflex_state.json``.
     """
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.from_exclude_private(bool(exclude_private))
+    idx_viewer = viewer if viewer is not None else cs.ViewerContext.from_exclude_private(False)
+    out_of_scope_epic_ids: set[str] = set()
     root = _resolve_repo_root(repo_root)
     eff_now = float(now) if now is not None else time.time()
     cfg, rules, config_warnings = _load_reflex_config(root)
@@ -3448,6 +3538,8 @@ def evaluate_reflexes(
         exclude_private=False,
         policy=policy,
         configured_streams=configured_streams,
+        viewer=idx_viewer,
+        out_of_scope_epic_ids=out_of_scope_epic_ids,
     )
 
     if event_overrides is not None:
@@ -3476,6 +3568,8 @@ def evaluate_reflexes(
             now_ts=eff_now,
             policy=policy,
             configured_streams=configured_streams,
+            viewer=eff_viewer,
+            out_of_scope_epic_ids=out_of_scope_epic_ids,
         )
         private_epic_ids |= scan_priv_ids
 
@@ -3667,6 +3761,8 @@ def evaluate_reflexes(
         shadow_observations=shadow_observations,
         config_warnings=config_warnings,
         private_epic_ids=private_epic_ids,
+        out_of_scope_epic_ids=out_of_scope_epic_ids,
+        viewer=eff_viewer,
         human_wait_reminders=human_wait_reminders,
         cyclic_deadlocks=cyclic_deadlocks,
     )
@@ -3686,6 +3782,7 @@ def reflex_tick(
     board_paused: bool = False,
     active_slots: int = 0,
     trust_tier: str = "trusted_owner",
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Run one Watch-and-Act reflex tick (v1.9.0).
 
@@ -3699,6 +3796,10 @@ def reflex_tick(
       - Governance freeze / shadow_mode / fail_closed / mandate_epoch.
       - Pending ``DEC-*`` decision & inbox quarantine suppression.
     """
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.from_exclude_private(bool(exclude_private))
+    idx_viewer = viewer if viewer is not None else cs.ViewerContext.from_exclude_private(False)
+    out_of_scope_epic_ids: set[str] = set()
     root = _resolve_repo_root(repo_root)
     eff_now_dt = cns_triggers._coerce_utc_datetime(now_utc, default_now=True)
     eff_now = eff_now_dt.timestamp()
@@ -3732,6 +3833,8 @@ def reflex_tick(
         exclude_private=False,
         policy=policy,
         configured_streams=configured_streams,
+        viewer=idx_viewer,
+        out_of_scope_epic_ids=out_of_scope_epic_ids,
     )
 
     explicit_events_list = list(events)
@@ -3861,6 +3964,8 @@ def reflex_tick(
             now_ts=eff_now,
             policy=policy,
             configured_streams=configured_streams,
+            viewer=eff_viewer,
+            out_of_scope_epic_ids=out_of_scope_epic_ids,
         )
         private_epic_ids |= scan_priv_ids
         raw_events.extend(scanned_events)
@@ -4049,6 +4154,8 @@ def reflex_tick(
         shadow_observations=shadow_observations,
         config_warnings=config_warnings,
         private_epic_ids=private_epic_ids,
+        out_of_scope_epic_ids=out_of_scope_epic_ids,
+        viewer=eff_viewer,
         schedule_result=schedule_result,
         human_wait_reminders=human_wait_reminders,
         cyclic_deadlocks=cyclic_deadlocks,
@@ -4059,8 +4166,11 @@ def get_reflex_status(
     repo_root: Path | str,
     *,
     exclude_private: bool = False,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Return read-only `$0` reflex status, config bounds, and bounded state summary."""
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.from_exclude_private(bool(exclude_private))
     root = _resolve_repo_root(repo_root)
     cfg, rules, config_warnings = _load_reflex_config(root)
     state, exists, corrupt, mode_ok = _load_reflex_state_readonly(root)
@@ -4079,29 +4189,44 @@ def get_reflex_status(
         for ts in (state.get("wake_timestamps") or [])
         if not isinstance(ts, bool) and (now_ts - float(ts)) < 60.0
     ]
-    if exclude_private:
+    out_of_scope_prefixes: set[str] = set()
+    if exclude_private or viewer is not None:
         policy = cns_privacy.load_privacy_policy(root)
         configured_streams = cns_privacy._load_all_configured_streams(root)
         private_prefixes: set[str] = set()
         for ep_d in cns_triggers._discover_epic_dirs(root, configured_streams, policy):
-            if cns_privacy.is_epic_in_private_stream(root, ep_d):
-                private_prefixes.add(cns_triggers._epic_id_for_dir(ep_d))
-                private_prefixes.add(ep_d.name)
-                try:
-                    private_prefixes.add(ep_d.resolve().relative_to(root).as_posix())
-                except ValueError:
-                    pass
-            else:
-                eid_pub = cns_triggers._epic_id_for_dir(ep_d)
-                for meta in cns_triggers._read_epic_cards(ep_d):
-                    if cns_privacy.card_matches_private_policy(
-                        card_meta=meta, policy=policy, repo_root=root
-                    ):
-                        cid_priv = str(meta.get("id") or "").strip()
-                        if cid_priv:
-                            private_prefixes.add(f"{eid_pub}/{cid_priv}")
-                            private_prefixes.add(f"{ep_d.name}/{cid_priv}")
+            try:
+                eid_pub = cns_triggers._epic_id_for_dir(ep_d, viewer=eff_viewer, repo_root=root)
+                ep_is_priv = cns_privacy.is_epic_in_private_stream(root, ep_d)
+                cards_meta = () if (ep_is_priv or not exclude_private) else cns_triggers._read_epic_cards(
+                    ep_d, viewer=eff_viewer, repo_root=root
+                )
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+                if _should_skip_locked_scope(exc, exclude_private=exclude_private, viewer=eff_viewer):
+                    out_of_scope_prefixes.add(ep_d.name)
+                    if exclude_private:
+                        private_prefixes.add(ep_d.name)
+                    continue
+                raise
+            if exclude_private:
+                if ep_is_priv:
+                    private_prefixes.add(eid_pub)
+                    private_prefixes.add(ep_d.name)
+                    try:
+                        private_prefixes.add(ep_d.resolve().relative_to(root).as_posix())
+                    except ValueError:
+                        pass
+                else:
+                    for meta in cards_meta:
+                        if cns_privacy.card_matches_private_policy(
+                            card_meta=meta, policy=policy, repo_root=root
+                        ):
+                            cid_priv = str(meta.get("id") or "").strip()
+                            if cid_priv:
+                                private_prefixes.add(f"{eid_pub}/{cid_priv}")
+                                private_prefixes.add(f"{ep_d.name}/{cid_priv}")
 
+    if exclude_private:
         priv_keys_state: set[str] = {
             str(k) for k in (state.get("private_keys") or []) if isinstance(k, str) and k
         }
@@ -4183,6 +4308,54 @@ def get_reflex_status(
             if k not in priv_keys_state
             and not _is_priv_target(k)
             and not ("::" in k and (k.split("::", 1)[1] in priv_targets or _is_priv_target(k.split("::", 1)[1])))
+        }
+    elif out_of_scope_prefixes:
+        def _strip_oos_prefixes(val: str) -> str:
+            cur = str(val or "").strip()
+            changed = True
+            while changed:
+                changed = False
+                for pfx in ("wake_on:", "board:", "card:"):
+                    if cur.startswith(pfx):
+                        cur = cur[len(pfx) :]
+                        changed = True
+            return cur
+
+        def _is_oos_target(val: str) -> bool:
+            if not val:
+                return False
+            stripped = _strip_oos_prefixes(val)
+            return any(stripped == p or stripped.startswith(p + "/") for p in out_of_scope_prefixes if p)
+
+        oos_hop_keys: set[str] = set()
+        oos_targets: set[str] = set()
+        visible_hist = []
+        for entry in raw_hist:
+            if not isinstance(entry, dict):
+                continue
+            tk = str(entry.get("target_key") or "")
+            hk = str(entry.get("hop_key") or "")
+            chk = str(entry.get("card_hop_key") or "")
+            if _is_oos_target(tk) or _is_oos_target(hk) or _is_oos_target(chk):
+                if hk:
+                    oos_hop_keys.add(hk)
+                if chk:
+                    oos_hop_keys.add(chk)
+                if tk:
+                    oos_targets.add(tk)
+                continue
+            visible_hist.append(entry)
+        visible_card_hops = {
+            k: v for k, v in raw_card_hops.items() if k not in oos_hop_keys and not _is_oos_target(k)
+        }
+        visible_hops = {
+            k: v for k, v in raw_hops.items() if k not in oos_hop_keys and not _is_oos_target(k)
+        }
+        visible_cd = {
+            k: v
+            for k, v in raw_cd.items()
+            if not _is_oos_target(k)
+            and not ("::" in k and (k.split("::", 1)[1] in oos_targets or _is_oos_target(k.split("::", 1)[1])))
         }
     else:
         visible_hist = raw_hist
