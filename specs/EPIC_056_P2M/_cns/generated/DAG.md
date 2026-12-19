@@ -8,7 +8,7 @@
 
 #### Stream (no stream)
 
-- [S2-02](../work/S2-02.md) — Burn Down _LEGACY_RAW_IO_DEBT AST Ratchet to Zero for All 19 Modules and Ship Parity Suite · gate G2-OUTERLOOP-PARITY
+- [S2-03](../work/S2-03.md) — Hardcore Cross-Epic Bug, Gap, and App-Wide Integration Hunt (EPIC_055_SUB + EPIC_056_P2M) · gate G2-OUTERLOOP-PARITY
 
 ## In progress
 
@@ -26,19 +26,19 @@ All 2 cards on this gate are done or dropped.
 
 ### G2-OUTERLOOP-PARITY
 
-Open cards on this gate: 2 of 3; open cards upstream of them: 0.
+Open cards on this gate: 1 of 3; open cards upstream of them: 0.
 
-Longest open chain (2 cards): S2-02 (todo) → S2-03 (todo)
+Longest open chain (1 cards): S2-03 (todo)
 
 ### G3-PARITY-VERIFY
 
-Open cards on this gate: 1 of 1; open cards upstream of them: 2.
+Open cards on this gate: 1 of 1; open cards upstream of them: 1.
 
-Longest open chain (3 cards): S2-02 (todo) → S2-03 (todo) → S3-01 (todo)
+Longest open chain (2 cards): S2-03 (todo) → S3-01 (todo)
 
 ### Longest open chain overall
 
-3 cards: S2-02 (todo) → S2-03 (todo) → S3-01 (todo)
+2 cards: S2-03 (todo) → S3-01 (todo)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -49,13 +49,10 @@ graph TD
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
   subgraph stage_S2 [S2]
-    S2_02["S2-02 · Burn Down _LEGACY_RAW_IO_DEBT AST Ratchet to Zero for All 1…"]:::todo
     S2_03["S2-03 · Hardcore Cross-Epic Bug, Gap, and App-Wide Integration Hunt…"]:::todo
   end
   subgraph stage_S3 [S3]
     S3_01["S3-01 · Docs/Assistant/CNS_HOME Sync, Full Regression Gate, and Col…"]:::todo
   end
-  S2_02 --> S2_03
-  S2_02 --> S3_01
   S2_03 --> S3_01
 ```
