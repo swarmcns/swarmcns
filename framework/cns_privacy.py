@@ -999,7 +999,7 @@ def _load_all_configured_streams_uncached(root: Path) -> list[dict[str, Any]]:
                     norm_s_vis = normalize_visibility(item["visibility"])
                 except ValueError:
                     if _is_isolated_visibility(item["visibility"]):
-                        norm_s_vis = "local_private"
+                        norm_s_vis = str(item["visibility"]).strip().lower()
                     else:
                         norm_s_vis = normalize_visibility_fail_closed(
                             item["visibility"], context=f"configured stream {str(item.get('id') or '<unnamed>')!r}"

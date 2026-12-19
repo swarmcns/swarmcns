@@ -513,6 +513,26 @@ def _narrow_scope_id(base_scope: str, other_scope: str, cs: Any) -> str:
     return cs.SCOPE_LOCAL_PRIVATE
 
 
+def _stream_visibility_scope(raw_sv: Any, stream_entry: dict[str, Any], cns_privacy: Any, cs: Any) -> str:
+    """Resolve a stream's visibility to a canonical scope ID without collapsing isolated scopes."""
+    if cns_privacy._is_isolated_visibility(raw_sv):
+        return cs.normalize_scope_id(str(raw_sv).strip().lower())
+    try:
+        norm_sv = cns_privacy.normalize_visibility_fail_closed(
+            raw_sv,
+            context=f"stream {str(stream_entry.get('id') or '<unnamed>')!r} visibility",
+        )
+    except Exception:
+        return cs.SCOPE_LOCAL_PRIVATE
+    if norm_sv == "local_private":
+        return cs.SCOPE_LOCAL_PRIVATE
+    if norm_sv == "repo_private":
+        return cs.SCOPE_REPO_PRIVATE
+    if norm_sv in ("public", ""):
+        return cs.SCOPE_PUBLIC
+    return str(norm_sv).strip().lower()
+
+
 def _narrow_boundary_scope_id(base_scope: str, other_scope: str, cs: Any) -> str:
     """Combine scopes across boundary layers (repo/mount/sidecar/stream/epic/card).
 
@@ -1016,18 +1036,8 @@ def _resolve_epic_scope_id(
             ep_scope = _narrow_boundary_scope_id(ep_scope, raw_st_sc, cs)
         raw_sv = owning.get("_normalized_visibility") or owning.get("visibility")
         if raw_sv is not None:
-            try:
-                norm_sv = cns_privacy.normalize_visibility_fail_closed(
-                    raw_sv,
-                    context=f"stream {str(owning.get('id') or '<unnamed>')!r} visibility",
-                )
-            except Exception:
-                norm_sv = cs.SCOPE_LOCAL_PRIVATE
-            if norm_sv == "local_private":
-                ep_scope = _narrow_boundary_scope_id(ep_scope, cs.SCOPE_LOCAL_PRIVATE, cs)
-            elif norm_sv == "repo_private":
-                ep_scope = _narrow_boundary_scope_id(ep_scope, cs.SCOPE_REPO_PRIVATE, cs)
-            elif norm_sv not in ("public", ""):
+            norm_sv = _stream_visibility_scope(raw_sv, owning, cns_privacy, cs)
+            if norm_sv != cs.SCOPE_PUBLIC:
                 ep_scope = _narrow_boundary_scope_id(ep_scope, norm_sv, cs)
 
     try:
@@ -1160,18 +1170,8 @@ def _collect_scope_visibility_index(root: Path, eff_viewer: Any) -> dict[str, An
                 st_scope = _narrow_boundary_scope_id(st_scope, raw_sc, cs)
             raw_sv = st.get("_normalized_visibility") or st.get("visibility")
             if raw_sv is not None:
-                try:
-                    norm_sv = cns_privacy.normalize_visibility_fail_closed(
-                        raw_sv,
-                        context=f"stream {str(st.get('id') or '<unnamed>')!r} visibility",
-                    )
-                except Exception:
-                    norm_sv = cs.SCOPE_LOCAL_PRIVATE
-                if norm_sv == "local_private":
-                    st_scope = _narrow_boundary_scope_id(st_scope, cs.SCOPE_LOCAL_PRIVATE, cs)
-                elif norm_sv == "repo_private":
-                    st_scope = _narrow_boundary_scope_id(st_scope, cs.SCOPE_REPO_PRIVATE, cs)
-                elif norm_sv not in ("public", ""):
+                norm_sv = _stream_visibility_scope(raw_sv, st, cns_privacy, cs)
+                if norm_sv != cs.SCOPE_PUBLIC:
                     st_scope = _narrow_boundary_scope_id(st_scope, norm_sv, cs)
             if not _viewer_can_see_scope(eff_viewer, st_scope):
                 sid = str(st.get("id") or "").strip()
@@ -1363,13 +1363,7 @@ def _collect_private_scope(root: Path) -> tuple[set[str], list[str]]:
             if not is_priv:
                 raw_sv = st.get("_normalized_visibility") or st.get("visibility")
                 if raw_sv is not None:
-                    try:
-                        norm_sv = cns_privacy.normalize_visibility_fail_closed(
-                            raw_sv,
-                            context=f"stream {str(st.get('id') or '<unnamed>')!r} visibility",
-                        )
-                    except Exception:
-                        norm_sv = cs.SCOPE_LOCAL_PRIVATE
+                    norm_sv = _stream_visibility_scope(raw_sv, st, cns_privacy, cs)
                     if norm_sv == cs.SCOPE_LOCAL_PRIVATE:
                         is_priv = True
             if not is_priv:

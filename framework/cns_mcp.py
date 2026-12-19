@@ -3275,6 +3275,7 @@ def _epic_scope_info(
     if in_local_dir:
         return (True, cs.SCOPE_LOCAL_PRIVATE)
     stream_vis: str | None = None
+    stream_scope_id: str | None = None
     stream_is_local_priv = False
     try:
         configured_streams = cns_privacy._load_all_configured_streams(repo_root)
@@ -3284,15 +3285,24 @@ def _epic_scope_info(
     except Exception:  # noqa: BLE001 — fail closed on stream resolution errors
         return (True, cs.SCOPE_LOCAL_PRIVATE)
     if owning_stream is not None:
+        raw_st_sc = str(owning_stream.get("scope_id") or "").strip()
+        if raw_st_sc:
+            try:
+                stream_scope_id = cs.normalize_scope_id(raw_st_sc)
+            except ValueError:
+                return (True, cs.SCOPE_LOCAL_PRIVATE)
         raw_sv = owning_stream.get("_normalized_visibility") or owning_stream.get("visibility")
         if raw_sv is not None:
-            try:
-                stream_vis = cns_privacy.normalize_visibility_fail_closed(
-                    raw_sv,
-                    context=f"stream {str(owning_stream.get('id') or '<unnamed>')!r} visibility",
-                )
-            except Exception:  # noqa: BLE001
-                stream_vis = "local_private"
+            if cns_privacy._is_isolated_visibility(raw_sv):
+                stream_vis = cs.normalize_scope_id(str(raw_sv).strip().lower())
+            else:
+                try:
+                    stream_vis = cns_privacy.normalize_visibility_fail_closed(
+                        raw_sv,
+                        context=f"stream {str(owning_stream.get('id') or '<unnamed>')!r} visibility",
+                    )
+                except Exception:  # noqa: BLE001
+                    stream_vis = "local_private"
         if bool(owning_stream.get("private", False)) or stream_vis == "local_private":
             stream_is_local_priv = True
     ep_priv = (
@@ -3337,10 +3347,13 @@ def _epic_scope_info(
     ep_scope = _item_scope_for_row(ep_fm, is_private=ep_priv, stream_visibility=stream_vis)
     if ep_priv:
         ep_scope = cs.SCOPE_LOCAL_PRIVATE
-    elif stream_vis == "repo_private" and ep_scope == cs.SCOPE_PUBLIC:
-        ep_scope = cs.SCOPE_REPO_PRIVATE
-    elif raw_vis in ("repo_private", "tracked") and ep_scope == cs.SCOPE_PUBLIC:
-        ep_scope = cs.SCOPE_REPO_PRIVATE
+    else:
+        if stream_vis is not None and stream_vis not in ("public", ""):
+            ep_scope = _narrow_card_scope(ep_scope, stream_vis)
+        if stream_scope_id is not None and stream_scope_id != cs.SCOPE_PUBLIC:
+            ep_scope = _narrow_card_scope(ep_scope, stream_scope_id)
+        if raw_vis in ("repo_private", "tracked") and ep_scope == cs.SCOPE_PUBLIC:
+            ep_scope = cs.SCOPE_REPO_PRIVATE
     mnt_ok, mount_scope_roots = _load_mount_scope_roots(repo_root)
     if not mnt_ok:
         return (True, cs.SCOPE_LOCAL_PRIVATE)

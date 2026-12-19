@@ -1022,6 +1022,13 @@ class GitPlainStore:
                 sc = SCOPE_LOCAL_PRIVATE
             elif vis_str == "repo_private":
                 sc = SCOPE_REPO_PRIVATE
+            elif vis_str.startswith(_ISOLATED_SCOPE_PREFIXES):
+                try:
+                    sc = normalize_scope_id(vis_str)
+                except ValueError:
+                    sc = SCOPE_LOCAL_PRIVATE
+            elif vis_str not in ("", "public", "tracked"):
+                sc = SCOPE_LOCAL_PRIVATE
             if raw_scope:
                 try:
                     norm_sc = normalize_scope_id(raw_scope)
