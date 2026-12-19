@@ -43,6 +43,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Iterator, Mapping, Sequence
@@ -52,11 +53,6 @@ try:
     import fcntl as _fcntl
 except ImportError:  # pragma: no cover - Windows fallback
     _fcntl = None  # type: ignore[assignment]
-
-try:
-    from _atomic import atomic_write_bytes, atomic_write_json, atomic_write_text
-except ImportError:  # pragma: no cover - package-relative fallback
-    from ._atomic import atomic_write_bytes, atomic_write_json, atomic_write_text
 
 try:
     import cns_autopilot_kernel
@@ -81,6 +77,150 @@ except ImportError:  # pragma: no cover - package-relative fallback
         cns_sentinel,
         cns_service,
         cns_worktree,
+    )
+
+
+def _storage_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage`` (+ default ``git_plain`` factory)."""
+    try:
+        import cns_storage as _cs
+        import cns_storage_git as _csg  # noqa: F401
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as _cs  # type: ignore[no-redef]
+        from . import cns_storage_git as _csg  # type: ignore[no-redef,F401]
+    return _cs
+
+
+def _leases_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage_leases``."""
+    try:
+        import cns_storage_leases as _csl
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage_leases as _csl  # type: ignore[no-redef]
+    return _csl
+
+
+def _is_posix_store(store: Any | None) -> bool:
+    if store is None:
+        return True
+    return bool(store.capabilities().posix_path_backed)
+
+
+def _is_git_mount(store: Any | None) -> bool:
+    if store is None:
+        return True
+    caps = store.capabilities()
+    return bool(caps.supports_git_history and caps.posix_path_backed)
+
+
+def _resolve_store_and_ref(
+    path_or_ref: Path | str | Any,
+    *,
+    repo_root: Path,
+    store: Any = None,
+    for_write: bool = False,
+) -> tuple[Any, Any]:
+    cs = _storage_spi()
+    if isinstance(path_or_ref, cs.ObjRef):
+        if store is not None:
+            return store, path_or_ref
+        reg = cs.StoreRegistry.for_repo(repo_root)
+        return reg.provider_for(path_or_ref), path_or_ref
+    p = Path(path_or_ref)
+    if store is not None:
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        backend_id = caps.backend_id
+        store_root = getattr(store, "mount_root", None) or getattr(store, "repo_root", None) or repo_root
+        if p.is_absolute():
+            try:
+                rel_posix = p.resolve().relative_to(Path(store_root).expanduser().resolve()).as_posix()
+            except ValueError:
+                rel_posix = p.as_posix().lstrip("/")
+        else:
+            rel_posix = p.as_posix().lstrip("/")
+        return store, cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel_posix)
+    reg = cs.StoreRegistry.for_repo(repo_root)
+    ref = reg.to_ref(p, repo_root=repo_root, for_write=for_write)
+    return reg.get_provider(ref.mount), ref
+
+
+def _spi_read_bytes(
+    path_or_ref: Path | str | Any,
+    *,
+    repo_root: Path,
+    store: Any = None,
+    viewer: Any = None,
+    max_bytes: int | None = None,
+) -> bytes:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    provider, ref = _resolve_store_and_ref(
+        path_or_ref, repo_root=repo_root, store=store, for_write=False
+    )
+    if max_bytes is not None:
+        res = provider.read(ref, viewer=eff_viewer, max_bytes=max_bytes)
+        return cs.unwrap_readable(res).as_bytes()
+    return cs.unwrap_readable(provider.read_blob(ref, viewer=eff_viewer)).as_bytes()
+
+
+def _spi_read_text(
+    path_or_ref: Path | str | Any,
+    *,
+    repo_root: Path,
+    store: Any = None,
+    viewer: Any = None,
+    max_bytes: int | None = None,
+) -> str:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    provider, ref = _resolve_store_and_ref(
+        path_or_ref, repo_root=repo_root, store=store, for_write=False
+    )
+    res = provider.read(ref, viewer=eff_viewer, max_bytes=max_bytes)
+    return cs.unwrap_readable(res).as_text()
+
+
+def _spi_write_bytes(
+    path_or_ref: Path | str | Any,
+    data: bytes,
+    *,
+    repo_root: Path,
+    store: Any = None,
+    scope_id: str | None = None,
+    mode: int | None = 0o600,
+) -> Any:
+    cs = _storage_spi()
+    provider, ref = _resolve_store_and_ref(
+        path_or_ref, repo_root=repo_root, store=store, for_write=True
+    )
+    eff_scope = scope_id if scope_id is not None else cs.SCOPE_LOCAL_PRIVATE
+    return provider.write_cas(
+        ref,
+        bytes(data),
+        expected_version=cs.UNCONDITIONAL,
+        scope_id=eff_scope,
+        mode=mode,
+    )
+
+
+def _spi_write_json(
+    path_or_ref: Path | str | Any,
+    payload: Any,
+    *,
+    repo_root: Path,
+    store: Any = None,
+    scope_id: str | None = None,
+    mode: int | None = 0o600,
+) -> Any:
+    serialized = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    return _spi_write_bytes(
+        path_or_ref,
+        serialized,
+        repo_root=repo_root,
+        store=store,
+        scope_id=scope_id,
+        mode=mode,
     )
 
 
@@ -344,32 +484,24 @@ def _read_bytes_nofollow(
     boundary_root: Path,
     max_bytes: int = MAX_MANIFEST_BYTES,
     label: str = "file",
+    store: Any = None,
+    viewer: Any = None,
 ) -> bytes:
-    _assert_no_symlinks_to(boundary_root, path, label=label)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    cs = _storage_spi()
+    if _is_posix_store(store):
+        _assert_no_symlinks_to(boundary_root, path, label=label)
     try:
-        fd = os.open(str(path), flags)
-    except OSError as exc:
+        return _spi_read_bytes(
+            path,
+            repo_root=boundary_root,
+            store=store,
+            viewer=viewer,
+            max_bytes=max_bytes,
+        )
+    except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+        raise
+    except (cs.PathEscapeError, cs.StorageError, OSError) as exc:
         raise ChainSecurityError(f"Cannot safely open {label} {path}: {exc}") from exc
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ChainSecurityError(f"{label} is not a regular file: {path}")
-        if st.st_size > max_bytes:
-            raise ChainSecurityError(f"{label} exceeds {max_bytes} bytes: {path}")
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                raise ChainSecurityError(f"{label} exceeds {max_bytes} bytes: {path}")
-            chunks.append(chunk)
-        return b"".join(chunks)
-    finally:
-        os.close(fd)
 
 
 def _write_bytes_0600_nofollow(
@@ -378,11 +510,21 @@ def _write_bytes_0600_nofollow(
     *,
     boundary_root: Path,
     label: str = "file",
+    store: Any = None,
 ) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _assert_no_symlinks_to(boundary_root, path, label=label)
-    atomic_write_bytes(path, data, mode=0o600)
-    if os.name != "nt":
+    cs = _storage_spi()
+    if _is_posix_store(store):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _assert_no_symlinks_to(boundary_root, path, label=label)
+    _spi_write_bytes(
+        path,
+        data,
+        repo_root=boundary_root,
+        store=store,
+        scope_id=cs.SCOPE_LOCAL_PRIVATE,
+        mode=0o600,
+    )
+    if _is_posix_store(store) and os.name != "nt":
         try:
             if stat.S_IMODE(path.stat().st_mode) != 0o600:
                 os.chmod(path, 0o600)
@@ -397,11 +539,21 @@ def _write_json_0600_nofollow(
     *,
     boundary_root: Path,
     label: str = "json",
+    store: Any = None,
 ) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _assert_no_symlinks_to(boundary_root, path, label=label)
-    atomic_write_json(path, data, indent=2, ensure_ascii=False, mode=0o600)
-    if os.name != "nt":
+    cs = _storage_spi()
+    if _is_posix_store(store):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _assert_no_symlinks_to(boundary_root, path, label=label)
+    _spi_write_json(
+        path,
+        data,
+        repo_root=boundary_root,
+        store=store,
+        scope_id=cs.SCOPE_LOCAL_PRIVATE,
+        mode=0o600,
+    )
+    if _is_posix_store(store) and os.name != "nt":
         try:
             if stat.S_IMODE(path.stat().st_mode) != 0o600:
                 os.chmod(path, 0o600)
@@ -438,19 +590,29 @@ def _chain_inproc_lock_for(path: Path) -> threading.Lock:
 
 
 @contextlib.contextmanager
-def chain_lock(repo_root: Path | str) -> Iterator[Path]:
-    """Acquire dedicated ``.cns-local/chains/.chain.lock`` (NEVER nested with other locks)."""
-    primary = cns_worktree.resolve_primary_repo_root(repo_root)
-    dirs = _resolve_chain_dirs(primary)
-    local_chains = dirs["local_chains"]
-    local_chains.mkdir(parents=True, exist_ok=True)
-    if os.name != "nt":
-        try:
-            os.chmod(dirs["local_dir"], 0o700)
-        except OSError:
-            pass
-    lock_path = local_chains / ".chain.lock"
-    _assert_no_symlinks_to(primary, lock_path, label="chain_lock")
+def chain_lock(
+    repo_root: Path | str,
+    *,
+    leases: Any = None,
+    store: Any = None,
+) -> Iterator[Path]:
+    """Acquire dedicated non-nested chain mutex via ``LeaseProvider`` (NEVER nested with other locks)."""
+    cs = _storage_spi()
+    if _is_posix_store(store):
+        primary = cns_worktree.resolve_primary_repo_root(repo_root)
+        dirs = _resolve_chain_dirs(primary)
+        local_chains = dirs["local_chains"]
+        local_chains.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            try:
+                os.chmod(dirs["local_dir"], 0o700)
+            except OSError:
+                pass
+        lock_path = local_chains / ".chain.lock"
+        _assert_no_symlinks_to(primary, lock_path, label="chain_lock")
+    else:
+        primary = Path(repo_root).expanduser().resolve()
+        lock_path = primary / ".cns-local" / "chains" / ".chain.lock"
 
     held: list[str] = getattr(_CHAIN_HELD_TLS, "locks", None)
     if held is None:
@@ -461,29 +623,20 @@ def chain_lock(repo_root: Path | str) -> Iterator[Path]:
 
     inproc = _chain_inproc_lock_for(lock_path)
     with inproc:
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(str(lock_path), flags, 0o600)
-        try:
-            if os.name != "nt":
-                try:
-                    os.fchmod(fd, 0o600)
-                except OSError:
-                    pass
-            if _fcntl is not None:
-                _fcntl.flock(fd, _fcntl.LOCK_EX)
+        eff_leases = leases
+        if eff_leases is None:
+            if store is not None and callable(getattr(store, "lease_provider", None)):
+                eff_leases = store.lease_provider()
+            else:
+                eff_leases = _leases_spi().GitPlainLeaseProvider(primary)
+        mount_id = str(getattr(store, "mount_id", None) or getattr(eff_leases, "mount_id", None) or cs.DEFAULT_MOUNT)
+        with eff_leases.acquire_mutex(mount_id, "guard", key=f"chain:{primary}"):
             held.append("chain_lock")
             try:
                 yield lock_path
             finally:
                 if "chain_lock" in held:
                     held.remove("chain_lock")
-                if _fcntl is not None:
-                    try:
-                        _fcntl.flock(fd, _fcntl.LOCK_UN)
-                    except OSError:
-                        pass
-        finally:
-            os.close(fd)
 
 
 # ---------------------------------------------------------------------------
@@ -843,9 +996,10 @@ def validate_and_normalize_manifest(
     raw_manifest: Mapping[str, Any],
     *,
     mode_override: str | None = None,
+    is_posix: bool = True,
 ) -> tuple[dict[str, Any], list[str], list[str]]:
     """Validate and normalize a chain manifest (fail-closed), returning ``(normalized, topo_order, warnings)``."""
-    primary = cns_worktree.resolve_primary_repo_root(repo_root)
+    primary = cns_worktree.resolve_primary_repo_root(repo_root) if is_posix else Path(repo_root).expanduser().resolve()
     if not isinstance(raw_manifest, Mapping):
         raise ChainValidationError("Chain manifest must be a JSON object")
 
@@ -1101,7 +1255,7 @@ def _ingest_followons_lazily(
     receipt_items: list[dict[str, Any]] | None = None
     if receipt_path is not None and receipt_path.is_file() and not receipt_path.is_symlink():
         try:
-            raw_receipt = receipt_path.read_bytes()[:65536]
+            raw_receipt = _spi_read_bytes(receipt_path, repo_root=primary, max_bytes=65536)
             parsed_receipt = json.loads(raw_receipt.decode("utf-8", errors="replace"))
             if isinstance(parsed_receipt, list):
                 receipt_items = [x for x in parsed_receipt if isinstance(x, Mapping)]
@@ -1546,7 +1700,7 @@ def _is_pgid_alive(pgid: int, pid: int | None = None) -> bool:
             proc_stat = Path(f"/proc/{pid}/stat")
             try:
                 if proc_stat.is_file():
-                    raw = proc_stat.read_text(encoding="utf-8", errors="replace")
+                    raw = _spi_read_text(proc_stat, repo_root=proc_stat.parent)
                     rparen = raw.rfind(")")
                     if rparen != -1:
                         rest = raw[rparen + 2 :].split()
@@ -1576,9 +1730,13 @@ def plan_chain(
     manifest_path: Path | str | None = None,
     mode: str | None = None,
     save: bool = False,
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Validate and preview a chain manifest (dry-run by default), optionally saving to `.cns-board/chains/`."""
-    primary = cns_worktree.resolve_primary_repo_root(repo_root)
+    cs = _storage_spi()
+    is_posix = _is_posix_store(store)
+    primary = cns_worktree.resolve_primary_repo_root(repo_root) if is_posix else Path(repo_root).expanduser().resolve()
     raw_obj: Mapping[str, Any]
     if isinstance(manifest, (Path, str)) and manifest_path is None:
         manifest_path = manifest
@@ -1592,8 +1750,9 @@ def plan_chain(
         if not mpath.is_file():
             raise ChainValidationError(f"Chain manifest file not found: {mpath}")
         try:
-            raw_obj = json.loads(mpath.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            m_root = primary if mpath.resolve().is_relative_to(primary) else mpath.parent.resolve()
+            raw_obj = json.loads(_spi_read_text(mpath, repo_root=m_root, viewer=viewer))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, cs.StorageError) as exc:
             raise ChainValidationError(f"Failed to parse chain manifest {mpath}: {exc}") from exc
     elif isinstance(manifest, Mapping):
         raw_obj = dict(manifest)
@@ -1604,16 +1763,29 @@ def plan_chain(
         primary,
         raw_obj,
         mode_override=mode,
+        is_posix=is_posix,
     )
     cbytes = canonical_manifest_bytes(normalized)
     sha256_hex = compute_sha256_hex(cbytes)
-    dirs = _resolve_chain_dirs(primary)
-    dpath = _draft_path(dirs, normalized["chain_id"])
-
-    if save:
-        dirs["draft_chains"].mkdir(parents=True, exist_ok=True)
-        _assert_no_symlinks_to(primary, dpath, label="draft_manifest")
-        atomic_write_bytes(dpath, cbytes, mode=0o600)
+    if not is_posix and store is not None:
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        dref = cs.ObjRef(
+            backend=caps.backend_id,
+            mount=mount_id,
+            logical_key=f".cns-board/chains/{normalized['chain_id']}.draft.json",
+        )
+        if save:
+            _spi_write_bytes(dref, cbytes, repo_root=primary, store=store, scope_id=cs.SCOPE_LOCAL_PRIVATE, mode=0o600)
+        draft_path_str = dref.uri
+    else:
+        dirs = _resolve_chain_dirs(primary)
+        dpath = _draft_path(dirs, normalized["chain_id"])
+        if save:
+            dirs["draft_chains"].mkdir(parents=True, exist_ok=True)
+            _assert_no_symlinks_to(primary, dpath, label="draft_manifest")
+            _spi_write_bytes(dpath, cbytes, repo_root=primary, store=store, scope_id=cs.SCOPE_LOCAL_PRIVATE, mode=0o600)
+        draft_path_str = str(dpath)
 
     return {
         "ok": True,
@@ -1626,7 +1798,7 @@ def plan_chain(
         "worktree_mode": normalized["worktree_mode"],
         "manifest_sha256": sha256_hex,
         "saved": bool(save),
-        "draft_path": str(dpath),
+        "draft_path": draft_path_str,
         "topo_order": topo_order,
         "warnings": warnings_out,
         "manifest": normalized,
@@ -1714,15 +1886,26 @@ def approve_chain(
 # ---------------------------------------------------------------------------
 
 
-def _read_tail_text(path: Path, *, max_bytes: int = MAX_TAIL_BYTES) -> str:
+def _read_tail_text(
+    path: Path,
+    *,
+    max_bytes: int = MAX_TAIL_BYTES,
+    repo_root: Path | None = None,
+    store: Any = None,
+    viewer: Any = None,
+) -> str:
+    cs = _storage_spi()
     try:
-        with path.open("rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            size = fh.tell()
-            start = max(0, size - max_bytes)
-            fh.seek(start, os.SEEK_SET)
-            return fh.read().decode("utf-8", errors="replace")
-    except OSError:
+        raw = _spi_read_bytes(
+            path,
+            repo_root=repo_root or path.parent,
+            store=store,
+            viewer=viewer,
+        )
+        return raw[-max_bytes:].decode("utf-8", errors="replace")
+    except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+        raise
+    except (OSError, cs.StorageError):
         return ""
 
 
@@ -1915,63 +2098,70 @@ def run_stream_trampoline(
         prev_sigterm = signal.getsignal(signal.SIGTERM)
         signal.signal(signal.SIGTERM, _on_sigterm)
         try:
-            out_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-            out_fd = os.open(str(out_log_path), out_flags, 0o600)
-            err_fd = os.open(str(err_log_path), out_flags, 0o600)
-            with os.fdopen(out_fd, "wb") as out_fh, os.fdopen(err_fd, "wb") as err_fh:
-                if os.name != "nt":
-                    try:
-                        os.chmod(out_log_path, 0o600)
-                        os.chmod(err_log_path, 0o600)
-                    except OSError:
-                        pass
-                if not resolved_exe:
-                    err_fh.write(
-                        f"Chain adapter executable {raw_argv[0]!r} not found on safe PATH\n".encode("utf-8")
-                    )
-                    err_fh.flush()
-                    exit_code = 127
-                else:
-                    spawn_argv = [resolved_exe, *raw_argv[1:]]
-                    popen_kwargs: dict[str, Any] = {
-                        "stdin": subprocess.PIPE,
-                        "stdout": out_fh,
-                        "stderr": err_fh,
-                        "cwd": str(cwd),
-                        "env": clean_env,
-                        "shell": False,
-                        "close_fds": True,
-                    }
-                    child_proc = subprocess.Popen(spawn_argv, **popen_kwargs)
-                    if child_proc.stdin is not None:
-                        try:
-                            child_proc.stdin.write(full_prompt.encode("utf-8"))
-                            child_proc.stdin.flush()
-                        except BrokenPipeError:
-                            pass
-                        finally:
+            with tempfile.TemporaryFile() as out_fh, tempfile.TemporaryFile() as err_fh:
+                try:
+                    if not resolved_exe:
+                        err_fh.write(
+                            f"Chain adapter executable {raw_argv[0]!r} not found on safe PATH\n".encode("utf-8")
+                        )
+                        err_fh.flush()
+                        exit_code = 127
+                    else:
+                        spawn_argv = [resolved_exe, *raw_argv[1:]]
+                        popen_kwargs: dict[str, Any] = {
+                            "stdin": subprocess.PIPE,
+                            "stdout": out_fh,
+                            "stderr": err_fh,
+                            "cwd": str(cwd),
+                            "env": clean_env,
+                            "shell": False,
+                            "close_fds": True,
+                        }
+                        child_proc = subprocess.Popen(spawn_argv, **popen_kwargs)
+                        if child_proc.stdin is not None:
                             try:
-                                child_proc.stdin.close()
-                            except OSError:
+                                child_proc.stdin.write(full_prompt.encode("utf-8"))
+                                child_proc.stdin.flush()
+                            except BrokenPipeError:
                                 pass
+                            finally:
+                                try:
+                                    child_proc.stdin.close()
+                                except OSError:
+                                    pass
 
-                    deadline = time.monotonic() + float(stream_meta["timeout_seconds"])
-                    while True:
-                        rc = child_proc.poll()
-                        if rc is not None:
-                            exit_code = int(rc)
-                            break
-                        if sigterm_flag:
-                            cancelled = True
-                            _kill_child_tree()
-                            exit_code = 143
-                            break
-                        if time.monotonic() >= deadline:
-                            timed_out = True
-                            _kill_child_tree()
-                            exit_code = 124
-                            break
-                        time.sleep(0.05)
+                        deadline = time.monotonic() + float(stream_meta["timeout_seconds"])
+                        while True:
+                            rc = child_proc.poll()
+                            if rc is not None:
+                                exit_code = int(rc)
+                                break
+                            if sigterm_flag:
+                                cancelled = True
+                                _kill_child_tree()
+                                exit_code = 143
+                                break
+                            if time.monotonic() >= deadline:
+                                timed_out = True
+                                _kill_child_tree()
+                                exit_code = 124
+                                break
+                            time.sleep(0.05)
+                finally:
+                    out_fh.seek(0)
+                    err_fh.seek(0)
+                    _write_bytes_0600_nofollow(
+                        out_log_path,
+                        out_fh.read(),
+                        boundary_root=primary,
+                        label="stdout_log",
+                    )
+                    _write_bytes_0600_nofollow(
+                        err_log_path,
+                        err_fh.read(),
+                        boundary_root=primary,
+                        label="stderr_log",
+                    )
         finally:
             signal.signal(signal.SIGTERM, prev_sigterm)
 
@@ -2770,8 +2960,24 @@ def tick_chain(
     *,
     chain_id: str | None = None,
     all_chains: bool = False,
+    store: Any = None,
+    viewer: Any = None,
+    leases: Any = None,
 ) -> dict[str, Any]:
     """Execute one deterministic ``$0`` poll tick for one chain or all approved/active chains."""
+    del viewer, leases
+    if store is not None and not _is_git_mount(store):
+        return {
+            "ok": False,
+            "status": "non_git_mount",
+            "error_code": "non_git_mount",
+            "chain_id": chain_id,
+            "error": (
+                "non_git_mount: chain background worktree execution requires a Git-backed mount "
+                "(supports_git_history=True, posix_path_backed=True)"
+            ),
+            "git_subprocesses": 0,
+        }
     primary = cns_worktree.resolve_primary_repo_root(repo_root)
     if chain_id is not None and not all_chains:
         return _tick_single_chain(primary, chain_id)
@@ -2872,8 +3078,46 @@ def get_chain_status(
     chain_id: str | None = None,
     *,
     exclude_private: bool = False,
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Inspect chain state(s) safely without mutating disk (respecting ``exclude_private``)."""
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    if store is not None and not _is_posix_store(store):
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        chains: list[dict[str, Any]] = []
+        if chain_id is not None:
+            clean_id = _validate_chain_token(chain_id, "chain_id")
+            ref = cs.ObjRef(
+                backend=caps.backend_id,
+                mount=mount_id,
+                logical_key=f".cns-local/chains/{clean_id}.state.json",
+            )
+            try:
+                raw_text = _spi_read_text(ref, repo_root=Path(repo_root).expanduser().resolve(), store=store, viewer=eff_viewer)
+                st = json.loads(raw_text)
+                if isinstance(st, dict) and not (exclude_private and st.get("visibility") in ("repo_private", "local_private")):
+                    chains.append(st)
+            except (cs.ArtifactNotFoundError, FileNotFoundError):
+                pass
+        else:
+            for entry in sorted(store.list_refs(".cns-local/chains", viewer=eff_viewer, recursive=False), key=lambda e: e.ref.logical_key):
+                if not entry.ref.logical_key.endswith(".state.json"):
+                    continue
+                raw_text = _spi_read_text(entry.ref, repo_root=Path(repo_root).expanduser().resolve(), store=store, viewer=eff_viewer)
+                st = json.loads(raw_text)
+                if isinstance(st, dict) and not (exclude_private and st.get("visibility") in ("repo_private", "local_private")):
+                    chains.append(st)
+        return {
+            "ok": True,
+            "chains": chains,
+            "count": len(chains),
+            "active_count": sum(1 for c in chains if str(c.get("status") or "").lower() in ("approved", "running")),
+            "halted_count": sum(1 for c in chains if str(c.get("status") or "").lower() == "halted_blocked"),
+            "awaiting_count": sum(1 for c in chains if str(c.get("status") or "").lower() == "awaiting_decision"),
+        }
     primary = cns_worktree.resolve_primary_repo_root(repo_root)
     dirs = _resolve_chain_dirs(primary)
     local_chains = dirs["local_chains"]

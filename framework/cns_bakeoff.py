@@ -38,11 +38,6 @@ from typing import Any, Mapping, Sequence
 from xml.sax.saxutils import escape as _xml_escape
 
 try:
-    from _atomic import atomic_write_json
-except ImportError:  # pragma: no cover - package-relative fallback
-    from ._atomic import atomic_write_json
-
-try:
     import cns_config
     import cns_device
     import cns_privacy
@@ -68,6 +63,116 @@ except ImportError:  # pragma: no cover - package-relative fallback
         cns_worktree,
     )
     from .cns_version import CNS_VERSION
+
+
+def _storage_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage`` (+ default ``git_plain`` factory)."""
+    try:
+        import cns_storage as _cs
+        import cns_storage_git as _csg  # noqa: F401
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as _cs  # type: ignore[no-redef]
+        from . import cns_storage_git as _csg  # type: ignore[no-redef,F401]
+    return _cs
+
+
+def _is_posix_store(store: Any | None) -> bool:
+    if store is None:
+        return True
+    return bool(store.capabilities().posix_path_backed)
+
+
+def _is_git_mount(store: Any | None) -> bool:
+    if store is None:
+        return True
+    caps = store.capabilities()
+    return bool(caps.supports_git_history and caps.posix_path_backed)
+
+
+def _resolve_store_and_ref(
+    path_or_ref: Path | str | Any,
+    *,
+    repo_root: Path,
+    store: Any = None,
+    for_write: bool = False,
+) -> tuple[Any, Any]:
+    cs = _storage_spi()
+    if isinstance(path_or_ref, cs.ObjRef):
+        if store is not None:
+            return store, path_or_ref
+        reg = cs.StoreRegistry.for_repo(repo_root)
+        return reg.provider_for(path_or_ref), path_or_ref
+    p = Path(path_or_ref)
+    if store is not None:
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        backend_id = caps.backend_id
+        store_root = getattr(store, "mount_root", None) or getattr(store, "repo_root", None) or repo_root
+        if p.is_absolute():
+            try:
+                rel_posix = p.resolve().relative_to(Path(store_root).expanduser().resolve()).as_posix()
+            except ValueError:
+                rel_posix = p.as_posix().lstrip("/")
+        else:
+            rel_posix = p.as_posix().lstrip("/")
+        return store, cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel_posix)
+    reg = cs.StoreRegistry.for_repo(repo_root)
+    ref = reg.to_ref(p, repo_root=repo_root, for_write=for_write)
+    return reg.get_provider(ref.mount), ref
+
+
+def _spi_read_text(
+    path_or_ref: Path | str | Any,
+    *,
+    repo_root: Path,
+    store: Any = None,
+    viewer: Any = None,
+) -> str:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    provider, ref = _resolve_store_and_ref(
+        path_or_ref, repo_root=repo_root, store=store, for_write=False
+    )
+    return cs.unwrap_readable(provider.read(ref, viewer=eff_viewer)).as_text()
+
+
+def _spi_read_bytes(
+    path_or_ref: Path | str | Any,
+    *,
+    repo_root: Path,
+    store: Any = None,
+    viewer: Any = None,
+) -> bytes:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    provider, ref = _resolve_store_and_ref(
+        path_or_ref, repo_root=repo_root, store=store, for_write=False
+    )
+    return cs.unwrap_readable(provider.read_blob(ref, viewer=eff_viewer)).as_bytes()
+
+
+def _spi_write_json(
+    path_or_ref: Path | str | Any,
+    payload: Any,
+    *,
+    repo_root: Path,
+    store: Any = None,
+    scope_id: str | None = None,
+    mode: int | None = 0o600,
+) -> Any:
+    cs = _storage_spi()
+    provider, ref = _resolve_store_and_ref(
+        path_or_ref, repo_root=repo_root, store=store, for_write=True
+    )
+    eff_scope = scope_id if scope_id is not None else cs.SCOPE_LOCAL_PRIVATE
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    return provider.write_cas(
+        ref,
+        serialized,
+        expected_version=cs.UNCONDITIONAL,
+        scope_id=eff_scope,
+        mode=mode,
+    )
 
 
 BAKEOFF_DISPATCH_GATE_DECISIONS: tuple[str, ...] = (
@@ -321,7 +426,7 @@ def load_rubric_spec(source: RubricSpec | Mapping[str, Any] | Path | str) -> Rub
             raise RubricError(f"Refusing symlinked rubric file: {p}")
         if not p.is_file():
             raise RubricError(f"Rubric file not found: {p}")
-        raw_text = p.read_text(encoding="utf-8")
+        raw_text = _spi_read_text(p, repo_root=p.parent)
         if p.suffix.lower() == ".json":
             loaded = json.loads(raw_text)
         else:
@@ -940,6 +1045,8 @@ def _resolve_card_target(
     card_id: str,
     *,
     epic: str | Path | None = None,
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     raw_cid = str(card_id or "").strip()
     if not raw_cid or _has_control_chars(raw_cid):
@@ -995,7 +1102,7 @@ def _resolve_card_target(
         raise BakeoffError(f"Card {pure_cid!r} is ambiguous across epics ({names}); pass epic=")
 
     ep_dir, card_path = hits[0]
-    raw_text = card_path.read_text(encoding="utf-8")
+    raw_text = _spi_read_text(card_path, repo_root=primary, store=store, viewer=viewer)
     meta, body = _parse_frontmatter_text(raw_text)
     epic_id = ep_dir.name
     epic_rel = ep_dir.relative_to(primary).as_posix()
@@ -1389,12 +1496,15 @@ def _collect_attempt_diff_stats(
                     changed_files.append(rel)
                     cand = wt_path / rel
                     if cand.is_file() and not cand.is_symlink():
+                        cs = _storage_spi()
                         try:
-                            data = cand.read_bytes()
+                            data = _spi_read_bytes(cand, repo_root=wt_path)
                             if b"\x00" not in data[:4096]:
                                 lines_added += len(data.decode("utf-8", errors="replace").splitlines())
-                        except OSError:
-                            pass
+                        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                            raise
+                        except (OSError, cs.StorageError):
+                            continue
 
     return {
         "files_changed": len(changed_files),
@@ -1417,7 +1527,7 @@ def _read_artifact_text(
         if cand.is_file() and not cand.is_symlink():
             resolved = _realpath_path(cand)
             if resolved.is_relative_to(_realpath_path(wt_path)):
-                raw_bytes = resolved.read_bytes()
+                raw_bytes = _spi_read_bytes(resolved, repo_root=wt_path)
                 return raw_bytes.decode("utf-8", errors="replace"), raw_bytes
         return None, None
     proc = _run_git(primary, ["show", f"{head_sha}:{rel_path}"], text=False)
@@ -2149,10 +2259,26 @@ def _bakeoffs_dir(primary: Path) -> Path:
     return bdir
 
 
-def _save_bakeoff_report(primary: Path, report: dict[str, Any]) -> Path:
+def _save_bakeoff_report(
+    primary: Path,
+    report: dict[str, Any],
+    *,
+    store: Any = None,
+) -> Path | str:
     bakeoff_id = str(report.get("bakeoff_id") or "").strip()
     if not bakeoff_id or not _SAFE_ID_RE.fullmatch(bakeoff_id):
         raise BakeoffError(f"Invalid bakeoff_id: {bakeoff_id!r}")
+    if store is not None and not _is_posix_store(store):
+        cs = _storage_spi()
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        ref = cs.ObjRef(
+            backend=caps.backend_id,
+            mount=mount_id,
+            logical_key=f".cns-local/bakeoffs/{bakeoff_id}.json",
+        )
+        _spi_write_json(ref, report, repo_root=primary, store=store, scope_id=cs.SCOPE_LOCAL_PRIVATE, mode=0o600)
+        return ref.uri
     bdir = _bakeoffs_dir(primary)
     bdir.mkdir(parents=True, exist_ok=True)
     target = bdir / f"{bakeoff_id}.json"
@@ -2160,19 +2286,43 @@ def _save_bakeoff_report(primary: Path, report: dict[str, Any]) -> Path:
         raise BakeoffError(f"Refusing symlinked bake-off report target: {target}")
     if target.exists() and not _realpath_path(target).is_relative_to(_realpath_path(bdir)):
         raise BakeoffError(f"Bake-off report resolves outside .eos-local/bakeoffs: {target}")
-    atomic_write_json(target, report, mode=0o600)
+    _spi_write_json(target, report, repo_root=primary, store=store, mode=0o600)
     return target
 
 
-def list_bakeoff_reports(repo_root: Path | str, *, limit: int = 20) -> list[dict[str, Any]]:
-    """List saved bake-off reports from ``.eos-local/bakeoffs/`` safely with ``O_NOFOLLOW``."""
-    primary = cns_worktree.resolve_primary_repo_root(repo_root)
+def list_bakeoff_reports(
+    repo_root: Path | str,
+    *,
+    limit: int = 20,
+    store: Any = None,
+    viewer: Any = None,
+) -> list[dict[str, Any]]:
+    """List saved bake-off reports from ``.cns-local/bakeoffs/`` (or legacy ``.eos-local/bakeoffs/``) via Storage SPI."""
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    primary = Path(repo_root).expanduser().resolve() if (store is not None and not _is_posix_store(store)) else cns_worktree.resolve_primary_repo_root(repo_root)
+    reports: list[tuple[str, float, dict[str, Any]]] = []
+    if store is not None and not _is_posix_store(store):
+        for entry in sorted(store.list_refs(".cns-local/bakeoffs", viewer=eff_viewer, recursive=False), key=lambda e: e.ref.logical_key):
+            if not entry.ref.logical_key.endswith(".json"):
+                continue
+            try:
+                raw_text = _spi_read_text(entry.ref, repo_root=primary, store=store, viewer=eff_viewer)
+                loaded = json.loads(raw_text)
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                raise
+            except (OSError, json.JSONDecodeError, cs.StorageError):
+                continue
+            if not isinstance(loaded, dict):
+                continue
+            reports.append((str(loaded.get("created_at") or ""), float(entry.updated_epoch or 0.0), loaded))
+        reports.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [item[2] for item in reports[: max(0, int(limit))]]
+
     bdir = _bakeoffs_dir(primary)
     if not bdir.is_dir():
         return []
     resolved_bdir = _realpath_path(bdir)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    reports: list[tuple[str, float, dict[str, Any]]] = []
     for entry in sorted(resolved_bdir.iterdir()):
         if not entry.name.endswith(".json") or entry.is_symlink() or not entry.is_file():
             continue
@@ -2180,10 +2330,11 @@ def list_bakeoff_reports(repo_root: Path | str, *, limit: int = 20) -> list[dict
         if not res_entry.is_relative_to(resolved_bdir):
             continue
         try:
-            fd = os.open(str(res_entry), flags)
-            with os.fdopen(fd, "r", encoding="utf-8") as fh:
-                loaded = json.load(fh)
-        except (OSError, json.JSONDecodeError):
+            raw_text = _spi_read_text(res_entry, repo_root=primary, store=store, viewer=eff_viewer)
+            loaded = json.loads(raw_text)
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+            raise
+        except (OSError, json.JSONDecodeError, cs.StorageError):
             continue
         if not isinstance(loaded, dict):
             continue
@@ -2210,8 +2361,15 @@ def compare_bakeoff_runs(
     stack_b: RoleStackSpec | Mapping[str, Any] | str | None = None,
     base_commit: str | None = None,
     save_report: bool = True,
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Mode 1 (Zero-Runner ``eos bakeoff compare``): grade two worktrees/branches at shared base SHA."""
+    del viewer
+    if store is not None and not _is_git_mount(store):
+        raise BakeoffError(
+            "non_git_mount: bakeoff compare requires a Git-backed mount (supports_git_history=True)"
+        )
     primary = cns_worktree.resolve_primary_repo_root(repo_root)
     if cns_worktree.resolve_git_common_dir(primary) is None:
         raise BakeoffError(f"Repository {primary} is not a Git repository")
@@ -2323,8 +2481,14 @@ def run_bakeoff(
     accept_remote_flag: bool = False,
     save_report: bool = True,
     source_env: Mapping[str, str] | None = None,
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Mode 2 (Lean Sequential ``eos bakeoff run``): spawn isolated worktrees and run two stacks."""
+    if store is not None and not _is_git_mount(store):
+        raise BakeoffError(
+            "non_git_mount: bakeoff run requires a Git-backed mount (supports_git_history=True)"
+        )
     primary = cns_worktree.resolve_primary_repo_root(repo_root)
     if cns_worktree.resolve_git_common_dir(primary) is None:
         raise BakeoffError(f"Repository {primary} is not a Git repository")
@@ -2340,7 +2504,7 @@ def run_bakeoff(
     if eff_timeout <= 0.0:
         raise BakeoffError(f"timeout_s must be > 0 (got {timeout_s!r})")
 
-    card_info = _resolve_card_target(primary, card_id, epic=epic)
+    card_info = _resolve_card_target(primary, card_id, epic=epic, store=store, viewer=viewer)
     preflight = _run_preflight_security(
         primary,
         card_info,

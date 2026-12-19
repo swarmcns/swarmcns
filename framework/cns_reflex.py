@@ -39,11 +39,6 @@ except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None  # type: ignore[assignment]
 
 try:
-    from _atomic import atomic_write_json
-except ImportError:  # pragma: no cover - package-relative fallback
-    from ._atomic import atomic_write_json
-
-try:
     import cns_board
 except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_board
@@ -77,6 +72,103 @@ try:
     import cns_triggers
 except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_triggers
+
+
+def _storage_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage`` (+ default ``git_plain`` factory)."""
+    try:
+        import cns_storage as _cs
+        import cns_storage_git as _csg  # noqa: F401
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as _cs  # type: ignore[no-redef]
+        from . import cns_storage_git as _csg  # type: ignore[no-redef,F401]
+    return _cs
+
+
+def _leases_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage_leases``."""
+    try:
+        import cns_storage_leases as _csl
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage_leases as _csl  # type: ignore[no-redef]
+    return _csl
+
+
+def _is_posix_store(store: Any | None) -> bool:
+    if store is None:
+        return True
+    return bool(store.capabilities().posix_path_backed)
+
+
+def _resolve_store_and_ref(
+    path_or_ref: Path | str | Any,
+    *,
+    repo_root: Path,
+    store: Any = None,
+    for_write: bool = False,
+) -> tuple[Any, Any]:
+    cs = _storage_spi()
+    if isinstance(path_or_ref, cs.ObjRef):
+        if store is not None:
+            return store, path_or_ref
+        reg = cs.StoreRegistry.for_repo(repo_root)
+        return reg.provider_for(path_or_ref), path_or_ref
+    p = Path(path_or_ref)
+    if store is not None:
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        backend_id = caps.backend_id
+        store_root = getattr(store, "mount_root", None) or getattr(store, "repo_root", None) or repo_root
+        if p.is_absolute():
+            try:
+                rel_posix = p.resolve().relative_to(Path(store_root).expanduser().resolve()).as_posix()
+            except ValueError:
+                rel_posix = p.as_posix().lstrip("/")
+        else:
+            rel_posix = p.as_posix().lstrip("/")
+        return store, cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel_posix)
+    reg = cs.StoreRegistry.for_repo(repo_root)
+    ref = reg.to_ref(p, repo_root=repo_root, for_write=for_write)
+    return reg.get_provider(ref.mount), ref
+
+
+def _spi_read_text(
+    path_or_ref: Path | str | Any,
+    *,
+    repo_root: Path,
+    store: Any = None,
+    viewer: Any = None,
+) -> str:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    provider, ref = _resolve_store_and_ref(
+        path_or_ref, repo_root=repo_root, store=store, for_write=False
+    )
+    return cs.unwrap_readable(provider.read(ref, viewer=eff_viewer)).as_text()
+
+
+def _spi_write_json(
+    path_or_ref: Path | str | Any,
+    payload: Any,
+    *,
+    repo_root: Path,
+    store: Any = None,
+    scope_id: str | None = None,
+    mode: int | None = 0o600,
+) -> Any:
+    cs = _storage_spi()
+    provider, ref = _resolve_store_and_ref(
+        path_or_ref, repo_root=repo_root, store=store, for_write=True
+    )
+    eff_scope = scope_id if scope_id is not None else cs.SCOPE_LOCAL_PRIVATE
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    return provider.write_cas(
+        ref,
+        serialized,
+        expected_version=cs.UNCONDITIONAL,
+        scope_id=eff_scope,
+        mode=mode,
+    )
 
 
 REFLEX_SCHEMA_VERSION = 2
@@ -573,27 +665,32 @@ def _validated_local_file(root: Path, rel_path: str, *, create_dir: bool = False
 
 
 @contextlib.contextmanager
-def _reflex_state_lock(root: Path) -> Iterator[Path]:
-    """Acquire dedicated ``.eos-local/reflex_state.lock`` (never nested with epic/board locks)."""
-    local_dir = _ensure_safe_local_dir(root, create=True)
-    lock_path = local_dir / "reflex_state.lock"
-    if lock_path.is_symlink():
-        raise ReflexStateError(f"Refusing symlinked reflex lock file: {lock_path}")
+def _reflex_state_lock(
+    root: Path,
+    *,
+    leases: Any = None,
+    store: Any = None,
+) -> Iterator[Path]:
+    """Acquire dedicated non-nested reflex state mutex via ``LeaseProvider``."""
+    cs = _storage_spi()
+    if _is_posix_store(store):
+        local_dir = _ensure_safe_local_dir(root, create=True)
+        lock_path = local_dir / "reflex_state.lock"
+        if lock_path.is_symlink():
+            raise ReflexStateError(f"Refusing symlinked reflex lock file: {lock_path}")
+    else:
+        lock_path = root / ".cns-local" / "reflex_state.lock"
     inproc = _inproc_lock_for(lock_path)
     with inproc:
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(str(lock_path), flags, 0o600)
-        try:
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_EX)
+        eff_leases = leases
+        if eff_leases is None:
+            if store is not None and callable(getattr(store, "lease_provider", None)):
+                eff_leases = store.lease_provider()
+            else:
+                eff_leases = _leases_spi().GitPlainLeaseProvider(root)
+        mount_id = str(getattr(store, "mount_id", None) or getattr(eff_leases, "mount_id", None) or cs.DEFAULT_MOUNT)
+        with eff_leases.acquire_mutex(mount_id, "guard", key=f"reflex_state:{root}"):
             yield lock_path
-        finally:
-            if fcntl is not None:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-            os.close(fd)
 
 
 def _find_shared_repo_config_path(root: Path) -> Path | None:
@@ -604,14 +701,25 @@ def _find_shared_repo_config_path(root: Path) -> Path | None:
     return None
 
 
-def _safe_load_yaml_dict(path: Path, *, label: str) -> tuple[dict[str, Any], list[str]]:
+def _safe_load_yaml_dict(
+    path: Path,
+    *,
+    label: str,
+    repo_root: Path | None = None,
+    store: Any = None,
+    viewer: Any = None,
+) -> tuple[dict[str, Any], list[str]]:
+    cs = _storage_spi()
     if path.is_symlink():
         return {}, [f"Refused symlinked {label} at {path.name}"]
     if not path.is_file():
         return {}, []
+    eff_root = repo_root if repo_root is not None else path.parent
     try:
-        raw_text = path.read_text(encoding="utf-8")
-    except OSError as exc:
+        raw_text = _spi_read_text(path, repo_root=eff_root, store=store, viewer=viewer)
+    except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+        raise
+    except (OSError, cs.StorageError) as exc:
         return {}, [f"Failed to read {label}: {exc}"]
     if not raw_text.strip():
         return {}, []
@@ -738,8 +846,8 @@ def _load_master_policy_for_reflex() -> dict[str, Any]:
     if not raw_mp.is_file():
         raise ReflexError(f"master_policy.yaml is not a regular file: {raw_mp}")
     try:
-        raw_text = raw_mp.read_text(encoding="utf-8")
-    except OSError as exc:
+        raw_text = _spi_read_text(raw_mp, repo_root=raw_mp.parent)
+    except Exception as exc:  # noqa: BLE001
         raise ReflexError(f"Failed to read master_policy.yaml ({raw_mp}): {exc}") from exc
     if not raw_text.strip():
         return {}
@@ -1195,11 +1303,41 @@ def _coerce_state(raw: Any) -> dict[str, Any]:
     return state
 
 
-def _load_reflex_state_readonly(root: Path) -> tuple[dict[str, Any], bool, bool, bool]:
-    """Read ``.eos-local/reflex_state.json`` safely without mutating disk.
+def _load_reflex_state_readonly(
+    root: Path,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+) -> tuple[dict[str, Any], bool, bool, bool]:
+    """Read ``.cns-local/reflex_state.json`` (or legacy ``.eos-local/reflex_state.json``) via Storage SPI.
 
-    Returns ``(state, exists, corrupt, mode_ok)``.
+    Returns ``(state, exists, corrupt, mode_ok)``. Fails closed on ``Locked`` / ``Redacted``.
     """
+    cs = _storage_spi()
+    if store is not None and not _is_posix_store(store):
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        ref = cs.ObjRef(
+            backend=caps.backend_id,
+            mount=mount_id,
+            logical_key=".cns-local/reflex_state.json",
+        )
+        try:
+            raw_text = _spi_read_text(ref, repo_root=root, store=store, viewer=viewer)
+        except (cs.ArtifactNotFoundError, FileNotFoundError):
+            return _default_state(), False, False, True
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+            raise
+        except (cs.StorageError, OSError):
+            return _default_state(), True, True, False
+        if not raw_text.strip():
+            return _default_state(), True, True, True
+        try:
+            loaded = json.loads(raw_text)
+            return _coerce_state(loaded), True, False, True
+        except (ValueError, TypeError, ReflexStateError):
+            return _default_state(), True, True, True
+
     try:
         state_path = _validated_local_file(root, REFLEX_STATE_REL_PATH, create_dir=False)
     except ReflexStateError:
@@ -1212,37 +1350,39 @@ def _load_reflex_state_readonly(root: Path) -> tuple[dict[str, Any], bool, bool,
         return _default_state(), True, True, False
 
     mode_ok = True
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(str(state_path), flags)
+        st = state_path.lstat()
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return _default_state(), True, True, False
+        st_mode = stat.S_IMODE(st.st_mode)
+        mode_ok = (st_mode & 0o077) == 0
     except OSError:
         return _default_state(), True, True, False
 
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return _default_state(), True, True, False
-        st_mode = stat.S_IMODE(st.st_mode)
-        mode_ok = (st_mode & 0o077) == 0
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
-            fd = -1
-            raw_text = fh.read()
+        raw_text = _spi_read_text(state_path, repo_root=root, store=store, viewer=viewer)
+    except (cs.ArtifactNotFoundError, FileNotFoundError):
+        return _default_state(), False, False, True
+    except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+        raise
+    except (cs.StorageError, OSError):
+        return _default_state(), True, True, mode_ok
+
+    try:
         if not raw_text.strip():
             return _default_state(), True, True, mode_ok
         loaded = json.loads(raw_text)
         return _coerce_state(loaded), True, False, mode_ok
-    except (OSError, ValueError, TypeError, ReflexStateError):
+    except (ValueError, TypeError, ReflexStateError):
         return _default_state(), True, True, mode_ok
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
 
 
-def _save_reflex_state(root: Path, state: dict[str, Any]) -> Path:
-    state_path = _validated_local_file(root, REFLEX_STATE_REL_PATH, create_dir=True)
+def _save_reflex_state(
+    root: Path,
+    state: dict[str, Any],
+    *,
+    store: Any = None,
+) -> Path | str:
     state["schema_version"] = REFLEX_SCHEMA_VERSION
     # Partitioned card_hops namespace is intentionally isolated from bounded event rings
     # so unrelated noise storms can NEVER evict active card hop counters.
@@ -1269,19 +1409,39 @@ def _save_reflex_state(root: Path, state: dict[str, Any]) -> Path:
     if len(pk) > MAX_PRIVATE_KEYS:
         pk = pk[-MAX_PRIVATE_KEYS:]
     state["private_keys"] = pk
-    return atomic_write_json(state_path, state, mode=0o600)
+
+    cs = _storage_spi()
+    if store is not None and not _is_posix_store(store):
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        ref = cs.ObjRef(
+            backend=caps.backend_id,
+            mount=mount_id,
+            logical_key=".cns-local/reflex_state.json",
+        )
+        _spi_write_json(ref, state, repo_root=root, store=store, scope_id=cs.SCOPE_LOCAL_PRIVATE, mode=0o600)
+        return ref.uri
+    state_path = _validated_local_file(root, REFLEX_STATE_REL_PATH, create_dir=True)
+    _spi_write_json(state_path, state, repo_root=root, store=store, scope_id=cs.SCOPE_LOCAL_PRIVATE, mode=0o600)
+    return state_path
 
 
-def reset_reflex_state(repo_root: Path | str) -> dict[str, Any]:
-    """Atomically reset ``.eos-local/reflex_state.json`` to a clean ``0o600`` state."""
+def reset_reflex_state(
+    repo_root: Path | str,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+    leases: Any = None,
+) -> dict[str, Any]:
+    """Atomically reset ``.cns-local/reflex_state.json`` (or legacy ``.eos-local/reflex_state.json``) to clean ``0o600`` state."""
     root = _resolve_repo_root(repo_root)
-    with _reflex_state_lock(root):
-        prev_state, existed, was_corrupt, _mode_ok = _load_reflex_state_readonly(root)
+    with _reflex_state_lock(root, leases=leases, store=store):
+        prev_state, existed, was_corrupt, _mode_ok = _load_reflex_state_readonly(root, store=store, viewer=viewer)
         fresh = _default_state()
         now_ts = time.time()
         fresh["updated_at"] = now_ts
         fresh["updated_iso"] = _utc_iso(now_ts)
-        _save_reflex_state(root, fresh)
+        _save_reflex_state(root, fresh, store=store)
     return {
         "ok": True,
         "reset": True,
@@ -1292,8 +1452,34 @@ def reset_reflex_state(repo_root: Path | str) -> dict[str, Any]:
     }
 
 
-def _is_kill_switch_active_on_disk(root: Path) -> bool:
-    """Read ``.cns-local/kill_switch.json`` (or legacy ``.eos-local/kill_switch.json``) without mutating disk; fail-closed."""
+def _is_kill_switch_active_on_disk(
+    root: Path,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+) -> bool:
+    """Read ``.cns-local/kill_switch.json`` (or legacy ``.eos-local/kill_switch.json``) via Storage SPI; fail-closed."""
+    cs = _storage_spi()
+    if store is not None and not _is_posix_store(store):
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        for dir_name in (".cns-local", ".eos-local"):
+            ref = cs.ObjRef(
+                backend=caps.backend_id,
+                mount=mount_id,
+                logical_key=f"{dir_name}/kill_switch.json",
+            )
+            try:
+                raw_text = _spi_read_text(ref, repo_root=root, store=store, viewer=viewer)
+                data = json.loads(raw_text)
+            except (cs.ArtifactNotFoundError, FileNotFoundError):
+                continue
+            except Exception:  # noqa: BLE001 - fail closed on Locked/Redacted/corrupt
+                return True
+            if not isinstance(data, dict) or bool(data.get("active", False)):
+                return True
+        return False
+
     for dir_name in (".cns-local", ".eos-local"):
         local_dir = root / dir_name
         if local_dir.is_symlink():
@@ -1308,8 +1494,9 @@ def _is_kill_switch_active_on_disk(root: Path) -> bool:
         try:
             if not ks_path.resolve().is_relative_to(root):
                 return True
-            data = json.loads(ks_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            raw_text = _spi_read_text(ks_path, repo_root=root, store=store, viewer=viewer)
+            data = json.loads(raw_text)
+        except Exception:  # noqa: BLE001 - fail closed on Locked/Redacted/corrupt
             return True
         if not isinstance(data, dict):
             return True

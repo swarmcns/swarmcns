@@ -48,6 +48,111 @@ except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_config, cns_privacy, cns_secret_patterns, cns_security, cns_trust
 
 
+def _storage_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage`` (+ default ``git_plain`` factory)."""
+    try:
+        import cns_storage as _cs
+        import cns_storage_git as _csg  # noqa: F401
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as _cs  # type: ignore[no-redef]
+        from . import cns_storage_git as _csg  # type: ignore[no-redef,F401]
+    return _cs
+
+
+def _resolve_store_and_ref(
+    path_or_ref: Path | str | Any,
+    *,
+    repo_root: Path,
+    store: Any = None,
+    for_write: bool = False,
+) -> tuple[Any, Any]:
+    cs = _storage_spi()
+    if isinstance(path_or_ref, cs.ObjRef):
+        if store is not None:
+            return store, path_or_ref
+        reg = cs.StoreRegistry.for_repo(repo_root)
+        return reg.provider_for(path_or_ref), path_or_ref
+    p = Path(path_or_ref)
+    if store is not None:
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        backend_id = caps.backend_id
+        store_root = getattr(store, "mount_root", None) or getattr(store, "repo_root", None) or repo_root
+        if p.is_absolute():
+            try:
+                rel_posix = p.resolve().relative_to(Path(store_root).expanduser().resolve()).as_posix()
+            except ValueError:
+                rel_posix = p.as_posix().lstrip("/")
+        else:
+            rel_posix = p.as_posix().lstrip("/")
+        return store, cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel_posix)
+    reg = cs.StoreRegistry.for_repo(repo_root)
+    ref = reg.to_ref(p, repo_root=repo_root, for_write=for_write)
+    return reg.get_provider(ref.mount), ref
+
+
+def _spi_read_text(
+    path_or_ref: Path | str | Any,
+    *,
+    repo_root: Path,
+    store: Any = None,
+    viewer: Any = None,
+) -> str:
+    """Read artifact text fail-closed via ``ArtifactStoreProvider`` + ``unwrap_readable``."""
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    provider, ref = _resolve_store_and_ref(
+        path_or_ref, repo_root=repo_root, store=store, for_write=False
+    )
+    res = provider.read(ref, viewer=eff_viewer)
+    return cs.unwrap_readable(res).as_text()
+
+
+def _parse_front_matter_text(text: str) -> tuple[dict[str, Any], str]:
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}, text
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            raw_fm = "\n".join(lines[1:idx])
+            body = "\n".join(lines[idx + 1 :])
+            try:
+                loaded = cns_config.yaml_safe_load(raw_fm)
+            except yaml.YAMLError:
+                return {}, body
+            if isinstance(loaded, dict):
+                return {str(k): v for k, v in loaded.items()}, body
+            return {}, body
+    return {}, text
+
+
+def is_cross_mount_ref(raw: Any) -> bool:
+    """Return True iff ``raw`` is a ``cns://<backend>/<mount>/<logical_key>`` URI string."""
+    return isinstance(raw, str) and raw.startswith("cns://")
+
+
+def parse_cross_mount_ref(raw: str) -> dict[str, str]:
+    """Parse and validate a read-only cross-mount ``cns://<backend>/<mount>/<logical_key>`` ObjRef."""
+    if not isinstance(raw, str) or not raw:
+        raise CrossRepoError(f"Invalid cross-mount ObjRef {raw!r}: expected non-empty string")
+    if _has_control_or_whitespace(raw):
+        raise CrossRepoError(f"Invalid cross-mount ObjRef {raw!r}: whitespace or control characters disallowed")
+    if not raw.startswith("cns://"):
+        raise CrossRepoError(f"Invalid cross-mount ObjRef {raw!r}: must use 'cns://' scheme")
+    cs = _storage_spi()
+    try:
+        ref = cs.ObjRef.from_uri(raw)
+    except cs.InvalidObjRefError as exc:
+        raise CrossRepoError(f"Invalid cross-mount ObjRef {raw!r}: {exc}") from exc
+    return {
+        "raw": ref.uri,
+        "backend": ref.backend,
+        "mount": ref.mount,
+        "logical_key": ref.logical_key,
+        "uri": ref.uri,
+    }
+
+
 ET_ZONE = ZoneInfo("America/New_York")
 
 DEFAULT_CROSS_REPO_OPAQUE_STALL_HOURS: float = 24.0
@@ -331,8 +436,8 @@ def load_user_repo_registry(
             continue
 
         try:
-            raw_text = cand.read_text(encoding="utf-8")
-        except OSError as exc:
+            raw_text = _spi_read_text(cand, repo_root=cand.parent)
+        except Exception as exc:  # noqa: BLE001
             errors.append(f"Failed to read registry {cand}: {exc}")
             continue
 
@@ -539,29 +644,25 @@ def _parse_now_utc(now_utc: datetime | str | float | int | None) -> datetime:
     return parsed
 
 
-def _split_front_matter_readonly(path: Path) -> tuple[dict[str, Any], str]:
-    """Read YAML frontmatter and body from ``path`` without following symlinks."""
+def _split_front_matter_readonly(
+    path: Path,
+    *,
+    repo_root: Path | None = None,
+    store: Any = None,
+    viewer: Any = None,
+) -> tuple[dict[str, Any], str]:
+    """Read YAML frontmatter and body from ``path`` via ``ArtifactStoreProvider`` without following symlinks."""
+    cs = _storage_spi()
     if os.path.islink(str(path)) or path.is_symlink() or not path.is_file():
         return {}, ""
+    eff_root = repo_root if repo_root is not None else path.parent
     try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
+        text = _spi_read_text(path, repo_root=eff_root, store=store, viewer=viewer)
+    except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+        raise
+    except (OSError, cs.StorageError):
         return {}, ""
-    lines = text.splitlines()
-    if not lines or lines[0].strip() != "---":
-        return {}, text
-    for idx in range(1, len(lines)):
-        if lines[idx].strip() == "---":
-            raw_fm = "\n".join(lines[1:idx])
-            body = "\n".join(lines[idx + 1 :])
-            try:
-                loaded = cns_config.yaml_safe_load(raw_fm)
-            except yaml.YAMLError:
-                return {}, body
-            if isinstance(loaded, dict):
-                return {str(k): v for k, v in loaded.items()}, body
-            return {}, body
-    return {}, text
+    return _parse_front_matter_text(text)
 
 
 def _extract_last_history_ts(body: str) -> datetime | None:
@@ -628,7 +729,7 @@ def _extract_local_blocked_since(
 def _epic_id_for_dir(ep_dir: Path) -> str:
     ep_md = cns_config.resolve_epic_meta_dir(ep_dir) / "EPIC.md"
     if ep_md.is_file() and not ep_md.is_symlink():
-        fm, _ = _split_front_matter_readonly(ep_md)
+        fm, _ = _split_front_matter_readonly(ep_md, repo_root=ep_dir)
         raw_id = fm.get("id")
         if isinstance(raw_id, str) and raw_id.strip():
             return raw_id.strip()
@@ -747,7 +848,7 @@ def _find_card_in_repo_readonly(
                 return ep_dir, None, {}, "unreadable"
             if not res_card.is_relative_to(ep_dir.resolve()):
                 return ep_dir, None, {}, "path_escape"
-            fm, _ = _split_front_matter_readonly(direct)
+            fm, _ = _split_front_matter_readonly(direct, repo_root=root_res)
             return ep_dir, res_card, fm, ""
 
         for cf in sorted(work_dir.glob("*.md")):
@@ -759,7 +860,7 @@ def _find_card_in_repo_readonly(
                 continue
             if not res_card.is_relative_to(ep_dir.resolve()):
                 continue
-            fm, _ = _split_front_matter_readonly(cf)
+            fm, _ = _split_front_matter_readonly(cf, repo_root=root_res)
             if str(fm.get("id") or "").strip() == card_id:
                 return ep_dir, res_card, fm, ""
     return None, None, {}, "not_found"
@@ -956,6 +1057,191 @@ def _resolve_with_prepared_registry(
     }
 
 
+def resolve_cross_mount_dependency(
+    ref: str,
+    *,
+    local_repo_root: Path | str,
+    store_registry: Any = None,
+    viewer: Any = None,
+    now_utc: datetime | str | float | int | None = None,
+    stall_hours: float = DEFAULT_CROSS_REPO_OPAQUE_STALL_HOURS,
+    blocked_since: datetime | str | float | int | None = None,
+    local_card_meta: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve a read-only cross-mount ``cns://<backend>/<mount>/<logical_key>`` ObjRef link.
+
+    Honors ``ViewerContext`` clearance fail-closed: ``Locked`` and ``Redacted``
+    targets return strictly opaque metadata (``opaque=True``, ``foreign_title=None``,
+    ``foreign_path=None``) without leaking target content.
+    """
+    cs = _storage_spi()
+    parsed = parse_cross_mount_ref(ref)
+    obj_ref = cs.ObjRef.from_uri(parsed["uri"])
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    eff_stall = float(stall_hours)
+    now_dt = _parse_now_utc(now_utc)
+    blocked_dt = (
+        _parse_timestamp_utc(blocked_since)
+        if blocked_since is not None
+        else _extract_local_blocked_since(local_card_meta)
+    )
+    blocked_hours = (
+        max(0.0, (now_dt - blocked_dt).total_seconds() / 3600.0) if blocked_dt is not None else None
+    )
+    local_root = Path(local_repo_root).expanduser().resolve()
+    reg = store_registry if store_registry is not None else cs.StoreRegistry.for_repo(local_root)
+
+    try:
+        provider = reg.provider_for(obj_ref)
+    except Exception as exc:  # noqa: BLE001
+        escalate = bool(blocked_hours is not None and blocked_hours >= eff_stall)
+        return {
+            "ref": obj_ref.uri,
+            "ref_kind": "obj_ref",
+            "slug": obj_ref.mount,
+            "mount": obj_ref.mount,
+            "backend": obj_ref.backend,
+            "logical_key": obj_ref.logical_key,
+            "satisfied": False,
+            "opaque": True,
+            "reachable": False,
+            "security_ok": True,
+            "foreign_status": None,
+            "foreign_title": None,
+            "foreign_path": None,
+            "escalate_attention": escalate,
+            "escalation_kind": "cross_repo_opaque_stall" if escalate else None,
+            "blocked_hours": round(blocked_hours, 2) if blocked_hours is not None else None,
+            "stall_hours": eff_stall,
+            "reason": "mount_unreachable",
+            "error": str(exc),
+        }
+
+    try:
+        res = provider.read(obj_ref, viewer=eff_viewer)
+    except (cs.ArtifactNotFoundError, FileNotFoundError):
+        escalate = bool(blocked_hours is not None and blocked_hours >= eff_stall)
+        return {
+            "ref": obj_ref.uri,
+            "ref_kind": "obj_ref",
+            "slug": obj_ref.mount,
+            "mount": obj_ref.mount,
+            "backend": obj_ref.backend,
+            "logical_key": obj_ref.logical_key,
+            "satisfied": False,
+            "opaque": False,
+            "reachable": True,
+            "security_ok": True,
+            "foreign_status": None,
+            "foreign_title": None,
+            "foreign_path": None,
+            "escalate_attention": escalate,
+            "escalation_kind": "cross_repo_opaque_stall" if escalate else None,
+            "blocked_hours": round(blocked_hours, 2) if blocked_hours is not None else None,
+            "stall_hours": eff_stall,
+            "reason": "not_found",
+        }
+    except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+        escalate = bool(blocked_hours is not None and blocked_hours >= eff_stall)
+        return {
+            "ref": obj_ref.uri,
+            "ref_kind": "obj_ref",
+            "slug": obj_ref.mount,
+            "mount": obj_ref.mount,
+            "backend": obj_ref.backend,
+            "logical_key": obj_ref.logical_key,
+            "satisfied": False,
+            "opaque": True,
+            "reachable": True,
+            "security_ok": True,
+            "foreign_status": None,
+            "foreign_title": None,
+            "foreign_path": None,
+            "escalate_attention": escalate,
+            "escalation_kind": "cross_repo_opaque_stall" if escalate else None,
+            "blocked_hours": round(blocked_hours, 2) if blocked_hours is not None else None,
+            "stall_hours": eff_stall,
+            "reason": "opaque_scope_restricted",
+        }
+
+    if isinstance(res, (cs.Locked, cs.Redacted)):
+        escalate = bool(blocked_hours is not None and blocked_hours >= eff_stall)
+        return {
+            "ref": obj_ref.uri,
+            "ref_kind": "obj_ref",
+            "slug": obj_ref.mount,
+            "mount": obj_ref.mount,
+            "backend": obj_ref.backend,
+            "logical_key": obj_ref.logical_key,
+            "satisfied": False,
+            "opaque": True,
+            "reachable": True,
+            "security_ok": True,
+            "foreign_status": None,
+            "foreign_title": None,
+            "foreign_path": None,
+            "escalate_attention": escalate,
+            "escalation_kind": "cross_repo_opaque_stall" if escalate else None,
+            "blocked_hours": round(blocked_hours, 2) if blocked_hours is not None else None,
+            "stall_hours": eff_stall,
+            "reason": f"opaque_{res.read_state}",
+        }
+
+    readable = cs.unwrap_readable(res)
+    fm, _body = _parse_front_matter_text(readable.as_text())
+    status = str(fm.get("status") or "").strip().lower()
+    satisfied = status in CLOSED_SATISFIED_STATUSES
+    is_private = (
+        str(fm.get("visibility") or "").strip().lower() in ("private", "local_private")
+        or bool(fm.get("private", False))
+        or str(readable.scope_id) != cs.SCOPE_PUBLIC
+    )
+    if is_private and not eff_viewer.can_see(readable.scope_id):
+        escalate = bool(not satisfied and blocked_hours is not None and blocked_hours >= eff_stall)
+        return {
+            "ref": obj_ref.uri,
+            "ref_kind": "obj_ref",
+            "slug": obj_ref.mount,
+            "mount": obj_ref.mount,
+            "backend": obj_ref.backend,
+            "logical_key": obj_ref.logical_key,
+            "satisfied": satisfied,
+            "opaque": True,
+            "reachable": True,
+            "security_ok": True,
+            "foreign_status": None,
+            "foreign_title": None,
+            "foreign_path": None,
+            "escalate_attention": escalate,
+            "escalation_kind": "cross_repo_opaque_stall" if escalate else None,
+            "blocked_hours": round(blocked_hours, 2) if blocked_hours is not None else None,
+            "stall_hours": eff_stall,
+            "reason": "satisfied_opaque" if satisfied else "opaque_pending",
+        }
+
+    raw_title = str(fm.get("title") or "").strip() or None
+    return {
+        "ref": obj_ref.uri,
+        "ref_kind": "obj_ref",
+        "slug": obj_ref.mount,
+        "mount": obj_ref.mount,
+        "backend": obj_ref.backend,
+        "logical_key": obj_ref.logical_key,
+        "satisfied": satisfied,
+        "opaque": False,
+        "reachable": True,
+        "security_ok": True,
+        "foreign_status": status or None,
+        "foreign_title": raw_title,
+        "foreign_path": obj_ref.logical_key,
+        "escalate_attention": False,
+        "escalation_kind": None,
+        "blocked_hours": round(blocked_hours, 2) if blocked_hours is not None else None,
+        "stall_hours": eff_stall,
+        "reason": "satisfied" if satisfied else f"foreign_status_{status or 'unknown'}",
+    }
+
+
 def resolve_cross_repo_dependency(
     ref: str,
     *,
@@ -967,8 +1253,21 @@ def resolve_cross_repo_dependency(
     blocked_since: datetime | str | float | int | None = None,
     local_card_meta: Mapping[str, Any] | None = None,
     global_home: Path | None = None,
+    store_registry: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
-    """Resolve one ``depends_on_repo:`` reference strictly read-only and lock-free."""
+    """Resolve one ``depends_on_repo:`` reference (legacy slug or ``cns://`` ObjRef) strictly read-only and lock-free."""
+    if is_cross_mount_ref(ref):
+        return resolve_cross_mount_dependency(
+            ref,
+            local_repo_root=local_repo_root,
+            store_registry=store_registry,
+            viewer=viewer,
+            now_utc=now_utc,
+            stall_hours=stall_hours,
+            blocked_since=blocked_since,
+            local_card_meta=local_card_meta,
+        )
     _ = Path(local_repo_root).expanduser()
     reg_info = _coerce_registry_input(registry, global_home=global_home)
     now_dt = _parse_now_utc(now_utc)
@@ -1059,7 +1358,7 @@ def _load_repo_card_edges_readonly(
                 continue
             if not cf_res.is_relative_to(ep_dir.resolve()):
                 continue
-            fm, body = _split_front_matter_readonly(cf)
+            fm, body = _split_front_matter_readonly(cf, repo_root=root_res)
             if not fm:
                 continue
             if exclude_private:
@@ -1257,6 +1556,8 @@ def evaluate_repo_cross_links(
     max_depth: int = DEFAULT_MAX_CROSS_REPO_DEPTH,
     exclude_private: bool = False,
     global_home: Path | None = None,
+    store_registry: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Evaluate all ``depends_on_repo:`` links in ``repo_root`` lock-free and read-only.
 
@@ -1335,15 +1636,27 @@ def evaluate_repo_cross_links(
                 unmet_refs.append(str(raw_item))
                 continue
             try:
-                res = _resolve_with_prepared_registry(
-                    raw_item,
-                    reg_info=reg_info,
-                    verify_trust=verify_trust,
-                    now_dt=now_dt,
-                    stall_hours=eff_stall,
-                    blocked_since_dt=blocked_since_dt,
-                    trust_cache=trust_cache,
-                )
+                if is_cross_mount_ref(raw_item):
+                    res = resolve_cross_mount_dependency(
+                        raw_item,
+                        local_repo_root=local_root,
+                        store_registry=store_registry,
+                        viewer=viewer,
+                        now_utc=now_dt,
+                        stall_hours=eff_stall,
+                        blocked_since=blocked_since_dt,
+                        local_card_meta=meta,
+                    )
+                else:
+                    res = _resolve_with_prepared_registry(
+                        raw_item,
+                        reg_info=reg_info,
+                        verify_trust=verify_trust,
+                        now_dt=now_dt,
+                        stall_hours=eff_stall,
+                        blocked_since_dt=blocked_since_dt,
+                        trust_cache=trust_cache,
+                    )
             except CrossRepoError as exc:
                 errors.append(f"{eid}/{cid}: {exc}")
                 links.append(
@@ -1553,8 +1866,8 @@ def _read_yaml_mapping_or_list_readonly(
     if not resolved.is_file():
         return None, None
     try:
-        raw_text = resolved.read_text(encoding="utf-8")
-    except OSError as exc:
+        raw_text = _spi_read_text(resolved, repo_root=root_resolved)
+    except Exception as exc:  # noqa: BLE001
         return None, f"Failed to read {path}: {exc}"
     if not raw_text.strip():
         return {}, None
@@ -2234,9 +2547,12 @@ __all__ = [
     "detect_cross_repo_cycles",
     "evaluate_repo_cross_links",
     "format_related_repos_brief_section",
+    "is_cross_mount_ref",
     "load_related_repos_catalog",
     "load_user_repo_registry",
+    "parse_cross_mount_ref",
     "parse_cross_repo_ref",
+    "resolve_cross_mount_dependency",
     "resolve_cross_repo_dependency",
     "validate_related_repos_config",
 ]
