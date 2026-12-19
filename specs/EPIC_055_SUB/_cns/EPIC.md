@@ -1,7 +1,7 @@
 ---
 id: EPIC_055_SUB
 title: "Storage-Agnostic Multi-Backend CNS Substrate SPI"
-status: active
+status: complete
 scope: "Unify Git Markdown, companion Git repos, local SQLite, cloud DBs, and entry-point plugins behind one zero-overhead Storage, Lease, Recall, Privacy, and Validation SPI"
 supersedes: []
 superseded_by: []

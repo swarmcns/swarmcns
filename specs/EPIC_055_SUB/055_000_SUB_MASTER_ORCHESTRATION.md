@@ -2,7 +2,7 @@
 id: 055_000_SUB
 epic: EPIC_055_SUB
 title: "Storage-Agnostic Multi-Backend CNS Substrate SPI — Master Orchestration"
-status: planned
+status: complete
 created: "2026-12-18"
 work_sections:
   - "§1"

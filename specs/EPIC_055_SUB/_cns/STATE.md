@@ -1,6 +1,6 @@
 # Storage-Agnostic Multi-Backend CNS Substrate SPI: live state
 
-Last checkpoint: **2026-12-18 21:56 ET** (`_cns/` created). `epic.py checkpoint` rewrites this stamp with the current ET time after render and `validate --strict` succeed; history is in `LOG/`.
+Last checkpoint: **2026-12-18 21:59 ET** (`_cns/` created). `epic.py checkpoint` rewrites this stamp with the current ET time after render and `validate --strict` succeed; history is in `LOG/`.
 
 ## Read in this order
 
@@ -66,4 +66,4 @@ none
 
 ## Next dispatches and deploys
 
-- Ready now: `S1-01` (`G1-SPI-CORE`, critical path root -> unblocks `S1-02` & `S1-03` in parallel -> `S1-04`).
+- Complete — all `17/17` cards done (`S1-01`–`S4-03` + `BUG-01`), Cold Cross-Model `@verifier` PASS across Stages 1–4 (`0 P0 / 0 P1 / 0 P2`), local commits held on `main` per `push_policy: no_push` awaiting Project Owner approval for push / Release Playbook Gate 6.
