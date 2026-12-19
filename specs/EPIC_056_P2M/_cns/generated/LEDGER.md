@@ -8,16 +8,16 @@
 
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| S1 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
+| S1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 2 |
 | S2 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
 | S3 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **6** | **0** | **0** | **0** | **0** | **0** | **0** | **6** |
+| **Total** | **4** | **0** | **0** | **2** | **0** | **0** | **0** | **6** |
 
 ## Spec coverage
 
 | Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
 |---|---|---|---|---|
-| 056_000_P2M_MASTER_ORCHESTRATION | 056_000_P2M_MASTER_ORCHESTRATION: 0 of 6 done | 6 of 6 | — | S1-01, S1-02, S2-01, S2-02, S2-03, S3-01 |
+| 056_000_P2M_MASTER_ORCHESTRATION | 056_000_P2M_MASTER_ORCHESTRATION: 2 of 6 done | 6 of 6 | — | S1-01, S1-02, S2-01, S2-02, S2-03, S3-01 |
 
 ## Cards
 
@@ -25,8 +25,8 @@
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S1-01](../work/S1-01.md) | Migrate Intake, Routing, Bulk, Review, Human-Wait, and Trigger Modules to Storage SPI | todo | — | — | — | G1-WORKFLOW-PARITY | — |
-| [S1-02](../work/S1-02.md) | Migrate Blueprints, Hygiene, Shipped GC, Self-Housekeeping, and Digests to Storage SPI | todo | — | — | — | G1-WORKFLOW-PARITY | — |
+| [S1-01](../work/S1-01.md) | Migrate Intake, Routing, Bulk, Review, Human-Wait, and Trigger Modules to Storage SPI | done | — | — | — | G1-WORKFLOW-PARITY | — |
+| [S1-02](../work/S1-02.md) | Migrate Blueprints, Hygiene, Shipped GC, Self-Housekeeping, and Digests to Storage SPI | done | — | — | — | G1-WORKFLOW-PARITY | — |
 
 ### S2
 

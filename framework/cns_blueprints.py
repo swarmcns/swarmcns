@@ -19,7 +19,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from _atomic import atomic_write_text
+import time
 import cns_config
 try:
     import cns_privacy
@@ -162,6 +162,64 @@ def _iter_template_roots(repo_root: Path | None = None) -> list[tuple[str, Path]
     return roots
 
 
+def _storage_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage`` (+ default ``git_plain`` factory)."""
+    try:
+        import cns_storage as _cs
+        import cns_storage_git as _csg  # noqa: F401
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as _cs  # type: ignore[no-redef]
+        from . import cns_storage_git as _csg  # type: ignore[no-redef,F401]
+    return _cs
+
+
+def _resolve_store_and_ref(
+    path: Path,
+    *,
+    root_dir: Path,
+    store: Any = None,
+    for_write: bool = False,
+) -> tuple[Any, Any]:
+    cs = _storage_spi()
+    base_res = Path(root_dir).expanduser().resolve()
+    if store is not None:
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        backend_id = caps.backend_id
+        store_root = (
+            getattr(store, "mount_root", None)
+            or getattr(store, "repo_root", None)
+            or base_res
+        )
+        raw_p = Path(path)
+        if raw_p.is_absolute():
+            try:
+                rel_posix = raw_p.resolve().relative_to(Path(store_root).expanduser().resolve()).as_posix()
+            except ValueError:
+                rel_posix = raw_p.as_posix().lstrip("/")
+        else:
+            rel_posix = raw_p.as_posix().lstrip("/")
+        return store, cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel_posix)
+    reg = cs.StoreRegistry.for_repo(base_res)
+    ref = reg.to_ref(path, repo_root=base_res, for_write=for_write)
+    return reg.get_provider(ref.mount), ref
+
+
+def _read_text_spi(
+    path: Path,
+    *,
+    root_dir: Path,
+    store: Any = None,
+    viewer: Any = None,
+) -> str:
+    """Read UTF-8 text via ArtifactStoreProvider with fail-closed 3-state handling."""
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    eff_store, ref = _resolve_store_and_ref(path, root_dir=root_dir, store=store, for_write=False)
+    res = eff_store.read(ref, viewer=eff_viewer)
+    return cs.unwrap_readable(res).as_text()
+
+
 def _load_yaml_file(path: Path, *, root_dir: Path) -> dict[str, Any]:
     if path.is_symlink():
         raise BlueprintError(f"Refusing to load symlinked template file {path}")
@@ -169,7 +227,7 @@ def _load_yaml_file(path: Path, *, root_dir: Path) -> dict[str, Any]:
     if not resolved.is_relative_to(root_dir.resolve()):
         raise BlueprintError(f"Template path {path} escapes template root {root_dir}")
     try:
-        loaded = cns_config.yaml_safe_load(resolved.read_text(encoding="utf-8"))
+        loaded = cns_config.yaml_safe_load(_read_text_spi(resolved, root_dir=root_dir))
     except Exception as exc:
         raise BlueprintError(f"Failed to parse YAML template {path.name}: {exc}") from exc
     if not isinstance(loaded, dict):
@@ -621,7 +679,7 @@ def enable_persona_template(
         tpl_path = Path(str(tpl.get("_path") or ""))
         if not tpl_path.is_file() or tpl_path.is_symlink():
             raise BlueprintError(f"Refusing invalid or symlinked persona template path for {slug!r}")
-        raw_text = tpl_path.read_text(encoding="utf-8")
+        raw_text = _read_text_spi(tpl_path, root_dir=tpl_path.parent)
         scan = cns_skills.scan_skill_content(raw_text, repo_root=rr)
         if not scan.get("clean"):
             findings = "; ".join(scan.get("findings") or ["trap_scan_failed"])
@@ -677,7 +735,7 @@ def enable_persona_template(
 
     existing_cfg: dict[str, Any] = {}
     if cfg_path.is_file():
-        loaded = cns_config.yaml_safe_load(cfg_path.read_text(encoding="utf-8"))
+        loaded = cns_config.yaml_safe_load(_read_text_spi(cfg_path, root_dir=rr))
         if isinstance(loaded, dict):
             existing_cfg = loaded
     raw_personas = existing_cfg.get("personas")
@@ -743,7 +801,7 @@ def _scan_repo_yaml_if_applicable(
         file_path = Path(str(raw_path))
         if file_path.is_symlink() or not file_path.is_file():
             raise BlueprintError(f"Refusing invalid or symlinked {kind_label} path {file_path}")
-        raw_text = file_path.read_text(encoding="utf-8")
+        raw_text = _read_text_spi(file_path, root_dir=file_path.parent)
         scan = cns_skills.scan_skill_content(raw_text, repo_root=repo_root)
         if not scan.get("clean"):
             findings = "; ".join(scan.get("findings") or ["trap_scan_failed"])
@@ -847,7 +905,7 @@ def enable_team(
     tpl_path = Path(str(team_data.get("_path") or ""))
     if not tpl_path.is_file() or tpl_path.is_symlink():
         raise BlueprintError(f"Refusing invalid or symlinked team template path for {clean_slug!r}")
-    raw_text = tpl_path.read_text(encoding="utf-8")
+    raw_text = _read_text_spi(tpl_path, root_dir=tpl_path.parent)
     scan = cns_skills.scan_skill_content(raw_text, repo_root=rr)
     if not scan.get("clean"):
         findings = "; ".join(scan.get("findings") or ["trap_scan_failed"])
@@ -1033,7 +1091,7 @@ def load_default_constitution() -> dict[str, Any]:
         raise BlueprintError("Default EOS AI Constitution YAML must declare layer: '0.5'")
     if yaml_data.get("immutable_to_agents") is not True:
         raise BlueprintError("Default EOS AI Constitution YAML must declare immutable_to_agents: true")
-    md_text = md_path.resolve().read_text(encoding="utf-8")
+    md_text = _read_text_spi(md_path.resolve(), root_dir=cdir)
     canonical_payload = json.dumps(
         {"yaml": yaml_data, "markdown": md_text.replace("\r\n", "\n")},
         sort_keys=True,
@@ -1568,6 +1626,49 @@ def _collect_persona_status(
     return missing, enabled_list, warnings
 
 
+def _epic_rel_posix(epic: Any, repo_root: Path) -> str:
+    ep_root = Path(epic.root)
+    rr = Path(repo_root).expanduser().resolve()
+    try:
+        return ep_root.expanduser().resolve().relative_to(rr).as_posix()
+    except ValueError:
+        return ep_root.as_posix().strip("/")
+
+
+def _existing_card_ids_spi(
+    epic: Any,
+    epic_mod: Any,
+    *,
+    repo_root: Path,
+    store: Any = None,
+    viewer: Any = None,
+) -> set[str]:
+    if store is not None and not store.capabilities().posix_path_backed:
+        cs = _storage_spi()
+        eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+        ep_rel = _epic_rel_posix(epic, repo_root)
+        ids: set[str] = set()
+        for meta_name in ("_cns", "_eos"):
+            prefix = f"{ep_rel}/{meta_name}/work" if ep_rel else f"{meta_name}/work"
+            for entry in store.list_refs(prefix, viewer=eff_viewer, recursive=False):
+                lkey = entry.ref.logical_key
+                if lkey.endswith(".md"):
+                    ids.add(Path(lkey).stem)
+        return ids
+    existing_cards, _ = epic_mod.load_cards(epic)
+    return set(existing_cards.keys())
+
+
+def _card_scope_from_meta(parsed_fm: dict[str, Any]) -> str:
+    cs = _storage_spi()
+    raw_vis = str(parsed_fm.get("visibility") or "").strip().lower()
+    if raw_vis == "local_private" or parsed_fm.get("private") is True:
+        return cs.SCOPE_LOCAL_PRIVATE
+    if raw_vis in ("repo_private", "private"):
+        return cs.SCOPE_REPO_PRIVATE
+    return cs.SCOPE_PUBLIC
+
+
 def _write_plan_atomically(
     epic: Any,
     epic_mod: Any,
@@ -1578,17 +1679,37 @@ def _write_plan_atomically(
     kind_label: str,
     enable_personas: bool,
     recommended_personas: Sequence[str] | None = None,
+    store: Any = None,
+    lease_provider: Any = None,
+    viewer: Any = None,
 ) -> tuple[list[dict[str, Any]], list[str], list[str]]:
-    """Stage, validate, atomically write cards under ``epic_lock``, and resolve personas outside lock."""
+    """Stage, validate, atomically write cards via Storage SPI under mutex, and resolve personas outside lock."""
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
     today = epic_mod.today_et()
     eff_cfg = epic_mod._effective_repo_config(repo_root)
     local_handle = str(cns_config.resolve_local_identity(repo_root, eff_cfg).get("handle") or "").strip() or None
-    written_paths: list[Path] = []
-    with epic_mod.epic_lock(epic):
-        existing_cards, _ = epic_mod.load_cards(epic)
-        plan = plan_fn(set(existing_cards.keys()))
+    is_non_posix = store is not None and not store.capabilities().posix_path_backed
+    if store is not None:
+        eff_store = store
+    else:
+        eff_store = cs.StoreRegistry.for_repo(repo_root).get_provider(cs.DEFAULT_MOUNT)
 
-        staged: list[tuple[Path, str, dict[str, Any]]] = []
+    if lease_provider is not None:
+        mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        lock_ctx = lease_provider.acquire_mutex(mount_id, "epic", key=str(epic.root), shared=False)
+    else:
+        lock_ctx = epic_mod.epic_lock(epic)
+
+    written_refs: list[tuple[Any, str, str]] = []
+    ep_rel = _epic_rel_posix(epic, repo_root)
+    with lock_ctx:
+        existing_ids = _existing_card_ids_spi(
+            epic, epic_mod, repo_root=repo_root, store=store, viewer=eff_viewer
+        )
+        plan = plan_fn(existing_ids)
+
+        staged: list[tuple[Path, Any, str, dict[str, Any], str]] = []
         for c in plan:
             meta = _build_plan_card_meta(c, today=today, local_handle=local_handle)
 
@@ -1600,8 +1721,17 @@ def _write_plan_atomically(
                 key_facts=c["key_facts"],
             )
             dest = epic.work / f"{c['id']}.md"
-            if dest.exists():
-                raise BlueprintError(f"Card file {dest.name} already exists")
+            if is_non_posix:
+                mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
+                backend_id = eff_store.capabilities().backend_id
+                rel_key = f"{ep_rel}/_cns/work/{c['id']}.md" if ep_rel else f"_cns/work/{c['id']}.md"
+                dest_ref = cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel_key)
+                if eff_store.stat(dest_ref, viewer=eff_viewer) is not None:
+                    raise BlueprintError(f"Card file {dest.name} already exists")
+            else:
+                _, dest_ref = _resolve_store_and_ref(dest, root_dir=repo_root, store=store, for_write=True)
+                if dest.exists():
+                    raise BlueprintError(f"Card file {dest.name} already exists")
             fm_text, parsed_body, _body_line = epic_mod.split_front_matter(md_text)
             parsed_fm = cns_config.yaml_safe_load(fm_text or "") or {}
             probe_card = epic_mod.Card(path=dest, meta=parsed_fm, body=parsed_body)
@@ -1627,22 +1757,38 @@ def _write_plan_atomically(
                         "hits": priv06_hits,
                     },
                 )
-            staged.append((dest, md_text, c))
+            card_scope = _card_scope_from_meta(parsed_fm)
+            staged.append((dest, dest_ref, md_text, c, card_scope))
 
-        epic.work.mkdir(parents=True, exist_ok=True)
+        if not is_non_posix:
+            epic.work.mkdir(parents=True, exist_ok=True)
         try:
-            for dest, md_text, _c in staged:
-                atomic_write_text(dest, md_text, encoding="utf-8")
-                written_paths.append(dest)
+            for dest, dest_ref, md_text, c, card_scope in staged:
+                wr = eff_store.write_cas(
+                    dest_ref,
+                    md_text,
+                    expected_version=cs.CREATE_IF_ABSENT,
+                    scope_id=card_scope,
+                )
+                written_refs.append((wr.ref, wr.version_token, c["id"]))
         except BaseException:
-            for p in written_paths:
+            stamp = time.time_ns()
+            for idx, (wref, wver, cid) in enumerate(written_refs):
                 try:
-                    p.unlink()
-                except OSError:
+                    trash_key = f".cns-local/rollback_trash/{stamp}_{idx}_{cid}.md"
+                    trash_ref = wref.with_logical_key(trash_key)
+                    eff_store.transition_bucket(
+                        wref,
+                        trash_ref,
+                        None,
+                        expected_src_version=wver,
+                        scope_id=cs.SCOPE_LOCAL_PRIVATE,
+                    )
+                except Exception:
                     pass
             raise
 
-    applied_plan = [c for _d, _t, c in staged]
+    applied_plan = [c for _d, _r, _t, c, _s in staged]
     _missing, enabled_personas_list, warnings = _collect_persona_status(
         applied_plan,
         repo_root=repo_root,
@@ -1654,10 +1800,11 @@ def _write_plan_atomically(
         recommended_personas=recommended_personas,
     )
 
-    try:
-        epic_mod.render_epic(epic)
-    except Exception:
-        pass
+    if not is_non_posix:
+        try:
+            epic_mod.render_epic(epic)
+        except Exception:
+            pass
 
     return applied_plan, enabled_personas_list, warnings
 
@@ -1695,7 +1842,7 @@ def _plan_stream_presets(
 
     shared_doc: dict[str, Any] = {}
     if shared_cfg.is_file():
-        loaded_shared = cns_config.yaml_safe_load(shared_cfg.read_text(encoding="utf-8"))
+        loaded_shared = cns_config.yaml_safe_load(_read_text_spi(shared_cfg, root_dir=rr))
         if loaded_shared is not None:
             if not isinstance(loaded_shared, dict):
                 raise BlueprintError(f"Repo config {shared_cfg} must be a YAML mapping")
@@ -1703,7 +1850,7 @@ def _plan_stream_presets(
 
     local_doc: dict[str, Any] = {}
     if local_cfg.is_file():
-        loaded_local = cns_config.yaml_safe_load(local_cfg.read_text(encoding="utf-8"))
+        loaded_local = cns_config.yaml_safe_load(_read_text_spi(local_cfg, root_dir=rr))
         if loaded_local is not None:
             if not isinstance(loaded_local, dict):
                 raise BlueprintError(f"Local streams config {local_cfg} must be a YAML mapping")
@@ -1721,7 +1868,7 @@ def _plan_stream_presets(
         if lf.is_symlink():
             raise BlueprintError(f"Refusing symlinked local streams config: {lf}")
         if lf.is_file():
-            loaded_lf = cns_config.yaml_safe_load(lf.read_text(encoding="utf-8"))
+            loaded_lf = cns_config.yaml_safe_load(_read_text_spi(lf, root_dir=rr))
             if isinstance(loaded_lf, dict) and isinstance(loaded_lf.get("streams"), list):
                 for entry in loaded_lf["streams"]:
                     if isinstance(entry, dict) and entry.get("id"):
@@ -1840,6 +1987,9 @@ def apply_blueprint(
     dry_run: bool = False,
     enable_personas: bool = False,
     apply_streams: bool = False,
+    store: Any = None,
+    lease_provider: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Validate and atomically apply a loop blueprint to ``epic`` under a single ``epic_lock``."""
     repo_root = epic.repo_root or epic.root
@@ -2021,8 +2171,10 @@ def apply_blueprint(
         return list(planned_specs)
 
     if dry_run:
-        existing_cards, _ = epic_mod.load_cards(epic)
-        plan = _plan_cards(set(existing_cards.keys()))
+        existing_ids_dry = _existing_card_ids_spi(
+            epic, epic_mod, repo_root=repo_root, store=store, viewer=viewer
+        )
+        plan = _plan_cards(existing_ids_dry)
         _check_plan_privacy(plan, repo_root=repo_root, epic=epic, kind_label="blueprint", epic_mod=epic_mod)
         eff_cfg_dry = epic_mod._effective_repo_config(repo_root)
         missing_dry, _enabled_dry, warnings_dry = _collect_persona_status(
@@ -2060,6 +2212,9 @@ def apply_blueprint(
         kind_label="blueprint",
         enable_personas=enable_personas,
         recommended_personas=bp.get("recommended_personas"),
+        store=store,
+        lease_provider=lease_provider,
+        viewer=viewer,
     )
 
     out_res: dict[str, Any] = {
@@ -2415,6 +2570,8 @@ def plan_workflow(
     epic: Any | None = None,
     epic_mod: Any | None = None,
     team: str | None = None,
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Expand a composable workflow DAG in memory without writing files."""
     if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 0:
@@ -2457,8 +2614,9 @@ def plan_workflow(
 
     existing_ids: set[str] = set()
     if epic is not None and epic_mod is not None:
-        existing_cards, _ = epic_mod.load_cards(epic)
-        existing_ids = set(existing_cards.keys())
+        existing_ids = _existing_card_ids_spi(
+            epic, epic_mod, repo_root=eff_repo_root or epic.root, store=store, viewer=viewer
+        )
 
     configured_prefix = _resolve_epic_card_id_prefix(epic, eff_repo_root)
     root_vars = _resolve_variables(root_wf, variables, apply_topic_fallback=True)
@@ -3064,6 +3222,9 @@ def apply_workflow(
     enable_personas: bool = False,
     max_depth: int = DEFAULT_MAX_WORKFLOW_DEPTH,
     team: str | None = None,
+    store: Any = None,
+    lease_provider: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Expand and atomically apply a composable workflow DAG to ``epic`` under ``epic_lock``."""
     repo_root = epic.repo_root or epic.root
@@ -3075,6 +3236,8 @@ def apply_workflow(
         epic=epic,
         epic_mod=epic_mod,
         team=team,
+        store=store,
+        viewer=viewer,
     )
     root_slug = preview["workflow"]
 
@@ -3125,6 +3288,8 @@ def apply_workflow(
             epic=epic,
             epic_mod=epic_mod,
             team=team,
+            store=store,
+            viewer=viewer,
         )
         return locked_plan["cards"]
 
@@ -3136,6 +3301,9 @@ def apply_workflow(
         source_name=root_slug,
         kind_label="workflow",
         enable_personas=enable_personas,
+        store=store,
+        lease_provider=lease_provider,
+        viewer=viewer,
     )
     var_warnings = [w for w in (preview.get("warnings") or []) if w.startswith("Unknown workflow variable")]
     merged_warnings = list(dict.fromkeys([*var_warnings, *warnings]))

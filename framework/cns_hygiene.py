@@ -90,6 +90,17 @@ _GHERKIN_THEN_RE = re.compile(r"^\s*(?:[-*]|\d+\.)?\s*(?:\*\*|__)?then\b", re.IG
 _NON_CODE_ADMIN_STAGES: frozenset[str] = frozenset({"DEC", "INB", "KFL", "COND", "X", "Z", "D"})
 
 
+def _storage_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage`` (+ default ``git_plain`` factory)."""
+    try:
+        import cns_storage as _cs
+        import cns_storage_git as _csg  # noqa: F401
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as _cs  # type: ignore[no-redef]
+        from . import cns_storage_git as _csg  # type: ignore[no-redef,F401]
+    return _cs
+
+
 def _resolve_epic_mod(epic_mod: Any | None = None) -> Any:
     return cns_backlog._resolve_epic_mod(epic_mod)
 
@@ -708,6 +719,106 @@ def _filter_promotion_report(
     }
 
 
+def _discover_epics_and_cards_non_posix(
+    store: Any,
+    *,
+    root: Path,
+    em: Any,
+    viewer: Any,
+    show_private: bool,
+    policy: dict[str, Any],
+    configured_streams: list[dict[str, Any]],
+) -> tuple[list[Any], dict[str, dict[str, Any]], dict[str, str]]:
+    """Discover epics and cards from a non-POSIX ArtifactStoreProvider (e.g. sqlite_local)."""
+    cs = _storage_spi()
+    entries = store.list_refs("", viewer=viewer, recursive=True)
+    epic_meta_refs: dict[str, tuple[str, Any]] = {}
+    card_refs_by_epic: dict[str, list[tuple[str, Any]]] = {}
+
+    for entry in entries:
+        key = entry.ref.logical_key
+        parts = key.split("/")
+        if len(parts) >= 2 and parts[-1] == "EPIC.md" and parts[-2] in ("_cns", "_eos"):
+            ep_rel = "/".join(parts[:-2])
+            if not ep_rel:
+                continue
+            # Prefer canonical _cns over legacy _eos if both exist
+            prev = epic_meta_refs.get(ep_rel)
+            if prev is None or (prev[0] == "_eos" and parts[-2] == "_cns"):
+                epic_meta_refs[ep_rel] = (parts[-2], entry.ref)
+        elif len(parts) >= 3 and parts[-2] == "work" and parts[-3] in ("_cns", "_eos") and parts[-1].endswith(".md"):
+            ep_rel = "/".join(parts[:-3])
+            if not ep_rel:
+                continue
+            card_refs_by_epic.setdefault(ep_rel, []).append((parts[-3], entry.ref))
+
+    epics: list[Any] = []
+    cards_by_ep_name: dict[str, dict[str, Any]] = {}
+    status_by_ep_name: dict[str, str] = {}
+
+    for ep_rel in sorted(epic_meta_refs):
+        meta_dir_name, epic_ref = epic_meta_refs[ep_rel]
+        ep_res = store.read(epic_ref, viewer=viewer)
+        if not isinstance(ep_res, cs.Readable):
+            # Fail-closed: skip Locked/Redacted epics when viewer lacks clearance (never coerce to "")
+            if not show_private:
+                continue
+            cs.unwrap_readable(ep_res)
+        ep_text = ep_res.as_text()
+        ep_fm_text, _ep_body, _ = em.split_front_matter(ep_text)
+        ep_fm = cns_config.yaml_safe_load(ep_fm_text or "") if ep_fm_text else {}
+        if not isinstance(ep_fm, dict):
+            ep_fm = {}
+        ep_root = root / ep_rel
+        ep_name = ep_root.name
+
+        class _SpiEpic:
+            def __init__(self, r: Path, n: str, st: str, fm: dict[str, Any], rel: str, md: str) -> None:
+                self.root = r
+                self.name = n
+                self.status = st
+                self.meta = fm
+                self.rel = rel
+                self.meta_dir_name = md
+
+            def display(self, p: Path) -> str:
+                try:
+                    return Path(p).resolve().relative_to(root).as_posix()
+                except (ValueError, OSError):
+                    return Path(p).as_posix()
+
+        ep_obj = _SpiEpic(
+            ep_root,
+            ep_name,
+            str(ep_fm.get("status") or "").strip().lower(),
+            ep_fm,
+            ep_rel,
+            meta_dir_name,
+        )
+        ep_cards: dict[str, Any] = {}
+        for _md_name, cref in sorted(card_refs_by_epic.get(ep_rel, ()), key=lambda item: item[1].logical_key):
+            c_res = store.read(cref, viewer=viewer)
+            if not isinstance(c_res, cs.Readable):
+                if not show_private:
+                    continue
+                cs.unwrap_readable(c_res)
+            c_text = c_res.as_text()
+            fm_text, body, _ = em.split_front_matter(c_text)
+            c_fm = cns_config.yaml_safe_load(fm_text or "") if fm_text else {}
+            if not isinstance(c_fm, dict):
+                continue
+            card_path = root / cref.logical_key
+            card = em.Card(path=card_path, meta=c_fm, body=body)
+            cid = str(getattr(card, "id", "") or Path(cref.logical_key).stem).strip()
+            if cid:
+                ep_cards[cid] = card
+        epics.append(ep_obj)
+        cards_by_ep_name[ep_name] = ep_cards
+        status_by_ep_name[ep_name] = ep_obj.status
+
+    return epics, cards_by_ep_name, status_by_ep_name
+
+
 def audit_backlog_hygiene(
     repo_root: Path | str,
     *,
@@ -719,6 +830,8 @@ def audit_backlog_hygiene(
     include_private: bool = False,
     today: date | None = None,
     epic_mod: Any | None = None,
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Run deterministic, zero-network, read-only backlog hygiene audit across ``repo_root``."""
     if isinstance(stale_days, bool) or not isinstance(stale_days, int) or stale_days < 0:
@@ -732,22 +845,43 @@ def audit_backlog_hygiene(
             f"duplicate_threshold must be between 0.0 and 1.0, got {duplicate_threshold!r}"
         )
 
+    cs = _storage_spi()
     em = _resolve_epic_mod(epic_mod)
     root = Path(repo_root).expanduser().resolve()
     eff_today = today if today is not None else em.now_et().date()
     show_private = bool(include_private) and (not bool(exclude_private))
+    if viewer is None:
+        eff_viewer = cs.ViewerContext.from_exclude_private(not show_private)
+    else:
+        eff_viewer = viewer
+        if not show_private:
+            eff_viewer = eff_viewer.restrict(frozenset({cs.SCOPE_PUBLIC}))
 
     # Resolve live privacy policy BEFORE loading or tokenizing any cards.
     policy = cns_privacy.load_privacy_policy(root)
     configured_streams = cns_privacy._load_all_configured_streams(root)
 
-    all_epics = _discover_epics_for_hygiene(
-        root,
-        em,
-        include_private_dirs=show_private,
-        policy=policy,
-        configured_streams=configured_streams,
-    )
+    is_non_posix = store is not None and not store.capabilities().posix_path_backed
+    non_posix_cards_by_epic: dict[str, dict[str, Any]] = {}
+    non_posix_status_by_epic: dict[str, str] = {}
+    if is_non_posix:
+        all_epics, non_posix_cards_by_epic, non_posix_status_by_epic = _discover_epics_and_cards_non_posix(
+            store,
+            root=root,
+            em=em,
+            viewer=eff_viewer,
+            show_private=show_private,
+            policy=policy,
+            configured_streams=configured_streams,
+        )
+    else:
+        all_epics = _discover_epics_for_hygiene(
+            root,
+            em,
+            include_private_dirs=show_private,
+            policy=policy,
+            configured_streams=configured_streams,
+        )
 
     public_epics: list[Any] = []
     private_epics: list[Any] = []
@@ -769,7 +903,12 @@ def audit_backlog_hygiene(
             continue
 
         matches_filter = (not epic_filter) or _epic_matches_filter(ep, root, epic_filter)
-        cards, _load_errs = em.load_cards(ep)
+        if is_non_posix:
+            cards = non_posix_cards_by_epic.get(ep.name) or {}
+            ep_status_val = non_posix_status_by_epic.get(ep.name, "")
+        else:
+            cards, _load_errs = em.load_cards(ep)
+            ep_status_val = cns_backlog._read_epic_status(ep, em)
         pub_cards: dict[str, Any] = {}
         priv_cards: dict[str, Any] = {}
 
@@ -791,24 +930,34 @@ def audit_backlog_hygiene(
         if not ep_is_priv:
             public_dep_cards_by_epic[ep.name] = pub_cards
             if matches_filter:
-                epic_status_by_name[ep.name] = cns_backlog._read_epic_status(ep, em)
+                epic_status_by_name[ep.name] = ep_status_val
                 public_epics.append(ep)
                 public_cards_by_epic[ep.name] = pub_cards
         if show_private and (ep_is_priv or priv_cards):
             private_dep_cards_by_epic[ep.name] = priv_cards
             if matches_filter:
-                epic_status_by_name[ep.name] = cns_backlog._read_epic_status(ep, em)
+                epic_status_by_name[ep.name] = ep_status_val
                 private_epics.append(ep)
                 private_cards_by_epic[ep.name] = priv_cards
 
     # Delegate promotion/overlap reconciliation strictly within public partition first
-    pub_promo_raw = cns_backlog.audit_backlog_reconciliation(
-        root,
-        strict=False,
-        include_shipped_overlap=True,
-        exclude_private=True,
-        epic_mod=em,
-    )
+    if is_non_posix:
+        pub_promo_raw: dict[str, Any] = {
+            "ok": True,
+            "verdict": "ok",
+            "hard_errors": [],
+            "stale_watchlist": [],
+            "shipped_overlap": [],
+            "reconciliation_mode": "non_posix_skipped",
+        }
+    else:
+        pub_promo_raw = cns_backlog.audit_backlog_reconciliation(
+            root,
+            strict=False,
+            include_shipped_overlap=True,
+            exclude_private=True,
+            epic_mod=em,
+        )
     pub_epic_names = {ep.name for ep in public_epics} if epic_filter else None
     promotion_summary = _filter_promotion_report(pub_promo_raw, selected_epic_names=pub_epic_names)
 

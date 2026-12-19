@@ -20,15 +20,56 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
-try:
-    import fcntl as _fcntl
-except ImportError:  # pragma: no cover - non-POSIX fallback
-    _fcntl = None  # type: ignore[assignment]
+def _storage_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage`` (+ default ``git_plain`` factory)."""
+    try:
+        import cns_storage as _cs
+        import cns_storage_git as _csg  # noqa: F401
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as _cs  # type: ignore[no-redef]
+        from . import cns_storage_git as _csg  # type: ignore[no-redef,F401]
+    return _cs
 
-try:
-    from _atomic import atomic_write_json
-except ImportError:  # pragma: no cover - package-relative fallback
-    from ._atomic import atomic_write_json
+
+def _leases_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage_leases``."""
+    try:
+        import cns_storage_leases as _csl
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage_leases as _csl  # type: ignore[no-redef]
+    return _csl
+
+
+def _resolve_store_and_ref(
+    path_or_ref: Path | Any,
+    *,
+    root: Path,
+    store: Any = None,
+    for_write: bool = False,
+) -> tuple[Any, Any]:
+    cs = _storage_spi()
+    if isinstance(path_or_ref, cs.ObjRef):
+        if store is not None:
+            return store, path_or_ref
+        reg = cs.StoreRegistry.for_repo(root)
+        return reg.provider_for(path_or_ref), path_or_ref
+    p = Path(path_or_ref)
+    if store is not None:
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        backend_id = caps.backend_id
+        store_root = getattr(store, "mount_root", None) or getattr(store, "repo_root", None) or root
+        if p.is_absolute():
+            try:
+                rel_posix = p.resolve().relative_to(Path(store_root).expanduser().resolve()).as_posix()
+            except ValueError:
+                rel_posix = p.as_posix().lstrip("/")
+        else:
+            rel_posix = p.as_posix().lstrip("/")
+        return store, cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel_posix)
+    reg = cs.StoreRegistry.for_repo(root)
+    ref = reg.to_ref(p, repo_root=root, for_write=for_write)
+    return reg.get_provider(ref.mount), ref
 
 try:
     import cns_board
@@ -209,11 +250,13 @@ def evaluate_housekeep_action_gate(
 # ---------------------------------------------------------------------------
 
 
-def _resolve_repo_root(repo_root: Path | str) -> Path:
+def _resolve_repo_root(repo_root: Path | str, *, store: Any = None) -> Path:
     raw = Path(repo_root).expanduser()
     if raw.is_symlink():
         raise HousekeepSecurityError(f"Refusing symlinked repo_root: {raw}")
     root = raw.resolve()
+    if store is not None and not store.capabilities().supports_git_history:
+        return root
     try:
         return Path(cns_board.resolve_primary_repo_root(root)).resolve()
     except Exception:
@@ -249,40 +292,44 @@ def housekeep_state_path(repo_root: Path | str) -> Path:
 
 
 @contextlib.contextmanager
-def housekeep_lock(repo_root: Path | str) -> Iterator[Path]:
-    """Acquire exclusive advisory ``flock`` on ``.cns-local/housekeep.lock`` (never nested with other locks)."""
-    root = _resolve_repo_root(repo_root)
+def housekeep_lock(
+    repo_root: Path | str,
+    *,
+    lease_provider: Any = None,
+    mount_id: str | None = None,
+    _store: Any = None,
+) -> Iterator[Path]:
+    """Acquire exclusive housekeeping mutex via ``LeaseProvider`` (never nested with other locks)."""
+    cs = _storage_spi()
+    root = _resolve_repo_root(repo_root, store=_store)
+    is_non_posix_lp = (
+        lease_provider is not None
+        and not bool(getattr(lease_provider.capabilities(), "lock_kind", "os_lockfile") == "os_lockfile")
+    )
     local_dir = _local_state_dir(root)
-    local_dir.mkdir(parents=True, exist_ok=True)
-    if os.name != "nt":
-        try:
-            os.chmod(local_dir, 0o700)
-        except OSError:
-            pass
     lock_path = local_dir / "housekeep.lock"
-    if lock_path.is_symlink():
-        raise HousekeepSecurityError(f"Refusing symlinked housekeep.lock: {lock_path}")
-    resolved_dir = local_dir.resolve()
-    if lock_path.exists():
-        if not lock_path.resolve().is_relative_to(resolved_dir):
-            raise HousekeepSecurityError(f"housekeep.lock escapes local state directory: {lock_path}")
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(lock_path), flags, 0o600)
-    try:
+    if not is_non_posix_lp:
+        local_dir.mkdir(parents=True, exist_ok=True)
         if os.name != "nt":
             try:
-                os.fchmod(fd, 0o600)
+                os.chmod(local_dir, 0o700)
             except OSError:
                 pass
-        if _fcntl is not None:
-            _fcntl.flock(fd, _fcntl.LOCK_EX)
-        try:
-            yield lock_path
-        finally:
-            if _fcntl is not None:
-                _fcntl.flock(fd, _fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
+        if lock_path.is_symlink():
+            raise HousekeepSecurityError(f"Refusing symlinked housekeep.lock: {lock_path}")
+        resolved_dir = local_dir.resolve()
+        if lock_path.exists():
+            if not lock_path.resolve().is_relative_to(resolved_dir):
+                raise HousekeepSecurityError(f"housekeep.lock escapes local state directory: {lock_path}")
+
+    eff_mount = mount_id or str(getattr(lease_provider, "mount_id", None) or cs.DEFAULT_MOUNT)
+    if lease_provider is not None:
+        eff_lp = lease_provider
+    else:
+        csl = _leases_spi()
+        eff_lp = csl.GitPlainLeaseProvider(root, mount_id=eff_mount)
+    with eff_lp.acquire_mutex(eff_mount, "guard", key="housekeep", shared=False):
+        yield lock_path
 
 
 def _default_housekeep_state() -> dict[str, Any]:
@@ -307,18 +354,55 @@ def _assert_safe_state_file(root: Path, state_path: Path) -> None:
             raise HousekeepSecurityError(f"housekeep_state.json resolves outside repo_root: {state_path}")
 
 
-def _read_housekeep_state_unlocked(root: Path) -> dict[str, Any]:
-    local_dir = _local_state_dir(root)
-    state_path = local_dir / "housekeep_state.json"
-    _assert_safe_state_file(root, state_path)
+def _read_housekeep_state_unlocked(
+    root: Path,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+) -> dict[str, Any]:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    is_non_posix = store is not None and not store.capabilities().posix_path_backed
     state = _default_housekeep_state()
-    if not state_path.exists():
-        return state
-    try:
-        raw = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        state["corrupt_state_error"] = str(exc)
-        return state
+    if is_non_posix:
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        ref = cs.ObjRef(
+            backend=store.capabilities().backend_id,
+            mount=mount_id,
+            logical_key=".cns-local/housekeep_state.json",
+        )
+        try:
+            res = store.read(ref, viewer=eff_viewer)
+        except cs.ArtifactNotFoundError:
+            return state
+        readable = cs.unwrap_readable(res)
+        try:
+            raw = json.loads(readable.as_text())
+        except json.JSONDecodeError as exc:
+            state["corrupt_state_error"] = str(exc)
+            return state
+    else:
+        local_dir = _local_state_dir(root)
+        state_path = local_dir / "housekeep_state.json"
+        _assert_safe_state_file(root, state_path)
+        if not state_path.exists():
+            return state
+        eff_store, ref = _resolve_store_and_ref(state_path, root=root, store=store, for_write=False)
+        try:
+            res = eff_store.read(ref, viewer=eff_viewer)
+        except cs.ArtifactNotFoundError:
+            return state
+        except (OSError, cs.StorageError) as exc:
+            if isinstance(exc, (cs.ArtifactLockedError, cs.ArtifactRedactedError)):
+                raise
+            state["corrupt_state_error"] = str(exc)
+            return state
+        readable = cs.unwrap_readable(res)
+        try:
+            raw = json.loads(readable.as_text())
+        except json.JSONDecodeError as exc:
+            state["corrupt_state_error"] = str(exc)
+            return state
     if not isinstance(raw, dict):
         state["corrupt_state_error"] = f"Expected JSON object, got {type(raw).__name__}"
         return state
@@ -337,11 +421,14 @@ def _read_housekeep_state_unlocked(root: Path) -> dict[str, Any]:
     return state
 
 
-def _write_housekeep_state_unlocked(root: Path, state: Mapping[str, Any]) -> Path:
-    local_dir = _local_state_dir(root)
-    local_dir.mkdir(parents=True, exist_ok=True)
-    state_path = local_dir / "housekeep_state.json"
-    _assert_safe_state_file(root, state_path)
+def _write_housekeep_state_unlocked(
+    root: Path,
+    state: Mapping[str, Any],
+    *,
+    store: Any = None,
+) -> Path:
+    cs = _storage_spi()
+    is_non_posix = store is not None and not store.capabilities().posix_path_backed
     payload = {
         "schema_version": 1,
         "last_run_epoch": state.get("last_run_epoch"),
@@ -351,7 +438,36 @@ def _write_housekeep_state_unlocked(root: Path, state: Mapping[str, Any]) -> Pat
         "last_summary": dict(state.get("last_summary") or {}),
         "recent_runs": list(state.get("recent_runs") or [])[-MAX_RECENT_RUNS:],
     }
-    return atomic_write_json(state_path, payload, mode=0o600)
+    serialized = json.dumps(payload, indent=2, sort_keys=False) + "\n"
+    if is_non_posix:
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        ref = cs.ObjRef(
+            backend=store.capabilities().backend_id,
+            mount=mount_id,
+            logical_key=".cns-local/housekeep_state.json",
+        )
+        store.write_cas(
+            ref,
+            serialized,
+            expected_version=cs.UNCONDITIONAL,
+            scope_id=cs.SCOPE_LOCAL_PRIVATE,
+            mode=0o600,
+        )
+        return root / ".cns-local" / "housekeep_state.json"
+
+    local_dir = _local_state_dir(root)
+    local_dir.mkdir(parents=True, exist_ok=True)
+    state_path = local_dir / "housekeep_state.json"
+    _assert_safe_state_file(root, state_path)
+    eff_store, ref = _resolve_store_and_ref(state_path, root=root, store=store, for_write=True)
+    eff_store.write_cas(
+        ref,
+        serialized,
+        expected_version=cs.UNCONDITIONAL,
+        scope_id=cs.SCOPE_LOCAL_PRIVATE,
+        mode=0o600,
+    )
+    return state_path
 
 
 # ---------------------------------------------------------------------------
@@ -565,7 +681,9 @@ def _collect_open_housekeep_fingerprints(
     exclude_private: bool,
     viewer: Any = None,
     scopes: Any = None,
+    store: Any = None,
 ) -> set[str]:
+    cs = _storage_spi()
     cns_gc = _import_sibling("cns_gc")
     cns_intake = _import_sibling("cns_intake")
     cns_recall = _import_sibling("cns_recall")
@@ -576,6 +694,35 @@ def _collect_open_housekeep_fingerprints(
         requested_scopes=scopes,
         default_exclude_private=bool(exclude_private),
     )
+
+    if store is not None and not store.capabilities().posix_path_backed:
+        for entry in store.list_refs("", viewer=eff_viewer, recursive=True):
+            lkey = entry.ref.logical_key
+            if not lkey.endswith(".md"):
+                continue
+            parts = lkey.split("/")
+            if not (len(parts) >= 3 and parts[-2] == "work" and parts[-3] in ("_cns", "_eos")):
+                continue
+            res = store.read(entry.ref, viewer=eff_viewer)
+            if not isinstance(res, cs.Readable):
+                continue
+            text = res.as_text()
+            parsed = cns_gc._split_yaml_frontmatter(text)
+            if parsed is not None:
+                meta, _, _ = parsed
+                status = str(meta.get("status") or "").strip().lower()
+                if status in _CLOSED_CARD_STATUSES:
+                    continue
+                for k in ("housekeep_fingerprint", "source_ref"):
+                    val = str(meta.get(k) or "").strip()
+                    if val.startswith("hk:"):
+                        seen.add(val)
+                for tag in meta.get("tags") or ():
+                    tval = str(tag).strip()
+                    if tval.startswith("hk:"):
+                        seen.add(tval)
+            seen.update(_extract_fingerprints_from_text(text))
+        return seen
 
     # 1. Indexed open cards via cns_recall
     try:
@@ -599,8 +746,12 @@ def _collect_open_housekeep_fingerprints(
                     cp = root / cp
                 if cp.is_file() and not cp.is_symlink():
                     try:
-                        seen.update(_extract_fingerprints_from_text(cp.read_text(encoding="utf-8", errors="replace")))
-                    except OSError:
+                        eff_s, cref = _resolve_store_and_ref(cp, root=root, store=store, for_write=False)
+                        cres = eff_s.read(cref, viewer=eff_viewer)
+                        if isinstance(cres, cs.Readable):
+                            raw_bytes = cres.as_bytes()
+                            seen.update(_extract_fingerprints_from_text(raw_bytes.decode("utf-8", errors="replace")))
+                    except (OSError, cs.StorageError):
                         pass
     except Exception:
         pass
@@ -621,6 +772,9 @@ def _collect_open_housekeep_fingerprints(
         if extra_inbox.is_dir() and not extra_inbox.is_symlink() and extra_inbox not in candidate_dirs:
             candidate_dirs.append(extra_inbox)
 
+    # Internal dedup scan of triage_inbox / open cards extracts only hk:* fingerprints (never card text/titles).
+    # Pass caller's viewer straight through whenever an explicit store is supplied so Locked/Redacted fails closed.
+    dedup_viewer = eff_viewer if store is not None else cs.ViewerContext.local_cli()
     for ep_dir in candidate_dirs:
         if ep_dir.is_symlink() or not ep_dir.is_dir():
             continue
@@ -632,8 +786,12 @@ def _collect_open_housekeep_fingerprints(
                 if cf.is_symlink() or not cf.is_file():
                     continue
                 try:
-                    text = cf.read_text(encoding="utf-8", errors="replace")
-                except OSError:
+                    eff_s, cref = _resolve_store_and_ref(cf, root=root, store=store, for_write=False)
+                    cres = eff_s.read(cref, viewer=dedup_viewer)
+                    if not isinstance(cres, cs.Readable):
+                        continue
+                    text = cres.as_bytes().decode("utf-8", errors="replace")
+                except (OSError, cs.StorageError):
                     continue
                 parsed = cns_gc._split_yaml_frontmatter(text)
                 if parsed is not None:
@@ -695,10 +853,13 @@ def run_housekeep(
     scopes: Any = None,
     now_epoch: float | None = None,
     _hk_cfg: dict[str, Any] | None = None,
+    store: Any = None,
+    lease_provider: Any = None,
 ) -> dict[str, Any]:
     """Run SwarmCNS self-housekeeping (defaults to safe non-mutating report mode)."""
-    root = _resolve_repo_root(repo_root)
+    root = _resolve_repo_root(repo_root, store=store)
     cns_storage = _import_sibling("cns_storage")
+    is_non_posix = store is not None and not store.capabilities().posix_path_backed
     if viewer is None:
         eff_viewer = cns_storage.ViewerContext.from_exclude_private(bool(exclude_private))
     else:
@@ -743,7 +904,10 @@ def run_housekeep(
     eff_respect_cooldown = bool(respect_cooldown) or is_auto
 
     # Step 1: Fast cooldown / periodic interval pre-check (read-only unlocked read — never creates .cns-local/housekeep.lock!)
-    state = _read_housekeep_state_unlocked(root)
+    # Internal runner metadata (.cns-local/housekeep_state.json) holds only timestamps/counts (zero private card content).
+    # Pass caller's viewer straight through whenever an explicit store is supplied so Locked/Redacted fails closed.
+    state_viewer = eff_viewer if store is not None else cns_storage.ViewerContext.local_cli()
+    state = _read_housekeep_state_unlocked(root, store=store, viewer=state_viewer)
 
     last_run_epoch = state.get("last_run_epoch")
     last_periodic_epoch = state.get("last_periodic_epoch")
@@ -828,7 +992,7 @@ def run_housekeep(
     cns_doctor = _import_sibling("cns_doctor")
     cns_intake = _import_sibling("cns_intake")
     streams_mod = _import_sibling("streams")
-    repo_sig = cns_recall._compute_corpus_stat_signature(root)
+    repo_sig = "non_posix_mount" if is_non_posix else cns_recall._compute_corpus_stat_signature(root)
     if is_auto and isinstance(last_repo_sig, str) and last_repo_sig == repo_sig:
         return {
             "ok": True,
@@ -863,8 +1027,33 @@ def run_housekeep(
         }
 
     # Step 3: Live safety breakers (kill-switch & board pause) outside housekeep_lock
-    ks_state = cns_board.get_kill_switch_state(root)
-    ctrl_state = cns_board.get_control_state(root)
+    if is_non_posix:
+        mount_id_brk = str(getattr(store, "mount_id", None) or cns_storage.DEFAULT_MOUNT)
+        backend_id_brk = store.capabilities().backend_id
+        brk_viewer = cns_storage.ViewerContext.local_cli()
+        ks_state: dict[str, Any] = {}
+        ctrl_state: dict[str, Any] = {}
+        for lkey, tgt in ((".cns-board/kill_switch.json", "ks"), (".cns-board/control.json", "ctrl")):
+            bref = cns_storage.ObjRef(backend=backend_id_brk, mount=mount_id_brk, logical_key=lkey)
+            try:
+                bres = store.read(bref, viewer=brk_viewer)
+                parsed_b = json.loads(cns_storage.unwrap_readable(bres).as_text())
+                if isinstance(parsed_b, dict):
+                    if tgt == "ks":
+                        ks_state = parsed_b
+                    else:
+                        ctrl_state = parsed_b
+            except cns_storage.ArtifactNotFoundError:
+                pass
+            except json.JSONDecodeError:
+                # Fail closed if breaker state exists but is corrupt
+                if tgt == "ks":
+                    ks_state = {"active": True}
+                else:
+                    ctrl_state = {"paused": True}
+    else:
+        ks_state = cns_board.get_kill_switch_state(root)
+        ctrl_state = cns_board.get_control_state(root)
     kill_switch_active = bool(ks_state.get("active", False))
     board_paused = bool(ctrl_state.get("paused", False))
 
@@ -885,7 +1074,12 @@ def run_housekeep(
     # Tier 1: Deterministic Auto-Do (close_shipped, prune_stale_board, warm_indexes)
     # -----------------------------------------------------------------------
     if bool(t1_cfg.get("close_shipped")) and clean_trigger != "post_gc":
-        drift_scan = cns_gc.scan_shipped_drift(root, include_private=not exclude_private)
+        drift_scan = cns_gc.scan_shipped_drift(
+            root,
+            include_private=not exclude_private,
+            store=store,
+            viewer=eff_viewer,
+        )
         drift_items = list(drift_scan.get("items") or [])
         if drift_items:
             verdict = evaluate_housekeep_action_gate(
@@ -915,7 +1109,14 @@ def run_housekeep(
                 ],
             }
             if verdict == "execute_auto_do":
-                gc_res = cns_gc.run_shipped_gc(root, apply=True, include_private=not exclude_private)
+                gc_res = cns_gc.run_shipped_gc(
+                    root,
+                    apply=True,
+                    include_private=not exclude_private,
+                    store=store,
+                    lease_provider=lease_provider,
+                    viewer=eff_viewer,
+                )
                 act_rec["applied"] = True
                 act_rec["applied_count"] = int(gc_res.get("applied_count") or len(gc_res.get("applied") or []))
                 act_rec["checkpointed_epics"] = list(gc_res.get("checkpointed_epics") or [])
@@ -966,7 +1167,7 @@ def run_housekeep(
                 applied_count += 1
             tier1_actions.append(act_rec)
 
-    if bool(t1_cfg.get("warm_indexes")):
+    if bool(t1_cfg.get("warm_indexes")) and not is_non_posix:
         idx_probe = _probe_indexes_need_warm(root, repo_sig)
         if idx_probe.get("needed"):
             verdict = evaluate_housekeep_action_gate(
@@ -1002,14 +1203,18 @@ def run_housekeep(
     # -----------------------------------------------------------------------
     # Tier 2 & Tier 3 Detectors (Reuse cns_doctor + streams.scan_repo_stale_evidence)
     # -----------------------------------------------------------------------
-    doc_report = cns_doctor.run_doctor(
-        root,
-        include_global=True,
-        check_epics=True,
-        fix=False,
-    )
-    doc_findings = list(doc_report.get("findings") or [])
-    priv_card_uids, priv_cards_by_epic = _collect_private_card_scope(root) if exclude_private else (set(), {})
+    if is_non_posix:
+        doc_findings = []
+        priv_card_uids, priv_cards_by_epic = set(), {}
+    else:
+        doc_report = cns_doctor.run_doctor(
+            root,
+            include_global=True,
+            check_epics=True,
+            fix=False,
+        )
+        doc_findings = list(doc_report.get("findings") or [])
+        priv_card_uids, priv_cards_by_epic = _collect_private_card_scope(root) if exclude_private else (set(), {})
 
     # Tier 2: DOC-06 forgotten_cards
     if bool(t2_cfg.get("forgotten_cards")):
@@ -1141,7 +1346,7 @@ def run_housekeep(
                 )
 
     # Tier 2: stale_receipts
-    if bool(t2_cfg.get("stale_receipts")):
+    if bool(t2_cfg.get("stale_receipts")) and not is_non_posix:
         try:
             stale_items = streams_mod.scan_repo_stale_evidence(
                 root,
@@ -1187,6 +1392,7 @@ def run_housekeep(
         root,
         exclude_private=bool(exclude_private),
         viewer=eff_viewer,
+        store=store,
     )
     max_cards = int(hk_cfg["max_auto_cards_per_run"])
     tier2_evaluated: list[dict[str, Any]] = []
@@ -1331,14 +1537,18 @@ def run_housekeep(
 
     # Persist state only when mutating or on an executed automatic trigger
     if bool(apply) or is_auto:
-        final_repo_sig = cns_recall._compute_corpus_stat_signature(root) if applied_count > 0 else repo_sig
+        final_repo_sig = (
+            "non_posix_mount"
+            if is_non_posix
+            else (cns_recall._compute_corpus_stat_signature(root) if applied_count > 0 else repo_sig)
+        )
         run_rec = {
             "timestamp": datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "epoch": now_ts,
             **summary,
         }
-        with housekeep_lock(root):
-            cur_state = _read_housekeep_state_unlocked(root)
+        with housekeep_lock(root, lease_provider=lease_provider, _store=store):
+            cur_state = _read_housekeep_state_unlocked(root, store=store, viewer=state_viewer)
             cur_state["last_run_epoch"] = now_ts
             cur_state["last_trigger"] = clean_trigger
             if (
@@ -1352,7 +1562,7 @@ def run_housekeep(
             recent = list(cur_state.get("recent_runs") or [])
             recent.append(run_rec)
             cur_state["recent_runs"] = recent[-MAX_RECENT_RUNS:]
-            _write_housekeep_state_unlocked(root, cur_state)
+            _write_housekeep_state_unlocked(root, cur_state, store=store)
 
     return {
         "ok": len(errors) == 0,
@@ -1421,11 +1631,16 @@ def maybe_run_trigger(
     )
 
 
-def get_housekeep_status(repo_root: Path | str) -> dict[str, Any]:
+def get_housekeep_status(
+    repo_root: Path | str,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+) -> dict[str, Any]:
     """Return housekeeping configuration, cooldown state, and recent run summary (read-only, zero disk writes)."""
-    root = _resolve_repo_root(repo_root)
+    root = _resolve_repo_root(repo_root, store=store)
     hk_cfg = cns_config.load_housekeeping_config(root)
-    state = _read_housekeep_state_unlocked(root)
+    state = _read_housekeep_state_unlocked(root, store=store, viewer=viewer)
     last_run = state.get("last_run_epoch")
     cooldown_rem = 0
     if isinstance(last_run, (int, float)):

@@ -23,10 +23,82 @@ import subprocess
 import time
 from typing import Any, Mapping
 
-try:
-    from _atomic import atomic_write_text
-except ImportError:  # pragma: no cover - package-relative fallback
-    from ._atomic import atomic_write_text  # type: ignore[no-redef]
+def _storage_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage`` (+ default ``git_plain`` factory)."""
+    try:
+        import cns_storage as _cs
+        import cns_storage_git as _csg  # noqa: F401
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as _cs  # type: ignore[no-redef]
+        from . import cns_storage_git as _csg  # type: ignore[no-redef,F401]
+    return _cs
+
+
+def _resolve_store_and_ref(
+    path_or_ref: Path | Any,
+    *,
+    repo_root: Path,
+    store: Any = None,
+    for_write: bool = False,
+) -> tuple[Any, Any]:
+    cs = _storage_spi()
+    if isinstance(path_or_ref, cs.ObjRef):
+        if store is not None:
+            return store, path_or_ref
+        reg = cs.StoreRegistry.for_repo(repo_root)
+        return reg.provider_for(path_or_ref), path_or_ref
+    p = Path(path_or_ref)
+    if store is not None:
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        backend_id = caps.backend_id
+        store_root = getattr(store, "mount_root", None) or getattr(store, "repo_root", None) or repo_root
+        if p.is_absolute():
+            try:
+                rel_posix = p.resolve().relative_to(Path(store_root).expanduser().resolve()).as_posix()
+            except ValueError:
+                rel_posix = p.as_posix().lstrip("/")
+        else:
+            rel_posix = p.as_posix().lstrip("/")
+        return store, cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel_posix)
+    reg = cs.StoreRegistry.for_repo(repo_root)
+    ref = reg.to_ref(p, repo_root=repo_root, for_write=for_write)
+    return reg.get_provider(ref.mount), ref
+
+
+def _store_supports_git(repo_root: Path, store: Any = None) -> bool:
+    if store is not None and not store.capabilities().supports_git_history:
+        return False
+    return (repo_root / ".git").exists()
+
+
+def _read_text_spi(
+    path_or_ref: Path | Any,
+    *,
+    repo_root: Path,
+    store: Any = None,
+    viewer: Any = None,
+    errors: str = "strict",
+) -> str:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    eff_store, ref = _resolve_store_and_ref(path_or_ref, repo_root=repo_root, store=store, for_write=False)
+    res = eff_store.read(ref, viewer=eff_viewer)
+    readable = cs.unwrap_readable(res)
+    if errors == "strict":
+        return readable.as_text()
+    return readable.as_bytes().decode("utf-8", errors=errors)
+
+
+def _is_non_posix_store(store: Any = None) -> bool:
+    return store is not None and not store.capabilities().posix_path_backed
+
+
+def _format_source_id_spi(resolved_root: Path, label: str, *, store: Any = None) -> str:
+    if not _store_supports_git(resolved_root, store):
+        mount_id = str(getattr(store, "mount_id", None) or "local") if store is not None else "local"
+        return f"{resolved_root.name}:{mount_id}:{label}"
+    return cns_config.format_source_id(resolved_root, label)
 
 try:
     import cns_config
@@ -159,13 +231,7 @@ def _parse_iso_or_date_epoch(raw: Any) -> float | None:
     return None
 
 
-def _parse_markdown_front_matter(path: Path) -> tuple[dict[str, Any], str]:
-    if not path.is_file() or path.is_symlink():
-        return {}, ""
-    try:
-        raw = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return {}, ""
+def _parse_markdown_front_matter_text(raw: str) -> tuple[dict[str, Any], str]:
     lines = raw.splitlines()
     if not lines or lines[0].strip() != "---":
         return {}, raw
@@ -180,7 +246,42 @@ def _parse_markdown_front_matter(path: Path) -> tuple[dict[str, Any], str]:
     return {}, raw
 
 
-def _collect_private_stream_prefixes(repo_root: Path) -> tuple[set[str], tuple[str, ...]]:
+def _parse_markdown_front_matter(
+    path: Path | Any,
+    *,
+    repo_root: Path | None = None,
+    store: Any = None,
+    viewer: Any = None,
+) -> tuple[dict[str, Any], str]:
+    cs = _storage_spi()
+    if isinstance(path, cs.ObjRef):
+        eff_root = repo_root if repo_root is not None else Path.cwd()
+        try:
+            raw = _read_text_spi(path, repo_root=eff_root, store=store, viewer=viewer, errors="replace")
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+            raise
+        except (OSError, cs.StorageError):
+            return {}, ""
+        return _parse_markdown_front_matter_text(raw)
+    if not path.is_file() or path.is_symlink():
+        return {}, ""
+    eff_root = repo_root if repo_root is not None else path.parent
+    try:
+        raw = _read_text_spi(path, repo_root=eff_root, store=store, viewer=viewer, errors="replace")
+    except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+        raise
+    except (OSError, cs.StorageError):
+        return {}, ""
+    return _parse_markdown_front_matter_text(raw)
+
+
+def _collect_private_stream_prefixes(
+    repo_root: Path,
+    *,
+    store: Any = None,
+    viewer: Any = None,
+) -> tuple[set[str], tuple[str, ...]]:
+    cs = _storage_spi()
     private_stream_ids: set[str] = set()
     private_prefixes: list[str] = list(_PRIVATE_PATH_PREFIXES)
 
@@ -212,20 +313,41 @@ def _collect_private_stream_prefixes(repo_root: Path) -> tuple[set[str], tuple[s
     if isinstance(cfg, Mapping):
         _ingest_streams(cfg.get("streams"), default_private=False)
 
-    for cand in (
-        repo_root / "cns" / "cns_local_streams.yaml",
-        repo_root / "eos" / "cns_local_streams.yaml",
-        repo_root / "framework" / "cns_local_streams.yaml",
-        repo_root / ".cns-local" / "cns_local_streams.yaml",
-        repo_root / ".eos-local" / "cns_local_streams.yaml",
-    ):
-        if cand.is_file() and not cand.is_symlink():
+    rel_cands = (
+        "cns/cns_local_streams.yaml",
+        "eos/cns_local_streams.yaml",
+        "framework/cns_local_streams.yaml",
+        ".cns-local/cns_local_streams.yaml",
+        ".eos-local/cns_local_streams.yaml",
+    )
+    if _is_non_posix_store(store):
+        eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        backend_id = store.capabilities().backend_id
+        for rel in rel_cands:
+            ref = cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel)
             try:
-                doc = cns_config.yaml_safe_load(cand.read_text(encoding="utf-8", errors="replace"))
+                raw_text = _read_text_spi(ref, repo_root=repo_root, store=store, viewer=eff_viewer, errors="replace")
+                doc = cns_config.yaml_safe_load(raw_text)
+            except (cs.ArtifactNotFoundError, cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                doc = None
             except Exception:
                 doc = None
             if isinstance(doc, Mapping):
                 _ingest_streams(doc.get("streams"), default_private=True)
+    else:
+        for rel in rel_cands:
+            cand = repo_root / rel
+            if cand.is_file() and not cand.is_symlink():
+                try:
+                    raw_text = _read_text_spi(cand, repo_root=repo_root, store=store, viewer=viewer, errors="replace")
+                    doc = cns_config.yaml_safe_load(raw_text)
+                except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                    doc = None
+                except Exception:
+                    doc = None
+                if isinstance(doc, Mapping):
+                    _ingest_streams(doc.get("streams"), default_private=True)
 
     return private_stream_ids, tuple(private_prefixes)
 
@@ -247,12 +369,48 @@ def _discover_epics(
     *,
     exclude_private: bool,
     private_prefixes: tuple[str, ...],
+    store: Any = None,
+    viewer: Any = None,
 ) -> tuple[list[Path], set[str]]:
     """Return ``(included_epic_dirs, private_epic_ids)``."""
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.from_exclude_private(exclude_private)
     included: list[Path] = []
     private_epic_ids: set[str] = set()
     seen_epics: set[Path] = set()
     skip_dirs = {".git", ".pytest_cache", "__pycache__", "node_modules", ".venv", "venv", ".cns-site", ".cns-board", ".eos-site", ".eos-board"}
+
+    if _is_non_posix_store(store):
+        epic_meta_refs: dict[str, tuple[str, Any]] = {}
+        for entry in store.list_refs("", viewer=eff_viewer, recursive=True):
+            parts = entry.ref.logical_key.split("/")
+            if len(parts) >= 2 and parts[-1] == "EPIC.md" and parts[-2] in ("_cns", "_eos"):
+                ep_rel = "/".join(parts[:-2])
+                if not ep_rel:
+                    continue
+                prev = epic_meta_refs.get(ep_rel)
+                if prev is None or (prev[0] == "_eos" and parts[-2] == "_cns"):
+                    epic_meta_refs[ep_rel] = (parts[-2], entry.ref)
+        for ep_rel in sorted(epic_meta_refs):
+            _md_name, epic_ref = epic_meta_refs[ep_rel]
+            epic_dir = repo_root / ep_rel
+            is_priv = _is_private_rel_path(ep_rel, private_prefixes)
+            if not is_priv:
+                try:
+                    ep_fm, _ = _parse_markdown_front_matter(epic_ref, repo_root=repo_root, store=store, viewer=eff_viewer)
+                except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                    if exclude_private:
+                        private_epic_ids.add(epic_dir.name)
+                        continue
+                    raise
+                if bool(ep_fm.get("private")) or str(ep_fm.get("visibility") or "").strip().lower() in _PRIVATE_VISIBILITIES:
+                    is_priv = True
+            if is_priv:
+                private_epic_ids.add(epic_dir.name)
+                if exclude_private:
+                    continue
+            included.append(epic_dir)
+        return included, private_epic_ids
 
     for meta_name in ("_cns", "_eos"):
       for cns_dir in sorted(repo_root.rglob(meta_name)):
@@ -287,7 +445,13 @@ def _discover_epics(
             except (OSError, ValueError, RuntimeError):
                 is_priv = True
         if not is_priv:
-            ep_fm, _ = _parse_markdown_front_matter(epic_md)
+            try:
+                ep_fm, _ = _parse_markdown_front_matter(epic_md, repo_root=repo_root, store=store, viewer=eff_viewer)
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                if exclude_private:
+                    private_epic_ids.add(epic_dir.name)
+                    continue
+                raise
             if bool(ep_fm.get("private")) or str(ep_fm.get("visibility") or "").strip().lower() in _PRIVATE_VISIBILITIES:
                 is_priv = True
 
@@ -326,23 +490,55 @@ def _collect_completed_cards_and_prior_attempts(
     cutoff_epoch: float,
     exclude_private: bool,
     private_stream_ids: set[str],
+    store: Any = None,
+    viewer: Any = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[str]]:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.from_exclude_private(exclude_private)
     completed_cards: list[dict[str, Any]] = []
     card_lessons: list[dict[str, Any]] = []
     private_card_uids: set[str] = set()
+    is_non_posix = _is_non_posix_store(store)
 
     for epic_dir in epic_dirs:
-        work_dir = cns_config.resolve_epic_meta_dir(epic_dir) / "work"
-        if not work_dir.is_dir() or work_dir.is_symlink():
-            continue
         epic_id = epic_dir.name
-        for card_file in sorted(work_dir.glob("*.md")):
-            if card_file.is_symlink() or not card_file.is_file():
+        if is_non_posix:
+            try:
+                ep_rel = epic_dir.relative_to(repo_root).as_posix()
+            except ValueError:
+                ep_rel = epic_dir.as_posix().strip("/")
+            card_items: list[tuple[Any, str]] = []
+            for meta_name in ("_cns", "_eos"):
+                prefix = f"{ep_rel}/{meta_name}/work" if ep_rel else f"{meta_name}/work"
+                entries = store.list_refs(prefix, viewer=eff_viewer, recursive=False)
+                if entries:
+                    card_items = [
+                        (e.ref, Path(e.ref.logical_key).stem)
+                        for e in entries
+                        if e.ref.logical_key.endswith(".md")
+                    ]
+                    break
+        else:
+            work_dir = cns_config.resolve_epic_meta_dir(epic_dir) / "work"
+            if not work_dir.is_dir() or work_dir.is_symlink():
                 continue
-            fm, body = _parse_markdown_front_matter(card_file)
+            card_items = [
+                (cf, cf.stem)
+                for cf in sorted(work_dir.glob("*.md"))
+                if not cf.is_symlink() and cf.is_file()
+            ]
+        for card_target, card_stem in card_items:
+            try:
+                fm, body = _parse_markdown_front_matter(
+                    card_target, repo_root=repo_root, store=store, viewer=eff_viewer
+                )
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                if exclude_private:
+                    continue
+                raise
             if not fm:
                 continue
-            card_id = str(fm.get("id") or card_file.stem).strip()
+            card_id = str(fm.get("id") or card_stem).strip()
             card_uid = f"{epic_id}/{card_id}"
             if _is_card_private(fm, private_stream_ids=private_stream_ids):
                 private_card_uids.add(card_uid)
@@ -393,16 +589,48 @@ def _collect_recent_decisions(
     epic_dirs: list[Path],
     *,
     cutoff_epoch: float,
+    repo_root: Path | None = None,
+    store: Any = None,
+    viewer: Any = None,
 ) -> list[dict[str, Any]]:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    is_non_posix = _is_non_posix_store(store)
     decisions: list[dict[str, Any]] = []
     for epic_dir in epic_dirs:
-        dec_file = cns_config.resolve_epic_meta_dir(epic_dir) / "DECISIONS.md"
-        if not dec_file.is_file() or dec_file.is_symlink():
-            continue
-        try:
-            lines = dec_file.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            continue
+        eff_root = repo_root if repo_root is not None else epic_dir.parent
+        if is_non_posix:
+            try:
+                ep_rel = epic_dir.relative_to(eff_root).as_posix()
+            except ValueError:
+                ep_rel = epic_dir.as_posix().strip("/")
+            mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+            backend_id = store.capabilities().backend_id
+            raw_text: str | None = None
+            for meta_name in ("_cns", "_eos"):
+                dec_key = f"{ep_rel}/{meta_name}/DECISIONS.md" if ep_rel else f"{meta_name}/DECISIONS.md"
+                dec_ref = cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=dec_key)
+                try:
+                    raw_text = _read_text_spi(dec_ref, repo_root=eff_root, store=store, viewer=eff_viewer, errors="replace")
+                    break
+                except cs.ArtifactNotFoundError:
+                    continue
+                except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                    raw_text = None
+                    break
+            if raw_text is None:
+                continue
+            lines = raw_text.splitlines()
+        else:
+            dec_file = cns_config.resolve_epic_meta_dir(epic_dir) / "DECISIONS.md"
+            if not dec_file.is_file() or dec_file.is_symlink():
+                continue
+            try:
+                lines = _read_text_spi(dec_file, repo_root=eff_root, store=store, viewer=eff_viewer, errors="replace").splitlines()
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                continue
+            except (OSError, cs.StorageError):
+                continue
 
         cur: dict[str, Any] | None = None
         for line in lines:
@@ -461,7 +689,10 @@ def _collect_git_commits(
     now: float,
     exclude_private: bool,
     private_prefixes: tuple[str, ...],
+    store: Any = None,
 ) -> list[dict[str, Any]]:
+    if not _store_supports_git(repo_root, store):
+        return []
     since_dt = datetime.fromtimestamp(now - float(days) * 86400.0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     raw = _run_git_log(
         repo_root,
@@ -510,11 +741,62 @@ def _collect_rewind_attempts(
     exclude_private: bool,
     private_epic_ids: set[str],
     private_card_uids: set[str],
+    store: Any = None,
+    viewer: Any = None,
 ) -> list[dict[str, Any]]:
+    cs = _storage_spi()
+    if viewer is not None:
+        eff_viewer = viewer
+    elif store is None:
+        # Local operational attempt logs live under .cns-local/ (always local_private on disk);
+        # per-epic / per-card PRIV-06 filtering is strictly applied below before emitting lessons.
+        eff_viewer = cs.ViewerContext.local_cli()
+    else:
+        eff_viewer = cs.ViewerContext.from_exclude_private(exclude_private)
+    lessons: list[dict[str, Any]] = []
+
+    if _is_non_posix_store(store):
+        for prefix in (".cns-local/attempts", ".eos-local/attempts"):
+            for entry in store.list_refs(prefix, viewer=eff_viewer, recursive=True):
+                parts = entry.ref.logical_key.split("/")
+                if len(parts) < 5 or not parts[-1].startswith("epoch_") or not parts[-1].endswith(".json"):
+                    continue
+                epic_id, card_id = parts[-3], parts[-2]
+                card_uid = f"{epic_id}/{card_id}"
+                if exclude_private and (epic_id in private_epic_ids or card_uid in private_card_uids):
+                    continue
+                try:
+                    data = json.loads(_read_text_spi(entry.ref, repo_root=repo_root, store=store, viewer=eff_viewer))
+                except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                    if exclude_private:
+                        continue
+                    raise
+                except (OSError, json.JSONDecodeError, cs.StorageError):
+                    continue
+                if not isinstance(data, Mapping):
+                    continue
+                ts = _parse_iso_or_date_epoch(data.get("archived_at") or data.get("created_at") or data.get("ts"))
+                if ts is not None and ts < cutoff_epoch:
+                    continue
+                reason = _sanitize_text(data.get("reason") or data.get("failure_category") or "rewind")
+                cat = _sanitize_text(data.get("failure_category") or "rewind")
+                lessons.append(
+                    {
+                        "source": "rewind_attempt",
+                        "epic_id": epic_id,
+                        "card_id": card_id,
+                        "card_uid": card_uid,
+                        "failure_category": cat,
+                        "claim_epoch": data.get("claim_epoch"),
+                        "summary": reason,
+                        "date": str(data.get("archived_at") or data.get("created_at") or ""),
+                    }
+                )
+        return lessons
+
     attempts_base = cns_config.resolve_repo_state_dir(repo_root, ".cns-local", ".eos-local") / "attempts"
     if not attempts_base.is_dir() or attempts_base.is_symlink():
         return []
-    lessons: list[dict[str, Any]] = []
     for epic_dir in sorted(attempts_base.iterdir()):
         if not epic_dir.is_dir() or epic_dir.is_symlink():
             continue
@@ -532,8 +814,12 @@ def _collect_rewind_attempts(
                 if entry.is_symlink() or not entry.is_file():
                     continue
                 try:
-                    data = json.loads(entry.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
+                    data = json.loads(_read_text_spi(entry, repo_root=repo_root, store=store, viewer=eff_viewer))
+                except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                    if exclude_private:
+                        continue
+                    raise
+                except (OSError, json.JSONDecodeError, cs.StorageError):
                     continue
                 if not isinstance(data, Mapping):
                     continue
@@ -564,8 +850,18 @@ def _collect_finops_totals(
     exclude_private: bool,
     private_epic_ids: set[str],
     private_card_uids: set[str],
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
-    ledger_path = cns_config.resolve_repo_state_dir(repo_root, ".cns-local", ".eos-local") / "usage_ledger.json"
+    cs = _storage_spi()
+    if viewer is not None:
+        eff_viewer = viewer
+    elif store is None:
+        # Local FinOps usage ledger lives under .cns-local/ (always local_private on disk);
+        # per-epic / per-card PRIV-06 filtering is strictly applied below before summing totals.
+        eff_viewer = cs.ViewerContext.local_cli()
+    else:
+        eff_viewer = cs.ViewerContext.from_exclude_private(exclude_private)
     totals: dict[str, Any] = {
         "events_count": 0,
         "excluded_private_events": 0,
@@ -575,12 +871,33 @@ def _collect_finops_totals(
         "output_tokens": 0,
         "cache_read_tokens": 0,
     }
-    if not ledger_path.is_file() or ledger_path.is_symlink():
-        return totals
-    try:
-        raw = json.loads(ledger_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return totals
+    if _is_non_posix_store(store):
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        backend_id = store.capabilities().backend_id
+        raw: Any = None
+        for lkey in (".cns-local/usage_ledger.json", ".eos-local/usage_ledger.json"):
+            lref = cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=lkey)
+            try:
+                raw = json.loads(_read_text_spi(lref, repo_root=repo_root, store=store, viewer=eff_viewer))
+                break
+            except (cs.ArtifactNotFoundError, cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                continue
+            except (OSError, json.JSONDecodeError, cs.StorageError):
+                return totals
+        if raw is None:
+            return totals
+    else:
+        ledger_path = cns_config.resolve_repo_state_dir(repo_root, ".cns-local", ".eos-local") / "usage_ledger.json"
+        if not ledger_path.is_file() or ledger_path.is_symlink():
+            return totals
+        try:
+            raw = json.loads(_read_text_spi(ledger_path, repo_root=repo_root, store=store, viewer=eff_viewer))
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+            if exclude_private:
+                return totals
+            raise
+        except (OSError, json.JSONDecodeError, cs.StorageError):
+            return totals
     events = raw.get("events") if isinstance(raw, Mapping) else None
     if not isinstance(events, list):
         return totals
@@ -626,18 +943,26 @@ def extract_merged_pr_lessons(
     days: int = DEFAULT_DIGEST_DAYS,
     exclude_private: bool = True,
     now_epoch: float | None = None,
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Extract ``$0`` merged-PR, fix/revert commit, and rewind negative-memory lessons."""
+    cs = _storage_spi()
     resolved_root = _resolve_repo_root(repo_root)
     eff_days = _validate_days(days)
     now = _validate_now_epoch(now_epoch)
     cutoff_epoch = now - float(eff_days) * 86400.0
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.from_exclude_private(bool(exclude_private))
 
-    private_stream_ids, private_prefixes = _collect_private_stream_prefixes(resolved_root)
+    private_stream_ids, private_prefixes = _collect_private_stream_prefixes(
+        resolved_root, store=store, viewer=eff_viewer
+    )
     epic_dirs, private_epic_ids = _discover_epics(
         resolved_root,
         exclude_private=bool(exclude_private),
         private_prefixes=private_prefixes,
+        store=store,
+        viewer=eff_viewer,
     )
     _, card_lessons, private_card_uids = _collect_completed_cards_and_prior_attempts(
         resolved_root,
@@ -645,6 +970,8 @@ def extract_merged_pr_lessons(
         cutoff_epoch=cutoff_epoch,
         exclude_private=bool(exclude_private),
         private_stream_ids=private_stream_ids,
+        store=store,
+        viewer=eff_viewer,
     )
     rewind_lessons = _collect_rewind_attempts(
         resolved_root,
@@ -652,6 +979,8 @@ def extract_merged_pr_lessons(
         exclude_private=bool(exclude_private),
         private_epic_ids=private_epic_ids,
         private_card_uids=private_card_uids,
+        store=store,
+        viewer=viewer,
     )
     commits = _collect_git_commits(
         resolved_root,
@@ -659,6 +988,7 @@ def extract_merged_pr_lessons(
         now=now,
         exclude_private=bool(exclude_private),
         private_prefixes=private_prefixes,
+        store=store,
     )
 
     pr_lessons: list[dict[str, Any]] = []
@@ -787,18 +1117,26 @@ def build_weekly_digest(
     exclude_private: bool = True,
     summarize: bool = False,
     now_epoch: float | None = None,
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Build a ``$0`` deterministic weekly maintainer digest strictly honoring ``PRIV-06``."""
+    cs = _storage_spi()
     resolved_root = _resolve_repo_root(repo_root)
     eff_days = _validate_days(days)
     now = _validate_now_epoch(now_epoch)
     cutoff_epoch = now - float(eff_days) * 86400.0
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.from_exclude_private(bool(exclude_private))
 
-    private_stream_ids, private_prefixes = _collect_private_stream_prefixes(resolved_root)
+    private_stream_ids, private_prefixes = _collect_private_stream_prefixes(
+        resolved_root, store=store, viewer=eff_viewer
+    )
     epic_dirs, private_epic_ids = _discover_epics(
         resolved_root,
         exclude_private=bool(exclude_private),
         private_prefixes=private_prefixes,
+        store=store,
+        viewer=eff_viewer,
     )
     completed_cards, card_lessons, private_card_uids = _collect_completed_cards_and_prior_attempts(
         resolved_root,
@@ -806,14 +1144,23 @@ def build_weekly_digest(
         cutoff_epoch=cutoff_epoch,
         exclude_private=bool(exclude_private),
         private_stream_ids=private_stream_ids,
+        store=store,
+        viewer=eff_viewer,
     )
-    recent_decisions = _collect_recent_decisions(epic_dirs, cutoff_epoch=cutoff_epoch)
+    recent_decisions = _collect_recent_decisions(
+        epic_dirs,
+        cutoff_epoch=cutoff_epoch,
+        repo_root=resolved_root,
+        store=store,
+        viewer=eff_viewer,
+    )
     commits = _collect_git_commits(
         resolved_root,
         days=eff_days,
         now=now,
         exclude_private=bool(exclude_private),
         private_prefixes=private_prefixes,
+        store=store,
     )
     rewind_lessons = _collect_rewind_attempts(
         resolved_root,
@@ -821,12 +1168,16 @@ def build_weekly_digest(
         exclude_private=bool(exclude_private),
         private_epic_ids=private_epic_ids,
         private_card_uids=private_card_uids,
+        store=store,
+        viewer=viewer,
     )
     lessons_res = extract_merged_pr_lessons(
         resolved_root,
         days=eff_days,
         exclude_private=bool(exclude_private),
         now_epoch=now,
+        store=store,
+        viewer=viewer,
     )
     finops = _collect_finops_totals(
         resolved_root,
@@ -834,6 +1185,8 @@ def build_weekly_digest(
         exclude_private=bool(exclude_private),
         private_epic_ids=private_epic_ids,
         private_card_uids=private_card_uids,
+        store=store,
+        viewer=viewer,
     )
 
     digest: dict[str, Any] = {
@@ -844,7 +1197,7 @@ def build_weekly_digest(
         "days": eff_days,
         "exclude_private": bool(exclude_private),
         "generated_at": datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "source_id": cns_config.format_source_id(resolved_root, "digest"),
+        "source_id": _format_source_id_spi(resolved_root, "digest", store=store),
         "completed_cards": completed_cards,
         "recent_decisions": recent_decisions,
         "git_commits": commits,
@@ -939,8 +1292,8 @@ def _resolve_repo_posture(resolved_root: Path) -> str:
     return str(info.get("posture") or "private_may_publish").strip().lower()
 
 
-def _is_git_tracked(resolved_root: Path, rel_posix: str) -> bool:
-    if not (resolved_root / ".git").exists():
+def _is_git_tracked(resolved_root: Path, rel_posix: str, *, store: Any = None) -> bool:
+    if not _store_supports_git(resolved_root, store):
         return False
     try:
         proc = subprocess.run(
@@ -955,8 +1308,8 @@ def _is_git_tracked(resolved_root: Path, rel_posix: str) -> bool:
         return False
 
 
-def _is_git_ignored(resolved_root: Path, rel_posix: str) -> bool:
-    if not (resolved_root / ".git").exists():
+def _is_git_ignored(resolved_root: Path, rel_posix: str, *, store: Any = None) -> bool:
+    if not _store_supports_git(resolved_root, store):
         return False
     try:
         proc = subprocess.run(
@@ -992,6 +1345,7 @@ def _validate_strategy_out_path(
     write: bool,
     exclude_private: bool,
     posture: str,
+    store: Any = None,
 ) -> Path | None:
     if out_path is None:
         if not write:
@@ -1050,14 +1404,14 @@ def _validate_strategy_out_path(
     if (
         posture in ("public", "private_may_publish")
         and rel_low.startswith("internal/private/")
-        and (resolved_root / ".git").exists()
-        and (_is_git_tracked(resolved_root, rel_posix) or not _is_git_ignored(resolved_root, rel_posix))
+        and _store_supports_git(resolved_root, store)
+        and (_is_git_tracked(resolved_root, rel_posix, store=store) or not _is_git_ignored(resolved_root, rel_posix, store=store))
     ):
         raise DigestValidationError(
             f"Refusing strategy digest out_path {rel_posix!r} on {posture!r} Git repository: "
             "internal/private/ is not ignored by .gitignore"
         )
-    if not exclude_private and (not is_local_safe or _is_git_tracked(resolved_root, rel_posix)):
+    if not exclude_private and (not is_local_safe or _is_git_tracked(resolved_root, rel_posix, store=store)):
         raise DigestValidationError(
             f"Refusing tracked or non-private strategy digest out_path {rel_posix!r} when exclude_private=False"
         )
@@ -1069,16 +1423,71 @@ def _collect_strategy_epic_and_card_state(
     *,
     exclude_private: bool,
     private_stream_ids: set[str],
+    repo_root: Path | None = None,
+    store: Any = None,
+    viewer: Any = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.from_exclude_private(exclude_private)
+    is_non_posix = _is_non_posix_store(store)
     active_epics: list[dict[str, Any]] = []
     blockers: list[dict[str, Any]] = []
 
     for epic_dir in epic_dirs:
-        cns_dir = cns_config.resolve_epic_meta_dir(epic_dir)
-        ep_fm, _ = _parse_markdown_front_matter(cns_dir / "EPIC.md")
+        eff_root = repo_root if repo_root is not None else epic_dir.parent
+        epic_id = epic_dir.name
+        if is_non_posix:
+            try:
+                ep_rel = epic_dir.relative_to(eff_root).as_posix()
+            except ValueError:
+                ep_rel = epic_dir.as_posix().strip("/")
+            mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+            backend_id = store.capabilities().backend_id
+            ep_fm: dict[str, Any] = {}
+            chosen_meta = "_cns"
+            for meta_name in ("_cns", "_eos"):
+                ep_key = f"{ep_rel}/{meta_name}/EPIC.md" if ep_rel else f"{meta_name}/EPIC.md"
+                ep_ref = cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=ep_key)
+                try:
+                    ep_fm, _ = _parse_markdown_front_matter(ep_ref, repo_root=eff_root, store=store, viewer=eff_viewer)
+                    chosen_meta = meta_name
+                    break
+                except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                    if exclude_private:
+                        ep_fm = {"status": "complete"}
+                        break
+                    raise
+                except cs.ArtifactNotFoundError:
+                    continue
+            work_prefix = f"{ep_rel}/{chosen_meta}/work" if ep_rel else f"{chosen_meta}/work"
+            card_items: list[tuple[Any, str]] = [
+                (e.ref, Path(e.ref.logical_key).stem)
+                for e in store.list_refs(work_prefix, viewer=eff_viewer, recursive=False)
+                if e.ref.logical_key.endswith(".md")
+            ]
+        else:
+            cns_dir = cns_config.resolve_epic_meta_dir(epic_dir)
+            try:
+                ep_fm, _ = _parse_markdown_front_matter(
+                    cns_dir / "EPIC.md", repo_root=eff_root, store=store, viewer=eff_viewer
+                )
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                if exclude_private:
+                    continue
+                raise
+            work_dir = cns_dir / "work"
+            card_items = (
+                [
+                    (cf, cf.stem)
+                    for cf in sorted(work_dir.glob("*.md"))
+                    if not cf.is_symlink() and cf.is_file()
+                ]
+                if work_dir.is_dir() and not work_dir.is_symlink()
+                else []
+            )
+
         ep_status = str(ep_fm.get("status") or "active").strip().lower()
         ep_title = _sanitize_text(ep_fm.get("title") or epic_dir.name)
-        epic_id = epic_dir.name
 
         total = 0
         done_cnt = 0
@@ -1086,43 +1495,46 @@ def _collect_strategy_epic_and_card_state(
         blocked_cnt = 0
         todo_cnt = 0
 
-        work_dir = cns_dir / "work"
-        if work_dir.is_dir() and not work_dir.is_symlink():
-            for card_file in sorted(work_dir.glob("*.md")):
-                if card_file.is_symlink() or not card_file.is_file():
+        for card_target, card_stem in card_items:
+            try:
+                fm, _body = _parse_markdown_front_matter(
+                    card_target, repo_root=eff_root, store=store, viewer=eff_viewer
+                )
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                if exclude_private:
                     continue
-                fm, _body = _parse_markdown_front_matter(card_file)
-                if not fm:
-                    continue
-                if exclude_private and _is_card_private(fm, private_stream_ids=private_stream_ids):
-                    continue
+                raise
+            if not fm:
+                continue
+            if exclude_private and _is_card_private(fm, private_stream_ids=private_stream_ids):
+                continue
 
-                total += 1
-                c_status = str(fm.get("status") or "todo").strip().lower()
-                if c_status == "done":
-                    done_cnt += 1
-                elif c_status in ("in_progress", "claimed", "review"):
-                    in_prog_cnt += 1
-                elif c_status == "blocked":
-                    blocked_cnt += 1
-                else:
-                    todo_cnt += 1
+            total += 1
+            c_status = str(fm.get("status") or "todo").strip().lower()
+            if c_status == "done":
+                done_cnt += 1
+            elif c_status in ("in_progress", "claimed", "review"):
+                in_prog_cnt += 1
+            elif c_status == "blocked":
+                blocked_cnt += 1
+            else:
+                todo_cnt += 1
 
-                awaiting_val = _sanitize_text(fm.get("awaiting") or "")
-                is_closed = c_status in ("done", "archived", "trashed", "moved", "dropped")
-                if not is_closed and (c_status == "blocked" or awaiting_val):
-                    cid = str(fm.get("id") or card_file.stem).strip()
-                    blockers.append(
-                        {
-                            "epic_id": epic_id,
-                            "card_id": cid,
-                            "card_uid": f"{epic_id}/{cid}",
-                            "title": _sanitize_text(fm.get("title") or cid),
-                            "status": c_status,
-                            "awaiting": awaiting_val or None,
-                            "question": _sanitize_text(fm.get("question") or "") or None,
-                        }
-                    )
+            awaiting_val = _sanitize_text(fm.get("awaiting") or "")
+            is_closed = c_status in ("done", "archived", "trashed", "moved", "dropped")
+            if not is_closed and (c_status == "blocked" or awaiting_val):
+                cid = str(fm.get("id") or card_stem).strip()
+                blockers.append(
+                    {
+                        "epic_id": epic_id,
+                        "card_id": cid,
+                        "card_uid": f"{epic_id}/{cid}",
+                        "title": _sanitize_text(fm.get("title") or cid),
+                        "status": c_status,
+                        "awaiting": awaiting_val or None,
+                        "question": _sanitize_text(fm.get("question") or "") or None,
+                    }
+                )
 
         if ep_status not in ("complete", "completed", "archived", "done"):
             active_epics.append(
@@ -1237,7 +1649,10 @@ def _collect_active_chains(
     *,
     exclude_private: bool,
     private_epic_ids: set[str],
+    store: Any = None,
 ) -> list[dict[str, Any]]:
+    if _is_non_posix_store(store):
+        return []
     try:
         import cns_chain as _cns_chain  # noqa: PLC0415
     except ImportError:
@@ -1472,13 +1887,17 @@ def build_strategy_digest(
     write: bool = False,
     out_path: Path | str | None = None,
     now_epoch: float | None = None,
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Build a pull-based, bounded-token ``$0`` strategy digest strictly honoring ``PRIV-06``."""
+    cs = _storage_spi()
     resolved_root = _resolve_repo_root(repo_root)
     eff_days = _validate_days(days)
     eff_lines, eff_tokens = _validate_strategy_budgets(max_lines, max_tokens)
     now = _validate_now_epoch(now_epoch)
     cutoff_epoch = now - float(eff_days) * 86400.0
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.from_exclude_private(bool(exclude_private))
     posture = _resolve_repo_posture(resolved_root)
     validated_out = _validate_strategy_out_path(
         resolved_root,
@@ -1486,18 +1905,26 @@ def build_strategy_digest(
         write=bool(write),
         exclude_private=bool(exclude_private),
         posture=posture,
+        store=store,
     )
 
-    private_stream_ids, private_prefixes = _collect_private_stream_prefixes(resolved_root)
+    private_stream_ids, private_prefixes = _collect_private_stream_prefixes(
+        resolved_root, store=store, viewer=eff_viewer
+    )
     epic_dirs, private_epic_ids = _discover_epics(
         resolved_root,
         exclude_private=bool(exclude_private),
         private_prefixes=private_prefixes,
+        store=store,
+        viewer=eff_viewer,
     )
     active_epics, blockers_and_awaiting = _collect_strategy_epic_and_card_state(
         epic_dirs,
         exclude_private=bool(exclude_private),
         private_stream_ids=private_stream_ids,
+        repo_root=resolved_root,
+        store=store,
+        viewer=eff_viewer,
     )
     completed_cards, card_lessons, private_card_uids = _collect_completed_cards_and_prior_attempts(
         resolved_root,
@@ -1505,14 +1932,24 @@ def build_strategy_digest(
         cutoff_epoch=cutoff_epoch,
         exclude_private=bool(exclude_private),
         private_stream_ids=private_stream_ids,
+        store=store,
+        viewer=eff_viewer,
     )
-    recent_decisions = _collect_recent_decisions(epic_dirs, cutoff_epoch=cutoff_epoch)
+    recent_decisions = _collect_recent_decisions(
+        epic_dirs,
+        cutoff_epoch=cutoff_epoch,
+        repo_root=resolved_root,
+        store=store,
+        viewer=eff_viewer,
+    )
     rewind_lessons = _collect_rewind_attempts(
         resolved_root,
         cutoff_epoch=cutoff_epoch,
         exclude_private=bool(exclude_private),
         private_epic_ids=private_epic_ids,
         private_card_uids=private_card_uids,
+        store=store,
+        viewer=viewer,
     )
     negative_memory = [*rewind_lessons, *card_lessons]
     open_followons = _collect_open_followons(
@@ -1525,6 +1962,7 @@ def build_strategy_digest(
         resolved_root,
         exclude_private=bool(exclude_private),
         private_epic_ids=private_epic_ids,
+        store=store,
     )
 
     digest: dict[str, Any] = {
@@ -1538,7 +1976,7 @@ def build_strategy_digest(
         "max_tokens": eff_tokens,
         "exclude_private": bool(exclude_private),
         "generated_at": datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "source_id": cns_config.format_source_id(resolved_root, "strategy-digest"),
+        "source_id": _format_source_id_spi(resolved_root, "strategy-digest", store=store),
         "active_epics": active_epics,
         "active_chains": active_chains,
         "blockers_and_awaiting": blockers_and_awaiting,
@@ -1595,9 +2033,34 @@ def build_strategy_digest(
             digest["llm_status"] = f"fallback_zero_cost:{exc}"
 
     if write and validated_out is not None:
-        _assert_no_symlink_components(resolved_root, validated_out)
-        validated_out.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(validated_out, digest["markdown"], encoding="utf-8", mode=0o600)
+        if _is_non_posix_store(store):
+            rel_key = validated_out.relative_to(resolved_root).as_posix()
+            mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+            out_ref = cs.ObjRef(
+                backend=store.capabilities().backend_id,
+                mount=mount_id,
+                logical_key=rel_key,
+            )
+            store.write_cas(
+                out_ref,
+                digest["markdown"],
+                expected_version=cs.UNCONDITIONAL,
+                scope_id=cs.SCOPE_LOCAL_PRIVATE,
+                mode=0o600,
+            )
+        else:
+            _assert_no_symlink_components(resolved_root, validated_out)
+            validated_out.parent.mkdir(parents=True, exist_ok=True)
+            eff_store, out_ref = _resolve_store_and_ref(
+                validated_out, repo_root=resolved_root, store=store, for_write=True
+            )
+            eff_store.write_cas(
+                out_ref,
+                digest["markdown"],
+                expected_version=cs.UNCONDITIONAL,
+                scope_id=cs.SCOPE_LOCAL_PRIVATE,
+                mode=0o600,
+            )
         digest["written"] = True
 
     return digest

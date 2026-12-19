@@ -8,8 +8,7 @@
 
 #### Stream (no stream)
 
-- [S1-01](../work/S1-01.md) — Migrate Intake, Routing, Bulk, Review, Human-Wait, and Trigger Modules to Storage SPI · gate G1-WORKFLOW-PARITY
-- [S1-02](../work/S1-02.md) — Migrate Blueprints, Hygiene, Shipped GC, Self-Housekeeping, and Digests to Storage SPI · gate G1-WORKFLOW-PARITY
+- [S2-01](../work/S2-01.md) — Migrate Rollback, Chains, Bakeoff, Autopilot, Reflexes, Cross-Repo, Init, and Publish Audit · gate G2-OUTERLOOP-PARITY
 
 ## In progress
 
@@ -23,25 +22,23 @@ _None._
 
 ### G1-WORKFLOW-PARITY
 
-Open cards on this gate: 2 of 2; open cards upstream of them: 0.
-
-Longest open chain (1 cards): S1-01 (todo)
+All 2 cards on this gate are done or dropped.
 
 ### G2-OUTERLOOP-PARITY
 
-Open cards on this gate: 3 of 3; open cards upstream of them: 2.
+Open cards on this gate: 3 of 3; open cards upstream of them: 0.
 
-Longest open chain (4 cards): S1-01 (todo) → S2-01 (todo) → S2-02 (todo) → S2-03 (todo)
+Longest open chain (3 cards): S2-01 (todo) → S2-02 (todo) → S2-03 (todo)
 
 ### G3-PARITY-VERIFY
 
-Open cards on this gate: 1 of 1; open cards upstream of them: 5.
+Open cards on this gate: 1 of 1; open cards upstream of them: 3.
 
-Longest open chain (5 cards): S1-01 (todo) → S2-01 (todo) → S2-02 (todo) → S2-03 (todo) → S3-01 (todo)
+Longest open chain (4 cards): S2-01 (todo) → S2-02 (todo) → S2-03 (todo) → S3-01 (todo)
 
 ### Longest open chain overall
 
-5 cards: S1-01 (todo) → S2-01 (todo) → S2-02 (todo) → S2-03 (todo) → S3-01 (todo)
+4 cards: S2-01 (todo) → S2-02 (todo) → S2-03 (todo) → S3-01 (todo)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -51,10 +48,6 @@ graph TD
   classDef in_progress fill:#dbeafe,stroke:#1d4ed8
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
-  subgraph stage_S1 [S1]
-    S1_01["S1-01 · Migrate Intake, Routing, Bulk, Review, Human-Wait, and Trig…"]:::todo
-    S1_02["S1-02 · Migrate Blueprints, Hygiene, Shipped GC, Self-Housekeeping,…"]:::todo
-  end
   subgraph stage_S2 [S2]
     S2_01["S2-01 · Migrate Rollback, Chains, Bakeoff, Autopilot, Reflexes, Cro…"]:::todo
     S2_02["S2-02 · Burn Down _LEGACY_RAW_IO_DEBT AST Ratchet to Zero for All 1…"]:::todo
@@ -63,8 +56,6 @@ graph TD
   subgraph stage_S3 [S3]
     S3_01["S3-01 · Docs/Assistant/CNS_HOME Sync, Full Regression Gate, and Col…"]:::todo
   end
-  S1_01 --> S2_01
-  S1_02 --> S2_01
   S2_01 --> S2_02
   S2_02 --> S2_03
   S2_02 --> S3_01

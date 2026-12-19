@@ -22,10 +22,61 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-try:
-    from _atomic import atomic_write_text
-except ImportError:  # pragma: no cover - package-relative fallback
-    from ._atomic import atomic_write_text
+def _storage_spi() -> Any:
+    """Lazy-load pure-stdlib ``cns_storage`` (+ default ``git_plain`` factory)."""
+    try:
+        import cns_storage as _cs
+        import cns_storage_git as _csg  # noqa: F401
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as _cs  # type: ignore[no-redef]
+        from . import cns_storage_git as _csg  # type: ignore[no-redef,F401]
+    return _cs
+
+
+def _resolve_store_and_ref(
+    path_or_ref: Path | Any,
+    *,
+    repo_root: Path,
+    store: Any = None,
+    for_write: bool = False,
+) -> tuple[Any, Any]:
+    cs = _storage_spi()
+    if isinstance(path_or_ref, cs.ObjRef):
+        if store is not None:
+            return store, path_or_ref
+        reg = cs.StoreRegistry.for_repo(repo_root)
+        return reg.provider_for(path_or_ref), path_or_ref
+    p = Path(path_or_ref)
+    if store is not None:
+        caps = store.capabilities()
+        mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT)
+        backend_id = caps.backend_id
+        store_root = getattr(store, "mount_root", None) or getattr(store, "repo_root", None) or repo_root
+        if p.is_absolute():
+            try:
+                rel_posix = p.resolve().relative_to(Path(store_root).expanduser().resolve()).as_posix()
+            except ValueError:
+                rel_posix = p.as_posix().lstrip("/")
+        else:
+            rel_posix = p.as_posix().lstrip("/")
+        return store, cs.ObjRef(backend=backend_id, mount=mount_id, logical_key=rel_posix)
+    reg = cs.StoreRegistry.for_repo(repo_root)
+    ref = reg.to_ref(p, repo_root=repo_root, for_write=for_write)
+    return reg.get_provider(ref.mount), ref
+
+
+def _read_readable_spi(
+    path_or_ref: Path | Any,
+    *,
+    repo_root: Path,
+    store: Any = None,
+    viewer: Any = None,
+) -> Any:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    eff_store, ref = _resolve_store_and_ref(path_or_ref, repo_root=repo_root, store=store, for_write=False)
+    res = eff_store.read(ref, viewer=eff_viewer)
+    return cs.unwrap_readable(res)
 
 try:
     import cns_config
@@ -113,7 +164,9 @@ def _extract_highest_semver(texts: list[str]) -> tuple[str, tuple[int, int, int]
     return best_raw, best_sv
 
 
-def _list_git_tags(root: Path) -> set[str]:
+def _list_git_tags(root: Path, *, store: Any = None) -> set[str]:
+    if store is not None and not store.capabilities().supports_git_history:
+        return set()
     if not (root / ".git").exists():
         return set()
     try:
@@ -264,10 +317,121 @@ def _collect_repo_epics_and_cards(
     root: Path,
     *,
     include_private: bool = True,
+    store: Any = None,
+    viewer: Any = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.from_exclude_private(not include_private)
     epics: list[dict[str, Any]] = []
     by_id: dict[str, dict[str, Any]] = {}
     policy = cns_privacy.load_privacy_policy(root)
+
+    if store is not None and not store.capabilities().posix_path_backed:
+        entries = store.list_refs("", viewer=eff_viewer, recursive=True)
+        epic_meta_refs: dict[str, tuple[str, Any]] = {}
+        card_refs_by_epic: dict[str, list[Any]] = {}
+        for entry in entries:
+            key = entry.ref.logical_key
+            parts = key.split("/")
+            if len(parts) >= 2 and parts[-1] == "EPIC.md" and parts[-2] in ("_cns", "_eos"):
+                ep_rel = "/".join(parts[:-2])
+                if not ep_rel:
+                    continue
+                prev = epic_meta_refs.get(ep_rel)
+                if prev is None or (prev[0] == "_eos" and parts[-2] == "_cns"):
+                    epic_meta_refs[ep_rel] = (parts[-2], entry.ref)
+            elif len(parts) >= 3 and parts[-2] == "work" and parts[-3] in ("_cns", "_eos") and parts[-1].endswith(".md"):
+                ep_rel = "/".join(parts[:-3])
+                if ep_rel:
+                    card_refs_by_epic.setdefault(ep_rel, []).append(entry.ref)
+
+        for ep_rel in sorted(epic_meta_refs):
+            _md_name, epic_ref = epic_meta_refs[ep_rel]
+            ep_dir = root / ep_rel
+            is_priv = False
+            try:
+                is_priv = bool(
+                    cns_privacy.is_epic_in_private_stream(root, ep_dir)
+                    or cns_privacy.is_epic_meta_private(ep_dir, repo_root=root, policy=policy)
+                )
+            except Exception:
+                is_priv = False
+            if not include_private and is_priv:
+                continue
+            ep_res = store.read(epic_ref, viewer=eff_viewer)
+            if not isinstance(ep_res, cs.Readable):
+                if not include_private:
+                    continue
+                cs.unwrap_readable(ep_res)
+            parsed_ep = _split_yaml_frontmatter(ep_res.as_text())
+            if parsed_ep is None:
+                continue
+            epic_meta, _, _ = parsed_ep
+            eid = str(epic_meta.get("id") or ep_dir.name).strip()
+            estatus = str(epic_meta.get("status") or "").strip().lower()
+            cards: list[dict[str, Any]] = []
+            cards_by_id: dict[str, dict[str, Any]] = {}
+            for cref in sorted(card_refs_by_epic.get(ep_rel, ()), key=lambda r: r.logical_key):
+                c_res = store.read(cref, viewer=eff_viewer)
+                if not isinstance(c_res, cs.Readable):
+                    if not include_private:
+                        continue
+                    cs.unwrap_readable(c_res)
+                parsed_c = _split_yaml_frontmatter(c_res.as_text())
+                if parsed_c is None:
+                    continue
+                cmeta, _, _ = parsed_c
+                c_priv = is_priv
+                if not c_priv:
+                    try:
+                        c_priv = bool(cns_privacy.card_matches_private_policy(card_meta=cmeta, policy=policy, repo_root=root))
+                    except Exception:
+                        c_priv = False
+                if not include_private and c_priv:
+                    continue
+                cid = str(cmeta.get("id") or Path(cref.logical_key).stem).strip()
+                c_entry = {
+                    "id": cid,
+                    "path": root / cref.logical_key,
+                    "ref": cref,
+                    "version_token": c_res.version_token,
+                    "scope_id": c_res.scope_id,
+                    "rel": cref.logical_key,
+                    "status": str(cmeta.get("status") or "").strip().lower(),
+                    "stage": str(cmeta.get("stage") or "").strip().upper(),
+                    "kind": str(cmeta.get("kind") or "").strip().lower(),
+                    "meta": cmeta,
+                    "is_private": c_priv,
+                }
+                cards.append(c_entry)
+                cards_by_id[cid] = c_entry
+            all_closed = bool(cards) and all(c["status"] in CLOSED_CARD_STATUSES for c in cards)
+            has_done = any(c["status"] == "done" for c in cards)
+            standing = _is_standing_stream_epic(root, ep_dir, epic_meta, cards)
+            ep_entry = {
+                "id": eid,
+                "dir": ep_dir,
+                "rel": ep_rel,
+                "epic_md": root / epic_ref.logical_key,
+                "epic_ref": epic_ref,
+                "epic_version_token": ep_res.version_token,
+                "epic_scope_id": ep_res.scope_id,
+                "epic_md_rel": epic_ref.logical_key,
+                "status": estatus,
+                "meta": epic_meta,
+                "cards": cards,
+                "cards_by_id": cards_by_id,
+                "all_closed": all_closed,
+                "has_done": has_done,
+                "standing_stream": standing,
+                "is_private": is_priv,
+            }
+            epics.append(ep_entry)
+            by_id[eid] = ep_entry
+            if ep_dir.name != eid:
+                by_id.setdefault(ep_dir.name, ep_entry)
+        return epics, by_id
+
     for ep_dir in _discover_epic_dirs(root, include_private=include_private):
         is_priv = False
         try:
@@ -285,8 +449,13 @@ def _collect_repo_epics_and_cards(
         if not epic_md.is_file() or epic_md.is_symlink():
             continue
         try:
-            epic_text = epic_md.read_text(encoding="utf-8")
-        except OSError:
+            ep_readable = _read_readable_spi(epic_md, repo_root=root, store=store, viewer=eff_viewer)
+            epic_text = ep_readable.as_text()
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+            if not include_private:
+                continue
+            raise
+        except (OSError, cs.StorageError):
             continue
         parsed_ep = _split_yaml_frontmatter(epic_text)
         if parsed_ep is None:
@@ -295,16 +464,21 @@ def _collect_repo_epics_and_cards(
         eid = str(epic_meta.get("id") or ep_dir.name).strip()
         estatus = str(epic_meta.get("status") or "").strip().lower()
 
-        cards: list[dict[str, Any]] = []
-        cards_by_id: dict[str, dict[str, Any]] = {}
+        cards = []
+        cards_by_id = {}
         work_dir = meta_dir / "work"
         if work_dir.is_dir() and not work_dir.is_symlink():
             for cf in sorted(work_dir.glob("*.md")):
                 if cf.is_symlink() or not cf.is_file():
                     continue
                 try:
-                    ctext = cf.read_text(encoding="utf-8")
-                except OSError:
+                    c_readable = _read_readable_spi(cf, repo_root=root, store=store, viewer=eff_viewer)
+                    ctext = c_readable.as_text()
+                except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                    if not include_private:
+                        continue
+                    raise
+                except (OSError, cs.StorageError):
                     continue
                 parsed_c = _split_yaml_frontmatter(ctext)
                 if parsed_c is None:
@@ -322,6 +496,9 @@ def _collect_repo_epics_and_cards(
                 c_entry = {
                     "id": cid,
                     "path": cf,
+                    "ref": c_readable.ref,
+                    "version_token": c_readable.version_token,
+                    "scope_id": c_readable.scope_id,
                     "rel": cf.relative_to(root).as_posix(),
                     "status": str(cmeta.get("status") or "").strip().lower(),
                     "stage": str(cmeta.get("stage") or "").strip().upper(),
@@ -340,6 +517,9 @@ def _collect_repo_epics_and_cards(
             "dir": ep_dir,
             "rel": ep_dir.relative_to(root).as_posix(),
             "epic_md": epic_md,
+            "epic_ref": ep_readable.ref,
+            "epic_version_token": ep_readable.version_token,
+            "epic_scope_id": ep_readable.scope_id,
             "epic_md_rel": epic_md.relative_to(root).as_posix(),
             "status": estatus,
             "meta": epic_meta,
@@ -412,12 +592,19 @@ def scan_shipped_drift(
     *,
     include_private: bool = True,
     epic_mod: Any | None = None,
+    store: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Read-only scan for unclosed shipped epics, release-gate cards, and linked roadmap/strategy/inbox cards."""
     del epic_mod  # reserved for signature parity with other doctor/backlog scanners
     root = Path(repo_root).expanduser().resolve()
-    epics, by_id = _collect_repo_epics_and_cards(root, include_private=include_private)
-    git_tags = _list_git_tags(root)
+    epics, by_id = _collect_repo_epics_and_cards(
+        root,
+        include_private=include_private,
+        store=store,
+        viewer=viewer,
+    )
+    git_tags = _list_git_tags(root, store=store)
     items: list[dict[str, Any]] = []
     cards_scanned = sum(len(ep["cards"]) for ep in epics)
 
@@ -620,8 +807,23 @@ def _append_history_line(text: str, entry: str) -> str:
     return "\n".join(lines)
 
 
-def _close_card_on_disk(card_path: Path, *, old_status: str, reason: str) -> bool:
-    text = card_path.read_text(encoding="utf-8")
+def _close_card_on_disk(
+    card_path: Path | Any,
+    *,
+    old_status: str,
+    reason: str,
+    repo_root: Path | None = None,
+    store: Any = None,
+    viewer: Any = None,
+    expected_version: str | None = None,
+    scope_id: str | None = None,
+) -> bool:
+    cs = _storage_spi()
+    eff_root = Path(repo_root).expanduser().resolve() if repo_root is not None else Path(card_path).resolve().parent
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    eff_store, ref = _resolve_store_and_ref(card_path, repo_root=eff_root, store=store, for_write=True)
+    readable = cs.unwrap_readable(eff_store.read(ref, viewer=eff_viewer))
+    text = readable.as_text()
     stamp = _et_now()
     today_s = stamp.strftime("%Y-%m-%d")
     ts_s = stamp.strftime("%Y-%m-%d %H:%M ET")
@@ -636,16 +838,39 @@ def _close_card_on_disk(card_path: Path, *, old_status: str, reason: str) -> boo
         updated_text, _ = _update_frontmatter_key(updated_text, clear_key, "null")
     hist_line = f"- {ts_s} — status {old_status} -> done (cns gc --shipped): {reason}"
     updated_text = _append_history_line(updated_text, hist_line)
-    atomic_write_text(card_path, updated_text)
+    eff_store.write_cas(
+        readable.ref,
+        updated_text,
+        expected_version=expected_version if expected_version is not None else readable.version_token,
+        scope_id=scope_id if scope_id is not None else readable.scope_id,
+    )
     return True
 
 
-def _close_epic_on_disk(epic_md: Path) -> bool:
-    text = epic_md.read_text(encoding="utf-8")
+def _close_epic_on_disk(
+    epic_md: Path | Any,
+    *,
+    repo_root: Path | None = None,
+    store: Any = None,
+    viewer: Any = None,
+    expected_version: str | None = None,
+    scope_id: str | None = None,
+) -> bool:
+    cs = _storage_spi()
+    eff_root = Path(repo_root).expanduser().resolve() if repo_root is not None else Path(epic_md).resolve().parent
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    eff_store, ref = _resolve_store_and_ref(epic_md, repo_root=eff_root, store=store, for_write=True)
+    readable = cs.unwrap_readable(eff_store.read(ref, viewer=eff_viewer))
+    text = readable.as_text()
     updated_text, changed = _update_frontmatter_key(text, "status", "complete")
     if not changed:
         return False
-    atomic_write_text(epic_md, updated_text)
+    eff_store.write_cas(
+        readable.ref,
+        updated_text,
+        expected_version=expected_version if expected_version is not None else readable.version_token,
+        scope_id=scope_id if scope_id is not None else readable.scope_id,
+    )
     return True
 
 
@@ -683,10 +908,24 @@ def run_shipped_gc(
     apply: bool = False,
     include_private: bool = True,
     epic_mod: Any | None = None,
+    store: Any = None,
+    lease_provider: Any = None,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Detect (and optionally close/checkpoint) shipped cards & completed epics with ZERO deletions."""
+    import contextlib
+
+    cs = _storage_spi()
     root = Path(repo_root).expanduser().resolve()
-    scan = scan_shipped_drift(root, include_private=include_private, epic_mod=epic_mod)
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.from_exclude_private(not include_private)
+    is_non_posix = store is not None and not store.capabilities().posix_path_backed
+    scan = scan_shipped_drift(
+        root,
+        include_private=include_private,
+        epic_mod=epic_mod,
+        store=store,
+        viewer=eff_viewer,
+    )
     if not apply:
         return {
             **scan,
@@ -699,58 +938,113 @@ def run_shipped_gc(
     em = _resolve_epic_mod(epic_mod)
     applied: list[dict[str, Any]] = []
     touched_epics: dict[str, Path] = {}
+    mount_id = str(getattr(store, "mount_id", None) or cs.DEFAULT_MOUNT) if store is not None else cs.DEFAULT_MOUNT
+
+    def _epic_mutex(epic_key: str) -> Any:
+        if lease_provider is not None:
+            return lease_provider.acquire_mutex(mount_id, "epic", key=epic_key, shared=False)
+        return contextlib.nullcontext()
 
     # 1. Close stale open cards (release-gate & linked shipped cards) first
     for item in scan["items"]:
         if item["kind"] not in ("release_gate_card_open", "linked_shipped_card_open"):
             continue
-        card_path = Path(item["card_path"])
-        if card_path.is_symlink() or not card_path.is_file():
-            continue
-        if _close_card_on_disk(card_path, old_status=item["current_status"], reason=item["reason"]):
-            applied.append(
-                {
-                    "kind": item["kind"],
-                    "epic_id": item["epic_id"],
-                    "card_id": item["card_id"],
-                    "from_status": item["current_status"],
-                    "to_status": "done",
-                    "matched_ref": item["matched_ref"],
-                }
+        card_target: Path | Any
+        if is_non_posix:
+            card_target = cs.ObjRef(
+                backend=store.capabilities().backend_id,
+                mount=mount_id,
+                logical_key=str(item["card_rel"]),
             )
-            touched_epics[item["epic_id"]] = Path(item["epic_dir"])
+        else:
+            card_path = Path(item["card_path"])
+            if card_path.is_symlink() or not card_path.is_file():
+                continue
+            card_target = card_path
+        with _epic_mutex(str(item["epic_dir"])):
+            if _close_card_on_disk(
+                card_target,
+                old_status=item["current_status"],
+                reason=item["reason"],
+                repo_root=root,
+                store=store,
+                viewer=eff_viewer,
+            ):
+                applied.append(
+                    {
+                        "kind": item["kind"],
+                        "epic_id": item["epic_id"],
+                        "card_id": item["card_id"],
+                        "from_status": item["current_status"],
+                        "to_status": "done",
+                        "matched_ref": item["matched_ref"],
+                    }
+                )
+                touched_epics[item["epic_id"]] = Path(item["epic_dir"])
 
     # 2. Close completed epics (re-scan after card closures so epics whose last card just closed are caught too)
-    post_card_scan = scan_shipped_drift(root, include_private=include_private, epic_mod=em)
+    post_card_scan = scan_shipped_drift(
+        root,
+        include_private=include_private,
+        epic_mod=em,
+        store=store,
+        viewer=eff_viewer,
+    )
+    epics_list_post, epics_by_id_post = _collect_repo_epics_and_cards(
+        root,
+        include_private=include_private,
+        store=store,
+        viewer=eff_viewer,
+    )
+    del epics_list_post
     for item in post_card_scan["items"]:
         if item["kind"] != "completed_epic_active":
             continue
         ep_dir = Path(item["epic_dir"])
-        meta_dir = cns_config.resolve_epic_meta_dir(ep_dir)
-        epic_md = meta_dir / "EPIC.md"
-        if epic_md.is_symlink() or not epic_md.is_file():
-            continue
-        if _close_epic_on_disk(epic_md):
-            applied.append(
-                {
-                    "kind": "completed_epic_active",
-                    "epic_id": item["epic_id"],
-                    "card_id": None,
-                    "from_status": "active",
-                    "to_status": "complete",
-                    "matched_ref": item["matched_ref"],
-                }
-            )
-            touched_epics[item["epic_id"]] = ep_dir
+        if is_non_posix:
+            ep_entry = epics_by_id_post.get(item["epic_id"])
+            if ep_entry is None:
+                continue
+            epic_target: Path | Any = ep_entry["epic_ref"]
+        else:
+            meta_dir = cns_config.resolve_epic_meta_dir(ep_dir)
+            epic_md = meta_dir / "EPIC.md"
+            if epic_md.is_symlink() or not epic_md.is_file():
+                continue
+            epic_target = epic_md
+        with _epic_mutex(str(ep_dir)):
+            if _close_epic_on_disk(
+                epic_target,
+                repo_root=root,
+                store=store,
+                viewer=eff_viewer,
+            ):
+                applied.append(
+                    {
+                        "kind": "completed_epic_active",
+                        "epic_id": item["epic_id"],
+                        "card_id": None,
+                        "from_status": "active",
+                        "to_status": "complete",
+                        "matched_ref": item["matched_ref"],
+                    }
+                )
+                touched_epics[item["epic_id"]] = ep_dir
 
     # 3. Checkpoint every touched epic
     checkpointed_epics: list[dict[str, str]] = []
     for eid in sorted(touched_epics):
         ep_dir = touched_epics[eid]
-        cp_status = _checkpoint_epic_dir(ep_dir, em)
+        cp_status = "skipped_non_posix_mount" if is_non_posix else _checkpoint_epic_dir(ep_dir, em)
         checkpointed_epics.append({"epic_id": eid, "status": cp_status})
 
-    final_scan = scan_shipped_drift(root, include_private=include_private, epic_mod=em)
+    final_scan = scan_shipped_drift(
+        root,
+        include_private=include_private,
+        epic_mod=em,
+        store=store,
+        viewer=eff_viewer,
+    )
     return {
         **final_scan,
         "mode": "apply",
