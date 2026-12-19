@@ -1965,10 +1965,13 @@ def _derive_epic_effective_scope(
                     continue
                 norm_item = dict(item)
                 if "visibility" in norm_item and norm_item["visibility"] is not None:
-                    norm_item["_normalized_visibility"] = cns_privacy.normalize_visibility_fail_closed(
-                        norm_item["visibility"],
-                        context=f"configured stream {str(norm_item.get('id') or '<unnamed>')!r}",
-                    )
+                    if cns_privacy._is_isolated_visibility(norm_item["visibility"]):
+                        norm_item["_normalized_visibility"] = str(norm_item["visibility"]).strip().lower()
+                    else:
+                        norm_item["_normalized_visibility"] = cns_privacy.normalize_visibility_fail_closed(
+                            norm_item["visibility"],
+                            context=f"configured stream {str(norm_item.get('id') or '<unnamed>')!r}",
+                        )
                     if "private" not in norm_item:
                         norm_item["private"] = norm_item["_normalized_visibility"] == "local_private"
                 elif "private" not in norm_item and default_priv:

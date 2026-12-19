@@ -2485,17 +2485,29 @@ def _stream_entry_scope_floor(entry: dict[str, Any], *, cs_mod: Any, csg_mod: An
     raw_vis = entry.get("_normalized_visibility")
     if raw_vis is None:
         raw_vis = entry.get("visibility")
-    vis_str = str(raw_vis or "").strip().lower() if raw_vis is not True else "private"
+    vis_is_true = raw_vis is True
+    vis_str = "private" if vis_is_true else str(raw_vis or "").strip().lower()
     is_priv = (
         _is_truthy_scope_flag(entry.get("private"))
         or _is_truthy_scope_flag(entry.get("is_private"))
         or _is_truthy_scope_flag(entry.get("local_private"))
     )
     sc = cs_mod.SCOPE_PUBLIC
-    if is_priv or vis_str in ("private", "local_private"):
+    if entry.get("_visibility_invalid"):
         sc = cs_mod.SCOPE_LOCAL_PRIVATE
-    elif vis_str == "repo_private":
-        sc = cs_mod.SCOPE_REPO_PRIVATE
+    elif vis_str:
+        if vis_str in ("private", "local_private"):
+            sc = cs_mod.SCOPE_LOCAL_PRIVATE
+        elif vis_str in ("repo_private", "tracked"):
+            sc = cs_mod.SCOPE_REPO_PRIVATE
+        elif vis_str == "public":
+            sc = cs_mod.SCOPE_PUBLIC
+        elif vis_str.startswith(("mount:", "tenant:", "stream:")) and cs_mod.is_valid_scope_id(vis_str):
+            sc = vis_str
+        else:
+            sc = cs_mod.SCOPE_LOCAL_PRIVATE
+    if is_priv:
+        sc = _clamp_monotonic_scope(sc, cs_mod.SCOPE_LOCAL_PRIVATE, cs_mod=cs_mod, csg_mod=csg_mod)
     raw_scope = str(entry.get("scope_id") or "").strip()
     if raw_scope and raw_scope.lower() not in ("null", "none", "~"):
         sc = _clamp_monotonic_scope(sc, raw_scope, cs_mod=cs_mod, csg_mod=csg_mod)
@@ -2771,13 +2783,16 @@ def _infer_epic_and_stream_scope_floor(
                     continue
                 norm_item = dict(item)
                 if "visibility" in norm_item and norm_item["visibility"] is not None:
-                    try:
-                        norm_item["_normalized_visibility"] = _cns_priv.normalize_visibility_fail_closed(
-                            norm_item["visibility"],
-                            context=f"configured stream {str(norm_item.get('id') or '<unnamed>')!r}",
-                        )
-                    except Exception:
-                        return cs_mod.SCOPE_LOCAL_PRIVATE
+                    if _cns_priv._is_isolated_visibility(norm_item["visibility"]):
+                        norm_item["_normalized_visibility"] = str(norm_item["visibility"]).strip().lower()
+                    else:
+                        try:
+                            norm_item["_normalized_visibility"] = _cns_priv.normalize_visibility_fail_closed(
+                                norm_item["visibility"],
+                                context=f"configured stream {str(norm_item.get('id') or '<unnamed>')!r}",
+                            )
+                        except Exception:
+                            return cs_mod.SCOPE_LOCAL_PRIVATE
                     if "private" not in norm_item:
                         norm_item["private"] = norm_item["_normalized_visibility"] == "local_private"
                 elif "private" not in norm_item and default_priv:

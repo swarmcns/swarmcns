@@ -4462,6 +4462,7 @@ def _resolve_epic_stream_scope(
     st_vis = str(st_vis_raw or "").strip().lower() if st_vis_raw is not True else "private"
     st_is_lp = bool((owning_st or {}).get("private")) or st_vis in ("private", "local_private")
     st_is_rp = st_vis in ("repo_private", "tracked")
+    st_is_iso = cns_privacy._is_isolated_visibility(st_vis)
     st_scope_raw = str((owning_st or {}).get("scope_id") or "").strip()
 
     ep_priv_raw = ep_meta.get("private")
@@ -4487,11 +4488,14 @@ def _resolve_epic_stream_scope(
         ep_scope = "local_private"
     elif st_is_rp and ep_scope == "public":
         ep_scope = "repo_private"
+    if st_is_iso:
+        ep_scope = _cs_git_ms._more_restrictive_scope(ep_scope, st_vis)
+    elif st_vis and st_vis not in ("public", "repo_private", "tracked", "private", "local_private"):
+        ep_scope = _cs_git_ms._more_restrictive_scope(ep_scope, "local_private")
     if st_scope_raw and st_scope_raw.lower() != "public":
-        if ep_scope == "public":
-            ep_scope = st_scope_raw
-        elif ep_scope == "repo_private" and st_scope_raw.lower() not in ("public", "repo_private"):
-            ep_scope = st_scope_raw
+        ep_scope = _cs_git_ms._more_restrictive_scope(ep_scope, st_scope_raw)
+    if st_is_lp:
+        ep_scope = _cs_git_ms._more_restrictive_scope(ep_scope, "local_private")
     if mount_scope_roots is None or mount_scope_ok is None:
         m_ok, m_roots = _load_mount_scope_roots(repo_root)
         eff_m_ok = m_ok if mount_scope_ok is None else bool(mount_scope_ok)
@@ -10073,9 +10077,12 @@ def create_live_server(
                     st_vis_raw = st_entry.get("visibility")
                 st_vis = str(st_vis_raw or "").strip().lower() if st_vis_raw is not True else "private"
                 st_scope_raw = str(st_entry.get("scope_id") or "").strip().lower()
+                st_is_iso = cns_privacy._is_isolated_visibility(st_vis)
                 is_non_public_st = bool(
                     st_entry.get("private")
-                    or st_vis in ("private", "local_private", "repo_private", "tracked")
+                    or st_entry.get("is_private")
+                    or st_entry.get("local_private")
+                    or (st_vis and st_vis != "public")
                     or (st_scope_raw and st_scope_raw != "public")
                 )
                 if not is_non_public_st:
@@ -10101,7 +10108,12 @@ def create_live_server(
                     if res_doc == priv_res or res_doc.is_relative_to(priv_res):
                         if eff_viewer is None:
                             return True
-                        st_is_lp = bool(st_entry.get("private")) or st_vis in ("private", "local_private")
+                        st_is_lp = (
+                            bool(st_entry.get("private"))
+                            or bool(st_entry.get("is_private"))
+                            or bool(st_entry.get("local_private"))
+                            or st_vis in ("private", "local_private")
+                        )
                         st_is_rp = st_vis in ("repo_private", "tracked")
                         st_scope = streams._derive_item_scope_id(
                             explicit_scope=st_scope_raw or None,
@@ -10112,6 +10124,12 @@ def create_live_server(
                             st_scope = "local_private"
                         elif st_is_rp and st_scope == "public":
                             st_scope = "repo_private"
+                        if st_is_iso:
+                            st_scope = _site_storage_git._more_restrictive_scope(st_scope, st_vis)
+                        if st_scope_raw and st_scope_raw != "public":
+                            st_scope = _site_storage_git._more_restrictive_scope(st_scope, st_scope_raw)
+                        if st_is_lp:
+                            st_scope = _site_storage_git._more_restrictive_scope(st_scope, "local_private")
                         doc_eff_scope = _site_storage_git._more_restrictive_scope(doc_eff_scope, st_scope)
                         if not eff_viewer.can_see(doc_eff_scope):
                             return True

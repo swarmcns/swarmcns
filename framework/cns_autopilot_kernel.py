@@ -8039,6 +8039,7 @@ def _filter_quarantined_cards_for_viewer(
                     st_vis_raw = (owning_st or {}).get("visibility")
                 st_vis = str(st_vis_raw or "").strip().lower() if st_vis_raw is not True else "private"
                 st_is_lp = bool((owning_st or {}).get("private")) or st_vis in ("private", "local_private")
+                st_is_iso = cns_privacy._is_isolated_visibility(st_vis)
                 st_scope_raw = str((owning_st or {}).get("scope_id") or "").strip()
                 ep_is_priv = bool(
                     cns_privacy.is_epic_in_private_stream(repo_res, ep.root, configured_streams=cfg_streams)
@@ -8052,6 +8053,16 @@ def _filter_quarantined_cards_for_viewer(
                 )
                 if st_vis in ("repo_private", "tracked") and ep_sc == cs.SCOPE_PUBLIC:
                     ep_sc = cs.SCOPE_REPO_PRIVATE
+                if st_is_iso:
+                    ep_sc = _cs_git_q._more_restrictive_scope(ep_sc, st_vis)
+                elif st_vis and st_vis not in ("public", "repo_private", "tracked", "private", "local_private"):
+                    ep_sc = _cs_git_q._more_restrictive_scope(ep_sc, cs.SCOPE_LOCAL_PRIVATE)
+                if st_scope_raw and st_scope_raw.lower() != "public":
+                    ep_sc = _cs_git_q._more_restrictive_scope(ep_sc, st_scope_raw)
+                if st_is_lp:
+                    ep_sc = _cs_git_q._more_restrictive_scope(ep_sc, cs.SCOPE_LOCAL_PRIVATE)
+                if ep_sc == cs.SCOPE_LOCAL_PRIVATE:
+                    ep_is_priv = True
                 if ep_sc in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE) and ep_meta:
                     try:
                         if cns_privacy.card_has_local_private_policy(

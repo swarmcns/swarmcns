@@ -823,9 +823,11 @@ def compile_replay_bundle(
             s_vis_raw = s.get("visibility")
         s_vis_norm = str(s_vis_raw or "").strip().lower() if s_vis_raw is not True else "private"
         s_scope_raw = str(s.get("scope_id") or "").strip().lower()
+        s_is_iso = cns_privacy._is_isolated_visibility(s_vis_norm)
         is_priv_s = bool(
             s.get("private", False)
             or s_vis_norm in ("private", "local_private", "repo_private", "tracked")
+            or s_is_iso
             or (s_scope_raw and s_scope_raw != "public")
         )
         s_cat = str(s.get("category") or "").strip().lower()
@@ -888,6 +890,7 @@ def compile_replay_bundle(
         st_vis_norm = str(st_vis_raw or "").strip().lower() if st_vis_raw is not True else "private"
         st_is_lp = bool((owning_stream or {}).get("private", False)) or st_vis_norm in ("private", "local_private")
         st_is_rp = st_vis_norm in ("repo_private", "tracked")
+        st_is_iso = cns_privacy._is_isolated_visibility(st_vis_norm)
         st_scope_raw = str((owning_stream or {}).get("scope_id") or "").strip()
 
         ep_vis_raw = str(ep_fm.get("visibility") or "").strip().lower() if ep_fm.get("visibility") is not True else "private"
@@ -903,6 +906,7 @@ def compile_replay_bundle(
             cns_privacy.is_epic_in_private_stream(resolved_root, ep_dir)
             or st_is_lp
             or st_is_rp
+            or st_is_iso
             or ep_vis_eff in ("private", "local_private", "repo_private", "tracked")
             or bool(st_scope_raw and st_scope_raw.lower() != "public")
             or bool(ep_fm.get("private"))
@@ -943,11 +947,14 @@ def compile_replay_bundle(
             ep_scope_id = "local_private"
         elif st_is_rp and ep_scope_id == "public":
             ep_scope_id = "repo_private"
+        if st_is_iso:
+            ep_scope_id = _cs_git_rp._more_restrictive_scope(ep_scope_id, st_vis_norm)
+        elif st_vis_norm and st_vis_norm not in ("public", "repo_private", "tracked", "private", "local_private"):
+            ep_scope_id = _cs_git_rp._more_restrictive_scope(ep_scope_id, "local_private")
         if st_scope_raw and st_scope_raw.lower() != "public":
-            if ep_scope_id == "public":
-                ep_scope_id = st_scope_raw
-            elif ep_scope_id == "repo_private" and st_scope_raw.lower() not in ("public", "repo_private"):
-                ep_scope_id = st_scope_raw
+            ep_scope_id = _cs_git_rp._more_restrictive_scope(ep_scope_id, st_scope_raw)
+        if st_is_lp:
+            ep_scope_id = _cs_git_rp._more_restrictive_scope(ep_scope_id, "local_private")
         if not sc_ok:
             ep_scope_id = _cs_git_rp._more_restrictive_scope(ep_scope_id, "local_private")
         elif sidecar_map:

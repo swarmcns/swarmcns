@@ -1000,11 +1000,24 @@ def _resolve_epic_effective_scope(
         ep_scope = "local_private"
     elif (st_is_rp or ep_vis_norm in ("repo_private", "tracked")) and ep_scope == "public":
         ep_scope = "repo_private"
-    if st_scope_raw and st_scope_raw != "public":
-        if ep_scope == "public":
-            ep_scope = st_scope_raw
-        elif ep_scope == "repo_private" and st_scope_raw not in ("public", "repo_private"):
-            ep_scope = st_scope_raw
+    st_is_iso = cns_privacy._is_isolated_visibility(st_vis_norm)
+    if st_is_iso or (st_scope_raw and st_scope_raw != "public") or st_is_lp or (
+        st_vis_norm and st_vis_norm not in ("public", "repo_private", "tracked", "private", "local_private")
+    ):
+        try:
+            import cns_storage_git as _cs_git_bl
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_storage_git as _cs_git_bl
+        if st_is_iso:
+            ep_scope = _cs_git_bl._more_restrictive_scope(ep_scope, st_vis_norm)
+        elif st_vis_norm and st_vis_norm not in ("public", "repo_private", "tracked", "private", "local_private"):
+            ep_scope = _cs_git_bl._more_restrictive_scope(ep_scope, "local_private")
+        if st_scope_raw and st_scope_raw != "public":
+            ep_scope = _cs_git_bl._more_restrictive_scope(ep_scope, st_scope_raw)
+        if st_is_lp:
+            ep_scope = _cs_git_bl._more_restrictive_scope(ep_scope, "local_private")
+        if ep_scope == "local_private":
+            ep_is_priv = True
     if ep_scope in ("public", "repo_private") and ep_meta:
         try:
             ep_pol_lp = bool(
@@ -2008,11 +2021,12 @@ def _discover_epics_and_streams_for_audit(
             st_vis_raw = st.get("visibility")
         st_vis_norm = str(st_vis_raw or "").strip().lower() if st_vis_raw is not True else "private"
         st_scope_raw = str(st.get("scope_id") or "").strip().lower()
+        st_is_iso = cns_privacy._is_isolated_visibility(st_vis_norm)
         st_is_lp = bool(st.get("private", False)) or st_vis_norm in ("private", "local_private")
         st_is_rp = st_vis_norm in ("repo_private", "tracked") or (
-            bool(st_scope_raw and st_scope_raw != "public") and not st_is_lp
+            (st_is_iso or bool(st_scope_raw and st_scope_raw != "public")) and not st_is_lp
         )
-        if exclude_private and st_is_lp:
+        if exclude_private and (st_is_lp or st_is_iso):
             continue
         if eff_skip_rp and st_is_rp:
             continue
