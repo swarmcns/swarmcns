@@ -1394,16 +1394,17 @@ def test_r2_p1_1_resources_honor_exact_viewer_across_scopes(tmp_path: Path) -> N
     assert "Public Card" not in pp_ma_lp
     assert "Repo Private Card" not in pp_ma_lp
     assert "REPO_PRIV_EPIC_CARD_TOK" not in pp_ma_lp
-    # cns_proof.compute_proof_readiness_snapshot() currently uses default local_cli viewer
-    # (no viewer= param yet), so mount:* cards are omitted fail-closed rather than leaked,
-    # and private card titles are redacted to "[REDACTED PRIVATE CARD]".
+    # cns_proof.compute_proof_readiness_snapshot(viewer=eff_viewer) honors exact mount:*
+    # clearance: mount:client_a (S1-04) and local_private (S1-03, redacted private epic S1-01)
+    # are included, while public, repo_private, and mount:client_b (S1-05) stay excluded.
     assert ("EPIC_001_AUD", "S1-01") not in pp_ma_lp_ids
     assert ("EPIC_001_AUD", "S1-02") not in pp_ma_lp_ids
     assert ("EPIC_001_AUD", "S1-03") in pp_ma_lp_ids
+    assert ("EPIC_001_AUD", "S1-04") in pp_ma_lp_ids
     assert ("EPIC_001_AUD", "S1-05") not in pp_ma_lp_ids
     assert ("EPIC_003_RP", "S1-01") not in pp_ma_lp_ids
     assert ("[REDACTED PRIVATE EPIC]", "S1-01") in pp_ma_lp_ids
-    assert pp_ma_lp_obj["total_cards"] == 2
+    assert pp_ma_lp_obj["total_cards"] == 3
 
     # 3. cns://active-scope
     as_pub = _read(srv_pub, "cns://active-scope")
