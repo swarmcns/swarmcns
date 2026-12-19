@@ -1918,21 +1918,21 @@ def _enforce_intake_card_viewer_access(
 
 
 def _scrub_private_error_text(server: "CnsMcpServer", text: str) -> str:
-    """Scrub private ``cns://`` URIs and private relative paths from error text for non-private viewers."""
+    """Scrub ``cns://`` URIs and private relative paths from error text for non-private viewers."""
     out = str(text or "")
     if not out:
         return out
     try:
         out = re.sub(
-            r"cns://[^\s'\"`),;]*(?:internal/private|\.cns-local|\.eos-local)[^\s'\"`),;]*",
-            "cns://<redacted-private-ref>",
+            r"cns://[^\s'\"`\)\]},;]+",
+            "cns://<redacted>",
             out,
             flags=re.IGNORECASE,
         )
         priv_ids, priv_rels, _ = _collect_private_epic_scope(server.repo_root)
         out = _scrub_private_refs(out, server.repo_root, priv_ids, priv_rels)
     except Exception:  # noqa: BLE001 — fail closed on scrubber error
-        out = re.sub(r"cns://[^\s'\"`),;]+", "cns://<redacted-ref>", out)
+        out = re.sub(r"cns://[^\s'\"`\)\]},;]+", "cns://<redacted>", out, flags=re.IGNORECASE)
     return out
 
 
@@ -9595,7 +9595,11 @@ def _tool_bulk_preview(server: "EosMcpServer", args: dict[str, Any]) -> dict[str
         s != "public" for s in eff_viewer.visible
     )
     call_exclude_private = bool(explicit_excl or (not has_non_public_scope))
-    call_include_private = bool(args.get("include_private", False)) and (not call_exclude_private)
+    call_include_private = (
+        bool(args.get("include_private", False))
+        and (not call_exclude_private)
+        and bool(eff_viewer.can_see("local_private"))
+    )
     epic_arg = args.get("epic")
     epic_paths: list[str] | None = None
     if isinstance(epic_arg, str) and epic_arg.strip():
