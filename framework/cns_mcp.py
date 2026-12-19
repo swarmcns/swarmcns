@@ -1683,6 +1683,43 @@ def _narrow_card_scope(base_scope: str, extra_scope: str | None) -> str:
     return cur
 
 
+def _sidecar_scope_for_epic(
+    repo_root: Path,
+    ep: epic_mod.Epic,
+    sidecar_map: Mapping[str, str],
+) -> str | None:
+    """Look up any sidecar scope override matching ``ep`` (``EPIC.md`` or epic root)."""
+    if not sidecar_map:
+        return None
+    cand_keys: list[str] = []
+    try:
+        ep_rel = ep.root.resolve().relative_to(repo_root.resolve()).as_posix().strip("/")
+    except Exception:  # noqa: BLE001
+        ep_rel = str(ep.display(ep.root) or "").replace("\\", "/").strip("/")
+    if ep_rel:
+        cand_keys.append(f"{ep_rel}/_cns/EPIC.md")
+        cand_keys.append(f"{ep_rel}/_eos/EPIC.md")
+        cand_keys.append(ep_rel)
+    if hasattr(ep, "eos"):
+        try:
+            eos_rel = Path(ep.eos).resolve().relative_to(repo_root.resolve()).as_posix().strip("/")
+            if eos_rel:
+                cand_keys.append(f"{eos_rel}/EPIC.md")
+        except Exception:  # noqa: BLE001
+            pass
+    seen: set[str] = set()
+    narrowed: str | None = None
+    for key in cand_keys:
+        norm_k = key.replace("\\", "/").lstrip("/")
+        if not norm_k or norm_k in seen:
+            continue
+        seen.add(norm_k)
+        sc = sidecar_map.get(norm_k)
+        if sc:
+            narrowed = sc if narrowed is None else _narrow_card_scope(narrowed, sc)
+    return narrowed
+
+
 def _sidecar_scope_for_card(
     repo_root: Path,
     ep: epic_mod.Epic,
@@ -1844,6 +1881,9 @@ def _collect_out_of_scope_for_viewer(
             private_epic_ids=private_epic_names,
             private_rel_prefixes=private_rel_prefixes,
         )
+        ep_sidecar_sc = _sidecar_scope_for_epic(repo_root, ep, sidecar_map)
+        if ep_sidecar_sc is not None:
+            ep_scope = _narrow_card_scope(ep_scope, ep_sidecar_sc)
         ep_visible = bool(eff_viewer.can_see(ep_scope))
         if not ep_visible or not sidecar_ok:
             if ep.name:
@@ -1903,6 +1943,147 @@ def _collect_out_of_scope_for_viewer(
             else:
                 vis_cids.add(cid)
     return oos_epic_names, oos_rel_prefixes, oos_card_uids, (oos_cids - vis_cids)
+
+
+def _collect_visible_isolated_anchors(
+    repo_root: Path,
+    eff_viewer: Any,
+) -> tuple[set[str], list[str], set[str], set[str]]:
+    """Return ``(iso_epic_names, iso_rel_prefixes, iso_card_uids, iso_only_card_ids)`` visible to ``eff_viewer``.
+
+    Only non-core isolated scopes (outside ``CORE_SCOPE_TIERS`` — never ``public``,
+    ``repo_private``, or ``local_private``) that ``eff_viewer`` can see are included.
+    Returns empty sets on corrupt/symlinked sidecars (fail closed).
+    """
+    cs = streams_mod._storage_spi()
+    sidecar_map, sidecar_ok = _load_sidecar_scope_map(repo_root)
+    if not sidecar_ok:
+        return set(), [], set(), set()
+    private_epic_names, private_rel_prefixes, private_epic_dirs = _collect_private_epic_scope(repo_root)
+    epics = _discover_repo_epics(repo_root)
+    seen_roots = {ep.root.resolve() for ep in epics}
+    for pdir in private_epic_dirs:
+        try:
+            res_p = pdir.resolve()
+            if res_p not in seen_roots and ((res_p / "_cns" / "work").is_dir() or (res_p / "_eos" / "work").is_dir()):
+                epics.append(epic_mod.load_epic(res_p))
+                seen_roots.add(res_p)
+        except Exception:  # noqa: BLE001
+            continue
+
+    iso_epic_names: set[str] = set()
+    iso_rel_prefixes: list[str] = []
+    iso_rel_seen: set[str] = set()
+
+    def _add_iso_rel(val: str) -> None:
+        clean = str(val or "").replace("\\", "/").strip().rstrip("/")
+        if clean and clean not in iso_rel_seen:
+            iso_rel_seen.add(clean)
+            iso_rel_prefixes.append(clean)
+
+    iso_card_uids: set[str] = set()
+    iso_cids: set[str] = set()
+    non_iso_cids: set[str] = set()
+    res_root = repo_root.resolve()
+    local_cli_viewer = cs.ViewerContext.local_cli()
+    for ep in epics:
+        _ep_priv, ep_scope = _epic_scope_info(
+            repo_root,
+            ep,
+            private_epic_ids=private_epic_names,
+            private_rel_prefixes=private_rel_prefixes,
+        )
+        ep_sidecar_sc = _sidecar_scope_for_epic(repo_root, ep, sidecar_map)
+        if ep_sidecar_sc is not None:
+            ep_scope = _narrow_card_scope(ep_scope, ep_sidecar_sc)
+        if not eff_viewer.can_see(ep_scope):
+            continue
+        if ep_scope not in cs.CORE_SCOPE_TIERS:
+            if ep.name:
+                iso_epic_names.add(ep.name)
+            if ep.root.name:
+                iso_epic_names.add(ep.root.name)
+            _add_iso_rel(ep.display(ep.root))
+            try:
+                _add_iso_rel(ep.root.resolve().relative_to(res_root).as_posix())
+            except ValueError:
+                pass
+        try:
+            cards, _ = epic_mod.load_cards(ep, viewer=local_cli_viewer)
+        except Exception:  # noqa: BLE001
+            continue
+        for cid, card in cards.items():
+            uid = f"{ep.name}/{cid}"
+            card_meta = getattr(card, "meta", None)
+            card_lp = (ep_scope == cs.SCOPE_LOCAL_PRIVATE) or _card_has_local_private_policy(
+                card_meta, repo_root, epic_root=ep.root
+            )
+            card_sc = _derive_effective_card_scope(card_meta, ep_scope, card_private=card_lp)
+            sidecar_sc = _sidecar_scope_for_card(repo_root, ep, cid, card, sidecar_map)
+            if sidecar_sc is not None:
+                card_sc = _narrow_card_scope(card_sc, sidecar_sc)
+            if eff_viewer.can_see(card_sc) and card_sc not in cs.CORE_SCOPE_TIERS:
+                iso_card_uids.add(uid)
+                iso_cids.add(cid)
+            else:
+                non_iso_cids.add(cid)
+    return iso_epic_names, iso_rel_prefixes, iso_card_uids, (iso_cids - non_iso_cids)
+
+
+def _record_has_visible_isolated_anchor(
+    rec: Mapping[str, Any],
+    eff_viewer: Any,
+    vis_iso_anchors: tuple[set[str], list[str], set[str], set[str]] | None,
+) -> bool:
+    """Return True only when ``rec`` is anchored to a non-core isolated scope visible to ``eff_viewer``."""
+    cs = streams_mod._storage_spi()
+    raw_scope = str(rec.get("scope_id") or "").strip()
+    if raw_scope:
+        try:
+            norm_scope = cs.normalize_scope_id(raw_scope)
+        except Exception:  # noqa: BLE001
+            return False
+        return norm_scope not in cs.CORE_SCOPE_TIERS and bool(eff_viewer.can_see(norm_scope))
+    if vis_iso_anchors is None:
+        return False
+    iso_ep_names, iso_rel_prefixes, iso_card_uids, iso_only_cids = vis_iso_anchors
+    if not (iso_ep_names or iso_rel_prefixes or iso_card_uids):
+        return False
+    ep_val = str(rec.get("epic_id") or rec.get("epic") or "").strip()
+    has_card_anchor = False
+    for uid_field in ("card_uid", "source_card_uid", "uid"):
+        uid_val = str(rec.get(uid_field) or "").strip()
+        if not uid_val:
+            continue
+        has_card_anchor = True
+        if uid_val in iso_card_uids:
+            return True
+        if "/" not in uid_val and uid_val in iso_only_cids:
+            return True
+    for cid_field in ("card_id", "card"):
+        cid_val = str(rec.get(cid_field) or "").strip()
+        if not cid_val:
+            continue
+        has_card_anchor = True
+        if "/" in cid_val:
+            if cid_val in iso_card_uids:
+                return True
+        elif ep_val:
+            if f"{ep_val}/{cid_val}" in iso_card_uids:
+                return True
+        elif cid_val in iso_only_cids:
+            return True
+    if has_card_anchor:
+        return False
+    if ep_val:
+        return (
+            ep_val in iso_ep_names
+            or _is_private_path_or_epic_ref(ep_val, iso_ep_names, iso_rel_prefixes)
+        )
+    for tp in rec.get("target_paths") or ():
+        if tp and _is_private_path_or_epic_ref(tp, iso_ep_names, iso_rel_prefixes):
+            return True
+    return False
 
 
 def _text_mentions_out_of_scope_card(
@@ -2247,8 +2428,12 @@ def _is_autopilot_record_oos_for_viewer(
     oos_card_uids: set[str],
     oos_only_card_ids: set[str],
     check_is_private_flag: bool,
+    vis_iso_anchors: tuple[set[str], list[str], set[str], set[str]] | None = None,
 ) -> bool:
     """Return True if a ledger/skill/observation/proposal record is out of scope for ``eff_viewer``."""
+    raw_scope = str(rec.get("scope_id") or "").strip()
+    if raw_scope and not eff_viewer.can_see(raw_scope):
+        return True
     if _is_autopilot_record_private(
         rec,
         oos_epic_names,
@@ -2260,13 +2445,11 @@ def _is_autopilot_record_oos_for_viewer(
         return True
     cs = streams_mod._storage_spi()
     if not eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE) and (
-        bool(rec.get("is_private")) or str(rec.get("visibility") or "").strip().lower() == "private"
+        bool(rec.get("is_private"))
+        or bool(rec.get("private"))
+        or str(rec.get("visibility") or "").strip().lower() == "private"
     ):
-        has_scope_anchor = any(
-            str(rec.get(k) or "").strip()
-            for k in ("epic_id", "epic", "card_uid", "source_card_uid", "uid", "card_id", "card")
-        ) or bool(rec.get("target_paths"))
-        if not has_scope_anchor:
+        if not _record_has_visible_isolated_anchor(rec, eff_viewer, vis_iso_anchors):
             return True
     for txt_k in ("name", "summary", "reason", "content"):
         tv = rec.get(txt_k)
@@ -8207,6 +8390,11 @@ def _tool_autopilot_status(server: "EosMcpServer", args: dict[str, Any]) -> dict
     oos_ep_names, oos_rel_prefixes, oos_card_uids, oos_only_cids = _collect_out_of_scope_for_viewer(
         server.repo_root, eff_viewer_ap
     )
+    ap_vis_iso_anchors = (
+        _collect_visible_isolated_anchors(server.repo_root, eff_viewer_ap)
+        if not eff_viewer_ap.can_see("local_private") and ap_has_isolated
+        else None
+    )
     use_binary_priv_sets = bool(exclude_private and not ap_has_isolated)
     private_epic_names, private_rel_prefixes, private_epic_dirs = (
         _collect_private_epic_scope(server.repo_root) if use_binary_priv_sets else (set(), [], [])
@@ -8221,7 +8409,12 @@ def _tool_autopilot_status(server: "EosMcpServer", args: dict[str, Any]) -> dict
     filt_card_uids = set(oos_card_uids) | set(private_card_uids)
     filt_only_cids = set(oos_only_cids) | set(private_only_card_ids)
     need_ap_filter = bool(
-        exclude_private or filt_ep_names or filt_rel_prefixes or filt_card_uids or filt_only_cids
+        exclude_private
+        or filt_ep_names
+        or filt_rel_prefixes
+        or filt_card_uids
+        or filt_only_cids
+        or not eff_viewer_ap.can_see("local_private")
     )
 
     if need_ap_filter and isinstance(raw_ks.get("reason"), str) and raw_ks["reason"]:
@@ -8293,6 +8486,7 @@ def _tool_autopilot_status(server: "EosMcpServer", args: dict[str, Any]) -> dict
                     oos_card_uids=filt_card_uids,
                     oos_only_card_ids=filt_only_cids,
                     check_is_private_flag=use_binary_priv_sets,
+                    vis_iso_anchors=ap_vis_iso_anchors,
                 )
             ]
             wins = sum(1 for e in visible_ledger if e.get("outcome") == "win")
@@ -8788,6 +8982,50 @@ def _is_reflex_key_out_of_scope(
     return False
 
 
+def _reflex_item_has_visible_isolated_anchor(
+    item: Mapping[str, Any],
+    viewer: Any,
+    vis_iso_anchors: tuple[set[str], list[str], set[str], set[str]] | None,
+) -> bool:
+    """Return True only when a ``private=True`` reflex item anchors to a non-core scope visible to ``viewer``."""
+    if viewer is None:
+        return False
+    cs = streams_mod._storage_spi()
+    item_scope = str(item.get("scope_id") or "").strip()
+    if item_scope:
+        try:
+            norm_scope = cs.normalize_scope_id(item_scope)
+        except Exception:  # noqa: BLE001
+            return False
+        return norm_scope not in cs.CORE_SCOPE_TIERS and bool(viewer.can_see(norm_scope))
+    if vis_iso_anchors is None:
+        return False
+    iso_ep_names, iso_rel_prefixes, iso_card_uids, iso_only_cids = vis_iso_anchors
+    if not (iso_ep_names or iso_rel_prefixes or iso_card_uids):
+        return False
+    ep_a = str(item.get("epic_id") or item.get("epic") or "").strip()
+    cid_a = str(item.get("card_id") or item.get("card") or "").strip()
+    if ep_a and cid_a:
+        return f"{ep_a}/{cid_a}" in iso_card_uids
+    uid_a = str(item.get("card_uid") or "").strip()
+    if uid_a:
+        st_u = _strip_reflex_target_prefixes(uid_a)
+        return st_u in iso_card_uids or ("/" not in st_u and st_u in iso_only_cids)
+    for fk in ("target_key", "card_hop_key", "hop_key", "dedup_key", "chain_id"):
+        raw_v = str(item.get(fk) or "").strip()
+        if not raw_v:
+            continue
+        for part in (raw_v, *raw_v.split("::")):
+            st = _strip_reflex_target_prefixes(part)
+            if st in iso_card_uids:
+                return True
+    if ep_a and not cid_a:
+        return ep_a in iso_ep_names or _is_private_path_or_epic_ref(
+            ep_a, iso_ep_names, iso_rel_prefixes
+        )
+    return False
+
+
 def _sanitize_reflex_items_list(
     server: "EosMcpServer",
     items: list[dict[str, Any]],
@@ -8802,6 +9040,7 @@ def _sanitize_reflex_items_list(
     oos_only_card_ids: set[str] | None = None,
     viewer: Any = None,
     use_binary_priv_sets: bool | None = None,
+    vis_iso_anchors: tuple[set[str], list[str], set[str], set[str]] | None = None,
 ) -> list[dict[str, Any]]:
     filt_ep_names = set(private_epic_names) | set(oos_epic_names or ())
     filt_rel_prefixes = list(dict.fromkeys([*private_rel_prefixes, *(oos_rel_prefixes or ())]))
@@ -8853,11 +9092,7 @@ def _sanitize_reflex_items_list(
             if drop_item:
                 continue
         if bool(item.get("private", False)) and not can_see_lp:
-            ep_a = str(item.get("epic_id") or item.get("epic") or "").strip()
-            cid_a = str(item.get("card_id") or item.get("card") or "").strip()
-            uid_a = str(item.get("card_uid") or "").strip() or (f"{ep_a}/{cid_a}" if ep_a and cid_a else "")
-            tk_a = _strip_reflex_target_prefixes(str(item.get("target_key") or ""))
-            if not (uid_a or ("/" in tk_a)):
+            if not _reflex_item_has_visible_isolated_anchor(item, viewer, vis_iso_anchors):
                 continue
         row = dict(item)
         author = str(row.get("author") or row.get("from_agent") or "")
@@ -8904,6 +9139,11 @@ def _tool_reflex_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
     oos_ep_names, oos_rel_prefixes, oos_card_uids, oos_only_cids = _collect_out_of_scope_for_viewer(
         server.repo_root, eff_viewer_rx
     )
+    rx_vis_iso_anchors = (
+        _collect_visible_isolated_anchors(server.repo_root, eff_viewer_rx)
+        if not eff_viewer_rx.can_see("local_private") and rx_has_isolated
+        else None
+    )
     private_epic_names, private_rel_prefixes, private_epic_dirs = (
         _collect_private_epic_scope(server.repo_root) if use_binary_priv_sets else (set(), [], [])
     )
@@ -8917,7 +9157,12 @@ def _tool_reflex_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
     filt_card_uids = set(oos_card_uids) | set(private_card_uids)
     filt_only_cids = set(oos_only_cids) | set(private_only_cids)
     need_rx_filter = bool(
-        use_binary_priv_sets or filt_ep_names or filt_rel_prefixes or filt_card_uids or filt_only_cids
+        use_binary_priv_sets
+        or filt_ep_names
+        or filt_rel_prefixes
+        or filt_card_uids
+        or filt_only_cids
+        or not eff_viewer_rx.can_see("local_private")
     )
 
     status_res = _call_with_optional_viewer(
@@ -8955,18 +9200,39 @@ def _tool_reflex_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
             oos_only_card_ids=filt_only_cids,
             viewer=eff_viewer_rx,
             use_binary_priv_sets=use_binary_priv_sets,
+            vis_iso_anchors=rx_vis_iso_anchors,
         )
 
-    def _filter_reflex_map(raw_map: Any) -> dict[str, Any]:
+    def _key_in_dropped(k: Any, dropped_keys: set[str]) -> bool:
+        if not dropped_keys:
+            return False
+        ks = str(k or "").strip()
+        if not ks:
+            return False
+        if ks in dropped_keys or _strip_reflex_target_prefixes(ks) in dropped_keys:
+            return True
+        if "::" in ks:
+            for part in ks.split("::")[1:]:
+                ps = part.strip()
+                if ps and (ps in dropped_keys or _strip_reflex_target_prefixes(ps) in dropped_keys):
+                    return True
+        return False
+
+    def _filter_reflex_map(raw_map: Any, *, dropped_keys: set[str] | None = None) -> dict[str, Any]:
         if not isinstance(raw_map, Mapping):
             return {}
-        if not need_rx_filter:
+        dk = dropped_keys or set()
+        if not need_rx_filter and not dk:
             return dict(raw_map)
         return {
             k: v
             for k, v in raw_map.items()
-            if not _is_reflex_key_out_of_scope(
-                k, filt_ep_names, filt_rel_prefixes, filt_card_uids, filt_only_cids
+            if not _key_in_dropped(k, dk)
+            and (
+                not need_rx_filter
+                or not _is_reflex_key_out_of_scope(
+                    k, filt_ep_names, filt_rel_prefixes, filt_card_uids, filt_only_cids
+                )
             )
         }
 
@@ -8979,11 +9245,41 @@ def _tool_reflex_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
         dedup_count_out = 0
     else:
         raw_recent = list(status_res.get("recent_events") or [])
-        recent_events = _sanitize_reflex_items(raw_recent)
+        dropped_recent_keys: set[str] = set()
+        kept_recent_keys: set[str] = set()
+        recent_events = []
+
+        def _collect_item_keys(item_obj: Mapping[str, Any], dest: set[str]) -> None:
+            for _kf in ("hop_key", "card_hop_key", "target_key", "dedup_key", "chain_id", "card_uid"):
+                _kv = str(item_obj.get(_kf) or "").strip()
+                if not _kv:
+                    continue
+                dest.add(_kv)
+                _st = _strip_reflex_target_prefixes(_kv)
+                if _st:
+                    dest.add(_st)
+                if "::" in _kv:
+                    for _part in _kv.split("::")[1:]:
+                        _ps = _part.strip()
+                        if _ps:
+                            dest.add(_ps)
+                            _pss = _strip_reflex_target_prefixes(_ps)
+                            if _pss:
+                                dest.add(_pss)
+
+        for _raw_item in raw_recent:
+            _kept = _sanitize_reflex_items([_raw_item])
+            if _kept:
+                recent_events.extend(_kept)
+                if isinstance(_raw_item, Mapping):
+                    _collect_item_keys(_raw_item, kept_recent_keys)
+            elif isinstance(_raw_item, Mapping):
+                _collect_item_keys(_raw_item, dropped_recent_keys)
+        dropped_recent_keys -= kept_recent_keys
         dropped_recent = max(0, len(raw_recent) - len(recent_events))
         dedup_count_out = max(0, int(status_res.get("dedup_history_count") or 0) - dropped_recent)
-        hop_counts_out = _filter_reflex_map(status_res.get("hop_counts"))
-        last_fired_out = _filter_reflex_map(status_res.get("last_fired_at"))
+        hop_counts_out = _filter_reflex_map(status_res.get("hop_counts"), dropped_keys=dropped_recent_keys)
+        last_fired_out = _filter_reflex_map(status_res.get("last_fired_at"), dropped_keys=dropped_recent_keys)
         wake_recs = _sanitize_reflex_items(list(eval_res.get("wake_recommendations") or []))
 
     payload: dict[str, Any] = {
@@ -9060,8 +9356,18 @@ def _tool_skills_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
     filt_rel_prefixes = list(dict.fromkeys([*oos_rel_prefixes, *priv_rels]))
     filt_card_uids = set(oos_card_uids) | set(priv_card_uids)
     filt_only_cids = set(oos_only_cids) | set(priv_only_cids)
+    sk_vis_iso_anchors = (
+        _collect_visible_isolated_anchors(server.repo_root, eff_viewer_sk)
+        if not eff_viewer_sk.can_see("local_private") and sk_has_isolated
+        else None
+    )
     need_sk_filter = bool(
-        exclude_private or filt_ep_names or filt_rel_prefixes or filt_card_uids or filt_only_cids
+        exclude_private
+        or filt_ep_names
+        or filt_rel_prefixes
+        or filt_card_uids
+        or filt_only_cids
+        or not eff_viewer_sk.can_see("local_private")
     )
 
     status = cns_skills.get_skills_status(
@@ -9086,6 +9392,7 @@ def _tool_skills_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
                 oos_card_uids=filt_card_uids,
                 oos_only_card_ids=filt_only_cids,
                 check_is_private_flag=use_binary_priv_sets,
+                vis_iso_anchors=sk_vis_iso_anchors,
             )
 
         try:

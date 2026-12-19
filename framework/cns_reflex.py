@@ -2528,6 +2528,7 @@ def _collect_repo_events(
                 "event_id": msg_id,
                 "event_type": ev_type,
                 "epic_id": msg_epic,
+                "card_id": msg_card,
                 "private": msg_priv,
                 "trust_tier": tier,
                 "target_key": msg_id or to_field or "board",
@@ -4419,6 +4420,8 @@ def get_reflex_status(
         vis_nonpriv_cids: set[str] = set()
         vis_card_uids: set[str] = set()
         vis_ep_ids: set[str] = set()
+        vis_iso_card_uids: set[str] = set()
+        vis_iso_ep_ids: set[str] = set()
         need_scope_filter = bool(exclude_private or viewer is not None)
         if need_scope_filter:
             policy = cns_privacy.load_privacy_policy(root)
@@ -4499,6 +4502,9 @@ def get_reflex_status(
                     ep_rel = ep_d.name
                 meta_dir = cns_config.resolve_epic_meta_dir(ep_d)
                 ep_sc_val = _sidecar_scope_for_rel(sidecar_scopes, f"{ep_rel}/{meta_dir.name}/EPIC.md")
+                ep_sc_dir = _sidecar_scope_for_rel(sidecar_scopes, ep_rel)
+                if ep_sc_dir is not None:
+                    ep_sc_val = _narrow_scope_monotonic(ep_sc_val, ep_sc_dir) if ep_sc_val else ep_sc_dir
                 ep_is_priv = cns_privacy.is_epic_in_private_stream(root, ep_d)
                 ep_names_base = (ep_d.name, ep_rel)
                 if ep_sc_val is not None and not eff_viewer.can_see(ep_sc_val):
@@ -4522,15 +4528,49 @@ def get_reflex_status(
                         continue
                     raise
                 ep_names_all = tuple(dict.fromkeys([eid_pub, ep_d.name, ep_rel]))
-                ep_oos = bool(
-                    (ep_sc_val is not None and not eff_viewer.can_see(ep_sc_val))
-                    or (ep_is_priv and not eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE))
-                )
+                ep_fm_scope = ""
+                ep_fm_is_lp = False
+                ep_fm_is_rp = False
+                ep_md_path = meta_dir / "EPIC.md"
+                if ep_md_path.is_file() and not ep_md_path.is_symlink():
+                    try:
+                        ep_fm = cns_triggers._split_front_matter(ep_md_path, viewer=eff_viewer, repo_root=root)
+                    except (cs.ArtifactLockedError, cs.ArtifactRedactedError, cs.PathEscapeError) as exc:
+                        if isinstance(exc, cs.PathEscapeError) or _should_skip_locked_scope(
+                            exc, exclude_private=exclude_private, viewer=eff_viewer
+                        ):
+                            for en in ep_names_all:
+                                if en:
+                                    out_of_scope_prefixes.add(en)
+                                    if exclude_private:
+                                        private_prefixes.add(en)
+                            _record_work_dir_stems(ep_d, ep_names_all, mark_oos=True, mark_priv=bool(exclude_private))
+                            continue
+                        raise
+                    if isinstance(ep_fm, dict):
+                        ep_fm_scope = str(ep_fm.get("scope_id") or "").strip()
+                        ep_vis_fm = str(ep_fm.get("visibility") or "").strip().lower()
+                        ep_fm_is_lp = (ep_fm.get("private") is True) or (ep_fm.get("is_private") is True) or ep_vis_fm in (
+                            "private",
+                            "local_private",
+                            "internal",
+                        )
+                        ep_fm_is_rp = ep_vis_fm == "repo_private"
+                ep_eff_scope = cs.SCOPE_PUBLIC
+                if ep_fm_scope:
+                    ep_eff_scope = _narrow_scope_monotonic(ep_eff_scope, ep_fm_scope)
+                if ep_sc_val is not None:
+                    ep_eff_scope = _narrow_scope_monotonic(ep_eff_scope, ep_sc_val)
+                if ep_fm_is_rp:
+                    ep_eff_scope = _narrow_scope_monotonic(ep_eff_scope, cs.SCOPE_REPO_PRIVATE)
+                if ep_is_priv or ep_fm_is_lp:
+                    ep_eff_scope = _narrow_scope_monotonic(ep_eff_scope, cs.SCOPE_LOCAL_PRIVATE)
+                ep_oos = bool(not eff_viewer.can_see(ep_eff_scope))
                 if ep_oos:
                     for en in ep_names_all:
                         if en:
                             out_of_scope_prefixes.add(en)
-                if exclude_private and (ep_is_priv or (ep_sc_val is not None and ep_sc_val != "public")):
+                if exclude_private and (ep_is_priv or ep_eff_scope != cs.SCOPE_PUBLIC):
                     for en in ep_names_all:
                         if en:
                             private_prefixes.add(en)
@@ -4540,6 +4580,8 @@ def get_reflex_status(
                 for en in ep_names_all:
                     if en:
                         vis_ep_ids.add(en)
+                        if ep_eff_scope not in cs.CORE_SCOPE_TIERS:
+                            vis_iso_ep_ids.add(en)
 
                 # Always inspect every card file under work/*.md (including inside public epics
                 # and even when exclude_private=False) so sidecar/frontmatter/locked cards are caught.
@@ -4602,12 +4644,16 @@ def get_reflex_status(
                     card_vis_fm = str(meta.get("visibility") or "").strip().lower()
                     card_is_lp = (meta.get("private") is True) or card_vis_fm in ("private", "local_private", "internal")
                     card_is_rp = card_vis_fm == "repo_private"
-                    card_oos = bool(
-                        (card_fm_scope and not eff_viewer.can_see(card_fm_scope))
-                        or (c_sc_val is not None and not eff_viewer.can_see(c_sc_val))
-                        or (card_is_rp and not eff_viewer.can_see(cs.SCOPE_REPO_PRIVATE))
-                        or (card_is_lp and not eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE))
-                    )
+                    card_eff_scope = ep_eff_scope
+                    if card_fm_scope:
+                        card_eff_scope = _narrow_scope_monotonic(card_eff_scope, card_fm_scope)
+                    if c_sc_val is not None:
+                        card_eff_scope = _narrow_scope_monotonic(card_eff_scope, c_sc_val)
+                    if card_is_rp:
+                        card_eff_scope = _narrow_scope_monotonic(card_eff_scope, cs.SCOPE_REPO_PRIVATE)
+                    if card_is_lp:
+                        card_eff_scope = _narrow_scope_monotonic(card_eff_scope, cs.SCOPE_LOCAL_PRIVATE)
+                    card_oos = bool(not eff_viewer.can_see(card_eff_scope))
                     if card_oos:
                         for c_tok in cids_both:
                             oos_cids.add(c_tok)
@@ -4622,6 +4668,8 @@ def get_reflex_status(
                             for en in ep_names_all:
                                 if en:
                                     vis_card_uids.add(f"{en}/{c_tok}")
+                                    if card_eff_scope not in cs.CORE_SCOPE_TIERS:
+                                        vis_iso_card_uids.add(f"{en}/{c_tok}")
                     if exclude_private:
                         card_priv = bool(
                             ep_is_priv
@@ -4684,51 +4732,106 @@ def get_reflex_status(
             return False
 
         def _has_visible_anchor(entry: Mapping[str, Any]) -> bool:
-            for fk in ("card_uid", "target_key", "card_hop_key", "hop_key", "dedup_key", "chain_id"):
+            ev_scope = str(entry.get("scope_id") or "").strip()
+            if ev_scope:
+                return ev_scope not in cs.CORE_SCOPE_TIERS and bool(eff_viewer.can_see(ev_scope))
+            ev_ep = str(entry.get("epic_id") or entry.get("epic") or "").strip()
+            ev_cid = str(entry.get("card_id") or entry.get("card") or "").strip()
+            if ev_ep and ev_cid:
+                return f"{ev_ep}/{ev_cid}" in vis_iso_card_uids
+            ev_uid = str(entry.get("card_uid") or "").strip()
+            if ev_uid:
+                return _strip_reflex_prefixes(ev_uid) in vis_iso_card_uids
+            for fk in ("target_key", "card_hop_key", "hop_key", "dedup_key", "chain_id"):
                 raw_v = str(entry.get(fk) or "").strip()
                 if not raw_v:
                     continue
                 for part in (raw_v, *raw_v.split("::")):
                     st = _strip_reflex_prefixes(part)
-                    if st in vis_card_uids:
+                    if st in vis_iso_card_uids:
                         return True
-            ev_ep = str(entry.get("epic_id") or entry.get("epic") or "").strip()
-            ev_cid = str(entry.get("card_id") or entry.get("card") or "").strip()
-            if ev_ep and ev_cid and f"{ev_ep}/{ev_cid}" in vis_card_uids:
-                return True
-            if ev_ep and ev_ep in vis_ep_ids and not ev_cid:
-                return True
+            if ev_ep and not ev_cid:
+                return ev_ep in vis_iso_ep_ids
             return False
 
-        if exclude_private or blocked_prefixes or blocked_cids or (viewer is not None and not can_see_lp):
+        if need_scope_filter:
             priv_keys_state: set[str] = set()
             if exclude_private:
                 priv_keys_state = {
                     str(k) for k in (state.get("private_keys") or []) if isinstance(k, str) and k
                 }
-                try:
-                    bdir = cns_board.board_dir(root)
-                    msg_path = cns_board._messages_path(bdir)
-                    if msg_path.is_file():
-                        for msg in cns_board._read_messages_readonly(msg_path):
-                            if not isinstance(msg, dict):
-                                continue
-                            m_ep = str(msg.get("epic") or "").strip()
-                            m_priv = (
-                                bool(msg.get("private", False))
-                                or str(msg.get("visibility") or "").strip().lower() == "private"
-                                or (
-                                    bool(m_ep)
-                                    and any(m_ep == p or m_ep.startswith(p + "/") for p in blocked_prefixes if p)
+            try:
+                bdir = cns_board.board_dir(root)
+                msg_path = cns_board._messages_path(bdir)
+                if msg_path.is_file():
+                    for msg in cns_board._read_messages_readonly(msg_path):
+                        if not isinstance(msg, dict):
+                            continue
+                        m_ep = str(msg.get("epic") or msg.get("epic_id") or "").strip()
+                        m_card = str(msg.get("card") or msg.get("card_id") or "").strip()
+                        m_card_uid = str(msg.get("card_uid") or "").strip()
+                        if "/" in m_card:
+                            _ce, _cc = m_card.split("/", 1)
+                            if not m_ep:
+                                m_ep = _ce.strip()
+                            m_card = _cc.strip()
+                        if not m_card_uid and m_ep and m_card:
+                            m_card_uid = f"{m_ep}/{m_card}"
+                        m_scope = str(msg.get("scope_id") or "").strip()
+                        m_vis = str(msg.get("visibility") or "").strip().lower()
+                        m_ep_blocked = bool(
+                            m_ep
+                            and any(m_ep == p or m_ep.startswith(p + "/") for p in blocked_prefixes if p)
+                        )
+                        m_card_blocked = bool(
+                            (
+                                m_card_uid
+                                and (
+                                    m_card_uid in out_of_scope_card_uids
+                                    or m_card_uid in blocked_prefixes
+                                    or any(
+                                        m_card_uid == p or m_card_uid.startswith(p + "/")
+                                        for p in blocked_prefixes
+                                        if p
+                                    )
                                 )
                             )
-                            if m_priv:
-                                mid = str(msg.get("id") or "").strip()
-                                if mid:
-                                    priv_keys_state.add(mid)
-                                    priv_keys_state.add(f"board:{mid}")
-                except Exception:  # noqa: BLE001
-                    pass
+                            or (m_card and m_card in blocked_cids)
+                        )
+                        m_blocked = bool(
+                            (m_scope and not eff_viewer.can_see(m_scope))
+                            or (m_vis == "repo_private" and not eff_viewer.can_see(cs.SCOPE_REPO_PRIVATE))
+                            or (
+                                (bool(msg.get("private", False)) or m_vis in ("private", "local_private", "internal"))
+                                and not can_see_lp
+                            )
+                            or m_ep_blocked
+                            or m_card_blocked
+                        )
+                        m_priv = bool(
+                            exclude_private
+                            and (
+                                bool(msg.get("private", False))
+                                or m_vis in ("private", "local_private", "internal", "repo_private")
+                                or (m_ep and any(m_ep == p or m_ep.startswith(p + "/") for p in private_prefixes if p))
+                                or (
+                                    m_card_uid
+                                    and any(
+                                        m_card_uid == p or m_card_uid.startswith(p + "/")
+                                        for p in private_prefixes
+                                        if p
+                                    )
+                                )
+                                or (m_card and m_card in priv_only_cids)
+                            )
+                        )
+                        if m_blocked or m_priv:
+                            mid = str(msg.get("id") or "").strip()
+                            if mid:
+                                priv_keys_state.add(mid)
+                                priv_keys_state.add(f"board:{mid}")
+            except Exception:  # noqa: BLE001
+                pass
 
             allow_priv_paths = bool(not exclude_private and can_see_lp)
 
@@ -4789,13 +4892,19 @@ def get_reflex_status(
                             break
                 if drop_entry:
                     for hk_name in ("hop_key", "card_hop_key"):
-                        hv = str(entry.get(hk_name) or "")
+                        hv = str(entry.get(hk_name) or "").strip()
                         if hv:
                             blocked_hop_keys.add(hv)
+                            hs = _strip_reflex_prefixes(hv)
+                            if hs:
+                                blocked_hop_keys.add(hs)
                     for tk_name in ("target_key", "dedup_key", "chain_id", "card_uid"):
-                        tv = str(entry.get(tk_name) or "")
+                        tv = str(entry.get(tk_name) or "").strip()
                         if tv:
                             blocked_targets.add(tv)
+                            ts_val = _strip_reflex_prefixes(tv)
+                            if ts_val:
+                                blocked_targets.add(ts_val)
                     continue
                 visible_hist.append(entry)
             def _key_in_blocked_sets(key_str: str, *, include_hop_keys: bool = True) -> bool:
@@ -4828,7 +4937,7 @@ def get_reflex_status(
             visible_cd = {
                 k: v
                 for k, v in raw_cd.items()
-                if not _key_in_blocked_sets(k, include_hop_keys=False) and not _is_blocked_target(k)
+                if not _key_in_blocked_sets(k, include_hop_keys=True) and not _is_blocked_target(k)
             }
         else:
             visible_hist = raw_hist
