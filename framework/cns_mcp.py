@@ -1600,51 +1600,43 @@ def _collect_private_epic_scope(repo_root: Path) -> tuple[set[str], list[str], l
 
 
 def _load_sidecar_scope_map(repo_root: Path) -> tuple[dict[str, str], bool]:
-    """Load ``.cns-local`` (or legacy ``.eos-local``) sidecar scope map for default mount.
+    """Monotonically merge ``.eos-local`` and ``.cns-local`` sidecar scope maps for default mount.
 
     Returns ``(scope_map, ok)``. When neither sidecar file exists (and neither
-    is a symlink), returns ``({}, True)``. On symlink/corruption/IO failure,
+    dir/file is a symlink), returns ``({}, True)``. On symlink, non-regular file,
+    corruption, invalid scope entry, or IO failure on EITHER sidecar path,
     returns ``({}, False)`` so callers fail closed.
     """
     cs = streams_mod._storage_spi()
     try:
+        import cns_storage_git as _cs_git  # noqa: PLC0415
+
         repo_res = Path(repo_root).expanduser().resolve()
-        cns_dir = repo_res / ".cns-local"
-        eos_dir = repo_res / ".eos-local"
-        for d_cand in (cns_dir, eos_dir):
+        max_bytes = int(getattr(cs, "DEFAULT_MAX_ARTIFACT_BYTES", 8 * 1024 * 1024))
+        merged: dict[str, str] = {}
+        for dname in (".eos-local", ".cns-local"):
+            d_cand = repo_res / dname
             try:
                 dst = os.lstat(d_cand)
             except FileNotFoundError:
                 continue
-            if stat.S_ISLNK(dst.st_mode):
+            except OSError:
                 return {}, False
-        sc_p = cns_dir / "storage_scopes_default.json"
-        legacy_sc_p = eos_dir / "storage_scopes_default.json"
-        chosen: Path | None = None
-        for cand in (sc_p, legacy_sc_p):
+            if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+                return {}, False
+            sc_cand = d_cand / "storage_scopes_default.json"
             try:
-                st = os.lstat(cand)
+                st = os.lstat(sc_cand)
             except FileNotFoundError:
                 continue
-            if stat.S_ISLNK(st.st_mode):
+            except OSError:
                 return {}, False
-            if not stat.S_ISREG(st.st_mode):
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                 return {}, False
-            if chosen is None:
-                chosen = cand
-        if chosen is None:
-            return {}, True
-        import cns_storage_git as _cs_git  # noqa: PLC0415
-
-        if chosen == sc_p:
-            sc_store = _cs_git.GitPlainStore(repo_res)
-            with sc_store._lock:
-                raw_map = dict(sc_store._load_scope_map_locked())
-        else:
             raw_bytes, _st_r = _cs_git._read_regular_nofollow(
-                chosen,
-                max_bytes=int(getattr(cs, "DEFAULT_MAX_ARTIFACT_BYTES", 8 * 1024 * 1024)),
-                ref_uri=f"cns://git_plain/{cs.DEFAULT_MOUNT}/.eos-local/storage_scopes_default.json",
+                sc_cand,
+                max_bytes=max_bytes,
+                ref_uri=f"cns://git_plain/{cs.DEFAULT_MOUNT}/{dname}/storage_scopes_default.json",
             )
             decoded = json.loads(raw_bytes.decode("utf-8"))
             if not isinstance(decoded, dict):
@@ -1657,12 +1649,18 @@ def _load_sidecar_scope_map(repo_root: Path) -> tuple[dict[str, str], bool]:
                 raw_map = dict(decoded["scopes"])
             else:
                 raw_map = decoded
-        norm_map: dict[str, str] = {}
-        for k, v in raw_map.items():
-            clean_k = str(k or "").replace("\\", "/").lstrip("/")
-            if clean_k and v is not None:
-                norm_map[clean_k] = cs.normalize_scope_id(str(v))
-        return norm_map, True
+            for k, v in raw_map.items():
+                if not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip():
+                    return {}, False
+                clean_k = k.replace("\\", "/").lstrip("/")
+                if not clean_k:
+                    return {}, False
+                norm_v = cs.normalize_scope_id(v)
+                prev = merged.get(clean_k)
+                merged[clean_k] = (
+                    _cs_git._more_restrictive_scope(prev, norm_v) if prev is not None else norm_v
+                )
+        return merged, True
     except Exception:  # noqa: BLE001 — fail closed on sidecar read/parse error
         return {}, False
 
@@ -1847,7 +1845,7 @@ def _collect_out_of_scope_for_viewer(
             private_rel_prefixes=private_rel_prefixes,
         )
         ep_visible = bool(eff_viewer.can_see(ep_scope))
-        if not ep_visible:
+        if not ep_visible or not sidecar_ok:
             if ep.name:
                 oos_epic_names.add(ep.name)
             if ep.root.name:
@@ -1859,7 +1857,34 @@ def _collect_out_of_scope_for_viewer(
                 pass
         try:
             cards, _ = epic_mod.load_cards(ep, viewer=local_cli_viewer)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 — fail closed: mark epic & work/*.md stems out of scope
+            if ep.name:
+                oos_epic_names.add(ep.name)
+            if ep.root.name:
+                oos_epic_names.add(ep.root.name)
+            _add_oos_rel(ep.display(ep.root))
+            try:
+                _add_oos_rel(ep.root.resolve().relative_to(res_root).as_posix())
+            except ValueError:
+                pass
+            for wdir in (
+                getattr(ep, "work_dir", None),
+                ep.root / "_cns" / "work",
+                ep.root / "_eos" / "work",
+            ):
+                if wdir is None:
+                    continue
+                try:
+                    wpath = Path(wdir)
+                    if not wpath.is_dir() or wpath.is_symlink():
+                        continue
+                    for md_entry in wpath.iterdir():
+                        if md_entry.suffix.lower() == ".md" and md_entry.stem:
+                            cid_fb = md_entry.stem
+                            oos_card_uids.add(f"{ep.name}/{cid_fb}")
+                            oos_cids.add(cid_fb)
+                except OSError:
+                    continue
             continue
         for cid, card in cards.items():
             uid = f"{ep.name}/{cid}"
@@ -2187,6 +2212,69 @@ def _scrub_private_refs(
         if len(term) >= 4:
             s = s.replace(term, "[redacted]")
     return cns_proof.sanitize_public_text(s, repo_root=repo_root)
+
+
+def _scrub_oos_text(
+    text: Any,
+    repo_root: Path,
+    oos_epic_names: set[str],
+    oos_rel_prefixes: list[str],
+    oos_card_uids: set[str],
+    oos_only_card_ids: set[str],
+    extra_terms: Sequence[str] = (),
+) -> str:
+    """Scrub out-of-scope epics, paths, card UIDs, word-bounded bare card IDs, and extra terms."""
+    s = _scrub_private_refs(
+        text,
+        repo_root,
+        oos_epic_names,
+        oos_rel_prefixes,
+        extra_terms=[*oos_card_uids, *extra_terms],
+    )
+    if not s or not oos_only_card_ids:
+        return s
+    for cid in sorted({str(c).strip() for c in oos_only_card_ids if len(str(c or "").strip()) >= 2}, key=len, reverse=True):
+        s = re.sub(rf"(?<![A-Za-z0-9_-]){re.escape(cid)}(?![A-Za-z0-9_-])", "[redacted]", s)
+    return s
+
+
+def _is_autopilot_record_oos_for_viewer(
+    rec: Mapping[str, Any],
+    *,
+    eff_viewer: Any,
+    oos_epic_names: set[str],
+    oos_rel_prefixes: list[str],
+    oos_card_uids: set[str],
+    oos_only_card_ids: set[str],
+    check_is_private_flag: bool,
+) -> bool:
+    """Return True if a ledger/skill/observation/proposal record is out of scope for ``eff_viewer``."""
+    if _is_autopilot_record_private(
+        rec,
+        oos_epic_names,
+        oos_rel_prefixes,
+        oos_card_uids,
+        oos_only_card_ids,
+        check_is_private_flag=check_is_private_flag,
+    ):
+        return True
+    cs = streams_mod._storage_spi()
+    if not eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE) and (
+        bool(rec.get("is_private")) or str(rec.get("visibility") or "").strip().lower() == "private"
+    ):
+        has_scope_anchor = any(
+            str(rec.get(k) or "").strip()
+            for k in ("epic_id", "epic", "card_uid", "source_card_uid", "uid", "card_id", "card")
+        ) or bool(rec.get("target_paths"))
+        if not has_scope_anchor:
+            return True
+    for txt_k in ("name", "summary", "reason", "content"):
+        tv = rec.get(txt_k)
+        if isinstance(tv, str) and tv and _text_mentions_out_of_scope_card(
+            tv, oos_epic_names, oos_rel_prefixes, oos_card_uids, oos_only_card_ids
+        ):
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -8114,11 +8202,51 @@ def _tool_autopilot_status(server: "EosMcpServer", args: dict[str, Any]) -> dict
                 raw_ks["reason"], kind="peer_content", author=ks_actor, trust_tier=ks_tier
             )
 
+    eff_viewer_ap = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    ap_has_isolated = _viewer_has_isolated_scope(eff_viewer_ap)
+    oos_ep_names, oos_rel_prefixes, oos_card_uids, oos_only_cids = _collect_out_of_scope_for_viewer(
+        server.repo_root, eff_viewer_ap
+    )
+    use_binary_priv_sets = bool(exclude_private and not ap_has_isolated)
+    private_epic_names, private_rel_prefixes, private_epic_dirs = (
+        _collect_private_epic_scope(server.repo_root) if use_binary_priv_sets else (set(), [], [])
+    )
+    private_card_uids, private_only_card_ids = (
+        _collect_private_card_scope(server.repo_root, private_epic_names, private_rel_prefixes, private_epic_dirs)
+        if use_binary_priv_sets
+        else (set(), set())
+    )
+    filt_ep_names = set(oos_ep_names) | set(private_epic_names)
+    filt_rel_prefixes = list(dict.fromkeys([*oos_rel_prefixes, *private_rel_prefixes]))
+    filt_card_uids = set(oos_card_uids) | set(private_card_uids)
+    filt_only_cids = set(oos_only_cids) | set(private_only_card_ids)
+    need_ap_filter = bool(
+        exclude_private or filt_ep_names or filt_rel_prefixes or filt_card_uids or filt_only_cids
+    )
+
+    if need_ap_filter and isinstance(raw_ks.get("reason"), str) and raw_ks["reason"]:
+        raw_ks["reason"] = _scrub_oos_text(
+            raw_ks["reason"],
+            server.repo_root,
+            filt_ep_names,
+            filt_rel_prefixes,
+            filt_card_uids,
+            filt_only_cids,
+        )
+
     raw_agents = cns_board.list_agent_registry(
         server.repo_root,
         include_inactive=include_inactive,
         exclude_private=exclude_private,
     )
+    if need_ap_filter:
+        raw_agents = [
+            row
+            for row in raw_agents
+            if not _is_board_row_out_of_scope(
+                row, filt_ep_names, filt_rel_prefixes, filt_card_uids, filt_only_cids
+            )
+        ]
     agents_out: list[dict[str, Any]] = []
     for row in raw_agents[:limit]:
         item = dict(row)
@@ -8136,41 +8264,35 @@ def _tool_autopilot_status(server: "EosMcpServer", args: dict[str, Any]) -> dict
                 )
         agents_out.append(item)
 
-    private_epic_names, private_rel_prefixes, private_epic_dirs = (
-        _collect_private_epic_scope(server.repo_root) if exclude_private else (set(), [], [])
-    )
-    private_card_uids, private_only_card_ids = (
-        _collect_private_card_scope(server.repo_root, private_epic_names, private_rel_prefixes, private_epic_dirs)
-        if exclude_private
-        else (set(), set())
-    )
-    eff_viewer_ap = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
     ledger_ok = True
     ledger_error: str | None = None
     try:
         ledger_obj = cns_autopilot_kernel.ResultsLedger(server.repo_root)
         ledger_summary = _call_with_optional_viewer(
             ledger_obj.summarize,
-            exclude_private=exclude_private,
+            exclude_private=use_binary_priv_sets,
             limit=limit,
             viewer=eff_viewer_ap,
         )
-        if exclude_private:
+        if need_ap_filter:
             all_ledger_entries = _call_with_optional_viewer(
                 ledger_obj.list_entries,
                 limit=0,
-                exclude_private=True,
+                exclude_private=use_binary_priv_sets,
                 viewer=eff_viewer_ap,
             )
             visible_ledger = [
                 dict(e)
                 for e in all_ledger_entries
-                if not _is_autopilot_record_private(
+                if isinstance(e, Mapping)
+                and not _is_autopilot_record_oos_for_viewer(
                     e,
-                    private_epic_names,
-                    private_rel_prefixes,
-                    private_card_uids,
-                    private_only_card_ids,
+                    eff_viewer=eff_viewer_ap,
+                    oos_epic_names=filt_ep_names,
+                    oos_rel_prefixes=filt_rel_prefixes,
+                    oos_card_uids=filt_card_uids,
+                    oos_only_card_ids=filt_only_cids,
+                    check_is_private_flag=use_binary_priv_sets,
                 )
             ]
             wins = sum(1 for e in visible_ledger if e.get("outcome") == "win")
@@ -8182,17 +8304,19 @@ def _tool_autopilot_status(server: "EosMcpServer", args: dict[str, Any]) -> dict
             ledger_summary["win_rate"] = round(wins / total, 4) if total > 0 else 0.0
             ledger_summary["retained_count"] = len(visible_ledger)
             ledger_summary["recent"] = visible_ledger[: max(1, limit)] if limit > 0 else []
-        if exclude_private or sec_ctx["multi_user"]:
+        if need_ap_filter or sec_ctx["multi_user"]:
             clean_recent: list[dict[str, Any]] = []
             for entry in ledger_summary.get("recent") or []:
                 e_out = dict(entry)
                 for txt_key in ("summary", "reason"):
                     if isinstance(e_out.get(txt_key), str) and e_out[txt_key]:
-                        val = _scrub_private_refs(
+                        val = _scrub_oos_text(
                             e_out[txt_key],
                             server.repo_root,
-                            private_epic_names,
-                            private_rel_prefixes,
+                            filt_ep_names,
+                            filt_rel_prefixes,
+                            filt_card_uids,
+                            filt_only_cids,
                         )
                         if sec_ctx["multi_user"]:
                             e_out["peer_cannot_authorize_execution"] = True
@@ -8771,44 +8895,66 @@ def _tool_skills_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
     exclude_private, gate_verdict, sec_ctx = _resolve_mcp_exclude_private(server, args)
     limit = int(args.get("limit") or 20)
 
-    status = cns_skills.get_skills_status(
-        server.repo_root,
-        exclude_private=exclude_private,
-        limit=limit,
+    eff_viewer_sk = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    sk_has_isolated = _viewer_has_isolated_scope(eff_viewer_sk)
+    oos_ep_names, oos_rel_prefixes, oos_card_uids, oos_only_cids = _collect_out_of_scope_for_viewer(
+        server.repo_root, eff_viewer_sk
     )
-    verification = cns_skills.verify_admitted_skills(
-        server.repo_root,
-        exclude_private=exclude_private,
-    )
-
-    raw_obs_source = list(status.get("observations") or [])
-    raw_skills_source = list(status.get("admitted_skills") or [])
-    if exclude_private:
+    use_binary_priv_sets = bool(exclude_private and not sk_has_isolated)
+    if use_binary_priv_sets:
         priv_names, priv_rels, priv_dirs = _collect_private_epic_scope(server.repo_root)
         priv_card_uids, priv_only_cids = _collect_private_card_scope(
             server.repo_root, priv_names, priv_rels, priv_dirs
         )
+    else:
+        priv_names, priv_rels, priv_dirs = set(), [], []
+        priv_card_uids, priv_only_cids = set(), set()
+    filt_ep_names = set(oos_ep_names) | set(priv_names)
+    filt_rel_prefixes = list(dict.fromkeys([*oos_rel_prefixes, *priv_rels]))
+    filt_card_uids = set(oos_card_uids) | set(priv_card_uids)
+    filt_only_cids = set(oos_only_cids) | set(priv_only_cids)
+    need_sk_filter = bool(
+        exclude_private or filt_ep_names or filt_rel_prefixes or filt_card_uids or filt_only_cids
+    )
+
+    status = cns_skills.get_skills_status(
+        server.repo_root,
+        exclude_private=use_binary_priv_sets,
+        limit=limit,
+    )
+    verification = cns_skills.verify_admitted_skills(
+        server.repo_root,
+        exclude_private=use_binary_priv_sets,
+    )
+
+    raw_obs_source = list(status.get("observations") or [])
+    raw_skills_source = list(status.get("admitted_skills") or [])
+    if need_sk_filter:
+        def _sk_is_oos(rec: Mapping[str, Any]) -> bool:
+            return _is_autopilot_record_oos_for_viewer(
+                rec,
+                eff_viewer=eff_viewer_sk,
+                oos_epic_names=filt_ep_names,
+                oos_rel_prefixes=filt_rel_prefixes,
+                oos_card_uids=filt_card_uids,
+                oos_only_card_ids=filt_only_cids,
+                check_is_private_flag=use_binary_priv_sets,
+            )
+
         try:
             all_obs = cns_skills.list_observations(
                 server.repo_root,
-                exclude_private=True,
+                exclude_private=use_binary_priv_sets,
                 include_fenced=True,
                 limit=0,
             )
         except Exception:  # noqa: BLE001
             all_obs = raw_obs_source
-        filtered_all_obs = [
-            o
-            for o in all_obs
-            if isinstance(o, dict)
-            and not _is_autopilot_record_private(o, priv_names, priv_rels, priv_card_uids, priv_only_cids)
-        ]
+        filtered_all_obs = [o for o in all_obs if isinstance(o, dict) and not _sk_is_oos(o)]
         excluded_obs_ids = {
             str(o.get("observation_id") or "").strip()
             for o in all_obs
-            if isinstance(o, dict)
-            and _is_autopilot_record_private(o, priv_names, priv_rels, priv_card_uids, priv_only_cids)
-            and str(o.get("observation_id") or "").strip()
+            if isinstance(o, dict) and _sk_is_oos(o) and str(o.get("observation_id") or "").strip()
         }
         status["observations_count"] = len(filtered_all_obs)
         status["quarantined_count"] = sum(
@@ -8820,24 +8966,17 @@ def _tool_skills_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
             all_sk = cns_skills.list_admitted_skills(
                 server.repo_root,
                 include_revoked=False,
-                exclude_private=True,
+                exclude_private=use_binary_priv_sets,
                 include_fenced=True,
                 limit=0,
             )
         except Exception:  # noqa: BLE001
             all_sk = raw_skills_source
-        filtered_all_sk = [
-            s
-            for s in all_sk
-            if isinstance(s, dict)
-            and not _is_autopilot_record_private(s, priv_names, priv_rels, priv_card_uids, priv_only_cids)
-        ]
+        filtered_all_sk = [s for s in all_sk if isinstance(s, dict) and not _sk_is_oos(s)]
         excluded_skill_ids = {
             str(s.get("skill_id") or "").strip()
             for s in all_sk
-            if isinstance(s, dict)
-            and _is_autopilot_record_private(s, priv_names, priv_rels, priv_card_uids, priv_only_cids)
-            and str(s.get("skill_id") or "").strip()
+            if isinstance(s, dict) and _sk_is_oos(s) and str(s.get("skill_id") or "").strip()
         }
         for s in all_sk:
             if isinstance(s, dict):
@@ -8846,8 +8985,8 @@ def _tool_skills_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
                 if sid_v in excluded_skill_ids and oid_v:
                     excluded_obs_ids.add(oid_v)
         raw_skills_source = filtered_all_sk[:limit] if limit > 0 else filtered_all_sk
+        status["admitted_count"] = len(filtered_all_sk)
         if excluded_skill_ids or excluded_obs_ids:
-            status["admitted_count"] = len(filtered_all_sk)
             clean_verified_ids = [
                 vid for vid in (status.get("verified_ids") or []) if vid not in excluded_skill_ids
             ]
@@ -8855,18 +8994,50 @@ def _tool_skills_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
             status["verified_count"] = len(clean_verified_ids)
             verification["verified_ids"] = list(clean_verified_ids)
             verification["verified_count"] = len(clean_verified_ids)
-            for tamp_container in (status, verification):
-                tamp_list = tamp_container.get("tampered")
-                if isinstance(tamp_list, list):
-                    for t_item in tamp_list:
-                        if not isinstance(t_item, dict):
-                            continue
-                        if (
-                            str(t_item.get("skill_id") or "") in excluded_skill_ids
-                            or str(t_item.get("observation_id") or "") in excluded_obs_ids
-                        ):
-                            t_item["skill_id"] = "[redacted_private]"
-                            t_item["observation_id"] = "[redacted_private]"
+        for tamp_container in (status, verification):
+            tamp_list = tamp_container.get("tampered")
+            if isinstance(tamp_list, list):
+                for t_item in tamp_list:
+                    if not isinstance(t_item, dict):
+                        continue
+                    if (
+                        str(t_item.get("skill_id") or "") in excluded_skill_ids
+                        or str(t_item.get("observation_id") or "") in excluded_obs_ids
+                        or _sk_is_oos(t_item)
+                    ):
+                        t_item["skill_id"] = "[redacted_private]"
+                        t_item["observation_id"] = "[redacted_private]"
+        scrub_terms = [*excluded_skill_ids, *excluded_obs_ids]
+        for err_container in (status, verification):
+            err_list = err_container.get("errors")
+            if isinstance(err_list, list) and err_list:
+                err_container["errors"] = [
+                    _scrub_oos_text(
+                        e_msg,
+                        server.repo_root,
+                        filt_ep_names,
+                        filt_rel_prefixes,
+                        filt_card_uids,
+                        filt_only_cids,
+                        extra_terms=scrub_terms,
+                    )
+                    for e_msg in err_list
+                ]
+        if hasattr(cns_skills, "list_external_skill_proposals"):
+            try:
+                all_ext_props = cns_skills.list_external_skill_proposals(
+                    server.repo_root,
+                    exclude_private=use_binary_priv_sets,
+                    include_fenced=False,
+                    limit=0,
+                )
+                filt_ext_props = [p for p in all_ext_props if isinstance(p, dict) and not _sk_is_oos(p)]
+                status["external_proposals_count"] = len(filt_ext_props)
+                status["pending_external_proposals_count"] = sum(
+                    1 for p in filt_ext_props if str(p.get("status") or "").lower() == "pending"
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
     obs_out: list[dict[str, Any]] = []
     any_untrusted_peer = False

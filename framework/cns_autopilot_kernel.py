@@ -6808,7 +6808,21 @@ def _filter_status_record_for_privacy(
     repo_root: Path,
     private_epic_ids: set[str],
     private_card_uids: set[str],
+    blocked_scope: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
+    has_blk = _has_blocked_scope_tokens(blocked_scope)
+
+    def _scrub_txt(val: Any) -> str:
+        s_val = str(val or "")
+        if has_blk and s_val:
+            s_val = _scrub_text_for_blocked_scope(s_val, blocked_scope)
+        return _scrub_private_status_text(
+            s_val,
+            repo_root=repo_root,
+            private_epic_ids=private_epic_ids,
+            private_card_uids=private_card_uids,
+        )
+
     rec = dict(record)
     rec["what_succeeded"] = [
         uid
@@ -6820,43 +6834,50 @@ def _filter_status_record_for_privacy(
             repo_root=repo_root,
         )
     ]
-    rec["blockers"] = [
-        _scrub_private_status_obj(
-            blk,
-            repo_root=repo_root,
-            private_epic_ids=private_epic_ids,
-            private_card_uids=private_card_uids,
-        )
-        for blk in (rec.get("blockers") or ())
-        if isinstance(blk, Mapping)
-        and not _is_private_record(
+    kept_blockers: list[Any] = []
+    for blk in rec.get("blockers") or ():
+        if not isinstance(blk, Mapping):
+            continue
+        if _is_private_record(
             blk,
             private_epic_ids=private_epic_ids,
             private_card_uids=private_card_uids,
             repo_root=repo_root,
+        ):
+            continue
+        b_in = dict(blk)
+        if has_blk and b_in.get("reason"):
+            b_in["reason"] = _scrub_text_for_blocked_scope(str(b_in["reason"]), blocked_scope)
+        b_scrub = _scrub_private_status_obj(
+            b_in,
+            repo_root=repo_root,
+            private_epic_ids=private_epic_ids,
+            private_card_uids=private_card_uids,
         )
-    ]
+        kept_blockers.append(b_scrub)
+    rec["blockers"] = kept_blockers
     if rec.get("why_stopped"):
+        ws_in = rec["why_stopped"]
+        if has_blk and isinstance(ws_in, Mapping):
+            ws_in = dict(ws_in)
+            if ws_in.get("summary"):
+                ws_in["summary"] = _scrub_text_for_blocked_scope(str(ws_in["summary"]), blocked_scope)
+            if ws_in.get("code"):
+                ws_in["code"] = _scrub_text_for_blocked_scope(str(ws_in["code"]), blocked_scope)
         rec["why_stopped"] = _scrub_private_status_obj(
-            rec["why_stopped"],
+            ws_in,
             repo_root=repo_root,
             private_epic_ids=private_epic_ids,
             private_card_uids=private_card_uids,
         )
     if rec.get("question_for_human"):
-        rec["question_for_human"] = _scrub_private_status_text(
-            rec["question_for_human"],
-            repo_root=repo_root,
-            private_epic_ids=private_epic_ids,
-            private_card_uids=private_card_uids,
-        )
+        rec["question_for_human"] = _scrub_txt(rec["question_for_human"])
     if rec.get("resume_command"):
-        rec["resume_command"] = _scrub_private_status_text(
-            rec["resume_command"],
-            repo_root=repo_root,
-            private_epic_ids=private_epic_ids,
-            private_card_uids=private_card_uids,
-        )
+        rec["resume_command"] = _scrub_txt(rec["resume_command"])
+    if rec.get("summary_one_liner"):
+        rec["summary_one_liner"] = _scrub_txt(rec["summary_one_liner"])
+    if rec.get("status_markdown"):
+        rec["status_markdown"] = _scrub_txt(rec["status_markdown"])
     if rec.get("epic_id") and _is_private_record(
         {"epic_id": rec["epic_id"]},
         private_epic_ids=private_epic_ids,
@@ -6864,6 +6885,8 @@ def _filter_status_record_for_privacy(
         repo_root=repo_root,
     ):
         rec["epic_id"] = "[redacted]"
+    elif rec.get("epic_id") and has_blk:
+        rec["epic_id"] = _scrub_text_for_blocked_scope(str(rec["epic_id"]), blocked_scope)
     return scrub_obj_secrets(rec)
 
 
@@ -6883,6 +6906,20 @@ def load_autopilot_status_log(
     priv_epics, priv_uids = (
         _collect_private_epic_scope(root, viewer=viewer) if exclude_private else (set(), set())
     )
+    log_blocked_scope: dict[str, Any] = {}
+    if exclude_private:
+        try:
+            import streams as _streams_log  # type: ignore[import-not-found]
+        except ImportError:
+            try:
+                from . import streams as _streams_log  # type: ignore[no-redef]
+            except ImportError:
+                _streams_log = None  # type: ignore[assignment]
+        if _streams_log is not None:
+            try:
+                log_blocked_scope = _streams_log.collect_private_board_scope(root, viewer=viewer)
+            except Exception:  # noqa: BLE001 — fail closed on scope resolution error
+                return []
 
     filtered: list[dict[str, Any]] = []
     for raw_entry in entries:
@@ -6909,6 +6946,7 @@ def load_autopilot_status_log(
                     repo_root=root,
                     private_epic_ids=priv_epics,
                     private_card_uids=priv_uids,
+                    blocked_scope=log_blocked_scope,
                 )
             )
         else:
@@ -7468,6 +7506,69 @@ def _derive_live_state_for_report(
     return "idle", 0
 
 
+def _load_merged_sidecar_scope_map(
+    repo_root: Path,
+    *,
+    cs_mod: Any,
+    cs_git_mod: Any,
+) -> tuple[dict[str, str], bool]:
+    """Monotonically merge ``.eos-local`` and ``.cns-local`` ``storage_scopes_default.json``.
+
+    Returns ``(merged_map, ok)``. Fails closed (``({}, False)``) if either local
+    metadata dir or sidecar file is a symlink, non-regular file, unreadable, or
+    contains corrupt/invalid scope JSON.
+    """
+    merged: dict[str, str] = {}
+    max_bytes = int(getattr(cs_mod, "DEFAULT_MAX_ARTIFACT_BYTES", 8 * 1024 * 1024))
+    for dname in (".eos-local", ".cns-local"):
+        d_path = repo_root / dname
+        try:
+            dst = os.lstat(d_path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return {}, False
+        if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+            return {}, False
+        sc_path = d_path / "storage_scopes_default.json"
+        try:
+            st = os.lstat(sc_path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return {}, False
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return {}, False
+        raw_bytes, _st_r = cs_git_mod._read_regular_nofollow(
+            sc_path,
+            max_bytes=max_bytes,
+            ref_uri=f"cns://git_plain/{cs_mod.DEFAULT_MOUNT}/{dname}/storage_scopes_default.json",
+        )
+        decoded = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(decoded, dict):
+            return {}, False
+        if (
+            "scopes" in decoded
+            and isinstance(decoded.get("scopes"), dict)
+            and set(decoded.keys()) <= {"version", "scopes"}
+        ):
+            raw_entries = decoded["scopes"]
+        else:
+            raw_entries = decoded
+        for k, v in raw_entries.items():
+            if not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip():
+                return {}, False
+            clean_k = k.replace("\\", "/").lstrip("/")
+            if not clean_k:
+                return {}, False
+            norm_v = cs_git_mod.normalize_scope_id(v)
+            prev = merged.get(clean_k)
+            merged[clean_k] = (
+                cs_git_mod._more_restrictive_scope(prev, norm_v) if prev is not None else norm_v
+            )
+    return merged, True
+
+
 def _filter_quarantined_cards_for_viewer(
     repo_root: Path,
     card_uids: Any,
@@ -7523,18 +7624,16 @@ def _filter_quarantined_cards_for_viewer(
         cfg_streams = cns_privacy._load_all_configured_streams(repo_res)
         epics = list(_ep_mod_q._iter_repo_epics_for_board(repo_res))
         ep_by_name = {ep.name: ep for ep in epics}
+        sidecar_map, sidecar_ok = _load_merged_sidecar_scope_map(
+            repo_res,
+            cs_mod=cs,
+            cs_git_mod=_cs_git_q,
+        )
+        if not sidecar_ok:
+            return []
         blocked_scope = _streams_q.collect_private_board_scope(repo_res, viewer=eff_viewer)
-        sidecar_map: dict[str, str] = {}
-        sc_p = repo_res / ".cns-local" / "storage_scopes_default.json"
-        legacy_sc_p = repo_res / ".eos-local" / "storage_scopes_default.json"
-        if (sc_p.is_file() and not sc_p.is_symlink()) or (
-            legacy_sc_p.is_file() and not legacy_sc_p.is_symlink()
-        ):
-            sc_store = _cs_git_q.GitPlainStore(repo_res)
-            with sc_store._lock:
-                sidecar_map = dict(sc_store._load_scope_map_locked())
     except Exception:  # noqa: BLE001 — fail closed on scope resolution error
-        return [] if need_strict else raw_list
+        return []
 
     blocked_epics = set(blocked_scope.get("priv_epic_names") or ())
     blocked_uids = set(blocked_scope.get("priv_card_uids") or ())
@@ -7679,10 +7778,20 @@ def _filter_quarantined_cards_for_viewer(
             try:
                 cp_res = Path(c_path).resolve()
                 if cp_res.is_relative_to(repo_res):
-                    sc_val = sidecar_map.get(cp_res.relative_to(repo_res).as_posix())
+                    rel_cp = cp_res.relative_to(repo_res).as_posix()
+                    sc_val = sidecar_map.get(rel_cp)
+                    alt_val: str | None = None
+                    if "/_cns/" in rel_cp:
+                        alt_val = sidecar_map.get(rel_cp.replace("/_cns/", "/_eos/", 1))
+                    elif "/_eos/" in rel_cp:
+                        alt_val = sidecar_map.get(rel_cp.replace("/_eos/", "/_cns/", 1))
                     if sc_val:
                         c_scope = _cs_git_q._more_restrictive_scope(
                             c_scope, _cs_git_q.normalize_scope_id(sc_val)
+                        )
+                    if alt_val:
+                        c_scope = _cs_git_q._more_restrictive_scope(
+                            c_scope, _cs_git_q.normalize_scope_id(alt_val)
                         )
             except Exception:  # noqa: BLE001
                 continue
@@ -7847,6 +7956,19 @@ def _scrub_status_history_row_for_viewer(
             hc["question_for_human"] = _scrub_text_for_blocked_scope(str(hc["question_for_human"]), blocked_scope)
         if hc.get("resume_command"):
             hc["resume_command"] = _scrub_text_for_blocked_scope(str(hc["resume_command"]), blocked_scope)
+        if hc.get("summary_one_liner"):
+            hc["summary_one_liner"] = _scrub_text_for_blocked_scope(str(hc["summary_one_liner"]), blocked_scope)
+        if hc.get("status_markdown"):
+            hc["status_markdown"] = _scrub_text_for_blocked_scope(str(hc["status_markdown"]), blocked_scope)
+        if isinstance(hc.get("blockers"), list):
+            scrubbed_blks: list[dict[str, Any]] = []
+            for hb in hc["blockers"]:
+                if isinstance(hb, Mapping):
+                    hbc = dict(hb)
+                    if hbc.get("reason"):
+                        hbc["reason"] = _scrub_text_for_blocked_scope(str(hbc["reason"]), blocked_scope)
+                    scrubbed_blks.append(hbc)
+            hc["blockers"] = scrubbed_blks
         if hc.get("epic_id"):
             ep_v = str(hc["epic_id"]).strip()
             if ep_v in (blocked_scope.get("priv_epic_names") or ()) or ep_v in (blocked_scope.get("priv_rel_paths") or ()):
@@ -7925,11 +8047,16 @@ def build_autopilot_status_report(
     except ImportError:
         from . import streams as _streams_rep  # type: ignore[no-redef]
     viewer_blocked_scope: dict[str, Any] = {}
+    viewer_scope_ok = True
     if eff_viewer is not None or exclude_private:
         try:
             viewer_blocked_scope = _streams_rep.collect_private_board_scope(root, viewer=eff_viewer)
         except Exception:  # noqa: BLE001 — fail closed on scope error
             viewer_blocked_scope = {}
+            viewer_scope_ok = False
+    if not viewer_scope_ok:
+        history_rows = []
+        latest_any = None
     has_viewer_blocked = _has_blocked_scope_tokens(viewer_blocked_scope)
     viewer_blocked_epics = set(viewer_blocked_scope.get("priv_epic_names") or ()) | set(
         viewer_blocked_scope.get("priv_rel_paths") or ()
