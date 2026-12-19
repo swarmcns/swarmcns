@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 4d15e3b62670c2660370e7de8eff9f2fc74c07d4c5c12ad12601e55fa23ba3b5 -->
+<!-- cns-i18n-source-sha256: 4f6f69741854ff4c05f6c3c5c4cdc35ae2e7e1c67e101eeb2774d0a7b37fd9e3 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI コーディングエージェントの中枢神経系](../../docs/images/swarmcns-cover.png)
 
@@ -81,8 +81,8 @@ Antigravity、Claude Code、Codex、Cursor の内蔵スウォームは一時的�
 ## 画期的な機能
 
 - **プレーン Git での IDE 横断 Metaswarm とアンビエント発見：** Claude Code、Codex、Antigravity、Cursor（Grok Build）、Gemini CLI、OpenClaw を同一リポジトリで安全に協調し、**アンビエント横断発見**・編集前重複調停・単一スポークスパーソン仲裁（`cns ambient`）を提供 — サーバー・DB・API キー不要（[ローカル Metaswarm ハンドブック](../../docs/handbooks/LOCAL_METASWARM_HANDBOOK.md)）。
-- **形式検証とライブテストラボによる実証：** 20〜50 エージェントを同時に投入し、意図的に停滞・ロック競合・毒カード・ウェーブ途中キルスイッチを注入しても、**クレーム損失ゼロ・状態破損ゼロ・`<= 5s` 強制停止・`<40ms` p95 遅延**を維持しました（Autopilot テストラボ `8/8` スイート、`cns sim-lab`）。背後にはプロンプト任せではない数学的証明があります：**`83` 個の `sorry` ゼロ Lean 4 モジュール（`903` 定理）**、**`14` 個の TLA+ モデル（`28` 構成・`299万+` 状態）**、`<1s` AST ラチェット（[docs/VERIFICATION.md](../../docs/VERIFICATION.md)）。
-- **ストレージ非依存 Substrate SPI とマルチスコープ分離：** ゼロオーバーヘッドの標準 Git（`git_plain`）を維持しつつ、外部 Git（`companion_git`）、ローカル SQLite（`sqlite_local` 3-DB WAL）、`swarmcns.plugins` を型付き 3 状態読み取り、スコープ別リコールシャード、`cns resolve`、3 値検証 `0|1|2|3`、およびスコープ分離ボード／検証／エスカレーションで統合できます（[Storage Substrate SPI ハンドブック](../../docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md)）。
+- **形式検証とライブテストラボによる実証：** 20〜50 エージェントを同時に投入し、意図的に停滞・ロック競合・毒カード・ウェーブ途中キルスイッチを注入しても、**クレーム損失ゼロ・状態破損ゼロ・`<= 5s` 強制停止・`<40ms` p95 遅延**を維持しました（Autopilot テストラボ `8/8` スイート、`cns sim-lab`）。背後にはプロンプト任せではない数学的証明があります：**`83` 個の `sorry` ゼロ Lean 4 モジュール（`903` 定理）**、**`14` 個の TLA+ モデル（`28` 構成・`300万+` 状態）**、`<1s` AST ラチェット（[docs/VERIFICATION.md](../../docs/VERIFICATION.md)）。
+- **ストレージ非依存 Substrate SPI と全 19 モジュールの完全パリティ：** ゼロオーバーヘッドの標準 Git（`git_plain`）を維持しつつ、外部 Git（`companion_git`）、ローカル SQLite（`sqlite_local` 3-DB WAL）、`swarmcns.plugins` を統合可能 — 全 19 個のワークフロー／衛生／アウターループモジュールの Wave-2 完全パリティ、安全な `non_git_mount` 処理、スコープ別リコールシャード、`cns resolve` 鮮度スタンプ、3 値検証 `0|1|2|3`、およびスコープ分離協調を備えています（[Storage Substrate SPI ハンドブック](../../docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md)）。
 - **単一オーケストレーター・チェーン、永続フォローオン台帳＆オプトイン・オーケストレーション：** ソロ開発は儀式ゼロのまま、単一オーケストレーターチャットから複数ストリームの**バックグラウンド・スウォームチェーン**（`cns chain`）を実行し、チャット・14 言語ダッシュボード・**Autopilot v2** を横断する取りこぼしゼロの**フォローオン台帳**（`cns followon`）を追跡可能。**`13` 専門ペルソナ**、**`5` チーム**、**合成可能ワークフロー**（`/cns-flow`）、**弁証法パネル**（`/cns-panel`）、**純 YAML ブループリント**（`24` ループ：`19` エンジニアリング + `5` 業種別 / `28` テンプレート）、**Layer 0.5 AI 憲法**、リモート Git CAS リース、`$0` **セルフハウスキーピング**（`cns housekeep`）も備えています（[自律ライフサイクルハンドブック](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md)）。
 - **ローカル GraphRAG リコール、`<100ms` 検索＆ローカル戦略ブリーフ：** ローカル SQLite FTS5 + Personalized PageRank（`cns recall`）、高速カード検索（`cns find`）、およびプル型のローカル専用**戦略ダイジェスト**（`cns digest --strategy`）で過去の修正・決定・矛盾を即座に検索できます（[ナレッジファクトリーハンドブック](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md)）。
 - **コード領域を超える外部ボット・マルチストリーム＆OpenAPI 3.x ハブ：** `cns_routing.yaml`、`cns_intake_add` / `cns_intake_resolve`、標準ドライランの**ガバナンス付き OpenAPI 3.x ブリッジ**（`cns openapi`）、署名付き Webhook で X・メール・CRM・サポートを隔離ワークフローへ統合（[外部ボットハンドブック](../../docs/handbooks/EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md)）。
@@ -143,7 +143,7 @@ cns ui
 
 | 機能領域 | SwarmCNS が提供する価値 | 詳細 |
 | :--- | :--- | :--- |
-| **形式検証とライブテストラボ** | **83 Lean 4 モジュール**（`723` 公開 / `903` 総定理、`0 sorry`）、**14 TLA+ モデル**（`28` 構成、`299万+` 状態）、`<1s` AST ラチェット、`$0` **Autopilot テストラボ**（`8/8` スイート、`36/36` チェック、`cns sim-lab`）、**20–50 エージェント規模テスト**（二重取得 `0`、破損 `0`、欠損 `0`、`p95 <= 36ms`）。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式検証ハンドブック](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
+| **形式検証とライブテストラボ** | **83 Lean 4 モジュール**（`723` 公開 / `903` 総定理、`0 sorry`）、**14 TLA+ モデル**（`28` 構成、`300万+` 状態）、`<1s` AST ラチェット、`$0` **Autopilot テストラボ**（`8/8` スイート、`36/36` チェック、`cns sim-lab`）、**20–50 エージェント規模テスト**（二重取得 `0`、破損 `0`、欠損 `0`、`p95 <= 36ms`）。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式検証ハンドブック](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
 | **ネイティブ MCP & ACP サーバー** | ゼロ依存 `stdio` / ループバック HTTP MCP（**`6` 権限プロファイル・`87` ツール**: 標準 `core` `20`、`readonly` `44`、`owner_readonly` `44`、`inbox_only` `2`、`cos` `85`、`full` `87`）、`16` `--client` プリセット、エージェントフレームワークレシピ（`LangGraph`、`CrewAI`、`Google ADK`、`OpenAI Agents SDK`）、ネイティブ `cns acp serve`。 | [Chief of Staff MCP](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [MCP プロファイル](../../docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
 | **公式 IDE プラグインと安全アップグレード** | **10 IDE エコシステム**＆**6 マーケットプレイス**対応の非競合 **3 層構成**（`17` `/cns*` コマンド、`18` スキル、常駐コンテキスト消費ゼロ）と `<5s` `--upgrade`。 | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE プラグインハンドブック](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **ローカル GraphRAG リコール＆高速検索** | `0o600` SQLite FTS5 + 2 ホップグラフ検索（`cns recall`）と `cns find`、`<100ms` 遅延増分更新と `PRIV-06` プライバシー分離。 | [ナレッジファクトリー](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [リコールハンドブック](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
@@ -151,11 +151,15 @@ cns ui
 
 ---
 
-## `v2.5.2` の新機能
+## `v2.6.0` の新機能
 
-- **プライベート参照チェックの強化と、より安全なプライバシー／監査ゲート（`v2.5.2`）：** カードのすべての関連フィールドでプライベートなカードやエピックへの参照を検査し、プライベート ID を正確に照合し、CI ログではプライベート ID の代わりに短い `private-ref:` コードを表示します。読み取れない設定ファイルや切り詰められた・浅い Git 履歴はブロックされ、Git フックはコミット／プッシュする内容そのものを検査します。さらに `age` 鍵のマスキング強化、未知の公開範囲値の厳格な扱い、信頼できるシステムパス（NixOS・Linuxbrew を含む）のみからの `ssh-keygen` 解決を行います（[`CHANGELOG.md#252--2026-12-18`](../../CHANGELOG.md#252--2026-12-18)）。
+- **ストレージ非依存 Substrate SPI と全 19 モジュールの完全パリティ：** ゼロオーバーヘッドの標準 Git（`git_plain`）、マウントした外部 Git リポジトリ（`companion_git`）、ローカル SQLite（`sqlite_local` 3-DB WAL）、または信頼できる `swarmcns.plugins` エントリーポイント上で SwarmCNS を実行できます — 全 19 個のワークフロー／衛生／アウターループモジュールにおけるセカンダリモジュール完全パリティと安全な `non_git_mount` 処理を備えています（[Storage Substrate SPI ハンドブック](../../docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md)）。
+- **バックエンド非依存 `cns resolve` とマルチスコープ分離：** Git・非 Git マウントをまたいでエクスポート済み `source_id` スタンプを解決し（`87` MCP ツール、`core=20` 不変）、リコールシャード・キャッシュ・ETag・ボードイベント・検証ルーティングをスコープごとに厳格分離し、Boundary Closure 付きの 3 値検証 `0|1|2|3` を強制します。
+- **マルチスコープセキュリティ強化と IDE プラグイン修正：** CLI・MCP・ダッシュボード・ストレージロック・フック全体のスコープ強制を強化し、全 10 種の IDE プラグイン対象で未展開の `~/` MCP パスを修正、Gemini Helium の FinOps 価格／検出を追加、`83` 個の Lean 4 証明モジュール（`903` 定理、`0 sorry`）と `14` 個の TLA+ モデル（`28` ペア構成）を提供します（[`CHANGELOG.md#260--2026-12-19`](../../CHANGELOG.md#260--2026-12-19)）。
 
 ### 最近のリリース
+
+- **プライバシー・信頼・監査ゲート強化（`v2.5.2`）：** カードのすべての関連フィールドで正確なプライベート ID を検査（`private-ref:<sha8>` として伏字化）し、解析不能な設定や切り詰められた Git 履歴ではフェイルクローズで停止、フックで実際のステージ／プッシュ内容をスキャン、ReDoS 安全な `age` マスキングおよび信頼できるシステムパスからの `ssh-keygen` 解決を追加しました（[`CHANGELOG.md#252--2026-12-18`](../../CHANGELOG.md#252--2026-12-18)）。
 
 - **ネイティブ OpenCode ライフサイクルフック、FinOps キャッシュヒット率＆自動帰属、オプトイン自動取り込み＆常駐ダッシュボードサービス（`v2.5.1`）：** ゼロ依存 TypeScript OpenCode プラグイン（`plugins/opencode-swarmcns/cns.ts`、`scripts/install_plugin.py --target opencode` で導入、`tool.execute.before` カードガード・リアルタイム `.cns-board/` 指令＆フォローオン注入・`cns doctor` `DOC-10`・`cns verify-repo` 監査）を追加。Antigravity・Claude Code・Codex 向けの正確なプロンプトキャッシュヒット率（`cns usage leaderboard --json`＋14 言語ダッシュボード KPI／列、`2,742` キー）、IDE セッション自動帰属、`gemini-4-hydrogen-tiered-high` 等の階層 Gemini 4 単価、初期値 OFF の **Auto-Import IDE Costs** 設定、ループバック限定 `cns site service install|uninstall|status|restart`（`launchd`/`systemd --user`、`~/.cns` 更新時の自動再起動）およびリモート転送 IP 固定・モバイルヘッダー改善を搭載しました（[`CHANGELOG.md#251--2026-12-17`](../../CHANGELOG.md#251--2026-12-17)）。
 
@@ -219,7 +223,7 @@ cns upstream status
 
 SwarmCNS は Cursor、Claude Code、Codex、Antigravity を横断して約 **1,500 万行のエージェントコード**を書いた実践から生まれ、その後 SwarmCNS 自身を用いたマルチ IDE Metaswarm で開発されています。**Nova Spivack** によって創設・維持され、以下のエージェントと協働して構築されました：
 
-1. **Antigravity** — `v0.1` から `v2.5.2` までコア Git-native CLI、MCP サーバー、ダッシュボード、モジュール、形式検証群を牽引した主構築エージェント兼 Metaswarm オーケストレーター。
+1. **Antigravity** — `v0.1` から `v2.6.0` までコア Git-native CLI、MCP サーバー、ダッシュボード、モジュール、形式検証群を牽引した主構築エージェント兼 Metaswarm オーケストレーター。
 2. **Claude Code** — IDE 横断共同開発、Theory & Reasoning モジュール、マルチセッション検証。
 3. **Codex** — IDE 横断協調テスト、CLI 洗練、コードレビュー。
 4. **Grok Build（旧 Cursor）** — IDE 横断協調テスト、ワークスペース統合、UI 改善。
