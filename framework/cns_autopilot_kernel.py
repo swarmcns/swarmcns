@@ -8104,24 +8104,23 @@ def _filter_quarantined_cards_for_viewer(
         if str(getattr(card, "read_state", "readable") or "readable") in ("locked", "redacted"):
             continue
         c_meta = card.meta if isinstance(getattr(card, "meta", None), dict) else {}
-        c_vis = str(c_meta.get("visibility") or "").strip().lower()
-        c_is_lp = bool(
+        c_vis_raw = c_meta.get("visibility")
+        c_vis = "private" if c_vis_raw is True else str(c_vis_raw or "").strip().lower()
+        c_attr_scope = getattr(card, "scope_id", None)
+        c_explicit_lp = bool(
             ep_is_lp
             or ep_scope == cs.SCOPE_LOCAL_PRIVATE
-            or cns_privacy.card_has_local_private_policy(
-                c_meta, repo_res, epic_root=ep.root, policy=policy
-            )
+            or _streams_q._claim_truthy(c_meta.get("private"))
+            or _streams_q._claim_truthy(c_meta.get("is_private"))
+            or c_vis_raw is True
+            or c_vis in ("private", "local_private", "true", "yes", "1")
+            or str(c_meta.get("scope_id") or "").strip().lower() in ("local_private", "private")
+            or str(c_attr_scope or "").strip().lower() in ("local_private", "private")
         )
-        c_matches_pol = bool(
-            cns_privacy.card_matches_private_policy(
-                card_meta=c_meta, policy=policy, repo_root=repo_res
-            )
-        )
-        c_attr_scope = getattr(card, "scope_id", None)
         c_scope = _streams_q._derive_item_scope_id(
             explicit_scope=c_attr_scope or c_meta.get("scope_id"),
             visibility=c_vis,
-            is_private=c_is_lp,
+            is_private=c_explicit_lp,
         )
         if c_attr_scope and c_meta.get("scope_id"):
             c_scope = _cs_git_q._clamp_boundary_scope(
@@ -8129,9 +8128,13 @@ def _filter_quarantined_cards_for_viewer(
                 _streams_q._derive_item_scope_id(
                     explicit_scope=c_meta.get("scope_id"),
                     visibility=c_vis,
-                    is_private=c_is_lp,
+                    is_private=c_explicit_lp,
                 ),
             )
+        if c_explicit_lp:
+            c_scope = _cs_git_q._clamp_boundary_scope(c_scope, cs.SCOPE_LOCAL_PRIVATE)
+        if cns_privacy._is_isolated_visibility(c_vis):
+            c_scope = _cs_git_q._clamp_boundary_scope(c_scope, cs.normalize_scope_id(c_vis))
         c_path = getattr(card, "path", None)
         if c_path is not None and sidecar_map:
             try:
@@ -8152,9 +8155,16 @@ def _filter_quarantined_cards_for_viewer(
                         c_scope = _cs_git_q._clamp_boundary_scope(c_scope, norm_alt)
             except Exception:  # noqa: BLE001
                 continue
-        if c_matches_pol and c_scope == cs.SCOPE_PUBLIC:
-            c_scope = cs.SCOPE_LOCAL_PRIVATE if c_is_lp else cs.SCOPE_REPO_PRIVATE
         c_scope = _cs_git_q._clamp_boundary_scope(ep_scope, c_scope)
+        if c_scope in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
+            if cns_privacy.card_has_local_private_policy(
+                c_meta, repo_res, epic_root=ep.root, policy=policy
+            ):
+                c_scope = cs.SCOPE_LOCAL_PRIVATE
+            elif c_scope == cs.SCOPE_PUBLIC and cns_privacy.card_matches_private_policy(
+                card_meta=c_meta, policy=policy, repo_root=repo_res
+            ):
+                c_scope = cs.SCOPE_REPO_PRIVATE
         if not _viewer_can_see_scope(eff_viewer, c_scope):
             continue
         kept.append(uid)

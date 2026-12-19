@@ -2410,8 +2410,15 @@ def _load_mount_scope_roots(
 def _mount_default_scope_for_path(
     ep_root: Path,
     mount_roots: list[tuple[Path, str]],
+    *,
+    repo_root: Path | None = None,
 ) -> str | None:
-    """Return the monotonic meet of configured mount ``default_scope`` floors covering ``ep_root``."""
+    """Return the monotonic meet of configured mount ``default_scope`` floors covering ``ep_root``.
+
+    When ``repo_root`` is provided, root ``storage.default_scope`` entries (``mr == repo_root``)
+    are skipped for ``_is_local_private_rel`` paths (``.cns-local/*``, ``internal/private/*``, etc.),
+    matching ``GitPlainStore._default_scope_for_rel``.
+    """
     if not mount_roots:
         return None
     try:
@@ -2420,9 +2427,20 @@ def _mount_default_scope_for_path(
         return _storage_spi().SCOPE_LOCAL_PRIVATE
     import cns_storage_git as _cs_git_mnt
 
+    repo_res: Path | None = None
+    if repo_root is not None:
+        try:
+            repo_res = repo_root.resolve()
+        except OSError:
+            repo_res = None
+
     eff: str | None = None
     for mr, m_scope in mount_roots:
         if ep_res == mr or ep_res.is_relative_to(mr):
+            if repo_res is not None and mr == repo_res and ep_res.is_relative_to(repo_res):
+                rel_posix = ep_res.relative_to(repo_res).as_posix()
+                if _cs_git_mnt._is_local_private_rel(rel_posix):
+                    continue
             eff = m_scope if eff is None else _cs_git_mnt._more_restrictive_scope(eff, m_scope)
     return eff
 
@@ -2992,7 +3010,7 @@ def collect_private_board_scope(
         )
         ep_eff_scope = _cs_git._more_restrictive_scope(ep_eff_scope, ep_st_eff)
         if mount_scope_roots:
-            ep_mnt_floor = _mount_default_scope_for_path(ep_res, mount_scope_roots)
+            ep_mnt_floor = _mount_default_scope_for_path(ep_res, mount_scope_roots, repo_root=root)
             if ep_mnt_floor is not None:
                 ep_eff_scope = _cs_git._more_restrictive_scope(ep_eff_scope, ep_mnt_floor)
         if sidecar_map:
@@ -3041,13 +3059,17 @@ def collect_private_board_scope(
                 elif "/_eos/" in rel_cf:
                     cf_alt = sidecar_map.get(rel_cf.replace("/_eos/", "/_cns/", 1))
                 if cf_hit and cf_alt:
-                    sc_scope = _cs_git._more_restrictive_scope(
-                        _cs_git.normalize_scope_id(cf_hit),
-                        _cs_git.normalize_scope_id(cf_alt),
+                    sc_scope = _cs_git._clamp_boundary_scope(
+                        _cs_git._SCOPE_CONFLICT if cf_hit == _cs_git._SCOPE_CONFLICT else _cs_git.normalize_scope_id(cf_hit),
+                        _cs_git._SCOPE_CONFLICT if cf_alt == _cs_git._SCOPE_CONFLICT else _cs_git.normalize_scope_id(cf_alt),
                     )
                 else:
                     sc_scope = cf_hit or cf_alt
-            c_sc_norm = _cs_git.normalize_scope_id(sc_scope) if sc_scope else cs.SCOPE_PUBLIC
+            c_sc_norm = (
+                _cs_git._SCOPE_CONFLICT
+                if sc_scope == _cs_git._SCOPE_CONFLICT
+                else (_cs_git.normalize_scope_id(sc_scope) if sc_scope else cs.SCOPE_PUBLIC)
+            )
             if viewer_sees_core and not _is_scope_blocked(c_sc_norm):
                 try:
                     raw_card, _st = _cs_git._read_regular_nofollow(
@@ -3075,27 +3097,41 @@ def collect_private_board_scope(
             cfm, _ = _eos_priv._split_card_front_matter(cf)
             c_vis_raw = cfm.get("visibility")
             c_vis_norm = str(c_vis_raw or "").strip().lower() if c_vis_raw is not True else "private"
+            c_explicit_lp = bool(
+                _claim_truthy(cfm.get("private"))
+                or _claim_truthy(cfm.get("is_private"))
+                or c_vis_raw is True
+                or c_vis_norm in ("private", "local_private", "true", "yes", "1")
+                or str(cfm.get("scope_id") or "").strip().lower() in ("local_private", "private")
+            )
             c_scope_val = _derive_item_scope_id(
                 explicit_scope=cfm.get("scope_id"),
                 visibility=None if c_vis_norm == "tracked" else c_vis_raw,
-                is_private=bool(cfm.get("private") or cfm.get("is_private")),
+                is_private=c_explicit_lp,
             )
-            c_matches_pol = _eos_priv.card_matches_private_policy(
-                card_meta=cfm,
-                policy=policy,
-                repo_root=root,
-            )
-            if c_matches_pol and c_scope_val in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
-                c_is_lp = _eos_priv.card_has_local_private_policy(
-                    cfm, root, epic_root=ep_res, policy=policy
+            if c_explicit_lp:
+                c_scope_val = _cs_git._clamp_boundary_scope(c_scope_val, cs.SCOPE_LOCAL_PRIVATE)
+            if _eos_priv._is_isolated_visibility(c_vis_norm):
+                c_scope_val = _cs_git._clamp_boundary_scope(
+                    c_scope_val, cs.normalize_scope_id(c_vis_norm)
                 )
-                if c_is_lp:
-                    c_scope_val = cs.SCOPE_LOCAL_PRIVATE
-                elif c_scope_val == cs.SCOPE_PUBLIC:
-                    c_scope_val = cs.SCOPE_REPO_PRIVATE
             if sc_scope:
-                c_scope_val = _cs_git._more_restrictive_scope(c_scope_val, c_sc_norm)
-            c_eff_scope = _cs_git._more_restrictive_scope(ep_eff_scope, c_scope_val)
+                c_scope_val = _cs_git._clamp_boundary_scope(c_scope_val, c_sc_norm)
+            c_eff_scope = _cs_git._clamp_boundary_scope(ep_eff_scope, c_scope_val)
+            if c_eff_scope in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
+                c_matches_pol = _eos_priv.card_matches_private_policy(
+                    card_meta=cfm,
+                    policy=policy,
+                    repo_root=root,
+                )
+                if c_matches_pol:
+                    c_is_lp = _eos_priv.card_has_local_private_policy(
+                        cfm, root, epic_root=ep_res, policy=policy
+                    )
+                    if c_is_lp:
+                        c_eff_scope = cs.SCOPE_LOCAL_PRIVATE
+                    elif c_eff_scope == cs.SCOPE_PUBLIC:
+                        c_eff_scope = cs.SCOPE_REPO_PRIVATE
             if _is_scope_blocked(c_eff_scope):
                 priv_card_uids.add(uid)
                 priv_card_ids.add(cid)
@@ -4430,7 +4466,7 @@ def _collect_repo_snapshot_impl(
         ep_sc_floor: str | None = None
         _cs_git_sc_ing: Any = None
         if snapshot_mount_roots:
-            ep_mnt_floor = _mount_default_scope_for_path(resolved, snapshot_mount_roots)
+            ep_mnt_floor = _mount_default_scope_for_path(resolved, snapshot_mount_roots, repo_root=root)
             if ep_mnt_floor is not None:
                 ep_sc_floor = ep_mnt_floor
         if snapshot_sidecar_map:
@@ -4495,18 +4531,24 @@ def _collect_repo_snapshot_impl(
             visibility=epic_meta.get("visibility") or stream_visibility,
             is_private=bool(eff_is_private),
         )
+        if _eos_priv._is_isolated_visibility(stream_visibility):
+            if _cs_git_sc_ing is None:
+                import cns_storage_git as _cs_git_sc_ing
+            ep_scope_id = _cs_git_sc_ing._clamp_boundary_scope(
+                ep_scope_id, cs.normalize_scope_id(stream_visibility)
+            )
         if stream_visibility == "repo_private" and ep_scope_id == cs.SCOPE_PUBLIC:
             ep_scope_id = cs.SCOPE_REPO_PRIVATE
         if epic_read_scope_id:
             if _cs_git_sc_ing is None:
                 import cns_storage_git as _cs_git_sc_ing
-            ep_scope_id = _cs_git_sc_ing._more_restrictive_scope(
+            ep_scope_id = _cs_git_sc_ing._clamp_boundary_scope(
                 ep_scope_id, cs.normalize_scope_id(epic_read_scope_id)
             )
         if ep_sc_floor is not None:
             if _cs_git_sc_ing is None:
                 import cns_storage_git as _cs_git_sc_ing
-            ep_scope_id = _cs_git_sc_ing._more_restrictive_scope(ep_scope_id, ep_sc_floor)
+            ep_scope_id = _cs_git_sc_ing._clamp_boundary_scope(ep_scope_id, ep_sc_floor)
         if ep_scope_id in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE) and epic_meta:
             sanitized_ep_meta = dict(epic_meta)
             raw_ep_vis = sanitized_ep_meta.get("visibility")
@@ -4543,39 +4585,57 @@ def _collect_repo_snapshot_impl(
             root, resolved, policy=privacy_policy
         )
         for cid, c in list(valid_cards.items()):
-            c_lp = ep_in_priv_stream or _eos_priv.card_has_local_private_policy(
-                getattr(c, "meta", None),
-                root,
-                epic_root=None,
-                policy=privacy_policy,
-            )
+            c_meta = getattr(c, "meta", None) or {}
             c_attr_scope = getattr(c, "scope_id", None)
-            c_scope_id = _derive_item_scope_id(
-                explicit_scope=c_attr_scope or c.meta.get("scope_id"),
-                visibility=c.meta.get("visibility") or ("local_private" if c_lp else stream_visibility),
-                is_private=c_lp,
+            c_vis_raw = c_meta.get("visibility")
+            c_vis_str = "private" if c_vis_raw is True else str(c_vis_raw or "").strip().lower()
+            c_explicit_lp = bool(
+                ep_in_priv_stream
+                or ep_scope_id == cs.SCOPE_LOCAL_PRIVATE
+                or _claim_truthy(c_meta.get("private"))
+                or _claim_truthy(c_meta.get("is_private"))
+                or c_vis_raw is True
+                or c_vis_str in ("private", "local_private", "true", "yes", "1")
+                or str(c_meta.get("scope_id") or "").strip().lower() in ("local_private", "private")
+                or str(c_attr_scope or "").strip().lower() in ("local_private", "private")
             )
-            if c_attr_scope and c.meta.get("scope_id"):
+            c_vis_eff = c_vis_str if c_vis_str else ("local_private" if c_explicit_lp else stream_visibility)
+            if _cs_git_sc_ing is None:
+                import cns_storage_git as _cs_git_sc_ing
+            c_scope_id = _derive_item_scope_id(
+                explicit_scope=c_attr_scope or c_meta.get("scope_id"),
+                visibility=c_vis_eff,
+                is_private=c_explicit_lp,
+            )
+            if c_attr_scope and c_meta.get("scope_id"):
                 c_fm_scope = _derive_item_scope_id(
-                    explicit_scope=c.meta.get("scope_id"),
-                    visibility=c.meta.get("visibility") or ("local_private" if c_lp else stream_visibility),
-                    is_private=c_lp,
+                    explicit_scope=c_meta.get("scope_id"),
+                    visibility=c_vis_eff,
+                    is_private=c_explicit_lp,
                 )
-                if _cs_git_sc_ing is None:
-                    import cns_storage_git as _cs_git_sc_ing
-                c_scope_id = _cs_git_sc_ing._more_restrictive_scope(c_scope_id, c_fm_scope)
+                c_scope_id = _cs_git_sc_ing._clamp_boundary_scope(c_scope_id, c_fm_scope)
+            if c_explicit_lp:
+                c_scope_id = _cs_git_sc_ing._clamp_boundary_scope(c_scope_id, cs.SCOPE_LOCAL_PRIVATE)
+            if _eos_priv._is_isolated_visibility(c_vis_str):
+                c_scope_id = _cs_git_sc_ing._clamp_boundary_scope(
+                    c_scope_id, cs.normalize_scope_id(c_vis_str)
+                )
             if snapshot_sidecar_map:
-                if _cs_git_sc_ing is None:
-                    import cns_storage_git as _cs_git_sc_ing
                 c_rel_sc = _card_rel_display(c, root)
                 if c_rel_sc:
                     c_sc_floor = _sidecar_card_scope_floor(snapshot_sidecar_map, c_rel_sc, _cs_git_sc_ing)
                     if c_sc_floor is not None:
-                        c_scope_id = _cs_git_sc_ing._more_restrictive_scope(c_scope_id, c_sc_floor)
+                        c_scope_id = _cs_git_sc_ing._clamp_boundary_scope(c_scope_id, c_sc_floor)
             if ep_scope_id and ep_scope_id != cs.SCOPE_PUBLIC:
-                if _cs_git_sc_ing is None:
-                    import cns_storage_git as _cs_git_sc_ing
-                c_scope_id = _cs_git_sc_ing._more_restrictive_scope(c_scope_id, ep_scope_id)
+                c_scope_id = _cs_git_sc_ing._clamp_boundary_scope(c_scope_id, ep_scope_id)
+            if c_scope_id in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
+                if _eos_priv.card_has_local_private_policy(
+                    c_meta,
+                    root,
+                    epic_root=None,
+                    policy=privacy_policy,
+                ):
+                    c_scope_id = cs.SCOPE_LOCAL_PRIVATE
             card_scopes_by_cid[cid] = c_scope_id
             if not eff_viewer.can_see(c_scope_id):
                 excluded_private_cids.add(cid)
@@ -5269,10 +5329,14 @@ def _collect_repo_snapshot_impl(
                 dec_meta = _extract_decision_meta(dec)
                 dec_vis_raw = dec_meta["visibility"]
                 if dec_vis_raw:
-                    try:
-                        dec_vis_norm = _eos_priv.normalize_visibility(dec_vis_raw)
-                    except ValueError:
-                        dec_vis_norm = "local_private"
+                    dec_vis_str = str(dec_vis_raw).strip().lower()
+                    if _eos_priv._is_isolated_visibility(dec_vis_str):
+                        dec_vis_norm = dec_vis_str
+                    else:
+                        try:
+                            dec_vis_norm = _eos_priv.normalize_visibility(dec_vis_raw)
+                        except ValueError:
+                            dec_vis_norm = "local_private"
                 else:
                     dec_vis_norm = "local_private" if eff_is_private else (stream_visibility or "public")
                 dec_priv_flag = _claim_truthy(dec_meta["private"])
@@ -5454,10 +5518,13 @@ def _collect_repo_snapshot_impl(
 
         raw_ep_vis = str(epic_meta.get("visibility") or "").strip().lower()
         if raw_ep_vis:
-            try:
-                epic_visibility = _eos_priv.normalize_visibility(raw_ep_vis)
-            except ValueError:
-                epic_visibility = "local_private"
+            if _eos_priv._is_isolated_visibility(raw_ep_vis):
+                epic_visibility = raw_ep_vis
+            else:
+                try:
+                    epic_visibility = _eos_priv.normalize_visibility(raw_ep_vis)
+                except ValueError:
+                    epic_visibility = "local_private"
         else:
             epic_visibility = "local_private" if eff_is_private else (stream_visibility or "public")
 
@@ -5533,22 +5600,43 @@ def _collect_repo_snapshot_impl(
         return len(valid_cards)
 
     # Process each configured/discovered stream
+    import cns_storage_git as _cs_git_st
+
     for raw_stream in configured_streams:
         raw_s_scope = str(raw_stream.get("scope_id") or "").strip()
         raw_s_vis = raw_stream.get("visibility")
+        if raw_s_vis is None or not str(raw_s_vis).strip():
+            raw_s_vis = raw_stream.get("_normalized_visibility")
+        raw_s_priv = bool(raw_stream.get("private", False))
         if raw_s_vis is not None and str(raw_s_vis).strip():
-            try:
-                stream_visibility = _eos_priv.normalize_visibility(raw_s_vis)
-            except ValueError:
-                stream_visibility = "local_private"
+            raw_sv_str = str(raw_s_vis).strip().lower()
+            if _eos_priv._is_isolated_visibility(raw_sv_str):
+                stream_visibility = raw_sv_str
+            else:
+                try:
+                    stream_visibility = _eos_priv.normalize_visibility(raw_s_vis)
+                except ValueError:
+                    stream_visibility = "local_private"
         else:
-            stream_visibility = "local_private" if bool(raw_stream.get("private", False)) else "public"
-        is_private = bool(raw_stream.get("private", False)) or stream_visibility == "local_private"
+            stream_visibility = "local_private" if raw_s_priv else "public"
+        is_private = raw_s_priv or stream_visibility == "local_private"
         stream_scope = _derive_item_scope_id(
             explicit_scope=raw_s_scope or None,
             visibility=stream_visibility,
-            is_private=is_private,
+            is_private=raw_s_priv,
         )
+        if _eos_priv._is_isolated_visibility(stream_visibility):
+            stream_scope = _cs_git_st._clamp_boundary_scope(
+                stream_scope, cs.normalize_scope_id(stream_visibility)
+            )
+        if raw_s_scope:
+            stream_scope = _cs_git_st._clamp_boundary_scope(
+                stream_scope, _cs_git_st.normalize_scope_id(raw_s_scope)
+            )
+        if raw_s_priv:
+            stream_scope = _cs_git_st._clamp_boundary_scope(stream_scope, cs.SCOPE_LOCAL_PRIVATE)
+        if stream_scope == _cs_git_st._SCOPE_CONFLICT:
+            is_private = True
         if not eff_viewer.can_see(stream_scope) or (exclude_private and is_private):
             if raw_stream.get("_builtin_synthetic"):
                 syn_rel = str(raw_stream.get("path") or "").strip()
@@ -6708,7 +6796,7 @@ def scan_repo_stale_evidence(
         ep_sv_scan = epic_stream_vis_map.get(ep_dir, "")
         ep_floor_scan: str | None = None
         if scan_mount_roots:
-            ep_mnt_floor_scan = _mount_default_scope_for_path(ep_dir, scan_mount_roots)
+            ep_mnt_floor_scan = _mount_default_scope_for_path(ep_dir, scan_mount_roots, repo_root=root)
             if ep_mnt_floor_scan is not None:
                 ep_floor_scan = ep_mnt_floor_scan
         if scan_sidecar_map:
@@ -6783,38 +6871,56 @@ def scan_repo_stale_evidence(
             c_matches_priv = _card_matches_private_policy(
                 card, privacy_policy, root, cns_priv_mod=_eos_priv
             )
-            c_lp = (
-                ep_is_priv_scan
-                or _eos_priv.card_has_local_private_policy(
-                    c_meta,
-                    root,
-                    epic_root=ep.root,
-                    policy=privacy_policy,
-                )
-            )
             c_attr_scope = getattr(card, "scope_id", None)
+            c_vis_raw = c_meta.get("visibility")
+            c_vis_str = "private" if c_vis_raw is True else str(c_vis_raw or "").strip().lower()
+            c_explicit_lp = bool(
+                ep_is_priv_scan
+                or ep_scope_id_scan == cs.SCOPE_LOCAL_PRIVATE
+                or _claim_truthy(c_meta.get("private"))
+                or _claim_truthy(c_meta.get("is_private"))
+                or c_vis_raw is True
+                or c_vis_str in ("private", "local_private", "true", "yes", "1")
+                or str(c_meta.get("scope_id") or "").strip().lower() in ("local_private", "private")
+                or str(c_attr_scope or "").strip().lower() in ("local_private", "private")
+            )
+            c_vis_eff = c_vis_str if c_vis_str else ("local_private" if c_explicit_lp else (ep_sv_scan or None))
             c_scope_id = _derive_item_scope_id(
                 explicit_scope=c_attr_scope or c_meta.get("scope_id"),
-                visibility=c_meta.get("visibility") or ("local_private" if c_lp else (ep_sv_scan or None)),
-                is_private=c_lp,
+                visibility=c_vis_eff,
+                is_private=c_explicit_lp,
             )
             if c_attr_scope and c_meta.get("scope_id"):
                 c_fm_scope = _derive_item_scope_id(
                     explicit_scope=c_meta.get("scope_id"),
-                    visibility=c_meta.get("visibility") or ("local_private" if c_lp else (ep_sv_scan or None)),
-                    is_private=c_lp,
+                    visibility=c_vis_eff,
+                    is_private=c_explicit_lp,
                 )
-                c_scope_id = _cs_git_sc._more_restrictive_scope(c_scope_id, c_fm_scope)
+                c_scope_id = _cs_git_sc._clamp_boundary_scope(c_scope_id, c_fm_scope)
+            if c_explicit_lp:
+                c_scope_id = _cs_git_sc._clamp_boundary_scope(c_scope_id, cs.SCOPE_LOCAL_PRIVATE)
+            if _eos_priv._is_isolated_visibility(c_vis_str):
+                c_scope_id = _cs_git_sc._clamp_boundary_scope(
+                    c_scope_id, cs.normalize_scope_id(c_vis_str)
+                )
             if scan_sidecar_map:
                 c_rel_scan = _card_rel_display(card, root)
                 if c_rel_scan:
                     c_sc_floor = _sidecar_card_scope_floor(scan_sidecar_map, c_rel_scan, _cs_git_sc)
                     if c_sc_floor is not None:
-                        c_scope_id = _cs_git_sc._more_restrictive_scope(c_scope_id, c_sc_floor)
+                        c_scope_id = _cs_git_sc._clamp_boundary_scope(c_scope_id, c_sc_floor)
             if ep_scope_id_scan and ep_scope_id_scan != cs.SCOPE_PUBLIC:
-                c_scope_id = _cs_git_sc._more_restrictive_scope(c_scope_id, ep_scope_id_scan)
-            if c_matches_priv and c_scope_id == cs.SCOPE_PUBLIC:
-                c_scope_id = cs.SCOPE_LOCAL_PRIVATE if c_lp else cs.SCOPE_REPO_PRIVATE
+                c_scope_id = _cs_git_sc._clamp_boundary_scope(c_scope_id, ep_scope_id_scan)
+            if c_scope_id in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
+                if _eos_priv.card_has_local_private_policy(
+                    c_meta,
+                    root,
+                    epic_root=ep.root,
+                    policy=privacy_policy,
+                ):
+                    c_scope_id = cs.SCOPE_LOCAL_PRIVATE
+                elif c_matches_priv and c_scope_id == cs.SCOPE_PUBLIC:
+                    c_scope_id = cs.SCOPE_REPO_PRIVATE
             c_is_priv_out = bool(
                 ep_is_priv_scan
                 or c_matches_priv

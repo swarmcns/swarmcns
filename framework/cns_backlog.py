@@ -1046,6 +1046,104 @@ def _resolve_epic_effective_scope(
     return ep_is_priv, ep_scope
 
 
+def _resolve_card_effective_scope(
+    epic: Any,
+    card: Any,
+    ep_scope_id: str,
+    *,
+    repo_root: Path | None,
+    policy: dict[str, Any] | None = None,
+    streams_mod: Any = None,
+    sidecar_map: dict[str, str] | None = None,
+    sidecar_failed: bool = False,
+) -> str:
+    """Return effective scope for ``card``, clamping explicit/sidecar/epic boundaries before policy tags."""
+    if sidecar_failed:
+        return _SCOPE_CONFLICT
+    if streams_mod is None:
+        try:
+            import streams as streams_mod
+        except ImportError:
+            from . import streams as streams_mod
+    try:
+        import cns_storage_git as _cs_git_bl
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage_git as _cs_git_bl
+
+    c_meta = card.meta if isinstance(getattr(card, "meta", None), dict) else {}
+    c_vis_raw = c_meta.get("visibility")
+    c_vis = "private" if c_vis_raw is True else str(c_vis_raw or "").strip().lower()
+    c_attr_scope = getattr(card, "scope_id", None)
+    c_raw_sc = str(c_meta.get("scope_id") or "").strip()
+    c_priv_raw = c_meta.get("private")
+    c_is_priv_raw = c_meta.get("is_private")
+    c_explicit_lp = bool(
+        ep_scope_id == "local_private"
+        or c_priv_raw is True
+        or (isinstance(c_priv_raw, str) and c_priv_raw.strip().lower() in ("true", "yes", "1"))
+        or c_is_priv_raw is True
+        or (isinstance(c_is_priv_raw, str) and c_is_priv_raw.strip().lower() in ("true", "yes", "1"))
+        or c_vis_raw is True
+        or c_vis in ("private", "local_private", "true", "yes", "1")
+        or c_raw_sc.lower() in ("local_private", "private")
+        or str(c_attr_scope or "").strip().lower() in ("local_private", "private")
+    )
+    c_scope_id = streams_mod._derive_item_scope_id(
+        explicit_scope=c_attr_scope or c_raw_sc or None,
+        visibility=c_vis or ("local_private" if c_explicit_lp else None),
+        is_private=c_explicit_lp,
+    )
+    if c_attr_scope and c_raw_sc:
+        c_scope_id = _cs_git_bl._clamp_boundary_scope(
+            c_scope_id,
+            streams_mod._derive_item_scope_id(
+                explicit_scope=c_raw_sc,
+                visibility=c_vis or ("local_private" if c_explicit_lp else None),
+                is_private=c_explicit_lp,
+            ),
+        )
+    if c_explicit_lp:
+        c_scope_id = _cs_git_bl._clamp_boundary_scope(c_scope_id, "local_private")
+    if cns_privacy._is_isolated_visibility(c_vis):
+        c_scope_id = _cs_git_bl._clamp_boundary_scope(
+            c_scope_id, _cs_git_bl.normalize_scope_id(c_vis)
+        )
+    c_path = getattr(card, "path", None)
+    if c_path is not None and repo_root is not None and sidecar_map:
+        try:
+            cp_res = Path(c_path).resolve()
+            repo_res = Path(repo_root).resolve()
+            if cp_res.is_relative_to(repo_res):
+                rel_cp = cp_res.relative_to(repo_res).as_posix()
+                sc_val = sidecar_map.get(rel_cp)
+                alt_val: str | None = None
+                if "/_cns/" in rel_cp:
+                    alt_val = sidecar_map.get(rel_cp.replace("/_cns/", "/_eos/", 1))
+                elif "/_eos/" in rel_cp:
+                    alt_val = sidecar_map.get(rel_cp.replace("/_eos/", "/_cns/", 1))
+                if sc_val:
+                    norm_sc = _SCOPE_CONFLICT if sc_val == _SCOPE_CONFLICT else _cs_git_bl.normalize_scope_id(sc_val)
+                    c_scope_id = _cs_git_bl._clamp_boundary_scope(c_scope_id, norm_sc)
+                if alt_val:
+                    norm_alt = _SCOPE_CONFLICT if alt_val == _SCOPE_CONFLICT else _cs_git_bl.normalize_scope_id(alt_val)
+                    c_scope_id = _cs_git_bl._clamp_boundary_scope(c_scope_id, norm_alt)
+        except Exception:  # noqa: BLE001 — fail closed on sidecar lookup errors
+            return _SCOPE_CONFLICT
+    c_scope_id = _cs_git_bl._clamp_boundary_scope(ep_scope_id, c_scope_id)
+    if c_scope_id in ("public", "repo_private"):
+        try:
+            c_pol_lp = bool(
+                cns_privacy.card_has_local_private_policy(
+                    c_meta, repo_root, epic_root=getattr(epic, "root", None), policy=policy
+                )
+            )
+        except Exception:  # noqa: BLE001 — fail closed on privacy policy check errors
+            c_pol_lp = True
+        if c_pol_lp:
+            c_scope_id = "local_private"
+    return c_scope_id
+
+
 def _is_card_in_private_partition(
     ep_is_private: bool,
     card: Any,
@@ -1458,6 +1556,12 @@ def audit_backlog_reconciliation(
     eff_moved_re = em._effective_moved_to_re(root)
     policy = cns_privacy.load_privacy_policy(root)
     configured_streams = cns_privacy._load_all_configured_streams(root)
+    bl_sidecar_map: dict[str, str] = {}
+    bl_sidecar_failed = False
+    try:
+        bl_sidecar_map = _streams_bl._load_sidecar_scope_map(root)
+    except Exception:  # noqa: BLE001 — fail closed on symlink/corrupt sidecar
+        bl_sidecar_failed = True
 
     raw_epics = _discover_all_epics(root, em)
     epics: list[Any] = []
@@ -1486,27 +1590,16 @@ def audit_backlog_reconciliation(
             if getattr(c, "read_state", "readable") in ("locked", "redacted"):
                 continue
             if not c.error:
-                c_priv = _is_card_in_private_partition(
-                    ep_is_priv,
+                c_scope_id = _resolve_card_effective_scope(
+                    ep,
                     c,
-                    policy=policy,
+                    ep_scope_id,
                     repo_root=root,
+                    policy=policy,
+                    streams_mod=_streams_bl,
+                    sidecar_map=bl_sidecar_map,
+                    sidecar_failed=bl_sidecar_failed,
                 )
-                c_is_lp = bool(
-                    ep_scope_id == "local_private"
-                    or cns_privacy.card_has_local_private_policy(
-                        c.meta, root, epic_root=ep.root, policy=policy
-                    )
-                )
-                c_scope_id = _streams_bl._derive_item_scope_id(
-                    explicit_scope=c.meta.get("scope_id"),
-                    visibility=c.meta.get("visibility") or ("local_private" if c_is_lp else "public"),
-                    is_private=c_is_lp,
-                )
-                if c_scope_id == "public" and ep_scope_id != "public":
-                    c_scope_id = ep_scope_id
-                elif c_scope_id == "repo_private" and ep_scope_id not in ("public", "repo_private"):
-                    c_scope_id = ep_scope_id
                 if not _viewer_can_see_scope(eff_viewer, c_scope_id):
                     continue
             filtered_cards[cid] = c
@@ -2257,6 +2350,12 @@ def build_next_batch_audit(
 
     policy = cns_privacy.load_privacy_policy(root)
     configured_streams = cns_privacy._load_all_configured_streams(root)
+    nb_sidecar_map: dict[str, str] = {}
+    nb_sidecar_failed = False
+    try:
+        nb_sidecar_map = _cns_streams._load_sidecar_scope_map(root)
+    except Exception:  # noqa: BLE001 — fail closed on symlink/corrupt sidecar
+        nb_sidecar_failed = True
     epics = _discover_epics_and_streams_for_audit(
         root,
         em,
@@ -2365,31 +2464,16 @@ def build_next_batch_audit(
                 policy=policy,
                 repo_root=root,
             )
-            c_meta = c.meta if isinstance(getattr(c, "meta", None), dict) else {}
-            c_is_lp = bool(
-                ep_scope == "local_private"
-                or cns_privacy.card_has_local_private_policy(
-                    c_meta, root, epic_root=ep.root, policy=policy
-                )
+            c_scope = _resolve_card_effective_scope(
+                ep,
+                c,
+                ep_scope,
+                repo_root=root,
+                policy=policy,
+                streams_mod=_cns_streams,
+                sidecar_map=nb_sidecar_map,
+                sidecar_failed=nb_sidecar_failed,
             )
-            raw_c_scope = str(c_meta.get("scope_id") or "").strip()
-            if raw_c_scope:
-                c_scope = _cns_streams._derive_item_scope_id(
-                    explicit_scope=raw_c_scope,
-                    visibility=c.opt("visibility"),
-                    is_private=c_is_lp,
-                )
-            else:
-                c_scope = _cns_streams._derive_item_scope_id(
-                    visibility=c.opt("visibility"),
-                    is_private=c_is_lp,
-                )
-                if c_scope == "public" and ep_scope != "public":
-                    c_scope = ep_scope
-            if c_scope == "public" and ep_scope != "public":
-                c_scope = ep_scope
-            elif c_scope == "repo_private" and ep_scope not in ("public", "repo_private"):
-                c_scope = ep_scope
             if not _viewer_can_see_scope(eff_viewer, c_scope):
                 locked_card_count += 1
                 continue
