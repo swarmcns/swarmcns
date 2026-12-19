@@ -770,6 +770,16 @@ def evaluate_mcp_tool_gate(profile: str, tool_tier: str) -> str:
     return "deny_human_only"
 
 
+_SCOPE_CONFLICT = "__cns_scope_conflict__"
+
+
+def _viewer_can_see_scope(viewer: Any, scope_id: str | None) -> bool:
+    """Return False for ``None`` or ``_SCOPE_CONFLICT``; never expose boundary conflicts."""
+    if not scope_id or scope_id == _SCOPE_CONFLICT:
+        return False
+    return bool(viewer.can_see(scope_id))
+
+
 def evaluate_mcp_resource_gate(
     profile_allows_private_opt_in: bool,
     is_multi_user: bool,
@@ -791,6 +801,8 @@ def evaluate_mcp_resource_gate(
         ``ViewerContext.can_see(item_scope)`` (never widens beyond profile/multi-user ceiling).
     """
     if viewer is not None or item_scope is not None:
+        if item_scope == _SCOPE_CONFLICT:
+            return "filter_private"
         cs = streams_mod._storage_spi()
         eff_scope = (
             streams_mod._derive_item_scope_id(explicit_scope=item_scope, is_private=bool(is_private_stream))
@@ -1795,10 +1807,19 @@ def _collect_private_epic_scope(repo_root: Path) -> tuple[set[str], list[str], l
         for nep in _discover_nested_epic_dirs((resolved_root / rel_extra).resolve(), resolved_root):
             _add_ep_dir(nep)
 
+    mnt_ok_ps, mount_scope_roots_ps = _load_mount_scope_roots(resolved_root)
+    sidecar_map_ps, sidecar_ok_ps = _load_sidecar_scope_map(resolved_root)
+    try:
+        configured_streams_ps: list[dict[str, Any]] | None = cns_privacy._load_all_configured_streams(resolved_root)
+    except Exception:  # noqa: BLE001 — fail closed on stream load errors
+        configured_streams_ps = None
+
     for ep in _discover_repo_epics(resolved_root):
         ep_is_priv = cns_privacy.is_epic_in_private_stream(resolved_root, ep.root)
         if not ep_is_priv:
-            if _has_symlink_epic_meta_dir(ep.root) or _has_symlink_epic_md(ep):
+            if not mnt_ok_ps or not sidecar_ok_ps or configured_streams_ps is None:
+                ep_is_priv = True
+            elif _has_symlink_epic_meta_dir(ep.root) or _has_symlink_epic_md(ep):
                 ep_is_priv = True
             else:
                 ep_md: Path | None = None
@@ -1815,8 +1836,53 @@ def _collect_private_epic_scope(repo_root: Path) -> tuple[set[str], list[str], l
                         ep_fm = None
                     if ep_fm:
                         cs_mcp = streams_mod._storage_spi()
-                        ep_fm_sc = _item_scope_for_row(ep_fm, is_private=False)
-                        if ep_fm_sc in (cs_mcp.SCOPE_PUBLIC, cs_mcp.SCOPE_REPO_PRIVATE) and _card_has_local_private_policy(
+                        ep_eff_sc = _item_scope_for_row(ep_fm, is_private=False)
+                        try:
+                            ep_res_ps = ep.root.resolve()
+                            owning_st_ps = cns_privacy._resolve_stream_for_epic(
+                                ep_res_ps, resolved_root, configured_streams_ps
+                            )
+                        except Exception:  # noqa: BLE001
+                            owning_st_ps = None
+                            ep_eff_sc = _SCOPE_CONFLICT
+                            ep_res_ps = None
+                        if owning_st_ps is not None:
+                            st_vis_ps: str | None = None
+                            st_sc_ps: str | None = None
+                            raw_st_sc_ps = str(owning_st_ps.get("scope_id") or "").strip()
+                            if raw_st_sc_ps:
+                                try:
+                                    st_sc_ps = cs_mcp.normalize_scope_id(raw_st_sc_ps)
+                                except ValueError:
+                                    st_sc_ps = _SCOPE_CONFLICT
+                            raw_sv_ps = owning_st_ps.get("_normalized_visibility")
+                            if raw_sv_ps is None:
+                                raw_sv_ps = owning_st_ps.get("visibility")
+                            if raw_sv_ps is not None:
+                                if cns_privacy._is_isolated_visibility(raw_sv_ps):
+                                    st_vis_ps = cs_mcp.normalize_scope_id(str(raw_sv_ps).strip().lower())
+                                else:
+                                    try:
+                                        st_vis_ps = cns_privacy.normalize_visibility_fail_closed(
+                                            raw_sv_ps,
+                                            context=f"stream {str(owning_st_ps.get('id') or '<unnamed>')!r} visibility",
+                                        )
+                                    except Exception:  # noqa: BLE001
+                                        st_vis_ps = cs_mcp.SCOPE_LOCAL_PRIVATE
+                            if st_vis_ps is not None and st_vis_ps not in ("public", ""):
+                                ep_eff_sc = _narrow_card_scope(ep_eff_sc, st_vis_ps)
+                            if st_sc_ps is not None and st_sc_ps != cs_mcp.SCOPE_PUBLIC:
+                                ep_eff_sc = _narrow_card_scope(ep_eff_sc, st_sc_ps)
+                            if bool(owning_st_ps.get("private", False)):
+                                ep_eff_sc = _narrow_card_scope(ep_eff_sc, cs_mcp.SCOPE_LOCAL_PRIVATE)
+                        if ep_res_ps is not None:
+                            for mr_ps, m_sc_ps in mount_scope_roots_ps:
+                                if ep_res_ps == mr_ps or ep_res_ps.is_relative_to(mr_ps):
+                                    ep_eff_sc = _narrow_card_scope(ep_eff_sc, m_sc_ps)
+                        ep_sc_ov_ps = _sidecar_scope_for_epic(resolved_root, ep, sidecar_map_ps)
+                        if ep_sc_ov_ps is not None:
+                            ep_eff_sc = _narrow_card_scope(ep_eff_sc, ep_sc_ov_ps)
+                        if ep_eff_sc in (cs_mcp.SCOPE_PUBLIC, cs_mcp.SCOPE_REPO_PRIVATE) and _card_has_local_private_policy(
                             ep_fm, resolved_root, epic_root=ep.root
                         ):
                             ep_is_priv = True
@@ -1888,7 +1954,7 @@ def _load_sidecar_scope_map(repo_root: Path) -> tuple[dict[str, str], bool]:
                 norm_v = cs.normalize_scope_id(v)
                 prev = merged.get(clean_k)
                 merged[clean_k] = (
-                    _cs_git._more_restrictive_scope(prev, norm_v) if prev is not None else norm_v
+                    _cs_git._clamp_boundary_scope(prev, norm_v) if prev is not None else norm_v
                 )
         return merged, True
     except Exception:  # noqa: BLE001 — fail closed on sidecar read/parse error
@@ -1899,12 +1965,14 @@ def _narrow_card_scope(base_scope: str, extra_scope: str | None) -> str:
     """Monotonically narrow ``base_scope`` with ``extra_scope`` without widening."""
     import cns_storage_git as _cs_git  # noqa: PLC0415
 
+    if base_scope == _SCOPE_CONFLICT or extra_scope == _SCOPE_CONFLICT:
+        return _SCOPE_CONFLICT
     cs = streams_mod._storage_spi()
     cur = cs.normalize_scope_id(base_scope) if base_scope else cs.SCOPE_PUBLIC
     if not extra_scope:
         return cur
     ext = cs.normalize_scope_id(extra_scope)
-    return _cs_git._more_restrictive_scope(cur, ext)
+    return _cs_git._clamp_boundary_scope(cur, ext)
 
 
 def _sidecar_scope_for_epic(
@@ -2268,7 +2336,11 @@ def _collect_out_of_scope_for_viewer(
             sidecar_map=sidecar_map,
             sidecar_ok=sidecar_ok,
         )
-        ep_visible = bool((not fail_closed) and (not ep_symlink_blocked) and eff_viewer.can_see(ep_scope))
+        ep_visible = bool(
+            (not fail_closed)
+            and (not ep_symlink_blocked)
+            and _viewer_can_see_scope(eff_viewer, ep_scope)
+        )
         if not ep_visible:
             if ep.name:
                 oos_epic_names.add(ep.name)
@@ -3003,6 +3075,10 @@ def _enforce_epic_viewer_access(
         private_epic_ids=private_epic_ids,
         private_rel_prefixes=private_rel_prefixes,
     )
+    if ep_scope == _SCOPE_CONFLICT:
+        raise cns_privacy.PrivacyPolicyError(
+            f"Access to epic {ep.name} {op_label} is blocked due to conflicting scope declarations."
+        )
     ep_is_local_priv = ep_scope == "local_private"
     gate = evaluate_mcp_resource_gate(
         profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
@@ -3012,7 +3088,7 @@ def _enforce_epic_viewer_access(
         viewer=eff_viewer,
         item_scope=ep_scope,
     )
-    if gate == "filter_private" or not eff_viewer.can_see(ep_scope):
+    if gate == "filter_private" or not _viewer_can_see_scope(eff_viewer, ep_scope):
         raise cns_privacy.PrivacyPolicyError(
             f"Access to private epic {ep.name} {op_label} is blocked under MCP profile={server.profile!r}"
             + (" in multi_user mode." if sec_ctx["multi_user"] else ".")
@@ -3291,7 +3367,9 @@ def _epic_scope_info(
                 stream_scope_id = cs.normalize_scope_id(raw_st_sc)
             except ValueError:
                 return (True, cs.SCOPE_LOCAL_PRIVATE)
-        raw_sv = owning_stream.get("_normalized_visibility") or owning_stream.get("visibility")
+        raw_sv = owning_stream.get("_normalized_visibility")
+        if raw_sv is None:
+            raw_sv = owning_stream.get("visibility")
         if raw_sv is not None:
             if cns_privacy._is_isolated_visibility(raw_sv):
                 stream_vis = cs.normalize_scope_id(str(raw_sv).strip().lower())
@@ -3303,8 +3381,18 @@ def _epic_scope_info(
                     )
                 except Exception:  # noqa: BLE001
                     stream_vis = "local_private"
-        if bool(owning_stream.get("private", False)) or stream_vis == "local_private":
-            stream_is_local_priv = True
+        stream_is_local_priv = bool(owning_stream.get("private", False)) or stream_vis == "local_private"
+        if stream_vis is not None and stream_vis not in ("public", ""):
+            st_check = stream_vis
+            if stream_is_local_priv:
+                st_check = _narrow_card_scope(st_check, cs.SCOPE_LOCAL_PRIVATE)
+            if stream_scope_id is not None and stream_scope_id != cs.SCOPE_PUBLIC:
+                st_check = _narrow_card_scope(st_check, stream_scope_id)
+            if st_check == _SCOPE_CONFLICT:
+                return (True, _SCOPE_CONFLICT)
+        elif stream_is_local_priv and stream_scope_id is not None and stream_scope_id != cs.SCOPE_PUBLIC:
+            if _narrow_card_scope(cs.SCOPE_LOCAL_PRIVATE, stream_scope_id) == _SCOPE_CONFLICT:
+                return (True, _SCOPE_CONFLICT)
     ep_priv = (
         stream_is_local_priv
         or cns_privacy.is_epic_in_private_stream(repo_root, ep_root)
@@ -3342,18 +3430,15 @@ def _epic_scope_info(
         or raw_vis_val is True
         or raw_vis in ("private", "local_private")
     )
-    if ep_meta_is_priv:
-        return (True, cs.SCOPE_LOCAL_PRIVATE)
     ep_scope = _item_scope_for_row(ep_fm, is_private=ep_priv, stream_visibility=stream_vis)
-    if ep_priv:
+    if ep_meta_is_priv or ep_priv:
         ep_scope = cs.SCOPE_LOCAL_PRIVATE
-    else:
-        if stream_vis is not None and stream_vis not in ("public", ""):
-            ep_scope = _narrow_card_scope(ep_scope, stream_vis)
-        if stream_scope_id is not None and stream_scope_id != cs.SCOPE_PUBLIC:
-            ep_scope = _narrow_card_scope(ep_scope, stream_scope_id)
-        if raw_vis in ("repo_private", "tracked") and ep_scope == cs.SCOPE_PUBLIC:
-            ep_scope = cs.SCOPE_REPO_PRIVATE
+    if stream_vis is not None and stream_vis not in ("public", ""):
+        ep_scope = _narrow_card_scope(ep_scope, stream_vis)
+    if stream_scope_id is not None and stream_scope_id != cs.SCOPE_PUBLIC:
+        ep_scope = _narrow_card_scope(ep_scope, stream_scope_id)
+    if raw_vis in ("repo_private", "tracked") and ep_scope == cs.SCOPE_PUBLIC:
+        ep_scope = cs.SCOPE_REPO_PRIVATE
     mnt_ok, mount_scope_roots = _load_mount_scope_roots(repo_root)
     if not mnt_ok:
         return (True, cs.SCOPE_LOCAL_PRIVATE)
@@ -3414,6 +3499,8 @@ def _derive_effective_card_scope(
         or raw_vis_val is True
         or raw_vis in ("private", "local_private")
     )
+    if ep_scope == _SCOPE_CONFLICT:
+        return _SCOPE_CONFLICT
     if ep_scope == cs.SCOPE_LOCAL_PRIVATE or card_meta_is_priv:
         return cs.SCOPE_LOCAL_PRIVATE
     c_scope = _item_scope_for_row(meta, is_private=card_private)
@@ -3516,7 +3603,7 @@ def _tool_overview(
         eff_ep_scope = _narrow_card_scope(str(e.get("scope_id") or "public"), ep_info_scope)
         is_priv_ep = (
             bool(e.get("private"))
-            or (ep_info_scope == "local_private")
+            or (ep_info_scope in ("local_private", _SCOPE_CONFLICT))
             or _is_private_path_or_epic_ref(e.get("id"), private_epic_ids, private_rel_prefixes)
             or _is_private_path_or_epic_ref(rel_p, private_epic_ids, private_rel_prefixes)
             or cns_privacy.is_epic_in_private_stream(server.repo_root, ep_dir)

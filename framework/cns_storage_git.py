@@ -71,6 +71,7 @@ if __package__:
         WriteResult,
         _check_confined_lexical_path,
         _dual_read_meta_key,
+        is_valid_scope_id,
         normalize_scope_id,
         parse_obj_ref,
         register_default_git_plain_factory,
@@ -110,6 +111,7 @@ else:  # pragma: no cover - direct framework/ import path
         WriteResult,
         _check_confined_lexical_path,
         _dual_read_meta_key,
+        is_valid_scope_id,
         normalize_scope_id,
         parse_obj_ref,
         register_default_git_plain_factory,
@@ -234,11 +236,44 @@ def _read_regular_nofollow(path: Path, *, max_bytes: int, ref_uri: str) -> tuple
         os.close(fd)
 
 
+_SCOPE_CONFLICT = "__cns_scope_conflict__"
 _ISOLATED_SCOPE_PREFIXES: tuple[str, ...] = ("mount:", "tenant:", "stream:")
 
 
-def _is_isolated_scope(scope_id: ScopeId) -> bool:
+def _is_isolated_scope(scope_id: str) -> bool:
     return scope_id.startswith(_ISOLATED_SCOPE_PREFIXES)
+
+
+def _clamp_boundary_scope(a: str, b: str) -> str:
+    """Combine scopes across boundary layers without collapsing incomparable conflicts.
+
+    Matches ``cns_recall_shards._clamp_scope_with_floor`` / ``cns_housekeep._narrow_boundary_scope_id``:
+    - Core tiers tighten monotonically (``public < repo_private < local_private``).
+    - ``public`` / ``repo_private`` tighten up to an isolated scope (``mount:*``/``tenant:*``/``stream:*``).
+    - Comparable lattice edges resolve to the upper bound.
+    - Invalid or incomparable cross-boundary pairs (e.g. ``mount:vault`` vs ``mount:other``,
+      ``mount:vault`` vs ``local_private``) return ``_SCOPE_CONFLICT`` so no viewer
+      (including ``ViewerContext.local_cli()``) can read them.
+    """
+    if a == _SCOPE_CONFLICT or b == _SCOPE_CONFLICT:
+        return _SCOPE_CONFLICT
+    if not is_valid_scope_id(a) or not is_valid_scope_id(b):
+        return _SCOPE_CONFLICT
+    if a == b:
+        return a
+    if a == SCOPE_PUBLIC:
+        return b
+    if b == SCOPE_PUBLIC:
+        return a
+    if a == SCOPE_REPO_PRIVATE:
+        return b
+    if b == SCOPE_REPO_PRIVATE:
+        return a
+    if DEFAULT_SCOPE_LATTICE.leq(a, b):
+        return b
+    if DEFAULT_SCOPE_LATTICE.leq(b, a):
+        return a
+    return _SCOPE_CONFLICT
 
 
 def _more_restrictive_scope(a: ScopeId, b: ScopeId) -> ScopeId:
@@ -272,9 +307,10 @@ def _is_scoped_board_shard_rel(rel_posix: str) -> bool:
     return bool(_SCOPED_BOARD_SHARD_RE.match(rel_posix))
 
 
-def _clamp_local_private_override(rel_posix: str, candidate: ScopeId) -> ScopeId:
+def _clamp_local_private_override(rel_posix: str, candidate: str) -> str:
     """Clamp scope overrides on local-private paths fail-closed.
 
+    - ``_SCOPE_CONFLICT`` propagates unchanged.
     - Non-local-private paths: return ``candidate`` unchanged.
     - Explicit board scope shards (``^(\\.cns-board|\\.eos-board)/scopes/[0-9a-f]{16}/[^/]``):
       honor any explicit non-public ``scope_id`` (``repo_private``, ``mount:*``,
@@ -283,6 +319,8 @@ def _clamp_local_private_override(rel_posix: str, candidate: ScopeId) -> ScopeId
     - Other local-private prefixes: reject ``public`` / ``repo_private`` overrides
       (clamping to ``local_private``) while preserving isolated mount/tenant/stream scopes.
     """
+    if candidate == _SCOPE_CONFLICT:
+        return _SCOPE_CONFLICT
     if not _is_local_private_rel(rel_posix):
         return candidate
     if _is_scoped_board_shard_rel(rel_posix):
@@ -501,10 +539,11 @@ class GitPlainStore:
         self._sidecar_cns_path: Path = Path(self._sidecar_cns_path_str)
         self._sidecar_eos_path: Path = Path(self._sidecar_eos_path_str)
         self._sidecar_path_cache: tuple[tuple[int, int, int], tuple[int, int, int], str, Path] | None = None
-        self._scope_map: dict[str, ScopeId] = {}
+        self._scope_map: dict[str, str] = {}
+        self._scope_map_cns_raw: dict[str, ScopeId] = {}
         self._scope_cache_sig: tuple[tuple[int, int, int] | None, tuple[int, int, int] | None] | None = None
-        self._epic_scope_cache: dict[str, tuple[tuple[int, int, int] | None, ScopeId | None]] = {}
-        self._stream_scope_cache: tuple[tuple[Any, ...], tuple[tuple[str, ScopeId], ...], bool] | None = None
+        self._epic_scope_cache: dict[str, tuple[tuple[int, int, int] | None, str | None]] = {}
+        self._stream_scope_cache: tuple[tuple[Any, ...], tuple[tuple[str, str], ...], bool] | None = None
         self._idempotency_map: dict[tuple[str, str, str], AppendResult] = {}
         self._idem_cache_sig: tuple[Path, int, int, int] | None = None
 
@@ -730,11 +769,13 @@ class GitPlainStore:
             )
         except StorageError:
             self._scope_map = {}
+            self._scope_map_cns_raw = {}
             self._scope_cache_sig = None
             raise
 
         if cns_sig is None and eos_sig is None:
             self._scope_map = {}
+            self._scope_map_cns_raw = {}
             self._scope_cache_sig = None
             return self._scope_map
 
@@ -742,7 +783,8 @@ class GitPlainStore:
         if self._scope_cache_sig == sig:
             return self._scope_map
 
-        merged: dict[str, ScopeId] = {}
+        merged: dict[str, str] = {}
+        cns_raw: dict[str, ScopeId] = {}
         read_cns_sig: tuple[int, int, int] | None = None
         read_eos_sig: tuple[int, int, int] | None = None
         try:
@@ -750,22 +792,25 @@ class GitPlainStore:
                 cns_entries, read_cns_sig = self._read_scope_sidecar_entries(
                     self._sidecar_cns_rel, self._sidecar_cns_path
                 )
+                cns_raw = dict(cns_entries)
                 for key, val in cns_entries.items():
                     prev = merged.get(key)
-                    merged[key] = _more_restrictive_scope(prev, val) if prev is not None else val
+                    merged[key] = _clamp_boundary_scope(prev, val) if prev is not None else val
             if eos_sig is not None:
                 eos_entries, read_eos_sig = self._read_scope_sidecar_entries(
                     self._sidecar_eos_rel, self._sidecar_eos_path
                 )
                 for key, val in eos_entries.items():
                     prev = merged.get(key)
-                    merged[key] = _more_restrictive_scope(prev, val) if prev is not None else val
+                    merged[key] = _clamp_boundary_scope(prev, val) if prev is not None else val
         except StorageError:
             self._scope_map = {}
+            self._scope_map_cns_raw = {}
             self._scope_cache_sig = None
             raise
 
         self._scope_map = merged
+        self._scope_map_cns_raw = cns_raw
         self._scope_cache_sig = (read_cns_sig, read_eos_sig)
         return self._scope_map
 
@@ -773,11 +818,20 @@ class GitPlainStore:
         eff_rel, sidecar_path = self._scope_sidecar_path(for_write=True)
         _check_confined_lexical_path(self._repo_root, Path(eff_rel))
         atomic = _import_atomic()
+        safe_scopes: dict[str, str] = {}
+        for k, v in self._scope_map.items():
+            if v == _SCOPE_CONFLICT:
+                orig = self._scope_map_cns_raw.get(k)
+                if orig is not None:
+                    safe_scopes[k] = orig
+            else:
+                safe_scopes[k] = v
         payload = {
             "version": 1,
-            "scopes": dict(sorted(self._scope_map.items())),
+            "scopes": dict(sorted(safe_scopes.items())),
         }
         atomic.atomic_write_json(sidecar_path, payload, mode=0o600)
+        self._scope_map_cns_raw = dict(safe_scopes)
         cns_sig = self._stat_scope_sidecar_pair(
             self._sidecar_cns_dir,
             self._sidecar_cns_rel,
@@ -792,8 +846,10 @@ class GitPlainStore:
         )
         self._scope_cache_sig = (cns_sig, eos_sig)
 
-    def _apply_mount_scope_floor(self, candidate: ScopeId) -> ScopeId:
+    def _apply_mount_scope_floor(self, candidate: str) -> str:
         """Prevent front matter, sidecars, or resolvers from downgrading isolated/local_private mounts."""
+        if candidate == _SCOPE_CONFLICT:
+            return _SCOPE_CONFLICT
         floor = self._default_scope
         if _is_isolated_scope(floor):
             if candidate in (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE):
@@ -855,10 +911,10 @@ class GitPlainStore:
         self,
         logical_key: str,
         *,
-        scope_map: Mapping[str, ScopeId] | None = None,
+        scope_map: Mapping[str, str] | None = None,
         exclude_self: bool = False,
         skip_self_fm: bool = False,
-    ) -> ScopeId | None:
+    ) -> str | None:
         """Inherit scope from an enclosing epic's ``_cns/EPIC.md`` (or ``_eos/EPIC.md``).
 
         Ensures unmarked epic-scoped artifacts (such as ``DECISIONS.md``,
@@ -888,7 +944,7 @@ class GitPlainStore:
                 continue
             anc_rel = "/".join(anc_parts)
             found_any = False
-            epic_scope: ScopeId | None = None
+            epic_scope: str | None = None
             for meta_dir in ("_cns", "_eos"):
                 epic_rel = f"{anc_rel}/{meta_dir}/EPIC.md" if anc_rel else f"{meta_dir}/EPIC.md"
                 if exclude_self and epic_rel == norm:
@@ -898,7 +954,7 @@ class GitPlainStore:
                     if found:
                         found_any = True
                         if fm_sc is not None:
-                            epic_scope = fm_sc if epic_scope is None else _more_restrictive_scope(epic_scope, fm_sc)
+                            epic_scope = fm_sc if epic_scope is None else _clamp_boundary_scope(epic_scope, fm_sc)
                 if eff_scope_map:
                     sc_ov = eff_scope_map.get(epic_rel)
                     if sc_ov is not None:
@@ -906,7 +962,7 @@ class GitPlainStore:
                         ov_floor = self._apply_mount_scope_floor(
                             _clamp_local_private_override(epic_rel, sc_ov)
                         )
-                        epic_scope = ov_floor if epic_scope is None else _more_restrictive_scope(epic_scope, ov_floor)
+                        epic_scope = ov_floor if epic_scope is None else _clamp_boundary_scope(epic_scope, ov_floor)
             if eff_scope_map:
                 bare_epic_rel = f"{anc_rel}/EPIC.md" if anc_rel else "EPIC.md"
                 if not (exclude_self and bare_epic_rel == norm):
@@ -916,7 +972,7 @@ class GitPlainStore:
                         ov_floor = self._apply_mount_scope_floor(
                             _clamp_local_private_override(bare_epic_rel, bare_epic_ov)
                         )
-                        epic_scope = ov_floor if epic_scope is None else _more_restrictive_scope(epic_scope, ov_floor)
+                        epic_scope = ov_floor if epic_scope is None else _clamp_boundary_scope(epic_scope, ov_floor)
                 if anc_rel and not (exclude_self and anc_rel == norm):
                     bare_ov = eff_scope_map.get(anc_rel)
                     if bare_ov is not None:
@@ -924,7 +980,7 @@ class GitPlainStore:
                         ov_floor = self._apply_mount_scope_floor(
                             _clamp_local_private_override(anc_rel, bare_ov)
                         )
-                        epic_scope = ov_floor if epic_scope is None else _more_restrictive_scope(epic_scope, ov_floor)
+                        epic_scope = ov_floor if epic_scope is None else _clamp_boundary_scope(epic_scope, ov_floor)
             if found_any:
                 return epic_scope
         if self._repo_root.name in ("_cns", "_eos") and not (exclude_self and norm == "EPIC.md"):
@@ -935,12 +991,12 @@ class GitPlainStore:
                 ov_floor = self._apply_mount_scope_floor(
                     _clamp_local_private_override("EPIC.md", sc_ov)
                 )
-                epic_scope = ov_floor if epic_scope is None else _more_restrictive_scope(epic_scope, ov_floor)
+                epic_scope = ov_floor if epic_scope is None else _clamp_boundary_scope(epic_scope, ov_floor)
             if found or sc_ov is not None:
                 return epic_scope
         return None
 
-    def _load_stream_scope_rules(self) -> tuple[tuple[tuple[str, ScopeId], ...], bool]:
+    def _load_stream_scope_rules(self) -> tuple[tuple[tuple[str, str], ...], bool]:
         """Lazily load stream path->ScopeId floors with stat-validated caching.
 
         Returns ``(rules, fail_closed)``. Performs zero ``cns_privacy``/``yaml``
@@ -1007,7 +1063,7 @@ class GitPlainStore:
             self._stream_scope_cache = (sig, (), True)
             return (), True
 
-        rules: list[tuple[str, ScopeId]] = []
+        rules: list[tuple[str, str]] = []
         for entry in configured:
             if not isinstance(entry, dict):
                 continue
@@ -1017,8 +1073,8 @@ class GitPlainStore:
             vis_str = str(raw_vis or "").strip().lower() if raw_vis is not True else "private"
             is_priv = bool(entry.get("private", False))
             raw_scope = str(entry.get("scope_id") or "").strip()
-            sc: ScopeId | None = None
-            if is_priv or vis_str in ("private", "local_private"):
+            sc: str | None = None
+            if vis_str in ("private", "local_private"):
                 sc = SCOPE_LOCAL_PRIVATE
             elif vis_str == "repo_private":
                 sc = SCOPE_REPO_PRIVATE
@@ -1029,12 +1085,14 @@ class GitPlainStore:
                     sc = SCOPE_LOCAL_PRIVATE
             elif vis_str not in ("", "public", "tracked"):
                 sc = SCOPE_LOCAL_PRIVATE
+            if is_priv:
+                sc = SCOPE_LOCAL_PRIVATE if sc is None else _clamp_boundary_scope(sc, SCOPE_LOCAL_PRIVATE)
             if raw_scope:
                 try:
                     norm_sc = normalize_scope_id(raw_scope)
                 except ValueError:
-                    norm_sc = SCOPE_LOCAL_PRIVATE
-                sc = norm_sc if sc is None else _more_restrictive_scope(sc, norm_sc)
+                    norm_sc = _SCOPE_CONFLICT
+                sc = norm_sc if sc is None else _clamp_boundary_scope(sc, norm_sc)
             if sc is None or sc == SCOPE_PUBLIC:
                 continue
 
@@ -1060,17 +1118,17 @@ class GitPlainStore:
         self._stream_scope_cache = (sig, frozen_rules, False)
         return frozen_rules, False
 
-    def _infer_stream_scope(self, logical_key: str) -> ScopeId | None:
+    def _infer_stream_scope(self, logical_key: str) -> str | None:
         norm = logical_key.replace("\\", "/").strip("/")
         if not norm:
             return None
         rules, fail_closed = self._load_stream_scope_rules()
         if fail_closed:
             return SCOPE_LOCAL_PRIVATE
-        eff: ScopeId | None = None
+        eff: str | None = None
         for rel_prefix, sc in rules:
             if norm == rel_prefix or norm.startswith(rel_prefix + "/"):
-                eff = sc if eff is None else _more_restrictive_scope(eff, sc)
+                eff = sc if eff is None else _clamp_boundary_scope(eff, sc)
         return eff
 
     def _native_scope_for_rel(
@@ -1080,11 +1138,11 @@ class GitPlainStore:
         *,
         scope_map: Mapping[str, ScopeId] | None = None,
         exclude_self_epic: bool = False,
-    ) -> ScopeId:
-        eff = _default_scope_for_rel(logical_key, self._default_scope)
+    ) -> str:
+        eff: str = _default_scope_for_rel(logical_key, self._default_scope)
         stream_scope = self._infer_stream_scope(logical_key)
         if stream_scope is not None:
-            eff = _more_restrictive_scope(eff, stream_scope)
+            eff = _clamp_boundary_scope(eff, stream_scope)
         epic_scope = self._infer_parent_epic_scope(
             logical_key,
             scope_map=scope_map,
@@ -1092,12 +1150,12 @@ class GitPlainStore:
             skip_self_fm=(data is not None),
         )
         if epic_scope is not None:
-            eff = _more_restrictive_scope(eff, epic_scope)
+            eff = _clamp_boundary_scope(eff, epic_scope)
         if data is not None:
             fm_scope = _infer_front_matter_scope(logical_key, data)
             if fm_scope is not None:
                 fm_scope = self._apply_mount_scope_floor(fm_scope)
-                eff = _more_restrictive_scope(eff, fm_scope)
+                eff = _clamp_boundary_scope(eff, fm_scope)
         return eff
 
     def _record_scope_locked(self, logical_key: str, scope_id: ScopeId, payload: bytes) -> None:
@@ -1242,12 +1300,20 @@ class GitPlainStore:
                     scope_id = self._apply_mount_scope_floor(clamped_recorded)
                     stream_floor = self._infer_stream_scope(rel_posix)
                     if stream_floor is not None:
-                        scope_id = _more_restrictive_scope(scope_id, stream_floor)
+                        scope_id = _clamp_boundary_scope(scope_id, stream_floor)
                     epic_floor = self._infer_parent_epic_scope(rel_posix, scope_map=scope_map_local)
                     if epic_floor is not None:
-                        scope_id = _more_restrictive_scope(scope_id, epic_floor)
+                        scope_id = _clamp_boundary_scope(scope_id, epic_floor)
                 else:
                     scope_id = self._native_scope_for_rel(rel_posix, scope_head, scope_map=scope_map_local)
+            if scope_id == _SCOPE_CONFLICT:
+                raise ArtifactLockedError(
+                    f"Artifact {rel_posix} is locked due to conflicting scope declarations",
+                    ref=None,
+                    scope_id=SCOPE_LOCAL_PRIVATE,
+                    reason="scope_conflict",
+                    unlock_hint="Resolve conflicting scope declarations for this artifact.",
+                )
             if not viewer.can_see(scope_id):
                 raise ArtifactLockedError(
                     f"Artifact {rel_posix} is locked (scope={scope_id!r})",
@@ -1260,7 +1326,7 @@ class GitPlainStore:
         finally:
             os.close(fd)
 
-    def _resolve_scope(self, ref: ObjRef, target: Path, data: bytes | None = None) -> ScopeId:
+    def _resolve_scope(self, ref: ObjRef, target: Path, data: bytes | None = None) -> str:
         if self._scope_resolver is not None:
             cand = normalize_scope_id(self._scope_resolver(ref, target))
             clamped = _clamp_local_private_override(ref.logical_key, cand)
@@ -1273,10 +1339,10 @@ class GitPlainStore:
                 scope_id = self._apply_mount_scope_floor(clamped_recorded)
                 stream_floor = self._infer_stream_scope(ref.logical_key)
                 if stream_floor is not None:
-                    scope_id = _more_restrictive_scope(scope_id, stream_floor)
+                    scope_id = _clamp_boundary_scope(scope_id, stream_floor)
                 epic_floor = self._infer_parent_epic_scope(ref.logical_key, scope_map=scope_map_res)
                 if epic_floor is not None:
-                    scope_id = _more_restrictive_scope(scope_id, epic_floor)
+                    scope_id = _clamp_boundary_scope(scope_id, epic_floor)
                 return scope_id
             return self._native_scope_for_rel(ref.logical_key, data, scope_map=scope_map_res)
 
@@ -1298,6 +1364,13 @@ class GitPlainStore:
         raw_bytes, st = _read_regular_nofollow(target, max_bytes=eff_max, ref_uri=eff_ref.uri)
         scope_id = self._resolve_scope(eff_ref, target, raw_bytes)
 
+        if scope_id == _SCOPE_CONFLICT:
+            return Locked(
+                ref=eff_ref,
+                scope_id=SCOPE_LOCAL_PRIVATE,
+                reason="scope_conflict",
+                unlock_hint="Resolve conflicting scope declarations for this artifact.",
+            )
         if not viewer.can_see(scope_id):
             return Locked(
                 ref=eff_ref,
@@ -1360,6 +1433,13 @@ class GitPlainStore:
             target, max_bytes=self._caps.max_artifact_bytes, ref_uri=eff_ref.uri
         )
         scope_id = self._resolve_scope(eff_ref, target, raw_bytes)
+        if scope_id == _SCOPE_CONFLICT:
+            return Locked(
+                ref=eff_ref,
+                scope_id=SCOPE_LOCAL_PRIVATE,
+                reason="scope_conflict",
+                unlock_hint="Resolve conflicting scope declarations for this artifact.",
+            )
         if not viewer.can_see(scope_id):
             return Locked(
                 ref=eff_ref,
@@ -1465,7 +1545,7 @@ class GitPlainStore:
                     continue
                 raise
             scope_id = self._resolve_scope(ref, fpath, raw_bytes)
-            if not viewer.can_see(scope_id):
+            if scope_id == _SCOPE_CONFLICT or not viewer.can_see(scope_id):
                 continue
             content_hash = hashlib.sha256(raw_bytes).hexdigest()
             version_token = _compute_version_token(st, content_hash)
