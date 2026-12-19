@@ -3128,6 +3128,7 @@ def triage_open_followons_for_autopilot(
     stream_owns_paths: Sequence[str] = (),
     worktree_diff_paths: Sequence[str] = (),
     dry_run: bool = False,
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Evaluate open follow-ons through ``evaluate_followon_triage_gate`` for Autopilot v2.
 
@@ -3150,6 +3151,7 @@ def triage_open_followons_for_autopilot(
         epic=epic_filter,
         exclude_private=exclude_private,
         fence_untrusted=False,
+        viewer=viewer,
     )
 
     cap = max(0, int(max_auto_promoted))

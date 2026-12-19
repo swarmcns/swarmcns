@@ -7612,6 +7612,7 @@ def create_live_server(
     writable_repos: list[str] | set[str] | None = None,
     cache_ttl_seconds: float = 2.0,
     epic_mod: Any | None = None,
+    viewer: Any = None,
 ) -> _ThreadedHTTPServer:
     """Create a strictly loopback HTTP server serving the live EOS dashboard (single-repo or multi-repo portfolio)."""
     if host not in LOOPBACK_HOSTS:
@@ -7701,6 +7702,7 @@ def create_live_server(
             cache_ttl_seconds=cache_ttl_seconds,
             epic_mod=epic_mod,
             is_multi_repo=is_multi_repo,
+            viewer=viewer,
         )
 
     repo_registry: MappingProxyType[str, _RepoContext] = MappingProxyType(contexts_map)
@@ -8093,7 +8095,7 @@ def create_live_server(
             eff_excl = bool(eff_bin_excl if exclude_private is None else (exclude_private or eff_bin_excl))
         else:
             eff_excl = target_ctx.exclude_private if exclude_private is None else bool(exclude_private)
-        if not eff_excl:
+        if not eff_excl and eff_viewer is None:
             return None
         clean_epic = str(epic_id or "").strip()
         clean_card = str(card_id or "").strip()
@@ -8181,7 +8183,7 @@ def create_live_server(
             if bin_reason:
                 return bin_reason
         if not clean_epic:
-            if eff_viewer is not None:
+            if eff_viewer is not None and eff_excl:
                 return _check_binary_priv_scope()
             return None
         ep_obj = None
@@ -8204,7 +8206,7 @@ def create_live_server(
             except Exception:  # noqa: BLE001
                 ep_obj = None
         if ep_obj is None:
-            if eff_viewer is not None:
+            if eff_viewer is not None and eff_excl:
                 return _check_binary_priv_scope()
             return None
         ep_res = ep_obj.root.resolve()
@@ -8250,15 +8252,14 @@ def create_live_server(
         iter_fn = getattr(em, "_iter_repo_epics_for_board", None)
         epics = iter_fn(target_ctx.repo_root) if callable(iter_fn) else []
         for ep in epics:
-            if eff_excl:
-                try:
-                    if (
-                        (not _eff_v_cl.can_see("local_private") and cns_privacy.is_epic_in_private_stream(target_ctx.repo_root, ep.root))
-                        or _is_path_in_private_scope(target_ctx, ep.root.resolve(), viewer=_eff_v_cl)
-                    ):
-                        continue
-                except Exception:  # noqa: BLE001 — fail closed on privacy checks
+            try:
+                if (
+                    (eff_excl and not _eff_v_cl.can_see("local_private") and cns_privacy.is_epic_in_private_stream(target_ctx.repo_root, ep.root))
+                    or _is_path_in_private_scope(target_ctx, ep.root.resolve(), viewer=_eff_v_cl)
+                ):
                     continue
+            except Exception:  # noqa: BLE001 — fail closed on privacy checks
+                continue
             try:
                 arch_rows = cns_card_lifecycle.list_archived_cards(target_ctx.repo_root, ep.root)
             except Exception:  # noqa: BLE001
@@ -8267,7 +8268,7 @@ def create_live_server(
                 if not isinstance(row, dict):
                     continue
                 cid = str(row.get("id") or "").strip()
-                if eff_excl and (
+                if (
                     (bool(row.get("is_private")) and not _eff_v_cl.can_see("local_private"))
                     or _card_access_forbidden_reason(target_ctx, ep.name, cid, exclude_private=eff_excl, viewer=_eff_v_cl)
                 ):
@@ -8284,7 +8285,7 @@ def create_live_server(
                 if not isinstance(row, dict):
                     continue
                 cid = str(row.get("id") or "").strip()
-                if eff_excl and (
+                if (
                     (bool(row.get("is_private")) and not _eff_v_cl.can_see("local_private"))
                     or _card_access_forbidden_reason(target_ctx, ep.name, cid, exclude_private=eff_excl, viewer=_eff_v_cl)
                 ):
@@ -9448,7 +9449,7 @@ def create_live_server(
                         vary=_SCOPE_VARY_HEADERS,
                     )
                     return
-                if req_exclude_private and _is_path_in_private_scope(ctx, resolved_doc, viewer=req_viewer):
+                if _is_path_in_private_scope(ctx, resolved_doc, viewer=req_viewer):
                     self._send_json(
                         403,
                         {"error": "forbidden_path", "message": "Access to private stream or card document refused."},
@@ -10206,19 +10207,26 @@ def create_live_server(
                     )
                     return
                 payload = _collect_worktrees_payload(target_ctx, target_branch=t_branch)
+                payload = dict(payload)
                 if req_excl:
-                    payload = dict(payload)
                     payload["exclude_private"] = True
-                    safe_wts: list[dict[str, Any]] = []
-                    for w in payload.get("worktrees") or []:
-                        if not isinstance(w, dict):
-                            continue
-                        w_ep = str(w.get("epic_id") or "")
-                        w_cid = str(w.get("card_id") or "")
-                        if (w_ep or w_cid) and _card_access_forbidden_reason(target_ctx, w_ep, w_cid, exclude_private=True, viewer=_req_viewer):
-                            continue
-                        safe_wts.append(w)
-                    payload["worktrees"] = safe_wts
+                safe_wts: list[dict[str, Any]] = []
+                for w in payload.get("worktrees") or []:
+                    if not isinstance(w, dict):
+                        continue
+                    bc = w.get("bound_card") if isinstance(w.get("bound_card"), dict) else {}
+                    w_ep = str(w.get("epic_id") or bc.get("epic_id") or "")
+                    w_cid = str(w.get("card_id") or bc.get("id") or bc.get("card_id") or "")
+                    if (not w_ep or not w_cid) and "/" in str(bc.get("uid") or ""):
+                        _bu_ep, _bu_cid = str(bc.get("uid") or "").split("/", 1)
+                        w_ep = w_ep or _bu_ep
+                        w_cid = w_cid or _bu_cid
+                    if (w_ep or w_cid) and _card_access_forbidden_reason(
+                        target_ctx, w_ep, w_cid, exclude_private=req_excl, viewer=_req_viewer
+                    ):
+                        continue
+                    safe_wts.append(w)
+                payload["worktrees"] = safe_wts
                 self._send_json(200, payload, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                 return
             if route_path == "/api/card/attempts":
@@ -10489,13 +10497,12 @@ def create_live_server(
                     if not isinstance(rep, dict):
                         continue
                     c_uid = str(rep.get("card_uid") or "").strip()
-                    if req_excl:
-                        if rep.get("card_is_private"):
+                    if req_excl and rep.get("card_is_private"):
+                        continue
+                    if "/" in c_uid:
+                        c_ep, c_id = c_uid.split("/", 1)
+                        if _card_access_forbidden_reason(target_ctx, c_ep, c_id, exclude_private=req_excl, viewer=_req_viewer):
                             continue
-                        if "/" in c_uid:
-                            c_ep, c_id = c_uid.split("/", 1)
-                            if _card_access_forbidden_reason(target_ctx, c_ep, c_id, exclude_private=True, viewer=_req_viewer):
-                                continue
                     clean_rep = dict(rep)
                     clean_rep.pop("report_path", None)
                     for st_k in ("stack_a", "stack_b"):

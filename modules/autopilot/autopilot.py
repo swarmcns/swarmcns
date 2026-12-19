@@ -192,6 +192,7 @@ def consume_autopilot_followons(
     active_swarms: Sequence[str | Mapping[str, Any]] | None = None,
     stream_owns_paths: Sequence[str] = (),
     worktree_diff_paths: Sequence[str] = (),
+    viewer: Any = None,
 ) -> dict[str, Any]:
     """Opt-in policy-bounded Autopilot follow-on consumer gated by ``cns_control_loops``."""
     primary_root = _resolve_repo_root(repo_root, epic_path)
@@ -301,6 +302,7 @@ def consume_autopilot_followons(
         stream_owns_paths=stream_owns_paths,
         worktree_diff_paths=worktree_diff_paths,
         dry_run=dry_run,
+        viewer=viewer,
     )
     return {
         "enabled": True,
@@ -811,11 +813,39 @@ def _resolve_card_scope_for_autopilot(
                 policy=policy,
             )
         )
+        card_attr_scope = getattr(card, "scope_id", None)
         c_scope = streams._derive_item_scope_id(
-            explicit_scope=c_meta.get("scope_id"),
+            explicit_scope=card_attr_scope or c_meta.get("scope_id"),
             visibility=c_meta.get("visibility"),
             is_private=c_is_lp,
         )
+        if card_attr_scope and c_meta.get("scope_id"):
+            c_scope = cns_storage_git._more_restrictive_scope(
+                c_scope,
+                streams._derive_item_scope_id(
+                    explicit_scope=c_meta.get("scope_id"),
+                    visibility=c_meta.get("visibility"),
+                    is_private=c_is_lp,
+                ),
+            )
+        card_path = getattr(card, "path", None)
+        if card_path is not None:
+            repo_res = repo_root.resolve()
+            cp_res = Path(card_path).resolve()
+            if cp_res.is_relative_to(repo_res):
+                sidecar_p = repo_res / ".cns-local" / "storage_scopes_default.json"
+                legacy_sidecar_p = repo_res / ".eos-local" / "storage_scopes_default.json"
+                if (sidecar_p.is_file() and not sidecar_p.is_symlink()) or (
+                    legacy_sidecar_p.is_file() and not legacy_sidecar_p.is_symlink()
+                ):
+                    rel_posix = cp_res.relative_to(repo_res).as_posix()
+                    sc_store = cns_storage_git.GitPlainStore(repo_res)
+                    with sc_store._lock:
+                        sc_rec = sc_store._load_scope_map_locked().get(rel_posix)
+                    if sc_rec:
+                        c_scope = cns_storage_git._more_restrictive_scope(
+                            c_scope, cns_storage_git.normalize_scope_id(sc_rec)
+                        )
         if c_matches_pol and c_scope == "public":
             c_scope = "local_private" if c_is_lp else "repo_private"
         c_scope = cns_storage_git._more_restrictive_scope(ep_scope, c_scope)
@@ -866,12 +896,16 @@ def _select_ready_candidates(
         )
         if exclude_private and is_priv_epic:
             continue
-        cards, _errs = epic_mod.load_cards(ep)
+        cards, _errs = epic_mod.load_cards(ep, viewer=eff_viewer)
         for c in cards.values():
+            if str(getattr(c, "read_state", "readable") or "readable") in ("locked", "redacted"):
+                continue
             if epic_mod.is_card_claimed(c):
                 claimed_paths.extend(c.lst("owns_paths"))
 
         for card in epic_mod.ready_cards(cards, repo_root=repo_root):
+            if str(getattr(card, "read_state", "readable") or "readable") in ("locked", "redacted"):
+                continue
             if card_filter and card.id != card_filter:
                 continue
             if epic_mod.is_card_claimed(card):
@@ -4307,16 +4341,30 @@ def _dispatch_epic_impl(
     available_slots = max(0, clamped_workers - active_managed)
     within_cap = active_managed < clamped_workers
 
+    eff_viewer_dispatch = streams._resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=True if exclude_private else None,
+        default_exclude_private=bool(exclude_private),
+        repo_root=primary_root,
+    )
+    eff_excl_for_binary = bool(
+        exclude_private
+        or (eff_viewer_dispatch is not None and not eff_viewer_dispatch.can_see("local_private"))
+    )
+    _disp_policy = cns_privacy.load_privacy_policy(primary_root)
+    _disp_cfg_streams = cns_privacy._load_all_configured_streams(primary_root)
+
     followon_triage = consume_autopilot_followons(
         primary_root,
         epic_path=epic_path,
         target_epic_name=epics[0].name if len(epics) == 1 else None,
         dry_run=dry_run,
-        exclude_private=exclude_private,
+        exclude_private=eff_excl_for_binary,
         module_enabled=mod_enabled,
         master_policy=eff_mp,
         repo_config=eff_rc,
         budget_state=budget_state,
+        viewer=eff_viewer_dispatch,
     )
     if (
         not dry_run
@@ -4325,15 +4373,7 @@ def _dispatch_epic_impl(
     ):
         epics = _resolve_target_epics(primary_root, epic_path)
 
-    eff_viewer_dispatch = streams._resolve_viewer_context(
-        viewer=viewer,
-        exclude_private=True if exclude_private else None,
-        default_exclude_private=bool(exclude_private),
-        repo_root=primary_root,
-    )
     if viewer is not None or exclude_private:
-        _disp_policy = cns_privacy.load_privacy_policy(primary_root)
-        _disp_cfg_streams = cns_privacy._load_all_configured_streams(primary_root)
         epics = [
             _ep
             for _ep in epics
@@ -4457,11 +4497,35 @@ def _dispatch_epic_impl(
     else:
         if card_id is not None or epic_path is not None:
             for q_ep in epics:
+                q_ep_is_lp, q_ep_scope = _resolve_epic_scope_for_autopilot(
+                    q_ep,
+                    repo_root=primary_root,
+                    policy=_disp_policy,
+                    configured_streams=_disp_cfg_streams,
+                )
+                if not eff_viewer_dispatch.can_see(q_ep_scope):
+                    continue
+                if exclude_private and (q_ep_is_lp or q_ep_scope != "public"):
+                    continue
                 try:
-                    q_cards, _q_errs = epic_mod.load_cards(q_ep)
+                    q_cards, _q_errs = epic_mod.load_cards(q_ep, viewer=eff_viewer_dispatch)
                 except Exception:
                     continue
                 for q_card in q_cards.values():
+                    if str(getattr(q_card, "read_state", "readable") or "readable") in ("locked", "redacted"):
+                        continue
+                    q_is_priv, q_c_scope = _resolve_card_scope_for_autopilot(
+                        q_ep_is_lp,
+                        q_ep_scope,
+                        q_card,
+                        repo_root=primary_root,
+                        epic_root=q_ep.root,
+                        policy=_disp_policy,
+                    )
+                    if not eff_viewer_dispatch.can_see(q_c_scope):
+                        continue
+                    if exclude_private and q_is_priv:
+                        continue
                     if card_id and q_card.id != card_id:
                         continue
                     if q_card.status != "todo":
@@ -4480,11 +4544,35 @@ def _dispatch_epic_impl(
                     break
             if q_clear and not card_id:
                 for q_ep in epics:
+                    q_ep_is_lp, q_ep_scope = _resolve_epic_scope_for_autopilot(
+                        q_ep,
+                        repo_root=primary_root,
+                        policy=_disp_policy,
+                        configured_streams=_disp_cfg_streams,
+                    )
+                    if not eff_viewer_dispatch.can_see(q_ep_scope):
+                        continue
+                    if exclude_private and (q_ep_is_lp or q_ep_scope != "public"):
+                        continue
                     try:
-                        q_cards, _ = epic_mod.load_cards(q_ep)
+                        q_cards, _ = epic_mod.load_cards(q_ep, viewer=eff_viewer_dispatch)
                     except Exception:
                         continue
                     for q_card in epic_mod.ready_cards(q_cards, repo_root=primary_root):
+                        if str(getattr(q_card, "read_state", "readable") or "readable") in ("locked", "redacted"):
+                            continue
+                        q_is_priv, q_c_scope = _resolve_card_scope_for_autopilot(
+                            q_ep_is_lp,
+                            q_ep_scope,
+                            q_card,
+                            repo_root=primary_root,
+                            epic_root=q_ep.root,
+                            policy=_disp_policy,
+                        )
+                        if not eff_viewer_dispatch.can_see(q_c_scope):
+                            continue
+                        if exclude_private and q_is_priv:
+                            continue
                         if epic_mod.is_card_claimed(q_card) or bool(q_card.opt("awaiting")):
                             continue
                         try:
@@ -4592,12 +4680,34 @@ def _dispatch_epic_impl(
     blocking_decisions: list[str] = []
     if gate_reason == "deny_card_not_ready_or_claimed" and card_id:
         for b_ep in epics:
+            b_ep_is_lp, b_ep_scope = _resolve_epic_scope_for_autopilot(
+                b_ep,
+                repo_root=primary_root,
+                policy=_disp_policy,
+                configured_streams=_disp_cfg_streams,
+            )
+            if not eff_viewer_dispatch.can_see(b_ep_scope):
+                continue
+            if exclude_private and (b_ep_is_lp or b_ep_scope != "public"):
+                continue
             try:
-                b_cards, _ = epic_mod.load_cards(b_ep)
+                b_cards, _ = epic_mod.load_cards(b_ep, viewer=eff_viewer_dispatch)
             except Exception:
                 continue
             target_b_card = b_cards.get(card_id)
             if target_b_card is not None:
+                if str(getattr(target_b_card, "read_state", "readable") or "readable") in ("locked", "redacted"):
+                    continue
+                b_is_priv, b_c_scope = _resolve_card_scope_for_autopilot(
+                    b_ep_is_lp,
+                    b_ep_scope,
+                    target_b_card,
+                    repo_root=primary_root,
+                    epic_root=b_ep.root,
+                    policy=_disp_policy,
+                )
+                if not eff_viewer_dispatch.can_see(b_c_scope) or (exclude_private and b_is_priv):
+                    continue
                 try:
                     blocking_decisions = cns_mandates.resolve_blocking_decisions(
                         primary_root,
@@ -4619,12 +4729,54 @@ def _dispatch_epic_impl(
     )
     active_quarantined_rows = cns_autopilot_kernel.list_active_quarantined_cards(primary_root)
     if viewer is not None or exclude_private:
-        _vis_ep_names = {ep.name for ep in epics}
-        active_quarantined_uids = [
-            str(r.get("card_uid") or "")
-            for r in active_quarantined_rows
-            if r.get("card_uid") and str(r.get("card_uid") or "").split("/", 1)[0] in _vis_ep_names
-        ]
+        _vis_ep_map: dict[str, tuple[epic_mod.Epic, bool, str]] = {}
+        _ep_cards_cache: dict[str, dict[str, epic_mod.Card]] = {}
+        for _ep in epics:
+            _ep_lp, _ep_sc = _resolve_epic_scope_for_autopilot(
+                _ep,
+                repo_root=primary_root,
+                policy=_disp_policy,
+                configured_streams=_disp_cfg_streams,
+            )
+            _vis_ep_map[_ep.name] = (_ep, _ep_lp, _ep_sc)
+        active_quarantined_uids = []
+        for _r in active_quarantined_rows:
+            _q_uid = str(_r.get("card_uid") or "").strip()
+            if not _q_uid or "/" not in _q_uid:
+                continue
+            _q_ep_name, _q_cid = _q_uid.split("/", 1)
+            _ep_entry = _vis_ep_map.get(_q_ep_name)
+            if _ep_entry is None:
+                continue
+            _q_ep_obj, _q_ep_lp, _q_ep_sc = _ep_entry
+            if not eff_viewer_dispatch.can_see(_q_ep_sc):
+                continue
+            if exclude_private and (_q_ep_lp or _q_ep_sc != "public"):
+                continue
+            if _q_ep_name not in _ep_cards_cache:
+                try:
+                    _loaded_q_cards, _ = epic_mod.load_cards(_q_ep_obj, viewer=eff_viewer_dispatch)
+                except Exception:  # noqa: BLE001 — fail closed on unreadable cards
+                    _loaded_q_cards = {}
+                _ep_cards_cache[_q_ep_name] = _loaded_q_cards
+            _q_card = _ep_cards_cache[_q_ep_name].get(_q_cid)
+            if _q_card is None:
+                continue
+            if str(getattr(_q_card, "read_state", "readable") or "readable") in ("locked", "redacted"):
+                continue
+            _q_is_priv, _q_c_scope = _resolve_card_scope_for_autopilot(
+                _q_ep_lp,
+                _q_ep_sc,
+                _q_card,
+                repo_root=primary_root,
+                epic_root=_q_ep_obj.root,
+                policy=_disp_policy,
+            )
+            if not eff_viewer_dispatch.can_see(_q_c_scope):
+                continue
+            if exclude_private and _q_is_priv:
+                continue
+            active_quarantined_uids.append(_q_uid)
     else:
         active_quarantined_uids = [str(r.get("card_uid") or "") for r in active_quarantined_rows if r.get("card_uid")]
 
@@ -4661,7 +4813,7 @@ def _dispatch_epic_impl(
         repo_config=eff_rc,
         base_env=base_env,
     )
-    ctx_mw = cns_autopilot_kernel.StartupContextMiddleware(primary_root, exclude_private=exclude_private)
+    ctx_mw = cns_autopilot_kernel.StartupContextMiddleware(primary_root, exclude_private=eff_excl_for_binary)
     ledger = cns_autopilot_kernel.ResultsLedger(primary_root)
 
     base_summary: dict[str, Any] = {
@@ -4796,7 +4948,7 @@ def _dispatch_epic_impl(
                 active_card=ac_dict,
                 active_epic=ae_dict,
                 ledger=ledger,
-                exclude_private=exclude_private,
+                exclude_private=eff_excl_for_binary,
             )
             previews.append(
                 {
