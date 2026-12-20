@@ -6385,7 +6385,7 @@
   }
 
   function resetRepoFocusState() {
-    clearApiEtagCache();
+    if (typeof clearApiEtagCache === "function") clearApiEtagCache();
     state.progressMapAutoFollow = true;
     state.dagAutoFollow = true;
     state.epicsAutoFollow = true;
@@ -25603,10 +25603,8 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
   }
 
   async function refreshSnapshot(force) {
-    if (force) {
-      docCache.clear();
-      clearApiEtagCache();
-    }
+    if (force) docCache.clear();
+    if (force) clearApiEtagCache();
     if (!LIVE_API) return;
     if (!force && snapshotRefreshInFlight) return;
     if (!force && !state.autoRefresh) return;
