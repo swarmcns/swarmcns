@@ -3094,12 +3094,13 @@ def _load_merged_sidecar_scope_map(repo_root: Path) -> tuple[bool, dict[str, str
             norm_k = k.replace("\\", "/").strip("/")
             if not norm_k or any(seg in ("", ".", "..") for seg in norm_k.split("/")):
                 return False, {}
-            try:
-                norm_v = _cs_git.normalize_scope_id(v)
-            except Exception:  # noqa: BLE001 — fail closed on invalid scope value
+            if not isinstance(v, str) or not v.strip():
+                return False, {}
+            v_low = v.strip().lower()
+            if not _cs_git.is_valid_scope_id(v_low):
                 return False, {}
             prev = merged.get(norm_k)
-            merged[norm_k] = _cs_git._clamp_boundary_scope(prev, norm_v) if prev is not None else norm_v
+            merged[norm_k] = _cs_git._clamp_boundary_scope(prev, v_low) if prev is not None else v_low
     return True, merged
 
 
@@ -4243,6 +4244,8 @@ def _record_has_isolated_visible_anchor(
     if viewer is None or bool(getattr(viewer, "is_static_export", False)):
         return False
     cs = streams._storage_spi()
+    if norm_rec_scope == _SCOPE_CONFLICT:
+        return False
     if norm_rec_scope and norm_rec_scope not in cs.CORE_SCOPE_TIERS and viewer.can_see(norm_rec_scope):
         return True
     if isolated_anchors is None:
@@ -4338,27 +4341,56 @@ def _is_autopilot_record_private(
         else bool(check_is_private_flag)
     )
 
-    rec_scope = str(rec.get("scope_id") or "").strip()
+    raw_rec_scope = rec.get("scope_id")
+    rec_scope = str(raw_rec_scope or "").strip()
+    raw_rec_vis = rec.get("visibility")
+    rec_vis_present = (
+        (raw_rec_vis is True)
+        or (isinstance(raw_rec_vis, str) and bool(raw_rec_vis.strip()))
+        or (raw_rec_vis is not None and raw_rec_vis is not False and not isinstance(raw_rec_vis, str))
+    )
+    has_explicit_lp = _meta_flag_truthy(rec.get("local_private"))
     norm_rs: str | None = None
-    if rec_scope:
+    if rec_scope or rec_vis_present:
         if rec_scope == _SCOPE_CONFLICT:
             return True
-        try:
-            norm_rs = _cs_git.normalize_scope_id(rec_scope.lower())
-        except Exception:  # noqa: BLE001 — fail closed on invalid scope token
+        if rec_scope and not _cs_git.is_valid_scope_id(rec_scope.lower()):
+            return True
+        if isinstance(raw_rec_vis, str) and raw_rec_vis.strip():
+            rv_low = raw_rec_vis.strip().lower()
+            if rv_low == _SCOPE_CONFLICT:
+                return True
+            if rv_low.startswith(("mount:", "tenant:", "stream:")) and not _cs_git.is_valid_scope_id(rv_low):
+                return True
+        elif raw_rec_vis is not None and not isinstance(raw_rec_vis, (bool, str)):
+            return True
+        norm_rs = _clamp_meta_explicit_scope(rec)
+        if norm_rs == _SCOPE_CONFLICT:
             return True
         if viewer is None:
             if norm_rs != "public":
                 return True
         elif (viewer_is_static and norm_rs != "public") or not viewer.can_see(norm_rs):
             return True
+    elif has_explicit_lp:
+        if _record_has_isolated_visible_anchor(
+            rec,
+            viewer=viewer,
+            norm_rec_scope=None,
+            isolated_anchors=isolated_anchors,
+        ):
+            return True
+        norm_rs = "local_private"
+        if viewer is None or viewer_is_static or not viewer.can_see("local_private"):
+            return True
 
     parent_has_iso_anchor = False
     is_rec_priv = (
-        _is_truthy_priv_flag(rec.get("is_private"))
-        or _is_truthy_priv_flag(rec.get("private"))
-        or _is_truthy_priv_flag(rec.get("local_private"))
-        or str(rec.get("visibility") or "").strip().lower() in ("private", "local_private")
+        _meta_flag_truthy(rec.get("is_private"))
+        or _meta_flag_truthy(rec.get("private"))
+        or has_explicit_lp
+        or (raw_rec_vis is True)
+        or (isinstance(raw_rec_vis, str) and raw_rec_vis.strip().lower() in ("private", "local_private"))
     )
     if block_local_dotdirs and not eff_check_priv:
         parent_has_iso_anchor = _record_has_isolated_visible_anchor(

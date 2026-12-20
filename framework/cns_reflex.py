@@ -156,34 +156,112 @@ def _spi_read_posix_text(
     store: Any = None,
     viewer: Any = None,
 ) -> str:
-    """Read a verified POSIX file; root ``GitPlainStore`` at ``repo_root`` under non-POSIX stores."""
+    """Read a verified POSIX file; enforce non-POSIX/configured mount default scopes."""
     cs = _storage_spi()
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
     root_res = Path(repo_root).expanduser().resolve()
+    resolved_p = Path(path).resolve()
+
+    def _rel_key_for_lock(target_res: Path) -> str:
+        return (
+            target_res.relative_to(root_res).as_posix()
+            if target_res.is_relative_to(root_res)
+            else target_res.name
+        )
+
+    def _raise_locked_scope(ref: Any, req_scope: str, default_reason: str) -> None:
+        raise cs.ArtifactLockedError(
+            f"Locked artifact {ref.to_uri() if hasattr(ref, 'to_uri') else ref} (scope={req_scope})",
+            ref=ref,
+            scope_id=req_scope,
+            reason="scope_conflict" if req_scope == "__cns_scope_conflict__" else default_reason,
+        )
+
+    floor_scope: str | None = None
+    if resolved_p.is_relative_to(root_res):
+        mnt_ok, mnt_roots = _load_mount_scope_roots(root_res)
+        if not mnt_ok:
+            floor_scope = cs.SCOPE_LOCAL_PRIVATE
+            if not eff_viewer.can_see(floor_scope):
+                _raise_locked_scope(
+                    cs.ObjRef(backend=cs.DEFAULT_BACKEND, mount=cs.DEFAULT_MOUNT, logical_key=_rel_key_for_lock(resolved_p)),
+                    floor_scope,
+                    "invalid_mount_config",
+                )
+        else:
+            for _mr, _m_scope in mnt_roots:
+                if _mount_root_applies(root_res, resolved_p, _mr):
+                    floor_scope = (
+                        _narrow_scope_monotonic(floor_scope, _m_scope)
+                        if floor_scope is not None
+                        else _narrow_scope_monotonic(cs.SCOPE_PUBLIC, _m_scope)
+                    )
+            if floor_scope is not None and not eff_viewer.can_see(floor_scope):
+                _raise_locked_scope(
+                    cs.ObjRef(backend=cs.DEFAULT_BACKEND, mount=cs.DEFAULT_MOUNT, logical_key=_rel_key_for_lock(resolved_p)),
+                    floor_scope,
+                    "mount_default_scope",
+                )
+
+    def _fold_non_posix_default_scope(target_store: Any, ref_for_err: Any) -> None:
+        nonlocal floor_scope
+        raw_ds = getattr(target_store, "default_scope", None)
+        if raw_ds is None:
+            raw_ds = getattr(target_store, "_default_scope", None)
+        st_ds = str(raw_ds or "").strip()
+        if not st_ds:
+            return
+        norm_ds = _narrow_scope_monotonic(cs.SCOPE_PUBLIC, st_ds)
+        floor_scope = (
+            _narrow_scope_monotonic(floor_scope, norm_ds)
+            if floor_scope is not None
+            else norm_ds
+        )
+        if not eff_viewer.can_see(floor_scope):
+            _raise_locked_scope(ref_for_err, floor_scope, "mount_default_scope")
+
     if store is not None:
         if bool(store.capabilities().posix_path_backed):
-            return _spi_read_text(path, repo_root=root_res, store=store, viewer=viewer)
+            return _spi_read_text(path, repo_root=root_res, store=store, viewer=eff_viewer)
+        _fold_non_posix_default_scope(
+            store,
+            cs.ObjRef(backend=cs.DEFAULT_BACKEND, mount=cs.DEFAULT_MOUNT, logical_key=_rel_key_for_lock(resolved_p)),
+        )
     else:
         reg = cs.StoreRegistry.for_repo(root_res)
-        resolved_p = Path(path).resolve()
         cand = resolved_p if (resolved_p.is_relative_to(root_res) and not Path(path).is_symlink()) else path
         if resolved_p.is_relative_to(root_res) or bool(reg.get_provider().capabilities().posix_path_backed):
             ref = reg.to_ref(cand, repo_root=root_res, for_write=False)
             eff_store = reg.get_provider(ref.mount)
             if bool(eff_store.capabilities().posix_path_backed):
-                return _spi_read_text(ref, repo_root=root_res, store=eff_store, viewer=viewer)
+                if floor_scope is None or ref.mount != cs.DEFAULT_MOUNT:
+                    return _spi_read_text(ref, repo_root=root_res, store=eff_store, viewer=eff_viewer)
+            else:
+                _fold_non_posix_default_scope(eff_store, ref)
     try:
         import cns_storage_git as _csg
     except ImportError:  # pragma: no cover - package-relative fallback
         from . import cns_storage_git as _csg  # type: ignore[no-redef]
-    resolved_p = Path(path).resolve()
     if resolved_p.is_relative_to(root_res):
+        rel_posix = resolved_p.relative_to(root_res).as_posix()
         if root_res.name in (".cns", ".eos", ".cns-local", ".eos-local"):
-            posix_store = _csg.GitPlainStore(root_res, default_scope=cs.SCOPE_LOCAL_PRIVATE)
+            base_def = cs.SCOPE_LOCAL_PRIVATE
         else:
-            posix_store = _csg.GitPlainStore(root_res)
-        return _spi_read_text(resolved_p, repo_root=root_res, store=posix_store, viewer=viewer)
+            base_def = cs.SCOPE_PUBLIC
+        if floor_scope is not None and not _csg._is_local_private_rel(rel_posix):
+            eff_def = _narrow_scope_monotonic(base_def, floor_scope)
+        else:
+            eff_def = base_def
+        if eff_def == _csg._SCOPE_CONFLICT:
+            _raise_locked_scope(
+                cs.ObjRef(backend=cs.DEFAULT_BACKEND, mount=cs.DEFAULT_MOUNT, logical_key=rel_posix),
+                eff_def,
+                "scope_conflict",
+            )
+        posix_store = _csg.GitPlainStore(root_res, default_scope=eff_def)
+        return _spi_read_text(resolved_p, repo_root=root_res, store=posix_store, viewer=eff_viewer)
     posix_store = _csg.GitPlainStore(resolved_p.parent, default_scope=cs.SCOPE_LOCAL_PRIVATE)
-    return _spi_read_text(resolved_p, repo_root=resolved_p.parent, store=posix_store, viewer=viewer)
+    return _spi_read_text(resolved_p, repo_root=resolved_p.parent, store=posix_store, viewer=eff_viewer)
 
 
 def _spi_write_json(
@@ -2140,9 +2218,9 @@ def _owning_stream_scope_for_epic(
         st_vis_raw = owning_st.get("visibility")
     st_vis = "private" if st_vis_raw is True else str(st_vis_raw or "").strip().lower()
     st_is_lp = (
-        bool(owning_st.get("private"))
-        or bool(owning_st.get("is_private"))
-        or bool(owning_st.get("local_private"))
+        _is_truthy_priv(owning_st.get("private"))
+        or _is_truthy_priv(owning_st.get("is_private"))
+        or _is_truthy_priv(owning_st.get("local_private"))
         or st_vis in ("private", "local_private")
     )
     st_is_rp = st_vis in ("repo_private", "tracked")
@@ -5208,6 +5286,8 @@ def get_reflex_status(
         vis_ep_ids: set[str] = set()
         vis_iso_card_uids: set[str] = set()
         vis_iso_ep_ids: set[str] = set()
+        vis_iso_card_scopes: dict[str, str] = {}
+        vis_iso_ep_scopes: dict[str, str] = {}
         need_scope_filter = bool(exclude_private or viewer is not None)
         if need_scope_filter:
             policy = cns_privacy.load_privacy_policy(root)
@@ -5286,6 +5366,11 @@ def get_reflex_status(
             for _tok, _sv in _seed_ep_scopes.items():
                 if not eff_viewer.can_see(_sv):
                     out_of_scope_prefixes.add(_tok)
+                elif _sv not in cs.CORE_SCOPE_TIERS:
+                    prev_s = vis_iso_ep_scopes.get(_tok)
+                    vis_iso_ep_scopes[_tok] = (
+                        _narrow_scope_monotonic(prev_s, _sv) if prev_s is not None else _sv
+                    )
                 if exclude_private and _sv != "public":
                     private_prefixes.add(_tok)
             for _uid_tok, (_ep_tok, _cid_tok, _sv) in _seed_card_scopes.items():
@@ -5293,6 +5378,11 @@ def get_reflex_status(
                     out_of_scope_card_uids.add(_uid_tok)
                     out_of_scope_prefixes.add(_uid_tok)
                     oos_cids.add(_cid_tok)
+                elif _sv not in cs.CORE_SCOPE_TIERS:
+                    prev_cs = vis_iso_card_scopes.get(_uid_tok)
+                    vis_iso_card_scopes[_uid_tok] = (
+                        _narrow_scope_monotonic(prev_cs, _sv) if prev_cs is not None else _sv
+                    )
                 if exclude_private and _sv != "public":
                     private_prefixes.add(_uid_tok)
                     priv_cids.add(_cid_tok)
@@ -5432,6 +5522,12 @@ def get_reflex_status(
                         vis_ep_ids.add(en)
                         if ep_eff_scope not in cs.CORE_SCOPE_TIERS:
                             vis_iso_ep_ids.add(en)
+                            prev_es = vis_iso_ep_scopes.get(en)
+                            vis_iso_ep_scopes[en] = (
+                                _narrow_scope_monotonic(prev_es, ep_eff_scope)
+                                if prev_es is not None
+                                else ep_eff_scope
+                            )
 
                 # Always inspect every card file under work/*.md (including inside public epics
                 # and even when exclude_private=False) so sidecar/frontmatter/locked cards are caught.
@@ -5546,7 +5642,14 @@ def get_reflex_status(
                                 if en:
                                     vis_card_uids.add(f"{en}/{c_tok}")
                                     if card_eff_scope not in cs.CORE_SCOPE_TIERS:
-                                        vis_iso_card_uids.add(f"{en}/{c_tok}")
+                                        uid_iso = f"{en}/{c_tok}"
+                                        vis_iso_card_uids.add(uid_iso)
+                                        prev_cs = vis_iso_card_scopes.get(uid_iso)
+                                        vis_iso_card_scopes[uid_iso] = (
+                                            _narrow_scope_monotonic(prev_cs, card_eff_scope)
+                                            if prev_cs is not None
+                                            else card_eff_scope
+                                        )
                     if exclude_private:
                         card_priv = bool(
                             ep_is_priv
@@ -5610,9 +5713,14 @@ def get_reflex_status(
             return False
 
         def _has_visible_anchor(entry: Mapping[str, Any]) -> bool:
-            ev_scope = str(entry.get("scope_id") or "").strip()
+            ev_scope = str(entry.get("scope_id") or "").strip().lower()
             if ev_scope:
-                return ev_scope not in cs.CORE_SCOPE_TIERS and bool(eff_viewer.can_see(ev_scope))
+                return (
+                    ev_scope != "__cns_scope_conflict__"
+                    and ev_scope not in cs.CORE_SCOPE_TIERS
+                    and cs.is_valid_scope_id(ev_scope)
+                    and bool(eff_viewer.can_see(ev_scope))
+                )
             ev_ep = str(entry.get("epic_id") or entry.get("epic") or "").strip()
             ev_cid = str(entry.get("card_id") or entry.get("card") or "").strip()
             if ev_ep and ev_cid:
@@ -5631,6 +5739,34 @@ def get_reflex_status(
             if ev_ep and not ev_cid:
                 return ev_ep in vis_iso_ep_ids
             return False
+
+        def _anchor_isolated_scope(entry: Mapping[str, Any]) -> str | None:
+            anc_sc: str | None = None
+
+            def _merge_anc(sc_val: str | None) -> None:
+                nonlocal anc_sc
+                if not sc_val:
+                    return
+                anc_sc = _narrow_scope_monotonic(anc_sc, sc_val) if anc_sc is not None else sc_val
+
+            ev_ep = str(entry.get("epic_id") or entry.get("epic") or "").strip()
+            ev_cid = str(entry.get("card_id") or entry.get("card") or "").strip()
+            if ev_ep and ev_cid:
+                _merge_anc(vis_iso_card_scopes.get(f"{ev_ep}/{ev_cid}"))
+            ev_uid = str(entry.get("card_uid") or "").strip()
+            if ev_uid:
+                _merge_anc(vis_iso_card_scopes.get(_strip_reflex_prefixes(ev_uid)))
+            for fk in ("target_key", "card_hop_key", "hop_key", "dedup_key", "chain_id"):
+                raw_v = str(entry.get(fk) or "").strip()
+                if not raw_v:
+                    continue
+                for part in (raw_v, *raw_v.split("::")):
+                    st = _strip_reflex_prefixes(part)
+                    if st in vis_iso_card_scopes:
+                        _merge_anc(vis_iso_card_scopes[st])
+            if ev_ep:
+                _merge_anc(vis_iso_ep_scopes.get(ev_ep))
+            return anc_sc
 
         if need_scope_filter:
             priv_keys_state: set[str] = set()
@@ -5771,17 +5907,30 @@ def get_reflex_status(
                 ent_scope = str(entry.get("scope_id") or "").strip()
                 ent_scope_low = ent_scope.lower() if ent_scope else ""
                 ent_eff_scope = _narrow_scope_monotonic(cs.SCOPE_PUBLIC, ent_scope_low) if ent_scope_low else cs.SCOPE_PUBLIC
+                raw_ent_vis = entry.get("visibility")
+                ent_vis = "private" if raw_ent_vis is True else str(raw_ent_vis or "").strip().lower()
+                if ent_vis == "repo_private":
+                    ent_eff_scope = _narrow_scope_monotonic(ent_eff_scope, cs.SCOPE_REPO_PRIVATE)
+                elif cns_privacy._is_isolated_visibility(ent_vis):
+                    ent_eff_scope = _narrow_scope_monotonic(ent_eff_scope, ent_vis)
+                elif ent_vis and ent_vis not in ("public", "private", "local_private", "internal"):
+                    ent_eff_scope = _narrow_scope_monotonic(ent_eff_scope, cs.SCOPE_LOCAL_PRIVATE)
                 ent_explicit_lp = (
                     _is_truthy_priv(entry.get("is_private"))
                     or _is_truthy_priv(entry.get("local_private"))
+                    or ent_vis in ("private", "local_private", "internal")
                 )
                 ent_priv = _is_truthy_priv(entry.get("private")) or ent_explicit_lp
                 if ent_explicit_lp:
                     ent_eff_scope = _narrow_scope_monotonic(ent_eff_scope, cs.SCOPE_LOCAL_PRIVATE)
+                if ent_explicit_lp or ent_vis:
+                    anc_iso_scope = _anchor_isolated_scope(entry)
+                    if anc_iso_scope is not None:
+                        ent_eff_scope = _narrow_scope_monotonic(ent_eff_scope, anc_iso_scope)
                 drop_entry = False
-                if (ent_scope_low and not eff_viewer.can_see(ent_scope_low)) or (
-                    ent_scope_low and not eff_viewer.can_see(ent_eff_scope)
-                ):
+                if (
+                    ent_scope_low and not eff_viewer.can_see(ent_scope_low)
+                ) or not eff_viewer.can_see(ent_eff_scope):
                     drop_entry = True
                 elif exclude_private and ent_priv:
                     drop_entry = True
