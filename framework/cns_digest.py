@@ -971,7 +971,7 @@ def _collect_finops_totals(
             except cs.ArtifactNotFoundError:
                 continue
             except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
-                if _should_skip_locked_scope(exc, exclude_private=exclude_private, viewer=eff_viewer):
+                if exclude_private or getattr(exc, "reason", None) == "scope_conflict":
                     continue
                 raise
             except (OSError, json.JSONDecodeError, cs.StorageError):
@@ -990,7 +990,7 @@ def _collect_finops_totals(
         try:
             raw = json.loads(_read_text_spi(ledger_path, repo_root=repo_root, store=store, viewer=read_viewer))
         except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
-            if _should_skip_locked_scope(exc, exclude_private=exclude_private, viewer=read_viewer):
+            if exclude_private or getattr(exc, "reason", None) == "scope_conflict":
                 return totals
             raise
         except (OSError, json.JSONDecodeError, cs.StorageError):

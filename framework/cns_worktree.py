@@ -354,7 +354,10 @@ def resolve_git_common_dir(path: Path | str) -> Path | None:
     proc = _run_git(base, ["rev-parse", "--git-common-dir"])
     if proc.returncode != 0:
         return None
-    common_dir = _resolve_git_rev_parse_path(base, proc.stdout)
+    lines = [ln.strip() for ln in proc.stdout.split("\n") if ln.strip()]
+    if not lines:
+        return None
+    common_dir = _resolve_git_rev_parse_path(base, lines[0])
     if common_dir is not None and common_dir.name == ".git" and _is_uninitialized_home(common_dir.parent, home_resolved):
         return None
     return common_dir
