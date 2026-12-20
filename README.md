@@ -13,7 +13,7 @@
 [![Follow @swarmcns on X](https://img.shields.io/badge/X-@swarmcns-000000?logo=x&logoColor=white)](https://x.com/swarmcns)
 [![Follow @novaspivack on X](https://img.shields.io/badge/X-@novaspivack-000000?logo=x&logoColor=white)](https://x.com/novaspivack)
 
-Say *"card this in your CNS"* in any coding agent — **SwarmCNS™ (`CNS`)** (`pip install swarmcns`, CLI: `cns` / `swarmcns`) connects the AI coding agents you already pay for across chats, IDEs, and machines using plain Git files. Your coding models and IDEs are the **brains**; SwarmCNS is the **Central Nervous System** connecting them — delivering persistent **Memory**, live **Nerves & Senses**, `$0` **Safety Reflexes**, and opt-in **Higher-Order Orchestration** with zero cloud server, zero database, and zero mandatory API keys.
+Say *"card this in your CNS"* in any coding agent — **SwarmCNS™ (`CNS`)** (`pip install swarmcns`, CLI: `cns` / `swarmcns`) connects the AI coding agents you already pay for across chats, IDEs, and machines using plain Git files. Your coding models and IDEs are the **brains**; SwarmCNS is the **Central Nervous System** connecting them — giving your agents shared **Memory**, live **Coordination**, `$0` **Safety Guardrails**, and opt-in **Autopilot Orchestration** with zero cloud server, zero database, and zero mandatory API keys.
 
 [Quick Start](QUICKSTART.md) · [Installation & Plugins](docs/INSTALLATION.md) · [CLI Reference](docs/CLI_REFERENCE.md) · [Dashboard Tour](docs/DASHBOARD_TOUR.md) · [Platform Map](docs/PLATFORM_ARCHITECTURE_MAP.md) · [Comparison Matrix](docs/COMPARISON_MATRIX.md) · [Handbooks (48 Guides)](docs/handbooks/README.md) · [FAQ (112 Q&A)](docs/FAQ.md) · [Security](SECURITY.md) · [Verification](docs/VERIFICATION.md)
 
@@ -27,7 +27,7 @@ Say *"card this in your CNS"* in any coding agent — **SwarmCNS™ (`CNS`)** (`
 
 ## Live Dashboard & Visual Tour
 
-Launch the zero-CDN local Dashboard (`cns ui` or `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766` for the bundled 16-epic **Demo Project**):
+Launch the local, zero-CDN Dashboard (`cns ui` or `python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766` for the bundled **Demo Project**):
 
 ![SwarmCNS Live Dashboard Overview](docs/images/dashboard-overview.png)
 
@@ -44,33 +44,33 @@ Launch the zero-CDN local Dashboard (`cns ui` or `python3 framework/epic.py site
   </tr>
   <tr>
     <td width="50%">
-      <img src="docs/images/dashboard-autopilot.png" alt="Opt-In Autopilot v2 & Kill Switch">
-      <br><b>Opt-In Autopilot v2 &amp; Kill Switch</b> — Bounded autonomous waves, budget bands, and <code>&lt;= 5s</code> global stop.
+      <img src="docs/images/dashboard-autopilot.png" alt="Opt-In Autopilot & Kill Switch">
+      <br><b>Opt-In Autopilot &amp; Kill Switch</b> — Bounded autonomous waves, budget bands, and <code>&lt;= 5s</code> global stop.
     </td>
     <td width="50%">
       <img src="docs/images/dashboard-knowledge.png" alt="Knowledge Graph & GraphRAG Recall">
-      <br><b>Knowledge Graph &amp; GraphRAG Recall</b> — Interactive 353-node graph linking decisions, specs, and code.
+      <br><b>Knowledge Graph &amp; GraphRAG Recall</b> — Interactive graph linking decisions, docs, and code.
     </td>
   </tr>
 </table>
 
-See all 20+ screenshots and multi-window walkthroughs in the **[Dashboard Tour (`docs/DASHBOARD_TOUR.md`)](docs/DASHBOARD_TOUR.md)**.
+See 20+ screenshots and multi-window walkthroughs in the **[Dashboard Tour (`docs/DASHBOARD_TOUR.md`)](docs/DASHBOARD_TOUR.md)**.
 
 ---
 
 ## Why SwarmCNS Exists
 
-Built-in IDE swarms inside Antigravity, Claude Code, Codex, and Cursor are ephemeral and trapped inside a single chat. Like a biological **Central Nervous System**, SwarmCNS connects every agent and tool through four layers: **Memory** (Git-native epics, cards, decisions, and local GraphRAG recall that survive chat resets), **Nerves & Senses** (Cross-IDE Metaswarm board, atomic locks, and external bots watching X, email, CRM, and support), **`$0` Safety Reflexes** (deterministic reflexes, Layer 0.5 AI Constitution, stall/loop breakers, poison quarantine, `<= 5s` kill switch, and `$0` self-housekeeping), and **Opt-In Higher-Order Orchestration** (Autopilot v2, Specialist Teams & Personas, Composable Workflows, Dialectical Panels / Crucibles, Pure-YAML Blueprints, and FinOps — lightweight core by default until you opt in).
+Built-in agent swarms inside Claude Code, Codex, Antigravity, and Cursor are ephemeral and trapped inside a single chat. Like a biological **Central Nervous System**, SwarmCNS connects every agent and tool through four layers — **Shared Memory** (Git-versioned work, decisions, and local GraphRAG recall), **Live Nerves** (cross-IDE coordination, file locks, and external bot intake), **`$0` Safety Reflexes** (human-owned rules, stall breakers, and a `<= 5s` kill switch), and **Opt-In Orchestration** (teams, panels, and Autopilot when you want them).
 
-Together, those layers eliminate the seven pain points of real multi-agent work:
+Together, they solve the seven real pain points of multi-agent work:
 
-- **Context rot & session amnesia:** Chat resets wipe decisions and history — SwarmCNS persists `DECISIONS.md`, GraphRAG `cns recall`, and `cns rewind` Negative Memory right in Git.
-- **Colliding agents & branch/worktree drift:** Parallel sessions overwrite files and drift apart — atomic claims, same-worktree `owns_paths` hard-refusal (plus `strict_path_locks: true` / `--strict-paths` to hard-refuse overlaps across separate worktrees too), linked worktrees, and `ForkedSessionError` fencing block collisions before merge conflicts happen.
-- **Unverified "fake done" claims:** Agents declare victory without re-running tests — SwarmCNS demands SHA-256 verification receipts, blind Holdouts, and `Writer != Auditor` cross-model review.
-- **Runaway cost & silent stall loops:** Unsupervised agents burn tokens in dead loops — retry breakers, spend caps, poison quarantine, and stall watchdogs stop waste cold.
-- **Cloud-DB & single-vendor IDE lock-in:** SaaS factories and single-IDE harnesses trap your state — SwarmCNS runs 100% in plain Git files with zero cloud server, zero database, and zero mandatory API keys.
-- **Scattered external bots with no shared memory:** X, email, CRM, and support bots work blind — SwarmCNS routes them all into quarantined intake streams with structured handoffs.
-- **Missing human-owned safety guardrails:** Agents lack hard boundaries — SwarmCNS enforces an agent-immutable `Layer 0.5` AI Constitution, `<= 5s` global kill switch, and fail-closed `PRIV-06` local privacy.
+- **Context rot & session amnesia:** Chat resets wipe decisions and history — SwarmCNS keeps decisions, work history, and local GraphRAG recall right in Git so new sessions pick up without re-explaining everything.
+- **Colliding agents & branch drift:** Parallel sessions silently overwrite each other's files — atomic card claims, file-ownership locks, and isolated Git worktrees stop collisions before merge conflicts happen.
+- **"Fake done" claims:** Agents declare victory without running tests — SwarmCNS binds completed work to tamper-evident test receipts, blind holdout checks, and optional cross-model review.
+- **Runaway spend & silent loops:** Unsupervised agents burn tokens repeating broken edits — retry breakers, spend caps, and stall watchdogs stop waste automatically.
+- **Cloud & vendor lock-in:** Hosted factories trap your state behind SaaS subscriptions — SwarmCNS runs locally in plain Git files with zero cloud server, zero database, and zero mandatory API keys.
+- **Blind external bots:** Email, social, CRM, and support bots work without shared context — SwarmCNS funnels external intake into quarantined triage streams with clean handoffs.
+- **Missing human guardrails:** Autonomous tools need hard stops — SwarmCNS enforces a human-owned AI Constitution, strict local privacy boundaries, and a `<= 5s` global kill switch.
 
 Compare SwarmCNS side-by-side with hosted factories, harnesses, and frameworks in the **[Comparison Matrix (`docs/COMPARISON_MATRIX.md`)](docs/COMPARISON_MATRIX.md)**.
 
@@ -78,14 +78,15 @@ Compare SwarmCNS side-by-side with hosted factories, harnesses, and frameworks i
 
 ## Breakthrough Capabilities
 
-- **Cross-IDE Metaswarms & Ambient Discovery in Plain Git:** Connect Claude Code, Codex, Antigravity, Cursor (Grok Build), Gemini CLI, and OpenClaw on one repo simultaneously with **Ambient Cross-Chat Discovery**, pre-edit overlap negotiation, and single-spokesperson conflict arbitration (`cns ambient`) — zero cloud server, zero DB, zero API keys ([Local Metaswarm Handbook](docs/handbooks/LOCAL_METASWARM_HANDBOOK.md)).
-- **Formally Verified & Battle-Tested in Live Test Labs:** We threw 20–50 concurrent agents at it — deliberately injecting stalls, lock contention, poison cards, and mid-wave kill switches to try to break it — and it held up with **zero lost claims, zero corrupt state, `<= 5s` hard halts, and `<40ms` p95 latency** (`8/8` Autopilot Test Lab suites, `cns sim-lab`). Underneath sits real math, not prompt-level wishful thinking: **`83` zero-`sorry` Lean 4 proof modules (`903` theorems)**, **`14` TLA+ model-checked specs (`28` paired configs, `3.0M+` states)**, and `<1s` AST ratchets ([docs/VERIFICATION.md](docs/VERIFICATION.md)).
-- **Storage-Agnostic Substrate SPI & Full 19-Module Parity:** Keep the zero-overhead plain Git default (`git_plain`), or mount external Git repos (`companion_git`), local SQLite (`sqlite_local` 3-DB WAL), and `swarmcns.plugins` backends — with full Wave-2 parity across all 19 workflow, hygiene, and outer-loop modules, graceful `non_git_mount` handling, per-scope recall shards, `cns resolve` freshness stamps, tri-state `0|1|2|3` validation, and scope-isolated coordination ([Storage Substrate SPI Handbook](docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md)).
-- **Single-Orchestrator Chains, Durable Follow-Ons & Opt-In Orchestration:** Start with zero ceremony in solo coding, or run multi-stream **Background Swarm Chains** (`cns chain`) and a zero-drop **Follow-On Ledger** (`cns followon`) across Chat, Dashboard, and **Autopilot v2** — alongside **`13` Specialist Personas**, **`5` Named Teams**, **Composable Workflows** (`/cns-flow`), **Dialectical Panels** (`/cns-panel`), **Pure-YAML Blueprints** (`24` loops: `19` engineering + `5` vertical / `28` templates), **Layer 0.5 AI Constitution**, Remote Git CAS leases, and `$0` **Self-Housekeeping** (`cns housekeep`) ([Autonomous Lifecycle Handbook](docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md)).
-- **Local GraphRAG Recall, `<100ms` Search & Local Strategy Brief:** Find past fixes, decisions, and contradictions instantly via local SQLite FTS5 + Personalized PageRank (`cns recall`), `cns find`, and pull-based local-only **Strategy Digests** (`cns digest --strategy`) ([Knowledge Factory Handbook](docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md)).
-- **External Bot, Multi-Stream & OpenAPI 3.x Hub Beyond Coding:** Route X bookmarks, email bridges, CRM, support alerts, and dry-run-by-default **Governed OpenAPI 3.x** specs (`cns openapi`) into isolated workflows via `cns_routing.yaml`, `cns_intake_add` / `cns_intake_resolve`, and signed webhooks ([External Bots Handbook](docs/handbooks/EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md)).
-- **14-Language Offline Dashboard, FinOps & Compact MCP/ACP Server:** Zero-CDN local UI (`2,742` UI keys × `14` locales incl. RTL Arabic/Hebrew, Subway Map, Chains & Follow-Ons cockpit, Knowledge Graph & coverage report, Ambient Peer Conflicts resolver, Upstream Drift Radar, Prompt Cache Hit % & opt-in Auto-Import IDE Costs), empirical cost-per-card FinOps, opt-in always-on `cns site service`, `swarmcns.plugins` SPI, `cns acp serve`, and **`87` MCP tools** (`20`-tool `core` default, incl. `cns_resolve_source_id`) ([Chief of Staff MCP Handbook](docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md)).
-- **Zero-Trust Privacy (`PRIV-06`) & Fair Source Freedom:** Four repo privacy postures, joiner OCI sandboxing, and `FSL-1.1-Apache-2.0` Core + `Apache-2.0` Edge — **100% free internally** from solo builders to enterprises ([SECURITY.md](SECURITY.md) · [docs/LICENSING.md](docs/LICENSING.md)).
+- **Cross-IDE Metaswarms in Plain Git:** Run Claude Code, Codex, Antigravity, Cursor, Gemini CLI, and OpenClaw on the same repository at the same time — without a cloud server or database. Agents automatically discover nearby sessions, lock file paths before editing, work in isolated Git worktrees, and hand off tasks cleanly ([Local Metaswarm Handbook](docs/handbooks/LOCAL_METASWARM_HANDBOOK.md)).
+- **Proof-of-Work Receipts, Cross-Model Review & Negative Memory:** End "fake done" for good. Every finished task carries a tamper-evident SHA-256 test receipt, optional `Writer != Auditor` cross-model review so a model never grades its own code, and a 5-line `Verified by SwarmCNS` GitHub PR gate — while `cns rewind` rolls back failed attempts and saves what went wrong so the next agent does not repeat it ([PR Proof & Trust Handbook](docs/handbooks/PR_PROOF_PACKETS_AND_TRUST_HANDBOOK.md) · [Cross-Model Verification Handbook](docs/handbooks/CROSS_MODEL_VERIFICATION_AND_SKEPTIC_HANDBOOK.md)).
+- **Zero-Cost Local Memory & GraphRAG Recall:** Never lose architectural context when a chat resets. SwarmCNS versions your decisions, work cards, and team know-how directly in Git and indexes them locally with fast GraphRAG search (`cns recall`) that strengthens useful knowledge paths over time — no external vector DB or API billing required ([Knowledge Factory Handbook](docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md)).
+- **Pluggable Storage Backends & Multi-Silo Isolation:** Start with zero-setup plain Git Markdown, or connect external companion repos, local SQLite databases, or custom storage plugins when teams need strict data boundaries. Public roadmaps, founder-private notes, and department silos coexist cleanly inside one workspace — with automatic visibility isolation across CLI, Dashboard, search, and MCP so restricted data never leaks ([Storage Substrate Guide](docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md)).
+- **Mathematically Verified Guardrails & Live Stress Labs:** Most agent tools rely on prompts to stay safe; SwarmCNS enforces safety mechanically. Critical locks, privacy boundaries, and budget halts are backed by machine-checked Lean 4 proofs, TLA+ concurrency models, and a built-in `$0` Digital-Twin Sim-Lab — stress-tested with 20–50 concurrent agents with zero lost claims, zero corrupt state, and a `<= 5s` global kill switch ([Verification & Proofs](docs/VERIFICATION.md) · [Formal Verification Handbook](docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md)).
+- **Progressive Autonomy — Solo Coding to Governed Autopilot:** Use lightweight Git task cards with zero ceremony when coding solo, then turn on higher-order coordination only as you need it. Opt into multi-stream background chains, a zero-drop follow-on ledger, specialist teams and review panels, `$0` self-housekeeping, and bounded Autopilot waves governed by a human-owned AI Constitution ([Autonomous Lifecycle Handbook](docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md) · [Workflows, Teams & Panels Handbook](docs/handbooks/WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md)).
+- **Beyond Coding: External Bot Hub, Automated Streams & Research Swarms:** Coordinate far more than application code. Funnel email bridges, social/community monitors, CRM pipelines, support inbounds, and OpenAPI tools into quarantined triage queues — or enable opt-in domain modules for Lean 4 proof swarms, AutoResearch experiment ratchets, and structured theory tracking ([External Bots Handbook](docs/handbooks/EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md) · [Experiments & AutoResearch Handbook](docs/handbooks/EXPERIMENTS_AND_AUTORESEARCH_HANDBOOK.md)).
+- **14-Language Offline Dashboard, FinOps & Native MCP/ACP Server:** Supervise everything in a fast, zero-CDN local Dashboard (14 languages including Arabic & Hebrew RTL, Kanban, Subway Map, Knowledge Graph, and live conflict resolver) or terminal control room (`cns top`). Compare models by real cost per verified task with prompt-cache analytics, and connect any IDE or agent framework via least-privilege MCP and ACP ([Dashboard Tour](docs/DASHBOARD_TOUR.md) · [Chief of Staff MCP Handbook](docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md)).
+- **Local-First Privacy, Zero-Trust Sandboxing & Fair Source Freedom:** Built for real production and commercial repositories from day one. Four privacy postures keep private strategy, PII, and secrets out of public Git; untrusted contributors run inside hardened OCI sandboxes; and Fair Source (`FSL-1.1-Apache-2.0` Core + `Apache-2.0` Edge) keeps SwarmCNS **100% free internally** from solo builders to enterprises ([SECURITY.md](SECURITY.md) · [Plain-English Licensing Guide](docs/LICENSING.md)).
 
 ---
 
@@ -110,7 +111,7 @@ cns release S1-01 --agent agent-1 --status done --note "Verified tests" --epic s
 cns ui
 ```
 
-Or paste the **[Get Started Prompt](instructions/GET_STARTED_PROMPT.md)** into any coding agent (or try an isolated copy first with the **[Dry Run Prompt](instructions/DRY_RUN_PROMPT.md)**). See **[QUICKSTART.md](QUICKSTART.md)** and **[docs/INSTALLATION.md](docs/INSTALLATION.md)** for full setup, plugin layers, and safe upgrades.
+Or paste the **[Get Started Prompt](instructions/GET_STARTED_PROMPT.md)** into any coding agent (or try an isolated copy first with the **[Dry Run Prompt](instructions/DRY_RUN_PROMPT.md)**). See **[QUICKSTART.md](QUICKSTART.md)** and **[docs/INSTALLATION.md](docs/INSTALLATION.md)** for full setup, IDE plugins, and safe upgrades.
 
 **Works with:** Claude Code · OpenAI Codex · Google Antigravity · Gemini CLI · Grok Build (Cursor) · OpenClaw · Cognition Devin · OpenCode · Cline · Roo Code · Windsurf · Zed · Block Goose · Sourcegraph Amp · VS Code / GitHub Copilot · Claude Desktop · Nous Research Hermes · LangGraph · CrewAI · Google ADK · OpenAI Agents SDK · PydanticAI · and any MCP or ACP client.
 
@@ -118,22 +119,22 @@ Or paste the **[Get Started Prompt](instructions/GET_STARTED_PROMPT.md)** into a
 
 ## Ways to Use SwarmCNS
 
-**Lightweight core by default** — start at Level 0 with `cns init --profile light` or plain Git cards (`new` → `claim` → `verify` → `release`), then opt into **Cross-Model Verification (`Writer != Auditor`)**, teams, workflows, panels, Autopilot, and self-housekeeping as your repo grows:
+**Lightweight core by default** — start with simple Git cards and turn on cross-model review, specialist teams, workflows, or Autopilot only when your project needs them:
 
-- **Solo Builder:** Zero-ceremony Git cards, persistent `DECISIONS.md`, linked worktrees, and `cns rewind` Negative Memory so solo coding never loses context across thread resets ([User Guide](docs/USER_GUIDE.md) · [Worktree & `cns rewind` Handbook](docs/handbooks/WORKTREE_AND_REWIND_HANDBOOK.md)).
-- **Multi-IDE Metaswarm:** Run Antigravity `/swarm`, Claude Code, Codex, Grok Build (Cursor), Gemini CLI, and OpenClaw on the same repository simultaneously with atomic `owns_paths` locks, `.cns-board/` threaded handoffs, Sentinel wave chaining, and zero-trust joiner sandboxing ([Local Metaswarm Handbook](docs/handbooks/LOCAL_METASWARM_HANDBOOK.md) · [Security Model](SECURITY.md)).
-- **Teams, Workflows, Dialectical Panels & Blueprints (Opt-In):** Snap in `5` named teams (`core_delivery`, `research_lab`, `product_discovery`, `program_governance`, `design_studio`), `13` contained personas, bounded recursive workflows (`/cns-flow`), Hybrid Dialectical Panels (`/cns-panel`), and `24` Pure-YAML loop blueprints (`19` engineering + `5` vertical starter loops) ([Workflows, Teams, Personas & Panels Handbook](docs/handbooks/WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md)).
-- **External Bot Hub (Beyond Coding!):** Route external bots, X bookmarks/community watchers, Gmail/Cloudflare email bridges, CRM pipelines, and support/sales alerts into quarantined streams via blind write-only `inbox_only` MCP (`cns_intake_add` / creator-scoped `cns_intake_resolve`) ([External Bots & Automated Streams Handbook](docs/handbooks/EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md) · [Inbox & Email Bridge Handbook](docs/handbooks/INBOX_TRIAGE_AND_EMAIL_BRIDGE_HANDBOOK.md)).
-- **Opt-In Autopilot v2 & `$0` Self-Housekeeping:** Enable `cns dispatch` (`/cns-autopilot`, `cns autopilot report`, `cns_autopilot_report`) across Autonomy Levels 0–5, governed by the **Layer 0.5 AI Constitution**, **3-Choice Policy Studio**, `$0` Reflexes, a `<= 5s` global kill switch, and `$0` **Self-Housekeeping** (`cns housekeep`). Try it safely at `$0` in the **[Advanced Test Lab](examples/advanced-test-lab/README.md)** (`python3 examples/advanced-test-lab/run_lab.py --bench all --mode deterministic --json`) ([Autonomous Project Lifecycle Handbook](docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md)).
+- **Solo Builder:** Keep decisions, work history, linked worktrees, and `cns rewind` Negative Memory in Git so solo sessions never lose context across chat resets ([User Guide](docs/USER_GUIDE.md) · [Worktree & `cns rewind` Handbook](docs/handbooks/WORKTREE_AND_REWIND_HANDBOOK.md)).
+- **Multi-IDE Metaswarm:** Run multiple coding IDEs and parallel chats on one repository with atomic file locks, live handoff boards, and zero-trust sandboxing ([Local Metaswarm Handbook](docs/handbooks/LOCAL_METASWARM_HANDBOOK.md) · [Security Model](SECURITY.md)).
+- **Teams, Workflows & Review Panels (Opt-In):** Add ready-made agent teams, read-only specialist personas, multi-round dialectical review panels, and pure-YAML reusable workflows ([Workflows, Teams, Personas & Panels Handbook](docs/handbooks/WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md)).
+- **External Bot Hub (Beyond Coding):** Route email bridges, social watchers, CRM pipelines, and support alerts into quarantined triage queues so bots collaborate safely without direct repo write access ([External Bots Handbook](docs/handbooks/EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md) · [Inbox & Email Bridge Handbook](docs/handbooks/INBOX_TRIAGE_AND_EMAIL_BRIDGE_HANDBOOK.md)).
+- **Opt-In Autopilot & `$0` Self-Housekeeping:** Graduate safely across Autonomy Levels 0–5 under a human-owned AI Constitution, budget caps, and a `<= 5s` kill switch — or test-drive everything offline at `$0` in the **[Advanced Test Lab](examples/advanced-test-lab/README.md)** ([Autonomous Project Lifecycle Handbook](docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md)).
 
 ### Choose Your Autonomy Level (Levels 0–5)
 
-| Level | Mode | Primary Entry Point | Key Guardrails |
+| Level | Mode | How You Start | Key Guardrails |
 | :--- | :--- | :--- | :--- |
-| **0–1** | **Solo Git Memory & Guided Queue** | `cns new` → `claim` → `verify` → `release`, `/cns-next` | Zero ceremony, POSIX `flock`, SHA-256 receipts |
-| **2** | **Coordinated Swarms, Teams & Panels** | `/swarm`, `/cns-flow`, `/cns-panel`, `cns teams` | Disjoint `owns_paths` locks, `13` personas (`can_edit_code: false`), `awaiting: human` |
-| **3–4** | **Autopilot Canary & Bounded Multi-Wave** | `/cns-autopilot dry-run` → `start --once` / `--profile engineer` | Isolated worktrees, spend caps, `Writer != Auditor`, `<= 5s` kill switch |
-| **5** | **Reflex-Driven Continuous Autopilot** | `cns reflex eval` + `cns service install` + `/cns-govern` | Layer `0.5` Constitution, `DEC-*` blocking, Causal Rollback, `L4` human wall |
+| **0–1** | **Solo Git Memory & Guided Queue** | `cns new` → `claim` → `verify` → `release` | Zero ceremony, atomic file locks, SHA-256 test receipts |
+| **2** | **Coordinated Swarms, Teams & Panels** | `/swarm`, `/cns-flow`, `/cns-panel`, `cns teams` | Disjoint file-ownership locks, read-only reviewer personas, human checkpoints |
+| **3–4** | **Autopilot Canary & Bounded Multi-Wave** | `/cns-autopilot dry-run` → `start --once` | Isolated worktrees, spend caps, cross-model verification, `<= 5s` kill switch |
+| **5** | **Reflex-Driven Continuous Autopilot** | `cns reflex eval` + `cns service install` | Human-owned AI Constitution, decision rollback, hard human approval boundaries |
 
 ---
 
@@ -141,39 +142,29 @@ Or paste the **[Get Started Prompt](instructions/GET_STARTED_PROMPT.md)** into a
 
 | Capability | What SwarmCNS Gives You | Deep Dive |
 | :--- | :--- | :--- |
-| **Formally Verified & Battle-Tested in Live Test Labs** | **83 Lean 4 modules** (`723` public / `903` total theorems, `0 sorry`), **14 TLA+ models** (`28` paired configs, `3.0M+` states), `<1s` AST ratchets, `$0` **Autopilot Test Lab** (`8/8` suites, `36/36` checks, `cns sim-lab`), and **20–50 Agent Scale Sim** (`0` double-claims, `0` corrupted cards, `0` lost messages, `p95 <= 36ms`). | [docs/VERIFICATION.md](docs/VERIFICATION.md) · [Formal Verification Handbook](docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
-| **Native MCP & ACP Server** | Zero-dependency `stdio` & loopback Streamable-HTTP MCP server exposing **`87` tools across `6` Lean 4–verified profiles** (`core` `20`-tool default, `readonly` `44`, `owner_readonly` `44`, `inbox_only` `2`, `cos` `85`, `full` `87`), `16` `--client` presets, agent framework recipes (`LangGraph`, `CrewAI`, `Google ADK`, `OpenAI Agents SDK`), and native `cns acp serve`. | [Chief of Staff MCP Handbook](docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [MCP Profiles](docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
-| **Official IDE Plugins & Upgrades** | Non-conflicting **3-layer install** across **10 IDE ecosystems** + **6 marketplace/registry manifests** (`17` `/cns*` slash commands, `18` skills, `0` always-on context bloat) and `<5s` safe `--upgrade`. | [docs/INSTALLATION.md](docs/INSTALLATION.md) · [IDE Plugins Handbook](docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
-| **Local GraphRAG Recall & Fast Card Search** | Local `0o600` SQLite FTS5 + 2-hop graph recall (`cns recall`) and fast indexed card search (`cns find`) with `<100ms` lazy incremental refresh and strict `PRIV-06` privacy partitioning. | [Knowledge Factory Handbook](docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [Recall Handbook](docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
-| **Composable Modules, Blueprints & Substrate SPI** | Lightweight core by default (`PyYAML` + stdlib only), plus `git_plain`/`companion_git`/`sqlite_local`/`swarmcns.plugins` storage SPI, `8` opt-in domain modules (`autopilot`, `theory`, `lean`, `experiments`, `releases`, `ops`, `github_bridge`, `trackers`), `28` card templates, `24` loop blueprints (`19` engineering + `5` vertical), `13` personas, `5` teams, `4` workflows, and `48` Operational Handbooks. | [Platform Map](docs/PLATFORM_ARCHITECTURE_MAP.md) · [48 Handbooks](docs/handbooks/README.md) |
+| **Formally Verified & Stress-Tested** | **83 Lean 4 proof modules** (`903` theorems, `0 sorry`), **14 TLA+ concurrency models** (`3.0M+` states), `<1s` static safety ratchets, built-in `$0` Digital-Twin Sim-Lab (`cns sim-lab`), and 20–50 agent scale tests with zero lost claims or corrupt state. | [docs/VERIFICATION.md](docs/VERIFICATION.md) · [Formal Verification Handbook](docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
+| **Native MCP & ACP Server** | Zero-dependency `stdio` and local HTTP MCP server exposing **`87` tools across `6` least-privilege profiles** (compact `20`-tool default), `16` IDE/client presets, agent framework recipes, and native `cns acp serve`. | [Chief of Staff MCP Handbook](docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [MCP Profiles](docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
+| **Official IDE Plugins & Safe Upgrades** | Non-conflicting install across **10 IDE ecosystems** with native `/cns*` slash commands, on-demand skills (`0` always-on context bloat), and `<5s` non-destructive `--upgrade`. | [docs/INSTALLATION.md](docs/INSTALLATION.md) · [IDE Plugins Handbook](docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
+| **Local GraphRAG Recall & Fast Search** | Local `0o600` SQLite FTS5 + 2-hop graph recall (`cns recall`) and instant card search (`cns find`) with strict privacy partitioning between public and private workspaces. | [Knowledge Factory Handbook](docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [Recall Handbook](docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
+| **Composable Modules, Blueprints & Storage Backends** | Zero-dependency core (`PyYAML` + Python stdlib), pluggable Git/SQLite/plugin storage backends, `8` opt-in domain modules (Autopilot, Theory, Lean 4, Experiments, Releases, CRM/Ops, GitHub, Trackers), reusable YAML blueprints, and **48 Operational Handbooks**. | [Platform Map](docs/PLATFORM_ARCHITECTURE_MAP.md) · [48 Handbooks](docs/handbooks/README.md) |
 
 ---
 
 ## What's New in `v2.6.0`
 
-- **Storage-Agnostic Substrate SPI & Full 19-Module Parity:** Run SwarmCNS on zero-overhead plain Git (`git_plain`), mounted external Git repos (`companion_git`), local SQLite (`sqlite_local` 3-DB WAL), or trusted `swarmcns.plugins` entry points — now with full secondary-module parity across all 19 workflow, hygiene, and outer-loop modules and graceful `non_git_mount` handling ([Storage Substrate SPI Handbook](docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md)).
-- **Backend-Agnostic `cns resolve` & Multi-Scope Isolation:** Resolve exported `source_id` stamps across Git and non-Git mounts (`87` MCP tools, `core=20` unchanged), keep recall shards, caches, ETags, board events, and verifier routing strictly isolated per scope, and enforce tri-state `0|1|2|3` validation with Boundary Closure.
-- **Hardened Multi-Scope Security & IDE Plugin Fixes:** Tightens scope enforcement across CLI, MCP, Dashboard, storage locks, and hooks, fixes unexpanded `~/` MCP paths across 10 IDE plugin targets, adds Gemini Helium FinOps pricing/detection, and ships `83` Lean 4 proof modules (`903` theorems, `0 sorry`) and `14` TLA+ models (`28` paired configs) ([`CHANGELOG.md#260--2026-12-19`](CHANGELOG.md#260--2026-12-19)).
+- **Pluggable Storage Backends & Multi-Silo Isolation:** Keep zero-setup plain Git by default, or mount companion Git repos, local SQLite databases, and custom plugins across every workflow — with isolated visibility, search shards, and a built-in `$0` 4-silo Sim-Lab proving zero cross-silo leaks ([Storage Substrate Guide](docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md) · [`CHANGELOG.md#260--2026-12-19`](CHANGELOG.md#260--2026-12-19)).
+- **Source Freshness Resolution & IDE MCP Fixes:** Check whether any exported document or report is still backed by up-to-date decisions via `cns resolve`, plus automatic MCP workspace discovery and fixed plugin paths across all 10 supported IDEs.
+- **3.5×–8× Hot-Path Speedups:** Faster card claims, large-repo snapshots, and multi-silo verification, backed by `83` Lean 4 proof modules and `14` TLA+ models.
 
 ### Recent Releases
 
-- **Privacy, Trust & Audit Hardening (`v2.5.2`):** Checks every card relationship field for exact private IDs (redacted as `private-ref:<sha8>`), fails closed on unparseable configs and truncated Git history, scans real staged/pushed blobs in hooks, adds ReDoS-safe `age` scrubbing, and resolves `ssh-keygen` from trusted system paths ([`CHANGELOG.md#252--2026-12-18`](CHANGELOG.md#252--2026-12-18)).
-
-- **Native OpenCode Lifecycle Hooks, FinOps Prompt Cache Hit % & Opt-In Always-On Dashboard Service (`v2.5.1`):** Adds a zero-dependency OpenCode plugin with card-guard and live `.cns-board/` directives, vendor-accurate cache hit ratios in `cns usage leaderboard --json` and the 14-locale Dashboard, a default-OFF **Auto-Import IDE Costs** toggle, and an opt-in loopback-only `cns site service` with auto-restart on upgrade ([`CHANGELOG.md#251--2026-12-17`](CHANGELOG.md#251--2026-12-17)).
-
-- **Opt-In Zero-Noise Upstream Drift Radar & Graduated Auto-Maintenance (`v2.5.0`):** Watches zero-dependency external CLIs, MCP specifications, IDE integrations, and SDK adapters on an opt-in basis (off by default), filters out routine release noise so only breaking, protocol, or security drift opens deduplicated inbox alerts, protects consuming repositories behind strict core-boundary and Lean 4 (`78` modules / `683` public / `863` total theorems) gates across `report_only`, `approve_pr`, and opt-in `autopilot_patch` modes, adds weekly isolated Live-SDK Canary CI (`LangGraph`, `CrewAI`, `Google ADK`, `OpenAI Agents SDK`), adds read-only `cns_upstream_status` MCP tool (`86` total tools keeping `core=20`), adds 14-locale Dashboard Radar controls, and improves Ubuntu CI reliability ([`CHANGELOG.md#250--2026-12-16`](CHANGELOG.md#250--2026-12-16) · [Upstream Drift Radar Handbook](docs/handbooks/UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md)).
-
-- **Community Polish — MCP Claim Overlap Warnings, Prominent `strict_path_locks` & Export `source_id` Stamps (`v2.4.1`):** Surfaces cross-worktree and shared-additive overlap warnings directly in MCP `cns_claim` and CLI `cns claim --json` responses, highlights `strict_path_locks: true`, adds `PRIV-06`-safe `source_id` stamps across exported artifacts, and speeds up macOS CI ([`CHANGELOG.md#241--2026-12-16`](CHANGELOG.md#241--2026-12-16)).
-- **Two-Tier Preflight Coherence Gate, Swarm Ergonomics, Light Adoption, Agent Interop & Devcontainer QA (`v2.4.0`):** Adds `<200ms` cross-epic preflight coherence checks (`cns preflight` / MCP `cns_preflight_check`, `85` MCP tools keeping `core=20`), Light-vs-Full onboarding (`cns init --profile light|full`, `cns upgrade-profile`, quiet dismissible `cns hints`), daily activity & provenance tools (`cns today`, `cns find --since`, `cns knowledge coverage`, recall provenance weighting, reclaim intent-vs-wreckage triage, `reads_paths` + opt-in `cns stale --rerun`, opt-in CoW worktree seeding, `shared_additive_paths` + merge-driver hooks, wake-on-release rebase guards), zero-dep recipes for **LangGraph, CrewAI, Google ADK, and OpenAI Agents SDK** ([examples/integrations/agent-frameworks/](examples/integrations/agent-frameworks/README.md)), ephemeral local Docker/Colima Devcontainer QA (`cns qa-gate devcontainer`), and `4` new Lean 4 matrices (`77` modules / `674` public / `854` total theorems, `0 sorry`) ([`CHANGELOG.md#240--2026-12-16`](CHANGELOG.md#240--2026-12-16)).
-- **Utility-Confirmed Hebbian GraphRAG Traversal Hardening (`v2.3.3`):** Replaces retrieval-only bridge self-reinforcement with genuine co-activation and real-use confirmation across CLI (`cns brief`, `cns release`), MCP (`cns_card_read`), and live Dashboard (`GET /api/doc`), backed by `HebbianSignalGateMatrix.lean` (`#73`) ([`CHANGELOG.md#233--2026-12-16`](CHANGELOG.md#233--2026-12-16)).
-- **Unified Next-Batch Audit, Draft-vs-Reviewed Working Notes & Dashboard Upgrade Banner (`v2.3.2`):** Run `cns next` (or `cns_next_batch` MCP) for a `$0` repo-wide triage batch across quarantined intake, fast-filed cards, open follow-ons, closeouts, drafts, and ready work (`tier1`/`tier2`/`tier3` Autopilot policy tiers), distinguish unreviewed agent working notes with `cns new --draft`, `cns review`, and `cns recall --reviewed-only`, and show an offline dismissible **What's New** banner and **Experiments** hardware platform filter across all 14 Dashboard locales (`2,634` keys) ([`CHANGELOG.md#232--2026-12-15`](CHANGELOG.md#232--2026-12-15)).
-- **Idle/Planned vs. Running Clarity, Mechanical Follow-On Harvester & Mobile Polish (`v2.3.1`):** Tags ambient peers as `[running:<card>]`, `[editing:<paths>]`, or `[idle]` with `(R running, E editing)` counts, surfaces derived epic `execution_state` (`planned | idle | running | blocked | complete`) across CLI, `cns top`, and the 14-locale Dashboard, mechanically harvests interactive-chat `## Follow-on tasks` via a `$0` `Stop` hook + `<50ms` `PreInvocation` transcript sweeper + `cns release --followon`, and adds mobile Chat FAB bottom clearance on `#boardChainsFollowonsPanel` ([`CHANGELOG.md#231--2026-12-15`](CHANGELOG.md#231--2026-12-15)).
-- **Single-Orchestrator Background Swarm Chains, Durable Follow-On Ledger & Hebbian GraphRAG (`v2.3.0`):** Run declarative multi-stream chains from one Orchestrator chat (`cns chain`), track zero-drop `cns followon` records across Chat, 14-locale Dashboard, and Autopilot v2, strengthen frequently traversed GraphRAG pathways with privacy-partitioned Hebbian learning + `0.20` decay floor (`cns recall`), start non-engineering repos with `5` vertical blueprints, pull local-only `$0` strategy briefs (`cns digest --strategy`), and verify with `70` Lean 4 modules / `13` TLA+ models ([`CHANGELOG.md#230--2026-12-14`](CHANGELOG.md#230--2026-12-14)).
-- **Dogfooding Hardening, Atomic Auto-IDs, `cns_card_status` in `core` MCP & `cns status --reopen` (`v2.2.4`):** Concurrent `--auto-id` locking, privacy-only pin hashing for non-private streams, unified bare `--epic` resolution, `cns find --stream` v3 index, `cns_card_status` in `20`-tool `core` MCP, and `cns status <ID> todo --reopen` ([`CHANGELOG.md#224--2026-12-14`](CHANGELOG.md#224--2026-12-14)).
-- **Ambient Cross-Chat Discovery & Governed OpenAPI 3.x Bridge (`v2.2.3`):** Zero-noise solo, automatic peer-overlap negotiation (`cns_edit_guard.py`), single-spokesperson escalation (`cns ambient`), 14-locale Dashboard conflict resolver, and dry-run-by-default REST spec bridge (`cns openapi`) ([`CHANGELOG.md#223--2026-12-14`](CHANGELOG.md#223--2026-12-14)).
-- **Zero-Loss `README.md` Redesign & `llms.txt` (`v2.2.2`):** Crisp front door backed by `docs/CLI_REFERENCE.md`, `docs/DASHBOARD_TOUR.md`, merged `docs/INSTALLATION.md`, root [`llms.txt`](llms.txt), and 7-language `docs/i18n/README.*.md` sync ([`CHANGELOG.md#222--2026-12-13`](CHANGELOG.md#222--2026-12-13)).
-- **Opt-In `$0` Self-Housekeeping & Autopilot v2.2 (`v2.2.0`–`v2.2.1`):** Boundary cleanup behind a `576`-state Lean 4 gate (`cns housekeep`), periodic `$0` digests (`cns autopilot report`), 4-Tier Escalation + stall watchdog, Remote Git CAS Leases, and Autonomy Levels 0–5 ([`CHANGELOG.md#221--2026-12-13`](CHANGELOG.md#221--2026-12-13)).
-- **Stay Updated (`updates.swarmcns.ai`):** Subscribe to release announcements and Atom feeds at **[https://updates.swarmcns.ai](https://updates.swarmcns.ai)** or read the full history in **[CHANGELOG.md](CHANGELOG.md)**.
+- **Privacy, Trust & Audit Hardening (`v2.5.2`):** Fail-closed privacy checks across all card links, real blob-level Git hooks, `age` secret-key scrubbing, and trusted `ssh-keygen` resolution ([`CHANGELOG.md#252--2026-12-18`](CHANGELOG.md#252--2026-12-18)).
+- **OpenCode Hooks, Prompt Cache Analytics & Background Dashboard Service (`v2.5.1`):** Native OpenCode lifecycle plugin, FinOps prompt cache hit ratios, opt-in IDE cost auto-import, and an optional always-on local Dashboard service ([`CHANGELOG.md#251--2026-12-17`](CHANGELOG.md#251--2026-12-17)).
+- **Opt-In Upstream Drift Radar (`v2.5.0`):** Low-noise monitoring for breaking CLI, protocol, and SDK changes with graduated Draft PR maintenance and weekly live-SDK canary checks ([`CHANGELOG.md#250--2026-12-16`](CHANGELOG.md#250--2026-12-16) · [Upstream Drift Radar Handbook](docs/handbooks/UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md)).
+- **Preflight Coherence Gate, Light Onboarding & Framework Recipes (`v2.4.0`–`v2.4.1`):** Fast cross-project preflight checks (`cns preflight`), lightweight default setup, overlap warnings, source freshness stamps, local Devcontainer QA, and recipes for LangGraph, CrewAI, Google ADK, and OpenAI Agents SDK ([`CHANGELOG.md#240--2026-12-16`](CHANGELOG.md#240--2026-12-16)).
+- **Swarm Chains, Durable Follow-Ons & Self-Strengthening GraphRAG (`v2.3.0`–`v2.3.3`):** Multi-stream background chains (`cns chain`), zero-drop follow-on tracking (`cns followon`), unified triage batches (`cns next`), draft-vs-reviewed working notes, and utility-confirmed GraphRAG recall ([`CHANGELOG.md#230--2026-12-14`](CHANGELOG.md#230--2026-12-14)).
+- **Ambient Multi-Chat Discovery, OpenAPI Bridge & `$0` Self-Housekeeping (`v2.2.0`–`v2.2.4`):** Automatic cross-chat overlap negotiation (`cns ambient`), dry-run-by-default OpenAPI tool routing (`cns openapi`), safe automated cleanup (`cns housekeep`), and remote Git leases ([`CHANGELOG.md#223--2026-12-14`](CHANGELOG.md#223--2026-12-14)).
+- **Stay Updated:** Subscribe to release announcements and Atom feeds at **[https://updates.swarmcns.ai](https://updates.swarmcns.ai)** or read the full technical history in **[CHANGELOG.md](CHANGELOG.md)**.
 
 ---
 
@@ -181,13 +172,12 @@ Or paste the **[Get Started Prompt](instructions/GET_STARTED_PROMPT.md)** into a
 
 | Command | Purpose |
 | :--- | :--- |
-| `cns ready --epic specs/EPIC_001_APP` | List cards whose dependencies are all satisfied |
+| `cns ready --epic specs/EPIC_001_APP` | List work cards whose dependencies are all satisfied |
 | `cns claim S1-01 --agent a1 --epic specs/EPIC_001_APP --owns-paths src/a.py` | Atomically lock a card and declare owned file paths |
 | `cns verify S1-01 --epic specs/EPIC_001_APP -- pytest -q` | Record a SHA-256 tamper-evident verification receipt |
 | `cns release S1-01 --agent a1 --status done --note "Tests green" --epic specs/EPIC_001_APP` | Release the lock and mark work complete |
-| `cns recall "auth token" --limit 8` / `cns digest --strategy` | Search local GraphRAG memory or emit a local-only strategy brief |
-| `cns chain status` / `cns followon list` / `cns doctor` | Inspect background swarm chains, follow-on ledger, or `DOC-01`..`DOC-21` health |
-| `cns upstream status` / `cns upstream check --dry-run` | Inspect opt-in external ecosystem watches without noise |
+| `cns recall "auth token" --limit 8` / `cns digest --strategy` | Search local GraphRAG memory or emit a local strategy brief |
+| `cns chain status` / `cns followon list` / `cns doctor` | Inspect background chains, follow-on ledger, or repo health |
 
 ```sh
 # Daily agent loop in 4 commands (or run `cns ui` for the live Dashboard)
@@ -196,7 +186,7 @@ cns claim S1-01 --agent agent-1 --epic specs/EPIC_001_APP --owns-paths src/app.p
 cns release S1-01 --agent agent-1 --status done --note "Tests green" --epic specs/EPIC_001_APP
 cns checkpoint --epic specs/EPIC_001_APP
 
-# Single-orchestrator chains, durable follow-ons, local strategy brief & optional upstream radar
+# Multi-stream chains, durable follow-ons, local strategy brief & optional upstream radar
 cns chain status
 cns followon list
 cns digest --strategy
@@ -212,12 +202,12 @@ See every subcommand, Metaswarm board operation, sandbox check, and MCP server f
 ### Fair Source License (`FSL-1.1-Apache-2.0` Core + `Apache-2.0` Edge)
 
 - **100% free for personal, academic, research, and internal company use:** Individuals, startups, and enterprises can freely use SwarmCNS (`FSL-1.1-Apache-2.0`, `Copyright (c) 2026 Nova Spivack`) inside personal or commercial repositories, automatically converting to **`Apache-2.0`** after 2 years ([LICENSE](LICENSE) · [Plain-English Licensing Guide (`docs/LICENSING.md`)](docs/LICENSING.md)).
-- **`Apache-2.0` Edge Components:** Repo-touching CI Actions (`actions/cns-proof-check/`), IDE plugins (`plugins/`), skills, and CI templates (`examples/ci/`) are licensed under **`Apache-2.0`**. *(Historical releases `<= v1.10.x` published under `novaspivack/eos` remain `AGPL-3.0-only`; commercial OEM/hosted licenses are available via **[support@swarmcns.ai](mailto:support@swarmcns.ai)**.)*
-- **Operational Boundaries:** SwarmCNS is a local Git-native control plane — individual file writes are POSIX `flock` + `fsync` crash-atomic, multi-file checkpoints are coordinated single-writer updates, and the local Dashboard binds strictly to loopback (`127.0.0.1` / `localhost` / `::1`) and runs read-only unless `--writable` is passed ([Architecture](docs/ARCHITECTURE.md) · [Security Model](SECURITY.md)).
+- **`Apache-2.0` Edge Components:** Repo-touching CI Actions (`actions/cns-proof-check/`), IDE plugins (`plugins/`), skills, and CI templates (`examples/ci/`) are licensed under **`Apache-2.0`**. *(Historical releases `<= v1.10.x` remain `AGPL-3.0-only`; commercial OEM/hosted licenses are available via **[support@swarmcns.ai](mailto:support@swarmcns.ai)**.)*
+- **Operational Boundaries:** SwarmCNS is a local Git-native control plane — individual file writes are crash-atomic, multi-file checkpoints are coordinated single-writer updates, and the local Dashboard binds strictly to loopback (`127.0.0.1` / `localhost` / `::1`) and runs read-only unless `--writable` is passed ([Architecture](docs/ARCHITECTURE.md) · [Security Model](SECURITY.md)).
 
 ### How SwarmCNS Was Built & Multi-Agent Provenance
 
-SwarmCNS grew out of writing roughly **15 million lines of agentic code** across Cursor, Claude Code, Codex, and Antigravity — then dogfooding SwarmCNS itself to coordinate multi-IDE Metaswarms on its own codebase. Created and maintained by **Nova Spivack**, SwarmCNS has been built collaboratively across:
+SwarmCNS grew out of writing roughly **15 million lines of agentic code** across Cursor, Claude Code, Codex, and Antigravity — then using SwarmCNS itself to coordinate multi-IDE Metaswarms on its own codebase. Created and maintained by **Nova Spivack**, SwarmCNS has been built collaboratively across:
 
 1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.6.0`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
 2. **Claude Code** — Cross-IDE co-development, optional Theory & Reasoning module contributions, and multi-session testing.

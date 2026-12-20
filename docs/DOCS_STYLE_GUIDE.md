@@ -90,7 +90,8 @@ Every operational handbook in `docs/handbooks/` follows a consistent **5-Part Pr
 ## 6. Terminology & Public-Facing Boundaries
 
 - **Brand casing:** Always write capital-`M` **Metaswarm** / **Metaswarms** in prose (lowercase `metaswarm` only inside code, filenames, or URLs).
-- **Zero internal devlog talk in public docs:** Never include internal epic IDs (e.g., `(EPIC_002_SEC)`, `(EPIC_006_TRB)`), internal spec filenames, or "changed from previous draft" meta-commentary in public headings or user-facing prose (keep release history strictly in `CHANGELOG.md` and verification logs in `docs/VERIFICATION.md`).
+- **Zero internal devlog talk in public docs:** Never include internal epic/card IDs (e.g., `(EPIC_002_SEC)`, `(EPIC_055_SUB)`), internal wave/phase/sprint/bucket labels (`Wave 1`, `Wave 2`, `Bucket 3`), internal swarm/worker names, internal module-migration counts, or "how the sausage was made" meta-commentary in public headings, `README.md`, or user-facing prose (keep detailed technical changelogs strictly in `CHANGELOG.md` and verification logs in `docs/VERIFICATION.md`).
+- **Benefit-first framing on front doors:** Every feature bullet in `README.md`, `QUICKSTART.md`, and release summaries must answer clearly for an external reader: *What is it? Why is it a benefit? What does it do conceptually? Where to learn more?* (linking to the matching handbook or reference doc).
 - **Keep version numbers synchronized** across `framework/cns_version.py`, `framework/CNS_ASSISTANT_KNOWLEDGE.md`, `CHANGELOG.md`, `README.md`, and `QUICKSTART.md`.
 - **Keep examples universal:** Never introduce real personal/private repo names, credentials, or non-synthetic project data.
 
