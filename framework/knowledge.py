@@ -394,15 +394,27 @@ def _epic_is_private(
     except ValueError:
         ep_rel = ep.name
     owning_stream = cns_privacy._resolve_stream_for_epic(ep.root, root, all_streams)
-    owning_vis = str((owning_stream or {}).get("_normalized_visibility") or (owning_stream or {}).get("visibility") or "").strip().lower()
+    owning_vis_raw = (owning_stream or {}).get("_normalized_visibility")
+    if owning_vis_raw is None:
+        owning_vis_raw = (owning_stream or {}).get("visibility")
+    owning_vis = "private" if owning_vis_raw is True else str(owning_vis_raw or "").strip().lower()
+    owning_is_lp = (
+        _truthy((owning_stream or {}).get("private"))
+        or _truthy((owning_stream or {}).get("is_private"))
+        or _truthy((owning_stream or {}).get("local_private"))
+        or owning_vis in _PRIVATE_VISIBILITIES
+    )
     ep_fm = cns_config._read_epic_front_matter(ep.root)
-    ep_vis = str(ep_fm.get("visibility") or "").strip().lower()
+    ep_vis_raw = ep_fm.get("visibility")
+    ep_vis = "private" if ep_vis_raw is True else str(ep_vis_raw or "").strip().lower()
     return bool(
         ep_real in priv_dirs
         or ep.name in priv_names
-        or owning_vis in _PRIVATE_VISIBILITIES
+        or owning_is_lp
         or ep_vis in _PRIVATE_VISIBILITIES
         or _truthy(ep_fm.get("private"))
+        or _truthy(ep_fm.get("is_private"))
+        or _truthy(ep_fm.get("local_private"))
         or _rel_matches_private_prefix(ep_rel, priv_rels, policy)
         or cns_privacy.is_epic_in_private_stream(root, ep.root, policy=policy, configured_streams=all_streams)
     )
@@ -420,7 +432,10 @@ def _norm_scope_preserving_conflict(raw_val: Any, cs_git_mod: Any) -> str:
     """Normalize a scope string while preserving ``_SCOPE_CONFLICT`` verbatim."""
     if raw_val == cs_git_mod._SCOPE_CONFLICT:
         return cs_git_mod._SCOPE_CONFLICT
-    return cs_git_mod.normalize_scope_id(raw_val)
+    raw_s = str(raw_val or "").strip()
+    if raw_s == cs_git_mod._SCOPE_CONFLICT:
+        return cs_git_mod._SCOPE_CONFLICT
+    return cs_git_mod.normalize_scope_id(raw_s.lower())
 
 
 def _viewer_can_see_scope(viewer: Any, scope_id: str | None, cs_git_mod: Any) -> bool:
@@ -664,7 +679,12 @@ def _epic_scope_for_coverage(
         owning_vis_raw = (owning_stream or {}).get("visibility")
     owning_vis = str(owning_vis_raw or "").strip().lower() if owning_vis_raw is not True else "private"
     owning_scope_raw = str((owning_stream or {}).get("scope_id") or "").strip()
-    owning_is_lp = bool((owning_stream or {}).get("private", False)) or owning_vis in ("private", "local_private")
+    owning_is_lp = (
+        _truthy((owning_stream or {}).get("private"))
+        or _truthy((owning_stream or {}).get("is_private"))
+        or _truthy((owning_stream or {}).get("local_private"))
+        or owning_vis in ("private", "local_private")
+    )
     ep_fm = cns_config._read_epic_front_matter(ep.root)
     ep_vis_raw = ep_fm.get("visibility")
     ep_vis = str(ep_vis_raw or "").strip().lower() if ep_vis_raw is not True else "private"
@@ -675,6 +695,7 @@ def _epic_scope_for_coverage(
         or ep_vis in ("private", "local_private")
         or _truthy(ep_fm.get("private"))
         or _truthy(ep_fm.get("is_private"))
+        or _truthy(ep_fm.get("local_private"))
         or _rel_matches_private_prefix(ep_rel, priv_rels, policy)
         or cns_privacy.is_epic_in_private_stream(root, ep.root, policy=policy, configured_streams=all_streams)
     )
@@ -808,7 +829,7 @@ def _extract_decision_meta(dec: Any) -> dict[str, Any]:
     def _record_scalar(key_norm: str, clean_val: str) -> None:
         if not clean_val:
             return
-        if key_norm in ("private", "is_private"):
+        if key_norm in ("private", "is_private", "local_private"):
             prev = scalars.get(key_norm, "")
             if not prev or _truthy(clean_val):
                 scalars[key_norm] = clean_val
@@ -862,7 +883,7 @@ def _extract_decision_meta(dec: Any) -> dict[str, Any]:
                         pending_key = None
                     else:
                         pending_key = "tags"
-                elif key_norm in ("visibility", "stream", "department", "scope_id", "private", "is_private"):
+                elif key_norm in ("visibility", "stream", "department", "scope_id", "private", "is_private", "local_private"):
                     if val_raw:
                         _record_scalar(key_norm, _strip_md_scalar(val_raw))
                         pending_key = None
@@ -912,7 +933,7 @@ def _extract_decision_meta(dec: Any) -> dict[str, Any]:
                             out_lines.append(lns[0])
             return out_lines
 
-        for sk in ("visibility", "stream", "department", "scope_id", "private", "is_private"):
+        for sk in ("visibility", "stream", "department", "scope_id", "private", "is_private", "local_private"):
             for fl in _fallback_first_lines(sk):
                 cand_raw = _DEC_BULLET_PREFIX_RE.sub("", fl)
                 _record_scalar(sk, _strip_md_scalar(cand_raw))
@@ -944,6 +965,7 @@ def _extract_decision_meta(dec: Any) -> dict[str, Any]:
         "visibilities": vis_seen,
         "private": scalars.get("private", ""),
         "is_private": scalars.get("is_private", ""),
+        "local_private": scalars.get("local_private", ""),
         "tags": tags,
     }
 
@@ -1248,6 +1270,7 @@ def compute_provenance_coverage(
                 or vis_raw in _PRIVATE_VISIBILITIES
                 or _truthy(card.meta.get("private"))
                 or _truthy(card.meta.get("is_private"))
+                or _truthy(card.meta.get("local_private"))
                 or _rel_matches_private_prefix(card_rel, priv_rels_list, policy)
                 or cns_privacy.card_matches_private_policy(
                     visibility=card.opt("visibility"),
@@ -1263,6 +1286,7 @@ def compute_provenance_coverage(
                     ep_scope == "local_private"
                     or _truthy(card.meta.get("private"))
                     or _truthy(card.meta.get("is_private"))
+                    or _truthy(card.meta.get("local_private"))
                     or card_vis_raw in ("private", "local_private", "internal")
                     or _rel_matches_private_prefix(card_rel, priv_rels_list, policy)
                 )
@@ -1333,7 +1357,8 @@ def compute_provenance_coverage(
             vis_raw = dec_vis_raw or ("private" if ep_priv else "public")
             dec_priv_flag = _truthy(dec_meta["private"])
             dec_is_priv_flag = _truthy(dec_meta["is_private"])
-            dec_any_priv = dec_priv_flag or dec_is_priv_flag
+            dec_local_priv_flag = _truthy(dec_meta.get("local_private"))
+            dec_any_priv = dec_priv_flag or dec_is_priv_flag or dec_local_priv_flag
             dec_tags = dec_meta["tags"]
             dec_stream = dec_meta["stream"]
             dec_streams = dec_meta.get("streams") or ([dec_stream] if dec_stream else [])
@@ -1350,6 +1375,7 @@ def compute_provenance_coverage(
                 "department": dec_dept,
                 "private": dec_priv_flag,
                 "is_private": dec_is_priv_flag,
+                "local_private": dec_local_priv_flag,
                 "scope_id": dec_scope_raw,
             }
             _st_dp_pairs: list[tuple[str | None, str | None]] = [(dec_stream, dec_dept)]
@@ -1453,6 +1479,7 @@ def compute_provenance_coverage(
                         or c_vis in _PRIVATE_VISIBILITIES
                         or _truthy(raw_c.get("private"))
                         or _truthy(raw_c.get("is_private"))
+                        or _truthy(raw_c.get("local_private"))
                         or _rel_matches_private_prefix(aud_rel, priv_rels_list, policy)
                         or cns_privacy.card_matches_private_policy(
                             visibility=c_vis_raw,
@@ -1468,6 +1495,7 @@ def compute_provenance_coverage(
                             ep_scope == "local_private"
                             or _truthy(raw_c.get("private"))
                             or _truthy(raw_c.get("is_private"))
+                            or _truthy(raw_c.get("local_private"))
                             or c_vis_raw in ("private", "local_private", "internal")
                             or _rel_matches_private_prefix(aud_rel, priv_rels_list, policy)
                         )
@@ -1584,7 +1612,12 @@ def compute_provenance_coverage(
                 loaded = cns_config.yaml_safe_load(fm_txt)
                 if isinstance(loaded, dict):
                     svis = str(loaded.get("visibility") or "").strip().lower()
-                    if svis in _PRIVATE_VISIBILITIES or _truthy(loaded.get("private")):
+                    if (
+                        svis in _PRIVATE_VISIBILITIES
+                        or _truthy(loaded.get("private"))
+                        or _truthy(loaded.get("is_private"))
+                        or _truthy(loaded.get("local_private"))
+                    ):
                         private_spec_paths.add(res)
                         return False
                     stags = _extract_str_list(loaded.get("tags"))

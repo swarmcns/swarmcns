@@ -153,7 +153,10 @@ def _derive_item_scope_id(
 
     raw = str(explicit_scope or "").strip()
     if raw:
-        exp_scope = cs.normalize_scope_id(raw)
+        raw_low = raw if raw == _cs_git_sc._SCOPE_CONFLICT else raw.lower()
+        if raw_low == _cs_git_sc._SCOPE_CONFLICT:
+            return _cs_git_sc._SCOPE_CONFLICT
+        exp_scope = cs.normalize_scope_id(raw_low)
         if exp_scope == cs.SCOPE_PUBLIC:
             clamped = _cs_git_sc._more_restrictive_scope(exp_scope, vis_scope) if vis_scope is not None else exp_scope
             return cs.SCOPE_LOCAL_PRIVATE if (clamped == cs.SCOPE_PUBLIC and is_private) else clamped
@@ -373,7 +376,7 @@ def _extract_decision_meta(dec: Any) -> dict[str, Any]:
     def _record_scalar(key_norm: str, clean_val: str) -> None:
         if not clean_val:
             return
-        if key_norm in ("private", "is_private"):
+        if key_norm in ("private", "is_private", "local_private"):
             prev = scalars.get(key_norm, "")
             if not prev or _claim_truthy(clean_val):
                 scalars[key_norm] = clean_val
@@ -427,7 +430,7 @@ def _extract_decision_meta(dec: Any) -> dict[str, Any]:
                         pending_key = None
                     else:
                         pending_key = "tags"
-                elif key_norm in ("visibility", "stream", "department", "scope_id", "private", "is_private"):
+                elif key_norm in ("visibility", "stream", "department", "scope_id", "private", "is_private", "local_private"):
                     if val_raw:
                         _record_scalar(key_norm, _strip_md_scalar(val_raw))
                         pending_key = None
@@ -477,7 +480,7 @@ def _extract_decision_meta(dec: Any) -> dict[str, Any]:
                             out_lines.append(lns[0])
             return out_lines
 
-        for sk in ("visibility", "stream", "department", "scope_id", "private", "is_private"):
+        for sk in ("visibility", "stream", "department", "scope_id", "private", "is_private", "local_private"):
             for fl in _fallback_first_lines(sk):
                 cand_raw = _DEC_BULLET_PREFIX_RE.sub("", fl)
                 _record_scalar(sk, _strip_md_scalar(cand_raw))
@@ -509,6 +512,7 @@ def _extract_decision_meta(dec: Any) -> dict[str, Any]:
         "visibilities": vis_seen,
         "private": scalars.get("private", ""),
         "is_private": scalars.get("is_private", ""),
+        "local_private": scalars.get("local_private", ""),
         "tags": tags,
     }
 
@@ -548,6 +552,7 @@ def _derive_claim_scope_and_privacy(
         or c_vis in ("private", "local_private", "repo_private", "tracked")
         or _claim_truthy(raw_c.get("private"))
         or _claim_truthy(raw_c.get("is_private"))
+        or _claim_truthy(raw_c.get("local_private"))
         or cns_priv_mod.card_matches_private_policy(
             visibility=c_vis_raw,
             stream_id=str(raw_c.get("stream") or "") or None,
@@ -562,6 +567,7 @@ def _derive_claim_scope_and_privacy(
         or ep_scope_id == cs_mod.SCOPE_LOCAL_PRIVATE
         or _claim_truthy(raw_c.get("private"))
         or _claim_truthy(raw_c.get("is_private"))
+        or _claim_truthy(raw_c.get("local_private"))
         or _claim_truthy(raw_c.get("local_private"))
         or c_vis_raw in ("private", "local_private", "internal")
         or str(raw_c.get("stream") or "").strip().lower() == "private"
@@ -4445,7 +4451,11 @@ def _collect_repo_snapshot_impl(
     priv_storage_bases: tuple[Path, ...] = ()
     if priv_stream_fast_path:
         for ps in _eos_priv._load_all_configured_streams(root):
-            ps_priv = bool(ps.get("private", False))
+            ps_priv = (
+                _claim_truthy(ps.get("private"))
+                or _claim_truthy(ps.get("is_private"))
+                or _claim_truthy(ps.get("local_private"))
+            )
             for rel_p in _eos_priv._stream_paths(ps, root):
                 try:
                     t_res = (root / rel_p).resolve()
@@ -5486,6 +5496,8 @@ def _collect_repo_snapshot_impl(
                     dec_vis_norm = "local_private" if eff_is_private else (stream_visibility or "public")
                 dec_priv_flag = _claim_truthy(dec_meta["private"])
                 dec_is_lp_flag = _claim_truthy(dec_meta["is_private"])
+                dec_local_priv_flag = _claim_truthy(dec_meta.get("local_private"))
+                dec_any_priv_flag = dec_priv_flag or dec_is_lp_flag or dec_local_priv_flag
                 dec_tags = dec_meta["tags"]
                 dec_stream = dec_meta["stream"]
                 dec_streams = dec_meta.get("streams") or ([dec_stream] if dec_stream else [])
@@ -5498,6 +5510,7 @@ def _collect_repo_snapshot_impl(
                     "department": dec_dept,
                     "private": dec_priv_flag,
                     "is_private": dec_is_lp_flag,
+                    "local_private": dec_local_priv_flag,
                     "scope_id": dec_meta["scope_id"],
                 }
                 _st_dp_pairs: list[tuple[str | None, str | None]] = [(dec_stream, dec_dept)]
@@ -5509,8 +5522,7 @@ def _collect_repo_snapshot_impl(
                     eff_is_private
                     or dec_vis_conflict
                     or dec_vis_norm in ("private", "local_private", "repo_private", "tracked")
-                    or dec_priv_flag
-                    or dec_is_lp_flag
+                    or dec_any_priv_flag
                     or any(
                         _eos_priv.card_matches_private_policy(
                             visibility="" if dec_vis_conflict else dec_vis_raw,
@@ -5527,8 +5539,7 @@ def _collect_repo_snapshot_impl(
                 dec_explicit_lp = bool(
                     eff_is_private
                     or ep_scope_id == cs.SCOPE_LOCAL_PRIVATE
-                    or dec_priv_flag
-                    or dec_is_lp_flag
+                    or dec_any_priv_flag
                     or dec_vis_str in ("private", "local_private", "internal")
                 )
                 raw_dec_scope = dec_meta_dict["scope_id"]
@@ -5562,8 +5573,7 @@ def _collect_repo_snapshot_impl(
                         dec_scope_id = cs.SCOPE_REPO_PRIVATE
                 dec_is_private = bool(
                     eff_is_private
-                    or dec_priv_flag
-                    or dec_is_lp_flag
+                    or dec_any_priv_flag
                     or dec_vis_norm == "local_private"
                     or dec_scope_id == cs.SCOPE_LOCAL_PRIVATE
                     or (dec_scope_id != cs.SCOPE_PUBLIC and dec_scope_id != cs.SCOPE_REPO_PRIVATE)
