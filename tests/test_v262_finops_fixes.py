@@ -611,3 +611,267 @@ def test_since_days_unattributed_breakdown_and_last_ingest_at(tmp_path: Path) ->
     assert cli_data["filters"]["since_days"] == 7
     assert "unattributed_breakdown" in cli_data["summary"]
     assert cli_data["summary"]["last_ingest_at"] == "2026-12-17T15:20:56Z"
+
+
+@pytest.mark.parametrize(
+    "display_model,expected_key",
+    [
+        ("Gemini 4 Neon (High)", "gemini-4-neon"),
+        ("Gemini 4 Carbon (High)", "gemini-4-carbon"),
+        ("Gemini Helium (High)", "gemini-helium-high"),
+        ("Claude Sonnet 4.5 (High)", "claude-sonnet-4-5"),
+        ("anthropic/Claude Sonnet 4.5 (High)", "claude-sonnet-4-5"),
+    ],
+)
+def test_display_name_models_resolve_pricing(tmp_path: Path, display_model: str, expected_key: str) -> None:
+    resolved = cns_finops.resolve_model_pricing(display_model, tool="antigravity", repo_root=tmp_path)
+    assert resolved["priced"] is True
+    assert resolved["match_type"] == "exact"
+    assert resolved["matched_model"] == expected_key
+
+    est = cns_finops.estimate_event_cost(
+        tmp_path,
+        model=display_model,
+        tool="antigravity",
+        input_tokens=10000,
+        output_tokens=2000,
+    )
+    assert est["unpriced"] is False
+    assert est["match_type"] == "exact"
+    assert est["matched_model"] == expected_key
+    assert est["cost_usd"] is not None and est["cost_usd"] > 0.0
+
+
+def test_unpriced_and_prefix_labels_are_normalized(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    now = 1797000000.0
+    _write_ledger(
+        repo,
+        [
+            {
+                "card_uid": "",
+                "tool": "antigravity",
+                "model": "Unknown Display Model (High)",
+                "tokens": 5000,
+                "input_tokens": 4000,
+                "output_tokens": 1000,
+                "cost_usd": None,
+                "cost_source": "unpriced",
+                "unpriced": True,
+                "kind": "usage",
+                "ts_epoch": now - 10,
+            },
+            {
+                "card_uid": "",
+                "tool": "antigravity",
+                "model": "unknown-display-model-high",
+                "tokens": 5000,
+                "input_tokens": 4000,
+                "output_tokens": 1000,
+                "cost_usd": None,
+                "cost_source": "unpriced",
+                "unpriced": True,
+                "kind": "usage",
+                "ts_epoch": now - 5,
+            },
+        ],
+    )
+    summ = cns_finops.summarize_unpriced_and_prefix_models(repo)
+    assert summ["unpriced_models"] == ["unknown-display-model-high"]
+
+    lb = cns_finops.compute_finops_leaderboard(repo, now_epoch=now)
+    assert lb["summary"]["unpriced_models"] == ["unknown-display-model-high"]
+
+
+def test_reprice_unpriced_records_uses_cache_write_and_heals_cache_denom(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_rollup(
+        repo,
+        {
+            "b-unpriced-claude": {
+                "card_uid": "",
+                "tool": "claude",
+                "model": "Claude Sonnet 4.5 (High)",
+                "model_family": "anthropic_claude",
+                "runner": "",
+                "stage": "",
+                "cost_source": "unattributed",
+                "attempt_outcome": "active",
+                "actor": "",
+                "session_id": "",
+                "claim_epoch": 0,
+                "kind": "usage",
+                "tokens": 110000,
+                "input_tokens": 10000,
+                "output_tokens": 2000,
+                "cache_read_tokens": 80000,
+                "cache_write_tokens": 18000,
+                "cache_denom_tokens": 5000,  # Corrupted (< cache_read_tokens)
+                "cost_usd": None,
+                "unpriced": True,
+                "unpriced_events": 2,
+                "unpriced_tokens": 110000,
+                "wall_seconds": 10.0,
+                "acus": 0.0,
+                "event_count": 2,
+                "claim_count": 0,
+                "first_ts_epoch": 1700000000.0,
+                "last_ts_epoch": 1700000100.0,
+            }
+        },
+        archived_count=2,
+    )
+
+    expected = cns_finops.estimate_event_cost(
+        repo,
+        model="Claude Sonnet 4.5 (High)",
+        tool="claude",
+        input_tokens=10000,
+        output_tokens=2000,
+        cache_read_tokens=80000,
+        cache_creation_tokens=18000,
+        total_tokens=110000,
+    )
+    expected_no_cw = cns_finops.estimate_event_cost(
+        repo,
+        model="Claude Sonnet 4.5 (High)",
+        tool="claude",
+        input_tokens=10000,
+        output_tokens=2000,
+        cache_read_tokens=80000,
+        cache_creation_tokens=0,
+        total_tokens=110000,
+    )
+    assert expected["cost_usd"] > expected_no_cw["cost_usd"]
+
+    res = cns_finops.reprice_unpriced_records(repo)
+    assert res["repriced_buckets"] == 1
+    assert res["repriced_models"] == ["claude-sonnet-4-5-high"]
+
+    rollup = cns_finops.load_finops_rollup(repo)
+    bucket = rollup["buckets"]["b-unpriced-claude"]
+    assert bucket["unpriced"] is False
+    assert bucket["cost_usd"] == pytest.approx(expected["cost_usd"], abs=1e-6)
+    # Anthropic cache_denom = input + cache_read + cache_write = 10000 + 80000 + 18000
+    assert rollup["summary"]["cache_denom_tokens"] == 108000
+
+
+def test_antigravity_transcript_in_scope_home_toolchains_placeholders_and_header(tmp_path: Path) -> None:
+    home = tmp_path / "home_user"
+    target = home / "my-repo"
+    conda_dir = home / "miniconda3"
+    go_dir = home / "go"
+    custom_venv = home / "custom-venv"
+    other_repo = home / "other-repo"
+    for d in (target, conda_dir, go_dir, custom_venv, other_repo):
+        d.mkdir(parents=True)
+
+    # 1. $HOME-parented repo with 6-frame miniconda3 + go traceback -> accepted.
+    conda_tx = tmp_path / "brain" / "conv-conda" / ".system_generated" / "logs" / "transcript.jsonl"
+    conda_tx.parent.mkdir(parents=True)
+    conda_tx.write_text(
+        f"Active Workspaces:\n- {target}\nCommand Working Directory: {target}\n"
+        + "".join(f'  File "{conda_dir}/lib/python3.12/site-packages/m{i}.py", line {i}\n' for i in range(6))
+        + "".join(f'{go_dir}/pkg/mod/x{i}.go\n' for i in range(5)),
+        encoding="utf-8",
+    )
+    assert cns_finops_parsers._antigravity_transcript_in_scope(conda_tx, [target], {}) is True
+
+    # 2. Non-existent placeholder paths under existing $HOME parent -> ignored.
+    placeholder_tx = tmp_path / "brain" / "conv-ph" / ".system_generated" / "logs" / "transcript.jsonl"
+    placeholder_tx.parent.mkdir(parents=True)
+    placeholder_tx.write_text(
+        f"Working in {target}/README.md\n"
+        + "".join(f"Example: {home}/path-to-repo/file{i}.py\n" for i in range(8)),
+        encoding="utf-8",
+    )
+    assert cns_finops_parsers._antigravity_transcript_in_scope(placeholder_tx, [target], {}) is True
+
+    # 3. Explicit Active Workspaces header pointing to target resists non-ignored toolchain traceback.
+    hdr_tx = tmp_path / "brain" / "conv-hdr" / ".system_generated" / "logs" / "transcript.jsonl"
+    hdr_tx.parent.mkdir(parents=True)
+    hdr_tx.write_text(
+        f"Active Workspaces:\n- {target}\nCommand Working Directory: {target}\n"
+        + "".join(f'  File "{custom_venv}/lib/python3.12/site-packages/p{i}.py", line {i}\n' for i in range(6)),
+        encoding="utf-8",
+    )
+    assert cns_finops_parsers._antigravity_transcript_in_scope(hdr_tx, [target], {}) is True
+
+    # 4. Transcript whose workspace header points to a real competing sibling repo is still rejected.
+    sib_hdr_tx = tmp_path / "brain" / "conv-sib" / ".system_generated" / "logs" / "transcript.jsonl"
+    sib_hdr_tx.parent.mkdir(parents=True)
+    sib_hdr_tx.write_text(
+        f"Active Workspaces:\n- {other_repo}\nCommand Working Directory: {other_repo}\n"
+        + f"Referenced {target}/README.md\n"
+        + "".join(f"Edited {other_repo}/src/f{i}.py\n" for i in range(4)),
+        encoding="utf-8",
+    )
+    assert cns_finops_parsers._antigravity_transcript_in_scope(sib_hdr_tx, [target], {}) is False
+
+
+def test_mcp_finops_leaderboard_since_days_parity(tmp_path: Path) -> None:
+    import cns_mcp
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    now = time.time()
+    _write_ledger(
+        repo,
+        [
+            {
+                "card_uid": "",
+                "tool": "antigravity",
+                "model": "gemini-4-neon-high",
+                "tokens": 1000,
+                "cost_usd": 1.0,
+                "cost_source": "estimated_fallback",
+                "kind": "usage",
+                "ts_epoch": now - 3600.0,
+            },
+            {
+                "card_uid": "",
+                "tool": "antigravity",
+                "model": "gemini-4-neon-high",
+                "tokens": 2000,
+                "cost_usd": 5.0,
+                "cost_source": "estimated_fallback",
+                "kind": "usage",
+                "ts_epoch": now - (30 * 86400.0),
+            },
+        ],
+    )
+
+    srv = cns_mcp.EosMcpServer(repo, profile="readonly", agent="ro-agent")
+    tool_spec = cns_mcp._build_tool_registry()["cns_finops_leaderboard"]
+    assert tool_spec.input_schema["additionalProperties"] is False
+    assert tool_spec.input_schema["properties"]["since_days"]["type"] == "integer"
+    assert tool_spec.input_schema["properties"]["since_days"]["minimum"] == 0
+
+    def _call(args: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+        resp = srv.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "cns_finops_leaderboard", "arguments": args},
+            }
+        )
+        assert resp is not None
+        res = resp["result"]
+        return bool(res.get("isError")), json.loads(res["content"][0]["text"])
+
+    is_err, lb_7 = _call({"since_days": 7})
+    assert is_err is False
+    assert lb_7["filters"]["since_days"] == 7
+    assert lb_7["summary"]["total_cost_usd"] == pytest.approx(1.0, abs=1e-6)
+
+    is_err, lb_0 = _call({"since_days": 0})
+    assert is_err is False
+    assert lb_0["filters"]["since_days"] is None
+    assert lb_0["summary"]["total_cost_usd"] == pytest.approx(6.0, abs=1e-6)
+
+    is_err, lb_bad = _call({"since_days": -1})
+    assert is_err is True
+    assert "error" in lb_bad or "since_days" in json.dumps(lb_bad)

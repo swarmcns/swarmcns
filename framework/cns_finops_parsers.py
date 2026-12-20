@@ -1442,7 +1442,26 @@ _IGNORED_SIBLING_DIRS = frozenset({
     "usr",
     "opt",
     "home",
+    # Common $HOME runtime/toolchain directories that appear in stack traces.
+    "miniconda3",
+    "anaconda3",
+    "miniforge3",
+    "mambaforge",
+    "micromamba",
+    "pyenv",
+    "conda",
+    "go",
+    "cargo",
+    "rustup",
+    "nvm",
+    "sdk",
+    "homebrew",
 })
+
+_WORKSPACE_HEADER_MARKER_RE = re.compile(
+    rb"(?:active\s+workspaces?|command\s+working\s+directory)\s*:\s*(?:\\n|\\r|\r|\n|\s|-|\"|')*",
+    re.IGNORECASE,
+)
 
 _NON_REPO_FILE_EXTS = (
     ".md", ".txt", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".py", ".sh",
@@ -1531,6 +1550,7 @@ def _antigravity_transcript_in_scope(
     early_sibling_counts: dict[str, int] = {}
     first_pos: int | None = None
     first_repo = ""
+    target_workspace_header = False
     file_check_cache: dict[str, bool] = {}
 
     def _is_non_repo_sibling(sib_name: str) -> bool:
@@ -1542,16 +1562,25 @@ def _antigravity_transcript_in_scope(
         cached = file_check_cache.get(low)
         if cached is not None:
             return cached
+        any_parent_exists = False
         is_plain_file = False
+        exists_as_dir = False
         for parent_p in parent_paths.values():
             try:
-                if (parent_p / sib_name).is_file():
+                if not parent_p.is_dir():
+                    continue
+                any_parent_exists = True
+                cand = parent_p / sib_name
+                if cand.is_file():
                     is_plain_file = True
                     break
+                if cand.exists():
+                    exists_as_dir = True
             except OSError:
                 continue
-        file_check_cache[low] = is_plain_file
-        return is_plain_file
+        is_non_repo = is_plain_file or (any_parent_exists and not exists_as_dir)
+        file_check_cache[low] = is_non_repo
+        return is_non_repo
 
     try:
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
@@ -1568,6 +1597,13 @@ def _antigravity_transcript_in_scope(
                 window = tail + chunk
                 window_start = chunk_start - len(tail)
                 upper = scanned if is_last else max(counted_up_to, scanned - overlap)
+
+                if chunk_start == 0 and not target_workspace_header:
+                    head = window[:early_cutoff]
+                    for wm in _WORKSPACE_HEADER_MARKER_RE.finditer(head):
+                        if pattern.match(head, wm.end()):
+                            target_workspace_header = True
+                            break
 
                 for m in pattern.finditer(window):
                     abs_start = window_start + m.start()
@@ -1605,6 +1641,8 @@ def _antigravity_transcript_in_scope(
     if target_count <= 0:
         return False
     if not sibling_counts:
+        return True
+    if target_workspace_header and first_repo == "__target__":
         return True
     top_sib_count = max(sibling_counts.values())
     if top_sib_count >= 3 and top_sib_count >= 2 * target_count:

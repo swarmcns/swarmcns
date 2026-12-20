@@ -8795,6 +8795,7 @@ def _build_finops_payload(
     include_private: bool = False,
     share_card: bool = False,
     anonymize: bool = True,
+    since_days: int | None = None,
     viewer: Any = None,
 ) -> dict[str, Any]:
     epic_filter: str | None = None
@@ -8819,6 +8820,7 @@ def _build_finops_payload(
         epic_filter=epic_filter,
         card_filter=card_filter,
         include_private=eff_include_private,
+        since_days=since_days,
     )
     private_epic_names, private_epic_rels, _ = _collect_private_epic_scope(server.repo_root)
     cleaned = _scrub_finops_payload(
@@ -8846,6 +8848,12 @@ def _tool_finops_leaderboard(server: "EosMcpServer", args: dict[str, Any]) -> di
         server, eff_args, multi_user=sec_ctx["multi_user"]
     )
     include_private = not exclude_private
+    raw_since_days = args.get("since_days")
+    since_days_val: int | None = None
+    if raw_since_days is not None:
+        if isinstance(raw_since_days, bool) or not isinstance(raw_since_days, int) or raw_since_days < 0:
+            raise ValueError("since_days must be a non-negative integer")
+        since_days_val = raw_since_days if raw_since_days > 0 else None
     return _build_finops_payload(
         server,
         epic_arg=str(args.get("epic") or "").strip() or None,
@@ -8853,6 +8861,7 @@ def _tool_finops_leaderboard(server: "EosMcpServer", args: dict[str, Any]) -> di
         include_private=include_private,
         share_card=share_card,
         anonymize=bool(args.get("anonymize", True)),
+        since_days=since_days_val,
         viewer=_resolve_server_viewer(server, eff_args, multi_user=sec_ctx["multi_user"]),
     )
 
@@ -13362,6 +13371,7 @@ def _build_tool_registry() -> dict[str, McpToolSpec]:
                     "exclude_private": {"type": "boolean", "description": "Exclude private streams/cards (default: true)."},
                     "share_card": {"type": "boolean", "description": "Include privacy-sanitized Markdown share card (default: false)."},
                     "anonymize": {"type": "boolean", "description": "Anonymize repo name in share card (default: true)."},
+                    "since_days": {"type": "integer", "minimum": 0, "description": "Optional lookback window in days (omit or 0 for all time)."},
                 }
             ),
             handler=_tool_finops_leaderboard,
