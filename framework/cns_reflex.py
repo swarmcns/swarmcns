@@ -933,8 +933,17 @@ def _load_reflex_config(
         raise ReflexError("master_policy.yaml 'autopilot.reflex' section must be a YAML mapping")
     mp_rx_candidates = [src for src in (mp_reflex_top, mp_ap_reflex) if isinstance(src, dict)]
 
+    _numeric_bound_keys = (
+        "max_reflex_hops",
+        "cooldown_seconds",
+        "slot_cap",
+        "stale_claim_seconds",
+        "max_reflex_wakes_per_minute",
+    )
+
     shared_path = _find_shared_repo_config_path(root)
     shared_doc: dict[str, Any] = {}
+    shared_locked = False
     if shared_path is not None:
         try:
             shared_doc, shared_warns = _safe_load_yaml_dict(
@@ -944,17 +953,24 @@ def _load_reflex_config(
         except cs.ArtifactLockedError:
             # Control-plane repo config may inherit a non-public root storage.default_scope
             # (e.g. mount:vault); read POSIX config via cns_config.load_repo_config (matching
-            # _load_mount_scope_roots) so cleared and restricted callers enforce bounds cleanly.
+            # _load_mount_scope_roots) so cleared and restricted callers enforce numeric bounds
+            # without crashing or leaking viewer-restricted fields (e.g. intel_sender_allowlist).
             if not (shared_path.is_file() and not shared_path.is_symlink()):
                 raise
             loaded_cfg = cns_config.load_repo_config(shared_path, repo_root=root)
             shared_doc = dict(loaded_cfg) if isinstance(loaded_cfg, dict) else {}
+            shared_locked = True
 
     shared_reflex = shared_doc.get("reflex")
     if shared_reflex is not None and not isinstance(shared_reflex, dict):
-        warnings.append("Shared repo config 'reflex' section must be a mapping; ignoring")
+        if not shared_locked:
+            warnings.append("Shared repo config 'reflex' section must be a mapping; ignoring")
         shared_reflex = {}
     shared_reflex = dict(shared_reflex or {})
+    if shared_locked:
+        shared_reflex = {
+            k: v for k, v in shared_reflex.items() if k in _numeric_bound_keys
+        }
 
     local_doc: dict[str, Any] = {}
     if (root / ".cns-local").is_symlink() or (root / ".eos-local").is_symlink():
@@ -966,12 +982,16 @@ def _load_reflex_config(
             alt_dir = root / (".eos-local" if local_dir.name == ".cns-local" else ".cns-local")
             if (alt_dir / "reflex.yaml").exists():
                 local_path = alt_dir / "reflex.yaml"
-        local_doc, local_warns = _safe_load_yaml_dict(
-            local_path,
-            label=f"{local_path.parent.name}/reflex.yaml",
-            repo_root=root,
-        )
-        warnings.extend(local_warns)
+        try:
+            local_doc, local_warns = _safe_load_yaml_dict(
+                local_path,
+                label=f"{local_path.parent.name}/reflex.yaml",
+                repo_root=root,
+                viewer=viewer,
+            )
+            warnings.extend(local_warns)
+        except cs.ArtifactLockedError:
+            local_doc = {}
 
     local_nested = local_doc.get("reflex")
     if local_nested is not None and not isinstance(local_nested, dict):
@@ -988,13 +1008,7 @@ def _load_reflex_config(
     merged: dict[str, Any] = {}
     explicit_wake_rate_configured = False
     for layer in (shared_reflex, local_reflex):
-        for k in (
-            "max_reflex_hops",
-            "cooldown_seconds",
-            "slot_cap",
-            "stale_claim_seconds",
-            "max_reflex_wakes_per_minute",
-        ):
+        for k in _numeric_bound_keys:
             if k in layer and layer[k] is not None:
                 merged[k] = layer[k]
                 if k == "max_reflex_wakes_per_minute":
