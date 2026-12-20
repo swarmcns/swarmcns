@@ -44,7 +44,7 @@ Only active release lines receive security fixes and manifest updates.
 
 | Version | Supported | Notes |
 | :--- | :--- | :--- |
-| `2.6.x` | Yes | Current active release line (`v2.6.1`) |
+| `2.6.x` | Yes | Current active release line (`v2.6.2`) |
 | `2.5.x` | Yes | Security fixes backported while `2.5.x` is active |
 | `2.4.x` | No | Upgrade to `2.6.x` |
 | `<= 2.3.x` | No | Please upgrade to `2.6.x` |
