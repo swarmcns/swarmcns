@@ -885,24 +885,35 @@ def _repo_config_stat_sig(
         p = Path(path)
         return (
             "path",
-            _stat_sig(p),
-            _stat_sig(p.parent / "cns_local_streams.yaml"),
-            _stat_sig(p.parent / "eos_local_streams.yaml"),
-            _stat_sig(p.parent.parent / ".cns-local" / "cns_local_streams.yaml"),
-            _stat_sig(p.parent.parent / ".eos-local" / "cns_local_streams.yaml"),
+            _lstat_sig(p),
+            _lstat_sig(p.parent / "cns_local_streams.yaml"),
+            _lstat_sig(p.parent / "eos_local_streams.yaml"),
+            _lstat_sig(p.parent.parent / ".cns-local" / "cns_local_streams.yaml"),
+            _lstat_sig(p.parent.parent / ".cns-local" / "eos_local_streams.yaml"),
+            _lstat_sig(p.parent.parent / ".eos-local" / "cns_local_streams.yaml"),
+            _lstat_sig(p.parent.parent / ".eos-local" / "eos_local_streams.yaml"),
+            _lstat_sig(p.parent.parent / ".cns-local" / "privacy_policy.yaml"),
+            _lstat_sig(p.parent.parent / ".eos-local" / "privacy_policy.yaml"),
         )
     if repo_root is not None:
         rr = Path(repo_root)
         return (
             "root",
-            _stat_sig(rr / "cns" / "cns_repo_config.yaml"),
-            _stat_sig(rr / "eos" / "cns_repo_config.yaml"),
-            _stat_sig(rr / "eos" / "eos_repo_config.yaml"),
-            _stat_sig(rr / "framework" / "cns_repo_config.yaml"),
-            _stat_sig(rr / "cns" / "cns_local_streams.yaml"),
-            _stat_sig(rr / "eos" / "cns_local_streams.yaml"),
-            _stat_sig(rr / ".cns-local" / "cns_local_streams.yaml"),
-            _stat_sig(rr / ".eos-local" / "cns_local_streams.yaml"),
+            _lstat_sig(rr / "cns" / "cns_repo_config.yaml"),
+            _lstat_sig(rr / "eos" / "cns_repo_config.yaml"),
+            _lstat_sig(rr / "eos" / "eos_repo_config.yaml"),
+            _lstat_sig(rr / "framework" / "cns_repo_config.yaml"),
+            _lstat_sig(rr / "framework" / "eos_repo_config.yaml"),
+            _lstat_sig(rr / "cns_repo_config.yaml"),
+            _lstat_sig(rr / "cns" / "cns_local_streams.yaml"),
+            _lstat_sig(rr / "eos" / "cns_local_streams.yaml"),
+            _lstat_sig(rr / "eos" / "eos_local_streams.yaml"),
+            _lstat_sig(rr / ".cns-local" / "cns_local_streams.yaml"),
+            _lstat_sig(rr / ".cns-local" / "eos_local_streams.yaml"),
+            _lstat_sig(rr / ".eos-local" / "cns_local_streams.yaml"),
+            _lstat_sig(rr / ".eos-local" / "eos_local_streams.yaml"),
+            _lstat_sig(rr / ".cns-local" / "privacy_policy.yaml"),
+            _lstat_sig(rr / ".eos-local" / "privacy_policy.yaml"),
         )
     return ("none", None)
 
@@ -1140,42 +1151,76 @@ def _lstat_sig(path: Path) -> tuple[int, int, int, int] | None:
         return None
 
 
+def _root_sidecar_and_cfg_sig(root_path: Path, mount_id: str = "default") -> tuple[Any, ...]:
+    sc_files = ["storage_scopes_default.json"]
+    if mount_id and mount_id != "default":
+        sc_files.append(f"storage_scopes_{mount_id}.json")
+    sc_sigs: list[Any] = []
+    for ldir in (".cns-local", ".eos-local"):
+        ld_path = root_path / ldir
+        sc_sigs.append(_lstat_sig(ld_path))
+        for sc_name in sc_files:
+            sc_sigs.append(_lstat_sig(ld_path / sc_name))
+    return (_repo_config_stat_sig(None, root_path), tuple(sc_sigs))
+
+
 def _epic_scope_env_sig(
     repo_root: Path | None,
-    ep: Any,
+    ep: Any = None,
     *,
     mount_id: str = "default",
+    mount_root: Path | None = None,
+    include_all_mounts: bool = False,
 ) -> tuple[Any, ...]:
-    """Lightweight lstat signature covering sidecars, enclosing EPIC.md, and repo config."""
+    """Lightweight lstat signature covering sidecars (repo + mount roots), enclosing EPIC.md, and repo config."""
     scoped_memo = getattr(_SNAPSHOT_TLS, "cache", None)
-    ep_eos = getattr(ep, "eos", None)
+    ep_eos = getattr(ep, "eos", None) if ep is not None else None
     tls_key = (
         "epic_scope_env_sig",
         str(repo_root) if repo_root is not None else "",
         str(ep_eos) if ep_eos is not None else "",
         str(mount_id or "default"),
+        str(mount_root) if mount_root is not None else "",
+        bool(include_all_mounts),
     )
     if scoped_memo is not None and tls_key in scoped_memo:
         return scoped_memo[tls_key]
     epic_md_sig = _lstat_sig(ep_eos / "EPIC.md") if ep_eos is not None else None
-    if repo_root is None:
+    if repo_root is None and mount_root is None:
         sig_out: tuple[Any, ...] = (epic_md_sig,)
     else:
-        rr = Path(repo_root)
-        sc_files = ["storage_scopes_default.json"]
-        if mount_id and mount_id != "default":
-            sc_files.append(f"storage_scopes_{mount_id}.json")
-        sc_sigs: list[Any] = []
-        for ldir in (".cns-local", ".eos-local"):
-            ld_path = rr / ldir
-            sc_sigs.append(_lstat_sig(ld_path))
-            for sc_name in sc_files:
-                sc_sigs.append(_lstat_sig(ld_path / sc_name))
-        sig_out = (
-            epic_md_sig,
-            _repo_config_stat_sig(None, rr),
-            tuple(sc_sigs),
-        )
+        parts: list[Any] = [epic_md_sig]
+        seen_roots: set[tuple[str, str]] = set()
+        if repo_root is not None:
+            rr = Path(repo_root)
+            r_key = (str(rr), str(mount_id or "default"))
+            seen_roots.add(r_key)
+            parts.append(_root_sidecar_and_cfg_sig(rr, mount_id=mount_id))
+        if mount_root is not None:
+            mr = Path(mount_root)
+            m_key = (str(mr), str(mount_id or "default"))
+            if m_key not in seen_roots:
+                seen_roots.add(m_key)
+                parts.append(_root_sidecar_and_cfg_sig(mr, mount_id=mount_id))
+        if include_all_mounts and repo_root is not None:
+            try:
+                cs = _storage_spi()
+                reg = cs.StoreRegistry.for_repo(Path(repo_root))
+                for mid in sorted(reg.list_mounts()):
+                    if mid == cs.DEFAULT_MOUNT:
+                        continue
+                    prov = reg.get_provider(mid)
+                    if not prov.capabilities().posix_path_backed:
+                        continue
+                    m_root = getattr(prov, "mount_root", None) or getattr(prov, "repo_root", None)
+                    if m_root is not None:
+                        mk = (str(m_root), str(mid))
+                        if mk not in seen_roots:
+                            seen_roots.add(mk)
+                            parts.append((mid, _root_sidecar_and_cfg_sig(Path(m_root), mount_id=mid)))
+            except Exception:  # noqa: BLE001 — fail closed by marking unreadable mount config in sig
+                parts.append(("mount_probe_err", True))
+        sig_out = tuple(parts)
     if scoped_memo is not None:
         scoped_memo[tls_key] = sig_out
     return sig_out
@@ -1525,17 +1570,19 @@ def _safe_read_text_impl(
     cs = _storage_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
     is_ref = isinstance(path, cs.ObjRef)
-    sig = _stat_sig(path) if (not is_ref and store is None) else None
+    sig = _lstat_sig(Path(path)) if (not is_ref and store is None) else None
     viewer_cache_key: tuple[Any, ...] | None = None
     if sig is not None and not skip_cache:
         eff_cache_root = _effective_root_for_path(Path(path), repo_root)
         viewer_scope_key = _viewer_cache_scope_key(eff_cache_root, eff_viewer)
+        env_sig = _epic_scope_env_sig(eff_cache_root, include_all_mounts=True)
         viewer_cache_key = (
             viewer_scope_key,
             str(Path(path).resolve()),
             max_bytes,
             strict_utf8,
             sig,
+            env_sig,
         )
         with _STREAM_CACHE_LOCK:
             hit = _TEXT_CACHE.get(viewer_cache_key)
@@ -1999,10 +2046,11 @@ def _build_spec_doc_cached(
     cs = _storage_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
     is_ref = isinstance(p, cs.ObjRef)
-    sig = _stat_sig(p) if (not is_ref and store is None) else None
+    sig = _lstat_sig(Path(p)) if (not is_ref and store is None) else None
     key_base = p.uri if is_ref else str(Path(p).resolve())
     viewer_scope_key = _viewer_cache_scope_key(repo_root, eff_viewer, ref=p if is_ref else None)
-    viewer_cache_key = (viewer_scope_key, key_base, sig)
+    spec_env_sig = _epic_scope_env_sig(repo_root, include_all_mounts=True) if sig is not None else None
+    viewer_cache_key = (viewer_scope_key, key_base, sig, spec_env_sig)
     cached_doc: dict[str, Any] | None = None
     if sig is not None:
         with _STREAM_CACHE_LOCK:
@@ -2207,7 +2255,17 @@ def _load_cards_cached(
 
     viewer_scope_key = _viewer_cache_scope_key(ep_repo_root, eff_viewer)
     eff_mount_id = str(getattr(pre_store, "mount_id", None) or cs.DEFAULT_MOUNT)
-    env_sig = _epic_scope_env_sig(eff_rr_res or ep_repo_root, ep, mount_id=eff_mount_id)
+    eff_mount_root = (
+        getattr(pre_store, "mount_root", None) or getattr(pre_store, "repo_root", None)
+        if pre_store is not None
+        else None
+    )
+    env_sig = _epic_scope_env_sig(
+        eff_rr_res or ep_repo_root,
+        ep,
+        mount_id=eff_mount_id,
+        mount_root=eff_mount_root,
+    )
     fast_store: Any = None
     fast_backend: str = ""
     fast_mount: str = ""
@@ -2327,6 +2385,7 @@ def _load_decisions_cached(
     ep_repo_root = getattr(ep, "repo_root", None)
     eff_rr_res: Path | None = None
     eff_mount_id = cs.DEFAULT_MOUNT
+    eff_mount_root: Path | None = None
     if eff_store is None:
         try:
             eff_rr = ep_repo_root
@@ -2342,6 +2401,7 @@ def _load_decisions_cached(
                     cand_ref = pre_reg.to_ref(ep.eos / "DECISIONS.md", repo_root=eff_rr_res, for_write=False)
                     pre_store = pre_reg.get_provider(cand_ref.mount)
                 eff_mount_id = str(getattr(pre_store, "mount_id", None) or cs.DEFAULT_MOUNT)
+                eff_mount_root = getattr(pre_store, "mount_root", None) or getattr(pre_store, "repo_root", None)
                 if not pre_store.capabilities().posix_path_backed:
                     eff_store = pre_store
         except Exception:  # noqa: BLE001 — fall back to standard load_decisions on non-standard roots
@@ -2360,7 +2420,12 @@ def _load_decisions_cached(
             return epic_mod.load_decisions(ep)
     sig = _lstat_sig(dec_path)
     viewer_scope_key = _viewer_cache_scope_key(ep_repo_root, eff_viewer)
-    env_sig = _epic_scope_env_sig(eff_rr_res or ep_repo_root, ep, mount_id=eff_mount_id)
+    env_sig = _epic_scope_env_sig(
+        eff_rr_res or ep_repo_root,
+        ep,
+        mount_id=eff_mount_id,
+        mount_root=eff_mount_root,
+    )
     viewer_dec_key = (viewer_scope_key, str(dec_path.resolve()), sig, env_sig)
     if sig is not None:
         with _STREAM_CACHE_LOCK:
@@ -4492,13 +4557,8 @@ def _collect_repo_snapshot_impl(
     except Exception:  # noqa: BLE001 — fail closed on symlink/corrupt sidecar
         snapshot_sidecar_failed = True
     sidecar_sig = (
-        (
-            snapshot_sidecar_failed,
-            _stat_sig(root / ".cns-local" / "storage_scopes_default.json"),
-            _stat_sig(root / ".eos-local" / "storage_scopes_default.json"),
-        )
-        if (snapshot_sidecar_failed or snapshot_sidecar_map)
-        else (False, None, None)
+        snapshot_sidecar_failed,
+        _epic_scope_env_sig(root, include_all_mounts=True),
     )
     team_cfg = cns_config.load_team_config(repo_full_cfg)
     local_identity = cns_config.resolve_local_identity(root, repo_full_cfg)

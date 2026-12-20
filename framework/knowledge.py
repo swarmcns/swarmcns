@@ -1383,7 +1383,13 @@ def _compute_provenance_coverage_impl(
 
         kept_decisions: list[tuple[Any, str, str, bool]] = []
         dec_path = ep.eos / "DECISIONS.md"
-        dec_rel = ep.display(dec_path) if dec_path.exists() else f"{ep_rel}/DECISIONS.md"
+        if dec_path.exists():
+            try:
+                dec_rel = Path(os.path.realpath(str(dec_path))).relative_to(real_root).as_posix()
+            except ValueError:
+                dec_rel = f"{ep_rel}/_cns/DECISIONS.md"
+        else:
+            dec_rel = f"{ep_rel}/_cns/DECISIONS.md"
         for dec in raw_decisions:
             dec_meta = _extract_decision_meta(dec)
             dec_vis_raw = dec_meta["visibility"]
