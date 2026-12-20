@@ -622,6 +622,11 @@ def _compute_knowledge_coverage(
     load_decs_fn = None
     if epic_mod is not None:
         def _reuse_cards(ep_obj: Any, *, viewer: Any = None) -> tuple[dict[str, Any], list[str]]:
+            sc = getattr(_SNAPSHOT_TLS, "cache", None)
+            if sc is not None:
+                hit = sc.get(("load_cards", _snapshot_epic_key(ep_obj), _snapshot_viewer_key(viewer)))
+                if hit is not None:
+                    return dict(hit[0]), list(hit[1])
             cards_map, errs, _extras = _load_cards_cached(ep_obj, epic_mod, viewer=viewer)
             return cards_map, errs
 
@@ -918,8 +923,12 @@ def _global_master_policy_sigs() -> tuple[Any, ...]:
 
 def _ancestor_epic_md_sigs(target_path: Path, stop_root: Path | None) -> tuple[Any, ...]:
     """Walk from ``target_path.parent`` up to ``stop_root`` recording enclosing ``EPIC.md`` lstat sigs."""
-    stop_real = os.path.realpath(str(stop_root)) if stop_root is not None else ""
+    scoped_memo = getattr(_SNAPSHOT_TLS, "cache", None)
     cur = target_path.parent
+    memo_key = ("ancestor_epic_md_sigs", str(cur), str(stop_root) if stop_root is not None else "")
+    if scoped_memo is not None and memo_key in scoped_memo:
+        return scoped_memo[memo_key]
+    stop_real = os.path.realpath(str(stop_root)) if stop_root is not None else ""
     sigs: list[Any] = []
     for _ in range(12):
         sigs.append((
@@ -934,7 +943,10 @@ def _ancestor_epic_md_sigs(target_path: Path, stop_root: Path | None) -> tuple[A
         if parent == cur:
             break
         cur = parent
-    return tuple(sigs)
+    out = tuple(sigs)
+    if scoped_memo is not None:
+        scoped_memo[memo_key] = out
+    return out
 
 
 def _repo_config_stat_sig(
@@ -981,14 +993,53 @@ def _repo_config_stat_sig(
     return ("none", global_sig)
 
 
+def _snapshot_viewer_key(viewer: Any) -> tuple[Any, ...]:
+    cs = _storage_spi()
+    eff = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    return (
+        str(getattr(eff, "viewer_clearance_hash", "")),
+        tuple(sorted(str(s) for s in (getattr(eff, "visible", ()) or ()))),
+        bool(getattr(eff, "is_static_export", False)),
+    )
+
+
+def _snapshot_epic_key(ep: Any) -> tuple[str, str, str, str]:
+    return (
+        str(getattr(ep, "root", "")),
+        str(getattr(ep, "work", "")),
+        str(getattr(ep, "eos", "")),
+        str(getattr(ep, "repo_root", "") or ""),
+    )
+
+
+def _snapshot_record_loaded_cards(
+    local_cache: dict[Any, Any],
+    ep: Any,
+    viewer_key: tuple[Any, ...],
+    cards: dict[str, Any],
+    errors: list[str],
+) -> None:
+    ep_key = ("load_cards", _snapshot_epic_key(ep), viewer_key)
+    local_cache[ep_key] = (dict(cards), list(errors))
+    for card in cards.values():
+        c_path = getattr(card, "path", None)
+        if c_path is None:
+            continue
+        p_raw = str(c_path)
+        local_cache[("parse_card", p_raw, viewer_key)] = card
+        p_abs = os.path.abspath(p_raw)
+        if p_abs != p_raw:
+            local_cache[("parse_card", p_abs, viewer_key)] = card
+
+
 @contextlib.contextmanager
 def _snapshot_scoped_caches(
     epic_mod: Any,
 ) -> Iterator[None]:
-    """Memoize repeated read-only config/module/root/mandate lookups within one snapshot pass.
+    """Memoize repeated read-only config/module/root/mandate/epic/card lookups within one snapshot pass.
 
     Thread-safe via ``threading.local()``: concurrent threads keep isolated
-    caches, disk-backed lookups validate ``_stat_sig`` on every hit, and zero
+    caches, disk-backed config lookups validate ``_stat_sig`` on every hit, and zero
     cross-call state survives after exiting the context manager.
     """
     global _SNAPSHOT_PATCH_DEPTH
@@ -1129,6 +1180,62 @@ def _snapshot_scoped_caches(
                     return res
 
                 epic_mod.find_repo_root = _cached_find_repo_root
+
+            if getattr(getattr(epic_mod, "parse_card", None), "__module__", "") in ("epic", "framework.epic"):
+                orig_parse_card = epic_mod.parse_card
+                _SNAPSHOT_PATCH_ORIGS[(epic_mod, "parse_card")] = orig_parse_card
+
+                def _cached_parse_card(
+                    path: Path,
+                    *,
+                    store: Any = None,
+                    viewer: Any = None,
+                    ref: Any = None,
+                ) -> Any:
+                    c = getattr(_SNAPSHOT_TLS, "cache", None)
+                    if c is None or store is not None or ref is not None:
+                        return orig_parse_card(path, store=store, viewer=viewer, ref=ref)
+                    vkey = _snapshot_viewer_key(viewer)
+                    p_raw = str(path)
+                    k_raw = ("parse_card", p_raw, vkey)
+                    if k_raw in c:
+                        return c[k_raw]
+                    p_abs = os.path.abspath(p_raw)
+                    k_abs = ("parse_card", p_abs, vkey)
+                    if p_abs != p_raw and k_abs in c:
+                        return c[k_abs]
+                    res = orig_parse_card(path, store=store, viewer=viewer, ref=ref)
+                    c[k_raw] = res
+                    if p_abs != p_raw:
+                        c[k_abs] = res
+                    return res
+
+                epic_mod.parse_card = _cached_parse_card
+
+            if getattr(getattr(epic_mod, "load_cards", None), "__module__", "") in ("epic", "framework.epic"):
+                orig_load_cards = epic_mod.load_cards
+                _SNAPSHOT_PATCH_ORIGS[(epic_mod, "load_cards")] = orig_load_cards
+
+                def _cached_load_cards(
+                    ep: Any,
+                    *,
+                    store: Any = None,
+                    viewer: Any = None,
+                    prefix: str | None = None,
+                ) -> tuple[dict[str, Any], list[str]]:
+                    c = getattr(_SNAPSHOT_TLS, "cache", None)
+                    if c is None or store is not None or prefix is not None:
+                        return orig_load_cards(ep, store=store, viewer=viewer, prefix=prefix)
+                    vkey = _snapshot_viewer_key(viewer)
+                    ep_key = ("load_cards", _snapshot_epic_key(ep), vkey)
+                    hit = c.get(ep_key)
+                    if hit is not None:
+                        return dict(hit[0]), list(hit[1])
+                    cards_res, errs_res = orig_load_cards(ep, store=store, viewer=viewer, prefix=prefix)
+                    _snapshot_record_loaded_cards(c, ep, vkey, cards_res, errs_res)
+                    return dict(cards_res), list(errs_res)
+
+                epic_mod.load_cards = _cached_load_cards
 
             if _eos_mandates is not None:
                 if getattr(getattr(_eos_mandates, "_resolve_primary_root", None), "__module__", "") == "cns_mandates":
@@ -2262,7 +2369,14 @@ def _load_cards_cached(
                 eff_rr = epic_mod.find_repo_root(ep.root)
             if eff_rr is not None:
                 eff_rr_res = Path(eff_rr).expanduser().resolve()
-                pre_reg = cs.StoreRegistry.for_repo(eff_rr_res)
+                _sc_reg = getattr(_SNAPSHOT_TLS, "cache", None)
+                _reg_key = ("store_registry", str(eff_rr_res))
+                if _sc_reg is not None and _reg_key in _sc_reg:
+                    pre_reg = _sc_reg[_reg_key]
+                else:
+                    pre_reg = cs.StoreRegistry.for_repo(eff_rr_res)
+                    if _sc_reg is not None:
+                        _sc_reg[_reg_key] = pre_reg
                 pre_mounts = list(pre_reg.list_mounts())
                 if len(pre_mounts) == 1 and pre_mounts[0] == cs.DEFAULT_MOUNT:
                     pre_store = pre_reg.get_provider(cs.DEFAULT_MOUNT)
@@ -2275,10 +2389,12 @@ def _load_cards_cached(
         except Exception:  # noqa: BLE001 — fall back to per-card resolution on non-standard roots
             pre_store = None
             pre_caps = None
+    _lc_fn = _SNAPSHOT_PATCH_ORIGS.get((epic_mod, "load_cards"), getattr(epic_mod, "load_cards", None))
+    _pc_fn = _SNAPSHOT_PATCH_ORIGS.get((epic_mod, "parse_card"), getattr(epic_mod, "parse_card", None))
     can_cache = (
         eff_store is None
-        and getattr(getattr(epic_mod, "load_cards", None), "__module__", "") in ("epic", "framework.epic")
-        and getattr(getattr(epic_mod, "parse_card", None), "__module__", "") in ("epic", "framework.epic")
+        and getattr(_lc_fn, "__module__", "") in ("epic", "framework.epic")
+        and getattr(_pc_fn, "__module__", "") in ("epic", "framework.epic")
     )
     extras: dict[str, tuple[list[dict[str, Any]], list[dict[str, str]], str]] = {}
     if not can_cache:
@@ -2442,6 +2558,15 @@ def _load_cards_cached(
         )
     else:
         sorted_cards = dict(sorted(cards.items(), key=lambda kv: epic_mod.card_sort_key(kv[0], kv[1].stage)))
+    snap_cache = getattr(_SNAPSHOT_TLS, "cache", None)
+    if snap_cache is not None and eff_store is None:
+        _snapshot_record_loaded_cards(
+            snap_cache,
+            ep,
+            _snapshot_viewer_key(eff_viewer),
+            sorted_cards,
+            errors,
+        )
     return sorted_cards, errors, extras
 
 
@@ -2466,7 +2591,14 @@ def _load_decisions_cached(
                 eff_rr = epic_mod.find_repo_root(ep.root)
             if eff_rr is not None:
                 eff_rr_res = Path(eff_rr).expanduser().resolve()
-                pre_reg = cs.StoreRegistry.for_repo(eff_rr_res)
+                _sc_reg = getattr(_SNAPSHOT_TLS, "cache", None)
+                _reg_key = ("store_registry", str(eff_rr_res))
+                if _sc_reg is not None and _reg_key in _sc_reg:
+                    pre_reg = _sc_reg[_reg_key]
+                else:
+                    pre_reg = cs.StoreRegistry.for_repo(eff_rr_res)
+                    if _sc_reg is not None:
+                        _sc_reg[_reg_key] = pre_reg
                 pre_mounts = list(pre_reg.list_mounts())
                 if len(pre_mounts) == 1 and pre_mounts[0] == cs.DEFAULT_MOUNT:
                     pre_store = pre_reg.get_provider(cs.DEFAULT_MOUNT)
@@ -3123,6 +3255,17 @@ def collect_private_board_scope(
 
     cs = _storage_spi()
     root = Path(repo_root).expanduser().resolve()
+    _sc = getattr(_SNAPSHOT_TLS, "cache", None)
+    _sc_key = (
+        "private_board_scope",
+        str(root),
+        str(config_path) if config_path is not None else "",
+        str(extra_streams_path) if extra_streams_path is not None else "",
+        None if viewer is None else _snapshot_viewer_key(viewer),
+    )
+    if _sc is not None and _sc_key in _sc:
+        _hit = _sc[_sc_key]
+        return {k: (set(v) if isinstance(v, set) else v) for k, v in _hit.items()}
     viewer_is_static = bool(getattr(viewer, "is_static_export", False)) if viewer is not None else False
     viewer_sees_core = bool(
         viewer is not None
@@ -3643,7 +3786,7 @@ def collect_private_board_scope(
         if token_alts
         else None
     )
-    return {
+    _res_scope = {
         "priv_epic_names": priv_epic_names,
         "priv_card_uids": priv_card_uids,
         "priv_card_ids": priv_card_ids,
@@ -3652,6 +3795,9 @@ def collect_private_board_scope(
         "token_re": token_re,
         "fail_closed": fail_closed,
     }
+    if _sc is not None:
+        _sc[_sc_key] = {k: (set(v) if isinstance(v, set) else v) for k, v in _res_scope.items()}
+    return _res_scope
 
 
 def _path_matches_private_scope(raw_path: Any, scope: dict[str, Any]) -> bool:

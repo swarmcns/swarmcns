@@ -2702,7 +2702,10 @@ def build_next_batch_audit(
         moved_follow_fn = getattr(em, "moved_follow", None)
         if callable(moved_follow_fn):
             try:
-                follow_map = moved_follow_fn(ep, cards)
+                try:
+                    follow_map = moved_follow_fn(ep, cards, viewer=eff_viewer)
+                except TypeError:
+                    follow_map = moved_follow_fn(ep, cards)
             except Exception:
                 follow_map = None
 
