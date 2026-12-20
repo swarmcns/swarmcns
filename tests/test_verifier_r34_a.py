@@ -305,8 +305,21 @@ def test_r34_1_part2_cns_site_isolated_stream_and_no_epic_widening(tmp_path: Pat
     import inspect
 
     site_src = inspect.getsource(cns_site.create_live_server)
-    assert "st_is_iso = cns_privacy._is_isolated_visibility(st_vis)" in site_src
-    assert "st_scope = _site_storage_git._clamp_boundary_scope(st_scope, st_vis)" in site_src
+    assert "st_scope = _effective_stream_entry_scope(st_entry)" in site_src
+    assert "doc_eff_scope = _site_storage_git._clamp_boundary_scope(doc_eff_scope, st_scope)" in site_src
+    assert cns_site._effective_stream_entry_scope({"visibility": "mount:vault"}) == "mount:vault"
+    assert cns_site._effective_stream_entry_scope(
+        {"visibility": "mount:vault", "scope_id": "mount:other"}
+    ) == cns_storage_git._SCOPE_CONFLICT
+    assert cns_site._effective_stream_entry_scope(
+        {"visibility": "mount:vault", "private": True}
+    ) == cns_storage_git._SCOPE_CONFLICT
+    assert cns_site._clamp_meta_explicit_scope(
+        {"visibility": "mount:vault", "scope_id": "mount:vault"}
+    ) == "mount:vault"
+    assert cns_site._clamp_meta_explicit_scope(
+        {"visibility": "mount:alpha", "scope_id": "mount:beta"}
+    ) == cns_storage_git._SCOPE_CONFLICT
 
     # Conflicting stream fails closed to _SCOPE_CONFLICT in _resolve_epic_stream_scope
     repo_c, ep_c, _, _, _ = _make_iso_repo(

@@ -442,24 +442,27 @@ def _derive_coverage_scope(
     vis_is_true = visibility is True
     vis = "private" if vis_is_true else str(visibility or "").strip().lower()
     raw = str(explicit_scope or "").strip()
-    if raw == conflict or vis == conflict or parent_scope == conflict:
+    raw_low = raw if raw == conflict else raw.lower()
+    parent_clean = str(parent_scope or "").strip() if parent_scope is not None else ""
+    parent_low = parent_clean if parent_clean == conflict else parent_clean.lower()
+    if raw_low == conflict or vis == conflict or parent_low == conflict:
         return conflict
     vis_is_lp = vis_is_true or vis in ("private", "local_private", "internal", "true", "yes", "1")
     vis_is_iso = vis.startswith(("mount:", "tenant:", "stream:"))
     vis_is_unknown = bool(vis) and not vis_is_lp and not vis_is_iso and vis not in ("public", "repo_private", "tracked")
     lp = bool(is_local_private or vis_is_lp or vis_is_unknown)
     scope = "public"
-    if raw:
-        scope = cs_git._clamp_boundary_scope(scope, _norm_scope_preserving_conflict(raw, cs_git))
+    if raw_low:
+        scope = cs_git._clamp_boundary_scope(scope, _norm_scope_preserving_conflict(raw_low, cs_git))
     if vis_is_iso:
         scope = cs_git._clamp_boundary_scope(scope, _norm_scope_preserving_conflict(vis, cs_git))
     elif vis in ("repo_private", "tracked"):
         scope = cs_git._clamp_boundary_scope(scope, "repo_private")
     if lp:
         scope = cs_git._clamp_boundary_scope(scope, "local_private")
-    if parent_scope and parent_scope != "public":
+    if parent_low and parent_low != "public":
         scope = cs_git._clamp_boundary_scope(
-            _norm_scope_preserving_conflict(parent_scope, cs_git), scope
+            _norm_scope_preserving_conflict(parent_low, cs_git), scope
         )
     return scope
 
@@ -470,8 +473,10 @@ def _sidecar_scope_lookup(sidecar_scope_map: Mapping[str, str] | None, rel_posix
         return None
     cs_git = _import_cns_storage_git()
 
+    if not isinstance(rel_posix, str) or not rel_posix.strip() or "\x00" in rel_posix:
+        return cs_git._SCOPE_CONFLICT
     norm = rel_posix.replace("\\", "/").strip("/")
-    if not norm or ".." in norm.split("/"):
+    if not norm or any(seg in ("", ".", "..") for seg in norm.split("/")):
         return cs_git._SCOPE_CONFLICT
     hit = sidecar_scope_map.get(norm)
     alt: str | None = None
@@ -1126,11 +1131,11 @@ def compute_provenance_coverage(
                     else decoded
                 )
                 for k, v in raw_entries.items():
-                    if not isinstance(k, str) or not k.strip():
+                    if not isinstance(k, str) or not k.strip() or "\x00" in k:
                         sidecar_ok = False
                         break
                     norm_k = k.replace("\\", "/").strip("/")
-                    if not norm_k or ".." in norm_k.split("/"):
+                    if not norm_k or any(seg in ("", ".", "..") for seg in norm_k.split("/")):
                         sidecar_ok = False
                         break
                     norm_v = _norm_scope_preserving_conflict(v, _cs_git_sc)
@@ -1270,10 +1275,15 @@ def compute_provenance_coverage(
                     is_local_private=c_explicit_lp,
                     parent_scope=ep_scope,
                 )
-                if c_meta_scope and c_explicit_scope and str(c_meta_scope).strip() != str(c_explicit_scope).strip():
-                    c_scope = cs_git_cov._clamp_boundary_scope(
-                        c_scope, _norm_scope_preserving_conflict(str(c_meta_scope).strip(), cs_git_cov)
-                    )
+                if c_meta_scope and c_explicit_scope:
+                    c_meta_raw = str(c_meta_scope).strip()
+                    c_exp_raw = str(c_explicit_scope).strip()
+                    c_meta_low = c_meta_raw if c_meta_raw == cs_git_cov._SCOPE_CONFLICT else c_meta_raw.lower()
+                    c_exp_low = c_exp_raw if c_exp_raw == cs_git_cov._SCOPE_CONFLICT else c_exp_raw.lower()
+                    if c_meta_low != c_exp_low:
+                        c_scope = cs_git_cov._clamp_boundary_scope(
+                            c_scope, _norm_scope_preserving_conflict(c_meta_low, cs_git_cov)
+                        )
                 if c_sidecar:
                     c_scope = cs_git_cov._clamp_boundary_scope(
                         c_scope, _norm_scope_preserving_conflict(c_sidecar, cs_git_cov)

@@ -253,7 +253,7 @@ def test_p1_r22_2_duplicate_decision_fields_monotonic(tmp_path: Path) -> None:
         "- **Visibility:** public\n"
         "- **Visibility:** local_private\n"
         "- **Decision:** DEC_DUP_VIS_48\n"
-        "\n## D-20261219-49 — Duplicate Conflicting Mounts Clamp To Local Private\n\n"
+        "\n## D-20261219-49 — Duplicate Conflicting Mounts Clamp To Scope Conflict\n\n"
         "- **Date/Time (ET):** 2026-12-19 11:49 AM ET\n"
         "- **By:** reviewer\n"
         "- **Scope ID:** mount:vault\n"
@@ -262,8 +262,9 @@ def test_p1_r22_2_duplicate_decision_fields_monotonic(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    lp_ids = ("D-20261219-45", "D-20261219-46", "D-20261219-48", "D-20261219-49")
+    lp_ids = ("D-20261219-45", "D-20261219-46", "D-20261219-48")
     mnt_ids = ("D-20261219-47",)
+    conflict_ids = ("D-20261219-49",)
 
     # Unit check on fallback (dec.text == "") with bulleted scalar continuation.
     fake_dec = SimpleNamespace(text="", fields={"Scope ID": "  - mount:vault", "Stream": "  - local-stream"}, full={})
@@ -278,7 +279,7 @@ def test_p1_r22_2_duplicate_decision_fields_monotonic(tmp_path: Path) -> None:
     dump_cov_pub = json.dumps(
         knowledge.compute_provenance_coverage(repo, viewer=cns_storage.ViewerContext.public_only())
     )
-    for did in (*lp_ids, *mnt_ids):
+    for did in (*lp_ids, *mnt_ids, *conflict_ids):
         assert did not in dump_snap_pub, did
         assert did not in dump_cov_pub, did
 
@@ -289,7 +290,7 @@ def test_p1_r22_2_duplicate_decision_fields_monotonic(tmp_path: Path) -> None:
     for did in lp_ids:
         assert did in dump_snap_lp, did
         assert did in dump_cov_lp, did
-    for did in mnt_ids:
+    for did in (*mnt_ids, *conflict_ids):
         assert did not in dump_snap_lp, did
         assert did not in dump_cov_lp, did
 
@@ -300,9 +301,20 @@ def test_p1_r22_2_duplicate_decision_fields_monotonic(tmp_path: Path) -> None:
     for did in mnt_ids:
         assert did in dump_snap_mnt, did
         assert did in dump_cov_mnt, did
-    for did in lp_ids:
+    for did in (*lp_ids, *conflict_ids):
         assert did not in dump_snap_mnt, did
         assert did not in dump_cov_mnt, did
+
+    dump_snap_all = json.dumps(_snap_json(repo, "public,repo_private,local_private,mount:vault,mount:vault_b"))
+    dump_cov_all = json.dumps(
+        knowledge.compute_provenance_coverage(
+            repo,
+            viewer=_viewer(["public", "repo_private", "local_private", "mount:vault", "mount:vault_b"]),
+        )
+    )
+    for did in conflict_ids:
+        assert did not in dump_snap_all, did
+        assert did not in dump_cov_all, did
 
 
 def test_p1_r22_2_nested_and_configured_stream_bare_dir_sidecars_board_isolated(tmp_path: Path) -> None:
