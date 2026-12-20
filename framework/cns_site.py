@@ -2093,7 +2093,7 @@ def build_site(
             for s in (snapshot.get("streams") or [])
             if isinstance(s, dict)
             and (
-                bool(s.get("private"))
+                _meta_flag_truthy(s.get("private"))
                 or str(s.get("visibility") or "").strip().lower() in ("private", "local_private", "repo_private", "tracked")
             )
         )
@@ -2102,7 +2102,7 @@ def build_site(
             for it in (snapshot.get("items") or [])
             if isinstance(it, dict)
             and (
-                bool(it.get("private"))
+                _meta_flag_truthy(it.get("private"))
                 or str(it.get("visibility") or "").strip().lower() in ("private", "local_private", "repo_private", "tracked")
             )
         )
@@ -2497,7 +2497,7 @@ def export_public_progress(
     snapshot = _sanitize_module_snapshots_for_privacy(snapshot, exclude_private=True)
 
     raw_streams = snapshot.get("streams") if isinstance(snapshot.get("streams"), list) else []
-    repo_vis = "private" if bool((snapshot.get("meta") or {}).get("private")) else "public"
+    repo_vis = "private" if _meta_flag_truthy((snapshot.get("meta") or {}).get("private")) else "public"
     excluded_stream_ids: set[str] = set()
     for s in raw_streams:
         if not isinstance(s, dict):
@@ -2505,7 +2505,7 @@ def export_public_progress(
         sid = str(s.get("id") or "").strip()
         cat = str(s.get("category") or "").strip().lower()
         s_raw_vis = str(s.get("visibility") or "").strip().lower()
-        if s.get("private") or s_raw_vis in ("private", "local_private"):
+        if _meta_flag_truthy(s.get("private")) or s_raw_vis in ("private", "local_private"):
             s_vis = "private"
         elif s_raw_vis in ("repo_private", "tracked"):
             s_vis = "repo_private"
@@ -2528,7 +2528,7 @@ def export_public_progress(
         sid = str(ep.get("stream_id") or "").strip()
         cat = str(ep.get("category") or "").strip().lower()
         ep_raw_vis = str(ep.get("visibility") or "").strip().lower()
-        if ep.get("private") or sid in excluded_stream_ids or ep_raw_vis in ("private", "local_private"):
+        if _meta_flag_truthy(ep.get("private")) or sid in excluded_stream_ids or ep_raw_vis in ("private", "local_private"):
             ep_vis = "private"
         elif ep_raw_vis in ("repo_private", "tracked"):
             ep_vis = "repo_private"
@@ -2566,7 +2566,7 @@ def export_public_progress(
         raw_item_path = str(item.get("path") or "").strip()
         if raw_item_path:
             item_disk_private = _is_private_visibility_card_file(Path(raw_item_path), include_repo_private=True)
-        is_item_private = bool(item.get("private")) or raw_vis in ("private", "local_private") or item_disk_private
+        is_item_private = _meta_flag_truthy(item.get("private")) or raw_vis in ("private", "local_private") or item_disk_private
         is_repo_private = raw_vis in ("repo_private", "tracked")
         if is_item_private or ep_id in excluded_epic_ids or sid in excluded_stream_ids:
             item_vis = "private"
@@ -2977,6 +2977,7 @@ def _clamp_meta_explicit_scope(
     *,
     extra_scope: str | None = None,
     explicit_private: bool = False,
+    include_private_key: bool = True,
 ) -> str:
     """Strictly clamp all explicit scope, visibility, and private flags on ``meta``.
 
@@ -3025,7 +3026,7 @@ def _clamp_meta_explicit_scope(
             eff = _cs_git_m._clamp_boundary_scope(eff, vis_scope)
         stream_raw = str(meta.get("stream") or "").strip().lower()
         if (
-            _meta_flag_truthy(meta.get("private"))
+            (include_private_key and _meta_flag_truthy(meta.get("private")))
             or _meta_flag_truthy(meta.get("is_private"))
             or _meta_flag_truthy(meta.get("local_private"))
             or stream_raw == "private"
@@ -3624,7 +3625,7 @@ def _collect_autopilot_scope_index(
     if restrict_local_dotdirs:
         priv_epics.update(cns_control._find_configured_private_epic_names(resolved_root))
         for st in cfg_streams:
-            if not bool(st.get("private", False)):
+            if not _meta_flag_truthy(st.get("private", False)):
                 continue
             for rp in cns_privacy._stream_paths(st, resolved_root):
                 _add_rel(str(rp))
@@ -4128,6 +4129,7 @@ def _filter_reflex_status_for_viewer(
                     viewer=viewer,
                     check_is_private_flag=check_is_private_flag,
                     isolated_anchors=isolated_anchors,
+                    include_private_key=False,
                 )
                 or _tok_blocked(tk)
                 or _tok_blocked(hk)
@@ -4209,6 +4211,7 @@ def _filter_reflex_status_for_viewer(
                 viewer=viewer,
                 check_is_private_flag=check_is_private_flag,
                 isolated_anchors=isolated_anchors,
+                include_private_key=False,
             )
         ]
         if len(clean_rules) != len(raw_rules) and isinstance(out.get("config"), dict):
@@ -4328,6 +4331,7 @@ def _is_autopilot_record_private(
     viewer: Any = None,
     check_is_private_flag: bool | None = None,
     isolated_anchors: tuple[set[str], list[str], set[str], set[str]] | None = None,
+    include_private_key: bool = True,
 ) -> bool:
     import cns_storage_git as _cs_git  # noqa: PLC0415
 
@@ -4364,8 +4368,15 @@ def _is_autopilot_record_private(
                 return True
         elif raw_rec_vis is not None and not isinstance(raw_rec_vis, (bool, str)):
             return True
-        norm_rs = _clamp_meta_explicit_scope(rec)
+        norm_rs = _clamp_meta_explicit_scope(rec, include_private_key=include_private_key)
         if norm_rs == _SCOPE_CONFLICT:
+            return True
+        if norm_rs == "local_private" and _record_has_isolated_visible_anchor(
+            rec,
+            viewer=viewer,
+            norm_rec_scope=None,
+            isolated_anchors=isolated_anchors,
+        ):
             return True
         if viewer is None:
             if norm_rs != "public":
@@ -4453,10 +4464,11 @@ def _is_autopilot_record_private(
     if isinstance(meta, Mapping):
         meta_to_check = dict(meta)
         if parent_has_iso_anchor and not eff_check_priv:
-            meta_to_check.pop("is_private", None)
-            meta_to_check.pop("private", None)
-            if str(meta_to_check.get("visibility") or "").strip().lower() in ("private", "local_private"):
-                meta_to_check.pop("visibility", None)
+            meta_has_scope = bool(str(meta_to_check.get("scope_id") or "").strip())
+            meta_has_lp = _meta_flag_truthy(meta_to_check.get("local_private"))
+            if not meta_has_scope and not meta_has_lp:
+                meta_to_check.pop("is_private", None)
+                meta_to_check.pop("private", None)
         if _is_autopilot_record_private(
             meta_to_check,
             private_epic_names,
@@ -4466,6 +4478,7 @@ def _is_autopilot_record_private(
             viewer=viewer,
             check_is_private_flag=eff_check_priv,
             isolated_anchors=isolated_anchors,
+            include_private_key=include_private_key,
         ):
             return True
     return False
@@ -4738,7 +4751,7 @@ def _collect_orchestration_snapshot(
             slug = str(slug_raw or "").strip()
             if not slug or not isinstance(pcfg, Mapping):
                 continue
-            if eff_exclude_private and bool(pcfg.get("private")):
+            if eff_exclude_private and _meta_flag_truthy(pcfg.get("private")):
                 continue
             personas_map[slug] = {
                 "name": slug,
@@ -7513,7 +7526,7 @@ def _collect_intake_routes_payload(
         )
         for sid, sdata in (all_streams or {}).items():
             if isinstance(sdata, Mapping) and (
-                bool(sdata.get("private")) or str(sdata.get("source_scope") or "").strip() == "local_private"
+                _meta_flag_truthy(sdata.get("private")) or str(sdata.get("source_scope") or "").strip() == "local_private"
             ):
                 private_stream_ids.add(str(sid).strip().lower())
     except Exception:  # noqa: BLE001
@@ -9135,8 +9148,8 @@ def _collect_streams_settings_payload(ctx: "_RepoContext", *, viewer: Any = None
             )
         )
         is_priv = bool(
-            sdata.get("private", snap_rec.get("private", False))
-            or raw_rec.get("private", False)
+            _meta_flag_truthy(sdata.get("private", snap_rec.get("private", False)))
+            or _meta_flag_truthy(raw_rec.get("private", False))
             or sdata.get("source_scope") == "local_private"
             or str(raw_s_vis or "").strip().lower() in ("private", "local_private")
         )
@@ -9238,7 +9251,7 @@ def _save_streams_settings_request(ctx: "_RepoContext", body: dict[str, Any]) ->
 
         existing_meta = all_settings.get(stream_id) or snap_by_id.get(stream_id) or {}
         is_priv = bool(
-            existing_meta.get("private", False)
+            _meta_flag_truthy(existing_meta.get("private", False))
             or existing_meta.get("source_scope") == "local_private"
             or stream_id.lower() == "inbox"
         )
@@ -11843,11 +11856,15 @@ def create_live_server(
                                         _rec_mod = _load_eos_recall()
                                         if _rec_mod is not None:
                                             _dec_vis = str(dec.get("visibility") or "").strip().lower()
-                                            _is_priv_dec = bool(dec.get("private") or dec.get("is_private")) or _dec_vis in (
-                                                "private",
-                                                "local_private",
-                                                "repo_private",
-                                                "tracked",
+                                            _is_priv_dec = (
+                                                _meta_flag_truthy(dec.get("private"))
+                                                or _meta_flag_truthy(dec.get("is_private"))
+                                                or _dec_vis in (
+                                                    "private",
+                                                    "local_private",
+                                                    "repo_private",
+                                                    "tracked",
+                                                )
                                             )
                                             _rec_mod.confirm_hebbian_followup(
                                                 ctx.repo_root,
@@ -14112,7 +14129,7 @@ def create_live_server(
                 epic_arg = str(body.get("epic") or "").strip() or None
                 stage_arg = str(body.get("stage") or "").strip() or None
                 priv_arg = body.get("private")
-                priv_bool: bool | None = bool(priv_arg) if priv_arg is not None else None
+                priv_bool: bool | None = _meta_flag_truthy(priv_arg) if priv_arg is not None else None
                 actor = str(body.get("actor") or body.get("created_by") or "owner").strip() or "owner"
                 resolved_post = self._resolve_request_viewer_or_400(ctx, urllib.parse.parse_qs(parsed.query))
                 if resolved_post is None:
