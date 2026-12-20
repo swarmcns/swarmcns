@@ -1996,9 +1996,18 @@ def md_cell(text: Any) -> str:
     return str(text if text is not None else "").replace("|", "\\|").replace("\n", " ").strip()
 
 
-_EXPLICIT_HOME_CNS_MARKERS: tuple[tuple[str, ...], ...] = (
+_AUTHORITATIVE_REPO_CONFIG_MARKERS: tuple[tuple[str, ...], ...] = (
+    ("cns", "cns_repo_config.yaml"),
+    ("eos", "cns_repo_config.yaml"),
+    ("eos", "eos_repo_config.yaml"),
+    ("framework", "cns_repo_config.yaml"),
+)
+_NON_GIT_HOME_DOC_MARKERS: tuple[tuple[str, ...], ...] = (
     ("specs", "CNS_HOME.md"),
     ("specs", "EOS_HOME.md"),
+)
+_EXPLICIT_HOME_CNS_MARKERS: tuple[tuple[str, ...], ...] = (
+    *_NON_GIT_HOME_DOC_MARKERS,
     ("cns", "cns_repo_config.yaml"),
     ("eos", "cns_repo_config.yaml"),
     ("eos", "eos_repo_config.yaml"),
@@ -2009,6 +2018,12 @@ _NON_GIT_WORKSPACE_ROOT_MARKERS: tuple[tuple[str, ...], ...] = (
 )
 
 
+_AUTHORITATIVE_REPO_CONFIG_MARKER_RELS: tuple[str, ...] = tuple(
+    os.path.join(*parts) for parts in _AUTHORITATIVE_REPO_CONFIG_MARKERS
+)
+_NON_GIT_HOME_DOC_MARKER_RELS: tuple[str, ...] = tuple(
+    os.path.join(*parts) for parts in _NON_GIT_HOME_DOC_MARKERS
+)
 _EXPLICIT_HOME_CNS_MARKER_RELS: tuple[str, ...] = tuple(
     os.path.join(*parts) for parts in _EXPLICIT_HOME_CNS_MARKERS
 )
@@ -2081,13 +2096,24 @@ def find_repo_root(start: Path) -> Path | None:
         uninit_home_checked[cand_str] = res
         return res
 
-    # Pass 1: innermost project marker (Git or SwarmCNS workspace root), skipping uninitialized $HOME.
+    # Pass 1a: authoritative repo roots (.git or explicit cns/eos/framework repo config),
+    # skipping uninitialized $HOME. Checked across all ancestors BEFORE non-Git specs/CNS_HOME.md
+    # fallback so a Git repo with specs_root: internal/specs (containing internal/specs/EOS_HOME.md
+    # or internal/specs/CNS_HOME.md) resolves to <repo>, not <repo>/internal.
     for p_str in ancestors:
         if _is_uninitialized_home(p_str):
             continue
         if os.path.exists(os.path.join(p_str, ".git")) or _has_marker_rel(
-            p_str, _NON_GIT_WORKSPACE_ROOT_MARKER_RELS
+            p_str, _AUTHORITATIVE_REPO_CONFIG_MARKER_RELS
         ):
+            return Path(p_str)
+
+    # Pass 1b: non-Git workspace fallback (specs/CNS_HOME.md or specs/EOS_HOME.md),
+    # only when no ancestor owns .git or an explicit repo config.
+    for p_str in ancestors:
+        if _is_uninitialized_home(p_str):
+            continue
+        if _has_marker_rel(p_str, _NON_GIT_HOME_DOC_MARKER_RELS):
             return Path(p_str)
 
     # Pass 2: fallback local state markers, skipping uninitialized $HOME.
@@ -8323,7 +8349,7 @@ def _resolve_shared_epic_root_cached(resolved_epic_root: str, resolved_home: str
                 break
         except OSError:
             continue
-        if _has_marker_file(p, _NON_GIT_WORKSPACE_ROOT_MARKERS):
+        if _has_marker_file(p, _AUTHORITATIVE_REPO_CONFIG_MARKERS):
             return None
     else:
         return None

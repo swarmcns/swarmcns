@@ -4,7 +4,11 @@
 
 ## Ready now (status todo, every dependency done)
 
-_None._
+### Lane (no lane)
+
+#### Stream (no stream)
+
+- [BUG-01](../work/BUG-01.md) — Fix find_repo_root() returning <repo>/internal when specs_root is internal/specs with internal/specs/EOS_HOME.md
 
 ## In progress
 
@@ -40,6 +44,9 @@ graph TD
   end
   subgraph stage_S3 [S3]
     S3_01["S3-01 · Cold Cross-Model Verifier audit, Gate 5 full suite, Gate 5B…"]:::todo
+  end
+  subgraph stage_BUG [BUG]
+    BUG_01["BUG-01 · Fix find_repo_root() returning <repo>/internal when specs_r…"]:::todo
   end
   S1_01 --> S2_01
   S1_02 --> S2_01
