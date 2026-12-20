@@ -9687,6 +9687,9 @@ class _RepoContext:
         self._worktrees_sig_memo: dict[str, tuple[float, str]] = {}
         self._skip_disk_load_all = False
         self._skip_disk_load_keys: set[tuple[str, str]] = set()
+        self._disk_cache_generation: int = 0
+        self._disk_cache_fresh_keys: set[tuple[str, str]] = set()
+        self._disk_cache_invalidated_at_ns: int = 0
         self._endpoint_cache_lock = threading.Lock()
         self._endpoint_cache: dict[tuple[str, str, tuple[Any, ...]], dict[str, Any]] = {}
         self._disk_cache_enabled = os.environ.get("CNS_DASHBOARD_DISK_CACHE", "1").strip().lower() not in (
@@ -9723,11 +9726,14 @@ class _RepoContext:
         "cns_repo_config.yaml",
         "cns_local_streams.yaml",
         "eos_local_streams.yaml",
-        "usage_ledger.jsonl",
-        "usage_rollup.json",
+        "usage_ledger.json",
+        "finops_rollup.json",
         "ingest_state.json",
-        "pricing_cache.json",
+        "pricing.json",
+        "storage_scopes_default.json",
     })
+    _SIG_SQLITE_DB_NAMES = ("state.sqlite", "leases.sqlite", "board.sqlite")
+    _SIG_SQLITE_SUFFIXES = ("", "-wal", "-shm")
 
     def _compute_repo_snapshot_sig(
         self,
@@ -9814,7 +9820,7 @@ class _RepoContext:
                                 continue
                         rel = f"{pref}/{name}" if pref else name
                         if only_shared_local and depth == 0:
-                            if name != "board" and name not in self._SIG_SHARED_LOCAL_FILES:
+                            if name not in ("board", "chains") and name not in self._SIG_SHARED_LOCAL_FILES:
                                 continue
                         try:
                             st = ent.stat(follow_symlinks=False)
@@ -9842,6 +9848,20 @@ class _RepoContext:
             if self.board_seed_file:
                 seed_p = Path(self.board_seed_file)
                 _record_path_lstat("board_seed", seed_p if seed_p.is_absolute() else (root / seed_p))
+
+            # User-global pricing overrides (metadata only; zero contents read).
+            if cns_finops is not None and hasattr(cns_finops, "global_pricing_path"):
+                try:
+                    _gp_path = Path(cns_finops.global_pricing_path())
+                    _record_path_lstat(f"global_pricing:{_gp_path}", _gp_path)
+                except OSError:
+                    parts.append("E|global_pricing")
+            else:
+                for _gp_cand in (
+                    Path.home() / ".cns" / "pricing.json",
+                    Path.home() / ".eos" / "pricing.json",
+                ):
+                    _record_path_lstat(f"global_pricing:{_gp_cand.parent.name}", _gp_cand)
 
             for cfg_dir in ("cns", "eos"):
                 cp = root / cfg_dir
@@ -9877,7 +9897,68 @@ class _RepoContext:
                 scan_roots.append((root / "private", "private"))
                 scan_roots.append((root / "internal" / "private", "internal/private"))
 
+            allowed_external_roots: list[Path] = []
             try:
+                repo_cfg = cns_config.load_repo_config(self.config_path, repo_root=root)
+                storage_cfg = repo_cfg.get("storage") if isinstance(repo_cfg, Mapping) else None
+                if isinstance(storage_cfg, Mapping):
+                    mount_specs: list[tuple[str, str, Mapping[str, Any]]] = []
+                    default_backend_val = str(
+                        storage_cfg.get("default_backend") or storage_cfg.get("backend") or ""
+                    ).strip()
+                    if default_backend_val in ("companion_git", "sqlite_local"):
+                        raw_def_mount = storage_cfg.get("default_mount")
+                        def_spec = raw_def_mount if isinstance(raw_def_mount, Mapping) else storage_cfg
+                        mount_specs.append(("default", default_backend_val, def_spec))
+                    raw_mounts = storage_cfg.get("mounts")
+                    if isinstance(raw_mounts, Mapping):
+                        for mid, mspec in sorted(raw_mounts.items()):
+                            if isinstance(mspec, Mapping):
+                                backend_val = str(mspec.get("backend") or "companion_git").strip()
+                                mount_specs.append((str(mid), backend_val, mspec))
+                    elif isinstance(raw_mounts, (list, tuple)):
+                        for mspec in raw_mounts:
+                            if isinstance(mspec, Mapping):
+                                mid = str(mspec.get("mount_id") or mspec.get("id") or "").strip()
+                                if mid:
+                                    backend_val = str(mspec.get("backend") or "companion_git").strip()
+                                    mount_specs.append((mid, backend_val, mspec))
+                    for mid, backend_val, mspec in mount_specs:
+                        raw_mscope = str(mspec.get("default_scope") or "").strip()
+                        if not raw_mscope and mid == "default":
+                            raw_mscope = str(storage_cfg.get("default_scope") or "").strip()
+                        eff_mscope = raw_mscope or ("public" if backend_val == "git_plain" else "repo_private")
+                        if not _viewer_can_see_scope(eff_viewer, eff_mscope):
+                            continue
+                        if backend_val in ("companion_git", "git_plain"):
+                            raw_mpath = mspec.get("path")
+                            if not (isinstance(raw_mpath, str) and raw_mpath.strip()):
+                                raw_mpath = mspec.get("root")
+                            if isinstance(raw_mpath, str) and raw_mpath.strip():
+                                mp_obj = Path(raw_mpath.strip()).expanduser()
+                                mp_cand = mp_obj if mp_obj.is_absolute() else (root / mp_obj)
+                                try:
+                                    mp_res = mp_cand.resolve()
+                                except OSError:
+                                    continue
+                                allowed_external_roots.append(mp_res)
+                                scan_roots.append((mp_res, f"mount:{mid}"))
+                        elif backend_val == "sqlite_local":
+                            if bool(mspec.get("in_memory", False)):
+                                continue
+                            raw_db_dir = mspec.get("db_dir")
+                            if raw_db_dir is None:
+                                raw_db_dir = mspec.get("path")
+                            if isinstance(raw_db_dir, str) and raw_db_dir.strip():
+                                if raw_db_dir.strip() == ":memory:":
+                                    continue
+                                db_obj = Path(raw_db_dir.strip()).expanduser()
+                                db_dir = db_obj if db_obj.is_absolute() else (root / db_obj)
+                            else:
+                                db_dir = root / ".cns-local" / "mounts" / mid
+                            for db_name in self._SIG_SQLITE_DB_NAMES:
+                                for db_sfx in self._SIG_SQLITE_SUFFIXES:
+                                    _record_path_lstat(f"sqlite:{mid}/{db_name}{db_sfx}", db_dir / f"{db_name}{db_sfx}")
                 scfg = cns_config.load_streams_config(
                     base_config_path=self.config_path,
                     extra_config_path=self.extra_streams_path,
@@ -9899,11 +9980,13 @@ class _RepoContext:
                         cand = pobj if pobj.is_absolute() else (root / pobj)
                         try:
                             cand_res = cand.resolve()
-                            if not cand_res.is_relative_to(root):
+                            if not cand_res.is_relative_to(root) and not any(
+                                cand_res.is_relative_to(ext_r) for ext_r in allowed_external_roots
+                            ):
                                 continue
                         except OSError:
                             continue
-                        scan_roots.append((cand, f"stream:{ps}"))
+                        scan_roots.append((cand_res, f"stream:{ps}"))
             except Exception:  # noqa: BLE001 — fail closed on config read failure
                 return None
 
@@ -10012,6 +10095,12 @@ class _RepoContext:
             return None
         if ent.get("untrusted_forced_readonly") is not bool(self.forced_readonly):
             return None
+        with self.lock:
+            min_saved_ns = self._disk_cache_invalidated_at_ns
+        if min_saved_ns > 0:
+            ent_saved_ns = int(ent.get("saved_at_ns") or 0)
+            if ent_saved_ns < min_saved_ns:
+                return None
         snap = ent.get("snapshot")
         etag = ent.get("etag")
         if not isinstance(snap, dict) or not isinstance(etag, str) or not etag:
@@ -10076,6 +10165,14 @@ class _RepoContext:
                                 and isinstance(existing_doc.get("entries"), dict)
                             ):
                                 entries = dict(existing_doc["entries"])
+                                with self.lock:
+                                    min_saved_ns = self._disk_cache_invalidated_at_ns
+                                if min_saved_ns > 0:
+                                    entries = {
+                                        k: v
+                                        for k, v in entries.items()
+                                        if isinstance(v, dict) and int(v.get("saved_at_ns") or 0) >= min_saved_ns
+                                    }
                 except Exception:  # noqa: BLE001
                     entries = {}
             v_hash = str(eff_viewer.viewer_clearance_hash)
@@ -10084,6 +10181,7 @@ class _RepoContext:
             entries.pop(entry_key, None)
             while len(entries) >= self._DISK_CACHE_MAX_ENTRIES:
                 entries.pop(next(iter(entries)), None)
+            now_wall_ns = time.time_ns()
             entries[entry_key] = {
                 "repo_id": self.repo_id,
                 "cns_version": CNS_VERSION,
@@ -10093,7 +10191,8 @@ class _RepoContext:
                 "untrusted_forced_readonly": bool(self.forced_readonly),
                 "repo_sig": cur_sig,
                 "etag": str(entry.get("etag") or ""),
-                "saved_at": time.time(),
+                "saved_at": now_wall_ns / 1_000_000_000.0,
+                "saved_at_ns": now_wall_ns,
                 "snapshot": entry["snapshot"],
             }
             payload_bytes = json.dumps(
@@ -10148,43 +10247,98 @@ class _RepoContext:
                     return memo[1]
         parts: list[str] = [f"base:{base_sig}"]
         try:
+            def _stat_git_file(label: str, path: Path) -> None:
+                try:
+                    st = os.lstat(str(path))
+                    parts.append(f"g|{label}|{st.st_mtime_ns}|{st.st_size}|{st.st_ino}")
+                except OSError:
+                    parts.append(f"gm|{label}")
+
+            def _scan_refs_heads(heads_dir: Path) -> None:
+                stack: list[tuple[Path, str]] = [(heads_dir, "refs/heads")]
+                seen: set[tuple[int, int]] = set()
+                while stack:
+                    cur, pref = stack.pop()
+                    try:
+                        dst = os.lstat(str(cur))
+                    except OSError:
+                        continue
+                    if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+                        continue
+                    dkey = (dst.st_dev, dst.st_ino)
+                    if dkey in seen:
+                        continue
+                    seen.add(dkey)
+                    parts.append(f"gd|{pref}|{dst.st_mtime_ns}|{dst.st_ino}")
+                    try:
+                        with os.scandir(str(cur)) as it:
+                            entries = sorted(it, key=lambda e: e.name)
+                    except OSError:
+                        parts.append(f"ge_err|{pref}")
+                        continue
+                    for ent in entries:
+                        rel = f"{pref}/{ent.name}"
+                        try:
+                            est = ent.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
+                            stack.append((Path(ent.path), rel))
+                        else:
+                            parts.append(f"ge|{rel}|{est.st_mtime_ns}|{est.st_size}|{est.st_ino}")
+
             dot_git = self.repo_root / ".git"
             git_dir: Path | None = None
-            if dot_git.is_dir():
+            common_dir: Path | None = None
+            if cns_worktree is not None and hasattr(cns_worktree, "resolve_git_common_dir"):
+                try:
+                    common_dir = cns_worktree.resolve_git_common_dir(self.repo_root)
+                except Exception:  # noqa: BLE001
+                    common_dir = None
+            if dot_git.is_dir() and not os.path.islink(str(dot_git)):
                 git_dir = dot_git
             elif dot_git.is_file() and not os.path.islink(str(dot_git)):
-                parts.append(f"dg:{os.lstat(str(dot_git)).st_mtime_ns}")
-            if git_dir is not None:
-                for name in ("HEAD", "packed-refs"):
-                    p = git_dir / name
+                _stat_git_file("dot_git", dot_git)
+                try:
+                    dg_txt = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+                    if dg_txt.startswith("gitdir:"):
+                        gd_raw = Path(dg_txt[len("gitdir:"):].strip())
+                        git_dir = gd_raw if gd_raw.is_absolute() else (self.repo_root / gd_raw)
+                except OSError:
+                    pass
+            if common_dir is None:
+                common_dir = git_dir
+            if git_dir is not None and git_dir != common_dir:
+                for wf in ("HEAD", "index", "gitdir", "locked"):
+                    _stat_git_file(f"wt_self/{wf}", git_dir / wf)
+            if common_dir is not None:
+                for name in ("HEAD", "packed-refs", "index"):
+                    _stat_git_file(name, common_dir / name)
+                refs_heads = common_dir / "refs" / "heads"
+                if refs_heads.is_dir() and not os.path.islink(str(refs_heads)):
+                    _scan_refs_heads(refs_heads)
+                wt_root = common_dir / "worktrees"
+                if wt_root.is_dir() and not os.path.islink(str(wt_root)):
                     try:
-                        st = os.lstat(str(p))
-                        parts.append(f"g|{name}|{st.st_mtime_ns}|{st.st_size}")
+                        dst = os.lstat(str(wt_root))
+                        parts.append(f"gd|worktrees|{dst.st_mtime_ns}|{dst.st_ino}")
+                        with os.scandir(str(wt_root)) as it:
+                            for ent in sorted(it, key=lambda e: e.name):
+                                try:
+                                    est = ent.stat(follow_symlinks=False)
+                                    parts.append(f"ge|worktrees/{ent.name}|{est.st_mtime_ns}|{est.st_size}|{est.st_ino}")
+                                    if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
+                                        for wf in ("HEAD", "gitdir", "locked", "index", "commondir"):
+                                            wfp = Path(ent.path) / wf
+                                            try:
+                                                wst = os.lstat(str(wfp))
+                                                parts.append(f"gw|{ent.name}/{wf}|{wst.st_mtime_ns}|{wst.st_size}|{wst.st_ino}")
+                                            except OSError:
+                                                pass
+                                except OSError:
+                                    pass
                     except OSError:
-                        parts.append(f"gm|{name}")
-                for sub in ("refs/heads", "worktrees"):
-                    sp = git_dir / sub
-                    if sp.is_dir() and not os.path.islink(str(sp)):
-                        try:
-                            dst = os.lstat(str(sp))
-                            parts.append(f"gd|{sub}|{dst.st_mtime_ns}|{dst.st_ino}")
-                            with os.scandir(str(sp)) as it:
-                                for ent in sorted(it, key=lambda e: e.name):
-                                    try:
-                                        est = ent.stat(follow_symlinks=False)
-                                        parts.append(f"ge|{sub}/{ent.name}|{est.st_mtime_ns}|{est.st_size}|{est.st_ino}")
-                                        if sub == "worktrees" and stat.S_ISDIR(est.st_mode):
-                                            for wf in ("HEAD", "gitdir", "locked"):
-                                                wfp = Path(ent.path) / wf
-                                                try:
-                                                    wst = os.lstat(str(wfp))
-                                                    parts.append(f"gw|{ent.name}/{wf}|{wst.st_mtime_ns}|{wst.st_size}")
-                                                except OSError:
-                                                    pass
-                                    except OSError:
-                                        pass
-                        except OSError:
-                            parts.append(f"ge_err|{sub}")
+                        parts.append("ge_err|worktrees")
             digest = hashlib.sha256("\n".join(parts).encode("utf-8", errors="replace")).hexdigest()[:32]
         except Exception:  # noqa: BLE001
             return None
@@ -10217,7 +10371,19 @@ class _RepoContext:
                 ".github/copilot-instructions.md",
                 "cns/cns_repo_config.yaml",
                 "eos/cns_repo_config.yaml",
+                "eos/eos_repo_config.yaml",
+                ".cns-local/cns_repo_config.yaml",
+                ".eos-local/cns_repo_config.yaml",
             )
+            if self.config_path is not None:
+                _cp_abs = Path(self.config_path)
+                try:
+                    st = os.lstat(str(_cp_abs))
+                    parts.append(f"F|cfg_path|{st.st_mtime_ns}|{st.st_size}|{st.st_ino}")
+                except FileNotFoundError:
+                    parts.append("M|cfg_path")
+                except OSError:
+                    parts.append("E|cfg_path")
             for rel in single_targets:
                 p = root / rel
                 try:
@@ -10227,21 +10393,64 @@ class _RepoContext:
                     parts.append(f"M|{rel}")
                 except OSError:
                     parts.append(f"E|{rel}")
-            for drel in (".cursor/rules", ".claude/rules", ".gemini/config/rules", ".agents"):
-                dp = root / drel
-                if dp.is_dir() and not os.path.islink(str(dp)):
-                    try:
-                        dst = os.lstat(str(dp))
-                        parts.append(f"D|{drel}|{dst.st_mtime_ns}|{dst.st_ino}")
-                        with os.scandir(str(dp)) as it:
-                            for ent in sorted(it, key=lambda e: e.name):
+
+            # Match cns_rules_lint._discover_repo_rule_files() docs/000*.md coverage.
+            docs_dir = root / "docs"
+            if docs_dir.is_dir() and not os.path.islink(str(docs_dir)):
+                try:
+                    dst = os.lstat(str(docs_dir))
+                    parts.append(f"D|docs|{dst.st_mtime_ns}|{dst.st_ino}")
+                    with os.scandir(str(docs_dir)) as it:
+                        for ent in sorted(it, key=lambda e: e.name):
+                            if ent.name.startswith("000") and ent.name.endswith(".md"):
                                 try:
                                     est = ent.stat(follow_symlinks=False)
-                                    parts.append(f"DF|{drel}/{ent.name}|{est.st_mtime_ns}|{est.st_size}|{est.st_ino}")
+                                    parts.append(f"DF|docs/{ent.name}|{est.st_mtime_ns}|{est.st_size}|{est.st_ino}")
                                 except OSError:
                                     pass
+                except OSError:
+                    parts.append("DE|docs")
+            else:
+                parts.append("DM|docs")
+
+            def _scan_rules_tree(base: Path, label: str) -> None:
+                stack: list[tuple[Path, str]] = [(base, label)]
+                seen: set[tuple[int, int]] = set()
+                while stack:
+                    cur, pref = stack.pop()
+                    try:
+                        dst = os.lstat(str(cur))
                     except OSError:
-                        parts.append(f"DE|{drel}")
+                        parts.append(f"DE|{pref}")
+                        continue
+                    if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+                        continue
+                    dkey = (dst.st_dev, dst.st_ino)
+                    if dkey in seen:
+                        continue
+                    seen.add(dkey)
+                    parts.append(f"D|{pref}|{dst.st_mtime_ns}|{dst.st_ino}")
+                    try:
+                        with os.scandir(str(cur)) as it:
+                            entries = sorted(it, key=lambda e: e.name)
+                    except OSError:
+                        parts.append(f"DE|{pref}")
+                        continue
+                    for ent in entries:
+                        rel_e = f"{pref}/{ent.name}"
+                        try:
+                            est = ent.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
+                            stack.append((Path(ent.path), rel_e))
+                        else:
+                            parts.append(f"DF|{rel_e}|{est.st_mtime_ns}|{est.st_size}|{est.st_ino}")
+
+            for drel in (".cursor/rules", ".roo/rules", ".claude/rules", ".gemini/config/rules", ".agents"):
+                dp = root / drel
+                if dp.is_dir() and not os.path.islink(str(dp)):
+                    _scan_rules_tree(dp, drel)
                 else:
                     parts.append(f"DM|{drel}")
             home = Path.home()
@@ -10255,6 +10464,11 @@ class _RepoContext:
                     parts.append(f"G|{gp.name}|{st.st_mtime_ns}|{st.st_size}|{st.st_ino}")
                 except OSError:
                     parts.append(f"GM|{gp.name}")
+            for gdir in (home / ".gemini" / "config" / "rules", home / ".cursor" / "rules"):
+                if gdir.is_dir() and not os.path.islink(str(gdir)):
+                    _scan_rules_tree(gdir, f"G:{gdir.parent.name}/{gdir.name}")
+                else:
+                    parts.append(f"GDM|{gdir.parent.name}/{gdir.name}")
             digest = hashlib.sha256("\n".join(parts).encode("utf-8", errors="replace")).hexdigest()[:32]
         except Exception:  # noqa: BLE001
             return None
@@ -10272,25 +10486,31 @@ class _RepoContext:
         sig: str | None,
         compute_fn: Any,
         max_entries: int = 32,
+        bypass_cache: bool = False,
+        max_age_seconds: float | None = None,
     ) -> tuple[bytes, str]:
         """Cache viewer-isolated secondary endpoint JSON payloads and strong ETags keyed by disk ``sig``."""
         cache_key = (str(endpoint_name), str(viewer_hash), params_key)
-        use_cache = (sig is not None) and (self.cache_ttl_seconds > 0.0)
+        can_store = (sig is not None) and (self.cache_ttl_seconds > 0.0)
+        use_cache = (not bypass_cache) and can_store
         if use_cache:
+            now = time.monotonic()
             with self._endpoint_cache_lock:
                 hit = self._endpoint_cache.get(cache_key)
                 if hit is not None and hit.get("sig") == sig:
-                    return hit["json_bytes"], hit["etag"]
+                    if max_age_seconds is None or (now - float(hit.get("ts", 0.0))) < max_age_seconds:
+                        return hit["json_bytes"], hit["etag"]
         payload = compute_fn()
         raw_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         etag = f'"{hashlib.sha256(raw_bytes).hexdigest()[:16]}-{viewer_hash}"'
-        if use_cache:
+        if can_store:
             with self._endpoint_cache_lock:
                 self._endpoint_cache.pop(cache_key, None)
                 while len(self._endpoint_cache) >= max_entries:
                     self._endpoint_cache.pop(next(iter(self._endpoint_cache)), None)
                 self._endpoint_cache[cache_key] = {
                     "sig": sig,
+                    "ts": time.monotonic(),
                     "json_bytes": raw_bytes,
                     "etag": etag,
                 }
@@ -10620,7 +10840,9 @@ class _RepoContext:
             if use_cache:
                 now2 = time.monotonic()
                 skip_disk = False
+                req_gen = 0
                 with self.lock:
+                    req_gen = self._disk_cache_generation
                     entry = self.cache.get(viewer_cache_key)
                     if entry is not None and entry["snapshot"] is not None:
                         if cur_sig is not None and entry.get("repo_sig") == cur_sig:
@@ -10629,7 +10851,10 @@ class _RepoContext:
                             return dict(entry)
                         if cur_sig is None and (now2 - entry["ts"]) < self.cache_ttl_seconds:
                             return dict(entry)
-                    skip_disk = self._skip_disk_load_all or (viewer_cache_key in self._skip_disk_load_keys)
+                    skip_disk = (
+                        (self._skip_disk_load_all and viewer_cache_key not in self._disk_cache_fresh_keys)
+                        or (viewer_cache_key in self._skip_disk_load_keys)
+                    )
                 if not skip_disk:
                     disk_entry = self._load_disk_snapshot_cache(
                         eff_viewer=eff_viewer,
@@ -10638,8 +10863,12 @@ class _RepoContext:
                     )
                     if disk_entry is not None:
                         with self.lock:
-                            self.cache[viewer_cache_key] = disk_entry
-                        return dict(disk_entry)
+                            if self._disk_cache_generation == req_gen:
+                                self.cache[viewer_cache_key] = disk_entry
+                                return dict(disk_entry)
+            else:
+                with self.lock:
+                    req_gen = self._disk_cache_generation
             snap = site_snapshot(
                 self.repo_root,
                 config_path=self.config_path,
@@ -10723,27 +10952,76 @@ class _RepoContext:
                 "etag": etag,
                 "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
             }
+            save_disk = False
             with self.lock:
-                self.cache[viewer_cache_key] = built
-                self._skip_disk_load_keys.discard(viewer_cache_key)
-                if self._skip_disk_load_all:
-                    self._skip_disk_load_all = False
-            self._save_disk_snapshot_cache(
-                eff_viewer=eff_viewer,
-                lite=lite,
-                cur_sig=cur_sig,
-                entry=built,
-            )
+                if self._disk_cache_generation == req_gen:
+                    self.cache[viewer_cache_key] = built
+                    self._skip_disk_load_keys.discard(viewer_cache_key)
+                    self._disk_cache_fresh_keys.add(viewer_cache_key)
+                    save_disk = True
+            if save_disk:
+                self._save_disk_snapshot_cache(
+                    eff_viewer=eff_viewer,
+                    lite=lite,
+                    cur_sig=cur_sig,
+                    entry=built,
+                )
             return dict(built)
 
     def get_snapshot(self, *, force: bool = False, lite: bool = True, viewer: Any = None) -> dict[str, Any]:
         return self.get_snapshot_entry(force=force, lite=lite, viewer=viewer)["snapshot"]
 
+    def _clear_disk_snapshot_cache_entries(self) -> None:
+        if not self._disk_cache_enabled or self.forced_readonly:
+            return
+        cache_path = self._disk_cache_path()
+        if cache_path is None or not cache_path.exists():
+            return
+        try:
+            st = os.lstat(str(cache_path))
+            if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o077) != 0:
+                return
+            root_res = self.repo_root.expanduser().resolve()
+            if not cache_path.resolve().is_relative_to(root_res):
+                return
+            payload_bytes = json.dumps(
+                {
+                    "schema_version": self._DISK_CACHE_SCHEMA_VERSION,
+                    "repo_id": self.repo_id,
+                    "cns_version": CNS_VERSION,
+                    "entries": {},
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            import cns_storage as _cs_cache
+            _reg_w = _cs_cache.StoreRegistry.for_repo(root_res, config={})
+            _gp_w = _reg_w.get_provider(_cs_cache.DEFAULT_MOUNT)
+            _caps_w = _gp_w.capabilities()
+            _ref_w = _cs_cache.ObjRef(
+                backend=_caps_w.backend_id,
+                mount=_gp_w.mount_id,
+                logical_key=self._DISK_CACHE_REL.as_posix(),
+            )
+            _gp_w.write_cas(
+                _ref_w,
+                payload_bytes,
+                expected_version=_cs_cache.UNCONDITIONAL,
+                scope_id=_cs_cache.SCOPE_LOCAL_PRIVATE,
+                mode=0o600,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger(__name__).debug("Dashboard disk cache clear skipped: %s", exc)
+
     def invalidate_cache(self) -> None:
         with self.lock:
-            self._skip_disk_load_keys.update(self.cache.keys())
+            self._disk_cache_generation += 1
+            self._disk_cache_invalidated_at_ns = time.time_ns()
+            self._disk_cache_fresh_keys.clear()
+            self._skip_disk_load_keys.clear()
             self._skip_disk_load_all = True
             self.cache.clear()
+        self._clear_disk_snapshot_cache_entries()
         with self._sig_memo_lock:
             self._sig_memo.clear()
             self._rules_sig_memo = None
@@ -12823,7 +13101,7 @@ def create_live_server(
                         lim = max(1, min(int(raw_lim), 5000))
                     except ValueError:
                         lim = 150
-                chron_sig = ctx._compute_repo_snapshot_sig(viewer=req_viewer)
+                chron_sig = ctx._compute_repo_snapshot_sig(viewer=req_viewer, bypass_memo=force)
 
                 def _compute_chron() -> dict[str, Any]:
                     chron = streams.collect_chronology(
@@ -12863,8 +13141,13 @@ def create_live_server(
                     viewer_hash=str(req_viewer.viewer_clearance_hash),
                     sig=chron_sig,
                     compute_fn=_compute_chron,
+                    bypass_cache=force,
                 )
-                if _etag_matches(self.headers.get("If-None-Match"), etag):
+                if _etag_matches(
+                    self.headers.get("If-None-Match"),
+                    etag,
+                    viewer_clearance_hash=str(req_viewer.viewer_clearance_hash),
+                ):
                     self._send_304(etag, vary=_SCOPE_VARY_HEADERS)
                     return
                 self._send(
@@ -13106,13 +13389,14 @@ def create_live_server(
                 if cns_rules_lint is None:
                     self._send_json(503, {"error": "rules_lint_unavailable"}, head_only=head_only)
                     return
-                rules_sig = ctx._compute_rules_check_sig()
+                rules_sig = ctx._compute_rules_check_sig(bypass_memo=force)
                 raw_bytes, etag = ctx.get_or_compute_endpoint_cache(
                     "rules_check",
                     (),
                     viewer_hash="repo",
                     sig=rules_sig,
                     compute_fn=lambda: {"ok": True, "report": cns_rules_lint.lint_repo_rules(ctx.repo_root)},
+                    bypass_cache=force,
                 )
                 if _etag_matches(self.headers.get("If-None-Match"), etag):
                     self._send_304(etag)
@@ -13557,7 +13841,7 @@ def create_live_server(
                     return
                 eff_viewer, _eff_excl = resolved
                 chain_id_arg = (qs.get("chain_id") or [""])[0].strip() or None
-                chain_sig = target_ctx._compute_repo_snapshot_sig(viewer=eff_viewer)
+                chain_sig = target_ctx._compute_repo_snapshot_sig(viewer=eff_viewer, bypass_memo=force)
 
                 def _compute_chains() -> dict[str, Any]:
                     out = _collect_chains_status_payload(
@@ -13577,6 +13861,7 @@ def create_live_server(
                         viewer_hash=str(eff_viewer.viewer_clearance_hash),
                         sig=chain_sig,
                         compute_fn=_compute_chains,
+                        bypass_cache=force,
                     )
                 except cns_chain.ChainError as exc:
                     self._send_json(
@@ -13586,7 +13871,11 @@ def create_live_server(
                         vary=_SCOPE_VARY_HEADERS,
                     )
                     return
-                if _etag_matches(self.headers.get("If-None-Match"), etag):
+                if _etag_matches(
+                    self.headers.get("If-None-Match"),
+                    etag,
+                    viewer_clearance_hash=str(eff_viewer.viewer_clearance_hash),
+                ):
                     self._send_304(etag, vary=_SCOPE_VARY_HEADERS)
                     return
                 self._send(
@@ -13632,7 +13921,7 @@ def create_live_server(
                             vary=_SCOPE_VARY_HEADERS,
                         )
                         return
-                fo_sig = target_ctx._compute_repo_snapshot_sig(viewer=eff_viewer)
+                fo_sig = target_ctx._compute_repo_snapshot_sig(viewer=eff_viewer, bypass_memo=force)
 
                 def _compute_followons() -> dict[str, Any]:
                     out = _collect_followons_payload(
@@ -13656,6 +13945,7 @@ def create_live_server(
                         viewer_hash=str(eff_viewer.viewer_clearance_hash),
                         sig=fo_sig,
                         compute_fn=_compute_followons,
+                        bypass_cache=force,
                     )
                 except cns_followon.FollowOnError as exc:
                     self._send_json(
@@ -13665,7 +13955,11 @@ def create_live_server(
                         vary=_SCOPE_VARY_HEADERS,
                     )
                     return
-                if _etag_matches(self.headers.get("If-None-Match"), etag):
+                if _etag_matches(
+                    self.headers.get("If-None-Match"),
+                    etag,
+                    viewer_clearance_hash=str(eff_viewer.viewer_clearance_hash),
+                ):
                     self._send_304(etag, vary=_SCOPE_VARY_HEADERS)
                     return
                 self._send(
@@ -13773,7 +14067,7 @@ def create_live_server(
                         vary=_SCOPE_VARY_HEADERS,
                     )
                     return
-                wt_sig = target_ctx._compute_worktrees_sig(viewer=_req_viewer)
+                wt_sig = target_ctx._compute_worktrees_sig(viewer=_req_viewer, bypass_memo=force)
 
                 def _compute_worktrees() -> dict[str, Any]:
                     payload = _collect_worktrees_payload(target_ctx, target_branch=t_branch)
@@ -13799,14 +14093,21 @@ def create_live_server(
                     payload["worktrees"] = safe_wts
                     return payload
 
+                wt_max_age = min(max(target_ctx.cache_ttl_seconds, 0.0), 2.0)
                 raw_bytes, etag = target_ctx.get_or_compute_endpoint_cache(
                     "worktrees",
                     (t_branch or "", bool(req_excl)),
                     viewer_hash=str(_req_viewer.viewer_clearance_hash),
                     sig=wt_sig,
                     compute_fn=_compute_worktrees,
+                    bypass_cache=force,
+                    max_age_seconds=wt_max_age,
                 )
-                if _etag_matches(self.headers.get("If-None-Match"), etag):
+                if _etag_matches(
+                    self.headers.get("If-None-Match"),
+                    etag,
+                    viewer_clearance_hash=str(_req_viewer.viewer_clearance_hash),
+                ):
                     self._send_304(etag, vary=_SCOPE_VARY_HEADERS)
                     return
                 self._send(
@@ -13941,7 +14242,7 @@ def create_live_server(
                         )
                         return
                     since_days_val = parsed_sd if parsed_sd > 0 else None
-                fo_lb_sig = target_ctx._compute_repo_snapshot_sig(viewer=_req_viewer)
+                fo_lb_sig = target_ctx._compute_repo_snapshot_sig(viewer=_req_viewer, bypass_memo=force)
 
                 def _compute_finops_lb() -> dict[str, Any]:
                     lb_kwargs: dict[str, Any] = {
@@ -13992,8 +14293,13 @@ def create_live_server(
                     viewer_hash=str(_req_viewer.viewer_clearance_hash),
                     sig=fo_lb_sig,
                     compute_fn=_compute_finops_lb,
+                    bypass_cache=force,
                 )
-                if _etag_matches(self.headers.get("If-None-Match"), etag):
+                if _etag_matches(
+                    self.headers.get("If-None-Match"),
+                    etag,
+                    viewer_clearance_hash=str(_req_viewer.viewer_clearance_hash),
+                ):
                     self._send_304(etag, vary=_SCOPE_VARY_HEADERS)
                     return
                 self._send(
