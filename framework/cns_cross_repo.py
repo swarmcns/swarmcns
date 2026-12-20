@@ -914,10 +914,16 @@ def _extract_local_blocked_since(
     return None
 
 
-def _epic_id_for_dir(ep_dir: Path) -> str:
+def _epic_id_for_dir(ep_dir: Path, *, raise_on_locked: bool = False) -> str:
     ep_md = cns_config.resolve_epic_meta_dir(ep_dir) / "EPIC.md"
     if ep_md.is_file() and not ep_md.is_symlink():
-        fm, _ = _split_front_matter_readonly(ep_md, repo_root=ep_dir)
+        cs = _storage_spi()
+        try:
+            fm, _ = _split_front_matter_readonly(ep_md, repo_root=ep_dir)
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+            if raise_on_locked:
+                raise
+            fm = {}
         raw_id = fm.get("id")
         if isinstance(raw_id, str) and raw_id.strip():
             return raw_id.strip()
@@ -1018,9 +1024,13 @@ def _find_card_in_repo_readonly(
     card_id: str,
 ) -> tuple[Path | None, Path | None, dict[str, Any], str]:
     """Locate ``<epic_id>/<card_id>`` inside ``repo_root`` strictly read-only and lock-free."""
+    cs = _storage_spi()
     root_res = repo_root.resolve()
     for ep_dir in _discover_epic_dirs_readonly(root_res):
-        eid = _epic_id_for_dir(ep_dir)
+        try:
+            eid = _epic_id_for_dir(ep_dir, raise_on_locked=True)
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+            continue
         if eid != epic_id and ep_dir.name != epic_id and not ep_dir.name.startswith(f"{epic_id}_"):
             continue
         work_dir = cns_config.resolve_epic_meta_dir(ep_dir) / "work"
@@ -1036,7 +1046,10 @@ def _find_card_in_repo_readonly(
                 return ep_dir, None, {}, "unreadable"
             if not res_card.is_relative_to(ep_dir.resolve()):
                 return ep_dir, None, {}, "path_escape"
-            fm, _ = _split_front_matter_readonly(direct, repo_root=root_res)
+            try:
+                fm, _ = _split_front_matter_readonly(direct, repo_root=root_res)
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                return ep_dir, None, {}, "unreadable"
             return ep_dir, res_card, fm, ""
 
         for cf in sorted(work_dir.glob("*.md")):
@@ -1048,7 +1061,10 @@ def _find_card_in_repo_readonly(
                 continue
             if not res_card.is_relative_to(ep_dir.resolve()):
                 continue
-            fm, _ = _split_front_matter_readonly(cf, repo_root=root_res)
+            try:
+                fm, _ = _split_front_matter_readonly(cf, repo_root=root_res)
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                continue
             if str(fm.get("id") or "").strip() == card_id:
                 return ep_dir, res_card, fm, ""
     return None, None, {}, "not_found"
@@ -1526,6 +1542,7 @@ def _load_repo_card_edges_readonly(
     else:
         priv_policy = {}
 
+    cs = _storage_spi()
     for ep_dir in _discover_epic_dirs_readonly(root_res):
         if exclude_private:
             try:
@@ -1533,7 +1550,10 @@ def _load_repo_card_edges_readonly(
                     continue
             except Exception:  # noqa: BLE001
                 continue
-        eid = _epic_id_for_dir(ep_dir)
+        try:
+            eid = _epic_id_for_dir(ep_dir, raise_on_locked=True)
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+            continue
         work_dir = cns_config.resolve_epic_meta_dir(ep_dir) / "work"
         if work_dir.is_symlink() or not work_dir.is_dir():
             continue
@@ -1546,7 +1566,10 @@ def _load_repo_card_edges_readonly(
                 continue
             if not cf_res.is_relative_to(ep_dir.resolve()):
                 continue
-            fm, body = _split_front_matter_readonly(cf, repo_root=root_res)
+            try:
+                fm, body = _split_front_matter_readonly(cf, repo_root=root_res)
+            except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+                continue
             if not fm:
                 continue
             if exclude_private:

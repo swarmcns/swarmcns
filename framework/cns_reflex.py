@@ -1888,7 +1888,11 @@ def _is_epic_triage_inbox(
             pass
     epic_md = cns_config.resolve_epic_meta_dir(ep_dir) / "EPIC.md"
     if epic_md.is_file() and not epic_md.is_symlink():
-        fm = cns_triggers._split_front_matter(epic_md, viewer=viewer, repo_root=repo_root)
+        cs = _storage_spi()
+        try:
+            fm = cns_triggers._split_front_matter(epic_md, viewer=viewer, repo_root=repo_root)
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+            return False
         if str(fm.get("kind") or "").strip().lower() == "triage_inbox":
             return True
     return False
@@ -2431,9 +2435,9 @@ def _compute_epic_effective_scope(
     """Return ``(ok, ep_eff_scope)`` narrowing EPIC.md frontmatter, stream, mount default_scope, privacy, and sidecar.
 
     Returns ``(False, SCOPE_LOCAL_PRIVATE)`` when ``EPIC.md`` is a symlink,
-    non-regular file, or has invalid scope metadata; propagates
-    ``ArtifactLockedError`` / ``ArtifactRedactedError`` / ``PathEscapeError``
-    from front-matter reads so callers apply their standard fail-closed skip.
+    non-regular file, or has invalid scope metadata; returns
+    ``(True, _SCOPE_CONFLICT)`` on ``scope_conflict`` locked/redacted reads
+    and narrows with ``exc.scope_id`` on other locked/redacted reads.
     """
     cs = _storage_spi()
     ep_eff_sc = cs.SCOPE_PUBLIC
@@ -2474,7 +2478,20 @@ def _compute_epic_effective_scope(
     if st_md is not None:
         if stat.S_ISLNK(st_md.st_mode) or not stat.S_ISREG(st_md.st_mode):
             return False, cs.SCOPE_LOCAL_PRIVATE
-        ep_fm = cns_triggers._split_front_matter(ep_md_path, viewer=eff_viewer, repo_root=root)
+        try:
+            ep_fm = cns_triggers._split_front_matter(ep_md_path, viewer=eff_viewer, repo_root=root)
+        except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
+            if getattr(exc, "reason", None) == "scope_conflict":
+                import cns_storage_git as _cs_git_ep  # noqa: PLC0415
+
+                return True, _cs_git_ep._SCOPE_CONFLICT
+            exc_sc = str(getattr(exc, "scope_id", "") or "").strip()
+            if not exc_sc:
+                return False, cs.SCOPE_LOCAL_PRIVATE
+            try:
+                ep_eff_sc = _narrow_scope_monotonic(ep_eff_sc, exc_sc)
+            except Exception:  # noqa: BLE001 — fail closed on invalid exception scope token
+                return False, cs.SCOPE_LOCAL_PRIVATE
     if isinstance(ep_fm, dict):
         try:
             ep_fm_scope = str(ep_fm.get("scope_id") or "").strip()

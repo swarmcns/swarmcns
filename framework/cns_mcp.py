@@ -2600,7 +2600,8 @@ def _record_has_visible_isolated_anchor(
             norm_scope = cs.normalize_scope_id(raw_scope.lower())
         except Exception:  # noqa: BLE001
             return False
-        return norm_scope not in cs.CORE_SCOPE_TIERS and bool(_viewer_can_see_scope(eff_viewer, norm_scope))
+        if norm_scope not in cs.CORE_SCOPE_TIERS:
+            return bool(_viewer_can_see_scope(eff_viewer, norm_scope))
     if vis_iso_anchors is None:
         return False
     iso_ep_names, iso_rel_prefixes, iso_card_uids, iso_only_cids = vis_iso_anchors
@@ -3012,6 +3013,7 @@ def _is_autopilot_record_oos_for_viewer(
     vis_iso_anchors: tuple[set[str], list[str], set[str], set[str]] | None = None,
 ) -> bool:
     """Return True if a ledger/skill/observation/proposal record is out of scope for ``eff_viewer``."""
+    cs = streams_mod._storage_spi()
     raw_scope = str(rec.get("scope_id") or "").strip()
     has_explicit_scope = bool(raw_scope)
     rec_scope = _item_scope_for_row(rec, include_private_key=True)
@@ -3024,15 +3026,7 @@ def _is_autopilot_record_oos_for_viewer(
         or _is_truthy_private_flag(rec.get("private"))
     )
     has_explicit_lp = _has_explicit_local_private_marker(rec)
-    has_iso_anchor = (
-        False
-        if has_explicit_scope
-        else _record_has_visible_isolated_anchor(rec, eff_viewer, vis_iso_anchors)
-    )
-    if not has_explicit_scope and has_explicit_lp and has_iso_anchor:
-        # Cross-boundary conflict: explicit local_private / local_private-tier visibility
-        # combined with an isolated-scope anchor -> drop as _SCOPE_CONFLICT for ALL viewers.
-        return True
+    has_iso_anchor = _record_has_visible_isolated_anchor(rec, eff_viewer, vis_iso_anchors)
     is_generic_iso_anchored = (
         not has_explicit_scope
         and not has_explicit_vis
@@ -3040,6 +3034,10 @@ def _is_autopilot_record_oos_for_viewer(
         and has_generic_priv
         and has_iso_anchor
     )
+    if rec_scope == cs.SCOPE_LOCAL_PRIVATE and has_iso_anchor and not is_generic_iso_anchored:
+        # Cross-boundary conflict: explicit local_private scope/visibility/flag
+        # combined with an isolated-scope anchor -> drop as _SCOPE_CONFLICT for ALL viewers.
+        return True
     if not is_generic_iso_anchored:
         if not _viewer_can_see_scope(eff_viewer, rec_scope):
             return True
@@ -10336,13 +10334,14 @@ def _reflex_item_has_visible_isolated_anchor(
     cs = streams_mod._storage_spi()
     item_scope = str(item.get("scope_id") or "").strip()
     if item_scope:
-        if viewer is None or item_scope == _SCOPE_CONFLICT:
+        if item_scope == _SCOPE_CONFLICT:
             return False
         try:
             norm_scope = cs.normalize_scope_id(item_scope.lower())
         except Exception:  # noqa: BLE001
             return False
-        return norm_scope not in cs.CORE_SCOPE_TIERS and bool(_viewer_can_see_scope(viewer, norm_scope))
+        if norm_scope not in cs.CORE_SCOPE_TIERS:
+            return False if viewer is None else bool(_viewer_can_see_scope(viewer, norm_scope))
     if vis_iso_anchors is None:
         return False
     iso_ep_names, iso_rel_prefixes, iso_card_uids, iso_only_cids = vis_iso_anchors
@@ -10416,13 +10415,8 @@ def _sanitize_reflex_items_list(
         item_eff_scope = _item_scope_for_row(item, include_private_key=False)
         if item_eff_scope == _SCOPE_CONFLICT:
             continue
-        has_explicit_item_scope = bool(str(item.get("scope_id") or "").strip())
         if (
-            not has_explicit_item_scope
-            and (
-                _has_explicit_local_private_marker(item)
-                or _is_truthy_private_flag(item.get("is_private"))
-            )
+            item_eff_scope == cs.SCOPE_LOCAL_PRIVATE
             and _reflex_item_has_visible_isolated_anchor(
                 item, viewer, vis_iso_anchors, allow_none_viewer=True
             )
