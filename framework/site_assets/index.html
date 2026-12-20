@@ -296,6 +296,14 @@
               <input type="number" id="settingsFinopsAutoIngestCooldown" name="auto_ingest_cooldown_minutes" dir="ltr" min="5" max="1440" step="1" value="15">
             </div>
           </label>
+          <label class="stream-settings-ctl">
+            <span class="stream-settings-ctl-label" data-i18n="settings.finops_billing_mode_label">FinOps Billing Mode</span>
+            <select id="settingsFinopsBillingMode" name="billing_mode">
+              <option value="api" data-i18n="settings.finops_billing_mode_api">API (USD billed or estimated)</option>
+              <option value="subscription" data-i18n="settings.finops_billing_mode_subscription">Subscription (Tokens &amp; API-equiv est.)</option>
+            </select>
+            <span class="finops-billing-mode-hint" data-i18n="settings.finops_billing_mode_hint">Choose Subscription for flat-rate plans so USD figures are clearly labeled as API-equivalent estimates.</span>
+          </label>
         </div>
         <div class="preflight-settings-actions">
           <span id="settingsFinopsAutoIngestStatus" class="privacy-status-msg" aria-live="polite" hidden></span>
