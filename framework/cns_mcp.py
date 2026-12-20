@@ -8796,6 +8796,7 @@ def _build_finops_payload(
     share_card: bool = False,
     anonymize: bool = True,
     since_days: int | None = None,
+    billing_mode: str | None = None,
     viewer: Any = None,
 ) -> dict[str, Any]:
     epic_filter: str | None = None
@@ -8821,6 +8822,7 @@ def _build_finops_payload(
         card_filter=card_filter,
         include_private=eff_include_private,
         since_days=since_days,
+        billing_mode=billing_mode,
     )
     private_epic_names, private_epic_rels, _ = _collect_private_epic_scope(server.repo_root)
     cleaned = _scrub_finops_payload(
@@ -8854,6 +8856,10 @@ def _tool_finops_leaderboard(server: "EosMcpServer", args: dict[str, Any]) -> di
         if isinstance(raw_since_days, bool) or not isinstance(raw_since_days, int) or raw_since_days < 0:
             raise ValueError("since_days must be a non-negative integer")
         since_days_val = raw_since_days if raw_since_days > 0 else None
+    raw_billing_mode = args.get("billing_mode")
+    billing_mode_val: str | None = None
+    if raw_billing_mode is not None:
+        billing_mode_val = cns_finops.resolve_finops_billing_mode(billing_mode=raw_billing_mode)
     return _build_finops_payload(
         server,
         epic_arg=str(args.get("epic") or "").strip() or None,
@@ -8862,6 +8868,7 @@ def _tool_finops_leaderboard(server: "EosMcpServer", args: dict[str, Any]) -> di
         share_card=share_card,
         anonymize=bool(args.get("anonymize", True)),
         since_days=since_days_val,
+        billing_mode=billing_mode_val,
         viewer=_resolve_server_viewer(server, eff_args, multi_user=sec_ctx["multi_user"]),
     )
 
@@ -13372,6 +13379,11 @@ def _build_tool_registry() -> dict[str, McpToolSpec]:
                     "share_card": {"type": "boolean", "description": "Include privacy-sanitized Markdown share card (default: false)."},
                     "anonymize": {"type": "boolean", "description": "Anonymize repo name in share card (default: true)."},
                     "since_days": {"type": "integer", "minimum": 0, "description": "Optional lookback window in days (omit or 0 for all time)."},
+                    "billing_mode": {
+                        "type": "string",
+                        "enum": ["api", "subscription"],
+                        "description": "Optional billing mode preset ('api' default or 'subscription' token/quota-first view with API-equivalent USD estimates; defaults to repo finops.billing_mode).",
+                    },
                 }
             ),
             handler=_tool_finops_leaderboard,

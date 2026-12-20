@@ -91,6 +91,7 @@ REWORK_ATTEMPT_OUTCOMES: frozenset[str] = frozenset({
 })
 
 VALID_BILLING_MODES: tuple[str, ...] = ("api", "subscription", "local")
+FINOPS_LEADERBOARD_BILLING_MODES: tuple[str, ...] = cns_config.VALID_FINOPS_BILLING_MODES
 DEFAULT_MIN_SAMPLE_CARDS: int = 5
 DEFAULT_PRICING_EFFECTIVE_DATE: str = "2026-12-08"
 DEFAULT_PRICING_STALE_AFTER_DAYS: int = 90
@@ -3097,6 +3098,40 @@ def _classify_unattributed_reason(
     return "non_card_chat"
 
 
+def resolve_finops_billing_mode(
+    repo_root: Path | str | None = None,
+    billing_mode: str | None = None,
+) -> str:
+    """Resolve FinOps leaderboard billing mode preset (``'api'`` or ``'subscription'``).
+
+    Precedence: explicit ``billing_mode`` argument -> repo ``finops.billing_mode``
+    config -> ``'api'``. Raises ``ValueError`` for invalid explicit overrides.
+    """
+    if billing_mode is not None:
+        if not isinstance(billing_mode, str):
+            raise ValueError(
+                f"Invalid billing_mode {billing_mode!r}; expected one of: "
+                f"{', '.join(FINOPS_LEADERBOARD_BILLING_MODES)}"
+            )
+        norm = billing_mode.strip().lower()
+        if norm not in FINOPS_LEADERBOARD_BILLING_MODES:
+            raise ValueError(
+                f"Invalid billing_mode {billing_mode!r}; expected one of: "
+                f"{', '.join(FINOPS_LEADERBOARD_BILLING_MODES)}"
+            )
+        return norm
+    if repo_root is not None:
+        try:
+            repo_cfg = cns_config.load_repo_config(repo_root=Path(repo_root))
+            fn_cfg = cns_config.load_finops_config(repo_cfg)
+            cfg_mode = fn_cfg.get("billing_mode", cns_config.DEFAULT_FINOPS_BILLING_MODE)
+            if isinstance(cfg_mode, str) and cfg_mode in FINOPS_LEADERBOARD_BILLING_MODES:
+                return cfg_mode
+        except Exception:
+            pass
+    return cns_config.DEFAULT_FINOPS_BILLING_MODE
+
+
 def compute_finops_leaderboard(
     repo_root: Path | str,
     epic_filter: str | None = None,
@@ -3104,9 +3139,16 @@ def compute_finops_leaderboard(
     include_private: bool = True,
     since_days: int | None = None,
     now_epoch: float | None = None,
+    billing_mode: str | None = None,
 ) -> dict[str, Any]:
     """Compute empirical multi-agent FinOps leaderboard combining rollup, ledger, and card state."""
     root = Path(repo_root).expanduser().resolve()
+    resolved_billing_mode = resolve_finops_billing_mode(root, billing_mode=billing_mode)
+    is_subscription_mode = resolved_billing_mode == "subscription"
+    cost_basis = (
+        "api_equivalent_estimate" if is_subscription_mode else "api_billed_or_estimated"
+    )
+    cost_display_label = "API-equiv est." if is_subscription_mode else "USD"
     ref_now = float(now_epoch) if now_epoch is not None else time.time()
     cutoff_epoch: float | None = None
     if since_days is not None and since_days > 0:
@@ -3703,17 +3745,23 @@ def compute_finops_leaderboard(
             for bk, bv in unattr_breakdown.items()
         },
         "last_ingest_at": _read_last_ingest_at(root),
+        "billing_mode": resolved_billing_mode,
+        "is_subscription_mode": is_subscription_mode,
+        "cost_basis": cost_basis,
+        "cost_display_label": cost_display_label,
     }
 
     return {
         "version": 1,
         "generated_at": _utc_iso(),
         "repo_name": root.name,
+        "billing_mode": resolved_billing_mode,
         "filters": {
             "epic": epic_filter,
             "card": card_filter,
             "include_private": bool(include_private),
             "since_days": since_days,
+            "billing_mode": resolved_billing_mode,
         },
         "rows": rows,
         "by_stage": by_stage,
@@ -3805,9 +3853,21 @@ def format_leaderboard_text(leaderboard: dict[str, Any]) -> str:
     data = leaderboard if isinstance(leaderboard, dict) else {}
     rows = [r for r in (data.get("rows") or []) if isinstance(r, dict)]
     summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
+    raw_bm = summary.get("billing_mode") or data.get("billing_mode") or cns_config.DEFAULT_FINOPS_BILLING_MODE
+    is_sub = (
+        str(raw_bm).strip().lower() == "subscription"
+        or summary.get("is_subscription_mode") is True
+    )
     sum_ch = summary.get("cache_hit_pct")
     sum_ch_str = f"{float(sum_ch):.1f}%" if isinstance(sum_ch, (int, float)) and not isinstance(sum_ch, bool) else "—"
-    lines = [f"SwarmCNS FinOps Leaderboard ({len(rows)} group(s), cache_hit={sum_ch_str})"]
+    sum_tokens = _nonneg_int(summary.get("total_tokens"))
+    if is_sub:
+        lines = [
+            f"SwarmCNS FinOps Leaderboard ({len(rows)} group(s), billing_mode=subscription, total_tokens={sum_tokens}, cache_hit={sum_ch_str})",
+            "  billing_mode: subscription (quota/token-first view; USD figures are API-equiv est.)",
+        ]
+    else:
+        lines = [f"SwarmCNS FinOps Leaderboard ({len(rows)} group(s), cache_hit={sum_ch_str})"]
     if summary.get("has_cost_telemetry") is False and (
         _nonneg_int(summary.get("total_verified_cards")) > 0 or rows
     ):
@@ -3858,15 +3918,27 @@ def format_leaderboard_text(leaderboard: dict[str, Any]) -> str:
         extra_unpriced = ""
         if _nonneg_int(row.get("unpriced_events")) > 0:
             extra_unpriced = f" unpriced_tokens={_nonneg_int(row.get('unpriced_tokens'))}"
-        lines.append(
-            f"  {row.get('model_family', '?')}/{row.get('tool', '?')} ({row.get('model', '?')}) "
-            f"verified_cards={row.get('verified_cards', 0)} "
-            f"cost_per_card={cpc_str} "
-            f"verified_cost={v_cost_str} "
-            f"rework_cost={r_cost_str} "
-            f"unattributed_cost={u_cost_str} "
-            f"tokens={row.get('total_tokens', 0)} cache_hit={ch_str} first_pass={fp_str} source={src_label}{extra_unpriced}"
-        )
+        if is_sub:
+            lines.append(
+                f"  {row.get('model_family', '?')}/{row.get('tool', '?')} ({row.get('model', '?')}) "
+                f"verified_cards={row.get('verified_cards', 0)} "
+                f"tokens={row.get('total_tokens', 0)} cache_hit={ch_str} "
+                f"cost_per_card(API-equiv est.)={cpc_str} "
+                f"verified_cost(API-equiv est.)={v_cost_str} "
+                f"rework_cost(API-equiv est.)={r_cost_str} "
+                f"unattributed_cost(API-equiv est.)={u_cost_str} "
+                f"first_pass={fp_str} source={src_label}{extra_unpriced}"
+            )
+        else:
+            lines.append(
+                f"  {row.get('model_family', '?')}/{row.get('tool', '?')} ({row.get('model', '?')}) "
+                f"verified_cards={row.get('verified_cards', 0)} "
+                f"cost_per_card={cpc_str} "
+                f"verified_cost={v_cost_str} "
+                f"rework_cost={r_cost_str} "
+                f"unattributed_cost={u_cost_str} "
+                f"tokens={row.get('total_tokens', 0)} cache_hit={ch_str} first_pass={fp_str} source={src_label}{extra_unpriced}"
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -3969,6 +4041,8 @@ def format_share_card(
                 epic_filter=filters.get("epic"),
                 card_filter=filters.get("card"),
                 include_private=False,
+                since_days=filters.get("since_days"),
+                billing_mode=filters.get("billing_mode"),
             )
 
     private_terms = _collect_private_terms(repo_root)
@@ -3994,6 +4068,13 @@ def format_share_card(
         "### SwarmCNS Empirical FinOps Leaderboard",
         f"- **Repository:** {repo_label} · **Sample:** n={total_n} verified cards · **Pricing:** `{pricing_badge}`",
     ]
+    if (
+        str(summary.get("billing_mode") or data.get("billing_mode") or "").strip().lower() == "subscription"
+        or summary.get("is_subscription_mode") is True
+    ):
+        lines.append(
+            "- **Billing Mode:** `subscription` (quota/token-first view; USD figures are API-equiv est.)."
+        )
     if total_n < DEFAULT_MIN_SAMPLE_CARDS:
         lines.append(
             f"- **Sample Advisory:** Low sample size (`n={total_n}`; recommend `n>={DEFAULT_MIN_SAMPLE_CARDS}` verified cards)."
@@ -4134,6 +4215,7 @@ __all__ = [
     "DEFAULT_PRICING_FALLBACK",
     "DEFAULT_PRICING_STALE_AFTER_DAYS",
     "FINOPS_ATTRIBUTION_GATE_DECISIONS",
+    "FINOPS_LEADERBOARD_BILLING_MODES",
     "REWORK_ATTEMPT_OUTCOMES",
     "VALID_ATTEMPT_OUTCOMES",
     "VALID_BILLING_MODES",
@@ -4162,6 +4244,7 @@ __all__ = [
     "local_pricing_path",
     "record_explicit_usage",
     "reprice_unpriced_records",
+    "resolve_finops_billing_mode",
     "resolve_model_family",
     "resolve_model_pricing",
     "summarize_unpriced_and_prefix_models",

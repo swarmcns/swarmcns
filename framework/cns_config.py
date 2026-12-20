@@ -7689,6 +7689,8 @@ DEFAULT_FINOPS_AUTO_INGEST_ENABLED: bool = False
 DEFAULT_FINOPS_AUTO_INGEST_COOLDOWN_MINUTES: int = 15
 MIN_FINOPS_AUTO_INGEST_COOLDOWN_MINUTES: int = 5
 MAX_FINOPS_AUTO_INGEST_COOLDOWN_MINUTES: int = 1440
+DEFAULT_FINOPS_BILLING_MODE: str = "api"
+VALID_FINOPS_BILLING_MODES: tuple[str, ...] = ("api", "subscription")
 
 
 def load_finops_config(cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -7696,6 +7698,7 @@ def load_finops_config(cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
     defaults: dict[str, Any] = {
         "auto_ingest_enabled": DEFAULT_FINOPS_AUTO_INGEST_ENABLED,
         "auto_ingest_cooldown_minutes": DEFAULT_FINOPS_AUTO_INGEST_COOLDOWN_MINUTES,
+        "billing_mode": DEFAULT_FINOPS_BILLING_MODE,
     }
     if cfg is None:
         try:
@@ -7718,6 +7721,11 @@ def load_finops_config(cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
         minimum=MIN_FINOPS_AUTO_INGEST_COOLDOWN_MINUTES,
         maximum=MAX_FINOPS_AUTO_INGEST_COOLDOWN_MINUTES,
     )
+    raw_bm = raw.get("billing_mode")
+    if isinstance(raw_bm, str):
+        norm_bm = raw_bm.strip().lower()
+        if norm_bm in VALID_FINOPS_BILLING_MODES:
+            out["billing_mode"] = norm_bm
     return out
 
 
@@ -7733,7 +7741,7 @@ def validate_finops_config(cfg: dict[str, Any] | None) -> list[str]:
     if not isinstance(raw, dict):
         return ["finops must be a mapping"]
     errors: list[str] = []
-    known = {"auto_ingest_enabled", "auto_ingest_cooldown_minutes"}
+    known = {"auto_ingest_enabled", "auto_ingest_cooldown_minutes", "billing_mode"}
     unknown = sorted(str(k) for k in raw if str(k) not in known)
     if unknown:
         errors.append(f"finops has unknown key(s): {', '.join(unknown)}")
@@ -7751,6 +7759,15 @@ def validate_finops_config(cfg: dict[str, Any] | None) -> list[str]:
             errors.append(
                 f"finops.auto_ingest_cooldown_minutes must be an integer between "
                 f"{MIN_FINOPS_AUTO_INGEST_COOLDOWN_MINUTES} and {MAX_FINOPS_AUTO_INGEST_COOLDOWN_MINUTES}"
+            )
+    if "billing_mode" in raw and raw["billing_mode"] is not None:
+        bm_val = raw["billing_mode"]
+        if (
+            not isinstance(bm_val, str)
+            or bm_val.strip().lower() not in VALID_FINOPS_BILLING_MODES
+        ):
+            errors.append(
+                f"finops.billing_mode must be one of: {', '.join(VALID_FINOPS_BILLING_MODES)}"
             )
     return errors
 
