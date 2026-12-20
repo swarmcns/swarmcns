@@ -4974,12 +4974,21 @@ _REPO_MCP_CONFIG_RELS_DOC23: tuple[str, ...] = (
     ".mcp.json",
     ".cursor/mcp.json",
     ".vscode/mcp.json",
+    ".amp/settings.json",
+    ".gemini/settings.json",
+    "opencode.json",
+    ".zed/settings.json",
+    ".cline/cline_mcp_settings.json",
+    ".cline/mcp.json",
+    ".roo/mcp_settings.json",
+    ".roo/mcp.json",
 )
 
 _GLOBAL_MCP_CONFIG_RELS_DOC23: tuple[str, ...] = (
     ".gemini/config/plugins/cns/mcp_config.json",
     ".gemini/config/plugins/eos/mcp_config.json",
     ".gemini/config/mcp_config.json",
+    ".gemini/settings.json",
     ".cursor/mcp.json",
     ".claude.json",
     ".claude/settings.json",
@@ -4988,6 +4997,11 @@ _GLOBAL_MCP_CONFIG_RELS_DOC23: tuple[str, ...] = (
     ".openclaw/openclaw.json",
     ".config/opencode/opencode.json",
     ".config/zed/settings.json",
+    ".config/amp/settings.json",
+    ".cline/cline_mcp_settings.json",
+    ".cline/mcp.json",
+    ".roo/mcp_settings.json",
+    ".roo/mcp.json",
 )
 
 _SWARMCNS_MCP_ENTRY_NAMES: frozenset[str] = frozenset({"cns", "swarmcns", "eos"})
@@ -5092,10 +5106,16 @@ def _scan_unmerged_branches_doc22(
 def _extract_swarmcns_tilde_hits_doc23(parsed: dict[str, Any]) -> list[dict[str, str]]:
     """Inspect SwarmCNS MCP entries (``cns``, ``swarmcns``, ``eos``) for unexpanded ``~/`` paths."""
     server_maps: list[Mapping[str, Any]] = []
-    for map_key in ("mcpServers", "servers", "mcp_servers", "context_servers"):
+    for map_key in ("mcpServers", "servers", "mcp_servers", "context_servers", "amp.mcpServers"):
         candidate = parsed.get(map_key)
         if isinstance(candidate, dict):
             server_maps.append(candidate)
+
+    amp_node = parsed.get("amp")
+    if isinstance(amp_node, dict):
+        amp_servers = amp_node.get("mcpServers")
+        if isinstance(amp_servers, dict):
+            server_maps.append(amp_servers)
 
     mcp_node = parsed.get("mcp")
     if isinstance(mcp_node, dict):
@@ -5135,8 +5155,14 @@ def _extract_swarmcns_tilde_hits_doc23(parsed: dict[str, Any]) -> list[dict[str,
                 for item in cmd:
                     if _is_unexpanded_tilde_path(item):
                         _record(entry_name, "command", str(item))
-            elif isinstance(cmd, dict) and _is_unexpanded_tilde_path(cmd.get("path")):
-                _record(entry_name, "command.path", str(cmd["path"]))
+            elif isinstance(cmd, dict):
+                if _is_unexpanded_tilde_path(cmd.get("path")):
+                    _record(entry_name, "command.path", str(cmd["path"]))
+                cmd_args = cmd.get("args")
+                if isinstance(cmd_args, list):
+                    for item in cmd_args:
+                        if _is_unexpanded_tilde_path(item):
+                            _record(entry_name, "command.args", str(item))
 
             alt_cmd = entry_cfg.get("cmd")
             if _is_unexpanded_tilde_path(alt_cmd):
@@ -5150,6 +5176,57 @@ def _extract_swarmcns_tilde_hits_doc23(parsed: dict[str, Any]) -> list[dict[str,
     return hits
 
 
+def _doc23_read_contained_no_follow(
+    base_root: Path,
+    rel_path: str,
+    *,
+    max_bytes: int,
+) -> tuple[Path, str] | None:
+    """Read ``base_root / rel_path`` strictly via ArtifactStoreProvider without following symlinks.
+
+    Walks every path component from ``base_root.resolve()`` down to the leaf, fails closed if
+    any intermediate directory or the leaf file is a symlink or escapes ``base_root.resolve()``,
+    and reads through ``StoreRegistry.for_repo(base_res)`` ``read_local_path_bounded`` (which
+    enforces ``_check_confined_lexical_path``, ``O_NOFOLLOW``, and ``S_ISREG`` without ever
+    rebinding ``repo_root`` outside ``base_root``).
+    """
+    parts = Path(rel_path).parts
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        return None
+
+    base_res = base_root.resolve()
+    cur = base_res
+    for part in parts:
+        cur = cur / part
+        try:
+            if cur.is_symlink():
+                return None
+        except OSError:
+            return None
+
+    if not cur.is_file():
+        return None
+    resolved = cur.resolve()
+    if not resolved.is_relative_to(base_res):
+        return None
+
+    cs = _storage_spi()
+    reg = cs.StoreRegistry.for_repo(base_res)
+    gp = reg.get_provider(cs.DEFAULT_MOUNT)
+    eff_viewer = cs.ViewerContext.local_cli()
+    try:
+        raw_bytes, truncated = gp.read_local_path_bounded(
+            Path(*parts),
+            viewer=eff_viewer,
+            max_bytes=max_bytes,
+        )
+    except (cs.PathEscapeError, cs.ArtifactNotFoundError):
+        return None
+    if truncated:
+        raise ValueError(f"Config exceeds max_bytes={max_bytes}")
+    return resolved, raw_bytes.decode("utf-8", errors="replace")
+
+
 def _scan_unexpanded_tilde_mcp_configs_doc23(
     root: Path,
     *,
@@ -5158,8 +5235,8 @@ def _scan_unexpanded_tilde_mcp_configs_doc23(
     skipped: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run read-only DOC-23 scan for unexpanded ``~/`` paths in SwarmCNS IDE MCP configs."""
-    candidates: list[tuple[Path, str, str]] = [
-        (root / rel, rel, "repo") for rel in _REPO_MCP_CONFIG_RELS_DOC23
+    candidates: list[tuple[Path, str, Path, str, str]] = [
+        (root, rel, root / rel, rel, "repo") for rel in _REPO_MCP_CONFIG_RELS_DOC23
     ]
     if include_global:
         raw_home = home_dir if home_dir is not None else Path.home()
@@ -5170,7 +5247,7 @@ def _scan_unexpanded_tilde_mcp_configs_doc23(
             pass
         for rel in _GLOBAL_MCP_CONFIG_RELS_DOC23:
             gp = eff_home.joinpath(*Path(rel).parts)
-            candidates.append((gp, str(gp), "global"))
+            candidates.append((eff_home, rel, gp, str(gp), "global"))
 
     findings: list[dict[str, Any]] = []
     seen_resolved: set[Path] = set()
@@ -5178,30 +5255,23 @@ def _scan_unexpanded_tilde_mcp_configs_doc23(
     malformed_files = 0
     flagged_files = 0
 
-    for cfg_path, display_path, scope in candidates:
+    for base_root, rel, cfg_path, display_path, scope in candidates:
         try:
-            if cfg_path.is_symlink() or not cfg_path.is_file():
-                continue
-            resolved = cfg_path.resolve()
-        except OSError as exc:
-            if skipped is not None:
-                skipped.append(f"{cfg_path} ({type(exc).__name__})")
-            continue
-        if resolved in seen_resolved:
-            continue
-        seen_resolved.add(resolved)
-
-        try:
-            raw = _store_read_text(
-                cfg_path,
-                repo_root=root if scope == "repo" else None,
-                errors="replace",
+            read_result = _doc23_read_contained_no_follow(
+                base_root,
+                rel,
                 max_bytes=_DOC23_MAX_CONFIG_BYTES,
             )
         except Exception as exc:  # noqa: BLE001 - unreadable config never crashes doctor
             if skipped is not None:
                 skipped.append(f"{cfg_path} ({type(exc).__name__})")
             continue
+        if read_result is None:
+            continue
+        resolved, raw = read_result
+        if resolved in seen_resolved:
+            continue
+        seen_resolved.add(resolved)
 
         files_scanned += 1
         try:

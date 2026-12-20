@@ -1838,26 +1838,53 @@ _FRONTDOOR_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 
 
 def _strip_inline_code_spans(line: str) -> str:
-    """Remove Markdown inline backtick code spans in linear time."""
-    out: list[str] = []
-    i = 0
+    """Remove Markdown inline backtick code spans in O(N) per CommonMark §6.1."""
+    if "`" not in line:
+        return line
     n = len(line)
-    while i < n:
-        if line[i] != "`":
-            out.append(line[i])
-            i += 1
-            continue
-        j = i
-        while j < n and line[j] == "`":
-            j += 1
-        ticks = line[i:j]
-        close = line.find(ticks, j)
-        if close == -1:
-            out.append(ticks)
-            i = j
-        else:
+    runs: list[tuple[int, int]] = []
+    pos = 0
+    while pos < n:
+        idx = line.find("`", pos)
+        if idx == -1:
+            break
+        end = idx
+        while end < n and line[end] == "`":
+            end += 1
+        runs.append((idx, end - idx))
+        pos = end
+
+    by_len: dict[int, list[int]] = {}
+    for r_idx, (_start, r_len) in enumerate(runs):
+        by_len.setdefault(r_len, []).append(r_idx)
+    next_cursor: dict[int, int] = {r_len: 0 for r_len in by_len}
+
+    out: list[str] = []
+    str_pos = 0
+    r_idx = 0
+    num_runs = len(runs)
+    while r_idx < num_runs:
+        start, r_len = runs[r_idx]
+        if start > str_pos:
+            out.append(line[str_pos:start])
+        candidates = by_len[r_len]
+        cur = next_cursor[r_len]
+        while cur < len(candidates) and candidates[cur] <= r_idx:
+            cur += 1
+        next_cursor[r_len] = cur
+        if cur < len(candidates):
+            close_r_idx = candidates[cur]
+            close_start, close_len = runs[close_r_idx]
             out.append(" ")
-            i = close + len(ticks)
+            str_pos = close_start + close_len
+            next_cursor[r_len] = cur + 1
+            r_idx = close_r_idx + 1
+        else:
+            out.append(line[start : start + r_len])
+            str_pos = start + r_len
+            r_idx += 1
+    if str_pos < n:
+        out.append(line[str_pos:])
     return "".join(out)
 
 
@@ -1886,11 +1913,16 @@ def check_frontdoor_external_hygiene(
             m_fence = _FRONTDOOR_FENCE_RE.match(line)
             if m_fence:
                 marker = m_fence.group(1)
+                info_string = line[m_fence.end():]
                 if not fence_char:
-                    fence_char = marker[0]
-                    fence_len = len(marker)
-                    continue
-                if marker[0] == fence_char and len(marker) >= fence_len and not line[m_fence.end():].strip():
+                    if marker[0] == "`" and "`" in info_string:
+                        # CommonMark §4.5: backtick fence info strings cannot contain backticks.
+                        pass
+                    else:
+                        fence_char = marker[0]
+                        fence_len = len(marker)
+                        continue
+                elif marker[0] == fence_char and len(marker) >= fence_len and not info_string.strip():
                     fence_char = ""
                     fence_len = 0
                     continue

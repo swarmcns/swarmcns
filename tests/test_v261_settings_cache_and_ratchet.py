@@ -429,3 +429,61 @@ def test_frontdoor_hygiene_scans_i18n_and_resumes_after_fence(tmp_path: Path) ->
     assert "docs/i18n/QUICKSTART.fr.md:2" in joined
     assert "EPIC_055_SUB" in joined
     assert "IDE-42" in joined
+
+
+def test_frontdoor_hygiene_commonmark_61_unmatched_backtick_does_not_swallow_prose(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "README.md").write_text(
+        "\n".join(
+            [
+                "# SwarmCNS",
+                "Unmatched ` before Wave-2 and ``code`` stays caught.",
+                "Unmatched `` before Bucket-3 and `code` stays caught.",
+                "Safe ``Bucket 3 ` 19-Module Parity`` span stays skipped.",
+                "Safe ``Wave-2 ``` inside double-backtick span`` stays skipped.",
+                "Single ` then ``code`` then Wave-2 trailing.",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    errors: list[str] = []
+    invariants.check_frontdoor_external_hygiene(errors, repo_root=tmp_path)
+    joined = "\n".join(errors)
+    assert len(errors) == 3
+    assert "README.md:2" in joined
+    assert "Wave-2" in joined
+    assert "README.md:3" in joined
+    assert "Bucket-3" in joined
+    assert "README.md:6" in joined
+    assert "README.md:4" not in joined
+    assert "README.md:5" not in joined
+
+
+def test_frontdoor_hygiene_commonmark_45_backtick_info_string_not_fence(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "README.md").write_text(
+        "\n".join(
+            [
+                "# SwarmCNS",
+                "```cmd``` Wave-2",
+                "Line after inline triple-backtick still catches Bucket-3.",
+                "```bash `nope` Wave-2",
+                "Line after bad info string still catches IDE-99.",
+                "```bash",
+                "Wave-2 inside real fence stays ignored.",
+                "```",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    errors: list[str] = []
+    invariants.check_frontdoor_external_hygiene(errors, repo_root=tmp_path)
+    joined = "\n".join(errors)
+    assert len(errors) == 4
+    assert "README.md:2" in joined
+    assert "README.md:3" in joined
+    assert "README.md:4" in joined
+    assert "README.md:5" in joined
+    assert "README.md:7" not in joined

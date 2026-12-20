@@ -335,6 +335,190 @@ def test_doc23_malformed_json_and_symlinks_fail_closed_safely(
     assert summary["flagged_files"] == 0
 
 
+def test_doc23_symlinked_parent_dir_blocked_without_leak(
+    tmp_path: Path,
+    _isolate_home: Path,
+) -> None:
+    repo = _init_git_repo(tmp_path / "symlink_parent_repo")
+    ext_dir = tmp_path / "external_secret_dir"
+    ext_dir.mkdir()
+    (ext_dir / "mcp.json").write_text(
+        json.dumps({"mcpServers": {"cns": {"command": "~/.cns/bin/cns", "args": ["mcp", "serve"]}}}),
+        encoding="utf-8",
+    )
+    # Symlink repo/.cursor -> external directory containing mcp.json
+    (repo / ".cursor").symlink_to(ext_dir)
+
+    rep = cns_doctor.run_doctor(repo, include_global=False, check_epics=False)
+    assert [f for f in rep["findings"] if f["code"] == "DOC-23"] == []
+    assert rep["mcp_tilde_summary"]["files_scanned"] == 0
+    assert rep["mcp_tilde_summary"]["flagged_files"] == 0
+    serialized = json.dumps(rep)
+    assert "external_secret_dir" not in serialized
+    assert "~/.cns/bin/cns" not in serialized
+
+    # Also verify global symlinked parent directory is skipped without leaking
+    ext_global = tmp_path / "external_global_config"
+    (ext_global / "amp").mkdir(parents=True)
+    (ext_global / "amp" / "settings.json").write_text(
+        json.dumps({"amp.mcpServers": {"cns": {"command": "~/.cns/bin/cns"}}}),
+        encoding="utf-8",
+    )
+    (_isolate_home / ".config").symlink_to(ext_global)
+
+    rep_global = cns_doctor.run_doctor(
+        repo,
+        include_global=True,
+        check_epics=False,
+        home_dir=_isolate_home,
+    )
+    assert [f for f in rep_global["findings"] if f["code"] == "DOC-23"] == []
+    assert rep_global["mcp_tilde_summary"]["files_scanned"] == 0
+    serialized_global = json.dumps(rep_global)
+    assert "external_global_config" not in serialized_global
+    assert "external_secret_dir" not in serialized_global
+
+
+def test_doc23_zed_command_args_and_registered_mcp_clients(
+    tmp_path: Path,
+    _isolate_home: Path,
+) -> None:
+    repo = _init_git_repo(tmp_path / "all_clients_mcp")
+    fake_home = _isolate_home
+
+    # Zed repo-local: clean command.path, dirty command.args
+    (repo / ".zed").mkdir()
+    (repo / ".zed" / "settings.json").write_text(
+        json.dumps(
+            {
+                "context_servers": {
+                    "cns": {
+                        "command": {
+                            "path": "python3",
+                            "args": ["~/.cns/bin/cns", "mcp", "serve"],
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Sourcegraph Amp repo-local: flat "amp.mcpServers" key
+    (repo / ".amp").mkdir()
+    (repo / ".amp" / "settings.json").write_text(
+        json.dumps(
+            {
+                "amp.mcpServers": {
+                    "cns": {
+                        "command": "~/.cns/bin/cns",
+                        "args": ["mcp", "serve"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Sourcegraph Amp global: nested {"amp": {"mcpServers": ...}} key
+    amp_global = fake_home / ".config" / "amp" / "settings.json"
+    amp_global.parent.mkdir(parents=True, exist_ok=True)
+    amp_global.write_text(
+        json.dumps(
+            {
+                "amp": {
+                    "mcpServers": {
+                        "swarmcns": {
+                            "command": "~/.cns/bin/cns",
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Gemini CLI repo-local & global
+    (repo / ".gemini").mkdir()
+    (repo / ".gemini" / "settings.json").write_text(
+        json.dumps({"mcpServers": {"cns": {"command": "~/.cns/bin/cns"}}}),
+        encoding="utf-8",
+    )
+    gemini_global = fake_home / ".gemini" / "settings.json"
+    gemini_global.parent.mkdir(parents=True, exist_ok=True)
+    gemini_global.write_text(
+        json.dumps({"mcpServers": {"cns": {"command": "python3", "args": ["~/.cns/bin/cns"]}}}),
+        encoding="utf-8",
+    )
+
+    # OpenCode repo-local
+    (repo / "opencode.json").write_text(
+        json.dumps({"mcp": {"cns": {"type": "local", "command": ["~/.cns/bin/cns", "mcp", "serve"]}}}),
+        encoding="utf-8",
+    )
+
+    # Cline repo-local (both filenames) & global
+    (repo / ".cline").mkdir()
+    (repo / ".cline" / "cline_mcp_settings.json").write_text(
+        json.dumps({"mcpServers": {"cns": {"command": "~/.cns/bin/cns"}}}),
+        encoding="utf-8",
+    )
+    (repo / ".cline" / "mcp.json").write_text(
+        json.dumps({"mcpServers": {"swarmcns": {"command": "~/.cns/bin/cns"}}}),
+        encoding="utf-8",
+    )
+    cline_global = fake_home / ".cline" / "mcp.json"
+    cline_global.parent.mkdir(parents=True, exist_ok=True)
+    cline_global.write_text(
+        json.dumps({"mcpServers": {"cns": {"command": "~/.cns/bin/cns"}}}),
+        encoding="utf-8",
+    )
+
+    # Roo Code repo-local (both filenames)
+    (repo / ".roo").mkdir()
+    (repo / ".roo" / "mcp_settings.json").write_text(
+        json.dumps({"mcpServers": {"cns": {"command": "~/.cns/bin/cns"}}}),
+        encoding="utf-8",
+    )
+    (repo / ".roo" / "mcp.json").write_text(
+        json.dumps({"mcpServers": {"eos": {"command": "~/.eos/bin/eos"}}}),
+        encoding="utf-8",
+    )
+
+    # Repo-only scan (--no-global)
+    rep_local = cns_doctor.run_doctor(repo, include_global=False, check_epics=False)
+    by_path_local = {f["path"]: f for f in rep_local["findings"] if f["code"] == "DOC-23"}
+    expected_repo_paths = {
+        ".zed/settings.json",
+        ".amp/settings.json",
+        ".gemini/settings.json",
+        "opencode.json",
+        ".cline/cline_mcp_settings.json",
+        ".cline/mcp.json",
+        ".roo/mcp_settings.json",
+        ".roo/mcp.json",
+    }
+    assert set(by_path_local.keys()) == expected_repo_paths
+    assert by_path_local[".zed/settings.json"]["details"]["hits"] == [
+        {"entry": "cns", "field": "command.args", "value": "~/.cns/bin/cns"}
+    ]
+    assert by_path_local[".amp/settings.json"]["details"]["hits"] == [
+        {"entry": "cns", "field": "command", "value": "~/.cns/bin/cns"}
+    ]
+
+    # With globals included
+    rep_global = cns_doctor.run_doctor(
+        repo,
+        include_global=True,
+        check_epics=False,
+        home_dir=fake_home,
+    )
+    flagged_full = {f["details"]["full_path"] for f in rep_global["findings"] if f["code"] == "DOC-23"}
+    assert str(amp_global.resolve()) in flagged_full
+    assert str(gemini_global.resolve()) in flagged_full
+    assert str(cline_global.resolve()) in flagged_full
+
+
 # ---------------------------------------------------------------------------
 # Dev requirements floor check
 # ---------------------------------------------------------------------------
