@@ -456,6 +456,13 @@
     finopsRepo: null,
     finopsEpicFilter: "all",
     finopsSinceDays: "all",
+    finopsBillingMode:
+      typeof RUNTIME !== "undefined" &&
+      RUNTIME &&
+      String(RUNTIME.finops_billing_mode || "").trim().toLowerCase() === "subscription"
+        ? "subscription"
+        : "api",
+    finopsReqToken: 0,
     finopsShareCardMarkdown: "",
     doctorNoticeData: null,
     doctorNoticeRepo: null,
@@ -22643,6 +22650,31 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     return { enabled, cooldown_minutes: cooldown };
   }
 
+  function normalizeFinopsBillingMode(val) {
+    return String(val == null ? "" : val).trim().toLowerCase() === "subscription" ? "subscription" : "api";
+  }
+
+  function getPersistedFinopsBillingMode() {
+    const s = state.chatSettings && typeof state.chatSettings === "object" ? state.chatSettings : null;
+    const fn = s && s.finops && typeof s.finops === "object" ? s.finops : null;
+    if (fn && typeof fn.billing_mode === "string" && fn.billing_mode.trim()) {
+      return normalizeFinopsBillingMode(fn.billing_mode);
+    }
+    if (s && typeof s.finops_billing_mode === "string" && s.finops_billing_mode.trim()) {
+      return normalizeFinopsBillingMode(s.finops_billing_mode);
+    }
+    if (RUNTIME && typeof RUNTIME.finops_billing_mode === "string" && RUNTIME.finops_billing_mode.trim()) {
+      return normalizeFinopsBillingMode(RUNTIME.finops_billing_mode);
+    }
+    return "api";
+  }
+
+  function getFinopsBillingMode() {
+    const rawState = typeof state.finopsBillingMode === "string" ? state.finopsBillingMode.trim() : "";
+    if (rawState) return normalizeFinopsBillingMode(rawState);
+    return getPersistedFinopsBillingMode();
+  }
+
   function syncRuntimeFinopsAutoIngest(settingsObj) {
     if (!settingsObj || typeof settingsObj !== "object" || !RUNTIME) return;
     const fn = settingsObj.finops && typeof settingsObj.finops === "object" ? settingsObj.finops : null;
@@ -22652,6 +22684,78 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     } else if (typeof settingsObj.finops_auto_ingest_enabled === "boolean") {
       RUNTIME.finops_auto_ingest_enabled = Boolean(settingsObj.finops_auto_ingest_enabled);
       RUNTIME.finops_auto_ingest_cooldown_minutes = _clampFinopsCooldown(settingsObj.finops_auto_ingest_cooldown_minutes, 15);
+    }
+    const rawBm = fn && typeof fn.billing_mode === "string"
+      ? fn.billing_mode
+      : typeof settingsObj.finops_billing_mode === "string"
+      ? settingsObj.finops_billing_mode
+      : null;
+    if (rawBm !== null && rawBm.trim()) {
+      const normBm = normalizeFinopsBillingMode(rawBm);
+      RUNTIME.finops_billing_mode = normBm;
+      state.finopsBillingMode = normBm;
+    }
+  }
+
+  async function saveFinopsBillingModeRequest(billingModeVal, statusEl, selectEl) {
+    if (!RUNTIME || !RUNTIME.writable || !RUNTIME.settings_api || RUNTIME.untrusted_forced_readonly) {
+      showToast(t("settings.finops_auto_ingest_readonly_hint"), "warn");
+      if (selectEl) selectEl.value = getPersistedFinopsBillingMode();
+      return null;
+    }
+    const normBm = normalizeFinopsBillingMode(billingModeVal);
+    if (selectEl) selectEl.disabled = true;
+    try {
+      const { res, data } = await apiPostJson(RUNTIME.settings_api, {
+        scope: "repo",
+        finops: {
+          billing_mode: normBm,
+        },
+      });
+      if (!res || !res.ok || !data || data.ok === false) {
+        const errMsg = (data && (data.message || data.error)) || t("settings.finops_billing_mode_save_failed");
+        if (selectEl) selectEl.value = getPersistedFinopsBillingMode();
+        if (statusEl) setPrivacyStatusMsg(statusEl, errMsg, "error");
+        showToast(errMsg, "error");
+        return null;
+      }
+      if (data.settings && typeof data.settings === "object") {
+        state.chatSettings = data.settings;
+        syncRuntimeFinopsAutoIngest(data.settings);
+      } else {
+        if (!state.chatSettings || typeof state.chatSettings !== "object") state.chatSettings = {};
+        const prevFn = state.chatSettings.finops && typeof state.chatSettings.finops === "object"
+          ? { ...state.chatSettings.finops }
+          : {};
+        prevFn.billing_mode = normBm;
+        state.chatSettings.finops = prevFn;
+        state.chatSettings.finops_billing_mode = normBm;
+        syncRuntimeFinopsAutoIngest(state.chatSettings);
+      }
+      const savedBm = getPersistedFinopsBillingMode();
+      state.finopsBillingMode = savedBm;
+      RUNTIME.finops_billing_mode = savedBm;
+      state.finopsRepo = null;
+      const modeLabel = savedBm === "subscription"
+        ? t("settings.finops_billing_mode_subscription")
+        : t("settings.finops_billing_mode_api");
+      const msg = t("settings.finops_billing_mode_saved_toast", { mode: modeLabel });
+      if (statusEl) setPrivacyStatusMsg(statusEl, msg, "ok");
+      showToast(msg, "ok");
+      if (state.tab === "finops") {
+        void fetchFinopsLeaderboard(true);
+      }
+      return data;
+    } catch (_err) {
+      const errMsg = t("settings.finops_billing_mode_save_failed");
+      if (selectEl) selectEl.value = getPersistedFinopsBillingMode();
+      if (statusEl) setPrivacyStatusMsg(statusEl, errMsg, "error");
+      showToast(errMsg, "error");
+      return null;
+    } finally {
+      if (selectEl) {
+        selectEl.disabled = !(RUNTIME && RUNTIME.writable && RUNTIME.settings_api && !RUNTIME.untrusted_forced_readonly);
+      }
     }
   }
 
@@ -22689,7 +22793,12 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         syncRuntimeFinopsAutoIngest(data.settings);
       } else {
         if (!state.chatSettings || typeof state.chatSettings !== "object") state.chatSettings = {};
-        state.chatSettings.finops = { auto_ingest_enabled: enabled, auto_ingest_cooldown_minutes: parsed };
+        const prevFn = state.chatSettings.finops && typeof state.chatSettings.finops === "object"
+          ? { ...state.chatSettings.finops }
+          : {};
+        prevFn.auto_ingest_enabled = enabled;
+        prevFn.auto_ingest_cooldown_minutes = parsed;
+        state.chatSettings.finops = prevFn;
         state.chatSettings.finops_auto_ingest_enabled = enabled;
         state.chatSettings.finops_auto_ingest_cooldown_minutes = parsed;
         syncRuntimeFinopsAutoIngest(state.chatSettings);
@@ -22795,6 +22904,26 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     cdRow.appendChild(cdInput);
     cdField.appendChild(cdRow);
     grid.appendChild(cdField);
+
+    const bmField = makePrivacyEl("label", "stream-settings-ctl");
+    bmField.appendChild(makePrivacyEl("span", "stream-settings-ctl-label", t("settings.finops_billing_mode_label")));
+    const bmSel = makePrivacyEl("select");
+    bmSel.id = "settingsFinopsBillingMode";
+    bmSel.name = "billing_mode";
+    bmSel.disabled = !canSave;
+    [
+      ["api", t("settings.finops_billing_mode_api")],
+      ["subscription", t("settings.finops_billing_mode_subscription")],
+    ].forEach(([val, lbl]) => {
+      const opt = makePrivacyEl("option", "", lbl);
+      opt.value = val;
+      bmSel.appendChild(opt);
+    });
+    bmSel.value = getPersistedFinopsBillingMode();
+    bmField.appendChild(bmSel);
+    bmField.appendChild(makePrivacyEl("span", "finops-billing-mode-hint", t("settings.finops_billing_mode_hint")));
+    grid.appendChild(bmField);
+
     form.appendChild(grid);
 
     if (!canSave) {
@@ -22807,6 +22936,10 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     statusEl.setAttribute("aria-live", "polite");
     statusEl.hidden = true;
     actions.appendChild(statusEl);
+
+    bmSel.addEventListener("change", () => {
+      void saveFinopsBillingModeRequest(bmSel.value, statusEl, bmSel);
+    });
 
     const saveBtn = makePrivacyEl("button", "btn btn-primary btn-sm", t("settings.finops_auto_ingest_save_btn"));
     saveBtn.type = "submit";
@@ -26861,16 +26994,20 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     const parts = [];
     const epicFilter = state.finopsEpicFilter && state.finopsEpicFilter !== "all" ? String(state.finopsEpicFilter) : "";
     const sinceDays = normalizeFinopsSinceDays(state.finopsSinceDays);
+    const billingMode = getFinopsBillingMode();
+    let hasExplicitBillingMode = false;
     if (extraParams && typeof extraParams === "object") {
       Object.keys(extraParams).forEach((k) => {
         const v = extraParams[k];
         if (v !== undefined && v !== null && String(v) !== "") {
+          if (k === "billing_mode") hasExplicitBillingMode = true;
           parts.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);
         }
       });
     }
     if (epicFilter) parts.push(`epic=${encodeURIComponent(epicFilter)}`);
     if (sinceDays === "7" || sinceDays === "30") parts.push(`since_days=${encodeURIComponent(sinceDays)}`);
+    if (!hasExplicitBillingMode && billingMode) parts.push(`billing_mode=${encodeURIComponent(billingMode)}`);
     if (!parts.length) return base;
     const sep = base.includes("?") ? "&" : "?";
     return `${base}${sep}${parts.join("&")}`;
@@ -26881,17 +27018,24 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     const activeRepo = getActiveRepoId();
     const epicFilter = state.finopsEpicFilter && state.finopsEpicFilter !== "all" ? state.finopsEpicFilter : "";
     const sinceDays = normalizeFinopsSinceDays(state.finopsSinceDays);
-    const cacheKey = `${activeRepo}|${epicFilter}|${sinceDays}`;
+    const billingMode = getFinopsBillingMode();
+    const cacheKey = `${activeRepo}|${epicFilter}|${sinceDays}|${billingMode}`;
     if (!force && state.finopsData && state.finopsRepo === cacheKey) {
       return state.finopsData;
     }
-    if (state.finopsLoading) return null;
+    if (!force && state.finopsLoading) return null;
+    const reqToken = (state.finopsReqToken || 0) + 1;
+    state.finopsReqToken = reqToken;
     state.finopsLoading = true;
     state.finopsError = "";
     let shouldRender = true;
     try {
       const url = buildFinopsLeaderboardUrl();
       const { res, data, fromCache } = await fetchJsonWithEtag(url, { bypassCache: Boolean(force) });
+      if (state.finopsReqToken !== reqToken) {
+        shouldRender = false;
+        return null;
+      }
       if ((!res.ok && !fromCache) || !data || data.ok === false) {
         state.finopsError = (data && data.message) || t("finops.load_failed");
         return null;
@@ -26903,11 +27047,17 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       state.finopsRepo = cacheKey;
       return data;
     } catch (_err) {
-      state.finopsError = t("finops.load_failed");
+      if (state.finopsReqToken === reqToken) {
+        state.finopsError = t("finops.load_failed");
+      } else {
+        shouldRender = false;
+      }
       return null;
     } finally {
-      state.finopsLoading = false;
-      if (shouldRender && state.tab === "finops") renderFinops({ skipFetch: true });
+      if (state.finopsReqToken === reqToken) {
+        state.finopsLoading = false;
+        if (shouldRender && state.tab === "finops") renderFinops({ skipFetch: true });
+      }
     }
   }
 
@@ -26995,7 +27145,10 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
 
     const epicFilter = state.finopsEpicFilter && state.finopsEpicFilter !== "all" ? state.finopsEpicFilter : "";
     const sinceDays = normalizeFinopsSinceDays(state.finopsSinceDays);
-    const cacheKey = `${activeRepo}|${epicFilter}|${sinceDays}`;
+    const billingMode = getFinopsBillingMode();
+    const cacheKey = `${activeRepo}|${epicFilter}|${sinceDays}|${billingMode}`;
+    const defaultBillingMode = normalizeFinopsBillingMode(RUNTIME && RUNTIME.finops_billing_mode);
+    const canReuseIngestLb = sinceDays === "all" && billingMode === defaultBillingMode;
 
     recordFinopsAutoIngestRun(activeRepo, nowMs);
     state.finopsAutoIngestInFlight = true;
@@ -27010,7 +27163,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       const imported = Number((data.ingested_events != null ? data.ingested_events : data.imported) || 0);
       if (imported > 0) {
         broadcastSyncEvent("data-mutated", { url: ingestUrl });
-        if (sinceDays === "all" && data.leaderboard && typeof data.leaderboard === "object") {
+        if (canReuseIngestLb && data.leaderboard && typeof data.leaderboard === "object") {
           state.finopsData = data.leaderboard;
           state.finopsRepo = cacheKey;
           state.finopsError = "";
@@ -27018,7 +27171,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
           state.finopsRepo = null;
         }
         if (state.tab === "finops") {
-          if (sinceDays === "all" && data.leaderboard && typeof data.leaderboard === "object") {
+          if (canReuseIngestLb && data.leaderboard && typeof data.leaderboard === "object") {
             renderFinops({ skipFetch: true });
           } else {
             await fetchFinopsLeaderboard(true);
@@ -27039,7 +27192,10 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     const activeRepo = getActiveRepoId();
     const epicFilter = state.finopsEpicFilter && state.finopsEpicFilter !== "all" ? state.finopsEpicFilter : "";
     const sinceDays = normalizeFinopsSinceDays(state.finopsSinceDays);
-    const cacheKey = `${activeRepo}|${epicFilter}|${sinceDays}`;
+    const billingMode = getFinopsBillingMode();
+    const cacheKey = `${activeRepo}|${epicFilter}|${sinceDays}|${billingMode}`;
+    const defaultBillingMode = normalizeFinopsBillingMode(RUNTIME && RUNTIME.finops_billing_mode);
+    const canReuseIngestLb = sinceDays === "all" && billingMode === defaultBillingMode;
     const ingestUrl = buildFinopsIngestUrl();
     if (!ingestUrl) return;
     recordFinopsAutoIngestRun(activeRepo, Date.now());
@@ -27052,7 +27208,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         showToast((data && data.message) || t("finops.ingest_failed"), "error");
         return;
       }
-      if (sinceDays === "all" && data.leaderboard && typeof data.leaderboard === "object") {
+      if (canReuseIngestLb && data.leaderboard && typeof data.leaderboard === "object") {
         state.finopsData = data.leaderboard;
         state.finopsRepo = cacheKey;
         state.finopsError = "";
@@ -27143,6 +27299,27 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     });
     leftGroup.appendChild(sinceSel);
 
+    const billingSel = document.createElement("select");
+    billingSel.id = "finopsBillingModeSelect";
+    billingSel.setAttribute("aria-label", t("finops.billing_mode_aria"));
+    [
+      { val: "api", label: t("finops.billing_mode_api") },
+      { val: "subscription", label: t("finops.billing_mode_subscription") },
+    ].forEach((bm) => {
+      const opt = document.createElement("option");
+      opt.value = bm.val;
+      opt.textContent = bm.label;
+      billingSel.appendChild(opt);
+    });
+    const selectedBillingMode = options.billingMode !== undefined
+      ? normalizeFinopsBillingMode(options.billingMode)
+      : getFinopsBillingMode();
+    billingSel.value = selectedBillingMode;
+    billingSel.addEventListener("change", () => {
+      if (typeof options.onBillingModeChange === "function") options.onBillingModeChange(billingSel.value);
+    });
+    leftGroup.appendChild(billingSel);
+
     toolbar.appendChild(leftGroup);
 
     const rightGroup = _makeSafeEl("div", "toolbar-group");
@@ -27213,11 +27390,35 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     }
 
     const sum = lb.summary || {};
+    const isSubscriptionMode = selectedBillingMode === "subscription" || sum.is_subscription_mode === true;
     const rowsForTelemetry = Array.isArray(lb.rows) ? lb.rows : [];
     // Zero-telemetry ledgers (lifecycle markers only) must not masquerade as a real $0.0000 spend.
     const noTelemetry =
       sum.has_cost_telemetry === false && (Number(sum.total_verified_cards || 0) > 0 || rowsForTelemetry.length > 0);
     const kpiUsd = (v) => (noTelemetry || v === null || v === undefined ? "—" : formatFinopsUsd(v));
+    if (isSubscriptionMode) {
+      const subBanner = _makeSafeEl("div", "finops-billing-mode-badge");
+      subBanner.setAttribute("role", "note");
+      subBanner.appendChild(
+        _makeSafeEl("span", "pill pill-live finops-billing-mode-pill", t("finops.billing_mode_subscription_badge"))
+      );
+      const totalTokensNum = Number(sum.total_tokens);
+      const tokensStr = Number.isFinite(totalTokensNum) && totalTokensNum > 0
+        ? formatLocalizedNumber(totalTokensNum)
+        : "—";
+      const cacheHitStr = formatFinopsCacheHitPct(sum.cache_hit_pct, sum.cache_hit_ratio);
+      subBanner.appendChild(
+        _makeSafeEl(
+          "span",
+          "finops-billing-mode-note",
+          t("finops.billing_mode_subscription_note", {
+            tokens: tokensStr,
+            cache_hit: cacheHitStr,
+          })
+        )
+      );
+      hostEl.appendChild(subBanner);
+    }
     if (noTelemetry) {
       const noticeBox = _makeSafeEl("div", "finops-advisory-banner finops-no-telemetry-notice");
       noticeBox.appendChild(_makeSafeEl("strong", "", t("finops.unmetered_title")));
@@ -27244,10 +27445,13 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       }
       hostEl.appendChild(noticeBox);
     }
+    const verifiedCostLabel = isSubscriptionMode
+      ? t("finops.kpi_verified_cost_api_equiv")
+      : t("finops.kpi_verified_cost");
     const kpiGrid = _makeSafeEl("div", "finops-kpi-grid");
     [
       { label: t("finops.kpi_verified_cards"), val: String(Number(sum.total_verified_cards || 0)) },
-      { label: t("finops.kpi_verified_cost"), val: kpiUsd(sum.verified_cost_usd) },
+      { label: verifiedCostLabel, val: kpiUsd(sum.verified_cost_usd) },
       { label: t("finops.kpi_rework_cost"), val: kpiUsd(sum.rework_cost_usd) },
       { label: t("finops.kpi_unattributed_cost"), val: kpiUsd(sum.unattributed_cost_usd) },
       { label: t("finops.kpi_first_pass"), val: formatFinopsRate(sum.first_pass_verify_rate) },
@@ -27424,7 +27628,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       [
         t("finops.col_stage"),
         t("finops.col_verified_cards"),
-        t("finops.kpi_verified_cost"),
+        verifiedCostLabel,
         t("finops.kpi_rework_cost"),
         t("finops.col_first_pass"),
         t("finops.col_median_cycle"),
@@ -27466,7 +27670,8 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     const activeRepo = getActiveRepoId();
     const epicFilter = state.finopsEpicFilter && state.finopsEpicFilter !== "all" ? state.finopsEpicFilter : "";
     const sinceDays = normalizeFinopsSinceDays(state.finopsSinceDays);
-    const cacheKey = `${activeRepo}|${epicFilter}|${sinceDays}`;
+    const billingMode = getFinopsBillingMode();
+    const cacheKey = `${activeRepo}|${epicFilter}|${sinceDays}|${billingMode}`;
     if (RUNTIME.finops_leaderboard_api && !options.skipFetch && state.finopsRepo !== cacheKey && !state.finopsLoading && !state.finopsError) {
       fetchFinopsLeaderboard(false);
     }
@@ -27479,6 +27684,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       error: state.finopsError,
       epicFilter: state.finopsEpicFilter || "all",
       sinceDays,
+      billingMode,
       shareCardMarkdown: state.finopsShareCardMarkdown,
       onEpicChange: (nextEpic) => {
         state.finopsEpicFilter = nextEpic || "all";
@@ -27488,6 +27694,24 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       onSinceDaysChange: (nextWindow) => {
         state.finopsSinceDays = normalizeFinopsSinceDays(nextWindow);
         state.finopsRepo = null;
+        fetchFinopsLeaderboard(true);
+      },
+      onBillingModeChange: (nextMode) => {
+        const normNext = normalizeFinopsBillingMode(nextMode);
+        state.finopsBillingMode = normNext;
+        state.finopsRepo = null;
+        if (state.finopsData && typeof state.finopsData === "object") {
+          state.finopsData = {
+            ...state.finopsData,
+            billing_mode: normNext,
+            summary: {
+              ...(state.finopsData.summary && typeof state.finopsData.summary === "object" ? state.finopsData.summary : {}),
+              billing_mode: normNext,
+              is_subscription_mode: normNext === "subscription",
+            },
+          };
+        }
+        if (state.tab === "finops") renderFinops({ skipFetch: true });
         fetchFinopsLeaderboard(true);
       },
       onRefresh: () => fetchFinopsLeaderboard(true),
@@ -29779,12 +30003,16 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       formatFinopsDuration,
       formatFinopsCacheHitPct,
       normalizeFinopsSinceDays,
+      normalizeFinopsBillingMode,
+      getFinopsBillingMode,
+      getPersistedFinopsBillingMode,
       buildFinopsLeaderboardUrl,
       buildFinopsIngestUrl,
       getFinopsAutoIngestPolicy,
       maybeAutoIngestFinops,
       renderFinopsAutoIngestSettingsSection,
       saveFinopsAutoIngestSettingsRequest,
+      saveFinopsBillingModeRequest,
       renderFinopsLeaderboardDom,
       renderFinops,
       sanitizeSvgDataUri,
