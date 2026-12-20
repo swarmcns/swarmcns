@@ -34,7 +34,6 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
-from urllib.parse import unquote, urlparse
 
 try:
     import cns_board
@@ -12414,7 +12413,25 @@ def _tool_housekeep_plan(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
         viewer=eff_viewer,
     )
     eff_excl_out = bool(plan.get("exclude_private", exclude_private))
-    hk_status = cns_housekeep.get_housekeep_status(server.repo_root, viewer=eff_viewer)
+    cs = streams_mod._storage_spi()
+    try:
+        hk_status = cns_housekeep.get_housekeep_status(server.repo_root, viewer=eff_viewer)
+    except (cs.ArtifactLockedError, cs.ArtifactRedactedError):
+        hk_cfg = cns_config.load_housekeeping_config(server.repo_root)
+        hk_status = {
+            "ok": True,
+            "enabled": bool(hk_cfg["enabled"]),
+            "config": hk_cfg,
+            "state_path": "<local-only>",
+            "state_redacted": True,
+            "last_run_epoch": None,
+            "last_periodic_epoch": None,
+            "last_trigger": None,
+            "last_repo_sig": None,
+            "cooldown_remaining_seconds": 0,
+            "last_summary": {},
+            "recent_runs": [],
+        }
     payload: dict[str, Any] = {
         **plan,
         "housekeep_status": hk_status,
@@ -14992,6 +15009,33 @@ def _is_plugin_install_dir(path: Path | str) -> bool:
     return True
 
 
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _pct_decode_utf8(text: str) -> str:
+    """Pure-stdlib RFC-3986 percent-decoder (UTF-8 with replacement, matching ``unquote``)."""
+    if "%" not in text:
+        return text
+    out: list[str] = []
+    raw_buf = bytearray()
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "%" and i + 2 < n and text[i + 1] in _HEX_DIGITS and text[i + 2] in _HEX_DIGITS:
+            raw_buf.append(int(text[i + 1 : i + 3], 16))
+            i += 3
+            continue
+        if raw_buf:
+            out.append(raw_buf.decode("utf-8", errors="replace"))
+            raw_buf.clear()
+        out.append(ch)
+        i += 1
+    if raw_buf:
+        out.append(raw_buf.decode("utf-8", errors="replace"))
+    return "".join(out)
+
+
 def _parse_file_uri_to_path(uri: Any) -> Path | None:
     """Parse a local ``file://`` URI into a ``Path`` (rejecting remote hosts and control chars)."""
     if not isinstance(uri, str):
@@ -14999,12 +15043,30 @@ def _parse_file_uri_to_path(uri: Any) -> Path | None:
     raw = uri.strip()
     if not raw or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
         return None
-    parsed = urlparse(raw)
-    if parsed.scheme.lower() != "file":
+    if len(raw) < 5 or raw[:5].lower() != "file:":
         return None
-    if parsed.netloc not in ("", "localhost"):
+    rest = raw[5:]
+    if rest.startswith("//"):
+        rest = rest[2:]
+        split_idx = len(rest)
+        for sep in ("/", "?", "#"):
+            pos = rest.find(sep)
+            if pos != -1 and pos < split_idx:
+                split_idx = pos
+        authority = rest[:split_idx]
+        if authority not in ("", "localhost"):
+            return None
+        tail = rest[split_idx:]
+    elif rest.startswith("/"):
+        tail = rest
+    else:
         return None
-    decoded = unquote(parsed.path or "")
+    path_end = len(tail)
+    for sep in ("?", "#"):
+        pos = tail.find(sep)
+        if pos != -1 and pos < path_end:
+            path_end = pos
+    decoded = _pct_decode_utf8(tail[:path_end])
     if not decoded:
         return None
     if os.name == "nt" and len(decoded) >= 3 and decoded[0] == "/" and decoded[2] == ":":
