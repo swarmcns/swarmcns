@@ -720,3 +720,63 @@ def test_index_knowledge_skills_respects_default_scope_and_submount_sidecars(tmp
         sub_dir="specs/submount/EPIC_002_SUB",
     )
     assert cns_skills.index_knowledge_skills(repo4, exclude_private=True) == []
+
+    # 5. P1-R46-1: Non-POSIX sqlite_local sub-mounts (omitted default_scope, db_dir, list-form ./path, root config, malformed storage).
+    repo5, _ = _seed_skill_repo(
+        "r46_sqlite_omitted_scope",
+        extra_cfg=(
+            "storage:\n"
+            "  mounts:\n"
+            "    sq_sub:\n"
+            "      backend: sqlite_local\n"
+            "      path: specs/submount\n"
+        ),
+        sub_dir="specs/submount/EPIC_002_SUB",
+    )
+    assert cns_skills.index_knowledge_skills(repo5, exclude_private=True) == []
+
+    repo6, _ = _seed_skill_repo(
+        "r46_sqlite_db_dir",
+        extra_cfg=(
+            "storage:\n"
+            "  mounts:\n"
+            "    sq_db:\n"
+            "      backend: sqlite_local\n"
+            "      db_dir: specs/submount\n"
+            "      default_scope: local_private\n"
+        ),
+        sub_dir="specs/submount/EPIC_002_SUB",
+    )
+    assert cns_skills.index_knowledge_skills(repo6, exclude_private=True) == []
+
+    repo7, _ = _seed_skill_repo(
+        "r46_list_mounts",
+        extra_cfg=(
+            "storage:\n"
+            "  mounts:\n"
+            "    - mount_id: sq_list\n"
+            "      backend: sqlite_local\n"
+            "      path: ./specs/submount\n"
+            "      default_scope: repo_private\n"
+        ),
+        sub_dir="specs/submount/EPIC_002_SUB",
+    )
+    assert cns_skills.index_knowledge_skills(repo7, exclude_private=True) == []
+
+    repo8, _ = _seed_skill_repo("r46_root_cfg", sub_dir="specs/submount/EPIC_002_SUB")
+    for legacy_cfg in (repo8 / "eos" / "eos_repo_config.yaml", repo8 / "eos" / "cns_repo_config.yaml"):
+        if legacy_cfg.exists():
+            legacy_cfg.unlink()
+    (repo8 / "cns_repo_config.yaml").write_text(
+        "storage:\n  mounts:\n    sq_root:\n      backend: sqlite_local\n      path: specs/submount\n      default_scope: repo_private\n",
+        encoding="utf-8",
+    )
+    assert cns_skills.index_knowledge_skills(repo8, exclude_private=True) == []
+
+    for bad_name, bad_yaml in (
+        ("r46_bad_st", "storage: 123\n"),
+        ("r46_bad_ds", "storage:\n  default_scope: 123\n"),
+        ("r46_bad_mnts", "storage:\n  mounts: 123\n"),
+    ):
+        r_bad, _ = _seed_skill_repo(bad_name, extra_cfg=bad_yaml)
+        assert cns_skills.index_knowledge_skills(r_bad, exclude_private=True) == []

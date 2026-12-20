@@ -3498,18 +3498,37 @@ def index_knowledge_skills(
             try:
                 git_store = _cs_git_mod.GitPlainStore(root)
                 store_reg = _cs_mod.StoreRegistry.for_repo(root)
-                cfg_obj = cns_config.load_repo_config(root) if cns_config is not None else {}
-                st_cfg = cfg_obj.get("storage") if isinstance(cfg_obj, dict) else None
-                raw_mounts = st_cfg.get("mounts") if isinstance(st_cfg, dict) else None
-                if isinstance(raw_mounts, dict):
-                    for _mid, _mcfg in raw_mounts.items():
-                        if not isinstance(_mcfg, dict):
-                            continue
-                        _m_scope = str(_mcfg.get("default_scope") or "").strip().lower()
-                        if _m_scope and _m_scope != _cs_mod.SCOPE_PUBLIC:
-                            _m_path = str(_mcfg.get("path") or _mcfg.get("root") or "").strip().replace("\\", "/").strip("/")
-                            if _m_path:
-                                non_public_mount_prefixes.append(_m_path)
+                cfg_obj = _cs_mod.StoreRegistry._lazy_load_repo_storage_config(root)
+                if cfg_obj is not None:
+                    if not isinstance(cfg_obj, dict):
+                        raise ValueError("Invalid repo storage config")
+                    st_cfg = cfg_obj.get("storage")
+                    if st_cfg is not None:
+                        if not isinstance(st_cfg, dict):
+                            raise ValueError("storage section must be a mapping")
+                        raw_def_sc = st_cfg.get("default_scope")
+                        if raw_def_sc is not None:
+                            if not isinstance(raw_def_sc, str) or not raw_def_sc.strip():
+                                raise ValueError("storage.default_scope must be a non-empty string")
+                            _cs_mod.validate_scope_id(raw_def_sc.strip())
+                        mounts_cfg = cns_config.load_storage_mounts_config(cfg_obj, repo_root=root)
+                        for _mid, _mnorm in mounts_cfg.items():
+                            if store_reg.get_mount(_mid).default_scope != _cs_mod.SCOPE_PUBLIC:
+                                for _path_key in ("path", "db_dir"):
+                                    _raw_p = _mnorm.get(_path_key)
+                                    if not isinstance(_raw_p, str) or not _raw_p.strip() or _raw_p.strip() == ":memory:":
+                                        continue
+                                    _p_cand = Path(_raw_p.strip()).expanduser()
+                                    if not _p_cand.is_absolute():
+                                        _p_cand = root / _p_cand
+                                    _p_res = _p_cand.resolve()
+                                    if _p_res == root:
+                                        non_public_mount_prefixes.append("")
+                                    else:
+                                        try:
+                                            non_public_mount_prefixes.append(_p_res.relative_to(root).as_posix())
+                                        except ValueError:
+                                            pass
             except Exception:  # noqa: BLE001 — fail closed below if store/registry cannot initialize
                 git_store = False
                 store_reg = False
@@ -3576,7 +3595,7 @@ def index_knowledge_skills(
         if exclude_private and not is_priv and storage_mod is not None:
             if git_store is False or git_store is None or store_reg is False or store_reg is None:
                 is_priv = True
-            elif any(rel_path == p or rel_path.startswith(p + "/") for p in non_public_mount_prefixes):
+            elif any(p == "" or rel_path == p or rel_path.startswith(p + "/") for p in non_public_mount_prefixes):
                 is_priv = True
             else:
                 try:
