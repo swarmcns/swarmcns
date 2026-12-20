@@ -4,16 +4,16 @@ from __future__ import annotations
 
 from typing import Any
 
-CNS_VERSION = "2.6.2"
+CNS_VERSION = "2.6.3"
 EOS_VERSION = CNS_VERSION
 
 CNS_WHATS_NEW: dict[str, Any] = {
     "version": CNS_VERSION,
-    "headline": "Fast Warm-Start Dashboard Caching, Accurate FinOps Attribution & Updated MCP Guidance",
+    "headline": "Subscription FinOps Preset, Self-Referential Verify Exclusions & Live Parent-Repo Settings Cache",
     "highlights": [
-        "Faster Dashboard loads and refreshes via single-pass snapshot indexing, viewer-isolated stat-keyed caching, a default-on `0o600` warm-start disk cache (`.cns-local/dashboard_snapshot_cache.json`), non-blocking startup pre-warm, and `ETag`/`304 Not Modified` caching on secondary endpoints.",
-        "More accurate Empirical FinOps tracking: self-heals corrupted prompt-cache denominators across rollups, fences cross-repo Antigravity sibling transcripts, normalizes display-name model slugs, adds `--since-days` / `?since_days=` date-window filtering, and reports `unattributed_breakdown` with `last_ingest_at`.",
-        "Updated `docs/AGENT_PERMISSIONS.md` with exact least-privilege MCP tool counts (`44` readonly, `44` owner_readonly, `2` inbox_only, `20` core default, `85` cos, `87` full) and accurate loopback Streamable-HTTP (`--transport http --port 8766`) tunnel guidance for cloud assistants.",
+        "New FinOps `billing_mode` preset (`api` or `subscription`) across `cns_repo_config.yaml` (`finops.billing_mode`), `cns usage leaderboard --billing-mode`, MCP `cns_finops_leaderboard(billing_mode=...)`, and the 14-locale Dashboard FinOps header and Settings toggle (`api_equivalent_estimate` / `API-equiv est.` labels in subscription mode).",
+        "Self-referential `owns_paths` auto-exclusion in `cns verify` and Skeptic QA (`compute_owned_files_sha256()` automatically excludes `<epic>/evidence`, `_cns/work/<ID>.md`, `_eos/work/<ID>.md`, and ephemeral `.cns.lock`/`.eos.lock` when a directory entry covers the epic).",
+        "Instant invalidation of external `orchestrator.parent_repo` configuration changes in `_STREAMS_SETTINGS_CACHE` (`GET /api/streams/settings`) via symlink- and containment-safe `lstat` signatures.",
     ],
     "release_url": f"https://github.com/swarmcns/swarmcns/releases/tag/v{CNS_VERSION}",
 }

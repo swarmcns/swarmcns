@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 9822dc361285d0d868fb6078d8a84afc4516140438889bb9188689cc4dc9082d -->
+<!-- cns-i18n-source-sha256: 4b8470de8ab0070313abf229afac9f3deade90f130fd93e9169c399c50af9107 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 코딩 에이전트를 위한 중앙 신경계](../../docs/images/swarmcns-cover.png)
 
@@ -155,14 +155,15 @@ cns ui
 
 ---
 
-## `v2.6.2` 새로운 기능
+## `v2.6.3` 새로운 기능
 
-- **빠른 웜스타트 대시보드 캐싱 및 보조 엔드포인트 ETag:** 단일 패스 스냅샷 인덱싱, 비공개 `0o600` 웜스타트 디스크 캐시, 논블로킹 시작 프리웜, 그리고 FinOps·연대기·후속 작업·체인·워크트리·규칙 점검에 대한 `ETag`/`304` 캐싱으로 대규모 멀티 에픽 저장소의 열기 및 새로고침 속도가 크게 향상되었습니다([`CHANGELOG.md#262--2026-12-20`](../../CHANGELOG.md#262--2026-12-20)).
-- **더 정확한 FinOps 귀속 및 기간 필터링:** 롤업의 손상된 프롬프트 캐시 분모를 자동 복구하고, 형제 저장소 트랜스크립트를 격리하며, 표시명 모델 라벨을 정규화하고, `--since-days` 필터(대시보드 `All` / `7d` / `30d`)와 미귀속 비용 상세 내역 및 마지막 가져오기 시각을 표시합니다.
-- **MCP 접근 가이드 업데이트:** [`docs/AGENT_PERMISSIONS.md`](../../docs/AGENT_PERMISSIONS.md)를 최신화하여 6개 MCP 프로필 전체의 정확한 최소 권한 도구 수(읽기 전용 `44`, 기본 코어 `20`, CoS `85`, 전체 `87`)와 클라우드 어시스턴트용 루프백 Streamable-HTTP 터널 안내를 반영했습니다.
+- **FinOps 구독 결제 모드:** 저장소 설정의 `finops.billing_mode`, `cns usage leaderboard --billing-mode`, MCP `cns_finops_leaderboard`, 또는 14개 언어 대시보드 토글을 통해 비용 보고서를 API 과금(`api`)과 정액 할당량/토큰 중심 보기(`subscription`, USD 금액은 `API-equiv est.`로 표시) 사이에서 전환할 수 있습니다([`CHANGELOG.md#263--2026-12-20`](../../CHANGELOG.md#263--2026-12-20)).
+- **자기 참조 검증 영수증 수정:** `owns_paths`에 에픽 폴더를 포괄하는 디렉터리 항목이 있어도 증거 로그, 카드 업데이트 또는 잠금 파일이 바뀔 때 자신의 `cns verify` 또는 Skeptic 영수증 해시가 무효화되지 않습니다.
+- **상위 저장소 설정 즉시 갱신:** 대시보드 설정이 연결된 상위 저장소 구성의 외부 수정 사항을 캐시 만료를 기다리지 않고 즉시 감지합니다.
 
 ### 최근 릴리스
 
+- **빠른 웜스타트 캐싱, 정밀 FinOps 및 MCP 가이드 (`v2.6.2`):** 단일 패스 스냅샷 인덱싱, 비공개 `0o600` 디스크 캐시, 보조 뷰 `ETag`/`304` 캐싱, 프롬프트 캐시 분모 자동 복구, 형제 저장소 트랜스크립트 격리, `--since-days` 필터, 미귀속 비용 상세 내역 및 [`docs/AGENT_PERMISSIONS.md`](../../docs/AGENT_PERMISSIONS.md) 도구 수 업데이트를 추가했습니다([`CHANGELOG.md#262--2026-12-20`](../../CHANGELOG.md#262--2026-12-20)).
 - **Doctor 안전 점검 및 설정 캐싱 (`v2.6.1`):** 푸시나 릴리스 전 미병합 로컬 Git 브랜치를 경고하는 `DOC-22`, IDE MCP 설정의 미확장 `~/` 경로를 표시하는 `DOC-23`, 뷰어 격리 상태 키 기반 설정 캐싱, 새로 고침된 Sim-Lab 템플릿 및 공개 프론트 도어 위생 점검을 추가했습니다([`CHANGELOG.md#261--2026-12-20`](../../CHANGELOG.md#261--2026-12-20)).
 
 - **플러그형 스토리지 백엔드, 멀티 사일로 격리 및 소스 최신성 (`v2.6.0`):** 기본값은 설정 없는 순수 Git으로 유지하면서 모든 워크플로에 동반 Git 저장소, 로컬 SQLite DB, 커스텀 플러그인을 마운트할 수 있습니다 — 격리된 가시성, 검색 샤드, `cns resolve` 최신성 검증, 내장 `$0` 4-사일로 Sim-Lab, 자동 MCP 워크스페이스 검색, 3.5×~8× 핫패스 가속 포함 ([스토리지 기반 가이드](../../docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md) · [`CHANGELOG.md#260--2026-12-19`](../../CHANGELOG.md#260--2026-12-19)).
@@ -218,7 +219,7 @@ cns upstream status
 
 SwarmCNS는 Cursor, Claude Code, Codex, Antigravity를 넘나들며 약 **1,500만 줄의 에이전트 코드**를 작성한 경험에서 탄생했으며, 이후 SwarmCNS 자체를 사용해 자사 코드베이스의 멀티 IDE 메타스웜을 조율하며 성장했습니다. **Nova Spivack**이 제작·유지보수하고 있으며 다음 도구들이 협업해 구축했습니다:
 
-1. **Antigravity** — SwarmCNS `v0.1`부터 `v2.6.2`까지 주 빌더이자 멀티 에이전트 메타스웜 오케스트레이터로서 Git 네이티브 핵심 CLI, MCP 서버, 로컬 대시보드, 선택 모듈, 정형 검증 스위트를 주도.
+1. **Antigravity** — SwarmCNS `v0.1`부터 `v2.6.3`까지 주 빌더이자 멀티 에이전트 메타스웜 오케스트레이터로서 Git 네이티브 핵심 CLI, MCP 서버, 로컬 대시보드, 선택 모듈, 정형 검증 스위트를 주도.
 2. **Claude Code** — 크로스 IDE 공동 개발, 선택형 Theory & Reasoning 모듈 기여, 멀티 세션 테스트.
 3. **Codex** — 크로스 IDE 조율 테스트, CLI 개선, 코드 리뷰.
 4. **Grok Build (구 Cursor)** — 크로스 IDE 조율 테스트, 워크스페이스 통합, UI 개선.

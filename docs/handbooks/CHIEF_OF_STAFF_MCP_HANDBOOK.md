@@ -410,7 +410,7 @@ When running SwarmCNS alongside other MCP servers in a repository `.mcp.json` (o
 | `cns_check_pr_proof` | `read` | Yes | Yes | No | Yes | Yes | `epic`, `cards`, `diff_paths`, `diff_file`, `base`, `head`, `auto_discover`, `strict`, `strict_scope`, `require_cross_model`, `require_head_match`, `allow_unlinked_prs`, `include_markdown` |
 | `cns_list_worktrees` | `read` | Yes | Yes | No | Yes | Yes | `epic`, `target_branch` (IDE-aware worktree auto-discovery & split-brain `_cns/` check) |
 | `cns_worktree_status` | `read` | Yes | Yes | No | Yes | Yes | `card_id`, `epic`, `target_branch`, `worktree` (cleanliness & squash-merge gate status) |
-| `cns_finops_leaderboard` | `read` | Yes | Yes | No | Yes | Yes | `epic`, `card`, `since_days`, `share_card`, `anonymize`, `exclude_private` (empirical cost per verified card & rework) |
+| `cns_finops_leaderboard` | `read` | Yes | Yes | No | Yes | Yes | `epic`, `card`, `since_days`, `billing_mode`, `share_card`, `anonymize`, `exclude_private` (empirical cost per verified card, `api`/`subscription` preset & rework) |
 | `cns_recall_related` | `read` | Yes | Yes | No | Yes | Yes | `query` *(required)*, `epic`, `no_decay`, `semantic`, `limit`, `exclude_private` (dual-table FTS5 + 2-hop bridge recall) |
 | `cns_autopilot_status` | `read` | Yes | Yes | No | Yes | Yes | `profile`, `exclude_private`, `limit`, `include_inactive` (clamped profile, Green/Amber/Orange/Red budget band, kill-switch, agents, `ResultsLedger`) |
 | `cns_autopilot_report` | `read` | Yes | Yes | No | Yes | Yes | `epic`, `since`, `history`, `exclude_private` (one-call `$0` status digest, 4-tier escalation state, and 4-part Stop-and-Ask summary) |

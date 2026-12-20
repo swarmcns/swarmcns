@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.6.3 — 2026-12-20
+
+### Added
+- **FinOps `billing_mode` Preset (`api` | `subscription`) (`framework/cns_config.py`, `framework/cns_finops.py`, `framework/epic.py`, `framework/cns_mcp.py`, `framework/cns_site.py`):** Added a repository-level `finops.billing_mode` setting in `cns_repo_config.yaml` (default `"api"`), CLI override `--billing-mode api|subscription` on `cns usage leaderboard`, optional `billing_mode` parameter on MCP `cns_finops_leaderboard`, `?billing_mode=` query passthrough (`400` on invalid values, ETag-isolated cache key), and `POST /api/settings` persistence (`finops_billing_mode` in `site_snapshot()`, `/api/settings`, and Dashboard runtime config). Subscription mode switches summaries, CLI tables, and share cards to a quota/token-first view marking USD values as `api_equivalent_estimate` (`API-equiv est.`).
+
+### Fixed
+- **Self-Referential `owns_paths` Exclusion in `cns verify` & Skeptic QA (`framework/cns_proof.py`, `framework/epic.py`, `framework/cns_orchestrator.py`):** Added `card_self_referential_excludes()` and backward-compatible `exclude_paths`, `epic_rel_dir`, and `card_id` parameters to `compute_owned_files_sha256()` and `_check_git_head_drift()`. When a directory entry in `owns_paths` covers the card's epic, verification and Skeptic receipt checks automatically exclude `<epic>/evidence`, `_cns/work/<ID>.md`, `_eos/work/<ID>.md`, and ephemeral `.cns.lock`/`.eos.lock` files so recording a receipt never invalidates its own hash, while preserving explicit literal file entries and rejecting traversal, absolute, or wildcard excludes.
+- **Instant External `orchestrator.parent_repo` Settings Cache Invalidation (`framework/cns_site.py`):** Included symlink-safe, containment-safe `lstat` signatures for external `orchestrator.parent_repo` configuration files inside `_STREAMS_SETTINGS_CACHE` keys (via a per-context `lstat`-keyed hint map backed by `cns_config._read_yaml_mapping_no_symlink`) so `GET /api/streams/settings` reflects external parent-repo config edits immediately.
+
 ## 2.6.2 — 2026-12-20
 
 ### Added

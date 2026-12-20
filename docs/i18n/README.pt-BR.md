@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 9822dc361285d0d868fb6078d8a84afc4516140438889bb9188689cc4dc9082d -->
+<!-- cns-i18n-source-sha256: 4b8470de8ab0070313abf229afac9f3deade90f130fd93e9169c399c50af9107 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — O Sistema Nervoso Central para Agentes de Código IA](../../docs/images/swarmcns-cover.png)
 
@@ -155,14 +155,15 @@ Ou cole o **[Prompt de Início](../../instructions/GET_STARTED_PROMPT.md)** em q
 
 ---
 
-## Novidades na `v2.6.2`
+## Novidades na `v2.6.3`
 
-- **Cache Rápido de Inicialização a Quente do Dashboard e ETags em Endpoints Secundários:** Abre e atualiza muito mais rápido em repositórios grandes com vários épicos graças à indexação de snapshot em passagem única, cache privado em disco `0o600`, pré-aquecimento não bloqueante na inicialização e cache `ETag`/`304` em FinOps, cronologia, follow-ons, chains, worktrees e verificações de regras ([`CHANGELOG.md#262--2026-12-20`](../../CHANGELOG.md#262--2026-12-20)).
-- **Atribuição de FinOps Mais Precisa e Filtro por Janela de Datas:** Autocorrige denominadores de cache de prompt em consolidados, isola transcrições de repositórios irmãos, normaliza rótulos de modelo legíveis, adiciona o filtro `--since-days` (`All` / `7d` / `30d` no Dashboard) e detalha os gastos não atribuídos junto com o horário da última importação.
-- **Guia de Acesso MCP Atualizado:** Atualiza [`docs/AGENT_PERMISSIONS.md`](../../docs/AGENT_PERMISSIONS.md) com a contagem exata de ferramentas de menor privilégio nos 6 perfis MCP (`44` somente leitura, `20` core padrão, `85` CoS, `87` completo) e orientações precisas de túnel Streamable-HTTP em loopback para assistentes em nuvem.
+- **Modo de Cobrança por Assinatura no FinOps:** Alterne relatórios de custo entre cobrança por API (`api`) e visualização de cota/tokens de assinatura (`subscription`, exibindo valores em USD como `API-equiv est.`) via `finops.billing_mode` na configuração do repositório, `cns usage leaderboard --billing-mode`, MCP `cns_finops_leaderboard` ou o botão no Dashboard em 14 idiomas ([`CHANGELOG.md#263--2026-12-20`](../../CHANGELOG.md#263--2026-12-20)).
+- **Correção de Recibos de Verificação Autorreferenciais:** Entradas de diretório em `owns_paths` que abrangem a pasta de um épico não invalidam mais seu próprio hash de recibo `cns verify` ou Skeptic quando logs de evidência, atualizações de cartões ou arquivos de bloqueio mudam.
+- **Atualização Instantânea de Configurações do Repositório Pai:** As Configurações do Dashboard agora detectam imediatamente edições externas na configuração vinculada do repositório pai sem aguardar a expiração do cache.
 
 ### Releases Recentes
 
+- **Cache de Inicialização a Quente, FinOps Preciso e Guia MCP (`v2.6.2`):** Adicionou indexação de snapshot em passagem única, cache privado em disco `0o600`, cache `ETag`/`304` em visualizações secundárias, autocorreção de denominadores de cache de prompt, isolamento de transcrições de repositórios irmãos, filtro `--since-days`, detalhamento de gastos não atribuídos e contagens atualizadas em [`docs/AGENT_PERMISSIONS.md`](../../docs/AGENT_PERMISSIONS.md) ([`CHANGELOG.md#262--2026-12-20`](../../CHANGELOG.md#262--2026-12-20)).
 - **Verificações de Segurança no Doctor e Cache de Configurações (`v2.6.1`):** Adicionou verificações somente leitura no `cns doctor` para branches Git locais não mescladas (`DOC-22`) e caminhos `~/` não expandidos em configurações MCP de IDEs (`DOC-23`), cache isolado por visualizador nas Configurações do Dashboard, templates do Sim-Lab atualizados e verificação estática de higiene nas páginas de entrada ([`CHANGELOG.md#261--2026-12-20`](../../CHANGELOG.md#261--2026-12-20)).
 
 - **Backends de Armazenamento Plugáveis, Isolamento Multi-Silo e Atualidade de Fontes (`v2.6.0`):** Mantenha Git simples sem configuração por padrão ou monte repositórios Git companheiros, bancos SQLite locais e plugins personalizados em todos os fluxos — com visibilidade isolada, fragmentos de busca separados, verificação de atualidade `cns resolve`, Sim-Lab de 4 silos de `$0` integrado, descoberta automática de workspaces MCP e ganhos de velocidade de 3,5×–8× em caminhos críticos ([Guia de Substrato de Armazenamento](../../docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md) · [`CHANGELOG.md#260--2026-12-19`](../../CHANGELOG.md#260--2026-12-19)).
@@ -217,7 +218,7 @@ Veja todos os subcomandos, operações do quadro Metaswarm, checagens de sandbox
 
 O SwarmCNS nasceu ao escrever cerca de **15 milhões de linhas de código agêntico** entre Cursor, Claude Code, Codex e Antigravity — e então usar o próprio SwarmCNS para coordenar Metaswarms multi-IDE na sua própria base de código. Criado e mantido por **Nova Spivack**, o SwarmCNS foi desenvolvido colaborativamente entre:
 
-1. **Antigravity** — Construtor principal e orquestrador de Metaswarms multiagente da `v0.1` até a `v2.6.2`, conduzindo a CLI central nativa em Git, o servidor MCP, o Dashboard local, módulos opcionais e a suíte de verificação formal.
+1. **Antigravity** — Construtor principal e orquestrador de Metaswarms multiagente da `v0.1` até a `v2.6.3`, conduzindo a CLI central nativa em Git, o servidor MCP, o Dashboard local, módulos opcionais e a suíte de verificação formal.
 2. **Claude Code** — Codesenvolvimento multi-IDE, contribuições para o módulo opcional de Teoria e Raciocínio e testes entre múltiplas sessões.
 3. **Codex** — Testes de coordenação multi-IDE, refinamento da CLI e revisões de código.
 4. **Grok Build (antigo Cursor)** — Testes de coordenação multi-IDE, integração de workspace e iteração de UI.

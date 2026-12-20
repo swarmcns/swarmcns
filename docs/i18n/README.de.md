@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 9822dc361285d0d868fb6078d8a84afc4516140438889bb9188689cc4dc9082d -->
+<!-- cns-i18n-source-sha256: 4b8470de8ab0070313abf229afac9f3deade90f130fd93e9169c399c50af9107 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — Das zentrale Nervensystem für KI-Coding-Agenten](../../docs/images/swarmcns-cover.png)
 
@@ -155,14 +155,15 @@ Oder füge den **[Einstiegs-Prompt](../../instructions/GET_STARTED_PROMPT.md)** 
 
 ---
 
-## Was ist neu in `v2.6.2`
+## Was ist neu in `v2.6.3`
 
-- **Schnelles Warm-Start-Dashboard-Caching & sekundäre Endpoint-ETags:** Öffnet und aktualisiert große Multi-Epic-Repositories deutlich schneller durch Single-Pass-Snapshot-Indexierung, einen privaten `0o600`-Warm-Start-Festplattencache, nicht-blockierendes Vorwärmen beim Start sowie `ETag`/`304`-Caching für FinOps, Chronologie, Follow-ons, Chains, Worktrees und Regelprüfungen ([`CHANGELOG.md#262--2026-12-20`](../../CHANGELOG.md#262--2026-12-20)).
-- **Präzisere FinOps-Zuordnung & Datumsfenster-Filter:** Repariert fehlerhafte Prompt-Cache-Nenner in Rollups automatisch, grenzt Transkripte aus Geschwister-Repositories ab, normalisiert Modell-Anzeigenamen, ergänzt `--since-days` (`All` / `7d` / `30d` im Dashboard) und schlüsselt nicht zugeordnete Ausgaben samt letztem Importzeitpunkt auf.
-- **Aktualisierte MCP-Zugriffshinweise:** Aktualisiert [`docs/AGENT_PERMISSIONS.md`](../../docs/AGENT_PERMISSIONS.md) mit den exakten Least-Privilege-Tool-Zahlen aller 6 MCP-Profile (`44` Nur-Lesen, `20` Standard-Core, `85` CoS, `87` voll) sowie präzisen Hinweisen zum Loopback-Streamable-HTTP-Tunnel für Cloud-Assistenten.
+- **Abo-Abrechnungsmodus für FinOps:** Schalte die Kostenberichterstattung zwischen API-Abrechnung (`api`) und einer pauschalen Kontingent-/Token-Ansicht (`subscription`, USD-Werte als `API-equiv est.`) per `finops.billing_mode` in der Repository-Konfiguration, `cns usage leaderboard --billing-mode`, MCP `cns_finops_leaderboard` oder dem 14-sprachigen Dashboard-Schalter um ([`CHANGELOG.md#263--2026-12-20`](../../CHANGELOG.md#263--2026-12-20)).
+- **Korrektur selbstreferenzieller Prüfbelege:** Verzeichniseinträge in `owns_paths`, die einen Epic-Ordner umfassen, invalidieren ihren eigenen `cns verify`- oder Skeptic-Beleg-Hash nicht mehr, wenn sich Evidence-Logs, Karten-Updates oder Lock-Dateien ändern.
+- **Sofortige Aktualisierung von Parent-Repo-Einstellungen:** Die Dashboard-Einstellungen erkennen externe Änderungen an der verknüpften Eltern-Repository-Konfiguration jetzt sofort ohne Warten auf Cache-Ablauf.
 
 ### Jüngste Releases
 
+- **Schnelles Warm-Start-Dashboard-Caching, präziseres FinOps & MCP-Hinweise (`v2.6.2`):** Fügte Single-Pass-Snapshot-Indexierung, einen privaten `0o600`-Warm-Start-Festplattencache, `ETag`/`304`-Caching für Sekundäransichten, automatische Reparatur von Prompt-Cache-Nennern, Abgrenzung von Geschwister-Repository-Transkripten, `--since-days`-Filterung, Aufschlüsselung nicht zugeordneter Ausgaben sowie aktualisierte Tool-Zahlen in [`docs/AGENT_PERMISSIONS.md`](../../docs/AGENT_PERMISSIONS.md) hinzu ([`CHANGELOG.md#262--2026-12-20`](../../CHANGELOG.md#262--2026-12-20)).
 - **Doctor-Sicherheitsprüfungen & Einstellungs-Cache (`v2.6.1`):** Fügte Nur-Lese-Prüfungen in `cns doctor` für nicht gemergte lokale Git-Branches (`DOC-22`) und nicht expandierte `~/`-Pfade in IDE-MCP-Konfigurationen (`DOC-23`), betrachter-isoliertes Caching für Dashboard-Einstellungen, aktualisierte Sim-Lab-Vorlagen und eine statische Hygieneprüfung für Einstiegsseiten hinzu ([`CHANGELOG.md#261--2026-12-20`](../../CHANGELOG.md#261--2026-12-20)).
 
 - **Austauschbare Speicher-Backends, Multi-Silo-Isolation & Quellen-Aktualität (`v2.6.0`):** Standardmäßig einfaches Git ohne Einrichtung, oder binde Begleit-Repos, lokale SQLite-Datenbanken und eigene Plugins in jedem Workflow ein — mit isolierter Sichtbarkeit, getrennten Such-Shards, `cns resolve`-Aktualitätsprüfung, integriertem `$0`-4-Silo-Sim-Lab, automatischer MCP-Workspace-Erkennung und 3,5×–8× schnelleren Hot Paths ([Speichersubstrat-Leitfaden](../../docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md) · [`CHANGELOG.md#260--2026-12-19`](../../CHANGELOG.md#260--2026-12-19)).
@@ -217,7 +218,7 @@ Alle Unterbefehle, Metaswarm-Board-Operationen, Sandbox-Prüfungen und MCP-Serve
 
 SwarmCNS entstand beim Schreiben von rund **15 Millionen Zeilen agentischen Codes** über Cursor, Claude Code, Codex und Antigravity — und nutzt sich heute selbst, um Multi-IDE-Metaswarms auf seiner eigenen Codebasis zu koordinieren. Erstellt und gepflegt von **Nova Spivack**, wurde SwarmCNS kollaborativ entwickelt mit:
 
-1. **Antigravity** — Hauptentwickler und Multi-Agenten-Metaswarm-Orchestrator von SwarmCNS `v0.1` bis `v2.6.2`, verantwortlich für die Git-native Kern-CLI, den MCP-Server, das lokale Dashboard, optionale Module und die formale Verifikations-Suite.
+1. **Antigravity** — Hauptentwickler und Multi-Agenten-Metaswarm-Orchestrator von SwarmCNS `v0.1` bis `v2.6.3`, verantwortlich für die Git-native Kern-CLI, den MCP-Server, das lokale Dashboard, optionale Module und die formale Verifikations-Suite.
 2. **Claude Code** — Multi-IDE-Co-Entwicklung, Beiträge zum optionalen Modul für Theorie & Schlussfolgern sowie Multi-Session-Tests.
 3. **Codex** — Multi-IDE-Koordinationstests, CLI-Verfeinerung und Code-Reviews.
 4. **Grok Build (ehemals Cursor)** — Multi-IDE-Koordinationstests, Workspace-Integration und UI-Iteration.
