@@ -3523,6 +3523,7 @@ def resolve_blocking_decisions(
     card: Any,
     *,
     all_cards: dict[str, Any] | None = None,
+    _prefetched: tuple[Path, dict[str, Any] | None, Exception | None, dict[str, Any] | None, Exception | None] | None = None,
 ) -> list[dict[str, Any]]:
     """Return all open/unresolved ``DEC-*`` decisions blocking ``card`` unconditionally.
 
@@ -3534,14 +3535,23 @@ def resolve_blocking_decisions(
 
     Lock-free read over crash-atomic JSON so callers inside ``epic_lock`` never nest locks.
     """
-    root = _resolve_primary_root(repo_root)
+    if _prefetched is not None:
+        root, _pf_ledger, _pf_ledger_err, _pf_fence, _pf_fence_err = _prefetched
+    else:
+        root = _resolve_primary_root(repo_root)
+        _pf_ledger = _pf_ledger_err = _pf_fence = _pf_fence_err = None
     raw_card_id = str(_card_attr(card, "id", "") or "").strip()
     epic_id, card_id, card_uid = _resolve_card_epic_and_uid(epic_root, card, raw_card_id)
     card_owns = cns_board.normalize_owned_paths(list(_card_attr(card, "owns_paths", []) or []))
     cards_map = all_cards if isinstance(all_cards, dict) else {}
 
     try:
-        ledger = _load_private_json_doc(root, _DECISION_LEDGER_REL, {"schema_version": 1, "decisions": {}})
+        if _prefetched is not None:
+            if _pf_ledger_err is not None:
+                raise _pf_ledger_err
+            ledger = _pf_ledger if isinstance(_pf_ledger, dict) else {"schema_version": 1, "decisions": {}}
+        else:
+            ledger = _load_private_json_doc(root, _DECISION_LEDGER_REL, {"schema_version": 1, "decisions": {}})
         ledger_decs = ledger.get("decisions") if isinstance(ledger, dict) and isinstance(ledger.get("decisions"), dict) else {}
     except MandateError as exc:
         return [
@@ -3558,7 +3568,12 @@ def resolve_blocking_decisions(
     # Check rollback fence
     blockers: dict[str, dict[str, Any]] = {}
     try:
-        fence = _load_private_json_doc(root, _ROLLBACK_FENCE_REL, {"active": False})
+        if _prefetched is not None:
+            if _pf_fence_err is not None:
+                raise _pf_fence_err
+            fence = _pf_fence if isinstance(_pf_fence, dict) else {"active": False}
+        else:
+            fence = _load_private_json_doc(root, _ROLLBACK_FENCE_REL, {"active": False})
         if isinstance(fence, dict) and fence.get("active"):
             f_dec = str(fence.get("decision_id") or "DEC-ROLLBACK-FENCE").strip() or "DEC-ROLLBACK-FENCE"
             fence_epic = str(fence.get("epic") or fence.get("epic_id") or "").strip()

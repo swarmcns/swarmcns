@@ -32,6 +32,8 @@ import os
 import hashlib
 from pathlib import Path
 import re
+import stat
+import threading
 from typing import (
     Any,
     Callable,
@@ -1047,6 +1049,15 @@ class _GitPlainPathOnlyMount:
 
 
 _DEFAULT_GIT_PLAIN_FACTORY: Callable[[Path], ArtifactStoreProvider] | None = None
+_LAZY_STORAGE_CFG_CACHE: dict[str, tuple[tuple[Any, ...], Mapping[str, Any] | None]] = {}
+_LAZY_STORAGE_CFG_LOCK = threading.Lock()
+_LAZY_STORAGE_CFG_MAX = 512
+
+
+def clear_lazy_storage_config_cache() -> None:
+    """Clear the bounded stat-keyed cache for ``StoreRegistry._lazy_load_repo_storage_config``."""
+    with _LAZY_STORAGE_CFG_LOCK:
+        _LAZY_STORAGE_CFG_CACHE.clear()
 
 
 def register_default_git_plain_factory(factory: Callable[[Path], ArtifactStoreProvider] | None) -> None:
@@ -1083,12 +1094,30 @@ class _ClassOrInstanceMethod:
 
 def _check_confined_lexical_path(base_root: Path, candidate: Path) -> Path:
     """Ensure ``candidate`` resolves inside ``base_root`` with zero symlink traversal."""
-    base_resolved = base_root.expanduser().resolve()
-    cand_raw = candidate if candidate.is_absolute() else (base_resolved / candidate)
-
+    cand_parts = candidate.parts
     # Reject explicit '..' traversal in raw path segments before resolution.
-    if ".." in cand_raw.parts:
+    if ".." in cand_parts:
         raise PathEscapeError(f"Path traversal ('..') rejected: {candidate!s}")
+
+    base_str = os.path.realpath(os.path.expanduser(os.fspath(base_root)))
+
+    # Fast path for relative logical keys (99%+ of calls from GitPlainStore):
+    # base_str is canonical (realpath), candidate has no '..' / drive / root, and we verify
+    # os.path.islink() on every lexical segment beneath base_str without re-walking OS ancestors.
+    if not candidate.is_absolute() and not candidate.drive and not candidate.root:
+        cur = base_str
+        for part in cand_parts:
+            if not part or part == ".":
+                continue
+            if part == "..":
+                raise PathEscapeError(f"Path traversal ('..') rejected: {candidate!s}")
+            cur = os.path.join(cur, part)
+            if os.path.islink(cur):
+                raise PathEscapeError(f"Symlink traversal rejected at {cur}")
+        return Path(cur)
+
+    base_resolved = Path(base_str)
+    cand_raw = candidate
 
     cand_resolved = cand_raw.resolve()
     if not cand_resolved.is_relative_to(base_resolved):
@@ -1118,13 +1147,13 @@ def _check_confined_lexical_path(base_root: Path, candidate: Path) -> Path:
             f"Path {candidate!s} cannot be lexically anchored inside root {base_resolved}"
         )
 
-    cursor = base_resolved
+    cur = base_str
     for part in rel_lexical.parts:
-        cursor = cursor / part
-        if cursor.is_symlink():
-            raise PathEscapeError(f"Symlink traversal rejected at {cursor}")
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            raise PathEscapeError(f"Symlink traversal rejected at {cur}")
 
-    if cand_raw.is_symlink() or cand_resolved.is_symlink():
+    if os.path.islink(os.fspath(cand_raw)) or os.path.islink(os.fspath(cand_resolved)):
         raise PathEscapeError(f"Symlink target rejected: {candidate!s}")
 
     return cand_resolved
@@ -1315,7 +1344,8 @@ class StoreRegistry:
         """Lazily read local ``cns_repo_config.yaml`` only if it declares ``storage:`` or ``extensions:``.
 
         Preserves zero ``yaml``/``sqlite3``/``cns_extensions``/``entry_points()`` overhead on
-        default ``git_plain`` repositories.
+        default ``git_plain`` repositories. Uses a bounded stat-keyed cache invalidated on any
+        candidate ``lstat`` change (mode/symlink/inode/size/mtime_ns) and never caches errors.
         """
         candidates = (
             "cns/cns_repo_config.yaml",
@@ -1325,19 +1355,36 @@ class StoreRegistry:
             "framework/eos_repo_config.yaml",
             "cns_repo_config.yaml",
         )
+        root_str = str(root)
+        sig_items: list[tuple[str, tuple[int, int, int, int] | None]] = []
         cfg_rel: str | None = None
         cfg_path: Path | None = None
+        has_symlink = any(
+            os.path.islink(os.path.join(root_str, _pdir))
+            for _pdir in ("cns", "eos", "framework")
+        )
         for rel in candidates:
-            cand = root / rel
+            cand_str = os.path.join(root_str, rel)
             try:
-                if cand.is_file() and not cand.is_symlink():
-                    cfg_rel = rel
-                    cfg_path = cand
-                    break
+                st = os.lstat(cand_str)
             except OSError:
+                sig_items.append((rel, None))
                 continue
+            sig_items.append((rel, (st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns)))
+            if stat.S_ISLNK(st.st_mode):
+                has_symlink = True
+                continue
+            if cfg_rel is None and stat.S_ISREG(st.st_mode):
+                cfg_rel = rel
+                cfg_path = root / rel
         if cfg_rel is None or cfg_path is None:
             return None
+        cache_sig = tuple(sig_items)
+        if not has_symlink:
+            with _LAZY_STORAGE_CFG_LOCK:
+                hit = _LAZY_STORAGE_CFG_CACHE.get(root_str)
+                if hit is not None and hit[0] == cache_sig:
+                    return hit[1]
         factory = _DEFAULT_GIT_PLAIN_FACTORY
         if factory is None:
             try:
@@ -1360,6 +1407,11 @@ class StoreRegistry:
         except Exception:  # noqa: BLE001
             return None
         if not re.search(r"^(?:storage|extensions)\s*:", raw_text, re.MULTILINE):
+            if not has_symlink:
+                with _LAZY_STORAGE_CFG_LOCK:
+                    if len(_LAZY_STORAGE_CFG_CACHE) >= _LAZY_STORAGE_CFG_MAX:
+                        _LAZY_STORAGE_CFG_CACHE.clear()
+                    _LAZY_STORAGE_CFG_CACHE[root_str] = (cache_sig, None)
             return None
         try:
             if __package__:
@@ -1369,7 +1421,13 @@ class StoreRegistry:
             loaded = _cfg_mod.load_repo_config(cfg_path, repo_root=root)
         except Exception as exc:  # noqa: BLE001
             raise StorageError(f"Failed to load storage config from {cfg_path}: {exc}") from exc
-        return loaded if isinstance(loaded, Mapping) else None
+        result = loaded if isinstance(loaded, Mapping) else None
+        if not has_symlink:
+            with _LAZY_STORAGE_CFG_LOCK:
+                if len(_LAZY_STORAGE_CFG_CACHE) >= _LAZY_STORAGE_CFG_MAX:
+                    _LAZY_STORAGE_CFG_CACHE.clear()
+                _LAZY_STORAGE_CFG_CACHE[root_str] = (cache_sig, result)
+        return result
 
     @classmethod
     def _instantiate_plugin_store(

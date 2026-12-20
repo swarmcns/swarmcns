@@ -4320,7 +4320,9 @@ def collect_repo_snapshot(
         requested_scopes=scopes,
         default_exclude_private=False,
     )
-    with _snapshot_scoped_caches(epic_mod):
+    import cns_privacy as _cns_priv  # local import avoids circular startup import
+
+    with _snapshot_scoped_caches(epic_mod), _cns_priv.repo_scan_scope():
         return _collect_repo_snapshot_impl(
             repo_root,
             config_path=config_path,

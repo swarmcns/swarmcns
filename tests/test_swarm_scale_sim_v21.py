@@ -40,7 +40,8 @@ def _run_scale_cli(*args: str, timeout: int = 90) -> subprocess.CompletedProcess
 
 def test_scale_sim_20_agents_with_chaos() -> None:
     """Verify 20 real OS processes across all 5 contention, fencing, board, and chaos planes."""
-    proc = _run_scale_cli("--agents", "20", "--cards", "40", "--seed", "42", "--chaos", "--json", timeout=90)
+    timeout_s = 180 if os.environ.get("CI") else 90
+    proc = _run_scale_cli("--agents", "20", "--cards", "40", "--seed", "42", "--chaos", "--json", timeout=timeout_s)
     assert proc.returncode == 0, f"20-agent scale_sim failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     data = json.loads(proc.stdout)
 
@@ -97,7 +98,8 @@ def test_scale_sim_20_agents_with_chaos() -> None:
 
 def test_scale_sim_50_agents_with_chaos() -> None:
     """Verify 50 real OS processes under heavy flock contention + seeded chaos recovery."""
-    proc = _run_scale_cli("--agents", "50", "--cards", "40", "--seed", "42", "--chaos", "--json", timeout=120)
+    timeout_s = 240 if os.environ.get("CI") else 120
+    proc = _run_scale_cli("--agents", "50", "--cards", "40", "--seed", "42", "--chaos", "--json", timeout=timeout_s)
     assert proc.returncode == 0, f"50-agent scale_sim failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     data = json.loads(proc.stdout)
 

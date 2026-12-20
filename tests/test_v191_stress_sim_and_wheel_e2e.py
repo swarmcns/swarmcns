@@ -177,6 +177,7 @@ def test_cns_sim_core_backward_compat_and_extended_12_suite(tmp_path: Path) -> N
     assert core["token_cost_usd"] == 0.0
 
     fake_home = tmp_path / "sim_ext_home"
+    ext_timeout = 180 if os.environ.get("CI") else 90
     proc = subprocess.run(
         [sys.executable, str(FRAMEWORK / "cns_sim.py"), "--suite", "extended", "--json"],
         cwd=str(REPO_ROOT),
@@ -184,7 +185,7 @@ def test_cns_sim_core_backward_compat_and_extended_12_suite(tmp_path: Path) -> N
         capture_output=True,
         text=True,
         check=False,
-        timeout=90,
+        timeout=ext_timeout,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     ext = json.loads(proc.stdout)

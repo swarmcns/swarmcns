@@ -11,8 +11,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 FW = ROOT / "framework"
-MOD_AP = ROOT / "modules" / "autopilot"
-for _p in (str(FW), str(MOD_AP), str(ROOT / "tests")):
+for _p in (str(ROOT), str(FW), str(ROOT / "tests")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -21,7 +20,7 @@ import cns_site  # noqa: E402
 import cns_storage  # noqa: E402
 import cns_storage_sqlite  # noqa: E402
 import epic as epic_mod  # noqa: E402
-import hooks as autopilot_hooks  # noqa: E402
+from modules.autopilot import hooks as autopilot_hooks  # noqa: E402
 import streams  # noqa: E402
 from test_verifier_r9_v260_a import (  # noqa: E402
     _init_git_repo,

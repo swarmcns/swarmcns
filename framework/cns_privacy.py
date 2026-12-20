@@ -753,6 +753,21 @@ def load_privacy_policy(
 ) -> dict[str, Any]:
     """Load merged privacy policy from repo config, ``.eos-local/privacy_policy.yaml``, and Master Policy."""
     root = Path(repo_root).expanduser().resolve()
+    cache = _scan_cache() if master_policy is None else None
+    ckey = ("privacy_policy", str(root))
+    if cache is not None and ckey in cache:
+        return cache[ckey]
+    res = _load_privacy_policy_uncached(root, master_policy=master_policy)
+    if cache is not None:
+        cache[ckey] = res
+    return res
+
+
+def _load_privacy_policy_uncached(
+    root: Path,
+    *,
+    master_policy: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     shared_path = _find_shared_repo_config_path(root)
     shared_doc = _load_yaml_mapping(shared_path, label="cns_repo_config.yaml") if shared_path else {}
     shared_raw = shared_doc.get("privacy")
@@ -1201,17 +1216,28 @@ def is_epic_in_private_stream(
     configured_streams: list[dict[str, Any]] | None = None,
 ) -> bool:
     """Return True if ``epic_root`` belongs to a ``private: true`` stream, private storage root, or private ``EPIC.md``."""
+    cache = _scan_cache() if configured_streams is None else None
+    ckey = ("epic_in_priv_stream", str(repo_root), str(epic_root), id(policy) if policy is not None else 0)
+    if cache is not None:
+        hit = cache.get(ckey)
+        if hit is not None and hit[0] is policy:
+            return hit[1]
     root = Path(repo_root).expanduser().resolve()
     ep_dir = Path(epic_root).expanduser().resolve()
     if is_epic_meta_private(ep_dir):
+        if cache is not None:
+            cache[ckey] = (policy, True)
         return True
     eff_policy = policy if policy is not None else load_privacy_policy(root)
     eff_streams = configured_streams if configured_streams is not None else _load_all_configured_streams(root)
     owning_stream = _resolve_stream_for_epic(ep_dir, root, eff_streams)
-    return (
+    res = (
         _has_explicit_local_private_flag(owning_stream)
         or _is_under_private_storage(ep_dir, root, eff_policy)
     )
+    if cache is not None:
+        cache[ckey] = (policy, res)
+    return res
 
 
 def _run_git(root: Path, args: list[str], *, input_bytes: bytes | None = None, timeout: int = 10) -> subprocess.CompletedProcess[bytes]:

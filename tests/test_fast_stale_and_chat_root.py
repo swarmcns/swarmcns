@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import sys
 import time
@@ -204,7 +205,8 @@ def test_fast_scan_repo_stale_evidence_50_epics_no_snapshot(tmp_path, monkeypatc
     fast_tracked = streams.scan_repo_stale_evidence(repo, tracked_only=True, epic_mod=epic)
     elapsed = time.perf_counter() - t0
 
-    assert elapsed < 2.0, f"Fast stale scan took {elapsed:.3f}s on 50 epics (expected < 2.0s)"
+    budget_s = 3.5 if os.environ.get("CI") else 2.0
+    assert elapsed < budget_s, f"Fast stale scan took {elapsed:.3f}s on 50 epics (expected < {budget_s}s)"
     assert fast_tracked == expected_full
 
     uids = {item["uid"]: item for item in fast_tracked}

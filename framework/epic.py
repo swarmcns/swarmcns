@@ -1899,6 +1899,7 @@ def is_ledger_card(card: "Card", *, repo_root: Path | None = None) -> bool:
 
 def work_cards(cards: "dict[str, Card]") -> "dict[str, Card]":
     rr_by_dir: dict[Path, Path | None] = {}
+    ledger_by_rr: dict[Path | None, frozenset[str] | set[str]] = {}
     out: dict[str, Card] = {}
     for k, c in cards.items():
         cpath = getattr(c, "path", None)
@@ -1911,7 +1912,9 @@ def work_cards(cards: "dict[str, Card]") -> "dict[str, Card]":
                 rr_by_dir[pdir] = rr
         else:
             rr = None
-        if not is_ledger_card(c, repo_root=rr):
+        if rr not in ledger_by_rr:
+            ledger_by_rr[rr] = _effective_ledger_stages(rr)
+        if c.stage not in ledger_by_rr[rr]:
             out[k] = c
     return out
 
@@ -2006,10 +2009,29 @@ _NON_GIT_WORKSPACE_ROOT_MARKERS: tuple[tuple[str, ...], ...] = (
 )
 
 
+_EXPLICIT_HOME_CNS_MARKER_RELS: tuple[str, ...] = tuple(
+    os.path.join(*parts) for parts in _EXPLICIT_HOME_CNS_MARKERS
+)
+_NON_GIT_WORKSPACE_ROOT_MARKER_RELS: tuple[str, ...] = tuple(
+    os.path.join(*parts) for parts in _NON_GIT_WORKSPACE_ROOT_MARKERS
+)
+
+
 def _has_marker_file(path: Path, markers: tuple[tuple[str, ...], ...]) -> bool:
+    p_str = str(path)
     for parts in markers:
         try:
-            if path.joinpath(*parts).is_file():
+            if os.path.isfile(os.path.join(p_str, *parts)):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _has_marker_rel(p_str: str, rels: tuple[str, ...]) -> bool:
+    for rel in rels:
+        try:
+            if os.path.isfile(os.path.join(p_str, rel)):
                 return True
         except OSError:
             continue
@@ -2017,38 +2039,60 @@ def _has_marker_file(path: Path, markers: tuple[tuple[str, ...], ...]) -> bool:
 
 
 def find_repo_root(start: Path) -> Path | None:
-    home_resolved: Path | None = None
     try:
-        home_resolved = Path.home().resolve()
+        home_str = os.path.realpath(os.path.expanduser("~"))
+        home_base = os.path.basename(home_str)
     except OSError:
-        home_resolved = None
+        home_str = ""
+        home_base = ""
 
-    ancestors = [start, *start.parents]
+    # Build ancestor string list once (avoids thousands of Path object allocations in hot loops).
+    cur = os.fspath(start)
+    ancestors: list[str] = []
+    while True:
+        ancestors.append(cur)
+        parent = os.path.dirname(cur)
+        if not parent or parent == cur:
+            break
+        cur = parent
 
-    def _is_uninitialized_home(cand: Path) -> bool:
-        if home_resolved is None:
+    uninit_home_checked: dict[str, bool] = {}
+
+    def _is_uninitialized_home(cand_str: str) -> bool:
+        if not home_str:
             return False
-        if cand != home_resolved and cand.name != home_resolved.name:
+        cached = uninit_home_checked.get(cand_str)
+        if cached is not None:
+            return cached
+        if cand_str != home_str and os.path.basename(cand_str) != home_base:
+            uninit_home_checked[cand_str] = False
             return False
         try:
-            cand_resolved = cand.resolve()
+            cand_resolved = os.path.realpath(cand_str)
         except OSError:
+            uninit_home_checked[cand_str] = False
             return False
-        return cand_resolved == home_resolved and not _has_marker_file(cand, _EXPLICIT_HOME_CNS_MARKERS)
+        res = cand_resolved == home_str and not _has_marker_rel(cand_str, _EXPLICIT_HOME_CNS_MARKER_RELS)
+        uninit_home_checked[cand_str] = res
+        return res
 
     # Pass 1: innermost project marker (Git or SwarmCNS workspace root), skipping uninitialized $HOME.
-    for p in ancestors:
-        if _is_uninitialized_home(p):
+    for p_str in ancestors:
+        if _is_uninitialized_home(p_str):
             continue
-        if (p / ".git").exists() or _has_marker_file(p, _NON_GIT_WORKSPACE_ROOT_MARKERS):
-            return p
+        if os.path.exists(os.path.join(p_str, ".git")) or _has_marker_rel(
+            p_str, _NON_GIT_WORKSPACE_ROOT_MARKER_RELS
+        ):
+            return Path(p_str)
 
     # Pass 2: fallback local state markers, skipping uninitialized $HOME.
-    for p in ancestors:
-        if _is_uninitialized_home(p):
+    for p_str in ancestors:
+        if _is_uninitialized_home(p_str):
             continue
-        if (p / ".cns-local").is_dir() or (p / ".eos-local").is_dir():
-            return p
+        if os.path.isdir(os.path.join(p_str, ".cns-local")) or os.path.isdir(
+            os.path.join(p_str, ".eos-local")
+        ):
+            return Path(p_str)
     return None
 
 
@@ -3271,8 +3315,45 @@ def load_cards(
 
     if not epic.work.is_dir():
         return cards, errors
+    # Resolve the default POSIX store once per load_cards() call so reading N cards avoids
+    # repeating find_repo_root + StoreRegistry.for_repo + reg.to_ref N times while keeping
+    # full symlink-escape and O_NOFOLLOW confinement on every card read.
+    fast_store: Any = None
+    fast_work_rel: str | None = None
+    fast_backend: str = ""
+    fast_mount: str = ""
+    try:
+        cs = _storage_spi()
+        eff_root = epic.repo_root if epic.repo_root is not None else find_repo_root(epic.root.expanduser().resolve())
+        if eff_root is not None:
+            eff_root_res = Path(eff_root).expanduser().resolve()
+            reg = cs.StoreRegistry.for_repo(eff_root_res)
+            if len(reg.list_mounts()) <= 1:
+                work_ref = reg.to_ref(epic.work, repo_root=eff_root_res, for_write=False)
+                cand = reg.get_provider(work_ref.mount)
+                caps = cand.capabilities()
+                if caps.posix_path_backed:
+                    rel_work = str(work_ref.logical_key or "").strip("/")
+                    if rel_work:
+                        fast_store = cand
+                        fast_work_rel = rel_work
+                        fast_backend = caps.backend_id
+                        fast_mount = str(getattr(cand, "mount_id", None) or work_ref.mount)
+    except Exception:  # noqa: BLE001 — fall back to per-card parse_card() on any unusual layout
+        fast_store = None
     for path in sorted(epic.work.glob("*.md"), key=lambda p: natural_key(p.stem)):
-        card = parse_card(path, viewer=viewer)
+        if fast_store is not None and fast_work_rel is not None and not path.is_symlink():
+            card_ref = cs.ObjRef(
+                backend=fast_backend,
+                mount=fast_mount,
+                logical_key=f"{fast_work_rel}/{path.name}",
+            )
+            try:
+                card = parse_card(path, store=fast_store, ref=card_ref, viewer=viewer)
+            except cs.PathEscapeError as exc:
+                card = Card(path=path, meta={}, body="", error=f"unsafe card path: {exc}", read_state="locked")
+        else:
+            card = parse_card(path, viewer=viewer)
         if card.id in cards:
             prev_name = cards[card.id].path.name if cards[card.id].path is not None else str(cards[card.id].ref)
             errors.append(f"duplicate card id {card.id}: {path.name} and {prev_name}")
@@ -3564,9 +3645,9 @@ def is_card_claimed(card: Card) -> bool:
         return False
     if bool(card.opt("agent")):
         return True
-    if is_ledger_card(card):
+    if card.status != "in_progress":
         return False
-    return card.status == "in_progress"
+    return not is_ledger_card(card)
 
 
 def claimed_by(card: Card) -> str | None:
@@ -3740,11 +3821,12 @@ def compute_queue_rev(
     except Exception:  # noqa: BLE001
         local_seq = 0
 
+    ledger_stages = _effective_ledger_stages(eff_root)
     ready_list = [
         c
         for c in cards.values()
         if c.status == "todo"
-        and not is_ledger_card(c)
+        and c.stage not in ledger_stages
         and not is_card_held(c)
         and all(dep_done(cards, d) for d in c.deps)
     ]
@@ -4404,6 +4486,7 @@ def _card_blocking_decisions_safe(
     epic_root: Path | None = None,
     all_cards: dict[str, Card] | None = None,
     extra_owns_paths: list[str] | None = None,
+    _mandates_cache: dict[str, tuple[Path, dict[str, Any] | None, Exception | None, dict[str, Any] | None, Exception | None]] | None = None,
 ) -> list[dict[str, Any]]:
     eff_epic = epic_root or (card.path.parent.parent if getattr(card, "path", None) else None)
     eff_root: Path | None = None
@@ -4454,11 +4537,36 @@ def _card_blocking_decisions_safe(
             body=card.body,
             error=card.error,
         )
+    prefetched = None
+    if _mandates_cache is not None:
+        ckey = str(eff_root)
+        prefetched = _mandates_cache.get(ckey)
+        if prefetched is None:
+            p_root = _eos_mandates._resolve_primary_root(eff_root)
+            pf_ledger: dict[str, Any] | None = None
+            pf_ledger_err: Exception | None = None
+            try:
+                pf_ledger = _eos_mandates._load_private_json_doc(
+                    p_root, _eos_mandates._DECISION_LEDGER_REL, {"schema_version": 1, "decisions": {}}
+                )
+            except Exception as exc:  # noqa: BLE001
+                pf_ledger_err = exc
+            pf_fence: dict[str, Any] | None = None
+            pf_fence_err: Exception | None = None
+            try:
+                pf_fence = _eos_mandates._load_private_json_doc(
+                    p_root, _eos_mandates._ROLLBACK_FENCE_REL, {"active": False}
+                )
+            except Exception as exc:  # noqa: BLE001
+                pf_fence_err = exc
+            prefetched = (p_root, pf_ledger, pf_ledger_err, pf_fence, pf_fence_err)
+            _mandates_cache[ckey] = prefetched
     return _eos_mandates.resolve_blocking_decisions(
         eff_root,
         eff_epic,
         check_card,
         all_cards=all_cards,
+        _prefetched=prefetched,
     )
 
 
@@ -4477,14 +4585,29 @@ def ready_cards(
     out: list[Card] = []
     loaded_profile = device_profile
     epic_cache: dict[str, tuple[dict[str, Any], bool, bool]] = {}
+    mandates_cache: dict[str, tuple[Path, dict[str, Any] | None, Exception | None, dict[str, Any] | None, Exception | None]] = {}
+    rr_by_dir: dict[Path, Path | None] = {}
+    ledger_by_rr: dict[Path | None, frozenset[str] | set[str]] = {}
     for c in cards.values():
-        if c.status != "todo" or is_ledger_card(c) or is_card_held(c):
+        if c.status != "todo":
+            continue
+        c_rr = repo_root
+        if c_rr is None and getattr(c, "path", None) is not None:
+            pdir = Path(c.path).parent
+            if pdir in rr_by_dir:
+                c_rr = rr_by_dir[pdir]
+            else:
+                c_rr = find_repo_root(c.path)
+                rr_by_dir[pdir] = c_rr
+        if c_rr not in ledger_by_rr:
+            ledger_by_rr[c_rr] = _effective_ledger_stages(c_rr)
+        if c.stage in ledger_by_rr[c_rr] or is_card_held(c):
             continue
         if not include_awaiting and c.opt("awaiting"):
             continue
         q_decision, _q_info = _evaluate_card_quarantine_for_worker(
             c,
-            repo_root=repo_root,
+            repo_root=c_rr,
             epic_cache=epic_cache,
         )
         if q_decision != "allow_dispatch":
@@ -4493,7 +4616,13 @@ def ready_cards(
             continue
         ep_root = c.path.parent.parent if getattr(c, "path", None) else None
         try:
-            if _card_blocking_decisions_safe(c, repo_root=repo_root, epic_root=ep_root, all_cards=cards):
+            if _card_blocking_decisions_safe(
+                c,
+                repo_root=c_rr,
+                epic_root=ep_root,
+                all_cards=cards,
+                _mandates_cache=mandates_cache,
+            ):
                 continue
         except Exception:  # noqa: BLE001 — fail closed on governance ledger errors
             continue

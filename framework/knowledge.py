@@ -1086,6 +1086,24 @@ def compute_provenance_coverage(
     epics, cards, decisions, claims, and targets outside clearance are stripped BEFORE
     computing counts, percentages, downstream impact, or ``unlinked_tail``.
     """
+    with cns_privacy.repo_scan_scope():
+        return _compute_provenance_coverage_impl(
+            repo_root,
+            epic_filter=epic_filter,
+            exclude_private=exclude_private,
+            viewer=viewer,
+            limit=limit,
+        )
+
+
+def _compute_provenance_coverage_impl(
+    repo_root: Path | str,
+    *,
+    epic_filter: str | None = None,
+    exclude_private: bool = False,
+    viewer: Any = None,
+    limit: int = 20,
+) -> dict[str, Any]:
     started = time.perf_counter()
     root = Path(repo_root).expanduser().resolve()
     real_root = Path(os.path.realpath(str(root)))
