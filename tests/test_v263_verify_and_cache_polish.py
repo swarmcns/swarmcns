@@ -277,10 +277,12 @@ def test_compute_owned_files_sha256_excludes_traversal_safety_and_non_git(tmp_pa
     )
     assert sha_git == sha_nogit
 
-    # Traversal/absolute/root-wildcard excludes and unsafe card_id are ignored cleanly
+    # Traversal/absolute/wildcard excludes and unsafe card_id are ignored cleanly
     assert cns_proof.card_self_referential_excludes("../escape", "S1-05") == ()
     assert cns_proof.card_self_referential_excludes("/abs/epic", "S1-05") == ()
     assert cns_proof.card_self_referential_excludes(".", "S1-05") == ()
+    assert cns_proof.card_self_referential_excludes("specs/*", "S1-05") == ()
+    assert cns_proof.card_self_referential_excludes("specs/**", "S1-05") == ()
     assert cns_proof.card_self_referential_excludes("specs/EPIC_057_P26", "../S1-01") == (
         "specs/EPIC_057_P26/evidence",
         "specs/EPIC_057_P26/_cns/.cns.lock",
@@ -291,7 +293,7 @@ def test_compute_owned_files_sha256_excludes_traversal_safety_and_non_git(tmp_pa
     sha_with_bad_excl = cns_proof.compute_owned_files_sha256(
         repo_git,
         owns,
-        exclude_paths=["../evil", "/etc/passwd", ".", "*", "**"],
+        exclude_paths=["../evil", "/etc/passwd", ".", "*", "**", "specs/*", "specs/**", "specs/EPIC_057_P26/**"],
         epic_rel_dir="specs/EPIC_057_P26",
         card_id="S1-05",
     )
@@ -331,17 +333,42 @@ def test_end_to_end_verify_release_and_integrity_on_epic_dir_owner(tmp_path: Pat
     assert res2["exit_code"] == 0
     assert res2["owned_files_sha256"] == sha1
 
-    # Release via real release_card (populates evidence_hashes + status: done) and commit (1-commit flow)
+    # Release with real Skeptic QA enabled (auto_on_done=True, skip_skeptic=False)
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "schema_version: 1\n"
+        "orchestrator:\n"
+        "  skeptic:\n"
+        "    auto_on_done: true\n"
+        "    require_different_agent: true\n"
+        "    require_different_model_family: false\n"
+        "    require_evidence_files: true\n",
+        encoding="utf-8",
+    )
     epic.release_card(
         ep_obj,
         "S1-05",
         status="done",
         agent="worker-a",
-        note="Verified and released.",
-        skip_skeptic=True,
+        note="Verified and released with active Skeptic QA.",
+        skeptic_by="verifier-r1",
+        skip_skeptic=False,
         skip_cross_model=True,
     )
     card_path = ep_dir / "_cns" / "work" / "S1-05.md"
+    # Autopilot fresh verify-receipt check must match receipt owned_files_sha256 before commit
+    from modules.autopilot import autopilot as _ap_mod
+
+    card_pre_commit = epic.parse_card(card_path)
+    _raw_epoch = card_pre_commit.opt("claim_epoch")
+    ap_check = _ap_mod._check_existing_fresh_verify_receipt(
+        repo,
+        repo,
+        ep_obj,
+        card_pre_commit,
+        int(_raw_epoch) if _raw_epoch is not None else 0,
+    )
+    assert ap_check["fresh"] is True, ap_check
+
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "verify and release S1-05")
 

@@ -1251,7 +1251,7 @@ _GLOB_META_CHARS = ("*", "?", "[", "]")
 
 
 def _is_safe_exclude_relpath(raw: str | None) -> str | None:
-    """Normalize and validate a relative exclusion path/pattern (fail closed on traversal/absolute)."""
+    """Normalize and validate a literal relative exclusion path (fail closed on traversal/absolute/wildcards)."""
     if raw is None:
         return None
     s = str(raw).strip()
@@ -1264,7 +1264,7 @@ def _is_safe_exclude_relpath(raw: str | None) -> str | None:
         return None
     if ".." in PurePosixPath(norm).parts:
         return None
-    if _is_broad_root_wildcard(norm):
+    if _is_broad_root_wildcard(norm) or any(ch in norm for ch in _GLOB_META_CHARS):
         return None
     return norm
 
@@ -1351,11 +1351,7 @@ def _prepare_exclude_sets(
 def _matches_exclude_entry(rel_path: str, entry: str, *, case_insensitive: bool = False) -> bool:
     rel_cmp = rel_path.lower() if case_insensitive else rel_path
     ex_cmp = entry.lower() if case_insensitive else entry
-    if rel_cmp == ex_cmp or rel_cmp.startswith(f"{ex_cmp}/"):
-        return True
-    if any(ch in entry for ch in _GLOB_META_CHARS):
-        return _matches_any_pattern(rel_path, (entry,), case_insensitive=case_insensitive)
-    return False
+    return rel_cmp == ex_cmp or rel_cmp.startswith(f"{ex_cmp}/")
 
 
 def _is_explicit_literal_owned_path(

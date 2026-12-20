@@ -2720,7 +2720,7 @@ def _audit_single_done_card(
                     if rec_owned_sha:
                         if not live_owned_sha_computed:
                             _epic_rel_for_proof = _eos_proof._epic_rel_dir_for_root(
-                                Path(repo_root), ep.root
+                                ep, Path(repo_root)
                             )
                             live_owned_sha = _eos_proof.compute_owned_files_sha256(
                                 Path(repo_root),

@@ -1171,8 +1171,17 @@ def _check_existing_fresh_verify_receipt(
     ev_refs = list(card.lst("evidence"))
     ev_hashes = dict(card.evidence_hashes)
     owns_paths = card.lst("owns_paths")
+    _ep_rel = cns_proof._epic_rel_dir_for_root(
+        ep, primary_root
+    ) or cns_proof._epic_rel_dir_for_root(ep, worktree_path)
     cur_owned_sha = (
-        cns_proof.compute_owned_files_sha256(worktree_path, owns_paths) or "sha256:empty"
+        cns_proof.compute_owned_files_sha256(
+            worktree_path,
+            owns_paths,
+            epic_rel_dir=_ep_rel,
+            card_id=card.id,
+        )
+        or "sha256:empty"
         if owns_paths
         else None
     )
