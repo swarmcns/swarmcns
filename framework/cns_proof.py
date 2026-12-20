@@ -25,7 +25,7 @@ import re
 import stat
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -1246,6 +1246,154 @@ def _has_symlink_component(root: Path, rel_path: str) -> bool:
     return False
 
 
+_CARD_ID_SAFE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_GLOB_META_CHARS = ("*", "?", "[", "]")
+
+
+def _is_safe_exclude_relpath(raw: str | None) -> str | None:
+    """Normalize and validate a relative exclusion path/pattern (fail closed on traversal/absolute)."""
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s or "\\" in s or _CTRL_OR_BIDI_RE.search(s):
+        return None
+    if s.startswith("/") or (len(s) >= 2 and s[1] == ":" and s[0].isalpha()):
+        return None
+    norm = cns_board.normalize_owned_path(s)
+    if not norm or norm == "." or norm.startswith("/"):
+        return None
+    if ".." in PurePosixPath(norm).parts:
+        return None
+    if _is_broad_root_wildcard(norm):
+        return None
+    return norm
+
+
+def _epic_rel_dir_for_root(epic_obj: Any, repo_root: Path | str | None) -> str | None:
+    """Return normalized repo-relative directory for ``epic_obj.root``, or ``None`` if unavailable/unsafe."""
+    if epic_obj is None:
+        return None
+    ep_root_raw = getattr(epic_obj, "root", None)
+    if not ep_root_raw:
+        return None
+    try:
+        ep_root = Path(ep_root_raw).expanduser().resolve()
+    except OSError:
+        return None
+    bases: list[Path] = []
+    if repo_root is not None:
+        try:
+            bases.append(Path(repo_root).expanduser().resolve())
+        except OSError:
+            pass
+    ep_repo = getattr(epic_obj, "repo_root", None)
+    if ep_repo is not None:
+        try:
+            ep_repo_res = Path(ep_repo).expanduser().resolve()
+            if ep_repo_res not in bases:
+                bases.append(ep_repo_res)
+        except OSError:
+            pass
+    for base in bases:
+        try:
+            rel_posix = ep_root.relative_to(base).as_posix()
+        except ValueError:
+            continue
+        safe = _is_safe_exclude_relpath(rel_posix)
+        if safe:
+            return safe
+    return None
+
+
+def card_self_referential_excludes(
+    epic_rel_dir: str | None,
+    card_id: str | None,
+) -> tuple[str, ...]:
+    """Return self-referential repo-relative paths written by ``verify``/``release`` for a card in an epic.
+
+    When a card's ``owns_paths`` includes a directory covering its own epic (e.g. ``specs/EPIC_057_P26``),
+    hashing ``<epic_rel>/evidence/...`` and the card's own ``_cns/work/<card_id>.md`` / ``_eos/work/<card_id>.md``
+    creates a self-referential SHA drift on every ``verify`` and ``release``.
+    """
+    ep_rel = _is_safe_exclude_relpath(epic_rel_dir)
+    if not ep_rel:
+        return ()
+    out: list[str] = [
+        f"{ep_rel}/evidence",
+        f"{ep_rel}/_cns/.cns.lock",
+        f"{ep_rel}/_cns/.eos.lock",
+        f"{ep_rel}/_eos/.cns.lock",
+        f"{ep_rel}/_eos/.eos.lock",
+    ]
+    cid = str(card_id or "").strip()
+    if cid and cid not in (".", "..") and _CARD_ID_SAFE_RE.fullmatch(cid):
+        out.append(f"{ep_rel}/_cns/work/{cid}.md")
+        out.append(f"{ep_rel}/_eos/work/{cid}.md")
+    return tuple(out)
+
+
+def _prepare_exclude_sets(
+    *,
+    exclude_paths: Iterable[str] | None = None,
+    epic_rel_dir: str | None = None,
+    card_id: str | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    explicit: list[str] = []
+    if exclude_paths is not None:
+        for item in exclude_paths:
+            safe = _is_safe_exclude_relpath(item)
+            if safe and safe not in explicit:
+                explicit.append(safe)
+    auto = card_self_referential_excludes(epic_rel_dir, card_id)
+    return tuple(explicit), auto
+
+
+def _matches_exclude_entry(rel_path: str, entry: str, *, case_insensitive: bool = False) -> bool:
+    rel_cmp = rel_path.lower() if case_insensitive else rel_path
+    ex_cmp = entry.lower() if case_insensitive else entry
+    if rel_cmp == ex_cmp or rel_cmp.startswith(f"{ex_cmp}/"):
+        return True
+    if any(ch in entry for ch in _GLOB_META_CHARS):
+        return _matches_any_pattern(rel_path, (entry,), case_insensitive=case_insensitive)
+    return False
+
+
+def _is_explicit_literal_owned_path(
+    rel_path: str,
+    norm_owns: Sequence[str],
+    *,
+    case_insensitive: bool = False,
+) -> bool:
+    rel_cmp = rel_path.lower() if case_insensitive else rel_path
+    for pat in norm_owns:
+        if any(ch in pat for ch in _GLOB_META_CHARS):
+            continue
+        pat_cmp = pat.lower() if case_insensitive else pat
+        if rel_cmp == pat_cmp:
+            return True
+    return False
+
+
+def _is_path_excluded(
+    rel_path: str,
+    *,
+    explicit_excludes: Sequence[str],
+    auto_excludes: Sequence[str],
+    norm_owns: Sequence[str],
+    case_insensitive: bool = False,
+) -> bool:
+    for ex in explicit_excludes:
+        if _matches_exclude_entry(rel_path, ex, case_insensitive=case_insensitive):
+            return True
+    if auto_excludes and not _is_explicit_literal_owned_path(
+        rel_path, norm_owns, case_insensitive=case_insensitive
+    ):
+        for ex in auto_excludes:
+            if _matches_exclude_entry(rel_path, ex, case_insensitive=case_insensitive):
+                return True
+    return False
+
+
 def compute_owned_files_sha256(
     repo_root: Path | str,
     owns_paths: list[str] | tuple[str, ...],
@@ -1253,6 +1401,9 @@ def compute_owned_files_sha256(
     git_rev: str | None = None,
     case_insensitive: bool = False,
     changeset_provider: Any = None,
+    exclude_paths: Iterable[str] | None = None,
+    epic_rel_dir: str | None = None,
+    card_id: str | None = None,
 ) -> str | None:
     """Compute deterministic SHA-256 over sorted existing files matching ``owns_paths``.
 
@@ -1261,6 +1412,10 @@ def compute_owned_files_sha256(
     matching files exist. When ``git_rev`` is given, reads committed git blobs at
     that revision (returning ``None`` fail-closed if git inspection fails).
     When ``changeset_provider`` is supplied, delegates to ``compute_owned_digest()``.
+    Optional ``exclude_paths`` always excludes matching paths/subtrees; optional
+    ``epic_rel_dir``/``card_id`` auto-excludes ``<epic_rel>/evidence/...`` and the
+    card's own ``_cns/work/<card_id>.md`` / ``_eos/work/<card_id>.md`` when covered
+    by a directory/glob entry (explicit literal file entries remain hashed).
     """
     if changeset_provider is not None:
         return changeset_provider.compute_owned_digest(
@@ -1271,6 +1426,11 @@ def compute_owned_files_sha256(
     norm_owns = cns_board.normalize_owned_paths(list(owns_paths or []))
     if not norm_owns:
         return "sha256:empty"
+    explicit_excludes, auto_excludes = _prepare_exclude_sets(
+        exclude_paths=exclude_paths,
+        epic_rel_dir=epic_rel_dir,
+        card_id=card_id,
+    )
 
     root = Path(repo_root).expanduser().resolve()
     file_entries: list[tuple[str, bytes]] = []
@@ -1309,6 +1469,14 @@ def compute_owned_files_sha256(
             if not rel:
                 continue
             if _matches_any_pattern(rel, norm_owns, case_insensitive=case_insensitive):
+                if _is_path_excluded(
+                    rel,
+                    explicit_excludes=explicit_excludes,
+                    auto_excludes=auto_excludes,
+                    norm_owns=norm_owns,
+                    case_insensitive=case_insensitive,
+                ):
+                    continue
                 rel_to_blob[rel] = obj_sha
         if not rel_to_blob:
             return "sha256:empty"
@@ -1376,6 +1544,14 @@ def compute_owned_files_sha256(
         for rel in sorted(set(candidates)):
             if not _matches_any_pattern(rel, norm_owns, case_insensitive=case_insensitive):
                 continue
+            if _is_path_excluded(
+                rel,
+                explicit_excludes=explicit_excludes,
+                auto_excludes=auto_excludes,
+                norm_owns=norm_owns,
+                case_insensitive=case_insensitive,
+            ):
+                continue
             if _has_symlink_component(root, rel):
                 continue
             cand = root / rel
@@ -1411,6 +1587,9 @@ def _check_git_head_drift(
     receipt_relpath: str | None = None,
     receipt_owned_sha256: str | None = None,
     changeset_provider: Any = None,
+    exclude_paths: Iterable[str] | None = None,
+    epic_rel_dir: str | None = None,
+    card_id: str | None = None,
 ) -> tuple[bool, list[str], str | None]:
     """Return ``(drifted, drifted_files, reason)`` checking commits from ``receipt_git_head..head_ref``."""
     head_sha = str(receipt_git_head or "").strip()
@@ -1483,10 +1662,23 @@ def _check_git_head_drift(
         return False, [], None
 
     norm_owns = cns_board.normalize_owned_paths(card_owns_paths)
+    explicit_excludes, auto_excludes = _prepare_exclude_sets(
+        exclude_paths=exclude_paths,
+        epic_rel_dir=epic_rel_dir,
+        card_id=card_id,
+    )
     drifted: list[str] = []
     if norm_owns:
         for p in changed_since:
             if _matches_any_pattern(p, norm_owns, case_insensitive=case_insensitive):
+                if _is_path_excluded(
+                    p,
+                    explicit_excludes=explicit_excludes,
+                    auto_excludes=auto_excludes,
+                    norm_owns=norm_owns,
+                    case_insensitive=case_insensitive,
+                ):
+                    continue
                 drifted.append(p)
     else:
         pr_code_set = {
@@ -1539,7 +1731,15 @@ def _check_git_head_drift(
                 ]
                 drifted_after = [
                     p for p in changed_after
-                    if p and _matches_any_pattern(p, norm_owns, case_insensitive=case_insensitive)
+                    if p
+                    and _matches_any_pattern(p, norm_owns, case_insensitive=case_insensitive)
+                    and not _is_path_excluded(
+                        p,
+                        explicit_excludes=explicit_excludes,
+                        auto_excludes=auto_excludes,
+                        norm_owns=norm_owns,
+                        case_insensitive=case_insensitive,
+                    )
                 ]
                 if drifted_after:
                     return (
@@ -1552,6 +1752,9 @@ def _check_git_head_drift(
                     norm_owns,
                     git_rev=receipt_commit,
                     case_insensitive=case_insensitive,
+                    exclude_paths=exclude_paths,
+                    epic_rel_dir=epic_rel_dir,
+                    card_id=card_id,
                 )
                 rec_owned_sha = str(receipt_owned_sha256 or "").strip()
                 if not rec_owned_sha:
@@ -2023,6 +2226,8 @@ def check_receipt_integrity(
     norm_owns = cns_board.normalize_owned_paths(card_owns)
     card_reads = card.lst("reads_paths") if hasattr(card, "lst") else []
     norm_reads = cns_board.normalize_owned_paths(card_reads) if card_reads else []
+    ep_rel_for_card = _epic_rel_dir_for_root(epic_obj, root)
+    card_id_for_excl = str(getattr(card, "id", "") or "").strip() or None
     card_head_drifted = False
     card_drifted_files: list[str] = []
 
@@ -2059,14 +2264,29 @@ def check_receipt_integrity(
                 case_insensitive=case_insensitive,
                 receipt_relpath=rec_rel,
                 receipt_owned_sha256=rec.get("owned_files_sha256"),
+                epic_rel_dir=ep_rel_for_card,
+                card_id=card_id_for_excl,
             )
             if not drifted and check_live_owned_sha and norm_owns and rec.get("owned_files_sha256"):
-                live_sha = compute_owned_files_sha256(root, norm_owns, case_insensitive=case_insensitive)
+                live_sha = compute_owned_files_sha256(
+                    root,
+                    norm_owns,
+                    case_insensitive=case_insensitive,
+                    epic_rel_dir=ep_rel_for_card,
+                    card_id=card_id_for_excl,
+                )
                 if not live_sha or live_sha != str(rec.get("owned_files_sha256")).strip():
                     drifted = True
                     drift_reason = f"owned files SHA-256 mismatch against working tree ({str(rec.get('owned_files_sha256'))[:19]} != {str(live_sha)[:19]})"
             elif not drifted and strict_head and norm_owns and rec.get("owned_files_sha256"):
-                committed_sha = compute_owned_files_sha256(root, norm_owns, git_rev=resolved_head_sha, case_insensitive=case_insensitive)
+                committed_sha = compute_owned_files_sha256(
+                    root,
+                    norm_owns,
+                    git_rev=resolved_head_sha,
+                    case_insensitive=case_insensitive,
+                    epic_rel_dir=ep_rel_for_card,
+                    card_id=card_id_for_excl,
+                )
                 if not committed_sha or committed_sha != str(rec.get("owned_files_sha256")).strip():
                     drifted = True
                     drift_reason = f"owned files SHA-256 mismatch at HEAD {resolved_head_sha[:12]}"
@@ -2115,7 +2335,13 @@ def check_receipt_integrity(
             rec["drifted_files"] = []
             rec["drift_reason"] = None
             if check_live_owned_sha and norm_owns and rec.get("owned_files_sha256"):
-                live_sha = compute_owned_files_sha256(root, norm_owns, case_insensitive=case_insensitive)
+                live_sha = compute_owned_files_sha256(
+                    root,
+                    norm_owns,
+                    case_insensitive=case_insensitive,
+                    epic_rel_dir=ep_rel_for_card,
+                    card_id=card_id_for_excl,
+                )
                 if not live_sha or live_sha != str(rec.get("owned_files_sha256")).strip():
                     card_head_drifted = True
                     rec["head_drifted"] = True

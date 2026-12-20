@@ -1145,10 +1145,13 @@ def run_card_verification(
         )
     except Exception:
         ci_owned = False
+    ep_rel_dir = _eos_proof._epic_rel_dir_for_root(target_epic, exec_root)
     owned_files_sha = _eos_proof.compute_owned_files_sha256(
         exec_root,
         pre_card.lst("owns_paths"),
         case_insensitive=ci_owned,
+        epic_rel_dir=ep_rel_dir,
+        card_id=card_id,
     ) or "sha256:empty"
     card_reads_paths = pre_card.lst("reads_paths")
     reads_files_sha = (
@@ -1535,8 +1538,23 @@ def check_receipt_head_drift(
 
         matched_for_rec: list[str] = []
         if card_owns:
+            import cns_proof as _eos_proof_dr
+
+            ep_rel_dr = _eos_proof_dr._epic_rel_dir_for_root(epic_obj, eff_root)
+            auto_excl_dr = _eos_proof_dr.card_self_referential_excludes(
+                ep_rel_dr,
+                str(getattr(card, "id", "") or "").strip() or None,
+            )
             for p in changed_since:
                 if any(_eos_board.paths_overlap(p, ow, case_insensitive=case_insensitive) for ow in card_owns):
+                    if _eos_proof_dr._is_path_excluded(
+                        p,
+                        explicit_excludes=(),
+                        auto_excludes=auto_excl_dr,
+                        norm_owns=card_owns,
+                        case_insensitive=case_insensitive,
+                    ):
+                        continue
                     matched_for_rec.append(p)
         elif check_all_if_no_owns:
             for p in changed_since:
@@ -22681,6 +22699,7 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     usg_lb.add_argument("--epic", default=None, help="filter to a single epic ID or folder")
     usg_lb.add_argument("--card", default=None, help="filter to a single card ID or UID")
     usg_lb.add_argument("--since-days", dest="since_days", type=int, default=None, help="filter usage events to the last N days (omit or <=0 for all time)")
+    usg_lb.add_argument("--billing-mode", dest="billing_mode", choices=("api", "subscription"), default=None, help="cost view mode ('api' or 'subscription'); defaults to repo finops.billing_mode or 'api'")
     usg_lb.add_argument("--share-card", dest="share_card", action="store_true", help="emit anonymized public-safe Markdown share card (excludes private epics)")
     usg_lb.add_argument("--include-repo-name", dest="include_repo_name", action="store_true", help="include repository basename on the share card")
     usg_lb.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
@@ -27009,13 +27028,43 @@ def main(argv: list[str] | None = None) -> int:
                     elif cand_ep.name in ("_cns", "_eos"):
                         epic_filt = cand_ep.resolve().parent.name
                 share_mode = bool(getattr(args, "share_card", False))
-                lb = _eos_finops.compute_finops_leaderboard(
-                    primary_root,
-                    epic_filter=epic_filt,
-                    card_filter=getattr(args, "card", None),
-                    include_private=not share_mode,
-                    since_days=getattr(args, "since_days", None),
-                )
+                bm_arg = getattr(args, "billing_mode", None)
+                lb_kwargs: dict[str, Any] = {
+                    "epic_filter": epic_filt,
+                    "card_filter": getattr(args, "card", None),
+                    "include_private": not share_mode,
+                    "since_days": getattr(args, "since_days", None),
+                }
+                import inspect as _inspect_lb  # noqa: PLC0415
+
+                try:
+                    _lb_params = _inspect_lb.signature(_eos_finops.compute_finops_leaderboard).parameters
+                except (TypeError, ValueError):
+                    _lb_params = {}
+                if "billing_mode" in _lb_params and bm_arg is not None:
+                    lb_kwargs["billing_mode"] = bm_arg
+                lb = _eos_finops.compute_finops_leaderboard(primary_root, **lb_kwargs)
+                if "billing_mode" not in _lb_params:
+                    eff_bm = str(bm_arg or "").strip().lower()
+                    if eff_bm not in ("api", "subscription"):
+                        try:
+                            _rc_bm = cns_config.load_repo_config(repo_root=primary_root)
+                            _fn_bm = _rc_bm.get("finops") if isinstance(_rc_bm, dict) else None
+                            _raw_bm = _fn_bm.get("billing_mode") if isinstance(_fn_bm, dict) else None
+                            eff_bm = str(_raw_bm or "").strip().lower()
+                        except Exception:
+                            eff_bm = ""
+                    if eff_bm not in ("api", "subscription"):
+                        eff_bm = "api"
+                    _lb_sum = lb.setdefault("summary", {})
+                    if isinstance(_lb_sum, dict):
+                        _lb_sum["billing_mode"] = eff_bm
+                        _lb_sum["is_subscription_mode"] = eff_bm == "subscription"
+                        _lb_sum["cost_basis"] = (
+                            "api_equivalent_estimate"
+                            if eff_bm == "subscription"
+                            else "api_billed_or_estimated"
+                        )
                 if share_mode:
                     card_md = _eos_finops.format_share_card(
                         lb,
