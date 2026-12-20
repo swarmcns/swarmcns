@@ -1,37 +1,35 @@
 ---
 id: EPIC_058_P26
 title: "SwarmCNS v2.6.3 Patch — FinOps Subscription Billing Mode & Verify/Cache Polish"
-status: active
+status: complete
 scope: "Ship SwarmCNS v2.6.3 with opt-in FinOps subscription billing_mode preset across config/CLI/MCP/14-locale Dashboard UI, self-referential verify receipt owns_paths exclusion (FO-20261220-020), immediate parent_repo streams-settings cache invalidation (FO-20261220-013), and full Gates 0-6 verification & publish."
 supersedes: []
 superseded_by: []
 corrects: []
 tracked_by: ["_cns/STATE.md"]
-open_items: ["execution state: see _cns/STATE.md and the cards in _cns/work/ (open work is not restated here)"]
+open_items: []
 created: "2026-12-20"
 ---
 
 # SwarmCNS v2.6.3 Patch — FinOps Subscription Billing Mode & Verify/Cache Polish — Charter
 
-<!-- Front matter above is the SwarmCNS front-matter contract: `epic.py validate` checks it. status: active | complete | superseded | investigation-record. Keep `tracked_by` pointing at `_cns/STATE.md` (or card ids) while the epic has open work, so the work-tracking map never reports it as a dropped ball. Execution progress lives in the cards, not in `open_items`. -->
-
 ## Goal and north star
 
-<What this epic delivers and why, in a few lines. The measure that says it worked.>
+Deliver `SwarmCNS v2.6.3` with an opt-in flat-rate `billing_mode: "subscription"` FinOps preset across config, CLI, MCP, and all 14 Dashboard UI locales (`2,765` keys), self-referential `owns_paths` exclusion in `cns verify` / Skeptic QA / Autopilot (including linked Git worktrees), and instant external `orchestrator.parent_repo` cache invalidation in `/api/streams/settings`.
 
 ## Scope and non-goals
 
-- In scope: <...>
-- Not in scope: <...>
-- Interface with other epics: <which epic owns what, how the two meet (a contract card, a shared table), or "none". Cards that move to or from another epic keep `moved_to` and are named in Key facts.>
+- In scope: `finops.billing_mode` (`api` | `subscription`), `card_self_referential_excludes()` in `compute_owned_files_sha256()`, `_parent_repo_configs_lstat_sig()` in `_STREAMS_SETTINGS_CACHE`, 14-locale Dashboard FinOps/Settings UI, 14 packaging manifests & 14 `docs/i18n/` front doors, full Gate 5/5B verification, Cold Cross-Model `@verifier` PASS, and Gate 6 publish.
+- Not in scope: Antigravity Remote Agents support (carded separately in `internal/private/INBOX/INB-031` for a subsequent dot release).
+- Interface with other epics: none.
 
 ## Standing rules
 
-<!-- Rules specific to THIS epic, quoted verbatim in every agent brief (`epic.py brief`). Point to a workspace rule by name instead of restating it. Delete this comment and write the rules; until then every brief warns that there are none. Repository-wide rules belong in AGENTS.md and the configurable safety footer `framework/footers/portable.md`. No authorization is inferred from a template. -->
+Follow `AGENTS.md` and `docs/RELEASE_PLAYBOOK.md` Gates 0–6 (pure Python stdlib + `PyYAML`, zero hardcoded English in `site_assets`, Cold Cross-Model `@verifier` `0 P0/P1/P2 PASS`, Gate 5 full suite + Gate 5B live Browser QA).
 
 ## Specs
 
-<!-- Specs of this epic, by id with suffix (SPEC_NNN_XXX). Cards cite them with `spec:`; mark each work section in a spec with an eos:work comment on or just under its heading (or list it in the spec's front matter `work_sections`) so `validate` can check every one has a card. -->
+Tracked directly in `specs/EPIC_058_P26/_cns/work/{S1-01,S1-02,S2-01,S3-01}.md`.
 
 ## Where things live
 

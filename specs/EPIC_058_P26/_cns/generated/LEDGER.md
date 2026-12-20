@@ -8,10 +8,10 @@
 
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| S1 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
-| S2 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| S3 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **4** | **0** | **0** | **0** | **0** | **0** | **0** | **4** |
+| S1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 2 |
+| S2 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| S3 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| **Total** | **0** | **0** | **0** | **4** | **0** | **0** | **0** | **4** |
 
 ## Spec coverage
 
@@ -23,17 +23,17 @@ _No card cites a spec yet._
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S1-01](../work/S1-01.md) | FinOps billing_mode subscription preset across config, ledger/leaderboard, and MCP | todo | — | — | — | — | — |
-| [S1-02](../work/S1-02.md) | Verify receipt self-exclusion, parent_repo streams-settings cache invalidation, and CLI/HTTP billing_mode wiring | todo | — | — | — | — | — |
+| [S1-01](../work/S1-01.md) | FinOps billing_mode subscription preset across config, ledger/leaderboard, and MCP | done | — | — | — | — | — |
+| [S1-02](../work/S1-02.md) | Verify receipt self-exclusion, parent_repo streams-settings cache invalidation, and CLI/HTTP billing_mode wiring | done | — | — | — | — | — |
 
 ### S2
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S2-01](../work/S2-01.md) | Dashboard 14-locale FinOps billing_mode toggle and full v2.6.3 docs, manifests, assistant & i18n sync | todo | — | — | — | — | S1-01, S1-02 |
+| [S2-01](../work/S2-01.md) | Dashboard 14-locale FinOps billing_mode toggle and full v2.6.3 docs, manifests, assistant & i18n sync | done | — | — | — | — | S1-01, S1-02 |
 
 ### S3
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S3-01](../work/S3-01.md) | Cold Cross-Model Verifier, Gate 5/5B live Browser QA, and Gate 6 v2.6.3 multi-channel publish | todo | — | — | — | — | S2-01 |
+| [S3-01](../work/S3-01.md) | Cold Cross-Model Verifier, Gate 5/5B live Browser QA, and Gate 6 v2.6.3 multi-channel publish | done | — | — | — | — | S2-01 |

@@ -1,0 +1,24 @@
+EOS Verification Receipt (v2.6.3)
+Card: S1-02
+Epic: EPIC_058_P26
+Agent: local
+Git HEAD: 33f7fb25e542b739bf1d4db35f0fe462bd277f4e
+Owned Files SHA-256: sha256:fad029389fe6a52d3957c33b291a553f17f00dd96879f3391a2cfcc503af0684
+Command: /usr/bin/python3 -m pytest -q --disable-warnings tests/test_v263_verify_and_cache_polish.py -k 'not http_finops_leaderboard'
+Status: PASS
+Exit Code: 0
+Started (UTC): 2026-12-20T23:41:56Z
+Finished (UTC): 2026-12-20T23:42:00Z
+Duration (s): 3.544
+Receipt Schema: v2
+Claim Epoch: 0
+Command Argv JSON: ["/usr/bin/python3", "-m", "pytest", "-q", "--disable-warnings", "tests/test_v263_verify_and_cache_polish.py", "-k", "not http_finops_leaderboard"]
+Parsed Test Summary: 8 passed, 1 deselected
+Holdout Gate: NONE
+
+--- STDOUT ---
+........                                                                 [100%]
+8 passed, 1 deselected in 3.28s
+
+--- STDERR ---
+

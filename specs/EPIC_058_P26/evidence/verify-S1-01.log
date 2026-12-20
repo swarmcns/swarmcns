@@ -1,0 +1,25 @@
+EOS Verification Receipt (v2.6.3)
+Card: S1-01
+Epic: EPIC_058_P26
+Agent: coordinator
+Git HEAD: 33f7fb25e542b739bf1d4db35f0fe462bd277f4e
+Owned Files SHA-256: sha256:4d36cd9c5467a1ae486b709e54f3be9d3dcf214b1972ff964993b2ac8b578b37
+Writer Tool: antigravity
+Command: /usr/bin/python3 -m pytest -q --disable-warnings tests/test_v263_finops_billing_mode.py
+Status: PASS
+Exit Code: 0
+Started (UTC): 2026-12-20T23:41:19Z
+Finished (UTC): 2026-12-20T23:41:20Z
+Duration (s): 0.517
+Receipt Schema: v2
+Claim Epoch: 1
+Command Argv JSON: ["/usr/bin/python3", "-m", "pytest", "-q", "--disable-warnings", "tests/test_v263_finops_billing_mode.py"]
+Parsed Test Summary: 19 passed
+Holdout Gate: NONE
+
+--- STDOUT ---
+...................                                                      [100%]
+19 passed in 0.22s
+
+--- STDERR ---
+

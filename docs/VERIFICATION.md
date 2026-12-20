@@ -65,6 +65,22 @@ Sub-second Python stdlib checks enforce:
 
 ---
 
+## v2.6.3 verification (FinOps Subscription Billing Mode, Self-Referential Verify Receipt Exclusions & Instant Parent-Repo Settings Cache)
+
+Verified 2026-12-20 on macOS (`Python 3.9+/3.10+`) across the full 8-shard pytest suite (`4,976` passed, `1` skipped, `0` failed across `438` test files — including solo confirmation of `test_advanced_test_lab.py` under `< 60s`), Gate 3B Zero-Mock Stranger CLI E2E (`5/5` passed), `$0` Digital-Twin Sim-Lab (`7/7` passed, `$0.00`), static AST/ratchet/i18n/front-door hygiene invariants (`scripts/check_cns_invariants.py` EXIT `0`), Lean 4 table sync (`83` modules / `723` public / `903` total theorems / `0 sorry`), `14` TLA+ models (`28/28` configs / `3,005,283` Fixed states), Gate 5B live upgrade + real-browser Dashboard QA (`0` console errors, `0` HTTP 4xx/5xx), and 3-round Cold Cross-Model `@verifier` PASS (`0 P0 / 0 P1 / 0 P2` on `33f7fb25`):
+
+- **FinOps `billing_mode: "subscription"` Preset (`S1-01`, `S1-02`, `S2-01`, `tests/test_v263_finops_billing_mode.py`, `tests/test_v263_finops_ui.py`):**
+  - Config defaults/validation (`finops.billing_mode`: `"api"` default | `"subscription"`), precedence (`explicit -> repo -> "api"`), fail-closed errors (`ValueError` / HTTP `400` / CLI exit `!= 0`), CLI `--billing-mode`, MCP `cns_finops_leaderboard(billing_mode=...)` & `cns://finops`, HTTP `/api/finops/leaderboard?billing_mode=` ETag isolation + `POST /api/settings` persistence, and `2,765`-key × `14`-locale Dashboard FinOps & Settings UI (`#finopsBillingModeSelect`, `.finops-billing-mode-badge`, `#settingsFinopsBillingMode`) verified across all 14 locales (LTR + RTL `ar`/`he`).
+- **Self-Referential Verify Receipt Exclusions & Instant Parent-Repo Settings Cache (`S1-02`, `tests/test_v263_verify_and_cache_polish.py`):**
+  - `card_self_referential_excludes()` in `compute_owned_files_sha256()` (with wildcard/traversal rejection and linked-worktree primary-root fallback) verified end-to-end across `run_card_verification`, `check_receipt_integrity`, `check_receipt_head_drift`, `cns_orchestrator` Skeptic QA (`skip_skeptic=False`), and Autopilot `_run_local_verify_in_worktree` / `_check_existing_fresh_verify_receipt` in real `git worktree add` checkouts (`9/9` passed).
+  - `_parent_repo_configs_lstat_sig()` verified symlink-safe, cycle-safe, bounded (`depth <= 8`), and invalidating `_STREAMS_SETTINGS_CACHE` immediately on external `orchestrator.parent_repo` config edits.
+- **Gate 5B Live Upgrade & Browser QA:**
+  - `scripts/install.py --upgrade --force` on disposable `examples/showcase-demo`: exited `0` cleanly (`220` updated, `2` project files preserved).
+  - Real-browser Dashboard QA (`http://127.0.0.1:18772/`, `1440×900` EN + `ar` `<html dir="rtl" lang="ar">` + Mobile `390×844`): header visible in **`616 ms`** (`734 ms` settled), **`0` console errors**, **`0` HTTP 4xx/5xx**, zero Auto-Refresh flicker over `7,880 ms`, zero mobile horizontal overflow (`scrollWidth = 375px <= 390px`), working `#finopsBillingModeSelect` + `#finopsSinceDaysSelect` combination, authentic Arabic RTL rendering, and direct visual inspection of `final_step_69.png`.
+- **Untested limits:** Real-network GitHub Actions CI, PyPI OIDC publish, and Official MCP Registry publish execute on GitHub-hosted runners during Gate 6 after pushing `main` and tag `v2.6.3`.
+
+---
+
 ## v2.6.2 verification (Fast Warm-Start Dashboard Caching, Accurate FinOps Attribution, Nested `specs_root` Resolution & MCP Permissions Sync)
 
 Verified 2026-12-20 on macOS (`Python 3.9+/3.10+`) across the full 4-shard pytest suite (`4,944` passed, `1` skipped, `0` failed across `433` test files), Gate 3B Zero-Mock Stranger CLI E2E (`5/5` passed), `$0` Digital-Twin Sim-Lab (`7/7` passed in `14.21s`, `$0.00`), static AST/ratchet/i18n/front-door hygiene invariants (`scripts/check_cns_invariants.py` EXIT `0`), Lean 4 table sync (`83` modules / `723` public / `903` total theorems / `0 sorry`), `14` TLA+ models (`28/28` configs / `3,005,283` Fixed states), Gate 5B live upgrade + real-browser Dashboard QA (`0` console errors, `0` HTTP 4xx/5xx), and Cold Cross-Model `@verifier` PASS (`0 P0 / 0 P1 / 0 P2` across Round 3 at `f92e180` and Round 5 at `3690997`):
