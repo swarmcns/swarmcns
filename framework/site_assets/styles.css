@@ -6669,6 +6669,52 @@ dialog.rewind-dialog {
   font-variant-numeric: tabular-nums;
 }
 
+.finops-unattr-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-block: 8px;
+  padding-inline: 12px;
+  margin-block-end: 16px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.finops-unattr-label {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.finops-unattr-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding-block: 2px;
+  padding-inline: 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.finops-unattr-events {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.finops-last-ingest {
+  margin-inline-start: auto;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
 .finops-auto-ingest-cooldown-row {
   display: flex;
   align-items: center;
@@ -6757,6 +6803,7 @@ dialog.rewind-dialog {
 [dir="rtl"] .wt-health-body,
 [dir="rtl"] .attempt-card,
 [dir="rtl"] .finops-advisory-banner,
+[dir="rtl"] .finops-unattr-strip,
 [dir="rtl"] .epic-progress-card,
 [dir="rtl"] .epic-open-card-row,
 [dir="rtl"] .live-swarm-strip {
