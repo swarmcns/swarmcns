@@ -129,10 +129,11 @@ def test_docs_autonomy_ladder_runbook8_and_assistant_sync(tmp_path: Path) -> Non
     for doc in (readme, quickstart):
         assert "Choose Your Autonomy Level (Levels 0–5)" in doc
         assert "/cns-autopilot" in doc
-        assert "examples/advanced-test-lab/run_lab.py" in doc
-        assert "cns_autopilot_report" in doc
-        assert "autopilot report" in doc
-        assert "`18`" in doc or "18`" in doc
+    assert "examples/advanced-test-lab/README.md" in readme
+    assert "examples/advanced-test-lab/run_lab.py" in quickstart
+    assert "cns_autopilot_report" in quickstart
+    assert "autopilot report" in quickstart
+    assert "`18`" in quickstart or "18`" in quickstart
     assert "Runbook 8" in quickstart
 
     for doc in (faq, arch, hb_ap, hb_apl):
@@ -143,13 +144,17 @@ def test_docs_autonomy_ladder_runbook8_and_assistant_sync(tmp_path: Path) -> Non
     assert "Zero-Tax" in hb_wf or "Orchestration" in hb_wf
     assert "autopilot report" in hb_ap
 
-    # Verify all 14 i18n front-door files mention run_lab & cns_autopilot_report & /cns-autopilot
+    # Verify all 14 i18n front-door files keep clean Autonomy/Autopilot discoverability:
+    # README.* stays plain-English external-reader friendly; QUICKSTART.* carries CLI/MCP commands.
     i18n_dir = ROOT / "docs" / "i18n"
     for loc_path in sorted(i18n_dir.glob("*.md")):
         txt = loc_path.read_text(encoding="utf-8")
         assert "/cns-autopilot" in txt, f"{loc_path.name} missing /cns-autopilot"
-        assert "cns_autopilot_report" in txt, f"{loc_path.name} missing cns_autopilot_report"
-        assert "autopilot report" in txt, f"{loc_path.name} missing autopilot report"
+        if loc_path.name.startswith("QUICKSTART."):
+            assert "cns_autopilot_report" in txt, f"{loc_path.name} missing cns_autopilot_report"
+            assert "autopilot report" in txt, f"{loc_path.name} missing autopilot report"
+        else:
+            assert "examples/advanced-test-lab/README.md" in txt, f"{loc_path.name} missing advanced-test-lab link"
 
     # $0 Chat Assistant queries
     repo = _init_repo(tmp_path, "assistant_ux")
