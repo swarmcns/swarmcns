@@ -629,7 +629,15 @@ def _load_scope_and_storage_context(
         else:
             raw_map = decoded
         for k, v in raw_map.items():
-            if not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip():
+            if not isinstance(k, str) or not k.strip() or "\x00" in k:
+                return (
+                    {},
+                    False,
+                    f"Invalid entry in {dname}/storage_scopes_default.json",
+                    None,
+                    None,
+                )
+            if not isinstance(v, str) or not v.strip():
                 return (
                     {},
                     False,
@@ -639,11 +647,15 @@ def _load_scope_and_storage_context(
                 )
             clean_k = k.replace("\\", "/").strip("/")
             clean_v = v.strip()
-            if not clean_k or not cs.is_valid_scope_id(clean_v):
+            if (
+                not clean_k
+                or any(seg in ("", ".", "..") for seg in clean_k.split("/"))
+                or not cs.is_valid_scope_id(clean_v)
+            ):
                 return (
                     {},
                     False,
-                    f"Invalid scope {clean_v!r} for {clean_k!r} in {dname}/storage_scopes_default.json",
+                    f"Invalid entry in {dname}/storage_scopes_default.json",
                     None,
                     None,
                 )
@@ -913,26 +925,43 @@ def _scope_from_frontmatter(meta: Any, cs: Any) -> str:
     """Derive canonical ScopeId from EPIC.md or card frontmatter without widening."""
     if not isinstance(meta, Mapping):
         return cs.SCOPE_PUBLIC
+    try:
+        import cns_storage_git as _cs_git  # noqa: PLC0415
+    except ImportError:  # pragma: no cover
+        from . import cns_storage_git as _cs_git  # type: ignore[no-redef]
+
     raw_vis_val = meta.get("visibility")
     raw_vis = "private" if raw_vis_val is True else str(raw_vis_val or "").strip().lower()
     priv_raw = meta.get("private")
     is_priv_raw = meta.get("is_private")
-    if (
+    local_priv_raw = meta.get("local_private")
+    explicit_priv = (
         priv_raw is True
         or (isinstance(priv_raw, str) and priv_raw.strip().lower() in ("true", "yes", "1"))
         or is_priv_raw is True
         or (isinstance(is_priv_raw, str) and is_priv_raw.strip().lower() in ("true", "yes", "1"))
+        or local_priv_raw is True
+        or (isinstance(local_priv_raw, str) and local_priv_raw.strip().lower() in ("true", "yes", "1"))
         or raw_vis in ("private", "local_private", "internal", "founder_private")
-    ):
-        return cs.SCOPE_LOCAL_PRIVATE
+    )
     scope = cs.SCOPE_PUBLIC
     raw_sc = str(meta.get("scope_id") or "").strip()
     if raw_sc:
-        scope = _narrow_scope_id(scope, raw_sc, cs)
+        norm_sc = _SCOPE_CONFLICT if raw_sc == _SCOPE_CONFLICT else raw_sc.lower()
+        scope = _cs_git._clamp_boundary_scope(scope, norm_sc)
     if raw_vis in ("repo_private", "tracked"):
-        scope = _narrow_scope_id(scope, cs.SCOPE_REPO_PRIVATE, cs)
+        scope = _cs_git._clamp_boundary_scope(scope, cs.SCOPE_REPO_PRIVATE)
+    elif raw_vis in ("private", "local_private", "internal", "founder_private"):
+        scope = _cs_git._clamp_boundary_scope(scope, cs.SCOPE_LOCAL_PRIVATE)
     elif raw_vis and raw_vis != "public":
-        scope = _narrow_scope_id(scope, raw_vis, cs)
+        if raw_vis == _SCOPE_CONFLICT:
+            scope = _SCOPE_CONFLICT
+        elif cs.is_valid_scope_id(raw_vis):
+            scope = _cs_git._clamp_boundary_scope(scope, raw_vis)
+        else:
+            scope = _cs_git._clamp_boundary_scope(scope, cs.SCOPE_LOCAL_PRIVATE)
+    if explicit_priv:
+        scope = _cs_git._clamp_boundary_scope(scope, cs.SCOPE_LOCAL_PRIVATE)
     return scope
 
 
@@ -1037,7 +1066,8 @@ def _resolve_epic_scope_id(
             ep_scope = _narrow_boundary_scope_id(ep_scope, cs.SCOPE_LOCAL_PRIVATE, cs)
         raw_st_sc = str(owning.get("scope_id") or "").strip()
         if raw_st_sc:
-            ep_scope = _narrow_boundary_scope_id(ep_scope, raw_st_sc, cs)
+            st_sc_norm = _SCOPE_CONFLICT if raw_st_sc == _SCOPE_CONFLICT else raw_st_sc.lower()
+            ep_scope = _narrow_boundary_scope_id(ep_scope, st_sc_norm, cs)
         raw_sv = owning.get("_normalized_visibility") or owning.get("visibility")
         if raw_sv is not None:
             norm_sv = _stream_visibility_scope(raw_sv, owning, cns_privacy, cs)
@@ -1175,7 +1205,8 @@ def _collect_scope_visibility_index(root: Path, eff_viewer: Any) -> dict[str, An
                 st_scope = cs.SCOPE_LOCAL_PRIVATE
             raw_sc = str(st.get("scope_id") or "").strip()
             if raw_sc:
-                st_scope = _narrow_boundary_scope_id(st_scope, raw_sc, cs)
+                st_sc_norm = _SCOPE_CONFLICT if raw_sc == _SCOPE_CONFLICT else raw_sc.lower()
+                st_scope = _narrow_boundary_scope_id(st_scope, st_sc_norm, cs)
             raw_sv = st.get("_normalized_visibility") or st.get("visibility")
             if raw_sv is not None:
                 norm_sv = _stream_visibility_scope(raw_sv, st, cns_privacy, cs)
@@ -1299,7 +1330,9 @@ def _collect_scope_visibility_index(root: Path, eff_viewer: Any) -> dict[str, An
                         c_scope = _narrow_boundary_scope_id(c_scope, doc_scope, cs)
                     else:
                         if isinstance(parsed_scope, str) and parsed_scope.strip():
-                            c_scope = _narrow_boundary_scope_id(c_scope, parsed_scope.strip(), cs)
+                            ps_raw = parsed_scope.strip()
+                            ps_norm = _SCOPE_CONFLICT if ps_raw == _SCOPE_CONFLICT else ps_raw.lower()
+                            c_scope = _narrow_boundary_scope_id(c_scope, ps_norm, cs)
                         if meta:
                             c_scope = _narrow_boundary_scope_id(c_scope, doc_scope, cs)
                     if meta:
@@ -1508,7 +1541,9 @@ def _collect_private_card_scope(root: Path) -> tuple[set[str], dict[str, set[str
                         c_scope = _narrow_boundary_scope_id(c_scope, doc_scope, cs)
                     else:
                         if isinstance(parsed_scope, str) and parsed_scope.strip():
-                            c_scope = _narrow_boundary_scope_id(c_scope, parsed_scope.strip(), cs)
+                            ps_raw = parsed_scope.strip()
+                            ps_norm = _SCOPE_CONFLICT if ps_raw == _SCOPE_CONFLICT else ps_raw.lower()
+                            c_scope = _narrow_boundary_scope_id(c_scope, ps_norm, cs)
                         if meta:
                             c_scope = _narrow_boundary_scope_id(c_scope, doc_scope, cs)
                     stream_id = str(meta.get("stream") or "").strip() or None if meta else None

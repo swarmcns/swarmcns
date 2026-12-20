@@ -1851,10 +1851,14 @@ def _collect_private_epic_scope(repo_root: Path) -> tuple[set[str], list[str], l
                             st_sc_ps: str | None = None
                             raw_st_sc_ps = str(owning_st_ps.get("scope_id") or "").strip()
                             if raw_st_sc_ps:
-                                try:
-                                    st_sc_ps = cs_mcp.normalize_scope_id(raw_st_sc_ps)
-                                except ValueError:
+                                if raw_st_sc_ps == _SCOPE_CONFLICT:
                                     st_sc_ps = _SCOPE_CONFLICT
+                                else:
+                                    raw_st_sc_ps_low = raw_st_sc_ps.lower()
+                                    if not cs_mcp.is_valid_scope_id(raw_st_sc_ps_low):
+                                        st_sc_ps = _SCOPE_CONFLICT
+                                    else:
+                                        st_sc_ps = cs_mcp.normalize_scope_id(raw_st_sc_ps_low)
                             raw_sv_ps = owning_st_ps.get("_normalized_visibility")
                             if raw_sv_ps is None:
                                 raw_sv_ps = owning_st_ps.get("visibility")
@@ -1959,10 +1963,12 @@ def _load_sidecar_scope_map(repo_root: Path) -> tuple[dict[str, str], bool]:
             else:
                 raw_map = decoded
             for k, v in raw_map.items():
-                if not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip():
+                if not isinstance(k, str) or not k.strip() or "\x00" in k:
                     return {}, False
-                clean_k = k.replace("\\", "/").lstrip("/")
-                if not clean_k:
+                if not isinstance(v, str) or not v.strip():
+                    return {}, False
+                clean_k = k.replace("\\", "/").strip("/")
+                if not clean_k or any(seg in ("", ".", "..") for seg in clean_k.split("/")):
                     return {}, False
                 norm_v = cs.normalize_scope_id(v)
                 prev = merged.get(clean_k)
@@ -1974,6 +1980,17 @@ def _load_sidecar_scope_map(repo_root: Path) -> tuple[dict[str, str], bool]:
         return {}, False
 
 
+def _norm_scope_preserve_conflict(raw_scope: Any, cs: Any) -> str:
+    """Lowercase and normalize a scope string, preserving ``_SCOPE_CONFLICT`` verbatim."""
+    s = str(raw_scope or "").strip()
+    if s == _SCOPE_CONFLICT:
+        return _SCOPE_CONFLICT
+    low = s.lower()
+    if not low:
+        return cs.SCOPE_PUBLIC
+    return cs.normalize_scope_id(low)
+
+
 def _narrow_card_scope(base_scope: str, extra_scope: str | None) -> str:
     """Monotonically narrow ``base_scope`` with ``extra_scope`` without widening."""
     import cns_storage_git as _cs_git  # noqa: PLC0415
@@ -1981,10 +1998,10 @@ def _narrow_card_scope(base_scope: str, extra_scope: str | None) -> str:
     if base_scope == _SCOPE_CONFLICT or extra_scope == _SCOPE_CONFLICT:
         return _SCOPE_CONFLICT
     cs = streams_mod._storage_spi()
-    cur = cs.normalize_scope_id(base_scope) if base_scope else cs.SCOPE_PUBLIC
+    cur = _norm_scope_preserve_conflict(base_scope, cs) if base_scope else cs.SCOPE_PUBLIC
     if not extra_scope:
         return cur
-    ext = cs.normalize_scope_id(extra_scope)
+    ext = _norm_scope_preserve_conflict(extra_scope, cs)
     return _cs_git._clamp_boundary_scope(cur, ext)
 
 
@@ -2128,8 +2145,13 @@ def _resolve_locked_card_scope(
                 if raw_s:
                     cand_sc = raw_s
                     break
-    has_verified = bool(cand_sc and cs.is_valid_scope_id(cand_sc))
-    locked_scope = cs.normalize_scope_id(cand_sc) if has_verified else cs.SCOPE_LOCAL_PRIVATE
+    cand_sc_norm = cand_sc if cand_sc == _SCOPE_CONFLICT else cand_sc.lower()
+    has_verified = bool(cand_sc_norm and cand_sc_norm != _SCOPE_CONFLICT and cs.is_valid_scope_id(cand_sc_norm))
+    locked_scope = (
+        _SCOPE_CONFLICT
+        if cand_sc_norm == _SCOPE_CONFLICT
+        else (cs.normalize_scope_id(cand_sc_norm) if has_verified else cs.SCOPE_LOCAL_PRIVATE)
+    )
     card_meta = getattr(card, "meta", None)
     if isinstance(card_meta, Mapping) and card_meta:
         meta_sc = _derive_effective_card_scope(
@@ -2572,11 +2594,13 @@ def _record_has_visible_isolated_anchor(
     cs = streams_mod._storage_spi()
     raw_scope = str(rec.get("scope_id") or "").strip()
     if raw_scope:
+        if raw_scope == _SCOPE_CONFLICT:
+            return False
         try:
-            norm_scope = cs.normalize_scope_id(raw_scope)
+            norm_scope = cs.normalize_scope_id(raw_scope.lower())
         except Exception:  # noqa: BLE001
             return False
-        return norm_scope not in cs.CORE_SCOPE_TIERS and bool(eff_viewer.can_see(norm_scope))
+        return norm_scope not in cs.CORE_SCOPE_TIERS and bool(_viewer_can_see_scope(eff_viewer, norm_scope))
     if vis_iso_anchors is None:
         return False
     iso_ep_names, iso_rel_prefixes, iso_card_uids, iso_only_cids = vis_iso_anchors
@@ -3286,17 +3310,58 @@ def _item_scope_for_row(
     stream_visibility: str | None = None,
 ) -> str:
     """Derive canonical ScopeId for a card meta dict, snapshot row, decision, or inbox item."""
+    import cns_storage_git as _cs_git  # noqa: PLC0415
+
+    cs = streams_mod._storage_spi()
     meta = item_or_meta if isinstance(item_or_meta, Mapping) else {}
-    raw_vis = meta.get("visibility") if meta.get("visibility") is not None else stream_visibility
-    return streams_mod._derive_item_scope_id(
-        explicit_scope=meta.get("scope_id"),
-        visibility=raw_vis,
-        is_private=bool(
-            is_private
-            or _is_truthy_private_flag(meta.get("private"))
-            or _is_truthy_private_flag(meta.get("is_private"))
-        ),
+    raw_vis_val = meta.get("visibility") if meta.get("visibility") is not None else stream_visibility
+    eff_priv = bool(
+        is_private
+        or _is_truthy_private_flag(meta.get("private"))
+        or _is_truthy_private_flag(meta.get("is_private"))
+        or _is_truthy_private_flag(meta.get("local_private"))
     )
+
+    scope = cs.SCOPE_PUBLIC
+    raw_sc_val = meta.get("scope_id")
+    if raw_sc_val is not None:
+        raw_sc = str(raw_sc_val or "").strip()
+        if raw_sc:
+            if raw_sc == _SCOPE_CONFLICT:
+                return _SCOPE_CONFLICT
+            sc_norm = raw_sc.lower()
+            if not cs.is_valid_scope_id(sc_norm):
+                return _SCOPE_CONFLICT
+            scope = _cs_git._clamp_boundary_scope(scope, sc_norm)
+
+    if raw_vis_val is not None:
+        if raw_vis_val is True:
+            vis_scope: str | None = cs.SCOPE_LOCAL_PRIVATE
+        else:
+            vis_str = str(raw_vis_val or "").strip()
+            if vis_str == _SCOPE_CONFLICT:
+                return _SCOPE_CONFLICT
+            vis = vis_str.lower()
+            if not vis:
+                vis_scope = None
+            elif vis.startswith(("mount:", "tenant:", "stream:")):
+                if not cs.is_valid_scope_id(vis):
+                    return _SCOPE_CONFLICT
+                vis_scope = cs.normalize_scope_id(vis)
+            elif vis in ("repo_private", "tracked"):
+                vis_scope = cs.SCOPE_REPO_PRIVATE
+            elif vis in ("local_private", "private", "true", "yes", "1"):
+                vis_scope = cs.SCOPE_LOCAL_PRIVATE
+            elif vis == "public":
+                vis_scope = cs.SCOPE_PUBLIC
+            else:
+                vis_scope = cs.SCOPE_LOCAL_PRIVATE
+        if vis_scope is not None:
+            scope = _cs_git._clamp_boundary_scope(scope, vis_scope)
+
+    if eff_priv:
+        scope = _cs_git._clamp_boundary_scope(scope, cs.SCOPE_LOCAL_PRIVATE)
+    return scope
 
 
 def _item_visible_to_viewer(
@@ -3391,7 +3456,7 @@ def _epic_scope_info(
         eff_sidecar_map = sidecar_map
         eff_sidecar_ok = bool(sidecar_ok)
     if not eff_sidecar_ok:
-        return (True, cs.SCOPE_LOCAL_PRIVATE)
+        return (True, _SCOPE_CONFLICT)
     ep_root = (
         Path(ep_or_root)
         if isinstance(ep_or_root, (str, Path))
@@ -3433,10 +3498,12 @@ def _epic_scope_info(
     if owning_stream is not None:
         raw_st_sc = str(owning_stream.get("scope_id") or "").strip()
         if raw_st_sc:
-            try:
-                stream_scope_id = cs.normalize_scope_id(raw_st_sc)
-            except ValueError:
-                return (True, cs.SCOPE_LOCAL_PRIVATE)
+            if raw_st_sc == _SCOPE_CONFLICT:
+                return (True, _SCOPE_CONFLICT)
+            st_sc_norm = raw_st_sc.lower()
+            if not cs.is_valid_scope_id(st_sc_norm):
+                return (True, _SCOPE_CONFLICT)
+            stream_scope_id = cs.normalize_scope_id(st_sc_norm)
         raw_sv = owning_stream.get("_normalized_visibility")
         if raw_sv is None:
             raw_sv = owning_stream.get("visibility")
@@ -3494,19 +3561,16 @@ def _epic_scope_info(
             return (True, cs.SCOPE_LOCAL_PRIVATE)
     raw_vis_val = ep_fm.get("visibility")
     raw_vis = str(raw_vis_val or "").strip().lower() if raw_vis_val is not True else "private"
-    ep_priv_raw = ep_fm.get("private")
-    ep_is_priv_raw = ep_fm.get("is_private")
     ep_meta_is_priv = bool(
-        ep_priv_raw is True
-        or (isinstance(ep_priv_raw, str) and ep_priv_raw.strip().lower() in ("true", "yes", "1"))
-        or ep_is_priv_raw is True
-        or (isinstance(ep_is_priv_raw, str) and ep_is_priv_raw.strip().lower() in ("true", "yes", "1"))
+        _is_truthy_private_flag(ep_fm.get("private"))
+        or _is_truthy_private_flag(ep_fm.get("is_private"))
+        or _is_truthy_private_flag(ep_fm.get("local_private"))
         or raw_vis_val is True
         or raw_vis in ("private", "local_private")
     )
     ep_scope = _item_scope_for_row(ep_fm, is_private=ep_priv, stream_visibility=stream_vis)
     if ep_meta_is_priv or ep_priv:
-        ep_scope = cs.SCOPE_LOCAL_PRIVATE
+        ep_scope = _narrow_card_scope(ep_scope, cs.SCOPE_LOCAL_PRIVATE)
     if stream_vis is not None and stream_vis not in ("public", ""):
         ep_scope = _narrow_card_scope(ep_scope, stream_vis)
     if stream_scope_id is not None and stream_scope_id != cs.SCOPE_PUBLIC:
@@ -3515,13 +3579,13 @@ def _epic_scope_info(
         ep_scope = cs.SCOPE_REPO_PRIVATE
     mnt_ok, mount_scope_roots = _load_mount_scope_roots(repo_root)
     if not mnt_ok:
-        return (True, cs.SCOPE_LOCAL_PRIVATE)
+        return (True, _SCOPE_CONFLICT)
     for mr, m_scope in mount_scope_roots:
         try:
             if ep_res == mr or ep_res.is_relative_to(mr):
                 ep_scope = _narrow_card_scope(ep_scope, m_scope)
         except Exception:  # noqa: BLE001 — fail closed on invalid mount scope token
-            return (True, cs.SCOPE_LOCAL_PRIVATE)
+            return (True, _SCOPE_CONFLICT)
     ep_sidecar_sc = _sidecar_scope_for_epic(repo_root, ep_or_root, eff_sidecar_map)
     if ep_sidecar_sc is not None:
         ep_scope = _narrow_card_scope(ep_scope, ep_sidecar_sc)
@@ -3552,24 +3616,21 @@ def _derive_effective_card_scope(
     """
     cs = streams_mod._storage_spi()
     if sidecar_ok is False:
-        return cs.SCOPE_LOCAL_PRIVATE
+        return _SCOPE_CONFLICT
     eff_sidecar_map = sidecar_map
     if repo_root is not None and (eff_sidecar_map is None or sidecar_ok is None):
         loaded_map, loaded_ok = _load_sidecar_scope_map(repo_root)
         if not loaded_ok:
-            return cs.SCOPE_LOCAL_PRIVATE
+            return _SCOPE_CONFLICT
         if eff_sidecar_map is None:
             eff_sidecar_map = loaded_map
     meta = card_meta if isinstance(card_meta, Mapping) else {}
     raw_vis_val = meta.get("visibility")
     raw_vis = str(raw_vis_val or "").strip().lower() if raw_vis_val is not True else "private"
-    priv_raw = meta.get("private")
-    is_priv_raw = meta.get("is_private")
     card_meta_is_priv = bool(
-        priv_raw is True
-        or (isinstance(priv_raw, str) and priv_raw.strip().lower() in ("true", "yes", "1"))
-        or is_priv_raw is True
-        or (isinstance(is_priv_raw, str) and is_priv_raw.strip().lower() in ("true", "yes", "1"))
+        _is_truthy_private_flag(meta.get("private"))
+        or _is_truthy_private_flag(meta.get("is_private"))
+        or _is_truthy_private_flag(meta.get("local_private"))
         or raw_vis_val is True
         or raw_vis in ("private", "local_private")
     )
@@ -3920,7 +3981,10 @@ def _tool_ready(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
         )
         if ep_gate == "filter_private" or not _viewer_can_see_scope(eff_viewer, ep_scope):
             continue
-        cards, _ = epic_mod.load_cards(ep, viewer=eff_viewer)
+        try:
+            cards, _ = epic_mod.load_cards(ep, viewer=eff_viewer)
+        except cs.StorageError:
+            continue
         valid_cards = {
             k: c
             for k, c in cards.items()
@@ -4098,7 +4162,7 @@ def _tool_card_read(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, A
                     )
                 res_sc = getattr(raw_res, "scope_id", None)
                 if res_sc:
-                    stored_scope_from_store = cs.normalize_scope_id(str(res_sc))
+                    stored_scope_from_store = _norm_scope_preserve_conflict(res_sc, cs)
                 card = epic_mod._card_from_read_result(raw_res, path=None)
         if card is None:
             raise epic_mod.CnsError(f"Card {card_id!r} not found at {ep.display(path)}")
@@ -7663,7 +7727,7 @@ def _read_resource_proof_packets(
             stored_scope_pp: str | None = None
             raw_row_scope = str(raw_c.get("scope_id") or "").strip()
             if raw_row_scope:
-                stored_scope_pp = cs.normalize_scope_id(raw_row_scope)
+                stored_scope_pp = _norm_scope_preserve_conflict(raw_row_scope, cs)
             if c_path is not None and c_path.is_file():
                 try:
                     parsed_c = epic_mod.parse_card(c_path, viewer=eff_viewer)
@@ -7685,8 +7749,8 @@ def _read_resource_proof_packets(
                     continue
                 stat_scope_raw = getattr(c_stat_pp, "scope_id", None)
                 if stat_scope_raw:
-                    stored_scope_pp = cs.normalize_scope_id(stat_scope_raw)
-                    if not eff_viewer.can_see(stored_scope_pp):
+                    stored_scope_pp = _norm_scope_preserve_conflict(stat_scope_raw, cs)
+                    if not _viewer_can_see_scope(eff_viewer, stored_scope_pp):
                         continue
                     try:
                         parsed_c = epic_mod.parse_card_from_store(
@@ -8183,7 +8247,7 @@ def _worktree_required_scopes(
     """Return ``(primary_scope, required_scopes, has_local_private_marker)`` for a worktree."""
     cs = streams_mod._storage_spi()
     raw_bound_scope = str((bound_meta or {}).get("scope_id") or "").strip()
-    bound_scope = cs.normalize_scope_id(raw_bound_scope) if raw_bound_scope else ""
+    bound_scope = _norm_scope_preserve_conflict(raw_bound_scope, cs) if raw_bound_scope else ""
     bound_is_local_priv = bool(
         bound_meta is not None
         and (
@@ -10212,11 +10276,13 @@ def _reflex_item_has_visible_isolated_anchor(
     cs = streams_mod._storage_spi()
     item_scope = str(item.get("scope_id") or "").strip()
     if item_scope:
+        if item_scope == _SCOPE_CONFLICT:
+            return False
         try:
-            norm_scope = cs.normalize_scope_id(item_scope)
+            norm_scope = cs.normalize_scope_id(item_scope.lower())
         except Exception:  # noqa: BLE001
             return False
-        return norm_scope not in cs.CORE_SCOPE_TIERS and bool(viewer.can_see(norm_scope))
+        return norm_scope not in cs.CORE_SCOPE_TIERS and bool(_viewer_can_see_scope(viewer, norm_scope))
     if vis_iso_anchors is None:
         return False
     iso_ep_names, iso_rel_prefixes, iso_card_uids, iso_only_cids = vis_iso_anchors

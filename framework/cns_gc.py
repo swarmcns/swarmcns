@@ -469,7 +469,11 @@ def _collect_repo_epics_and_cards(
             epic_text = ep_readable.as_text()
         except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
             exc_scope = getattr(exc, "scope_id", None)
-            if not include_private or (exc_scope and not eff_viewer.can_see(exc_scope)):
+            if (
+                getattr(exc, "reason", None) == "scope_conflict"
+                or not include_private
+                or (exc_scope and not eff_viewer.can_see(exc_scope))
+            ):
                 continue
             raise
         except (OSError, cs.StorageError):
@@ -493,7 +497,11 @@ def _collect_repo_epics_and_cards(
                     ctext = c_readable.as_text()
                 except (cs.ArtifactLockedError, cs.ArtifactRedactedError) as exc:
                     exc_scope = getattr(exc, "scope_id", None)
-                    if not include_private or (exc_scope and not eff_viewer.can_see(exc_scope)):
+                    if (
+                        getattr(exc, "reason", None) == "scope_conflict"
+                        or not include_private
+                        or (exc_scope and not eff_viewer.can_see(exc_scope))
+                    ):
                         continue
                     raise
                 except (OSError, cs.StorageError):
