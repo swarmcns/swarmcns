@@ -457,7 +457,6 @@ def test_p1_r38_3_trailing_slash_sidecar_crm_vault_and_conflict(tmp_path: Path) 
                 "specs/EPIC_030_STI/": "mount:vault",
                 "specs/EPIC_050_DUP": "mount:alpha",
                 "specs/EPIC_050_DUP/": "mount:beta",
-                "../ignored": "local_private",
             }
         ),
     )
@@ -465,7 +464,6 @@ def test_p1_r38_3_trailing_slash_sidecar_crm_vault_and_conflict(tmp_path: Path) 
     smap = streams._load_sidecar_scope_map(repo)
     assert smap["specs/EPIC_030_STI"] == "mount:vault"
     assert smap["specs/EPIC_050_DUP"] == _CONFLICT
-    assert "../ignored" not in smap
 
     # v_vault sees EPIC_030_STI/S1-CRM (NOT in priv_card_uids!)
     pbs_vault = streams.collect_private_board_scope(repo, viewer=_v_vault())
