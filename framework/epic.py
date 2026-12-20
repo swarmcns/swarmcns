@@ -1997,24 +1997,12 @@ def md_cell(text: Any) -> str:
 
 
 _AUTHORITATIVE_REPO_CONFIG_MARKERS: tuple[tuple[str, ...], ...] = (
-    ("cns", "cns_repo_config.yaml"),
-    ("eos", "cns_repo_config.yaml"),
-    ("eos", "eos_repo_config.yaml"),
-    ("framework", "cns_repo_config.yaml"),
+    cns_config.AUTHORITATIVE_REPO_CONFIG_MARKERS
 )
-_NON_GIT_HOME_DOC_MARKERS: tuple[tuple[str, ...], ...] = (
-    ("specs", "CNS_HOME.md"),
-    ("specs", "EOS_HOME.md"),
-)
-_EXPLICIT_HOME_CNS_MARKERS: tuple[tuple[str, ...], ...] = (
-    *_NON_GIT_HOME_DOC_MARKERS,
-    ("cns", "cns_repo_config.yaml"),
-    ("eos", "cns_repo_config.yaml"),
-    ("eos", "eos_repo_config.yaml"),
-)
+_NON_GIT_HOME_DOC_MARKERS: tuple[tuple[str, ...], ...] = cns_config.NON_GIT_HOME_DOC_MARKERS
+_EXPLICIT_HOME_CNS_MARKERS: tuple[tuple[str, ...], ...] = cns_config.EXPLICIT_HOME_CNS_MARKERS
 _NON_GIT_WORKSPACE_ROOT_MARKERS: tuple[tuple[str, ...], ...] = (
-    *_EXPLICIT_HOME_CNS_MARKERS,
-    ("framework", "cns_repo_config.yaml"),
+    cns_config.NON_GIT_WORKSPACE_ROOT_MARKERS
 )
 
 
@@ -2096,24 +2084,24 @@ def find_repo_root(start: Path) -> Path | None:
         uninit_home_checked[cand_str] = res
         return res
 
-    # Pass 1a: authoritative repo roots (.git or explicit cns/eos/framework repo config),
-    # skipping uninitialized $HOME. Checked across all ancestors BEFORE non-Git specs/CNS_HOME.md
-    # fallback so a Git repo with specs_root: internal/specs (containing internal/specs/EOS_HOME.md
-    # or internal/specs/CNS_HOME.md) resolves to <repo>, not <repo>/internal.
-    for p_str in ancestors:
+    # Pass 1: single innermost-first walk skipping uninitialized $HOME.
+    # A candidate with only specs/{CNS,EOS}_HOME.md is skipped when owned by an enclosing repo
+    # (e.g. <repo>/internal/specs or an ancestor config's specs_root); standalone non-Git
+    # SwarmCNS workspaces still stop immediately before any unrelated outer .git.
+    for idx, p_str in enumerate(ancestors):
         if _is_uninitialized_home(p_str):
             continue
         if os.path.exists(os.path.join(p_str, ".git")) or _has_marker_rel(
             p_str, _AUTHORITATIVE_REPO_CONFIG_MARKER_RELS
         ):
             return Path(p_str)
-
-    # Pass 1b: non-Git workspace fallback (specs/CNS_HOME.md or specs/EOS_HOME.md),
-    # only when no ancestor owns .git or an explicit repo config.
-    for p_str in ancestors:
-        if _is_uninitialized_home(p_str):
-            continue
         if _has_marker_rel(p_str, _NON_GIT_HOME_DOC_MARKER_RELS):
+            if cns_config.is_enclosing_repo_specs_container(
+                p_str,
+                ancestors[idx + 1 :],
+                is_uninitialized_home=_is_uninitialized_home,
+            ):
+                continue
             return Path(p_str)
 
     # Pass 2: fallback local state markers, skipping uninitialized $HOME.
@@ -8337,8 +8325,17 @@ def _resolve_shared_epic_root_cached(resolved_epic_root: str, resolved_home: str
     else:
         home_resolved = Path(resolved_home) if resolved_home else None
     # Fast path: in a primary checkout, .git is a directory (linked worktrees have .git as a file).
-    # Skip uninitialized $HOME/.git and stop at explicit non-Git SwarmCNS workspace roots.
-    for p in (ep_root, *ep_root.parents):
+    # Skip uninitialized $HOME/.git and stop at standalone non-Git SwarmCNS workspace roots while
+    # skipping enclosing-repo specs containers (internal/specs or configured specs_root).
+    ancestors = [ep_root, *ep_root.parents]
+
+    def _is_uninit_home_str(cand_str: str) -> bool:
+        if home_resolved is None:
+            return False
+        cand_path = Path(cand_str)
+        return cand_path == home_resolved and not _has_marker_file(cand_path, _EXPLICIT_HOME_CNS_MARKERS)
+
+    for idx, p in enumerate(ancestors):
         if home_resolved is not None and p == home_resolved and not _has_marker_file(p, _EXPLICIT_HOME_CNS_MARKERS):
             continue
         git_entry = p / ".git"
@@ -8350,6 +8347,14 @@ def _resolve_shared_epic_root_cached(resolved_epic_root: str, resolved_home: str
         except OSError:
             continue
         if _has_marker_file(p, _AUTHORITATIVE_REPO_CONFIG_MARKERS):
+            return None
+        if _has_marker_file(p, _NON_GIT_HOME_DOC_MARKERS):
+            if cns_config.is_enclosing_repo_specs_container(
+                p,
+                ancestors[idx + 1 :],
+                is_uninitialized_home=_is_uninit_home_str,
+            ):
+                continue
             return None
     else:
         return None

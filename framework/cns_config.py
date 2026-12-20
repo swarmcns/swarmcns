@@ -250,6 +250,114 @@ def resolve_home_doc(repo_root: Path | str) -> Path:
     return cand_new
 
 
+AUTHORITATIVE_REPO_CONFIG_MARKERS: tuple[tuple[str, ...], ...] = (
+    ("cns", "cns_repo_config.yaml"),
+    ("eos", "cns_repo_config.yaml"),
+    ("eos", "eos_repo_config.yaml"),
+    ("framework", "cns_repo_config.yaml"),
+)
+NON_GIT_HOME_DOC_MARKERS: tuple[tuple[str, ...], ...] = (
+    ("specs", "CNS_HOME.md"),
+    ("specs", "EOS_HOME.md"),
+)
+EXPLICIT_HOME_CNS_MARKERS: tuple[tuple[str, ...], ...] = (
+    *NON_GIT_HOME_DOC_MARKERS,
+    ("cns", "cns_repo_config.yaml"),
+    ("eos", "cns_repo_config.yaml"),
+    ("eos", "eos_repo_config.yaml"),
+)
+NON_GIT_WORKSPACE_ROOT_MARKERS: tuple[tuple[str, ...], ...] = (
+    *EXPLICIT_HOME_CNS_MARKERS,
+    ("framework", "cns_repo_config.yaml"),
+)
+_AUTHORITATIVE_REPO_CONFIG_MARKER_RELS: tuple[str, ...] = tuple(
+    os.path.join(*parts) for parts in AUTHORITATIVE_REPO_CONFIG_MARKERS
+)
+
+
+def _find_authoritative_repo_config_file(dir_str: str) -> str | None:
+    for rel in _AUTHORITATIVE_REPO_CONFIG_MARKER_RELS:
+        cand = os.path.join(dir_str, rel)
+        try:
+            if os.path.isfile(cand):
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def is_enclosing_repo_specs_container(
+    cand: Path | str,
+    ancestors: Iterable[Path | str],
+    *,
+    is_uninitialized_home: Any = None,
+    skip_ancestor: Any = None,
+) -> bool:
+    """Return True iff ``cand`` (with ``specs/{CNS,EOS}_HOME.md``) is owned by an enclosing repo.
+
+    Callers invoke this only when ``cand`` has ``specs/CNS_HOME.md`` or ``specs/EOS_HOME.md``
+    and does NOT itself carry ``.git`` or an authoritative repo config marker.
+    Returns ``True`` (skip ``cand`` and keep climbing) iff:
+      (a) ``cand`` is named ``internal`` and its immediate parent (when not skipped or
+          uninitialized ``$HOME``) carries ``.git`` or an authoritative repo config marker; OR
+      (b) An enclosing ancestor above ``cand`` (when not skipped or uninitialized ``$HOME``)
+          carries an authoritative repo config whose configured ``specs_root`` resolves to
+          ``cand / "specs"``.
+    Otherwise returns ``False`` so standalone non-Git SwarmCNS workspaces still stop
+    immediately before any unrelated outer ``.git``.
+    """
+    cand_str = os.fspath(cand)
+    anc_list = [os.fspath(a) for a in ancestors]
+    if not anc_list:
+        return False
+
+    def _should_skip(anc_str: str) -> bool:
+        if skip_ancestor is not None and skip_ancestor(anc_str):
+            return True
+        if is_uninitialized_home is not None and is_uninitialized_home(anc_str):
+            return True
+        return False
+
+    # (a) Built-in <repo>/internal/specs convention (fast path: zero YAML parsing).
+    parent_str = anc_list[0]
+    if os.path.basename(os.path.normpath(cand_str)) == "internal" and not _should_skip(parent_str):
+        try:
+            if os.path.exists(os.path.join(parent_str, ".git")):
+                return True
+        except OSError:
+            pass
+        if _find_authoritative_repo_config_file(parent_str) is not None:
+            return True
+
+    # (b) Explicit custom specs_root declared in an enclosing ancestor's repo config.
+    cand_specs_real: str | None = None
+    for anc_str in anc_list:
+        if _should_skip(anc_str):
+            continue
+        cfg_file = _find_authoritative_repo_config_file(anc_str)
+        if cfg_file is None:
+            continue
+        cfg = load_repo_config(path=Path(cfg_file))
+        raw_sr = cfg.get("specs_root")
+        if not isinstance(raw_sr, str):
+            continue
+        sr = raw_sr.strip()
+        if not sr or "\x00" in sr or "\n" in sr:
+            continue
+        sr_path = Path(sr).expanduser()
+        if not sr_path.is_absolute():
+            sr_path = Path(anc_str) / sr_path
+        try:
+            sr_real = os.path.realpath(str(sr_path))
+            if cand_specs_real is None:
+                cand_specs_real = os.path.realpath(os.path.join(cand_str, "specs"))
+        except OSError:
+            continue
+        if sr_real == cand_specs_real:
+            return True
+    return False
+
+
 class SwarmCNSConfigError(Exception):
     """The repo config is missing or does not set something the tool needs."""
 

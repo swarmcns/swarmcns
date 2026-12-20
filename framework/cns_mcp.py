@@ -15099,14 +15099,16 @@ def _is_explicit_home_cns_repo(home_path: Path) -> bool:
     )
 
 
+_WORKSPACE_AUTHORITATIVE_MARKERS: tuple[tuple[str, ...], ...] = (
+    (".git",),
+    *cns_config.AUTHORITATIVE_REPO_CONFIG_MARKERS,
+    ("cns", "epic.py"),
+    ("eos", "epic.py"),
+)
 _WORKSPACE_PROJECT_MARKERS: tuple[tuple[str, ...], ...] = (
     (".git",),
-    ("specs", "CNS_HOME.md"),
-    ("specs", "EOS_HOME.md"),
-    ("cns", "cns_repo_config.yaml"),
-    ("eos", "cns_repo_config.yaml"),
-    ("eos", "eos_repo_config.yaml"),
-    ("framework", "cns_repo_config.yaml"),
+    *cns_config.NON_GIT_HOME_DOC_MARKERS,
+    *cns_config.AUTHORITATIVE_REPO_CONFIG_MARKERS,
     ("cns", "epic.py"),
     ("eos", "epic.py"),
 )
@@ -15138,8 +15140,23 @@ def _find_workspace_repo_root(resolved: Path, *, _check_plugin: bool = True) -> 
 
     ancestors = [resolved, *resolved.parents]
 
-    # Pass 1: innermost project-level marker (Git or SwarmCNS workspace root), skipping uninitialized $HOME/.git.
-    for cand in ancestors:
+    def _skip_anc(cand_str: str) -> bool:
+        cand_path = Path(cand_str)
+        if cand_str in _DISALLOWED_REPO_ROOTS or cand_path == cand_path.parent:
+            return True
+        if _check_plugin and _is_plugin_install_dir(cand_path):
+            return True
+        return False
+
+    def _is_uninit_home_str(cand_str: str) -> bool:
+        if home_resolved is None:
+            return False
+        cand_path = Path(cand_str)
+        return cand_path == home_resolved and not _is_explicit_home_cns_repo(cand_path)
+
+    # Pass 1: innermost project-level marker (Git or SwarmCNS workspace root), skipping uninitialized $HOME/.git
+    # and enclosing-repo specs containers (internal/specs or configured specs_root).
+    for idx, cand in enumerate(ancestors):
         if str(cand) in _DISALLOWED_REPO_ROOTS or cand == cand.parent:
             continue
         if _check_plugin and _is_plugin_install_dir(cand):
@@ -15148,7 +15165,16 @@ def _find_workspace_repo_root(resolved: Path, *, _check_plugin: bool = True) -> 
             if _is_explicit_home_cns_repo(cand):
                 return cand
             continue
-        if _has_any_marker(cand, _WORKSPACE_PROJECT_MARKERS):
+        if _has_any_marker(cand, _WORKSPACE_AUTHORITATIVE_MARKERS):
+            return cand
+        if _has_any_marker(cand, cns_config.NON_GIT_HOME_DOC_MARKERS):
+            if cns_config.is_enclosing_repo_specs_container(
+                cand,
+                ancestors[idx + 1 :],
+                is_uninitialized_home=_is_uninit_home_str,
+                skip_ancestor=_skip_anc,
+            ):
+                continue
             return cand
 
     # Pass 2: fallback standalone epic or local state markers.

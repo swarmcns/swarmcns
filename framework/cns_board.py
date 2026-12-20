@@ -673,16 +673,9 @@ def _resolve_repo_shared_additive_paths(
     return validate_shared_additive_paths(raw)
 
 
-_EXPLICIT_HOME_CNS_MARKERS: tuple[tuple[str, ...], ...] = (
-    ("specs", "CNS_HOME.md"),
-    ("specs", "EOS_HOME.md"),
-    ("cns", "cns_repo_config.yaml"),
-    ("eos", "cns_repo_config.yaml"),
-    ("eos", "eos_repo_config.yaml"),
-)
+_EXPLICIT_HOME_CNS_MARKERS: tuple[tuple[str, ...], ...] = cns_config.EXPLICIT_HOME_CNS_MARKERS
 _NON_GIT_WORKSPACE_ROOT_MARKERS: tuple[tuple[str, ...], ...] = (
-    *_EXPLICIT_HOME_CNS_MARKERS,
-    ("framework", "cns_repo_config.yaml"),
+    cns_config.NON_GIT_WORKSPACE_ROOT_MARKERS
 )
 
 
@@ -719,8 +712,17 @@ def _resolve_primary_repo_root_cached(resolved_base: str, resolved_home: str | N
     else:
         home_resolved = Path(resolved_home) if resolved_home else None
     # Fast path: primary Git checkouts have a .git directory; linked worktrees have a .git file.
-    # Skip uninitialized $HOME/.git and stop at explicit non-Git SwarmCNS workspace roots.
-    for p in (base, *base.parents):
+    # Skip uninitialized $HOME/.git and stop at standalone non-Git SwarmCNS workspace roots while
+    # skipping enclosing-repo specs containers (internal/specs or configured specs_root).
+    ancestors = [base, *base.parents]
+
+    def _is_uninit_home_str(cand_str: str) -> bool:
+        if home_resolved is None:
+            return False
+        cand_path = Path(cand_str)
+        return cand_path == home_resolved and not _has_explicit_home_cns_marker(cand_path)
+
+    for idx, p in enumerate(ancestors):
         if home_resolved is not None and p == home_resolved and not _has_explicit_home_cns_marker(p):
             continue
         git_entry = p / ".git"
@@ -728,7 +730,15 @@ def _resolve_primary_repo_root_cached(resolved_base: str, resolved_home: str | N
             return p
         if git_entry.is_file():
             break
-        if _has_non_git_workspace_root_marker(p):
+        if _has_marker_file(p, cns_config.AUTHORITATIVE_REPO_CONFIG_MARKERS):
+            return p
+        if _has_marker_file(p, cns_config.NON_GIT_HOME_DOC_MARKERS):
+            if cns_config.is_enclosing_repo_specs_container(
+                p,
+                ancestors[idx + 1 :],
+                is_uninitialized_home=_is_uninit_home_str,
+            ):
+                continue
             return p
     else:
         return base

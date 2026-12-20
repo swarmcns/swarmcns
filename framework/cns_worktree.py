@@ -286,16 +286,9 @@ def resolve_git_dir(path: Path | str) -> Path | None:
     return git_dir
 
 
-_EXPLICIT_HOME_CNS_MARKERS: tuple[tuple[str, ...], ...] = (
-    ("specs", "CNS_HOME.md"),
-    ("specs", "EOS_HOME.md"),
-    ("cns", "cns_repo_config.yaml"),
-    ("eos", "cns_repo_config.yaml"),
-    ("eos", "eos_repo_config.yaml"),
-)
+_EXPLICIT_HOME_CNS_MARKERS: tuple[tuple[str, ...], ...] = cns_config.EXPLICIT_HOME_CNS_MARKERS
 _NON_GIT_WORKSPACE_ROOT_MARKERS: tuple[tuple[str, ...], ...] = (
-    *_EXPLICIT_HOME_CNS_MARKERS,
-    ("framework", "cns_repo_config.yaml"),
+    cns_config.NON_GIT_WORKSPACE_ROOT_MARKERS
 )
 
 
@@ -329,7 +322,15 @@ def _find_git_boundary_or_workspace_root(base: Path) -> tuple[bool, Path | None,
     stops at explicit non-Git SwarmCNS workspace root markers before any outer ``.git``.
     """
     home_resolved = _current_home_resolved()
-    for p in (base, *base.parents):
+    ancestors = [base, *base.parents]
+
+    def _is_uninit_home_str(cand_str: str) -> bool:
+        if home_resolved is None:
+            return False
+        cand_path = Path(cand_str)
+        return cand_path == home_resolved and not _has_marker_file(cand_path, _EXPLICIT_HOME_CNS_MARKERS)
+
+    for idx, p in enumerate(ancestors):
         if home_resolved is not None and p == home_resolved and not _has_marker_file(p, _EXPLICIT_HOME_CNS_MARKERS):
             continue
         git_entry = p / ".git"
@@ -338,7 +339,15 @@ def _find_git_boundary_or_workspace_root(base: Path) -> tuple[bool, Path | None,
                 return (True, p, home_resolved)
         except OSError:
             continue
-        if _has_marker_file(p, _NON_GIT_WORKSPACE_ROOT_MARKERS):
+        if _has_marker_file(p, cns_config.AUTHORITATIVE_REPO_CONFIG_MARKERS):
+            return (False, p, home_resolved)
+        if _has_marker_file(p, cns_config.NON_GIT_HOME_DOC_MARKERS):
+            if cns_config.is_enclosing_repo_specs_container(
+                p,
+                ancestors[idx + 1 :],
+                is_uninitialized_home=_is_uninit_home_str,
+            ):
+                continue
             return (False, p, home_resolved)
     return (False, None, home_resolved)
 

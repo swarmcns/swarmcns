@@ -655,7 +655,15 @@ def _resolve_primary_root(repo_root: Path | str) -> Path:
         home_resolved: Path | None = Path.home().resolve()
     except OSError:
         home_resolved = None
-    for cand in (base, *base.parents):
+    ancestors = [base, *base.parents]
+
+    def _is_uninit_home_str(cand_str: str) -> bool:
+        if home_resolved is None:
+            return False
+        cand_path = Path(cand_str)
+        return cand_path == home_resolved and not cns_board._has_explicit_home_cns_marker(cand_path)
+
+    for idx, cand in enumerate(ancestors):
         if (
             home_resolved is not None
             and cand == home_resolved
@@ -688,7 +696,15 @@ def _resolve_primary_root(repo_root: Path | str) -> Path:
                         return cand
                     return primary_cand
             return cand
-        if cns_board._has_non_git_workspace_root_marker(cand):
+        if cns_board._has_marker_file(cand, cns_config.AUTHORITATIVE_REPO_CONFIG_MARKERS):
+            return cand
+        if cns_board._has_marker_file(cand, cns_config.NON_GIT_HOME_DOC_MARKERS):
+            if cns_config.is_enclosing_repo_specs_container(
+                cand,
+                ancestors[idx + 1 :],
+                is_uninitialized_home=_is_uninit_home_str,
+            ):
+                continue
             return cand
     return base
 

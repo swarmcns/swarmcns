@@ -44,6 +44,11 @@ except ImportError:  # pragma: no cover - package-relative fallback
     from ._atomic import atomic_write_json, atomic_write_text
 
 try:
+    import cns_config
+except ImportError:  # pragma: no cover - package-relative fallback
+    from . import cns_config
+
+try:
     import cns_device
 except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_device
@@ -176,16 +181,9 @@ def _validate_epoch(epoch: int) -> int:
     return epoch
 
 
-_EXPLICIT_HOME_CNS_MARKERS: tuple[tuple[str, ...], ...] = (
-    ("specs", "CNS_HOME.md"),
-    ("specs", "EOS_HOME.md"),
-    ("cns", "cns_repo_config.yaml"),
-    ("eos", "cns_repo_config.yaml"),
-    ("eos", "eos_repo_config.yaml"),
-)
+_EXPLICIT_HOME_CNS_MARKERS: tuple[tuple[str, ...], ...] = cns_config.EXPLICIT_HOME_CNS_MARKERS
 _NON_GIT_WORKSPACE_ROOT_MARKERS: tuple[tuple[str, ...], ...] = (
-    *_EXPLICIT_HOME_CNS_MARKERS,
-    ("framework", "cns_repo_config.yaml"),
+    cns_config.NON_GIT_WORKSPACE_ROOT_MARKERS
 )
 
 
@@ -208,7 +206,15 @@ def _resolve_primary_root(repo_root: Path | str) -> Path:
         home_resolved: Path | None = _realpath_path(Path.home())
     except OSError:
         home_resolved = None
-    for cand in (base, *base.parents):
+    ancestors = [base, *base.parents]
+
+    def _is_uninit_home_str(cand_str: str) -> bool:
+        if home_resolved is None:
+            return False
+        cand_path = Path(cand_str)
+        return cand_path == home_resolved and not _has_marker_file(cand_path, _EXPLICIT_HOME_CNS_MARKERS)
+
+    for idx, cand in enumerate(ancestors):
         if (
             home_resolved is not None
             and cand == home_resolved
@@ -220,7 +226,15 @@ def _resolve_primary_root(repo_root: Path | str) -> Path:
             return _realpath_path(cand)
         if git_entry.is_file():
             break
-        if _has_marker_file(cand, _NON_GIT_WORKSPACE_ROOT_MARKERS):
+        if _has_marker_file(cand, cns_config.AUTHORITATIVE_REPO_CONFIG_MARKERS):
+            return _realpath_path(cand)
+        if _has_marker_file(cand, cns_config.NON_GIT_HOME_DOC_MARKERS):
+            if cns_config.is_enclosing_repo_specs_container(
+                cand,
+                ancestors[idx + 1 :],
+                is_uninitialized_home=_is_uninit_home_str,
+            ):
+                continue
             return _realpath_path(cand)
     else:
         return base
