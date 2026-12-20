@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.6.1 — 2026-12-20
+
+### Added
+- **Unmerged Local Branch Audit (`DOC-22`) & Release Playbook Gate (`framework/cns_doctor.py`, `docs/RELEASE_PLAYBOOK.md`):** Added read-only `DOC-22` to `cns doctor` (`checks_executed`: `DOC-01`..`DOC-23`) to surface unmerged local Git branches (`git branch --no-merged HEAD`) as non-blocking `info` findings with inspection hints before pushing or tagging a release, paired with Gate 5 Step 3 in `docs/RELEASE_PLAYBOOK.md`.
+- **IDE MCP Unexpanded Tilde Check (`DOC-23`, `framework/cns_doctor.py`):** Added read-only `DOC-23` scanning repo-local and (when global checks are enabled) user IDE MCP config files for unexpanded leading `~/` paths in SwarmCNS MCP commands/args, emitting actionable `cns mcp config` / `scripts/install_plugin.py` remediation warnings while respecting `--no-global` isolation.
+- **External-Reader Front-Door Hygiene Ratchet (`scripts/check_cns_invariants.py`):** Added `check_frontdoor_external_hygiene()` to keep `README.md`, `QUICKSTART.md`, and all `docs/i18n/` front doors free of leaked internal dev-process labels (`Wave 1`/`Wave-2`, `Bucket 3`, internal epic/card IDs) outside code examples.
+
+### Changed & Fixed
+- **Viewer-Isolated Stat-Keyed Cache for `GET /api/streams/settings` (`framework/cns_site.py`):** Added a bounded, thread-safe, viewer-keyed + stat-validated cache (with `copy.deepcopy` isolation and full invalidation on config edits, stream mutations, and `ctx.invalidate_cache()`) so Dashboard Settings opens near-instantly on large multi-epic repositories.
+- **External-Reader `README.md` & 7-Language Front-Door Overhaul:** Rewrote `README.md`, synced all 14 `docs/i18n/{README,QUICKSTART}.*.md` translations, cleaned Sim-Lab templates (`framework/cns_sim.py`, `examples/collision-lab/README.md`), and scrubbed internal development phrasing from public docs (`docs/CLI_REFERENCE.md`, `docs/ARCHITECTURE.md`, `docs/COMPARISON_MATRIX.md`, `docs/PLATFORM_ARCHITECTURE_MAP.md`, `docs/handbooks/README.md`, `SECURITY.md`, `llms.txt`).
+- **Dev Dependency Update (`requirements-dev.txt`):** Bumped `pytest-xdist>=3.9.0,<4` (superseding Dependabot PR #9).
+
 ## 2.6.0 — 2026-12-19
 
 ### Added

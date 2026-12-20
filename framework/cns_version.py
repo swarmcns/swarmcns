@@ -4,16 +4,16 @@ from __future__ import annotations
 
 from typing import Any
 
-CNS_VERSION = "2.6.0"
+CNS_VERSION = "2.6.1"
 EOS_VERSION = CNS_VERSION
 
 CNS_WHATS_NEW: dict[str, Any] = {
     "version": CNS_VERSION,
-    "headline": "Storage-Agnostic Substrate SPI, Full 19-Module Parity & Multi-Scope Isolation",
+    "headline": "Doctor Unmerged-Branch & MCP Hygiene Checks, Cached Settings & External-Reader Front Doors",
     "highlights": [
-        "Unified Storage-Agnostic Substrate SPI across default zero-overhead `git_plain`, mounted `companion_git`, zero-dependency 3-DB WAL `sqlite_local`, and trusted `swarmcns.plugins` entry points, with full parity across all 19 secondary workflow, hygiene, and outer-loop modules and graceful `non_git_mount` handling.",
-        "Backend-agnostic `cns resolve <source_id>` and MCP `cns_resolve_source_id` (87 MCP tools, `core=20` unchanged), per-scope FTS5/Hebbian recall shards, tri-state `0|1|2|3` validation with Boundary Closure, and viewer-keyed Dashboard caches/ETags and per-token HTTP MCP `allowed_scopes`.",
-        "Cross-epic multi-scope hardening across CLI, MCP, Dashboard, `GitPlainStore` `flock`, `SqliteLocalStore` fencing, and scoped hooks — plus the IDE plugin MCP tilde-expansion fix, Gemini Helium pricing/detection, 5 new Lean 4 modules (83 total, 903 theorems, 0 sorry), and 14th TLA+ model (28/28 TLC configs).",
+        "New read-only `cns doctor` checks: `DOC-22` surfaces unmerged local Git branches before pushing or cutting a release, and `DOC-23` flags unexpanded `~/` paths in repo-local and global IDE MCP configs.",
+        "Viewer-isolated stat-keyed caching for `GET /api/streams/settings` in the local Dashboard (`framework/cns_site.py`), plus updated `cns sim-lab` emitted templates and bumped `pytest-xdist>=3.9.0,<4`.",
+        "Refreshed external-reader `README.md` across all 7 front-door translations, cleaned public docs, and a static CI ratchet preventing internal dev jargon from leaking into public front doors.",
     ],
     "release_url": f"https://github.com/swarmcns/swarmcns/releases/tag/v{CNS_VERSION}",
 }

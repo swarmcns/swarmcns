@@ -1,6 +1,6 @@
 # SwarmCNS™ Assistant Knowledge Base
 
-- **SwarmCNS Version:** `2.6.0`
+- **SwarmCNS Version:** `2.6.1`
 - **License:** Fair Source (`FSL-1.1-Apache-2.0`) Core + `Apache-2.0` Edge (`actions/cns-proof-check/`, `plugins/`, skills, `examples/ci/`); plain-English guide in `docs/LICENSING.md`; commercial/OEM licenses & enterprise support via `support@swarmcns.ai`; historical releases `<= v1.10.x` (`novaspivack/eos`) remain `AGPL-3.0-only`
 - **Maintainer Rule:** Whenever any SwarmCNS feature, CLI command, Dashboard control, or coordination safeguard is added or changed, update this file and keep `SwarmCNS Version` synchronized with `framework/cns_version.py` and `CHANGELOG.md`.
 
