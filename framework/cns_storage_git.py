@@ -543,6 +543,7 @@ class GitPlainStore:
         self._sidecar_path_cache: tuple[tuple[int, int, int], tuple[int, int, int], str, Path] | None = None
         self._scope_map: dict[str, str] = {}
         self._scope_map_cns_raw: dict[str, ScopeId] = {}
+        self._scope_map_cns_conflicts: dict[str, list[tuple[str, ScopeId]]] = {}
         self._scope_cache_sig: tuple[tuple[int, int, int] | None, tuple[int, int, int] | None] | None = None
         self._epic_scope_cache: dict[str, tuple[tuple[int, int, int] | None, str | None]] = {}
         self._stream_scope_cache: tuple[tuple[Any, ...], tuple[tuple[str, str], ...], bool] | None = None
@@ -724,6 +725,8 @@ class GitPlainStore:
         self,
         rel_path: str,
         file_path: Path,
+        *,
+        raw_conflicts_out: dict[str, list[tuple[str, ScopeId]]] | None = None,
     ) -> tuple[dict[str, ScopeId], tuple[int, int, int]]:
         raw_bytes, read_st = _read_regular_nofollow(
             file_path,
@@ -748,10 +751,26 @@ class GitPlainStore:
             raw_entries = decoded
 
         loaded: dict[str, ScopeId] = {}
+        seen_raw: dict[str, list[tuple[str, ScopeId]]] | None = (
+            {} if raw_conflicts_out is not None else None
+        )
         for key, val in raw_entries.items():
-            if not isinstance(key, str) or not key:
+            if not isinstance(key, str) or not key.strip() or "\x00" in key:
                 raise StorageError(f"Invalid key in scope sidecar {rel_path}: {key!r}")
-            loaded[key] = normalize_scope_id(val)
+            norm_key = key.replace("\\", "/").strip("/")
+            if not norm_key or any(seg in ("", ".", "..") for seg in norm_key.split("/")):
+                raise StorageError(f"Invalid key in scope sidecar {rel_path}: {key!r}")
+            norm_val = normalize_scope_id(val)
+            prev = loaded.get(norm_key)
+            loaded[norm_key] = (
+                _clamp_boundary_scope(prev, norm_val) if prev is not None else norm_val
+            )
+            if seen_raw is not None:
+                seen_raw.setdefault(norm_key, []).append((key, norm_val))
+        if raw_conflicts_out is not None and seen_raw is not None:
+            for norm_k, merged_v in loaded.items():
+                if merged_v == _SCOPE_CONFLICT:
+                    raw_conflicts_out[norm_k] = seen_raw[norm_k]
         return loaded, (int(read_st.st_ino), int(read_st.st_mtime_ns), int(read_st.st_size))
 
     def _load_scope_map_locked(self) -> dict[str, ScopeId]:
@@ -772,12 +791,14 @@ class GitPlainStore:
         except StorageError:
             self._scope_map = {}
             self._scope_map_cns_raw = {}
+            self._scope_map_cns_conflicts = {}
             self._scope_cache_sig = None
             raise
 
         if cns_sig is None and eos_sig is None:
             self._scope_map = {}
             self._scope_map_cns_raw = {}
+            self._scope_map_cns_conflicts = {}
             self._scope_cache_sig = None
             return self._scope_map
 
@@ -787,12 +808,15 @@ class GitPlainStore:
 
         merged: dict[str, str] = {}
         cns_raw: dict[str, ScopeId] = {}
+        cns_conflicts: dict[str, list[tuple[str, ScopeId]]] = {}
         read_cns_sig: tuple[int, int, int] | None = None
         read_eos_sig: tuple[int, int, int] | None = None
         try:
             if cns_sig is not None:
                 cns_entries, read_cns_sig = self._read_scope_sidecar_entries(
-                    self._sidecar_cns_rel, self._sidecar_cns_path
+                    self._sidecar_cns_rel,
+                    self._sidecar_cns_path,
+                    raw_conflicts_out=cns_conflicts,
                 )
                 cns_raw = dict(cns_entries)
                 for key, val in cns_entries.items():
@@ -808,11 +832,13 @@ class GitPlainStore:
         except StorageError:
             self._scope_map = {}
             self._scope_map_cns_raw = {}
+            self._scope_map_cns_conflicts = {}
             self._scope_cache_sig = None
             raise
 
         self._scope_map = merged
         self._scope_map_cns_raw = cns_raw
+        self._scope_map_cns_conflicts = cns_conflicts
         self._scope_cache_sig = (read_cns_sig, read_eos_sig)
         return self._scope_map
 
@@ -821,11 +847,18 @@ class GitPlainStore:
         _check_confined_lexical_path(self._repo_root, Path(eff_rel))
         atomic = _import_atomic()
         safe_scopes: dict[str, str] = {}
+        remaining_conflicts: dict[str, list[tuple[str, ScopeId]]] = {}
         for k, v in self._scope_map.items():
             if v == _SCOPE_CONFLICT:
-                orig = self._scope_map_cns_raw.get(k)
-                if orig is not None:
-                    safe_scopes[k] = orig
+                conflict_pairs = self._scope_map_cns_conflicts.get(k)
+                if conflict_pairs:
+                    for raw_k, raw_v in conflict_pairs:
+                        safe_scopes[raw_k] = raw_v
+                    remaining_conflicts[k] = list(conflict_pairs)
+                else:
+                    orig = self._scope_map_cns_raw.get(k)
+                    if orig is not None and orig != _SCOPE_CONFLICT:
+                        safe_scopes[k] = orig
             else:
                 safe_scopes[k] = v
         payload = {
@@ -834,6 +867,7 @@ class GitPlainStore:
         }
         atomic.atomic_write_json(sidecar_path, payload, mode=0o600)
         self._scope_map_cns_raw = dict(safe_scopes)
+        self._scope_map_cns_conflicts = remaining_conflicts
         cns_sig = self._stat_scope_sidecar_pair(
             self._sidecar_cns_dir,
             self._sidecar_cns_rel,

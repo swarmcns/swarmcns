@@ -916,7 +916,10 @@ def _load_master_policy_for_reflex() -> dict[str, Any]:
     return dict(loaded)
 
 
-def _load_reflex_config(root: Path) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
+def _load_reflex_config(
+    root: Path, *, viewer: Any = None
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
+    cs = _storage_spi()
     warnings: list[str] = []
     mp = _load_master_policy_for_reflex()
     mp_reflex_top = mp.get("reflex")
@@ -931,10 +934,21 @@ def _load_reflex_config(root: Path) -> tuple[dict[str, Any], list[dict[str, Any]
     mp_rx_candidates = [src for src in (mp_reflex_top, mp_ap_reflex) if isinstance(src, dict)]
 
     shared_path = _find_shared_repo_config_path(root)
-    shared_doc, shared_warns = (
-        _safe_load_yaml_dict(shared_path, label=shared_path.name, repo_root=root) if shared_path else ({}, [])
-    )
-    warnings.extend(shared_warns)
+    shared_doc: dict[str, Any] = {}
+    if shared_path is not None:
+        try:
+            shared_doc, shared_warns = _safe_load_yaml_dict(
+                shared_path, label=shared_path.name, repo_root=root, viewer=viewer
+            )
+            warnings.extend(shared_warns)
+        except cs.ArtifactLockedError:
+            # Control-plane repo config may inherit a non-public root storage.default_scope
+            # (e.g. mount:vault); read POSIX config via cns_config.load_repo_config (matching
+            # _load_mount_scope_roots) so cleared and restricted callers enforce bounds cleanly.
+            if not (shared_path.is_file() and not shared_path.is_symlink()):
+                raise
+            loaded_cfg = cns_config.load_repo_config(shared_path, repo_root=root)
+            shared_doc = dict(loaded_cfg) if isinstance(loaded_cfg, dict) else {}
 
     shared_reflex = shared_doc.get("reflex")
     if shared_reflex is not None and not isinstance(shared_reflex, dict):
@@ -4452,7 +4466,7 @@ def evaluate_reflexes(
     out_of_scope_epic_ids: set[str] = set()
     root = _resolve_repo_root(repo_root)
     eff_now = float(now) if now is not None else time.time()
-    cfg, rules, config_warnings = _load_reflex_config(root)
+    cfg, rules, config_warnings = _load_reflex_config(root, viewer=eff_viewer)
     rules_by_event: dict[str, dict[str, Any]] = {}
     for r in rules:
         et = str(r.get("event_type") or "")
@@ -4746,7 +4760,7 @@ def reflex_tick(
     eff_now_dt = cns_triggers._coerce_utc_datetime(now_utc, default_now=True)
     eff_now = eff_now_dt.timestamp()
 
-    cfg, rules, config_warnings = _load_reflex_config(root)
+    cfg, rules, config_warnings = _load_reflex_config(root, viewer=eff_viewer)
     rules_by_event: dict[str, dict[str, Any]] = {}
     for r in rules:
         et = str(r.get("event_type") or "")
@@ -5114,7 +5128,7 @@ def get_reflex_status(
     cs = _storage_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.from_exclude_private(bool(exclude_private))
     root = _resolve_repo_root(repo_root)
-    cfg, rules, config_warnings = _load_reflex_config(root)
+    cfg, rules, config_warnings = _load_reflex_config(root, viewer=eff_viewer)
     state, exists, corrupt, mode_ok = _load_reflex_state_readonly(root)
     kill_switch_active = _is_kill_switch_active_on_disk(root)
     board_paused = _is_board_paused_on_disk(root)
