@@ -904,3 +904,72 @@ def test_secondary_endpoints_refresh_bypass_and_wildcard_etag_guard(tmp_path: Pa
         assert all(flag is True for _, flag in seen_bypass), f"refresh=1 missed bypass_cache: {seen_bypass}"
     finally:
         server.server_close()
+
+
+def test_r2_privacy_policy_master_policy_storage_scopes_and_rules_base_sig(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round-2 regression: privacy_policy.yaml, storage_scopes_<mount>.json, master_policy, device_profile, and RL-09 spec edits invalidate caches."""
+    repo = _make_repo(tmp_path, with_private=True)
+    # Add a tagged card in public epic
+    epic_dir = repo / "specs" / "EPIC_001_PUB"
+    card_path = epic_dir / "_cns" / "work" / "S1-01.md"
+    txt = card_path.read_text(encoding="utf-8")
+    if "tags:" not in txt:
+        txt = txt.replace("status: todo", "status: todo\ntags: [stealth]", 1)
+        card_path.write_text(txt, encoding="utf-8")
+
+    # Point HOME to tmp_path so master_policy.yaml changes are isolated
+    fake_home = tmp_path / "fake_home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    pub_v = cns_storage.ViewerContext.public_only()
+    ctx = _make_ctx(repo, cache_ttl_seconds=3600.0)
+    snap1 = ctx.get_snapshot(viewer=pub_v)
+    assert any(it.get("id") == "S1-01" for it in snap1.get("items") or [])
+
+    # 1. Writing .cns-local/privacy_policy.yaml must immediately invalidate public snapshot (zero leak!)
+    local_dir = repo / ".cns-local"
+    local_dir.mkdir(exist_ok=True)
+    (local_dir / "privacy_policy.yaml").write_text(
+        "force_private_tags:\n  - stealth\n", encoding="utf-8"
+    )
+    ctx._sig_memo.clear()
+    for _e in ctx.cache.values():
+        _e["sig_checked_ts"] = 0.0
+    snap2 = ctx.get_snapshot(viewer=pub_v)
+    assert not any(it.get("id") == "S1-01" for it in snap2.get("items") or []), (
+        "Public viewer served stale newly-redacted card after privacy_policy.yaml update"
+    )
+
+    # 2. Named mount storage_scopes_<mount>.json, device_profile.json, and global master_policy.yaml invalidate sig
+    sig_before = ctx._compute_repo_snapshot_sig(viewer=pub_v, bypass_memo=True)
+    (local_dir / "storage_scopes_finance.json").write_text('{"entries": {}}\n', encoding="utf-8")
+    sig_after_scope = ctx._compute_repo_snapshot_sig(viewer=pub_v, bypass_memo=True)
+    assert sig_after_scope != sig_before
+
+    (local_dir / "device_profile.json").write_text('{"tier": "light"}\n', encoding="utf-8")
+    sig_after_dev = ctx._compute_repo_snapshot_sig(viewer=pub_v, bypass_memo=True)
+    assert sig_after_dev != sig_after_scope
+
+    mp_dir = fake_home / ".cns"
+    mp_dir.mkdir(parents=True, exist_ok=True)
+    (mp_dir / "master_policy.yaml").write_text("version: 1\n", encoding="utf-8")
+    sig_after_mp = ctx._compute_repo_snapshot_sig(viewer=pub_v, bypass_memo=True)
+    assert sig_after_mp != sig_after_dev
+
+    # 3. _compute_rules_check_sig() includes base_sig & epic/spec trees (catches RL-09 duplicate specs and cns/epic.py)
+    rsig1 = ctx._compute_rules_check_sig(bypass_memo=True)
+    assert rsig1 is not None
+    spec_dir = epic_dir / "specs"
+    spec_dir.mkdir(exist_ok=True)
+    (spec_dir / "shared.md").write_text("# Shared spec\n", encoding="utf-8")
+    rsig2 = ctx._compute_rules_check_sig(bypass_memo=True)
+    assert rsig2 != rsig1, "rules_check_sig missed epic specs/*.md addition"
+
+    cns_dir = repo / "cns"
+    cns_dir.mkdir(exist_ok=True)
+    (cns_dir / "epic.py").write_text("# stub\n", encoding="utf-8")
+    rsig3 = ctx._compute_rules_check_sig(bypass_memo=True)
+    assert rsig3 != rsig2, "rules_check_sig missed vendored cns/epic.py addition"

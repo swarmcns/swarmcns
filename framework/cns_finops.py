@@ -2383,8 +2383,12 @@ def reprice_unpriced_records(
                 in_tok = _nonneg_int(ev.get("input_tokens"))
                 out_tok = _nonneg_int(ev.get("output_tokens"))
                 cache_tok = _nonneg_int(ev.get("cache_read_tokens"))
-                cache_write_tok = _nonneg_int(ev.get("cache_creation_tokens"))
-                eff_tok = ev_tok if ev_tok > 0 else (in_tok + out_tok + cache_tok)
+                cache_write_tok = _nonneg_int(
+                    ev.get("cache_write_tokens")
+                    if ev.get("cache_write_tokens") is not None
+                    else ev.get("cache_creation_tokens")
+                )
+                eff_tok = ev_tok if ev_tok > 0 else (in_tok + out_tok + cache_tok + cache_write_tok)
                 ev_acus = _nonneg_float(ev.get("acus"))
                 if eff_tok <= 0 and ev_acus <= 0.0:
                     continue
@@ -2438,7 +2442,7 @@ def reprice_unpriced_records(
                     if bucket.get("cache_write_tokens") is not None
                     else bucket.get("cache_creation_tokens")
                 )
-                eff_tok = b_tok if b_tok > 0 else (in_tok + out_tok + cache_tok)
+                eff_tok = b_tok if b_tok > 0 else (in_tok + out_tok + cache_tok + cache_write_tok)
                 b_acus = _nonneg_float(bucket.get("acus"))
                 if eff_tok <= 0 and b_acus <= 0.0:
                     continue

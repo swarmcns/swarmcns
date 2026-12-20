@@ -875,3 +875,38 @@ def test_mcp_finops_leaderboard_since_days_parity(tmp_path: Path) -> None:
     is_err, lb_bad = _call({"since_days": -1})
     assert is_err is True
     assert "error" in lb_bad or "since_days" in json.dumps(lb_bad)
+
+
+def test_r2_reprice_live_ledger_preserves_cache_write_tokens(tmp_path: Path) -> None:
+    """Round-2 regression: reprice_unpriced_records() must read cache_write_tokens on live usage_ledger.json events."""
+    repo = tmp_path / "reprice_cw_repo"
+    repo.mkdir()
+    _make_verified_card(repo, "EPIC_001_TST", "S1-01")
+    _write_ledger(
+        repo,
+        [
+            {
+                "card_uid": "EPIC_001_TST/S1-01",
+                "tool": "claude",
+                "model": "claude-sonnet-5-5",
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 1_000_000,
+                "tokens": 0,
+                "cost_usd": None,
+                "cost_source": "unattributed",
+                "unpriced": True,
+                "kind": "usage",
+                "ts_epoch": time.time() - 60.0,
+            }
+        ],
+    )
+    res = cns_finops.reprice_unpriced_records(repo, dry_run=False)
+    assert res["repriced_events"] == 1
+    ledger = json.loads((repo / ".cns-local" / "usage_ledger.json").read_text(encoding="utf-8"))
+    ev = ledger["events"][0]
+    assert ev["cost_source"] == "estimated_fallback"
+    assert ev["unpriced"] is False
+    # claude-sonnet-5-5 cache_write_per_1m = $3.75
+    assert ev["cost_usd"] == pytest.approx(3.75, abs=1e-4)

@@ -9724,8 +9724,23 @@ class _RepoContext:
     })
     _SIG_SHARED_LOCAL_FILES = frozenset({
         "cns_repo_config.yaml",
+        "eos_repo_config.yaml",
         "cns_local_streams.yaml",
         "eos_local_streams.yaml",
+        "privacy_policy.yaml",
+        "device_profile.json",
+        "worktree_lineage.json",
+        "verify_receipts.jsonl",
+        "acceptance_pins.json",
+        "decision_ledger.json",
+        "rollback_fence.json",
+        "autopilot_freeze.json",
+        "canary_state.json",
+        "trust_cooloff.json",
+        "kill_switch.json",
+        "guard_freeze.json",
+        "followons_archive.jsonl",
+        "otlp_ingest.jsonl",
         "usage_ledger.json",
         "finops_rollup.json",
         "ingest_state.json",
@@ -9820,7 +9835,11 @@ class _RepoContext:
                                 continue
                         rel = f"{pref}/{name}" if pref else name
                         if only_shared_local and depth == 0:
-                            if name not in ("board", "chains") and name not in self._SIG_SHARED_LOCAL_FILES:
+                            if (
+                                name not in ("board", "chains")
+                                and name not in self._SIG_SHARED_LOCAL_FILES
+                                and not name.startswith("storage_scopes_")
+                            ):
                                 continue
                         try:
                             st = ent.stat(follow_symlinks=False)
@@ -9862,6 +9881,14 @@ class _RepoContext:
                     Path.home() / ".eos" / "pricing.json",
                 ):
                     _record_path_lstat(f"global_pricing:{_gp_cand.parent.name}", _gp_cand)
+
+            # Global master policy signatures (metadata only; invalidates all viewers on policy change).
+            if hasattr(streams, "_global_master_policy_sigs"):
+                try:
+                    for _mp_item in streams._global_master_policy_sigs():
+                        parts.append(f"MP|{_mp_item!r}")
+                except Exception:  # noqa: BLE001
+                    parts.append("E|master_policy")
 
             for cfg_dir in ("cns", "eos"):
                 cp = root / cfg_dir
@@ -10358,7 +10385,10 @@ class _RepoContext:
             with self._sig_memo_lock:
                 if self._rules_sig_memo is not None and (now - self._rules_sig_memo[0]) < memo_ttl:
                     return self._rules_sig_memo[1]
-        parts: list[str] = [f"v:{CNS_VERSION}"]
+        base_sig = self._compute_repo_snapshot_sig(bypass_memo=bypass_memo)
+        if base_sig is None:
+            return None
+        parts: list[str] = [f"v:{CNS_VERSION}", f"base:{base_sig}"]
         try:
             root = self.repo_root.expanduser().resolve()
             single_targets = (
@@ -10369,6 +10399,10 @@ class _RepoContext:
                 ".clinerules",
                 "opencode.md",
                 ".github/copilot-instructions.md",
+                ".gitignore",
+                "cns_repo_config.yaml",
+                "cns/epic.py",
+                "eos/epic.py",
                 "cns/cns_repo_config.yaml",
                 "eos/cns_repo_config.yaml",
                 "eos/eos_repo_config.yaml",
