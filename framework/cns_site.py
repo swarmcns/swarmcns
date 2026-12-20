@@ -382,11 +382,20 @@ def _is_private_visibility_card_file(path: Path, *, include_repo_private: bool =
         return True
     if not isinstance(parsed, dict):
         return True
-    if bool(parsed.get("private", False)) or bool(parsed.get("is_private", False)):
+    if (
+        _meta_flag_truthy(parsed.get("private"))
+        or _meta_flag_truthy(parsed.get("is_private"))
+        or _meta_flag_truthy(parsed.get("local_private"))
+    ):
         return True
     raw_scope = parsed.get("scope_id")
     if raw_scope is not None and str(raw_scope).strip():
-        norm_scope = streams._storage_spi().normalize_scope_id(str(raw_scope).strip())
+        sc_raw = str(raw_scope).strip()
+        norm_scope = (
+            _SCOPE_CONFLICT
+            if sc_raw == _SCOPE_CONFLICT
+            else streams._storage_spi().normalize_scope_id(sc_raw.lower())
+        )
         if norm_scope != "public" and (include_repo_private or norm_scope != "repo_private"):
             return True
     raw_vis = parsed.get("visibility")
@@ -4332,8 +4341,10 @@ def _is_autopilot_record_private(
     rec_scope = str(rec.get("scope_id") or "").strip()
     norm_rs: str | None = None
     if rec_scope:
+        if rec_scope == _SCOPE_CONFLICT:
+            return True
         try:
-            norm_rs = _cs_git.normalize_scope_id(rec_scope)
+            norm_rs = _cs_git.normalize_scope_id(rec_scope.lower())
         except Exception:  # noqa: BLE001 — fail closed on invalid scope token
             return True
         if viewer is None:
@@ -4346,6 +4357,7 @@ def _is_autopilot_record_private(
     is_rec_priv = (
         _is_truthy_priv_flag(rec.get("is_private"))
         or _is_truthy_priv_flag(rec.get("private"))
+        or _is_truthy_priv_flag(rec.get("local_private"))
         or str(rec.get("visibility") or "").strip().lower() in ("private", "local_private")
     )
     if block_local_dotdirs and not eff_check_priv:
@@ -10302,9 +10314,9 @@ def create_live_server(
                 st_scope_raw = str(st_entry.get("scope_id") or "").strip().lower()
                 st_is_iso = cns_privacy._is_isolated_visibility(st_vis)
                 is_non_public_st = bool(
-                    st_entry.get("private")
-                    or st_entry.get("is_private")
-                    or st_entry.get("local_private")
+                    _meta_flag_truthy(st_entry.get("private"))
+                    or _meta_flag_truthy(st_entry.get("is_private"))
+                    or _meta_flag_truthy(st_entry.get("local_private"))
                     or (st_vis and st_vis != "public")
                     or (st_scope_raw and st_scope_raw != "public")
                 )
