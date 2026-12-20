@@ -164,7 +164,7 @@ def _init_repo(tmp_path: Path, name: str = "stress_repo", *, strict_path_locks: 
 
 
 # ---------------------------------------------------------------------------
-# 1. Extended $0 Digital-Twin Sim-Lab (Core 6/6 + Extended 12/12)
+# 1. Extended $0 Digital-Twin Sim-Lab (Core 7/7 + Extended 13/13)
 # ---------------------------------------------------------------------------
 
 
@@ -172,8 +172,8 @@ def test_cns_sim_core_backward_compat_and_extended_12_suite(tmp_path: Path) -> N
     core = cns_sim.run_sim_lab(python_executable=sys.executable)
     assert core["suite"] == "core"
     assert core["all_passed"] is True, core
-    assert core["passed_count"] == 6
-    assert core["total_count"] == 6
+    assert core["passed_count"] == 7
+    assert core["total_count"] == 7
     assert core["token_cost_usd"] == 0.0
 
     fake_home = tmp_path / "sim_ext_home"
@@ -190,11 +190,12 @@ def test_cns_sim_core_backward_compat_and_extended_12_suite(tmp_path: Path) -> N
     ext = json.loads(proc.stdout)
     assert ext["suite"] == "extended"
     assert ext["all_passed"] is True, ext
-    assert ext["passed_count"] == 12
-    assert ext["total_count"] == 12
+    assert ext["passed_count"] == 13
+    assert ext["total_count"] == 13
     assert ext["token_cost_usd"] == 0.0
     ids = {sc["id"] for sc in ext["scenarios"]}
     assert {
+        "multi_silo_substrate_isolation",
         "worktree_collision_12_agents",
         "fork_and_decision_rollback_saga",
         "inbox_quarantine_and_triage",

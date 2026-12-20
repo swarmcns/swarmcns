@@ -33,6 +33,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import threading
 import time
@@ -215,6 +216,69 @@ def _resolve_rev_parse_path(base: Path, raw_out: str) -> Path | None:
     return _realpath_path(cand)
 
 
+_COMPANION_COMMON_DIR_CACHE: dict[str, tuple[tuple[Any, ...], Path | None]] = {}
+_COMPANION_COMMON_DIR_CACHE_LOCK = threading.Lock()
+_COMPANION_COMMON_DIR_CACHE_MAX = 256
+
+
+def clear_companion_git_cache() -> None:
+    """Clear the bounded stat-keyed companion ``--git-common-dir`` cache."""
+    with _COMPANION_COMMON_DIR_CACHE_LOCK:
+        _COMPANION_COMMON_DIR_CACHE.clear()
+
+
+def _lstat_sig(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return (st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _read_gitfile_target_sig(dot_git: Path, base: Path) -> tuple[Any, ...] | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(dot_git, flags)
+    except OSError:
+        return None
+    try:
+        raw = os.read(fd, 1024).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    first = raw.splitlines()[0].strip() if raw else ""
+    if not first.startswith("gitdir:"):
+        return None
+    target_raw = first[len("gitdir:"):].strip()
+    if not target_raw or _has_control_chars(target_raw):
+        return None
+    target = Path(target_raw)
+    if not target.is_absolute():
+        target = base / target
+    target_resolved = _realpath_path(target)
+    t_sig = _lstat_sig(target_resolved)
+    if t_sig is None or stat.S_ISLNK(t_sig[0]):
+        return None
+    return (str(target_resolved), t_sig, _lstat_sig(target_resolved / "commondir"), _lstat_sig(target_resolved / "HEAD"))
+
+
+def _companion_common_dir_cache_sig(base: Path) -> tuple[Any, ...] | None:
+    dot_git = base / ".git"
+    dg_sig = _lstat_sig(dot_git)
+    if dg_sig is None or stat.S_ISLNK(dg_sig[0]):
+        return None
+    home_env = os.environ.get("HOME", "")
+    if stat.S_ISDIR(dg_sig[0]):
+        return (home_env, "dir", dg_sig, _lstat_sig(dot_git / "commondir"), _lstat_sig(dot_git / "HEAD"))
+    if stat.S_ISREG(dg_sig[0]):
+        gf_sig = _read_gitfile_target_sig(dot_git, base)
+        if gf_sig is None:
+            return None
+        return (home_env, "file", dg_sig, gf_sig)
+    return None
+
+
 def resolve_companion_git_common_dir(mount_root: Path | str) -> Path | None:
     """Resolve ``realpath(--git-common-dir)`` strictly under a sanitized Git environment."""
     raw = str(mount_root or "").strip()
@@ -223,6 +287,13 @@ def resolve_companion_git_common_dir(mount_root: Path | str) -> Path | None:
     base = _realpath_path(Path(raw).expanduser())
     if not base.is_dir():
         return None
+    cache_key = str(base)
+    cache_sig = _companion_common_dir_cache_sig(base)
+    if cache_sig is not None:
+        with _COMPANION_COMMON_DIR_CACHE_LOCK:
+            cached = _COMPANION_COMMON_DIR_CACHE.get(cache_key)
+            if cached is not None and cached[0] == cache_sig:
+                return cached[1]
     try:
         if __package__:
             from . import cns_worktree
@@ -255,6 +326,11 @@ def resolve_companion_git_common_dir(mount_root: Path | str) -> Path | None:
         and cns_worktree._is_uninitialized_home(common_dir.parent, home_resolved)
     ):
         return None
+    if cache_sig is not None:
+        with _COMPANION_COMMON_DIR_CACHE_LOCK:
+            if cache_key not in _COMPANION_COMMON_DIR_CACHE and len(_COMPANION_COMMON_DIR_CACHE) >= _COMPANION_COMMON_DIR_CACHE_MAX:
+                _COMPANION_COMMON_DIR_CACHE.pop(next(iter(_COMPANION_COMMON_DIR_CACHE)))
+            _COMPANION_COMMON_DIR_CACHE[cache_key] = (cache_sig, common_dir)
     return common_dir
 
 

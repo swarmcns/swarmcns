@@ -1245,7 +1245,60 @@ def _is_git_repo(root: Path) -> bool:
     return proc.returncode == 0 and proc.stdout.decode("utf-8", errors="replace").strip() == "true"
 
 
+_GIT_TRACKED_CACHE: dict[str, tuple[tuple[Any, ...], tuple[bool, frozenset[str], frozenset[str]]]] = {}
+_GIT_TRACKED_CACHE_LOCK = threading.Lock()
+_GIT_TRACKED_CACHE_MAX = 128
+
+
+def clear_git_tracked_cache() -> None:
+    """Clear the bounded stat-keyed ``git ls-files`` / staged-files cache."""
+    with _GIT_TRACKED_CACHE_LOCK:
+        _GIT_TRACKED_CACHE.clear()
+
+
+def _lstat_sig(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return (st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _git_tracked_cache_sig(root: Path) -> tuple[str, tuple[Any, ...]] | None:
+    try:
+        resolved = root.resolve(strict=False)
+    except OSError:
+        return None
+    dot_git = resolved / ".git"
+    dg_sig = _lstat_sig(dot_git)
+    if dg_sig is None or stat.S_ISLNK(dg_sig[0]):
+        return None
+    if stat.S_ISDIR(dg_sig[0]):
+        git_dir = dot_git
+    else:
+        # Linked worktree gitfiles and non-dir entries probe live (zero extra raw file IO).
+        return None
+    # Key on index + HEAD (+ git dir/dotgit inode/mtime/size) so any
+    # git add/rm/commit/switch atomically invalidates the entry (rename swaps ino).
+    sig = (
+        dg_sig,
+        _lstat_sig(git_dir / "index"),
+        _lstat_sig(git_dir / "HEAD"),
+        _lstat_sig(git_dir / "commondir"),
+        _lstat_sig(git_dir / "info" / "exclude"),
+    )
+    return str(resolved), sig
+
+
 def _git_tracked_and_staged_files(root: Path) -> tuple[bool, set[str], set[str]]:
+    cache_info = _git_tracked_cache_sig(root)
+    if cache_info is not None:
+        cache_key, cache_sig = cache_info
+        with _GIT_TRACKED_CACHE_LOCK:
+            cached = _GIT_TRACKED_CACHE.get(cache_key)
+            if cached is not None and cached[0] == cache_sig:
+                ok_c, tr_c, st_c = cached[1]
+                return ok_c, set(tr_c), set(st_c)
     if not _is_git_repo(root):
         return False, set(), set()
     tracked: set[str] = set()
@@ -1266,6 +1319,15 @@ def _git_tracked_and_staged_files(root: Path) -> tuple[bool, set[str], set[str]]
             if raw:
                 staged.add(raw.decode("utf-8", errors="replace").replace("\\", "/"))
 
+    if cache_info is not None and ls_proc.returncode == 0 and diff_proc.returncode == 0:
+        cache_key, cache_sig = cache_info
+        post_info = _git_tracked_cache_sig(root)
+        # Only cache if index/HEAD did not mutate concurrently during subprocess calls.
+        if post_info is not None and post_info[1] == cache_sig:
+            with _GIT_TRACKED_CACHE_LOCK:
+                if cache_key not in _GIT_TRACKED_CACHE and len(_GIT_TRACKED_CACHE) >= _GIT_TRACKED_CACHE_MAX:
+                    _GIT_TRACKED_CACHE.pop(next(iter(_GIT_TRACKED_CACHE)))
+                _GIT_TRACKED_CACHE[cache_key] = (cache_sig, (True, frozenset(tracked), frozenset(staged)))
     return True, tracked, staged
 
 

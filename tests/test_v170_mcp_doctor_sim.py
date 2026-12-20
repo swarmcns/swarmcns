@@ -607,8 +607,8 @@ def test_sim_lab_scenario6_autopilot_safety_cycle_and_cli(tmp_path: Path) -> Non
 
     res = cns_sim.run_sim_lab(python_executable=sys.executable)
     assert res["all_passed"] is True, res
-    assert res["passed_count"] == 6
-    assert res["total_count"] == 6
+    assert res["passed_count"] == 7
+    assert res["total_count"] == 7
     assert res["token_cost_usd"] == 0.0
     max_elapsed = 30.0 if os.environ.get("CI") else 15.0
     assert res["elapsed_seconds"] < max_elapsed
@@ -617,6 +617,10 @@ def test_sim_lab_scenario6_autopilot_safety_cycle_and_cli(tmp_path: Path) -> Non
     sc6 = by_id["autopilot_safety_cycle"]
     assert sc6["passed"] is True, sc6
     assert "PGID" in sc6["detail"] and "killed" in sc6["detail"]
+    assert "multi_silo_substrate_isolation" in by_id
+    sc7 = by_id["multi_silo_substrate_isolation"]
+    assert sc7["passed"] is True, sc7
+    assert "0 leaks" in sc7["detail"]
 
     # Subprocess CLI `epic.py sim-lab --json` with HOME isolated and PYTHONPATH preserved
     proc = subprocess.run(
@@ -631,5 +635,23 @@ def test_sim_lab_scenario6_autopilot_safety_cycle_and_cli(tmp_path: Path) -> Non
     assert proc.returncode == 0, proc.stderr + proc.stdout
     cli_res = json.loads(proc.stdout)
     assert cli_res["all_passed"] is True
-    assert cli_res["passed_count"] == 6
-    assert cli_res["total_count"] == 6
+    assert cli_res["passed_count"] == 7
+    assert cli_res["total_count"] == 7
+
+    # Standalone subprocess CLI `epic.py sim-lab --suite multi_silo --json`
+    proc_ms = subprocess.run(
+        [sys.executable, str(FRAMEWORK / "epic.py"), "sim-lab", "--suite", "multi_silo", "--json"],
+        cwd=str(ROOT),
+        env=_subprocess_env(fake_home),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert proc_ms.returncode == 0, proc_ms.stderr + proc_ms.stdout
+    ms_res = json.loads(proc_ms.stdout)
+    assert ms_res["suite"] == "multi_silo"
+    assert ms_res["all_passed"] is True
+    assert ms_res["passed_count"] == 1
+    assert ms_res["total_count"] == 1
+    assert [sc["id"] for sc in ms_res["scenarios"]] == ["multi_silo_substrate_isolation"]

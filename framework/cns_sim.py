@@ -7,9 +7,10 @@ Pure Python 3.9+/3.10+ stdlib + PyYAML + sibling EOS ``framework/`` modules
 from a source checkout (``framework/``) and from a ``pip``/``uvx`` wheel install
 (``swarmcns_pkg/_framework/``).
 
-Executes 6 core real-process end-to-end scenarios inside an isolated temporary Git
+Executes 7 core real-process end-to-end scenarios inside an isolated temporary Git
 repository in ``< 15 s`` with ``$0.00`` AI token cost (default ``suite="core"``),
-and 6 additional extended hardening scenarios when ``suite="extended"``:
+6 additional extended hardening scenarios when ``suite="extended"``/``"all"`` (13 total),
+and a standalone ``suite="multi_silo"`` run (1 scenario):
 1. ``claim_contention`` — two concurrent OS subprocesses race to claim the same
    card under POSIX ``flock`` + ``claim_epoch`` enforcement.
 2. ``rewind_negative_memory`` — simulated retry-loop stall in a real worktree
@@ -29,21 +30,27 @@ and 6 additional extended hardening scenarios when ``suite="extended"``:
    ``addressed|failed|approval`` triage + hop-limit storm termination,
    ``cns_skills`` Layer-1 immutability rejection + SHA-256 admission, and
    real ``start_new_session=True`` child PGID ``<= 5s`` kill-switch termination.
+7. ``multi_silo_substrate_isolation`` — 4-silo substrate isolation inside one
+   repo (``public`` + ``local_private`` on ``git_plain``, ``mount:finance`` on
+   ``companion_git``, ``mount:legal`` on ``sqlite_local`` with 0 ``git``
+   subprocesses, deferred ``force_private_tags``, and a ``scope_conflict`` trap
+   hidden across all 6 viewers) across StoreRegistry/SPI, Recall Shards,
+   Snapshot, Dashboard HTTP, and MCP.
 
-Extended suite (``--suite extended`` / ``suite="extended"``, 12 total scenarios):
-7. ``worktree_collision_12_agents`` — 12 concurrent OS subprocesses across 12
+Extended suite (``--suite extended`` / ``suite="extended"``, 13 total scenarios):
+8. ``worktree_collision_12_agents`` — 12 concurrent OS subprocesses across 12
    linked Git worktrees contending on overlapping ``owns_paths`` (``CTL-01``).
-8. ``fork_and_decision_rollback_saga`` — ``/fork`` ``session_id`` collision
+9. ``fork_and_decision_rollback_saga`` — ``/fork`` ``session_id`` collision
    rejection (``ForkedSessionError``) + blocking ``DEC-*`` + 6-step Causal Rollback Saga.
-9. ``inbox_quarantine_and_triage`` — Two-Tier ``#1 Inbox`` quarantine, HTML/injection
-   sanitization, triage promotion (``moved_to <-> promoted_from``), and stat-gated drop detection.
-10. ``control_loop_five_topologies`` — all 5 control-loop topologies (``solo``,
+10. ``inbox_quarantine_and_triage`` — Two-Tier ``#1 Inbox`` quarantine, HTML/injection
+    sanitization, triage promotion (``moved_to <-> promoted_from``), and stat-gated drop detection.
+11. ``control_loop_five_topologies`` — all 5 control-loop topologies (``solo``,
     ``cos``, ``multi_swarm``, ``autopilot_reflex``, ``hybrid_cos_swarm``), single-owner
     dispatch authority, ``--to-epic`` routing, and cyclic deadlock halt.
-11. ``human_wait_and_preflight`` — ``wait-human`` blocking dependent cards while
+12. ``human_wait_and_preflight`` — ``wait-human`` blocking dependent cards while
     independent cards proceed, stale-reclaim exemption, deduplicated reminders,
     ``resume-human``, and ``desktop_browser`` vs ``headless_ci`` capability preflight.
-12. ``archive_trash_and_email_cos`` — reversible ``archive``/``trash`` + human-only
+13. ``archive_trash_and_email_cos`` — reversible ``archive``/``trash`` + human-only
     purge enforcement and authenticated Owner Email-to-CoS Q&A + replay/spoof/bounce quarantine.
 """
 
@@ -228,6 +235,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--json", action="store_true", help="Emit JSON summary.")
     parser.add_argument(
+        "--suite",
+        default=None,
+        choices=("core", "extended", "all", "multi_silo"),
+        help="Optional Sim-Lab suite (core=7, extended/all=13, multi_silo=1).",
+    )
+    parser.add_argument(
         "--keep-temp",
         action="store_true",
         help="Preserve the temporary simulation repository for inspection.",
@@ -239,6 +252,8 @@ def main(argv: list[str] | None = None) -> int:
         cli_args: list[str] = []
         if args.json:
             cli_args.append("--json")
+        if args.suite:
+            cli_args.extend(["--suite", args.suite])
         if args.keep_temp:
             cli_args.append("--keep-temp")
         return int(cns_sim.main(cli_args))
@@ -248,6 +263,8 @@ def main(argv: list[str] | None = None) -> int:
         cmd = [cns_bin, "sim-lab"]
         if args.json:
             cmd.append("--json")
+        if args.suite:
+            cmd.extend(["--suite", args.suite])
         if args.keep_temp:
             cmd.append("--keep-temp")
         proc = subprocess.run(cmd, check=False)
@@ -298,6 +315,9 @@ eos sim-lab --json
 4. **`pr_proof_scope_creep`** — `cns_proof.run_pr_proof_check()` catches out-of-scope / protected-path edits and passes once scoped & verified.
 5. **`recall_triggers_and_bakeoff`** — `cns_recall` FTS5 anchor+bridge zero-leak query, `cns_triggers` read-only `wake_on:` firing, and `cns_bakeoff` `1200x630` SVG scorecard generation.
 6. **`autopilot_safety_cycle`** — Capability/protected-path clamping, `green->amber->orange->red` budget pacing, `$0` reflex triage + hop-limit storm halt, Layer-1 skill rejection + SHA-256 admission, and real-process `<= 5s` kill-switch termination.
+7. **`multi_silo_substrate_isolation`** — 4-silo isolation inside one repo (`public` + `local_private` on `git_plain`, `mount:finance` on `companion_git`, `mount:legal` on `sqlite_local` with 0 `git` subprocesses, deferred `force_private_tags`, and a `scope_conflict` trap) across StoreRegistry/SPI, Recall Shards, Snapshot, Dashboard HTTP, and MCP for all 6 viewers.
+
+Run `--suite multi_silo` for just the 4-silo scenario (1/1), `--suite core` for the default 7 scenarios, or `--suite extended` / `--suite all` for all 13 scenarios.
 """
 
 
@@ -306,6 +326,14 @@ def _reset_runtime_caches() -> None:
     cns_board.clear_caches()
     if hasattr(epic_mod, "clear_path_caches"):
         epic_mod.clear_path_caches()
+    for mod_name, fn_name in (
+        ("cns_storage_git", "clear_git_plain_store_cache"),
+        ("cns_storage_companion_git", "clear_companion_git_cache"),
+        ("cns_privacy", "clear_git_tracked_cache"),
+    ):
+        mod = sys.modules.get(mod_name)
+        if mod is not None and hasattr(mod, fn_name):
+            getattr(mod, fn_name)()
 
 
 def _git(
@@ -324,6 +352,12 @@ def _git(
         env=run_env,
         timeout=30,
     )
+
+
+def _sim_write_text(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
 
 
 def _setup_sim_repo(tmp_root: Path, sim_home: Path) -> tuple[Path, Path, str]:
@@ -371,7 +405,7 @@ def _setup_sim_repo(tmp_root: Path, sim_home: Path) -> tuple[Path, Path, str]:
             "",
         ]
     )
-    (cns_dir / "cns_repo_config.yaml").write_text(cfg_text, encoding="utf-8")
+    _sim_write_text(cns_dir / "cns_repo_config.yaml", cfg_text)
     local_streams_text = "\n".join(
         [
             "streams:",
@@ -384,12 +418,12 @@ def _setup_sim_repo(tmp_root: Path, sim_home: Path) -> tuple[Path, Path, str]:
             "",
         ]
     )
-    (cns_dir / "cns_local_streams.yaml").write_text(local_streams_text, encoding="utf-8")
-    (repo_dir / ".gitignore").write_text(
+    _sim_write_text(cns_dir / "cns_local_streams.yaml", local_streams_text)
+    _sim_write_text(
+        repo_dir / ".gitignore",
         ".cns-board/\n.cns-local/\n.cns-site/\n.cns-chat/\n**/.cns.lock\n"
         "cns/cns_local_streams.yaml\n.eos-board/\n.eos-local/\n.eos-site/\n.eos-chat/\n"
         "**/.eos.lock\neos/cns_local_streams.yaml\n",
-        encoding="utf-8",
     )
 
     (repo_dir / "app").mkdir(parents=True, exist_ok=True)
@@ -1873,6 +1907,558 @@ def _scenario_archive_trash_and_email_cos(
     return True, "archive/unarchive + trash/restore + human-only purge ok; owner email Q&A + replay/spoof quarantine ok"
 
 
+def _scenario_multi_silo_substrate_isolation(
+    tmp_root: Path,
+    *,
+    sim_home: Path,
+) -> tuple[bool, str]:
+    """Scenario 7: 4-silo substrate isolation (git_plain + companion_git + sqlite_local + conflict traps)."""
+    import io
+    import yaml
+
+    try:
+        import cns_mcp
+        import cns_site
+        import cns_storage as cs
+        import cns_storage_companion_git
+        import cns_storage_git
+        import cns_storage_sqlite
+        import streams as streams_mod
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import (
+            cns_mcp,
+            cns_site,
+            cns_storage as cs,
+            cns_storage_companion_git,
+            cns_storage_git,
+            cns_storage_sqlite,
+            streams as streams_mod,
+        )
+
+    tok_pub = "PUBLIC_SIM_TOK"
+    tok_lp = "LP_SIM_TOK"
+    tok_pub_crm = "PUB_CRM_SIM_TOK"
+    tok_fin = "FIN_SIM_TOK"
+    tok_fin_crm = "FIN_CRM_SIM_TOK"
+    tok_leg = "LEG_SIM_TOK"
+    tok_conflict = "CONFLICT_SIM_TOK"
+    tok_same_conflict = "SAME_CARD_CONFLICT_SIM_TOK"
+
+    all_tokens = {
+        "public": (tok_pub,),
+        "local_private": (tok_lp, tok_pub_crm),
+        "finance": (tok_fin, tok_fin_crm),
+        "legal": (tok_leg,),
+        "conflict": (tok_conflict, tok_same_conflict),
+    }
+    viewer_specs: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+        "public_only": (frozenset({"public"}), frozenset({"public"})),
+        "local_cli": (frozenset({"public", "repo_private", "local_private"}), frozenset({"public", "local_private"})),
+        "v_finance": (frozenset({"public", "mount:finance"}), frozenset({"public", "finance"})),
+        "v_legal": (frozenset({"public", "mount:legal"}), frozenset({"public", "legal"})),
+        "v_fin_and_leg": (frozenset({"public", "mount:finance", "mount:legal"}), frozenset({"public", "finance", "legal"})),
+        "v_super": (
+            frozenset({"public", "repo_private", "local_private", "mount:finance", "mount:legal"}),
+            frozenset({"public", "local_private", "finance", "legal"}),
+        ),
+    }
+
+    def _forbidden_for(viewer_name: str) -> list[str]:
+        allowed = viewer_specs[viewer_name][1]
+        out: list[str] = []
+        for grp, toks in all_tokens.items():
+            if grp not in allowed:
+                out.extend(toks)
+        return out
+
+    def _silo_write(path: Path, text: str) -> Path:
+        return _sim_write_text(path, text)
+
+    def _clean_git(cwd: Path, *args: str) -> None:
+        strip_keys = {
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_COMMON_DIR",
+        }
+        env = {k: v for k, v in os.environ.items() if k not in strip_keys}
+        env["HOME"] = str(sim_home)
+        _git(cwd, *args, env=env)
+
+    def _init_repo(path: Path, title: str) -> Path:
+        path.mkdir(parents=True, exist_ok=True)
+        _clean_git(path, "init", "-b", "main")
+        _clean_git(path, "config", "user.name", "Sim Silo")
+        _clean_git(path, "config", "user.email", "simsilo@example.com")
+        _clean_git(path, "config", "commit.gpgsign", "false")
+        _silo_write(path / "README.md", f"# {title}\n")
+        _silo_write(
+            path / ".gitignore",
+            ".cns-local/\n.cns-board/\n.cns-site/\n.cns-chat/\n**/.cns.lock\n"
+            "cns/cns_local_streams.yaml\n.eos-local/\n.eos-board/\ninternal/private/\n",
+        )
+        _clean_git(path, "add", "README.md", ".gitignore")
+        _clean_git(path, "commit", "-m", "init sim repo")
+        return path
+
+    def _epic_md(epic_id: str, title: str, extra_fm: dict[str, Any]) -> str:
+        fm: dict[str, Any] = {
+            "id": epic_id,
+            "title": title,
+            "status": "active",
+            "scope": f"Sim multi-silo scope for {epic_id}.",
+            "supersedes": [],
+            "superseded_by": [],
+            "tracked_by": ["_cns/STATE.md"],
+            "open_items": [],
+            "created": "2026-12-20",
+        }
+        fm.update(extra_fm)
+        return "---\n" + yaml.safe_dump(fm, sort_keys=False) + f"---\n\n# {epic_id} — {title}\n"
+
+    def _card_md(
+        card_id: str,
+        title: str,
+        token: str,
+        *,
+        tags: list[str] | None = None,
+        visibility: str | None = None,
+        scope_id: str | None = None,
+        local_private: bool | None = None,
+    ) -> str:
+        fm: dict[str, Any] = {
+            "id": card_id,
+            "title": title,
+            "stage": "S1",
+            "lane": "core",
+            "gate": None,
+            "status": "todo",
+            "priority": 1,
+            "review_status": "reviewed",
+            "created_by": "sim-multi-silo",
+            "owner": None,
+            "depends_on": [],
+            "decisions": [],
+            "spec": [],
+            "evidence": [],
+            "created": "2026-12-20",
+            "updated": "2026-12-20",
+        }
+        if tags is not None:
+            fm["tags"] = tags
+        if visibility is not None:
+            fm["visibility"] = visibility
+        if scope_id is not None:
+            fm["scope_id"] = scope_id
+        if local_private is not None:
+            fm["local_private"] = local_private
+        return (
+            "---\n"
+            + yaml.safe_dump(fm, sort_keys=False)
+            + "---\n\n"
+            + f"# {card_id} — {title}\n\n"
+            + f"## Scope\n\nMulti-silo canary {token}.\n\n"
+            + f"## Acceptance\n\nCanary {token} stays strictly isolated.\n"
+        )
+
+    def _dec_md(dec_id: str, title: str, token: str) -> str:
+        return (
+            f"# Decisions\n\n## {dec_id} — {title}\n\n"
+            f"- **Status:** accepted\n- **Date/Time (ET):** 2026-12-20 10:00 ET\n"
+            f"- **By:** sim-multi-silo\n- **Decision:** Accept {token}\n"
+            f"- **Rationale:** Public decision canary {token}.\n"
+            f"- **Supersedes:** none\n- **Source:** sim-lab\n"
+        )
+
+    def _invoke_get(srv: Any, target: str) -> tuple[int, str]:
+        buf = io.BytesIO()
+
+        class _FakeSock:
+            def makefile(self, mode: str, *args: Any, **kwargs: Any) -> Any:
+                if "r" in mode:
+                    return io.BytesIO(
+                        f"GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii")
+                    )
+                return buf
+
+            def sendall(self, data: bytes) -> None:
+                buf.write(data)
+
+            def close(self) -> None:
+                pass
+
+        srv.RequestHandlerClass(_FakeSock(), ("127.0.0.1", 50000), srv)
+        raw = buf.getvalue().decode("utf-8", errors="replace")
+        head, _, body = raw.partition("\r\n\r\n")
+        return int(head.splitlines()[0].split()[1]), body
+
+    def _mcp_call(server: Any, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if not server.initialized:
+            server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": cns_mcp.DEFAULT_PROTOCOL_VERSION, "capabilities": {}},
+                }
+            )
+        resp = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": tool, "arguments": arguments},
+            }
+        )
+        return resp if isinstance(resp, dict) else {}
+
+    old_cns_home = os.environ.get("CNS_GLOBAL_HOME")
+    had_cns_home = "CNS_GLOBAL_HOME" in os.environ
+    old_cns_settings = os.environ.get("CNS_GLOBAL_SETTINGS_PATH")
+    had_cns_settings = "CNS_GLOBAL_SETTINGS_PATH" in os.environ
+
+    os.environ["CNS_GLOBAL_HOME"] = str(sim_home / ".cns")
+    os.environ.pop("CNS_GLOBAL_SETTINGS_PATH", None)
+    cns_storage_git.clear_git_plain_store_cache()
+    cns_storage_companion_git.clear_companion_git_cache()
+
+    try:
+        ms_root = tmp_root / "multi_silo_lab"
+        repo = _init_repo(ms_root / "repo", "Multi-Silo Primary")
+        fin_repo = _init_repo(ms_root / "finance_companion", "Finance Companion")
+        legal_db_dir = repo / ".cns-local" / "legal_silo"
+
+        repo_cfg = {
+            "schema_version": 1,
+            "repo_id": "sim-multi-silo",
+            "privacy": {
+                "repo_posture": "public",
+                "force_private_tags": ["crm"],
+            },
+            "storage": {
+                "mounts": {
+                    "finance": {
+                        "backend": "companion_git",
+                        "path": str(fin_repo.resolve()),
+                        "default_scope": "mount:finance",
+                    },
+                    "legal": {
+                        "backend": "sqlite_local",
+                        "db_dir": ".cns-local/legal_silo",
+                        "default_scope": "mount:legal",
+                    },
+                }
+            },
+            "streams": [
+                {
+                    "id": "public_roadmap",
+                    "kind": "epics_dir",
+                    "path": "specs",
+                    "visibility": "public",
+                }
+            ],
+        }
+        _silo_write(repo / "cns" / "cns_repo_config.yaml", yaml.safe_dump(repo_cfg, sort_keys=False))
+
+        # Silo 1: public (git_plain)
+        pub_ep = repo / "specs" / "EPIC_001_PUB"
+        _silo_write(pub_ep / "_cns" / "EPIC.md", _epic_md("EPIC_001_PUB", "Public Roadmap", {"visibility": "public"}))
+        _silo_write(pub_ep / "_cns" / "STATE.md", "# State\n\nActive public roadmap.\n")
+        _silo_write(
+            pub_ep / "_cns" / "work" / "P1-ROADMAP.md",
+            _card_md("P1-ROADMAP", "Public Roadmap Card", tok_pub, visibility="public"),
+        )
+        _silo_write(
+            pub_ep / "_cns" / "DECISIONS.md",
+            _dec_md("D-20261220-101", "Public Decision", tok_pub),
+        )
+
+        # Silo 2: local_private (git_plain) + tags:[crm] on public path
+        prv_ep = repo / "internal" / "private" / "EPIC_002_PRV"
+        _silo_write(prv_ep / "_cns" / "EPIC.md", _epic_md("EPIC_002_PRV", "Founder Private", {"visibility": "local_private"}))
+        _silo_write(
+            prv_ep / "_cns" / "work" / "PR1-FOUNDER.md",
+            _card_md("PR1-FOUNDER", "Founder Private Card", tok_lp, visibility="local_private"),
+        )
+        _silo_write(
+            pub_ep / "_cns" / "work" / "P2-CRM.md",
+            _card_md("P2-CRM", "Public Path CRM Card", tok_pub_crm, tags=["crm"]),
+        )
+        # Same-card conflict trap: isolated scope_id + local_private: true on git_plain
+        _silo_write(
+            pub_ep / "_cns" / "work" / "SC1-CONFLICT.md",
+            _card_md(
+                "SC1-CONFLICT",
+                "Same-Card Conflict Trap",
+                tok_same_conflict,
+                scope_id="mount:finance",
+                local_private=True,
+            ),
+        )
+        _clean_git(
+            repo,
+            "add",
+            "cns/cns_repo_config.yaml",
+            "specs/EPIC_001_PUB/_cns/EPIC.md",
+            "specs/EPIC_001_PUB/_cns/STATE.md",
+            "specs/EPIC_001_PUB/_cns/work/P1-ROADMAP.md",
+            "specs/EPIC_001_PUB/_cns/DECISIONS.md",
+        )
+        _clean_git(repo, "commit", "-m", "seed public silo")
+
+        # Silo 3: mount:finance (companion_git) + deferred tags:[crm] + conflict trap
+        fin_ep = fin_repo / "specs" / "EPIC_003_FIN"
+        _silo_write(fin_ep / "_cns" / "EPIC.md", _epic_md("EPIC_003_FIN", "Finance Model", {"scope_id": "mount:finance"}))
+        _silo_write(
+            fin_ep / "_cns" / "work" / "F1-BUDGET.md",
+            _card_md("F1-BUDGET", "Finance Budget Card", tok_fin, scope_id="mount:finance"),
+        )
+        _silo_write(
+            fin_ep / "_cns" / "work" / "F2-CRM.md",
+            _card_md("F2-CRM", "Finance CRM Card", tok_fin_crm, tags=["crm"], scope_id="mount:finance"),
+        )
+        _silo_write(
+            fin_ep / "_cns" / "work" / "F3-CONFLICT.md",
+            _card_md("F3-CONFLICT", "Conflict Trap Card", tok_conflict, local_private=True),
+        )
+        _clean_git(fin_repo, "add", "specs/EPIC_003_FIN")
+        _clean_git(fin_repo, "commit", "-m", "seed finance companion silo")
+
+        # Silo 4: mount:legal (sqlite_local)
+        reg = cs.StoreRegistry.for_repo(repo)
+        if reg.list_mounts() != ("default", "finance", "legal"):
+            return False, f"unexpected mounts: {reg.list_mounts()!r}"
+        gp = reg.get_provider("default")
+        fin = reg.get_provider("finance")
+        leg = reg.get_provider("legal")
+        if not (
+            isinstance(gp, cns_storage_git.GitPlainStore)
+            and isinstance(fin, cns_storage_companion_git.CompanionGitStore)
+            and isinstance(leg, cns_storage_sqlite.SqliteLocalStore)
+        ):
+            return False, "unexpected provider backend types in StoreRegistry"
+
+        leg_epic_ref = cs.ObjRef("sqlite_local", "legal", "specs/EPIC_004_LEG/_cns/EPIC.md")
+        leg_card_ref = cs.ObjRef("sqlite_local", "legal", "specs/EPIC_004_LEG/_cns/work/L1-NDA.md")
+        leg.write_cas(
+            leg_epic_ref,
+            _epic_md("EPIC_004_LEG", "Legal NDA Vault", {"scope_id": "mount:legal"}),
+            expected_version=cs.CREATE_IF_ABSENT,
+            scope_id="mount:legal",
+        )
+        leg.write_cas(
+            leg_card_ref,
+            _card_md("L1-NDA", "Legal NDA Card", tok_leg, scope_id="mount:legal"),
+            expected_version=cs.CREATE_IF_ABSENT,
+            scope_id="mount:legal",
+        )
+
+        # Verify 0 git subprocesses during sqlite_local read/write/list
+        git_calls: list[Any] = []
+        orig_run = subprocess.run
+        orig_popen = subprocess.Popen
+
+        def _is_git_cmd(cmd: Any) -> bool:
+            if isinstance(cmd, (list, tuple)) and cmd:
+                return Path(str(cmd[0])).name == "git"
+            if isinstance(cmd, str):
+                s = cmd.strip()
+                return s == "git" or s.startswith("git ")
+            return False
+
+        def _guard_run(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+            if _is_git_cmd(cmd):
+                git_calls.append(("run", cmd))
+                raise AssertionError(f"git subprocess spawned on sqlite_local: {cmd!r}")
+            return orig_run(cmd, *args, **kwargs)
+
+        def _guard_popen(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+            if _is_git_cmd(cmd):
+                git_calls.append(("Popen", cmd))
+                raise AssertionError(f"git subprocess spawned on sqlite_local: {cmd!r}")
+            return orig_popen(cmd, *args, **kwargs)
+
+        v_legal = cs.ViewerContext.create(viewer_id="v_legal", visible=viewer_specs["v_legal"][0])
+        subprocess.run = _guard_run  # type: ignore[assignment]
+        subprocess.Popen = _guard_popen  # type: ignore[assignment]
+        try:
+            if tok_leg not in cs.unwrap_readable(leg.read(leg_card_ref, viewer=v_legal)).as_text():
+                return False, "sqlite_local legal card read failed"
+            nogit_ref = cs.ObjRef("sqlite_local", "legal", "specs/EPIC_004_LEG/artifacts/nogit.md")
+            leg.write_cas(nogit_ref, "nogit ok", expected_version=cs.CREATE_IF_ABSENT, scope_id="mount:legal")
+            if "nogit ok" not in cs.unwrap_readable(leg.read(nogit_ref, viewer=v_legal)).as_text():
+                return False, "sqlite_local write/read round-trip failed"
+            if len(leg.list_refs("specs/EPIC_004_LEG", viewer=v_legal, recursive=True)) < 3:
+                return False, "sqlite_local list_refs returned fewer than 3 artifacts"
+        finally:
+            subprocess.run = orig_run  # type: ignore[assignment]
+            subprocess.Popen = orig_popen  # type: ignore[assignment]
+        if git_calls:
+            return False, f"unexpected git subprocesses on sqlite_local: {git_calls!r}"
+        if not (legal_db_dir / "state.sqlite").is_file():
+            return False, "expected sqlite_local state.sqlite on disk"
+
+        # 1. StoreRegistry + SPI checks across all 6 viewers (incl. conflict trap)
+        spi_checks = (
+            ("public", gp, cs.ObjRef("git_plain", "default", "specs/EPIC_001_PUB/_cns/work/P1-ROADMAP.md"), tok_pub),
+            ("local_private", gp, cs.ObjRef("git_plain", "default", "internal/private/EPIC_002_PRV/_cns/work/PR1-FOUNDER.md"), tok_lp),
+            ("local_private", gp, cs.ObjRef("git_plain", "default", "specs/EPIC_001_PUB/_cns/work/P2-CRM.md"), tok_pub_crm),
+            ("finance", fin, cs.ObjRef("companion_git", "finance", "specs/EPIC_003_FIN/_cns/work/F1-BUDGET.md"), tok_fin),
+            ("finance", fin, cs.ObjRef("companion_git", "finance", "specs/EPIC_003_FIN/_cns/work/F2-CRM.md"), tok_fin_crm),
+            ("conflict", fin, cs.ObjRef("companion_git", "finance", "specs/EPIC_003_FIN/_cns/work/F3-CONFLICT.md"), tok_conflict),
+            ("conflict", gp, cs.ObjRef("git_plain", "default", "specs/EPIC_001_PUB/_cns/work/SC1-CONFLICT.md"), tok_same_conflict),
+            ("legal", leg, leg_card_ref, tok_leg),
+        )
+        viewers = {
+            name: cs.ViewerContext.create(viewer_id=name, visible=scopes)
+            for name, (scopes, _) in viewer_specs.items()
+        }
+        for vname, viewer in viewers.items():
+            allowed = viewer_specs[vname][1]
+            for grp, provider, ref, tok in spi_checks:
+                res = provider.read(ref, viewer=viewer)
+                if grp in allowed:
+                    if not isinstance(res, cs.Readable) or tok not in res.as_text():
+                        return False, f"SPI {vname} missing {tok} ({type(res).__name__})"
+                else:
+                    if isinstance(res, cs.Readable):
+                        return False, f"SPI {vname} LEAKED {tok}"
+                    if grp == "conflict" and (not isinstance(res, cs.Locked) or res.reason != "scope_conflict"):
+                        return False, f"SPI {vname} conflict trap expected Locked(scope_conflict), got {res!r}"
+
+        # 2. Recall Shards (sync_mounts_to_recall_shards + query_visible_shards)
+        shards_mod = cns_recall._load_recall_shards_module()
+        shard_provider = shards_mod.SqliteRecallShardProvider(
+            repo, shard_dir=repo / ".cns-local" / "sim_recall_shards"
+        )
+        sync_rep = cns_recall.sync_mounts_to_recall_shards(
+            reg,
+            shard_provider,
+            viewer=viewers["v_super"],
+            prefixes_by_mount={"default": "specs", "finance": "specs", "legal": "specs"},
+        )
+        if set(sync_rep.get("mounts_synced") or ()) != {"default", "finance", "legal"}:
+            return False, f"recall shard sync missed mounts: {sync_rep!r}"
+
+        pos_shards = (
+            ("public", tok_pub, "P1-ROADMAP.md", "public"),
+            ("local_private", tok_pub_crm, "P2-CRM.md", "local_private"),
+            ("finance", tok_fin, "F1-BUDGET.md", "mount:finance"),
+            ("finance", tok_fin_crm, "F2-CRM.md", "mount:finance"),
+            ("legal", tok_leg, "L1-NDA.md", "mount:legal"),
+        )
+        for vname, viewer in viewers.items():
+            allowed = viewer_specs[vname][1]
+            for grp, toks in all_tokens.items():
+                for tok in toks:
+                    hits = (shards_mod.query_visible_shards(shard_provider, viewer, tok, top_k=10)).get("results") or []
+                    if grp not in allowed and hits:
+                        return False, f"recall_shards {vname} LEAKED {grp}/{tok}: {len(hits)} hits"
+            for grp, tok, suffix, exp_scope in pos_shards:
+                if grp in allowed:
+                    hits = (shards_mod.query_visible_shards(shard_provider, viewer, tok, top_k=10)).get("results") or []
+                    matched = [h for h in hits if str(h.get("rel_path") or "").endswith(suffix)]
+                    if not matched or matched[0].get("scope_id") != exp_scope:
+                        return False, f"recall_shards {vname} wrong/missing {suffix} (exp {exp_scope}, got {matched!r})"
+
+        # 3. Snapshot (streams.collect_repo_snapshot) across all 6 viewers
+        for vname, viewer in viewers.items():
+            snap = streams_mod.collect_repo_snapshot(repo, viewer=viewer, include_post_upgrade_notice=False)
+            blob = json.dumps(snap, default=str)
+            leaked = [t for t in _forbidden_for(vname) if t in blob]
+            if leaked:
+                return False, f"snapshot {vname} LEAKED {leaked}"
+            if "P1-ROADMAP" not in blob:
+                return False, f"snapshot {vname} missing P1-ROADMAP"
+
+        # 4. Dashboard HTTP (/api/state, /api/doc) across all 6 viewers
+        doc_targets = (
+            ("public", "specs/EPIC_001_PUB/_cns/work/P1-ROADMAP.md", tok_pub),
+            ("local_private", "internal/private/EPIC_002_PRV/_cns/work/PR1-FOUNDER.md", tok_lp),
+            ("local_private", "specs/EPIC_001_PUB/_cns/work/P2-CRM.md", tok_pub_crm),
+            ("finance", "specs/EPIC_003_FIN/_cns/work/F1-BUDGET.md", tok_fin),
+            ("conflict", "specs/EPIC_003_FIN/_cns/work/F3-CONFLICT.md", tok_conflict),
+            ("conflict", "specs/EPIC_001_PUB/_cns/work/SC1-CONFLICT.md", tok_same_conflict),
+            ("legal", "specs/EPIC_004_LEG/_cns/work/L1-NDA.md", tok_leg),
+        )
+        for vname, viewer in viewers.items():
+            allowed = viewer_specs[vname][1]
+            srv = cns_site.create_live_server(repo, port=0, viewer=viewer)
+            try:
+                st, body = _invoke_get(srv, "/api/state")
+                if st != 200 or "P1-ROADMAP" not in body:
+                    return False, f"HTTP /api/state {vname} bad status/content: {st}"
+                leaked = [t for t in _forbidden_for(vname) if t in body]
+                if leaked:
+                    return False, f"HTTP /api/state {vname} LEAKED {leaked}"
+                for grp, rel_path, tok in doc_targets:
+                    st_d, body_d = _invoke_get(srv, f"/api/doc?path={rel_path}")
+                    if grp in allowed and grp in ("public", "local_private"):
+                        if st_d != 200 or tok not in body_d:
+                            return False, f"HTTP /api/doc {vname} expected 200+{tok}, got {st_d}"
+                    elif grp not in allowed:
+                        if st_d == 200 or tok in body_d:
+                            return False, f"HTTP /api/doc {vname} LEAKED {grp}/{tok} (status={st_d})"
+            finally:
+                srv.server_close()
+
+        # 5. MCP (cns_overview, cns_ready, cns_card_read, cns_recall_related) across all 6 viewers
+        card_reads = (
+            ("public", "EPIC_001_PUB", "P1-ROADMAP", tok_pub),
+            ("local_private", "EPIC_001_PUB", "P2-CRM", tok_pub_crm),
+            ("local_private", "EPIC_002_PRV", "PR1-FOUNDER", tok_lp),
+            ("finance", "EPIC_003_FIN", "F1-BUDGET", tok_fin),
+            ("conflict", "EPIC_003_FIN", "F3-CONFLICT", tok_conflict),
+            ("conflict", "EPIC_001_PUB", "SC1-CONFLICT", tok_same_conflict),
+            ("legal", "EPIC_004_LEG", "L1-NDA", tok_leg),
+        )
+        for vname, viewer in viewers.items():
+            allowed = viewer_specs[vname][1]
+            server = cns_mcp.CnsMcpServer(repo, profile="full", viewer=viewer)
+            for tool, args in (
+                ("cns_overview", {}),
+                ("cns_ready", {}),
+                ("cns_recall_related", {"query": "SIM_TOK"}),
+            ):
+                resp = _mcp_call(server, tool, args)
+                blob = json.dumps(resp, ensure_ascii=False)
+                if "error" in resp or (resp.get("result") or {}).get("isError"):
+                    return False, f"MCP {tool} {vname} failed: {blob[:200]}"
+                leaked = [t for t in _forbidden_for(vname) if t in blob]
+                if leaked:
+                    return False, f"MCP {tool} {vname} LEAKED {leaked}"
+                if tool == "cns_ready" and "P1-ROADMAP" not in blob:
+                    return False, f"MCP cns_ready {vname} missing P1-ROADMAP"
+            for grp, epic_id, card_id, tok in card_reads:
+                resp = _mcp_call(server, "cns_card_read", {"epic": epic_id, "card_id": card_id})
+                blob = json.dumps(resp, ensure_ascii=False)
+                is_err = bool("error" in resp or (resp.get("result") or {}).get("isError"))
+                if grp in allowed and grp in ("public", "local_private"):
+                    if is_err or tok not in blob:
+                        return False, f"MCP cns_card_read {vname} missing {tok}"
+                elif grp not in allowed:
+                    if not is_err or tok in blob:
+                        return False, f"MCP cns_card_read {vname} LEAKED {grp}/{tok}"
+
+        return (
+            True,
+            "4 silos isolated (git_plain+companion_git+sqlite_local 0-git+2 scope_conflict traps); "
+            "SPI/shards/snapshot/HTTP/MCP verified across 6 viewers (0 leaks)",
+        )
+    finally:
+        cns_storage_git.clear_git_plain_store_cache()
+        if had_cns_home and old_cns_home is not None:
+            os.environ["CNS_GLOBAL_HOME"] = old_cns_home
+        else:
+            os.environ.pop("CNS_GLOBAL_HOME", None)
+        if had_cns_settings and old_cns_settings is not None:
+            os.environ["CNS_GLOBAL_SETTINGS_PATH"] = old_cns_settings
+        else:
+            os.environ.pop("CNS_GLOBAL_SETTINGS_PATH", None)
+
+
 def run_sim_lab(
     *,
     python_executable: str | None = None,
@@ -1881,16 +2467,18 @@ def run_sim_lab(
 ) -> dict[str, Any]:
     """Run real-process EOS Sim-Lab scenarios with $0.00 AI token cost.
 
-    ``suite="core"`` (default) executes the 6 canonical scenarios.
-    ``suite="extended"`` or ``suite="all"`` runs the 6 core scenarios plus
-    6 extended v1.9.1 multi-agent/worktree/governance/lifecycle scenarios (12 total).
+    ``suite="core"`` (default) executes the 7 canonical scenarios (incl. 4-silo substrate isolation).
+    ``suite="extended"`` or ``suite="all"`` runs the 7 core scenarios plus
+    6 extended v1.9.1 multi-agent/worktree/governance/lifecycle scenarios (13 total).
+    ``suite="multi_silo"`` runs only ``multi_silo_substrate_isolation`` (1 scenario).
     """
     clean_suite = str(suite or "core").strip().lower()
-    if clean_suite not in ("core", "extended", "all"):
+    if clean_suite not in ("core", "extended", "all", "multi_silo"):
         raise SimLabError(
-            f"Invalid Sim-Lab suite {suite!r}; expected one of: core, extended, all"
+            f"Invalid Sim-Lab suite {suite!r}; expected one of: core, extended, all, multi_silo"
         )
     include_extended = clean_suite in ("extended", "all")
+    only_multi_silo = clean_suite == "multi_silo"
 
     py_exe = str(python_executable or sys.executable)
     t_total_start = time.monotonic()
@@ -1912,97 +2500,115 @@ def run_sim_lab(
 
     try:
         os.environ["HOME"] = str(sim_home)
-        repo_dir, ep_dir, base_sha = _setup_sim_repo(tmp_root, sim_home)
+        if only_multi_silo:
+            plan = [
+                (
+                    "multi_silo_substrate_isolation",
+                    "4-Silo Substrate Isolation (git_plain + companion_git + sqlite_local + conflict trap)",
+                    lambda: _scenario_multi_silo_substrate_isolation(
+                        tmp_root, sim_home=sim_home
+                    ),
+                ),
+            ]
+        else:
+            repo_dir, ep_dir, base_sha = _setup_sim_repo(tmp_root, sim_home)
 
-        plan = [
-            (
-                "claim_contention",
-                "Multi-Agent Claim Contention (flock + claim_epoch)",
-                lambda: _scenario_claim_contention(
-                    tmp_root, repo_dir, ep_dir, py_exe=py_exe, sim_home=sim_home
+            plan = [
+                (
+                    "claim_contention",
+                    "Multi-Agent Claim Contention (flock + claim_epoch)",
+                    lambda: _scenario_claim_contention(
+                        tmp_root, repo_dir, ep_dir, py_exe=py_exe, sim_home=sim_home
+                    ),
                 ),
-            ),
-            (
-                "rewind_negative_memory",
-                "Worktree Rewind & Negative Memory",
-                lambda: _scenario_rewind_negative_memory(
-                    repo_dir, ep_dir, py_exe=py_exe
+                (
+                    "rewind_negative_memory",
+                    "Worktree Rewind & Negative Memory",
+                    lambda: _scenario_rewind_negative_memory(
+                        repo_dir, ep_dir, py_exe=py_exe
+                    ),
                 ),
-            ),
-            (
-                "board_pause_and_budget",
-                "Board Pause & Card Budget Thresholds",
-                lambda: _scenario_board_pause_and_budget(repo_dir, ep_dir),
-            ),
-            (
-                "pr_proof_scope_creep",
-                "PR Proof Gate & Scope-Creep Refusal",
-                lambda: _scenario_pr_proof_scope_creep(
-                    repo_dir, ep_dir, py_exe=py_exe
+                (
+                    "board_pause_and_budget",
+                    "Board Pause & Card Budget Thresholds",
+                    lambda: _scenario_board_pause_and_budget(repo_dir, ep_dir),
                 ),
-            ),
-            (
-                "recall_triggers_and_bakeoff",
-                "Hybrid Recall, wake_on Triggers & Bake-Off SVG",
-                lambda: _scenario_recall_triggers_and_bakeoff(
-                    repo_dir, ep_dir, base_sha=base_sha
+                (
+                    "pr_proof_scope_creep",
+                    "PR Proof Gate & Scope-Creep Refusal",
+                    lambda: _scenario_pr_proof_scope_creep(
+                        repo_dir, ep_dir, py_exe=py_exe
+                    ),
                 ),
-            ),
-            (
-                "autopilot_safety_cycle",
-                "Autopilot Kernel, Reflex, Skills & <=5s Kill-Switch",
-                lambda: _scenario_autopilot_safety_cycle(
-                    repo_dir, py_exe=py_exe
+                (
+                    "recall_triggers_and_bakeoff",
+                    "Hybrid Recall, wake_on Triggers & Bake-Off SVG",
+                    lambda: _scenario_recall_triggers_and_bakeoff(
+                        repo_dir, ep_dir, base_sha=base_sha
+                    ),
                 ),
-            ),
-        ]
-        if include_extended:
-            plan.extend(
-                [
-                    (
-                        "worktree_collision_12_agents",
-                        "12-Agent Linked Worktree owns_paths Collision",
-                        lambda: _scenario_worktree_collision_12_agents(
-                            tmp_root, py_exe=py_exe, sim_home=sim_home
-                        ),
+                (
+                    "autopilot_safety_cycle",
+                    "Autopilot Kernel, Reflex, Skills & <=5s Kill-Switch",
+                    lambda: _scenario_autopilot_safety_cycle(
+                        repo_dir, py_exe=py_exe
                     ),
-                    (
-                        "fork_and_decision_rollback_saga",
-                        "/fork Session Collision & 6-Step Decision Rollback Saga",
-                        lambda: _scenario_fork_and_decision_rollback_saga(
-                            tmp_root, py_exe=py_exe, sim_home=sim_home
-                        ),
+                ),
+                (
+                    "multi_silo_substrate_isolation",
+                    "4-Silo Substrate Isolation (git_plain + companion_git + sqlite_local + conflict trap)",
+                    lambda: _scenario_multi_silo_substrate_isolation(
+                        tmp_root, sim_home=sim_home
                     ),
-                    (
-                        "inbox_quarantine_and_triage",
-                        "#1 Inbox Quarantine, Fencing & Triage Promote",
-                        lambda: _scenario_inbox_quarantine_and_triage(
-                            tmp_root, sim_home=sim_home
+                ),
+            ]
+            if include_extended:
+                plan.extend(
+                    [
+                        (
+                            "worktree_collision_12_agents",
+                            "12-Agent Linked Worktree owns_paths Collision",
+                            lambda: _scenario_worktree_collision_12_agents(
+                                tmp_root, py_exe=py_exe, sim_home=sim_home
+                            ),
                         ),
-                    ),
-                    (
-                        "control_loop_five_topologies",
-                        "5 Control-Loop Topologies & Cyclic Deadlock Halt",
-                        lambda: _scenario_control_loop_five_topologies(
-                            tmp_root, sim_home=sim_home
+                        (
+                            "fork_and_decision_rollback_saga",
+                            "/fork Session Collision & 6-Step Decision Rollback Saga",
+                            lambda: _scenario_fork_and_decision_rollback_saga(
+                                tmp_root, py_exe=py_exe, sim_home=sim_home
+                            ),
                         ),
-                    ),
-                    (
-                        "human_wait_and_preflight",
-                        "wait-human Dependency/Reclaim Exemption & Capability Preflight",
-                        lambda: _scenario_human_wait_and_preflight(
-                            tmp_root, sim_home=sim_home
+                        (
+                            "inbox_quarantine_and_triage",
+                            "#1 Inbox Quarantine, Fencing & Triage Promote",
+                            lambda: _scenario_inbox_quarantine_and_triage(
+                                tmp_root, sim_home=sim_home
+                            ),
                         ),
-                    ),
-                    (
-                        "archive_trash_and_email_cos",
-                        "Archive/Trash Human Purge & Owner Email-to-CoS",
-                        lambda: _scenario_archive_trash_and_email_cos(
-                            tmp_root, sim_home=sim_home
+                        (
+                            "control_loop_five_topologies",
+                            "5 Control-Loop Topologies & Cyclic Deadlock Halt",
+                            lambda: _scenario_control_loop_five_topologies(
+                                tmp_root, sim_home=sim_home
+                            ),
                         ),
-                    ),
-                ]
-            )
+                        (
+                            "human_wait_and_preflight",
+                            "wait-human Dependency/Reclaim Exemption & Capability Preflight",
+                            lambda: _scenario_human_wait_and_preflight(
+                                tmp_root, sim_home=sim_home
+                            ),
+                        ),
+                        (
+                            "archive_trash_and_email_cos",
+                            "Archive/Trash Human Purge & Owner Email-to-CoS",
+                            lambda: _scenario_archive_trash_and_email_cos(
+                                tmp_root, sim_home=sim_home
+                            ),
+                        ),
+                    ]
+                )
 
         for sc_id, sc_name, fn in plan:
             t0 = time.monotonic()
@@ -2033,9 +2639,17 @@ def run_sim_lab(
     total_elapsed = round(max(0.0, time.monotonic() - t_total_start), 3)
     passed_count = sum(1 for item in scenarios_out if item["passed"])
     total_count = len(scenarios_out)
-    expected_count = 12 if include_extended else 6
+    if only_multi_silo:
+        expected_count = 1
+        suite_label = "multi_silo"
+    elif include_extended:
+        expected_count = 13
+        suite_label = "extended"
+    else:
+        expected_count = 7
+        suite_label = "core"
     result: dict[str, Any] = {
-        "suite": "extended" if include_extended else "core",
+        "suite": suite_label,
         "all_passed": passed_count == total_count and total_count == expected_count,
         "passed_count": passed_count,
         "total_count": total_count,
@@ -2188,8 +2802,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--suite",
         default="core",
-        choices=("core", "extended", "all"),
-        help="Scenario suite to run: core (6 scenarios, default) or extended/all (12 scenarios).",
+        choices=("core", "extended", "all", "multi_silo"),
+        help="Scenario suite to run: core (7 scenarios, default), extended/all (13 scenarios), or multi_silo (1 scenario).",
     )
     parser.add_argument(
         "--emit-template",

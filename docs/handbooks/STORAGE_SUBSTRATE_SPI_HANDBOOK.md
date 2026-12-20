@@ -141,6 +141,9 @@ cns verify-repo --strict
 
 # Run preflight coherence check with explicit scope filtering
 cns preflight --scopes public --json
+
+# Run the built-in $0 4-silo substrate isolation Sim-Lab scenario standalone (1/1)
+cns sim-lab --suite multi_silo --json
 ```
 
 [↑ Back to Top](#table-of-contents)

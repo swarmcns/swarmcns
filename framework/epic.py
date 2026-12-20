@@ -23212,7 +23212,7 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     bo_run.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
     sim_p = sub.add_parser("sim-lab", help="run the $0 real-process Sim-Lab scenarios or emit a portable CI template")
-    sim_p.add_argument("--suite", default="core", choices=("core", "extended", "all"), help="scenario suite: core (6 scenarios) or extended/all (12 scenarios)")
+    sim_p.add_argument("--suite", default="core", choices=("core", "extended", "all", "multi_silo"), help="scenario suite: core (7 scenarios), extended/all (13 scenarios), or multi_silo (1 scenario)")
     sim_p.add_argument("--emit-template", dest="emit_template", type=Path, default=None, help="write a portable $0 Sim-Lab template into <dir>")
     sim_p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 

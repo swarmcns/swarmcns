@@ -26,6 +26,7 @@ EXPECTED_SCENARIO_IDS = [
     "pr_proof_scope_creep",
     "recall_triggers_and_bakeoff",
     "autopilot_safety_cycle",
+    "multi_silo_substrate_isolation",
 ]
 
 
@@ -34,17 +35,24 @@ def test_run_sim_lab_all_five_scenarios_pass_and_cleanup() -> None:
     before_dirs = {
         p.name for p in tmp_base.glob("eos-sim-lab-*") if p.is_dir()
     }
+    before_cns_dirs = {
+        p.name for p in tmp_base.glob("cns-sim-lab-*") if p.is_dir()
+    }
 
     res = cns_sim.run_sim_lab(python_executable=sys.executable)
 
     after_dirs = {
         p.name for p in tmp_base.glob("eos-sim-lab-*") if p.is_dir()
     }
+    after_cns_dirs = {
+        p.name for p in tmp_base.glob("cns-sim-lab-*") if p.is_dir()
+    }
     assert after_dirs - before_dirs == set()
+    assert after_cns_dirs - before_cns_dirs == set()
 
     assert res["all_passed"] is True, res
-    assert res["passed_count"] == 6
-    assert res["total_count"] == 6
+    assert res["passed_count"] == 7
+    assert res["total_count"] == 7
     assert res["token_cost_usd"] == 0.0
     assert res["elapsed_seconds"] < 30.0  # generous upper bound for slow CI VMs
     assert [sc["id"] for sc in res["scenarios"]] == EXPECTED_SCENARIO_IDS
@@ -54,7 +62,7 @@ def test_run_sim_lab_all_five_scenarios_pass_and_cleanup() -> None:
         assert sc["elapsed_seconds"] >= 0.0
 
     report = cns_sim.format_sim_lab_report(res)
-    assert "PASS (6/6 scenarios" in report
+    assert "PASS (7/7 scenarios" in report
     for sid in EXPECTED_SCENARIO_IDS:
         assert f"`{sid}`" in report
 
@@ -78,7 +86,24 @@ def test_emit_sim_template_and_security_guards(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
     assert payload["all_passed"] is True
-    assert payload["passed_count"] == 6
+    assert payload["passed_count"] == 7
+
+    # Also verify standalone --suite multi_silo runs just the 4-silo scenario
+    proc_ms = subprocess.run(
+        [sys.executable, str(tpl_dir / "run_sim.py"), "--suite", "multi_silo", "--json"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert proc_ms.returncode == 0, proc_ms.stderr
+    ms_payload = json.loads(proc_ms.stdout)
+    assert ms_payload["suite"] == "multi_silo"
+    assert ms_payload["all_passed"] is True
+    assert ms_payload["passed_count"] == 1
+    assert ms_payload["total_count"] == 1
+    assert [sc["id"] for sc in ms_payload["scenarios"]] == ["multi_silo_substrate_isolation"]
 
     # Refuses to clobber existing non-empty files
     with pytest.raises(cns_sim.SimLabError, match="clobber"):
@@ -110,7 +135,7 @@ def test_scripts_eos_bench_sim_cli_json_and_emit(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
     assert payload["all_passed"] is True
-    assert payload["passed_count"] == 6
+    assert payload["passed_count"] == 7
     assert payload["token_cost_usd"] == 0.0
 
     # Also verify --emit-template CLI mode
@@ -142,7 +167,7 @@ def test_examples_sim_lab_runner_cli() -> None:
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
     assert payload["all_passed"] is True
-    assert payload["passed_count"] == 6
+    assert payload["passed_count"] == 7
 
 
 def test_wheel_layout_eos_sim_works_without_repo_checkout(tmp_path: Path) -> None:
@@ -180,5 +205,5 @@ def test_wheel_layout_eos_sim_works_without_repo_checkout(tmp_path: Path) -> Non
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
     assert payload["all_passed"] is True
-    assert payload["passed_count"] == 6
+    assert payload["passed_count"] == 7
     assert payload["token_cost_usd"] == 0.0
