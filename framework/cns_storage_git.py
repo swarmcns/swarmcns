@@ -760,7 +760,16 @@ class GitPlainStore:
             norm_key = key.replace("\\", "/").strip("/")
             if not norm_key or any(seg in ("", ".", "..") for seg in norm_key.split("/")):
                 raise StorageError(f"Invalid key in scope sidecar {rel_path}: {key!r}")
-            norm_val = normalize_scope_id(val)
+            if not isinstance(val, str) or not val.strip():
+                raise StorageError(
+                    f"Invalid scope value in scope sidecar {rel_path} for {key!r}: {val!r}"
+                )
+            val_low = val.strip().lower()
+            if not is_valid_scope_id(val_low):
+                raise StorageError(
+                    f"Invalid scope value in scope sidecar {rel_path} for {key!r}: {val!r}"
+                )
+            norm_val = val_low
             prev = loaded.get(norm_key)
             loaded[norm_key] = (
                 _clamp_boundary_scope(prev, norm_val) if prev is not None else norm_val
@@ -1107,7 +1116,7 @@ class GitPlainStore:
             if raw_vis is None:
                 raw_vis = entry.get("visibility")
             vis_str = str(raw_vis or "").strip().lower() if raw_vis is not True else "private"
-            is_priv = bool(entry.get("private", False)) or _cns_priv._has_explicit_local_private_flag(entry)
+            is_priv = _cns_priv._has_explicit_local_private_flag(entry)
             raw_scope = str(entry.get("scope_id") or "").strip()
             sc: str | None = None
             if vis_str in ("private", "local_private", "true", "yes", "1"):

@@ -1160,7 +1160,14 @@ def compute_provenance_coverage(
                     if not norm_k or any(seg in ("", ".", "..") for seg in norm_k.split("/")):
                         sidecar_ok = False
                         break
-                    norm_v = _norm_scope_preserving_conflict(v, _cs_git_sc)
+                    if not isinstance(v, str) or not v.strip():
+                        sidecar_ok = False
+                        break
+                    v_low = v.strip().lower()
+                    if not _cs_git_sc.is_valid_scope_id(v_low):
+                        sidecar_ok = False
+                        break
+                    norm_v = v_low
                     prev = merged_sc.get(norm_k)
                     merged_sc[norm_k] = (
                         _cs_git_sc._clamp_boundary_scope(prev, norm_v) if prev else norm_v
