@@ -1029,7 +1029,11 @@ def _resolve_epic_scope_id(
         ep_scope = _narrow_boundary_scope_id(ep_scope, cs.SCOPE_LOCAL_PRIVATE, cs)
         owning = None
     if owning is not None:
-        if bool(owning.get("private", False)) or str(owning.get("kind") or "").strip().lower() == "triage_inbox":
+        if (
+            bool(owning.get("private", False))
+            or cns_privacy._has_explicit_local_private_flag(owning)
+            or str(owning.get("kind") or "").strip().lower() == "triage_inbox"
+        ):
             ep_scope = _narrow_boundary_scope_id(ep_scope, cs.SCOPE_LOCAL_PRIVATE, cs)
         raw_st_sc = str(owning.get("scope_id") or "").strip()
         if raw_st_sc:
@@ -1163,7 +1167,11 @@ def _collect_scope_visibility_index(root: Path, eff_viewer: Any) -> dict[str, An
             if not isinstance(st, dict):
                 continue
             st_scope = cs.SCOPE_PUBLIC
-            if bool(st.get("private")) or str(st.get("kind") or "").strip().lower() == "triage_inbox":
+            if (
+                bool(st.get("private"))
+                or cns_privacy._has_explicit_local_private_flag(st)
+                or str(st.get("kind") or "").strip().lower() == "triage_inbox"
+            ):
                 st_scope = cs.SCOPE_LOCAL_PRIVATE
             raw_sc = str(st.get("scope_id") or "").strip()
             if raw_sc:
@@ -1359,7 +1367,11 @@ def _collect_private_scope(root: Path) -> tuple[set[str], list[str]]:
         for st in configured_streams:
             if not isinstance(st, dict):
                 continue
-            is_priv = bool(st.get("private")) or str(st.get("kind") or "").strip().lower() == "triage_inbox"
+            is_priv = (
+                bool(st.get("private"))
+                or cns_privacy._has_explicit_local_private_flag(st)
+                or str(st.get("kind") or "").strip().lower() == "triage_inbox"
+            )
             if not is_priv:
                 raw_sv = st.get("_normalized_visibility") or st.get("visibility")
                 if raw_sv is not None:

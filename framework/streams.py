@@ -2382,13 +2382,20 @@ def _evidence_candidate_token(raw_ref: Any) -> str | None:
 
 
 def _is_epic_meta_private(epic_meta: Any) -> bool:
-    """Return True if EPIC.md front matter declares ``private: true`` or local-private visibility."""
+    """Return True if EPIC.md front matter declares ``private``/``is_private``/``local_private`` truthy or local-private visibility."""
     if not isinstance(epic_meta, dict):
         return False
-    raw_priv = epic_meta.get("private")
-    if raw_priv is True or str(raw_priv or "").strip().lower() in ("true", "yes", "1"):
+    for key in ("private", "is_private", "local_private"):
+        raw_priv = epic_meta.get(key)
+        if raw_priv is True or (
+            not isinstance(raw_priv, bool)
+            and str(raw_priv or "").strip().lower() in ("true", "yes", "1")
+        ):
+            return True
+    raw_vis = epic_meta.get("visibility")
+    if raw_vis is True:
         return True
-    return str(epic_meta.get("visibility") or "").strip().lower() in ("private", "local_private")
+    return str(raw_vis or "").strip().lower() in ("private", "local_private", "true", "yes", "1")
 
 
 def _card_matches_private_policy(
@@ -2944,7 +2951,11 @@ def collect_private_board_scope(
             s_vis_raw = s_def.get("visibility")
         s_vis = str(s_vis_raw or "").strip().lower() if s_vis_raw is not True else "private"
         s_scope = str(s_def.get("scope_id") or "").strip().lower()
-        s_is_lp = bool(s_def.get("private")) or s_vis in ("private", "local_private")
+        s_is_lp = (
+            bool(s_def.get("private"))
+            or _eos_priv._has_explicit_local_private_flag(s_def)
+            or s_vis in ("private", "local_private")
+        )
         s_eff_scope = _clamp_explicit_meta_scope(
             s_def,
             extra_scope=s_scope or None,
@@ -2984,7 +2995,11 @@ def collect_private_board_scope(
             ps_vis_raw = ps.get("visibility")
         ps_vis = str(ps_vis_raw or "").strip().lower() if ps_vis_raw is not True else "private"
         ps_scope = str(ps.get("scope_id") or "").strip().lower()
-        ps_is_lp = bool(ps.get("private", True)) or ps_vis in ("private", "local_private")
+        ps_is_lp = (
+            bool(ps.get("private", True))
+            or _eos_priv._has_explicit_local_private_flag(ps)
+            or ps_vis in ("private", "local_private")
+        )
         ps_eff_scope = _clamp_explicit_meta_scope(
             ps,
             extra_scope=ps_scope or None,
@@ -3163,7 +3178,11 @@ def collect_private_board_scope(
             ep_st_vis_raw = (ep_owning or {}).get("visibility")
         ep_st_vis = str(ep_st_vis_raw or "").strip().lower() if ep_st_vis_raw is not True else "private"
         ep_st_scope = str((ep_owning or {}).get("scope_id") or "").strip().lower()
-        ep_st_is_lp = bool((ep_owning or {}).get("private")) or ep_st_vis in ("private", "local_private")
+        ep_st_is_lp = (
+            bool((ep_owning or {}).get("private"))
+            or _eos_priv._has_explicit_local_private_flag(ep_owning)
+            or ep_st_vis in ("private", "local_private")
+        )
         ep_st_eff = _clamp_explicit_meta_scope(
             ep_owning,
             extra_scope=ep_st_scope or None,
@@ -5742,7 +5761,7 @@ def _collect_repo_snapshot_impl(
         raw_s_vis = raw_stream.get("visibility")
         if raw_s_vis is None or not str(raw_s_vis).strip():
             raw_s_vis = raw_stream.get("_normalized_visibility")
-        raw_s_priv = bool(raw_stream.get("private", False))
+        raw_s_priv = bool(raw_stream.get("private", False)) or _eos_priv._has_explicit_local_private_flag(raw_stream)
         if raw_s_vis is not None and str(raw_s_vis).strip():
             raw_sv_str = str(raw_s_vis).strip().lower()
             if _eos_priv._is_isolated_visibility(raw_sv_str):
@@ -6870,7 +6889,7 @@ def scan_repo_stale_evidence(
     claimed_epic_dirs: set[Path] = _collect_claimed_epic_dirs(configured_streams, root)
     seen_epic_dirs: set[Path] = set()
     epic_targets: list[tuple[str, Path]] = []
-    epic_stream_vis_map: dict[Path, str] = {}
+    epic_stream_scope_map: dict[Path, str] = {}
     scan_mount_ok, scan_mount_roots = _load_mount_scope_roots(root)
     if not scan_mount_ok:
         return []
@@ -6880,10 +6899,29 @@ def scan_repo_stale_evidence(
     except Exception:  # noqa: BLE001 — fail closed on symlink/corrupt sidecar
         return []
 
+    import cns_storage_git as _cs_git_sc_disc
+
+    def _record_stream_scope(ep_path: Path, st_scope: str) -> None:
+        prev_sc = epic_stream_scope_map.get(ep_path)
+        epic_stream_scope_map[ep_path] = (
+            st_scope if prev_sc is None else _cs_git_sc_disc._clamp_boundary_scope(prev_sc, st_scope)
+        )
+
     for raw_stream in configured_streams:
-        if explicit_exclude_private and bool(raw_stream.get("private", False)):
-            continue
-        raw_sv = str(raw_stream.get("_normalized_visibility") or raw_stream.get("visibility") or "").strip().lower()
+        raw_s_priv = bool(raw_stream.get("private", False)) or _eos_priv._has_explicit_local_private_flag(raw_stream)
+        raw_sv_val = raw_stream.get("_normalized_visibility")
+        if raw_sv_val is None:
+            raw_sv_val = raw_stream.get("visibility")
+        stream_eff_scope = _clamp_explicit_meta_scope(
+            raw_stream,
+            explicit_private=raw_s_priv,
+            cs_git_mod=_cs_git_sc_disc,
+        )
+        if raw_sv_val is not None:
+            stream_eff_scope = _cs_git_sc_disc._clamp_boundary_scope(
+                stream_eff_scope,
+                _clamp_explicit_meta_scope({"visibility": raw_sv_val}, cs_git_mod=_cs_git_sc_disc),
+            )
         title = str(raw_stream.get("title") or raw_stream.get("id") or "Stream")
         sid = str(raw_stream.get("id") or _slugify(title))
         kind = str(raw_stream.get("kind") or "epics_dir")
@@ -6893,11 +6931,11 @@ def scan_repo_stale_evidence(
         if kind == "epics_list":
             for ep_rel in raw_stream.get("paths") or []:
                 ep_dir = (root / str(ep_rel)).resolve()
-                if ep_dir.is_dir() and ep_dir not in seen_epic_dirs:
-                    seen_epic_dirs.add(ep_dir)
-                    epic_targets.append((sid, ep_dir))
-                    if raw_sv:
-                        epic_stream_vis_map[ep_dir] = raw_sv
+                if ep_dir.is_dir():
+                    _record_stream_scope(ep_dir, stream_eff_scope)
+                    if ep_dir not in seen_epic_dirs:
+                        seen_epic_dirs.add(ep_dir)
+                        epic_targets.append((sid, ep_dir))
         elif kind == "epics_dir":
             base_paths = raw_stream.get("paths") or ([rel_path_str] if rel_path_str else [])
             for bp in base_paths:
@@ -6911,21 +6949,21 @@ def scan_repo_stale_evidence(
                     prune_nested_projects=False,
                 ):
                     resolved = ep_dir.resolve()
-                    if resolved in claimed_epic_dirs or resolved in seen_epic_dirs:
+                    if resolved in claimed_epic_dirs:
                         continue
                     if not is_custom_stream and not target_in_custom_storage and _is_custom_stream_storage_path(resolved, root):
                         continue
-                    seen_epic_dirs.add(resolved)
-                    epic_targets.append((sid, resolved))
-                    if raw_sv:
-                        epic_stream_vis_map[resolved] = raw_sv
+                    _record_stream_scope(resolved, stream_eff_scope)
+                    if resolved not in seen_epic_dirs:
+                        seen_epic_dirs.add(resolved)
+                        epic_targets.append((sid, resolved))
         elif kind in ("epic_stream", "cns_epics"):
             target = (root / rel_path_str).resolve() if rel_path_str else root
-            if (cns_config.resolve_epic_meta_dir(target) / "EPIC.md").is_file() and target not in seen_epic_dirs:
-                seen_epic_dirs.add(target)
-                epic_targets.append((sid, target))
-                if raw_sv:
-                    epic_stream_vis_map[target] = raw_sv
+            if (cns_config.resolve_epic_meta_dir(target) / "EPIC.md").is_file():
+                _record_stream_scope(target, stream_eff_scope)
+                if target not in seen_epic_dirs:
+                    seen_epic_dirs.add(target)
+                    epic_targets.append((sid, target))
             elif kind == "cns_epics" and target.is_dir():
                 for ep_dir in _discover_epic_dirs(
                     target,
@@ -6933,11 +6971,10 @@ def scan_repo_stale_evidence(
                     prune_nested_projects=False,
                 ):
                     resolved = ep_dir.resolve()
+                    _record_stream_scope(resolved, stream_eff_scope)
                     if resolved not in seen_epic_dirs:
                         seen_epic_dirs.add(resolved)
                         epic_targets.append((sid, resolved))
-                        if raw_sv:
-                            epic_stream_vis_map[resolved] = raw_sv
 
     # First pass checks card evidence without spawning per-file git subprocesses.
     # If tracked_only=True, batch any missing relative candidates through a single git check-ignore --stdin,
@@ -6953,12 +6990,18 @@ def scan_repo_stale_evidence(
         ep_md = cns_config.resolve_epic_meta_dir(ep_dir) / "EPIC.md"
         ep_is_priv_scan = False
         ep_scope_id_scan = cs.SCOPE_PUBLIC
-        ep_sv_scan = epic_stream_vis_map.get(ep_dir, "")
+        ep_st_floor_scan = epic_stream_scope_map.get(ep_dir)
         ep_floor_scan: str | None = None
+        if ep_st_floor_scan is not None and ep_st_floor_scan != cs.SCOPE_PUBLIC:
+            ep_floor_scan = ep_st_floor_scan
         if scan_mount_roots:
             ep_mnt_floor_scan = _mount_default_scope_for_path(ep_dir, scan_mount_roots, repo_root=root)
             if ep_mnt_floor_scan is not None:
-                ep_floor_scan = ep_mnt_floor_scan
+                ep_floor_scan = (
+                    ep_mnt_floor_scan
+                    if ep_floor_scan is None
+                    else _cs_git_sc._clamp_boundary_scope(ep_floor_scan, ep_mnt_floor_scan)
+                )
         if scan_sidecar_map:
             ep_rel_scan = _rel_display(ep_dir, root).replace("\\", "/").strip("/")
             ep_sc_floor = _sidecar_epic_scope_floor(scan_sidecar_map, ep_rel_scan, _cs_git_sc)
@@ -6986,17 +7029,16 @@ def scan_repo_stale_evidence(
                     continue
                 ep_fm, _ = _split_front_matter(raw_ep_scan)
             ep_is_priv_scan = _is_epic_meta_private(ep_fm) or _eos_priv.is_epic_in_private_stream(
-                root, ep_dir, policy=privacy_policy
+                root, ep_dir, policy=privacy_policy, configured_streams=configured_streams
             )
             ep_scope_id_scan = _clamp_explicit_meta_scope(
                 ep_fm,
                 explicit_private=ep_is_priv_scan,
                 cs_git_mod=_cs_git_sc,
             )
-            if ep_sv_scan:
+            if ep_st_floor_scan is not None and ep_st_floor_scan != cs.SCOPE_PUBLIC:
                 ep_scope_id_scan = _cs_git_sc._clamp_boundary_scope(
-                    ep_scope_id_scan,
-                    _clamp_explicit_meta_scope({"visibility": ep_sv_scan}, cs_git_mod=_cs_git_sc),
+                    ep_scope_id_scan, ep_st_floor_scan
                 )
             if ep_read_scope_scan:
                 ep_scope_id_scan = _cs_git_sc._clamp_boundary_scope(

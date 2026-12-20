@@ -994,6 +994,7 @@ def _load_all_configured_streams_uncached(root: Path) -> list[dict[str, Any]]:
             if not isinstance(entry, dict):
                 continue
             item = dict(entry)
+            has_priv_flag = _has_explicit_local_private_flag(item)
             if "visibility" in item and item["visibility"] is not None:
                 try:
                     norm_s_vis = normalize_visibility(item["visibility"])
@@ -1007,11 +1008,12 @@ def _load_all_configured_streams_uncached(root: Path) -> list[dict[str, Any]]:
                         item["_visibility_invalid"] = str(item["visibility"])
                 item["_normalized_visibility"] = norm_s_vis
                 if "private" not in item:
-                    item["private"] = norm_s_vis == "local_private"
+                    item["private"] = has_priv_flag or norm_s_vis == "local_private"
             elif "private" not in item and default_private:
                 item["private"] = True
                 item["_normalized_visibility"] = "local_private"
-            elif bool(item.get("private", False)):
+            elif has_priv_flag or bool(item.get("private", False)):
+                item["private"] = True
                 item["_normalized_visibility"] = "local_private"
             item["_source"] = source
             sid = str(item.get("id") or "").strip()
@@ -1115,7 +1117,10 @@ def _resolve_stream_for_epic(
     best_key: tuple[int, int] = (-1, -1)
     for s, target in _stream_targets(configured_streams, resolved_root):
         if resolved_ep == target or resolved_ep.is_relative_to(target):
-            cand_key = (len(target.parts), 1 if bool(s.get("private", False)) else 0)
+            cand_key = (
+                len(target.parts),
+                1 if (bool(s.get("private", False)) or _has_explicit_local_private_flag(s)) else 0,
+            )
             if cand_key > best_key:
                 best_key = cand_key
                 best_stream = s
@@ -1174,13 +1179,13 @@ def is_epic_meta_private(epic_root: Path | str) -> bool:
         fm = cns_config.yaml_safe_load(parts[1])
         if not isinstance(fm, dict):
             return True
-        if bool(fm.get("private", False)):
+        if _has_explicit_local_private_flag(fm) or bool(fm.get("private", False)):
             return True
         raw_vis = fm.get("visibility")
         if raw_vis is True:
             return True
         vis = str(raw_vis or "").strip().lower()
-        return vis in ("private", "local_private")
+        return vis in ("private", "local_private", "true", "yes", "1")
     except Exception:  # noqa: BLE001 - fail closed on parse/IO errors
         return True
 
@@ -1200,8 +1205,10 @@ def is_epic_in_private_stream(
     eff_policy = policy if policy is not None else load_privacy_policy(root)
     eff_streams = configured_streams if configured_streams is not None else _load_all_configured_streams(root)
     owning_stream = _resolve_stream_for_epic(ep_dir, root, eff_streams)
-    return bool((owning_stream or {}).get("private", False)) or _is_under_private_storage(
-        ep_dir, root, eff_policy
+    return (
+        bool((owning_stream or {}).get("private", False))
+        or _has_explicit_local_private_flag(owning_stream)
+        or _is_under_private_storage(ep_dir, root, eff_policy)
     )
 
 
@@ -1386,8 +1393,8 @@ def _explain_private_policy_match(
                         stream_vis = normalize_visibility_fail_closed(
                             s["visibility"], context=f"stream {str(eff_stream)!r} visibility"
                         )
-                if "private" in s:
-                    stream_priv_flag = bool(s.get("private"))
+                if "private" in s or _has_explicit_local_private_flag(s):
+                    stream_priv_flag = bool(s.get("private")) or _has_explicit_local_private_flag(s)
                 break
 
     reasons: list[str] = []
@@ -1429,10 +1436,12 @@ def _explain_private_policy_match(
                 # Non-public scope_id (e.g. mount:*, tenant:*, or unrecognized) never classifies as public.
                 reasons.append(f"scope_id is non-public ({scope_id_str!r})")
 
-    if meta.get("is_private") is True:
+    if _is_truthy_private_flag(meta.get("is_private")):
         reasons.append("is_private is true")
-    if meta.get("private") is True:
+    if _is_truthy_private_flag(meta.get("private")):
         reasons.append("private is true")
+    if _is_truthy_private_flag(meta.get("local_private")):
+        reasons.append("local_private is true")
 
     if meta.get("private_department") is True:
         reasons.append("private_department is true")
@@ -1561,9 +1570,24 @@ def _explain_private_policy_match(
 def _is_truthy_private_flag(val: Any) -> bool:
     if val is True:
         return True
+    if val is False or val is None:
+        return False
+    if isinstance(val, int):
+        return val == 1
     if isinstance(val, str):
         return val.strip().lower() in ("true", "yes", "1")
     return False
+
+
+def _has_explicit_local_private_flag(mapping: Mapping[str, Any] | None) -> bool:
+    """Return True when ``private``, ``is_private``, or ``local_private`` is truthy."""
+    if not isinstance(mapping, Mapping):
+        return False
+    return (
+        _is_truthy_private_flag(mapping.get("private"))
+        or _is_truthy_private_flag(mapping.get("is_private"))
+        or _is_truthy_private_flag(mapping.get("local_private"))
+    )
 
 
 def card_has_local_private_policy(
@@ -1585,7 +1609,7 @@ def card_has_local_private_policy(
     non-public scopes, or posture-block reasons for ``repo_private`` with ``local_private``.
     """
     meta = dict(card_meta) if isinstance(card_meta, Mapping) else {}
-    if _is_truthy_private_flag(meta.get("private")) or _is_truthy_private_flag(meta.get("is_private")):
+    if _has_explicit_local_private_flag(meta):
         return True
     raw_vis_val = meta.get("visibility")
     vis_low = "private" if raw_vis_val is True else str(raw_vis_val or "").strip().lower()
@@ -1752,7 +1776,9 @@ def list_private_streams(repo_root: Path | str) -> list[dict[str, Any]]:
     is_git, tracked, staged = _git_tracked_and_staged_files(root)
     combined_git = tracked | staged
 
-    priv_entries = [s for s in streams if bool(s.get("private", False))]
+    priv_entries = [
+        s for s in streams if bool(s.get("private", False)) or _has_explicit_local_private_flag(s)
+    ]
     all_paths: list[str] = []
     for s in priv_entries:
         all_paths.extend(_stream_paths(s, root))
@@ -1883,8 +1909,10 @@ def enforce_card_write_privacy(
         or (owning_stream or {}).get("kind")
         or ""
     ).strip() or None
-    target_is_private_stream = bool((owning_stream or {}).get("private", False)) or _is_under_private_storage(
-        ep_dir, root, policy
+    target_is_private_stream = (
+        bool((owning_stream or {}).get("private", False))
+        or _has_explicit_local_private_flag(owning_stream)
+        or _is_under_private_storage(ep_dir, root, policy)
     )
 
     reasons: list[str] = []
@@ -2250,16 +2278,17 @@ def _stream_entry_is_private_for_pin(
     force_private_streams: list[str] | None = None,
 ) -> bool:
     """Return True when a shared ``streams:`` entry is privacy-governing for pin verification."""
-    raw_priv = entry.get("private")
-    if isinstance(raw_priv, bool):
-        if raw_priv:
-            return True
-    elif raw_priv is not None:
-        low_priv = str(raw_priv).strip().lower()
-        if low_priv in ("1", "true", "yes", "on"):
-            return True
-        if low_priv not in ("0", "false", "no", "off", ""):
-            return True
+    for priv_key in ("private", "is_private", "local_private"):
+        raw_priv = entry.get(priv_key)
+        if isinstance(raw_priv, bool):
+            if raw_priv:
+                return True
+        elif raw_priv is not None:
+            low_priv = str(raw_priv).strip().lower()
+            if low_priv in ("1", "true", "yes", "on"):
+                return True
+            if low_priv not in ("0", "false", "no", "off", ""):
+                return True
     raw_vis = entry.get("visibility")
     if isinstance(raw_vis, bool):
         return True
@@ -3389,7 +3418,11 @@ def check_priv06_references(
 
     configured_private_paths: list[str] = []
     for s in configured_streams:
-        is_priv_stream = bool(s.get("private", False)) or s.get("_normalized_visibility") == "local_private"
+        is_priv_stream = (
+            bool(s.get("private", False))
+            or _has_explicit_local_private_flag(s)
+            or s.get("_normalized_visibility") == "local_private"
+        )
         if is_priv_stream:
             for rp in _stream_paths(s, root):
                 rp_clean = rp.strip("/")
@@ -4311,7 +4344,11 @@ def check_git_blobs(
         streams = _load_all_configured_streams(root)
         private_stream_paths: list[str] = []
         for s in streams:
-            if bool(s.get("private", False)) or s.get("_normalized_visibility") == "local_private":
+            if (
+                bool(s.get("private", False))
+                or _has_explicit_local_private_flag(s)
+                or s.get("_normalized_visibility") == "local_private"
+            ):
                 private_stream_paths.extend(_stream_paths(s, root))
         seen: set[tuple[str, str, str]] = set()
         for source, is_staged, entries in sources:
@@ -4551,7 +4588,11 @@ def _check_privacy_impl(
     private_streams = [
         s
         for s in configured_streams
-        if bool(s.get("private", False)) or s.get("_normalized_visibility") == "local_private"
+        if (
+            bool(s.get("private", False))
+            or _has_explicit_local_private_flag(s)
+            or s.get("_normalized_visibility") == "local_private"
+        )
     ]
     epic_dirs = _discover_epic_dirs_for_privacy(root, configured_streams, policy)
 
@@ -4603,8 +4644,10 @@ def _check_privacy_impl(
             or (owning_stream or {}).get("kind")
             or ""
         ).strip() or None
-        ep_is_private_stream = bool((owning_stream or {}).get("private", False)) or _is_under_private_storage(
-            ep_dir, root, policy
+        ep_is_private_stream = (
+            bool((owning_stream or {}).get("private", False))
+            or _has_explicit_local_private_flag(owning_stream)
+            or _is_under_private_storage(ep_dir, root, policy)
         )
         card_files = [
             cf
@@ -5434,7 +5477,7 @@ def move_card_to_private_stream(
             decision="block_private_in_tracked_path",
             details={"target_stream_id": clean_sid},
         )
-    if not bool(target_raw.get("private", False)):
+    if not (bool(target_raw.get("private", False)) or _has_explicit_local_private_flag(target_raw)):
         raise PrivacyPolicyError(
             f"Refusing move into non-private stream {clean_sid!r}: destination stream must have `private: true` "
             f"(in-place visibility flips inside tracked directories are forbidden).",

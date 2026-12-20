@@ -1773,7 +1773,7 @@ def _collect_private_epic_scope(repo_root: Path) -> tuple[set[str], list[str], l
             pass
 
     for st in cns_privacy._load_all_configured_streams(resolved_root):
-        if not bool(st.get("private", False)):
+        if not (bool(st.get("private", False)) or cns_privacy._has_explicit_local_private_flag(st)):
             continue
         for rel_p in cns_privacy._stream_paths(st, resolved_root):
             _add_rel(rel_p)
@@ -1873,7 +1873,10 @@ def _collect_private_epic_scope(repo_root: Path) -> tuple[set[str], list[str], l
                                 ep_eff_sc = _narrow_card_scope(ep_eff_sc, st_vis_ps)
                             if st_sc_ps is not None and st_sc_ps != cs_mcp.SCOPE_PUBLIC:
                                 ep_eff_sc = _narrow_card_scope(ep_eff_sc, st_sc_ps)
-                            if bool(owning_st_ps.get("private", False)):
+                            if (
+                                bool(owning_st_ps.get("private", False))
+                                or cns_privacy._has_explicit_local_private_flag(owning_st_ps)
+                            ):
                                 ep_eff_sc = _narrow_card_scope(ep_eff_sc, cs_mcp.SCOPE_LOCAL_PRIVATE)
                         if ep_res_ps is not None:
                             try:
@@ -3448,7 +3451,11 @@ def _epic_scope_info(
                     )
                 except Exception:  # noqa: BLE001
                     stream_vis = "local_private"
-        stream_is_local_priv = bool(owning_stream.get("private", False)) or stream_vis == "local_private"
+        stream_is_local_priv = (
+            bool(owning_stream.get("private", False))
+            or cns_privacy._has_explicit_local_private_flag(owning_stream)
+            or stream_vis == "local_private"
+        )
         if stream_vis is not None and stream_vis not in ("public", ""):
             st_check = stream_vis
             if stream_is_local_priv:

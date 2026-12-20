@@ -1107,10 +1107,10 @@ class GitPlainStore:
             if raw_vis is None:
                 raw_vis = entry.get("visibility")
             vis_str = str(raw_vis or "").strip().lower() if raw_vis is not True else "private"
-            is_priv = bool(entry.get("private", False))
+            is_priv = bool(entry.get("private", False)) or _cns_priv._has_explicit_local_private_flag(entry)
             raw_scope = str(entry.get("scope_id") or "").strip()
             sc: str | None = None
-            if vis_str in ("private", "local_private"):
+            if vis_str in ("private", "local_private", "true", "yes", "1"):
                 sc = SCOPE_LOCAL_PRIVATE
             elif vis_str == "repo_private":
                 sc = SCOPE_REPO_PRIVATE
@@ -1125,7 +1125,7 @@ class GitPlainStore:
                 sc = SCOPE_LOCAL_PRIVATE if sc is None else _clamp_boundary_scope(sc, SCOPE_LOCAL_PRIVATE)
             if raw_scope:
                 try:
-                    norm_sc = normalize_scope_id(raw_scope)
+                    norm_sc = normalize_scope_id(raw_scope.lower())
                 except ValueError:
                     norm_sc = _SCOPE_CONFLICT
                 sc = norm_sc if sc is None else _clamp_boundary_scope(sc, norm_sc)
