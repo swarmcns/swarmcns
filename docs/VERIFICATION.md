@@ -65,6 +65,20 @@ Sub-second Python stdlib checks enforce:
 
 ---
 
+## v2.6.1 verification (Doctor `DOC-22` / `DOC-23`, Cached `/api/streams/settings`, External-Reader Front Doors & Dev-Dep Update)
+
+Verified 2026-12-20 on macOS (`Python 3.10+`) across targeted & sibling suites (`84/84` Gate 5 tests + `81/81` sibling Doctor/plugin/release tests + `32/32` new `v2.6.1` tests), static AST/ratchet/i18n/front-door hygiene invariants, Lean 4 table sync, Gate 5B live upgrade & cache benchmark, and 3-round Cold Cross-Model `@verifier` PASS (`0 P0 / 0 P1 / 0 P2` at `6972ff6`):
+
+- **New & Targeted Suites (`197` tests green, `0` failures):**
+  - `tests/test_v261_doctor_and_cache.py` (`15` tests): `DOC-22` unmerged local branch audit (clean repo, unmerged local branch, non-Git repo), `DOC-23` IDE MCP unexpanded `~/` check (`O_NOFOLLOW` + parent-dir symlink blocking, `--no-global` isolation, `storage.default_backend: sqlite_local`, Zed `command.args`, Amp/Gemini CLI/OpenCode/Zed/Cline/Roo Code schemas, malformed JSON), and `requirements-dev.txt` (`pytest-xdist>=3.9.0,<4`).
+  - `tests/test_v261_settings_cache_and_ratchet.py` (`17` tests): `_STREAMS_SETTINGS_CACHE` hit skip, `copy.deepcopy` mutation isolation, viewer/scope isolation, config/master-policy/save/TTL/manual invalidation, concurrent access, plus `check_frontdoor_external_hygiene()` positive/negative/CommonMark §6.1 & §4.5 tests.
+  - `tests/test_readme_and_quickstart.py` (`9/9` PASS incl. all 14 `docs/i18n/{README,QUICKSTART}.*.md` SHA-256 parity, links, anchors, and `200+` parsed CLI commands), `tests/test_cns_assistant.py`, `tests/test_dashboard_v232_ui.py`, `tests/test_doctor_doc18.py`, `tests/test_v18_dashboard_triage.py`, `tests/test_v194_dashboard_streams_ui.py`, `tests/test_v191_perf_and_blueprints.py`, and `81/81` sibling Doctor/plugin/release tests.
+- **Static Ratchets, Formal Sync & Hygiene:** `scripts/check_cns_invariants.py` EXIT `0` (including new `check_frontdoor_external_hygiene()` and zero raw-IO ratchet increase), `scripts/export_cns_tables_to_lean.py --check` PASS, `check-rules --strict` `0` errors, `check-privacy --strict` PASS (`0` errors/warnings), `gc --shipped --dry-run --strict` OK, `validate --strict --epic examples/EPIC_001_DEM` OK.
+- **Gate 5B Live Smoke & Benchmark:** `scripts/install.py --destination <16-epic-showcase> --upgrade --force` exited `0` in `2.70s`; `_collect_streams_settings_payload()` improved from `9,488.7ms` cold to `0.39ms` warm (`~24,000×` speedup) on this 56-epic repo.
+- **Not tested / Known limits:** External `orchestrator.parent_repo` config edits refresh on `ctx.cache_ttl_seconds` expiry in `_STREAMS_SETTINGS_CACHE` (non-blocking `P3-1`).
+
+---
+
 ## v2.6.0 verification (`EPIC_055_SUB` + `EPIC_056_P2M` — Storage-Agnostic Substrate SPI, Full 19-Module Wave-2 Parity, Built-In Multi-Silo Sim-Lab & Cross-Epic Multi-Scope Hardening)
 
 Verified 2026-12-19 across the full pytest suite (`4,867` tests across `430` test files, `1` skipped), Lean 4 kernel build (`83` modules / `171` lake jobs / `0 sorry`), TLA+ / TLC (`14` models / `28/28` paired configs / `3,005,283` Fixed states), `$0` Sim-Lab (`7/7` core + `1/1` `--suite multi_silo`), 50-agent multi-backend chaos simulation, Gate 5B live upgrade + real-browser QA, static AST/i18n/privacy/brand invariants, and Cold Cross-Model `@verifier` PASS (`0 P0 / 0 P1 / 0 P2` at `d2d0cac`):
