@@ -3472,8 +3472,10 @@ def index_knowledge_skills(
         return []
 
     git_store: Any = None
+    store_reg: Any = None
     storage_mod: Any = None
     pub_viewer: Any = None
+    non_public_mount_prefixes: list[str] = []
     if exclude_private:
         try:
             import cns_storage as _cs_mod  # type: ignore[import-not-found]
@@ -3495,8 +3497,22 @@ def index_knowledge_skills(
             priv_epics, priv_card_uids = _collect_private_epic_scope(root, viewer=board_viewer)
             try:
                 git_store = _cs_git_mod.GitPlainStore(root)
-            except Exception:  # noqa: BLE001 — fail closed below if store cannot initialize
+                store_reg = _cs_mod.StoreRegistry.for_repo(root)
+                cfg_obj = cns_config.load_repo_config(root) if cns_config is not None else {}
+                st_cfg = cfg_obj.get("storage") if isinstance(cfg_obj, dict) else None
+                raw_mounts = st_cfg.get("mounts") if isinstance(st_cfg, dict) else None
+                if isinstance(raw_mounts, dict):
+                    for _mid, _mcfg in raw_mounts.items():
+                        if not isinstance(_mcfg, dict):
+                            continue
+                        _m_scope = str(_mcfg.get("default_scope") or "").strip().lower()
+                        if _m_scope and _m_scope != _cs_mod.SCOPE_PUBLIC:
+                            _m_path = str(_mcfg.get("path") or _mcfg.get("root") or "").strip().replace("\\", "/").strip("/")
+                            if _m_path:
+                                non_public_mount_prefixes.append(_m_path)
+            except Exception:  # noqa: BLE001 — fail closed below if store/registry cannot initialize
                 git_store = False
+                store_reg = False
         else:
             priv_epics, priv_card_uids = _collect_private_epic_scope(root)
     else:
@@ -3558,21 +3574,36 @@ def index_knowledge_skills(
             repo_root=root,
         )
         if exclude_private and not is_priv and storage_mod is not None:
-            if git_store is False or git_store is None:
+            if git_store is False or git_store is None or store_reg is False or store_reg is None:
+                is_priv = True
+            elif any(rel_path == p or rel_path.startswith(p + "/") for p in non_public_mount_prefixes):
                 is_priv = True
             else:
                 try:
-                    st_res = git_store.stat(
-                        storage_mod.ObjRef(
-                            backend=storage_mod.DEFAULT_BACKEND,
-                            mount=storage_mod.DEFAULT_MOUNT,
-                            logical_key=rel_path,
-                        ),
-                        viewer=pub_viewer,
-                    )
-                    if not isinstance(st_res, storage_mod.ArtifactMeta) or st_res.scope_id != storage_mod.SCOPE_PUBLIC:
+                    def_m = store_reg.get_mount(storage_mod.DEFAULT_MOUNT)
+                    if def_m.default_scope != storage_mod.SCOPE_PUBLIC:
                         is_priv = True
-                except Exception:  # noqa: BLE001 — fail closed on storage/sidecar/conflict errors
+                    else:
+                        st_res = git_store.stat(
+                            storage_mod.ObjRef(
+                                backend=storage_mod.DEFAULT_BACKEND,
+                                mount=storage_mod.DEFAULT_MOUNT,
+                                logical_key=rel_path,
+                            ),
+                            viewer=pub_viewer,
+                        )
+                        if not isinstance(st_res, storage_mod.ArtifactMeta) or st_res.scope_id != storage_mod.SCOPE_PUBLIC:
+                            is_priv = True
+                        else:
+                            own_ref = store_reg.to_ref(md_path.resolve(), repo_root=root, for_write=False)
+                            own_m = store_reg.get_mount(own_ref.mount)
+                            if own_m.default_scope != storage_mod.SCOPE_PUBLIC:
+                                is_priv = True
+                            elif own_ref.mount != storage_mod.DEFAULT_MOUNT or def_m.provider is not git_store:
+                                own_res = own_m.provider.stat(own_ref, viewer=pub_viewer)
+                                if not isinstance(own_res, storage_mod.ArtifactMeta) or own_res.scope_id != storage_mod.SCOPE_PUBLIC:
+                                    is_priv = True
+                except Exception:  # noqa: BLE001 — fail closed on storage/sidecar/mount/conflict errors
                     is_priv = True
         if exclude_private and is_priv:
             continue

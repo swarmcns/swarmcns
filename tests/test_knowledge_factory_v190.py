@@ -620,3 +620,103 @@ def test_relations_cli_governs_impact_and_stale_governance(tmp_path: Path, capsy
     assert stale_data[0]["card_id"] == "S2-01"
     assert stale_data[0]["governed_by"] == "KFL-01"
     assert stale_data[0]["reasons"] == ["expired"]
+
+
+def test_index_knowledge_skills_respects_default_scope_and_submount_sidecars(tmp_path: Path) -> None:
+    """P1-R45-1: exclude_private=True enforces storage.default_scope, sub-mount defaults, and sub-mount sidecars."""
+    import json
+
+    def _seed_skill_repo(name: str, extra_cfg: str = "", sub_dir: str = "specs/EPIC_001_KFL") -> tuple[Path, Path]:
+        repo, _ = _init_theory_repo(tmp_path, name, with_theory=False)
+        if extra_cfg:
+            cfg_p = repo / "cns" / "cns_repo_config.yaml"
+            cfg_p.parent.mkdir(parents=True, exist_ok=True)
+            prior = cfg_p.read_text(encoding="utf-8") if cfg_p.exists() else ""
+            cfg_p.write_text(prior + ("\n" if prior else "") + extra_cfg, encoding="utf-8")
+        ep_dir = repo / sub_dir
+        work_dir = ep_dir / "_cns" / "work"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        if not (ep_dir / "_cns" / "EPIC.md").exists():
+            (ep_dir / "_cns" / "EPIC.md").write_text(
+                "---\nid: EPIC_002_SUB\ntitle: Submount Epic\nstatus: active\n---\n",
+                encoding="utf-8",
+            )
+        (ep_dir / "evidence").mkdir(parents=True, exist_ok=True)
+        (ep_dir / "evidence" / "e.md").write_text("ok\n", encoding="utf-8")
+        card_p = work_dir / "KFL-SUB.md"
+        card_p.write_text(
+            "---\n"
+            "id: KFL-SUB\n"
+            'title: "Submount Skill"\n'
+            "stage: KFL\n"
+            "status: done\n"
+            "knowledge_kind: skill\n"
+            "visibility: tracked\n"
+            "owns_paths: [app/main.py]\n"
+            "evidence: [evidence/e.md]\n"
+            'valid_until: "2027-12-31"\n'
+            'created: "2026-12-09"\n'
+            'updated: "2026-12-09"\n'
+            "---\n\n"
+            "## Scope\n\nFollow deterministic checks.\n",
+            encoding="utf-8",
+        )
+        return repo, card_p
+
+    # 1. Repo-level storage.default_scope: repo_private excludes visibility:tracked cards under exclude_private=True.
+    repo1, _ = _seed_skill_repo("r45_default_rp", extra_cfg="storage:\n  default_scope: repo_private\n")
+    assert cns_skills.index_knowledge_skills(repo1, exclude_private=True) == []
+
+    # 2. Sub-mount with default_scope: repo_private excludes cards under that sub-mount.
+    repo2, _ = _seed_skill_repo(
+        "r45_submount_rp",
+        extra_cfg=(
+            "storage:\n"
+            "  mounts:\n"
+            "    sub_rp:\n"
+            "      backend: git_plain\n"
+            "      path: specs/submount\n"
+            "      default_scope: repo_private\n"
+        ),
+        sub_dir="specs/submount/EPIC_002_SUB",
+    )
+    assert cns_skills.index_knowledge_skills(repo2, exclude_private=True) == []
+
+    # 3. Sub-mount with default_scope: public + sub-mount sidecar narrowing to local_private excludes card.
+    repo3, _ = _seed_skill_repo(
+        "r45_submount_sidecar",
+        extra_cfg=(
+            "storage:\n"
+            "  mounts:\n"
+            "    sub_pub:\n"
+            "      backend: git_plain\n"
+            "      path: specs/submount\n"
+            "      default_scope: public\n"
+        ),
+        sub_dir="specs/submount/EPIC_002_SUB",
+    )
+    # Without sidecar, public sub-mount card is indexed.
+    assert [s["card_id"] for s in cns_skills.index_knowledge_skills(repo3, exclude_private=True)] == ["KFL-SUB"]
+    # With sub-mount sidecar narrowing to local_private, card is excluded.
+    sc_dir = repo3 / "specs" / "submount" / ".cns-local"
+    sc_dir.mkdir(parents=True, exist_ok=True)
+    (sc_dir / "storage_scopes_sub_pub.json").write_text(
+        json.dumps({"EPIC_002_SUB/_cns/work/KFL-SUB.md": "local_private"}),
+        encoding="utf-8",
+    )
+    assert cns_skills.index_knowledge_skills(repo3, exclude_private=True) == []
+
+    # 4. Misconfigured companion_git sub-mount fails closed under exclude_private=True.
+    repo4, _ = _seed_skill_repo(
+        "r45_bad_companion",
+        extra_cfg=(
+            "storage:\n"
+            "  mounts:\n"
+            "    bad_comp:\n"
+            "      backend: companion_git\n"
+            "      path: specs/submount\n"
+            "      default_scope: mount:bad\n"
+        ),
+        sub_dir="specs/submount/EPIC_002_SUB",
+    )
+    assert cns_skills.index_knowledge_skills(repo4, exclude_private=True) == []
