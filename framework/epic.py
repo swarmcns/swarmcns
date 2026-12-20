@@ -2046,13 +2046,18 @@ def find_repo_root(start: Path) -> Path | None:
         home_str = ""
         home_base = ""
 
-    # Build ancestor string list once (avoids thousands of Path object allocations in hot loops).
-    cur = os.fspath(start)
+    # Build ancestor string list once (avoids thousands of Path object allocations in hot loops)
+    # while matching [str(p) for p in (Path(start), *Path(start).parents)] across relative/trailing-slash paths.
+    cur = os.fspath(start if isinstance(start, Path) else Path(start))
     ancestors: list[str] = []
     while True:
         ancestors.append(cur)
         parent = os.path.dirname(cur)
-        if not parent or parent == cur:
+        if not parent:
+            if cur != ".":
+                ancestors.append(".")
+            break
+        if parent == cur:
             break
         cur = parent
 
@@ -3821,7 +3826,8 @@ def compute_queue_rev(
     except Exception:  # noqa: BLE001
         local_seq = 0
 
-    ledger_stages = _effective_ledger_stages(eff_root)
+    ledger_root = Path(repo_root).expanduser().resolve() if repo_root is not None else epic_obj.repo_root
+    ledger_stages = _effective_ledger_stages(ledger_root)
     ready_list = [
         c
         for c in cards.values()

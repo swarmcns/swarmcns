@@ -27,6 +27,7 @@ Provides:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import copy
 import functools
 import os
 import hashlib
@@ -1355,13 +1356,14 @@ class StoreRegistry:
             "framework/eos_repo_config.yaml",
             "cns_repo_config.yaml",
         )
-        root_str = str(root)
+        raw_root_str = os.path.expanduser(os.fspath(root))
+        root_str = os.path.realpath(raw_root_str)
         sig_items: list[tuple[str, tuple[int, int, int, int] | None]] = []
         cfg_rel: str | None = None
         cfg_path: Path | None = None
-        has_symlink = any(
+        has_symlink = os.path.islink(raw_root_str) or any(
             os.path.islink(os.path.join(root_str, _pdir))
-            for _pdir in ("cns", "eos", "framework")
+            for _pdir in ("cns", "eos", "framework", ".cns-local", ".eos-local")
         )
         for rel in candidates:
             cand_str = os.path.join(root_str, rel)
@@ -1379,12 +1381,23 @@ class StoreRegistry:
                 cfg_path = root / rel
         if cfg_rel is None or cfg_path is None:
             return None
+        # Include local scope-sidecar lstat signatures so sidecar edits/corruption/symlinks invalidate immediately.
+        for sc_rel in (".cns-local/storage_scopes_default.json", ".eos-local/storage_scopes_default.json"):
+            sc_str = os.path.join(root_str, sc_rel)
+            try:
+                st_sc = os.lstat(sc_str)
+            except OSError:
+                sig_items.append((sc_rel, None))
+                continue
+            sig_items.append((sc_rel, (st_sc.st_mode, st_sc.st_ino, st_sc.st_size, st_sc.st_mtime_ns)))
+            if stat.S_ISLNK(st_sc.st_mode):
+                has_symlink = True
         cache_sig = tuple(sig_items)
         if not has_symlink:
             with _LAZY_STORAGE_CFG_LOCK:
                 hit = _LAZY_STORAGE_CFG_CACHE.get(root_str)
                 if hit is not None and hit[0] == cache_sig:
-                    return hit[1]
+                    return copy.deepcopy(hit[1]) if hit[1] is not None else None
         factory = _DEFAULT_GIT_PLAIN_FACTORY
         if factory is None:
             try:
@@ -1426,7 +1439,7 @@ class StoreRegistry:
             with _LAZY_STORAGE_CFG_LOCK:
                 if len(_LAZY_STORAGE_CFG_CACHE) >= _LAZY_STORAGE_CFG_MAX:
                     _LAZY_STORAGE_CFG_CACHE.clear()
-                _LAZY_STORAGE_CFG_CACHE[root_str] = (cache_sig, result)
+                _LAZY_STORAGE_CFG_CACHE[root_str] = (cache_sig, copy.deepcopy(result) if result is not None else None)
         return result
 
     @classmethod
