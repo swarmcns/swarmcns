@@ -1423,6 +1423,78 @@ def _antigravity_scope_pattern(scope_roots: Sequence[Path | str]) -> "re.Pattern
     return re.compile(b"(?:" + b"|".join(needles) + b")(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_])")
 
 
+_IGNORED_SIBLING_DIRS = frozenset({
+    "library",
+    "desktop",
+    "documents",
+    "downloads",
+    "applications",
+    "pictures",
+    "music",
+    "movies",
+    "public",
+    "tmp",
+    "scratch",
+    "worktrees",
+    "bin",
+    "var",
+    "etc",
+    "usr",
+    "opt",
+    "home",
+})
+
+_NON_REPO_FILE_EXTS = (
+    ".md", ".txt", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".py", ".sh",
+    ".log", ".csv", ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".zip",
+    ".gz", ".tar", ".sqlite", ".db", ".env", ".lock", ".ini", ".cfg", ".conf",
+    ".html", ".css", ".js", ".ts",
+)
+
+
+def _antigravity_sibling_pattern(
+    scope_roots: Sequence[Path | str],
+) -> "tuple[re.Pattern[bytes] | None, set[str], dict[str, Path]]":
+    """Build a regex matching competing sibling directory paths under the same parent(s) as ``scope_roots``."""
+    target_names: set[str] = set()
+    parent_paths: dict[str, Path] = {}
+    parent_variants: list[bytes] = []
+    seen_variants: set[bytes] = set()
+
+    for raw in scope_roots:
+        try:
+            raw_p = Path(str(raw))
+            real_p = Path(os.path.realpath(str(raw)))
+        except OSError:
+            continue
+        for p in (raw_p, real_p):
+            name = p.name.strip()
+            if name:
+                target_names.add(name.lower())
+            parent = p.parent
+            parent_str = str(parent).rstrip("/\\")
+            if not parent_str or parent == p:
+                continue
+            p_name = parent.name.strip().lower()
+            gp_name = parent.parent.name.strip().lower() if parent.parent != parent else ""
+            if p_name.startswith(".") or p_name in _IGNORED_SIBLING_DIRS or gp_name == "worktrees":
+                continue
+            parent_paths[parent_str.lower()] = parent
+            for form in (parent_str, parent_str.replace("/", "\\/"), parent_str.replace("\\", "\\\\")):
+                sep = b"\\\\/" if "\\/" in form else (b"\\\\\\\\" if "\\\\" in form else b"[/\\\\]")
+                enc = re.escape(form.encode("utf-8")) + sep
+                if enc not in seen_variants:
+                    seen_variants.add(enc)
+                    parent_variants.append(enc)
+
+    if not parent_variants:
+        return None, target_names, parent_paths
+    pat = re.compile(
+        b"(?:" + b"|".join(parent_variants) + b")([A-Za-z0-9][A-Za-z0-9._-]*)(?=[/\\\\\"'\\s,;:()\\[\\]{}]|$)"
+    )
+    return pat, target_names, parent_paths
+
+
 def _antigravity_transcript_in_scope(
     real_path: Path,
     scope_roots: Sequence[Path | str],
@@ -1432,9 +1504,14 @@ def _antigravity_transcript_in_scope(
 ) -> bool:
     """Scope a transcript to the target repo without retaining any transcript text.
 
-    In scope when the conversation id is a known card/presence session id, or when the resolved
-    repo root (or a linked worktree root) is mentioned anywhere in the first ``max_scan_bytes``.
-    The scan only tests membership; matched bytes are discarded immediately.
+    In scope when:
+    - the conversation id is a known card/presence session id (authoritative), OR
+    - the resolved repo root (or a linked worktree root) appears in the first
+      ``max_scan_bytes`` AND no competing sibling repo root under the same parent
+      directory clearly dominates (preventing pasted cross-repo reports from pulling
+      another repo's conversation into this repo).
+
+    The scan only tests membership and counts matches; matched bytes are discarded immediately.
     """
     conv = _antigravity_conversation_id(real_path)
     if conv and (conv in (attr_index.get("sid_to_uids") or {}) or conv in (attr_index.get("sid_to_actors") or {})):
@@ -1442,25 +1519,105 @@ def _antigravity_transcript_in_scope(
     pattern = _antigravity_scope_pattern(scope_roots)
     if pattern is None:
         return False
+    sib_pattern, target_names, parent_paths = _antigravity_sibling_pattern(scope_roots)
     overlap = 4096
+    early_cutoff = 65536
     scanned = 0
+    counted_up_to = 0
     tail = b""
+    target_count = 0
+    early_target_count = 0
+    sibling_counts: dict[str, int] = {}
+    early_sibling_counts: dict[str, int] = {}
+    first_pos: int | None = None
+    first_repo = ""
+    file_check_cache: dict[str, bool] = {}
+
+    def _is_non_repo_sibling(sib_name: str) -> bool:
+        low = sib_name.lower()
+        if low.startswith(".") or low in _IGNORED_SIBLING_DIRS or low in target_names:
+            return True
+        if low.endswith(_NON_REPO_FILE_EXTS):
+            return True
+        cached = file_check_cache.get(low)
+        if cached is not None:
+            return cached
+        is_plain_file = False
+        for parent_p in parent_paths.values():
+            try:
+                if (parent_p / sib_name).is_file():
+                    is_plain_file = True
+                    break
+            except OSError:
+                continue
+        file_check_cache[low] = is_plain_file
+        return is_plain_file
+
     try:
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(str(real_path), flags)
         with os.fdopen(fd, "rb") as fh:
             while scanned < max_scan_bytes:
-                chunk = fh.read(min(1024 * 1024, max_scan_bytes - scanned))
+                chunk_size = min(1024 * 1024, max_scan_bytes - scanned)
+                chunk = fh.read(chunk_size)
                 if not chunk:
                     break
+                is_last = len(chunk) < chunk_size or (scanned + len(chunk)) >= max_scan_bytes
+                chunk_start = scanned
                 scanned += len(chunk)
                 window = tail + chunk
-                if pattern.search(window):
-                    return True
+                window_start = chunk_start - len(tail)
+                upper = scanned if is_last else max(counted_up_to, scanned - overlap)
+
+                for m in pattern.finditer(window):
+                    abs_start = window_start + m.start()
+                    if counted_up_to <= abs_start < upper:
+                        target_count += 1
+                        if abs_start < early_cutoff:
+                            early_target_count += 1
+                        if first_pos is None or abs_start < first_pos:
+                            first_pos = abs_start
+                            first_repo = "__target__"
+
+                if sib_pattern is not None:
+                    for m in sib_pattern.finditer(window):
+                        abs_start = window_start + m.start()
+                        if counted_up_to <= abs_start < upper:
+                            try:
+                                sib_name = m.group(1).decode("utf-8", errors="ignore").strip()
+                            except Exception:
+                                continue
+                            if not sib_name or _is_non_repo_sibling(sib_name):
+                                continue
+                            sib_key = sib_name.lower()
+                            sibling_counts[sib_key] = sibling_counts.get(sib_key, 0) + 1
+                            if abs_start < early_cutoff:
+                                early_sibling_counts[sib_key] = early_sibling_counts.get(sib_key, 0) + 1
+                            if first_pos is None or abs_start < first_pos:
+                                first_pos = abs_start
+                                first_repo = sib_key
+
+                counted_up_to = upper
                 tail = window[-overlap:]
     except OSError:
         return False
-    return False
+
+    if target_count <= 0:
+        return False
+    if not sibling_counts:
+        return True
+    top_sib_count = max(sibling_counts.values())
+    if top_sib_count >= 3 and top_sib_count >= 2 * target_count:
+        return False
+    if early_sibling_counts and first_repo != "__target__":
+        early_top_count = max(early_sibling_counts.values())
+        if (
+            early_top_count >= 2
+            and early_top_count >= 2 * max(1, early_target_count)
+            and top_sib_count > target_count
+        ):
+            return False
+    return True
 
 
 def _encode_claude_project_slug(path_str: str) -> str:

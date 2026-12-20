@@ -942,6 +942,69 @@ def compute_cache_hit_metrics(
     }
 
 
+def _heal_cache_denom_tokens(
+    tool: str,
+    input_tokens: int,
+    cache_read_tokens: int,
+    cache_write_tokens: int,
+    raw_denom: Any,
+) -> int:
+    """Return a non-corrupted prompt-cache denominator for a rollup or ledger record.
+
+    Backfills legacy ``None`` denominators and self-heals buckets corrupted by an
+    earlier rollup bug where ``cache_denom_tokens < cache_read_tokens``.
+    """
+    computed = compute_cache_hit_metrics(
+        tool, input_tokens, cache_read_tokens, cache_write_tokens
+    )["cache_denom_tokens"]
+    if raw_denom is None:
+        return computed
+    stored = _nonneg_int(raw_denom)
+    if stored < _nonneg_int(cache_read_tokens):
+        return max(stored, computed)
+    return stored
+
+
+def _read_last_ingest_at(repo_root: Path) -> str:
+    """Return UTC ISO ``updated_at`` from ``.cns-local/ingest_state.json`` (legacy ``.eos-local`` fallback), or ``''``."""
+    try:
+        import cns_finops_parsers
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_finops_parsers
+    try:
+        loaded = cns_finops_parsers.load_ingest_state(repo_root)
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(loaded, dict):
+        return ""
+    return str(loaded.get("updated_at") or "").strip()
+
+
+_DISPLAY_MODEL_EFFORT_RE = re.compile(r"^\s*(.+?)\s*\(([^()]+)\)\s*$")
+
+
+def _normalize_model_slug(raw_model: str) -> str:
+    """Normalize human display names like ``Gemini 4 Neon (High)`` to canonical slugs without mangling existing slugs."""
+    clean = str(raw_model or "").strip()
+    if not clean:
+        return ""
+    if clean.lower() == "unknown":
+        return "unknown"
+    m = _DISPLAY_MODEL_EFFORT_RE.match(clean)
+    if not m and not re.search(r"\s", clean):
+        return clean
+    if m:
+        slug = f"{m.group(1).strip().lower()}-{m.group(2).strip().lower()}"
+    else:
+        slug = clean.lower()
+    if slug.startswith("claude"):
+        slug = re.sub(r"(\d)\.(\d)", r"\1-\2", slug)
+    slug = re.sub(r"[\s_]+", "-", slug)
+    slug = re.sub(r"[^a-z0-9./:@+-]", "-", slug)
+    slug = re.sub(r"-{2,}", "-", slug).strip("-")
+    return slug or clean
+
+
 def resolve_model_family(raw_model_or_tool: Any, *, provider: str = "") -> str:
     """Resolve raw model, OpenRouter slug, or tool name to canonical family."""
     try:
@@ -1706,12 +1769,26 @@ def archive_pruned_events(
             else:
                 ev_ts = float(ev_ts)
 
+            prev_in = _nonneg_int(bucket.get("input_tokens"))
+            prev_cr = _nonneg_int(bucket.get("cache_read_tokens"))
+            prev_cw = _nonneg_int(
+                bucket.get("cache_write_tokens")
+                if bucket.get("cache_write_tokens") is not None
+                else bucket.get("cache_creation_tokens")
+            )
+            prev_denom = _heal_cache_denom_tokens(
+                str(bucket.get("tool") or meta.get("tool") or ""),
+                prev_in,
+                prev_cr,
+                prev_cw,
+                bucket.get("cache_denom_tokens"),
+            )
             bucket["tokens"] = _nonneg_int(bucket.get("tokens")) + ev_tok
-            bucket["input_tokens"] = _nonneg_int(bucket.get("input_tokens")) + ev_in
+            bucket["input_tokens"] = prev_in + ev_in
             bucket["output_tokens"] = _nonneg_int(bucket.get("output_tokens")) + ev_out
-            bucket["cache_read_tokens"] = _nonneg_int(bucket.get("cache_read_tokens")) + ev_cache
-            bucket["cache_write_tokens"] = _nonneg_int(bucket.get("cache_write_tokens")) + ev_cache_write
-            bucket["cache_denom_tokens"] = _nonneg_int(bucket.get("cache_denom_tokens")) + ev_cache_denom
+            bucket["cache_read_tokens"] = prev_cr + ev_cache
+            bucket["cache_write_tokens"] = prev_cw + ev_cache_write
+            bucket["cache_denom_tokens"] = prev_denom + ev_cache_denom
             bucket["cost_usd"] = round(_nonneg_float(bucket.get("cost_usd")) + ev_cost, 6)
             bucket["wall_seconds"] = round(_nonneg_float(bucket.get("wall_seconds")) + ev_wall, 6)
             bucket["acus"] = round(_nonneg_float(bucket.get("acus")) + ev_acus, 6)
@@ -1732,14 +1809,13 @@ def archive_pruned_events(
             total_cache_read = sum(_nonneg_int(b.get("cache_read_tokens")) for b in buckets.values())
             total_cache_write = sum(_nonneg_int(b.get("cache_write_tokens")) for b in buckets.values())
             total_cache_denom = sum(
-                _nonneg_int(b.get("cache_denom_tokens"))
-                if b.get("cache_denom_tokens") is not None
-                else compute_cache_hit_metrics(
+                _heal_cache_denom_tokens(
                     str(b.get("tool") or ""),
                     _nonneg_int(b.get("input_tokens")),
                     _nonneg_int(b.get("cache_read_tokens")),
                     _nonneg_int(b.get("cache_write_tokens") if b.get("cache_write_tokens") is not None else b.get("cache_creation_tokens")),
-                )["cache_denom_tokens"]
+                    b.get("cache_denom_tokens"),
+                )
                 for b in buckets.values()
             )
             total_cost = round(sum(_nonneg_float(b.get("cost_usd")) for b in buckets.values()), 6)
@@ -2055,6 +2131,7 @@ def _combine_rollup_and_ledger_records(repo_root: Path) -> tuple[list[dict[str, 
         )
         raw_denom = bucket.get("cache_denom_tokens")
         b_tool = str(bucket.get("tool") or "").strip()
+        healed_denom = _heal_cache_denom_tokens(b_tool, in_tok, cache_tok, cache_write_tok, raw_denom)
         eff_tok = tokens if tokens > 0 else (in_tok + out_tok + cache_tok)
         b_cs = str(bucket.get("cost_source") or "explicit").strip().lower() or "explicit"
         b_cost_raw = bucket.get("cost_usd")
@@ -2086,7 +2163,7 @@ def _combine_rollup_and_ledger_records(repo_root: Path) -> tuple[list[dict[str, 
             "output_tokens": out_tok,
             "cache_read_tokens": cache_tok,
             "cache_write_tokens": cache_write_tok,
-            "cache_denom_tokens": _nonneg_int(raw_denom) if raw_denom is not None else None,
+            "cache_denom_tokens": healed_denom,
             "cost_usd": None if b_unpriced else b_cost,
             "unpriced": b_unpriced,
             "unpriced_events": b_unpriced_events,
@@ -2167,11 +2244,18 @@ def _resolve_event_group(rec: dict[str, Any], card: dict[str, Any] | None) -> tu
     raw_model = str(rec["model"] or "").strip()
     if raw_model.lower() == "unknown":
         raw_model = ""
+    elif raw_model:
+        raw_model = _normalize_model_slug(raw_model)
+    card_model = ""
+    if card is not None:
+        raw_card_model = str(card["writer_model"] or "").strip()
+        if raw_card_model.lower() != "unknown" and raw_card_model:
+            card_model = _normalize_model_slug(raw_card_model)
     same_writer_tool = bool(
         card is not None and (not raw_tool or not card["writer_tool"] or raw_tool == card["writer_tool"])
     )
     tool = raw_tool or (card["writer_tool"] if card else "") or "unknown"
-    model = raw_model or (card["writer_model"] if (card and same_writer_tool) else "") or "unknown"
+    model = raw_model or (card_model if (card and same_writer_tool) else "") or "unknown"
     family = str(rec["model_family"] or "").strip()
     if family.lower() == "unknown":
         family = ""
@@ -2951,14 +3035,62 @@ def attribute_event_to_card(
     return "", "", ev_actor or sid_actor, 0, None
 
 
+def _classify_unattributed_reason(
+    rec: dict[str, Any],
+    attr_index: dict[str, Any],
+    attr_warn: dict[str, Any] | None,
+    *,
+    has_card_uid: bool,
+    now_epoch: float,
+) -> str:
+    """Classify an unattributed FinOps event into one of the 4 breakdown buckets."""
+    if has_card_uid:
+        return "unverified_card"
+    warn_code = str((attr_warn or {}).get("code") or "").strip()
+    if warn_code == "ambiguous_session_attribution":
+        return "multi_card_session"
+    if warn_code == "session_id_mismatch_with_window":
+        return "swarm_worker_session"
+    ev_sid = str(rec.get("_raw_session_id") or rec.get("session_id") or "").strip()
+    raw_ts = rec.get("ts_epoch")
+    ev_ts: float | None = None
+    if (
+        not isinstance(raw_ts, bool)
+        and isinstance(raw_ts, (int, float))
+        and math.isfinite(float(raw_ts))
+        and float(raw_ts) > 0.0
+    ):
+        ev_ts = float(raw_ts)
+    windows: list[dict[str, Any]] = attr_index.get("windows") or []
+    if ev_ts is not None and ev_sid and windows:
+        for w in windows:
+            if ev_ts < float(w["start_ts"]):
+                continue
+            end_ts = w.get("end_ts")
+            if end_ts is None:
+                if ev_ts > now_epoch + 5.0:
+                    continue
+            elif ev_ts > float(end_ts):
+                continue
+            if not _session_ids_compatible(str(w.get("session_id") or ""), ev_sid):
+                return "swarm_worker_session"
+    return "non_card_chat"
+
+
 def compute_finops_leaderboard(
     repo_root: Path | str,
     epic_filter: str | None = None,
     card_filter: str | None = None,
     include_private: bool = True,
+    since_days: int | None = None,
+    now_epoch: float | None = None,
 ) -> dict[str, Any]:
     """Compute empirical multi-agent FinOps leaderboard combining rollup, ledger, and card state."""
     root = Path(repo_root).expanduser().resolve()
+    ref_now = float(now_epoch) if now_epoch is not None else time.time()
+    cutoff_epoch: float | None = None
+    if since_days is not None and since_days > 0:
+        cutoff_epoch = ref_now - (float(since_days) * 86400.0)
     pricing_table = load_pricing_table(root)
     pricing_status = check_pricing_staleness(pricing_table)
     pricing_warnings = list(pricing_status["warnings"])
@@ -2984,14 +3116,25 @@ def compute_finops_leaderboard(
 
     resolved_records: list[dict[str, Any]] = []
     for rec in records:
+        if cutoff_epoch is not None:
+            rec_ts = rec.get("ts_epoch")
+            if (
+                isinstance(rec_ts, bool)
+                or not isinstance(rec_ts, (int, float))
+                or not math.isfinite(float(rec_ts))
+                or float(rec_ts) < cutoff_epoch
+            ):
+                continue
         raw_uid = rec["card_uid"]
         eff_stage = rec["stage"]
         eff_actor = rec["actor"]
         eff_claim_epoch = rec["claim_epoch"]
+        attr_warn: dict[str, Any] | None = None
         if not raw_uid:
-            attr_uid, attr_stage, attr_actor, attr_ep, _attr_warn = attribute_event_to_card(
+            attr_uid, attr_stage, attr_actor, attr_ep, attr_warn = attribute_event_to_card(
                 rec,
                 attr_index,
+                now_epoch=ref_now,
             )
             if attr_uid:
                 raw_uid = attr_uid
@@ -3022,6 +3165,7 @@ def compute_finops_leaderboard(
             "claim_epoch": eff_claim_epoch,
             "_card": card,
             "_card_key": card_key,
+            "_attr_warn": attr_warn,
         })
 
     groups: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -3114,6 +3258,12 @@ def compute_finops_leaderboard(
     summary_prefix_fallback_events = 0
     summary_unpriced_models: set[str] = set()
     summary_prefix_fallback_models: set[str] = set()
+    unattr_breakdown: dict[str, dict[str, Any]] = {
+        "multi_card_session": {"usd": 0.0, "events": 0},
+        "swarm_worker_session": {"usd": 0.0, "events": 0},
+        "non_card_chat": {"usd": 0.0, "events": 0},
+        "unverified_card": {"usd": 0.0, "events": 0},
+    }
 
     for rec in resolved_records:
         card = rec["_card"]
@@ -3152,15 +3302,13 @@ def compute_finops_leaderboard(
         ev_tok = rec["tokens"]
         ev_cr = _nonneg_int(rec.get("cache_read_tokens"))
         ev_cw = _nonneg_int(rec.get("cache_write_tokens"))
-        if rec.get("cache_denom_tokens") is not None:
-            ev_denom = _nonneg_int(rec.get("cache_denom_tokens"))
-        else:
-            ev_denom = compute_cache_hit_metrics(
-                gk[0],
-                _nonneg_int(rec.get("input_tokens")),
-                ev_cr,
-                ev_cw,
-            )["cache_denom_tokens"]
+        ev_denom = _heal_cache_denom_tokens(
+            gk[0],
+            _nonneg_int(rec.get("input_tokens")),
+            ev_cr,
+            ev_cw,
+            rec.get("cache_denom_tokens"),
+        )
         ev_cost = _nonneg_float(rec.get("cost_usd"))
         ev_wall = rec["wall_seconds"]
         ev_acus = _nonneg_float(rec.get("acus"))
@@ -3246,6 +3394,15 @@ def compute_finops_leaderboard(
             grp["unattributed_cost_usd"] += ev_cost
             stg["unattributed_cost_usd"] += ev_cost
             summary_unattributed_cost += ev_cost
+            u_bucket = _classify_unattributed_reason(
+                rec,
+                attr_index,
+                rec.get("_attr_warn"),
+                has_card_uid=bool(raw_uid),
+                now_epoch=ref_now,
+            )
+            unattr_breakdown[u_bucket]["usd"] += ev_cost
+            unattr_breakdown[u_bucket]["events"] += rec["event_count"]
             if cs in ("estimated_fallback", "prefix_fallback"):
                 grp["estimated_cost_usd"] += ev_cost
                 summary_estimated_cost += ev_cost
@@ -3263,14 +3420,50 @@ def compute_finops_leaderboard(
         if card is None or not card["card_verified_done"]:
             continue
 
-        # Attribute verified card completion to explicit verified_done marker, else matching writer, else latest non-rework event
+        # Attribute verified card completion to explicit verified_done marker (falling back to
+        # metered concrete model or known card writer_model if the marker model is empty/unknown),
+        # else matching writer, else latest non-rework event.
+        def _has_known_model(ev: dict[str, Any]) -> bool:
+            m = str((ev.get("_group") or ("", "", ""))[1] or "").strip().lower()
+            return bool(m and m != "unknown")
+
+        card_wm = _normalize_model_slug(str(card.get("writer_model") or ""))
+        if card_wm.lower() == "unknown":
+            card_wm = ""
+
         done_markers = [e for e in ev_list if e["attempt_outcome"] == "verified_done"]
         if done_markers:
             winner = max(done_markers, key=lambda e: e["ts_epoch"])
+            if not _has_known_model(winner):
+                metered_known = [
+                    e for e in ev_list
+                    if _event_has_cost_telemetry(e) and _has_known_model(e)
+                ]
+                if metered_known:
+                    cost_by_gk: dict[tuple[str, str, str], float] = collections.defaultdict(float)
+                    tok_by_gk: dict[tuple[str, str, str], int] = collections.defaultdict(int)
+                    for me in metered_known:
+                        mgk = me["_group"]
+                        cost_by_gk[mgk] += _nonneg_float(me.get("cost_usd"))
+                        tok_by_gk[mgk] += _nonneg_int(me.get("tokens"))
+                    best_gk = max(cost_by_gk.keys(), key=lambda k: (cost_by_gk[k], tok_by_gk[k]))
+                    winner = max(
+                        (me for me in metered_known if me["_group"] == best_gk),
+                        key=lambda e: e["ts_epoch"],
+                    )
+                elif card_wm:
+                    win_tool = winner["_group"][0]
+                    if win_tool == "unknown" and card.get("writer_tool"):
+                        win_tool = str(card["writer_tool"]).strip()
+                    winner = {**winner, "_group": (win_tool, card_wm, _normalize_model_family(card_wm))}
+                else:
+                    known_any = [e for e in ev_list if _has_known_model(e)]
+                    if known_any:
+                        winner = max(known_any, key=lambda e: e["ts_epoch"])
         else:
             writer_matches = [
                 e for e in ev_list
-                if card["writer_model"] and e["model"] == card["writer_model"]
+                if card_wm and _normalize_model_slug(str(e.get("model") or "")) == card_wm
             ]
             pool = writer_matches or ev_list
             winner = max(pool, key=lambda e: e["ts_epoch"])
@@ -3485,6 +3678,11 @@ def compute_finops_leaderboard(
         "unpriced_models": sorted(summary_unpriced_models),
         "prefix_fallback_events": summary_prefix_fallback_events,
         "prefix_fallback_models": sorted(summary_prefix_fallback_models),
+        "unattributed_breakdown": {
+            bk: {"usd": round(bv["usd"], 6), "events": int(bv["events"])}
+            for bk, bv in unattr_breakdown.items()
+        },
+        "last_ingest_at": _read_last_ingest_at(root),
     }
 
     return {
@@ -3495,6 +3693,7 @@ def compute_finops_leaderboard(
             "epic": epic_filter,
             "card": card_filter,
             "include_private": bool(include_private),
+            "since_days": since_days,
         },
         "rows": rows,
         "by_stage": by_stage,

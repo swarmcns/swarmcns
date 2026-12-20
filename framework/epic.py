@@ -22649,6 +22649,7 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     usg_lb = usg_sub.add_parser("leaderboard", help="compute empirical multi-agent FinOps leaderboard or privacy-safe share card")
     usg_lb.add_argument("--epic", default=None, help="filter to a single epic ID or folder")
     usg_lb.add_argument("--card", default=None, help="filter to a single card ID or UID")
+    usg_lb.add_argument("--since-days", dest="since_days", type=int, default=None, help="filter usage events to the last N days (omit or <=0 for all time)")
     usg_lb.add_argument("--share-card", dest="share_card", action="store_true", help="emit anonymized public-safe Markdown share card (excludes private epics)")
     usg_lb.add_argument("--include-repo-name", dest="include_repo_name", action="store_true", help="include repository basename on the share card")
     usg_lb.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
@@ -26982,6 +26983,7 @@ def main(argv: list[str] | None = None) -> int:
                     epic_filter=epic_filt,
                     card_filter=getattr(args, "card", None),
                     include_private=not share_mode,
+                    since_days=getattr(args, "since_days", None),
                 )
                 if share_mode:
                     card_md = _eos_finops.format_share_card(
