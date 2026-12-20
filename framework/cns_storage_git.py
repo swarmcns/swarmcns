@@ -158,6 +158,42 @@ _POLICY_CONFIG_CANDIDATES: tuple[str, ...] = (
     ".eos-local/privacy_policy.yaml",
 )
 
+# Pure-stdlib mirror of cns_privacy.DEFAULT_FORCE_PRIVATE_TAGS and
+# cns_privacy._LOCAL_PRIVATE_ONLY_CATEGORIES so zero-config repos enforce
+# built-in tag floors without importing cns_privacy/PyYAML.
+_BUILTIN_FORCE_PRIVATE_TAGS: tuple[str, ...] = (
+    "crm",
+    "sales",
+    "outreach",
+    "vip",
+    "partnerships_commercial",
+    "private-email",
+    "security-disclosure",
+    "incident-private",
+    "salesforce",
+    "hubspot",
+)
+_BUILTIN_LOCAL_PRIVATE_ONLY_CATEGORIES: tuple[str, ...] = (
+    "personal-phi",
+    "personal-hr",
+    "founder-only",
+    "phi",
+    "hr-private",
+    "private-email",
+)
+
+
+def _global_master_policy_paths() -> tuple[str, ...]:
+    """Return candidate global ``master_policy.yaml`` paths using pure stdlib."""
+    global_home = (os.environ.get("CNS_GLOBAL_HOME") or os.environ.get("EOS_GLOBAL_HOME") or "").strip()
+    if global_home:
+        return (os.path.join(os.path.expanduser(global_home), "master_policy.yaml"),)
+    home = os.path.expanduser("~")
+    return (
+        os.path.join(home, ".cns", "master_policy.yaml"),
+        os.path.join(home, ".eos", "master_policy.yaml"),
+    )
+
 _SCOPE_SIDECAR_NAME_RE = re.compile(r"^storage_(?:scopes|idem)_[a-z0-9][a-z0-9._-]*\.json$")
 
 
@@ -554,7 +590,7 @@ def _infer_front_matter_scope(rel_posix: str, data: bytes) -> ScopeId | None:
                     vis_isolated_conflict = True
             else:
                 saw_local_private = True
-        elif key_norm in ("is_private", "local_private", "private") and val_norm.lower() == "true":
+        elif key_norm in ("is_private", "local_private", "private") and val_norm.lower() in ("true", "yes", "1"):
             saw_local_private = True
 
     if explicit_scope is not None:
@@ -566,6 +602,10 @@ def _infer_front_matter_scope(rel_posix: str, data: bytes) -> ScopeId | None:
             if saw_local_private:
                 return _SCOPE_CONFLICT
             return explicit_scope
+        if vis_isolated_scope is not None and (
+            explicit_scope == SCOPE_LOCAL_PRIVATE or saw_local_private
+        ):
+            return _SCOPE_CONFLICT
         if saw_local_private:
             return SCOPE_LOCAL_PRIVATE
         if vis_isolated_scope is not None:
@@ -1048,8 +1088,10 @@ class GitPlainStore:
         """Lazily load ``force_private_tags`` policy with stat-validated caching.
 
         Returns ``(force_tags, hard_tags, repo_private_allowed, fail_closed)``.
-        Performs zero ``cns_privacy``/``yaml`` imports when no policy config files
-        exist in ``self._repo_root``.
+        Performs zero ``cns_privacy``/``yaml`` imports when no local policy
+        config files and no global ``master_policy.yaml`` exist, while still
+        enforcing pure-stdlib built-in ``DEFAULT_FORCE_PRIVATE_TAGS`` and
+        ``_LOCAL_PRIVATE_ONLY_CATEGORIES`` floors.
         """
         dir_sigs_list: list[tuple[int, int, int] | None] = []
         for parent_dir in self._policy_parent_dirs:
@@ -1078,9 +1120,45 @@ class GitPlainStore:
             present_candidates = tuple(found_cands)
             self._policy_dir_cache = (dir_sigs, present_candidates)
 
-        if not present_candidates:
-            self._policy_tags_cache = ((), (), (), frozenset(), False)
-            return (), (), frozenset(), False
+        global_mp_sigs: list[Any] = []
+        global_mp_present = False
+        for mp_path in _global_master_policy_paths():
+            mp_parent = os.path.dirname(mp_path)
+            try:
+                st_p = os.lstat(mp_parent)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                global_mp_present = True
+                global_mp_sigs.append(("global_mp_parent_err", mp_parent))
+                continue
+            if stat.S_ISLNK(st_p.st_mode):
+                global_mp_present = True
+                global_mp_sigs.append(("global_mp_parent_symlink", mp_parent, int(st_p.st_ino), int(st_p.st_mtime_ns)))
+                continue
+            try:
+                st_m = os.lstat(mp_path)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                global_mp_present = True
+                global_mp_sigs.append(("global_mp_err", mp_path))
+                continue
+            global_mp_present = True
+            if stat.S_ISLNK(st_m.st_mode):
+                global_mp_sigs.append(("global_mp", mp_path, "symlink"))
+            else:
+                global_mp_sigs.append(("global_mp", mp_path, int(st_m.st_ino), int(st_m.st_mtime_ns), int(st_m.st_size)))
+
+        if not present_candidates and not global_mp_present:
+            self._policy_tags_cache = (
+                (),
+                _BUILTIN_FORCE_PRIVATE_TAGS,
+                _BUILTIN_LOCAL_PRIVATE_ONLY_CATEGORIES,
+                frozenset(),
+                False,
+            )
+            return _BUILTIN_FORCE_PRIVATE_TAGS, _BUILTIN_LOCAL_PRIVATE_ONLY_CATEGORIES, frozenset(), False
 
         sig_parts: list[Any] = []
         for rel, full_str in present_candidates:
@@ -1092,10 +1170,18 @@ class GitPlainStore:
                 sig_parts.append((rel, "symlink"))
             else:
                 sig_parts.append((rel, int(st.st_ino), int(st.st_mtime_ns), int(st.st_size)))
-        if not sig_parts:
+        if present_candidates and not sig_parts:
             self._policy_dir_cache = None
-            self._policy_tags_cache = ((), (), (), frozenset(), False)
-            return (), (), frozenset(), False
+            if not global_mp_present:
+                self._policy_tags_cache = (
+                    (),
+                    _BUILTIN_FORCE_PRIVATE_TAGS,
+                    _BUILTIN_LOCAL_PRIVATE_ONLY_CATEGORIES,
+                    frozenset(),
+                    False,
+                )
+                return _BUILTIN_FORCE_PRIVATE_TAGS, _BUILTIN_LOCAL_PRIVATE_ONLY_CATEGORIES, frozenset(), False
+        sig_parts.extend(global_mp_sigs)
         sig = tuple(sig_parts)
         cached = self._policy_tags_cache
         if cached is not None and cached[0] == sig:
@@ -1171,7 +1257,7 @@ class GitPlainStore:
             return SCOPE_LOCAL_PRIVATE
         return scope_id
 
-    def _read_epic_fm_scope_cached(self, epic_rel: str) -> tuple[bool, ScopeId | None, tuple[str, ...]]:
+    def _read_epic_fm_scope_and_tags_cached(self, epic_rel: str) -> tuple[bool, ScopeId | None, tuple[str, ...]]:
         """Return ``(found_epic_file, inferred_scope, fm_tags)`` with stat-validated caching."""
         cand_str = os.path.join(self._repo_root_str, epic_rel)
         try:
@@ -1218,6 +1304,11 @@ class GitPlainStore:
         self._epic_scope_cache[epic_rel] = (post_sig, resolved, ep_tags)
         return True, resolved, ep_tags
 
+    def _read_epic_fm_scope_cached(self, epic_rel: str) -> tuple[bool, ScopeId | None]:
+        """Return ``(found_epic_file, inferred_scope)`` with stat-validated caching."""
+        found, scope, _tags = self._read_epic_fm_scope_and_tags_cached(epic_rel)
+        return found, scope
+
     def _infer_parent_epic_scope(
         self,
         logical_key: str,
@@ -1262,7 +1353,7 @@ class GitPlainStore:
                 if exclude_self and epic_rel == norm:
                     continue
                 if not (skip_self_fm and epic_rel == norm):
-                    found, fm_sc, ep_tags = self._read_epic_fm_scope_cached(epic_rel)
+                    found, fm_sc, ep_tags = self._read_epic_fm_scope_and_tags_cached(epic_rel)
                     if found:
                         found_any = True
                         if fm_sc is not None:
@@ -1314,7 +1405,7 @@ class GitPlainStore:
                                 break
                 return epic_scope
         if self._repo_root.name in ("_cns", "_eos") and not (exclude_self and norm == "EPIC.md"):
-            found, fm_sc, ep_tags = self._read_epic_fm_scope_cached("EPIC.md")
+            found, fm_sc, ep_tags = self._read_epic_fm_scope_and_tags_cached("EPIC.md")
             sc_ov = eff_scope_map.get("EPIC.md") if eff_scope_map else None
             epic_scope = fm_sc
             if sc_ov is not None:
