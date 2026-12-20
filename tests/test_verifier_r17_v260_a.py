@@ -72,14 +72,14 @@ def test_p1_r17_1_derive_effective_card_scope_sidecar_and_fail_closed(tmp_path: 
     ep_obj = epic_mod.load_epic(pb2_ep)
     card_obj = epic_mod.parse_card(pb2_ep / "_cns" / "work" / "S1-PUB2.md")
 
-    # Fail closed immediately when sidecar_ok=False.
+    # Fail closed immediately to _SCOPE_CONFLICT when sidecar_ok=False (Round-40).
     assert (
         cns_mcp._derive_effective_card_scope(
             card_obj.meta,
             "public",
             sidecar_ok=False,
         )
-        == "local_private"
+        == cns_mcp._SCOPE_CONFLICT
     )
 
     # Round-34 fail-closed: epic sidecar mount:vault + card sidecar mount:vault_b -> _SCOPE_CONFLICT.
@@ -103,7 +103,7 @@ def test_p1_r17_1_derive_effective_card_scope_sidecar_and_fail_closed(tmp_path: 
         == cns_mcp._SCOPE_CONFLICT
     )
 
-    # Corrupt sidecar fails closed when repo_root is passed.
+    # Corrupt sidecar fails closed to _SCOPE_CONFLICT when repo_root is passed (Round-40).
     (repo / ".cns-local" / "storage_scopes_default.json").write_text("{bad json", encoding="utf-8")
     assert (
         cns_mcp._derive_effective_card_scope(
@@ -114,7 +114,7 @@ def test_p1_r17_1_derive_effective_card_scope_sidecar_and_fail_closed(tmp_path: 
             card_id="S1-PUB2",
             card=card_obj,
         )
-        == "local_private"
+        == cns_mcp._SCOPE_CONFLICT
     )
 
 
