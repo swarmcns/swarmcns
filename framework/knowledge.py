@@ -408,6 +408,28 @@ def _epic_is_private(
     )
 
 
+def _import_cns_storage_git() -> Any:
+    try:
+        import cns_storage_git as _cs_git
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage_git as _cs_git  # type: ignore[no-redef]
+    return _cs_git
+
+
+def _norm_scope_preserving_conflict(raw_val: Any, cs_git_mod: Any) -> str:
+    """Normalize a scope string while preserving ``_SCOPE_CONFLICT`` verbatim."""
+    if raw_val == cs_git_mod._SCOPE_CONFLICT:
+        return cs_git_mod._SCOPE_CONFLICT
+    return cs_git_mod.normalize_scope_id(raw_val)
+
+
+def _viewer_can_see_scope(viewer: Any, scope_id: str | None, cs_git_mod: Any) -> bool:
+    """Return False for ``None`` or ``_SCOPE_CONFLICT``; never expose boundary conflicts."""
+    if not scope_id or scope_id == cs_git_mod._SCOPE_CONFLICT:
+        return False
+    return bool(viewer.can_see(scope_id))
+
+
 def _derive_coverage_scope(
     *,
     explicit_scope: Any = None,
@@ -415,43 +437,42 @@ def _derive_coverage_scope(
     is_local_private: bool = False,
     parent_scope: str = "public",
 ) -> str:
-    try:
-        import cns_storage as _cs_mod
-    except ImportError:  # pragma: no cover
-        from . import cns_storage as _cs_mod  # type: ignore[no-redef]
-    try:
-        import cns_storage_git as _cs_git
-    except ImportError:  # pragma: no cover
-        from . import cns_storage_git as _cs_git  # type: ignore[no-redef]
+    cs_git = _import_cns_storage_git()
+    conflict = cs_git._SCOPE_CONFLICT
     vis_is_true = visibility is True
     vis = "private" if vis_is_true else str(visibility or "").strip().lower()
-    vis_is_lp = vis_is_true or vis in ("private", "local_private", "true", "yes", "1")
-    lp = bool(is_local_private or vis_is_lp)
     raw = str(explicit_scope or "").strip()
+    if raw == conflict or vis == conflict or parent_scope == conflict:
+        return conflict
+    vis_is_lp = vis_is_true or vis in ("private", "local_private", "internal", "true", "yes", "1")
+    vis_is_iso = vis.startswith(("mount:", "tenant:", "stream:"))
+    vis_is_unknown = bool(vis) and not vis_is_lp and not vis_is_iso and vis not in ("public", "repo_private", "tracked")
+    lp = bool(is_local_private or vis_is_lp or vis_is_unknown)
+    scope = "public"
     if raw:
-        scope = _cs_mod.normalize_scope_id(raw)
-        if lp and scope in ("public", "repo_private"):
-            scope = "local_private"
-    elif vis.startswith(("mount:", "tenant:", "stream:")):
-        scope = _cs_mod.normalize_scope_id(vis)
+        scope = cs_git._clamp_boundary_scope(scope, _norm_scope_preserving_conflict(raw, cs_git))
+    if vis_is_iso:
+        scope = cs_git._clamp_boundary_scope(scope, _norm_scope_preserving_conflict(vis, cs_git))
     elif vis in ("repo_private", "tracked"):
-        scope = "local_private" if lp else "repo_private"
-    elif lp:
-        scope = "local_private"
-    else:
-        scope = "public"
+        scope = cs_git._clamp_boundary_scope(scope, "repo_private")
+    if lp:
+        scope = cs_git._clamp_boundary_scope(scope, "local_private")
     if parent_scope and parent_scope != "public":
-        scope = _cs_git._more_restrictive_scope(parent_scope, scope)
+        scope = cs_git._clamp_boundary_scope(
+            _norm_scope_preserving_conflict(parent_scope, cs_git), scope
+        )
     return scope
 
 
 def _sidecar_scope_lookup(sidecar_scope_map: Mapping[str, str] | None, rel_posix: str) -> str | None:
-    """Look up ``rel_posix`` (and ``_cns/`` <-> ``_eos/`` alternate) monotonically."""
+    """Look up ``rel_posix`` (and ``_cns/`` <-> ``_eos/`` alternate) preserving conflicts."""
     if not sidecar_scope_map or not rel_posix:
         return None
-    import cns_storage_git as _cs_git_sc_lk
+    cs_git = _import_cns_storage_git()
 
     norm = rel_posix.replace("\\", "/").strip("/")
+    if not norm or ".." in norm.split("/"):
+        return cs_git._SCOPE_CONFLICT
     hit = sidecar_scope_map.get(norm)
     alt: str | None = None
     if "/_cns/" in norm:
@@ -459,12 +480,12 @@ def _sidecar_scope_lookup(sidecar_scope_map: Mapping[str, str] | None, rel_posix
     elif "/_eos/" in norm:
         alt = sidecar_scope_map.get(norm.replace("/_eos/", "/_cns/", 1))
     if hit and alt:
-        return _cs_git_sc_lk._more_restrictive_scope(
-            _cs_git_sc_lk.normalize_scope_id(hit),
-            _cs_git_sc_lk.normalize_scope_id(alt),
+        return cs_git._clamp_boundary_scope(
+            _norm_scope_preserving_conflict(hit, cs_git),
+            _norm_scope_preserving_conflict(alt, cs_git),
         )
     raw = hit or alt
-    return _cs_git_sc_lk.normalize_scope_id(raw) if raw else None
+    return _norm_scope_preserving_conflict(raw, cs_git) if raw else None
 
 
 def _narrow_epic_scope_with_sidecar(
@@ -474,10 +495,13 @@ def _narrow_epic_scope_with_sidecar(
     ep_scope: str,
     sidecar_scope_map: Mapping[str, str] | None,
 ) -> str:
-    """Monotonically narrow ``ep_scope`` against epic-level sidecar entries."""
+    """Monotonically narrow ``ep_scope`` against epic-level sidecar entries preserving conflicts."""
     if not sidecar_scope_map:
         return ep_scope
-    import cns_storage_git as _cs_git_sc_ep
+    cs_git = _import_cns_storage_git()
+    conflict = cs_git._SCOPE_CONFLICT
+    if ep_scope == conflict:
+        return conflict
 
     eff_scope = ep_scope
     rel_cands: list[str] = []
@@ -500,14 +524,14 @@ def _narrow_epic_scope_with_sidecar(
             if md_real.is_relative_to(real_root):
                 _add_rel(md_real.relative_to(real_root).as_posix())
         except OSError:
-            return _cs_git_sc_ep._more_restrictive_scope(eff_scope, "local_private")
+            return conflict
     for rel_posix in rel_cands:
         try:
             sc_val = _sidecar_scope_lookup(sidecar_scope_map, rel_posix)
         except Exception:  # noqa: BLE001 — fail closed on invalid sidecar scope token
-            return _cs_git_sc_ep._more_restrictive_scope(eff_scope, "local_private")
+            return conflict
         if sc_val:
-            eff_scope = _cs_git_sc_ep._more_restrictive_scope(eff_scope, sc_val)
+            eff_scope = cs_git._clamp_boundary_scope(eff_scope, sc_val)
     return eff_scope
 
 
@@ -574,16 +598,40 @@ def _narrow_epic_scope_with_mounts(
     ep_real: Path,
     ep_scope: str,
     mount_scope_roots: list[tuple[Path, str]] | None,
+    *,
+    repo_root: Path | None = None,
 ) -> str:
     """Monotonically narrow ``ep_scope`` against configured mount ``default_scope`` floors."""
     if not mount_scope_roots:
         return ep_scope
-    import cns_storage_git as _cs_git_mnt
+    cs_git = _import_cns_storage_git()
+    conflict = cs_git._SCOPE_CONFLICT
+    if ep_scope == conflict:
+        return conflict
+    repo_res: Path | None = None
+    if repo_root is not None:
+        try:
+            repo_res = Path(os.path.realpath(str(repo_root)))
+        except OSError:
+            return conflict
 
     eff_scope = ep_scope
     for mr, m_scope in mount_scope_roots:
-        if ep_real == mr or ep_real.is_relative_to(mr):
-            eff_scope = _cs_git_mnt._more_restrictive_scope(eff_scope, m_scope)
+        try:
+            mr_res = Path(os.path.realpath(str(mr)))
+        except OSError:
+            return conflict
+        if ep_real == mr_res or ep_real.is_relative_to(mr_res):
+            if repo_res is not None and mr_res == repo_res and ep_real.is_relative_to(repo_res):
+                rel_posix = ep_real.relative_to(repo_res).as_posix()
+                if (
+                    cs_git._is_local_private_rel(rel_posix)
+                    or rel_posix.startswith("internal/founder-private/")
+                    or rel_posix == "internal/founder-private"
+                ):
+                    continue
+            norm_ms = _norm_scope_preserving_conflict(m_scope, cs_git)
+            eff_scope = cs_git._clamp_boundary_scope(eff_scope, norm_ms)
     return eff_scope
 
 
@@ -637,7 +685,9 @@ def _epic_scope_for_coverage(
         parent_scope=stream_scope,
     )
     if mount_scope_roots:
-        ep_scope = _narrow_epic_scope_with_mounts(ep_real, ep_scope, mount_scope_roots)
+        ep_scope = _narrow_epic_scope_with_mounts(
+            ep_real, ep_scope, mount_scope_roots, repo_root=real_root
+        )
     if sidecar_scope_map:
         ep_scope = _narrow_epic_scope_with_sidecar(
             real_root, ep, ep_rel, ep_scope, sidecar_scope_map
@@ -684,29 +734,33 @@ def _is_md_fence(line: str) -> bool:
 
 
 def _more_restrictive_decision_scope(a: str, b: str) -> str:
-    """Monotonically combine two raw decision ``scope_id`` values."""
+    """Monotonically combine two raw decision ``scope_id`` values, preserving conflicts."""
     a_clean = str(a or "").strip()
     b_clean = str(b or "").strip()
     if not a_clean:
         return b_clean
     if not b_clean or a_clean == b_clean:
         return a_clean
-    import cns_storage_git as _cs_git_dec_m
+    cs_git = _import_cns_storage_git()
 
-    return _cs_git_dec_m._more_restrictive_scope(
-        _cs_git_dec_m.normalize_scope_id(a_clean.lower()),
-        _cs_git_dec_m.normalize_scope_id(b_clean.lower()),
+    return cs_git._clamp_boundary_scope(
+        _norm_scope_preserving_conflict(a_clean.lower(), cs_git),
+        _norm_scope_preserving_conflict(b_clean.lower(), cs_git),
     )
 
 
 def _more_restrictive_decision_visibility(a: str, b: str) -> str:
-    """Monotonically combine two raw decision ``visibility`` values."""
+    """Monotonically combine two raw decision ``visibility`` values, preserving conflicts."""
     a_low = str(a or "").strip().lower()
     b_low = str(b or "").strip().lower()
     if not a_low:
         return b_low
     if not b_low or a_low == b_low:
         return a_low
+
+    cs_git = _import_cns_storage_git()
+    if a_low == cs_git._SCOPE_CONFLICT or b_low == cs_git._SCOPE_CONFLICT:
+        return cs_git._SCOPE_CONFLICT
 
     def _vis_bucket(v: str) -> str:
         if v == "public":
@@ -717,14 +771,14 @@ def _more_restrictive_decision_visibility(a: str, b: str) -> str:
             return v
         return "local_private"
 
-    import cns_storage_git as _cs_git_vis_m
-
     ba = _vis_bucket(a_low)
     bb = _vis_bucket(b_low)
-    merged = _cs_git_vis_m._more_restrictive_scope(
-        _cs_git_vis_m.normalize_scope_id(ba),
-        _cs_git_vis_m.normalize_scope_id(bb),
+    merged = cs_git._clamp_boundary_scope(
+        _norm_scope_preserving_conflict(ba, cs_git),
+        _norm_scope_preserving_conflict(bb, cs_git),
     )
+    if merged == cs_git._SCOPE_CONFLICT:
+        return cs_git._SCOPE_CONFLICT
     if merged == ba:
         return a_low
     if merged == bb:
@@ -1029,11 +1083,12 @@ def compute_provenance_coverage(
     if use_viewer or eff_excl_private:
         mount_scope_ok, mount_scope_roots = _load_mount_scope_roots(root)
     # Monotonically merge .eos-local/ and .cns-local/ sidecar scope maps; fail closed on symlink/corrupt sidecar.
+    cs_git_cov = _import_cns_storage_git() if (use_viewer or eff_excl_private) else None
     sidecar_ok = True
     sidecar_scope_map: dict[str, str] = {}
     if use_viewer or eff_excl_private:
         try:
-            import cns_storage_git as _cs_git_sc
+            _cs_git_sc = cs_git_cov
 
             merged_sc: dict[str, str] = {}
             for dname in (".eos-local", ".cns-local"):
@@ -1074,11 +1129,15 @@ def compute_provenance_coverage(
                     if not isinstance(k, str) or not k.strip():
                         sidecar_ok = False
                         break
-                    norm_v = _cs_git_sc.normalize_scope_id(v)
                     norm_k = k.replace("\\", "/").strip("/")
-                    if norm_k:
-                        prev = merged_sc.get(norm_k)
-                        merged_sc[norm_k] = _cs_git_sc._more_restrictive_scope(prev, norm_v) if prev else norm_v
+                    if not norm_k or ".." in norm_k.split("/"):
+                        sidecar_ok = False
+                        break
+                    norm_v = _norm_scope_preserving_conflict(v, _cs_git_sc)
+                    prev = merged_sc.get(norm_k)
+                    merged_sc[norm_k] = (
+                        _cs_git_sc._clamp_boundary_scope(prev, norm_v) if prev else norm_v
+                    )
                 if not sidecar_ok:
                     break
             if sidecar_ok:
@@ -1132,7 +1191,7 @@ def compute_provenance_coverage(
             )
             if exclude_private and ep_priv:
                 continue
-            if not eff_viewer.can_see(ep_scope):
+            if not _viewer_can_see_scope(eff_viewer, ep_scope, cs_git_cov):
                 continue
         else:
             ep_priv = _epic_is_private(
@@ -1183,6 +1242,7 @@ def compute_provenance_coverage(
                 ep_priv
                 or vis_raw in _PRIVATE_VISIBILITIES
                 or _truthy(card.meta.get("private"))
+                or _truthy(card.meta.get("is_private"))
                 or _rel_matches_private_prefix(card_rel, priv_rels_list, policy)
                 or cns_privacy.card_matches_private_policy(
                     visibility=card.opt("visibility"),
@@ -1194,38 +1254,49 @@ def compute_provenance_coverage(
                 )
             )
             if use_viewer:
-                c_is_lp = bool(
+                c_explicit_lp = bool(
                     ep_scope == "local_private"
                     or _truthy(card.meta.get("private"))
                     or _truthy(card.meta.get("is_private"))
-                    or card_vis_raw in ("private", "local_private")
+                    or card_vis_raw in ("private", "local_private", "internal")
                     or _rel_matches_private_prefix(card_rel, priv_rels_list, policy)
-                    or cns_privacy.card_has_local_private_policy(
-                        card.meta,
-                        root,
-                        epic_root=ep.root,
-                        stream_id=card.opt("stream"),
-                        tags=card.lst("tags"),
-                        policy=policy,
-                    )
                 )
                 c_explicit_scope = getattr(card, "scope_id", None) or card.meta.get("scope_id")
+                c_meta_scope = card.meta.get("scope_id")
                 c_sidecar = _sidecar_scope_lookup(sidecar_scope_map, card_rel)
                 c_scope = _derive_coverage_scope(
                     explicit_scope=c_explicit_scope,
                     visibility=card.opt("visibility"),
-                    is_local_private=c_is_lp,
+                    is_local_private=c_explicit_lp,
                     parent_scope=ep_scope,
                 )
-                if c_sidecar:
-                    c_scope = _derive_coverage_scope(
-                        explicit_scope=c_sidecar,
-                        is_local_private=False,
-                        parent_scope=c_scope,
+                if c_meta_scope and c_explicit_scope and str(c_meta_scope).strip() != str(c_explicit_scope).strip():
+                    c_scope = cs_git_cov._clamp_boundary_scope(
+                        c_scope, _norm_scope_preserving_conflict(str(c_meta_scope).strip(), cs_git_cov)
                     )
-                if is_priv and c_scope == "public":
-                    c_scope = "local_private" if c_is_lp else "repo_private"
-                if (exclude_private and is_priv) or not eff_viewer.can_see(c_scope):
+                if c_sidecar:
+                    c_scope = cs_git_cov._clamp_boundary_scope(
+                        c_scope, _norm_scope_preserving_conflict(c_sidecar, cs_git_cov)
+                    )
+                if c_scope in ("public", "repo_private"):
+                    try:
+                        c_pol_lp = bool(
+                            cns_privacy.card_has_local_private_policy(
+                                card.meta,
+                                root,
+                                epic_root=ep.root,
+                                stream_id=card.opt("stream"),
+                                tags=card.lst("tags"),
+                                policy=policy,
+                            )
+                        )
+                    except Exception:  # noqa: BLE001 — fail closed on privacy policy check errors
+                        c_pol_lp = True
+                    if c_pol_lp:
+                        c_scope = "local_private"
+                    elif is_priv and c_scope == "public":
+                        c_scope = "repo_private"
+                if (exclude_private and is_priv) or not _viewer_can_see_scope(eff_viewer, c_scope, cs_git_cov):
                     continue
                 is_priv = bool(is_priv or c_scope != "public")
             else:
@@ -1259,8 +1330,11 @@ def compute_provenance_coverage(
             dec_dept = dec_meta["department"]
             dec_depts = dec_meta.get("departments") or ([dec_dept] if dec_dept else [])
             dec_scope_raw = dec_meta["scope_id"]
+            dec_vis_conflict = bool(cs_git_cov is not None and dec_vis_raw == cs_git_cov._SCOPE_CONFLICT)
+            dec_scope_conflict = bool(cs_git_cov is not None and dec_scope_raw == cs_git_cov._SCOPE_CONFLICT)
+            dec_vis_for_policy = "" if dec_vis_conflict else dec_vis_raw
             dec_meta_dict: dict[str, Any] = {
-                "visibility": dec_vis_raw,
+                "visibility": dec_vis_for_policy,
                 "tags": dec_tags,
                 "stream": dec_stream,
                 "department": dec_dept,
@@ -1275,12 +1349,14 @@ def compute_provenance_coverage(
                 _st_dp_pairs.append((dec_stream, _extra_dp))
             is_priv = bool(
                 ep_priv
+                or dec_vis_conflict
+                or dec_scope_conflict
                 or vis_raw in _PRIVATE_VISIBILITIES
                 or dec_any_priv
                 or _rel_matches_private_prefix(dec_rel, priv_rels_list, policy)
                 or any(
                     cns_privacy.card_matches_private_policy(
-                        visibility=dec_vis_raw,
+                        visibility=dec_vis_for_policy,
                         stream_id=_st,
                         department=_dp,
                         tags=dec_tags,
@@ -1292,33 +1368,39 @@ def compute_provenance_coverage(
                 )
             )
             if use_viewer:
-                d_is_lp = bool(
+                d_explicit_lp = bool(
                     ep_scope == "local_private"
                     or dec_any_priv
-                    or dec_vis_raw in ("private", "local_private")
+                    or dec_vis_raw in ("private", "local_private", "internal")
                     or _rel_matches_private_prefix(dec_rel, priv_rels_list, policy)
-                    or any(
-                        cns_privacy.card_has_local_private_policy(
-                            {**dec_meta_dict, "stream": _st, "department": _dp},
-                            root,
-                            epic_root=ep.root,
-                            stream_id=_st,
-                            department=_dp,
-                            tags=dec_tags,
-                            policy=policy,
-                        )
-                        for _st, _dp in _st_dp_pairs
-                    )
                 )
                 d_scope = _derive_coverage_scope(
                     explicit_scope=dec_scope_raw,
                     visibility=dec_vis_raw,
-                    is_local_private=d_is_lp,
+                    is_local_private=d_explicit_lp,
                     parent_scope=ep_scope,
                 )
-                if is_priv and d_scope == "public":
-                    d_scope = "local_private" if d_is_lp else "repo_private"
-                if (exclude_private and is_priv) or not eff_viewer.can_see(d_scope):
+                if d_scope in ("public", "repo_private"):
+                    try:
+                        d_pol_lp = any(
+                            cns_privacy.card_has_local_private_policy(
+                                {**dec_meta_dict, "stream": _st, "department": _dp},
+                                root,
+                                epic_root=ep.root,
+                                stream_id=_st,
+                                department=_dp,
+                                tags=dec_tags,
+                                policy=policy,
+                            )
+                            for _st, _dp in _st_dp_pairs
+                        )
+                    except Exception:  # noqa: BLE001 — fail closed on privacy policy check errors
+                        d_pol_lp = True
+                    if d_pol_lp:
+                        d_scope = "local_private"
+                    elif is_priv and d_scope == "public":
+                        d_scope = "repo_private"
+                if (exclude_private and is_priv) or not _viewer_can_see_scope(eff_viewer, d_scope, cs_git_cov):
                     continue
                 is_priv = bool(is_priv or d_scope != "public")
             else:
@@ -1360,6 +1442,7 @@ def compute_provenance_coverage(
                         ep_priv
                         or c_vis in _PRIVATE_VISIBILITIES
                         or _truthy(raw_c.get("private"))
+                        or _truthy(raw_c.get("is_private"))
                         or _rel_matches_private_prefix(aud_rel, priv_rels_list, policy)
                         or cns_privacy.card_matches_private_policy(
                             visibility=c_vis_raw,
@@ -1371,29 +1454,37 @@ def compute_provenance_coverage(
                         )
                     )
                     if use_viewer:
-                        cl_is_lp = bool(
+                        cl_explicit_lp = bool(
                             ep_scope == "local_private"
                             or _truthy(raw_c.get("private"))
                             or _truthy(raw_c.get("is_private"))
-                            or c_vis_raw in ("private", "local_private")
+                            or c_vis_raw in ("private", "local_private", "internal")
                             or _rel_matches_private_prefix(aud_rel, priv_rels_list, policy)
-                            or cns_privacy.card_has_local_private_policy(
-                                raw_c,
-                                root,
-                                epic_root=ep.root,
-                                tags=c_tags,
-                                policy=policy,
-                            )
                         )
                         cl_scope = _derive_coverage_scope(
                             explicit_scope=raw_c.get("scope_id") or None,
-                            visibility=c_vis_raw,
-                            is_local_private=cl_is_lp,
+                            visibility=raw_c.get("visibility"),
+                            is_local_private=cl_explicit_lp,
                             parent_scope=ep_scope,
                         )
-                        if c_priv and cl_scope == "public":
-                            cl_scope = "local_private" if cl_is_lp else "repo_private"
-                        if (exclude_private and c_priv) or not eff_viewer.can_see(cl_scope):
+                        if cl_scope in ("public", "repo_private"):
+                            try:
+                                cl_pol_lp = bool(
+                                    cns_privacy.card_has_local_private_policy(
+                                        raw_c,
+                                        root,
+                                        epic_root=ep.root,
+                                        tags=c_tags,
+                                        policy=policy,
+                                    )
+                                )
+                            except Exception:  # noqa: BLE001 — fail closed on privacy policy check errors
+                                cl_pol_lp = True
+                            if cl_pol_lp:
+                                cl_scope = "local_private"
+                            elif c_priv and cl_scope == "public":
+                                cl_scope = "repo_private"
+                        if (exclude_private and c_priv) or not _viewer_can_see_scope(eff_viewer, cl_scope, cs_git_cov):
                             continue
                         c_priv = bool(c_priv or cl_scope != "public")
                     else:

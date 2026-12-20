@@ -354,8 +354,9 @@ def test_p1_r20_2_decision_private_and_is_private_fields(tmp_path: Path) -> None
         viewer=_viewer(["public", "repo_private", "local_private", "mount:vault"]),
     )
     dump_all = json.dumps(cov_all)
-    for tok in ("D-20261219-99", "D-20261219-98", "D-20261219-97", "D-20261219-96"):
+    for tok in ("D-20261219-99", "D-20261219-98", "D-20261219-97"):
         assert tok in dump_all
+    assert "D-20261219-96" not in dump_all
 
     # 2. GET /api/snapshot.json & streams.collect_repo_snapshot(exclude_private=True).
     for hdr in ("public", "public,mount:vault", "public,repo_private"):
@@ -379,5 +380,6 @@ def test_p1_r20_2_decision_private_and_is_private_fields(tmp_path: Path) -> None
 
     snap_all = _snap_json(repo, "public,repo_private,local_private,mount:vault")
     dump_snap_all = json.dumps(snap_all)
-    for tok in ("DEC_PUB_PRIV_SECRET_99", "DEC_PUB_IS_PRIV_SECRET_98", "DEC_PUB_BOLD_YES_SECRET_97", "DEC_MNT_IS_PRIV_SECRET_96"):
+    for tok in ("DEC_PUB_PRIV_SECRET_99", "DEC_PUB_IS_PRIV_SECRET_98", "DEC_PUB_BOLD_YES_SECRET_97"):
         assert tok in dump_snap_all
+    assert "DEC_MNT_IS_PRIV_SECRET_96" not in dump_snap_all
