@@ -197,22 +197,26 @@ def test_finops_config_defaults_clamping_and_validation() -> None:
     assert cns_config.load_finops_config(None) == {
         "auto_ingest_enabled": False,
         "auto_ingest_cooldown_minutes": 15,
+        "billing_mode": "api",
     }
     assert cns_config.load_finops_config({}) == {
         "auto_ingest_enabled": False,
         "auto_ingest_cooldown_minutes": 15,
+        "billing_mode": "api",
     }
     assert cns_config.load_finops_config(
         {"finops": {"auto_ingest_enabled": True, "auto_ingest_cooldown_minutes": 1}}
     ) == {
         "auto_ingest_enabled": True,
         "auto_ingest_cooldown_minutes": 5,
+        "billing_mode": "api",
     }
     assert cns_config.load_finops_config(
         {"finops": {"auto_ingest_enabled": False, "auto_ingest_cooldown_minutes": 9999}}
     ) == {
         "auto_ingest_enabled": False,
         "auto_ingest_cooldown_minutes": 1440,
+        "billing_mode": "api",
     }
 
     assert cns_config.validate_finops_config(None) == []
@@ -247,6 +251,7 @@ def test_http_settings_finops_auto_ingest_and_leaderboard_cache_hit(
         assert data_get["finops"] == {
             "auto_ingest_enabled": False,
             "auto_ingest_cooldown_minutes": 15,
+            "billing_mode": "api",
         }
         assert data_get["finops_auto_ingest_enabled"] is False
         assert data_get["finops_auto_ingest_cooldown_minutes"] == 15
@@ -301,6 +306,7 @@ def test_http_settings_finops_auto_ingest_and_leaderboard_cache_hit(
         assert data_ok["settings"]["finops"] == {
             "auto_ingest_enabled": True,
             "auto_ingest_cooldown_minutes": 60,
+            "billing_mode": "api",
         }
         assert data_ok["settings"]["finops_auto_ingest_enabled"] is True
         assert data_ok["settings"]["finops_auto_ingest_cooldown_minutes"] == 60
@@ -327,6 +333,7 @@ def test_http_settings_finops_auto_ingest_and_leaderboard_cache_hit(
         assert data_partial["settings"]["finops"] == {
             "auto_ingest_enabled": False,
             "auto_ingest_cooldown_minutes": 60,
+            "billing_mode": "api",
         }
 
         # 5. GET /api/finops/leaderboard passes through cache_hit_ratio & cache_hit_pct cleanly
