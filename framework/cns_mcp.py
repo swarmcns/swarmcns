@@ -2983,6 +2983,23 @@ def _scrub_oos_text(
     return s
 
 
+def _has_explicit_local_private_marker(rec: Mapping[str, Any]) -> bool:
+    """Return True when ``rec`` explicitly asserts ``local_private`` via flag or non-public ``visibility``."""
+    if _is_truthy_private_flag(rec.get("local_private")):
+        return True
+    raw_vis = rec.get("visibility")
+    if raw_vis is None:
+        return False
+    if raw_vis is True:
+        return True
+    vis = str(raw_vis or "").strip().lower()
+    if not vis or vis in ("public", "repo_private", "tracked"):
+        return False
+    if vis.startswith(("mount:", "tenant:", "stream:")):
+        return False
+    return True
+
+
 def _is_autopilot_record_oos_for_viewer(
     rec: Mapping[str, Any],
     *,
@@ -2995,18 +3012,58 @@ def _is_autopilot_record_oos_for_viewer(
     vis_iso_anchors: tuple[set[str], list[str], set[str], set[str]] | None = None,
 ) -> bool:
     """Return True if a ledger/skill/observation/proposal record is out of scope for ``eff_viewer``."""
+    raw_scope = str(rec.get("scope_id") or "").strip()
+    has_explicit_scope = bool(raw_scope)
     rec_scope = _item_scope_for_row(rec, include_private_key=True)
-    if not _viewer_can_see_scope(eff_viewer, rec_scope):
+    if rec_scope == _SCOPE_CONFLICT:
         return True
-    if _is_autopilot_record_private(
-        rec,
-        oos_epic_names,
-        oos_rel_prefixes,
-        oos_card_uids,
-        oos_only_card_ids,
-        check_is_private_flag=check_is_private_flag,
-    ):
+    raw_vis = rec.get("visibility")
+    has_explicit_vis = raw_vis is not None and (raw_vis is True or bool(str(raw_vis or "").strip()))
+    has_generic_priv = (
+        _is_truthy_private_flag(rec.get("is_private"))
+        or _is_truthy_private_flag(rec.get("private"))
+    )
+    has_explicit_lp = _has_explicit_local_private_marker(rec)
+    has_iso_anchor = (
+        False
+        if has_explicit_scope
+        else _record_has_visible_isolated_anchor(rec, eff_viewer, vis_iso_anchors)
+    )
+    if not has_explicit_scope and has_explicit_lp and has_iso_anchor:
+        # Cross-boundary conflict: explicit local_private / local_private-tier visibility
+        # combined with an isolated-scope anchor -> drop as _SCOPE_CONFLICT for ALL viewers.
         return True
+    is_generic_iso_anchored = (
+        not has_explicit_scope
+        and not has_explicit_vis
+        and not has_explicit_lp
+        and has_generic_priv
+        and has_iso_anchor
+    )
+    if not is_generic_iso_anchored:
+        if not _viewer_can_see_scope(eff_viewer, rec_scope):
+            return True
+        if _is_autopilot_record_private(
+            rec,
+            oos_epic_names,
+            oos_rel_prefixes,
+            oos_card_uids,
+            oos_only_card_ids,
+            check_is_private_flag=check_is_private_flag,
+        ):
+            return True
+    else:
+        if check_is_private_flag:
+            return True
+        if _is_autopilot_record_private(
+            rec,
+            oos_epic_names,
+            oos_rel_prefixes,
+            oos_card_uids,
+            oos_only_card_ids,
+            check_is_private_flag=False,
+        ):
+            return True
     for txt_k in ("name", "summary", "reason", "content"):
         tv = rec.get(txt_k)
         if isinstance(tv, str) and tv and _text_mentions_out_of_scope_card(
@@ -9407,7 +9464,7 @@ def _tool_autopilot_status(server: "EosMcpServer", args: dict[str, Any]) -> dict
     )
     ap_vis_iso_anchors = (
         _collect_visible_isolated_anchors(server.repo_root, eff_viewer_ap)
-        if not ap_fail_closed and not eff_viewer_ap.can_see("local_private") and ap_has_isolated
+        if not ap_fail_closed and ap_has_isolated
         else None
     )
     use_binary_priv_sets = bool(exclude_private and not ap_has_isolated)
@@ -9423,6 +9480,7 @@ def _tool_autopilot_status(server: "EosMcpServer", args: dict[str, Any]) -> dict
     filt_rel_prefixes = list(dict.fromkeys([*oos_rel_prefixes, *private_rel_prefixes]))
     filt_card_uids = set(oos_card_uids) | set(private_card_uids)
     filt_only_cids = set(oos_only_cids) | set(private_only_card_ids)
+    ap_has_iso_anchors = bool(ap_vis_iso_anchors and any(ap_vis_iso_anchors))
     need_ap_filter = bool(
         ap_fail_closed
         or exclude_private
@@ -9430,6 +9488,7 @@ def _tool_autopilot_status(server: "EosMcpServer", args: dict[str, Any]) -> dict
         or filt_rel_prefixes
         or filt_card_uids
         or filt_only_cids
+        or ap_has_iso_anchors
         or not eff_viewer_ap.can_see("local_private")
     )
 
@@ -10268,14 +10327,16 @@ def _reflex_item_has_visible_isolated_anchor(
     item: Mapping[str, Any],
     viewer: Any,
     vis_iso_anchors: tuple[set[str], list[str], set[str], set[str]] | None,
+    *,
+    allow_none_viewer: bool = False,
 ) -> bool:
     """Return True only when a ``private=True`` reflex item anchors to a non-core scope visible to ``viewer``."""
-    if viewer is None:
+    if viewer is None and not allow_none_viewer:
         return False
     cs = streams_mod._storage_spi()
     item_scope = str(item.get("scope_id") or "").strip()
     if item_scope:
-        if item_scope == _SCOPE_CONFLICT:
+        if viewer is None or item_scope == _SCOPE_CONFLICT:
             return False
         try:
             norm_scope = cs.normalize_scope_id(item_scope.lower())
@@ -10354,6 +10415,18 @@ def _sanitize_reflex_items_list(
             continue
         item_eff_scope = _item_scope_for_row(item, include_private_key=False)
         if item_eff_scope == _SCOPE_CONFLICT:
+            continue
+        has_explicit_item_scope = bool(str(item.get("scope_id") or "").strip())
+        if (
+            not has_explicit_item_scope
+            and (
+                _has_explicit_local_private_marker(item)
+                or _is_truthy_private_flag(item.get("is_private"))
+            )
+            and _reflex_item_has_visible_isolated_anchor(
+                item, viewer, vis_iso_anchors, allow_none_viewer=True
+            )
+        ):
             continue
         if viewer is not None and not _viewer_can_see_scope(viewer, item_eff_scope):
             continue
@@ -10472,7 +10545,7 @@ def _tool_reflex_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
     )
     rx_vis_iso_anchors = (
         _collect_visible_isolated_anchors(server.repo_root, eff_viewer_rx)
-        if not eff_viewer_rx.can_see("local_private") and rx_has_isolated
+        if rx_has_isolated
         else None
     )
     private_epic_names, private_rel_prefixes, private_epic_dirs = (
@@ -10722,15 +10795,17 @@ def _tool_skills_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[st
     filt_only_cids = set(oos_only_cids) | set(priv_only_cids)
     sk_vis_iso_anchors = (
         _collect_visible_isolated_anchors(server.repo_root, eff_viewer_sk)
-        if not eff_viewer_sk.can_see("local_private") and sk_has_isolated
+        if sk_has_isolated
         else None
     )
+    sk_has_iso_anchors = bool(sk_vis_iso_anchors and any(sk_vis_iso_anchors))
     need_sk_filter = bool(
         exclude_private
         or filt_ep_names
         or filt_rel_prefixes
         or filt_card_uids
         or filt_only_cids
+        or sk_has_iso_anchors
         or not eff_viewer_sk.can_see("local_private")
     )
 
