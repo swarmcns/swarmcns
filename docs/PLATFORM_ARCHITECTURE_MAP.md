@@ -1,6 +1,6 @@
 # SwarmCNS™ Platform Architecture & Capabilities Map
 
-A complete, numbered hierarchical guide to **SwarmCNS `v2.6.1`** — **the agentic nervous system**, a breakthrough cross-platform coordination layer for AI agents and swarms — organizing every subsystem, guardrail, integration, workflow methodology, optional module, and operational handbook into one scannable tree. Lightweight core by default (`cns init --profile light` + `epic.py new -> claim -> verify -> release -> checkpoint`, zero daemons, zero DBs, pure stdlib + `PyYAML`), with every advanced layer below **100% opt-in** (or enabled reversibly via `cns init --profile full` / `cns upgrade-profile`). Use the Table of Contents below to jump straight to any layer of the platform.
+A complete, numbered hierarchical guide to **SwarmCNS `v2.6.2`** — **the agentic nervous system**, a breakthrough cross-platform coordination layer for AI agents and swarms — organizing every subsystem, guardrail, integration, workflow methodology, optional module, and operational handbook into one scannable tree. Lightweight core by default (`cns init --profile light` + `epic.py new -> claim -> verify -> release -> checkpoint`, zero daemons, zero DBs, pure stdlib + `PyYAML`), with every advanced layer below **100% opt-in** (or enabled reversibly via `cns init --profile full` / `cns upgrade-profile`). Use the Table of Contents below to jump straight to any layer of the platform.
 
 > Looking for low-level storage semantics and concurrency limits? See [docs/ARCHITECTURE.md](ARCHITECTURE.md). Looking for how SwarmCNS compares with hosted software factories, agent harnesses, and orchestration frameworks? See [docs/COMPARISON_MATRIX.md](COMPARISON_MATRIX.md).
 
@@ -232,7 +232,7 @@ Cards support **13 opt-in Specialist Personas** (`framework/cns_templates/person
 
 SwarmCNS's core security and concurrency invariants are verified across four stacked layers:
 
-| Layer | Technology | Current Verified Coverage (`v2.6.1`) |
+| Layer | Technology | Current Verified Coverage (`v2.6.2`) |
 | :--- | :--- | :--- |
 | **1. Static CI Ratchets** | `scripts/check_cns_invariants.py` | Zero `shell=True`, zero `framework -> modules`, `0` raw-IO/atomic AST debt across all SPI-routed modules, front-door external-hygiene ratchet, i18n parity, privacy (`PRIV-05`/`PRIV-06`), context-budget ceilings, guard/except-pass, zero GC deletions, extension escape-wall, ambient & chain/followon POST guards, never-tracked & lock-order ratchets, constitution & anchor ratchets |
 | **2. Seeded Chaos Fuzzing & Eval Gates** | Pure Python stdlib property/chaos + `4,175` tests (`319` test files) | Multi-process claim races, corruption recovery, symlink/traversal, chain TOCTOU/harvester/PGID fuzzing, mandate/rollback/privacy-posture fuzzing, `$0` Advanced Test Lab, 20–50 agent `--multi-backend` chaos scale sims, and deterministic Eval Regression Gates |

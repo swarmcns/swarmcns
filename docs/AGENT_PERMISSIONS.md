@@ -226,29 +226,33 @@ Run SwarmCNS's read-only board and queue commands via the Global Trusted CLI aga
 ~/.cns/bin/cns --repo <path-to-repo> ready --epic <EPIC_DIR>
 ```
 
-#### (b) Built-In SwarmCNS MCP Server Over `stdio` (`--profile readonly` vs. Default `core`)
+#### (b) Built-In SwarmCNS MCP Server (`stdio` or Loopback Streamable-HTTP)
 
-Start SwarmCNS's zero-dependency `stdio` MCP server locally on your machine with `--profile readonly` (`34` read-only tools, zero writes) while keeping mutations and card claims approval-gated — or use the compact **`core`** profile (`20` tools, the default for `cns-mcp` / `cns mcp serve` when `--profile` is omitted) alongside `owner_readonly` (`34`), `inbox_only` (`2`), `cos` (`69`), and `full` (`71`):
+Start SwarmCNS's zero-dependency MCP server locally on your machine with `--profile owner_readonly` or `--profile readonly` (`44` read-only tools, zero writes) while keeping mutations and card claims approval-gated — or use the compact **`core`** profile (`20` tools, the default for `cns-mcp` / `cns mcp serve` when `--profile` is omitted) alongside `inbox_only` (`2`), `cos` (`85`), and `full` (`87`). For cloud assistants such as Grok Bot that connect over HTTPS, run the built-in loopback Streamable-HTTP transport behind a zero-open-port tunnel (for example, Cloudflare Tunnel) rather than exposing a port publicly:
 
 ```sh
-# Start the local read-only MCP stdio server on your workstation (34 read-only tools)
-~/.cns/bin/cns --repo <path-to-repo> mcp serve --profile readonly
+# Start the local read-only MCP stdio server on your workstation (44 read-only tools)
+~/.cns/bin/cns --repo <path-to-repo> mcp serve --profile owner_readonly
 
-# Or start the compact default core MCP profile (20 tools: 10 read, 2 intake, 6 CoS write, 2 claim/release)
+# Or start the compact default core MCP profile (20 tools: 8 read, 2 intake, 8 CoS write, 2 claim/release)
 ~/.cns/bin/cns --repo <path-to-repo> mcp serve --profile core
+
+# Or start the loopback-only Streamable-HTTP MCP server for a zero-open-port HTTPS tunnel (e.g. Cloudflare Tunnel)
+~/.cns/bin/cns --repo <path-to-repo> mcp serve --transport http --port 8766 --profile owner_readonly
 ```
 
-The `--profile readonly` server exposes all 34 read-only SwarmCNS tools (zero writes), whereas `--profile core` narrows the tool surface to `20` core tools (`10` read, `2` intake [`cns_intake_add`, `cns_intake_resolve`], `6` CoS write, and `2` execution claim/release tools; `HUMAN_ONLY_ESCAPE_TOOLS` stay blocked across every profile):
+Both `--profile readonly` and `--profile owner_readonly` expose all `44` read-only SwarmCNS tools (zero writes), whereas `--profile core` narrows the tool surface to `20` core tools (`8` read, `2` intake [`cns_intake_add`, `cns_intake_resolve`], `8` CoS write, and `2` execution claim/release tools; `HUMAN_ONLY_ESCAPE_TOOLS` stay blocked across every profile). The loopback HTTP server (`--transport http`) binds strictly to `127.0.0.1` / `::1` / `localhost`, enforces SHA-256 hashed bearer tokens stored in `0o600` `.cns-local/mcp_http_tokens.json`, rate-limits per token (`60 req/min` default), and records an audit log in `0o600` `.cns-local/mcp_http_audit.jsonl`:
 
-| Tool Category | Exposed Read-Only Tools (`readonly` Profile) |
+| Tool Category | Exposed Read-Only Tools (`readonly` / `owner_readonly`, `44` Total) |
 | :--- | :--- |
-| **Epics, Cards & Search** | `cns_overview`, `cns_ready`, `cns_card_read`, `cns_search`, `cns_recall_related` |
-| **Board, Orchestrator & Autopilot** | `cns_board_snapshot`, `cns_sentinel_check`, `cns_orchestrator_tick`, `cns_autopilot_status`, `cns_reflex_status`, `cns_skills_status` |
-| **Worktrees, Proofs & FinOps** | `cns_list_worktrees`, `cns_worktree_status`, `cns_get_card_dirty_diff`, `cns_check_pr_proof`, `cns_finops_leaderboard` |
-| **Security, Trust & Quotas** | `cns_verify_repo`, `cns_trust_status`, `cns_usage_show`, `cns_notify_status` |
-| **Validation, Rules & Ops** | `cns_validate`, `cns_check_rules`, `cns_ops_due` |
+| **Epics, Cards, Search & Freshness (6)** | `cns_overview`, `cns_ready`, `cns_card_read`, `cns_search`, `cns_recall_related`, `cns_resolve_source_id` |
+| **Board, Ambient, Chains & Follow-Ons (8)** | `cns_board_snapshot`, `cns_ambient_status`, `cns_chain_status`, `cns_followon_list`, `cns_sentinel_check`, `cns_orchestrator_tick`, `cns_autopilot_status`, `cns_autopilot_report` |
+| **Triage, Hygiene, Catalogs & Strategy (12)** | `cns_next_batch`, `cns_backlog_hygiene`, `cns_bulk_preview`, `cns_housekeep_plan`, `cns_strategy_digest`, `cns_personas_catalog`, `cns_teams_list`, `cns_workflows_list`, `cns_workflow_plan`, `cns_reflex_status`, `cns_skills_status`, `cns_skills_catalog_search` |
+| **Worktrees, Proofs, Models & FinOps (7)** | `cns_list_worktrees`, `cns_worktree_status`, `cns_get_card_dirty_diff`, `cns_check_pr_proof`, `cns_models_status`, `cns_finops_leaderboard`, `cns_usage_show` |
+| **Security, Trust, Governance & Cross-Repo (6)** | `cns_verify_repo`, `cns_trust_status`, `cns_cross_repo_status`, `cns_mandate_check_change`, `cns_notify_status`, `cns_upstream_status` |
+| **Validation, Preflight, OpenAPI & Ops (5)** | `cns_validate`, `cns_preflight_check`, `cns_check_rules`, `cns_openapi_list`, `cns_ops_due` |
 
-*(See the [Chief of Staff MCP Handbook](handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md#6-choosing-a-profile-readonly-vs-owner_readonly-vs-inbox_only-vs-cos-vs-full) for parameter details and security guarantees.)*
+*(See the [Chief of Staff MCP Handbook](handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md#6-choosing-a-profile-readonly-vs-owner_readonly-vs-inbox_only-vs-cos-vs-full) for parameter details, bearer-token management, and security guarantees.)*
 
 ### Option B — Public GitHub Sources Only (No Local Access)
 
@@ -259,10 +263,10 @@ When local execution is unavailable or you are inspecting a public repository wi
 
 ### Note on Custom Connectors (Common Pitfalls)
 
-> **Important:** Do **not** configure Grok Bot's **Custom Connectors** to launch a local SwarmCNS MCP server:
+> **Important:** When connecting Grok Bot's **Custom Connectors** to SwarmCNS:
 >
-> 1. **`Command` connectors run in the cloud, not on your machine:** Grok Bot's `Command` custom connector executes inside Grok Bot's cloud computer. Pointing it at a local `~/.cns/bin/cns mcp serve` path fails with `spawn ... ENOENT` (file not found).
-> 2. **`Remote HTTPS` does not apply:** `cns mcp serve` speaks local `stdio` JSON-RPC 2.0 only and does not expose an HTTPS endpoint. Use **Option A** above instead.
+> 1. **`Command` connectors run in the cloud, not on your machine:** Grok Bot's `Command` custom connector executes inside Grok Bot's cloud computer. Pointing it at a local `~/.cns/bin/cns mcp serve` path fails with `spawn ... ENOENT` (file not found). Use local `stdio` via **Option A** above instead.
+> 2. **`Remote HTTPS` requires a zero-open-port tunnel to loopback HTTP MCP:** Start `~/.cns/bin/cns --repo <path-to-repo> mcp serve --transport http --port 8766 --profile owner_readonly` locally and front it with a zero-open-port HTTPS tunnel (such as Cloudflare Tunnel) with bearer-token authentication — never bind the HTTP MCP server directly to a public network interface.
 
 [↑ Back to Top](#table-of-contents)
 

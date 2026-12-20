@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: e3126ca02fbbaadcd9ffceeeae302e20b95195da9e245c337002eb9fd89773a6 -->
+<!-- cns-i18n-source-sha256: 9822dc361285d0d868fb6078d8a84afc4516140438889bb9188689cc4dc9082d -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — Das zentrale Nervensystem für KI-Coding-Agenten](../../docs/images/swarmcns-cover.png)
 
@@ -155,12 +155,15 @@ Oder füge den **[Einstiegs-Prompt](../../instructions/GET_STARTED_PROMPT.md)** 
 
 ---
 
-## Was ist neu in `v2.6.1`
+## Was ist neu in `v2.6.2`
 
-- **Doctor-Sicherheitsprüfungen (`DOC-22` & `DOC-23`) & Pre-Push-Branch-Prüfung:** `cns doctor` warnt jetzt vor nicht gemergten lokalen Git-Branches vor Push oder Release (`DOC-22`) und markiert nicht expandierte `~/`-Pfade in IDE-MCP-Konfigurationen (`DOC-23`) ([`CHANGELOG.md#261--2026-12-20`](../../CHANGELOG.md#261--2026-12-20)).
-- **Schnellere Dashboard-Einstellungen & klarere Einstiegsseiten:** Stat-basiertes, nach Betrachter isoliertes Caching beschleunigt die Dashboard-Einstellungen in großen Multi-Epic-Repositories; aktualisierte Sim-Lab-Vorlagen, eine für externe Leser überarbeitete README in allen 7 übersetzten Einstiegsseiten und eine statische Hygieneprüfung halten die Doku präzise und frei von internem Jargon.
+- **Schnelles Warm-Start-Dashboard-Caching & sekundäre Endpoint-ETags:** Öffnet und aktualisiert große Multi-Epic-Repositories deutlich schneller durch Single-Pass-Snapshot-Indexierung, einen privaten `0o600`-Warm-Start-Festplattencache, nicht-blockierendes Vorwärmen beim Start sowie `ETag`/`304`-Caching für FinOps, Chronologie, Follow-ons, Chains, Worktrees und Regelprüfungen ([`CHANGELOG.md#262--2026-12-20`](../../CHANGELOG.md#262--2026-12-20)).
+- **Präzisere FinOps-Zuordnung & Datumsfenster-Filter:** Repariert fehlerhafte Prompt-Cache-Nenner in Rollups automatisch, grenzt Transkripte aus Geschwister-Repositories ab, normalisiert Modell-Anzeigenamen, ergänzt `--since-days` (`All` / `7d` / `30d` im Dashboard) und schlüsselt nicht zugeordnete Ausgaben samt letztem Importzeitpunkt auf.
+- **Aktualisierte MCP-Zugriffshinweise:** Aktualisiert [`docs/AGENT_PERMISSIONS.md`](../../docs/AGENT_PERMISSIONS.md) mit den exakten Least-Privilege-Tool-Zahlen aller 6 MCP-Profile (`44` Nur-Lesen, `20` Standard-Core, `85` CoS, `87` voll) sowie präzisen Hinweisen zum Loopback-Streamable-HTTP-Tunnel für Cloud-Assistenten.
 
 ### Jüngste Releases
+
+- **Doctor-Sicherheitsprüfungen & Einstellungs-Cache (`v2.6.1`):** Fügte Nur-Lese-Prüfungen in `cns doctor` für nicht gemergte lokale Git-Branches (`DOC-22`) und nicht expandierte `~/`-Pfade in IDE-MCP-Konfigurationen (`DOC-23`), betrachter-isoliertes Caching für Dashboard-Einstellungen, aktualisierte Sim-Lab-Vorlagen und eine statische Hygieneprüfung für Einstiegsseiten hinzu ([`CHANGELOG.md#261--2026-12-20`](../../CHANGELOG.md#261--2026-12-20)).
 
 - **Austauschbare Speicher-Backends, Multi-Silo-Isolation & Quellen-Aktualität (`v2.6.0`):** Standardmäßig einfaches Git ohne Einrichtung, oder binde Begleit-Repos, lokale SQLite-Datenbanken und eigene Plugins in jedem Workflow ein — mit isolierter Sichtbarkeit, getrennten Such-Shards, `cns resolve`-Aktualitätsprüfung, integriertem `$0`-4-Silo-Sim-Lab, automatischer MCP-Workspace-Erkennung und 3,5×–8× schnelleren Hot Paths ([Speichersubstrat-Leitfaden](../../docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md) · [`CHANGELOG.md#260--2026-12-19`](../../CHANGELOG.md#260--2026-12-19)).
 - **Härtung von Datenschutz, Vertrauen & Audit (`v2.5.2`):** Fail-closed-Datenschutzprüfungen über alle Karten-Links hinweg, echte Blob-basierte Git-Hooks, Bereinigung geheimer `age`-Schlüssel und vertrauenswürdige `ssh-keygen`-Auflösung ([`CHANGELOG.md#252--2026-12-18`](../../CHANGELOG.md#252--2026-12-18)).
@@ -214,7 +217,7 @@ Alle Unterbefehle, Metaswarm-Board-Operationen, Sandbox-Prüfungen und MCP-Serve
 
 SwarmCNS entstand beim Schreiben von rund **15 Millionen Zeilen agentischen Codes** über Cursor, Claude Code, Codex und Antigravity — und nutzt sich heute selbst, um Multi-IDE-Metaswarms auf seiner eigenen Codebasis zu koordinieren. Erstellt und gepflegt von **Nova Spivack**, wurde SwarmCNS kollaborativ entwickelt mit:
 
-1. **Antigravity** — Hauptentwickler und Multi-Agenten-Metaswarm-Orchestrator von SwarmCNS `v0.1` bis `v2.6.1`, verantwortlich für die Git-native Kern-CLI, den MCP-Server, das lokale Dashboard, optionale Module und die formale Verifikations-Suite.
+1. **Antigravity** — Hauptentwickler und Multi-Agenten-Metaswarm-Orchestrator von SwarmCNS `v0.1` bis `v2.6.2`, verantwortlich für die Git-native Kern-CLI, den MCP-Server, das lokale Dashboard, optionale Module und die formale Verifikations-Suite.
 2. **Claude Code** — Multi-IDE-Co-Entwicklung, Beiträge zum optionalen Modul für Theorie & Schlussfolgern sowie Multi-Session-Tests.
 3. **Codex** — Multi-IDE-Koordinationstests, CLI-Verfeinerung und Code-Reviews.
 4. **Grok Build (ehemals Cursor)** — Multi-IDE-Koordinationstests, Workspace-Integration und UI-Iteration.

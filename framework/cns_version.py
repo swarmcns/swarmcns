@@ -4,16 +4,16 @@ from __future__ import annotations
 
 from typing import Any
 
-CNS_VERSION = "2.6.1"
+CNS_VERSION = "2.6.2"
 EOS_VERSION = CNS_VERSION
 
 CNS_WHATS_NEW: dict[str, Any] = {
     "version": CNS_VERSION,
-    "headline": "Doctor Unmerged-Branch & MCP Hygiene Checks, Cached Settings & External-Reader Front Doors",
+    "headline": "Fast Warm-Start Dashboard Caching, Accurate FinOps Attribution & Updated MCP Guidance",
     "highlights": [
-        "New read-only `cns doctor` checks: `DOC-22` surfaces unmerged local Git branches before pushing or cutting a release, and `DOC-23` flags unexpanded `~/` paths in repo-local and global IDE MCP configs.",
-        "Viewer-isolated stat-keyed caching for `GET /api/streams/settings` in the local Dashboard (`framework/cns_site.py`), plus updated `cns sim-lab` emitted templates and bumped `pytest-xdist>=3.9.0,<4`.",
-        "Refreshed external-reader `README.md` across all 7 front-door translations, cleaned public docs, and a static CI ratchet preventing internal dev jargon from leaking into public front doors.",
+        "Faster Dashboard loads and refreshes via single-pass snapshot indexing, viewer-isolated stat-keyed caching, a default-on `0o600` warm-start disk cache (`.cns-local/dashboard_snapshot_cache.json`), non-blocking startup pre-warm, and `ETag`/`304 Not Modified` caching on secondary endpoints.",
+        "More accurate Empirical FinOps tracking: self-heals corrupted prompt-cache denominators across rollups, fences cross-repo Antigravity sibling transcripts, normalizes display-name model slugs, adds `--since-days` / `?since_days=` date-window filtering, and reports `unattributed_breakdown` with `last_ingest_at`.",
+        "Updated `docs/AGENT_PERMISSIONS.md` with exact least-privilege MCP tool counts (`44` readonly, `44` owner_readonly, `2` inbox_only, `20` core default, `85` cos, `87` full) and accurate loopback Streamable-HTTP (`--transport http --port 8766`) tunnel guidance for cloud assistants.",
     ],
     "release_url": f"https://github.com/swarmcns/swarmcns/releases/tag/v{CNS_VERSION}",
 }

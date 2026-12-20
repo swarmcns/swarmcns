@@ -362,6 +362,7 @@ python3 cns/epic.py top --portfolio --once --plain
 ~/.cns/bin/cns usage show --card S1-01 --repo /path/to/your-repo
 python3 cns/epic.py usage ingest --tool all --since 48 --dry-run
 python3 cns/epic.py usage otlp-listen --host 127.0.0.1 --port 4318 --json-status
+python3 cns/epic.py usage leaderboard --since-days 7
 python3 cns/epic.py usage leaderboard --share-card
 python3 cns/epic.py usage leaderboard --json
 python3 cns/epic.py bakeoff compare ../wt-a ../wt-b --card S1-01 --epic specs/EPIC_001_APP

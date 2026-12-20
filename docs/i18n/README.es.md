@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: e3126ca02fbbaadcd9ffceeeae302e20b95195da9e245c337002eb9fd89773a6 -->
+<!-- cns-i18n-source-sha256: 9822dc361285d0d868fb6078d8a84afc4516140438889bb9188689cc4dc9082d -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — El Sistema Nervioso Central para Agentes de Programación IA](../../docs/images/swarmcns-cover.png)
 
@@ -155,12 +155,15 @@ También puedes pegar el **[Prompt de Inicio](../../instructions/GET_STARTED_PRO
 
 ---
 
-## Novedades en `v2.6.1`
+## Novedades en `v2.6.2`
 
-- **Controles de seguridad de Doctor (`DOC-22` y `DOC-23`) y auditoría de ramas antes del push:** `cns doctor` ahora advierte sobre ramas Git locales sin fusionar antes de publicar o hacer push (`DOC-22`) y detecta rutas `~/` sin expandir en configuraciones MCP de IDE (`DOC-23`) ([`CHANGELOG.md#261--2026-12-20`](../../CHANGELOG.md#261--2026-12-20)).
-- **Ajustes del Panel más rápidos y portada pública más clara:** La caché aislada por lector y basada en estado de archivos acelera la sección de Ajustes del Panel en repositorios grandes con múltiples épicas; además, se renovaron las plantillas de Sim-Lab, se reescribió el README para lectores externos en los 7 idiomas traducidos y se añadió una verificación estática para evitar jerga interna en las páginas de entrada.
+- **Caché de arranque en caliente rápida del Panel y ETag en endpoints secundarios:** Abre y actualiza mucho más rápido en repositorios grandes con múltiples épicas gracias a la indexación de instantáneas en una sola pasada, caché en disco privada `0o600`, precalentamiento no bloqueante al iniciar y caché `ETag`/`304` en FinOps, cronología, seguimientos, cadenas, worktrees y comprobaciones de reglas ([`CHANGELOG.md#262--2026-12-20`](../../CHANGELOG.md#262--2026-12-20)).
+- **Atribución de FinOps más precisa y filtro por ventana de fechas:** Autorrepara denominadores de caché de prompts en resúmenes, aísla transcripciones de repositorios hermanos, normaliza nombres de modelo legibles, añade el filtro `--since-days` (`All` / `7d` / `30d` en el Panel) y desglosa el gasto sin atribuir junto con la última fecha de importación.
+- **Guía de acceso MCP actualizada:** Renueva [`docs/AGENT_PERMISSIONS.md`](../../docs/AGENT_PERMISSIONS.md) con el conteo exacto de herramientas de mínimo privilegio en los 6 perfiles MCP (`44` solo lectura, `20` núcleo predeterminado, `85` CoS, `87` completo) y la guía precisa de túnel Streamable-HTTP en loopback para asistentes en la nube.
 
 ### Lanzamientos recientes
+
+- **Controles de seguridad de Doctor y caché de Ajustes (`v2.6.1`):** Añadió comprobaciones de solo lectura en `cns doctor` para ramas Git locales sin fusionar (`DOC-22`) y rutas `~/` sin expandir en configuraciones MCP de IDE (`DOC-23`), caché aislada por lector para Ajustes del Panel, plantillas Sim-Lab actualizadas y verificación estática de higiene en las páginas de entrada ([`CHANGELOG.md#261--2026-12-20`](../../CHANGELOG.md#261--2026-12-20)).
 
 - **Backends de almacenamiento acoplables, aislamiento multisilo y frescura de fuentes (`v2.6.0`):** Mantén Git plano sin configuración por defecto o monta repositorios Git complementarios, bases SQLite locales y plugins personalizados en todo el flujo — con visibilidad aislada, búsqueda segmentada, verificación de frescura `cns resolve`, Sim-Lab integrado de 4 silos a `$0`, descubrimiento automático de espacios MCP y aceleraciones de 3.5×–8× en rutas críticas ([Guía de Sustrato de Almacenamiento](../../docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md) · [`CHANGELOG.md#260--2026-12-19`](../../CHANGELOG.md#260--2026-12-19)).
 
@@ -215,7 +218,7 @@ Consulta cada subcomando, operación del tablero Meta-enjambre, verificación de
 
 SwarmCNS nació tras escribir aproximadamente **15 millones de líneas de código con agentes** entre Cursor, Claude Code, Codex y Antigravity — y después usar el propio SwarmCNS para coordinar Meta-enjambres multi-IDE sobre su propio código. Creado y mantenido por **Nova Spivack**, SwarmCNS ha sido construido en colaboración por:
 
-1. **Antigravity** — Constructor principal y orquestador de Meta-enjambres multi-agente desde SwarmCNS `v0.1` hasta `v2.6.1`, liderando la CLI nativa en Git, el servidor MCP, el Panel local, los módulos opcionales y la suite de verificación formal.
+1. **Antigravity** — Constructor principal y orquestador de Meta-enjambres multi-agente desde SwarmCNS `v0.1` hasta `v2.6.2`, liderando la CLI nativa en Git, el servidor MCP, el Panel local, los módulos opcionales y la suite de verificación formal.
 2. **Claude Code** — Codesarrollo multi-IDE, aportes al módulo opcional Theory & Reasoning y pruebas multisesión.
 3. **Codex** — Pruebas de coordinación multi-IDE, refinamiento de la CLI y revisiones de código.
 4. **Grok Build (antes Cursor)** — Pruebas de coordinación multi-IDE, integración de espacio de trabajo e iteración de interfaz.

@@ -969,7 +969,7 @@ python3 cns/epic.py top --once --json
 
 `framework/cns_finops.py` and `framework/cns_finops_parsers.py` track **Verified Done**, **Rework** (`rework_reclaim`, `rework_verify_fail`, `rework_rewind`, `abandoned`), and **Unattributed** spend in gitignored `.cns-local/usage_ledger.json` (`0600`) via `epic.py usage record` or strictly opt-in bounded `epic.py usage ingest` (Claude Code and Codex JSONL logs only; never touches `.pb` or SQLite).
 
-- **Pricing overrides & modes:** Define exact rates or set `"billing_mode": "subscription"` or `"local"` (`$0.00`) in `.cns-local/pricing.json` (per-repo) or `~/.cns/pricing.json` (user-global), audited for `0600` hygiene and staleness by Doctor `DOC-15`. Share anonymized metrics safely with `epic.py usage leaderboard --share-card` or MCP `cns://finops`.
+- **Pricing overrides, date windows & attribution (`v2.6.2`):** Define exact rates or set `"billing_mode": "subscription"` or `"local"` (`$0.00`) in `.cns-local/pricing.json` (per-repo) or `~/.cns/pricing.json` (user-global), audited for `0600` hygiene and staleness by Doctor `DOC-15`. Filter the leaderboard by rolling window with `--since-days 7` / `30` (or `All` / `7d` / `30d` in the Dashboard), inspect `unattributed_breakdown` (`multi_card_session`, `swarm_worker_session`, `non_card_chat`, `unverified_card`) and `last_ingest_at`, and rely on self-healing prompt-cache denominators, sibling-repo Antigravity transcript fencing, and display-name model slug normalization. Share anonymized metrics safely with `epic.py usage leaderboard --share-card` or MCP `cns://finops`.
 
 ```sh
 # Opt in to ingesting recent local logs and inspect the FinOps leaderboard

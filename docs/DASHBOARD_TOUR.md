@@ -35,7 +35,7 @@ python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766
 
 ## Overview & 3-Mode Live Progress Map
 
-Overview displays the 3-mode Live Progress Map, active-epic KPIs, the Next-Batch summary strip, a compact **Storage Substrate** strip (`git_plain`, `companion_git`, `sqlite_local`, or `swarmcns.plugins` mount status and tri-state coverage badge), and a compact **Upstream Drift Radar** card summarizing opt-in upstream watches (`Clean`, `Actionable`, or `Disabled (Opt-In)` with a quick **Configure Radar** link into Settings).
+Overview displays the 3-mode Live Progress Map, active-epic KPIs, the Next-Batch summary strip, a compact **Storage Substrate** strip (`git_plain`, `companion_git`, `sqlite_local`, or `swarmcns.plugins` mount status and tri-state coverage badge), and a compact **Upstream Drift Radar** card summarizing opt-in upstream watches (`Clean`, `Actionable`, or `Disabled (Opt-In)` with a quick **Configure Radar** link into Settings). Single-pass snapshot indexing, a private `0o600` warm-start disk cache (`.cns-local/dashboard_snapshot_cache.json`), non-blocking startup pre-warm, and `ETag`/`304` tab caching keep loads fast on large multi-epic repositories; the **FinOps** tab adds an **`All` / `7d` / `30d`** date-window selector and a compact **Unattributed Breakdown** strip (multi-card swarm coordination, swarm workers, non-card chats, and unverified/in-progress cards alongside the last import timestamp).
 
 ![SwarmCNS Dashboard Overview — Dark Mode](images/dashboard-overview.png)
 
