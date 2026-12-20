@@ -1277,15 +1277,24 @@ def _strip_effort_suffixes(name: str) -> str:
 
 
 def _pricing_name_candidates(raw_model: str) -> list[str]:
-    """Ordered, de-duplicated lookup names: raw, provider-stripped, effort-stripped, dot-normalized."""
-    clean = str(raw_model or "").strip().lower()
+    """Ordered, de-duplicated lookup names: raw, slug-normalized, provider-stripped, effort-stripped, dot-normalized."""
+    raw = str(raw_model or "").strip()
+    clean = raw.lower()
     if not clean:
         return []
-    base_names = [clean]
-    if "/" in clean:
-        base_names.append(clean.split("/", 1)[-1])
-    bare_slug = clean.rsplit("/", 1)[-1]
-    base_names.append(bare_slug)
+    norm = _normalize_model_slug(raw).strip().lower()
+    seed_names: list[str] = [clean]
+    if norm and norm not in seed_names:
+        seed_names.append(norm)
+    base_names: list[str] = []
+    for sn in seed_names:
+        for part in (
+            sn,
+            sn.split("/", 1)[-1] if "/" in sn else "",
+            sn.rsplit("/", 1)[-1] if "/" in sn else "",
+        ):
+            if part and part not in base_names:
+                base_names.append(part)
     out: list[str] = []
     for nm in base_names:
         stripped = _strip_effort_suffixes(nm)
@@ -2320,7 +2329,7 @@ def summarize_unpriced_and_prefix_models(repo_root: Path | str) -> dict[str, Any
         cs = str(rec.get("cost_source") or "").strip().lower()
         raw_model = str(rec.get("model") or "").strip()
         raw_tool = str(rec.get("tool") or "").strip()
-        model_label = raw_model or raw_tool or "unknown"
+        model_label = _normalize_model_slug(raw_model) or raw_tool or "unknown"
         is_unpriced = _event_is_unpriced(rec) and ev_tok > 0
         if is_unpriced or cs == "prefix_fallback":
             _mk, _entry, live_match = _match_pricing_model_detail(
@@ -2406,7 +2415,7 @@ def reprice_unpriced_records(
                 if "unpriced" in ev:
                     ev["unpriced"] = False
                 repriced_events += 1
-                repriced_models.add(raw_model or raw_tool or "unknown")
+                repriced_models.add(_normalize_model_slug(raw_model) or raw_tool or "unknown")
                 changed_ledger = True
             if changed_ledger and not dry_run:
                 cns_device._write_ledger_atomically(ledger_p, ledger)
@@ -2424,7 +2433,11 @@ def reprice_unpriced_records(
                 in_tok = _nonneg_int(bucket.get("input_tokens"))
                 out_tok = _nonneg_int(bucket.get("output_tokens"))
                 cache_tok = _nonneg_int(bucket.get("cache_read_tokens"))
-                cache_write_tok = _nonneg_int(bucket.get("cache_creation_tokens"))
+                cache_write_tok = _nonneg_int(
+                    bucket.get("cache_write_tokens")
+                    if bucket.get("cache_write_tokens") is not None
+                    else bucket.get("cache_creation_tokens")
+                )
                 eff_tok = b_tok if b_tok > 0 else (in_tok + out_tok + cache_tok)
                 b_acus = _nonneg_float(bucket.get("acus"))
                 if eff_tok <= 0 and b_acus <= 0.0:
@@ -2459,7 +2472,7 @@ def reprice_unpriced_records(
                 bucket["unpriced_events"] = 0
                 bucket["unpriced_tokens"] = 0
                 repriced_buckets += 1
-                repriced_models.add(raw_model or raw_tool or "unknown")
+                repriced_models.add(_normalize_model_slug(raw_model) or raw_tool or "unknown")
                 changed_rollup = True
             if changed_rollup and not dry_run:
                 rollup["updated_at"] = _utc_iso()
@@ -2468,14 +2481,17 @@ def reprice_unpriced_records(
                     "cache_read_tokens": sum(_nonneg_int(b.get("cache_read_tokens")) for b in buckets.values()),
                     "cache_write_tokens": sum(_nonneg_int(b.get("cache_write_tokens")) for b in buckets.values()),
                     "cache_denom_tokens": sum(
-                        _nonneg_int(b.get("cache_denom_tokens"))
-                        if b.get("cache_denom_tokens") is not None
-                        else compute_cache_hit_metrics(
+                        _heal_cache_denom_tokens(
                             str(b.get("tool") or ""),
                             _nonneg_int(b.get("input_tokens")),
                             _nonneg_int(b.get("cache_read_tokens")),
-                            _nonneg_int(b.get("cache_write_tokens") if b.get("cache_write_tokens") is not None else b.get("cache_creation_tokens")),
-                        )["cache_denom_tokens"]
+                            _nonneg_int(
+                                b.get("cache_write_tokens")
+                                if b.get("cache_write_tokens") is not None
+                                else b.get("cache_creation_tokens")
+                            ),
+                            b.get("cache_denom_tokens"),
+                        )
                         for b in buckets.values()
                     ),
                     "total_cost_usd": round(sum(_nonneg_float(b.get("cost_usd")) for b in buckets.values()), 6),
@@ -3332,7 +3348,7 @@ def compute_finops_leaderboard(
 
         grp["cost_source_counts"][cs] += rec["event_count"]
         ev_is_unpriced = _event_is_unpriced(rec)
-        model_label = str(rec.get("model") or "").strip() or gk[1]
+        model_label = _normalize_model_slug(str(rec.get("model") or "")) or gk[1]
         if _event_has_cost_telemetry(rec):
             grp["metered_events"] += rec["event_count"]
             grp["metered_source_counts"][cs] += rec["event_count"]
