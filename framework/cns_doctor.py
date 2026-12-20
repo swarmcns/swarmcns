@@ -4970,6 +4970,289 @@ def _scan_shipped_closeout_doc21(
     }
 
 
+_REPO_MCP_CONFIG_RELS_DOC23: tuple[str, ...] = (
+    ".mcp.json",
+    ".cursor/mcp.json",
+    ".vscode/mcp.json",
+)
+
+_GLOBAL_MCP_CONFIG_RELS_DOC23: tuple[str, ...] = (
+    ".gemini/config/plugins/cns/mcp_config.json",
+    ".gemini/config/plugins/eos/mcp_config.json",
+    ".gemini/config/mcp_config.json",
+    ".cursor/mcp.json",
+    ".claude.json",
+    ".claude/settings.json",
+    ".devin/mcp.json",
+    ".codeium/windsurf/mcp_config.json",
+    ".openclaw/openclaw.json",
+    ".config/opencode/opencode.json",
+    ".config/zed/settings.json",
+)
+
+_SWARMCNS_MCP_ENTRY_NAMES: frozenset[str] = frozenset({"cns", "swarmcns", "eos"})
+_DOC23_MAX_CONFIG_BYTES = 1_048_576
+
+
+def _scan_unmerged_branches_doc22(
+    root: Path,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Run read-only DOC-22 Unmerged Local Branch Hygiene Audit (info-only)."""
+    if not _has_local_git_root(root):
+        return [], {"checked": False, "unmerged_branches": []}
+
+    git_env = dict(os.environ)
+    git_env["GIT_TERMINAL_PROMPT"] = "0"
+
+    try:
+        head_proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "--quiet", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env=git_env,
+            shell=False,
+            check=False,
+        )
+        if head_proc.returncode != 0:
+            return [], {"checked": False, "reason": "unborn_head", "unmerged_branches": []}
+
+        sym_proc = subprocess.run(
+            ["git", "-C", str(root), "symbolic-ref", "--quiet", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env=git_env,
+            shell=False,
+            check=False,
+        )
+        if sym_proc.returncode != 0:
+            return [], {"checked": False, "reason": "detached_head", "unmerged_branches": []}
+
+        branch_proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "branch",
+                "--no-merged",
+                "HEAD",
+                "--format=%(refname:short)",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env=git_env,
+            shell=False,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return [], {"checked": False, "reason": "git_error", "unmerged_branches": []}
+
+    if branch_proc.returncode != 0:
+        return [], {"checked": False, "reason": "git_error", "unmerged_branches": []}
+
+    unmerged = sorted(
+        {ln.strip() for ln in (branch_proc.stdout or "").splitlines() if ln.strip()}
+    )
+    if not unmerged:
+        return [], {"checked": True, "unmerged_branches": []}
+
+    sample = ", ".join(unmerged[:8])
+    extra = f" (+{len(unmerged) - 8} more)" if len(unmerged) > 8 else ""
+    if len(unmerged) == 1:
+        rec = (
+            f"Review with `git log --stat --oneline HEAD..{unmerged[0]}` "
+            "before pushing or cutting a release."
+        )
+    else:
+        rec = (
+            "Review each branch with `git log --stat --oneline HEAD..<branch>` "
+            "before pushing or cutting a release."
+        )
+
+    findings = [
+        {
+            "code": "DOC-22",
+            "category": "unmerged_local_branches",
+            "severity": "info",
+            "path": ".git/refs/heads",
+            "summary": (
+                f"{len(unmerged)} unmerged local branch(es) not contained in HEAD: "
+                f"{sample}{extra}."
+            ),
+            "recommendation": rec,
+            "auto_fixable": False,
+            "details": {"unmerged_branches": unmerged},
+        }
+    ]
+    return findings, {"checked": True, "unmerged_branches": unmerged}
+
+
+def _extract_swarmcns_tilde_hits_doc23(parsed: dict[str, Any]) -> list[dict[str, str]]:
+    """Inspect SwarmCNS MCP entries (``cns``, ``swarmcns``, ``eos``) for unexpanded ``~/`` paths."""
+    server_maps: list[Mapping[str, Any]] = []
+    for map_key in ("mcpServers", "servers", "mcp_servers", "context_servers"):
+        candidate = parsed.get(map_key)
+        if isinstance(candidate, dict):
+            server_maps.append(candidate)
+
+    mcp_node = parsed.get("mcp")
+    if isinstance(mcp_node, dict):
+        server_maps.append(mcp_node)
+        nested_servers = mcp_node.get("servers")
+        if isinstance(nested_servers, dict):
+            server_maps.append(nested_servers)
+
+    projects_node = parsed.get("projects")
+    if isinstance(projects_node, dict):
+        for proj_val in projects_node.values():
+            if isinstance(proj_val, dict):
+                proj_servers = proj_val.get("mcpServers")
+                if isinstance(proj_servers, dict):
+                    server_maps.append(proj_servers)
+
+    hits: list[dict[str, str]] = []
+    seen_hits: set[tuple[str, str, str]] = set()
+
+    def _record(entry: str, field: str, value: str) -> None:
+        key = (entry, field, value)
+        if key not in seen_hits:
+            seen_hits.add(key)
+            hits.append({"entry": entry, "field": field, "value": value})
+
+    for smap in server_maps:
+        for raw_name, entry_cfg in smap.items():
+            if not isinstance(raw_name, str) or raw_name.strip().lower() not in _SWARMCNS_MCP_ENTRY_NAMES:
+                continue
+            if not isinstance(entry_cfg, dict):
+                continue
+            entry_name = raw_name.strip()
+            cmd = entry_cfg.get("command")
+            if _is_unexpanded_tilde_path(cmd):
+                _record(entry_name, "command", str(cmd))
+            elif isinstance(cmd, list):
+                for item in cmd:
+                    if _is_unexpanded_tilde_path(item):
+                        _record(entry_name, "command", str(item))
+            elif isinstance(cmd, dict) and _is_unexpanded_tilde_path(cmd.get("path")):
+                _record(entry_name, "command.path", str(cmd["path"]))
+
+            alt_cmd = entry_cfg.get("cmd")
+            if _is_unexpanded_tilde_path(alt_cmd):
+                _record(entry_name, "cmd", str(alt_cmd))
+
+            args = entry_cfg.get("args")
+            if isinstance(args, list):
+                for arg in args:
+                    if _is_unexpanded_tilde_path(arg):
+                        _record(entry_name, "args", str(arg))
+    return hits
+
+
+def _scan_unexpanded_tilde_mcp_configs_doc23(
+    root: Path,
+    *,
+    include_global: bool = True,
+    home_dir: Path | None = None,
+    skipped: list[str] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Run read-only DOC-23 scan for unexpanded ``~/`` paths in SwarmCNS IDE MCP configs."""
+    candidates: list[tuple[Path, str, str]] = [
+        (root / rel, rel, "repo") for rel in _REPO_MCP_CONFIG_RELS_DOC23
+    ]
+    if include_global:
+        raw_home = home_dir if home_dir is not None else Path.home()
+        eff_home = Path(raw_home).expanduser()
+        try:
+            eff_home = eff_home.resolve()
+        except OSError:
+            pass
+        for rel in _GLOBAL_MCP_CONFIG_RELS_DOC23:
+            gp = eff_home.joinpath(*Path(rel).parts)
+            candidates.append((gp, str(gp), "global"))
+
+    findings: list[dict[str, Any]] = []
+    seen_resolved: set[Path] = set()
+    files_scanned = 0
+    malformed_files = 0
+    flagged_files = 0
+
+    for cfg_path, display_path, scope in candidates:
+        try:
+            if cfg_path.is_symlink() or not cfg_path.is_file():
+                continue
+            resolved = cfg_path.resolve()
+        except OSError as exc:
+            if skipped is not None:
+                skipped.append(f"{cfg_path} ({type(exc).__name__})")
+            continue
+        if resolved in seen_resolved:
+            continue
+        seen_resolved.add(resolved)
+
+        try:
+            raw = _store_read_text(
+                cfg_path,
+                repo_root=root if scope == "repo" else None,
+                errors="replace",
+                max_bytes=_DOC23_MAX_CONFIG_BYTES,
+            )
+        except Exception as exc:  # noqa: BLE001 - unreadable config never crashes doctor
+            if skipped is not None:
+                skipped.append(f"{cfg_path} ({type(exc).__name__})")
+            continue
+
+        files_scanned += 1
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            malformed_files += 1
+            continue
+        if not isinstance(parsed, dict):
+            malformed_files += 1
+            continue
+
+        hits = _extract_swarmcns_tilde_hits_doc23(parsed)
+        if not hits:
+            continue
+
+        flagged_files += 1
+        entries_label = ", ".join(sorted({h["entry"] for h in hits}))
+        bad_vals = ", ".join(sorted({h["value"] for h in hits})[:4])
+        extra = f" (+{len({h['value'] for h in hits}) - 4} more)" if len({h["value"] for h in hits}) > 4 else ""
+        findings.append(
+            {
+                "code": "DOC-23",
+                "category": "unexpanded_tilde_mcp_path",
+                "severity": "warning",
+                "path": display_path,
+                "summary": (
+                    f"SwarmCNS MCP entry ({entries_label}) in {display_path} contains "
+                    f"unexpanded '~/' path(s) ({bad_vals}{extra}); GUI IDEs spawn stdio "
+                    "servers without a shell, so leading '~/' can fail to resolve."
+                ),
+                "recommendation": (
+                    "Replace leading '~/' with an expanded absolute path using `cns mcp config` "
+                    "or refresh installed IDE configs with "
+                    "`python3 scripts/install_plugin.py --target all --upgrade`."
+                ),
+                "auto_fixable": False,
+                "details": {
+                    "full_path": str(cfg_path),
+                    "scope": scope,
+                    "hits": hits,
+                },
+            }
+        )
+
+    return findings, {
+        "files_scanned": files_scanned,
+        "malformed_files": malformed_files,
+        "flagged_files": flagged_files,
+    }
+
+
 def run_doctor(
     repo_root: Path | str,
     *,
@@ -5976,9 +6259,42 @@ def run_doctor(
             details=sc21.get("details") if isinstance(sc21.get("details"), dict) else None,
         )
 
+    # 21. Unmerged local branch hygiene audit (DOC-22, read-only info)
+    doc22_findings, unmerged_branches_summary = _scan_unmerged_branches_doc22(root)
+    for ub22 in doc22_findings:
+        _add(
+            code=str(ub22.get("code") or "DOC-22"),
+            category=str(ub22.get("category") or "unmerged_local_branches"),
+            severity=str(ub22.get("severity") or "info"),
+            path=str(ub22.get("path") or ".git/refs/heads"),
+            summary=str(ub22.get("summary") or ""),
+            recommendation=str(ub22.get("recommendation") or ""),
+            auto_fixable=bool(ub22.get("auto_fixable", False)),
+            details=ub22.get("details") if isinstance(ub22.get("details"), dict) else None,
+        )
+
+    # 22. Unexpanded '~/' path check in IDE MCP configs (DOC-23, read-only warning)
+    doc23_findings, mcp_tilde_summary = _scan_unexpanded_tilde_mcp_configs_doc23(
+        root,
+        include_global=include_global,
+        home_dir=eff_global_home,
+        skipped=skipped_global,
+    )
+    for tm23 in doc23_findings:
+        _add(
+            code=str(tm23.get("code") or "DOC-23"),
+            category=str(tm23.get("category") or "unexpanded_tilde_mcp_path"),
+            severity=str(tm23.get("severity") or "warning"),
+            path=str(tm23.get("path") or str(root)),
+            summary=str(tm23.get("summary") or ""),
+            recommendation=str(tm23.get("recommendation") or ""),
+            auto_fixable=bool(tm23.get("auto_fixable", False)),
+            details=tm23.get("details") if isinstance(tm23.get("details"), dict) else None,
+        )
+
     checks_executed = [
         f"DOC-{idx:02d}"
-        for idx in range(1, 22)
+        for idx in range(1, 24)
         if check_epics or idx not in (5, 6, 7, 12)
     ]
 
@@ -6030,6 +6346,8 @@ def run_doctor(
         "governance_hygiene_summary": governance_hygiene_summary,
         "legacy_paths_summary": legacy_paths_summary,
         "shipped_gc_summary": shipped_gc_summary,
+        "unmerged_branches_summary": unmerged_branches_summary,
+        "mcp_tilde_summary": mcp_tilde_summary,
         "runtime_health": runtime_health,
         "findings": findings,
         "cross_model_hint": cross_model_hint,
