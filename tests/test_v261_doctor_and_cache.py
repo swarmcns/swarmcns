@@ -527,3 +527,38 @@ def test_doc23_zed_command_args_and_registered_mcp_clients(
 def test_requirements_dev_bumps_pytest_xdist_floor() -> None:
     req_text = (ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
     assert "pytest-xdist>=3.9.0,<4" in req_text
+
+
+def test_doc23_works_on_sqlite_local_default_backend_without_polluting_skipped_global(tmp_path: Path) -> None:
+    """DOC-23 still scans repo IDE MCP configs when storage.default_backend is sqlite_local."""
+    repo = _init_git_repo(tmp_path / "sqlite_backend_repo")
+    cfg_dir = repo / "cns"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "cns_repo_config.yaml").write_text(
+        "repo_id: sqlite-doc23\nstorage:\n  default_backend: sqlite_local\n",
+        encoding="utf-8",
+    )
+    cursor_cfg = repo / ".cursor" / "mcp.json"
+    cursor_cfg.parent.mkdir(parents=True, exist_ok=True)
+    cursor_cfg.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "swarmcns": {
+                        "command": "~/.cns/bin/cns",
+                        "args": ["mcp", "serve"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rep = cns_doctor.run_doctor(repo, include_global=False, check_epics=False)
+    doc23 = [f for f in rep["findings"] if f["code"] == "DOC-23"]
+    assert len(doc23) == 1, rep["findings"]
+    assert ".cursor/mcp.json" in doc23[0]["path"]
+    assert rep["mcp_tilde_summary"]["files_scanned"] >= 1
+    assert rep["mcp_tilde_summary"]["flagged_files"] == 1
+    assert rep["skipped_global_paths"] == []
+

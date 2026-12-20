@@ -5211,7 +5211,7 @@ def _doc23_read_contained_no_follow(
         return None
 
     cs = _storage_spi()
-    reg = cs.StoreRegistry.for_repo(base_res)
+    reg = cs.StoreRegistry.for_repo(base_res, config={})
     gp = reg.get_provider(cs.DEFAULT_MOUNT)
     eff_viewer = cs.ViewerContext.local_cli()
     try:
@@ -5263,7 +5263,7 @@ def _scan_unexpanded_tilde_mcp_configs_doc23(
                 max_bytes=_DOC23_MAX_CONFIG_BYTES,
             )
         except Exception as exc:  # noqa: BLE001 - unreadable config never crashes doctor
-            if skipped is not None:
+            if skipped is not None and scope == "global":
                 skipped.append(f"{cfg_path} ({type(exc).__name__})")
             continue
         if read_result is None:
