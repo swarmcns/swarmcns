@@ -356,7 +356,7 @@ def _is_private_visibility_card_file(path: Path, *, include_repo_private: bool =
     try:
         if path.is_symlink():
             return True
-        if path.suffix.lower() != ".md" or not path.is_file():
+        if path.suffix.lower() not in (".md", ".markdown") or not path.is_file():
             return False
         with path.open("r", encoding="utf-8", errors="replace") as fh:
             head = fh.read(65536)
@@ -2980,15 +2980,23 @@ def _clamp_meta_explicit_scope(
     eff = "public"
     if extra_scope:
         ex_raw = str(extra_scope).strip()
-        ex_val = ex_raw if ex_raw == _SCOPE_CONFLICT else ex_raw.lower()
-        if ex_val:
+        if ex_raw:
+            ex_val = (
+                _SCOPE_CONFLICT
+                if ex_raw == _SCOPE_CONFLICT
+                else _cs_git_m.normalize_scope_id(ex_raw.lower())
+            )
             eff = _cs_git_m._clamp_boundary_scope(eff, ex_val)
     if isinstance(meta, Mapping):
         raw_scope = meta.get("scope_id")
         if raw_scope is not None:
             sc_raw = str(raw_scope).strip()
-            sc_val = sc_raw if sc_raw == _SCOPE_CONFLICT else sc_raw.lower()
-            if sc_val:
+            if sc_raw:
+                sc_val = (
+                    _SCOPE_CONFLICT
+                    if sc_raw == _SCOPE_CONFLICT
+                    else _cs_git_m.normalize_scope_id(sc_raw.lower())
+                )
                 eff = _cs_git_m._clamp_boundary_scope(eff, sc_val)
         raw_vis = meta.get("_normalized_visibility")
         if raw_vis is None:
@@ -3072,16 +3080,17 @@ def _load_merged_sidecar_scope_map(repo_root: Path) -> tuple[bool, dict[str, str
             else decoded
         )
         for k, v in raw_entries.items():
-            if not isinstance(k, str) or not k.strip():
+            if not isinstance(k, str) or not k.strip() or "\x00" in k:
+                return False, {}
+            norm_k = k.replace("\\", "/").strip("/")
+            if not norm_k or any(seg in ("", ".", "..") for seg in norm_k.split("/")):
                 return False, {}
             try:
                 norm_v = _cs_git.normalize_scope_id(v)
             except Exception:  # noqa: BLE001 — fail closed on invalid scope value
                 return False, {}
-            norm_k = k.replace("\\", "/").strip("/")
-            if norm_k:
-                prev = merged.get(norm_k)
-                merged[norm_k] = _cs_git._clamp_boundary_scope(prev, norm_v) if prev else norm_v
+            prev = merged.get(norm_k)
+            merged[norm_k] = _cs_git._clamp_boundary_scope(prev, norm_v) if prev is not None else norm_v
     return True, merged
 
 
@@ -3151,12 +3160,12 @@ def _narrow_epic_scope_with_sidecar(
             if cand_res.is_relative_to(repo_res):
                 _add_rel_cand(cand_res.relative_to(repo_res).as_posix())
     except OSError:
-        return _cs_git._clamp_boundary_scope(eff_scope, "local_private")
+        return _SCOPE_CONFLICT
     for rel_posix in rel_cands:
         try:
             sc_val = _sidecar_scope_lookup(sidecar_map, rel_posix)
         except Exception:  # noqa: BLE001 — fail closed on invalid sidecar scope token
-            return _cs_git._clamp_boundary_scope(eff_scope, "local_private")
+            return _SCOPE_CONFLICT
         if sc_val:
             eff_scope = _cs_git._clamp_boundary_scope(eff_scope, sc_val)
     return eff_scope
@@ -3717,7 +3726,7 @@ def _collect_autopilot_scope_index(
                 ep_is_lp = True
                 ep_scope = _cs_git._clamp_boundary_scope(ep_scope, "local_private")
             if not sc_ok:
-                ep_scope = _cs_git._clamp_boundary_scope(ep_scope, "local_private")
+                ep_scope = _SCOPE_CONFLICT
             elif sidecar_map:
                 ep_scope = _narrow_epic_scope_with_sidecar(
                     resolved_root,
@@ -3803,7 +3812,7 @@ def _collect_autopilot_scope_index(
                     explicit_private=c_explicit_lp,
                 )
                 if not sc_ok or not mnt_ok:
-                    c_scope = _cs_git._clamp_boundary_scope(c_scope, "local_private")
+                    c_scope = _SCOPE_CONFLICT
                 else:
                     c_path = getattr(card, "path", None)
                     if c_path is not None:
@@ -3819,7 +3828,7 @@ def _collect_autopilot_scope_index(
                                 if _mount_root_applies(resolved_root, cp_res, mr, _cs_git):
                                     c_scope = _cs_git._clamp_boundary_scope(c_scope, m_scope)
                         except OSError:
-                            c_scope = _cs_git._clamp_boundary_scope(c_scope, "local_private")
+                            c_scope = _SCOPE_CONFLICT
                 c_scope = _cs_git._clamp_boundary_scope(ep_scope, c_scope)
                 if c_scope in ("public", "repo_private") and c_policy_lp:
                     c_scope = "local_private"
@@ -4603,7 +4612,7 @@ def _resolve_epic_stream_scope(
         eff_m_ok = bool(mount_scope_ok)
         eff_m_roots = mount_scope_roots
     if not eff_m_ok:
-        return True, "local_private"
+        return True, _SCOPE_CONFLICT
     try:
         rr_res = repo_root.resolve()
         ep_res = epic_root.resolve()
@@ -4611,7 +4620,7 @@ def _resolve_epic_stream_scope(
             if _mount_root_applies(rr_res, ep_res, mr, _cs_git_ms):
                 ep_scope = _cs_git_ms._clamp_boundary_scope(ep_scope, m_scope)
     except Exception:  # noqa: BLE001 — fail closed on invalid mount path/scope
-        return True, "local_private"
+        return True, _SCOPE_CONFLICT
     if ep_scope in ("public", "repo_private") and ep_meta:
         if cns_privacy.card_has_local_private_policy(ep_meta, repo_root, epic_root=epic_root):
             ep_scope = "local_private"
@@ -4787,7 +4796,7 @@ def _collect_orchestration_snapshot(
                 mount_scope_ok=orch_mnt_ok,
             )
             if not orch_sc_ok:
-                ep_scope = _cs_git_orch._clamp_boundary_scope(ep_scope, "local_private")
+                ep_scope = _SCOPE_CONFLICT
             elif orch_sidecar_map:
                 ep_scope = _narrow_epic_scope_with_sidecar(
                     root,
@@ -4853,13 +4862,13 @@ def _collect_orchestration_snapshot(
                         _clamp_meta_explicit_scope({"visibility": vis}),
                     )
                 if not orch_sc_ok or not orch_mnt_ok:
-                    c_scope = _cs_git_orch._clamp_boundary_scope(c_scope, "local_private")
+                    c_scope = _SCOPE_CONFLICT
                 else:
                     c_path = getattr(card, "path", None)
                     if c_path is not None:
                         try:
                             if os.path.islink(str(c_path)):
-                                c_scope = _cs_git_orch._clamp_boundary_scope(c_scope, "local_private")
+                                c_scope = _SCOPE_CONFLICT
                             else:
                                 cp_res = Path(c_path).resolve()
                                 if orch_sidecar_map and cp_res.is_relative_to(root):
@@ -4872,7 +4881,7 @@ def _collect_orchestration_snapshot(
                                     if _mount_root_applies(root, cp_res, mr, _cs_git_orch):
                                         c_scope = _cs_git_orch._clamp_boundary_scope(c_scope, m_scope)
                         except OSError:
-                            c_scope = _cs_git_orch._clamp_boundary_scope(c_scope, "local_private")
+                            c_scope = _SCOPE_CONFLICT
                 c_scope = _cs_git_orch._clamp_boundary_scope(ep_scope, c_scope)
                 if c_scope in ("public", "repo_private") and c_policy_lp:
                     c_scope = "local_private"
@@ -5287,7 +5296,7 @@ def _filter_quarantined_cards_for_viewer(
         )
         c_path = getattr(card, "path", None)
         if not sc_ok or not mnt_ok:
-            c_scope = _cs_git_q._clamp_boundary_scope(c_scope, "local_private")
+            c_scope = _SCOPE_CONFLICT
         elif c_path is not None:
             try:
                 cp_res = Path(c_path).resolve()
@@ -5648,7 +5657,7 @@ def _collect_autopilot_dry_run_payload(
                     mount_scope_ok=dr_mnt_ok,
                 )
                 if not dr_sc_ok:
-                    ep_scope = _cs_git_dr._clamp_boundary_scope(ep_scope, "local_private")
+                    ep_scope = _SCOPE_CONFLICT
                 elif dr_sidecar_map:
                     ep_scope = _narrow_epic_scope_with_sidecar(
                         dr_repo_res,
@@ -5703,7 +5712,7 @@ def _collect_autopilot_dry_run_payload(
                             _clamp_meta_explicit_scope({"visibility": rc_vis}),
                         )
                     if not dr_sc_ok or not dr_mnt_ok:
-                        rc_scope = _cs_git_dr._clamp_boundary_scope(rc_scope, "local_private")
+                        rc_scope = _SCOPE_CONFLICT
                     else:
                         rc_path = getattr(rc, "path", None)
                         if rc_path is not None:
@@ -5719,7 +5728,7 @@ def _collect_autopilot_dry_run_payload(
                                     if _mount_root_applies(dr_repo_res, rcp_res, mr, _cs_git_dr):
                                         rc_scope = _cs_git_dr._clamp_boundary_scope(rc_scope, m_scope)
                             except OSError:
-                                rc_scope = _cs_git_dr._clamp_boundary_scope(rc_scope, "local_private")
+                                rc_scope = _SCOPE_CONFLICT
                     rc_scope = _cs_git_dr._clamp_boundary_scope(ep_scope, rc_scope)
                     if rc_scope in ("public", "repo_private") and rc_policy_lp:
                         rc_scope = "local_private"
@@ -10436,7 +10445,7 @@ def create_live_server(
                     break
                 cur = cur.parent
 
-            if (res_doc.is_file() or res_doc.is_symlink()) and res_doc.suffix.lower() == ".md":
+            if (res_doc.is_file() or res_doc.is_symlink()) and res_doc.suffix.lower() in (".md", ".markdown"):
                 if res_doc.is_symlink():
                     return True
                 if eff_viewer is None:
