@@ -1166,7 +1166,11 @@ def _atomic_write_json_0600(path: Path, data: Any) -> Path:
         raise
 
 
-def _collect_private_epic_scope(repo_root: Path | None) -> tuple[set[str], set[str]]:
+def _collect_private_epic_scope(
+    repo_root: Path | None,
+    *,
+    viewer: Any = None,
+) -> tuple[set[str], set[str]]:
     """Return ``(private_epic_ids, private_card_uids)`` for cross-filtering when ``exclude_private=True``."""
     priv_epics: set[str] = set()
     priv_card_uids: set[str] = set()
@@ -1203,7 +1207,10 @@ def _collect_private_epic_scope(repo_root: Path | None) -> tuple[set[str], set[s
             _streams_mod = None  # type: ignore[assignment]
     if _streams_mod is not None:
         try:
-            scope = _streams_mod.collect_private_board_scope(root)
+            if viewer is not None:
+                scope = _streams_mod.collect_private_board_scope(root, viewer=viewer)
+            else:
+                scope = _streams_mod.collect_private_board_scope(root)
             priv_epics.update(str(x) for x in (scope.get("priv_epic_names") or ()) if x)
             priv_epics.update(str(x) for x in (scope.get("priv_rel_paths") or ()) if x)
             priv_card_uids.update(str(x) for x in (scope.get("priv_card_uids") or ()) if x)
@@ -3464,7 +3471,36 @@ def index_knowledge_skills(
     if cns_config is None:
         return []
 
-    priv_epics, priv_card_uids = _collect_private_epic_scope(root) if exclude_private else (set(), set())
+    git_store: Any = None
+    storage_mod: Any = None
+    pub_viewer: Any = None
+    if exclude_private:
+        try:
+            import cns_storage as _cs_mod  # type: ignore[import-not-found]
+            import cns_storage_git as _cs_git_mod  # type: ignore[import-not-found]
+        except ImportError:
+            try:
+                from . import cns_storage as _cs_mod  # type: ignore[no-redef]
+                from . import cns_storage_git as _cs_git_mod  # type: ignore[no-redef]
+            except ImportError:
+                _cs_mod = None  # type: ignore[assignment]
+                _cs_git_mod = None  # type: ignore[assignment]
+        if _cs_mod is not None and _cs_git_mod is not None:
+            storage_mod = _cs_mod
+            pub_viewer = _cs_mod.ViewerContext.public_only()
+            board_viewer = _cs_mod.ViewerContext.create(
+                visible=frozenset({_cs_mod.SCOPE_PUBLIC, _cs_mod.SCOPE_REPO_PRIVATE}),
+                viewer_id="knowledge_skill_bridge",
+            )
+            priv_epics, priv_card_uids = _collect_private_epic_scope(root, viewer=board_viewer)
+            try:
+                git_store = _cs_git_mod.GitPlainStore(root)
+            except Exception:  # noqa: BLE001 — fail closed below if store cannot initialize
+                git_store = False
+        else:
+            priv_epics, priv_card_uids = _collect_private_epic_scope(root)
+    else:
+        priv_epics, priv_card_uids = set(), set()
     valid_visibilities = ("public", "tracked", "private")
     out: list[dict[str, Any]] = []
 
@@ -3521,6 +3557,23 @@ def index_knowledge_skills(
             private_card_uids=priv_card_uids,
             repo_root=root,
         )
+        if exclude_private and not is_priv and storage_mod is not None:
+            if git_store is False or git_store is None:
+                is_priv = True
+            else:
+                try:
+                    st_res = git_store.stat(
+                        storage_mod.ObjRef(
+                            backend=storage_mod.DEFAULT_BACKEND,
+                            mount=storage_mod.DEFAULT_MOUNT,
+                            logical_key=rel_path,
+                        ),
+                        viewer=pub_viewer,
+                    )
+                    if not isinstance(st_res, storage_mod.ArtifactMeta) or st_res.scope_id != storage_mod.SCOPE_PUBLIC:
+                        is_priv = True
+                except Exception:  # noqa: BLE001 — fail closed on storage/sidecar/conflict errors
+                    is_priv = True
         if exclude_private and is_priv:
             continue
 

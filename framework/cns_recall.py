@@ -1155,6 +1155,8 @@ class _SidecarNarrowingStoreWrapper:
         lattice: cns_storage.ScopeLattice | None = None,
         policy: Mapping[str, Any] | None = None,
         configured_streams: Sequence[Mapping[str, Any]] | None = None,
+        indexed_state: Mapping[tuple[str, str], tuple[str, str]] | None = None,
+        enable_single_pass_read_cache: bool = False,
     ) -> None:
         self._inner = inner
         self._repo_root_res = Path(os.path.realpath(str(repo_root)))
@@ -1176,6 +1178,9 @@ class _SidecarNarrowingStoreWrapper:
         self._streams_ok = True
         self._epic_policy_cache: dict[str, str | None] = {}
         self._cs_git_mod: Any = False
+        self._indexed_state: Mapping[tuple[str, str], tuple[str, str]] | None = indexed_state
+        self._enable_single_pass_read_cache = bool(enable_single_pass_read_cache)
+        self._single_pass_reads: dict[tuple[str, frozenset[str]], Any] = {}
         self.mount_id = getattr(inner, "mount_id", None)
         self._mount_id = getattr(inner, "_mount_id", None)
 
@@ -1311,6 +1316,8 @@ class _SidecarNarrowingStoreWrapper:
         if entry_ref is not None and viewer is not None:
             inner_res = self._inner.read(entry_ref, viewer=viewer)
             if isinstance(inner_res, cns_storage.Readable):
+                if self._enable_single_pass_read_cache:
+                    self._single_pass_reads[(entry_ref.uri, viewer.visible)] = inner_res
                 try:
                     return inner_res.as_text()[:65536]
                 except UnicodeDecodeError:
@@ -1332,6 +1339,8 @@ class _SidecarNarrowingStoreWrapper:
         raw_text: str | None = None,
         entry_ref: cns_storage.ObjRef | None = None,
         viewer: cns_storage.ViewerContext | None = None,
+        entry_content_hash: str = "",
+        entry_version_token: str = "",
     ) -> str:
         # Always check epic-floor and explicit frontmatter conflicts even when
         # eff_sc is already local_private or isolated, because GitPlainStore
@@ -1356,6 +1365,20 @@ class _SidecarNarrowingStoreWrapper:
         is_decisions = clean_k_low == "decisions.md" or clean_k_low.endswith("/decisions.md")
         is_md = is_decisions or clean_k_low.endswith((".md", ".markdown"))
         if not is_md:
+            return eff_sc
+        # Skip redundant inner.read() on non-POSIX mounts for unchanged, already-indexed
+        # local_private/isolated entries (public/repo_private always re-check live policy).
+        if (
+            raw_text is None
+            and self._mount_root_res is None
+            and self._indexed_state is not None
+            and entry_ref is not None
+            and entry_content_hash
+            and entry_version_token
+            and eff_sc not in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE)
+            and self._indexed_state.get((entry_ref.uri, eff_sc))
+            == (entry_content_hash, entry_version_token)
+        ):
             return eff_sc
         try:
             text_for_fm = raw_text
@@ -1449,8 +1472,17 @@ class _SidecarNarrowingStoreWrapper:
             eff_sc = self._narrow_scope(entry.ref.logical_key, entry.scope_id)
             if eff_sc is None:
                 continue
-            eff_sc = self._narrow_policy_scope(clean_k, eff_sc, entry_ref=entry.ref, viewer=viewer)
+            eff_sc = self._narrow_policy_scope(
+                clean_k,
+                eff_sc,
+                entry_ref=entry.ref,
+                viewer=viewer,
+                entry_content_hash=str(getattr(entry, "content_hash", "") or ""),
+                entry_version_token=str(getattr(entry, "version_token", "") or ""),
+            )
             if eff_sc == _SCOPE_CONFLICT or not viewer.can_see(eff_sc):
+                if self._enable_single_pass_read_cache:
+                    self._single_pass_reads.pop((entry.ref.uri, viewer.visible), None)
                 continue
             out.append(entry if eff_sc == entry.scope_id else _dc_replace(entry, scope_id=eff_sc))
         return out
@@ -1778,7 +1810,12 @@ class _SidecarNarrowingStoreWrapper:
                 scope_id=cns_storage.SCOPE_LOCAL_PRIVATE,
                 reason="sidecar_scope_corrupt",
             )
-        res = self._inner.read(ref, viewer=viewer)
+        if self._enable_single_pass_read_cache:
+            res = self._single_pass_reads.pop((ref.uri, viewer.visible), None)
+            if res is None:
+                res = self._inner.read(ref, viewer=viewer)
+        else:
+            res = self._inner.read(ref, viewer=viewer)
         if isinstance(res, cns_storage.Readable):
             eff_sc = self._narrow_scope(res.ref.logical_key, res.scope_id)
             if eff_sc is None:
@@ -12967,14 +13004,39 @@ def sync_mounts_to_recall_shards(
             continue
         pfx = str((prefixes_by_mount or {}).get(mid, ""))
         if wrap_sidecar:
+            mount_root_p = getattr(reg, "root_path", None)
+            indexed_state: dict[tuple[str, str], tuple[str, str]] | None = None
+            enable_read_cache = False
+            if mount_root_p is None:
+                enable_read_cache = True
+                if not force_full:
+                    indexed_state = {}
+                    mount_uri_pfx = f"cns://{caps.backend_id}/{mid}/"
+                    for sc_vis in sorted(eff_viewer.visible):
+                        try:
+                            st_map = provider.get_ingest_state(sc_vis, mode=mode)
+                        except Exception:  # noqa: BLE001 — fail closed (re-read) on shard state error
+                            st_map = {}
+                        for u_key, u_info in st_map.items():
+                            if u_key.startswith(mount_uri_pfx) and (
+                                not pfx
+                                or u_key[len(mount_uri_pfx) :] == pfx
+                                or u_key[len(mount_uri_pfx) :].startswith(f"{pfx}/")
+                            ):
+                                ch = str(u_info.get("content_hash") or "")
+                                vt = str(u_info.get("version_token") or "")
+                                if ch and vt:
+                                    indexed_state[(u_key, sc_vis)] = (ch, vt)
             store_for_ingest: Any = _SidecarNarrowingStoreWrapper(
                 reg.provider,
                 repo_root=Path(reg_root),
-                mount_root_path=getattr(reg, "root_path", None),
+                mount_root_path=mount_root_p,
                 scope_map=eff_sidecar_map,
                 sidecar_ok=eff_sidecar_ok,
                 scope_floor=eff_mount_floor,
                 lattice=lattice,
+                indexed_state=indexed_state,
+                enable_single_pass_read_cache=enable_read_cache,
             )
             eff_ingest_floor: str | None = None if is_default_git_plain else eff_mount_floor
         else:
