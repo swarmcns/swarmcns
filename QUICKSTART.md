@@ -189,7 +189,7 @@ Pick the copy-ready runbook that matches how you work today. Every workflow runs
 | **0** | **Solo Git Memory** | `cns new` -> `claim` -> `verify` -> `release` (`/cns-card`) | Zero ceremony, POSIX `flock`, SHA-256 verification receipts |
 | **1** | **Guided Next-Card Loop** | `/cns-next` | Precedence checks, `owns_paths` lock, strict `verify` |
 | **2** | **Swarms, Teams, Panels & Workflows** | `/swarm` + `/cns-flow`, `/cns-panel`, `cns teams enable` | Disjoint `owns_paths` locks, `can_edit_code: false` personas, `awaiting: human` shields |
-| **3** | **Autopilot Canary** | `/cns-autopilot dry-run <epic>` -> `/cns-autopilot start <epic> --once` | Isolated Git worktree, Canary wave-1 lock, `basic` profile, `<= 5s` kill-switch |
+| **3** | **Autopilot Canary** | `/cns-autopilot dry-run <epic>` -> `/cns-autopilot start <epic> --once` | Isolated Git worktree, single-wave Canary lock, `basic` profile, `<= 5s` kill-switch |
 | **4** | **Bounded Multi-Wave Autopilot** | `/cns-autopilot start <epic> --profile engineer --max-waves 2 --budget-cap-usd 5` | Green/Amber/Orange/Red spend caps, monotonic `3A` self-heal, Cross-Model `@verifier` |
 | **5** | **Reflex Continuous Autopilot** | `cns reflex eval` + `cns service install` + `/cns-govern` | Layer `0.5` Constitution, 3-Choice Policy Studio, `DEC-*` blocking, Causal Rollback |
 
