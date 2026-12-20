@@ -877,10 +877,71 @@ _SNAPSHOT_PATCH_DEPTH = 0
 _SNAPSHOT_PATCH_ORIGS: dict[tuple[Any, str], Any] = {}
 
 
+def _global_master_policy_sigs() -> tuple[Any, ...]:
+    """Lightweight lstat signatures for global ``master_policy.yaml`` candidates and their parent dirs."""
+    cands: list[Path] = []
+    try:
+        allow_env = bool(getattr(cns_config, "_master_policy_env_override_allowed", lambda: False)())
+    except Exception:  # noqa: BLE001
+        allow_env = False
+    if allow_env:
+        for env_key in ("CNS_MASTER_POLICY_PATH", "EOS_MASTER_POLICY_PATH"):
+            raw = os.environ.get(env_key, "").strip()
+            if raw:
+                p = Path(raw).expanduser()
+                cands.append(p.parent)
+                cands.append(p)
+    for env_home in ("CNS_GLOBAL_HOME", "EOS_GLOBAL_HOME"):
+        raw = os.environ.get(env_home, "").strip()
+        if raw:
+            h = Path(raw).expanduser()
+            cands.append(h)
+            cands.append(h / "master_policy.yaml")
+    try:
+        home_p = Path.home()
+        for dname in (".cns", ".eos"):
+            hd = home_p / dname
+            cands.append(hd)
+            cands.append(hd / "master_policy.yaml")
+    except Exception:  # noqa: BLE001
+        pass
+    seen: set[str] = set()
+    out: list[Any] = []
+    for p in cands:
+        ps = str(p)
+        if ps in seen:
+            continue
+        seen.add(ps)
+        out.append((ps, _lstat_sig(p)))
+    return tuple(out)
+
+
+def _ancestor_epic_md_sigs(target_path: Path, stop_root: Path | None) -> tuple[Any, ...]:
+    """Walk from ``target_path.parent`` up to ``stop_root`` recording enclosing ``EPIC.md`` lstat sigs."""
+    stop_real = os.path.realpath(str(stop_root)) if stop_root is not None else ""
+    cur = target_path.parent
+    sigs: list[Any] = []
+    for _ in range(12):
+        sigs.append((
+            _lstat_sig(cur / "_cns" / "EPIC.md"),
+            _lstat_sig(cur / "_eos" / "EPIC.md"),
+            _lstat_sig(cur / "EPIC.md"),
+        ))
+        cur_real = os.path.realpath(str(cur))
+        if stop_real and cur_real == stop_real:
+            break
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return tuple(sigs)
+
+
 def _repo_config_stat_sig(
     path: Path | None = None,
     repo_root: Path | None = None,
 ) -> Any:
+    global_sig = _global_master_policy_sigs()
     if path is not None:
         p = Path(path)
         return (
@@ -894,6 +955,7 @@ def _repo_config_stat_sig(
             _lstat_sig(p.parent.parent / ".eos-local" / "eos_local_streams.yaml"),
             _lstat_sig(p.parent.parent / ".cns-local" / "privacy_policy.yaml"),
             _lstat_sig(p.parent.parent / ".eos-local" / "privacy_policy.yaml"),
+            global_sig,
         )
     if repo_root is not None:
         rr = Path(repo_root)
@@ -914,8 +976,9 @@ def _repo_config_stat_sig(
             _lstat_sig(rr / ".eos-local" / "eos_local_streams.yaml"),
             _lstat_sig(rr / ".cns-local" / "privacy_policy.yaml"),
             _lstat_sig(rr / ".eos-local" / "privacy_policy.yaml"),
+            global_sig,
         )
-    return ("none", None)
+    return ("none", global_sig)
 
 
 @contextlib.contextmanager
@@ -1576,6 +1639,7 @@ def _safe_read_text_impl(
         eff_cache_root = _effective_root_for_path(Path(path), repo_root)
         viewer_scope_key = _viewer_cache_scope_key(eff_cache_root, eff_viewer)
         env_sig = _epic_scope_env_sig(eff_cache_root, include_all_mounts=True)
+        anc_sig = _ancestor_epic_md_sigs(Path(path), eff_cache_root)
         viewer_cache_key = (
             viewer_scope_key,
             str(Path(path).resolve()),
@@ -1583,6 +1647,7 @@ def _safe_read_text_impl(
             strict_utf8,
             sig,
             env_sig,
+            anc_sig,
         )
         with _STREAM_CACHE_LOCK:
             hit = _TEXT_CACHE.get(viewer_cache_key)
@@ -2048,8 +2113,16 @@ def _build_spec_doc_cached(
     is_ref = isinstance(p, cs.ObjRef)
     sig = _lstat_sig(Path(p)) if (not is_ref and store is None) else None
     key_base = p.uri if is_ref else str(Path(p).resolve())
-    viewer_scope_key = _viewer_cache_scope_key(repo_root, eff_viewer, ref=p if is_ref else None)
-    spec_env_sig = _epic_scope_env_sig(repo_root, include_all_mounts=True) if sig is not None else None
+    eff_spec_root = repo_root if is_ref else _effective_root_for_path(Path(p), repo_root)
+    viewer_scope_key = _viewer_cache_scope_key(eff_spec_root, eff_viewer, ref=p if is_ref else None)
+    spec_env_sig = (
+        (
+            _epic_scope_env_sig(eff_spec_root, include_all_mounts=True),
+            _ancestor_epic_md_sigs(Path(p), eff_spec_root),
+        )
+        if sig is not None
+        else None
+    )
     viewer_cache_key = (viewer_scope_key, key_base, sig, spec_env_sig)
     cached_doc: dict[str, Any] | None = None
     if sig is not None:
@@ -2623,7 +2696,7 @@ def _normalize_sidecar_scope_map(
 
 
 def _load_sidecar_scope_map(repo_root: Path) -> dict[str, str]:
-    """Load and monotonically merge ``.cns-local`` and legacy ``.eos-local`` ``storage_scopes_default.json``.
+    """Load and monotonically merge default + configured POSIX sub-mount sidecar scope maps.
 
     Detects symlinked/non-directory state dirs and symlinked/non-regular/corrupt
     sidecar files via ``os.lstat`` and raises ``StorageError`` / ``PathEscapeError``
@@ -2633,37 +2706,78 @@ def _load_sidecar_scope_map(repo_root: Path) -> dict[str, str]:
     """
     import cns_storage_git as _cs_git
 
-    has_any = False
-    for dir_name in (".cns-local", ".eos-local"):
-        d_path = repo_root / dir_name
-        try:
-            st_d = os.lstat(str(d_path))
-        except FileNotFoundError:
+    cs = _storage_spi()
+    repo_real = Path(os.path.realpath(str(repo_root)))
+    targets: list[tuple[Path, str, str]] = [(repo_root, "", cs.DEFAULT_MOUNT)]
+    try:
+        reg = cs.StoreRegistry.for_repo(repo_root)
+        for mid in sorted(reg.list_mounts()):
+            if mid == cs.DEFAULT_MOUNT:
+                continue
+            prov = reg.get_provider(mid)
+            if not prov.capabilities().posix_path_backed:
+                continue
+            m_root = getattr(prov, "mount_root", None) or getattr(prov, "repo_root", None)
+            if m_root is None:
+                continue
+            m_real = Path(os.path.realpath(str(m_root)))
+            if m_real == repo_real:
+                targets.append((Path(m_root), "", mid))
+            elif m_real.is_relative_to(repo_real):
+                m_rel = m_real.relative_to(repo_real).as_posix().strip("/")
+                targets.append((Path(m_root), m_rel, mid))
+    except Exception:  # noqa: BLE001 — fail closed on unreadable mount config
+        raise _cs_git.StorageError(f"Failed to resolve storage mounts for sidecar scan in {repo_root}")
+
+    merged: dict[str, str] = {}
+    for base_root, prefix, mount_id in targets:
+        sc_names = (
+            ("storage_scopes_default.json",)
+            if mount_id == cs.DEFAULT_MOUNT
+            else ("storage_scopes_default.json", f"storage_scopes_{mount_id}.json")
+        )
+        has_any = False
+        for dir_name in (".cns-local", ".eos-local"):
+            d_path = base_root / dir_name
+            try:
+                st_d = os.lstat(str(d_path))
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise _cs_git.StorageError(f"Failed to stat {dir_name}: {exc}") from exc
+            if stat.S_ISLNK(st_d.st_mode):
+                raise _cs_git.PathEscapeError(f"Symlink scope sidecar directory rejected: {d_path}")
+            if not stat.S_ISDIR(st_d.st_mode):
+                raise _cs_git.StorageError(f"Scope sidecar parent {d_path} is not a directory")
+            for sc_name in sc_names:
+                sc_p = d_path / sc_name
+                try:
+                    st_f = os.lstat(str(sc_p))
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise _cs_git.StorageError(f"Failed to stat scope sidecar {sc_p}: {exc}") from exc
+                if stat.S_ISLNK(st_f.st_mode):
+                    raise _cs_git.PathEscapeError(f"Symlink scope sidecar rejected: {sc_p}")
+                if not stat.S_ISREG(st_f.st_mode):
+                    raise _cs_git.StorageError(f"Scope sidecar {sc_p} is not a regular file")
+                has_any = True
+        if not has_any:
             continue
-        except OSError as exc:
-            raise _cs_git.StorageError(f"Failed to stat {dir_name}: {exc}") from exc
-        if stat.S_ISLNK(st_d.st_mode):
-            raise _cs_git.PathEscapeError(f"Symlink scope sidecar directory rejected: {d_path}")
-        if not stat.S_ISDIR(st_d.st_mode):
-            raise _cs_git.StorageError(f"Scope sidecar parent {d_path} is not a directory")
-        sc_p = d_path / "storage_scopes_default.json"
-        try:
-            st_f = os.lstat(str(sc_p))
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            raise _cs_git.StorageError(f"Failed to stat scope sidecar {sc_p}: {exc}") from exc
-        if stat.S_ISLNK(st_f.st_mode):
-            raise _cs_git.PathEscapeError(f"Symlink scope sidecar rejected: {sc_p}")
-        if not stat.S_ISREG(st_f.st_mode):
-            raise _cs_git.StorageError(f"Scope sidecar {sc_p} is not a regular file")
-        has_any = True
-    if not has_any:
-        return {}
-    sc_store = _cs_git.GitPlainStore(repo_root)
-    with sc_store._lock:
-        raw_map = dict(sc_store._load_scope_map_locked())
-    return _normalize_sidecar_scope_map(raw_map, _cs_git)
+        for mid_load in (
+            (cs.DEFAULT_MOUNT,)
+            if mount_id == cs.DEFAULT_MOUNT
+            else (cs.DEFAULT_MOUNT, mount_id)
+        ):
+            sc_store = _cs_git.GitPlainStore(base_root, mount_id=mid_load)
+            with sc_store._lock:
+                raw_map = dict(sc_store._load_scope_map_locked())
+            norm_map = _normalize_sidecar_scope_map(raw_map, _cs_git)
+            for nk, nv in norm_map.items():
+                full_k = f"{prefix}/{nk}" if prefix else nk
+                prev = merged.get(full_k)
+                merged[full_k] = _cs_git._clamp_boundary_scope(prev, nv) if prev is not None else nv
+    return merged
 
 
 def _load_mount_scope_roots(
@@ -5018,6 +5132,18 @@ def _collect_repo_snapshot_impl(
                 claims_eval = _audit_state.evaluate_epic(ep.root, cards=valid_cards)
                 kept_claims_eval: list[tuple[dict[str, Any], str, bool, str]] = []
                 excluded_claim_ids: set[str] = set()
+                claims_file_sc = audit_dir / "claims.yaml"
+                auth_file_sc = audit_dir / "AUTHORITY.json"
+                aud_target_sc = claims_file_sc if claims_file_sc.is_file() else auth_file_sc
+                try:
+                    aud_rel_sc = aud_target_sc.resolve().relative_to(root).as_posix()
+                except ValueError:
+                    aud_rel_sc = ""
+                aud_sc_floor = (
+                    _sidecar_card_scope_floor(snapshot_sidecar_map, aud_rel_sc, _cs_git_cl)
+                    if (snapshot_sidecar_map and aud_rel_sc)
+                    else None
+                )
                 for claim in claims_eval:
                     cid_str = str(claim.get("id") or "")
                     cl_vis, cl_priv, _cl_is_lp, cl_scope_id = _derive_claim_scope_and_privacy(
@@ -5031,6 +5157,10 @@ def _collect_repo_snapshot_impl(
                         cs_mod=cs,
                         cs_git_mod=_cs_git_cl,
                     )
+                    if aud_sc_floor:
+                        cl_scope_id = _cs_git_cl._clamp_boundary_scope(cl_scope_id, aud_sc_floor)
+                        if cl_scope_id != cs.SCOPE_PUBLIC:
+                            cl_priv = True
                     if (explicit_exclude_private and cl_priv) or not eff_viewer.can_see(cl_scope_id):
                         if cid_str:
                             excluded_claim_ids.add(cid_str)

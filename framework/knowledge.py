@@ -1142,62 +1142,95 @@ def _compute_provenance_coverage_impl(
             _cs_git_sc = cs_git_cov
 
             merged_sc: dict[str, str] = {}
-            for dname in (".eos-local", ".cns-local"):
-                ldir = real_root / dname
-                if os.path.islink(str(ldir)):
-                    sidecar_ok = False
-                    break
-                if not ldir.is_dir():
-                    continue
-                sc_p = ldir / "storage_scopes_default.json"
-                if os.path.islink(str(sc_p)):
-                    sidecar_ok = False
-                    break
-                if not sc_p.exists():
-                    continue
-                if not sc_p.is_file():
-                    sidecar_ok = False
-                    break
-                raw_bytes, _st = _cs_git_sc._read_regular_nofollow(
-                    sc_p,
-                    max_bytes=16 * 1024 * 1024,
-                    ref_uri=f"cns://git_plain/default/{dname}/storage_scopes_default.json",
-                )
-                decoded = json.loads(raw_bytes.decode("utf-8"))
-                if not isinstance(decoded, dict):
-                    sidecar_ok = False
-                    break
-                raw_entries = (
-                    decoded["scopes"]
-                    if (
-                        "scopes" in decoded
-                        and isinstance(decoded.get("scopes"), dict)
-                        and set(decoded.keys()) <= {"version", "scopes"}
-                    )
-                    else decoded
-                )
-                for k, v in raw_entries.items():
-                    if not isinstance(k, str) or not k.strip() or "\x00" in k:
-                        sidecar_ok = False
-                        break
-                    norm_k = k.replace("\\", "/").strip("/")
-                    if not norm_k or any(seg in ("", ".", "..") for seg in norm_k.split("/")):
-                        sidecar_ok = False
-                        break
-                    if not isinstance(v, str) or not v.strip():
-                        sidecar_ok = False
-                        break
-                    v_low = v.strip().lower()
-                    if not _cs_git_sc.is_valid_scope_id(v_low):
-                        sidecar_ok = False
-                        break
-                    norm_v = v_low
-                    prev = merged_sc.get(norm_k)
-                    merged_sc[norm_k] = (
-                        _cs_git_sc._clamp_boundary_scope(prev, norm_v) if prev else norm_v
-                    )
+            sc_targets: list[tuple[Path, str, tuple[str, ...]]] = [
+                (real_root, "", ("storage_scopes_default.json",)),
+            ]
+            try:
+                try:
+                    import cns_storage as _cns_st_sc
+                except ImportError:  # pragma: no cover - package-relative fallback
+                    from . import cns_storage as _cns_st_sc  # type: ignore[no-redef]
+                _sc_reg = _cns_st_sc.StoreRegistry.for_repo(root)
+                for _mid in sorted(_sc_reg.list_mounts()):
+                    if _mid == _cns_st_sc.DEFAULT_MOUNT:
+                        continue
+                    _prov = _sc_reg.get_provider(_mid)
+                    if not _prov.capabilities().posix_path_backed:
+                        continue
+                    _mroot = getattr(_prov, "mount_root", None) or getattr(_prov, "repo_root", None)
+                    if _mroot is None:
+                        continue
+                    _mreal = Path(os.path.realpath(str(_mroot)))
+                    _m_files = ("storage_scopes_default.json", f"storage_scopes_{_mid}.json")
+                    if _mreal == real_root:
+                        sc_targets.append((_mreal, "", _m_files))
+                    elif _mreal.is_relative_to(real_root):
+                        sc_targets.append((_mreal, _mreal.relative_to(real_root).as_posix().strip("/"), _m_files))
+            except Exception:  # noqa: BLE001 — fail closed on unreadable mount config
+                sidecar_ok = False
+            for base_dir, key_prefix, sc_filenames in sc_targets:
                 if not sidecar_ok:
                     break
+                for dname in (".eos-local", ".cns-local"):
+                    ldir = base_dir / dname
+                    if os.path.islink(str(ldir)):
+                        sidecar_ok = False
+                        break
+                    if not ldir.is_dir():
+                        continue
+                    for sc_fname in sc_filenames:
+                        sc_p = ldir / sc_fname
+                        if os.path.islink(str(sc_p)):
+                            sidecar_ok = False
+                            break
+                        if not sc_p.exists():
+                            continue
+                        if not sc_p.is_file():
+                            sidecar_ok = False
+                            break
+                        raw_bytes, _st = _cs_git_sc._read_regular_nofollow(
+                            sc_p,
+                            max_bytes=16 * 1024 * 1024,
+                            ref_uri=f"cns://git_plain/default/{dname}/{sc_fname}",
+                        )
+                        decoded = json.loads(raw_bytes.decode("utf-8"))
+                        if not isinstance(decoded, dict):
+                            sidecar_ok = False
+                            break
+                        raw_entries = (
+                            decoded["scopes"]
+                            if (
+                                "scopes" in decoded
+                                and isinstance(decoded.get("scopes"), dict)
+                                and set(decoded.keys()) <= {"version", "scopes"}
+                            )
+                            else decoded
+                        )
+                        for k, v in raw_entries.items():
+                            if not isinstance(k, str) or not k.strip() or "\x00" in k:
+                                sidecar_ok = False
+                                break
+                            norm_k = k.replace("\\", "/").strip("/")
+                            if not norm_k or any(seg in ("", ".", "..") for seg in norm_k.split("/")):
+                                sidecar_ok = False
+                                break
+                            if not isinstance(v, str) or not v.strip():
+                                sidecar_ok = False
+                                break
+                            v_low = v.strip().lower()
+                            if not _cs_git_sc.is_valid_scope_id(v_low):
+                                sidecar_ok = False
+                                break
+                            norm_v = v_low
+                            full_k = f"{key_prefix}/{norm_k}" if key_prefix else norm_k
+                            prev = merged_sc.get(full_k)
+                            merged_sc[full_k] = (
+                                _cs_git_sc._clamp_boundary_scope(prev, norm_v) if prev else norm_v
+                            )
+                        if not sidecar_ok:
+                            break
+                    if not sidecar_ok:
+                        break
             if sidecar_ok:
                 sidecar_scope_map = merged_sc
         except Exception:  # noqa: BLE001 — fail closed on unreadable/corrupt/symlinked sidecar
@@ -1549,6 +1582,11 @@ def _compute_provenance_coverage_impl(
                             is_local_private=cl_explicit_lp,
                             parent_scope=ep_scope,
                         )
+                        cl_sidecar = _sidecar_scope_lookup(sidecar_scope_map, aud_rel)
+                        if cl_sidecar:
+                            cl_scope = cs_git_cov._clamp_boundary_scope(
+                                cl_scope, _norm_scope_preserving_conflict(cl_sidecar, cs_git_cov)
+                            )
                         if cl_scope in ("public", "repo_private"):
                             try:
                                 cl_pol_lp = bool(
