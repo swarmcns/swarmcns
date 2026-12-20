@@ -1033,7 +1033,7 @@ python3 cns/epic.py bakeoff compare ../wt-a ../wt-b --card S1-01 --epic specs/EP
 
 ### 61. What do `$0` `cns sim-lab`, `cns top --portfolio`, and OTLP/OpenCode/Devin FinOps add?
 
-- **`$0` Digital-Twin Sim-Lab (`epic.py sim-lab`):** Executes 6 real-process end-to-end scenarios (`claim_contention`, `rewind_negative_memory`, `board_pause_and_budget`, `pr_proof_scope_creep`, `recall_triggers_and_bakeoff`, `autopilot_safety_cycle`) in `< 15s` at `$0.00` AI token cost from both source checkouts and `pip`/`uvx` wheels.
+- **`$0` Digital-Twin Sim-Lab (`epic.py sim-lab`):** Executes 7 core real-process end-to-end scenarios (`claim_contention`, `rewind_negative_memory`, `board_pause_and_budget`, `pr_proof_scope_creep`, `recall_triggers_and_bakeoff`, `autopilot_safety_cycle`, `multi_silo_substrate_isolation`) — or 13 scenarios with `--suite extended` and 1 standalone scenario with `--suite multi_silo` — in seconds at `$0.00` AI token cost from both source checkouts and `pip`/`uvx` wheels.
 - **Multi-Repo `cns top --portfolio`:** Monitors multiple local repositories in one pure-stdlib terminal cockpit (`--repos ...`, respecting `exclude_private` and `sanitize_terminal_text()`).
 - **FinOps v2 (OTLP, OpenCode & Devin):** Adds opt-in loopback-only OTLP HTTP/JSON reception (`epic.py usage otlp-listen`, `127.0.0.1`/`::1`, bearer auth, `512 KiB` / `500`-span / `60 rps` limits, PII scrubbing), isolated OpenCode read-only SQLite ingestion (`?mode=ro` + `PRAGMA query_only=ON`), and explicit Cognition Devin `--acus` recording.
 

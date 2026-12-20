@@ -243,7 +243,7 @@ SwarmCNS's core security and concurrency invariants are verified across four sta
 
 ### 4.5 Role-Stack Bake-Offs (`cns bakeoff`) & `$0` Digital-Twin Sim-Lab (`cns sim-lab`)
 
-`epic.py bakeoff` benchmarks two agent/model stacks head-to-head in isolated worktrees with scrubbed environments and renders privacy-scrubbed `1200x630` SVG scorecards. `epic.py sim-lab` runs a wheel-packaged `$0` offline simulation (`6` core scenarios; `12` scenarios with `--suite extended`) testing claims, collisions, rewinds, PR Proof, worktrees, human-waits, archive/trash, multi-loop topologies, and Autopilot safety cycles in seconds.
+`epic.py bakeoff` benchmarks two agent/model stacks head-to-head in isolated worktrees with scrubbed environments and renders privacy-scrubbed `1200x630` SVG scorecards. `epic.py sim-lab` runs a wheel-packaged `$0` offline simulation (`7` core scenarios; `13` scenarios with `--suite extended`; `1` standalone `multi_silo_substrate_isolation` scenario with `--suite multi_silo`) testing claims, collisions, rewinds, PR Proof, worktrees, human-waits, archive/trash, multi-loop topologies, Autopilot safety cycles, and 4-silo substrate isolation in seconds.
 
 - **Learn more:** [Hybrid Recall, `wake_on:` Triggers, Bake-Offs & Sim-Lab Handbook](handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [Demo Project & Collision Lab Handbook](handbooks/DEMO_AND_COLLISION_LAB_HANDBOOK.md)
 

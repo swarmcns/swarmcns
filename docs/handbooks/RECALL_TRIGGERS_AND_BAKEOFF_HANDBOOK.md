@@ -39,7 +39,7 @@ As repositories grow across dozens of epics, standard text search misses *why* a
 - **Anchor-and-Bridge Recall:** Searches a local gitignored SQLite index (split into separate public and private FTS5 tables) and follows up to 2 graph hops so related cards and decisions appear together without leaking private data.
 - **Read-Only Trigger Sovereignty (`wake_on:`):** Fired triggers only surface `⚡` wake candidates for human confirmation—they never auto-claim or auto-transition cards behind your back.
 - **Holdout Scenarios & Typed Personas:** Golden acceptance tests stay read-only to coding workers (`holdout:`), while non-coding roles such as reviewers (`can_edit_code: false`) are blocked from editing production source files.
-- **Digital-Twin Sim-Lab (`cns sim-lab`):** Runs five real-process end-to-end tests inside a temporary Git repository so both source checkouts and installed wheels prove their safety boundaries offline.
+- **Digital-Twin Sim-Lab (`cns sim-lab`):** Runs 7 core real-process end-to-end tests (`13` with `--suite extended`, or standalone `--suite multi_silo`) inside a temporary Git repository so both source checkouts and installed wheels prove their safety boundaries offline.
 
 [↑ Back to Top](#table-of-contents)
 
@@ -67,7 +67,7 @@ Suppose your team maintains a payments repository (`specs/EPIC_001_APP`) and wan
 1. **A deferred card wakes on a release tag:** Card `S2-04` was deferred with `wake_on: { mode: all, epic_complete: EPIC_001_APP, git_tag: v1.6.0 }`. Once `v1.6.0` is tagged, `epic.py doctor` and the Dashboard surface a `⚡` badge next to `S2-04`. The Project Owner clicks **Wake to Todo** (`POST /api/card/wake`), moving `S2-04` into active `todo`—never automatically, always human-confirmed.
 2. **An agent pulls prior context via Hybrid Recall:** Before editing token rotation, the engineer runs `epic.py recall "auth token" --limit 12` (or reads the bounded `<untrusted_recall_hit>` footer injected by `epic.py brief`). Recall returns hits grouped into **Shipped**, **Active**, **Waiting**, **Standing Decisions**, and **Rejected / Negative Memory**, along with a 1-line 2-hop bridge showing why an earlier middleware design was rolled back.
 3. **Two stacks compete in a controlled Bake-Off:** To test whether Stack A or Stack B handles `S1-01` cleanly, the coordinator runs `epic.py bakeoff run` from the identical base commit (`--base-ref`). SwarmCNS scrubs host credentials from the runner environment, executes each stack sequentially in isolated worktrees, blocks any private card from external runners, and saves a `1200×630` scorecard under `.cns-local/bakeoffs/` viewable in the Dashboard **FinOps** tab.
-4. **Holdout gates, Factory Rooms, and `$0` Sim-Lab close the loop:** The winning patch passes `epic.py verify S1-01 --holdout -- pytest -q` (confirming `holdout.paths` stayed untouched), while a `verifier` persona (`can_edit_code: false`) signs off. The program lead posts a freeze directive to `#EPIC_001_APP` via `epic.py board post --to-epic EPIC_001_APP`, tracks cross-repo cost in `cns top --portfolio`, and runs `epic.py sim-lab --json` to confirm all five core invariants pass before release.
+4. **Holdout gates, Factory Rooms, and `$0` Sim-Lab close the loop:** The winning patch passes `epic.py verify S1-01 --holdout -- pytest -q` (confirming `holdout.paths` stayed untouched), while a `verifier` persona (`can_edit_code: false`) signs off. The program lead posts a freeze directive to `#EPIC_001_APP` via `epic.py board post --to-epic EPIC_001_APP`, tracks cross-repo cost in `cns top --portfolio`, and runs `epic.py sim-lab --json` to confirm all 7 core invariants (or 13 with `--suite extended`) pass before release.
 
 [↑ Back to Top](#table-of-contents)
 
@@ -175,10 +175,14 @@ python3 cns/epic.py usage record --tool devin --acus 2.5 --card S1-01
 Validate core SwarmCNS concurrency, privacy, rollback, and verification guarantees in `< 15 seconds` with zero AI token spend:
 
 ```sh
-# 1. Run all 5 real-process digital-twin scenarios inside an isolated temporary Git repo
+# 1. Run all 7 core real-process digital-twin scenarios inside an isolated temporary Git repo
 python3 cns/epic.py sim-lab --json
 
-# 2. Emit a portable CI Sim-Lab runner template into a directory
+# 2. Run all 13 scenarios (core + extended) or the standalone 4-silo scenario (1/1)
+python3 cns/epic.py sim-lab --suite extended --json
+python3 cns/epic.py sim-lab --suite multi_silo --json
+
+# 3. Emit a portable CI Sim-Lab runner template into a directory
 python3 cns/epic.py sim-lab --emit-template .cns-local/sim-lab-ci
 ```
 
@@ -283,13 +287,15 @@ Add an optional `wake_on:` mapping to any `status: deferred` or `hold: true` car
 
 ### Wheel-Packaged `$0` Digital-Twin Sim-Lab (`framework/cns_sim.py`)
 
-Validates installed SwarmCNS runtimes (both source checkouts and `pip`/`uvx` wheels) end-to-end in `< 15 seconds` with **$0.00 AI token spend** across five built-in scenarios:
+Validates installed SwarmCNS runtimes (both source checkouts and `pip`/`uvx` wheels) end-to-end with **$0.00 AI token spend** across 7 core built-in scenarios (or 13 with `--suite extended` / `--suite all`, and 1 standalone scenario with `--suite multi_silo`):
 
 1. **`claim_contention`:** Two real OS subprocesses race to claim the same card under POSIX `flock` + `claim_epoch` enforcement.
 2. **`rewind_negative_memory`:** Simulates a retry-loop stall in a real worktree, runs `cns rewind` (`0o600` archive-before-reset), and verifies Negative Memory injection.
 3. **`board_pause_and_budget`:** Verifies `.cns-board/` Pause claim blocking and per-card budget threshold enforcement.
 4. **`pr_proof_scope_creep`:** Verifies `cns_proof.run_pr_proof_check()` catches out-of-scope `owns_paths` / `protected_paths` drift on a real Git diff and passes once scoped.
 5. **`recall_triggers_and_bakeoff`:** Exercises dual-table FTS5 `cns recall` (zero private leak), read-only `wake_on:` trigger firing (`date` + `sentinel_ready`), and 2-stack `cns bakeoff` SVG scorecard generation.
+6. **`autopilot_safety_cycle`:** Exercises capability/protected-path clamping, `green->amber->orange->red` budget pacing, `$0` reflex triage with hop-limit storm halt, Layer-1 skill rejection + SHA-256 admission, and real-process `<= 5s` kill-switch termination.
+7. **`multi_silo_substrate_isolation`:** Exercises 4-silo isolation inside one repo (`public` + `local_private` on `git_plain`, `mount:finance` on `companion_git`, `mount:legal` on `sqlite_local` with 0 `git` subprocesses, deferred `force_private_tags`, and a `scope_conflict` trap) across StoreRegistry/SPI, Recall Shards, Snapshot, Dashboard HTTP, and MCP for all 6 viewers.
 
 ### Troubleshooting & Operational Boundaries
 
