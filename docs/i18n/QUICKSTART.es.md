@@ -1,7 +1,7 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: ca259533c1f9a11db4491481ca978ee182a9cdbe9561447d342d40375c288faf -->
+<!-- cns-i18n-source-sha256: 3f6fa63a6b4230b2426c130a457e4586568d4f52f704cb5a18a2d86fcdacecc6 -->
 
-# Inicio rápido de SwarmCNS™ (2 minutos — `v2.6.0`)
+# Inicio rápido de SwarmCNS™ (2 minutos — `v2.6.1`)
 
 > [!TIP]
 > **🌐 Idiomas de acceso rápido (8):** 🇺🇸 [English](../../QUICKSTART.md) · 🇨🇳 [简体中文](QUICKSTART.zh-CN.md) · 🇯🇵 [日本語](QUICKSTART.ja.md) · 🇰🇷 [한국어](QUICKSTART.ko.md) · 🇪🇸 **Español** · 🇧🇷 [Português](QUICKSTART.pt-BR.md) · 🇩🇪 [Deutsch](QUICKSTART.de.md) · 🇫🇷 [Français](QUICKSTART.fr.md)
@@ -11,7 +11,7 @@
 > **SwarmCNS es el sistema nervioso agéntico.**
 > **Una innovadora capa de coordinación multiplataforma para agentes de IA y enjambres.**
 
-**Potencia en menos de dos minutos los agentes de programación con IA que ya pagas — con cero servidores en la nube, cero bases de datos y cero claves de API obligatorias.** Tus modelos de código e IDEs son los **cerebros**; **SwarmCNS (CNS)** (`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`) los conecta en archivos planos de Git dentro de tu repositorio, otorgando a agentes aislados entre chats, IDEs y máquinas memoria compartida, reflejos locales de `$0`, coordinación a prueba de colisiones y homeostasis de seguridad. **Núcleo ligero por defecto — empieza con `cns init --profile light` o `full`, y añade Verificación entre Modelos (`Writer != Auditor`), personas, equipos, flujos componibles, paneles, puertas y enrutamiento de modelos solo cuando decidas activarlos.** Esta guía sirve tanto para quienes evalúan SwarmCNS por primera vez probando la demostración incluida como para ingenieros que configuran cualquiera de los flujos de trabajo de SwarmCNS (consulta [CHANGELOG.md](../../CHANGELOG.md#260--2026-12-19) para ver las notas de la versión `v2.6.0`).
+**Potencia en menos de dos minutos los agentes de programación con IA que ya pagas — con cero servidores en la nube, cero bases de datos y cero claves de API obligatorias.** Tus modelos de código e IDEs son los **cerebros**; **SwarmCNS (CNS)** (`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`) los conecta en archivos planos de Git dentro de tu repositorio, otorgando a agentes aislados entre chats, IDEs y máquinas memoria compartida, reflejos locales de `$0`, coordinación a prueba de colisiones y homeostasis de seguridad. **Núcleo ligero por defecto — empieza con `cns init --profile light` o `full`, y añade Verificación entre Modelos (`Writer != Auditor`), personas, equipos, flujos componibles, paneles, puertas y enrutamiento de modelos solo cuando decidas activarlos.** Esta guía sirve tanto para quienes evalúan SwarmCNS por primera vez probando la demostración incluida como para ingenieros que configuran cualquiera de los flujos de trabajo de SwarmCNS (consulta [CHANGELOG.md](../../CHANGELOG.md#261--2026-12-20) para ver las notas de la versión `v2.6.1`).
 
 > [!NOTE]
 > La versión en [inglés (`QUICKSTART.md`)](../../QUICKSTART.md) es la fuente canónica de verdad; se agradecen las mejoras mediante PR de hablantes nativos.
@@ -195,7 +195,7 @@ Elige la guía lista para copiar que coincida con tu forma de trabajar hoy. Cada
 | **0** | **Memoria Git en solitario** | `cns new` -> `claim` -> `verify` -> `release` (`/cns-card`) | Cero ceremonia, POSIX `flock`, recibos de verificación SHA-256 |
 | **1** | **Bucle guiado de siguiente tarjeta** | `/cns-next` | Comprobaciones de precedencia, bloqueo `owns_paths`, `verify` estricto |
 | **2** | **Enjambres, equipos, paneles y flujos** | `/swarm` + `/cns-flow`, `/cns-panel`, `cns teams enable` | Bloqueos disjuntos `owns_paths`, personas `can_edit_code: false`, escudos `awaiting: human` |
-| **3** | **Canario de Autopilot** | `/cns-autopilot dry-run <epic>` -> `/cns-autopilot start <epic> --once` | Worktree Git aislado, bloqueo Canary ola 1, perfil `basic`, kill-switch `<= 5s` |
+| **3** | **Canario de Autopilot** | `/cns-autopilot dry-run <epic>` -> `/cns-autopilot start <epic> --once` | Worktree Git aislado, bloqueo Canary de una sola ola, perfil `basic`, kill-switch `<= 5s` |
 | **4** | **Autopilot multi-ola acotado** | `/cns-autopilot start <epic> --profile engineer --max-waves 2 --budget-cap-usd 5` | Límites Green/Amber/Orange/Red, autocuración monótona `3A`, `@verifier` entre modelos |
 | **5** | **Autopilot continuo por reflejos** | `cns reflex eval` + `cns service install` + `/cns-govern` | Constitución `Layer 0.5`, Estudio de Políticas de 3 opciones, bloqueo `DEC-*`, rollback causal |
 

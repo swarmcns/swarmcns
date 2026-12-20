@@ -1,6 +1,6 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: ca259533c1f9a11db4491481ca978ee182a9cdbe9561447d342d40375c288faf -->
-# SwarmCNS™ 快速开始（2 分钟上手 — `v2.6.0`）
+<!-- cns-i18n-source-sha256: 3f6fa63a6b4230b2426c130a457e4586568d4f52f704cb5a18a2d86fcdacecc6 -->
+# SwarmCNS™ 快速开始（2 分钟上手 — `v2.6.1`）
 
 > [!TIP]
 > **🌐 入口语言（8 种）：** 🇺🇸 [English](../../QUICKSTART.md) · 🇨🇳 **简体中文** · 🇯🇵 [日本語](QUICKSTART.ja.md) · 🇰🇷 [한국어](QUICKSTART.ko.md) · 🇪🇸 [Español](QUICKSTART.es.md) · 🇧🇷 [Português](QUICKSTART.pt-BR.md) · 🇩🇪 [Deutsch](QUICKSTART.de.md) · 🇫🇷 [Français](QUICKSTART.fr.md)
@@ -10,7 +10,7 @@
 > **SwarmCNS（CNS）是 AI 智能体集群的中枢神经系统 —— 就像面向智能体的 CMS。**
 > **在任意 IDE 或对话中说一句 *“card this in your CNS”*，或运行 `cns` / `scns` / `swarmcns`（`cns ui` 启动实时仪表盘）。**
 
-**在两分钟内为你在用的 AI 编程智能体全面赋能——零云服务器、零数据库、无需强制 API 密钥。** 你的编程模型与 IDE 是**大脑**；**SwarmCNS（CNS）**（`pip install swarmcns`，CLI：`cns` / `scns` / `swarmcns`）则在你的仓库内部通过纯 Git 文件将它们连接起来，为跨对话、跨 IDE、跨机器的孤立智能体赋予共享记忆、`$0` 本地反射机制、防碰撞协同以及安全稳态。**默认采用轻量核心——从 `cns init --profile light` 或 `full` 起步，仅在需要时按需开启跨模型验证（`Writer != Auditor`）、专家人格（Personas）、团队、可组合工作流、辩证小组（Panels）、门控与模型路由。** 本指南同时适用于先体验内置演示项目的首次评估者，以及准备配置 SwarmCNS 任意工作流的工程师（`v2.6.0` 发布说明见 [CHANGELOG.md](../../CHANGELOG.md#260--2026-12-19)）。
+**在两分钟内为你在用的 AI 编程智能体全面赋能——零云服务器、零数据库、无需强制 API 密钥。** 你的编程模型与 IDE 是**大脑**；**SwarmCNS（CNS）**（`pip install swarmcns`，CLI：`cns` / `scns` / `swarmcns`）则在你的仓库内部通过纯 Git 文件将它们连接起来，为跨对话、跨 IDE、跨机器的孤立智能体赋予共享记忆、`$0` 本地反射机制、防碰撞协同以及安全稳态。**默认采用轻量核心——从 `cns init --profile light` 或 `full` 起步，仅在需要时按需开启跨模型验证（`Writer != Auditor`）、专家人格（Personas）、团队、可组合工作流、辩证小组（Panels）、门控与模型路由。** 本指南同时适用于先体验内置演示项目的首次评估者，以及准备配置 SwarmCNS 任意工作流的工程师（`v2.6.1` 发布说明见 [CHANGELOG.md](../../CHANGELOG.md#261--2026-12-20)）。
 
 > **前置条件：** 你的项目必须是一个运行在 macOS 或 Linux 上、配备 **Python 3.10+** 与 `PyYAML` 的 **Git 仓库**（`git init`）。
 >
@@ -191,7 +191,7 @@ cd /path/to/your-repo && python3 cns/epic.py site serve --writable
 | **0** | **单人 Git 记忆** | `cns new` -> `claim` -> `verify` -> `release` (`/cns-card`) | 零仪式感、POSIX `flock`、SHA-256 验证凭证 |
 | **1** | **引导式下一卡循环** | `/cns-next` | 前置依赖检查、`owns_paths` 冲突锁、严格 `verify` |
 | **2** | **集群、团队、辩证小组与工作流** | `/swarm` + `/cns-flow`、`/cns-panel`、`cns teams enable` | 互斥 `owns_paths` 锁、`can_edit_code: false` 人格、`awaiting: human` 护盾 |
-| **3** | **Autopilot 金丝雀** | `/cns-autopilot dry-run <epic>` -> `/cns-autopilot start <epic> --once` | 隔离 Git 工作树、金丝雀第 1 波次锁、`basic` 配置、`<= 5s` 急停开关 |
+| **3** | **Autopilot 金丝雀** | `/cns-autopilot dry-run <epic>` -> `/cns-autopilot start <epic> --once` | 隔离 Git 工作树、单波次金丝雀锁、`basic` 配置、`<= 5s` 急停开关 |
 | **4** | **有界多波次 Autopilot** | `/cns-autopilot start <epic> --profile engineer --max-waves 2 --budget-cap-usd 5` | Green/Amber/Orange/Red 预算上限、单调 `3A` 自愈、跨模型 `@verifier` |
 | **5** | **反应树持续 Autopilot** | `cns reflex eval` + `cns service install` + `/cns-govern` | Layer `0.5` 宪法、三选一策略工作室、`DEC-*` 阻塞决策、因果回滚 |
 
