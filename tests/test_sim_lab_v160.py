@@ -54,7 +54,8 @@ def test_run_sim_lab_all_five_scenarios_pass_and_cleanup() -> None:
     assert res["passed_count"] == 7
     assert res["total_count"] == 7
     assert res["token_cost_usd"] == 0.0
-    assert res["elapsed_seconds"] < 30.0  # generous upper bound for slow CI VMs
+    max_elapsed = 60.0 if os.environ.get("CI") else 30.0
+    assert res["elapsed_seconds"] < max_elapsed  # generous upper bound for slow CI VMs
     assert [sc["id"] for sc in res["scenarios"]] == EXPECTED_SCENARIO_IDS
     for sc in res["scenarios"]:
         assert sc["passed"] is True, sc
@@ -201,7 +202,7 @@ def test_wheel_layout_eos_sim_works_without_repo_checkout(tmp_path: Path) -> Non
         capture_output=True,
         text=True,
         check=False,
-        timeout=60,
+        timeout=150 if os.environ.get("CI") else 60,
     )
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
