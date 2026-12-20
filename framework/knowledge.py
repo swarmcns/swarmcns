@@ -1449,6 +1449,11 @@ def _compute_provenance_coverage_impl(
                     is_local_private=d_explicit_lp,
                     parent_scope=ep_scope,
                 )
+                d_sidecar = _sidecar_scope_lookup(sidecar_scope_map, dec_rel)
+                if d_sidecar:
+                    d_scope = cs_git_cov._clamp_boundary_scope(
+                        d_scope, _norm_scope_preserving_conflict(d_sidecar, cs_git_cov)
+                    )
                 if d_scope in ("public", "repo_private"):
                     try:
                         d_pol_lp = any(

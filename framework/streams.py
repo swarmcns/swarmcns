@@ -1038,7 +1038,7 @@ def _snapshot_scoped_caches(
             cns_config.all_stages = _cached_all_stages  # type: ignore[assignment]
             cns_config.all_ledger_stages = _cached_all_ledger_stages  # type: ignore[assignment]
 
-            if getattr(getattr(epic_mod, "find_repo_root", None), "__module__", "") == "epic":
+            if getattr(getattr(epic_mod, "find_repo_root", None), "__module__", "") in ("epic", "framework.epic"):
                 orig_find_repo_root = epic_mod.find_repo_root
                 _SNAPSHOT_PATCH_ORIGS[(epic_mod, "find_repo_root")] = orig_find_repo_root
 
@@ -1130,6 +1130,55 @@ def _stat_sig(path: Path) -> tuple[int, int, int] | None:
         return (st.st_mtime_ns, st.st_size, st.st_ino)
     except OSError:
         return None
+
+
+def _lstat_sig(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        st = os.lstat(path)
+        return (st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None
+
+
+def _epic_scope_env_sig(
+    repo_root: Path | None,
+    ep: Any,
+    *,
+    mount_id: str = "default",
+) -> tuple[Any, ...]:
+    """Lightweight lstat signature covering sidecars, enclosing EPIC.md, and repo config."""
+    scoped_memo = getattr(_SNAPSHOT_TLS, "cache", None)
+    ep_eos = getattr(ep, "eos", None)
+    tls_key = (
+        "epic_scope_env_sig",
+        str(repo_root) if repo_root is not None else "",
+        str(ep_eos) if ep_eos is not None else "",
+        str(mount_id or "default"),
+    )
+    if scoped_memo is not None and tls_key in scoped_memo:
+        return scoped_memo[tls_key]
+    epic_md_sig = _lstat_sig(ep_eos / "EPIC.md") if ep_eos is not None else None
+    if repo_root is None:
+        sig_out: tuple[Any, ...] = (epic_md_sig,)
+    else:
+        rr = Path(repo_root)
+        sc_files = ["storage_scopes_default.json"]
+        if mount_id and mount_id != "default":
+            sc_files.append(f"storage_scopes_{mount_id}.json")
+        sc_sigs: list[Any] = []
+        for ldir in (".cns-local", ".eos-local"):
+            ld_path = rr / ldir
+            sc_sigs.append(_lstat_sig(ld_path))
+            for sc_name in sc_files:
+                sc_sigs.append(_lstat_sig(ld_path / sc_name))
+        sig_out = (
+            epic_md_sig,
+            _repo_config_stat_sig(None, rr),
+            tuple(sc_sigs),
+        )
+    if scoped_memo is not None:
+        scoped_memo[tls_key] = sig_out
+    return sig_out
 
 
 def _trim_cache(cache: dict[Any, Any]) -> None:
@@ -2107,8 +2156,8 @@ def _load_cards_cached(
             pre_caps = None
     can_cache = (
         eff_store is None
-        and getattr(getattr(epic_mod, "load_cards", None), "__module__", "") == "epic"
-        and getattr(getattr(epic_mod, "parse_card", None), "__module__", "") == "epic"
+        and getattr(getattr(epic_mod, "load_cards", None), "__module__", "") in ("epic", "framework.epic")
+        and getattr(getattr(epic_mod, "parse_card", None), "__module__", "") in ("epic", "framework.epic")
     )
     extras: dict[str, tuple[list[dict[str, Any]], list[dict[str, str]], str]] = {}
     if not can_cache:
@@ -2130,7 +2179,10 @@ def _load_cards_cached(
             else:
                 cards, errs = epic_mod.load_cards(ep, store=eff_store, viewer=eff_viewer)
         else:
-            cards, errs = epic_mod.load_cards(ep)
+            try:
+                cards, errs = epic_mod.load_cards(ep, viewer=eff_viewer)
+            except TypeError:
+                cards, errs = epic_mod.load_cards(ep)
         for cid, card in cards.items():
             if not card.error and getattr(card, "read_state", "readable") == "readable":
                 comments = parse_card_comments(card.body)
@@ -2154,6 +2206,8 @@ def _load_cards_cached(
         return cards, errors, extras
 
     viewer_scope_key = _viewer_cache_scope_key(ep_repo_root, eff_viewer)
+    eff_mount_id = str(getattr(pre_store, "mount_id", None) or cs.DEFAULT_MOUNT)
+    env_sig = _epic_scope_env_sig(eff_rr_res or ep_repo_root, ep, mount_id=eff_mount_id)
     fast_store: Any = None
     fast_backend: str = ""
     fast_mount: str = ""
@@ -2165,6 +2219,7 @@ def _load_cards_cached(
         and eff_rr_res is not None
         and len(pre_mounts) == 1
         and pre_mounts[0] == cs.DEFAULT_MOUNT
+        and getattr(epic_mod, "_storage_spi", lambda: None)() is cs
     ):
         try:
             ep_work_res = ep.work.resolve()
@@ -2181,9 +2236,9 @@ def _load_cards_cached(
         except Exception:  # noqa: BLE001 — fall back to per-card resolution on non-standard roots
             fast_store = None
     for path in sorted(ep.work.glob("*.md"), key=lambda p: epic_mod.natural_key(p.stem)):
-        sig = _stat_sig(path)
+        sig = _lstat_sig(path)
         path_key = str(path) if path.is_absolute() else str(path.resolve())
-        viewer_card_key = (viewer_scope_key, path_key, sig)
+        viewer_card_key = (viewer_scope_key, path_key, sig, env_sig)
         cached_entry = None
         if sig is not None:
             with _STREAM_CACHE_LOCK:
@@ -2238,7 +2293,7 @@ def _load_cards_cached(
         cards[card.id] = card
         if not card.error and getattr(card, "read_state", "readable") == "readable":
             extras[card.id] = (comments, history, full_md)
-    if getattr(getattr(epic_mod, "card_sort_key", None), "__module__", "") == "epic":
+    if getattr(getattr(epic_mod, "card_sort_key", None), "__module__", "") in ("epic", "framework.epic"):
         eff_stages = epic_mod._effective_stages(None)
         stage_rank = {st: idx for idx, st in enumerate(eff_stages)}
         n_stages = len(eff_stages)
@@ -2268,8 +2323,31 @@ def _load_decisions_cached(
 ) -> tuple[list[Any], list[str]]:
     cs = _storage_spi()
     eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
-    if store is not None:
-        return epic_mod.load_decisions(ep, store=store, viewer=eff_viewer)
+    eff_store = store
+    ep_repo_root = getattr(ep, "repo_root", None)
+    eff_rr_res: Path | None = None
+    eff_mount_id = cs.DEFAULT_MOUNT
+    if eff_store is None:
+        try:
+            eff_rr = ep_repo_root
+            if eff_rr is None and hasattr(epic_mod, "find_repo_root"):
+                eff_rr = epic_mod.find_repo_root(ep.root)
+            if eff_rr is not None:
+                eff_rr_res = Path(eff_rr).expanduser().resolve()
+                pre_reg = cs.StoreRegistry.for_repo(eff_rr_res)
+                pre_mounts = list(pre_reg.list_mounts())
+                if len(pre_mounts) == 1 and pre_mounts[0] == cs.DEFAULT_MOUNT:
+                    pre_store = pre_reg.get_provider(cs.DEFAULT_MOUNT)
+                else:
+                    cand_ref = pre_reg.to_ref(ep.eos / "DECISIONS.md", repo_root=eff_rr_res, for_write=False)
+                    pre_store = pre_reg.get_provider(cand_ref.mount)
+                eff_mount_id = str(getattr(pre_store, "mount_id", None) or cs.DEFAULT_MOUNT)
+                if not pre_store.capabilities().posix_path_backed:
+                    eff_store = pre_store
+        except Exception:  # noqa: BLE001 — fall back to standard load_decisions on non-standard roots
+            eff_store = None
+    if eff_store is not None:
+        return epic_mod.load_decisions(ep, store=eff_store, viewer=eff_viewer)
     can_cache = getattr(getattr(epic_mod, "load_decisions", None), "__module__", "") in (
         "epic",
         "framework.epic",
@@ -2280,9 +2358,10 @@ def _load_decisions_cached(
             return epic_mod.load_decisions(ep, viewer=eff_viewer)
         except TypeError:
             return epic_mod.load_decisions(ep)
-    sig = _stat_sig(dec_path)
-    viewer_scope_key = _viewer_cache_scope_key(getattr(ep, "repo_root", None), eff_viewer)
-    viewer_dec_key = (viewer_scope_key, str(dec_path.resolve()), sig)
+    sig = _lstat_sig(dec_path)
+    viewer_scope_key = _viewer_cache_scope_key(ep_repo_root, eff_viewer)
+    env_sig = _epic_scope_env_sig(eff_rr_res or ep_repo_root, ep, mount_id=eff_mount_id)
+    viewer_dec_key = (viewer_scope_key, str(dec_path.resolve()), sig, env_sig)
     if sig is not None:
         with _STREAM_CACHE_LOCK:
             hit = _DECISIONS_CACHE.get(viewer_dec_key)
@@ -5031,7 +5110,7 @@ def _collect_repo_snapshot_impl(
                 )
             )
             is_claimed = bool(epic_mod.is_card_claimed(card))
-            if is_claimed and getattr(getattr(epic_mod, "claimed_by", None), "__module__", "") == "epic":
+            if is_claimed and getattr(getattr(epic_mod, "claimed_by", None), "__module__", "") in ("epic", "framework.epic"):
                 claimer = card.opt("agent") or card.opt("owner") or "active worker"
             else:
                 claimer = (epic_mod.claimed_by(card) or "") if is_claimed else ""
@@ -5569,6 +5648,15 @@ def _collect_repo_snapshot_impl(
                     )
                 if ep_scope_id and ep_scope_id != cs.SCOPE_PUBLIC:
                     dec_scope_id = _cs_git_dec._clamp_boundary_scope(ep_scope_id, dec_scope_id)
+                if snapshot_sidecar_map:
+                    try:
+                        dec_rel_sc = dec_path.resolve().relative_to(root).as_posix()
+                    except ValueError:
+                        dec_rel_sc = ""
+                    if dec_rel_sc:
+                        dec_sc_floor = _sidecar_card_scope_floor(snapshot_sidecar_map, dec_rel_sc, _cs_git_dec)
+                        if dec_sc_floor:
+                            dec_scope_id = _cs_git_dec._clamp_boundary_scope(dec_scope_id, dec_sc_floor)
                 dec_is_lp = dec_explicit_lp
                 if dec_scope_id in (cs.SCOPE_PUBLIC, cs.SCOPE_REPO_PRIVATE):
                     if any(
