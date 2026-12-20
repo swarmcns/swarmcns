@@ -1,13 +1,13 @@
 ---
 id: EPIC_056_P2M
 title: "Storage Substrate SPI Wave 2: Secondary Module Parity Migration"
-status: active
+status: complete
 scope: "Migrate the remaining 19 card/epic-touching secondary modules onto ArtifactStoreProvider, LeaseProvider, SnapshotProvider, ChangeSetProvider, and ViewerContext so sqlite_local, cloud DBs, and external plugins reach 100% feature parity."
 supersedes: []
 superseded_by: []
 corrects: []
 tracked_by: ["_cns/STATE.md"]
-open_items: ["execution state: see _cns/STATE.md and the cards in _cns/work/ (open work is not restated here)"]
+open_items: []
 created: "2026-12-18"
 ---
 

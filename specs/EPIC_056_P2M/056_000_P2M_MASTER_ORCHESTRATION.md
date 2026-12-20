@@ -2,7 +2,7 @@
 id: 056_000_P2M
 epic: EPIC_056_P2M
 title: "Storage Substrate SPI Wave 2: Secondary Module Parity Migration — Master Orchestration"
-status: planned
+status: complete
 created: "2026-12-18"
 work_sections:
   - "§1"
