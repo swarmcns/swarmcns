@@ -1850,6 +1850,7 @@ def site_snapshot(
             meta.setdefault("autopilot_enabled", gov_flags["autopilot_enabled"])
             meta.setdefault("governance_configured", gov_flags["governance_configured"])
             meta.setdefault("pending_human_decisions", gov_flags["pending_human_decisions"])
+            meta.setdefault("finops_billing_mode", _resolve_repo_finops_billing_mode(repo_root))
         snapshot["orchestration"] = _collect_orchestration_snapshot(
             repo_root,
             snapshot=snapshot,
@@ -1918,6 +1919,7 @@ def render_site_html(
     eff_reg_banner_dismissed = False
     eff_finops_auto_ingest_enabled = cns_config.DEFAULT_FINOPS_AUTO_INGEST_ENABLED
     eff_finops_auto_ingest_cooldown_minutes = cns_config.DEFAULT_FINOPS_AUTO_INGEST_COOLDOWN_MINUTES
+    eff_finops_billing_mode = "api"
     if meta.get("repo_root"):
         try:
             _rr_cfg = cns_config.load_repo_config(repo_root=Path(meta["repo_root"]))
@@ -1929,9 +1931,11 @@ def render_site_html(
                     cns_config.DEFAULT_FINOPS_AUTO_INGEST_COOLDOWN_MINUTES,
                 )
             )
+            eff_finops_billing_mode = _resolve_repo_finops_billing_mode(meta["repo_root"], cfg_dict=_rr_cfg)
         except Exception:
             eff_finops_auto_ingest_enabled = cns_config.DEFAULT_FINOPS_AUTO_INGEST_ENABLED
             eff_finops_auto_ingest_cooldown_minutes = cns_config.DEFAULT_FINOPS_AUTO_INGEST_COOLDOWN_MINUTES
+            eff_finops_billing_mode = "api"
     if is_live and meta.get("repo_root"):
         try:
             eff_reg_banner_dismissed = bool(
@@ -1978,6 +1982,7 @@ def render_site_html(
         "finops_ingest_api": f"{prefix}/finops/ingest" if is_write else None,
         "finops_auto_ingest_enabled": eff_finops_auto_ingest_enabled,
         "finops_auto_ingest_cooldown_minutes": eff_finops_auto_ingest_cooldown_minutes,
+        "finops_billing_mode": eff_finops_billing_mode,
         "doctor_notice_api": f"{prefix}/doctor/notice" if is_live else None,
         "recall_api": f"{prefix}/recall" if is_live else None,
         "wake_triggers_api": f"{prefix}/wake-triggers" if is_live else None,
@@ -7703,6 +7708,47 @@ def _sanitize_gc_report(
     return out
 
 
+_VALID_FINOPS_BILLING_MODES: tuple[str, ...] = ("api", "subscription")
+
+
+def _normalize_billing_mode(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    norm = raw.strip().lower()
+    return norm if norm in _VALID_FINOPS_BILLING_MODES else None
+
+
+def _resolve_repo_finops_billing_mode(
+    repo_root: Path | str | None,
+    *,
+    cfg_dict: dict[str, Any] | None = None,
+) -> str:
+    """Resolve repo-configured ``finops.billing_mode`` (``'api'`` default or ``'subscription'``)."""
+    raw_cfg: dict[str, Any] = {}
+    if isinstance(cfg_dict, dict):
+        raw_cfg = cfg_dict
+    elif repo_root is not None:
+        try:
+            loaded = cns_config.load_repo_config(repo_root=Path(repo_root).expanduser().resolve())
+            if isinstance(loaded, dict):
+                raw_cfg = loaded
+        except Exception:  # noqa: BLE001
+            raw_cfg = {}
+    fn_raw = raw_cfg.get("finops")
+    if isinstance(fn_raw, dict):
+        bm = _normalize_billing_mode(fn_raw.get("billing_mode"))
+        if bm is not None:
+            return bm
+    try:
+        fn_loaded = cns_config.load_finops_config(raw_cfg)
+        bm2 = _normalize_billing_mode(fn_loaded.get("billing_mode"))
+        if bm2 is not None:
+            return bm2
+    except Exception:  # noqa: BLE001
+        pass
+    return "api"
+
+
 def _enrich_settings_payload(payload: dict[str, Any], *, repo_root: Path | str | None = None) -> dict[str, Any]:
     """Attach boolean-only ``env_presence`` flags for known provider env vars without exposing secrets."""
     out = dict(payload or {})
@@ -7724,6 +7770,7 @@ def _enrich_settings_payload(payload: dict[str, Any], *, repo_root: Path | str |
     finops_cfg: dict[str, Any] = {
         "auto_ingest_enabled": cns_config.DEFAULT_FINOPS_AUTO_INGEST_ENABLED,
         "auto_ingest_cooldown_minutes": cns_config.DEFAULT_FINOPS_AUTO_INGEST_COOLDOWN_MINUTES,
+        "billing_mode": "api",
     }
     if repo_root is not None:
         try:
@@ -7736,19 +7783,24 @@ def _enrich_settings_payload(payload: dict[str, Any], *, repo_root: Path | str |
             )
             cfg_dict = loaded_c if isinstance(loaded_c, dict) else {}
             pf_cfg = cns_config.load_preflight_config(cfg_dict)
-            finops_cfg = cns_config.load_finops_config(cfg_dict)
+            finops_cfg = dict(cns_config.load_finops_config(cfg_dict))
+            finops_cfg["billing_mode"] = _resolve_repo_finops_billing_mode(rr, cfg_dict=cfg_dict)
         except Exception:  # noqa: BLE001
             pf_cfg = {"mode": "light", "block_on": "hard_only"}
             finops_cfg = {
                 "auto_ingest_enabled": cns_config.DEFAULT_FINOPS_AUTO_INGEST_ENABLED,
                 "auto_ingest_cooldown_minutes": cns_config.DEFAULT_FINOPS_AUTO_INGEST_COOLDOWN_MINUTES,
+                "billing_mode": "api",
             }
+    eff_bm = _normalize_billing_mode(finops_cfg.get("billing_mode")) or "api"
+    finops_cfg["billing_mode"] = eff_bm
     out["preflight"] = pf_cfg
     out["finops"] = finops_cfg
     out["finops_auto_ingest_enabled"] = bool(finops_cfg.get("auto_ingest_enabled", False))
     out["finops_auto_ingest_cooldown_minutes"] = int(
         finops_cfg.get("auto_ingest_cooldown_minutes", cns_config.DEFAULT_FINOPS_AUTO_INGEST_COOLDOWN_MINUTES)
     )
+    out["finops_billing_mode"] = eff_bm
     return out
 
 
@@ -9116,6 +9168,15 @@ _STREAMS_SETTINGS_CACHE_LOCK = threading.Lock()
 _STREAMS_SETTINGS_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
 _MAX_STREAMS_SETTINGS_CACHE_ENTRIES = 128
 
+_PARENT_REPO_CONFIG_CANDIDATES: tuple[tuple[str, str], ...] = (
+    ("cns", "cns_repo_config.yaml"),
+    ("eos", "cns_repo_config.yaml"),
+    ("eos", "eos_repo_config.yaml"),
+    ("framework", "cns_repo_config.yaml"),
+)
+_MAX_PARENT_REPO_CHAIN_DEPTH = 8
+_MAX_PARENT_REPO_HINTS_PER_CTX = 64
+
 
 def clear_streams_settings_cache(*, repo_root: Path | None = None) -> None:
     """Clear cached ``_collect_streams_settings_payload`` entries (optionally scoped to one repo)."""
@@ -9142,6 +9203,134 @@ def _path_lstat_sig(path: Path | None) -> tuple[Any, ...]:
     return (str(path), st.st_ino, st.st_size, st.st_mtime_ns, st.st_mode)
 
 
+def _is_contained_non_symlink_config(base_root: Path, cfg_path: Path) -> bool:
+    """Return True only when ``cfg_path`` and every parent up to ``base_root`` are non-symlink and contained."""
+    try:
+        base_res = base_root.resolve()
+        if cfg_path.is_symlink():
+            return False
+        cur = cfg_path.parent
+        while cur != base_res:
+            if cur == cur.parent:
+                return False
+            if cur.is_symlink():
+                return False
+            cur = cur.parent
+        resolved = cfg_path.resolve()
+        return resolved.is_relative_to(base_res) and resolved.is_file()
+    except OSError:
+        return False
+
+
+def _read_parent_repo_hint_cached(
+    base_root: Path,
+    cfg_path: Path,
+    lstat_sig: tuple[Any, ...],
+    *,
+    hint_store: dict[tuple[str, tuple[Any, ...]], str | None] | None = None,
+) -> str | None:
+    """Return ``orchestrator.parent_repo`` from ``cfg_path`` using a per-repo ``lstat``-keyed hint map (stat-only on hit)."""
+    cache_key = (str(cfg_path), lstat_sig)
+    if hint_store is not None and cache_key in hint_store:
+        return hint_store[cache_key]
+    parent_raw: str | None = None
+    if _is_contained_non_symlink_config(base_root, cfg_path):
+        try:
+            doc = cns_config._read_yaml_mapping_no_symlink(cfg_path)
+            orch = doc.get("orchestrator") if isinstance(doc, dict) else None
+            if isinstance(orch, dict):
+                raw_val = str(orch.get("parent_repo") or "").strip()
+                if raw_val:
+                    parent_raw = raw_val
+        except Exception:  # noqa: BLE001
+            parent_raw = None
+    if hint_store is not None:
+        if len(hint_store) >= _MAX_PARENT_REPO_HINTS_PER_CTX:
+            hint_store.pop(next(iter(hint_store)), None)
+        hint_store[cache_key] = parent_raw
+    return parent_raw
+
+
+def _parent_repo_configs_lstat_sig(
+    repo_root: Path,
+    initial_cfg_paths: Sequence[Path],
+    *,
+    hint_store: dict[tuple[str, tuple[Any, ...]], str | None] | None = None,
+) -> tuple[Any, ...]:
+    """Build containment-safe, symlink-safe ``lstat`` signature for external ``orchestrator.parent_repo`` configs."""
+    sigs: list[tuple[Any, ...]] = []
+    cur_root_res = repo_root.resolve()
+    visited_roots: set[Path] = {cur_root_res}
+    pending_parents: list[tuple[Path, str]] = []
+    for cfg_p in initial_cfg_paths:
+        try:
+            if not cfg_p.resolve().is_relative_to(cur_root_res):
+                continue
+        except OSError:
+            continue
+        p_sig = _path_lstat_sig(cfg_p)
+        if len(p_sig) >= 5 and stat.S_ISREG(p_sig[4]):
+            hint = _read_parent_repo_hint_cached(cur_root_res, cfg_p, p_sig, hint_store=hint_store)
+            if hint:
+                pending_parents.append((cur_root_res, hint))
+                break
+
+    depth = 0
+    while pending_parents and depth < _MAX_PARENT_REPO_CHAIN_DEPTH:
+        owner_root, raw_parent = pending_parents.pop(0)
+        depth += 1
+        try:
+            cand_dir = Path(raw_parent).expanduser()
+            resolved_parent = (
+                cand_dir.resolve()
+                if cand_dir.is_absolute()
+                else (owner_root / cand_dir).resolve()
+            )
+        except OSError:
+            sigs.append(("parent_error", raw_parent))
+            continue
+        if resolved_parent in visited_roots:
+            sigs.append(("parent_cycle", str(resolved_parent)))
+            continue
+        visited_roots.add(resolved_parent)
+        next_hint: str | None = None
+        for rel_parts in _PARENT_REPO_CONFIG_CANDIDATES:
+            cand_cfg = resolved_parent.joinpath(*rel_parts)
+            # Detect symlinked intermediate dirs or config file without following symlinks.
+            unsafe = False
+            cur_chk = resolved_parent
+            for part in rel_parts:
+                cur_chk = cur_chk / part
+                try:
+                    if cur_chk.is_symlink():
+                        unsafe = True
+                        break
+                except OSError:
+                    unsafe = True
+                    break
+            c_sig = _path_lstat_sig(cand_cfg)
+            if unsafe:
+                sigs.append(("unsafe_symlink", str(cand_cfg), c_sig))
+                continue
+            sigs.append(c_sig)
+            if (
+                next_hint is None
+                and len(c_sig) >= 5
+                and stat.S_ISREG(c_sig[4])
+            ):
+                hint = _read_parent_repo_hint_cached(
+                    resolved_parent,
+                    cand_cfg,
+                    c_sig,
+                    hint_store=hint_store,
+                )
+                if hint:
+                    next_hint = hint
+        if next_hint:
+            pending_parents.append((resolved_parent, next_hint))
+    return tuple(sigs)
+
+
 def _streams_settings_snap_cache_sig(ctx: "_RepoContext", eff_viewer: Any) -> tuple[Any, ...] | None:
     viewer_cache_key = ctx._snapshot_viewer_cache_key(True, eff_viewer)
     now = time.monotonic()
@@ -9165,7 +9354,7 @@ def _streams_settings_lstat_sigs(
     repo_root: Path,
     shared_cfg: Path,
     local_cfg: Path,
-) -> tuple[tuple[Any, ...], tuple[Any, ...], tuple[Any, ...]]:
+) -> tuple[tuple[Any, ...], tuple[Any, ...], tuple[Any, ...], tuple[Any, ...]]:
     cfg_paths: list[Path] = []
     seen_cfg: set[str] = set()
     for cand in (
@@ -9182,6 +9371,16 @@ def _streams_settings_lstat_sigs(
             seen_cfg.add(key_s)
             cfg_paths.append(cand)
     config_lstat_sig = tuple(_path_lstat_sig(p) for p in cfg_paths)
+    with ctx.lock:
+        hint_store = getattr(ctx, "_parent_repo_cfg_hints", None)
+        if hint_store is None:
+            hint_store = {}
+            setattr(ctx, "_parent_repo_cfg_hints", hint_store)
+        parent_config_lstat_sig = _parent_repo_configs_lstat_sig(
+            repo_root,
+            cfg_paths,
+            hint_store=hint_store,
+        )
 
     local_paths: list[Path] = []
     seen_loc: set[str] = set()
@@ -9201,7 +9400,7 @@ def _streams_settings_lstat_sigs(
     except Exception as exc:  # noqa: BLE001
         master_policy_lstat_sig = ("master_policy", "error", type(exc).__name__)
 
-    return config_lstat_sig, local_streams_lstat_sig, master_policy_lstat_sig
+    return config_lstat_sig, local_streams_lstat_sig, master_policy_lstat_sig, parent_config_lstat_sig
 
 
 def _collect_streams_settings_payload(ctx: "_RepoContext", *, viewer: Any = None) -> dict[str, Any]:
@@ -9218,7 +9417,12 @@ def _collect_streams_settings_payload(ctx: "_RepoContext", *, viewer: Any = None
         base_config_path=ctx.config_path,
         repo_root=repo_root,
     )
-    config_lstat_sig, local_streams_lstat_sig, master_policy_lstat_sig = _streams_settings_lstat_sigs(
+    (
+        config_lstat_sig,
+        local_streams_lstat_sig,
+        master_policy_lstat_sig,
+        parent_config_lstat_sig,
+    ) = _streams_settings_lstat_sigs(
         ctx,
         repo_root,
         shared_cfg,
@@ -9232,6 +9436,7 @@ def _collect_streams_settings_payload(ctx: "_RepoContext", *, viewer: Any = None
             config_lstat_sig,
             local_streams_lstat_sig,
             master_policy_lstat_sig,
+            parent_config_lstat_sig,
             snap_cache_sig,
         )
         with _STREAMS_SETTINGS_CACHE_LOCK:
@@ -9379,6 +9584,7 @@ def _collect_streams_settings_payload(ctx: "_RepoContext", *, viewer: Any = None
             config_lstat_sig,
             local_streams_lstat_sig,
             master_policy_lstat_sig,
+            parent_config_lstat_sig,
             post_snap_cache_sig,
         )
         with _STREAMS_SETTINGS_CACHE_LOCK:
@@ -14276,6 +14482,27 @@ def create_live_server(
                         )
                         return
                     since_days_val = parsed_sd if parsed_sd > 0 else None
+                raw_billing_mode = (qs.get("billing_mode") or [""])[0].strip()
+                billing_mode_param: str | None = None
+                if raw_billing_mode:
+                    billing_mode_param = _normalize_billing_mode(raw_billing_mode)
+                    if billing_mode_param is None:
+                        self._send_json(
+                            400,
+                            {
+                                "ok": False,
+                                "error": "invalid_billing_mode",
+                                "message": "billing_mode must be 'api' or 'subscription'",
+                            },
+                            head_only=head_only,
+                            vary=_SCOPE_VARY_HEADERS,
+                        )
+                        return
+                eff_billing_mode = (
+                    billing_mode_param
+                    if billing_mode_param is not None
+                    else _resolve_repo_finops_billing_mode(target_ctx.repo_root)
+                )
                 fo_lb_sig = target_ctx._compute_repo_snapshot_sig(viewer=_req_viewer, bypass_memo=force)
 
                 def _compute_finops_lb() -> dict[str, Any]:
@@ -14284,15 +14511,28 @@ def create_live_server(
                         "card_filter": card_param,
                         "include_private": not req_excl,
                     }
+                    _lb_params: dict[str, Any] = {}
                     try:
                         _lb_sig = inspect.signature(cns_finops.compute_finops_leaderboard)
-                        if "since_days" in _lb_sig.parameters:
+                        _lb_params = dict(_lb_sig.parameters)
+                        if "since_days" in _lb_params:
                             lb_kwargs["since_days"] = since_days_val
+                        if "billing_mode" in _lb_params:
+                            lb_kwargs["billing_mode"] = eff_billing_mode
                     except (TypeError, ValueError):
                         pass
                     lb = cns_finops.compute_finops_leaderboard(
                         target_ctx.repo_root,
                         **lb_kwargs,
+                    )
+                    summary_out = dict(lb.get("summary") or {})
+                    resolved_bm = _normalize_billing_mode(summary_out.get("billing_mode")) or eff_billing_mode
+                    summary_out["billing_mode"] = resolved_bm
+                    summary_out["is_subscription_mode"] = resolved_bm == "subscription"
+                    summary_out["cost_basis"] = (
+                        "api_equivalent_estimate"
+                        if resolved_bm == "subscription"
+                        else "api_billed_or_estimated"
                     )
                     p_status = dict(lb.get("pricing_status") or {})
                     p_status.pop("pricing_path", None)
@@ -14305,10 +14545,11 @@ def create_live_server(
                         "version": lb.get("version", 1),
                         "generated_at": lb.get("generated_at", ""),
                         "exclude_private": req_excl,
+                        "billing_mode": resolved_bm,
                         "filters": lb.get("filters") or {},
                         "rows": lb.get("rows") or [],
                         "by_stage": lb.get("by_stage") or [],
-                        "summary": lb.get("summary") or {},
+                        "summary": summary_out,
                         "pricing_status": p_status,
                         "pricing_warnings": warnings_out,
                     }
@@ -14323,7 +14564,15 @@ def create_live_server(
 
                 raw_bytes, etag = target_ctx.get_or_compute_endpoint_cache(
                     "finops_leaderboard",
-                    (epic_param or "", card_param or "", bool(req_excl), want_share, anonymize, since_days_val),
+                    (
+                        epic_param or "",
+                        card_param or "",
+                        bool(req_excl),
+                        want_share,
+                        anonymize,
+                        since_days_val,
+                        eff_billing_mode,
+                    ),
                     viewer_hash=str(_req_viewer.viewer_clearance_hash),
                     sig=fo_lb_sig,
                     compute_fn=_compute_finops_lb,
@@ -15743,8 +15992,11 @@ def create_live_server(
                     "finops" in body
                     or "finops_auto_ingest_enabled" in body
                     or "finops_auto_ingest_cooldown_minutes" in body
+                    or "finops_billing_mode" in body
                 )
                 finops_in: dict[str, Any] | None = None
+                finops_bm_override: str | None = None
+                finops_config_supports_bm = "billing_mode" in cns_config.load_finops_config({})
                 if finops_keys_present:
                     raw_fn = body.get("finops")
                     if "finops" in body and raw_fn is not None and not isinstance(raw_fn, dict):
@@ -15755,7 +16007,27 @@ def create_live_server(
                         finops_in["auto_ingest_enabled"] = body.get("finops_auto_ingest_enabled")
                     if "finops_auto_ingest_cooldown_minutes" in body and "auto_ingest_cooldown_minutes" not in finops_in:
                         finops_in["auto_ingest_cooldown_minutes"] = body.get("finops_auto_ingest_cooldown_minutes")
-                    fn_errs = cns_config.validate_finops_config({"finops": finops_in})
+                    if "finops_billing_mode" in body and "billing_mode" not in finops_in:
+                        finops_in["billing_mode"] = body.get("finops_billing_mode")
+                    if "billing_mode" in finops_in and finops_in["billing_mode"] is not None:
+                        norm_bm = _normalize_billing_mode(finops_in["billing_mode"])
+                        if norm_bm is None:
+                            self._send_json(
+                                400,
+                                {
+                                    "error": "invalid_finops_settings",
+                                    "message": "finops.billing_mode must be 'api' or 'subscription'",
+                                },
+                            )
+                            return
+                        finops_in["billing_mode"] = norm_bm
+                        finops_bm_override = norm_bm
+                    fn_validate_in = (
+                        finops_in
+                        if finops_config_supports_bm
+                        else {k: v for k, v in finops_in.items() if k != "billing_mode"}
+                    )
+                    fn_errs = cns_config.validate_finops_config({"finops": fn_validate_in})
                     if fn_errs:
                         self._send_json(400, {"error": "invalid_finops_settings", "message": "; ".join(fn_errs)})
                         return
@@ -15765,6 +16037,7 @@ def create_live_server(
                     "finops",
                     "finops_auto_ingest_enabled",
                     "finops_auto_ingest_cooldown_minutes",
+                    "finops_billing_mode",
                 }
                 body_for_chat = {k: v for k, v in body.items() if k not in _repo_cfg_post_keys}
                 has_chat_updates = any(k not in ("scope",) for k in body_for_chat)
@@ -15791,8 +16064,15 @@ def create_live_server(
                         cur_cfg["preflight"] = cns_config.load_preflight_config({"preflight": pf_in})
                     if finops_in is not None:
                         merged_finops = dict(cur_cfg.get("finops")) if isinstance(cur_cfg.get("finops"), dict) else {}
+                        prev_bm = _normalize_billing_mode(merged_finops.get("billing_mode"))
                         merged_finops.update(finops_in)
-                        cur_cfg["finops"] = cns_config.load_finops_config({"finops": merged_finops})
+                        normalized_finops = dict(cns_config.load_finops_config({"finops": merged_finops}))
+                        if not finops_config_supports_bm:
+                            if finops_bm_override is not None:
+                                normalized_finops["billing_mode"] = finops_bm_override
+                            elif prev_bm is not None:
+                                normalized_finops["billing_mode"] = prev_bm
+                        cur_cfg["finops"] = normalized_finops
                     cur_cfg_to_write = cur_cfg
 
                 if has_chat_updates:
@@ -15817,6 +16097,8 @@ def create_live_server(
                     from _atomic import atomic_write_text as _awt_pf  # noqa: PLC0415
 
                     _awt_pf(cfg_p, _yaml_pf.safe_dump(cur_cfg_to_write, sort_keys=False, allow_unicode=True), encoding="utf-8")
+                    ctx.invalidate_cache()
+                    clear_streams_settings_cache(repo_root=ctx.repo_root)
 
                 self._send_json(200, {"ok": True, "settings": _enrich_settings_payload(updated, repo_root=ctx.repo_root)})
                 return
