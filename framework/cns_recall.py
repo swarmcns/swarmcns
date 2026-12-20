@@ -1320,6 +1320,7 @@ class _SidecarNarrowingStoreWrapper:
                     f"Artifact locked while inspecting frontmatter policy: {clean_k}",
                     ref=entry_ref,
                     scope_id=inner_res.scope_id,
+                    reason=getattr(inner_res, "reason", ""),
                 )
         return None
 
@@ -1384,6 +1385,8 @@ class _SidecarNarrowingStoreWrapper:
                 ):
                     eff_sc = cns_storage.SCOPE_LOCAL_PRIVATE
         except cns_storage.ArtifactLockedError as exc:
+            if getattr(exc, "reason", None) == "scope_conflict":
+                return _SCOPE_CONFLICT
             clamped_exc = _clamp_scope_with_floor_or_none(
                 eff_sc,
                 getattr(exc, "scope_id", cns_storage.SCOPE_LOCAL_PRIVATE),
@@ -2063,6 +2066,8 @@ def _extract_locked_local_scope_for_indexer(
             return None
         res = prov.stat(ref, viewer=cns_storage.ViewerContext.public_only())
         if isinstance(res, cns_storage.Locked):
+            if getattr(res, "reason", None) == "scope_conflict":
+                return None
             return cns_storage.normalize_scope_id(res.scope_id)
     except Exception:
         return None
@@ -3953,7 +3958,7 @@ def _collect_private_scope(repo_root: Path) -> tuple[dict[str, Any], set[str], l
                         or (_owning_st or {}).get("visibility")
                         or ""
                     ).strip().lower()
-                    if bool((_owning_st or {}).get("private")) or _st_vis in ("private", "local_private"):
+                    if cns_privacy._is_truthy_private_flag((_owning_st or {}).get("private")) or _st_vis in ("private", "local_private"):
                         continue
                     if cns_privacy.is_epic_in_private_stream(
                         _real_root, _ep_d, policy=policy, configured_streams=all_streams
@@ -4679,24 +4684,27 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
                 decisions, _dec_errs = streams_mod._load_decisions_cached(
                     ep, epic_mod, viewer=_dec_idx_viewer
                 )
-            except cns_storage.ArtifactLockedError:
-                _dec_locked_sc = _extract_locked_local_scope_for_indexer(
-                    root, dec_path, registry=_scope_reg
-                )
-                if _dec_locked_sc is not None:
-                    _dec_idx_scopes.add(_dec_locked_sc)
-                    _dec_retry_viewer = cns_storage.ViewerContext.create(
-                        visible=frozenset(_dec_idx_scopes),
-                        viewer_id="local_indexer",
-                    )
-                    try:
-                        decisions, _dec_errs = streams_mod._load_decisions_cached(
-                            ep, epic_mod, viewer=_dec_retry_viewer
-                        )
-                    except cns_storage.ArtifactLockedError:
-                        decisions, _dec_errs = [], []
-                else:
+            except cns_storage.ArtifactLockedError as _dec_exc:
+                if getattr(_dec_exc, "reason", None) == "scope_conflict":
                     decisions, _dec_errs = [], []
+                else:
+                    _dec_locked_sc = _extract_locked_local_scope_for_indexer(
+                        root, dec_path, registry=_scope_reg
+                    )
+                    if _dec_locked_sc is not None:
+                        _dec_idx_scopes.add(_dec_locked_sc)
+                        _dec_retry_viewer = cns_storage.ViewerContext.create(
+                            visible=frozenset(_dec_idx_scopes),
+                            viewer_id="local_indexer",
+                        )
+                        try:
+                            decisions, _dec_errs = streams_mod._load_decisions_cached(
+                                ep, epic_mod, viewer=_dec_retry_viewer
+                            )
+                        except cns_storage.ArtifactLockedError:
+                            decisions, _dec_errs = [], []
+                    else:
+                        decisions, _dec_errs = [], []
             superseded_ids: set[str] = set()
             for dec in decisions:
                 for sid in dec.supersedes():
@@ -4966,7 +4974,7 @@ def _collect_repo_corpus(repo_root: Path) -> tuple[list[dict[str, Any]], list[tu
     for st_def in all_streams:
         s_kind = str(st_def.get("kind") or "").strip().lower()
         s_cat = str(st_def.get("category") or "").strip().lower()
-        s_priv = bool(st_def.get("private", False))
+        s_priv = cns_privacy._is_truthy_private_flag(st_def.get("private", False))
         s_floor = _stream_entry_scope_floor(st_def)
         for rel_s in cns_privacy._stream_paths(st_def, root):
             sp = root / rel_s

@@ -994,6 +994,9 @@ def _load_all_configured_streams_uncached(root: Path) -> list[dict[str, Any]]:
             if not isinstance(entry, dict):
                 continue
             item = dict(entry)
+            for _pk in ("private", "is_private", "local_private"):
+                if _pk in item and item[_pk] is not None:
+                    item[_pk] = _is_truthy_private_flag(item[_pk])
             has_priv_flag = _has_explicit_local_private_flag(item)
             if "visibility" in item and item["visibility"] is not None:
                 try:

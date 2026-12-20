@@ -950,7 +950,7 @@ def _resolve_owning_stream_scope(
     if st_vis_raw is None:
         st_vis_raw = owning_st.get("visibility")
     st_vis_norm = str(st_vis_raw or "").strip().lower() if st_vis_raw is not True else "private"
-    st_is_lp = bool(owning_st.get("private", False)) or st_vis_norm in ("private", "local_private")
+    st_is_lp = cns_privacy._is_truthy_private_flag(owning_st.get("private", False)) or st_vis_norm in ("private", "local_private")
     st_is_rp = st_vis_norm in ("repo_private", "tracked")
     st_scope_raw = str(owning_st.get("scope_id") or "").strip().lower()
     return st_is_lp, st_is_rp, st_vis_norm, st_scope_raw
@@ -2347,7 +2347,7 @@ def _discover_epics_and_streams_for_audit(
         st_vis_norm = str(st_vis_raw or "").strip().lower() if st_vis_raw is not True else "private"
         st_scope_raw = str(st.get("scope_id") or "").strip().lower()
         st_is_iso = cns_privacy._is_isolated_visibility(st_vis_norm)
-        st_is_lp = bool(st.get("private", False)) or st_vis_norm in ("private", "local_private")
+        st_is_lp = cns_privacy._is_truthy_private_flag(st.get("private", False)) or st_vis_norm in ("private", "local_private")
         st_is_rp = st_vis_norm in ("repo_private", "tracked") or (
             (st_is_iso or bool(st_scope_raw and st_scope_raw != "public")) and not st_is_lp
         )

@@ -496,7 +496,7 @@ def _collect_private_scope_fast(
         _add_pref(extra)
 
     for st in all_streams:
-        if not isinstance(st, dict) or not bool(st.get("private", False)):
+        if not isinstance(st, dict) or not cns_privacy._is_truthy_private_flag(st.get("private", False)):
             continue
         sid = str(st.get("id") or st.get("name") or "").strip()
         if sid:
@@ -521,7 +521,7 @@ def _rel_is_under_private_prefix(rel_posix: str, priv_prefixes: Sequence[str]) -
 
 
 def _is_meta_private(meta: Mapping[str, Any]) -> bool:
-    if bool(meta.get("private", False)):
+    if cns_privacy._is_truthy_private_flag(meta.get("private", False)):
         return True
     raw_vis = meta.get("visibility")
     if raw_vis is True:
@@ -636,7 +636,7 @@ def _resolve_scope_from_meta(
     vis = str(raw_vis or "").strip().lower()
     if vis == "repo_private":
         return "repo_private"
-    if vis in ("private", "local_private", "internal") or bool(meta.get("private", False)):
+    if vis in ("private", "local_private", "internal") or cns_privacy._is_truthy_private_flag(meta.get("private", False)):
         return "local_private"
     if is_local_priv:
         return "local_private"
@@ -694,7 +694,7 @@ def _discover_epic_dirs_fast(
     for st in all_streams:
         if not isinstance(st, dict):
             continue
-        if exclude_private and bool(st.get("private", False)):
+        if exclude_private and cns_privacy._is_truthy_private_flag(st.get("private", False)):
             continue
         for rp in cns_privacy._stream_paths(dict(st), root):
             norm = cns_board.normalize_owned_path(rp)

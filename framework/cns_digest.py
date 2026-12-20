@@ -320,10 +320,17 @@ def _collect_private_stream_prefixes(
             if not isinstance(entry, Mapping):
                 continue
             vis = str(entry.get("visibility") or "").strip().lower()
+            has_priv_key = "private" in entry and entry.get("private") is not None
+            norm_priv = (
+                cns_privacy._is_truthy_private_flag(entry.get("private"))
+                if has_priv_key
+                else None
+            )
             is_priv = (
                 vis in _PRIVATE_VISIBILITIES
-                or bool(entry.get("private"))
-                or (default_private and entry.get("private") is not False)
+                or bool(norm_priv)
+                or cns_privacy._has_explicit_local_private_flag(entry)
+                or (default_private and norm_priv is not False)
             )
             if not is_priv:
                 continue
@@ -468,7 +475,7 @@ def _discover_epics(
                         private_epic_ids.add(epic_dir.name)
                         continue
                     raise
-                if bool(ep_fm.get("private")) or str(ep_fm.get("visibility") or "").strip().lower() in _PRIVATE_VISIBILITIES:
+                if cns_privacy._is_truthy_private_flag(ep_fm.get("private")) or str(ep_fm.get("visibility") or "").strip().lower() in _PRIVATE_VISIBILITIES:
                     is_priv = True
             if is_priv:
                 private_epic_ids.add(epic_dir.name)
@@ -517,7 +524,7 @@ def _discover_epics(
                     private_epic_ids.add(epic_dir.name)
                     continue
                 raise
-            if bool(ep_fm.get("private")) or str(ep_fm.get("visibility") or "").strip().lower() in _PRIVATE_VISIBILITIES:
+            if cns_privacy._is_truthy_private_flag(ep_fm.get("private")) or str(ep_fm.get("visibility") or "").strip().lower() in _PRIVATE_VISIBILITIES:
                 is_priv = True
 
         if is_priv:
@@ -537,7 +544,7 @@ def _is_card_private(
     vis = str(fm.get("visibility") or "").strip().lower()
     if vis in _PRIVATE_VISIBILITIES:
         return True
-    if bool(fm.get("private")):
+    if cns_privacy._is_truthy_private_flag(fm.get("private")):
         return True
     stream = str(fm.get("stream") or "").strip()
     if stream and stream in private_stream_ids:

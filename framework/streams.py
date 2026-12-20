@@ -2958,8 +2958,7 @@ def collect_private_board_scope(
         s_vis = str(s_vis_raw or "").strip().lower() if s_vis_raw is not True else "private"
         s_scope = str(s_def.get("scope_id") or "").strip().lower()
         s_is_lp = (
-            bool(s_def.get("private"))
-            or _eos_priv._has_explicit_local_private_flag(s_def)
+            _eos_priv._has_explicit_local_private_flag(s_def)
             or s_vis in ("private", "local_private")
         )
         s_eff_scope = _clamp_explicit_meta_scope(
@@ -3002,7 +3001,7 @@ def collect_private_board_scope(
         ps_vis = str(ps_vis_raw or "").strip().lower() if ps_vis_raw is not True else "private"
         ps_scope = str(ps.get("scope_id") or "").strip().lower()
         ps_is_lp = (
-            bool(ps.get("private", True))
+            _eos_priv._is_truthy_private_flag(ps.get("private", True))
             or _eos_priv._has_explicit_local_private_flag(ps)
             or ps_vis in ("private", "local_private")
         )
@@ -3185,8 +3184,7 @@ def collect_private_board_scope(
         ep_st_vis = str(ep_st_vis_raw or "").strip().lower() if ep_st_vis_raw is not True else "private"
         ep_st_scope = str((ep_owning or {}).get("scope_id") or "").strip().lower()
         ep_st_is_lp = (
-            bool((ep_owning or {}).get("private"))
-            or _eos_priv._has_explicit_local_private_flag(ep_owning)
+            _eos_priv._has_explicit_local_private_flag(ep_owning)
             or ep_st_vis in ("private", "local_private")
         )
         ep_st_eff = _clamp_explicit_meta_scope(
@@ -4232,8 +4230,9 @@ def _ensure_builtin_inbox_stream_first(
             norm["kind"] = "triage_inbox"
             norm["category"] = "inbox"
             norm["color"] = str(item.get("color") or STREAM_PALETTE["inbox"])
+            import cns_privacy as _eos_priv
             norm["path"] = str(item.get("path") or _resolve_triage_inbox_rel_path(root))
-            norm["private"] = bool(item.get("private", True))
+            norm["private"] = _eos_priv._is_truthy_private_flag(item.get("private", True))
             norm["custom"] = False
             norm["deletable"] = False
             norm["auto_dispatch"] = False
@@ -5771,7 +5770,7 @@ def _collect_repo_snapshot_impl(
         raw_s_vis = raw_stream.get("visibility")
         if raw_s_vis is None or not str(raw_s_vis).strip():
             raw_s_vis = raw_stream.get("_normalized_visibility")
-        raw_s_priv = bool(raw_stream.get("private", False)) or _eos_priv._has_explicit_local_private_flag(raw_stream)
+        raw_s_priv = _eos_priv._has_explicit_local_private_flag(raw_stream)
         if raw_s_vis is not None and str(raw_s_vis).strip():
             raw_sv_str = str(raw_s_vis).strip().lower()
             if _eos_priv._is_isolated_visibility(raw_sv_str):
@@ -6918,7 +6917,7 @@ def scan_repo_stale_evidence(
         )
 
     for raw_stream in configured_streams:
-        raw_s_priv = bool(raw_stream.get("private", False)) or _eos_priv._has_explicit_local_private_flag(raw_stream)
+        raw_s_priv = _eos_priv._has_explicit_local_private_flag(raw_stream)
         raw_sv_val = raw_stream.get("_normalized_visibility")
         if raw_sv_val is None:
             raw_sv_val = raw_stream.get("visibility")

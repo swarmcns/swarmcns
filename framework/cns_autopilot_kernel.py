@@ -2822,7 +2822,7 @@ def _collect_private_epic_scope(
             policy = cns_privacy.load_privacy_policy(root)
             streams_cfg = cns_privacy._load_all_configured_streams(root)
             for s_def in streams_cfg:
-                if not isinstance(s_def, dict) or not bool(s_def.get("private")):
+                if not isinstance(s_def, dict) or not cns_privacy._is_truthy_private_flag(s_def.get("private")):
                     continue
                 for key in ("id", "epic_dir"):
                     val = str(s_def.get(key) or "").strip()
@@ -2873,7 +2873,12 @@ def _is_private_record(
     private_card_uids: Sequence[str] | set[str] | frozenset[str] = (),
     repo_root: Path | None = None,
 ) -> bool:
-    if bool(item.get("is_private")):
+    _raw_is_priv = item.get("is_private")
+    if (
+        cns_privacy._is_truthy_private_flag(_raw_is_priv)
+        if cns_privacy is not None
+        else (_raw_is_priv is True or (isinstance(_raw_is_priv, str) and _raw_is_priv.strip().lower() in ("true", "yes", "1")) or (isinstance(_raw_is_priv, int) and _raw_is_priv == 1))
+    ):
         return True
     vis = str(item.get("visibility") or "").strip().lower()
     if vis in ("private", "local_private", "repo_private"):
@@ -8313,7 +8318,12 @@ def _filter_quarantined_cards_for_viewer(
                     if st_vis_raw is None:
                         st_vis_raw = (owning_st or {}).get("visibility")
                     st_vis = str(st_vis_raw or "").strip().lower() if st_vis_raw is not True else "private"
-                    st_is_lp = bool((owning_st or {}).get("private")) or st_vis in ("private", "local_private")
+                    _st_priv_raw = (owning_st or {}).get("private")
+                    st_is_lp = (
+                        cns_privacy._is_truthy_private_flag(_st_priv_raw)
+                        if cns_privacy is not None
+                        else (_st_priv_raw is True or (isinstance(_st_priv_raw, str) and _st_priv_raw.strip().lower() in ("true", "yes", "1")) or (isinstance(_st_priv_raw, int) and _st_priv_raw == 1))
+                    ) or st_vis in ("private", "local_private")
                     st_is_iso = cns_privacy._is_isolated_visibility(st_vis)
                     st_scope_raw = str((owning_st or {}).get("scope_id") or "").strip().lower()
                     ep_vis_raw = ep_meta.get("visibility")
