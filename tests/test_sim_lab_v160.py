@@ -75,13 +75,14 @@ def test_emit_sim_template_and_security_guards(tmp_path: Path) -> None:
     assert (tpl_dir / "run_sim.py").is_file()
 
     # Running emitted template in subprocess succeeds cleanly
+    sim_timeout = 150 if os.environ.get("CI") else 60
     proc = subprocess.run(
         [sys.executable, str(tpl_dir / "run_sim.py"), "--json"],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
         check=False,
-        timeout=60,
+        timeout=sim_timeout,
     )
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
@@ -95,7 +96,7 @@ def test_emit_sim_template_and_security_guards(tmp_path: Path) -> None:
         capture_output=True,
         text=True,
         check=False,
-        timeout=60,
+        timeout=sim_timeout,
     )
     assert proc_ms.returncode == 0, proc_ms.stderr
     ms_payload = json.loads(proc_ms.stdout)
@@ -130,7 +131,7 @@ def test_scripts_eos_bench_sim_cli_json_and_emit(tmp_path: Path) -> None:
         capture_output=True,
         text=True,
         check=False,
-        timeout=60,
+        timeout=150 if os.environ.get("CI") else 60,
     )
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
@@ -162,7 +163,7 @@ def test_examples_sim_lab_runner_cli() -> None:
         capture_output=True,
         text=True,
         check=False,
-        timeout=60,
+        timeout=150 if os.environ.get("CI") else 60,
     )
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)

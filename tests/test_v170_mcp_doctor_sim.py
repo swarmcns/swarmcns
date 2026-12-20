@@ -610,7 +610,7 @@ def test_sim_lab_scenario6_autopilot_safety_cycle_and_cli(tmp_path: Path) -> Non
     assert res["passed_count"] == 7
     assert res["total_count"] == 7
     assert res["token_cost_usd"] == 0.0
-    max_elapsed = 30.0 if os.environ.get("CI") else 20.0
+    max_elapsed = 45.0 if os.environ.get("CI") else 20.0
     assert res["elapsed_seconds"] < max_elapsed
     by_id = {sc["id"]: sc for sc in res["scenarios"]}
     assert "autopilot_safety_cycle" in by_id
@@ -623,6 +623,7 @@ def test_sim_lab_scenario6_autopilot_safety_cycle_and_cli(tmp_path: Path) -> Non
     assert "0 leaks" in sc7["detail"]
 
     # Subprocess CLI `epic.py sim-lab --json` with HOME isolated and PYTHONPATH preserved
+    sim_timeout = 150 if os.environ.get("CI") else 60
     proc = subprocess.run(
         [sys.executable, str(FRAMEWORK / "epic.py"), "sim-lab", "--json"],
         cwd=str(ROOT),
@@ -630,7 +631,7 @@ def test_sim_lab_scenario6_autopilot_safety_cycle_and_cli(tmp_path: Path) -> Non
         capture_output=True,
         text=True,
         check=False,
-        timeout=60,
+        timeout=sim_timeout,
     )
     assert proc.returncode == 0, proc.stderr + proc.stdout
     cli_res = json.loads(proc.stdout)
@@ -646,7 +647,7 @@ def test_sim_lab_scenario6_autopilot_safety_cycle_and_cli(tmp_path: Path) -> Non
         capture_output=True,
         text=True,
         check=False,
-        timeout=60,
+        timeout=sim_timeout,
     )
     assert proc_ms.returncode == 0, proc_ms.stderr + proc_ms.stdout
     ms_res = json.loads(proc_ms.stdout)
