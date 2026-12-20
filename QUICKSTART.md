@@ -499,7 +499,7 @@ python3 cns/epic.py sentinel check wave-1
 ### Health Checks, Validation, Rule Linting & Upgrades
 
 ```sh
-# Post-Upgrade Doctor (`DOC-01`..`DOC-21`, read-only by default; opt-in --fix / --fix-gitignore / --clean-junk / --fix-stale-locks / --ack), non-destructive Shipped GC, and opt-in Self-Housekeeping
+# Post-Upgrade Doctor (`DOC-01`..`DOC-23`, read-only by default; opt-in --fix / --fix-gitignore / --clean-junk / --fix-stale-locks / --ack), non-destructive Shipped GC, and opt-in Self-Housekeeping
 python3 cns/epic.py doctor
 python3 cns/epic.py doctor --fix
 python3 cns/epic.py doctor --fix-gitignore --clean-junk --fix-stale-locks

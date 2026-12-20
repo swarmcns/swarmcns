@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: 3f6fa63a6b4230b2426c130a457e4586568d4f52f704cb5a18a2d86fcdacecc6 -->
+<!-- cns-i18n-source-sha256: 5527d893b3ce1469a8fd27bf3f52b3849c5ea3ce52f1160037adf7d873ca127d -->
 
 # Inicio rápido de SwarmCNS™ (2 minutos — `v2.6.1`)
 
@@ -505,7 +505,7 @@ python3 cns/epic.py sentinel check wave-1
 ### Comprobaciones de salud, validación, análisis de reglas y actualizaciones
 
 ```sh
-# Post-Upgrade Doctor (`DOC-01`..`DOC-21`, solo lectura por defecto; opcional --fix / --fix-gitignore / --clean-junk / --fix-stale-locks / --ack) y Shipped GC no destructivo
+# Post-Upgrade Doctor (`DOC-01`..`DOC-23`, solo lectura por defecto; opcional --fix / --fix-gitignore / --clean-junk / --fix-stale-locks / --ack) y Shipped GC no destructivo
 python3 cns/epic.py doctor
 python3 cns/epic.py doctor --fix
 python3 cns/epic.py doctor --fix-gitignore --clean-junk --fix-stale-locks

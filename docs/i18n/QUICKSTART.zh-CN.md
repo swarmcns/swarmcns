@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: 3f6fa63a6b4230b2426c130a457e4586568d4f52f704cb5a18a2d86fcdacecc6 -->
+<!-- cns-i18n-source-sha256: 5527d893b3ce1469a8fd27bf3f52b3849c5ea3ce52f1160037adf7d873ca127d -->
 # SwarmCNS™ 快速开始（2 分钟上手 — `v2.6.1`）
 
 > [!TIP]
@@ -501,7 +501,7 @@ python3 cns/epic.py sentinel check wave-1
 ### 健康检查、验证、规则静态检查与升级
 
 ```sh
-# 升级后体检（`DOC-01`..`DOC-21`，默认只读；可选 --fix / --fix-gitignore / --clean-junk / --fix-stale-locks / --ack）与非破坏性已发布垃圾回收（Shipped GC）
+# 升级后体检（`DOC-01`..`DOC-23`，默认只读；可选 --fix / --fix-gitignore / --clean-junk / --fix-stale-locks / --ack）与非破坏性已发布垃圾回收（Shipped GC）
 python3 cns/epic.py doctor
 python3 cns/epic.py doctor --fix
 python3 cns/epic.py doctor --fix-gitignore --clean-junk --fix-stale-locks

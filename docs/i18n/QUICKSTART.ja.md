@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: 3f6fa63a6b4230b2426c130a457e4586568d4f52f704cb5a18a2d86fcdacecc6 -->
+<!-- cns-i18n-source-sha256: 5527d893b3ce1469a8fd27bf3f52b3849c5ea3ce52f1160037adf7d873ca127d -->
 # SwarmCNS™ クイックスタート（2分で完了 — `v2.6.1`）
 
 > [!TIP]
@@ -501,7 +501,7 @@ python3 cns/epic.py sentinel check wave-1
 ### ヘルスチェック・検証・ルールリント・アップグレード
 
 ```sh
-# ポストアップグレード・ドクター（`DOC-01`..`DOC-21`、デフォルトは読み取り専用; 任意で --fix / --fix-gitignore / --clean-junk / --fix-stale-locks / --ack）および非破壊 Shipped GC
+# ポストアップグレード・ドクター（`DOC-01`..`DOC-23`、デフォルトは読み取り専用; 任意で --fix / --fix-gitignore / --clean-junk / --fix-stale-locks / --ack）および非破壊 Shipped GC
 python3 cns/epic.py doctor
 python3 cns/epic.py doctor --fix
 python3 cns/epic.py doctor --fix-gitignore --clean-junk --fix-stale-locks
