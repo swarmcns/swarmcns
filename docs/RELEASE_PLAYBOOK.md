@@ -129,6 +129,11 @@ Immediately before pushing:
    python3 framework/epic.py board read --for coordinator --unread
    ```
 2. Verify `git status`, `git ls-files` (zero secrets, zero local home paths, zero `internal/screenshots/` files), and `git log origin/main..HEAD --oneline` (confirming no unintended commits from concurrent sessions are swept in), and confirm no code, workflow, config, policy, or UI changes landed *after* the latest `epic.py verify`, Cross-Seam Bug Hunt, and Cold `@verifier` PASS receipt against final `HEAD` (otherwise re-verify and re-audit first).
+3. **Pre-Push Unmerged & Held Local Branch Audit (`git branch --no-merged HEAD`):**
+   ```sh
+   git branch --no-merged HEAD
+   ```
+   Never push or cut a release while an unexplained or held local branch sits unmerged. For every branch reported by `git branch --no-merged HEAD`, inspect `git log --stat --oneline HEAD..<branch>` to determine whether it contains missing implementation code (merge and verify before pushing) or only deferred/superseded planning specs or historical backups (confirm its status with the Project Owner before proceeding).
 
 ---
 

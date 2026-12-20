@@ -185,7 +185,7 @@ def grade_sim_lab_rubric(
 
 
 _TEMPLATE_RUN_SIM_PY = '''#!/usr/bin/env python3
-"""Portable $0 Real-Process EOS Sim-Lab runner for consuming repository CI."""
+"""Portable $0 Real-Process SwarmCNS Sim-Lab runner for consuming repository CI."""
 
 from __future__ import annotations
 
@@ -196,7 +196,7 @@ import sys
 from pathlib import Path
 
 
-def _find_eos_sim_module():
+def _find_cns_sim_module():
     here = Path(__file__).resolve()
     candidates = [
         Path.cwd() / "cns" / "cns_sim.py",
@@ -231,7 +231,7 @@ def _find_eos_sim_module():
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run the portable $0 EOS real-process Digital-Twin Sim-Lab."
+        description="Run the portable $0 SwarmCNS real-process Digital-Twin Sim-Lab."
     )
     parser.add_argument("--json", action="store_true", help="Emit JSON summary.")
     parser.add_argument(
@@ -247,7 +247,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    cns_sim = _find_eos_sim_module()
+    cns_sim = _find_cns_sim_module()
     if cns_sim is not None:
         cli_args: list[str] = []
         if args.json:
@@ -258,7 +258,7 @@ def main(argv: list[str] | None = None) -> int:
             cli_args.append("--keep-temp")
         return int(cns_sim.main(cli_args))
 
-    cns_bin = shutil.which("eos")
+    cns_bin = shutil.which("cns") or shutil.which("eos")
     if cns_bin:
         cmd = [cns_bin, "sim-lab"]
         if args.json:
@@ -271,7 +271,7 @@ def main(argv: list[str] | None = None) -> int:
         return int(proc.returncode)
 
     print(
-        "ERROR: Unable to locate cns_sim (eos/cns_sim.py, framework/cns_sim.py, or swarmcns_pkg).",
+        "ERROR: Unable to locate cns_sim (cns/cns_sim.py, eos/cns_sim.py, framework/cns_sim.py, or swarmcns_pkg).",
         file=sys.stderr,
     )
     return 1
@@ -281,10 +281,10 @@ if __name__ == "__main__":
     raise SystemExit(main())
 '''
 
-_TEMPLATE_README_MD = """# EOS `$0` Real-Process Sim-Lab
+_TEMPLATE_README_MD = """# SwarmCNS `$0` Real-Process Sim-Lab
 
 A zero-token (`$0.00`), sub-15-second Digital-Twin Software Factory simulation
-for verifying EOS coordination, recovery, budget guards, PR proof gates,
+for verifying SwarmCNS coordination, recovery, budget guards, PR proof gates,
 hybrid recall, `wake_on:` triggers, and role-stack bake-offs using real Git
 repositories, real `cns_worktree` worktrees, real OS subprocesses, and real
 POSIX `flock` locks.
@@ -301,17 +301,17 @@ Machine-readable JSON output (ideal for CI):
 python3 run_sim.py --json
 ```
 
-If you installed EOS via `pip` or `uvx`, you can also run directly:
+If you installed SwarmCNS via `pip` or `uvx`, you can also run directly:
 
 ```sh
-eos sim-lab --json
+cns sim-lab --json
 ```
 
 ## Covered Scenarios
 
 1. **`claim_contention`** — Two concurrent OS processes race to claim one card (`flock` + `claim_epoch` enforcement).
-2. **`rewind_negative_memory`** — Retry-loop stall in a linked worktree -> `eos rewind` `0o600` archive-before-reset & Negative Memory injection.
-3. **`board_pause_and_budget`** — `.eos-board/` emergency pause claim blocking + `cns_device.evaluate_card_budget()` warning/halt bands.
+2. **`rewind_negative_memory`** — Retry-loop stall in a linked worktree -> `cns rewind` `0o600` archive-before-reset & Negative Memory injection.
+3. **`board_pause_and_budget`** — `.cns-board/` emergency pause claim blocking + `cns_device.evaluate_card_budget()` warning/halt bands.
 4. **`pr_proof_scope_creep`** — `cns_proof.run_pr_proof_check()` catches out-of-scope / protected-path edits and passes once scoped & verified.
 5. **`recall_triggers_and_bakeoff`** — `cns_recall` FTS5 anchor+bridge zero-leak query, `cns_triggers` read-only `wake_on:` firing, and `cns_bakeoff` `1200x630` SVG scorecard generation.
 6. **`autopilot_safety_cycle`** — Capability/protected-path clamping, `green->amber->orange->red` budget pacing, `$0` reflex triage + hop-limit storm halt, Layer-1 skill rejection + SHA-256 admission, and real-process `<= 5s` kill-switch termination.

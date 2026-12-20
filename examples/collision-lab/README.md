@@ -102,7 +102,7 @@ Agent 2 waits until Agent 1 releases `S1-01` (or isolates into a `git worktree`)
 
 ## 4. Devin Cloud + Claude Code + Antigravity Cross-Agent Demo
 
-To run an automated offline simulation of **Devin Cloud (`devin-cloud-1`)**, **Claude Code (`claude-code-1`)**, and **Antigravity (`antigravity-coord`)** collaborating on a disposable Git repository (with bare remote, `refs/eos/users/<handle>` board sync, `owns_paths` overlap refusal, monotonic `claim_epoch` fencing, and SHA-256 `epic.py verify` receipts):
+To run an automated offline simulation of **Devin Cloud (`devin-cloud-1`)**, **Claude Code (`claude-code-1`)**, and **Antigravity (`antigravity-coord`)** collaborating on a disposable Git repository (with bare remote, `refs/cns/users/<handle>` board sync, `owns_paths` overlap refusal, monotonic `claim_epoch` fencing, and SHA-256 `epic.py verify` receipts):
 
 ```sh
 python3 examples/collision-lab/devin_cross_agent_demo.py --json
@@ -114,13 +114,13 @@ See the full [SwarmCNS + Cognition Devin Integration Guide](../integrations/devi
 
 ## 5. Extended 12+ Agent Linked-Worktree & Rewind Stress Lab
 
-To stress-test 12+ concurrent OS processes contending across linked Git worktrees with `strict_path_locks: true`, plus dirty-worktree secret-redacted `eos diff` and `eos rewind` Negative Memory recovery:
+To stress-test 12+ concurrent OS processes contending across linked Git worktrees with `strict_path_locks: true`, plus dirty-worktree secret-redacted `cns diff` and `cns rewind` Negative Memory recovery:
 
 ```sh
 python3 examples/collision-lab/extended_stress_sim.py --agents 12 --json
 ```
 
-And to run the full 12-scenario `$0` Digital-Twin Sim-Lab suite (core 6 + extended 6 v1.9.1 hardening scenarios):
+And to run the full 13-scenario `$0` Digital-Twin Sim-Lab suite (core 7, including 4-silo substrate isolation, + extended 6 hardening scenarios):
 
 ```sh
 python3 framework/cns_sim.py --suite extended --json
