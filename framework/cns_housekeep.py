@@ -646,7 +646,7 @@ def _load_scope_and_storage_context(
                     None,
                 )
             clean_k = k.replace("\\", "/").strip("/")
-            clean_v = v.strip()
+            clean_v = v.strip().lower()
             if (
                 not clean_k
                 or any(seg in ("", ".", "..") for seg in clean_k.split("/"))
@@ -659,9 +659,10 @@ def _load_scope_and_storage_context(
                     None,
                     None,
                 )
+            norm_v = cs.normalize_scope_id(clean_v)
             prev = merged.get(clean_k)
             merged[clean_k] = (
-                _narrow_boundary_scope_id(prev, clean_v, cs) if prev is not None else clean_v
+                _narrow_boundary_scope_id(prev, norm_v, cs) if prev is not None else norm_v
             )
 
     cfg_candidates = (
@@ -1059,8 +1060,7 @@ def _resolve_epic_scope_id(
         owning = None
     if owning is not None:
         if (
-            bool(owning.get("private", False))
-            or cns_privacy._has_explicit_local_private_flag(owning)
+            cns_privacy._has_explicit_local_private_flag(owning)
             or str(owning.get("kind") or "").strip().lower() == "triage_inbox"
         ):
             ep_scope = _narrow_boundary_scope_id(ep_scope, cs.SCOPE_LOCAL_PRIVATE, cs)
@@ -1198,8 +1198,7 @@ def _collect_scope_visibility_index(root: Path, eff_viewer: Any) -> dict[str, An
                 continue
             st_scope = cs.SCOPE_PUBLIC
             if (
-                bool(st.get("private"))
-                or cns_privacy._has_explicit_local_private_flag(st)
+                cns_privacy._has_explicit_local_private_flag(st)
                 or str(st.get("kind") or "").strip().lower() == "triage_inbox"
             ):
                 st_scope = cs.SCOPE_LOCAL_PRIVATE
@@ -1401,8 +1400,7 @@ def _collect_private_scope(root: Path) -> tuple[set[str], list[str]]:
             if not isinstance(st, dict):
                 continue
             is_priv = (
-                bool(st.get("private"))
-                or cns_privacy._has_explicit_local_private_flag(st)
+                cns_privacy._has_explicit_local_private_flag(st)
                 or str(st.get("kind") or "").strip().lower() == "triage_inbox"
             )
             if not is_priv:
@@ -2543,7 +2541,7 @@ def run_housekeep(
                 or (
                     has_scope_filter
                     and (
-                        (exclude_private and bool(item.get("private")))
+                        (exclude_private and cns_privacy._is_truthy_private_flag(item.get("private")))
                         or _is_private_ref(ep_name, oos_ids, oos_rels, check_local_dirs=exclude_private)
                         or _is_private_ref(uid, oos_ids, oos_rels, check_local_dirs=exclude_private)
                         or uid in oos_card_uids

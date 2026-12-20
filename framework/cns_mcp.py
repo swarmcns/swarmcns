@@ -1773,7 +1773,7 @@ def _collect_private_epic_scope(repo_root: Path) -> tuple[set[str], list[str], l
             pass
 
     for st in cns_privacy._load_all_configured_streams(resolved_root):
-        if not (bool(st.get("private", False)) or cns_privacy._has_explicit_local_private_flag(st)):
+        if not cns_privacy._has_explicit_local_private_flag(st):
             continue
         for rel_p in cns_privacy._stream_paths(st, resolved_root):
             _add_rel(rel_p)
@@ -1877,10 +1877,7 @@ def _collect_private_epic_scope(repo_root: Path) -> tuple[set[str], list[str], l
                                 ep_eff_sc = _narrow_card_scope(ep_eff_sc, st_vis_ps)
                             if st_sc_ps is not None and st_sc_ps != cs_mcp.SCOPE_PUBLIC:
                                 ep_eff_sc = _narrow_card_scope(ep_eff_sc, st_sc_ps)
-                            if (
-                                bool(owning_st_ps.get("private", False))
-                                or cns_privacy._has_explicit_local_private_flag(owning_st_ps)
-                            ):
+                            if cns_privacy._has_explicit_local_private_flag(owning_st_ps):
                                 ep_eff_sc = _narrow_card_scope(ep_eff_sc, cs_mcp.SCOPE_LOCAL_PRIVATE)
                         if ep_res_ps is not None:
                             try:
@@ -1970,7 +1967,10 @@ def _load_sidecar_scope_map(repo_root: Path) -> tuple[dict[str, str], bool]:
                 clean_k = k.replace("\\", "/").strip("/")
                 if not clean_k or any(seg in ("", ".", "..") for seg in clean_k.split("/")):
                     return {}, False
-                norm_v = cs.normalize_scope_id(v)
+                v_low = v.strip().lower()
+                if not cs.is_valid_scope_id(v_low):
+                    return {}, False
+                norm_v = cs.normalize_scope_id(v_low)
                 prev = merged.get(clean_k)
                 merged[clean_k] = (
                     _cs_git._clamp_boundary_scope(prev, norm_v) if prev is not None else norm_v
@@ -2859,8 +2859,15 @@ def _is_autopilot_record_private(
     check_is_private_flag: bool = True,
 ) -> bool:
     """Return True if a skill/observation/ledger/blocker record references any private/out-of-scope epic, card, or path."""
+    cs = streams_mod._storage_spi()
+    rec_scope = _item_scope_for_row(rec, include_private_key=True)
+    if rec_scope == _SCOPE_CONFLICT:
+        return True
     if check_is_private_flag and (
-        bool(rec.get("is_private")) or str(rec.get("visibility") or "").strip().lower() == "private"
+        rec_scope == cs.SCOPE_LOCAL_PRIVATE
+        or _is_truthy_private_flag(rec.get("is_private"))
+        or _is_truthy_private_flag(rec.get("local_private"))
+        or _is_truthy_private_flag(rec.get("private"))
     ):
         return True
     ep_val = str(rec.get("epic_id") or rec.get("epic") or "").strip()
@@ -2988,8 +2995,8 @@ def _is_autopilot_record_oos_for_viewer(
     vis_iso_anchors: tuple[set[str], list[str], set[str], set[str]] | None = None,
 ) -> bool:
     """Return True if a ledger/skill/observation/proposal record is out of scope for ``eff_viewer``."""
-    raw_scope = str(rec.get("scope_id") or "").strip()
-    if raw_scope and not eff_viewer.can_see(raw_scope):
+    rec_scope = _item_scope_for_row(rec, include_private_key=True)
+    if not _viewer_can_see_scope(eff_viewer, rec_scope):
         return True
     if _is_autopilot_record_private(
         rec,
@@ -3000,14 +3007,6 @@ def _is_autopilot_record_oos_for_viewer(
         check_is_private_flag=check_is_private_flag,
     ):
         return True
-    cs = streams_mod._storage_spi()
-    if not eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE) and (
-        bool(rec.get("is_private"))
-        or bool(rec.get("private"))
-        or str(rec.get("visibility") or "").strip().lower() == "private"
-    ):
-        if not _record_has_visible_isolated_anchor(rec, eff_viewer, vis_iso_anchors):
-            return True
     for txt_k in ("name", "summary", "reason", "content"):
         tv = rec.get(txt_k)
         if isinstance(tv, str) and tv and _text_mentions_out_of_scope_card(
@@ -3308,6 +3307,7 @@ def _item_scope_for_row(
     *,
     is_private: bool = False,
     stream_visibility: str | None = None,
+    include_private_key: bool = True,
 ) -> str:
     """Derive canonical ScopeId for a card meta dict, snapshot row, decision, or inbox item."""
     import cns_storage_git as _cs_git  # noqa: PLC0415
@@ -3317,7 +3317,7 @@ def _item_scope_for_row(
     raw_vis_val = meta.get("visibility") if meta.get("visibility") is not None else stream_visibility
     eff_priv = bool(
         is_private
-        or _is_truthy_private_flag(meta.get("private"))
+        or (include_private_key and _is_truthy_private_flag(meta.get("private")))
         or _is_truthy_private_flag(meta.get("is_private"))
         or _is_truthy_private_flag(meta.get("local_private"))
     )
@@ -3350,7 +3350,7 @@ def _item_scope_for_row(
                 vis_scope = cs.normalize_scope_id(vis)
             elif vis in ("repo_private", "tracked"):
                 vis_scope = cs.SCOPE_REPO_PRIVATE
-            elif vis in ("local_private", "private", "true", "yes", "1"):
+            elif vis in ("local_private", "private", "internal", "founder_private", "true", "yes", "1"):
                 vis_scope = cs.SCOPE_LOCAL_PRIVATE
             elif vis == "public":
                 vis_scope = cs.SCOPE_PUBLIC
@@ -3519,8 +3519,7 @@ def _epic_scope_info(
                 except Exception:  # noqa: BLE001
                     stream_vis = "local_private"
         stream_is_local_priv = (
-            bool(owning_stream.get("private", False))
-            or cns_privacy._has_explicit_local_private_flag(owning_stream)
+            cns_privacy._has_explicit_local_private_flag(owning_stream)
             or stream_vis == "local_private"
         )
         if stream_vis is not None and stream_vis not in ("public", ""):
@@ -3735,7 +3734,7 @@ def _tool_overview(
             ep_info_priv, ep_info_scope = _epic_scope_info(server.repo_root, ep_dir)
         eff_ep_scope = _narrow_card_scope(str(e.get("scope_id") or "public"), ep_info_scope)
         is_priv_ep = (
-            bool(e.get("private"))
+            _is_truthy_private_flag(e.get("private"))
             or (ep_info_scope in ("local_private", _SCOPE_CONFLICT))
             or _is_private_path_or_epic_ref(e.get("id"), private_epic_ids, private_rel_prefixes)
             or _is_private_path_or_epic_ref(rel_p, private_epic_ids, private_rel_prefixes)
@@ -3800,7 +3799,7 @@ def _tool_overview(
             e,
             eff_viewer,
             is_private=bool(
-                e.get("private")
+                _is_truthy_private_flag(e.get("private"))
                 or _is_private_path_or_epic_ref(e.get("epic_id"), private_epic_ids, private_rel_prefixes)
                 or _is_private_path_or_epic_ref(e.get("rel_path"), private_epic_ids, private_rel_prefixes)
                 or _is_private_path_or_epic_ref(e.get("message"), private_epic_ids, private_rel_prefixes)
@@ -3809,7 +3808,7 @@ def _tool_overview(
         and not (
             eff_bin_excl
             and (
-                bool(e.get("private"))
+                _is_truthy_private_flag(e.get("private"))
                 or _is_private_path_or_epic_ref(e.get("epic_id"), private_epic_ids, private_rel_prefixes)
                 or _is_private_path_or_epic_ref(e.get("rel_path"), private_epic_ids, private_rel_prefixes)
                 or _is_private_path_or_epic_ref(e.get("message"), private_epic_ids, private_rel_prefixes)
@@ -4469,7 +4468,7 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
                     )
                 item_meta = parsed_c.meta if parsed_c is not None else it
                 snap_is_lp = bool(
-                    it.get("private")
+                    _is_truthy_private_flag(it.get("private"))
                     and str(it.get("scope_id") or "").strip().lower() != cs.SCOPE_REPO_PRIVATE
                 )
                 is_priv_item = (
@@ -4559,7 +4558,7 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
                 if not _matches_epic(d):
                     continue
                 is_priv_dec = (
-                    bool(d.get("private"))
+                    _is_truthy_private_flag(d.get("private"))
                     or _is_private_path_or_epic_ref(d.get("epic_id"), private_epic_ids, private_rel_prefixes)
                     or _is_private_path_or_epic_ref(d.get("rel_path"), private_epic_ids, private_rel_prefixes)
                 )
@@ -4623,7 +4622,7 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
                 if not _matches_epic(ib):
                     continue
                 is_priv_ib = (
-                    bool(ib.get("private"))
+                    _is_truthy_private_flag(ib.get("private"))
                     or _is_private_path_or_epic_ref(ib.get("epic_id"), private_epic_ids, private_rel_prefixes)
                     or _is_private_path_or_epic_ref(ib.get("rel_path"), private_epic_ids, private_rel_prefixes)
                     or _is_private_path_or_epic_ref(ib.get("message"), private_epic_ids, private_rel_prefixes)
@@ -10348,14 +10347,18 @@ def _sanitize_reflex_items_list(
         "card_id",
         "card",
     )
+    cs = streams_mod._storage_spi()
     out: list[dict[str, Any]] = []
     for item in items:
         if not isinstance(item, dict):
             continue
-        item_scope = str(item.get("scope_id") or "").strip()
-        if viewer is not None and item_scope and not viewer.can_see(item_scope):
+        item_eff_scope = _item_scope_for_row(item, include_private_key=False)
+        if item_eff_scope == _SCOPE_CONFLICT:
             continue
-        if eff_binary_priv and bool(item.get("private", False)):
+        if viewer is not None and not _viewer_can_see_scope(viewer, item_eff_scope):
+            continue
+        item_priv = _is_truthy_private_flag(item.get("private", False))
+        if eff_binary_priv and (item_priv or item_eff_scope == cs.SCOPE_LOCAL_PRIVATE):
             continue
         if need_oos_filter:
             drop_item = False
@@ -10376,7 +10379,7 @@ def _sanitize_reflex_items_list(
                         break
             if drop_item:
                 continue
-        if bool(item.get("private", False)) and not can_see_lp:
+        if item_priv and not can_see_lp:
             if not _reflex_item_has_visible_isolated_anchor(item, viewer, vis_iso_anchors):
                 continue
         row = dict(item)
