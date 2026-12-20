@@ -1824,6 +1824,86 @@ def check_i18n_frontdoor_sync(
                     errors.append(f"Internal epic/idea ID {token!r} leaked into public translation {rel}:{lineno}")
 
 
+_FRONTDOOR_JARGON_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("internal wave label", re.compile(r"\bWave[- ]?[1-9]\b", re.IGNORECASE)),
+    ("internal bucket label", re.compile(r"\bBucket[- ]?[1-9]\b", re.IGNORECASE)),
+    ("internal module parity label", re.compile(r"\b[1-9]\d*-Module Parity\b", re.IGNORECASE)),
+    (
+        "internal epic ID",
+        re.compile(r"\bEPIC_(?!000_[A-Z0-9]{2,4}\b|001_APP\b|001_DEM\b|001_LAB\b|001_LEN\b)\d{3}_[A-Z0-9]{2,4}\b"),
+    ),
+    ("internal idea ID", re.compile(r"\bIDE-\d+\b")),
+)
+_FRONTDOOR_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+
+
+def _strip_inline_code_spans(line: str) -> str:
+    """Remove Markdown inline backtick code spans in linear time."""
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if line[i] != "`":
+            out.append(line[i])
+            i += 1
+            continue
+        j = i
+        while j < n and line[j] == "`":
+            j += 1
+        ticks = line[i:j]
+        close = line.find(ticks, j)
+        if close == -1:
+            out.append(ticks)
+            i = j
+        else:
+            out.append(" ")
+            i = close + len(ticks)
+    return "".join(out)
+
+
+def check_frontdoor_external_hygiene(
+    errors: list[str],
+    *,
+    repo_root: pathlib.Path = REPO_ROOT,
+) -> None:
+    """Reject leaked internal development-process jargon in external front-door docs."""
+    targets: list[pathlib.Path] = []
+    for name in ("README.md", "QUICKSTART.md"):
+        p = repo_root / name
+        if p.is_file():
+            targets.append(p)
+    i18n_dir = repo_root / "docs" / "i18n"
+    if i18n_dir.is_dir():
+        targets.extend(sorted(i18n_dir.glob("README.*.md")))
+        targets.extend(sorted(i18n_dir.glob("QUICKSTART.*.md")))
+
+    for path in targets:
+        rel = _rel(path, repo_root)
+        text = path.read_text(encoding="utf-8")
+        fence_char = ""
+        fence_len = 0
+        for lineno, line in enumerate(text.splitlines(), 1):
+            m_fence = _FRONTDOOR_FENCE_RE.match(line)
+            if m_fence:
+                marker = m_fence.group(1)
+                if not fence_char:
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    continue
+                if marker[0] == fence_char and len(marker) >= fence_len and not line[m_fence.end():].strip():
+                    fence_char = ""
+                    fence_len = 0
+                    continue
+            if fence_char:
+                continue
+            scrubbed = _strip_inline_code_spans(line)
+            for label, pat in _FRONTDOOR_JARGON_PATTERNS:
+                for m in pat.finditer(scrubbed):
+                    errors.append(
+                        f"Front-door external hygiene violation ({label}) {m.group(0)!r} leaked in {rel}:{lineno}"
+                    )
+
+
 _DASHBOARD_I18N_PLACEHOLDER_RE = re.compile(r"\{[a-zA-Z0-9_]+\}")
 _DASHBOARD_BIDI_TROJAN_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069]")
 _TRACKERS_BANNED_NET_ROOTS = frozenset({"urllib", "http", "socket", "ssl", "requests", "httpx", "aiohttp"})
@@ -6491,6 +6571,7 @@ def main() -> int:
     check_legacy_eos_doc_stragglers(errors)
     check_dashboard_i18n_parity(errors)
     check_i18n_frontdoor_sync(errors)
+    check_frontdoor_external_hygiene(errors)
     check_formal_sync(errors)
     if errors:
         print("SwarmCNS invariant check FAILED:", file=sys.stderr)

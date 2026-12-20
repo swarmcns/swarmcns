@@ -12,6 +12,7 @@ edits on cards currently claimed by an active agent (HTTP ``409 card_claimed_by_
 
 from __future__ import annotations
 
+import copy
 import gzip
 import hashlib
 import hmac
@@ -8486,6 +8487,7 @@ def _create_custom_stream(
 
         streams.clear_caches()
         ctx.invalidate_cache()
+        clear_streams_settings_cache(repo_root=repo_root)
         fresh = ctx.get_snapshot(force=True, lite=True)
         created_rec = next(
             (s for s in (fresh.get("streams") or []) if s.get("id") == slug),
@@ -8752,6 +8754,7 @@ def _delete_custom_stream(
                 files_preserved, removed_paths = _remove_empty_stream_scaffold(src_epics, repo_root, stream_id)
             streams.clear_caches()
             ctx.invalidate_cache()
+            clear_streams_settings_cache(repo_root=repo_root)
             fresh = ctx.get_snapshot(force=True, lite=True)
             return {
                 "ok": True,
@@ -8782,6 +8785,7 @@ def _delete_custom_stream(
                 )
             streams.clear_caches()
             ctx.invalidate_cache()
+            clear_streams_settings_cache(repo_root=repo_root)
             fresh = ctx.get_snapshot(force=True, lite=True)
             return {
                 "ok": True,
@@ -8996,6 +9000,7 @@ def _delete_custom_stream(
 
         streams.clear_caches()
         ctx.invalidate_cache()
+        clear_streams_settings_cache(repo_root=repo_root)
         fresh = ctx.get_snapshot(force=True, lite=True)
         return {
             "ok": True,
@@ -9075,10 +9080,133 @@ def _read_master_skeptic_lock_state(repo_root: Path) -> dict[str, Any]:
     }
 
 
+_STREAMS_SETTINGS_CACHE_LOCK = threading.Lock()
+_STREAMS_SETTINGS_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+_MAX_STREAMS_SETTINGS_CACHE_ENTRIES = 128
+
+
+def clear_streams_settings_cache(*, repo_root: Path | None = None) -> None:
+    """Clear cached ``_collect_streams_settings_payload`` entries (optionally scoped to one repo)."""
+    if repo_root is None:
+        with _STREAMS_SETTINGS_CACHE_LOCK:
+            _STREAMS_SETTINGS_CACHE.clear()
+        return
+    target_root = str(repo_root.resolve())
+    with _STREAMS_SETTINGS_CACHE_LOCK:
+        stale_keys = [k for k in _STREAMS_SETTINGS_CACHE if k and k[0] == target_root]
+        for k in stale_keys:
+            _STREAMS_SETTINGS_CACHE.pop(k, None)
+
+
+def _path_lstat_sig(path: Path | None) -> tuple[Any, ...]:
+    if path is None:
+        return ("none",)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return (str(path), "missing")
+    except OSError as exc:
+        return (str(path), "error", type(exc).__name__)
+    return (str(path), st.st_ino, st.st_size, st.st_mtime_ns, st.st_mode)
+
+
+def _streams_settings_snap_cache_sig(ctx: "_RepoContext", eff_viewer: Any) -> tuple[Any, ...] | None:
+    viewer_cache_key = ctx._snapshot_viewer_cache_key(True, eff_viewer)
+    now = time.monotonic()
+    with ctx.lock:
+        entry = ctx.cache.get(viewer_cache_key)
+        if (
+            entry is not None
+            and entry.get("snapshot") is not None
+            and (now - entry.get("ts", 0.0)) < ctx.cache_ttl_seconds
+        ):
+            return (
+                viewer_cache_key,
+                str(entry.get("etag") or ""),
+                entry.get("ts"),
+            )
+    return None
+
+
+def _streams_settings_lstat_sigs(
+    ctx: "_RepoContext",
+    repo_root: Path,
+    shared_cfg: Path,
+    local_cfg: Path,
+) -> tuple[tuple[Any, ...], tuple[Any, ...], tuple[Any, ...]]:
+    cfg_paths: list[Path] = []
+    seen_cfg: set[str] = set()
+    for cand in (
+        shared_cfg,
+        ctx.config_path,
+        ctx.extra_streams_path,
+        cns_config.resolve_repo_config_file(repo_root),
+        cns_config.config_path(),
+    ):
+        if cand is None:
+            continue
+        key_s = str(cand)
+        if key_s not in seen_cfg:
+            seen_cfg.add(key_s)
+            cfg_paths.append(cand)
+    config_lstat_sig = tuple(_path_lstat_sig(p) for p in cfg_paths)
+
+    local_paths: list[Path] = []
+    seen_loc: set[str] = set()
+    for cand in (
+        local_cfg,
+        *cns_config._iter_local_stream_files(repo_root=repo_root, base_config_path=ctx.config_path),
+    ):
+        key_s = str(cand)
+        if key_s not in seen_loc:
+            seen_loc.add(key_s)
+            local_paths.append(cand)
+    local_streams_lstat_sig = tuple(_path_lstat_sig(p) for p in local_paths)
+
+    try:
+        mp_path = cns_config.master_policy_path()
+        master_policy_lstat_sig = _path_lstat_sig(mp_path)
+    except Exception as exc:  # noqa: BLE001
+        master_policy_lstat_sig = ("master_policy", "error", type(exc).__name__)
+
+    return config_lstat_sig, local_streams_lstat_sig, master_policy_lstat_sig
+
+
 def _collect_streams_settings_payload(ctx: "_RepoContext", *, viewer: Any = None) -> dict[str, Any]:
     repo_root = ctx.repo_root.resolve()
     eff_viewer, _eff_bin_excl = ctx._resolve_eff_viewer(viewer)
     eff_excl_lp = bool(eff_viewer.is_static_export or not eff_viewer.can_see("local_private"))
+    viewer_key = (
+        tuple(sorted(str(s) for s in (eff_viewer.visible or ()))),
+        bool(eff_viewer.is_static_export),
+        eff_excl_lp,
+        str(getattr(eff_viewer, "viewer_clearance_hash", "")),
+    )
+    shared_cfg, local_cfg = cns_config.resolve_streams_target_files(
+        base_config_path=ctx.config_path,
+        repo_root=repo_root,
+    )
+    config_lstat_sig, local_streams_lstat_sig, master_policy_lstat_sig = _streams_settings_lstat_sigs(
+        ctx,
+        repo_root,
+        shared_cfg,
+        local_cfg,
+    )
+    snap_cache_sig = _streams_settings_snap_cache_sig(ctx, eff_viewer)
+    if snap_cache_sig is not None:
+        viewer_cache_key: tuple[Any, ...] = (
+            str(repo_root),
+            viewer_key,
+            config_lstat_sig,
+            local_streams_lstat_sig,
+            master_policy_lstat_sig,
+            snap_cache_sig,
+        )
+        with _STREAMS_SETTINGS_CACHE_LOCK:
+            cached_payload = _STREAMS_SETTINGS_CACHE.get(viewer_cache_key)
+        if cached_payload is not None:
+            return copy.deepcopy(cached_payload)
+
     snap = ctx.get_snapshot(force=False, lite=True, viewer=eff_viewer)
     snap_streams = [s for s in (snap.get("streams") or []) if isinstance(s, dict) and s.get("id")]
     snap_by_id = {str(s["id"]).strip(): s for s in snap_streams}
@@ -9096,10 +9224,6 @@ def _collect_streams_settings_payload(ctx: "_RepoContext", *, viewer: Any = None
         repo_root=repo_root,
         base_config_path=ctx.config_path,
         extra_config_path=ctx.extra_streams_path,
-    )
-    shared_cfg, _local_cfg = cns_config.resolve_streams_target_files(
-        base_config_path=ctx.config_path,
-        repo_root=repo_root,
     )
     try:
         shared_rel = shared_cfg.resolve().relative_to(repo_root).as_posix()
@@ -9206,7 +9330,7 @@ def _collect_streams_settings_payload(ctx: "_RepoContext", *, viewer: Any = None
             "path": str(raw_rec.get("path") or snap_rec.get("path") or ""),
         })
 
-    return {
+    payload = {
         "ok": True,
         "exclude_private": eff_excl_lp,
         "skeptic_scope": scope,
@@ -9215,6 +9339,22 @@ def _collect_streams_settings_payload(ctx: "_RepoContext", *, viewer: Any = None
         "lock_even_for_human": lock_even_for_human,
         "streams": streams_out,
     }
+    post_snap_cache_sig = _streams_settings_snap_cache_sig(ctx, eff_viewer)
+    if post_snap_cache_sig is not None:
+        post_viewer_cache_key: tuple[Any, ...] = (
+            str(repo_root),
+            viewer_key,
+            config_lstat_sig,
+            local_streams_lstat_sig,
+            master_policy_lstat_sig,
+            post_snap_cache_sig,
+        )
+        with _STREAMS_SETTINGS_CACHE_LOCK:
+            if len(_STREAMS_SETTINGS_CACHE) >= _MAX_STREAMS_SETTINGS_CACHE_ENTRIES:
+                oldest_key = next(iter(_STREAMS_SETTINGS_CACHE))
+                _STREAMS_SETTINGS_CACHE.pop(oldest_key, None)
+            _STREAMS_SETTINGS_CACHE[post_viewer_cache_key] = copy.deepcopy(payload)
+    return payload
 
 
 def _save_streams_settings_request(ctx: "_RepoContext", body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -9303,6 +9443,7 @@ def _save_streams_settings_request(ctx: "_RepoContext", body: dict[str, Any]) ->
 
         streams.clear_caches()
         ctx.invalidate_cache()
+        clear_streams_settings_cache(repo_root=repo_root)
         fresh_snap = ctx.get_snapshot(force=True, lite=True)
         return 200, {
             "ok": True,
@@ -9939,6 +10080,7 @@ class _RepoContext:
     def invalidate_cache(self) -> None:
         with self.lock:
             self.cache.clear()
+        clear_streams_settings_cache(repo_root=self.repo_root)
 
     def resolve_local_actor(
         self,
