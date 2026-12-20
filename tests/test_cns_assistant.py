@@ -26,7 +26,7 @@ def _git(repo: Path, *args: str) -> None:
 
 def test_assistant_knowledge_contains_v130_surfaces() -> None:
     """CNS_ASSISTANT_KNOWLEDGE.md stays synchronized with CNS_VERSION and v2.3.3 capabilities."""
-    assert CNS_VERSION == "2.6.1"
+    assert CNS_VERSION == "2.6.2"
     knowledge = (FRAMEWORK / "CNS_ASSISTANT_KNOWLEDGE.md").read_text(encoding="utf-8")
     for needle in (
         f"**SwarmCNS Version:** `{CNS_VERSION}`",
@@ -288,6 +288,12 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "CRM & Business Operations",
         "Smart 3-Tier Model Routing Advisory",
         "Posture-Aware Defensive Privacy, 5-Plane `audit-public`, Fast-Path Carding & Context-Budget Ratchet (`v1.9.3`",
+        "dashboard_snapshot_cache.json",
+        "_heal_cache_denom_tokens()",
+        "_antigravity_sibling_pattern()",
+        "_normalize_model_slug()",
+        "unattributed_breakdown",
+        "--since-days",
     ):
         assert needle in knowledge, f"CNS_ASSISTANT_KNOWLEDGE.md missing {needle!r}"
 
@@ -332,6 +338,10 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "723",
         "14 TLA+",
         "cns_resolve_source_id",
+        "dashboard_snapshot_cache.json",
+        "_heal_cache_denom_tokens()",
+        "unattributed_breakdown",
+        "--since-days",
         "non_git_mount",
         "cns_mcp_launch.py",
         "3,005,283",

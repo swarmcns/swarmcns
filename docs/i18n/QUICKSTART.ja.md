@@ -1,6 +1,6 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: 5527d893b3ce1469a8fd27bf3f52b3849c5ea3ce52f1160037adf7d873ca127d -->
-# SwarmCNS™ クイックスタート（2分で完了 — `v2.6.1`）
+<!-- cns-i18n-source-sha256: 9dea6e18326719563ffebb88aae8d701a9d0e00fce4402b1214cf3b49ec0d07f -->
+# SwarmCNS™ クイックスタート（2分で完了 — `v2.6.2`）
 
 > [!TIP]
 > **🌐 フロントドア言語（8 言語）：** 🇺🇸 [English](../../QUICKSTART.md) · 🇨🇳 [简体中文](QUICKSTART.zh-CN.md) · 🇯🇵 **日本語** · 🇰🇷 [한국어](QUICKSTART.ko.md) · 🇪🇸 [Español](QUICKSTART.es.md) · 🇧🇷 [Português](QUICKSTART.pt-BR.md) · 🇩🇪 [Deutsch](QUICKSTART.de.md) · 🇫🇷 [Français](QUICKSTART.fr.md)
@@ -10,7 +10,7 @@
 > **SwarmCNS（CNS）は AI エージェント・スウォームのための中枢神経系 — エージェント版 CMS のような存在です。**
 > **どの IDE やチャットでも *「card this in your CNS」* と伝えるか、`cns` / `scns` / `swarmcns` を実行してください（`cns ui` でライブダッシュボードを起動）。**
 
-**すでにお使いの AI コーディングエージェントを 2 分以内に超強化 — クラウドサーバー不要、データベース不要、必須 API キーもゼロです。** お使いのコーディングモデルと IDE が**頭脳**であり、**SwarmCNS（CNS）**（`pip install swarmcns`、CLI：`cns` / `scns` / `swarmcns`）はリポジトリ内のプレーンな Git ファイルでそれらを結び、チャット・IDE・マシンをまたいで孤立していたエージェントに共有メモリ、`$0` ローカル反射神経、衝突防止型の協調、そして安全ホメオスタシスをもたらします。**デフォルトは軽量コア — `cns init --profile light` または `full` から始め、クロスモデル検証（`Writer != Auditor`）、ペルソナ、チーム、コンポーザブルワークフロー、パネル、ゲート、モデルルーティングは必要時にのみオプトインしてください。** このガイドは、同梱ショーケースを試す初めての方から、SwarmCNS の各種ワークフローを構築するエンジニアまでを対象としています（`v2.6.1` のリリースノートは [CHANGELOG.md](../../CHANGELOG.md#261--2026-12-20) をご覧ください）。
+**すでにお使いの AI コーディングエージェントを 2 分以内に超強化 — クラウドサーバー不要、データベース不要、必須 API キーもゼロです。** お使いのコーディングモデルと IDE が**頭脳**であり、**SwarmCNS（CNS）**（`pip install swarmcns`、CLI：`cns` / `scns` / `swarmcns`）はリポジトリ内のプレーンな Git ファイルでそれらを結び、チャット・IDE・マシンをまたいで孤立していたエージェントに共有メモリ、`$0` ローカル反射神経、衝突防止型の協調、そして安全ホメオスタシスをもたらします。**デフォルトは軽量コア — `cns init --profile light` または `full` から始め、クロスモデル検証（`Writer != Auditor`）、ペルソナ、チーム、コンポーザブルワークフロー、パネル、ゲート、モデルルーティングは必要時にのみオプトインしてください。** このガイドは、同梱ショーケースを試す初めての方から、SwarmCNS の各種ワークフローを構築するエンジニアまでを対象としています（`v2.6.2` のリリースノートは [CHANGELOG.md](../../CHANGELOG.md#262--2026-12-20) をご覧ください）。
 
 > **前提条件：** プロジェクトが **Git リポジトリ**（`git init`）であり、macOS または Linux 上で **Python 3.10+** と `PyYAML` が動作している必要があります。
 >

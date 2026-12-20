@@ -153,12 +153,15 @@ Or paste the **[Get Started Prompt](instructions/GET_STARTED_PROMPT.md)** into a
 
 ---
 
-## What's New in `v2.6.1`
+## What's New in `v2.6.2`
 
-- **Doctor Safety Checks (`DOC-22` & `DOC-23`) & Pre-Push Branch Audit:** `cns doctor` now warns about unmerged local Git branches before you push or release (`DOC-22`) and flags unexpanded `~/` paths in IDE MCP configs (`DOC-23`) ([`CHANGELOG.md#261--2026-12-20`](CHANGELOG.md#261--2026-12-20)).
-- **Faster Dashboard Settings & Cleaner Public Front Doors:** Stat-keyed viewer-isolated caching speeds up Dashboard Settings on large multi-epic repositories, while refreshed Sim-Lab templates, an external-reader README overhaul across all 7 translated front doors, and a static front-door hygiene check keep docs crisp and jargon-free.
+- **Fast Warm-Start Dashboard Caching & Secondary Endpoint ETags:** Opens and refreshes much faster on large multi-epic repositories thanks to single-pass snapshot indexing, a private `0o600` warm-start disk cache, non-blocking startup pre-warm, and `ETag`/`304` caching across FinOps, chronology, follow-ons, chains, worktrees, and rule checks ([`CHANGELOG.md#262--2026-12-20`](CHANGELOG.md#262--2026-12-20)).
+- **More Accurate FinOps Attribution & Date-Window Filtering:** Self-heals prompt-cache denominators across rollups, fences out sibling-repository transcripts, normalizes display-name model labels, adds `--since-days` filtering (`All` / `7d` / `30d` in the Dashboard), and breaks down unattributed spend alongside the last import timestamp.
+- **Updated MCP Access Guidance:** Refreshes [`docs/AGENT_PERMISSIONS.md`](docs/AGENT_PERMISSIONS.md) with exact least-privilege tool counts across all 6 MCP profiles (`44` read-only, `20` default core, `85` CoS, `87` full) and accurate loopback Streamable-HTTP tunnel guidance for cloud assistants.
 
 ### Recent Releases
+
+- **Doctor Safety Checks & Cached Settings (`v2.6.1`):** Added read-only `cns doctor` checks for unmerged local Git branches (`DOC-22`) and unexpanded `~/` IDE MCP paths (`DOC-23`), stat-keyed viewer-isolated caching for Dashboard Settings, refreshed Sim-Lab templates, and external-reader front-door hygiene checks ([`CHANGELOG.md#261--2026-12-20`](CHANGELOG.md#261--2026-12-20)).
 
 - **Pluggable Storage Backends, Multi-Silo Isolation & Source Freshness (`v2.6.0`):** Keep zero-setup plain Git by default, or mount companion Git repos, local SQLite databases, and custom plugins across every workflow — with isolated visibility, search shards, `cns resolve` freshness verification, a built-in `$0` 4-silo Sim-Lab, automatic MCP workspace discovery, and 3.5×–8× hot-path speedups ([Storage Substrate Guide](docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md) · [`CHANGELOG.md#260--2026-12-19`](CHANGELOG.md#260--2026-12-19)).
 
@@ -213,7 +216,7 @@ See every subcommand, Metaswarm board operation, sandbox check, and MCP server f
 
 SwarmCNS grew out of writing roughly **15 million lines of agentic code** across Cursor, Claude Code, Codex, and Antigravity — then using SwarmCNS itself to coordinate multi-IDE Metaswarms on its own codebase. Created and maintained by **Nova Spivack**, SwarmCNS has been built collaboratively across:
 
-1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.6.1`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
+1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.6.2`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
 2. **Claude Code** — Cross-IDE co-development, optional Theory & Reasoning module contributions, and multi-session testing.
 3. **Codex** — Cross-IDE coordination testing, CLI refinement, and code reviews.
 4. **Grok Build (formerly Cursor)** — Cross-IDE coordination testing, workspace integration, and UI iteration.

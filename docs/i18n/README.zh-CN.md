@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: e3126ca02fbbaadcd9ffceeeae302e20b95195da9e245c337002eb9fd89773a6 -->
+<!-- cns-i18n-source-sha256: 9822dc361285d0d868fb6078d8a84afc4516140438889bb9188689cc4dc9082d -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -155,12 +155,15 @@ cns ui
 
 ---
 
-## `v2.6.1` 更新亮点
+## `v2.6.2` 更新亮点
 
-- **Doctor 安全检查（`DOC-22` 与 `DOC-23`）及推送前分支审计：** `cns doctor` 现在会在推送或发布前警告未合并的本地 Git 分支（`DOC-22`），并标记 IDE MCP 配置中未展开的 `~/` 路径（`DOC-23`）（[`CHANGELOG.md#261--2026-12-20`](../../CHANGELOG.md#261--2026-12-20)）。
-- **更快的仪表盘设置与更清爽的公开入口：** 基于文件状态键控、按查看者隔离的缓存大幅加速了大型多史诗仓库中的仪表盘设置加载；同时刷新了 Sim-Lab 模板，完成了面向外部读者的 README 与全部 7 种翻译入口全面改版，并新增了静态入口文档卫生校验，确保文档清晰、无内部黑话。
+- **快速热启动仪表盘缓存与二级端点 ETag：** 借助单遍快照索引、私有 `0o600` 热启动磁盘缓存、非阻塞启动预热以及 FinOps、时间线、后续项、链路、工作树和规则检查的 `ETag`/`304` 缓存，大型多史诗仓库的仪表盘打开和刷新大幅提速（[`CHANGELOG.md#262--2026-12-20`](../../CHANGELOG.md#262--2026-12-20)）。
+- **更准确的 FinOps 归因与时间窗口筛选：** 自动修复汇总中的提示缓存分母、隔离兄弟仓库的会话记录、规范化模型显示名称、新增 `--since-days` 筛选（仪表盘支持 `All` / `7d` / `30d`），并展示未归因开销明细与最近导入时间。
+- **更新 MCP 访问指南：** 刷新 [`docs/AGENT_PERMISSIONS.md`](../../docs/AGENT_PERMISSIONS.md)，同步全部 6 个 MCP 配置文件的精确最小权限工具数量（`44` 只读、`20` 默认核心、`85` CoS、`87` 完整），并补充云助手经由回环 Streamable-HTTP 隧道访问的准确说明。
 
 ### 近期发布
+
+- **Doctor 安全检查与设置缓存（`v2.6.1`）：** 新增只读 `cns doctor` 检查以在推送或发布前警告未合并的本地 Git 分支（`DOC-22`）及 IDE MCP 配置中未展开的 `~/` 路径（`DOC-23`），为仪表盘设置新增按查看者隔离的状态键控缓存，并刷新 Sim-Lab 模板与公开入口卫生检查（[`CHANGELOG.md#261--2026-12-20`](../../CHANGELOG.md#261--2026-12-20)）。
 
 - **可插拔存储后端、多隔离域安全与来源新鲜度（`v2.6.0`）：** 默认保留零配置的纯 Git，也可在全流程挂载伴随 Git 仓库、本地 SQLite 数据库或自定义插件——具备隔离可见性、分片搜索、`cns resolve` 新鲜度验证、内置 `$0` 4 隔离域 Sim-Lab、自动 MCP 工作区发现以及 3.5×–8× 热路径加速（[存储基底指南](../../docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md) · [`CHANGELOG.md#260--2026-12-19`](../../CHANGELOG.md#260--2026-12-19)）。
 
@@ -215,7 +218,7 @@ cns upstream status
 
 SwarmCNS 诞生于跨 Cursor、Claude Code、Codex 和 Antigravity 编写约 **1500 万行智能体代码**的实战之中——随后使用 SwarmCNS 自身来协调针对其代码库的多 IDE 超级蜂群。该项目由 **Nova Spivack** 创建并维护，由以下工具协同构建：
 
-1. **Antigravity** — 贯穿 SwarmCNS `v0.1` 至 `v2.6.1` 的主要构建者与多智能体超级蜂群编排器，主导了 Git 原生核心 CLI、MCP 服务器、本地仪表盘、可选模块与形式化验证套件。
+1. **Antigravity** — 贯穿 SwarmCNS `v0.1` 至 `v2.6.2` 的主要构建者与多智能体超级蜂群编排器，主导了 Git 原生核心 CLI、MCP 服务器、本地仪表盘、可选模块与形式化验证套件。
 2. **Claude Code** — 跨 IDE 协同开发、可选 Theory & Reasoning 模块贡献与多会话测试。
 3. **Codex** — 跨 IDE 协同测试、CLI 打磨与代码审查。
 4. **Grok Build（原 Cursor）** — 跨 IDE 协同测试、工作区集成与界面迭代。

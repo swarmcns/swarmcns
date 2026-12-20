@@ -65,6 +65,17 @@ Sub-second Python stdlib checks enforce:
 
 ---
 
+## v2.6.2 verification (Fast Warm-Start Dashboard Caching, Accurate FinOps Attribution & MCP Permissions Sync)
+
+_Pending Gate 5 / Gate 5B and Cold Cross-Model `@verifier` receipt fill by coordinator (`S3-01`)._
+
+- **Implemented scope (`S1-01`, `S1-02`, `S2-01`):**
+  - Single-pass `site_snapshot()` indexing, viewer-isolated stat-keyed caching, default-on `0o600` warm-start disk cache (`.cns-local/dashboard_snapshot_cache.json`), non-blocking startup pre-warm, and `ETag`/`304` secondary endpoint caching (`tests/test_v262_dashboard_perf_cache.py`).
+  - Self-healing prompt-cache denominators (`_heal_cache_denom_tokens()`), cross-repo Antigravity sibling transcript fencing (`_antigravity_sibling_pattern()`), display-name model slug normalization (`_normalize_model_slug()`), `--since-days` / `?since_days=` date-window filtering, `unattributed_breakdown`, and `last_ingest_at` (`tests/test_v262_finops_fixes.py`).
+  - `docs/AGENT_PERMISSIONS.md` sync (`44/44/2/20/85/87` MCP tools and loopback Streamable-HTTP tunnel guidance), `v2.6.2` manifest bump, `CNS_ASSISTANT_KNOWLEDGE.md`, and 14-file `docs/i18n/` SHA-256 sync.
+
+---
+
 ## v2.6.1 verification (Doctor `DOC-22` / `DOC-23`, Cached `/api/streams/settings`, External-Reader Front Doors & Dev-Dep Update)
 
 Verified 2026-12-20 on macOS (`Python 3.10+`) across targeted & sibling suites (`84/84` Gate 5 tests + `81/81` sibling Doctor/plugin/release tests + `32/32` new `v2.6.1` tests), static AST/ratchet/i18n/front-door hygiene invariants, Lean 4 table sync, Gate 5B live upgrade & cache benchmark, and 3-round Cold Cross-Model `@verifier` PASS (`0 P0 / 0 P1 / 0 P2` at `6972ff6`):
