@@ -5771,12 +5771,12 @@ def get_reflex_status(
                 ent_scope = str(entry.get("scope_id") or "").strip()
                 ent_scope_low = ent_scope.lower() if ent_scope else ""
                 ent_eff_scope = _narrow_scope_monotonic(cs.SCOPE_PUBLIC, ent_scope_low) if ent_scope_low else cs.SCOPE_PUBLIC
-                ent_priv = (
-                    _is_truthy_priv(entry.get("private"))
-                    or _is_truthy_priv(entry.get("is_private"))
+                ent_explicit_lp = (
+                    _is_truthy_priv(entry.get("is_private"))
                     or _is_truthy_priv(entry.get("local_private"))
                 )
-                if ent_priv:
+                ent_priv = _is_truthy_priv(entry.get("private")) or ent_explicit_lp
+                if ent_explicit_lp:
                     ent_eff_scope = _narrow_scope_monotonic(ent_eff_scope, cs.SCOPE_LOCAL_PRIVATE)
                 drop_entry = False
                 if (ent_scope_low and not eff_viewer.can_see(ent_scope_low)) or (

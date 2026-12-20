@@ -71,12 +71,13 @@ def test_r32_2_boundary_conflict_vs_intra_card_conflict(tmp_path: Path) -> None:
     idx_vault = cns_housekeep._collect_scope_visibility_index(repo, v_vault)
     assert idx_vault["card_scopes"]["EPIC_020_MNT/S2-OTHER-IN-VAULT"] == cns_housekeep._SCOPE_CONFLICT
     assert idx_vault["card_scopes"]["EPIC_020_MNT/S2-LP-IN-VAULT"] == cns_housekeep._SCOPE_CONFLICT
-    assert idx_vault["card_scopes"]["EPIC_001_PUB/S1-INTRA-CONFLICT"] == cs.SCOPE_LOCAL_PRIVATE
+    assert idx_vault["card_scopes"]["EPIC_001_PUB/S1-INTRA-CONFLICT"] == cns_housekeep._SCOPE_CONFLICT
 
     for viewer in (v_vault, v_other, v_tenant, v_cli):
         idx = cns_housekeep._collect_scope_visibility_index(repo, viewer)
         assert "EPIC_020_MNT/S2-OTHER-IN-VAULT" in idx["out_of_scope_card_uids"], viewer.viewer_id
         assert "EPIC_020_MNT/S2-LP-IN-VAULT" in idx["out_of_scope_card_uids"], viewer.viewer_id
+        assert "EPIC_001_PUB/S1-INTRA-CONFLICT" in idx["out_of_scope_card_uids"], viewer.viewer_id
 
         res = cns_housekeep.run_housekeep(
             repo,
@@ -87,8 +88,7 @@ def test_r32_2_boundary_conflict_vs_intra_card_conflict(tmp_path: Path) -> None:
         t2_json = json.dumps(res.get("tier2_cards") or [])
         assert "S2-OTHER-IN-VAULT" not in t2_json, f"Leaked to {viewer.viewer_id}: {t2_json}"
         assert "S2-LP-IN-VAULT" not in t2_json, f"Leaked to {viewer.viewer_id}: {t2_json}"
-        if viewer is not v_cli:
-            assert "S1-INTRA-CONFLICT" not in t2_json, f"Leaked intra-conflict to {viewer.viewer_id}: {t2_json}"
+        assert "S1-INTRA-CONFLICT" not in t2_json, f"Leaked intra-conflict to {viewer.viewer_id}: {t2_json}"
 
     # _collect_private_card_scope includes both boundary conflicts and intra-card local_private
     priv_uids, _priv_by_ep = cns_housekeep._collect_private_card_scope(repo)
