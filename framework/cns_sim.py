@@ -329,6 +329,7 @@ def _reset_runtime_caches() -> None:
     for mod_name, fn_name in (
         ("cns_storage_git", "clear_git_plain_store_cache"),
         ("cns_storage_companion_git", "clear_companion_git_cache"),
+        ("cns_storage_companion_git", "clear_companion_git_store_cache"),
         ("cns_privacy", "clear_git_tracked_cache"),
     ):
         mod = sys.modules.get(mod_name)

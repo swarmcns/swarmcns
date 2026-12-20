@@ -235,6 +235,83 @@ def _lstat_sig(path: Path) -> tuple[int, int, int, int] | None:
     return (st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
+def _load_cns_worktree() -> Any:
+    try:
+        if __package__:
+            from . import cns_worktree
+        else:  # pragma: no cover - direct framework/ import path
+            import cns_worktree  # type: ignore[no-redef]
+        return cns_worktree
+    except ImportError:
+        return None
+
+
+def _commondir_target_sig(git_dir: Path) -> tuple[Any, ...] | None:
+    cd_file = git_dir / "commondir"
+    cd_sig = _lstat_sig(cd_file)
+    if cd_sig is None:
+        return (None, None, None, None)
+    if not stat.S_ISREG(cd_sig[0]) or cd_sig[2] > 1024:
+        # Symlink, non-regular, or oversized commondir pointer: probe live without caching.
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(cd_file, flags)
+    except OSError:
+        return None
+    try:
+        raw = os.read(fd, 1024).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    target_raw = raw.strip()
+    if not target_raw or _has_control_chars(target_raw):
+        return None
+    target = Path(target_raw)
+    if not target.is_absolute():
+        target = git_dir / target
+    common_dir = _realpath_path(target)
+    return (
+        cd_sig,
+        str(common_dir),
+        _lstat_sig(common_dir),
+        _lstat_sig(common_dir / "HEAD"),
+    )
+
+
+def _home_marker_cache_sig(
+    base: Path,
+    common_dir_hint: Path | None = None,
+) -> tuple[bool, tuple[bool, ...] | None]:
+    """Return ``(cacheable, marker_presence_tuple)`` for ``realpath(HOME)`` checks."""
+    home_env = os.environ.get("HOME")
+    if home_env:
+        try:
+            home_resolved: Path | None = _realpath_path(Path(home_env).expanduser())
+        except OSError:
+            return (False, None)
+    else:
+        try:
+            home_resolved = _realpath_path(Path.home())
+        except (OSError, RuntimeError):
+            home_resolved = None
+    if home_resolved is None:
+        return (True, None)
+    applies = base == home_resolved or (
+        common_dir_hint is not None
+        and common_dir_hint.name == ".git"
+        and common_dir_hint.parent == home_resolved
+    )
+    if not applies:
+        return (True, None)
+    cns_worktree = _load_cns_worktree()
+    if cns_worktree is None:
+        return (False, None)
+    markers = cns_worktree._EXPLICIT_HOME_CNS_MARKERS
+    return (True, tuple(cns_worktree._has_marker_file(home_resolved, (parts,)) for parts in markers))
+
+
 def _read_gitfile_target_sig(dot_git: Path, base: Path) -> tuple[Any, ...] | None:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -242,6 +319,8 @@ def _read_gitfile_target_sig(dot_git: Path, base: Path) -> tuple[Any, ...] | Non
     except OSError:
         return None
     try:
+        if os.fstat(fd).st_size > 1024:
+            return None
         raw = os.read(fd, 1024).decode("utf-8", errors="replace")
     except OSError:
         return None
@@ -260,7 +339,10 @@ def _read_gitfile_target_sig(dot_git: Path, base: Path) -> tuple[Any, ...] | Non
     t_sig = _lstat_sig(target_resolved)
     if t_sig is None or stat.S_ISLNK(t_sig[0]):
         return None
-    return (str(target_resolved), t_sig, _lstat_sig(target_resolved / "commondir"), _lstat_sig(target_resolved / "HEAD"))
+    cd_target_sig = _commondir_target_sig(target_resolved)
+    if cd_target_sig is None:
+        return None
+    return (str(target_resolved), t_sig, cd_target_sig, _lstat_sig(target_resolved / "HEAD"))
 
 
 def _companion_common_dir_cache_sig(base: Path) -> tuple[Any, ...] | None:
@@ -268,14 +350,26 @@ def _companion_common_dir_cache_sig(base: Path) -> tuple[Any, ...] | None:
     dg_sig = _lstat_sig(dot_git)
     if dg_sig is None or stat.S_ISLNK(dg_sig[0]):
         return None
-    home_env = os.environ.get("HOME", "")
+    home_env = os.environ.get("HOME")
     if stat.S_ISDIR(dg_sig[0]):
-        return (home_env, "dir", dg_sig, _lstat_sig(dot_git / "commondir"), _lstat_sig(dot_git / "HEAD"))
+        cd_target_sig = _commondir_target_sig(dot_git)
+        if cd_target_sig is None:
+            return None
+        common_hint = Path(cd_target_sig[1]) if cd_target_sig[1] is not None else dot_git
+        cacheable, home_markers_sig = _home_marker_cache_sig(base, common_hint)
+        if not cacheable:
+            return None
+        return (home_env, home_markers_sig, "dir", dg_sig, cd_target_sig, _lstat_sig(dot_git / "HEAD"))
     if stat.S_ISREG(dg_sig[0]):
         gf_sig = _read_gitfile_target_sig(dot_git, base)
         if gf_sig is None:
             return None
-        return (home_env, "file", dg_sig, gf_sig)
+        target_resolved_str, _t_sig, cd_target_sig, _head_sig = gf_sig
+        common_hint = Path(cd_target_sig[1]) if cd_target_sig[1] is not None else Path(target_resolved_str)
+        cacheable, home_markers_sig = _home_marker_cache_sig(base, common_hint)
+        if not cacheable:
+            return None
+        return (home_env, home_markers_sig, "file", dg_sig, gf_sig)
     return None
 
 
@@ -294,13 +388,7 @@ def resolve_companion_git_common_dir(mount_root: Path | str) -> Path | None:
             cached = _COMPANION_COMMON_DIR_CACHE.get(cache_key)
             if cached is not None and cached[0] == cache_sig:
                 return cached[1]
-    try:
-        if __package__:
-            from . import cns_worktree
-        else:  # pragma: no cover - direct framework/ import path
-            import cns_worktree  # type: ignore[no-redef]
-    except ImportError:
-        cns_worktree = None  # type: ignore[assignment]
+    cns_worktree = _load_cns_worktree()
     home_resolved: Path | None = None
     if cns_worktree is not None:
         try:
@@ -327,10 +415,12 @@ def resolve_companion_git_common_dir(mount_root: Path | str) -> Path | None:
     ):
         return None
     if cache_sig is not None:
-        with _COMPANION_COMMON_DIR_CACHE_LOCK:
-            if cache_key not in _COMPANION_COMMON_DIR_CACHE and len(_COMPANION_COMMON_DIR_CACHE) >= _COMPANION_COMMON_DIR_CACHE_MAX:
-                _COMPANION_COMMON_DIR_CACHE.pop(next(iter(_COMPANION_COMMON_DIR_CACHE)))
-            _COMPANION_COMMON_DIR_CACHE[cache_key] = (cache_sig, common_dir)
+        post_sig = _companion_common_dir_cache_sig(base)
+        if post_sig == cache_sig:
+            with _COMPANION_COMMON_DIR_CACHE_LOCK:
+                if cache_key not in _COMPANION_COMMON_DIR_CACHE and len(_COMPANION_COMMON_DIR_CACHE) >= _COMPANION_COMMON_DIR_CACHE_MAX:
+                    _COMPANION_COMMON_DIR_CACHE.pop(next(iter(_COMPANION_COMMON_DIR_CACHE)))
+                _COMPANION_COMMON_DIR_CACHE[cache_key] = (cache_sig, common_dir)
     return common_dir
 
 

@@ -1269,6 +1269,15 @@ def _git_tracked_cache_sig(root: Path) -> tuple[str, tuple[Any, ...]] | None:
         resolved = root.resolve(strict=False)
     except OSError:
         return None
+    git_env_sig = (
+        os.environ.get("GIT_DIR"),
+        os.environ.get("GIT_INDEX_FILE"),
+        os.environ.get("GIT_WORK_TREE"),
+        os.environ.get("GIT_COMMON_DIR"),
+    )
+    if any(val is not None for val in git_env_sig):
+        # External Git env overrides can mutate state outside resolved/.git; probe live.
+        return None
     dot_git = resolved / ".git"
     dg_sig = _lstat_sig(dot_git)
     if dg_sig is None or stat.S_ISLNK(dg_sig[0]):
@@ -1278,13 +1287,43 @@ def _git_tracked_cache_sig(root: Path) -> tuple[str, tuple[Any, ...]] | None:
     else:
         # Linked worktree gitfiles and non-dir entries probe live (zero extra raw file IO).
         return None
-    # Key on index + HEAD (+ git dir/dotgit inode/mtime/size) so any
-    # git add/rm/commit/switch atomically invalidates the entry (rename swaps ino).
+    cd_sig = _lstat_sig(git_dir / "commondir")
+    if cd_sig is not None:
+        # Repos with a commondir redirect can repoint outside git_dir; probe live (zero extra raw file IO).
+        return None
+    home_env = os.environ.get("HOME")
+    home_markers_sig: tuple[bool, ...] | None = None
+    home_resolved: Path | None = None
+    if home_env:
+        try:
+            home_resolved = Path(os.path.realpath(os.path.expanduser(home_env)))
+        except OSError:
+            return None
+    else:
+        try:
+            home_resolved = Path(os.path.realpath(os.fspath(Path.home())))
+        except (OSError, RuntimeError):
+            home_resolved = None
+    if home_resolved is not None and resolved == home_resolved:
+        try:
+            try:
+                import cns_worktree as _cns_wt
+            except ImportError:  # pragma: no cover - package-relative fallback
+                from . import cns_worktree as _cns_wt  # type: ignore[no-redef]
+        except ImportError:
+            return None
+        markers = _cns_wt._EXPLICIT_HOME_CNS_MARKERS
+        home_markers_sig = tuple(_cns_wt._has_marker_file(resolved, (parts,)) for parts in markers)
+    # Key on HOME/markers, Git env overrides, and index + HEAD (+ git dir/dotgit inode/mtime/size)
+    # so any git add/rm/commit/switch or HOME/marker/env change atomically invalidates the entry.
     sig = (
+        home_env,
+        home_markers_sig,
+        git_env_sig,
         dg_sig,
         _lstat_sig(git_dir / "index"),
         _lstat_sig(git_dir / "HEAD"),
-        _lstat_sig(git_dir / "commondir"),
+        cd_sig,
         _lstat_sig(git_dir / "info" / "exclude"),
     )
     return str(resolved), sig
