@@ -159,9 +159,18 @@ def _spi_read_posix_text(
     """Read a verified POSIX file; root ``GitPlainStore`` at ``repo_root`` under non-POSIX stores."""
     cs = _storage_spi()
     root_res = Path(repo_root).expanduser().resolve()
-    eff_store = store if store is not None else cs.StoreRegistry.for_repo(root_res).get_provider()
-    if bool(eff_store.capabilities().posix_path_backed):
-        return _spi_read_text(path, repo_root=root_res, store=eff_store, viewer=viewer)
+    if store is not None:
+        if bool(store.capabilities().posix_path_backed):
+            return _spi_read_text(path, repo_root=root_res, store=store, viewer=viewer)
+    else:
+        reg = cs.StoreRegistry.for_repo(root_res)
+        resolved_p = Path(path).resolve()
+        cand = resolved_p if (resolved_p.is_relative_to(root_res) and not Path(path).is_symlink()) else path
+        if resolved_p.is_relative_to(root_res) or bool(reg.get_provider().capabilities().posix_path_backed):
+            ref = reg.to_ref(cand, repo_root=root_res, for_write=False)
+            eff_store = reg.get_provider(ref.mount)
+            if bool(eff_store.capabilities().posix_path_backed):
+                return _spi_read_text(ref, repo_root=root_res, store=eff_store, viewer=viewer)
     try:
         import cns_storage_git as _csg
     except ImportError:  # pragma: no cover - package-relative fallback
@@ -1972,17 +1981,23 @@ def compute_inbox_drop_suggestion(
 
 
 def _narrow_scope_monotonic(base_scope: str, extra_scope: str | None) -> str:
-    b = str(base_scope or "public").strip() or "public"
-    e = str(extra_scope or "").strip()
-    if not e:
-        return b
     import cns_storage_git as _cs_git_ns
 
-    if b == _cs_git_ns._SCOPE_CONFLICT or e == _cs_git_ns._SCOPE_CONFLICT:
+    b = str(base_scope or "public").strip() or "public"
+    b_low = b if b == _cs_git_ns._SCOPE_CONFLICT else b.lower()
+    e = str(extra_scope or "").strip()
+    if not e:
+        return (
+            b_low
+            if b_low == _cs_git_ns._SCOPE_CONFLICT
+            else _cs_git_ns.normalize_scope_id(b_low)
+        )
+    e_low = e if e == _cs_git_ns._SCOPE_CONFLICT else e.lower()
+    if b_low == _cs_git_ns._SCOPE_CONFLICT or e_low == _cs_git_ns._SCOPE_CONFLICT:
         return _cs_git_ns._SCOPE_CONFLICT
     return _cs_git_ns._clamp_boundary_scope(
-        _cs_git_ns.normalize_scope_id(b),
-        _cs_git_ns.normalize_scope_id(e),
+        _cs_git_ns.normalize_scope_id(b_low),
+        _cs_git_ns.normalize_scope_id(e_low),
     )
 
 
@@ -2213,6 +2228,7 @@ def _card_rel_and_effective_scope(
         if (
             _is_truthy_priv(meta.get("private"))
             or _is_truthy_priv(meta.get("is_private"))
+            or _is_truthy_priv(meta.get("local_private"))
             or card_vis_fm in ("private", "local_private", "internal")
             or str(meta.get("stream") or "").strip().lower() == "private"
         ):
@@ -2365,6 +2381,7 @@ def _compute_epic_effective_scope(
             ep_fm_is_lp = (
                 _is_truthy_priv(ep_fm.get("private"))
                 or _is_truthy_priv(ep_fm.get("is_private"))
+                or _is_truthy_priv(ep_fm.get("local_private"))
                 or ep_vis_fm in ("private", "local_private", "internal")
             )
             ep_fm_is_rp = ep_vis_fm == "repo_private"
@@ -2990,13 +3007,26 @@ def _collect_repo_events(
                 continue
             # Explicit message-level scope / visibility checks (enforced even when exclude_private=False)
             raw_msg_scope = str(msg.get("scope_id") or "").strip()
-            if raw_msg_scope and not eff_viewer.can_see(raw_msg_scope):
+            msg_scope_low = raw_msg_scope.lower() if raw_msg_scope else ""
+            if msg_scope_low and not eff_viewer.can_see(msg_scope_low):
                 continue
-            eff_msg_scope = _narrow_scope_monotonic(cs.SCOPE_PUBLIC, raw_msg_scope) if raw_msg_scope else cs.SCOPE_PUBLIC
+            eff_msg_scope = _narrow_scope_monotonic(cs.SCOPE_PUBLIC, msg_scope_low) if msg_scope_low else cs.SCOPE_PUBLIC
             msg_vis = str(msg.get("visibility") or "").strip().lower()
-            if msg_vis == "repo_private" and not eff_viewer.can_see(cs.SCOPE_REPO_PRIVATE):
-                continue
-            if (bool(msg.get("private", False)) or msg_vis in ("private", "local_private", "internal")) and not eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE):
+            if msg_vis == "repo_private":
+                eff_msg_scope = _narrow_scope_monotonic(eff_msg_scope, cs.SCOPE_REPO_PRIVATE)
+            elif cns_privacy._is_isolated_visibility(msg_vis):
+                eff_msg_scope = _narrow_scope_monotonic(eff_msg_scope, msg_vis)
+            elif msg_vis and msg_vis not in ("public", "private", "local_private", "internal"):
+                eff_msg_scope = _narrow_scope_monotonic(eff_msg_scope, cs.SCOPE_LOCAL_PRIVATE)
+            msg_is_lp = (
+                _is_truthy_priv(msg.get("private"))
+                or _is_truthy_priv(msg.get("is_private"))
+                or _is_truthy_priv(msg.get("local_private"))
+                or msg_vis in ("private", "local_private", "internal")
+            )
+            if msg_is_lp:
+                eff_msg_scope = _narrow_scope_monotonic(eff_msg_scope, cs.SCOPE_LOCAL_PRIVATE)
+            if not eff_viewer.can_see(eff_msg_scope):
                 continue
             # Out-of-scope epics (enforced even when exclude_private=False)
             if msg_epic:
@@ -3098,7 +3128,7 @@ def _collect_repo_events(
                         if _p_priv:
                             card_non_public = True
             msg_priv = (
-                bool(msg.get("private", False))
+                msg_is_lp
                 or msg_vis in ("private", "local_private", "internal", "repo_private")
                 or (bool(msg_epic) and msg_epic in private_epic_ids)
                 or card_non_public
@@ -5343,6 +5373,7 @@ def get_reflex_status(
                         ep_fm_is_lp = (
                             _is_truthy_priv(ep_fm.get("private"))
                             or _is_truthy_priv(ep_fm.get("is_private"))
+                            or _is_truthy_priv(ep_fm.get("local_private"))
                             or ep_vis_fm in ("private", "local_private", "internal")
                         )
                         ep_fm_is_rp = ep_vis_fm == "repo_private"
@@ -5465,6 +5496,7 @@ def get_reflex_status(
                     card_is_lp = (
                         _is_truthy_priv(meta.get("private"))
                         or _is_truthy_priv(meta.get("is_private"))
+                        or _is_truthy_priv(meta.get("local_private"))
                         or card_vis_fm in ("private", "local_private", "internal")
                         or str(meta.get("stream") or "").strip().lower() == "private"
                     )
@@ -5521,7 +5553,7 @@ def get_reflex_status(
                             or card_eff_scope != cs.SCOPE_PUBLIC
                             or cns_privacy.card_matches_private_policy(card_meta=meta, policy=policy, repo_root=root)
                             or (c_sc_val is not None and c_sc_val != "public")
-                            or (card_fm_scope and card_fm_scope != "public")
+                            or (card_fm_scope and card_fm_scope.lower() != "public")
                         )
                         if card_priv:
                             for c_tok in cids_both:
@@ -5624,7 +5656,23 @@ def get_reflex_status(
                         if not m_card_uid and m_ep and m_card:
                             m_card_uid = f"{m_ep}/{m_card}"
                         m_scope = str(msg.get("scope_id") or "").strip()
+                        m_scope_low = m_scope.lower() if m_scope else ""
                         m_vis = str(msg.get("visibility") or "").strip().lower()
+                        m_eff_scope = _narrow_scope_monotonic(cs.SCOPE_PUBLIC, m_scope_low) if m_scope_low else cs.SCOPE_PUBLIC
+                        if m_vis == "repo_private":
+                            m_eff_scope = _narrow_scope_monotonic(m_eff_scope, cs.SCOPE_REPO_PRIVATE)
+                        elif cns_privacy._is_isolated_visibility(m_vis):
+                            m_eff_scope = _narrow_scope_monotonic(m_eff_scope, m_vis)
+                        elif m_vis and m_vis not in ("public", "private", "local_private", "internal"):
+                            m_eff_scope = _narrow_scope_monotonic(m_eff_scope, cs.SCOPE_LOCAL_PRIVATE)
+                        m_is_lp = (
+                            _is_truthy_priv(msg.get("private"))
+                            or _is_truthy_priv(msg.get("is_private"))
+                            or _is_truthy_priv(msg.get("local_private"))
+                            or m_vis in ("private", "local_private", "internal")
+                        )
+                        if m_is_lp:
+                            m_eff_scope = _narrow_scope_monotonic(m_eff_scope, cs.SCOPE_LOCAL_PRIVATE)
                         m_ep_blocked = bool(
                             m_ep
                             and any(m_ep == p or m_ep.startswith(p + "/") for p in blocked_prefixes if p)
@@ -5645,20 +5693,19 @@ def get_reflex_status(
                             or (m_card and m_card in blocked_cids)
                         )
                         m_blocked = bool(
-                            (m_scope and not eff_viewer.can_see(m_scope))
+                            (m_scope_low and not eff_viewer.can_see(m_scope_low))
+                            or not eff_viewer.can_see(m_eff_scope)
                             or (m_vis == "repo_private" and not eff_viewer.can_see(cs.SCOPE_REPO_PRIVATE))
-                            or (
-                                (bool(msg.get("private", False)) or m_vis in ("private", "local_private", "internal"))
-                                and not can_see_lp
-                            )
+                            or (m_is_lp and not can_see_lp)
                             or m_ep_blocked
                             or m_card_blocked
                         )
                         m_priv = bool(
                             exclude_private
                             and (
-                                bool(msg.get("private", False))
+                                m_is_lp
                                 or m_vis in ("private", "local_private", "internal", "repo_private")
+                                or m_eff_scope != cs.SCOPE_PUBLIC
                                 or (m_ep and any(m_ep == p or m_ep.startswith(p + "/") for p in private_prefixes if p))
                                 or (
                                     m_card_uid
@@ -5722,9 +5769,19 @@ def get_reflex_status(
                 if not isinstance(entry, dict):
                     continue
                 ent_scope = str(entry.get("scope_id") or "").strip()
-                ent_priv = bool(entry.get("private", False))
+                ent_scope_low = ent_scope.lower() if ent_scope else ""
+                ent_eff_scope = _narrow_scope_monotonic(cs.SCOPE_PUBLIC, ent_scope_low) if ent_scope_low else cs.SCOPE_PUBLIC
+                ent_priv = (
+                    _is_truthy_priv(entry.get("private"))
+                    or _is_truthy_priv(entry.get("is_private"))
+                    or _is_truthy_priv(entry.get("local_private"))
+                )
+                if ent_priv:
+                    ent_eff_scope = _narrow_scope_monotonic(ent_eff_scope, cs.SCOPE_LOCAL_PRIVATE)
                 drop_entry = False
-                if ent_scope and not eff_viewer.can_see(ent_scope):
+                if (ent_scope_low and not eff_viewer.can_see(ent_scope_low)) or (
+                    ent_scope_low and not eff_viewer.can_see(ent_eff_scope)
+                ):
                     drop_entry = True
                 elif exclude_private and ent_priv:
                     drop_entry = True
