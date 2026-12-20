@@ -163,6 +163,95 @@ def _spi_read_text(
     return raw.decode("utf-8", errors=errors)
 
 
+def _non_posix_mount_scope_floor(
+    cs: Any,
+    csg: Any,
+    reg: Any,
+    root_res: Path,
+    resolved_p: Path,
+) -> str | None:
+    """Return clamped ``default_scope`` from any non-POSIX ``storage.mounts`` entry covering ``resolved_p``."""
+    try:
+        cfg = cs.StoreRegistry._lazy_load_repo_storage_config(root_res)
+    except Exception:
+        return csg._SCOPE_CONFLICT
+    storage_cfg = cfg.get("storage") if isinstance(cfg, Mapping) else None
+    raw_mounts = storage_cfg.get("mounts") if isinstance(storage_cfg, Mapping) else None
+    if not raw_mounts:
+        return None
+    if isinstance(raw_mounts, Mapping):
+        entries = [(str(mid), ms) for mid, ms in sorted(raw_mounts.items()) if isinstance(ms, Mapping)]
+    elif isinstance(raw_mounts, (list, tuple)):
+        entries = [
+            (str(ms.get("mount_id") or ms.get("id") or "").strip(), ms)
+            for ms in raw_mounts
+            if isinstance(ms, Mapping)
+        ]
+    else:
+        return None
+    floor: str | None = None
+    for mid, mspec in entries:
+        if not mid or mid == cs.DEFAULT_MOUNT:
+            continue
+        backend = str(mspec.get("backend") or "companion_git").strip()
+        if backend == cs.DEFAULT_BACKEND:
+            continue
+        try:
+            m_reg = reg.get_mount(mid) if reg.has_mount(mid) else None
+        except Exception:
+            return csg._SCOPE_CONFLICT
+        if m_reg is not None and bool(m_reg.provider.capabilities().posix_path_backed):
+            continue
+        raw_path = mspec.get("path")
+        if not (isinstance(raw_path, str) and raw_path.strip()):
+            raw_path = mspec.get("root")
+        if not (isinstance(raw_path, str) and raw_path.strip()):
+            continue
+        m_path = Path(raw_path.strip()).expanduser()
+        if not m_path.is_absolute():
+            m_path = root_res / m_path
+        try:
+            m_res = m_path.resolve()
+        except OSError:
+            return csg._SCOPE_CONFLICT
+        if resolved_p == m_res or resolved_p.is_relative_to(m_res):
+            m_scope_raw = m_reg.default_scope if m_reg is not None else mspec.get("default_scope")
+            if m_scope_raw is None or (isinstance(m_scope_raw, str) and not m_scope_raw.strip()):
+                m_scope = cs.SCOPE_REPO_PRIVATE
+            elif not isinstance(m_scope_raw, str):
+                return csg._SCOPE_CONFLICT
+            else:
+                ms_low = m_scope_raw.strip().lower()
+                m_scope = ms_low if cs.is_valid_scope_id(ms_low) else csg._SCOPE_CONFLICT
+            floor = m_scope if floor is None else csg._clamp_boundary_scope(floor, m_scope)
+    return floor
+
+
+def _enforce_non_posix_scope_clearance(
+    cs: Any,
+    csg: Any,
+    eff_viewer: Any,
+    mount_scope: str,
+    *,
+    ref: Any = None,
+) -> None:
+    """Raise ``ArtifactLockedError`` if ``eff_viewer`` lacks clearance for ``mount_scope``."""
+    if mount_scope == csg._SCOPE_CONFLICT:
+        raise cs.ArtifactLockedError(
+            "Artifact locked due to scope conflict under non-POSIX mount",
+            ref=ref,
+            scope_id=cs.SCOPE_LOCAL_PRIVATE,
+            reason="scope_conflict",
+        )
+    if not eff_viewer.can_see(mount_scope):
+        raise cs.ArtifactLockedError(
+            f"Artifact locked: viewer lacks clearance for non-POSIX mount scope {mount_scope!r}",
+            ref=ref,
+            scope_id=mount_scope,
+            reason="missing_scope_clearance",
+        )
+
+
 def _spi_read_posix_text(
     path: Path,
     *,
@@ -172,35 +261,101 @@ def _spi_read_posix_text(
     default_scope: str | None = None,
     errors: str = "strict",
 ) -> str:
-    """Read a verified POSIX file; root ``GitPlainStore`` at ``repo_root`` under non-POSIX stores."""
+    """Read a verified POSIX file; enforce mount scope clearance before POSIX fallback."""
     cs = _storage_spi()
-    resolved_p = Path(path).resolve()
-    root_res = Path(repo_root).expanduser().resolve() if repo_root is not None else None
-    if store is not None:
-        eff_store = store
-    elif root_res is not None:
-        eff_store = cs.StoreRegistry.for_repo(root_res).get_provider()
-    else:
-        eff_store = cs.StoreRegistry.for_repo(resolved_p.parent).get_provider()
-    if bool(eff_store.capabilities().posix_path_backed):
-        return _spi_read_text(
-            path,
-            repo_root=root_res,
-            store=eff_store,
-            viewer=viewer,
-            errors=errors,
-        )
     try:
         import cns_storage_git as _csg
     except ImportError:  # pragma: no cover - package-relative fallback
         from . import cns_storage_git as _csg  # type: ignore[no-redef]
-    if root_res is not None and resolved_p.is_relative_to(root_res):
-        if default_scope is not None:
-            posix_store = _csg.GitPlainStore(root_res, default_scope=default_scope)
-        elif root_res.name in (".cns", ".eos", ".cns-local", ".eos-local"):
-            posix_store = _csg.GitPlainStore(root_res, default_scope=cs.SCOPE_LOCAL_PRIVATE)
+    eff_viewer = viewer if viewer is not None else cs.ViewerContext.local_cli()
+    resolved_p = Path(path).resolve()
+    root_res = Path(repo_root).expanduser().resolve() if repo_root is not None else None
+    reg_root = root_res if root_res is not None else resolved_p.parent
+    eff_default_arg: str | None = None
+    if default_scope is not None:
+        ds_low = str(default_scope).strip().lower()
+        eff_default_arg = ds_low if cs.is_valid_scope_id(ds_low) else _csg._SCOPE_CONFLICT
+
+    mount_default_scope: str | None = None
+    resolved_ref: Any = None
+    if store is not None:
+        if bool(store.capabilities().posix_path_backed):
+            return _spi_read_text(
+                path,
+                repo_root=root_res,
+                store=store,
+                viewer=viewer,
+                errors=errors,
+            )
+        raw_ds = getattr(store, "default_scope", None)
+        if raw_ds is None:
+            raw_ds = getattr(store, "_default_scope", None)
+        if raw_ds is None:
+            mid = str(getattr(store, "mount_id", "") or "").strip()
+            if mid:
+                try:
+                    _reg = cs.StoreRegistry.for_repo(reg_root)
+                    if _reg.has_mount(mid):
+                        raw_ds = _reg.get_mount(mid).default_scope
+                except Exception:
+                    raw_ds = None
+        if raw_ds is None:
+            mount_default_scope = cs.SCOPE_LOCAL_PRIVATE
         else:
-            posix_store = _csg.GitPlainStore(root_res)
+            rds_low = str(raw_ds).strip().lower()
+            mount_default_scope = rds_low if cs.is_valid_scope_id(rds_low) else _csg._SCOPE_CONFLICT
+    else:
+        reg = cs.StoreRegistry.for_repo(reg_root)
+        cand = resolved_p if (root_res is not None and resolved_p.is_relative_to(root_res) and not Path(path).is_symlink()) else path
+        np_floor: str | None = None
+        if root_res is not None and resolved_p.is_relative_to(root_res):
+            np_floor = _non_posix_mount_scope_floor(cs, _csg, reg, root_res, resolved_p)
+            if np_floor is not None:
+                check_scope = (
+                    _csg._clamp_boundary_scope(np_floor, eff_default_arg)
+                    if eff_default_arg is not None
+                    else np_floor
+                )
+                _enforce_non_posix_scope_clearance(cs, _csg, eff_viewer, check_scope)
+        if (root_res is not None and resolved_p.is_relative_to(root_res)) or bool(
+            reg.get_provider().capabilities().posix_path_backed
+        ):
+            ref = reg.to_ref(cand, repo_root=reg_root, for_write=False)
+            eff_mount = reg.get_mount(ref.mount)
+            eff_store = eff_mount.provider
+            if bool(eff_store.capabilities().posix_path_backed):
+                return _spi_read_text(
+                    ref,
+                    repo_root=reg_root,
+                    store=eff_store,
+                    viewer=viewer,
+                    errors=errors,
+                )
+            resolved_ref = ref
+            rm_low = str(eff_mount.default_scope).strip().lower()
+            mount_default_scope = rm_low if cs.is_valid_scope_id(rm_low) else _csg._SCOPE_CONFLICT
+        else:
+            eff_mount = reg.get_mount()
+            rm_low = str(eff_mount.default_scope).strip().lower()
+            mount_default_scope = rm_low if cs.is_valid_scope_id(rm_low) else _csg._SCOPE_CONFLICT
+        if np_floor is not None:
+            mount_default_scope = (
+                _csg._clamp_boundary_scope(mount_default_scope, np_floor)
+                if mount_default_scope is not None
+                else np_floor
+            )
+
+    eff_scope = mount_default_scope if mount_default_scope is not None else cs.SCOPE_LOCAL_PRIVATE
+    if eff_default_arg is not None:
+        eff_scope = _csg._clamp_boundary_scope(eff_scope, eff_default_arg)
+    _enforce_non_posix_scope_clearance(cs, _csg, eff_viewer, eff_scope, ref=resolved_ref)
+
+    if root_res is not None and resolved_p.is_relative_to(root_res):
+        if root_res.name in (".cns", ".eos", ".cns-local", ".eos-local"):
+            fb_scope = eff_scope if _csg._is_isolated_scope(eff_scope) else cs.SCOPE_LOCAL_PRIVATE
+            posix_store = _csg.GitPlainStore(root_res, default_scope=fb_scope)
+        else:
+            posix_store = _csg.GitPlainStore(root_res, default_scope=eff_scope)
         return _spi_read_text(
             resolved_p,
             repo_root=root_res,
@@ -208,8 +363,8 @@ def _spi_read_posix_text(
             viewer=viewer,
             errors=errors,
         )
-    eff_scope = default_scope if default_scope is not None else cs.SCOPE_LOCAL_PRIVATE
-    posix_store = _csg.GitPlainStore(resolved_p.parent, default_scope=eff_scope)
+    fb_scope = eff_scope if _csg._is_isolated_scope(eff_scope) else cs.SCOPE_LOCAL_PRIVATE
+    posix_store = _csg.GitPlainStore(resolved_p.parent, default_scope=fb_scope)
     return _spi_read_text(
         resolved_p,
         repo_root=resolved_p.parent,
@@ -7881,12 +8036,17 @@ def _load_merged_sidecar_scope_map(
         else:
             raw_entries = decoded
         for k, v in raw_entries.items():
-            if not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip():
+            if not isinstance(k, str) or not k.strip() or "\x00" in k:
                 return {}, False
             clean_k = k.replace("\\", "/").strip("/")
-            if not clean_k:
+            if not clean_k or any(seg in ("", ".", "..") for seg in clean_k.split("/")):
                 return {}, False
-            norm_v = cs_git_mod.normalize_scope_id(v)
+            if not isinstance(v, str) or not v.strip():
+                return {}, False
+            v_low = v.strip().lower()
+            if not cs_mod.is_valid_scope_id(v_low):
+                return {}, False
+            norm_v = v_low
             prev = merged.get(clean_k)
             merged[clean_k] = (
                 cs_git_mod._clamp_boundary_scope(prev, norm_v) if prev is not None else norm_v

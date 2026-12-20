@@ -530,22 +530,28 @@ def _is_meta_private(meta: Mapping[str, Any]) -> bool:
     return vis in ("private", "local_private", "internal")
 
 
+def _load_storage_scope_helpers() -> tuple[Any, Any]:
+    try:
+        import cns_storage as _cs
+        import cns_storage_git as _cs_git
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_storage as _cs  # type: ignore[no-redef]
+        from . import cns_storage_git as _cs_git  # type: ignore[no-redef]
+    return _cs, _cs_git
+
+
 def _narrow_scope_monotonic(base_scope: str, extra_scope: str | None) -> str:
-    """Monotonically narrow ``base_scope`` with ``extra_scope`` (never widen)."""
-    b = str(base_scope or "public").strip() or "public"
-    e = str(extra_scope or "").strip()
-    if not e or e == b:
-        return b
-    rank = {"public": 0, "repo_private": 1, "local_private": 2}
-    b_iso = b not in rank
-    e_iso = e not in rank
-    if e_iso and not b_iso:
-        return e
-    if b_iso and not e_iso:
-        return b
-    if not b_iso and not e_iso:
-        return e if rank[e] > rank[b] else b
-    return e
+    """Monotonically narrow ``base_scope`` with ``extra_scope``, preserving ``_SCOPE_CONFLICT``."""
+    _cs, _cs_git = _load_storage_scope_helpers()
+    b_raw = str(base_scope or "public").strip().lower() or "public"
+    e_raw = str(extra_scope or "").strip().lower()
+    if not e_raw:
+        return (
+            b_raw
+            if (b_raw == _cs_git._SCOPE_CONFLICT or _cs.is_valid_scope_id(b_raw))
+            else _cs_git._SCOPE_CONFLICT
+        )
+    return _cs_git._clamp_boundary_scope(b_raw, e_raw)
 
 
 def _load_sidecar_scope_map_fast(root: Path) -> tuple[bool, dict[str, str], str | None]:
@@ -580,16 +586,22 @@ def _load_sidecar_scope_map_fast(root: Path) -> tuple[bool, dict[str, str], str 
             raw_entries = decoded["scopes"]
         else:
             raw_entries = decoded
+        _cs, _cs_git = _load_storage_scope_helpers()
         for k, v in raw_entries.items():
-            if not isinstance(k, str) or not k.strip():
+            if not isinstance(k, str) or not k.strip() or "\x00" in k:
                 return False, {}, f"Invalid key in scope sidecar {dname}/storage_scopes_default.json"
-            val = str(v or "").strip()
-            if not val:
-                return False, {}, f"Invalid scope value in scope sidecar {dname}/storage_scopes_default.json"
             norm_k = k.replace("\\", "/").strip("/")
-            if norm_k:
-                prev = merged.get(norm_k)
-                merged[norm_k] = _narrow_scope_monotonic(prev, val) if prev else val
+            if not norm_k or any(seg in ("", ".", "..") for seg in norm_k.split("/")):
+                return False, {}, f"Invalid key in scope sidecar {dname}/storage_scopes_default.json"
+            if not isinstance(v, str) or not v.strip():
+                return False, {}, f"Invalid scope value in scope sidecar {dname}/storage_scopes_default.json"
+            v_low = v.strip().lower()
+            if not _cs.is_valid_scope_id(v_low):
+                return False, {}, f"Invalid scope value in scope sidecar {dname}/storage_scopes_default.json"
+            prev = merged.get(norm_k)
+            merged[norm_k] = (
+                _cs_git._clamp_boundary_scope(prev, v_low) if prev is not None else v_low
+            )
     return True, merged, None
 
 

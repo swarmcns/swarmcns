@@ -797,14 +797,17 @@ def _load_sidecar_scope_map_fail_closed(root: Path) -> tuple[dict[str, str], boo
             else:
                 raw_map = decoded
             for k, v in raw_map.items():
-                if not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip():
+                if not isinstance(k, str) or not k.strip() or "\x00" in k:
                     return {}, False
                 clean_k = k.replace("\\", "/").strip("/")
-                if not clean_k:
+                if not clean_k or any(seg in ("", ".", "..") for seg in clean_k.split("/")):
                     return {}, False
-                norm_v = cns_storage.normalize_scope_id(v)
-                if not cns_storage.is_valid_scope_id(norm_v):
+                if not isinstance(v, str) or not v.strip():
                     return {}, False
+                v_low = v.strip().lower()
+                if not cns_storage.is_valid_scope_id(v_low):
+                    return {}, False
+                norm_v = v_low
                 prev = merged.get(clean_k)
                 if prev is None:
                     merged[clean_k] = norm_v
