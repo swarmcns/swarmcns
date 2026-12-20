@@ -138,11 +138,11 @@ def test_r39_1_mixed_case_scope_id_decision_claim_and_card(tmp_path: Path) -> No
         assert tok not in snap_cli, tok
         assert tok in snap_vault, tok
 
-    # Mixed-case card scope_id is also blocked from public_only & local_cli in coverage/snapshot.
-    # (Note: GitPlainStore currently normalizes raw frontmatter 'Mount:Vault' -> 'local_private'
-    # before knowledge.py runs; tracked separately as a follow-on outside P1-R39-1.)
+    # Mixed-case card scope_id is blocked from public_only & local_cli and visible to v_vault.
     for blob in (cov_pub, cov_cli, snap_pub, snap_cli):
         assert "C-MIXED-077" not in blob
+    assert "C-MIXED-077" in cov_vault
+    assert "C-MIXED-077" in snap_vault
 
 
 def test_r39_1_sidecar_lookup_strict_segment_validation() -> None:
@@ -283,9 +283,7 @@ def test_r39_1_card_mixed_case_meta_vs_attr_scope_id(tmp_path: Path, monkeypatch
     orig_load_cards = knowledge.epic_mod.load_cards
 
     def _wrapped_load_cards(*args, **kwargs):
-        # Bypass GitPlainStore's viewer gate to directly test knowledge.py's mixed-case meta vs attr comparison.
-        kwargs_no_viewer = {k: v for k, v in kwargs.items() if k != "viewer"}
-        cards, errs = orig_load_cards(*args, **kwargs_no_viewer)
+        cards, errs = orig_load_cards(*args, **kwargs)
         for c in cards.values():
             if c.id == "C-ATTR-MIXED":
                 c.scope_id = "mount:vault"

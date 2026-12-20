@@ -402,7 +402,7 @@ def _infer_front_matter_scope(rel_posix: str, data: bytes) -> ScopeId | None:
         if key_norm == "scope_id":
             low = val_norm.lower()
             if val_norm and low not in ("null", "none", "~"):
-                norm_sc = normalize_scope_id(val_norm)
+                norm_sc = normalize_scope_id(low)
                 if explicit_scope is None:
                     explicit_scope = norm_sc
                 elif explicit_scope != norm_sc:

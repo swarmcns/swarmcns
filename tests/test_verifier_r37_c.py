@@ -297,7 +297,7 @@ def test_orchestration_snapshot_fails_closed_on_symlinked_epic_md_and_corrupt_si
     assert "leaked_symlink_team" not in json.dumps(orch)
     assert "EPIC_040_SYM" not in json.dumps(orch)
 
-    # Corrupt sidecar JSON fails closed for non-local_private viewers.
+    # Corrupt sidecar JSON fails closed to _SCOPE_CONFLICT for ALL viewers (including local_cli).
     repo2 = tmp_path / "corrupt_repo"
     ep2 = repo2 / "specs" / "EPIC_041_PUB"
     _write(
@@ -305,11 +305,9 @@ def test_orchestration_snapshot_fails_closed_on_symlinked_epic_md_and_corrupt_si
         "---\nid: EPIC_041_PUB\ntitle: Pub\nstatus: active\nteam: hidden_on_corrupt_team\n---\n",
     )
     _write(repo2 / ".cns-local" / "storage_scopes_default.json", "{not valid json")
-    for viewer in (cs.ViewerContext.public_only(), _v_vault()):
+    for viewer in (cs.ViewerContext.public_only(), _v_vault(), cs.ViewerContext.local_cli()):
         orch2 = cns_site._collect_orchestration_snapshot(repo2, viewer=viewer)
         assert "hidden_on_corrupt_team" not in json.dumps(orch2)
-    orch2_cli = cns_site._collect_orchestration_snapshot(repo2, viewer=cs.ViewerContext.local_cli())
-    assert "hidden_on_corrupt_team" in json.dumps(orch2_cli)
 
 
 def _make_reflex_policy_repo(base: Path) -> Path:
