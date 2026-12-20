@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import fnmatch
 import hashlib
 import json
 import os
@@ -145,6 +146,16 @@ _STREAM_CONFIG_CANDIDATES: tuple[str, ...] = (
     ".cns-local/eos_local_streams.yaml",
     ".eos-local/cns_local_streams.yaml",
     ".eos-local/eos_local_streams.yaml",
+)
+
+_POLICY_CONFIG_CANDIDATES: tuple[str, ...] = (
+    "cns/cns_repo_config.yaml",
+    "eos/cns_repo_config.yaml",
+    "eos/eos_repo_config.yaml",
+    "framework/cns_repo_config.yaml",
+    "cns_repo_config.yaml",
+    ".cns-local/privacy_policy.yaml",
+    ".eos-local/privacy_policy.yaml",
 )
 
 _SCOPE_SIDECAR_NAME_RE = re.compile(r"^storage_(?:scopes|idem)_[a-z0-9][a-z0-9._-]*\.json$")
@@ -351,6 +362,120 @@ def _strip_yaml_scalar(raw_val: str) -> str:
     return val.strip()
 
 
+def _parse_inline_yaml_tags(raw_val: str) -> list[str]:
+    """Parse inline YAML tags (flow list ``[a, b]``, comma-separated, or scalar) without PyYAML."""
+    val = raw_val.strip()
+    if not val or val.startswith("#"):
+        return []
+    # Strip trailing inline comment outside quotes/brackets.
+    in_quote: str | None = None
+    in_bracket = 0
+    for idx, ch in enumerate(val):
+        if in_quote:
+            if ch == in_quote and (idx == 0 or val[idx - 1] != "\\"):
+                in_quote = None
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+        elif ch == "[":
+            in_bracket += 1
+        elif ch == "]" and in_bracket > 0:
+            in_bracket -= 1
+        elif ch == "#" and in_bracket == 0 and idx > 0 and val[idx - 1].isspace():
+            val = val[:idx].rstrip()
+            break
+    if not val:
+        return []
+    if val.lower() in ("null", "none", "~", "[]"):
+        return []
+    if val.startswith("[") and val.endswith("]"):
+        inner = val[1:-1].strip()
+        if not inner:
+            return []
+        items: list[str] = []
+        buf: list[str] = []
+        q: str | None = None
+        for idx, ch in enumerate(inner):
+            if q:
+                buf.append(ch)
+                if ch == q and (idx == 0 or inner[idx - 1] != "\\"):
+                    q = None
+                continue
+            if ch in ("'", '"'):
+                q = ch
+                buf.append(ch)
+            elif ch == ",":
+                tok = _strip_yaml_scalar("".join(buf)).lower()
+                if tok and tok not in ("null", "none", "~"):
+                    items.append(tok)
+                buf = []
+            else:
+                buf.append(ch)
+        if buf:
+            tok = _strip_yaml_scalar("".join(buf)).lower()
+            if tok and tok not in ("null", "none", "~"):
+                items.append(tok)
+        return items
+    stripped = _strip_yaml_scalar(val)
+    if not stripped or stripped.lower() in ("null", "none", "~"):
+        return []
+    if val[0] in ("'", '"'):
+        return [t.strip().lower() for t in stripped.split(",") if t.strip()]
+    return [t.strip().lower() for t in stripped.split(",") if t.strip()]
+
+
+def _extract_front_matter_tags(rel_posix: str, data: bytes) -> tuple[str, ...]:
+    """Extract normalized YAML front-matter ``tags`` from Markdown without importing PyYAML."""
+    if not rel_posix.lower().endswith((".md", ".markdown")):
+        return ()
+    head = data[:8192]
+    if head.startswith(b"\xef\xbb\xbf"):
+        head = head[3:]
+    if not (head.startswith(b"---\n") or head.startswith(b"---\r\n")):
+        return ()
+    try:
+        text = head.decode("utf-8", errors="ignore")
+    except Exception:
+        return ()
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return ()
+
+    tags: list[str] = []
+    seen: set[str] = set()
+    in_tags_list = False
+    for line in lines[1:]:
+        stripped = line.strip()
+        if stripped == "---":
+            break
+        if in_tags_list:
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped.startswith("- ") or stripped == "-" or stripped.startswith("-\t"):
+                item_raw = stripped[1:].strip()
+                item = _strip_yaml_scalar(item_raw).lower()
+                if item and item not in ("null", "none", "~") and item not in seen:
+                    seen.add(item)
+                    tags.append(item)
+                continue
+            in_tags_list = False
+        if not stripped or stripped.startswith("#") or line[0].isspace():
+            continue
+        if ":" not in line:
+            continue
+        key, raw_val = line.split(":", 1)
+        if key.strip().lower() == "tags":
+            val_s = raw_val.strip()
+            if not val_s or val_s.startswith("#"):
+                in_tags_list = True
+            else:
+                for t in _parse_inline_yaml_tags(val_s):
+                    if t and t not in seen:
+                        seen.add(t)
+                        tags.append(t)
+    return tuple(tags)
+
+
 def _infer_front_matter_scope(rel_posix: str, data: bytes) -> ScopeId | None:
     """Inspect full bounded YAML front-matter header without importing PyYAML.
 
@@ -438,6 +563,8 @@ def _infer_front_matter_scope(rel_posix: str, data: bytes) -> ScopeId | None:
                 vis_isolated_scope is not None and vis_isolated_scope != explicit_scope
             ):
                 return SCOPE_LOCAL_PRIVATE
+            if saw_local_private:
+                return _SCOPE_CONFLICT
             return explicit_scope
         if saw_local_private:
             return SCOPE_LOCAL_PRIVATE
@@ -447,6 +574,8 @@ def _infer_front_matter_scope(rel_posix: str, data: bytes) -> ScopeId | None:
             return SCOPE_REPO_PRIVATE
         return explicit_scope
     if saw_local_private:
+        if vis_isolated_scope is not None and not vis_isolated_conflict:
+            return _SCOPE_CONFLICT
         return SCOPE_LOCAL_PRIVATE
     if vis_isolated_scope is not None:
         return vis_isolated_scope
@@ -527,6 +656,15 @@ class GitPlainStore:
             dict.fromkeys(os.path.dirname(full) or self._repo_root_str for _, full in self._stream_cfg_strs)
         )
         self._stream_dir_cache: tuple[tuple[tuple[int, int, int] | None, ...], tuple[tuple[str, str], ...]] | None = None
+        self._policy_cfg_strs: tuple[tuple[str, str], ...] = tuple(
+            (rel, os.path.join(self._repo_root_str, rel))
+            for rel in _POLICY_CONFIG_CANDIDATES
+        )
+        self._policy_parent_dirs: tuple[str, ...] = tuple(
+            dict.fromkeys(os.path.dirname(full) or self._repo_root_str for _, full in self._policy_cfg_strs)
+        )
+        self._policy_dir_cache: tuple[tuple[tuple[int, int, int] | None, ...], tuple[tuple[str, str], ...]] | None = None
+        self._policy_tags_cache: tuple[tuple[Any, ...], tuple[str, ...], tuple[str, ...], frozenset[str], bool] | None = None
         self._sidecar_raw_rel: str = f".cns-local/storage_scopes_{self._mount_id}.json"
         self._sidecar_cns_rel: str = self._sidecar_raw_rel
         self._sidecar_eos_rel: str = f".eos-local/storage_scopes_{self._mount_id}.json"
@@ -545,7 +683,7 @@ class GitPlainStore:
         self._scope_map_cns_raw: dict[str, ScopeId] = {}
         self._scope_map_cns_conflicts: dict[str, list[tuple[str, ScopeId]]] = {}
         self._scope_cache_sig: tuple[tuple[int, int, int] | None, tuple[int, int, int] | None] | None = None
-        self._epic_scope_cache: dict[str, tuple[tuple[int, int, int] | None, str | None]] = {}
+        self._epic_scope_cache: dict[str, tuple[tuple[int, int, int] | None, str | None, tuple[str, ...]]] = {}
         self._stream_scope_cache: tuple[tuple[Any, ...], tuple[tuple[str, str], ...], bool] | None = None
         self._idempotency_map: dict[tuple[str, str, str], AppendResult] = {}
         self._idem_cache_sig: tuple[Path, int, int, int] | None = None
@@ -906,36 +1044,163 @@ class GitPlainStore:
             return SCOPE_LOCAL_PRIVATE
         return candidate
 
-    def _read_epic_fm_scope_cached(self, epic_rel: str) -> tuple[bool, ScopeId | None]:
-        """Return ``(found_epic_file, inferred_scope)`` with stat-validated caching."""
+    def _load_force_private_tags_policy(self) -> tuple[tuple[str, ...], tuple[str, ...], frozenset[str], bool]:
+        """Lazily load ``force_private_tags`` policy with stat-validated caching.
+
+        Returns ``(force_tags, hard_tags, repo_private_allowed, fail_closed)``.
+        Performs zero ``cns_privacy``/``yaml`` imports when no policy config files
+        exist in ``self._repo_root``.
+        """
+        dir_sigs_list: list[tuple[int, int, int] | None] = []
+        for parent_dir in self._policy_parent_dirs:
+            try:
+                st_d = os.lstat(parent_dir)
+            except OSError:
+                dir_sigs_list.append(None)
+                continue
+            if stat.S_ISLNK(st_d.st_mode):
+                dir_sigs_list.append((-1, int(st_d.st_ino), int(st_d.st_mtime_ns)))
+            else:
+                dir_sigs_list.append((int(st_d.st_ino), int(st_d.st_mtime_ns), int(st_d.st_size)))
+        dir_sigs = tuple(dir_sigs_list)
+
+        dir_cached = self._policy_dir_cache
+        if dir_cached is not None and dir_cached[0] == dir_sigs:
+            present_candidates = dir_cached[1]
+        else:
+            found_cands: list[tuple[str, str]] = []
+            for rel, full_str in self._policy_cfg_strs:
+                try:
+                    os.lstat(full_str)
+                except OSError:
+                    continue
+                found_cands.append((rel, full_str))
+            present_candidates = tuple(found_cands)
+            self._policy_dir_cache = (dir_sigs, present_candidates)
+
+        if not present_candidates:
+            self._policy_tags_cache = ((), (), (), frozenset(), False)
+            return (), (), frozenset(), False
+
+        sig_parts: list[Any] = []
+        for rel, full_str in present_candidates:
+            try:
+                st = os.lstat(full_str)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                sig_parts.append((rel, "symlink"))
+            else:
+                sig_parts.append((rel, int(st.st_ino), int(st.st_mtime_ns), int(st.st_size)))
+        if not sig_parts:
+            self._policy_dir_cache = None
+            self._policy_tags_cache = ((), (), (), frozenset(), False)
+            return (), (), frozenset(), False
+        sig = tuple(sig_parts)
+        cached = self._policy_tags_cache
+        if cached is not None and cached[0] == sig:
+            return cached[1], cached[2], cached[3], cached[4]
+
+        try:
+            if __package__:
+                from . import cns_privacy as _cns_priv
+            else:
+                import cns_privacy as _cns_priv  # type: ignore[no-redef]
+            policy = _cns_priv.load_privacy_policy(self._repo_root)
+        except Exception:  # noqa: BLE001 — fail closed on corrupt/symlinked privacy configs
+            self._policy_tags_cache = (sig, (), (), frozenset(), True)
+            return (), (), frozenset(), True
+
+        force_tags = tuple(
+            dict.fromkeys(
+                [
+                    *[str(t).strip().lower() for t in (policy.get("force_private_tags") or []) if str(t).strip()],
+                    *[str(t).strip().lower() for t in (policy.get("builtin_force_private_tags") or []) if str(t).strip()],
+                ]
+            )
+        )
+        hard_tags = tuple(
+            dict.fromkeys(
+                [
+                    *[str(t).strip().lower() for t in (policy.get("hard_floor_tags") or []) if str(t).strip()],
+                    *[str(t).strip().lower() for t in getattr(_cns_priv, "_LOCAL_PRIVATE_ONLY_CATEGORIES", ())],
+                ]
+            )
+        )
+        posture = str(policy.get("repo_posture") or "private_may_publish").strip().lower()
+        posture_source = str(policy.get("repo_posture_source") or "default").strip().lower()
+        explicit_team_or_local = posture in ("private_team", "local_only") and posture_source in (
+            "cns_repo_config",
+            "local_privacy_policy",
+            "policy",
+            "pin",
+        )
+        repo_priv_allowed = (
+            frozenset(str(t).strip().lower() for t in getattr(_cns_priv, "_REPO_PRIVATE_TEAM_CATEGORIES", ()))
+            if explicit_team_or_local
+            else frozenset()
+        )
+        self._policy_tags_cache = (sig, force_tags, hard_tags, repo_priv_allowed, False)
+        return force_tags, hard_tags, repo_priv_allowed, False
+
+    def _tags_trigger_local_private(self, tags: tuple[str, ...], scope_id: str) -> bool:
+        """Apply deferred policy-only ``force_private_tags`` narrowing ONLY on ``public``/``repo_private``."""
+        if not tags or scope_id not in (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE):
+            return False
+        force_tags, hard_tags, repo_priv_allowed, fail_closed = self._load_force_private_tags_policy()
+        if fail_closed:
+            return True
+        if not force_tags and not hard_tags:
+            return False
+        for t_low in tags:
+            if any(fnmatch.fnmatchcase(t_low, ht) for ht in hard_tags):
+                return True
+            if t_low in repo_priv_allowed:
+                continue
+            for pat in force_tags:
+                if fnmatch.fnmatchcase(t_low, pat):
+                    return True
+        return False
+
+    def _apply_force_private_tags_policy(self, rel_posix: str, data: bytes | None, scope_id: str) -> str:
+        """Narrow ``public``/``repo_private`` Markdown files matching ``force_private_tags`` to ``local_private``."""
+        if data is None or scope_id not in (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE):
+            return scope_id
+        tags = _extract_front_matter_tags(rel_posix, data)
+        if self._tags_trigger_local_private(tags, scope_id):
+            return SCOPE_LOCAL_PRIVATE
+        return scope_id
+
+    def _read_epic_fm_scope_cached(self, epic_rel: str) -> tuple[bool, ScopeId | None, tuple[str, ...]]:
+        """Return ``(found_epic_file, inferred_scope, fm_tags)`` with stat-validated caching."""
         cand_str = os.path.join(self._repo_root_str, epic_rel)
         try:
             st_l = os.lstat(cand_str)
         except OSError:
             self._epic_scope_cache.pop(epic_rel, None)
-            return False, None
+            return False, None, ()
         if stat.S_ISLNK(st_l.st_mode):
             self._epic_scope_cache.pop(epic_rel, None)
-            return True, SCOPE_LOCAL_PRIVATE
+            return True, SCOPE_LOCAL_PRIVATE, ()
         if not stat.S_ISREG(st_l.st_mode):
             self._epic_scope_cache.pop(epic_rel, None)
-            return False, None
+            return False, None, ()
         sig = (int(st_l.st_ino), int(st_l.st_mtime_ns), int(st_l.st_size))
         cached = self._epic_scope_cache.get(epic_rel)
         if cached is not None and cached[0] == sig:
-            return True, cached[1]
+            return True, cached[1], cached[2]
         try:
             epic_path = _check_confined_lexical_path(self._repo_root, Path(epic_rel))
         except PathEscapeError:
             self._epic_scope_cache.pop(epic_rel, None)
-            return True, SCOPE_LOCAL_PRIVATE
+            return True, SCOPE_LOCAL_PRIVATE, ()
         try:
             flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
             fd = os.open(str(epic_path), flags)
             try:
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode):
-                    return False, None
+                    return False, None, ()
                 raw_epic = os.read(fd, 8192)
                 post_sig = (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
             finally:
@@ -943,14 +1208,15 @@ class GitPlainStore:
         except OSError as exc:
             if getattr(exc, "errno", None) == errno.ELOOP:
                 self._epic_scope_cache.pop(epic_rel, None)
-                return True, SCOPE_LOCAL_PRIVATE
-            return False, None
+                return True, SCOPE_LOCAL_PRIVATE, ()
+            return False, None, ()
         epic_fm = _infer_front_matter_scope(epic_rel, raw_epic)
         resolved = self._apply_mount_scope_floor(epic_fm) if epic_fm is not None else None
+        ep_tags = _extract_front_matter_tags(epic_rel, raw_epic)
         if len(self._epic_scope_cache) >= 512:
             self._epic_scope_cache.clear()
-        self._epic_scope_cache[epic_rel] = (post_sig, resolved)
-        return True, resolved
+        self._epic_scope_cache[epic_rel] = (post_sig, resolved, ep_tags)
+        return True, resolved, ep_tags
 
     def _infer_parent_epic_scope(
         self,
@@ -990,16 +1256,19 @@ class GitPlainStore:
             anc_rel = "/".join(anc_parts)
             found_any = False
             epic_scope: str | None = None
+            pending_tags: list[tuple[str, ...]] = []
             for meta_dir in ("_cns", "_eos"):
                 epic_rel = f"{anc_rel}/{meta_dir}/EPIC.md" if anc_rel else f"{meta_dir}/EPIC.md"
                 if exclude_self and epic_rel == norm:
                     continue
                 if not (skip_self_fm and epic_rel == norm):
-                    found, fm_sc = self._read_epic_fm_scope_cached(epic_rel)
+                    found, fm_sc, ep_tags = self._read_epic_fm_scope_cached(epic_rel)
                     if found:
                         found_any = True
                         if fm_sc is not None:
                             epic_scope = fm_sc if epic_scope is None else _clamp_boundary_scope(epic_scope, fm_sc)
+                        if ep_tags:
+                            pending_tags.append(ep_tags)
                 if eff_scope_map:
                     sc_ov = eff_scope_map.get(epic_rel)
                     if sc_ov is not None:
@@ -1027,9 +1296,25 @@ class GitPlainStore:
                         )
                         epic_scope = ov_floor if epic_scope is None else _clamp_boundary_scope(epic_scope, ov_floor)
             if found_any:
+                if pending_tags:
+                    base_for_tags = (
+                        epic_scope
+                        if epic_scope is not None
+                        else self._apply_mount_scope_floor(
+                            _default_scope_for_rel(anc_rel or "EPIC.md", self._default_scope)
+                        )
+                    )
+                    anc_stream = self._infer_stream_scope(anc_rel or norm)
+                    if anc_stream is not None:
+                        base_for_tags = _clamp_boundary_scope(base_for_tags, anc_stream)
+                    if base_for_tags in (SCOPE_PUBLIC, SCOPE_REPO_PRIVATE):
+                        for ep_tags in pending_tags:
+                            if self._tags_trigger_local_private(ep_tags, base_for_tags):
+                                epic_scope = SCOPE_LOCAL_PRIVATE
+                                break
                 return epic_scope
         if self._repo_root.name in ("_cns", "_eos") and not (exclude_self and norm == "EPIC.md"):
-            found, fm_sc = self._read_epic_fm_scope_cached("EPIC.md")
+            found, fm_sc, ep_tags = self._read_epic_fm_scope_cached("EPIC.md")
             sc_ov = eff_scope_map.get("EPIC.md") if eff_scope_map else None
             epic_scope = fm_sc
             if sc_ov is not None:
@@ -1038,6 +1323,16 @@ class GitPlainStore:
                 )
                 epic_scope = ov_floor if epic_scope is None else _clamp_boundary_scope(epic_scope, ov_floor)
             if found or sc_ov is not None:
+                if ep_tags:
+                    base_for_tags = (
+                        epic_scope
+                        if epic_scope is not None
+                        else self._apply_mount_scope_floor(
+                            _default_scope_for_rel("EPIC.md", self._default_scope)
+                        )
+                    )
+                    if self._tags_trigger_local_private(ep_tags, base_for_tags):
+                        epic_scope = SCOPE_LOCAL_PRIVATE
                 return epic_scope
         return None
 
@@ -1201,6 +1496,7 @@ class GitPlainStore:
             if fm_scope is not None:
                 fm_scope = self._apply_mount_scope_floor(fm_scope)
                 eff = _clamp_boundary_scope(eff, fm_scope)
+            eff = self._apply_force_private_tags_policy(logical_key, data, eff)
         return eff
 
     def _record_scope_locked(self, logical_key: str, scope_id: ScopeId, payload: bytes) -> None:
@@ -1349,6 +1645,7 @@ class GitPlainStore:
                     epic_floor = self._infer_parent_epic_scope(rel_posix, scope_map=scope_map_local)
                     if epic_floor is not None:
                         scope_id = _clamp_boundary_scope(scope_id, epic_floor)
+                    scope_id = self._apply_force_private_tags_policy(rel_posix, scope_head, scope_id)
                 else:
                     scope_id = self._native_scope_for_rel(rel_posix, scope_head, scope_map=scope_map_local)
             if scope_id == _SCOPE_CONFLICT:
@@ -1388,7 +1685,7 @@ class GitPlainStore:
                 epic_floor = self._infer_parent_epic_scope(ref.logical_key, scope_map=scope_map_res)
                 if epic_floor is not None:
                     scope_id = _clamp_boundary_scope(scope_id, epic_floor)
-                return scope_id
+                return self._apply_force_private_tags_policy(ref.logical_key, data, scope_id)
             return self._native_scope_for_rel(ref.logical_key, data, scope_map=scope_map_res)
 
     def _read_internal(

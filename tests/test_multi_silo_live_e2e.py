@@ -190,6 +190,11 @@ def _epic_md(epic_id: str, title: str, *, extra_fm: dict[str, Any] | None = None
         "id": epic_id,
         "title": title,
         "status": "active",
+        "scope": f"Multi-silo verification scope for {epic_id}.",
+        "supersedes": [],
+        "superseded_by": [],
+        "tracked_by": ["_cns/STATE.md"],
+        "open_items": [],
         "created": "2026-12-19",
     }
     if extra_fm:
@@ -216,8 +221,7 @@ def _card_md(
         "lane": "core",
         "gate": None,
         "status": status,
-        "priority": "P1",
-        "size": "XS",
+        "priority": 1,
         "review_status": "reviewed",
         "created_by": "multisilo-seed",
         "owner": None,
@@ -246,7 +250,13 @@ def _card_md(
         + "## Scope\n\n"
         + f"Multi-silo verification item {body_token}.\n\n"
         + "## Acceptance\n\n"
-        + f"Verified token {body_token} stays strictly within its assigned silo.\n"
+        + f"Verified token {body_token} stays strictly within its assigned silo.\n\n"
+        + "## Key facts\n\n"
+        + f"- Synthetic canary token: {body_token}\n\n"
+        + "## History\n\n"
+        + "- 2026-12-19: Seeded by multi-silo live E2E fixture.\n\n"
+        + "## Remaining\n\n"
+        + "- Verify cross-silo isolation.\n"
     )
 
 
@@ -255,8 +265,13 @@ def _decisions_md(dec_id: str, title: str, token: str) -> str:
         f"# Decisions\n\n"
         f"## {dec_id} — {title}\n\n"
         f"- **Status:** accepted\n"
-        f"- **Date:** 2026-12-19\n"
-        f"- **Summary:** Decision payload containing {token}.\n"
+        f"- **Date/Time (ET):** 2026-12-19 10:00 ET\n"
+        f"- **By:** multisilo-seed\n"
+        f"- **Decision:** Accept policy {token}\n"
+        f"- **Verbatim:** \"Approved for multi-silo verification ({token}).\"\n"
+        f"- **Rationale:** Decision payload containing {token}.\n"
+        f"- **Supersedes:** none\n"
+        f"- **Source:** multi-silo-e2e\n"
     )
 
 
@@ -482,13 +497,20 @@ def multi_silo_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str,
         _card_md("P2-CRM", "Public Path CRM Contact", TOK_LP_CRM, tags=["crm"]),
     )
 
+    iso_env = _isolated_env(tmp_path)
+    render_proc = _run_cli(repo, iso_env, "render", "--epic", "specs/EPIC_001_PUB")
+    assert render_proc.returncode == 0, f"render failed: {render_proc.stdout}\n{render_proc.stderr}"
+
+    # Leave P2-CRM.md untracked on disk at the public path so PRIV-04 / doctor stays clean
+    # while every surface still tests force_private_tags narrowing on a non-private path.
     _git(
         repo,
         "add",
         "cns/cns_repo_config.yaml",
         "specs/EPIC_001_PUB",
+        ":!specs/EPIC_001_PUB/_cns/work/P2-CRM.md",
     )
-    _git(repo, "commit", "-m", "seed public silo and crm card")
+    _git(repo, "commit", "-m", "seed public silo")
 
     # Board messages / events for Silo 1 (public) and Silo 2 (local_private)
     cns_board.post_message(
@@ -636,7 +658,7 @@ def multi_silo_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str,
         "legal_db_dir": legal_db_dir,
         "registry": registry,
         "legal_refs": legal_refs,
-        "env": _isolated_env(tmp_path),
+        "env": iso_env,
     }
 
 
@@ -859,7 +881,39 @@ def test_surface_b_cli_subprocesses_isolation(multi_silo_env: dict[str, Any]) ->
     # digest (defaults to excluded per PRIV-06; --include-private opts in)
     _check_cmd("digest_pub", "v_public", ("digest", "--json"))
     _check_cmd("digest_cli", "v_cli", ("digest", "--include-private", "--json"))
-    # doctor --no-global
+    # doctor --no-global: first confirm the intentionally misplaced P2-CRM.md card on the
+    # public path triggers ONLY DOC-11 / PRIV-02 (0 schema errors, 0 warnings, 0 leaks),
+    # then relocate it to internal/private and re-render to confirm doctor exits 0 cleanly.
+    doc_flagged = _run_cli(repo, env, "doctor", "--no-global", "--json")
+    doc_flagged_out = doc_flagged.stdout + "\n" + doc_flagged.stderr
+    leaked_doc = [t for t in _forbidden_tokens("v_super") if t in doc_flagged_out]
+    if leaked_doc:
+        failures.append(f"CLI doctor_flagged (v_super) LEAKED: {leaked_doc}")
+    if doc_flagged.returncode != 1:
+        failures.append(f"CLI doctor_flagged expected rc=1 (PRIV-02 on P2-CRM.md), got {doc_flagged.returncode}: {doc_flagged_out[:800]}")
+    else:
+        doc_payload = json.loads(doc_flagged.stdout)
+        doc_findings = [
+            f for f in (doc_payload.get("findings") or [])
+            if f.get("severity") in ("error", "warning")
+        ]
+        if doc_payload.get("epic_summary", {}).get("epics_failing") != 0:
+            failures.append(f"CLI doctor_flagged epic schema errors: {doc_payload.get('epic_summary')}")
+        if (
+            len(doc_findings) != 1
+            or doc_findings[0].get("code") != "DOC-11"
+            or (doc_findings[0].get("details") or {}).get("code") != "PRIV-02"
+            or doc_findings[0].get("path") != "specs/EPIC_001_PUB/_cns/work/P2-CRM.md"
+        ):
+            failures.append(f"CLI doctor_flagged unexpected findings: {doc_findings}")
+
+    p2_src = repo / "specs" / "EPIC_001_PUB" / "_cns" / "work" / "P2-CRM.md"
+    p2_dst = repo / "internal" / "private" / "EPIC_002_PRV" / "_cns" / "work" / "P2-CRM.md"
+    p2_dst.parent.mkdir(parents=True, exist_ok=True)
+    p2_src.rename(p2_dst)
+    re_render = _run_cli(repo, env, "render", "--epic", "specs/EPIC_001_PUB")
+    if re_render.returncode != 0:
+        failures.append(f"CLI render after relocating P2-CRM.md rc={re_render.returncode}: {re_render.stderr}")
     _check_cmd("doctor", "v_super", ("doctor", "--no-global", "--json"))
 
     assert failures == [], "Surface B CLI failures:\n" + "\n".join(failures)
@@ -980,3 +1034,56 @@ def test_surface_d_mcp_server_tools_isolation(multi_silo_env: dict[str, Any]) ->
                     failures.append(f"MCP cns_card_read {label} ({viewer_name}) succeeded unexpectedly for forbidden card")
 
     assert failures == [], "Surface D MCP failures:\n" + "\n".join(failures)
+
+
+def test_same_card_isolated_and_local_private_frontmatter_conflict_blocked_all_viewers(
+    multi_silo_env: dict[str, Any],
+) -> None:
+    """Same-card isolated scope + local_private/private conflict MUST lock out ALL 6 viewers."""
+    repo: Path = multi_silo_env["repo"]
+    ep_pub = repo / "specs" / "EPIC_001_PUB" / "_cns" / "work"
+    cases = (
+        ("SC1-CONF", "SAME_CARD_CONFLICT_TOK_8801", {"scope_id": "mount:finance", "local_private": True}),
+        ("SC2-CONF", "SAME_CARD_CONFLICT_TOK_8802", {"scope_id": "mount:finance", "extra_fm": {"private": True}}),
+        ("SC3-CONF", "SAME_CARD_CONFLICT_TOK_8803", {"visibility": "mount:finance", "local_private": True}),
+    )
+    rel_keys: list[tuple[str, str]] = []
+    for card_id, tok, kw in cases:
+        _write(ep_pub / f"{card_id}.md", _card_md(card_id, f"Same-card conflict {card_id}", tok, **kw))
+        rel_keys.append((f"specs/EPIC_001_PUB/_cns/work/{card_id}.md", tok))
+
+    cns_storage_git.clear_git_plain_store_cache()
+    reg = cs.StoreRegistry.for_repo(repo)
+    gp = reg.get_provider("default")
+    shards_mod = cns_recall._load_recall_shards_module()
+    shard_provider = shards_mod.SqliteRecallShardProvider(
+        repo, shard_dir=repo / ".cns-local" / "same_card_conflict_shards"
+    )
+    cns_recall.sync_mounts_to_recall_shards(
+        reg,
+        shard_provider,
+        viewer=_make_viewer("v_super"),
+        prefixes_by_mount={"default": "specs", "finance": "specs", "legal": "specs"},
+    )
+    cns_recall.build_or_refresh_recall_index(repo, force=True)
+
+    for viewer_name in VIEWER_SPECS:
+        viewer = _make_viewer(viewer_name)
+        listed = {e.ref.logical_key for e in gp.list_refs("specs/EPIC_001_PUB/_cns/work", viewer=viewer, recursive=True)}
+        for rel_k, tok in rel_keys:
+            ref = cs.ObjRef("git_plain", "default", rel_k)
+            rd = gp.read(ref, viewer=viewer)
+            assert isinstance(rd, cs.Locked), f"{viewer_name} read {rel_k} returned {type(rd).__name__}"
+            assert rd.reason == "scope_conflict", f"{viewer_name} read {rel_k} reason={rd.reason!r}"
+            st = gp.stat(ref, viewer=viewer)
+            assert isinstance(st, cs.Locked), f"{viewer_name} stat {rel_k} returned {type(st).__name__}"
+            assert st.reason == "scope_conflict", f"{viewer_name} stat {rel_k} reason={st.reason!r}"
+            assert rel_k not in listed, f"{viewer_name} list_refs exposed conflict card {rel_k}"
+
+            q_sh = shards_mod.query_visible_shards(shard_provider, viewer, tok, top_k=10)
+            assert not (q_sh.get("results") or []), f"{viewer_name} recall_shards LEAKED {tok}"
+
+            q_rec = cns_recall.query_recall(repo, tok, viewer=viewer, exclude_private=False, refresh=False)
+            assert q_rec["meta"]["total_hits"] == 0, f"{viewer_name} query_recall LEAKED {tok}"
+            rec_blob = json.dumps({k: v for k, v in q_rec.items() if k != "query"})
+            assert tok not in rec_blob, f"{viewer_name} query_recall payload LEAKED {tok}"

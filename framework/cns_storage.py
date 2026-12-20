@@ -1631,10 +1631,20 @@ class StoreRegistry:
                 default_scope=default_scope_override,
             )
         else:
+            prov_default = getattr(provider, "_default_scope", None) or getattr(
+                provider, "default_scope", None
+            )
+            if isinstance(prov_default, str) and prov_default.strip():
+                eff_reg_default = validate_scope_id(prov_default.strip())
+            elif caps.backend_id == DEFAULT_BACKEND:
+                eff_reg_default = SCOPE_PUBLIC
+            else:
+                eff_reg_default = SCOPE_REPO_PRIVATE
             registry.register_mount(
                 DEFAULT_MOUNT,
                 provider,
                 root_path=root if caps.posix_path_backed else None,
+                default_scope=eff_reg_default,
             )
 
         for mid, mspec in mount_entries:

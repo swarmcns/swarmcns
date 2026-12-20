@@ -12420,7 +12420,7 @@ def _tool_housekeep_plan(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
         viewer=eff_viewer,
     )
     eff_excl_out = bool(plan.get("exclude_private", exclude_private))
-    hk_status = cns_housekeep.get_housekeep_status(server.repo_root)
+    hk_status = cns_housekeep.get_housekeep_status(server.repo_root, viewer=eff_viewer)
     payload: dict[str, Any] = {
         **plan,
         "housekeep_status": hk_status,
