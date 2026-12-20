@@ -602,6 +602,7 @@ def _compute_knowledge_coverage(
     exclude_private: bool | None = None,
     viewer: Any = None,
     scopes: Any = None,
+    epic_mod: Any = None,
 ) -> dict[str, Any]:
     cs = _storage_spi()
     eff_viewer = _resolve_viewer_context(
@@ -617,11 +618,25 @@ def _compute_knowledge_coverage(
         import knowledge as _kg_mod
     except ImportError:
         from . import knowledge as _kg_mod
+    load_cards_fn = None
+    load_decs_fn = None
+    if epic_mod is not None:
+        def _reuse_cards(ep_obj: Any, *, viewer: Any = None) -> tuple[dict[str, Any], list[str]]:
+            cards_map, errs, _extras = _load_cards_cached(ep_obj, epic_mod, viewer=viewer)
+            return cards_map, errs
+
+        def _reuse_decs(ep_obj: Any, *, viewer: Any = None) -> tuple[list[Any], list[str]]:
+            return _load_decisions_cached(ep_obj, epic_mod, viewer=viewer)
+
+        load_cards_fn = _reuse_cards
+        load_decs_fn = _reuse_decs
     return _kg_mod.compute_provenance_coverage(
         root,
         exclude_private=bool(exclude_private is True and viewer is None),
         viewer=eff_viewer,
         limit=20,
+        _load_cards_fn=load_cards_fn,
+        _load_decisions_fn=load_decs_fn,
     )
 
 
@@ -6653,7 +6668,7 @@ def _collect_repo_snapshot_impl(
         "knowledge": {
             "nodes": list(kg_nodes.values()),
             "edges": dedup_kg_edges,
-            "coverage": _compute_knowledge_coverage(root, viewer=eff_viewer),
+            "coverage": _compute_knowledge_coverage(root, viewer=eff_viewer, epic_mod=epic_mod),
         },
         "audit": {
             "stale_evidence": stale_evidence_out,

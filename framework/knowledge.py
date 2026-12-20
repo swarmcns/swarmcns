@@ -1079,6 +1079,8 @@ def compute_provenance_coverage(
     exclude_private: bool = False,
     viewer: Any = None,
     limit: int = 20,
+    _load_cards_fn: Any = None,
+    _load_decisions_fn: Any = None,
 ) -> dict[str, Any]:
     """Compute output provenance linkage coverage across cards, decisions, and knowledge claims.
 
@@ -1093,6 +1095,8 @@ def compute_provenance_coverage(
             exclude_private=exclude_private,
             viewer=viewer,
             limit=limit,
+            _load_cards_fn=_load_cards_fn,
+            _load_decisions_fn=_load_decisions_fn,
         )
 
 
@@ -1103,6 +1107,8 @@ def _compute_provenance_coverage_impl(
     exclude_private: bool = False,
     viewer: Any = None,
     limit: int = 20,
+    _load_cards_fn: Any = None,
+    _load_decisions_fn: Any = None,
 ) -> dict[str, Any]:
     started = time.perf_counter()
     root = Path(repo_root).expanduser().resolve()
@@ -1262,12 +1268,14 @@ def _compute_provenance_coverage_impl(
         allowed_epics.append((ep, ep_rel, ep_priv))
         matches_filter = _epic_matches_filter(ep, ep_rel, epic_filter)
 
+        cards_loader = _load_cards_fn if callable(_load_cards_fn) else epic_mod.load_cards
+        decs_loader = _load_decisions_fn if callable(_load_decisions_fn) else epic_mod.load_decisions
         try:
-            raw_cards, _errs = epic_mod.load_cards(ep, viewer=eff_viewer) if use_viewer else epic_mod.load_cards(ep)
+            raw_cards, _errs = cards_loader(ep, viewer=eff_viewer) if use_viewer else cards_loader(ep)
         except Exception:  # noqa: BLE001
             raw_cards = {}
         try:
-            raw_decisions, _dec_errs = epic_mod.load_decisions(ep, viewer=eff_viewer) if use_viewer else epic_mod.load_decisions(ep)
+            raw_decisions, _dec_errs = decs_loader(ep, viewer=eff_viewer) if use_viewer else decs_loader(ep)
         except Exception:  # noqa: BLE001
             raw_decisions = []
 
