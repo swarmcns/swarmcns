@@ -611,7 +611,18 @@ def test_mcp_cns_autopilot_report_profiles_contract_privacy_and_fencing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("CNS_GLOBAL_HOME", str(tmp_path / "global_cns"))
-    repo, _ = _init_git_repo(tmp_path, name="mcp_report_repo")
+    repo, epic_dir = _init_git_repo(tmp_path, name="mcp_report_repo")
+    ep_loaded = epic_mod.load_epic(epic_dir)
+    epic_mod.new_card(
+        ep_loaded,
+        "S1-02",
+        "Blocked follow-up task",
+        "S1",
+        lane="core",
+        owns_paths=["app.py"],
+        scope="Follow up on app.py",
+        acceptance="Passes test.",
+    )
 
     # Private epic + public epic entries
     priv_ep = repo / ".cns-local" / "private" / "EPIC_999_PRV"
