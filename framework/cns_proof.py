@@ -1302,6 +1302,22 @@ def _epic_rel_dir_for_root(epic_obj: Any, repo_root: Path | str | None) -> str |
         safe = _is_safe_exclude_relpath(rel_posix)
         if safe:
             return safe
+    try:
+        try:
+            import cns_worktree as _cns_wt
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_worktree as _cns_wt
+
+        prim = _cns_wt.resolve_primary_repo_root(ep_root)
+        if prim is not None:
+            prim_res = Path(prim).expanduser().resolve()
+            if prim_res not in bases:
+                rel_posix = ep_root.relative_to(prim_res).as_posix()
+                safe = _is_safe_exclude_relpath(rel_posix)
+                if safe:
+                    return safe
+    except (OSError, ValueError, RuntimeError):
+        pass
     return None
 
 

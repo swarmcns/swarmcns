@@ -410,6 +410,71 @@ def test_end_to_end_verify_release_and_integrity_on_epic_dir_owner(tmp_path: Pat
     assert "specs/EPIC_057_P26/README.md" in drift_bad["drifted_files"]
 
 
+def test_linked_worktree_autopilot_verify_release_and_fresh_check_on_epic_dir_owner(
+    tmp_path: Path,
+) -> None:
+    """Linked git worktree verify -> Skeptic QA release -> fresh receipt check all share self-exclusion."""
+    repo, ep_dir = _make_epic_repo(tmp_path / "primary", with_git=True)
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "schema_version: 1\n"
+        "orchestrator:\n"
+        "  skeptic:\n"
+        "    auto_on_done: true\n"
+        "    require_different_agent: true\n"
+        "    require_different_model_family: false\n"
+        "    require_evidence_files: true\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "cns/cns_repo_config.yaml")
+    _git(repo, "commit", "-m", "enable skeptic qa")
+
+    wt_path = tmp_path / "wt_s105"
+    _git(repo, "worktree", "add", "-b", "wt-s105", str(wt_path), "HEAD")
+    try:
+        ep_obj = epic.load_epic(ep_dir)
+        from modules.autopilot import autopilot as _ap_mod
+
+        card_before = epic.parse_card(ep_dir / "_cns" / "work" / "S1-05.md")
+        ver_res = _ap_mod._run_local_verify_in_worktree(
+            repo,
+            wt_path,
+            ep_obj,
+            card_before,
+            [sys.executable, "-c", "print('wt-ok')"],
+            agent_name="worker-a",
+        )
+        assert ver_res["ok"] is True, ver_res
+
+        epic.release_card(
+            ep_obj,
+            "S1-05",
+            status="done",
+            agent="worker-a",
+            note="Verified from linked worktree with active Skeptic QA.",
+            skeptic_by="verifier-r2",
+            skip_skeptic=False,
+            skip_cross_model=True,
+        )
+
+        card_after_release = epic.parse_card(ep_dir / "_cns" / "work" / "S1-05.md")
+        _raw_ep = card_after_release.opt("claim_epoch")
+        fresh_check = _ap_mod._check_existing_fresh_verify_receipt(
+            repo,
+            wt_path,
+            ep_obj,
+            card_after_release,
+            int(_raw_ep) if _raw_ep is not None else 0,
+        )
+        assert fresh_check["fresh"] is True, fresh_check
+    finally:
+        subprocess.run(
+            ["git", "worktree", "remove", "--force", str(wt_path)],
+            cwd=str(repo),
+            capture_output=True,
+            text=True,
+        )
+
+
 # ---------------------------------------------------------------------------
 # 2. Immediate orchestrator.parent_repo cache invalidation (FO-20261220-013)
 # ---------------------------------------------------------------------------
