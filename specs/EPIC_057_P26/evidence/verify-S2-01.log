@@ -1,0 +1,25 @@
+EOS Verification Receipt (v2.6.2)
+Card: S2-01
+Epic: EPIC_057_P26
+Agent: local
+Git HEAD: 3690997c208860d014873d3eac3e153a1f1d6277
+Owned Files SHA-256: sha256:54c04b661558d0498c4270943b420c7bdc26598c657e83c5f0b2339366e994a9
+Writer Tool: antigravity
+Command: /usr/bin/python3 -m pytest -q --disable-warnings tests/test_i18n_v110.py tests/test_readme_and_quickstart.py tests/test_cns_assistant.py tests/test_dashboard_v232_ui.py
+Status: PASS
+Exit Code: 0
+Started (UTC): 2026-12-20T20:48:36Z
+Finished (UTC): 2026-12-20T20:48:42Z
+Duration (s): 6.114
+Receipt Schema: v2
+Claim Epoch: 1
+Command Argv JSON: ["/usr/bin/python3", "-m", "pytest", "-q", "--disable-warnings", "tests/test_i18n_v110.py", "tests/test_readme_and_quickstart.py", "tests/test_cns_assistant.py", "tests/test_dashboard_v232_ui.py"]
+Parsed Test Summary: 29 passed
+Holdout Gate: NONE
+
+--- STDOUT ---
+.............................                                            [100%]
+29 passed, 1 warning in 5.73s
+
+--- STDERR ---
+

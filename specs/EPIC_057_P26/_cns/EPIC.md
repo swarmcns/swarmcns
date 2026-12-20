@@ -1,37 +1,35 @@
 ---
 id: EPIC_057_P26
 title: "SwarmCNS v2.6.2: Dashboard Cold-Start & Cross-View Caching, FinOps Accuracy & Attribution Fixes"
-status: active
-scope: "SwarmCNS v2.6.2: Dashboard Cold-Start & Cross-View Caching, FinOps Accuracy & Attribution Fixes (replace with one line: what this epic is the authority for)"
+status: complete
+scope: "SwarmCNS v2.6.2 patch: fast warm-start Dashboard caching, FinOps cache-hit/scoping/attribution fixes, unified nested specs_root resolution, and MCP permissions/docs/i18n sync."
 supersedes: []
 superseded_by: []
 corrects: []
 tracked_by: ["_cns/STATE.md"]
-open_items: ["execution state: see _cns/STATE.md and the cards in _cns/work/ (open work is not restated here)"]
+open_items: []
 created: "2026-12-20"
 ---
 
 # SwarmCNS v2.6.2: Dashboard Cold-Start & Cross-View Caching, FinOps Accuracy & Attribution Fixes — Charter
 
-<!-- Light SwarmCNS epic: EPIC.md, DECISIONS.md, STATE.md and work/ only. Add PLAN.md, LOG/ and generated/ (copy from framework/cns_templates/) when the epic grows gates or fixed times. The front matter above is the SwarmCNS front-matter contract: `epic.py validate` checks it; keep `tracked_by` pointing at `_cns/STATE.md` while the epic has open work. -->
-
 ## Goal and north star
 
-<What this epic delivers and why, in a few lines.>
+Eliminate 13–30s Dashboard startup and cross-view reload stalls on large multi-epic repositories, fix confirmed v2.6.1 FinOps cache-hit/scoping/attribution defects with date-window and unattributed breakdown visibility, resolve nested `specs_root` repository root detection across all 7 resolvers, and ship a verified `v2.6.2` patch across all channels.
 
 ## Scope and non-goals
 
-- In scope: <...>
-- Not in scope: <...>
-- Interface with other epics: <which epic owns what, how the two meet (a contract card, a shared table), or "none". Cards that move to or from another epic keep `moved_to` and are named in Key facts.>
+- In scope: `S1-01` (Dashboard single-pass snapshot + viewer-isolated stat-keyed/`0o600` warm-start disk cache + ETag/`304` secondary endpoints), `S1-02` (FinOps rollup self-heal, cross-repo fencing, model normalization, `--since-days` / MCP `since_days`, `unattributed_breakdown`), `S2-01` (14-locale Dashboard FinOps UI, client ETag cache, `docs/AGENT_PERMISSIONS.md`, `v2.6.2` manifests & 14-file `docs/i18n/` sync), `BUG-01` (nested `specs_root` resolution across all 7 resolvers), and `S3-01` (Cold Cross-Model `@verifier` + Gate 5 + Gate 5B + Gate 6 publish).
+- Not in scope: Breaking schema changes or new runtime dependencies beyond Python 3.10+ stdlib and `PyYAML`.
+- Interface with other epics: Promoted `INBOX/INB-030` and `INBOX/BUG-04` into `S1-01`..`S2-01`.
 
 ## Standing rules
 
-<!-- Rules specific to THIS epic, quoted verbatim in every agent brief (`epic.py brief`). Point to a workspace rule by name instead of restating it. Delete this comment and write the rules; until then every brief warns that there are none. Repository-wide rules belong in AGENTS.md and the configurable safety footer `framework/footers/portable.md`. No authorization is inferred from a template. -->
+Follow `AGENTS.md`, `docs/DOCS_STYLE_GUIDE.md`, and `docs/RELEASE_PLAYBOOK.md` (Gates 0–6). Keep Core pure Python 3.10+ stdlib + `PyYAML` with zero raw-IO/`_atomic` debt regression and full 14-locale Dashboard i18n parity.
 
 ## Specs
 
-<!-- Specs of this epic, by id with suffix (SPEC_NNN_XXX). Cards cite them with `spec:`; mark each work section in a spec with an eos:work comment on or just under its heading (or list it in the spec's front matter `work_sections`) so `validate` can check every one has a card. -->
+Tracked directly in `_cns/work/{S1-01,S1-02,S2-01,BUG-01,S3-01}.md`.
 
 ## Where things live
 

@@ -8,11 +8,11 @@
 
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| S1 | 0 | 2 | 0 | 0 | 0 | 0 | 0 | 2 |
-| S2 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| S3 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| BUG | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **3** | **2** | **0** | **0** | **0** | **0** | **0** | **5** |
+| S1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 2 |
+| S2 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| S3 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| BUG | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| **Total** | **0** | **0** | **0** | **5** | **0** | **0** | **0** | **5** |
 
 ## Spec coverage
 
@@ -24,23 +24,23 @@ _No card cites a spec yet._
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S1-01](../work/S1-01.md) | Dashboard cold-start speedup, single-pass snapshot index, and viewer-isolated stat-keyed cross-view caching | in_progress | — | — | — | — | — |
-| [S1-02](../work/S1-02.md) | Fix FinOps cache-hit rollup inflation, cross-repo transcript scoping, model/card attribution, date filter, and unattributed breakdown | in_progress | — | — | — | — | — |
+| [S1-01](../work/S1-01.md) | Dashboard cold-start speedup, single-pass snapshot index, and viewer-isolated stat-keyed cross-view caching | done | — | — | — | — | — |
+| [S1-02](../work/S1-02.md) | Fix FinOps cache-hit rollup inflation, cross-repo transcript scoping, model/card attribution, date filter, and unattributed breakdown | done | — | — | — | — | — |
 
 ### S2
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S2-01](../work/S2-01.md) | Dashboard FinOps 14-locale UI controls, client-side ETag/tab caching, AGENT_PERMISSIONS.md sync, and v2.6.2 docs/manifests/i18n sync | todo | — | — | — | — | S1-01, S1-02 |
+| [S2-01](../work/S2-01.md) | Dashboard FinOps 14-locale UI controls, client-side ETag/tab caching, AGENT_PERMISSIONS.md sync, and v2.6.2 docs/manifests/i18n sync | done | — | — | — | — | S1-01, S1-02 |
 
 ### S3
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S3-01](../work/S3-01.md) | Cold Cross-Model Verifier audit, Gate 5 full suite, Gate 5B live Browser QA, and Gate 6 v2.6.2 publish | todo | — | — | — | — | S2-01 |
+| [S3-01](../work/S3-01.md) | Cold Cross-Model Verifier audit, Gate 5 full suite, Gate 5B live Browser QA, and Gate 6 v2.6.2 publish | done | — | — | — | — | S2-01 |
 
 ### BUG
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [BUG-01](../work/BUG-01.md) | Fix find_repo_root() returning <repo>/internal when specs_root is internal/specs with internal/specs/EOS_HOME.md | todo | — | — | — | — | — |
+| [BUG-01](../work/BUG-01.md) | Fix find_repo_root() returning <repo>/internal when specs_root is internal/specs with internal/specs/EOS_HOME.md | done | — | — | — | — | — |

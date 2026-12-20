@@ -65,14 +65,21 @@ Sub-second Python stdlib checks enforce:
 
 ---
 
-## v2.6.2 verification (Fast Warm-Start Dashboard Caching, Accurate FinOps Attribution & MCP Permissions Sync)
+## v2.6.2 verification (Fast Warm-Start Dashboard Caching, Accurate FinOps Attribution, Nested `specs_root` Resolution & MCP Permissions Sync)
 
-_Pending Gate 5 / Gate 5B and Cold Cross-Model `@verifier` receipt fill by coordinator (`S3-01`)._
+Verified 2026-12-20 on macOS (`Python 3.9+/3.10+`) across the full 4-shard pytest suite (`4,944` passed, `1` skipped, `0` failed across `433` test files), Gate 3B Zero-Mock Stranger CLI E2E (`5/5` passed), `$0` Digital-Twin Sim-Lab (`7/7` passed in `14.21s`, `$0.00`), static AST/ratchet/i18n/front-door hygiene invariants (`scripts/check_cns_invariants.py` EXIT `0`), Lean 4 table sync (`83` modules / `723` public / `903` total theorems / `0 sorry`), `14` TLA+ models (`28/28` configs / `3,005,283` Fixed states), Gate 5B live upgrade + real-browser Dashboard QA (`0` console errors, `0` HTTP 4xx/5xx), and Cold Cross-Model `@verifier` PASS (`0 P0 / 0 P1 / 0 P2` across Round 3 at `f92e180` and Round 5 at `3690997`):
 
-- **Implemented scope (`S1-01`, `S1-02`, `S2-01`):**
-  - Single-pass `site_snapshot()` indexing, viewer-isolated stat-keyed caching, default-on `0o600` warm-start disk cache (`.cns-local/dashboard_snapshot_cache.json`), non-blocking startup pre-warm, and `ETag`/`304` secondary endpoint caching (`tests/test_v262_dashboard_perf_cache.py`).
-  - Self-healing prompt-cache denominators (`_heal_cache_denom_tokens()`), cross-repo Antigravity sibling transcript fencing (`_antigravity_sibling_pattern()`), display-name model slug normalization (`_normalize_model_slug()`), `--since-days` / `?since_days=` date-window filtering, `unattributed_breakdown`, and `last_ingest_at` (`tests/test_v262_finops_fixes.py`).
-  - `docs/AGENT_PERMISSIONS.md` sync (`44/44/2/20/85/87` MCP tools and loopback Streamable-HTTP tunnel guidance), `v2.6.2` manifest bump, `CNS_ASSISTANT_KNOWLEDGE.md`, and 14-file `docs/i18n/` SHA-256 sync.
+- **Dashboard Cold-Start & Cross-View Caching (`S1-01`, `tests/test_v262_dashboard_perf_cache.py`):**
+  - Cold `site_snapshot()` on SwarmCNS (`62` epics / `736` cards) dropped **`13.09s` → `3.76s`** (`2.36s` warm `_CARD_CACHE`, `<50ms` `0o600` `.cns-local/dashboard_snapshot_cache.json` warm-start disk cache, `0.011ms` memoized stat signature).
+  - Viewer-isolated `stat()`-keyed caching + `ETag`/`304` + `?refresh=1` bypass + `viewer_clearance_hash` guard verified across `/api/finops/leaderboard`, `/api/chronology`, `/api/followons`, `/api/chains/status`, `/api/worktrees`, and `/api/rules-check` (including `privacy_policy.yaml`, `storage_scopes_*`, `master_policy.yaml`, and Storage Substrate `companion_git`/`sqlite_local` mount invalidation).
+- **FinOps Accuracy, Attribution & 14-Locale UI (`S1-02`, `S2-01`, `tests/test_v262_finops_fixes.py`, `tests/test_i18n_v110.py`):**
+  - Live SwarmCNS `CACHE HIT %` self-healed **`100.0%` → `96.9%`** (`cache_denom_tokens=5,102,467,239 >= cache_read_tokens=4,946,781,118`); `gemini-4-neon-high` verified cards rose **`4` → `31`**; `unattributed_breakdown` 4-bucket totals match `unattributed_cost_usd` exactly; `--since-days` / `?since_days=` / MCP `since_days` verified end-to-end across CLI, HTTP, MCP, and `2,753`-key × `14`-locale Dashboard UI.
+- **Unified Nested `specs_root` Root Resolution (`BUG-01`, `tests/test_v262_find_repo_root.py`):**
+  - Shared `cns_config.is_enclosing_repo_specs_container()` wired across all 7 resolvers (`epic.find_repo_root`, `epic._resolve_shared_epic_root_cached`, `cns_board`, `cns_worktree`/`cns_preflight`, `cns_rewind`, `cns_mandates`, `cns_mcp`): `34/34` tests green across `test_v262_find_repo_root.py`, `test_verifier_r30_c.py`, `test_verifier_r31_c.py`, and `test_mcp_workspace_repo_resolution.py`.
+- **Gate 5B Live Upgrade & Browser QA:**
+  - `scripts/install.py --upgrade --force` on disposable `examples/showcase-demo`: **`2.75s`** (`exit 0`, `220` updated, `2` project files preserved).
+  - Real-browser Dashboard QA (`1440×900` EN + `ar` `<html dir="rtl">` + Mobile `390×844`): **`0` console errors**, **`0` HTTP 4xx/5xx**, zero Auto-Refresh flicker over `6.6s+`, zero mobile horizontal overflow (`scrollWidth <= innerWidth`), `CACHE HIT %: 96.9%`, working `All time / Last 7 days / Last 30 days` selector, and clean `.finops-unattr-strip` breakdown rendering.
+- **Untested limits:** Real-network GitHub Actions CI, PyPI OIDC publish, and Official MCP Registry publish execute on GitHub-hosted runners during Gate 6 after pushing `main` and tag `v2.6.2`.
 
 ---
 

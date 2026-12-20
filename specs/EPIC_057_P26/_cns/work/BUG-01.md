@@ -6,13 +6,21 @@ severity: P1
 stage: BUG
 lane: null
 gate: null
-status: todo
+status: done
 owner: null
+completed_by: coordinator
+skeptic_by: verifier-v262-r5
+writer_tool: antigravity
+cross_model_attestation: transcript_corroborated
+session_tool: antigravity
+session_id: "62af6f2c-72db-4795-b0a3-3533d315f0c7"
 owns_paths: ["framework/epic.py", "tests/test_v262_find_repo_root.py"]
+claim_epoch: 1
 depends_on: []
 decisions: []
 spec: []
-evidence: []
+evidence: ["specs/EPIC_057_P26/evidence/verify-BUG-01.log"]
+evidence_hashes: {"specs/EPIC_057_P26/evidence/verify-BUG-01.log": "sha256:38987e9df67cc58efd003898da5060fafaab390694b441048cb082bad69cd1c8"}
 tags: [bug]
 created: "2026-12-20"
 created_by: owner
@@ -36,6 +44,9 @@ find_repo_root, Epic.repo_root, Epic.display, and cns verify resolve <repo> (not
 ## History
 
 - 2026-12-20 15:20 ET — created (todo).
+- 2026-12-20 15:47 ET — status todo → in_progress; agent coordinator assigned. Claimed for execution
+- 2026-12-20 15:47 ET — verified via `/usr/bin/python3 -m pytest -q tests/test_v262_find_repo_root.py tests/test_verifier_r30_c.py tests/test_verifier_r31_c.py tests/test_mcp_workspace_repo_resolution.py`: PASS (exit 0, 5.107s), receipt specs/EPIC_057_P26/evidence/verify-BUG-01.log [sha256:38987e9df67c].
+- 2026-12-20 15:47 ET — status in_progress → done; cleared agent coordinator (started 2026-12-20 15:47). Unified enclosing-repo specs container check across all 7 resolvers (3690997); Cold @verifier R5 PASS
 
 ## Remaining
 
