@@ -3897,30 +3897,40 @@ def _tool_overview(
     if isinstance(board_snap_f, dict):
         board_snap = board_snap_f
     control = board_snap.get("control") or {}
-    inbox_items = [
-        _fence_inbox_entry(e, sec_ctx)
-        for e in (snap.get("owner_inbox") or [])
-        if e.get("status") == "pending"
-        and _item_visible_to_viewer(
-            e,
-            eff_viewer,
-            is_private=bool(
-                _is_truthy_private_flag(e.get("private"))
-                or _is_private_path_or_epic_ref(e.get("epic_id"), private_epic_ids, private_rel_prefixes)
-                or _is_private_path_or_epic_ref(e.get("rel_path"), private_epic_ids, private_rel_prefixes)
-                or _is_private_path_or_epic_ref(e.get("message"), private_epic_ids, private_rel_prefixes)
-            ),
-        )
-        and not (
-            eff_bin_excl
+    if server.profile == "cloud_worker":
+        inbox_items: list[dict[str, Any]] = []
+    else:
+        _ov_ep_norm = epic_filter.rstrip("/") if epic_filter else ""
+        _ov_ep_name = Path(_ov_ep_norm).name if _ov_ep_norm else ""
+        inbox_items = [
+            _fence_inbox_entry(e, sec_ctx)
+            for e in (snap.get("owner_inbox") or [])
+            if e.get("status") == "pending"
             and (
-                _is_truthy_private_flag(e.get("private"))
-                or _is_private_path_or_epic_ref(e.get("epic_id"), private_epic_ids, private_rel_prefixes)
-                or _is_private_path_or_epic_ref(e.get("rel_path"), private_epic_ids, private_rel_prefixes)
-                or _is_private_path_or_epic_ref(e.get("message"), private_epic_ids, private_rel_prefixes)
+                not _ov_ep_norm
+                or str(e.get("epic_id") or "").strip().rstrip("/") in (_ov_ep_norm, _ov_ep_name)
+                or Path(str(e.get("epic_id") or "").strip().rstrip("/")).name == _ov_ep_name
             )
-        )
-    ]
+            and _item_visible_to_viewer(
+                e,
+                eff_viewer,
+                is_private=bool(
+                    _is_truthy_private_flag(e.get("private"))
+                    or _is_private_path_or_epic_ref(e.get("epic_id"), private_epic_ids, private_rel_prefixes)
+                    or _is_private_path_or_epic_ref(e.get("rel_path"), private_epic_ids, private_rel_prefixes)
+                    or _is_private_path_or_epic_ref(e.get("message"), private_epic_ids, private_rel_prefixes)
+                ),
+            )
+            and not (
+                eff_bin_excl
+                and (
+                    _is_truthy_private_flag(e.get("private"))
+                    or _is_private_path_or_epic_ref(e.get("epic_id"), private_epic_ids, private_rel_prefixes)
+                    or _is_private_path_or_epic_ref(e.get("rel_path"), private_epic_ids, private_rel_prefixes)
+                    or _is_private_path_or_epic_ref(e.get("message"), private_epic_ids, private_rel_prefixes)
+                )
+            )
+        ]
     pause_reason = str(control.get("reason") or "")
     if _for_resource or exclude_private:
         pause_reason = (
@@ -4724,35 +4734,36 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
 
         if scope in ("all", "inbox"):
             inbox_hits: list[dict[str, Any]] = []
-            for ib in snap.get("owner_inbox") or []:
-                if not _matches_epic(ib):
-                    continue
-                is_priv_ib = (
-                    _is_truthy_private_flag(ib.get("private"))
-                    or _is_private_path_or_epic_ref(ib.get("epic_id"), private_epic_ids, private_rel_prefixes)
-                    or _is_private_path_or_epic_ref(ib.get("rel_path"), private_epic_ids, private_rel_prefixes)
-                    or _is_private_path_or_epic_ref(ib.get("message"), private_epic_ids, private_rel_prefixes)
-                )
-                ib_scope = _item_scope_for_row(ib, is_private=is_priv_ib)
-                if not _item_visible_to_viewer(ib, eff_viewer, is_private=is_priv_ib):
-                    continue
-                ib_gate = evaluate_mcp_resource_gate(
-                    profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
-                    is_multi_user=sec_ctx["multi_user"],
-                    is_private_stream=is_priv_ib,
-                    exclude_private_requested=exclude_private_req,
-                    viewer=eff_viewer,
-                    item_scope=ib_scope,
-                )
-                if ib_gate == "filter_private":
-                    continue
-                hay = " ".join(
-                    str(ib.get(k) or "") for k in ("id", "epic_id", "card", "author", "message", "kind")
-                ).lower()
-                if terms and all(t in hay for t in terms):
-                    inbox_hits.append(_fence_inbox_entry(ib, sec_ctx))
-                    if len(inbox_hits) >= limit:
-                        break
+            if server.profile != "cloud_worker":
+                for ib in snap.get("owner_inbox") or []:
+                    if not _matches_epic(ib):
+                        continue
+                    is_priv_ib = (
+                        _is_truthy_private_flag(ib.get("private"))
+                        or _is_private_path_or_epic_ref(ib.get("epic_id"), private_epic_ids, private_rel_prefixes)
+                        or _is_private_path_or_epic_ref(ib.get("rel_path"), private_epic_ids, private_rel_prefixes)
+                        or _is_private_path_or_epic_ref(ib.get("message"), private_epic_ids, private_rel_prefixes)
+                    )
+                    ib_scope = _item_scope_for_row(ib, is_private=is_priv_ib)
+                    if not _item_visible_to_viewer(ib, eff_viewer, is_private=is_priv_ib):
+                        continue
+                    ib_gate = evaluate_mcp_resource_gate(
+                        profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
+                        is_multi_user=sec_ctx["multi_user"],
+                        is_private_stream=is_priv_ib,
+                        exclude_private_requested=exclude_private_req,
+                        viewer=eff_viewer,
+                        item_scope=ib_scope,
+                    )
+                    if ib_gate == "filter_private":
+                        continue
+                    hay = " ".join(
+                        str(ib.get(k) or "") for k in ("id", "epic_id", "card", "author", "message", "kind")
+                    ).lower()
+                    if terms and all(t in hay for t in terms):
+                        inbox_hits.append(_fence_inbox_entry(ib, sec_ctx))
+                        if len(inbox_hits) >= limit:
+                            break
             results["inbox"] = inbox_hits
 
     if scope in ("all", "board"):
@@ -4784,7 +4795,12 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
                 exclude_private=exclude_private,
                 messages=raw_board_hits,
             )
-            raw_board_hits = (raw_board_hits_f if raw_board_hits_f is not None else raw_board_hits)[:limit]
+            raw_board_hits = raw_board_hits_f if raw_board_hits_f is not None else raw_board_hits
+            raw_board_hits = _filter_board_records_for_server_binding(
+                raw_board_hits,
+                bind_epic=getattr(server, "bind_epic", None),
+                bind_card=getattr(server, "bind_card", None),
+            )[:limit]
             results["board"] = _strip_raw_messages(raw_board_hits)
 
     return results
@@ -5086,6 +5102,42 @@ def _tool_recall_related(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
     }
 
 
+def _filter_board_records_for_server_binding(
+    records: list[dict[str, Any]],
+    *,
+    bind_epic: str | None,
+    bind_card: str | None,
+) -> list[dict[str, Any]]:
+    """Filter board message records against server-enforced ``bind_epic`` / ``bind_card``."""
+    b_ep = str(bind_epic or "").strip().rstrip("/")
+    b_card = str(bind_card or "").strip()
+    if not b_ep and not b_card:
+        return records
+    b_ep_name = Path(b_ep).name if b_ep else ""
+    b_ep_tok = cns_board._normalize_epic_token(b_ep) if b_ep else ""
+    out: list[dict[str, Any]] = []
+    for rec in records:
+        if not isinstance(rec, Mapping):
+            continue
+        if b_ep:
+            r_ep = str(rec.get("epic") or rec.get("epic_id") or "").strip().rstrip("/")
+            if r_ep:
+                r_ep_name = Path(r_ep).name
+                r_ep_tok = cns_board._normalize_epic_token(r_ep)
+                if not (
+                    r_ep == b_ep
+                    or r_ep_name == b_ep_name
+                    or (b_ep_tok and r_ep_tok == b_ep_tok)
+                ):
+                    continue
+        if b_card:
+            r_card = str(rec.get("card") or rec.get("card_id") or "").strip()
+            if r_card and r_card != b_card:
+                continue
+        out.append(dict(rec))
+    return out
+
+
 def _tool_board_snapshot(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     message_limit = int(args.get("message_limit") or 50)
     for_agent = str(args.get("for_agent") or "").strip() or None
@@ -5143,6 +5195,12 @@ def _tool_board_snapshot(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
             fenced_messages = msgs_f[-max(1, message_limit):]
         if isinstance(snap_f, dict):
             snap = snap_f
+    if getattr(server, "bind_epic", None) or getattr(server, "bind_card", None):
+        fenced_messages = _filter_board_records_for_server_binding(
+            fenced_messages,
+            bind_epic=getattr(server, "bind_epic", None),
+            bind_card=getattr(server, "bind_card", None),
+        )[-max(1, message_limit):]
     snap["messages"] = fenced_messages
     snap["messages_fenced"] = True
 

@@ -214,9 +214,11 @@ def _token_row_visible_to_viewer(row: Mapping[str, Any], viewer: Any) -> bool:
     if viewer is None:
         return True
     visible = getattr(viewer, "visible", None)
-    if not visible:
-        return True
-    visible_set = {str(s).strip().lower() for s in visible}
+    if not visible or not isinstance(visible, (set, frozenset, list, tuple)):
+        return False
+    visible_set = {str(s).strip().lower() for s in visible if str(s).strip()}
+    if not visible_set:
+        return False
     scopes = row.get("allowed_scopes")
     if not isinstance(scopes, (list, tuple)) or not scopes:
         return "public" in visible_set
@@ -12218,11 +12220,20 @@ def create_live_server(
             return None
         ep_obj = None
         try:
-            snap_hint = target_ctx.get_snapshot(force=False, lite=True, viewer=eff_viewer) if eff_viewer is not None else target_ctx.get_snapshot(force=False, lite=True)
             ep_obj = cns_control._resolve_epic_including_private(
-                target_ctx.repo_root, tok_epic or clean_epic, epic_mod, snapshot=snap_hint
+                target_ctx.repo_root, tok_epic or clean_epic, epic_mod, snapshot=None
             )
         except cns_control.ControlError:
+            ep_obj = None
+        if ep_obj is None:
+            try:
+                snap_hint = target_ctx.get_snapshot(force=False, lite=True, viewer=eff_viewer) if eff_viewer is not None else target_ctx.get_snapshot(force=False, lite=True)
+                ep_obj = cns_control._resolve_epic_including_private(
+                    target_ctx.repo_root, tok_epic or clean_epic, epic_mod, snapshot=snap_hint
+                )
+            except cns_control.ControlError:
+                ep_obj = None
+        if ep_obj is None:
             try:
                 all_streams = cns_privacy._load_all_configured_streams(target_ctx.repo_root)
                 policy = cns_privacy.load_privacy_policy(target_ctx.repo_root)
@@ -14154,7 +14165,8 @@ def create_live_server(
                         self._send_json(404, {"error": "unknown_repo", "repo_id": req_repo}, head_only=head_only)
                         return
                     target_ctx = found_ctx
-                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                qs_v = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs_v, head_only=head_only)
                 if resolved is None:
                     return
                 req_viewer, req_excl = resolved
@@ -14588,7 +14600,8 @@ def create_live_server(
                         self._send_json(404, {"error": "unknown_repo", "repo_id": req_repo}, head_only=head_only)
                         return
                     target_ctx = found_ctx
-                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                qs_v = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs_v, head_only=head_only)
                 if resolved is None:
                     return
                 req_viewer, req_excl = resolved
@@ -15275,7 +15288,8 @@ def create_live_server(
                         self._send_json(404, {"ok": False, "error": "unknown_repo", "repo_id": req_repo}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                         return
                     target_ctx = found_ctx
-                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                qs_v = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs_v, head_only=head_only)
                 if resolved is None:
                     return
                 req_viewer, req_excl = resolved
@@ -15408,10 +15422,11 @@ def create_live_server(
                         self._send_json(404, {"ok": False, "error": "unknown_repo", "repo_id": req_repo}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                         return
                     target_ctx = found_ctx
-                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                qs_v = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs_v, head_only=head_only)
                 if resolved is None:
                     return
-                _req_excl, req_viewer = resolved
+                req_viewer, _req_excl = resolved
                 payload = _collect_cloud_status_payload(
                     target_ctx.repo_root,
                     repo_id=target_ctx.repo_id,
@@ -19753,7 +19768,13 @@ def create_live_server(
                         vary=_SCOPE_VARY_HEADERS,
                     )
                     return
-                _store_valid, existing_rows, _store_reason = _list_cloud_worker_token_rows(ctx.repo_root)
+                req_qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                resolved_v = self._resolve_request_viewer_or_400(ctx, req_qs)
+                if resolved_v is None:
+                    return
+                req_viewer_rev, _req_excl_rev = resolved_v
+                _store_valid, existing_rows_all, _store_reason = _list_cloud_worker_token_rows(ctx.repo_root)
+                existing_rows = [r for r in existing_rows_all if _token_row_visible_to_viewer(r, req_viewer_rev)]
                 target_label = raw_label
                 if not target_label and raw_fp:
                     matched = [r for r in existing_rows if r.get("fingerprint") == raw_fp]
@@ -19814,7 +19835,8 @@ def create_live_server(
                         vary=_SCOPE_VARY_HEADERS,
                     )
                     return
-                _sv_after, updated_rows, _sr_after = _list_cloud_worker_token_rows(ctx.repo_root)
+                _sv_after, updated_rows_all, _sr_after = _list_cloud_worker_token_rows(ctx.repo_root)
+                updated_rows = [r for r in updated_rows_all if _token_row_visible_to_viewer(r, req_viewer_rev)]
                 self._send_json(
                     200,
                     {

@@ -8270,6 +8270,17 @@ def set_status(epic: Epic, card_id: str, status: str, note: str, moved_to: str |
                 trigger_card_id=card_id,
                 source="set_status",
             )
+    if status in ("done", "deferred", "dropped", "moved"):
+        # Layer 1 auto-revocation: strictly outside epic_lock.
+        try:
+            import cns_mcp_http as _cns_mcp_http_st  # noqa: PLC0415
+
+            _rev_st_fn = getattr(_cns_mcp_http_st, "revoke_cloud_worker_tokens_for_card", None)
+            if callable(_rev_st_fn):
+                _st_repo_root = target_epic.repo_root or find_repo_root(target_epic.root) or target_epic.root
+                _rev_st_fn(_st_repo_root, target_epic.name, card_id, reason=f"set_status:{status}")
+        except Exception:  # noqa: BLE001
+            pass
     assert updated_path is not None
     return updated_path
 
@@ -17121,15 +17132,16 @@ def run_checkpoint(epic: Epic, now: datetime | None = None) -> tuple[int, list[s
         if callable(_rev_chk_fn) and callable(_list_chk_fn):
             _chk_repo_root = target_epic.repo_root or find_repo_root(target_epic.root) or target_epic.root
             _tok_listing = _list_chk_fn(_chk_repo_root)
-            _bound_cids = {
-                str(_r.get("bind_card") or "").strip()
-                for _r in (_tok_listing.get("tokens") or [])
-                if isinstance(_r, Mapping)
-                and _r.get("profile") == "cloud_worker"
-                and not _r.get("revoked")
-                and str(_r.get("bind_epic") or "").strip() == target_epic.name
-                and str(_r.get("bind_card") or "").strip()
-            }
+            _bound_cids = set()
+            for _r in (_tok_listing.get("tokens") or []):
+                if not isinstance(_r, Mapping) or _r.get("profile") != "cloud_worker" or _r.get("revoked"):
+                    continue
+                _rec_ep = str(_r.get("bind_epic") or "").strip().rstrip("/")
+                _rec_cid = str(_r.get("bind_card") or "").strip()
+                if not _rec_ep or not _rec_cid:
+                    continue
+                if _rec_ep == target_epic.name or Path(_rec_ep).name == target_epic.name:
+                    _bound_cids.add(_rec_cid)
             if _bound_cids:
                 _chk_cards, _ = load_cards(target_epic)
                 for _cid in _bound_cids:

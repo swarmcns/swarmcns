@@ -568,3 +568,91 @@ def test_verifier_r1_regressions_cloud_brief_resources_tokens_and_fencing(tmp_pa
     assert core_tok["ok"] is True
     ver_del = cns_mcp_http.verify_mcp_http_bearer(repo, core_tok["token"], expected_profile="cloud_worker")
     assert ver_del["matched"] is True and ver_del["profile_valid"] is False
+
+
+def test_verifier_r2_nested_epic_binding_set_status_revocation_and_bound_isolation(tmp_path: Path) -> None:
+    """Regression coverage for Cold @verifier Round-2 findings R2-1, R2-2, and R2-3."""
+    import epic  # noqa: PLC0415
+
+    repo = _init_repo_with_two_epics(tmp_path)
+
+    # Create nested epic specs/INCOMPLETE/IN-PROCESS/EPIC_002_NESTED
+    nested = repo / "specs" / "INCOMPLETE" / "IN-PROCESS" / "EPIC_002_NESTED"
+    (nested / "_cns" / "work").mkdir(parents=True)
+    (nested / "_cns" / "EPIC.md").write_text("---\nid: EPIC_002_NESTED\ntitle: Nested\nstatus: active\n---\n", encoding="utf-8")
+    (nested / "_cns" / "STATE.md").write_text("# State\n", encoding="utf-8")
+    (nested / "_cns" / "DECISIONS.md").write_text("# Decisions\n", encoding="utf-8")
+    (nested / "_cns" / "OWNER_INBOX.md").write_text(
+        "# Owner Inbox\n\n- [ ] `OI-20261221-001` (pending) **owner**: Secret nested directive\n",
+        encoding="utf-8",
+    )
+    (nested / "_cns" / "work" / "S1-02.md").write_text(
+        "---\nid: S1-02\ntitle: Nested active card\nstage: S1\nstatus: in_progress\n"
+        "agent: worker-nested\ncreated: '2026-12-20'\nupdated: '2026-12-20'\nowns_paths:\n  - src/nested.py\n---\n\n## Scope\nNested\n\n## Acceptance\n- ok\n",
+        encoding="utf-8",
+    )
+
+    # R2-1A: Canonical --bind-epic on nested specs/*/* epic MUST authenticate (not 401 bound_epic_missing)
+    nested_tok = cns_mcp_http.ensure_mcp_http_token(
+        repo,
+        label="cw-nested",
+        profile="cloud_worker",
+        allowed_scopes=("public",),
+        bind_epic="EPIC_002_NESTED",
+        bind_card="S1-02",
+    )
+    ver_nested = cns_mcp_http.verify_mcp_http_bearer(repo, nested_tok["token"], expected_profile="cloud_worker")
+    assert ver_nested["matched"] is True, ver_nested
+    assert ver_nested["effective_profile"] == "cloud_worker"
+
+    # R2-1B: set_status -> done triggers write-time Layer-1 revocation on card-bound token
+    ep_nested = epic.load_epic(nested)
+    epic.set_status(ep_nested, "S1-02", "done", "done via set_status", skeptic_by="verifier-r2", skip_cross_model=True)
+    ver_after_set = cns_mcp_http.verify_mcp_http_bearer(repo, nested_tok["token"], expected_profile="cloud_worker")
+    assert ver_after_set["matched"] is False and ver_after_set["reason"] == "deny_token_expired_or_revoked"
+
+    # R2-1C: repo-relative bind_epic ("specs/EPIC_001_ONE") is caught by O(1) run_checkpoint revocation fast-path
+    rel_tok = cns_mcp_http.ensure_mcp_http_token(
+        repo,
+        label="cw-rel-path",
+        profile="cloud_worker",
+        allowed_scopes=("public",),
+        bind_epic="specs/EPIC_001_ONE",
+        bind_card="S1-01",
+    )
+    s1_card = repo / "specs" / "EPIC_001_ONE" / "_cns" / "work" / "S1-01.md"
+    s1_card.write_text(s1_card.read_text(encoding="utf-8").replace("status: in_progress", "status: done"), encoding="utf-8")
+    epic.run_checkpoint(epic.load_epic(repo / "specs" / "EPIC_001_ONE"))
+    listed_after_chk = {r["label"]: r for r in cns_mcp_http.list_mcp_http_tokens(repo)["tokens"]}
+    assert listed_after_chk["cw-rel-path"]["revoked"] is True
+
+    # R2-3: bound cloud_worker omits pending_owner_inbox & filters sibling-epic board records
+    import cns_board  # noqa: PLC0415
+
+    cns_board.post_message(repo, from_agent="coord", message="Sibling nested chatter", epic="EPIC_002_NESTED", card="S1-02")
+    cns_board.post_message(repo, from_agent="coord", message="Bound epic chatter", epic="EPIC_001_ONE", card="S1-01")
+    cw_srv = cns_mcp.CnsMcpServer(
+        repo,
+        profile="cloud_worker",
+        agent="cw-isolated",
+        allowed_scopes=("public",),
+        bind_epic="EPIC_001_ONE",
+        bind_card="S1-01",
+        is_http=True,
+    )
+    ov_res = cw_srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "cns_overview", "arguments": {}}})
+    ov_payload = json.loads(ov_res["result"]["content"][0]["text"])
+    assert ov_payload["pending_owner_inbox"] == []
+
+    bs_res = cw_srv.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "cns_board_snapshot", "arguments": {}}})
+    bs_payload = json.loads(bs_res["result"]["content"][0]["text"])
+    bs_text = json.dumps(bs_payload)
+    assert "Bound epic chatter" in bs_text
+    assert "Sibling nested chatter" not in bs_text
+
+    sr_res = cw_srv.handle_message({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "cns_search", "arguments": {"query": "chatter", "scope": "board"}}})
+    sr_payload = json.loads(sr_res["result"]["content"][0]["text"])
+    sr_text = json.dumps(sr_payload)
+    assert "Bound epic chatter" in sr_text
+    assert "Sibling nested chatter" not in sr_text
+

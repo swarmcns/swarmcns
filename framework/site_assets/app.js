@@ -4673,8 +4673,39 @@
             showToast(t("inspector.cloud_brief_copy_failed", { reason }), "error");
             return;
           }
+          const promptText = String(data.prompt);
+          let copiedOk = false;
           if (typeof navigator !== "undefined" && navigator && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-            await navigator.clipboard.writeText(String(data.prompt));
+            try {
+              await navigator.clipboard.writeText(promptText);
+              copiedOk = true;
+            } catch (_clipErr) {
+              copiedOk = false;
+            }
+          }
+          if (!copiedOk && typeof document !== "undefined" && document && document.body && typeof document.execCommand === "function") {
+            let ta = null;
+            try {
+              ta = document.createElement("textarea");
+              ta.value = promptText;
+              ta.setAttribute("readonly", "readonly");
+              ta.style.position = "fixed";
+              ta.style.top = "-9999px";
+              ta.style.left = "-9999px";
+              ta.style.opacity = "0";
+              document.body.appendChild(ta);
+              ta.focus();
+              ta.select();
+              copiedOk = Boolean(document.execCommand("copy"));
+            } catch (_execErr) {
+              copiedOk = false;
+            } finally {
+              if (ta && ta.parentNode) {
+                ta.parentNode.removeChild(ta);
+              }
+            }
+          }
+          if (copiedOk) {
             copyCloudPromptBtn.textContent = `✓ ${t("inspector.cloud_brief_copied")}`;
             showToast(t("inspector.cloud_brief_copy_success"), "ok");
             setTimeout(() => {

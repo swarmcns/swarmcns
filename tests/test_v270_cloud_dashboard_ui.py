@@ -491,6 +491,45 @@ def test_cloud_token_revoke_enforces_host_csrf_writable_and_revokes(tmp_path: Pa
                 body={"profile": "cloud_worker"},
             )
             assert st_mint in (404, 405), f"Unexpected {st_mint} on forbidden mint endpoint {bad_path}"
+
+        # 7. R2-2: live HTTP GET /api/cloud/status?scopes=public & ?scopes= and POST revoke enforce ViewerContext
+        cns_mcp_http.ensure_mcp_http_token(
+            repo,
+            label="cw-pub-vis",
+            profile="cloud_worker",
+            allowed_scopes=("public",),
+            bind_epic="EPIC_001_CLD",
+            bind_card="S1-01",
+        )
+        cns_mcp_http.ensure_mcp_http_token(
+            repo,
+            label="cw-rpriv-vis",
+            profile="cloud_worker",
+            allowed_scopes=("public", "repo_private"),
+            bind_epic="EPIC_001_CLD",
+            bind_card="S1-01",
+        )
+        st_pub, _, data_pub, _ = _dispatch_http(srv, "GET", "/api/cloud/status?scopes=public")
+        assert st_pub == 200, data_pub
+        pub_labels = {r["label"] for r in data_pub["tokens"]}
+        assert "cw-pub-vis" in pub_labels
+        assert "cw-rpriv-vis" not in pub_labels
+
+        st_empty, _, data_empty, _ = _dispatch_http(srv, "GET", "/api/cloud/status?scopes=")
+        assert st_empty == 200, data_empty
+        assert data_empty["tokens"] == []
+
+        st_rev_pub, _, data_rev_pub, _ = _dispatch_http(
+            srv,
+            "POST",
+            "/api/cloud/tokens/revoke?scopes=public",
+            headers={"X-SwarmCNS-CSRF": srv.cns_csrf_token},
+            body={"label": "cw-pub-vis"},
+        )
+        assert st_rev_pub == 200, data_rev_pub
+        rev_labels = {r["label"] for r in data_rev_pub["tokens"]}
+        assert "cw-rpriv-vis" not in rev_labels
+        assert cns_site._token_row_visible_to_viewer({"allowed_scopes": ["public"]}, True) is False
     finally:
         srv.server_close()
 

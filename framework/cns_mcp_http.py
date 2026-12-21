@@ -454,15 +454,39 @@ def _resolve_epic_dir_for_binding_fast(repo_root: Path, bind_epic: str) -> Path 
         if resolved_root.name == bind_epic or bind_epic in (".", resolved_root.name):
             return resolved_root
     target_name = Path(bind_epic.rstrip("/")).name
+    _skip_walk = {".git", "_cns", "_eos", "examples", ".cns-local", ".eos-local", "node_modules", "__pycache__"}
     for parent_name in ("specs", "epics"):
         parent_dir = resolved_root / parent_name
-        if not parent_dir.is_dir():
+        if not parent_dir.is_dir() or parent_dir.is_symlink():
             continue
         direct = (parent_dir / target_name).resolve()
         if direct.is_relative_to(resolved_root) and (
             (direct / "_cns" / "work").is_dir() or (direct / "_eos" / "work").is_dir()
         ):
             return direct
+        # Walk nested epic layouts (e.g. specs/INCOMPLETE/IN-PROCESS/EPIC_*) up to max_depth=4.
+        queue: list[tuple[Path, int]] = [(parent_dir, 0)]
+        while queue:
+            cur_dir, depth = queue.pop(0)
+            if depth >= 4:
+                continue
+            try:
+                children = sorted(cur_dir.iterdir(), key=lambda p: p.name)
+            except OSError:
+                continue
+            for entry in children:
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                if entry.name in _skip_walk or entry.name.startswith("."):
+                    continue
+                if entry.name == target_name:
+                    res_entry = entry.resolve()
+                    if res_entry.is_relative_to(resolved_root) and (
+                        (res_entry / "_cns" / "work").is_dir() or (res_entry / "_eos" / "work").is_dir()
+                    ):
+                        return res_entry
+                if depth + 1 < 4 and not ((entry / "_cns" / "work").is_dir() or (entry / "_eos" / "work").is_dir()):
+                    queue.append((entry, depth + 1))
     # Check .cns-local / internal/private streams lightly (depth <= 2)
     for base in (resolved_root, resolved_root / "internal" / "private"):
         if not base.is_dir():
@@ -3015,6 +3039,21 @@ def create_mcp_http_server(
                     raw_secret_to_scrub=raw_bearer,
                 )
                 self._send_json_simple(403, {"error": "deny_invalid_profile"})
+                return
+            if not b_info.get("allowed_scopes_valid", True):
+                _safe_audit_log(
+                    resolved_root,
+                    audit=True,
+                    token_fingerprint=fp or "anonymous",
+                    profile=str(b_info.get("profile") or profile),
+                    method="http:DELETE",
+                    tool_name="",
+                    status_code=403,
+                    latency_ms=(time.monotonic() - t0) * 1000.0,
+                    decision="deny_invalid_allowed_scopes",
+                    raw_secret_to_scrub=raw_bearer,
+                )
+                self._send_json_simple(403, {"error": "deny_invalid_allowed_scopes"})
                 return
             eff_del_prof = str(b_info.get("effective_profile") or b_info.get("profile") or profile)
             rate_ok, _rem, retry_after = limiter.consume(
