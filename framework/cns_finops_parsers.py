@@ -4819,6 +4819,8 @@ def record_explicit_usage(
     acus: float = 0.0,
     now_epoch: float | None = None,
     cost_source: str | None = None,
+    execution_env: str = "",
+    cloud_provider: str = "",
 ) -> dict[str, Any]:
     """Explicit ``eos usage record`` helper resolving optional pricing & model metadata cleanly.
 
@@ -4908,6 +4910,8 @@ def record_explicit_usage(
         attempt_outcome=attempt_outcome,
         source_fingerprint=source_fingerprint,
         unpriced=eff_unpriced,
+        execution_env=execution_env,
+        cloud_provider=cloud_provider,
     )
     if clean_acus > 0.0:
         _attach_acus_to_ledger_event(root, event, clean_acus)

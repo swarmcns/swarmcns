@@ -47,7 +47,10 @@ import cns_autopilot_kernel  # noqa: E402
 try:
     import yaml  # type: ignore[import-untyped]
 except ImportError:  # pragma: no cover - optional PyYAML fallback
-    yaml = None  # type: ignore[assignment]
+    try:
+        import cns_yaml_fallback as yaml  # type: ignore[no-redef]
+    except ImportError:
+        yaml = None  # type: ignore[assignment]
 
 
 class AutopilotRunnerError(RuntimeError):
@@ -76,7 +79,13 @@ BUILTIN_RUNNER_NAMES: tuple[str, ...] = (
 PRESET_RUNNER_NAMES: tuple[str, ...] = (
     "cursor-agent",
     "ollama",
+    "antigravity-remote",
+    "claude-cloud",
+    "codex-cloud",
+    "cursor-cloud",
 )
+VALID_EXECUTION_ENVS: tuple[str, ...] = ("local", "cloud")
+VALID_DELIVERY_MODES: tuple[str, ...] = ("worktree_sync", "remote_submit")
 
 FORBIDDEN_HUMAN_ONLY_FLAGS: frozenset[str] = cns_autopilot_kernel.FORBIDDEN_HUMAN_ONLY_FLAGS
 
@@ -384,6 +393,10 @@ class RunnerSpec:
     idle_timeout_seconds: float | None = None
     repeat_output_threshold: int | None = None
     repeat_output_window_seconds: float | None = None
+    execution_env: str = "local"
+    cloud_provider: str = ""
+    delivery_mode: str = "worktree_sync"
+    required_vars: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -396,6 +409,10 @@ class RunnerSpec:
             "enabled": self.enabled,
             "source": self.source,
             "description": self.description,
+            "execution_env": self.execution_env,
+            "cloud_provider": self.cloud_provider,
+            "delivery_mode": self.delivery_mode,
+            "required_vars": list(self.required_vars),
         }
         if self.idle_timeout_seconds is not None:
             out["idle_timeout_seconds"] = self.idle_timeout_seconds
@@ -404,6 +421,36 @@ class RunnerSpec:
         if self.repeat_output_window_seconds is not None:
             out["repeat_output_window_seconds"] = self.repeat_output_window_seconds
         return out
+
+
+def _detect_forced_cloud_runner(argv: Sequence[str]) -> bool:
+    """Return True if ``argv`` invokes a cloud/remote agent flag that forces ``execution_env='cloud'``."""
+    if not argv:
+        return False
+    tokens = [str(t or "").strip() for t in argv]
+    for tok in tokens:
+        if tok in ("--remote-agent", "--cloud") or tok.startswith("--remote-agent=") or tok.startswith("--cloud="):
+            return True
+    exe_name = Path(tokens[0]).name.lower()
+    if exe_name == "codex" and len(tokens) >= 2 and tokens[1].lower() == "cloud":
+        return True
+    return False
+
+
+def _infer_cloud_provider(name: str, argv: Sequence[str]) -> str:
+    low_name = str(name or "").strip().lower()
+    for pfx in ("antigravity", "claude", "codex", "cursor", "copilot", "devin", "openhands"):
+        if pfx in low_name:
+            return pfx
+    if argv:
+        exe = Path(str(argv[0])).name.lower()
+        if exe == "agy":
+            return "antigravity"
+        if exe == "cursor-agent":
+            return "cursor"
+        if exe in ("claude", "codex"):
+            return exe
+    return ""
 
 
 def builtin_runners() -> dict[str, RunnerSpec]:
@@ -444,7 +491,7 @@ def builtin_runners() -> dict[str, RunnerSpec]:
         ),
         "antigravity": RunnerSpec(
             name="antigravity",
-            command=("agy", "run"),
+            command=("agy", "--print", "--output-format", "json"),
             prompt_mode="stdin",
             timeout_seconds=600.0,
             source="builtin",
@@ -479,6 +526,55 @@ def preset_runners() -> dict[str, RunnerSpec]:
             timeout_seconds=600.0,
             source="preset",
             description="Local $0 Ollama coding runner via Codex OSS local provider.",
+        ),
+        "antigravity-remote": RunnerSpec(
+            name="antigravity-remote",
+            command=("agy", "--remote-agent", "--print", "--output-format", "json"),
+            prompt_mode="stdin",
+            timeout_seconds=600.0,
+            source="preset",
+            description="Google Antigravity Remote Agents cloud runner (opt-in via autopilot.allow_cloud_runners).",
+            execution_env="cloud",
+            cloud_provider="antigravity",
+            delivery_mode="remote_submit",
+        ),
+        "claude-cloud": RunnerSpec(
+            name="claude-cloud",
+            command=("claude", "--cloud"),
+            prompt_mode="arg",
+            timeout_seconds=600.0,
+            source="preset",
+            description="Anthropic Claude Code Cloud runner (opt-in via autopilot.allow_cloud_runners).",
+            execution_env="cloud",
+            cloud_provider="claude",
+            delivery_mode="remote_submit",
+        ),
+        "codex-cloud": RunnerSpec(
+            name="codex-cloud",
+            command=("codex", "cloud", "exec", "--env", "<ENV_ID>"),
+            prompt_mode="arg",
+            timeout_seconds=600.0,
+            source="preset",
+            description="OpenAI Codex Cloud runner; requires codex_env_id (opt-in via autopilot.allow_cloud_runners).",
+            execution_env="cloud",
+            cloud_provider="codex",
+            delivery_mode="remote_submit",
+            required_vars=("codex_env_id",),
+        ),
+        "cursor-cloud": RunnerSpec(
+            name="cursor-cloud",
+            command=("cursor-agent", "--cloud"),
+            prompt_mode="stdin",
+            timeout_seconds=600.0,
+            enabled=False,
+            source="preset",
+            description=(
+                "Disabled by default: Cursor Cloud Agents use an interactive composer picker; "
+                "configure a non-interactive wrapper in .cns-local/autopilot_runners.json to enable."
+            ),
+            execution_env="cloud",
+            cloud_provider="cursor",
+            delivery_mode="remote_submit",
         ),
     }
 
@@ -571,6 +667,29 @@ def _parse_runner_entry(name: str, raw: Mapping[str, Any], *, source: str) -> Ru
     _emit_stripped_allow_env_warning(stripped_allow_env, context=f"runner:{clean_name}")
     allow_env = tuple(kept_allow_env)
 
+    raw_exec_env = str(raw.get("execution_env") or "local").strip().lower() or "local"
+    if raw_exec_env not in VALID_EXECUTION_ENVS:
+        raise AutopilotRunnerValidationError(
+            f"Runner {clean_name!r} invalid execution_env {raw_exec_env!r}; expected local|cloud"
+        )
+    # Monotonic cloud enforcement: cloud CLI flags cannot be spoofed as local.
+    execution_env = "cloud" if (raw_exec_env == "cloud" or _detect_forced_cloud_runner(argv)) else "local"
+
+    raw_delivery = str(raw.get("delivery_mode") or "worktree_sync").strip().lower() or "worktree_sync"
+    if raw_delivery not in VALID_DELIVERY_MODES:
+        raise AutopilotRunnerValidationError(
+            f"Runner {clean_name!r} invalid delivery_mode {raw_delivery!r}; expected worktree_sync|remote_submit"
+        )
+
+    cloud_provider = str(raw.get("cloud_provider") or "").strip().lower()
+    if execution_env == "cloud" and not cloud_provider:
+        cloud_provider = _infer_cloud_provider(clean_name, argv)
+
+    raw_req_vars = raw.get("required_vars") or ()
+    if not isinstance(raw_req_vars, (list, tuple)):
+        raise AutopilotRunnerValidationError(f"Runner {clean_name!r} required_vars must be a list of strings")
+    required_vars = tuple(str(v).strip() for v in raw_req_vars if str(v).strip())
+
     desc = cns_autopilot_kernel.scrub_secrets(str(raw.get("description") or "")).strip()[:240]
     return RunnerSpec(
         name=clean_name,
@@ -585,6 +704,10 @@ def _parse_runner_entry(name: str, raw: Mapping[str, Any], *, source: str) -> Ru
         idle_timeout_seconds=idle_timeout_seconds,
         repeat_output_threshold=repeat_output_threshold,
         repeat_output_window_seconds=repeat_output_window_seconds,
+        execution_env=execution_env,
+        cloud_provider=cloud_provider,
+        delivery_mode=raw_delivery,
+        required_vars=required_vars,
     )
 
 
@@ -734,8 +857,12 @@ def resolve_runner(
 ) -> RunnerSpec:
     """Resolve a declarative runner by name (fails closed if unknown, disabled, or undeclared)."""
     clean_name = validate_runner_name(name)
-    registry = load_runner_registry(repo_root=repo_root, strict_permissions=strict_permissions)
-    spec = registry.get(clean_name) or preset_runners().get(clean_name)
+    registry = load_runner_registry(
+        repo_root=repo_root,
+        strict_permissions=strict_permissions,
+        include_presets=True,
+    )
+    spec = registry.get(clean_name)
     if spec is None:
         if clean_name == "custom-local":
             raise AutopilotRunnerValidationError(

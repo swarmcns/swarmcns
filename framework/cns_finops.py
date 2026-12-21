@@ -2161,6 +2161,8 @@ def _combine_rollup_and_ledger_records(repo_root: Path) -> tuple[list[dict[str, 
             "model": str(bucket.get("model") or "").strip(),
             "model_family": str(bucket.get("model_family") or "").strip(),
             "runner": str(bucket.get("runner") or "").strip(),
+            "execution_env": str(bucket.get("execution_env") or "local").strip().lower() or "local",
+            "cloud_provider": str(bucket.get("cloud_provider") or "").strip().lower(),
             "stage": str(bucket.get("stage") or "").strip(),
             "cost_source": b_cs,
             "attempt_outcome": str(bucket.get("attempt_outcome") or "active").strip().lower() or "active",
@@ -2220,6 +2222,8 @@ def _combine_rollup_and_ledger_records(repo_root: Path) -> tuple[list[dict[str, 
             "model": str(ev.get("model") or "").strip(),
             "model_family": str(ev.get("model_family") or "").strip(),
             "runner": str(ev.get("runner") or "").strip(),
+            "execution_env": str(ev.get("execution_env") or "local").strip().lower() or "local",
+            "cloud_provider": str(ev.get("cloud_provider") or "").strip().lower(),
             "stage": str(ev.get("stage") or "").strip(),
             "cost_source": ev_cs,
             "attempt_outcome": str(ev.get("attempt_outcome") or "active").strip().lower() or "active",
@@ -3320,6 +3324,10 @@ def compute_finops_leaderboard(
     summary_prefix_fallback_events = 0
     summary_unpriced_models: set[str] = set()
     summary_prefix_fallback_models: set[str] = set()
+    by_execution_env: dict[str, dict[str, Any]] = {
+        "local": {"events": 0, "tokens": 0, "cost_usd": 0.0, "providers": collections.Counter()},
+        "cloud": {"events": 0, "tokens": 0, "cost_usd": 0.0, "providers": collections.Counter()},
+    }
     unattr_breakdown: dict[str, dict[str, Any]] = {
         "multi_card_session": {"usd": 0.0, "events": 0},
         "swarm_worker_session": {"usd": 0.0, "events": 0},
@@ -3385,6 +3393,17 @@ def compute_finops_leaderboard(
         summary_cache_write += ev_cw
         summary_cache_denom += ev_denom
         summary_total_acus += ev_acus
+
+        ev_exec_env = str(rec.get("execution_env") or "local").strip().lower()
+        if ev_exec_env not in ("local", "cloud"):
+            ev_exec_env = "local"
+        env_bucket = by_execution_env[ev_exec_env]
+        env_bucket["events"] += rec["event_count"]
+        env_bucket["tokens"] += ev_tok
+        env_bucket["cost_usd"] += ev_cost
+        ev_cp = str(rec.get("cloud_provider") or "").strip().lower()
+        if ev_exec_env == "cloud" and ev_cp:
+            env_bucket["providers"][ev_cp] += rec["event_count"]
 
         grp["claim_count"] += rec["claim_count"]
         summary_claims += rec["claim_count"]
@@ -3749,6 +3768,17 @@ def compute_finops_leaderboard(
         "is_subscription_mode": is_subscription_mode,
         "cost_basis": cost_basis,
         "cost_display_label": cost_display_label,
+        "cloud_cost_usd": round(by_execution_env["cloud"]["cost_usd"], 6),
+        "cloud_tokens": int(by_execution_env["cloud"]["tokens"]),
+        "by_execution_env": {
+            env_k: {
+                "events": int(env_v["events"]),
+                "tokens": int(env_v["tokens"]),
+                "cost_usd": round(env_v["cost_usd"], 6),
+                "providers": dict(env_v["providers"]),
+            }
+            for env_k, env_v in by_execution_env.items()
+        },
     }
 
     return {
@@ -3765,6 +3795,9 @@ def compute_finops_leaderboard(
         },
         "rows": rows,
         "by_stage": by_stage,
+        "by_execution_env": summary["by_execution_env"],
+        "cloud_cost_usd": summary["cloud_cost_usd"],
+        "cloud_tokens": summary["cloud_tokens"],
         "summary": summary,
         "pricing_status": pricing_status,
         "pricing_warnings": pricing_warnings,

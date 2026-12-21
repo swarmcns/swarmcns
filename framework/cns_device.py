@@ -90,6 +90,7 @@ VALID_ATTEMPT_OUTCOMES: tuple[str, ...] = (
     "rework_rewind",
     "abandoned",
 )
+VALID_EXECUTION_ENVS: tuple[str, ...] = ("local", "cloud")
 JOINER_DEFAULT_DEVICE_CAPS: dict[str, Any] = {
     "max_tier": "standard",
     "gpu": {"available": False},
@@ -1045,6 +1046,8 @@ def _build_usage_event(
     source_fingerprint: str = "",
     acus: float = 0.0,
     unpriced: bool = False,
+    execution_env: str = "",
+    cloud_provider: str = "",
 ) -> dict[str, Any]:
     if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 0:
         raise ValueError("tokens must be a non-negative integer.")
@@ -1074,6 +1077,13 @@ def _build_usage_event(
         raise ValueError(
             f"attempt_outcome must be one of {', '.join(VALID_ATTEMPT_OUTCOMES)}; got {attempt_outcome!r}."
         )
+
+    clean_exec_env = str(execution_env or "").strip().lower()
+    if clean_exec_env and clean_exec_env not in VALID_EXECUTION_ENVS:
+        raise ValueError(
+            f"execution_env must be one of {', '.join(VALID_EXECUTION_ENVS)}; got {execution_env!r}."
+        )
+    clean_cloud_provider = str(cloud_provider or "").strip().lower()
 
     ref_epoch = float(now_epoch) if now_epoch is not None else time.time()
     if not math.isfinite(ref_epoch):
@@ -1114,6 +1124,10 @@ def _build_usage_event(
         ev["unpriced"] = True
     if clean_acus > 0.0:
         ev["acus"] = round(clean_acus, 6)
+    if clean_exec_env:
+        ev["execution_env"] = clean_exec_env
+    if clean_cloud_provider:
+        ev["cloud_provider"] = clean_cloud_provider
     return ev
 
 
@@ -1142,6 +1156,8 @@ def record_usage_event(
     source_fingerprint: str = "",
     acus: float = 0.0,
     unpriced: bool = False,
+    execution_env: str = "",
+    cloud_provider: str = "",
 ) -> dict[str, Any]:
     """Append a usage event to ``.eos-local/usage_ledger.json`` (0600) and archive/prune events > 7 days old."""
     event = _build_usage_event(
@@ -1167,6 +1183,8 @@ def record_usage_event(
         source_fingerprint=source_fingerprint,
         acus=acus,
         unpriced=unpriced,
+        execution_env=execution_env,
+        cloud_provider=cloud_provider,
     )
     clean_fingerprint = str(event.get("source_fingerprint") or "").strip()
     ref_epoch = float(event["ts_epoch"])

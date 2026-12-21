@@ -70,6 +70,10 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
     ),
     (
+        "SwarmCNS MCP bearer token",
+        re.compile(r"\bcns_mcp_[A-Za-z0-9_-]{20,}\b"),
+    ),
+    (
         "Bearer token",
         re.compile(
             r"\bBearer\s+(?!(?-i:[a-z]{1,18}(?:[./-][a-z]{1,18})+\.?)(?![A-Za-z0-9._~+/=-]))[A-Za-z0-9._~+/-]{20,}=*",
@@ -174,6 +178,7 @@ _SECRET_KIND_BY_LABEL: dict[str, str] = {
     "Linear API key": "linear_key",
     "Notion integration key": "notion_key",
     "JWT token": "jwt",
+    "SwarmCNS MCP bearer token": "cns_mcp_token",
     "Bearer token": "bearer_token",
     "Private key PEM header": "pem_private_key",
     "Database credential URL": "db_credential_url",
@@ -227,6 +232,7 @@ def _redact_preview(raw_match: str, kind: str) -> str:
         "pem_private_key",
         "db_credential_url",
         "bearer_token",
+        "cns_mcp_token",
         "jwt",
         "age_secret_key",
         "age_plugin_identity",

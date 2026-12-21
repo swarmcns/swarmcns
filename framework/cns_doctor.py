@@ -5007,6 +5007,53 @@ _GLOBAL_MCP_CONFIG_RELS_DOC23: tuple[str, ...] = (
 _SWARMCNS_MCP_ENTRY_NAMES: frozenset[str] = frozenset({"cns", "swarmcns", "eos"})
 _DOC23_MAX_CONFIG_BYTES = 1_048_576
 
+_REPO_CLOUD_CONFIG_RELS_DOC24: tuple[str, ...] = (
+    ".mcp.json",
+    ".claude/settings.json",
+    ".codex/config.toml",
+    ".cursor/mcp.json",
+    ".cursor/environment.json",
+    ".vscode/mcp.json",
+    ".github/workflows/copilot-setup-steps.yml",
+    ".github/copilot-instructions.md",
+    ".cns-cloud/cloud_setup.sh",
+    ".openhands/setup.sh",
+    ".devin/mcp.json",
+    ".antigravity/mcp.json",
+)
+_GLOBAL_CLOUD_CONFIG_RELS_DOC24: tuple[str, ...] = (
+    ".gemini/config/plugins/cns/mcp_config.json",
+    ".gemini/config/mcp_config.json",
+    ".gemini/settings.json",
+    ".cursor/mcp.json",
+    ".devin/mcp.json",
+    ".openhands/mcp.json",
+)
+_DOC24_ENV_PLACEHOLDER_RE = re.compile(
+    r"^(?:\$[A-Za-z_][A-Za-z0-9_]*|"
+    r"\$\{(?:env:|input:)?[A-Za-z_][A-Za-z0-9_]*\}|"
+    r"\$\{\{\s*secrets\.[A-Za-z_][A-Za-z0-9_.-]*\s*\}\}|"
+    r"<[A-Za-z0-9_.-]+>)$"
+)
+_DOC24_BEARER_HEADER_RE = re.compile(
+    r"""(?i)\bAuthorization\s*["']?\s*[:=]\s*["']?\s*Bearer\s+(\$\{\{[^}]*\}\}|\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*|<[^>]+>|[^\s"'`,;}\]]+)"""
+)
+_DOC24_HTTP_URL_RE = re.compile(r"""\bhttp://([A-Za-z0-9._\[\]:-]+)""", re.IGNORECASE)
+_DOC24_IGNORED_HTTP_HOSTS: frozenset[str] = frozenset(
+    {"www.w3.org", "schemas.microsoft.com", "json-schema.org", "example.com", "example.org"}
+)
+_DOC24_CODEX_BEARER_ENV_RE = re.compile(
+    r"""(?m)^\s*bearer_token_env_var\s*=\s*["']([^"']*)["']"""
+)
+_DOC24_BARE_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_DOC24_PRIVATE_MARKERS: tuple[str, ...] = (
+    "local_private",
+    ".cns-local/",
+    ".eos-local/",
+    "internal/private/",
+    "mcp_http_tokens.json",
+)
+
 
 def _scan_unmerged_branches_doc22(
     root: Path,
@@ -5320,6 +5367,187 @@ def _scan_unexpanded_tilde_mcp_configs_doc23(
         "files_scanned": files_scanned,
         "malformed_files": malformed_files,
         "flagged_files": flagged_files,
+    }
+
+
+def _scan_cloud_mcp_configs_doc24(
+    root: Path,
+    *,
+    include_global: bool = True,
+    home_dir: Path | None = None,
+    skipped: list[str] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Run read-only DOC-24 hygiene & secret audit across all 18 cloud/MCP config paths."""
+    try:
+        import cns_secret_patterns as _csp  # noqa: PLC0415
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_secret_patterns as _csp  # type: ignore[no-redef]
+
+    candidates: list[tuple[Path, str, Path, str, str]] = [
+        (root, rel, root / rel, rel, "repo") for rel in _REPO_CLOUD_CONFIG_RELS_DOC24
+    ]
+    if include_global:
+        raw_home = home_dir if home_dir is not None else Path.home()
+        eff_home = Path(raw_home).expanduser()
+        try:
+            eff_home = eff_home.resolve()
+        except OSError:
+            pass
+        for rel in _GLOBAL_CLOUD_CONFIG_RELS_DOC24:
+            gp = eff_home.joinpath(*Path(rel).parts)
+            candidates.append((eff_home, rel, gp, str(gp), "global"))
+
+    findings: list[dict[str, Any]] = []
+    seen_resolved: set[Path] = set()
+    files_scanned = 0
+    flagged_files = 0
+
+    for base_root, rel, cfg_path, display_path, scope in candidates:
+        try:
+            read_result = _doc23_read_contained_no_follow(
+                base_root,
+                rel,
+                max_bytes=_DOC23_MAX_CONFIG_BYTES,
+            )
+        except Exception as exc:  # noqa: BLE001 - unreadable config never crashes doctor
+            if skipped is not None and scope == "global":
+                skipped.append(f"{cfg_path} ({type(exc).__name__})")
+            continue
+        if read_result is None:
+            continue
+        resolved, raw = read_result
+        if resolved in seen_resolved:
+            continue
+        seen_resolved.add(resolved)
+        files_scanned += 1
+
+        issues: list[dict[str, str]] = []
+        highest_sev = "warning"
+
+        # 1. Canonical secret patterns (including raw cns_mcp_* bearer tokens)
+        secret_hits = _csp.scan_secrets(raw)
+        if secret_hits:
+            highest_sev = "error"
+            labels = sorted({str(h.get("kind") or "secret") for h in secret_hits})
+            issues.append(
+                {
+                    "issue": "raw_secret_detected",
+                    "severity": "error",
+                    "detail": f"secret pattern(s): {', '.join(labels)} ({len(secret_hits)} hit(s))",
+                }
+            )
+
+        # 2. Literal Authorization: Bearer <non-placeholder>
+        bearer_hits = 0
+        for m in _DOC24_BEARER_HEADER_RE.finditer(raw):
+            token_val = str(m.group(1) or "").strip()
+            if not token_val:
+                continue
+            if _DOC24_ENV_PLACEHOLDER_RE.fullmatch(token_val):
+                continue
+            bearer_hits += 1
+        if bearer_hits > 0:
+            highest_sev = "error"
+            issues.append(
+                {
+                    "issue": "literal_bearer_header",
+                    "severity": "error",
+                    "detail": f"{bearer_hits} literal Authorization: Bearer header(s) (use env placeholder)",
+                }
+            )
+
+        # 3. Non-TLS http:// URLs (error for remote hosts, warning for localhost/127.0.0.1/::1)
+        remote_http: list[str] = []
+        loopback_http: list[str] = []
+        for m in _DOC24_HTTP_URL_RE.finditer(raw):
+            hostport = str(m.group(1) or "").strip().lower()
+            if hostport.startswith("["):
+                host = hostport.split("]", 1)[0].lstrip("[")
+            else:
+                host = hostport.split(":", 1)[0]
+            if not host or host in _DOC24_IGNORED_HTTP_HOSTS:
+                continue
+            if host in ("localhost", "127.0.0.1", "::1"):
+                if host not in loopback_http:
+                    loopback_http.append(host)
+            elif host not in remote_http:
+                remote_http.append(host)
+        if remote_http:
+            highest_sev = "error"
+            issues.append(
+                {
+                    "issue": "non_tls_remote_url",
+                    "severity": "error",
+                    "detail": f"non-TLS remote http:// URL host(s): {', '.join(sorted(remote_http))}",
+                }
+            )
+        if loopback_http:
+            issues.append(
+                {
+                    "issue": "non_tls_loopback_url",
+                    "severity": "warning",
+                    "detail": f"plaintext loopback http:// URL host(s): {', '.join(sorted(loopback_http))}",
+                }
+            )
+
+        # 4. Codex bearer_token_env_var must be a bare env var name (no '$', no raw secret)
+        if rel.endswith(".codex/config.toml") or "bearer_token_env_var" in raw:
+            for m in _DOC24_CODEX_BEARER_ENV_RE.finditer(raw):
+                env_val = str(m.group(1) or "").strip()
+                if not env_val or "$" in env_val or not _DOC24_BARE_ENV_NAME_RE.fullmatch(env_val):
+                    highest_sev = "error"
+                    issues.append(
+                        {
+                            "issue": "invalid_bearer_token_env_var",
+                            "severity": "error",
+                            "detail": "Codex bearer_token_env_var must be a bare env var name (no '$' prefix or raw secret)",
+                        }
+                    )
+                    break
+
+        # 5. Private/local path or secret-store references
+        raw_low = raw.lower()
+        priv_found = [marker for marker in _DOC24_PRIVATE_MARKERS if marker in raw_low]
+        if priv_found:
+            highest_sev = "error"
+            issues.append(
+                {
+                    "issue": "private_ref_in_cloud_config",
+                    "severity": "error",
+                    "detail": f"private/local reference(s): {', '.join(priv_found)}",
+                }
+            )
+
+        if not issues:
+            continue
+
+        flagged_files += 1
+        summary_bits = "; ".join(item["detail"] for item in issues)
+        findings.append(
+            {
+                "code": "DOC-24",
+                "category": "cloud_config_hygiene",
+                "severity": highest_sev,
+                "path": display_path,
+                "summary": f"Cloud/MCP config {display_path} failed hygiene audit: {summary_bits}.",
+                "recommendation": (
+                    "Remove literal secrets, raw bearer tokens, private/local references, and non-TLS remote URLs "
+                    "from cloud/MCP configs. Use env placeholders ($VAR, ${VAR}, ${env:VAR}, or "
+                    "${{ secrets.VAR }}) and HTTPS URLs; rotate any exposed token with `cns mcp token revoke`."
+                ),
+                "auto_fixable": False,
+                "details": {
+                    "full_path": str(cfg_path),
+                    "scope": scope,
+                    "issues": issues,
+                },
+            }
+        )
+
+    return findings, {
+        "files_scanned": files_scanned,
+        "flagged_files": flagged_files,
+        "paths_checked": len(_REPO_CLOUD_CONFIG_RELS_DOC24) + len(_GLOBAL_CLOUD_CONFIG_RELS_DOC24),
     }
 
 
@@ -6362,9 +6590,28 @@ def run_doctor(
             details=tm23.get("details") if isinstance(tm23.get("details"), dict) else None,
         )
 
+    # 23. Cloud & MCP config secret/hygiene audit (DOC-24, read-only)
+    doc24_findings, cloud_config_summary = _scan_cloud_mcp_configs_doc24(
+        root,
+        include_global=include_global,
+        home_dir=eff_global_home,
+        skipped=skipped_global,
+    )
+    for cc24 in doc24_findings:
+        _add(
+            code=str(cc24.get("code") or "DOC-24"),
+            category=str(cc24.get("category") or "cloud_config_hygiene"),
+            severity=str(cc24.get("severity") or "error"),
+            path=str(cc24.get("path") or str(root)),
+            summary=str(cc24.get("summary") or ""),
+            recommendation=str(cc24.get("recommendation") or ""),
+            auto_fixable=bool(cc24.get("auto_fixable", False)),
+            details=cc24.get("details") if isinstance(cc24.get("details"), dict) else None,
+        )
+
     checks_executed = [
         f"DOC-{idx:02d}"
-        for idx in range(1, 24)
+        for idx in range(1, 25)
         if check_epics or idx not in (5, 6, 7, 12)
     ]
 
@@ -6418,6 +6665,7 @@ def run_doctor(
         "shipped_gc_summary": shipped_gc_summary,
         "unmerged_branches_summary": unmerged_branches_summary,
         "mcp_tilde_summary": mcp_tilde_summary,
+        "cloud_config_summary": cloud_config_summary,
         "runtime_health": runtime_health,
         "findings": findings,
         "cross_model_hint": cross_model_hint,

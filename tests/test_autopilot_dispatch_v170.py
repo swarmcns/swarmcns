@@ -783,7 +783,7 @@ def test_minimal_safe_path_user_local_bin_and_agy_spawn_diagnostics(
     monkeypatch.setenv("PATH", str(empty_bin))
     with caplog.at_level(logging.WARNING, logger="modules.autopilot.runners"):
         with pytest.raises(runners.AutopilotRunnerNotFoundError) as exc_info:
-            runners.launch_runner(["agy", "run"], cwd=tmp_path, env={"PATH": str(empty_bin)})
+            runners.launch_runner(["agy", "--print", "--output-format", "json"], cwd=tmp_path, env={"PATH": str(empty_bin)})
     exc = exc_info.value
     assert isinstance(exc, FileNotFoundError)
     assert isinstance(exc, runners.AutopilotRunnerError)

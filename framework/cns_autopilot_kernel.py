@@ -64,7 +64,13 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 try:
     import yaml  # type: ignore[import-untyped]
 except ImportError:  # pragma: no cover - optional PyYAML fallback
-    yaml = None  # type: ignore[assignment]
+    try:
+        import cns_yaml_fallback as yaml  # type: ignore[no-redef]
+    except ImportError:
+        try:
+            from . import cns_yaml_fallback as yaml  # type: ignore[no-redef]
+        except ImportError:
+            yaml = None  # type: ignore[assignment]
 
 def _storage_spi() -> Any:
     """Lazy-load pure-stdlib ``cns_storage`` (+ default ``git_plain`` factory)."""
@@ -581,6 +587,8 @@ MAX_SPI_PAYLOAD_BYTES_CAP = 2_097_152  # 2 MiB
 MINIMAL_SAFE_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 
 DEFAULT_RUN_RESERVATION_USD = 0.50
+DEFAULT_CLOUD_RUN_RESERVATION_USD = 2.00
+DEFAULT_MAX_CLOUD_DISPATCHES_PER_HOUR = 4
 DEFAULT_MAX_RUNNER_INVOCATIONS_PER_HOUR = 12
 DEFAULT_MAX_RUNNER_WALL_MINUTES_PER_HOUR = 90
 DEFAULT_MAX_CARD_FILES = 25
@@ -601,6 +609,7 @@ JOURNAL_PHASES: tuple[str, ...] = (
     "RUNNING",
     "VERIFYING_LOCAL",
     "CROSS_MODEL_AUDITING",
+    "CLOUD_DISPATCHED",
     "PR_OPENED",
     "DONE",
     "REWOUND_TODO",
@@ -610,7 +619,7 @@ JOURNAL_ACTIVE_PHASES: frozenset[str] = frozenset(
     {"CLAIMED", "RUNNING", "VERIFYING_LOCAL", "CROSS_MODEL_AUDITING"}
 )
 JOURNAL_TERMINAL_PHASES: frozenset[str] = frozenset(
-    {"PR_OPENED", "DONE", "REWOUND_TODO", "HELD"}
+    {"CLOUD_DISPATCHED", "PR_OPENED", "DONE", "REWOUND_TODO", "HELD"}
 )
 
 _PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -620,6 +629,7 @@ _OUTCOME_WIN = frozenset({"win", "success", "passed", "pass", "done"})
 _OUTCOME_LOSS = frozenset({"loss", "fail", "failed", "rewind", "error", "timeout", "halted"})
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bcns_mcp_[A-Za-z0-9_-]{20,}\b"), "[REDACTED_CNS_MCP_TOKEN]"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"), "[REDACTED_KEY]"),
     (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})\b"), "[REDACTED_GH_TOKEN]"),
     (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"), "[REDACTED_GOOGLE_KEY]"),
@@ -5211,6 +5221,8 @@ def resolve_effective_autopilot_limits(
         "max_runner_invocations_per_hour": DEFAULT_MAX_RUNNER_INVOCATIONS_PER_HOUR,
         "max_runner_wall_minutes_per_hour": DEFAULT_MAX_RUNNER_WALL_MINUTES_PER_HOUR,
         "default_run_cost_floor_usd": DEFAULT_RUN_RESERVATION_USD,
+        "default_cloud_run_reservation_usd": DEFAULT_CLOUD_RUN_RESERVATION_USD,
+        "max_cloud_dispatches_per_hour": DEFAULT_MAX_CLOUD_DISPATCHES_PER_HOUR,
         "consecutive_rollback_cooloff_threshold": 2,
         "rejected_pr_cooloff_threshold": 3,
         "canary_gate_enabled": True,
@@ -5445,6 +5457,8 @@ def resolve_effective_autopilot_limits(
         "idle_timeout_seconds": idle_timeout_seconds,
         "repeat_output_threshold": repeat_output_threshold,
         "repeat_output_window_seconds": repeat_output_window_seconds,
+        "default_cloud_run_reservation_usd": DEFAULT_CLOUD_RUN_RESERVATION_USD,
+        "max_cloud_dispatches_per_hour": DEFAULT_MAX_CLOUD_DISPATCHES_PER_HOUR,
         "runner_overrides": runner_overrides,
     }
 
@@ -5612,16 +5626,29 @@ def reserve_dispatch_slots(
     max_wall_minutes_per_hour: int = DEFAULT_MAX_RUNNER_WALL_MINUTES_PER_HOUR,
     hourly_cap_usd: float | None = None,
     max_active_workers: int | None = None,
+    execution_env: str = "local",
+    cloud_provider: str = "",
+    max_cloud_dispatches_per_hour: int | None = None,
     dry_run: bool = False,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
     """Atomically admit & reserve budget + hourly rate + worker slots under ``autopilot_dispatch_lock``."""
     root = Path(repo_root).expanduser().resolve()
     now = time.time() if now_ts is None else float(now_ts)
-    per_run_usd = max(DEFAULT_RUN_RESERVATION_USD, float(reservation_usd))
+    clean_exec_env = str(execution_env or "local").strip().lower()
+    if clean_exec_env not in ("local", "cloud"):
+        clean_exec_env = "local"
+    clean_cloud_provider = str(cloud_provider or "").strip().lower() if clean_exec_env == "cloud" else ""
+    base_floor = DEFAULT_CLOUD_RUN_RESERVATION_USD if clean_exec_env == "cloud" else DEFAULT_RUN_RESERVATION_USD
+    per_run_usd = max(base_floor, float(reservation_usd))
     eff_cap = float(cap_usd)
     eff_base_spent = max(0.0, float(base_spent_usd))
     max_inv = max(1, int(max_invocations_per_hour))
+    max_cloud_inv = (
+        max(1, int(max_cloud_dispatches_per_hour))
+        if max_cloud_dispatches_per_hour is not None
+        else DEFAULT_MAX_CLOUD_DISPATCHES_PER_HOUR
+    )
     max_wall_min = max(1.0, float(max_wall_minutes_per_hour))
     eff_max_workers = max(1, int(max_active_workers)) if max_active_workers is not None else None
 
@@ -5639,6 +5666,12 @@ def reserve_dispatch_slots(
         )
         hour_cutoff = now - 3600.0
         inv_1h = sum(1 for inv in doc["invocations"] if float(inv.get("ts") or 0.0) >= hour_cutoff)
+        cloud_inv_1h = sum(
+            1
+            for inv in doc["invocations"]
+            if float(inv.get("ts") or 0.0) >= hour_cutoff
+            and str(inv.get("execution_env") or "local").strip().lower() == "cloud"
+        )
         wall_min_1h = _effective_invocations_wall_seconds(
             root, doc["invocations"], hour_cutoff=hour_cutoff, now_ts=now
         ) / 60.0
@@ -5691,6 +5724,17 @@ def reserve_dispatch_slots(
                 "invocations_last_hour": inv_1h,
                 "wall_minutes_last_hour": round(wall_min_1h, 4),
             }
+        if clean_exec_env == "cloud" and cloud_inv_1h >= max_cloud_inv:
+            return {
+                "allowed": False,
+                "reason": "max_cloud_dispatches_per_hour_exceeded",
+                "reserved": [],
+                "effective_spent_usd": round(effective_spent, 6),
+                "active_reserved_usd": round(active_usd, 6),
+                "invocations_last_hour": inv_1h,
+                "cloud_dispatches_last_hour": cloud_inv_1h,
+                "wall_minutes_last_hour": round(wall_min_1h, 4),
+            }
         if wall_min_1h >= max_wall_min:
             return {
                 "allowed": False,
@@ -5705,6 +5749,7 @@ def reserve_dispatch_slots(
         admitted: list[dict[str, Any]] = []
         proj_spent = effective_spent
         proj_inv = inv_1h
+        proj_cloud_inv = cloud_inv_1h
         proj_cost_1h = cost_1h + active_usd
         cur_owner_pid = int(os.getpid())
         cur_owner_started = get_process_started_at(cur_owner_pid)
@@ -5717,13 +5762,25 @@ def reserve_dispatch_slots(
                 break
             if proj_inv >= max_inv:
                 break
+            if clean_exec_env == "cloud" and proj_cloud_inv >= max_cloud_inv:
+                break
             rid = f"res-{uuid.uuid4().hex[:12]}"
+            cand_exec_env = str(cand.get("execution_env") or clean_exec_env).strip().lower()
+            if cand_exec_env not in ("local", "cloud"):
+                cand_exec_env = clean_exec_env
+            cand_cloud_provider = (
+                str(cand.get("cloud_provider") or clean_cloud_provider).strip().lower()
+                if cand_exec_env == "cloud"
+                else ""
+            )
             rec = {
                 "reservation_id": rid,
                 "card_uid": str(cand.get("card_uid") or ""),
                 "epic_id": str(cand.get("epic_id") or ""),
                 "card_id": str(cand.get("card_id") or ""),
                 "runner": str(cand.get("runner") or ""),
+                "execution_env": cand_exec_env,
+                "cloud_provider": cand_cloud_provider,
                 "reserved_usd": round(per_run_usd, 6),
                 "actual_usd": None,
                 "owner_pid": cur_owner_pid,
@@ -5738,6 +5795,8 @@ def reserve_dispatch_slots(
             proj_spent += per_run_usd
             proj_cost_1h += per_run_usd
             proj_inv += 1
+            if cand_exec_env == "cloud":
+                proj_cloud_inv += 1
 
         if not admitted:
             return {
@@ -5759,6 +5818,8 @@ def reserve_dispatch_slots(
                         "created_at": rec["created_at"],
                         "card_uid": rec["card_uid"],
                         "runner": rec["runner"],
+                        "execution_env": rec.get("execution_env", "local"),
+                        "cloud_provider": rec.get("cloud_provider", ""),
                         "wall_seconds": 0.0,
                         "cost_usd": rec["reserved_usd"],
                         "reservation_id": rec["reservation_id"],
@@ -5792,6 +5853,8 @@ def reconcile_budget_reservation(
     session_id: str = "",
     claim_epoch: int = 0,
     attempt_outcome: str = "completed",
+    execution_env: str = "",
+    cloud_provider: str = "",
     record_usage: bool = True,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
@@ -5802,7 +5865,9 @@ def reconcile_budget_reservation(
     clean_wall = max(0.0, float(wall_seconds or 0.0))
 
     reconciled_cost = 0.0
-    reserved_floor = DEFAULT_RUN_RESERVATION_USD
+    rec_exec_env = str(execution_env or "").strip().lower()
+    rec_cloud_provider = str(cloud_provider or "").strip().lower()
+    reserved_floor = DEFAULT_CLOUD_RUN_RESERVATION_USD if rec_exec_env == "cloud" else DEFAULT_RUN_RESERVATION_USD
     rec_card_uid = str(card_uid or "").strip()
     rec_runner = str(runner or "").strip()
     cost_source = "estimated_floor"
@@ -5812,11 +5877,22 @@ def reconcile_budget_reservation(
         doc = _prune_and_normalize_reservations_doc(raw, now_ts=now)
         rec = doc["reservations"].get(clean_rid)
         if isinstance(rec, dict):
-            reserved_floor = max(DEFAULT_RUN_RESERVATION_USD, float(rec.get("reserved_usd") or DEFAULT_RUN_RESERVATION_USD))
+            if not rec_exec_env:
+                rec_exec_env = str(rec.get("execution_env") or "local").strip().lower()
+            if rec_exec_env not in ("local", "cloud"):
+                rec_exec_env = "local"
+            if not rec_cloud_provider and rec_exec_env == "cloud":
+                rec_cloud_provider = str(rec.get("cloud_provider") or "").strip().lower()
+            min_floor = DEFAULT_CLOUD_RUN_RESERVATION_USD if rec_exec_env == "cloud" else DEFAULT_RUN_RESERVATION_USD
+            reserved_floor = max(min_floor, float(rec.get("reserved_usd") or min_floor))
             if not rec_card_uid:
                 rec_card_uid = str(rec.get("card_uid") or "")
             if not rec_runner:
                 rec_runner = str(rec.get("runner") or "")
+        elif rec_exec_env not in ("local", "cloud"):
+            rec_exec_env = "local"
+        if rec_exec_env != "cloud":
+            rec_cloud_provider = ""
 
         if (
             actual_cost_usd is not None
@@ -5867,6 +5943,8 @@ def reconcile_budget_reservation(
                 claim_epoch=max(0, int(claim_epoch or 0)),
                 attempt_outcome=attempt_outcome if attempt_outcome in getattr(_eos_dev, "VALID_ATTEMPT_OUTCOMES", ("verified_done",)) else "verified_done",
                 source_fingerprint=f"ap-res:{clean_rid}" if clean_rid else "",
+                execution_env=rec_exec_env,
+                cloud_provider=rec_cloud_provider,
             )
         except Exception:  # noqa: BLE001
             usage_event = None
@@ -5876,6 +5954,8 @@ def reconcile_budget_reservation(
         "reservation_id": clean_rid,
         "reconciled_cost_usd": reconciled_cost,
         "cost_source": cost_source,
+        "execution_env": rec_exec_env,
+        "cloud_provider": rec_cloud_provider,
         "wall_seconds": round(clean_wall, 3),
         "usage_event": usage_event,
     }
@@ -9893,6 +9973,8 @@ __all__ = [
     "DEFAULT_MAX_CONSECUTIVE_FAILURES",
     "DEFAULT_MAX_CONSULT_WAIT_SECONDS",
     "DEFAULT_MAX_LEDGER_ENTRIES",
+    "DEFAULT_CLOUD_RUN_RESERVATION_USD",
+    "DEFAULT_MAX_CLOUD_DISPATCHES_PER_HOUR",
     "DEFAULT_MAX_RUNNER_INVOCATIONS_PER_HOUR",
     "DEFAULT_MAX_RUNNER_WALL_MINUTES_PER_HOUR",
     "DEFAULT_MAX_SELF_HEAL_RETRIES",

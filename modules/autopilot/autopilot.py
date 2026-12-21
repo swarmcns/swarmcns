@@ -49,6 +49,7 @@ import cns_autopilot_kernel  # noqa: E402
 import cns_backlog  # noqa: E402
 import cns_blueprints  # noqa: E402
 import cns_board  # noqa: E402
+import cns_cloud_brief  # noqa: E402
 import cns_config  # noqa: E402
 import cns_control_loops  # noqa: E402
 import cns_device  # noqa: E402
@@ -85,6 +86,8 @@ DEFAULT_RUNNER_TIMEOUT_SECONDS = 300.0
 DEFAULT_WATCHDOG_GRACE_SECONDS = watchdog.DEFAULT_GRACE_SECONDS
 DEFAULT_HEARTBEAT_SECONDS = watchdog.DEFAULT_HEARTBEAT_SECONDS
 DEFAULT_RUN_RESERVATION_USD = cns_autopilot_kernel.DEFAULT_RUN_RESERVATION_USD
+DEFAULT_CLOUD_RUN_RESERVATION_USD = cns_autopilot_kernel.DEFAULT_CLOUD_RUN_RESERVATION_USD
+DEFAULT_MAX_CLOUD_DISPATCHES_PER_HOUR = cns_autopilot_kernel.DEFAULT_MAX_CLOUD_DISPATCHES_PER_HOUR
 DEFAULT_MAX_RUNNER_INVOCATIONS_PER_HOUR = cns_autopilot_kernel.DEFAULT_MAX_RUNNER_INVOCATIONS_PER_HOUR
 DEFAULT_MAX_RUNNER_WALL_MINUTES_PER_HOUR = cns_autopilot_kernel.DEFAULT_MAX_RUNNER_WALL_MINUTES_PER_HOUR
 DEFAULT_MAX_AUTO_PROMOTED_FOLLOWONS_PER_WAVE = 3
@@ -966,6 +969,72 @@ def _select_ready_candidates(
                 return selected
 
     return selected
+
+
+def _allow_cloud_runners_enabled(
+    repo_config: Mapping[str, Any] | None,
+    master_policy: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True only when ``autopilot.allow_cloud_runners`` is explicitly opted in (default False)."""
+    if isinstance(master_policy, Mapping):
+        mp_ap = master_policy.get("autopilot") if isinstance(master_policy.get("autopilot"), Mapping) else {}
+        if mp_ap.get("allow_cloud_runners") is False or master_policy.get("allow_cloud_runners") is False:
+            return False
+    if not isinstance(repo_config, Mapping):
+        return False
+    ap_cfg = repo_config.get("autopilot") if isinstance(repo_config.get("autopilot"), Mapping) else {}
+    return bool(ap_cfg.get("allow_cloud_runners", False))
+
+
+def _effective_reservation_usd_for_runner(
+    ap_limits: Mapping[str, Any],
+    runner_spec: runners.RunnerSpec,
+) -> float:
+    base = float(ap_limits.get("default_run_reservation_usd") or DEFAULT_RUN_RESERVATION_USD)
+    if runner_spec.execution_env == "cloud":
+        cloud_floor = float(ap_limits.get("default_cloud_run_reservation_usd") or DEFAULT_CLOUD_RUN_RESERVATION_USD)
+        return max(DEFAULT_CLOUD_RUN_RESERVATION_USD, cloud_floor, base)
+    return base
+
+
+def _evaluate_runner_cloud_gate(
+    repo_root: Path,
+    *,
+    runner_spec: runners.RunnerSpec,
+    repo_config: Mapping[str, Any] | None,
+    master_policy: Mapping[str, Any] | None,
+    kill_or_pause_active: bool,
+    card_is_local_private: bool,
+    priv06_and_secrets_clean: bool = True,
+    quarantine_and_approval_clear: bool = True,
+    budget_and_lease_ok: bool = True,
+    card_scope: str = "public",
+) -> str:
+    """Evaluate ``evaluate_cloud_dispatch_gate()`` for cloud runners; returns ``allow_cloud_dispatch`` for local."""
+    if runner_spec.execution_env != "cloud":
+        return "allow_cloud_dispatch"
+    opted_in = _allow_cloud_runners_enabled(repo_config, master_policy=master_policy)
+    try:
+        policy = cns_privacy.load_privacy_policy(repo_root)
+        posture = str(policy.get("repo_posture") or "public").strip().lower()
+    except Exception:
+        posture = "public"
+    scope_norm = str(card_scope or "public").strip().lower()
+    if scope_norm in ("local_private", "_scope_conflict"):
+        scope_allowed = False
+    elif posture == "public":
+        scope_allowed = scope_norm == "public"
+    else:
+        scope_allowed = scope_norm in ("public", "repo_private")
+    return cns_cloud_brief.evaluate_cloud_dispatch_gate(
+        cloud_runner_opted_in=opted_in,
+        kill_or_pause_active=kill_or_pause_active,
+        card_is_local_private=card_is_local_private,
+        scope_allowed_for_posture=scope_allowed,
+        priv06_and_secrets_clean=priv06_and_secrets_clean,
+        quarantine_and_approval_clear=quarantine_and_approval_clear,
+        budget_and_lease_ok=budget_and_lease_ok,
+    )
 
 
 def _build_runner_invocation(
@@ -2622,12 +2691,18 @@ def _execute_claimed_card_worker(
         actual = reported_cost_usd if reported_cost_usd is not None else parsed_cost_usd
         if actual is not None and not isinstance(actual, bool) and math.isfinite(float(actual)) and float(actual) > 0.0:
             return round(float(actual), 6)
-        return float(eff_limits.get("default_run_reservation_usd") or DEFAULT_RUN_RESERVATION_USD)
+        return _effective_reservation_usd_for_runner(eff_limits, runner_spec)
 
     def _reconcile_on_exit(outcome_label: str) -> None:
         if not reservation_id:
             return
         actual_arg = reported_cost_usd if reported_cost_usd is not None else parsed_cost_usd
+        if outcome_label == "cloud_dispatched":
+            attempt_out = "active"
+        elif outcome_label == "win":
+            attempt_out = "completed"
+        else:
+            attempt_out = "rework_verify_fail"
         try:
             cns_autopilot_kernel.reconcile_budget_reservation(
                 primary_root,
@@ -2639,7 +2714,9 @@ def _execute_claimed_card_worker(
                 actor=agent_name,
                 session_id=worker_session_id,
                 claim_epoch=claim_epoch,
-                attempt_outcome="completed" if outcome_label == "win" else "rework_verify_fail",
+                attempt_outcome=attempt_out,
+                execution_env=runner_spec.execution_env,
+                cloud_provider=runner_spec.cloud_provider,
                 record_usage=True,
             )
         except Exception:  # noqa: BLE001
@@ -2797,9 +2874,97 @@ def _execute_claimed_card_worker(
         "target_paths": owns_paths,
         "capability": required_capability,
     }
+    is_cloud_runner = runner_spec.execution_env == "cloud"
+    is_remote_submit = runner_spec.delivery_mode == "remote_submit"
+    effective_base_prompt = startup_ctx["rendered_prompt"]
+    cloud_brief_result: dict[str, Any] | None = None
+    if is_cloud_runner:
+        pre_spawn_cloud_gate = _evaluate_runner_cloud_gate(
+            primary_root,
+            runner_spec=runner_spec,
+            repo_config=repo_config,
+            master_policy=master_policy,
+            kill_or_pause_active=bool(
+                budget_state.get("kill_switch_active")
+                or is_board_paused(primary_root)
+                or cns_mandates.is_autopilot_frozen(primary_root)
+            ),
+            card_is_local_private=bool(is_private),
+            priv06_and_secrets_clean=True,
+            quarantine_and_approval_clear=not bool(card.opt("hold") or card.opt("awaiting")),
+            budget_and_lease_ok=bool(budget_state.get("allows_launch", True)),
+            card_scope=str(card.opt("visibility") or ("local_private" if is_private else "public")),
+        )
+        if pre_spawn_cloud_gate != "allow_cloud_dispatch":
+            epic_mod.release_card(
+                ep,
+                card.id,
+                status="todo",
+                agent=agent_name,
+                session_id=eff_release_sid,
+                clear_worktree=True,
+                force=True,
+                expected_claim_epoch=claim_epoch,
+                note=f"Autopilot pre-spawn cloud dispatch gate denied ({pre_spawn_cloud_gate})",
+            )
+            _safe_transition("REWOUND_TODO", reason=pre_spawn_cloud_gate)
+            _best_effort_release_remote_lease()
+            return {
+                "card_uid": card_uid,
+                "card_id": card.id,
+                "epic_id": ep.name,
+                "ok": False,
+                "outcome": "loss",
+                "phase": "REWOUND_TODO",
+                "reason": pre_spawn_cloud_gate,
+                "worktree": str(worktree_path),
+                "branch": branch_name,
+                "run_id": eff_run_id,
+                "run_token": eff_run_token,
+            }
+        try:
+            cloud_brief_result = cns_cloud_brief.build_cloud_brief(
+                primary_root,
+                card.id,
+                epic=ep.name,
+                provider=runner_spec.cloud_provider or runner_spec.name,
+                acquire_lease=False,
+                agent_id=agent_name,
+                model_family=resolved_model_family if resolved_model_family != "unknown" else "",
+            )
+            effective_base_prompt = str(cloud_brief_result["prompt"])
+        except Exception as cb_exc:
+            cb_reason = f"deny_priv06_or_secret_detected:{type(cb_exc).__name__}"
+            epic_mod.release_card(
+                ep,
+                card.id,
+                status="todo",
+                agent=agent_name,
+                session_id=eff_release_sid,
+                clear_worktree=True,
+                force=True,
+                expected_claim_epoch=claim_epoch,
+                note=f"Autopilot cloud brief refused ({cb_reason})",
+            )
+            _safe_transition("REWOUND_TODO", reason=cb_reason)
+            _best_effort_release_remote_lease()
+            return {
+                "card_uid": card_uid,
+                "card_id": card.id,
+                "epic_id": ep.name,
+                "ok": False,
+                "outcome": "loss",
+                "phase": "REWOUND_TODO",
+                "reason": cb_reason,
+                "worktree": str(worktree_path),
+                "branch": branch_name,
+                "run_id": eff_run_id,
+                "run_token": eff_run_token,
+            }
+
     argv, child_env, stdin_text, prompt_arg_indices = _build_runner_invocation(
         runner_spec,
-        startup_ctx["rendered_prompt"],
+        effective_base_prompt,
         base_env=base_env,
         repo_root=primary_root,
         worktree_path=worktree_path,
@@ -2982,8 +3147,8 @@ def _execute_claimed_card_worker(
             active_proxy_env = active_proxy.child_env_overrides()
 
         while True:
-            attempt_prompt = startup_ctx["rendered_prompt"]
-            if extra_retry_prompt:
+            attempt_prompt = effective_base_prompt
+            if extra_retry_prompt and not is_cloud_runner:
                 attempt_prompt = attempt_prompt + "\n\n## Self-Heal Feedback\n" + extra_retry_prompt
             attempt_argv, attempt_env, attempt_stdin, attempt_prompt_idx = _build_runner_invocation(
                 runner_spec,
@@ -3203,6 +3368,48 @@ def _execute_claimed_card_worker(
             total_loc = int(diffstat.get("insertions") or 0) + int(diffstat.get("deletions") or 0)
             has_non_empty_diff = files_changed > 0
             diff_within_cap = (files_changed <= max_card_files) and (total_loc <= max_card_loc)
+
+            # Remote submit runners (async cloud jobs) exit 0 after submitting the job:
+            # transition RUNNING -> CLOUD_DISPATCHED, keep card in_progress, skip empty_diff
+            # rewind, and keep refs/cns/leases/* held until PR merges or is revoked.
+            if is_remote_submit:
+                final_outcome = "cloud_dispatched"
+                _safe_transition(
+                    "CLOUD_DISPATCHED",
+                    has_non_empty_diff=has_non_empty_diff,
+                    diff_within_cap=True,
+                    verify_receipt_fresh=False,
+                    cross_model_status="none",
+                    execution_env=runner_spec.execution_env,
+                    cloud_provider=runner_spec.cloud_provider,
+                    reason=f"remote_job_submitted:{runner_spec.name}",
+                )
+                return {
+                    "card_uid": card_uid,
+                    "card_id": card.id,
+                    "epic_id": ep.name,
+                    "ok": True,
+                    "outcome": "cloud_dispatched",
+                    "phase": "CLOUD_DISPATCHED",
+                    "reason": "cloud_job_submitted",
+                    "execution_env": runner_spec.execution_env,
+                    "cloud_provider": runner_spec.cloud_provider,
+                    "delivery_mode": runner_spec.delivery_mode,
+                    "escalation_tier": 0,
+                    "parsed_cost_usd": parsed_cost_usd,
+                    "cost_usd": _effective_cost_for_ledger(),
+                    "session_cost_usd": _effective_cost_for_session(),
+                    "auto_spawned": auto_spawn_info,
+                    "worktree": str(worktree_path),
+                    "branch": (cloud_brief_result or {}).get("branch") or branch_name,
+                    "diffstat": diffstat,
+                    "watchdog": wd_res,
+                    "run_id": eff_run_id,
+                    "run_token": eff_run_token,
+                    "lease_holder": lease_holder,
+                    "fencing_token": fencing_token,
+                    "lease_ref": lease_ref,
+                }
 
             # Runner exit-0 ALWAYS advances first to VERIFYING_LOCAL (NEVER directly to DONE).
             _safe_transition(
@@ -3998,7 +4205,8 @@ def _execute_claimed_card_worker(
         }
     finally:
         _proxy_stack.close()
-        _best_effort_release_remote_lease()
+        if final_outcome != "cloud_dispatched":
+            _best_effort_release_remote_lease()
         _reconcile_on_exit(final_outcome)
 
 
@@ -4789,6 +4997,31 @@ def _dispatch_epic_impl(
     else:
         active_quarantined_uids = [str(r.get("card_uid") or "") for r in active_quarantined_rows if r.get("card_uid")]
 
+    if runner_spec.execution_env == "cloud" and (
+        gate_allowed or gate_reason in ("deny_profile_disallows_card", "deny_card_not_ready_or_claimed")
+    ):
+        target_is_priv = bool(candidates[0][2]) if candidates else False
+        target_card_scope = (
+            str(candidates[0][1].opt("visibility") or ("local_private" if target_is_priv else "public"))
+            if candidates
+            else "public"
+        )
+        sel_cloud_gate = _evaluate_runner_cloud_gate(
+            primary_root,
+            runner_spec=runner_spec,
+            repo_config=eff_rc,
+            master_policy=eff_mp,
+            kill_or_pause_active=bool(ks_active or paused or frozen),
+            card_is_local_private=target_is_priv,
+            priv06_and_secrets_clean=True,
+            quarantine_and_approval_clear=bool(q_clear),
+            budget_and_lease_ok=bool(budget_state.get("allows_launch", True)),
+            card_scope=target_card_scope,
+        )
+        if sel_cloud_gate != "allow_cloud_dispatch":
+            gate_allowed = False
+            gate_reason = sel_cloud_gate
+
     if gate_allowed and not first_persona_ok:
         gate_allowed = False
         gate_reason = first_persona_err or "deny_unknown_persona"
@@ -5047,6 +5280,23 @@ def _dispatch_epic_impl(
             card_uid=cand_uid,
         ).get("cyclic_loop_detected"):
             continue
+        if runner_spec.execution_env == "cloud":
+            cand_cloud_gate = _evaluate_runner_cloud_gate(
+                primary_root,
+                runner_spec=runner_spec,
+                repo_config=eff_rc,
+                master_policy=eff_mp,
+                kill_or_pause_active=bool(ks_active or paused or frozen),
+                card_is_local_private=bool(is_priv),
+                priv06_and_secrets_clean=True,
+                quarantine_and_approval_clear=not bool(card.opt("hold") or card.opt("awaiting")),
+                budget_and_lease_ok=bool(budget_state.get("allows_launch", True)),
+                card_scope=str(card.opt("visibility") or ("local_private" if is_priv else "public")),
+            )
+            if cand_cloud_gate != "allow_cloud_dispatch":
+                if not first_reject_reason:
+                    first_reject_reason = cand_cloud_gate
+                continue
         eligible_candidates.append((ep, card, is_priv, p_spec_loop, cand_profile, route_loop))
 
     if not eligible_candidates:
@@ -5121,20 +5371,26 @@ def _dispatch_epic_impl(
                 "epic_id": ep.name,
                 "card_id": card.id,
                 "runner": runner_spec.name,
+                "execution_env": runner_spec.execution_env,
+                "cloud_provider": runner_spec.cloud_provider,
                 "run_token": rtok,
             }
         )
 
+    eff_reservation_usd = _effective_reservation_usd_for_runner(ap_limits, runner_spec)
     res_pack = cns_autopilot_kernel.reserve_dispatch_slots(
         primary_root,
         candidates=cand_payloads,
         cap_usd=float(budget_state["cap_usd"]),
         base_spent_usd=float(budget_state["base_spent_usd"]),
-        reservation_usd=ap_limits["default_run_reservation_usd"],
+        reservation_usd=eff_reservation_usd,
         max_invocations_per_hour=ap_limits["max_runner_invocations_per_hour"],
         max_wall_minutes_per_hour=ap_limits["max_runner_wall_minutes_per_hour"],
         hourly_cap_usd=budget_state["hourly_cap_usd"],
         max_active_workers=clamped_workers,
+        execution_env=runner_spec.execution_env,
+        cloud_provider=runner_spec.cloud_provider,
+        max_cloud_dispatches_per_hour=ap_limits.get("max_cloud_dispatches_per_hour"),
         dry_run=False,
     )
     reserved_slots = list(res_pack.get("reserved") or [])
