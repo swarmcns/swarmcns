@@ -1,0 +1,114 @@
+EOS Verification Receipt (v2.7.0)
+Card: S3-01
+Epic: EPIC_059_CLD
+Agent: coordinator-neon
+Git HEAD: 5b9bc1d8e0a9994647cddd9f2ef64c6273056c96
+Owned Files SHA-256: sha256:6f25173ef8438bf44d0d9315c41f40defe6d3303fe9720a07541778417341860
+Writer Tool: antigravity
+Command: sh -c '/usr/bin/python3 scripts/check_cns_invariants.py && /usr/bin/python3 scripts/export_cns_tables_to_lean.py --check && /usr/bin/python3 framework/epic.py sim-lab --suite cloud --json && /usr/bin/python3 framework/epic.py validate --strict --epic examples/EPIC_001_DEM && /usr/bin/python3 framework/epic.py check-rules --strict && /usr/bin/python3 -m pytest -q --disable-warnings tests/test_cloud_worker_mcp_tokens.py tests/test_v270_cloud_dashboard_ui.py tests/test_cns_cloud_init.py tests/test_cloud_brief_and_runners.py tests/test_cloud_git_proof_and_leases.py tests/test_readme_and_quickstart.py'
+Status: PASS
+Exit Code: 0
+Started (UTC): 2026-12-21T06:47:38Z
+Finished (UTC): 2026-12-21T06:49:06Z
+Duration (s): 87.256
+Receipt Schema: v2
+Claim Epoch: 0
+Command Argv JSON: ["sh", "-c", "/usr/bin/python3 scripts/check_cns_invariants.py && /usr/bin/python3 scripts/export_cns_tables_to_lean.py --check && /usr/bin/python3 framework/epic.py sim-lab --suite cloud --json && /usr/bin/python3 framework/epic.py validate --strict --epic examples/EPIC_001_DEM && /usr/bin/python3 framework/epic.py check-rules --strict && /usr/bin/python3 -m pytest -q --disable-warnings tests/test_cloud_worker_mcp_tokens.py tests/test_v270_cloud_dashboard_ui.py tests/test_cns_cloud_init.py tests/test_cloud_brief_and_runners.py tests/test_cloud_git_proof_and_leases.py tests/test_readme_and_quickstart.py"]
+Parsed Test Summary: 81 passed
+Holdout Gate: NONE
+
+--- STDOUT ---
+OK: all SwarmCNS AST, lock-order, HTTP-gate, asset, ops-PII, Unicode, isolation, secret-hygiene, context-budget, v1.9.3-privacy, brand-token, dashboard-i18n, front-door i18n, and formal sync invariants passed.
+OK: Lean 4 tables in formal/lean match live SwarmCNS Python functions.
+{
+  "suite": "cloud",
+  "all_passed": true,
+  "passed_count": 2,
+  "total_count": 2,
+  "elapsed_seconds": 12.328,
+  "token_cost_usd": 0.0,
+  "scenarios": [
+    {
+      "id": "cloud_mode_a_airgapped_cas_and_pr_proof",
+      "name": "Cloud Mode A (init + DOC-24 + bare-origin CAS race + squash-merge PR proof)",
+      "passed": true,
+      "elapsed_seconds": 11.925,
+      "detail": "init+DOC-24(clean/detect/restore) + CAS race(winner=worker-a) + disjoint squash-merge PR proof PASS"
+    },
+    {
+      "id": "cloud_mode_b_ttl_token_and_priv06_fence",
+      "name": "Cloud Mode B (TTL/ceiling/bind-card/PRIV-06/solo fencing/auto-revoke)",
+      "passed": true,
+      "elapsed_seconds": 0.342,
+      "detail": "TTL(401) + core ceiling(14 tools) + bind-card + local_private/PRIV-06 + escape wall + solo <untrusted_cloud_worker> + auto-revoke PASS"
+    }
+  ],
+  "rubric_grade": {
+    "schema_version": 1,
+    "rubric": "cns_sim_lab_default",
+    "rubric_version": 1,
+    "verdict": "pass",
+    "passed": true,
+    "hard_fail_gates_passed": true,
+    "hard_failed_criteria": [],
+    "total_weight": 1.0,
+    "weighted_score": 1.0,
+    "pass_threshold": 0.9,
+    "criteria": [
+      {
+        "id": "all_scenarios_passed",
+        "metric": "all_scenarios_passed",
+        "weight": 0.6,
+        "normalized_weight": 0.6,
+        "raw_value": true,
+        "score": 1.0,
+        "weighted_contribution": 0.6,
+        "min_score": 1.0,
+        "passed": true,
+        "hard_fail": true,
+        "hard_fail_triggered": false,
+        "reason": "ok"
+      },
+      {
+        "id": "scenario_pass_rate",
+        "metric": "scenario_pass_rate",
+        "weight": 0.25,
+        "normalized_weight": 0.25,
+        "raw_value": 1.0,
+        "score": 1.0,
+        "weighted_contribution": 0.25,
+        "min_score": 1.0,
+        "passed": true,
+        "hard_fail": false,
+        "hard_fail_triggered": false,
+        "reason": "ok"
+      },
+      {
+        "id": "zero_token_cost",
+        "metric": "zero_token_cost",
+        "weight": 0.15,
+        "normalized_weight": 0.15,
+        "raw_value": 0.0,
+        "score": 1.0,
+        "weighted_contribution": 0.15,
+        "min_score": 1.0,
+        "passed": true,
+        "hard_fail": true,
+        "hard_fail_triggered": false,
+        "reason": "ok"
+      }
+    ]
+  }
+}
+INFO: cards by status: todo 2 in_progress 0 blocked 0 done 0 deferred 0 dropped 0 moved 0 total 2
+INFO: decisions per UTC day: 
+WARN: LOG/2026-11-24.md is 149 bytes (under 300); a log file holds what happened that day, not a pointer
+OK: EPIC_001_DEM: 2 cards, 0 decisions (1 warnings)
+SwarmCNS Rule-Conflict Linter — scanned 1 rule file(s), 59 epic(s): 0 error(s), 0 warning(s), 0 info
+OK: no rule conflicts or naming-hygiene issues detected.
+........................................................................ [ 88%]
+.........                                                                [100%]
+81 passed in 37.11s
+
+--- STDERR ---
+

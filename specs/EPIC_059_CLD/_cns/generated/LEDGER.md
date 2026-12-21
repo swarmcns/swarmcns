@@ -10,14 +10,14 @@
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | S1 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 4 |
 | S2 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 3 |
-| S3 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **0** | **1** | **0** | **7** | **0** | **0** | **0** | **8** |
+| S3 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| **Total** | **0** | **0** | **0** | **8** | **0** | **0** | **0** | **8** |
 
 ## Spec coverage
 
 | Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
 |---|---|---|---|---|
-| 059_001_CLD_UNIVERSAL_CLOUD_REMOTE_AGENTS | 059_001_CLD_UNIVERSAL_CLOUD_REMOTE_AGENTS: 7 of 8 done | — | — | S1-01, S1-02, S1-03, S1-04, S2-01, S2-02, S2-03, S3-01 |
+| 059_001_CLD_UNIVERSAL_CLOUD_REMOTE_AGENTS | 059_001_CLD_UNIVERSAL_CLOUD_REMOTE_AGENTS: 8 of 8 done | — | — | S1-01, S1-02, S1-03, S1-04, S2-01, S2-02, S2-03, S3-01 |
 
 ## Cards
 
@@ -42,4 +42,4 @@
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S3-01](../work/S3-01.md) | Cold Cross-Model Verifier, Gate 5 full suite, Gate 5B live Browser QA, and Gate 6 release publish | in_progress | — | — | — | G3 | S2-01, S2-02, S2-03 |
+| [S3-01](../work/S3-01.md) | Cold Cross-Model Verifier, Gate 5 full suite, Gate 5B live Browser QA, and Gate 6 release publish | done | — | — | — | G3 | S2-01, S2-02, S2-03 |
