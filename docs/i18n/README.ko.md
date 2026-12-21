@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 155cf747a8932e720adcf7b1aecf8b978c6a2bf3b9a356a3fee7705278ecf9f0 -->
+<!-- cns-i18n-source-sha256: ef94f09c07465345fa696b4d4df78f0c08b297cd37c283a5cd818e1bc9a7d9fc -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 코딩 에이전트를 위한 중앙 신경계](../../docs/images/swarmcns-cover.png)
 
@@ -155,13 +155,15 @@ cns ui
 
 ---
 
-## `v2.7.0` 새로운 기능
+## `v2.7.1` 새로운 기능
 
-- **7개 플랫폼을 지원하는 범용 클라우드 및 원격 에이전트:** `cns cloud init` 명령 한 번과 `PyYAML`이 필요 없는 순수 POSIX 부트스트랩 스크립트로 Google Antigravity Remote Agents, Claude Code Cloud, OpenAI Codex Cloud, Cursor Cloud Agents, GitHub Copilot Coding Agent, Cognition Devin, OpenHands Cloud용 에어갭 및 실시간 MCP 어댑터를 생성합니다([클라우드 워커 및 샌드박스 핸드북](../../docs/handbooks/CLOUD_WORKERS_AND_SANDBOX_HANDBOOK.md) · [`CHANGELOG.md#270--2026-12-21`](../../CHANGELOG.md#270--2026-12-21)).
-- **최소 권한 클라우드 워커 MCP 및 시크릿 위생 점검:** 전용 `cloud_worker` 프로필(`14`개 도구, `7`개 프로필 총 `88`개, 기본 `20`개 유지)을 통해 필수 만료 시간, 카드 연동 자동 폐기, 비공개 카드 무조건 거부, 18개 클라우드·MCP 설정 파일 시크릿 점검(`DOC-24`)과 함께 HTTPS로 연결합니다.
-- **충돌 없는 클라우드 PR 및 내장 클라우드 시뮬레이션:** 병렬 클라우드 브랜치는 소유 파일과 해당 카드만 커밋하여 Squash/Rebase 병합 시 검증 영수증을 유지하면서 충돌을 방지하며, 3단계 다중 머신 점유 모델, 선택형 클라우드 Autopilot 프리셋 및 `$0` 클라우드 시뮬레이션(`cns sim-lab --suite cloud`)을 제공합니다.
+- **마이그레이션 후 듀얼 리드 플러그인 검색:** 배포된 모든 에픽 플러그인과 라이프사이클 헬퍼(`paper_changes`, `optional_audit`, `paper_trail`, `audit_state`, `knowledge`, `paper_trail_legacy`)가 공용 헬퍼(`cns_config.resolve_epic_subdir()`)로 `_cns/` 및 기존 `_eos/` 디렉터리를 해석하도록 수정하고 상시 CI 래칫으로 보호했습니다([`CHANGELOG.md#271--2026-12-21`](../../CHANGELOG.md#271--2026-12-21)).
+- **안전한 마이그레이션 범위 및 이력 증거 보호:** `cns migrate`는 디렉터리 이름 변경 전 `EPIC.md` 존재를 필수로 확인하고 `archive/`, `evidence/`, `snapshots/`, `custody/` 경로를 자동 보호하며 `--epic`, `--exclude`, `--active-only`, `--include-archived` 범위 제어를 추가했습니다([설치 및 마이그레이션 가이드](../../docs/INSTALLATION.md)).
+- **레거시 스키마 사전 점검 및 기능 등가성 검증:** `cns doctor`와 `cns migrate`가 기존 순차 리비전 원장을 읽기 전용으로 감지해(`--allow-legacy-plugins` 명시 전 `--apply` 차단) 마이그레이션 전후 카드·의사결정·플러그인·리비전 체인의 기능 등가성을 자동 검증합니다.
 
 ### 최근 릴리스
+
+- **7개 플랫폼을 지원하는 범용 클라우드 및 원격 에이전트 (`v2.7.0`):** Antigravity Remote, Claude Code Cloud, Codex Cloud, Cursor Cloud, GitHub Copilot Coding Agent, Devin, OpenHands용 원커맨드 어댑터(`cns cloud init`), 최소 권한 `cloud_worker` MCP 프로필(`14`개 도구, 총 `88`개), `DOC-24` 시크릿 점검, 충돌 없는 클라우드 PR 및 `$0` 클라우드 시뮬레이션을 제공합니다([클라우드 워커 및 샌드박스 핸드북](../../docs/handbooks/CLOUD_WORKERS_AND_SANDBOX_HANDBOOK.md) · [`CHANGELOG.md#270--2026-12-21`](../../CHANGELOG.md#270--2026-12-21)).
 
 - **FinOps 구독 결제 모드 및 검증 개선 (`v2.6.3`):** `api`/`subscription`(`API-equiv est.` 표시) 과금 전환, 자기 참조 검증 영수증 제외, 상위 저장소 설정 즉시 갱신을 추가했습니다([`CHANGELOG.md#263--2026-12-20`](../../CHANGELOG.md#263--2026-12-20)).
 
@@ -221,7 +223,7 @@ cns upstream status
 
 SwarmCNS는 Cursor, Claude Code, Codex, Antigravity를 넘나들며 약 **1,500만 줄의 에이전트 코드**를 작성한 경험에서 탄생했으며, 이후 SwarmCNS 자체를 사용해 자사 코드베이스의 멀티 IDE 메타스웜을 조율하며 성장했습니다. **Nova Spivack**이 제작·유지보수하고 있으며 다음 도구들이 협업해 구축했습니다:
 
-1. **Antigravity** — SwarmCNS `v0.1`부터 `v2.7.0`까지 주 빌더이자 멀티 에이전트 메타스웜 오케스트레이터로서 Git 네이티브 핵심 CLI, MCP 서버, 로컬 대시보드, 선택 모듈, 정형 검증 스위트를 주도.
+1. **Antigravity** — SwarmCNS `v0.1`부터 `v2.7.1`까지 주 빌더이자 멀티 에이전트 메타스웜 오케스트레이터로서 Git 네이티브 핵심 CLI, MCP 서버, 로컬 대시보드, 선택 모듈, 정형 검증 스위트를 주도.
 2. **Claude Code** — 크로스 IDE 공동 개발, 선택형 Theory & Reasoning 모듈 기여, 멀티 세션 테스트.
 3. **Codex** — 크로스 IDE 조율 테스트, CLI 개선, 코드 리뷰.
 4. **Grok Build (구 Cursor)** — 크로스 IDE 조율 테스트, 워크스페이스 통합, UI 개선.

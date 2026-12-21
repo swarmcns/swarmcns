@@ -4,16 +4,16 @@ from __future__ import annotations
 
 from typing import Any
 
-CNS_VERSION = "2.7.0"
+CNS_VERSION = "2.7.1"
 EOS_VERSION = CNS_VERSION
 
 CNS_WHATS_NEW: dict[str, Any] = {
     "version": CNS_VERSION,
-    "headline": "Universal Cloud & Remote Agents, Scoped HTTP MCP Tokens & Conflict-Free Cloud PRs",
+    "headline": "Safe Legacy Migration, Dual-Read Plugin Discovery & Functional Equivalence Verification",
     "highlights": [
-        "Turnkey `cns cloud init|status|verify` adapters for 7 cloud coding platforms (Antigravity Remote, Claude Code Cloud, Codex Cloud, Cursor Cloud, GitHub Copilot Coding Agent, Devin, and OpenHands) backed by pure-POSIX `cloud_setup.sh` and `PyYAML`-free air-gapped fallback.",
-        "Zero-trust `cloud_worker` HTTP MCP profile (`14`-tool allowlist, `88` total tools across `7` profiles, `core=20` unchanged) with mandatory TTL (`4h` default, `24h` max), `local_private` denial, canonical `--bind-epic`/`--bind-card` auto-revocation, `cns mcp token create|list|revoke`, and `DOC-24` cloud secret hygiene checks.",
-        "Conflict-free Card-Only cloud PR workflow, Squash/Rebase `Owned Files SHA-256` receipt equivalence, `PRIV-06`-safe `cns brief --cloud`, opt-in `CLOUD_DISPATCHED` Autopilot presets, and `cns sim-lab --suite cloud` (`85` Lean 4 modules / `14` TLA+ models).",
+        "Fixed distributed plugins and lifecycle helpers (`paper_trail.py`, `paper_changes.py`, `optional_audit.py`, `audit_state.py`, `knowledge.py`, and `paper_trail_legacy.py`) to share dual-read `_cns/` / `_eos/` directory resolution via `cns_config.resolve_epic_subdir()`, enforced by a permanent AST ratchet.",
+        "Hardened `cns migrate` with positive `EPIC.md` identification, automatic protection of historical `archive/`, `evidence/`, `snapshots/`, and `custody/` paths, and explicit `--epic`, `--exclude`, `--active-only`, and `--include-archived` scope controls.",
+        "Added read-only legacy paper lifecycle schema preflight (`detect_paper_lifecycle_schema()` + `cns doctor` `DOC-20` compatibility guidance, `--allow-legacy-plugins` opt-in) and mandatory before/after functional-equivalence verification across cards, decisions, plugins, and lifecycle chains.",
     ],
     "release_url": f"https://github.com/swarmcns/swarmcns/releases/tag/v{CNS_VERSION}",
 }

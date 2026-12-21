@@ -24,18 +24,19 @@ AUTHORITY = cns_config.load_config().get('approval_authority', 'Project Owner')
 
 def canonical(x): return json.dumps(x, ensure_ascii=False, sort_keys=True, indent=2).encode() + b'\n'
 def digest(x): return hashlib.sha256(x).hexdigest()
+def _read_bytes(p): return Path(p).read_bytes()
 def root(epic): return Path(epic if isinstance(epic, (str, Path)) else epic.root).resolve()
-def directory(epic): return root(epic) / '_eos/paper_changes'
+def directory(epic): return cns_config.resolve_epic_subdir(root(epic), 'paper_changes')
 
 def bind(path, **extra):
     p = Path(path).resolve()
-    return {'path': str(p), 'sha256': digest(p.read_bytes()) if p.is_file() else None, **extra}
+    return {'path': str(p), 'sha256': digest(_read_bytes(p)) if p.is_file() else None, **extra}
 
 def check_binding(b):
     try:
         if b.get('heading'):
             current = audit_state.section_hash(Path(b['path']).parent, {'path': Path(b['path']).name, 'heading': b['heading']})
-        else: current = digest(Path(b['path']).read_bytes())
+        else: current = digest(_read_bytes(b['path']))
     except (OSError, ValueError, KeyError): current = None
     return [] if current and current == b.get('sha256') else ['SOURCE_CHANGED_OR_MISSING: ' + b['path'] + (' / '+b['heading'] if b.get('heading') else '')]
 
@@ -165,11 +166,11 @@ def errors(data):
     return out
 
 def load(epic):
-    d=directory(epic); tip=json.loads((d/'HEAD.json').read_text()); previous='absent'; data=None
+    d=directory(epic); tip=json.loads(_read_bytes(d/'HEAD.json').decode('utf-8')); previous='absent'; data=None
     paths=sorted(d.glob('revision-*.json'))
     if len(paths)!=tip['revision']: raise ValueError('Missing history or uncommitted revision: inspect recovery; no automatic adoption')
     for n,path in enumerate(paths,1):
-        raw=path.read_bytes(); item=json.loads(raw)
+        raw=_read_bytes(path); item=json.loads(raw)
         if path.name!=f'revision-{n:06d}.json' or item['previous']!=previous: raise ValueError('Broken lifecycle history chain')
         data=item['ledger']; previous=digest(raw)
     if data is None or previous!=tip['sha256']: raise ValueError('Lifecycle tip mismatch')
@@ -234,6 +235,131 @@ def recovery_status(epic):
     try: _,sha=load(epic); return {'state':'consistent','sha256':sha}
     except (ValueError,OSError,KeyError) as e:
         return {'state':'requires-review','error':str(e),'revisions':[p.name for p in sorted(d.glob('revision-*.json'))], 'instruction':'Preserve files. Inspect preimage, actor, reason and candidate; restore missing history from backup or explicitly accept a complete orphan revision after review. Never delete a committed tip to reset history.'}
+
+
+def detect_paper_lifecycle_schema(epic):
+    """Read-only inspection of an epic's paper_changes directory and ledger schema.
+
+    Distinguishes:
+      - ``none``: no paper lifecycle directory or no authority/revision files present.
+      - ``v1_marker``: ``HEAD.json`` authority marker present with 0 revision files.
+      - ``v1_current``: ``HEAD.json`` + valid hash-linked sequential revisions matching current v1 schema.
+      - ``legacy_sequential_revisions``: valid hash-linked sequential ``revision-NNNNNN.json``
+        chain without ``HEAD.json`` (or missing v1 ``schema``/``repository`` fields).
+      - ``unknown_or_corrupt``: broken hash chain, missing/corrupt JSON, or ``HEAD.json`` tip mismatch.
+
+    Never modifies any file on disk.
+    """
+    d = directory(epic)
+    base = {
+        'schema_kind': 'none',
+        'directory': str(d),
+        'revision_count': 0,
+        'has_head': False,
+        'chain_valid': True,
+        'head_sha256': None,
+        'missing_fields': [],
+        'errors': [],
+        'recommendation': '',
+    }
+    if not d.is_dir():
+        return base
+    revisions = sorted(d.glob('revision-*.json'))
+    head_path = d / 'HEAD.json'
+    has_head = head_path.is_file()
+    base['revision_count'] = len(revisions)
+    base['has_head'] = has_head
+    if not has_head and not revisions:
+        return base
+
+    previous = 'absent'
+    latest_ledger = None
+    chain_errors = []
+    for n, path in enumerate(revisions, 1):
+        expected_name = f'revision-{n:06d}.json'
+        if path.name != expected_name:
+            chain_errors.append(f'Non-sequential revision filename: expected {expected_name}, found {path.name}')
+            break
+        try:
+            raw = _read_bytes(path)
+            item = json.loads(raw)
+        except (OSError, ValueError) as exc:
+            chain_errors.append(f'Unreadable revision {path.name}: {exc}')
+            break
+        if not isinstance(item, dict) or item.get('previous') != previous:
+            chain_errors.append(f'Broken lifecycle hash chain at {path.name}')
+            break
+        if 'ledger' not in item or not isinstance(item.get('ledger'), dict):
+            chain_errors.append(f'Missing or non-object ledger payload in {path.name}')
+            break
+        latest_ledger = item['ledger']
+        previous = digest(raw)
+
+    chain_valid = len(chain_errors) == 0
+    base['chain_valid'] = chain_valid
+    base['head_sha256'] = previous if (revisions and chain_valid) else None
+    base['errors'] = list(chain_errors)
+
+    if has_head and not revisions:
+        base['schema_kind'] = 'v1_marker'
+        return base
+
+    missing_fields = []
+    if not has_head:
+        missing_fields.append('HEAD.json')
+    if isinstance(latest_ledger, dict):
+        if latest_ledger.get('schema') != 1:
+            missing_fields.append('schema')
+        if not latest_ledger.get('repository'):
+            missing_fields.append('repository')
+    base['missing_fields'] = missing_fields
+
+    if not chain_valid:
+        base['schema_kind'] = 'unknown_or_corrupt'
+        base['recommendation'] = (
+            'Preserve all revision files unchanged and inspect chain integrity before migrating.'
+        )
+        return base
+
+    if not has_head:
+        base['schema_kind'] = 'legacy_sequential_revisions'
+        base['recommendation'] = (
+            'Legacy sequential paper lifecycle ledger detected '
+            f'({len(revisions)} revision(s), missing: {", ".join(missing_fields)}). '
+            'Run SwarmCNS in dual-read compatibility mode alongside your legacy lifecycle validator '
+            '(or integrations/legacy_lifecycle/paper_trail_legacy.py), or pass --allow-legacy-plugins '
+            'to `cns migrate --apply` only after confirming your validator reads `_cns/paper_changes`.'
+        )
+        return base
+
+    # has_head and revisions exist and chain is valid: verify HEAD.json tip matches
+    try:
+        tip = json.loads(_read_bytes(head_path).decode('utf-8'))
+    except (OSError, ValueError) as exc:
+        base['schema_kind'] = 'unknown_or_corrupt'
+        base['chain_valid'] = False
+        base['errors'].append(f'Unreadable HEAD.json: {exc}')
+        base['recommendation'] = 'Preserve files and run `paper_trail.py recover --epic <epic>` before migrating.'
+        return base
+
+    if not isinstance(tip, dict) or tip.get('revision') != len(revisions) or tip.get('sha256') != previous:
+        base['schema_kind'] = 'unknown_or_corrupt'
+        base['chain_valid'] = False
+        base['errors'].append('HEAD.json tip does not match revision chain head')
+        base['recommendation'] = 'Preserve files and run `paper_trail.py recover --epic <epic>` before migrating.'
+        return base
+
+    if missing_fields:
+        base['schema_kind'] = 'legacy_sequential_revisions'
+        base['recommendation'] = (
+            'Paper lifecycle ledger has HEAD.json but is missing v1 required fields '
+            f'({", ".join(missing_fields)}). Keep dual-read compatibility mode or pass '
+            '--allow-legacy-plugins after confirming custom validator compatibility.'
+        )
+        return base
+
+    base['schema_kind'] = 'v1_current'
+    return base
 
 def repository_problems(r):
     out=binding_problems(r['files']+r['dependencies'])
@@ -366,7 +492,7 @@ def markdown(v,compact=False):
         lines += [f'- {c["id"]} ({kinds}; {c["status"]}; supersession mentioned: {c.get("reported_supersession",False)}; owner {c["owner"]}): [{c["source_id"]}](<{c["source"]["path"]}>) — '+ ' '.join(c['text'].split())[:220]]
     return '\n'.join(line.rstrip() for line in lines).rstrip()+'\n'
 
-def summary(v):
+def summary(v, meta_dir='_cns'):
     p=v['paper'];rows=v['rows']
     lines=[f"# What remains for {p['id']} ({p['card']})", '',
         f"{len(rows)} finding-linked actions; {len(v['historical_cases'])} historical/context records.",
@@ -375,7 +501,7 @@ def summary(v):
     lines += [f"- {r['action']['id']}: {r['action']['title']} — technical {r['action']['technical']['status']}, manuscript {r['manuscript']['status']}, publication {r['manuscript']['publication']['status']}." for r in rows if r['active'] and not r['ready']][:8]
     approved=[r for r in rows if r['ready'] and r['manuscript']['status']=='approved']
     lines+=['',f"Approved/unapplied instructions: {len(approved)}. Applied/verified: {sum(r['manuscript']['status'] in ('applied','verified') for r in rows if r['active'])}.",f"Coverage/reconciliation blockers: {len(v['blockers'])}; publication identity blockers: {len(v['publication_blockers'])}.", '',
-        'Full live details: add --full (or --json). Snapshot: _eos/generated/paper_changes/'+p['short_id']+'.md.',
+        f'Full live details: add --full (or --json). Snapshot: {meta_dir}/generated/paper_changes/'+p['short_id']+'.md.',
         'Historical supersession mentions remain proposals for owner reconciliation, not active approved edits.']
     return '\n'.join(line.rstrip() for line in lines).rstrip()+'\n'
 
@@ -393,6 +519,6 @@ def main():
             fresh=context(args.epic,data)
             print(json.dumps({'revision':sha,'papers':len(data['papers']),'actions':len(data['actions']),'historical_cases':len(data['historical_cases']),'errors':structural,'action_freshness_issues':{k:v for k,v in fresh.items() if v},'note':'Pending coverage, mapping and scientific work is not clearance.'},indent=2));raise SystemExit(bool(structural))
         if not args.paper: raise ValueError('show requires --paper')
-        v=paper_view(args.epic,data,args.paper);print(canonical(v).decode() if args.json else markdown(v) if args.full else summary(v).rstrip())
+        v=paper_view(args.epic,data,args.paper);meta_dir=cns_config.resolve_epic_meta_dir(root(args.epic)).name;print(canonical(v).decode() if args.json else markdown(v) if args.full else summary(v, meta_dir=meta_dir).rstrip())
     except (ValueError,OSError,KeyError) as e:ap.exit(1,str(e)+'\n')
 if __name__=='__main__':main()

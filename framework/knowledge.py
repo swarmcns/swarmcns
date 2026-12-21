@@ -181,7 +181,8 @@ def load(config):
                     if item['kind']=='file' and current!=expected:problems.append({'id':cid,'status':item['index_status']})
                     item['actual_source_sha256']=current
                     records[cid]={**item,'id':cid,'owner_repo':name,'source_root':str(root),'fingerprint':current}
-        for card in sorted((ep/'_eos/work').glob('*.md')):
+        work_dir = cns_config.resolve_epic_subdir(ep, 'work')
+        for card in sorted(work_dir.glob('*.md')):
             meta=cs.front(card.read_bytes());cid=name+'/card/'+meta['id']
             records[cid]={'id':cid,'kind':'card','owner_repo':name,'title':meta.get('title'),'status':meta.get('status'),'source':str(card),'fingerprint':hashfile(card)}
     for relfile in d.get('relation_files',[]):

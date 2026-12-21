@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.7.1 — 2026-12-21
+
+### Fixed
+- **Dual-Read Plugin & Lifecycle Helper Directory Resolution (`framework/cns_config.py`, `framework/paper_trail.py`, `framework/epic_plugins/paper_changes.py`, `framework/epic_plugins/optional_audit.py`, `framework/audit_state.py`, `framework/knowledge.py`, `integrations/legacy_lifecycle/paper_trail_legacy.py`):** Added shared `cns_config.resolve_epic_subdir()` (preferring `_cns/<subdir>`, falling back to legacy `_eos/<subdir>`) and removed all hardcoded `_eos/` path literals across distributed epic plugins and lifecycle helpers so `paper_changes.installed(epic)`, `optional_audit.installed(epic)`, `audit_state.render_files()`, `knowledge.load()`, and `paper_trail_legacy.load()` continue working seamlessly after `cns migrate --apply`. Added a permanent AST ratchet (`check_v271_plugin_dual_read_ratchet()` in `scripts/check_cns_invariants.py`) preventing regressions.
+
+### Added
+- **Safe Migration Scope Controls & Historical Evidence Protection (`framework/epic.py`):** Hardened `cns migrate` (`run_repo_migration()`) to require positive epic identification (`EPIC.md` inside `_eos/`) before renaming directories and to skip historical/evidence paths (`archive/`, `archives/`, `evidence/`, `snapshots/`, `snapshot/`, `backups/`, `custody/`, `checkpoints/`, `migration/`) by default, reporting every skipped directory with its exact reason. Added `--epic`, `--exclude`, `--active-only`, and `--include-archived` scope flags.
+- **Legacy Paper Lifecycle Schema Preflight & `DOC-20` Compatibility Guidance (`framework/paper_trail.py`, `framework/epic.py`, `framework/cns_doctor.py`):** Added read-only `detect_paper_lifecycle_schema()` to identify sequential hash-linked legacy ledgers missing `HEAD.json` or v1 required fields (`schema`, `repository`) and validate full revision chain integrity. `cns doctor` (`DOC-20`) surfaces explicit dual-read compatibility guidance without breaking `doctor --strict` on valid legacy repos (and emits a `warning` on corrupt chains); `cns migrate --apply` fails closed before mutating any file until `--allow-legacy-plugins` is passed (and unconditionally refuses corrupt chains).
+- **Mandatory Post-Migration Functional-Equivalence Gate (`framework/epic.py`):** `cns migrate --apply` now snapshots every migrated epic before and after conversion (card counts/IDs, decision counts/IDs, plugin discovery, paper-trail schema/chain head SHA-256, and validation error parity) and returns exit code `1` with structured `equivalence.diffs` on any regression.
+
 ## 2.7.0 — 2026-12-21
 
 ### Added

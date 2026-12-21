@@ -589,9 +589,11 @@ def test_v200_migrate_dry_run_previews_lock_files_and_tool_path(
         encoding="utf-8",
     )
     (repo / "_eos" / "work").mkdir(parents=True)
+    (repo / "_eos" / "EPIC.md").write_text("---\nid: EPIC_000_ROOT\nstatus: active\n---\n", encoding="utf-8")
     (repo / "_eos" / ".eos.lock").write_text("{}", encoding="utf-8")
     ep_dir = repo / "specs" / "EPIC_001_DRY"
     (ep_dir / "_eos" / "work").mkdir(parents=True)
+    (ep_dir / "_eos" / "EPIC.md").write_text("---\nid: EPIC_001_DRY\nstatus: active\n---\n", encoding="utf-8")
     (ep_dir / "_eos" / ".eos.lock").write_text("{}", encoding="utf-8")
 
     capsys.readouterr()

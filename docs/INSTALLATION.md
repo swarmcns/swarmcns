@@ -292,7 +292,9 @@ python3 /path/to/swarmcns/scripts/install.py --destination /path/to/project --up
 
 Repositories initialized prior to `v2.0.0` (`eos/`, `_eos/`, `.eos-*`, `specs/EOS_HOME.md`) continue working immediately via automatic dual-read, or can be upgraded cleanly with `cns migrate`:
 
-- **Dry-run by default:** Running `cns migrate` (or `cns migrate --dry-run`) previews every planned move without touching files, and `--apply` never overwrites an existing canonical target (collisions are preserved and reported).
+- **Dry-run by default:** Running `cns migrate` (or `cns migrate --dry-run`) previews every planned move, skipped path, and preflight finding without touching files, and `--apply` never overwrites an existing canonical target (collisions are preserved and reported).
+- **Positive epic identification & historical evidence protection:** `cns migrate` requires an `EPIC.md` inside `_eos/` before renaming a directory and automatically skips historical evidence and snapshot folders (`archive/`, `archives/`, `evidence/`, `snapshots/`, `custody/`, `backups/`, `checkpoints/`). Narrow or adjust scope explicitly with `--epic <path-or-id>`, `--exclude <glob-or-segment>`, `--active-only`, or `--include-archived`.
+- **Legacy lifecycle schema preflight & functional-equivalence gate:** Before mutating any file, `cns migrate` and `cns doctor` (`DOC-20`) inspect paper lifecycle ledgers read-only. If an older sequential revision ledger (missing `HEAD.json` or v1 schema fields) is detected, `cns migrate --apply` fails closed with dual-read compatibility guidance until you explicitly pass `--allow-legacy-plugins` (corrupt chains are always blocked). Every `--apply` run verifies before/after functional equivalence across cards, decisions, installed plugins, lifecycle revision hashes, and validation parity.
 - **Legacy `EOS_*` keys preserved:** `cns migrate` preserves legacy `EOS_*` environment variables, config keys, and card/frontmatter keys in place via SwarmCNS dual-read without rewriting them out from under existing scripts.
 - **Standard Git rollback:** Commit or stash local changes before running `--apply`. If you ever want to roll back a layout migration, use standard Git (`git checkout` for uncommitted renames or `git revert` for a committed migration).
 
@@ -303,8 +305,8 @@ git status
 # 2. Preview planned legacy -> SwarmCNS layout moves (dry-run by default)
 cns migrate --dry-run
 
-# 3. Apply non-destructive migration when ready
-cns migrate --apply
+# 3. Apply non-destructive migration (or scope to active epics / one epic)
+cns migrate --apply --active-only
 ```
 
 ```sh

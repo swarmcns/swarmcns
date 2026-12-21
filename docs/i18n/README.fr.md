@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 155cf747a8932e720adcf7b1aecf8b978c6a2bf3b9a356a3fee7705278ecf9f0 -->
+<!-- cns-i18n-source-sha256: ef94f09c07465345fa696b4d4df78f0c08b297cd37c283a5cd818e1bc9a7d9fc -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — Le Système Nerveux Central pour Agents de Code IA](../../docs/images/swarmcns-cover.png)
 
@@ -155,13 +155,15 @@ Ou collez le **[Prompt de Démarrage](../../instructions/GET_STARTED_PROMPT.md)*
 
 ---
 
-## Nouveautés de la `v2.7.0`
+## Nouveautés de la `v2.7.1`
 
-- **Agents Cloud et Distants Universels sur 7 Plateformes :** Générez en une commande (`cns cloud init`) et un script POSIX sans `PyYAML` des adaptateurs hors ligne et MCP en direct pour Google Antigravity Remote Agents, Claude Code Cloud, OpenAI Codex Cloud, Cursor Cloud Agents, GitHub Copilot Coding Agent, Cognition Devin et OpenHands Cloud ([Manuel Workers Cloud et Sandboxes](../../docs/handbooks/CLOUD_WORKERS_AND_SANDBOX_HANDBOOK.md) · [`CHANGELOG.md#270--2026-12-21`](../../CHANGELOG.md#270--2026-12-21)).
-- **Accès MCP Restreint pour Workers Cloud & Hygiène des Secrets :** Connectez vos VMs cloud en HTTPS via le profil à moindre privilège `cloud_worker` (`14` outils, `88` au total sur `7` profils, défaut compact de `20` inchangé) avec durée de vie obligatoire, révocation automatique liée à la carte, refus inconditionnel des cartes privées et audit de secrets sur 18 fichiers de configuration (`DOC-24`).
-- **PRs Cloud Sans Conflit & Simulation Intégrée :** Les branches parallèles ne valident que leurs propres fichiers et leur carte afin que les fusions Squash/Rebase restent sans conflit tout en préservant les reçus de vérification, avec un modèle multi-machines à trois niveaux, des préréglages Autopilot optionnels et `cns sim-lab --suite cloud` (`$0`).
+- **Découverte de plugins en double lecture après migration :** Tous les plugins distribués et assistants de cycle de vie (`paper_changes`, `optional_audit`, `paper_trail`, `audit_state`, `knowledge` et `paper_trail_legacy`) résolvent désormais `_cns/` et l'ancien `_eos/` via un unique assistant partagé (`cns_config.resolve_epic_subdir()`), garanti par un garde-fou CI permanent ([`CHANGELOG.md#271--2026-12-21`](../../CHANGELOG.md#271--2026-12-21)).
+- **Portée de migration sûre & protection des preuves historiques :** `cns migrate` exige désormais une identification positive par `EPIC.md` avant tout renommage, ignore automatiquement les dossiers historiques (`archive/`, `evidence/`, `snapshots/`, `custody/`) et ajoute `--epic`, `--exclude`, `--active-only` et `--include-archived` ([Guide d'installation et de migration](../../docs/INSTALLATION.md)).
+- **Contrôle préalable des schémas hérités & équivalence fonctionnelle :** `cns doctor` et `cns migrate` détectent en lecture seule les journaux séquentiels hérités (bloquant `--apply` tant que `--allow-legacy-plugins` n'est pas fourni) et vérifient avant/après l'équivalence des cartes, décisions, plugins et chaînes de révision.
 
 ### Versions Récentes
+
+- **Agents Cloud et Distants Universels sur 7 Plateformes (`v2.7.0`) :** Adaptateurs prêts à l'emploi (`cns cloud init`) pour Antigravity Remote, Claude Code Cloud, Codex Cloud, Cursor Cloud, GitHub Copilot Coding Agent, Devin et OpenHands, avec profil MCP `cloud_worker` (`14` outils, `88` au total), audit `DOC-24`, PRs sans conflit et simulation `$0` ([Manuel Workers Cloud et Sandboxes](../../docs/handbooks/CLOUD_WORKERS_AND_SANDBOX_HANDBOOK.md) · [`CHANGELOG.md#270--2026-12-21`](../../CHANGELOG.md#270--2026-12-21)).
 
 - **Facturation par Abonnement FinOps & Reçus (`v2.6.3`) :** Bascule entre vues `api` et `subscription` (`API-equiv est.`), exclusions autoréférentielles sur les reçus de vérification et actualisation immédiate des paramètres du dépôt parent ([`CHANGELOG.md#263--2026-12-20`](../../CHANGELOG.md#263--2026-12-20)).
 
@@ -220,7 +222,7 @@ Retrouvez chaque sous-commande, opération du tableau Metaswarm, contrôle de ba
 
 SwarmCNS est né de l'écriture d'environ **15 millions de lignes de code agentique** entre Cursor, Claude Code, Codex et Antigravity — puis de l'utilisation de SwarmCNS lui-même pour coordonner des Metaswarms multi-IDE sur son propre code source. Créé et maintenu par **Nova Spivack**, SwarmCNS a été construit de façon collaborative grâce à :
 
-1. **Antigravity** — Bâtisseur principal et orchestrateur Metaswarm multi-agents de la `v0.1` à la `v2.7.0`, pilotant la CLI centrale native Git, le serveur MCP, le tableau de bord local, les modules optionnels et la suite de vérification formelle.
+1. **Antigravity** — Bâtisseur principal et orchestrateur Metaswarm multi-agents de la `v0.1` à la `v2.7.1`, pilotant la CLI centrale native Git, le serveur MCP, le tableau de bord local, les modules optionnels et la suite de vérification formelle.
 2. **Claude Code** — Co-développement inter-IDE, contributions au module optionnel Théorie & Raisonnement et tests multi-sessions.
 3. **Codex** — Tests de coordination inter-IDE, affinage de la CLI et revues de code.
 4. **Grok Build (anciennement Cursor)** — Tests de coordination inter-IDE, intégration workspace et itérations UI.

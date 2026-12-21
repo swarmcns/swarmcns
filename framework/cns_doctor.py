@@ -4868,6 +4868,7 @@ def _scan_legacy_eos_paths_doc20(
     # Only flag DOC-20 if actual legacy EOS paths/files remain (not pure missing .gitignore entries covered by DOC-01)
     legacy_path_actions = [a for a in pending_actions if a.get("kind") != "gitignore"]
     conflicts = _filter_source_historical(list(preview.get("conflicts") or []))
+    legacy_schemas = list(preview.get("legacy_schemas") or [])
 
     if legacy_path_actions:
         sample = ", ".join(f"{a['source']} -> {a['target']}" for a in legacy_path_actions[:4])
@@ -4880,13 +4881,13 @@ def _scan_legacy_eos_paths_doc20(
                 "path": str(legacy_path_actions[0].get("source") or root),
                 "summary": (
                     f"{len(legacy_path_actions)} legacy EOS path(s) still present ({sample}{extra}). "
-                    "Dual-read keeps everything working, or migrate cleanly to SwarmCNS v2.0.0 `cns/` paths."
+                    "Dual-read keeps everything working, or migrate cleanly to SwarmCNS `cns/` paths."
                 ),
                 "recommendation": (
                     "Preview with `cns migrate --dry-run`, or migrate automatically with "
                     "`cns doctor --fix-legacy-paths` / `cns migrate --apply`."
                 ),
-                "auto_fixable": not is_source_repo,
+                "auto_fixable": not is_source_repo and not bool(preview.get("preflight_blockers")),
                 "details": {
                     "actions": legacy_path_actions,
                     "conflicts": conflicts,
@@ -4908,10 +4909,38 @@ def _scan_legacy_eos_paths_doc20(
             }
         )
 
+    for ls in legacy_schemas:
+        skind = str(ls.get("schema_kind") or "legacy_sequential_revisions")
+        is_corrupt = skind == "unknown_or_corrupt"
+        missing = ", ".join(str(m) for m in (ls.get("missing_fields") or []))
+        ep_label = str(ls.get("epic") or ".")
+        findings.append(
+            {
+                "code": "DOC-20",
+                "category": "legacy_paper_lifecycle_schema",
+                "severity": "warning" if is_corrupt else "info",
+                "path": ep_label,
+                "summary": (
+                    f"Legacy paper lifecycle ledger detected in {ep_label} "
+                    f"(schema={skind}, revisions={ls.get('revision_count', 0)}, "
+                    f"chain_valid={ls.get('chain_valid', False)}"
+                    + (f", missing={missing}" if missing else "")
+                    + ")."
+                ),
+                "recommendation": str(
+                    ls.get("recommendation")
+                    or "Retain dual-read compatibility mode alongside your legacy lifecycle validator before migrating."
+                ),
+                "auto_fixable": False,
+                "details": ls,
+            }
+        )
+
     return findings, applied, {
         "pending_actions": len(legacy_path_actions),
         "conflicts": len(conflicts),
         "migrated": migrated_count,
+        "legacy_schemas": len(legacy_schemas),
     }
 
 

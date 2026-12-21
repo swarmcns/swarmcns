@@ -30,7 +30,15 @@ def root(epic):
     return Path(epic if isinstance(epic, (str, Path)) else epic.root).resolve()
 
 def directory(epic):
-    return root(epic) / '_eos/paper_changes'
+    ep = root(epic)
+    for meta_name in ('_cns', '_eos'):
+        cand = ep / meta_name / 'paper_changes'
+        if cand.exists():
+            return cand
+    for meta_name in ('_cns', '_eos'):
+        if (ep / meta_name).is_dir():
+            return ep / meta_name / 'paper_changes'
+    return ep / '_cns' / 'paper_changes'
 
 def load(epic):
     files = sorted(directory(epic).glob('revision-*.json'))

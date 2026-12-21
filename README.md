@@ -153,13 +153,15 @@ Or paste the **[Get Started Prompt](instructions/GET_STARTED_PROMPT.md)** into a
 
 ---
 
-## What's New in `v2.7.0`
+## What's New in `v2.7.1`
 
-- **Universal Cloud & Remote Agents Across 7 Platforms:** Generate turnkey air-gapped and live-MCP setup adapters for Google Antigravity Remote Agents, Claude Code Cloud, OpenAI Codex Cloud, Cursor Cloud Agents, GitHub Copilot Coding Agent, Cognition Devin, and OpenHands Cloud with one command (`cns cloud init`) and a zero-dependency POSIX bootstrap script that works even without `PyYAML` ([Cloud Workers & Sandboxes Handbook](docs/handbooks/CLOUD_WORKERS_AND_SANDBOX_HANDBOOK.md) · [`CHANGELOG.md#270--2026-12-21`](CHANGELOG.md#270--2026-12-21)).
-- **Scoped Remote Worker MCP Access & Secret Hygiene:** Connect cloud VMs over HTTPS using a dedicated least-privilege `cloud_worker` profile (`14` tools, `88` total across `7` profiles, compact `20`-tool default unchanged) with mandatory time limits, card-bound auto-revocation, unconditional denial of private cards, and automated secret hygiene checks across 18 cloud and MCP config files (`DOC-24`).
-- **Conflict-Free Cloud PRs & Built-In Cloud Simulation:** Parallel cloud branches commit only their owned files and task card so server-side Squash and Rebase merges stay conflict-free while preserving verification receipts, backed by a three-tier multi-machine claim model, opt-in cloud Autopilot presets, and a built-in `$0` cloud simulation suite (`cns sim-lab --suite cloud`).
+- **Dual-Read Plugin Discovery After Migration:** Fixed all distributed epic plugins and lifecycle helpers (`paper_changes`, `optional_audit`, `paper_trail`, `audit_state`, `knowledge`, and `paper_trail_legacy`) to resolve `_cns/` and legacy `_eos/` directories through one shared helper (`cns_config.resolve_epic_subdir()`), protected by a permanent CI ratchet ([`CHANGELOG.md#271--2026-12-21`](CHANGELOG.md#271--2026-12-21)).
+- **Safe Migration Scope & Historical Evidence Protection:** `cns migrate` now requires positive `EPIC.md` identification before renaming directories, automatically skips `archive/`, `evidence/`, `snapshots/`, and `custody/` paths, and adds `--epic`, `--exclude`, `--active-only`, and `--include-archived` scope controls ([Installation & Migration Guide](docs/INSTALLATION.md)).
+- **Legacy Schema Preflight & Functional-Equivalence Verification:** `cns doctor` and `cns migrate` now detect legacy sequential paper lifecycle ledgers read-only (blocking `--apply` until `--allow-legacy-plugins` is explicitly passed) and verify before/after equivalence across cards, decisions, plugins, and revision chains on every migrated epic.
 
 ### Recent Releases
+
+- **Universal Cloud & Remote Agents Across 7 Platforms (`v2.7.0`):** Turnkey air-gapped and live-MCP setup adapters (`cns cloud init`) for Antigravity Remote, Claude Code Cloud, Codex Cloud, Cursor Cloud, GitHub Copilot Coding Agent, Devin, and OpenHands, backed by a scoped `cloud_worker` HTTP MCP profile (`14` tools, `88` total), `DOC-24` secret hygiene, conflict-free card-only cloud PRs, and `$0` cloud simulation ([Cloud Workers & Sandboxes Handbook](docs/handbooks/CLOUD_WORKERS_AND_SANDBOX_HANDBOOK.md) · [`CHANGELOG.md#270--2026-12-21`](CHANGELOG.md#270--2026-12-21)).
 
 - **Subscription Billing Mode & Verify Polish (`v2.6.3`):** Added `api` vs. `subscription` FinOps billing views (`API-equiv est.`), self-referential verification receipt exclusions for directory-spanning cards, and instant parent-repository settings cache refresh ([`CHANGELOG.md#263--2026-12-20`](CHANGELOG.md#263--2026-12-20)).
 
@@ -219,7 +221,7 @@ See every subcommand, Metaswarm board operation, sandbox check, and MCP server f
 
 SwarmCNS grew out of writing roughly **15 million lines of agentic code** across Cursor, Claude Code, Codex, and Antigravity — then using SwarmCNS itself to coordinate multi-IDE Metaswarms on its own codebase. Created and maintained by **Nova Spivack**, SwarmCNS has been built collaboratively across:
 
-1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.7.0`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
+1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.7.1`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
 2. **Claude Code** — Cross-IDE co-development, optional Theory & Reasoning module contributions, and multi-session testing.
 3. **Codex** — Cross-IDE coordination testing, CLI refinement, and code reviews.
 4. **Grok Build (formerly Cursor)** — Cross-IDE coordination testing, workspace integration, and UI iteration.

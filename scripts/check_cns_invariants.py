@@ -6636,6 +6636,63 @@ def check_v270_cloud_invariants(
                 errors.append(f"v2.7.0 cloud Lean violation: {lean_rel} must have zero sorry/admit/axiom")
 
 
+def check_v271_plugin_dual_read_ratchet(
+    errors: list[str],
+    *,
+    ast_cache: dict[pathlib.Path, ast.Module] | None = None,
+    repo_root: pathlib.Path | None = None,
+) -> None:
+    """Ban hardcoded ``_eos/`` path literals inside distributed epic plugins and lifecycle helpers.
+
+    All distributed plugins (``framework/epic_plugins/*.py``), ``framework/paper_trail.py``,
+    ``framework/audit_state.py``, and ``integrations/legacy_lifecycle/*.py`` must resolve epic
+    subdirectories via shared dual-read helpers (``cns_config.resolve_epic_subdir`` /
+    ``resolve_epic_meta_dir``) so ``cns migrate --apply`` never breaks plugin discovery.
+    """
+    base = repo_root if repo_root is not None else REPO_ROOT
+    targets: list[pathlib.Path] = []
+    plugins_dir = base / "framework" / "epic_plugins"
+    if plugins_dir.is_dir():
+        targets.extend(sorted(plugins_dir.glob("*.py")))
+    for rel in ("framework/paper_trail.py", "framework/audit_state.py"):
+        cand = base / rel
+        if cand.is_file():
+            targets.append(cand)
+    legacy_dir = base / "integrations" / "legacy_lifecycle"
+    if legacy_dir.is_dir():
+        targets.extend(sorted(legacy_dir.glob("*.py")))
+
+    for path in targets:
+        try:
+            tree = _parsed_ast(path, ast_cache) if repo_root is None else ast.parse(
+                path.read_text(encoding="utf-8", errors="replace"), filename=str(path)
+            )
+        except (OSError, SyntaxError) as exc:
+            errors.append(f"v2.7.1 dual-read ratchet parse error in {path}: {exc}")
+            continue
+        docstring_nodes: set[int] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                if (
+                    node.body
+                    and isinstance(node.body[0], ast.Expr)
+                    and isinstance(node.body[0].value, ast.Constant)
+                    and isinstance(node.body[0].value.value, str)
+                ):
+                    docstring_nodes.add(id(node.body[0].value))
+        rel_str = path.relative_to(base).as_posix()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if id(node) in docstring_nodes:
+                    continue
+                if "_eos/" in node.value:
+                    errors.append(
+                        f"v2.7.1 plugin dual-read ratchet violation: hardcoded '_eos/' literal "
+                        f"in {rel_str}:{getattr(node, 'lineno', 0)} ({node.value!r}); "
+                        "use cns_config.resolve_epic_subdir() / resolve_epic_meta_dir()"
+                    )
+
+
 def main() -> int:
     errors: list[str] = []
     ast_cache: dict[pathlib.Path, ast.Module] = {}
@@ -6688,6 +6745,7 @@ def main() -> int:
     check_v230_chain_followon_ratchets(errors, ast_cache=ast_cache)
     check_v250_upstream_invariants(errors, ast_cache=ast_cache)
     check_v270_cloud_invariants(errors, ast_cache=ast_cache)
+    check_v271_plugin_dual_read_ratchet(errors, ast_cache=ast_cache)
     check_no_hardcoded_cns_version_fallbacks(errors, ast_cache=ast_cache)
     check_v1100_release_doc_and_formal_guards(errors)
     check_cns_brand_token_ratchet(errors)

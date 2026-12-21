@@ -65,6 +65,12 @@ Sub-second Python stdlib checks enforce:
 
 ---
 
+## v2.7.1 verification (Safe Legacy Migration, Dual-Read Plugin Discovery & Functional Equivalence Gate)
+
+Verified 2026-12-21 on macOS (`Python 3.9+/3.10+`) across static AST/ratchet/i18n/front-door hygiene invariants (`scripts/check_cns_invariants.py`, including new `check_v271_plugin_dual_read_ratchet()`), Lean 4 table sync (`scripts/export_cns_tables_to_lean.py --check`), `tests/test_v271_migration_and_plugin_dual_read.py` (`7/7` passed covering the minimal `HEAD.json` migration repro, all sibling dual-read plugins/helpers, archived/snapshot/evidence exclusion, `--epic`/`--exclude`/`--active-only`/`--include-archived` scope controls, legacy sequential paper lifecycle preflight & `DOC-20`, functional-equivalence regression detection, and AST ratchet positive/negative checks), migration/doctor/README/Assistant/plugin/Dashboard regression suites, Gate 3B Zero-Mock Stranger CLI E2E, `cns sim-lab --suite cloud`, `validate --strict`, `check-rules --strict`, `check-privacy --strict`, and Cold Cross-Model `@verifier` PASS (`0 P0 / 0 P1 / 0 P2`):
+
+- **Untested limits:** Real-network GitHub Actions CI, PyPI OIDC publish, and Official MCP Registry publish execute on GitHub-hosted runners after pushing `main` and annotated tag `v2.7.1`.
+
 ## v2.7.0 verification (Universal Cloud & Remote Agents Pack, Scoped `cloud_worker` HTTP MCP, `DOC-24`, Squash/Rebase Receipts & Live Container E2E)
 
 Verified 2026-12-21 on macOS (`Python 3.9+/3.10+`, Colima `0.10.3` / Docker `29.7.2`) across the full 4-shard pytest suite (`5,050+` passed, `1` skipped, `0` failed across `444` test files, including `77/77` dedicated `v2.7.0` cloud + live Colima Docker E2E tests), Gate 3B Zero-Mock Stranger CLI E2E (`5/5` passed), `$0` Digital-Twin Sim-Lab (`cns sim-lab --suite cloud` `2/2` PASS, `--suite all` `15/15` PASS, `$0.00`), static AST/ratchet/i18n/front-door hygiene invariants (`scripts/check_cns_invariants.py` EXIT `0`), Lean 4 (`lake --dir formal/lean build` `175/175` jobs, `85` modules / `742` public / `922` total theorems / `0 sorry` / `0 axiom`), `14` TLA+ models (`28/28` TLC configs / `3,005,283` Fixed states), Gate 5B live upgrade (`0.26s` install / `2.52s` upgrade) + real-browser Dashboard QA (`0` console errors, `0` HTTP 4xx/5xx), and 3-round Cold Cross-Model `@verifier` PASS (`0 P0 / 0 P1 / 0 P2` on `5b9bc1d8`):

@@ -20786,8 +20786,165 @@ def _handle_cli_audit_public_command(args: argparse.Namespace) -> int:
     return 0
 
 
-def run_repo_migration(repo_root: Path | str, *, dry_run: bool = True) -> dict[str, Any]:
-    """Safely and idempotently migrate a repository's legacy EOS layout to SwarmCNS v2.0.0.
+_MIGRATION_PROTECTED_SEGMENTS: frozenset[str] = frozenset({
+    "archive",
+    "archives",
+    "evidence",
+    "snapshots",
+    "snapshot",
+    "backups",
+    "backup",
+    "custody",
+    "checkpoints",
+    "checkpoint",
+    "migration",
+})
+_MIGRATION_INACTIVE_STATUSES: frozenset[str] = frozenset({
+    "complete",
+    "completed",
+    "archived",
+    "superseded",
+    "dropped",
+    "retired",
+})
+_MIGRATION_ARCHIVED_STATUSES: frozenset[str] = frozenset({
+    "archived",
+    "superseded",
+    "retired",
+})
+
+
+def _read_epic_frontmatter_for_migration(epic_md: Path, repo_root: Path) -> dict[str, Any]:
+    """Read EPIC.md YAML front matter read-only via Storage SPI without throwing on partial fixtures."""
+    try:
+        raw = _store_read_text(epic_md, repo_root=repo_root)
+        fm_text, _, _ = split_front_matter(raw)
+        if not fm_text:
+            return {}
+        meta = cns_config.yaml_safe_load(fm_text)
+        return meta if isinstance(meta, dict) else {}
+    except (OSError, UnicodeError, ValueError, yaml.YAMLError):
+        return {}
+
+
+def _snapshot_epic_equivalence(epic_root: Path, repo_root: Path) -> dict[str, Any]:
+    """Capture functional state of an epic before or after ``_eos -> _cns`` migration."""
+    import paper_trail as _pt  # noqa: PLC0415
+
+    meta_dir = cns_config.resolve_epic_meta_dir(epic_root)
+    snap: dict[str, Any] = {
+        "meta_dir": meta_dir.name,
+        "cards_count": 0,
+        "card_ids": [],
+        "decisions_count": 0,
+        "decision_ids": [],
+        "plugins": {},
+        "paper_lifecycle": {},
+        "validate_errors_count": 0,
+        "validate_errors": [],
+    }
+    try:
+        ep = load_epic(epic_root, repo_root=repo_root)
+    except Exception as exc:  # noqa: BLE001
+        snap["load_error"] = str(exc)
+        ep = None
+
+    if ep is not None:
+        try:
+            cards, _ = load_cards(ep)
+            snap["card_ids"] = sorted(cards.keys())
+            snap["cards_count"] = len(snap["card_ids"])
+        except Exception as exc:  # noqa: BLE001
+            snap["cards_error"] = str(exc)
+        try:
+            decisions, _ = load_decisions(ep)
+            snap["decision_ids"] = sorted(str(getattr(d, "id", "")) for d in decisions if getattr(d, "id", ""))
+            snap["decisions_count"] = len(snap["decision_ids"])
+        except Exception as exc:  # noqa: BLE001
+            snap["decisions_error"] = str(exc)
+        for plugin_name in ("paper_changes", "optional_audit"):
+            try:
+                pmod = _load_eos_plugin(plugin_name, repo_root)
+                inst_fn = getattr(pmod, "installed", None)
+                snap["plugins"][plugin_name] = bool(inst_fn(ep)) if callable(inst_fn) else False
+            except Exception:  # noqa: BLE001
+                snap["plugins"][plugin_name] = False
+        try:
+            rep = validate(ep, decisions_base="HEAD", strict=False)
+            snap["validate_errors"] = list(rep.errors)
+            snap["validate_errors_count"] = len(rep.errors)
+        except Exception as exc:  # noqa: BLE001
+            snap["validate_error_exception"] = str(exc)
+
+    try:
+        pl = _pt.detect_paper_lifecycle_schema(epic_root)
+        snap["paper_lifecycle"] = {
+            "schema_kind": pl.get("schema_kind"),
+            "revision_count": pl.get("revision_count"),
+            "chain_valid": pl.get("chain_valid"),
+            "head_sha256": pl.get("head_sha256"),
+        }
+    except Exception as exc:  # noqa: BLE001
+        snap["paper_lifecycle"] = {"schema_kind": "error", "error": str(exc)}
+    return snap
+
+
+def _compare_epic_equivalence(rel_key: str, before: dict[str, Any], after: dict[str, Any]) -> list[dict[str, Any]]:
+    """Compare pre- and post-migration functional snapshots for a single epic."""
+    diffs: list[dict[str, Any]] = []
+    for field in ("cards_count", "card_ids", "decisions_count", "decision_ids"):
+        if before.get(field) != after.get(field):
+            diffs.append({
+                "epic": rel_key,
+                "field": field,
+                "before": before.get(field),
+                "after": after.get(field),
+            })
+    b_plugins = before.get("plugins") or {}
+    a_plugins = after.get("plugins") or {}
+    for pname in sorted(set(b_plugins.keys()) | set(a_plugins.keys())):
+        if b_plugins.get(pname) != a_plugins.get(pname):
+            diffs.append({
+                "epic": rel_key,
+                "field": f"plugins.{pname}",
+                "before": b_plugins.get(pname),
+                "after": a_plugins.get(pname),
+            })
+    b_pl = before.get("paper_lifecycle") or {}
+    a_pl = after.get("paper_lifecycle") or {}
+    for pfield in ("schema_kind", "revision_count", "chain_valid", "head_sha256"):
+        if b_pl.get(pfield) != a_pl.get(pfield):
+            diffs.append({
+                "epic": rel_key,
+                "field": f"paper_lifecycle.{pfield}",
+                "before": b_pl.get(pfield),
+                "after": a_pl.get(pfield),
+            })
+    b_errs = int(before.get("validate_errors_count", 0))
+    a_errs = int(after.get("validate_errors_count", 0))
+    if a_errs > b_errs:
+        diffs.append({
+            "epic": rel_key,
+            "field": "validate_errors_count",
+            "before": b_errs,
+            "after": a_errs,
+            "after_errors": after.get("validate_errors") or [],
+        })
+    return diffs
+
+
+def run_repo_migration(
+    repo_root: Path | str,
+    *,
+    dry_run: bool = True,
+    epics: list[str] | None = None,
+    exclude: list[str] | None = None,
+    active_only: bool = False,
+    include_archived: bool = False,
+    allow_legacy_plugins: bool = False,
+    verify_equivalence: bool = True,
+) -> dict[str, Any]:
+    """Safely and idempotently migrate a repository's legacy EOS layout to SwarmCNS v2.0.0+.
 
     Migrates (dry-run by default; pass ``dry_run=False`` to execute):
       - ``.eos-local/``, ``.eos-board/``, ``.eos-site/``, ``.eos-chat/``, ``.eos-public/`` -> ``.cns-*``
@@ -20795,11 +20952,17 @@ def run_repo_migration(repo_root: Path | str, *, dry_run: bool = True) -> dict[s
       - ``eos_repo_config.yaml`` -> ``cns_repo_config.yaml`` (and updates ``tool_path`` if pointing to ``eos/epic.py``)
       - ``eos_local_streams.yaml`` -> ``cns_local_streams.yaml``
       - ``specs/EOS_HOME.md`` -> ``specs/CNS_HOME.md``
-      - epic ``_eos/`` folders -> ``_cns/`` (and ``.eos.lock`` -> ``.cns.lock``)
+      - epic ``_eos/`` folders -> ``_cns/`` (requires positive ``EPIC.md`` identification;
+        skips historical ``archive/``, ``evidence/``, ``snapshots/``, ``custody/`` paths)
       - ``.gitignore`` entries for ``.cns-*`` (preserving legacy ``.eos-*`` entries)
 
-    Never overwrites existing canonical files/directories; records conflicts instead.
+    Preflight checks legacy paper lifecycle schemas before mutating any file (blocking ``--apply``
+    when an unsupported legacy sequential ledger is detected unless ``allow_legacy_plugins=True``),
+    and verifies before/after functional equivalence on every migrated epic.
     """
+    import fnmatch  # noqa: PLC0415
+    import paper_trail as _pt  # noqa: PLC0415
+
     raw_root = Path(repo_root).expanduser()
     if raw_root.is_symlink():
         raise PathContainmentError(f"Refusing symlinked repository root: {raw_root}")
@@ -20809,6 +20972,25 @@ def run_repo_migration(repo_root: Path | str, *, dry_run: bool = True) -> dict[s
 
     actions: list[dict[str, str]] = []
     conflicts: list[dict[str, str]] = []
+    skipped: list[dict[str, str]] = []
+    legacy_schemas: list[dict[str, Any]] = []
+    preflight_blockers: list[dict[str, Any]] = []
+
+    norm_epics: list[str] = []
+    for raw_ep in epics or []:
+        s = str(raw_ep).strip()
+        if not s:
+            continue
+        p_ep = Path(s).expanduser()
+        if p_ep.is_absolute():
+            try:
+                rel_p = p_ep.resolve().relative_to(root).as_posix()
+                norm_epics.append(rel_p.strip("/"))
+                continue
+            except ValueError:
+                pass
+        norm_epics.append(s.strip("/"))
+    norm_excludes: list[str] = [str(x).strip().strip("/") for x in (exclude or []) if str(x).strip()]
 
     def _safe_child(rel_path: str) -> Path:
         cand = root / rel_path
@@ -20834,86 +21016,34 @@ def run_repo_migration(repo_root: Path | str, *, dry_run: bool = True) -> dict[s
         actions.append({"kind": kind, "source": src_rel, "target": dst_rel, "status": status})
         return True
 
-    # 1. Local/runtime state directories
-    for old_dir, new_dir in (
-        (".eos-local", ".cns-local"),
-        (".eos-board", ".cns-board"),
-        (".eos-site", ".cns-site"),
-        (".eos-chat", ".cns-chat"),
-        (".eos-public", ".cns-public"),
-    ):
-        _plan_rename(old_dir, new_dir, "state_dir")
+    def _matches_epic_selector(rel_cur: str, cur: Path, ep_id: str) -> bool:
+        if not norm_epics:
+            return False
+        rel_l = rel_cur.lower()
+        name_l = cur.name.lower()
+        id_l = ep_id.lower()
+        for sel in norm_epics:
+            sel_l = sel.lower()
+            if sel_l in (rel_l, name_l) or (id_l and sel_l == id_l):
+                return True
+            if rel_cur and fnmatch.fnmatch(rel_cur, sel):
+                return True
+        return False
 
-    # 2. Vendored eos/ runtime dir (only in consumer repos, not source repo with framework/epic.py)
-    is_source_repo = (root / "framework" / "epic.py").is_file()
-    eos_dir = _safe_child("eos")
-    mg_dir = _safe_child("cns")
-    if not is_source_repo and eos_dir.is_dir() and (
-        (eos_dir / "epic.py").is_file()
-        or (eos_dir / "cns_repo_config.yaml").is_file()
-        or (eos_dir / "eos_repo_config.yaml").is_file()
-    ):
-        _plan_rename("eos", "cns", "runtime_dir")
+    def _matches_exclude(rel_cur: str, meta_rel: str) -> bool:
+        if not norm_excludes:
+            return False
+        parts = Path(rel_cur).parts if rel_cur else ()
+        for pat in norm_excludes:
+            if (
+                (rel_cur and (rel_cur == pat or fnmatch.fnmatch(rel_cur, pat)))
+                or fnmatch.fnmatch(meta_rel, pat)
+                or any(p == pat or fnmatch.fnmatch(p, pat) for p in parts)
+            ):
+                return True
+        return False
 
-    # 3. Config & local streams files (inside whichever tool/local dir is present)
-    effective_tool_dir = "cns" if ((mg_dir.exists() if not dry_run else (mg_dir.exists() or (not is_source_repo and eos_dir.is_dir())))) else "eos"
-    check_tool_rel = "cns" if (root / "cns").is_dir() else ("eos" if (root / "eos").is_dir() else None)
-    if check_tool_rel is not None:
-        _plan_rename(f"{check_tool_rel}/eos_repo_config.yaml", f"{check_tool_rel}/cns_repo_config.yaml", "config_file")
-        _plan_rename(f"{check_tool_rel}/eos_local_streams.yaml", f"{check_tool_rel}/cns_local_streams.yaml", "local_streams")
-
-    local_rel = ".cns-local" if (root / ".cns-local").is_dir() else (".eos-local" if (root / ".eos-local").is_dir() else None)
-    if local_rel is not None:
-        _plan_rename(f"{local_rel}/eos_local_streams.yaml", f"{local_rel}/cns_local_streams.yaml", "local_streams")
-
-    # Update tool_path inside cns_repo_config.yaml (or eos_repo_config.yaml in dry-run) when migrated to cns/
-    cfg_rel_to_check: str | None = None
-    if (root / "cns" / "cns_repo_config.yaml").is_file():
-        cfg_rel_to_check = "cns/cns_repo_config.yaml"
-    elif dry_run and (root / "cns" / "eos_repo_config.yaml").is_file():
-        cfg_rel_to_check = "cns/eos_repo_config.yaml"
-    elif not is_source_repo and effective_tool_dir == "cns":
-        if (root / "eos" / "cns_repo_config.yaml").is_file():
-            cfg_rel_to_check = "eos/cns_repo_config.yaml"
-        elif dry_run and (root / "eos" / "eos_repo_config.yaml").is_file():
-            cfg_rel_to_check = "eos/eos_repo_config.yaml"
-    if cfg_rel_to_check is not None:
-        cfg_p = root / cfg_rel_to_check
-        if cfg_p.is_file() and not cfg_p.is_symlink():
-            raw_cfg = cfg_p.read_text(encoding="utf-8", errors="replace")
-            updated_cfg = re.sub(
-                r"^(\s*tool_path\s*:\s*)([\"']?)eos/epic\.py\2(\s*)$",
-                r"\1\2cns/epic.py\2\3",
-                raw_cfg,
-                flags=re.MULTILINE,
-            )
-            if updated_cfg != raw_cfg:
-                st = "planned"
-                if not dry_run:
-                    atomic_write_text(cfg_p, updated_cfg, encoding="utf-8")
-                    st = "applied"
-                actions.append({
-                    "kind": "config_tool_path",
-                    "source": cfg_rel_to_check,
-                    "target": "cns/cns_repo_config.yaml (tool_path: cns/epic.py)",
-                    "status": st,
-                })
-
-    # 4. Home doc, guide, and dedicated IDE rules
-    _plan_rename("specs/EOS_HOME.md", "specs/CNS_HOME.md", "home_doc")
-    _plan_rename("AGENTS.eos.example.md", "AGENTS.cns.example.md", "guide_file")
-    _plan_rename(".cursor/rules/eos.mdc", ".cursor/rules/cns.mdc", "ide_rule")
-    _plan_rename(".roo/rules/eos.md", ".roo/rules/cns.md", "ide_rule")
-    if not dry_run and not is_source_repo:
-        for migrated_rule_rel in ("AGENTS.cns.example.md", ".cursor/rules/cns.mdc", ".roo/rules/cns.md"):
-            mr_path = _safe_child(migrated_rule_rel)
-            if mr_path.is_file() and (root / "cns" / "epic.py").is_file():
-                raw_mr = mr_path.read_text(encoding="utf-8", errors="replace")
-                new_mr = raw_mr.replace("eos/epic.py", "cns/epic.py").replace("eos/CNS_AGENT_RULES.md", "cns/CNS_AGENT_RULES.md")
-                if new_mr != raw_mr:
-                    atomic_write_text(mr_path, new_mr, encoding="utf-8")
-
-    # 5. Epic _eos/ directories -> _cns/
+    # Phase A: Discover candidate epic _eos/ and _cns/ directories + read-only preflight
     scan_bases = [root]
     for sub_name in ("specs", "internal", ".cns-local", ".eos-local"):
         sb = root / sub_name
@@ -20921,20 +21051,101 @@ def run_repo_migration(repo_root: Path | str, *, dry_run: bool = True) -> dict[s
             scan_bases.append(sb)
     seen_epic_roots: set[Path] = set()
     skip_walk = {".git", "node_modules", ".venv", "venv", "__pycache__", "examples"}
+    candidate_eos_epics: list[tuple[Path, str]] = []
+    candidate_cns_locks: list[str] = []
+
+    def _inspect_epic_dir(cur: Path, rel_cur: str) -> None:
+        resolved_cur = cur.resolve()
+        if resolved_cur in seen_epic_roots:
+            return
+        eos_meta = cur / "_eos"
+        cns_meta = cur / "_cns"
+        has_eos = eos_meta.is_dir() and not eos_meta.is_symlink()
+        has_cns = cns_meta.is_dir() and not cns_meta.is_symlink()
+        if not has_eos and not has_cns:
+            return
+        seen_epic_roots.add(resolved_cur)
+
+        meta_rel = f"{rel_cur}/_eos" if rel_cur else "_eos"
+        parts_lower = {p.lower() for p in Path(rel_cur).parts} if rel_cur else set()
+
+        if has_eos:
+            if _matches_exclude(rel_cur, meta_rel):
+                skipped.append({"path": meta_rel, "reason": "excluded_by_user"})
+                return
+            epic_md = eos_meta / "EPIC.md"
+            ep_meta = _read_epic_frontmatter_for_migration(epic_md, root) if epic_md.is_file() else {}
+            ep_id = str(ep_meta.get("id") or "").strip()
+            ep_status = str(ep_meta.get("status") or "").strip().lower()
+            explicit_match = _matches_epic_selector(rel_cur, cur, ep_id)
+
+            if parts_lower & _MIGRATION_PROTECTED_SEGMENTS:
+                if not (explicit_match and include_archived):
+                    skipped.append({"path": meta_rel, "reason": "excluded_historical_path"})
+                    return
+            if not epic_md.is_file():
+                skipped.append({"path": meta_rel, "reason": "no_epic_md"})
+                return
+            if norm_epics and not explicit_match:
+                skipped.append({"path": meta_rel, "reason": "outside_epic_scope"})
+                return
+            if active_only and (
+                ep_status in _MIGRATION_INACTIVE_STATUSES
+                or bool(parts_lower & {"complete", "completed", "archived"})
+            ):
+                skipped.append({"path": meta_rel, "reason": "inactive_epic_status"})
+                return
+            if not include_archived and ep_status in _MIGRATION_ARCHIVED_STATUSES:
+                skipped.append({"path": meta_rel, "reason": "archived_epic_status"})
+                return
+
+            schema_info = _pt.detect_paper_lifecycle_schema(cur)
+            skind = str(schema_info.get("schema_kind") or "none")
+            if skind in ("legacy_sequential_revisions", "unknown_or_corrupt"):
+                rec = {
+                    "epic": rel_cur or ".",
+                    "meta_dir": "_eos",
+                    "schema_kind": skind,
+                    "revision_count": schema_info.get("revision_count", 0),
+                    "chain_valid": schema_info.get("chain_valid", False),
+                    "head_sha256": schema_info.get("head_sha256"),
+                    "missing_fields": schema_info.get("missing_fields") or [],
+                    "errors": schema_info.get("errors") or [],
+                    "recommendation": schema_info.get("recommendation") or "",
+                }
+                legacy_schemas.append(rec)
+                if skind == "unknown_or_corrupt" or not allow_legacy_plugins:
+                    preflight_blockers.append(rec)
+
+            candidate_eos_epics.append((cur, rel_cur))
+        elif has_cns:
+            # Read-only legacy schema visibility for already-_cns epics (used by cns doctor DOC-20)
+            if not (parts_lower & _MIGRATION_PROTECTED_SEGMENTS):
+                epic_md = cns_meta / "EPIC.md"
+                if epic_md.is_file():
+                    schema_info = _pt.detect_paper_lifecycle_schema(cur)
+                    skind = str(schema_info.get("schema_kind") or "none")
+                    if skind in ("legacy_sequential_revisions", "unknown_or_corrupt"):
+                        legacy_schemas.append({
+                            "epic": rel_cur or ".",
+                            "meta_dir": "_cns",
+                            "schema_kind": skind,
+                            "revision_count": schema_info.get("revision_count", 0),
+                            "chain_valid": schema_info.get("chain_valid", False),
+                            "head_sha256": schema_info.get("head_sha256"),
+                            "missing_fields": schema_info.get("missing_fields") or [],
+                            "errors": schema_info.get("errors") or [],
+                            "recommendation": schema_info.get("recommendation") or "",
+                        })
+            ep_meta = _read_epic_frontmatter_for_migration(cns_meta / "EPIC.md", root) if (cns_meta / "EPIC.md").is_file() else {}
+            ep_id = str(ep_meta.get("id") or "").strip()
+            if not norm_epics or _matches_epic_selector(rel_cur, cur, ep_id):
+                lock_src = f"{rel_cur}/_cns/.eos.lock" if rel_cur else "_cns/.eos.lock"
+                candidate_cns_locks.append(lock_src)
+
     for base in scan_bases:
         if base == root:
-            # Check repo root directly without full recursive walk of arbitrary code dirs
-            cand_meta = root / "_eos"
-            if cand_meta.is_dir() and not cand_meta.is_symlink():
-                seen_epic_roots.add(root)
-                if _plan_rename("_eos", "_cns", "epic_dir"):
-                    if dry_run:
-                        if (cand_meta / ".eos.lock").exists():
-                            actions.append({"kind": "lock_file", "source": "_eos/.eos.lock", "target": "_cns/.cns.lock", "status": "planned"})
-                    else:
-                        _plan_rename("_cns/.eos.lock", "_cns/.cns.lock", "lock_file")
-            elif (root / "_cns").is_dir() and not (root / "_cns").is_symlink():
-                _plan_rename("_cns/.eos.lock", "_cns/.cns.lock", "lock_file")
+            _inspect_epic_dir(root, "")
             continue
         for dirpath, dirnames, _ in os.walk(base, followlinks=False):
             cur = Path(dirpath)
@@ -20942,60 +21153,203 @@ def run_repo_migration(repo_root: Path | str, *, dry_run: bool = True) -> dict[s
                 dirnames[:] = []
                 continue
             dirnames[:] = sorted(d for d in dirnames if d not in skip_walk and d not in ("_eos", "_cns"))
-            if (cur / "_eos").is_dir() and not (cur / "_eos").is_symlink() and cur.resolve() not in seen_epic_roots:
-                seen_epic_roots.add(cur.resolve())
+            if (cur / "_eos").is_dir() or (cur / "_cns").is_dir():
                 rel_cur = cur.relative_to(root).as_posix()
-                src_r = f"{rel_cur}/_eos"
-                dst_r = f"{rel_cur}/_cns"
-                if _plan_rename(src_r, dst_r, "epic_dir"):
-                    if dry_run:
-                        if (cur / "_eos" / ".eos.lock").exists():
-                            actions.append({"kind": "lock_file", "source": f"{src_r}/.eos.lock", "target": f"{dst_r}/.cns.lock", "status": "planned"})
-                    else:
-                        _plan_rename(f"{dst_r}/.eos.lock", f"{dst_r}/.cns.lock", "lock_file")
-            elif (cur / "_cns").is_dir() and not (cur / "_cns").is_symlink():
-                rel_cur = cur.relative_to(root).as_posix()
-                _plan_rename(f"{rel_cur}/_cns/.eos.lock", f"{rel_cur}/_cns/.cns.lock", "lock_file")
+                _inspect_epic_dir(cur, rel_cur)
 
-    # 6. .gitignore canonical entries
-    gi_path = root / ".gitignore"
-    if not gi_path.is_symlink():
-        existing_gi = gi_path.read_text(encoding="utf-8") if gi_path.is_file() else ""
-        existing_lines = {ln.strip() for ln in existing_gi.splitlines() if ln.strip()}
-        needed_gi = [
-            ".cns-site/",
-            ".cns-chat/",
-            ".cns-board/",
-            ".cns-local/",
-            "**/.cns.lock",
-            "cns/cns_local_streams.yaml",
-        ]
-        missing_gi = [e for e in needed_gi if e not in existing_lines]
-        if missing_gi:
-            st = "planned"
-            if not dry_run:
-                prefix = existing_gi
-                if prefix and not prefix.endswith("\n"):
-                    prefix += "\n"
-                if prefix and not prefix.endswith("\n\n"):
-                    prefix += "\n"
-                atomic_write_text(gi_path, prefix + "# SwarmCNS v2.0.0 local runtime\n" + "\n".join(missing_gi) + "\n", encoding="utf-8")
-                st = "applied"
-            actions.append({
-                "kind": "gitignore",
-                "source": ".gitignore",
-                "target": ", ".join(missing_gi),
-                "status": st,
-            })
+    # Fail-closed preflight gate: refuse to mutate anything on --apply if blockers exist
+    if not dry_run and preflight_blockers:
+        return {
+            "ok": False,
+            "repo_root": str(root),
+            "dry_run": False,
+            "applied": False,
+            "already_migrated": False,
+            "actions": [],
+            "conflicts": [],
+            "skipped": skipped,
+            "legacy_schemas": legacy_schemas,
+            "preflight_blocked": True,
+            "preflight_blockers": preflight_blockers,
+            "equivalence": {
+                "checked": False,
+                "passed": False,
+                "epics_checked": 0,
+                "diffs": [],
+                "before": {},
+                "after": {},
+            },
+            "applied_count": 0,
+        }
+
+    # Phase B: Capture BEFORE functional snapshots for all epics slated for _eos -> _cns rename
+    before_snaps: dict[str, dict[str, Any]] = {}
+    migrating_epics: list[tuple[Path, str]] = []
+    if not dry_run and verify_equivalence:
+        for cur, rel_cur in candidate_eos_epics:
+            if (cur / "_eos").exists() and not (cur / "_cns").exists():
+                key = rel_cur or "."
+                before_snaps[key] = _snapshot_epic_equivalence(cur, root)
+                migrating_epics.append((cur, key))
+
+    # Phase C: Execute repo-level migrations (only when not scoped to specific --epic targets)
+    if not norm_epics:
+        # 1. Local/runtime state directories
+        for old_dir, new_dir in (
+            (".eos-local", ".cns-local"),
+            (".eos-board", ".cns-board"),
+            (".eos-site", ".cns-site"),
+            (".eos-chat", ".cns-chat"),
+            (".eos-public", ".cns-public"),
+        ):
+            _plan_rename(old_dir, new_dir, "state_dir")
+
+        # 2. Vendored eos/ runtime dir (only in consumer repos, not source repo with framework/epic.py)
+        is_source_repo = (root / "framework" / "epic.py").is_file()
+        eos_dir = _safe_child("eos")
+        mg_dir = _safe_child("cns")
+        if not is_source_repo and eos_dir.is_dir() and (
+            (eos_dir / "epic.py").is_file()
+            or (eos_dir / "cns_repo_config.yaml").is_file()
+            or (eos_dir / "eos_repo_config.yaml").is_file()
+        ):
+            _plan_rename("eos", "cns", "runtime_dir")
+
+        # 3. Config & local streams files (inside whichever tool/local dir is present)
+        effective_tool_dir = "cns" if ((mg_dir.exists() if not dry_run else (mg_dir.exists() or (not is_source_repo and eos_dir.is_dir())))) else "eos"
+        check_tool_rel = "cns" if (root / "cns").is_dir() else ("eos" if (root / "eos").is_dir() else None)
+        if check_tool_rel is not None:
+            _plan_rename(f"{check_tool_rel}/eos_repo_config.yaml", f"{check_tool_rel}/cns_repo_config.yaml", "config_file")
+            _plan_rename(f"{check_tool_rel}/eos_local_streams.yaml", f"{check_tool_rel}/cns_local_streams.yaml", "local_streams")
+
+        local_rel = ".cns-local" if (root / ".cns-local").is_dir() else (".eos-local" if (root / ".eos-local").is_dir() else None)
+        if local_rel is not None:
+            _plan_rename(f"{local_rel}/eos_local_streams.yaml", f"{local_rel}/cns_local_streams.yaml", "local_streams")
+
+        # Update tool_path inside cns_repo_config.yaml (or eos_repo_config.yaml in dry-run) when migrated to cns/
+        cfg_rel_to_check: str | None = None
+        if (root / "cns" / "cns_repo_config.yaml").is_file():
+            cfg_rel_to_check = "cns/cns_repo_config.yaml"
+        elif dry_run and (root / "cns" / "eos_repo_config.yaml").is_file():
+            cfg_rel_to_check = "cns/eos_repo_config.yaml"
+        elif not is_source_repo and effective_tool_dir == "cns":
+            if (root / "eos" / "cns_repo_config.yaml").is_file():
+                cfg_rel_to_check = "eos/cns_repo_config.yaml"
+            elif dry_run and (root / "eos" / "eos_repo_config.yaml").is_file():
+                cfg_rel_to_check = "eos/eos_repo_config.yaml"
+        if cfg_rel_to_check is not None:
+            cfg_p = root / cfg_rel_to_check
+            if cfg_p.is_file() and not cfg_p.is_symlink():
+                raw_cfg = cfg_p.read_text(encoding="utf-8", errors="replace")
+                updated_cfg = re.sub(
+                    r"^(\s*tool_path\s*:\s*)([\"']?)eos/epic\.py\2(\s*)$",
+                    r"\1\2cns/epic.py\2\3",
+                    raw_cfg,
+                    flags=re.MULTILINE,
+                )
+                if updated_cfg != raw_cfg:
+                    st = "planned"
+                    if not dry_run:
+                        atomic_write_text(cfg_p, updated_cfg, encoding="utf-8")
+                        st = "applied"
+                    actions.append({
+                        "kind": "config_tool_path",
+                        "source": cfg_rel_to_check,
+                        "target": "cns/cns_repo_config.yaml (tool_path: cns/epic.py)",
+                        "status": st,
+                    })
+
+        # 4. Home doc, guide, and dedicated IDE rules
+        _plan_rename("specs/EOS_HOME.md", "specs/CNS_HOME.md", "home_doc")
+        _plan_rename("AGENTS.eos.example.md", "AGENTS.cns.example.md", "guide_file")
+        _plan_rename(".cursor/rules/eos.mdc", ".cursor/rules/cns.mdc", "ide_rule")
+        _plan_rename(".roo/rules/eos.md", ".roo/rules/cns.md", "ide_rule")
+        if not dry_run and not is_source_repo:
+            for migrated_rule_rel in ("AGENTS.cns.example.md", ".cursor/rules/cns.mdc", ".roo/rules/cns.md"):
+                mr_path = _safe_child(migrated_rule_rel)
+                if mr_path.is_file() and (root / "cns" / "epic.py").is_file():
+                    raw_mr = mr_path.read_text(encoding="utf-8", errors="replace")
+                    new_mr = raw_mr.replace("eos/epic.py", "cns/epic.py").replace("eos/CNS_AGENT_RULES.md", "cns/CNS_AGENT_RULES.md")
+                    if new_mr != raw_mr:
+                        atomic_write_text(mr_path, new_mr, encoding="utf-8")
+
+    # 5. Filtered & positively-identified epic _eos/ directories -> _cns/
+    for cur, rel_cur in candidate_eos_epics:
+        src_r = f"{rel_cur}/_eos" if rel_cur else "_eos"
+        dst_r = f"{rel_cur}/_cns" if rel_cur else "_cns"
+        if _plan_rename(src_r, dst_r, "epic_dir"):
+            if dry_run:
+                if (cur / "_eos" / ".eos.lock").exists():
+                    actions.append({"kind": "lock_file", "source": f"{src_r}/.eos.lock", "target": f"{dst_r}/.cns.lock", "status": "planned"})
+            else:
+                _plan_rename(f"{dst_r}/.eos.lock", f"{dst_r}/.cns.lock", "lock_file")
+    for lock_src in candidate_cns_locks:
+        lock_dst = lock_src[:-len(".eos.lock")] + ".cns.lock"
+        _plan_rename(lock_src, lock_dst, "lock_file")
+
+    # 6. .gitignore canonical entries (repo-wide mode only)
+    if not norm_epics:
+        gi_path = root / ".gitignore"
+        if not gi_path.is_symlink():
+            existing_gi = gi_path.read_text(encoding="utf-8") if gi_path.is_file() else ""
+            existing_lines = {ln.strip() for ln in existing_gi.splitlines() if ln.strip()}
+            needed_gi = [
+                ".cns-site/",
+                ".cns-chat/",
+                ".cns-board/",
+                ".cns-local/",
+                "**/.cns.lock",
+                "cns/cns_local_streams.yaml",
+            ]
+            missing_gi = [e for e in needed_gi if e not in existing_lines]
+            if missing_gi:
+                st = "planned"
+                if not dry_run:
+                    prefix = existing_gi
+                    if prefix and not prefix.endswith("\n"):
+                        prefix += "\n"
+                    if prefix and not prefix.endswith("\n\n"):
+                        prefix += "\n"
+                    atomic_write_text(gi_path, prefix + "# SwarmCNS v2.0.0 local runtime\n" + "\n".join(missing_gi) + "\n", encoding="utf-8")
+                    st = "applied"
+                actions.append({
+                    "kind": "gitignore",
+                    "source": ".gitignore",
+                    "target": ", ".join(missing_gi),
+                    "status": st,
+                })
+
+    # Phase D: Post-migration functional equivalence verification
+    after_snaps: dict[str, dict[str, Any]] = {}
+    equiv_diffs: list[dict[str, Any]] = []
+    if not dry_run and verify_equivalence and migrating_epics:
+        for cur, key in migrating_epics:
+            after_snaps[key] = _snapshot_epic_equivalence(cur, root)
+            equiv_diffs.extend(_compare_epic_equivalence(key, before_snaps[key], after_snaps[key]))
+
+    equiv_report = {
+        "checked": bool(not dry_run and verify_equivalence and migrating_epics),
+        "passed": len(equiv_diffs) == 0,
+        "epics_checked": len(migrating_epics),
+        "diffs": equiv_diffs,
+        "before": before_snaps,
+        "after": after_snaps,
+    }
+    ok_flag = len(equiv_diffs) == 0
 
     return {
-        "ok": True,
+        "ok": ok_flag,
         "repo_root": str(root),
         "dry_run": bool(dry_run),
         "applied": bool(not dry_run and actions),
         "already_migrated": len(actions) == 0 and len(conflicts) == 0,
         "actions": actions,
         "conflicts": conflicts,
+        "skipped": skipped,
+        "legacy_schemas": legacy_schemas,
+        "preflight_blocked": bool(preflight_blockers),
+        "preflight_blockers": preflight_blockers,
+        "equivalence": equiv_report,
         "applied_count": sum(1 for a in actions if a["status"] == "applied"),
     }
 
@@ -21969,11 +22323,16 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
 
     mig = sub.add_parser(
         "migrate",
-        help="migrate a repository's legacy _eos/ / eos_repo_config.yaml / specs/EOS_HOME.md / .eos-* layout to SwarmCNS v2.0.0 (_cns/ / .cns-*)",
+        help="migrate a repository's legacy _eos/ / eos_repo_config.yaml / specs/EOS_HOME.md / .eos-* layout to SwarmCNS v2.0.0+ (_cns/ / .cns-*)",
     )
     mig.add_argument("--repo", type=Path, default=None, help="repository root to migrate (defaults to owning repo or cwd)")
     mig.add_argument("--dry-run", dest="dry_run", action="store_true", help="preview planned migrations without modifying files (default)")
     mig.add_argument("--apply", dest="apply", action="store_true", help="execute planned migrations in-place (idempotent and non-destructive)")
+    mig.add_argument("--epic", dest="epics", action="append", default=None, help="restrict migration to specific epic path or ID (repeatable)")
+    mig.add_argument("--exclude", dest="excludes", action="append", default=None, help="exclude matching relative path, glob, or directory segment (repeatable)")
+    mig.add_argument("--active-only", dest="active_only", action="store_true", help="skip completed/archived epics and COMPLETE/ directories")
+    mig.add_argument("--include-archived", dest="include_archived", action="store_true", help="allow migrating archived-status epics (and protected paths when paired with --epic)")
+    mig.add_argument("--allow-legacy-plugins", dest="allow_legacy_plugins", action="store_true", help="allow --apply when a valid legacy sequential paper lifecycle ledger is detected")
     mig.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
     onb = sub.add_parser("onboard", help="10-second Repo X-Ray and reversible repository onboarding")
@@ -24602,20 +24961,51 @@ def main(argv: list[str] | None = None) -> int:
             if getattr(args, "dry_run", False) and getattr(args, "apply", False):
                 raise CnsError("Pass either --dry-run or --apply, not both")
             mig_repo = _resolve_cli_repo_root(getattr(args, "repo", None))
-            mig_res = run_repo_migration(mig_repo, dry_run=not bool(getattr(args, "apply", False)))
+            mig_res = run_repo_migration(
+                mig_repo,
+                dry_run=not bool(getattr(args, "apply", False)),
+                epics=getattr(args, "epics", None),
+                exclude=getattr(args, "excludes", None),
+                active_only=bool(getattr(args, "active_only", False)),
+                include_archived=bool(getattr(args, "include_archived", False)),
+                allow_legacy_plugins=bool(getattr(args, "allow_legacy_plugins", False)),
+            )
             if getattr(args, "as_json", False):
                 print(json.dumps(mig_res, indent=2))
             else:
                 tag = " (dry-run)" if mig_res.get("dry_run") else ""
-                if mig_res.get("already_migrated"):
-                    print(f"migrate{tag}: {mig_repo} already uses SwarmCNS v2.0.0 layout (0 pending changes).")
+                if mig_res.get("preflight_blocked") and not mig_res.get("dry_run"):
+                    print(f"migrate: BLOCKED before modifying files in {mig_repo}:", file=sys.stderr)
+                    for blk in mig_res.get("preflight_blockers") or []:
+                        print(
+                            f"  ! [{blk.get('schema_kind')}] {blk.get('epic')}: {blk.get('recommendation')}",
+                            file=sys.stderr,
+                        )
+                elif mig_res.get("already_migrated"):
+                    print(f"migrate{tag}: {mig_repo} already uses SwarmCNS layout (0 pending changes).")
                 else:
                     print(f"migrate{tag}: {len(mig_res['actions'])} migration step(s) in {mig_repo}:")
                     for act in mig_res["actions"]:
                         print(f"  - [{act['kind']}] {act['source']} -> {act['target']} ({act['status']})")
+                for sk in mig_res.get("skipped") or []:
+                    print(f"  - [skipped:{sk['reason']}] {sk['path']}")
+                for ls in mig_res.get("legacy_schemas") or []:
+                    print(
+                        f"  ! [legacy-schema:{ls['schema_kind']}] {ls['epic']} "
+                        f"(revisions={ls['revision_count']}, chain_valid={ls['chain_valid']}): {ls['recommendation']}",
+                        file=sys.stderr,
+                    )
                 for conf in mig_res.get("conflicts") or []:
                     print(f"  ! conflict preserved: {conf['source']} and {conf['target']} both exist", file=sys.stderr)
-            return 0
+                eq = mig_res.get("equivalence") or {}
+                if eq.get("checked"):
+                    if eq.get("passed"):
+                        print(f"  ✓ functional equivalence verified across {eq.get('epics_checked', 0)} migrated epic(s).")
+                    else:
+                        print(f"  ! functional equivalence FAILED ({len(eq.get('diffs') or [])} regression(s)):", file=sys.stderr)
+                        for df in eq.get("diffs") or []:
+                            print(f"    - {df['epic']} {df['field']}: {df['before']!r} -> {df['after']!r}", file=sys.stderr)
+            return 0 if mig_res.get("ok") else 1
         if args.cmd in ("init", "onboard", "xray"):
             if args.cmd == "init" and (args.id is not None or args.title is not None or args.epic is not None):
                 missing = []

@@ -111,12 +111,25 @@ def _string_list(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(x, str) and x for x in value)
 
 
-def _empty(cards: dict, errors: list[str]) -> tuple[dict, list[str]]:
+def _meta_dir_name(epic: Any) -> str:
+    try:
+        import cns_config  # noqa: PLC0415
+        return cns_config.resolve_epic_meta_dir(_root(epic)).name
+    except ImportError:
+        root = _root(epic)
+        if (root / '_cns').is_dir():
+            return '_cns'
+        if (root / '_eos').is_dir():
+            return '_eos'
+        return '_cns'
+
+
+def _empty(cards: dict, errors: list[str], meta_name: str = '_cns') -> tuple[dict, list[str]]:
     issues = [{'id': cid, 'title': _meta(card).get('title', ''),
                'workflow_status': _meta(card).get('status'),
                'change_status': _meta(card).get('change_status'), 'claims': [],
                'disposition': 'scientific disposition not summarized',
-               'path': f'_eos/work/{cid}.md'}
+               'path': f'{meta_name}/work/{cid}.md'}
               for cid, card in sorted(cards.items()) if _meta(card).get('issue') is True]
     return {'schema_version': 1, 'updated': '', 'caution': CAUTION, 'claims': [],
             'issues': issues, 'validation_errors': errors}, errors
@@ -129,21 +142,22 @@ def _resolve_audit_dir(root: Path) -> Path:
 
 def _load(epic: Any, cards: dict) -> tuple[dict, list[str]]:
     root = _root(epic)
+    meta_name = _meta_dir_name(root)
     path = _resolve_audit_dir(root) / 'claims.yaml'
     errors = []
     try:
         from claim_store import read_registry
         data = read_registry(root)
     except (OSError, UnicodeError, yaml.YAMLError, ValueError) as exc:
-        return _empty(cards, [f'{path}: {exc}'])
+        return _empty(cards, [f'{path}: {exc}'], meta_name=meta_name)
     if not isinstance(data, dict):
-        return _empty(cards, ['audit claims document must be a mapping'])
+        return _empty(cards, ['audit claims document must be a mapping'], meta_name=meta_name)
     if type(data.get('schema_version')) is not int or data['schema_version'] != 1:
         errors.append('audit schema_version must be 1')
     if not data.get('updated'):
         errors.append('audit updated is required')
     if not isinstance(data.get('claims'), list):
-        return _empty(cards, errors + ['audit claims must be a list'])
+        return _empty(cards, errors + ['audit claims must be a list'], meta_name=meta_name)
     claims = {}
     for index, raw in enumerate(data['claims']):
         if not isinstance(raw, dict) or not isinstance(raw.get('id'), str) or not raw['id']:
@@ -246,7 +260,7 @@ def _load(epic: Any, cards: dict) -> tuple[dict, list[str]]:
             overlay['issues'].append({'id': cid, 'title': meta.get('title', ''),
                 'workflow_status': meta.get('status'), 'change_status': meta.get('change_status'),
                 'claims': owned, 'disposition': 'curated claims' if owned else 'scientific disposition not summarized',
-                'path': f'_eos/work/{cid}.md'})
+                'path': f'{meta_name}/work/{cid}.md'})
     return overlay, overlay['validation_errors']
 
 
@@ -345,7 +359,7 @@ def brief_section(epic: Any, card: Any, cards: dict, limit: int = BRIEF_LIMIT) -
     overlay, errors = _load(epic, cards)
     rows = _relevant(overlay, card, cards)
     limit = max(0, limit)
-    meta_name = '_cns' if (_root(epic) / '_cns').is_dir() else '_eos'
+    meta_name = _meta_dir_name(epic)
     out = ['## Scientific audit state', '', CAUTION, '',
            f'Full index: `{_root(epic)}/{meta_name}/generated/AUDIT_STATE.md`; '
            f'lookup: `audit_state.py lookup --epic {_root(epic)} --card {card if isinstance(card, str) else _meta(card).get("id")}`.',
@@ -382,7 +396,7 @@ def _compact(c: dict) -> str:
     return f"{title} — {verdict}; resolution={resolution}"
 
 
-def text_lookup(overlay: dict) -> str:
+def text_lookup(overlay: dict, meta_name: str = '_cns') -> str:
     lines = [CAUTION, '', f"Matched claims: {len(overlay['claims'])}."]
     lines.extend(f"- {c['id']}: {_compact(c)}" for c in overlay['claims'])
     for c in overlay['claims']:
@@ -393,7 +407,7 @@ def text_lookup(overlay: dict) -> str:
                  for i in overlay['issues'])
     if overlay['validation_errors']:
         lines.extend(['', 'VALIDATION ERRORS:'] + ['- ' + e for e in overlay['validation_errors']])
-    lines.append('Full scope, reuse limits and source sections: _eos/generated/AUDIT_STATE.md')
+    lines.append(f'Full scope, reuse limits and source sections: {meta_name}/generated/AUDIT_STATE.md')
     return '\n'.join(lines) + '\n'
 
 
@@ -448,7 +462,7 @@ def generated_files(epic: Any, cards: dict) -> dict[str, str]:
 
 def render_files(epic: Any, cards: dict) -> list[Path]:
     files = generated_files(epic, cards)
-    dest = _root(epic) / '_eos/generated'; dest.mkdir(parents=True, exist_ok=True)
+    dest = _root(epic) / _meta_dir_name(epic) / 'generated'; dest.mkdir(parents=True, exist_ok=True)
     changed = []
     for name, content in files.items():
         p = dest / name
@@ -471,7 +485,7 @@ def main() -> int:
     ep = eos.load_epic(args.epic); cards, errors = eos.load_cards(ep)
     if args.command == 'lookup':
         result = lookup(ep, cards, args.query or args.query_text, args.card, args.paper, args.verdict)
-        print(text_lookup(result) if args.format == 'text' else json.dumps(result, indent=2, ensure_ascii=False))
+        print(text_lookup(result, meta_name=_meta_dir_name(ep)) if args.format == 'text' else json.dumps(result, indent=2, ensure_ascii=False))
     elif args.command == 'render':
         print('\n'.join(str(p) for p in render_files(ep, cards)))
     errors += validate(ep, cards)

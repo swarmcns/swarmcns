@@ -200,6 +200,26 @@ def resolve_epic_meta_dir(epic_root: Path | str) -> Path:
     return mg
 
 
+def resolve_epic_subdir(epic_root: Path | str, subdir: str) -> Path:
+    """Return ``<epic_root>/_cns/<subdir>`` or existing legacy ``<epic_root>/_eos/<subdir>``.
+
+    Checks ``_cns/<subdir>`` first, then legacy ``_eos/<subdir>``, and falls back to
+    ``resolve_epic_meta_dir(epic_root) / subdir`` so new writes follow the epic's active
+    metadata directory. Rejects absolute or ``..`` traversal segments.
+    """
+    rel = Path(subdir)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise ValueError(f"unsafe relative epic subdir: {subdir!r}")
+    root = Path(epic_root)
+    cand_cns = root / "_cns" / rel
+    if cand_cns.exists():
+        return cand_cns
+    cand_eos = root / "_eos" / rel
+    if cand_eos.exists():
+        return cand_eos
+    return resolve_epic_meta_dir(root) / rel
+
+
 def has_epic_meta_dir(epic_root: Path | str) -> bool:
     """Return True when ``epic_root`` contains ``_cns/`` or legacy ``_eos/``."""
     root = Path(epic_root)

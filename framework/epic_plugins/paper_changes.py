@@ -41,7 +41,8 @@ def brief_section(epic,card,cards):
     data,_=p.load(epic);found=[x for x in data['papers'] if x['card']==card.id]
     if not found:return ''
     v=p.paper_view(epic,data,found[0]['id'])
-    lines=['## Paper findings-to-publication lifecycle','',f'{len(v["rows"])} actions; {len(v["historical_cases"])} historical/context records. Final manuscript punch list: {v["final_punch_list_ready"]}. Publication review ready: {v["ready_for_publication_review"]}.', '','Live full query: `python3 framework/paper_trail.py show --paper '+found[0]['short_id']+' --full`.', 'Generated details: `_eos/generated/paper_changes/'+found[0]['short_id']+'.md`.','']
+    meta_name=p.cns_config.resolve_epic_meta_dir(p.root(epic)).name
+    lines=['## Paper findings-to-publication lifecycle','',f'{len(v["rows"])} actions; {len(v["historical_cases"])} historical/context records. Final manuscript punch list: {v["final_punch_list_ready"]}. Publication review ready: {v["ready_for_publication_review"]}.', '','Live full query: `python3 framework/paper_trail.py show --paper '+found[0]['short_id']+' --full`.', f'Generated details: `{meta_name}/generated/paper_changes/'+found[0]['short_id']+'.md`.','']
     lines += ['- '+b for b in v['blockers'][:6]]
     lines+=['','First pending actions (complete inventory at the link above):']
     lines += [f'- {r["action"]["id"]}: {r["action"]["title"]}; technical {r["action"]["technical"]["status"]}, manuscript {r["manuscript"]["status"]}, publication {r["manuscript"]["publication"]["status"]}.' for r in v['rows'][:8]]
