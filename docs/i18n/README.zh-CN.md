@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 4b8470de8ab0070313abf229afac9f3deade90f130fd93e9169c399c50af9107 -->
+<!-- cns-i18n-source-sha256: 155cf747a8932e720adcf7b1aecf8b978c6a2bf3b9a356a3fee7705278ecf9f0 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -17,7 +17,7 @@
 
 在任意 AI 智能体中说一句 *“card this in your CNS”* —— **SwarmCNS™ (`CNS`)**（`pip install swarmcns`，CLI：`cns` / `swarmcns`）使用纯 Git 文件将你已在付费使用的 AI 智能体和编程工具跨对话、跨 IDE、跨设备、跨团队连接起来——适用于软件工程、科学研究、商业运营、CRM 与知识管理。你的模型和 IDE 是**大脑**；SwarmCNS 是连接它们的**中枢神经系统**——赋予智能体共享**记忆**、实时**协同**、`$0` **安全护栏**以及按需启用的 **Autopilot 编排**，零云服务器、零数据库、零强制 API 密钥。
 
-[快速开始](QUICKSTART.zh-CN.md) · [安装与插件](../../docs/INSTALLATION.md) · [CLI 参考](../../docs/CLI_REFERENCE.md) · [仪表盘导览](../../docs/DASHBOARD_TOUR.md) · [平台架构图谱](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [对比矩阵](../../docs/COMPARISON_MATRIX.md) · [操作手册（48 篇指南）](../../docs/handbooks/README.md) · [常见问题（112 问）](../../docs/FAQ.md) · [安全模型](../../SECURITY.md) · [验证报告](../../docs/VERIFICATION.md)
+[快速开始](QUICKSTART.zh-CN.md) · [安装与插件](../../docs/INSTALLATION.md) · [CLI 参考](../../docs/CLI_REFERENCE.md) · [仪表盘导览](../../docs/DASHBOARD_TOUR.md) · [平台架构图谱](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [对比矩阵](../../docs/COMPARISON_MATRIX.md) · [操作手册（48 篇指南）](../../docs/handbooks/README.md) · [常见问题（114 问）](../../docs/FAQ.md) · [安全模型](../../SECURITY.md) · [验证报告](../../docs/VERIFICATION.md)
 
 **在 X 上关注我们：** **[@swarmcns](https://x.com/swarmcns)** · **[@novaspivack](https://x.com/novaspivack)** | **Star、登记与动态：** **[GitHub Star](https://github.com/swarmcns/swarmcns)** · **[updates.swarmcns.ai](https://updates.swarmcns.ai)**（[公告 Atom](https://updates.swarmcns.ai/feed.atom) · [发布 Atom](https://github.com/swarmcns/swarmcns/releases.atom) · [Discussions](https://github.com/swarmcns/swarmcns/discussions)）
 
@@ -147,21 +147,23 @@ cns ui
 
 | 能力 | SwarmCNS 带来的价值 | 深入了解 |
 | :--- | :--- | :--- |
-| **形式化验证与压力测试** | **83 个 Lean 4 证明模块**（`903` 条定理，`0 sorry`）、**14 个 TLA+ 并发模型**（`3.0M+` 状态）、`<1s` 静态安全棘轮、内置 `$0` 数字孪生仿真实验室（`cns sim-lab`），以及 20–50 个智能体的规模压测——零认领丢失、零状态损坏。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
-| **原生 MCP 与 ACP 服务器** | 零依赖的 `stdio` 与本地 HTTP MCP 服务器，暴露 **`6` 套最小权限配置下的 `87` 个工具**（精简 `20` 工具默认值）、`16` 套 IDE/客户端预设、智能体框架接入配方及原生 `cns acp serve`。 | [幕僚长 MCP 手册](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [MCP 配置](../../docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
+| **形式化验证与压力测试** | **85 个 Lean 4 证明模块**（`922` 条定理，`0 sorry`）、**14 个 TLA+ 并发模型**（`29` 组配置）、`<1s` 静态安全棘轮、内置 `$0` 数字孪生仿真实验室（`cns sim-lab`），以及 20–50 个智能体的规模压测——零认领丢失、零状态损坏。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
+| **原生 MCP 与 ACP 服务器** | 零依赖的 `stdio` 与本地 HTTP MCP 服务器，暴露 **`7` 套最小权限配置下的 `88` 个工具**（精简 `20` 工具默认值，新增受限 `14` 工具云工作节点配置）、`16` 套 IDE/客户端预设、智能体框架接入配方及原生 `cns acp serve`。 | [幕僚长 MCP 手册](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [MCP 配置](../../docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
 | **官方 IDE 插件与安全升级** | 在 **10 大 IDE 生态**中无冲突安装，内置原生 `/cns*` 斜杠命令、按需技能（`0` 常驻上下文膨胀），以及 `<5s` 非破坏性 `--upgrade`。 | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE 插件手册](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **本地 GraphRAG 召回与高速搜索** | 本地 `0o600` 权限 SQLite FTS5 + 2 跳图召回（`cns recall`）与即时卡片检索（`cns find`），在公开与私有工作区之间执行严格的隐私分区。 | [知识工厂手册](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [召回手册](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
 | **可组合模块、蓝图与存储后端** | 零依赖核心（`PyYAML` + Python 标准库）、可插拔 Git/SQLite/插件存储后端、`8` 个可选领域模块（Autopilot、Theory、Lean 4、Experiments、Releases、CRM/Ops、GitHub、Trackers）、可复用 YAML 蓝图与 **48 篇操作手册**。 | [平台架构图谱](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [48 篇手册](../../docs/handbooks/README.md) |
 
 ---
 
-## `v2.6.3` 更新亮点
+## `v2.7.0` 更新亮点
 
-- **FinOps 订阅计费模式：** 通过仓库配置中的 `finops.billing_mode`、`cns usage leaderboard --billing-mode`、MCP `cns_finops_leaderboard` 或 14 语言仪表盘开关，在 API 计费视图（`api`）与定额配额／Token 优先视图（`subscription`，USD 金额标注为 `API-equiv est.`）之间自由切换（[`CHANGELOG.md#263--2026-12-20`](../../CHANGELOG.md#263--2026-12-20)）。
-- **修复自引用校验回执：** 当 `owns_paths` 包含覆盖史诗目录的路径时，证据日志、卡片更新或锁文件的变动不再导致自身的 `cns verify` 或 Skeptic 回执哈希失效。
-- **父仓库设置即时刷新：** 仪表盘设置现在能立即检测所关联父仓库配置的外部修改，无需等待缓存过期。
+- **覆盖 7 大平台的通用云端与远程智能体：** 通过一条命令（`cns cloud init`）和无需 `PyYAML` 的纯 POSIX 启动脚本，为 Google Antigravity Remote Agents、Claude Code Cloud、OpenAI Codex Cloud、Cursor Cloud Agents、GitHub Copilot Coding Agent、Cognition Devin 与 OpenHands Cloud 生成开箱即用的离线及实时 MCP 适配器（[云工作节点与沙箱手册](../../docs/handbooks/CLOUD_WORKERS_AND_SANDBOX_HANDBOOK.md) · [`CHANGELOG.md#270--2026-12-21`](../../CHANGELOG.md#270--2026-12-21)）。
+- **受限远程工作节点 MCP 访问与密钥体检：** 使用最小权限的 `cloud_worker` 配置（`14` 个工具，`7` 套配置共 `88` 个工具，精简 `20` 工具默认值不变）通过 HTTPS 连接云端虚拟机，强制设定有效期、绑定卡片自动吊销、无条件拒绝私有卡片，并自动检查 18 个云端与 MCP 配置文件的密钥卫生（`DOC-24`）。
+- **无冲突云端 PR 与内置云仿真套件：** 并行云端分支仅提交所属文件与任务卡片，使服务器端 Squash/Rebase 合并保持零冲突并保留校验回执；配合三层多机认领模型、可选云端自动驾驶预设以及内置 `$0` 云端仿真套件（`cns sim-lab --suite cloud`）。
 
 ### 近期发布
+
+- **FinOps 订阅计费模式与校验打磨（`v2.6.3`）：** 支持 `api` 与 `subscription`（标注为 `API-equiv est.`）计费视图切换、自引用校验回执排除以及父仓库设置即时刷新（[`CHANGELOG.md#263--2026-12-20`](../../CHANGELOG.md#263--2026-12-20)）。
 
 - **快速热启动缓存、精准 FinOps 与 MCP 指南（`v2.6.2`）：** 新增单遍快照索引、私有 `0o600` 磁盘缓存、二级视图 `ETag`/`304` 缓存、提示缓存分母自动修复、兄弟仓库会话隔离、`--since-days` 筛选、未归因开销明细以及更新后的 [`docs/AGENT_PERMISSIONS.md`](../../docs/AGENT_PERMISSIONS.md) 工具数量（[`CHANGELOG.md#262--2026-12-20`](../../CHANGELOG.md#262--2026-12-20)）。
 - **Doctor 安全检查与设置缓存（`v2.6.1`）：** 新增只读 `cns doctor` 检查以在推送或发布前警告未合并的本地 Git 分支（`DOC-22`）及 IDE MCP 配置中未展开的 `~/` 路径（`DOC-23`），为仪表盘设置新增按查看者隔离的状态键控缓存，并刷新 Sim-Lab 模板与公开入口卫生检查（[`CHANGELOG.md#261--2026-12-20`](../../CHANGELOG.md#261--2026-12-20)）。
@@ -219,7 +221,7 @@ cns upstream status
 
 SwarmCNS 诞生于跨 Cursor、Claude Code、Codex 和 Antigravity 编写约 **1500 万行智能体代码**的实战之中——随后使用 SwarmCNS 自身来协调针对其代码库的多 IDE 超级蜂群。该项目由 **Nova Spivack** 创建并维护，由以下工具协同构建：
 
-1. **Antigravity** — 贯穿 SwarmCNS `v0.1` 至 `v2.6.3` 的主要构建者与多智能体超级蜂群编排器，主导了 Git 原生核心 CLI、MCP 服务器、本地仪表盘、可选模块与形式化验证套件。
+1. **Antigravity** — 贯穿 SwarmCNS `v0.1` 至 `v2.7.0` 的主要构建者与多智能体超级蜂群编排器，主导了 Git 原生核心 CLI、MCP 服务器、本地仪表盘、可选模块与形式化验证套件。
 2. **Claude Code** — 跨 IDE 协同开发、可选 Theory & Reasoning 模块贡献与多会话测试。
 3. **Codex** — 跨 IDE 协同测试、CLI 打磨与代码审查。
 4. **Grok Build（原 Cursor）** — 跨 IDE 协同测试、工作区集成与界面迭代。

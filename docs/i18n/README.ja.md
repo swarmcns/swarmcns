@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 4b8470de8ab0070313abf229afac9f3deade90f130fd93e9169c399c50af9107 -->
+<!-- cns-i18n-source-sha256: 155cf747a8932e720adcf7b1aecf8b978c6a2bf3b9a356a3fee7705278ecf9f0 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI コーディングエージェントの中枢神経系](../../docs/images/swarmcns-cover.png)
 
@@ -17,7 +17,7 @@
 
 どの AI エージェントでも *「card this in your CNS」* と話しかけるだけ — **SwarmCNS™ (`CNS`)**（`pip install swarmcns`、CLI: `cns` / `swarmcns`）は、既に利用中の AI エージェントやコーディングツールをチャット、IDE、デバイス、チームをまたいでプレーンな Git ファイルでつなぎます。ソフトウェア開発、科学研究、ビジネス運用、CRM、ナレッジ管理に対応します。モデルと IDE が**頭脳**なら、SwarmCNS はそれらを結ぶ**中枢神経系** — クラウドサーバーなし、データベースなし、必須 API キーなしで、共有**メモリ**、リアルタイム**協調**、`$0` **安全ガードレール**、オプトインの **Autopilot オーケストレーション**をもたらします。
 
-[クイックスタート](QUICKSTART.ja.md) · [インストールとプラグイン](../../docs/INSTALLATION.md) · [CLI リファレンス](../../docs/CLI_REFERENCE.md) · [ダッシュボードツアー](../../docs/DASHBOARD_TOUR.md) · [プラットフォーム構成図](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [比較マトリクス](../../docs/COMPARISON_MATRIX.md) · [ハンドブック（48 ガイド）](../../docs/handbooks/README.md) · [FAQ（112 問答）](../../docs/FAQ.md) · [セキュリティ](../../SECURITY.md) · [検証記録](../../docs/VERIFICATION.md)
+[クイックスタート](QUICKSTART.ja.md) · [インストールとプラグイン](../../docs/INSTALLATION.md) · [CLI リファレンス](../../docs/CLI_REFERENCE.md) · [ダッシュボードツアー](../../docs/DASHBOARD_TOUR.md) · [プラットフォーム構成図](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [比較マトリクス](../../docs/COMPARISON_MATRIX.md) · [ハンドブック（48 ガイド）](../../docs/handbooks/README.md) · [FAQ（114 問答）](../../docs/FAQ.md) · [セキュリティ](../../SECURITY.md) · [検証記録](../../docs/VERIFICATION.md)
 
 **X でフォロー:** **[@swarmcns](https://x.com/swarmcns)** · **[@novaspivack](https://x.com/novaspivack)** | **Star・登録・最新情報:** **[GitHub で Star](https://github.com/swarmcns/swarmcns)** · **[updates.swarmcns.ai](https://updates.swarmcns.ai)**（[お知らせ Atom](https://updates.swarmcns.ai/feed.atom) · [リリース Atom](https://github.com/swarmcns/swarmcns/releases.atom) · [Discussions](https://github.com/swarmcns/swarmcns/discussions)）
 
@@ -147,21 +147,23 @@ cns ui
 
 | 機能 | SwarmCNS が提供するもの | 詳細 |
 | :--- | :--- | :--- |
-| **形式検証とストレステスト** | **83 個の Lean 4 証明モジュール**（`903` 定理、`0 sorry`）、**14 個の TLA+ 並行性モデル**（`3.0M+` 状態）、`<1s` 静的安全性ラチェット、内蔵 `$0` デジタルツイン Sim-Lab（`cns sim-lab`）、確保漏れ・状態破損ゼロの 20〜50 エージェント規模テスト。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式検証ハンドブック](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
-| **ネイティブ MCP & ACP サーバー** | **`6` つの最小権限プロファイルで `87` ツール**（軽量な `20` ツールがデフォルト）を公開するゼロ依存 `stdio`・ローカル HTTP MCP サーバー、`16` の IDE/クライアントプリセット、フレームワーク別レシピ、ネイティブ `cns acp serve`。 | [参謀長 MCP ハンドブック](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [MCP プロファイル](../../docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
+| **形式検証とストレステスト** | **85 個の Lean 4 証明モジュール**（`922` 定理、`0 sorry`）、**14 個の TLA+ 並行性モデル**（`29` 構成）、`<1s` 静的安全性ラチェット、内蔵 `$0` デジタルツイン Sim-Lab（`cns sim-lab`）、確保漏れ・状態破損ゼロの 20〜50 エージェント規模テスト。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式検証ハンドブック](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
+| **ネイティブ MCP & ACP サーバー** | **`7` つの最小権限プロファイルで `88` ツール**（軽量な `20` ツールがデフォルト、専用の `14` ツール・クラウドワーカープロファイルを追加）を公開するゼロ依存 `stdio`・ローカル HTTP MCP サーバー、`16` の IDE/クライアントプリセット、フレームワーク別レシピ、ネイティブ `cns acp serve`。 | [参謀長 MCP ハンドブック](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [MCP プロファイル](../../docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
 | **公式 IDE プラグインと安全アップグレード** | **10 の IDE エコシステム**に競合なしで導入でき、ネイティブ `/cns*` スラッシュコマンド、オンデマンドスキル（常時コンテキスト肥大 `0`）、`<5s` の非破壊 `--upgrade` を備えます。 | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE プラグインハンドブック](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **ローカル GraphRAG リコールと高速検索** | 公開・非公開ワークスペース間の厳格なプライバシー分割を備えた、ローカル `0o600` SQLite FTS5 + 2 ホップグラフリコール（`cns recall`）と即時カード検索（`cns find`）。 | [ナレッジファクトリハンドブック](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [リコールハンドブック](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
 | **合成可能モジュール・ブループリント・ストレージ** | ゼロ依存コア（`PyYAML` + Python 標準ライブラリ）、プラガブルな Git/SQLite/プラグインストレージ、`8` つのオプトインドメインモジュール（Autopilot、Theory、Lean 4、Experiments、Releases、CRM/Ops、GitHub、Trackers）、再利用 YAML ブループリント、**48 冊の運用ハンドブック**。 | [プラットフォーム構成図](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [48 ハンドブック](../../docs/handbooks/README.md) |
 
 ---
 
-## `v2.6.3` の新機能
+## `v2.7.0` の新機能
 
-- **FinOps サブスクリプション課金モード:** リポジトリ設定の `finops.billing_mode`、`cns usage leaderboard --billing-mode`、MCP `cns_finops_leaderboard`、または 14 言語対応ダッシュボードの切り替えで、API 課金表示（`api`）と定額クォータ／トークン重視表示（`subscription`、USD 値は `API-equiv est.` と明記）を切り替えられます（[`CHANGELOG.md#263--2026-12-20`](../../CHANGELOG.md#263--2026-12-20)）。
-- **自己参照する検証レシートの修正:** `owns_paths` にエピックフォルダを包含するディレクトリを指定しても、証跡ログ・カード更新・ロックファイルの変更によって自身の `cns verify` や Skeptic レシートハッシュが無効化されなくなりました。
-- **親リポジトリ設定の即時反映:** ダッシュボード設定が、リンクされた親リポジトリ設定への外部変更をキャッシュ期限切れを待たずに即座に検出するようになりました。
+- **7 プラットフォーム対応のユニバーサル・クラウド＆リモートエージェント:** `cns cloud init` 1 コマンドと `PyYAML` 不要の純粋 POSIX 起動スクリプトで、Google Antigravity Remote Agents、Claude Code Cloud、OpenAI Codex Cloud、Cursor Cloud Agents、GitHub Copilot Coding Agent、Cognition Devin、OpenHands Cloud 向けのエアギャップ／ライブ MCP アダプターを生成できます（[クラウドワーカー＆サンドボックス・ハンドブック](../../docs/handbooks/CLOUD_WORKERS_AND_SANDBOX_HANDBOOK.md) · [`CHANGELOG.md#270--2026-12-21`](../../CHANGELOG.md#270--2026-12-21)）。
+- **最小権限クラウドワーカー MCP とシークレット衛生監査:** 専用の `cloud_worker` プロファイル（`14` ツール、`7` プロファイル計 `88` ツール、デフォルト `20` ツール不変）により、必須有効期限・カード紐付け自動失効・プライベートカード無条件拒否・18 箇所のクラウド／MCP 設定ファイル監査（`DOC-24`）付きでクラウド VM を HTTPS 接続できます。
+- **競合ゼロのクラウド PR と内蔵クラウドシミュレーション:** 並列クラウドブランチは所有ファイルと対象カードのみをコミットするため、Squash／Rebase マージでも検証レシートを維持したまま競合を防げます。3 層のマルチマシン排他制御モデル、オプトインのクラウド Autopilot プリセット、`$0` のクラウド Sim-Lab（`cns sim-lab --suite cloud`）も搭載しています。
 
 ### 最近のリリース
+
+- **FinOps サブスクリプション課金モードと検証改善（`v2.6.3`）:** `api`／`subscription`（`API-equiv est.` 表記）課金表示の切り替え、自己参照検証レシート除外、親リポジトリ設定の即時反映を追加しました（[`CHANGELOG.md#263--2026-12-20`](../../CHANGELOG.md#263--2026-12-20)）。
 
 - **高速ウォームスタートキャッシュ・高精度 FinOps・MCP ガイド更新（`v2.6.2`）:** シングルパスインデックス、プライベート `0o600` ディスクキャッシュ、二次ビューの `ETag`/`304` キャッシュ、プロンプトキャッシュ分母の自己修復、兄弟リポジトリ隔離、`--since-days` フィルタ、未帰属コスト内訳、および [`docs/AGENT_PERMISSIONS.md`](../../docs/AGENT_PERMISSIONS.md) のツール数更新を追加しました（[`CHANGELOG.md#262--2026-12-20`](../../CHANGELOG.md#262--2026-12-20)）。
 - **Doctor 安全チェックと設定キャッシュ（`v2.6.1`）:** プッシュやリリース前に未マージのローカル Git ブランチを警告する `DOC-22` と、IDE MCP 設定内の未展開 `~/` パスを検出する `DOC-23`、閲覧者隔離の状態ベース設定キャッシュ、更新済み Sim-Lab テンプレート、公開フロントドア衛生チェックを追加しました（[`CHANGELOG.md#261--2026-12-20`](../../CHANGELOG.md#261--2026-12-20)）。
@@ -219,7 +221,7 @@ cns upstream status
 
 SwarmCNS は Cursor、Claude Code、Codex、Antigravity をまたいで約 **1,500 万行のエージェントコード**を書いてきた実践から生まれ、やがて SwarmCNS 自身を使って自らのコードベース上のマルチ IDE メタスウォームを協調させるまでに育ちました。**Nova Spivack** が作成・保守し、以下のツール群が協働して構築しました：
 
-1. **Antigravity** — SwarmCNS `v0.1` から `v2.6.3` にかけての主要ビルダーおよびマルチエージェント・メタスウォームオーケストレーター。Git ネイティブコア CLI、MCP サーバー、ローカルダッシュボード、オプションモジュール、形式検証スイートを牽引。
+1. **Antigravity** — SwarmCNS `v0.1` から `v2.7.0` にかけての主要ビルダーおよびマルチエージェント・メタスウォームオーケストレーター。Git ネイティブコア CLI、MCP サーバー、ローカルダッシュボード、オプションモジュール、形式検証スイートを牽引。
 2. **Claude Code** — クロス IDE 共同開発、任意の Theory & Reasoning モジュール貢献、マルチセッション検証。
 3. **Codex** — クロス IDE 協調テスト、CLI の洗練、コードレビュー。
 4. **Grok Build（旧 Cursor）** — クロス IDE 協調テスト、ワークスペース統合、UI 反復改善。

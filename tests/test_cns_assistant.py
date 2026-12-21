@@ -26,7 +26,7 @@ def _git(repo: Path, *args: str) -> None:
 
 def test_assistant_knowledge_contains_v130_surfaces() -> None:
     """CNS_ASSISTANT_KNOWLEDGE.md stays synchronized with CNS_VERSION and v2.3.3 capabilities."""
-    assert CNS_VERSION == "2.6.3"
+    assert CNS_VERSION == "2.7.0"
     knowledge = (FRAMEWORK / "CNS_ASSISTANT_KNOWLEDGE.md").read_text(encoding="utf-8")
     for needle in (
         f"**SwarmCNS Version:** `{CNS_VERSION}`",
@@ -46,7 +46,17 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "epic.py intake",
         "ForkedSessionError",
         "reclaim.retry_loop_threshold",
-        "83 Lean 4 modules with `723` public theorems",
+        "85 Lean 4 modules with `742` public theorems",
+        "CloudWorkerTokenGateMatrix.lean",
+        "CloudDispatchGateMatrix.lean",
+        "framework/cns_cloud.py",
+        "framework/cns_cloud_brief.py",
+        "cns_cloud_brief",
+        "cloud_worker",
+        "cns cloud init|status|verify",
+        "cns mcp token create|list|revoke",
+        "cns brief --cloud",
+        "DOC-24",
         "AmbientConflictGateMatrix.lean",
         "OpenApiCallGateMatrix.lean",
         "HousekeepActionGateMatrix.lean",
@@ -75,7 +85,7 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "cns_followon_resolve",
         "cns_strategy_digest",
         "cns_next_batch",
-        "44/44/2/20/85/87",
+        "45/45/2/14/20/86/88",
         "cns_upstream_status",
         "framework/cns_upstream.py",
         "UpstreamDriftGateMatrix.lean",
@@ -135,7 +145,7 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "repo_scan_scope",
         "fast_filed",
         "unclaimed_watchdog_anchor",
-        "112` Q&A",
+        "114` Q&A",
         "MODEL_ROUTING_AND_API_KEYS_HANDBOOK.md",
         "BREAKTHROUGH_DISCOVERY_HANDBOOK.md",
         "WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md",
@@ -236,7 +246,7 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "examples/integrations/devin-cns-integration.md",
         "examples/integrations/superplane-verified-by-cns.md",
         "examples/collision-lab/devin_cross_agent_demo.py",
-        "DOC-01`..`DOC-23",
+        "DOC-01`..`DOC-24",
         "cns_get_card_dirty_diff",
         "cns_promote_card",
         "cns_check_pr_proof",
@@ -332,10 +342,10 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "cns://finops",
         "sentry",
         "epic.py promote",
-        "DOC-01`..`DOC-23",
-        "`44` readonly / `44` owner_readonly / `2` inbox_only / `20` core / `85` cos / `87` full",
-        "83 Lean 4",
-        "723",
+        "DOC-01`..`DOC-24",
+        "`45` readonly / `45` owner_readonly / `2` inbox_only / `14` cloud_worker / `20` core / `86` cos / `88` full",
+        "85 Lean 4",
+        "742",
         "14 TLA+",
         "cns_resolve_source_id",
         "dashboard_snapshot_cache.json",
@@ -402,7 +412,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "record_usage_events_batch",
         "v1.10.1",
         "epic.py find",
-        "112 FAQs",
+        "114 FAQs",
         "24` blueprints",
         "28` card templates",
         "13` optional specialist personas",
@@ -613,7 +623,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "How do the core MCP profile, cns-mcp, and cns_extensions SPI work?",
         writable=False,
     )
-    for tok in ("CORE_PROFILE_TOOLS", "20", "44/44/2/20/85/87", "cns_card_status", "cns_extensions", "HUMAN_ONLY_ESCAPE_TOOLS"):
+    for tok in ("CORE_PROFILE_TOOLS", "20", "45/45/2/14/20/86/88", "cns_card_status", "cns_extensions", "HUMAN_ONLY_ESCAPE_TOOLS"):
         assert tok.lower() in res_core_ext["reply"].lower(), f"Missing {tok!r}: {res_core_ext['reply']}"
 
     res_housekeep = cns_control.handle_chat_message(
@@ -628,7 +638,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "576",
         "cns_housekeep_plan",
         "cns_housekeep_run",
-        "44/44/2/20/85/87",
+        "45/45/2/14/20/86/88",
     ):
         assert tok.lower() in res_housekeep["reply"].lower(), f"Missing {tok!r}: {res_housekeep['reply']}"
 
@@ -701,7 +711,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "validate_owned_adapters()",
         "UpstreamDriftGateMatrix.lean",
         "cns_upstream_status",
-        "44/44/2/20/85/87",
+        "45/45/2/14/20/86/88",
         "48 operational handbooks",
     ):
         assert tok.lower() in res_upstream["reply"].lower(), f"Missing {tok!r}: {res_upstream['reply']}"
@@ -721,7 +731,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "ViewerContext",
         "RecallShardProvider",
         "cns_resolve_source_id",
-        "44/44/2/20/85/87",
+        "45/45/2/14/20/86/88",
         "0=PASS | 1=FAIL | 2=ERROR | 3=INCOMPLETE",
         "blocked_no_cleared_verifier",
         "RedactedEscalation",
@@ -734,6 +744,26 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "3,005,283",
     ):
         assert tok in res_spi["reply"], f"Missing {tok!r}: {res_spi['reply']}"
+
+    res_cloud = cns_control.handle_chat_message(
+        repo,
+        snap,
+        "How do cns cloud, cloud_worker, cns mcp token, and DOC-24 work?",
+        writable=False,
+    )
+    for tok in (
+        "cns_cloud.py",
+        "cns_cloud_brief.py",
+        "cloud_setup.sh",
+        "cloud_worker",
+        "cns_cloud_brief",
+        "45/45/2/14/20/86/88",
+        "DOC-24",
+        "CloudWorkerTokenGateMatrix.lean",
+        "CloudDispatchGateMatrix.lean",
+        "cns sim-lab --suite cloud",
+    ):
+        assert tok in res_cloud["reply"], f"Missing {tok!r}: {res_cloud['reply']}"
 
 
 def test_assistant_knowledge_and_chat_cover_privacy_hook_and_audit_hardening(tmp_path: Path) -> None:

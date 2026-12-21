@@ -1,6 +1,6 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: 61d25b452d556d0aebdd7e5300537632ceb4fb43f5a3e49194272a0336798157 -->
-# SwarmCNS™ 快速开始（2 分钟上手 — `v2.6.3`）
+<!-- cns-i18n-source-sha256: da3cd2675b1d19989a669b8816ffab4513b4ec45b220ccb1e8228a45fce37e68 -->
+# SwarmCNS™ 快速开始（2 分钟上手 — `v2.7.0`）
 
 > [!TIP]
 > **🌐 入口语言（8 种）：** 🇺🇸 [English](../../QUICKSTART.md) · 🇨🇳 **简体中文** · 🇯🇵 [日本語](QUICKSTART.ja.md) · 🇰🇷 [한국어](QUICKSTART.ko.md) · 🇪🇸 [Español](QUICKSTART.es.md) · 🇧🇷 [Português](QUICKSTART.pt-BR.md) · 🇩🇪 [Deutsch](QUICKSTART.de.md) · 🇫🇷 [Français](QUICKSTART.fr.md)
@@ -10,7 +10,7 @@
 > **SwarmCNS（CNS）是 AI 智能体集群的中枢神经系统 —— 就像面向智能体的 CMS。**
 > **在任意 IDE 或对话中说一句 *“card this in your CNS”*，或运行 `cns` / `scns` / `swarmcns`（`cns ui` 启动实时仪表盘）。**
 
-**在两分钟内为你在用的 AI 编程智能体全面赋能——零云服务器、零数据库、无需强制 API 密钥。** 你的编程模型与 IDE 是**大脑**；**SwarmCNS（CNS）**（`pip install swarmcns`，CLI：`cns` / `scns` / `swarmcns`）则在你的仓库内部通过纯 Git 文件将它们连接起来，为跨对话、跨 IDE、跨机器的孤立智能体赋予共享记忆、`$0` 本地反射机制、防碰撞协同以及安全稳态。**默认采用轻量核心——从 `cns init --profile light` 或 `full` 起步，仅在需要时按需开启跨模型验证（`Writer != Auditor`）、专家人格（Personas）、团队、可组合工作流、辩证小组（Panels）、门控与模型路由。** 本指南同时适用于先体验内置演示项目的首次评估者，以及准备配置 SwarmCNS 任意工作流的工程师（`v2.6.3` 发布说明见 [CHANGELOG.md](../../CHANGELOG.md#263--2026-12-20)）。
+**在两分钟内为你在用的 AI 编程智能体全面赋能——零云服务器、零数据库、无需强制 API 密钥。** 你的编程模型与 IDE 是**大脑**；**SwarmCNS（CNS）**（`pip install swarmcns`，CLI：`cns` / `scns` / `swarmcns`）则在你的仓库内部通过纯 Git 文件将它们连接起来，为跨对话、跨 IDE、跨机器的孤立智能体赋予共享记忆、`$0` 本地反射机制、防碰撞协同以及安全稳态。**默认采用轻量核心——从 `cns init --profile light` 或 `full` 起步，仅在需要时按需开启跨模型验证（`Writer != Auditor`）、专家人格（Personas）、团队、可组合工作流、辩证小组（Panels）、门控与模型路由。** 本指南同时适用于先体验内置演示项目的首次评估者，以及准备配置 SwarmCNS 任意工作流的工程师（`v2.7.0` 发布说明见 [CHANGELOG.md](../../CHANGELOG.md#270--2026-12-21)）。
 
 > **前置条件：** 你的项目必须是一个运行在 macOS 或 Linux 上、配备 **Python 3.10+** 与 `PyYAML` 的 **Git 仓库**（`git init`）。
 >
@@ -316,8 +316,9 @@ python3 cns/epic.py site serve --repos /path/to/repo-a /path/to/repo-b --writabl
 | **`readonly`** | `44` 个工具 | 状态查看、跨史诗一致性预检（`cns_preflight_check`）、下一批分诊（`cns_next_batch`）、后台集群链状态（`cns_chain_status`）、后续任务台账（`cns_followon_list`）、本地策略简报（`cns_strategy_digest`）、环境同伴状态（`cns_ambient_status`）、OpenAPI 规范列表（`cns_openapi_list`）、上游漂移雷达（`cns_upstream_status`）、一键 Autopilot 摘要（`cns_autopilot_report`）、就绪队列、卡片读取、`O(N)` GraphRAG 记忆召回（`cns_recall_related`）、积压项卫生、批量操作预览与自管家只读预演（`cns_backlog_hygiene`、`cns_bulk_preview`、`cns_housekeep_plan`）、人格/团队/工作流检查（`cns_personas_catalog`、`cns_teams_list`、`cns_workflows_list`、`cns_workflow_plan`）、模型路由与技能目录状态（`cns_models_status`、`cns_skills_catalog_search`）、跨仓库依赖状态（`cns_cross_repo_status`）、`L0..L4` 策略检查（`cns_mandate_check_change`）、Autopilot/反应树/技能只读状态、PR 证明门控（`cns_check_pr_proof`）、关联工作树检查、FinOps 排行榜、脏工作树 Diff、搜索、消息板快照、信任/用量检查、规则/哨兵/协调器轮询、Webhook 状态、已脱敏 PII 的 `cns_ops_due`，以及 `8` 个经隐私过滤的 `cns://` 资源。 |
 | **`owner_readonly`** | `44` 个工具 | 同样的 `44` 个只读工具，外加仓库所有者授权的私有流只读权限，供远程个人助理通过环回 HTTP MCP（`cns mcp serve --transport http`，支持按令牌 `allowed_scopes`）访问。 |
 | **`inbox_only`** | `2` 个工具 | 盲投递工具 `cns_intake_add` 与仅限创建者本人结单的 `cns_intake_resolve`（`inbox_intake` 层级），用于外部邮件桥接、`support@swarmcns.ai` 私有后台、Google Workspace Gemini 与社交/Slack/Discord 机器人；拒绝一切 `read`、`cos_write`、`execution_claim` 与 `resources/list` 访问。 |
-| **`cos`** *(插件预设)* | `85` 个工具 | 在只读基础上增加隔离投递与结单（`cns_intake_add`、`cns_intake_resolve`）、后续任务创建与分诊（`cns_followon_add`、`cns_followon_resolve`）、卡片状态变更（`cns_card_status`）、环境冲突随处解答（`cns_ambient_conflict_resolve`）、受治理 OpenAPI 调用（`cns_openapi_call`）、隔离外部技能提案（`cns_skills_propose_external`）、卡片/缺陷/评论、原子化积压项晋升（`cns_promote_card`）、可选 `$0` 自我管家清理（`cns_housekeep_run`）、工作树 GC（`cns_worktree_gc`）、重置前归档回溯（`cns_rewind_card`）、可逆归档与回收站（`cns_card_archive`/`unarchive`/`trash`/`restore`）、`<= 5s` 全局急停开关（`cns_kill_switch_trigger`）、策略提案、`DEC-*` 决议、`wait-human`、`$0` 回复草稿与邮件操作、负责人收件箱指示、消息板发帖、暂停/恢复、哨兵设置、冲突裁决、怀疑者 QA 与检查点。 |
-| **`full`** | `87` 个工具 | 增加 `cns_claim` 与 `cns_release`；提供类型化 `effect_class` 与 `outcome_state` 元数据，强制执行所有安全、宪法与配额门控，并在全部 `6` 个配置文件中严格禁止 `HUMAN_ONLY_ESCAPE_TOOLS`。 |
+| **`cos`** *(插件预设)* | `86` 个工具 | 在只读基础上增加隔离投递与结单（`cns_intake_add`、`cns_intake_resolve`）、后续任务创建与分诊（`cns_followon_add`、`cns_followon_resolve`）、卡片状态变更（`cns_card_status`）、环境冲突随处解答（`cns_ambient_conflict_resolve`）、受治理 OpenAPI 调用（`cns_openapi_call`）、隔离外部技能提案（`cns_skills_propose_external`）、卡片/缺陷/评论、原子化积压项晋升（`cns_promote_card`）、可选 `$0` 自我管家清理（`cns_housekeep_run`）、工作树 GC（`cns_worktree_gc`）、重置前归档回溯（`cns_rewind_card`）、可逆归档与回收站（`cns_card_archive`/`unarchive`/`trash`/`restore`）、`<= 5s` 全局急停开关（`cns_kill_switch_trigger`）、策略提案、`DEC-*` 决议、`wait-human`、`$0` 回复草稿与邮件操作、负责人收件箱指示、消息板发帖、暂停/恢复、哨兵设置、冲突裁决、怀疑者 QA 与检查点。 |
+| **`full`** | `88` 个工具 | 增加 `cns_claim` 与 `cns_release`；提供类型化 `effect_class` 与 `outcome_state` 元数据，强制执行所有安全、宪法与配额门控，并在全部 `7` 个配置文件中严格禁止 `HUMAN_ONLY_ESCAPE_TOOLS`。 |
+| **`cloud_worker`** | `14` 个工具 | 专用于远程云端工作节点的最小权限 HTTP MCP 配置（`10` 个只读含 `cns_cloud_brief` + `4` 个忽略目录内的协同/遥测写入；禁止修改宿主工作树，无条件拒绝 `local_private`，强制有效期与卡片绑定自动吊销）。 |
 
 - **严格非 Autopilot 零税默认 + 可选治理模式：** 在使用 `/cns-govern` 或配置 `cns/mandates.yaml` 主动开启前，SwarmCNS 不增加任何治理开销或 `DOC-19` 告警提示（开启后由智能体不可变的 `Layer 0.5` 默认 SwarmCNS AI 宪法、9 个授权模板、8 个单调调节旋钮与因果决策回滚提供保障）。参见[自主项目生命周期手册](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md)。
 
@@ -501,7 +502,7 @@ python3 cns/epic.py sentinel check wave-1
 ### 健康检查、验证、规则静态检查与升级
 
 ```sh
-# 升级后体检（`DOC-01`..`DOC-23`，默认只读；可选 --fix / --fix-gitignore / --clean-junk / --fix-stale-locks / --ack）与非破坏性已发布垃圾回收（Shipped GC）
+# 升级后体检（`DOC-01`..`DOC-24`，默认只读；可选 --fix / --fix-gitignore / --clean-junk / --fix-stale-locks / --ack）与非破坏性已发布垃圾回收（Shipped GC）
 python3 cns/epic.py doctor
 python3 cns/epic.py doctor --fix
 python3 cns/epic.py doctor --fix-gitignore --clean-junk --fix-stale-locks
@@ -549,6 +550,12 @@ python3 /path/to/swarmcns/scripts/install_global.py --upgrade
 ```sh
 # 在使用 AI IDE 打开外部仓库之前，先通过只读的全局受信任 CLI 校验仓库
 ~/.cns/bin/cns verify-repo --strict --repo /path/to/external-repo
+
+# 连接 7 大云端与远程编程平台（离线 Git 原生或受限 HTTP MCP）
+cns cloud init --providers all --mode auto --dry-run
+cns cloud status
+cns cloud verify
+cns sim-lab --suite cloud --json
 
 # 查看信任策略、设备硬件配置、实时终端控制室、FinOps 排行榜与日志采集及 Docker 沙盒状态
 ~/.cns/bin/cns trust status --repo /path/to/external-repo

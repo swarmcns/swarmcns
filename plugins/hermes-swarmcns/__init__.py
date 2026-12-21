@@ -13,9 +13,9 @@ import shutil
 from typing import Any
 
 PLUGIN_NAME = "cns"
-PLUGIN_VERSION = "2.6.3"
+PLUGIN_VERSION = "2.7.0"
 DEFAULT_COMMAND = "cns"
-VALID_PROFILES: tuple[str, ...] = ("core", "readonly", "owner_readonly", "inbox_only", "cos", "full")
+VALID_PROFILES: tuple[str, ...] = ("core", "cloud_worker", "readonly", "owner_readonly", "inbox_only", "cos", "full")
 
 
 def resolve_mcp_command() -> str:

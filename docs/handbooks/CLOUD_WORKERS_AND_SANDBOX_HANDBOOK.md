@@ -1,6 +1,6 @@
 # Cloud Workers, Elastic Nodes & Hardened Sandboxes Handbook
 
-Run untrusted multi-user repositories safely inside isolated local OCI containers (`cns sandbox`), integrate native **Cloud Coding Agents** (**Cognition Devin**, **OpenHands**, **Grok Build / Cursor Cloud**, **OpenAI Codex Cloud**, **GitHub Codespaces**), attach elastic **Docker and GPU worker nodes**, and cap CPU, RAM, and rolling 24-hour LLM/token donations with **SETI@home quotas**. This handbook serves contributors joining external Metaswarms and operators running cloud or GPU worker pods.
+Run untrusted multi-user repositories safely inside isolated local OCI containers (`cns sandbox`), connect **7 Cloud & Remote Coding Platforms** (**Google Antigravity Remote Agents**, **Anthropic Claude Code Cloud**, **OpenAI Codex Cloud**, **Cursor Cloud Agents**, **GitHub Copilot Coding Agent**, **Cognition Devin**, and **OpenHands Cloud**) in air-gapped **Mode A** or scoped **Mode B** Streamable-HTTP MCP (`cns cloud init|status|verify`, `cns mcp token create|list|revoke`, `cns brief --cloud`), attach elastic **Docker and GPU worker nodes**, and cap CPU, RAM, and rolling 24-hour LLM/token donations with **SETI@home quotas**. This handbook serves contributors joining external Metaswarms and operators running cloud or GPU worker pods.
 
 ## Table of Contents
 
@@ -145,7 +145,48 @@ After the Team Leader runs `cns team accept-join <INV-...>` and `board sync`, th
 ~/.cns/bin/cns board sync --repo /workspace
 ```
 
-### Step 4: Connect Cloud Coding Agents & Track SETI@home Quotas
+### Step 4: Initialize Universal Cloud & Remote Agents (`cns cloud init` — All 7 Platforms)
+
+Generate portable **Mode A** (air-gapped Git-native, zero `PyYAML` required) and **Mode B** (live remote Streamable-HTTP MCP with runtime `$HOME` `0600` configs) adapters for all 7 supported cloud platforms using one command:
+
+```sh
+# 1. Preview generated adapters across all 7 cloud platforms without writing files
+cns cloud init --providers all --mode auto --dry-run
+
+# 2. Write .cns-cloud/cloud_setup.sh and provider bootstrap adapters (mode: auto)
+cns cloud init --providers all --mode auto
+
+# 3. Inspect Mode A/B readiness and verify POSIX/secret/workflow safety (plus DOC-24)
+cns cloud status
+cns cloud verify
+cns doctor
+```
+
+By default, `cns cloud init` keeps repository-tracked MCP configs off disk and configures Mode B at VM boot inside `$HOME` (`0600`) when `$CNS_MCP_URL` and `$CNS_MCP_TOKEN` are present. Opt into repo-tracked env-var-only MCP configs only when your team explicitly wants them:
+
+```sh
+# Opt in to env-var-only repo MCP configs (strictly https://, zero raw tokens)
+cns cloud init --providers claude,codex,cursor --mode mode_b --mcp-url https://mcp.example.com/mcp --write-repo-mcp
+```
+
+Mint a least-privilege, TTL-bounded, card-bound `cloud_worker` HTTP MCP token (`4h` default, `24h` max; `local_private` unconditionally denied) and build a `PRIV-06`-safe self-contained task brief:
+
+```sh
+# 1. Mint a scoped cloud_worker bearer token (auto-revokes when card completes)
+cns mcp token create --label cloud-worker --profile cloud_worker --ttl 4h --scopes public --bind-epic EPIC_001_APP --bind-card S1-01
+
+# 2. Inspect active token metadata (never prints raw tokens) and revoke when finished
+cns mcp token list
+cns mcp token revoke --label cloud-worker
+
+# 3. Build a PRIV-06-safe cloud agent brief (add --acquire-lease for air-gapped VMs)
+cns brief S1-01 --epic specs/EPIC_001_APP --cloud --provider codex --acquire-lease
+
+# 4. Run the permanent $0 cloud simulation suite
+cns sim-lab --suite cloud --json
+```
+
+### Step 5: Connect Cognition Devin & Track SETI@home Quotas
 
 For **Cognition Devin**, generate a `--client devin` MCP block or test the offline cross-agent collision demo:
 
@@ -233,6 +274,140 @@ Untrusted build scripts or test suites often hardcode `multiprocessing.Pool(64)`
 | `CMAKE_BUILD_PARALLEL_LEVEL`, `PYTEST_XDIST_AUTO_NUM_WORKERS`, `CNS_OFFERED_CPU_CORES` | `cpu_cores` |
 | `CNS_OFFERED_RAM_GB` | `ram_gb` |
 | `CNS_MAX_SUBAGENTS` | `max_subagents_per_card` |
+
+### Universal Cloud & Remote Agents — Mode A & Mode B Recipes (All 7 Platforms)
+
+SwarmCNS supports **two cloud execution modes** across all 7 major cloud coding platforms using the static, zero-bashism POSIX script `cns/cns_templates/cloud/cloud_setup.sh` (copied to `.cns-cloud/cloud_setup.sh` by `cns cloud init`, with pure-stdlib `cns_yaml_fallback.py` parity so Linux containers without `PyYAML` run cleanly):
+
+- **Mode A (Air-Gapped Git-Native):** Zero outbound MCP connection required. Cloud VMs run vendored `cns` CLI commands locally, commit **only** `owns_paths`, `_cns/work/<CARD_ID>.md`, and `<epic>/evidence/verify-<CARD_ID>.log`, and rely on the coordinator to run `cns checkpoint` / `cns render` post-merge.
+- **Mode B (Live Remote Streamable-HTTP MCP):** Connects cloud VMs over HTTPS to a loopback `cns mcp serve --transport http` listener fronted by a zero-open-port tunnel (e.g., Cloudflare Tunnel) using a scoped `cloud_worker` bearer token (`14`-tool allowlist, `10` read + `4` gitignored coordination/telemetry writes, zero host worktree mutations, `256 KB` body limit, `30 req/min` rate limit, mandatory `60s..24h` TTL, `local_private` unconditionally forbidden, and 2-layer auto-revocation when the bound card closes).
+
+| Platform | Setup Surface | Mode A (Air-Gapped Git-Native) | Mode B (Runtime HTTP MCP & Env-Var Syntax) |
+| :--- | :--- | :--- | :--- |
+| **Google Antigravity Remote Agents** | `/env-setup` + `GEMINI.md` | `sh ./.cns-cloud/cloud_setup.sh` and `agy --remote-agent --print --output-format json` | Uses `serverUrl` (not `url`); register at VM boot via `agy mcp add --type http --header "Authorization: Bearer $CNS_MCP_TOKEN" cns "$CNS_MCP_URL"` (`0600` `$HOME`). |
+| **Anthropic Claude Code Cloud** | Cloud Env script + `CLAUDE.md` | `sh ./.cns-cloud/cloud_setup.sh` and `claude --cloud` (use `--cloud` for isolated cloud VMs, not `--remote-control`) | `.mcp.json` (project HTTP MCP): `"type": "http"`, `"url": "https://..."`, `"Authorization": "Bearer ${CNS_MCP_TOKEN}"`. |
+| **OpenAI Codex Cloud** | Env setup script + `AGENTS.md` | `sh ./.cns-cloud/cloud_setup.sh` and `codex cloud exec --env <ENV_ID> [QUERY]` (network disabled by default after setup) | `.codex/config.toml`: `[mcp_servers.cns]` with `url = "https://..."` and `bearer_token_env_var = "CNS_MCP_TOKEN"` (bare var name, no `$`). |
+| **Cursor Cloud Agents** | `.cursor/environment.json` + `.cursor/rules/cns.mdc` | `{"install": "sh ./.cns-cloud/cloud_setup.sh"}` (interactive `-c`/`--cloud` composer; `cursor-cloud` preset defaults disabled) | `.cursor/mcp.json`: requires `${env:CNS_MCP_TOKEN}` (`env:` prefix mandatory). |
+| **GitHub Copilot Coding Agent** | `.github/workflows/copilot-setup-steps.yml` + `.github/copilot-instructions.md` | Job ID `copilot-setup-steps`, `permissions: contents: read`, `actions/checkout@v4` with `fetch-depth: 0` | Repo Settings → Copilot → Coding agent MCP JSON (untracked snippet; `$COPILOT_MCP_CNS_TOKEN`, explicit `cloud_worker` tool list — never `["*"]`). |
+| **Cognition Devin** | Workspace setup + `AGENTS.md` (`<= 16 KiB` boot window) | `sh ./.cns-cloud/cloud_setup.sh` + `cns brief --cloud --provider devin` | Runtime `cloud_setup.sh` writes untracked `~/.devin/mcp.json` (`0600`). |
+| **OpenHands Cloud / Generic POSIX VM** | `.openhands/setup.sh` + `AGENTS.md` | Delegates to portable POSIX `sh ./.cns-cloud/cloud_setup.sh` | Agent Canvas UI (`HTTP`/`SHTTP`) or runtime untracked `~/.openhands/mcp.json` (`0600`). |
+
+#### Copy-Paste Provider Snippets (Mode B Env-Var-Only Placeholders)
+
+**Google Antigravity Remote Agents** (VM boot script):
+
+```sh
+sh ./.cns-cloud/cloud_setup.sh
+agy mcp add --type http --header "Authorization: Bearer $CNS_MCP_TOKEN" cns "$CNS_MCP_URL"
+agy --remote-agent --print --output-format json
+```
+
+**Anthropic Claude Code Cloud** (`.mcp.json` — only when opted in with `--write-repo-mcp`):
+
+```json
+{
+  "mcpServers": {
+    "cns": {
+      "type": "http",
+      "url": "https://mcp.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${CNS_MCP_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+**OpenAI Codex Cloud** (`.codex/config.toml` + dispatch):
+
+```toml
+[mcp_servers.cns]
+url = "https://mcp.example.com/mcp"
+bearer_token_env_var = "CNS_MCP_TOKEN"
+```
+
+```sh
+codex cloud exec --env <ENV_ID> --branch main "Complete assigned SwarmCNS card brief"
+```
+
+**Cursor Cloud Agents** (`.cursor/mcp.json` + `.cursor/environment.json`):
+
+```json
+{
+  "install": "sh ./.cns-cloud/cloud_setup.sh"
+}
+```
+
+```json
+{
+  "mcpServers": {
+    "cns": {
+      "url": "https://mcp.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${env:CNS_MCP_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+**GitHub Copilot Coding Agent** (`.github/workflows/copilot-setup-steps.yml`):
+
+```yaml
+name: Copilot Setup Steps
+on: workflow_dispatch
+jobs:
+  copilot-setup-steps:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: sh ./.cns-cloud/cloud_setup.sh
+```
+
+**OpenHands Cloud** (`.openhands/setup.sh`):
+
+```sh
+#!/bin/sh
+set -eu
+sh ./.cns-cloud/cloud_setup.sh
+```
+
+### 3-Tier Multi-Machine Git-Sync Atomic-Claim Architecture
+
+Because cloud VMs and laptops do not share a local POSIX `flock`, SwarmCNS provides three honest, progressively stronger claim tiers:
+
+| Tier | Mechanism | Atomicity Guarantee | Best For |
+| :--- | :--- | :--- | :--- |
+| **Tier 1 — Mode B HTTP MCP** | Single-host loopback `cns mcp serve --transport http` + `--bind-card` TTL token | Immediate serialization on the host; zero host worktree mutations (`cloud_worker` excludes `cns_claim`/`cns_release`) | Live remote agents needing read context, board posts, follow-ons, and usage logging |
+| **Tier 2 — Mode A + Git CAS Leases** | `refs/cns/leases/<epic>/<card>` pushed via `git push --force-with-lease` with monotonic `fencing_token` (`CnsRemoteCasLease.tla`, default `4h` TTL) | True cross-machine atomic claim acquisition; air-gapped VMs acquire pre-dispatch via `cns brief --cloud --acquire-lease` | Parallel multi-machine / multi-cloud fleets sharing one Git remote |
+| **Tier 3 — Mode A Optimistic Git Fallback** | Offline card branch edits verified at merge/CI time | Eventual consistency during coding; fails closed on merge via Git 3-way conflict on `_cns/work/<ID>.md` and `cns check-pr --strict` (`card_already_done_or_verified_at_base`) | Restricted or zero-remote sandboxes with low contention |
+
+Use `--verify-remote-lease` with `cns check-pr` to reject stale zombie cloud VMs whose `claim_intent_token` is older than the active remote `fencing_token`:
+
+```sh
+cns check-pr --strict --verify-remote-lease
+```
+
+### Card-Only / No-STATE-Mutation PR Workflow & Squash/Rebase Receipt Equivalence
+
+GitHub's server-side Squash, Rebase, and Merge operations ignore `.gitattributes` custom merge drivers. To eliminate merge conflicts across parallel cloud PRs:
+
+1. **Card-Only PR Mode:** Cloud branches commit **only** the card's `owns_paths`, `_cns/work/<CARD_ID>.md`, and `<epic>/evidence/verify-<CARD_ID>.log`. Cloud agents never run `cns state`, `cns render`, or `cns checkpoint` inside cloud branches — the coordinator regenerates shared epic state strictly post-merge.
+2. **Uppercase PR/Commit Tagging:** Prefix PR titles and commit subjects with `[<EPIC_ID>/<CARD_ID>]` so card attribution survives lowercase provider branch prefixes (`cursor/...`, `copilot/...`). Epoch-suffixed branches (`cns/cloud/<CARD_ID>-e<claim_epoch>`) prevent orphan retry collisions.
+3. **Squash/Rebase `Owned Files SHA-256` Equivalence:** A v2 verify receipt survives GitHub Squash-Merge or Rebase-Merge onto an advanced `main` whenever the receipt commit newly introduced the receipt, zero subsequent commits in `receipt_commit..HEAD` modified `owns_paths` (respecting self-referential exclusions), and `compute_owned_files_sha256()` at `receipt_commit` matches the recorded digest.
+4. **Cross-Model `Writer != Auditor`:** When `require_cross_model: true`, the cloud agent commits code plus its `cns verify` receipt (keeping `status: in_progress`) and opens a **Draft PR** for an independent cross-model auditor to run `cns release --status done`.
+
+### Opt-In `CLOUD_DISPATCHED` Autopilot Presets, `DOC-24` & Cloud Security Gates
+
+- **Opt-In Cloud Autopilot Runners:** Unattended cloud runner presets default strictly to disabled (`autopilot.allow_cloud_runners: false`). When enabled, remote submit actions transition to terminal phase `CLOUD_DISPATCHED` (preventing false crash-reconciler rewinds and empty-diff loops), retain remote CAS leases with a `$2.00` reservation floor, and cap hourly bursts via `max_cloud_dispatches_per_hour` (default `4`).
+- **`DOC-24` Cloud & MCP Secret Hygiene:** `cns doctor` runs read-only `DOC-24` (`O_NOFOLLOW`, `auto_fixable=False`) across all 18 repo and user-home cloud/MCP config paths, catching raw tokens including `cns_mcp_*` with zero false positives on `$VAR`, `${VAR}`, `${env:VAR}`, or `${{ secrets.VAR }}` placeholders.
+- **Lean 4 Cloud Security Matrices (`0 sorry`, `0 axiom`):** `CloudWorkerTokenGateMatrix.lean` (`128` states) enforces TTL, live status, repo match, unconditional `local_private` denial, human-only escape blocking, tool allowlisting, and canonical card binding. `CloudDispatchGateMatrix.lean` (`128` states) enforces opt-in, kill-switch/pause, `local_private` denial, posture scope, `PRIV-06`/secret cleanliness, quarantine/approval, and budget/lease checks.
+- **Protected Config Paths:** `.antigravity/**`, `.openhands/**`, `.devin/**`, and `.cns-cloud/**` are included in `DEFAULT_PROTECTED_PATHS`.
+- **Cloud Simulation & Docker/Colima E2E:** Run `cns sim-lab --suite cloud --json` for permanent `$0` Mode A (air-gapped CAS + PR proof) and Mode B (TTL token + `PRIV-06` fence) simulation coverage.
 
 ### Native Cloud Coding Agents & Anti-Spoofing Detection
 

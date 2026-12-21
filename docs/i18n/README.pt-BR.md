@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 4b8470de8ab0070313abf229afac9f3deade90f130fd93e9169c399c50af9107 -->
+<!-- cns-i18n-source-sha256: 155cf747a8932e720adcf7b1aecf8b978c6a2bf3b9a356a3fee7705278ecf9f0 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — O Sistema Nervoso Central para Agentes de Código IA](../../docs/images/swarmcns-cover.png)
 
@@ -17,7 +17,7 @@
 
 Diga *"card this in your CNS"* em qualquer agente de IA — **SwarmCNS™ (`CNS`)** (`pip install swarmcns`, CLI: `cns` / `swarmcns`) conecta os agentes de IA e ferramentas de programação pelos quais você já paga entre chats, IDEs, dispositivos e equipes usando arquivos Git simples — para engenharia de software, pesquisa científica, operações de negócios, CRM e gestão do conhecimento. Seus modelos e IDEs são os **cérebros**; o SwarmCNS é o **Sistema Nervoso Central** que os conecta — dando aos seus agentes **Memória** compartilhada, **Coordenação** ao vivo, **Guardrails de Segurança** de `$0` e **Orquestração Autopilot** opcional, sem servidor na nuvem, sem banco de dados e sem chaves de API obrigatórias.
 
-[Início Rápido](QUICKSTART.pt-BR.md) · [Instalação e Plugins](../../docs/INSTALLATION.md) · [Referência CLI](../../docs/CLI_REFERENCE.md) · [Tour do Dashboard](../../docs/DASHBOARD_TOUR.md) · [Mapa da Plataforma](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [Matriz Comparativa](../../docs/COMPARISON_MATRIX.md) · [Manuais (48 Guias)](../../docs/handbooks/README.md) · [FAQ (112 P&R)](../../docs/FAQ.md) · [Segurança](../../SECURITY.md) · [Verificação](../../docs/VERIFICATION.md)
+[Início Rápido](QUICKSTART.pt-BR.md) · [Instalação e Plugins](../../docs/INSTALLATION.md) · [Referência CLI](../../docs/CLI_REFERENCE.md) · [Tour do Dashboard](../../docs/DASHBOARD_TOUR.md) · [Mapa da Plataforma](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [Matriz Comparativa](../../docs/COMPARISON_MATRIX.md) · [Manuais (48 Guias)](../../docs/handbooks/README.md) · [FAQ (114 P&R)](../../docs/FAQ.md) · [Segurança](../../SECURITY.md) · [Verificação](../../docs/VERIFICATION.md)
 
 **Siga no X:** **[@swarmcns](https://x.com/swarmcns)** · **[@novaspivack](https://x.com/novaspivack)** | **Star, cadastro e avisos:** **[Star no GitHub](https://github.com/swarmcns/swarmcns)** · **[updates.swarmcns.ai](https://updates.swarmcns.ai)** ([Atom Anúncios](https://updates.swarmcns.ai/feed.atom) · [Atom Releases](https://github.com/swarmcns/swarmcns/releases.atom) · [Discussions](https://github.com/swarmcns/swarmcns/discussions))
 
@@ -147,21 +147,23 @@ Ou cole o **[Prompt de Início](../../instructions/GET_STARTED_PROMPT.md)** em q
 
 | Capacidade | O Que o SwarmCNS Oferece | Aprofunde-se |
 | :--- | :--- | :--- |
-| **Formalmente Verificado e Testado sob Estresse** | **83 módulos de prova Lean 4** (`903` teoremas, `0 sorry`), **14 modelos de concorrência TLA+** (`3.0M+` estados), catracas estáticas de segurança em `<1s`, Sim-Lab de Gêmeo Digital de `$0` integrado (`cns sim-lab`) e testes de escala com 20–50 agentes com zero reivindicações perdidas ou corrupção de estado. | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [Manual de Verificação Formal](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
-| **Servidor MCP e ACP Nativo** | Servidor MCP `stdio` e HTTP local sem dependências expondo **`87` ferramentas em `6` perfis de menor privilégio** (padrão compacto de `20` ferramentas), `16` presets de IDE/cliente, receitas para frameworks de agentes e `cns acp serve` nativo. | [Manual MCP Chief of Staff](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [Perfis MCP](../../docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
+| **Formalmente Verificado e Testado sob Estresse** | **85 módulos de prova Lean 4** (`922` teoremas, `0 sorry`), **14 modelos de concorrência TLA+** (`29` configurações), catracas estáticas de segurança em `<1s`, Sim-Lab de Gêmeo Digital de `$0` integrado (`cns sim-lab`) e testes de escala com 20–50 agentes com zero reivindicações perdidas ou corrupção de estado. | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [Manual de Verificação Formal](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
+| **Servidor MCP e ACP Nativo** | Servidor MCP `stdio` e HTTP local sem dependências expondo **`88` ferramentas em `7` perfis de menor privilégio** (padrão compacto de `20` ferramentas mais perfil `cloud_worker` de `14`), `16` presets de IDE/cliente, receitas para frameworks de agentes e `cns acp serve` nativo. | [Manual MCP Chief of Staff](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [Perfis MCP](../../docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
 | **Plugins Oficiais de IDE e Upgrades Seguros** | Instalação sem conflitos em **10 ecossistemas de IDE** com comandos slash nativos `/cns*`, skills sob demanda (`0` inflação de contexto sempre ativo) e `--upgrade` não destrutivo em `<5s`. | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [Manual de Plugins de IDE](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **Recall Local GraphRAG e Busca Rápida** | SQLite FTS5 local `0o600` + recall em grafo de 2 saltos (`cns recall`) e busca instantânea de cartões (`cns find`) com particionamento estrito de privacidade entre workspaces públicos e privados. | [Manual da Fábrica de Conhecimento](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [Manual de Recall](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
 | **Módulos Componíveis, Blueprints e Backends** | Núcleo sem dependências (`PyYAML` + stdlib Python), backends plugáveis de armazenamento Git/SQLite/plugin, `8` módulos de domínio opcionais (Autopilot, Theory, Lean 4, Experiments, Releases, CRM/Ops, GitHub, Trackers), blueprints YAML reutilizáveis e **48 Manuais Operacionais**. | [Mapa da Plataforma](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [48 Manuais](../../docs/handbooks/README.md) |
 
 ---
 
-## Novidades na `v2.6.3`
+## Novidades na `v2.7.0`
 
-- **Modo de Cobrança por Assinatura no FinOps:** Alterne relatórios de custo entre cobrança por API (`api`) e visualização de cota/tokens de assinatura (`subscription`, exibindo valores em USD como `API-equiv est.`) via `finops.billing_mode` na configuração do repositório, `cns usage leaderboard --billing-mode`, MCP `cns_finops_leaderboard` ou o botão no Dashboard em 14 idiomas ([`CHANGELOG.md#263--2026-12-20`](../../CHANGELOG.md#263--2026-12-20)).
-- **Correção de Recibos de Verificação Autorreferenciais:** Entradas de diretório em `owns_paths` que abrangem a pasta de um épico não invalidam mais seu próprio hash de recibo `cns verify` ou Skeptic quando logs de evidência, atualizações de cartões ou arquivos de bloqueio mudam.
-- **Atualização Instantânea de Configurações do Repositório Pai:** As Configurações do Dashboard agora detectam imediatamente edições externas na configuração vinculada do repositório pai sem aguardar a expiração do cache.
+- **Agentes em Nuvem e Remotos em 7 Plataformas:** Gere adaptadores isolados e de MCP ao vivo para Google Antigravity Remote Agents, Claude Code Cloud, OpenAI Codex Cloud, Cursor Cloud Agents, GitHub Copilot Coding Agent, Cognition Devin e OpenHands Cloud com um comando (`cns cloud init`) e um script POSIX que funciona mesmo sem `PyYAML` ([Manual de Workers na Nuvem e Sandboxes](../../docs/handbooks/CLOUD_WORKERS_AND_SANDBOX_HANDBOOK.md) · [`CHANGELOG.md#270--2026-12-21`](../../CHANGELOG.md#270--2026-12-21)).
+- **Acesso MCP Restrito para Workers na Nuvem e Higiene de Segredos:** Conecte VMs por HTTPS com o perfil de menor privilégio `cloud_worker` (`14` ferramentas, `88` no total em `7` perfis, padrão de `20` preservado), expiração obrigatória, revogação automática vinculada ao cartão, bloqueio incondicional de cartões privados e verificação de segredos em 18 arquivos de configuração (`DOC-24`).
+- **PRs na Nuvem Sem Conflitos e Simulação Integrada:** Branches paralelos confirmam apenas seus arquivos próprios e cartão para que merges Squash/Rebase não gerem conflitos e preservem recibos de verificação, apoiados por três níveis de coordenação entre máquinas, presets Autopilot opcionais e `cns sim-lab --suite cloud` (`$0`).
 
 ### Releases Recentes
+
+- **Modo de Cobrança por Assinatura no FinOps e Polimento de Verificação (`v2.6.3`):** Alterne entre `api` e `subscription` (`API-equiv est.`), exclua caminhos autorreferenciais em recibos e atualize instantaneamente as configurações do repositório pai ([`CHANGELOG.md#263--2026-12-20`](../../CHANGELOG.md#263--2026-12-20)).
 
 - **Cache de Inicialização a Quente, FinOps Preciso e Guia MCP (`v2.6.2`):** Adicionou indexação de snapshot em passagem única, cache privado em disco `0o600`, cache `ETag`/`304` em visualizações secundárias, autocorreção de denominadores de cache de prompt, isolamento de transcrições de repositórios irmãos, filtro `--since-days`, detalhamento de gastos não atribuídos e contagens atualizadas em [`docs/AGENT_PERMISSIONS.md`](../../docs/AGENT_PERMISSIONS.md) ([`CHANGELOG.md#262--2026-12-20`](../../CHANGELOG.md#262--2026-12-20)).
 - **Verificações de Segurança no Doctor e Cache de Configurações (`v2.6.1`):** Adicionou verificações somente leitura no `cns doctor` para branches Git locais não mescladas (`DOC-22`) e caminhos `~/` não expandidos em configurações MCP de IDEs (`DOC-23`), cache isolado por visualizador nas Configurações do Dashboard, templates do Sim-Lab atualizados e verificação estática de higiene nas páginas de entrada ([`CHANGELOG.md#261--2026-12-20`](../../CHANGELOG.md#261--2026-12-20)).
@@ -218,7 +220,7 @@ Veja todos os subcomandos, operações do quadro Metaswarm, checagens de sandbox
 
 O SwarmCNS nasceu ao escrever cerca de **15 milhões de linhas de código agêntico** entre Cursor, Claude Code, Codex e Antigravity — e então usar o próprio SwarmCNS para coordenar Metaswarms multi-IDE na sua própria base de código. Criado e mantido por **Nova Spivack**, o SwarmCNS foi desenvolvido colaborativamente entre:
 
-1. **Antigravity** — Construtor principal e orquestrador de Metaswarms multiagente da `v0.1` até a `v2.6.3`, conduzindo a CLI central nativa em Git, o servidor MCP, o Dashboard local, módulos opcionais e a suíte de verificação formal.
+1. **Antigravity** — Construtor principal e orquestrador de Metaswarms multiagente da `v0.1` até a `v2.7.0`, conduzindo a CLI central nativa em Git, o servidor MCP, o Dashboard local, módulos opcionais e a suíte de verificação formal.
 2. **Claude Code** — Codesenvolvimento multi-IDE, contribuições para o módulo opcional de Teoria e Raciocínio e testes entre múltiplas sessões.
 3. **Codex** — Testes de coordenação multi-IDE, refinamento da CLI e revisões de código.
 4. **Grok Build (antigo Cursor)** — Testes de coordenação multi-IDE, integração de workspace e iteração de UI.

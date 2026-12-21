@@ -1,7 +1,7 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: 61d25b452d556d0aebdd7e5300537632ceb4fb43f5a3e49194272a0336798157 -->
+<!-- cns-i18n-source-sha256: da3cd2675b1d19989a669b8816ffab4513b4ec45b220ccb1e8228a45fce37e68 -->
 
-# Inicio rápido de SwarmCNS™ (2 minutos — `v2.6.3`)
+# Inicio rápido de SwarmCNS™ (2 minutos — `v2.7.0`)
 
 > [!TIP]
 > **🌐 Idiomas de acceso rápido (8):** 🇺🇸 [English](../../QUICKSTART.md) · 🇨🇳 [简体中文](QUICKSTART.zh-CN.md) · 🇯🇵 [日本語](QUICKSTART.ja.md) · 🇰🇷 [한국어](QUICKSTART.ko.md) · 🇪🇸 **Español** · 🇧🇷 [Português](QUICKSTART.pt-BR.md) · 🇩🇪 [Deutsch](QUICKSTART.de.md) · 🇫🇷 [Français](QUICKSTART.fr.md)
@@ -11,7 +11,7 @@
 > **SwarmCNS es el sistema nervioso agéntico.**
 > **Una innovadora capa de coordinación multiplataforma para agentes de IA y enjambres.**
 
-**Potencia en menos de dos minutos los agentes de programación con IA que ya pagas — con cero servidores en la nube, cero bases de datos y cero claves de API obligatorias.** Tus modelos de código e IDEs son los **cerebros**; **SwarmCNS (CNS)** (`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`) los conecta en archivos planos de Git dentro de tu repositorio, otorgando a agentes aislados entre chats, IDEs y máquinas memoria compartida, reflejos locales de `$0`, coordinación a prueba de colisiones y homeostasis de seguridad. **Núcleo ligero por defecto — empieza con `cns init --profile light` o `full`, y añade Verificación entre Modelos (`Writer != Auditor`), personas, equipos, flujos componibles, paneles, puertas y enrutamiento de modelos solo cuando decidas activarlos.** Esta guía sirve tanto para quienes evalúan SwarmCNS por primera vez probando la demostración incluida como para ingenieros que configuran cualquiera de los flujos de trabajo de SwarmCNS (consulta [CHANGELOG.md](../../CHANGELOG.md#263--2026-12-20) para ver las notas de la versión `v2.6.3`).
+**Potencia en menos de dos minutos los agentes de programación con IA que ya pagas — con cero servidores en la nube, cero bases de datos y cero claves de API obligatorias.** Tus modelos de código e IDEs son los **cerebros**; **SwarmCNS (CNS)** (`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`) los conecta en archivos planos de Git dentro de tu repositorio, otorgando a agentes aislados entre chats, IDEs y máquinas memoria compartida, reflejos locales de `$0`, coordinación a prueba de colisiones y homeostasis de seguridad. **Núcleo ligero por defecto — empieza con `cns init --profile light` o `full`, y añade Verificación entre Modelos (`Writer != Auditor`), personas, equipos, flujos componibles, paneles, puertas y enrutamiento de modelos solo cuando decidas activarlos.** Esta guía sirve tanto para quienes evalúan SwarmCNS por primera vez probando la demostración incluida como para ingenieros que configuran cualquiera de los flujos de trabajo de SwarmCNS (consulta [CHANGELOG.md](../../CHANGELOG.md#270--2026-12-21) para ver las notas de la versión `v2.7.0`).
 
 > [!NOTE]
 > La versión en [inglés (`QUICKSTART.md`)](../../QUICKSTART.md) es la fuente canónica de verdad; se agradecen las mejoras mediante PR de hablantes nativos.
@@ -69,7 +69,7 @@ Cada instalación copia el **entorno de ejecución completo de SwarmCNS** (`cns/
 | Módulos de dominio (`--with-module <name>`) | Módulos opcionales repetibles: `autopilot`, `experiments`, `github_bridge`, `lean`, `ops`, `releases`, `theory`, `trackers` | Flujos especializados de investigación, sincronización de GitHub Issues/PRs, conjuntos de trabajo de Jira/Linear/Trello/Notion/CRM/Sentry/CI, pruebas formales, lanzamientos u operaciones |
 | CLI global confiable (`scripts/install_global.py`) | `~/.cns/trusted/` de solo lectura + lanzador `~/.cns/bin/cns` | Modo Portafolio multi-repositorio y verificación zero-trust de repositorios externos |
 | Paquete CLI de PyPI (`pip install swarmcns`) | Comandos independientes `cns` y `cns-mcp` (con perfil compacto `core` de 20 herramientas por defecto; pasa `--profile cos` o `full`) en `PATH` con aislamiento de importación zero-trust | CLI instantánea, servidor MCP (`uvx` / `cns-mcp`), `$0` `cns sim-lab` y clientes Hermes / Registro de MCP |
-| Paquete de plugin para IDE (`scripts/install_plugin.py`) | Plugin de Antigravity (`~/.gemini/config/plugins/cns/`) o fragmentos para Claude/Cursor/Codex/OpenCode/Cline/Roo/Zed/Goose/Amp (`--target all --upgrade` actualiza los IDEs instalados) | MCP en 1 comando (`cos` `85` herramientas / `core` `20` herramientas), `17` comandos slash nativos `/cns*` (incorporando `/cns-autopilot`, `/cns-panel`, `/cns-flow` y `/cns-govern`) + `18` skills y regla ligera de referencia |
+| Paquete de plugin para IDE (`scripts/install_plugin.py`) | Plugin de Antigravity (`~/.gemini/config/plugins/cns/`) o fragmentos para Claude/Cursor/Codex/OpenCode/Cline/Roo/Zed/Goose/Amp (`--target all --upgrade` actualiza los IDEs instalados) | MCP en 1 comando (`cos` `86` herramientas / `core` `20` herramientas), `17` comandos slash nativos `/cns*` (incorporando `/cns-autopilot`, `/cns-panel`, `/cns-flow` y `/cns-govern`) + `18` skills y regla ligera de referencia |
 
 ```sh
 # Incorporación en 10 segundos vía uvx (previsualiza primero el X-Ray de solo lectura con --dry-run; --profile light para núcleo mínimo)
@@ -320,8 +320,9 @@ python3 cns/epic.py site serve --repos /path/to/repo-a /path/to/repo-b --writabl
 | **`readonly`** | `44` herramientas | Estado, coherencia preflight entre épicas (`cns_preflight_check`), triaje del siguiente lote (`cns_next_batch`), estado de cadenas en segundo plano (`cns_chain_status`), registro de seguimientos (`cns_followon_list`), resumen estratégico local (`cns_strategy_digest`), estado ambiental entre chats (`cns_ambient_status`), lista de specs OpenAPI (`cns_openapi_list`), radar de deriva upstream (`cns_upstream_status`), resúmenes Autopilot en una llamada (`cns_autopilot_report`), cola lista, lectura de tarjetas, memoria GraphRAG `O(N)` (`cns_recall_related`), higiene de backlog, previsualización masiva y plan de autolimpieza en dry-run (`cns_backlog_hygiene`, `cns_bulk_preview`, `cns_housekeep_plan`), inspección de personas/equipos/flujos (`cns_personas_catalog`, `cns_teams_list`, `cns_workflows_list`, `cns_workflow_plan`), estado del enrutador de modelos y catálogo de skills (`cns_models_status`, `cns_skills_catalog_search`), estado entre repos (`cns_cross_repo_status`), comprobación `L0..L4` (`cns_mandate_check_change`), estado de Autopilot/Reflex/Skills, puerta de prueba de PR (`cns_check_pr_proof`), inspección de worktrees vinculados, tabla FinOps, diffs de worktrees sucios, búsqueda, instantánea del tablero, comprobaciones de confianza/uso, ciclos de reglas/centinelas/orquestador, estado de webhooks, `cns_ops_due` con PII redactada y `8` recursos `cns://` filtrados por privacidad. |
 | **`owner_readonly`** | `44` herramientas | Las mismas `44` herramientas de solo lectura más acceso autorizado por el propietario a flujos privados para asistentes personales remotos por HTTP MCP en loopback (`cns mcp serve --transport http` con `allowed_scopes` por token). |
 | **`inbox_only`** | `2` herramientas | Entrada ciega (`cns_intake_add`) y cierre limitado al creador (`cns_intake_resolve`, `inbox_intake`) para Cloudflare Email Worker, oficina privada `support@swarmcns.ai`, Google Workspace Gemini y bots sociales/Slack/Discord; deniega todo `read`, `cos_write`, `execution_claim` y `resources/list`. |
-| **`cos`** *(preajuste de plugin)* | `85` herramientas | Añade entrada y cierre en cuarentena (`cns_intake_add`, `cns_intake_resolve`), creación y triaje de seguimientos (`cns_followon_add`, `cns_followon_resolve`), transición de estado de tarjetas (`cns_card_status`), resolución en cualquier lugar de conflictos ambientales (`cns_ambient_conflict_resolve`), llamadas OpenAPI gobernadas (`cns_openapi_call`), propuestas externas en cuarentena (`cns_skills_propose_external`), tarjetas/errores/comentarios, promoción atómica (`cns_promote_card`), autolimpieza opcional `$0` (`cns_housekeep_run`), GC de worktrees (`cns_worktree_gc`), reversión con archivo previo al reinicio (`cns_rewind_card`), archivo/papelera reversibles (`cns_card_archive`/`unarchive`/`trash`/`restore`), kill-switch global `<= 5s` (`cns_kill_switch_trigger`), propuestas de política, resolución `DEC-*`, `wait-human`, borradores de respuesta `$0` y acciones de correo, directivas en Owner Inbox, publicaciones en tablero, pausa/reanudación, centinelas, adjudicación de conflictos, QA Skeptic y puntos de control. |
-| **`full`** | `87` herramientas | Añade `cns_claim` y `cns_release`; metadatos tipados `effect_class` y `outcome_state` (protocolo `2025-06-18`) con todas las puertas de seguridad, constitucionales y de cuota aplicadas y `HUMAN_ONLY_ESCAPE_TOOLS` denegadas en los `6` perfiles. |
+| **`cos`** *(preajuste de plugin)* | `86` herramientas | Añade entrada y cierre en cuarentena (`cns_intake_add`, `cns_intake_resolve`), creación y triaje de seguimientos (`cns_followon_add`, `cns_followon_resolve`), transición de estado de tarjetas (`cns_card_status`), resolución en cualquier lugar de conflictos ambientales (`cns_ambient_conflict_resolve`), llamadas OpenAPI gobernadas (`cns_openapi_call`), propuestas externas en cuarentena (`cns_skills_propose_external`), tarjetas/errores/comentarios, promoción atómica (`cns_promote_card`), autolimpieza opcional `$0` (`cns_housekeep_run`), GC de worktrees (`cns_worktree_gc`), reversión con archivo previo al reinicio (`cns_rewind_card`), archivo/papelera reversibles (`cns_card_archive`/`unarchive`/`trash`/`restore`), kill-switch global `<= 5s` (`cns_kill_switch_trigger`), propuestas de política, resolución `DEC-*`, `wait-human`, borradores de respuesta `$0` y acciones de correo, directivas en Owner Inbox, publicaciones en tablero, pausa/reanudación, centinelas, adjudicación de conflictos, QA Skeptic y puntos de control. |
+| **`full`** | `88` herramientas | Añade `cns_claim` y `cns_release`; metadatos tipados `effect_class` y `outcome_state` (protocolo `2025-06-18`) con todas las puertas de seguridad, constitucionales y de cuota aplicadas y `HUMAN_ONLY_ESCAPE_TOOLS` denegadas en los `7` perfiles. |
+| **`cloud_worker`** | `14` herramientas | Perfil HTTP MCP de privilegios mínimos para workers remotos en la nube (`10` de lectura incl. `cns_cloud_brief` + `4` escrituras de coordinación/telemetría ignoradas por Git; cero mutaciones del árbol anfitrión, `local_private` denegado incondicionalmente y revocación automática ligada a la tarjeta). |
 
 - **Valor predeterminado Zero-Tax sin Autopilot + Gobernanza opcional:** SwarmCNS no añade sobrecarga de gobernanza ni avisos `DOC-19` hasta que optas por activarla con `/cns-govern` o `cns/mandates.yaml` (respaldado por la Constitución de IA por defecto de `Layer 0.5` inmutable para agentes, 9 plantillas de mandato, 8 diales monotónicos y Causal Decision Rollback). Consulta el [Manual del Ciclo de Vida Autónomo del Proyecto](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md).
 
@@ -505,7 +506,7 @@ python3 cns/epic.py sentinel check wave-1
 ### Comprobaciones de salud, validación, análisis de reglas y actualizaciones
 
 ```sh
-# Post-Upgrade Doctor (`DOC-01`..`DOC-23`, solo lectura por defecto; opcional --fix / --fix-gitignore / --clean-junk / --fix-stale-locks / --ack) y Shipped GC no destructivo
+# Post-Upgrade Doctor (`DOC-01`..`DOC-24`, solo lectura por defecto; opcional --fix / --fix-gitignore / --clean-junk / --fix-stale-locks / --ack) y Shipped GC no destructivo
 python3 cns/epic.py doctor
 python3 cns/epic.py doctor --fix
 python3 cns/epic.py doctor --fix-gitignore --clean-junk --fix-stale-locks
@@ -553,6 +554,12 @@ python3 /path/to/swarmcns/scripts/install_global.py --upgrade
 ```sh
 # Verifica cualquier repositorio externo desde tu CLI global confiable de solo lectura ANTES de abrirlo en un IDE de IA
 ~/.cns/bin/cns verify-repo --strict --repo /path/to/external-repo
+
+# Conecta 7 plataformas de agentes remotos y en la nube
+cns cloud init --providers all --mode auto --dry-run
+cns cloud status
+cns cloud verify
+cns sim-lab --suite cloud --json
 
 # Inspecciona política de confianza, perfil de hardware del dispositivo, sala de control en terminal en vivo, tabla de clasificación e ingesta FinOps y sandbox Docker
 ~/.cns/bin/cns trust status --repo /path/to/external-repo
