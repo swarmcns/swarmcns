@@ -20892,6 +20892,16 @@ def _snapshot_epic_equivalence(epic_root: Path, repo_root: Path) -> dict[str, An
 def _compare_epic_equivalence(rel_key: str, before: dict[str, Any], after: dict[str, Any]) -> list[dict[str, Any]]:
     """Compare pre- and post-migration functional snapshots for a single epic."""
     diffs: list[dict[str, Any]] = []
+    for err_key in ("load_error", "cards_error", "decisions_error", "validate_error_exception"):
+        b_err = before.get(err_key)
+        a_err = after.get(err_key)
+        if a_err and a_err != b_err:
+            diffs.append({
+                "epic": rel_key,
+                "field": err_key,
+                "before": b_err,
+                "after": a_err,
+            })
     for field in ("cards_count", "card_ids", "decisions_count", "decision_ids"):
         if before.get(field) != after.get(field):
             diffs.append({
@@ -20929,6 +20939,16 @@ def _compare_epic_equivalence(rel_key: str, before: dict[str, Any], after: dict[
             "before": b_errs,
             "after": a_errs,
             "after_errors": after.get("validate_errors") or [],
+        })
+    b_norm_errs = {str(e).replace("_eos/", "_cns/") for e in (before.get("validate_errors") or [])}
+    a_norm_errs = {str(e).replace("_eos/", "_cns/") for e in (after.get("validate_errors") or [])}
+    new_norm_errs = sorted(a_norm_errs - b_norm_errs)
+    if new_norm_errs:
+        diffs.append({
+            "epic": rel_key,
+            "field": "validate_errors_new",
+            "before": sorted(b_norm_errs),
+            "after": new_norm_errs,
         })
     return diffs
 
@@ -20983,14 +21003,19 @@ def run_repo_migration(
             continue
         p_ep = Path(s).expanduser()
         if p_ep.is_absolute():
-            try:
-                rel_p = p_ep.resolve().relative_to(root).as_posix()
-                norm_epics.append(rel_p.strip("/"))
-                continue
-            except ValueError:
-                pass
+            if p_ep.is_symlink():
+                raise PathContainmentError(f"Refusing symlinked --epic target: {raw_ep}")
+            resolved_ep = p_ep.resolve()
+            if not resolved_ep.is_relative_to(root):
+                raise PathContainmentError(f"Migration --epic target escapes repository root: {raw_ep}")
+            rel_p = resolved_ep.relative_to(root).as_posix()
+            norm_epics.append("" if rel_p == "." else rel_p.strip("/"))
+            continue
+        if ".." in Path(s).parts:
+            raise PathContainmentError(f"Refusing parent-traversal --epic target: {raw_ep}")
         norm_epics.append(s.strip("/"))
     norm_excludes: list[str] = [str(x).strip().strip("/") for x in (exclude or []) if str(x).strip()]
+    matched_selectors: set[str] = set()
 
     def _safe_child(rel_path: str) -> Path:
         cand = root / rel_path
@@ -21016,19 +21041,23 @@ def run_repo_migration(
         actions.append({"kind": kind, "source": src_rel, "target": dst_rel, "status": status})
         return True
 
-    def _matches_epic_selector(rel_cur: str, cur: Path, ep_id: str) -> bool:
+    def _matching_epic_selectors(rel_cur: str, cur: Path, ep_id: str) -> list[str]:
         if not norm_epics:
-            return False
+            return []
         rel_l = rel_cur.lower()
         name_l = cur.name.lower()
         id_l = ep_id.lower()
+        hits: list[str] = []
         for sel in norm_epics:
             sel_l = sel.lower()
-            if sel_l in (rel_l, name_l) or (id_l and sel_l == id_l):
-                return True
-            if rel_cur and fnmatch.fnmatch(rel_cur, sel):
-                return True
-        return False
+            if (
+                sel_l == rel_l
+                or (sel_l and sel_l == name_l)
+                or (id_l and sel_l == id_l)
+                or (rel_cur and fnmatch.fnmatch(rel_cur, sel))
+            ):
+                hits.append(sel)
+        return hits
 
     def _matches_exclude(rel_cur: str, meta_rel: str) -> bool:
         if not norm_excludes:
@@ -21044,11 +21073,42 @@ def run_repo_migration(
         return False
 
     # Phase A: Discover candidate epic _eos/ and _cns/ directories + read-only preflight
-    scan_bases = [root]
-    for sub_name in ("specs", "internal", ".cns-local", ".eos-local"):
-        sb = root / sub_name
-        if sb.is_dir() and not sb.is_symlink():
-            scan_bases.append(sb)
+    scan_bases: list[Path] = [root]
+    seen_bases: set[Path] = {root}
+
+    def _add_scan_base(cand: Path) -> None:
+        if not cand.is_dir() or cand.is_symlink():
+            return
+        res = cand.resolve()
+        if not res.is_relative_to(root) or res in seen_bases:
+            return
+        seen_bases.add(res)
+        scan_bases.append(cand)
+
+    for sub_name in ("specs", "epics", "internal", ".cns-local", ".eos-local"):
+        _add_scan_base(root / sub_name)
+    # Include configured custom specs_root (e.g. docs/specs) when present inside repo
+    cfg_path_mig = cns_config.resolve_repo_config_file(root)
+    if cfg_path_mig is not None and cfg_path_mig.is_file() and not cfg_path_mig.is_symlink():
+        try:
+            cfg_obj = cns_config.yaml_safe_load(_store_read_text(cfg_path_mig, repo_root=root))
+            custom_specs = str(cfg_obj.get("specs_root") or "").strip() if isinstance(cfg_obj, dict) else ""
+            if custom_specs and not Path(custom_specs).is_absolute() and ".." not in Path(custom_specs).parts:
+                _add_scan_base(root / custom_specs)
+        except (OSError, UnicodeError, ValueError, yaml.YAMLError):
+            pass
+    # Include top-level EPIC_* directories directly under repo root
+    try:
+        for child in sorted(root.iterdir()):
+            if child.name.startswith("EPIC_") and child.is_dir() and not child.is_symlink():
+                _add_scan_base(child)
+    except OSError:
+        pass
+    # Include any explicit --epic directory targets directly inside repo root
+    for sel in norm_epics:
+        if sel:
+            _add_scan_base(root / sel)
+
     seen_epic_roots: set[Path] = set()
     skip_walk = {".git", "node_modules", ".venv", "venv", "__pycache__", "examples"}
     candidate_eos_epics: list[tuple[Path, str]] = []
@@ -21070,15 +21130,18 @@ def run_repo_migration(
         parts_lower = {p.lower() for p in Path(rel_cur).parts} if rel_cur else set()
 
         if has_eos:
-            if _matches_exclude(rel_cur, meta_rel):
-                skipped.append({"path": meta_rel, "reason": "excluded_by_user"})
-                return
             epic_md = eos_meta / "EPIC.md"
             ep_meta = _read_epic_frontmatter_for_migration(epic_md, root) if epic_md.is_file() else {}
             ep_id = str(ep_meta.get("id") or "").strip()
             ep_status = str(ep_meta.get("status") or "").strip().lower()
-            explicit_match = _matches_epic_selector(rel_cur, cur, ep_id)
+            sel_hits = _matching_epic_selectors(rel_cur, cur, ep_id)
+            explicit_match = bool(sel_hits)
+            if sel_hits:
+                matched_selectors.update(sel_hits)
 
+            if _matches_exclude(rel_cur, meta_rel):
+                skipped.append({"path": meta_rel, "reason": "excluded_by_user"})
+                return
             if parts_lower & _MIGRATION_PROTECTED_SEGMENTS:
                 if not (explicit_match and include_archived):
                     skipped.append({"path": meta_rel, "reason": "excluded_historical_path"})
@@ -21120,8 +21183,8 @@ def run_repo_migration(
             candidate_eos_epics.append((cur, rel_cur))
         elif has_cns:
             # Read-only legacy schema visibility for already-_cns epics (used by cns doctor DOC-20)
+            epic_md = cns_meta / "EPIC.md"
             if not (parts_lower & _MIGRATION_PROTECTED_SEGMENTS):
-                epic_md = cns_meta / "EPIC.md"
                 if epic_md.is_file():
                     schema_info = _pt.detect_paper_lifecycle_schema(cur)
                     skind = str(schema_info.get("schema_kind") or "none")
@@ -21137,9 +21200,12 @@ def run_repo_migration(
                             "errors": schema_info.get("errors") or [],
                             "recommendation": schema_info.get("recommendation") or "",
                         })
-            ep_meta = _read_epic_frontmatter_for_migration(cns_meta / "EPIC.md", root) if (cns_meta / "EPIC.md").is_file() else {}
+            ep_meta = _read_epic_frontmatter_for_migration(epic_md, root) if epic_md.is_file() else {}
             ep_id = str(ep_meta.get("id") or "").strip()
-            if not norm_epics or _matches_epic_selector(rel_cur, cur, ep_id):
+            sel_hits = _matching_epic_selectors(rel_cur, cur, ep_id)
+            if sel_hits:
+                matched_selectors.update(sel_hits)
+            if not norm_epics or bool(sel_hits):
                 lock_src = f"{rel_cur}/_cns/.eos.lock" if rel_cur else "_cns/.eos.lock"
                 candidate_cns_locks.append(lock_src)
 
@@ -21157,6 +21223,32 @@ def run_repo_migration(
                 rel_cur = cur.relative_to(root).as_posix()
                 _inspect_epic_dir(cur, rel_cur)
 
+    unmatched_epics = [sel for sel in norm_epics if sel not in matched_selectors]
+    if unmatched_epics:
+        return {
+            "ok": False,
+            "repo_root": str(root),
+            "dry_run": bool(dry_run),
+            "applied": False,
+            "already_migrated": False,
+            "actions": [],
+            "conflicts": [],
+            "skipped": skipped,
+            "unmatched_epics": unmatched_epics,
+            "legacy_schemas": legacy_schemas,
+            "preflight_blocked": False,
+            "preflight_blockers": preflight_blockers,
+            "equivalence": {
+                "checked": False,
+                "passed": False,
+                "epics_checked": 0,
+                "diffs": [],
+                "before": {},
+                "after": {},
+            },
+            "applied_count": 0,
+        }
+
     # Fail-closed preflight gate: refuse to mutate anything on --apply if blockers exist
     if not dry_run and preflight_blockers:
         return {
@@ -21168,6 +21260,7 @@ def run_repo_migration(
             "actions": [],
             "conflicts": [],
             "skipped": skipped,
+            "unmatched_epics": [],
             "legacy_schemas": legacy_schemas,
             "preflight_blocked": True,
             "preflight_blockers": preflight_blockers,
@@ -21193,6 +21286,7 @@ def run_repo_migration(
                 migrating_epics.append((cur, key))
 
     # Phase C: Execute repo-level migrations (only when not scoped to specific --epic targets)
+    eos_local_migrated = False
     if not norm_epics:
         # 1. Local/runtime state directories
         for old_dir, new_dir in (
@@ -21202,7 +21296,27 @@ def run_repo_migration(
             (".eos-chat", ".cns-chat"),
             (".eos-public", ".cns-public"),
         ):
-            _plan_rename(old_dir, new_dir, "state_dir")
+            if _plan_rename(old_dir, new_dir, "state_dir") and old_dir == ".eos-local":
+                eos_local_migrated = True
+
+        # Rebase any Phase A/B paths under .eos-local/ now that .eos-local -> .cns-local succeeded on disk
+        if not dry_run and eos_local_migrated:
+            def _rebase_local_rel(rel_p: str) -> str:
+                if rel_p == ".eos-local":
+                    return ".cns-local"
+                if rel_p.startswith(".eos-local/"):
+                    return ".cns-local/" + rel_p[len(".eos-local/"):]
+                return rel_p
+
+            candidate_eos_epics = [
+                (root / _rebase_local_rel(rel_c) if _rebase_local_rel(rel_c) else root, _rebase_local_rel(rel_c))
+                for _, rel_c in candidate_eos_epics
+            ]
+            candidate_cns_locks = [_rebase_local_rel(lp) for lp in candidate_cns_locks]
+            migrating_epics = [
+                (root / _rebase_local_rel(key) if key != "." else root, key)
+                for _, key in migrating_epics
+            ]
 
         # 2. Vendored eos/ runtime dir (only in consumer repos, not source repo with framework/epic.py)
         is_source_repo = (root / "framework" / "epic.py").is_file()
@@ -21225,6 +21339,22 @@ def run_repo_migration(
         local_rel = ".cns-local" if (root / ".cns-local").is_dir() else (".eos-local" if (root / ".eos-local").is_dir() else None)
         if local_rel is not None:
             _plan_rename(f"{local_rel}/eos_local_streams.yaml", f"{local_rel}/cns_local_streams.yaml", "local_streams")
+
+        # Update .eos-local/ stream path prefixes inside cns_local_streams.yaml when .eos-local was migrated
+        if not dry_run and eos_local_migrated:
+            for ls_rel in (".cns-local/cns_local_streams.yaml", "cns/cns_local_streams.yaml", "eos/cns_local_streams.yaml"):
+                ls_p = _safe_child(ls_rel)
+                if ls_p.is_file():
+                    raw_ls = _store_read_text(ls_p, repo_root=root)
+                    updated_ls = re.sub(r"(^|[\s\"':=-])\.eos-local/", r"\1.cns-local/", raw_ls, flags=re.MULTILINE)
+                    if updated_ls != raw_ls:
+                        _store_write_text(ls_p, updated_ls, repo_root=root)
+                        actions.append({
+                            "kind": "local_streams_paths",
+                            "source": ls_rel,
+                            "target": f"{ls_rel} (.eos-local/ -> .cns-local/)",
+                            "status": "applied",
+                        })
 
         # Update tool_path inside cns_repo_config.yaml (or eos_repo_config.yaml in dry-run) when migrated to cns/
         cfg_rel_to_check: str | None = None
@@ -21337,15 +21467,27 @@ def run_repo_migration(
     }
     ok_flag = len(equiv_diffs) == 0
 
+    has_deferred_legacy_epics = any(
+        s.get("reason") in ("archived_epic_status", "inactive_epic_status", "excluded_by_user", "outside_epic_scope")
+        for s in skipped
+    )
+    already_migrated_flag = (
+        len(actions) == 0
+        and len(conflicts) == 0
+        and not preflight_blockers
+        and not has_deferred_legacy_epics
+    )
+
     return {
         "ok": ok_flag,
         "repo_root": str(root),
         "dry_run": bool(dry_run),
         "applied": bool(not dry_run and actions),
-        "already_migrated": len(actions) == 0 and len(conflicts) == 0,
+        "already_migrated": already_migrated_flag,
         "actions": actions,
         "conflicts": conflicts,
         "skipped": skipped,
+        "unmatched_epics": [],
         "legacy_schemas": legacy_schemas,
         "preflight_blocked": bool(preflight_blockers),
         "preflight_blockers": preflight_blockers,
@@ -24974,7 +25116,13 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(mig_res, indent=2))
             else:
                 tag = " (dry-run)" if mig_res.get("dry_run") else ""
-                if mig_res.get("preflight_blocked") and not mig_res.get("dry_run"):
+                if mig_res.get("unmatched_epics"):
+                    print(
+                        f"migrate: ERROR — --epic selector(s) matched no epics in {mig_repo}: "
+                        + ", ".join(str(x) for x in mig_res["unmatched_epics"]),
+                        file=sys.stderr,
+                    )
+                elif mig_res.get("preflight_blocked") and not mig_res.get("dry_run"):
                     print(f"migrate: BLOCKED before modifying files in {mig_repo}:", file=sys.stderr)
                     for blk in mig_res.get("preflight_blockers") or []:
                         print(

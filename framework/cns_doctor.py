@@ -4846,6 +4846,27 @@ def _scan_legacy_eos_paths_doc20(
                 if act.get("status") == "applied":
                     migrated_count += 1
                     applied.append(f"Migrated legacy path ({act.get('kind')}): {act.get('source')} -> {act.get('target')}")
+            eq_res = mig_res.get("equivalence") or {}
+            if eq_res.get("checked") and not eq_res.get("passed"):
+                diffs = eq_res.get("diffs") or []
+                findings.append(
+                    {
+                        "code": "DOC-20",
+                        "category": "migration_equivalence_failed",
+                        "severity": "warning",
+                        "path": str(root),
+                        "summary": (
+                            f"Legacy EOS migration completed renames but failed post-migration functional equivalence "
+                            f"({len(diffs)} regression(s) detected)."
+                        ),
+                        "recommendation": (
+                            "Inspect the equivalence diff, verify plugin/card state, or restore with `git checkout -- .` "
+                            "before retrying `cns migrate --dry-run`."
+                        ),
+                        "auto_fixable": False,
+                        "details": eq_res,
+                    }
+                )
         except Exception as exc:  # noqa: BLE001
             findings.append(
                 {

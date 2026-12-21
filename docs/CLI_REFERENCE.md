@@ -236,13 +236,20 @@ python3 cns/epic.py openapi remove billing --json
 ## Health Checks, Validation, Rule Linting & Upgrades
 
 ```sh
-# Post-Upgrade Doctor (`DOC-01`..`DOC-24`, read-only by default; opt-in --fix / --fix-gitignore / --clean-junk / --fix-stale-locks / --ack), non-destructive Shipped GC, and opt-in Self-Housekeeping
+# Post-Upgrade Doctor (`DOC-01`..`DOC-24`, read-only by default; opt-in --fix / --fix-gitignore / --clean-junk / --fix-stale-locks / --fix-legacy-paths / --ack), non-destructive Shipped GC, and opt-in Self-Housekeeping
 python3 cns/epic.py doctor
 python3 cns/epic.py doctor --fix
 python3 cns/epic.py doctor --fix-gitignore --clean-junk --fix-stale-locks
+python3 cns/epic.py doctor --fix-legacy-paths
 python3 cns/epic.py doctor --ack
 python3 cns/epic.py gc --shipped --dry-run
 python3 cns/epic.py housekeep --dry-run
+
+# Safe Legacy EOS -> SwarmCNS Layout Migration (dry-run by default; requires positive EPIC.md, protects archive/evidence/snapshots/custody, runs legacy schema preflight + post-migration equivalence verification)
+python3 cns/epic.py migrate --dry-run
+python3 cns/epic.py migrate --apply
+python3 cns/epic.py migrate --apply --active-only --exclude "specs/LEGACY_*"
+python3 cns/epic.py migrate --apply --epic specs/EPIC_001_APP --include-archived --allow-legacy-plugins
 
 # Release Playbook automation (when modules/releases is installed)
 python3 cns/epic.py rel init-playbook --profile standard --json

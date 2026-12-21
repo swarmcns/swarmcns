@@ -6681,14 +6681,16 @@ def check_v271_plugin_dual_read_ratchet(
                 ):
                     docstring_nodes.add(id(node.body[0].value))
         rel_str = path.relative_to(base).as_posix()
+        strict_bare_eos = rel_str.startswith("framework/epic_plugins/") or rel_str == "framework/paper_trail.py"
         for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 if id(node) in docstring_nodes:
                     continue
-                if "_eos/" in node.value:
+                val = node.value
+                if "_eos/" in val or val.endswith("/_eos") or (strict_bare_eos and val == "_eos"):
                     errors.append(
-                        f"v2.7.1 plugin dual-read ratchet violation: hardcoded '_eos/' literal "
-                        f"in {rel_str}:{getattr(node, 'lineno', 0)} ({node.value!r}); "
+                        f"v2.7.1 plugin dual-read ratchet violation: hardcoded legacy '_eos' path literal "
+                        f"in {rel_str}:{getattr(node, 'lineno', 0)} ({val!r}); "
                         "use cns_config.resolve_epic_subdir() / resolve_epic_meta_dir()"
                     )
 

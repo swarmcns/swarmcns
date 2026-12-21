@@ -400,7 +400,143 @@ def test_v271_plugin_dual_read_ast_ratchet_positive_and_negative(tmp_path: Path)
         "    return (epic.root / '_eos/paper_changes').exists()\n",
         encoding="utf-8",
     )
+    (plug_dir / "bad_split.py").write_text(
+        "def installed(epic):\n"
+        "    return (epic.root / '_eos' / 'paper_changes').exists()\n",
+        encoding="utf-8",
+    )
     bad_errs: list[str] = []
     inv.check_v271_plugin_dual_read_ratchet(bad_errs, repo_root=syn)
-    assert len(bad_errs) == 1
-    assert "bad_plugin.py" in bad_errs[0]
+    assert len(bad_errs) == 2
+    assert any("bad_plugin.py" in e for e in bad_errs)
+    assert any("bad_split.py" in e for e in bad_errs)
+
+
+def test_v271_migrate_rebases_private_eos_local_epics_and_local_streams(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P1 regression: epics inside .eos-local/ migrate cleanly to .cns-local/.../_cns with equivalence PASS."""
+    repo = _init_git_repo(tmp_path / "eos_local_epic_repo")
+    inbox_ep = _make_legacy_epic(repo / ".eos-local" / "streams" / "inbox", epic_id="INBOX_001")
+    pc_dir = inbox_ep / "_eos" / "paper_changes"
+    pc_dir.mkdir(parents=True, exist_ok=True)
+    (pc_dir / "HEAD.json").write_text(json.dumps({"revision": 0, "sha256": ""}) + "\n", encoding="utf-8")
+    (repo / ".eos-local" / "eos_local_streams.yaml").write_text(
+        "streams:\n  inbox:\n    path: .eos-local/streams/inbox\n",
+        encoding="utf-8",
+    )
+
+    capsys.readouterr()
+    rc = epic.main(["migrate", "--repo", str(repo), "--apply", "--json"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True
+    assert not (repo / ".eos-local").exists()
+    assert (repo / ".cns-local" / "streams" / "inbox" / "_cns" / "EPIC.md").is_file()
+    assert (repo / ".cns-local" / "streams" / "inbox" / "_cns" / "paper_changes" / "HEAD.json").is_file()
+    assert not (repo / ".cns-local" / "streams" / "inbox" / "_eos").exists()
+    ls_txt = (repo / ".cns-local" / "cns_local_streams.yaml").read_text(encoding="utf-8")
+    assert ".cns-local/streams/inbox" in ls_txt
+    assert ".eos-local/" not in ls_txt
+    assert out["equivalence"]["checked"] is True
+    assert out["equivalence"]["passed"] is True
+
+
+def test_v271_detect_schema_rejects_corrupt_or_truncated_head_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P2 regression: corrupt or truncated HEAD.json with 0 revisions is classified unknown_or_corrupt and blocks --apply."""
+    for name, body in (
+        ("corrupt_json", "{not-valid-json"),
+        ("truncated_history", json.dumps({"revision": 3, "sha256": "a" * 64})),
+    ):
+        repo = _init_git_repo(tmp_path / f"head_{name}")
+        ep_dir = _make_legacy_epic(repo / "specs" / "EPIC_001_HDR", epic_id="EPIC_001_HDR")
+        pc_dir = ep_dir / "_eos" / "paper_changes"
+        pc_dir.mkdir(parents=True, exist_ok=True)
+        (pc_dir / "HEAD.json").write_text(body, encoding="utf-8")
+
+        info = paper_trail.detect_paper_lifecycle_schema(ep_dir)
+        assert info["schema_kind"] == "unknown_or_corrupt", (name, info)
+        assert info["chain_valid"] is False
+
+        capsys.readouterr()
+        rc = epic.main(["migrate", "--repo", str(repo), "--apply", "--allow-legacy-plugins", "--json"])
+        assert rc == 1
+        assert (ep_dir / "_eos").is_dir()
+        assert not (ep_dir / "_cns").exists()
+
+
+def test_v271_equivalence_catches_snapshot_exceptions_substituted_errors_and_doctor_surfaces_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2 regression: _compare_epic_equivalence catches snapshot errors & substituted errors, and DOC-20 surfaces failure."""
+    before = {
+        "cards_count": 1,
+        "card_ids": ["S1-01"],
+        "decisions_count": 0,
+        "decision_ids": [],
+        "plugins": {"paper_changes": False, "optional_audit": False},
+        "paper_lifecycle": {"schema_kind": "none", "revision_count": 0, "chain_valid": True, "head_sha256": None},
+        "validate_errors_count": 1,
+        "validate_errors": ["_eos/PLAN.md missing"],
+    }
+    after_exc = {**before, "validate_errors_count": 0, "validate_errors": [], "validate_error_exception": "boom"}
+    diffs_exc = epic._compare_epic_equivalence("specs/EPIC_001_A", before, after_exc)
+    assert any(d["field"] == "validate_error_exception" for d in diffs_exc)
+
+    after_sub = {**before, "validate_errors_count": 1, "validate_errors": ["new post-migration error"]}
+    diffs_sub = epic._compare_epic_equivalence("specs/EPIC_001_A", before, after_sub)
+    assert any(d["field"] == "validate_errors_new" for d in diffs_sub)
+
+    # Doctor --fix-legacy-paths surfaces equivalence failure as warning DOC-20 finding
+    repo = _init_git_repo(tmp_path / "doc_eq_fail")
+
+    class _FakeEpic:
+        @staticmethod
+        def run_repo_migration(root_arg, *, dry_run=True):
+            if not dry_run:
+                return {
+                    "ok": False,
+                    "actions": [{"kind": "epic_dir", "source": "specs/E/_eos", "target": "specs/E/_cns", "status": "applied"}],
+                    "equivalence": {"checked": True, "passed": False, "diffs": [{"epic": "specs/E", "field": "plugins.paper_changes"}]},
+                }
+            return {"ok": True, "actions": [], "conflicts": [], "legacy_schemas": []}
+
+    rep = cns_doctor.run_doctor(repo, include_global=False, check_epics=False, fix_legacy_paths=True, epic_mod=_FakeEpic)
+    eq_findings = [f for f in rep["findings"] if f["code"] == "DOC-20" and f.get("category") == "migration_equivalence_failed"]
+    assert len(eq_findings) == 1
+    assert eq_findings[0]["severity"] == "warning"
+
+
+def test_v271_migrate_discovers_epics_dir_top_level_and_rejects_unmatched_or_escaping_epic(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P2 regression: epics/ and top-level EPIC_* are discovered; unmatched or escaping --epic fails closed."""
+    repo = _init_git_repo(tmp_path / "roots_repo")
+    ep_epics = _make_legacy_epic(repo / "epics" / "EPIC_001_EP", epic_id="EPIC_001_EP")
+    ep_top = _make_legacy_epic(repo / "EPIC_002_TOP", epic_id="EPIC_002_TOP")
+    outside = _init_git_repo(tmp_path / "outside_repo")
+
+    # Escaping absolute --epic path raises PathContainmentError
+    with pytest.raises(epic.PathContainmentError):
+        epic.run_repo_migration(repo, dry_run=True, epics=[str(outside)])
+
+    # Unmatched --epic selector fails with ok=False, already_migrated=False, exit 1
+    capsys.readouterr()
+    rc_miss = epic.main(["migrate", "--repo", str(repo), "--epic", "EPIC_999_TYPO", "--dry-run", "--json"])
+    assert rc_miss == 1
+    miss_out = json.loads(capsys.readouterr().out)
+    assert miss_out["ok"] is False
+    assert miss_out["already_migrated"] is False
+    assert miss_out["unmatched_epics"] == ["EPIC_999_TYPO"]
+
+    # Both epics/EPIC_001_EP and top-level EPIC_002_TOP migrate cleanly
+    capsys.readouterr()
+    rc_ok = epic.main(["migrate", "--repo", str(repo), "--apply", "--json"])
+    assert rc_ok == 0
+    ok_out = json.loads(capsys.readouterr().out)
+    assert ok_out["ok"] is True
+    assert (ep_epics / "_cns" / "EPIC.md").is_file()
+    assert (ep_top / "_cns" / "EPIC.md").is_file()
+

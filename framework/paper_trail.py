@@ -301,6 +301,30 @@ def detect_paper_lifecycle_schema(epic):
     base['errors'] = list(chain_errors)
 
     if has_head and not revisions:
+        try:
+            tip = json.loads(_read_bytes(head_path).decode('utf-8'))
+        except (OSError, ValueError) as exc:
+            base['schema_kind'] = 'unknown_or_corrupt'
+            base['chain_valid'] = False
+            base['errors'].append(f'Unreadable HEAD.json: {exc}')
+            base['recommendation'] = 'Preserve files and run `paper_trail.py recover --epic <epic>` before migrating.'
+            return base
+        if not isinstance(tip, dict):
+            base['schema_kind'] = 'unknown_or_corrupt'
+            base['chain_valid'] = False
+            base['errors'].append('HEAD.json must be a JSON object')
+            base['recommendation'] = 'Preserve files and run `paper_trail.py recover --epic <epic>` before migrating.'
+            return base
+        rev_val = tip.get('revision', 0)
+        sha_val = tip.get('sha256')
+        if rev_val not in (0, None) or bool(sha_val):
+            base['schema_kind'] = 'unknown_or_corrupt'
+            base['chain_valid'] = False
+            base['errors'].append(
+                f'HEAD.json references revision={rev_val!r} but 0 revision-*.json files exist on disk'
+            )
+            base['recommendation'] = 'Preserve files and restore missing history from backup before migrating.'
+            return base
         base['schema_kind'] = 'v1_marker'
         return base
 
