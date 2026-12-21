@@ -1,7 +1,7 @@
 ---
 id: EPIC_059_CLD
 title: "Universal Cloud & Remote Agents Pack (Antigravity Remote, Claude Cloud, Codex Cloud, Cursor Cloud, Copilot Agent, Devin & OpenHands)"
-status: active
+status: complete
 scope: "Vendor-neutral turnkey SwarmCNS integration for cloud/remote coding agents: dual-mode coordination (Git-native air-gapped fallback + live remote Streamable-HTTP MCP), ephemeral card-scoped TTL cloud_worker MCP tokens (Lean 4 verified), cns cloud init multi-vendor bootstrap generator, PRIV-06-safe cns brief --cloud prompt packets + Dashboard Copy Cloud Prompt button (14 locales), opt-in cloud runner presets with private-card fencing, DOC-24 hygiene check, and Cloud & Remote Agents Handbook."
 supersedes: []
 superseded_by: []
