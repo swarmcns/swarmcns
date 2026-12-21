@@ -350,7 +350,7 @@ def test_resources_list_and_privacy_filtered_reads_across_profiles_and_multi_use
         for profile in cns_mcp.VALID_MCP_PROFILES:
             srv = cns_mcp.EosMcpServer(repo, profile=profile, agent="tester")
 
-            if profile == "inbox_only":
+            if profile in ("inbox_only", "cloud_worker"):
                 res_list = srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "resources/list"})
                 assert res_list is not None
                 assert res_list["result"]["resources"] == []

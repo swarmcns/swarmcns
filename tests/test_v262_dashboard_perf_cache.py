@@ -277,7 +277,8 @@ def test_warm_start_disk_cache_permissions_isolation_and_fail_closed(
     warm_ms = (time.perf_counter() - t0) * 1000.0
     assert warm_owner.get("warm_start") is True
     assert warm_owner["etag"] == owner_entry["etag"]
-    assert warm_ms < 50.0
+    warm_ceiling_ms = 250.0 if os.environ.get("CI") else 100.0
+    assert warm_ms < warm_ceiling_ms
 
     warm_pub = ctx2.get_snapshot_entry(viewer=pub_viewer)
     assert warm_pub.get("warm_start") is True

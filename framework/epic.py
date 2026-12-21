@@ -9730,8 +9730,10 @@ def claim_card(
                 "token": str(_acquired_lease.fencing_token),
             }
     elif claim_intent_token is not None and str(claim_intent_token).strip():
+        import cns_storage as _cns_storage_tok  # noqa: PLC0415
+
         _claim_intent_meta = {
-            "backend": "git_cas",
+            "backend": _resolve_mount_backend_id(mount_id, cs_mod=_cns_storage_tok),
             "mount": mount_id,
             "token": str(claim_intent_token).strip(),
         }

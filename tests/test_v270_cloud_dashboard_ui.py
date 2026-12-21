@@ -530,6 +530,28 @@ def test_cloud_token_revoke_enforces_host_csrf_writable_and_revokes(tmp_path: Pa
         rev_labels = {r["label"] for r in data_rev_pub["tokens"]}
         assert "cw-rpriv-vis" not in rev_labels
         assert cns_site._token_row_visible_to_viewer({"allowed_scopes": ["public"]}, True) is False
+
+        # Label-branch ViewerContext symmetry: ?scopes=public cannot revoke repo_private token by label
+        st_rev_priv_lbl, _, data_rev_priv_lbl, _ = _dispatch_http(
+            srv,
+            "POST",
+            "/api/cloud/tokens/revoke?scopes=public",
+            headers={"X-SwarmCNS-CSRF": srv.cns_csrf_token},
+            body={"label": "cw-rpriv-vis"},
+        )
+        assert st_rev_priv_lbl == 404, data_rev_priv_lbl
+        assert data_rev_priv_lbl["error"] == "token_not_found"
+
+        # Soft ?if_none_match=<etag> polling on /api/chains/status and /api/followons returns 200 unchanged
+        for poll_ep in ("/api/chains/status", "/api/followons"):
+            st_p1, hdrs_p1, _, _ = _dispatch_http(srv, "GET", poll_ep)
+            assert st_p1 == 200
+            etag_p1 = hdrs_p1.get("etag") or hdrs_p1.get("ETag") or ""
+            assert etag_p1
+            st_p2, _, data_p2, _ = _dispatch_http(
+                srv, "GET", f"{poll_ep}?if_none_match={urllib.parse.quote(etag_p1, safe='')}"
+            )
+            assert st_p2 == 200 and data_p2.get("unchanged") is True
     finally:
         srv.server_close()
 

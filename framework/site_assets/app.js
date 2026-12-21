@@ -693,11 +693,18 @@
     const key = String(url || "");
     const bypass = Boolean(options.bypassCache);
     const cached = !bypass && key && apiEtagCache.has(key) ? apiEtagCache.get(key) : null;
+    const softInm = Boolean(options.softIfNoneMatch);
     const headers = Object.assign({ Accept: "application/json" }, options.headers || {});
+    let fetchUrl = key;
     if (cached && cached.etag && !headers["If-None-Match"] && !headers["if-none-match"]) {
-      headers["If-None-Match"] = cached.etag;
+      if (softInm) {
+        const sep = fetchUrl.includes("?") ? "&" : "?";
+        fetchUrl = `${fetchUrl}${sep}if_none_match=${encodeURIComponent(cached.etag)}`;
+      } else {
+        headers["If-None-Match"] = cached.etag;
+      }
     }
-    const res = await fetch(key, { cache: "no-store", headers });
+    const res = await fetch(fetchUrl, { cache: "no-store", headers });
     if (res.status === 304 && cached) {
       apiEtagCache.delete(key);
       apiEtagCache.set(key, cached);
@@ -723,6 +730,11 @@
       return { res: retryRes, data: retryData, fromCache: false, status: retryRes.status };
     }
     const data = await res.json();
+    if (softInm && res.ok && data && data.unchanged === true && cached) {
+      apiEtagCache.delete(key);
+      apiEtagCache.set(key, cached);
+      return { res, data: cached.data, fromCache: true, status: 200 };
+    }
     const etag = res.headers && typeof res.headers.get === "function"
       ? (res.headers.get("ETag") || res.headers.get("etag") || "")
       : "";
@@ -12568,7 +12580,7 @@
     state.chainsStatusLoading = true;
     state.chainsStatusError = "";
     try {
-      const { res, data, fromCache } = await fetchJsonWithEtag(url);
+      const { res, data, fromCache } = await fetchJsonWithEtag(url, { softIfNoneMatch: true });
       state.chainsStatusRepo = activeRepo;
       if ((res.ok || fromCache) && data && typeof data === "object" && data.ok !== false) {
         state.chainsStatusData = data;
@@ -12598,7 +12610,7 @@
     state.followonsLoading = true;
     state.followonsError = "";
     try {
-      const { res, data, fromCache } = await fetchJsonWithEtag(url);
+      const { res, data, fromCache } = await fetchJsonWithEtag(url, { softIfNoneMatch: true });
       state.followonsRepo = activeRepo;
       if ((res.ok || fromCache) && data && typeof data === "object" && data.ok !== false) {
         state.followonsData = data;

@@ -14350,6 +14350,22 @@ def create_live_server(
                 ):
                     self._send_304(etag, vary=_SCOPE_VARY_HEADERS)
                     return
+                qs_inm = (qs.get("if_none_match") or [""])[0].strip()
+                if qs_inm and _etag_matches(
+                    qs_inm,
+                    etag,
+                    viewer_clearance_hash=str(eff_viewer.viewer_clearance_hash),
+                ):
+                    unchanged_bytes = json.dumps({"unchanged": True, "etag": etag}, ensure_ascii=False).encode("utf-8")
+                    self._send(
+                        200,
+                        "application/json; charset=utf-8",
+                        unchanged_bytes,
+                        head_only=head_only,
+                        etag=etag,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
                 self._send(
                     200,
                     "application/json; charset=utf-8",
@@ -14433,6 +14449,22 @@ def create_live_server(
                     viewer_clearance_hash=str(eff_viewer.viewer_clearance_hash),
                 ):
                     self._send_304(etag, vary=_SCOPE_VARY_HEADERS)
+                    return
+                qs_inm = (qs.get("if_none_match") or [""])[0].strip()
+                if qs_inm and _etag_matches(
+                    qs_inm,
+                    etag,
+                    viewer_clearance_hash=str(eff_viewer.viewer_clearance_hash),
+                ):
+                    unchanged_bytes = json.dumps({"unchanged": True, "etag": etag}, ensure_ascii=False).encode("utf-8")
+                    self._send(
+                        200,
+                        "application/json; charset=utf-8",
+                        unchanged_bytes,
+                        head_only=head_only,
+                        etag=etag,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
                     return
                 self._send(
                     200,
@@ -19809,6 +19841,13 @@ def create_live_server(
                                 "error": "not_cloud_worker_token",
                                 "message": "Only cloud_worker tokens may be revoked from Cloud Agents settings.",
                             },
+                            vary=_SCOPE_VARY_HEADERS,
+                        )
+                        return
+                    if not _token_row_visible_to_viewer(found_any, req_viewer_rev):
+                        self._send_json(
+                            404,
+                            {"ok": False, "error": "token_not_found", "label": target_label},
                             vary=_SCOPE_VARY_HEADERS,
                         )
                         return

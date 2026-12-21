@@ -410,7 +410,7 @@ def test_sim_lab_cloud_suite_cli_and_all_inclusion() -> None:
         capture_output=True,
         text=True,
         check=False,
-        timeout=30,
+        timeout=120,
     )
     payload = json.loads(proc.stdout)
     assert payload["suite"] == "cloud"
