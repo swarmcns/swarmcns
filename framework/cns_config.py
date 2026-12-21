@@ -9,13 +9,21 @@ import math
 import os
 import re
 import subprocess
+import sys
 import threading
 import warnings
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-import yaml
+try:
+    import yaml
+except ModuleNotFoundError:  # pragma: no cover - air-gapped PyYAML fallback
+    try:
+        import cns_yaml_fallback as yaml  # type: ignore[no-redef]
+    except ImportError:
+        from . import cns_yaml_fallback as yaml  # type: ignore[no-redef]
+    sys.modules.setdefault("yaml", yaml)
 
 _YAML_SAFE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 

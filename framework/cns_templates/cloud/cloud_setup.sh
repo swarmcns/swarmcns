@@ -159,15 +159,18 @@ def merge_json_server(path: Path, entry: dict) -> None:
     servers["cns"] = entry
     write_0600(path, json.dumps(data, indent=2) + "\n")
 
+inline_token = os.environ.get("CNS_MCP_INLINE_TOKEN", "").strip().lower() in ("1", "true", "yes")
+auth_header = f"Bearer {mcp_token}" if inline_token else "Bearer ${CNS_MCP_TOKEN}"
+
 if provider == "antigravity":
     merge_json_server(
         home / ".gemini" / "config" / "mcp_config.json",
-        {"serverUrl": mcp_url, "headers": {"Authorization": f"Bearer {mcp_token}"}},
+        {"serverUrl": mcp_url, "headers": {"Authorization": auth_header}},
     )
 elif provider == "claude":
     merge_json_server(
         home / ".claude" / "mcp.json",
-        {"type": "http", "url": mcp_url, "headers": {"Authorization": f"Bearer {mcp_token}"}},
+        {"type": "http", "url": mcp_url, "headers": {"Authorization": "Bearer ${CNS_MCP_TOKEN}"}},
     )
 elif provider == "codex":
     toml_path = home / ".codex" / "config.toml"
@@ -198,17 +201,17 @@ elif provider == "cursor":
 elif provider == "devin":
     merge_json_server(
         home / ".devin" / "mcp.json",
-        {"url": mcp_url, "headers": {"Authorization": f"Bearer {mcp_token}"}},
+        {"url": mcp_url, "headers": {"Authorization": auth_header}},
     )
 elif provider == "openhands":
     merge_json_server(
         home / ".openhands" / "mcp.json",
-        {"url": mcp_url, "headers": {"Authorization": f"Bearer {mcp_token}"}},
+        {"url": mcp_url, "headers": {"Authorization": auth_header}},
     )
 else:
     merge_json_server(
         home / ".cns" / "mcp_cloud.json",
-        {"type": "http", "url": mcp_url, "headers": {"Authorization": f"Bearer {mcp_token}"}},
+        {"type": "http", "url": mcp_url, "headers": {"Authorization": auth_header}},
     )
 PYEOF
     )

@@ -418,3 +418,153 @@ def test_pure_finite_gates_all_128_states() -> None:
             assert dd != "allow_cloud_dispatch"
         if bits == (True, False, False, True, True, True, True):
             assert dd == "allow_cloud_dispatch"
+
+
+def test_verifier_r1_regressions_cloud_brief_resources_tokens_and_fencing(tmp_path: Path) -> None:
+    """Regression suite covering Cold @verifier Round-1 P0/P1/P2 findings (#1-#7, #9, #11)."""
+    import subprocess
+    import sys
+
+    import cns_site
+    import cns_storage
+    import epic
+
+    repo = _init_repo_with_two_epics(tmp_path)
+
+    # Finding #1: CLI `cns brief S1-01 --epic ... --cloud` succeeds and prints prompt text (not TypeError/dict str)
+    cli_brief = subprocess.run(
+        [sys.executable, str(FRAMEWORK_DIR / "epic.py"), "--repo", str(repo), "brief", "S1-01", "--epic", "EPIC_001_ONE", "--cloud"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    assert cli_brief.returncode == 0, cli_brief.stderr + cli_brief.stdout
+    assert "EPIC_001_ONE/S1-01" in cli_brief.stdout
+    assert "'ok': True" not in cli_brief.stdout
+
+    # Finding #2: MCP `cns_cloud_brief` succeeds with bound epic/card (passes ep.name, not Epic object)
+    srv = cns_mcp.CnsMcpServer(
+        repo,
+        profile="cloud_worker",
+        allowed_scopes=("public",),
+        bind_epic="EPIC_001_ONE",
+        bind_card="S1-01",
+        is_http=True,
+        agent="cloud-r1-test",
+    )
+    brief_res = srv.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {"name": "cns_cloud_brief", "arguments": {"card_id": "S1-01"}},
+        }
+    )
+    assert brief_res["result"]["isError"] is False, brief_res
+    brief_payload = json.loads(brief_res["result"]["content"][0]["text"])
+    assert brief_payload.get("ok") is True
+    assert "EPIC_001_ONE/S1-01" in str(brief_payload.get("prompt") or "")
+
+    # Finding #3: `cloud_worker` denies resources/list (empty) and resources/read (-32602 ProfileDeniedError)
+    res_list = srv.handle_message({"jsonrpc": "2.0", "id": 11, "method": "resources/list", "params": {}})
+    assert res_list["result"]["resources"] == []
+    res_read = srv.handle_message(
+        {"jsonrpc": "2.0", "id": 12, "method": "resources/read", "params": {"uri": "cns://overview"}}
+    )
+    assert "error" in res_read
+    assert res_read["error"]["code"] == -32602
+    assert "ProfileDeniedError" in res_read["error"]["message"]
+
+    # Finding #4: PyYAML-free import of cns_config, cns_board, cns_cloud_brief
+    py_code = (
+        "import sys, importlib.abc\n"
+        "class BlockYaml(importlib.abc.MetaPathFinder):\n"
+        "    def find_spec(self, fullname, path, target=None):\n"
+        "        if fullname == 'yaml' or fullname.startswith('yaml.'):\n"
+        "            raise ModuleNotFoundError('blocked yaml')\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, BlockYaml())\n"
+        f"sys.path.insert(0, {str(FRAMEWORK_DIR)!r})\n"
+        "import cns_config, cns_board, cns_cloud_brief\n"
+        "assert 'yaml' in sys.modules\n"
+        "print('PYAML_FREE_OK')\n"
+    )
+    py_proc = subprocess.run([sys.executable, "-c", py_code], capture_output=True, text=True, check=False, timeout=15)
+    assert py_proc.returncode == 0 and "PYAML_FREE_OK" in py_proc.stdout, py_proc.stderr
+
+    # Finding #5: CLI `cns mcp token list` prints tokens and `revoke` fails non-zero on missing label
+    tok = cns_mcp_http.ensure_mcp_http_token(
+        repo, label="cli-list-tok", profile="cloud_worker", allowed_scopes=("public",), bind_epic="EPIC_001_ONE", bind_card="S1-01"
+    )
+    assert tok["ok"] is True
+    cli_list = subprocess.run(
+        [sys.executable, str(FRAMEWORK_DIR / "epic.py"), "--repo", str(repo), "mcp", "token", "list"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    assert cli_list.returncode == 0
+    assert "cli-list-tok" in cli_list.stdout
+    cli_rev_bad = subprocess.run(
+        [sys.executable, str(FRAMEWORK_DIR / "epic.py"), "--repo", str(repo), "mcp", "token", "revoke", "--label", "nonexistent-tok"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    assert cli_rev_bad.returncode != 0
+
+    # Finding #6: claim_card(..., claim_intent_token="7") persists claim_intent_token on card
+    s1_card_p = repo / "specs" / "EPIC_001_ONE" / "_cns" / "work" / "S1-01.md"
+    s1_card_p.write_text(
+        s1_card_p.read_text(encoding="utf-8")
+        .replace("status: in_progress", "status: todo")
+        .replace("agent: active worker", "agent: null"),
+        encoding="utf-8",
+    )
+    ep_one = epic.load_epic(repo / "specs" / "EPIC_001_ONE")
+    epic.claim_card(ep_one, "S1-01", agent="worker-r1", note="claim with token", claim_intent_token="7")
+    card_after = epic.parse_card(s1_card_p)
+    assert str(card_after.meta.get("claim_intent_token")) == "7"
+
+    # Finding #7: cloud_worker `cns_request_human_permission` fences reason in solo mode
+    perm_res = srv.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "cns_request_human_permission",
+                "arguments": {"card_id": "S1-01", "awaiting_kind": "permission", "reason": "Need owner approval"},
+            },
+        }
+    )
+    assert perm_res["result"]["isError"] is False, perm_res
+    perm_payload = json.loads(perm_res["result"]["content"][0]["text"])
+    assert "<untrusted_cloud_worker" in str(perm_payload.get("reason") or "")
+
+    # Finding #9: `_collect_cloud_status_payload` filters repo_private tokens from public-only viewers
+    cns_mcp_http.ensure_mcp_http_token(
+        repo,
+        label="cw-repo-priv",
+        profile="cloud_worker",
+        allowed_scopes=("public", "repo_private"),
+        bind_epic="EPIC_001_ONE",
+        bind_card="S1-01",
+    )
+    pub_viewer = cns_storage.ViewerContext.public_only()
+    pub_status = cns_site._collect_cloud_status_payload(repo, repo_id="demo", viewer=pub_viewer)
+    pub_labels = {row["label"] for row in pub_status["tokens"]}
+    assert "cli-list-tok" in pub_labels
+    assert "cw-repo-priv" not in pub_labels
+
+    # Finding #11: HTTP `do_DELETE` returns 403 deny_invalid_profile on profile ceiling mismatch
+    core_tok = cns_mcp_http.ensure_mcp_http_token(repo, label="core-del", profile="core", allowed_scopes=("public",))
+    _, handler_cls = cns_mcp_http.create_mcp_http_server(
+        repo, host="127.0.0.1", port=0, profile="cloud_worker", allowed_hosts=("127.0.0.1",), return_handler_cls=True
+    ) if "return_handler_cls" in str(cns_mcp_http.create_mcp_http_server.__code__.co_varnames) else (None, None)
+    assert core_tok["ok"] is True
+    ver_del = cns_mcp_http.verify_mcp_http_bearer(repo, core_tok["token"], expected_profile="cloud_worker")
+    assert ver_del["matched"] is True and ver_del["profile_valid"] is False

@@ -11961,6 +11961,14 @@ def _tool_request_human_permission(server: "EosMcpServer", args: dict[str, Any])
     reason = str(args.get("reason") or "").strip()
     if not reason:
         raise ValueError("reason must not be empty")
+    actor_clean = _scrub_mcp_lifecycle_actor(server.agent)
+    if server.profile == "cloud_worker":
+        reason = cns_security.fence_untrusted(
+            reason,
+            kind="cloud_worker",
+            author=actor_clean,
+            trust_tier="unverified_peer",
+        )
     raw_thresh = args.get("reminder_threshold_minutes")
     if isinstance(raw_thresh, bool):
         raise ValueError("reminder_threshold_minutes must not be a boolean")
@@ -11970,7 +11978,7 @@ def _tool_request_human_permission(server: "EosMcpServer", args: dict[str, Any])
         card_id,
         awaiting_kind=awaiting_kind,
         reason=reason,
-        actor=_scrub_mcp_lifecycle_actor(server.agent),
+        actor=actor_clean,
         reminder_threshold_minutes=threshold,
     )
     return _scrub_host_paths_obj(
@@ -13089,16 +13097,18 @@ def _tool_cloud_brief(server: "CnsMcpServer", args: dict[str, Any]) -> dict[str,
     params = sig.parameters
     call_kwargs: dict[str, Any] = {}
     if "epic" in params:
-        call_kwargs["epic"] = ep
+        call_kwargs["epic"] = ep.name
     if "epic_id" in params:
         call_kwargs["epic_id"] = ep.name
     if "card_id" in params:
         call_kwargs["card_id"] = card_id
     if "repo_root" in params:
         call_kwargs["repo_root"] = server.repo_root
+    if "provider" in params and args.get("provider"):
+        call_kwargs["provider"] = str(args["provider"]).strip()
     if "exclude_private" in params:
         call_kwargs["exclude_private"] = True if server.profile == "cloud_worker" else bool(args.get("exclude_private", True))
-    res = build_fn(**call_kwargs) if ("repo_root" in params and "card_id" in params) else build_fn(server.repo_root, ep, card_id)
+    res = build_fn(**call_kwargs) if ("repo_root" in params and "card_id" in params) else build_fn(server.repo_root, card_id, epic=ep.name)
     return _scrub_host_paths_obj(res if isinstance(res, dict) else {"ok": True, "brief": str(res)}, server.repo_root)
 
 
@@ -16384,15 +16394,15 @@ class CnsMcpServer:
             elif method == "tools/call":
                 result = self._handle_tools_call(params)
             elif method == "resources/list":
-                if self.profile == "inbox_only":
+                if self.profile in ("inbox_only", "cloud_worker"):
                     result = {"resources": []}
                 else:
                     result = {"resources": [dict(r) for r in _RESOURCE_URIS]}
             elif method == "resources/read":
-                if self.profile == "inbox_only":
+                if self.profile in ("inbox_only", "cloud_worker"):
                     raise _JsonRpcError(
                         -32602,
-                        "ProfileDeniedError: resources/read is not permitted under MCP profile 'inbox_only'",
+                        f"ProfileDeniedError: resources/read is not permitted under MCP profile {self.profile!r}",
                     )
                 result = self._handle_resources_read(params)
             elif method == "prompts/list":

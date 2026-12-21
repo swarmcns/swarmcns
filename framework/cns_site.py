@@ -209,7 +209,26 @@ def _list_cloud_worker_token_rows(repo_root: Path) -> tuple[bool, list[dict[str,
     return bool(listing.get("token_store_valid", False)) if isinstance(listing, Mapping) else False, rows, reason
 
 
-def _collect_cloud_status_payload(repo_root: Path, *, repo_id: str) -> dict[str, Any]:
+def _token_row_visible_to_viewer(row: Mapping[str, Any], viewer: Any) -> bool:
+    """Return True iff every scope on a cloud_worker token row is visible to ``viewer``."""
+    if viewer is None:
+        return True
+    visible = getattr(viewer, "visible", None)
+    if not visible:
+        return True
+    visible_set = {str(s).strip().lower() for s in visible}
+    scopes = row.get("allowed_scopes")
+    if not isinstance(scopes, (list, tuple)) or not scopes:
+        return "public" in visible_set
+    return all(str(s).strip().lower() in visible_set for s in scopes)
+
+
+def _collect_cloud_status_payload(
+    repo_root: Path,
+    *,
+    repo_id: str,
+    viewer: Any = None,
+) -> dict[str, Any]:
     """Build metadata-only ``GET /api/cloud/status`` response payload."""
     cloud_info: dict[str, Any]
     if cns_cloud is None:
@@ -293,7 +312,8 @@ def _collect_cloud_status_payload(repo_root: Path, *, repo_id: str) -> dict[str,
                     "findings": [],
                 }
 
-    store_valid, token_rows, token_reason = _list_cloud_worker_token_rows(repo_root)
+    store_valid, all_token_rows, token_reason = _list_cloud_worker_token_rows(repo_root)
+    token_rows = [r for r in all_token_rows if _token_row_visible_to_viewer(r, viewer)]
     active_count = sum(1 for r in token_rows if not r["revoked"] and not r["expired"])
     revoked_count = sum(1 for r in token_rows if r["revoked"])
     expired_count = sum(1 for r in token_rows if r["expired"] and not r["revoked"])
@@ -15391,7 +15411,12 @@ def create_live_server(
                 resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
                 if resolved is None:
                     return
-                payload = _collect_cloud_status_payload(target_ctx.repo_root, repo_id=target_ctx.repo_id)
+                _req_excl, req_viewer = resolved
+                payload = _collect_cloud_status_payload(
+                    target_ctx.repo_root,
+                    repo_id=target_ctx.repo_id,
+                    viewer=req_viewer,
+                )
                 self._send_json(200, payload, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                 return
             if route_path.startswith("/api/ext/"):

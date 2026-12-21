@@ -3001,6 +3001,21 @@ def create_mcp_http_server(
                 )
                 self._send_json_simple(401, {"error": "deny_unauthorized_bearer"}, extra={"WWW-Authenticate": 'Bearer realm="cns-mcp"'})
                 return
+            if not b_info.get("profile_valid"):
+                _safe_audit_log(
+                    resolved_root,
+                    audit=True,
+                    token_fingerprint=fp or "anonymous",
+                    profile=str(b_info.get("profile") or profile),
+                    method="http:DELETE",
+                    tool_name="",
+                    status_code=403,
+                    latency_ms=(time.monotonic() - t0) * 1000.0,
+                    decision="deny_invalid_profile",
+                    raw_secret_to_scrub=raw_bearer,
+                )
+                self._send_json_simple(403, {"error": "deny_invalid_profile"})
+                return
             eff_del_prof = str(b_info.get("effective_profile") or b_info.get("profile") or profile)
             rate_ok, _rem, retry_after = limiter.consume(
                 fp or "default",

@@ -695,6 +695,7 @@ def _claim_card_with_skipped_precedence(
     has_git: bool,
     skipped_uids: set[str],
     repo_config: dict[str, Any],
+    claim_intent_token: str | None = None,
 ) -> None:
     """Claim ``card``, bypassing queue precedence only when the blocking top card is deadlocked or claim-failed."""
     claim_kwargs: dict[str, Any] = {
@@ -706,6 +707,8 @@ def _claim_card_with_skipped_precedence(
         "owner_pid": os.getpid(),
         "autonomous": True,
     }
+    if claim_intent_token is not None:
+        claim_kwargs["claim_intent_token"] = str(claim_intent_token)
     try:
         epic_mod.claim_card(ep, card.id, **claim_kwargs)
     except epic_mod.QueuePrecedenceError as q_exc:
@@ -5444,7 +5447,13 @@ def _dispatch_epic_impl(
         or lease_cfg.get("fail_open_locked_false", False)
     )
     lease_remote = str(lease_cfg.get("remote") or "origin")
-    lease_ttl = int(lease_cfg.get("ttl_seconds") or cns_remote_leases.DEFAULT_LEASE_TTL_SECONDS)
+    if getattr(runner_spec, "execution_env", "local") == "cloud":
+        lease_ttl = int(
+            lease_cfg.get("cloud_ttl_seconds")
+            or getattr(cns_remote_leases, "DEFAULT_CLOUD_LEASE_TTL_SECONDS", 14400)
+        )
+    else:
+        lease_ttl = int(lease_cfg.get("ttl_seconds") or cns_remote_leases.DEFAULT_LEASE_TTL_SECONDS)
     if cns_config.is_multi_user_mode(eff_rc):
         try:
             _loc_ident = cns_config.resolve_local_identity(primary_root, eff_rc)
@@ -5585,6 +5594,7 @@ def _dispatch_epic_impl(
                 has_git=has_git,
                 skipped_uids=skipped_claim_uids,
                 repo_config=eff_rc,
+                claim_intent_token=str(fencing_token) if fencing_token is not None else None,
             )
         except (
             epic_mod.CardClaimedError,

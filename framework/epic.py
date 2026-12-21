@@ -9384,6 +9384,7 @@ def claim_card(
     lease_provider: Any = None,
     mount_id: str = "default",
     claim_ttl_s: int = 1800,
+    claim_intent_token: str | None = None,
 ) -> Path:
     """Atomically claim a card across concurrent IDEs/agents (CAS under POSIX ``flock``).
 
@@ -9717,6 +9718,12 @@ def claim_card(
                 "mount": mount_id,
                 "token": str(_acquired_lease.fencing_token),
             }
+    elif claim_intent_token is not None and str(claim_intent_token).strip():
+        _claim_intent_meta = {
+            "backend": "git_cas",
+            "mount": mount_id,
+            "token": str(claim_intent_token).strip(),
+        }
 
     try:
       with _repo_claim_lock(board_root):
@@ -25706,14 +25713,17 @@ def main(argv: list[str] | None = None) -> int:
                     list_fn = getattr(_eos_mcp_http, "list_mcp_http_tokens", None)
                     if not callable(list_fn):
                         raise CnsError("cns_mcp_http.list_mcp_http_tokens is unavailable in this build (merge S1-01 first).")
-                    rows = list_fn(repo_root)
+                    rows_res = list_fn(repo_root)
+                    if isinstance(rows_res, dict) and not rows_res.get("ok", True):
+                        raise CnsError(f"Failed to list HTTP MCP tokens: {rows_res.get('reason') or rows_res.get('error') or 'unknown error'}")
+                    token_rows = rows_res.get("tokens") if isinstance(rows_res, dict) else rows_res
                     if args.as_json:
-                        print(json.dumps(rows, indent=2))
+                        print(json.dumps(rows_res, indent=2))
                     else:
-                        if not rows:
+                        if not token_rows:
                             print("no HTTP MCP tokens found")
                         else:
-                            for row in rows:
+                            for row in token_rows:
                                 if isinstance(row, dict):
                                     print(
                                         f"{row.get('label', '?')}  profile={row.get('profile', '?')}  "
@@ -25725,6 +25735,13 @@ def main(argv: list[str] | None = None) -> int:
                     if not callable(rev_fn):
                         raise CnsError("cns_mcp_http.revoke_mcp_http_token is unavailable in this build.")
                     res_rev = rev_fn(repo_root, label=args.label)
+                    if isinstance(res_rev, dict) and not res_rev.get("ok", False):
+                        if args.as_json:
+                            print(json.dumps(res_rev, indent=2))
+                        raise CnsError(
+                            f"Failed to revoke token label={args.label!r}: "
+                            f"{res_rev.get('reason') or res_rev.get('error') or 'not found'}"
+                        )
                     if args.as_json:
                         print(json.dumps(res_rev, indent=2))
                     else:
@@ -31258,6 +31275,11 @@ def main(argv: list[str] | None = None) -> int:
                     force=bool(getattr(args, "force", False)),
                     warnings_out=claim_warnings,
                     overlaps_out=claim_overlaps,
+                    claim_intent_token=(
+                        str(_acquired_lease["fencing_token"])
+                        if (_acquired_lease and _acquired_lease.get("fencing_token") is not None)
+                        else None
+                    ),
                 )
             except Exception:
                 if _acquired_lease and _acquired_lease.get("fencing_token"):
@@ -31880,12 +31902,24 @@ def main(argv: list[str] | None = None) -> int:
                     raise CnsError("cns_cloud_brief.build_cloud_brief is unavailable in this build.")
                 _cb_kwargs: dict[str, Any] = {}
                 _cb_sig = inspect.signature(_cb_fn).parameters
+                if "epic" in _cb_sig:
+                    _cb_kwargs["epic"] = epic.name
                 if "provider" in _cb_sig:
                     _cb_kwargs["provider"] = getattr(args, "provider", "generic")
                 if "acquire_lease" in _cb_sig:
                     _cb_kwargs["acquire_lease"] = bool(getattr(args, "acquire_lease", False))
-                _cb_res = _cb_fn(epic, args.id, **_cb_kwargs)
-                text = _cb_res["brief"] if isinstance(_cb_res, dict) and "brief" in _cb_res else str(_cb_res)
+                _cb_repo_root = (
+                    epic.repo_root
+                    or _resolve_cli_repo_root(getattr(args, "repo", None))
+                    or find_repo_root(epic.root)
+                    or epic.root
+                )
+                _cb_res = _cb_fn(_cb_repo_root, args.id, **_cb_kwargs)
+                text = (
+                    str(_cb_res.get("prompt") or _cb_res.get("brief") or "")
+                    if isinstance(_cb_res, dict)
+                    else str(_cb_res)
+                )
             else:
                 text = build_brief(
                     epic,

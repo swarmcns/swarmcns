@@ -46,7 +46,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence
 
-import yaml
+try:
+    import yaml
+except ModuleNotFoundError:  # pragma: no cover - air-gapped PyYAML fallback
+    try:
+        import cns_yaml_fallback as yaml  # type: ignore[no-redef]
+    except ImportError:
+        from . import cns_yaml_fallback as yaml  # type: ignore[no-redef]
+    sys.modules.setdefault("yaml", yaml)
 
 try:
     import fcntl as _fcntl

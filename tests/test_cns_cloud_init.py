@@ -137,7 +137,18 @@ def test_cloud_setup_sh_posix_and_runtime_mcp(tmp_path: Path) -> None:
         assert stat.S_IMODE(ag_cfg.stat().st_mode) == 0o600
         data = json.loads(ag_cfg.read_text(encoding="utf-8"))
         assert data["mcpServers"]["cns"]["serverUrl"] == "https://cns.example.com/mcp"
-        assert data["mcpServers"]["cns"]["headers"]["Authorization"] == f"Bearer {fake_tok}"
+        # Default writes env placeholder (zero raw token on disk; passes DOC-24 cleanly)
+        assert data["mcpServers"]["cns"]["headers"]["Authorization"] == "Bearer ${CNS_MCP_TOKEN}"
+        assert fake_tok not in ag_cfg.read_text(encoding="utf-8")
+        # Opt-in CNS_MCP_INLINE_TOKEN=1 expands into 0600 ephemeral $HOME config
+        env_b_inline = dict(env_b)
+        env_b_inline["CNS_MCP_INLINE_TOKEN"] = "1"
+        res_bi = subprocess.run([str(sh_bin), str(script)], cwd=repo, env=env_b_inline, capture_output=True, text=True, check=False)
+        assert res_bi.returncode == 0, res_bi.stderr
+        assert fake_tok not in res_bi.stdout
+        assert fake_tok not in res_bi.stderr
+        data_inline = json.loads(ag_cfg.read_text(encoding="utf-8"))
+        assert data_inline["mcpServers"]["cns"]["headers"]["Authorization"] == f"Bearer {fake_tok}"
         # Zero repo MCP files written
         assert not (repo / ".mcp.json").exists()
         assert not (repo / ".cursor" / "mcp.json").exists()

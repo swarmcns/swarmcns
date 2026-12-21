@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -36,6 +37,8 @@ except ImportError:  # pragma: no cover - optional PyYAML fallback
             from . import cns_yaml_fallback as yaml  # type: ignore[no-redef]
         except ImportError:
             yaml = None  # type: ignore[assignment]
+    if yaml is not None:
+        sys.modules.setdefault("yaml", yaml)
 
 try:
     import cns_config
