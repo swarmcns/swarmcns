@@ -19,7 +19,16 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-import yaml
+try:
+    import yaml
+except ModuleNotFoundError:
+    import sys as _sys
+    try:
+        import cns_yaml_fallback as yaml  # type: ignore[no-redef]
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_yaml_fallback as yaml  # type: ignore[no-redef]
+
+    _sys.modules.setdefault("yaml", yaml)
 
 try:
     import fcntl as _fcntl

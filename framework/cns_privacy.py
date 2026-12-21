@@ -39,7 +39,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import yaml
+try:
+    import yaml
+except ModuleNotFoundError:
+    try:
+        import cns_yaml_fallback as yaml  # type: ignore[no-redef]
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_yaml_fallback as yaml  # type: ignore[no-redef]
+
+    sys.modules.setdefault("yaml", yaml)
 
 try:
     from _atomic import atomic_write_json, atomic_write_text
@@ -3750,10 +3758,12 @@ def _priv05_mapping_hits(mapping: dict[str, Any]) -> list[str]:
 
 def _priv05_parse_reason(exc: BaseException) -> str:
     """Content-free parse-failure reason (never echoes file text, which may hold secrets)."""
-    if isinstance(exc, yaml.MarkedYAMLError):
-        mark = exc.problem_mark
+    marked_cls = getattr(yaml, "MarkedYAMLError", ())
+    if marked_cls and isinstance(exc, marked_cls):
+        mark = getattr(exc, "problem_mark", None)
+        prob = getattr(exc, "problem", None)
         loc = f" at line {mark.line + 1}, column {mark.column + 1}" if mark is not None else ""
-        return f"{type(exc).__name__}: {exc.problem or 'invalid YAML'}{loc}"
+        return f"{type(exc).__name__}: {prob or 'invalid YAML'}{loc}"
     if isinstance(exc, json.JSONDecodeError):
         return f"JSONDecodeError: {exc.msg} at line {exc.lineno}, column {exc.colno}"
     return type(exc).__name__

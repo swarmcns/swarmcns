@@ -390,6 +390,25 @@ def remove_marker_rule(existing_text: str) -> str:
     return before + after
 
 
+CLOUD_RULE_PATHS: dict[str, tuple[str, str]] = {
+    "antigravity": ("GEMINI.md", "marker"),
+    "claude": ("CLAUDE.md", "marker"),
+    "codex": ("AGENTS.md", "marker"),
+    "cursor": (".cursor/rules/cns.mdc", "dedicated"),
+    "copilot": (".github/copilot-instructions.md", "marker"),
+    "devin": ("AGENTS.md", "marker"),
+    "openhands": ("AGENTS.md", "marker"),
+}
+
+
+def resolve_cloud_rule_path(provider: str) -> tuple[str, str]:
+    """Return ``(repo_rel_path, rule_mode)`` for a supported cloud agent provider."""
+    key = str(provider or "").strip().lower()
+    if key not in CLOUD_RULE_PATHS:
+        raise ValueError(f"Unsupported cloud provider {provider!r}; expected one of {tuple(CLOUD_RULE_PATHS)}")
+    return CLOUD_RULE_PATHS[key]
+
+
 __all__ = [
     "CLIENT_DETECTION_SPECS",
     "CLIENT_SPECS_BY_ID",
@@ -403,5 +422,6 @@ __all__ = [
     "detect_installed_clients",
     "inspect_marker_state",
     "remove_marker_rule",
+    "resolve_cloud_rule_path",
     "supported_clients",
 ]

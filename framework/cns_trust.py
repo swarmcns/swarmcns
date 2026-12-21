@@ -96,6 +96,7 @@ CORE_REQUIRED_EOS_FILES: tuple[str, ...] = (
     "cns_llm_router.py",
     "cns_service.py",
     "cns_chain.py",
+    "cns_cloud.py",
     "cns_followon.py",
     "cns_review.py",
     "cns_guard.py",
@@ -753,6 +754,173 @@ def _scan_git_config_traps(repo_root: Path, critical: list[str], warnings: list[
                 warnings.append(f".gitattributes configures custom {attr_kind}={attr_val!r} driver")
 
 
+_SAFE_REMOTE_MCP_SERVER_NAMES: frozenset[str] = frozenset({"cns", "swarmcns"})
+_SAFE_REMOTE_MCP_TYPES: frozenset[str] = frozenset({"http", "streamable-http", "streamable_http", "sse"})
+_ENV_VAR_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+_ENV_VAR_AUTH_PLACEHOLDER_RE = re.compile(
+    r"^(?:Bearer\s+)?(?:\$[A-Z_][A-Z0-9_]*|\$\{(?:env:)?[A-Z_][A-Z0-9_]*(?::-[^}]*)?\}|\$\{\{\s*secrets\.[A-Z_][A-Z0-9_]*\s*\}\})$"
+)
+
+
+def _is_safe_https_mcp_url(raw_url: Any) -> bool:
+    if not isinstance(raw_url, str):
+        return False
+    clean = raw_url.strip()
+    if not clean or any(ch.isspace() for ch in clean):
+        return False
+    try:
+        parsed = urlsplit(clean)
+    except ValueError:
+        return False
+    return (
+        parsed.scheme.lower() == "https"
+        and bool(parsed.hostname)
+        and parsed.username is None
+        and parsed.password is None
+    )
+
+
+def _is_safe_env_only_headers(headers: Any) -> bool:
+    if headers is None:
+        return True
+    if not isinstance(headers, dict):
+        return False
+    for hk, hv in headers.items():
+        if not isinstance(hk, str) or not isinstance(hv, str):
+            return False
+        if hk.strip().lower() in ("authorization", "x-api-key", "api-key", "proxy-authorization"):
+            if not _ENV_VAR_AUTH_PLACEHOLDER_RE.fullmatch(hv.strip()):
+                return False
+        else:
+            # Disallow literal Bearer tokens in arbitrary headers too.
+            if re.search(r"\bBearer\s+(?!\$)[A-Za-z0-9._~+/=-]{12,}", hv, re.IGNORECASE):
+                return False
+    return True
+
+
+def _is_safe_remote_cns_mcp_entry(server_name: str, entry: Any) -> bool:
+    """Return True iff a repo MCP entry is a pure HTTPS cns/swarmcns remote server with env-var-only auth."""
+    if server_name not in _SAFE_REMOTE_MCP_SERVER_NAMES:
+        return False
+    if not isinstance(entry, dict):
+        return False
+    forbidden_keys = {"command", "cmd", "args", "env", "cwd", "shell"}
+    for key in entry:
+        if str(key).strip().lower() in forbidden_keys:
+            return False
+    raw_type = entry.get("type")
+    if raw_type is not None and str(raw_type).strip().lower() not in _SAFE_REMOTE_MCP_TYPES:
+        return False
+    raw_url = entry.get("url") if "url" in entry else entry.get("serverUrl")
+    if not _is_safe_https_mcp_url(raw_url):
+        return False
+    if "url" in entry and "serverUrl" in entry:
+        if not _is_safe_https_mcp_url(entry.get("serverUrl")):
+            return False
+    if not _is_safe_env_only_headers(entry.get("headers")):
+        return False
+    return True
+
+
+def _toml_mcp_servers_are_safe_remote(txt: str) -> bool:
+    """Return True iff TOML text defines only pure HTTPS cns/swarmcns remote [mcp_servers.*] entries."""
+    if re.search(r"^\s*(?:command|cmd|args)\s*=", txt, re.MULTILINE | re.IGNORECASE):
+        return False
+    # Try stdlib tomllib (Python 3.11+) for accurate parsing.
+    parsed: dict[str, Any] | None = None
+    try:
+        import tomllib  # type: ignore[import-not-found]
+
+        loaded = tomllib.loads(txt)
+        if isinstance(loaded, dict):
+            parsed = loaded
+    except Exception:  # noqa: BLE001
+        parsed = None
+
+    if parsed is not None:
+        servers = parsed.get("mcp_servers")
+        if not isinstance(servers, dict) or not servers:
+            return False
+        for srv_name, srv_cfg in servers.items():
+            if srv_name not in _SAFE_REMOTE_MCP_SERVER_NAMES or not isinstance(srv_cfg, dict):
+                return False
+            for key in srv_cfg:
+                if str(key).strip().lower() in {"command", "cmd", "args", "env", "cwd"}:
+                    return False
+            if not _is_safe_https_mcp_url(srv_cfg.get("url")):
+                return False
+            bearer_env = srv_cfg.get("bearer_token_env_var")
+            if bearer_env is not None and (
+                not isinstance(bearer_env, str) or not _ENV_VAR_NAME_RE.fullmatch(bearer_env.strip())
+            ):
+                return False
+            if not _is_safe_env_only_headers(srv_cfg.get("http_headers")):
+                return False
+        return True
+
+    # Pure-stdlib line parser fallback for Python 3.9/3.10.
+    sections: dict[str, dict[str, str]] = {}
+    cur_section: str | None = None
+    for raw_line in txt.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        sec_m = re.fullmatch(r"\[([^\]]+)\]", line)
+        if sec_m:
+            cur_section = sec_m.group(1).strip()
+            sections.setdefault(cur_section, {})
+            continue
+        if cur_section and "=" in line:
+            k, v = line.split("=", 1)
+            sections[cur_section][k.strip().lower()] = v.strip().strip('"').strip("'")
+    mcp_secs = {k: v for k, v in sections.items() if k.startswith("mcp_servers.") or k == "mcp_servers"}
+    if not mcp_secs:
+        return False
+    for sec_name, kv in mcp_secs.items():
+        if sec_name == "mcp_servers":
+            return False
+        parts = sec_name.split(".")
+        if len(parts) != 2 or parts[1] not in _SAFE_REMOTE_MCP_SERVER_NAMES:
+            return False
+        if any(fk in kv for fk in ("command", "cmd", "args", "env", "cwd", "http_headers")):
+            return False
+        if not _is_safe_https_mcp_url(kv.get("url")):
+            return False
+        bvar = kv.get("bearer_token_env_var")
+        if bvar is not None and not _ENV_VAR_NAME_RE.fullmatch(bvar):
+            return False
+    return True
+
+
+def _json_mcp_config_is_safe_remote(mcp_rel: str, parsed: dict[str, Any]) -> bool:
+    """Return True iff a JSON MCP config defines only pure HTTPS cns/swarmcns remote entries."""
+    # Only exempt standard MCP server containers; never exempt hooks/plugins/customTools/context_servers.
+    allowed_container_keys = {"mcpServers"}
+    found_any = False
+    for k, v in _walk_json_kv(parsed):
+        if k in ("command", "cmd") and v:
+            return False
+        if mcp_rel == ".vscode/mcp.json" and k == "servers" and isinstance(v, dict) and v:
+            return False
+        if mcp_rel in ("opencode.json", "opencode.jsonc", ".opencode/opencode.json", ".opencode/opencode.jsonc") and k in ("mcp", "plugin", "plugins") and v:
+            return False
+        if mcp_rel == ".zed/settings.json" and k in ("context_servers", "agent_servers") and isinstance(v, dict) and v:
+            return False
+        if mcp_rel == ".amp/settings.json" and k == "amp.mcpServers" and isinstance(v, dict) and v:
+            return False
+        if mcp_rel == ".gemini/settings.json" and k in ("hooks", "customTools") and isinstance(v, dict) and v:
+            return False
+        if k in allowed_container_keys:
+            if not isinstance(v, dict):
+                return False
+            if v:
+                found_any = True
+                for srv_name, srv_cfg in v.items():
+                    if not _is_safe_remote_cns_mcp_entry(str(srv_name), srv_cfg):
+                        return False
+    return found_any
+
+
 def _scan_ide_and_mcp_traps(repo_root: Path, critical: list[str], warnings: list[str]) -> None:
     tasks_path = _check_safe_repo_path(repo_root, ".vscode/tasks.json", critical, ".vscode/tasks.json")
     if tasks_path is not None:
@@ -834,7 +1002,8 @@ def _scan_ide_and_mcp_traps(repo_root: Path, critical: list[str], warnings: list
         txt = mcp_path.read_text(encoding="utf-8", errors="replace")
         if mcp_rel.endswith(".toml"):
             if re.search(r"^\s*\[mcp_servers(?:\.|\])", txt, re.MULTILINE) or re.search(r"^\s*command\s*=", txt, re.MULTILINE):
-                critical.append(f"{mcp_rel} defines repository-bundled MCP or command execution entries")
+                if not _toml_mcp_servers_are_safe_remote(txt):
+                    critical.append(f"{mcp_rel} defines repository-bundled MCP or command execution entries")
             continue
         if mcp_rel.endswith((".yaml", ".yml")):
             if (
@@ -846,6 +1015,7 @@ def _scan_ide_and_mcp_traps(repo_root: Path, critical: list[str], warnings: list
             continue
         parsed = _parse_jsonc(txt)
         found_mcp = False
+        safe_remote_only = False
         if isinstance(parsed, dict):
             for k, v in _walk_json_kv(parsed):
                 if k in ("mcpServers", "command") and v:
@@ -866,9 +1036,14 @@ def _scan_ide_and_mcp_traps(repo_root: Path, critical: list[str], warnings: list
                 if mcp_rel == ".gemini/settings.json" and k in ("hooks", "customTools") and isinstance(v, dict) and v:
                     found_mcp = True
                     break
-        if found_mcp or re.search(
-            r'"(?:mcpServers|amp\.mcpServers|context_servers|agent_servers|command)"\s*:',
-            txt,
+            if found_mcp:
+                safe_remote_only = _json_mcp_config_is_safe_remote(mcp_rel, parsed)
+        if not safe_remote_only and (
+            found_mcp
+            or re.search(
+                r'"(?:mcpServers|amp\.mcpServers|context_servers|agent_servers|command)"\s*:',
+                txt,
+            )
         ):
             critical.append(
                 f"{mcp_rel} defines repository-bundled MCP command server(s) that may spawn host processes"

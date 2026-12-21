@@ -22,6 +22,14 @@ from typing import Any
 class YAMLError(Exception):
     """YAML parse or serialization error compatible with ``yaml.YAMLError``."""
 
+    def __init__(self, *args: Any, problem: str | None = None, problem_mark: Any = None) -> None:
+        super().__init__(*args)
+        self.problem = problem if problem is not None else (str(args[0]) if args else None)
+        self.problem_mark = problem_mark
+
+
+MarkedYAMLError = YAMLError
+
 
 class _ConstructorNamespace:
     ConstructorError = YAMLError
@@ -820,6 +828,61 @@ def _fold_block_lines(lines: list[str]) -> str:
     return res.rstrip("\n")
 
 
+def _split_yaml_documents(text: str) -> list[str]:
+    """Split multi-document YAML text on top-level ``---`` and ``...`` markers.
+
+    Ignores markers that appear inside indented block scalars or non-zero indentation.
+    """
+    docs: list[str] = []
+    buf: list[str] = []
+    in_block_scalar = False
+    block_indent = 0
+    seen_content = False
+    explicit_start = False
+
+    def _flush() -> None:
+        nonlocal buf, seen_content, explicit_start
+        chunk = "\n".join(buf)
+        if chunk.strip() or explicit_start:
+            docs.append(chunk)
+        buf = []
+        seen_content = False
+        explicit_start = False
+
+    for line in text.splitlines():
+        stripped_leading = line.lstrip(" ")
+        indent = len(line) - len(stripped_leading)
+        stripped = stripped_leading.rstrip()
+
+        if in_block_scalar:
+            if stripped == "" or indent > block_indent:
+                buf.append(line)
+                continue
+            in_block_scalar = False
+
+        if indent == 0 and re.fullmatch(r"---(?:\s+#.*)?", stripped):
+            if seen_content or explicit_start:
+                _flush()
+            explicit_start = True
+            continue
+        if indent == 0 and re.fullmatch(r"\.\.\.(?:\s+#.*)?", stripped):
+            _flush()
+            continue
+
+        # Detect start of a block scalar value on this line so --- inside it is ignored.
+        if stripped and not stripped.startswith("#"):
+            no_comment = _strip_comment(stripped).rstrip()
+            if _BLOCK_SCALAR_RE.fullmatch(no_comment) or re.search(r":\s*[|>][+-]?\d*[+-]?$", no_comment):
+                in_block_scalar = True
+                block_indent = indent
+            seen_content = True
+        buf.append(line)
+
+    if seen_content or explicit_start:
+        _flush()
+    return docs
+
+
 def safe_load(stream: Any) -> Any:
     """Safely parse YAML text/bytes/stream into Python primitives using pure stdlib."""
     text = _to_text(stream)
@@ -834,11 +897,28 @@ def safe_load(stream: Any) -> Any:
     return result
 
 
+def safe_load_all(stream: Any) -> Any:
+    """Safely parse single- or multi-document YAML text/bytes/stream (generator)."""
+    text = _to_text(stream)
+    if not text.strip():
+        return
+    docs = _split_yaml_documents(text)
+    for doc_text in docs:
+        yield safe_load(doc_text)
+
+
 def load(stream: Any, Loader: Any = None) -> Any:  # noqa: N803 - PyYAML API compatibility
     """Compatibility wrapper accepting only ``SafeLoader`` / ``CSafeLoader``."""
     if Loader is not None and not (isinstance(Loader, type) and issubclass(Loader, SafeLoader)):
         raise YAMLError(f"Unsafe YAML Loader {Loader!r} refused by cns_yaml_fallback")
     return safe_load(stream)
+
+
+def load_all(stream: Any, Loader: Any = None) -> Any:  # noqa: N803 - PyYAML API compatibility
+    """Compatibility wrapper for multi-document safe loading."""
+    if Loader is not None and not (isinstance(Loader, type) and issubclass(Loader, SafeLoader)):
+        raise YAMLError(f"Unsafe YAML Loader {Loader!r} refused by cns_yaml_fallback")
+    return safe_load_all(stream)
 
 
 def _needs_quotes(s: str) -> bool:

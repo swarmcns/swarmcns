@@ -11444,6 +11444,16 @@ def release_card(
             trigger_card_id=card_id,
             source="release",
         )
+    # Best-effort cloud_worker MCP token revocation strictly OUTSIDE epic_lock.
+    if status != "in_progress":
+        try:
+            import cns_mcp_http as _cns_mcp_http_rev  # noqa: PLC0415
+
+            _rev_fn = getattr(_cns_mcp_http_rev, "revoke_cloud_worker_tokens_for_card", None)
+            if callable(_rev_fn):
+                _rev_fn(board_root, target_epic.name, card_id, reason=f"card_released:{status}")
+        except Exception:  # noqa: BLE001
+            pass
     if status == "done":
         _post_skeptic_plan_side_effects(
             target_epic,
@@ -17094,6 +17104,20 @@ def run_checkpoint(epic: Epic, now: datetime | None = None) -> tuple[int, list[s
         trigger="checkpoint",
     )
 
+    # Best-effort cloud_worker MCP token revocation for closed cards strictly OUTSIDE epic_lock.
+    try:
+        import cns_mcp_http as _cns_mcp_http_chk  # noqa: PLC0415
+
+        _rev_chk_fn = getattr(_cns_mcp_http_chk, "revoke_cloud_worker_tokens_for_card", None)
+        if callable(_rev_chk_fn):
+            _chk_repo_root = target_epic.repo_root or find_repo_root(target_epic.root) or target_epic.root
+            _chk_cards, _ = load_cards(target_epic)
+            for _cid, _cobj in _chk_cards.items():
+                if not _cobj.error and _cobj.status in ("done", "deferred", "dropped", "moved"):
+                    _rev_chk_fn(_chk_repo_root, target_epic.name, _cid, reason=f"checkpoint:{_cobj.status}")
+    except Exception:  # noqa: BLE001
+        pass
+
     # Fast cross-epic stale-evidence & claim binding scan runs strictly OUTSIDE epic_lock.
     try:
         repo_root = find_repo_root(target_epic.root)
@@ -22195,6 +22219,7 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     cl.add_argument("--lane", default=None, help="restrict precedence comparison to this lane")
     cl.add_argument("--stream", default=None, help="restrict precedence comparison to this stream")
     cl.add_argument("--force", action="store_true", help="override awaiting: shield on cards waiting for human input")
+    cl.add_argument("--remote-lease", dest="remote_lease", action="store_true", help="opt-in: acquire remote Git CAS lease before local claim (also active when leases.auto_acquire_on_claim: true)")
     cl.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
     rl = sub.add_parser("release", parents=[common], help="atomically release a claimed card (sets status and clears active agent)")
@@ -22215,6 +22240,7 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     rl.add_argument("--override-reason", dest="override_reason", default=None, help="mandatory non-empty audit reason when passing --override-skeptic")
     rl.add_argument("--skip-cross-model", dest="skip_cross_model", action="store_true", help="bypass repo-level skeptic.require_different_model_family (denied if locked by Master Policy)")
     rl.add_argument("--followon", dest="followons", action="append", default=[], help="record structured follow-on item(s) into .cns-board/followons.json (repeatable; optional explicit:/implied:/bug:/decision: prefix)")
+    rl.add_argument("--remote-lease", dest="remote_lease", action="store_true", help="opt-in: release matching remote Git CAS lease after releasing card (also active when leases.auto_acquire_on_claim: true)")
     rl.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
     ib = sub.add_parser("inbox", help="list, append, approve, resolve, or acknowledge Owner Inbox directives (_eos/OWNER_INBOX.md)")
@@ -22572,6 +22598,9 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     b.add_argument("--no-recall", dest="no_recall", action="store_true", help="omit the automatic Related Memory recall footer")
     b.add_argument("--no-repo-map", dest="no_repo_map", action="store_true", help="omit automatic docs/REPO_MAP.md reference excerpt")
     b.add_argument("--include-user-homes", dest="include_user_homes", action="store_true", default=None, help="opt-in include personal ~/.gemini/~/.claude skills in methodology recommendations")
+    b.add_argument("--cloud", action="store_true", help="emit a PRIV-06-safe cloud worker brief (via cns_cloud_brief.build_cloud_brief)")
+    b.add_argument("--provider", default="generic", help="target cloud provider for --cloud brief (default: generic)")
+    b.add_argument("--acquire-lease", dest="acquire_lease", action="store_true", help="opt-in: acquire remote Git CAS lease pre-dispatch when emitting --cloud brief")
 
     i = sub.add_parser("inventory", parents=[common], help="write _eos/migration/SOURCE_INVENTORY.json")
     i.add_argument("--sources", nargs="+", required=True)
@@ -22909,6 +22938,49 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
         help="target MCP client format (default: generic)",
     )
     mcp_cfg.add_argument("--agent", default="cos-agent", help="agent identifier used for MCP writes/claims (default: cos-agent)")
+
+    mcp_tok = mcp_sub.add_parser("token", help="create, list, or revoke scoped HTTP MCP bearer tokens (including cloud_worker TTL tokens)")
+    mcp_tok_sub = mcp_tok.add_subparsers(dest="mcp_token_cmd", required=True)
+    mcp_tok_create = mcp_tok_sub.add_parser("create", help="create a scoped HTTP MCP bearer token")
+    mcp_tok_create.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+    mcp_tok_create.add_argument("--label", default="cloud-worker", help="human-readable token label (default: cloud-worker)")
+    mcp_tok_create.add_argument(
+        "--profile",
+        default="cloud_worker",
+        choices=tuple(dict.fromkeys((*getattr(cns_config, "VALID_MCP_PROFILES", ("readonly", "owner_readonly", "inbox_only", "core", "cos", "full")), "cloud_worker"))),
+        help="token MCP profile (default: cloud_worker)",
+    )
+    mcp_tok_create.add_argument("--ttl", default="4h", help="token TTL duration (e.g. 4h, 30m, 1d, or seconds; default: 4h)")
+    mcp_tok_create.add_argument("--scopes", default="public", help="comma-separated allowed scopes (default: public; local_private forbidden on cloud_worker)")
+    mcp_tok_create.add_argument("--bind-epic", dest="bind_epic", default=None, help="bind token to a canonical epic ID")
+    mcp_tok_create.add_argument("--bind-card", dest="bind_card", default=None, help="bind token to a canonical card ID (requires --bind-epic)")
+    mcp_tok_create.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    mcp_tok_list = mcp_tok_sub.add_parser("list", help="list HTTP MCP token metadata (never prints raw tokens)")
+    mcp_tok_list.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+    mcp_tok_list.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    mcp_tok_rev = mcp_tok_sub.add_parser("revoke", help="revoke an HTTP MCP bearer token by label")
+    mcp_tok_rev.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+    mcp_tok_rev.add_argument("--label", required=True, help="token label to revoke")
+    mcp_tok_rev.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+
+    cld = sub.add_parser("cloud", help="generate, inspect, or verify vendor-neutral cloud agent adapters (7 providers)")
+    cld_sub = cld.add_subparsers(dest="cloud_cmd", required=True)
+    cld_init = cld_sub.add_parser("init", help="initialize, preview, or remove cloud agent bootstrap adapters")
+    cld_init.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+    cld_init.add_argument("--providers", default="all", help="comma-separated providers (antigravity,claude,codex,cursor,copilot,devin,openhands) or 'all'")
+    cld_init.add_argument("--mode", default="auto", choices=("auto", "mode_a", "mode_b"), help="cloud execution mode (default: auto)")
+    cld_init.add_argument("--mcp-url", dest="mcp_url", default="", help="explicit https:// remote MCP URL for Mode B")
+    cld_init.add_argument("--write-repo-mcp", dest="write_repo_mcp", action="store_true", help="opt-in: write env-var-only repo MCP configs (requires --mcp-url https://...)")
+    cld_init.add_argument("--dry-run", dest="dry_run", action="store_true", help="preview changes without writing files")
+    cld_init.add_argument("--remove", action="store_true", help="reversibly remove managed cloud adapter files and markers")
+    cld_init.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    cld_st = cld_sub.add_parser("status", help="show configured cloud adapters and Mode A/B readiness")
+    cld_st.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+    cld_st.add_argument("--include-stale", dest="include_stale", action="store_true", help="include local cns/cloud/* branch inspection")
+    cld_st.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    cld_vf = cld_sub.add_parser("verify", help="verify cloud scripts, workflows, and MCP configs for safety and POSIX compliance")
+    cld_vf.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+    cld_vf.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
     fac = sub.add_parser("factory", help="export, plan, or atomically apply declarative cns_factory.yaml into eos/cns_repo_config.yaml")
     fac_sub = fac.add_subparsers(dest="factory_cmd", required=True)
@@ -23255,6 +23327,7 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     chk_pr.add_argument("--scopes", default=None, help="optional comma-separated cleared scopes (e.g. public,repo_private)")
     chk_pr.add_argument("--allow-incomplete-scopes", dest="allow_incomplete_scopes", action="store_true", help="allow exit 0 when locked boundary closure is crossed (never overrides FAIL/ERROR)")
     chk_pr.add_argument("--include-locked-artifact-count", dest="include_locked_artifact_count", action="store_true", help="local admin/debug opt-in to emit locked_skipped_artifacts integer in Coverage")
+    chk_pr.add_argument("--verify-remote-lease", dest="verify_remote_lease", action="store_true", help="verify active remote Git CAS lease fencing_token against card claim_intent_token")
     chk_pr.add_argument("--json-out", dest="json_out", type=Path, default=None, help="write full JSON proof packet to path")
 
     wt_p = sub.add_parser("worktree", help="manage isolated git worktrees, IDE auto-bind, release checks, and safe GC")
@@ -23398,7 +23471,7 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     bo_run.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
     sim_p = sub.add_parser("sim-lab", help="run the $0 real-process Sim-Lab scenarios or emit a portable CI template")
-    sim_p.add_argument("--suite", default="core", choices=("core", "extended", "all", "multi_silo"), help="scenario suite: core (7 scenarios), extended/all (13 scenarios), or multi_silo (1 scenario)")
+    sim_p.add_argument("--suite", default="core", choices=("core", "extended", "all", "multi_silo", "cloud"), help="scenario suite: core (7 scenarios), extended/all, multi_silo, or cloud")
     sim_p.add_argument("--emit-template", dest="emit_template", type=Path, default=None, help="write a portable $0 Sim-Lab template into <dir>")
     sim_p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
@@ -25569,6 +25642,151 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 print(json.dumps(cfg, indent=2))
                 return 0
+            if args.mcp_cmd == "token":
+                try:
+                    import cns_mcp_http as _eos_mcp_http  # noqa: PLC0415
+                except ImportError as exc:
+                    raise CnsError(f"cns_mcp_http module unavailable: {exc}") from exc
+
+                def _parse_ttl_seconds(raw_ttl: str) -> int:
+                    s = str(raw_ttl or "4h").strip().lower()
+                    if s.endswith("h"):
+                        return int(float(s[:-1]) * 3600)
+                    if s.endswith("m"):
+                        return int(float(s[:-1]) * 60)
+                    if s.endswith("d"):
+                        return int(float(s[:-1]) * 86400)
+                    if s.endswith("s"):
+                        return int(float(s[:-1]))
+                    return int(s)
+
+                if args.mcp_token_cmd == "create":
+                    tok_fn = getattr(_eos_mcp_http, "ensure_mcp_http_token", None)
+                    if not callable(tok_fn):
+                        raise CnsError("cns_mcp_http.ensure_mcp_http_token is unavailable in this build.")
+                    scopes_list = [p.strip() for p in str(args.scopes or "public").split(",") if p.strip()]
+                    sig_params = inspect.signature(tok_fn).parameters
+                    tok_kwargs: dict[str, Any] = {
+                        "label": args.label,
+                        "profile": args.profile,
+                        "allowed_scopes": scopes_list,
+                    }
+                    if "ttl_seconds" in sig_params:
+                        tok_kwargs["ttl_seconds"] = _parse_ttl_seconds(args.ttl)
+                    elif args.profile == "cloud_worker":
+                        raise CnsError(
+                            "cloud_worker TTL tokens require cns_mcp_http.ensure_mcp_http_token(ttl_seconds=...) (merge S1-01 first)."
+                        )
+                    if args.bind_epic is not None:
+                        if "bind_epic" in sig_params:
+                            tok_kwargs["bind_epic"] = args.bind_epic
+                        else:
+                            raise CnsError("--bind-epic requires updated cns_mcp_http (merge S1-01 first).")
+                    if args.bind_card is not None:
+                        if "bind_card" in sig_params:
+                            tok_kwargs["bind_card"] = args.bind_card
+                        else:
+                            raise CnsError("--bind-card requires updated cns_mcp_http (merge S1-01 first).")
+                    if "rotate" in sig_params:
+                        tok_kwargs["rotate"] = True
+                    res_tok = tok_fn(repo_root, **tok_kwargs)
+                    if args.as_json:
+                        print(json.dumps(res_tok, indent=2))
+                    else:
+                        if isinstance(res_tok, dict):
+                            print(f"token created: label={res_tok.get('label', args.label)} profile={res_tok.get('profile', args.profile)}")
+                            if res_tok.get("expires_at"):
+                                print(f"expires_at: {res_tok['expires_at']}")
+                            if res_tok.get("token"):
+                                print(f"token: {res_tok['token']}")
+                        else:
+                            print(str(res_tok))
+                    return 0
+                if args.mcp_token_cmd == "list":
+                    list_fn = getattr(_eos_mcp_http, "list_mcp_http_tokens", None)
+                    if not callable(list_fn):
+                        raise CnsError("cns_mcp_http.list_mcp_http_tokens is unavailable in this build (merge S1-01 first).")
+                    rows = list_fn(repo_root)
+                    if args.as_json:
+                        print(json.dumps(rows, indent=2))
+                    else:
+                        if not rows:
+                            print("no HTTP MCP tokens found")
+                        else:
+                            for row in rows:
+                                if isinstance(row, dict):
+                                    print(
+                                        f"{row.get('label', '?')}  profile={row.get('profile', '?')}  "
+                                        f"expires_at={row.get('expires_at', '-')}  revoked={row.get('revoked', False)}"
+                                    )
+                    return 0
+                if args.mcp_token_cmd == "revoke":
+                    rev_fn = getattr(_eos_mcp_http, "revoke_mcp_http_token", None)
+                    if not callable(rev_fn):
+                        raise CnsError("cns_mcp_http.revoke_mcp_http_token is unavailable in this build.")
+                    res_rev = rev_fn(repo_root, label=args.label)
+                    if args.as_json:
+                        print(json.dumps(res_rev, indent=2))
+                    else:
+                        print(f"revoked token label={args.label}")
+                    return 0
+                return 2
+            return 2
+        if args.cmd == "cloud":
+            try:
+                import cns_cloud as _cns_cloud  # noqa: PLC0415
+            except ImportError as exc:
+                raise CnsError(f"cns_cloud module unavailable: {exc}") from exc
+            repo_root = _resolve_cli_repo_root(getattr(args, "repo", None))
+            try:
+                if args.cloud_cmd == "init":
+                    cld_res = _cns_cloud.init_cloud_adapters(
+                        repo_root,
+                        providers=args.providers,
+                        mode=args.mode,
+                        mcp_url=args.mcp_url,
+                        write_repo_mcp=bool(args.write_repo_mcp),
+                        dry_run=bool(args.dry_run),
+                        remove=bool(args.remove),
+                    )
+                    if args.as_json:
+                        print(json.dumps(cld_res, indent=2))
+                    else:
+                        verb = "dry-run" if args.dry_run else ("removed" if args.remove else "configured")
+                        print(f"cloud init ({verb}): providers={','.join(cld_res['providers'])} mode={cld_res['mode']}")
+                        for act in cld_res["actions"]:
+                            print(f"  {act['action']}: {act['path']}")
+                        if cld_res.get("untracked_mcp_snippets"):
+                            print(f"  untracked MCP snippets available for: {', '.join(cld_res['untracked_mcp_snippets'].keys())} (use --json to print)")
+                    return 0
+                if args.cloud_cmd == "status":
+                    st_res = _cns_cloud.get_cloud_status(
+                        repo_root,
+                        include_stale=bool(args.include_stale),
+                    )
+                    if args.as_json:
+                        print(json.dumps(st_res, indent=2))
+                    else:
+                        print(f"cloud status: mode_a_ready={st_res['mode_a_ready']} mode_b_default={st_res['mode_b_default']}")
+                        print(f"  setup: {st_res['setup_command']} (vendored={st_res['uses_vendored_setup']})")
+                        print(f"  configured providers: {', '.join(st_res['configured_providers']) or 'none'}")
+                        if st_res["repo_mcp_configs"]:
+                            print(f"  repo MCP configs: {', '.join(st_res['repo_mcp_configs'])}")
+                    return 0
+                if args.cloud_cmd == "verify":
+                    vf_res = _cns_cloud.verify_cloud_config(repo_root)
+                    if args.as_json:
+                        print(json.dumps(vf_res, indent=2))
+                    else:
+                        state_lbl = "PASS" if vf_res["ok"] else "FAIL"
+                        print(f"cloud verify: {state_lbl} ({len(vf_res['checked_files'])} file(s) checked)")
+                        for err in vf_res["errors"]:
+                            print(f"  ERROR: {err}")
+                        for warn in vf_res["warnings"]:
+                            print(f"  WARN: {warn}")
+                    return 0 if vf_res["ok"] else 1
+            except _cns_cloud.CloudConfigError as exc:
+                raise CnsError(str(exc)) from exc
             return 2
         if args.cmd == "device":
             repo_root = _resolve_cli_repo_root(getattr(args, "repo", None))
@@ -25637,26 +25855,31 @@ def main(argv: list[str] | None = None) -> int:
                     requested_scopes=str(raw_chk_scopes),
                     repo_root=eff_repo,
                 )
-            res = _eos_proof.run_pr_proof_check(
-                eff_repo,
-                epic_path=getattr(args, "epic", None),
-                card_ids=card_ids,
-                pr_meta_file=getattr(args, "pr_meta_file", None),
-                auto_discover=bool(getattr(args, "auto_discover", False)),
-                diff_file=getattr(args, "diff_file", None),
-                diff_text=diff_text,
-                base=getattr(args, "base", None),
-                head=getattr(args, "head", None),
-                strict=bool(getattr(args, "strict", False)),
-                strict_scope=True if getattr(args, "strict_scope", False) else None,
-                require_cross_model=True if getattr(args, "require_cross_model", False) else None,
-                require_signed_commits=True if getattr(args, "require_signed_commits", False) else None,
-                strict_test_weakening=True if getattr(args, "fail_on_test_weakening", False) else None,
-                include_usage=bool(getattr(args, "include_usage", False)),
-                viewer=chk_viewer,
-                allow_incomplete_scopes=bool(getattr(args, "allow_incomplete_scopes", False)),
-                include_locked_artifact_count=bool(getattr(args, "include_locked_artifact_count", False)),
-            )
+            chk_proof_kwargs: dict[str, Any] = {
+                "epic_path": getattr(args, "epic", None),
+                "card_ids": card_ids,
+                "pr_meta_file": getattr(args, "pr_meta_file", None),
+                "auto_discover": bool(getattr(args, "auto_discover", False)),
+                "diff_file": getattr(args, "diff_file", None),
+                "diff_text": diff_text,
+                "base": getattr(args, "base", None),
+                "head": getattr(args, "head", None),
+                "strict": bool(getattr(args, "strict", False)),
+                "strict_scope": True if getattr(args, "strict_scope", False) else None,
+                "require_cross_model": True if getattr(args, "require_cross_model", False) else None,
+                "require_signed_commits": True if getattr(args, "require_signed_commits", False) else None,
+                "strict_test_weakening": True if getattr(args, "fail_on_test_weakening", False) else None,
+                "include_usage": bool(getattr(args, "include_usage", False)),
+                "viewer": chk_viewer,
+                "allow_incomplete_scopes": bool(getattr(args, "allow_incomplete_scopes", False)),
+                "include_locked_artifact_count": bool(getattr(args, "include_locked_artifact_count", False)),
+            }
+            if getattr(args, "verify_remote_lease", False):
+                if "verify_remote_lease" in inspect.signature(_eos_proof.run_pr_proof_check).parameters:
+                    chk_proof_kwargs["verify_remote_lease"] = True
+                else:
+                    raise CnsError("--verify-remote-lease requires updated cns_proof.run_pr_proof_check (merge S1-04 first).")
+            res = _eos_proof.run_pr_proof_check(eff_repo, **chk_proof_kwargs)
             if getattr(args, "json_out", None) is not None:
                 out_p = Path(args.json_out).expanduser().resolve()
                 out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -30983,33 +31206,75 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "claim":
             claim_warnings: list[str] = []
             claim_overlaps: list[dict[str, Any]] = []
-            path = claim_card(
-                epic,
-                args.id,
-                agent=args.agent,
-                note=args.note,
-                worktree=args.worktree,
-                branch=args.branch,
-                session_tool=args.session_tool,
-                session_id=args.session_id,
-                chat_title=args.chat_title,
-                model_family=getattr(args, "model_family", None),
-                owns_paths=args.owns_paths or None,
-                strict_paths=args.strict_paths,
-                allow_overlap=args.allow_overlap,
-                override_capacity=args.override_capacity,
-                override_quota=args.override_quota,
-                accept_remote_card=args.accept_remote_card,
-                expected_queue_rev=args.expected_queue_rev,
-                ack_precedence=args.ack_precedence,
-                expected_claim_epoch=args.expected_claim_epoch,
-                owner_pid=args.owner_pid,
-                lane=args.lane,
-                stream=args.stream,
-                force=bool(getattr(args, "force", False)),
-                warnings_out=claim_warnings,
-                overlaps_out=claim_overlaps,
-            )
+            _claim_repo_root = shared_epic.repo_root or shared_epic.root
+            _want_remote_lease = bool(getattr(args, "remote_lease", False))
+            if not _want_remote_lease:
+                try:
+                    _rcfg_cl = cns_config.load_repo_config(repo_root=_claim_repo_root)
+                    _want_remote_lease = bool(
+                        isinstance(_rcfg_cl.get("leases"), dict)
+                        and _rcfg_cl["leases"].get("auto_acquire_on_claim") is True
+                    )
+                except Exception:  # noqa: BLE001
+                    _want_remote_lease = False
+            _acquired_lease: dict[str, Any] | None = None
+            if _want_remote_lease:
+                import cns_remote_leases as _cns_rl_cl  # noqa: PLC0415
+
+                try:
+                    _acquired_lease = _cns_rl_cl.acquire_remote_lease(
+                        _claim_repo_root,
+                        epic.name,
+                        args.id,
+                        holder=args.agent,
+                        remote_enabled=True if getattr(args, "remote_lease", False) else None,
+                    )
+                except _cns_rl_cl.RemoteLeaseError as exc:
+                    raise CnsError(f"Remote CAS lease acquisition failed for {args.id}: {exc}") from exc
+            try:
+                path = claim_card(
+                    epic,
+                    args.id,
+                    agent=args.agent,
+                    note=args.note,
+                    worktree=args.worktree,
+                    branch=args.branch,
+                    session_tool=args.session_tool,
+                    session_id=args.session_id,
+                    chat_title=args.chat_title,
+                    model_family=getattr(args, "model_family", None),
+                    owns_paths=args.owns_paths or None,
+                    strict_paths=args.strict_paths,
+                    allow_overlap=args.allow_overlap,
+                    override_capacity=args.override_capacity,
+                    override_quota=args.override_quota,
+                    accept_remote_card=args.accept_remote_card,
+                    expected_queue_rev=args.expected_queue_rev,
+                    ack_precedence=args.ack_precedence,
+                    expected_claim_epoch=args.expected_claim_epoch,
+                    owner_pid=args.owner_pid,
+                    lane=args.lane,
+                    stream=args.stream,
+                    force=bool(getattr(args, "force", False)),
+                    warnings_out=claim_warnings,
+                    overlaps_out=claim_overlaps,
+                )
+            except Exception:
+                if _acquired_lease and _acquired_lease.get("fencing_token"):
+                    try:
+                        import cns_remote_leases as _cns_rl_rb  # noqa: PLC0415
+
+                        _cns_rl_rb.release_remote_lease(
+                            _claim_repo_root,
+                            epic.name,
+                            args.id,
+                            holder=args.agent,
+                            fencing_token=int(_acquired_lease["fencing_token"]),
+                            remote_enabled=True if getattr(args, "remote_lease", False) else None,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise
             if getattr(args, "as_json", False):
                 c_obj = parse_card(path)
                 payload = {
@@ -31119,6 +31384,40 @@ def main(argv: list[str] | None = None) -> int:
                 skip_cross_model=bool(getattr(args, "skip_cross_model", False)),
                 session_id=args.session_id,
             )
+            _rel_repo_root = shared_epic.repo_root or shared_epic.root
+            _want_rl_rel = bool(getattr(args, "remote_lease", False))
+            if not _want_rl_rel:
+                try:
+                    _rcfg_rl = cns_config.load_repo_config(repo_root=_rel_repo_root)
+                    _want_rl_rel = bool(
+                        isinstance(_rcfg_rl.get("leases"), dict)
+                        and _rcfg_rl["leases"].get("auto_acquire_on_claim") is True
+                    )
+                except Exception:  # noqa: BLE001
+                    _want_rl_rel = False
+            if _want_rl_rel:
+                try:
+                    import cns_remote_leases as _cns_rl_rel  # noqa: PLC0415
+
+                    _insp = _cns_rl_rel.inspect_remote_lease(
+                        _rel_repo_root,
+                        epic.name,
+                        args.id,
+                        remote_enabled=True if getattr(args, "remote_lease", False) else None,
+                    )
+                    _rec = _insp.get("lease") if isinstance(_insp, dict) else None
+                    if isinstance(_rec, dict) and _rec.get("fencing_token") and _rec.get("holder"):
+                        _rel_holder = str(args.agent or _rec["holder"])
+                        _cns_rl_rel.release_remote_lease(
+                            _rel_repo_root,
+                            epic.name,
+                            args.id,
+                            holder=_rel_holder,
+                            fencing_token=int(_rec["fencing_token"]),
+                            remote_enabled=True if getattr(args, "remote_lease", False) else None,
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
             harvested_followons: list[dict[str, Any]] = []
             raw_followons = list(getattr(args, "followons", None) or [])
             if raw_followons:
@@ -31571,13 +31870,30 @@ def main(argv: list[str] | None = None) -> int:
             print(format_ledger_table(matched))
             return 0
         if args.cmd == "brief":
-            text = build_brief(
-                epic,
-                args.id,
-                no_recall=bool(getattr(args, "no_recall", False)),
-                no_repo_map=bool(getattr(args, "no_repo_map", False)),
-                include_user_homes=getattr(args, "include_user_homes", None),
-            )
+            if getattr(args, "cloud", False):
+                try:
+                    import cns_cloud_brief as _cns_cb  # noqa: PLC0415
+                except ImportError as exc:
+                    raise CnsError(f"cns_cloud_brief module unavailable (merge S1-03 first): {exc}") from exc
+                _cb_fn = getattr(_cns_cb, "build_cloud_brief", None)
+                if not callable(_cb_fn):
+                    raise CnsError("cns_cloud_brief.build_cloud_brief is unavailable in this build.")
+                _cb_kwargs: dict[str, Any] = {}
+                _cb_sig = inspect.signature(_cb_fn).parameters
+                if "provider" in _cb_sig:
+                    _cb_kwargs["provider"] = getattr(args, "provider", "generic")
+                if "acquire_lease" in _cb_sig:
+                    _cb_kwargs["acquire_lease"] = bool(getattr(args, "acquire_lease", False))
+                _cb_res = _cb_fn(epic, args.id, **_cb_kwargs)
+                text = _cb_res["brief"] if isinstance(_cb_res, dict) and "brief" in _cb_res else str(_cb_res)
+            else:
+                text = build_brief(
+                    epic,
+                    args.id,
+                    no_recall=bool(getattr(args, "no_recall", False)),
+                    no_repo_map=bool(getattr(args, "no_repo_map", False)),
+                    include_user_homes=getattr(args, "include_user_homes", None),
+                )
             if args.out:
                 atomic_write_text(Path(args.out), text, encoding="utf-8")
                 print(f"wrote {args.out}")
