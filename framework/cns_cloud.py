@@ -118,7 +118,7 @@ _MANAGED_RULE_BODY = """## SwarmCNS Cloud Worker Protocol
 - **Card-only PR mode:** Commit only the card's `owns_paths`, its card file under `_cns/work/<CARD_ID>.md`, and `<epic>/evidence/verify-<CARD_ID>.log`. Do **not** run `cns state`, `cns render`, or `cns checkpoint` inside cloud branches — the coordinator updates shared state post-merge.
 - **PR title & commits:** Prefix PR titles and commit subjects with `[<EPIC_ID>/<CARD_ID>]`.
 - **Bootstrap:** Run `sh ./.cns-cloud/cloud_setup.sh` (or `sh ./cns/cns_templates/cloud/cloud_setup.sh` when vendored).
-- **Zero secrets & privacy:** Never commit tokens, `.cns-local/`, or `local_private` paths. Mode B HTTP MCP uses runtime `$CNS_MCP_URL` / `$CNS_MCP_TOKEN` only.
+- **Zero secrets & privacy:** Never commit credentials, machine-local private streams, or untracked local state. Mode B HTTP MCP uses runtime `$CNS_MCP_URL` / `$CNS_MCP_TOKEN` only.
 - **Cross-model sign-off:** When `require_cross_model: true`, commit code + `cns verify` receipt keeping `status: in_progress` and open a Draft PR for an independent auditor."""
 
 

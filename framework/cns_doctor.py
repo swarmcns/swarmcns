@@ -5456,10 +5456,14 @@ def _scan_cloud_mcp_configs_doc24(
                 }
             )
 
-        # 3. Non-TLS http:// URLs (error for remote hosts, warning for localhost/127.0.0.1/::1)
+        # 3. Non-TLS http:// URLs (error for remote hosts, warning for loopback/host.docker.internal)
         remote_http: list[str] = []
         loopback_http: list[str] = []
         for m in _DOC24_HTTP_URL_RE.finditer(raw):
+            # Ignore POSIX shell `case` glob matchers (e.g. `http://127.0.0.1:*` / `http://localhost/*`).
+            tail = raw[m.end() : m.end() + 2]
+            if tail.startswith("*") or tail.startswith("/*"):
+                continue
             hostport = str(m.group(1) or "").strip().lower()
             if hostport.startswith("["):
                 host = hostport.split("]", 1)[0].lstrip("[")
@@ -5467,7 +5471,7 @@ def _scan_cloud_mcp_configs_doc24(
                 host = hostport.split(":", 1)[0]
             if not host or host in _DOC24_IGNORED_HTTP_HOSTS:
                 continue
-            if host in ("localhost", "127.0.0.1", "::1"):
+            if host in ("localhost", "127.0.0.1", "::1", "host.docker.internal"):
                 if host not in loopback_http:
                     loopback_http.append(host)
             elif host not in remote_http:
