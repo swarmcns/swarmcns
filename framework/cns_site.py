@@ -123,7 +123,193 @@ try:
     import cns_service
 except ImportError:  # pragma: no cover
     cns_service = None  # type: ignore[assignment]
+try:
+    import cns_cloud
+except ImportError:  # pragma: no cover
+    cns_cloud = None  # type: ignore[assignment]
+try:
+    import cns_cloud_brief
+except ImportError:  # pragma: no cover
+    cns_cloud_brief = None  # type: ignore[assignment]
+try:
+    import cns_mcp_http
+except ImportError:  # pragma: no cover
+    cns_mcp_http = None  # type: ignore[assignment]
+try:
+    import cns_doctor
+except ImportError:  # pragma: no cover
+    cns_doctor = None  # type: ignore[assignment]
 import streams
+
+_CLOUD_TOKEN_METADATA_FIELDS: tuple[str, ...] = (
+    "label",
+    "profile",
+    "fingerprint",
+    "allowed_scopes",
+    "created_at",
+    "rotated_at",
+    "revoked",
+    "revoked_at",
+    "revoked_reason",
+    "ttl_seconds",
+    "expires_at",
+    "expired",
+    "repo_matched",
+    "bind_epic",
+    "bind_card",
+)
+_CLOUD_MINT_CMD_TEMPLATE = (
+    "cns mcp token create --profile cloud_worker --ttl 4h "
+    "--scopes public --bind-epic <EPIC> --bind-card <CARD>"
+)
+
+
+def _sanitize_cloud_token_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a strict metadata-only allowlisted cloud_worker token row (zero secrets or SHA-256)."""
+    clean: dict[str, Any] = {}
+    for key in _CLOUD_TOKEN_METADATA_FIELDS:
+        val = row.get(key)
+        if key == "allowed_scopes":
+            clean[key] = [str(s) for s in val] if isinstance(val, (list, tuple)) else []
+        elif key in ("revoked", "expired", "repo_matched"):
+            clean[key] = bool(val)
+        elif key in ("label", "profile", "fingerprint"):
+            clean[key] = str(val or "")
+        else:
+            clean[key] = val
+    return clean
+
+
+def _list_cloud_worker_token_rows(repo_root: Path) -> tuple[bool, list[dict[str, Any]], str | None]:
+    """Return ``(store_valid, metadata_only_cloud_worker_rows, error_reason)``."""
+    if cns_mcp_http is None:
+        return False, [], "mcp_http_module_unavailable"
+    try:
+        listing = cns_mcp_http.list_mcp_http_tokens(repo_root)
+    except Exception as exc:  # noqa: BLE001
+        return False, [], f"token_list_error: {cns_secret_patterns.redact_secrets(str(exc))}"
+    raw_tokens = listing.get("tokens") if isinstance(listing, Mapping) else []
+    rows = [
+        _sanitize_cloud_token_row(rec)
+        for rec in (raw_tokens or [])
+        if isinstance(rec, Mapping) and str(rec.get("profile") or "") == "cloud_worker"
+    ]
+    reason = str(listing.get("reason") or "") or None if isinstance(listing, Mapping) else None
+    return bool(listing.get("token_store_valid", False)) if isinstance(listing, Mapping) else False, rows, reason
+
+
+def _collect_cloud_status_payload(repo_root: Path, *, repo_id: str) -> dict[str, Any]:
+    """Build metadata-only ``GET /api/cloud/status`` response payload."""
+    cloud_info: dict[str, Any]
+    if cns_cloud is None:
+        cloud_info = {
+            "ok": False,
+            "error": "cloud_module_unavailable",
+            "setup_command": "",
+            "uses_vendored_setup": False,
+            "mode_a_ready": False,
+            "mode_b_default": "runtime_home_0600",
+            "repo_mcp_configs": [],
+            "providers": {},
+            "configured_providers": [],
+        }
+    else:
+        try:
+            raw_status = cns_cloud.get_cloud_status(repo_root)
+            cloud_info = {
+                "ok": bool(raw_status.get("ok", True)),
+                "setup_command": str(raw_status.get("setup_command") or ""),
+                "uses_vendored_setup": bool(raw_status.get("uses_vendored_setup", False)),
+                "mode_a_ready": bool(raw_status.get("mode_a_ready", False)),
+                "mode_b_default": str(raw_status.get("mode_b_default") or "runtime_home_0600"),
+                "repo_mcp_configs": [str(p) for p in (raw_status.get("repo_mcp_configs") or [])],
+                "providers": dict(raw_status.get("providers") or {}),
+                "configured_providers": [str(p) for p in (raw_status.get("configured_providers") or [])],
+            }
+        except Exception as exc:  # noqa: BLE001
+            cloud_info = {
+                "ok": False,
+                "error": cns_secret_patterns.redact_secrets(str(exc)),
+                "setup_command": "",
+                "uses_vendored_setup": False,
+                "mode_a_ready": False,
+                "mode_b_default": "runtime_home_0600",
+                "repo_mcp_configs": [],
+                "providers": {},
+                "configured_providers": [],
+            }
+
+    doc24_summary: dict[str, Any] = {
+        "available": False,
+        "status": "unavailable",
+        "files_scanned": 0,
+        "flagged_files": 0,
+        "paths_checked": 0,
+        "findings": [],
+    }
+    if cns_doctor is not None:
+        scan_fn = getattr(cns_doctor, "_scan_cloud_mcp_configs_doc24", None)
+        if callable(scan_fn):
+            try:
+                raw_findings, raw_meta = scan_fn(repo_root, include_global=False)
+                safe_findings = [
+                    {
+                        "code": str(f.get("code") or "DOC-24"),
+                        "severity": str(f.get("severity") or "warning"),
+                        "path": str(f.get("path") or ""),
+                        "summary": cns_secret_patterns.redact_secrets(str(f.get("summary") or "")),
+                    }
+                    for f in (raw_findings or [])
+                    if isinstance(f, Mapping)
+                ]
+                flagged = int((raw_meta or {}).get("flagged_files", len(safe_findings)))
+                doc24_summary = {
+                    "available": True,
+                    "status": "clean" if flagged == 0 else "issues",
+                    "files_scanned": int((raw_meta or {}).get("files_scanned", 0)),
+                    "flagged_files": flagged,
+                    "paths_checked": int((raw_meta or {}).get("paths_checked", 0)),
+                    "findings": safe_findings,
+                }
+            except Exception as exc:  # noqa: BLE001
+                doc24_summary = {
+                    "available": False,
+                    "status": "error",
+                    "error": cns_secret_patterns.redact_secrets(str(exc)),
+                    "files_scanned": 0,
+                    "flagged_files": 0,
+                    "paths_checked": 0,
+                    "findings": [],
+                }
+
+    store_valid, token_rows, token_reason = _list_cloud_worker_token_rows(repo_root)
+    active_count = sum(1 for r in token_rows if not r["revoked"] and not r["expired"])
+    revoked_count = sum(1 for r in token_rows if r["revoked"])
+    expired_count = sum(1 for r in token_rows if r["expired"] and not r["revoked"])
+
+    return {
+        "ok": True,
+        "repo_id": repo_id,
+        "setup_command": cloud_info["setup_command"],
+        "uses_vendored_setup": cloud_info["uses_vendored_setup"],
+        "mode_a_ready": cloud_info["mode_a_ready"],
+        "mode_b_default": cloud_info["mode_b_default"],
+        "mode_b_ready": bool(cns_mcp_http is not None and (active_count > 0 or bool(cloud_info["repo_mcp_configs"]))),
+        "repo_mcp_configs": cloud_info["repo_mcp_configs"],
+        "providers": cloud_info["providers"],
+        "configured_providers": cloud_info["configured_providers"],
+        "doc24": doc24_summary,
+        "tokens": token_rows,
+        "token_store_valid": store_valid,
+        "token_store_reason": token_reason,
+        "token_counts": {
+            "total": len(token_rows),
+            "active": active_count,
+            "expired": expired_count,
+            "revoked": revoked_count,
+        },
+        "mint_command_template": _CLOUD_MINT_CMD_TEMPLATE,
+    }
 
 
 def _load_eos_recall() -> Any | None:
@@ -2061,6 +2247,9 @@ def render_site_html(
         "upstream_status_api": f"{prefix}/upstream/status" if is_live else None,
         "upstream_check_api": f"{prefix}/upstream/check" if is_write else None,
         "upstream_ack_api": f"{prefix}/upstream/ack" if is_write else None,
+        "cloud_brief_api": f"{prefix}/card/cloud-brief" if is_live else None,
+        "cloud_status_api": f"{prefix}/cloud/status" if is_live else None,
+        "cloud_token_revoke_api": f"{prefix}/cloud/tokens/revoke" if is_write else None,
         "followons_api": f"{prefix}/followons" if is_live else None,
         "followons_add_api": f"{prefix}/followons/add" if is_write else None,
         "followons_resolve_api": f"{prefix}/followons/resolve" if is_write else None,
@@ -15046,6 +15235,154 @@ def create_live_server(
                 payload["viewer_clearance_hash"] = eff_viewer.viewer_clearance_hash
                 self._send_json(200, payload, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                 return
+            if route_path == "/api/card/cloud-brief":
+                req_repo = (qs.get("repo") or [""])[0].strip()
+                target_ctx = ctx
+                if req_repo and not repo_scoped:
+                    found_ctx = repo_registry.get(req_repo)
+                    if found_ctx is None:
+                        self._send_json(404, {"ok": False, "error": "unknown_repo", "repo_id": req_repo}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
+                        return
+                    target_ctx = found_ctx
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, req_excl = resolved
+                epic_id = (qs.get("epic") or qs.get("epic_id") or [""])[0].strip()
+                card_id = (qs.get("card") or qs.get("card_id") or [""])[0].strip()
+                provider = (qs.get("provider") or ["generic"])[0].strip().lower() or "generic"
+                if not epic_id or not card_id:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "missing_card_selector", "message": "Provide ?epic=<EPIC>&card=<ID>."},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
+                if any(ch in card_id for ch in ("/", "\\", "..", "\x00")) or any(ch in epic_id for ch in ("/", "\\", "..", "\x00")):
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "invalid_card_selector", "message": "Invalid epic or card selector."},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
+                priv_reason = _card_access_forbidden_reason(
+                    target_ctx, epic_id, card_id, exclude_private=req_excl, viewer=req_viewer
+                )
+                if priv_reason:
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "cloud_brief_private_card_blocked",
+                            "gate_decision": "deny_local_private_card",
+                            "message": priv_reason,
+                        },
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
+                if cns_cloud_brief is None:
+                    self._send_json(
+                        503,
+                        {"ok": False, "error": "cloud_brief_module_unavailable"},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
+                # Unconditionally refuse local_private cards even to a local owner tab (D-20261220-06).
+                uncond_priv_reason = _card_access_forbidden_reason(
+                    target_ctx, epic_id, card_id, exclude_private=True, viewer=None
+                )
+                gate_decision = cns_cloud_brief.evaluate_cloud_dispatch_gate(
+                    cloud_runner_opted_in=True,
+                    kill_or_pause_active=False,
+                    card_is_local_private=bool(uncond_priv_reason),
+                    scope_allowed_for_posture=True,
+                    priv06_and_secrets_clean=True,
+                    quarantine_and_approval_clear=True,
+                    budget_and_lease_ok=True,
+                )
+                if gate_decision != "allow_cloud_dispatch":
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "cloud_brief_private_card_blocked",
+                            "gate_decision": gate_decision,
+                            "message": uncond_priv_reason or "Private cards stay on your machine and cannot be sent to external cloud agents.",
+                        },
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
+                try:
+                    brief = cns_cloud_brief.build_cloud_brief(
+                        target_ctx.repo_root,
+                        card_id,
+                        epic=epic_id,
+                        provider=provider,
+                        acquire_lease=False,
+                    )
+                except cns_cloud_brief.CloudBriefPrivacyError as exc:
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "cloud_brief_private_card_blocked",
+                            "gate_decision": "deny_local_private_card",
+                            "message": cns_secret_patterns.redact_secrets(str(exc)),
+                        },
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
+                except cns_cloud_brief.CloudBriefError as exc:
+                    err_txt = str(exc)
+                    st = 404 if ("not found" in err_txt.lower() or "not readable" in err_txt.lower()) else 400
+                    self._send_json(
+                        st,
+                        {
+                            "ok": False,
+                            "error": "cloud_brief_unavailable",
+                            "message": cns_secret_patterns.redact_secrets(err_txt),
+                        },
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json(
+                        500,
+                        {
+                            "ok": False,
+                            "error": "cloud_brief_error",
+                            "message": cns_secret_patterns.redact_secrets(str(exc)),
+                        },
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
+                brief_out = dict(brief)
+                brief_out["gate_decision"] = gate_decision
+                self._send_json(200, brief_out, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
+                return
+            if route_path == "/api/cloud/status":
+                req_repo = (qs.get("repo") or [""])[0].strip()
+                target_ctx = ctx
+                if req_repo and not repo_scoped:
+                    found_ctx = repo_registry.get(req_repo)
+                    if found_ctx is None:
+                        self._send_json(404, {"ok": False, "error": "unknown_repo", "repo_id": req_repo}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
+                        return
+                    target_ctx = found_ctx
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                payload = _collect_cloud_status_payload(target_ctx.repo_root, repo_id=target_ctx.repo_id)
+                self._send_json(200, payload, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
+                return
             if route_path.startswith("/api/ext/"):
                 if self._try_dispatch_extension_route(ctx, "GET", route_path, qs=qs, head_only=head_only):
                     return
@@ -19356,6 +19693,101 @@ def create_live_server(
                         "summary": summary,
                         "snapshot": fresh_snap,
                     },
+                )
+                return
+            if route_path == "/api/cloud/tokens/revoke":
+                if not ctx.writable:
+                    self._send_readonly_error(ctx, "revoke cloud worker tokens")
+                    return
+                if not self._check_csrf(ctx):
+                    return
+                if cns_mcp_http is None:
+                    self._send_json(503, {"ok": False, "error": "mcp_http_module_unavailable"}, vary=_SCOPE_VARY_HEADERS)
+                    return
+                body = self._read_json_body()
+                if body is None:
+                    return
+                raw_label = str(body.get("label") or "").strip()
+                raw_fp = str(body.get("fingerprint") or "").strip()
+                if not raw_label and not raw_fp:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "missing_token_selector", "message": "Provide 'label' or 'fingerprint'."},
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
+                _store_valid, existing_rows, _store_reason = _list_cloud_worker_token_rows(ctx.repo_root)
+                target_label = raw_label
+                if not target_label and raw_fp:
+                    matched = [r for r in existing_rows if r.get("fingerprint") == raw_fp]
+                    if not matched:
+                        self._send_json(
+                            404,
+                            {"ok": False, "error": "token_not_found", "fingerprint": raw_fp},
+                            vary=_SCOPE_VARY_HEADERS,
+                        )
+                        return
+                    target_label = str(matched[0]["label"])
+                else:
+                    # Enforce cloud_worker scope so Dashboard Cloud Agents cannot revoke non-cloud tokens.
+                    listing = cns_mcp_http.list_mcp_http_tokens(ctx.repo_root)
+                    all_rows = listing.get("tokens") if isinstance(listing, Mapping) else []
+                    found_any = next(
+                        (r for r in (all_rows or []) if isinstance(r, Mapping) and str(r.get("label") or "") == target_label),
+                        None,
+                    )
+                    if found_any is None:
+                        self._send_json(
+                            404,
+                            {"ok": False, "error": "token_not_found", "label": target_label},
+                            vary=_SCOPE_VARY_HEADERS,
+                        )
+                        return
+                    if str(found_any.get("profile") or "") != "cloud_worker":
+                        self._send_json(
+                            403,
+                            {
+                                "ok": False,
+                                "error": "not_cloud_worker_token",
+                                "message": "Only cloud_worker tokens may be revoked from Cloud Agents settings.",
+                            },
+                            vary=_SCOPE_VARY_HEADERS,
+                        )
+                        return
+                try:
+                    rev_res = cns_mcp_http.revoke_mcp_http_token(ctx.repo_root, label=target_label)
+                except ValueError as exc:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "invalid_token_label", "message": str(exc)},
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
+                except PermissionError as exc:
+                    self._send_json(
+                        500,
+                        {"ok": False, "error": "token_store_error", "message": cns_secret_patterns.redact_secrets(str(exc))},
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
+                if not rev_res.get("ok"):
+                    self._send_json(
+                        404,
+                        {"ok": False, "error": str(rev_res.get("reason") or "token_not_found"), "label": target_label},
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
+                _sv_after, updated_rows, _sr_after = _list_cloud_worker_token_rows(ctx.repo_root)
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "revoked": True,
+                        "label": str(rev_res.get("label") or target_label),
+                        "fingerprint": str(rev_res.get("fingerprint") or ""),
+                        "tokens": updated_rows,
+                    },
+                    vary=_SCOPE_VARY_HEADERS,
                 )
                 return
 

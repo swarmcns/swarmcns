@@ -400,6 +400,9 @@
     upstreamWatchError: "",
     upstreamWatchChecking: false,
     upstreamWatchAckingId: "",
+    cloudStatusData: null,
+    cloudStatusError: "",
+    cloudStatusRevokingLabel: "",
     chatFabHidden: (() => {
       try {
         return localStorage.getItem("cns_chat_fab_hidden") === "1";
@@ -4464,6 +4467,15 @@
       ${it.item_kind === "card" ? `<button type="button" class="btn btn-sm" data-jump-dag="${esc(it.epic_id)}">${esc(t("inspector.btn_view_dag"))}</button>` : ""}
       ${RUNTIME.writable && it.item_kind === "card" && it.epic_id ? `<button type="button" class="btn btn-sm" data-report-bug-for="${esc(it.uid)}">${esc(t("inspector.btn_report_bug"))}</button>` : ""}
       ${RUNTIME.writable && RUNTIME.card_rewind_api && it.item_kind === "card" && (it.claimed || it.status === "in_progress" || it.status === "blocked") ? `<button type="button" class="btn btn-danger btn-sm" id="inspRewindBtn">⏪ ${esc(t("rewind.btn_rewind_card"))}</button>` : ""}
+      ${
+        it.item_kind === "card" && it.epic_id
+          ? it.private
+            ? `<button type="button" class="btn btn-sm" id="inspCopyCloudPromptBtn" disabled aria-disabled="true" title="${esc(t("inspector.cloud_brief_private_tooltip"))}">☁ ${esc(t("inspector.cloud_brief_copy_btn"))}</button>`
+            : !RUNTIME.cloud_brief_api
+            ? `<button type="button" class="btn btn-sm" id="inspCopyCloudPromptBtn" disabled aria-disabled="true" title="${esc(t("audit.live_server_required"))}">☁ ${esc(t("inspector.cloud_brief_copy_btn"))}</button>`
+            : `<button type="button" class="btn btn-sm" id="inspCopyCloudPromptBtn" data-cloud-epic="${esc(it.epic_id)}" data-cloud-card="${esc(it.id)}" aria-label="${esc(t("inspector.cloud_brief_copy_aria"))}">☁ ${esc(t("inspector.cloud_brief_copy_btn"))}</button>`
+          : ""
+      }
       <button type="button" class="btn btn-sm" data-copy-path="${esc(it.path)}">${esc(t("inspector.btn_copy_path"))}</button>
     </div>`;
 
@@ -4630,6 +4642,58 @@
         });
         if (document.getElementById("inspOverrideDoneBtn") === overrideDoneBtn) {
           overrideDoneBtn.disabled = false;
+        }
+      });
+    }
+    const copyCloudPromptBtn = document.getElementById("inspCopyCloudPromptBtn");
+    if (copyCloudPromptBtn && it.item_kind === "card" && !copyCloudPromptBtn.disabled) {
+      copyCloudPromptBtn.addEventListener("click", async () => {
+        if (it.private) {
+          showToast(t("inspector.cloud_brief_private_tooltip"), "warn");
+          return;
+        }
+        const briefApi = RUNTIME && RUNTIME.cloud_brief_api;
+        if (!briefApi) {
+          showToast(t("audit.live_server_required"), "warn");
+          return;
+        }
+        const origLabel = copyCloudPromptBtn.textContent;
+        copyCloudPromptBtn.disabled = true;
+        copyCloudPromptBtn.textContent = `☁ ${t("inspector.cloud_brief_loading")}`;
+        try {
+          const qs = `epic=${encodeURIComponent(String(it.epic_id || ""))}&card=${encodeURIComponent(String(it.id || ""))}&provider=generic`;
+          const sep = briefApi.includes("?") ? "&" : "?";
+          const res = await fetch(`${briefApi}${sep}${qs}`, { cache: "no-store" });
+          let data = {};
+          try {
+            data = await res.json();
+          } catch (_e) {}
+          if (!res.ok || !data || !data.prompt) {
+            const reason = String((data && (data.message || data.error)) || `HTTP ${res.status}`);
+            showToast(t("inspector.cloud_brief_copy_failed", { reason }), "error");
+            return;
+          }
+          if (typeof navigator !== "undefined" && navigator && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+            await navigator.clipboard.writeText(String(data.prompt));
+            copyCloudPromptBtn.textContent = `✓ ${t("inspector.cloud_brief_copied")}`;
+            showToast(t("inspector.cloud_brief_copy_success"), "ok");
+            setTimeout(() => {
+              if (document.getElementById("inspCopyCloudPromptBtn") === copyCloudPromptBtn) {
+                copyCloudPromptBtn.textContent = origLabel;
+              }
+            }, 1800);
+          } else {
+            showToast(t("embed.toast_clipboard_unavailable"), "warn");
+          }
+        } catch (err) {
+          showToast(t("inspector.cloud_brief_copy_failed", { reason: String((err && err.message) || err || "error") }), "error");
+        } finally {
+          if (document.getElementById("inspCopyCloudPromptBtn") === copyCloudPromptBtn) {
+            copyCloudPromptBtn.disabled = false;
+            if (copyCloudPromptBtn.textContent === `☁ ${t("inspector.cloud_brief_loading")}`) {
+              copyCloudPromptBtn.textContent = origLabel;
+            }
+          }
         }
       });
     }
@@ -6477,6 +6541,9 @@
     state.upstreamWatchError = "";
     state.upstreamWatchChecking = false;
     state.upstreamWatchAckingId = "";
+    state.cloudStatusData = null;
+    state.cloudStatusError = "";
+    state.cloudStatusRevokingLabel = "";
   }
 
   function navigateToRepo(slug) {
@@ -22407,6 +22474,317 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     hostEl.appendChild(card);
   }
 
+  async function fetchCloudStatus(opts) {
+    const options = opts || {};
+    const url = RUNTIME && RUNTIME.cloud_status_api;
+    if (!url) {
+      state.cloudStatusData = null;
+      state.cloudStatusError = "";
+      return null;
+    }
+    try {
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      state.cloudStatusData = data && typeof data === "object" ? data : null;
+      state.cloudStatusError = "";
+      return state.cloudStatusData;
+    } catch (_err) {
+      if (!options.silent) {
+        state.cloudStatusError = t("settings.cloud_load_failed");
+      }
+      return state.cloudStatusData;
+    }
+  }
+
+  async function revokeCloudTokenRequest(label, fingerprint) {
+    const url = RUNTIME && RUNTIME.cloud_token_revoke_api;
+    if (!url || !RUNTIME.writable || RUNTIME.untrusted_forced_readonly) {
+      showToast(t("settings.cloud_readonly_hint"), "warn");
+      return { ok: false };
+    }
+    state.cloudStatusRevokingLabel = String(label || fingerprint || "");
+    const mount = document.getElementById("settingsCloudAgentsMount");
+    if (mount) renderCloudAgentsSettingsSection(mount);
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-SwarmCNS-CSRF": RUNTIME.csrf_token || "",
+        },
+        body: JSON.stringify({
+          label: String(label || ""),
+          fingerprint: String(fingerprint || ""),
+        }),
+      });
+      let data = {};
+      try {
+        data = await res.json();
+      } catch (_e) {}
+      if (!res.ok || !data || !data.ok) {
+        const reason = String((data && (data.message || data.error)) || `HTTP ${res.status}`);
+        showToast(t("settings.cloud_revoke_failed", { reason }), "error");
+        return { ok: false, error: reason };
+      }
+      if (state.cloudStatusData && Array.isArray(data.tokens)) {
+        state.cloudStatusData = Object.assign({}, state.cloudStatusData, { tokens: data.tokens });
+        const actCount = data.tokens.filter((r) => r && !r.revoked && !r.expired).length;
+        const expCount = data.tokens.filter((r) => r && r.expired && !r.revoked).length;
+        const revCount = data.tokens.filter((r) => r && r.revoked).length;
+        state.cloudStatusData.token_counts = {
+          total: data.tokens.length,
+          active: actCount,
+          expired: expCount,
+          revoked: revCount,
+        };
+      } else {
+        await fetchCloudStatus({ silent: true });
+      }
+      showToast(t("settings.cloud_revoke_success", { label: String(data.label || label || "") }), "ok");
+      return { ok: true, data };
+    } catch (err) {
+      const reason = String((err && err.message) || err || "error");
+      showToast(t("settings.cloud_revoke_failed", { reason }), "error");
+      return { ok: false, error: reason };
+    } finally {
+      state.cloudStatusRevokingLabel = "";
+      const afterMount = document.getElementById("settingsCloudAgentsMount");
+      if (afterMount) renderCloudAgentsSettingsSection(afterMount);
+    }
+  }
+
+  function renderCloudAgentsSettingsSection(hostEl) {
+    if (!hostEl || !_HAS_DOCUMENT) return;
+    clearDomNode(hostEl);
+
+    const wrap = makePrivacyEl("div", "panel cloud-agents-card");
+    wrap.id = "cloudAgentsSettingsCard";
+
+    const hasLiveApi = Boolean(RUNTIME && RUNTIME.cloud_status_api);
+    const canRevoke = Boolean(RUNTIME && RUNTIME.writable && RUNTIME.cloud_token_revoke_api && !RUNTIME.untrusted_forced_readonly);
+    const data = state.cloudStatusData || null;
+
+    const head = makePrivacyEl("div", "streams-settings-head");
+    const titleWrap = makePrivacyEl("div", "streams-settings-title-wrap");
+    titleWrap.appendChild(makePrivacyEl("strong", "streams-settings-heading", `☁ ${t("settings.cloud_title")}`));
+    titleWrap.appendChild(makePrivacyEl("div", "streams-settings-sub", t("settings.cloud_subtitle")));
+    head.appendChild(titleWrap);
+
+    const badgeRow = makePrivacyEl("div", "cloud-agents-badges");
+    const modeAReady = Boolean(data && data.mode_a_ready);
+    const modeBReady = Boolean(data && data.mode_b_ready);
+    const modeABadge = makePrivacyEl(
+      "span",
+      `pill ${modeAReady ? "pill-done" : "pill-muted"}`,
+      `${t("settings.cloud_mode_a_label")}: ${modeAReady ? t("settings.cloud_mode_ready") : t("settings.cloud_mode_not_ready")}`
+    );
+    modeABadge.id = "cloudModeABadge";
+    badgeRow.appendChild(modeABadge);
+
+    const modeBBadge = makePrivacyEl(
+      "span",
+      `pill ${modeBReady ? "pill-done" : "pill-muted"}`,
+      `${t("settings.cloud_mode_b_label")}: ${modeBReady ? t("settings.cloud_mode_ready") : t("settings.cloud_mode_not_ready")}`
+    );
+    modeBBadge.id = "cloudModeBBadge";
+    badgeRow.appendChild(modeBBadge);
+
+    const doc24 = (data && data.doc24) || null;
+    let doc24Cls = "pill pill-muted";
+    let doc24Txt = `${t("settings.cloud_doc24_label")}: ${t("settings.cloud_doc24_unavailable")}`;
+    if (doc24 && doc24.available) {
+      const flagged = Number(doc24.flagged_files || 0);
+      if (flagged === 0) {
+        doc24Cls = "pill pill-done";
+        doc24Txt = t("settings.cloud_doc24_clean");
+      } else {
+        doc24Cls = "pill pill-danger";
+        doc24Txt = t("settings.cloud_doc24_issues", { count: formatLocalizedNumber(flagged) });
+      }
+    }
+    const doc24Badge = makePrivacyEl("span", doc24Cls, doc24Txt);
+    doc24Badge.id = "cloudDoc24Badge";
+    badgeRow.appendChild(doc24Badge);
+    head.appendChild(badgeRow);
+    wrap.appendChild(head);
+
+    if (!hasLiveApi) {
+      wrap.appendChild(makePrivacyEl("div", "privacy-readonly-hint", t("settings.cloud_live_required")));
+    } else if (state.cloudStatusError && !data) {
+      const errMsg = makePrivacyEl("div", "privacy-status-msg is-error", state.cloudStatusError);
+      wrap.appendChild(errMsg);
+    } else if (!canRevoke) {
+      wrap.appendChild(makePrivacyEl("div", "privacy-readonly-hint", t("settings.cloud_readonly_hint")));
+    }
+
+    // Configured Cloud Platforms
+    const adaptersBox = makePrivacyEl("div", "cloud-agents-section");
+    adaptersBox.appendChild(makePrivacyEl("div", "cloud-agents-section-title", t("settings.cloud_adapters_heading")));
+    const configured = data && Array.isArray(data.configured_providers) ? data.configured_providers : [];
+    if (configured.length) {
+      const provWrap = makePrivacyEl("div", "cloud-agents-badges");
+      const providersMap = (data && data.providers && typeof data.providers === "object") ? data.providers : {};
+      configured.forEach((prov) => {
+        const provInfo = providersMap[prov] || {};
+        const pill = setPrivacyLtrAttrs(makePrivacyEl("span", "pill pill-mono", String(prov)));
+        if (provInfo.rule_path) {
+          pill.title = String(provInfo.rule_path);
+        }
+        provWrap.appendChild(pill);
+      });
+      adaptersBox.appendChild(provWrap);
+    } else {
+      adaptersBox.appendChild(makePrivacyEl("div", "stream-more-meta", t("settings.cloud_adapters_none")));
+    }
+    wrap.appendChild(adaptersBox);
+
+    // Copyable CLI mint command (never mint tokens in browser — D-20261220-06)
+    const mintCmd = String(
+      (data && data.mint_command_template) ||
+        "cns mcp token create --profile cloud_worker --ttl 4h --scopes public --bind-epic <EPIC> --bind-card <CARD>"
+    );
+    const cliBox = makePrivacyEl("div", "cloud-agents-cli-box");
+    cliBox.appendChild(makePrivacyEl("div", "stream-more-meta", t("settings.cloud_cli_mint_label")));
+    const cliRow = makePrivacyEl("div", "cloud-agents-cli-row");
+    const cmdCode = setPrivacyLtrAttrs(makePrivacyEl("code", "privacy-ltr-code", mintCmd));
+    cmdCode.id = "cloudMintCliCmd";
+    cliRow.appendChild(cmdCode);
+    const copyCliBtn = makePrivacyEl("button", "btn btn-sm", t("settings.cloud_cli_copy_btn"));
+    copyCliBtn.type = "button";
+    copyCliBtn.id = "cloudCopyMintCmdBtn";
+    copyCliBtn.addEventListener("click", async () => {
+      if (typeof navigator !== "undefined" && navigator && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        try {
+          await navigator.clipboard.writeText(mintCmd);
+          showToast(t("settings.cloud_cli_copied_toast"), "ok");
+        } catch (_e) {
+          showToast(t("embed.toast_clipboard_unavailable"), "warn");
+        }
+      } else {
+        showToast(t("embed.toast_clipboard_unavailable"), "warn");
+      }
+    });
+    cliRow.appendChild(copyCliBtn);
+    cliBox.appendChild(cliRow);
+    const envHint = makePrivacyEl("div", "stream-more-meta");
+    envHint.appendChild(setPrivacyLtrAttrs(makePrivacyEl("code", "privacy-ltr-code", "$CNS_MCP_TOKEN")));
+    cliBox.appendChild(envHint);
+    wrap.appendChild(cliBox);
+
+    // Metadata-only cloud_worker token table (ZERO plaintext token or token_sha256)
+    const tokBox = makePrivacyEl("div", "cloud-agents-section");
+    const tokens = data && Array.isArray(data.tokens) ? data.tokens : [];
+    const activeCount = tokens.filter((r) => r && !r.revoked && !r.expired).length;
+    const tokHead = makePrivacyEl("div", "cloud-agents-tok-head");
+    tokHead.appendChild(makePrivacyEl("div", "cloud-agents-section-title", t("settings.cloud_tokens_heading")));
+    tokHead.appendChild(
+      makePrivacyEl("span", "pill pill-mono", t("settings.cloud_active_count", { count: formatLocalizedNumber(activeCount) }))
+    );
+    tokBox.appendChild(tokHead);
+
+    if (!tokens.length) {
+      tokBox.appendChild(makePrivacyEl("div", "stream-more-meta", t("settings.cloud_tokens_empty")));
+    } else {
+      const tableWrap = makePrivacyEl("div", "cloud-agents-table-wrap");
+      const table = makePrivacyEl("table", "cloud-agents-table");
+      table.id = "cloudTokensTable";
+      const thead = makePrivacyEl("thead");
+      const hr = makePrivacyEl("tr");
+      [
+        t("settings.cloud_tokens_label"),
+        t("settings.cloud_tokens_fingerprint"),
+        t("settings.cloud_tokens_scopes"),
+        t("settings.cloud_tokens_binding"),
+        t("settings.cloud_tokens_expires"),
+        t("settings.cloud_tokens_status"),
+        t("settings.cloud_tokens_action"),
+      ].forEach((hdrLabel) => {
+        hr.appendChild(makePrivacyEl("th", "", hdrLabel));
+      });
+      thead.appendChild(hr);
+      table.appendChild(thead);
+
+      const tbody = makePrivacyEl("tbody");
+      tokens.forEach((row) => {
+        if (!row || typeof row !== "object") return;
+        const lbl = String(row.label || "");
+        const fp = String(row.fingerprint || "");
+        const scopesStr = Array.isArray(row.allowed_scopes) ? row.allowed_scopes.join(", ") : "";
+        const bindStr = row.bind_epic
+          ? row.bind_card
+            ? `${row.bind_epic}/${row.bind_card}`
+            : String(row.bind_epic)
+          : t("settings.cloud_tokens_unbound");
+        const expStr = String(row.expires_at || "—");
+        const isRevoked = Boolean(row.revoked);
+        const isExpired = Boolean(row.expired) && !isRevoked;
+
+        const tr = makePrivacyEl("tr");
+        const tdLbl = makePrivacyEl("td");
+        tdLbl.appendChild(setPrivacyLtrAttrs(makePrivacyEl("code", "privacy-ltr-code", lbl)));
+        tr.appendChild(tdLbl);
+
+        const tdFp = makePrivacyEl("td");
+        tdFp.appendChild(setPrivacyLtrAttrs(makePrivacyEl("code", "privacy-ltr-code", fp || "—")));
+        tr.appendChild(tdFp);
+
+        const tdSc = makePrivacyEl("td");
+        tdSc.appendChild(setPrivacyLtrAttrs(makePrivacyEl("span", "privacy-ltr-inline", scopesStr || "public")));
+        tr.appendChild(tdSc);
+
+        const tdBind = makePrivacyEl("td");
+        tdBind.appendChild(
+          row.bind_epic
+            ? setPrivacyLtrAttrs(makePrivacyEl("code", "privacy-ltr-code", bindStr))
+            : makePrivacyEl("span", "", bindStr)
+        );
+        tr.appendChild(tdBind);
+
+        const tdExp = makePrivacyEl("td");
+        tdExp.appendChild(setPrivacyLtrAttrs(makePrivacyEl("span", "privacy-ltr-inline", expStr)));
+        tr.appendChild(tdExp);
+
+        const tdSt = makePrivacyEl("td");
+        const stCls = isRevoked ? "pill pill-muted" : isExpired ? "pill pill-held" : "pill pill-done";
+        const stTxt = isRevoked
+          ? t("settings.cloud_status_revoked")
+          : isExpired
+          ? t("settings.cloud_status_expired")
+          : t("settings.cloud_status_active");
+        tdSt.appendChild(makePrivacyEl("span", stCls, stTxt));
+        tr.appendChild(tdSt);
+
+        const tdAct = makePrivacyEl("td");
+        const revBtn = makePrivacyEl("button", "btn btn-sm btn-danger", t("settings.cloud_revoke_btn"));
+        revBtn.type = "button";
+        revBtn.dataset.cloudRevokeLabel = lbl;
+        revBtn.dataset.cloudRevokeFp = fp;
+        const isBusy = Boolean(state.cloudStatusRevokingLabel && state.cloudStatusRevokingLabel === lbl);
+        if (!canRevoke || isRevoked || isBusy) {
+          revBtn.disabled = true;
+          revBtn.setAttribute("aria-disabled", "true");
+          if (!canRevoke) {
+            revBtn.title = hasLiveApi ? t("settings.cloud_readonly_hint") : t("settings.cloud_live_required");
+          }
+        }
+        revBtn.addEventListener("click", () => {
+          void revokeCloudTokenRequest(lbl, fp);
+        });
+        tdAct.appendChild(revBtn);
+        tr.appendChild(tdAct);
+
+        tbody.appendChild(tr);
+      });
+      table.appendChild(tbody);
+      tableWrap.appendChild(table);
+      tokBox.appendChild(tableWrap);
+    }
+    wrap.appendChild(tokBox);
+
+    hostEl.appendChild(wrap);
+  }
+
   async function fetchShippedGc(opts) {
     const options = opts && typeof opts === "object" ? opts : {};
     const url = RUNTIME && RUNTIME.gc_shipped_api;
@@ -24029,6 +24407,13 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     } else {
       state.upstreamWatchData = resolveUpstreamWatchFallbackFromSnapshot();
     }
+    if (RUNTIME.cloud_status_api) {
+      if (!options.preserveOpen || !state.cloudStatusData) {
+        await fetchCloudStatus({ silent: Boolean(options.preserveOpen) });
+      }
+    } else {
+      state.cloudStatusData = null;
+    }
 
     state.activeInspectorUid = "__settings__";
     state.activeInspectorForm = null;
@@ -24292,6 +24677,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         <div id="settingsFinopsAutoIngestMount"></div>
         <div id="settingsShippedGcMount"></div>
         <div id="settingsUpstreamWatchMount"></div>
+        <div id="settingsCloudAgentsMount"></div>
       </div>
 
       <div id="settingsPrivacyPanel" class="settings-privacy-panel settings-tab-panel" ${activeTab === "privacy" ? "" : "hidden"}></div>
@@ -24347,6 +24733,10 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     const upstreamWatchHost = document.getElementById("settingsUpstreamWatchMount");
     if (upstreamWatchHost) {
       renderUpstreamWatchSettingsSection(upstreamWatchHost);
+    }
+    const cloudAgentsHost = document.getElementById("settingsCloudAgentsMount");
+    if (cloudAgentsHost) {
+      renderCloudAgentsSettingsSection(cloudAgentsHost);
     }
     const privacyPanelHost = document.getElementById("settingsPrivacyPanel");
     if (privacyPanelHost) {

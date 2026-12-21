@@ -9887,6 +9887,107 @@ dialog.rewind-dialog {
   text-align: start;
 }
 
+/* --- Cloud Agents Settings Panel (RTL-safe, metadata-only) --- */
+.cloud-agents-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  margin-block-start: 14px;
+}
+
+.cloud-agents-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cloud-agents-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cloud-agents-section-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  text-align: start;
+}
+
+.cloud-agents-tok-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cloud-agents-cli-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-block: 8px;
+  padding-inline: 10px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  min-width: 0;
+}
+
+.cloud-agents-cli-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cloud-agents-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.cloud-agents-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.cloud-agents-table th,
+.cloud-agents-table td {
+  padding-block: 7px;
+  padding-inline: 9px;
+  border-block-end: 1px solid var(--border);
+  text-align: start;
+  vertical-align: middle;
+}
+
+.cloud-agents-table thead th {
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+}
+
+.cloud-agents-table tbody tr:last-child td {
+  border-block-end: none;
+}
+
+[dir="rtl"] .cloud-agents-card,
+[dir="rtl"] .cloud-agents-table th,
+[dir="rtl"] .cloud-agents-table td {
+  text-align: start;
+}
+
+[dir="rtl"] .cloud-agents-card code {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
 /* --- Storage Substrate SPI Compact Status Strip (Overview, RTL-safe) --- */
 .storage-spi-strip {
   display: flex;
