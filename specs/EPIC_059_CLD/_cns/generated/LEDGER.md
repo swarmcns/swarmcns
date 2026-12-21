@@ -8,10 +8,10 @@
 
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| S1 | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 4 |
+| S1 | 0 | 4 | 0 | 0 | 0 | 0 | 0 | 4 |
 | S2 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
 | S3 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **8** | **0** | **0** | **0** | **0** | **0** | **0** | **8** |
+| **Total** | **4** | **4** | **0** | **0** | **0** | **0** | **0** | **8** |
 
 ## Spec coverage
 
@@ -25,10 +25,10 @@
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S1-01](../work/S1-01.md) | Least-privilege cloud_worker MCP HTTP profile with TTL expiry, scope fencing, and optional card binding + Lean 4 gate | todo | — | — | — | G1 | — |
-| [S1-02](../work/S1-02.md) | Vendor-neutral cns cloud init generator for Antigravity Remote, Claude Cloud, Codex Cloud, Cursor Cloud, Copilot Agent & portable POSIX VMs | todo | — | — | — | G1 | — |
-| [S1-03](../work/S1-03.md) | PRIV-06-safe cns brief --cloud self-contained task packet, cloud runner presets & private-card dispatch fence | todo | — | — | — | G1 | — |
-| [S1-04](../work/S1-04.md) | Squash/Rebase Owned Files SHA-256 proof equivalence, remote lease TTL/fencing helpers & cloud model attribution | todo | — | — | — | G1 | — |
+| [S1-01](../work/S1-01.md) | Least-privilege cloud_worker MCP HTTP profile with TTL expiry, scope fencing, and optional card binding + Lean 4 gate | in_progress | — | — | — | G1 | — |
+| [S1-02](../work/S1-02.md) | Vendor-neutral cns cloud init generator for Antigravity Remote, Claude Cloud, Codex Cloud, Cursor Cloud, Copilot Agent & portable POSIX VMs | in_progress | — | — | — | G1 | — |
+| [S1-03](../work/S1-03.md) | PRIV-06-safe cns brief --cloud self-contained task packet, cloud runner presets & private-card dispatch fence | in_progress | — | — | — | G1 | — |
+| [S1-04](../work/S1-04.md) | Squash/Rebase Owned Files SHA-256 proof equivalence, remote lease TTL/fencing helpers & cloud model attribution | in_progress | — | — | — | G1 | — |
 
 ### S2
 

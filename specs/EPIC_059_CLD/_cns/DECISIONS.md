@@ -80,3 +80,16 @@ Open questions for a person are not entries here: put them on the card they bloc
 - **amends:** []
 - **standing:** false
 - **source:** Phase 0 Crucible board #5, #6, #12, #13; `059_001_CLD` §2.2, §3
+
+## D-20261220-06 — Project Owner Approval of v2.7.0 Blueprint, Unconditional `local_private` Cloud Ban & Dashboard/Autopilot Defaults
+
+- **date/time (ET):** 2026-12-20 23:45
+- **by:** Project Owner
+- **decision:** Approve SwarmCNS `v2.7.0` minor release and the 8-card pairwise-disjoint DAG (`S1-01`..`S1-04`, `S2-01`..`S2-03`, `S3-01`, including `S1-04` Squash/Rebase `Owned Files SHA-256` receipt equivalence); unconditionally forbid `local_private` on `cloud_worker` HTTP MCP tokens across both Mode A and Mode B (7-boolean 128-state `CloudWorkerTokenGateMatrix.lean`); keep Dashboard `Settings -> Cloud Agents` strictly metadata/status/revoke/copy-CLI-command with zero plaintext tokens in HTTP/DOM; keep `autopilot.allow_cloud_runners: false` by default (`CLOUD_DISPATCHED` terminal journal phase + `$2.00` cloud reservation floor + `max_cloud_dispatches_per_hour=4`), `cns cloud init` defaulting to runtime `$HOME` (`0600`) Mode B registration, and `cns brief --cloud` read-only by default (`--acquire-lease` opt-in).
+- **verbatim:** "Okay, fantastic. Good work. All decisions are approved."
+- **rationale:** Keeps `local_private` 100% machine-local across all cloud surfaces, prevents plaintext bearer tokens from ever touching browser DOM/HTTP, and ensures safe opt-in cloud automation defaults.
+- **supersedes:** []
+- **amends:** []
+- **standing:** true
+- **reviewed_by_owner:** yes
+- **source:** Chat 2026-12-20 23:45 ET; Phase 0 Crucible blueprint approval

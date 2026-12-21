@@ -1,8 +1,8 @@
 # 059_001_CLD — Universal Cloud & Remote Agents Pack (Hardened Phase 0 Crucible Architecture Spec)
 
 **Epic:** `EPIC_059_CLD`
-**Status:** Phase 0 Adversarial Crucible Complete (ready for Project Owner blueprint go-ahead)
-**Target Release:** `v2.7.0` (feature minor release — owner confirmation in `## Decisions for you`)
+**Status:** Approved by Project Owner (`D-20261220-06`) — Stage 1 In Progress
+**Target Release:** `v2.7.0` (feature minor release — confirmed in `D-20261220-06`)
 
 ---
 
@@ -40,13 +40,13 @@ Live read-only probes against local binaries (`agy 1.5.31`, `claude 2.1.325`, `c
      - *Read (10, viewer-scoped + epic-bound):* `cns_overview`, `cns_ready`, `cns_card_read`, `cns_cloud_brief`, `cns_search`, `cns_recall_related`, `cns_board_snapshot`, `cns_validate`, `cns_check_pr_proof`, `cns_preflight_check`.
      - *Gitignored Coordination/Telemetry Writes (4):* `cns_board_post`, `cns_followon_add`, `cns_usage_record` (forced `execution_env="cloud"`), `cns_request_human_permission`.
 4. **`allowed_scopes` Lattice & Canonical `--bind-epic`/`--bind-card` Enforcement:**
-   - Require explicit non-empty `allowed_scopes` on `cloud_worker` tokens (default `["public"]`; `local_private` forbidden by default — owner tradeoff #1 below). Centralize `_profile_allows_scoped_nonpublic(server)` across `cns_mcp.py` so enterprise `["public", "repo_private"]` tokens intersect strictly with `server.allowed_scopes`.
+   - Require explicit non-empty `allowed_scopes` on `cloud_worker` tokens (default `["public"]`; **`local_private` unconditionally forbidden** per `D-20261220-06`, zero unlock override). Centralize `_profile_allows_scoped_nonpublic(server)` across `cns_mcp.py` so enterprise `["public", "repo_private"]` tokens intersect strictly with `server.allowed_scopes`.
    - Require `--bind-epic` whenever `--bind-card` is set; enforce canonical resolved `(ep.name, clean_card)` matching across all argument aliases (`epic`, `epics`, `card_id`, `card`, `cards`, `source_epic`/`source_card`, composite `OTHER_EPIC/S1-01`).
 5. **Solo-Mode Stored Prompt-Injection Fencing & Protected Paths:**
    - Tag `cloud_worker` board writes with `tool="mcp-cloud-worker"` (`cns_board.py` forces `trust_tier="unverified_peer"` and `<untrusted_cloud_worker>` XML fencing even in `solo` mode) and follow-on writes with `trust_tier="untrusted_runner_stdout"` (`tier_3_human`).
    - Tighten `cloud_worker` HTTP limits (`256 KB` body, batch size `8`, `30 req/min`) and add `.antigravity/**`, `.openhands/**`, `.devin/**`, `.cns-cloud/**` to `DEFAULT_PROTECTED_PATHS` (`cns_security.py`).
 6. **Two Machine-Checked Lean 4 Matrices (`0 sorry`, `0 axiom`):**
-   - `CloudWorkerTokenGateMatrix.lean` (`256` states = 8 booleans: `ttl_valid`, `token_live`, `repo_matched`, `requests_local_private`, `local_private_unlocked`, `is_human_only_escape`, `tool_allowlisted`, `binding_matched`).
+   - `CloudWorkerTokenGateMatrix.lean` (`128` states = 7 booleans: `ttl_valid`, `token_live`, `repo_matched`, `requests_local_private`, `is_human_only_escape`, `tool_allowlisted`, `binding_matched` — `requests_local_private = true` unconditionally denies with `deny_local_private_scope`).
    - `CloudDispatchGateMatrix.lean` (`128` states = 7 booleans: `cloud_runner_opted_in`, `kill_or_pause_active`, `card_is_local_private`, `scope_allowed_for_posture`, `priv06_and_secrets_clean`, `quarantine_and_approval_clear`, `budget_and_lease_ok`, hosted purely in `cns_config.py` and re-exported by `cns_cloud_brief.py`).
 
 ### 2.2 Distributed Git, Merge-Conflict-Free Cloud PRs & 3-Tier Multi-Machine Claims (`S1-02`, `S1-04`)

@@ -4,18 +4,14 @@
 
 ## Ready now (status todo, every dependency done)
 
-### Lane (no lane)
+_None._
 
-#### Stream (no stream)
+## In progress
 
 - [S1-01](../work/S1-01.md) — Least-privilege cloud_worker MCP HTTP profile with TTL expiry, scope fencing, and optional card binding + Lean 4 gate · gate G1
 - [S1-02](../work/S1-02.md) — Vendor-neutral cns cloud init generator for Antigravity Remote, Claude Cloud, Codex Cloud, Cursor Cloud, Copilot Agent & portable POSIX VMs · gate G1
 - [S1-03](../work/S1-03.md) — PRIV-06-safe cns brief --cloud self-contained task packet, cloud runner presets & private-card dispatch fence · gate G1
 - [S1-04](../work/S1-04.md) — Squash/Rebase Owned Files SHA-256 proof equivalence, remote lease TTL/fencing helpers & cloud model attribution · gate G1
-
-## In progress
-
-_None._
 
 ## Blocked
 
@@ -27,23 +23,23 @@ _None._
 
 Open cards on this gate: 4 of 4; open cards upstream of them: 0.
 
-Longest open chain (1 cards): S1-01 (todo)
+Longest open chain (1 cards): S1-01 (in_progress)
 
 ### G2
 
 Open cards on this gate: 3 of 3; open cards upstream of them: 4.
 
-Longest open chain (2 cards): S1-01 (todo) → S2-01 (todo)
+Longest open chain (2 cards): S1-01 (in_progress) → S2-01 (todo)
 
 ### G3
 
 Open cards on this gate: 1 of 1; open cards upstream of them: 7.
 
-Longest open chain (3 cards): S1-01 (todo) → S2-01 (todo) → S3-01 (todo)
+Longest open chain (3 cards): S1-01 (in_progress) → S2-01 (todo) → S3-01 (todo)
 
 ### Longest open chain overall
 
-3 cards: S1-01 (todo) → S2-01 (todo) → S3-01 (todo)
+3 cards: S1-01 (in_progress) → S2-01 (todo) → S3-01 (todo)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -54,10 +50,10 @@ graph TD
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
   subgraph stage_S1 [S1]
-    S1_01["S1-01 · Least-privilege cloud_worker MCP HTTP profile with TTL expi…"]:::todo
-    S1_02["S1-02 · Vendor-neutral cns cloud init generator for Antigravity Rem…"]:::todo
-    S1_03["S1-03 · PRIV-06-safe cns brief --cloud self-contained task packet,…"]:::todo
-    S1_04["S1-04 · Squash/Rebase Owned Files SHA-256 proof equivalence, remote…"]:::todo
+    S1_01["S1-01 · Least-privilege cloud_worker MCP HTTP profile with TTL expi…"]:::in_progress
+    S1_02["S1-02 · Vendor-neutral cns cloud init generator for Antigravity Rem…"]:::in_progress
+    S1_03["S1-03 · PRIV-06-safe cns brief --cloud self-contained task packet,…"]:::in_progress
+    S1_04["S1-04 · Squash/Rebase Owned Files SHA-256 proof equivalence, remote…"]:::in_progress
   end
   subgraph stage_S2 [S2]
     S2_01["S2-01 · Dashboard 14-locale Copy Cloud Agent Prompt button & Settin…"]:::todo
