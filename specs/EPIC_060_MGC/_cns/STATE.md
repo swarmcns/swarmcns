@@ -1,6 +1,6 @@
 # v2.7.1 Migration Safety, Plugin Dual-Read & Legacy Paper Lifecycle Compatibility: live state
 
-Last checkpoint: **2026-12-21 17:28 ET** (`_cns/` created). `epic.py checkpoint` rewrites this stamp with the current ET time after render and `validate --strict` succeed; history is in `LOG/`.
+Last checkpoint: **2026-12-21 18:32 ET** (`_cns/` created). `epic.py checkpoint` rewrites this stamp with the current ET time after render and `validate --strict` succeed; history is in `LOG/`.
 
 ## Read in this order
 

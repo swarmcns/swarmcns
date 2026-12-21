@@ -1,7 +1,7 @@
 ---
 id: EPIC_060_MGC
 title: "v2.7.1 Migration Safety, Plugin Dual-Read & Legacy Paper Lifecycle Compatibility"
-status: active
+status: complete
 scope: "Fix hardcoded _eos/ paths across distributed plugins and lifecycle helpers, add positive epic identification and historical-archive exclusions to cns migrate, add legacy sequential paper-lifecycle schema detection and mandatory before/after functional-equivalence verification, and release SwarmCNS v2.7.1."
 supersedes: []
 superseded_by: []
