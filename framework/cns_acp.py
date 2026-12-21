@@ -72,6 +72,7 @@ VALID_ACP_MODES: tuple[str, ...] = cns_mcp.VALID_MCP_PROFILES
 ACP_MODE_RANKS: dict[str, int] = {
     "inbox_only": 0,
     "readonly": 0,
+    "cloud_worker": 0,
     "owner_readonly": 1,
     "cos": 2,
     "core": 3,

@@ -223,6 +223,7 @@ VALID_MCP_PROFILES: tuple[str, ...] = (
     "readonly",
     "owner_readonly",
     "inbox_only",
+    "cloud_worker",
     "core",
     "cos",
     "full",
@@ -230,6 +231,26 @@ VALID_MCP_PROFILES: tuple[str, ...] = (
 if VALID_MCP_PROFILES != cns_config.VALID_MCP_PROFILES:  # pragma: no cover
     raise RuntimeError("VALID_MCP_PROFILES out of sync with cns_config.VALID_MCP_PROFILES")
 DEFAULT_MCP_PROFILE: str = cns_config.DEFAULT_MCP_PROFILE
+CLOUD_WORKER_PROFILE_TOOLS: frozenset[str] = frozenset(
+    {
+        # Read (10 — viewer-scoped + epic/card-bound)
+        "cns_overview",
+        "cns_ready",
+        "cns_card_read",
+        "cns_cloud_brief",
+        "cns_search",
+        "cns_recall_related",
+        "cns_board_snapshot",
+        "cns_validate",
+        "cns_check_pr_proof",
+        "cns_preflight_check",
+        # Gitignored coordination/telemetry writes (4 — zero host _cns/work/* mutation)
+        "cns_board_post",
+        "cns_followon_add",
+        "cns_usage_record",
+        "cns_request_human_permission",
+    }
+)
 CORE_PROFILE_TOOLS: frozenset[str] = frozenset(
     {
         # Read (8)
@@ -735,7 +756,7 @@ _HEADER_LENGTH_RE = re.compile(r"^content-length\s*:\s*(\d+)\s*$", re.IGNORECASE
 
 
 def evaluate_mcp_tool_gate(profile: str, tool_tier: str) -> str:
-    """Pure 30-state finite decision function for MCP profile least-privilege enforcement.
+    """Pure 35-state finite decision function for MCP profile least-privilege enforcement.
 
     Exported into Lean 4 (``CnsFormal/McpProfileMatrix.lean``) by
     ``scripts/export_cns_tables_to_lean.py``.
@@ -744,10 +765,13 @@ def evaluate_mcp_tool_gate(profile: str, tool_tier: str) -> str:
       - ``human_only_escape`` is ALWAYS ``"deny_human_only"`` across every profile.
       - ``inbox_only`` is strictly blind write-only: ``"allow"`` ONLY for ``inbox_intake``,
         ``"deny_profile"`` for ``read``, ``cos_write``, and ``execution_claim``.
-      - ``read`` is ``"allow"`` for ``readonly``, ``owner_readonly``, ``core``, ``cos``, and ``full``.
-      - ``inbox_intake`` is ``"allow"`` for ``inbox_only``, ``core``, ``cos``, and ``full``; ``"deny_profile"`` for ``readonly`` and ``owner_readonly``.
-      - ``cos_write`` is ``"allow"`` for ``core``, ``cos``, and ``full``; ``"deny_profile"`` for ``readonly``, ``owner_readonly``, and ``inbox_only``.
-      - ``execution_claim`` is ``"allow"`` for ``core`` and ``full`` (filtered to ``CORE_PROFILE_TOOLS`` under ``core``), ``"deny_profile"`` for ``readonly``, ``owner_readonly``, ``inbox_only``, and ``cos``.
+      - ``cloud_worker`` allows ``read`` and ``cos_write`` (filtered in Python to the
+        strict 14-tool ``CLOUD_WORKER_PROFILE_TOOLS`` allowlist) and denies
+        ``inbox_intake``, ``execution_claim``, and ``human_only_escape``.
+      - ``read`` is ``"allow"`` for ``readonly``, ``owner_readonly``, ``cloud_worker``, ``core``, ``cos``, and ``full``.
+      - ``inbox_intake`` is ``"allow"`` for ``inbox_only``, ``core``, ``cos``, and ``full``; ``"deny_profile"`` for ``readonly``, ``owner_readonly``, and ``cloud_worker``.
+      - ``cos_write`` is ``"allow"`` for ``cloud_worker``, ``core``, ``cos``, and ``full``; ``"deny_profile"`` for ``readonly``, ``owner_readonly``, and ``inbox_only``.
+      - ``execution_claim`` is ``"allow"`` for ``core`` and ``full`` (filtered to ``CORE_PROFILE_TOOLS`` under ``core``), ``"deny_profile"`` for ``readonly``, ``owner_readonly``, ``inbox_only``, ``cloud_worker``, and ``cos``.
     """
     if profile not in VALID_MCP_PROFILES:
         raise ValueError(f"Invalid MCP profile: {profile!r}")
@@ -758,6 +782,8 @@ def evaluate_mcp_tool_gate(profile: str, tool_tier: str) -> str:
         return "deny_human_only"
     if profile == "inbox_only":
         return "allow" if tool_tier == "inbox_intake" else "deny_profile"
+    if profile == "cloud_worker":
+        return "allow" if tool_tier in ("read", "cos_write") else "deny_profile"
     if tool_tier == "read":
         return "allow"
     if tool_tier == "inbox_intake":
@@ -3075,6 +3101,20 @@ def _is_autopilot_record_oos_for_viewer(
 # ---------------------------------------------------------------------------
 
 
+def _profile_allows_scoped_nonpublic(server: "CnsMcpServer") -> bool:
+    """Return True if ``server.profile`` may opt into scoped non-public reads intersected with ``allowed_scopes``.
+
+    For ``cloud_worker``, returns ``True`` only when ``server.allowed_scopes`` is
+    explicitly set (and ``local_private`` is still unconditionally stripped per
+    ``D-20261220-06``).
+    """
+    if server.profile in ("owner_readonly", "core", "cos", "full"):
+        return True
+    if server.profile == "cloud_worker":
+        return getattr(server, "allowed_scopes", None) is not None
+    return False
+
+
 def _resolve_exclude_private_req(
     server: "CnsMcpServer",
     args: dict[str, Any],
@@ -3088,7 +3128,13 @@ def _resolve_exclude_private_req(
     raw_exclude = args.get("exclude_private")
     if raw_exclude is not None:
         return bool(raw_exclude)
-    if getattr(server, "cns_mcp_http_profile", None) is not None:
+    if server.profile == "cloud_worker":
+        # Allow enterprise ["public", "repo_private"] tokens to intersect with server.allowed_scopes
+        # while local_private is unconditionally stripped in _resolve_server_viewer().
+        if server_allowed is None:
+            return True
+        return frozenset(server_allowed - {"local_private"}).issubset({"public"})
+    if bool(getattr(server, "is_http", False)) or getattr(server, "cns_mcp_http_profile", None) is not None:
         return True
     if server.profile in ("readonly", "inbox_only"):
         return True
@@ -3107,9 +3153,11 @@ def _resolve_server_viewer(
     """Resolve effective ViewerContext strictly by intersecting profile, multi-user, server allowed_scopes, and request args."""
     cs = streams_mod._storage_spi()
     exclude_private_req = _resolve_exclude_private_req(server, args, for_resource=for_resource)
-    profile_allows = server.profile in ("owner_readonly", "core", "cos", "full")
+    profile_allows = _profile_allows_scoped_nonpublic(server)
     ceil_exclude = (not profile_allows) or bool(multi_user) or bool(exclude_private_req)
     server_allowed = getattr(server, "allowed_scopes", None)
+    if server.profile == "cloud_worker" and server_allowed is not None:
+        server_allowed = frozenset(s for s in server_allowed if s != "local_private")
     base_viewer = getattr(server, "viewer", None)
     if base_viewer is None and not ceil_exclude and server_allowed is not None:
         cfg_mount_scopes: set[str] = set()
@@ -3153,6 +3201,10 @@ def _resolve_server_viewer(
             viewer=eff_viewer,
             requested_scopes=server_allowed,
         )
+    if server.profile == "cloud_worker":
+        # Unconditionally strip local_private even if a caller constructed an in-process server with it.
+        non_local_scopes = frozenset(s for s in eff_viewer.visible if s != "local_private")
+        eff_viewer = eff_viewer.intersect_scopes(non_local_scopes)
     req_scopes = args.get("scopes")
     if req_scopes is not None:
         if isinstance(req_scopes, str) and not req_scopes.strip():
@@ -3219,7 +3271,7 @@ def _enforce_epic_viewer_access(
         )
     ep_is_local_priv = ep_scope == "local_private"
     gate = evaluate_mcp_resource_gate(
-        profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
+        profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
         is_multi_user=sec_ctx["multi_user"],
         is_private_stream=ep_is_local_priv,
         exclude_private_requested=exclude_private_req,
@@ -3721,7 +3773,7 @@ def _resolve_resource_viewer(
         gate_excl = bool(exclude_private_requested) if exclude_private_requested is not None else False
     else:
         excl_req = True if exclude_private_requested is None else bool(exclude_private_requested)
-        profile_allows = server.profile in ("owner_readonly", "core", "cos", "full")
+        profile_allows = _profile_allows_scoped_nonpublic(server)
         ceil_exclude = (not profile_allows) or bool(multi_user) or excl_req
         eff_viewer = streams_mod._resolve_viewer_context(
             viewer=getattr(server, "viewer", None),
@@ -3760,7 +3812,7 @@ def _tool_overview(
         multi_user=sec_ctx["multi_user"],
     )
     gate_verdict = evaluate_mcp_resource_gate(
-        profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
+        profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
         is_multi_user=sec_ctx["multi_user"],
         is_private_stream=True,
         exclude_private_requested=exclude_private_req,
@@ -3795,7 +3847,7 @@ def _tool_overview(
             or cns_privacy.is_epic_in_private_stream(server.repo_root, ep_dir)
         )
         ep_gate = evaluate_mcp_resource_gate(
-            profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
+            profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
             is_multi_user=sec_ctx["multi_user"],
             is_private_stream=is_priv_ep,
             exclude_private_requested=exclude_private_req,
@@ -4025,7 +4077,7 @@ def _tool_ready(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
         )
         ep_is_local_priv = ep_scope == cs.SCOPE_LOCAL_PRIVATE
         ep_gate = evaluate_mcp_resource_gate(
-            profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
+            profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
             is_multi_user=sec_ctx["multi_user"],
             is_private_stream=ep_is_local_priv,
             exclude_private_requested=exclude_private_req,
@@ -4073,7 +4125,7 @@ def _tool_ready(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
             if not _viewer_can_see_scope(eff_viewer, card_scope):
                 continue
             card_gate = evaluate_mcp_resource_gate(
-                profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
+                profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
                 is_multi_user=sec_ctx["multi_user"],
                 is_private_stream=card_is_local_priv,
                 exclude_private_requested=exclude_private_req,
@@ -4255,7 +4307,7 @@ def _tool_card_read(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, A
         card_scope = cs.SCOPE_LOCAL_PRIVATE
     card_is_lp = bool(is_priv_card_lp or card_scope == cs.SCOPE_LOCAL_PRIVATE)
     priv_gate = evaluate_mcp_resource_gate(
-        profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
+        profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
         is_multi_user=sec_ctx["multi_user"],
         is_private_stream=card_is_lp,
         exclude_private_requested=exclude_private_req,
@@ -4422,7 +4474,7 @@ def _tool_card_read(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, A
         result["peer_cannot_authorize_execution"] = True
     else:
         priv_gate = evaluate_mcp_resource_gate(
-            profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
+            profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
             is_multi_user=sec_ctx["multi_user"],
             is_private_stream=card_is_lp,
             exclude_private_requested=exclude_private_req,
@@ -4553,7 +4605,7 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
                 if not _viewer_can_see_scope(eff_viewer, item_scope):
                     continue
                 item_gate = evaluate_mcp_resource_gate(
-                    profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
+                    profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
                     is_multi_user=sec_ctx["multi_user"],
                     is_private_stream=item_is_lp,
                     exclude_private_requested=exclude_private_req,
@@ -4620,7 +4672,7 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
                 if not _item_visible_to_viewer(d, eff_viewer, is_private=is_priv_dec):
                     continue
                 dec_gate = evaluate_mcp_resource_gate(
-                    profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
+                    profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
                     is_multi_user=sec_ctx["multi_user"],
                     is_private_stream=is_priv_dec,
                     exclude_private_requested=exclude_private_req,
@@ -4685,7 +4737,7 @@ def _tool_search(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]
                 if not _item_visible_to_viewer(ib, eff_viewer, is_private=is_priv_ib):
                     continue
                 ib_gate = evaluate_mcp_resource_gate(
-                    profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
+                    profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
                     is_multi_user=sec_ctx["multi_user"],
                     is_private_stream=is_priv_ib,
                     exclude_private_requested=exclude_private_req,
@@ -4766,7 +4818,7 @@ def _tool_recall_related(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
         multi_user=sec_ctx["multi_user"],
     )
     gate_verdict = evaluate_mcp_resource_gate(
-        profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
+        profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
         is_multi_user=sec_ctx["multi_user"],
         is_private_stream=True,
         exclude_private_requested=exclude_private_req,
@@ -5361,7 +5413,7 @@ def _tool_usage_show(
             private_rel_prefixes=private_rel_prefixes,
         )
         ep_gate = evaluate_mcp_resource_gate(
-            profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
+            profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
             is_multi_user=sec_ctx["multi_user"],
             is_private_stream=(ep_scope == cs.SCOPE_LOCAL_PRIVATE),
             exclude_private_requested=exclude_private_req,
@@ -5503,7 +5555,7 @@ def _tool_usage_show(
         )
         is_lp_card = bool(is_lp_card or card_scope == cs.SCOPE_LOCAL_PRIVATE)
         card_gate = evaluate_mcp_resource_gate(
-            profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
+            profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
             is_multi_user=sec_ctx["multi_user"],
             is_private_stream=is_lp_card,
             exclude_private_requested=exclude_private_req,
@@ -5546,7 +5598,7 @@ def _tool_validate(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, An
     )
     ep_excl_req = _resolve_exclude_private_req(server, args)
     ep_gate = evaluate_mcp_resource_gate(
-        profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
+        profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
         is_multi_user=sec_ctx["multi_user"],
         is_private_stream=(ep_scope == cs.SCOPE_LOCAL_PRIVATE),
         exclude_private_requested=ep_excl_req,
@@ -6151,6 +6203,7 @@ def _tool_board_post(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, 
         )
     safe_paths = _validate_repo_relative_paths(args.get("paths"), field_name="paths")
     auto_tool, auto_sid = epic_mod.detect_agent_session()
+    board_tool = "mcp-cloud-worker" if server.profile == "cloud_worker" else (auto_tool or "mcp")
     entry = cns_board.post_message(
         server.repo_root,
         from_agent=from_agent,
@@ -6159,7 +6212,7 @@ def _tool_board_post(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, 
         kind=str(args.get("kind") or "note"),
         reply_to=args.get("reply_to"),
         thread_id=args.get("thread_id"),
-        tool=auto_tool or "mcp",
+        tool=board_tool,
         session_id=auto_sid,
         epic=args.get("epic"),
         card=args.get("card"),
@@ -6315,14 +6368,24 @@ def _tool_usage_record(server: "EosMcpServer", args: dict[str, Any]) -> dict[str
                         )
             if ep_chk is not None:
                 _enforce_card_lifecycle_privacy(server, ep_chk, cid_chk or probe_cid, args)
-    ev = cns_device.record_usage_event(
-        server.repo_root,
-        kind=str(args.get("kind") or "usage"),
-        card_uid=canonical_uid or raw_card,
-        tokens=int(args["tokens"]),
-        cost_usd=float(args.get("cost_usd") or 0.0),
-        actor=actor_name or server.agent,
-    )
+    usage_kwargs: dict[str, Any] = {
+        "kind": str(args.get("kind") or "usage"),
+        "card_uid": canonical_uid or raw_card,
+        "tokens": int(args["tokens"]),
+        "cost_usd": float(args.get("cost_usd") or 0.0),
+        "actor": actor_name or server.agent,
+    }
+    if server.profile == "cloud_worker":
+        import inspect as _inspect  # noqa: PLC0415
+
+        _sig = _inspect.signature(cns_device.record_usage_event)
+        if "execution_env" in _sig.parameters or any(
+            p.kind == _inspect.Parameter.VAR_KEYWORD for p in _sig.parameters.values()
+        ):
+            usage_kwargs["execution_env"] = "cloud"
+    ev = cns_device.record_usage_event(server.repo_root, **usage_kwargs)
+    if server.profile == "cloud_worker" and isinstance(ev, dict):
+        ev["execution_env"] = "cloud"
     summary = cns_device.summarize_rolling_24h_usage(server.repo_root)
     result: dict[str, Any] = {"ok": True, "event": ev, "rolling_24h": summary}
     if raw_card:
@@ -6926,7 +6989,7 @@ def _tool_orchestrator_tick(server: "EosMcpServer", args: dict[str, Any]) -> dic
             private_rel_prefixes=private_rel_prefixes,
         )
         ep_gate = evaluate_mcp_resource_gate(
-            profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
+            profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
             is_multi_user=sec_ctx["multi_user"],
             is_private_stream=(ep_scope == "local_private"),
             exclude_private_requested=exclude_private_req,
@@ -7109,7 +7172,7 @@ def _tool_get_card_dirty_diff(server: "EosMcpServer", args: dict[str, Any]) -> d
     )
     card_is_lp = bool(is_priv_card or card_scope == cs.SCOPE_LOCAL_PRIVATE)
     priv_gate = evaluate_mcp_resource_gate(
-        profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
+        profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
         is_multi_user=sec_ctx["multi_user"],
         is_private_stream=card_is_lp,
         exclude_private_requested=exclude_private_req,
@@ -7220,7 +7283,7 @@ def _tool_check_pr_proof(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
         viewer=None if cards else eff_viewer,
     )
 
-    profile_allows_private = server.profile in ("owner_readonly", "core", "cos", "full")
+    profile_allows_private = _profile_allows_scoped_nonpublic(server)
     private_epic_names, private_rel_prefixes, _ = _collect_private_epic_scope(server.repo_root)
     redacted_epic_names: set[str] = set(private_epic_names)
     redacted_card_indices: set[int] = set()
@@ -7570,7 +7633,7 @@ def _read_resource_decisions(
 ) -> dict[str, Any]:
     cs = streams_mod._storage_spi()
     sec_ctx = _security_context(server.repo_root)
-    profile_allows_private = server.profile in ("owner_readonly", "core", "cos", "full")
+    profile_allows_private = _profile_allows_scoped_nonpublic(server)
     eff_viewer, gate_excl, eff_bin_excl = _resolve_resource_viewer(
         server,
         viewer=viewer,
@@ -7728,7 +7791,7 @@ def _read_resource_proof_packets(
 ) -> dict[str, Any]:
     cs = streams_mod._storage_spi()
     sec_ctx = _security_context(server.repo_root)
-    profile_allows_private = server.profile in ("owner_readonly", "core", "cos", "full")
+    profile_allows_private = _profile_allows_scoped_nonpublic(server)
     eff_viewer, gate_excl, eff_bin_excl = _resolve_resource_viewer(
         server,
         viewer=viewer,
@@ -7937,7 +8000,7 @@ def _read_resource_active_scope(
 ) -> dict[str, Any]:
     cs = streams_mod._storage_spi()
     sec_ctx = _security_context(server.repo_root)
-    profile_allows_private = server.profile in ("owner_readonly", "core", "cos", "full")
+    profile_allows_private = _profile_allows_scoped_nonpublic(server)
     eff_viewer, gate_excl, eff_bin_excl = _resolve_resource_viewer(
         server,
         viewer=viewer,
@@ -8349,7 +8412,7 @@ def _tool_list_worktrees(server: "EosMcpServer", args: dict[str, Any]) -> dict[s
     sec_ctx = _security_context(server.repo_root)
     eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
     exclude_private_req = _resolve_exclude_private_req(server, args)
-    profile_allows_private = server.profile in ("owner_readonly", "core", "cos", "full")
+    profile_allows_private = _profile_allows_scoped_nonpublic(server)
     private_epic_names, private_epic_rels, _ = _collect_private_epic_scope(server.repo_root)
 
     rows: list[dict[str, Any]] = []
@@ -8488,7 +8551,7 @@ def _tool_worktree_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[
 
     sec_ctx = _security_context(server.repo_root)
     eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
-    profile_allows_private = server.profile in ("owner_readonly", "core", "cos", "full")
+    profile_allows_private = _profile_allows_scoped_nonpublic(server)
     private_epic_names, private_epic_rels, _ = _collect_private_epic_scope(server.repo_root)
 
     ep_name: str | None = None
@@ -8879,7 +8942,7 @@ def _read_resource_finops(
     exclude_private_requested: bool = True,
 ) -> dict[str, Any]:
     sec_ctx = _security_context(server.repo_root)
-    profile_allows_private = server.profile in ("owner_readonly", "core", "cos", "full")
+    profile_allows_private = _profile_allows_scoped_nonpublic(server)
     gate = evaluate_mcp_resource_gate(
         profile_allows_private_opt_in=profile_allows_private,
         is_multi_user=sec_ctx["multi_user"],
@@ -9142,7 +9205,7 @@ def _tool_worktree_gc(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
     sec_ctx = _security_context(server.repo_root)
     exclude_private_req = _resolve_exclude_private_req(server, args)
     eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
-    profile_allows_private = server.profile in ("owner_readonly", "core", "cos", "full")
+    profile_allows_private = _profile_allows_scoped_nonpublic(server)
     private_epic_names, private_epic_rels, _ = _collect_private_epic_scope(server.repo_root)
     priv_wt_paths = {
         card_worktrees[uid]
@@ -12005,7 +12068,7 @@ def _enforce_card_lifecycle_privacy(
         )
         is_priv = bool(is_priv or item_scope == cs.SCOPE_LOCAL_PRIVATE)
     gate = evaluate_mcp_resource_gate(
-        profile_allows_private_opt_in=(server.profile in ("owner_readonly", "core", "cos", "full")),
+        profile_allows_private_opt_in=_profile_allows_scoped_nonpublic(server),
         is_multi_user=sec_ctx["multi_user"],
         is_private_stream=bool(is_priv or item_scope == cs.SCOPE_LOCAL_PRIVATE),
         exclude_private_requested=exclude_private_req,
@@ -12884,7 +12947,9 @@ def _tool_followon_add(server: "EosMcpServer", args: dict[str, Any]) -> dict[str
                 )
 
     trust_tier = "local_self"
-    if sec_ctx["multi_user"]:
+    if server.profile == "cloud_worker":
+        trust_tier = "untrusted_runner_stdout"
+    elif sec_ctx["multi_user"]:
         p_tier = cns_security.compute_trust_tier(
             raw_created_by or None, sec_ctx["local_handle"] or None, sec_ctx["team_cfg"]
         )
@@ -13003,6 +13068,165 @@ def _tool_followon_resolve(server: "EosMcpServer", args: dict[str, Any]) -> dict
     return out
 
 
+def _tool_cloud_brief(server: "CnsMcpServer", args: dict[str, Any]) -> dict[str, Any]:
+    """Render a PRIV-06-safe cloud brief via lazy runtime import of ``cns_cloud_brief``."""
+    ep, card_id = _resolve_server_epic_and_card(server, args, args.get("epic"), card_id=args["card_id"])
+    assert card_id is not None
+    _enforce_card_lifecycle_privacy(server, ep, card_id, args)
+    try:
+        import cns_cloud_brief as _ccb  # type: ignore[import-not-found]
+    except ImportError:
+        try:
+            from . import cns_cloud_brief as _ccb  # type: ignore[no-redef]
+        except ImportError as exc:
+            raise RuntimeError(
+                "cns_cloud_brief module is not available in this installation"
+            ) from exc
+    build_fn = getattr(_ccb, "build_cloud_brief")
+    import inspect as _inspect  # noqa: PLC0415
+
+    sig = _inspect.signature(build_fn)
+    params = sig.parameters
+    call_kwargs: dict[str, Any] = {}
+    if "epic" in params:
+        call_kwargs["epic"] = ep
+    if "epic_id" in params:
+        call_kwargs["epic_id"] = ep.name
+    if "card_id" in params:
+        call_kwargs["card_id"] = card_id
+    if "repo_root" in params:
+        call_kwargs["repo_root"] = server.repo_root
+    if "exclude_private" in params:
+        call_kwargs["exclude_private"] = True if server.profile == "cloud_worker" else bool(args.get("exclude_private", True))
+    res = build_fn(**call_kwargs) if ("repo_root" in params and "card_id" in params) else build_fn(server.repo_root, ep, card_id)
+    return _scrub_host_paths_obj(res if isinstance(res, dict) else {"ok": True, "brief": str(res)}, server.repo_root)
+
+
+def _enforce_server_binding(
+    server: "CnsMcpServer",
+    tool_name: str,
+    handler_args: dict[str, Any],
+) -> tuple[bool, str]:
+    """Enforce canonical ``(ep.name, card_id)`` binding across ALL argument aliases.
+
+    Inspects ``epic``, ``epics``, ``card_id``, ``card``, ``cards``,
+    ``source_epic``, ``source_card``, and composite ``OTHER_EPIC/S1-01`` forms.
+    Also injects the bound epic/card when omitted so bound ``cloud_worker``
+    tokens can never silently scan unrelated epics.
+    """
+    bind_epic = getattr(server, "bind_epic", None)
+    bind_card = getattr(server, "bind_card", None)
+    if not bind_epic and not bind_card:
+        return (True, "ok")
+    if bind_card and not bind_epic:
+        return (False, "Token has bind_card without bind_epic (fail-closed).")
+
+    try:
+        bound_ep, _ = _resolve_epic_and_card(server.repo_root, str(bind_epic))
+    except Exception as exc:  # noqa: BLE001
+        return (False, f"Bound epic {bind_epic!r} could not be resolved: {exc}")
+    canonical_epic = bound_ep.name
+    canonical_card = str(bind_card).strip() if bind_card else None
+
+    def _check_epic_ref(raw_ref: str, field: str) -> tuple[bool, str]:
+        try:
+            ref_ep, _ = _resolve_epic_and_card(server.repo_root, raw_ref)
+        except Exception as exc:  # noqa: BLE001
+            return (False, f"Argument {field!r}={raw_ref!r} failed canonical epic binding check: {exc}")
+        if ref_ep.name != canonical_epic:
+            return (
+                False,
+                f"Argument {field!r} resolved to epic {ref_ep.name!r}, which does not match token bind_epic {canonical_epic!r}.",
+            )
+        return (True, "ok")
+
+    def _check_card_ref(raw_ref: str, field: str) -> tuple[bool, str]:
+        val = str(raw_ref or "").strip()
+        if not val:
+            return (True, "ok")
+        if "/" in val:
+            prefix, tail = val.split("/", 1)
+            if prefix.strip():
+                ok_ep, err_ep = _check_epic_ref(prefix.strip(), field)
+                if not ok_ep:
+                    return (False, err_ep)
+            val = tail.strip()
+        if canonical_card is not None and val != canonical_card:
+            return (
+                False,
+                f"Argument {field!r} targets card {val!r}, which does not match token bind_card {canonical_card!r}.",
+            )
+        return (True, "ok")
+
+    # Validate explicit epic aliases
+    for ep_key in ("epic", "source_epic"):
+        raw_val = handler_args.get(ep_key)
+        if raw_val is not None and str(raw_val).strip():
+            ok, err = _check_epic_ref(str(raw_val).strip(), ep_key)
+            if not ok:
+                return (False, err)
+
+    raw_epics = handler_args.get("epics")
+    if isinstance(raw_epics, list):
+        for idx, item in enumerate(raw_epics):
+            if item is not None and str(item).strip():
+                ok, err = _check_epic_ref(str(item).strip(), f"epics[{idx}]")
+                if not ok:
+                    return (False, err)
+
+    # Validate explicit card aliases (including composite EPIC/CARD)
+    for card_key in ("card_id", "card", "source_card"):
+        raw_val = handler_args.get(card_key)
+        if raw_val is not None and str(raw_val).strip():
+            ok, err = _check_card_ref(str(raw_val).strip(), card_key)
+            if not ok:
+                return (False, err)
+
+    raw_cards = handler_args.get("cards")
+    if isinstance(raw_cards, list):
+        for idx, item in enumerate(raw_cards):
+            if item is not None and str(item).strip():
+                ok, err = _check_card_ref(str(item).strip(), f"cards[{idx}]")
+                if not ok:
+                    return (False, err)
+
+    # Pin omitted epic/card targets to the token binding so read tools cannot scan sibling epics.
+    if tool_name == "cns_followon_add":
+        if not str(handler_args.get("source_epic") or "").strip():
+            handler_args["source_epic"] = canonical_epic
+        if canonical_card and not str(handler_args.get("source_card") or "").strip():
+            handler_args["source_card"] = canonical_card
+    elif tool_name == "cns_preflight_check":
+        if not handler_args.get("epics"):
+            handler_args["epics"] = [canonical_epic]
+        if canonical_card and not handler_args.get("cards"):
+            handler_args["cards"] = [canonical_card]
+    elif tool_name in (
+        "cns_overview",
+        "cns_ready",
+        "cns_card_read",
+        "cns_cloud_brief",
+        "cns_search",
+        "cns_recall_related",
+        "cns_validate",
+        "cns_check_pr_proof",
+        "cns_board_post",
+        "cns_usage_record",
+        "cns_request_human_permission",
+    ):
+        if not str(handler_args.get("epic") or "").strip():
+            handler_args["epic"] = canonical_epic
+        if canonical_card:
+            if tool_name == "cns_board_post" and not str(handler_args.get("card") or "").strip():
+                handler_args["card"] = canonical_card
+            elif tool_name == "cns_usage_record" and not str(handler_args.get("card_id") or "").strip():
+                handler_args["card_id"] = canonical_card
+            elif tool_name == "cns_check_pr_proof" and not handler_args.get("cards"):
+                handler_args["cards"] = [canonical_card]
+
+    return (True, "ok")
+
+
 def _build_tool_registry() -> dict[str, McpToolSpec]:
     specs: tuple[McpToolSpec, ...] = (
         # ---- Tier: read (26 tools) ----
@@ -13048,6 +13272,21 @@ def _build_tool_registry() -> dict[str, McpToolSpec]:
                 required=["card_id"],
             ),
             handler=_tool_card_read,
+        ),
+        McpToolSpec(
+            name="cns_cloud_brief",
+            tier="read",
+            effect_class="read",
+            description="Build a PRIV-06-safe, secret-scanned cloud agent brief for a non-local_private card.",
+            input_schema=_schema(
+                {
+                    "card_id": {"type": "string", "description": "Card ID (e.g. S1-01) or EPIC_ID/CARD_ID."},
+                    "epic": {"type": "string", "description": "Optional epic ID or repo-relative path."},
+                    "exclude_private": {"type": "boolean", "description": "Exclude private streams/cards (always true for cloud_worker)."},
+                },
+                required=["card_id"],
+            ),
+            handler=_tool_cloud_brief,
         ),
         McpToolSpec(
             name="cns_search",
@@ -15278,11 +15517,18 @@ class CnsMcpServer:
         allowed_scopes: Any = None,
         viewer: Any = None,
         allow_repo_override: bool = False,
+        bind_epic: str | None = None,
+        bind_card: str | None = None,
+        is_http: bool = False,
     ) -> None:
         if profile not in VALID_MCP_PROFILES:
             raise ValueError(
                 f"Invalid MCP profile {profile!r}; expected one of {', '.join(VALID_MCP_PROFILES)}"
             )
+        clean_bind_epic = str(bind_epic).strip() if bind_epic is not None and str(bind_epic).strip() else None
+        clean_bind_card = str(bind_card).strip() if bind_card is not None and str(bind_card).strip() else None
+        if clean_bind_card is not None and clean_bind_epic is None:
+            raise ValueError("bind_epic is required whenever bind_card is set")
         clean_agent = str(agent or "").strip() or "cos-agent"
         resolved_root = Path(repo_root).expanduser().resolve()
         self.profile = profile
@@ -15290,11 +15536,18 @@ class CnsMcpServer:
         self.caller_identity = str(caller_identity or "").strip() or None
         self.caller_label = str(caller_label or "").strip() or None
         self.allowed_scopes: frozenset[str] | None = _validate_server_allowed_scopes(allowed_scopes)
+        if self.profile == "cloud_worker" and self.allowed_scopes is not None and "local_private" in self.allowed_scopes:
+            raise ValueError("local_private scope is unconditionally forbidden for cloud_worker servers (D-20261220-06)")
+        self.bind_epic: str | None = clean_bind_epic
+        self.bind_card: str | None = clean_bind_card
+        self.is_http: bool = bool(is_http)
         self.viewer = viewer
         self.allow_repo_override: bool = bool(
             allow_repo_override
-            and profile != "inbox_only"
+            and profile not in ("inbox_only", "cloud_worker")
             and self.allowed_scopes is None
+            and self.bind_epic is None
+            and self.bind_card is None
             and self.viewer is None
             and self.caller_identity is None
         )
@@ -15437,6 +15690,8 @@ class CnsMcpServer:
 
     def _effective_tool_registry(self) -> dict[str, McpToolSpec]:
         """Return built-in TOOL_REGISTRY with zero overhead unless extensions are installed."""
+        if self.profile == "cloud_worker":
+            return TOOL_REGISTRY
         if cns_extensions is None or not cns_extensions.has_installed_extensions():
             return TOOL_REGISTRY
         gen = cns_extensions.registry_generation()
@@ -15487,6 +15742,8 @@ class CnsMcpServer:
         if decision != "allow":
             return (False, decision)
         if self.profile == "core" and spec.name not in CORE_PROFILE_TOOLS:
+            return (False, "deny_profile")
+        if self.profile == "cloud_worker" and spec.name not in CLOUD_WORKER_PROFILE_TOOLS:
             return (False, "deny_profile")
         ext_allowed = self._ext_allowed_profiles.get(spec.name)
         if ext_allowed is not None and self.profile not in ext_allowed:
@@ -15694,6 +15951,17 @@ class CnsMcpServer:
 
         target_server: CnsMcpServer = self
         handler_args: dict[str, Any] = dict(arguments)
+        bind_ok, bind_err = _enforce_server_binding(self, clean_name, handler_args)
+        if not bind_ok:
+            return self._error_tool_result(
+                "ProfileDeniedError",
+                bind_err,
+                extra={
+                    "tool": clean_name,
+                    "profile": self.profile,
+                    "gate_decision": "deny_epic_or_card_binding_mismatch",
+                },
+            )
         if self.allow_repo_override and repo_param_name in handler_args:
             raw_repo_override = handler_args.pop(repo_param_name)
             if not self._repo_unresolved:
@@ -16128,15 +16396,15 @@ class CnsMcpServer:
                     )
                 result = self._handle_resources_read(params)
             elif method == "prompts/list":
-                if self.profile == "inbox_only":
+                if self.profile in ("inbox_only", "cloud_worker"):
                     result = {"prompts": []}
                 else:
                     result = {"prompts": [dict(p) for p in _PROMPT_DEFS.values()]}
             elif method == "prompts/get":
-                if self.profile == "inbox_only":
+                if self.profile in ("inbox_only", "cloud_worker"):
                     raise _JsonRpcError(
                         -32602,
-                        "ProfileDeniedError: prompts/get is not permitted under MCP profile 'inbox_only'",
+                        f"ProfileDeniedError: prompts/get is not permitted under MCP profile {self.profile!r}",
                     )
                 result = self._handle_prompts_get(params)
             else:
@@ -16433,6 +16701,7 @@ def format_mcp_client_config(
 
 
 __all__ = [
+    "CLOUD_WORKER_PROFILE_TOOLS",
     "CORE_PROFILE_TOOLS",
     "CnsMcpServer",
     "DEFAULT_MCP_PROFILE",

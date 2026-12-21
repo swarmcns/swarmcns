@@ -2706,6 +2706,10 @@ except ImportError:  # pragma: no cover - package-relative fallback
             ".gemini/**",
             ".claude/**",
             ".codex/**",
+            ".antigravity/**",
+            ".openhands/**",
+            ".devin/**",
+            ".cns-cloud/**",
             ".env",
             ".env.*",
             "lakefile.lean",
@@ -7776,11 +7780,57 @@ VALID_MCP_PROFILES: tuple[str, ...] = (
     "readonly",
     "owner_readonly",
     "inbox_only",
+    "cloud_worker",
     "core",
     "cos",
     "full",
 )
 DEFAULT_MCP_PROFILE: str = "core"
+
+CLOUD_DISPATCH_GATE_DECISIONS: tuple[str, ...] = (
+    "allow_cloud_dispatch",
+    "deny_cloud_runner_not_opted_in",
+    "deny_kill_switch_or_paused",
+    "deny_local_private_card",
+    "deny_scope_disallowed_by_posture",
+    "deny_priv06_or_secret_leak",
+    "deny_quarantined_held_or_unapproved",
+    "deny_budget_or_lease_blocked",
+)
+
+
+def evaluate_cloud_dispatch_gate(
+    cloud_runner_opted_in: bool,
+    kill_or_pause_active: bool,
+    card_is_local_private: bool,
+    scope_allowed_for_posture: bool,
+    priv06_and_secrets_clean: bool,
+    quarantine_and_approval_clear: bool,
+    budget_and_lease_ok: bool,
+) -> str:
+    """Pure 128-state finite gate for dispatching work to a remote/cloud runner.
+
+    Exported into Lean 4 (``CnsFormal/CloudDispatchGateMatrix.lean``) by
+    ``scripts/export_cns_tables_to_lean.py``.
+
+    ``card_is_local_private=True`` unconditionally denies cloud dispatch with
+    ``"deny_local_private_card"`` (zero unlock override per ``D-20261220-06``).
+    """
+    if not bool(cloud_runner_opted_in):
+        return "deny_cloud_runner_not_opted_in"
+    if bool(kill_or_pause_active):
+        return "deny_kill_switch_or_paused"
+    if bool(card_is_local_private):
+        return "deny_local_private_card"
+    if not bool(scope_allowed_for_posture):
+        return "deny_scope_disallowed_by_posture"
+    if not bool(priv06_and_secrets_clean):
+        return "deny_priv06_or_secret_leak"
+    if not bool(quarantine_and_approval_clear):
+        return "deny_quarantined_held_or_unapproved"
+    if not bool(budget_and_lease_ok):
+        return "deny_budget_or_lease_blocked"
+    return "allow_cloud_dispatch"
 
 
 _STORAGE_MOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")

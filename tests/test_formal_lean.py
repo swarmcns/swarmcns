@@ -400,6 +400,7 @@ def test_mcp_profile_matrix_theorems_and_live_python_parity() -> None:
         "full_allows_non_escape_tiers_only",
         "only_human_only_escape_returns_deny_human_only",
         "read_tier_allowed_in_standard_profiles",
+        "cloud_worker_allows_read_and_cos_write_only",
     )
     for thm in required_theorems:
         assert re.search(rf"\btheorem\s+{re.escape(thm)}\b", mcp_text), f"Missing theorem {thm}"
@@ -410,7 +411,7 @@ def test_mcp_profile_matrix_theorems_and_live_python_parity() -> None:
         flags=re.MULTILINE,
     )
     expected_count = len(cns_mcp.VALID_MCP_PROFILES) * len(cns_mcp.VALID_MCP_TOOL_TIERS)
-    assert len(arms) == expected_count == 30
+    assert len(arms) == expected_count == 35
 
     parsed = {(profile, tier): decision for profile, tier, decision in arms}
     for profile in cns_mcp.VALID_MCP_PROFILES:
@@ -798,11 +799,58 @@ def test_skeptic_done_gate_matrix_theorems_and_live_python_parity() -> None:
                         assert parsed[(a, ul, sk, hd, ro)] == expected
 
 
+def test_cloud_worker_token_and_dispatch_gate_matrices_parity() -> None:
+    import cns_config
+    import cns_mcp_http
+
+    tok_txt = (LEAN_DIR / "CnsFormal" / "CloudWorkerTokenGateMatrix.lean").read_text(encoding="utf-8")
+    assert "sorry" not in tok_txt
+    tok_arms = re.findall(
+        r"^\s*\|\s*(true|false),\s*(true|false),\s*(true|false),\s*(true|false),\s*(true|false),\s*(true|false),\s*(true|false)\s*=>\s*CloudWorkerTokenDecision\.(\w+)\s*$",
+        tok_txt,
+        flags=re.MULTILINE,
+    )
+    assert len(tok_arms) == 128
+    tok_map = {tuple(x == "true" for x in row[:-1]): row[-1] for row in tok_arms}
+    for bits in (
+        (a, b, c, d, e, f, g)
+        for a in (False, True)
+        for b in (False, True)
+        for c in (False, True)
+        for d in (False, True)
+        for e in (False, True)
+        for f in (False, True)
+        for g in (False, True)
+    ):
+        assert tok_map[bits] == cns_mcp_http.evaluate_cloud_worker_token_gate(*bits)
+
+    disp_txt = (LEAN_DIR / "CnsFormal" / "CloudDispatchGateMatrix.lean").read_text(encoding="utf-8")
+    assert "sorry" not in disp_txt
+    disp_arms = re.findall(
+        r"^\s*\|\s*(true|false),\s*(true|false),\s*(true|false),\s*(true|false),\s*(true|false),\s*(true|false),\s*(true|false)\s*=>\s*CloudDispatchDecision\.(\w+)\s*$",
+        disp_txt,
+        flags=re.MULTILINE,
+    )
+    assert len(disp_arms) == 128
+    disp_map = {tuple(x == "true" for x in row[:-1]): row[-1] for row in disp_arms}
+    for bits in (
+        (a, b, c, d, e, f, g)
+        for a in (False, True)
+        for b in (False, True)
+        for c in (False, True)
+        for d in (False, True)
+        for e in (False, True)
+        for f in (False, True)
+        for g in (False, True)
+    ):
+        assert disp_map[bits] == cns_config.evaluate_cloud_dispatch_gate(*bits)
+
+
 def test_visibility_exception_gate_matrix_theorems_and_live_python_parity() -> None:
     root_lean = (LEAN_DIR / "CnsFormal.lean").read_text(encoding="utf-8")
     all_mods = sorted((LEAN_DIR / "CnsFormal").glob("*.lean"))
-    assert len(all_mods) == 83
-    assert len(exporter.generate_lean_files()) == 83
+    assert len(all_mods) == 85
+    assert len(exporter.generate_lean_files()) == 85
     assert re.search(r"^import\s+CnsFormal\.HebbianSignalGateMatrix\s*$", root_lean, flags=re.MULTILINE)
     assert re.search(r"^import\s+CnsFormal\.VisibilityExceptionGateMatrix\s*$", root_lean, flags=re.MULTILINE)
     assert re.search(r"^import\s+CnsFormal\.SpiPluginMonotonicGateMatrix\s*$", root_lean, flags=re.MULTILINE)
@@ -810,6 +858,8 @@ def test_visibility_exception_gate_matrix_theorems_and_live_python_parity() -> N
     assert re.search(r"^import\s+CnsFormal\.MultiMountLeaseGateMatrix\s*$", root_lean, flags=re.MULTILINE)
     assert re.search(r"^import\s+CnsFormal\.TriStateValidationGateMatrix\s*$", root_lean, flags=re.MULTILINE)
     assert re.search(r"^import\s+CnsFormal\.ScopeMatchedDispatchMatrix\s*$", root_lean, flags=re.MULTILINE)
+    assert re.search(r"^import\s+CnsFormal\.CloudWorkerTokenGateMatrix\s*$", root_lean, flags=re.MULTILINE)
+    assert re.search(r"^import\s+CnsFormal\.CloudDispatchGateMatrix\s*$", root_lean, flags=re.MULTILINE)
 
     txt = (LEAN_DIR / "CnsFormal" / "VisibilityExceptionGateMatrix.lean").read_text(encoding="utf-8")
     required_theorems = (

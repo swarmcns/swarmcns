@@ -37,7 +37,7 @@ import stat
 import threading
 import time
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -67,9 +67,36 @@ VALID_MCP_HTTP_PROFILES: tuple[str, ...] = (
     "readonly",
     "owner_readonly",
     "inbox_only",
+    "cloud_worker",
     "cos",
     "full",
 )
+
+_MCP_HTTP_CEILING_CHAIN: dict[str, int] = {
+    "cloud_worker": 0,
+    "core": 1,
+    "cos": 2,
+    "full": 3,
+}
+
+CLOUD_WORKER_TOKEN_GATE_DECISIONS: tuple[str, ...] = (
+    "allow_cloud_worker_call",
+    "deny_ttl_missing_or_exceeds_max",
+    "deny_token_expired_or_revoked",
+    "deny_repo_binding_mismatch",
+    "deny_local_private_scope",
+    "deny_human_only_escape",
+    "deny_tool_not_in_cloud_allowlist",
+    "deny_epic_or_card_binding_mismatch",
+)
+
+CLOUD_WORKER_DEFAULT_TTL_SECONDS: int = 14400  # 4h
+CLOUD_WORKER_MIN_TTL_SECONDS: int = 60
+CLOUD_WORKER_MAX_TTL_SECONDS: int = 86400  # 24h
+CLOUD_WORKER_MAX_BODY_BYTES: int = 256 * 1024  # 256 KB
+CLOUD_WORKER_MAX_BATCH_SIZE: int = 8
+CLOUD_WORKER_RATE_LIMIT_PER_MIN: int = 30
+_TERMINAL_CARD_STATUSES: frozenset[str] = frozenset({"done", "deferred", "dropped", "moved"})
 
 VALID_MCP_HTTP_AUTH_DECISIONS: tuple[str, ...] = (
     "allow_mcp_http",
@@ -174,6 +201,57 @@ def evaluate_mcp_http_auth_gate(
     return "allow_mcp_http"
 
 
+def evaluate_cloud_worker_token_gate(
+    ttl_valid: bool,
+    token_live: bool,
+    repo_matched: bool,
+    requests_local_private: bool,
+    is_human_only_escape: bool,
+    tool_allowlisted: bool,
+    binding_matched: bool,
+) -> str:
+    """Pure 128-state finite gate for ``cloud_worker`` MCP HTTP token authorization.
+
+    Exported into Lean 4 (``CnsFormal/CloudWorkerTokenGateMatrix.lean``) by
+    ``scripts/export_cns_tables_to_lean.py``.
+
+    ``requests_local_private=True`` unconditionally denies with
+    ``"deny_local_private_scope"`` (zero unlock override per ``D-20261220-06``).
+    """
+    if not bool(ttl_valid):
+        return "deny_ttl_missing_or_exceeds_max"
+    if not bool(token_live):
+        return "deny_token_expired_or_revoked"
+    if not bool(repo_matched):
+        return "deny_repo_binding_mismatch"
+    if bool(requests_local_private):
+        return "deny_local_private_scope"
+    if bool(is_human_only_escape):
+        return "deny_human_only_escape"
+    if not bool(tool_allowlisted):
+        return "deny_tool_not_in_cloud_allowlist"
+    if not bool(binding_matched):
+        return "deny_epic_or_card_binding_mismatch"
+    return "allow_cloud_worker_call"
+
+
+def profile_leq(token_profile: str, server_profile: str) -> bool:
+    """Monotonic ceiling clamping for MCP HTTP bearer tokens.
+
+    Allows ``cloud_worker <= core <= cos <= full`` while always dispatching
+    strictly at ``token_profile`` (never widening). Isolated profiles
+    (``readonly``, ``owner_readonly``, ``inbox_only``) continue to require
+    exact equality to preserve existing least-privilege boundaries.
+    """
+    if token_profile not in VALID_MCP_HTTP_PROFILES or server_profile not in VALID_MCP_HTTP_PROFILES:
+        return False
+    if token_profile == server_profile:
+        return True
+    if token_profile in _MCP_HTTP_CEILING_CHAIN and server_profile in _MCP_HTTP_CEILING_CHAIN:
+        return _MCP_HTTP_CEILING_CHAIN[token_profile] <= _MCP_HTTP_CEILING_CHAIN[server_profile]
+    return False
+
+
 def is_loopback_bind_host(host: str) -> bool:
     """Return True iff ``host`` is strictly one of ``127.0.0.1``, ``::1``, or ``localhost``.
 
@@ -240,6 +318,242 @@ def is_allowed_http_host_header(
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _repo_root_sha256(repo_root: Path | str) -> str:
+    resolved = str(Path(repo_root).expanduser().resolve())
+    return hashlib.sha256(resolved.encode("utf-8")).hexdigest()
+
+
+def _parse_utc_iso(raw: Any) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    clean = raw.strip()
+    if not clean:
+        return None
+    if clean.endswith("Z"):
+        clean = clean[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(clean)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(timezone.utc)
+
+
+def _is_token_expired(record: Mapping[str, Any], *, now_utc: datetime | None = None) -> bool:
+    raw_exp = record.get("expires_at")
+    if raw_exp is None:
+        return False
+    exp_dt = _parse_utc_iso(raw_exp)
+    if exp_dt is None:
+        return True
+    now = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    return now >= exp_dt
+
+
+def _validate_cloud_worker_ttl(ttl_seconds: int | None) -> int:
+    if ttl_seconds is None:
+        return CLOUD_WORKER_DEFAULT_TTL_SECONDS
+    if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int):
+        raise ValueError(
+            f"cloud_worker ttl_seconds must be an integer between {CLOUD_WORKER_MIN_TTL_SECONDS} and {CLOUD_WORKER_MAX_TTL_SECONDS}"
+        )
+    if ttl_seconds < CLOUD_WORKER_MIN_TTL_SECONDS or ttl_seconds > CLOUD_WORKER_MAX_TTL_SECONDS:
+        raise ValueError(
+            f"cloud_worker ttl_seconds={ttl_seconds} out of allowed range [{CLOUD_WORKER_MIN_TTL_SECONDS}, {CLOUD_WORKER_MAX_TTL_SECONDS}]"
+        )
+    return int(ttl_seconds)
+
+
+def _validate_binding_args(bind_epic: str | None, bind_card: str | None) -> tuple[str | None, str | None]:
+    clean_epic = str(bind_epic).strip() if bind_epic is not None and str(bind_epic).strip() else None
+    clean_card = str(bind_card).strip() if bind_card is not None and str(bind_card).strip() else None
+    if clean_epic is not None:
+        if "\x00" in clean_epic or ".." in Path(clean_epic).parts or clean_epic.startswith("/"):
+            raise ValueError(f"Invalid bind_epic value: {bind_epic!r}")
+    if clean_card is not None:
+        if clean_epic is None:
+            raise ValueError("bind_epic is required whenever bind_card is set")
+        if "\x00" in clean_card or "/" in clean_card or "\\" in clean_card or ".." in clean_card:
+            raise ValueError(f"Invalid bind_card value: {bind_card!r}")
+    return clean_epic, clean_card
+
+
+_CARD_STATUS_LINE_RE = re.compile(r"^status\s*:\s*['\"]?([A-Za-z0-9_-]+)['\"]?\s*(?:#.*)?$")
+
+
+def _write_token_store_0600(
+    token_path: Path,
+    tokens_map: dict[str, Any],
+    *,
+    schema_version: int = 1,
+    updated_at: str | None = None,
+) -> None:
+    """Single atomic 0o600 writer for ``mcp_http_tokens.json`` (keeps atomic-write ratchet minimal)."""
+    payload = {
+        "schema_version": int(schema_version or 1),
+        "updated_at": updated_at or _utc_now_iso(),
+        "tokens": tokens_map,
+    }
+    atomic_write_json(token_path, payload, indent=2, ensure_ascii=False, mode=0o600)
+    if os.name != "nt":
+        try:
+            os.chmod(token_path, 0o600)
+        except OSError as exc:
+            import logging
+
+            logging.getLogger(__name__).warning("chmod 0600 failed for %s: %s", token_path, exc)
+
+
+def _read_card_frontmatter_status_fast(repo_root: Path, card_path: Path) -> str | None:
+    """Lock-free O(1) read of YAML frontmatter ``status`` via Storage SPI."""
+    try:
+        cs = _storage_spi()
+        try:
+            import cns_storage_git as _csg  # noqa: F401,PLC0415
+        except ImportError:  # pragma: no cover
+            from . import cns_storage_git as _csg  # noqa: F401,PLC0415
+        reg = cs.StoreRegistry.for_repo(repo_root)
+        ref = reg.to_ref(card_path, repo_root=repo_root, for_write=False)
+        prov = reg.get_provider(ref.mount)
+        viewer = cs.ViewerContext.create(
+            "cloud_worker_token_check",
+            visible=frozenset({"public", "repo_private"}),
+            is_static_export=False,
+            multi_user=False,
+        )
+        raw_bytes, _truncated = prov.read_local_path_bounded(card_path, viewer=viewer, max_bytes=8192)
+        chunk = raw_bytes.decode("utf-8", errors="replace")
+    except Exception as exc:  # noqa: BLE001
+        exc_name = type(exc).__name__
+        if exc_name in ("ArtifactLockedError", "ArtifactRedactedError", "ScopeViolationError"):
+            return "__locked__"
+        return None
+    lines = chunk.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return None
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        m = _CARD_STATUS_LINE_RE.match(line.strip())
+        if m:
+            return m.group(1).strip().lower()
+    return None
+
+
+def _resolve_epic_dir_for_binding_fast(repo_root: Path, bind_epic: str) -> Path | None:
+    """Resolve ``bind_epic`` to an on-disk epic directory without acquiring ``epic_lock``."""
+    resolved_root = repo_root.expanduser().resolve()
+    cand_rel = (resolved_root / bind_epic).resolve()
+    if cand_rel.is_relative_to(resolved_root):
+        if (cand_rel / "_cns" / "work").is_dir() or (cand_rel / "_eos" / "work").is_dir():
+            return cand_rel
+    if (resolved_root / "_cns" / "work").is_dir() or (resolved_root / "_eos" / "work").is_dir():
+        if resolved_root.name == bind_epic or bind_epic in (".", resolved_root.name):
+            return resolved_root
+    target_name = Path(bind_epic.rstrip("/")).name
+    for parent_name in ("specs", "epics"):
+        parent_dir = resolved_root / parent_name
+        if not parent_dir.is_dir():
+            continue
+        direct = (parent_dir / target_name).resolve()
+        if direct.is_relative_to(resolved_root) and (
+            (direct / "_cns" / "work").is_dir() or (direct / "_eos" / "work").is_dir()
+        ):
+            return direct
+    # Check .cns-local / internal/private streams lightly (depth <= 2)
+    for base in (resolved_root, resolved_root / "internal" / "private"):
+        if not base.is_dir():
+            continue
+        try:
+            for entry in base.iterdir():
+                if not entry.is_dir():
+                    continue
+                if entry.name == target_name and (
+                    (entry / "_cns" / "work").is_dir() or (entry / "_eos" / "work").is_dir()
+                ):
+                    return entry.resolve()
+        except OSError:
+            continue
+    return None
+
+
+def _check_bound_card_terminal_or_missing(
+    repo_root: Path | str,
+    bind_epic: str,
+    bind_card: str,
+) -> tuple[bool, str]:
+    """Return ``(should_revoke, reason)`` for a card-bound ``cloud_worker`` token."""
+    resolved_root = Path(repo_root).expanduser().resolve()
+    ep_dir = _resolve_epic_dir_for_binding_fast(resolved_root, bind_epic)
+    if ep_dir is None:
+        return (True, "bound_epic_missing")
+    card_path: Path | None = None
+    for state_dir in ("_cns", "_eos"):
+        cand = ep_dir / state_dir / "work" / f"{bind_card}.md"
+        if cand.is_file() and not cand.is_symlink():
+            card_path = cand
+            break
+    if card_path is None:
+        return (True, "bound_card_missing")
+    status = _read_card_frontmatter_status_fast(resolved_root, card_path)
+    if status == "__locked__":
+        return (True, "bound_card_local_private_or_locked")
+    if status in _TERMINAL_CARD_STATUSES:
+        return (True, f"bound_card_status_{status}")
+    return (False, "active")
+
+
+def _lazy_revoke_token_label(token_path: Path, label: str, *, reason: str) -> None:
+    """Best-effort atomic lazy revocation of a single token record."""
+    lock = _token_store_lock_for(token_path)
+    try:
+        with lock:
+            ok, parsed, _st = _read_0600_json_nofollow(token_path)
+            if not ok or parsed is None:
+                return
+            tokens_map = dict(parsed.get("tokens") or {})
+            existing = tokens_map.get(label)
+            if not isinstance(existing, dict) or bool(existing.get("revoked", False)):
+                return
+            updated = dict(existing)
+            now_iso = _utc_now_iso()
+            updated["revoked"] = True
+            updated["revoked_at"] = now_iso
+            updated["revoked_reason"] = str(reason or "auto_revoked")[:128]
+            tokens_map[label] = updated
+            _write_token_store_0600(
+                token_path,
+                tokens_map,
+                schema_version=int(parsed.get("schema_version") or 1),
+                updated_at=now_iso,
+            )
+    except Exception as exc:  # noqa: BLE001 — fail-closed check still rejects caller even if write fails
+        import logging
+
+        logging.getLogger(__name__).warning("lazy revoke failed for token %s: %s", label, exc)
+
+
+def _load_token_allowed_scopes_for_profile(
+    record: Mapping[str, Any],
+    profile: str,
+) -> tuple[bool, list[str], str]:
+    """Validate ``allowed_scopes`` enforcing strict ``cloud_worker`` rules per ``D-20261220-06``."""
+    if profile == "cloud_worker":
+        if "allowed_scopes" not in record or record.get("allowed_scopes") is None:
+            return False, [], "cloud_worker_missing_allowed_scopes"
+        try:
+            scopes = _validate_allowed_scopes_value(record.get("allowed_scopes"))
+        except ValueError as exc:
+            return False, [], f"invalid_allowed_scopes: {exc}"
+        if not scopes:
+            return False, [], "cloud_worker_empty_allowed_scopes"
+        if "local_private" in scopes:
+            return False, [], "deny_local_private_scope"
+        return True, scopes, "ok"
+    return _load_token_allowed_scopes(record)
 
 
 def _assert_safe_eos_local_file(
@@ -407,11 +721,22 @@ def ensure_mcp_http_token(
     profile: str = "readonly",
     rotate: bool = False,
     allowed_scopes: Sequence[str] | frozenset[str] | set[str] | None = None,
+    ttl_seconds: int | None = None,
+    bind_epic: str | None = None,
+    bind_card: str | None = None,
 ) -> dict[str, Any]:
     """Create or rotate a SHA-256 hashed MCP HTTP bearer token in ``0o600`` ``.cns-local/mcp_http_tokens.json``.
 
     The plaintext ``token`` is returned ONLY when a token is newly created or
     rotated; it is NEVER persisted to disk or written to audit logs.
+
+    For ``profile == "cloud_worker"``:
+      - Requires ``60 <= ttl_seconds <= 86400`` (default ``14400`` = 4h).
+      - Persists UTC ``expires_at`` and ``repo_root_sha256``.
+      - Requires non-empty ``allowed_scopes`` (default ``["public"]``) and
+        unconditionally forbids ``"local_private"`` (zero unlock override).
+      - Supports optional ``bind_epic`` / ``bind_card`` (requiring ``bind_epic``
+        whenever ``bind_card`` is set).
     """
     clean_label = _validate_label(label)
     if profile not in VALID_MCP_HTTP_PROFILES:
@@ -419,6 +744,21 @@ def ensure_mcp_http_token(
             f"Invalid MCP HTTP profile {profile!r}; expected one of {', '.join(VALID_MCP_HTTP_PROFILES)}"
         )
     explicit_scopes = _validate_allowed_scopes_value(allowed_scopes) if allowed_scopes is not None else None
+    clean_bind_epic, clean_bind_card = _validate_binding_args(bind_epic, bind_card)
+    eff_ttl: int | None = None
+    if profile == "cloud_worker":
+        eff_ttl = _validate_cloud_worker_ttl(ttl_seconds)
+        if explicit_scopes is not None:
+            if not explicit_scopes:
+                raise ValueError("cloud_worker allowed_scopes must be non-empty")
+            if "local_private" in explicit_scopes:
+                raise ValueError(
+                    "local_private scope is unconditionally forbidden for cloud_worker tokens (D-20261220-06)"
+                )
+    elif ttl_seconds is not None:
+        if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or ttl_seconds < 60:
+            raise ValueError("ttl_seconds must be an integer >= 60")
+        eff_ttl = int(ttl_seconds)
 
     token_path = _assert_safe_eos_local_file(repo_root, "mcp_http_tokens.json", create_dir=True)
     lock = _token_store_lock_for(token_path)
@@ -434,8 +774,20 @@ def ensure_mcp_http_token(
         tokens_map = dict(store.get("tokens") or {})
         existing = tokens_map.get(clean_label)
 
-        if isinstance(existing, dict) and not bool(existing.get("revoked", False)) and not rotate:
-            _sc_ok, existing_scopes, _sc_reason = _load_token_allowed_scopes(existing)
+        existing_expired = (
+            isinstance(existing, dict)
+            and profile == "cloud_worker"
+            and _is_token_expired(existing)
+        )
+        if (
+            isinstance(existing, dict)
+            and not bool(existing.get("revoked", False))
+            and not existing_expired
+            and not rotate
+        ):
+            _sc_ok, existing_scopes, _sc_reason = _load_token_allowed_scopes_for_profile(
+                existing, str(existing.get("profile") or profile)
+            )
             return {
                 "ok": True,
                 "created": False,
@@ -446,19 +798,38 @@ def ensure_mcp_http_token(
                 "fingerprint": str(existing.get("fingerprint") or ""),
                 "token": None,
                 "token_path": str(token_path),
+                "ttl_seconds": existing.get("ttl_seconds"),
+                "expires_at": existing.get("expires_at"),
+                "repo_root_sha256": existing.get("repo_root_sha256"),
+                "bind_epic": existing.get("bind_epic"),
+                "bind_card": existing.get("bind_card"),
             }
 
         raw_token = f"cns_mcp_{secrets.token_urlsafe(32)}"
         digest, fingerprint = _token_sha256_and_fingerprint(raw_token)
-        now_iso = _utc_now_iso()
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat().replace("+00:00", "Z")
         is_rotation = isinstance(existing, dict)
         if explicit_scopes is not None:
             eff_scopes = explicit_scopes
         elif is_rotation and isinstance(existing, dict):
-            _sc_ok, prev_scopes, _sc_reason = _load_token_allowed_scopes(existing)
+            _sc_ok, prev_scopes, _sc_reason = _load_token_allowed_scopes_for_profile(existing, profile)
             eff_scopes = prev_scopes if _sc_ok else ["public"]
         else:
             eff_scopes = _default_token_allowed_scopes(repo_root, profile)
+        if profile == "cloud_worker":
+            if not eff_scopes:
+                eff_scopes = ["public"]
+            if "local_private" in eff_scopes:
+                raise ValueError(
+                    "local_private scope is unconditionally forbidden for cloud_worker tokens (D-20261220-06)"
+                )
+        repo_hash = _repo_root_sha256(repo_root)
+        expires_at_iso: str | None = (
+            (now_dt + timedelta(seconds=eff_ttl)).isoformat().replace("+00:00", "Z")
+            if eff_ttl is not None
+            else None
+        )
         entry: dict[str, Any] = {
             "label": clean_label,
             "profile": profile,
@@ -469,18 +840,15 @@ def ensure_mcp_http_token(
             "rotated_at": now_iso if is_rotation else None,
             "revoked": False,
         }
+        if profile == "cloud_worker" or eff_ttl is not None:
+            entry["ttl_seconds"] = eff_ttl
+            entry["expires_at"] = expires_at_iso
+            entry["repo_root_sha256"] = repo_hash
+        if profile == "cloud_worker" or clean_bind_epic is not None or clean_bind_card is not None:
+            entry["bind_epic"] = clean_bind_epic
+            entry["bind_card"] = clean_bind_card
         tokens_map[clean_label] = entry
-        payload = {
-            "schema_version": 1,
-            "updated_at": now_iso,
-            "tokens": tokens_map,
-        }
-        atomic_write_json(token_path, payload, indent=2, ensure_ascii=False, mode=0o600)
-        if os.name != "nt":
-            try:
-                os.chmod(token_path, 0o600)
-            except OSError:
-                pass
+        _write_token_store_0600(token_path, tokens_map, schema_version=1, updated_at=now_iso)
         return {
             "ok": True,
             "created": not is_rotation,
@@ -491,6 +859,11 @@ def ensure_mcp_http_token(
             "fingerprint": fingerprint,
             "token": raw_token,
             "token_path": str(token_path),
+            "ttl_seconds": eff_ttl,
+            "expires_at": expires_at_iso,
+            "repo_root_sha256": repo_hash if (profile == "cloud_worker" or eff_ttl is not None) else None,
+            "bind_epic": clean_bind_epic,
+            "bind_card": clean_bind_card,
         }
 
 
@@ -500,13 +873,19 @@ def rotate_bearer_token(
     label: str = "default",
     profile: str | None = None,
     allowed_scopes: Sequence[str] | frozenset[str] | set[str] | None = None,
+    ttl_seconds: int | None = None,
+    bind_epic: str | None = None,
+    bind_card: str | None = None,
 ) -> dict[str, Any]:
     """Rotate a bearer token in ``0o600`` ``.cns-local/mcp_http_tokens.json``, preserving existing profile & scopes if omitted."""
     clean_label = _validate_label(label)
     token_path = _assert_safe_eos_local_file(repo_root, "mcp_http_tokens.json", create_dir=True)
     eff_profile = profile
     eff_scopes = allowed_scopes
-    if (eff_profile is None or eff_scopes is None) and token_path.exists():
+    eff_ttl = ttl_seconds
+    eff_bind_epic = bind_epic
+    eff_bind_card = bind_card
+    if token_path.exists():
         lock = _token_store_lock_for(token_path)
         with lock:
             ok, parsed, reason = _read_0600_json_nofollow(token_path)
@@ -517,15 +896,160 @@ def rotate_bearer_token(
                 if eff_profile is None and rec.get("profile") in VALID_MCP_HTTP_PROFILES:
                     eff_profile = str(rec["profile"])
                 if eff_scopes is None:
-                    _sc_ok, prev_scopes, _sc_reason = _load_token_allowed_scopes(rec)
+                    _sc_ok, prev_scopes, _sc_reason = _load_token_allowed_scopes_for_profile(
+                        rec, str(eff_profile or rec.get("profile") or "readonly")
+                    )
                     eff_scopes = prev_scopes if _sc_ok else ["public"]
+                if eff_ttl is None and rec.get("ttl_seconds") is not None:
+                    eff_ttl = rec.get("ttl_seconds")
+                if eff_bind_epic is None and rec.get("bind_epic") is not None:
+                    eff_bind_epic = str(rec.get("bind_epic"))
+                if eff_bind_card is None and rec.get("bind_card") is not None:
+                    eff_bind_card = str(rec.get("bind_card"))
     return ensure_mcp_http_token(
         repo_root,
         label=clean_label,
         profile=eff_profile or "readonly",
         rotate=True,
         allowed_scopes=eff_scopes,
+        ttl_seconds=eff_ttl,
+        bind_epic=eff_bind_epic,
+        bind_card=eff_bind_card,
     )
+
+
+def list_mcp_http_tokens(repo_root: Path | str) -> dict[str, Any]:
+    """Return metadata-only listing of MCP HTTP tokens (ZERO plaintext token or SHA-256 digest)."""
+    try:
+        token_path = _assert_safe_eos_local_file(repo_root, "mcp_http_tokens.json", create_dir=False)
+    except (PermissionError, FileNotFoundError, OSError) as exc:
+        return {
+            "ok": False,
+            "token_store_valid": False,
+            "reason": f"token_store_unsafe: {exc}",
+            "tokens": [],
+        }
+    if not token_path.exists():
+        return {
+            "ok": True,
+            "token_store_valid": False,
+            "token_path": str(token_path),
+            "tokens": [],
+        }
+    lock = _token_store_lock_for(token_path)
+    with lock:
+        ok, parsed, reason = _read_0600_json_nofollow(token_path)
+    if not ok or parsed is None:
+        return {
+            "ok": False,
+            "token_store_valid": False,
+            "token_path": str(token_path),
+            "reason": reason,
+            "tokens": [],
+        }
+    now_utc = datetime.now(timezone.utc)
+    expected_repo_hash = _repo_root_sha256(repo_root)
+    rows: list[dict[str, Any]] = []
+    for lbl, rec in sorted((parsed.get("tokens") or {}).items()):
+        if not isinstance(rec, dict):
+            continue
+        prof = str(rec.get("profile") or "")
+        sc_ok, scopes, _sc_reason = _load_token_allowed_scopes_for_profile(rec, prof)
+        exp_raw = rec.get("expires_at")
+        expired = _is_token_expired(rec, now_utc=now_utc) if exp_raw is not None else False
+        rec_repo_hash = rec.get("repo_root_sha256")
+        repo_matched = (
+            True
+            if (rec_repo_hash is None and prof != "cloud_worker")
+            else (isinstance(rec_repo_hash, str) and hmac.compare_digest(rec_repo_hash, expected_repo_hash))
+        )
+        rows.append(
+            {
+                "label": str(rec.get("label") or lbl),
+                "profile": prof,
+                "fingerprint": str(rec.get("fingerprint") or ""),
+                "allowed_scopes": list(scopes) if sc_ok else [],
+                "created_at": rec.get("created_at"),
+                "rotated_at": rec.get("rotated_at"),
+                "revoked": bool(rec.get("revoked", False)),
+                "revoked_at": rec.get("revoked_at"),
+                "revoked_reason": rec.get("revoked_reason"),
+                "ttl_seconds": rec.get("ttl_seconds"),
+                "expires_at": exp_raw,
+                "expired": bool(expired),
+                "repo_matched": bool(repo_matched),
+                "bind_epic": rec.get("bind_epic"),
+                "bind_card": rec.get("bind_card"),
+            }
+        )
+    return {
+        "ok": True,
+        "token_store_valid": True,
+        "token_path": str(token_path),
+        "tokens": rows,
+    }
+
+
+def revoke_cloud_worker_tokens_for_card(
+    repo_root: Path | str,
+    epic_id: str,
+    card_id: str,
+    *,
+    reason: str = "card_released",
+) -> dict[str, Any]:
+    """Revoke all active ``cloud_worker`` tokens bound to ``(epic_id, card_id)``."""
+    clean_epic = str(epic_id or "").strip().rstrip("/")
+    clean_card = str(card_id or "").strip()
+    if not clean_epic or not clean_card:
+        return {"ok": True, "revoked_count": 0, "revoked_labels": []}
+    target_epic_name = Path(clean_epic).name
+    try:
+        token_path = _assert_safe_eos_local_file(repo_root, "mcp_http_tokens.json", create_dir=False)
+    except (PermissionError, FileNotFoundError, OSError):
+        return {"ok": True, "revoked_count": 0, "revoked_labels": []}
+    if not token_path.exists():
+        return {"ok": True, "revoked_count": 0, "revoked_labels": []}
+    lock = _token_store_lock_for(token_path)
+    revoked_labels: list[str] = []
+    with lock:
+        ok, parsed, _st = _read_0600_json_nofollow(token_path)
+        if not ok or parsed is None:
+            return {"ok": False, "revoked_count": 0, "revoked_labels": [], "reason": _st}
+        tokens_map = dict(parsed.get("tokens") or {})
+        now_iso = _utc_now_iso()
+        changed = False
+        for lbl, rec in tokens_map.items():
+            if not isinstance(rec, dict):
+                continue
+            if str(rec.get("profile") or "") != "cloud_worker":
+                continue
+            if bool(rec.get("revoked", False)):
+                continue
+            rec_epic = str(rec.get("bind_epic") or "").strip().rstrip("/")
+            rec_card = str(rec.get("bind_card") or "").strip()
+            if not rec_epic or not rec_card:
+                continue
+            epic_matches = (rec_epic == clean_epic) or (Path(rec_epic).name == target_epic_name)
+            if epic_matches and rec_card == clean_card:
+                updated = dict(rec)
+                updated["revoked"] = True
+                updated["revoked_at"] = now_iso
+                updated["revoked_reason"] = str(reason or "card_released")[:128]
+                tokens_map[lbl] = updated
+                revoked_labels.append(str(rec.get("label") or lbl))
+                changed = True
+        if changed:
+            _write_token_store_0600(
+                token_path,
+                tokens_map,
+                schema_version=int(parsed.get("schema_version") or 1),
+                updated_at=now_iso,
+            )
+    return {
+        "ok": True,
+        "revoked_count": len(revoked_labels),
+        "revoked_labels": revoked_labels,
+    }
 
 
 def revoke_mcp_http_token(
@@ -551,17 +1075,11 @@ def revoke_mcp_http_token(
         updated["revoked"] = True
         updated["revoked_at"] = _utc_now_iso()
         tokens_map[clean_label] = updated
-        payload = {
-            "schema_version": int(parsed.get("schema_version") or 1),
-            "updated_at": _utc_now_iso(),
-            "tokens": tokens_map,
-        }
-        atomic_write_json(token_path, payload, indent=2, ensure_ascii=False, mode=0o600)
-        if os.name != "nt":
-            try:
-                os.chmod(token_path, 0o600)
-            except OSError:
-                pass
+        _write_token_store_0600(
+            token_path,
+            tokens_map,
+            schema_version=int(parsed.get("schema_version") or 1),
+        )
         return {
             "ok": True,
             "revoked": True,
@@ -679,10 +1197,94 @@ def verify_mcp_http_bearer(
 
     entry_profile = str(matched_entry.get("profile") or "")
     entry_fp = str(matched_entry.get("fingerprint") or "")
+    entry_bind_epic = matched_entry.get("bind_epic")
+    entry_bind_card = matched_entry.get("bind_card")
+    entry_expires_at = matched_entry.get("expires_at")
+    entry_ttl = matched_entry.get("ttl_seconds")
     profile_ok = entry_profile in VALID_MCP_HTTP_PROFILES
     if expected_profile is not None:
-        profile_ok = profile_ok and (expected_profile in VALID_MCP_HTTP_PROFILES) and (entry_profile == expected_profile)
-    scopes_ok, entry_scopes, scopes_reason = _load_token_allowed_scopes(matched_entry)
+        profile_ok = profile_ok and profile_leq(entry_profile, expected_profile)
+
+    if entry_profile == "cloud_worker":
+        ttl_ok = (
+            isinstance(entry_ttl, int)
+            and not isinstance(entry_ttl, bool)
+            and CLOUD_WORKER_MIN_TTL_SECONDS <= entry_ttl <= CLOUD_WORKER_MAX_TTL_SECONDS
+        )
+        exp_dt = _parse_utc_iso(entry_expires_at)
+        if not ttl_ok or exp_dt is None:
+            return {
+                "ok": False,
+                "valid": False,
+                "token_store_valid_0600": True,
+                "matched": False,
+                "profile_valid": bool(profile_ok),
+                "reason": "deny_ttl_missing_or_exceeds_max",
+                "fingerprint": entry_fp,
+                "profile": entry_profile,
+                "label": matched_label,
+            }
+        if datetime.now(timezone.utc) >= exp_dt:
+            _lazy_revoke_token_label(token_path, matched_label, reason="ttl_expired")
+            return {
+                "ok": False,
+                "valid": False,
+                "token_store_valid_0600": True,
+                "matched": False,
+                "profile_valid": bool(profile_ok),
+                "reason": "deny_token_expired_or_revoked",
+                "fingerprint": entry_fp,
+                "profile": entry_profile,
+                "label": matched_label,
+            }
+        stored_repo_hash = matched_entry.get("repo_root_sha256")
+        if not isinstance(stored_repo_hash, str) or len(stored_repo_hash) != 64 or not hmac.compare_digest(
+            stored_repo_hash, _repo_root_sha256(repo_root)
+        ):
+            return {
+                "ok": False,
+                "valid": False,
+                "token_store_valid_0600": True,
+                "matched": False,
+                "profile_valid": bool(profile_ok),
+                "reason": "deny_repo_binding_mismatch",
+                "fingerprint": entry_fp,
+                "profile": entry_profile,
+                "label": matched_label,
+            }
+        if entry_bind_card and not entry_bind_epic:
+            return {
+                "ok": False,
+                "valid": False,
+                "token_store_valid_0600": True,
+                "matched": False,
+                "profile_valid": bool(profile_ok),
+                "reason": "deny_epic_or_card_binding_mismatch",
+                "fingerprint": entry_fp,
+                "profile": entry_profile,
+                "label": matched_label,
+            }
+        if entry_bind_epic and entry_bind_card:
+            should_revoke, revoke_reason = _check_bound_card_terminal_or_missing(
+                repo_root, str(entry_bind_epic), str(entry_bind_card)
+            )
+            if should_revoke:
+                _lazy_revoke_token_label(token_path, matched_label, reason=revoke_reason)
+                return {
+                    "ok": False,
+                    "valid": False,
+                    "token_store_valid_0600": True,
+                    "matched": False,
+                    "profile_valid": bool(profile_ok),
+                    "reason": "deny_token_expired_or_revoked",
+                    "fingerprint": entry_fp,
+                    "profile": entry_profile,
+                    "label": matched_label,
+                }
+
+    scopes_ok, entry_scopes, scopes_reason = _load_token_allowed_scopes_for_profile(
+        matched_entry, entry_profile
+    )
     overall_ok = bool(profile_ok and scopes_ok)
     if not profile_ok:
         final_reason = "profile_mismatch_or_invalid"
@@ -702,7 +1304,12 @@ def verify_mcp_http_bearer(
         "reason": final_reason,
         "fingerprint": entry_fp,
         "profile": entry_profile,
+        "effective_profile": entry_profile,
         "label": matched_label,
+        "ttl_seconds": entry_ttl,
+        "expires_at": entry_expires_at,
+        "bind_epic": entry_bind_epic,
+        "bind_card": entry_bind_card,
     }
 
 
@@ -722,14 +1329,21 @@ class McpHttpRateLimiter:
         self._lock = threading.Lock()
         self._buckets: dict[str, collections.deque[float]] = {}
 
-    def consume(self, token_key: str, *, cost: int = 1) -> tuple[bool, int, int]:
+    def consume(
+        self,
+        token_key: str,
+        *,
+        cost: int = 1,
+        max_requests_override: int | None = None,
+    ) -> tuple[bool, int, int]:
         """Attempt to consume ``cost`` request slots atomically for ``token_key``.
 
         Returns ``(allowed, remaining, retry_after_seconds)``.
         """
         key = str(token_key or "anonymous")
         req_cost = max(1, int(cost))
-        if self.max_requests <= 0 or req_cost > self.max_requests:
+        eff_max = self.max_requests if max_requests_override is None else min(self.max_requests, int(max_requests_override))
+        if eff_max <= 0 or req_cost > eff_max:
             return (False, 0, max(1, int(math.ceil(self.window_seconds))))
 
         now = float(self._clock())
@@ -741,13 +1355,13 @@ class McpHttpRateLimiter:
                 self._buckets[key] = dq
             while dq and dq[0] <= cutoff:
                 dq.popleft()
-            if len(dq) + req_cost > self.max_requests:
+            if len(dq) + req_cost > eff_max:
                 oldest = dq[0] if dq else now
                 wait_s = max(1, int(math.ceil((oldest + self.window_seconds) - now)))
-                return (False, max(0, self.max_requests - len(dq)), wait_s)
+                return (False, max(0, eff_max - len(dq)), wait_s)
             for _ in range(req_cost):
                 dq.append(now)
-            remaining = max(0, self.max_requests - len(dq))
+            remaining = max(0, eff_max - len(dq))
             if len(self._buckets) > 1024:
                 stale = [k for k, q in self._buckets.items() if not q or q[-1] <= cutoff]
                 for k in stale:
@@ -796,7 +1410,7 @@ def _scrub_secret_text(value: str, secret_token: str = "") -> str:
     out = str(value or "")
     if secret_token:
         out = out.replace(secret_token, "<redacted-bearer>")
-    out = re.sub(r"\beos_mcp_[A-Za-z0-9_-]{8,}\b", "<redacted-bearer>", out)
+    out = re.sub(r"\b(?:cns|eos)_mcp_[A-Za-z0-9_-]{8,}\b", "<redacted-bearer>", out)
     out = re.sub(r"(?i)\b(?:bearer|token|basic)\s+[A-Za-z0-9._~+/=-]{8,}", "Bearer <redacted-bearer>", out)
     out = re.sub(r"\bsk-[A-Za-z0-9_-]{12,}\b", "<redacted-key>", out)
     out = re.sub(r"\bre_[A-Za-z0-9_]{12,}\b", "<redacted-key>", out)
@@ -1016,6 +1630,9 @@ def _build_mcp_server_for_profile(
     caller_identity: str | None = None,
     caller_label: str | None = None,
     allowed_scopes: Sequence[str] | frozenset[str] | set[str] | None = None,
+    bind_epic: str | None = None,
+    bind_card: str | None = None,
+    is_http: bool = True,
 ) -> Any:
     """Instantiate canonical ``cns_mcp.CnsMcpServer`` for any validated MCP HTTP profile."""
     if profile not in VALID_MCP_HTTP_PROFILES:
@@ -1032,6 +1649,9 @@ def _build_mcp_server_for_profile(
         caller_identity=caller_identity,
         caller_label=caller_label,
         allowed_scopes=allowed_scopes,
+        bind_epic=bind_epic,
+        bind_card=bind_card,
+        is_http=is_http,
     )
 
 
@@ -1059,6 +1679,9 @@ def dispatch_mcp_jsonrpc(
     caller_identity: str | None = None,
     caller_label: str | None = None,
     allowed_scopes: Sequence[str] | frozenset[str] | set[str] | None = None,
+    bind_epic: str | None = None,
+    bind_card: str | None = None,
+    is_http: bool = True,
 ) -> dict[str, Any] | None:
     """Dispatch one parsed JSON-RPC 2.0 request to canonical ``cns_mcp.CnsMcpServer``."""
     server = _build_mcp_server_for_profile(
@@ -1068,6 +1691,9 @@ def dispatch_mcp_jsonrpc(
         caller_identity=caller_identity,
         caller_label=caller_label,
         allowed_scopes=allowed_scopes,
+        bind_epic=bind_epic,
+        bind_card=bind_card,
+        is_http=is_http,
     )
     resp = server.handle_message(payload)
     if str(payload.get("method") or "") == "initialize":
@@ -1188,6 +1814,8 @@ def _dispatch_single_rpc_item(
     caller_identity: str | None = None,
     caller_label: str | None = None,
     allowed_scopes: Sequence[str] | frozenset[str] | set[str] | None = None,
+    bind_epic: str | None = None,
+    bind_card: str | None = None,
 ) -> tuple[int, dict[str, Any] | None, str, str, str]:
     """Validate and dispatch one JSON-RPC 2.0 dict item, returning ``(http_status, resp_obj, rpc_method, tool_name, decision)``."""
     if not isinstance(item, dict):
@@ -1246,6 +1874,9 @@ def _dispatch_single_rpc_item(
                 caller_identity=caller_identity,
                 caller_label=caller_label,
                 allowed_scopes=allowed_scopes,
+                bind_epic=bind_epic,
+                bind_card=bind_card,
+                is_http=True,
             )
         else:
             rpc_resp = _invoke_handler_fn(
@@ -1335,31 +1966,40 @@ def process_mcp_http_request(
     token_label = str(bearer_info.get("label") or "").strip()
     caller_identity = f"mcp-token:{fp}" if fp else None
     caller_label = token_label or None
+    effective_profile = str(bearer_info.get("effective_profile") or bearer_info.get("profile") or profile)
+    if effective_profile not in VALID_MCP_HTTP_PROFILES:
+        effective_profile = profile
     profile_ok = bool(bearer_info.get("profile_valid")) and (profile in VALID_MCP_HTTP_PROFILES)
     scopes_ok = bool(bearer_info.get("allowed_scopes_valid", True))
     bearer_allowed_scopes: tuple[str, ...] = tuple(bearer_info.get("allowed_scopes") or ())
+    bearer_bind_epic = str(bearer_info.get("bind_epic") or "").strip() or None
+    bearer_bind_card = str(bearer_info.get("bind_card") or "").strip() or None
+    eff_max_body = CLOUD_WORKER_MAX_BODY_BYTES if effective_profile == "cloud_worker" else MAX_MCP_HTTP_BODY_BYTES
+    eff_max_batch = CLOUD_WORKER_MAX_BATCH_SIZE if effective_profile == "cloud_worker" else MAX_MCP_HTTP_BATCH_SIZE
+    eff_rate_override = CLOUD_WORKER_RATE_LIMIT_PER_MIN if effective_profile == "cloud_worker" else None
 
     if not token_store_ok or not bearer_matched:
         decision = evaluate_mcp_http_auth_gate(True, token_store_ok, bearer_matched, True, profile_ok, True)
+        err_reason = str(bearer_info.get("reason") or "")
         latency_ms = (time.monotonic() - t0) * 1000.0
         _safe_audit_log(
             repo_root,
             audit=audit,
             token_fingerprint=fp or "anonymous",
-            profile=profile,
+            profile=effective_profile,
             method="http:POST",
             tool_name="",
             status_code=401,
             latency_ms=latency_ms,
-            decision=decision,
+            decision=err_reason if err_reason.startswith("deny_") else decision,
             raw_secret_to_scrub=raw_bearer,
         )
         return _json_response_result(
             status_code=401,
-            body={"error": decision, "message": "Unauthorized: valid 0o600 MCP bearer token required."},
+            body={"error": decision, "reason": err_reason or decision, "message": "Unauthorized: valid 0o600 MCP bearer token required."},
             decision=decision,
             token_fingerprint=fp,
-            profile=profile,
+            profile=effective_profile,
             method="http:POST",
             tool_name="",
             latency_ms=latency_ms,
@@ -1393,28 +2033,33 @@ def process_mcp_http_request(
         )
 
     if not scopes_ok:
+        scopes_decision = (
+            "deny_local_private_scope"
+            if str(bearer_info.get("reason") or "") == "deny_local_private_scope"
+            else "deny_invalid_allowed_scopes"
+        )
         latency_ms = (time.monotonic() - t0) * 1000.0
         _safe_audit_log(
             repo_root,
             audit=audit,
             token_fingerprint=fp,
-            profile=profile,
+            profile=effective_profile,
             method="http:POST",
             tool_name="",
             status_code=403,
             latency_ms=latency_ms,
-            decision="deny_invalid_allowed_scopes",
+            decision=scopes_decision,
             raw_secret_to_scrub=raw_bearer,
         )
         return _json_response_result(
             status_code=403,
             body={
-                "error": "invalid_allowed_scopes",
-                "message": "Token record contains invalid allowed_scopes.",
+                "error": "invalid_allowed_scopes" if scopes_decision != "deny_local_private_scope" else "deny_local_private_scope",
+                "message": "Token record contains forbidden or invalid allowed_scopes.",
             },
-            decision="deny_invalid_allowed_scopes",
+            decision=scopes_decision,
             token_fingerprint=fp,
-            profile=profile,
+            profile=effective_profile,
             method="http:POST",
             tool_name="",
             latency_ms=latency_ms,
@@ -1455,7 +2100,7 @@ def process_mcp_http_request(
         sid_status, sid_rec = session_store.validate(
             clean_sid,
             token_fingerprint=fp,
-            profile=profile,
+            profile=effective_profile,
             current_allowed_scopes=bearer_allowed_scopes,
         )
         if sid_status in ("missing", "invalid"):
@@ -1508,13 +2153,13 @@ def process_mcp_http_request(
             )
         active_session_rec = sid_rec
 
-    if len(body_bytes) > MAX_MCP_HTTP_BODY_BYTES:
+    if len(body_bytes) > eff_max_body:
         latency_ms = (time.monotonic() - t0) * 1000.0
         _safe_audit_log(
             repo_root,
             audit=audit,
             token_fingerprint=fp,
-            profile=profile,
+            profile=effective_profile,
             method="http:POST",
             tool_name="",
             status_code=413,
@@ -1527,11 +2172,11 @@ def process_mcp_http_request(
             body={
                 "jsonrpc": "2.0",
                 "id": None,
-                "error": {"code": -32600, "message": f"Request body exceeds {MAX_MCP_HTTP_BODY_BYTES} bytes."},
+                "error": {"code": -32600, "message": f"Request body exceeds {eff_max_body} bytes."},
             },
             decision="deny_payload_too_large",
             token_fingerprint=fp,
-            profile=profile,
+            profile=effective_profile,
             method="http:POST",
             tool_name="",
             latency_ms=latency_ms,
@@ -1590,13 +2235,13 @@ def process_mcp_http_request(
                 tool_name="",
                 latency_ms=latency_ms,
             )
-        if len(parsed) > MAX_MCP_HTTP_BATCH_SIZE:
+        if len(parsed) > eff_max_batch:
             latency_ms = (time.monotonic() - t0) * 1000.0
             _safe_audit_log(
                 repo_root,
                 audit=audit,
                 token_fingerprint=fp,
-                profile=profile,
+                profile=effective_profile,
                 method="batch_too_large",
                 tool_name="",
                 status_code=400,
@@ -1609,18 +2254,20 @@ def process_mcp_http_request(
                 body={
                     "jsonrpc": "2.0",
                     "id": None,
-                    "error": {"code": -32600, "message": f"Batch size exceeds maximum of {MAX_MCP_HTTP_BATCH_SIZE} requests."},
+                    "error": {"code": -32600, "message": f"Batch size exceeds maximum of {eff_max_batch} requests."},
                 },
                 decision="deny_batch_too_large",
                 token_fingerprint=fp,
-                profile=profile,
+                profile=effective_profile,
                 method="batch_too_large",
                 tool_name="",
                 latency_ms=latency_ms,
             )
 
         if rate_limiter is not None:
-            rate_ok, _rem, retry_after = rate_limiter.consume(fp or "default", cost=len(parsed))
+            rate_ok, _rem, retry_after = rate_limiter.consume(
+                fp or "default", cost=len(parsed), max_requests_override=eff_rate_override
+            )
             if not rate_ok:
                 decision = evaluate_mcp_http_auth_gate(True, True, True, False, profile_ok, True)
                 latency_ms = (time.monotonic() - t0) * 1000.0
@@ -1628,7 +2275,7 @@ def process_mcp_http_request(
                     repo_root,
                     audit=audit,
                     token_fingerprint=fp,
-                    profile=profile,
+                    profile=effective_profile,
                     method="http:batch",
                     tool_name="",
                     status_code=429,
@@ -1641,7 +2288,7 @@ def process_mcp_http_request(
                     body={"error": decision, "message": "Rate limit exceeded.", "retry_after_seconds": retry_after},
                     decision=decision,
                     token_fingerprint=fp,
-                    profile=profile,
+                    profile=effective_profile,
                     method="http:batch",
                     tool_name="",
                     latency_ms=latency_ms,
@@ -1655,7 +2302,7 @@ def process_mcp_http_request(
             sub_status, sub_resp, sub_method, _sub_tool, _sub_dec = _dispatch_single_rpc_item(
                 repo_root,
                 sub_item,
-                profile=profile,
+                profile=effective_profile,
                 agent=agent,
                 handler_fn=handler_fn,
                 protocol_version_header=eff_proto,
@@ -1663,6 +2310,8 @@ def process_mcp_http_request(
                 caller_identity=caller_identity,
                 caller_label=caller_label,
                 allowed_scopes=bearer_allowed_scopes,
+                bind_epic=bearer_bind_epic,
+                bind_card=bearer_bind_card,
             )
             if sub_method == "initialize" and sub_status == 200 and isinstance(sub_resp, dict):
                 neg_ver = str(((sub_resp.get("result") or {}).get("protocolVersion")) or eff_proto)
@@ -1670,7 +2319,7 @@ def process_mcp_http_request(
                 if session_store is not None:
                     new_sid = session_store.create(
                         token_fingerprint=fp,
-                        profile=profile,
+                        profile=effective_profile,
                         protocol_version=neg_ver,
                         allowed_scopes=bearer_allowed_scopes,
                     )
@@ -1738,7 +2387,9 @@ def process_mcp_http_request(
     rate_ok = True
     retry_after = 0
     if rate_limiter is not None:
-        rate_ok, _rem, retry_after = rate_limiter.consume(fp or "default", cost=1)
+        rate_ok, _rem, retry_after = rate_limiter.consume(
+            fp or "default", cost=1, max_requests_override=eff_rate_override
+        )
 
     if not rate_ok:
         decision = evaluate_mcp_http_auth_gate(True, True, True, False, profile_ok, True)
@@ -1747,7 +2398,7 @@ def process_mcp_http_request(
             repo_root,
             audit=audit,
             token_fingerprint=fp,
-            profile=profile,
+            profile=effective_profile,
             method="http:POST",
             tool_name="",
             status_code=429,
@@ -1760,7 +2411,7 @@ def process_mcp_http_request(
             body={"error": decision, "message": "Rate limit exceeded.", "retry_after_seconds": retry_after},
             decision=decision,
             token_fingerprint=fp,
-            profile=profile,
+            profile=effective_profile,
             method="http:POST",
             tool_name="",
             latency_ms=latency_ms,
@@ -1771,7 +2422,7 @@ def process_mcp_http_request(
     status_code, rpc_resp, rpc_method, tool_name, decision = _dispatch_single_rpc_item(
         repo_root,
         parsed,
-        profile=profile,
+        profile=effective_profile,
         agent=agent,
         handler_fn=handler_fn,
         protocol_version_header=eff_proto,
@@ -1779,6 +2430,8 @@ def process_mcp_http_request(
         caller_identity=caller_identity,
         caller_label=caller_label,
         allowed_scopes=bearer_allowed_scopes,
+        bind_epic=bearer_bind_epic,
+        bind_card=bearer_bind_card,
     )
     resp_headers = {}
     if rpc_method == "initialize" and status_code == 200 and isinstance(rpc_resp, dict):
@@ -1787,7 +2440,7 @@ def process_mcp_http_request(
         if session_store is not None:
             resp_headers["Mcp-Session-Id"] = session_store.create(
                 token_fingerprint=fp,
-                profile=profile,
+                profile=effective_profile,
                 protocol_version=neg_ver,
                 allowed_scopes=bearer_allowed_scopes,
             )
@@ -1804,7 +2457,7 @@ def process_mcp_http_request(
         repo_root,
         audit=audit,
         token_fingerprint=fp,
-        profile=profile,
+        profile=effective_profile,
         method=rpc_method,
         tool_name=tool_name,
         status_code=status_code,
@@ -1817,7 +2470,7 @@ def process_mcp_http_request(
         body=rpc_resp,
         decision=decision,
         token_fingerprint=fp,
-        profile=profile,
+        profile=effective_profile,
         method=rpc_method,
         tool_name=tool_name,
         latency_ms=latency_ms,
@@ -2041,13 +2694,38 @@ def create_mcp_http_server(
                         )
                         self._send_json_simple(403, {"error": "deny_invalid_profile", "message": "Profile mismatch."})
                         return
-                    rate_ok, _rem, retry_after = limiter.consume(fp or "default", cost=1)
+                    if not b_info.get("allowed_scopes_valid", True):
+                        sc_dec = (
+                            "deny_local_private_scope"
+                            if str(b_info.get("reason") or "") == "deny_local_private_scope"
+                            else "deny_invalid_allowed_scopes"
+                        )
+                        _safe_audit_log(
+                            resolved_root,
+                            audit=True,
+                            token_fingerprint=fp or "anonymous",
+                            profile=str(b_info.get("effective_profile") or b_info.get("profile") or profile),
+                            method=http_method,
+                            tool_name="",
+                            status_code=403,
+                            latency_ms=(time.monotonic() - t0) * 1000.0,
+                            decision=sc_dec,
+                            raw_secret_to_scrub=raw_bearer,
+                        )
+                        self._send_json_simple(403, {"error": sc_dec})
+                        return
+                    eff_prof = str(b_info.get("effective_profile") or b_info.get("profile") or profile)
+                    rate_ok, _rem, retry_after = limiter.consume(
+                        fp or "default",
+                        cost=1,
+                        max_requests_override=CLOUD_WORKER_RATE_LIMIT_PER_MIN if eff_prof == "cloud_worker" else None,
+                    )
                     if not rate_ok:
                         _safe_audit_log(
                             resolved_root,
                             audit=True,
                             token_fingerprint=fp or "anonymous",
-                            profile=profile,
+                            profile=eff_prof,
                             method=http_method,
                             tool_name="",
                             status_code=429,
@@ -2063,7 +2741,12 @@ def create_mcp_http_server(
                         return
                     sid_hdr = str(self.headers.get("Mcp-Session-Id") or "").strip() or None
                     if sid_hdr is not None:
-                        st, _rec = sessions.validate(sid_hdr, token_fingerprint=fp, profile=profile)
+                        st, _rec = sessions.validate(
+                            sid_hdr,
+                            token_fingerprint=fp,
+                            profile=eff_prof,
+                            current_allowed_scopes=tuple(b_info.get("allowed_scopes") or ()),
+                        )
                         if st != "ok":
                             _safe_audit_log(
                                 resolved_root,
@@ -2193,12 +2876,36 @@ def create_mcp_http_server(
                     {"error": "deny_invalid_profile", "message": "Token profile does not permit this MCP HTTP server profile."},
                 )
                 return
+            if not b_info.get("allowed_scopes_valid", True):
+                sc_dec = (
+                    "deny_local_private_scope"
+                    if str(b_info.get("reason") or "") == "deny_local_private_scope"
+                    else "deny_invalid_allowed_scopes"
+                )
+                _safe_audit_log(
+                    resolved_root,
+                    audit=True,
+                    token_fingerprint=fp or "anonymous",
+                    profile=str(b_info.get("effective_profile") or b_info.get("profile") or profile),
+                    method="http:POST",
+                    tool_name="",
+                    status_code=403,
+                    latency_ms=(time.monotonic() - t0) * 1000.0,
+                    decision=sc_dec,
+                    raw_secret_to_scrub=raw_bearer,
+                )
+                self._send_json_simple(403, {"error": sc_dec})
+                return
 
+            eff_post_prof = str(b_info.get("effective_profile") or b_info.get("profile") or profile)
+            eff_post_max_body = (
+                CLOUD_WORKER_MAX_BODY_BYTES if eff_post_prof == "cloud_worker" else MAX_MCP_HTTP_BODY_BYTES
+            )
             te_hdr = str(self.headers.get("Transfer-Encoding") or "").lower()
             is_chunked = "chunked" in te_hdr
             try:
                 if is_chunked:
-                    body_bytes = _read_chunked_body(self.rfile, max_bytes=MAX_MCP_HTTP_BODY_BYTES)
+                    body_bytes = _read_chunked_body(self.rfile, max_bytes=eff_post_max_body)
                 else:
                     raw_len = (self.headers.get("Content-Length") or "").strip()
                     if not raw_len:
@@ -2214,10 +2921,10 @@ def create_mcp_http_server(
                         )
                         return
                     content_length = int(raw_len)
-                    if content_length > MAX_MCP_HTTP_BODY_BYTES:
+                    if content_length > eff_post_max_body:
                         self._send_json_simple(
                             413,
-                            {"error": "payload_too_large", "message": f"Body exceeds {MAX_MCP_HTTP_BODY_BYTES} bytes."},
+                            {"error": "payload_too_large", "message": f"Body exceeds {eff_post_max_body} bytes."},
                         )
                         return
                     body_bytes = self.rfile.read(content_length) if content_length > 0 else b""
@@ -2294,13 +3001,18 @@ def create_mcp_http_server(
                 )
                 self._send_json_simple(401, {"error": "deny_unauthorized_bearer"}, extra={"WWW-Authenticate": 'Bearer realm="cns-mcp"'})
                 return
-            rate_ok, _rem, retry_after = limiter.consume(fp or "default", cost=1)
+            eff_del_prof = str(b_info.get("effective_profile") or b_info.get("profile") or profile)
+            rate_ok, _rem, retry_after = limiter.consume(
+                fp or "default",
+                cost=1,
+                max_requests_override=CLOUD_WORKER_RATE_LIMIT_PER_MIN if eff_del_prof == "cloud_worker" else None,
+            )
             if not rate_ok:
                 _safe_audit_log(
                     resolved_root,
                     audit=True,
                     token_fingerprint=fp or "anonymous",
-                    profile=profile,
+                    profile=eff_del_prof,
                     method="http:DELETE",
                     tool_name="",
                     status_code=429,
@@ -2320,7 +3032,7 @@ def create_mcp_http_server(
                     resolved_root,
                     audit=True,
                     token_fingerprint=fp or "anonymous",
-                    profile=profile,
+                    profile=eff_del_prof,
                     method="http:DELETE",
                     tool_name="",
                     status_code=400,
@@ -2335,7 +3047,7 @@ def create_mcp_http_server(
                     resolved_root,
                     audit=True,
                     token_fingerprint=fp or "anonymous",
-                    profile=profile,
+                    profile=eff_del_prof,
                     method="http:DELETE",
                     tool_name="",
                     status_code=403,
@@ -2348,7 +3060,7 @@ def create_mcp_http_server(
             del_status = sessions.delete(
                 sid_hdr,
                 token_fingerprint=fp,
-                profile=profile,
+                profile=eff_del_prof,
                 current_allowed_scopes=tuple(b_info.get("allowed_scopes") or ()),
             )
             if del_status == "deleted":
@@ -2454,6 +3166,13 @@ def serve_mcp_http(
 
 __all__ = [
     "ALLOWED_MCP_HTTP_JSONRPC_METHODS",
+    "CLOUD_WORKER_DEFAULT_TTL_SECONDS",
+    "CLOUD_WORKER_MAX_BATCH_SIZE",
+    "CLOUD_WORKER_MAX_BODY_BYTES",
+    "CLOUD_WORKER_MAX_TTL_SECONDS",
+    "CLOUD_WORKER_MIN_TTL_SECONDS",
+    "CLOUD_WORKER_RATE_LIMIT_PER_MIN",
+    "CLOUD_WORKER_TOKEN_GATE_DECISIONS",
     "DEFAULT_AUDIT_BACKUPS",
     "DEFAULT_AUDIT_MAX_BYTES",
     "DEFAULT_HTTP_REQUEST_TIMEOUT_SECONDS",
@@ -2474,10 +3193,14 @@ __all__ = [
     "create_mcp_http_server",
     "dispatch_mcp_jsonrpc",
     "ensure_mcp_http_token",
+    "evaluate_cloud_worker_token_gate",
     "evaluate_mcp_http_auth_gate",
     "is_allowed_http_host_header",
     "is_loopback_bind_host",
+    "list_mcp_http_tokens",
     "process_mcp_http_request",
+    "profile_leq",
+    "revoke_cloud_worker_tokens_for_card",
     "revoke_mcp_http_token",
     "rotate_bearer_token",
     "serve_mcp_http",

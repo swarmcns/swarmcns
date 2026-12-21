@@ -187,7 +187,7 @@ def test_v190_mcp_profile_matrix_exact_counts_and_boundaries(tmp_path: Path) -> 
             assert top != "modules", f"Forbidden framework->modules from-import: {mod}"
             assert top not in forbidden_net, f"Forbidden network from-import: {mod}"
 
-    assert len(cns_mcp.TOOL_REGISTRY) == 87
+    assert len(cns_mcp.TOOL_REGISTRY) == 88
     for spec in cns_mcp.TOOL_REGISTRY.values():
         assert spec.input_schema["type"] == "object"
         assert spec.input_schema["additionalProperties"] is False
@@ -202,13 +202,18 @@ def test_v190_mcp_profile_matrix_exact_counts_and_boundaries(tmp_path: Path) -> 
         listed_by_profile[prof] = {t["name"] for t in tools}
 
     assert counts == {
-        "readonly": 44,
-        "owner_readonly": 44,
+        "readonly": 45,
+        "owner_readonly": 45,
         "inbox_only": 2,
+        "cloud_worker": len(cns_mcp.CLOUD_WORKER_PROFILE_TOOLS),
         "core": len(cns_mcp.CORE_PROFILE_TOOLS),
-        "cos": 85,
-        "full": 87,
+        "cos": 86,
+        "full": 88,
     }
+    assert len(cns_mcp.CORE_PROFILE_TOOLS) == 20
+    assert len(cns_mcp.CLOUD_WORKER_PROFILE_TOOLS) == 14
+    assert "cns_cloud_brief" not in cns_mcp.CORE_PROFILE_TOOLS
+    assert "cns_cloud_brief" in cns_mcp.CLOUD_WORKER_PROFILE_TOOLS
     assert listed_by_profile["inbox_only"] == {"cns_intake_add", "cns_intake_resolve"}
 
     new_read = {"cns_cross_repo_status", "cns_mandate_check_change"}

@@ -269,6 +269,37 @@ def _is_protected_from_agent_trash(card: Any) -> bool:
     return False
 
 
+def _revoke_cloud_worker_tokens_best_effort(
+    repo_root: Path,
+    epic_id: str,
+    card_id: str,
+    *,
+    reason: str,
+) -> None:
+    """Best-effort revoke bound ``cloud_worker`` MCP HTTP tokens (MUST run outside ``epic_lock``)."""
+    try:
+        try:
+            import cns_mcp_http as _mcp_http  # type: ignore[import-not-found]
+        except ImportError:  # pragma: no cover - package-relative fallback
+            from . import cns_mcp_http as _mcp_http  # type: ignore[no-redef]
+        _mcp_http.revoke_cloud_worker_tokens_for_card(
+            repo_root,
+            epic_id,
+            card_id,
+            reason=reason,
+        )
+    except Exception as exc:  # noqa: BLE001
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "cloud_worker token revocation failed for %s/%s (%s): %s",
+            epic_id,
+            card_id,
+            reason,
+            exc,
+        )
+
+
 def _append_lifecycle_flight_recorder(
     repo_root: Path,
     *,
@@ -853,6 +884,8 @@ def archive_card(
         _atomic_move_card_text(src_path, dest_path, updated_text, is_private=is_priv, repo_root=root)
         _maybe_render_epic(epic_mod, ep_obj)
 
+    _revoke_cloud_worker_tokens_best_effort(root, ep_obj.name, clean_id, reason="card_archived")
+
     return {
         "ok": True,
         "action": "archive",
@@ -1052,6 +1085,8 @@ def trash_card(
         )
         _atomic_move_card_text(src_path, dest_path, updated_text, is_private=is_priv, repo_root=root)
         _maybe_render_epic(epic_mod, ep_obj)
+
+    _revoke_cloud_worker_tokens_best_effort(root, ep_obj.name, clean_id, reason="card_trashed")
 
     _append_lifecycle_flight_recorder(
         root,

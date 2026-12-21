@@ -9,6 +9,7 @@ inductive McpProfile where
   | readonly
   | owner_readonly
   | inbox_only
+  | cloud_worker
   | core
   | cos
   | full
@@ -29,7 +30,7 @@ inductive McpGateDecision where
   deriving DecidableEq, Repr, BEq
 
 /-- MCP tool gate decision table exported directly from
-    `cns_mcp.evaluate_mcp_tool_gate` (all 30 finite states). -/
+    `cns_mcp.evaluate_mcp_tool_gate` (all 35 finite states). -/
 def evaluateMcpToolGate : McpProfile → McpToolTier → McpGateDecision
   | McpProfile.readonly, McpToolTier.read => McpGateDecision.allow
   | McpProfile.readonly, McpToolTier.inbox_intake => McpGateDecision.deny_profile
@@ -46,6 +47,11 @@ def evaluateMcpToolGate : McpProfile → McpToolTier → McpGateDecision
   | McpProfile.inbox_only, McpToolTier.cos_write => McpGateDecision.deny_profile
   | McpProfile.inbox_only, McpToolTier.execution_claim => McpGateDecision.deny_profile
   | McpProfile.inbox_only, McpToolTier.human_only_escape => McpGateDecision.deny_human_only
+  | McpProfile.cloud_worker, McpToolTier.read => McpGateDecision.allow
+  | McpProfile.cloud_worker, McpToolTier.inbox_intake => McpGateDecision.deny_profile
+  | McpProfile.cloud_worker, McpToolTier.cos_write => McpGateDecision.allow
+  | McpProfile.cloud_worker, McpToolTier.execution_claim => McpGateDecision.deny_profile
+  | McpProfile.cloud_worker, McpToolTier.human_only_escape => McpGateDecision.deny_human_only
   | McpProfile.core, McpToolTier.read => McpGateDecision.allow
   | McpProfile.core, McpToolTier.inbox_intake => McpGateDecision.allow
   | McpProfile.core, McpToolTier.cos_write => McpGateDecision.allow
@@ -94,6 +100,15 @@ theorem inbox_only_blind_write_only (t : McpToolTier) :
     evaluateMcpToolGate McpProfile.inbox_only McpToolTier.execution_claim = McpGateDecision.deny_profile ∧
     evaluateMcpToolGate McpProfile.inbox_only McpToolTier.human_only_escape = McpGateDecision.deny_human_only := by
   cases t <;> decide
+
+/-- The `cloud_worker` profile allows `read` and `cos_write` (filtered in Python to `CLOUD_WORKER_PROFILE_TOOLS`) and denies `inbox_intake`, `execution_claim`, and `human_only_escape`. -/
+theorem cloud_worker_allows_read_and_cos_write_only :
+    evaluateMcpToolGate McpProfile.cloud_worker McpToolTier.read = McpGateDecision.allow ∧
+    evaluateMcpToolGate McpProfile.cloud_worker McpToolTier.inbox_intake = McpGateDecision.deny_profile ∧
+    evaluateMcpToolGate McpProfile.cloud_worker McpToolTier.cos_write = McpGateDecision.allow ∧
+    evaluateMcpToolGate McpProfile.cloud_worker McpToolTier.execution_claim = McpGateDecision.deny_profile ∧
+    evaluateMcpToolGate McpProfile.cloud_worker McpToolTier.human_only_escape = McpGateDecision.deny_human_only := by
+  decide
 
 /-- The `core` profile allows `read`, `inbox_intake`, `cos_write`, and `execution_claim` (filtered in Python to `CORE_PROFILE_TOOLS`) and denies `human_only_escape`. -/
 theorem core_allows_non_escape_tiers_only (t : McpToolTier) :
