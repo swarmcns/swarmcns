@@ -99,7 +99,7 @@ def _call_tool(
 
 
 def test_core_profile_exposes_20_tools_with_card_status_and_archive() -> None:
-    assert len(cns_mcp.TOOL_REGISTRY) == 87
+    assert len(cns_mcp.TOOL_REGISTRY) == 88
     assert len(cns_mcp.CORE_PROFILE_TOOLS) == 20
     assert "cns_card_status" in cns_mcp.CORE_PROFILE_TOOLS
     assert "cns_card_archive" in cns_mcp.CORE_PROFILE_TOOLS
@@ -116,12 +116,13 @@ def test_profile_tool_counts_and_core_status_archive_workflow(tmp_path: Path) ->
     repo, ep = _setup_repo(tmp_path)
 
     expected_counts = {
-        "readonly": 44,
-        "owner_readonly": 44,
+        "readonly": 45,
+        "owner_readonly": 45,
         "inbox_only": 2,
+        "cloud_worker": 14,
         "core": 20,
-        "cos": 85,
-        "full": 87,
+        "cos": 86,
+        "full": 88,
     }
     for prof, expected in expected_counts.items():
         srv = cns_mcp.EosMcpServer(repo, profile=prof)

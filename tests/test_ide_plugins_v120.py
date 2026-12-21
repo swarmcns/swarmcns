@@ -696,11 +696,11 @@ def test_marketplace_manifests_across_ecosystems():
     assert pkg["version"] == CNS_VERSION
     assert pkg["runtimeHint"] == "uvx"
     assert pkg["transport"]["type"] == "stdio"
-    assert pkg["metadata"]["profiles"]["readonly"]["tools"] == 44
-    assert pkg["metadata"]["profiles"]["owner_readonly"]["tools"] == 44
+    assert pkg["metadata"]["profiles"]["readonly"]["tools"] == 45
+    assert pkg["metadata"]["profiles"]["owner_readonly"]["tools"] == 45
     assert pkg["metadata"]["profiles"]["inbox_only"]["tools"] == 2
-    assert pkg["metadata"]["profiles"]["cos"]["tools"] == 85
-    assert pkg["metadata"]["profiles"]["full"]["tools"] == 87
+    assert pkg["metadata"]["profiles"]["cos"]["tools"] == 86
+    assert pkg["metadata"]["profiles"]["full"]["tools"] == 88
 
     readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
     assert (

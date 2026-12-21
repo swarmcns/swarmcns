@@ -98,7 +98,7 @@ def test_cns_autopilot_plugin_files_frontmatter_budget_and_all_targets_dry_run(t
     assert "/cns-autopilot" in ag_readme
     assert "18" in ag_readme and "17" in ag_readme
     ap_json = json.loads((ROOT / "plugins" / "agent-plugin" / "plugin.json").read_text(encoding="utf-8"))
-    assert "85" in str(ap_json) and "87" in str(ap_json)
+    assert "86" in str(ap_json) and "88" in str(ap_json)
     ap_readme = (ROOT / "plugins" / "agent-plugin" / "README.md").read_text(encoding="utf-8")
     assert "/cns-autopilot" in ap_readme and "18" in ap_readme and "17" in ap_readme
 
@@ -161,7 +161,7 @@ def test_docs_autonomy_ladder_runbook8_and_assistant_sync(tmp_path: Path) -> Non
     snap = streams_mod.collect_repo_snapshot(repo, epic_mod=epic_mod)
     for query, expected_tokens in (
         ("How do I use /cns-autopilot and cns autopilot report?", ["/cns-autopilot", "cns_autopilot_report", "Modules -> Autopilot", "Tier 3"]),
-        ("How do the core MCP profile and cns-mcp profiles work?", ["44/44/2/20/85/87"]),
+        ("How do the core MCP profile and cns-mcp profiles work?", ["45/45/2/14/20/86/88"]),
         ("Explain the 4-tier escalation matrix and Status Digest", ["Tier 1", "Tier 3", "Stop-and-Ask", "AUTOPILOT_STATUS.md"]),
         ("What are the Autonomy Levels 0-5?", ["Levels 0–5", "Autopilot Canary"]),
     ):

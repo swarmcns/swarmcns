@@ -103,6 +103,7 @@ def _secret_pattern_samples() -> dict[str, str]:
         "Database credential URL": "postgres://" + "svc:pw9Xq77Lm@db.internal.example/app",
         "age secret key": AGE_SECRET,
         "age plugin identity": AGE_PLUGIN,
+        "SwarmCNS MCP bearer token": "cns_mcp_" + "A1b2C3d4" * 4,
     }
 
 

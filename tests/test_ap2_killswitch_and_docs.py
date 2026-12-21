@@ -418,7 +418,7 @@ def test_assistant_knowledge_and_chat_cover_autonomy_levels_test_lab_and_envelop
         "D-20261213-04",
         "examples/advanced-test-lab/",
         "--unpause-board",
-        "`82` offline tools",
+        "`83` offline tools",
     ):
         assert tok in knowledge, f"CNS_ASSISTANT_KNOWLEDGE.md missing {tok!r}"
 

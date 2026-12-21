@@ -105,8 +105,8 @@ def _write_tree(base: Path, files: dict[str, str]) -> Path:
 def test_lean_41_modules_and_5_new_matrices_plus_20_state_mcp_live_parity() -> None:
     root_lean = (LEAN_DIR / "CnsFormal.lean").read_text(encoding="utf-8")
     all_mods = sorted((LEAN_DIR / "CnsFormal").glob("*.lean"))
-    assert len(all_mods) == 83
-    assert len(exporter.generate_lean_files()) == 83
+    assert len(all_mods) == 85
+    assert len(exporter.generate_lean_files()) == 85
 
     for lean_file in sorted(LEAN_DIR.rglob("*.lean")):
         txt = lean_file.read_text(encoding="utf-8")
@@ -142,7 +142,7 @@ def test_lean_41_modules_and_5_new_matrices_plus_20_state_mcp_live_parity() -> N
         mcp_txt,
         flags=re.MULTILINE,
     )
-    assert len(mcp_arms) == 30
+    assert len(mcp_arms) == 35
     mcp_map = {(p, t): d for p, t, d in mcp_arms}
     for prof in cns_mcp.VALID_MCP_PROFILES:
         for tier in cns_mcp.VALID_MCP_TOOL_TIERS:

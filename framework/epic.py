@@ -17112,16 +17112,31 @@ def run_checkpoint(epic: Epic, now: datetime | None = None) -> tuple[int, list[s
     )
 
     # Best-effort cloud_worker MCP token revocation for closed cards strictly OUTSIDE epic_lock.
+    # O(1) fast path: skip reloading cards unless active cloud_worker tokens are bound to this epic.
     try:
         import cns_mcp_http as _cns_mcp_http_chk  # noqa: PLC0415
 
         _rev_chk_fn = getattr(_cns_mcp_http_chk, "revoke_cloud_worker_tokens_for_card", None)
-        if callable(_rev_chk_fn):
+        _list_chk_fn = getattr(_cns_mcp_http_chk, "list_mcp_http_tokens", None)
+        if callable(_rev_chk_fn) and callable(_list_chk_fn):
             _chk_repo_root = target_epic.repo_root or find_repo_root(target_epic.root) or target_epic.root
-            _chk_cards, _ = load_cards(target_epic)
-            for _cid, _cobj in _chk_cards.items():
-                if not _cobj.error and _cobj.status in ("done", "deferred", "dropped", "moved"):
-                    _rev_chk_fn(_chk_repo_root, target_epic.name, _cid, reason=f"checkpoint:{_cobj.status}")
+            _tok_listing = _list_chk_fn(_chk_repo_root)
+            _bound_cids = {
+                str(_r.get("bind_card") or "").strip()
+                for _r in (_tok_listing.get("tokens") or [])
+                if isinstance(_r, Mapping)
+                and _r.get("profile") == "cloud_worker"
+                and not _r.get("revoked")
+                and str(_r.get("bind_epic") or "").strip() == target_epic.name
+                and str(_r.get("bind_card") or "").strip()
+            }
+            if _bound_cids:
+                _chk_cards, _ = load_cards(target_epic)
+                for _cid in _bound_cids:
+                    _cobj = _chk_cards.get(_cid)
+                    if _cobj is None or (not _cobj.error and _cobj.status in ("done", "deferred", "dropped", "moved")):
+                        _st = "missing" if _cobj is None else str(_cobj.status)
+                        _rev_chk_fn(_chk_repo_root, target_epic.name, _cid, reason=f"checkpoint:{_st}")
     except Exception:  # noqa: BLE001
         pass
 
