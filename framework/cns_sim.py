@@ -237,8 +237,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--suite",
         default=None,
-        choices=("core", "extended", "all", "multi_silo"),
-        help="Optional Sim-Lab suite (core=7, extended/all=13, multi_silo=1).",
+        choices=("core", "extended", "all", "multi_silo", "cloud"),
+        help="Optional Sim-Lab suite (core=7, extended=13, all=15, multi_silo=1, cloud=2).",
     )
     parser.add_argument(
         "--keep-temp",
@@ -317,7 +317,7 @@ cns sim-lab --json
 6. **`autopilot_safety_cycle`** — Capability/protected-path clamping, `green->amber->orange->red` budget pacing, `$0` reflex triage + hop-limit storm halt, Layer-1 skill rejection + SHA-256 admission, and real-process `<= 5s` kill-switch termination.
 7. **`multi_silo_substrate_isolation`** — 4-silo isolation inside one repo (`public` + `local_private` on `git_plain`, `mount:finance` on `companion_git`, `mount:legal` on `sqlite_local` with 0 `git` subprocesses, deferred `force_private_tags`, and a `scope_conflict` trap) across StoreRegistry/SPI, Recall Shards, Snapshot, Dashboard HTTP, and MCP for all 6 viewers.
 
-Run `--suite multi_silo` for just the 4-silo scenario (1/1), `--suite core` for the default 7 scenarios, or `--suite extended` / `--suite all` for all 13 scenarios.
+Run `--suite cloud` for the 2 universal cloud Mode A/B scenarios (2/2), `--suite multi_silo` for just the 4-silo scenario (1/1), `--suite core` for the default 7 scenarios, `--suite extended` for 13 scenarios, or `--suite all` for all 15 scenarios.
 """
 
 
@@ -2087,6 +2087,9 @@ def _scenario_multi_silo_substrate_isolation(
             def sendall(self, data: bytes) -> None:
                 buf.write(data)
 
+            def settimeout(self, timeout: float | None) -> None:
+                pass
+
             def close(self) -> None:
                 pass
 
@@ -2460,6 +2463,764 @@ def _scenario_multi_silo_substrate_isolation(
             os.environ.pop("CNS_GLOBAL_SETTINGS_PATH", None)
 
 
+def _scenario_cloud_mode_a_airgapped_cas_and_pr_proof(
+    tmp_root: Path,
+    *,
+    py_exe: str,
+    sim_home: Path,
+) -> tuple[bool, str]:
+    """Cloud Mode A: init + DOC-24 audit + 2-actor bare-origin CAS race + squash-merge PR proof."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    try:
+        import cns_cloud
+        import cns_doctor
+        import cns_remote_leases
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import (
+            cns_cloud,
+            cns_doctor,
+            cns_remote_leases,
+        )
+
+    strip_git_keys = {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+    }
+
+    def _clean_env() -> dict[str, str]:
+        env = {k: v for k, v in os.environ.items() if k not in strip_git_keys}
+        env["HOME"] = str(sim_home)
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        return env
+
+    def _cgit(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            capture_output=True,
+            text=True,
+            check=check,
+            env=_clean_env(),
+            timeout=30,
+        )
+
+    lab_root = tmp_root / "cloud_mode_a_lab"
+    origin_dir = lab_root / "origin.git"
+    clone_a = lab_root / "clone_a"
+    clone_b = lab_root / "clone_b"
+    origin_dir.parent.mkdir(parents=True, exist_ok=True)
+    _cgit(lab_root, "init", "--bare", "-b", "main", str(origin_dir))
+
+    clone_a.mkdir(parents=True, exist_ok=True)
+    _cgit(clone_a, "init", "-b", "main")
+    _cgit(clone_a, "config", "user.name", "Cloud Sim A")
+    _cgit(clone_a, "config", "user.email", "cloud-a@example.com")
+    _cgit(clone_a, "config", "commit.gpgsign", "false")
+    _cgit(clone_a, "remote", "add", "origin", str(origin_dir))
+
+    _sim_write_text(clone_a / ".gitignore", ".cns-local/\n.eos-local/\n__pycache__/\n")
+    _sim_write_text(
+        clone_a / "cns" / "cns_repo_config.yaml",
+        "\n".join(
+            [
+                "repo_id: cns-cloud-sim-a",
+                "paths:",
+                "  epics_root: specs",
+                "privacy:",
+                "  repo_posture: public",
+                "leases:",
+                "  remote_enabled: true",
+                "  remote: origin",
+                "  ttl_seconds: 14400",
+                "pr_proof:",
+                "  require_cross_model: true",
+                "  require_signed_commits: false",
+                "  protected_paths:",
+                '    - "security/**"',
+                "",
+            ]
+        ),
+    )
+    _sim_write_text(clone_a / "src" / "__init__.py", "")
+    _sim_write_text(clone_a / "src" / "alpha.py", "ALPHA = 1\n")
+    _sim_write_text(clone_a / "src" / "beta.py", "BETA = 1\n")
+    _sim_write_text(clone_a / "security" / "policy.txt", "strict=true\n")
+
+    ep_a = clone_a / "specs" / "EPIC_001_CLD"
+    _sim_write_text(
+        ep_a / "_cns" / "STATE.md",
+        "# EPIC_001_CLD — Cloud Sim State\n\n- **status:** active\n",
+    )
+    _sim_write_text(
+        ep_a / "_cns" / "DECISIONS.md",
+        "# Cloud Sim Decisions\n",
+    )
+
+    def _card_md(cid: str, title: str, owned: str) -> str:
+        return "\n".join(
+            [
+                "---",
+                f"id: {cid}",
+                f'title: "{title}"',
+                "kind: task",
+                "severity: P1",
+                "stage: S1",
+                "status: todo",
+                "writer_tool: codex-cloud",
+                "model_family: gpt",
+                f'owns_paths: ["{owned}"]',
+                "depends_on: []",
+                "decisions: []",
+                "evidence: []",
+                'created: "2026-12-20"',
+                'updated: "2026-12-20"',
+                "---",
+                "",
+                f"# {cid} — {title}",
+                "",
+                "## Scope",
+                "",
+                f"Update `{owned}` cleanly in Card-Only cloud PR mode.",
+                "",
+                "## Acceptance",
+                "",
+                f"`{owned}` updated and verified with zero STATE.md conflict.",
+                "",
+                "## Key facts",
+                "",
+                "none",
+                "",
+                "## History",
+                "",
+                "- 2026-12-20 12:00 ET — created and assigned to cloud worker.",
+                "",
+                "## Remaining",
+                "",
+                "Complete scoped edit.",
+                "",
+            ]
+        )
+
+    _sim_write_text(ep_a / "_cns" / "work" / "S1-01.md", _card_md("S1-01", "Alpha change", "src/alpha.py"))
+    _sim_write_text(ep_a / "_cns" / "work" / "S1-02.md", _card_md("S1-02", "Beta change", "src/beta.py"))
+
+    _cgit(clone_a, "add", ".")
+    _cgit(clone_a, "commit", "-m", "chore: initial cloud sim repo")
+    _cgit(clone_a, "push", "-u", "origin", "main")
+    base_sha = _cgit(clone_a, "rev-parse", "HEAD").stdout.strip()
+
+    _cgit(lab_root, "clone", str(origin_dir), str(clone_b))
+    _cgit(clone_b, "config", "user.name", "Cloud Sim B")
+    _cgit(clone_b, "config", "user.email", "cloud-b@example.com")
+    _cgit(clone_b, "config", "commit.gpgsign", "false")
+
+    # 1. cns cloud init + verify + DOC-24 clean & planted token detection
+    init_res = cns_cloud.init_cloud_adapters(clone_a, providers="all")
+    if not init_res.get("ok"):
+        return False, f"cns cloud init failed: {init_res!r}"
+    verify_res = cns_cloud.verify_cloud_config(clone_a)
+    if not verify_res.get("ok"):
+        return False, f"cns cloud verify failed: {verify_res!r}"
+
+    clean_findings, _ = cns_doctor._scan_cloud_mcp_configs_doc24(clone_a, include_global=False)
+    if clean_findings:
+        return False, f"DOC-24 false positive on clean cloud init: {clean_findings!r}"
+
+    fake_tok = "cns_mcp_" + ("Q" * 28)
+    _sim_write_text(
+        clone_a / ".mcp.json",
+        json.dumps(
+            {
+                "mcpServers": {
+                    "cns": {
+                        "type": "http",
+                        "url": "https://mcp.example.invalid/mcp",
+                        "headers": {"Authorization": f"Bearer {fake_tok}"},
+                    }
+                }
+            }
+        ),
+    )
+    planted_findings, planted_meta = cns_doctor._scan_cloud_mcp_configs_doc24(clone_a, include_global=False)
+    if not planted_findings or int(planted_meta.get("flagged_files") or 0) < 1:
+        return False, f"DOC-24 missed planted raw cns_mcp_ token: {planted_findings!r} {planted_meta!r}"
+    # Replace planted config with clean env-var placeholder (zero false positives, zero unlink)
+    _sim_write_text(
+        clone_a / ".mcp.json",
+        json.dumps(
+            {
+                "mcpServers": {
+                    "cns": {
+                        "type": "http",
+                        "url": "https://mcp.example.invalid/mcp",
+                        "headers": {"Authorization": "Bearer ${CNS_MCP_TOKEN}"},
+                    }
+                }
+            }
+        ),
+    )
+    restored_findings, _ = cns_doctor._scan_cloud_mcp_configs_doc24(clone_a, include_global=False)
+    if restored_findings:
+        return False, f"DOC-24 false positive on env-var placeholder: {restored_findings!r}"
+
+    # 2. 2-actor bare-origin CAS lease race (1 winner / 1 loser)
+    barrier = threading.Barrier(2)
+
+    def _race_acquire(repo_p: Path, holder: str) -> dict[str, Any]:
+        barrier.wait(timeout=10.0)
+        try:
+            res = cns_remote_leases.acquire_remote_lease(
+                repo_p,
+                "EPIC_001_CLD",
+                "S1-01",
+                holder=holder,
+                ttl_seconds=14400,
+                remote="origin",
+                remote_enabled=True,
+            )
+            return {"holder": holder, "ok": True, "res": res}
+        except cns_remote_leases.LeaseConflictError as exc:
+            return {"holder": holder, "ok": False, "error": str(exc)}
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_a = pool.submit(_race_acquire, clone_a, "worker-a")
+        f_b = pool.submit(_race_acquire, clone_b, "worker-b")
+        outcomes = [f_a.result(timeout=20.0), f_b.result(timeout=20.0)]
+
+    winners = [o for o in outcomes if o["ok"]]
+    losers = [o for o in outcomes if not o["ok"]]
+    if len(winners) != 1 or len(losers) != 1:
+        return False, f"CAS lease race expected 1 winner / 1 loser, got {outcomes!r}"
+    inspected = cns_remote_leases.inspect_remote_lease(
+        clone_a, "EPIC_001_CLD", "S1-01", remote="origin", remote_enabled=True
+    )
+    if not inspected.get("exists") or inspected.get("holder") != winners[0]["holder"]:
+        return False, f"CAS inspect mismatch: {inspected!r} vs winner {winners[0]!r}"
+
+    # 3. Parallel Card-Only branch commits + squash-merge onto advanced main + check-pr --strict
+    epic_script = str(Path(_THIS_DIR) / "epic.py")
+
+    def _commit_card_branch(
+        clone: Path,
+        cid: str,
+        owned_rel: str,
+        new_body: str,
+        branch: str,
+        agent: str,
+    ) -> str:
+        _cgit(clone, "checkout", "-b", branch)
+        ep_rel = "specs/EPIC_001_CLD"
+        sid = f"sim-{agent}"
+        c_proc = subprocess.run(
+            [
+                py_exe,
+                epic_script,
+                "--repo",
+                str(clone),
+                "claim",
+                "--epic",
+                str(clone / ep_rel),
+                cid,
+                "--agent",
+                agent,
+                "--session-id",
+                sid,
+            ],
+            cwd=str(clone),
+            capture_output=True,
+            text=True,
+            env=_clean_env(),
+            timeout=30,
+        )
+        if c_proc.returncode != 0:
+            raise RuntimeError(f"claim {cid} failed ({c_proc.returncode}): {c_proc.stdout} {c_proc.stderr}")
+        _sim_write_text(clone / owned_rel, new_body)
+        v_proc = subprocess.run(
+            [
+                py_exe,
+                epic_script,
+                "--repo",
+                str(clone),
+                "verify",
+                "--epic",
+                str(clone / ep_rel),
+                cid,
+                "--agent",
+                agent,
+                "--session-id",
+                sid,
+                "--model-family",
+                "gpt",
+                "--",
+                py_exe,
+                "-c",
+                f"import pathlib; assert pathlib.Path('{owned_rel}').is_file()",
+            ],
+            cwd=str(clone),
+            capture_output=True,
+            text=True,
+            env=_clean_env(),
+            timeout=30,
+        )
+        if v_proc.returncode != 0:
+            raise RuntimeError(f"verify {cid} failed ({v_proc.returncode}): {v_proc.stdout} {v_proc.stderr}")
+        r_proc = subprocess.run(
+            [
+                py_exe,
+                epic_script,
+                "--repo",
+                str(clone),
+                "release",
+                "--epic",
+                str(clone / ep_rel),
+                cid,
+                "--status",
+                "done",
+                "--agent",
+                agent,
+                "--session-id",
+                sid,
+                "--skeptic-by",
+                "verifier",
+                "--auditor-model-family",
+                "gemini",
+                "--note",
+                f"Cloud Card-Only {cid} verified",
+            ],
+            cwd=str(clone),
+            capture_output=True,
+            text=True,
+            env=_clean_env(),
+            timeout=30,
+        )
+        if r_proc.returncode != 0:
+            raise RuntimeError(f"release {cid} failed ({r_proc.returncode}): {r_proc.stdout} {r_proc.stderr}")
+        _cgit(clone, "add", owned_rel, f"{ep_rel}/_cns/work/{cid}.md", f"{ep_rel}/evidence/verify-{cid}.log")
+        _cgit(clone, "commit", "-m", f"[EPIC_001_CLD/{cid}] update {owned_rel}")
+        return branch
+
+    br_a = _commit_card_branch(clone_a, "S1-01", "src/alpha.py", "ALPHA = 2\n", "cns/cloud/S1-01-e1", "worker-a")
+    br_b = _commit_card_branch(clone_b, "S1-02", "src/beta.py", "BETA = 2\n", "cns/cloud/S1-02-e1", "worker-b")
+
+    # Squash-merge S1-01 onto main and push to origin
+    _cgit(clone_a, "checkout", "main")
+    _cgit(clone_a, "merge", "--squash", br_a)
+    _cgit(clone_a, "commit", "-m", "[EPIC_001_CLD/S1-01] squash alpha")
+    _cgit(clone_a, "push", "origin", "main")
+    main_after_a = _cgit(clone_a, "rev-parse", "HEAD").stdout.strip()
+
+    # Advance clone_b main, squash-merge S1-02 onto advanced main (zero conflict)
+    _cgit(clone_b, "checkout", "main")
+    _cgit(clone_b, "pull", "--ff-only", "origin", "main")
+    sq_b = _cgit(clone_b, "merge", "--squash", br_b, check=False)
+    if sq_b.returncode != 0:
+        return False, f"squash-merge S1-02 onto advanced main conflicted: {sq_b.stdout} {sq_b.stderr}"
+    _cgit(clone_b, "commit", "-m", "[EPIC_001_CLD/S1-02] squash beta")
+    main_after_b = _cgit(clone_b, "rev-parse", "HEAD").stdout.strip()
+
+    old_cfg = cns_config._CONFIG
+    cns_config._CONFIG = None
+    try:
+        pr_a = cns_proof.run_pr_proof_check(
+            clone_b,
+            epic_path=clone_b / "specs" / "EPIC_001_CLD",
+            card_ids=["S1-01"],
+            base=base_sha,
+            head=main_after_a,
+            strict=True,
+            require_cross_model=True,
+            require_signed_commits=False,
+        )
+        pr_b = cns_proof.run_pr_proof_check(
+            clone_b,
+            epic_path=clone_b / "specs" / "EPIC_001_CLD",
+            card_ids=["S1-02"],
+            base=main_after_a,
+            head=main_after_b,
+            strict=True,
+            require_cross_model=True,
+            require_signed_commits=False,
+        )
+    finally:
+        cns_config._CONFIG = old_cfg
+
+    if not pr_a.get("passed"):
+        return False, f"check-pr --strict S1-01 failed: {pr_a.get('verdict')!r} {pr_a!r}"
+    if not pr_b.get("passed"):
+        return False, f"check-pr --strict S1-02 failed after squash onto advanced main: {pr_b.get('verdict')!r} {pr_b!r}"
+
+    return (
+        True,
+        f"init+DOC-24(clean/detect/restore) + CAS race(winner={winners[0]['holder']}) + disjoint squash-merge PR proof PASS",
+    )
+
+
+def _scenario_cloud_mode_b_ttl_token_and_priv06_fence(
+    tmp_root: Path,
+    *,
+    sim_home: Path,
+) -> tuple[bool, str]:
+    """Cloud Mode B: in-process HTTP MCP handler via _FakeSock verifying TTL, ceiling, bind-card, PRIV-06, fencing & auto-revoke."""
+    import io
+
+    try:
+        import cns_cloud_brief
+        import cns_mcp
+        import cns_mcp_http
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import (
+            cns_cloud_brief,
+            cns_mcp,
+            cns_mcp_http,
+        )
+
+    lab_root = tmp_root / "cloud_mode_b_lab"
+    lab_root.mkdir(parents=True, exist_ok=True)
+    _git(lab_root, "init", "-b", "main")
+    _git(lab_root, "config", "user.name", "Cloud Sim B")
+    _git(lab_root, "config", "user.email", "cloud-b@example.com")
+    _git(lab_root, "config", "commit.gpgsign", "false")
+
+    _sim_write_text(lab_root / ".gitignore", ".cns-local/\n.eos-local/\n")
+    _sim_write_text(
+        lab_root / "cns" / "cns_repo_config.yaml",
+        "\n".join(
+            [
+                "repo_id: cns-cloud-sim-b",
+                "paths:",
+                "  epics_root: specs",
+                "privacy:",
+                "  repo_posture: public",
+                "",
+            ]
+        ),
+    )
+    ep_dir = lab_root / "specs" / "EPIC_001_CLD"
+    _sim_write_text(ep_dir / "_cns" / "STATE.md", "# EPIC_001_CLD\n\n- **status:** active\n")
+    _sim_write_text(ep_dir / "_cns" / "DECISIONS.md", "# Decisions\n")
+    _sim_write_text(
+        ep_dir / "_cns" / "work" / "S1-01.md",
+        "\n".join(
+            [
+                "---",
+                "id: S1-01",
+                'title: "Bound cloud card"',
+                "kind: task",
+                "stage: S1",
+                "status: in_progress",
+                'owns_paths: ["src/alpha.py"]',
+                "depends_on: []",
+                "decisions: []",
+                "evidence: []",
+                'created: "2026-12-20"',
+                'updated: "2026-12-20"',
+                "---",
+                "",
+                "# S1-01 — Bound cloud card",
+                "",
+                "## Scope",
+                "",
+                "Implement alpha cleanly.",
+                "",
+                "## Acceptance",
+                "",
+                "Alpha passes.",
+                "",
+            ]
+        ),
+    )
+    _sim_write_text(
+        ep_dir / "_cns" / "work" / "S1-02.md",
+        "\n".join(
+            [
+                "---",
+                "id: S1-02",
+                'title: "Unbound sibling card"',
+                "kind: task",
+                "stage: S1",
+                "status: todo",
+                'owns_paths: ["src/beta.py"]',
+                "depends_on: []",
+                "decisions: []",
+                "evidence: []",
+                'created: "2026-12-20"',
+                'updated: "2026-12-20"',
+                "---",
+                "",
+                "# S1-02 — Unbound sibling card",
+                "",
+                "## Scope",
+                "",
+                "Sibling beta work.",
+                "",
+                "## Acceptance",
+                "",
+                "Beta passes.",
+                "",
+            ]
+        ),
+    )
+    priv_canary = "PRIV_CANARY_MODE_B_9X7"
+    _sim_write_text(
+        ep_dir / "_cns" / "work" / "P1-PRIV.md",
+        "\n".join(
+            [
+                "---",
+                "id: P1-PRIV",
+                'title: "Private card"',
+                "kind: task",
+                "stage: S1",
+                "status: todo",
+                "visibility: local_private",
+                "local_private: true",
+                'owns_paths: ["internal/secret.txt"]',
+                "depends_on: []",
+                "decisions: []",
+                "evidence: []",
+                'created: "2026-12-20"',
+                'updated: "2026-12-20"',
+                "---",
+                "",
+                "# P1-PRIV — Private card",
+                "",
+                "## Scope",
+                "",
+                f"Confidential token {priv_canary}.",
+                "",
+                "## Acceptance",
+                "",
+                "Never exposed to cloud.",
+                "",
+            ]
+        ),
+    )
+    _sim_write_text(lab_root / "src" / "alpha.py", "ALPHA = 1\n")
+    _git(lab_root, "add", ".")
+    _git(lab_root, "commit", "-m", "chore: initial mode b sim repo")
+
+    def _invoke_post_mcp(srv: Any, token: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any], str]:
+        body_bytes = json.dumps(payload).encode("utf-8")
+        req_bytes = (
+            f"POST /mcp HTTP/1.1\r\n"
+            f"Host: 127.0.0.1\r\n"
+            f"Authorization: Bearer {token}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(body_bytes)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii") + body_bytes
+        buf = io.BytesIO()
+
+        class _FakeSock:
+            def makefile(self, mode: str, *args: Any, **kwargs: Any) -> Any:
+                if "r" in mode:
+                    return io.BytesIO(req_bytes)
+                return buf
+
+            def sendall(self, data: bytes) -> None:
+                buf.write(data)
+
+            def settimeout(self, timeout: float | None) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        srv.RequestHandlerClass(_FakeSock(), ("127.0.0.1", 50000), srv)
+        raw = buf.getvalue().decode("utf-8", errors="replace")
+        head, _, body = raw.partition("\r\n\r\n")
+        status_code = int(head.splitlines()[0].split()[1])
+        try:
+            parsed = json.loads(body) if body.strip() else {}
+        except Exception:  # noqa: BLE001
+            parsed = {}
+        return status_code, (parsed if isinstance(parsed, dict) else {}), body
+
+    # 1. Unconditional local_private denial on token mint + dispatch gate + brief
+    lp_mint_blocked = False
+    try:
+        cns_mcp_http.ensure_mcp_http_token(
+            lab_root,
+            label="bad-lp",
+            profile="cloud_worker",
+            allowed_scopes=["local_private"],
+            ttl_seconds=3600,
+            bind_epic="EPIC_001_CLD",
+            bind_card="S1-01",
+        )
+    except ValueError:
+        lp_mint_blocked = True
+    if not lp_mint_blocked:
+        return False, "cloud_worker token mint failed to reject allowed_scopes=['local_private']"
+
+    gate_lp = cns_cloud_brief.evaluate_cloud_dispatch_gate(True, False, True, True, True, True, True)
+    if gate_lp != "deny_local_private_card":
+        return False, f"evaluate_cloud_dispatch_gate did not block local_private: {gate_lp!r}"
+
+    brief_lp_blocked = False
+    try:
+        res_lp = cns_cloud_brief.build_cloud_brief(lab_root, "P1-PRIV", epic="EPIC_001_CLD")
+        if priv_canary in json.dumps(res_lp, default=str):
+            return False, "build_cloud_brief LEAKED local_private canary"
+        brief_lp_blocked = not bool(res_lp.get("ok", True))
+    except Exception:  # noqa: BLE001
+        brief_lp_blocked = True
+    if not brief_lp_blocked:
+        return False, "build_cloud_brief failed to block local_private card P1-PRIV"
+
+    brief_ok = cns_cloud_brief.build_cloud_brief(lab_root, "S1-01", epic="EPIC_001_CLD")
+    if not brief_ok.get("ok") or priv_canary in json.dumps(brief_ok, default=str):
+        return False, f"build_cloud_brief failed on public S1-01: {brief_ok!r}"
+
+    # 2. Mint bound cloud_worker token + expiring token; serve on 'core' listener (monotonic ceiling)
+    tok_info = cns_mcp_http.ensure_mcp_http_token(
+        lab_root,
+        label="cw-s1-01",
+        profile="cloud_worker",
+        allowed_scopes=["public"],
+        ttl_seconds=3600,
+        bind_epic="EPIC_001_CLD",
+        bind_card="S1-01",
+    )
+    tok_val = str(tok_info["token"])
+
+    exp_info = cns_mcp_http.ensure_mcp_http_token(
+        lab_root,
+        label="cw-expired",
+        profile="cloud_worker",
+        allowed_scopes=["public"],
+        ttl_seconds=3600,
+        bind_epic="EPIC_001_CLD",
+        bind_card="S1-01",
+    )
+    exp_val = str(exp_info["token"])
+    tok_path = Path(str(exp_info["token_path"]))
+    store_data = json.loads(tok_path.read_text(encoding="utf-8"))
+    store_data["tokens"]["cw-expired"]["expires_at"] = "2020-01-01T00:00:00+00:00"
+    _sim_write_text(tok_path, json.dumps(store_data, indent=2))
+    os.chmod(tok_path, 0o600)
+
+    old_cfg = cns_config._CONFIG
+    cns_config._CONFIG = None
+    srv = cns_mcp_http.create_mcp_http_server(lab_root, host="127.0.0.1", port=0, profile="core")
+    try:
+        # 2a. Expired TTL -> 401
+        st_exp, _, body_exp = _invoke_post_mcp(srv, exp_val, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+        if st_exp != 401:
+            return False, f"expected 401 for expired cloud_worker token, got {st_exp}: {body_exp[:200]}"
+
+        # 2b. Monotonic profile ceiling on 'core' listener -> strictly 14 cloud_worker tools
+        st_list, data_list, body_list = _invoke_post_mcp(srv, tok_val, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        if st_list != 200:
+            return False, f"expected 200 on core listener for cloud_worker tools/list, got {st_list}: {body_list[:200]}"
+        listed_names = {t.get("name") for t in ((data_list.get("result") or {}).get("tools") or []) if isinstance(t, dict)}
+        if listed_names != set(cns_mcp.CLOUD_WORKER_PROFILE_TOOLS):
+            return False, f"monotonic ceiling mismatch: got {len(listed_names)} tools ({sorted(listed_names)})"
+
+        # 2c. Bound card read succeeds 200
+        st_ok, _, body_ok = _invoke_post_mcp(
+            srv,
+            tok_val,
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "cns_card_read", "arguments": {"epic": "EPIC_001_CLD", "card_id": "S1-01"}}},
+        )
+        if st_ok != 200 or "S1-01" not in body_ok or '"isError": true' in body_ok:
+            return False, f"expected allowed card_read on bound S1-01, got {st_ok}: {body_ok[:240]}"
+
+        # 2d. Wrong --bind-card denied
+        st_wrong, data_wrong, body_wrong = _invoke_post_mcp(
+            srv,
+            tok_val,
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "cns_card_read", "arguments": {"epic": "EPIC_001_CLD", "card_id": "S1-02"}}},
+        )
+        wrong_denied = st_wrong in (401, 403) or bool((data_wrong.get("result") or {}).get("isError")) or ("error" in data_wrong)
+        if not wrong_denied:
+            return False, f"expected wrong bind_card denial on S1-02, got {st_wrong}: {body_wrong[:240]}"
+
+        # 2e. local_private target denied & canary never leaked
+        st_pv, data_pv, body_pv = _invoke_post_mcp(
+            srv,
+            tok_val,
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "cns_card_read", "arguments": {"epic": "EPIC_001_CLD", "card_id": "P1-PRIV"}}},
+        )
+        pv_denied = st_pv in (401, 403) or bool((data_pv.get("result") or {}).get("isError")) or ("error" in data_pv)
+        if not pv_denied or priv_canary in body_pv:
+            return False, f"local_private card P1-PRIV not fenced: {st_pv} {body_pv[:240]}"
+
+        # 2f. HUMAN_ONLY_ESCAPE_TOOLS denied
+        st_esc, data_esc, body_esc = _invoke_post_mcp(
+            srv,
+            tok_val,
+            {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "cns_override_skeptic", "arguments": {"epic": "EPIC_001_CLD", "card_id": "S1-01"}}},
+        )
+        esc_denied = st_esc in (401, 403) or bool((data_esc.get("result") or {}).get("isError")) or ("error" in data_esc)
+        if not esc_denied:
+            return False, f"HUMAN_ONLY_ESCAPE_TOOLS not denied: {st_esc} {body_esc[:240]}"
+
+        # 2g. Solo-mode <untrusted_cloud_worker> board fencing
+        st_post, data_post, body_post = _invoke_post_mcp(
+            srv,
+            tok_val,
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "cns_board_post",
+                    "arguments": {
+                        "message": "Mode B cloud update note",
+                        "to": "@coordinator",
+                        "epic": "EPIC_001_CLD",
+                        "card": "S1-01",
+                    },
+                },
+            },
+        )
+        post_content = ((data_post.get("result") or {}).get("content") or [{}])[0].get("text") or ""
+        if st_post != 200 or '"isError": true' in body_post or '"ok": false' in post_content:
+            return False, f"cns_board_post failed: {st_post} {body_post[:280]}"
+        msgs = cns_board.read_messages(lab_root, limit=10)
+        if not msgs:
+            return False, "cns_board_post did not persist board message"
+        latest = msgs[-1]
+        banner_lines = "\n".join(
+            cns_board._format_banner_message_lines(
+                latest,
+                team_cfg=None,
+                eff_local="owner",
+                protected_paths=(),
+            )
+        )
+        if (
+            latest.get("from_tool") != "mcp-cloud-worker"
+            or "<untrusted_cloud_worker" not in banner_lines
+            or "</untrusted_cloud_worker>" not in banner_lines
+            or 'trust_tier="unverified_peer"' not in banner_lines
+        ):
+            return False, f"solo-mode cloud board fencing missing: from_tool={latest.get('from_tool')!r} banner={banner_lines!r}"
+
+        # 2h. 2-layer auto-revocation on card completion (status -> done => immediate 401)
+        s1_path = ep_dir / "_cns" / "work" / "S1-01.md"
+        _sim_write_text(s1_path, s1_path.read_text(encoding="utf-8").replace("status: in_progress", "status: done", 1))
+        st_rev, _, body_rev = _invoke_post_mcp(srv, tok_val, {"jsonrpc": "2.0", "id": 8, "method": "tools/list", "params": {}})
+        if st_rev != 401:
+            return False, f"expected 401 after card completion auto-revoke, got {st_rev}: {body_rev[:200]}"
+    finally:
+        srv.server_close()
+        cns_config._CONFIG = old_cfg
+
+    # Ensure Layer 2 revocation helper runs cleanly too
+    cns_mcp_http.revoke_cloud_worker_tokens_for_card(lab_root, "EPIC_001_CLD", "S1-01", reason="sim_done")
+
+    return (
+        True,
+        "TTL(401) + core ceiling(14 tools) + bind-card + local_private/PRIV-06 + escape wall + solo <untrusted_cloud_worker> + auto-revoke PASS",
+    )
+
+
 def run_sim_lab(
     *,
     python_executable: str | None = None,
@@ -2469,17 +3230,20 @@ def run_sim_lab(
     """Run real-process EOS Sim-Lab scenarios with $0.00 AI token cost.
 
     ``suite="core"`` (default) executes the 7 canonical scenarios (incl. 4-silo substrate isolation).
-    ``suite="extended"`` or ``suite="all"`` runs the 7 core scenarios plus
-    6 extended v1.9.1 multi-agent/worktree/governance/lifecycle scenarios (13 total).
+    ``suite="extended"`` runs the 7 core scenarios plus 6 extended scenarios (13 total).
+    ``suite="cloud"`` runs the 2 universal cloud Mode A/B scenarios (2 total).
+    ``suite="all"`` runs core + extended + cloud (15 total).
     ``suite="multi_silo"`` runs only ``multi_silo_substrate_isolation`` (1 scenario).
     """
     clean_suite = str(suite or "core").strip().lower()
-    if clean_suite not in ("core", "extended", "all", "multi_silo"):
+    if clean_suite not in ("core", "extended", "all", "multi_silo", "cloud"):
         raise SimLabError(
-            f"Invalid Sim-Lab suite {suite!r}; expected one of: core, extended, all, multi_silo"
+            f"Invalid Sim-Lab suite {suite!r}; expected one of: core, extended, all, multi_silo, cloud"
         )
     include_extended = clean_suite in ("extended", "all")
+    include_cloud = clean_suite in ("cloud", "all")
     only_multi_silo = clean_suite == "multi_silo"
+    only_cloud = clean_suite == "cloud"
 
     py_exe = str(python_executable or sys.executable)
     t_total_start = time.monotonic()
@@ -2507,6 +3271,23 @@ def run_sim_lab(
                     "multi_silo_substrate_isolation",
                     "4-Silo Substrate Isolation (git_plain + companion_git + sqlite_local + conflict trap)",
                     lambda: _scenario_multi_silo_substrate_isolation(
+                        tmp_root, sim_home=sim_home
+                    ),
+                ),
+            ]
+        elif only_cloud:
+            plan = [
+                (
+                    "cloud_mode_a_airgapped_cas_and_pr_proof",
+                    "Cloud Mode A (init + DOC-24 + bare-origin CAS race + squash-merge PR proof)",
+                    lambda: _scenario_cloud_mode_a_airgapped_cas_and_pr_proof(
+                        tmp_root, py_exe=py_exe, sim_home=sim_home
+                    ),
+                ),
+                (
+                    "cloud_mode_b_ttl_token_and_priv06_fence",
+                    "Cloud Mode B (TTL/ceiling/bind-card/PRIV-06/solo fencing/auto-revoke)",
+                    lambda: _scenario_cloud_mode_b_ttl_token_and_priv06_fence(
                         tmp_root, sim_home=sim_home
                     ),
                 ),
@@ -2610,6 +3391,25 @@ def run_sim_lab(
                         ),
                     ]
                 )
+            if include_cloud:
+                plan.extend(
+                    [
+                        (
+                            "cloud_mode_a_airgapped_cas_and_pr_proof",
+                            "Cloud Mode A (init + DOC-24 + bare-origin CAS race + squash-merge PR proof)",
+                            lambda: _scenario_cloud_mode_a_airgapped_cas_and_pr_proof(
+                                tmp_root, py_exe=py_exe, sim_home=sim_home
+                            ),
+                        ),
+                        (
+                            "cloud_mode_b_ttl_token_and_priv06_fence",
+                            "Cloud Mode B (TTL/ceiling/bind-card/PRIV-06/solo fencing/auto-revoke)",
+                            lambda: _scenario_cloud_mode_b_ttl_token_and_priv06_fence(
+                                tmp_root, sim_home=sim_home
+                            ),
+                        ),
+                    ]
+                )
 
         for sc_id, sc_name, fn in plan:
             t0 = time.monotonic()
@@ -2643,6 +3443,12 @@ def run_sim_lab(
     if only_multi_silo:
         expected_count = 1
         suite_label = "multi_silo"
+    elif only_cloud:
+        expected_count = 2
+        suite_label = "cloud"
+    elif clean_suite == "all":
+        expected_count = 15
+        suite_label = "all"
     elif include_extended:
         expected_count = 13
         suite_label = "extended"
@@ -2803,8 +3609,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--suite",
         default="core",
-        choices=("core", "extended", "all", "multi_silo"),
-        help="Scenario suite to run: core (7 scenarios, default), extended/all (13 scenarios), or multi_silo (1 scenario).",
+        choices=("core", "extended", "all", "multi_silo", "cloud"),
+        help="Scenario suite to run: core (7 scenarios, default), extended (13), all (15), multi_silo (1), or cloud (2).",
     )
     parser.add_argument(
         "--emit-template",

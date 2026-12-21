@@ -6546,6 +6546,96 @@ def check_no_hardcoded_cns_version_fallbacks(
                     )
 
 
+_V270_REQUIRED_CLOUD_PROTECTED_PATHS: tuple[str, ...] = (
+    ".antigravity/**",
+    ".openhands/**",
+    ".devin/**",
+    ".cns-cloud/**",
+)
+
+_V270_FORBIDDEN_CLOUD_WORKER_TOOLS: tuple[str, ...] = (
+    "cns_claim",
+    "cns_release",
+    "cns_card_status",
+    "cns_inbox_add",
+    "cns_new_card",
+    "cns_bug",
+    "cns_checkpoint",
+)
+
+
+def check_v270_cloud_invariants(
+    errors: list[str],
+    *,
+    repo_root: pathlib.Path = REPO_ROOT,
+    ast_cache: dict[pathlib.Path, ast.Module] | None = None,
+) -> None:
+    """Enforce v2.7.0 Universal Cloud & Remote Agents security, packaging, and formal invariants."""
+    mcp_path = repo_root / "framework" / "cns_mcp.py"
+    if mcp_path.is_file():
+        mcp_tree = _parsed_ast(mcp_path, ast_cache)
+        cw_tools = _extract_top_level_str_set(mcp_tree, "CLOUD_WORKER_PROFILE_TOOLS")
+        if cw_tools is None:
+            errors.append("v2.7.0 cloud MCP violation: missing CLOUD_WORKER_PROFILE_TOOLS in framework/cns_mcp.py")
+        else:
+            if len(cw_tools) != 14:
+                errors.append(
+                    f"v2.7.0 cloud MCP violation: CLOUD_WORKER_PROFILE_TOOLS must contain exactly 14 tools (got {len(cw_tools)})"
+                )
+            forbidden_hits = sorted(cw_tools.intersection(_V270_FORBIDDEN_CLOUD_WORKER_TOOLS))
+            if forbidden_hits:
+                errors.append(
+                    f"v2.7.0 cloud MCP violation: CLOUD_WORKER_PROFILE_TOOLS must exclude host mutators/intake {forbidden_hits}"
+                )
+            esc_tools = _extract_top_level_str_set(mcp_tree, "HUMAN_ONLY_ESCAPE_TOOLS") or set()
+            esc_overlap = sorted(cw_tools.intersection(esc_tools))
+            if esc_overlap:
+                errors.append(
+                    f"v2.7.0 cloud MCP violation: CLOUD_WORKER_PROFILE_TOOLS overlaps HUMAN_ONLY_ESCAPE_TOOLS: {esc_overlap}"
+                )
+
+    mcp_http_path = repo_root / "framework" / "cns_mcp_http.py"
+    if mcp_http_path.is_file():
+        http_tree = _parsed_ast(mcp_http_path, ast_cache)
+        http_profiles = _extract_top_level_str_set(http_tree, "VALID_MCP_HTTP_PROFILES")
+        if not http_profiles or "cloud_worker" not in http_profiles:
+            errors.append(
+                "v2.7.0 cloud HTTP violation: VALID_MCP_HTTP_PROFILES in framework/cns_mcp_http.py missing 'cloud_worker'"
+            )
+
+    sec_path = repo_root / "framework" / "cns_security.py"
+    if sec_path.is_file():
+        sec_tree = _parsed_ast(sec_path, ast_cache)
+        prot = _extract_top_level_str_set(sec_tree, "DEFAULT_PROTECTED_PATHS") or set()
+        missing_prot = [p for p in _V270_REQUIRED_CLOUD_PROTECTED_PATHS if p not in prot]
+        if missing_prot:
+            errors.append(
+                f"v2.7.0 cloud security violation: cns_security.DEFAULT_PROTECTED_PATHS missing {missing_prot}"
+            )
+
+    setup_sh = repo_root / "framework" / "cns_templates" / "cloud" / "cloud_setup.sh"
+    if not setup_sh.is_file():
+        errors.append("v2.7.0 cloud template violation: missing framework/cns_templates/cloud/cloud_setup.sh")
+    else:
+        sh_text = setup_sh.read_text(encoding="utf-8", errors="replace")
+        if not sh_text.startswith("#!/bin/sh\n") or "set -eu" not in sh_text:
+            errors.append(
+                "v2.7.0 cloud template violation: cloud_setup.sh must use POSIX '#!/bin/sh' with 'set -eu'"
+            )
+
+    for lean_rel in (
+        "formal/lean/CnsFormal/CloudWorkerTokenGateMatrix.lean",
+        "formal/lean/CnsFormal/CloudDispatchGateMatrix.lean",
+    ):
+        lp = repo_root / lean_rel
+        if not lp.is_file():
+            errors.append(f"v2.7.0 cloud Lean violation: missing {lean_rel}")
+        else:
+            ltxt = lp.read_text(encoding="utf-8", errors="replace")
+            if re.search(r"\b(?:sorry|admit|axiom)\b", ltxt):
+                errors.append(f"v2.7.0 cloud Lean violation: {lean_rel} must have zero sorry/admit/axiom")
+
+
 def main() -> int:
     errors: list[str] = []
     ast_cache: dict[pathlib.Path, ast.Module] = {}
@@ -6597,6 +6687,7 @@ def main() -> int:
     check_v223_ambient_post_guards(errors, ast_cache=ast_cache)
     check_v230_chain_followon_ratchets(errors, ast_cache=ast_cache)
     check_v250_upstream_invariants(errors, ast_cache=ast_cache)
+    check_v270_cloud_invariants(errors, ast_cache=ast_cache)
     check_no_hardcoded_cns_version_fallbacks(errors, ast_cache=ast_cache)
     check_v1100_release_doc_and_formal_guards(errors)
     check_cns_brand_token_ratchet(errors)
