@@ -131,10 +131,20 @@ try:
     import cns_cloud_brief
 except ImportError:  # pragma: no cover
     cns_cloud_brief = None  # type: ignore[assignment]
-try:
-    import cns_mcp_http
-except ImportError:  # pragma: no cover
-    cns_mcp_http = None  # type: ignore[assignment]
+cns_mcp_http: Any = None
+
+
+def _get_cns_mcp_http() -> Any:
+    """Lazy import of ``cns_mcp_http`` to avoid circular import via ``cns_rewind -> cns_site -> cns_mcp_http -> cns_mcp -> cns_rewind``."""
+    global cns_mcp_http
+    if cns_mcp_http is None:
+        try:
+            import cns_mcp_http as _mod  # noqa: PLC0415
+
+            cns_mcp_http = _mod
+        except ImportError:  # pragma: no cover
+            return None
+    return cns_mcp_http
 try:
     import cns_doctor
 except ImportError:  # pragma: no cover
@@ -182,10 +192,11 @@ def _sanitize_cloud_token_row(row: Mapping[str, Any]) -> dict[str, Any]:
 
 def _list_cloud_worker_token_rows(repo_root: Path) -> tuple[bool, list[dict[str, Any]], str | None]:
     """Return ``(store_valid, metadata_only_cloud_worker_rows, error_reason)``."""
-    if cns_mcp_http is None:
+    mcp_http_mod = _get_cns_mcp_http()
+    if mcp_http_mod is None:
         return False, [], "mcp_http_module_unavailable"
     try:
-        listing = cns_mcp_http.list_mcp_http_tokens(repo_root)
+        listing = mcp_http_mod.list_mcp_http_tokens(repo_root)
     except Exception as exc:  # noqa: BLE001
         return False, [], f"token_list_error: {cns_secret_patterns.redact_secrets(str(exc))}"
     raw_tokens = listing.get("tokens") if isinstance(listing, Mapping) else []
@@ -294,7 +305,7 @@ def _collect_cloud_status_payload(repo_root: Path, *, repo_id: str) -> dict[str,
         "uses_vendored_setup": cloud_info["uses_vendored_setup"],
         "mode_a_ready": cloud_info["mode_a_ready"],
         "mode_b_default": cloud_info["mode_b_default"],
-        "mode_b_ready": bool(cns_mcp_http is not None and (active_count > 0 or bool(cloud_info["repo_mcp_configs"]))),
+        "mode_b_ready": bool(_get_cns_mcp_http() is not None and (active_count > 0 or bool(cloud_info["repo_mcp_configs"]))),
         "repo_mcp_configs": cloud_info["repo_mcp_configs"],
         "providers": cloud_info["providers"],
         "configured_providers": cloud_info["configured_providers"],
@@ -19701,7 +19712,8 @@ def create_live_server(
                     return
                 if not self._check_csrf(ctx):
                     return
-                if cns_mcp_http is None:
+                mcp_http_mod = _get_cns_mcp_http()
+                if mcp_http_mod is None:
                     self._send_json(503, {"ok": False, "error": "mcp_http_module_unavailable"}, vary=_SCOPE_VARY_HEADERS)
                     return
                 body = self._read_json_body()
@@ -19730,7 +19742,7 @@ def create_live_server(
                     target_label = str(matched[0]["label"])
                 else:
                     # Enforce cloud_worker scope so Dashboard Cloud Agents cannot revoke non-cloud tokens.
-                    listing = cns_mcp_http.list_mcp_http_tokens(ctx.repo_root)
+                    listing = mcp_http_mod.list_mcp_http_tokens(ctx.repo_root)
                     all_rows = listing.get("tokens") if isinstance(listing, Mapping) else []
                     found_any = next(
                         (r for r in (all_rows or []) if isinstance(r, Mapping) and str(r.get("label") or "") == target_label),
@@ -19755,7 +19767,7 @@ def create_live_server(
                         )
                         return
                 try:
-                    rev_res = cns_mcp_http.revoke_mcp_http_token(ctx.repo_root, label=target_label)
+                    rev_res = mcp_http_mod.revoke_mcp_http_token(ctx.repo_root, label=target_label)
                 except ValueError as exc:
                     self._send_json(
                         400,

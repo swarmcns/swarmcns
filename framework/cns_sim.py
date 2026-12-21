@@ -2699,7 +2699,8 @@ def _scenario_cloud_mode_a_airgapped_cas_and_pr_proof(
     inspected = cns_remote_leases.inspect_remote_lease(
         clone_a, "EPIC_001_CLD", "S1-01", remote="origin", remote_enabled=True
     )
-    if not inspected.get("exists") or inspected.get("holder") != winners[0]["holder"]:
+    inspected_holder = (inspected.get("lease") or {}).get("holder") or inspected.get("holder")
+    if not inspected.get("exists") or inspected_holder != winners[0]["holder"]:
         return False, f"CAS inspect mismatch: {inspected!r} vs winner {winners[0]!r}"
 
     # 3. Parallel Card-Only branch commits + squash-merge onto advanced main + check-pr --strict
