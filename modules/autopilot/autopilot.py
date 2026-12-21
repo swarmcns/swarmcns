@@ -2934,7 +2934,7 @@ def _execute_claimed_card_worker(
             )
             effective_base_prompt = str(cloud_brief_result["prompt"])
         except Exception as cb_exc:
-            cb_reason = f"deny_priv06_or_secret_detected:{type(cb_exc).__name__}"
+            cb_reason = f"deny_priv06_or_secret_leak:{type(cb_exc).__name__}"
             epic_mod.release_card(
                 ep,
                 card.id,

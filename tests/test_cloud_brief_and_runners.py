@@ -87,17 +87,17 @@ def test_evaluate_cloud_dispatch_gate_all_128_states() -> None:
         )
         seen.add(got)
         if not opted:
-            assert got == "deny_cloud_runner_disabled"
+            assert got == "deny_cloud_runner_not_opted_in"
         elif kill:
-            assert got == "deny_kill_or_pause_active"
+            assert got == "deny_kill_switch_or_paused"
         elif priv:
             assert got == "deny_local_private_card"
         elif not scope_ok:
-            assert got == "deny_scope_disallowed_for_posture"
+            assert got == "deny_scope_disallowed_by_posture"
         elif not clean:
-            assert got == "deny_priv06_or_secret_detected"
+            assert got == "deny_priv06_or_secret_leak"
         elif not clear:
-            assert got == "deny_quarantine_or_approval_blocked"
+            assert got == "deny_quarantined_held_or_unapproved"
         elif not bud_ok:
             assert got == "deny_budget_or_lease_blocked"
         else:
@@ -472,7 +472,7 @@ def test_autopilot_cloud_runner_gated_off_by_default(tmp_path: Path) -> None:
         repo_config={"autopilot": {"enabled": True, "allow_cloud_runners": False}},
     )
     assert summary["gate_allowed"] is False
-    assert summary["gate_reason"] == "deny_cloud_runner_disabled"
+    assert summary["gate_reason"] == "deny_cloud_runner_not_opted_in"
 
 
 # ---------------------------------------------------------------------------

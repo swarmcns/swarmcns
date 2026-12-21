@@ -176,7 +176,9 @@ theorem invalid_ttl_always_denied
     (tokenLive repoMatched requestsLocalPrivate isHumanOnlyEscape toolAllowlisted bindingMatched : Bool) :
     evaluateCloudWorkerTokenGate false tokenLive repoMatched requestsLocalPrivate
       isHumanOnlyEscape toolAllowlisted bindingMatched ≠ CloudWorkerTokenDecision.allow_cloud_worker_call := by
-  rw [table_matches_model]; decide
+  rw [table_matches_model]
+  cases tokenLive <;> cases repoMatched <;> cases requestsLocalPrivate <;>
+    cases isHumanOnlyEscape <;> cases toolAllowlisted <;> cases bindingMatched <;> decide
 
 /-- Expired or revoked tokens are never allowed. -/
 theorem non_live_token_always_denied
@@ -184,7 +186,8 @@ theorem non_live_token_always_denied
     evaluateCloudWorkerTokenGate ttlValid false repoMatched requestsLocalPrivate
       isHumanOnlyEscape toolAllowlisted bindingMatched ≠ CloudWorkerTokenDecision.allow_cloud_worker_call := by
   rw [table_matches_model]
-  cases ttlValid <;> decide
+  cases ttlValid <;> cases repoMatched <;> cases requestsLocalPrivate <;>
+    cases isHumanOnlyEscape <;> cases toolAllowlisted <;> cases bindingMatched <;> decide
 
 /-- Repo binding mismatch is never allowed. -/
 theorem repo_mismatch_always_denied
@@ -192,7 +195,8 @@ theorem repo_mismatch_always_denied
     evaluateCloudWorkerTokenGate ttlValid tokenLive false requestsLocalPrivate
       isHumanOnlyEscape toolAllowlisted bindingMatched ≠ CloudWorkerTokenDecision.allow_cloud_worker_call := by
   rw [table_matches_model]
-  cases ttlValid <;> cases tokenLive <;> decide
+  cases ttlValid <;> cases tokenLive <;> cases requestsLocalPrivate <;>
+    cases isHumanOnlyEscape <;> cases toolAllowlisted <;> cases bindingMatched <;> decide
 
 /-- `local_private` scope is unconditionally denied (D-20261220-06, zero unlock override). -/
 theorem local_private_always_denied
@@ -200,7 +204,8 @@ theorem local_private_always_denied
     evaluateCloudWorkerTokenGate ttlValid tokenLive repoMatched true
       isHumanOnlyEscape toolAllowlisted bindingMatched ≠ CloudWorkerTokenDecision.allow_cloud_worker_call := by
   rw [table_matches_model]
-  cases ttlValid <;> cases tokenLive <;> cases repoMatched <;> decide
+  cases ttlValid <;> cases tokenLive <;> cases repoMatched <;>
+    cases isHumanOnlyEscape <;> cases toolAllowlisted <;> cases bindingMatched <;> decide
 
 /-- Human-only escape tools are never allowed. -/
 theorem human_only_escape_always_denied
@@ -208,7 +213,8 @@ theorem human_only_escape_always_denied
     evaluateCloudWorkerTokenGate ttlValid tokenLive repoMatched requestsLocalPrivate
       true toolAllowlisted bindingMatched ≠ CloudWorkerTokenDecision.allow_cloud_worker_call := by
   rw [table_matches_model]
-  cases ttlValid <;> cases tokenLive <;> cases repoMatched <;> cases requestsLocalPrivate <;> decide
+  cases ttlValid <;> cases tokenLive <;> cases repoMatched <;> cases requestsLocalPrivate <;>
+    cases toolAllowlisted <;> cases bindingMatched <;> decide
 
 /-- Non-allowlisted tools are never allowed. -/
 theorem non_allowlisted_tool_always_denied
@@ -216,7 +222,8 @@ theorem non_allowlisted_tool_always_denied
     evaluateCloudWorkerTokenGate ttlValid tokenLive repoMatched requestsLocalPrivate
       isHumanOnlyEscape false bindingMatched ≠ CloudWorkerTokenDecision.allow_cloud_worker_call := by
   rw [table_matches_model]
-  cases ttlValid <;> cases tokenLive <;> cases repoMatched <;> cases requestsLocalPrivate <;> cases isHumanOnlyEscape <;> decide
+  cases ttlValid <;> cases tokenLive <;> cases repoMatched <;> cases requestsLocalPrivate <;>
+    cases isHumanOnlyEscape <;> cases bindingMatched <;> decide
 
 /-- Epic or card binding mismatch is never allowed. -/
 theorem binding_mismatch_always_denied

@@ -72,14 +72,14 @@ CLOUD_DISPATCH_GATE_DECISIONS: tuple[str, ...] = getattr(
     cns_config,
     "CLOUD_DISPATCH_GATE_DECISIONS",
     (
-        "allow_cloud_dispatch",
-        "deny_cloud_runner_disabled",
-        "deny_kill_or_pause_active",
+        "deny_cloud_runner_not_opted_in",
+        "deny_kill_switch_or_paused",
         "deny_local_private_card",
-        "deny_scope_disallowed_for_posture",
-        "deny_priv06_or_secret_detected",
-        "deny_quarantine_or_approval_blocked",
+        "deny_scope_disallowed_by_posture",
+        "deny_priv06_or_secret_leak",
+        "deny_quarantined_held_or_unapproved",
         "deny_budget_or_lease_blocked",
+        "allow_cloud_dispatch",
     ),
 )
 
@@ -130,17 +130,17 @@ def _fallback_evaluate_cloud_dispatch_gate(
 ) -> str:
     """Pure 7-bool 128-state precedence gate matching 059_001_CLD §2.1 #6."""
     if not cloud_runner_opted_in:
-        return "deny_cloud_runner_disabled"
+        return "deny_cloud_runner_not_opted_in"
     if kill_or_pause_active:
-        return "deny_kill_or_pause_active"
+        return "deny_kill_switch_or_paused"
     if card_is_local_private:
         return "deny_local_private_card"
     if not scope_allowed_for_posture:
-        return "deny_scope_disallowed_for_posture"
+        return "deny_scope_disallowed_by_posture"
     if not priv06_and_secrets_clean:
-        return "deny_priv06_or_secret_detected"
+        return "deny_priv06_or_secret_leak"
     if not quarantine_and_approval_clear:
-        return "deny_quarantine_or_approval_blocked"
+        return "deny_quarantined_held_or_unapproved"
     if not budget_and_lease_ok:
         return "deny_budget_or_lease_blocked"
     return "allow_cloud_dispatch"

@@ -179,7 +179,9 @@ theorem not_opted_in_always_denied
     evaluateCloudDispatchGate false killOrPauseActive cardIsLocalPrivate
       scopeAllowedForPosture priv06AndSecretsClean quarantineAndApprovalClear budgetAndLeaseOk ≠
       CloudDispatchDecision.allow_cloud_dispatch := by
-  rw [table_matches_model]; decide
+  rw [table_matches_model]
+  cases killOrPauseActive <;> cases cardIsLocalPrivate <;> cases scopeAllowedForPosture <;>
+    cases priv06AndSecretsClean <;> cases quarantineAndApprovalClear <;> cases budgetAndLeaseOk <;> decide
 
 /-- Kill switch or pause always blocks cloud dispatch. -/
 theorem kill_or_pause_always_denied
@@ -189,7 +191,8 @@ theorem kill_or_pause_always_denied
       scopeAllowedForPosture priv06AndSecretsClean quarantineAndApprovalClear budgetAndLeaseOk ≠
       CloudDispatchDecision.allow_cloud_dispatch := by
   rw [table_matches_model]
-  cases cloudRunnerOptedIn <;> decide
+  cases cloudRunnerOptedIn <;> cases cardIsLocalPrivate <;> cases scopeAllowedForPosture <;>
+    cases priv06AndSecretsClean <;> cases quarantineAndApprovalClear <;> cases budgetAndLeaseOk <;> decide
 
 /-- `local_private` cards are unconditionally denied cloud dispatch (D-20261220-06). -/
 theorem local_private_card_always_denied
@@ -199,7 +202,8 @@ theorem local_private_card_always_denied
       scopeAllowedForPosture priv06AndSecretsClean quarantineAndApprovalClear budgetAndLeaseOk ≠
       CloudDispatchDecision.allow_cloud_dispatch := by
   rw [table_matches_model]
-  cases cloudRunnerOptedIn <;> cases killOrPauseActive <;> decide
+  cases cloudRunnerOptedIn <;> cases killOrPauseActive <;> cases scopeAllowedForPosture <;>
+    cases priv06AndSecretsClean <;> cases quarantineAndApprovalClear <;> cases budgetAndLeaseOk <;> decide
 
 /-- Disallowed scope for repo posture blocks cloud dispatch. -/
 theorem disallowed_scope_always_denied
@@ -209,7 +213,8 @@ theorem disallowed_scope_always_denied
       false priv06AndSecretsClean quarantineAndApprovalClear budgetAndLeaseOk ≠
       CloudDispatchDecision.allow_cloud_dispatch := by
   rw [table_matches_model]
-  cases cloudRunnerOptedIn <;> cases killOrPauseActive <;> cases cardIsLocalPrivate <;> decide
+  cases cloudRunnerOptedIn <;> cases killOrPauseActive <;> cases cardIsLocalPrivate <;>
+    cases priv06AndSecretsClean <;> cases quarantineAndApprovalClear <;> cases budgetAndLeaseOk <;> decide
 
 /-- PRIV-06 or secret leaks always block cloud dispatch. -/
 theorem priv06_or_secret_always_denied
@@ -220,7 +225,7 @@ theorem priv06_or_secret_always_denied
       CloudDispatchDecision.allow_cloud_dispatch := by
   rw [table_matches_model]
   cases cloudRunnerOptedIn <;> cases killOrPauseActive <;> cases cardIsLocalPrivate <;>
-    cases scopeAllowedForPosture <;> decide
+    cases scopeAllowedForPosture <;> cases quarantineAndApprovalClear <;> cases budgetAndLeaseOk <;> decide
 
 /-- Quarantined, held, or unapproved cards never dispatch to cloud. -/
 theorem quarantine_or_unapproved_always_denied
@@ -231,7 +236,7 @@ theorem quarantine_or_unapproved_always_denied
       CloudDispatchDecision.allow_cloud_dispatch := by
   rw [table_matches_model]
   cases cloudRunnerOptedIn <;> cases killOrPauseActive <;> cases cardIsLocalPrivate <;>
-    cases scopeAllowedForPosture <;> cases priv06AndSecretsClean <;> decide
+    cases scopeAllowedForPosture <;> cases priv06AndSecretsClean <;> cases budgetAndLeaseOk <;> decide
 
 /-- Budget or lease blocks always deny cloud dispatch. -/
 theorem budget_or_lease_always_denied
