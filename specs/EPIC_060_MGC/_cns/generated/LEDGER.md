@@ -8,10 +8,10 @@
 
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| S1 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
-| S2 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| S3 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **4** | **0** | **0** | **0** | **0** | **0** | **0** | **4** |
+| S1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 2 |
+| S2 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| S3 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| **Total** | **0** | **0** | **0** | **4** | **0** | **0** | **0** | **4** |
 
 ## Spec coverage
 
@@ -23,17 +23,17 @@ _No card cites a spec yet._
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S1-01](../work/S1-01.md) | Dual-read _cns/_eos resolver across distributed plugins, paper_trail, audit_state, knowledge, and legacy_lifecycle + AST ratchet | todo | — | — | — | — | — |
-| [S1-02](../work/S1-02.md) | Harden cns migrate with positive epic ID, historical archive exclusions, scope controls, legacy schema preflight/Doctor, and functional-equivalence gate | todo | — | — | — | — | S1-01 |
+| [S1-01](../work/S1-01.md) | Dual-read _cns/_eos resolver across distributed plugins, paper_trail, audit_state, knowledge, and legacy_lifecycle + AST ratchet | done | — | — | — | — | — |
+| [S1-02](../work/S1-02.md) | Harden cns migrate with positive epic ID, historical archive exclusions, scope controls, legacy schema preflight/Doctor, and functional-equivalence gate | done | — | — | — | — | S1-01 |
 
 ### S2
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S2-01](../work/S2-01.md) | Add v2.7.1 migration & plugin dual-read acceptance tests, docs/handbooks/14 i18n front doors, assistant, and 14 manifests -> 2.7.1 | todo | — | — | — | — | S1-02 |
+| [S2-01](../work/S2-01.md) | Add v2.7.1 migration & plugin dual-read acceptance tests, docs/handbooks/14 i18n front doors, assistant, and 14 manifests -> 2.7.1 | done | — | — | — | — | S1-02 |
 
 ### S3
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S3-01](../work/S3-01.md) | v2.7.1 Gate 5 verification, Cold Cross-Model @verifier PASS, green CI, and Release Playbook Gate 6 publish | todo | — | — | — | — | S2-01 |
+| [S3-01](../work/S3-01.md) | v2.7.1 Gate 5 verification, Cold Cross-Model @verifier PASS, green CI, and Release Playbook Gate 6 publish | done | — | — | — | — | S2-01 |

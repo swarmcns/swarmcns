@@ -1,0 +1,24 @@
+EOS Verification Receipt (v2.7.1)
+Card: S2-01
+Epic: EPIC_060_MGC
+Agent: local
+Git HEAD: 9d48077f8b7fd80508f7f9cdadac7a461c3b08c9
+Owned Files SHA-256: sha256:372d2de123ef432fdd671bcfec0fabb9e972402d4ad27498741c7589f5ab2090
+Command: /usr/bin/python3 -m pytest -q --disable-warnings tests/test_v271_migration_and_plugin_dual_read.py tests/test_cns_assistant.py tests/test_dashboard_v232_ui.py tests/test_readme_and_quickstart.py
+Status: PASS
+Exit Code: 0
+Started (UTC): 2026-12-21T22:27:07Z
+Finished (UTC): 2026-12-21T22:27:15Z
+Duration (s): 7.805
+Receipt Schema: v2
+Claim Epoch: 0
+Command Argv JSON: ["/usr/bin/python3", "-m", "pytest", "-q", "--disable-warnings", "tests/test_v271_migration_and_plugin_dual_read.py", "tests/test_cns_assistant.py", "tests/test_dashboard_v232_ui.py", "tests/test_readme_and_quickstart.py"]
+Parsed Test Summary: 29 passed
+Holdout Gate: NONE
+
+--- STDOUT ---
+.............................                                            [100%]
+29 passed in 7.47s
+
+--- STDERR ---
+
