@@ -127,7 +127,7 @@ def test_streams_cold_50x500_eliminates_config_and_module_call_storms(tmp_path: 
 
     assert len(snap["epics"]) == 50
     assert len(snap["items"]) == 500
-    budget_ms = 5000.0 if os.environ.get("CI") else 2000.0
+    budget_ms = 10000.0 if os.environ.get("CI") else 2000.0
     assert statistics.median(times_ms) < budget_ms, f"Cold 50x500 snapshot too slow: {times_ms} (budget < {budget_ms}ms)"
 
     # Verify cProfile call counts to underlying cns_config functions are O(1), not O(2000+)

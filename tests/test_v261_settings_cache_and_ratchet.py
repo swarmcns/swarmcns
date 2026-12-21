@@ -287,7 +287,7 @@ def test_streams_settings_cache_invalidation_on_config_edit_and_save(tmp_path: P
 
 def test_streams_settings_cache_ttl_and_clear_helpers(tmp_path: Path) -> None:
     _repo, ctx = _make_repo_and_ctx(tmp_path)
-    ctx.cache_ttl_seconds = 0.05
+    ctx.cache_ttl_seconds = 0.5
 
     cns_site._collect_streams_settings_payload(ctx)
     assert len(cns_site._STREAMS_SETTINGS_CACHE) == 1
@@ -299,7 +299,7 @@ def test_streams_settings_cache_ttl_and_clear_helpers(tmp_path: Path) -> None:
     # Rebuild and wait past TTL: cache sig becomes None, entry replaced
     cns_site._collect_streams_settings_payload(ctx)
     old_keys = set(cns_site._STREAMS_SETTINGS_CACHE.keys())
-    time.sleep(0.08)
+    time.sleep(0.6)
     cns_site._collect_streams_settings_payload(ctx)
     new_keys = set(cns_site._STREAMS_SETTINGS_CACHE.keys())
     assert new_keys != old_keys

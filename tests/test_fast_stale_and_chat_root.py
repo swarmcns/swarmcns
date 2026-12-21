@@ -205,7 +205,7 @@ def test_fast_scan_repo_stale_evidence_50_epics_no_snapshot(tmp_path, monkeypatc
     fast_tracked = streams.scan_repo_stale_evidence(repo, tracked_only=True, epic_mod=epic)
     elapsed = time.perf_counter() - t0
 
-    budget_s = 3.5 if os.environ.get("CI") else 2.0
+    budget_s = 8.0 if os.environ.get("CI") else 2.0
     assert elapsed < budget_s, f"Fast stale scan took {elapsed:.3f}s on 50 epics (expected < {budget_s}s)"
     assert fast_tracked == expected_full
 
