@@ -1,0 +1,25 @@
+EOS Verification Receipt (v2.7.0)
+Card: S2-03
+Epic: EPIC_059_CLD
+Agent: w-s2-03
+Git HEAD: ac3d4e5fa9d7abdec8a6258f884b0523ef6d6cae
+Owned Files SHA-256: sha256:b80584eb6589d16215a553eb12a420be192a6bb5de46414dc543b5d4a23c854d
+Writer Tool: antigravity
+Command: sh -c '/usr/bin/python3 -m pytest -q --disable-warnings tests/test_cns_assistant.py tests/test_readme_and_quickstart.py'
+Status: PASS
+Exit Code: 0
+Started (UTC): 2026-12-21T05:28:58Z
+Finished (UTC): 2026-12-21T05:29:02Z
+Duration (s): 3.663
+Receipt Schema: v2
+Claim Epoch: 0
+Command Argv JSON: ["sh", "-c", "/usr/bin/python3 -m pytest -q --disable-warnings tests/test_cns_assistant.py tests/test_readme_and_quickstart.py"]
+Parsed Test Summary: 12 passed
+Holdout Gate: NONE
+
+--- STDOUT ---
+............                                                             [100%]
+12 passed in 3.37s
+
+--- STDERR ---
+

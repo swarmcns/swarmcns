@@ -8,9 +8,7 @@ _None._
 
 ## In progress
 
-- [S2-01](../work/S2-01.md) — Dashboard 14-locale Copy Cloud Agent Prompt button & Settings Cloud Agents panel · gate G2
-- [S2-02](../work/S2-02.md) — Permanent $0 cns sim-lab --suite cloud, clean-Linux Docker/Colima Mode A/B/Contention E2E & AST invariants · gate G2
-- [S2-03](../work/S2-03.md) — Multi-vendor Cloud & Remote Agents Handbook, $0 Assistant, 14 docs/i18n/ front doors & 14 v2.7.0 manifests · gate G2
+- [S3-01](../work/S3-01.md) — Cold Cross-Model Verifier, Gate 5 full suite, Gate 5B live Browser QA, and Gate 6 release publish · gate G3
 
 ## Blocked
 
@@ -24,19 +22,17 @@ All 4 cards on this gate are done or dropped.
 
 ### G2
 
-Open cards on this gate: 3 of 3; open cards upstream of them: 0.
-
-Longest open chain (1 cards): S2-01 (in_progress)
+All 3 cards on this gate are done or dropped.
 
 ### G3
 
-Open cards on this gate: 1 of 1; open cards upstream of them: 3.
+Open cards on this gate: 1 of 1; open cards upstream of them: 0.
 
-Longest open chain (2 cards): S2-01 (in_progress) → S3-01 (todo)
+Longest open chain (1 cards): S3-01 (in_progress)
 
 ### Longest open chain overall
 
-2 cards: S2-01 (in_progress) → S3-01 (todo)
+1 cards: S3-01 (in_progress)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -46,15 +42,7 @@ graph TD
   classDef in_progress fill:#dbeafe,stroke:#1d4ed8
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
-  subgraph stage_S2 [S2]
-    S2_01["S2-01 · Dashboard 14-locale Copy Cloud Agent Prompt button & Settin…"]:::in_progress
-    S2_02["S2-02 · Permanent $0 cns sim-lab --suite cloud, clean-Linux Docker/…"]:::in_progress
-    S2_03["S2-03 · Multi-vendor Cloud & Remote Agents Handbook, $0 Assistant,…"]:::in_progress
-  end
   subgraph stage_S3 [S3]
-    S3_01["S3-01 · Cold Cross-Model Verifier, Gate 5 full suite, Gate 5B live…"]:::todo
+    S3_01["S3-01 · Cold Cross-Model Verifier, Gate 5 full suite, Gate 5B live…"]:::in_progress
   end
-  S2_01 --> S3_01
-  S2_02 --> S3_01
-  S2_03 --> S3_01
 ```

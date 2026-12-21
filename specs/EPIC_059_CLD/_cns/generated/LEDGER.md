@@ -9,15 +9,15 @@
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | S1 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 4 |
-| S2 | 0 | 3 | 0 | 0 | 0 | 0 | 0 | 3 |
-| S3 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **1** | **3** | **0** | **4** | **0** | **0** | **0** | **8** |
+| S2 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 3 |
+| S3 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 1 |
+| **Total** | **0** | **1** | **0** | **7** | **0** | **0** | **0** | **8** |
 
 ## Spec coverage
 
 | Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
 |---|---|---|---|---|
-| 059_001_CLD_UNIVERSAL_CLOUD_REMOTE_AGENTS | 059_001_CLD_UNIVERSAL_CLOUD_REMOTE_AGENTS: 4 of 8 done | — | — | S1-01, S1-02, S1-03, S1-04, S2-01, S2-02, S2-03, S3-01 |
+| 059_001_CLD_UNIVERSAL_CLOUD_REMOTE_AGENTS | 059_001_CLD_UNIVERSAL_CLOUD_REMOTE_AGENTS: 7 of 8 done | — | — | S1-01, S1-02, S1-03, S1-04, S2-01, S2-02, S2-03, S3-01 |
 
 ## Cards
 
@@ -34,12 +34,12 @@
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S2-01](../work/S2-01.md) | Dashboard 14-locale Copy Cloud Agent Prompt button & Settings Cloud Agents panel | in_progress | — | — | — | G2 | S1-01, S1-02, S1-03, S1-04 |
-| [S2-02](../work/S2-02.md) | Permanent $0 cns sim-lab --suite cloud, clean-Linux Docker/Colima Mode A/B/Contention E2E & AST invariants | in_progress | — | — | — | G2 | S1-01, S1-02, S1-03, S1-04 |
-| [S2-03](../work/S2-03.md) | Multi-vendor Cloud & Remote Agents Handbook, $0 Assistant, 14 docs/i18n/ front doors & 14 v2.7.0 manifests | in_progress | — | — | — | G2 | S1-01, S1-02, S1-03, S1-04 |
+| [S2-01](../work/S2-01.md) | Dashboard 14-locale Copy Cloud Agent Prompt button & Settings Cloud Agents panel | done | — | — | — | G2 | S1-01, S1-02, S1-03, S1-04 |
+| [S2-02](../work/S2-02.md) | Permanent $0 cns sim-lab --suite cloud, clean-Linux Docker/Colima Mode A/B/Contention E2E & AST invariants | done | — | — | — | G2 | S1-01, S1-02, S1-03, S1-04 |
+| [S2-03](../work/S2-03.md) | Multi-vendor Cloud & Remote Agents Handbook, $0 Assistant, 14 docs/i18n/ front doors & 14 v2.7.0 manifests | done | — | — | — | G2 | S1-01, S1-02, S1-03, S1-04 |
 
 ### S3
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S3-01](../work/S3-01.md) | Cold Cross-Model Verifier, Gate 5 full suite, Gate 5B live Browser QA, and Gate 6 release publish | todo | — | — | — | G3 | S2-01, S2-02, S2-03 |
+| [S3-01](../work/S3-01.md) | Cold Cross-Model Verifier, Gate 5 full suite, Gate 5B live Browser QA, and Gate 6 release publish | in_progress | — | — | — | G3 | S2-01, S2-02, S2-03 |
