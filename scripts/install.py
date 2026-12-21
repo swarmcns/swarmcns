@@ -178,6 +178,7 @@ REQUIRED_PACKAGED_RUNTIME_ASSETS: tuple[str, ...] = (
     "cns_service.py",
     "cns_chain.py",
     "cns_cloud.py",
+    "cns_cloud_brief.py",
     "cns_followon.py",
     "cns_review.py",
     "cns_webhooks.py",
