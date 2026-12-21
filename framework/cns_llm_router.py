@@ -456,6 +456,33 @@ _OPENROUTER_MODIFIERS: frozenset[str] = frozenset(
 _CANONICAL_FAMILIES: frozenset[str] = frozenset(
     {"anthropic_claude", "google_gemini", "openai", "xai_grok", "open_weights"}
 )
+_MULTI_MODEL_PLATFORMS: frozenset[str] = frozenset(
+    {
+        "openrouter",
+        "local",
+        "openai_compat",
+        "antigravity",
+        "antigravity-remote",
+        "cursor",
+        "cursor-cloud",
+        "cursor-agent",
+        "copilot",
+        "copilot-cloud",
+        "copilot-agent",
+        "github-copilot",
+        "github-copilot-agent",
+        "devin",
+        "devin-cloud",
+        "openhands",
+        "openhands-cloud",
+        "opencode",
+        "windsurf",
+        "cline",
+        "roo",
+        "amp",
+        "goose",
+    }
+)
 
 
 def resolve_model_family(
@@ -474,7 +501,7 @@ def resolve_model_family(
     clean = str(raw_model_or_tool or "").strip().lower()
     clean_prov = str(provider or "").strip().lower()
     if not clean:
-        if clean_prov and clean_prov not in ("openrouter", "local", "openai_compat"):
+        if clean_prov and clean_prov not in _MULTI_MODEL_PLATFORMS:
             clean = clean_prov
         else:
             return "unknown"
@@ -484,6 +511,12 @@ def resolve_model_family(
 
     if clean in _OPENROUTER_AUTO_SLUGS:
         return "unknown"
+
+    if clean in _MULTI_MODEL_PLATFORMS and not (include_devin and clean.startswith("devin")):
+        if clean_prov and clean_prov not in _MULTI_MODEL_PLATFORMS:
+            clean = ""
+        else:
+            return "unknown"
 
     # Strip leading openrouter: / openrouter/ router prefix to inspect underlying vendor slug
     work = clean
@@ -536,13 +569,13 @@ def resolve_model_family(
         ):
             return "open_weights"
 
-    # Provider fallback ONLY for single-vendor providers (never openrouter!)
-    if clean_prov and clean_prov != "openrouter":
-        if clean_prov == "anthropic":
+    # Provider fallback ONLY for single-vendor providers (never openrouter or multi-model platforms!)
+    if clean_prov and clean_prov not in _MULTI_MODEL_PLATFORMS:
+        if clean_prov in ("anthropic", "claude", "claude-cloud"):
             return "anthropic_claude"
-        if clean_prov == "gemini":
+        if clean_prov in ("gemini", "google"):
             return "google_gemini"
-        if clean_prov == "openai":
+        if clean_prov in ("openai", "codex", "codex-cloud"):
             return "openai"
         if clean_prov == "xai":
             return "xai_grok"

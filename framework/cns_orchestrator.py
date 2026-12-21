@@ -473,7 +473,18 @@ def _tool_expected_model_family(raw_tool: Any) -> str | None:
         if any(t in ("neon", "hydrogen", "carbon", "helium") for t in tokens):
             return "google_gemini"
         return None
-    if tokens[0] in ("opencode", "cursor", "windsurf", "cline", "roo", "devin", "openhands", "amp", "goose"):
+    if tokens[0] in (
+        "opencode",
+        "cursor",
+        "windsurf",
+        "cline",
+        "roo",
+        "devin",
+        "openhands",
+        "amp",
+        "goose",
+        "copilot",
+    ) or ("github" in tokens and "copilot" in tokens):
         return None
     if any(t.startswith("claude") or t.startswith("anthropic") for t in tokens):
         return "anthropic_claude"

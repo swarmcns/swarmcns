@@ -54,6 +54,7 @@ LEGACY_LEASE_REF_PREFIX = "refs/eos/leases"
 LEASE_BLOB_FILENAME = "lease.json"
 
 DEFAULT_LEASE_TTL_SECONDS = 1800
+DEFAULT_CLOUD_LEASE_TTL_SECONDS = 14400
 MIN_LEASE_TTL_SECONDS = 60
 MAX_LEASE_TTL_SECONDS = 86400
 GIT_TIMEOUT_SECONDS = 30.0
@@ -553,15 +554,22 @@ def load_remote_lease_config(
     default_ttl = DEFAULT_LEASE_TTL_SECONDS
     if isinstance(raw_ttl, int) and not isinstance(raw_ttl, bool):
         default_ttl = max(MIN_LEASE_TTL_SECONDS, min(MAX_LEASE_TTL_SECONDS, raw_ttl))
+    raw_cloud_ttl = leases_map.get("cloud_ttl_seconds")
+    default_cloud_ttl = DEFAULT_CLOUD_LEASE_TTL_SECONDS
+    if isinstance(raw_cloud_ttl, int) and not isinstance(raw_cloud_ttl, bool):
+        default_cloud_ttl = max(MIN_LEASE_TTL_SECONDS, min(MAX_LEASE_TTL_SECONDS, raw_cloud_ttl))
     mp_ttl = mp_leases.get("ttl_seconds")
     if isinstance(mp_ttl, int) and not isinstance(mp_ttl, bool):
-        default_ttl = min(default_ttl, max(MIN_LEASE_TTL_SECONDS, min(MAX_LEASE_TTL_SECONDS, mp_ttl)))
+        clamped_mp_ttl = max(MIN_LEASE_TTL_SECONDS, min(MAX_LEASE_TTL_SECONDS, mp_ttl))
+        default_ttl = min(default_ttl, clamped_mp_ttl)
+        default_cloud_ttl = min(default_cloud_ttl, clamped_mp_ttl)
 
     return {
         "remote_enabled": remote_enabled,
         "require_remote_lease": require_remote_lease,
         "remote": remote,
         "ttl_seconds": default_ttl,
+        "cloud_ttl_seconds": default_cloud_ttl,
         "fail_open_when_offline": fail_open_when_offline,
         "fail_open_locked_false": fail_open_locked_false,
     }
@@ -756,6 +764,42 @@ def _ls_remote_lease_oid(repo_root: Path, remote: str, ref: str) -> str:
                 )
             return oid
     return ""
+
+
+def _ls_remote_lease_refs(
+    repo_root: Path,
+    remote: str,
+    pattern: str,
+) -> list[tuple[str, str]]:
+    """Query remote lease refs matching ``pattern`` via ``git ls-remote``.
+
+    Returns validated ``(ref, oid)`` pairs in sorted ref order. Fails closed
+    with ``RemoteLeaseOfflineError`` when the remote is unreachable.
+    """
+    proc = _run_git(repo_root, ["ls-remote", remote, pattern])
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RemoteLeaseOfflineError(
+            f"Unable to reach Git remote {remote!r} for {pattern}: {detail}",
+            code="remote_offline",
+            details={"remote": remote, "pattern": pattern, "returncode": proc.returncode},
+        )
+    refs: list[tuple[str, str]] = []
+    for line in (proc.stdout or "").splitlines():
+        parts = line.split("\t", 1)
+        if len(parts) != 2:
+            continue
+        oid = parts[0].strip().lower()
+        ref = parts[1].strip()
+        if not _HEX_OID_RE.fullmatch(oid):
+            continue
+        try:
+            clean_ref = validate_lease_ref(ref)
+        except RemoteLeaseValidationError:
+            continue
+        refs.append((clean_ref, oid))
+    refs.sort(key=lambda item: item[0])
+    return refs
 
 
 def _fetch_and_parse_lease(
@@ -1745,4 +1789,274 @@ def verify_fencing_token(
         "holder": clean_holder,
         "fencing_token": token,
         "lease": lease_dict,
+    }
+
+
+def list_remote_leases(
+    repo_root: Path | str,
+    *,
+    remote: str | None = None,
+    epic_id: str | None = None,
+    include_legacy: bool = True,
+    include_released: bool = True,
+    include_revoked: bool = True,
+    now_epoch: float | None = None,
+    remote_enabled: bool | None = None,
+) -> dict[str, Any]:
+    """Read-only listing and expiry evaluation of remote Git CAS leases.
+
+    Performs zero deletions and zero working-tree mutations. Surfaces corrupt
+    lease payloads explicitly in ``corrupt`` rather than swallowing them.
+    """
+    resolved_root = _resolve_repo_root(repo_root)
+    clean_epic = _validate_ref_segment(epic_id, "epic_id") if epic_id is not None else None
+    enabled, cfg = _resolve_effective_enabled(resolved_root, remote_enabled)
+    clean_remote, _ = _resolve_effective_remote_and_ttl(cfg, remote=remote)
+    now = _validate_now_epoch(now_epoch)
+
+    if not enabled:
+        return {
+            "ok": True,
+            "remote_enabled": False,
+            "offline": False,
+            "fallback": "local_only",
+            "decision": "deny_remote_disabled",
+            "remote": clean_remote,
+            "epic_id": clean_epic,
+            "now_epoch": now,
+            "checked_count": 0,
+            "active_count": 0,
+            "expired_count": 0,
+            "revoked_count": 0,
+            "released_count": 0,
+            "corrupt_count": 0,
+            "leases": [],
+            "corrupt": [],
+        }
+
+    patterns: list[tuple[str, bool]] = []
+    if clean_epic is not None:
+        patterns.append((f"{LEASE_REF_PREFIX}/{clean_epic}/*", False))
+        if include_legacy:
+            patterns.append((f"{LEGACY_LEASE_REF_PREFIX}/{clean_epic}/*", True))
+    else:
+        patterns.append((f"{LEASE_REF_PREFIX}/*", False))
+        if include_legacy:
+            patterns.append((f"{LEGACY_LEASE_REF_PREFIX}/*", True))
+
+    discovered: list[tuple[str, str, bool]] = []
+    seen_refs: set[str] = set()
+    try:
+        for pat, is_leg in patterns:
+            for ref, oid in _ls_remote_lease_refs(resolved_root, clean_remote, pat):
+                if ref not in seen_refs:
+                    seen_refs.add(ref)
+                    discovered.append((ref, oid, is_leg))
+    except RemoteLeaseOfflineError as exc:
+        return {
+            "ok": False,
+            "remote_enabled": True,
+            "offline": True,
+            "fallback": "local_only",
+            "remote": clean_remote,
+            "epic_id": clean_epic,
+            "now_epoch": now,
+            "checked_count": 0,
+            "active_count": 0,
+            "expired_count": 0,
+            "revoked_count": 0,
+            "released_count": 0,
+            "corrupt_count": 0,
+            "leases": [],
+            "corrupt": [],
+            "error": str(exc),
+            "code": exc.code,
+        }
+
+    rows: list[dict[str, Any]] = []
+    corrupt_rows: list[dict[str, Any]] = []
+    active_count = 0
+    expired_count = 0
+    revoked_count = 0
+    released_count = 0
+
+    for ref, oid, is_leg in discovered:
+        parts = ref.split("/")
+        ref_epic, ref_card = parts[3], parts[4]
+        try:
+            lease = _fetch_and_parse_lease(
+                resolved_root,
+                clean_remote,
+                ref,
+                oid,
+                expected_epic_id=ref_epic,
+                expected_card_id=ref_card,
+            )
+        except RemoteLeaseOfflineError as exc:
+            return {
+                "ok": False,
+                "remote_enabled": True,
+                "offline": True,
+                "fallback": "local_only",
+                "remote": clean_remote,
+                "epic_id": clean_epic,
+                "now_epoch": now,
+                "checked_count": len(rows) + len(corrupt_rows),
+                "active_count": active_count,
+                "expired_count": expired_count,
+                "revoked_count": revoked_count,
+                "released_count": released_count,
+                "corrupt_count": len(corrupt_rows),
+                "leases": rows,
+                "corrupt": corrupt_rows,
+                "error": str(exc),
+                "code": exc.code,
+            }
+        except RemoteLeaseError as exc:
+            corrupt_rows.append(
+                {
+                    "epic_id": ref_epic,
+                    "card_id": ref_card,
+                    "ref": ref,
+                    "remote_oid": oid,
+                    "is_legacy": is_leg,
+                    "status": "corrupt",
+                    "code": exc.code,
+                    "error": str(exc),
+                    "is_expired": False,
+                    "is_stale": True,
+                }
+            )
+            continue
+
+        expired = _is_lease_expired(lease, now)
+        exp_epoch = (
+            lease.expires_at_epoch
+            if lease.expires_at_epoch is not None
+            else _parse_iso_epoch(lease.expires_at)
+        )
+        active_and_unexpired = (lease.status == "active") and (not expired)
+        remaining = (
+            max(0.0, float(exp_epoch) - float(now))
+            if (exp_epoch is not None and active_and_unexpired)
+            else 0.0
+        )
+        overdue = (
+            max(0.0, float(now) - float(exp_epoch))
+            if (exp_epoch is not None and expired)
+            else 0.0
+        )
+
+        if lease.status == "active":
+            if expired:
+                expired_count += 1
+            else:
+                active_count += 1
+        elif lease.status == "revoked":
+            revoked_count += 1
+            if not include_revoked:
+                continue
+        elif lease.status == "released":
+            released_count += 1
+            if not include_released:
+                continue
+
+        rows.append(
+            {
+                "epic_id": lease.epic_id,
+                "card_id": lease.card_id,
+                "ref": ref,
+                "remote_oid": oid,
+                "is_legacy": is_leg,
+                "holder": lease.holder,
+                "fencing_token": lease.fencing_token,
+                "status": lease.status,
+                "expires_at": lease.expires_at,
+                "ttl_seconds": lease.ttl_seconds,
+                "is_expired": expired,
+                "active_and_unexpired": active_and_unexpired,
+                "remaining_seconds": round(remaining, 3),
+                "overdue_seconds": round(overdue, 3),
+                "lease": lease.to_dict(),
+            }
+        )
+
+    return {
+        "ok": True,
+        "remote_enabled": True,
+        "offline": False,
+        "remote": clean_remote,
+        "epic_id": clean_epic,
+        "now_epoch": now,
+        "checked_count": len(discovered),
+        "active_count": active_count,
+        "expired_count": expired_count,
+        "revoked_count": revoked_count,
+        "released_count": released_count,
+        "corrupt_count": len(corrupt_rows),
+        "leases": rows,
+        "corrupt": corrupt_rows,
+    }
+
+
+def list_expired_remote_leases(
+    repo_root: Path | str,
+    *,
+    remote: str | None = None,
+    epic_id: str | None = None,
+    include_legacy: bool = True,
+    include_revoked: bool = False,
+    include_released: bool = False,
+    now_epoch: float | None = None,
+    remote_enabled: bool | None = None,
+) -> dict[str, Any]:
+    """Read-only inspection helper surfacing expired remote CAS leases for dead-VM reclaim.
+
+    Returns active leases whose TTL has elapsed (plus optional ``revoked`` /
+    ``released`` entries when requested). Never deletes or mutates remote refs.
+    """
+    listed = list_remote_leases(
+        repo_root,
+        remote=remote,
+        epic_id=epic_id,
+        include_legacy=include_legacy,
+        include_released=include_released,
+        include_revoked=include_revoked,
+        now_epoch=now_epoch,
+        remote_enabled=remote_enabled,
+    )
+    expired_rows: list[dict[str, Any]] = []
+    for row in listed.get("leases") or ():
+        st = row.get("status")
+        if (st == "active" and bool(row.get("is_expired"))) or (
+            include_revoked and st == "revoked"
+        ) or (
+            include_released and st == "released"
+        ):
+            item = dict(row)
+            if st == "active" and bool(row.get("is_expired")):
+                item["reclaim_hint"] = (
+                    f"cns lease revoke --epic {item['epic_id']} --card {item['card_id']} "
+                    f"--reason \"expired dead-VM lease\" (or acquire to take over with bumped fencing_token)"
+                )
+            expired_rows.append(item)
+
+    return {
+        "ok": bool(listed.get("ok")),
+        "remote_enabled": bool(listed.get("remote_enabled")),
+        "offline": bool(listed.get("offline")),
+        "remote": listed.get("remote"),
+        "epic_id": listed.get("epic_id"),
+        "now_epoch": listed.get("now_epoch"),
+        "checked_count": int(listed.get("checked_count") or 0),
+        "active_count": int(listed.get("active_count") or 0),
+        "expired_count": int(listed.get("expired_count") or 0),
+        "revoked_count": int(listed.get("revoked_count") or 0),
+        "released_count": int(listed.get("released_count") or 0),
+        "corrupt_count": int(listed.get("corrupt_count") or 0),
+        "count": len(expired_rows),
+        "expired_leases": expired_rows,
+        "leases": expired_rows,
+        "corrupt": list(listed.get("corrupt") or ()),
+        **({"error": listed["error"], "code": listed.get("code")} if "error" in listed else {}),
     }

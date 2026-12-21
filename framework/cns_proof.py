@@ -1588,6 +1588,130 @@ def compute_owned_files_sha256(
     return f"sha256:{h.hexdigest()}"
 
 
+_HEX_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+
+
+def _verify_v2_receipt_commit_equivalence(
+    repo_root: Path,
+    *,
+    resolved_head_sha: str,
+    safe_head: str,
+    clean_rec_rel: str,
+    norm_owns: list[str],
+    rec_owned_sha: str,
+    case_insensitive: bool,
+    exclude_paths: Iterable[str] | None,
+    explicit_excludes: Sequence[str],
+    auto_excludes: Sequence[str],
+    epic_rel_dir: str | None,
+    card_id: str | None,
+    require_newly_introduced: bool,
+    known_drifted: list[str] | None = None,
+) -> tuple[bool, list[str], str | None]:
+    """Verify v2 receipt equivalence at ``receipt_commit`` (1-commit, Squash-Merge, or Rebase-Merge).
+
+    When ``require_newly_introduced=True``, ALL THREE invariants must hold:
+      (a) ``receipt_commit`` has parent ``^1`` and newly introduced ``clean_rec_rel``
+          (``_git_show_bytes(repo_root, parent_sha, clean_rec_rel) is None``),
+      (b) zero commits strictly after ``receipt_commit`` (``receipt_commit..resolved_head_sha``)
+          modified any file in ``norm_owns`` (respecting ``card_self_referential_excludes()``), and
+      (c) ``compute_owned_files_sha256(..., git_rev=receipt_commit) == rec_owned_sha`` byte-for-byte.
+    """
+    fallback_drifted = list(known_drifted or [])
+    if not rec_owned_sha:
+        return False, fallback_drifted, "missing Owned Files SHA-256 at receipt commit"
+
+    rc_proc = _run_git(
+        repo_root,
+        ["log", "-n", "1", "--format=%H", resolved_head_sha, "--", clean_rec_rel],
+        timeout=10.0,
+    )
+    receipt_commit = rc_proc.stdout.decode("utf-8", errors="replace").strip() if rc_proc.returncode == 0 else ""
+    if not receipt_commit:
+        return False, fallback_drifted, f"unable to locate receipt commit for {clean_rec_rel}"
+
+    parent_proc = _run_git(
+        repo_root,
+        ["rev-parse", "--verify", "--quiet", f"{receipt_commit}^1"],
+        timeout=10.0,
+    )
+    parent_sha = parent_proc.stdout.decode("utf-8", errors="replace").strip() if parent_proc.returncode == 0 else ""
+    if not parent_sha:
+        return False, fallback_drifted, f"receipt commit {receipt_commit[:12]} has no parent commit"
+
+    if require_newly_introduced and _git_show_bytes(repo_root, parent_sha, clean_rec_rel) is not None:
+        return (
+            False,
+            fallback_drifted,
+            f"receipt {clean_rec_rel} already existed before receipt commit {receipt_commit[:12]}",
+        )
+
+    after_changed: list[str] = []
+    if receipt_commit != resolved_head_sha:
+        after_diff = _run_git(
+            repo_root,
+            ["-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", "-z", f"{receipt_commit}..{resolved_head_sha}"],
+            timeout=10.0,
+        )
+        if after_diff.returncode != 0:
+            return False, fallback_drifted, f"failed diffing {receipt_commit[:12]}..{safe_head}"
+        for chunk in after_diff.stdout.split(b"\x00"):
+            if chunk:
+                norm_p = cns_board.normalize_owned_path(chunk.decode("utf-8", errors="replace"))
+                if norm_p and norm_p not in after_changed:
+                    after_changed.append(norm_p)
+
+        # Also inspect per-commit history so edit-then-revert after receipt_commit still fails closed.
+        after_log = _run_git(
+            repo_root,
+            ["-c", "core.quotepath=false", "log", "--no-renames", "--pretty=tformat:", "--name-only", "-z", f"{receipt_commit}..{resolved_head_sha}"],
+            timeout=10.0,
+        )
+        if after_log.returncode != 0:
+            return False, fallback_drifted, f"failed inspecting commits in {receipt_commit[:12]}..{safe_head}"
+        for chunk in after_log.stdout.split(b"\x00"):
+            raw_p = chunk.decode("utf-8", errors="replace").lstrip("\r\n")
+            if raw_p:
+                norm_p = cns_board.normalize_owned_path(raw_p)
+                if norm_p and norm_p not in after_changed:
+                    after_changed.append(norm_p)
+
+    drifted_after = [
+        p for p in after_changed
+        if _matches_any_pattern(p, norm_owns, case_insensitive=case_insensitive)
+        and not _is_path_excluded(
+            p,
+            explicit_excludes=explicit_excludes,
+            auto_excludes=auto_excludes,
+            norm_owns=norm_owns,
+            case_insensitive=case_insensitive,
+        )
+    ]
+    if drifted_after:
+        return (
+            False,
+            drifted_after,
+            f"{len(drifted_after)} file(s) changed after receipt commit ({receipt_commit[:12]}..{safe_head})",
+        )
+
+    committed_sha = compute_owned_files_sha256(
+        repo_root,
+        norm_owns,
+        git_rev=receipt_commit,
+        case_insensitive=case_insensitive,
+        exclude_paths=exclude_paths,
+        epic_rel_dir=epic_rel_dir,
+        card_id=card_id,
+    )
+    if not committed_sha or committed_sha != rec_owned_sha:
+        return (
+            False,
+            fallback_drifted,
+            f"owned files SHA-256 mismatch at receipt commit {receipt_commit[:12]}",
+        )
+    return True, [], None
+
+
 def _check_git_head_drift(
     repo_root: Path,
     receipt_git_head: str | None,
@@ -1642,15 +1766,78 @@ def _check_git_head_drift(
     except ProofDiffError as exc:
         return True, [], str(exc)
 
+    norm_owns = cns_board.normalize_owned_paths(card_owns_paths)
+    explicit_excludes, auto_excludes = _prepare_exclude_sets(
+        exclude_paths=exclude_paths,
+        epic_rel_dir=epic_rel_dir,
+        card_id=card_id,
+    )
+    clean_rec_rel = str(receipt_relpath or "").strip()
+    rec_owned_sha = str(receipt_owned_sha256 or "").strip()
+    safe_rec_rel_ok = bool(
+        norm_owns
+        and clean_rec_rel
+        and not clean_rec_rel.startswith("-")
+        and not _CTRL_OR_BIDI_RE.search(clean_rec_rel)
+        and ".." not in PurePosixPath(clean_rec_rel).parts
+    )
+
     rec_rev_proc = _run_git(repo_root, ["rev-parse", "--verify", "--quiet", f"{safe_rec}^{{commit}}"], timeout=10.0)
     head_rev_proc = _run_git(repo_root, ["rev-parse", "--verify", "--quiet", f"{safe_head}^{{commit}}"], timeout=10.0)
-    if rec_rev_proc.returncode != 0 or head_rev_proc.returncode != 0:
+    if head_rev_proc.returncode != 0:
+        return True, [], f"unable to resolve Git HEAD {safe_rec[:12]} or {safe_head}"
+    resolved_head_sha = head_rev_proc.stdout.decode("utf-8", errors="replace").strip()
+
+    if rec_rev_proc.returncode != 0:
+        # Multi-commit Squash-Merge may drop the pre-squash branch commit SHA from the clone.
+        # Accept ONLY when a v2 receipt passes all 3 strict equivalence invariants.
+        if safe_rec_rel_ok and rec_owned_sha and _HEX_COMMIT_SHA_RE.fullmatch(safe_rec):
+            eq_ok, eq_drifted, _eq_reason = _verify_v2_receipt_commit_equivalence(
+                repo_root,
+                resolved_head_sha=resolved_head_sha,
+                safe_head=safe_head,
+                clean_rec_rel=clean_rec_rel,
+                norm_owns=norm_owns,
+                rec_owned_sha=rec_owned_sha,
+                case_insensitive=case_insensitive,
+                exclude_paths=exclude_paths,
+                explicit_excludes=explicit_excludes,
+                auto_excludes=auto_excludes,
+                epic_rel_dir=epic_rel_dir,
+                card_id=card_id,
+                require_newly_introduced=True,
+            )
+            if eq_ok:
+                return False, [], None
+            if eq_drifted:
+                return True, eq_drifted, _eq_reason
         return True, [], f"unable to resolve Git HEAD {safe_rec[:12]} or {safe_head}"
     rec_sha = rec_rev_proc.stdout.decode("utf-8", errors="replace").strip()
-    resolved_head_sha = head_rev_proc.stdout.decode("utf-8", errors="replace").strip()
 
     anc_proc = _run_git(repo_root, ["merge-base", "--is-ancestor", rec_sha, resolved_head_sha], timeout=10.0)
     if anc_proc.returncode != 0:
+        # Multi-commit Rebase-Merge rewrites pre-rebase commit SHAs so receipt_git_head is no
+        # longer an ancestor of HEAD. Accept ONLY when a v2 receipt passes all 3 invariants.
+        if safe_rec_rel_ok and rec_owned_sha:
+            eq_ok, eq_drifted, eq_reason = _verify_v2_receipt_commit_equivalence(
+                repo_root,
+                resolved_head_sha=resolved_head_sha,
+                safe_head=safe_head,
+                clean_rec_rel=clean_rec_rel,
+                norm_owns=norm_owns,
+                rec_owned_sha=rec_owned_sha,
+                case_insensitive=case_insensitive,
+                exclude_paths=exclude_paths,
+                explicit_excludes=explicit_excludes,
+                auto_excludes=auto_excludes,
+                epic_rel_dir=epic_rel_dir,
+                card_id=card_id,
+                require_newly_introduced=True,
+            )
+            if eq_ok:
+                return False, [], None
+            if eq_drifted:
+                return True, eq_drifted, eq_reason
         return True, [], f"receipt Git HEAD {safe_rec[:12]} is not an ancestor of {safe_head}"
 
     if rec_sha == resolved_head_sha:
@@ -1673,12 +1860,6 @@ def _check_git_head_drift(
     if not changed_since:
         return False, [], None
 
-    norm_owns = cns_board.normalize_owned_paths(card_owns_paths)
-    explicit_excludes, auto_excludes = _prepare_exclude_sets(
-        exclude_paths=exclude_paths,
-        epic_rel_dir=epic_rel_dir,
-        card_id=card_id,
-    )
     drifted: list[str] = []
     if norm_owns:
         for p in changed_since:
@@ -1704,17 +1885,10 @@ def _check_git_head_drift(
     if not drifted:
         return False, [], None
 
-    # Allow normal 1-commit PR flow: edit -> verify -> release -> single commit -> check-pr,
-    # ONLY when receipt_git_head == receipt_commit^1, zero later commits touched owns_paths,
-    # and Owned Files SHA-256 (when present) matches committed git blobs at receipt_commit.
-    clean_rec_rel = str(receipt_relpath or "").strip()
-    if (
-        norm_owns
-        and clean_rec_rel
-        and not clean_rec_rel.startswith("-")
-        and not _CTRL_OR_BIDI_RE.search(clean_rec_rel)
-        and ".." not in PurePosixPath(clean_rec_rel).parts
-    ):
+    # Allow 1-commit PR flow (parent_sha == rec_sha) AND GitHub Squash/Rebase Merge of a v2
+    # receipt onto an advanced main (newly introduced at receipt_commit), ONLY when zero
+    # commits after receipt_commit touched owns_paths and Owned Files SHA-256 matches.
+    if safe_rec_rel_ok:
         rc_proc = _run_git(
             repo_root,
             ["log", "-n", "1", "--format=%H", resolved_head_sha, "--", clean_rec_rel],
@@ -1729,59 +1903,45 @@ def _check_git_head_drift(
             )
             parent_sha = parent_proc.stdout.decode("utf-8", errors="replace").strip() if parent_proc.returncode == 0 else ""
             if parent_sha and parent_sha == rec_sha:
-                after_proc = _run_git(
+                eq_ok, eq_drifted, eq_reason = _verify_v2_receipt_commit_equivalence(
                     repo_root,
-                    ["-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", "-z", f"{receipt_commit}..{resolved_head_sha}"],
-                    timeout=10.0,
-                )
-                if after_proc.returncode != 0:
-                    return True, drifted, f"failed diffing {receipt_commit[:12]}..{safe_head}"
-                changed_after = [
-                    cns_board.normalize_owned_path(chunk.decode("utf-8", errors="replace"))
-                    for chunk in after_proc.stdout.split(b"\x00")
-                    if chunk
-                ]
-                drifted_after = [
-                    p for p in changed_after
-                    if p
-                    and _matches_any_pattern(p, norm_owns, case_insensitive=case_insensitive)
-                    and not _is_path_excluded(
-                        p,
-                        explicit_excludes=explicit_excludes,
-                        auto_excludes=auto_excludes,
-                        norm_owns=norm_owns,
-                        case_insensitive=case_insensitive,
-                    )
-                ]
-                if drifted_after:
-                    return (
-                        True,
-                        drifted_after,
-                        f"{len(drifted_after)} file(s) changed after receipt commit ({receipt_commit[:12]}..{safe_head})",
-                    )
-                committed_sha = compute_owned_files_sha256(
-                    repo_root,
-                    norm_owns,
-                    git_rev=receipt_commit,
+                    resolved_head_sha=resolved_head_sha,
+                    safe_head=safe_head,
+                    clean_rec_rel=clean_rec_rel,
+                    norm_owns=norm_owns,
+                    rec_owned_sha=rec_owned_sha,
                     case_insensitive=case_insensitive,
                     exclude_paths=exclude_paths,
+                    explicit_excludes=explicit_excludes,
+                    auto_excludes=auto_excludes,
                     epic_rel_dir=epic_rel_dir,
                     card_id=card_id,
+                    require_newly_introduced=False,
+                    known_drifted=drifted,
                 )
-                rec_owned_sha = str(receipt_owned_sha256 or "").strip()
-                if not rec_owned_sha:
-                    return (
-                        True,
-                        drifted,
-                        f"missing Owned Files SHA-256 at receipt commit {receipt_commit[:12]}",
-                    )
-                if not committed_sha or committed_sha != rec_owned_sha:
-                    return (
-                        True,
-                        drifted,
-                        f"owned files SHA-256 mismatch at receipt commit {receipt_commit[:12]}",
-                    )
-                return False, [], None
+                if eq_ok:
+                    return False, [], None
+                return True, eq_drifted, eq_reason
+            if parent_sha and rec_owned_sha:
+                eq_ok, eq_drifted, eq_reason = _verify_v2_receipt_commit_equivalence(
+                    repo_root,
+                    resolved_head_sha=resolved_head_sha,
+                    safe_head=safe_head,
+                    clean_rec_rel=clean_rec_rel,
+                    norm_owns=norm_owns,
+                    rec_owned_sha=rec_owned_sha,
+                    case_insensitive=case_insensitive,
+                    exclude_paths=exclude_paths,
+                    explicit_excludes=explicit_excludes,
+                    auto_excludes=auto_excludes,
+                    epic_rel_dir=epic_rel_dir,
+                    card_id=card_id,
+                    require_newly_introduced=True,
+                    known_drifted=drifted,
+                )
+                if eq_ok:
+                    return False, [], None
+                return True, eq_drifted, eq_reason
 
     return True, drifted, f"{len(drifted)} file(s) changed after verify ({safe_rec[:12]}..{safe_head})"
 
@@ -4707,6 +4867,199 @@ def _merge_approved_base_policy(
     }
 
 
+def _check_remote_leases_for_linked_cards(
+    repo_root: Path,
+    linked: Sequence[tuple[Any, Any]],
+    *,
+    explicit_verify: bool = False,
+    cfg: Mapping[str, Any] | None = None,
+    private_epic_names: set[str] | None = None,
+) -> dict[str, Any]:
+    """Compare each linked card's ``claim_intent_token`` against its active remote CAS lease.
+
+    When ``explicit_verify=True``, fails closed on disabled mode, missing remote,
+    offline remote, missing lease, expired/revoked/released lease, or stale token.
+    When ``explicit_verify=False`` (auto-check when ``leases.require_remote_lease`` is
+    enabled), skips gracefully if no remote is configured/reachable or no remote lease
+    ref exists yet, while still failing closed if a reachable lease is revoked, expired,
+    or superseded by a higher ``fencing_token``.
+    """
+    try:
+        import cns_remote_leases as _rl
+    except ImportError:  # pragma: no cover - package-relative fallback
+        from . import cns_remote_leases as _rl
+
+    lease_cfg = _rl.load_remote_lease_config(repo_root, cfg=cfg)
+    auto_check = (
+        not explicit_verify
+        and bool(lease_cfg.get("require_remote_lease"))
+        and bool(lease_cfg.get("remote_enabled"))
+    )
+    if not explicit_verify and not auto_check:
+        return {
+            "checked": False,
+            "required": False,
+            "ok": True,
+            "failures": [],
+            "cards": [],
+            "summary": "disabled",
+        }
+
+    if not linked:
+        return {
+            "checked": False,
+            "required": bool(explicit_verify),
+            "ok": True,
+            "failures": [],
+            "cards": [],
+            "summary": "no_linked_cards",
+        }
+
+    remote_name = str(lease_cfg.get("remote") or "origin").strip() or "origin"
+    # Fast local check before invoking ls-remote during auto-check so offline tests never stall.
+    if not explicit_verify:
+        if not _is_git_repo(repo_root):
+            return {
+                "checked": False,
+                "required": False,
+                "ok": True,
+                "failures": [],
+                "cards": [],
+                "summary": "not_a_git_repo",
+            }
+        url_proc = _run_git(repo_root, ["remote", "get-url", remote_name], timeout=5.0)
+        if url_proc.returncode != 0 or not url_proc.stdout.strip():
+            return {
+                "checked": False,
+                "required": False,
+                "ok": True,
+                "failures": [],
+                "cards": [],
+                "summary": "remote_not_configured",
+            }
+
+    priv_epics = set(private_epic_names or ())
+    card_results: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
+    any_checked = False
+
+    for ep, card in linked:
+        ep_name = str(getattr(ep, "name", "") or "").strip()
+        cid = str(getattr(card, "id", "") or "").strip()
+        is_priv = ep_name in priv_epics or _is_card_or_epic_private(repo_root, ep, card)
+        label_ep = "[REDACTED PRIVATE EPIC]" if ep_name in priv_epics else ep_name
+        label_card = "[redacted]" if is_priv else cid
+        raw_tok = str(card.opt("claim_intent_token") or "").strip()
+        card_tok: int | None = int(raw_tok) if raw_tok.isdigit() and int(raw_tok) >= 1 else None
+
+        insp = _rl.inspect_remote_lease(
+            repo_root,
+            ep_name,
+            cid,
+            remote=remote_name,
+            remote_enabled=True if explicit_verify else None,
+        )
+        if not insp.get("remote_enabled"):
+            if explicit_verify:
+                any_checked = True
+                reason = "Remote CAS leases are disabled (leases.remote_enabled: false)."
+                entry = {"epic": label_ep, "card_id": label_card, "ok": False, "code": "deny_remote_disabled", "reason": reason}
+                card_results.append(entry)
+                failures.append(entry)
+            continue
+        if insp.get("offline") or not insp.get("ok"):
+            if explicit_verify:
+                any_checked = True
+                reason = sanitize_public_text(str(insp.get("error") or "remote lease check offline"), repo_root=repo_root)
+                entry = {"epic": label_ep, "card_id": label_card, "ok": False, "code": str(insp.get("code") or "remote_offline"), "reason": reason}
+                card_results.append(entry)
+                failures.append(entry)
+            continue
+        if not insp.get("exists"):
+            if explicit_verify:
+                any_checked = True
+                reason = f"No remote CAS lease exists for {label_ep}/{label_card}."
+                entry = {"epic": label_ep, "card_id": label_card, "ok": False, "code": "lease_not_found", "reason": reason}
+                card_results.append(entry)
+                failures.append(entry)
+            continue
+
+        any_checked = True
+        lease_dict = insp.get("lease") if isinstance(insp.get("lease"), Mapping) else {}
+        remote_status = str(insp.get("status") or lease_dict.get("status") or "").strip()
+        remote_token = lease_dict.get("fencing_token")
+        expired = bool(insp.get("is_expired"))
+
+        fail_code = ""
+        fail_reason = ""
+        if remote_status == "revoked":
+            fail_code = "lease_revoked"
+            fail_reason = (
+                f"Remote lease for {label_ep}/{label_card} was revoked "
+                f"(remote fencing_token={remote_token}, card claim_intent_token={card_tok})."
+            )
+        elif remote_status != "active":
+            fail_code = f"lease_{remote_status or 'inactive'}"
+            fail_reason = (
+                f"Remote lease for {label_ep}/{label_card} is not active "
+                f"(status={remote_status!r}, remote fencing_token={remote_token})."
+            )
+        elif expired:
+            fail_code = "lease_expired"
+            fail_reason = (
+                f"Remote lease for {label_ep}/{label_card} expired "
+                f"(remote fencing_token={remote_token}, card claim_intent_token={card_tok})."
+            )
+        elif card_tok is None:
+            fail_code = "missing_claim_intent_token"
+            fail_reason = (
+                f"Card {label_card} is missing a valid positive integer claim_intent_token "
+                f"(active remote fencing_token={remote_token})."
+            )
+        elif int(remote_token or 0) != card_tok:
+            fail_code = "stale_fencing_token"
+            fail_reason = (
+                f"Stale claim_intent_token {card_tok} on {label_ep}/{label_card} "
+                f"(active remote fencing_token={remote_token}); possible zombie VM after takeover."
+            )
+
+        if fail_code:
+            entry = {
+                "epic": label_ep,
+                "card_id": label_card,
+                "ok": False,
+                "code": fail_code,
+                "card_token": card_tok,
+                "remote_token": remote_token,
+                "remote_status": remote_status,
+                "reason": sanitize_public_text(fail_reason, repo_root=repo_root),
+            }
+            card_results.append(entry)
+            failures.append(entry)
+        else:
+            card_results.append(
+                {
+                    "epic": label_ep,
+                    "card_id": label_card,
+                    "ok": True,
+                    "code": "valid",
+                    "card_token": card_tok,
+                    "remote_token": remote_token,
+                    "remote_status": remote_status,
+                }
+            )
+
+    ok = len(failures) == 0
+    return {
+        "checked": any_checked,
+        "required": bool(explicit_verify),
+        "ok": ok,
+        "failures": failures,
+        "cards": card_results,
+        "summary": "ok" if ok else f"{len(failures)} stale or invalid remote lease(s)",
+    }
+
+
 def run_pr_proof_check(
     repo_root: Path | str | None = None,
     *,
@@ -4728,6 +5081,7 @@ def run_pr_proof_check(
     require_head_match: bool | None = None,
     allow_unlinked_prs: bool | None = None,
     require_signed_commits: bool | None = None,
+    verify_remote_lease: bool = False,
     actor_tier: str | None = None,
     include_usage: bool = False,
     trusted_receipt_shas: Sequence[str] | Mapping[str, Any] | None = None,
@@ -5436,6 +5790,18 @@ def run_pr_proof_check(
                 f"Sign all PR commits with a trusted GPG/SSH key ({signed_commits.get('summary') or 'signed commit check failed'})."
             )
 
+    remote_lease_check = _check_remote_leases_for_linked_cards(
+        eff_root,
+        linked,
+        explicit_verify=bool(verify_remote_lease),
+        cfg=cfg,
+        private_epic_names=private_epic_names,
+    )
+    remote_lease_failed = not bool(remote_lease_check.get("ok"))
+    if remote_lease_failed:
+        for rl_fail in remote_lease_check.get("failures") or []:
+            remediation.append(str(rl_fail.get("reason") or "Stale or invalid remote CAS lease."))
+
     blast_radius_ceiling_reasons: list[str] = []
     if eff_max_changed_files is not None:
         br_total_files = int(blast_radius.get("total_files") or 0)
@@ -5481,6 +5847,7 @@ def run_pr_proof_check(
         and not base_policy_error_detected
         and not blast_radius_ceiling_exceeded
         and not signed_commits_failed
+        and not remote_lease_failed
         and not persona_violation_detected
         and not constitutional_violation_detected
         and not tier_locked_violation_detected
@@ -5497,6 +5864,8 @@ def run_pr_proof_check(
         overall_status = "fail_tier_locked"
     elif signed_commits_failed:
         overall_status = "fail_unsigned_commits"
+    elif remote_lease_failed:
+        overall_status = "fail_stale_remote_lease"
     elif persona_violation_detected:
         overall_status = "fail_persona_violation"
     elif blast_radius_ceiling_exceeded:
@@ -5513,6 +5882,7 @@ def run_pr_proof_check(
         and not base_policy_error_detected
         and not blast_radius_ceiling_exceeded
         and not signed_commits_failed
+        and not remote_lease_failed
         and not persona_violation_detected
         and not constitutional_violation_detected
         and not tier_locked_violation_detected
@@ -5526,6 +5896,7 @@ def run_pr_proof_check(
         or base_policy_error_detected
         or blast_radius_ceiling_exceeded
         or signed_commits_failed
+        or remote_lease_failed
         or persona_violation_detected
         or constitutional_violation_detected
         or tier_locked_violation_detected
@@ -5917,6 +6288,8 @@ def run_pr_proof_check(
             "max_changed_lines": eff_max_changed_lines,
         },
         "signed_commits": signed_commits,
+        "remote_lease": remote_lease_check,
+        "verify_remote_lease": bool(verify_remote_lease),
         "persona_violation": persona_violation_detected,
         "persona_violations": persona_violations,
         "actor_tier": raw_actor_tier,
