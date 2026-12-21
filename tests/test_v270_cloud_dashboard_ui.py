@@ -365,9 +365,7 @@ def test_cloud_status_metadata_only_zero_secret_or_sha_leakage(tmp_path: Path) -
         assert "claude" in data["configured_providers"]
         assert "codex" in data["configured_providers"]
         assert data["doc24"]["available"] is True
-        # Note: live DOC-24 reports truthful status on .cns-cloud/cloud_setup.sh (currently
-        # flags http://host.docker.internal / loopback prefixes in the S1-02 template).
-        assert data["doc24"]["status"] in ("clean", "issues")
+        assert data["doc24"]["status"] == "clean"
         assert data["doc24"]["paths_checked"] == 18
         assert isinstance(data["doc24"]["findings"], list)
         assert "cns mcp token create --profile cloud_worker" in data["mint_command_template"]
