@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 1dc896b4f2d9296dda42011cc5f90fd13fcb5aeed8a13c1835f81bf161b3fba4 -->
+<!-- cns-i18n-source-sha256: c11a84b390abbfd24bf37eea2dcbb9c9558b9958c22751ff2f7b1c52dbfbb1d0 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 코딩 에이전트를 위한 중앙 신경계](../../docs/images/swarmcns-cover.png)
 
@@ -155,13 +155,14 @@ cns ui
 
 ---
 
-## `v2.7.2` 새로운 기능
+## `v2.7.3` 새로운 기능
 
-- **완료된 자동 센티넬 정리 및 즉각적인 제어:** 완료된 에픽의 자동 센티넬이 `cns gc --shipped --apply`, `cns housekeep`, `cns sentinel sweep` 및 대시보드 **완료 항목 정리**로 자동 정리되며(수동 센티넬 보존), `<10ms` 즉시 응답과 버튼 진행 표시를 제공합니다([`CHANGELOG.md#272--2026-12-21`](../../CHANGELOG.md#272--2026-12-21)).
-- **명확한 메모리 검색, 모든 화면의 `카드 열기` 및 대화형 Next Batch 대기열:** 상단 `Recall`을 **메모리**로 변경하고 가이드 링크를 추가했으며, 메모리 검색·Owner Inbox·Wake Triggers·5개 분류 **Next Batch** 대기열에서 카드/스펙/결정을 바로 열 수 있습니다.
-- **Kanban 우선순위 보호 및 FinOps 가격 안내(14개 언어):** 완료된 에픽과 카드의 우선순위 변경을 차단하고 최초 드래그 시 다시 묻지 않기 옵션이 포함된 확인 창을 표시하며, FinOps 배너에 오프라인 가격 안내와 핸드북 링크를 추가했습니다.
+- **글로벌 IDE 설정용 `DOC-24` 범위 지정 감사:** `cns doctor`가 홈 디렉터리 공용 IDE MCP 설정(`~/.gemini/config/mcp_config.json`, `~/.cursor/mcp.json`)에서는 SwarmCNS 항목과 `cns_mcp_*` 토큰만 검사하여 서드파티 MCP 서버 오탐을 없애고, 저장소 내 설정의 전체 파일 엄격 검사는 그대로 유지합니다([`CHANGELOG.md#273--2026-12-22`](../../CHANGELOG.md#273--2026-12-22)).
+- **설치 문서 공급망 보안 주의 및 CI 안정화:** [docs/INSTALLATION.md](../../docs/INSTALLATION.md)와 [IDE 플러그인 핸드북](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md)에 서드파티 스킬 리더보드 주의 문구를 추가하고(네이티브 OpenAI Codex `.agents/skills/` 및 공식 `swarmcns/swarmcns` 유지), 고부하 러너 및 ET 자정 경계 CI 타이밍 오류를 해결했습니다.
 
 ### 최근 릴리스
+
+- **자동 센티넬 정리, 메모리 검색, Kanban 보호 및 Next Batch (`v2.7.2`):** 완료된 자동 센티넬 자동 정리, `<10ms` 즉시 응답, **메모리** 검색과 카드/스펙/결정 바로 열기, 5분류 **Next Batch** 확장 목록, Kanban 보호, 14개 언어 FinOps 가격 안내를 추가했습니다([`CHANGELOG.md#272--2026-12-21`](../../CHANGELOG.md#272--2026-12-21)).
 
 - **안전한 레거시 마이그레이션, 듀얼 리드 플러그인 및 기능 등가성 검증 (`v2.7.1`):** 공용 `_cns/`/`_eos/` 해석기, 이력 증거 보호, 레거시 스키마 사전 점검(`DOC-20`) 및 마이그레이션 전후 기능 등가성 검증을 추가했습니다([`CHANGELOG.md#271--2026-12-21`](../../CHANGELOG.md#271--2026-12-21)).
 

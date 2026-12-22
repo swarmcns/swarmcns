@@ -153,13 +153,14 @@ Or paste the **[Get Started Prompt](instructions/GET_STARTED_PROMPT.md)** into a
 
 ---
 
-## What's New in `v2.7.2`
+## What's New in `v2.7.3`
 
-- **Auto-Sentinel Sweep & Instant Sentinel Controls:** Stale automatic sentinels for finished epics now clear automatically during `cns gc --shipped --apply`, `cns housekeep`, `cns sentinel sweep`, and the new **Clear Completed** button (while keeping manual chaining sentinels untouched), and Dashboard sentinel actions now respond in `<10ms` with immediate busy feedback ([`CHANGELOG.md#272--2026-12-21`](CHANGELOG.md#272--2026-12-21)).
-- **Clearer Memory Search, Universal `Open Card` Actions & Interactive Next Batch Queue:** Renamed topbar `Recall` to **Memory** with a **Memory Guide** link and explicit **Open Card** / **Open Spec** / **Open Decision** buttons across Memory results, Owner Inbox, Wake Triggers, and the newly expandable 5-bucket **Overview Next Batch** queue.
-- **Kanban Reprioritize Guardrails & FinOps Pricing Help (14 Locales):** Finished epics and completed cards can no longer be reprioritized, first-time priority drags show a clear dismissible confirmation dialog, and the FinOps fallback pricing notice now includes an offline **How pricing works** guide (with Subscription mode tip and copyable `pricing.json` template) plus a direct **FinOps Handbook** link across all 14 Dashboard locales.
+- **Scoped `DOC-24` Global IDE Hygiene Audit:** `cns doctor` now scopes user-home IDE MCP checks (`~/.gemini/config/mcp_config.json`, `~/.cursor/mcp.json`) strictly to SwarmCNS server entries and `cns_mcp_*` tokens — eliminating false-positive errors on unrelated third-party MCP servers while keeping strict file-wide scanning on repository configs and accurate provider rotation guidance ([`CHANGELOG.md#273--2026-12-22`](CHANGELOG.md#273--2026-12-22)).
+- **Supply-Chain Install Caution & CI Stability:** Hardened [docs/INSTALLATION.md](docs/INSTALLATION.md) and the [IDE Plugins Handbook](docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) to warn against third-party skill leaderboards while keeping native OpenAI Codex `.agents/skills/` and verified `swarmcns/swarmcns` installs, and eliminated loaded-runner and midnight-ET CI timing flakes.
 
 ### Recent Releases
+
+- **Auto-Sentinel Sweep, Memory Click-Through, Kanban Guardrails & Interactive Next Batch (`v2.7.2`):** Automatic cleanup of stale auto-sentinels in `cns gc --shipped --apply`, `cns housekeep`, `cns sentinel sweep`, and Dashboard **Clear Completed** (keeping manual chaining gates untouched), `<10ms` sentinel actions, renamed **Memory** search with explicit **Open Card** / **Open Spec** / **Open Decision** actions, expandable 5-bucket **Overview Next Batch**, Kanban reprioritize guardrails with first-drag confirmation, and offline FinOps pricing help across all 14 locales ([`CHANGELOG.md#272--2026-12-21`](CHANGELOG.md#272--2026-12-21)).
 
 - **Safe Legacy Migration, Dual-Read Plugin Discovery & Equivalence Gate (`v2.7.1`):** Fixed distributed plugins and lifecycle helpers to resolve `_cns/` and legacy `_eos/` via one shared helper (`cns_config.resolve_epic_subdir()`), protected `archive/`/`evidence/`/`snapshots/`/`custody/` during `cns migrate`, and added legacy paper lifecycle preflight (`DOC-20`) plus mandatory before/after functional-equivalence verification ([`CHANGELOG.md#271--2026-12-21`](CHANGELOG.md#271--2026-12-21)).
 
@@ -223,7 +224,7 @@ See every subcommand, Metaswarm board operation, sandbox check, and MCP server f
 
 SwarmCNS grew out of writing roughly **15 million lines of agentic code** across Cursor, Claude Code, Codex, and Antigravity — then using SwarmCNS itself to coordinate multi-IDE Metaswarms on its own codebase. Created and maintained by **Nova Spivack**, SwarmCNS has been built collaboratively across:
 
-1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.7.2`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
+1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.7.3`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
 2. **Claude Code** — Cross-IDE co-development, optional Theory & Reasoning module contributions, and multi-session testing.
 3. **Codex** — Cross-IDE coordination testing, CLI refinement, and code reviews.
 4. **Grok Build (formerly Cursor)** — Cross-IDE coordination testing, workspace integration, and UI iteration.

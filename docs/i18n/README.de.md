@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 1dc896b4f2d9296dda42011cc5f90fd13fcb5aeed8a13c1835f81bf161b3fba4 -->
+<!-- cns-i18n-source-sha256: c11a84b390abbfd24bf37eea2dcbb9c9558b9958c22751ff2f7b1c52dbfbb1d0 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — Das zentrale Nervensystem für KI-Coding-Agenten](../../docs/images/swarmcns-cover.png)
 
@@ -155,13 +155,14 @@ Oder füge den **[Einstiegs-Prompt](../../instructions/GET_STARTED_PROMPT.md)** 
 
 ---
 
-## Was ist neu in `v2.7.2`
+## Was ist neu in `v2.7.3`
 
-- **Auto-Sentinel-Bereinigung & sofortige Steuerung:** Abgeschlossene automatische Sentinels werden nun automatisch über `cns gc --shipped --apply`, `cns housekeep`, `cns sentinel sweep` und **Erledigte bereinigen** entfernt (manuelle Sentinels bleiben erhalten), und Dashboard-Sentinel-Aktionen reagieren in `<10ms` mit direktem Aktivitäts-Feedback ([`CHANGELOG.md#272--2026-12-21`](../../CHANGELOG.md#272--2026-12-21)).
-- **Klareres Gedächtnis, überall „Karte öffnen“ & interaktive Next-Batch-Warteschlange:** `Recall` heißt nun **Gedächtnis** mit Handbuch-Link sowie direkten **Karte/Spec/Entscheidung öffnen**-Buttons in Gedächtnis, Owner Inbox, Wake-Triggern und der aufklappbaren 5-Kategorien-**Next-Batch**-Warteschlange.
-- **Kanban-Priorisierungs-Schutz & FinOps-Preishilfe (14 Sprachen):** Abgeschlossene Epics und erledigte Karten können nicht mehr umgeordnet werden, der erste Drag zeigt einen abschaltbaren Bestätigungsdialog, und der FinOps-Hinweis enthält jetzt eine Offline-Preishilfe samt FinOps-Handbuch-Link in allen 14 Dashboard-Sprachen.
+- **Gezielte `DOC-24`-Prüfung für globale IDE-Configs:** `cns doctor` beschränkt Prüfungen in benutzerweiten IDE-MCP-Dateien (`~/.gemini/config/mcp_config.json`, `~/.cursor/mcp.json`) auf SwarmCNS-Einträge und `cns_mcp_*`-Tokens — ohne Fehlalarme für fremde MCP-Server, bei weiterhin strikter Dateiprüfung in Repository-Configs ([`CHANGELOG.md#273--2026-12-22`](../../CHANGELOG.md#273--2026-12-22)).
+- **Lieferketten-Hinweis in Installationsdoku & CI-Stabilität:** [docs/INSTALLATION.md](../../docs/INSTALLATION.md) und das [IDE-Plugins-Handbuch](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) warnen nun vor Drittanbieter-Skill-Leaderboards (bei vollem nativen OpenAI-Codex-`.agents/skills/`-Support), und CI-Timing-Flakes unter Last und um Mitternacht ET wurden beseitigt.
 
 ### Jüngste Releases
+
+- **Auto-Sentinel-Bereinigung, Gedächtnis-Links, Kanban-Schutz & Next Batch (`v2.7.2`):** Automatische Bereinigung erledigter Auto-Sentinels, `<10ms`-Sentinel-Aktionen, umbenannte **Gedächtnis**-Suche mit **Karte/Spec/Entscheidung öffnen**, aufklappbare 5-Kategorien-**Next-Batch**-Warteschlange, Kanban-Priorisierungs-Schutz und Offline-FinOps-Preishilfe in allen 14 Sprachen ([`CHANGELOG.md#272--2026-12-21`](../../CHANGELOG.md#272--2026-12-21)).
 
 - **Sichere Legacy-Migration, Dual-Read-Plugins & Funktionsäquivalenz (`v2.7.1`):** Einheitliche `_cns/`/`_eos/`-Auflösung über `cns_config.resolve_epic_subdir()`, Schutz historischer Ordner bei `cns migrate`, Legacy-Schema-Preflight (`DOC-20`) und obligatorische Äquivalenzprüfung ([`CHANGELOG.md#271--2026-12-21`](../../CHANGELOG.md#271--2026-12-21)).
 

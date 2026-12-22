@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 1dc896b4f2d9296dda42011cc5f90fd13fcb5aeed8a13c1835f81bf161b3fba4 -->
+<!-- cns-i18n-source-sha256: c11a84b390abbfd24bf37eea2dcbb9c9558b9958c22751ff2f7b1c52dbfbb1d0 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — Le Système Nerveux Central pour Agents de Code IA](../../docs/images/swarmcns-cover.png)
 
@@ -155,13 +155,14 @@ Ou collez le **[Prompt de Démarrage](../../instructions/GET_STARTED_PROMPT.md)*
 
 ---
 
-## Nouveautés de la `v2.7.2`
+## Nouveautés de la `v2.7.3`
 
-- **Nettoyage automatique des sentinelles & actions instantanées :** Les sentinelles automatiques des épopées terminées sont désormais nettoyées lors de `cns gc --shipped --apply`, `cns housekeep`, `cns sentinel sweep` et via **Effacer terminés** (sans toucher aux sentinelles manuelles), avec une réponse `<10ms` et un retour visuel immédiat ([`CHANGELOG.md#272--2026-12-21`](../../CHANGELOG.md#272--2026-12-21)).
-- **Mémoire clarifiée, boutons `Ouvrir la carte` partout & file Next Batch interactive :** `Recall` devient **Mémoire** avec lien vers le guide et boutons explicites **Ouvrir la carte / spec / décision** dans Mémoire, Owner Inbox, Wake Triggers et la file dépliable **Next Batch** à 5 catégories.
-- **Garde-fous Kanban & aide tarifaire FinOps (14 langues) :** Les épopées et cartes terminées ne peuvent plus être repriorisées, le premier glisser-déposer affiche une confirmation désactivable, et la bannière FinOps intègre une aide hors ligne plus un lien vers le Manuel FinOps dans les 14 langues.
+- **Audit `DOC-24` ciblé sur les configs IDE globales :** `cns doctor` limite désormais l'inspection des fichiers MCP globaux (`~/.gemini/config/mcp_config.json`, `~/.cursor/mcp.json`) aux entrées SwarmCNS et jetons `cns_mcp_*` — supprimant les faux positifs sur les serveurs MCP tiers tout en gardant un contrôle strict intégral dans les dépôts ([`CHANGELOG.md#273--2026-12-22`](../../CHANGELOG.md#273--2026-12-22)).
+- **Avertissement supply-chain & stabilité CI :** [docs/INSTALLATION.md](../../docs/INSTALLATION.md) et le [Manuel des Plugins IDE](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) mettent en garde contre les classements tiers de skills tout en conservant le support natif OpenAI Codex `.agents/skills/` et `swarmcns/swarmcns`, et les instabilités CI sous charge ou à minuit ET sont corrigées.
 
 ### Versions Récentes
+
+- **Nettoyage auto des sentinelles, Mémoire avec `Ouvrir`, garde-fous Kanban & Next Batch (`v2.7.2`) :** Nettoyage automatique des sentinelles terminées, actions `<10ms`, recherche **Mémoire** avec boutons **Ouvrir la carte / spec / décision**, file dépliable **Next Batch** à 5 catégories, garde-fous Kanban et aide tarifaire FinOps dans les 14 langues ([`CHANGELOG.md#272--2026-12-21`](../../CHANGELOG.md#272--2026-12-21)).
 
 - **Migration sécurisée, plugins en double lecture & équivalence fonctionnelle (`v2.7.1`) :** Résolution partagée `_cns/`/`_eos/`, protection des dossiers historiques dans `cns migrate`, pré-contrôle `DOC-20` et vérification d'équivalence obligatoire ([`CHANGELOG.md#271--2026-12-21`](../../CHANGELOG.md#271--2026-12-21)).
 

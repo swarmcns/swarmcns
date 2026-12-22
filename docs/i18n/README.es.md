@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 1dc896b4f2d9296dda42011cc5f90fd13fcb5aeed8a13c1835f81bf161b3fba4 -->
+<!-- cns-i18n-source-sha256: c11a84b390abbfd24bf37eea2dcbb9c9558b9958c22751ff2f7b1c52dbfbb1d0 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — El Sistema Nervioso Central para Agentes de Programación IA](../../docs/images/swarmcns-cover.png)
 
@@ -155,13 +155,14 @@ También puedes pegar el **[Prompt de Inicio](../../instructions/GET_STARTED_PRO
 
 ---
 
-## Novedades en `v2.7.2`
+## Novedades en `v2.7.3`
 
-- **Limpieza automática de centinelas y respuesta instantánea:** Los centinelas automáticos de épicas completadas ahora se limpian en `cns gc --shipped --apply`, `cns housekeep`, `cns sentinel sweep` y el botón **Limpiar completados** (preservando los manuales), con respuestas `<10ms` y estado visual inmediato ([`CHANGELOG.md#272--2026-12-21`](../../CHANGELOG.md#272--2026-12-21)).
-- **Búsqueda de Memoria más clara, `Abrir tarjeta` en toda la interfaz y cola Next Batch interactiva:** `Recall` pasa a llamarse **Memoria** con enlace a la guía y botones explícitos de **Abrir tarjeta / spec / decisión** en Memoria, Owner Inbox, Wake Triggers y la cola desplegable de 5 grupos **Next Batch**.
-- **Protección de repriorización en Kanban y ayuda de precios FinOps (14 idiomas):** Las épicas y tarjetas terminadas ya no pueden repriorizarse, el primer arrastre muestra una confirmación descartable y el aviso de precios FinOps incluye guía sin conexión más enlace al Manual FinOps en los 14 idiomas.
+- **Auditoría `DOC-24` acotada para configs globales de IDE:** `cns doctor` ahora limita las comprobaciones en configs MCP del directorio personal (`~/.gemini/config/mcp_config.json`, `~/.cursor/mcp.json`) a entradas de SwarmCNS y tokens `cns_mcp_*` — eliminando falsos positivos en servidores MCP de terceros mientras mantiene el análisis estricto completo en archivos del repositorio ([`CHANGELOG.md#273--2026-12-22`](../../CHANGELOG.md#273--2026-12-22)).
+- **Aviso de cadena de suministro en instalación y estabilidad CI:** [docs/INSTALLATION.md](../../docs/INSTALLATION.md) y el [Manual de Plugins de IDE](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) ahora advierten contra directorios/rankings de terceros manteniendo soporte nativo de OpenAI Codex `.agents/skills/` e instalación verificada desde `swarmcns/swarmcns`, además de eliminar fallos intermitentes de CI por carga y cambio de medianoche ET.
 
 ### Lanzamientos recientes
+
+- **Limpieza automática de centinelas, Memoria con `Abrir tarjeta`, protección Kanban y Next Batch (`v2.7.2`):** Limpieza automática de centinelas completados, acciones `<10ms`, búsqueda de **Memoria** con botones **Abrir tarjeta / spec / decisión**, cola desplegable de 5 grupos **Next Batch**, protección Kanban y ayuda de precios FinOps en los 14 idiomas ([`CHANGELOG.md#272--2026-12-21`](../../CHANGELOG.md#272--2026-12-21)).
 
 - **Migración heredada segura, lectura dual de plugins y equivalencia funcional (`v2.7.1`):** Resolución compartida `_cns/`/`_eos/` en todos los plugins, protección de carpetas históricas en `cns migrate`, pre-chequeo `DOC-20` y verificación obligatoria de equivalencia ([`CHANGELOG.md#271--2026-12-21`](../../CHANGELOG.md#271--2026-12-21)).
 

@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 1dc896b4f2d9296dda42011cc5f90fd13fcb5aeed8a13c1835f81bf161b3fba4 -->
+<!-- cns-i18n-source-sha256: c11a84b390abbfd24bf37eea2dcbb9c9558b9958c22751ff2f7b1c52dbfbb1d0 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -155,13 +155,14 @@ cns ui
 
 ---
 
-## `v2.7.2` 更新亮点
+## `v2.7.3` 更新亮点
 
-- **已完成自动哨兵清理与毫秒级交互：** 已完成史诗的自动哨兵现会在 `cns gc --shipped --apply`、`cns housekeep`、`cns sentinel sweep` 及仪表盘**清理已完成**时自动清理（保留手动串行哨兵），且哨兵操作响应缩至 `<10ms` 并提供即时按钮反馈（[`CHANGELOG.md#272--2026-12-21`](../../CHANGELOG.md#272--2026-12-21)）。
-- **更清晰的“记忆”搜索、全界面“打开卡片”与可展开 Next Batch 队列：** 顶栏 `Recall` 更名为**记忆**并附带指南链接，在记忆搜索、Owner Inbox、唤醒触发器及新增的 5 分组可展开 **Next Batch** 队列中均可一键打开卡片、规范或决策。
-- **看板优先级保护与 FinOps 计费说明（14 种语言）：** 禁止调整已完成史诗与已完成卡片的优先级，首次拖拽弹出可勾选“不再提示”的确认框，FinOps 提示条新增离线计费说明弹窗与手册直达链接（覆盖全部 14 种仪表盘语言）。
+- **全局 IDE 配置的 `DOC-24` 精准范围体检：** `cns doctor` 现仅在用户主目录共享 IDE MCP 配置（`~/.gemini/config/mcp_config.json`、`~/.cursor/mcp.json`）中检查 SwarmCNS 条目与 `cns_mcp_*` 令牌，彻底消除第三方 MCP 服务器的误报，同时保持仓库内配置的严格全文件扫描与准确轮换建议（[`CHANGELOG.md#273--2026-12-22`](../../CHANGELOG.md#273--2026-12-22)）。
+- **安装文档供应链安全提示与 CI 稳定性增强：** 在 [docs/INSTALLATION.md](../../docs/INSTALLATION.md) 与 [IDE 插件手册](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) 中警示勿通过第三方技能排行榜安装（保留原生 OpenAI Codex `.agents/skills/` 与官方 `swarmcns/swarmcns` 仓库安装），并修复了高负载 CI 与美东午夜跨日测试抖动。
 
 ### 近期发布
+
+- **自动哨兵清理、记忆搜索、看板保护与 Next Batch 交互（`v2.7.2`）：** 自动清理已完成哨兵、`<10ms` 响应、更名**记忆**并全界面提供“打开卡片/规范/决策”、5 分组可展开 **Next Batch** 队列、看板优先级保护以及 14 语言 FinOps 计费说明（[`CHANGELOG.md#272--2026-12-21`](../../CHANGELOG.md#272--2026-12-21)）。
 
 - **安全旧版迁移、双读插件与功能等价性验证（`v2.7.1`）：** 统一 `_cns/`/`_eos/` 目录解析、迁移跳过历史证据目录、旧账本预检（`DOC-20`）与迁移前后等价性校验（[`CHANGELOG.md#271--2026-12-21`](../../CHANGELOG.md#271--2026-12-21)）。
 

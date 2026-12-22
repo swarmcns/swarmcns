@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 1dc896b4f2d9296dda42011cc5f90fd13fcb5aeed8a13c1835f81bf161b3fba4 -->
+<!-- cns-i18n-source-sha256: c11a84b390abbfd24bf37eea2dcbb9c9558b9958c22751ff2f7b1c52dbfbb1d0 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI コーディングエージェントの中枢神経系](../../docs/images/swarmcns-cover.png)
 
@@ -155,13 +155,14 @@ cns ui
 
 ---
 
-## `v2.7.2` の新機能
+## `v2.7.3` の新機能
 
-- **完了済み自動センチネルの一括クリーンアップ＆即時操作:** 完了エピックの自動センチネルを `cns gc --shipped --apply`、`cns housekeep`、`cns sentinel sweep`、およびダッシュボードの **完了済みを一括削除** で自動整理（手動センチネルは保持）し、`<10ms` の即時応答とビジー表示を追加しました（[`CHANGELOG.md#272--2026-12-21`](../../CHANGELOG.md#272--2026-12-21)）。
-- **分かりやすい「メモリ」検索・全画面「カードを開く」＆展開可能な Next Batch キュー:** 上部 `Recall` を **メモリ** に改称しガイドリンクを追加。メモリ検索・Owner Inbox・Wake Triggers・新設の 5 区分 **Next Batch** キューから直接カード／仕様／決定を開けます。
-- **Kanban 優先度ガード＆FinOps 料金ヘルプ（14 言語対応）:** 完了済みエピックや完了カードの並び替えを禁止し、初回ドラッグ時に確認ダイアログ（再表示しない設定可）を表示。FinOps バナーにはオフライン料金ガイドとハンドブックリンクを追加しました。
+- **グローバル IDE 設定に対する `DOC-24` 監査のスコープ限定:** `cns doctor` はホームディレクトリの共有 IDE MCP 設定（`~/.gemini/config/mcp_config.json`、`~/.cursor/mcp.json`）では SwarmCNS エントリと `cns_mcp_*` トークンのみを対象とし、無関係なサードパーティ MCP サーバーでの誤検知を解消しつつ、リポジトリ内設定の厳格な全体検査を維持します（[`CHANGELOG.md#273--2026-12-22`](../../CHANGELOG.md#273--2026-12-22)）。
+- **インストール手順のサプライチェーン注意喚起＆CI 安定化:** [docs/INSTALLATION.md](../../docs/INSTALLATION.md) と [IDE プラグイン・ハンドブック](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) に第三者スキルランキング経由の導入を避ける注意を明記（ネイティブ OpenAI Codex `.agents/skills/` と公式 `swarmcns/swarmcns` を維持）し、高負荷ランナーおよび ET 午前 0 時跨ぎの CI テスト揺らぎを修正しました。
 
 ### 最近のリリース
+
+- **完了済み自動センチネル整理・メモリ検索・Kanban ガード＆Next Batch（`v2.7.2`）:** 自動センチネル整理、`<10ms` 応答、**メモリ**改称と全画面「カード／仕様／決定を開く」、展開可能な 5 区分 **Next Batch**、Kanban 優先度保護、14 言語 FinOps 料金ヘルプを追加しました（[`CHANGELOG.md#272--2026-12-21`](../../CHANGELOG.md#272--2026-12-21)）。
 
 - **安全なレガシー移行・デュアルリード・機能等価性検証（`v2.7.1`）:** 共有 `_cns/`/`_eos/` リゾルバ、履歴証跡フォルダ保護、旧スキーマ事前検査（`DOC-20`）、移行前後の機能等価性検証を導入しました（[`CHANGELOG.md#271--2026-12-21`](../../CHANGELOG.md#271--2026-12-21)）。
 

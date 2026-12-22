@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.7.3 — 2026-12-22
+
+### Fixed
+- **Scoped `DOC-24` Global IDE MCP Hygiene Audit (`framework/cns_doctor.py`):** Scoped `DOC-24` (`_scan_cloud_mcp_configs_doc24()`) on shared user-home IDE configs (`~/.gemini/config/mcp_config.json`, `~/.cursor/mcp.json`, `~/.gemini/settings.json`, etc.) strictly to SwarmCNS server entries and raw `cns_mcp_*` tokens (matching `DOC-23`), preventing unrelated third-party MCP servers (such as `github-mcp-server` or `azure-grafana`) from failing `cns doctor` with `severity: "error"` on every consumer repository. Repository-scoped configs (`scope == "repo"`) and SwarmCNS's own plugin config (`.gemini/config/plugins/cns/mcp_config.json`) retain strict file-wide error scanning, and remediation text now distinguishes SwarmCNS tokens (`cns mcp token revoke`) from third-party repo credentials (rotate with the owning provider).
+- **CI Runner Timing & Midnight-ET Test Stability (`tests/test_v1101_fast_file_and_bug_parity.py`, `examples/advanced-test-lab/suites/autopilot/s4_breakers_chaos.py`, `tests/test_find_today_cli.py`):** Added CI-only wall-clock ceilings for loaded runner contention (preserving strict local `5.0s` bounds) and clamped relative timestamps inside the active Eastern Time calendar day so `cns find` / `cns today` tests stay green across `00:00–00:35 ET`.
+
+### Security
+- **Install Docs Supply-Chain Hardening (`docs/INSTALLATION.md`, `docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md`):** Dropped `skills.sh` marketplace branding and added an explicit supply-chain caution advising users to install directly from the verified `swarmcns/swarmcns` GitHub repository or `scripts/install_plugin.py` (never via third-party skill search/leaderboards) while preserving native OpenAI Codex `.agents/skills/` auto-discovery.
+
 ## 2.7.2 — 2026-12-21
 
 ### Fixed

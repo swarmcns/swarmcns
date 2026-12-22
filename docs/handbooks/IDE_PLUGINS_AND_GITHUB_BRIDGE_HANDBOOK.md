@@ -148,13 +148,15 @@ python3 /path/to/swarmcns/scripts/install_global.py --upgrade --upgrade-plugins
 
 ### Step 3: Install via Agent Ecosystem Marketplaces (Optional)
 
-In addition to `install_plugin.py`, you can install directly through marketplace commands in Claude Code or OpenAI Codex / `skills.sh`:
+In addition to `install_plugin.py`, you can install directly from the verified `swarmcns/swarmcns` repository in Claude Code or OpenAI Codex (native `.agents/skills/` auto-discovery):
+
+> **Supply-chain caution:** Always install directly from the official `swarmcns/swarmcns` GitHub repository or `scripts/install_plugin.py` — never install skills from third-party `skills.sh` search results or leaderboards.
 
 ```sh
 # Claude Code marketplace registration (inside Claude Code)
 /plugin marketplace add swarmcns/swarmcns
 
-# OpenAI Codex / skills.sh workflow skill install
+# OpenAI Codex workflow skill install (pinned directly to swarmcns/swarmcns)
 npx skills add swarmcns/swarmcns
 ```
 
@@ -299,7 +301,7 @@ In addition to the local `install_plugin.py` installer, SwarmCNS ships ready-to-
 | **Nous Research Hermes Agent** | [plugins/hermes-swarmcns/plugin.yaml](../../plugins/hermes-swarmcns/plugin.yaml), [__init__.py](../../plugins/hermes-swarmcns/__init__.py), [hermes-plugin-catalog-swarmcns.yaml](../../examples/integrations/hermes-plugin-catalog-swarmcns.yaml) | Hermes community plugin catalog (`tier: community`, `category: automation`, pure-stdlib wrapper) |
 | **Claude Code Marketplace** | [.claude-plugin/marketplace.json](../../.claude-plugin/marketplace.json), [.claude-plugin/plugin.json](../../.claude-plugin/plugin.json) | Claude Code `/plugin marketplace add swarmcns/swarmcns` |
 | **Cursor / Grok Build Marketplace** | [.cursor-plugin/plugin.json](../../.cursor-plugin/plugin.json) | Cursor / Grok Build plugin directory (`displayName`, `skills`, `mcpServers`) |
-| **OpenAI Codex CLI & `skills.sh`** | `.agents/skills/cns-workflow/SKILL.md` | `npx skills add swarmcns/swarmcns` and native Codex repository skill auto-discovery |
+| **OpenAI Codex CLI** | `.agents/skills/cns-workflow/SKILL.md` | Native Codex `.agents/skills/` auto-discovery and direct verified repo install (`npx skills add swarmcns/swarmcns`; avoid third-party skill leaderboards) |
 | **Official MCP Registry** | [server.json](../../server.json) | `ai.swarmcns/swarmcns` (`stdio` transport; `readonly` 44 tools / `owner_readonly` 44 tools / `inbox_only` 2 tools / `core` 20 tools / `cos` 85 tools / `full` 87 tools, `8` `cns://` resources) |
 
 *(Lean ecosystem integration recipes also live under [`examples/integrations/`](../../examples/integrations/README.md): [Agent Framework Interop Pack (LangGraph, CrewAI, Google ADK, OpenAI Agents SDK)](../../examples/integrations/agent-frameworks/README.md), [Local Docker/Colima Devcontainer QA Harness](../../examples/integrations/devcontainer-qa/README.md), [Factory & Google Jules](../../examples/integrations/factory-and-jules.md), [Repomix, DeepWiki & LangGraph](../../examples/integrations/code-graph-repomix-deepwiki-langgraph.md), [Alook & Discord Software Factory](../../examples/integrations/alook-and-discord-factory.md), and [The Harness / Ghost Bot & ACP](../../examples/integrations/the-harness-and-acp.md).)*
