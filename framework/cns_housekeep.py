@@ -2244,7 +2244,7 @@ def run_housekeep(
                 from . import cns_sentinel as _hk_sentinel  # type: ignore[no-redef]
             except ImportError:
                 _hk_sentinel = None  # type: ignore[assignment]
-        if _hk_sentinel is not None and hasattr(_hk_sentinel, "sweep_completed_auto_sentinels"):
+        if not is_non_posix and _hk_sentinel is not None and hasattr(_hk_sentinel, "sweep_completed_auto_sentinels"):
             sn_preview = _hk_sentinel.sweep_completed_auto_sentinels(root, dry_run=True, viewer=eff_viewer)
             sn_candidates = list(sn_preview.get("cleared") or [])
             if sn_candidates:
