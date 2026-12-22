@@ -8,10 +8,10 @@
 
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| S1 | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 7 |
-| S2 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| S3 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **9** | **0** | **0** | **0** | **0** | **0** | **0** | **9** |
+| S1 | 0 | 0 | 0 | 7 | 0 | 0 | 0 | 7 |
+| S2 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| S3 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| **Total** | **0** | **0** | **0** | **9** | **0** | **0** | **0** | **9** |
 
 ## Spec coverage
 
@@ -23,22 +23,22 @@ _No card cites a spec yet._
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S1-01](../work/S1-01.md) | Auto-sweep completed origin=auto sentinels in GC, housekeep, and cns sentinel sweep + Dashboard Clear Completed | todo | — | — | — | — | — |
-| [S1-02](../work/S1-02.md) | Instant POST /api/sentinels response (<10ms) and immediate Clear/Set button busy & highlight feedback | todo | — | — | — | — | — |
-| [S1-03](../work/S1-03.md) | FinOps fallback pricing inline help modal + FinOps Handbook link across all 14 Dashboard locales | todo | — | — | — | — | — |
-| [S1-04](../work/S1-04.md) | Rename Recall to Memory with plain-English copy, Handbook link, and explicit Open Card/Spec/Decision buttons in drawer | todo | — | — | — | — | — |
-| [S1-05](../work/S1-05.md) | Dashboard-wide audit: add Open Card action everywhere a card is displayed across all views | todo | — | — | — | — | — |
-| [S1-06](../work/S1-06.md) | Kanban drag-to-reprioritize guardrails: block finished epics & done cards, first-drag confirmation modal with dont-warn-again, and clear feedback | todo | — | — | — | — | — |
-| [S1-07](../work/S1-07.md) | Make Overview Next Batch strip interactive: inspectable queue panel, clickable bucket pills, include draft/blocked count parity, and Open Card actions | todo | — | — | — | — | — |
+| [S1-01](../work/S1-01.md) | Auto-sweep completed origin=auto sentinels in GC, housekeep, and cns sentinel sweep + Dashboard Clear Completed | done | — | — | — | — | — |
+| [S1-02](../work/S1-02.md) | Instant POST /api/sentinels response (<10ms) and immediate Clear/Set button busy & highlight feedback | done | — | — | — | — | — |
+| [S1-03](../work/S1-03.md) | FinOps fallback pricing inline help modal + FinOps Handbook link across all 14 Dashboard locales | done | — | — | — | — | — |
+| [S1-04](../work/S1-04.md) | Rename Recall to Memory with plain-English copy, Handbook link, and explicit Open Card/Spec/Decision buttons in drawer | done | — | — | — | — | — |
+| [S1-05](../work/S1-05.md) | Dashboard-wide audit: add Open Card action everywhere a card is displayed across all views | done | — | — | — | — | — |
+| [S1-06](../work/S1-06.md) | Kanban drag-to-reprioritize guardrails: block finished epics & done cards, first-drag confirmation modal with dont-warn-again, and clear feedback | done | — | — | — | — | — |
+| [S1-07](../work/S1-07.md) | Make Overview Next Batch strip interactive: inspectable queue panel, clickable bucket pills, include draft/blocked count parity, and Open Card actions | done | — | — | — | — | — |
 
 ### S2
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S2-01](../work/S2-01.md) | Add v2.7.2 regression tests, update FinOps/CLI/Dashboard docs, and bump all 14 manifests + 14 docs/i18n/ front doors to 2.7.2 | todo | — | — | — | — | S1-01, S1-02, S1-03, S1-04, S1-05, S1-06, S1-07 |
+| [S2-01](../work/S2-01.md) | Add v2.7.2 regression tests, update FinOps/CLI/Dashboard docs, and bump all 14 manifests + 14 docs/i18n/ front doors to 2.7.2 | done | — | — | — | — | S1-01, S1-02, S1-03, S1-04, S1-05, S1-06, S1-07 |
 
 ### S3
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S3-01](../work/S3-01.md) | Gate 5 verification, live Browser QA, Cold Cross-Model @verifier PASS, green CI, and v2.7.2 release publish | todo | — | — | — | — | S2-01 |
+| [S3-01](../work/S3-01.md) | Gate 5 verification, live Browser QA, Cold Cross-Model @verifier PASS, green CI, and v2.7.2 release publish | done | — | — | — | — | S2-01 |

@@ -1,0 +1,24 @@
+EOS Verification Receipt (v2.7.2)
+Card: S1-02
+Epic: EPIC_061_DXP
+Agent: local
+Git HEAD: f5debc11344ae010d9f54d5789a5905e544ebdff
+Owned Files SHA-256: sha256:d6734c7bc4ab4b111dc0436b1b3dec98d70d1ff4780202995b138cc3992eaeff
+Command: /usr/bin/python3 -m pytest -q --disable-warnings tests/test_v272_dashboard_ux_and_sentinel_sweep.py
+Status: PASS
+Exit Code: 0
+Started (UTC): 2026-12-22T01:34:01Z
+Finished (UTC): 2026-12-22T01:34:06Z
+Duration (s): 5.304
+Receipt Schema: v2
+Claim Epoch: 0
+Command Argv JSON: ["/usr/bin/python3", "-m", "pytest", "-q", "--disable-warnings", "tests/test_v272_dashboard_ux_and_sentinel_sweep.py"]
+Parsed Test Summary: 5 passed
+Holdout Gate: NONE
+
+--- STDOUT ---
+.....                                                                    [100%]
+5 passed in 4.78s
+
+--- STDERR ---
+
