@@ -134,10 +134,16 @@ def test_parse_since_formats_and_touched_today_et(tmp_path: Path) -> None:
     os.utime(p_nometa, (ts_future, ts_future))
 
     res_30m = cns_recall.search_cards_index(repo, since="30m")
-    assert {m["card_id"] for m in res_30m["matches"]} == {"S1-01", "S1-05"}
-    # Newest-first ordering
-    assert res_30m["matches"][0]["card_id"] == "S1-05"
-    assert res_30m["matches"][1]["card_id"] == "S1-01"
+    ids_30m = {m["card_id"] for m in res_30m["matches"]}
+    # Between 00:00 and 00:35 ET, date-only S1-03 (00:00 ET) is legitimately within 30m
+    midnight_et = now_et.replace(hour=0, minute=0, second=0, microsecond=0)
+    if (now_et - midnight_et) > timedelta(minutes=35):
+        assert ids_30m == {"S1-01", "S1-05"}
+        assert res_30m["matches"][0]["card_id"] == "S1-05"
+        assert res_30m["matches"][1]["card_id"] == "S1-01"
+    else:
+        assert {"S1-01", "S1-05"}.issubset(ids_30m)
+        assert "S1-02" not in ids_30m and "S1-04" not in ids_30m
 
     res_today = cns_recall.search_cards_index(repo, touched_today=True)
     today_ids = {m["card_id"] for m in res_today["matches"]}
@@ -155,9 +161,17 @@ def test_get_today_activity_groups_privacy_and_v4_fields(tmp_path: Path) -> None
     )
 
     now_utc = datetime.now(timezone.utc)
-    iso_5m = (now_utc - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    iso_15m = (now_utc - timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    iso_25m = (now_utc - timedelta(minutes=25)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    now_et = datetime.now(_ET_TZ)
+    midnight_et_utc = now_et.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    # Keep relative timestamps inside today's ET calendar day even when CI runs between 00:00 and 00:25 ET
+    def _today_ts(minutes_ago: int, floor_sec: int) -> str:
+        cand = now_utc - timedelta(minutes=minutes_ago)
+        floor = midnight_et_utc + timedelta(seconds=floor_sec)
+        return max(cand, floor).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    iso_5m = _today_ts(5, 30)
+    iso_15m = _today_ts(15, 20)
+    iso_25m = _today_ts(25, 10)
     iso_old = (now_utc - timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     _make_card(

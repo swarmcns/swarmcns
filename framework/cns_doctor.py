@@ -5200,8 +5200,8 @@ def _scan_unmerged_branches_doc22(
     return findings, {"checked": True, "unmerged_branches": unmerged}
 
 
-def _extract_swarmcns_tilde_hits_doc23(parsed: dict[str, Any]) -> list[dict[str, str]]:
-    """Inspect SwarmCNS MCP entries (``cns``, ``swarmcns``, ``eos``) for unexpanded ``~/`` paths."""
+def _collect_mcp_server_maps_doc23(parsed: dict[str, Any]) -> list[Mapping[str, Any]]:
+    """Collect known IDE MCP server maps from a parsed JSON config."""
     server_maps: list[Mapping[str, Any]] = []
     for map_key in ("mcpServers", "servers", "mcp_servers", "context_servers", "amp.mcpServers"):
         candidate = parsed.get(map_key)
@@ -5228,6 +5228,47 @@ def _extract_swarmcns_tilde_hits_doc23(parsed: dict[str, Any]) -> list[dict[str,
                 proj_servers = proj_val.get("mcpServers")
                 if isinstance(proj_servers, dict):
                     server_maps.append(proj_servers)
+    return server_maps
+
+
+_DOC24_SWARMCNS_ENTRY_MARKERS: tuple[str, ...] = (
+    "swarmcns",
+    "cns_mcp",
+    "cns-mcp",
+    "eos_mcp",
+    "eos-mcp",
+    "cns/epic.py",
+)
+
+
+def _extract_swarmcns_server_entries_doc24(parsed: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract only SwarmCNS-related MCP server entries from a shared global IDE JSON config."""
+    matched: list[dict[str, Any]] = []
+    for smap in _collect_mcp_server_maps_doc23(parsed):
+        for raw_name, entry_cfg in smap.items():
+            if not isinstance(raw_name, str) or not isinstance(entry_cfg, dict):
+                continue
+            low_name = raw_name.strip().lower()
+            is_cns = (
+                low_name in _SWARMCNS_MCP_ENTRY_NAMES
+                or "swarmcns" in low_name
+                or "cns-mcp" in low_name
+                or "cns_mcp" in low_name
+            )
+            if not is_cns:
+                try:
+                    entry_blob = json.dumps(entry_cfg, ensure_ascii=False).lower()
+                except (TypeError, ValueError):
+                    entry_blob = ""
+                is_cns = any(marker in entry_blob for marker in _DOC24_SWARMCNS_ENTRY_MARKERS)
+            if is_cns:
+                matched.append({raw_name.strip(): entry_cfg})
+    return matched
+
+
+def _extract_swarmcns_tilde_hits_doc23(parsed: dict[str, Any]) -> list[dict[str, str]]:
+    """Inspect SwarmCNS MCP entries (``cns``, ``swarmcns``, ``eos``) for unexpanded ``~/`` paths."""
+    server_maps = _collect_mcp_server_maps_doc23(parsed)
 
     hits: list[dict[str, str]] = []
     seen_hits: set[tuple[str, str, str]] = set()
@@ -5474,8 +5515,35 @@ def _scan_cloud_mcp_configs_doc24(
         issues: list[dict[str, str]] = []
         highest_sev = "warning"
 
+        # Repo-scoped configs keep strict file-wide scanning; shared user-home global IDE configs
+        # scope checks to SwarmCNS server entries plus raw cns_mcp_* tokens (matching DOC-23 so
+        # unrelated third-party MCP servers like github-mcp-server or azure-grafana never fail doctor).
+        is_cns_owned_global = rel == ".gemini/config/plugins/cns/mcp_config.json"
+        matched_cns_entries: list[dict[str, Any]] = []
+        raw_cns_token_hits: list[dict[str, Any]] = []
+        if scope == "global" and not is_cns_owned_global:
+            raw_cns_token_hits = [
+                h for h in _csp.scan_secrets(raw) if str(h.get("kind") or "") == "cns_mcp_token"
+            ]
+            scan_text = ""
+            try:
+                parsed_global = json.loads(raw)
+            except ValueError:
+                parsed_global = None
+            if isinstance(parsed_global, dict):
+                matched_cns_entries = _extract_swarmcns_server_entries_doc24(parsed_global)
+                if matched_cns_entries:
+                    scan_text = json.dumps(matched_cns_entries, ensure_ascii=False)
+        else:
+            scan_text = raw
+
         # 1. Canonical secret patterns (including raw cns_mcp_* bearer tokens)
-        secret_hits = _csp.scan_secrets(raw)
+        scoped_secret_hits = _csp.scan_secrets(scan_text) if scan_text else []
+        secret_hits = list(scoped_secret_hits)
+        if raw_cns_token_hits:
+            scoped_cns_count = sum(1 for h in scoped_secret_hits if str(h.get("kind") or "") == "cns_mcp_token")
+            if len(raw_cns_token_hits) > scoped_cns_count:
+                secret_hits.extend(raw_cns_token_hits[scoped_cns_count:])
         if secret_hits:
             highest_sev = "error"
             labels = sorted({str(h.get("kind") or "secret") for h in secret_hits})
@@ -5489,7 +5557,7 @@ def _scan_cloud_mcp_configs_doc24(
 
         # 2. Literal Authorization: Bearer <non-placeholder>
         bearer_hits = 0
-        for m in _DOC24_BEARER_HEADER_RE.finditer(raw):
+        for m in _DOC24_BEARER_HEADER_RE.finditer(scan_text):
             token_val = str(m.group(1) or "").strip()
             if not token_val:
                 continue
@@ -5509,9 +5577,9 @@ def _scan_cloud_mcp_configs_doc24(
         # 3. Non-TLS http:// URLs (error for remote hosts, warning for loopback/host.docker.internal)
         remote_http: list[str] = []
         loopback_http: list[str] = []
-        for m in _DOC24_HTTP_URL_RE.finditer(raw):
+        for m in _DOC24_HTTP_URL_RE.finditer(scan_text):
             # Ignore POSIX shell `case` glob matchers (e.g. `http://127.0.0.1:*` / `http://localhost/*`).
-            tail = raw[m.end() : m.end() + 2]
+            tail = scan_text[m.end() : m.end() + 2]
             if tail.startswith("*") or tail.startswith("/*"):
                 continue
             hostport = str(m.group(1) or "").strip().lower()
@@ -5545,8 +5613,8 @@ def _scan_cloud_mcp_configs_doc24(
             )
 
         # 4. Codex bearer_token_env_var must be a bare env var name (no '$', no raw secret)
-        if rel.endswith(".codex/config.toml") or "bearer_token_env_var" in raw:
-            for m in _DOC24_CODEX_BEARER_ENV_RE.finditer(raw):
+        if rel.endswith(".codex/config.toml") or "bearer_token_env_var" in scan_text:
+            for m in _DOC24_CODEX_BEARER_ENV_RE.finditer(scan_text):
                 env_val = str(m.group(1) or "").strip()
                 if not env_val or "$" in env_val or not _DOC24_BARE_ENV_NAME_RE.fullmatch(env_val):
                     highest_sev = "error"
@@ -5560,7 +5628,7 @@ def _scan_cloud_mcp_configs_doc24(
                     break
 
         # 5. Private/local path or secret-store references
-        raw_low = raw.lower()
+        raw_low = scan_text.lower()
         priv_found = [marker for marker in _DOC24_PRIVATE_MARKERS if marker in raw_low]
         if priv_found:
             highest_sev = "error"
@@ -5577,6 +5645,23 @@ def _scan_cloud_mcp_configs_doc24(
 
         flagged_files += 1
         summary_bits = "; ".join(item["detail"] for item in issues)
+        has_cns_secret = (
+            any(str(h.get("kind") or "") == "cns_mcp_token" for h in secret_hits)
+            or is_cns_owned_global
+            or bool(matched_cns_entries)
+        )
+        if has_cns_secret:
+            recommendation = (
+                "Remove literal secrets, raw bearer tokens, private/local references, and non-TLS remote URLs "
+                "from cloud/MCP configs. Use env placeholders ($VAR, ${VAR}, ${env:VAR}, or "
+                "${{ secrets.VAR }}) and HTTPS URLs; rotate any exposed SwarmCNS token with `cns mcp token revoke`."
+            )
+        else:
+            recommendation = (
+                "Remove literal secrets, raw bearer tokens, private/local references, and non-TLS remote URLs "
+                "from repository cloud/MCP configs. Use env placeholders ($VAR, ${VAR}, ${env:VAR}, or "
+                "${{ secrets.VAR }}) and HTTPS URLs; rotate any exposed credential with its owning provider."
+            )
         findings.append(
             {
                 "code": "DOC-24",
@@ -5584,11 +5669,7 @@ def _scan_cloud_mcp_configs_doc24(
                 "severity": highest_sev,
                 "path": display_path,
                 "summary": f"Cloud/MCP config {display_path} failed hygiene audit: {summary_bits}.",
-                "recommendation": (
-                    "Remove literal secrets, raw bearer tokens, private/local references, and non-TLS remote URLs "
-                    "from cloud/MCP configs. Use env placeholders ($VAR, ${VAR}, ${env:VAR}, or "
-                    "${{ secrets.VAR }}) and HTTPS URLs; rotate any exposed token with `cns mcp token revoke`."
-                ),
+                "recommendation": recommendation,
                 "auto_fixable": False,
                 "details": {
                     "full_path": str(cfg_path),

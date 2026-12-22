@@ -332,6 +332,93 @@ def test_doc24_ignores_symlinked_config(tmp_path: Path) -> None:
     assert [f for f in rep["findings"] if f["code"] == "DOC-24"] == []
 
 
+def test_doc24_scopes_global_ide_configs_to_swarmcns_entries_and_cns_tokens(tmp_path: Path) -> None:
+    """INB-20261222-001: global IDE configs ignore unrelated 3rd-party MCP servers while catching SwarmCNS leaks."""
+    fake_home = tmp_path / "home"
+    (fake_home / ".gemini" / "config").mkdir(parents=True)
+    (fake_home / ".cursor").mkdir(parents=True)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    fake_gh_tok = "ghp_" + "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6Q7R8"
+    fake_third_party_bearer = "eyJhbGciOiJIUzI1NiJ9.thirdpartytesttokenpayload123456.sig"
+    fake_cns_tok = "cns_mcp_" + "1234567890ABCDEFGHIJklm"
+
+    # 1. Global IDE configs with ONLY unrelated third-party servers -> ZERO DOC-24 findings
+    (fake_home / ".gemini" / "config" / "mcp_config.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "github-mcp-server": {
+                        "command": "docker",
+                        "env": {"GITHUB_PERSONAL_ACCESS_TOKEN": fake_gh_tok},
+                    },
+                    "chrome-devtools": {"command": "npx", "args": ["chrome-devtools-mcp"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (fake_home / ".cursor" / "mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "azure-grafana": {
+                        "url": "https://grafana.example.com/mcp",
+                        "headers": {"Authorization": f"Bearer {fake_third_party_bearer}"},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    rep_clean = cns_doctor.run_doctor(repo, include_global=True, home_dir=fake_home, check_epics=False)
+    assert [f for f in rep_clean["findings"] if f["code"] == "DOC-24"] == []
+
+    # 2. Global IDE config with a SwarmCNS server leaking a raw token -> flagged with cns mcp token revoke
+    (fake_home / ".cursor" / "mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "azure-grafana": {
+                        "url": "https://grafana.example.com/mcp",
+                        "headers": {"Authorization": f"Bearer {fake_third_party_bearer}"},
+                    },
+                    "swarmcns": {
+                        "url": "http://remote.cns.test/mcp",
+                        "headers": {"Authorization": f"Bearer {fake_cns_tok}"},
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    # 3. Repo-scoped config with a third-party GitHub token -> STILL strict error with provider remediation (not cns revoke)
+    (repo / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "github-mcp-server": {
+                        "env": {"GITHUB_PERSONAL_ACCESS_TOKEN": fake_gh_tok},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    rep_bad = cns_doctor.run_doctor(repo, include_global=True, home_dir=fake_home, check_epics=False)
+    doc24 = [f for f in rep_bad["findings"] if f["code"] == "DOC-24"]
+    assert len(doc24) == 2
+    by_scope = {f["details"]["scope"]: f for f in doc24}
+    assert by_scope["global"]["severity"] == "error"
+    assert "cns mcp token revoke" in by_scope["global"]["recommendation"]
+    assert fake_cns_tok not in json.dumps(by_scope["global"])
+    assert by_scope["repo"]["severity"] == "error"
+    assert "owning provider" in by_scope["repo"]["recommendation"]
+    assert "cns mcp token revoke" not in by_scope["repo"]["recommendation"]
+    assert fake_gh_tok not in json.dumps(by_scope["repo"])
+
+
 # ---------------------------------------------------------------------------
 # 4. Live-verified Cloud Runner Presets & Monotonic Cloud Enforcement
 # ---------------------------------------------------------------------------
