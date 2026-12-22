@@ -225,7 +225,7 @@ Retrouvez chaque sous-commande, opération du tableau Metaswarm, contrôle de ba
 
 SwarmCNS est né de l'écriture d'environ **15 millions de lignes de code agentique** entre Cursor, Claude Code, Codex et Antigravity — puis de l'utilisation de SwarmCNS lui-même pour coordonner des Metaswarms multi-IDE sur son propre code source. Créé et maintenu par **Nova Spivack**, SwarmCNS a été construit de façon collaborative grâce à :
 
-1. **Antigravity** — Bâtisseur principal et orchestrateur Metaswarm multi-agents de la `v0.1` à la `v2.7.2`, pilotant la CLI centrale native Git, le serveur MCP, le tableau de bord local, les modules optionnels et la suite de vérification formelle.
+1. **Antigravity** — Bâtisseur principal et orchestrateur Metaswarm multi-agents de la `v0.1` à la `v2.7.3`, pilotant la CLI centrale native Git, le serveur MCP, le tableau de bord local, les modules optionnels et la suite de vérification formelle.
 2. **Claude Code** — Co-développement inter-IDE, contributions au module optionnel Théorie & Raisonnement et tests multi-sessions.
 3. **Codex** — Tests de coordination inter-IDE, affinage de la CLI et revues de code.
 4. **Grok Build (anciennement Cursor)** — Tests de coordination inter-IDE, intégration workspace et itérations UI.

@@ -225,7 +225,7 @@ Alle Unterbefehle, Metaswarm-Board-Operationen, Sandbox-Prüfungen und MCP-Serve
 
 SwarmCNS entstand beim Schreiben von rund **15 Millionen Zeilen agentischen Codes** über Cursor, Claude Code, Codex und Antigravity — und nutzt sich heute selbst, um Multi-IDE-Metaswarms auf seiner eigenen Codebasis zu koordinieren. Erstellt und gepflegt von **Nova Spivack**, wurde SwarmCNS kollaborativ entwickelt mit:
 
-1. **Antigravity** — Hauptentwickler und Multi-Agenten-Metaswarm-Orchestrator von SwarmCNS `v0.1` bis `v2.7.2`, verantwortlich für die Git-native Kern-CLI, den MCP-Server, das lokale Dashboard, optionale Module und die formale Verifikations-Suite.
+1. **Antigravity** — Hauptentwickler und Multi-Agenten-Metaswarm-Orchestrator von SwarmCNS `v0.1` bis `v2.7.3`, verantwortlich für die Git-native Kern-CLI, den MCP-Server, das lokale Dashboard, optionale Module und die formale Verifikations-Suite.
 2. **Claude Code** — Multi-IDE-Co-Entwicklung, Beiträge zum optionalen Modul für Theorie & Schlussfolgern sowie Multi-Session-Tests.
 3. **Codex** — Multi-IDE-Koordinationstests, CLI-Verfeinerung und Code-Reviews.
 4. **Grok Build (ehemals Cursor)** — Multi-IDE-Koordinationstests, Workspace-Integration und UI-Iteration.

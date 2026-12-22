@@ -5216,10 +5216,14 @@ def _collect_mcp_server_maps_doc23(parsed: dict[str, Any]) -> list[Mapping[str, 
 
     mcp_node = parsed.get("mcp")
     if isinstance(mcp_node, dict):
-        server_maps.append(mcp_node)
         nested_servers = mcp_node.get("servers")
         if isinstance(nested_servers, dict):
+            flat_mcp = {k: v for k, v in mcp_node.items() if k != "servers"}
+            if flat_mcp:
+                server_maps.append(flat_mcp)
             server_maps.append(nested_servers)
+        else:
+            server_maps.append(mcp_node)
 
     projects_node = parsed.get("projects")
     if isinstance(projects_node, dict):
@@ -5238,7 +5242,36 @@ _DOC24_SWARMCNS_ENTRY_MARKERS: tuple[str, ...] = (
     "eos_mcp",
     "eos-mcp",
     "cns/epic.py",
+    "eos/epic.py",
+    "framework/epic.py",
+    ".cns/bin/cns",
+    ".eos/bin/eos",
 )
+_DOC24_SWARMCNS_CMD_BASENAMES: frozenset[str] = frozenset(
+    {"cns", "scns", "swarmcns", "cns-mcp", "scns-mcp", "swarmcns-mcp", "eos", "eos-mcp"}
+)
+_DOC24_SWARMCNS_NAME_TOKENS: frozenset[str] = frozenset({"cns", "scns", "swarmcns", "eos"})
+
+
+def _entry_command_basenames_doc24(entry_cfg: Mapping[str, Any]) -> set[str]:
+    """Return lower-cased executable basenames referenced by an MCP server entry."""
+    raw_cmds: list[str] = []
+    for key in ("command", "cmd"):
+        val = entry_cfg.get(key)
+        if isinstance(val, str) and val.strip():
+            raw_cmds.append(val.strip())
+        elif isinstance(val, list) and val and isinstance(val[0], str) and val[0].strip():
+            raw_cmds.append(val[0].strip())
+        elif isinstance(val, dict) and isinstance(val.get("path"), str) and str(val["path"]).strip():
+            raw_cmds.append(str(val["path"]).strip())
+    basenames: set[str] = set()
+    for rc in raw_cmds:
+        bn = Path(rc).name.lower()
+        if bn.endswith(".exe"):
+            bn = bn[:-4]
+        if bn:
+            basenames.add(bn)
+    return basenames
 
 
 def _extract_swarmcns_server_entries_doc24(parsed: dict[str, Any]) -> list[dict[str, Any]]:
@@ -5249,11 +5282,14 @@ def _extract_swarmcns_server_entries_doc24(parsed: dict[str, Any]) -> list[dict[
             if not isinstance(raw_name, str) or not isinstance(entry_cfg, dict):
                 continue
             low_name = raw_name.strip().lower()
+            name_tokens = {tok for tok in re.split(r"[^a-z0-9]+", low_name) if tok}
             is_cns = (
                 low_name in _SWARMCNS_MCP_ENTRY_NAMES
+                or bool(name_tokens & _DOC24_SWARMCNS_NAME_TOKENS)
                 or "swarmcns" in low_name
                 or "cns-mcp" in low_name
                 or "cns_mcp" in low_name
+                or bool(_entry_command_basenames_doc24(entry_cfg) & _DOC24_SWARMCNS_CMD_BASENAMES)
             )
             if not is_cns:
                 try:

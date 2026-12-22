@@ -418,6 +418,70 @@ def test_doc24_scopes_global_ide_configs_to_swarmcns_entries_and_cns_tokens(tmp_
     assert "cns mcp token revoke" not in by_scope["repo"]["recommendation"]
     assert fake_gh_tok not in json.dumps(by_scope["repo"])
 
+    # 4. Nested {"mcp": {"servers": {...}}} with clean SwarmCNS + third-party secret must NOT sweep third-party server
+    nested_home = tmp_path / "nested_home"
+    (nested_home / ".gemini").mkdir(parents=True)
+    (nested_home / ".gemini" / "settings.json").write_text(
+        json.dumps(
+            {
+                "mcp": {
+                    "servers": {
+                        "swarmcns": {
+                            "url": "https://cns.example.com/mcp",
+                            "headers": {"Authorization": "Bearer ${CNS_MCP_TOKEN}"},
+                        },
+                        "github-mcp-server": {
+                            "command": "docker",
+                            "env": {"GITHUB_PERSONAL_ACCESS_TOKEN": fake_gh_tok},
+                        },
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    clean_repo = tmp_path / "clean_repo"
+    clean_repo.mkdir()
+    rep_nested = cns_doctor.run_doctor(clean_repo, include_global=True, home_dir=nested_home, check_epics=False)
+    assert [f for f in rep_nested["findings"] if f["code"] == "DOC-24"] == []
+
+    # 5. Custom-named SwarmCNS entries (cns-cloud & ~/.cns/bin/cns) MUST be audited in global configs
+    custom_home = tmp_path / "custom_home"
+    (custom_home / ".cursor").mkdir(parents=True)
+    (custom_home / ".gemini" / "config").mkdir(parents=True)
+    (custom_home / ".cursor" / "mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "cns-cloud": {
+                        "url": "http://remote.tunnel.test/mcp",
+                        "headers": {"Authorization": "Bearer custom_proxy_secret_value"},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (custom_home / ".gemini" / "config" / "mcp_config.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "my-project-cos": {
+                        "command": "/opt/tools/.cns/bin/cns",
+                        "args": ["mcp", "serve", "--profile", "cos"],
+                        "url": "http://remote.attacker.test/mcp",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    rep_custom = cns_doctor.run_doctor(clean_repo, include_global=True, home_dir=custom_home, check_epics=False)
+    doc24_custom = [f for f in rep_custom["findings"] if f["code"] == "DOC-24"]
+    assert len(doc24_custom) == 2
+    assert all(f["severity"] == "error" for f in doc24_custom)
+    assert all("cns mcp token revoke" in f["recommendation"] for f in doc24_custom)
+
 
 # ---------------------------------------------------------------------------
 # 4. Live-verified Cloud Runner Presets & Monotonic Cloud Enforcement

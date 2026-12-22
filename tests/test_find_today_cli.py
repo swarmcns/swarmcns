@@ -120,7 +120,8 @@ def test_parse_since_formats_and_touched_today_et(tmp_path: Path) -> None:
     repo = tmp_path / "since_repo"
     ep = _make_epic(repo)
     now_utc = datetime.now(timezone.utc)
-    now_et = datetime.now(_ET_TZ)
+    now_et = now_utc.astimezone(_ET_TZ)
+    midnight_et = now_et.replace(hour=0, minute=0, second=0, microsecond=0)
     today_str = now_et.strftime("%Y-%m-%d")
     yesterday_str = (now_et - timedelta(days=2)).strftime("%Y-%m-%d")
 
@@ -129,14 +130,13 @@ def test_parse_since_formats_and_touched_today_et(tmp_path: Path) -> None:
     _make_card(ep, "S1-03", title="Date-only today ET", status="todo", updated=today_str)
     _make_card(ep, "S1-04", title="Old 2 days ago", status="done", updated=yesterday_str)
     p_nometa = _make_card(ep, "S1-05", title="No updated field uses mtime", status="todo", updated=None)
-    # Force S1-05 mtime to 20s ago so it sorts newest via mtime fallback
-    ts_future = time.time() - 5.0
+    # Force S1-05 mtime inside today's ET day (even across 00:00:00–00:00:05 ET) so it sorts newest via mtime fallback
+    ts_future = max(now_utc.timestamp() - 5.0, midnight_et.timestamp() + 1.0)
     os.utime(p_nometa, (ts_future, ts_future))
 
     res_30m = cns_recall.search_cards_index(repo, since="30m")
     ids_30m = {m["card_id"] for m in res_30m["matches"]}
     # Between 00:00 and 00:35 ET, date-only S1-03 (00:00 ET) is legitimately within 30m
-    midnight_et = now_et.replace(hour=0, minute=0, second=0, microsecond=0)
     if (now_et - midnight_et) > timedelta(minutes=35):
         assert ids_30m == {"S1-01", "S1-05"}
         assert res_30m["matches"][0]["card_id"] == "S1-05"
@@ -147,7 +147,10 @@ def test_parse_since_formats_and_touched_today_et(tmp_path: Path) -> None:
 
     res_today = cns_recall.search_cards_index(repo, touched_today=True)
     today_ids = {m["card_id"] for m in res_today["matches"]}
-    assert {"S1-01", "S1-03", "S1-05"}.issubset(today_ids)
+    expected_today = {"S1-03", "S1-05"}
+    if (now_et - midnight_et) >= timedelta(minutes=11):
+        expected_today.add("S1-01")
+    assert expected_today.issubset(today_ids)
     assert "S1-04" not in today_ids
 
 
