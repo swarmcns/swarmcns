@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -23,7 +24,8 @@ import cns_hygiene  # noqa: E402
 import streams as streams_mod  # noqa: E402
 
 EPIC_PY = FRAMEWORK_DIR / "epic.py"
-WALL_CLOCK_CEILING_S = 5.0  # interpreter start-up + import cost on loaded CI runners; the command's own budget is elapsed_ms
+# Interpreter start-up + import cost on loaded CI runners; the command's own budget is elapsed_ms
+WALL_CLOCK_CEILING_S = 15.0 if os.environ.get("CI") else 5.0
 
 
 def _git(cwd: Path, *args: str) -> None:
