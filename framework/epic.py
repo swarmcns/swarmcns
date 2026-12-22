@@ -23698,10 +23698,15 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     sn_ls.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
     sn_ls.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
-    sn_clr = sn_sub.add_parser("clear", help="remove a gitignored sentinel file from .eos-board/sentinels/")
+    sn_clr = sn_sub.add_parser("clear", help="remove a gitignored sentinel file from .cns-board/sentinels/")
     sn_clr.add_argument("slug", help="sentinel slug to clear")
     sn_clr.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
     sn_clr.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+
+    sn_swp = sn_sub.add_parser("sweep", help="clear origin=auto sentinels whose owning epics are complete (preserves manual explicit sentinels)")
+    sn_swp.add_argument("--dry-run", dest="dry_run", action="store_true", help="preview which auto-sentinels would be cleared without removing them")
+    sn_swp.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+    sn_swp.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
     bp = sub.add_parser("blueprint", help="list, inspect, or atomically apply multi-card YAML loop blueprints")
     bp_sub = bp.add_subparsers(dest="blueprint_cmd", required=True)
@@ -25618,6 +25623,18 @@ def main(argv: list[str] | None = None) -> int:
                     print(json.dumps(res, indent=2))
                 else:
                     print(f"sentinel {res['slug']}: {'cleared' if res['cleared'] else 'not found'}")
+                return 0
+            if args.sentinel_cmd == "sweep":
+                res = _eos_sentinel.sweep_completed_auto_sentinels(
+                    repo_root,
+                    dry_run=bool(getattr(args, "dry_run", False)),
+                )
+                if args.as_json:
+                    print(json.dumps(res, indent=2))
+                else:
+                    verb = "would clear" if res.get("dry_run") else "cleared"
+                    slugs = ", ".join(str(x.get("slug") or "?") for x in (res.get("cleared") or [])) or "none"
+                    print(f"sentinel sweep: {verb} {res.get('cleared_count', 0)} completed auto-sentinel(s) ({slugs}); kept {res.get('kept_count', 0)}.")
                 return 0
             return 2
         if args.cmd == "blueprint":

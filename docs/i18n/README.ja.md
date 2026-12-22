@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: ef94f09c07465345fa696b4d4df78f0c08b297cd37c283a5cd818e1bc9a7d9fc -->
+<!-- cns-i18n-source-sha256: 1dc896b4f2d9296dda42011cc5f90fd13fcb5aeed8a13c1835f81bf161b3fba4 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI コーディングエージェントの中枢神経系](../../docs/images/swarmcns-cover.png)
 
@@ -155,13 +155,15 @@ cns ui
 
 ---
 
-## `v2.7.1` の新機能
+## `v2.7.2` の新機能
 
-- **移行後のデュアルリード・プラグイン検出:** すべての配布エピックプラグインとライフサイクルヘルパー（`paper_changes`、`optional_audit`、`paper_trail`、`audit_state`、`knowledge`、`paper_trail_legacy`）が共有ヘルパー `cns_config.resolve_epic_subdir()` を通じて `_cns/` と旧 `_eos/` を解決するよう修正し、恒久的な CI ラチェットで保護しました（[`CHANGELOG.md#271--2026-12-21`](../../CHANGELOG.md#271--2026-12-21)）。
-- **安全な移行スコープと履歴証跡の保護:** `cns migrate` はディレクトリ名変更前に `EPIC.md` による正の識別を必須とし、`archive/`・`evidence/`・`snapshots/`・`custody/` を自動スキップします。さらに `--epic`・`--exclude`・`--active-only`・`--include-archived` オプションを追加しました（[インストール＆移行ガイド](../../docs/INSTALLATION.md)）。
-- **旧スキーマ事前検査と機能等価性検証:** `cns doctor` と `cns migrate` が旧シーケンシャル台帳を読み取り専用で検出し（`--allow-legacy-plugins` 明示指定まで `--apply` をブロック）、移行前後のカード・意思決定・プラグイン・リビジョンチェーンの完全な等価性を自動検証します。
+- **完了済み自動センチネルの一括クリーンアップ＆即時操作:** 完了エピックの自動センチネルを `cns gc --shipped --apply`、`cns housekeep`、`cns sentinel sweep`、およびダッシュボードの **完了済みを一括削除** で自動整理（手動センチネルは保持）し、`<10ms` の即時応答とビジー表示を追加しました（[`CHANGELOG.md#272--2026-12-21`](../../CHANGELOG.md#272--2026-12-21)）。
+- **分かりやすい「メモリ」検索・全画面「カードを開く」＆展開可能な Next Batch キュー:** 上部 `Recall` を **メモリ** に改称しガイドリンクを追加。メモリ検索・Owner Inbox・Wake Triggers・新設の 5 区分 **Next Batch** キューから直接カード／仕様／決定を開けます。
+- **Kanban 優先度ガード＆FinOps 料金ヘルプ（14 言語対応）:** 完了済みエピックや完了カードの並び替えを禁止し、初回ドラッグ時に確認ダイアログ（再表示しない設定可）を表示。FinOps バナーにはオフライン料金ガイドとハンドブックリンクを追加しました。
 
 ### 最近のリリース
+
+- **安全なレガシー移行・デュアルリード・機能等価性検証（`v2.7.1`）:** 共有 `_cns/`/`_eos/` リゾルバ、履歴証跡フォルダ保護、旧スキーマ事前検査（`DOC-20`）、移行前後の機能等価性検証を導入しました（[`CHANGELOG.md#271--2026-12-21`](../../CHANGELOG.md#271--2026-12-21)）。
 
 - **7 プラットフォーム対応のユニバーサル・クラウド＆リモートエージェント（`v2.7.0`）:** Antigravity Remote、Claude Code Cloud、Codex Cloud、Cursor Cloud、GitHub Copilot Coding Agent、Devin、OpenHands 向けワンコマンド導入（`cns cloud init`）、最小権限 `cloud_worker` MCP プロファイル（`14` ツール・計 `88`）、`DOC-24` シークレット監査、競合ゼロのクラウド PR、`$0` クラウドシミュレーションを搭載しました（[クラウドワーカー＆サンドボックス・ハンドブック](../../docs/handbooks/CLOUD_WORKERS_AND_SANDBOX_HANDBOOK.md) · [`CHANGELOG.md#270--2026-12-21`](../../CHANGELOG.md#270--2026-12-21)）。
 
@@ -223,7 +225,7 @@ cns upstream status
 
 SwarmCNS は Cursor、Claude Code、Codex、Antigravity をまたいで約 **1,500 万行のエージェントコード**を書いてきた実践から生まれ、やがて SwarmCNS 自身を使って自らのコードベース上のマルチ IDE メタスウォームを協調させるまでに育ちました。**Nova Spivack** が作成・保守し、以下のツール群が協働して構築しました：
 
-1. **Antigravity** — SwarmCNS `v0.1` から `v2.7.1` にかけての主要ビルダーおよびマルチエージェント・メタスウォームオーケストレーター。Git ネイティブコア CLI、MCP サーバー、ローカルダッシュボード、オプションモジュール、形式検証スイートを牽引。
+1. **Antigravity** — SwarmCNS `v0.1` から `v2.7.2` にかけての主要ビルダーおよびマルチエージェント・メタスウォームオーケストレーター。Git ネイティブコア CLI、MCP サーバー、ローカルダッシュボード、オプションモジュール、形式検証スイートを牽引。
 2. **Claude Code** — クロス IDE 共同開発、任意の Theory & Reasoning モジュール貢献、マルチセッション検証。
 3. **Codex** — クロス IDE 協調テスト、CLI の洗練、コードレビュー。
 4. **Grok Build（旧 Cursor）** — クロス IDE 協調テスト、ワークスペース統合、UI 反復改善。

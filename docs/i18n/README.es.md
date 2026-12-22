@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: ef94f09c07465345fa696b4d4df78f0c08b297cd37c283a5cd818e1bc9a7d9fc -->
+<!-- cns-i18n-source-sha256: 1dc896b4f2d9296dda42011cc5f90fd13fcb5aeed8a13c1835f81bf161b3fba4 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — El Sistema Nervioso Central para Agentes de Programación IA](../../docs/images/swarmcns-cover.png)
 
@@ -155,13 +155,15 @@ También puedes pegar el **[Prompt de Inicio](../../instructions/GET_STARTED_PRO
 
 ---
 
-## Novedades en `v2.7.1`
+## Novedades en `v2.7.2`
 
-- **Descubrimiento de plugins de lectura dual tras la migración:** Todos los plugins distribuidos y utilidades de ciclo de vida (`paper_changes`, `optional_audit`, `paper_trail`, `audit_state`, `knowledge` y `paper_trail_legacy`) ahora resuelven `_cns/` y `_eos/` heredado mediante un único ayudante compartido (`cns_config.resolve_epic_subdir()`), protegido por un control permanente de CI ([`CHANGELOG.md#271--2026-12-21`](../../CHANGELOG.md#271--2026-12-21)).
-- **Alcance seguro de migración y protección de evidencia histórica:** `cns migrate` exige ahora identificación positiva de `EPIC.md` antes de renombrar directorios, omite automáticamente rutas históricas (`archive/`, `evidence/`, `snapshots/`, `custody/`) y añade controles explícitos `--epic`, `--exclude`, `--active-only` y `--include-archived` ([Guía de instalación y migración](../../docs/INSTALLATION.md)).
-- **Verificación previa de esquemas heredados y equivalencia funcional:** `cns doctor` y `cns migrate` detectan en modo de solo lectura libros secuenciales heredados (bloqueando `--apply` hasta indicar `--allow-legacy-plugins`) y comprueban la equivalencia funcional antes y después en tarjetas, decisiones, plugins y cadenas de revisión.
+- **Limpieza automática de centinelas y respuesta instantánea:** Los centinelas automáticos de épicas completadas ahora se limpian en `cns gc --shipped --apply`, `cns housekeep`, `cns sentinel sweep` y el botón **Limpiar completados** (preservando los manuales), con respuestas `<10ms` y estado visual inmediato ([`CHANGELOG.md#272--2026-12-21`](../../CHANGELOG.md#272--2026-12-21)).
+- **Búsqueda de Memoria más clara, `Abrir tarjeta` en toda la interfaz y cola Next Batch interactiva:** `Recall` pasa a llamarse **Memoria** con enlace a la guía y botones explícitos de **Abrir tarjeta / spec / decisión** en Memoria, Owner Inbox, Wake Triggers y la cola desplegable de 5 grupos **Next Batch**.
+- **Protección de repriorización en Kanban y ayuda de precios FinOps (14 idiomas):** Las épicas y tarjetas terminadas ya no pueden repriorizarse, el primer arrastre muestra una confirmación descartable y el aviso de precios FinOps incluye guía sin conexión más enlace al Manual FinOps en los 14 idiomas.
 
 ### Lanzamientos recientes
+
+- **Migración heredada segura, lectura dual de plugins y equivalencia funcional (`v2.7.1`):** Resolución compartida `_cns/`/`_eos/` en todos los plugins, protección de carpetas históricas en `cns migrate`, pre-chequeo `DOC-20` y verificación obligatoria de equivalencia ([`CHANGELOG.md#271--2026-12-21`](../../CHANGELOG.md#271--2026-12-21)).
 
 - **Agentes remotos y en la nube en 7 plataformas (`v2.7.0`):** Adaptadores listos para usar (`cns cloud init`) para Antigravity Remote, Claude Code Cloud, Codex Cloud, Cursor Cloud, GitHub Copilot Coding Agent, Devin y OpenHands, con perfil MCP `cloud_worker` (`14` herramientas, `88` en total), higiene de secretos `DOC-24`, PRs sin conflictos y simulación `$0` ([Manual de Workers en la Nube y Sandboxes](../../docs/handbooks/CLOUD_WORKERS_AND_SANDBOX_HANDBOOK.md) · [`CHANGELOG.md#270--2026-12-21`](../../CHANGELOG.md#270--2026-12-21)).
 
@@ -223,7 +225,7 @@ Consulta cada subcomando, operación del tablero Meta-enjambre, verificación de
 
 SwarmCNS nació tras escribir aproximadamente **15 millones de líneas de código con agentes** entre Cursor, Claude Code, Codex y Antigravity — y después usar el propio SwarmCNS para coordinar Meta-enjambres multi-IDE sobre su propio código. Creado y mantenido por **Nova Spivack**, SwarmCNS ha sido construido en colaboración por:
 
-1. **Antigravity** — Constructor principal y orquestador de Meta-enjambres multi-agente desde SwarmCNS `v0.1` hasta `v2.7.1`, liderando la CLI nativa en Git, el servidor MCP, el Panel local, los módulos opcionales y la suite de verificación formal.
+1. **Antigravity** — Constructor principal y orquestador de Meta-enjambres multi-agente desde SwarmCNS `v0.1` hasta `v2.7.2`, liderando la CLI nativa en Git, el servidor MCP, el Panel local, los módulos opcionales y la suite de verificación formal.
 2. **Claude Code** — Codesarrollo multi-IDE, aportes al módulo opcional Theory & Reasoning y pruebas multisesión.
 3. **Codex** — Pruebas de coordinación multi-IDE, refinamiento de la CLI y revisiones de código.
 4. **Grok Build (antes Cursor)** — Pruebas de coordinación multi-IDE, integración de espacio de trabajo e iteración de interfaz.

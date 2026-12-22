@@ -117,7 +117,10 @@ python3 cns/epic.py usage ingest --tool all --since 48
 
 ### Step 3: Configure Local Pricing Overrides *(Optional)*
 
-Create `.cns-local/pricing.json` (`0600`) for per-repo pricing or `~/.cns/pricing.json` (`0600`) for user-global defaults, specifying `"api"`, `"subscription"`, or `"local"` billing modes:
+Because SwarmCNS runs 100% offline with zero network calls, the FinOps Leaderboard converts token counts into estimated USD using a built-in starter table (`DEFAULT_PRICING_FALLBACK`, badged **`Fallback`**). You **do not** need to create a pricing file unless you want exact negotiated API invoice rates:
+
+- **Using an IDE or flat-rate subscription plan (Google AI Ultra, Claude Pro/Max, Codex)?** Switch the FinOps Leaderboard dropdown from **`API (USD)`** to **`Subscription (Quota)`** (or set `finops.billing_mode: subscription` in Settings / `cns_repo_config.yaml`). No `pricing.json` file is needed.
+- **Want exact or negotiated API billing rates?** Create `.cns-local/pricing.json` (`0600`) for per-repo pricing or `~/.cns/pricing.json` (`0600`) for user-global defaults across all your repos, specifying `"api"`, `"subscription"`, or `"local"` billing modes:
 
 ```json
 {

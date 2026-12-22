@@ -10048,6 +10048,133 @@ dialog.rewind-dialog {
   unicode-bidi: isolate;
 }
 
+.inline-help-link {
+  color: var(--accent, #6366f1);
+  text-decoration: underline;
+  font-weight: 500;
+}
+
+.btn.is-busy {
+  opacity: 0.65;
+  cursor: wait;
+  pointer-events: none;
+}
+
+.finops-advisory-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.pricing-help-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.pricing-help-card {
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt, rgba(127, 127, 127, 0.08));
+}
+
+.pricing-help-card p {
+  margin: 6px 0 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.pricing-help-pre {
+  margin: 10px 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--bg, #0d1117);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  overflow-x: auto;
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
+.pricing-help-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.next-batch-pill-btn {
+  cursor: pointer;
+  border: 1px solid var(--border);
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.next-batch-pill-btn:hover,
+.next-batch-pill-btn.is-active {
+  border-color: var(--accent, #6366f1);
+  background: color-mix(in srgb, var(--accent, #6366f1) 18%, transparent);
+}
+
+.next-batch-details {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.next-batch-subtitle {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.next-batch-items-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.next-batch-item-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt, rgba(127, 127, 127, 0.06));
+  font-size: 12.5px;
+}
+
+.next-batch-item-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.recall-hit-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.recall-hit-title.is-clickable {
+  cursor: pointer;
+}
+
+.recall-hit-title.is-clickable:hover {
+  text-decoration: underline;
+}
+
 
 
 

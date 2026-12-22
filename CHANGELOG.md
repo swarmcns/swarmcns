@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.7.2 — 2026-12-21
+
+### Fixed
+- **Completed Auto-Sentinel Sweep & Instant Sentinel Controls (`framework/cns_sentinel.py`, `framework/cns_gc.py`, `framework/epic.py`, `framework/cns_site.py`, `framework/site_assets/app.js`):** Added `sweep_completed_auto_sentinels()` (wired into `cns gc --shipped --apply`, `cns housekeep`, `cns sentinel sweep`, and Dashboard **Clear Completed**) so stale `origin: "auto"` sentinels for completed epics are automatically cleared while preserving manual `origin: "explicit"` overnight-chaining sentinels untouched. Stopped blocking `POST /api/sentinels` on a full snapshot rebuild (now returns viewer-filtered `list_sentinels()` in `<10ms`) and added immediate disabled/busy button feedback on `Clear` and `Set` actions.
+- **Kanban Reprioritize Guardrails & Confirmation Modal (`framework/cns_control.py`, `framework/site_assets/app.js`, `framework/site_assets/index.html`):** Blocked reprioritizing finished/archived epics (`409 epic_closed`) and terminal `done`/`dropped`/`moved` cards (`409 card_terminal_status`) on both backend and UI with clear warning toasts instead of silent non-response; added a dismissible first-drag confirmation modal explaining exact `priority:` front-matter and `cns ready` behavior (respecting `depends_on`) with a persisted *"Don't warn me about this again"* checkbox.
+- **Overview Next Batch Queue Parity & Interactive Inspection (`framework/cns_site.py`, `framework/site_assets/app.js`):** Included the missing `draft_blocked` count pill (fixing the total mismatch) and compact viewer-filtered items across all 5 buckets in `next_batch_summary`; made every bucket pill and an **Inspect Queue** toggle expand an interactive item list with direct **Open Card**, **Open Epic**, and **Open Board** actions.
+
+### Changed
+- **Renamed Topbar `Recall` → `Memory` & Dashboard-Wide `Open Card` Click-Through (`framework/site_assets/index.html`, `framework/site_assets/app.js`, `framework/site_assets/i18n/*.json`):** Renamed `Recall` to **Memory** (`SwarmCNS Memory`) with plain-English copy and a **Memory Guide ↗** link; added explicit **Open Card** / **Open Spec** / **Open Decision** buttons across Memory search results, Overview & Audit **Owner Inbox**, **Wake Triggers**, **Sentinels**, and **Next Batch**.
+- **FinOps Fallback Pricing Inline Help & Handbook Link (`framework/site_assets/index.html`, `framework/site_assets/app.js`, `docs/handbooks/TERMINAL_CONTROL_ROOM_AND_FINOPS_HANDBOOK.md`):** Added an offline **How pricing works** modal (explaining built-in fallback estimates, switching to **Subscription (Quota)** mode, and a copyable `~/.cns/pricing.json` / `.cns-local/pricing.json` template) plus a direct **FinOps Handbook ↗** link inside the fallback pricing banner across all 14 Dashboard locales (`2,838` keys × `14`).
+
 ## 2.7.1 — 2026-12-21
 
 ### Fixed

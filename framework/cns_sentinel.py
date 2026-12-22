@@ -831,6 +831,130 @@ def clear_sentinel(
     }
 
 
+_TERMINAL_EPIC_STATUSES: frozenset[str] = frozenset({
+    "complete",
+    "completed",
+    "archived",
+    "superseded",
+    "dropped",
+    "retired",
+})
+
+
+def _read_yaml_frontmatter_file(md_path: Path) -> dict[str, Any]:
+    if not md_path.is_file() or md_path.is_symlink():
+        return {}
+    try:
+        return _split_frontmatter_yaml(md_path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return {}
+
+
+def _collect_completed_epic_ids(repo_root: Path) -> set[str]:
+    """Return upper-cased epic IDs/folder names whose EPIC.md status is terminal (complete/archived/...)."""
+    import os
+
+    completed: set[str] = set()
+    skip_dirs = {".git", "node_modules", ".venv", "venv", "__pycache__", "examples", "archive", "archives", "evidence"}
+    roots_to_scan = [repo_root / name for name in ("specs", "epics", "internal", ".cns-local", ".eos-local")]
+    try:
+        for child in repo_root.iterdir():
+            if child.name.startswith("EPIC_") and child.is_dir() and not child.is_symlink():
+                roots_to_scan.append(child)
+    except OSError:
+        pass
+
+    seen: set[Path] = set()
+    for base in roots_to_scan:
+        if not base.is_dir() or base.is_symlink():
+            continue
+        for dirpath, dirnames, _ in os.walk(base, followlinks=False):
+            cur = Path(dirpath)
+            if cur.is_symlink():
+                dirnames[:] = []
+                continue
+            dirnames[:] = [d for d in dirnames if d not in skip_dirs and d not in ("_cns", "_eos")]
+            if not ((cur / "_cns").is_dir() or (cur / "_eos").is_dir()):
+                continue
+            resolved = cur.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            meta_dir = cns_config.resolve_epic_meta_dir(cur) if cns_config is not None else (
+                cur / "_cns" if (cur / "_cns").is_dir() else cur / "_eos"
+            )
+            meta = _read_yaml_frontmatter_file(meta_dir / "EPIC.md")
+            st = str(meta.get("status") or "").strip().lower()
+            if st in _TERMINAL_EPIC_STATUSES:
+                eid = str(meta.get("id") or cur.name).strip()
+                if eid:
+                    completed.add(eid.upper())
+                completed.add(cur.name.upper())
+    return completed
+
+
+def sweep_completed_auto_sentinels(
+    repo_root: Path | str,
+    *,
+    dry_run: bool = False,
+    viewer: Any = None,
+    completed_epic_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Clear ``origin == 'auto'`` sentinels whose owning epic is complete/terminal.
+
+    Explicitly preserves all manual ``origin == 'explicit'`` overnight-chaining sentinels
+    untouched so user-created chaining gates are never cleared automatically.
+    """
+    root = cns_board.resolve_primary_repo_root(repo_root)
+    done_ids = {str(x).strip().upper() for x in (completed_epic_ids or set()) if str(x).strip()}
+    done_ids |= _collect_completed_epic_ids(root)
+
+    sentinels = list_sentinels(root, viewer=viewer)
+    cleared: list[dict[str, Any]] = []
+    kept = 0
+
+    for rec in sentinels:
+        origin = str(rec.get("origin") or ORIGIN_EXPLICIT).strip().lower()
+        if origin != ORIGIN_AUTO:
+            kept += 1
+            continue
+        slug = str(rec.get("slug") or "").strip()
+        ep_candidates: set[str] = set()
+        if slug:
+            ep_candidates.add(slug.upper())
+        for raw_ep in rec.get("completed_epics") or []:
+            s_ep = str(raw_ep).strip()
+            if s_ep:
+                ep_candidates.add(s_ep.upper())
+        matched = sorted(ep_candidates & done_ids)
+        if not matched:
+            kept += 1
+            continue
+        rec_scope = rec.get("scope_id")
+        if not dry_run:
+            clear_sentinel(
+                root,
+                slug,
+                scope_id=str(rec_scope).strip() if rec_scope else None,
+                viewer=viewer,
+            )
+        cleared.append({
+            "slug": slug,
+            "origin": origin,
+            "status": str(rec.get("status") or ""),
+            "matched_epics": matched,
+            "action": "would_clear" if dry_run else "cleared",
+        })
+
+    return {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "cleared_count": len(cleared),
+        "cleared": cleared,
+        "kept_count": kept,
+    }
+
+
 def format_sentinel_check(res: dict[str, Any]) -> str:
     st = res["status"]
     slug = res["slug"]
@@ -890,15 +1014,10 @@ def _scan_epic_card_progress(repo_root: Path, epic_path: Path) -> tuple[str, int
     else:
         cns_dir = epic_path / "_cns" if (epic_path / "_cns").is_dir() else epic_path / "_eos"
     epic_id = epic_path.name
-    epic_md = cns_dir / "EPIC.md"
-    if epic_md.is_file() and not epic_md.is_symlink():
-        try:
-            emeta = _split_frontmatter_yaml(epic_md.read_text(encoding="utf-8"))
-            cand_id = str(emeta.get("id") or "").strip()
-            if cand_id:
-                epic_id = cand_id
-        except OSError:
-            pass
+    emeta = _read_yaml_frontmatter_file(cns_dir / "EPIC.md")
+    cand_id = str(emeta.get("id") or "").strip()
+    if cand_id:
+        epic_id = cand_id
 
     ledger_stages = {"PAP", "CRM", "IDE", "WCH", "NOT", "D"}
     if cns_config is not None:
@@ -918,12 +1037,7 @@ def _scan_epic_card_progress(repo_root: Path, epic_path: Path) -> tuple[str, int
     work_dir = cns_dir / "work"
     if work_dir.is_dir() and not work_dir.is_symlink():
         for md_file in sorted(work_dir.glob("*.md")):
-            if md_file.is_symlink() or not md_file.is_file():
-                continue
-            try:
-                meta = _split_frontmatter_yaml(md_file.read_text(encoding="utf-8"))
-            except OSError:
-                continue
+            meta = _read_yaml_frontmatter_file(md_file)
             if not meta:
                 continue
             if meta.get("archived") is True or meta.get("trashed") is True:

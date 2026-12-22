@@ -1065,6 +1065,24 @@ def run_shipped_gc(
         cp_status = "skipped_non_posix_mount" if is_non_posix else _checkpoint_epic_dir(ep_dir, em)
         checkpointed_epics.append({"epic_id": eid, "status": cp_status})
 
+    # 4. Sweep stale origin="auto" sentinels whose owning epic is complete/terminal
+    swept_sentinels: list[dict[str, Any]] = []
+    if not is_non_posix:
+        try:
+            try:
+                import cns_sentinel as _cns_sn  # type: ignore[import-not-found]
+            except ImportError:  # pragma: no cover
+                from . import cns_sentinel as _cns_sn  # type: ignore[no-redef]
+            sw_res = _cns_sn.sweep_completed_auto_sentinels(
+                root,
+                dry_run=False,
+                viewer=eff_viewer,
+                completed_epic_ids=set(touched_epics.keys()),
+            )
+            swept_sentinels = list(sw_res.get("cleared") or [])
+        except Exception:  # noqa: BLE001
+            swept_sentinels = []
+
     final_scan = scan_shipped_drift(
         root,
         include_private=include_private,
@@ -1079,6 +1097,7 @@ def run_shipped_gc(
         "applied_count": len(applied),
         "applied": applied,
         "checkpointed_epics": checkpointed_epics,
+        "swept_sentinels": swept_sentinels,
         "deleted_files": [],
     }
 
@@ -1105,6 +1124,11 @@ def format_gc_report(report: dict[str, Any]) -> str:
             )
     if report.get("checkpointed_epics"):
         lines.append("Checkpointed epics: " + ", ".join(f"{e['epic_id']} ({e['status']})" for e in report["checkpointed_epics"]))
+    if report.get("swept_sentinels"):
+        lines.append(
+            f"Swept {len(report['swept_sentinels'])} completed auto-sentinel(s): "
+            + ", ".join(str(s.get("slug") or "?") for s in report["swept_sentinels"])
+        )
 
     remaining = report.get("items") or []
     if not remaining:

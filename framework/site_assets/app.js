@@ -14125,6 +14125,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     </div>`;
 
     const sentinelsList = Array.isArray(SNAP.sentinels) ? SNAP.sentinels : [];
+    const hasAutoSentinels = sentinelsList.some((sn) => isPassiveAutoSentinel(sn));
     const sentinelsSectionHtml = sentinelsList.length
       ? `<div class="panel" style="margin-bottom:16px" data-collapse-key="board:sentinels">
           <div class="pane-header-bar">
@@ -14132,7 +14133,10 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
               <span>${esc(t("board.sentinels"))}</span>
               <span class="pill">${sentinelsList.length}</span>
             </h2>
-            ${RUNTIME.sentinels_api ? `<button type="button" class="btn btn-sm" id="refreshSentinelsBtn" style="margin-left:auto">↻ ${esc(t("common.refresh"))}</button>` : ""}
+            <div style="margin-left:auto;display:flex;gap:6px;align-items:center">
+              ${RUNTIME.writable && RUNTIME.sentinels_api && hasAutoSentinels ? `<button type="button" class="btn btn-sm" id="sweepCompletedSentinelsBtn">${esc(t("board.clear_completed_sentinels"))}</button>` : ""}
+              ${RUNTIME.sentinels_api ? `<button type="button" class="btn btn-sm" id="refreshSentinelsBtn">↻ ${esc(t("common.refresh"))}</button>` : ""}
+            </div>
           </div>
           <div class="sentinel-grid">
             ${sentinelsList
@@ -14140,7 +14144,10 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
                 const st = String(sn.status || "PENDING").toUpperCase();
                 const stLow = st.toLowerCase();
                 const shortSha = sn.head_sha ? String(sn.head_sha).slice(0, 12) : "";
-                const epicsTxt = Array.isArray(sn.completed_epics) && sn.completed_epics.length ? sn.completed_epics.join(", ") : "";
+                const epicIdsList = Array.isArray(sn.completed_epics) ? sn.completed_epics.filter(Boolean) : [];
+                const epicsHtml = epicIdsList.length
+                  ? `<div style="font-size:11.5px;color:var(--text-secondary);display:flex;gap:4px;align-items:center;flex-wrap:wrap">${esc(t("tabs.epics"))}: ${epicIdsList.map((epId) => `<button type="button" class="btn btn-sm" data-jump-epic="${esc(epId)}">${esc(epId)}</button>`).join(" ")}</div>`
+                  : "";
                 return `<div class="sentinel-card is-${esc(stLow)}">
                   <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">
                     <strong style="font-size:13.5px">${esc(sn.slug || "sentinel")}</strong>
@@ -14152,7 +14159,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
                     ${shortSha ? `<span class="pill pill-mono" title="${esc(sn.head_sha)}">HEAD ${esc(shortSha)}</span>` : ""}
                     ${sn.by_agent ? `<span class="pill">${esc(t("board.by_prefix"))} ${esc(sn.by_agent)}</span>` : ""}
                   </div>
-                  ${epicsTxt ? `<div style="font-size:11.5px;color:var(--text-secondary)">${esc(t("tabs.epics"))}: <code>${esc(epicsTxt)}</code></div>` : ""}
+                  ${epicsHtml}
                   ${sn.error_summary ? `<div style="font-size:12px;color:var(--danger)"><strong>${esc(t("board.error_prefix"))}</strong> ${esc(sn.error_summary)}</div>` : ""}
                   ${sn.notes ? `<div style="font-size:12px;color:var(--text-secondary)">${esc(sn.notes)}</div>` : ""}
                   ${sn.updated_at_utc ? `<div style="font-size:11px;color:var(--text-muted)">${esc(t("board.updated_prefix"))} ${esc(sn.updated_at_utc)}</div>` : ""}
@@ -14554,11 +14561,23 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       });
     }
 
-    const postSentinelAction = async (payload, okMsg) => {
+    const postSentinelAction = async (payload, okMsg, triggerBtn, busyLabel) => {
+      if (triggerBtn && triggerBtn.disabled) return;
+      const prevText = triggerBtn ? triggerBtn.textContent : "";
+      if (triggerBtn) {
+        triggerBtn.disabled = true;
+        triggerBtn.classList.add("is-busy");
+        if (busyLabel) triggerBtn.textContent = busyLabel;
+      }
       try {
         const { res, data } = await apiPostJson(RUNTIME.sentinels_api, payload);
         if (!res.ok) {
           showToast(data.message || data.error || t("board.sentinel_update_failed"), "error");
+          if (triggerBtn) {
+            triggerBtn.disabled = false;
+            triggerBtn.classList.remove("is-busy");
+            triggerBtn.textContent = prevText;
+          }
           return;
         }
         if (Array.isArray(data.sentinels)) {
@@ -14567,18 +14586,41 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
           await refreshSnapshot(true);
         }
         renderBoard();
-        showToast(okMsg, "ok");
+        const finalMsg = typeof okMsg === "function" ? okMsg(data) : okMsg;
+        showToast(finalMsg, "ok");
       } catch (err) {
+        if (triggerBtn) {
+          triggerBtn.disabled = false;
+          triggerBtn.classList.remove("is-busy");
+          triggerBtn.textContent = prevText;
+        }
         showToast(t("board.sentinels_unreachable"), "error");
       }
     };
+
+    const sweepBtn = el.querySelector("#sweepCompletedSentinelsBtn");
+    if (sweepBtn) {
+      sweepBtn.addEventListener("click", () => {
+        postSentinelAction(
+          { action: "sweep_completed" },
+          (data) => {
+            const cnt = Number((data && data.result && data.result.cleared_count) || 0);
+            return cnt > 0 ? t("board.sentinels_swept", { count: cnt }) : t("board.sentinels_swept_none");
+          },
+          sweepBtn,
+          t("board.clearing_sentinel")
+        );
+      });
+    }
 
     el.querySelectorAll("[data-sentinel-set-ready]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const slug = btn.dataset.sentinelSetReady;
         postSentinelAction(
           { action: "set", slug, status: "READY", ci_verified_green: true, by_agent: getLocalHandle() },
-          t("board.sentinel_marked_ready", { slug })
+          t("board.sentinel_marked_ready", { slug }),
+          btn,
+          t("board.updating_sentinel")
         );
       });
     });
@@ -14591,7 +14633,9 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         const cleanReason = reason.trim() || t("board.sentinel_blocked_default");
         postSentinelAction(
           { action: "set", slug, status: "BLOCKED", error_summary: cleanReason, by_agent: getLocalHandle() },
-          t("board.sentinel_marked_blocked", { slug })
+          t("board.sentinel_marked_blocked", { slug }),
+          btn,
+          t("board.updating_sentinel")
         );
       });
     });
@@ -14599,7 +14643,12 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     el.querySelectorAll("[data-sentinel-clear]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const slug = btn.dataset.sentinelClear;
-        postSentinelAction({ action: "clear", slug }, t("board.sentinel_cleared", { slug }));
+        postSentinelAction(
+          { action: "clear", slug },
+          t("board.sentinel_cleared", { slug }),
+          btn,
+          t("board.clearing_sentinel")
+        );
       });
     });
 
@@ -15371,21 +15420,74 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     const intake = Number(nb.intake != null ? nb.intake : (nb.intake_count || 0)) || 0;
     const followons = Number(nb.followons != null ? nb.followons : (nb.followons_count || 0)) || 0;
     const closeouts = Number(nb.closeouts != null ? nb.closeouts : (nb.closeouts_count || 0)) || 0;
+    const draftBlocked = Number(nb.draft_blocked != null ? nb.draft_blocked : (nb.draft_blocked_count || 0)) || 0;
     const ready = Number(nb.ready != null ? nb.ready : (nb.ready_count || 0)) || 0;
+    const activeBucket = state.nextBatchExpandedBucket || "";
+    const isExpanded = Boolean(state.nextBatchExpanded);
+    const nbItems = nb.items && typeof nb.items === "object" ? nb.items : {};
+
+    const bucketOrder = ["intake", "followons", "closeouts", "draft_blocked", "ready"];
+    const bucketToShow = activeBucket && bucketOrder.includes(activeBucket) ? [activeBucket] : bucketOrder;
+    const visibleItems = [];
+    bucketToShow.forEach((bk) => {
+      const arr = Array.isArray(nbItems[bk]) ? nbItems[bk] : [];
+      arr.forEach((entry) => visibleItems.push({ ...entry, _bucket: bk }));
+    });
+
+    const detailsHtml = isExpanded
+      ? `<div id="overviewNextBatchDetails" class="next-batch-details">
+          <div class="next-batch-subtitle">${esc(t("next_batch.subtitle"))}</div>
+          <div class="next-batch-items-list">
+            ${
+              visibleItems.length
+                ? visibleItems
+                    .slice(0, 40)
+                    .map((entry) => {
+                      const uid = entry.uid || (entry.epic && entry.id ? `${entry.epic}/${entry.id}` : "");
+                      const matchedCard = uid && itemByUid(uid) ? uid : findItemUidByCardRef(entry.epic || "", entry.id || "");
+                      const actionBtn = matchedCard
+                        ? `<button type="button" class="btn btn-sm" data-open-item="${esc(matchedCard)}">${esc(t("recall.open_card"))}</button>`
+                        : entry.kind === "epic" && (entry.epic || entry.id)
+                        ? `<button type="button" class="btn btn-sm" data-jump-epic="${esc(entry.epic || entry.id)}">${esc(t("next_batch.open_epic"))}</button>`
+                        : entry.kind === "followon"
+                        ? `<button type="button" class="btn btn-sm" data-nav-tab="board">${esc(t("next_batch.open_board"))}</button>`
+                        : "";
+                      return `<div class="next-batch-item-row">
+                        <div class="next-batch-item-main">
+                          ${entry.id ? `<span class="pill pill-mono">${esc(entry.id)}</span>` : ""}
+                          ${entry.epic ? `<span class="pill pill-mono">${esc(entry.epic)}</span>` : ""}
+                          ${entry.status ? `<span class="pill">${esc(entry.status)}</span>` : ""}
+                          <span>${esc(entry.title || entry.id || "")}</span>
+                        </div>
+                        ${actionBtn}
+                      </div>`;
+                    })
+                    .join("")
+                : `<div class="empty-state">${esc(t("next_batch.empty_bucket"))}</div>`
+            }
+          </div>
+        </div>`
+      : "";
+
     return `
       <div id="overviewNextBatchStrip" class="next-batch-strip" role="region" aria-label="${esc(t("next_batch.strip_aria"))}">
-        <div class="next-batch-strip-left">
-          <span class="pill whats-new-badge">${esc(t("next_batch.badge"))}</span>
-          <strong>${esc(t("next_batch.total_actionable", { count: total }))}</strong>
-          <span class="pill" data-nb-bucket="intake">${esc(t("next_batch.count_intake", { count: intake }))}</span>
-          <span class="pill" data-nb-bucket="followons">${esc(t("next_batch.count_followons", { count: followons }))}</span>
-          <span class="pill" data-nb-bucket="closeouts">${esc(t("next_batch.count_closeouts", { count: closeouts }))}</span>
-          <span class="pill pill-ready" data-nb-bucket="ready">${esc(t("next_batch.count_ready", { count: ready }))}</span>
+        <div class="next-batch-strip-row" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;width:100%">
+          <div class="next-batch-strip-left">
+            <span class="pill whats-new-badge">${esc(t("next_batch.badge"))}</span>
+            <strong>${esc(t("next_batch.total_actionable", { count: total }))}</strong>
+            <button type="button" class="pill next-batch-pill-btn ${isExpanded && activeBucket === "intake" ? "is-active" : ""}" data-nb-toggle="intake" data-nb-bucket="intake">${esc(t("next_batch.count_intake", { count: intake }))}</button>
+            <button type="button" class="pill next-batch-pill-btn ${isExpanded && activeBucket === "followons" ? "is-active" : ""}" data-nb-toggle="followons" data-nb-bucket="followons">${esc(t("next_batch.count_followons", { count: followons }))}</button>
+            <button type="button" class="pill next-batch-pill-btn ${isExpanded && activeBucket === "closeouts" ? "is-active" : ""}" data-nb-toggle="closeouts" data-nb-bucket="closeouts">${esc(t("next_batch.count_closeouts", { count: closeouts }))}</button>
+            ${draftBlocked > 0 ? `<button type="button" class="pill next-batch-pill-btn ${isExpanded && activeBucket === "draft_blocked" ? "is-active" : ""}" data-nb-toggle="draft_blocked" data-nb-bucket="draft_blocked">${esc(t("next_batch.count_draft_blocked", { count: draftBlocked }))}</button>` : ""}
+            <button type="button" class="pill pill-ready next-batch-pill-btn ${isExpanded && activeBucket === "ready" ? "is-active" : ""}" data-nb-toggle="ready" data-nb-bucket="ready">${esc(t("next_batch.count_ready", { count: ready }))}</button>
+          </div>
+          <div class="next-batch-strip-right">
+            <button type="button" class="btn btn-sm" data-nb-toggle="all">${esc(isExpanded ? t("next_batch.hide_queue") : t("next_batch.inspect_queue"))}</button>
+            <span class="next-batch-cli-hint">${esc(t("next_batch.cli_hint_prefix"))} <code class="banner-cmd-code" dir="ltr">cns next</code></span>
+            <button type="button" class="btn btn-sm" data-copy-text="cns next">${esc(t("next_batch.copy_cmd"))}</button>
+          </div>
         </div>
-        <div class="next-batch-strip-right">
-          <span class="next-batch-cli-hint">${esc(t("next_batch.cli_hint_prefix"))} <code class="banner-cmd-code" dir="ltr">cns next</code></span>
-          <button type="button" class="btn btn-sm" data-copy-text="cns next">${esc(t("next_batch.copy_cmd"))}</button>
-        </div>
+        ${detailsHtml}
       </div>
     `;
   }
@@ -15794,13 +15896,19 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
                 ${pendingInbox
                   .slice(0, 8)
                   .map(
-                    (e) => `<div class="list-row" data-open-owner-inbox="${esc(e.epic_id)}|${esc(e.id)}" title="${esc(t("overview.open_directive_title"))}">
+                    (e) => {
+                      const linkedCard = e.card ? itemByUid(`${e.epic_id}/${e.card}`) : null;
+                      return `<div class="list-row" data-open-owner-inbox="${esc(e.epic_id)}|${esc(e.id)}" title="${esc(t("overview.open_directive_title"))}">
                       <div>
                         <div class="list-row-title"><span class="pill pill-mono">${esc(e.id)}</span> <span class="pill">${esc(e.kind)}</span> ${esc(e.epic_id)}${e.card ? "/" + esc(e.card) : ""}</div>
                         <div class="list-row-meta">${esc(e.message)} · ${esc(e.created)}</div>
                       </div>
-                      ${RUNTIME.writable ? `<button type="button" class="btn btn-sm" data-ack-inbox="${esc(e.epic_id)}|${esc(e.id)}">${esc(t("overview.ack_btn"))}</button>` : `<span class="pill pill-held">${esc(t("status.pending"))}</span>`}
-                    </div>`
+                      <span class="wake-triage-actions">
+                        ${linkedCard ? `<button type="button" class="btn btn-sm" data-open-item="${esc(linkedCard.uid)}">${esc(t("recall.open_card"))}</button>` : ""}
+                        ${RUNTIME.writable ? `<button type="button" class="btn btn-sm" data-ack-inbox="${esc(e.epic_id)}|${esc(e.id)}">${esc(t("overview.ack_btn"))}</button>` : `<span class="pill pill-held">${esc(t("status.pending"))}</span>`}
+                      </span>
+                    </div>`;
+                    }
                   )
                   .join("")}
               </div>
@@ -16049,11 +16157,30 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     if (it.claimed) cardClasses.push("is-claimed");
     else if (it.hold) cardClasses.push("is-held");
     if (it.is_bug) cardClasses.push("is-bug");
-    const isDraggableCard = RUNTIME.writable && it.item_kind === "card" && (it.claimed || ["todo", "deferred", "blocked"].includes(it.status));
+    const TERMINAL_EPIC_STATUSES = ["complete", "completed", "archived", "superseded", "dropped", "retired"];
+    const TERMINAL_CARD_STATUSES = ["done", "dropped", "moved"];
+    const owningEpic = (SNAP.epics || []).find((e) => e.id === it.epic_id) || null;
+    const epicStatusLow = String((owningEpic && owningEpic.status) || "").trim().toLowerCase();
+    const isClosedEpic = TERMINAL_EPIC_STATUSES.includes(epicStatusLow);
+    const cardStatusLow = String(it.status || "").trim().toLowerCase();
+    const isTerminalCard = TERMINAL_CARD_STATUSES.includes(cardStatusLow);
+    const isDraggableCard = RUNTIME.writable && it.item_kind === "card" && (it.claimed || ["todo", "deferred", "blocked"].includes(cardStatusLow) || isTerminalCard);
     const canDrag = !disablePriorityDrag && isDraggableCard;
-    const dragDisabledHint = disablePriorityDrag && RUNTIME.writable && it.item_kind === "card"
-      ? t("kanban.drag_disabled_virtual")
+    const dragDisabledReason = disablePriorityDrag
+      ? "virtual"
+      : isClosedEpic
+      ? "epic_closed"
+      : isTerminalCard
+      ? "card_done"
       : "";
+    const dragDisabledHint =
+      dragDisabledReason === "virtual" && RUNTIME.writable && it.item_kind === "card"
+        ? t("kanban.drag_disabled_virtual")
+        : dragDisabledReason === "epic_closed" && RUNTIME.writable && it.item_kind === "card"
+        ? t("kanban.drag_epic_closed", { epic: it.epic_id || "", status: epicStatusLow || "complete" })
+        : dragDisabledReason === "card_done" && RUNTIME.writable && it.item_kind === "card"
+        ? t("kanban.drag_card_done", { id: it.id || "", status: cardStatusLow || "done" })
+        : "";
     const cardUid = it.uid || `${it.epic_id || ""}/${it.id || ""}`;
     const hasPriorityTie = Boolean(priorityTieSet && priorityTieSet.has(cardUid));
     const commentCount = Number(it.comment_count != null ? it.comment_count : (it.comments || []).length) || 0;
@@ -16087,6 +16214,9 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       data-card-id="${esc(it.id)}"
       data-card-claimed="${it.claimed ? "1" : "0"}"
       data-card-claimed-by="${esc(it.claimed_by || "")}"
+      data-card-status="${esc(cardStatusLow)}"
+      data-epic-status="${esc(epicStatusLow)}"
+      ${dragDisabledReason ? `data-drag-blocked-reason="${esc(dragDisabledReason)}"` : ""}
       ${dragDisabledHint ? `data-drag-disabled="1" title="${esc(dragDisabledHint)}"` : ""}
       ${canDrag ? 'draggable="true"' : ""}>
       <div class="k-card-top">
@@ -16191,9 +16321,70 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     let draggedUid = null;
     let draggedEpic = null;
 
+    function confirmReprioritizeIfNeeded(epicId, cardId) {
+      try {
+        if (localStorage.getItem("cns_skip_reprioritize_confirm") === "1") {
+          return Promise.resolve(true);
+        }
+      } catch (_err) {}
+      const dlg = _HAS_DOCUMENT ? document.getElementById("reprioritizeConfirmDialog") : null;
+      if (!dlg || typeof dlg.showModal !== "function") {
+        return Promise.resolve(true);
+      }
+      const titleEl = document.getElementById("reprioritizeConfirmTitle");
+      const bodyEl = document.getElementById("reprioritizeConfirmBody");
+      const chkEl = document.getElementById("reprioritizeDontWarnChk");
+      const cancelBtn = document.getElementById("reprioritizeCancelBtn");
+      const okBtn = document.getElementById("reprioritizeConfirmBtn");
+      if (titleEl) titleEl.textContent = t("kanban.reprioritize_confirm_title", { id: cardId });
+      if (bodyEl) bodyEl.textContent = t("kanban.reprioritize_confirm_body", { id: cardId, epic: epicId });
+      if (chkEl) chkEl.checked = false;
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = (accepted) => {
+          if (settled) return;
+          settled = true;
+          if (accepted && chkEl && chkEl.checked) {
+            try { localStorage.setItem("cns_skip_reprioritize_confirm", "1"); } catch (_err) {}
+          }
+          if (dlg.open) dlg.close();
+          resolve(accepted);
+        };
+        const onCancel = () => finish(false);
+        const onOk = () => finish(true);
+        if (cancelBtn) cancelBtn.onclick = onCancel;
+        if (okBtn) okBtn.onclick = onOk;
+        dlg.addEventListener("close", () => finish(false), { once: true });
+        dlg.showModal();
+      });
+    }
+
     board.addEventListener("dragstart", (ev) => {
       const cardEl = ev.target.closest(".k-card[draggable='true']");
       if (!cardEl) return;
+      const blockedReason = cardEl.dataset.dragBlockedReason || "";
+      if (blockedReason === "epic_closed") {
+        ev.preventDefault();
+        showToast(
+          t("kanban.drag_epic_closed", {
+            epic: cardEl.dataset.cardEpic || "",
+            status: cardEl.dataset.epicStatus || "complete",
+          }),
+          "warn"
+        );
+        return;
+      }
+      if (blockedReason === "card_done") {
+        ev.preventDefault();
+        showToast(
+          t("kanban.drag_card_done", {
+            id: cardEl.dataset.cardId || "",
+            status: cardEl.dataset.cardStatus || "done",
+          }),
+          "warn"
+        );
+        return;
+      }
       if (cardEl.dataset.dragDisabled === "1" || (cardEl.closest && cardEl.closest('[data-virtual-col="1"]'))) {
         ev.preventDefault();
         showToast(t("kanban.drag_disabled_virtual"), "warn");
@@ -16230,6 +16421,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       const cardEl = ev.target.closest(".k-card");
       if (!cardEl || !draggedUid || cardEl.dataset.cardUid === draggedUid) return;
       if (cardEl.dataset.cardEpic !== draggedEpic) return;
+      if (cardEl.dataset.dragBlockedReason === "epic_closed" || cardEl.dataset.dragBlockedReason === "card_done") return;
       ev.preventDefault();
       cardEl.classList.add("drag-over");
     });
@@ -16250,23 +16442,46 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         showToast(t("kanban.drag_same_epic_only"), "warn");
         return;
       }
+      if (cardEl.dataset.dragBlockedReason === "epic_closed") {
+        showToast(
+          t("kanban.drag_epic_closed", {
+            epic: cardEl.dataset.cardEpic || "",
+            status: cardEl.dataset.epicStatus || "complete",
+          }),
+          "warn"
+        );
+        return;
+      }
+      if (cardEl.dataset.dragBlockedReason === "card_done") {
+        showToast(
+          t("kanban.drag_card_done", {
+            id: cardEl.dataset.cardId || "",
+            status: cardEl.dataset.cardStatus || "done",
+          }),
+          "warn"
+        );
+        return;
+      }
       const colBody = cardEl.closest(".kanban-col-body");
       if (!colBody) return;
       const epicCards = Array.from(colBody.querySelectorAll(`.k-card[data-card-epic="${CSS.escape(draggedEpic)}"]`))
-        .filter((el) => el.dataset.cardClaimed !== "1");
+        .filter((el) => el.dataset.cardClaimed !== "1" && !["done", "dropped", "moved"].includes(el.dataset.cardStatus || ""));
       const ids = epicCards.map((el) => el.dataset.cardId);
       const fromId = draggedUid.split("/").pop();
       const toId = cardEl.dataset.cardId;
       const fromIdx = ids.indexOf(fromId);
       const toIdx = ids.indexOf(toId);
       if (fromIdx === -1 || toIdx === -1) return;
+      const targetEpicId = draggedEpic;
+      const confirmed = await confirmReprioritizeIfNeeded(targetEpicId, fromId);
+      if (!confirmed) return;
       ids.splice(fromIdx, 1);
       ids.splice(toIdx, 0, fromId);
       await reorderCardsRequest({
-        epic_id: draggedEpic,
+        epic_id: targetEpicId,
         dragged_card_id: fromId,
         ordered_card_ids: ids,
-        expected_queue_rev: getExpectedQueueRev(draggedEpic),
+        expected_queue_rev: getExpectedQueueRev(targetEpicId),
       });
     });
   }
@@ -19401,6 +19616,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
                         <div class="list-row-meta">${esc(e.message)} · ${esc(e.created)}${e.acked_by ? " · " + esc(t("audit.acked_by_prefix", { actor: e.acked_by })) : ""}</div>
                       </div>
                       <span class="wake-triage-actions">
+                        ${linkedCard ? `<button type="button" class="btn btn-sm" data-open-item="${esc(linkedCard.uid)}">${esc(t("recall.open_card"))}</button>` : ""}
                         ${showWakeBtn ? `<button type="button" class="btn btn-sm btn-ok" data-wake-card="${esc(linkedCard.uid)}" ${RUNTIME.writable && RUNTIME.card_wake_api ? "" : `disabled title="${esc(t("wake.readonly_hint"))}"`}>⚡ ${esc(t("wake.wake_to_todo_btn"))}</button><button type="button" class="btn btn-sm" data-snooze-card="${esc(linkedCard.uid)}" ${RUNTIME.writable && RUNTIME.card_snooze_api ? "" : `disabled title="${esc(t("wake.readonly_hint"))}"`}>⏳ ${esc(t("wake.snooze_7d_btn"))}</button>` : ""}
                         ${
                           RUNTIME.writable && e.status === "pending"
@@ -25718,6 +25934,41 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       }
       return;
     }
+    const nbToggleBtn = e.target.closest("[data-nb-toggle]");
+    if (nbToggleBtn) {
+      const bucket = nbToggleBtn.dataset.nbToggle || "all";
+      if (bucket === "all") {
+        state.nextBatchExpanded = !state.nextBatchExpanded;
+        if (!state.nextBatchExpanded) state.nextBatchExpandedBucket = "";
+        else state.nextBatchExpandedBucket = "";
+      } else if (state.nextBatchExpanded && state.nextBatchExpandedBucket === bucket) {
+        state.nextBatchExpanded = false;
+        state.nextBatchExpandedBucket = "";
+      } else {
+        state.nextBatchExpanded = true;
+        state.nextBatchExpandedBucket = bucket;
+      }
+      renderOverview();
+      return;
+    }
+    const navTabBtn = e.target.closest("[data-nav-tab]");
+    if (navTabBtn) {
+      setTab(navTabBtn.dataset.navTab);
+      return;
+    }
+    const openPricingHelpBtn = e.target.closest("[data-open-pricing-help]");
+    if (openPricingHelpBtn) {
+      const dlg = _HAS_DOCUMENT ? document.getElementById("pricingHelpDialog") : null;
+      if (dlg && typeof dlg.showModal === "function") {
+        const copyBtn = document.getElementById("pricingHelpCopyBtn");
+        const preEl = document.getElementById("pricingHelpSnippet");
+        if (copyBtn && preEl) {
+          copyBtn.setAttribute("data-copy-text", preEl.textContent || "");
+        }
+        dlg.showModal();
+      }
+      return;
+    }
     const openItemBtn = e.target.closest("[data-open-item]");
     if (openItemBtn) {
       state.activeInspectorForm = null;
@@ -27819,6 +28070,19 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
           )
         );
       }
+      const advActions = _makeSafeEl("div", "finops-advisory-actions");
+      const helpBtn = _makeSafeEl("button", "btn btn-sm", t("finops.pricing_help_btn"));
+      helpBtn.type = "button";
+      helpBtn.setAttribute("data-open-pricing-help", "1");
+      advActions.appendChild(helpBtn);
+      const hbLink = document.createElement("a");
+      hbLink.className = "btn btn-sm";
+      hbLink.href = "https://github.com/swarmcns/swarmcns/blob/main/docs/handbooks/TERMINAL_CONTROL_ROOM_AND_FINOPS_HANDBOOK.md#step-3-configure-local-pricing-overrides-optional";
+      hbLink.target = "_blank";
+      hbLink.rel = "noopener noreferrer";
+      hbLink.textContent = t("finops.pricing_handbook_link");
+      advActions.appendChild(hbLink);
+      adv.appendChild(advActions);
       hostEl.appendChild(adv);
     }
 
@@ -28778,6 +29042,10 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       row.appendChild(info);
 
       const actions = _makeSafeEl("div", "wake-triage-actions");
+      const openCardWakeBtn = _makeSafeEl("button", "btn btn-sm", t("recall.open_card"));
+      openCardWakeBtn.type = "button";
+      openCardWakeBtn.setAttribute("data-open-item", uid);
+      actions.appendChild(openCardWakeBtn);
       const canWrite = Boolean(RUNTIME.writable && RUNTIME.card_wake_api && RUNTIME.card_snooze_api);
       const wakeBtn = _makeSafeEl("button", "btn btn-sm btn-ok", `⚡ ${t("wake.wake_to_todo_btn")}`);
       wakeBtn.type = "button";
@@ -28963,14 +29231,11 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         const cid = String(h.card_id || h.doc_id || "");
         const eid = String(h.epic_id || "");
         const matchedUid = findItemUidByCardRef(eid, cid);
-        if (matchedUid) {
-          const openBtn = _makeSafeEl("button", "btn btn-sm", cid);
-          openBtn.type = "button";
-          openBtn.setAttribute("data-open-item", matchedUid);
-          leftMeta.appendChild(openBtn);
-        } else {
-          leftMeta.appendChild(_makeSafeEl("span", "pill pill-mono", cid));
-        }
+        const decCandidate = eid && cid ? `${eid}/${cid}` : cid;
+        const matchedDec = decisionByUid(decCandidate) ? decCandidate : "";
+        const isSpecHit = !matchedUid && !matchedDec && Boolean(eid);
+
+        leftMeta.appendChild(_makeSafeEl("span", "pill pill-mono", cid));
         if (eid) leftMeta.appendChild(_makeSafeEl("span", "pill pill-mono", eid));
         if (h.status) leftMeta.appendChild(_makeSafeEl("span", "pill", String(h.status)));
         rHead.appendChild(leftMeta);
@@ -28980,9 +29245,40 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
           rHead.appendChild(scorePill);
         }
         row.appendChild(rHead);
-        row.appendChild(_makeSafeEl("div", "recall-hit-title", String(h.title || cid)));
+        const titleEl = _makeSafeEl("div", "recall-hit-title", String(h.title || cid));
+        if (matchedUid) {
+          titleEl.classList.add("is-clickable");
+          titleEl.setAttribute("data-open-item", matchedUid);
+        } else if (matchedDec) {
+          titleEl.classList.add("is-clickable");
+          titleEl.setAttribute("data-open-decision", matchedDec);
+        } else if (isSpecHit) {
+          titleEl.classList.add("is-clickable");
+          titleEl.setAttribute("data-jump-epic", eid);
+        }
+        row.appendChild(titleEl);
         if (h.snippet && h.snippet !== h.title) {
           row.appendChild(_makeSafeEl("div", "recall-hit-snippet", String(h.snippet)));
+        }
+        if (matchedUid || matchedDec || isSpecHit) {
+          const actionsBar = _makeSafeEl("div", "recall-hit-actions");
+          if (matchedUid) {
+            const openBtn = _makeSafeEl("button", "btn btn-sm btn-primary", t("recall.open_card"));
+            openBtn.type = "button";
+            openBtn.setAttribute("data-open-item", matchedUid);
+            actionsBar.appendChild(openBtn);
+          } else if (matchedDec) {
+            const openDecBtn = _makeSafeEl("button", "btn btn-sm btn-primary", t("recall.open_decision"));
+            openDecBtn.type = "button";
+            openDecBtn.setAttribute("data-open-decision", matchedDec);
+            actionsBar.appendChild(openDecBtn);
+          } else if (isSpecHit) {
+            const openSpecBtn = _makeSafeEl("button", "btn btn-sm", t("recall.open_spec"));
+            openSpecBtn.type = "button";
+            openSpecBtn.setAttribute("data-jump-epic", eid);
+            actionsBar.appendChild(openSpecBtn);
+          }
+          row.appendChild(actionsBar);
         }
         card.appendChild(row);
       });

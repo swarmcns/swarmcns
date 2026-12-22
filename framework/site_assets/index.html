@@ -132,7 +132,7 @@
             <button id="cmdPaletteBtn" type="button" class="btn btn-quiet" data-i18n-title="topbar.cmd_palette_title" title="Open Command Palette (⌘K / Ctrl+K)" data-i18n-aria-label="topbar.cmd_palette_aria" aria-label="Open Command Palette">
               <span class="cmd-kbd">⌘K</span>
             </button>
-            <button id="recallToggleBtn" type="button" class="btn btn-quiet" aria-controls="recallDrawer" aria-expanded="false" data-i18n="topbar.recall" data-i18n-title="topbar.recall_title" title="Search local SwarmCNS recall across shipped, active, waiting, standing decisions, and rejected negative memory" hidden>Recall</button>
+            <button id="recallToggleBtn" type="button" class="btn btn-quiet" aria-controls="recallDrawer" aria-expanded="false" data-i18n="topbar.recall" data-i18n-title="topbar.recall_title" title="Search project memory (why decisions were made, shipped lessons, and failed attempts — deeper than quick card search)" hidden>Memory</button>
             <button id="autopilotStatusPill" type="button" class="btn btn-sm autopilot-top-pill" data-i18n-title="autopilot.pill_title" title="Open Autopilot &amp; Safety Kernel panel" hidden></button>
             <button id="quickAddBtn" type="button" class="btn btn-primary" data-i18n="topbar.quick_add" data-i18n-title="topbar.quick_add_title" title="Create a new card, bug, idea, or apply a multi-card Blueprint to this repository" hidden>+ Quick Add</button>
             <button id="topInboxBtn" type="button" class="btn btn-inbox" data-i18n-title="topbar.inbox_title" title="Jump directly to your Human Attention queue on Board &amp; Swarms"><span data-i18n="topbar.inbox">Attention</span> <span class="tab-unread-dot" id="topInboxUnreadBadge" hidden>0</span></button>
@@ -342,14 +342,17 @@
     </form>
   </aside>
 
-  <aside id="recallDrawer" class="recall-drawer" data-i18n-aria-label="recall.drawer_aria" aria-label="SwarmCNS Local Recall Drawer" hidden>
+  <aside id="recallDrawer" class="recall-drawer" data-i18n-aria-label="recall.drawer_aria" aria-label="SwarmCNS Memory Drawer" hidden>
     <div class="chat-header">
       <div style="min-width:0">
-        <strong style="font-size:14px" data-i18n="recall.title">SwarmCNS Recall</strong>
-        <div class="recall-subtitle" data-i18n="recall.subtitle">Hybrid anchor-and-bridge memory · zero static export leakage</div>
+        <strong style="font-size:14px" data-i18n="recall.title">SwarmCNS Memory</strong>
+        <div class="recall-subtitle">
+          <span data-i18n="recall.subtitle">Search why decisions were made, past fixes &amp; failed attempts — deeper than quick search</span>
+          · <a href="https://github.com/swarmcns/swarmcns/blob/main/docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md" target="_blank" rel="noopener noreferrer" class="inline-help-link" data-i18n="recall.guide_link">Memory Guide ↗</a>
+        </div>
       </div>
       <div style="display:flex;gap:4px;flex-shrink:0">
-        <button type="button" id="recallCloseBtn" class="btn btn-sm" data-i18n="common.close" data-i18n-title="recall.close_title" title="Close SwarmCNS Recall drawer" data-i18n-aria-label="recall.close_aria" aria-label="Close SwarmCNS Recall drawer">Close</button>
+        <button type="button" id="recallCloseBtn" class="btn btn-sm" data-i18n="common.close" data-i18n-title="recall.close_title" title="Close SwarmCNS Memory drawer" data-i18n-aria-label="recall.close_aria" aria-label="Close SwarmCNS Memory drawer">Close</button>
       </div>
     </div>
     <form id="recallForm" class="recall-search-bar">
@@ -417,6 +420,66 @@
       <div class="trash-purge-actions">
         <button type="button" class="btn btn-sm" id="trashPurgeCancelBtn" data-i18n="common.cancel">Cancel</button>
         <button type="button" class="btn btn-sm btn-danger" id="trashPurgeConfirmBtn" data-i18n="lifecycle.purge_confirm_btn" disabled>Delete Permanently</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="pricingHelpDialog" class="inspector-dialog pricing-help-dialog" closedby="any" aria-labelledby="pricingHelpTitle">
+    <div class="inspector-header">
+      <div>
+        <h1 class="inspector-title" id="pricingHelpTitle" data-i18n="finops.pricing_help_title">How FinOps Pricing Works</h1>
+      </div>
+      <form method="dialog">
+        <button type="submit" class="btn btn-sm" data-i18n="common.close" data-i18n-aria-label="common.close" aria-label="Close">Close</button>
+      </form>
+    </div>
+    <div class="inspector-body pricing-help-body">
+      <p data-i18n="finops.pricing_help_intro">SwarmCNS runs 100% offline, so it converts token counts to estimated USD using a built-in starter table (badged Fallback). You do not need to configure pricing unless you want exact API invoice rates.</p>
+      <div class="pricing-help-card">
+        <strong data-i18n="finops.pricing_help_sub_title">Using a subscription plan (Google AI Ultra, Claude Pro/Max, Codex)?</strong>
+        <p data-i18n="finops.pricing_help_sub_body">Switch the billing dropdown above from API (USD) to Subscription (Quota) — no pricing file needed.</p>
+      </div>
+      <div class="pricing-help-card">
+        <strong data-i18n="finops.pricing_help_custom_title">Want exact or negotiated API billing rates?</strong>
+        <p data-i18n="finops.pricing_help_custom_body">Save a JSON file at ~/.cns/pricing.json (all repos) or .cns-local/pricing.json (this repo only) with USD per 1M tokens:</p>
+        <pre id="pricingHelpSnippet" class="pricing-help-pre" dir="ltr">{
+  "effective_date": "2026-12-21",
+  "models": {
+    "gemini-4-neon-high": {
+      "input_per_1m": 1.25,
+      "output_per_1m": 10.0,
+      "cache_read_per_1m": 0.125,
+      "cache_write_per_1m": 0.0,
+      "billing_mode": "api"
+    }
+  }
+}</pre>
+        <div class="pricing-help-actions">
+          <button type="button" class="btn btn-sm btn-primary" id="pricingHelpCopyBtn" data-i18n="finops.pricing_help_copy_snippet">Copy pricing.json template</button>
+          <a href="https://github.com/swarmcns/swarmcns/blob/main/docs/handbooks/TERMINAL_CONTROL_ROOM_AND_FINOPS_HANDBOOK.md#step-3-configure-local-pricing-overrides-optional" target="_blank" rel="noopener noreferrer" class="btn btn-sm" data-i18n="finops.pricing_handbook_link">FinOps Handbook ↗</a>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="reprioritizeConfirmDialog" class="inspector-dialog trash-purge-dialog" closedby="any" aria-labelledby="reprioritizeConfirmTitle">
+    <div class="inspector-header">
+      <div>
+        <h1 class="inspector-title" id="reprioritizeConfirmTitle"></h1>
+      </div>
+      <form method="dialog">
+        <button type="submit" class="btn btn-sm" data-i18n="common.close" data-i18n-aria-label="common.close" aria-label="Close">Close</button>
+      </form>
+    </div>
+    <div class="inspector-body">
+      <p id="reprioritizeConfirmBody" class="trash-purge-summary"></p>
+      <label class="checkbox-label trash-purge-confirm-label">
+        <input type="checkbox" id="reprioritizeDontWarnChk">
+        <span data-i18n="kanban.reprioritize_dont_warn">Don't warn me about this again</span>
+      </label>
+      <div class="trash-purge-actions">
+        <button type="button" class="btn btn-sm" id="reprioritizeCancelBtn" data-i18n="common.cancel">Cancel</button>
+        <button type="button" class="btn btn-sm btn-primary" id="reprioritizeConfirmBtn" data-i18n="kanban.reprioritize_confirm_btn">Reprioritize</button>
       </div>
     </div>
   </dialog>

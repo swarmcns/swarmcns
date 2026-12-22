@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: ef94f09c07465345fa696b4d4df78f0c08b297cd37c283a5cd818e1bc9a7d9fc -->
+<!-- cns-i18n-source-sha256: 1dc896b4f2d9296dda42011cc5f90fd13fcb5aeed8a13c1835f81bf161b3fba4 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -155,13 +155,15 @@ cns ui
 
 ---
 
-## `v2.7.1` 更新亮点
+## `v2.7.2` 更新亮点
 
-- **迁移后双读插件发现：** 修复所有内置史诗插件与生命周期辅助模块（`paper_changes`、`optional_audit`、`paper_trail`、`audit_state`、`knowledge` 与 `paper_trail_legacy`），统一通过共享辅助函数 `cns_config.resolve_epic_subdir()` 解析 `_cns/` 与旧 `_eos/` 目录，并由永久 CI 棘轮强制守护（[`CHANGELOG.md#271--2026-12-21`](../../CHANGELOG.md#271--2026-12-21)）。
-- **安全迁移范围与历史证据保护：** `cns migrate` 重命名目录前现强制校验 `EPIC.md` 标识，默认跳过 `archive/`、`evidence/`、`snapshots/`、`custody/` 等历史路径，并新增 `--epic`、`--exclude`、`--active-only` 与 `--include-archived` 范围控制参数（[安装与迁移指南](../../docs/INSTALLATION.md)）。
-- **旧版架构预检与功能等价性验证：** `cns doctor` 与 `cns migrate` 现支持只读检测旧版顺序修订账本（在显式传入 `--allow-legacy-plugins` 前拦截 `--apply`），并在每次迁移前后自动核验卡片、决策、插件及修订链的完全等价性。
+- **已完成自动哨兵清理与毫秒级交互：** 已完成史诗的自动哨兵现会在 `cns gc --shipped --apply`、`cns housekeep`、`cns sentinel sweep` 及仪表盘**清理已完成**时自动清理（保留手动串行哨兵），且哨兵操作响应缩至 `<10ms` 并提供即时按钮反馈（[`CHANGELOG.md#272--2026-12-21`](../../CHANGELOG.md#272--2026-12-21)）。
+- **更清晰的“记忆”搜索、全界面“打开卡片”与可展开 Next Batch 队列：** 顶栏 `Recall` 更名为**记忆**并附带指南链接，在记忆搜索、Owner Inbox、唤醒触发器及新增的 5 分组可展开 **Next Batch** 队列中均可一键打开卡片、规范或决策。
+- **看板优先级保护与 FinOps 计费说明（14 种语言）：** 禁止调整已完成史诗与已完成卡片的优先级，首次拖拽弹出可勾选“不再提示”的确认框，FinOps 提示条新增离线计费说明弹窗与手册直达链接（覆盖全部 14 种仪表盘语言）。
 
 ### 近期发布
+
+- **安全旧版迁移、双读插件与功能等价性验证（`v2.7.1`）：** 统一 `_cns/`/`_eos/` 目录解析、迁移跳过历史证据目录、旧账本预检（`DOC-20`）与迁移前后等价性校验（[`CHANGELOG.md#271--2026-12-21`](../../CHANGELOG.md#271--2026-12-21)）。
 
 - **覆盖 7 大平台的通用云端与远程智能体（`v2.7.0`）：** 一条命令生成 7 平台适配器（`cns cloud init`），支持最小权限 `cloud_worker` MCP 配置（`14` 工具、共 `88`）、`DOC-24` 密钥体检、无冲突云端 PR 与 `$0` 云端仿真套件（[云工作节点与沙箱手册](../../docs/handbooks/CLOUD_WORKERS_AND_SANDBOX_HANDBOOK.md) · [`CHANGELOG.md#270--2026-12-21`](../../CHANGELOG.md#270--2026-12-21)）。
 
@@ -223,7 +225,7 @@ cns upstream status
 
 SwarmCNS 诞生于跨 Cursor、Claude Code、Codex 和 Antigravity 编写约 **1500 万行智能体代码**的实战之中——随后使用 SwarmCNS 自身来协调针对其代码库的多 IDE 超级蜂群。该项目由 **Nova Spivack** 创建并维护，由以下工具协同构建：
 
-1. **Antigravity** — 贯穿 SwarmCNS `v0.1` 至 `v2.7.1` 的主要构建者与多智能体超级蜂群编排器，主导了 Git 原生核心 CLI、MCP 服务器、本地仪表盘、可选模块与形式化验证套件。
+1. **Antigravity** — 贯穿 SwarmCNS `v0.1` 至 `v2.7.2` 的主要构建者与多智能体超级蜂群编排器，主导了 Git 原生核心 CLI、MCP 服务器、本地仪表盘、可选模块与形式化验证套件。
 2. **Claude Code** — 跨 IDE 协同开发、可选 Theory & Reasoning 模块贡献与多会话测试。
 3. **Codex** — 跨 IDE 协同测试、CLI 打磨与代码审查。
 4. **Grok Build（原 Cursor）** — 跨 IDE 协同测试、工作区集成与界面迭代。

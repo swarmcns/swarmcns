@@ -153,13 +153,15 @@ Or paste the **[Get Started Prompt](instructions/GET_STARTED_PROMPT.md)** into a
 
 ---
 
-## What's New in `v2.7.1`
+## What's New in `v2.7.2`
 
-- **Dual-Read Plugin Discovery After Migration:** Fixed all distributed epic plugins and lifecycle helpers (`paper_changes`, `optional_audit`, `paper_trail`, `audit_state`, `knowledge`, and `paper_trail_legacy`) to resolve `_cns/` and legacy `_eos/` directories through one shared helper (`cns_config.resolve_epic_subdir()`), protected by a permanent CI ratchet ([`CHANGELOG.md#271--2026-12-21`](CHANGELOG.md#271--2026-12-21)).
-- **Safe Migration Scope & Historical Evidence Protection:** `cns migrate` now requires positive `EPIC.md` identification before renaming directories, automatically skips `archive/`, `evidence/`, `snapshots/`, and `custody/` paths, and adds `--epic`, `--exclude`, `--active-only`, and `--include-archived` scope controls ([Installation & Migration Guide](docs/INSTALLATION.md)).
-- **Legacy Schema Preflight & Functional-Equivalence Verification:** `cns doctor` and `cns migrate` now detect legacy sequential paper lifecycle ledgers read-only (blocking `--apply` until `--allow-legacy-plugins` is explicitly passed) and verify before/after equivalence across cards, decisions, plugins, and revision chains on every migrated epic.
+- **Auto-Sentinel Sweep & Instant Sentinel Controls:** Stale automatic sentinels for finished epics now clear automatically during `cns gc --shipped --apply`, `cns housekeep`, `cns sentinel sweep`, and the new **Clear Completed** button (while keeping manual chaining sentinels untouched), and Dashboard sentinel actions now respond in `<10ms` with immediate busy feedback ([`CHANGELOG.md#272--2026-12-21`](CHANGELOG.md#272--2026-12-21)).
+- **Clearer Memory Search, Universal `Open Card` Actions & Interactive Next Batch Queue:** Renamed topbar `Recall` to **Memory** with a **Memory Guide** link and explicit **Open Card** / **Open Spec** / **Open Decision** buttons across Memory results, Owner Inbox, Wake Triggers, and the newly expandable 5-bucket **Overview Next Batch** queue.
+- **Kanban Reprioritize Guardrails & FinOps Pricing Help (14 Locales):** Finished epics and completed cards can no longer be reprioritized, first-time priority drags show a clear dismissible confirmation dialog, and the FinOps fallback pricing notice now includes an offline **How pricing works** guide (with Subscription mode tip and copyable `pricing.json` template) plus a direct **FinOps Handbook** link across all 14 Dashboard locales.
 
 ### Recent Releases
+
+- **Safe Legacy Migration, Dual-Read Plugin Discovery & Equivalence Gate (`v2.7.1`):** Fixed distributed plugins and lifecycle helpers to resolve `_cns/` and legacy `_eos/` via one shared helper (`cns_config.resolve_epic_subdir()`), protected `archive/`/`evidence/`/`snapshots/`/`custody/` during `cns migrate`, and added legacy paper lifecycle preflight (`DOC-20`) plus mandatory before/after functional-equivalence verification ([`CHANGELOG.md#271--2026-12-21`](CHANGELOG.md#271--2026-12-21)).
 
 - **Universal Cloud & Remote Agents Across 7 Platforms (`v2.7.0`):** Turnkey air-gapped and live-MCP setup adapters (`cns cloud init`) for Antigravity Remote, Claude Code Cloud, Codex Cloud, Cursor Cloud, GitHub Copilot Coding Agent, Devin, and OpenHands, backed by a scoped `cloud_worker` HTTP MCP profile (`14` tools, `88` total), `DOC-24` secret hygiene, conflict-free card-only cloud PRs, and `$0` cloud simulation ([Cloud Workers & Sandboxes Handbook](docs/handbooks/CLOUD_WORKERS_AND_SANDBOX_HANDBOOK.md) · [`CHANGELOG.md#270--2026-12-21`](CHANGELOG.md#270--2026-12-21)).
 
@@ -221,7 +223,7 @@ See every subcommand, Metaswarm board operation, sandbox check, and MCP server f
 
 SwarmCNS grew out of writing roughly **15 million lines of agentic code** across Cursor, Claude Code, Codex, and Antigravity — then using SwarmCNS itself to coordinate multi-IDE Metaswarms on its own codebase. Created and maintained by **Nova Spivack**, SwarmCNS has been built collaboratively across:
 
-1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.7.1`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
+1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.7.2`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
 2. **Claude Code** — Cross-IDE co-development, optional Theory & Reasoning module contributions, and multi-session testing.
 3. **Codex** — Cross-IDE coordination testing, CLI refinement, and code reviews.
 4. **Grok Build (formerly Cursor)** — Cross-IDE coordination testing, workspace integration, and UI iteration.

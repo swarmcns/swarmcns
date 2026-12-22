@@ -1800,7 +1800,43 @@ def _build_next_batch_summary(
         if total_explicit is not None
         else (intake_count + followons_count + closeouts_count + draft_blocked_count + ready_count)
     )
-    return {
+
+    def _compact_nb_items(raw_list: Any, *, kind: str, cap: int = 50) -> list[dict[str, Any]]:
+        if not isinstance(raw_list, list):
+            return []
+        out_items: list[dict[str, Any]] = []
+        for entry in raw_list[:cap]:
+            if not isinstance(entry, Mapping):
+                continue
+            eid = str(entry.get("epic") or entry.get("epic_id") or "").strip()
+            cid = str(entry.get("id") or entry.get("card_id") or "").strip()
+            uid = str(entry.get("uid") or (f"{eid}/{cid}" if (eid and cid) else cid)).strip()
+            out_items.append({
+                "id": cid,
+                "uid": uid,
+                "epic": eid,
+                "title": str(entry.get("title") or entry.get("summary") or cid or eid)[:200],
+                "status": str(entry.get("status") or ""),
+                "severity": str(entry.get("severity") or ""),
+                "category": str(entry.get("category") or kind),
+                "kind": kind,
+                "recommended_action": str(entry.get("recommended_action") or "")[:180],
+            })
+        return out_items
+
+    intake_items = (
+        _compact_nb_items(buckets.get("quarantined_intake"), kind="card")
+        + _compact_nb_items(buckets.get("fast_filed"), kind="card")
+    )[:50]
+    followon_items = _compact_nb_items(buckets.get("open_followons"), kind="followon")
+    closeout_items = _compact_nb_items(buckets.get("closeout_candidates"), kind="card")
+    draft_blocked_items = _compact_nb_items(buckets.get("needs_review_or_blocked"), kind="card")
+    ready_items = (
+        _compact_nb_items(buckets.get("ready_quick_wins"), kind="card")
+        + _compact_nb_items(buckets.get("planned_epics"), kind="epic")
+    )[:50]
+
+    out_nb: dict[str, Any] = {
         "total_actionable": total_actionable,
         "intake": intake_count,
         "followons": followons_count,
@@ -1808,6 +1844,15 @@ def _build_next_batch_summary(
         "draft_blocked": draft_blocked_count,
         "ready": ready_count,
     }
+    if buckets:
+        out_nb["items"] = {
+            "intake": intake_items,
+            "followons": followon_items,
+            "closeouts": closeout_items,
+            "draft_blocked": draft_blocked_items,
+            "ready": ready_items,
+        }
+    return out_nb
 
 
 def _format_utc_iso_or_none(epoch_val: Any) -> str | None:
@@ -16168,6 +16213,11 @@ def create_live_server(
                 body = self._read_json_body()
                 if body is None:
                     return
+                qs_sn = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                resolved_sn = self._resolve_request_viewer_or_400(ctx, qs_sn)
+                if resolved_sn is None:
+                    return
+                req_viewer_sn, _ = resolved_sn
                 _, actor_handle = ctx.resolve_local_actor(body, keys=("by_agent", "by", "by_handle"))
                 s_action = str(body.get("action") or "").strip().lower()
                 slug = str(body.get("slug") or "").strip()
@@ -16198,21 +16248,29 @@ def create_live_server(
                             broadcast=bool(body.get("broadcast", False)),
                         )
                     elif s_action == "clear":
-                        res = cns_sentinel.clear_sentinel(ctx.repo_root, slug)
+                        res = cns_sentinel.clear_sentinel(ctx.repo_root, slug, viewer=req_viewer_sn)
+                    elif s_action == "sweep_completed":
+                        res = cns_sentinel.sweep_completed_auto_sentinels(
+                            ctx.repo_root,
+                            dry_run=False,
+                            viewer=req_viewer_sn,
+                        )
                     else:
                         self._send_json(
                             400,
-                            {"error": "invalid_sentinel_action", "message": "action must be 'set' or 'clear'"},
+                            {"error": "invalid_sentinel_action", "message": "action must be 'set', 'clear', or 'sweep_completed'"},
                         )
                         return
                 except (cns_sentinel.SentinelError, ValueError) as exc:
                     self._send_json(400, {"error": "invalid_sentinel", "message": str(exc)})
                     return
                 ctx.invalidate_cache()
-                fresh = ctx.get_snapshot(force=True, lite=True)
+                sents = cns_sentinel.list_sentinels(ctx.repo_root, viewer=req_viewer_sn)
+                sents = streams.filter_sentinels_for_private(ctx.repo_root, sents, viewer=req_viewer_sn)
                 self._send_json(
                     200,
-                    {"ok": True, "result": res, "sentinels": fresh.get("sentinels") or [], "snapshot": fresh},
+                    {"ok": True, "result": res, "sentinels": sents},
+                    vary=_SCOPE_VARY_HEADERS,
                 )
                 return
 

@@ -65,6 +65,12 @@ Sub-second Python stdlib checks enforce:
 
 ---
 
+## v2.7.2 verification (Dashboard UX Polish, Auto-Sentinel Sweep, Kanban Guardrails & Interactive Next Batch)
+
+Verified 2026-12-21 on macOS (`Python 3.9+/3.10+`) across static AST/ratchet/i18n/front-door hygiene invariants (`scripts/check_cns_invariants.py`), Lean 4 table sync (`scripts/export_cns_tables_to_lean.py --check`), `tests/test_v272_dashboard_ux_and_sentinel_sweep.py`, 14-locale Dashboard parity (`tests/test_i18n_v110.py`, `2,838` keys × `14` locales), Dashboard/Assistant/README/Sentinel/Control regression suites, live Gate 5B Browser QA, `validate --strict` (`0` warnings), `check-rules --strict`, `check-privacy --strict`, and Cold Cross-Model `@verifier` PASS (`0 P0 / 0 P1 / 0 P2`):
+
+- **Untested limits:** Real-network GitHub Actions CI, PyPI OIDC publish, and Official MCP Registry publish execute on GitHub-hosted runners after pushing `main` and annotated tag `v2.7.2`.
+
 ## v2.7.1 verification (Safe Legacy Migration, Dual-Read Plugin Discovery & Functional Equivalence Gate)
 
 Verified 2026-12-21 on macOS (`Python 3.9+/3.10+`) across static AST/ratchet/i18n/front-door hygiene invariants (`scripts/check_cns_invariants.py`, including `check_v271_plugin_dual_read_ratchet()`), Lean 4 table sync (`scripts/export_cns_tables_to_lean.py --check`), `tests/test_v271_migration_and_plugin_dual_read.py` (`11/11` passed covering the minimal `HEAD.json` migration repro, all sibling dual-read plugins/helpers, `.eos-local/` private-stream rebasing, archived/snapshot/evidence exclusion, `--epic`/`--exclude`/`--active-only`/`--include-archived` scope controls, corrupt/truncated `HEAD.json` & legacy sequential paper lifecycle preflight + `DOC-20`, functional-equivalence regression detection, expanded epic discovery roots, and AST ratchet positive/negative checks), migration/doctor/README/Assistant/plugin/Dashboard regression suites, Gate 3B Zero-Mock Stranger CLI E2E, `cns sim-lab --suite cloud`, `validate --strict` (`0` warnings), `check-rules --strict`, `check-privacy --strict`, and 2-round Cold Cross-Model `@verifier-v271` (`Gemini Carbon (High)`) PASS (`0 P0 / 0 P1 / 0 P2` on `9d48077f`):
