@@ -2236,6 +2236,43 @@ def run_housekeep(
                 applied_count += max(1, act_rec["applied_count"])
             tier1_actions.append(act_rec)
 
+        # Also sweep completed origin="auto" sentinels even when all epics are already closed (drift_items == [])
+        try:
+            import cns_sentinel as _hk_sentinel  # type: ignore[import-not-found]
+        except ImportError:
+            try:
+                from . import cns_sentinel as _hk_sentinel  # type: ignore[no-redef]
+            except ImportError:
+                _hk_sentinel = None  # type: ignore[assignment]
+        if _hk_sentinel is not None and hasattr(_hk_sentinel, "sweep_completed_auto_sentinels"):
+            sn_preview = _hk_sentinel.sweep_completed_auto_sentinels(root, dry_run=True, viewer=eff_viewer)
+            sn_candidates = list(sn_preview.get("cleared") or [])
+            if sn_candidates:
+                sn_verdict = evaluate_housekeep_action_gate(
+                    "tier1_auto_do",
+                    eff_mode,
+                    bool(apply),
+                    kill_switch_active,
+                    board_paused,
+                    False,
+                    False,
+                    False,
+                )
+                sn_act: dict[str, Any] = {
+                    "kind": "sweep_completed_sentinels",
+                    "tier": "tier1_auto_do",
+                    "verdict": sn_verdict,
+                    "count": len(sn_candidates),
+                    "applied": False,
+                    "items": sn_candidates[:20],
+                }
+                if sn_verdict == "execute_auto_do":
+                    sn_res = _hk_sentinel.sweep_completed_auto_sentinels(root, dry_run=False, viewer=eff_viewer)
+                    sn_act["applied"] = True
+                    sn_act["applied_count"] = int(sn_res.get("cleared_count") or 0)
+                    applied_count += sn_act["applied_count"]
+                tier1_actions.append(sn_act)
+
     if bool(t1_cfg.get("prune_stale_board")):
         all_res = cns_board.list_reservations(root, include_expired=True)
         expired_res = [r for r in all_res if not r.get("is_active", False)]

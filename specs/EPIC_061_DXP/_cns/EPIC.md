@@ -17,13 +17,13 @@ created: "2026-12-21"
 
 ## Goal and north star
 
-<What this epic delivers and why, in a few lines. The measure that says it worked.>
+Ship **SwarmCNS v2.7.2**, resolving five high-impact Dashboard UX and sentinel-lifecycle gaps identified during live operator inspection: automatic cleanup of completed `origin: auto` sentinels, instant `<10ms` `POST /api/sentinels` controls with immediate busy feedback and full scoped-sentinel safety, inline FinOps pricing guidance across all 14 locales, plain-English **Memory** search with universal Open Card/Spec/Decision navigation, Kanban drag-to-reprioritize guardrails, and an interactive 5-bucket Overview **Next Batch** queue.
 
 ## Scope and non-goals
 
-- In scope: <...>
-- Not in scope: <...>
-- Interface with other epics: <which epic owns what, how the two meet (a contract card, a shared table), or "none". Cards that move to or from another epic keep `moved_to` and are named in Key facts.>
+- In scope: `cns_sentinel.py`, `cns_gc.py`, `cns_housekeep.py`, `cns_control.py`, `cns_site.py`, `epic.py`, `site_assets/{index.html,app.js,styles.css,i18n/*.json}`, docs/handbooks/14 front doors, 14 version manifests (`2.7.2`), and full regression tests.
+- Not in scope: breaking changes to legacy `_eos/` dual-read compatibility or removal of manual `origin: explicit` overnight-chaining sentinels.
+- Interface with other epics: closes all 5 live Dashboard UX items filed after `v2.7.1` (`EPIC_060_MGC`).
 
 ## Standing rules
 

@@ -185,6 +185,9 @@ python3 cns/epic.py diff S1-01 --epic specs/EPIC_001_APP
 python3 cns/epic.py reclaim --sweep --epic specs/EPIC_001_APP
 python3 cns/epic.py sentinel set wave-1 --status READY --ci-green
 python3 cns/epic.py sentinel check wave-1
+python3 cns/epic.py sentinel clear wave-1
+python3 cns/epic.py sentinel sweep --dry-run
+python3 cns/epic.py sentinel sweep --json
 ```
 
 [↑ Back to Top](#table-of-contents)

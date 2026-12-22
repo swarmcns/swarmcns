@@ -870,12 +870,17 @@ def reorder_cards(
 
         ep_fm, _ = cns_replay._parse_front_matter(ep.eos / "EPIC.md")
         ep_status = str(ep_fm.get("status") or "").strip().lower() if isinstance(ep_fm, dict) else ""
-        if ep_status in ("complete", "completed", "archived", "superseded", "dropped", "retired"):
+        try:
+            ep_rel_parts = {p.lower() for p in ep.root.resolve().relative_to(root).parts[:-1]}
+        except ValueError:
+            ep_rel_parts = set()
+        if ep_status in ("complete", "completed", "archived", "superseded", "dropped", "retired", "investigation-record") or ("complete" in ep_rel_parts):
+            eff_ep_status = ep_status or "complete"
             raise ControlError(
-                f"Epic {ep.name} is already {ep_status}; completed or closed epics cannot be reprioritized.",
+                f"Epic {ep.name} is already {eff_ep_status}; completed or closed epics cannot be reprioritized.",
                 status=409,
                 code="epic_closed",
-                extra={"epic_id": ep.name, "epic_status": ep_status},
+                extra={"epic_id": ep.name, "epic_status": eff_ep_status},
             )
 
         cards, _ = em.load_cards(ep)
@@ -888,6 +893,18 @@ def reorder_cards(
                 extra={"current_queue_rev": current_rev},
             )
 
+        def _card_terminal_reason(c_obj: Any) -> str:
+            c_meta = getattr(c_obj, "meta", None)
+            if isinstance(c_meta, dict):
+                if bool(c_meta.get("trashed")):
+                    return "trashed"
+                if bool(c_meta.get("archived")):
+                    return "archived"
+            c_st = str(getattr(c_obj, "status", "") or "").strip().lower()
+            if c_st in ("done", "dropped", "moved"):
+                return c_st
+            return ""
+
         if dragged and dragged in cards and em.is_card_claimed(cards[dragged]):
             holder = em.claimed_by(cards[dragged]) or "active worker"
             raise ControlError(
@@ -896,23 +913,42 @@ def reorder_cards(
                 code="card_claimed_by_agent",
                 extra={"card_id": dragged, "claimed_by": holder},
             )
-        if dragged and dragged in cards and str(getattr(cards[dragged], "status", "") or "").strip().lower() in ("done", "dropped", "moved"):
-            c_st = str(getattr(cards[dragged], "status", "") or "").strip().lower()
-            raise ControlError(
-                f"Card {dragged} is already {c_st}; completed cards cannot be reprioritized.",
-                status=409,
-                code="card_terminal_status",
-                extra={"card_id": dragged, "status": c_st},
-            )
+        if dragged and dragged in cards:
+            term_reason = _card_terminal_reason(cards[dragged])
+            if term_reason:
+                raise ControlError(
+                    f"Card {dragged} is already {term_reason}; completed or archived cards cannot be reprioritized.",
+                    status=409,
+                    code="card_terminal_status",
+                    extra={"card_id": dragged, "status": term_reason},
+                )
 
         eligible_ids: list[str] = []
+        matched_terminal: list[tuple[str, str]] = []
+        matched_claimed = 0
         for cid in dedup_ordered:
             c = cards.get(cid)
-            if c is None or em.is_card_claimed(c):
+            if c is None:
+                continue
+            if em.is_card_claimed(c):
+                matched_claimed += 1
+                continue
+            t_reason = _card_terminal_reason(c)
+            if t_reason:
+                matched_terminal.append((cid, t_reason))
                 continue
             if c.status not in ("todo", "deferred", "blocked"):
                 continue
             eligible_ids.append(cid)
+
+        if not eligible_ids and matched_terminal and matched_claimed == 0:
+            first_cid, first_reason = matched_terminal[0]
+            raise ControlError(
+                f"Card {first_cid} is already {first_reason}; completed or archived cards cannot be reprioritized.",
+                status=409,
+                code="card_terminal_status",
+                extra={"card_id": first_cid, "status": first_reason},
+            )
 
         if not eligible_ids:
             return {
@@ -929,7 +965,7 @@ def reorder_cards(
         open_todo_ids = {
             c.id
             for c in cards.values()
-            if c.status == "todo" and not em.is_ledger_card(c) and not em.is_card_claimed(c)
+            if c.status == "todo" and not _card_terminal_reason(c) and not em.is_ledger_card(c) and not em.is_card_claimed(c)
         }
         hidden_open_ids = open_todo_ids - set(eligible_ids)
         hidden_prios = {

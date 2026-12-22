@@ -1743,6 +1743,8 @@ def _build_next_batch_summary(
     try:
         sig = inspect.signature(audit_fn)
         kwargs: dict[str, Any] = {}
+        if "limit" in sig.parameters:
+            kwargs["limit"] = 50
         if "exclude_private" in sig.parameters:
             kwargs["exclude_private"] = exclude_private
         if viewer is not None and "viewer" in sig.parameters:
@@ -1829,11 +1831,14 @@ def _build_next_batch_summary(
         + _compact_nb_items(buckets.get("fast_filed"), kind="card")
     )[:50]
     followon_items = _compact_nb_items(buckets.get("open_followons"), kind="followon")
-    closeout_items = _compact_nb_items(buckets.get("closeout_candidates"), kind="card")
+    closeout_items = _compact_nb_items(buckets.get("closeout_candidates"), kind="epic")
+    for _ci in closeout_items:
+        if not _ci.get("epic") and _ci.get("id"):
+            _ci["epic"] = _ci["id"]
     draft_blocked_items = _compact_nb_items(buckets.get("needs_review_or_blocked"), kind="card")
     ready_items = (
         _compact_nb_items(buckets.get("ready_quick_wins"), kind="card")
-        + _compact_nb_items(buckets.get("planned_epics"), kind="epic")
+        + _compact_nb_items(buckets.get("planned_epics"), kind="card")
     )[:50]
 
     out_nb: dict[str, Any] = {
@@ -16221,7 +16226,18 @@ def create_live_server(
                 _, actor_handle = ctx.resolve_local_actor(body, keys=("by_agent", "by", "by_handle"))
                 s_action = str(body.get("action") or "").strip().lower()
                 slug = str(body.get("slug") or "").strip()
+                req_scope_id = str(body.get("scope_id") or "").strip() or None
                 try:
+                    import cns_storage as _sn_storage  # type: ignore[import-not-found]
+                except ImportError:  # pragma: no cover
+                    from . import cns_storage as _sn_storage  # type: ignore[no-redef]
+                try:
+                    if req_scope_id is not None:
+                        req_scope_id = _sn_storage.validate_scope_id(req_scope_id)
+                        if not req_viewer_sn.can_see(req_scope_id):
+                            raise _sn_storage.ScopeViolationError(
+                                f"Viewer is not cleared for sentinel scope {req_scope_id!r}"
+                            )
                     if s_action == "set":
                         comp_ep = (
                             [str(x).strip() for x in body.get("completed_epics") if str(x).strip()]
@@ -16233,6 +16249,12 @@ def create_live_server(
                             if isinstance(body.get("gates_passed"), list)
                             else None
                         )
+                        if not req_viewer_sn.can_see("local_private"):
+                            probe_rec = [{"slug": slug, "completed_epics": comp_ep or []}]
+                            if not streams.filter_sentinels_for_private(ctx.repo_root, probe_rec, viewer=req_viewer_sn):
+                                raise _sn_storage.ScopeViolationError(
+                                    f"Viewer is not cleared to modify private sentinel {slug!r}"
+                                )
                         res = cns_sentinel.set_sentinel(
                             ctx.repo_root,
                             slug,
@@ -16246,14 +16268,40 @@ def create_live_server(
                             error_summary=str(body.get("error_summary") or ""),
                             notes=str(body.get("notes") or ""),
                             broadcast=bool(body.get("broadcast", False)),
+                            scope_id=req_scope_id,
                         )
                     elif s_action == "clear":
-                        res = cns_sentinel.clear_sentinel(ctx.repo_root, slug, viewer=req_viewer_sn)
+                        if not req_viewer_sn.can_see("local_private"):
+                            all_unfiltered = cns_sentinel.list_sentinels(ctx.repo_root, viewer=None)
+                            matching_recs = [
+                                r for r in all_unfiltered
+                                if str(r.get("slug") or "").strip().lower() == slug.lower()
+                            ]
+                            if matching_recs and not streams.filter_sentinels_for_private(
+                                ctx.repo_root, matching_recs, viewer=req_viewer_sn
+                            ):
+                                raise _sn_storage.ScopeViolationError(
+                                    f"Viewer is not cleared to clear private sentinel {slug!r}"
+                                )
+                            probe_rec = [{"slug": slug, "completed_epics": []}]
+                            if not streams.filter_sentinels_for_private(ctx.repo_root, probe_rec, viewer=req_viewer_sn):
+                                raise _sn_storage.ScopeViolationError(
+                                    f"Viewer is not cleared to clear private sentinel {slug!r}"
+                                )
+                        res = cns_sentinel.clear_sentinel(
+                            ctx.repo_root,
+                            slug,
+                            scope_id=req_scope_id,
+                            viewer=req_viewer_sn,
+                        )
                     elif s_action == "sweep_completed":
                         res = cns_sentinel.sweep_completed_auto_sentinels(
                             ctx.repo_root,
                             dry_run=False,
                             viewer=req_viewer_sn,
+                            sentinel_filter=lambda rows: streams.filter_sentinels_for_private(
+                                ctx.repo_root, rows, viewer=req_viewer_sn
+                            ),
                         )
                     else:
                         self._send_json(
@@ -16261,6 +16309,9 @@ def create_live_server(
                             {"error": "invalid_sentinel_action", "message": "action must be 'set', 'clear', or 'sweep_completed'"},
                         )
                         return
+                except _sn_storage.ScopeViolationError as exc:
+                    self._send_json(403, {"error": "scope_violation", "message": str(exc)})
+                    return
                 except (cns_sentinel.SentinelError, ValueError) as exc:
                     self._send_json(400, {"error": "invalid_sentinel", "message": str(exc)})
                     return

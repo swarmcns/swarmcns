@@ -6828,7 +6828,8 @@
     const hasCommunity = Boolean(SNAP.community && SNAP.community.applications_enabled);
     const chList = state.chainsStatusData && Array.isArray(state.chainsStatusData.chains) ? state.chainsStatusData.chains : [];
     const foItems = state.followonsData && Array.isArray(state.followonsData.items) ? state.followonsData.items : [];
-    return Boolean((b.active_count || 0) > 0 || pres.length > 0 || comp.length > 0 || msgs.length > 0 || res.length > 0 || arcs.length > 0 || paused || hasSentinels || hasOrch || hasCommunity || chList.length > 0 || foItems.length > 0 || RUNTIME.board_post_api);
+    const hasNbFollowons = Boolean(SNAP.next_batch_summary && Number(SNAP.next_batch_summary.followons || 0) > 0);
+    return Boolean((b.active_count || 0) > 0 || pres.length > 0 || comp.length > 0 || msgs.length > 0 || res.length > 0 || arcs.length > 0 || paused || hasSentinels || hasOrch || hasCommunity || chList.length > 0 || foItems.length > 0 || hasNbFollowons || RUNTIME.board_post_api);
   }
 
   function setTab(tabName, updateHash) {
@@ -11034,17 +11035,19 @@
 
   function findItemUidByCardRef(epicId, cardId) {
     if (!cardId) return null;
-    if (epicId && SNAP_IDX.itemsByEpicAndId.has(`${epicId}/${cardId}`)) {
-      return SNAP_IDX.itemsByEpicAndId.get(`${epicId}/${cardId}`).uid;
+    const cleanEpic = String(epicId || "").trim();
+    if (cleanEpic) {
+      if (SNAP_IDX.itemsByEpicAndId.has(`${cleanEpic}/${cardId}`)) {
+        return SNAP_IDX.itemsByEpicAndId.get(`${cleanEpic}/${cardId}`).uid;
+      }
+      const items = SNAP.items || [];
+      const exact = items.find((it) => it.item_kind === "card" && it.epic_id === cleanEpic && it.id === cardId);
+      return exact ? exact.uid : null;
     }
     if (SNAP_IDX.itemsById.has(cardId)) {
       return SNAP_IDX.itemsById.get(cardId).uid;
     }
     const items = SNAP.items || [];
-    if (epicId) {
-      const exact = items.find((it) => it.item_kind === "card" && it.epic_id === epicId && it.id === cardId);
-      if (exact) return exact.uid;
-    }
     const byId = items.find((it) => it.item_kind === "card" && it.id === cardId);
     return byId ? byId.uid : null;
   }
@@ -14166,9 +14169,9 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
                   ${
                     RUNTIME.writable && RUNTIME.sentinels_api
                       ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px">
-                          <button type="button" class="btn btn-sm btn-ok" data-sentinel-set-ready="${esc(sn.slug)}">${esc(t("board.set_ready"))}</button>
-                          <button type="button" class="btn btn-sm btn-danger" data-sentinel-set-blocked="${esc(sn.slug)}">${esc(t("board.set_blocked"))}</button>
-                          <button type="button" class="btn btn-sm" data-sentinel-clear="${esc(sn.slug)}">${esc(t("common.clear"))}</button>
+                          <button type="button" class="btn btn-sm btn-ok" data-sentinel-set-ready="${esc(sn.slug)}" data-sentinel-scope="${esc(sn.scope_id || "")}">${esc(t("board.set_ready"))}</button>
+                          <button type="button" class="btn btn-sm btn-danger" data-sentinel-set-blocked="${esc(sn.slug)}" data-sentinel-scope="${esc(sn.scope_id || "")}">${esc(t("board.set_blocked"))}</button>
+                          <button type="button" class="btn btn-sm" data-sentinel-clear="${esc(sn.slug)}" data-sentinel-scope="${esc(sn.scope_id || "")}">${esc(t("common.clear"))}</button>
                         </div>`
                       : ""
                   }
@@ -14616,8 +14619,9 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     el.querySelectorAll("[data-sentinel-set-ready]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const slug = btn.dataset.sentinelSetReady;
+        const scopeId = String(btn.dataset.sentinelScope || "").trim();
         postSentinelAction(
-          { action: "set", slug, status: "READY", ci_verified_green: true, by_agent: getLocalHandle() },
+          { action: "set", slug, status: "READY", ci_verified_green: true, by_agent: getLocalHandle(), ...(scopeId ? { scope_id: scopeId } : {}) },
           t("board.sentinel_marked_ready", { slug }),
           btn,
           t("board.updating_sentinel")
@@ -14628,11 +14632,12 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     el.querySelectorAll("[data-sentinel-set-blocked]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const slug = btn.dataset.sentinelSetBlocked;
+        const scopeId = String(btn.dataset.sentinelScope || "").trim();
         const reason = window.prompt(t("board.sentinel_blocked_prompt", { slug }), t("board.sentinel_blocked_default"));
         if (reason === null) return;
         const cleanReason = reason.trim() || t("board.sentinel_blocked_default");
         postSentinelAction(
-          { action: "set", slug, status: "BLOCKED", error_summary: cleanReason, by_agent: getLocalHandle() },
+          { action: "set", slug, status: "BLOCKED", error_summary: cleanReason, by_agent: getLocalHandle(), ...(scopeId ? { scope_id: scopeId } : {}) },
           t("board.sentinel_marked_blocked", { slug }),
           btn,
           t("board.updating_sentinel")
@@ -14643,8 +14648,9 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     el.querySelectorAll("[data-sentinel-clear]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const slug = btn.dataset.sentinelClear;
+        const scopeId = String(btn.dataset.sentinelScope || "").trim();
         postSentinelAction(
-          { action: "clear", slug },
+          { action: "clear", slug, ...(scopeId ? { scope_id: scopeId } : {}) },
           t("board.sentinel_cleared", { slug }),
           btn,
           t("board.clearing_sentinel")
@@ -15443,19 +15449,22 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
                 ? visibleItems
                     .slice(0, 40)
                     .map((entry) => {
-                      const uid = entry.uid || (entry.epic && entry.id ? `${entry.epic}/${entry.id}` : "");
-                      const matchedCard = uid && itemByUid(uid) ? uid : findItemUidByCardRef(entry.epic || "", entry.id || "");
+                      const uid = entry.uid || (entry.epic && entry.id && entry.epic !== entry.id ? `${entry.epic}/${entry.id}` : "");
+                      const matchedCard =
+                        entry.kind === "card"
+                          ? (uid && itemByUid(uid) ? uid : findItemUidByCardRef(entry.epic || "", entry.id || ""))
+                          : "";
                       const actionBtn = matchedCard
                         ? `<button type="button" class="btn btn-sm" data-open-item="${esc(matchedCard)}">${esc(t("recall.open_card"))}</button>`
                         : entry.kind === "epic" && (entry.epic || entry.id)
                         ? `<button type="button" class="btn btn-sm" data-jump-epic="${esc(entry.epic || entry.id)}">${esc(t("next_batch.open_epic"))}</button>`
                         : entry.kind === "followon"
-                        ? `<button type="button" class="btn btn-sm" data-nav-tab="board">${esc(t("next_batch.open_board"))}</button>`
+                        ? `<button type="button" class="btn btn-sm" data-jump-chains-panel="1">${esc(t("next_batch.open_board"))}</button>`
                         : "";
                       return `<div class="next-batch-item-row">
                         <div class="next-batch-item-main">
                           ${entry.id ? `<span class="pill pill-mono">${esc(entry.id)}</span>` : ""}
-                          ${entry.epic ? `<span class="pill pill-mono">${esc(entry.epic)}</span>` : ""}
+                          ${entry.epic && entry.epic !== entry.id ? `<span class="pill pill-mono">${esc(entry.epic)}</span>` : ""}
                           ${entry.status ? `<span class="pill">${esc(entry.status)}</span>` : ""}
                           <span>${esc(entry.title || entry.id || "")}</span>
                         </div>
@@ -16157,13 +16166,14 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     if (it.claimed) cardClasses.push("is-claimed");
     else if (it.hold) cardClasses.push("is-held");
     if (it.is_bug) cardClasses.push("is-bug");
-    const TERMINAL_EPIC_STATUSES = ["complete", "completed", "archived", "superseded", "dropped", "retired"];
+    const TERMINAL_EPIC_STATUSES = ["complete", "completed", "archived", "superseded", "dropped", "retired", "investigation-record"];
     const TERMINAL_CARD_STATUSES = ["done", "dropped", "moved"];
     const owningEpic = (SNAP.epics || []).find((e) => e.id === it.epic_id) || null;
     const epicStatusLow = String((owningEpic && owningEpic.status) || "").trim().toLowerCase();
-    const isClosedEpic = TERMINAL_EPIC_STATUSES.includes(epicStatusLow);
+    const epicPathStr = String((owningEpic && (owningEpic.path || owningEpic.rel_path)) || "");
+    const isClosedEpic = TERMINAL_EPIC_STATUSES.includes(epicStatusLow) || /(?:^|\/)COMPLETE(?:\/|$)/.test(epicPathStr);
     const cardStatusLow = String(it.status || "").trim().toLowerCase();
-    const isTerminalCard = TERMINAL_CARD_STATUSES.includes(cardStatusLow);
+    const isTerminalCard = TERMINAL_CARD_STATUSES.includes(cardStatusLow) || Boolean(it.archived || it.trashed);
     const isDraggableCard = RUNTIME.writable && it.item_kind === "card" && (it.claimed || ["todo", "deferred", "blocked"].includes(cardStatusLow) || isTerminalCard);
     const canDrag = !disablePriorityDrag && isDraggableCard;
     const dragDisabledReason = disablePriorityDrag
@@ -26042,9 +26052,13 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     const jumpEpic = e.target.closest("[data-jump-epic]");
     if (jumpEpic) {
       if (inspectorDialog.open) inspectorDialog.close();
+      if (state.recallOpen && typeof toggleRecallDrawer === "function") toggleRecallDrawer(false);
       state.epicsAutoFollow = false;
+      state.epicStatusFilter = "all";
+      state.epicStreamKindFilter = "all";
+      state.epicQuery = "";
       state.selectedEpicId = jumpEpic.dataset.jumpEpic;
-      state.selectedSpecKey = "master";
+      state.selectedSpecKey = jumpEpic.dataset.jumpSpecKey || "master";
       setTab("epics");
       return;
     }
@@ -29230,10 +29244,40 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         const leftMeta = _makeSafeEl("span", "k-card-meta");
         const cid = String(h.card_id || h.doc_id || "");
         const eid = String(h.epic_id || "");
-        const matchedUid = findItemUidByCardRef(eid, cid);
+        const hitKind = String(h.kind || "").trim().toLowerCase();
+        const hitRelPath = String(h.rel_path || "").trim();
+        let matchedUid = hitKind === "card" || (!hitKind && cid && !hitRelPath) ? findItemUidByCardRef(eid, cid) : null;
+        if (!matchedUid && hitRelPath) {
+          const itemByRel = (SNAP.items || []).find((it) => it.rel_path === hitRelPath || it.path === hitRelPath);
+          if (itemByRel) matchedUid = itemByRel.uid;
+        }
         const decCandidate = eid && cid ? `${eid}/${cid}` : cid;
-        const matchedDec = decisionByUid(decCandidate) ? decCandidate : "";
-        const isSpecHit = !matchedUid && !matchedDec && Boolean(eid);
+        const matchedDec = !matchedUid && decisionByUid(decCandidate) ? decCandidate : "";
+        let targetSpecEpic = "";
+        let targetSpecKey = "master";
+        if (!matchedUid && !matchedDec) {
+          const epicsList = SNAP.epics || [];
+          if (hitRelPath) {
+            for (const ep of epicsList) {
+              if (ep.master_doc && ep.master_doc.rel_path === hitRelPath) {
+                targetSpecEpic = ep.id;
+                targetSpecKey = "master";
+                break;
+              }
+              const spIdx = (ep.specs || []).findIndex((sp) => sp.rel_path === hitRelPath);
+              if (spIdx >= 0) {
+                targetSpecEpic = ep.id;
+                targetSpecKey = `spec-${spIdx}`;
+                break;
+              }
+            }
+          }
+          if (!targetSpecEpic && eid && epicsList.some((ep) => ep.id === eid)) {
+            targetSpecEpic = eid;
+            targetSpecKey = "master";
+          }
+        }
+        const isSpecHit = !matchedUid && !matchedDec && Boolean(targetSpecEpic);
 
         leftMeta.appendChild(_makeSafeEl("span", "pill pill-mono", cid));
         if (eid) leftMeta.appendChild(_makeSafeEl("span", "pill pill-mono", eid));
@@ -29254,7 +29298,8 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
           titleEl.setAttribute("data-open-decision", matchedDec);
         } else if (isSpecHit) {
           titleEl.classList.add("is-clickable");
-          titleEl.setAttribute("data-jump-epic", eid);
+          titleEl.setAttribute("data-jump-epic", targetSpecEpic);
+          titleEl.setAttribute("data-jump-spec-key", targetSpecKey);
         }
         row.appendChild(titleEl);
         if (h.snippet && h.snippet !== h.title) {
@@ -29275,7 +29320,8 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
           } else if (isSpecHit) {
             const openSpecBtn = _makeSafeEl("button", "btn btn-sm", t("recall.open_spec"));
             openSpecBtn.type = "button";
-            openSpecBtn.setAttribute("data-jump-epic", eid);
+            openSpecBtn.setAttribute("data-jump-epic", targetSpecEpic);
+            openSpecBtn.setAttribute("data-jump-spec-key", targetSpecKey);
             actionsBar.appendChild(openSpecBtn);
           }
           row.appendChild(actionsBar);

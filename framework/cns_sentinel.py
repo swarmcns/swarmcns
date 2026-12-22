@@ -838,6 +838,7 @@ _TERMINAL_EPIC_STATUSES: frozenset[str] = frozenset({
     "superseded",
     "dropped",
     "retired",
+    "investigation-record",
 })
 
 
@@ -850,13 +851,61 @@ def _read_yaml_frontmatter_file(md_path: Path) -> dict[str, Any]:
         return {}
 
 
-def _collect_completed_epic_ids(repo_root: Path) -> set[str]:
-    """Return upper-cased epic IDs/folder names whose EPIC.md status is terminal (complete/archived/...)."""
+def _collect_completed_epic_ids(repo_root: Path, *, include_private: bool = True) -> set[str]:
+    """Return upper-cased epic IDs/folder names whose EPIC.md status or location is terminal."""
     import os
 
     completed: set[str] = set()
-    skip_dirs = {".git", "node_modules", ".venv", "venv", "__pycache__", "examples", "archive", "archives", "evidence"}
-    roots_to_scan = [repo_root / name for name in ("specs", "epics", "internal", ".cns-local", ".eos-local")]
+    skip_dirs = {".git", "node_modules", ".venv", "venv", "__pycache__", "examples", "evidence"}
+    roots_to_scan: list[Path] = [repo_root / "specs", repo_root / "epics"]
+    if include_private:
+        roots_to_scan.extend(repo_root / name for name in ("internal", ".cns-local", ".eos-local"))
+
+    # Include configured specs_root and stream roots from cns_repo_config.yaml / local streams
+    try:
+        if cns_config is not None:
+            rcfg = cns_config.load_repo_config(repo_root=repo_root)
+            if isinstance(rcfg, dict):
+                sr = str(rcfg.get("specs_root") or "").strip()
+                if sr:
+                    sr_path = (repo_root / sr).resolve()
+                    try:
+                        sr_path.relative_to(repo_root.resolve())
+                        roots_to_scan.append(sr_path)
+                    except ValueError:
+                        pass
+    except Exception:  # noqa: BLE001
+        pass
+
+    priv_mod = None
+    try:
+        import cns_privacy as _cns_privacy  # type: ignore[import-not-found]
+        priv_mod = _cns_privacy
+    except ImportError:
+        try:
+            from . import cns_privacy as _cns_privacy  # type: ignore[no-redef]
+            priv_mod = _cns_privacy
+        except ImportError:
+            priv_mod = None
+
+    if priv_mod is not None:
+        try:
+            for st_cfg in priv_mod._load_all_configured_streams(repo_root):
+                is_priv_stream = bool(st_cfg.get("private", False))
+                if is_priv_stream and not include_private:
+                    continue
+                for key in ("root", "path", "epic_dir"):
+                    raw_p = str(st_cfg.get(key) or "").strip()
+                    if raw_p:
+                        cand = (repo_root / raw_p).resolve()
+                        try:
+                            cand.relative_to(repo_root.resolve())
+                            roots_to_scan.append(cand)
+                        except ValueError:
+                            pass
+        except Exception:  # noqa: BLE001
+            pass
+
     try:
         for child in repo_root.iterdir():
             if child.name.startswith("EPIC_") and child.is_dir() and not child.is_symlink():
@@ -864,6 +913,7 @@ def _collect_completed_epic_ids(repo_root: Path) -> set[str]:
     except OSError:
         pass
 
+    resolved_repo = repo_root.resolve()
     seen: set[Path] = set()
     for base in roots_to_scan:
         if not base.is_dir() or base.is_symlink():
@@ -884,8 +934,25 @@ def _collect_completed_epic_ids(repo_root: Path) -> set[str]:
                 cur / "_cns" if (cur / "_cns").is_dir() else cur / "_eos"
             )
             meta = _read_yaml_frontmatter_file(meta_dir / "EPIC.md")
+            if not include_private:
+                is_priv_ep = (
+                    str(meta.get("visibility") or "").strip().lower() == "private"
+                    or bool(meta.get("private"))
+                )
+                if not is_priv_ep and priv_mod is not None:
+                    try:
+                        is_priv_ep = bool(priv_mod.is_epic_in_private_stream(repo_root, cur))
+                    except Exception:  # noqa: BLE001
+                        is_priv_ep = False
+                if is_priv_ep:
+                    continue
             st = str(meta.get("status") or "").strip().lower()
-            if st in _TERMINAL_EPIC_STATUSES:
+            try:
+                rel_parts = {p.lower() for p in resolved.relative_to(resolved_repo).parts[:-1]}
+            except ValueError:
+                rel_parts = set()
+            is_terminal_dir = bool(rel_parts & {"complete", "archive", "archives"})
+            if st in _TERMINAL_EPIC_STATUSES or is_terminal_dir:
                 eid = str(meta.get("id") or cur.name).strip()
                 if eid:
                     completed.add(eid.upper())
@@ -899,18 +966,56 @@ def sweep_completed_auto_sentinels(
     dry_run: bool = False,
     viewer: Any = None,
     completed_epic_ids: set[str] | None = None,
+    sentinel_filter: Any = None,
 ) -> dict[str, Any]:
-    """Clear ``origin == 'auto'`` sentinels whose owning epic is complete/terminal.
+    """Clear ``origin == 'auto'`` sentinels whose owning epic(s) are all complete/terminal.
 
     Explicitly preserves all manual ``origin == 'explicit'`` overnight-chaining sentinels
     untouched so user-created chaining gates are never cleared automatically.
+    Respects ``viewer`` privacy/scope clearance (fail-closed for restricted viewers).
     """
     root = cns_board.resolve_primary_repo_root(repo_root)
+    include_private = True if viewer is None else bool(viewer.can_see("local_private"))
     done_ids = {str(x).strip().upper() for x in (completed_epic_ids or set()) if str(x).strip()}
-    done_ids |= _collect_completed_epic_ids(root)
+    done_ids |= _collect_completed_epic_ids(root, include_private=include_private)
 
     sentinels = list_sentinels(root, viewer=viewer)
+    if callable(sentinel_filter):
+        sentinels = list(sentinel_filter(sentinels))
+    elif not include_private:
+        # Defense-in-depth: drop sentinels referencing any private epic/stream ID even without caller filter
+        priv_ids: set[str] = set()
+        try:
+            import cns_privacy as _sp  # type: ignore[import-not-found]
+        except ImportError:
+            try:
+                from . import cns_privacy as _sp  # type: ignore[no-redef]
+            except ImportError:
+                _sp = None  # type: ignore[assignment]
+        if _sp is not None:
+            try:
+                for ps in _sp.list_private_streams(root):
+                    for k in ("id", "epic_id"):
+                        v = str(ps.get(k) or "").strip().upper()
+                        if v:
+                            priv_ids.add(v)
+                    ep_rel = str(ps.get("epic_dir") or "").strip()
+                    if ep_rel:
+                        priv_ids.add(Path(ep_rel).name.upper())
+            except Exception:  # noqa: BLE001
+                pass
+        if priv_ids:
+            filtered_s: list[dict[str, Any]] = []
+            for rec in sentinels:
+                r_slug = str(rec.get("slug") or "").strip().upper()
+                r_eps = {str(e).strip().upper() for e in (rec.get("completed_epics") or []) if str(e).strip()}
+                if r_slug in priv_ids or (r_eps & priv_ids):
+                    continue
+                filtered_s.append(rec)
+            sentinels = filtered_s
+
     cleared: list[dict[str, Any]] = []
+    skipped_errors: list[dict[str, Any]] = []
     kept = 0
 
     for rec in sentinels:
@@ -919,25 +1024,30 @@ def sweep_completed_auto_sentinels(
             kept += 1
             continue
         slug = str(rec.get("slug") or "").strip()
-        ep_candidates: set[str] = set()
-        if slug:
-            ep_candidates.add(slug.upper())
-        for raw_ep in rec.get("completed_epics") or []:
-            s_ep = str(raw_ep).strip()
-            if s_ep:
-                ep_candidates.add(s_ep.upper())
-        matched = sorted(ep_candidates & done_ids)
-        if not matched:
-            kept += 1
-            continue
+        raw_eps = [str(raw_ep).strip().upper() for raw_ep in (rec.get("completed_epics") or []) if str(raw_ep).strip()]
+        if raw_eps:
+            if not all(ep_id in done_ids for ep_id in raw_eps):
+                kept += 1
+                continue
+            matched = sorted(set(raw_eps))
+        else:
+            if not slug or slug.upper() not in done_ids:
+                kept += 1
+                continue
+            matched = [slug.upper()]
         rec_scope = rec.get("scope_id")
         if not dry_run:
-            clear_sentinel(
-                root,
-                slug,
-                scope_id=str(rec_scope).strip() if rec_scope else None,
-                viewer=viewer,
-            )
+            try:
+                clear_sentinel(
+                    root,
+                    slug,
+                    scope_id=str(rec_scope).strip() if rec_scope else None,
+                    viewer=viewer,
+                )
+            except SentinelError as exc:
+                skipped_errors.append({"slug": slug, "error": str(exc)})
+                kept += 1
+                continue
         cleared.append({
             "slug": slug,
             "origin": origin,
@@ -946,13 +1056,16 @@ def sweep_completed_auto_sentinels(
             "action": "would_clear" if dry_run else "cleared",
         })
 
-    return {
+    out: dict[str, Any] = {
         "ok": True,
         "dry_run": bool(dry_run),
         "cleared_count": len(cleared),
         "cleared": cleared,
         "kept_count": kept,
     }
+    if skipped_errors:
+        out["skipped_errors"] = skipped_errors
+    return out
 
 
 def format_sentinel_check(res: dict[str, Any]) -> str:
@@ -1423,6 +1536,7 @@ __all__ = [
     "sentinel_path",
     "sentinels_dir",
     "set_sentinel",
+    "sweep_completed_auto_sentinels",
     "sync_epic_auto_sentinel",
     "validate_slug",
     "validate_status",
