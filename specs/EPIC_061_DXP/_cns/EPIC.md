@@ -1,7 +1,7 @@
 ---
 id: EPIC_061_DXP
 title: "Auto-Sentinel Sweep, Instant Sentinel Controls & FinOps Pricing Help (v2.7.2)"
-status: active
+status: complete
 scope: "Sweep completed auto-sentinels in GC/housekeep/CLI/Dashboard, make POST /api/sentinels instant with button busy state, and add inline pricing help + FinOps Handbook link across all 14 Dashboard locales."
 supersedes: []
 superseded_by: []

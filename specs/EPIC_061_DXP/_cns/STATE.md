@@ -1,6 +1,6 @@
 # Auto-Sentinel Sweep, Instant Sentinel Controls & FinOps Pricing Help (v2.7.2): live state
 
-Last checkpoint: **2026-12-21 20:38 ET** (`_cns/` created). `epic.py checkpoint` rewrites this stamp with the current ET time after render and `validate --strict` succeed; history is in `LOG/`.
+Last checkpoint: **2026-12-21 23:26 ET** (`_cns/` created). `epic.py checkpoint` rewrites this stamp with the current ET time after render and `validate --strict` succeed; history is in `LOG/`.
 
 ## Read in this order
 
