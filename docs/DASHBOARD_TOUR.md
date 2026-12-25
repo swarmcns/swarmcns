@@ -2,7 +2,7 @@
 
 Visual walkthrough of the zero-CDN, 14-language local **SwarmCNS™ Dashboard** (`cns ui` / `epic.py site serve`). *All screenshots below come from the bundled synthetic **Demo Project** ([`examples/showcase-demo/`](../examples/showcase-demo/) — 16 epics, 152 cards, 38 decisions, and 353 Knowledge Graph nodes across 947 edges). Nothing in `examples/` is ever copied into your repo.*
 
-- **14-Language Localization & Full RTL:** Switch the Dashboard between English, Spanish, French, German, Portuguese, Japanese, Simplified & Traditional Chinese, Arabic (RTL), Korean, Hindi, Italian, Dutch, and Hebrew (RTL) (`2,765` UI keys × `14` locales) from **Settings** across writable, read-only, and offline static builds — including localized `<cns-progress-map>` public embed widgets.
+- **14-Language Localization & Full RTL:** Switch the Dashboard between English, Spanish, French, German, Portuguese, Japanese, Simplified & Traditional Chinese, Arabic (RTL), Korean, Hindi, Italian, Dutch, and Hebrew (RTL) (`2,894` UI keys × `14` locales) from **Settings** across writable, read-only, and offline static builds — including localized `<cns-progress-map>` public embed widgets.
 - **Multi-Monitor Pop-Out & Dock-Back Tabs:** Click **`↗ Pop Out`** beside **Collapse All** to float any active tab (including **Modules**) into its own slim window with **`↙ Dock Back`** and live cross-window synchronization for themes, languages, and card or board updates.
 
 Launch the full interactive showcase locally in one command (see **[Demo Project & Collision Lab Handbook](handbooks/DEMO_AND_COLLISION_LAB_HANDBOOK.md)**):
@@ -21,15 +21,16 @@ python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766
 4. [Epics & Specs Reader](#epics--specs-reader)
 5. [Graphs — Dependency DAG](#graphs--dependency-dag)
 6. [Graphs — Knowledge Graph & Universal Search (353 Nodes · 947 Edges)](#graphs--knowledge-graph--universal-search-353-nodes--947-edges)
-7. [Audit & Rules — Decisions, Evidence Audit & 4-Layer Rule Health](#audit--rules--decisions-evidence-audit--4-layer-rule-health)
-8. [Chronology Timeline](#chronology-timeline)
-9. [Board & Swarms — Live Presence, Sentinels, Master Orchestrator & Inbox](#board--swarms--live-presence-sentinels-master-orchestrator--inbox)
-10. [Opt-In Autopilot v2 & Kill Switch](#opt-in-autopilot-v2--kill-switch)
-11. [Human Inbox & Message Reader Tray](#human-inbox--message-reader-tray)
-12. [Team Governance, Supply-Chain Trust & Hardware/Budget Caps](#team-governance-supply-chain-trust--hardwarebudget-caps)
-13. [Settings, Stream Governance, Upstream Drift Radar & Optional Model Routing (`cns models`)](#settings-stream-governance-upstream-drift-radar--optional-model-routing-cns-models)
-14. [Instant `⌘K` / `Ctrl+K` Command Palette](#instant-k--ctrlk-command-palette)
-15. [Live Multi-Swarm Metaswarm Negotiation](#live-multi-swarm-metaswarm-negotiation)
+7. [Graphs — Hebbian Memory Graph (Live Edge-Strength Heat)](#graphs--hebbian-memory-graph-live-edge-strength-heat)
+8. [Audit & Rules — Decisions, Evidence Audit & 4-Layer Rule Health](#audit--rules--decisions-evidence-audit--4-layer-rule-health)
+9. [Chronology Timeline](#chronology-timeline)
+10. [Board & Swarms — Live Presence, Sentinels, Master Orchestrator & Inbox](#board--swarms--live-presence-sentinels-master-orchestrator--inbox)
+11. [Opt-In Autopilot v2 & Kill Switch](#opt-in-autopilot-v2--kill-switch)
+12. [Human Inbox & Message Reader Tray](#human-inbox--message-reader-tray)
+13. [Team Governance, Supply-Chain Trust & Hardware/Budget Caps](#team-governance-supply-chain-trust--hardwarebudget-caps)
+14. [Settings, Stream Governance, Upstream Drift Radar & Optional Model Routing (`cns models`)](#settings-stream-governance-upstream-drift-radar--optional-model-routing-cns-models)
+15. [Instant `⌘K` / `Ctrl+K` Command Palette](#instant-k--ctrlk-command-palette)
+16. [Live Multi-Swarm Metaswarm Negotiation](#live-multi-swarm-metaswarm-negotiation)
 
 ---
 
@@ -104,6 +105,18 @@ Overview displays the 3-mode Live Progress Map, active-epic KPIs, the Next-Batch
 ## Graphs — Knowledge Graph & Universal Search (353 Nodes · 947 Edges)
 
 ![SwarmCNS Dashboard Knowledge Graph](images/dashboard-knowledge.png)
+
+[↑ Back to Top](#table-of-contents)
+
+---
+
+## Graphs — Hebbian Memory Graph (Live Edge-Strength Heat)
+
+Open **Graphs → Hebbian Memory** (live server only, backed by read-only privacy-partitioned `GET /api/recall/graph`) to inspect your local GraphRAG memory network:
+
+- **Edge Heat & Weight Encoding:** Color encodes live 90-day decayed Hebbian reinforcement (`1.0× Cold` slate → `1.25× Warm` amber → `1.6× Hot` coral-orange → `2.0× Myelinated` magenta glow), stroke width encodes effective strength (`base_weight × hebbian_boost`), dashed lines distinguish `owns_paths` code-overlap and tension edges, and midpoint chevrons indicate edge direction cleanly without covering node labels.
+- **Lenses & Filters:** Switch between **Semantic + Hot** (default, hiding cold `owns_paths` noise while surfacing every reinforced trail), **Hot Trails** (reinforced edges only), and **Full + Code Overlap**, and filter by Epic, Min Strength, or Cross-Epic bridges.
+- **Non-Mutating Query Highlighting & Inspector:** Enter a recall query to illuminate anchor hits and bridge paths (`?reinforce=0`, never inflating weights), drag nodes or pan/zoom the canvas, click any node or edge to inspect exact weights, hits, and provenance rings (**Receipt-verified**, **Human-reviewed**, **Unverified**), and jump straight into **Open Card**, **Open Decision**, or **Open Spec**.
 
 [↑ Back to Top](#table-of-contents)
 

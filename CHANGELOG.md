@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.7.4 — 2026-12-25
+
+### Added
+- **Interactive Hebbian Memory Graph in the Dashboard Graphs Tab (`framework/cns_recall.py`, `framework/cns_site.py`, `framework/site_assets/app.js`, `framework/site_assets/styles.css`):** Added **Hebbian Memory** as the 3rd graph inside **Graphs** (**Dependency DAG** | **Knowledge Graph** | **Hebbian Memory**), powered by a strictly read-only, privacy-partitioned `cns_recall.export_recall_graph()` helper and `GET /api/recall/graph` endpoint (with viewer-isolated `ETag`/`304` caching, monolithic SQLite & per-scope shard support, and static-export fail-closed isolation).
+  - Encodes live 90-day decayed Hebbian reinforcement (`1.0× Cold` → `1.25× Warm` → `1.6× Hot` → `2.0× Myelinated`) as an edge color heat scale, effective weight (`base_weight × hebbian_boost`) as line thickness, dashed styles for `owns_paths`/tension links, midpoint directional arrows, and node provenance rings (**Receipt-verified**, **Human-reviewed**, **Unverified**).
+  - Provides **Semantic + Hot** (default), **Hot Trails**, and **Full + Code Overlap** lenses, epic & min-strength filters, cross-epic toggle, non-mutating live recall query highlighting (`GET /api/recall?reinforce=0`), draggable nodes with pan/zoom/fit/re-layout, a clickable node/edge strength inspector with direct **Open Card** / **Open Decision** / **Open Spec** jump actions, Command Palette entry, SVG/PNG/JSON export parity, and full 14-locale RTL localization (`2,894` UI keys × `14` locales).
+
 ## 2.7.3 — 2026-12-22
 
 ### Fixed

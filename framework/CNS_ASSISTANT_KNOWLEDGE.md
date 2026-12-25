@@ -1,6 +1,6 @@
 # SwarmCNS™ Assistant Knowledge Base
 
-- **SwarmCNS Version:** `2.7.3`
+- **SwarmCNS Version:** `2.7.4`
 - **License:** Fair Source (`FSL-1.1-Apache-2.0`) Core + `Apache-2.0` Edge (`actions/cns-proof-check/`, `plugins/`, skills, `examples/ci/`); plain-English guide in `docs/LICENSING.md`; commercial/OEM licenses & enterprise support via `support@swarmcns.ai`; historical releases `<= v1.10.x` (`novaspivack/eos`) remain `AGPL-3.0-only`
 - **Maintainer Rule:** Whenever any SwarmCNS feature, CLI command, Dashboard control, or coordination safeguard is added or changed, update this file and keep `SwarmCNS Version` synchronized with `framework/cns_version.py` and `CHANGELOG.md`.
 
@@ -68,7 +68,7 @@
   - *Lifecycle, Governance & Verification:* `QUALITY_GATES_REMOTE_LEASES_AND_FORK_MODE_HANDBOOK.md`, `CNS_BEST_PRACTICES_HANDBOOK.md`, `BREAKTHROUGH_DISCOVERY_HANDBOOK.md`, `FORMAL_VERIFICATION_HANDBOOK.md`, `INCIDENT_AND_RECOVERY_RUNBOOK.md`, `ADOPTING_EXISTING_REPO_HANDBOOK.md`, `RULES_AND_CONFLICT_LINTER_HANDBOOK.md`, `DEMO_AND_COLLISION_LAB_HANDBOOK.md`, `TEMPLATES_BLUEPRINTS_AND_DECKS_HANDBOOK.md`, `CUSTOM_MODULES_DEVELOPMENT_HANDBOOK.md`, `PR_PROOF_PACKETS_AND_TRUST_HANDBOOK.md`, `CROSS_MODEL_VERIFICATION_AND_SKEPTIC_HANDBOOK.md`, `RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md`, `AUTOPILOT_REFLEX_AND_ACP_HANDBOOK.md`, `INBOX_TRIAGE_AND_EMAIL_BRIDGE_HANDBOOK.md`, `HOT_PATH_PROFILING_AND_SPEEDUP_HANDBOOK.md`, `RIGOROUS_DESIGN_METHODOLOGY_HANDBOOK.md`, `SRE_AND_INCIDENT_OPS_HANDBOOK.md`, `AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md`, `COMMUNITY_SUPPORT_CONTROL_PLANE_HANDBOOK.md`, `KNOWLEDGE_FACTORY_HANDBOOK.md`, `BACKGROUND_SERVICES_AND_AUTOSTART_HANDBOOK.md`.
   - *Bridges, Optional Modules & Community:* `UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md`, `COMMUNITY_SWARM_PORTAL_HANDBOOK.md`, `WEBHOOKS_AND_AUTOMATION_BRIDGES_HANDBOOK.md`, `IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md`, `TRACKER_AND_CRM_BRIDGE_HANDBOOK.md`, `OPENRESEARCH_AND_SCIENTIFIC_SWARMS_HANDBOOK.md`, `RELEASES_AND_POSTMORTEMS_HANDBOOK.md`, `RESEARCH_AND_THEORY_HANDBOOK.md`, `EXPERIMENTS_AND_AUTORESEARCH_HANDBOOK.md`, `LEAN_PROOF_SWARMS_HANDBOOK.md`, `CRM_OUTREACH_AND_OPS_HANDBOOK.md`, `KNOWLEDGE_BASE_AND_NON_CODE_HANDBOOK.md`.
 
-## Core Multi-Agent & Metaswarm Safeguards (`v0.5.4` – `v2.7.3`)
+## Core Multi-Agent & Metaswarm Safeguards (`v0.5.4` – `v2.7.4`)
 1. **Atomic Card Claiming, Pre-Dispatch Claiming, Precedence Gate & `claim_epoch` (`epic.py claim` / `release`):**
    - Uses POSIX `flock` + compare-and-swap writes on the primary checkout (`git rev-parse --git-common-dir`) so concurrent IDEs or worktrees cannot double-claim cards.
    - **Pre-Dispatch Claim Rule for Swarm Coordinators:** `/swarm` coordinators (and multi-subagent orchestrators) run `epic.py claim <ID>` on the primary checkout *before* dispatching isolated worker branches/worktrees (and `release --status done` on merge) so live locks, `.eos-board/presence.json`, and Dashboard Subway Map trains reflect active work in real time.

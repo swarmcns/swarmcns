@@ -1,7 +1,7 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: fe1c8fb5c41540683d90d4ad1f32d780caef14e085af40f4341ea45734d1fa4a -->
+<!-- cns-i18n-source-sha256: 2a133cdb9513d6689a4f1aedc32aac0c3a403afe0030e87e3990380d39bcdf37 -->
 
-# Inicio rápido de SwarmCNS™ (2 minutos — `v2.7.3`)
+# Inicio rápido de SwarmCNS™ (2 minutos — `v2.7.4`)
 
 > [!TIP]
 > **🌐 Idiomas de acceso rápido (8):** 🇺🇸 [English](../../QUICKSTART.md) · 🇨🇳 [简体中文](QUICKSTART.zh-CN.md) · 🇯🇵 [日本語](QUICKSTART.ja.md) · 🇰🇷 [한국어](QUICKSTART.ko.md) · 🇪🇸 **Español** · 🇧🇷 [Português](QUICKSTART.pt-BR.md) · 🇩🇪 [Deutsch](QUICKSTART.de.md) · 🇫🇷 [Français](QUICKSTART.fr.md)
@@ -11,7 +11,7 @@
 > **SwarmCNS es el sistema nervioso agéntico.**
 > **Una innovadora capa de coordinación multiplataforma para agentes de IA y enjambres.**
 
-**Potencia en menos de dos minutos los agentes de programación con IA que ya pagas — con cero servidores en la nube, cero bases de datos y cero claves de API obligatorias.** Tus modelos de código e IDEs son los **cerebros**; **SwarmCNS (CNS)** (`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`) los conecta en archivos planos de Git dentro de tu repositorio, otorgando a agentes aislados entre chats, IDEs y máquinas memoria compartida, reflejos locales de `$0`, coordinación a prueba de colisiones y homeostasis de seguridad. **Núcleo ligero por defecto — empieza con `cns init --profile light` o `full`, y añade Verificación entre Modelos (`Writer != Auditor`), personas, equipos, flujos componibles, paneles, puertas y enrutamiento de modelos solo cuando decidas activarlos.** Esta guía sirve tanto para quienes evalúan SwarmCNS por primera vez probando la demostración incluida como para ingenieros que configuran cualquiera de los flujos de trabajo de SwarmCNS (consulta [CHANGELOG.md](../../CHANGELOG.md#273--2026-12-22) para ver las notas de la versión `v2.7.3`).
+**Potencia en menos de dos minutos los agentes de programación con IA que ya pagas — con cero servidores en la nube, cero bases de datos y cero claves de API obligatorias.** Tus modelos de código e IDEs son los **cerebros**; **SwarmCNS (CNS)** (`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`) los conecta en archivos planos de Git dentro de tu repositorio, otorgando a agentes aislados entre chats, IDEs y máquinas memoria compartida, reflejos locales de `$0`, coordinación a prueba de colisiones y homeostasis de seguridad. **Núcleo ligero por defecto — empieza con `cns init --profile light` o `full`, y añade Verificación entre Modelos (`Writer != Auditor`), personas, equipos, flujos componibles, paneles, puertas y enrutamiento de modelos solo cuando decidas activarlos.** Esta guía sirve tanto para quienes evalúan SwarmCNS por primera vez probando la demostración incluida como para ingenieros que configuran cualquiera de los flujos de trabajo de SwarmCNS (consulta [CHANGELOG.md](../../CHANGELOG.md#274--2026-12-25) para ver las notas de la versión `v2.7.4`).
 
 > [!NOTE]
 > La versión en [inglés (`QUICKSTART.md`)](../../QUICKSTART.md) es la fuente canónica de verdad; se agradecen las mejoras mediante PR de hablantes nativos.

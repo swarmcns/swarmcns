@@ -19878,17 +19878,12 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       ln.addEventListener("mouseleave", () => {
         if (!dragMode) clearHover();
       });
-      ln.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        state.hebbianSelectedEdgeKey = ln.dataset.edgeKey;
-        state.hebbianSelectedNodeId = null;
-        renderHebbianGraph(el, { skipFetch: true });
-      });
     });
 
-    // Pointer drag (pan canvas OR drag individual node)
+    // Pointer drag (pan canvas OR drag individual node; click node OR edge without drag selects it)
     let dragMode = null; // "pan" | "node" | null
     let dragNodeId = null;
+    let dragEdgeKey = null;
     let dragMoved = false;
     let startX = 0;
     let startY = 0;
@@ -19900,18 +19895,21 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     const onPointerDown = (ev) => {
       if (ev.button !== 0) return;
       const nodeEl = ev.target && ev.target.closest ? ev.target.closest(".hebbian-node") : null;
+      const edgeEl = !nodeEl && ev.target && ev.target.closest ? ev.target.closest(".hebbian-edge") : null;
       startX = ev.clientX;
       startY = ev.clientY;
       dragMoved = false;
       if (nodeEl && nodeEl.dataset.nodeId && pos.has(nodeEl.dataset.nodeId)) {
         dragMode = "node";
         dragNodeId = nodeEl.dataset.nodeId;
+        dragEdgeKey = null;
         const p = pos.get(dragNodeId);
         startNodeX = p.x;
         startNodeY = p.y;
       } else {
         dragMode = "pan";
         dragNodeId = null;
+        dragEdgeKey = edgeEl && edgeEl.dataset.edgeKey ? edgeEl.dataset.edgeKey : null;
         startPanX = state.hebbianPanX;
         startPanY = state.hebbianPanY;
         stage.classList.add("dragging");
@@ -19965,9 +19963,11 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     const onPointerUp = (ev) => {
       if (!dragMode) return;
       const wasNode = dragMode === "node" ? dragNodeId : null;
+      const wasEdge = dragMode === "pan" ? dragEdgeKey : null;
       const wasMoved = dragMoved;
       dragMode = null;
       dragNodeId = null;
+      dragEdgeKey = null;
       stage.classList.remove("dragging");
       if (stage.releasePointerCapture) {
         try { stage.releasePointerCapture(ev.pointerId); } catch (_e) {}
@@ -19976,6 +19976,21 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         state.hebbianSelectedNodeId = wasNode;
         state.hebbianSelectedEdgeKey = null;
         renderHebbianGraph(el, { skipFetch: true });
+      } else if (!wasMoved && wasEdge) {
+        state.hebbianSelectedEdgeKey = wasEdge;
+        state.hebbianSelectedNodeId = null;
+        renderHebbianGraph(el, { skipFetch: true });
+      }
+    };
+
+    const onPointerCancel = (ev) => {
+      if (!dragMode) return;
+      dragMode = null;
+      dragNodeId = null;
+      dragEdgeKey = null;
+      stage.classList.remove("dragging");
+      if (stage.releasePointerCapture) {
+        try { stage.releasePointerCapture(ev.pointerId); } catch (_e) {}
       }
     };
 
@@ -20001,6 +20016,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     stage.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("pointermove", onPointerMove);
     window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerCancel);
     stage.addEventListener("wheel", onWheel, { passive: false });
     stage.addEventListener("keydown", onKeyDown);
     window.addEventListener("resize", onResize);
@@ -20009,6 +20025,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       stage.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerCancel);
       stage.removeEventListener("wheel", onWheel);
       stage.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("resize", onResize);

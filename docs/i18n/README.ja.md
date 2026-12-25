@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: c11a84b390abbfd24bf37eea2dcbb9c9558b9958c22751ff2f7b1c52dbfbb1d0 -->
+<!-- cns-i18n-source-sha256: 27f8eef2601d0c7790e05df12eb57a71938744a513ecced0ec0b2996607d1d05 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI コーディングエージェントの中枢神経系](../../docs/images/swarmcns-cover.png)
 
@@ -83,7 +83,7 @@ Claude Code、Codex、Antigravity、Cursor に内蔵されたエージェント�
 - **デバイス・チームをまたぐクロス IDE メタスウォーム（プレーン Git で実現）:** Claude Code、Codex、Antigravity、Cursor、Gemini CLI、OpenClaw を、1 台のノート PC でも複数マシンでも分散チームでも、クラウドサーバーや DB なしで同時に動かせます。アンビエントなピア検出、`<200ms` の事前整合チェック、ファイル所有ロック、リンクされた Git ワークツリー、署名付き Git ref により、マージ競合なく並列エージェントを協調させます（[ローカルメタスウォームハンドブック](../../docs/handbooks/LOCAL_METASWARM_HANDBOOK.md) · [マルチユーザー管理ハンドブック](../../docs/handbooks/MULTI_USER_METASWARM_ADMIN_HANDBOOK.md)）。
 - **暗号学的 PR 検証（`Verified by SwarmCNS`）とクロスモデルレビュー:** 「偽の完了」や形だけの AI プルリクエストレビューを終わらせます。完了した各タスクには、変更ファイルに厳密に紐づいた改ざん検知可能な SHA-256 テストレシート、自分のコードを自分で採点させない任意の `Writer != Auditor` クロスモデルレビュー、ブラインドホールドアウト検証が付き、5 行の GitHub Action が未検証やスコープ逸脱の PR をマージ前にブロックします（[PR 証明と信頼ハンドブック](../../docs/handbooks/PR_PROOF_PACKETS_AND_TRUST_HANDBOOK.md) · [クロスモデル検証ハンドブック](../../docs/handbooks/CROSS_MODEL_VERIFICATION_AND_SKEPTIC_HANDBOOK.md)）。
 - **タイムトラベル巻き戻し・ネガティブメモリ・因果的意思決定ロールバック:** エージェントが行き詰まったときや設計判断が誤りだったときに安全に復旧できます。`cns rewind` は失敗した試行を巻き戻しつつ構造化された「ネガティブメモリ」を保存し、次のエージェントが同じ過ちを繰り返さないようにします。また因果的意思決定ロールバックにより、人間のコミットを上書きせずに依存作業を安全にほどけます（[ワークツリー & `cns rewind` ハンドブック](../../docs/handbooks/WORKTREE_AND_REWIND_HANDBOOK.md) · [自律プロジェクトライフサイクルハンドブック](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md)）。
-- **ゼロコスト Git メモリ・Hebbian GraphRAG リコール・鮮度チェック:** チャットがリセットされてもアーキテクチャの文脈を失いません。SwarmCNS は意思決定・仕様・チーム知見を Git で直接バージョン管理し、どの修正や設計が実際に役立ったかを学習して自己強化する Hebbian GraphRAG リコール（`cns recall`）でローカル索引を作成します。さらに `cns resolve` でエクスポート済み文書が最新の決定に裏付けられているか検証でき、ベクター DB 料金は一切不要です（[ナレッジファクトリハンドブック](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md)）。
+- **ゼロコスト Git メモリ・Hebbian GraphRAG リコール・鮮度チェック:** チャットがリセットされてもアーキテクチャの文脈を失いません。SwarmCNS は意思決定・仕様・チーム知見を Git で直接バージョン管理し、どの修正や設計が実際に役立ったかを学習して自己強化する Hebbian GraphRAG リコール（`cns recall`）でローカル索引を作成します。さらに `cns resolve` でエクスポート済み文書が最新の決定に裏付けられているか検証でき、ベクター DB 料金は一切不要です（ダッシュボードの **Graphs → ヘッブ記憶グラフ** でエッジ強度ヒートマップとしてライブ可視化可能）（[ナレッジファクトリハンドブック](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [ダッシュボードツアー](../../docs/DASHBOARD_TOUR.md)）。
 - **取りこぼしゼロのフォローオン台帳とマルチストリーム・バックグラウンドチェーン:** フォローアップ作業や未解決の判断がチャットのスクロールに埋もれるのを防ぎます。SwarmCNS はチャット・ダッシュボード・MCP・Autopilot からフォローオンを自動収集・追跡し（`cns followon`）、1 つのオーケストレーターがマルチストリームのバックグラウンドチェーン（`cns chain`）を手動プロンプト監視なしで順次実行できます（[自律プロジェクトライフサイクルハンドブック](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md) · [プログラムオーケストレーターハンドブック](../../docs/handbooks/PROGRAM_ORCHESTRATOR_HANDBOOK.md)）。
 - **憲法型 Autopilot・合成可能ワークフロー・チーム・弁証法パネル（オプトイン）:** ソロ開発では手間ゼロの軽量 Git カードから始め、必要なときだけ自律オーケストレーションを有効化できます。境界付きマルチウェーブ Autopilot（自己修復リトライ、支出上限、`$0` 自己メンテナンス、人間所有の AI 憲法）へ段階的に拡張でき、純 YAML の再利用ワークフロー、人間の席を持つ専門チーム、難解な設計・デバッグの膠着を破る複数ラウンドの弁証法レビューパネルを組み合わせられます（[ワークフロー・チーム・パネルハンドブック](../../docs/handbooks/WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md) · [ブレークスルー発見ハンドブック](../../docs/handbooks/BREAKTHROUGH_DISCOVERY_HANDBOOK.md)）。
 - **プラガブルなストレージバックエンドとマルチサイロ隔離:** 最初は設定不要のプレーン Git Markdown で始め、厳格なデータ境界が必要なチームは外部コンパニオンリポジトリ、ローカル SQLite DB、またはカスタムストレージプラグインを接続できます。公開ロードマップ、創業者限定の非公開メモ、部門別サイロを 1 つのワークスペース内で安全に共存させ、CLI・ダッシュボード・検索・MCP の全体で可視性隔離を自動適用します（[ストレージ基盤ガイド](../../docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md)）。
@@ -155,12 +155,13 @@ cns ui
 
 ---
 
-## `v2.7.3` の新機能
+## `v2.7.4` の新機能
 
-- **グローバル IDE 設定に対する `DOC-24` 監査のスコープ限定:** `cns doctor` はホームディレクトリの共有 IDE MCP 設定（`~/.gemini/config/mcp_config.json`、`~/.cursor/mcp.json`）では SwarmCNS エントリと `cns_mcp_*` トークンのみを対象とし、無関係なサードパーティ MCP サーバーでの誤検知を解消しつつ、リポジトリ内設定の厳格な全体検査を維持します（[`CHANGELOG.md#273--2026-12-22`](../../CHANGELOG.md#273--2026-12-22)）。
-- **インストール手順のサプライチェーン注意喚起＆CI 安定化:** [docs/INSTALLATION.md](../../docs/INSTALLATION.md) と [IDE プラグイン・ハンドブック](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) に第三者スキルランキング経由の導入を避ける注意を明記（ネイティブ OpenAI Codex `.agents/skills/` と公式 `swarmcns/swarmcns` を維持）し、高負荷ランナーおよび ET 午前 0 時跨ぎの CI テスト揺らぎを修正しました。
+- **ダッシュボードにインタラクティブなヘッブ記憶グラフを追加（`Graphs → ヘッブ記憶グラフ`）:** 依存関係 DAG・ナレッジグラフと並べてローカル GraphRAG 記憶ネットワークを可視化できます。ライブのヘッブ強化熱量（90日半減期、`1.0× コールド` → `2.0× 髄鞘化`）によるエッジ色分け、実効重みに応じた線幅、**意味リンク + ホット** / **ホット経路のみ** / **全体 + コード重複**レンズ、非破壊リコールクエリ強調、来歴リング、14言語 RTL に完全対応しています（[ダッシュボードツアー](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#274--2026-12-25`](../../CHANGELOG.md#274--2026-12-25)）。
 
 ### 最近のリリース
+
+- **グローバル IDE 設定向け `DOC-24` スコープ限定・サプライチェーン注意・CI 安定化（`v2.7.3`）:** `cns doctor` のユーザーホーム IDE MCP 検査（`DOC-24`）を SwarmCNS エントリと `cns_mcp_*` トークンに限定し、第三者スキルランキングへの注意喚起と CI テスト安定化を行いました（[`CHANGELOG.md#273--2026-12-22`](../../CHANGELOG.md#273--2026-12-22)）。
 
 - **完了済み自動センチネル整理・メモリ検索・Kanban ガード＆Next Batch（`v2.7.2`）:** 自動センチネル整理、`<10ms` 応答、**メモリ**改称と全画面「カード／仕様／決定を開く」、展開可能な 5 区分 **Next Batch**、Kanban 優先度保護、14 言語 FinOps 料金ヘルプを追加しました（[`CHANGELOG.md#272--2026-12-21`](../../CHANGELOG.md#272--2026-12-21)）。
 
@@ -226,7 +227,7 @@ cns upstream status
 
 SwarmCNS は Cursor、Claude Code、Codex、Antigravity をまたいで約 **1,500 万行のエージェントコード**を書いてきた実践から生まれ、やがて SwarmCNS 自身を使って自らのコードベース上のマルチ IDE メタスウォームを協調させるまでに育ちました。**Nova Spivack** が作成・保守し、以下のツール群が協働して構築しました：
 
-1. **Antigravity** — SwarmCNS `v0.1` から `v2.7.3` にかけての主要ビルダーおよびマルチエージェント・メタスウォームオーケストレーター。Git ネイティブコア CLI、MCP サーバー、ローカルダッシュボード、オプションモジュール、形式検証スイートを牽引。
+1. **Antigravity** — SwarmCNS `v0.1` から `v2.7.4` にかけての主要ビルダーおよびマルチエージェント・メタスウォームオーケストレーター。Git ネイティブコア CLI、MCP サーバー、ローカルダッシュボード、オプションモジュール、形式検証スイートを牽引。
 2. **Claude Code** — クロス IDE 共同開発、任意の Theory & Reasoning モジュール貢献、マルチセッション検証。
 3. **Codex** — クロス IDE 協調テスト、CLI の洗練、コードレビュー。
 4. **Grok Build（旧 Cursor）** — クロス IDE 協調テスト、ワークスペース統合、UI 反復改善。

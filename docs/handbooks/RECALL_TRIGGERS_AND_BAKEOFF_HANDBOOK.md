@@ -90,6 +90,13 @@ python3 cns/epic.py recall "auth token" --no-decay --exclude-private --json
 python3 cns/epic.py recall "auth token" --semantic
 ```
 
+#### Inspecting the Live Hebbian Memory Graph (`Graphs → Hebbian Memory`)
+
+In the live local Dashboard (`cns ui` / `epic.py site serve`), open **Graphs → Hebbian Memory** (`GET /api/recall/graph`, strictly read-only and never embedded in static site exports) to inspect the weighted GraphRAG topology directly:
+
+- **Edge Heat & Weight Encoding:** Edge color maps live 90-day decayed Hebbian boost (`1.0× Cold` slate → `1.25× Warm` amber → `1.6× Hot` coral-orange → `2.0× Myelinated` magenta glow), stroke thickness maps effective strength (`base_weight × hebbian_boost`), dashed lines separate `owns_paths` code-overlap and contradiction edges from explicit semantic links, and node rings show provenance tiers (`verified_by_receipt`, `human_reviewed`, `unverified_claim`).
+- **Lenses & Non-Mutating Query Highlighting:** Switch between **Semantic + Hot**, **Hot Trails**, and **Full + Code Overlap**, filter by Epic, Min Strength, or Cross-Epic bridges, or enter a query in **Highlight recall query…** (`GET /api/recall?reinforce=0`) to illuminate anchors and bridges without mutating Hebbian reinforcement counts.
+
 ### Step 2: Add Read-Only `wake_on:` Triggers to Deferred Cards
 
 Add a `wake_on:` mapping to any `status: deferred` or `hold: true` card front matter, then audit health with `epic.py doctor`:

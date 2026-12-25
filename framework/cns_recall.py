@@ -13157,22 +13157,32 @@ def _assemble_recall_graph_payload(
         is_sym = rel in _SYMMETRIC_RELATIONS
         c_src, c_dst = (src, dst) if (not is_sym or src <= dst) else (dst, src)
 
-        h_rec = hebbian_rows.get((src, dst, rel))
+        candidates: list[tuple[float, float]] = []
+        h_fwd = hebbian_rows.get((src, dst, rel))
+        if h_fwd is not None:
+            candidates.append(h_fwd)
         if is_sym:
             h_rev = hebbian_rows.get((dst, src, rel))
-            if h_rev is not None and (h_rec is None or h_rev[1] > h_rec[1]):
-                h_rec = h_rev
+            if h_rev is not None:
+                candidates.append(h_rev)
 
         decayed_hits = 0.0
         boost = 1.0
         last_ep: float | None = None
-        if h_rec is not None:
-            decayed_hits, boost = compute_hebbian_edge_boost(
-                h_rec[0],
-                last_traversed_epoch=h_rec[1],
+        for cand_hits, cand_ep in candidates:
+            c_dec, c_boost = compute_hebbian_edge_boost(
+                cand_hits,
+                last_traversed_epoch=cand_ep,
                 now_epoch=now_epoch,
             )
-            last_ep = float(h_rec[1])
+            if (
+                last_ep is None
+                or c_boost > boost
+                or (c_boost == boost and (c_dec > decayed_hits or (c_dec == decayed_hits and cand_ep > last_ep)))
+            ):
+                decayed_hits = c_dec
+                boost = c_boost
+                last_ep = float(cand_ep)
 
         eff_wt = float(base_wt) * float(boost)
         key = (c_src, c_dst, rel)
@@ -13756,21 +13766,29 @@ def export_recall_graph(
                 index_available=False,
             )
         try:
+            existing_tables = _get_existing_tables(conn)
+            if "docs" not in existing_tables:
+                return _empty_recall_graph_payload(
+                    root=root,
+                    eff_viewer=eff_viewer,
+                    eff_exclude_private=eff_exclude_private,
+                    eff_static=eff_static,
+                    visibility_decision=gate_base,
+                    now_epoch=eff_now,
+                    index_available=False,
+                )
             doc_records: dict[str, dict[str, Any]] = {
                 str(r["doc_id"]): dict(r)
-                for r in conn.execute(
-                    "SELECT doc_id, kind, epic_id, card_id, status, visibility, is_private, "
-                    "standing, updated_epoch, rel_path, mtime_ns, title, review_status, provenance_tier, scope_id "
-                    "FROM docs"
-                ).fetchall()
+                for r in conn.execute("SELECT * FROM docs").fetchall()
             }
             meta_by_id: dict[str, dict[str, Any]] = {}
-            for mr in conn.execute("SELECT doc_id, meta_json FROM doc_meta").fetchall():
-                try:
-                    meta_by_id[str(mr["doc_id"])] = json.loads(str(mr["meta_json"]))
-                except Exception as exc:  # noqa: BLE001
-                    _LOGGER.debug("Ignoring malformed doc_meta JSON for %s: %s", mr["doc_id"], exc)
-                    meta_by_id[str(mr["doc_id"])] = {}
+            if "doc_meta" in existing_tables:
+                for mr in conn.execute("SELECT doc_id, meta_json FROM doc_meta").fetchall():
+                    try:
+                        meta_by_id[str(mr["doc_id"])] = json.loads(str(mr["meta_json"]))
+                    except Exception as exc:  # noqa: BLE001
+                        _LOGGER.debug("Ignoring malformed doc_meta JSON for %s: %s", mr["doc_id"], exc)
+                        meta_by_id[str(mr["doc_id"])] = {}
 
             private_flags: dict[str, bool] = {}
             doc_scopes: dict[str, str] = {}
@@ -13806,7 +13824,6 @@ def export_recall_graph(
                     continue
                 allowed_nodes.add(did)
 
-            existing_tables = _get_existing_tables(conn)
             hebbian_read_tables = (
                 ("edge_reinforcement_public",)
                 if (eff_exclude_private or eff_static)
@@ -13826,10 +13843,14 @@ def export_recall_graph(
                     if prev_h is None or h_epoch > prev_h[1]:
                         hebbian_rows[hkey] = (h_hits, h_epoch)
 
-            raw_edges: list[tuple[str, str, str, float]] = [
-                (str(erow["src_id"]), str(erow["dst_id"]), str(erow["rel"]), float(erow["weight"]))
-                for erow in conn.execute("SELECT src_id, dst_id, rel, weight FROM edges").fetchall()
-            ]
+            raw_edges: list[tuple[str, str, str, float]] = (
+                [
+                    (str(erow["src_id"]), str(erow["dst_id"]), str(erow["rel"]), float(erow["weight"]))
+                    for erow in conn.execute("SELECT src_id, dst_id, rel, weight FROM edges").fetchall()
+                ]
+                if "edges" in existing_tables
+                else []
+            )
         finally:
             conn.close()
 

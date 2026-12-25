@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: c11a84b390abbfd24bf37eea2dcbb9c9558b9958c22751ff2f7b1c52dbfbb1d0 -->
+<!-- cns-i18n-source-sha256: 27f8eef2601d0c7790e05df12eb57a71938744a513ecced0ec0b2996607d1d05 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -83,7 +83,7 @@ Claude Code、Codex、Antigravity 和 Cursor 内置的智能体集群都是临�
 - **跨设备、跨团队的跨 IDE 超级蜂群（基于纯 Git）：** 将 Claude Code、Codex、Antigravity、Cursor、Gemini CLI 和 OpenClaw 协同运行——无论是单台笔记本、多台机器还是分布式团队——都无需云服务器或数据库。环境感知的节点发现、`<200ms` 预检一致性校验、文件归属锁、关联 Git 工作树与签名 Git 引用让并行智能体高效协作而不发生合并冲突（[本地超级蜂群手册](../../docs/handbooks/LOCAL_METASWARM_HANDBOOK.md) · [多用户管理手册](../../docs/handbooks/MULTI_USER_METASWARM_ADMIN_HANDBOOK.md)）。
 - **密码学级 PR 验证（`Verified by SwarmCNS`）与跨模型复审：** 终结“虚假完成”和流于形式的 AI 拉取请求。每项已完成的任务都携带绑定到确切修改文件的防篡改 SHA-256 测试回执、可选的 `Writer != Auditor` 跨模型复审（让模型永不给自己打分）、盲测留出集校验，以及一个 5 行 GitHub Action，在合并前拦截未经验证或越界修改的 PR（[PR 证明与信任手册](../../docs/handbooks/PR_PROOF_PACKETS_AND_TRUST_HANDBOOK.md) · [跨模型验证手册](../../docs/handbooks/CROSS_MODEL_VERIFICATION_AND_SKEPTIC_HANDBOOK.md)）。
 - **时间旅行回溯、负记忆与因果决策回滚：** 当智能体陷入僵局或架构选择被证明有误时干净恢复。`cns rewind` 会回滚失败尝试并保存结构化的“负记忆”，防止下一个智能体重复同样的错误；因果决策回滚则能安全撤销下游依赖工作而不会覆盖人类提交（[工作树与 `cns rewind` 手册](../../docs/handbooks/WORKTREE_AND_REWIND_HANDBOOK.md) · [自主项目生命周期手册](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md)）。
-- **零成本 Git 记忆、Hebbian GraphRAG 召回与新鲜度校验：** 重置对话时不再丢失架构上下文。SwarmCNS 直接在 Git 中对决策、规格与团队经验进行版本控制，通过自强化的 Hebbian GraphRAG 召回（`cns recall`）在本地建立索引——学习哪些修复和设计路径在实践中真正奏效——并通过 `cns resolve` 验证导出的文档是否仍由最新决策支撑，零向量数据库费用（[知识工厂手册](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md)）。
+- **零成本 Git 记忆、Hebbian GraphRAG 召回与新鲜度校验：** 重置对话时不再丢失架构上下文。SwarmCNS 直接在 Git 中对决策、规格与团队经验进行版本控制，通过自强化的 Hebbian GraphRAG 召回（`cns recall`）在本地建立索引——学习哪些修复和设计路径在实践中真正奏效——并通过 `cns resolve` 验证导出的文档是否仍由最新决策支撑，零向量数据库费用（可在本地控制台 **Graphs → 赫布记忆图** 中以连边强度热力图实时可视化）（[知识工厂手册](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [控制台导览](../../docs/DASHBOARD_TOUR.md)）。
 - **零遗漏后续台账与多流后台链：** 不再让后续任务和待定决策淹没在聊天记录里。SwarmCNS 会自动在对话、仪表盘、MCP 和 Autopilot 中捕获并追踪持久化的后续事项（`cns followon`），并让单一编排器运行顺序化的多流后台任务链（`cns chain`），无需人工反复催促（[自主项目生命周期手册](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md) · [项目编排器手册](../../docs/handbooks/PROGRAM_ORCHESTRATOR_HANDBOOK.md)）。
 - **宪法级 Autopilot、可组合工作流、团队与辩证评审组（按需启用）：** 个人编码时使用零仪式感的轻量 Git 卡片，仅在需要时开启自主编排。平滑升级到受边界约束的多波次 Autopilot（自愈重试循环、花费上限、`$0` 自动维护与人类拥有的 AI 宪法），并可搭配纯 YAML 可复用工作流、含人类席位的专家团队以及多轮辩证评审组来打破高难度设计或调试僵局（[工作流、团队与评审组手册](../../docs/handbooks/WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md) · [突破性发现手册](../../docs/handbooks/BREAKTHROUGH_DISCOVERY_HANDBOOK.md)）。
 - **可插拔存储后端与多隔离域安全：** 默认从零配置的纯 Git Markdown 起步，也可在团队需要严格数据边界时接入外部伴随仓库、本地 SQLite 数据库或自定义存储插件。公开路线图、创始人私有笔记和部门数据隔离域可在同一个工作区中共存——CLI、仪表盘、搜索和 MCP 全链路自动执行可见性隔离，确保受限数据绝不外泄（[存储基底指南](../../docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md)）。
@@ -155,12 +155,13 @@ cns ui
 
 ---
 
-## `v2.7.3` 更新亮点
+## `v2.7.4` 更新亮点
 
-- **全局 IDE 配置的 `DOC-24` 精准范围体检：** `cns doctor` 现仅在用户主目录共享 IDE MCP 配置（`~/.gemini/config/mcp_config.json`、`~/.cursor/mcp.json`）中检查 SwarmCNS 条目与 `cns_mcp_*` 令牌，彻底消除第三方 MCP 服务器的误报，同时保持仓库内配置的严格全文件扫描与准确轮换建议（[`CHANGELOG.md#273--2026-12-22`](../../CHANGELOG.md#273--2026-12-22)）。
-- **安装文档供应链安全提示与 CI 稳定性增强：** 在 [docs/INSTALLATION.md](../../docs/INSTALLATION.md) 与 [IDE 插件手册](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) 中警示勿通过第三方技能排行榜安装（保留原生 OpenAI Codex `.agents/skills/` 与官方 `swarmcns/swarmcns` 仓库安装），并修复了高负载 CI 与美东午夜跨日测试抖动。
+- **控制台新增交互式赫布记忆图（`Graphs → 赫布记忆图`）：** 在依赖 DAG 与知识图谱旁直接探索本地 GraphRAG 记忆网络。连边按实时赫布强化热度（90 天半衰期，`1.0× 冷态` → `2.0× 髓鞘化`）着色并按有效权重调节线宽，提供**语义 + 热点**、**仅热点路径**和**全量 + 代码重叠**视角、无副作用召回查询高亮、溯源环以及 14 种语言完整 RTL 支持（[控制台导览](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#274--2026-12-25`](../../CHANGELOG.md#274--2026-12-25)）。
 
 ### 近期发布
+
+- **全局 IDE 配置 `DOC-24` 精准范围体检、供应链提示与 CI 稳定性（`v2.7.3`）：** `cns doctor` 将用户主目录 IDE MCP 检查（`DOC-24`）精准限定为 SwarmCNS 条目与 `cns_mcp_*` 令牌，安装文档补充第三方技能排行榜风险提示，并消除高负载与跨日 CI 抖动（[`CHANGELOG.md#273--2026-12-22`](../../CHANGELOG.md#273--2026-12-22)）。
 
 - **自动哨兵清理、记忆搜索、看板保护与 Next Batch 交互（`v2.7.2`）：** 自动清理已完成哨兵、`<10ms` 响应、更名**记忆**并全界面提供“打开卡片/规范/决策”、5 分组可展开 **Next Batch** 队列、看板优先级保护以及 14 语言 FinOps 计费说明（[`CHANGELOG.md#272--2026-12-21`](../../CHANGELOG.md#272--2026-12-21)）。
 
@@ -226,7 +227,7 @@ cns upstream status
 
 SwarmCNS 诞生于跨 Cursor、Claude Code、Codex 和 Antigravity 编写约 **1500 万行智能体代码**的实战之中——随后使用 SwarmCNS 自身来协调针对其代码库的多 IDE 超级蜂群。该项目由 **Nova Spivack** 创建并维护，由以下工具协同构建：
 
-1. **Antigravity** — 贯穿 SwarmCNS `v0.1` 至 `v2.7.3` 的主要构建者与多智能体超级蜂群编排器，主导了 Git 原生核心 CLI、MCP 服务器、本地仪表盘、可选模块与形式化验证套件。
+1. **Antigravity** — 贯穿 SwarmCNS `v0.1` 至 `v2.7.4` 的主要构建者与多智能体超级蜂群编排器，主导了 Git 原生核心 CLI、MCP 服务器、本地仪表盘、可选模块与形式化验证套件。
 2. **Claude Code** — 跨 IDE 协同开发、可选 Theory & Reasoning 模块贡献与多会话测试。
 3. **Codex** — 跨 IDE 协同测试、CLI 打磨与代码审查。
 4. **Grok Build（原 Cursor）** — 跨 IDE 协同测试、工作区集成与界面迭代。

@@ -329,3 +329,77 @@ def test_local_assistant_knows_hebbian_memory_graph(tmp_path: Path) -> None:
     reply = str(res.get("reply") or "")
     assert "Hebbian Memory" in reply
     assert "/api/recall/graph" in reply
+
+
+def test_export_recall_graph_readonly_db_missing_docs_degrades_gracefully(tmp_path: Path) -> None:
+    """P2 regression: read-only recall_index.sqlite lacking `docs` table returns empty payload instead of OperationalError."""
+    import os
+    import sqlite3
+
+    repo = tmp_path / "ro_card_only_repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "tester@example.com")
+    _git(repo, "config", "user.name", "Tester")
+    (repo / "README.md").write_text("# RO Card Index Only\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "init")
+
+    local_dir = repo / ".cns-local"
+    local_dir.mkdir(mode=0o700, exist_ok=True)
+    db_path = local_dir / "recall_index.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("CREATE TABLE card_index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        conn.commit()
+    finally:
+        conn.close()
+    os.chmod(db_path, 0o444)
+    try:
+        res = cns_recall.export_recall_graph(repo, exclude_private=False)
+        assert res["ok"] is True
+        assert res["index_available"] is False
+        assert res["nodes"] == []
+        assert res["edges"] == []
+    finally:
+        os.chmod(db_path, 0o600)
+
+
+def test_export_recall_graph_symmetric_edge_picks_stronger_decayed_boost(tmp_path: Path) -> None:
+    """P2 regression: symmetric owns_paths edge selects stronger decayed boost rather than merely newest timestamp."""
+    repo = _init_repo_with_hebbian_data(tmp_path)
+    now_ep = time.time()
+    src = "card:EPIC_001_ALP/S1-01"
+    dst = "card:EPIC_002_BET/S1-01"
+
+    with cns_recall.recall_index_lock(repo):
+        conn = cns_recall._open_recall_db(repo, create=False)
+        assert conn is not None
+        try:
+            cns_recall._ensure_hebbian_tables(conn)
+            # Direction A->B has 10 hits from 1 day ago (strong boost ~1.60x)
+            conn.execute(
+                "INSERT OR REPLACE INTO edge_reinforcement_public"
+                "(src_id, dst_id, rel, hits, weight_boost, last_traversed_epoch) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (src, dst, "owns_paths", 10.0, 1.599, now_ep - 86400.0),
+            )
+            # Direction B->A has only 1 hit right now (weaker boost ~1.17x)
+            conn.execute(
+                "INSERT OR REPLACE INTO edge_reinforcement_public"
+                "(src_id, dst_id, rel, hits, weight_boost, last_traversed_epoch) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (dst, src, "owns_paths", 1.0, 1.173, now_ep),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    g = cns_recall.export_recall_graph(repo, exclude_private=True, now_epoch=now_ep)
+    edge = next(
+        e for e in g["edges"]
+        if e["rel"] == "owns_paths" and {e["from"], e["to"]} == {src, dst}
+    )
+    assert edge["hebbian_boost"] > 1.50
+    assert edge["hebbian_hits"] > 9.0
+
