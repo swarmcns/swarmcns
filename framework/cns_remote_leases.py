@@ -282,24 +282,60 @@ def _board_dir_for(repo_root: Path) -> Path:
     return canon
 
 
-def _atomic_write_0600(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+def _spi_registry_for(repo_root: Path) -> Any:
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(str(tmp), 0o600)
-        os.replace(str(tmp), str(path))
-        os.chmod(str(path), 0o600)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+        import cns_storage  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover
+        from . import cns_storage  # type: ignore[no-redef]
+    return cns_storage, cns_storage.StoreRegistry.for_repo(repo_root)
+
+
+def _spi_read_text(path: Path, *, repo_root: Path) -> str | None:
+    try:
+        if not path.is_file() or path.is_symlink():
+            return None
+        cns_storage, reg = _spi_registry_for(repo_root)
+        prov = reg.get_provider(cns_storage.DEFAULT_MOUNT)
+        raw, _truncated = prov.read_local_path_bounded(
+            path,
+            viewer=cns_storage.ViewerContext.local_cli(),
+        )
+        return raw.decode("utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _read_text_for_git_meta(path: Path, *, repo_root: Path) -> str | None:
+    try:
+        if not path.is_file() or path.is_symlink():
+            return None
+    except OSError:
+        return None
+    in_repo = False
+    try:
+        path.resolve().relative_to(repo_root.resolve())
+        in_repo = True
+    except (OSError, ValueError):
+        in_repo = False
+    if in_repo:
+        return _spi_read_text(path, repo_root=repo_root)
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _atomic_write_0600(path: Path, text: str, *, repo_root: Path | None = None) -> None:
+    root = repo_root if repo_root is not None else path.parent.parent
+    cns_storage, reg = _spi_registry_for(root)
+    ref = reg.to_ref(path, repo_root=root, for_write=True)
+    reg.get_provider(ref.mount).write_cas(
+        ref,
+        text,
+        expected_version=cns_storage.UNCONDITIONAL,
+        scope_id=cns_storage.SCOPE_LOCAL_PRIVATE,
+        mode=0o600,
+    )
 
 
 def read_sync_state(repo_root: Path | str) -> dict[str, Any]:
@@ -307,11 +343,12 @@ def read_sync_state(repo_root: Path | str) -> dict[str, Any]:
     root = _resolve_repo_root(repo_root)
     bdir = _board_dir_for(root)
     path = bdir / SYNC_STATE_FILENAME
-    if not path.is_file() or path.is_symlink():
+    raw = _spi_read_text(path, repo_root=root)
+    if raw is None:
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(raw)
+    except json.JSONDecodeError:
         return {}
     return dict(data) if isinstance(data, dict) else {}
 
@@ -322,7 +359,7 @@ def write_sync_state(repo_root: Path | str, data: Mapping[str, Any]) -> None:
     bdir = _board_dir_for(root)
     clean = _sanitize_sync_state_obj(dict(data))
     payload = json.dumps(clean, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
-    _atomic_write_0600(bdir / SYNC_STATE_FILENAME, payload)
+    _atomic_write_0600(bdir / SYNC_STATE_FILENAME, payload, repo_root=root)
 
 
 def enqueue_pending_lease_op(repo_root: Path | str, op: Mapping[str, Any]) -> Path:
@@ -333,17 +370,13 @@ def enqueue_pending_lease_op(repo_root: Path | str, op: Mapping[str, Any]) -> Pa
     path = bdir / PENDING_LEASE_OPS_FILENAME
     entry = _sanitize_sync_state_obj(dict(op))
     entry.setdefault("queued_at", _utc_iso(time.time()))
-    line = json.dumps(entry, sort_keys=True, ensure_ascii=False) + "\n"
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    try:
-        with os.fdopen(fd, "a", encoding="utf-8") as fh:
-            fh.write(line)
-            fh.flush()
-    finally:
-        try:
-            os.chmod(str(path), 0o600)
-        except OSError:
-            pass
+    cns_storage, reg = _spi_registry_for(root)
+    ref = reg.to_ref(path, repo_root=root, for_write=True)
+    reg.get_provider(ref.mount).append_record(
+        ref,
+        entry,
+        scope_id=cns_storage.SCOPE_LOCAL_PRIVATE,
+    )
     return path
 
 
@@ -351,22 +384,20 @@ def read_pending_lease_ops(repo_root: Path | str) -> list[dict[str, Any]]:
     """Read queued lease ops from ``.cns-board/pending_lease_ops.jsonl``."""
     root = _resolve_repo_root(repo_root)
     path = _board_dir_for(root) / PENDING_LEASE_OPS_FILENAME
-    if not path.is_file() or path.is_symlink():
+    raw = _spi_read_text(path, repo_root=root)
+    if raw is None:
         return []
     out: list[dict[str, Any]] = []
-    try:
-        for line in path.read_text(encoding="utf-8").splitlines():
-            s = line.strip()
-            if not s:
-                continue
-            try:
-                obj = json.loads(s)
-                if isinstance(obj, dict):
-                    out.append(obj)
-            except json.JSONDecodeError:
-                continue
-    except OSError:
-        return []
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict):
+                out.append(obj)
+        except json.JSONDecodeError:
+            continue
     return out
 
 
@@ -380,10 +411,10 @@ def _resolve_git_config_offline(root: Path) -> Path | None:
         cfg = git_entry / "config"
         return None if cfg.is_symlink() else (cfg if cfg.is_file() else None)
     if git_entry.is_file():
-        try:
-            txt = git_entry.read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
+        raw_txt = _spi_read_text(git_entry, repo_root=root)
+        if raw_txt is None:
             return None
+        txt = raw_txt.strip()
         if txt.startswith("gitdir:"):
             raw_gd = txt.split(":", 1)[1].strip()
             gd = Path(raw_gd)
@@ -405,9 +436,8 @@ def _has_git_remote_offline(root: Path, remote: str | None = None) -> bool:
     cfg = _resolve_git_config_offline(root)
     if cfg is None:
         return False
-    try:
-        text = cfg.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    text = _read_text_for_git_meta(cfg, repo_root=root)
+    if text is None:
         return False
     if remote:
         pat = rf'^\s*\[remote\s+"{re.escape(remote)}"\]'
@@ -422,17 +452,15 @@ def _is_board_dir_gitignored_offline(root: Path) -> bool:
     if cfg is not None:
         candidates.append(cfg.parent / "info" / "exclude")
     for p in candidates:
-        try:
-            if not p.is_file() or p.is_symlink():
-                continue
-            for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
-                s = line.strip()
-                if not s or s.startswith("#"):
-                    continue
-                if s in (".cns-board", ".cns-board/", "/.cns-board", "/.cns-board/", ".eos-board", ".eos-board/", "/.eos-board", "/.eos-board/"):
-                    return True
-        except OSError:
+        raw_text = _read_text_for_git_meta(p, repo_root=root)
+        if raw_text is None:
             continue
+        for line in raw_text.splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            if s in (".cns-board", ".cns-board/", "/.cns-board", "/.cns-board/", ".eos-board", ".eos-board/", "/.eos-board", "/.eos-board/"):
+                return True
     return False
 
 
@@ -1045,11 +1073,9 @@ def _resolve_repo_root(repo_root: Path | str) -> Path:
 
 def _parse_minimal_leases_yaml(path: Path) -> dict[str, Any]:
     """Pure-stdlib fallback parser for the ``leases:`` and ``team:`` blocks in ``cns_repo_config.yaml``."""
-    try:
-        if path.is_symlink() or not path.is_file():
-            return {}
-        text = path.read_text(encoding="utf-8")
-    except OSError:
+    root = path.parent.parent if path.parent.name in ("cns", "eos", "framework") else path.parent
+    text = _read_text_for_git_meta(path, repo_root=root)
+    if text is None:
         return {}
     lines = text.splitlines()
     leases_block: dict[str, Any] = {}

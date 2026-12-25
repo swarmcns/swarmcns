@@ -4066,6 +4066,7 @@ def _enrich_message_for_read(
             local_handle or None,
             team_cfg,
             verified_sig=bool(msg.get("verified_sig", False)),
+            remote_ingested=bool(msg.get("remote_ingested", False)),
         )
     out["trust_tier"] = tier
     raw_msg = str(msg.get("message") or "")
@@ -6992,9 +6993,12 @@ def _format_banner_message_lines(
             eff_local or None,
             team_cfg,
             verified_sig=bool(m.get("verified_sig", False)),
+            remote_ingested=bool(m.get("remote_ingested", False)),
         )
     elif m.get("trust_tier") in ("verified_peer", "unverified_peer"):
         tier = str(m["trust_tier"])
+    elif bool(m.get("remote_ingested", False)):
+        tier = "unverified_peer"
     else:
         tier = "local_self"
     if tier != "local_self":
@@ -8609,9 +8613,17 @@ def _archive_older_remote_messages_unlocked(bdir: Path, older_msgs: list[dict[st
     adir = _archive_dir(bdir)
     seen_ids: set[str] = set()
     if adir.is_dir():
+        try:
+            import cns_storage  # type: ignore[import-not-found]
+        except ImportError:  # pragma: no cover
+            from . import cns_storage  # type: ignore[no-redef]
+        _reg = cns_storage.StoreRegistry.for_repo(bdir.parent)
+        _prov = _reg.get_provider(cns_storage.DEFAULT_MOUNT)
+        _viewer = cns_storage.ViewerContext.local_cli()
         for p in adir.rglob("board-*.jsonl"):
             try:
-                for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                _raw_bytes, _ = _prov.read_local_path_bounded(p, viewer=_viewer)
+                for line in _raw_bytes.decode("utf-8", errors="replace").splitlines():
                     s = line.strip()
                     if not s:
                         continue
@@ -8621,7 +8633,7 @@ def _archive_older_remote_messages_unlocked(bdir: Path, older_msgs: list[dict[st
                             seen_ids.add(str(obj["id"]))
                     except json.JSONDecodeError:
                         continue
-            except OSError:
+            except Exception:  # noqa: BLE001
                 continue
     fresh: list[dict[str, Any]] = []
     for m in older_msgs:

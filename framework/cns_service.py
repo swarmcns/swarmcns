@@ -363,11 +363,21 @@ def _resolve_portable_eos_command(
     pkg_mode = (
         os.environ.get("CNS_PACKAGE_INSTALL", "").strip() == "1"
         or os.environ.get("EOS_PACKAGE_INSTALL", "").strip() == "1"
+        or os.environ.get("CNS_TRUSTED_RUNTIME", "").strip() == "1"
     )
+    is_thin_cli = False
+    try:
+        try:
+            import cns_config as _cns_cfg  # type: ignore[import-not-found]
+        except ImportError:  # pragma: no cover
+            from . import cns_config as _cns_cfg  # type: ignore[no-redef]
+        is_thin_cli = _cns_cfg.get_repo_runtime_mode(root) == "cli"
+    except Exception:  # noqa: BLE001
+        is_thin_cli = False
     cand_mg = root / "cns" / "epic.py"
     cand_eos = root / "eos" / "epic.py"
     cand_fw = root / "framework" / "epic.py"
-    if not pkg_mode:
+    if not pkg_mode and not is_thin_cli:
         if cand_mg.is_file() and not cand_mg.is_symlink():
             return [py_cand, str(cand_mg)]
         if cand_eos.is_file() and not cand_eos.is_symlink():

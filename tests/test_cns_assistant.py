@@ -801,3 +801,34 @@ def test_assistant_knowledge_and_chat_cover_privacy_hook_and_audit_hardening(tmp
     for tok in (CNS_VERSION, "--pushed-refs-stdin", "git lfs pre-push", "private-ref:<sha8>", "P1", "AGE-SECRET-KEY"):
         assert tok in reply, f"Missing {tok!r}: {reply}"
     assert "EOS v" not in reply
+
+
+def test_assistant_thin_repo_refs_sync_and_join_qa(tmp_path: Path) -> None:
+    """$0 Chat Assistant answers Thin-Repo, refs/cns/* sync, and cns join questions and emits `cns` previews."""
+    repo = tmp_path / "assistant_thin_repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / "cns").mkdir()
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        'runtime: cli\nmin_cns_version: "2.8.0"\ntool_path: cns\nprofile: light\n',
+        encoding="utf-8",
+    )
+    (repo / "specs").mkdir()
+    snap = streams_mod.collect_repo_snapshot(repo, epic_mod=epic_mod)
+
+    res = cns_control.handle_chat_message(
+        repo,
+        snap,
+        "How do thin repo runtime: cli vs --vendor, refs/cns/* auto_refs sync, and consent-first cns join work?",
+        writable=False,
+    )
+    assert res["provider"] == "local"
+    for tok in ("runtime: cli", "--vendor", "refs/cns/leases/*", "cns join", "min_cns_version", "remote_ingested", "PRIV-06"):
+        assert tok in res["reply"], f"Missing {tok!r}: {res['reply']}"
+
+    pause_res = cns_control.handle_chat_message(repo, snap, "/pause hold for deploy", writable=True)
+    assert pause_res["proposals"]
+    assert pause_res["proposals"][0]["cli_preview"].startswith("cns board pause ")
+    assert "eos/epic.py" not in pause_res["proposals"][0]["cli_preview"]

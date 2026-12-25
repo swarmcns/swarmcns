@@ -1669,6 +1669,30 @@ def _scan_github_workflow_hygiene(root: Path) -> list[dict[str, Any]]:
     return findings
 
 
+def _cli_prefix(root: Path) -> str:
+    """Return ``'cns'`` for Thin/unvendored repos, else ``'python3 <runtime>/epic.py'``."""
+    try:
+        rt_mode = cns_config.get_repo_runtime_mode(root)
+    except Exception:  # noqa: BLE001
+        rt_mode = "none"
+    if rt_mode == "cli":
+        return "cns"
+    if (root / "cns" / "epic.py").is_file():
+        return "python3 cns/epic.py"
+    if (root / "eos" / "epic.py").is_file():
+        return "python3 eos/epic.py"
+    if (root / "framework" / "epic.py").is_file():
+        return "python3 framework/epic.py"
+    return "cns"
+
+
+def _is_thin_cli_repo(root: Path) -> bool:
+    try:
+        return cns_config.get_repo_runtime_mode(root) == "cli"
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _scan_marker_and_tool_path_hygiene(root: Path) -> list[dict[str, Any]]:
     """Inspect repo rule files for malformed EOS markers and repo config for ephemeral tool_path (DOC-14)."""
     findings: list[dict[str, Any]] = []
@@ -1752,11 +1776,47 @@ def _scan_marker_and_tool_path_hygiene(root: Path) -> list[dict[str, Any]]:
                         f"uvx/pipx/temp cache path that breaks after cache eviction."
                     ),
                     "recommendation": (
-                        f"Update `tool_path` in `{rel_cfg}` to `cns/epic.py` (repo-local) or `~/.cns/bin/cns` (global trusted CLI)."
+                        f"Update `tool_path` in `{rel_cfg}` to `cns` (Thin Repo default), "
+                        "`cns/epic.py` (vendored repo-local), or `~/.cns/bin/cns` (global trusted CLI)."
                     ),
                     "details": {"tool_path": cleaned_tp},
                 }
             )
+
+    # 3. Thin-Repo / repo config min_cns_version skew check (DOC-14)
+    try:
+        skew = cns_config.check_min_cns_version(root, mutating=False)
+    except Exception:  # noqa: BLE001
+        skew = {"ok": True, "severity": "ok"}
+    if not skew.get("ok", True) or skew.get("severity") == "warning":
+        cfg_file = cns_config.resolve_repo_config_file(root)
+        try:
+            cfg_rel = (
+                cfg_file.resolve().relative_to(root_res).as_posix()
+                if cfg_file is not None
+                else "cns/cns_repo_config.yaml"
+            )
+        except ValueError:
+            cfg_rel = "cns/cns_repo_config.yaml"
+        findings.append(
+            {
+                "code": "DOC-14",
+                "category": "min_cns_version_skew",
+                "severity": "warning",
+                "path": cfg_rel,
+                "summary": str(skew.get("message") or "SwarmCNS version skew detected against min_cns_version."),
+                "recommendation": (
+                    f"Upgrade SwarmCNS (`{skew['upgrade_hint']}`)."
+                    if skew.get("upgrade_hint")
+                    else "Quote `min_cns_version` as a string (e.g. `\"2.8.0\"`) in repo config."
+                ),
+                "details": {
+                    "required": skew.get("required"),
+                    "current": skew.get("current"),
+                    "upgrade_hint": skew.get("upgrade_hint"),
+                },
+            }
+        )
 
     return findings
 
@@ -5774,6 +5834,7 @@ def run_doctor(
     # 1. .gitignore drift (DOC-01)
     cns_dir = cns_config.resolve_runtime_dir(root)
     runtime_label = cns_dir.name
+    cli_cmd = _cli_prefix(root)
     missing_gi = _find_missing_gitignore_entries(root)
     if missing_gi and (fix_gitignore or fix):
         added_gi = _apply_gitignore_fix(root, missing_gi)
@@ -5787,7 +5848,7 @@ def run_doctor(
             path=".gitignore",
             summary=f".gitignore is missing {len(missing_gi)} SwarmCNS local artifact pattern(s): {', '.join(missing_gi)}",
             recommendation=(
-                f"Run `python3 {runtime_label}/epic.py doctor --fix-gitignore` (append-only) or add those lines to `.gitignore`."
+                f"Run `{cli_cmd} doctor --fix-gitignore` (append-only) or add those lines to `.gitignore`."
             ),
             auto_fixable=True,
             details={"missing_entries": missing_gi},
@@ -5834,7 +5895,7 @@ def run_doctor(
         for lineno, stale_v, excerpt in stale_hits:
             in_managed = _line_inside_valid_marker_block(rf_text, lineno)
             rec_msg = (
-                f"Run `python3 {runtime_label}/epic.py doctor --fix` or `scripts/install.py --destination . --upgrade` "
+                f"Run `{cli_cmd} doctor --fix` or `scripts/install.py --destination . --upgrade` "
                 f"to refresh the managed marker block in `{rel}` (preserves custom prose outside markers)."
                 if in_managed
                 else (
@@ -5971,7 +6032,7 @@ def run_doctor(
                 f"not in `CNS_MANIFEST.json`: {sample_v1}{extra_v1}."
             ),
             recommendation=(
-                f"Run `python3 {runtime_label}/epic.py doctor --fix` (or `scripts/install.py --destination . --upgrade`) "
+                f"Run `{cli_cmd} doctor --fix` (or `scripts/install.py --destination . --upgrade`) "
                 f"to safely prune obsolete v1.x framework files while preserving user configs."
             ),
             auto_fixable=True,
@@ -5987,7 +6048,7 @@ def run_doctor(
             path=", ".join(os_junk_files[:5]),
             summary=f"Found {len(os_junk_files)} benign OS metadata file(s) inside {runtime_label}/: {', '.join(os_junk_files[:5])}",
             recommendation=(
-                f"Run `python3 {runtime_label}/epic.py doctor --clean-junk` to remove OS metadata files inside `{runtime_label}/` "
+                f"Run `{cli_cmd} doctor --clean-junk` to remove OS metadata files inside `{runtime_label}/` "
                 "(and consider adding `.DS_Store` to your global gitignore)."
             ),
             auto_fixable=True,
@@ -6087,7 +6148,7 @@ def run_doctor(
                             f"Skipped cross-repo epic validation via {sys.executable} ({reason})."
                         ),
                         recommendation=(
-                            "Run `cns/epic.py doctor` directly with the project's Python environment (e.g. Conda/venv with PyYAML)."
+                            f"Run `{cli_cmd} doctor` directly with the project's Python environment (e.g. Conda/venv with PyYAML)."
                         ),
                     )
             except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
@@ -6099,7 +6160,7 @@ def run_doctor(
                     path="specs/",
                     summary=f"Skipped cross-repo epic validation via {sys.executable} ({exc}).",
                     recommendation=(
-                        f"Run `{runtime_label}/epic.py doctor` directly with the project's Python environment (e.g. Conda/venv with PyYAML)."
+                        f"Run `{cli_cmd} doctor` directly with the project's Python environment (e.g. Conda/venv with PyYAML)."
                     ),
                 )
         elif em is not None:
@@ -6133,7 +6194,7 @@ def run_doctor(
                     f"failed `validate --strict` ({sample_names})."
                 ),
                 recommendation=(
-                    "Run `python3 cns/epic.py validate --strict --epic <EPIC_DIR>` to inspect legacy epic errors."
+                    f"Run `{cli_cmd} validate --strict --epic <EPIC_DIR>` to inspect legacy epic errors."
                 ),
                 details={"failing": epic_summary["failing"][:10]},
             )
@@ -6184,7 +6245,7 @@ def run_doctor(
                         f"SHA-256 evidence_hashes yet (everything still works, and new done cards are hashed automatically)."
                     ),
                     recommendation=(
-                        "Optional: run `python3 cns/epic.py stale --backfill` to pin SHA-256 hashes on historical done cards."
+                        f"Optional: run `{cli_cmd} stale --backfill` to pin SHA-256 hashes on historical done cards."
                     ),
                     details={"cards": [w["uid"] for w in _unhashed[:15]], "total_paths": _total_paths},
                 )
@@ -6195,7 +6256,7 @@ def run_doctor(
                 severity="warning",
                 path="specs/",
                 summary=f"Failed to scan legacy done-card evidence hashes: {exc}",
-                recommendation="Run `python3 cns/epic.py stale` to inspect legacy done-card evidence hash state.",
+                recommendation=f"Run `{cli_cmd} stale` to inspect legacy done-card evidence hash state.",
             )
 
     # 8. Outbound webhook secret hygiene (DOC-09: never Git-tracked, 0600 permissions)
@@ -6433,7 +6494,7 @@ def run_doctor(
                 summary=str(pf.get("reason") or "Privacy guardrail violation detected."),
                 recommendation=str(
                     pf.get("remediation")
-                    or "Run `python3 cns/epic.py check-privacy --strict` and untrack/gitignore or move private files."
+                    or f"Run `{cli_cmd} check-privacy --strict` and untrack/gitignore or move private files."
                 ),
                 details=pf_details,
             )
@@ -6450,7 +6511,7 @@ def run_doctor(
                     "Switch to 'private_may_publish', 'public', or 'private_team' before pushing."
                 ),
                 recommendation=(
-                    "Run `python3 cns/epic.py privacy posture --set private_may_publish` "
+                    f"Run `{cli_cmd} privacy posture --set private_may_publish` "
                     "(or `public` / `private_team`) and run `cns audit-public`."
                 ),
                 details={"repo_posture": "local_only", "has_remote": True},
@@ -6515,7 +6576,7 @@ def run_doctor(
             severity="error",
             path=str(root),
             summary=f"Privacy guardrail check failed closed: {exc}",
-            recommendation="Inspect `cns/cns_repo_config.yaml` and `.cns-local/privacy_policy.yaml` and run `python3 cns/epic.py check-privacy --strict`.",
+            recommendation=f"Inspect `cns/cns_repo_config.yaml` and `.cns-local/privacy_policy.yaml` and run `{cli_cmd} check-privacy --strict`.",
         )
 
     # 11. Cross-epic backlog & promotion reconciliation (DOC-12)
@@ -6543,7 +6604,7 @@ def run_doctor(
                 severity="error",
                 path="specs/",
                 summary=f"Cross-epic backlog reconciliation check failed closed: {exc}",
-                recommendation="Run `python3 cns/epic.py stale --strict --check-backlog` to inspect backlog link integrity.",
+                recommendation=f"Run `{cli_cmd} stale --strict --check-backlog` to inspect backlog link integrity.",
             )
 
     # 12. GitHub workflow security & shallow-checkout hygiene (DOC-13)
@@ -6858,7 +6919,11 @@ def check_post_upgrade_notice(
     installed version, or when the repo does not vendor ``eos/epic.py``.
     """
     root = Path(repo_root).expanduser().resolve()
-    if not (root / "cns" / "epic.py").is_file() and not (root / "eos" / "epic.py").is_file():
+    if (
+        not (root / "cns" / "epic.py").is_file()
+        and not (root / "eos" / "epic.py").is_file()
+        and not _is_thin_cli_repo(root)
+    ):
         return None
     installed_ver = detect_installed_eos_version(root)
     seen_rec = load_seen_version(root)
@@ -6885,9 +6950,9 @@ def check_post_upgrade_notice(
 
     cats = sorted({str(f.get("category") or "hygiene") for f in report["findings"] if f.get("severity") in ("error", "warning")})
     ver_span = f"v{prev_seen} -> v{installed_ver}" if prev_seen else f"v{installed_ver}"
-    runtime_label = cns_config.resolve_runtime_dir(root).name
-    doc_cmd = f"python3 {runtime_label}/epic.py doctor"
-    ack_cmd = f"python3 {runtime_label}/epic.py doctor --ack"
+    cli_cmd = _cli_prefix(root)
+    doc_cmd = f"{cli_cmd} doctor"
+    ack_cmd = f"{cli_cmd} doctor --ack"
     banner_lines = [
         f"⬆️ SwarmCNS POST-UPGRADE CHECK ({ver_span}): {actionable} hygiene item(s) need review ({', '.join(cats[:5])}).",
         f"   Run `{doc_cmd}` to review with the owner before fixing, then `cns doctor --ack` (or `{ack_cmd}`) to clear.",
@@ -6909,7 +6974,9 @@ def format_doctor_report(report: dict[str, Any]) -> str:
     if report.get("from_version") and report["from_version"] != report["installed_version"]:
         ver_hdr = f"v{report['from_version']} -> v{report['installed_version']}"
     raw_root = report.get("repo_root")
-    runtime_label = cns_config.resolve_runtime_dir(Path(raw_root)).name if raw_root else "cns"
+    root_path = Path(raw_root) if raw_root else None
+    runtime_label = cns_config.resolve_runtime_dir(root_path).name if root_path else "cns"
+    cli_cmd = _cli_prefix(root_path) if root_path else "cns"
     c = report["counts"]
     lines = [
         f"SwarmCNS Doctor ({ver_hdr}) — {report['repo_root']}",
@@ -6936,7 +7003,7 @@ def format_doctor_report(report: dict[str, Any]) -> str:
 
     if report.get("missing_gitignore"):
         lines.append("")
-        lines.append(f"Copy-ready .gitignore snippet (or run `python3 {runtime_label}/epic.py doctor --fix-gitignore`):")
+        lines.append(f"Copy-ready .gitignore snippet (or run `{cli_cmd} doctor --fix-gitignore`):")
         for pat in report["missing_gitignore"]:
             lines.append(f"  {pat}")
 
@@ -6956,8 +7023,9 @@ def format_doctor_report(report: dict[str, Any]) -> str:
         lines.append(f"Tip: {report['cross_model_hint']}")
     lines.append(report["automation_tip"])
     if c["actionable"] > 0:
+        ack_alt = f" (or `{cli_cmd} doctor --ack`)" if cli_cmd != "cns" else ""
         lines.append(
-            f"When finished reviewing/applying fixes, run `cns doctor --ack` (or `python3 {runtime_label}/epic.py doctor --ack`) "
+            f"When finished reviewing/applying fixes, run `cns doctor --ack`{ack_alt} "
             "to silence the post-upgrade notice for this version on this machine."
         )
     return "\n".join(lines)

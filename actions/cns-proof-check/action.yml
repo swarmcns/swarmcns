@@ -157,15 +157,61 @@ runs:
         except ImportError:
             subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "PyYAML>=6.0.4,<7"], check=True)
 
-        # 3. Locate SwarmCNS/EOS CLI or fallback to swarmcns PyPI package
-        cns_cli = next(
-            (
-                p
-                for p in (repo_root / "cns" / "epic.py", repo_root / "eos" / "epic.py", repo_root / "framework" / "epic.py")
-                if p.is_file()
-            ),
-            None,
+        # 3. Locate SwarmCNS/EOS CLI or fallback to swarmcns PyPI package.
+        # Honor Thin-Repo ``runtime: cli`` so PR-planted cns/epic.py is never executed.
+        def _parse_repo_cfg_meta() -> tuple[str, str]:
+            runtime_mode = ""
+            min_ver = ""
+            for rel_cfg in (
+                "cns/cns_repo_config.yaml",
+                "eos/cns_repo_config.yaml",
+                "eos/eos_repo_config.yaml",
+                "cns_repo_config.yaml",
+            ):
+                cfg_p = repo_root / rel_cfg
+                if not cfg_p.is_file() or cfg_p.is_symlink():
+                    continue
+                try:
+                    loaded = yaml.safe_load(cfg_p.read_text(encoding="utf-8"))
+                except Exception:
+                    loaded = None
+                if not isinstance(loaded, dict):
+                    continue
+                if not runtime_mode and isinstance(loaded.get("runtime"), str):
+                    runtime_mode = loaded["runtime"].strip().lower()
+                if not min_ver and loaded.get("min_cns_version") not in (None, ""):
+                    min_ver = str(loaded["min_cns_version"]).strip()
+                break
+            return runtime_mode, min_ver
+
+        def _semver_key(raw: str) -> tuple[int, int, int, int, str]:
+            m_ver = re.fullmatch(r"v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:([abrc]+|dev|post)(\d+)|-([0-9A-Za-z.-]+))?", str(raw).strip())
+            if not m_ver:
+                raise ValueError(f"Invalid version string: {raw!r}")
+            maj = int(m_ver.group(1))
+            min_n = int(m_ver.group(2) or 0)
+            pat = int(m_ver.group(3) or 0)
+            if m_ver.group(4) is not None:
+                return (maj, min_n, pat, 0, f"{m_ver.group(4).lower()}{m_ver.group(5) or ''}")
+            if m_ver.group(6) is not None:
+                return (maj, min_n, pat, 0, m_ver.group(6).lower())
+            return (maj, min_n, pat, 1, "")
+
+        repo_runtime_mode, repo_min_cns_version = _parse_repo_cfg_meta()
+        is_thin_cli = repo_runtime_mode in ("cli", "thin")
+        cns_cli = (
+            None
+            if is_thin_cli
+            else next(
+                (
+                    p
+                    for p in (repo_root / "cns" / "epic.py", repo_root / "eos" / "epic.py", repo_root / "framework" / "epic.py")
+                    if p.is_file() and not p.is_symlink()
+                ),
+                None,
+            )
         )
+        run_env = os.environ.copy()
         if cns_cli is not None:
             base_cmd = [sys.executable, str(cns_cli)]
         else:
@@ -173,8 +219,24 @@ runs:
                 os.environ.get("INPUT_CNS_VERSION", "").strip()
                 or os.environ.get("INPUT_EOS_VERSION", "").strip()
             )
-            pkg_spec = f"swarmcns=={cns_ver}" if cns_ver else "swarmcns"
+            if cns_ver and repo_min_cns_version:
+                if _semver_key(cns_ver) < _semver_key(repo_min_cns_version):
+                    msg = (
+                        f"ERROR: Requested cns-version {cns_ver!r} is older than repo "
+                        f"min_cns_version {repo_min_cns_version!r} in cns/cns_repo_config.yaml."
+                    )
+                    print(msg, file=sys.stderr)
+                    _set_output("verdict", "error_cns_version_skew")
+                    _append_summary(f"### Verified by SwarmCNS — `FAIL` (Version Skew)\n\n{msg}\n")
+                    sys.exit(1)
+            if cns_ver:
+                pkg_spec = f"swarmcns=={cns_ver}"
+            elif repo_min_cns_version:
+                pkg_spec = f"swarmcns>={repo_min_cns_version}"
+            else:
+                pkg_spec = "swarmcns"
             subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", pkg_spec], check=True)
+            run_env["CNS_TRUSTED_RUNTIME"] = "1"
             base_cmd = [sys.executable, "-m", "swarmcns_pkg"]
 
         # 4. Prepare PR metadata & git refs
@@ -282,7 +344,7 @@ runs:
         if _truthy(os.environ.get("INPUT_REQUIRE_SIGNED_COMMITS", "false")):
             cmd.append("--require-signed-commits")
 
-        proc = subprocess.run(cmd, cwd=str(repo_root), capture_output=True, text=True, check=False)
+        proc = subprocess.run(cmd, cwd=str(repo_root), env=run_env, capture_output=True, text=True, check=False)
         if not proof_json_path.is_file():
             print(proc.stdout)
             print(proc.stderr, file=sys.stderr)

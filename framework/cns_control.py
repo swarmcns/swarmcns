@@ -3542,6 +3542,29 @@ _SLASH_HELP_TEXT = (
 )
 
 
+def _cli_hint_for_repo(repo_root: Path | str | None) -> str:
+    """Return ``'cns'`` for Thin/unvendored repos, else ``'<runtime>/epic.py'``."""
+    if repo_root is None:
+        return "cns"
+    root = Path(repo_root).expanduser().resolve()
+    try:
+        try:
+            import cns_config as _cns_cfg  # type: ignore[import-not-found]
+        except ImportError:  # pragma: no cover
+            from . import cns_config as _cns_cfg  # type: ignore[no-redef]
+        if _cns_cfg.get_repo_runtime_mode(root) == "cli":
+            return "cns"
+    except Exception:  # noqa: BLE001
+        pass
+    if (root / "cns" / "epic.py").is_file():
+        return "cns/epic.py"
+    if (root / "eos" / "epic.py").is_file():
+        return "eos/epic.py"
+    if (root / "framework" / "epic.py").is_file():
+        return "framework/epic.py"
+    return "cns"
+
+
 def _handle_slash_command(
     snapshot: dict[str, Any],
     message: str,
@@ -3570,6 +3593,7 @@ def _handle_slash_command(
     board, safe_hits = _apply_board_privacy(
         snapshot, board_hits, repo_root=repo_root, exclude_private=exclude_private
     )
+    cli_tok = _cli_hint_for_repo(repo_root)
 
     # --- Read Commands ---
     if cmd == "/help":
@@ -3637,7 +3661,7 @@ def _handle_slash_command(
                 "label": "Pause All Swarms",
                 "summary": f"Activate emergency Metaswarm pause in `.eos-board/control.json`, block new claims/reservations, and broadcast to `@all`: \"{reason}\"",
                 "payload": {"message": reason, "by": "owner"},
-                "cli_preview": f"eos/epic.py board pause --message \"{reason}\"",
+                "cli_preview": f"{cli_tok} board pause --message \"{reason}\"",
             }],
             "writable": writable,
         }
@@ -3653,7 +3677,7 @@ def _handle_slash_command(
                 "label": "Resume Swarms",
                 "summary": f"Clear emergency pause in `.eos-board/control.json` and broadcast resume note to `@all`: \"{note}\"",
                 "payload": {"message": note, "by": "owner"},
-                "cli_preview": f"eos/epic.py board resume --message \"{note}\"",
+                "cli_preview": f"{cli_tok} board resume --message \"{note}\"",
             }],
             "writable": writable,
         }
@@ -3691,7 +3715,7 @@ def _handle_slash_command(
                         "label": f"Queue Hold Request in Owner Inbox ({target_card['epic_id']})",
                         "summary": f"Append an owner directive to `{target_card['epic_id']}/_eos/OWNER_INBOX.md` asking to pause follow-on work after `{target_card['id']}`.",
                         "payload": {"epic_id": target_card["epic_id"], "card_id": target_card["id"], "kind": "directive", "message": reason},
-                        "cli_preview": f"eos/epic.py inbox add --epic <{target_card['epic_id']}> --card {target_card['id']} --message \"{reason}\"",
+                        "cli_preview": f"{cli_tok} inbox add --epic <{target_card['epic_id']}> --card {target_card['id']} --message \"{reason}\"",
                     }],
                     "writable": writable,
                 }
@@ -3771,7 +3795,7 @@ def _handle_slash_command(
                     "label": f"Add Follow-On After {target_card['id']}",
                     "summary": f"Create a new `todo` card in `{target_card['epic_id']}` with `depends_on: [{target_card['id']}]`: \"{fo_title}\"",
                     "payload": {"epic_id": target_card["epic_id"], "after_card_id": target_card["id"], "title": fo_title},
-                    "cli_preview": f"eos/epic.py new <NEXT_ID> --epic <{target_card['epic_id']}> --title \"{fo_title}\" --stage {target_card['stage']} --depends-on {target_card['id']}",
+                    "cli_preview": f"{cli_tok} new <NEXT_ID> --epic <{target_card['epic_id']}> --title \"{fo_title}\" --stage {target_card['stage']} --depends-on {target_card['id']}",
                 }],
                 "writable": writable,
             }
@@ -3789,7 +3813,7 @@ def _handle_slash_command(
                     "label": f"Answer {target_card['id']}",
                     "summary": f"Record answer in `{target_card['epic_id']}/_eos/OWNER_INBOX.md` and clear `awaiting` on `{target_card['id']}` (if unclaimed): \"{ans_txt}\"",
                     "payload": {"epic_id": target_card["epic_id"], "card_id": target_card["id"], "answer": ans_txt},
-                    "cli_preview": f"eos/epic.py inbox add --epic <{target_card['epic_id']}> --card {target_card['id']} --kind answer --message \"{ans_txt}\"",
+                    "cli_preview": f"{cli_tok} inbox add --epic <{target_card['epic_id']}> --card {target_card['id']} --kind answer --message \"{ans_txt}\"",
                 }],
                 "writable": writable,
             }
@@ -3810,7 +3834,7 @@ def _handle_slash_command(
                 "label": f"Add Idea to {ide_ep['id']}",
                 "summary": f"Create a deferred idea card in `{ide_ep['id']}`: \"{idea_title}\"",
                 "payload": {"epic_id": ide_ep["id"], "title": idea_title, "stage": "IDE", "status": "deferred", "tags": ["idea", "deferred"]},
-                "cli_preview": f"eos/epic.py new IDE-XX --epic <{ide_ep['id']}> --title \"{idea_title}\" --stage IDE --status deferred",
+                "cli_preview": f"{cli_tok} new IDE-XX --epic <{ide_ep['id']}> --title \"{idea_title}\" --stage IDE --status deferred",
             }],
             "writable": writable,
         }
@@ -3844,7 +3868,7 @@ def _handle_slash_command(
                     "kind": "directive",
                     "message": note_text,
                 },
-                "cli_preview": f"eos/epic.py inbox add --epic <{eff_ep['id']}> --message \"{note_text}\"",
+                "cli_preview": f"{cli_tok} inbox add --epic <{eff_ep['id']}> --message \"{note_text}\"",
             }],
             "writable": writable,
         }
@@ -3892,6 +3916,7 @@ def _local_grounded_chat(
     is_guarded = _is_guarded_mutation_phrase(msg, low)
     action_msg = _strip_polite_prefix(msg)
     action_low = action_msg.lower()
+    cli_tok = _cli_hint_for_repo(repo_root)
 
     # --- 0. Action Intent: Pause / Resume Metaswarm (guarded against questions/negations) ---
     if not is_guarded and not mentioned_card and re.search(r"\b(pause|interrupt|stop|halt)\b.*\b(swarm|swarms|metaswarm|agents|board|everybody|everyone|all)\b", action_low):
@@ -3945,7 +3970,7 @@ def _local_grounded_chat(
                 "after_card_id": mentioned_card["id"],
                 "title": fo_title,
             },
-            "cli_preview": f"eos/epic.py new <NEXT_ID> --epic <{mentioned_card['epic_id']}> --title \"{fo_title}\" --stage {mentioned_card['stage']} --depends-on {mentioned_card['id']}",
+            "cli_preview": f"{cli_tok} new <NEXT_ID> --epic <{mentioned_card['epic_id']}> --title \"{fo_title}\" --stage {mentioned_card['stage']} --depends-on {mentioned_card['id']}",
         })
         claimed_note = (
             f" (`{mentioned_card['id']}` is currently claimed by `{mentioned_card['claimed_by']}`, so queueing a follow-on keeps active work safe.)"
@@ -3997,7 +4022,7 @@ def _local_grounded_chat(
                     "kind": "directive",
                     "message": f"Owner requested pause/review after {mentioned_card['id']} completes: {msg}",
                 },
-                "cli_preview": f"eos/epic.py inbox add --epic <{mentioned_card['epic_id']}> --card {mentioned_card['id']} --message \"Owner requested pause/review\"",
+                "cli_preview": f"{cli_tok} inbox add --epic <{mentioned_card['epic_id']}> --card {mentioned_card['id']} --message \"Owner requested pause/review\"",
             })
             return {
                 "provider": "local",
@@ -4062,7 +4087,7 @@ def _local_grounded_chat(
             "label": f"Answer {mentioned_card['id']}",
             "summary": f"Record answer in `{mentioned_card['epic_id']}/_eos/OWNER_INBOX.md` and clear `awaiting` on `{mentioned_card['id']}` (if unclaimed): \"{ans_txt}\"",
             "payload": {"epic_id": mentioned_card["epic_id"], "card_id": mentioned_card["id"], "answer": ans_txt},
-            "cli_preview": f"eos/epic.py inbox add --epic <{mentioned_card['epic_id']}> --card {mentioned_card['id']} --kind answer --message \"{ans_txt}\"",
+            "cli_preview": f"{cli_tok} inbox add --epic <{mentioned_card['epic_id']}> --card {mentioned_card['id']} --kind answer --message \"{ans_txt}\"",
         })
         return {
             "provider": "local",
@@ -4082,7 +4107,7 @@ def _local_grounded_chat(
                 "label": f"Add Idea to {ide_ep['id']}",
                 "summary": f"Create a deferred idea card in `{ide_ep['id']}`: \"{idea_title}\"",
                 "payload": {"epic_id": ide_ep["id"], "title": idea_title, "stage": "IDE", "status": "deferred", "tags": ["idea", "deferred"]},
-                "cli_preview": f"eos/epic.py new IDE-XX --epic <{ide_ep['id']}> --title \"{idea_title}\" --stage IDE --status deferred",
+                "cli_preview": f"{cli_tok} new IDE-XX --epic <{ide_ep['id']}> --title \"{idea_title}\" --stage IDE --status deferred",
             })
             return {
                 "provider": "local",
@@ -4134,7 +4159,7 @@ def _local_grounded_chat(
                     "kind": "directive",
                     "message": note_text,
                 },
-                "cli_preview": f"eos/epic.py inbox add --epic <{target_ep['id']}> --message \"{note_text}\"",
+                "cli_preview": f"{cli_tok} inbox add --epic <{target_ep['id']}> --message \"{note_text}\"",
             })
             return {
                 "provider": "local",
@@ -4144,6 +4169,36 @@ def _local_grounded_chat(
             }
 
     # --- 8. Grounded Q&A ---
+    if any(
+        k in low
+        for k in (
+            "thin repo",
+            "thin-repo",
+            "runtime: cli",
+            "--vendor",
+            "cns join",
+            "refs/cns/",
+            "auto_refs",
+            "cross-machine",
+            "cross machine",
+            "min_cns_version",
+            "zero-diff join",
+            "swarm join",
+        )
+    ):
+        return {
+            "provider": "local",
+            "reply": (
+                f"**SwarmCNS v{CNS_VERSION} Thin-Repo Default, Auto `refs/cns/*` Sync & Consent-First `cns join`:**\n"
+                "- **Thin-Repo Default (`runtime: cli` vs. `--vendor`):** Bare `cns init` writes strictly 4 declarative Apache-2.0/user-owned files (`<80` lines, zero `.py` files, zero `CNS_MANIFEST.json`): `cns/cns_repo_config.yaml` (`runtime: cli`, quoted `min_cns_version`, `tool_path: cns`, `sync.auto_refs: true`), consent-first `AGENTS.md`, minimal `.gitignore`, and `specs/CNS_HOME.md`. Full SwarmCNS capabilities stay enabled via the installed `swarmcns` CLI; opt into vendored runtime anytime with `cns init --vendor` (or `scripts/install.py --vendor`). `scripts/install.py --upgrade` refuses Thin Repos loudly so FSL-1.1 Python is never silently vendored.\n"
+                "- **Version Skew & Zero-Execution Boundary:** `min_cns_version` warns on read-only commands (`status`, `ready`, `join`, `doctor` `DOC-14`) and fails closed on mutating commands. Under `runtime: cli` or `CNS_TRUSTED_RUNTIME=1`, launchers, hooks, cloud setup, and `actions/cns-proof-check` never execute PR-planted `cns/epic.py`.\n"
+                "- **Cross-Machine `refs/cns/*` Sync:** Canonical `refs/cns/leases/*`, `refs/cns/board`, `refs/cns/users/`, and `refs/cns/control` (with explicit dual-read of legacy `refs/eos/*`) sync via batched `ls-remote` + incremental fetch into rooted `refs/cns/_cache/leases/*` with cross-card `owns_paths` collision refusal, `DEFAULT_SKEW_GRACE_SECONDS = 60` (`InvNoPrematureSkewSteal`), fork read-only graceful degradation, and fail-closed `PRIV-06`/`PRIV-08` filtering.\n"
+                "- **Consent-First Zero-Diff `cns join`:** Checks `verify_repo_security()` before any Git subprocess, warns on version skew, keeps `git status --porcelain` zero-diff, fetches live refs with hooks disabled, publishes presence only with explicit consent (`--yes` or TTY approval), and prints active teammates, locked files, ready cards, and fenced `<untrusted_peer_message>` updates (`remote_ingested=True` never receives `local_self` even in `solo` mode)."
+            ),
+            "proposals": [],
+            "writable": writable,
+        }
+
     if any(k in low for k in ("cns version", "eos version", "what version", "version of cns", "version of eos", "what's new", "whats new", "recent releases")):
         return {
             "provider": "local",

@@ -2418,7 +2418,9 @@ def render_launchd_plist(
     py_exe = _validate_executable_token(python_executable or sys.executable or "/usr/bin/python3", label="python_executable")
     pkg_mode = (
         cns_config.get_env("CNS_PACKAGE_INSTALL", "EOS_PACKAGE_INSTALL") == "1"
+        or cns_config.get_env("CNS_TRUSTED_RUNTIME") == "1"
     )
+    is_thin_cli = cns_config.get_repo_runtime_mode(root) == "cli"
     if epic_script is not None:
         epic_path = _validate_executable_token(str(Path(epic_script).expanduser()), label="epic_script")
         cmd_prefix = [py_exe, epic_path]
@@ -2426,11 +2428,11 @@ def render_launchd_plist(
         cand_framework = root / "framework" / "epic.py"
         cand_mg = root / "cns" / "epic.py"
         cand_eos = root / "eos" / "epic.py"
-        if not pkg_mode and cand_mg.is_file():
+        if not pkg_mode and not is_thin_cli and cand_mg.is_file():
             cmd_prefix = [py_exe, str(cand_mg)]
-        elif not pkg_mode and cand_eos.is_file():
+        elif not pkg_mode and not is_thin_cli and cand_eos.is_file():
             cmd_prefix = [py_exe, str(cand_eos)]
-        elif not pkg_mode and cand_framework.is_file():
+        elif not pkg_mode and not is_thin_cli and cand_framework.is_file():
             cmd_prefix = [py_exe, str(cand_framework)]
         else:
             global_mg = Path.home() / ".cns" / "bin" / "cns"

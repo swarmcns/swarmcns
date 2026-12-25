@@ -708,8 +708,21 @@ def _compute_assets_sig(
 def _build_live_restart_command(ctx: "_RepoContext", *, port: int | None = None) -> str:
     """Build a copy-pasteable local restart command anchored to ``ctx.repo_root`` (live localhost only)."""
     repo_root = Path(ctx.repo_root).expanduser().resolve()
-    epic_rel = "framework/epic.py" if (repo_root / "framework" / "epic.py").is_file() else "eos/epic.py"
-    parts = [f"cd {shlex.quote(str(repo_root))} && python3 {epic_rel} site serve"]
+    try:
+        rt_mode = cns_config.get_repo_runtime_mode(repo_root)
+    except Exception:  # noqa: BLE001
+        rt_mode = "none"
+    if rt_mode == "cli":
+        cli_cmd = "cns"
+    elif (repo_root / "framework" / "epic.py").is_file():
+        cli_cmd = "python3 framework/epic.py"
+    elif (repo_root / "cns" / "epic.py").is_file():
+        cli_cmd = "python3 cns/epic.py"
+    elif (repo_root / "eos" / "epic.py").is_file():
+        cli_cmd = "python3 eos/epic.py"
+    else:
+        cli_cmd = "cns"
+    parts = [f"cd {shlex.quote(str(repo_root))} && {cli_cmd} site serve"]
     if bool(getattr(ctx, "requested_writable", False) or getattr(ctx, "writable", False)):
         parts.append("--writable")
     if bool(getattr(ctx, "exclude_private", False)):
@@ -9738,7 +9751,7 @@ def _collect_streams_settings_payload(ctx: "_RepoContext", *, viewer: Any = None
     try:
         shared_rel = shared_cfg.resolve().relative_to(repo_root).as_posix()
     except ValueError:
-        shared_rel = "eos/cns_repo_config.yaml"
+        shared_rel = "cns/cns_repo_config.yaml"
     default_local_rel = ".eos-local/cns_local_streams.yaml"
 
     lock_info = _read_master_skeptic_lock_state(repo_root)
@@ -11041,10 +11054,14 @@ class _RepoContext:
         try:
             installed = _eos_doctor.detect_installed_eos_version(self.repo_root)
             seen = str(_eos_doctor.load_seen_version(self.repo_root).get("seen_version") or "").strip()
-            vendored = (self.repo_root / "cns" / "epic.py").is_file() or (self.repo_root / "eos" / "epic.py").is_file()
+            has_runtime = (
+                (self.repo_root / "cns" / "epic.py").is_file()
+                or (self.repo_root / "eos" / "epic.py").is_file()
+                or cns_config.get_repo_runtime_mode(self.repo_root) == "cli"
+            )
         except Exception as exc:  # noqa: BLE001
             return {"status": "error", "notice": None, "error": f"{type(exc).__name__}: {exc}"}
-        if not vendored or seen == installed:
+        if not has_runtime or seen == installed:
             return {"status": "ready", "notice": None, "installed_version": installed}
         key = (installed, seen)
         now = time.monotonic()

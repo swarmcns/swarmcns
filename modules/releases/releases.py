@@ -392,7 +392,7 @@ def init_release_playbook(
     profile: str = "standard",
     write: bool = False,
 ) -> dict[str, Any]:
-    """Generate a ``release_playbook:`` block and optionally merge it atomically into ``eos/cns_repo_config.yaml``."""
+    """Generate a ``release_playbook:`` block and optionally merge it atomically into ``cns/cns_repo_config.yaml``."""
     norm_profile = _normalize_playbook_profile(profile)
     root = (
         Path(repo_root).expanduser().resolve()
@@ -402,14 +402,12 @@ def init_release_playbook(
     block = build_release_playbook_block(norm_profile)
     snippet = yaml.safe_dump({"release_playbook": block}, sort_keys=False, allow_unicode=True)
 
-    if (root / "cns").exists() or (root / "cns").is_symlink():
-        rel_cfg = Path("cns") / "cns_repo_config.yaml"
-    elif (root / "eos").exists() or (root / "eos").is_symlink():
-        rel_cfg = Path("eos") / (
-            "eos_repo_config.yaml"
-            if (not (root / "eos" / "cns_repo_config.yaml").exists() and (root / "eos" / "eos_repo_config.yaml").exists())
-            else "cns_repo_config.yaml"
-        )
+    resolved_cfg = cns_config.resolve_repo_config_file(root)
+    if resolved_cfg is not None:
+        try:
+            rel_cfg = resolved_cfg.resolve().relative_to(root.resolve())
+        except ValueError:
+            rel_cfg = Path("cns") / "cns_repo_config.yaml"
     else:
         rel_cfg = Path("cns") / "cns_repo_config.yaml"
     cfg_path = root / rel_cfg

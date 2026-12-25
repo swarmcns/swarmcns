@@ -7,7 +7,19 @@ set -eu
 REPO_ROOT=$(pwd)
 CNS_VENV_DIR=${CNS_VENV:-"$HOME/.cns-venv"}
 
+is_thin_cli_repo() {
+    for cfg in "$REPO_ROOT/cns/cns_repo_config.yaml" "$REPO_ROOT/eos/cns_repo_config.yaml" "$REPO_ROOT/eos/eos_repo_config.yaml"; do
+        if [ -f "$cfg" ] && grep -Eq '^[[:space:]]*runtime:[[:space:]]*["'\'']?(cli|thin)["'\'']?[[:space:]]*(#.*)?$' "$cfg" 2>/dev/null; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 detect_epic_py() {
+    if [ "${CNS_TRUSTED_RUNTIME:-}" = "1" ] || is_thin_cli_repo; then
+        return 1
+    fi
     if [ -f "$REPO_ROOT/cns/epic.py" ]; then
         printf '%s\n' "$REPO_ROOT/cns/epic.py"
         return 0
@@ -61,7 +73,7 @@ ensure_runtime() {
         return 0
     fi
 
-    printf '%s\n' "cns cloud setup: no wheelhouse or vendored cns/epic.py found; continuing without SwarmCNS CLI"
+    printf '%s\n' "cns cloud setup: no wheelhouse, system cns, or vendored cns/epic.py found; install with 'pip install swarmcns' or run via 'uvx swarmcns --help' (no auto-install performed)"
     return 0
 }
 
