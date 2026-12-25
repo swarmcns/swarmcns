@@ -2422,7 +2422,10 @@ def check_shipped_workflow_security_ratchet(
     repo_root: pathlib.Path = REPO_ROOT,
 ) -> None:
     """Enforce PwnRequest & script-injection safety across shipped GitHub Actions & workflow templates."""
-    import yaml
+    try:
+        import yaml
+    except ModuleNotFoundError:
+        import cns_yaml_fallback as yaml  # type: ignore[no-redef]
 
     for wf_path in _iter_shipped_workflow_files(repo_root):
         rel = _rel(wf_path, repo_root) if wf_path.is_relative_to(repo_root) else str(wf_path)
@@ -3226,7 +3229,10 @@ def check_self_referenced_action_tags(
     repo_root: pathlib.Path = REPO_ROOT,
 ) -> None:
     """Verify every self-referenced `swarmcns/swarmcns...@<ref>` tag is maintained by release.yml."""
-    import yaml
+    try:
+        import yaml
+    except ModuleNotFoundError:
+        import cns_yaml_fallback as yaml  # type: ignore[no-redef]
 
     release_yml = repo_root / ".github" / "workflows" / "release.yml"
     release_maintains_major = False
@@ -3354,7 +3360,10 @@ def check_ci_supply_chain_ratchet(
     repo_root: pathlib.Path = REPO_ROOT,
 ) -> None:
     """Enforce 40-char SHA pinning on third-party uses: and sha256sum -c verification on remote downloads."""
-    import yaml
+    try:
+        import yaml
+    except ModuleNotFoundError:
+        import cns_yaml_fallback as yaml  # type: ignore[no-redef]
 
     def _collect_uses(node: object, loc: str, out: list[tuple[str, str]]) -> None:
         if isinstance(node, dict):
@@ -6695,6 +6704,145 @@ def check_v271_plugin_dual_read_ratchet(
                     )
 
 
+def check_v280_security_consent_and_formal_ratchets(
+    errors: list[str],
+    *,
+    repo_root: pathlib.Path = REPO_ROOT,
+    ast_cache: dict[pathlib.Path, ast.Module] | None = None,
+) -> None:
+    """Enforce v2.8.0 Thin-Repo, Carrier-Ref Privacy, Hook Fencing, Rule Consent, and Lean 4 invariants."""
+    # 1. framework/cns_privacy.py: 144-state ref sync gate, carrier blob PRIV-06/08 scanning, Thin-Repo hook launcher
+    priv_path = repo_root / "framework" / "cns_privacy.py"
+    if priv_path.is_file():
+        priv_tree = _parsed_ast(priv_path, ast_cache)
+        priv_fns = {n.name: n for n in priv_tree.body if isinstance(n, ast.FunctionDef)}
+        for const_name, exp_len in (
+            ("REF_SYNC_OPS", 3),
+            ("REF_SYNC_SCOPES", 3),
+            ("REF_SYNC_DECISIONS", 7),
+        ):
+            cset = _extract_top_level_str_set(priv_tree, const_name)
+            if cset is None or len(cset) != exp_len:
+                errors.append(
+                    f"v2.8.0 ref-sync privacy ratchet violation: {const_name} missing or size != {exp_len} in framework/cns_privacy.py"
+                )
+        if "evaluate_ref_sync_privacy_gate" not in priv_fns:
+            errors.append(
+                "v2.8.0 ref-sync privacy ratchet violation: missing evaluate_ref_sync_privacy_gate() in framework/cns_privacy.py"
+            )
+        blob_fn = priv_fns.get("_blob_content_findings")
+        if blob_fn is None or not (
+            _has_attr_name(blob_fn, "search") and any(
+                isinstance(n, ast.Name) and n.id == "_CARRIER_JSON_BLOB_RE" for n in ast.walk(blob_fn)
+            )
+        ):
+            errors.append(
+                "v2.8.0 carrier-blob privacy ratchet violation: _blob_content_findings() must scan _CARRIER_JSON_BLOB_RE for PRIV-06/PRIV-08"
+            )
+        hook_fn = priv_fns.get("_build_hook_block")
+        if hook_fn is None or not (
+            _has_call_name(hook_fn, "_repo_declares_cli_runtime")
+            and _has_str_const(hook_fn, "CNS_TRUSTED_RUNTIME")
+        ):
+            errors.append(
+                "v2.8.0 hook-isolation ratchet violation: _build_hook_block() must honor _repo_declares_cli_runtime() and CNS_TRUSTED_RUNTIME"
+            )
+
+    # 2. framework/cns_publish_audit.py: ref-name scanning includes refs/cns and refs/eos
+    pub_path = repo_root / "framework" / "cns_publish_audit.py"
+    if pub_path.is_file():
+        pub_tree = _parsed_ast(pub_path, ast_cache)
+        pub_fns = {n.name: n for n in pub_tree.body if isinstance(n, ast.FunctionDef)}
+        p3_fn = pub_fns.get("_scan_plane3_git_metadata")
+        if p3_fn is None or not (_has_str_const(p3_fn, "refs/cns") and _has_str_const(p3_fn, "refs/eos")):
+            errors.append(
+                "v2.8.0 publish-audit ratchet violation: _scan_plane3_git_metadata() must scan refs/cns and refs/eos ref names"
+            )
+
+    # 3. framework/cns_trust.py & framework/cns_security.py: 64-state join gate, Thin-Repo unmanifested code ban, remote_ingested clamp
+    trust_path = repo_root / "framework" / "cns_trust.py"
+    if trust_path.is_file():
+        trust_tree = _parsed_ast(trust_path, ast_cache)
+        trust_fns = {n.name: n for n in trust_tree.body if isinstance(n, ast.FunctionDef)}
+        join_decs = _extract_top_level_str_set(trust_tree, "JOIN_CONSENT_DECISIONS")
+        if join_decs is None or len(join_decs) != 8:
+            errors.append(
+                "v2.8.0 join-consent ratchet violation: JOIN_CONSENT_DECISIONS missing or size != 8 in framework/cns_trust.py"
+            )
+        if "evaluate_cns_join_consent_gate" not in trust_fns:
+            errors.append(
+                "v2.8.0 join-consent ratchet violation: missing evaluate_cns_join_consent_gate() in framework/cns_trust.py"
+            )
+        ver_fn = trust_fns.get("_verify_eos_manifest_and_files")
+        if ver_fn is None or not (
+            _has_call_name(ver_fn, "_detect_repo_cli_runtime")
+            and _has_call_name(ver_fn, "_resolve_bundled_official_manifest")
+        ):
+            errors.append(
+                "v2.8.0 Thin-Repo trust ratchet violation: _verify_eos_manifest_and_files() must enforce "
+                "_detect_repo_cli_runtime() and _resolve_bundled_official_manifest()"
+            )
+
+    sec_path = repo_root / "framework" / "cns_security.py"
+    if sec_path.is_file():
+        sec_tree = _parsed_ast(sec_path, ast_cache)
+        sec_fns = {n.name: n for n in sec_tree.body if isinstance(n, ast.FunctionDef)}
+        ct_fn = sec_fns.get("compute_trust_tier")
+        if ct_fn is None or "remote_ingested" not in {a.arg for a in ct_fn.args.kwonlyargs + ct_fn.args.args}:
+            errors.append(
+                "v2.8.0 solo-trust ratchet violation: compute_trust_tier() must accept and clamp remote_ingested records"
+            )
+
+    # 4. IDE lifecycle hooks (cns_board_poll.py & cns.ts): sanitization & <untrusted_peer_message> fencing
+    ag_hook = repo_root / "plugins" / "antigravity-swarmcns" / "hooks" / "cns_board_poll.py"
+    if ag_hook.is_file():
+        ag_txt = ag_hook.read_text(encoding="utf-8", errors="replace")
+        if "def sanitize_hook_text" not in ag_txt or "<untrusted_peer_message" not in ag_txt or "remote_ingested" not in ag_txt:
+            errors.append(
+                "v2.8.0 hook-fencing ratchet violation: cns_board_poll.py must sanitize untrusted text and fence remote_ingested messages"
+            )
+    oc_hook = repo_root / "plugins" / "opencode-swarmcns" / "cns.ts"
+    if oc_hook.is_file():
+        oc_txt = oc_hook.read_text(encoding="utf-8", errors="replace")
+        if "function sanitizeHookText" not in oc_txt or "<untrusted_peer_message" not in oc_txt or "remote_ingested" not in oc_txt:
+            errors.append(
+                "v2.8.0 hook-fencing ratchet violation: plugins/opencode-swarmcns/cns.ts must sanitize untrusted text and fence remote_ingested messages"
+            )
+
+    # 5. framework/cns_rules_lint.py: RL-11 silent-install ban & Thin-Repo RL-09
+    lint_path = repo_root / "framework" / "cns_rules_lint.py"
+    if lint_path.is_file():
+        lint_tree = _parsed_ast(lint_path, ast_cache)
+        has_rl11 = any(
+            isinstance(n, ast.Constant) and n.value == "RL-11"
+            for n in ast.walk(lint_tree)
+        )
+        if not has_rl11:
+            errors.append("v2.8.0 rules-lint ratchet violation: missing RL-11 silent-install detector in framework/cns_rules_lint.py")
+
+    # 6. Lean 4 proof wiring (RefSyncPrivacyGateMatrix & JoinConsentGateMatrix -> >= 87 modules)
+    root_lean_path = repo_root / "formal" / "lean" / "CnsFormal.lean"
+    if root_lean_path.is_file():
+        root_lean_txt = root_lean_path.read_text(encoding="utf-8", errors="replace")
+        lean_imports = [
+            ln.strip()
+            for ln in root_lean_txt.splitlines()
+            if ln.strip().startswith("import CnsFormal.")
+        ]
+        if len(lean_imports) < 87:
+            errors.append(
+                f"v2.8.0 Lean module-count ratchet violation: formal/lean/CnsFormal.lean has {len(lean_imports)} imports (expected >= 87)"
+            )
+        for req_mod in ("RefSyncPrivacyGateMatrix", "JoinConsentGateMatrix"):
+            if f"import CnsFormal.{req_mod}" not in lean_imports:
+                errors.append(
+                    f"v2.8.0 Lean wiring violation: formal/lean/CnsFormal.lean missing 'import CnsFormal.{req_mod}'"
+                )
+            mp = repo_root / "formal" / "lean" / "CnsFormal" / f"{req_mod}.lean"
+            if not mp.is_file():
+                errors.append(f"v2.8.0 Lean file violation: missing formal/lean/CnsFormal/{req_mod}.lean")
+
+
 def main() -> int:
     errors: list[str] = []
     ast_cache: dict[pathlib.Path, ast.Module] = {}
@@ -6748,6 +6896,7 @@ def main() -> int:
     check_v250_upstream_invariants(errors, ast_cache=ast_cache)
     check_v270_cloud_invariants(errors, ast_cache=ast_cache)
     check_v271_plugin_dual_read_ratchet(errors, ast_cache=ast_cache)
+    check_v280_security_consent_and_formal_ratchets(errors, ast_cache=ast_cache)
     check_no_hardcoded_cns_version_fallbacks(errors, ast_cache=ast_cache)
     check_v1100_release_doc_and_formal_guards(errors)
     check_cns_brand_token_ratchet(errors)

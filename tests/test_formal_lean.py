@@ -849,8 +849,8 @@ def test_cloud_worker_token_and_dispatch_gate_matrices_parity() -> None:
 def test_visibility_exception_gate_matrix_theorems_and_live_python_parity() -> None:
     root_lean = (LEAN_DIR / "CnsFormal.lean").read_text(encoding="utf-8")
     all_mods = sorted((LEAN_DIR / "CnsFormal").glob("*.lean"))
-    assert len(all_mods) == 85
-    assert len(exporter.generate_lean_files()) == 85
+    assert len(all_mods) == 87
+    assert len(exporter.generate_lean_files()) == 87
     assert re.search(r"^import\s+CnsFormal\.HebbianSignalGateMatrix\s*$", root_lean, flags=re.MULTILINE)
     assert re.search(r"^import\s+CnsFormal\.VisibilityExceptionGateMatrix\s*$", root_lean, flags=re.MULTILINE)
     assert re.search(r"^import\s+CnsFormal\.SpiPluginMonotonicGateMatrix\s*$", root_lean, flags=re.MULTILINE)

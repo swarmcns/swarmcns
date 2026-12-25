@@ -1784,6 +1784,10 @@ def _scan_plane3_git_metadata(
             m = re.match(r"^(EPIC_\d+_[A-Z0-9]{3})", ep_dir.name)
             if m:
                 private_epic_ids.add(m.group(1))
+    priv06_epics, priv_pfx_id_re, _priv_pfx_num_re, priv_exact_id_re = cns_privacy._priv06_epic_scope(
+        root, configured_streams, policy
+    )
+    private_epic_ids |= priv06_epics
 
     if not git_capable or not is_git or not _has_git_commits(root):
         return {
@@ -1938,8 +1942,11 @@ def _scan_plane3_git_metadata(
                     f"Rotate token and delete/recreate {ref_kind}.",
                 )
                 continue
-            matched_priv = any(ep in ref_name for ep in private_epic_ids) or bool(
-                _SENSITIVE_REF_RE.search(ref_name)
+            matched_priv = (
+                any(ep in ref_name for ep in private_epic_ids)
+                or bool(_SENSITIVE_REF_RE.search(ref_name))
+                or bool(priv_pfx_id_re is not None and priv_pfx_id_re.search(ref_name))
+                or bool(priv_exact_id_re is not None and priv_exact_id_re.search(ref_name))
             )
             if matched_priv and ref_name not in ("main", "master"):
                 collector.add(
@@ -1954,6 +1961,8 @@ def _scan_plane3_git_metadata(
 
     branches = _scan_refs("refs/heads", "branch")
     tags = _scan_refs("refs/tags", "tag")
+    cns_refs = _scan_refs("refs/cns", "cns_ref")
+    eos_refs = _scan_refs("refs/eos", "eos_ref")
 
     submodules: list[dict[str, str]] = []
     gm_path = root / ".gitmodules"
@@ -2034,6 +2043,8 @@ def _scan_plane3_git_metadata(
         "signoff_emails_count": len(signoff_emails),
         "branches_checked": len(branches),
         "tags_checked": len(tags),
+        "cns_refs_checked": len(cns_refs),
+        "eos_refs_checked": len(eos_refs),
         "submodules": submodules,
     }
 

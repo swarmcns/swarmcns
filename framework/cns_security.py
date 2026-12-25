@@ -3,9 +3,11 @@ and canonical card execution consent helpers for EOS (EPIC_002_SEC Wave 2).
 
 Pure stdlib + sibling ``_atomic`` only.
 
-Solo-mode invariant: when ``team.mode`` is not ``"multi_user"``, ``compute_trust_tier()``
-always returns ``"local_self"`` and ``fence_untrusted()`` returns sanitized text directly
-without ``<untrusted_*>`` wrapper tags.
+Solo-mode invariant: when ``team.mode`` is not ``"multi_user"`` and ``remote_ingested``
+is ``False``, ``compute_trust_tier()`` returns ``"local_self"`` and ``fence_untrusted()``
+returns sanitized text directly without ``<untrusted_*>`` wrapper tags. Cross-machine
+``remote_ingested=True`` records never receive ``"local_self"`` unless cryptographically
+signed by ``local_handle``.
 """
 
 from __future__ import annotations
@@ -241,16 +243,28 @@ def compute_trust_tier(
     team_cfg: dict[str, Any] | None,
     *,
     verified_sig: bool = False,
+    remote_ingested: bool = False,
 ) -> str:
     """Compute trust tier locally (never trusts any remote ``trust_tier`` field).
 
     Returns ``"local_self"``, ``"verified_peer"``, or ``"unverified_peer"``.
+    Any ``remote_ingested=True`` record not provably signed by ``local_handle``
+    (``verified_sig=True`` and handle match) is clamped away from ``"local_self"``
+    even when ``team.mode == "solo"``.
     """
+    norm_author = str(author_handle or "").strip().lower()
+    norm_local = str(local_handle or "").strip().lower()
+
+    if remote_ingested:
+        if verified_sig:
+            if norm_author and norm_local and norm_author == norm_local:
+                return "local_self"
+            return "verified_peer"
+        return "unverified_peer"
+
     if not isinstance(team_cfg, dict) or str(team_cfg.get("mode") or "solo").strip().lower() != "multi_user":
         return "local_self"
 
-    norm_author = str(author_handle or "").strip().lower()
-    norm_local = str(local_handle or "").strip().lower()
     if norm_author and norm_local and norm_author == norm_local:
         return "local_self"
 

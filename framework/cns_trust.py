@@ -1211,6 +1211,56 @@ _CONFIG_ONLY_DISALLOWED_FILES: frozenset[str] = frozenset(
         "EOS_MANIFEST.json.sig",
     }
 )
+_DECLARATIVE_THIN_SUBDIRS: frozenset[str] = frozenset(
+    {"workflows", "personas", "teams", "sops", "footers"}
+)
+_DECLARATIVE_THIN_SUFFIXES: frozenset[str] = frozenset({".md", ".yaml", ".yml", ".json"})
+_RUNTIME_CLI_LINE_RE = re.compile(
+    r"^\s*runtime\s*:\s*['\"]?cli['\"]?\s*(?:#.*)?$",
+    re.MULTILINE | re.IGNORECASE,
+)
+
+
+def _read_utf8_text_file(path: Path, *, errors: str = "strict") -> str:
+    return path.read_text(encoding="utf-8", errors=errors)
+
+
+def _resolve_bundled_official_manifest() -> Path | None:
+    here = Path(__file__).resolve().parent
+    for cand in (
+        here / "OFFICIAL_MANIFEST.json",
+        here.parent / "swarmcns_pkg" / "_framework" / "OFFICIAL_MANIFEST.json",
+    ):
+        try:
+            if not cand.is_symlink() and cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _detect_repo_cli_runtime(repo_root: Path, cns_dir: Path) -> bool:
+    seen: set[Path] = set()
+    for cand in (
+        cns_dir / "cns_repo_config.yaml",
+        cns_dir / "eos_repo_config.yaml",
+        repo_root / "cns" / "cns_repo_config.yaml",
+        repo_root / "eos" / "cns_repo_config.yaml",
+        repo_root / "eos" / "eos_repo_config.yaml",
+    ):
+        try:
+            if cand.is_symlink() or not cand.is_file():
+                continue
+            resolved = cand.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            raw = _read_utf8_text_file(cand, errors="replace")
+        except OSError:
+            continue
+        if _RUNTIME_CLI_LINE_RE.search(raw):
+            return True
+    return False
 
 
 class UntrustedExecutableError(RuntimeError):
@@ -1355,44 +1405,94 @@ def _verify_eos_manifest_and_files(
                 eff_trusted = mg_trusted if (mg_trusted.exists() or not eos_trusted.exists()) else eos_trusted
             else:
                 eff_trusted = trusted_manifest_default_path()
+            if eff_trusted is None or not eff_trusted.is_file():
+                eff_trusted = _resolve_bundled_official_manifest()
         else:
             eff_trusted = None
         if not manifest_path.is_file():
-            # Fail-closed against manifest-deletion attacks: check ALL symlinks FIRST
-            # (including __pycache__ symlinks). Only skip the missing-manifest warning
-            # when the directory contains strictly non-symlink regular preserved config
-            # files (no subdirs, no __pycache__, no detached .sig/manifest files).
+            # Fail-closed against manifest-deletion & Thin-Repo planted-executable attacks:
+            # 1. Symlinks anywhere under cns/ or eos/ are unconditionally critical.
+            # 2. Pure declarative Thin Repo -> clean_unvendored (ok: True, 0 warnings).
+            # 3. Unmanifested code/disallowed files keep missing-manifest warning, run
+            #    OFFICIAL_MANIFEST.json SHA check first (including bundled _framework copy),
+            #    and append critical findings for runtime:cli executables, unknown executables,
+            #    or any .py inside cns/ without CNS_MANIFEST.json.
             disk_entries: list[Path] = []
+            disk_subdirs: list[Path] = []
             has_symlink = False
-            has_unexpected_entry = False
+            has_pycache = False
             for disk_file in sorted(cns_dir.rglob("*")):
                 if disk_file.is_symlink():
                     has_symlink = True
                     critical.append(f"{disk_file.relative_to(repo_root).as_posix()} is an unexpected symlink inside {pkg_label}/")
                     continue
-                if "__pycache__" in disk_file.parts:
-                    has_unexpected_entry = True
+                rel_parts = disk_file.relative_to(cns_dir).parts
+                if "__pycache__" in rel_parts:
+                    has_pycache = True
                     continue
                 if disk_file.is_file():
+                    if is_os_junk_filename(disk_file.name):
+                        if os_junk is not None:
+                            os_junk.append(f"{pkg_label}/{disk_file.relative_to(cns_dir).as_posix()}")
+                        continue
                     disk_entries.append(disk_file)
                 else:
-                    has_unexpected_entry = True
-            only_preserved_configs = (
-                not has_symlink
-                and not has_unexpected_entry
-                and bool(disk_entries)
-                and all(
-                    (entry.relative_to(cns_dir).as_posix() in PRESERVED_UNHASHED_EOS_FILES)
-                    and (entry.relative_to(cns_dir).as_posix() not in _CONFIG_ONLY_DISALLOWED_FILES)
-                    for entry in disk_entries
-                )
+                    disk_subdirs.append(disk_file)
+
+            has_repo_cfg = any(
+                entry.relative_to(cns_dir).as_posix() in ("cns_repo_config.yaml", "eos_repo_config.yaml")
+                for entry in disk_entries
             )
-            if only_preserved_configs:
+
+            def _is_declarative_thin_entry(entry: Path) -> bool:
+                rel_p = entry.relative_to(cns_dir).as_posix()
+                if rel_p in _CONFIG_ONLY_DISALLOWED_FILES:
+                    return False
+                if entry.suffix.lower() in EXECUTABLE_CODE_SUFFIXES:
+                    return False
+                if rel_p in PRESERVED_UNHASHED_EOS_FILES:
+                    return True
+                if has_repo_cfg:
+                    parts = Path(rel_p).parts
+                    if (
+                        len(parts) >= 2
+                        and parts[0] in _DECLARATIVE_THIN_SUBDIRS
+                        and entry.suffix.lower() in _DECLARATIVE_THIN_SUFFIXES
+                    ):
+                        return True
+                return False
+
+            if not disk_subdirs:
+                subdirs_ok = True
+            elif not has_repo_cfg:
+                subdirs_ok = False
+            else:
+                subdirs_ok = all(
+                    (sd.relative_to(cns_dir).parts[0] in _DECLARATIVE_THIN_SUBDIRS)
+                    and any(entry.is_relative_to(sd) for entry in disk_entries)
+                    for sd in disk_subdirs
+                )
+
+            only_declarative_thin = (
+                not has_symlink
+                and not has_pycache
+                and subdirs_ok
+                and bool(disk_entries)
+                and all(_is_declarative_thin_entry(entry) for entry in disk_entries)
+            )
+            if only_declarative_thin:
                 return (False, "")
+
             warnings.append(f"{pkg_label}/CNS_MANIFEST.json is missing (cannot verify vendored EOS file hashes)")
-            if eff_trusted is not None and not eff_trusted.is_symlink() and eff_trusted.is_file():
+            eff_unmanifested_ref = eff_trusted
+            if trusted_manifest_path is None and (
+                eff_unmanifested_ref is None or eff_unmanifested_ref.is_symlink() or not eff_unmanifested_ref.is_file()
+            ):
+                eff_unmanifested_ref = _resolve_bundled_official_manifest()
+            sha_flagged_rels: set[str] = set()
+            if eff_unmanifested_ref is not None and not eff_unmanifested_ref.is_symlink() and eff_unmanifested_ref.is_file():
                 try:
-                    ref_manifest = json.loads(eff_trusted.read_text(encoding="utf-8"))
+                    ref_manifest = json.loads(_read_utf8_text_file(eff_unmanifested_ref))
                     ref_ver = str(ref_manifest.get("cns_version") or ref_manifest.get("eos_version") or "").strip()
                     ref_hashes = ref_manifest.get("file_sha256") if isinstance(ref_manifest, dict) else None
                     vendored_ver = ""
@@ -1401,7 +1501,7 @@ def _verify_eos_manifest_and_files(
                         if ver_file.is_file() and not ver_file.is_symlink():
                             m_ver = re.search(
                                 r'(?:CNS_VERSION|EOS_VERSION)\s*=\s*["\']([^"\']+)["\']',
-                                ver_file.read_text(encoding="utf-8", errors="replace"),
+                                _read_utf8_text_file(ver_file, errors="replace"),
                             )
                             if m_ver:
                                 vendored_ver = m_ver.group(1).strip()
@@ -1423,12 +1523,34 @@ def _verify_eos_manifest_and_files(
                             if target.is_file() and not target.is_symlink() and isinstance(ref_sha, str):
                                 actual_sha = hashlib.sha256(target.read_bytes()).hexdigest()
                                 if actual_sha != ref_sha:
+                                    sha_flagged_rels.add(core_file)
                                     critical.append(
                                         f"{pkg_label}/{core_file} SHA-256 differs from official trusted manifest "
                                         f"(and {pkg_label}/CNS_MANIFEST.json was removed)"
                                     )
                 except (OSError, json.JSONDecodeError):
                     pass
+
+            exec_entries = [entry for entry in disk_entries if entry.suffix.lower() in EXECUTABLE_CODE_SUFFIXES]
+            if exec_entries:
+                is_cli_runtime = _detect_repo_cli_runtime(repo_root, cns_dir)
+                for exec_entry in exec_entries:
+                    rel_exec = exec_entry.relative_to(cns_dir).as_posix()
+                    is_known_shipped = (rel_exec in CORE_REQUIRED_EOS_FILES) or is_legacy_v1_shipped_rel(rel_exec)
+                    if is_cli_runtime:
+                        critical.append(
+                            f"Executable code file {pkg_label}/{rel_exec} is forbidden in Thin Repo (runtime: cli) "
+                            f"without {pkg_label}/CNS_MANIFEST.json"
+                        )
+                    elif not is_known_shipped:
+                        critical.append(
+                            f"Unexpected un-manifested executable file {pkg_label}/{rel_exec} inside {pkg_label}/ "
+                            f"({pkg_label}/CNS_MANIFEST.json is missing)"
+                        )
+                    elif pkg_label == "cns" and exec_entry.suffix.lower() == ".py" and rel_exec not in sha_flagged_rels:
+                        critical.append(
+                            f"Un-manifested Python file {pkg_label}/{rel_exec} inside cns/ without cns/CNS_MANIFEST.json"
+                        )
             return (False, "")
 
         try:
@@ -1510,7 +1632,7 @@ def _verify_eos_manifest_and_files(
         # 3. Cross-verify against out-of-repo ~/.cns/trusted/OFFICIAL_MANIFEST.json (or ~/.eos/...) when available!
         if eff_trusted is not None and not eff_trusted.is_symlink() and eff_trusted.is_file():
             try:
-                ref_manifest = json.loads(eff_trusted.read_text(encoding="utf-8"))
+                ref_manifest = json.loads(_read_utf8_text_file(eff_trusted))
                 ref_ver = str(ref_manifest.get("cns_version") or ref_manifest.get("eos_version") or "").strip()
                 ref_hashes = ref_manifest.get("file_sha256") if isinstance(ref_manifest, dict) else None
                 if isinstance(ref_hashes, dict) and ref_ver == cns_ver:
@@ -2123,8 +2245,65 @@ def evaluate_zero_trust_claim_gate(
     return "allow"
 
 
+JOIN_CONSENT_DECISIONS: tuple[str, ...] = (
+    "allow_join_and_push_presence",
+    "allow_join_local_only",
+    "allow_join_local_read_only_remote",
+    "allow_read_only_preview",
+    "degrade_external_state_read_only",
+    "deny_unverified_repo",
+    "deny_min_version_mismatch",
+    "deny_presence_consent_required",
+)
+VALID_JOIN_CONSENT_DECISIONS: tuple[str, ...] = JOIN_CONSENT_DECISIONS
+
+
+def evaluate_cns_join_consent_gate(
+    repo_security_ok: bool,
+    local_dirs_gitignored: bool,
+    human_consent_granted: bool,
+    min_version_ok: bool,
+    remote_writable: bool,
+    write_presence_requested: bool,
+) -> str:
+    """Pure 64-state finite decision gate for zero-diff consent-first ``cns join``.
+
+    Exported directly by ``scripts/export_cns_tables_to_lean.py`` into
+    ``formal/lean/CnsFormal/JoinConsentGateMatrix.lean``.
+
+    Precedence (fail-closed):
+      1. ``not repo_security_ok`` -> ``"deny_unverified_repo"`` (abort before network Git).
+      2. ``not min_version_ok`` -> ``"deny_min_version_mismatch"`` (require CLI upgrade).
+      3. ``not local_dirs_gitignored`` -> ``"degrade_external_state_read_only"``
+         (zero worktree writes so ``git status --porcelain`` stays zero-diff).
+      4. ``not human_consent_granted``:
+         - ``write_presence_requested`` -> ``"deny_presence_consent_required"``.
+         - ``not write_presence_requested`` -> ``"allow_read_only_preview"``.
+      5. ``write_presence_requested``:
+         - ``remote_writable`` -> ``"allow_join_and_push_presence"``.
+         - ``not remote_writable`` -> ``"allow_join_local_read_only_remote"``.
+      6. ``not write_presence_requested`` -> ``"allow_join_local_only"``.
+    """
+    if not bool(repo_security_ok):
+        return "deny_unverified_repo"
+    if not bool(min_version_ok):
+        return "deny_min_version_mismatch"
+    if not bool(local_dirs_gitignored):
+        return "degrade_external_state_read_only"
+    if not bool(human_consent_granted):
+        if bool(write_presence_requested):
+            return "deny_presence_consent_required"
+        return "allow_read_only_preview"
+    if bool(write_presence_requested):
+        if bool(remote_writable):
+            return "allow_join_and_push_presence"
+        return "allow_join_local_read_only_remote"
+    return "allow_join_local_only"
+
+
 __all__ = [
     "DangerousCardError",
+    "JOIN_CONSENT_DECISIONS",
     "OFFICIAL_SOURCE_URL",
     "OFFICIAL_UPSTREAM_REPO",
     "SandboxRequiredError",
@@ -2133,11 +2312,13 @@ __all__ = [
     "VALID_CARD_RISK_LEVELS",
     "VALID_CARD_TRUST_STATES",
     "VALID_CLAIM_GATE_DECISIONS",
+    "VALID_JOIN_CONSENT_DECISIONS",
     "VALID_QUOTA_STATES",
     "build_invite_security_notice",
     "check_peer_card_safety",
     "detect_git_origin_url",
     "detect_sandbox_environment",
+    "evaluate_cns_join_consent_gate",
     "evaluate_zero_trust_claim_gate",
     "global_eos_home",
     "is_sandbox_required_for_actor",

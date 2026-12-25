@@ -83,3 +83,5 @@ import CnsFormal.TriStateValidationGateMatrix
 import CnsFormal.ScopeMatchedDispatchMatrix
 import CnsFormal.CloudWorkerTokenGateMatrix
 import CnsFormal.CloudDispatchGateMatrix
+import CnsFormal.RefSyncPrivacyGateMatrix
+import CnsFormal.JoinConsentGateMatrix
