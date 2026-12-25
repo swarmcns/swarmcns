@@ -13132,6 +13132,723 @@ def aggregate_epic_index_sharded(
     )
 
 
+def _assemble_recall_graph_payload(
+    *,
+    root: Path,
+    eff_viewer: cns_storage.ViewerContext,
+    eff_exclude_private: bool,
+    eff_static: bool,
+    doc_records: Mapping[str, Mapping[str, Any]],
+    allowed_nodes: set[str],
+    doc_scopes: Mapping[str, str],
+    private_flags: Mapping[str, bool],
+    raw_edges: Sequence[tuple[str, str, str, float]],
+    hebbian_rows: Mapping[tuple[str, str, str], tuple[float, float]],
+    now_epoch: float,
+    visibility_decision: str,
+) -> dict[str, Any]:
+    """Build privacy-filtered Hebbian GraphRAG visualization payload from pre-filtered nodes & edges."""
+    # Canonicalize undirected/symmetric edges (owns_paths, contradicts) so each pair is rendered once,
+    # while preserving direction for directed semantic edges.
+    merged_edges: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for src, dst, rel, base_wt in raw_edges:
+        if src not in allowed_nodes or dst not in allowed_nodes or src == dst:
+            continue
+        is_sym = rel in _SYMMETRIC_RELATIONS
+        c_src, c_dst = (src, dst) if (not is_sym or src <= dst) else (dst, src)
+
+        h_rec = hebbian_rows.get((src, dst, rel))
+        if is_sym:
+            h_rev = hebbian_rows.get((dst, src, rel))
+            if h_rev is not None and (h_rec is None or h_rev[1] > h_rec[1]):
+                h_rec = h_rev
+
+        decayed_hits = 0.0
+        boost = 1.0
+        last_ep: float | None = None
+        if h_rec is not None:
+            decayed_hits, boost = compute_hebbian_edge_boost(
+                h_rec[0],
+                last_traversed_epoch=h_rec[1],
+                now_epoch=now_epoch,
+            )
+            last_ep = float(h_rec[1])
+
+        eff_wt = float(base_wt) * float(boost)
+        key = (c_src, c_dst, rel)
+        prev = merged_edges.get(key)
+        if prev is None:
+            src_ep = str(doc_records[c_src].get("epic_id") or "")
+            dst_ep = str(doc_records[c_dst].get("epic_id") or "")
+            cross_epic = bool(src_ep and dst_ep and src_ep != dst_ep)
+            merged_edges[key] = {
+                "from": c_src,
+                "to": c_dst,
+                "rel": rel,
+                "symmetric": is_sym,
+                "base_weight": round(float(base_wt), 4),
+                "hebbian_boost": round(float(boost), 4),
+                "hebbian_hits": round(float(decayed_hits), 3),
+                "effective_weight": round(float(eff_wt), 4),
+                "last_traversed_epoch": round(last_ep, 2) if last_ep is not None else None,
+                "reinforced": bool(boost > 1.0001),
+                "cross_epic": cross_epic,
+            }
+        else:
+            if float(base_wt) > float(prev["base_weight"]):
+                prev["base_weight"] = round(float(base_wt), 4)
+            if float(boost) > float(prev["hebbian_boost"]):
+                prev["hebbian_boost"] = round(float(boost), 4)
+                prev["reinforced"] = bool(boost > 1.0001)
+            if float(decayed_hits) > float(prev["hebbian_hits"]):
+                prev["hebbian_hits"] = round(float(decayed_hits), 3)
+            if float(eff_wt) > float(prev["effective_weight"]):
+                prev["effective_weight"] = round(float(eff_wt), 4)
+            if last_ep is not None and (
+                prev["last_traversed_epoch"] is None or last_ep > float(prev["last_traversed_epoch"])
+            ):
+                prev["last_traversed_epoch"] = round(last_ep, 2)
+
+    edges_out = sorted(
+        merged_edges.values(),
+        key=lambda e: (-float(e["hebbian_boost"]), -float(e["effective_weight"]), e["rel"], e["from"], e["to"]),
+    )
+
+    degree_map: dict[str, int] = {}
+    reinf_deg_map: dict[str, int] = {}
+    node_max_boost: dict[str, float] = {}
+    by_rel: dict[str, int] = {}
+    reinforced_edges = 0
+    cross_epic_edges = 0
+    max_global_boost = 1.0
+
+    for edge in edges_out:
+        u = str(edge["from"])
+        v = str(edge["to"])
+        rel = str(edge["rel"])
+        b_val = float(edge["hebbian_boost"])
+        degree_map[u] = degree_map.get(u, 0) + 1
+        degree_map[v] = degree_map.get(v, 0) + 1
+        by_rel[rel] = by_rel.get(rel, 0) + 1
+        if edge["reinforced"]:
+            reinforced_edges += 1
+            reinf_deg_map[u] = reinf_deg_map.get(u, 0) + 1
+            reinf_deg_map[v] = reinf_deg_map.get(v, 0) + 1
+        if edge["cross_epic"]:
+            cross_epic_edges += 1
+        if b_val > node_max_boost.get(u, 1.0):
+            node_max_boost[u] = b_val
+        if b_val > node_max_boost.get(v, 1.0):
+            node_max_boost[v] = b_val
+        if b_val > max_global_boost:
+            max_global_boost = b_val
+
+    nodes_out: list[dict[str, Any]] = []
+    by_kind: dict[str, int] = {}
+    by_provenance: dict[str, int] = {}
+    epics_seen: set[str] = set()
+
+    for did in sorted(allowed_nodes):
+        drow = doc_records[did]
+        kind = str(drow.get("kind") or "doc")
+        epic_id = str(drow.get("epic_id") or "")
+        card_id = str(drow.get("card_id") or "")
+        prov = str(drow.get("provenance_tier") or "unverified_claim")
+        rev = str(drow.get("review_status") or "unreviewed")
+        deg = degree_map.get(did, 0)
+        rdeg = reinf_deg_map.get(did, 0)
+        mboost = round(node_max_boost.get(did, 1.0), 4)
+        by_kind[kind] = by_kind.get(kind, 0) + 1
+        by_provenance[prov] = by_provenance.get(prov, 0) + 1
+        if epic_id:
+            epics_seen.add(epic_id)
+        item_uid = f"{epic_id}/{card_id}" if kind == "card" and epic_id and card_id else ""
+        nodes_out.append(
+            {
+                "id": did,
+                "kind": kind,
+                "epic_id": epic_id,
+                "card_id": card_id,
+                "item_uid": item_uid,
+                "title": str(drow.get("title") or card_id or did),
+                "status": str(drow.get("status") or ""),
+                "provenance_tier": prov,
+                "review_status": rev,
+                "rel_path": str(drow.get("rel_path") or ""),
+                "updated_epoch": round(float(drow.get("updated_epoch") or 0.0), 2),
+                "is_private": bool(private_flags.get(did, False)),
+                "scope_id": str(doc_scopes.get(did) or cns_storage.SCOPE_PUBLIC),
+                "degree": deg,
+                "reinforced_degree": rdeg,
+                "max_boost": mboost,
+            }
+        )
+
+    connected_nodes = sum(1 for n in nodes_out if int(n["degree"]) > 0)
+    return {
+        "ok": True,
+        "schema_version": SCHEMA_VERSION,
+        "index_available": True,
+        "nodes": nodes_out,
+        "edges": edges_out,
+        "stats": {
+            "total_nodes": len(nodes_out),
+            "connected_nodes": connected_nodes,
+            "isolated_nodes": len(nodes_out) - connected_nodes,
+            "total_edges": len(edges_out),
+            "reinforced_edges": reinforced_edges,
+            "cross_epic_edges": cross_epic_edges,
+            "max_boost": round(max_global_boost, 4),
+            "half_life_days": float(DEFAULT_HEBBIAN_HALF_LIFE_DAYS),
+            "max_possible_boost": float(DEFAULT_HEBBIAN_MAX_BOOST),
+            "epic_count": len(epics_seen),
+            "epics": sorted(epics_seen),
+            "by_kind": by_kind,
+            "by_rel": by_rel,
+            "by_provenance": by_provenance,
+        },
+        "meta": {
+            "schema_version": SCHEMA_VERSION,
+            "source_id": cns_config.format_source_id(root, "recall_graph"),
+            "exclude_private": bool(eff_exclude_private),
+            "is_static_export": bool(eff_static),
+            "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
+            "visible_scopes": sorted(eff_viewer.visible),
+            "visibility_decision": visibility_decision,
+            "generated_epoch": round(float(now_epoch), 2),
+        },
+    }
+
+
+def _empty_recall_graph_payload(
+    *,
+    root: Path,
+    eff_viewer: cns_storage.ViewerContext,
+    eff_exclude_private: bool,
+    eff_static: bool,
+    visibility_decision: str,
+    now_epoch: float,
+    index_available: bool = False,
+) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "schema_version": SCHEMA_VERSION,
+        "index_available": bool(index_available),
+        "nodes": [],
+        "edges": [],
+        "stats": {
+            "total_nodes": 0,
+            "connected_nodes": 0,
+            "isolated_nodes": 0,
+            "total_edges": 0,
+            "reinforced_edges": 0,
+            "cross_epic_edges": 0,
+            "max_boost": 1.0,
+            "half_life_days": float(DEFAULT_HEBBIAN_HALF_LIFE_DAYS),
+            "max_possible_boost": float(DEFAULT_HEBBIAN_MAX_BOOST),
+            "epic_count": 0,
+            "epics": [],
+            "by_kind": {},
+            "by_rel": {},
+            "by_provenance": {},
+        },
+        "meta": {
+            "schema_version": SCHEMA_VERSION,
+            "source_id": cns_config.format_source_id(root, "recall_graph"),
+            "exclude_private": bool(eff_exclude_private),
+            "is_static_export": bool(eff_static),
+            "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
+            "visible_scopes": sorted(eff_viewer.visible),
+            "visibility_decision": visibility_decision,
+            "generated_epoch": round(float(now_epoch), 2),
+        },
+    }
+
+
+def _export_recall_graph_via_shard_provider(
+    *,
+    root: Path,
+    shard_provider: Any,
+    eff_viewer: cns_storage.ViewerContext,
+    eff_exclude_private: bool,
+    eff_static: bool,
+    gate_base: str,
+    now_epoch: float,
+    lattice: cns_storage.ScopeLattice | None = None,
+    live_sidecar_map: Mapping[str, str] | None = None,
+    live_sidecar_ok: bool | None = None,
+    mount_registry: Any = None,
+) -> dict[str, Any]:
+    """Read-only privacy-isolated Hebbian GraphRAG export over per-scope recall shards."""
+    shards_mod = _load_recall_shards_module()
+    eff_lattice = lattice if lattice is not None else cns_storage.DEFAULT_SCOPE_LATTICE
+    if live_sidecar_map is None or live_sidecar_ok is None or mount_registry is None:
+        loaded_map, loaded_ok, loaded_reg, loaded_mounts_ok, _loaded_non_pub = (
+            _load_live_card_index_scope_guards(root)
+        )
+        eff_sidecar_map: Mapping[str, str] = live_sidecar_map if live_sidecar_map is not None else loaded_map
+        eff_sidecar_ok = loaded_ok if live_sidecar_ok is None else bool(live_sidecar_ok)
+        eff_mreg_loaded = mount_registry if mount_registry is not None else loaded_reg
+        eff_mounts_ok = True if mount_registry is not None else loaded_mounts_ok
+    else:
+        eff_sidecar_map = live_sidecar_map
+        eff_sidecar_ok = bool(live_sidecar_ok)
+        eff_mreg_loaded = mount_registry
+        eff_mounts_ok = True
+
+    if not eff_sidecar_ok or not eff_mounts_ok:
+        return _empty_recall_graph_payload(
+            root=root,
+            eff_viewer=eff_viewer,
+            eff_exclude_private=eff_exclude_private,
+            eff_static=eff_static,
+            visibility_decision="deny_private_doc",
+            now_epoch=now_epoch,
+            index_available=False,
+        )
+
+    repo_scope_floor = _effective_default_repo_scope_floor(eff_mreg_loaded)
+    eff_has_non_public_mount = (
+        _registry_has_non_public_posix_mount(eff_mreg_loaded)
+        if eff_mreg_loaded is not None
+        else False
+    )
+    shard_doc_mount_cache: dict[str, str | None] = {}
+    repo_root_res = Path(os.path.realpath(str(root)))
+    mount_roots: dict[str, Path] = {}
+    if eff_sidecar_map and eff_mreg_loaded is not None:
+        try:
+            for mid in eff_mreg_loaded.list_mounts():
+                mreg = eff_mreg_loaded.get_mount(mid)
+                m_rp = getattr(mreg, "root_path", None)
+                if m_rp is not None:
+                    mount_roots[str(mid)] = Path(os.path.realpath(str(m_rp)))
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("Ignoring mount root resolution error during sharded recall graph export: %s", exc)
+            mount_roots = {}
+
+    visible_shards = shards_mod._visible_unlocked_shards(shard_provider, eff_viewer)
+    doc_records: dict[str, dict[str, Any]] = {}
+    doc_scopes: dict[str, str] = {}
+    private_flags: dict[str, bool] = {}
+    allowed_nodes: set[str] = set()
+    raw_shard_edges: list[tuple[str, str, str, float, str]] = []
+    hebbian_rows: dict[tuple[str, str, str], tuple[float, float]] = {}
+
+    for sc in visible_shards:
+        sconn = shard_provider.open_shard(sc)
+        shard_meta_by_id: dict[str, dict[str, Any]] = {}
+        if eff_sidecar_map:
+            for mrow in sconn.execute("SELECT doc_id, meta_json FROM doc_meta").fetchall():
+                try:
+                    parsed_m = json.loads(str(mrow["meta_json"] or "{}"))
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.debug("Ignoring invalid shard doc_meta JSON: %s", exc)
+                    parsed_m = {}
+                shard_meta_by_id[str(mrow["doc_id"])] = parsed_m if isinstance(parsed_m, dict) else {}
+        for drow in sconn.execute("SELECT * FROM docs WHERE scope_id = ?", (sc,)).fetchall():
+            dd = dict(drow)
+            did = str(dd["doc_id"])
+            if str(dd.get("scope_id")) != sc:
+                continue
+            rel_p_sh = str(dd.get("rel_path") or "").replace("\\", "/").lstrip("/")
+            doc_mount_id = str(dd.get("mount_id") or "")
+            eff_sh_floor = (
+                None
+                if (
+                    rel_p_sh
+                    and doc_mount_id in ("", cns_storage.DEFAULT_MOUNT)
+                    and _is_local_private_rel_posix(rel_p_sh)
+                )
+                else repo_scope_floor
+            )
+            eff_doc_sc = _clamp_scope_with_floor_or_none(sc, eff_sh_floor, eff_lattice)
+            if eff_doc_sc is None:
+                continue
+            if eff_has_non_public_mount and eff_mreg_loaded is not None:
+                if rel_p_sh and not os.path.isabs(rel_p_sh):
+                    if rel_p_sh not in shard_doc_mount_cache:
+                        shard_doc_mount_cache[rel_p_sh] = _mount_default_scope_for_path(
+                            eff_mreg_loaded, root / rel_p_sh
+                        )
+                    m_ov_sh = shard_doc_mount_cache[rel_p_sh]
+                    if m_ov_sh == _SCOPE_CONFLICT:
+                        continue
+                    if m_ov_sh is not None:
+                        eff_doc_sc = _clamp_scope_with_floor_or_none(eff_doc_sc, m_ov_sh, eff_lattice)
+                        if eff_doc_sc is None:
+                            continue
+            if eff_sidecar_map:
+                sc_ov = _sidecar_scope_for_shard_doc(
+                    dd,
+                    shard_meta_by_id.get(did),
+                    repo_root_res=repo_root_res,
+                    mount_roots=mount_roots,
+                    scope_map=eff_sidecar_map,
+                )
+                if sc_ov == _SCOPE_CONFLICT:
+                    continue
+                if sc_ov is not None:
+                    eff_doc_sc = _clamp_scope_with_floor_or_none(eff_doc_sc, sc_ov, eff_lattice)
+                    if eff_doc_sc is None:
+                        continue
+            if not eff_viewer.can_see(eff_doc_sc):
+                continue
+            doc_records[did] = dd
+            doc_scopes[did] = eff_doc_sc
+            private_flags[did] = bool(eff_doc_sc != cns_storage.SCOPE_PUBLIC or int(dd.get("is_private") or 0))
+            allowed_nodes.add(did)
+
+        for erow in sconn.execute("SELECT src_id, dst_id, rel, weight FROM shard_edges").fetchall():
+            raw_shard_edges.append(
+                (str(erow["src_id"]), str(erow["dst_id"]), str(erow["rel"]), float(erow["weight"]), sc)
+            )
+        for hrow in sconn.execute(
+            "SELECT src_id, dst_id, rel, hits, last_traversed_epoch FROM edge_reinforcement"
+        ).fetchall():
+            hkey = (str(hrow["src_id"]), str(hrow["dst_id"]), str(hrow["rel"]))
+            h_hits = float(hrow["hits"])
+            h_ep = float(hrow["last_traversed_epoch"])
+            prev_h = hebbian_rows.get(hkey)
+            if prev_h is None or h_ep > prev_h[1]:
+                hebbian_rows[hkey] = (h_hits, h_ep)
+
+    filtered_edges: list[tuple[str, str, str, float]] = []
+    for src, dst, rel, wt, shard_sc in raw_shard_edges:
+        if src not in allowed_nodes or dst not in allowed_nodes:
+            continue
+        src_sc = doc_scopes.get(src)
+        dst_sc = doc_scopes.get(dst)
+        if src_sc is None or dst_sc is None or src_sc != shard_sc:
+            continue
+        if not eff_lattice.allows_downward_ref(src_sc, dst_sc):
+            continue
+        filtered_edges.append((src, dst, rel, wt))
+
+    return _assemble_recall_graph_payload(
+        root=root,
+        eff_viewer=eff_viewer,
+        eff_exclude_private=eff_exclude_private,
+        eff_static=eff_static,
+        doc_records=doc_records,
+        allowed_nodes=allowed_nodes,
+        doc_scopes=doc_scopes,
+        private_flags=private_flags,
+        raw_edges=filtered_edges,
+        hebbian_rows=hebbian_rows,
+        now_epoch=now_epoch,
+        visibility_decision=gate_base,
+    )
+
+
+def export_recall_graph(
+    repo_root: Path | str,
+    *,
+    exclude_private: bool | None = None,
+    viewer: cns_storage.ViewerContext | None = None,
+    scopes: Sequence[str] | str | None = None,
+    is_static_export: bool = False,
+    refresh: bool = False,
+    now_epoch: float | None = None,
+    shard_provider: Any = None,
+    lattice: cns_storage.ScopeLattice | None = None,
+) -> dict[str, Any]:
+    """Export the privacy-partitioned Hebbian GraphRAG network (nodes, weighted edges, and decayed boosts).
+
+    Strictly read-only with respect to Hebbian reinforcement tables: inspecting or visualizing
+    the graph NEVER mutates ``edge_reinforcement_*`` or ``recall_recent_exposures_*``.
+    """
+    eff_viewer = resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=exclude_private,
+        is_static_export=bool(is_static_export),
+        requested_scopes=scopes,
+        default_exclude_private=False,
+    )
+    eff_static = bool(is_static_export) or bool(eff_viewer.is_static_export)
+    eff_exclude_private = eff_static or eff_viewer.visible.issubset({cns_storage.SCOPE_PUBLIC})
+    eff_now = float(now_epoch) if now_epoch is not None else datetime.now(timezone.utc).timestamp()
+    root = _resolve_repo_root(repo_root)
+
+    gate_base = evaluate_recall_visibility_gate(
+        is_static_export=eff_static,
+        exclude_private=eff_exclude_private,
+        doc_is_private=False,
+        bridge_has_private_hop=False,
+        viewer=eff_viewer,
+    )
+    if gate_base == "deny_static_export":
+        return _empty_recall_graph_payload(
+            root=root,
+            eff_viewer=eff_viewer,
+            eff_exclude_private=eff_exclude_private,
+            eff_static=True,
+            visibility_decision=gate_base,
+            now_epoch=eff_now,
+            index_available=False,
+        )
+    if not eff_viewer.visible:
+        return _empty_recall_graph_payload(
+            root=root,
+            eff_viewer=eff_viewer,
+            eff_exclude_private=True,
+            eff_static=False,
+            visibility_decision="deny_private_doc",
+            now_epoch=eff_now,
+            index_available=False,
+        )
+
+    if shard_provider is not None:
+        return _export_recall_graph_via_shard_provider(
+            root=root,
+            shard_provider=shard_provider,
+            eff_viewer=eff_viewer,
+            eff_exclude_private=eff_exclude_private,
+            eff_static=eff_static,
+            gate_base=gate_base,
+            now_epoch=eff_now,
+            lattice=lattice,
+        )
+
+    live_sidecar_map, live_sidecar_ok, live_reg, live_mounts_ok, _live_non_pub = (
+        _load_live_card_index_scope_guards(root)
+    )
+    if not live_sidecar_ok or not live_mounts_ok:
+        return _empty_recall_graph_payload(
+            root=root,
+            eff_viewer=eff_viewer,
+            eff_exclude_private=eff_exclude_private,
+            eff_static=eff_static,
+            visibility_decision="deny_private_doc",
+            now_epoch=eff_now,
+            index_available=False,
+        )
+
+    db_missing_or_needs_mig = False
+    if not refresh:
+        with recall_index_lock(root):
+            chk_conn = _open_recall_db(root, create=False)
+            if chk_conn is None:
+                db_missing_or_needs_mig = True
+            else:
+                try:
+                    db_missing_or_needs_mig = _db_needs_migration(chk_conn)
+                finally:
+                    chk_conn.close()
+    if refresh or db_missing_or_needs_mig:
+        try:
+            build_or_refresh_recall_index(root, force=bool(db_missing_or_needs_mig and not refresh))
+        except (RecallError, OSError, sqlite3.OperationalError) as exc:
+            _LOGGER.warning("Skipping recall index refresh for graph export: %s", exc)
+
+    eff_auto_lattice = lattice if lattice is not None else cns_storage.DEFAULT_SCOPE_LATTICE
+    allow_disk_idx, eff_shard_mode, eff_reg = _resolve_repo_shard_disk_policy(root, registry=live_reg)
+    if eff_reg is None:
+        return _empty_recall_graph_payload(
+            root=root,
+            eff_viewer=eff_viewer,
+            eff_exclude_private=eff_exclude_private,
+            eff_static=eff_static,
+            visibility_decision="deny_private_doc",
+            now_epoch=eff_now,
+            index_available=False,
+        )
+
+    repo_scope_floor = _effective_default_repo_scope_floor(eff_reg)
+    non_default_mounts = [m for m in eff_reg.list_mounts() if m != cns_storage.DEFAULT_MOUNT]
+    has_non_default_mounts = bool(non_default_mounts)
+    use_auto_shards = False
+    auto_provider: Any = None
+    with recall_index_lock(root):
+        probe_conn = _open_recall_db(root, create=False)
+        if probe_conn is not None or has_non_default_mounts:
+            try:
+                db_doc_scopes = (
+                    _collect_distinct_table_scopes(probe_conn, "docs")
+                    if probe_conn is not None
+                    else set()
+                )
+                if (
+                    has_non_default_mounts
+                    or bool(repo_scope_floor)
+                    or _scopes_require_shard_isolation(db_doc_scopes, eff_viewer)
+                ):
+                    use_auto_shards = True
+                    auto_provider = open_recall_shard_provider(
+                        root,
+                        allow_plaintext_disk_index=allow_disk_idx,
+                        default_mode=eff_shard_mode,
+                        unlocked_scopes=sorted(eff_viewer.visible),
+                    )
+                    if probe_conn is not None:
+                        _sync_visible_doc_scopes_to_shard_provider(
+                            probe_conn,
+                            auto_provider,
+                            sorted(eff_viewer.visible),
+                            lattice=eff_auto_lattice,
+                            sidecar_map=live_sidecar_map,
+                            sidecar_ok=live_sidecar_ok,
+                            scope_floor=repo_scope_floor,
+                            repo_root=root,
+                            mount_registry=eff_reg,
+                        )
+            finally:
+                if probe_conn is not None:
+                    probe_conn.close()
+
+    if use_auto_shards and auto_provider is not None and has_non_default_mounts:
+        sub_reg = cns_storage.StoreRegistry(repo_root=root)
+        for mid in non_default_mounts:
+            mreg = eff_reg.get_mount(mid)
+            eff_m_scope = (
+                _clamp_scope_with_floor_or_none(mreg.default_scope, repo_scope_floor, eff_auto_lattice)
+                if repo_scope_floor
+                else mreg.default_scope
+            )
+            if eff_m_scope is None:
+                continue
+            sub_reg.register_mount(
+                mid,
+                mreg.provider,
+                root_path=mreg.root_path,
+                default_scope=eff_m_scope,
+            )
+        sync_mounts_to_recall_shards(
+            sub_reg,
+            auto_provider,
+            viewer=eff_viewer,
+            lattice=eff_auto_lattice,
+            mode=eff_shard_mode,
+            sidecar_map=live_sidecar_map,
+            sidecar_ok=live_sidecar_ok,
+        )
+
+    if use_auto_shards and auto_provider is not None:
+        try:
+            return _export_recall_graph_via_shard_provider(
+                root=root,
+                shard_provider=auto_provider,
+                eff_viewer=eff_viewer,
+                eff_exclude_private=eff_exclude_private,
+                eff_static=eff_static,
+                gate_base=gate_base,
+                now_epoch=eff_now,
+                lattice=eff_auto_lattice,
+                live_sidecar_map=live_sidecar_map,
+                live_sidecar_ok=live_sidecar_ok,
+                mount_registry=eff_reg,
+            )
+        finally:
+            auto_provider.close_all()
+
+    is_doc_live_private = _build_live_privacy_checker(root)
+
+    with recall_index_lock(root):
+        conn = _open_recall_db(root, create=False)
+        if conn is None:
+            return _empty_recall_graph_payload(
+                root=root,
+                eff_viewer=eff_viewer,
+                eff_exclude_private=eff_exclude_private,
+                eff_static=eff_static,
+                visibility_decision=gate_base,
+                now_epoch=eff_now,
+                index_available=False,
+            )
+        try:
+            doc_records: dict[str, dict[str, Any]] = {
+                str(r["doc_id"]): dict(r)
+                for r in conn.execute(
+                    "SELECT doc_id, kind, epic_id, card_id, status, visibility, is_private, "
+                    "standing, updated_epoch, rel_path, mtime_ns, title, review_status, provenance_tier, scope_id "
+                    "FROM docs"
+                ).fetchall()
+            }
+            meta_by_id: dict[str, dict[str, Any]] = {}
+            for mr in conn.execute("SELECT doc_id, meta_json FROM doc_meta").fetchall():
+                try:
+                    meta_by_id[str(mr["doc_id"])] = json.loads(str(mr["meta_json"]))
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.debug("Ignoring malformed doc_meta JSON for %s: %s", mr["doc_id"], exc)
+                    meta_by_id[str(mr["doc_id"])] = {}
+
+            private_flags: dict[str, bool] = {}
+            doc_scopes: dict[str, str] = {}
+            allowed_nodes: set[str] = set()
+            for did, drow in doc_records.items():
+                mdict_cur = meta_by_id.get(did) or {}
+                priv = bool(is_doc_live_private(drow, mdict_cur, force_disk_check=False))
+                d_scope = _clamp_scope_with_floor_or_none(
+                    _doc_row_scope_id(drow, mdict_cur),
+                    repo_scope_floor,
+                    eff_auto_lattice,
+                )
+                if d_scope is None:
+                    continue
+                if live_sidecar_map:
+                    sc_ov = _sidecar_scope_for_rel(str(drow.get("rel_path") or ""), live_sidecar_map)
+                    if sc_ov == _SCOPE_CONFLICT:
+                        continue
+                    if sc_ov is not None:
+                        d_scope = _clamp_scope_with_floor_or_none(d_scope, sc_ov, eff_auto_lattice)
+                        if d_scope is None:
+                            continue
+                if d_scope != cns_storage.SCOPE_PUBLIC:
+                    priv = True
+                if priv and d_scope == cns_storage.SCOPE_PUBLIC:
+                    d_scope = _derive_scope_id(
+                        visibility=mdict_cur.get("visibility") or drow.get("visibility"),
+                        is_private=True,
+                    )
+                private_flags[did] = priv
+                doc_scopes[did] = d_scope
+                if not eff_viewer.can_see(d_scope):
+                    continue
+                allowed_nodes.add(did)
+
+            existing_tables = _get_existing_tables(conn)
+            hebbian_read_tables = (
+                ("edge_reinforcement_public",)
+                if (eff_exclude_private or eff_static)
+                else ("edge_reinforcement_public", "edge_reinforcement_private")
+            )
+            hebbian_rows: dict[tuple[str, str, str], tuple[float, float]] = {}
+            for rtbl in hebbian_read_tables:
+                if rtbl not in existing_tables:
+                    continue
+                for hrow in conn.execute(
+                    f"SELECT src_id, dst_id, rel, hits, last_traversed_epoch FROM {rtbl}"
+                ).fetchall():
+                    hkey = (str(hrow["src_id"]), str(hrow["dst_id"]), str(hrow["rel"]))
+                    h_hits = float(hrow["hits"])
+                    h_epoch = float(hrow["last_traversed_epoch"])
+                    prev_h = hebbian_rows.get(hkey)
+                    if prev_h is None or h_epoch > prev_h[1]:
+                        hebbian_rows[hkey] = (h_hits, h_epoch)
+
+            raw_edges: list[tuple[str, str, str, float]] = [
+                (str(erow["src_id"]), str(erow["dst_id"]), str(erow["rel"]), float(erow["weight"]))
+                for erow in conn.execute("SELECT src_id, dst_id, rel, weight FROM edges").fetchall()
+            ]
+        finally:
+            conn.close()
+
+    return _assemble_recall_graph_payload(
+        root=root,
+        eff_viewer=eff_viewer,
+        eff_exclude_private=eff_exclude_private,
+        eff_static=eff_static,
+        doc_records=doc_records,
+        allowed_nodes=allowed_nodes,
+        doc_scopes=doc_scopes,
+        private_flags=private_flags,
+        raw_edges=raw_edges,
+        hebbian_rows=hebbian_rows,
+        now_epoch=eff_now,
+        visibility_decision=gate_base,
+    )
+
+
 __all__ = [
     "CARD_INDEX_SCHEMA_VERSION",
     "CARD_SEVERITY_VALUES",
@@ -13196,6 +13913,7 @@ __all__ = [
     "evaluate_hebbian_signal_gate",
     "evaluate_recall_embedding_endpoint_gate",
     "evaluate_recall_visibility_gate",
+    "export_recall_graph",
     "format_brief_recall_footer",
     "format_chunk_contextual_header",
     "format_recall_text",

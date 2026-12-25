@@ -10175,6 +10175,418 @@ dialog.rewind-dialog {
   text-decoration: underline;
 }
 
+/* Hebbian Memory Graph (Graphs tab) */
+.hebbian-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.hebbian-toolbar-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.hebbian-toolbar .segmented {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.hebbian-toolbar select {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.hebbian-query-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 220px;
+  max-width: 440px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.hebbian-query-form input[type="search"] {
+  flex: 1 1 140px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.hebbian-slider-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.hebbian-slider-label input[type="range"] {
+  width: 88px;
+  accent-color: var(--accent);
+}
+
+.hebbian-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+@media (max-width: 860px) {
+  .hebbian-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .hebbian-kpi-card:last-child {
+    grid-column: 1 / -1;
+  }
+}
+
+.hebbian-kpi-card {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.hebbian-kpi-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hebbian-kpi-val {
+  font-size: 16px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+}
+
+.hebbian-kpi-val.is-hot {
+  color: #f97316;
+}
+
+.hebbian-kpi-val.is-peak {
+  color: #ec4899;
+}
+
+.hebbian-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 350px;
+  gap: 14px;
+  align-items: start;
+  min-width: 0;
+  max-width: 100%;
+}
+
+@media (max-width: 1180px) {
+  .hebbian-layout {
+    grid-template-columns: minmax(0, 1fr) 310px;
+  }
+}
+
+@media (max-width: 900px) {
+  .hebbian-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.hebbian-stage {
+  position: relative;
+  background:
+    radial-gradient(circle at 1px 1px, color-mix(in srgb, var(--border-strong) 42%, transparent) 1px, transparent 0) 0 0 / 24px 24px,
+    var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  height: clamp(460px, calc(100vh - 300px), 760px);
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.hebbian-stage:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.hebbian-stage.dragging {
+  cursor: grabbing;
+}
+
+.hebbian-stage svg.hebbian-canvas {
+  width: 100%;
+  max-width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.hebbian-edge {
+  cursor: pointer;
+  transition: opacity 0.14s ease, stroke-width 0.14s ease;
+}
+
+.hebbian-edge:hover {
+  opacity: 1 !important;
+}
+
+.hebbian-node {
+  cursor: grab;
+  transition: opacity 0.14s ease;
+}
+
+.hebbian-node:active {
+  cursor: grabbing;
+}
+
+.hebbian-node text.hebbian-node-label {
+  pointer-events: none;
+  user-select: none;
+  paint-order: stroke;
+  stroke: var(--bg-surface);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+}
+
+.hebbian-stage.has-hover .hebbian-edge,
+.hebbian-stage.has-query .hebbian-edge {
+  opacity: 0.12 !important;
+}
+
+.hebbian-stage.has-hover .hebbian-edge.is-connected,
+.hebbian-stage.has-query .hebbian-edge.is-query-edge {
+  opacity: 0.98 !important;
+}
+
+.hebbian-stage.has-hover .hebbian-node,
+.hebbian-stage.has-query .hebbian-node {
+  opacity: 0.24;
+}
+
+.hebbian-stage.has-hover .hebbian-node.is-connected,
+.hebbian-stage.has-query .hebbian-node.is-query-hit {
+  opacity: 1;
+}
+
+.hebbian-edge.is-selected {
+  opacity: 1 !important;
+  stroke-dasharray: none !important;
+}
+
+.hebbian-stage-overlay-top {
+  position: absolute;
+  top: 10px;
+  inset-inline-start: 10px;
+  inset-inline-end: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.hebbian-stage-chip {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-surface) 90%, transparent);
+  backdrop-filter: blur(6px);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  max-width: 100%;
+}
+
+.hebbian-stage-chip.is-query {
+  border-color: color-mix(in srgb, #06b6d4 60%, var(--border));
+  color: var(--text-primary);
+}
+
+.hebbian-tooltip {
+  position: absolute;
+  pointer-events: none;
+  z-index: 8;
+  max-width: min(280px, calc(100% - 20px));
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--bg-elevated) 96%, transparent);
+  box-shadow: var(--shadow-md);
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-primary);
+}
+
+.hebbian-side {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  max-width: 100%;
+  max-height: clamp(460px, calc(100vh - 300px), 760px);
+  overflow-y: auto;
+  padding-bottom: 5.5rem;
+}
+
+.hebbian-side > .panel {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+@media (max-width: 900px) {
+  .hebbian-side {
+    max-height: none;
+    overflow-y: visible;
+  }
+}
+
+.hebbian-heat-bar {
+  height: 10px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #64748b 0%, #f59e0b 32%, #f97316 66%, #ec4899 100%);
+  border: 1px solid var(--border);
+  margin: 6px 0 4px;
+}
+
+[dir="rtl"] .hebbian-heat-bar {
+  background: linear-gradient(270deg, #64748b 0%, #f59e0b 32%, #f97316 66%, #ec4899 100%);
+}
+
+.hebbian-heat-ticks {
+  display: flex;
+  justify-content: space-between;
+  gap: 4px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  flex-wrap: wrap;
+}
+
+.hebbian-legend-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  margin-top: 6px;
+}
+
+.hebbian-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.hebbian-edge-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  text-align: start;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.hebbian-edge-row:hover,
+.hebbian-edge-row.is-active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-surface));
+}
+
+.hebbian-edge-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.hebbian-edge-row-sub {
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.hebbian-boost-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #fff;
+}
+
+.hebbian-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  margin: 8px 0;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.hebbian-metric-box {
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  min-width: 0;
+}
+
+.hebbian-metric-box .k {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.hebbian-metric-box .v {
+  font-size: 13px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+}
+
+
 
 
 

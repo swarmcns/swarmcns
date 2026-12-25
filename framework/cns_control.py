@@ -4716,14 +4716,14 @@ def _local_grounded_chat(
         }
 
     # --- Focused topic answers for v1.6.0 Recall, wake_on, Bake-Off, Sim-Lab, Portfolio/OTLP/Clients, and Factory Rooms ---
-    if re.search(r"\b(?:eos\s+recall|recall|no[-_ ]decay|bridge\s+path|standing\s+decisions)\b", low):
+    if re.search(r"\b(?:eos\s+recall|cns\s+recall|recall|hebbian|graphrag|no[-_ ]decay|bridge\s+path|standing\s+decisions)\b", low):
         return {
             "provider": "local",
             "reply": (
-                f"**EOS v{CNS_VERSION} Hybrid Anchor-and-Bridge Local Recall (`framework/cns_recall.py`):**\n"
-                "- **CLI & Live API:** Run `python3 eos/epic.py recall \"<query>\"` (with `--no-decay`, `--epic <ID>`, `--limit <N>`) or open the **Recall** drawer in the Dashboard (`GET /api/recall`).\n"
+                f"**SwarmCNS v{CNS_VERSION} Hybrid Hebbian GraphRAG & Local Recall (`framework/cns_recall.py`):**\n"
+                "- **CLI & Live API:** Run `cns recall \"<query>\"` (with `--no-decay`, `--epic <ID>`, `--limit <N>`), open the **Memory** drawer in the Dashboard (`GET /api/recall`), or explore the interactive **Graphs → Hebbian Memory** network (`GET /api/recall/graph`) with live edge-strength heat coloring (`1.0×`–`2.0×`), `Semantic + Hot` / `Hot Trails` / `Full + Code Overlap` lenses, and non-mutating recall query highlighting.\n"
                 "- **5 Grouped Status Sections:** Organizes hits into **Shipped**, **Active**, **Waiting**, **Standing Decisions**, and **Rejected / Negative Memory**, plus 1-line **2-hop bridge paths** linking related cards and decisions.\n"
-                "- **Privacy & Safety:** Stored strictly in `.eos-local/recall_index.sqlite` (`0o600`, symlink-guarded), partitioned across `fts_public` / `fts_private` with pre-BFS private vertex stripping, and NEVER embedded in static site builds."
+                "- **Privacy & Safety:** Stored strictly in `.cns-local/recall_index.sqlite` (`0o600`, symlink-guarded), partitioned across `fts_public` / `fts_private` and `edge_reinforcement_public` / `edge_reinforcement_private` with pre-BFS private vertex stripping, and NEVER embedded in static site builds."
             ),
             "proposals": [],
             "writable": writable,

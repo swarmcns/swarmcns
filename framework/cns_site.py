@@ -2254,6 +2254,7 @@ def render_site_html(
         "finops_billing_mode": eff_finops_billing_mode,
         "doctor_notice_api": f"{prefix}/doctor/notice" if is_live else None,
         "recall_api": f"{prefix}/recall" if is_live else None,
+        "recall_graph_api": f"{prefix}/recall/graph" if is_live else None,
         "wake_triggers_api": f"{prefix}/wake-triggers" if is_live else None,
         "card_wake_api": f"{prefix}/card/wake" if is_write else None,
         "card_snooze_api": f"{prefix}/card/snooze" if is_write else None,
@@ -14929,6 +14930,8 @@ def create_live_server(
                 q_param = (qs.get("q") or [""])[0]
                 epic_param = (qs.get("epic") or qs.get("epic_id") or [""])[0].strip() or None
                 no_decay = (qs.get("no_decay") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+                reinforce_raw = (qs.get("reinforce") or [""])[0].strip().lower()
+                reinforce_flag = False if reinforce_raw in ("0", "false", "no") else True
                 raw_limit = (qs.get("limit") or ["12"])[0].strip()
                 try:
                     limit_val = max(1, min(100, int(raw_limit)))
@@ -14947,6 +14950,7 @@ def create_live_server(
                         epic=epic_param,
                         no_decay=no_decay,
                         limit=limit_val,
+                        reinforce=reinforce_flag,
                         exclude_private=bool(req_viewer.is_static_export or req_viewer.visible.issubset({"public"})),
                         viewer=req_viewer,
                         is_static_export=bool(req_viewer.is_static_export),
@@ -14969,6 +14973,75 @@ def create_live_server(
                         **recall_res,
                     },
                     head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
+                )
+                return
+            if route_path == "/api/recall/graph":
+                cns_recall_mod = _load_eos_recall()
+                req_repo = (qs.get("repo") or [""])[0].strip()
+                target_ctx = ctx
+                if req_repo and not repo_scoped:
+                    found_ctx = repo_registry.get(req_repo)
+                    if found_ctx is None:
+                        self._send_json(404, {"error": "unknown_repo", "repo_id": req_repo}, head_only=head_only)
+                        return
+                    target_ctx = found_ctx
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, req_excl = resolved
+                if cns_recall_mod is None or not hasattr(cns_recall_mod, "export_recall_graph"):
+                    self._send_json(503, {"error": "recall_module_unavailable"}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
+                    return
+                force_refresh = (qs.get("refresh") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+                try:
+                    graph_res = cns_recall_mod.export_recall_graph(
+                        target_ctx.repo_root,
+                        exclude_private=bool(req_viewer.is_static_export or req_viewer.visible.issubset({"public"})),
+                        viewer=req_viewer,
+                        is_static_export=bool(req_viewer.is_static_export),
+                        refresh=force_refresh,
+                    )
+                except (cns_recall_mod.RecallError, ValueError) as exc:
+                    self._send_json(
+                        400,
+                        {"error": "recall_graph_failed", "message": str(exc)},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
+                payload = {
+                    "ok": True,
+                    "repo_id": target_ctx.repo_id,
+                    "exclude_private": req_excl,
+                    "visible_scopes": sorted(req_viewer.visible),
+                    **graph_res,
+                }
+                raw_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                etag_src = json.dumps(
+                    {
+                        "repo": target_ctx.repo_id,
+                        "viewer": str(req_viewer.viewer_clearance_hash),
+                        "nodes": graph_res.get("nodes") or [],
+                        "edges": graph_res.get("edges") or [],
+                    },
+                    separators=(",", ":"),
+                    sort_keys=True,
+                ).encode("utf-8")
+                etag = f'"{hashlib.sha256(etag_src).hexdigest()[:16]}-{str(req_viewer.viewer_clearance_hash)}"'
+                if not force_refresh and _etag_matches(
+                    self.headers.get("If-None-Match"),
+                    etag,
+                    viewer_clearance_hash=str(req_viewer.viewer_clearance_hash),
+                ):
+                    self._send_304(etag, vary=_SCOPE_VARY_HEADERS)
+                    return
+                self._send(
+                    200,
+                    "application/json; charset=utf-8",
+                    raw_bytes,
+                    head_only=head_only,
+                    etag=etag,
                     vary=_SCOPE_VARY_HEADERS,
                 )
                 return
