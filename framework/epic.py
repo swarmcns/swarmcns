@@ -9593,8 +9593,20 @@ def claim_card(
         or cns_device.local_profile_path(board_root).is_file()
         or _has_global_device_profile
     )
+    _card_io_viewer: Any = None
+    if viewer is not None:
+        _vis_io = getattr(viewer, "visible", None)
+        if _vis_io:
+            _cs_io = _storage_spi()
+            _base_cli_vis = _cs_io.ViewerContext.local_cli().visible
+            _extra_vis = frozenset(_vis_io) - _base_cli_vis
+            if _extra_vis:
+                _card_io_viewer = _cs_io.ViewerContext.create(
+                    str(getattr(viewer, "viewer_id", "claim_io") or "claim_io"),
+                    visible=_base_cli_vis | _extra_vis,
+                )
     if cns_config.is_safe_existing_card_id(card_id, work_dir=target_epic.work, require_on_disk=True):
-        pre_card = parse_card(card_path, viewer=viewer)
+        pre_card = parse_card(card_path, viewer=_card_io_viewer)
         if not pre_card.error:
             if _has_resources(pre_card.resources) or _has_budget(pre_card.budget) or has_device_cfg:
                 device_profile = cns_device.load_effective_device_profile(
@@ -9747,7 +9759,7 @@ def claim_card(
             with epic_lock(target_epic):
                 path = _confined_card_path(target_epic, card_id, require_on_disk=True)
                 assert path is not None
-                card = parse_card(path, viewer=viewer)
+                card = parse_card(path, viewer=_card_io_viewer)
                 if card.error:
                     raise CnsError(f"{path.name}: {card.error}")
                 _sib_cards_mount, _ = load_cards(target_epic)
@@ -10743,7 +10755,7 @@ def claim_card(
                         cross_model_attestation=eff_att,
                         clear_claimed_session=(not was_already_claimed and not caller_sid),
                         claim_intent_meta=_claim_intent_meta,
-                        viewer=viewer,
+                        viewer=_card_io_viewer,
                     )
                     break
             if need_git_authors:
@@ -10786,7 +10798,7 @@ def claim_card(
                 bind_branch = str(spawned["branch"])
                 with epic_lock(target_epic):
                     c_path = target_epic.work / f"{card_id}.md"
-                    cur_card = parse_card(c_path, viewer=viewer)
+                    cur_card = parse_card(c_path, viewer=_card_io_viewer)
                     if not cur_card.error and claimed_by(cur_card) == clean_agent and card_claim_epoch(cur_card) == claimed_epoch_val:
                         updated_path = _set_status_unlocked(
                             target_epic,
@@ -10796,7 +10808,7 @@ def claim_card(
                             worktree=effective_wt,
                             branch=bind_branch,
                             session_id=caller_sid or None,
-                            viewer=viewer,
+                            viewer=_card_io_viewer,
                         )
 
             if not was_already_claimed and pre_claim_text is not None:
