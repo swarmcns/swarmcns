@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.7.6 — 2026-12-25
+
+### Added
+- **Automatic One-Time Historical Hebbian Backfill & `cns recall --backfill-hebbian` (`framework/cns_recall.py`, `framework/cns_recall_shards.py`, `framework/epic.py`):** Added `cns_recall.backfill_verified_card_citations()` and an automatic one-time idempotent historical seed (`HEBBIAN_BACKFILL_MARKER = "1"` tracked in `recall_meta('hebbian_backfill_v')`) inside `build_or_refresh_recall_index()` (both on fast-path unchanged-corpus refreshes and full builds) so existing repositories upgrading from `< v2.7.5` automatically warm up Hebbian GraphRAG trails across all previously completed (`status: done`) epics on their next `cns recall` or Dashboard **Graphs → Hebbian Memory** refresh.
+  - Seeds only explicit verified structural citations (`VERIFIED_CITATION_RELATIONS`: `decisions`, `spec`, `depends_on`, `promoted_from`, `supports`, `derives_from`, `governs`, `supersedes` — never `owns_paths`, `refutes`, or `contradicts`, capped at `16` edges/card) at `hits = 1.0` dated to each completed card's real `updated_epoch` (clamped `<= now_epoch`) so older epics decay truthfully on the 90-day half-life while recent epics glow warmer.
+  - Uses `INSERT OR IGNORE` so live existing reinforcement rows (`hits > 1.0`) are never clobbered or double-counted; enforces live on-disk and `.cns-local/storage_scopes_default.json` sidecar privacy checks, fail-closed corrupt-sidecar/mount handling, strict `PRIV-06` public/private table separation, `reinforce=False` / `exclude_private=True` / `is_static_export=True` non-mutation, and multi-scope LUB shard isolation (non-binary scopes never pool into monolithic tables or stamp the monolithic marker).
+  - Added CLI `cns recall --backfill-hebbian [--epic <ID>] [--exclude-private] [--scopes ...] [--json]` for explicit on-demand backfills and exact seeded/skipped counts (across both monolithic SQLite and per-scope isolated shards).
+
+### Fixed
+- **README Quick Start End-to-End Flow & `cns new` Dash-Prefix `--stage` Auto-Inference (`framework/epic.py`, `README.md`, `QUICKSTART.md`, `docs/CLI_REFERENCE.md`, `docs/i18n/`):**
+  - Updated the 60-second Quick Start in `README.md` (and all 7 `docs/i18n/README.*.md` translations) to include `cns init-epic --epic specs/EPIC_001_APP --id EPIC_001_APP --title "Core App"` before `cns new S1-01 --epic specs/EPIC_001_APP --stage S1 --title "Implement auth"`, and added explicit `--stage S1` to `QUICKSTART.md` (plus all 7 `docs/i18n/QUICKSTART.*.md`) and `docs/CLI_REFERENCE.md`.
+  - Updated `cns new` (`framework/epic.py`) to automatically infer `--stage` from dash-prefixed card IDs (for example `S1-01` → `S1`, `M2-03` → `M2`, `BUG-01` → `BUG`) when `--stage` is omitted, while still requiring `--stage` for non-dash IDs without `--auto-id`, `--private`, or `--template`.
+
 ## 2.7.5 — 2026-12-25
 
 ### Added

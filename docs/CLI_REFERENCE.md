@@ -70,6 +70,7 @@ python3 cns/epic.py qa-gate devcontainer S1-01 --epic specs/EPIC_001_APP --image
 # Bootstrap a new epic, recall related history, or inspect what is ready right now
 python3 cns/epic.py init --epic specs/EPIC_001_APP --id EPIC_001_APP --title "Core App Launch"
 python3 cns/epic.py recall "auth token" --limit 12
+python3 cns/epic.py recall --backfill-hebbian --json
 python3 cns/epic.py find --status open --epics --json
 python3 cns/epic.py find "auth token" --status open --severity P0 --json
 python3 cns/epic.py bug --repo /path/to/repo --title "Fix crash on reload" --severity P0 --scope "Repro steps" --json
@@ -77,7 +78,7 @@ python3 cns/epic.py ready --epic specs/EPIC_001_APP
 python3 cns/epic.py brief S1-01 --epic specs/EPIC_001_APP
 
 # Create work cards, first-class bugs, or renumber offline duplicate IDs
-python3 cns/epic.py new S1-02 --epic specs/EPIC_001_APP --title "Implement auth middleware" --depends-on S1-01
+python3 cns/epic.py new S1-02 --epic specs/EPIC_001_APP --stage S1 --title "Implement auth middleware" --depends-on S1-01
 python3 cns/epic.py bug --epic specs/EPIC_001_APP --title "Token refresh race" --severity P1
 python3 cns/epic.py renumber S1-02 S1-09 --epic specs/EPIC_001_APP
 

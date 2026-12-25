@@ -1,4 +1,4 @@
-# SwarmCNS™ Quick Start (2 Minutes — `v2.7.5`)
+# SwarmCNS™ Quick Start (2 Minutes — `v2.7.6`)
 
 > [!TIP]
 > **🌐 Front-Door Languages (8):** 🇺🇸 **English** · 🇨🇳 [简体中文](docs/i18n/QUICKSTART.zh-CN.md) · 🇯🇵 [日本語](docs/i18n/QUICKSTART.ja.md) · 🇰🇷 [한국어](docs/i18n/QUICKSTART.ko.md) · 🇪🇸 [Español](docs/i18n/QUICKSTART.es.md) · 🇧🇷 [Português](docs/i18n/QUICKSTART.pt-BR.md) · 🇩🇪 [Deutsch](docs/i18n/QUICKSTART.de.md) · 🇫🇷 [Français](docs/i18n/QUICKSTART.fr.md)
@@ -8,7 +8,7 @@
 > **SwarmCNS (CNS) is the Central Nervous System for AI agent swarms — like a CMS, for agents.**
 > **Say *"card this in your CNS"* or run `cns` / `scns` / `swarmcns` (`cns ui` launches the live Dashboard) across any IDE or chat.**
 
-**Supercharge the AI coding agents you already pay for in under two minutes — with zero cloud server, zero database, and zero mandatory API keys.** Your coding models and IDEs are the **brains**; **SwarmCNS (CNS)** (`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`) connects them in plain Git files inside your repository, giving isolated agents across chats, IDEs, cloud sandboxes, and machines shared memory, `$0` local reflexes, collision-proof coordination, and safety homeostasis. **Lightweight core by default — start with `cns init --profile light` or `full`, and add Cross-Model Verification (`Writer != Auditor`), personas, teams, composable workflows, panels, gates, and model routing only when you opt in.** This guide is for both first-time evaluators trying the bundled showcase and engineers setting up any of SwarmCNS's workflows (see [CHANGELOG.md](CHANGELOG.md#275--2026-12-25) for `v2.7.5` release notes).
+**Supercharge the AI coding agents you already pay for in under two minutes — with zero cloud server, zero database, and zero mandatory API keys.** Your coding models and IDEs are the **brains**; **SwarmCNS (CNS)** (`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`) connects them in plain Git files inside your repository, giving isolated agents across chats, IDEs, cloud sandboxes, and machines shared memory, `$0` local reflexes, collision-proof coordination, and safety homeostasis. **Lightweight core by default — start with `cns init --profile light` or `full`, and add Cross-Model Verification (`Writer != Auditor`), personas, teams, composable workflows, panels, gates, and model routing only when you opt in.** This guide is for both first-time evaluators trying the bundled showcase and engineers setting up any of SwarmCNS's workflows (see [CHANGELOG.md](CHANGELOG.md#276--2026-12-25) for `v2.7.6` release notes).
 
 > **Prerequisite:** Your project must be a **Git repository** (`git init`) running **Python 3.10+** with `PyYAML` on macOS or Linux.
 >
@@ -410,7 +410,7 @@ python3 cns/epic.py ready --epic specs/EPIC_001_APP --score
 python3 cns/epic.py brief S1-01 --epic specs/EPIC_001_APP
 
 # Create work cards, `< 3s` fast-path private cards, first-class bugs, or renumber offline duplicate IDs
-python3 cns/epic.py new S1-02 --epic specs/EPIC_001_APP --title "Implement auth middleware" --depends-on S1-01
+python3 cns/epic.py new S1-02 --epic specs/EPIC_001_APP --stage S1 --title "Implement auth middleware" --depends-on S1-01
 python3 cns/epic.py new --private --auto-id --title "Capture partner idea" --scope "Draft notes" --acceptance "Reviewed" --json
 python3 cns/epic.py backlog hygiene
 python3 cns/epic.py bulk --all-epics

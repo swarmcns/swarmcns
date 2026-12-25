@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 6d62e9992990a003bb66d4c4734e65ce500d45f56af09bdb6a7f9923df4292dc -->
+<!-- cns-i18n-source-sha256: 8230937616168b8a5ccc13299ab58188ce59172c6f0281c9d2722d8f83742e93 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -106,8 +106,9 @@ pip install swarmcns
 # 2. 初始化你的 Git 仓库（安全可逆；默认 --profile light，也可传 --profile full）
 cns init --repo .
 
-# 3. 创建、认领、用真实测试验证并释放一张工作卡片
-cns new S1-01 --epic specs/EPIC_001_APP --title "Implement auth"
+# 3. 创建史诗，再创建、认领、用真实测试验证并释放一张工作卡片
+cns init-epic --epic specs/EPIC_001_APP --id EPIC_001_APP --title "Core App"
+cns new S1-01 --epic specs/EPIC_001_APP --stage S1 --title "Implement auth"
 cns claim S1-01 --agent agent-1 --epic specs/EPIC_001_APP --owns-paths src/auth.py
 cns verify S1-01 --epic specs/EPIC_001_APP -- pytest -q
 cns release S1-01 --agent agent-1 --status done --note "Verified tests" --epic specs/EPIC_001_APP
@@ -155,11 +156,14 @@ cns ui
 
 ---
 
-## `v2.7.5` 更新亮点
+## `v2.7.6` 更新亮点
 
-- **`cns release --status done` 直接赫布引用强化与可选 `cns claim --recall`：** 完成卡片时自动直接强化已验证的结构引用边（`decisions`、`spec`、`depends_on`、`supports`、`governs`、`supersedes`），无需此前 15 分钟内执行 `cns recall`，让赫布 GraphRAG 记忆路径在日常开发中自然升温；同时排除 `owns_paths` 噪声并严格遵守 `PRIV-06` 作用域隔离与防回音室上限。新增可选 `cns claim --recall`（`recall.on_claim: true` 或 MCP `cns_claim(recall=True)`）在认领卡片时展示相关记忆摘要（[召回手册](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#275--2026-12-25`](../../CHANGELOG.md#275--2026-12-25)）。
+- **自动一次性历史赫布回填与 `cns recall --backfill-hebbian`：** 升级现有仓库后，下次索引或控制台刷新时将自动以幂等方式为所有已完成（`status: done`）史诗的已验证结构引用（`decisions`、`spec`、`depends_on`、`supports`、`governs`、`supersedes`）回填赫布路径——按每张卡片的真实完成时间记录，严格遵循 90 天半衰期衰减、`PRIV-06`/多作用域隔离且绝不重复计数（[召回手册](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#276--2026-12-25`](../../CHANGELOG.md#276--2026-12-25)）。
+- **修复快速开始与 `cns new` 自动推断 `--stage`：** 60 秒快速开始现已补充 `cns init-epic` 与显式 `--stage S1`，且 `cns new` 可根据带连字符的卡片 ID（如 `S1-01` → `S1`）自动推断 `--stage`。
 
 ### 近期发布
+
+- **`cns release --status done` 直接赫布引用强化与可选 `cns claim --recall`（`v2.7.5`）：** 完成卡片时直接强化已验证结构引用（无需此前 15 分钟 `cns recall`，排除 `owns_paths` 噪声并保持 `PRIV-06` 隔离与防回音室上限），并支持可选 `cns claim --recall`（`recall.on_claim: true` 或 MCP `cns_claim(recall=True)`）（[召回手册](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#275--2026-12-25`](../../CHANGELOG.md#275--2026-12-25)）。
 
 - **控制台新增交互式赫布记忆图（`v2.7.4`）：** 在 **Graphs → 赫布记忆图** 中直观探索本地 GraphRAG 记忆网络，按 90 天半衰期实时赫布热度（`1.0× 冷态` → `2.0× 髓鞘化`）着色并按有效权重调节线宽，提供**语义 + 热点**、**仅热点路径**与**全量 + 代码重叠**视角、无副作用召回高亮、溯源环及 14 语言 RTL 支持（[控制台导览](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#274--2026-12-25`](../../CHANGELOG.md#274--2026-12-25)）。
 
@@ -229,7 +233,7 @@ cns upstream status
 
 SwarmCNS 诞生于跨 Cursor、Claude Code、Codex 和 Antigravity 编写约 **1500 万行智能体代码**的实战之中——随后使用 SwarmCNS 自身来协调针对其代码库的多 IDE 超级蜂群。该项目由 **Nova Spivack** 创建并维护，由以下工具协同构建：
 
-1. **Antigravity** — 贯穿 SwarmCNS `v0.1` 至 `v2.7.5` 的主要构建者与多智能体超级蜂群编排器，主导了 Git 原生核心 CLI、MCP 服务器、本地仪表盘、可选模块与形式化验证套件。
+1. **Antigravity** — 贯穿 SwarmCNS `v0.1` 至 `v2.7.6` 的主要构建者与多智能体超级蜂群编排器，主导了 Git 原生核心 CLI、MCP 服务器、本地仪表盘、可选模块与形式化验证套件。
 2. **Claude Code** — 跨 IDE 协同开发、可选 Theory & Reasoning 模块贡献与多会话测试。
 3. **Codex** — 跨 IDE 协同测试、CLI 打磨与代码审查。
 4. **Grok Build（原 Cursor）** — 跨 IDE 协同测试、工作区集成与界面迭代。

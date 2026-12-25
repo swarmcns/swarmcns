@@ -20109,8 +20109,14 @@ def _handle_cli_new_command(args: argparse.Namespace) -> int:
             if not eff_stage_pre:
                 if item_private or getattr(args, "as_private", False):
                     eff_stage_pre = "S1"
-                else:
-                    raise CnsError("--stage is required (or pass --auto-id / --template with a default stage)")
+                elif eff_cid_pre and "-" in eff_cid_pre:
+                    inferred_stage = eff_cid_pre.split("-", 1)[0].strip()
+                    if inferred_stage and inferred_stage.replace("_", "").isalnum():
+                        eff_stage_pre = inferred_stage
+                if not eff_stage_pre:
+                    raise CnsError(
+                        "--stage is required (or pass --auto-id / --template with a default stage, or use a dash-prefixed card ID like S1-01)"
+                    )
         else:
             eff_cid_pre = None
             eff_stage_pre = str(raw_stage) if raw_stage else None
@@ -22659,7 +22665,7 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     n.add_argument("--template", default=None, help="optional YAML card template name (see `epic.py template list`)")
     n.add_argument("--var", dest="template_vars", action="append", default=[], help="template variable assignment KEY=VALUE (repeatable)")
     n.add_argument("--title", default=None, help="card title (required unless --template or --batch-json provides it)")
-    n.add_argument("--stage", default=None, help="card stage (auto-inferred with --auto-id/--private; required otherwise unless --template provides a default)")
+    n.add_argument("--stage", default=None, help="card stage (auto-inferred from dash-prefixed IDs like S1-01, --auto-id, --private, or --template; required otherwise)")
     n.add_argument("--status", default="todo", choices=STATUSES)
     n.add_argument("--kind", choices=CARD_KINDS, help="optional card kind: task, bug, chore, or spike")
     n.add_argument("--severity", choices=SEVERITIES, help="optional severity for bugs/urgent work: P0..P3")
@@ -23987,9 +23993,10 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     tp.add_argument("--portfolio", action="store_true", help="monitor multiple local repositories in portfolio mode")
     tp.add_argument("--repos", nargs="+", type=Path, default=None, help="explicit repository paths for --portfolio mode")
 
-    rc_p = sub.add_parser("recall", help="query hybrid local FTS5 anchor-and-bridge memory across EOS cards, decisions, and specs")
-    rc_p.add_argument("query", help="search query string")
+    rc_p = sub.add_parser("recall", help="query hybrid local FTS5 anchor-and-bridge memory across SwarmCNS cards, decisions, and specs")
+    rc_p.add_argument("query", nargs="?", default=None, help="search query string (optional when --backfill-hebbian is passed)")
     rc_p.add_argument("--epic", default=None, help="filter results to a specific epic ID or path")
+    rc_p.add_argument("--backfill-hebbian", dest="backfill_hebbian", action="store_true", help="idempotently seed Hebbian reinforcement for verified structural citations on already-completed (status: done) cards using their real completion dates")
     rc_p.add_argument("--no-decay", dest="no_decay", action="store_true", help="disable 45-day exponential recency decay")
     rc_p.add_argument("--decay-floor", dest="decay_floor", type=float, default=None, help="minimum recency decay floor in [0.0, 1.0] (default: 0.20)")
     rc_p.add_argument("--no-reinforce", dest="no_reinforce", action="store_true", help="disable privacy-partitioned Hebbian edge reinforcement on traversed bridges")
@@ -28098,7 +28105,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         if args.cmd == "recall":
-            import cns_recall as _eos_recall  # noqa: PLC0415
+            import cns_recall as _cns_recall  # noqa: PLC0415
 
             if getattr(args, "repo", None) is not None:
                 rc_repo = _resolve_cli_repo_root(args.repo)
@@ -28116,6 +28123,37 @@ def main(argv: list[str] | None = None) -> int:
                 cand_ef = Path(str(epic_filt)).expanduser()
                 if cand_ef.exists() and (cns_config.has_epic_meta_dir(cand_ef) or cand_ef.name in ("_cns", "_eos")):
                     epic_filt = load_epic(cand_ef).name
+            want_backfill = bool(getattr(args, "backfill_hebbian", False))
+            rc_query = getattr(args, "query", None)
+            if not want_backfill and not (rc_query and str(rc_query).strip()):
+                raise CnsError("recall requires a search query (or pass --backfill-hebbian)")
+            if want_backfill:
+                try:
+                    bf_res = _cns_recall.backfill_verified_card_citations(
+                        rc_repo,
+                        epic=epic_filt,
+                        exclude_private=bool(getattr(args, "exclude_private", False)),
+                        scopes=getattr(args, "scopes", None),
+                        refresh=True,
+                    )
+                except _cns_recall.RecallError as exc:
+                    raise CnsError(str(exc)) from exc
+                if not (rc_query and str(rc_query).strip()):
+                    if args.as_json:
+                        print(json.dumps(bf_res, indent=2))
+                    else:
+                        print(
+                            f"Backfilled Hebbian verified citations: {bf_res['total_edges_seeded']} edge(s) seeded "
+                            f"({bf_res['public_edges_seeded']} public, {bf_res['private_edges_seeded']} private"
+                            + (
+                                f", {bf_res['sharded_edges_seeded']} sharded"
+                                if bf_res.get("sharded_edges_seeded")
+                                else ""
+                            )
+                            + f") across {bf_res['done_cards_scanned']} completed card(s); "
+                            f"{bf_res['edges_skipped_existing']} already reinforced."
+                        )
+                    return 0
             try:
                 rc_kwargs: dict[str, Any] = {
                     "epic": epic_filt,
@@ -28132,13 +28170,13 @@ def main(argv: list[str] | None = None) -> int:
                     rc_kwargs["decay_floor"] = float(args.decay_floor)
                 if bool(getattr(args, "no_reinforce", False)):
                     rc_kwargs["reinforce"] = False
-                rc_res = _eos_recall.query_recall(rc_repo, args.query, **rc_kwargs)
-            except _eos_recall.RecallError as exc:
+                rc_res = _cns_recall.query_recall(rc_repo, str(rc_query), **rc_kwargs)
+            except _cns_recall.RecallError as exc:
                 raise CnsError(str(exc)) from exc
             if args.as_json:
                 print(json.dumps(rc_res, indent=2))
             else:
-                print(_eos_recall.format_recall_text(rc_res))
+                print(_cns_recall.format_recall_text(rc_res))
             return 0
         if args.cmd in ("find", "search", "cards"):
             import cns_recall as _eos_recall  # noqa: PLC0415

@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 6d62e9992990a003bb66d4c4734e65ce500d45f56af09bdb6a7f9923df4292dc -->
+<!-- cns-i18n-source-sha256: 8230937616168b8a5ccc13299ab58188ce59172c6f0281c9d2722d8f83742e93 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — Le Système Nerveux Central pour Agents de Code IA](../../docs/images/swarmcns-cover.png)
 
@@ -106,8 +106,9 @@ pip install swarmcns
 # 2. Initialiser votre dépôt Git (sûr et réversible ; --profile light par défaut, ou passez --profile full)
 cns init --repo .
 
-# 3. Créer, réclamer, vérifier par de vrais tests et libérer une carte de travail
-cns new S1-01 --epic specs/EPIC_001_APP --title "Implement auth"
+# 3. Créer un épic, puis créer, réclamer, vérifier par de vrais tests et libérer une carte de travail
+cns init-epic --epic specs/EPIC_001_APP --id EPIC_001_APP --title "Core App"
+cns new S1-01 --epic specs/EPIC_001_APP --stage S1 --title "Implement auth"
 cns claim S1-01 --agent agent-1 --epic specs/EPIC_001_APP --owns-paths src/auth.py
 cns verify S1-01 --epic specs/EPIC_001_APP -- pytest -q
 cns release S1-01 --agent agent-1 --status done --note "Verified tests" --epic specs/EPIC_001_APP
@@ -155,11 +156,14 @@ Ou collez le **[Prompt de Démarrage](../../instructions/GET_STARTED_PROMPT.md)*
 
 ---
 
-## Nouveautés de la `v2.7.5`
+## Nouveautés de la `v2.7.6`
 
-- **Renforcement direct des citations hebbiennes sur `cns release --status done` & `cns claim --recall` optionnel :** Clôturer une carte renforce désormais directement ses citations structurelles vérifiées (`decisions`, `spec`, `depends_on`, `supports`, `governs`, `supersedes`) afin que les pistes de mémoire GraphRAG hebbienne se renforcent naturellement au quotidien — sans exiger un appel `cns recall` préalable dans les 15 minutes, tout en excluant le bruit `owns_paths` et en garantissant l'isolation `PRIV-06` et les bornes anti-chambre d'écho. Ajoute également l'affichage optionnel de mémoire associée via `cns claim --recall` (`recall.on_claim: true` ou MCP `cns_claim(recall=True)`) ([Guide Recall](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#275--2026-12-25`](../../CHANGELOG.md#275--2026-12-25)).
+- **Rattrapage historique hebbien automatique unique & `cns recall --backfill-hebbian` :** La mise à niveau de dépôts existants initialise désormais automatiquement une seule fois les pistes de citations structurelles vérifiées (`decisions`, `spec`, `depends_on`, `supports`, `governs`, `supersedes`) de tous les épics déjà terminés (`status: done`) dès le prochain rafraîchissement d'index ou du Tableau de bord — datées selon la vraie date de clôture de chaque carte pour une décroissance fidèle sur 90 jours, avec isolation stricte `PRIV-06` / multi-scope et zéro double comptage ([Guide Recall](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#276--2026-12-25`](../../CHANGELOG.md#276--2026-12-25)).
+- **Correction du Démarrage Rapide & détection automatique de `--stage` dans `cns new` :** Le Démarrage Rapide en 60 secondes crée désormais l'épic (`cns init-epic`) avant la carte et passe `--stage S1` ; `cns new` déduit aussi automatiquement `--stage` des IDs à tiret (ex. `S1-01` → `S1`).
 
 ### Versions Récentes
+
+- **Renforcement direct des citations hebbiennes sur `cns release --status done` & `cns claim --recall` optionnel (`v2.7.5`) :** Clôturer une carte renforce directement ses citations structurelles vérifiées sans exiger un appel `cns recall` dans les 15 minutes (hors bruit `owns_paths`, avec isolation `PRIV-06` et bornes anti-chambre d'écho), plus l'affichage optionnel via `cns claim --recall` (`recall.on_claim: true` ou MCP `cns_claim(recall=True)`) ([Guide Recall](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#275--2026-12-25`](../../CHANGELOG.md#275--2026-12-25)).
 
 - **Graphe interactif de Mémoire Hebbienne dans le Tableau de bord (`v2.7.4`) :** Explorez votre réseau mémoire GraphRAG local dans **Graphs → Mémoire Hebbienne** avec chaleur de renforcement hebbien en direct (`1.0× Froid` → `2.0× Myélinisé`, demi-vie de 90 jours), épaisseur selon le poids effectif, filtres **Sémantique + Chaudes**, **Pistes chaudes** et **Complet + Code partagé**, surlignage de requêtes sans mutation, anneaux de provenance et support RTL en 14 langues ([Tour du Tableau de bord](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#274--2026-12-25`](../../CHANGELOG.md#274--2026-12-25)).
 
@@ -228,7 +232,7 @@ Retrouvez chaque sous-commande, opération du tableau Metaswarm, contrôle de ba
 
 SwarmCNS est né de l'écriture d'environ **15 millions de lignes de code agentique** entre Cursor, Claude Code, Codex et Antigravity — puis de l'utilisation de SwarmCNS lui-même pour coordonner des Metaswarms multi-IDE sur son propre code source. Créé et maintenu par **Nova Spivack**, SwarmCNS a été construit de façon collaborative grâce à :
 
-1. **Antigravity** — Bâtisseur principal et orchestrateur Metaswarm multi-agents de la `v0.1` à la `v2.7.5`, pilotant la CLI centrale native Git, le serveur MCP, le tableau de bord local, les modules optionnels et la suite de vérification formelle.
+1. **Antigravity** — Bâtisseur principal et orchestrateur Metaswarm multi-agents de la `v0.1` à la `v2.7.6`, pilotant la CLI centrale native Git, le serveur MCP, le tableau de bord local, les modules optionnels et la suite de vérification formelle.
 2. **Claude Code** — Co-développement inter-IDE, contributions au module optionnel Théorie & Raisonnement et tests multi-sessions.
 3. **Codex** — Tests de coordination inter-IDE, affinage de la CLI et revues de code.
 4. **Grok Build (anciennement Cursor)** — Tests de coordination inter-IDE, intégration workspace et itérations UI.

@@ -101,6 +101,9 @@ In the live local Dashboard (`cns ui` / `epic.py site serve`), open **Graphs →
 ```sh
 # Opt-in Related Memory footer when claiming a card
 python3 cns/epic.py claim S1-01 --agent antigravity-1 --epic specs/EPIC_001_APP --recall
+
+# Explicitly backfill historical verified citations across already-completed (status: done) epics (also runs once automatically on index refresh)
+python3 cns/epic.py recall --backfill-hebbian --json
 ```
 
 ### Step 2: Add Read-Only `wake_on:` Triggers to Deferred Cards

@@ -3623,6 +3623,7 @@ def reinforce_sharded_verified_citations(
     lattice: ScopeLattice | None = None,
     writable_scopes: Iterable[ScopeId] | None = None,
     mode: ShardMode | None = None,
+    cap_includes_existing: bool = False,
 ) -> dict[str, Any]:
     """Directly reinforce verified structural citations of a completed card in sharded mode.
 
@@ -3650,6 +3651,7 @@ def reinforce_sharded_verified_citations(
             "signal_kind": "verified_citation",
             "reinforced_edges": [],
             "hebbian_edges_reinforced": 0,
+            "edges_skipped_existing": 0,
             "lower_shards_mutated": 0,
         }
 
@@ -3670,6 +3672,7 @@ def reinforce_sharded_verified_citations(
             "signal_kind": "verified_citation",
             "reinforced_edges": [],
             "hebbian_edges_reinforced": 0,
+            "edges_skipped_existing": 0,
             "lower_shards_mutated": 0,
         }
 
@@ -3754,6 +3757,7 @@ def reinforce_sharded_verified_citations(
             "signal_kind": "verified_citation",
             "reinforced_edges": [],
             "hebbian_edges_reinforced": 0,
+            "edges_skipped_existing": 0,
             "lower_shards_mutated": 0,
         }
 
@@ -3772,8 +3776,12 @@ def reinforce_sharded_verified_citations(
 
     tgt_conn = open_conns[target_scope]
     reinforced: list[list[str]] = []
-    for src, dst, rel in sorted(seen_edges.keys()):
-        if len(reinforced) >= eff_cap:
+    skipped_existing = 0
+    candidate_keys = sorted(seen_edges.keys())
+    if cap_includes_existing:
+        candidate_keys = candidate_keys[:eff_cap]
+    for src, dst, rel in candidate_keys:
+        if not cap_includes_existing and len(reinforced) >= eff_cap:
             break
         if eff_cooldown > 0.0:
             prev = tgt_conn.execute(
@@ -3782,6 +3790,7 @@ def reinforce_sharded_verified_citations(
                 (src, dst, rel),
             ).fetchone()
             if prev is not None and abs(eff_now - float(prev["last_traversed_epoch"])) < eff_cooldown:
+                skipped_existing += 1
                 continue
         provider.upsert_hebbian_reinforcement(
             target_scope,
@@ -3804,6 +3813,7 @@ def reinforce_sharded_verified_citations(
         "signal_kind": "verified_citation",
         "reinforced_edges": reinforced,
         "hebbian_edges_reinforced": len(reinforced),
+        "edges_skipped_existing": skipped_existing,
         "lower_shards_mutated": 0,
     }
 

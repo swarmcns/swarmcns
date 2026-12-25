@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 6d62e9992990a003bb66d4c4734e65ce500d45f56af09bdb6a7f9923df4292dc -->
+<!-- cns-i18n-source-sha256: 8230937616168b8a5ccc13299ab58188ce59172c6f0281c9d2722d8f83742e93 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 코딩 에이전트를 위한 중앙 신경계](../../docs/images/swarmcns-cover.png)
 
@@ -106,8 +106,9 @@ pip install swarmcns
 # 2. Git 저장소 초기화 (안전·가역 설정, 기본 --profile light 또는 --profile full)
 cns init --repo .
 
-# 3. 작업 카드 생성, 점유, 실제 테스트 검증 및 해제
-cns new S1-01 --epic specs/EPIC_001_APP --title "Implement auth"
+# 3. 에픽을 만든 뒤 작업 카드 생성, 점유, 실제 테스트 검증 및 해제
+cns init-epic --epic specs/EPIC_001_APP --id EPIC_001_APP --title "Core App"
+cns new S1-01 --epic specs/EPIC_001_APP --stage S1 --title "Implement auth"
 cns claim S1-01 --agent agent-1 --epic specs/EPIC_001_APP --owns-paths src/auth.py
 cns verify S1-01 --epic specs/EPIC_001_APP -- pytest -q
 cns release S1-01 --agent agent-1 --status done --note "Verified tests" --epic specs/EPIC_001_APP
@@ -155,11 +156,14 @@ cns ui
 
 ---
 
-## `v2.7.5` 새로운 기능
+## `v2.7.6` 새로운 기능
 
-- **`cns release --status done` 직접 헵 인용 강화 및 선택형 `cns claim --recall`:** 카드를 완료할 때 검증된 구조적 인용(`decisions`, `spec`, `depends_on`, `supports`, `governs`, `supersedes`)을 직접 강화하여 사전 15분 `cns recall` 호출 없이도 일상 작업 속에서 헵 GraphRAG 기억 경로가 자연스럽게 강화됩니다(`owns_paths` 노이즈 제외, `PRIV-06` 스코프 격리 및 에코 챔버 방지 상한 유지). 또한 `cns claim --recall`(`recall.on_claim: true` 또는 MCP `cns_claim(recall=True)`)으로 관련 기억 요약을 선택적으로 표시할 수 있습니다([리콜 핸드북](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#275--2026-12-25`](../../CHANGELOG.md#275--2026-12-25)).
+- **자동 1회 과거 헵 백필 및 `cns recall --backfill-hebbian`:** 기존 저장소를 업그레이드하면 다음 인덱스 또는 대시보드 새로고침 시 이미 완료된(`status: done`) 모든 에픽의 검증된 구조적 인용 경로(`decisions`, `spec`, `depends_on`, `supports`, `governs`, `supersedes`)를 자동으로 1회 멱등 시드합니다. 각 카드의 실제 완료 타임스탬프를 사용해 90일 반감기 감쇠를 사실적으로 반영하며 `PRIV-06`·멀티스코프 격리와 중복 방지를 엄격히 유지합니다([리콜 핸드북](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#276--2026-12-25`](../../CHANGELOG.md#276--2026-12-25)).
+- **빠른 시작 수정 및 `cns new` `--stage` 자동 추론:** 60초 빠른 시작에 `cns init-epic`과 명시적 `--stage S1`을 추가했으며, `cns new`가 하이픈 접두사 카드 ID(예: `S1-01` → `S1`)에서 `--stage`를 자동 추론하도록 개선했습니다.
 
 ### 최근 릴리스
+
+- **`cns release --status done` 직접 헵 인용 강화 및 선택형 `cns claim --recall` (`v2.7.5`):** 카드 완료 시 검증된 구조적 인용을 직접 강화(사전 15분 `cns recall` 불필요, `owns_paths` 노이즈 제외, `PRIV-06` 격리 및 에코 챔버 상한 유지)하고 `cns claim --recall`(`recall.on_claim: true` / MCP `cns_claim(recall=True)`)을 제공합니다([리콜 핸드북](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#275--2026-12-25`](../../CHANGELOG.md#275--2026-12-25)).
 
 - **대시보드 인터랙티브 헵 기억 그래프 (`v2.7.4`):** **Graphs → 헵 기억 그래프**에서 로컬 GraphRAG 기억 네트워크를 시각적으로 탐색합니다. 90일 반감기 기준 실시간 헵 강화 열도(`1.0× 콜드` → `2.0× 수초화`) 색상, 유효 가중치 선 굵기, **의미 + 핫** / **핫 경로** / **전체 + 코드 중복** 렌즈, 비변경 리콜 쿼리 강조, 출처 링, 14개 언어 RTL을 지원합니다([대시보드 투어](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#274--2026-12-25`](../../CHANGELOG.md#274--2026-12-25)).
 
@@ -229,7 +233,7 @@ cns upstream status
 
 SwarmCNS는 Cursor, Claude Code, Codex, Antigravity를 넘나들며 약 **1,500만 줄의 에이전트 코드**를 작성한 경험에서 탄생했으며, 이후 SwarmCNS 자체를 사용해 자사 코드베이스의 멀티 IDE 메타스웜을 조율하며 성장했습니다. **Nova Spivack**이 제작·유지보수하고 있으며 다음 도구들이 협업해 구축했습니다:
 
-1. **Antigravity** — SwarmCNS `v0.1`부터 `v2.7.5`까지 주 빌더이자 멀티 에이전트 메타스웜 오케스트레이터로서 Git 네이티브 핵심 CLI, MCP 서버, 로컬 대시보드, 선택 모듈, 정형 검증 스위트를 주도.
+1. **Antigravity** — SwarmCNS `v0.1`부터 `v2.7.6`까지 주 빌더이자 멀티 에이전트 메타스웜 오케스트레이터로서 Git 네이티브 핵심 CLI, MCP 서버, 로컬 대시보드, 선택 모듈, 정형 검증 스위트를 주도.
 2. **Claude Code** — 크로스 IDE 공동 개발, 선택형 Theory & Reasoning 모듈 기여, 멀티 세션 테스트.
 3. **Codex** — 크로스 IDE 조율 테스트, CLI 개선, 코드 리뷰.
 4. **Grok Build (구 Cursor)** — 크로스 IDE 조율 테스트, 워크스페이스 통합, UI 개선.

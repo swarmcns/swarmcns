@@ -104,8 +104,9 @@ pip install swarmcns
 # 2. Initialize your Git repo (safe reversible setup; defaults to --profile light, or pass --profile full)
 cns init --repo .
 
-# 3. Create, claim, verify with real tests, and release a work card
-cns new S1-01 --epic specs/EPIC_001_APP --title "Implement auth"
+# 3. Create an epic, then create, claim, verify with real tests, and release a work card
+cns init-epic --epic specs/EPIC_001_APP --id EPIC_001_APP --title "Core App"
+cns new S1-01 --epic specs/EPIC_001_APP --stage S1 --title "Implement auth"
 cns claim S1-01 --agent agent-1 --epic specs/EPIC_001_APP --owns-paths src/auth.py
 cns verify S1-01 --epic specs/EPIC_001_APP -- pytest -q
 cns release S1-01 --agent agent-1 --status done --note "Verified tests" --epic specs/EPIC_001_APP
@@ -153,11 +154,14 @@ Or paste the **[Get Started Prompt](instructions/GET_STARTED_PROMPT.md)** into a
 
 ---
 
-## What's New in `v2.7.5`
+## What's New in `v2.7.6`
 
-- **Direct Hebbian Citation Reinforcement on `cns release --status done` & Opt-In `cns claim --recall`:** Completing a card now directly strengthens its verified structural citations (`decisions`, `spec`, `depends_on`, `supports`, `governs`, `supersedes`) so Hebbian GraphRAG memory trails warm up naturally during everyday work — without requiring a prior 15-minute `cns recall` query, while excluding `owns_paths` noise and enforcing strict `PRIV-06` scope isolation and anti-echo-chamber bounds. Also adds opt-in Related Memory surfacing via `cns claim --recall` (`recall.on_claim: true` or MCP `cns_claim(recall=True)`) ([Recall Handbook](docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#275--2026-12-25`](CHANGELOG.md#275--2026-12-25)).
+- **Automatic One-Time Historical Hebbian Backfill & `cns recall --backfill-hebbian`:** Upgrading existing repositories now automatically seeds verified structural citation trails (`decisions`, `spec`, `depends_on`, `supports`, `governs`, `supersedes`) for all previously completed (`status: done`) epics on your next index or Dashboard refresh — dated to each card's real completion timestamp so older work decays naturally on the 90-day half-life while recent epics glow hotter, with strict `PRIV-06` / multi-scope isolation and zero double-counting ([Recall Handbook](docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#276--2026-12-25`](CHANGELOG.md#276--2026-12-25)).
+- **Quick Start Fix & `cns new` Stage Auto-Inference:** Fixed the 60-second Quick Start to create the epic (`cns init-epic`) before creating its first card and pass `--stage S1` explicitly, and updated `cns new` to auto-infer `--stage` from dash-prefixed card IDs (e.g., `S1-01` → `S1`).
 
 ### Recent Releases
+
+- **Direct Hebbian Citation Reinforcement on `cns release --status done` & Opt-In `cns claim --recall` (`v2.7.5`):** Completing a card directly strengthens its verified structural citations without requiring a prior 15-minute `cns recall` exposure (excluding `owns_paths` noise with strict `PRIV-06` scope isolation and anti-echo-chamber bounds), plus opt-in Related Memory surfacing via `cns claim --recall` (`recall.on_claim: true` or MCP `cns_claim(recall=True)`) ([Recall Handbook](docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#275--2026-12-25`](CHANGELOG.md#275--2026-12-25)).
 
 - **Interactive Hebbian Memory Graph in the Dashboard (`v2.7.4`):** Explore your local GraphRAG memory network visually inside **Graphs → Hebbian Memory** with live 90-day decayed edge heat (`1.0× Cold` → `2.0× Myelinated`), effective-weight thickness, **Semantic + Hot** / **Hot Trails** / **Full + Code Overlap** lenses, non-mutating recall query highlighting, provenance rings, and 14-language RTL support ([Dashboard Tour](docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#274--2026-12-25`](CHANGELOG.md#274--2026-12-25)).
 
@@ -227,7 +231,7 @@ See every subcommand, Metaswarm board operation, sandbox check, and MCP server f
 
 SwarmCNS grew out of writing roughly **15 million lines of agentic code** across Cursor, Claude Code, Codex, and Antigravity — then using SwarmCNS itself to coordinate multi-IDE Metaswarms on its own codebase. Created and maintained by **Nova Spivack**, SwarmCNS has been built collaboratively across:
 
-1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.7.5`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
+1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.7.6`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
 2. **Claude Code** — Cross-IDE co-development, optional Theory & Reasoning module contributions, and multi-session testing.
 3. **Codex** — Cross-IDE coordination testing, CLI refinement, and code reviews.
 4. **Grok Build (formerly Cursor)** — Cross-IDE coordination testing, workspace integration, and UI iteration.

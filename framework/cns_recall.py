@@ -128,6 +128,7 @@ RECALL_SCHEMA_VERSION = SCHEMA_VERSION
 CONTEXTUAL_CHUNK_HEADER_VERSION = "1"
 REVIEW_STATUS_SCHEMA_MARKER = "1"
 PROVENANCE_TIER_SCHEMA_MARKER = "1"
+HEBBIAN_BACKFILL_MARKER = "1"
 PROVENANCE_TIERS: tuple[str, ...] = (
     "verified_by_receipt",
     "human_reviewed",
@@ -5658,10 +5659,294 @@ def _compute_corpus_stat_signature(repo_root: Path) -> str:
     return h.hexdigest()
 
 
-def build_or_refresh_recall_index(repo_root: Path | str, *, force: bool = False) -> dict[str, Any]:
+def _seed_historical_verified_citations_in_conn(
+    conn: sqlite3.Connection,
+    *,
+    is_doc_live_private: Callable[..., bool],
+    live_sidecar_map: Mapping[str, str],
+    repo_scope_floor: str | None,
+    eff_lattice: cns_storage.ScopeLattice,
+    eff_viewer: cns_storage.ViewerContext | None,
+    eff_exclude_private: bool,
+    epic: str | None = None,
+    max_edges_per_card: int = MAX_DIRECT_CITATION_EDGES_PER_RELEASE,
+    now_epoch: float | None = None,
+) -> dict[str, Any]:
+    """Idempotently seed historical ``status='done'`` cards' verified structural citations.
+
+    Uses ``INSERT OR IGNORE`` with each card's real ``updated_epoch`` (clamped ``<= now_epoch``)
+    so existing live reinforcements are never overwritten or double-counted, older epics decay
+    truthfully on the 90-day Hebbian half-life, and non-binary isolated scopes (``tenant:*``,
+    ``mount:*``, ``stream:*``) are never pooled into binary monolithic tables.
+    """
+    counts: dict[str, Any] = {
+        "completed": False,
+        "done_cards_scanned": 0,
+        "public_edges_seeded": 0,
+        "private_edges_seeded": 0,
+        "edges_skipped_existing": 0,
+        "total_edges_seeded": 0,
+    }
+    eff_cap = max(0, int(max_edges_per_card))
+    if eff_cap <= 0:
+        return counts
+    existing_tables = _get_existing_tables(conn)
+    if "docs" not in existing_tables or "edges" not in existing_tables:
+        return counts
+    if not _is_sqlite_writable(conn):
+        return counts
+    if not {"edge_reinforcement_public", "edge_reinforcement_private"}.issubset(existing_tables):
+        if not _ensure_hebbian_tables(conn):
+            return counts
+    counts["completed"] = True
+
+    eff_now = time.time() if now_epoch is None else float(now_epoch)
+    has_scope_col = _docs_has_scope_column(conn)
+    sel_cols = (
+        "doc_id, epic_id, card_id, status, visibility, is_private, rel_path, mtime_ns, updated_epoch, scope_id"
+        if has_scope_col
+        else "doc_id, epic_id, card_id, status, visibility, is_private, rel_path, mtime_ns, updated_epoch"
+    )
+    ep_filter_vals: list[str] = []
+    if epic is not None and str(epic).strip():
+        ep_raw = str(epic).strip()
+        ep_filter_vals.append(ep_raw)
+        try:
+            disp_ep = str(cns_config.epic_display_name(Path(ep_raw)) or "").strip()
+            if disp_ep and disp_ep not in ep_filter_vals:
+                ep_filter_vals.append(disp_ep)
+        except Exception:  # noqa: BLE001
+            pass
+
+    if ep_filter_vals:
+        ep_ph = ",".join("?" for _ in ep_filter_vals)
+        done_rows = conn.execute(
+            f"SELECT {sel_cols} FROM docs "
+            f"WHERE kind IN ('card', 'ledger') AND status = 'done' AND epic_id IN ({ep_ph}) "
+            f"ORDER BY doc_id ASC",
+            tuple(ep_filter_vals),
+        ).fetchall()
+    else:
+        done_rows = conn.execute(
+            f"SELECT {sel_cols} FROM docs "
+            f"WHERE kind IN ('card', 'ledger') AND status = 'done' "
+            f"ORDER BY doc_id ASC"
+        ).fetchall()
+
+    counts["done_cards_scanned"] = len(done_rows)
+    if not done_rows:
+        return counts
+
+    done_by_id: dict[str, sqlite3.Row] = {str(r["doc_id"]): r for r in done_rows}
+    done_ids = sorted(done_by_id.keys())
+    rel_ph = ",".join("?" for _ in VERIFIED_CITATION_RELATIONS)
+
+    # Chunk IN(...) queries cleanly for repos with >900 done cards (SQLite param limit)
+    edges_by_src: dict[str, list[tuple[str, str]]] = {}
+    all_dst_ids: set[str] = set()
+    chunk_sz = 400
+    for i in range(0, len(done_ids), chunk_sz):
+        batch = done_ids[i : i + chunk_sz]
+        src_ph = ",".join("?" for _ in batch)
+        for erow in conn.execute(
+            f"SELECT src_id, dst_id, rel FROM edges "
+            f"WHERE src_id IN ({src_ph}) AND rel IN ({rel_ph}) "
+            f"ORDER BY src_id ASC, dst_id ASC, rel ASC",
+            tuple(batch) + tuple(VERIFIED_CITATION_RELATIONS),
+        ).fetchall():
+            s_id = str(erow["src_id"])
+            d_id = str(erow["dst_id"])
+            r_name = str(erow["rel"])
+            if not s_id or not d_id or s_id == d_id:
+                continue
+            edges_by_src.setdefault(s_id, []).append((d_id, r_name))
+            all_dst_ids.add(d_id)
+
+    if not edges_by_src:
+        return counts
+
+    involved_ids = sorted(set(edges_by_src.keys()) | all_dst_ids)
+    doc_lookup: dict[str, sqlite3.Row] = dict(done_by_id)
+    missing_docs = [did for did in involved_ids if did not in doc_lookup]
+    for i in range(0, len(missing_docs), chunk_sz):
+        batch = missing_docs[i : i + chunk_sz]
+        d_ph = ",".join("?" for _ in batch)
+        for drow in conn.execute(
+            f"SELECT {sel_cols} FROM docs WHERE doc_id IN ({d_ph})",
+            tuple(batch),
+        ).fetchall():
+            doc_lookup[str(drow["doc_id"])] = drow
+
+    meta_lookup: dict[str, dict[str, Any]] = {}
+    if "doc_meta" in existing_tables:
+        for i in range(0, len(involved_ids), chunk_sz):
+            batch = involved_ids[i : i + chunk_sz]
+            m_ph = ",".join("?" for _ in batch)
+            for mrow in conn.execute(
+                f"SELECT doc_id, meta_json FROM doc_meta WHERE doc_id IN ({m_ph})",
+                tuple(batch),
+            ).fetchall():
+                try:
+                    parsed_m = json.loads(str(mrow["meta_json"] or "{}"))
+                    if isinstance(parsed_m, dict):
+                        meta_lookup[str(mrow["doc_id"])] = parsed_m
+                except ValueError:
+                    pass
+
+    binary_scopes = frozenset(
+        {cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE, cns_storage.SCOPE_LOCAL_PRIVATE}
+    )
+    live_priv_map: dict[str, bool] = {}
+    live_scope_map: dict[str, str] = {}
+    for did_s in involved_ids:
+        drow = doc_lookup.get(did_s)
+        if drow is None:
+            continue
+        md_s = meta_lookup.get(did_s) or {}
+        lpriv = bool(is_doc_live_private(drow, md_s, force_disk_check=True))
+        lscope_raw = _clamp_scope_with_floor_or_none(
+            _doc_row_scope_id(drow, md_s),
+            repo_scope_floor,
+            eff_lattice,
+        )
+        if lscope_raw is None:
+            continue
+        lscope = lscope_raw
+        if live_sidecar_map:
+            sc_ov = _sidecar_scope_for_rel(str(drow["rel_path"] or ""), live_sidecar_map)
+            if sc_ov == _SCOPE_CONFLICT:
+                continue
+            if sc_ov is not None:
+                narrowed_sc = _clamp_scope_with_floor_or_none(lscope, sc_ov, eff_lattice)
+                if narrowed_sc is None:
+                    continue
+                lscope = narrowed_sc
+        if lscope != cns_storage.SCOPE_PUBLIC:
+            lpriv = True
+        if lpriv and lscope == cns_storage.SCOPE_PUBLIC:
+            lscope = _derive_scope_id(
+                visibility=md_s.get("visibility") or drow["visibility"],
+                is_private=True,
+            )
+        # Never pool non-binary isolated scopes (tenant:*, mount:*, stream:*) into monolithic tables
+        if lscope not in binary_scopes:
+            continue
+        live_priv_map[did_s] = lpriv
+        live_scope_map[did_s] = lscope
+
+    for src_id in sorted(edges_by_src.keys()):
+        if src_id not in live_scope_map:
+            continue
+        src_sc = live_scope_map[src_id]
+        if eff_viewer is not None and not eff_viewer.can_see(src_sc):
+            continue
+        src_row = done_by_id[src_id]
+        raw_up = float(src_row["updated_epoch"] or 0.0)
+        edge_epoch = min(raw_up, eff_now) if raw_up > 0.0 else eff_now
+        _dec_unused, seed_boost = compute_hebbian_edge_boost(
+            1.0,
+            last_traversed_epoch=edge_epoch,
+            now_epoch=edge_epoch,
+        )
+
+        eligible: list[tuple[str, str, str, str]] = []
+        lub_scopes: list[str] = [src_sc]
+        for dst_id, rel in edges_by_src[src_id]:
+            if dst_id not in live_scope_map:
+                continue
+            dst_sc = live_scope_map[dst_id]
+            if eff_viewer is not None and not eff_viewer.can_see(dst_sc):
+                continue
+            edge_priv = (
+                live_priv_map.get(src_id, False)
+                or live_priv_map.get(dst_id, False)
+                or src_sc != cns_storage.SCOPE_PUBLIC
+                or dst_sc != cns_storage.SCOPE_PUBLIC
+            )
+            sig_dec = evaluate_hebbian_signal_gate(
+                "verified_citation",
+                False,
+                True,
+                edge_priv,
+                eff_exclude_private,
+            )
+            if sig_dec not in ("reinforce_public", "reinforce_private"):
+                continue
+            gate_dec = evaluate_hebbian_reinforcement_gate(
+                is_static_export=False,
+                reinforce_enabled=True,
+                exclude_private=eff_exclude_private,
+                edge_touches_private=edge_priv,
+                db_writable=True,
+            )
+            if gate_dec == "write_private_table" and sig_dec == "reinforce_private":
+                target_tbl = "edge_reinforcement_private"
+            elif gate_dec == "write_public_table" and sig_dec == "reinforce_public":
+                target_tbl = "edge_reinforcement_public"
+            else:
+                continue
+            lub_scopes.append(dst_sc)
+            eligible.append((src_id, dst_id, rel, target_tbl))
+
+        if not eligible:
+            continue
+        if eff_lattice.least_upper_bound(*tuple(dict.fromkeys(lub_scopes))) is None:
+            continue
+
+        for s_id, d_id, rel, target_tbl in eligible[:eff_cap]:
+            cur = conn.execute(
+                f"INSERT OR IGNORE INTO {target_tbl}"
+                "(src_id, dst_id, rel, hits, weight_boost, last_traversed_epoch) "
+                "VALUES (?, ?, ?, 1.0, ?, ?)",
+                (s_id, d_id, rel, seed_boost, edge_epoch),
+            )
+            if cur.rowcount == 1:
+                if target_tbl == "edge_reinforcement_public":
+                    counts["public_edges_seeded"] += 1
+                else:
+                    counts["private_edges_seeded"] += 1
+                counts["total_edges_seeded"] += 1
+            else:
+                counts["edges_skipped_existing"] += 1
+
+    return counts
+
+
+def build_or_refresh_recall_index(
+    repo_root: Path | str,
+    *,
+    force: bool = False,
+    backfill_hebbian: bool = True,
+) -> dict[str, Any]:
     """Incrementally build or refresh ``.eos-local/recall_index.sqlite`` from live EOS repo artifacts."""
     root = _resolve_repo_root(repo_root)
     stat_sig = _compute_corpus_stat_signature(root)
+    # Load live privacy & scope guards strictly OUTSIDE recall_index_lock (zero nested locks).
+    bf_sidecar_map: dict[str, str] = {}
+    bf_sidecar_ok = False
+    bf_repo_scope_floor: str | None = None
+    bf_has_non_default_mounts = False
+    bf_guards_ok = False
+    bf_live_priv_checker: Callable[..., bool] | None = None
+    if backfill_hebbian:
+        try:
+            bf_sidecar_map, bf_sidecar_ok, bf_reg_in, bf_mounts_ok, _ = (
+                _load_live_card_index_scope_guards(root)
+            )
+            if bf_sidecar_ok and bf_mounts_ok:
+                _allow_d, _mode_d, bf_eff_reg = _resolve_repo_shard_disk_policy(
+                    root, registry=bf_reg_in
+                )
+                if bf_eff_reg is not None:
+                    bf_repo_scope_floor = _effective_default_repo_scope_floor(bf_eff_reg)
+                    bf_has_non_default_mounts = bool(
+                        [m for m in bf_eff_reg.list_mounts() if m != cns_storage.DEFAULT_MOUNT]
+                    )
+                    bf_live_priv_checker = _build_live_privacy_checker(root)
+                    bf_guards_ok = True
+        except Exception:  # noqa: BLE001 — fail closed on backfill guard errors
+            bf_guards_ok = False
+
     if not force:
         with recall_index_lock(root):
             conn = _open_recall_db(root, create=False)
@@ -5670,7 +5955,7 @@ def build_or_refresh_recall_index(repo_root: Path | str, *, force: bool = False)
                     meta_rows = {
                         str(r[0]): str(r[1])
                         for r in conn.execute(
-                            "SELECT key, value FROM recall_meta WHERE key IN ('schema_version', 'corpus_stat_sig', 'contextual_chunk_headers_v', 'review_status_v', 'provenance_tier_v')"
+                            "SELECT key, value FROM recall_meta WHERE key IN ('schema_version', 'corpus_stat_sig', 'contextual_chunk_headers_v', 'review_status_v', 'provenance_tier_v', 'hebbian_backfill_v')"
                         ).fetchall()
                     }
                     if (
@@ -5683,6 +5968,47 @@ def build_or_refresh_recall_index(repo_root: Path | str, *, force: bool = False)
                         and _docs_has_provenance_columns(conn)
                         and _docs_has_scope_column(conn)
                     ):
+                        if (
+                            backfill_hebbian
+                            and bf_guards_ok
+                            and bf_live_priv_checker is not None
+                            and meta_rows.get("hebbian_backfill_v") != HEBBIAN_BACKFILL_MARKER
+                            and _is_sqlite_writable(conn)
+                        ):
+                            try:
+                                bf_db_scopes = (
+                                    _collect_distinct_table_scopes(conn, "docs")
+                                    if "docs" in _get_existing_tables(conn)
+                                    else set()
+                                )
+                                bf_requires_shards = (
+                                    bf_has_non_default_mounts
+                                    or bool(bf_repo_scope_floor)
+                                    or _scopes_require_shard_isolation(
+                                        bf_db_scopes, cns_storage.ViewerContext.local_cli()
+                                    )
+                                )
+                                if not bf_requires_shards:
+                                    bf_res = _seed_historical_verified_citations_in_conn(
+                                        conn,
+                                        is_doc_live_private=bf_live_priv_checker,
+                                        live_sidecar_map=bf_sidecar_map,
+                                        repo_scope_floor=bf_repo_scope_floor,
+                                        eff_lattice=cns_storage.DEFAULT_SCOPE_LATTICE,
+                                        eff_viewer=None,
+                                        eff_exclude_private=False,
+                                    )
+                                    if bf_res.get("completed"):
+                                        conn.execute(
+                                            "INSERT OR REPLACE INTO recall_meta(key, value) VALUES (?, ?)",
+                                            ("hebbian_backfill_v", HEBBIAN_BACKFILL_MARKER),
+                                        )
+                                        conn.commit()
+                            except sqlite3.OperationalError:
+                                try:
+                                    conn.rollback()
+                                except sqlite3.Error:
+                                    pass
                         total_docs = int(conn.execute("SELECT COUNT(*) FROM docs").fetchone()[0])
                         public_docs = int(conn.execute("SELECT COUNT(*) FROM fts_public").fetchone()[0])
                         private_docs = int(conn.execute("SELECT COUNT(*) FROM fts_private").fetchone()[0])
@@ -5950,6 +6276,38 @@ def build_or_refresh_recall_index(repo_root: Path | str, *, force: bool = False)
                 "INSERT OR REPLACE INTO recall_meta(key, value) VALUES (?, ?)",
                 ("provenance_tier_v", PROVENANCE_TIER_SCHEMA_MARKER),
             )
+            if backfill_hebbian and bf_guards_ok and bf_live_priv_checker is not None:
+                bf_row = conn.execute(
+                    "SELECT value FROM recall_meta WHERE key = 'hebbian_backfill_v'"
+                ).fetchone()
+                if bf_row is None or str(bf_row[0]) != HEBBIAN_BACKFILL_MARKER:
+                    bf_db_scopes = (
+                        _collect_distinct_table_scopes(conn, "docs")
+                        if "docs" in _get_existing_tables(conn)
+                        else set()
+                    )
+                    bf_requires_shards = (
+                        bf_has_non_default_mounts
+                        or bool(bf_repo_scope_floor)
+                        or _scopes_require_shard_isolation(
+                            bf_db_scopes, cns_storage.ViewerContext.local_cli()
+                        )
+                    )
+                    if not bf_requires_shards:
+                        bf_res = _seed_historical_verified_citations_in_conn(
+                            conn,
+                            is_doc_live_private=bf_live_priv_checker,
+                            live_sidecar_map=bf_sidecar_map,
+                            repo_scope_floor=bf_repo_scope_floor,
+                            eff_lattice=cns_storage.DEFAULT_SCOPE_LATTICE,
+                            eff_viewer=None,
+                            eff_exclude_private=False,
+                        )
+                        if bf_res.get("completed"):
+                            conn.execute(
+                                "INSERT OR REPLACE INTO recall_meta(key, value) VALUES (?, ?)",
+                                ("hebbian_backfill_v", HEBBIAN_BACKFILL_MARKER),
+                            )
             conn.commit()
             total_docs = int(conn.execute("SELECT COUNT(*) FROM docs").fetchone()[0])
             public_docs = int(conn.execute("SELECT COUNT(*) FROM fts_public").fetchone()[0])
@@ -8425,8 +8783,9 @@ def query_recall(
             },
         }
 
+    allow_auto_backfill = bool(eff_reinforce and not eff_exclude_private and not eff_static)
     if refresh:
-        build_or_refresh_recall_index(root)
+        build_or_refresh_recall_index(root, backfill_hebbian=allow_auto_backfill)
     else:
         needs_migration = False
         with recall_index_lock(root):
@@ -8437,7 +8796,7 @@ def query_recall(
                 finally:
                     chk_conn.close()
         if needs_migration:
-            build_or_refresh_recall_index(root, force=True)
+            build_or_refresh_recall_index(root, force=True, backfill_hebbian=allow_auto_backfill)
 
     # Auto-route through per-scope isolated SqliteRecallShardProvider whenever
     # non-binary scopes exist (e.g. repo_private + local_private, mount:a + mount:b)
@@ -10361,7 +10720,7 @@ def reinforce_verified_card_citations(
                     finally:
                         chk_conn.close()
             if needs_pre_refresh:
-                build_or_refresh_recall_index(root, force=False)
+                build_or_refresh_recall_index(root, force=False, backfill_hebbian=False)
         except (OSError, sqlite3.Error, RecallError, ValueError) as exc:
             _LOGGER.debug("Pre-reinforcement incremental recall refresh skipped: %s", exc)
 
@@ -10646,6 +11005,271 @@ def reinforce_verified_card_citations(
                 conn.close()
     except (OSError, sqlite3.Error, RecallError, ValueError) as exc:
         _LOGGER.debug("Verified-citation reinforcement skipped: %s", exc)
+        return empty_res
+
+
+def backfill_verified_card_citations(
+    repo_root: Path | str,
+    *,
+    epic: str | None = None,
+    exclude_private: bool | None = None,
+    viewer: cns_storage.ViewerContext | None = None,
+    scopes: Sequence[str] | str | None = None,
+    is_static_export: bool = False,
+    max_edges_per_card: int = MAX_DIRECT_CITATION_EDGES_PER_RELEASE,
+    now_epoch: float | None = None,
+    refresh: bool = True,
+    shard_provider: Any = None,
+    lattice: cns_storage.ScopeLattice | None = None,
+) -> dict[str, Any]:
+    """Idempotently seed historical Hebbian reinforcement for already-completed (``status: done``) cards.
+
+    For every visible ``done`` card, seeds its explicit verified structural citations
+    (``VERIFIED_CITATION_RELATIONS``) once at ``hits = 1.0`` using the card's actual
+    ``updated_epoch`` completion timestamp (clamped ``<= now_epoch``) so older epics
+    decay truthfully on the 90-day half-life while recent epics glow warmer. Existing
+    live reinforcements are never overwritten or double-counted (``INSERT OR IGNORE``).
+    """
+    eff_viewer = resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=exclude_private,
+        is_static_export=bool(is_static_export),
+        requested_scopes=scopes,
+        default_exclude_private=False,
+    )
+    eff_static = eff_viewer.is_static_export
+    eff_exclude_private = eff_static or eff_viewer.visible.issubset({cns_storage.SCOPE_PUBLIC})
+    eff_lattice = lattice if lattice is not None else cns_storage.DEFAULT_SCOPE_LATTICE
+    eff_now = time.time() if now_epoch is None else float(now_epoch)
+    eff_cap = max(0, int(max_edges_per_card))
+    empty_res: dict[str, Any] = {
+        "ok": True,
+        "done_cards_scanned": 0,
+        "public_edges_seeded": 0,
+        "private_edges_seeded": 0,
+        "sharded_edges_seeded": 0,
+        "edges_skipped_existing": 0,
+        "total_edges_seeded": 0,
+    }
+    if eff_static or not eff_viewer.visible or eff_cap <= 0:
+        return empty_res
+
+    # Explicit sharded backfill when caller provides a shard_provider directly
+    if shard_provider is not None:
+        shards_mod = _load_recall_shards_module()
+        visible_unlocked = shards_mod._visible_unlocked_shards(shard_provider, eff_viewer)
+        if not visible_unlocked:
+            return empty_res
+        ep_filters: set[str] = set()
+        if epic is not None and str(epic).strip():
+            ep_filters.add(str(epic).strip())
+            try:
+                disp_e = str(cns_config.epic_display_name(Path(str(epic).strip())) or "").strip()
+                if disp_e:
+                    ep_filters.add(disp_e)
+            except Exception:  # noqa: BLE001
+                pass
+        done_by_shard: list[tuple[str, str, float]] = []
+        for sc in visible_unlocked:
+            sconn = shard_provider.open_shard(sc)
+            rows = sconn.execute(
+                "SELECT doc_id, epic_id, updated_epoch FROM docs "
+                "WHERE kind IN ('card', 'ledger') AND status = 'done' ORDER BY doc_id ASC"
+            ).fetchall()
+            for r in rows:
+                if ep_filters and str(r["epic_id"] or "") not in ep_filters:
+                    continue
+                raw_up = float(r["updated_epoch"] or 0.0)
+                c_ep = min(raw_up, eff_now) if raw_up > 0.0 else eff_now
+                done_by_shard.append((sc, str(r["doc_id"]), c_ep))
+        sharded_seeded = 0
+        sharded_skipped = 0
+        for sc, did, c_ep in done_by_shard:
+            sres = shards_mod.reinforce_sharded_verified_citations(
+                shard_provider,
+                eff_viewer,
+                source_doc_ids=[did],
+                allowed_relations=VERIFIED_CITATION_RELATIONS,
+                caller_scope=sc,
+                max_edges=eff_cap,
+                cooldown_seconds=1e12,
+                now_epoch=c_ep,
+                lattice=eff_lattice,
+                cap_includes_existing=True,
+            )
+            sharded_seeded += int(sres.get("hebbian_edges_reinforced") or 0)
+            sharded_skipped += int(sres.get("edges_skipped_existing") or 0)
+        return {
+            "ok": True,
+            "done_cards_scanned": len(done_by_shard),
+            "public_edges_seeded": 0,
+            "private_edges_seeded": 0,
+            "sharded_edges_seeded": sharded_seeded,
+            "edges_skipped_existing": sharded_skipped,
+            "total_edges_seeded": sharded_seeded,
+        }
+
+    try:
+        root = _resolve_repo_root(repo_root)
+    except (OSError, RecallError, ValueError):
+        return empty_res
+
+    # Load live privacy & scope guards strictly OUTSIDE recall_index_lock (zero nested locks).
+    live_sidecar_map, live_sidecar_ok, live_reg, live_mounts_ok, _ = (
+        _load_live_card_index_scope_guards(root)
+    )
+    if not live_sidecar_ok or not live_mounts_ok:
+        return empty_res
+    allow_disk_c, mode_c, eff_reg = _resolve_repo_shard_disk_policy(root, registry=live_reg)
+    if eff_reg is None:
+        return empty_res
+    repo_scope_floor = _effective_default_repo_scope_floor(eff_reg)
+    has_non_default_mounts = bool(
+        [m for m in eff_reg.list_mounts() if m != cns_storage.DEFAULT_MOUNT]
+    )
+
+    if refresh:
+        try:
+            build_or_refresh_recall_index(root, force=False, backfill_hebbian=False)
+        except (OSError, sqlite3.Error, RecallError, ValueError) as exc:
+            _LOGGER.debug("Skipping recall refresh prior to Hebbian backfill: %s", exc)
+
+    db_path = recall_index_path(root)
+    if not db_path.is_file():
+        return empty_res
+
+    is_doc_live_private = _build_live_privacy_checker(root)
+    try:
+        with recall_index_lock(root):
+            conn = _open_recall_db(root, create=False, init_schema=False)
+            if conn is None:
+                return empty_res
+            try:
+                if not _is_sqlite_writable(conn):
+                    return empty_res
+                db_doc_scopes = (
+                    _collect_distinct_table_scopes(conn, "docs")
+                    if "docs" in _get_existing_tables(conn)
+                    else set()
+                )
+                use_auto_shards = (
+                    has_non_default_mounts
+                    or bool(repo_scope_floor)
+                    or _scopes_require_shard_isolation(db_doc_scopes, eff_viewer)
+                )
+                res_counts = {
+                    "done_cards_scanned": 0,
+                    "public_edges_seeded": 0,
+                    "private_edges_seeded": 0,
+                    "edges_skipped_existing": 0,
+                    "total_edges_seeded": 0,
+                }
+                if not use_auto_shards:
+                    res_counts = _seed_historical_verified_citations_in_conn(
+                        conn,
+                        is_doc_live_private=is_doc_live_private,
+                        live_sidecar_map=live_sidecar_map,
+                        repo_scope_floor=repo_scope_floor,
+                        eff_lattice=eff_lattice,
+                        eff_viewer=eff_viewer,
+                        eff_exclude_private=eff_exclude_private,
+                        epic=epic,
+                        max_edges_per_card=eff_cap,
+                        now_epoch=eff_now,
+                    )
+                    if (
+                        not eff_exclude_private
+                        and epic is None
+                        and eff_viewer.can_see(cns_storage.SCOPE_PUBLIC)
+                        and eff_viewer.can_see(cns_storage.SCOPE_LOCAL_PRIVATE)
+                        and eff_cap >= MAX_DIRECT_CITATION_EDGES_PER_RELEASE
+                        and res_counts.get("completed")
+                    ):
+                        conn.execute(
+                            "INSERT OR REPLACE INTO recall_meta(key, value) VALUES (?, ?)",
+                            ("hebbian_backfill_v", HEBBIAN_BACKFILL_MARKER),
+                        )
+                    conn.commit()
+                sharded_seeded = 0
+                sharded_skipped = 0
+                sharded_cards = 0
+                if use_auto_shards:
+                    auto_provider = open_recall_shard_provider(
+                        root,
+                        allow_plaintext_disk_index=allow_disk_c,
+                        default_mode=mode_c,
+                        unlocked_scopes=sorted(eff_viewer.visible),
+                    )
+                    try:
+                        _sync_visible_doc_scopes_to_shard_provider(
+                            conn,
+                            auto_provider,
+                            sorted(eff_viewer.visible),
+                            lattice=eff_lattice,
+                            sidecar_map=live_sidecar_map,
+                            sidecar_ok=live_sidecar_ok,
+                            scope_floor=repo_scope_floor,
+                            repo_root=root,
+                            mount_registry=eff_reg,
+                        )
+                        shards_mod = _load_recall_shards_module()
+                        vis_un = shards_mod._visible_unlocked_shards(auto_provider, eff_viewer)
+                        ep_filters_s: set[str] = set()
+                        if epic is not None and str(epic).strip():
+                            ep_filters_s.add(str(epic).strip())
+                            try:
+                                de = str(cns_config.epic_display_name(Path(str(epic).strip())) or "").strip()
+                                if de:
+                                    ep_filters_s.add(de)
+                            except Exception:  # noqa: BLE001
+                                pass
+                        for sc in vis_un:
+                            sconn = auto_provider.open_shard(sc)
+                            for r in sconn.execute(
+                                "SELECT doc_id, epic_id, updated_epoch FROM docs "
+                                "WHERE kind IN ('card', 'ledger') AND status = 'done' ORDER BY doc_id ASC"
+                            ).fetchall():
+                                if ep_filters_s and str(r["epic_id"] or "") not in ep_filters_s:
+                                    continue
+                                sharded_cards += 1
+                                raw_up = float(r["updated_epoch"] or 0.0)
+                                c_ep = min(raw_up, eff_now) if raw_up > 0.0 else eff_now
+                                sres = shards_mod.reinforce_sharded_verified_citations(
+                                    auto_provider,
+                                    eff_viewer,
+                                    source_doc_ids=[str(r["doc_id"])],
+                                    allowed_relations=VERIFIED_CITATION_RELATIONS,
+                                    caller_scope=sc,
+                                    max_edges=eff_cap,
+                                    cooldown_seconds=1e12,
+                                    now_epoch=c_ep,
+                                    lattice=eff_lattice,
+                                    cap_includes_existing=True,
+                                )
+                                sharded_seeded += int(sres.get("hebbian_edges_reinforced") or 0)
+                                sharded_skipped += int(sres.get("edges_skipped_existing") or 0)
+                    finally:
+                        auto_provider.close_all()
+                return {
+                    "ok": True,
+                    "done_cards_scanned": sharded_cards if use_auto_shards else res_counts["done_cards_scanned"],
+                    "public_edges_seeded": res_counts["public_edges_seeded"],
+                    "private_edges_seeded": res_counts["private_edges_seeded"],
+                    "sharded_edges_seeded": sharded_seeded,
+                    "edges_skipped_existing": sharded_skipped if use_auto_shards else res_counts["edges_skipped_existing"],
+                    "total_edges_seeded": res_counts["total_edges_seeded"] + sharded_seeded,
+                }
+            except sqlite3.OperationalError as exc:
+                _LOGGER.warning("Hebbian historical backfill skipped on read-only recall DB: %s", exc)
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+                return empty_res
+            finally:
+                conn.close()
+    except (OSError, sqlite3.Error, RecallError, ValueError) as exc:
+        _LOGGER.debug("Hebbian historical backfill skipped: %s", exc)
         return empty_res
 
 
@@ -14115,8 +14739,10 @@ def export_recall_graph(
 ) -> dict[str, Any]:
     """Export the privacy-partitioned Hebbian GraphRAG network (nodes, weighted edges, and decayed boosts).
 
-    Strictly read-only with respect to Hebbian reinforcement tables: inspecting or visualizing
-    the graph NEVER mutates ``edge_reinforcement_*`` or ``recall_recent_exposures_*``.
+    Never reinforces traversed edges or records query exposures (``recall_recent_exposures_*``).
+    When ``refresh=True`` for a full local viewer (not ``exclude_private`` or ``is_static_export``),
+    the underlying index refresh may perform the one-time idempotent historical backfill of
+    already-completed cards' verified citations.
     """
     eff_viewer = resolve_viewer_context(
         viewer=viewer,
@@ -14197,7 +14823,11 @@ def export_recall_graph(
                     chk_conn.close()
     if refresh or db_missing_or_needs_mig:
         try:
-            build_or_refresh_recall_index(root, force=bool(db_missing_or_needs_mig and not refresh))
+            build_or_refresh_recall_index(
+                root,
+                force=bool(db_missing_or_needs_mig and not refresh),
+                backfill_hebbian=bool(not eff_exclude_private and not eff_static),
+            )
         except (RecallError, OSError, sqlite3.OperationalError) as exc:
             _LOGGER.warning("Skipping recall index refresh for graph export: %s", exc)
 
@@ -14462,6 +15092,7 @@ __all__ = [
     "DEFAULT_PPR_ALPHA",
     "DEFAULT_PPR_MAX_ITERS",
     "DEFAULT_RRF_K",
+    "HEBBIAN_BACKFILL_MARKER",
     "HEBBIAN_REINFORCEMENT_DECISIONS",
     "HEBBIAN_SIGNAL_DECISIONS",
     "HEBBIAN_SIGNAL_KINDS",
@@ -14479,6 +15110,7 @@ __all__ = [
     "RecallSecurityError",
     "SCHEMA_VERSION",
     "VERIFIED_CITATION_RELATIONS",
+    "backfill_verified_card_citations",
     "build_or_refresh_recall_index",
     "compute_hebbian_edge_boost",
     "confirm_hebbian_followup",

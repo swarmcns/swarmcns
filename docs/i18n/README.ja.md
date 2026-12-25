@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 6d62e9992990a003bb66d4c4734e65ce500d45f56af09bdb6a7f9923df4292dc -->
+<!-- cns-i18n-source-sha256: 8230937616168b8a5ccc13299ab58188ce59172c6f0281c9d2722d8f83742e93 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI コーディングエージェントの中枢神経系](../../docs/images/swarmcns-cover.png)
 
@@ -106,8 +106,9 @@ pip install swarmcns
 # 2. Git リポジトリを初期化（安全・可逆。デフォルト --profile light、--profile full も指定可）
 cns init --repo .
 
-# 3. 作業カードを作成・確保し、実テストで検証してリリース
-cns new S1-01 --epic specs/EPIC_001_APP --title "Implement auth"
+# 3. エピックを作成し、作業カードを作成・確保・実テスト検証してリリース
+cns init-epic --epic specs/EPIC_001_APP --id EPIC_001_APP --title "Core App"
+cns new S1-01 --epic specs/EPIC_001_APP --stage S1 --title "Implement auth"
 cns claim S1-01 --agent agent-1 --epic specs/EPIC_001_APP --owns-paths src/auth.py
 cns verify S1-01 --epic specs/EPIC_001_APP -- pytest -q
 cns release S1-01 --agent agent-1 --status done --note "Verified tests" --epic specs/EPIC_001_APP
@@ -155,11 +156,14 @@ cns ui
 
 ---
 
-## `v2.7.5` の新機能
+## `v2.7.6` の新機能
 
-- **`cns release --status done` 時の直接ヘッブ引用強化＆オプトイン `cns claim --recall`:** カード完了時に検証済みの構造引用（`decisions`・`spec`・`depends_on`・`supports`・`governs`・`supersedes`）を直接強化し、事前の 15 分以内 `cns recall` がなくても日常の開発フローでヘッブ GraphRAG 記憶経路が自然に育ちます（`owns_paths` ノイズは除外、`PRIV-06` スコープ隔離とエコーチェンバー防止上限を厳格維持）。また、`cns claim --recall`（`recall.on_claim: true` または MCP `cns_claim(recall=True)`）でオプトインの関連メモリ表示に対応しました（[リコールハンドブック](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#275--2026-12-25`](../../CHANGELOG.md#275--2026-12-25)）。
+- **自動ワンタイム履歴ヘッブバックフィル＆ `cns recall --backfill-hebbian`:** 既存リポジトリをアップグレードすると、次回のインデックス更新またはダッシュボード更新時に、過去に完了済みの全エピック（`status: done`）の検証済み構造引用経路（`decisions`・`spec`・`depends_on`・`supports`・`governs`・`supersedes`）を自動で 1 回だけ冪等にシードします。各カードの実際の完了日時を使用するため 90 日半減期で正確に減衰し、`PRIV-06`・マルチスコープ隔離と重複防止を維持します（[リコールハンドブック](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#276--2026-12-25`](../../CHANGELOG.md#276--2026-12-25)）。
+- **クイックスタート修正＆ `cns new` の `--stage` 自動推定:** 60 秒クイックスタートに `cns init-epic` と明示的な `--stage S1` を追加し、`cns new` がハイフン付きカード ID（例: `S1-01` → `S1`）から `--stage` を自動推定するよう改善しました。
 
 ### 最近のリリース
+
+- **`cns release --status done` 時の直接ヘッブ引用強化＆オプトイン `cns claim --recall`（`v2.7.5`）:** カード完了時に検証済みの構造引用を直接強化（事前の 15 分以内 `cns recall` 不要、`owns_paths` 除外、`PRIV-06` 隔離・エコーチェンバー防止上限維持）、さらに `cns claim --recall`（`recall.on_claim: true` / MCP `cns_claim(recall=True)`）で関連メモリ表示に対応（[リコールハンドブック](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#275--2026-12-25`](../../CHANGELOG.md#275--2026-12-25)）。
 
 - **ダッシュボードにインタラクティブなヘッブ記憶グラフを追加（`v2.7.4`）:** **Graphs → ヘッブ記憶グラフ**でローカル GraphRAG 記憶ネットワークを可視化。ライブのヘッブ強化熱量（90日半減期、`1.0× コールド` → `2.0× 髄鞘化`）、実効重み線幅、**意味リンク + ホット** / **ホット経路のみ** / **全体 + コード重複**レンズ、非破壊リコールクエリ強調、来歴リング、14言語 RTL に完全対応しています（[ダッシュボードツアー](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#274--2026-12-25`](../../CHANGELOG.md#274--2026-12-25)）。
 
@@ -229,7 +233,7 @@ cns upstream status
 
 SwarmCNS は Cursor、Claude Code、Codex、Antigravity をまたいで約 **1,500 万行のエージェントコード**を書いてきた実践から生まれ、やがて SwarmCNS 自身を使って自らのコードベース上のマルチ IDE メタスウォームを協調させるまでに育ちました。**Nova Spivack** が作成・保守し、以下のツール群が協働して構築しました：
 
-1. **Antigravity** — SwarmCNS `v0.1` から `v2.7.5` にかけての主要ビルダーおよびマルチエージェント・メタスウォームオーケストレーター。Git ネイティブコア CLI、MCP サーバー、ローカルダッシュボード、オプションモジュール、形式検証スイートを牽引。
+1. **Antigravity** — SwarmCNS `v0.1` から `v2.7.6` にかけての主要ビルダーおよびマルチエージェント・メタスウォームオーケストレーター。Git ネイティブコア CLI、MCP サーバー、ローカルダッシュボード、オプションモジュール、形式検証スイートを牽引。
 2. **Claude Code** — クロス IDE 共同開発、任意の Theory & Reasoning モジュール貢献、マルチセッション検証。
 3. **Codex** — クロス IDE 協調テスト、CLI の洗練、コードレビュー。
 4. **Grok Build（旧 Cursor）** — クロス IDE 協調テスト、ワークスペース統合、UI 反復改善。
