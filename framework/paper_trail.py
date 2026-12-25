@@ -19,8 +19,22 @@ import claim_store
 
 import cns_config
 DEFAULT = None
-REPO = cns_config.load_config().get('repo_id', 'example-project')
-AUTHORITY = cns_config.load_config().get('approval_authority', 'Project Owner')
+
+
+def _repo_id() -> str:
+    return cns_config.load_config().get('repo_id', 'example-project')
+
+
+def _authority() -> str:
+    return cns_config.load_config().get('approval_authority', 'Project Owner')
+
+
+def __getattr__(name: str) -> str:
+    if name == 'REPO':
+        return _repo_id()
+    if name == 'AUTHORITY':
+        return _authority()
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
 def canonical(x): return json.dumps(x, ensure_ascii=False, sort_keys=True, indent=2).encode() + b'\n'
 def digest(x): return hashlib.sha256(x).hexdigest()
@@ -44,7 +58,7 @@ def binding_problems(bindings): return sorted({p for b in bindings for p in chec
 def receipt_shape(r):
     return isinstance(r, dict) and bool(r.get('by')) and bool(r.get('decision')) and bool(r.get('evidence')) and all(isinstance(b, dict) and b.get('path') and re.fullmatch('[0-9a-f]{64}', b.get('sha256') or '') for b in r['evidence'])
 def receipt_ok(r): return receipt_shape(r) and not binding_problems(r['evidence'])
-def approval_ok(r): return receipt_ok(r) and r.get('authorized_by') == AUTHORITY and bool(r.get('scope'))
+def approval_ok(r): return receipt_ok(r) and r.get('authorized_by') == _authority() and bool(r.get('scope'))
 
 def subject_hash(subject): return digest(canonical(subject))
 def attested(receipt, subject, purpose):
@@ -95,15 +109,17 @@ def resolve(data, value):
 def errors(data):
     out = []
     try:
-        assert data['schema'] == 1 and data['repository'] == REPO
-        assert data['finding_sources'].get(REPO), 'Explicit finding source namespace required'
+        repo = _repo_id()
+        authority = _authority()
+        assert data['schema'] == 1 and data['repository'] == repo
+        assert data['finding_sources'].get(repo), 'Explicit finding source namespace required'
         papers = {p['id']:p for p in data['papers']}; actions = {a['id']:a for a in data['actions']}
         assert len(papers)==len(data['papers']) and len(actions)==len(data['actions']), 'Duplicate IDs'
         aliases = [x.casefold() for p in papers.values() for x in p['aliases']]
         assert len(aliases)==len(set(aliases)), 'Ambiguous aliases'
         assert len({p['card'] for p in papers.values()})==len(papers)
         for p in papers.values():
-            assert p['id'].startswith(REPO+'/') and p['sources'] and p['kind'] and p['owner']
+            assert p['id'].startswith(repo+'/') and p['sources'] and p['kind'] and p['owner']
             assert p['card'] in p['aliases']
             for k in ('coverage','reconciliation'):
                 assert p[k]['status'] in ('unknown','partial','reviewed')
@@ -125,14 +141,14 @@ def errors(data):
                 assert m['paper'] in papers and m['instruction'] and m['locator'] and m['owner']
                 assert m['status'] in ('pending','approved','applied','verified','not-needed')
                 if m['status']!='pending':
-                    assert receipt_shape(m.get('approval')) and m['approval'].get('authorized_by')==AUTHORITY and m['approval'].get('scope') and m['approval'].get('purpose')=='manuscript-instruction' and m['approval'].get('subject_sha256')==subject_hash(instruction_subject(m)), 'Missing or wrong-subject manuscript approval'
+                    assert receipt_shape(m.get('approval')) and m['approval'].get('authorized_by')==authority and m['approval'].get('scope') and m['approval'].get('purpose')=='manuscript-instruction' and m['approval'].get('subject_sha256')==subject_hash(instruction_subject(m)), 'Missing or wrong-subject manuscript approval'
                 if m['status'] in ('applied','verified'): assert m.get('application') and m['application']['by'] and m['application']['before'] and m['application']['after']
                 if m['status'] in ('verified','not-needed'):
                     assert receipt_shape(m.get('verification')) and m['verification'].get('purpose')=='manuscript-verification' and m['verification'].get('subject_sha256')==subject_hash(verification_subject(m)), 'Missing or wrong-subject manuscript verification'
                     if m['status']=='verified': assert m['verification']['by'] != m['application']['by'], 'Independent manuscript reviewer required'
                 pub=m['publication']; assert pub['status'] in ('held','pending','published','not-needed') and pub['owner']
                 if pub['status'] in ('published','not-needed'):
-                    assert receipt_shape(pub.get('receipt')) and pub['receipt'].get('authorized_by')==AUTHORITY and pub['receipt'].get('scope') and pub['receipt'].get('purpose')=='publication' and pub['receipt'].get('subject_sha256')==subject_hash(publication_subject(m)), 'Publication needs distinct subject-bound authorization receipt'
+                    assert receipt_shape(pub.get('receipt')) and pub['receipt'].get('authorized_by')==authority and pub['receipt'].get('scope') and pub['receipt'].get('purpose')=='publication' and pub['receipt'].get('subject_sha256')==subject_hash(publication_subject(m)), 'Publication needs distinct subject-bound authorization receipt'
                     if pub['status']=='published':
                         assert m['status']=='verified' and pub.get('version') and pub.get('identifier') and pub.get('final_sources') and pub.get('surfaces'), 'Missing publication identity/artifacts/surfaces'
                         assert receipt_shape(pub.get('correspondence')), 'Missing source/publication correspondence review'
@@ -417,13 +433,14 @@ def context(epic,data):
     return results
 
 def registration_problems(epic,data):
+    repo = _repo_id()
     papers={p['id']:p for p in data['papers']}; out=[]
     claims=claim_store.read_registry(root(epic))['claims']
     for c in claims:
-        receivers={m['paper'] for a in data['actions'] if any(f['repository']==REPO and f['id']==c['id'] and Path(f['epic']).resolve()==root(epic) for f in a['findings']) for m in a['manuscripts']}
+        receivers={m['paper'] for a in data['actions'] if any(f['repository']==repo and f['id']==c['id'] and Path(f['epic']).resolve()==root(epic) for f in a['findings']) for m in a['manuscripts']}
         expected=set(c.get('papers',[]))|{o[4:] for o in c.get('owners',[]) if o.startswith('PAP-')}
         for short in expected:
-            pid=REPO+'/'+short
+            pid=repo+'/'+short
             if pid not in papers or pid not in receivers: out.append(f'UNREGISTERED_RECEIVER: {c["id"]} -> {pid}')
     return out
 

@@ -24,6 +24,7 @@ import re
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -163,52 +164,131 @@ def _is_repo_initialized(root: Path) -> bool:
     return False
 
 
+def _is_safe_ref_segment(seg: str) -> bool:
+    return bool(seg) and "/" not in seg and ".." not in seg and not seg.startswith(".") and not any(ch.isspace() for ch in seg)
+
+
 def _read_remote_board_memory_only(
     root: Path,
     *,
     remote: str,
     timeout_seconds: float,
 ) -> dict[str, Any]:
-    """Fetch remote board ref into Git object db only (zero worktree writes) and decode in memory."""
-    tracking_ref = "refs/cns/_join_ro_board"
+    """Fetch remote board/user/control refs into Git object db only (zero worktree writes) and decode in memory."""
     fetched = False
     offline = False
     error = ""
     sessions: dict[str, dict[str, Any]] = {}
     messages: list[dict[str, Any]] = []
+    seen_msg_ids: set[str] = set()
     reservations: dict[str, dict[str, Any]] = {}
-    for cand_ref in (cns_board.CANONICAL_GIT_BOARD_REF, cns_board.DEFAULT_GIT_BOARD_REF):
+    ref_now = datetime.now(timezone.utc)
+
+    try:
+        ls_ok, ls_oids, ls_err = cns_board._ls_remote_board_refs(root, remote, timeout=timeout_seconds)
+    except subprocess.TimeoutExpired:
+        return {
+            "fetched": False,
+            "offline": True,
+            "read_only": True,
+            "error": f"git ls-remote {remote} timed out after {timeout_seconds}s",
+            "sessions": sessions,
+            "messages": messages,
+            "reservations": reservations,
+        }
+
+    if not ls_ok:
+        err_txt = str(ls_err or "").strip()
+        if any(tok in err_txt.lower() for tok in ("could not resolve", "connection refused", "network is unreachable", "timed out")):
+            offline = True
+        error = cns_remote_leases._sanitize_error_urls(err_txt)
+        return {
+            "fetched": False,
+            "offline": offline,
+            "read_only": True,
+            "error": error,
+            "sessions": sessions,
+            "messages": messages,
+            "reservations": reservations,
+        }
+
+    fetch_specs: list[str] = []
+    tracking_refs: list[str] = []
+    for rname in sorted(ls_oids.keys()):
+        t_ref: str | None = None
+        if rname == cns_board.CANONICAL_GIT_BOARD_REF:
+            t_ref = "refs/cns/_cache/join_ro_board"
+        elif rname == cns_board.DEFAULT_GIT_BOARD_REF:
+            t_ref = "refs/eos/_cache/join_ro_board"
+        elif rname == cns_board.CANONICAL_CONTROL_GIT_REF:
+            t_ref = "refs/cns/_cache/join_ro_control"
+        elif rname == cns_board.CONTROL_GIT_REF:
+            t_ref = "refs/eos/_cache/join_ro_control"
+        elif rname.startswith(cns_board.CANONICAL_USER_REFS_PREFIX):
+            handle = rname[len(cns_board.CANONICAL_USER_REFS_PREFIX):]
+            if _is_safe_ref_segment(handle):
+                t_ref = f"refs/cns/_cache/join_ro_users/{handle}"
+        elif rname.startswith(cns_board.USER_REFS_PREFIX):
+            handle = rname[len(cns_board.USER_REFS_PREFIX):]
+            if _is_safe_ref_segment(handle):
+                t_ref = f"refs/eos/_cache/join_ro_users/{handle}"
+        if t_ref is not None:
+            fetch_specs.append(f"+{rname}:{t_ref}")
+            tracking_refs.append(t_ref)
+
+    if fetch_specs:
         try:
             proc = _git_safe_cmd(
                 root,
-                ["fetch", "--no-tags", "--force", remote, f"{cand_ref}:{tracking_ref}"],
+                ["fetch", "--no-tags", "--force", remote, *fetch_specs],
                 timeout=timeout_seconds,
             )
         except subprocess.TimeoutExpired:
             offline = True
-            error = f"git fetch {remote} {cand_ref} timed out after {timeout_seconds}s"
-            break
-        if proc.returncode == 0:
-            fetched = True
-            rs, rm_list, rr, _rc = cns_board._read_git_ref_board(root, tracking_ref)
-            for sk, sv in rs.items():
-                item = dict(sv)
-                item["remote_ingested"] = True
-                sessions[sk] = item
-            for rm in rm_list:
-                item = dict(rm)
-                item["remote_ingested"] = True
-                messages.append(item)
-            for rk, rv in rr.items():
-                item = dict(rv)
-                item["remote_ingested"] = True
-                reservations[rk] = item
-            break
-        err_txt = (proc.stderr or proc.stdout or "").strip()
-        if any(tok in err_txt.lower() for tok in ("could not resolve", "connection refused", "network is unreachable", "timed out")):
-            offline = True
-            error = cns_remote_leases._sanitize_error_urls(err_txt)
-            break
+            error = f"git fetch {remote} timed out after {timeout_seconds}s"
+        else:
+            if proc.returncode == 0:
+                fetched = True
+                for t_ref in tracking_refs:
+                    rs, rm_list, rr, _rc = cns_board._read_git_ref_board(root, t_ref)
+                    for sk, sv in rs.items():
+                        if not isinstance(sv, dict):
+                            continue
+                        san_s = cns_board._sanitize_remote_presence(sv, ref_now)
+                        cur_s = sessions.get(sk)
+                        cur_dt = cns_board._parse_iso(str(cur_s.get("last_seen") or "")) if cur_s is not None else None
+                        new_dt = cns_board._parse_iso(str(san_s.get("last_seen") or ""))
+                        if cur_s is None or (new_dt is not None and (cur_dt is None or new_dt > cur_dt)):
+                            sessions[sk] = san_s
+                    for rm in rm_list:
+                        if not isinstance(rm, dict):
+                            continue
+                        mid = str(rm.get("id") or "")
+                        if mid and mid in seen_msg_ids:
+                            continue
+                        san_m = cns_board._sanitize_remote_message(
+                            cns_board._strip_remote_trust_keys(rm),
+                            ref_now,
+                            sig_verified=False,
+                            leader_verified=False,
+                        )
+                        if mid:
+                            seen_msg_ids.add(mid)
+                        messages.append(san_m)
+                    for rk, rv in rr.items():
+                        if not isinstance(rv, dict):
+                            continue
+                        san_r = cns_board._sanitize_remote_reservation(rv, ref_now)
+                        if rk not in reservations:
+                            reservations[rk] = san_r
+            else:
+                err_txt = (proc.stderr or proc.stdout or "").strip()
+                if any(tok in err_txt.lower() for tok in ("could not resolve", "connection refused", "network is unreachable", "timed out")):
+                    offline = True
+                error = cns_remote_leases._sanitize_error_urls(err_txt)
+    else:
+        fetched = True
+
     return {
         "fetched": fetched,
         "offline": offline,
@@ -510,7 +590,7 @@ def run_cns_join(
             f"staying strictly read-only with zero worktree writes (external cache: {ext_cache_dir})."
         )
     for sw in leases_result.get("clock_skew_warnings") or []:
-        warnings.append(f"Clock skew warning on {sw.get('ref')}: {sw.get('reason')}")
+        warnings.append(f"Clock skew warning on {sw.get('ref')}: {sw.get('message') or sw.get('reason')}")
 
     # Determine PRIV-06 gate for presence push
     priv_posture = cns_privacy.load_privacy_policy(root).get("repo_posture", "private_may_publish")

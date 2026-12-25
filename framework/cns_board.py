@@ -10048,6 +10048,8 @@ def _sync_per_user_refs(
                     offline = True
                     ro_error = ls_err
                     break
+                if not read_only_fallback:
+                    raise RuntimeError(f"git ls-remote {remote} failed: {ls_err}")
             else:
                 fetch_specs: list[str] = []
                 for rname, oid in sorted(ls_oids.items()):
@@ -10831,7 +10833,7 @@ def sync_git_ref(
         bool(verify_signatures) and _has_allowed_signers(allowed_signers_path)
     )
 
-    remote_tracking = "refs/cns/_remote_board" if eff_ns == "cns" else "refs/eos/_remote_board"
+    remote_tracking = "refs/cns/_remote/board" if eff_ns == "cns" else "refs/eos/_remote/board"
     fetched = False
     pushed = False
     read_only = False
