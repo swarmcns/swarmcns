@@ -123,6 +123,28 @@ VISIBILITY_GATE_DECISIONS: tuple[str, ...] = (
     "deny_posture_requires_private",
 )
 
+REF_SYNC_OPS: tuple[str, ...] = (
+    "pull",
+    "push_lease",
+    "push_board",
+)
+
+REF_SYNC_SCOPES: tuple[str, ...] = (
+    "public",
+    "repo_private",
+    "local_private",
+)
+
+REF_SYNC_DECISIONS: tuple[str, ...] = (
+    "allow_pull",
+    "allow_push_lease",
+    "allow_push_board",
+    "skip_local_only_private",
+    "degrade_read_only_local",
+    "deny_unverified_repo",
+    "deny_secret_or_priv06",
+)
+
 _LOCAL_PRIVATE_ONLY_CATEGORIES: frozenset[str] = frozenset(
     {
         "personal-phi",
@@ -376,6 +398,46 @@ def evaluate_visibility_exception_gate(
     if target_surface == "public_export":
         return "allow_public_export"
     return "allow_public_tracked"
+
+
+def evaluate_ref_sync_privacy_gate(
+    op: str,
+    repo_security_ok: bool,
+    scope: str,
+    posture_allows_repo_private: bool,
+    has_secret_or_priv06: bool,
+    remote_push_writable: bool,
+) -> str:
+    """Pure 144-state finite decision gate for ``refs/cns/*`` pull/push privacy & fork safety.
+
+    Deterministic 144-state truth table (3 x 2 x 3 x 2 x 2 x 2 -> 7 outcomes),
+    exported directly to Lean 4 in ``CnsFormal/RefSyncPrivacyGateMatrix.lean``.
+
+    Precedence (fail-closed):
+      1. ``not repo_security_ok`` -> ``"deny_unverified_repo"`` (before spawning network Git).
+      2. ``op == "pull"`` -> ``"allow_pull"`` (even on read-only fork remotes).
+      3. ``scope == "local_private"`` or (``scope == "repo_private"`` and not
+         ``posture_allows_repo_private``) -> ``"skip_local_only_private"`` (PRIV-06).
+      4. ``has_secret_or_priv06`` -> ``"deny_secret_or_priv06"`` (PRIV-06 / PRIV-08).
+      5. ``not remote_push_writable`` -> ``"degrade_read_only_local"`` (fork safety).
+      6. ``"allow_push_lease"`` / ``"allow_push_board"``.
+    """
+    if op not in REF_SYNC_OPS:
+        raise ValueError(f"Invalid ref sync op: {op!r}")
+    if scope not in REF_SYNC_SCOPES:
+        raise ValueError(f"Invalid ref sync scope: {scope!r}")
+
+    if not bool(repo_security_ok):
+        return "deny_unverified_repo"
+    if op == "pull":
+        return "allow_pull"
+    if scope == "local_private" or (scope == "repo_private" and not bool(posture_allows_repo_private)):
+        return "skip_local_only_private"
+    if bool(has_secret_or_priv06):
+        return "deny_secret_or_priv06"
+    if not bool(remote_push_writable):
+        return "degrade_read_only_local"
+    return "allow_push_lease" if op == "push_lease" else "allow_push_board"
 
 
 def normalize_visibility(val: Any) -> str:
@@ -4012,6 +4074,15 @@ _BLOB_SCAN_BATCH_BYTES = 64 * 1024 * 1024
 _GIT_BLOB_TIMEOUT_S = 300
 _GIT_ZERO_SHA_RE = re.compile(r"^0{40,64}$")
 _CARD_BLOB_RE = re.compile(r"(?:^|/)_(?:cns|eos)/work/[^/]+\.md$")
+_CARRIER_JSON_BLOB_RE = re.compile(
+    r"(?:^|/)(?:lease\.json|presence\.json|messages\.jsonl|reservations\.json)$",
+    re.IGNORECASE,
+)
+_CARRIER_REF_PREFIXES: tuple[str, ...] = ("refs/cns/", "refs/eos/")
+_SENSITIVE_CARRIER_REF_RE = re.compile(
+    r"(?:^|/|-|_)(?:crm|private|founder-private|confidential|secret|internal|nda)(?:$|/|-|_)",
+    re.IGNORECASE,
+)
 _PRIVATE_BLOB_PREFIXES: tuple[str, ...] = (
     ".cns-local/",
     ".eos-local/",
@@ -4392,7 +4463,197 @@ def _blob_content_findings(
             details = dict(p6.get("details") or {})
             details.update({"source": source, "blob_sha": sha[:12]})
             out.append({**p6, "details": details})
+    elif _CARRIER_JSON_BLOB_RE.search(rel) and not path_flagged and not synthetic:
+        parsed_records: list[Any] = []
+        has_inbox_leak = "<untrusted_intake_notice" in text.lower()
+        if suffix == ".jsonl":
+            for raw_ln in text.splitlines():
+                s_ln = raw_ln.strip()
+                if not s_ln:
+                    continue
+                try:
+                    rec_obj = json.loads(s_ln)
+                except ValueError:
+                    continue
+                parsed_records.append(rec_obj)
+                if isinstance(rec_obj, dict):
+                    if str(rec_obj.get("channel") or "").strip().lower() == "inbox":
+                        has_inbox_leak = True
+                    p5_hits = _priv05_mapping_hits(rec_obj)
+                    if p5_hits and not skip_priv05:
+                        out.append(
+                            _blob_finding(
+                                "PRIV-05",
+                                "error",
+                                rel,
+                                f"Carrier JSONL blob {rel!r} contains private-department policy or private_email PII ({', '.join(p5_hits)}).",
+                                f"Strip sender PII / private policy fields before syncing {rel!r} to Git refs.",
+                                source,
+                                sha,
+                                {"priv05_hits": p5_hits},
+                            )
+                        )
+        else:
+            try:
+                parsed_doc = json.loads(text)
+                parsed_records.append(parsed_doc)
+                if isinstance(parsed_doc, dict) and str(parsed_doc.get("channel") or "").strip().lower() == "inbox":
+                    has_inbox_leak = True
+            except ValueError:
+                pass
+        if has_inbox_leak:
+            out.append(
+                _blob_finding(
+                    "PRIV-06",
+                    "error",
+                    rel,
+                    f"Carrier ref blob {rel!r} exposes quarantined #1 Inbox / untrusted_intake_notice metadata.",
+                    "Filter channel=='inbox' and <untrusted_intake_notice messages before pushing refs/cns/* snapshots.",
+                    source,
+                    sha,
+                    {"priv06_hits": ["inbox_intake_notice"]},
+                )
+            )
+        for p6 in check_priv06_references(
+            root,
+            card_path=rel,
+            meta={"carrier_payload": parsed_records} if parsed_records else {},
+            body=text,
+            policy=policy,
+            redact_findings=redact_findings,
+        ):
+            details = dict(p6.get("details") or {})
+            details.update({"source": source, "blob_sha": sha[:12]})
+            out.append({**p6, "details": details})
     return out
+
+
+def _scan_carrier_ref_name_findings(
+    ref_name: str,
+    source: str,
+    *,
+    root: Path,
+    policy: dict[str, Any],
+    configured_streams: list[dict[str, Any]],
+    redact_findings: bool,
+) -> list[dict[str, Any]]:
+    """Check a ``refs/cns/*`` or ``refs/eos/*`` ref name for PRIV-08 secrets and PRIV-06 private IDs/slugs."""
+    norm_ref = str(ref_name or "").strip()
+    if not norm_ref.startswith(_CARRIER_REF_PREFIXES):
+        return []
+    out: list[dict[str, Any]] = []
+    disp_ref = private_ref_token(norm_ref) if redact_findings else norm_ref
+
+    secret_hits = cns_secret_patterns.scan_secrets(norm_ref)
+    if secret_hits:
+        sh = secret_hits[0]
+        out.append(
+            {
+                "code": "PRIV-08",
+                "severity": "error",
+                "path": norm_ref if not redact_findings else disp_ref,
+                "reason": (
+                    f"Git carrier ref {disp_ref!r} embeds a raw secret or credential "
+                    f"({sh['label']}; preview {sh['match_preview_redacted']})."
+                ),
+                "remediation": "Delete the carrier ref (`git update-ref -d <ref>`), rotate the exposed credential, and purge remote refs.",
+                "details": {"source": source, "kind": sh["kind"], "decision": "deny_hard_never_commit"},
+            }
+        )
+
+    private_epic_ids, priv_pfx_id_re, _priv_pfx_num_re, priv_exact_id_re = _priv06_epic_scope(
+        root, configured_streams, policy
+    )
+    priv_reasons: list[str] = []
+    for ep_id in sorted(private_epic_ids):
+        if re.search(rf"(?:^|/|-|_){re.escape(ep_id)}(?:$|/|-|_)", norm_ref):
+            priv_reasons.append(f"private epic ID {private_ref_token(ep_id) if redact_findings else repr(ep_id)}")
+    if priv_pfx_id_re is not None:
+        m_pfx = priv_pfx_id_re.search(norm_ref)
+        if m_pfx:
+            tok = m_pfx.group(0)
+            priv_reasons.append(f"private-stream card ID {private_ref_token(tok) if redact_findings else repr(tok)}")
+    if priv_exact_id_re is not None:
+        m_ex = priv_exact_id_re.search(norm_ref)
+        if m_ex:
+            tok = m_ex.group(0)
+            label_ex = f"private-stream card ID {private_ref_token(tok) if redact_findings else repr(tok)}"
+            if label_ex not in priv_reasons:
+                priv_reasons.append(label_ex)
+    low_ref = norm_ref.lower()
+    if any(p in low_ref for p in (".cns-local", ".eos-local", "internal/private", "internal/founder-private")):
+        priv_reasons.append("private storage path")
+    elif _SENSITIVE_CARRIER_REF_RE.search(norm_ref):
+        priv_reasons.append("private/confidential/CRM slug")
+
+    if priv_reasons:
+        out.append(
+            {
+                "code": "PRIV-06",
+                "severity": "error",
+                "path": disp_ref,
+                "reason": f"Git carrier ref {disp_ref!r} exposes private scope metadata ({'; '.join(priv_reasons[:4])}).",
+                "remediation": (
+                    "Never push `refs/cns/*` or `refs/eos/*` refs for `local_private` cards/epics; "
+                    "delete the leaked ref (`git update-ref -d <ref>`)."
+                ),
+                "details": {"source": source, "priv06_hits": priv_reasons, "redacted": redact_findings},
+            }
+        )
+    return out
+
+
+def _has_local_cns_or_eos_refs_fast(root: Path) -> bool:
+    """Zero-subprocess fast check before invoking ``git for-each-ref refs/cns refs/eos``."""
+    cfg_path = _resolve_git_config_path(root)
+    if cfg_path is None:
+        return False
+    git_dir = cfg_path.parent
+    if (git_dir / "refs" / "cns").is_dir() or (git_dir / "refs" / "eos").is_dir():
+        return True
+    if (git_dir / "packed-refs").is_file():
+        return True
+    return False
+
+
+def _collect_local_carrier_refs_and_entries(
+    root: Path,
+) -> tuple[list[tuple[str, str]], list[tuple[str, list[tuple[str, str]]]]]:
+    """Return ``(refs_with_oids, [(source_label, [(blob_sha, tree_rel_path)])])`` for ``refs/cns/*`` & ``refs/eos/*``."""
+    if not _has_local_cns_or_eos_refs_fast(root):
+        return [], []
+    proc = _run_git(
+        root,
+        ["for-each-ref", "--format=%(refname) %(objectname)", "refs/cns", "refs/eos"],
+        timeout=15,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return [], []
+    refs: list[tuple[str, str]] = []
+    tree_sources: list[tuple[str, list[tuple[str, str]]]] = []
+    for line in proc.stdout.decode("utf-8", errors="replace").splitlines():
+        parts = line.strip().split()
+        if len(parts) != 2:
+            continue
+        ref_name, oid = parts
+        refs.append((ref_name, oid))
+        ls_proc = _run_git(root, ["ls-tree", "-r", "-z", oid], timeout=15)
+        if ls_proc.returncode != 0 or not ls_proc.stdout:
+            continue
+        entries: list[tuple[str, str]] = []
+        for raw_rec in ls_proc.stdout.split(b"\x00"):
+            if not raw_rec:
+                continue
+            rec_txt = raw_rec.decode("utf-8", errors="replace")
+            if "\t" not in rec_txt:
+                continue
+            hdr, rel_p = rec_txt.split("\t", 1)
+            hdr_parts = hdr.split()
+            if len(hdr_parts) == 3 and hdr_parts[1] == "blob":
+                entries.append((hdr_parts[2], rel_p.replace("\\", "/")))
+        if entries:
+            tree_sources.append((f"carrier ref {ref_name}", entries))
+    return refs, tree_sources
 
 
 def check_git_blobs(
@@ -4479,6 +4740,25 @@ def check_git_blobs(
 
     with repo_scan_scope():
         streams = _load_all_configured_streams(root)
+        checked_ref_names: set[str] = set()
+        for upd in eff_pushed:
+            if _GIT_ZERO_SHA_RE.match(str(upd.get("local_sha") or "")):
+                continue
+            for ref_key in ("local_ref", "remote_ref"):
+                cand_ref = str(upd.get(ref_key) or "").strip()
+                if cand_ref in checked_ref_names or not cand_ref.startswith(_CARRIER_REF_PREFIXES):
+                    continue
+                checked_ref_names.add(cand_ref)
+                findings.extend(
+                    _scan_carrier_ref_name_findings(
+                        cand_ref,
+                        f"pushed {ref_key}",
+                        root=root,
+                        policy=policy,
+                        configured_streams=streams,
+                        redact_findings=redact,
+                    )
+                )
         private_stream_paths: list[str] = []
         for s in streams:
             if (
@@ -5189,6 +5469,60 @@ def _check_privacy_impl(
                         details={"priv05_hits": ["unignored_private_policies_dir"]},
                     )
 
+        # (c) Scan local refs/cns/* & refs/eos/* carrier ref names and JSON/JSONL blobs for PRIV-06 & PRIV-08
+        carrier_refs, carrier_tree_sources = _collect_local_carrier_refs_and_entries(root)
+        for c_ref_name, _c_oid in carrier_refs:
+            findings.extend(
+                _scan_carrier_ref_name_findings(
+                    c_ref_name,
+                    "local carrier ref",
+                    root=root,
+                    policy=policy,
+                    configured_streams=configured_streams,
+                    redact_findings=bool(redact_findings),
+                )
+            )
+        for c_source, c_entries in carrier_tree_sources:
+            c_paths_by_sha: dict[str, list[str]] = {}
+            for c_sha, c_path in c_entries:
+                c_rel = (c_path or "").lstrip("/")
+                if not c_rel:
+                    continue
+                c_bucket = c_paths_by_sha.setdefault(c_sha, [])
+                if c_rel not in c_bucket:
+                    c_bucket.append(c_rel)
+            c_meta, c_err = _git_blob_sizes(root, list(c_paths_by_sha))
+            if c_err:
+                continue
+            c_readable = [
+                s for s in c_paths_by_sha
+                if c_meta.get(s, ("", 0))[0] == "blob" and c_meta[s][1] <= BLOB_SCAN_MAX_BYTES
+            ]
+            for c_chunk in _blob_read_batches(c_readable, c_meta):
+                c_contents, c_read_err = _git_read_blobs(root, c_chunk)
+                if c_read_err:
+                    continue
+                for c_sha in c_chunk:
+                    raw_c = c_contents.get(c_sha)
+                    if raw_c is None or b"\x00" in raw_c[:8192]:
+                        continue
+                    c_text = raw_c.decode("utf-8-sig", errors="replace")
+                    for c_rel in c_paths_by_sha[c_sha]:
+                        findings.extend(
+                            _blob_content_findings(
+                                c_rel,
+                                c_sha,
+                                c_text,
+                                c_source,
+                                root=root,
+                                policy=policy,
+                                strict=bool(strict),
+                                redact_findings=bool(redact_findings),
+                                local_dir_name=local_dir_name,
+                                path_flagged=False,
+                            )
+                        )
+
     err_count = sum(1 for f in findings if f["severity"] == "error")
     warn_count = sum(1 for f in findings if f["severity"] == "warning")
     ok = (err_count == 0) and (not strict or warn_count == 0)
@@ -5253,20 +5587,48 @@ def _resolve_git_hooks_dir(root: Path) -> Path:
     return p.resolve() if p.is_absolute() else (root / p).resolve()
 
 
+def _repo_declares_cli_runtime(root: Path) -> bool:
+    get_rt = getattr(cns_config, "get_repo_runtime_mode", None)
+    if callable(get_rt):
+        try:
+            return str(get_rt(root)).strip().lower() == "cli"
+        except Exception:
+            pass
+    cfg_path = _find_shared_repo_config_path(root)
+    if cfg_path is None or cfg_path.is_symlink() or not cfg_path.is_file():
+        return False
+    try:
+        doc = _load_yaml_mapping(cfg_path, label="cns_repo_config.yaml")
+    except PrivacyPolicyError:
+        return False
+    return str(doc.get("runtime") or "").strip().lower() == "cli"
+
+
 def _build_hook_block(root: Path, hook_name: str | None = None) -> str:
     """Build the delimited POSIX-sh privacy block for a Git hook.
 
     ``pre-commit`` additionally scans staged index blobs (``--staged-blobs``) and ``pre-push``
     scans every blob in the pushed ref ranges read from stdin (``--pushed-refs-stdin``).
+    Honors ``runtime: cli`` and ``CNS_TRUSTED_RUNTIME=1`` so Thin Repos never execute a
+    planted ``cns/epic.py``.
     """
-    if (root / "cns" / "epic.py").is_file():
+    trusted_runtime_env = any(
+        os.environ.get(k, "").strip() == "1"
+        for k in ("CNS_TRUSTED_RUNTIME", "EOS_TRUSTED_RUNTIME", "CNS_PACKAGE_INSTALL", "EOS_PACKAGE_INSTALL")
+    )
+    own_epic = (Path(__file__).resolve().parent / "epic.py").resolve()
+    if trusted_runtime_env or _repo_declares_cli_runtime(root):
+        local_epic = own_epic
+    elif (root / "cns" / "epic.py").is_file() and (root / "cns" / "CNS_MANIFEST.json").is_file():
         local_epic = (root / "cns" / "epic.py").resolve()
-    elif (root / "eos" / "epic.py").is_file():
+    elif (root / "eos" / "epic.py").is_file() and (
+        (root / "eos" / "CNS_MANIFEST.json").is_file() or (root / "eos" / "EOS_MANIFEST.json").is_file()
+    ):
         local_epic = (root / "eos" / "epic.py").resolve()
     elif (root / "framework" / "epic.py").is_file():
         local_epic = (root / "framework" / "epic.py").resolve()
     else:
-        local_epic = (Path(__file__).resolve().parent / "epic.py").resolve()
+        local_epic = own_epic
     py_exe = Path(sys.executable).resolve() if sys.executable else Path("/usr/bin/python3")
     q_py = shlex.quote(str(py_exe))
     q_epic = shlex.quote(str(local_epic))
@@ -5316,14 +5678,37 @@ def _build_hook_block(root: Path, hook_name: str | None = None) -> str:
         "fi",
         '_cns_epic=""',
         '_cns_cli=""',
-        'if [ -f "$_cns_repo_root/cns/epic.py" ] && [ -n "$_cns_py" ]; then',
+        "_cns_thin_runtime=0",
+        'if [ "${CNS_TRUSTED_RUNTIME:-0}" = "1" ] || [ "${CNS_PACKAGE_INSTALL:-0}" = "1" ] || [ "${EOS_TRUSTED_RUNTIME:-0}" = "1" ]; then',
+        "  _cns_thin_runtime=1",
+        'elif [ -f "$_cns_repo_root/cns/cns_repo_config.yaml" ] && grep -Eq \'^[[:space:]]*runtime:[[:space:]]*["\'"\'"\']?cli["\'"\'"\']?([[:space:]]*(#.*)?)$\' "$_cns_repo_root/cns/cns_repo_config.yaml" 2>/dev/null; then',
+        "  _cns_thin_runtime=1",
+        'elif [ -f "$_cns_repo_root/eos/cns_repo_config.yaml" ] && grep -Eq \'^[[:space:]]*runtime:[[:space:]]*["\'"\'"\']?cli["\'"\'"\']?([[:space:]]*(#.*)?)$\' "$_cns_repo_root/eos/cns_repo_config.yaml" 2>/dev/null; then',
+        "  _cns_thin_runtime=1",
+        "fi",
+        'if [ "$_cns_thin_runtime" = 1 ]; then',
+        "  if command -v cns >/dev/null 2>&1; then",
+        "    _cns_cli=cns",
+        '  elif [ -x "${HOME:-}/.cns/bin/cns" ]; then',
+        '    _cns_cli="$HOME/.cns/bin/cns"',
+        "  elif command -v eos >/dev/null 2>&1; then",
+        "    _cns_cli=eos",
+        f'  elif [ -f {q_epic} ] && [ {q_epic} != "$_cns_repo_root/cns/epic.py" ] && [ {q_epic} != "$_cns_repo_root/eos/epic.py" ] && [ -n "$_cns_py" ]; then',
+        f"    _cns_epic={q_epic}",
+        "  else",
+        '    echo "ERROR: SwarmCNS Thin-Repo privacy hook requires trusted cns CLI (refusing repo-local cns/epic.py; failing closed)" >&2',
+        "    exit 1",
+        "  fi",
+        'elif [ -f "$_cns_repo_root/cns/epic.py" ] && [ -f "$_cns_repo_root/cns/CNS_MANIFEST.json" ] && [ -n "$_cns_py" ]; then',
         '  _cns_epic="$_cns_repo_root/cns/epic.py"',
-        'elif [ -f "$_cns_repo_root/eos/epic.py" ] && [ -n "$_cns_py" ]; then',
+        'elif [ -f "$_cns_repo_root/eos/epic.py" ] && { [ -f "$_cns_repo_root/eos/CNS_MANIFEST.json" ] || [ -f "$_cns_repo_root/eos/EOS_MANIFEST.json" ]; } && [ -n "$_cns_py" ]; then',
         '  _cns_epic="$_cns_repo_root/eos/epic.py"',
-        'elif [ -f "$_cns_repo_root/framework/epic.py" ] && [ -n "$_cns_py" ]; then',
+        'elif [ -f "$_cns_repo_root/framework/epic.py" ] && [ -f "$_cns_repo_root/framework/cns_privacy.py" ] && [ -n "$_cns_py" ]; then',
         '  _cns_epic="$_cns_repo_root/framework/epic.py"',
         "elif command -v cns >/dev/null 2>&1; then",
         "  _cns_cli=cns",
+        'elif [ -x "${HOME:-}/.cns/bin/cns" ]; then',
+        '  _cns_cli="$HOME/.cns/bin/cns"',
         "elif command -v eos >/dev/null 2>&1; then",
         "  _cns_cli=eos",
         f'elif [ -f {q_epic} ] && [ -n "$_cns_py" ]; then',
@@ -5848,6 +6233,9 @@ __all__ = [
     "PRIVACY_HOOK_END",
     "PRIVACY_HOOK_START",
     "PrivacyPolicyError",
+    "REF_SYNC_DECISIONS",
+    "REF_SYNC_OPS",
+    "REF_SYNC_SCOPES",
     "SCOPED_PRIVATE_DEPARTMENTS",
     "STORAGE_TIERS",
     "VALID_REPO_POSTURES",
@@ -5866,6 +6254,7 @@ __all__ = [
     "enforce_card_write_privacy",
     "evaluate_card_privacy_gate",
     "evaluate_privacy_gate_with_plugins",
+    "evaluate_ref_sync_privacy_gate",
     "evaluate_visibility_exception_gate",
     "format_posture_banner",
     "format_privacy_report",

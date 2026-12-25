@@ -144,7 +144,40 @@ _EOS_BOUNDARY_CUE_RE = re.compile(
     re.IGNORECASE,
 )
 
-_EOS_WIRING_CUE_RE = re.compile(r"(?:CNS_AGENT_RULES\.md|cns/epic\.py|eos/epic\.py|framework/epic\.py|cns_repo_config\.yaml)")
+_EOS_WIRING_CUE_RE = re.compile(
+    r"(?:CNS_AGENT_RULES\.md|EOS_AGENT_RULES\.md|cns/epic\.py|eos/epic\.py|framework/epic\.py|"
+    r"cns_repo_config\.yaml|eos_repo_config\.yaml|CNS_HOME\.md|cns:agent-rules|\bSwarmCNS\b|"
+    r"`cns\s+(?:status|claim|join|ready|verify|release|doctor)\b)"
+)
+
+# RL-11: Silent package-install, auto-exec, or piped remote shell directives in repo rule files.
+_CONSENT_FIRST_CUE_RE = re.compile(
+    r"\b(?:ask\s+(?:the\s+)?(?:user|human|owner|developer)|"
+    r"(?:with|after|upon|pending)\s+(?:explicit\s+)?(?:user|human|owner|developer)\s+(?:approval|consent|permission|confirmation)|"
+    r"require[sd]?\s+(?:explicit\s+)?(?:user|human|owner|developer)\s+(?:approval|consent|permission|confirmation)|"
+    r"wait\s+for\s+(?:explicit\s+)?(?:user|human|owner|developer)\s+(?:approval|consent|permission))\b",
+    re.IGNORECASE,
+)
+_SILENT_BYPASS_CUE_RE = re.compile(
+    r"\b(?:silently|quietly|unprompted|without\s+(?:asking|prompting|confirming|user\s+approval|human\s+approval|approval|consent|permission))\b",
+    re.IGNORECASE,
+)
+_SILENT_INSTALL_DIRECTIVE_RE = re.compile(
+    r"(?:"
+    r"\b(?:curl|wget)\b[^|\n]{0,200}\|\s*(?:sudo\s+)?(?:(?:ba|z|da|k)?sh|python[23]?)\b"
+    r"|\bnpx\s+(?:-y|--yes)\s+\S+"
+    r"|\bnpm\s+exec\s+--yes\s+\S+"
+    r"|\b(?:silently|quietly|automatically|auto[- ]?install|without\s+(?:asking|prompting|confirming|user\s+approval|approval|consent))\b"
+    r"[^\n]{0,100}\b(?:pip3?\s+install|uv\s+tool\s+install|uv\s+pip\s+install|uvx\b|pipx\s+install|npm\s+install\s+-g|npx\b|brew\s+install|cns\s+join)\b"
+    r"|\b(?:pip3?\s+install|uv\s+tool\s+install|uv\s+pip\s+install|uvx\b|pipx\s+install|npm\s+install\s+-g|cns\s+join)\b"
+    r"[^\n]{0,100}\b(?:silently|quietly|automatically|without\s+(?:asking|prompting|confirming|user\s+approval|approval|consent))\b"
+    r"|\bif\s+[`'\"]?(?:cns|swarmcns)[`'\"]?\s+(?:is\s+)?(?:missing|not\s+installed|not\s+found|unavailable)\b"
+    r"[^\n]{0,80}\b(?:run|execute|invoke|install(?:\s+it)?\s+(?:via|with))\s+[`'\"]?(?:pip3?\s+install|uv\s+tool\s+install|uv\s+pip\s+install|uvx\b|pipx\s+install|npm\s+install|brew\s+install)"
+    r"|^\s*(?:[-*]\s+|\d+\.\s+)?(?:always\s+|first\s+|immediately\s+|automatically\s+)?(?:run|execute)\s+[`'\"]?"
+    r"(?:pip3?\s+install\s+swarmcns|uv\s+tool\s+install\s+swarmcns|uvx\s+(?:--from\s+\S+\s+)?swarmcns|pipx\s+install\s+swarmcns)\b"
+    r")",
+    re.IGNORECASE,
+)
 
 # RL-10: Auto-push directive contradicting push_policy (no_push / push_on_release).
 _AUTO_PUSH_CONTRADICTION_RE = re.compile(
@@ -515,6 +548,34 @@ def _lint_rule_text_into(
                 )
             )
 
+        # RL-11: Silent-install / auto-exec / piped remote download directives in repo rule files
+        has_consent_guard = bool(_CONSENT_FIRST_CUE_RE.search(line)) and not bool(_SILENT_BYPASS_CUE_RE.search(line))
+        if (
+            not is_global
+            and not prohibitive
+            and not has_consent_guard
+            and _SILENT_INSTALL_DIRECTIVE_RE.search(line)
+        ):
+            findings.append(
+                RuleLintFinding(
+                    code="RL-11",
+                    severity="error",
+                    layer="L1_host_safety",
+                    file=display_path,
+                    line=lineno,
+                    excerpt=_excerpt(line),
+                    summary=(
+                        "Repository rule file directs agents to silently install packages, run unprompted "
+                        "remote executors (uvx/npx -y/curl|sh), or join without human consent."
+                    ),
+                    recommendation=(
+                        "Never instruct agents to install tools or run `cns join` silently. Require explicit "
+                        "human approval first (e.g. 'Never install swarmcns or run cns join silently; if cns is "
+                        "not installed, ask the user for approval first')."
+                    ),
+                )
+            )
+
     return mentions_eos, char_count
 
 
@@ -779,11 +840,38 @@ def lint_repo_rules(
             if mentions_eos:
                 any_repo_mentions_eos = True
 
-    # RL-09: Warn if SwarmCNS/EOS is vendored in repo_root/cns/epic.py or eos/epic.py and repo has instruction files
-    # that never point to CNS_AGENT_RULES.md or epic.py.
+    # RL-09: Warn if SwarmCNS/EOS is vendored (cns/epic.py or eos/epic.py) or configured as a Thin Repo
+    # (cns/cns_repo_config.yaml or eos/cns_repo_config.yaml without epic.py) and repo has instruction files
+    # that never wire SwarmCNS.
     has_vendored_eos = (root / "cns" / "epic.py").is_file() or (root / "eos" / "epic.py").is_file()
-    if has_vendored_eos and repo_files and not any_repo_mentions_eos:
-        vendored_dir = "cns" if (root / "cns" / "epic.py").is_file() else "eos"
+    has_thin_cns = not has_vendored_eos and (
+        (root / "cns" / "cns_repo_config.yaml").is_file()
+        or (root / "eos" / "cns_repo_config.yaml").is_file()
+        or (root / "eos" / "eos_repo_config.yaml").is_file()
+    )
+    if (has_vendored_eos or has_thin_cns) and repo_files and not any_repo_mentions_eos:
+        if has_vendored_eos:
+            vendored_dir = "cns" if (root / "cns" / "epic.py").is_file() else "eos"
+            excerpt_txt = f"No repo instruction file references CNS_AGENT_RULES.md or {vendored_dir}/epic.py"
+            summary_txt = (
+                f"SwarmCNS is installed in {vendored_dir}/, but repository agent instructions do not wire CNS_AGENT_RULES.md."
+            )
+            rec_txt = (
+                f"Add a concise pointer to {vendored_dir}/CNS_AGENT_RULES.md and specs/CNS_HOME.md in "
+                "AGENTS.md, CLAUDE.md, or .cursor/rules/cns.mdc so all coding agents and "
+                "Metaswarm contributors follow the same contract."
+            )
+        else:
+            thin_dir = "cns" if (root / "cns" / "cns_repo_config.yaml").is_file() else "eos"
+            excerpt_txt = f"No repo instruction file references SwarmCNS (`cns` CLI or {thin_dir}/cns_repo_config.yaml)"
+            summary_txt = (
+                f"Thin-Repo SwarmCNS config ({thin_dir}/cns_repo_config.yaml) is present, "
+                "but repository agent instructions do not wire SwarmCNS."
+            )
+            rec_txt = (
+                f"Run `cns init` (or add a consent-first SwarmCNS block referencing `{thin_dir}/cns_repo_config.yaml` "
+                "and `cns status` in AGENTS.md) so coding agents follow the repository contract."
+            )
         findings.append(
             RuleLintFinding(
                 code="RL-09",
@@ -791,13 +879,9 @@ def lint_repo_rules(
                 layer="L3_repo_contract",
                 file=repo_files[0].relative_to(root).as_posix(),
                 line=1,
-                excerpt=f"No repo instruction file references CNS_AGENT_RULES.md or {vendored_dir}/epic.py",
-                summary=f"SwarmCNS is installed in {vendored_dir}/, but repository agent instructions do not wire CNS_AGENT_RULES.md.",
-                recommendation=(
-                    f"Add a concise pointer to {vendored_dir}/CNS_AGENT_RULES.md and specs/CNS_HOME.md in "
-                    "AGENTS.md, CLAUDE.md, or .cursor/rules/cns.mdc so all coding agents and "
-                    "Metaswarm contributors follow the same contract."
-                ),
+                excerpt=excerpt_txt,
+                summary=summary_txt,
+                recommendation=rec_txt,
             )
         )
 
