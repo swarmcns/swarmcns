@@ -75,6 +75,14 @@ except ImportError:  # pragma: no cover - package-relative or optional fallback
         from . import cns_trust  # type: ignore[no-redef]
     except ImportError:
         cns_trust = None  # type: ignore[assignment]
+try:
+    import cns_secret_patterns
+except ImportError:  # pragma: no cover
+    try:
+        from . import cns_secret_patterns  # type: ignore[no-redef]
+    except ImportError:
+        cns_secret_patterns = None  # type: ignore[assignment]
+import random
 
 BOARD_DIR_NAME = ".cns-board"
 LEGACY_BOARD_DIR_NAME = ".eos-board"
@@ -83,6 +91,57 @@ DEFAULT_RESERVATION_TTL_SECONDS = 1800
 DEFAULT_GIT_BOARD_REF = "refs/eos/board"
 USER_REFS_PREFIX = "refs/eos/users/"
 CONTROL_GIT_REF = "refs/eos/control"
+CANONICAL_GIT_BOARD_REF = "refs/cns/board"
+CANONICAL_USER_REFS_PREFIX = "refs/cns/users/"
+CANONICAL_CONTROL_GIT_REF = "refs/cns/control"
+BOARD_CAS_MAX_RETRIES = 3
+BOARD_CAS_RETRY_MIN_SECONDS = 0.1
+BOARD_CAS_RETRY_MAX_SECONDS = 0.8
+MAX_REMOTE_ID_LEN = 64
+MAX_REMOTE_META_LEN = 256
+MAX_REMOTE_OWNS_PATHS = 64
+_STRICT_REMOTE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@:-]{0,63}$")
+_GIT_PLUMBING_SAFE_FLAGS: tuple[str, ...] = (
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+)
+_REMOTE_TRUST_KEYS: tuple[str, ...] = (
+    "trust_tier",
+    "origin_source",
+    "remote_ingested",
+    "verified_sig",
+    "leader_verified",
+    "auth_verified",
+)
+_LOCAL_PRIVATE_PATH_PREFIXES: tuple[str, ...] = (
+    ".cns-local/private",
+    ".eos-local/private",
+    "internal/private",
+)
+_BOARD_PERMISSION_DENIED_TOKENS: tuple[str, ...] = (
+    "403",
+    "permission denied",
+    "permission to ",
+    "protected branch",
+    "protected ref",
+    "pre-receive hook declined",
+    "hook declined",
+    "not allowed to push",
+    "insufficient permission",
+    "write access",
+    "read-only",
+)
+_BOARD_CAS_CONFLICT_TOKENS: tuple[str, ...] = (
+    "stale info",
+    "non-fast-forward",
+    "fetch first",
+    "cannot lock ref",
+    "atomic push failed",
+    "rejected",
+    "failed to push some refs",
+)
 MAX_BOARD_MESSAGES = 500
 VALID_MESSAGE_KINDS = (
     "note",
@@ -329,17 +388,25 @@ def _is_broadcast_target(to: str | None) -> bool:
 
 
 def _resolve_allowed_signers_path(root: Path, team_cfg: dict[str, Any]) -> Path | None:
-    raw = str(team_cfg.get("allowed_signers_file") or "eos/allowed_signers").strip()
-    if not raw:
-        return None
     resolved_root = root.expanduser().resolve()
-    cand = Path(raw).expanduser()
-    if not cand.is_absolute():
-        cand = resolved_root / cand
-    resolved = cand.resolve()
-    if not resolved.is_relative_to(resolved_root):
-        raise BoardPolicyError(f"team.allowed_signers_file {raw!r} resolves outside repo_root {resolved_root}")
-    return resolved
+    explicit = team_cfg.get("allowed_signers_file")
+    if explicit is not None and str(explicit).strip():
+        raw = str(explicit).strip()
+        cand = Path(raw).expanduser()
+        if not cand.is_absolute():
+            cand = resolved_root / cand
+        resolved = cand.resolve()
+        if not resolved.is_relative_to(resolved_root):
+            raise BoardPolicyError(f"team.allowed_signers_file {raw!r} resolves outside repo_root {resolved_root}")
+        return resolved
+    # Dual-read canonical cns/allowed_signers -> legacy eos/allowed_signers
+    canon = (resolved_root / "cns" / "allowed_signers").resolve()
+    if canon.is_relative_to(resolved_root) and canon.is_file():
+        return canon
+    legacy = (resolved_root / "eos" / "allowed_signers").resolve()
+    if legacy.is_relative_to(resolved_root):
+        return legacy
+    return None
 
 
 def _file_sha256(path: Path | None) -> str:
@@ -7124,7 +7191,18 @@ def format_peer_banner(
             ptxt = f" [{', '.join(paths[:3])}]" if paths else ""
             age = r.get("age_seconds")
             atxt = f" · seen {age}s ago" if isinstance(age, int) else ""
-            lines.append(f"  - {who} {where}{ptxt}{atxt}")
+            raw_line = f"{who} {where}{ptxt}{atxt}"
+            if r.get("remote_ingested"):
+                tier = "verified_peer" if r.get("verified_sig") else "unverified_peer"
+                fenced = cns_security.fence_untrusted(
+                    raw_line,
+                    kind="peer_presence",
+                    author=str(r.get("user") or r.get("agent") or ""),
+                    trust_tier=tier,
+                )
+                lines.append(f"  - {fenced}")
+            else:
+                lines.append(f"  - {raw_line}")
 
     normal_unread = [m for m in unread if str(m.get("id") or "") not in priority_ids]
     if normal_unread:
@@ -8356,21 +8434,246 @@ def _git_plumbing(
     args: list[str],
     *,
     stdin_bytes: bytes | None = None,
-    timeout: int = GIT_NETWORK_TIMEOUT_SECONDS,
+    timeout: int | float = GIT_NETWORK_TIMEOUT_SECONDS,
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
+    env.setdefault("SSH_ASKPASS_REQUIRE", "never")
     if extra_env:
         env.update(extra_env)
     return subprocess.run(
-        ["git", "-C", str(repo_root), *args],
+        ["git", "-C", str(repo_root), *_GIT_PLUMBING_SAFE_FLAGS, *args],
         input=stdin_bytes,
         capture_output=True,
         check=False,
         timeout=timeout,
         env=env,
     )
+
+
+def _is_board_permission_denied(combined: str) -> bool:
+    low = str(combined or "").lower()
+    return any(tok in low for tok in _BOARD_PERMISSION_DENIED_TOKENS)
+
+
+def _is_board_cas_conflict(combined: str) -> bool:
+    low = str(combined or "").lower()
+    return any(tok in low for tok in _BOARD_CAS_CONFLICT_TOKENS)
+
+
+def _board_cas_backoff_delay(attempt_index: int) -> float:
+    base = BOARD_CAS_RETRY_MIN_SECONDS * (2 ** max(0, attempt_index))
+    hi = min(BOARD_CAS_RETRY_MAX_SECONDS, max(BOARD_CAS_RETRY_MIN_SECONDS, base))
+    return random.uniform(BOARD_CAS_RETRY_MIN_SECONDS, hi)
+
+
+def _resolve_board_ref_namespace(cfg: dict[str, Any], ref: str = DEFAULT_GIT_BOARD_REF) -> str:
+    if ref == CANONICAL_GIT_BOARD_REF or ref.startswith(CANONICAL_USER_REFS_PREFIX) or ref == CANONICAL_CONTROL_GIT_REF:
+        return "cns"
+    board_cfg = cfg.get("board") if isinstance(cfg.get("board"), dict) else {}
+    raw_ns = str(board_cfg.get("refs_namespace") or "").strip().lower()
+    if raw_ns in ("cns", "eos"):
+        return raw_ns
+    sync_cfg = cfg.get("sync") if isinstance(cfg.get("sync"), dict) else {}
+    if sync_cfg.get("auto_refs") is True:
+        return "cns"
+    return "eos"
+
+
+def _strip_remote_trust_keys(rec: dict[str, Any]) -> dict[str, Any]:
+    out = dict(rec)
+    for tk in _REMOTE_TRUST_KEYS:
+        out.pop(tk, None)
+    return out
+
+
+def _sanitize_remote_id(val: Any, *, max_len: int = MAX_REMOTE_ID_LEN) -> str:
+    s = cns_security.sanitize_untrusted_text(str(val or "")).strip()
+    if not s:
+        return ""
+    if _STRICT_REMOTE_ID_RE.fullmatch(s):
+        return s[:max_len]
+    cleaned = re.sub(r"[^A-Za-z0-9._/@:-]+", "_", s).strip("_")
+    return cleaned[:max_len]
+
+
+def _sanitize_remote_meta(val: Any, *, max_len: int = MAX_REMOTE_META_LEN) -> str:
+    return cns_security.sanitize_untrusted_text(str(val or "")).strip()[:max_len]
+
+
+def _has_raw_secret_safe(text: str) -> bool:
+    if not text or cns_secret_patterns is None:
+        return False
+    try:
+        return bool(cns_secret_patterns.has_raw_credential(text))
+    except Exception:
+        return False
+
+
+def _has_private_prefix(val: Any) -> bool:
+    txt = str(val or "").strip().replace("\\", "/").lower()
+    if not txt:
+        return False
+    return any(pref in txt for pref in _LOCAL_PRIVATE_PATH_PREFIXES)
+
+
+def _filter_board_snapshot_for_push(
+    root: Path,
+    sessions: dict[str, dict[str, Any]],
+    messages: list[dict[str, Any]],
+    reservations: dict[str, dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]], int, int]:
+    """Fail-closed PRIV-06 + PRIV-08 filter applied strictly before remote board ref writes."""
+    try:
+        import streams as _streams_mod
+    except ImportError:
+        try:
+            from . import streams as _streams_mod  # type: ignore[no-redef]
+        except ImportError:
+            _streams_mod = None  # type: ignore[assignment]
+    scope = _streams_mod.collect_private_board_scope(root) if _streams_mod is not None else {}
+
+    filtered_private = 0
+    filtered_secret = 0
+
+    # 1. Presence: reuse _filter_presence_exclude_private + strip raw secrets
+    allowed_pres_list = _filter_presence_exclude_private(root, list(sessions.values()))
+    allowed_pres_ids = {id(v) for v in allowed_pres_list}
+    out_sessions: dict[str, dict[str, Any]] = {}
+    for sk, srec in sessions.items():
+        if id(srec) not in allowed_pres_ids:
+            filtered_private += 1
+            continue
+        probe_text = " ".join(
+            str(x or "") for x in (srec.get("note"), srec.get("branch"), *(srec.get("owns_paths") or ()))
+        )
+        if _has_raw_secret_safe(probe_text):
+            filtered_secret += 1
+            continue
+        out_sessions[sk] = srec
+
+    # 2. Messages: strip inbox channel, <untrusted_intake_notice, private records, and raw secrets
+    out_messages: list[dict[str, Any]] = []
+    for m in messages:
+        msg_text = str(m.get("message") or "")
+        channel = str(m.get("channel") or "").strip().lower()
+        is_priv = (
+            channel == "inbox"
+            or "<untrusted_intake_notice" in msg_text.lower()
+            or bool(m.get("private"))
+            or str(m.get("visibility") or "").strip().lower() == "private"
+            or _has_private_prefix(m.get("epic"))
+            or _has_private_prefix(m.get("card"))
+            or (_streams_mod is not None and _streams_mod.is_board_record_private(m, scope))
+        )
+        if is_priv:
+            filtered_private += 1
+            continue
+        if _has_raw_secret_safe(msg_text):
+            filtered_secret += 1
+            continue
+        out_messages.append(m)
+
+    # 3. Reservations: strip private reservations and raw secrets
+    out_reservations: dict[str, dict[str, Any]] = {}
+    for rk, rrec in reservations.items():
+        is_priv = (
+            bool(rrec.get("private"))
+            or str(rrec.get("visibility") or "").strip().lower() == "private"
+            or _has_private_prefix(rrec.get("resource"))
+            or _has_private_prefix(rrec.get("epic"))
+            or _has_private_prefix(rrec.get("card"))
+            or (_streams_mod is not None and _streams_mod.is_board_record_private(rrec, scope))
+        )
+        if is_priv:
+            filtered_private += 1
+            continue
+        probe_res = f"{rrec.get('resource') or ''} {rrec.get('note') or ''}"
+        if _has_raw_secret_safe(probe_res):
+            filtered_secret += 1
+            continue
+        out_reservations[rk] = rrec
+
+    return out_sessions, out_messages, out_reservations, filtered_private, filtered_secret
+
+
+def _sanitize_url_in_error(text: str) -> str:
+    return re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@", r"\1", str(text or ""))
+
+
+def _archive_older_remote_messages_unlocked(bdir: Path, older_msgs: list[dict[str, Any]]) -> int:
+    """Append incoming remote messages older than watermark to `.cns-board/archive/` (deduped by id)."""
+    if not older_msgs:
+        return 0
+    adir = _archive_dir(bdir)
+    seen_ids: set[str] = set()
+    if adir.is_dir():
+        for p in adir.rglob("board-*.jsonl"):
+            try:
+                for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        obj = json.loads(s)
+                        if isinstance(obj, dict) and obj.get("id"):
+                            seen_ids.add(str(obj["id"]))
+                    except json.JSONDecodeError:
+                        continue
+            except OSError:
+                continue
+    fresh: list[dict[str, Any]] = []
+    for m in older_msgs:
+        mid = str(m.get("id") or "")
+        if not mid or mid in seen_ids:
+            continue
+        seen_ids.add(mid)
+        fresh.append(m)
+    if not fresh:
+        return 0
+    _write_archive_chunk_unlocked(
+        bdir,
+        fresh,
+        reason="Late-arriving remote messages older than archive watermark",
+        archived_by="sync-watermark",
+    )
+    return len(fresh)
+
+
+def _ls_remote_board_refs(
+    repo_root: Path,
+    remote: str,
+    *,
+    timeout: float = GIT_NETWORK_TIMEOUT_SECONDS,
+) -> tuple[bool, dict[str, str], str]:
+    """Query explicit board sub-namespaces (canonical refs/cns/* + legacy refs/eos/*) in one ls-remote.
+
+    NEVER queries wildcard ``refs/cns/*`` so lease refs are never pulled into board tracking.
+    Returns ``(ok, {ref: oid}, error_text)``.
+    """
+    explicit_patterns = (
+        CANONICAL_GIT_BOARD_REF,
+        f"{CANONICAL_USER_REFS_PREFIX}*",
+        CANONICAL_CONTROL_GIT_REF,
+        DEFAULT_GIT_BOARD_REF,
+        f"{USER_REFS_PREFIX}*",
+        CONTROL_GIT_REF,
+    )
+    proc = _git_plumbing(repo_root, ["ls-remote", remote, *explicit_patterns], timeout=timeout)
+    if proc.returncode != 0:
+        err = _sanitize_url_in_error(proc.stderr.decode("utf-8", errors="replace").strip())
+        return False, {}, err
+    out: dict[str, str] = {}
+    for line in proc.stdout.decode("utf-8", errors="replace").splitlines():
+        parts = line.split("\t", 1)
+        if len(parts) != 2:
+            continue
+        oid = parts[0].strip().lower()
+        rname = parts[1].strip()
+        if re.fullmatch(r"[0-9a-f]{40,64}", oid):
+            out[rname] = oid
+    return True, out, ""
 
 
 def _git_blob_exceeds_limit(repo_root: Path, ref: str, blob_name: str, max_bytes: int = MAX_SYNC_BLOB_BYTES) -> bool:
@@ -8813,6 +9116,31 @@ def _merge_control(
     return merge_control_states(local, san_remote)
 
 
+def _sanitize_remote_presence(rec: dict[str, Any], ref_now: datetime) -> dict[str, Any]:
+    san_rec = _strip_remote_trust_keys(rec)
+    san_rec["remote_ingested"] = True
+    for id_key in ("agent", "user", "host", "tool", "card", "epic"):
+        if san_rec.get(id_key) is not None and str(san_rec.get(id_key) or "").strip():
+            san_rec[id_key] = _sanitize_remote_id(san_rec.get(id_key))
+    for meta_key in ("note", "branch", "worktree"):
+        if san_rec.get(meta_key) is not None and str(san_rec.get(meta_key) or ""):
+            san_rec[meta_key] = _sanitize_remote_meta(san_rec.get(meta_key))
+    raw_owns = san_rec.get("owns_paths")
+    if isinstance(raw_owns, list):
+        san_owns: list[str] = []
+        for p in raw_owns[:MAX_REMOTE_OWNS_PATHS]:
+            sp = _sanitize_remote_meta(p)
+            if sp:
+                san_owns.append(sp)
+        san_rec["owns_paths"] = san_owns
+    san_rec["last_seen"] = _clamp_remote_ts(rec.get("last_seen"), ref_now)
+    if san_rec.get("started_at"):
+        san_rec["started_at"] = _clamp_remote_ts(rec.get("started_at"), ref_now)
+    if san_rec.get("released_at"):
+        san_rec["released_at"] = _clamp_remote_ts(rec.get("released_at"), ref_now)
+    return san_rec
+
+
 def _merge_presence(
     local: dict[str, dict[str, Any]],
     remote: dict[str, dict[str, Any]],
@@ -8824,12 +9152,7 @@ def _merge_presence(
     for k, rec in remote.items():
         if not isinstance(rec, dict):
             continue
-        san_rec = dict(rec)
-        san_rec["last_seen"] = _clamp_remote_ts(rec.get("last_seen"), ref_now)
-        if san_rec.get("started_at"):
-            san_rec["started_at"] = _clamp_remote_ts(rec.get("started_at"), ref_now)
-        if san_rec.get("released_at"):
-            san_rec["released_at"] = _clamp_remote_ts(rec.get("released_at"), ref_now)
+        san_rec = _sanitize_remote_presence(rec, ref_now)
         cur = merged.get(k)
         cur_dt = _parse_iso(str(cur.get("last_seen") or "")) if cur is not None else None
         rec_dt = _parse_iso(san_rec["last_seen"])
@@ -8838,9 +9161,24 @@ def _merge_presence(
     return merged
 
 
-def _sanitize_remote_message(msg: dict[str, Any], now: datetime) -> dict[str, Any]:
-    out = dict(msg)
-    out.pop("trust_tier", None)
+def _sanitize_remote_message(
+    msg: dict[str, Any],
+    now: datetime,
+    *,
+    sig_verified: bool = False,
+    leader_verified: bool = False,
+) -> dict[str, Any]:
+    out = _strip_remote_trust_keys(msg)
+    out["remote_ingested"] = True
+    eff_sig = bool(sig_verified or msg.get("verified_sig") is True)
+    out["verified_sig"] = eff_sig
+    # Never accept spoofed remote sender_type == "human_owner"
+    if str(out.get("sender_type") or "").strip().lower() == "human_owner":
+        out["sender_type"] = "human_collaborator"
+    # Downgrade unsigned remote directives unless signed by verified leader
+    if str(out.get("kind") or "").strip().lower() == "directive" and not (eff_sig and leader_verified):
+        out["kind"] = "note"
+        out["downgraded_directive"] = True
     out["ts"] = _clamp_remote_ts(msg.get("ts"), now)
     out["message"] = _truncate_utf8(str(msg.get("message") or ""), MAX_MESSAGE_BYTES)
     return out
@@ -8910,17 +9248,28 @@ def _merge_messages(
             san["message"] = _truncate_utf8(str(m.get("message") or ""), MAX_MESSAGE_BYTES)
             by_id[mid] = san
 
+    older_than_watermark: list[dict[str, Any]] = []
     for m in remote:
         mid = str(m.get("id") or "")
         if not mid or mid in by_id:
             continue
-        san = _sanitize_remote_message(m, ref_now)
+        is_leader_sender = bool(
+            m.get("verified_sig") is True
+            and _is_leader(repo_root, user=str(m.get("from_user") or m.get("user") or ""))
+        )
+        san = _sanitize_remote_message(
+            m,
+            ref_now,
+            sig_verified=bool(m.get("verified_sig") is True),
+            leader_verified=is_leader_sender,
+        )
         if eff_watermark:
             m_ts = str(san.get("ts") or "")
             m_dt = _parse_iso(m_ts)
             if (wm_dt is not None and m_dt is not None and m_dt <= wm_dt) or (
                 (wm_dt is None or m_dt is None) and m_ts and m_ts <= eff_watermark
             ):
+                older_than_watermark.append(san)
                 continue
         if revoked_tokens and _is_record_from_revoked(
             san, revoked_tokens, user_keys=("from_user", "user", "from_agent"), uid_keys=("from_uid",)
@@ -8978,6 +9327,8 @@ def _merge_messages(
         per_peer_counts[handle] = count + 1
         kept_rev.append(m)
     kept_rev.reverse()
+    if older_than_watermark and bdir is not None:
+        _archive_older_remote_messages_unlocked(bdir, older_than_watermark)
     return kept_rev[-MAX_BOARD_MESSAGES:]
 
 
@@ -8994,7 +9345,14 @@ def _reservation_tiebreak_rank(rec: dict[str, Any], ref_now: datetime) -> tuple[
 
 
 def _sanitize_remote_reservation(rec: dict[str, Any], ref_now: datetime) -> dict[str, Any]:
-    out = dict(rec)
+    out = _strip_remote_trust_keys(rec)
+    out["remote_ingested"] = True
+    for id_key in ("agent", "user", "host", "epic", "card"):
+        if out.get(id_key) is not None and str(out.get(id_key) or "").strip():
+            out[id_key] = _sanitize_remote_id(out.get(id_key))
+    for meta_key in ("resource", "note"):
+        if out.get(meta_key) is not None and str(out.get(meta_key) or ""):
+            out[meta_key] = _sanitize_remote_meta(out.get(meta_key))
     if out.get("created_at") is not None:
         out["created_at"] = _clamp_remote_ts(out.get("created_at"), ref_now)
     exp = _parse_iso(out.get("expires_at"))
@@ -9131,23 +9489,35 @@ def _merge_reservations(
     return merged, conflicts
 
 
-def _commit_identity_env(repo_root: Path) -> dict[str, str]:
-    """Provide fallback Git author/committer env vars only when Git identity is unset."""
-    extra: dict[str, str] = {}
+def _commit_identity_env(
+    repo_root: Path,
+    *,
+    handle: str = "cns-board",
+    sign_commit: bool = False,
+) -> dict[str, str]:
+    """Use pseudonymous ``<handle>@cns.local`` for unsigned board commits; respect config when signing."""
+    safe_handle = re.sub(r"[^A-Za-z0-9._-]+", "-", str(handle or "cns-board").strip().lower()).strip("-") or "cns-board"
+    extra: dict[str, str] = {"SSH_ASKPASS_REQUIRE": "never"}
+    if not sign_commit:
+        extra["GIT_AUTHOR_NAME"] = "SwarmCNS Board"
+        extra["GIT_AUTHOR_EMAIL"] = f"{safe_handle}@cns.local"
+        extra["GIT_COMMITTER_NAME"] = "SwarmCNS Board"
+        extra["GIT_COMMITTER_EMAIL"] = f"{safe_handle}@cns.local"
+        return extra
     has_name = bool(os.environ.get("GIT_AUTHOR_NAME", "").strip())
     if not has_name:
         p = _git_plumbing(repo_root, ["config", "user.name"])
         has_name = p.returncode == 0 and bool(p.stdout.decode("utf-8", errors="replace").strip())
     if not has_name:
-        extra["GIT_AUTHOR_NAME"] = "EOS Board"
-        extra["GIT_COMMITTER_NAME"] = "EOS Board"
+        extra["GIT_AUTHOR_NAME"] = "SwarmCNS Board"
+        extra["GIT_COMMITTER_NAME"] = "SwarmCNS Board"
     has_email = bool(os.environ.get("GIT_AUTHOR_EMAIL", "").strip())
     if not has_email:
         p = _git_plumbing(repo_root, ["config", "user.email"])
         has_email = p.returncode == 0 and bool(p.stdout.decode("utf-8", errors="replace").strip())
     if not has_email:
-        extra["GIT_AUTHOR_EMAIL"] = "eos-board@localhost"
-        extra["GIT_COMMITTER_EMAIL"] = "eos-board@localhost"
+        extra["GIT_AUTHOR_EMAIL"] = f"{safe_handle}@cns.local"
+        extra["GIT_COMMITTER_EMAIL"] = f"{safe_handle}@cns.local"
     return extra
 
 
@@ -9164,6 +9534,7 @@ def _write_git_ref_snapshot(
     require_signed: bool = False,
     extra_blobs: dict[str, bytes] | None = None,
     include_control: bool = True,
+    handle: str = "cns-board",
 ) -> str:
     res_map = reservations or {}
     blobs: dict[str, bytes] = {
@@ -9200,11 +9571,11 @@ def _write_git_ref_snapshot(
         raise RuntimeError(f"git mktree failed: {t_proc.stderr.decode(errors='replace')}")
     tree_oid = t_proc.stdout.decode().strip()
 
-    commit_msg = f"eos(board): sync {len(sessions)} session(s), {len(messages)} message(s), {len(res_map)} reservation(s)"
+    commit_msg = f"cns(board): sync {len(sessions)} session(s), {len(messages)} message(s), {len(res_map)} reservation(s)"
     base_args = ["commit-tree", tree_oid]
     if parent_sha:
         base_args.extend(["-p", parent_sha])
-    commit_env = _commit_identity_env(repo_root)
+    commit_env = _commit_identity_env(repo_root, handle=handle, sign_commit=(sign_commit or require_signed))
 
     if sign_commit or require_signed:
         signed_args = [*base_args, "-S", "-m", commit_msg]
@@ -9256,9 +9627,17 @@ def _verify_git_commit_ssh(
     """Run ``git verify-commit --raw`` OUTSIDE ``board_lock`` and return ``(ok, principal, error)``."""
     if allowed_signers_path is None or not allowed_signers_path.is_file():
         return False, "", "allowed_signers file is missing"
+    verify_args = ["-c", f"gpg.ssh.allowedSignersFile={allowed_signers_path}"]
+    if cns_trust is not None and hasattr(cns_trust, "_resolve_trusted_ssh_keygen"):
+        try:
+            trusted_keygen = cns_trust._resolve_trusted_ssh_keygen(repo_root=repo_root)
+            verify_args.extend(["-c", f"gpg.ssh.program={trusted_keygen}"])
+        except Exception as exc:
+            return False, "", f"unable to resolve trusted ssh-keygen: {exc}"
+    verify_args.extend(["verify-commit", "--raw", oid])
     proc = _git_plumbing(
         repo_root,
-        ["-c", f"gpg.ssh.allowedSignersFile={allowed_signers_path}", "verify-commit", "--raw", oid],
+        verify_args,
         timeout=GIT_NETWORK_TIMEOUT_SECONDS,
     )
     out_s = proc.stdout.decode("utf-8", errors="replace")
@@ -9395,7 +9774,12 @@ def _decode_ref_blobs(
             loaded = json.loads(blobs["presence.json"].decode("utf-8", errors="replace"))
             raw_s = loaded.get("sessions") if isinstance(loaded, dict) else None
             if isinstance(raw_s, dict):
-                sessions = {str(k): v for k, v in raw_s.items() if isinstance(v, dict)}
+                for k, v in raw_s.items():
+                    if isinstance(v, dict):
+                        s_item = _strip_remote_trust_keys(v)
+                        s_item["remote_ingested"] = True
+                        s_item["verified_sig"] = bool(sig_verified)
+                        sessions[str(k)] = s_item
         except json.JSONDecodeError:
             sessions = {}
 
@@ -9410,9 +9794,10 @@ def _decode_ref_blobs(
             except json.JSONDecodeError:
                 continue
             if isinstance(obj, dict) and obj.get("id"):
-                obj.pop("trust_tier", None)
-                obj["verified_sig"] = bool(sig_verified)
-                messages.append(obj)
+                m_item = _strip_remote_trust_keys(obj)
+                m_item["remote_ingested"] = True
+                m_item["verified_sig"] = bool(sig_verified)
+                messages.append(m_item)
 
     reservations: dict[str, dict[str, Any]] = {}
     if "reservations.json" in blobs:
@@ -9420,7 +9805,12 @@ def _decode_ref_blobs(
             loaded_r = json.loads(blobs["reservations.json"].decode("utf-8", errors="replace"))
             raw_r = loaded_r.get("reservations") if isinstance(loaded_r, dict) else None
             if isinstance(raw_r, dict):
-                reservations = {str(k): v for k, v in raw_r.items() if isinstance(v, dict)}
+                for k, v in raw_r.items():
+                    if isinstance(v, dict):
+                        r_item = _strip_remote_trust_keys(v)
+                        r_item["remote_ingested"] = True
+                        r_item["verified_sig"] = bool(sig_verified)
+                        reservations[str(k)] = r_item
         except json.JSONDecodeError:
             reservations = {}
 
@@ -9527,7 +9917,13 @@ def _sync_per_user_refs(
     user_handle: str | None,
     verify_signatures: bool,
     include_legacy_board: bool,
+    read_only_fallback: bool = False,
+    timeout_seconds: float | None = None,
 ) -> dict[str, Any]:
+    eff_timeout = float(timeout_seconds) if timeout_seconds is not None else float(GIT_NETWORK_TIMEOUT_SECONDS)
+    push_ns = _resolve_board_ref_namespace(cfg)
+    eff_user_prefix = CANONICAL_USER_REFS_PREFIX if push_ns == "cns" else USER_REFS_PREFIX
+    eff_control_ref = CANONICAL_CONTROL_GIT_REF if push_ns == "cns" else CONTROL_GIT_REF
     require_signed = bool(team_cfg.get("require_signed_board", False))
     sign_commits = require_signed or bool(board_cfg.get("sign_commits", False)) or _git_commit_gpgsign_enabled(root)
     allowed_signers_path = _resolve_allowed_signers_path(root, team_cfg)
@@ -9584,7 +9980,7 @@ def _sync_per_user_refs(
         or _is_leader(root, user=local_handle, agent=local_uid)
         or (team_cfg["mode"] != "multi_user")
     )
-    local_user_ref = f"{USER_REFS_PREFIX}{local_handle}"
+    local_user_ref = f"{eff_user_prefix}{local_handle}"
     local_policy = cns_config.load_local_policy(root)
     ignore_remote_pause = bool(local_policy.get("ignore_remote_pause", False))
 
@@ -9599,6 +9995,11 @@ def _sync_per_user_refs(
 
     fetched = False
     pushed = False
+    read_only = False
+    offline = False
+    ro_error = ""
+    filtered_private_total = 0
+    filtered_secret_total = 0
     commit_oid: str | None = None
     all_conflicts: list[dict[str, Any]] = []
     all_quarantined: list[dict[str, Any]] = []
@@ -9611,44 +10012,75 @@ def _sync_per_user_refs(
     final_control: dict[str, Any] = _default_control_state()
     final_verified_refs: dict[str, dict[str, Any]] = dict(existing_cache_snapshot)
 
-    for attempt in range(2):
+    for attempt in range(1 + BOARD_CAS_MAX_RETRIES):
         remote_refs: list[tuple[str, str]] = []
         decoded_refs: dict[str, tuple[dict[str, dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, Any] | None, dict[str, dict[str, Any]], bool, str]] = {}
         attempt_quarantine: list[dict[str, Any]] = []
         attempt_verified_updates: dict[str, dict[str, Any]] = {}
         remote_user_oids: dict[str, str] = {}
 
-        # 1. Network fetch + for-each-ref + verify-commit + cat-file --batch OUTSIDE board_lock
+        # 1. Explicit per-namespace ls-remote + fetch + verify-commit + cat-file --batch OUTSIDE board_lock
+        #    NEVER uses wildcard +refs/cns/* so lease refs stay strictly isolated from board tracking.
         if not push_only or attempt > 0:
             try:
-                f_proc = _git_plumbing(
-                    root,
-                    ["fetch", "--prune", "--force", remote, "+refs/eos/*:refs/eos/_remote/*"],
-                    timeout=GIT_NETWORK_TIMEOUT_SECONDS,
-                )
+                ls_ok, ls_oids, ls_err = _ls_remote_board_refs(root, remote, timeout=eff_timeout)
             except subprocess.TimeoutExpired as exc:
-                raise RuntimeError(f"git fetch {remote} refs/eos/* timed out after {GIT_NETWORK_TIMEOUT_SECONDS}s") from exc
-            if f_proc.returncode == 0:
-                fetched = True
-                enum_proc = _git_plumbing(
-                    root,
-                    ["for-each-ref", "--format=%(refname) %(objectname)", "refs/eos/_remote/"],
-                )
-                if enum_proc.returncode == 0:
-                    for line in enum_proc.stdout.decode("utf-8", errors="replace").splitlines():
-                        parts = line.strip().split()
-                        if len(parts) != 2:
-                            continue
-                        rname, oid = parts
-                        if rname.startswith("refs/eos/_remote/users/"):
-                            logical = USER_REFS_PREFIX + rname[len("refs/eos/_remote/users/"):]
-                            remote_refs.append((logical, oid))
-                            remote_user_oids[logical] = oid
-                        elif rname == "refs/eos/_remote/control":
-                            remote_refs.append((CONTROL_GIT_REF, oid))
-                            remote_user_oids[CONTROL_GIT_REF] = oid
-                        elif rname == "refs/eos/_remote/board" and include_legacy_board:
-                            remote_refs.append((DEFAULT_GIT_BOARD_REF, oid))
+                if read_only_fallback:
+                    offline = True
+                    ro_error = f"git ls-remote {remote} timed out after {eff_timeout}s"
+                    break
+                raise RuntimeError(f"git ls-remote {remote} timed out after {eff_timeout}s") from exc
+
+            if not ls_ok:
+                if read_only_fallback and not ls_oids:
+                    offline = True
+                    ro_error = ls_err
+                    break
+            else:
+                fetch_specs: list[str] = []
+                for rname, oid in sorted(ls_oids.items()):
+                    if rname.startswith(CANONICAL_USER_REFS_PREFIX):
+                        h = rname[len(CANONICAL_USER_REFS_PREFIX):]
+                        fetch_specs.append(f"+{rname}:refs/cns/_remote/users/{h}")
+                        remote_refs.append((rname, oid))
+                        remote_user_oids[rname] = oid
+                    elif rname == CANONICAL_CONTROL_GIT_REF:
+                        fetch_specs.append(f"+{rname}:refs/cns/_remote/control")
+                        remote_refs.append((rname, oid))
+                        remote_user_oids[rname] = oid
+                    elif rname == CANONICAL_GIT_BOARD_REF and include_legacy_board:
+                        fetch_specs.append(f"+{rname}:refs/cns/_remote/board")
+                        remote_refs.append((rname, oid))
+                    elif rname.startswith(USER_REFS_PREFIX):
+                        h = rname[len(USER_REFS_PREFIX):]
+                        fetch_specs.append(f"+{rname}:refs/eos/_remote/users/{h}")
+                        remote_refs.append((rname, oid))
+                        remote_user_oids[rname] = oid
+                    elif rname == CONTROL_GIT_REF:
+                        fetch_specs.append(f"+{rname}:refs/eos/_remote/control")
+                        remote_refs.append((rname, oid))
+                        remote_user_oids[rname] = oid
+                    elif rname == DEFAULT_GIT_BOARD_REF and include_legacy_board:
+                        fetch_specs.append(f"+{rname}:refs/eos/_remote/board")
+                        remote_refs.append((rname, oid))
+
+                if fetch_specs:
+                    try:
+                        f_proc = _git_plumbing(
+                            root,
+                            ["fetch", "--no-tags", "--force", remote, *fetch_specs],
+                            timeout=eff_timeout,
+                        )
+                    except subprocess.TimeoutExpired as exc:
+                        if read_only_fallback:
+                            offline = True
+                            ro_error = f"git fetch {remote} timed out after {eff_timeout}s"
+                            break
+                        raise RuntimeError(f"git fetch {remote} board refs timed out after {eff_timeout}s") from exc
+                    if f_proc.returncode == 0:
+                        fetched = True
+                else:
+                    fetched = True
 
             # Check verified_refs cache & verify changed refs OUTSIDE board_lock
             refs_to_read: list[tuple[str, str]] = []
@@ -9680,8 +10112,12 @@ def _sync_per_user_refs(
                         })
                         continue
                     # Assert signer principal matches ref owner
-                    if logical_ref.startswith(USER_REFS_PREFIX):
-                        shard_handle = logical_ref[len(USER_REFS_PREFIX):]
+                    if logical_ref.startswith(USER_REFS_PREFIX) or logical_ref.startswith(CANONICAL_USER_REFS_PREFIX):
+                        shard_handle = (
+                            logical_ref[len(CANONICAL_USER_REFS_PREFIX):]
+                            if logical_ref.startswith(CANONICAL_USER_REFS_PREFIX)
+                            else logical_ref[len(USER_REFS_PREFIX):]
+                        )
                         if team_cfg.get("members"):
                             member = cns_config.find_team_member(team_cfg, handle=shard_handle)
                             if member is None:
@@ -9695,14 +10131,14 @@ def _sync_per_user_refs(
                         allowed_principals = _allowed_identities_for_handle(
                             shard_handle, team_cfg, reg_snapshot, include_emails=True
                         )
-                    elif logical_ref == CONTROL_GIT_REF:
+                    elif logical_ref in (CONTROL_GIT_REF, CANONICAL_CONTROL_GIT_REF):
                         leader_tok = str(team_cfg.get("leader") or "").strip()
                         if not leader_tok:
                             attempt_quarantine.append({
                                 "kind": "unverified_control_ref",
                                 "ref": logical_ref,
                                 "oid": oid,
-                                "reason": "No team.leader configured to verify refs/eos/control",
+                                "reason": "No team.leader configured to verify control ref",
                             })
                             continue
                         leader_member = cns_config.find_team_member(team_cfg, handle=leader_tok) or cns_config.find_team_member(
@@ -9713,7 +10149,7 @@ def _sync_per_user_refs(
                             leader_handle, team_cfg, reg_snapshot, include_emails=True
                         )
                     else:
-                        # Legacy refs/eos/board in signed mode: allow any authorized team member principal
+                        # Legacy refs/eos/board or refs/cns/board in signed mode: allow any authorized team member principal
                         allowed_principals = set()
                         for m in team_cfg.get("members") or []:
                             if isinstance(m, dict):
@@ -9800,17 +10236,23 @@ def _sync_per_user_refs(
                             mod_items[pid] = p_item
                     attempt_quarantine.extend(quar_t)
 
-            # Process CONTROL_GIT_REF before USER_REFS_PREFIX so revocations & invites apply immediately
+            # Process CONTROL refs before USER refs so revocations & invites apply immediately
             ordered_decoded = sorted(
                 decoded_refs.items(),
                 key=lambda kv: (
-                    0 if kv[0] == CONTROL_GIT_REF else (1 if kv[0].startswith(USER_REFS_PREFIX) else 2),
+                    0
+                    if kv[0] in (CONTROL_GIT_REF, CANONICAL_CONTROL_GIT_REF)
+                    else (
+                        1
+                        if (kv[0].startswith(USER_REFS_PREFIX) or kv[0].startswith(CANONICAL_USER_REFS_PREFIX))
+                        else 2
+                    ),
                     kv[0],
                 ),
             )
             for logical_ref, (r_sess, r_msgs, r_res, r_ctrl, r_mods, sig_ok, _signer) in ordered_decoded:
                 r_invites = decoded_invites_by_ref.get(logical_ref, {})
-                if logical_ref == CONTROL_GIT_REF:
+                if logical_ref in (CONTROL_GIT_REF, CANONICAL_CONTROL_GIT_REF):
                     if r_ctrl is not None:
                         ctrl_actor = str(r_ctrl.get("paused_by") if r_ctrl.get("paused") else r_ctrl.get("resumed_by") or "").strip()
                         if not ctrl_actor and r_ctrl.get("revoked_members"):
@@ -9887,8 +10329,12 @@ def _sync_per_user_refs(
                                     control=local_control,
                                 )
 
-                elif logical_ref.startswith(USER_REFS_PREFIX):
-                    shard_handle = logical_ref[len(USER_REFS_PREFIX):]
+                elif logical_ref.startswith(USER_REFS_PREFIX) or logical_ref.startswith(CANONICAL_USER_REFS_PREFIX):
+                    shard_handle = (
+                        logical_ref[len(CANONICAL_USER_REFS_PREFIX):]
+                        if logical_ref.startswith(CANONICAL_USER_REFS_PREFIX)
+                        else logical_ref[len(USER_REFS_PREFIX):]
+                    )
                     allowed_ids = _allowed_identities_for_handle(shard_handle, team_cfg, users_reg)
                     revoked_tokens = _revoked_tokens_from_control(local_control)
                     if revoked_tokens and (shard_handle.lower() in revoked_tokens or bool(allowed_ids & revoked_tokens)):
@@ -10053,7 +10499,7 @@ def _sync_per_user_refs(
                         if c not in all_conflicts:
                             all_conflicts.append(c)
 
-                elif logical_ref == DEFAULT_GIT_BOARD_REF:
+                elif logical_ref in (DEFAULT_GIT_BOARD_REF, CANONICAL_GIT_BOARD_REF):
                     # Legacy single ref (only ingested here when not rejected by signing)
                     local_sessions = _merge_presence(local_sessions, r_sess)
                     pending_l: list[dict[str, Any]] = []
@@ -10114,7 +10560,8 @@ def _sync_per_user_refs(
             final_reservations = local_reservations
             final_control = local_control
 
-            to_push: list[str] = []
+            push_user_payload: tuple[dict[str, dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, bytes] | None] | None = None
+            push_ctrl_payload: tuple[dict[str, Any], dict[str, bytes]] | None = None
             if not pull_only:
                 own_tokens = {local_handle.lower(), local_uid.lower(), *(a.lower() for a in local_aliases)} - {""}
                 own_sessions = {
@@ -10149,6 +10596,12 @@ def _sync_per_user_refs(
                     own_messages = []
                     own_reservations = {}
                     own_pending_mod = {}
+                else:
+                    own_sessions, own_messages, own_reservations, fp_u, fs_u = _filter_board_snapshot_for_push(
+                        root, own_sessions, own_messages, own_reservations
+                    )
+                    filtered_private_total += fp_u
+                    filtered_secret_total += fs_u
                 own_mod_bytes = (
                     json.dumps({"schema_version": 1, "updated_at": _utc_iso(), "items": own_pending_mod}, indent=2, ensure_ascii=False)
                     + "\n"
@@ -10170,27 +10623,7 @@ def _sync_per_user_refs(
                         json.dumps({"schema_version": 1, "updated_at": _utc_iso(), "invites": own_join_invites}, indent=2, ensure_ascii=False)
                         + "\n"
                     ).encode("utf-8")
-
-                user_parent = remote_user_oids.get(local_user_ref)
-                if user_parent is None:
-                    cur_u = _git_plumbing(root, ["rev-parse", "--verify", local_user_ref])
-                    if cur_u.returncode == 0:
-                        user_parent = cur_u.stdout.decode().strip()
-
-                commit_oid = _write_git_ref_snapshot(
-                    root,
-                    local_user_ref,
-                    own_sessions,
-                    own_messages,
-                    own_reservations,
-                    control=None,
-                    parent_sha=user_parent,
-                    sign_commit=sign_commits,
-                    require_signed=require_signed,
-                    extra_blobs=user_extra_blobs or None,
-                    include_control=False,
-                )
-                to_push.append(local_user_ref)
+                push_user_payload = (own_sessions, own_messages, own_reservations, user_extra_blobs or None)
 
                 if is_leader:
                     leader_receipts = {
@@ -10204,53 +10637,108 @@ def _sync_per_user_refs(
                         json.dumps({"schema_version": 1, "updated_at": _utc_iso(), "invites": invites_map}, indent=2, ensure_ascii=False)
                         + "\n"
                     ).encode("utf-8")
-                    ctrl_parent = remote_user_oids.get(CONTROL_GIT_REF)
-                    if ctrl_parent is None:
-                        cur_c = _git_plumbing(root, ["rev-parse", "--verify", CONTROL_GIT_REF])
-                        if cur_c.returncode == 0:
-                            ctrl_parent = cur_c.stdout.decode().strip()
-                    _write_git_ref_snapshot(
-                        root,
-                        CONTROL_GIT_REF,
-                        {},
-                        [],
-                        {},
-                        control=local_control,
-                        parent_sha=ctrl_parent,
-                        sign_commit=sign_commits,
-                        require_signed=require_signed,
-                        extra_blobs={"moderation.json": ctrl_mod_bytes, "invites.json": ctrl_invites_bytes},
-                        include_control=True,
-                    )
-                    to_push.append(CONTROL_GIT_REF)
+                    push_ctrl_payload = (dict(local_control), {"moderation.json": ctrl_mod_bytes, "invites.json": ctrl_invites_bytes})
 
         if pull_only:
             break
 
-        # 3. Network push OUTSIDE board_lock
+        # 3. Commit creation/signing + CAS network push strictly OUTSIDE board_lock
+        to_push: list[str] = []
+        cas_args: list[str] = []
+        if push_user_payload is not None:
+            u_sess, u_msgs, u_res, u_extra = push_user_payload
+            user_expected_oid = remote_user_oids.get(local_user_ref, "")
+            user_parent = user_expected_oid or None
+            if user_parent is None:
+                cur_u = _git_plumbing(root, ["rev-parse", "--verify", local_user_ref])
+                if cur_u.returncode == 0:
+                    user_parent = cur_u.stdout.decode().strip()
+            commit_oid = _write_git_ref_snapshot(
+                root,
+                local_user_ref,
+                u_sess,
+                u_msgs,
+                u_res,
+                control=None,
+                parent_sha=user_parent,
+                sign_commit=sign_commits,
+                require_signed=require_signed,
+                extra_blobs=u_extra,
+                include_control=False,
+                handle=local_handle,
+            )
+            to_push.append(local_user_ref)
+            cas_args.append(f"--force-with-lease={local_user_ref}:{user_expected_oid}")
+
+        if push_ctrl_payload is not None:
+            c_state, c_extra = push_ctrl_payload
+            ctrl_expected_oid = remote_user_oids.get(eff_control_ref, "")
+            ctrl_parent = ctrl_expected_oid or None
+            if ctrl_parent is None:
+                cur_c = _git_plumbing(root, ["rev-parse", "--verify", eff_control_ref])
+                if cur_c.returncode == 0:
+                    ctrl_parent = cur_c.stdout.decode().strip()
+            _write_git_ref_snapshot(
+                root,
+                eff_control_ref,
+                {},
+                [],
+                {},
+                control=c_state,
+                parent_sha=ctrl_parent,
+                sign_commit=sign_commits,
+                require_signed=require_signed,
+                extra_blobs=c_extra,
+                include_control=True,
+                handle=local_handle,
+            )
+            to_push.append(eff_control_ref)
+            cas_args.append(f"--force-with-lease={eff_control_ref}:{ctrl_expected_oid}")
+
         push_specs = [f"{r}:{r}" for r in to_push]
         try:
             p_proc = _git_plumbing(
                 root,
-                ["push", remote, *push_specs],
-                timeout=GIT_NETWORK_TIMEOUT_SECONDS,
+                ["push", remote, *push_specs, *cas_args],
+                timeout=eff_timeout,
             )
         except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(f"git push {remote} {push_specs} timed out after {GIT_NETWORK_TIMEOUT_SECONDS}s") from exc
+            if read_only_fallback:
+                offline = True
+                ro_error = f"git push {remote} timed out after {eff_timeout}s"
+                break
+            raise RuntimeError(f"git push {remote} {push_specs} timed out after {eff_timeout}s") from exc
         if p_proc.returncode == 0:
             pushed = True
             pushed_refs = list(to_push)
             break
-        if attempt == 1:
-            raise RuntimeError(f"git push {remote} {push_specs} failed: {p_proc.stderr.decode(errors='replace').strip()}")
+        err_combined = _sanitize_url_in_error(
+            f"{p_proc.stdout.decode(errors='replace')}\n{p_proc.stderr.decode(errors='replace')}".strip()
+        )
+        if _is_board_permission_denied(err_combined):
+            if read_only_fallback:
+                read_only = True
+                ro_error = err_combined
+                break
+            raise BoardPolicyError(f"Remote board push denied on {remote!r}: {err_combined}")
+        if _is_board_cas_conflict(err_combined) and attempt < BOARD_CAS_MAX_RETRIES:
+            time.sleep(_board_cas_backoff_delay(attempt))
+            continue
+        if read_only_fallback:
+            offline = True
+            ro_error = err_combined
+            break
+        raise RuntimeError(f"git push {remote} {push_specs} failed: {err_combined}")
 
-    return {
+    res_dict: dict[str, Any] = {
         "remote": remote,
         "ref": local_user_ref,
         "refs_synced": synced_refs,
         "pushed_refs": pushed_refs,
         "fetched": fetched,
         "pushed": pushed,
+        "read_only": read_only,
+        "offline": offline,
         "commit": commit_oid,
         "sessions": len(final_sessions),
         "messages": len(final_messages),
@@ -10259,9 +10747,14 @@ def _sync_per_user_refs(
         "reservation_conflicts": all_conflicts,
         "quarantined_count": len(all_quarantined),
         "quarantined": all_quarantined,
+        "filtered_private_count": filtered_private_total,
+        "filtered_secret_count": filtered_secret_total,
         "cache_hits": cache_hits,
         "verified_refs": final_verified_refs,
     }
+    if ro_error:
+        res_dict["error"] = ro_error
+    return res_dict
 
 
 def sync_git_ref(
@@ -10275,26 +10768,28 @@ def sync_git_ref(
     user_handle: str | None = None,
     verify_signatures: bool = True,
     include_legacy_board: bool = True,
+    read_only_fallback: bool = False,
+    timeout_seconds: float | None = None,
 ) -> dict[str, Any]:
-    """Sync ``.eos-board/`` via isolated orphan Git refs.
+    """Sync ``.cns-board/`` (legacy ``.eos-board/``) via isolated orphan Git refs.
 
-    - Solo mode (default): syncs legacy ``refs/eos/board`` identically (zero friction).
-    - ``multi_user`` mode (or ``board.layout == "per_user_refs"``): each user pushes only
-      their own shard to ``refs/eos/users/<handle>`` and the Leader pushes global control /
-      moderation receipts to ``refs/eos/control`` (sibling namespaces with zero D/F collision
-      against ``refs/eos/board``).
-
-    Runs ``git fetch``, ``git push``, ``git for-each-ref``, ``git cat-file --batch``, and
-    ``git verify-commit`` strictly OUTSIDE ``board_lock`` (``timeout=30``, ``GIT_TERMINAL_PROMPT=0``).
+    - Canonical namespace: ``refs/cns/board``, ``refs/cns/users/<handle>``, ``refs/cns/control``.
+    - Dual-reads explicit legacy ``refs/eos/*`` namespaces (NEVER wildcard ``refs/cns/*``).
+    - Applies fail-closed ``PRIV-06`` + ``PRIV-08`` secret filtering before remote push.
+    - Stamps ``remote_ingested: True`` on remote-decoded records and uses ``--force-with-lease``
+      with bounded CAS retries and graceful read-only fallback on ``PermissionDenied``.
+    - Runs network Git I/O, commit creation/signing, and ``verify-commit`` strictly OUTSIDE
+      ``board_lock``.
     """
     root = resolve_primary_repo_root(repo_root)
     cfg = _load_repo_cfg(root)
     team_cfg = cns_config.load_team_config(cfg)
     board_cfg = cfg.get("board") if isinstance(cfg.get("board"), dict) else {}
+    eff_timeout = float(timeout_seconds) if timeout_seconds is not None else float(GIT_NETWORK_TIMEOUT_SECONDS)
     is_per_user_layout = (team_cfg["mode"] == "multi_user") or (
         str(board_cfg.get("layout") or "").strip() == "per_user_refs"
     )
-    if is_per_user_layout and ref == DEFAULT_GIT_BOARD_REF:
+    if is_per_user_layout and ref in (DEFAULT_GIT_BOARD_REF, CANONICAL_GIT_BOARD_REF):
         return _sync_per_user_refs(
             root,
             remote=remote,
@@ -10307,7 +10802,15 @@ def sync_git_ref(
             user_handle=user_handle,
             verify_signatures=verify_signatures,
             include_legacy_board=include_legacy_board,
+            read_only_fallback=read_only_fallback,
+            timeout_seconds=eff_timeout,
         )
+
+    eff_ns = _resolve_board_ref_namespace(cfg, ref)
+    target_ref = CANONICAL_GIT_BOARD_REF if (ref == DEFAULT_GIT_BOARD_REF and eff_ns == "cns") else ref
+    alt_ref = DEFAULT_GIT_BOARD_REF if target_ref == CANONICAL_GIT_BOARD_REF else (
+        CANONICAL_GIT_BOARD_REF if target_ref == DEFAULT_GIT_BOARD_REF else None
+    )
 
     require_signed = bool(team_cfg.get("require_signed_board", False))
     sign_commits = require_signed or bool(board_cfg.get("sign_commits", False)) or _git_commit_gpgsign_enabled(root)
@@ -10316,9 +10819,14 @@ def sync_git_ref(
         bool(verify_signatures) and _has_allowed_signers(allowed_signers_path)
     )
 
-    remote_tracking = "refs/eos/_remote_board"
+    remote_tracking = "refs/cns/_remote_board" if eff_ns == "cns" else "refs/eos/_remote_board"
     fetched = False
     pushed = False
+    read_only = False
+    offline = False
+    ro_error = ""
+    filtered_private_total = 0
+    filtered_secret_total = 0
     commit_oid: str | None = None
     all_conflicts: list[dict[str, Any]] = []
     all_quarantined: list[dict[str, Any]] = []
@@ -10333,8 +10841,9 @@ def sync_git_ref(
     final_reservations: dict[str, dict[str, Any]] = {}
     final_control: dict[str, Any] = _default_control_state()
 
-    for attempt in range(2):
+    for attempt in range(1 + BOARD_CAS_MAX_RETRIES):
         remote_sha: str | None = None
+        expected_push_oid = ""
         r_sessions: dict[str, dict[str, Any]] = {}
         r_messages: list[dict[str, Any]] = []
         r_reservations: dict[str, dict[str, Any]] = {}
@@ -10342,39 +10851,63 @@ def sync_git_ref(
 
         # 1. Network fetch + verify + blob decode OUTSIDE board_lock
         if not push_only or attempt > 0:
-            try:
-                f_proc = _git_plumbing(
-                    root,
-                    ["fetch", "--force", remote, f"{ref}:{remote_tracking}"],
-                    timeout=GIT_NETWORK_TIMEOUT_SECONDS,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise RuntimeError(f"git fetch {remote} {ref} timed out after {GIT_NETWORK_TIMEOUT_SECONDS}s") from exc
-            if f_proc.returncode == 0:
-                fetched = True
-                rev = _git_plumbing(root, ["rev-parse", "--verify", remote_tracking])
-                if rev.returncode == 0:
-                    remote_sha = rev.stdout.decode().strip()
-                    sig_ok = False
-                    if need_verify:
-                        sig_ok, _principal, err_sig = _verify_git_commit_ssh(root, remote_sha, allowed_signers_path)
-                        if not sig_ok:
-                            all_quarantined.append({
-                                "kind": "unsigned_or_invalid_signature",
-                                "ref": ref,
-                                "oid": remote_sha,
-                                "reason": err_sig,
-                            })
-                            remote_sha = None
-                    if remote_sha is not None:
-                        r_sessions, r_messages, r_reservations, r_control = _read_git_ref_board(root, remote_tracking)
-                        if r_control is not None:
-                            r_control["verified_sig"] = bool(sig_ok)
-                        for rm in r_messages:
-                            rm.pop("trust_tier", None)
-                            rm["verified_sig"] = bool(sig_ok)
+            fetch_candidates = [target_ref] + ([alt_ref] if (alt_ref and include_legacy_board) else [])
+            for fref in fetch_candidates:
+                try:
+                    f_proc = _git_plumbing(
+                        root,
+                        ["fetch", "--no-tags", "--force", remote, f"{fref}:{remote_tracking}"],
+                        timeout=eff_timeout,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    if read_only_fallback:
+                        offline = True
+                        ro_error = f"git fetch {remote} {fref} timed out after {eff_timeout}s"
+                        break
+                    raise RuntimeError(f"git fetch {remote} {fref} timed out after {eff_timeout}s") from exc
+                if f_proc.returncode == 0:
+                    fetched = True
+                    rev = _git_plumbing(root, ["rev-parse", "--verify", remote_tracking])
+                    if rev.returncode == 0:
+                        cand_sha = rev.stdout.decode().strip()
+                        if fref == target_ref:
+                            expected_push_oid = cand_sha
+                        sig_ok = False
+                        if need_verify:
+                            sig_ok, _principal, err_sig = _verify_git_commit_ssh(root, cand_sha, allowed_signers_path)
+                            if not sig_ok:
+                                all_quarantined.append({
+                                    "kind": "unsigned_or_invalid_signature",
+                                    "ref": fref,
+                                    "oid": cand_sha,
+                                    "reason": err_sig,
+                                })
+                                continue
+                        rs, rm_list, rr, rc = _read_git_ref_board(root, remote_tracking)
+                        for sk, sv in rs.items():
+                            s_item = _strip_remote_trust_keys(sv)
+                            s_item["remote_ingested"] = True
+                            s_item["verified_sig"] = bool(sig_ok)
+                            r_sessions[sk] = s_item
+                        for rm in rm_list:
+                            m_item = _strip_remote_trust_keys(rm)
+                            m_item["remote_ingested"] = True
+                            m_item["verified_sig"] = bool(sig_ok)
+                            r_messages.append(m_item)
+                        for rk, rv in rr.items():
+                            r_item = _strip_remote_trust_keys(rv)
+                            r_item["remote_ingested"] = True
+                            r_item["verified_sig"] = bool(sig_ok)
+                            r_reservations[rk] = r_item
+                        if rc is not None:
+                            rc["verified_sig"] = bool(sig_ok)
+                            r_control = rc if r_control is None else _merge_control(r_control, rc)
+                        remote_sha = cand_sha if (remote_sha is None or fref == target_ref) else remote_sha
+            if offline:
+                break
 
-        # 2. Local merge + atomic write + local commit-tree INSIDE board_lock
+        # 2. Local merge + atomic write INSIDE board_lock (no commit/signing under lock)
+        push_snapshot: tuple[dict[str, dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, Any]] | None = None
         with board_lock(root) as bdir:
             local_sessions = _load_presence_unlocked(bdir)
             local_messages = _load_messages_unlocked(bdir, allow_repair=True)
@@ -10423,46 +10956,76 @@ def sync_git_ref(
             final_control = local_control
 
             if not pull_only:
-                parent = remote_sha
-                if parent is None:
-                    cur_ref = _git_plumbing(root, ["rev-parse", "--verify", ref])
-                    if cur_ref.returncode == 0:
-                        parent = cur_ref.stdout.decode().strip()
-                commit_oid = _write_git_ref_snapshot(
-                    root,
-                    ref,
-                    local_sessions,
-                    local_messages,
-                    local_reservations,
-                    local_control,
-                    parent_sha=parent,
-                    sign_commit=sign_commits,
-                    require_signed=require_signed,
+                p_sess, p_msgs, p_res, fp_s, fs_s = _filter_board_snapshot_for_push(
+                    root, local_sessions, local_messages, local_reservations
                 )
+                filtered_private_total += fp_s
+                filtered_secret_total += fs_s
+                push_snapshot = (p_sess, p_msgs, p_res, dict(local_control))
 
         if pull_only:
             break
 
-        # 3. Network push OUTSIDE board_lock
+        # 3. Commit creation/signing + --force-with-lease push OUTSIDE board_lock
+        if push_snapshot is not None:
+            p_sess, p_msgs, p_res, p_ctrl = push_snapshot
+            parent = expected_push_oid or remote_sha
+            if not parent:
+                cur_ref = _git_plumbing(root, ["rev-parse", "--verify", target_ref])
+                if cur_ref.returncode == 0:
+                    parent = cur_ref.stdout.decode().strip()
+            commit_oid = _write_git_ref_snapshot(
+                root,
+                target_ref,
+                p_sess,
+                p_msgs,
+                p_res,
+                p_ctrl,
+                parent_sha=parent,
+                sign_commit=sign_commits,
+                require_signed=require_signed,
+            )
+
         try:
             p_proc = _git_plumbing(
                 root,
-                ["push", remote, f"{ref}:{ref}"],
-                timeout=GIT_NETWORK_TIMEOUT_SECONDS,
+                ["push", remote, f"{target_ref}:{target_ref}", f"--force-with-lease={target_ref}:{expected_push_oid}"],
+                timeout=eff_timeout,
             )
         except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(f"git push {remote} {ref} timed out after {GIT_NETWORK_TIMEOUT_SECONDS}s") from exc
+            if read_only_fallback:
+                offline = True
+                ro_error = f"git push {remote} {target_ref} timed out after {eff_timeout}s"
+                break
+            raise RuntimeError(f"git push {remote} {target_ref} timed out after {eff_timeout}s") from exc
         if p_proc.returncode == 0:
             pushed = True
             break
-        if attempt == 1:
-            raise RuntimeError(f"git push {remote} {ref} failed: {p_proc.stderr.decode(errors='replace').strip()}")
+        err_combined = _sanitize_url_in_error(
+            f"{p_proc.stdout.decode(errors='replace')}\n{p_proc.stderr.decode(errors='replace')}".strip()
+        )
+        if _is_board_permission_denied(err_combined):
+            if read_only_fallback:
+                read_only = True
+                ro_error = err_combined
+                break
+            raise BoardPolicyError(f"Remote board push denied on {remote!r} ({target_ref}): {err_combined}")
+        if _is_board_cas_conflict(err_combined) and attempt < BOARD_CAS_MAX_RETRIES:
+            time.sleep(_board_cas_backoff_delay(attempt))
+            continue
+        if read_only_fallback:
+            offline = True
+            ro_error = err_combined
+            break
+        raise RuntimeError(f"git push {remote} {target_ref} failed: {err_combined}")
 
-    return {
+    res_out: dict[str, Any] = {
         "remote": remote,
-        "ref": ref,
+        "ref": target_ref,
         "fetched": fetched,
         "pushed": pushed,
+        "read_only": read_only,
+        "offline": offline,
         "commit": commit_oid,
         "sessions": len(final_sessions),
         "messages": len(final_messages),
@@ -10471,7 +11034,12 @@ def sync_git_ref(
         "reservation_conflicts": all_conflicts,
         "quarantined_count": len(all_quarantined),
         "quarantined": all_quarantined,
+        "filtered_private_count": filtered_private_total,
+        "filtered_secret_count": filtered_secret_total,
     }
+    if ro_error:
+        res_out["error"] = ro_error
+    return res_out
 
 
 # ---------------------------------------------------------------------------

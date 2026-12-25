@@ -12,7 +12,7 @@
 \* Safety invariants enforced:
 \*   1. InvSingleActiveFencedWriter
 \*   2. InvMonotonicFencingToken
-\*   3. InvRevokedTokenCannotCommit
+\*   4. InvNoPrematureSkewSteal
 
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
@@ -23,9 +23,10 @@ CONSTANTS
     AllowBuggyRace   \* FALSE in _Fixed.cfg, TRUE in _Buggy.cfg
 
 VARIABLES
-    remoteExists,             \* BOOLEAN: whether refs/eos/leases/<epic>/<card> exists on remote
+    remoteExists,             \* BOOLEAN: whether refs/cns/leases/<epic>/<card> exists on remote
     remoteOid,                \* 0..MaxOid: current remote ref commit OID
-    leaseStatus,              \* {"none", "active", "expired", "released", "revoked"}
+    leaseStatus,              \* {"none", "active", "grace", "expired", "released", "revoked"}
+    skewGraceElapsed,         \* BOOLEAN: TRUE only after conservative clock-skew grace buffer elapses
     leaseHolder,              \* Workers \cup {"NONE"}
     leaseToken,               \* 0..MaxToken: current remote fencing_token
     prevLeaseToken,           \* 0..MaxToken: prior remote fencing_token for monotonicity check
@@ -35,14 +36,15 @@ VARIABLES
     wToken,                   \* [Workers -> 0..MaxToken]: worker's local fencing_token
     lastCommitToken,          \* 0..MaxToken: highest fencing_token that has committed work
     stolenActiveLease,        \* BOOLEAN: TRUE if an active unexpired lease was overwritten via non-CAS acquire
+    prematureSkewSteal,       \* BOOLEAN: TRUE if a peer stole a lease before skewGraceElapsed
     staleOrUnfencedCommit,    \* BOOLEAN: TRUE if a commit occurred without valid active holder+token match
     monotonicTokenViolation,  \* BOOLEAN: TRUE if fencing_token decreased or commit occurred with token < lastCommitToken
     revokedCommitViolation    \* BOOLEAN: TRUE if a commit or renew succeeded with a revoked fencing_token
 
 vars == <<
-    remoteExists, remoteOid, leaseStatus, leaseHolder, leaseToken,
+    remoteExists, remoteOid, leaseStatus, skewGraceElapsed, leaseHolder, leaseToken,
     prevLeaseToken, revokedTokens, wPhase, wSnapOid, wToken,
-    lastCommitToken, stolenActiveLease, staleOrUnfencedCommit,
+    lastCommitToken, stolenActiveLease, prematureSkewSteal, staleOrUnfencedCommit,
     monotonicTokenViolation, revokedCommitViolation
 >>
 
@@ -54,6 +56,7 @@ Init ==
     /\ remoteExists = FALSE
     /\ remoteOid = 0
     /\ leaseStatus = "none"
+    /\ skewGraceElapsed = FALSE
     /\ leaseHolder = "NONE"
     /\ leaseToken = 0
     /\ prevLeaseToken = 0
@@ -63,6 +66,7 @@ Init ==
     /\ wToken = [w \in Workers |-> 0]
     /\ lastCommitToken = 0
     /\ stolenActiveLease = FALSE
+    /\ prematureSkewSteal = FALSE
     /\ staleOrUnfencedCommit = FALSE
     /\ monotonicTokenViolation = FALSE
     /\ revokedCommitViolation = FALSE
@@ -78,9 +82,9 @@ ProbeForAcquire(w) ==
     /\ wPhase' = [wPhase EXCEPT ![w] = "probed"]
     /\ wSnapOid' = [wSnapOid EXCEPT ![w] = remoteOid]
     /\ UNCHANGED <<
-        remoteExists, remoteOid, leaseStatus, leaseHolder, leaseToken,
+        remoteExists, remoteOid, leaseStatus, skewGraceElapsed, leaseHolder, leaseToken,
         prevLeaseToken, revokedTokens, wToken, lastCommitToken,
-        stolenActiveLease, staleOrUnfencedCommit, monotonicTokenViolation,
+        stolenActiveLease, prematureSkewSteal, staleOrUnfencedCommit, monotonicTokenViolation,
         revokedCommitViolation
        >>
 
@@ -90,11 +94,12 @@ CasAcquire(w) ==
     /\ leaseToken < MaxToken
     /\ remoteOid < MaxOid
     /\ IF ~AllowBuggyRace THEN
-           IF wSnapOid[w] = remoteOid /\ (~remoteExists \/ leaseStatus \in {"expired", "released", "revoked"}) THEN
+           IF wSnapOid[w] = remoteOid /\ (~remoteExists \/ (leaseStatus = "expired" /\ skewGraceElapsed) \/ leaseStatus \in {"released", "revoked"}) THEN
                \* Atomic CAS push succeeds
                /\ remoteExists' = TRUE
                /\ remoteOid' = remoteOid + 1
                /\ leaseStatus' = "active"
+               /\ skewGraceElapsed' = FALSE
                /\ leaseHolder' = w
                /\ prevLeaseToken' = leaseToken
                /\ leaseToken' = leaseToken + 1
@@ -102,7 +107,7 @@ CasAcquire(w) ==
                /\ wSnapOid' = [wSnapOid EXCEPT ![w] = 0]
                /\ wToken' = [wToken EXCEPT ![w] = leaseToken + 1]
                /\ UNCHANGED <<
-                   revokedTokens, lastCommitToken, stolenActiveLease,
+                   revokedTokens, lastCommitToken, stolenActiveLease, prematureSkewSteal,
                    staleOrUnfencedCommit, monotonicTokenViolation, revokedCommitViolation
                   >>
            ELSE
@@ -110,17 +115,19 @@ CasAcquire(w) ==
                /\ wPhase' = [wPhase EXCEPT ![w] = "idle"]
                /\ wSnapOid' = [wSnapOid EXCEPT ![w] = 0]
                /\ UNCHANGED <<
-                   remoteExists, remoteOid, leaseStatus, leaseHolder, leaseToken,
+                   remoteExists, remoteOid, leaseStatus, skewGraceElapsed, leaseHolder, leaseToken,
                    prevLeaseToken, revokedTokens, wToken, lastCommitToken,
-                   stolenActiveLease, staleOrUnfencedCommit, monotonicTokenViolation,
+                   stolenActiveLease, prematureSkewSteal, staleOrUnfencedCommit, monotonicTokenViolation,
                    revokedCommitViolation
                   >>
        ELSE
-           \* Buggy variant: omits --force-with-lease CAS guard on push, overwriting active lease
+           \* Buggy variant: omits --force-with-lease CAS guard on push, overwriting active/grace lease
            /\ stolenActiveLease' = IF (remoteExists /\ leaseStatus = "active") THEN TRUE ELSE stolenActiveLease
+           /\ prematureSkewSteal' = IF (remoteExists /\ leaseStatus = "grace" /\ ~skewGraceElapsed) THEN TRUE ELSE prematureSkewSteal
            /\ remoteExists' = TRUE
            /\ remoteOid' = remoteOid + 1
            /\ leaseStatus' = "active"
+           /\ skewGraceElapsed' = FALSE
            /\ leaseHolder' = w
            /\ prevLeaseToken' = leaseToken
            /\ leaseToken' = leaseToken + 1
@@ -131,6 +138,31 @@ CasAcquire(w) ==
                revokedTokens, lastCommitToken, staleOrUnfencedCommit,
                monotonicTokenViolation, revokedCommitViolation
               >>
+
+\* Buggy fast-clock worker attempts takeover during the conservative skew grace window
+PrematureSkewSteal(w) ==
+    /\ AllowBuggyRace
+    /\ w \in Workers
+    /\ wPhase[w] = "idle"
+    /\ remoteExists
+    /\ leaseStatus = "grace"
+    /\ ~skewGraceElapsed
+    /\ leaseToken < MaxToken
+    /\ remoteOid < MaxOid
+    /\ prematureSkewSteal' = TRUE
+    /\ remoteOid' = remoteOid + 1
+    /\ leaseStatus' = "active"
+    /\ skewGraceElapsed' = FALSE
+    /\ leaseHolder' = w
+    /\ prevLeaseToken' = leaseToken
+    /\ leaseToken' = leaseToken + 1
+    /\ wPhase' = [wPhase EXCEPT ![w] = "holding"]
+    /\ wSnapOid' = [wSnapOid EXCEPT ![w] = 0]
+    /\ wToken' = [wToken EXCEPT ![w] = leaseToken + 1]
+    /\ UNCHANGED <<
+        remoteExists, revokedTokens, lastCommitToken, stolenActiveLease,
+        staleOrUnfencedCommit, monotonicTokenViolation, revokedCommitViolation
+       >>
 
 \* ---------------------------------------------------------------------------
 \* Heartbeat Renew & Release (Requires active lease + matching holder & token)
@@ -143,9 +175,9 @@ RenewLease(w) ==
     /\ IF remoteExists /\ leaseStatus = "active" /\ leaseHolder = w /\ wToken[w] = leaseToken THEN
            /\ remoteOid' = remoteOid + 1
            /\ UNCHANGED <<
-               remoteExists, leaseStatus, leaseHolder, leaseToken, prevLeaseToken,
+               remoteExists, leaseStatus, skewGraceElapsed, leaseHolder, leaseToken, prevLeaseToken,
                revokedTokens, wPhase, wSnapOid, wToken, lastCommitToken,
-               stolenActiveLease, staleOrUnfencedCommit, monotonicTokenViolation,
+               stolenActiveLease, prematureSkewSteal, staleOrUnfencedCommit, monotonicTokenViolation,
                revokedCommitViolation
               >>
        ELSE IF AllowBuggyRace /\ remoteExists /\ leaseStatus = "revoked" THEN
@@ -153,18 +185,18 @@ RenewLease(w) ==
            /\ remoteOid' = remoteOid + 1
            /\ revokedCommitViolation' = TRUE
            /\ UNCHANGED <<
-               remoteExists, leaseStatus, leaseHolder, leaseToken, prevLeaseToken,
+               remoteExists, leaseStatus, skewGraceElapsed, leaseHolder, leaseToken, prevLeaseToken,
                revokedTokens, wPhase, wSnapOid, wToken, lastCommitToken,
-               stolenActiveLease, staleOrUnfencedCommit, monotonicTokenViolation
+               stolenActiveLease, prematureSkewSteal, staleOrUnfencedCommit, monotonicTokenViolation
               >>
        ELSE
            \* Stale holder rejected cleanly on renew
            /\ wPhase' = [wPhase EXCEPT ![w] = "idle"]
            /\ wToken' = [wToken EXCEPT ![w] = 0]
            /\ UNCHANGED <<
-               remoteExists, remoteOid, leaseStatus, leaseHolder, leaseToken,
+               remoteExists, remoteOid, leaseStatus, skewGraceElapsed, leaseHolder, leaseToken,
                prevLeaseToken, revokedTokens, wSnapOid, lastCommitToken,
-               stolenActiveLease, staleOrUnfencedCommit, monotonicTokenViolation,
+               stolenActiveLease, prematureSkewSteal, staleOrUnfencedCommit, monotonicTokenViolation,
                revokedCommitViolation
               >>
 
@@ -175,16 +207,17 @@ ReleaseLease(w) ==
     /\ IF remoteExists /\ leaseStatus = "active" /\ leaseHolder = w /\ wToken[w] = leaseToken THEN
            /\ remoteOid' = remoteOid + 1
            /\ leaseStatus' = "released"
+           /\ skewGraceElapsed' = FALSE
            /\ leaseHolder' = "NONE"
            /\ wPhase' = [wPhase EXCEPT ![w] = "idle"]
            /\ wToken' = [wToken EXCEPT ![w] = 0]
        ELSE
            /\ wPhase' = [wPhase EXCEPT ![w] = "idle"]
            /\ wToken' = [wToken EXCEPT ![w] = 0]
-           /\ UNCHANGED <<remoteOid, leaseStatus, leaseHolder>>
+           /\ UNCHANGED <<remoteOid, leaseStatus, skewGraceElapsed, leaseHolder>>
     /\ UNCHANGED <<
         remoteExists, leaseToken, prevLeaseToken, revokedTokens, wSnapOid,
-        lastCommitToken, stolenActiveLease, staleOrUnfencedCommit,
+        lastCommitToken, stolenActiveLease, prematureSkewSteal, staleOrUnfencedCommit,
         monotonicTokenViolation, revokedCommitViolation
        >>
 
@@ -206,9 +239,9 @@ WriteWithFencingToken(w) ==
             /\ lastCommitToken' = IF tok > lastCommitToken THEN tok ELSE lastCommitToken
             /\ monotonicTokenViolation' = IF tok < lastCommitToken THEN TRUE ELSE monotonicTokenViolation
             /\ UNCHANGED <<
-                remoteExists, remoteOid, leaseStatus, leaseHolder, leaseToken,
+                remoteExists, remoteOid, leaseStatus, skewGraceElapsed, leaseHolder, leaseToken,
                 prevLeaseToken, revokedTokens, wPhase, wSnapOid, wToken,
-                stolenActiveLease, staleOrUnfencedCommit, revokedCommitViolation
+                stolenActiveLease, prematureSkewSteal, staleOrUnfencedCommit, revokedCommitViolation
                >>
         ELSE IF AllowBuggyRace THEN
             \* Buggy variant: omits verify_fencing_token check before commit
@@ -217,51 +250,67 @@ WriteWithFencingToken(w) ==
             /\ revokedCommitViolation' = IF tok \in revokedTokens THEN TRUE ELSE revokedCommitViolation
             /\ lastCommitToken' = IF tok > lastCommitToken THEN tok ELSE lastCommitToken
             /\ UNCHANGED <<
-                remoteExists, remoteOid, leaseStatus, leaseHolder, leaseToken,
+                remoteExists, remoteOid, leaseStatus, skewGraceElapsed, leaseHolder, leaseToken,
                 prevLeaseToken, revokedTokens, wPhase, wSnapOid, wToken,
-                stolenActiveLease
+                stolenActiveLease, prematureSkewSteal
                >>
         ELSE
             \* Fixed protocol: verify_fencing_token fails closed, worker drops stale lease
             /\ wPhase' = [wPhase EXCEPT ![w] = "idle"]
             /\ wToken' = [wToken EXCEPT ![w] = 0]
             /\ UNCHANGED <<
-                remoteExists, remoteOid, leaseStatus, leaseHolder, leaseToken,
+                remoteExists, remoteOid, leaseStatus, skewGraceElapsed, leaseHolder, leaseToken,
                 prevLeaseToken, revokedTokens, wSnapOid, lastCommitToken,
-                stolenActiveLease, staleOrUnfencedCommit, monotonicTokenViolation,
+                stolenActiveLease, prematureSkewSteal, staleOrUnfencedCommit, monotonicTokenViolation,
                 revokedCommitViolation
                >>
 
 \* ---------------------------------------------------------------------------
-\* TTL Expiry & Human Maintainer Revocation
+\* TTL Expiry, Clock-Skew Grace Window & Human Maintainer Revocation
 \* ---------------------------------------------------------------------------
 
 ExpireLease ==
     /\ remoteExists
     /\ leaseStatus = "active"
-    /\ leaseStatus' = "expired"
-    \* Note: paused worker remains in wPhase[w] = "holding" with stale wToken[w]
+    \* Lease enters conservative skew grace window before peers may take over
+    /\ leaseStatus' = "grace"
+    /\ skewGraceElapsed' = FALSE
     /\ UNCHANGED <<
         remoteExists, remoteOid, leaseHolder, leaseToken, prevLeaseToken,
         revokedTokens, wPhase, wSnapOid, wToken, lastCommitToken,
-        stolenActiveLease, staleOrUnfencedCommit, monotonicTokenViolation,
+        stolenActiveLease, prematureSkewSteal, staleOrUnfencedCommit, monotonicTokenViolation,
+        revokedCommitViolation
+       >>
+
+AdvanceSkewGrace ==
+    /\ remoteExists
+    /\ leaseStatus = "grace"
+    /\ ~skewGraceElapsed
+    \* After skew grace elapses, peers may safely probe and CAS-takeover
+    /\ leaseStatus' = "expired"
+    /\ skewGraceElapsed' = TRUE
+    /\ UNCHANGED <<
+        remoteExists, remoteOid, leaseHolder, leaseToken, prevLeaseToken,
+        revokedTokens, wPhase, wSnapOid, wToken, lastCommitToken,
+        stolenActiveLease, prematureSkewSteal, staleOrUnfencedCommit, monotonicTokenViolation,
         revokedCommitViolation
        >>
 
 HumanRevoke ==
     /\ remoteExists
-    /\ leaseStatus \in {"active", "expired"}
+    /\ leaseStatus \in {"active", "grace", "expired"}
     /\ leaseToken < MaxToken
     /\ remoteOid < MaxOid
     /\ revokedTokens' = revokedTokens \cup {leaseToken}
     /\ prevLeaseToken' = leaseToken
     /\ leaseToken' = leaseToken + 1
     /\ leaseStatus' = "revoked"
+    /\ skewGraceElapsed' = FALSE
     /\ leaseHolder' = "NONE"
     /\ remoteOid' = remoteOid + 1
     /\ UNCHANGED <<
         remoteExists, wPhase, wSnapOid, wToken, lastCommitToken,
-        stolenActiveLease, staleOrUnfencedCommit, monotonicTokenViolation,
+        stolenActiveLease, prematureSkewSteal, staleOrUnfencedCommit, monotonicTokenViolation,
         revokedCommitViolation
        >>
 
@@ -272,10 +321,12 @@ HumanRevoke ==
 Next ==
     \/ (\E w \in Workers : ProbeForAcquire(w))
     \/ (\E w \in Workers : CasAcquire(w))
+    \/ (\E w \in Workers : PrematureSkewSteal(w))
     \/ (\E w \in Workers : RenewLease(w))
     \/ (\E w \in Workers : ReleaseLease(w))
     \/ (\E w \in Workers : WriteWithFencingToken(w))
     \/ ExpireLease
+    \/ AdvanceSkewGrace
     \/ HumanRevoke
 
 Spec == Init /\ [][Next]_vars
@@ -305,5 +356,8 @@ InvRevokedTokenCannotCommit ==
     /\ (\A w \in Workers :
             (wPhase[w] = "holding" /\ wToken[w] \in revokedTokens) =>
                 ~(remoteExists /\ leaseStatus = "active" /\ leaseHolder = w /\ wToken[w] = leaseToken))
+
+InvNoPrematureSkewSteal ==
+    ~prematureSkewSteal
 
 ====
