@@ -1,6 +1,6 @@
-"""10-Second Repo X-Ray & Reversible Onboarding Engine for EOS (`eos init`).
+"""10-Second Repo X-Ray & Reversible Onboarding Engine for SwarmCNS (`cns init`).
 
-Pure Python 3.9+ stdlib + PyYAML + sibling EOS modules.
+Pure Python 3.9+ stdlib + PyYAML + sibling SwarmCNS modules.
 - Zero network imports (`urllib`, `http`, `socket`, `ssl`, `requests`, etc.).
 - Zero nested ``epic_lock`` + ``board_lock``.
 - Never writes ephemeral ``uvx`` / ``pipx`` / cache virtualenv paths into repo configs.
@@ -491,6 +491,15 @@ AUTOPILOT_COST_ADVISORY = (
     "and consider cheaper/local models via `cns models status` to avoid runaway token burn."
 )
 
+THIN_GITIGNORE_ENTRIES: tuple[str, ...] = (
+    ".cns-site/",
+    ".cns-chat/",
+    ".cns-board/",
+    ".cns-local/",
+    "internal/private/",
+    "**/.cns.lock",
+)
+
 REQUIRED_GITIGNORE_ENTRIES: tuple[str, ...] = (
     ".cns-site/",
     ".cns-chat/",
@@ -695,6 +704,14 @@ _CURSOR_RULE_FRONTMATTER = (
 )
 
 CNS_INIT_RULE_BLOCK_BODY = (
+    "# SwarmCNS — Repo Pointer\n\n"
+    "This repo uses SwarmCNS (`cns/cns_repo_config.yaml`, `specs/CNS_HOME.md`).\n\n"
+    "1. **First run (ask first):** If `cns` is missing, ask the user before installing (`pip install swarmcns` or `uvx swarmcns`). Never install or run `cns join` silently.\n"
+    "2. **Rehydrate first:** Read `specs/CNS_HOME.md` and the active epic's `_cns/STATE.md`, `DECISIONS.md`, and `work/<ID>.md` before editing.\n"
+    "3. **Ownership:** Claim via `cns claim <ID> --agent <you> --epic <EPIC> --owns-paths <files>`, stage explicit paths, then `cns release` and `cns checkpoint`."
+)
+
+CNS_INIT_RULE_BLOCK_BODY_VENDORED = (
     "# SwarmCNS — Always-On Pointer\n\n"
     "When working in this repository (`specs/CNS_HOME.md`, `_cns/`, or `cns/epic.py`):\n\n"
     "1. **Rehydrate first:** Read `specs/CNS_HOME.md` and the active epic's `_cns/STATE.md` "
@@ -713,7 +730,7 @@ def evaluate_init_target_gate(
     is_tty: bool,
     init_mode: str,
 ) -> str:
-    """Pure finite decision gate for ``eos init`` safety checks.
+    """Pure finite decision gate for ``cns init`` safety checks.
 
     Deterministic 96-state truth table (over ``marker_state`` in
     ``("absent", "valid", "malformed")`` and ``init_mode`` in
@@ -744,15 +761,15 @@ def evaluate_init_target_gate(
 
 
 def resolve_framework_dir() -> Path:
-    """Return the active EOS framework directory (checkout ``framework/`` or wheel ``swarmcns_pkg/_framework/``)."""
+    """Return the active SwarmCNS framework directory (checkout ``framework/`` or wheel ``swarmcns_pkg/_framework/``)."""
     here = Path(__file__).resolve().parent
     if (here / "epic.py").is_file():
         return here
-    raise FileNotFoundError(f"EOS framework directory could not be resolved from {here}")
+    raise FileNotFoundError(f"SwarmCNS framework directory could not be resolved from {here}")
 
 
 def resolve_instructions_dir(framework_dir: Path | None = None) -> Path | None:
-    """Return the active EOS instructions directory (trusted ``instructions/``, ``_instructions/`` in wheel, or ``instructions/`` in checkout)."""
+    """Return the active SwarmCNS instructions directory (trusted ``instructions/``, ``_instructions/`` in wheel, or ``instructions/`` in checkout)."""
     fw_dir = framework_dir if framework_dir is not None else resolve_framework_dir()
     for cand in (fw_dir / "instructions", fw_dir.parent / "_instructions", fw_dir.parent / "instructions"):
         if cand.is_dir() and not cand.is_symlink():
@@ -763,16 +780,17 @@ def resolve_instructions_dir(framework_dir: Path | None = None) -> Path | None:
 def validate_tool_path(tool_path: str | None) -> str:
     """Validate configured ``tool_path`` and reject ephemeral ``uvx`` / ``pipx`` / temp paths."""
     if tool_path is None or not str(tool_path).strip():
-        return "cns/epic.py"
+        return "cns"
     cleaned = str(tool_path).strip()
     norm = cleaned.replace("\\", "/").lower()
     if any(marker in norm for marker in _EPHEMERAL_TOOL_PATH_MARKERS):
         raise ValueError(
             f"Refusing ephemeral cache/virtualenv path in cns_repo_config.yaml tool_path: {cleaned!r}"
         )
-    if cleaned not in ("cns/epic.py", "eos/epic.py", "~/.cns/bin/cns", "~/.eos/bin/eos"):
+    allowed = ("cns", "swarmcns", "cns/epic.py", "eos/epic.py", "~/.cns/bin/cns", "~/.eos/bin/eos")
+    if cleaned not in allowed:
         raise ValueError(
-            f"Unsupported tool_path {cleaned!r}; expected 'cns/epic.py', 'eos/epic.py', '~/.cns/bin/cns', or '~/.eos/bin/eos'."
+            f"Unsupported tool_path {cleaned!r}; expected one of {', '.join(repr(x) for x in allowed)}."
         )
     return cleaned
 
@@ -1081,8 +1099,18 @@ def _inspect_repo_docs_and_manifests(
     }
 
 
-def _candidate_rule_paths(root: Path, detected_clients: list[dict[str, Any]]) -> list[str]:
-    """Return repo-relative rule paths to inspect/manage based on existing files and detected IDEs."""
+def _candidate_rule_paths(
+    root: Path,
+    detected_clients: list[dict[str, Any]],
+    *,
+    all_clients: bool = False,
+) -> list[str]:
+    """Return repo-relative rule paths to inspect/manage.
+
+    By default (``all_clients=False``), only existing rule files are patched
+    (falling back to ``AGENTS.md`` when none exist). When ``all_clients=True``,
+    rule files are also created for every detected local IDE.
+    """
     detected_ids = {str(c.get("client_id")) for c in detected_clients}
     targets: list[str] = []
 
@@ -1092,12 +1120,12 @@ def _candidate_rule_paths(root: Path, detected_clients: list[dict[str, Any]]) ->
 
     if (root / "AGENTS.md").exists() or (root / "AGENTS.md").is_symlink():
         _add("AGENTS.md")
-    if (root / "CLAUDE.md").exists() or (root / "CLAUDE.md").is_symlink() or "claude" in detected_ids:
+    if (root / "CLAUDE.md").exists() or (root / "CLAUDE.md").is_symlink() or (all_clients and "claude" in detected_ids):
         _add("CLAUDE.md")
     if (
         (root / "GEMINI.md").exists()
         or (root / "GEMINI.md").is_symlink()
-        or "gemini-cli" in detected_ids
+        or (all_clients and "gemini-cli" in detected_ids)
     ):
         _add("GEMINI.md")
     if (
@@ -1110,9 +1138,9 @@ def _candidate_rule_paths(root: Path, detected_clients: list[dict[str, Any]]) ->
         or (root / ".cursor" / "rules" / "eos.mdc").is_symlink()
     ):
         _add(".cursor/rules/eos.mdc")
-    elif "cursor" in detected_ids:
+    elif all_clients and "cursor" in detected_ids:
         _add(".cursor/rules/cns.mdc")
-    if (root / ".clinerules").exists() or (root / ".clinerules").is_symlink() or "cline" in detected_ids:
+    if (root / ".clinerules").exists() or (root / ".clinerules").is_symlink() or (all_clients and "cline" in detected_ids):
         _add(".clinerules")
     if (
         (root / ".roo" / "rules" / "cns.md").exists()
@@ -1124,11 +1152,11 @@ def _candidate_rule_paths(root: Path, detected_clients: list[dict[str, Any]]) ->
         or (root / ".roo" / "rules" / "eos.md").is_symlink()
     ):
         _add(".roo/rules/eos.md")
-    elif "roo" in detected_ids:
+    elif all_clients and "roo" in detected_ids:
         _add(".roo/rules/cns.md")
-    if (root / "opencode.md").exists() or (root / "opencode.md").is_symlink() or "opencode" in detected_ids:
+    if (root / "opencode.md").exists() or (root / "opencode.md").is_symlink() or (all_clients and "opencode" in detected_ids):
         _add("opencode.md")
-    if (root / ".windsurfrules").exists() or (root / ".windsurfrules").is_symlink() or "windsurf" in detected_ids:
+    if (root / ".windsurfrules").exists() or (root / ".windsurfrules").is_symlink() or (all_clients and "windsurf" in detected_ids):
         _add(".windsurfrules")
 
     if not targets:
@@ -1196,6 +1224,7 @@ def xray_repo(
     *,
     scan_todos: bool = False,
     home_dir: Path | str | None = None,
+    all_clients: bool = False,
     store: Any = None,
     viewer: Any = None,
 ) -> dict[str, Any]:
@@ -1220,7 +1249,7 @@ def xray_repo(
             "branch": None,
         }
     clients = cns_clients.detect_installed_clients(resolved_root, home_dir=home_dir)
-    rule_targets = _candidate_rule_paths(resolved_root, clients)
+    rule_targets = _candidate_rule_paths(resolved_root, clients, all_clients=all_clients)
     is_sym, marker_state, marker_states = _inspect_target_symlinks_and_markers(
         raw_root,
         resolved_root,
@@ -1291,6 +1320,8 @@ def xray_repo(
         "todo_files_scanned": files_scanned,
         "todos": todos,
         "existing_epics": existing_epics,
+        "has_cns_config": cns_config.resolve_repo_config_file(resolved_root) is not None,
+        "runtime_mode": cns_config.get_repo_runtime_mode(resolved_root),
         "has_eos_dir": (resolved_root / "cns" / "epic.py").is_file() or (resolved_root / "eos" / "epic.py").is_file(),
         "posture_info": posture_info,
         "rule_lint": {
@@ -1302,12 +1333,18 @@ def xray_repo(
     }
 
 
-def build_rule_file_content(rel_path: str, existing_text: str) -> str:
+def build_rule_file_content(
+    rel_path: str,
+    existing_text: str,
+    *,
+    vendored: bool = False,
+) -> str:
     """Build updated rule file text in memory and pre-flight validate with ``cns_rules_lint``."""
-    block_body = CNS_INIT_RULE_BLOCK_BODY.strip("\n")
+    raw_block = CNS_INIT_RULE_BLOCK_BODY_VENDORED if vendored else CNS_INIT_RULE_BLOCK_BODY
+    block_body = raw_block.strip("\n")
     if len(block_body) >= MAX_INIT_RULE_BLOCK_CHARS:
         raise ValueError(
-            f"EOS pointer block length ({len(block_body)}) exceeds {MAX_INIT_RULE_BLOCK_CHARS} chars"
+            f"SwarmCNS pointer block length ({len(block_body)}) exceeds {MAX_INIT_RULE_BLOCK_CHARS} chars"
         )
 
     block_lint = cns_rules_lint.lint_rule_text(
@@ -1315,7 +1352,7 @@ def build_rule_file_content(rel_path: str, existing_text: str) -> str:
         display_path=rel_path,
     )
     if not block_lint["strict_ok"]:
-        raise ValueError(f"Generated EOS rule snippet failed lint pre-flight: {block_lint['findings']}")
+        raise ValueError(f"Generated SwarmCNS rule snippet failed lint pre-flight: {block_lint['findings']}")
 
     if rel_path in (".cursor/rules/cns.mdc", ".cursor/rules/eos.mdc") and not existing_text.strip():
         candidate = _CURSOR_RULE_FRONTMATTER + cns_clients.apply_marker_rule("", block_body)
@@ -1330,6 +1367,16 @@ def build_rule_file_content(rel_path: str, existing_text: str) -> str:
     return candidate
 
 
+def _quote_min_cns_version_yaml(yaml_text: str) -> str:
+    """Ensure ``min_cns_version`` is double-quoted in serialized YAML."""
+    return re.sub(
+        r"^(min_cns_version:\s*)(?!['\"])(\S.*)$",
+        r'\1"\2"',
+        yaml_text,
+        flags=re.MULTILINE,
+    )
+
+
 def _build_repo_config_yaml(
     repo_root: Path,
     *,
@@ -1338,11 +1385,15 @@ def _build_repo_config_yaml(
     push_policy: str = "no_push",
     repo_posture: str = "private_may_publish",
     profile: str = "light",
+    runtime: str = "cli",
+    auto_sync: bool = True,
+    min_cns_version: str = "2.8.0",
 ) -> str:
     safe_tool_path = validate_tool_path(tool_path)
     raw_name = repo_root.name or "project"
     repo_id = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_name).strip("-") or "project"
     clean_profile = "full" if str(profile or "").strip().lower() == "full" else "light"
+    clean_runtime = "vendored" if str(runtime or "").strip().lower() == "vendored" else "cli"
     eff_cm = True if (clean_profile == "full" and cross_model is not False) else bool(cross_model)
 
     skeptic_cfg: dict[str, Any]
@@ -1357,8 +1408,31 @@ def _build_repo_config_yaml(
             "require_different_model_family": False,
         }
 
-    cfg_obj: dict[str, Any] = {
+    if clean_runtime == "cli":
+        cfg_obj: dict[str, Any] = {
+            "repo_id": repo_id,
+            "runtime": "cli",
+            "min_cns_version": str(min_cns_version),
+            "adoption": {"profile": clean_profile},
+            "push_policy": push_policy,
+            "privacy": {"repo_posture": repo_posture},
+            "tool_path": safe_tool_path,
+            "sync": {
+                "auto_refs": bool(auto_sync),
+                "remote": "origin",
+                "timeout_seconds": 8,
+                "read_only_fallback": True,
+            },
+            "skeptic": skeptic_cfg,
+        }
+        if clean_profile == "full":
+            cfg_obj["worktree"] = {"enabled": True}
+            cfg_obj["validate"] = {"worktree_check": True}
+        return _quote_min_cns_version_yaml(yaml.safe_dump(cfg_obj, sort_keys=False, allow_unicode=True))
+
+    cfg_obj = {
         "repo_id": repo_id,
+        "runtime": "vendored",
         "approval_authority": "Project Owner",
         "adoption": {"profile": clean_profile},
         "epic_id": {
@@ -1503,6 +1577,7 @@ def _copy_framework_into_repo(
             push_policy=push_policy,
             repo_posture=repo_posture,
             profile=profile,
+            runtime="vendored",
         )
         _spi_write_text(cfg_dest, cfg_text, repo_root=target_root)
         written.append(f"{runtime_rel}/cns_repo_config.yaml")
@@ -1524,13 +1599,60 @@ def _copy_framework_into_repo(
     return written
 
 
-def _ensure_gitignore_entries(target_root: Path, *, store: Any = None, viewer: Any = None) -> bool:
+def _write_thin_repo_config(
+    target_root: Path,
+    *,
+    tool_path: str,
+    cross_model: bool,
+    push_policy: str = "no_push",
+    repo_posture: str = "private_may_publish",
+    profile: str = "light",
+    auto_sync: bool = True,
+) -> list[str]:
+    """Write strictly declarative ``cns/cns_repo_config.yaml`` (zero .py, zero CNS_MANIFEST.json)."""
+    runtime_rel = (
+        "eos"
+        if ((target_root / "eos" / "cns_repo_config.yaml").is_file() and not (target_root / "cns").exists())
+        else "cns"
+    )
+    target_cns = target_root / runtime_rel
+    if target_cns.is_symlink():
+        raise ValueError(f"Refusing symlinked {runtime_rel}/ directory: {target_cns}")
+    target_cns.mkdir(parents=True, exist_ok=True)
+    cfg_dest = target_cns / "cns_repo_config.yaml"
+    legacy_cfg = target_cns / "eos_repo_config.yaml"
+    if cfg_dest.is_symlink():
+        raise ValueError(f"Refusing symlinked config destination: {cfg_dest}")
+    if cfg_dest.exists() or legacy_cfg.exists():
+        return []
+    cfg_text = _build_repo_config_yaml(
+        target_root,
+        tool_path=tool_path,
+        cross_model=cross_model,
+        push_policy=push_policy,
+        repo_posture=repo_posture,
+        profile=profile,
+        runtime="cli",
+        auto_sync=auto_sync,
+    )
+    _spi_write_text(cfg_dest, cfg_text, repo_root=target_root)
+    return [f"{runtime_rel}/cns_repo_config.yaml"]
+
+
+def _ensure_gitignore_entries(
+    target_root: Path,
+    *,
+    thin: bool = False,
+    store: Any = None,
+    viewer: Any = None,
+) -> bool:
     gi_path = target_root / ".gitignore"
     if gi_path.is_symlink():
         raise ValueError(f"Refusing symlinked .gitignore: {gi_path}")
     existing = _spi_read_text(gi_path, repo_root=target_root, store=store, viewer=viewer) if gi_path.is_file() else ""
     existing_lines = {line.strip() for line in existing.splitlines() if line.strip()}
-    missing = [entry for entry in REQUIRED_GITIGNORE_ENTRIES if entry not in existing_lines]
+    required = THIN_GITIGNORE_ENTRIES if thin else REQUIRED_GITIGNORE_ENTRIES
+    missing = [entry for entry in required if entry not in existing_lines]
     if not missing:
         return False
     prefix = existing
@@ -1541,6 +1663,40 @@ def _ensure_gitignore_entries(target_root: Path, *, store: Any = None, viewer: A
     addition = "# SwarmCNS local runtime & private artifacts\n" + "\n".join(missing) + "\n"
     _spi_write_text(gi_path, prefix + addition, repo_root=target_root, store=store)
     return True
+
+
+def _write_home_doc_only(target_root: Path, xray: dict[str, Any]) -> tuple[str | None, list[str]]:
+    """Write minimal ``specs/CNS_HOME.md`` for Thin Repos without scaffolding a starter epic."""
+    specs_dir = target_root / "specs"
+    if specs_dir.is_symlink():
+        raise ValueError(f"Refusing symlinked specs/ directory: {specs_dir}")
+    specs_dir.mkdir(parents=True, exist_ok=True)
+    home_path = specs_dir / "CNS_HOME.md"
+    legacy_home_path = specs_dir / "EOS_HOME.md"
+    if home_path.is_symlink():
+        raise ValueError(f"Refusing symlinked {home_path}")
+    existing_epics = xray.get("existing_epics") or []
+    first_epic = str(existing_epics[0]) if existing_epics else None
+    if home_path.exists() or legacy_home_path.exists():
+        return first_epic, []
+    if first_epic:
+        content = (
+            "# SwarmCNS Home\n\n"
+            f"- **Active Epic:** `{first_epic}`\n"
+            "- **CLI:** `cns` (configured in `cns/cns_repo_config.yaml`, `runtime: cli`)\n"
+            "- **Dashboard:** `cns ui --port 8765`\n"
+        )
+    else:
+        content = (
+            "# SwarmCNS Home\n\n"
+            "Short entrypoint for humans and AI agents. Rehydrate from here and any active epic's `_cns/STATE.md`.\n\n"
+            "- **CLI:** `cns` (configured in `cns/cns_repo_config.yaml`, `runtime: cli`)\n"
+            "- **Dashboard:** `cns ui --port 8765`\n"
+            "- **Start an epic:** `cns init-epic --id EPIC_001_<XXX> --title \"<Title>\"`\n"
+            "- **Team join:** `cns join` (read-only/local-only until you opt in)\n"
+        )
+    _spi_write_text(home_path, content, repo_root=target_root)
+    return first_epic, ["specs/CNS_HOME.md"]
 
 
 def _scaffold_starter_epic(target_root: Path, xray: dict[str, Any]) -> dict[str, Any]:
@@ -1704,20 +1860,29 @@ def _verify_repo_after_apply(target_root: Path, starter_epic_rel: str | None) ->
     }
 
 
-def _plan_apply_actions(target_root: Path, xray: dict[str, Any]) -> list[str]:
+def _plan_apply_actions(
+    target_root: Path,
+    xray: dict[str, Any],
+    *,
+    vendor: bool = False,
+    with_starter: bool = False,
+) -> list[str]:
     runtime_rel = "eos" if ((target_root / "eos" / "epic.py").is_file() and not (target_root / "cns").exists()) else "cns"
-    planned = [f"{runtime_rel}/ (SwarmCNS framework runtime + CNS_MANIFEST.json)", f"{runtime_rel}/cns_repo_config.yaml", ".gitignore"]
+    if vendor:
+        planned = [f"{runtime_rel}/ (SwarmCNS framework runtime + CNS_MANIFEST.json)", f"{runtime_rel}/cns_repo_config.yaml", ".gitignore"]
+    else:
+        planned = [f"{runtime_rel}/cns_repo_config.yaml", ".gitignore"]
     for rel in xray.get("rule_targets") or ["AGENTS.md"]:
         planned.append(f"{rel} (wrapped in {cns_clients.CNS_MARKER_START} ... {cns_clients.CNS_MARKER_END})")
-    if not xray.get("existing_epics"):
-        planned.append("specs/CNS_HOME.md")
+    planned.append("specs/CNS_HOME.md")
+    if with_starter and not xray.get("existing_epics"):
         starter_id = "EPIC_001_XRY" if (xray.get("todo_scan_enabled") and xray.get("todos")) or xray.get("roadmap_items") else "EPIC_000_CNS"
         planned.append(f"specs/{starter_id}/")
     return planned
 
 
 def _uninstall_repo_eos(target_root: Path, xray: dict[str, Any]) -> dict[str, Any]:
-    """Reversibly strip SwarmCNS marker blocks and remove installed runtime files without touching user prose or specs."""
+    """Reversibly strip SwarmCNS marker blocks and remove installed runtime/config files without touching user prose or specs."""
     removed_files: list[str] = []
     updated_files: list[str] = []
 
@@ -1758,7 +1923,7 @@ def _uninstall_repo_eos(target_root: Path, xray: dict[str, Any]) -> dict[str, An
         cns_dir = target_root / runtime_rel
         if cns_dir.is_dir() and not cns_dir.is_symlink():
             cns_res = cns_dir.resolve()
-            # Remove only SwarmCNS-managed manifest files + config/manifest, then prune empty dirs
+            # Remove SwarmCNS-managed config, and only walk framework files when vendored or manifested.
             known_rels: set[str] = {
                 MANIFEST_FILENAME,
                 "EOS_MANIFEST.json",
@@ -1769,9 +1934,11 @@ def _uninstall_repo_eos(target_root: Path, xray: dict[str, Any]) -> dict[str, An
                 "EPIC_DEVELOPMENT_DISCIPLINE.md",
             }
             cs = _storage_spi()
+            has_manifest = False
             for m_name in (MANIFEST_FILENAME, "EOS_MANIFEST.json"):
                 manifest_path = cns_dir / m_name
                 if manifest_path.is_file() and not manifest_path.is_symlink():
+                    has_manifest = True
                     try:
                         m_data = json.loads(_spi_read_text(manifest_path, repo_root=target_root))
                         if isinstance(m_data, dict) and isinstance(m_data.get("file_sha256"), dict):
@@ -1780,9 +1947,10 @@ def _uninstall_repo_eos(target_root: Path, xray: dict[str, Any]) -> dict[str, An
                         raise
                     except (OSError, ValueError, cs.StorageError):
                         pass
-            for src in fw_dir.rglob("*"):
-                if src.is_file() and not src.is_symlink() and "__pycache__" not in src.parts:
-                    known_rels.add(src.relative_to(fw_dir).as_posix())
+            if has_manifest or (cns_dir / "epic.py").is_file():
+                for src in fw_dir.rglob("*"):
+                    if src.is_file() and not src.is_symlink() and "__pycache__" not in src.parts:
+                        known_rels.add(src.relative_to(fw_dir).as_posix())
 
             for rel_cns in sorted(known_rels):
                 cand = cns_dir / rel_cns
@@ -1835,7 +2003,12 @@ def run_repo_init(
     profile: str = "light",
     no_open: bool = False,
     allow_non_git: bool = False,
-    tool_path: str = "cns/epic.py",
+    tool_path: str | None = None,
+    vendor: bool = False,
+    runtime: str | None = None,
+    with_starter: bool | None = None,
+    all_clients: bool = False,
+    auto_sync: bool = True,
     home_dir: Path | str | None = None,
     is_tty: bool | None = None,
     input_fn: Callable[[str], str] | None = None,
@@ -1846,8 +2019,28 @@ def run_repo_init(
     service_os: str | None = None,
     service_target_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Run 10-second Repo X-Ray and reversible onboarding (or dry-run / trial / uninstall)."""
-    validate_tool_path(tool_path)
+    """Run 10-second Repo X-Ray and reversible onboarding (Thin-Repo ``runtime: cli`` by default)."""
+    if runtime is not None:
+        clean_rt = str(runtime).strip().lower()
+        if clean_rt in ("cli", "thin"):
+            eff_vendor = False
+        elif clean_rt in ("vendored", "vendor"):
+            eff_vendor = True
+        else:
+            return {
+                "ok": False,
+                "status": "refused",
+                "exit_code": 2,
+                "gate": "refuse_invalid_runtime",
+                "error": f"Invalid --runtime {runtime!r}; expected 'cli' or 'vendored'.",
+            }
+    else:
+        eff_vendor = bool(vendor)
+    eff_with_starter = eff_vendor if with_starter is None else bool(with_starter)
+    eff_runtime = "vendored" if eff_vendor else "cli"
+    eff_tool_path = validate_tool_path(
+        ("cns/epic.py" if eff_vendor else "cns") if tool_path is None else tool_path
+    )
     clean_profile = str(profile or "light").strip().lower()
     if clean_profile not in ("light", "full"):
         return {
@@ -1893,7 +2086,7 @@ def run_repo_init(
         else ("uninstall" if uninstall else ("yes" if yes else "interactive"))
     )
 
-    xray = xray_repo(raw_root, scan_todos=scan_todos, home_dir=home_dir)
+    xray = xray_repo(raw_root, scan_todos=scan_todos, home_dir=home_dir, all_clients=all_clients)
     resolved_root = Path(xray["repo_root"])
 
     gate = evaluate_init_target_gate(
@@ -1911,7 +2104,7 @@ def run_repo_init(
             "exit_code": 2,
             "gate": gate,
             "xray": xray,
-            "error": f"Refusing symlinked target or EOS/rule path inside {raw_root}.",
+            "error": f"Refusing symlinked target or SwarmCNS/rule path inside {raw_root}.",
         }
     if gate == "refuse_malformed_markers":
         return {
@@ -1922,7 +2115,7 @@ def run_repo_init(
             "xray": xray,
             "error": (
                 "Malformed, unpaired, or nested <!-- cns:start --> / <!-- cns:end --> markers detected; "
-                "fix markers manually before re-running `eos init`."
+                "fix markers manually before re-running `cns init`."
             ),
         }
     if gate == "refuse_non_tty_without_yes":
@@ -1983,7 +2176,12 @@ def run_repo_init(
 
     if dry_run:
         trial_dir = resolved_root.parent / f"{resolved_root.name}-cns-trial" if trial else None
-        planned = _plan_apply_actions(trial_dir or resolved_root, xray)
+        planned = _plan_apply_actions(
+            trial_dir or resolved_root,
+            xray,
+            vendor=eff_vendor,
+            with_starter=eff_with_starter,
+        )
         svc_preview: dict[str, Any] | None = None
         if install_services:
             import cns_service as _eos_service  # noqa: PLC0415
@@ -2015,6 +2213,11 @@ def run_repo_init(
             "xray": xray,
             "trial": bool(trial),
             "trial_dir": str(trial_dir) if trial_dir else None,
+            "runtime": eff_runtime,
+            "vendor": eff_vendor,
+            "with_starter": eff_with_starter,
+            "all_clients": bool(all_clients),
+            "auto_sync": bool(auto_sync),
             "planned_files": planned,
             "cross_model": bool(cross_model) if cross_model is not None else False,
             "repo_posture": preview_posture,
@@ -2035,7 +2238,7 @@ def run_repo_init(
             "gate": gate,
             "xray": xray,
             **res_un,
-            "message": f"Reversibly removed EOS markers and runtime files from {resolved_root}.",
+            "message": f"Reversibly removed SwarmCNS markers and runtime files from {resolved_root}.",
         }
 
     # Resolve interactive confirmations & Cross-Model Writer != Auditor opt-in
@@ -2053,7 +2256,7 @@ def run_repo_init(
         eff_cross_model = bool(cross_model)
 
     if eff_tty and init_mode == "interactive" and not trial:
-        apply_ans = prompt_reader(f"Apply EOS onboarding setup to {resolved_root}? [Y/n]: ")
+        apply_ans = prompt_reader(f"Apply SwarmCNS onboarding setup to {resolved_root}? [Y/n]: ")
         if apply_ans.strip().lower() in ("n", "no"):
             return {
                 "ok": False,
@@ -2061,7 +2264,7 @@ def run_repo_init(
                 "exit_code": 0,
                 "gate": gate,
                 "xray": xray,
-                "message": "EOS init cancelled by user; zero files modified.",
+                "message": "SwarmCNS init cancelled by user; zero files modified.",
             }
 
     # Strictly opt-in background service consent (never silent in non-interactive/--yes runs; defaults to N)
@@ -2178,7 +2381,7 @@ def run_repo_init(
             }
         existing_txt = _spi_read_text(dest, repo_root=target_root) if dest.is_file() else ""
         try:
-            updated_txt = build_rule_file_content(rel, existing_txt)
+            updated_txt = build_rule_file_content(rel, existing_txt, vendored=eff_vendor)
         except (ValueError, cns_clients.MarkerRuleError) as exc:
             return {
                 "ok": False,
@@ -2190,15 +2393,26 @@ def run_repo_init(
             }
         prepared_rules.append((dest, rel, updated_txt))
 
-    written_files = _copy_framework_into_repo(
-        target_root,
-        tool_path=tool_path,
-        cross_model=eff_cross_model,
-        push_policy="no_push",
-        repo_posture=eff_posture,
-        profile=clean_profile,
-    )
-    if _ensure_gitignore_entries(target_root):
+    if eff_vendor:
+        written_files = _copy_framework_into_repo(
+            target_root,
+            tool_path=eff_tool_path,
+            cross_model=eff_cross_model,
+            push_policy="no_push",
+            repo_posture=eff_posture,
+            profile=clean_profile,
+        )
+    else:
+        written_files = _write_thin_repo_config(
+            target_root,
+            tool_path=eff_tool_path,
+            cross_model=eff_cross_model,
+            push_policy="no_push",
+            repo_posture=eff_posture,
+            profile=clean_profile,
+            auto_sync=bool(auto_sync),
+        )
+    if _ensure_gitignore_entries(target_root, thin=not eff_vendor):
         written_files.append(".gitignore")
 
     ledger_override: Path | None = None
@@ -2236,9 +2450,15 @@ def run_repo_init(
         _spi_write_text(dest, updated_txt, repo_root=target_root)
         written_files.append(rel)
 
-    target_xray = xray_repo(target_root, scan_todos=scan_todos, home_dir=home_dir)
-    starter_res = _scaffold_starter_epic(target_root, target_xray)
-    verify_res = _verify_repo_after_apply(target_root, starter_res.get("epic_dir"))
+    target_xray = xray_repo(target_root, scan_todos=scan_todos, home_dir=home_dir, all_clients=all_clients)
+    if eff_with_starter:
+        starter_res = _scaffold_starter_epic(target_root, target_xray)
+        verify_res = _verify_repo_after_apply(target_root, starter_res.get("epic_dir"))
+    else:
+        first_epic, home_written = _write_home_doc_only(target_root, target_xray)
+        written_files.extend(home_written)
+        starter_res = {"created": False, "epic_dir": first_epic, "cards": []}
+        verify_res = _verify_repo_after_apply(target_root, None)
 
     services_result: dict[str, Any] | None = None
     if eff_install_services:
@@ -2266,19 +2486,24 @@ def run_repo_init(
 
     badge_md = build_verified_badge_snippet(resolved_root)
     starter_epic_dir = str(starter_res.get("epic_dir") or "specs/EPIC_001_...")
-    next_steps = (
-        [
+    if trial and eff_vendor:
+        next_steps = [
             f"python3 {trial_dir_str}/cns/epic.py site serve --writable --port 8766",
             f"python3 {trial_dir_str}/cns/epic.py ready --epic {starter_epic_dir}",
             f"python3 {trial_dir_str}/cns/epic.py mcp config --client claude",
         ]
-        if trial
-        else [
+    elif trial:
+        next_steps = [
+            f"cns --repo {trial_dir_str} ui --port 8766",
+            f"cns --repo {trial_dir_str} ready --epic {starter_epic_dir}",
+            f"cns --repo {trial_dir_str} mcp config --client claude",
+        ]
+    else:
+        next_steps = [
             "cns ui --port 8766",
             f"cns ready --epic {starter_epic_dir}",
             "cns mcp config --client <claude|cursor|codex|antigravity>",
         ]
-    )
 
     return {
         "ok": True,
@@ -2289,6 +2514,11 @@ def run_repo_init(
         "original_repo_root": str(resolved_root),
         "trial": bool(trial),
         "trial_dir": trial_dir_str,
+        "runtime": eff_runtime,
+        "vendor": eff_vendor,
+        "with_starter": eff_with_starter,
+        "all_clients": bool(all_clients),
+        "auto_sync": bool(auto_sync),
         "profile": clean_profile,
         "cross_model": eff_cross_model,
         "cross_model_hint": (
@@ -2303,7 +2533,7 @@ def run_repo_init(
         "install_services": eff_install_services,
         "services_prompt_defaulted": services_prompt_defaulted,
         "services_result": services_result,
-        "tool_path": tool_path,
+        "tool_path": eff_tool_path,
         "xray": xray,
         "written_files": written_files,
         "starter_epic": starter_res,
@@ -2442,7 +2672,10 @@ def format_init_summary(result: dict[str, Any]) -> str:
             lines.append(f"  {b_line}")
     if result.get("trial_dir"):
         lines.append(f"  Trial copy:     {result['trial_dir']}")
-        lines.append(f"  Launch UI:      python3 {result['trial_dir']}/cns/epic.py site serve --writable --port 8766")
+        if result.get("vendor"):
+            lines.append(f"  Launch UI:      python3 {result['trial_dir']}/cns/epic.py site serve --writable --port 8766")
+        else:
+            lines.append(f"  Launch UI:      cns --repo {result['trial_dir']} ui --port 8766")
     elif result.get("status") == "applied":
         starter = result.get("starter_epic") if isinstance(result.get("starter_epic"), dict) else {}
         epic_dir = str(starter.get("epic_dir") or "specs/EPIC_001_...")
@@ -2741,6 +2974,10 @@ def upgrade_repo_profile(
 
     before_profile = str((loaded.get("adoption") or {}).get("profile") or "light").strip().lower()
     updated = json.loads(json.dumps(loaded))
+    if not cfg_exists:
+        updated.setdefault("runtime", "cli")
+        updated.setdefault("min_cns_version", "2.8.0")
+        updated.setdefault("tool_path", "cns")
     updated.setdefault("adoption", {})
     if not isinstance(updated["adoption"], dict):
         updated["adoption"] = {}
@@ -2789,7 +3026,7 @@ def upgrade_repo_profile(
     backup_path: str | None = None
     if apply:
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        rendered_cfg = yaml.safe_dump(updated, sort_keys=False, allow_unicode=True)
+        rendered_cfg = _quote_min_cns_version_yaml(yaml.safe_dump(updated, sort_keys=False, allow_unicode=True))
         if not is_posix and eff_store is not None:
             caps = eff_store.capabilities()
             mount_id = str(getattr(eff_store, "mount_id", None) or cs.DEFAULT_MOUNT)
@@ -2859,11 +3096,13 @@ def upgrade_repo_profile(
 __all__ = [
     "AUTOPILOT_COST_ADVISORY",
     "CNS_INIT_RULE_BLOCK_BODY",
+    "CNS_INIT_RULE_BLOCK_BODY_VENDORED",
     "MAX_INIT_RULE_BLOCK_CHARS",
     "MAX_TODO_FILE_BYTES",
     "MAX_TODO_ITEMS",
     "MAX_TODO_SCAN_FILES",
     "REQUIRED_GITIGNORE_ENTRIES",
+    "THIN_GITIGNORE_ENTRIES",
     "VALID_INIT_GATE_DECISIONS",
     "VALID_INIT_MARKER_STATES",
     "VALID_INIT_MODES",

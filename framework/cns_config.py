@@ -12,7 +12,9 @@ import subprocess
 import sys
 import threading
 import warnings
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +35,8 @@ def yaml_safe_load(stream: Any) -> Any:
     return yaml.load(stream, Loader=_YAML_SAFE_LOADER)
 
 _CONFIG: dict[str, Any] | None = None
+_REPO_CONFIG_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+_BOUND_REPO_ROOT: ContextVar[Path | None] = ContextVar("cns_bound_repo_root", default=None)
 _TOOL_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG_PATH = _TOOL_DIR / "cns_repo_config.yaml"
 DEFAULT_LEGACY_CONFIG_PATH = _TOOL_DIR / "eos_repo_config.yaml"
@@ -390,10 +394,31 @@ class SwarmCNSConfigError(Exception):
     """The repo config is missing or does not set something the tool needs."""
 
 
+def get_bound_repo_root() -> Path | None:
+    """Return the context-local active repository root bound via ``bind_repo_root()``, if any."""
+    return _BOUND_REPO_ROOT.get()
+
+
+@contextmanager
+def bind_repo_root(repo_root: Path | str | None) -> Iterator[Path | None]:
+    """Bind a repository root to the current execution context for repo-scoped ``load_config()`` calls."""
+    resolved = Path(repo_root).expanduser().resolve() if repo_root is not None else None
+    token = _BOUND_REPO_ROOT.set(resolved)
+    try:
+        yield resolved
+    finally:
+        _BOUND_REPO_ROOT.reset(token)
+
+
 def config_path() -> Path:
     env = get_env(CONFIG_ENV_VAR, LEGACY_CONFIG_ENV_VAR)
     if env:
         return Path(env).expanduser().resolve()
+    bound = _BOUND_REPO_ROOT.get()
+    if bound is not None:
+        bound_cfg = resolve_repo_config_file(bound)
+        if bound_cfg is not None:
+            return bound_cfg
     if DEFAULT_CONFIG_PATH.is_file():
         return DEFAULT_CONFIG_PATH
     if DEFAULT_LEGACY_CONFIG_PATH.is_file():
@@ -401,8 +426,53 @@ def config_path() -> Path:
     return DEFAULT_CONFIG_PATH
 
 
-def load_config() -> dict[str, Any]:
+def _load_yaml_config_cached(path: Path) -> dict[str, Any]:
+    resolved = path.resolve()
+    st = resolved.stat()
+    key = (str(resolved), int(st.st_mtime_ns), int(st.st_size))
+    cached = _REPO_CONFIG_CACHE.get(key)
+    if cached is not None:
+        return cached
+    with resolved.open(encoding="utf-8") as fh:
+        loaded = yaml_safe_load(fh)
+    if not isinstance(loaded, dict):
+        raise SwarmCNSConfigError(f"SwarmCNS repo config {resolved} must be a YAML mapping, got {type(loaded).__name__}")
+    _REPO_CONFIG_CACHE[key] = loaded
+    return loaded
+
+
+def load_config(
+    cfg_path: Path | str | None = None,
+    *,
+    repo_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Load the active repository configuration.
+
+    Resolution order:
+      1. Explicit ``cfg_path`` (raises ``SwarmCNSConfigError`` if missing or invalid).
+      2. Explicit ``repo_root`` (cached by path/mtime/size; returns ``{}`` if uninitialized).
+      3. Context-local ``bind_repo_root()`` repo root (if set).
+      4. ``CONFIG_ENV_VAR`` / bundled ``DEFAULT_CONFIG_PATH`` singleton fallback.
+    """
     global _CONFIG
+    if cfg_path is not None:
+        path = Path(cfg_path).expanduser().resolve()
+        if not path.is_file():
+            raise SwarmCNSConfigError(f"SwarmCNS repo config not found at {path}.")
+        return _load_yaml_config_cached(path)
+
+    eff_root = Path(repo_root).expanduser().resolve() if repo_root is not None else _BOUND_REPO_ROOT.get()
+    if eff_root is not None:
+        cand = resolve_repo_config_file(eff_root)
+        if cand is not None and cand.is_file():
+            return _load_yaml_config_cached(cand)
+        env = get_env(CONFIG_ENV_VAR, LEGACY_CONFIG_ENV_VAR)
+        if env:
+            env_path = Path(env).expanduser().resolve()
+            if env_path.is_file():
+                return _load_yaml_config_cached(env_path)
+        return {}
+
     if _CONFIG is not None:
         return _CONFIG
     path = config_path()
@@ -418,6 +488,163 @@ def load_config() -> dict[str, Any]:
         raise SwarmCNSConfigError(f"SwarmCNS repo config {path} must be a YAML mapping, got {type(loaded).__name__}")
     _CONFIG = loaded
     return _CONFIG
+
+
+def get_repo_runtime_mode(
+    repo_root: Path | str,
+    cfg: dict[str, Any] | None = None,
+) -> str:
+    """Return ``'cli'``, ``'vendored'``, or ``'none'`` for ``repo_root``."""
+    root = Path(repo_root).expanduser().resolve()
+    eff_cfg = cfg if isinstance(cfg, dict) else load_repo_config(repo_root=root)
+    raw_rt = eff_cfg.get("runtime") if isinstance(eff_cfg, dict) else None
+    if isinstance(raw_rt, str):
+        norm = raw_rt.strip().lower()
+        if norm in ("cli", "thin"):
+            return "cli"
+        if norm in ("vendored", "vendor"):
+            return "vendored"
+    if (root / "cns" / "epic.py").is_file() or (root / "eos" / "epic.py").is_file():
+        return "vendored"
+    cfg_file = resolve_repo_config_file(root)
+    if cfg_file is not None:
+        if cfg_file.parent == root / "framework" and (root / "framework" / "epic.py").is_file():
+            return "vendored"
+        return "cli"
+    return "none"
+
+
+_SEMVER_RE = re.compile(
+    r"^[vV]?(\d+)(?:\.(\d+))?(?:\.(\d+))?"
+    r"(?:(?:[-.]?(alpha|beta|rc|a|b|pre|preview|dev)([.\-]?\d+)?)|(?:-([0-9A-Za-z.-]+)))?"
+    r"(?:\+[0-9A-Za-z.-]+)?$"
+)
+
+
+def parse_semver_tuple(raw: Any) -> tuple[int, int, int, int, str]:
+    """Parse a semver or PEP 440 version string into ``(major, minor, patch, is_release, prerelease)``.
+
+    Pads missing minor/patch components to 3 integers and orders prereleases below final releases
+    (e.g. ``(2, 8, 0, 0, 'rc1') < (2, 8, 0, 1, '')``).
+    """
+    if isinstance(raw, bool) or raw is None:
+        raise ValueError(f"Invalid version value: {raw!r}")
+    text = str(raw).strip()
+    m = _SEMVER_RE.fullmatch(text)
+    if not m:
+        raise ValueError(f"Invalid semantic version string: {raw!r}")
+    major = int(m.group(1))
+    minor = int(m.group(2) or 0)
+    patch = int(m.group(3) or 0)
+    pep_pre = m.group(4)
+    pep_num = m.group(5) or ""
+    sem_pre = m.group(6)
+    if pep_pre is not None:
+        pre = f"{pep_pre.lower()}{pep_num.lstrip('.-')}"
+        return (major, minor, patch, 0, pre)
+    if sem_pre is not None:
+        return (major, minor, patch, 0, sem_pre.lower())
+    return (major, minor, patch, 1, "")
+
+
+def _detect_runtime_upgrade_hint(repo_root: Path, cfg: dict[str, Any] | None = None) -> str:
+    mode = get_repo_runtime_mode(repo_root, cfg)
+    if mode == "vendored":
+        return f"python3 scripts/install.py --destination {repo_root} --upgrade"
+    here = str(Path(__file__).resolve()).replace("\\", "/").lower()
+    if any(marker in here for marker in ("/.cache/", "/uv/", "/pipx/", "archive-v0")):
+        return "uvx swarmcns@latest"
+    if "/.cns/trusted" in here or "/.eos/trusted" in here:
+        return "python3 scripts/install_global.py --upgrade"
+    return "pip install -U swarmcns"
+
+
+def check_min_cns_version(
+    repo_root: Path | str,
+    *,
+    current_version: str | None = None,
+    mutating: bool = False,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Check whether the running SwarmCNS version satisfies ``min_cns_version`` in repo config."""
+    root = Path(repo_root).expanduser().resolve()
+    eff_cfg = cfg if isinstance(cfg, dict) else load_repo_config(repo_root=root)
+    if current_version is None:
+        try:
+            from cns_version import CNS_VERSION as _cns_ver
+        except ImportError:  # pragma: no cover
+            from .cns_version import CNS_VERSION as _cns_ver  # type: ignore[no-redef]
+        cur_str = str(_cns_ver)
+    else:
+        cur_str = str(current_version)
+
+    raw_req = eff_cfg.get("min_cns_version") if isinstance(eff_cfg, dict) else None
+    if raw_req is None or (isinstance(raw_req, str) and not raw_req.strip()):
+        return {
+            "ok": True,
+            "required": None,
+            "current": cur_str,
+            "severity": "ok",
+            "upgrade_hint": None,
+            "message": "",
+        }
+
+    hint = _detect_runtime_upgrade_hint(root, eff_cfg)
+    severity = "error" if mutating else "warning"
+    if isinstance(raw_req, bool) or not isinstance(raw_req, (str, int, float)):
+        return {
+            "ok": False,
+            "required": str(raw_req),
+            "current": cur_str,
+            "severity": severity,
+            "upgrade_hint": hint,
+            "message": f"Invalid min_cns_version {raw_req!r}; expected a quoted semver string (e.g. \"2.8.0\").",
+        }
+    req_is_unquoted = not isinstance(raw_req, str)
+    req_str = str(raw_req).strip()
+    try:
+        req_tuple = parse_semver_tuple(req_str)
+        cur_tuple = parse_semver_tuple(cur_str)
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "required": req_str,
+            "current": cur_str,
+            "severity": severity,
+            "upgrade_hint": hint,
+            "message": f"Invalid min_cns_version {raw_req!r}: {exc}",
+        }
+
+    quote_note = " (quote min_cns_version as a string in YAML)" if req_is_unquoted else ""
+    if cur_tuple >= req_tuple:
+        if req_is_unquoted:
+            return {
+                "ok": True,
+                "required": req_str,
+                "current": cur_str,
+                "severity": "warning",
+                "upgrade_hint": None,
+                "message": f"min_cns_version {raw_req!r} should be a quoted string (e.g. \"{req_str}\").",
+            }
+        return {
+            "ok": True,
+            "required": req_str,
+            "current": cur_str,
+            "severity": "ok",
+            "upgrade_hint": None,
+            "message": "",
+        }
+    return {
+        "ok": False,
+        "required": req_str,
+        "current": cur_str,
+        "severity": severity,
+        "upgrade_hint": hint,
+        "message": (
+            f"Repository requires SwarmCNS >= {req_str}, but running {cur_str}{quote_note}. "
+            f"Upgrade with: {hint}"
+        ),
+    }
 
 
 def load_repo_config(path: Path | None = None, *, repo_root: Path | None = None) -> dict[str, Any]:
@@ -1395,7 +1622,10 @@ def resolve_streams_target_files(
     else:
         cfg_file = config_path().resolve()
 
-    if resolved_root is not None and cfg_file.parent == resolved_root / "framework":
+    if resolved_root is not None and (
+        cfg_file.parent == resolved_root / "framework"
+        or get_repo_runtime_mode(resolved_root) == "cli"
+    ):
         local_dir = resolve_repo_state_dir(resolved_root, ".cns-local", ".eos-local")
         cand_new = local_dir / "cns_local_streams.yaml"
         cand_old = local_dir / "eos_local_streams.yaml"
@@ -2420,6 +2650,17 @@ def module_hooks_by_name(
             raise SwarmCNSConfigError(f"repo config lists unknown module {name!r} (known: {', '.join(KNOWN_MODULES)})")
         folder = module_dir(name, repo_root=repo_root)
         if folder is None:
+            eff_root = repo_root if repo_root is not None else _BOUND_REPO_ROOT.get()
+            is_thin_or_pkg = (
+                (eff_root is not None and get_repo_runtime_mode(eff_root, config) == "cli")
+                or get_env("CNS_PACKAGE_INSTALL", "EOS_PACKAGE_INSTALL") == "1"
+                or get_env("CNS_TRUSTED_RUNTIME", "EOS_TRUSTED_RUNTIME") == "1"
+            )
+            if is_thin_or_pkg:
+                raise SwarmCNSConfigError(
+                    f"module {name!r} is enabled in the repo config but not installed in the active SwarmCNS runtime; "
+                    "upgrade via `pip install -U swarmcns` or reinstall `~/.cns/trusted` (`scripts/install_global.py --upgrade`)."
+                )
             raise SwarmCNSConfigError(
                 f"module {name!r} is enabled in the repo config but not installed; run "
                 f"scripts/install.py --destination <repo> --upgrade --with-module {name}")
@@ -6872,6 +7113,71 @@ def _validate_safe_rel_playbook_path(raw: Any, label: str) -> str | None:
     return None
 
 
+def load_sync_config(
+    cfg: dict[str, Any] | None = None,
+    *,
+    repo_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Load optional ``sync:`` block from repo config (defaults ``auto_refs=False`` when omitted)."""
+    if isinstance(cfg, dict):
+        eff_cfg = cfg
+    elif repo_root is not None:
+        eff_cfg = load_repo_config(repo_root=Path(repo_root))
+    else:
+        eff_cfg = load_config()
+    raw = eff_cfg.get("sync") if isinstance(eff_cfg, dict) else None
+    sec = raw if isinstance(raw, dict) else {}
+    auto_refs = sec.get("auto_refs") if isinstance(sec.get("auto_refs"), bool) else False
+    raw_remote = sec.get("remote")
+    if isinstance(raw_remote, str) and _SAFE_LEASE_REMOTE_RE.fullmatch(raw_remote.strip()) and ".." not in raw_remote:
+        remote = raw_remote.strip()
+    else:
+        remote = "origin"
+    raw_timeout = sec.get("timeout_seconds")
+    if isinstance(raw_timeout, int) and not isinstance(raw_timeout, bool) and 1 <= raw_timeout <= 120:
+        timeout_seconds = raw_timeout
+    else:
+        timeout_seconds = 8
+    read_only_fallback = sec.get("read_only_fallback") if isinstance(sec.get("read_only_fallback"), bool) else True
+    return {
+        "auto_refs": auto_refs,
+        "remote": remote,
+        "timeout_seconds": timeout_seconds,
+        "read_only_fallback": read_only_fallback,
+    }
+
+
+def validate_sync_config(raw: Any) -> list[str]:
+    """Validate optional ``sync:`` block in ``cns_repo_config.yaml``."""
+    if raw is None:
+        return []
+    if not isinstance(raw, dict):
+        return ["Configuration must be a YAML mapping"]
+    sec = raw.get("sync")
+    if sec is None or sec == {}:
+        return []
+    if not isinstance(sec, dict):
+        return ["sync must be a mapping"]
+
+    errors: list[str] = []
+    known = {"auto_refs", "remote", "timeout_seconds", "read_only_fallback"}
+    unknown = sorted(str(k) for k in sec if str(k) not in known)
+    if unknown:
+        errors.append(f"sync has unknown key(s): {', '.join(unknown)}")
+    for bk in ("auto_refs", "read_only_fallback"):
+        if bk in sec and sec[bk] is not None and not isinstance(sec[bk], bool):
+            errors.append(f"sync.{bk} must be a boolean")
+    if "remote" in sec and sec["remote"] is not None:
+        rem = sec["remote"]
+        if not isinstance(rem, str) or not _SAFE_LEASE_REMOTE_RE.fullmatch(rem.strip()) or rem.strip() != rem or ".." in rem:
+            errors.append(f"sync.remote {rem!r} must be a valid Git remote name")
+    if "timeout_seconds" in sec and sec["timeout_seconds"] is not None:
+        ts = sec["timeout_seconds"]
+        if isinstance(ts, bool) or not isinstance(ts, int) or ts < 1 or ts > 120:
+            errors.append("sync.timeout_seconds must be an integer between 1 and 120")
+    return errors
+
+
 def validate_leases_config(cfg: dict[str, Any] | None) -> list[str]:
     """Validate optional ``leases:`` block in ``cns_repo_config.yaml``."""
     if cfg is None:
@@ -6885,21 +7191,49 @@ def validate_leases_config(cfg: dict[str, Any] | None) -> list[str]:
         return ["leases must be a mapping"]
 
     errors: list[str] = []
-    known = {"remote_enabled", "require_remote_lease", "remote", "ttl_seconds", "fail_open_when_offline"}
+    known = {
+        "remote_enabled",
+        "require_remote_lease",
+        "remote",
+        "ttl_seconds",
+        "fail_open_when_offline",
+        "auto_acquire_on_claim",
+        "auto_sync_board",
+        "cloud_ttl_seconds",
+        "read_only_fallback",
+        "timeout_seconds",
+        "skew_grace_seconds",
+    }
     unknown = sorted(str(k) for k in raw if str(k) not in known)
     if unknown:
         errors.append(f"leases has unknown key(s): {', '.join(unknown)}")
-    for bk in ("remote_enabled", "require_remote_lease", "fail_open_when_offline"):
+    for bk in (
+        "remote_enabled",
+        "require_remote_lease",
+        "fail_open_when_offline",
+        "auto_acquire_on_claim",
+        "auto_sync_board",
+        "read_only_fallback",
+    ):
         if bk in raw and raw[bk] is not None and not isinstance(raw[bk], bool):
             errors.append(f"leases.{bk} must be a boolean")
     if "remote" in raw and raw["remote"] is not None:
         rem = raw["remote"]
         if not isinstance(rem, str) or not _SAFE_LEASE_REMOTE_RE.fullmatch(rem.strip()) or rem.strip() != rem or ".." in rem:
             errors.append(f"leases.remote {rem!r} must be a valid Git remote name")
-    if "ttl_seconds" in raw and raw["ttl_seconds"] is not None:
-        ttl = raw["ttl_seconds"]
-        if isinstance(ttl, bool) or not isinstance(ttl, int) or ttl < 60 or ttl > 86400:
-            errors.append("leases.ttl_seconds must be an integer between 60 and 86400")
+    for tk in ("ttl_seconds", "cloud_ttl_seconds"):
+        if tk in raw and raw[tk] is not None:
+            ttl = raw[tk]
+            if isinstance(ttl, bool) or not isinstance(ttl, int) or ttl < 60 or ttl > 86400:
+                errors.append(f"leases.{tk} must be an integer between 60 and 86400")
+    if "timeout_seconds" in raw and raw["timeout_seconds"] is not None:
+        ts = raw["timeout_seconds"]
+        if isinstance(ts, bool) or not isinstance(ts, int) or ts < 1 or ts > 120:
+            errors.append("leases.timeout_seconds must be an integer between 1 and 120")
+    if "skew_grace_seconds" in raw and raw["skew_grace_seconds"] is not None:
+        sg = raw["skew_grace_seconds"]
+        if isinstance(sg, bool) or not isinstance(sg, int) or sg < 0 or sg > 3600:
+            errors.append("leases.skew_grace_seconds must be an integer between 0 and 3600")
     return errors
 
 

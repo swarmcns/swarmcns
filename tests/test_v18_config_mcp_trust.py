@@ -493,7 +493,7 @@ def test_gemini_cli_detection_reversible_gemini_md_and_xray_profiler_hints(
 
     # Also verify GEMINI.md is targeted even when GEMINI.md doesn't exist yet on disk
     (repo / "GEMINI.md").unlink()
-    xray_no_file = cns_init.xray_repo(repo, home_dir=fake_home)
+    xray_no_file = cns_init.xray_repo(repo, home_dir=fake_home, all_clients=True)
     assert "GEMINI.md" in xray_no_file["rule_targets"]
     (repo / "GEMINI.md").write_text(orig_gemini_md, encoding="utf-8")
 

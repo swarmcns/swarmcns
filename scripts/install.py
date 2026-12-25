@@ -746,44 +746,96 @@ def _find_active_in_progress_cards(destination: Path) -> list[tuple[str, str, st
     return active
 
 
-def install(destination, *, with_starter: bool = False, modules=()):
+def _is_thin_repo(destination: Path) -> bool:
+    """Return True when ``destination`` has a declarative Thin-Repo config without vendored ``epic.py``."""
+    has_vendored = (destination / "cns" / "epic.py").is_file() or (destination / "eos" / "epic.py").is_file()
+    for rel in (
+        ("cns", "cns_repo_config.yaml"),
+        ("eos", "cns_repo_config.yaml"),
+        ("eos", "eos_repo_config.yaml"),
+    ):
+        cand = destination.joinpath(*rel)
+        if cand.is_file() and not cand.is_symlink():
+            if not has_vendored:
+                return True
+            try:
+                raw = cand.read_text(encoding="utf-8", errors="replace")
+                if re.search(r"^\s*runtime\s*:\s*['\"]?(cli|thin)['\"]?\s*$", raw, re.MULTILINE | re.IGNORECASE):
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def install(destination, *, with_starter: bool = False, modules=(), vendor: bool = False):
     modules = _resolve_modules(modules)
     destination = Path(destination).expanduser().resolve()
     target = destination / 'cns'
     guide = destination / 'AGENTS.cns.example.md'
-    for p in (target, guide):
-        if p.exists() or p.is_symlink():
-            raise FileExistsError(f'Refusing to overwrite {p}; inspect and merge deliberately.')
+    thin_to_vendor = bool(vendor and _is_thin_repo(destination) and not (target / 'epic.py').is_file() and not (destination / 'eos' / 'epic.py').is_file())
+    if thin_to_vendor:
+        if target.is_symlink():
+            raise FileExistsError(f'Refusing to overwrite symlink {target}; inspect and merge deliberately.')
+        if guide.is_symlink():
+            raise FileExistsError(f'Refusing to overwrite symlink {guide}; inspect and merge deliberately.')
+    else:
+        for p in (target, guide):
+            if p.exists() or p.is_symlink():
+                raise FileExistsError(f'Refusing to overwrite {p}; inspect and merge deliberately.')
     if with_starter:
         starter_dir = destination / 'specs' / 'EPIC_000_CNS'
         if starter_dir.exists() or starter_dir.is_symlink():
             raise FileExistsError(f'Refusing to overwrite {starter_dir}; inspect before installing starter epic.')
     destination.mkdir(parents=True, exist_ok=True)
-    target.mkdir()  # exclusive ownership: fails if another installer created it
+    if thin_to_vendor:
+        target.mkdir(parents=True, exist_ok=True)
+    else:
+        target.mkdir()  # exclusive ownership: fails if another installer created it
     for source in sorted((ROOT / 'framework').rglob('*')):
         if _is_ignored_source_file(source):
             continue
         relative = source.relative_to(ROOT / 'framework')
+        rel_posix = relative.as_posix()
         dest = target / relative
         if source.is_dir():
-            dest.mkdir(exist_ok=True)
+            dest.mkdir(parents=True, exist_ok=True)
         elif source.is_file():
+            if thin_to_vendor and rel_posix in PRESERVED_ON_UPGRADE and dest.exists():
+                continue
             with dest.open('xb') as output:
                 output.write(source.read_bytes())
     config = target / 'cns_repo_config.yaml'
-    config.write_text(config.read_text().replace('tool_path: framework/epic.py', 'tool_path: cns/epic.py'))
+    if thin_to_vendor and config.is_file():
+        cfg_txt = config.read_text(encoding='utf-8')
+        cfg_txt = re.sub(
+            r'^(\s*runtime\s*:\s*)[\'"]?(?:cli|thin)[\'"]?(\s*)$',
+            r'\1vendored\2',
+            cfg_txt,
+            flags=re.MULTILINE | re.IGNORECASE,
+        )
+        cfg_txt = re.sub(
+            r'^(\s*tool_path\s*:\s*)[\'"]?(?:cns|swarmcns)[\'"]?(\s*)$',
+            r'\1cns/epic.py\2',
+            cfg_txt,
+            flags=re.MULTILINE,
+        )
+        config.write_text(cfg_txt, encoding='utf-8')
+    elif not thin_to_vendor:
+        config.write_text(config.read_text().replace('tool_path: framework/epic.py', 'tool_path: cns/epic.py'))
     rules_dest = target / 'CNS_AGENT_RULES.md'
-    with rules_dest.open('xb') as output:
-        output.write((ROOT / 'instructions/CNS_AGENT_RULES.md').read_bytes())
+    if not (thin_to_vendor and rules_dest.exists()):
+        with rules_dest.open('xb') as output:
+            output.write((ROOT / 'instructions/CNS_AGENT_RULES.md').read_bytes())
     disc_src = ROOT / 'instructions/EPIC_DEVELOPMENT_DISCIPLINE.md'
-    if disc_src.is_file():
+    if disc_src.is_file() and not (thin_to_vendor and (target / 'EPIC_DEVELOPMENT_DISCIPLINE.md').exists()):
         with (target / 'EPIC_DEVELOPMENT_DISCIPLINE.md').open('xb') as output:
             output.write(disc_src.read_bytes())
     guide_bytes = (ROOT / 'instructions/AGENTS.example.md').read_bytes().replace(b'framework/', b'cns/')
     for name in modules:
         guide_bytes = guide_bytes.rstrip(b'\n') + b'\n\n' + MODULE_POINTERS[name].encode('utf-8') + b'\n'
-    with guide.open('xb') as output:
-        output.write(guide_bytes)
+    if not (thin_to_vendor and guide.exists()):
+        with guide.open('xb') as output:
+            output.write(guide_bytes)
     for name in modules:
         for rel, data in _module_files(name):
             dest = target / 'modules' / name / rel
@@ -900,9 +952,21 @@ def upgrade(
     """
     modules = _resolve_modules(modules)
     destination = Path(destination).expanduser().resolve()
-    target = destination / 'cns' if (destination / 'cns').is_dir() and not (destination / 'eos').is_dir() else destination / 'eos'
+    if _is_thin_repo(destination):
+        raise ValueError(
+            f"Refusing --upgrade on Thin Repo {destination} (runtime: cli, no vendored epic.py). "
+            "Upgrade the CLI with `pip install -U swarmcns` (or `python3 scripts/install_global.py --upgrade`), "
+            "or opt in to vendoring with `python3 scripts/install.py --destination "
+            f"{destination} --vendor`."
+        )
+    if (destination / 'cns' / 'epic.py').is_file() or (
+        (destination / 'cns').is_dir() and not (destination / 'eos' / 'epic.py').is_file()
+    ):
+        target = destination / 'cns'
+    else:
+        target = destination / 'eos'
     if not target.is_dir() or target.is_symlink():
-        raise FileNotFoundError(f'Cannot upgrade: {target} does not exist. Run without --upgrade for a fresh install.')
+        raise FileNotFoundError(f'Cannot upgrade: {destination / "cns"} does not exist. Run without --upgrade for a fresh install.')
 
     from_version = _detect_installed_version(target)
     old_manifest_paths = _collect_old_manifest_paths(target)
@@ -915,7 +979,7 @@ def upgrade(
             raise ValueError(
                 "Refusing --upgrade while non-ledger work card(s) are actively in_progress:\n"
                 + details
-                + "\nWait for active agents to release, run `python3 eos/epic.py reclaim` for abandoned locks, or pass --force."
+                + f"\nWait for active agents to release, run `python3 {target.name}/epic.py reclaim` for abandoned locks, or pass --force."
             )
 
     updated: list[str] = []
@@ -1026,6 +1090,7 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--destination', type=Path, required=True)
     p.add_argument('--with-starter', action='store_true', help='on fresh install, also scaffold a 4-card onboarding epic at specs/EPIC_000_CNS and specs/CNS_HOME.md')
+    p.add_argument('--vendor', action='store_true', help='opt in to vendoring the framework runtime (including upgrading a Thin Repo to vendored mode)')
     p.add_argument('--upgrade', action='store_true', help='atomically upgrade existing <destination>/cns (or legacy eos) while preserving project config and AGENTS.md')
     p.add_argument('--migrate-legacy', dest='migrate_legacy', action='store_true', help='with --upgrade, migrate a valid pre-manifest install cleanly while still protecting active in_progress cards and tampered manifests')
     p.add_argument('--fix-gitignore', dest='fix_gitignore', action='store_true', help='with --upgrade, append missing SwarmCNS local artifact patterns to <destination>/.gitignore')
@@ -1154,7 +1219,7 @@ if __name__ == '__main__':
                     target_label = Path(res['target']).name
                     print(f"Note: FinOps telemetry refresh skipped ({exc}); run `python3 {target_label}/epic.py usage ingest --tool all` anytime.")
         else:
-            result = install(args.destination, with_starter=args.with_starter, modules=args.with_module)
+            result = install(args.destination, with_starter=args.with_starter, modules=args.with_module, vendor=args.vendor)
             extra = ' and starter onboarding epic specs/EPIC_000_CNS' if args.with_starter else ''
             if args.with_module:
                 extra += ' and enabled modules ' + ', '.join(f'cns/modules/{n}/' for n in _resolve_modules(args.with_module))

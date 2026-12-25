@@ -104,18 +104,26 @@ def _launcher_script(python_exe: str, trusted_dir: Path) -> str:
     py_code = (
         "import os, runpy, sys\n"
         f"TRUSTED_DIR = {str(trusted_dir)!r}\n"
-        "blocked = {os.path.abspath(os.getcwd())}\n"
+        "def _block_tree(path):\n"
+        "    out = set()\n"
+        "    cur = os.path.abspath(path)\n"
+        "    while True:\n"
+        "        out.add(cur)\n"
+        "        out.add(os.path.join(cur, 'cns'))\n"
+        "        out.add(os.path.join(cur, 'eos'))\n"
+        "        parent = os.path.dirname(cur)\n"
+        "        if parent == cur:\n"
+        "            break\n"
+        "        cur = parent\n"
+        "    return out\n"
+        "blocked = _block_tree(os.getcwd())\n"
         "for idx, tok in enumerate(sys.argv[1:]):\n"
         "    if tok == '--repo' and idx + 2 < len(sys.argv):\n"
-        "        rp = os.path.abspath(sys.argv[idx + 2])\n"
-        "        blocked.add(rp)\n"
-        "        blocked.add(os.path.join(rp, 'cns'))\n"
-        "        blocked.add(os.path.join(rp, 'eos'))\n"
+        "        blocked.update(_block_tree(sys.argv[idx + 2]))\n"
         "    elif tok.startswith('--repo='):\n"
-        "        rp = os.path.abspath(tok.split('=', 1)[1])\n"
-        "        blocked.add(rp)\n"
-        "        blocked.add(os.path.join(rp, 'cns'))\n"
-        "        blocked.add(os.path.join(rp, 'eos'))\n"
+        "        blocked.update(_block_tree(tok.split('=', 1)[1]))\n"
+        "os.environ.pop('PYTHONPATH', None)\n"
+        "os.environ.pop('PYTHONSTARTUP', None)\n"
         "clean_path = [p for p in sys.path if p not in ('', '.') and os.path.abspath(p) not in blocked]\n"
         "sys.path[:] = [TRUSTED_DIR, *clean_path]\n"
         "os.environ.setdefault('CNS_TRUSTED_RUNTIME', '1')\n"
@@ -211,7 +219,7 @@ def _sync_trusted_dir(trusted_dir: Path) -> tuple[dict[str, object], Path]:
             current_rel_files.add(rel_posix)
             data = src.read_bytes()
             if rel_posix == "cns_repo_config.yaml":
-                data = data.replace(b"tool_path: framework/epic.py", b"tool_path: eos/epic.py")
+                data = data.replace(b"tool_path: framework/epic.py", b"tool_path: cns")
             _atomic_write_bytes(dest, data, mode=0o444)
 
     for extra_name in ("CNS_AGENT_RULES.md", "EPIC_DEVELOPMENT_DISCIPLINE.md", "CNS_GLOBAL_SAFETY_RULE.md"):

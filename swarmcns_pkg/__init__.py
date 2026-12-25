@@ -47,25 +47,26 @@ def resolve_instructions_dir() -> Path:
 
 
 def _blocked_import_paths(argv: Sequence[str], cwd: str | None = None) -> set[str]:
-    """Compute repository paths that must be excluded from ``sys.path`` before execution."""
-    resolved_cwd = os.path.abspath(cwd if cwd is not None else os.getcwd())
-    blocked: set[str] = {
-        resolved_cwd,
-        os.path.join(resolved_cwd, "cns"),
-        os.path.join(resolved_cwd, "eos"),
-    }
+    """Compute repository and ancestor paths that must be excluded from ``sys.path`` before execution."""
+    def _add_with_ancestors(target_set: set[str], raw_path: str) -> None:
+        cur = os.path.abspath(raw_path)
+        while True:
+            target_set.add(cur)
+            target_set.add(os.path.join(cur, "cns"))
+            target_set.add(os.path.join(cur, "eos"))
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+
+    blocked: set[str] = set()
+    _add_with_ancestors(blocked, cwd if cwd is not None else os.getcwd())
     tokens = list(argv)
     for idx, tok in enumerate(tokens):
         if tok == "--repo" and idx + 1 < len(tokens):
-            rp = os.path.abspath(tokens[idx + 1])
-            blocked.add(rp)
-            blocked.add(os.path.join(rp, "cns"))
-            blocked.add(os.path.join(rp, "eos"))
+            _add_with_ancestors(blocked, tokens[idx + 1])
         elif tok.startswith("--repo="):
-            rp = os.path.abspath(tok.split("=", 1)[1])
-            blocked.add(rp)
-            blocked.add(os.path.join(rp, "cns"))
-            blocked.add(os.path.join(rp, "eos"))
+            _add_with_ancestors(blocked, tok.split("=", 1)[1])
     return blocked
 
 
@@ -104,11 +105,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         "EOS_TRUSTED_RUNTIME",
         "CNS_PACKAGE_INSTALL",
         "EOS_PACKAGE_INSTALL",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
     )
     saved_env = {k: (k in os.environ, os.environ.get(k)) for k in env_keys}
 
     sys.path[:] = _prepare_isolated_sys_path(framework_dir, args)
-    for k in env_keys:
+    os.environ.pop("PYTHONPATH", None)
+    os.environ.pop("PYTHONSTARTUP", None)
+    for k in env_keys[:4]:
         os.environ.setdefault(k, "1")
     sys.argv = [str(epic_py), *args]
     try:

@@ -118,9 +118,19 @@ def test_swarmcns_pkg_init_replay_and_wheel_bundling(tmp_path: Path, monkeypatch
     assert rc_dry == 0
     assert not (repo / "cns").exists()
 
-    # 2. Apply via swarmcns_pkg.main() (--yes --no-open)
+    # 2. Apply via swarmcns_pkg.main() (--yes --no-open) -> Thin-Repo default (declarative only)
     rc_apply = swarmcns_pkg.main(["init", "--repo", str(repo), "--yes", "--no-open", "--json"])
     assert rc_apply == 0
+    assert (repo / "cns" / "cns_repo_config.yaml").is_file()
+    assert (repo / "specs" / "CNS_HOME.md").is_file()
+    assert not (repo / "cns" / "epic.py").exists()
+    assert not (repo / "cns" / "CNS_MANIFEST.json").exists()
+    assert "Keep me intact." in (repo / "AGENTS.md").read_text(encoding="utf-8")
+
+    # 3. install.py --upgrade refuses Thin Repo loudly; opt-in --vendor converts & upgrades with ZERO drift!
+    with pytest.raises(ValueError, match="Thin Repo"):
+        install_mod.upgrade(repo)
+    install_mod.install(repo, vendor=True)
     assert (repo / "cns" / "epic.py").is_file()
     assert (repo / "cns" / "cns_proof.py").is_file()
     assert (repo / "cns" / "cns_clients.py").is_file()
@@ -128,9 +138,6 @@ def test_swarmcns_pkg_init_replay_and_wheel_bundling(tmp_path: Path, monkeypatch
     assert (repo / "cns" / "cns_replay.py").is_file()
     assert (repo / "cns" / "site_assets" / "replay.html").is_file()
     assert (repo / "cns" / "CNS_MANIFEST.json").is_file()
-    assert "Keep me intact." in (repo / "AGENTS.md").read_text(encoding="utf-8")
-
-    # 3. install.py --upgrade upgrades an eos init-bootstrapped repo with ZERO drift!
     up_res = install_mod.upgrade(repo)
     assert up_res["manifest"].is_file()
     assert "cns_repo_config.yaml" in up_res["preserved"]
@@ -291,7 +298,10 @@ def test_xray_and_onboard_aliases(tmp_path: Path) -> None:
     res_onb = _run_cli(repo, "onboard", "--repo", str(repo), "--yes", "--no-open", "--json")
     assert res_onb.returncode == 0, res_onb.stderr
     assert json.loads(res_onb.stdout)["status"] == "applied"
-    assert (repo / "cns" / "epic.py").is_file()
+    assert (repo / "cns" / "cns_repo_config.yaml").is_file()
+    assert (repo / "specs" / "CNS_HOME.md").is_file()
+    assert not (repo / "cns" / "epic.py").exists()
+    assert not (repo / "cns" / "CNS_MANIFEST.json").exists()
 
 
 def test_stale_tracked_only_catches_gitignored_verify_receipts(tmp_path: Path) -> None:

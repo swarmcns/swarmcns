@@ -755,7 +755,15 @@ def test_v200_cns_defaults_doc20_and_licensing_guide(tmp_path: Path) -> None:
     fake_home = tmp_path / "fake_home"
     fake_home.mkdir()
 
-    init_res = cns_init.run_repo_init(fresh, yes=True, no_open=True, home_dir=fake_home, is_tty=False)
+    init_res = cns_init.run_repo_init(
+        fresh,
+        yes=True,
+        no_open=True,
+        vendor=True,
+        all_clients=True,
+        home_dir=fake_home,
+        is_tty=False,
+    )
     assert init_res["ok"] is True, init_res
     assert (fresh / "cns" / "epic.py").is_file()
     assert (fresh / "AGENTS.cns.example.md").is_file()

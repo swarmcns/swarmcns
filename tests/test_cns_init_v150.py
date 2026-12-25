@@ -283,7 +283,15 @@ def test_yes_apply_manifest_install_upgrade_lint_and_uninstall_roundtrip(tmp_pat
     (repo / "AGENTS.md").write_text(orig_agents, encoding="utf-8")
     (repo / "CLAUDE.md").write_text(orig_claude, encoding="utf-8")
 
-    res = cns_init.run_repo_init(repo, yes=True, no_open=True, home_dir=home, is_tty=False)
+    res = cns_init.run_repo_init(
+        repo,
+        yes=True,
+        no_open=True,
+        vendor=True,
+        all_clients=True,
+        home_dir=home,
+        is_tty=False,
+    )
     assert res["ok"] is True, res
     assert res["status"] == "applied"
     assert res["cross_model"] is False
@@ -333,7 +341,15 @@ def test_trial_mode_creates_sibling_clone_without_touching_original_repo(tmp_pat
     home = tmp_path / "home"
     home.mkdir()
 
-    res = cns_init.run_repo_init(repo, trial=True, yes=True, no_open=True, home_dir=home, is_tty=False)
+    res = cns_init.run_repo_init(
+        repo,
+        trial=True,
+        yes=True,
+        no_open=True,
+        vendor=True,
+        home_dir=home,
+        is_tty=False,
+    )
     assert res["ok"] is True, res
     assert res["status"] == "trial_applied"
     assert res["trial"] is True
@@ -379,7 +395,15 @@ def test_interactive_cross_model_opt_in_and_uvx_cache_path_isolation(
     monkeypatch.setattr(cns_init, "resolve_framework_dir", lambda: uvx_cache_fw)
 
     repo2 = _make_git_repo(tmp_path, "uvx_target")
-    res2 = cns_init.run_repo_init(repo2, yes=True, no_open=True, cross_model=True, home_dir=home, is_tty=False)
+    res2 = cns_init.run_repo_init(
+        repo2,
+        yes=True,
+        no_open=True,
+        cross_model=True,
+        vendor=True,
+        home_dir=home,
+        is_tty=False,
+    )
     assert res2["ok"] is True, res2
     cfg2_text = (repo2 / "cns" / "cns_repo_config.yaml").read_text(encoding="utf-8")
     assert "archive-v0" not in cfg2_text
@@ -419,7 +443,14 @@ def test_global_trusted_init_filters_trusted_artifacts_copies_instructions_and_d
     orig_ws = "# Windsurf Rules\n\nKeep changes minimal.\n"
     (repo / ".windsurfrules").write_text(orig_ws, encoding="utf-8")
 
-    res = cns_init.run_repo_init(repo, yes=True, no_open=True, home_dir=home, is_tty=False)
+    res = cns_init.run_repo_init(
+        repo,
+        yes=True,
+        no_open=True,
+        vendor=True,
+        home_dir=home,
+        is_tty=False,
+    )
     assert res["ok"] is True, res
     assert res["status"] == "applied"
 
