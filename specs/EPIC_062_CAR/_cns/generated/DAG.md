@@ -4,13 +4,7 @@
 
 ## Ready now (status todo, every dependency done)
 
-### Lane (no lane)
-
-#### Stream (no stream)
-
-- [S1-01](../work/S1-01.md) — Thin-Repo Default (runtime: cli), Repo-Scoped load_config & min_cns_version Skew Guard
-- [S1-02](../work/S1-02.md) — Cross-Machine refs/cns/* CAS Leases, Board Sync, Fork Fallback & TLA+ Skew Guard
-- [S1-03](../work/S1-03.md) — Zero-Trust Thin-Repo Security, PRIV-06 Ref Gate, Fencing, RL-11 & Lean 4 #86-#87
+_None._
 
 ## In progress
 
@@ -26,34 +20,8 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-4 cards: S1-01 (todo) → S1-04 (todo) → S2-01 (todo) → S3-01 (todo)
+_No open cards._
 
 ## Graph (open cards only; done and dropped cards omitted)
 
-```mermaid
-graph TD
-  classDef todo fill:#ffffff,stroke:#888888
-  classDef in_progress fill:#dbeafe,stroke:#1d4ed8
-  classDef blocked fill:#fee2e2,stroke:#b91c1c
-  classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
-  subgraph stage_S1 [S1]
-    S1_01["S1-01 · Thin-Repo Default (runtime: cli), Repo-Scoped load_config &…"]:::todo
-    S1_02["S1-02 · Cross-Machine refs/cns/* CAS Leases, Board Sync, Fork Fallb…"]:::todo
-    S1_03["S1-03 · Zero-Trust Thin-Repo Security, PRIV-06 Ref Gate, Fencing, R…"]:::todo
-    S1_04["S1-04 · Consent-First Zero-Diff cns join, epic.py Auto-Sync/board t…"]:::todo
-  end
-  subgraph stage_S2 [S2]
-    S2_01["S2-01 · 3-Clone Bare-Remote E2E Suite & Real-Scale Twin-Clone Verif…"]:::todo
-    S2_02["S2-02 · Dedicated Handbook, Full-Scope README/QUICKSTART/14 i18n, K…"]:::todo
-  end
-  subgraph stage_S3 [S3]
-    S3_01["S3-01 · Gates 1-5 Verification, Gate 5B Live QA & Cold Cross-Model…"]:::todo
-  end
-  S1_01 --> S1_04
-  S1_02 --> S1_04
-  S1_03 --> S1_04
-  S1_04 --> S2_01
-  S1_04 --> S2_02
-  S2_01 --> S3_01
-  S2_02 --> S3_01
-```
+_No open cards._

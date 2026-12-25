@@ -8,16 +8,16 @@
 
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| S1 | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 4 |
-| S2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
-| S3 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **7** | **0** | **0** | **0** | **0** | **0** | **0** | **7** |
+| S1 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 4 |
+| S2 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 2 |
+| S3 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| **Total** | **0** | **0** | **0** | **7** | **0** | **0** | **0** | **7** |
 
 ## Spec coverage
 
 | Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
 |---|---|---|---|---|
-| 062_001_CAR_THIN_REPO_AND_SWARM_JOIN | 062_001_CAR_THIN_REPO_AND_SWARM_JOIN: 0 of 7 done | — | — | S1-01, S1-02, S1-03, S1-04, S2-01, S2-02, S3-01 |
+| 062_001_CAR_THIN_REPO_AND_SWARM_JOIN | 062_001_CAR_THIN_REPO_AND_SWARM_JOIN: 7 of 7 done | — | — | S1-01, S1-02, S1-03, S1-04, S2-01, S2-02, S3-01 |
 
 ## Cards
 
@@ -25,20 +25,20 @@
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S1-01](../work/S1-01.md) | Thin-Repo Default (runtime: cli), Repo-Scoped load_config & min_cns_version Skew Guard | todo | — | — | — | — | — |
-| [S1-02](../work/S1-02.md) | Cross-Machine refs/cns/* CAS Leases, Board Sync, Fork Fallback & TLA+ Skew Guard | todo | — | — | — | — | — |
-| [S1-03](../work/S1-03.md) | Zero-Trust Thin-Repo Security, PRIV-06 Ref Gate, Fencing, RL-11 & Lean 4 #86-#87 | todo | — | — | — | — | — |
-| [S1-04](../work/S1-04.md) | Consent-First Zero-Diff cns join, epic.py Auto-Sync/board tail & Thin-Repo Ecosystem | todo | — | — | — | — | S1-01, S1-02, S1-03 |
+| [S1-01](../work/S1-01.md) | Thin-Repo Default (runtime: cli), Repo-Scoped load_config & min_cns_version Skew Guard | done | — | — | — | — | — |
+| [S1-02](../work/S1-02.md) | Cross-Machine refs/cns/* CAS Leases, Board Sync, Fork Fallback & TLA+ Skew Guard | done | — | — | — | — | — |
+| [S1-03](../work/S1-03.md) | Zero-Trust Thin-Repo Security, PRIV-06 Ref Gate, Fencing, RL-11 & Lean 4 #86-#87 | done | — | — | — | — | — |
+| [S1-04](../work/S1-04.md) | Consent-First Zero-Diff cns join, epic.py Auto-Sync/board tail & Thin-Repo Ecosystem | done | — | — | — | — | S1-01, S1-02, S1-03 |
 
 ### S2
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S2-01](../work/S2-01.md) | 3-Clone Bare-Remote E2E Suite & Real-Scale Twin-Clone Verification | todo | — | — | — | — | S1-04 |
-| [S2-02](../work/S2-02.md) | Dedicated Handbook, Full-Scope README/QUICKSTART/14 i18n, Knowledge & v2.8.0 Manifests | todo | — | — | — | — | S1-04 |
+| [S2-01](../work/S2-01.md) | 3-Clone Bare-Remote E2E Suite & Real-Scale Twin-Clone Verification | done | — | — | — | — | S1-04 |
+| [S2-02](../work/S2-02.md) | Dedicated Handbook, Full-Scope README/QUICKSTART/14 i18n, Knowledge & v2.8.0 Manifests | done | — | — | — | — | S1-04 |
 
 ### S3
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S3-01](../work/S3-01.md) | Gates 1-5 Verification, Gate 5B Live QA & Cold Cross-Model Verifier PASS | todo | — | — | — | — | S2-01, S2-02 |
+| [S3-01](../work/S3-01.md) | Gates 1-5 Verification, Gate 5B Live QA & Cold Cross-Model Verifier PASS | done | — | — | — | — | S2-01, S2-02 |
