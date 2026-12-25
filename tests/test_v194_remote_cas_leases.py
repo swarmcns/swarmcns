@@ -254,8 +254,12 @@ def test_real_bare_repo_cas_acquire_race_renew_expiry_release_revoke(
 
     # 3. True concurrent CAS race simulation: Worker-B probes "" before Worker-A's commit,
     #    then --force-with-lease=refs/eos/leases/...: MUST reject Worker-B's push!
-    real_ls_remote = erl._ls_remote_lease_oid
-    monkeypatch.setattr(erl, "_ls_remote_lease_oid", lambda *_args, **_kwargs: "")
+    real_resolve = erl._resolve_remote_lease_ref
+    monkeypatch.setattr(
+        erl,
+        "_resolve_remote_lease_ref",
+        lambda *_args, **_kwargs: ("refs/cns/leases/EPIC_033_GOV/S1-08", "", False),
+    )
     with pytest.raises(erl.LeaseConflictError) as exc_race:
         erl.acquire_remote_lease(
             worker_b,
@@ -266,7 +270,7 @@ def test_real_bare_repo_cas_acquire_race_renew_expiry_release_revoke(
             now_epoch=1100,
         )
     assert exc_race.value.code == "cas_conflict"
-    monkeypatch.setattr(erl, "_ls_remote_lease_oid", real_ls_remote)
+    monkeypatch.setattr(erl, "_resolve_remote_lease_ref", real_resolve)
 
     # 4. Worker-B verify fails; Worker-A verify succeeds
     assert erl.verify_fencing_token(worker_b, "EPIC_033_GOV", "S1-08", holder="worker-b", fencing_token=1, now_epoch=1100)["valid"] is False
@@ -309,6 +313,7 @@ def test_real_bare_repo_cas_acquire_race_renew_expiry_release_revoke(
         holder="worker-b",
         ttl_seconds=600,
         now_epoch=1801,
+        skew_grace_seconds=0,
     )
     assert res_b["ok"] is True
     assert res_b["fencing_token"] == 2
