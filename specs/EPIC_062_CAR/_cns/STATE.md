@@ -1,6 +1,6 @@
 # v2.8.0 Repo-as-Carrier Viral Swarm Join (Thin-Repo Default, Auto refs/cns/* Sync & cns join): live state
 
-Last checkpoint: **2026-12-25 13:56 ET** (`_cns/` created). `epic.py checkpoint` rewrites this stamp with the current ET time after render and `validate --strict` succeed; history is in `LOG/`.
+Last checkpoint: **2026-12-25 15:37 ET** (`_cns/` created). `epic.py checkpoint` rewrites this stamp with the current ET time after render and `validate --strict` succeed; history is in `LOG/`.
 
 ## Read in this order
 

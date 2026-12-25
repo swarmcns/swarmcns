@@ -1,7 +1,7 @@
 ---
 id: EPIC_062_CAR
 title: "v2.8.0 Repo-as-Carrier Viral Swarm Join (Thin-Repo Default, Auto refs/cns/* Sync & cns join)"
-status: active
+status: complete
 scope: "Ship SwarmCNS v2.8.0 Thin-Repo default (<80 lines Apache-2.0 declarative footprint, --vendor opt-in), cross-machine refs/cns/* sync with fork read-only fallback, consent-first zero-diff cns join, formal Lean 4/TLA+ hardening, 3-clone E2E, and full 14-language docs/handbook sync."
 supersedes: []
 superseded_by: []
