@@ -1260,6 +1260,10 @@ dialog.cmd-palette::backdrop {
   color: #fff;
 }
 
+.chat-bubble.user.is-queued {
+  opacity: 0.72;
+}
+
 .chat-bubble.assistant {
   align-self: flex-start;
   background: var(--bg-elevated);

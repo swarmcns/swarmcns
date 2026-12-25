@@ -598,18 +598,51 @@ def test_s2_03_dashboard_html_cache_chat_nonblocking_and_inline_md(tmp_path: Pat
                     resp_hdrs[k.strip().lower()] = v.strip()
             return code, resp_hdrs, body_b
 
-        c1, h1, b1 = _raw_req("/")
+        c1, h1, _b1 = _raw_req("/")
         assert c1 == 200
         assert "etag" in h1 and h1["etag"].startswith('W/"html-')
+        assert "accept-encoding" in h1.get("vary", "").lower()
         assert len(ctx._html_cache) == 1
+        c1_plain, h1_plain, _b1_plain = _raw_req("/", headers={"Accept-Encoding": "identity"})
+        assert c1_plain == 200
+        assert "accept-encoding" in h1_plain.get("vary", "").lower()
         c2, h2, _b2 = _raw_req("/", headers={"If-None-Match": h1["etag"]})
         assert c2 == 304
         assert h2.get("etag") == h1["etag"]
+        assert "accept-encoding" in h2.get("vary", "").lower()
         # Viewer isolation: exclude_private=1 uses a separate HTML cache key & ETag
         c3, h3, _b3 = _raw_req("/?exclude_private=1")
         assert c3 == 200
         assert h3["etag"] != h1["etag"]
         assert len(ctx._html_cache) == 2
+
+        # POST /api/settings (chat-only update) invalidates _html_cache and changes page_etag (zero stale 304)
+        csrf = httpd.cns_csrf_token  # type: ignore[attr-defined]
+        sc_set, sb_set = _invoke_site_handler_in_thread(
+            httpd,
+            "POST",
+            "/api/settings",
+            body=json.dumps({"scope": "repo", "provider": "local"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-SwarmCNS-CSRF": csrf},
+        )
+        assert sc_set == 200, sb_set
+        assert len(ctx._html_cache) == 0
+        c4, h4, _b4 = _raw_req("/", headers={"If-None-Match": h1["etag"]})
+        assert c4 == 200
+        assert h4["etag"] != h1["etag"]
+        # POST /api/settings (finops_billing_mode repo config update) also changes page_etag
+        sc_bm, sb_bm = _invoke_site_handler_in_thread(
+            httpd,
+            "POST",
+            "/api/settings",
+            body=json.dumps({"scope": "repo", "finops_billing_mode": "subscription"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-SwarmCNS-CSRF": csrf},
+        )
+        assert sc_bm == 200, sb_bm
+        assert len(ctx._html_cache) == 0
+        c5, h5, _b5 = _raw_req("/", headers={"If-None-Match": h4["etag"]})
+        assert c5 == 200
+        assert h5["etag"] != h4["etag"]
 
         # 2. allow_stale_when_busy=True never blocks on build_lock when warm cache exists
         entry_warm = ctx.get_snapshot_entry(force=False, lite=True)
@@ -658,9 +691,21 @@ if (!rendered.includes('<code dir="ltr">refs/eos/*</code>') || !rendered.include
 if (rendered.includes("Sync:*")) {
   throw new Error("Stray asterisk leak: " + rendered);
 }
+// P2 #3: literal NUL sentinel collision and adjacent URL + backtick must not corrupt href
+const nulRes = inlineMd("prefix \u0000CNSCODE0\u0000 and `code`");
+if (!nulRes.includes("prefix \uFFFDCNSCODE0\uFFFD and <code dir=\"ltr\">code</code>")) {
+  throw new Error("NUL sentinel collision: " + nulRes);
+}
+const urlRes = inlineMd("see https://example.com,`cns init` and https://example.com/`api`/v1");
+if (urlRes.includes("CNSCODE")) {
+  throw new Error("Placeholder leaked into href: " + urlRes);
+}
+if (!urlRes.includes('<code dir="ltr">cns init</code>') || !urlRes.includes('<code dir="ltr">api</code>')) {
+  throw new Error("Backticks adjacent to URL broken: " + urlRes);
+}
 console.log("NODE_INLINE_MD_OK");
 """
     p = subprocess.run(["node", "-e", node_script, str(ROOT / "framework" / "site_assets" / "app.js")], capture_output=True, text=True, check=True)
     assert "NODE_INLINE_MD_OK" in p.stdout
-    assert "state.chatQueue" in app_js and "state.chatSending" in app_js and "chat.thinking" in app_js
+    assert "state.chatQueue" in app_js and "state.chatSending" in app_js and "state.chatSendPromise" in app_js and "chat.thinking" in app_js
 

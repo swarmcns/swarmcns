@@ -397,6 +397,7 @@
     chatOpen: false,
     chatLoaded: false,
     chatSending: false,
+    chatSendPromise: null,
     chatPhasePromise: null,
     chatQueue: [],
     chatMessages: [],
@@ -2240,20 +2241,20 @@
   }
 
   function inlineMd(raw, opts) {
-    let s = esc(raw);
+    let s = esc(raw).replace(/\u0000/g, "\uFFFD");
     const codeTokens = [];
     s = s.replace(/`([^`]+)`/g, (_, code) => {
       const idx = codeTokens.length;
       codeTokens.push(`<code dir="ltr">${code}</code>`);
       return `\u0000CNSCODE${idx}\u0000`;
     });
-    s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, href) => {
+    s = s.replace(/\[([^\]]+)\]\(([^)\u0000]+)\)/g, (_, label, href) => {
       const clean = safeUrl(href.replace(/&amp;/g, "&"), opts);
       if (!clean) return label;
       const target = /^https?:/i.test(clean) ? ' target="_blank" rel="noopener noreferrer"' : "";
       return `<a href="${esc(clean)}"${target}>${label}</a>`;
     });
-    s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, (_, pre, href) => {
+    s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)\u0000]+)/g, (_, pre, href) => {
       const clean = safeUrl(href.replace(/&amp;/g, "&"), opts);
       if (!clean) return `${pre}${href}`;
       return `${pre}<a href="${esc(clean)}" target="_blank" rel="noopener noreferrer">${href}</a>`;
@@ -26651,6 +26652,9 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     if (!RUNTIME.chat_new_phase_api || state.chatPhasePromise) return;
     const run = (async () => {
       try {
+        if (state.chatSendPromise) {
+          await state.chatSendPromise;
+        }
         const res = await fetch(RUNTIME.chat_new_phase_api, {
           method: "POST",
           headers: {
@@ -26971,6 +26975,11 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
                 : ""
             }</span>
           </div>`
+        : "") +
+      (state.chatQueue.length > 0
+        ? state.chatQueue
+            .map((q) => `<div class="chat-bubble user is-queued">${esc(q.text)}</div>`)
+            .join("")
         : "");
     box.scrollTop = box.scrollHeight;
   }
@@ -27091,26 +27100,31 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     if (!clean || state.chatViewingArchive) return;
     if (state.chatPhasePromise) {
       await state.chatPhasePromise;
+      if (state.chatViewingArchive) return;
     }
-    state.chatMessages.push({ role: "user", text: clean });
     state.chatQueue.push({ text: clean, mode: state.chatMode });
     if (state.chatSending) {
       renderChat();
       return;
     }
     state.chatSending = true;
-    renderChat();
-    try {
-      while (state.chatQueue.length > 0) {
-        const nextItem = state.chatQueue.shift();
-        renderChat();
-        await _dispatchSingleChatPrompt(nextItem.text, nextItem.mode);
+    const drain = (async () => {
+      try {
+        while (state.chatQueue.length > 0) {
+          const nextItem = state.chatQueue.shift();
+          state.chatMessages.push({ role: "user", text: nextItem.text });
+          renderChat();
+          await _dispatchSingleChatPrompt(nextItem.text, nextItem.mode);
+          renderChat();
+        }
+      } finally {
+        state.chatSending = false;
+        state.chatSendPromise = null;
         renderChat();
       }
-    } finally {
-      state.chatSending = false;
-      renderChat();
-    }
+    })();
+    state.chatSendPromise = drain;
+    await drain;
   }
 
   // --- Global Event Delegation ---

@@ -12946,7 +12946,10 @@ def create_live_server(
                 self.send_header("ETag", etag)
             if compressed:
                 self.send_header("Content-Encoding", "gzip")
-            vary_val = _merge_vary_headers(vary, "Accept-Encoding" if compressed else None)
+            vary_val = _merge_vary_headers(
+                vary,
+                "Accept-Encoding" if (status not in (204, 304) and len(body) > GZIP_MIN_BYTES) else None,
+            )
             if vary_val:
                 self.send_header("Vary", vary_val)
             self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
@@ -13174,6 +13177,54 @@ def create_live_server(
                     head_only=head_only,
                 )
 
+        def _compute_html_runtime_sig(self, ctx: _RepoContext, snap: dict[str, Any], req_gen: int) -> str:
+            h = hashlib.sha256()
+            h.update(f"gen={req_gen};".encode("utf-8"))
+            # Include UI asset mtimes/sizes so live asset edits bust HTML cache immediately
+            for asset_rel in ("index.html", "styles.css", "app.js", "i18n/en.json", "i18n/locales.json"):
+                ap = ASSETS_DIR / asset_rel
+                try:
+                    st = ap.stat()
+                    h.update(f"a:{asset_rel}:{st.st_mtime_ns}:{st.st_size};".encode("utf-8"))
+                except OSError:
+                    h.update(f"a:{asset_rel}:0;".encode("utf-8"))
+            # Include repo config + chat/global settings mtimes/sizes (e.g. registration_banner_dismissed, finops_billing_mode)
+            cfg_file = cns_config.resolve_repo_config_file(ctx.repo_root)
+            stat_candidates = [
+                cfg_file,
+                ctx.repo_root / ".cns-local" / "chat_settings.json",
+                ctx.repo_root / ".eos-local" / "chat_settings.json",
+                Path.home() / ".cns" / "settings.json",
+                Path.home() / ".eos" / "settings.json",
+            ]
+            for sp in stat_candidates:
+                if sp is None:
+                    continue
+                try:
+                    st = sp.stat()
+                    h.update(f"s:{sp.name}:{st.st_mtime_ns}:{st.st_size};".encode("utf-8"))
+                except OSError:
+                    h.update(f"s:{sp.name}:0;".encode("utf-8"))
+            # Include non-sem_key runtime metadata embedded by render_site_html()
+            meta = snap.get("meta") if isinstance(snap, dict) else {}
+            if isinstance(meta, dict):
+                rt_fields = {
+                    k: meta.get(k)
+                    for k in (
+                        "finops_billing_mode",
+                        "finops_auto_ingest_enabled",
+                        "finops_auto_ingest_cooldown_minutes",
+                        "registration_banner_dismissed",
+                        "autopilot_enabled",
+                        "governance_configured",
+                        "pending_human_decisions",
+                        "extension_tabs",
+                        "repo_name",
+                    )
+                }
+                h.update(json.dumps(rt_fields, sort_keys=True, default=str).encode("utf-8"))
+            return h.hexdigest()[:16]
+
         def _render_repo_page_bound(
             self,
             ctx: _RepoContext,
@@ -13187,6 +13238,8 @@ def create_live_server(
             if resolved is None:
                 return
             req_viewer, _req_excl = resolved
+            with ctx.lock:
+                req_gen = ctx._disk_cache_generation
             entry = ctx.get_snapshot_entry(
                 force=force,
                 lite=not full_mode,
@@ -13199,10 +13252,12 @@ def create_live_server(
             v_key = ctx._snapshot_viewer_cache_key(not full_mode, eff_viewer)
             mode_tag = "full" if full_mode else "lite"
             wr_tag = "rw" if ctx.writable else ("fro" if ctx.forced_readonly else "ro")
-            page_etag = f'W/"html-{server_boot_id[:8]}-{wr_tag}-{mode_tag}-{snap_etag}"'
+            rt_sig = self._compute_html_runtime_sig(ctx, snap, req_gen)
+            page_etag = f'W/"html-{server_boot_id[:8]}-{wr_tag}-{mode_tag}-{snap_etag}-{rt_sig}"'
+            html_vary = (*_SCOPE_VARY_HEADERS, "Accept-Encoding")
             inm = (self.headers.get("If-None-Match") or "").strip()
             if not force and inm and (inm == page_etag or page_etag in [t.strip() for t in inm.split(",")]):
-                self._send_304(page_etag, cache_control="no-cache", vary=_SCOPE_VARY_HEADERS)
+                self._send_304(page_etag, cache_control="no-cache", vary=html_vary)
                 return
             h_key = (v_key, bool(full_mode), page_etag)
             cached_html: tuple[bytes, bytes | None] | None = None
@@ -13231,9 +13286,10 @@ def create_live_server(
                 gz_doc = gzip.compress(doc, compresslevel=5) if len(doc) > GZIP_MIN_BYTES else None
                 if ctx.cache_ttl_seconds > 0.0:
                     with ctx.lock:
-                        if len(ctx._html_cache) >= 8:
-                            ctx._html_cache.clear()
-                        ctx._html_cache[h_key] = (doc, gz_doc)
+                        if ctx._disk_cache_generation == req_gen:
+                            if len(ctx._html_cache) >= 8:
+                                ctx._html_cache.clear()
+                            ctx._html_cache[h_key] = (doc, gz_doc)
             self._send(
                 200,
                 "text/html; charset=utf-8",
@@ -13241,7 +13297,7 @@ def create_live_server(
                 head_only=head_only,
                 etag=page_etag,
                 cache_control="no-cache",
-                vary=_SCOPE_VARY_HEADERS,
+                vary=html_vary,
                 precompressed_gzip=gz_doc,
             )
 
@@ -16870,6 +16926,8 @@ def create_live_server(
                     _awt_pf(cfg_p, _yaml_pf.safe_dump(cur_cfg_to_write, sort_keys=False, allow_unicode=True), encoding="utf-8")
                     ctx.invalidate_cache()
                     clear_streams_settings_cache(repo_root=ctx.repo_root)
+                elif has_chat_updates:
+                    ctx.invalidate_cache()
 
                 self._send_json(200, {"ok": True, "settings": _enrich_settings_payload(updated, repo_root=ctx.repo_root)})
                 return
