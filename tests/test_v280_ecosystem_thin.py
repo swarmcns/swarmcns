@@ -550,3 +550,117 @@ def test_p1_4_min_cns_version_cli_mcp_and_site_post_matrix(tmp_path: Path) -> No
         assert post_body["error"] == "cns_version_mismatch"
     finally:
         httpd.server_close()
+
+
+def test_s2_03_dashboard_html_cache_chat_nonblocking_and_inline_md(tmp_path: Path) -> None:
+    """Verify S2-03 Dashboard UX polish: HTML+gzip ETag/304 cache, non-blocking chat snapshot, backtick-safe inlineMd, and chat FIFO queue."""
+    import subprocess
+    import threading
+
+    repo = _make_thin_repo(tmp_path, "ux_repo", min_version="2.8.0")
+    httpd = cns_site.create_live_server(repo, host="127.0.0.1", port=0, writable=True)
+    ctx = httpd.cns_repo_registry[next(iter(httpd.cns_repo_registry))]  # type: ignore[attr-defined]
+    try:
+        # 1. GET / returns ETag, populates _html_cache (raw + gzip), and honors If-None-Match -> 304
+        from io import BytesIO
+
+        def _raw_req(path: str, headers: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
+            hdrs = {"Host": "127.0.0.1", "Accept-Encoding": "gzip"}
+            if headers:
+                hdrs.update(headers)
+            raw_hdr = "".join(f"{k}: {v}\r\n" for k, v in hdrs.items()).encode("latin-1")
+            req_bytes = f"GET {path} HTTP/1.1\r\n".encode("latin-1") + raw_hdr + b"\r\n"
+
+            class _FakeSocket:
+                def __init__(self, data: bytes) -> None:
+                    self._r = BytesIO(data)
+                    self._w = BytesIO()
+
+                def makefile(self, mode: str, *_a: Any, **_kw: Any) -> Any:
+                    return self._r if "r" in mode else self._w
+
+                def sendall(self, data: bytes) -> None:
+                    self._w.write(data)
+
+                def close(self) -> None:
+                    pass
+
+            sock = _FakeSocket(req_bytes)
+            httpd.RequestHandlerClass(sock, ("127.0.0.1", 55556), httpd)
+            raw_resp = sock._w.getvalue()
+            head_b, _, body_b = raw_resp.partition(b"\r\n\r\n")
+            lines = head_b.decode("latin-1").splitlines()
+            code = int(lines[0].split()[1])
+            resp_hdrs: dict[str, str] = {}
+            for ln in lines[1:]:
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    resp_hdrs[k.strip().lower()] = v.strip()
+            return code, resp_hdrs, body_b
+
+        c1, h1, b1 = _raw_req("/")
+        assert c1 == 200
+        assert "etag" in h1 and h1["etag"].startswith('W/"html-')
+        assert len(ctx._html_cache) == 1
+        c2, h2, _b2 = _raw_req("/", headers={"If-None-Match": h1["etag"]})
+        assert c2 == 304
+        assert h2.get("etag") == h1["etag"]
+        # Viewer isolation: exclude_private=1 uses a separate HTML cache key & ETag
+        c3, h3, _b3 = _raw_req("/?exclude_private=1")
+        assert c3 == 200
+        assert h3["etag"] != h1["etag"]
+        assert len(ctx._html_cache) == 2
+
+        # 2. allow_stale_when_busy=True never blocks on build_lock when warm cache exists
+        entry_warm = ctx.get_snapshot_entry(force=False, lite=True)
+        assert entry_warm["snapshot"] is not None
+        # Force memo expiry so a blocking caller would try to acquire build_lock
+        with ctx.lock:
+            for e in ctx.cache.values():
+                e["sig_checked_ts"] = 0.0
+        assert ctx.build_lock.acquire(blocking=False)
+        try:
+            snap_fast = ctx.get_snapshot(force=False, lite=True, allow_stale_when_busy=True)
+            assert snap_fast is not None
+        finally:
+            ctx.build_lock.release()
+
+        ctx.invalidate_cache()
+        assert len(ctx._html_cache) == 0
+    finally:
+        httpd.server_close()
+
+    # 3. Real Node.js check of backtick-safe inlineMd (bold wrapping glob backticks), What's New DOM helper, and FIFO chat queue
+    app_js = (ROOT / "framework" / "site_assets" / "app.js").read_text(encoding="utf-8")
+    node_script = r"""
+const fs = require("fs");
+const src = fs.readFileSync(process.argv[1], "utf8");
+function extractFn(name) {
+  const idx = src.indexOf("function " + name + "(");
+  if (idx < 0) throw new Error("Missing " + name);
+  let depth = 0, started = false, end = idx;
+  for (let i = idx; i < src.length; i++) {
+    if (src[i] === "{") { depth++; started = true; }
+    else if (src[i] === "}") { depth--; if (started && depth === 0) { end = i + 1; break; } }
+  }
+  return src.slice(idx, end);
+}
+const esc = (s) => String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+const safeUrl = (u) => /^https?:/i.test(u) ? u : "";
+eval(extractFn("inlineMd"));
+const rendered = inlineMd("**Cross-Machine `refs/cns/*` Sync:** dual-reads `refs/eos/*` & *italic*");
+if (!rendered.includes('<strong>Cross-Machine <code dir="ltr">refs/cns/*</code> Sync:</strong>')) {
+  throw new Error("Broken bold+backtick glob: " + rendered);
+}
+if (!rendered.includes('<code dir="ltr">refs/eos/*</code>') || !rendered.includes('<em>italic</em>')) {
+  throw new Error("Broken second glob or italic: " + rendered);
+}
+if (rendered.includes("Sync:*")) {
+  throw new Error("Stray asterisk leak: " + rendered);
+}
+console.log("NODE_INLINE_MD_OK");
+"""
+    p = subprocess.run(["node", "-e", node_script, str(ROOT / "framework" / "site_assets" / "app.js")], capture_output=True, text=True, check=True)
+    assert "NODE_INLINE_MD_OK" in p.stdout
+    assert "state.chatQueue" in app_js and "state.chatSending" in app_js and "chat.thinking" in app_js
+

@@ -10193,6 +10193,7 @@ class _RepoContext:
             "off",
         )
         self.cache: dict[tuple[str, str], dict[str, Any]] = {}
+        self._html_cache: dict[tuple[tuple[str, str], bool, str], tuple[bytes, bytes | None]] = {}
         try:
             _scfg = cns_config.load_streams_config(
                 base_config_path=config_path,
@@ -11351,9 +11352,15 @@ class _RepoContext:
         force: bool = False,
         lite: bool = True,
         viewer: Any = None,
+        allow_stale_when_busy: bool = False,
     ) -> dict[str, Any]:
         with cns_config.bind_repo_root(self.repo_root):
-            return self._get_snapshot_entry_bound(force=force, lite=lite, viewer=viewer)
+            return self._get_snapshot_entry_bound(
+                force=force,
+                lite=lite,
+                viewer=viewer,
+                allow_stale_when_busy=allow_stale_when_busy,
+            )
 
     def _get_snapshot_entry_bound(
         self,
@@ -11361,6 +11368,7 @@ class _RepoContext:
         force: bool = False,
         lite: bool = True,
         viewer: Any = None,
+        allow_stale_when_busy: bool = False,
     ) -> dict[str, Any]:
         eff_viewer, eff_exclude_private = self._resolve_eff_viewer(viewer)
         mode_key = "lite" if lite else "full"
@@ -11368,16 +11376,22 @@ class _RepoContext:
         use_cache = (not force) and (self.cache_ttl_seconds > 0.0)
         fast_memo_ttl = min(self._REPO_SIG_MEMO_SECONDS, self.cache_ttl_seconds) if use_cache else 0.0
         now = time.monotonic()
+        cached_stale: dict[str, Any] | None = None
         if use_cache:
             with self.lock:
                 entry = self.cache.get(viewer_cache_key)
-                if (
-                    entry is not None
-                    and entry["snapshot"] is not None
-                    and (now - float(entry.get("sig_checked_ts", 0.0))) < fast_memo_ttl
-                ):
-                    return dict(entry)
-        with self.build_lock:
+                if entry is not None and entry["snapshot"] is not None:
+                    if (now - float(entry.get("sig_checked_ts", 0.0))) < fast_memo_ttl:
+                        return dict(entry)
+                    if allow_stale_when_busy:
+                        cached_stale = dict(entry)
+        if allow_stale_when_busy and cached_stale is not None:
+            acquired = self.build_lock.acquire(blocking=False)
+            if not acquired:
+                return cached_stale
+        else:
+            self.build_lock.acquire()
+        try:
             cur_sig = self._compute_repo_snapshot_sig(viewer=eff_viewer, bypass_memo=bool(force))
             if use_cache:
                 now2 = time.monotonic()
@@ -11509,9 +11523,23 @@ class _RepoContext:
                     entry=built,
                 )
             return dict(built)
+        finally:
+            self.build_lock.release()
 
-    def get_snapshot(self, *, force: bool = False, lite: bool = True, viewer: Any = None) -> dict[str, Any]:
-        return self.get_snapshot_entry(force=force, lite=lite, viewer=viewer)["snapshot"]
+    def get_snapshot(
+        self,
+        *,
+        force: bool = False,
+        lite: bool = True,
+        viewer: Any = None,
+        allow_stale_when_busy: bool = False,
+    ) -> dict[str, Any]:
+        return self.get_snapshot_entry(
+            force=force,
+            lite=lite,
+            viewer=viewer,
+            allow_stale_when_busy=allow_stale_when_busy,
+        )["snapshot"]
 
     def _clear_disk_snapshot_cache_entries(self) -> None:
         if not self._disk_cache_enabled or self.forced_readonly:
@@ -11563,6 +11591,7 @@ class _RepoContext:
             self._skip_disk_load_keys.clear()
             self._skip_disk_load_all = True
             self.cache.clear()
+            self._html_cache.clear()
         self._clear_disk_snapshot_cache_entries()
         with self._sig_memo_lock:
             self._sig_memo.clear()
@@ -12889,6 +12918,7 @@ def create_live_server(
             cache_control: str = "no-store",
             content_disposition: str | None = None,
             vary: tuple[str, ...] | str | None = None,
+            precompressed_gzip: bytes | None = None,
         ) -> None:
             payload = body
             compressed = False
@@ -12897,7 +12927,11 @@ def create_live_server(
                 and len(payload) > GZIP_MIN_BYTES
                 and _client_accepts_gzip(self.headers.get("Accept-Encoding"))
             ):
-                payload = gzip.compress(payload, compresslevel=5)
+                payload = (
+                    precompressed_gzip
+                    if precompressed_gzip is not None
+                    else gzip.compress(payload, compresslevel=5)
+                )
                 compressed = True
 
             self.send_response(status)
@@ -13153,29 +13187,62 @@ def create_live_server(
             if resolved is None:
                 return
             req_viewer, _req_excl = resolved
-            snap = ctx.get_snapshot(force=force, lite=not full_mode, viewer=req_viewer)
-            api_base = f"/api/repos/{ctx.repo_id}" if is_multi_repo else ""
-            live_url = f"{api_base}/snapshot.json" if api_base else "/api/snapshot.json"
-            doc = render_site_html(
-                snap,
-                live_api_url=live_url,
-                writable=ctx.writable,
-                csrf_token=ctx.csrf_token,
-                server_boot_id=server_boot_id,
-                repo_id=ctx.repo_id,
-                is_multi_repo=is_multi_repo,
-                portfolio=portfolio_runtime,
-                api_base=api_base,
-                untrusted_forced_readonly=ctx.forced_readonly,
-                trust_warnings=ctx.trust_warnings,
-                cns_version=boot_eos_version,
-            ).encode("utf-8")
+            entry = ctx.get_snapshot_entry(
+                force=force,
+                lite=not full_mode,
+                viewer=req_viewer,
+                allow_stale_when_busy=not force,
+            )
+            snap = entry["snapshot"]
+            snap_etag = str(entry.get("etag") or "").strip('"')
+            eff_viewer, _ = ctx._resolve_eff_viewer(req_viewer)
+            v_key = ctx._snapshot_viewer_cache_key(not full_mode, eff_viewer)
+            mode_tag = "full" if full_mode else "lite"
+            wr_tag = "rw" if ctx.writable else ("fro" if ctx.forced_readonly else "ro")
+            page_etag = f'W/"html-{server_boot_id[:8]}-{wr_tag}-{mode_tag}-{snap_etag}"'
+            inm = (self.headers.get("If-None-Match") or "").strip()
+            if not force and inm and (inm == page_etag or page_etag in [t.strip() for t in inm.split(",")]):
+                self._send_304(page_etag, cache_control="no-cache", vary=_SCOPE_VARY_HEADERS)
+                return
+            h_key = (v_key, bool(full_mode), page_etag)
+            cached_html: tuple[bytes, bytes | None] | None = None
+            if not force and ctx.cache_ttl_seconds > 0.0:
+                with ctx.lock:
+                    cached_html = ctx._html_cache.get(h_key)
+            if cached_html is not None:
+                doc, gz_doc = cached_html
+            else:
+                api_base = f"/api/repos/{ctx.repo_id}" if is_multi_repo else ""
+                live_url = f"{api_base}/snapshot.json" if api_base else "/api/snapshot.json"
+                doc = render_site_html(
+                    snap,
+                    live_api_url=live_url,
+                    writable=ctx.writable,
+                    csrf_token=ctx.csrf_token,
+                    server_boot_id=server_boot_id,
+                    repo_id=ctx.repo_id,
+                    is_multi_repo=is_multi_repo,
+                    portfolio=portfolio_runtime,
+                    api_base=api_base,
+                    untrusted_forced_readonly=ctx.forced_readonly,
+                    trust_warnings=ctx.trust_warnings,
+                    cns_version=boot_eos_version,
+                ).encode("utf-8")
+                gz_doc = gzip.compress(doc, compresslevel=5) if len(doc) > GZIP_MIN_BYTES else None
+                if ctx.cache_ttl_seconds > 0.0:
+                    with ctx.lock:
+                        if len(ctx._html_cache) >= 8:
+                            ctx._html_cache.clear()
+                        ctx._html_cache[h_key] = (doc, gz_doc)
             self._send(
                 200,
                 "text/html; charset=utf-8",
                 doc,
                 head_only=head_only,
+                etag=page_etag,
+                cache_control="no-cache",
                 vary=_SCOPE_VARY_HEADERS,
+                precompressed_gzip=gz_doc,
             )
 
         def _dispatch(self, *, head_only: bool) -> None:
@@ -15381,7 +15448,7 @@ def create_live_server(
                 )
                 return
             if route_path == "/api/health":
-                snap = ctx.get_snapshot(force=False)
+                snap = ctx.get_snapshot(force=False, allow_stale_when_busy=True)
                 srv_port = int(self.server.server_address[1]) if hasattr(self, "server") and getattr(self.server, "server_address", None) else None
                 svs = _compute_server_version_status(
                     boot_eos_version,
@@ -16622,7 +16689,7 @@ def create_live_server(
                 body = self._read_json_body()
                 if body is None:
                     return
-                snap = ctx.get_snapshot(force=False)
+                snap = ctx.get_snapshot(force=False, allow_stale_when_busy=True)
                 try:
                     result = cns_control.handle_chat_message(
                         ctx.repo_root,

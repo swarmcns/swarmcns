@@ -1267,6 +1267,59 @@ dialog.cmd-palette::backdrop {
   width: 100%;
 }
 
+.chat-bubble.is-pending {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  width: auto;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.chat-typing-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.chat-typing-dots span {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  opacity: 0.45;
+  animation: cnsChatDotPulse 1.1s infinite ease-in-out;
+}
+
+.chat-typing-dots span:nth-child(2) {
+  animation-delay: 0.18s;
+}
+
+.chat-typing-dots span:nth-child(3) {
+  animation-delay: 0.36s;
+}
+
+@keyframes cnsChatDotPulse {
+  0%, 80%, 100% { opacity: 0.35; transform: scale(0.85); }
+  40% { opacity: 1; transform: scale(1.1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-typing-dots span {
+    animation: none;
+    opacity: 0.85;
+  }
+}
+
+.whats-new-banner code {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+}
+
 .proposal-card {
   margin-top: 8px;
   padding: 10px 12px;

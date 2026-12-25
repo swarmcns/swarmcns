@@ -396,6 +396,9 @@
     auditQueueView: null, // null (auto) | "all_followups" | "overdue" | "upcoming" | "awaiting" | "stale"
     chatOpen: false,
     chatLoaded: false,
+    chatSending: false,
+    chatPhasePromise: null,
+    chatQueue: [],
     chatMessages: [],
     chatActivePhase: "phase-001",
     chatSelectedPhase: "phase-001",
@@ -1934,6 +1937,26 @@
     }
   }
 
+  function _appendTextWithInlineCode(parent, rawText) {
+    const str = String(rawText || "");
+    const re = /`([^`]+)`/g;
+    let lastIdx = 0;
+    let match = null;
+    while ((match = re.exec(str)) !== null) {
+      if (match.index > lastIdx) {
+        parent.appendChild(document.createTextNode(str.slice(lastIdx, match.index)));
+      }
+      const codeEl = document.createElement("code");
+      codeEl.setAttribute("dir", "ltr");
+      codeEl.textContent = match[1];
+      parent.appendChild(codeEl);
+      lastIdx = match.index + match[0].length;
+    }
+    if (lastIdx < str.length) {
+      parent.appendChild(document.createTextNode(str.slice(lastIdx)));
+    }
+  }
+
   function renderWhatsNewBanner(opts) {
     if (!_HAS_DOCUMENT) return;
     const banner = document.getElementById("whatsNewBanner");
@@ -1968,7 +1991,7 @@
     const headlineEl = document.createElement("strong");
     headlineEl.className = "whats-new-headline";
     const headlineTxt = typeof effectiveWn.headline === "string" ? effectiveWn.headline.trim() : "";
-    headlineEl.textContent = headlineTxt || t("whats_new.default_headline", { version: effVer });
+    _appendTextWithInlineCode(headlineEl, headlineTxt || t("whats_new.default_headline", { version: effVer }));
     head.appendChild(headlineEl);
 
     content.appendChild(head);
@@ -1980,7 +2003,7 @@
       list.className = "whats-new-highlights";
       cleanHighlights.forEach((itemText) => {
         const li = document.createElement("li");
-        li.textContent = itemText;
+        _appendTextWithInlineCode(li, itemText);
         list.appendChild(li);
       });
       content.appendChild(list);
@@ -2218,7 +2241,12 @@
 
   function inlineMd(raw, opts) {
     let s = esc(raw);
-    s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+    const codeTokens = [];
+    s = s.replace(/`([^`]+)`/g, (_, code) => {
+      const idx = codeTokens.length;
+      codeTokens.push(`<code dir="ltr">${code}</code>`);
+      return `\u0000CNSCODE${idx}\u0000`;
+    });
     s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, href) => {
       const clean = safeUrl(href.replace(/&amp;/g, "&"), opts);
       if (!clean) return label;
@@ -2230,8 +2258,11 @@
       if (!clean) return `${pre}${href}`;
       return `${pre}<a href="${esc(clean)}" target="_blank" rel="noopener noreferrer">${href}</a>`;
     });
-    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-    s = s.replace(/(^|[^*])\*([^*]+)\*/g, "$1<em>$2</em>");
+    s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+    if (codeTokens.length) {
+      s = s.replace(/\u0000CNSCODE(\d+)\u0000/g, (_, idx) => codeTokens[Number(idx)] || "");
+    }
     return s;
   }
 
@@ -26617,31 +26648,37 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
   }
 
   async function startNewChatPhase() {
-    if (!RUNTIME.chat_new_phase_api) return;
-    try {
-      const res = await fetch(RUNTIME.chat_new_phase_api, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-SwarmCNS-CSRF": RUNTIME.csrf_token || "",
-        },
-        body: JSON.stringify({ reason: "Manual fresh phase from SwarmCNS Dashboard" }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        showToast(data.message || t("chat.new_phase_failed"), "error");
-        return;
+    if (!RUNTIME.chat_new_phase_api || state.chatPhasePromise) return;
+    const run = (async () => {
+      try {
+        const res = await fetch(RUNTIME.chat_new_phase_api, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-SwarmCNS-CSRF": RUNTIME.csrf_token || "",
+          },
+          body: JSON.stringify({ reason: "Manual fresh phase from SwarmCNS Dashboard" }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(data.message || t("chat.new_phase_failed"), "error");
+          return;
+        }
+        if (data.created_new) {
+          showToast(t("chat.new_phase_created", { prev: data.previous_phase, next: data.active_phase }), "success");
+        } else {
+          showToast(t("chat.phase_already_fresh", { phase: data.active_phase }), "info");
+        }
+        state.chatHistoryOpen = false;
+        await loadChatState(null);
+      } catch (e) {
+        showToast(t("chat.phase_endpoint_unreachable"), "error");
+      } finally {
+        state.chatPhasePromise = null;
       }
-      if (data.created_new) {
-        showToast(t("chat.new_phase_created", { prev: data.previous_phase, next: data.active_phase }), "success");
-      } else {
-        showToast(t("chat.phase_already_fresh", { phase: data.active_phase }), "info");
-      }
-      state.chatHistoryOpen = false;
-      await loadChatState(null);
-    } catch (e) {
-      showToast(t("chat.phase_endpoint_unreachable"), "error");
-    }
+    })();
+    state.chatPhasePromise = run;
+    await run;
   }
 
   async function runChatHistorySearch(q) {
@@ -26849,6 +26886,10 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         ? t("chat.policy_studio_prompt_placeholder")
         : t("chat.input_placeholder");
     }
+    const chatSubmitBtn = document.querySelector('#chatForm button[type="submit"]');
+    if (chatSubmitBtn) {
+      chatSubmitBtn.setAttribute("aria-busy", state.chatSending ? "true" : "false");
+    }
 
     const box = document.getElementById("chatMessages");
     const msgsToRender = state.chatMessages.slice();
@@ -26920,7 +26961,17 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
             ${propsHtml}
           </div>`;
         })
-        .join("");
+        .join("") +
+      (state.chatSending
+        ? `<div class="chat-bubble assistant is-pending" role="status" aria-live="polite">
+            <span class="chat-typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+            <span>${esc(t("chat.thinking"))}${
+              state.chatQueue.length > 0
+                ? ` · ${esc(t("chat.queued_count", { count: state.chatQueue.length }))}`
+                : ""
+            }</span>
+          </div>`
+        : "");
     box.scrollTop = box.scrollHeight;
   }
 
@@ -26946,16 +26997,10 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     return t("chat.offline_default");
   }
 
-  async function sendChatMessage(text) {
-    const clean = text.trim();
-    if (!clean || state.chatViewingArchive) return;
-    state.chatMessages.push({ role: "user", text: clean });
-    renderChat();
-
-    if (state.chatMode === "policy") {
+  async function _dispatchSingleChatPrompt(clean, mode) {
+    if (mode === "policy") {
       if (!RUNTIME.writable || !RUNTIME.governance_policy_studio_api) {
         state.chatMessages.push({ role: "assistant", text: t("chat.policy_requires_writable"), proposals: [] });
-        renderChat();
         return;
       }
       try {
@@ -26998,13 +27043,11 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       } catch (_err) {
         state.chatMessages.push({ role: "assistant", text: t("chat.endpoint_unreachable"), proposals: [] });
       }
-      renderChat();
       return;
     }
 
     if (!RUNTIME.chat_api) {
       state.chatMessages.push({ role: "assistant", text: offlineChatAnswer(clean), proposals: [] });
-      renderChat();
       return;
     }
 
@@ -27041,7 +27084,33 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     } catch (err) {
       state.chatMessages.push({ role: "assistant", text: t("chat.endpoint_unreachable"), proposals: [] });
     }
+  }
+
+  async function sendChatMessage(text) {
+    const clean = text.trim();
+    if (!clean || state.chatViewingArchive) return;
+    if (state.chatPhasePromise) {
+      await state.chatPhasePromise;
+    }
+    state.chatMessages.push({ role: "user", text: clean });
+    state.chatQueue.push({ text: clean, mode: state.chatMode });
+    if (state.chatSending) {
+      renderChat();
+      return;
+    }
+    state.chatSending = true;
     renderChat();
+    try {
+      while (state.chatQueue.length > 0) {
+        const nextItem = state.chatQueue.shift();
+        renderChat();
+        await _dispatchSingleChatPrompt(nextItem.text, nextItem.mode);
+        renderChat();
+      }
+    } finally {
+      state.chatSending = false;
+      renderChat();
+    }
   }
 
   // --- Global Event Delegation ---

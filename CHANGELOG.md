@@ -24,6 +24,12 @@
 - **Thin-Repo Zero-Execution Boundary (`framework/cns_trust.py`, Launchers):** Declarative `cns/` without `CNS_MANIFEST.json` returns `clean_unvendored` (`ok: True`, `0` warnings), while symlinks, executable files under `runtime: cli`, unknown executables, or `.py` files without `CNS_MANIFEST.json` fail closed as `critical`. Launchers honor `runtime: cli` / `CNS_TRUSTED_RUNTIME=1` and never execute PR-planted `cns/epic.py`.
 - **Untrusted Remote Content Fencing & Rules Lint `RL-11` (`framework/cns_board.py`, `framework/cns_security.py`, `framework/cns_rules_lint.py`, Hooks):** Stamped `remote_ingested: True` on remote-decoded records (never receiving `local_self` trust even in solo mode), downgraded unsigned remote `human_owner` / `directive` messages unless verified Leader, sanitized ANSI/bidi/`</untrusted_` breakouts in `cns_join.py`, Antigravity poll hook, and OpenCode plugin, extended `RL-09` to Thin Repos, and added `RL-11` (`L1_host_safety`) flagging silent-install / unprompted remote-exec directives in repo rule files.
 
+### Fixed
+- **Dashboard Fast `GET /` Caching, Non-Blocking Chat Snapshots, Backtick-Safe Markdown & Chat Queue UX (`framework/cns_site.py`, `framework/site_assets/app.js`, `framework/site_assets/styles.css`, `framework/site_assets/i18n/*.json`):**
+  - Added viewer-isolated rendered HTML + pre-compressed gzip caching (`_RepoContext._html_cache`, `ETag` + `If-None-Match` `304`) on `GET /` alongside a non-blocking `allow_stale_when_busy=True` snapshot fast path for `GET /` (non-forced) and `POST /api/chat`, eliminating multi-second HTML re-compression and Auto-Refresh `build_lock` stalls on large multi-epic repositories.
+  - Protected inline backtick code spans inside `inlineMd()` before link, autolink, `**bold**`, and `*italic*` parsing so glob asterisks (such as `` `refs/cns/*` ``) never break outer bold/italic formatting in `#chatMessages`, and added pure-DOM inline `<code>` rendering in the What's New banner.
+  - Added a live localized typing/thinking indicator (`chat.thinking`, `chat.queued_count`, `2,896` keys × `14` locales + RTL) and FIFO concurrent prompt queueing (`state.chatQueue` / `state.chatSending`) in the Dashboard Chat Assistant so overlapping prompts never drop replies.
+
 ## 2.7.6 — 2026-12-25
 
 ### Added
