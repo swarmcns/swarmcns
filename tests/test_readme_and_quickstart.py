@@ -322,8 +322,10 @@ def test_readme_formal_section_branding_and_credits() -> None:
         "ScopeMatchedDispatchMatrix.lean",
         "CloudWorkerTokenGateMatrix.lean",
         "CloudDispatchGateMatrix.lean",
+        "RefSyncPrivacyGateMatrix.lean",
+        "JoinConsentGateMatrix.lean",
         "CnsMultiMountLeaseFencing.tla",
-        "85 Lean 4 modules with `742` public theorems",
+        "87 Lean 4 modules with `759` public theorems",
         "scripts/run_tlc.py",
         "scripts/export_cns_tables_to_lean.py",
         "scripts/check_cns_invariants.py",
@@ -359,8 +361,9 @@ def test_quickstart_modernized_and_synchronized_with_readme() -> None:
 
     assert f"v{CNS_VERSION}" in quickstart
     assert f"v{CNS_VERSION}" in readme
-    assert "48" in readme and "Handbooks" in readme
-    assert "48 Operational Handbooks" in quickstart
+    assert "49" in readme and "Handbooks" in readme
+    assert "49 Operational Handbooks" in quickstart
+    assert "THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md" in handbooks_idx
     assert "docs/CLI_REFERENCE.md" in readme
     assert "docs/INSTALLATION.md" in readme
     assert "WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md" in readme

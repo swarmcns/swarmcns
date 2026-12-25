@@ -4079,6 +4079,14 @@ _CARRIER_JSON_BLOB_RE = re.compile(
     re.IGNORECASE,
 )
 _CARRIER_REF_PREFIXES: tuple[str, ...] = ("refs/cns/", "refs/eos/")
+_LOCAL_ONLY_CNS_REF_PREFIXES: tuple[str, ...] = (
+    "refs/cns/pre-claim/",
+    "refs/eos/pre-claim/",
+    "refs/cns/_cache/",
+    "refs/cns/_remote/",
+    "refs/eos/_cache/",
+    "refs/eos/_remote/",
+)
 _SENSITIVE_CARRIER_REF_RE = re.compile(
     r"(?:^|/|-|_)(?:crm|private|founder-private|confidential|secret|internal|nda)(?:$|/|-|_)",
     re.IGNORECASE,
@@ -4636,6 +4644,8 @@ def _collect_local_carrier_refs_and_entries(
         if len(parts) != 2:
             continue
         ref_name, oid = parts
+        if ref_name.startswith(_LOCAL_ONLY_CNS_REF_PREFIXES):
+            continue
         refs.append((ref_name, oid))
         ls_proc = _run_git(root, ["ls-tree", "-r", "-z", oid], timeout=15)
         if ls_proc.returncode != 0 or not ls_proc.stdout:

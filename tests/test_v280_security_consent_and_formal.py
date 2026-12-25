@@ -632,3 +632,25 @@ def test_lean_v280_matrices_and_invariant_ratchet(tmp_path: Path) -> None:
     assert any("RL-11" in e for e in errs_bad)
     assert any("RefSyncPrivacyGateMatrix" in e for e in errs_bad)
     assert any("JoinConsentGateMatrix" in e for e in errs_bad)
+
+
+def test_local_only_preclaim_and_cache_refs_excluded_from_carrier_privacy_scan(tmp_path: Path) -> None:
+    repo = tmp_path / "repo_preclaim"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=str(repo), check=True, capture_output=True)
+    (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo), check=True, text=True, capture_output=True).stdout.strip()
+    # Local rewind pre-claim and cache refs must NOT be flagged as leaked pushable carrier refs
+    subprocess.run(["git", "update-ref", "refs/eos/pre-claim/INTERNAL_PRIVATE/CRM-01/epoch_1", head], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "update-ref", "refs/cns/_cache/leases/INTERNAL_PRIVATE/CRM-01", head], cwd=str(repo), check=True, capture_output=True)
+    refs, _sources = cns_privacy._collect_local_carrier_refs_and_entries(repo)
+    assert refs == []
+    # Whereas an actual pushable carrier lease ref IS still collected and caught!
+    subprocess.run(["git", "update-ref", "refs/cns/leases/INTERNAL_PRIVATE/CRM-01", head], cwd=str(repo), check=True, capture_output=True)
+    refs2, _sources2 = cns_privacy._collect_local_carrier_refs_and_entries(repo)
+    assert any(r == "refs/cns/leases/INTERNAL_PRIVATE/CRM-01" for r, _ in refs2)
+

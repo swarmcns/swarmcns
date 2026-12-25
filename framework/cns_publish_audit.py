@@ -1961,8 +1961,18 @@ def _scan_plane3_git_metadata(
 
     branches = _scan_refs("refs/heads", "branch")
     tags = _scan_refs("refs/tags", "tag")
-    cns_refs = _scan_refs("refs/cns", "cns_ref")
-    eos_refs = _scan_refs("refs/eos", "eos_ref")
+    cns_refs = (
+        _scan_refs("refs/cns/leases", "cns_ref")
+        + _scan_refs("refs/cns/board", "cns_ref")
+        + _scan_refs("refs/cns/users", "cns_ref")
+        + _scan_refs("refs/cns/control", "cns_ref")
+    )
+    eos_refs = (
+        _scan_refs("refs/eos/leases", "eos_ref")
+        + _scan_refs("refs/eos/board", "eos_ref")
+        + _scan_refs("refs/eos/users", "eos_ref")
+        + _scan_refs("refs/eos/control", "eos_ref")
+    )
 
     submodules: list[dict[str, str]] = []
     gm_path = root / ".gitmodules"

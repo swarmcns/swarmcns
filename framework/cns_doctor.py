@@ -533,7 +533,10 @@ def _find_missing_gitignore_entries(repo_root: Path) -> list[str]:
             return True
         return False
 
+    is_thin_repo = _is_thin_cli_repo(repo_root)
     for canonical, legacy in _CANONICAL_GITIGNORE_GROUPS:
+        if canonical == "cns/cns_local_streams.yaml" and is_thin_repo and not (repo_root / canonical).exists():
+            continue
         if _is_covered(canonical):
             continue
         if _is_covered(legacy) and not (repo_root / canonical.rstrip("/")).exists():
