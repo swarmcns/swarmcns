@@ -1719,7 +1719,8 @@ def dispatch_mcp_jsonrpc(
         bind_card=bind_card,
         is_http=is_http,
     )
-    resp = server.handle_message(payload)
+    with cns_config.bind_repo_root(repo_root):
+        resp = server.handle_message(payload)
     if str(payload.get("method") or "") == "initialize":
         resp, _ver = _negotiate_initialize_protocol(
             payload,
@@ -2629,10 +2630,12 @@ def create_mcp_http_server(
             self._send_bytes(status_code, raw, hdrs, head_only=head_only)
 
         def do_GET(self) -> None:
-            self._handle_get_or_head(head_only=False)
+            with cns_config.bind_repo_root(resolved_root):
+                self._handle_get_or_head(head_only=False)
 
         def do_HEAD(self) -> None:
-            self._handle_get_or_head(head_only=True)
+            with cns_config.bind_repo_root(resolved_root):
+                self._handle_get_or_head(head_only=True)
 
         def _handle_get_or_head(self, *, head_only: bool) -> None:
             t0 = time.monotonic()
@@ -2833,6 +2836,10 @@ def create_mcp_http_server(
             self._send_json_simple(404, {"error": "not_found"}, head_only=head_only)
 
         def do_POST(self) -> None:
+            with cns_config.bind_repo_root(resolved_root):
+                self._handle_post()
+
+        def _handle_post(self) -> None:
             t0 = time.monotonic()
             host_hdr = self.headers.get("Host") or ""
             auth_hdr = self.headers.get("Authorization") or ""
@@ -2986,6 +2993,10 @@ def create_mcp_http_server(
             self._send_json_simple(405, {"error": "method_not_allowed"}, extra={"Allow": "POST, GET, DELETE"})
 
         def do_DELETE(self) -> None:
+            with cns_config.bind_repo_root(resolved_root):
+                self._handle_delete()
+
+        def _handle_delete(self) -> None:
             t0 = time.monotonic()
             req_path = urllib.parse.urlsplit(self.path or "/").path or "/"
             if req_path != "/mcp":

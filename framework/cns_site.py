@@ -2400,16 +2400,18 @@ def build_site(
     )
     eff_exclude_private = eff_viewer.is_static_export or eff_viewer.visible.issubset({"public"})
 
-    snapshot = site_snapshot(
-        repo_root,
-        config_path=config_path,
-        extra_streams_path=extra_streams_path,
-        exclude_private=eff_exclude_private,
-        viewer=eff_viewer,
-        is_static_export=eff_viewer.is_static_export,
-        epic_mod=epic_mod,
-        lite=False,
-    )
+    snapshot = None
+    with cns_config.bind_repo_root(repo_root):
+        snapshot = site_snapshot(
+            repo_root,
+            config_path=config_path,
+            extra_streams_path=extra_streams_path,
+            exclude_private=eff_exclude_private,
+            viewer=eff_viewer,
+            is_static_export=eff_viewer.is_static_export,
+            epic_mod=epic_mod,
+            lite=False,
+        )
     static_warnings: list[str] = []
     if not eff_exclude_private:
         priv_stream_count = sum(
@@ -11350,6 +11352,16 @@ class _RepoContext:
         lite: bool = True,
         viewer: Any = None,
     ) -> dict[str, Any]:
+        with cns_config.bind_repo_root(self.repo_root):
+            return self._get_snapshot_entry_bound(force=force, lite=lite, viewer=viewer)
+
+    def _get_snapshot_entry_bound(
+        self,
+        *,
+        force: bool = False,
+        lite: bool = True,
+        viewer: Any = None,
+    ) -> dict[str, Any]:
         eff_viewer, eff_exclude_private = self._resolve_eff_viewer(viewer)
         mode_key = "lite" if lite else "full"
         viewer_cache_key = self._snapshot_viewer_cache_key(lite, eff_viewer)
@@ -13119,6 +13131,24 @@ def create_live_server(
             full_mode: bool,
             head_only: bool,
         ) -> None:
+            with cns_config.bind_repo_root(ctx.repo_root):
+                self._render_repo_page_bound(
+                    ctx,
+                    qs=qs,
+                    force=force,
+                    full_mode=full_mode,
+                    head_only=head_only,
+                )
+
+        def _render_repo_page_bound(
+            self,
+            ctx: _RepoContext,
+            *,
+            qs: dict[str, list[str]] | None = None,
+            force: bool,
+            full_mode: bool,
+            head_only: bool,
+        ) -> None:
             resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
             if resolved is None:
                 return
@@ -13251,6 +13281,28 @@ def create_live_server(
             )
 
         def _dispatch_repo_get(
+            self,
+            ctx: _RepoContext,
+            route_path: str,
+            qs: dict[str, list[str]],
+            *,
+            force: bool,
+            full_mode: bool,
+            head_only: bool,
+            repo_scoped: bool = False,
+        ) -> None:
+            with cns_config.bind_repo_root(ctx.repo_root):
+                self._dispatch_repo_get_bound(
+                    ctx,
+                    route_path,
+                    qs,
+                    force=force,
+                    full_mode=full_mode,
+                    head_only=head_only,
+                    repo_scoped=repo_scoped,
+                )
+
+        def _dispatch_repo_get_bound(
             self,
             ctx: _RepoContext,
             route_path: str,
@@ -15780,9 +15832,27 @@ def create_live_server(
                 if not self._try_send_storage_error(exc, head_only=True):
                     raise
 
+        def _resolve_post_ctx_for_bind(self) -> _RepoContext:
+            parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path.startswith("/api/repos/"):
+                rest = parsed.path[len("/api/repos/"):]
+                req_repo, sep, subpath = rest.partition("/")
+                found = repo_registry.get(req_repo)
+                if found is not None and sep and subpath:
+                    return found
+            elif parsed.path.startswith("/api/"):
+                qs_post = urllib.parse.parse_qs(parsed.query)
+                req_repo = (qs_post.get("repo") or [""])[0].strip()
+                if req_repo:
+                    found = repo_registry.get(req_repo)
+                    if found is not None:
+                        return found
+            return primary_ctx
+
         def do_POST(self) -> None:
             try:
-                self._handle_post()
+                with cns_config.bind_repo_root(self._resolve_post_ctx_for_bind().repo_root):
+                    self._handle_post()
             except LocalActorError as exc:
                 self._send_json(403, {"error": "forbidden", "reason": "actor_mismatch", "message": str(exc)})
             except Exception as exc:  # noqa: BLE001
@@ -15816,6 +15886,21 @@ def create_live_server(
                             self._send_json(404, {"error": "unknown_repo", "repo_id": req_repo})
                             return
                         ctx = found_ctx
+            if ctx.writable:
+                _ver_res = cns_config.check_min_cns_version(ctx.repo_root, mutating=True)
+                if not _ver_res.get("ok", True):
+                    self._send_json(
+                        409,
+                        {
+                            "ok": False,
+                            "error": "cns_version_mismatch",
+                            "message": str(_ver_res.get("message") or "SwarmCNS version mismatch"),
+                            "required": _ver_res.get("required"),
+                            "current": _ver_res.get("current"),
+                            "upgrade_hint": _ver_res.get("upgrade_hint"),
+                        },
+                    )
+                    return
 
             if route_path == "/api/privacy/posture":
                 if not ctx.writable:

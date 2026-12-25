@@ -265,3 +265,288 @@ def test_proof_check_action_honors_thin_repo_and_min_cns_version() -> None:
     assert 'run_env["CNS_TRUSTED_RUNTIME"] = "1"' in action_text
     assert "error_cns_version_skew" in action_text
     assert "env=run_env" in action_text
+
+
+def _invoke_site_handler_in_thread(
+    httpd: object,
+    method: str,
+    path: str,
+    *,
+    body: bytes = b"",
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, object]]:
+    """Invoke ``httpd.RequestHandlerClass`` in a fresh thread (empty ContextVar) with zero TCP socket."""
+    import io
+    import threading
+
+    port = httpd.server_address[1]  # type: ignore[attr-defined]
+    hdr_lines = [f"Host: 127.0.0.1:{port}", f"Content-Length: {len(body)}"]
+    for k, v in (headers or {}).items():
+        hdr_lines.append(f"{k}: {v}")
+    raw_req = f"{method} {path} HTTP/1.1\r\n" + "\r\n".join(hdr_lines) + "\r\n\r\n"
+    req_bytes = raw_req.encode("utf-8") + body
+    out_buf = io.BytesIO()
+
+    class _FakeSock:
+        def makefile(self, mode: str, *_a: object, **_kw: object) -> io.BytesIO:
+            return io.BytesIO(req_bytes) if "r" in mode else out_buf
+
+        def sendall(self, data: bytes) -> None:
+            out_buf.write(data)
+
+        def close(self) -> None:
+            return None
+
+    def _run() -> None:
+        httpd.RequestHandlerClass(_FakeSock(), ("127.0.0.1", 55555), httpd)  # type: ignore[attr-defined]
+
+    th = threading.Thread(target=_run)
+    th.start()
+    th.join(timeout=10)
+    raw_resp = out_buf.getvalue().decode("utf-8", errors="replace")
+    head, _sep, resp_body = raw_resp.partition("\r\n\r\n")
+    status_code = int(head.splitlines()[0].split()[1])
+    parsed = json.loads(resp_body) if resp_body.strip().startswith("{") else {}
+    return status_code, parsed
+
+
+def test_p1_3_bind_repo_root_in_threads_mcp_and_lazy_paper_trail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Threaded HTTP site/MCP handlers and repo overrides bind repo_root; paper_trail reads lazily."""
+    import threading
+
+    import cns_config
+    import cns_mcp
+    import cns_mcp_http
+    import paper_trail
+
+    repo_a = _make_thin_repo(tmp_path, "repo_a", min_version="2.0.0")
+    (repo_a / "cns" / "cns_repo_config.yaml").write_text(
+        'runtime: cli\nrepo_id: alpha-proj\napproval_authority: Alice\nmin_cns_version: "2.0.0"\n',
+        encoding="utf-8",
+    )
+    repo_b = _make_thin_repo(tmp_path, "repo_b", min_version="2.0.0")
+    (repo_b / "cns" / "cns_repo_config.yaml").write_text(
+        'runtime: cli\nrepo_id: beta-proj\napproval_authority: Bob\nmin_cns_version: "2.0.0"\n',
+        encoding="utf-8",
+    )
+
+    # paper_trail reads repo_id / approval_authority lazily per bound repo
+    with cns_config.bind_repo_root(repo_a):
+        assert paper_trail._repo_id() == "alpha-proj"
+        assert paper_trail._authority() == "Alice"
+        assert paper_trail.REPO == "alpha-proj"
+        assert paper_trail.AUTHORITY == "Alice"
+    with cns_config.bind_repo_root(repo_b):
+        assert paper_trail._repo_id() == "beta-proj"
+        assert paper_trail._authority() == "Bob"
+        assert paper_trail.REPO == "beta-proj"
+        assert paper_trail.AUTHORITY == "Bob"
+
+    # cns_mcp._handle_tools_call binds target_server.repo_root (even across threads & repo override)
+    observed_roots: list[Path | None] = []
+    real_overview = cns_mcp._tool_overview
+
+    def spy_overview(srv: object, args: dict[str, object], **kw: object) -> dict[str, object]:
+        observed_roots.append(cns_config._BOUND_REPO_ROOT.get())
+        return real_overview(srv, args, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cns_mcp, "_tool_overview", spy_overview)
+    # Also ensure ToolSpec handler dict sees spy
+    old_spec = cns_mcp.TOOL_REGISTRY["cns_overview"]
+    monkeypatch.setitem(
+        cns_mcp.TOOL_REGISTRY,
+        "cns_overview",
+        cns_mcp.McpToolSpec(
+            name=old_spec.name,
+            tier=old_spec.tier,
+            description=old_spec.description,
+            input_schema=old_spec.input_schema,
+            handler=lambda s, a: spy_overview(s, a),
+            effect_class=old_spec.effect_class,
+        ),
+    )
+
+    srv = cns_mcp.CnsMcpServer(repo_a, profile="readonly", allow_repo_override=True)
+    res_holder: list[dict[str, object]] = []
+
+    def worker() -> None:
+        res_holder.append(
+            srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "cns_overview", "arguments": {"repo": str(repo_b)}},
+                }
+            )
+        )
+
+    t = threading.Thread(target=worker)
+    t.start()
+    t.join(timeout=10)
+    assert res_holder and not res_holder[0]["result"]["isError"]
+    assert observed_roots == [repo_b.resolve()]
+
+    # cns_mcp._handle_resources_read binds self.repo_root
+    observed_roots.clear()
+    res_r = srv.handle_message(
+        {"jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": {"uri": "cns://overview"}}
+    )
+    assert "result" in res_r
+    assert observed_roots == [repo_a.resolve()]
+
+    # cns_mcp_http.dispatch_mcp_jsonrpc binds repo_root
+    observed_roots.clear()
+    http_rpc = cns_mcp_http.dispatch_mcp_jsonrpc(
+        repo_b,
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "cns_overview", "arguments": {}}},
+        profile="readonly",
+    )
+    assert http_rpc is not None and not http_rpc["result"]["isError"]
+    assert observed_roots == [repo_b.resolve()]
+
+    # cns_site.py ThreadingHTTPServer binds ctx.repo_root inside worker thread snapshot
+    site_seen: list[Path | None] = []
+    real_snap = cns_site.site_snapshot
+
+    def spy_snap(*args: object, **kwargs: object) -> dict[str, object]:
+        site_seen.append(cns_config._BOUND_REPO_ROOT.get())
+        return real_snap(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cns_site, "site_snapshot", spy_snap)
+    httpd = cns_site.create_live_server(repo_a, host="127.0.0.1", port=0, writable=False)
+    try:
+        status, _data = _invoke_site_handler_in_thread(httpd, "GET", "/api/snapshot.json?refresh=1")
+        assert status == 200
+        assert repo_a.resolve() in site_seen
+    finally:
+        httpd.server_close()
+
+
+def test_p1_4_min_cns_version_cli_mcp_and_site_post_matrix(tmp_path: Path) -> None:
+    """Read-only commands warn (never brick); mutating CLI/MCP/HTTP POST fail closed on version skew."""
+    import cns_mcp
+
+    # CLI _is_cli_command_mutating classification
+    ro_cases = [
+        SimpleNamespace(cmd="status", id=None, status=None),
+        SimpleNamespace(cmd="update", id=None, status=None),
+        SimpleNamespace(cmd="lease", lease_cmd="status"),
+        SimpleNamespace(cmd="lease", lease_cmd="list"),
+        SimpleNamespace(cmd="lease", lease_cmd="expired"),
+        SimpleNamespace(cmd="lease", lease_cmd="verify"),
+        SimpleNamespace(cmd="top"),
+        SimpleNamespace(cmd="next"),
+        SimpleNamespace(cmd="check-rules"),
+        SimpleNamespace(cmd="check-privacy"),
+        SimpleNamespace(cmd="diff"),
+        SimpleNamespace(cmd="preflight"),
+        SimpleNamespace(cmd="deps", deps_cmd="list"),
+        SimpleNamespace(cmd="ready"),
+        SimpleNamespace(cmd="brief", acquire_lease=False),
+        SimpleNamespace(cmd="state", print_only=True),
+        SimpleNamespace(cmd="find"),
+        SimpleNamespace(cmd="search"),
+        SimpleNamespace(cmd="cards"),
+        SimpleNamespace(cmd="today"),
+        SimpleNamespace(cmd="ledger"),
+        SimpleNamespace(cmd="inventory"),
+        SimpleNamespace(cmd="validate"),
+        SimpleNamespace(cmd="stale"),
+        SimpleNamespace(cmd="agents"),
+        SimpleNamespace(cmd="join"),
+        SimpleNamespace(cmd="verify-repo"),
+        SimpleNamespace(cmd="board", board_cmd="status"),
+        SimpleNamespace(cmd="board", board_cmd="read"),
+        SimpleNamespace(cmd="board", board_cmd="watch"),
+        SimpleNamespace(cmd="doctor", fix=False, fix_gitignore=False, clean_junk=False, fix_stale_locks=False, fix_legacy_paths=False, ack=False),
+        SimpleNamespace(cmd="privacy", privacy_cmd="status"),
+        SimpleNamespace(cmd="privacy", privacy_cmd="posture", set_posture=None),
+        SimpleNamespace(cmd="privacy", privacy_cmd="exception", exception_cmd="list"),
+        SimpleNamespace(cmd="hints", hints_cmd="list"),
+        SimpleNamespace(cmd="hints", hints_cmd="show"),
+        SimpleNamespace(cmd="recall", backfill_hebbian=False, rebuild=False),
+        SimpleNamespace(cmd="ambient", ambient_cmd="status"),
+        SimpleNamespace(cmd="ambient", ambient_cmd="list"),
+        SimpleNamespace(cmd="openapi", openapi_cmd="list"),
+        SimpleNamespace(cmd="mcp", mcp_cmd="status"),
+        SimpleNamespace(cmd="mcp", mcp_cmd="serve"),
+        SimpleNamespace(cmd="mcp", mcp_cmd="token", mcp_token_cmd="list"),
+        SimpleNamespace(cmd="ui", writable=False),
+        SimpleNamespace(cmd="site", site_cmd="serve", writable=False),
+    ]
+    for ns in ro_cases:
+        assert epic_mod._is_cli_command_mutating(ns) is False, f"expected read-only: {ns}"
+
+    mut_cases = [
+        SimpleNamespace(cmd="status", id="C-1", status="in_progress"),
+        SimpleNamespace(cmd="update", id="C-1", status="done"),
+        SimpleNamespace(cmd="lease", lease_cmd="acquire"),
+        SimpleNamespace(cmd="lease", lease_cmd="release"),
+        SimpleNamespace(cmd="lease", lease_cmd="revoke"),
+        SimpleNamespace(cmd="doctor", fix=True),
+        SimpleNamespace(cmd="doctor", clean_junk=True),
+        SimpleNamespace(cmd="doctor", ack=True),
+        SimpleNamespace(cmd="privacy", privacy_cmd="posture", set_posture="public"),
+        SimpleNamespace(cmd="privacy", privacy_cmd="install-hook"),
+        SimpleNamespace(cmd="privacy", privacy_cmd="exception", exception_cmd="add"),
+        SimpleNamespace(cmd="hints", hints_cmd="dismiss"),
+        SimpleNamespace(cmd="hints", hints_cmd="reset"),
+        SimpleNamespace(cmd="recall", backfill_hebbian=True),
+        SimpleNamespace(cmd="recall", rebuild=True),
+        SimpleNamespace(cmd="ambient", ambient_cmd="lease"),
+        SimpleNamespace(cmd="ambient", ambient_cmd="heartbeat"),
+        SimpleNamespace(cmd="ambient", ambient_cmd="negotiate"),
+        SimpleNamespace(cmd="ambient", ambient_cmd="answer"),
+        SimpleNamespace(cmd="mcp", mcp_cmd="install"),
+        SimpleNamespace(cmd="mcp", mcp_cmd="token", mcp_token_cmd="create"),
+        SimpleNamespace(cmd="ui", writable=True),
+        SimpleNamespace(cmd="site", site_cmd="serve", writable=True),
+        SimpleNamespace(cmd="brief", acquire_lease=True),
+        SimpleNamespace(cmd="board", board_cmd="post"),
+    ]
+    for ns in mut_cases:
+        assert epic_mod._is_cli_command_mutating(ns) is True, f"expected mutating: {ns}"
+
+    # Skewed repo: MCP read succeeds, MCP mutating tool fails closed
+    skew_repo = _make_thin_repo(tmp_path, "skew_repo", min_version="99.0.0")
+    srv = cns_mcp.CnsMcpServer(skew_repo, profile="cos")
+    ro_resp = srv.handle_message(
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "cns_overview", "arguments": {}}}
+    )
+    assert not ro_resp["result"]["isError"]
+    mut_resp = srv.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "cns_new_card",
+                "arguments": {"epic": "EPIC_001", "card_id": "S1-99", "title": "Blocked", "stage": "S1"},
+            },
+        }
+    )
+    assert mut_resp["result"]["isError"] is True
+    err_payload = json.loads(mut_resp["result"]["content"][0]["text"])
+    assert err_payload["error_type"] == "CnsVersionMismatchError"
+    assert err_payload["gate_decision"] == "deny_min_cns_version"
+
+    # Skewed repo: writable cns_site GET succeeds, POST returns HTTP 409 cns_version_mismatch
+    httpd = cns_site.create_live_server(skew_repo, host="127.0.0.1", port=0, writable=True)
+    csrf = httpd.cns_csrf_token  # type: ignore[attr-defined]
+    try:
+        get_code, _get_body = _invoke_site_handler_in_thread(httpd, "GET", "/api/snapshot.json")
+        assert get_code == 200
+        post_code, post_body = _invoke_site_handler_in_thread(
+            httpd,
+            "POST",
+            "/api/privacy/posture",
+            body=json.dumps({"posture": "public"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-CNS-CSRF": csrf},
+        )
+        assert post_code == 409
+        assert post_body["error"] == "cns_version_mismatch"
+    finally:
+        httpd.server_close()

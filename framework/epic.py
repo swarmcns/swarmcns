@@ -25155,12 +25155,55 @@ def _prescan_repo_root(argv: list[str] | None) -> Path | None:
 def _is_cli_command_mutating(args: argparse.Namespace) -> bool:
     cmd = str(getattr(args, "cmd", "") or "")
     read_only_top = {
-        "join", "ready", "doctor", "verify-repo", "xray", "hints", "recall",
-        "audit-public", "validate", "ledger", "brief", "replay", "ui", "mcp",
-        "openapi", "ambient", "privacy", "check-pr",
+        "top", "next", "check-rules", "check-privacy", "diff", "preflight",
+        "ready", "find", "search", "cards", "today", "ledger", "inventory",
+        "validate", "stale", "agents", "join", "verify-repo", "xray",
+        "audit-public", "replay", "check-pr",
     }
     if cmd in read_only_top:
         return False
+    if cmd in ("status", "update"):
+        return not (getattr(args, "id", None) is None and getattr(args, "status", None) is None)
+    if cmd == "brief":
+        return bool(getattr(args, "acquire_lease", False))
+    if cmd == "deps":
+        return str(getattr(args, "deps_cmd", "") or "") not in {"", "list", "check"}
+    if cmd == "doctor":
+        return any(
+            bool(getattr(args, flag, False))
+            for flag in ("fix", "fix_gitignore", "clean_junk", "fix_stale_locks", "fix_legacy_paths", "ack")
+        )
+    if cmd == "privacy":
+        pcmd = str(getattr(args, "privacy_cmd", "") or "")
+        if pcmd == "status":
+            return False
+        if pcmd == "posture":
+            return bool(getattr(args, "set_posture", None))
+        if pcmd == "exception":
+            return str(getattr(args, "exception_cmd", "") or "") != "list"
+        return True
+    if cmd == "hints":
+        return str(getattr(args, "hints_cmd", "") or "") not in {"list", "show"}
+    if cmd == "recall":
+        return bool(getattr(args, "backfill_hebbian", False) or getattr(args, "rebuild", False))
+    if cmd == "ambient":
+        return str(getattr(args, "ambient_cmd", "") or "") not in {"status", "list"}
+    if cmd == "openapi":
+        return str(getattr(args, "openapi_cmd", "") or "") not in {"list", "inspect", "operations"}
+    if cmd == "mcp":
+        mcmd = str(getattr(args, "mcp_cmd", "") or "")
+        if mcmd in {"status", "serve", "config"}:
+            return False
+        if mcmd == "token":
+            return str(getattr(args, "mcp_token_cmd", "") or "") != "list"
+        return True
+    if cmd == "ui":
+        return bool(getattr(args, "writable", False))
+    if cmd == "site":
+        scmd = str(getattr(args, "site_cmd", "") or "")
+        if scmd == "serve":
+            return bool(getattr(args, "writable", False))
+        return True
     if cmd == "init":
         return not bool(getattr(args, "dry_run", False))
     if cmd == "migrate":
@@ -25174,8 +25217,10 @@ def _is_cli_command_mutating(args: argparse.Namespace) -> bool:
             "presence", "read", "tail", "search", "archives", "status",
             "reservations", "moderation", "watch",
         }
+    if cmd == "lease":
+        return str(getattr(args, "lease_cmd", "") or "") not in {"list", "status", "expired", "verify", "inspect"}
     if cmd == "leases":
-        return str(getattr(args, "leases_cmd", "") or "") not in {"list", "inspect", "expired", "verify"}
+        return str(getattr(args, "leases_cmd", "") or "") not in {"list", "status", "expired", "verify", "inspect"}
     return True
 
 

@@ -564,3 +564,124 @@ def test_board_permission_denied_ro_fallback_watermark_archive_and_allowed_signe
     assert arch_files
     lines = [ln for p in arch_files for ln in p.read_text(encoding="utf-8").splitlines() if "MSG-OLD-42" in ln]
     assert len(lines) == 1
+
+
+def test_p2_6_p2_7_p2_8_tracking_refs_memory_only_sanitization_clock_skew_and_ls_remote_err(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify tracking refs live under _remote/ & _cache/, memory-only reads user shards + sanitizes,
+    clock-skew warning prints message (not None), and pull_only ls-remote failure raises loudly."""
+    import cns_join
+
+    cfg_yaml = "sync:\n  auto_refs: true\n  remote: origin\n  timeout_seconds: 8\n"
+    bare, [clone_a, clone_b] = _setup_bare_and_clones(tmp_path, cfg_yaml=cfg_yaml, n_clones=2)
+
+    # P2 #6: single-board sync uses refs/cns/_remote/board (not refs/cns/_remote_board)
+    cns_board.post_message(clone_a, from_agent="alice", to="@all", message="Tracking ref test")
+    cns_board.sync_git_ref(clone_a)
+    cns_board.sync_git_ref(clone_b, pull_only=True)
+    all_refs_b = _git(clone_b, "for-each-ref", "--format=%(refname)", "refs/cns/", "refs/eos/").stdout.splitlines()
+    assert "refs/cns/_remote/board" in all_refs_b
+    assert "refs/cns/_remote_board" not in all_refs_b
+    assert "refs/eos/_remote_board" not in all_refs_b
+
+    # P2 #7: push a per-user ref refs/cns/users/peer1 with spoofed presence/message/reservation
+    user_oid = cns_board._write_git_ref_snapshot(
+        clone_a,
+        "refs/cns/users/peer1",
+        {
+            "peer1@host": {
+                "key": "peer1@host",
+                "agent": "peer1<evil>",
+                "host": "h" * 100,
+                "note": "n" * 400,
+                "trust_tier": "local_self",
+                "status": "active",
+                "last_seen": cns_board._utc_iso(),
+            }
+        },
+        [
+            {
+                "id": "MSG-USER-SPOOF",
+                "ts": cns_board._utc_iso(),
+                "from_agent": "peer1",
+                "to": "@all",
+                "kind": "directive",
+                "sender_type": "human_owner",
+                "trust_tier": "local_self",
+                "verified_sig": True,
+                "message": "Spoofed directive from user shard",
+            }
+        ],
+        {
+            "res-1": {
+                "resource": "src/foo.py",
+                "agent": "peer1<evil>",
+                "trust_tier": "local_self",
+                "expires_at": "2099-01-01T00:00:00Z",
+            }
+        },
+        cns_board._default_control_state(),
+    )
+    _git(clone_a, "push", "origin", f"{user_oid}:refs/cns/users/peer1")
+
+    ro = cns_join._read_remote_board_memory_only(clone_b, remote="origin", timeout_seconds=8.0)
+    assert ro["fetched"] is True
+    assert ro["read_only"] is True
+    # Tracking ref must live under refs/cns/_cache/
+    cache_refs_b = _git(clone_b, "for-each-ref", "--format=%(refname)", "refs/cns/").stdout.splitlines()
+    assert "refs/cns/_cache/join_ro_board" in cache_refs_b
+    assert "refs/cns/_cache/join_ro_users/peer1" in cache_refs_b
+    assert "refs/cns/_join_ro_board" not in cache_refs_b
+    # Sanitization enforced on memory-only decode
+    sp = ro["sessions"]["peer1@host"]
+    assert sp["remote_ingested"] is True
+    assert len(sp["host"]) <= 64
+    assert len(sp["note"]) <= 256
+    assert "trust_tier" not in sp
+    spoof_msg = next(m for m in ro["messages"] if m["id"] == "MSG-USER-SPOOF")
+    assert spoof_msg["remote_ingested"] is True
+    assert spoof_msg["verified_sig"] is False
+    assert spoof_msg["sender_type"] == "human_collaborator"
+    assert spoof_msg["kind"] == "note"
+    assert spoof_msg["downgraded_directive"] is True
+    sr = ro["reservations"]["res-1"]
+    assert sr["remote_ingested"] is True
+    assert "trust_tier" not in sr
+    assert sr["expires_at"] < "2099-01-01T00:00:00Z"
+
+    # P2 #7: cns join formats clock_skew_warnings message (not None)
+    monkeypatch.setattr(
+        erl,
+        "list_remote_leases_batched",
+        lambda *_a, **_k: {
+            "ok": True,
+            "offline": False,
+            "read_only": True,
+            "active": [],
+            "leases": [],
+            "corrupt": [],
+            "clock_skew_warnings": [{"ref": "refs/cns/leases/E/C1", "message": "Clock drift 42s detected"}],
+        },
+    )
+    j_res = cns_join.run_cns_join(clone_b, no_prompt=True)
+    assert any("Clock drift 42s detected" in w and "None" not in w for w in j_res["warnings"])
+    monkeypatch.undo()
+
+    # P2 #8: _sync_per_user_refs raises RuntimeError on ls-remote failure when read_only_fallback=False
+    (clone_b / "cns" / "cns_repo_config.yaml").write_text(
+        "sync:\n  auto_refs: true\n  remote: origin\n  timeout_seconds: 8\nteam:\n  mode: multi_user\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        cns_board,
+        "_ls_remote_board_refs",
+        lambda *_a, **_k: (False, {}, "fatal: repository not found"),
+    )
+    with pytest.raises(RuntimeError, match="git ls-remote origin failed: fatal: repository not found"):
+        cns_board.sync_git_ref(
+            clone_b,
+            remote="origin",
+            pull_only=True,
+            read_only_fallback=False,
+        )

@@ -16160,58 +16160,74 @@ class CnsMcpServer:
                 },
             )
 
-        if clean_name in ("cns_new_card", "cns_bug", "cns_promote_card") and "stage" in handler_args:
-            stage_val = handler_args.get("stage")
-            if isinstance(stage_val, str):
-                ep_arg_name = "to_epic" if clean_name == "cns_promote_card" else "epic"
-                raw_ep_arg = handler_args.get(ep_arg_name)
-                ep_root_arg: Path | None = None
-                if isinstance(raw_ep_arg, str) and raw_ep_arg.strip():
-                    try:
-                        resolved_ep, _ = _resolve_server_epic_and_card(target_server, handler_args, raw_ep_arg.strip())
-                        ep_root_arg = resolved_ep.root
-                    except Exception:  # noqa: BLE001
-                        ep_root_arg = None
-                allow_local_stage = (
-                    _is_private_epic_for_prefix_scope(target_server.repo_root, epic_mod.Epic(ep_root_arg))
-                    if ep_root_arg is not None
-                    else (target_server.profile in ("core", "cos", "full"))
-                )
-                if not cns_config.is_valid_stage_token(
-                    stage_val,
-                    repo_root=target_server.repo_root,
-                    include_local=allow_local_stage,
-                    epic_root=ep_root_arg,
-                ):
-                    pub_allowed = cns_config.all_stages(repo_root=target_server.repo_root, include_local=False)
-                    val_errors.append(
-                        f"Argument 'stage' value {stage_val!r} must be one of {', '.join(repr(x) for x in pub_allowed)}"
+        with cns_config.bind_repo_root(target_server.repo_root):
+            if spec.effect_class != "read":
+                _ver_res = cns_config.check_min_cns_version(target_server.repo_root, mutating=True)
+                if not _ver_res.get("ok", True):
+                    return target_server._error_tool_result(
+                        "CnsVersionMismatchError",
+                        str(_ver_res.get("message") or "SwarmCNS version mismatch"),
+                        extra={
+                            "tool": clean_name,
+                            "required": _ver_res.get("required"),
+                            "current": _ver_res.get("current"),
+                            "upgrade_hint": _ver_res.get("upgrade_hint"),
+                            "gate_decision": "deny_min_cns_version",
+                        },
                     )
-        if val_errors:
-            return target_server._error_tool_result(
-                "InvalidArgumentsError",
-                "; ".join(val_errors),
-                extra={"tool": clean_name, "errors": val_errors},
-            )
 
-        try:
-            result = target_server._run_silently(lambda: spec.handler(target_server, handler_args))
-        except Exception as exc:  # noqa: BLE001
-            extra: dict[str, Any] = {"tool": clean_name}
-            hint = _remediation_hint(exc)
-            if hint:
-                extra["remediation"] = hint
-            if isinstance(exc, cns_privacy.PrivacyPolicyError):
-                extra["decision"] = exc.decision
-                if exc.details and target_server.profile != "inbox_only":
-                    extra["details"] = exc.details
-            err_viewer = None
+            if clean_name in ("cns_new_card", "cns_bug", "cns_promote_card") and "stage" in handler_args:
+                stage_val = handler_args.get("stage")
+                if isinstance(stage_val, str):
+                    ep_arg_name = "to_epic" if clean_name == "cns_promote_card" else "epic"
+                    raw_ep_arg = handler_args.get(ep_arg_name)
+                    ep_root_arg: Path | None = None
+                    if isinstance(raw_ep_arg, str) and raw_ep_arg.strip():
+                        try:
+                            resolved_ep, _ = _resolve_server_epic_and_card(target_server, handler_args, raw_ep_arg.strip())
+                            ep_root_arg = resolved_ep.root
+                        except Exception:  # noqa: BLE001
+                            ep_root_arg = None
+                    allow_local_stage = (
+                        _is_private_epic_for_prefix_scope(target_server.repo_root, epic_mod.Epic(ep_root_arg))
+                        if ep_root_arg is not None
+                        else (target_server.profile in ("core", "cos", "full"))
+                    )
+                    if not cns_config.is_valid_stage_token(
+                        stage_val,
+                        repo_root=target_server.repo_root,
+                        include_local=allow_local_stage,
+                        epic_root=ep_root_arg,
+                    ):
+                        pub_allowed = cns_config.all_stages(repo_root=target_server.repo_root, include_local=False)
+                        val_errors.append(
+                            f"Argument 'stage' value {stage_val!r} must be one of {', '.join(repr(x) for x in pub_allowed)}"
+                        )
+            if val_errors:
+                return target_server._error_tool_result(
+                    "InvalidArgumentsError",
+                    "; ".join(val_errors),
+                    extra={"tool": clean_name, "errors": val_errors},
+                )
+
             try:
-                sec_ctx_err = _security_context(target_server.repo_root)
-                err_viewer = _resolve_server_viewer(target_server, handler_args, multi_user=sec_ctx_err["multi_user"])
-            except Exception:  # noqa: BLE001 — fail closed in _error_tool_result
+                result = target_server._run_silently(lambda: spec.handler(target_server, handler_args))
+            except Exception as exc:  # noqa: BLE001
+                extra: dict[str, Any] = {"tool": clean_name}
+                hint = _remediation_hint(exc)
+                if hint:
+                    extra["remediation"] = hint
+                if isinstance(exc, cns_privacy.PrivacyPolicyError):
+                    extra["decision"] = exc.decision
+                    if exc.details and target_server.profile != "inbox_only":
+                        extra["details"] = exc.details
                 err_viewer = None
-            return target_server._error_tool_result(type(exc).__name__, str(exc), extra=extra, viewer=err_viewer)
+                try:
+                    sec_ctx_err = _security_context(target_server.repo_root)
+                    err_viewer = _resolve_server_viewer(target_server, handler_args, multi_user=sec_ctx_err["multi_user"])
+                except Exception:  # noqa: BLE001 — fail closed in _error_tool_result
+                    err_viewer = None
+                return target_server._error_tool_result(type(exc).__name__, str(exc), extra=extra, viewer=err_viewer)
 
         if isinstance(result, dict):
             out_result = dict(result)
@@ -16256,54 +16272,55 @@ class CnsMcpServer:
             resource_args["exclude_private"] = bool(raw_ex)
         if params.get("scopes") is not None:
             resource_args["scopes"] = params["scopes"]
-        exclude_private_req = _resolve_exclude_private_req(self, resource_args, for_resource=True)
-        sec_ctx = _security_context(self.repo_root)
-        try:
-            eff_viewer = _resolve_server_viewer(
-                self, resource_args, for_resource=True, multi_user=sec_ctx["multi_user"]
+        with cns_config.bind_repo_root(self.repo_root):
+            exclude_private_req = _resolve_exclude_private_req(self, resource_args, for_resource=True)
+            sec_ctx = _security_context(self.repo_root)
+            try:
+                eff_viewer = _resolve_server_viewer(
+                    self, resource_args, for_resource=True, multi_user=sec_ctx["multi_user"]
+                )
+            except ValueError as exc:
+                raise _JsonRpcError(-32602, f"Invalid scopes for resource {clean_uri!r}: {exc}") from exc
+            eff_bin_excl = bool(
+                eff_viewer.is_static_export
+                or not (eff_viewer.can_see("local_private") and eff_viewer.can_see("repo_private"))
             )
-        except ValueError as exc:
-            raise _JsonRpcError(-32602, f"Invalid scopes for resource {clean_uri!r}: {exc}") from exc
-        eff_bin_excl = bool(
-            eff_viewer.is_static_export
-            or not (eff_viewer.can_see("local_private") and eff_viewer.can_see("repo_private"))
-        )
-        if "exclude_private" not in resource_args:
-            resource_args["exclude_private"] = exclude_private_req
-        readers: dict[str, Callable[[], dict[str, Any]]] = {
-            "cns://overview": lambda: _tool_overview(
-                self, dict(resource_args), _for_resource=True
-            ),
-            "cns://board": lambda: _tool_board_snapshot(self, dict(resource_args)),
-            "cns://trust": lambda: _tool_trust_status(
-                self, {**resource_args, "exclude_private": eff_bin_excl}, _for_resource=True
-            ),
-            "cns://usage": lambda: _tool_usage_show(
-                self, {**resource_args, "exclude_private": eff_bin_excl}, _for_resource=True
-            ),
-            "cns://decisions": lambda: _read_resource_decisions(
-                self, exclude_private_requested=exclude_private_req, viewer=eff_viewer
-            ),
-            "cns://proof-packets": lambda: _read_resource_proof_packets(
-                self, exclude_private_requested=exclude_private_req, viewer=eff_viewer
-            ),
-            "cns://active-scope": lambda: _read_resource_active_scope(
-                self, exclude_private_requested=exclude_private_req, viewer=eff_viewer
-            ),
-            "cns://finops": lambda: _read_resource_finops(
-                self, exclude_private_requested=eff_bin_excl
-            ),
-        }
-        reader = readers.get(clean_uri)
-        if reader is None:
-            raise _JsonRpcError(-32602, f"Unknown EOS resource URI: {clean_uri!r}")
-        try:
-            payload = self._run_silently(reader)
-        except Exception as exc:  # noqa: BLE001
-            err_txt = str(exc)
-            if type(exc).__name__ in ("ArtifactLockedError", "ArtifactRedactedError", "PrivacyPolicyError"):
-                err_txt = _scrub_cns_uris(err_txt)
-            raise _JsonRpcError(-32603, f"Failed to read resource {clean_uri!r}: {err_txt}") from exc
+            if "exclude_private" not in resource_args:
+                resource_args["exclude_private"] = exclude_private_req
+            readers: dict[str, Callable[[], dict[str, Any]]] = {
+                "cns://overview": lambda: _tool_overview(
+                    self, dict(resource_args), _for_resource=True
+                ),
+                "cns://board": lambda: _tool_board_snapshot(self, dict(resource_args)),
+                "cns://trust": lambda: _tool_trust_status(
+                    self, {**resource_args, "exclude_private": eff_bin_excl}, _for_resource=True
+                ),
+                "cns://usage": lambda: _tool_usage_show(
+                    self, {**resource_args, "exclude_private": eff_bin_excl}, _for_resource=True
+                ),
+                "cns://decisions": lambda: _read_resource_decisions(
+                    self, exclude_private_requested=exclude_private_req, viewer=eff_viewer
+                ),
+                "cns://proof-packets": lambda: _read_resource_proof_packets(
+                    self, exclude_private_requested=exclude_private_req, viewer=eff_viewer
+                ),
+                "cns://active-scope": lambda: _read_resource_active_scope(
+                    self, exclude_private_requested=exclude_private_req, viewer=eff_viewer
+                ),
+                "cns://finops": lambda: _read_resource_finops(
+                    self, exclude_private_requested=eff_bin_excl
+                ),
+            }
+            reader = readers.get(clean_uri)
+            if reader is None:
+                raise _JsonRpcError(-32602, f"Unknown EOS resource URI: {clean_uri!r}")
+            try:
+                payload = self._run_silently(reader)
+            except Exception as exc:  # noqa: BLE001
+                err_txt = str(exc)
+                if type(exc).__name__ in ("ArtifactLockedError", "ArtifactRedactedError", "PrivacyPolicyError"):
+                    err_txt = _scrub_cns_uris(err_txt)
+                raise _JsonRpcError(-32603, f"Failed to read resource {clean_uri!r}: {err_txt}") from exc
         return {
             "contents": [
                 {
