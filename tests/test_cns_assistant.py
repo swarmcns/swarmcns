@@ -26,7 +26,7 @@ def _git(repo: Path, *args: str) -> None:
 
 def test_assistant_knowledge_contains_v130_surfaces() -> None:
     """CNS_ASSISTANT_KNOWLEDGE.md stays synchronized with CNS_VERSION and v2.3.3 capabilities."""
-    assert CNS_VERSION == "2.7.6"
+    assert CNS_VERSION == "2.8.0"
     knowledge = (FRAMEWORK / "CNS_ASSISTANT_KNOWLEDGE.md").read_text(encoding="utf-8")
     for needle in (
         f"**SwarmCNS Version:** `{CNS_VERSION}`",
@@ -46,7 +46,11 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "epic.py intake",
         "ForkedSessionError",
         "reclaim.retry_loop_threshold",
-        "85 Lean 4 modules with `742` public theorems",
+        "87 Lean 4 modules with `759` public theorems",
+        "RefSyncPrivacyGateMatrix.lean",
+        "JoinConsentGateMatrix.lean",
+        "framework/cns_join.py",
+        "THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md",
         "CloudWorkerTokenGateMatrix.lean",
         "CloudDispatchGateMatrix.lean",
         "framework/cns_cloud.py",
@@ -136,7 +140,7 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "PRIV-06",
         "private_may_publish",
         "private_team",
-        "2,807",
+        "2,894",
         "cns_followon_harvest.py",
         "execution_state",
         "release --followon",
@@ -145,7 +149,7 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "repo_scan_scope",
         "fast_filed",
         "unclaimed_watchdog_anchor",
-        "114` Q&A",
+        "116` Q&A",
         "MODEL_ROUTING_AND_API_KEYS_HANDBOOK.md",
         "BREAKTHROUGH_DISCOVERY_HANDBOOK.md",
         "WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md",
@@ -173,7 +177,7 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "cns_skills_propose_external",
         "openWorldHint",
         "structuredContent",
-        "RL-01`..`RL-10",
+        "RL-01`..`RL-11",
         "DestructiveGuardGateMatrix.lean",
         "framework/cns_guard.py",
         "framework/cns_service.py",
@@ -344,8 +348,8 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "epic.py promote",
         "DOC-01`..`DOC-24",
         "`45` readonly / `45` owner_readonly / `2` inbox_only / `14` cloud_worker / `20` core / `86` cos / `88` full",
-        "85 Lean 4",
-        "742",
+        "87 Lean 4",
+        "759",
         "14 TLA+",
         "cns_resolve_source_id",
         "dashboard_snapshot_cache.json",
@@ -376,7 +380,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "epic.py sync",
         "ForkedSessionError",
         "reclaim.retry_loop_threshold",
-        "48 operational handbooks",
+        "49 operational handbooks",
         "eos guard",
         "DestructiveGuardGateMatrix.lean",
         "BACKGROUND_SERVICES_AND_AUTOSTART_HANDBOOK.md",
@@ -398,7 +402,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "Posture-Aware Defensive Privacy",
         "eos audit-public",
         "cns_yaml_fallback.py",
-        "2,807",
+        "2,894",
         "cns_followon_harvest.py",
         "execution_state",
         "release --followon",
@@ -412,7 +416,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "record_usage_events_batch",
         "v1.10.1",
         "epic.py find",
-        "114 FAQs",
+        "116 FAQs",
         "24` blueprints",
         "28` card templates",
         "13` optional specialist personas",
@@ -712,7 +716,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "UpstreamDriftGateMatrix.lean",
         "cns_upstream_status",
         "45/45/2/14/20/86/88",
-        "48 operational handbooks",
+        "49 operational handbooks",
     ):
         assert tok.lower() in res_upstream["reply"].lower(), f"Missing {tok!r}: {res_upstream['reply']}"
 
@@ -735,8 +739,8 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "0=PASS | 1=FAIL | 2=ERROR | 3=INCOMPLETE",
         "blocked_no_cleared_verifier",
         "RedactedEscalation",
-        "85",
-        "742",
+        "87",
+        "759",
         "CnsMultiMountLeaseFencing.tla",
         "STORAGE_SUBSTRATE_SPI_HANDBOOK.md",
         "non_git_mount",

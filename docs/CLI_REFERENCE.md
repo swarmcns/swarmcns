@@ -49,9 +49,18 @@ python3 cns/epic.py site export-public --out ./public-status --with-embed
 ## Epic & Card Lifecycle (What Agents Run Automatically)
 
 ```sh
-# Zero-config repo onboarding (Light profile by default), reversible Light <-> Full profile switch, and quiet dismissible hints
+# Zero-config Thin-Repo onboarding (default: runtime: cli, <80 lines, zero .py, sync.auto_refs: true), optional flags & consent-first zero-diff join
 cns init --repo .
 cns init --repo . --profile full
+cns init --with-starter
+cns init --no-auto-sync
+cns init --all-clients
+cns init --posture public
+cns init --vendor
+cns join --read-only
+cns join --agent laptop-2 --yes
+cns join --invite "cns-invite://v1/..."
+cns join --setup-ide
 cns upgrade-profile full --dry-run
 cns upgrade-profile full --apply
 cns upgrade-profile light --apply
@@ -157,10 +166,14 @@ python3 cns/epic.py followon promote FO-20261214-001 --epic specs/EPIC_001_APP -
 python3 cns/epic.py followon defer FO-20261214-001 --reason "Post-release"
 python3 cns/epic.py followon drop FO-20261214-001 --reason "Duplicate"
 
-# Check live presence, read/search board threads, and post cross-IDE or direct-to-epic messages
+# Check live presence, read/tail/search board threads, and post cross-IDE or direct-to-epic messages
 python3 cns/epic.py board status
 python3 cns/epic.py board presence
 python3 cns/epic.py board read --limit 20
+python3 cns/epic.py board read --no-sync --limit 20
+cns board tail
+cns board tail --for laptop-2 --limit 20
+cns board tail --no-sync
 python3 cns/epic.py board search "schema"
 python3 cns/epic.py board post --from antigravity-1 --to @claude-code-1 --kind question --card S1-02 --message "Ready for S2?"
 python3 cns/epic.py board post --from program-lead --role program-lead --to-epic EPIC_001_APP --kind directive --priority high --message "Prioritize auth fix"

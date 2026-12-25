@@ -4,7 +4,7 @@
 
 ## Start and resume
 
-First check Metaswarm pause and directive-conflict state (`python framework/epic.py board status`; also surfaced at line 1 of `status`, `brief`, `ready`, `state`, and `checkpoint`) and verify no active Pause or `conflict_held` alert blocks your scope. Then begin with `specs/CNS_HOME.md`, the short project handoff. Identify the current scope,
+First check Metaswarm pause and directive-conflict state (`python framework/epic.py board status`; also surfaced at line 1 of `status`, `brief`, `ready`, `state`, and `checkpoint`) and verify no active Pause or `conflict_held` alert blocks your scope. On a newly cloned Thin Repo, run consent-first zero-diff `cns join --read-only` first (never silently install `swarmcns` or publish presence without consent). Then begin with `specs/CNS_HOME.md`, the short project handoff. Identify the current scope,
 owner, next action and explicit holds. Read the owning epic's `_cns/STATE.md`,
 `_cns/EPIC.md`, `_cns/PLAN.md`, relevant `_cns/DECISIONS.md` entries and work card.
 After a restart or context reset, reopen these records; a running card is not new authorization.

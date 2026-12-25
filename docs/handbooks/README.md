@@ -7,7 +7,7 @@ Step-by-step, copy-pasteable operational playbooks for **SwarmCNS** — **the ag
 ## Table of Contents
 
 1. [7 Copy-Ready Quick-Start Runbooks](#7-copy-ready-quick-start-runbooks)
-2. [All 48 Handbooks by Domain](#all-48-handbooks-by-domain)
+2. [All 49 Handbooks by Domain](#all-49-handbooks-by-domain)
 3. [Quick Reference Map](#quick-reference-map)
 
 ---
@@ -153,7 +153,7 @@ python3 framework/epic.py sim-lab --json
 
 ---
 
-## All 48 Handbooks by Domain
+## All 49 Handbooks by Domain
 
 ### Metaswarms, Multi-User Admin & Chief of Staff
 
@@ -226,6 +226,7 @@ python3 framework/epic.py sim-lab --json
 46. **[External Bots & Automated Streams Handbook](EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md)** — Connect external AI assistants and bots (Grok, Dot, Duet, OpenClaw, Slack/Discord bots, custom scripts) to SwarmCNS via `inbox_only` / `owner_readonly` / `core` MCP and multi-stream routing (`cns_routing.yaml`) to monitor X/social posts, bookmarks, email, support, sales/CRM inbounds, and industry intel—and close their own replied items cleanly with `cns_intake_resolve` / `cns intake resolve`.
 47. **[Upstream Drift Radar & Graduated Auto-Maintenance Handbook](UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md)** — Opt into zero-noise `$0` monitoring (`cns upstream init|check|ack|status|sweep`, read-only MCP `cns_upstream_status`) for external CLIs, MCP/ACP/OpenAPI protocols, and zero-dep SDK adapters (complementing Dependabot/Renovate) with hard consuming-repo core-boundary protection (`Lean 4 #78`), deduplicated `#1 Inbox` carding, graduated remediation (`report_only` / `approve_pr` / `autopilot_patch`), a `$0` sidecar, weekly isolated Live-SDK Canary CI (`upstream-canary.yml`), and 14-locale Dashboard Settings & Overview Radar controls.
 48. **[Storage-Agnostic Substrate SPI Handbook](STORAGE_SUBSTRATE_SPI_HANDBOOK.md)** — Keep zero-overhead plain Git (`git_plain`) by default, or connect mounted external Git repos (`companion_git`), local SQLite (`sqlite_local`), and trusted `swarmcns.plugins` storage backends across every coordination workflow — with strict per-scope visibility isolation across CLI, Dashboard, recall shards, validation, and MCP, plus `cns resolve` freshness verification.
+49. **[Thin-Repo Default, Auto `refs/cns/*` Sync & Consent-First `cns join` Handbook](THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md)** — Initialize repos with a clean `<80`-line declarative footprint (zero vendored Python, Apache-2.0 / user-owned, full capability parity across all 8 modules), automatically coordinate locks and fenced messages over hidden `refs/cns/*` refs with cross-card `owns_paths` collision refusal and fork read-only fallback, join safely with zero-diff `cns join`, guard version skew via `min_cns_version`, and keep `--vendor` available for air-gapped environments.
 
 [↑ Back to Top](#table-of-contents)
 
@@ -283,6 +284,7 @@ python3 framework/epic.py sim-lab --json
 | Connect external bots (Grok, Dot, Duet, OpenClaw, social/bookmark/email watchers) to automated coding & non-coding streams (`cns_intake_add`/`cns_intake_resolve`) | [EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md](EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md) |
 | Opt into `$0` Upstream Drift Radar (`cns upstream`), graduated Draft PR maintenance, or weekly Live-SDK Canary CI | [UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md](UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md) |
 | Mount companion Git repos, use zero-dependency `sqlite_local`, build `swarmcns.plugins` storage backends, resolve `source_id` stamps, or enforce multi-scope recall/validation isolation | [STORAGE_SUBSTRATE_SPI_HANDBOOK.md](STORAGE_SUBSTRATE_SPI_HANDBOOK.md) |
+| Initialize a Thin Repo (`<80` lines, zero vendored Python), auto-sync `refs/cns/*` locks across machines, degrade gracefully on read-only forks, or run zero-diff `cns join` | [THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md](THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) |
 
 ---
 

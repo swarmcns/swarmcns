@@ -37,7 +37,7 @@ A plain repository install creates no background daemon, global service, credent
 
 ## 10-Second PyPI / `uvx` Onboarding or 1-Prompt Setup
 
-Bootstrap any Git repo in 10 seconds with `uvx swarmcns init` (`cns init` — safe read-only repo X-Ray, reversible `<!-- cns:start -->` markers across 13 detected clients including `gemini-cli`, and `--uninstall`), or install `cns` and `cns-mcp` globally from PyPI (`pip install swarmcns`):
+Bootstrap any Git repo in 10 seconds with **Thin-Repo mode** (the default since `v2.8.0`): bare `cns init` writes **only 4 small declarative files (`<80` lines total, Apache-2.0 / user-owned, zero vendored Python)** while retaining 100% of SwarmCNS capabilities across all 8 built-in modules via the installed `swarmcns` package. Thin Repos enable `sync.auto_refs: true` for automatic cross-machine `refs/cns/*` coordination (with fork read-only fallback) and consent-first `cns join` for teammates ([Thin-Repo & `cns join` Handbook](handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md)):
 
 ```sh
 # 1. Preview what SwarmCNS would do to your repo (read-only X-Ray, changes nothing)
@@ -46,8 +46,18 @@ uvx swarmcns init --dry-run
 # 2. Install the standalone CLI & MCP server from PyPI
 pip install swarmcns
 
-# 3. Initialize the repository interactively (defaults to --profile light; pass --profile full for cross-model QA + isolated worktrees)
+# 3. Initialize a Thin Repo (4 declarative files, runtime: cli, sync.auto_refs: true; add --profile full for cross-model QA + isolated worktrees)
 cns init --repo .
+
+# Optional Thin-Repo flags
+cns init --with-starter
+cns init --no-auto-sync
+cns init --all-clients
+cns init --posture public
+
+# Join an existing SwarmCNS repo from another laptop or clone (zero tracked-file diffs)
+cns join --read-only
+cns join --agent laptop-2 --yes
 
 # 4. Upgrade from Light to Full anytime (dry-run preview first; --apply saves a 0o600 backup and never deletes cards/history)
 cns upgrade-profile full --dry-run
@@ -58,6 +68,8 @@ cns upgrade-profile light --apply
 cns hints list
 cns hints dismiss cross_model_qa
 ```
+
+**Air-gapped / Vendored Opt-In (`--vendor`):** Pass `cns init --vendor` (or run `scripts/install.py` below) when an offline build environment requires a self-contained copy of the Python runtime inside `cns/`. `scripts/install.py --upgrade` detects Thin Repos and refuses loudly (directing you to `pip install -U swarmcns`) rather than silently vendoring Python.
 
 **Light vs. Full Adoption Profiles:** `cns init` starts in **`light`** mode by default (zero-tax solo/core workflow — cards, claims, receipts, Dashboard, and `<200ms` Tier-1 preflight). When your team or swarm grows, switching to **`full`** is a single reversible command (`cns upgrade-profile full --apply`) that writes a `0o600` backup under `.cns-local/` and enables **Cross-Model Verification (`Writer != Auditor`)** plus **isolated git worktrees** without deleting or altering any existing `_cns/` cards, decisions, or receipts.
 
