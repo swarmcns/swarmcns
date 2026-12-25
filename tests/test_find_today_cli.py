@@ -267,7 +267,8 @@ def test_get_today_activity_groups_privacy_and_v4_fields(tmp_path: Path) -> None
 def test_with_card_index_fast_ro_avoids_rw_open_when_fresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = tmp_path / "ro_fast_repo"
     ep = _make_epic(repo)
-    _make_card(ep, "S1-01", title="Freshness check card", status="todo", updated="2026-12-16")
+    today_et = datetime.now(_ET_TZ).strftime("%Y-%m-%d")
+    _make_card(ep, "S1-01", title="Freshness check card", status="todo", updated=today_et)
 
     # Initial build writes on-disk index
     first = cns_recall.search_cards_index(repo)
