@@ -3535,6 +3535,7 @@ def confirm_sharded_hebbian_followup(
 
     # Confirm strictly inside target_scope; NEVER mutate any lower shard!
     confirmed_targets: set[str] = set()
+    confirmed_edges_list: list[list[str]] = []
     reinforced_count = 0
     tombstones_count = 0
     same_shard_deletes: list[tuple[str, str, str, str]] = []
@@ -3574,6 +3575,7 @@ def confirm_sharded_hebbian_followup(
         )
         reinforced_count += 1
         confirmed_targets.add(tdid)
+        confirmed_edges_list.append([src, dst, rel])
 
         # Only delete from recall_recent_exposures when it lives in target_scope itself.
         # Lower shards (exp_shard_sc < target_scope) remain 100% immutable!
@@ -3599,8 +3601,209 @@ def confirm_sharded_hebbian_followup(
         "target_scope": target_scope,
         "signal_kind": eff_signal,
         "confirmed_targets": sorted(confirmed_targets),
+        "confirmed_edges": confirmed_edges_list,
         "hebbian_edges_reinforced": reinforced_count,
         "tombstones_recorded": tombstones_count,
+        "lower_shards_mutated": 0,
+    }
+
+
+def reinforce_sharded_verified_citations(
+    provider: SqliteRecallShardProvider,
+    viewer: ViewerContext,
+    *,
+    source_doc_ids: Iterable[str],
+    allowed_relations: Iterable[str],
+    caller_scope: ScopeId | None = None,
+    involved_doc_scopes: Mapping[str, ScopeId] | None = None,
+    skip_edges: Iterable[tuple[str, str, str]] = (),
+    max_edges: int = 16,
+    cooldown_seconds: float = 900.0,
+    now_epoch: float = 0.0,
+    lattice: ScopeLattice | None = None,
+    writable_scopes: Iterable[ScopeId] | None = None,
+    mode: ShardMode | None = None,
+) -> dict[str, Any]:
+    """Directly reinforce verified structural citations of a completed card in sharded mode.
+
+    Enforces ``D-20261218-06`` per-scope noninterference:
+      - Computes ``target_scope = least_upper_bound(...)`` across ``caller_scope``,
+        ``scope(src)``, and ``scope(dst)`` for all matched visible citation edges.
+      - Returns ``decision="deny_cross_scope_incomparable"`` with ZERO writes if
+        incomparable scopes are encountered.
+      - Writes strictly inside ``target_scope``; lower shards are 100% immutable
+        (``lower_shards_mutated == 0``).
+      - Enforces per-edge cooldown deduplication via ``edge_reinforcement.last_traversed_epoch``
+        and a hard ``max_edges`` cap per release.
+    """
+    eff_lattice = lattice if lattice is not None else provider._lattice
+    eff_now = float(now_epoch)
+    eff_cooldown = max(0.0, float(cooldown_seconds))
+    eff_cap = max(0, int(max_edges))
+    skip_set = {(str(s), str(d), str(r)) for s, d, r in skip_edges}
+
+    def _deny(decision: str, tgt: ScopeId | None = None) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "decision": decision,
+            "target_scope": tgt,
+            "signal_kind": "verified_citation",
+            "reinforced_edges": [],
+            "hebbian_edges_reinforced": 0,
+            "lower_shards_mutated": 0,
+        }
+
+    if viewer.is_static_export or not viewer.visible or eff_cap <= 0:
+        return _deny(HEBBIAN_DENY_INVISIBLE)
+
+    eff_caller = validate_scope_id(caller_scope) if caller_scope is not None else None
+    if eff_caller is not None and not viewer.can_see(eff_caller):
+        return _deny(HEBBIAN_DENY_INVISIBLE)
+
+    clean_sources = sorted({str(s).strip() for s in source_doc_ids if str(s).strip()})
+    clean_rels = sorted({str(r).strip() for r in allowed_relations if str(r).strip()})
+    if not clean_sources or not clean_rels:
+        return {
+            "ok": True,
+            "decision": "allow",
+            "target_scope": eff_caller,
+            "signal_kind": "verified_citation",
+            "reinforced_edges": [],
+            "hebbian_edges_reinforced": 0,
+            "lower_shards_mutated": 0,
+        }
+
+    visible_unlocked = _visible_unlocked_shards(provider, viewer)
+    if not visible_unlocked:
+        return _deny(HEBBIAN_DENY_INVISIBLE)
+
+    doc_scope_map: dict[str, ScopeId] = {
+        str(k): validate_scope_id(v) for k, v in (involved_doc_scopes or {}).items()
+    }
+    open_conns: dict[ScopeId, sqlite3.Connection] = {
+        shard_sc: provider.open_shard(shard_sc, mode=mode) for shard_sc in visible_unlocked
+    }
+
+    def _resolve_ep_scope(
+        doc_id: str,
+        edge_shard_sc: ScopeId,
+        edge_conn: sqlite3.Connection,
+    ) -> ScopeId | None:
+        if doc_id in doc_scope_map:
+            return doc_scope_map[doc_id]
+        direct = _lookup_doc_scope_in_shard(edge_conn, doc_id)
+        if direct is not None:
+            return direct
+        for other_sc in visible_unlocked:
+            if other_sc == edge_shard_sc:
+                continue
+            if not eff_lattice.allows_downward_ref(edge_shard_sc, other_sc):
+                continue
+            found = _lookup_doc_scope_in_shard(open_conns[other_sc], doc_id)
+            if found is not None:
+                return found
+        return None
+
+    src_ph = ", ".join("?" for _ in clean_sources)
+    rel_ph = ", ".join("?" for _ in clean_rels)
+    seen_edges: dict[tuple[str, str, str], tuple[ScopeId, ScopeId, ScopeId]] = {}
+    observed_scopes: list[ScopeId] = [eff_caller] if eff_caller is not None else []
+
+    for shard_sc in visible_unlocked:
+        conn = open_conns[shard_sc]
+        rows = conn.execute(
+            f"SELECT src_id, dst_id, rel FROM shard_edges "
+            f"WHERE src_id IN ({src_ph}) AND rel IN ({rel_ph}) "
+            f"ORDER BY src_id ASC, dst_id ASC, rel ASC",
+            tuple(clean_sources) + tuple(clean_rels),
+        ).fetchall()
+        for r in rows:
+            src = str(r["src_id"])
+            dst = str(r["dst_id"])
+            rel = str(r["rel"])
+            if not src or not dst or src == dst or (src, dst, rel) in skip_set:
+                continue
+            src_sc = _resolve_ep_scope(src, shard_sc, conn)
+            dst_sc = _resolve_ep_scope(dst, shard_sc, conn)
+            observed_scopes.append(shard_sc)
+            if src_sc is not None:
+                observed_scopes.append(src_sc)
+            if dst_sc is not None:
+                observed_scopes.append(dst_sc)
+            if src_sc is None or dst_sc is None:
+                continue
+            if not (viewer.can_see(src_sc) and viewer.can_see(dst_sc)):
+                continue
+            if not (
+                eff_lattice.allows_downward_ref(shard_sc, src_sc)
+                and eff_lattice.allows_downward_ref(shard_sc, dst_sc)
+            ):
+                continue
+            if (src, dst, rel) not in seen_edges:
+                seen_edges[(src, dst, rel)] = (shard_sc, src_sc, dst_sc)
+
+    if observed_scopes:
+        if eff_lattice.least_upper_bound(*tuple(dict.fromkeys(observed_scopes))) is None:
+            return _deny(HEBBIAN_DENY_INCOMPARABLE)
+
+    if not seen_edges:
+        return {
+            "ok": True,
+            "decision": "allow",
+            "target_scope": eff_caller,
+            "signal_kind": "verified_citation",
+            "reinforced_edges": [],
+            "hebbian_edges_reinforced": 0,
+            "lower_shards_mutated": 0,
+        }
+
+    all_involved: list[ScopeId] = [eff_caller] if eff_caller is not None else []
+    for shard_sc, src_sc, dst_sc in seen_edges.values():
+        all_involved.extend((shard_sc, src_sc, dst_sc))
+    target_scope = eff_lattice.least_upper_bound(*tuple(dict.fromkeys(all_involved)))
+    if target_scope is None:
+        return _deny(HEBBIAN_DENY_INCOMPARABLE)
+    if not viewer.can_see(target_scope) or not provider.is_unlocked(target_scope):
+        return _deny(HEBBIAN_DENY_INVISIBLE, target_scope)
+    if writable_scopes is not None:
+        writable_set = {validate_scope_id(s) for s in writable_scopes}
+        if target_scope not in writable_set:
+            return _deny("skip_read_only", target_scope)
+
+    tgt_conn = open_conns[target_scope]
+    reinforced: list[list[str]] = []
+    for src, dst, rel in sorted(seen_edges.keys()):
+        if len(reinforced) >= eff_cap:
+            break
+        if eff_cooldown > 0.0:
+            prev = tgt_conn.execute(
+                "SELECT last_traversed_epoch FROM edge_reinforcement "
+                "WHERE src_id = ? AND dst_id = ? AND rel = ?",
+                (src, dst, rel),
+            ).fetchone()
+            if prev is not None and abs(eff_now - float(prev["last_traversed_epoch"])) < eff_cooldown:
+                continue
+        provider.upsert_hebbian_reinforcement(
+            target_scope,
+            src,
+            dst,
+            rel,
+            delta_hits=1.0,
+            now_epoch=eff_now,
+            mode=mode,
+        )
+        reinforced.append([src, dst, rel])
+
+    if reinforced:
+        provider.flush(target_scope)
+
+    return {
+        "ok": True,
+        "decision": "allow",
+        "target_scope": target_scope,
+        "signal_kind": "verified_citation",
+        "reinforced_edges": reinforced,
+        "hebbian_edges_reinforced": len(reinforced),
         "lower_shards_mutated": 0,
     }
 
@@ -3643,6 +3846,7 @@ __all__ = [
     "is_fts_docs_dirty",
     "query_visible_shards",
     "record_sharded_hebbian_query_outcome",
+    "reinforce_sharded_verified_citations",
     "resolve_hebbian_target_scope",
     "scope_shard_hash",
     "search_cards_visible_shards",

@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 27f8eef2601d0c7790e05df12eb57a71938744a513ecced0ec0b2996607d1d05 -->
+<!-- cns-i18n-source-sha256: 6d62e9992990a003bb66d4c4734e65ce500d45f56af09bdb6a7f9923df4292dc -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — O Sistema Nervoso Central para Agentes de Código IA](../../docs/images/swarmcns-cover.png)
 
@@ -155,11 +155,13 @@ Ou cole o **[Prompt de Início](../../instructions/GET_STARTED_PROMPT.md)** em q
 
 ---
 
-## Novidades na `v2.7.4`
+## Novidades na `v2.7.5`
 
-- **Grafo Interativo de Memória Hebbiana no Painel (`Graphs → Memória Hebbiana`):** Explore sua rede de memória GraphRAG local ao lado do DAG de Dependências e do Grafo de Conhecimento. As arestas são coloridas pelo calor de reforço hebbiano ao vivo (`1.0× Frio` → `2.0× Mielinizado`, meia-vida de 90 dias) e dimensionadas pelo peso efetivo, com lentes **Semântico + Quentes**, **Trilhas quentes** e **Completo + Código compartilhado**, destaque de consultas sem mutação, anéis de proveniência e suporte completo a 14 idiomas RTL ([Tour do Painel](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#274--2026-12-25`](../../CHANGELOG.md#274--2026-12-25)).
+- **Reforço direto de citações hebbianas em `cns release --status done` e `cns claim --recall` opcional:** Concluir um cartão agora reforça diretamente suas citações estruturais verificadas (`decisions`, `spec`, `depends_on`, `supports`, `governs`, `supersedes`) para que as trilhas de memória Hebbian GraphRAG se fortaleçam naturalmente no trabalho diário — sem exigir uma consulta `cns recall` nos últimos 15 minutos, excluindo ruído de `owns_paths` e preservando isolamento `PRIV-06` e limites anti-câmara de eco. Também adiciona exibição opcional de memória relacionada via `cns claim --recall` (`recall.on_claim: true` ou MCP `cns_claim(recall=True)`) ([Manual de Recall](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#275--2026-12-25`](../../CHANGELOG.md#275--2026-12-25)).
 
 ### Releases Recentes
+
+- **Grafo Interativo de Memória Hebbiana no Painel (`v2.7.4`):** Explore sua rede de memória GraphRAG local em **Graphs → Memória Hebbiana** com calor de reforço hebbiano ao vivo (`1.0× Frio` → `2.0× Mielinizado`, meia-vida de 90 dias), espessura pelo peso efetivo, lentes **Semântico + Quentes**, **Trilhas quentes** e **Completo + Código compartilhado**, destaque de consultas sem mutação, anéis de proveniência e suporte RTL em 14 idiomas ([Tour do Painel](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#274--2026-12-25`](../../CHANGELOG.md#274--2026-12-25)).
 
 - **Auditoria `DOC-24` escopada, aviso de cadeia de suprimentos e estabilidade de CI (`v2.7.3`):** O `cns doctor` restringiu verificações MCP globais (`DOC-24`) a entradas SwarmCNS e tokens `cns_mcp_*`, a documentação alerta contra rankings de skills de terceiros e oscilações de CI foram corrigidas ([`CHANGELOG.md#273--2026-12-22`](../../CHANGELOG.md#273--2026-12-22)).
 
@@ -226,7 +228,7 @@ Veja todos os subcomandos, operações do quadro Metaswarm, checagens de sandbox
 
 O SwarmCNS nasceu ao escrever cerca de **15 milhões de linhas de código agêntico** entre Cursor, Claude Code, Codex e Antigravity — e então usar o próprio SwarmCNS para coordenar Metaswarms multi-IDE na sua própria base de código. Criado e mantido por **Nova Spivack**, o SwarmCNS foi desenvolvido colaborativamente entre:
 
-1. **Antigravity** — Construtor principal e orquestrador de Metaswarms multiagente da `v0.1` até a `v2.7.4`, conduzindo a CLI central nativa em Git, o servidor MCP, o Dashboard local, módulos opcionais e a suíte de verificação formal.
+1. **Antigravity** — Construtor principal e orquestrador de Metaswarms multiagente da `v0.1` até a `v2.7.5`, conduzindo a CLI central nativa em Git, o servidor MCP, o Dashboard local, módulos opcionais e a suíte de verificação formal.
 2. **Claude Code** — Codesenvolvimento multi-IDE, contribuições para o módulo opcional de Teoria e Raciocínio e testes entre múltiplas sessões.
 3. **Codex** — Testes de coordenação multi-IDE, refinamento da CLI e revisões de código.
 4. **Grok Build (antigo Cursor)** — Testes de coordenação multi-IDE, integração de workspace e iteração de UI.

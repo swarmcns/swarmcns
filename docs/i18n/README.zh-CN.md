@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 27f8eef2601d0c7790e05df12eb57a71938744a513ecced0ec0b2996607d1d05 -->
+<!-- cns-i18n-source-sha256: 6d62e9992990a003bb66d4c4734e65ce500d45f56af09bdb6a7f9923df4292dc -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -155,11 +155,13 @@ cns ui
 
 ---
 
-## `v2.7.4` 更新亮点
+## `v2.7.5` 更新亮点
 
-- **控制台新增交互式赫布记忆图（`Graphs → 赫布记忆图`）：** 在依赖 DAG 与知识图谱旁直接探索本地 GraphRAG 记忆网络。连边按实时赫布强化热度（90 天半衰期，`1.0× 冷态` → `2.0× 髓鞘化`）着色并按有效权重调节线宽，提供**语义 + 热点**、**仅热点路径**和**全量 + 代码重叠**视角、无副作用召回查询高亮、溯源环以及 14 种语言完整 RTL 支持（[控制台导览](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#274--2026-12-25`](../../CHANGELOG.md#274--2026-12-25)）。
+- **`cns release --status done` 直接赫布引用强化与可选 `cns claim --recall`：** 完成卡片时自动直接强化已验证的结构引用边（`decisions`、`spec`、`depends_on`、`supports`、`governs`、`supersedes`），无需此前 15 分钟内执行 `cns recall`，让赫布 GraphRAG 记忆路径在日常开发中自然升温；同时排除 `owns_paths` 噪声并严格遵守 `PRIV-06` 作用域隔离与防回音室上限。新增可选 `cns claim --recall`（`recall.on_claim: true` 或 MCP `cns_claim(recall=True)`）在认领卡片时展示相关记忆摘要（[召回手册](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#275--2026-12-25`](../../CHANGELOG.md#275--2026-12-25)）。
 
 ### 近期发布
+
+- **控制台新增交互式赫布记忆图（`v2.7.4`）：** 在 **Graphs → 赫布记忆图** 中直观探索本地 GraphRAG 记忆网络，按 90 天半衰期实时赫布热度（`1.0× 冷态` → `2.0× 髓鞘化`）着色并按有效权重调节线宽，提供**语义 + 热点**、**仅热点路径**与**全量 + 代码重叠**视角、无副作用召回高亮、溯源环及 14 语言 RTL 支持（[控制台导览](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#274--2026-12-25`](../../CHANGELOG.md#274--2026-12-25)）。
 
 - **全局 IDE 配置 `DOC-24` 精准范围体检、供应链提示与 CI 稳定性（`v2.7.3`）：** `cns doctor` 将用户主目录 IDE MCP 检查（`DOC-24`）精准限定为 SwarmCNS 条目与 `cns_mcp_*` 令牌，安装文档补充第三方技能排行榜风险提示，并消除高负载与跨日 CI 抖动（[`CHANGELOG.md#273--2026-12-22`](../../CHANGELOG.md#273--2026-12-22)）。
 
@@ -227,7 +229,7 @@ cns upstream status
 
 SwarmCNS 诞生于跨 Cursor、Claude Code、Codex 和 Antigravity 编写约 **1500 万行智能体代码**的实战之中——随后使用 SwarmCNS 自身来协调针对其代码库的多 IDE 超级蜂群。该项目由 **Nova Spivack** 创建并维护，由以下工具协同构建：
 
-1. **Antigravity** — 贯穿 SwarmCNS `v0.1` 至 `v2.7.4` 的主要构建者与多智能体超级蜂群编排器，主导了 Git 原生核心 CLI、MCP 服务器、本地仪表盘、可选模块与形式化验证套件。
+1. **Antigravity** — 贯穿 SwarmCNS `v0.1` 至 `v2.7.5` 的主要构建者与多智能体超级蜂群编排器，主导了 Git 原生核心 CLI、MCP 服务器、本地仪表盘、可选模块与形式化验证套件。
 2. **Claude Code** — 跨 IDE 协同开发、可选 Theory & Reasoning 模块贡献与多会话测试。
 3. **Codex** — 跨 IDE 协同测试、CLI 打磨与代码审查。
 4. **Grok Build（原 Cursor）** — 跨 IDE 协同测试、工作区集成与界面迭代。

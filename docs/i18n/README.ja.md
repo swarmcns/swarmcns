@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 27f8eef2601d0c7790e05df12eb57a71938744a513ecced0ec0b2996607d1d05 -->
+<!-- cns-i18n-source-sha256: 6d62e9992990a003bb66d4c4734e65ce500d45f56af09bdb6a7f9923df4292dc -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI コーディングエージェントの中枢神経系](../../docs/images/swarmcns-cover.png)
 
@@ -155,11 +155,13 @@ cns ui
 
 ---
 
-## `v2.7.4` の新機能
+## `v2.7.5` の新機能
 
-- **ダッシュボードにインタラクティブなヘッブ記憶グラフを追加（`Graphs → ヘッブ記憶グラフ`）:** 依存関係 DAG・ナレッジグラフと並べてローカル GraphRAG 記憶ネットワークを可視化できます。ライブのヘッブ強化熱量（90日半減期、`1.0× コールド` → `2.0× 髄鞘化`）によるエッジ色分け、実効重みに応じた線幅、**意味リンク + ホット** / **ホット経路のみ** / **全体 + コード重複**レンズ、非破壊リコールクエリ強調、来歴リング、14言語 RTL に完全対応しています（[ダッシュボードツアー](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#274--2026-12-25`](../../CHANGELOG.md#274--2026-12-25)）。
+- **`cns release --status done` 時の直接ヘッブ引用強化＆オプトイン `cns claim --recall`:** カード完了時に検証済みの構造引用（`decisions`・`spec`・`depends_on`・`supports`・`governs`・`supersedes`）を直接強化し、事前の 15 分以内 `cns recall` がなくても日常の開発フローでヘッブ GraphRAG 記憶経路が自然に育ちます（`owns_paths` ノイズは除外、`PRIV-06` スコープ隔離とエコーチェンバー防止上限を厳格維持）。また、`cns claim --recall`（`recall.on_claim: true` または MCP `cns_claim(recall=True)`）でオプトインの関連メモリ表示に対応しました（[リコールハンドブック](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#275--2026-12-25`](../../CHANGELOG.md#275--2026-12-25)）。
 
 ### 最近のリリース
+
+- **ダッシュボードにインタラクティブなヘッブ記憶グラフを追加（`v2.7.4`）:** **Graphs → ヘッブ記憶グラフ**でローカル GraphRAG 記憶ネットワークを可視化。ライブのヘッブ強化熱量（90日半減期、`1.0× コールド` → `2.0× 髄鞘化`）、実効重み線幅、**意味リンク + ホット** / **ホット経路のみ** / **全体 + コード重複**レンズ、非破壊リコールクエリ強調、来歴リング、14言語 RTL に完全対応しています（[ダッシュボードツアー](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#274--2026-12-25`](../../CHANGELOG.md#274--2026-12-25)）。
 
 - **グローバル IDE 設定向け `DOC-24` スコープ限定・サプライチェーン注意・CI 安定化（`v2.7.3`）:** `cns doctor` のユーザーホーム IDE MCP 検査（`DOC-24`）を SwarmCNS エントリと `cns_mcp_*` トークンに限定し、第三者スキルランキングへの注意喚起と CI テスト安定化を行いました（[`CHANGELOG.md#273--2026-12-22`](../../CHANGELOG.md#273--2026-12-22)）。
 
@@ -227,7 +229,7 @@ cns upstream status
 
 SwarmCNS は Cursor、Claude Code、Codex、Antigravity をまたいで約 **1,500 万行のエージェントコード**を書いてきた実践から生まれ、やがて SwarmCNS 自身を使って自らのコードベース上のマルチ IDE メタスウォームを協調させるまでに育ちました。**Nova Spivack** が作成・保守し、以下のツール群が協働して構築しました：
 
-1. **Antigravity** — SwarmCNS `v0.1` から `v2.7.4` にかけての主要ビルダーおよびマルチエージェント・メタスウォームオーケストレーター。Git ネイティブコア CLI、MCP サーバー、ローカルダッシュボード、オプションモジュール、形式検証スイートを牽引。
+1. **Antigravity** — SwarmCNS `v0.1` から `v2.7.5` にかけての主要ビルダーおよびマルチエージェント・メタスウォームオーケストレーター。Git ネイティブコア CLI、MCP サーバー、ローカルダッシュボード、オプションモジュール、形式検証スイートを牽引。
 2. **Claude Code** — クロス IDE 共同開発、任意の Theory & Reasoning モジュール貢献、マルチセッション検証。
 3. **Codex** — クロス IDE 協調テスト、CLI の洗練、コードレビュー。
 4. **Grok Build（旧 Cursor）** — クロス IDE 協調テスト、ワークスペース統合、UI 反復改善。

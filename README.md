@@ -153,11 +153,13 @@ Or paste the **[Get Started Prompt](instructions/GET_STARTED_PROMPT.md)** into a
 
 ---
 
-## What's New in `v2.7.4`
+## What's New in `v2.7.5`
 
-- **Interactive Hebbian Memory Graph in the Dashboard (`Graphs → Hebbian Memory`):** Explore your local GraphRAG memory network visually alongside the Dependency DAG and Knowledge Graph. Edges are colored by live Hebbian reinforcement heat (`1.0× Cold` → `2.0× Myelinated`, 90-day half-life) and sized by effective weight, with **Semantic + Hot**, **Hot Trails**, and **Full + Code Overlap** lenses, non-mutating recall query highlighting, provenance rings, and full 14-language RTL support ([Dashboard Tour](docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#274--2026-12-25`](CHANGELOG.md#274--2026-12-25)).
+- **Direct Hebbian Citation Reinforcement on `cns release --status done` & Opt-In `cns claim --recall`:** Completing a card now directly strengthens its verified structural citations (`decisions`, `spec`, `depends_on`, `supports`, `governs`, `supersedes`) so Hebbian GraphRAG memory trails warm up naturally during everyday work — without requiring a prior 15-minute `cns recall` query, while excluding `owns_paths` noise and enforcing strict `PRIV-06` scope isolation and anti-echo-chamber bounds. Also adds opt-in Related Memory surfacing via `cns claim --recall` (`recall.on_claim: true` or MCP `cns_claim(recall=True)`) ([Recall Handbook](docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#275--2026-12-25`](CHANGELOG.md#275--2026-12-25)).
 
 ### Recent Releases
+
+- **Interactive Hebbian Memory Graph in the Dashboard (`v2.7.4`):** Explore your local GraphRAG memory network visually inside **Graphs → Hebbian Memory** with live 90-day decayed edge heat (`1.0× Cold` → `2.0× Myelinated`), effective-weight thickness, **Semantic + Hot** / **Hot Trails** / **Full + Code Overlap** lenses, non-mutating recall query highlighting, provenance rings, and 14-language RTL support ([Dashboard Tour](docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#274--2026-12-25`](CHANGELOG.md#274--2026-12-25)).
 
 - **Scoped `DOC-24` Global IDE Audit, Supply-Chain Install Caution & CI Stability (`v2.7.3`):** Scoped user-home IDE MCP checks in `cns doctor` (`DOC-24`) strictly to SwarmCNS entries and `cns_mcp_*` tokens, added install supply-chain guidance against third-party skill leaderboards, and hardened CI timing stability ([`CHANGELOG.md#273--2026-12-22`](CHANGELOG.md#273--2026-12-22)).
 
@@ -225,7 +227,7 @@ See every subcommand, Metaswarm board operation, sandbox check, and MCP server f
 
 SwarmCNS grew out of writing roughly **15 million lines of agentic code** across Cursor, Claude Code, Codex, and Antigravity — then using SwarmCNS itself to coordinate multi-IDE Metaswarms on its own codebase. Created and maintained by **Nova Spivack**, SwarmCNS has been built collaboratively across:
 
-1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.7.4`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
+1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.7.5`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
 2. **Claude Code** — Cross-IDE co-development, optional Theory & Reasoning module contributions, and multi-session testing.
 3. **Codex** — Cross-IDE coordination testing, CLI refinement, and code reviews.
 4. **Grok Build (formerly Cursor)** — Cross-IDE coordination testing, workspace integration, and UI iteration.

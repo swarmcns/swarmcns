@@ -6588,7 +6588,7 @@ def _tool_claim(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
                 ["worktree", "remove", spawned_wt_path],
             )
         raise
-    claimed_card = epic_mod.parse_card(updated_path)
+    claimed_card = epic_mod.parse_card(updated_path, viewer=eff_viewer_claim)
     claimed_epoch = epic_mod.card_claim_epoch(claimed_card)
     claimed_wt = claimed_card.opt("worktree")
     if cns_worktree.resolve_git_common_dir(server.repo_root) is not None:
@@ -6740,6 +6740,89 @@ def _tool_claim(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     out["overlaps"] = filtered_overlaps
     if filtered_warnings:
         out["warnings"] = filtered_warnings
+    want_recall_arg = args.get("recall")
+    if want_recall_arg is not None:
+        want_mcp_recall = bool(want_recall_arg)
+    else:
+        try:
+            rcfg_mcp_cl = cns_config.load_repo_config(repo_root=server.repo_root)
+            want_mcp_recall = bool(
+                isinstance(rcfg_mcp_cl.get("recall"), dict)
+                and rcfg_mcp_cl["recall"].get("on_claim") is True
+            )
+        except Exception:  # noqa: BLE001
+            want_mcp_recall = False
+    if want_mcp_recall:
+        try:
+            rec_mod = _load_eos_recall()
+            cs_rec = streams_mod._storage_spi()
+            sidecar_map_rec, sidecar_ok_rec = _load_sidecar_scope_map(server.repo_root)
+            priv_ids_rec, priv_rels_rec, _ = _collect_private_epic_scope(server.repo_root)
+            _ep_priv_rec, ep_scope_rec = _epic_scope_info(
+                server.repo_root,
+                ep,
+                private_epic_ids=priv_ids_rec,
+                private_rel_prefixes=priv_rels_rec,
+                sidecar_map=sidecar_map_rec,
+                sidecar_ok=sidecar_ok_rec,
+            )
+            claim_card_priv_rec = (ep_scope_rec == cs_rec.SCOPE_LOCAL_PRIVATE) or _card_has_local_private_policy(
+                claimed_card.meta, server.repo_root, epic_root=ep.root
+            )
+            claim_scope_rec = _derive_effective_card_scope(
+                claimed_card.meta,
+                ep_scope_rec,
+                card_private=claim_card_priv_rec,
+                repo_root=server.repo_root,
+                ep=ep,
+                card_id=claimed_card.id,
+                card=claimed_card,
+                sidecar_map=sidecar_map_rec,
+                sidecar_ok=sidecar_ok_rec,
+            )
+            if claim_scope_rec == cs_rec.SCOPE_LOCAL_PRIVATE:
+                recall_viewer = eff_viewer_claim
+            elif claim_scope_rec in (cs_rec.SCOPE_PUBLIC, _SCOPE_CONFLICT):
+                recall_viewer = eff_viewer_claim.restrict({cs_rec.SCOPE_PUBLIC})
+            elif claim_scope_rec == cs_rec.SCOPE_REPO_PRIVATE:
+                recall_viewer = eff_viewer_claim.restrict(
+                    {cs_rec.SCOPE_PUBLIC, cs_rec.SCOPE_REPO_PRIVATE}
+                )
+            else:
+                recall_viewer = eff_viewer_claim.restrict(
+                    {cs_rec.SCOPE_PUBLIC, claim_scope_rec}
+                )
+            eff_excl_mcp_cl = (
+                claim_scope_rec in (cs_rec.SCOPE_PUBLIC, _SCOPE_CONFLICT)
+                or recall_viewer.visible.issubset({cs_rec.SCOPE_PUBLIC})
+            )
+            eff_caller_priv_rec = claim_scope_rec != cs_rec.SCOPE_PUBLIC
+            eff_caller_scope_rec = None if claim_scope_rec == _SCOPE_CONFLICT else claim_scope_rec
+            rec_mod.confirm_hebbian_followup(
+                server.repo_root,
+                epic_id=ep.name,
+                card_ids=[claimed_card.id],
+                signal_kind="followup_open",
+                viewer=recall_viewer,
+                exclude_private=eff_excl_mcp_cl,
+                caller_is_private=eff_caller_priv_rec,
+                caller_scope=eff_caller_scope_rec,
+            )
+            mcp_recall_footer = rec_mod.format_brief_recall_footer(
+                server.repo_root,
+                epic_id=ep.name,
+                card_id=claimed_card.id,
+                card_title=claimed_card.title,
+                owns_paths=claimed_card.lst("owns_paths"),
+                depends_on=claimed_card.lst("depends_on"),
+                exclude_private=eff_excl_mcp_cl,
+                viewer=recall_viewer,
+                no_recall=False,
+            )
+            if mcp_recall_footer:
+                out["related_memory"] = mcp_recall_footer
+        except Exception:  # noqa: BLE001
+            pass
     return out
 
 
@@ -15100,6 +15183,10 @@ def _build_tool_registry() -> dict[str, McpToolSpec]:
                     "model_family": {
                         "type": "string",
                         "description": "Optional writer model or model family identifier (e.g. gemini, claude, openai).",
+                    },
+                    "recall": {
+                        "type": "boolean",
+                        "description": "Opt-in: surface a compact Related Memory footer via cns recall on claim (also active when recall.on_claim: true).",
                     },
                 },
                 required=["card_id"],

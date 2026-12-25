@@ -96,6 +96,12 @@ In the live local Dashboard (`cns ui` / `epic.py site serve`), open **Graphs →
 
 - **Edge Heat & Weight Encoding:** Edge color maps live 90-day decayed Hebbian boost (`1.0× Cold` slate → `1.25× Warm` amber → `1.6× Hot` coral-orange → `2.0× Myelinated` magenta glow), stroke thickness maps effective strength (`base_weight × hebbian_boost`), dashed lines separate `owns_paths` code-overlap and contradiction edges from explicit semantic links, and node rings show provenance tiers (`verified_by_receipt`, `human_reviewed`, `unverified_claim`).
 - **Lenses & Non-Mutating Query Highlighting:** Switch between **Semantic + Hot**, **Hot Trails**, and **Full + Code Overlap**, filter by Epic, Min Strength, or Cross-Epic bridges, or enter a query in **Highlight recall query…** (`GET /api/recall?reinforce=0`) to illuminate anchors and bridges without mutating Hebbian reinforcement counts.
+- **Direct Verified Citation Reinforcement & Opt-In Claim Recall (`v2.7.5`):** Completing a card via `cns release --status done` (CLI or MCP `cns_release`) directly reinforces its verified structural citations (`decisions`, `spec`, `depends_on`, `promoted_from`, `supports`, `derives_from`, `governs`, `supersedes`) — excluding `owns_paths` code-overlap and tension edges, capped at `16` edges per release with a 15-minute per-edge cooldown and strict `PRIV-06` / multi-scope noninterference — so Hebbian trails warm up organically during normal engineering workflows even without a prior 15-minute `cns recall` exposure. To surface Related Memory automatically when claiming a card, pass `--recall` to `cns claim` (or set `recall.on_claim: true` in `cns/cns_repo_config.yaml`, overridable per call with `--no-recall`, or pass `recall: true` to MCP `cns_claim`):
+
+```sh
+# Opt-in Related Memory footer when claiming a card
+python3 cns/epic.py claim S1-01 --agent antigravity-1 --epic specs/EPIC_001_APP --recall
+```
 
 ### Step 2: Add Read-Only `wake_on:` Triggers to Deferred Cards
 

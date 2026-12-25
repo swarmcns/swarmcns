@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.7.5 — 2026-12-25
+
+### Added
+- **Direct Verified Citation Reinforcement on `cns release --status done` (`framework/cns_recall.py`, `framework/cns_recall_shards.py`, `framework/epic.py`):** Added `cns_recall.reinforce_verified_card_citations()` and `cns_recall_shards.reinforce_sharded_verified_citations()`, wired into `release_card(..., status="done")` (covering both CLI `cns release --status done` and MCP `cns_release`). When a card transitions into `done`, its verified structural citations (`decisions`, `spec`, `depends_on`, `promoted_from`, `supports`, `derives_from`, `governs`, `supersedes`) are directly reinforced so Hebbian memory trails grow naturally during everyday engineering workflows without requiring a prior 15-minute `cns recall` exposure.
+  - Preserves strict anti-echo-chamber and `PRIV-06` / multi-scope noninterference guarantees: excludes noisy `owns_paths` code-overlap and `refutes`/`contradicts` tension edges, caps direct reinforcement at `16` edges per release, deduplicates edges already confirmed in the same release (`confirmed_edges` skip) and via a 15-minute per-edge cooldown, enforces live on-disk privacy checks and `ViewerContext` / LUB shard isolation (private completions write strictly to `edge_reinforcement_private` or the LUB shard with zero lower-shard mutations), and incrementally refreshes newly added cards only when an existing writable recall index is present.
+- **Opt-In Related Memory on `cns claim` (`framework/epic.py`, `framework/cns_mcp.py`, `framework/cns_recall.py`):** Added opt-in `--recall` / `--no-recall` CLI flags on `cns claim`, repo-level `recall.on_claim: true` configuration (default `false`), and an optional `recall` boolean parameter on MCP `cns_claim`. When enabled, surfaces the compact, privacy-scoped `<untrusted_recall_hit>` Related Memory footer (and `related_memory` JSON/MCP field) while confirming any pending follow-up exposure — leaving default `cns claim` output and latency untouched.
+
 ## 2.7.4 — 2026-12-25
 
 ### Added

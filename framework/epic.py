@@ -7143,7 +7143,8 @@ def _set_status_unlocked(epic: Epic, card_id: str, status: str, note: str, moved
                          skeptic_override_reason: str | None = None,
                          skeptic_override_at: str | None = None,
                          reclaim_liveness: dict[str, Any] | None = None,
-                         claim_intent_meta: Mapping[str, Any] | None = None) -> Path:
+                         claim_intent_meta: Mapping[str, Any] | None = None,
+                         viewer: Any = None) -> Path:
     """Internal implementation of ``set_status`` — caller MUST hold ``epic_lock(epic)``."""
     if status not in STATUSES:
         raise CnsError(f"status {status!r} not in {', '.join(STATUSES)}")
@@ -7151,7 +7152,7 @@ def _set_status_unlocked(epic: Epic, card_id: str, status: str, note: str, moved
         raise CnsError("--note must not be empty")
     path = _confined_card_path(epic, card_id, require_on_disk=True)
     assert path is not None
-    card = parse_card(path)
+    card = parse_card(path, viewer=viewer)
     if card.error:
         raise CnsError(f"{path.name}: {card.error}")
     was_moved_to = card.opt("moved_to") if card.status == "moved" else None
@@ -7216,7 +7217,7 @@ def _set_status_unlocked(epic: Epic, card_id: str, status: str, note: str, moved
     if question and not (awaiting or card.opt("awaiting")):
         raise CnsError("--question needs --awaiting <who>")
     old = card.status
-    text = _store_read_text(path, repo_root=epic.repo_root)
+    text = _store_read_text(path, repo_root=epic.repo_root, viewer=viewer)
     lines = text.split("\n")
     _fm, _b, fm_lines = split_front_matter(text)
     stamp = now_et()
@@ -9593,7 +9594,7 @@ def claim_card(
         or _has_global_device_profile
     )
     if cns_config.is_safe_existing_card_id(card_id, work_dir=target_epic.work, require_on_disk=True):
-        pre_card = parse_card(card_path)
+        pre_card = parse_card(card_path, viewer=viewer)
         if not pre_card.error:
             if _has_resources(pre_card.resources) or _has_budget(pre_card.budget) or has_device_cfg:
                 device_profile = cns_device.load_effective_device_profile(
@@ -9746,7 +9747,7 @@ def claim_card(
             with epic_lock(target_epic):
                 path = _confined_card_path(target_epic, card_id, require_on_disk=True)
                 assert path is not None
-                card = parse_card(path)
+                card = parse_card(path, viewer=viewer)
                 if card.error:
                     raise CnsError(f"{path.name}: {card.error}")
                 _sib_cards_mount, _ = load_cards(target_epic)
@@ -10742,6 +10743,7 @@ def claim_card(
                         cross_model_attestation=eff_att,
                         clear_claimed_session=(not was_already_claimed and not caller_sid),
                         claim_intent_meta=_claim_intent_meta,
+                        viewer=viewer,
                     )
                     break
             if need_git_authors:
@@ -10784,7 +10786,7 @@ def claim_card(
                 bind_branch = str(spawned["branch"])
                 with epic_lock(target_epic):
                     c_path = target_epic.work / f"{card_id}.md"
-                    cur_card = parse_card(c_path)
+                    cur_card = parse_card(c_path, viewer=viewer)
                     if not cur_card.error and claimed_by(cur_card) == clean_agent and card_claim_epoch(cur_card) == claimed_epoch_val:
                         updated_path = _set_status_unlocked(
                             target_epic,
@@ -10794,6 +10796,7 @@ def claim_card(
                             worktree=effective_wt,
                             branch=bind_branch,
                             session_id=caller_sid or None,
+                            viewer=viewer,
                         )
 
             if not was_already_claimed and pre_claim_text is not None:
@@ -11525,7 +11528,12 @@ def release_card(
                     repo_root=board_root,
                 )
             )
-            _eos_recall_rel.confirm_hebbian_followup(
+            _eff_rel_caller_scope = (
+                card_scope_rel
+                if (card_scope_rel and card_scope_rel != "public")
+                else ("local_private" if _is_priv_rel_scope else (card_scope_rel or None))
+            )
+            _conf_res = _eos_recall_rel.confirm_hebbian_followup(
                 board_root,
                 epic_id=target_epic.name,
                 card_ids=_rel_cards,
@@ -11534,7 +11542,39 @@ def release_card(
                 signal_kind="verified_citation",
                 exclude_private=not _is_priv_rel_scope,
                 caller_is_private=_is_priv_rel_scope,
+                caller_scope=_eff_rel_caller_scope,
             )
+            _skip_confirmed: set[tuple[str, str, str]] = set()
+            if isinstance(_conf_res, dict):
+                for _ce in _conf_res.get("confirmed_edges") or ():
+                    if isinstance(_ce, (list, tuple)) and len(_ce) == 3:
+                        _skip_confirmed.add((str(_ce[0]), str(_ce[1]), str(_ce[2])))
+            if prev_status_rel != "done":
+                _has_citations = bool(
+                    _rel_decs
+                    or _rel_specs
+                    or any(
+                        bool(card.meta.get(_ck))
+                        for _ck in (
+                            "depends_on",
+                            "promoted_from",
+                            "supports",
+                            "derives_from",
+                            "governs",
+                            "supersedes",
+                        )
+                    )
+                )
+                _eos_recall_rel.reinforce_verified_card_citations(
+                    board_root,
+                    epic_id=target_epic.name,
+                    card_id=card_id,
+                    exclude_private=not _is_priv_rel_scope,
+                    caller_is_private=_is_priv_rel_scope,
+                    caller_scope=_eff_rel_caller_scope,
+                    skip_edges=_skip_confirmed,
+                    expected_has_citations=_has_citations,
+                )
         except Exception:  # noqa: BLE001
             pass
         try:
@@ -22757,6 +22797,8 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     cl.add_argument("--stream", default=None, help="restrict precedence comparison to this stream")
     cl.add_argument("--force", action="store_true", help="override awaiting: shield on cards waiting for human input")
     cl.add_argument("--remote-lease", dest="remote_lease", action="store_true", help="opt-in: acquire remote Git CAS lease before local claim (also active when leases.auto_acquire_on_claim: true)")
+    cl.add_argument("--recall", dest="recall", action="store_true", default=None, help="opt-in: surface a compact Related Memory footer via cns recall on claim (also active when recall.on_claim: true)")
+    cl.add_argument("--no-recall", dest="recall", action="store_false", help="suppress Related Memory footer on claim even when recall.on_claim: true is configured")
     cl.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
     rl = sub.add_parser("release", parents=[common], help="atomically release a claimed card (sets status and clears active agent)")
@@ -31881,8 +31923,67 @@ def main(argv: list[str] | None = None) -> int:
                     except Exception:  # noqa: BLE001
                         pass
                 raise
+            c_obj = parse_card(path)
+            _want_claim_recall_arg = getattr(args, "recall", None)
+            if _want_claim_recall_arg is not None:
+                _want_claim_recall = bool(_want_claim_recall_arg)
+            else:
+                try:
+                    _rcfg_cl_rec = cns_config.load_repo_config(repo_root=_claim_repo_root)
+                    _want_claim_recall = bool(
+                        isinstance(_rcfg_cl_rec.get("recall"), dict)
+                        and _rcfg_cl_rec["recall"].get("on_claim") is True
+                    )
+                except Exception:  # noqa: BLE001
+                    _want_claim_recall = False
+            _claim_recall_footer = ""
+            if _want_claim_recall:
+                try:
+                    import cns_recall as _cns_recall_cl  # noqa: PLC0415
+
+                    _card_scope_cl = _resolve_scope_from_front_matter(
+                        getattr(c_obj, "meta", None),
+                        fallback_scope="",
+                        is_priv=False,
+                    )
+                    _is_priv_cl_scope = bool(
+                        (_card_scope_cl and _card_scope_cl != "public")
+                        or cns_privacy.is_epic_in_private_stream(_claim_repo_root, shared_epic.root)
+                        or cns_privacy.card_matches_private_policy(
+                            visibility=c_obj.opt("visibility"),
+                            stream_id=c_obj.opt("stream"),
+                            tags=c_obj.lst("tags"),
+                            card_meta=c_obj.meta,
+                            repo_root=_claim_repo_root,
+                        )
+                    )
+                    _eff_cl_caller_scope = (
+                        _card_scope_cl
+                        if (_card_scope_cl and _card_scope_cl != "public")
+                        else ("local_private" if _is_priv_cl_scope else (_card_scope_cl or None))
+                    )
+                    _cns_recall_cl.confirm_hebbian_followup(
+                        _claim_repo_root,
+                        epic_id=shared_epic.name,
+                        card_ids=[c_obj.id],
+                        signal_kind="followup_open",
+                        exclude_private=not _is_priv_cl_scope,
+                        caller_is_private=_is_priv_cl_scope,
+                        caller_scope=_eff_cl_caller_scope,
+                    )
+                    _claim_recall_footer = _cns_recall_cl.format_brief_recall_footer(
+                        _claim_repo_root,
+                        epic_id=shared_epic.name,
+                        card_id=c_obj.id,
+                        card_title=c_obj.title,
+                        owns_paths=c_obj.lst("owns_paths"),
+                        depends_on=c_obj.lst("depends_on"),
+                        exclude_private=not _is_priv_cl_scope,
+                        no_recall=False,
+                    )
+                except Exception:  # noqa: BLE001
+                    _claim_recall_footer = ""
             if getattr(args, "as_json", False):
-                c_obj = parse_card(path)
                 payload = {
                     "ok": True,
                     "card_id": args.id,
@@ -31894,6 +31995,8 @@ def main(argv: list[str] | None = None) -> int:
                 }
                 if claim_warnings:
                     payload["warnings"] = list(claim_warnings)
+                if _claim_recall_footer:
+                    payload["related_memory"] = _claim_recall_footer
                 print(json.dumps(payload, indent=2))
                 return 0
             print(f"claimed {args.id} for {args.agent} ({shared_epic.display(path)})")
@@ -31911,6 +32014,9 @@ def main(argv: list[str] | None = None) -> int:
                 pass
             for dline in _format_unread_directive_banner_lines(shared_epic):
                 print(dline)
+            if _claim_recall_footer:
+                print("")
+                print(_claim_recall_footer)
             return 0
         if args.cmd == "snapshot":
             if args.from_file is not None:
