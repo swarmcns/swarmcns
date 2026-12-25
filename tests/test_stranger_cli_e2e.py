@@ -115,7 +115,7 @@ def test_stranger_one_commit_pr_proof_flow(tmp_path: Path, with_master_policy: b
     repo = tmp_path / "stranger_repo"
     _init_fresh_git_repo(repo, env)
 
-    init_res = _eos(repo, env, "init", "--repo", str(repo), "--yes", "--no-open")
+    init_res = _eos(repo, env, "init", "--repo", str(repo), "--with-starter", "--yes", "--no-open")
     assert init_res.returncode == 0, init_res.stdout + init_res.stderr
     assert "README badge:" in init_res.stdout
     assert "[![Verified by SwarmCNS](" in init_res.stdout
@@ -234,7 +234,7 @@ def test_stranger_tamper_detection_fail_closed(tmp_path: Path) -> None:
     repo_pre = tmp_path / "repo_pre_tamper"
     _init_fresh_git_repo(repo_pre, env_pre)
 
-    assert _eos(repo_pre, env_pre, "init", "--repo", str(repo_pre), "--yes", "--no-open").returncode == 0
+    assert _eos(repo_pre, env_pre, "init", "--repo", str(repo_pre), "--with-starter", "--yes", "--no-open").returncode == 0
     epic_pre = repo_pre / "specs" / "EPIC_000_CNS"
     assert _git(repo_pre, env_pre, "add", ".").returncode == 0
     assert _git(repo_pre, env_pre, "commit", "-m", "chore: initial").returncode == 0
@@ -329,7 +329,7 @@ def test_stranger_tamper_detection_fail_closed(tmp_path: Path) -> None:
     repo_post = tmp_path / "repo_post_tamper"
     _init_fresh_git_repo(repo_post, env_post)
 
-    assert _eos(repo_post, env_post, "init", "--repo", str(repo_post), "--yes", "--no-open").returncode == 0
+    assert _eos(repo_post, env_post, "init", "--repo", str(repo_post), "--with-starter", "--yes", "--no-open").returncode == 0
     epic_post = repo_post / "specs" / "EPIC_000_CNS"
     assert _git(repo_post, env_post, "add", ".").returncode == 0
     assert _git(repo_post, env_post, "commit", "-m", "chore: initial").returncode == 0
@@ -429,7 +429,7 @@ def test_stranger_v150_power_fleet_cli_loop(tmp_path: Path) -> None:
     _init_fresh_git_repo(repo, env)
     (repo / "app" / "exp.py").write_text("EXPERIMENT = 'baseline'\n", encoding="utf-8")
 
-    init_res = _eos(repo, env, "init", "--repo", str(repo), "--yes", "--no-open")
+    init_res = _eos(repo, env, "init", "--repo", str(repo), "--with-starter", "--yes", "--no-open")
     assert init_res.returncode == 0, init_res.stdout + init_res.stderr
     assert "README badge:" in init_res.stdout
     assert "[![Verified by SwarmCNS](" in init_res.stdout
@@ -652,7 +652,7 @@ def test_stranger_v230_chains_followons_vertical_blueprints_and_local_strategy_d
     repo = tmp_path / "v230_stranger_repo"
     _init_fresh_git_repo(repo, env)
 
-    init_res = _eos(repo, env, "init", "--repo", str(repo), "--yes", "--no-open")
+    init_res = _eos(repo, env, "init", "--repo", str(repo), "--with-starter", "--yes", "--no-open")
     assert init_res.returncode == 0, init_res.stdout + init_res.stderr
     epic_dir = repo / "specs" / "EPIC_000_CNS"
     assert (epic_dir / "_cns" / "EPIC.md").is_file()

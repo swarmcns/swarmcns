@@ -122,7 +122,7 @@ def test_v190_zero_tax_non_autopilot_stranger_e2e(tmp_path: Path) -> None:
     _init_fresh_git_repo(repo, env)
 
     # 1. Fresh eos init without Autopilot or governance configured
-    init_res = _eos(repo, env, "init", "--repo", str(repo), "--yes", "--no-open")
+    init_res = _eos(repo, env, "init", "--repo", str(repo), "--with-starter", "--yes", "--no-open")
     assert init_res.returncode == 0, init_res.stdout + init_res.stderr
     epic_dir = repo / "specs" / "EPIC_000_CNS"
     assert (epic_dir / "_cns" / "EPIC.md").is_file()
@@ -266,8 +266,8 @@ def test_v190_full_governance_rollback_intake_graphrag_stranger_e2e(tmp_path: Pa
     repo = tmp_path / "full_v19_repo"
     _init_fresh_git_repo(repo, env)
 
-    # 1. Init repo & install github_bridge + theory modules via real installer
-    assert _eos(repo, env, "init", "--repo", str(repo), "--yes", "--no-open").returncode == 0
+    # 1. Init repo & install github_bridge + theory modules via real installer (vendored mode)
+    assert _eos(repo, env, "init", "--repo", str(repo), "--vendor", "--with-starter", "--yes", "--no-open").returncode == 0
     epic_dir = repo / "specs" / "EPIC_000_CNS"
     mod_install = subprocess.run(
         [

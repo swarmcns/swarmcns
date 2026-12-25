@@ -125,6 +125,7 @@ REQUIRED_PACKAGED_RUNTIME_ASSETS: tuple[str, ...] = (
     "cns_proof.py",
     "cns_clients.py",
     "cns_init.py",
+    "cns_join.py",
     "cns_replay.py",
     "cns_worktree.py",
     "cns_rewind.py",
