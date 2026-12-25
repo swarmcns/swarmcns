@@ -163,9 +163,9 @@ Bare `cns init` writes strictly four Apache-2.0 / user-owned files (~41–65 lin
 
 | File | Purpose | Notes |
 | :--- | :--- | :--- |
-| `cns/cns_repo_config.yaml` | Repo configuration | Sets `runtime: cli`, quoted `min_cns_version: "2.8.0"`, `tool_path: cns`, `profile`, `sync`, and `privacy.repo_posture`. |
+| `cns/cns_repo_config.yaml` | Repo configuration | Sets `runtime: cli`, quoted `min_cns_version: "2.8.0"`, `tool_path: cns`, `adoption.profile`, `sync`, and `privacy.repo_posture`. |
 | `AGENTS.md` | Consent-first agent rules | Reversible `<!-- cns:start --> ... <!-- cns:end -->` block forbidding silent `swarmcns` installation or silent `cns join`. Existing IDE rule files are patched only when already present unless `--all-clients` is passed. |
-| `.gitignore` | Ephemeral & private ignores | Adds minimal entries: `.cns-board/`, `.cns-local/`, `.cns-site/`, `.cns-chat/`, and `internal/private/`. |
+| `.gitignore` | Ephemeral & private ignores | Adds minimal entries: `.cns-board/`, `.cns-local/`, `.cns-site/`, `.cns-chat/`, `**/.cns.lock`, and `internal/private/`. |
 | `specs/CNS_HOME.md` | Short project handoff | Clean entry point for humans and agents. Starter epic `specs/EPIC_000_CNS/` is opt-in via `--with-starter` (default `false` for Thin Repo, `true` for `--vendor`). |
 
 **Full Capability Parity:** Thin Repos resolve all 8 built-in optional modules (`theory`, `lean`, `experiments`, `releases`, `ops`, `github_bridge`, `trackers`, `autopilot`) through the installed `swarmcns` package (`swarmcns_pkg/_modules/`). Separating **Runtime Location** (`runtime: cli` vs. `vendored`) from **Profile** (`--profile light | full`) preserves Dashboard, Recall, MCP, PR Proofs, Autopilot, Teams, Panels, FinOps, and Storage SPI in every mode.
@@ -184,7 +184,8 @@ Add or customize the `sync:` block in `cns/cns_repo_config.yaml`:
 runtime: cli
 min_cns_version: "2.8.0"
 tool_path: cns
-profile: light
+adoption:
+  profile: light
 sync:
   auto_refs: true
   remote: origin
