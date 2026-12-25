@@ -15,7 +15,7 @@
 
 Say *"card this in your CNS"* in any AI agent — **SwarmCNS™ (`CNS`)** (`pip install swarmcns`, CLI: `cns` / `swarmcns`) connects the AI agents and coding tools you already pay for across chats, IDEs, devices, and teams using plain Git files — for software engineering, scientific research, business operations, CRM, and knowledge management. Your models and IDEs are the **brains**; SwarmCNS is the **Central Nervous System** connecting them — giving your agents shared **Memory**, live **Coordination**, `$0` **Safety Guardrails**, and opt-in **Autopilot Orchestration** with zero cloud server, zero database, and zero mandatory API keys.
 
-[Quick Start](QUICKSTART.md) · [Installation & Plugins](docs/INSTALLATION.md) · [CLI Reference](docs/CLI_REFERENCE.md) · [Dashboard Tour](docs/DASHBOARD_TOUR.md) · [Platform Map](docs/PLATFORM_ARCHITECTURE_MAP.md) · [Comparison Matrix](docs/COMPARISON_MATRIX.md) · [Handbooks (48 Guides)](docs/handbooks/README.md) · [FAQ (114 Q&A)](docs/FAQ.md) · [Security](SECURITY.md) · [Verification](docs/VERIFICATION.md)
+[Quick Start](QUICKSTART.md) · [Installation & Plugins](docs/INSTALLATION.md) · [CLI Reference](docs/CLI_REFERENCE.md) · [Dashboard Tour](docs/DASHBOARD_TOUR.md) · [Platform Map](docs/PLATFORM_ARCHITECTURE_MAP.md) · [Comparison Matrix](docs/COMPARISON_MATRIX.md) · [Handbooks (49 Guides)](docs/handbooks/README.md) · [FAQ (116 Q&A)](docs/FAQ.md) · [Security](SECURITY.md) · [Verification](docs/VERIFICATION.md)
 
 **Follow us on X:** **[@swarmcns](https://x.com/swarmcns)** · **[@novaspivack](https://x.com/novaspivack)** | **Star, register & follow:** **[Star on GitHub](https://github.com/swarmcns/swarmcns)** · **[updates.swarmcns.ai](https://updates.swarmcns.ai)** ([Announcements Atom](https://updates.swarmcns.ai/feed.atom) · [Releases Atom](https://github.com/swarmcns/swarmcns/releases.atom) · [Discussions](https://github.com/swarmcns/swarmcns/discussions))
 
@@ -78,6 +78,7 @@ Compare SwarmCNS side-by-side with hosted factories, harnesses, and frameworks i
 
 ## Breakthrough Capabilities
 
+- **Repo-as-Carrier Thin Repos, Auto `refs/cns/*` Sync & Zero-Diff `cns join`:** Connect any Git repository with a `<80`-line Apache-2.0 declarative footprint and zero vendored Python (`--vendor` remains opt-in for air-gapped repos). Automatic cross-machine `refs/cns/*` sync coordinates file-ownership locks and live boards with graceful fork read-only fallback, and consent-first `cns join` brings a second laptop into the swarm with zero tracked-file diff ([Thin-Repo & Swarm Join Handbook](docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md)).
 - **Cross-IDE Metaswarms Across Devices & Teams (in Plain Git):** Run Claude Code, Codex, Antigravity, Cursor, Gemini CLI, and OpenClaw together — on one laptop, across multiple machines, or across a distributed team — with zero cloud server or database. Ambient peer discovery, `<200ms` preflight coherence checks, file-ownership locks, linked Git worktrees, and signed Git refs keep parallel agents coordinated without merge collisions ([Local Metaswarm Handbook](docs/handbooks/LOCAL_METASWARM_HANDBOOK.md) · [Multi-User Admin Handbook](docs/handbooks/MULTI_USER_METASWARM_ADMIN_HANDBOOK.md)).
 - **Cryptographic PR Verification (`Verified by SwarmCNS`) & Cross-Model Review:** End "fake done" and rubber-stamped AI pull requests. Every completed task carries a tamper-evident SHA-256 test receipt bound to the exact files edited, optional `Writer != Auditor` cross-model review so a model never grades its own code, blind holdout checks, and a 5-line GitHub Action that blocks unverified or scope-creeping PRs before merge ([PR Proof & Trust Handbook](docs/handbooks/PR_PROOF_PACKETS_AND_TRUST_HANDBOOK.md) · [Cross-Model Verification Handbook](docs/handbooks/CROSS_MODEL_VERIFICATION_AND_SKEPTIC_HANDBOOK.md)).
 - **Time-Travel Rewind, Negative Memory & Causal Decision Rollback:** Recover cleanly when an agent gets stuck or an architectural choice turns out wrong. `cns rewind` rolls back failed attempts while saving structured "Negative Memory" so the next agent does not repeat the same mistake, and Causal Decision Rollback unwinds dependent work safely without overwriting human commits ([Worktree & `cns rewind` Handbook](docs/handbooks/WORKTREE_AND_REWIND_HANDBOOK.md) · [Autonomous Lifecycle Handbook](docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md)).
@@ -101,7 +102,7 @@ Requires **Git** and **Python 3.10+** (`PyYAML`) on macOS or Linux.
 # 1. Install the SwarmCNS CLI & MCP server from PyPI
 pip install swarmcns
 
-# 2. Initialize your Git repo (safe reversible setup; defaults to --profile light, or pass --profile full)
+# 2. Thin-Repo init (<80 lines, zero vendored Python; add --vendor for air-gapped repos)
 cns init --repo .
 
 # 3. Create an epic, then create, claim, verify with real tests, and release a work card
@@ -111,7 +112,11 @@ cns claim S1-01 --agent agent-1 --epic specs/EPIC_001_APP --owns-paths src/auth.
 cns verify S1-01 --epic specs/EPIC_001_APP -- pytest -q
 cns release S1-01 --agent agent-1 --status done --note "Verified tests" --epic specs/EPIC_001_APP
 
-# 4. Open the live local Dashboard (loopback 127.0.0.1 only)
+# 4. On a second laptop: consent-first, zero-diff join (automatic refs/cns/* sync + fork read-only fallback)
+cns join
+cns board tail
+
+# 5. Open the live local Dashboard (loopback 127.0.0.1 only)
 cns ui
 ```
 
@@ -146,20 +151,23 @@ Or paste the **[Get Started Prompt](instructions/GET_STARTED_PROMPT.md)** into a
 
 | Capability | What SwarmCNS Gives You | Deep Dive |
 | :--- | :--- | :--- |
-| **Formally Verified & Stress-Tested** | **85 Lean 4 proof modules** (`922` theorems, `0 sorry`), **14 TLA+ concurrency models** (`29` configs), `<1s` static safety ratchets, built-in `$0` Digital-Twin Sim-Lab (`cns sim-lab`), and 20–50 agent scale tests with zero lost claims or corrupt state. | [docs/VERIFICATION.md](docs/VERIFICATION.md) · [Formal Verification Handbook](docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
+| **Formally Verified & Stress-Tested** | **87 Lean 4 proof modules** (`759` public / `939` total theorems, `0 sorry`, `0 axiom`), **14 TLA+ concurrency models** (`28` configs), `<1s` static safety ratchets, built-in `$0` Digital-Twin Sim-Lab (`cns sim-lab`), and 20–50 agent scale tests with zero lost claims or corrupt state. | [docs/VERIFICATION.md](docs/VERIFICATION.md) · [Formal Verification Handbook](docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
 | **Native MCP & ACP Server** | Zero-dependency `stdio` and local HTTP MCP server exposing **`88` tools across `7` least-privilege profiles** (compact `20`-tool default, plus scoped `14`-tool cloud worker profile), `16` IDE/client presets, agent framework recipes, and native `cns acp serve`. | [Chief of Staff MCP Handbook](docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [MCP Profiles](docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
 | **Official IDE Plugins & Safe Upgrades** | Non-conflicting install across **10 IDE ecosystems** with native `/cns*` slash commands, on-demand skills (`0` always-on context bloat), and `<5s` non-destructive `--upgrade`. | [docs/INSTALLATION.md](docs/INSTALLATION.md) · [IDE Plugins Handbook](docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **Local GraphRAG Recall & Fast Search** | Local `0o600` SQLite FTS5 + 2-hop graph recall (`cns recall`) and instant card search (`cns find`) with strict privacy partitioning between public and private workspaces. | [Knowledge Factory Handbook](docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [Recall Handbook](docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
-| **Composable Modules, Blueprints & Storage Backends** | Zero-dependency core (`PyYAML` + Python stdlib), pluggable Git/SQLite/plugin storage backends, `8` opt-in domain modules (Autopilot, Theory, Lean 4, Experiments, Releases, CRM/Ops, GitHub, Trackers), reusable YAML blueprints, and **48 Operational Handbooks**. | [Platform Map](docs/PLATFORM_ARCHITECTURE_MAP.md) · [48 Handbooks](docs/handbooks/README.md) |
+| **Composable Modules, Blueprints & Storage Backends** | Zero-dependency core (`PyYAML` + Python stdlib), pluggable Git/SQLite/plugin storage backends, `8` opt-in domain modules (Autopilot, Theory, Lean 4, Experiments, Releases, CRM/Ops, GitHub, Trackers), reusable YAML blueprints, and **49 Operational Handbooks**. | [Platform Map](docs/PLATFORM_ARCHITECTURE_MAP.md) · [49 Handbooks](docs/handbooks/README.md) |
 
 ---
 
-## What's New in `v2.7.6`
+## What's New in `v2.8.0`
 
-- **Automatic One-Time Historical Hebbian Backfill & `cns recall --backfill-hebbian`:** Upgrading existing repositories now automatically seeds verified structural citation trails (`decisions`, `spec`, `depends_on`, `supports`, `governs`, `supersedes`) for all previously completed (`status: done`) epics on your next index or Dashboard refresh — dated to each card's real completion timestamp so older work decays naturally on the 90-day half-life while recent epics glow hotter, with strict `PRIV-06` / multi-scope isolation and zero double-counting ([Recall Handbook](docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#276--2026-12-25`](CHANGELOG.md#276--2026-12-25)).
-- **Quick Start Fix & `cns new` Stage Auto-Inference:** Fixed the 60-second Quick Start to create the epic (`cns init-epic`) before creating its first card and pass `--stage S1` explicitly, and updated `cns new` to auto-infer `--stage` from dash-prefixed card IDs (e.g., `S1-01` → `S1`).
+- **Thin-Repo Default (`<80` Lines, Zero Vendored Python):** `cns init` now writes just four Apache-2.0 / user-owned declarative files (`cns/cns_repo_config.yaml`, consent-first `AGENTS.md` marker block, minimal `.gitignore`, and `specs/CNS_HOME.md`) with full access to all 8 modules, Dashboard, GraphRAG, and MCP from your installed `swarmcns` CLI — keeping `--vendor` opt-in for air-gapped or vendored repos ([Thin-Repo & Swarm Join Handbook](docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](CHANGELOG.md#280--2026-12-25)).
+- **Automatic Cross-Machine `refs/cns/*` Sync & Fork Read-Only Fallback:** Thin Repos enable cross-machine sync across canonical `refs/cns/*` namespaces with batched lease checks, cross-card file-ownership collision refusal, 60-second clock-skew grace, fail-closed privacy filtering, and graceful read-only visibility on push-denied forks ([Thin-Repo & Swarm Join Handbook](docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](CHANGELOG.md#280--2026-12-25)).
+- **Consent-First Zero-Diff `cns join` & `cns board tail`:** Run `cns join` on a fresh clone to inspect active teammates, locked files, ready cards, and recent fenced messages with zero tracked-file diff — publishing your presence only with explicit consent ([Thin-Repo & Swarm Join Handbook](docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](CHANGELOG.md#280--2026-12-25)).
 
 ### Recent Releases
+
+- **Automatic One-Time Historical Hebbian Backfill & `cns recall --backfill-hebbian` (`v2.7.6`):** Upgrading existing repositories automatically seeds verified structural citation trails for previously completed epics — dated to each card's real completion timestamp with strict `PRIV-06` / multi-scope isolation — plus Quick Start epic bootstrapping and `cns new` stage auto-inference ([Recall Handbook](docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#276--2026-12-25`](CHANGELOG.md#276--2026-12-25)).
 
 - **Direct Hebbian Citation Reinforcement on `cns release --status done` & Opt-In `cns claim --recall` (`v2.7.5`):** Completing a card directly strengthens its verified structural citations without requiring a prior 15-minute `cns recall` exposure (excluding `owns_paths` noise with strict `PRIV-06` scope isolation and anti-echo-chamber bounds), plus opt-in Related Memory surfacing via `cns claim --recall` (`recall.on_claim: true` or MCP `cns_claim(recall=True)`) ([Recall Handbook](docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#275--2026-12-25`](CHANGELOG.md#275--2026-12-25)).
 
@@ -194,6 +202,7 @@ Or paste the **[Get Started Prompt](instructions/GET_STARTED_PROMPT.md)** into a
 
 | Command | Purpose |
 | :--- | :--- |
+| `cns join` / `cns board tail` | Consent-first zero-diff join on a new clone and pull latest remote board messages |
 | `cns ready --epic specs/EPIC_001_APP` | List work cards whose dependencies are all satisfied |
 | `cns claim S1-01 --agent a1 --epic specs/EPIC_001_APP --owns-paths src/a.py` | Atomically lock a card and declare owned file paths |
 | `cns verify S1-01 --epic specs/EPIC_001_APP -- pytest -q` | Record a SHA-256 tamper-evident verification receipt |
@@ -202,7 +211,9 @@ Or paste the **[Get Started Prompt](instructions/GET_STARTED_PROMPT.md)** into a
 | `cns chain status` / `cns followon list` / `cns doctor` | Inspect background chains, follow-on ledger, or repo health |
 
 ```sh
-# Daily agent loop in 4 commands (or run `cns ui` for the live Dashboard)
+# Join a cloned repo with zero diff, pull latest board messages, then run the daily loop
+cns join
+cns board tail
 cns ready --epic specs/EPIC_001_APP
 cns claim S1-01 --agent agent-1 --epic specs/EPIC_001_APP --owns-paths src/app.py
 cns release S1-01 --agent agent-1 --status done --note "Tests green" --epic specs/EPIC_001_APP
@@ -231,7 +242,7 @@ See every subcommand, Metaswarm board operation, sandbox check, and MCP server f
 
 SwarmCNS grew out of writing roughly **15 million lines of agentic code** across Cursor, Claude Code, Codex, and Antigravity — then using SwarmCNS itself to coordinate multi-IDE Metaswarms on its own codebase. Created and maintained by **Nova Spivack**, SwarmCNS has been built collaboratively across:
 
-1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.7.6`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
+1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.8.0`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
 2. **Claude Code** — Cross-IDE co-development, optional Theory & Reasoning module contributions, and multi-session testing.
 3. **Codex** — Cross-IDE coordination testing, CLI refinement, and code reviews.
 4. **Grok Build (formerly Cursor)** — Cross-IDE coordination testing, workspace integration, and UI iteration.
