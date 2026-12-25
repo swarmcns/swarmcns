@@ -9182,7 +9182,7 @@ def _sanitize_remote_message(
 ) -> dict[str, Any]:
     out = _strip_remote_trust_keys(msg)
     out["remote_ingested"] = True
-    eff_sig = bool(sig_verified or msg.get("verified_sig") is True)
+    eff_sig = bool(sig_verified)
     out["verified_sig"] = eff_sig
     # Never accept spoofed remote sender_type == "human_owner"
     if str(out.get("sender_type") or "").strip().lower() == "human_owner":
