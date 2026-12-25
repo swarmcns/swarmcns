@@ -46,27 +46,100 @@ def resolve_instructions_dir() -> Path:
     )
 
 
-def _blocked_import_paths(argv: Sequence[str], cwd: str | None = None) -> set[str]:
-    """Compute repository and ancestor paths that must be excluded from ``sys.path`` before execution."""
-    def _add_with_ancestors(target_set: set[str], raw_path: str) -> None:
-        cur = os.path.abspath(raw_path)
-        while True:
-            target_set.add(cur)
-            target_set.add(os.path.join(cur, "cns"))
-            target_set.add(os.path.join(cur, "eos"))
-            parent = os.path.dirname(cur)
-            if parent == cur:
-                break
-            cur = parent
+_BLOCKED_REPO_SUBDIRS: tuple[str, ...] = (
+    "",
+    "cns",
+    "eos",
+    "modules",
+    os.path.join("cns", "modules"),
+    os.path.join("eos", "modules"),
+)
 
+
+def _read_linked_worktree_git_roots(anc_dir: str) -> list[str]:
+    """Parse ``<anc_dir>/.git`` linked-worktree pointer (``gitdir:`` + ``commondir``) into extra paths to block."""
+    dot_git = os.path.join(anc_dir, ".git")
+    try:
+        if os.path.islink(dot_git) or not os.path.isfile(dot_git):
+            return []
+        with open(dot_git, encoding="utf-8", errors="replace") as fh:
+            raw = fh.read(4096)
+    except OSError:
+        return []
+    gitdir_raw = ""
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith("gitdir:"):
+            gitdir_raw = stripped[len("gitdir:") :].strip()
+            break
+    if not gitdir_raw:
+        return []
+    gitdir_exp = os.path.expanduser(gitdir_raw)
+    gitdir_abs = os.path.abspath(
+        gitdir_exp if os.path.isabs(gitdir_exp) else os.path.join(anc_dir, gitdir_exp)
+    )
+    roots: list[str] = [gitdir_abs, os.path.realpath(gitdir_abs)]
+    for gd_base in (gitdir_abs, os.path.realpath(gitdir_abs)):
+        commondir_file = os.path.join(gd_base, "commondir")
+        try:
+            if os.path.islink(commondir_file) or not os.path.isfile(commondir_file):
+                continue
+            with open(commondir_file, encoding="utf-8", errors="replace") as cfh:
+                lines = [ln.strip() for ln in cfh.read(4096).splitlines() if ln.strip()]
+        except OSError:
+            lines = []
+        if lines:
+            cd_exp = os.path.expanduser(lines[0])
+            common_abs = os.path.abspath(
+                cd_exp if os.path.isabs(cd_exp) else os.path.join(gd_base, cd_exp)
+            )
+            roots.append(common_abs)
+            roots.append(os.path.realpath(common_abs))
+    return roots
+
+
+def _blocked_import_paths(argv: Sequence[str], cwd: str | None = None) -> set[str]:
+    """Compute repository, worktree common-dir, and ancestor paths excluded from ``sys.path`` before execution."""
+    base_cwd = (
+        os.path.abspath(os.path.expanduser(str(cwd)))
+        if cwd is not None
+        else os.getcwd()
+    )
+    visited_ancs: set[str] = set()
     blocked: set[str] = set()
-    _add_with_ancestors(blocked, cwd if cwd is not None else os.getcwd())
+
+    def _add_with_ancestors(raw_path: str) -> None:
+        if not raw_path or not str(raw_path).strip():
+            return
+        exp = os.path.expanduser(str(raw_path))
+        abs_start = os.path.abspath(exp if os.path.isabs(exp) else os.path.join(base_cwd, exp))
+        queue: list[str] = [abs_start, os.path.realpath(abs_start)]
+        while queue:
+            cur = queue.pop()
+            while cur not in visited_ancs:
+                visited_ancs.add(cur)
+                real_cur = os.path.realpath(cur)
+                if real_cur != cur and real_cur not in visited_ancs:
+                    queue.append(real_cur)
+                for sub in _BLOCKED_REPO_SUBDIRS:
+                    cand = os.path.normpath(os.path.join(cur, sub)) if sub else cur
+                    blocked.add(cand)
+                    blocked.add(os.path.realpath(cand))
+                for extra_root in _read_linked_worktree_git_roots(cur):
+                    if extra_root not in visited_ancs:
+                        queue.append(extra_root)
+                parent = os.path.dirname(cur)
+                if parent == cur:
+                    break
+                cur = parent
+
+    _add_with_ancestors(base_cwd)
     tokens = list(argv)
     for idx, tok in enumerate(tokens):
         if tok == "--repo" and idx + 1 < len(tokens):
-            _add_with_ancestors(blocked, tokens[idx + 1])
+            _add_with_ancestors(tokens[idx + 1])
         elif tok.startswith("--repo="):
-            _add_with_ancestors(blocked, tok.split("=", 1)[1])
+            _add_with_ancestors(tok.split("=", 1)[1])
     return blocked
 
 
@@ -78,15 +151,30 @@ def _prepare_isolated_sys_path(
     cwd: str | None = None,
 ) -> list[str]:
     """Return a clean ``sys.path`` starting with ``framework_dir`` and excluding untrusted repo paths."""
-    blocked = _blocked_import_paths(argv, cwd=cwd)
+    base_cwd = (
+        os.path.abspath(os.path.expanduser(str(cwd)))
+        if cwd is not None
+        else os.getcwd()
+    )
+    blocked = _blocked_import_paths(argv, cwd=base_cwd)
     base = list(sys.path if current_sys_path is None else current_sys_path)
-    fw_str = str(framework_dir.resolve())
+    fw_abs = os.path.abspath(os.path.expanduser(str(framework_dir)))
+    fw_str = os.path.realpath(fw_abs)
     clean: list[str] = []
     for entry in base:
         if entry in ("", "."):
             continue
-        abs_entry = os.path.abspath(entry)
-        if abs_entry in blocked or abs_entry == fw_str:
+        exp_entry = os.path.expanduser(entry)
+        abs_entry = os.path.abspath(
+            exp_entry if os.path.isabs(exp_entry) else os.path.join(base_cwd, exp_entry)
+        )
+        real_entry = os.path.realpath(abs_entry)
+        if (
+            abs_entry in blocked
+            or real_entry in blocked
+            or abs_entry in (fw_abs, fw_str)
+            or real_entry in (fw_abs, fw_str)
+        ):
             continue
         clean.append(entry)
     return [fw_str, *clean]

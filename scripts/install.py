@@ -747,6 +747,78 @@ def _find_active_in_progress_cards(destination: Path) -> list[tuple[str, str, st
     return active
 
 
+def _ast_load_str_constant(rel_path: str, var_name: str) -> str:
+    """Pure-stdlib AST fallback for reading a single-source string constant without PyYAML."""
+    tree = ast.parse((ROOT / rel_path).read_text(encoding="utf-8"))
+    for node in tree.body:
+        val = None
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == var_name for t in node.targets):
+            val = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == var_name:
+            val = node.value
+        if isinstance(val, ast.Constant) and isinstance(val.value, str):
+            return val.value
+    raise RuntimeError(f"Could not extract string constant {var_name} from {rel_path}")
+
+
+def _refresh_vendored_rule_blocks(destination: Path, *, runtime_rel: str = "cns") -> list[str]:
+    """Refresh valid managed ``<!-- cns:start..end -->`` blocks in ``destination`` to the vendored snippet."""
+    import cns_clients  # noqa: PLC0415
+
+    try:
+        from cns_init import CNS_INIT_RULE_BLOCK_BODY_VENDORED as vendored_body  # noqa: PLC0415
+    except ImportError:
+        vendored_body = _ast_load_str_constant("framework/cns_init.py", "CNS_INIT_RULE_BLOCK_BODY_VENDORED")
+
+    block_body = vendored_body.strip("\n")
+    if runtime_rel == "eos":
+        block_body = (
+            block_body
+            .replace("cns/epic.py", "eos/epic.py")
+            .replace("cns/CNS_AGENT_RULES.md", "eos/CNS_AGENT_RULES.md")
+        )
+
+    rule_candidates = (
+        "AGENTS.md",
+        "CLAUDE.md",
+        "GEMINI.md",
+        ".cursor/rules/cns.mdc",
+        ".cursor/rules/eos.mdc",
+        ".clinerules",
+        ".roo/rules/cns.md",
+        ".roo/rules/eos.md",
+        "opencode.md",
+        ".windsurfrules",
+        ".rules",
+        ".goosehints",
+    )
+    dest_res = destination.resolve()
+    refreshed: list[str] = []
+    for rel in rule_candidates:
+        cur = destination
+        has_sym = False
+        for part in Path(rel).parts:
+            cur = cur / part
+            if cur.is_symlink():
+                has_sym = True
+                break
+        if has_sym or not cur.is_file():
+            continue
+        try:
+            if not cur.resolve().is_relative_to(dest_res):
+                continue
+            raw = cur.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if cns_clients.inspect_marker_state(raw) != "valid":
+            continue
+        updated = cns_clients.apply_marker_rule(raw, block_body)
+        if updated != raw:
+            _atomic_copy_bytes(cur, updated.encode("utf-8"))
+            refreshed.append(rel)
+    return refreshed
+
+
 def _is_thin_repo(destination: Path) -> bool:
     """Return True when ``destination`` has a declarative Thin-Repo config without vendored ``epic.py``."""
     has_vendored = (destination / "cns" / "epic.py").is_file() or (destination / "eos" / "epic.py").is_file()
@@ -809,18 +881,19 @@ def install(destination, *, with_starter: bool = False, modules=(), vendor: bool
     if thin_to_vendor and config.is_file():
         cfg_txt = config.read_text(encoding='utf-8')
         cfg_txt = re.sub(
-            r'^(\s*runtime\s*:\s*)[\'"]?(?:cli|thin)[\'"]?(\s*)$',
+            r'^(\s*runtime\s*:\s*)[\'"]?(?:cli|thin)[\'"]?([ \t]*(?:#[^\r\n]*)?)$',
             r'\1vendored\2',
             cfg_txt,
             flags=re.MULTILINE | re.IGNORECASE,
         )
         cfg_txt = re.sub(
-            r'^(\s*tool_path\s*:\s*)[\'"]?(?:cns|swarmcns)[\'"]?(\s*)$',
+            r'^(\s*tool_path\s*:\s*)[\'"]?(?:cns|swarmcns|~/\.cns/bin/cns|~/\.eos/bin/eos)[\'"]?([ \t]*(?:#[^\r\n]*)?)$',
             r'\1cns/epic.py\2',
             cfg_txt,
             flags=re.MULTILINE,
         )
         config.write_text(cfg_txt, encoding='utf-8')
+        _refresh_vendored_rule_blocks(destination, runtime_rel=target.name)
     elif not thin_to_vendor:
         config.write_text(config.read_text().replace('tool_path: framework/epic.py', 'tool_path: cns/epic.py'))
     rules_dest = target / 'CNS_AGENT_RULES.md'

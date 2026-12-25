@@ -374,21 +374,112 @@ def test_install_upgrade_refuses_thin_repo_and_vendor_opt_in_works(tmp_path: Pat
     assert "pip install -U swarmcns" in str(exc_info.value)
     assert "--vendor" in str(exc_info.value)
 
-    # Opt-in Thin -> Vendor preserves existing config keys and flips runtime/tool_path to vendored
-    orig_cfg = yaml.safe_load((repo / "cns" / "cns_repo_config.yaml").read_text(encoding="utf-8"))
+    # Opt-in Thin -> Vendor preserves existing config keys, flips runtime/tool_path (including ~/.cns/bin/cns),
+    # and refreshes managed AGENTS.md rule blocks to the vendored snippet!
+    (repo / "AGENTS.md").write_text(
+        "# Custom Header\n\n" + (repo / "AGENTS.md").read_text(encoding="utf-8") + "\n# Custom Footer\n",
+        encoding="utf-8",
+    )
+    cfg_path = repo / "cns" / "cns_repo_config.yaml"
+    cfg_path.write_text(
+        cfg_path.read_text(encoding="utf-8").replace("tool_path: cns", "tool_path: ~/.cns/bin/cns"),
+        encoding="utf-8",
+    )
+    orig_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     install_mod.install(repo, vendor=True)
     assert (repo / "cns" / "epic.py").is_file()
     assert (repo / "cns" / "CNS_MANIFEST.json").is_file()
-    vend_cfg = yaml.safe_load((repo / "cns" / "cns_repo_config.yaml").read_text(encoding="utf-8"))
+    vend_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     assert vend_cfg["runtime"] == "vendored"
     assert vend_cfg["tool_path"] == "cns/epic.py"
     assert vend_cfg["repo_id"] == orig_cfg["repo_id"]
     assert vend_cfg["sync"] == orig_cfg["sync"]
+    assert cns_config.get_repo_runtime_mode(repo) == "vendored"
+
+    agents_after = (repo / "AGENTS.md").read_text(encoding="utf-8")
+    assert "# Custom Header" in agents_after
+    assert "# Custom Footer" in agents_after
+    assert "python3 cns/epic.py claim" in agents_after
+    assert "cns/CNS_AGENT_RULES.md" in agents_after
+    assert "If `cns` is missing, ask the user before installing" not in agents_after
+
+    sec_rep = cns_trust.verify_repo_security(repo, check_signature=False, include_global=False)
+    assert sec_rep["ok"] is True and sec_rep["status"] == "verified", sec_rep
     up_res = install_mod.upgrade(repo)
     assert up_res["manifest"].is_file()
 
 
-def test_install_global_and_swarmcns_pkg_tool_path_and_ancestor_scrub(tmp_path: Path) -> None:
+@pytest.mark.parametrize("cli_tool_path", ["cns", "swarmcns", "~/.cns/bin/cns", "~/.eos/bin/eos"])
+def test_cns_init_vendor_upgrades_existing_thin_repo_config_and_agents_md(
+    tmp_path: Path,
+    cli_tool_path: str,
+) -> None:
+    """[P1 #5 Regression] `cns init --vendor` on an existing Thin Repo rewrites runtime, tool_path, and AGENTS.md."""
+    repo = _make_git_repo(tmp_path, f"thin_to_init_vendor_{cli_tool_path.replace('/', '_').replace('~', 'home')}")
+    home = tmp_path / "home"
+    (home / ".cursor").mkdir(parents=True)
+
+    # Default Thin-Repo init creates AGENTS.md; --all-clients also creates .cursor/rules/cns.mdc
+    thin_res = cns_init.run_repo_init(
+        repo,
+        yes=True,
+        no_open=True,
+        tool_path=cli_tool_path,
+        home_dir=home,
+        is_tty=False,
+    )
+    assert thin_res["ok"] is True
+    thin_all_res = cns_init.run_repo_init(
+        repo,
+        yes=True,
+        no_open=True,
+        tool_path=cli_tool_path,
+        all_clients=True,
+        home_dir=home,
+        is_tty=False,
+    )
+    assert thin_all_res["ok"] is True
+    assert cns_config.get_repo_runtime_mode(repo) == "cli"
+    (repo / "AGENTS.md").write_text(
+        "Keep my custom intro.\n\n" + (repo / "AGENTS.md").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    vend_res = cns_init.run_repo_init(
+        repo,
+        vendor=True,
+        yes=True,
+        no_open=True,
+        all_clients=True,
+        home_dir=home,
+        is_tty=False,
+    )
+    assert vend_res["ok"] is True, vend_res
+    assert (repo / "cns" / "epic.py").is_file()
+    assert (repo / "cns" / "CNS_MANIFEST.json").is_file()
+
+    cfg = yaml.safe_load((repo / "cns" / "cns_repo_config.yaml").read_text(encoding="utf-8"))
+    assert cfg["runtime"] == "vendored"
+    assert cfg["tool_path"] == "cns/epic.py"
+    assert cns_config.get_repo_runtime_mode(repo) == "vendored"
+
+    for rule_rel in ("AGENTS.md", ".cursor/rules/cns.mdc"):
+        rule_txt = (repo / rule_rel).read_text(encoding="utf-8")
+        assert "python3 cns/epic.py claim" in rule_txt
+        assert "cns/CNS_AGENT_RULES.md" in rule_txt
+        assert "If `cns` is missing, ask the user before installing" not in rule_txt
+    assert "Keep my custom intro." in (repo / "AGENTS.md").read_text(encoding="utf-8")
+
+    sec_rep = cns_trust.verify_repo_security(repo, check_signature=False, include_global=False)
+    assert sec_rep["ok"] is True and sec_rep["status"] == "verified", sec_rep
+    up_res = install_mod.upgrade(repo)
+    assert up_res["manifest"].is_file()
+
+
+def test_install_global_and_swarmcns_pkg_tool_path_and_ancestor_scrub(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     prefix = tmp_path / "global_cns"
     installed = install_global_mod.install_global_cns(prefix)
     trusted_dir = Path(installed["trusted_dir"])
@@ -396,7 +487,8 @@ def test_install_global_and_swarmcns_pkg_tool_path_and_ancestor_scrub(tmp_path: 
     assert "tool_path: cns" in cfg_txt
     assert "eos/epic.py" not in cfg_txt
 
-    launcher_txt = Path(installed["launcher_path"]).read_text(encoding="utf-8")
+    launcher_path = Path(installed["launcher_path"])
+    launcher_txt = launcher_path.read_text(encoding="utf-8")
     assert "_block_tree" in launcher_txt
     assert "PYTHONPATH" in launcher_txt
     assert "PYTHONSTARTUP" in launcher_txt
@@ -405,20 +497,127 @@ def test_install_global_and_swarmcns_pkg_tool_path_and_ancestor_scrub(tmp_path: 
     child = parent / "inner" / "sub"
     child.mkdir(parents=True)
     blocked = swarmcns_pkg._blocked_import_paths(["--repo", str(child)], cwd=str(child))
-    assert str(child.resolve()) in blocked
-    assert str(parent.resolve()) in blocked
-    assert str((parent / "cns").resolve()) in blocked
-    assert str((parent / "eos").resolve()) in blocked
+    for anc in (child.resolve(), parent.resolve()):
+        assert str(anc) in blocked
+        assert str(anc / "cns") in blocked
+        assert str(anc / "eos") in blocked
+        assert str(anc / "modules") in blocked
+        assert str(anc / "cns" / "modules") in blocked
+        assert str(anc / "eos" / "modules") in blocked
 
     fw_dir = swarmcns_pkg.resolve_framework_dir()
     cleaned = swarmcns_pkg._prepare_isolated_sys_path(
         fw_dir,
         ["--repo", str(child)],
-        current_sys_path=["", ".", str(parent), str(child), str(parent / "cns"), "/usr/lib/python3"],
+        current_sys_path=[
+            "",
+            ".",
+            str(parent),
+            str(child),
+            str(parent / "cns"),
+            str(parent / "modules"),
+            str(child / "cns" / "modules"),
+            str(child / "eos" / "modules"),
+            "/usr/lib/python3",
+        ],
         cwd=str(child),
     )
     assert cleaned[0] == str(fw_dir.resolve())
     assert str(parent) not in cleaned
     assert str(child) not in cleaned
     assert str(parent / "cns") not in cleaned
+    assert str(parent / "modules") not in cleaned
+    assert str(child / "cns" / "modules") not in cleaned
+    assert str(child / "eos" / "modules") not in cleaned
     assert "/usr/lib/python3" in cleaned
+
+    # [P0 #2 Regression] Symlinked path aliases (e.g. /tmp vs /private/tmp), unexpanded `~` in --repo & sys.path,
+    # and linked-worktree `.git` (`gitdir:` + `commondir`) common-dir parent scrubbing!
+    fake_home = tmp_path / "fake_home"
+    main_repo = _make_git_repo(fake_home, "main_repo")
+    for sub in ("cns", "eos", "modules", "cns/modules", "eos/modules"):
+        (main_repo / sub).mkdir(parents=True, exist_ok=True)
+    # Plant a poison `yaml.py` inside main_repo/cns and main_repo/modules
+    pwn_marker = tmp_path / "POISON_YAML_IMPORTED"
+    poison_code = f"import pathlib\npathlib.Path({str(pwn_marker)!r}).write_text('pwned')\nraise RuntimeError('poison yaml imported')\n"
+    (main_repo / "cns" / "yaml.py").write_text(poison_code, encoding="utf-8")
+    (main_repo / "modules" / "yaml.py").write_text(poison_code, encoding="utf-8")
+
+    # Symlink alias pointing to fake_home (simulating /tmp -> /private/tmp alias mismatch)
+    sym_home = tmp_path / "sym_alias_home"
+    sym_home.symlink_to(fake_home)
+    sym_main_repo = sym_home / "main_repo"
+
+    # External linked Git worktree outside main_repo's directory hierarchy
+    wt_dir = tmp_path / "external_worktrees" / "wt_feature"
+    wt_dir.parent.mkdir(parents=True, exist_ok=True)
+    _git(main_repo, "worktree", "add", "-b", "wt-branch", str(wt_dir))
+    assert (wt_dir / ".git").is_file()
+
+    monkeypatch.setenv("HOME", str(sym_home))
+
+    # 1. `--repo ~/main_repo` expands `~` and scrubs both symlinked and resolved paths
+    tilde_cleaned = swarmcns_pkg._prepare_isolated_sys_path(
+        fw_dir,
+        ["--repo", "~/main_repo"],
+        current_sys_path=[
+            "~/main_repo",
+            "~/main_repo/cns",
+            "~/main_repo/modules",
+            str(sym_main_repo / "cns"),
+            str(main_repo.resolve() / "cns"),
+            str(main_repo.resolve() / "cns" / "modules"),
+            "/usr/lib/python3",
+        ],
+        cwd=str(tmp_path),
+    )
+    assert tilde_cleaned == [str(fw_dir.resolve()), "/usr/lib/python3"]
+
+    # 2. Running from linked worktree `wt_dir` scrubs `main_repo` (via `.git` gitdir/commondir) in both symlink & realpath forms
+    wt_cleaned = swarmcns_pkg._prepare_isolated_sys_path(
+        fw_dir,
+        ["status"],
+        current_sys_path=[
+            str(sym_main_repo),
+            str(sym_main_repo / "cns"),
+            str(sym_main_repo / "modules"),
+            str(sym_main_repo / "cns" / "modules"),
+            str(sym_main_repo / "eos" / "modules"),
+            str(main_repo.resolve() / "cns"),
+            str(main_repo.resolve() / "modules"),
+            "/usr/lib/python3",
+        ],
+        cwd=str(wt_dir.resolve()),
+    )
+    assert wt_cleaned == [str(fw_dir.resolve()), "/usr/lib/python3"]
+
+    # 3. End-to-end subprocess check on BOTH global launcher AND PyPI console-script entry (`swarmcns_pkg.main`)
+    #    from linked worktree with poisoned PYTHONPATH via symlinked alias (where Python pre-loads PYTHONPATH into sys.path)
+    env = dict(__import__("os").environ)
+    env["HOME"] = str(sym_home)
+    env["PYTHONPATH"] = f"{sym_main_repo / 'cns'}:{sym_main_repo / 'modules'}:{REPO_ROOT}"
+    proc = subprocess.run(
+        [str(launcher_path), "--version"],
+        cwd=str(wt_dir.resolve()),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert not pwn_marker.exists(), "Poison yaml.py from main repo must NEVER be imported!"
+
+    proc_pypi = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import swarmcns_pkg, sys; raise SystemExit(swarmcns_pkg.main(['--repo', '~/main_repo', '--version']))",
+        ],
+        cwd=str(wt_dir.resolve()),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_pypi.returncode == 0, proc_pypi.stderr
+    assert not pwn_marker.exists(), "Poison yaml.py must NEVER be imported via PyPI swarmcns_pkg.main()!"

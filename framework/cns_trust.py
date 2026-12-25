@@ -1217,7 +1217,7 @@ _DECLARATIVE_THIN_SUBDIRS: frozenset[str] = frozenset(
 )
 _DECLARATIVE_THIN_SUFFIXES: frozenset[str] = frozenset({".md", ".yaml", ".yml", ".json"})
 _RUNTIME_CLI_LINE_RE = re.compile(
-    r"^\s*runtime\s*:\s*['\"]?cli['\"]?\s*(?:#.*)?$",
+    r"^\s*runtime\s*:\s*['\"]?(?:cli|thin)['\"]?\s*(?:#.*)?$",
     re.MULTILINE | re.IGNORECASE,
 )
 
@@ -1410,6 +1410,68 @@ def _verify_eos_manifest_and_files(
                 eff_trusted = _resolve_bundled_official_manifest()
         else:
             eff_trusted = None
+
+        # Zero-execution Thin-Repo invariant (checked unconditionally BEFORE manifest parsing):
+        # Under `runtime: cli` (or `thin`), ANY manifest/signature file or executable code file
+        # inside `cns/` or `eos/` fails closed as `critical`, even if a self-consistent
+        # `CNS_MANIFEST.json` was planted alongside `.py` files.
+        is_cli_runtime = _detect_repo_cli_runtime(repo_root, cns_dir)
+        if is_cli_runtime:
+            has_cli_violation = False
+            reported_disallowed: set[str] = set()
+            if manifest_path.is_symlink():
+                has_cli_violation = True
+                critical.append(
+                    f"{manifest_path.relative_to(repo_root).as_posix()} is an unexpected symlink inside {pkg_label}/"
+                )
+            elif manifest_path.is_file():
+                has_cli_violation = True
+                reported_disallowed.add(manifest_path.name)
+                critical.append(
+                    f"Manifest file {pkg_label}/{manifest_path.name} is forbidden in Thin Repo (runtime: cli)"
+                )
+            for disk_file in sorted(cns_dir.rglob("*")):
+                if disk_file.is_symlink():
+                    has_cli_violation = True
+                    sym_msg = f"{disk_file.relative_to(repo_root).as_posix()} is an unexpected symlink inside {pkg_label}/"
+                    if sym_msg not in critical:
+                        critical.append(sym_msg)
+                    continue
+                if not disk_file.is_file():
+                    continue
+                rel_p = disk_file.relative_to(cns_dir).as_posix()
+                if rel_p in _CONFIG_ONLY_DISALLOWED_FILES:
+                    has_cli_violation = True
+                    if rel_p not in reported_disallowed:
+                        reported_disallowed.add(rel_p)
+                        critical.append(
+                            f"Manifest/signature file {pkg_label}/{rel_p} is forbidden in Thin Repo (runtime: cli)"
+                        )
+                    continue
+                if disk_file.suffix.lower() in EXECUTABLE_CODE_SUFFIXES:
+                    has_cli_violation = True
+                    if manifest_path.is_file():
+                        critical.append(
+                            f"Executable code file {pkg_label}/{rel_p} is forbidden in Thin Repo (runtime: cli)"
+                        )
+                    else:
+                        critical.append(
+                            f"Executable code file {pkg_label}/{rel_p} is forbidden in Thin Repo (runtime: cli) "
+                            f"without {pkg_label}/CNS_MANIFEST.json"
+                        )
+                    continue
+                if is_os_junk_filename(disk_file.name):
+                    if os_junk is not None:
+                        junk_rel = f"{pkg_label}/{rel_p}"
+                        if junk_rel not in os_junk:
+                            os_junk.append(junk_rel)
+            if has_cli_violation:
+                if not manifest_path.is_file() and not manifest_path.is_symlink():
+                    warnings.append(
+                        f"{pkg_label}/CNS_MANIFEST.json is missing (cannot verify vendored SwarmCNS file hashes)"
+                    )
+                return (False, "")
+
         if not manifest_path.is_file():
             # Fail-closed against manifest-deletion & Thin-Repo planted-executable attacks:
             # 1. Symlinks anywhere under cns/ or eos/ are unconditionally critical.

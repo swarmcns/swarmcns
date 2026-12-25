@@ -355,9 +355,23 @@ def test_install_and_init_never_copy_dogfood_watch_and_preserve_consumer_watch(
     subprocess.run(["git", "add", "README.md"], cwd=str(dest_init), check=True)
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(dest_init), check=True)
 
-    home_dir = Path(os.environ["HOME"])
+    home_dir = tmp_path / "home_init"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    thin_init_res = cns_init.run_repo_init(
+        dest_init,
+        yes=True,
+        no_open=True,
+        posture="private_may_publish",
+        home_dir=home_dir,
+        is_tty=False,
+    )
+    assert thin_init_res["ok"] is True, thin_init_res
+    assert not (dest_init / "cns" / "upstream_watch.yaml").exists()
+    assert not (dest_init / "eos" / "upstream_watch.yaml").exists()
+
     init_res = cns_init.run_repo_init(
         dest_init,
+        vendor=True,
         yes=True,
         no_open=True,
         posture="private_may_publish",

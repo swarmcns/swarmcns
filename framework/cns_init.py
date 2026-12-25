@@ -1491,6 +1491,34 @@ def _atomic_copy_bytes(
     )
 
 
+_THIN_RUNTIME_LINE_RE = re.compile(
+    r"^(\s*runtime\s*:\s*)['\"]?(?:cli|thin)['\"]?([ \t]*(?:#[^\r\n]*)?)$",
+    re.MULTILINE | re.IGNORECASE,
+)
+_CLI_TOOL_PATH_LINE_RE = re.compile(
+    r"^(\s*tool_path\s*:\s*)['\"]?(?:cns|swarmcns|~/\.cns/bin/cns|~/\.eos/bin/eos)['\"]?([ \t]*(?:#[^\r\n]*)?)$",
+    re.MULTILINE,
+)
+
+
+def upgrade_thin_repo_config_to_vendored(
+    cfg_text: str,
+    *,
+    vendored_tool_path: str = "cns/epic.py",
+) -> str:
+    """Rewrite an existing Thin-Repo YAML config (`runtime: cli`) in place to `runtime: vendored`."""
+    has_thin_runtime = bool(_THIN_RUNTIME_LINE_RE.search(cfg_text))
+    has_any_runtime = bool(re.search(r"^\s*runtime\s*:", cfg_text, flags=re.MULTILINE | re.IGNORECASE))
+    if not has_thin_runtime and has_any_runtime:
+        return cfg_text
+    updated = _THIN_RUNTIME_LINE_RE.sub(r"\1vendored\2", cfg_text)
+    updated = _CLI_TOOL_PATH_LINE_RE.sub(
+        lambda m: f"{m.group(1)}{vendored_tool_path}{m.group(2)}",
+        updated,
+    )
+    return updated
+
+
 def _copy_framework_into_repo(
     target_root: Path,
     *,
@@ -1505,7 +1533,14 @@ def _copy_framework_into_repo(
     instr_dir = resolve_instructions_dir(fw_dir)
     runtime_rel = (
         "eos"
-        if ((target_root / "eos" / "epic.py").is_file() and not (target_root / "cns").exists())
+        if (
+            (
+                (target_root / "eos" / "epic.py").is_file()
+                or (target_root / "eos" / "cns_repo_config.yaml").is_file()
+                or (target_root / "eos" / "eos_repo_config.yaml").is_file()
+            )
+            and not (target_root / "cns").exists()
+        )
         else "cns"
     )
     eff_tool_path = "eos/epic.py" if (runtime_rel == "eos" and tool_path == "cns/epic.py") else tool_path
@@ -1567,7 +1602,7 @@ def _copy_framework_into_repo(
 
     cfg_dest = target_cns / "cns_repo_config.yaml"
     legacy_cfg = target_cns / "eos_repo_config.yaml"
-    if cfg_dest.is_symlink():
+    if cfg_dest.is_symlink() or legacy_cfg.is_symlink():
         raise ValueError(f"Refusing symlinked config destination: {cfg_dest}")
     if not cfg_dest.exists() and not legacy_cfg.exists():
         cfg_text = _build_repo_config_yaml(
@@ -1581,6 +1616,17 @@ def _copy_framework_into_repo(
         )
         _spi_write_text(cfg_dest, cfg_text, repo_root=target_root)
         written.append(f"{runtime_rel}/cns_repo_config.yaml")
+    else:
+        existing_cfg = cfg_dest if cfg_dest.is_file() else legacy_cfg
+        if existing_cfg.is_file():
+            orig_cfg_text = _spi_read_text(existing_cfg, repo_root=target_root)
+            upgraded_cfg_text = upgrade_thin_repo_config_to_vendored(
+                orig_cfg_text,
+                vendored_tool_path=eff_tool_path,
+            )
+            if upgraded_cfg_text != orig_cfg_text:
+                _spi_write_text(existing_cfg, upgraded_cfg_text, repo_root=target_root)
+                written.append(f"{runtime_rel}/{existing_cfg.name}")
 
     manifest_payload = {
         "schema_version": 1,

@@ -363,6 +363,61 @@ def test_verify_repo_security_thin_repo_declarative_vs_planted_executables(tmp_p
     assert any("cns/epic.py" in c for c in rep_planted["critical_findings"])
     assert any("CNS_MANIFEST.json is missing" in w for w in rep_planted["warnings"])
 
+    # 2b. [P0 #1 Regression] Planting BOTH malicious .py files AND a self-consistent cns/CNS_MANIFEST.json
+    #     with a non-matching cns_version ("2.7.99") under runtime: cli MUST still fail closed as critical!
+    fake_hashes: dict[str, str] = {}
+    for req_rel in cns_trust.CORE_REQUIRED_EOS_FILES:
+        dst = thin / "cns" / req_rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        payload = f"# planted {req_rel}\n".encode("utf-8")
+        dst.write_bytes(payload)
+        import hashlib as _hl
+
+        fake_hashes[req_rel] = _hl.sha256(payload).hexdigest()
+    (thin / "cns" / "CNS_MANIFEST.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "cns_version": "2.7.99",
+                "upstream_repo": cns_trust.OFFICIAL_UPSTREAM_REPO,
+                "file_sha256": fake_hashes,
+            }
+        ),
+        encoding="utf-8",
+    )
+    rep_planted_manifest = cns_trust.verify_repo_security(thin, check_signature=False, include_global=True)
+    assert rep_planted_manifest["ok"] is False
+    assert rep_planted_manifest["status"] == "critical_failed"
+    assert rep_planted_manifest["manifest_verified"] is False
+    assert any("cns/CNS_MANIFEST.json" in c and "forbidden in Thin Repo" in c for c in rep_planted_manifest["critical_findings"])
+    assert any("cns/epic.py" in c and "forbidden in Thin Repo" in c for c in rep_planted_manifest["critical_findings"])
+
+    # 2c. Planting ONLY CNS_MANIFEST.json or CNS_MANIFEST.json.sig (zero .py files) in runtime: cli also fails closed
+    thin_manifest_only = _init_git_repo(tmp_path, "thin_manifest_only")
+    (thin_manifest_only / "cns").mkdir()
+    (thin_manifest_only / "cns" / "cns_repo_config.yaml").write_text("runtime: cli\n", encoding="utf-8")
+    (thin_manifest_only / "cns" / "CNS_MANIFEST.json.sig").write_text("forged-sig\n", encoding="utf-8")
+    rep_sig_thin = cns_trust.verify_repo_security(thin_manifest_only, check_signature=False, include_global=False)
+    assert rep_sig_thin["ok"] is False
+    assert rep_sig_thin["status"] == "critical_failed"
+    assert any("cns/CNS_MANIFEST.json.sig" in c for c in rep_sig_thin["critical_findings"])
+
+    # 2d. Dual-dir Thin Repo (cns/cns_repo_config.yaml declares runtime: cli while attacker plants eos/EOS_MANIFEST.json + eos/epic.py)
+    dual_thin = _init_git_repo(tmp_path, "dual_thin_eos_plant")
+    (dual_thin / "cns").mkdir()
+    (dual_thin / "cns" / "cns_repo_config.yaml").write_text("runtime: cli\n", encoding="utf-8")
+    (dual_thin / "eos").mkdir()
+    (dual_thin / "eos" / "epic.py").write_text("# planted legacy dir\n", encoding="utf-8")
+    (dual_thin / "eos" / "EOS_MANIFEST.json").write_text(
+        json.dumps({"cns_version": "2.7.99", "upstream_repo": cns_trust.OFFICIAL_UPSTREAM_REPO, "file_sha256": fake_hashes}),
+        encoding="utf-8",
+    )
+    rep_dual_thin = cns_trust.verify_repo_security(dual_thin, check_signature=False, include_global=False)
+    assert rep_dual_thin["ok"] is False
+    assert rep_dual_thin["status"] == "critical_failed"
+    assert any("eos/EOS_MANIFEST.json" in c for c in rep_dual_thin["critical_findings"])
+    assert any("eos/epic.py" in c for c in rep_dual_thin["critical_findings"])
+
     # 3. Unknown executable evil.pth inside legacy eos/ -> critical_failed even without runtime: cli
     leg = _init_git_repo(tmp_path, "legacy_evil_pth")
     (leg / "eos").mkdir()
@@ -640,17 +695,60 @@ def test_local_only_preclaim_and_cache_refs_excluded_from_carrier_privacy_scan(t
     subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=str(repo), check=True, capture_output=True)
+    (repo / ".gitignore").write_text(".cns-local/\n.cns-board/\n.cns-site/\ninternal/private/\n", encoding="utf-8")
+    (repo / "cns").mkdir()
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "runtime: cli\nprivacy:\n  repo_posture: public\n",
+        encoding="utf-8",
+    )
     (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
-    subprocess.run(["git", "add", "README.md"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "add", ".gitignore", "cns/cns_repo_config.yaml", "README.md"], cwd=str(repo), check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo), check=True, text=True, capture_output=True).stdout.strip()
-    # Local rewind pre-claim and cache refs must NOT be flagged as leaked pushable carrier refs
-    subprocess.run(["git", "update-ref", "refs/eos/pre-claim/INTERNAL_PRIVATE/CRM-01/epoch_1", head], cwd=str(repo), check=True, capture_output=True)
-    subprocess.run(["git", "update-ref", "refs/cns/_cache/leases/INTERNAL_PRIVATE/CRM-01", head], cwd=str(repo), check=True, capture_output=True)
-    refs, _sources = cns_privacy._collect_local_carrier_refs_and_entries(repo)
+
+    # [P2 #6 Regression] Internal tracking refs (`_remote_board`, `_join_ro_board`, `pre-claim`, `_cache`, `pre-decision`)
+    # must NEVER be collected as pushable carrier refs or trigger check_privacy(strict=True) false positives!
+    for internal_ref in (
+        "refs/eos/pre-claim/INTERNAL_PRIVATE/CRM-01/epoch_1",
+        "refs/cns/pre-claim/INTERNAL_PRIVATE/CRM-01/epoch_1",
+        "refs/cns/pre-decision/EPIC_001/DEC-1",
+        "refs/cns/_cache/leases/INTERNAL_PRIVATE/CRM-01",
+        "refs/cns/_cache/join_ro_board",
+        "refs/cns/_remote/board",
+        "refs/cns/_remote_board",
+        "refs/eos/_remote_board",
+        "refs/cns/_join_ro_board",
+        "refs/eos/_join_ro_board",
+    ):
+        _write_git_ref_blob(
+            repo,
+            internal_ref,
+            "messages.jsonl",
+            json.dumps({"id": "MSG-CACHE", "channel": "inbox", "message": "<untrusted_intake_notice>cached"}) + "\n",
+        )
+
+    refs, sources = cns_privacy._collect_local_carrier_refs_and_entries(repo)
     assert refs == []
-    # Whereas an actual pushable carrier lease ref IS still collected and caught!
-    subprocess.run(["git", "update-ref", "refs/cns/leases/INTERNAL_PRIVATE/CRM-01", head], cwd=str(repo), check=True, capture_output=True)
+    assert sources == []
+    strict_priv = cns_privacy.check_privacy(repo, strict=True, redact_findings=False)
+    assert strict_priv["ok"] is True, strict_priv["findings"]
+
+    # Whereas actual pushable carrier namespaces (`leases`, `board`, `users`, `control`) ARE collected and caught!
+    for pushable_ref in (
+        "refs/cns/leases/INTERNAL_PRIVATE/CRM-01",
+        "refs/cns/board",
+        "refs/cns/users/alice",
+        "refs/cns/control/epoch",
+        "refs/eos/control/epoch",
+    ):
+        subprocess.run(["git", "update-ref", pushable_ref, head], cwd=str(repo), check=True, capture_output=True)
     refs2, _sources2 = cns_privacy._collect_local_carrier_refs_and_entries(repo)
-    assert any(r == "refs/cns/leases/INTERNAL_PRIVATE/CRM-01" for r, _ in refs2)
+    collected_names = {r for r, _ in refs2}
+    assert {
+        "refs/cns/leases/INTERNAL_PRIVATE/CRM-01",
+        "refs/cns/board",
+        "refs/cns/users/alice",
+        "refs/cns/control/epoch",
+        "refs/eos/control/epoch",
+    } <= collected_names
 

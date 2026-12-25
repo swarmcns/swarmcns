@@ -4079,14 +4079,36 @@ _CARRIER_JSON_BLOB_RE = re.compile(
     re.IGNORECASE,
 )
 _CARRIER_REF_PREFIXES: tuple[str, ...] = ("refs/cns/", "refs/eos/")
+_PUSHABLE_CARRIER_REF_NAMESPACES: tuple[str, ...] = (
+    "refs/cns/leases",
+    "refs/cns/board",
+    "refs/cns/users",
+    "refs/cns/control",
+    "refs/eos/leases",
+    "refs/eos/board",
+    "refs/eos/users",
+    "refs/eos/control",
+)
 _LOCAL_ONLY_CNS_REF_PREFIXES: tuple[str, ...] = (
     "refs/cns/pre-claim/",
     "refs/eos/pre-claim/",
+    "refs/cns/pre-decision/",
+    "refs/eos/pre-decision/",
     "refs/cns/_cache/",
-    "refs/cns/_remote/",
+    "refs/cns/_remote",
+    "refs/cns/_join_ro",
     "refs/eos/_cache/",
-    "refs/eos/_remote/",
+    "refs/eos/_remote",
+    "refs/eos/_join_ro",
 )
+
+
+def _is_pushable_carrier_ref(ref_name: str) -> bool:
+    """Return True iff ``ref_name`` lives in a pushable SwarmCNS/EOS carrier ref namespace."""
+    return any(
+        ref_name == ns or ref_name.startswith(ns + "/")
+        for ns in _PUSHABLE_CARRIER_REF_NAMESPACES
+    )
 _SENSITIVE_CARRIER_REF_RE = re.compile(
     r"(?:^|/|-|_)(?:crm|private|founder-private|confidential|secret|internal|nda)(?:$|/|-|_)",
     re.IGNORECASE,
@@ -4627,12 +4649,12 @@ def _has_local_cns_or_eos_refs_fast(root: Path) -> bool:
 def _collect_local_carrier_refs_and_entries(
     root: Path,
 ) -> tuple[list[tuple[str, str]], list[tuple[str, list[tuple[str, str]]]]]:
-    """Return ``(refs_with_oids, [(source_label, [(blob_sha, tree_rel_path)])])`` for ``refs/cns/*`` & ``refs/eos/*``."""
+    """Return ``(refs_with_oids, [(source_label, [(blob_sha, tree_rel_path)])])`` for pushable carrier refs."""
     if not _has_local_cns_or_eos_refs_fast(root):
         return [], []
     proc = _run_git(
         root,
-        ["for-each-ref", "--format=%(refname) %(objectname)", "refs/cns", "refs/eos"],
+        ["for-each-ref", "--format=%(refname) %(objectname)", *_PUSHABLE_CARRIER_REF_NAMESPACES],
         timeout=15,
     )
     if proc.returncode != 0 or not proc.stdout.strip():
@@ -4644,7 +4666,7 @@ def _collect_local_carrier_refs_and_entries(
         if len(parts) != 2:
             continue
         ref_name, oid = parts
-        if ref_name.startswith(_LOCAL_ONLY_CNS_REF_PREFIXES):
+        if not _is_pushable_carrier_ref(ref_name) or ref_name.startswith(_LOCAL_ONLY_CNS_REF_PREFIXES):
             continue
         refs.append((ref_name, oid))
         ls_proc = _run_git(root, ["ls-tree", "-r", "-z", oid], timeout=15)
