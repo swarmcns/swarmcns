@@ -1,6 +1,6 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: fab2d7c76a018acd589b182b9d5a5a4f7338e8dde743f59a43becb426c5cf257 -->
-# SwarmCNS™ クイックスタート（2分で完了 — `v2.7.6`）
+<!-- cns-i18n-source-sha256: 032100cb971679d0ba1c6a4b632144978ae2cfe88e66ea7ca948e16ad361069d -->
+# SwarmCNS™ クイックスタート（2分で完了 — `v2.8.0`）
 
 > [!TIP]
 > **🌐 フロントドア言語（8 言語）：** 🇺🇸 [English](../../QUICKSTART.md) · 🇨🇳 [简体中文](QUICKSTART.zh-CN.md) · 🇯🇵 **日本語** · 🇰🇷 [한국어](QUICKSTART.ko.md) · 🇪🇸 [Español](QUICKSTART.es.md) · 🇧🇷 [Português](QUICKSTART.pt-BR.md) · 🇩🇪 [Deutsch](QUICKSTART.de.md) · 🇫🇷 [Français](QUICKSTART.fr.md)
@@ -10,7 +10,7 @@
 > **SwarmCNS（CNS）は AI エージェント・スウォームのための中枢神経系 — エージェント版 CMS のような存在です。**
 > **どの IDE やチャットでも *「card this in your CNS」* と伝えるか、`cns` / `scns` / `swarmcns` を実行してください（`cns ui` でライブダッシュボードを起動）。**
 
-**すでにお使いの AI コーディングエージェントを 2 分以内に超強化 — クラウドサーバー不要、データベース不要、必須 API キーもゼロです。** お使いのコーディングモデルと IDE が**頭脳**であり、**SwarmCNS（CNS）**（`pip install swarmcns`、CLI：`cns` / `scns` / `swarmcns`）はリポジトリ内のプレーンな Git ファイルでそれらを結び、チャット・IDE・マシンをまたいで孤立していたエージェントに共有メモリ、`$0` ローカル反射神経、衝突防止型の協調、そして安全ホメオスタシスをもたらします。**デフォルトは軽量コア — `cns init --profile light` または `full` から始め、クロスモデル検証（`Writer != Auditor`）、ペルソナ、チーム、コンポーザブルワークフロー、パネル、ゲート、モデルルーティングは必要時にのみオプトインしてください。** このガイドは、同梱ショーケースを試す初めての方から、SwarmCNS の各種ワークフローを構築するエンジニアまでを対象としています（`v2.7.6` のリリースノートは [CHANGELOG.md](../../CHANGELOG.md#276--2026-12-25) をご覧ください）。
+**すでにお使いの AI コーディングエージェントを 2 分以内に超強化 — クラウドサーバー不要、データベース不要、必須 API キーもゼロです。** お使いのコーディングモデルと IDE が**頭脳**であり、**SwarmCNS（CNS）**（`pip install swarmcns`、CLI：`cns` / `scns` / `swarmcns`）はリポジトリ内のプレーンな Git ファイルでそれらを結び、チャット・IDE・マシンをまたいで孤立していたエージェントに共有メモリ、`$0` ローカル反射神経、衝突防止型の協調、そして安全ホメオスタシスをもたらします。**デフォルトで Thin Repo（`<80` 行、ベンダー Python ゼロ）— `cns init` から始め（エアギャップ環境では `--vendor` を追加）、2 台目のノート PC からは同意優先・ゼロ差分の `cns join` で参加。クロスモデル検証（`Writer != Auditor`）、ペルソナ、チーム、コンポーザブルワークフロー、パネル、ゲート、モデルルーティングは必要時にのみオプトインしてください。** このガイドは、同梱ショーケースを試す初めての方から、SwarmCNS の各種ワークフローを構築するエンジニアまでを対象としています（`v2.8.0` のリリースノートは [CHANGELOG.md](../../CHANGELOG.md#280--2026-12-25)、詳細は [Thin-Repo ＆ スウォーム参加ハンドブック](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) をご覧ください）。
 
 > **前提条件：** プロジェクトが **Git リポジトリ**（`git init`）であり、macOS または Linux 上で **Python 3.10+** と `PyYAML` が動作している必要があります。
 >
@@ -59,8 +59,9 @@ Set up this repo to use SwarmCNS by reading and following https://raw.githubuser
 
 | インストールコマンド | インストール内容 | 最適な用途 |
 | :--- | :--- | :--- |
-| プレーンインストール（`--destination <repo>`） | 完全な SwarmCNS ランタイム、ルール、テンプレート、ブループリント、ダッシュボード（サンプルカードなし） | 既存リポジトリ、または実際のエピックをすぐ作成するチーム |
-| 10 秒 `cns init`（`uvx swarmcns init [--profile light\|full]`） | 安全な読み取り専用リポジトリ X-Ray（`--scan-todos` オプトイン、多言語プロファイラヒント）、`--profile light`（最小コア；可逆 `cns upgrade-profile`）または `--profile full`、Gemini CLI を含む 13 クライアント対応の可逆 `<!-- cns:start -->` マーカー、厳格な `[y/N]` オプトインのバックグラウンドサービス同意、`--trial`、`--uninstall` | PyPI / `uvx` からの最速ゼロ設定オンボーディング |
+| Thin-Repo `cns init`（デフォルト、`<80` 行） | Apache-2.0 / ユーザー所有の宣言的ファイル 4 個（`cns/cns_repo_config.yaml`、同意優先の `AGENTS.md` マーカーブロック、最小 `.gitignore`、`specs/CNS_HOME.md`）、`.py` ファイルゼロ、自動 `refs/cns/*` 同期＋フォーク読み取り専用フォールバック（`--no-auto-sync` で無効化、`--with-starter` でサンプル追加） | あらゆる Git リポジトリへの推奨デフォルト。全 SwarmCNS 機能は導入済み `swarmcns` CLI から実行 |
+| ベンダー / エアギャップ導入（`--vendor` または `scripts/install.py`） | リポジトリ内に完全な SwarmCNS ランタイム（`cns/*.py`）、ルール、テンプレート、ブループリント、ダッシュボードを配置（外部 CLI 不要） | エアギャップ環境やリポジトリ内 Python スナップショット固定向け |
+| 10 秒 `cns init`（`uvx swarmcns init [--profile light\|full]`） | 安全な読み取り専用リポジトリ X-Ray（`--scan-todos` オプトイン、多言語プロファイラヒント）、`--profile light`（最小コア；可逆 `cns upgrade-profile`）または `--profile full`、既存クライアントのみへの可逆 `<!-- cns:start -->` マーカー（`--all-clients` で全 13 クライアント）、厳格な `[y/N]` オプトインのバックグラウンドサービス同意、`--trial`、`--uninstall` | PyPI / `uvx` からの最速ゼロ設定オンボーディング |
 | スターターインストール（`--with-starter`） | 完全な SwarmCNS ランタイム + 4 枚のサンプル導入エピック（`specs/EPIC_000_CNS`）およびスターター `specs/CNS_HOME.md` | 初回の探索や新規のサンドボックスリポジトリ |
 | ドメインモジュール（`--with-module <name>`） | 複数指定可能なオプトインモジュール：`autopilot`、`experiments`、`github_bridge`、`lean`、`ops`、`releases`、`theory`、`trackers` | 特化型の Autopilot ディスパッチ、研究、GitHub Issues/PR 同期、Jira/Linear/Trello/Notion/CRM/Sentry/CI ワーキングセット、証明、リリース、運用ワークフロー |
 | グローバルトラスト CLI（`scripts/install_global.py`） | 読み取り専用 `~/.cns/trusted/` + `~/.cns/bin/cns` ランチャー | マルチリポジトリ・ポートフォリオモードおよび外部リポジトリのゼロトラスト検証 |
@@ -68,14 +69,24 @@ Set up this repo to use SwarmCNS by reading and following https://raw.githubuser
 | IDE プラグインバンドル（`scripts/install_plugin.py`） | Antigravity プラグイン（`~/.gemini/config/plugins/cns/`）または Claude/Cursor/Codex/OpenCode/Cline/Roo/Zed/Goose/Amp スニペット（`--target all --upgrade` で導入済み IDE を一括更新） | 1 コマンド MCP（`cos` `83` ツール / `core` `20` ツール）、`17` 個のネイティブ `/cns*` スラッシュコマンド（`/cns-autopilot`、`/cns-panel`、`/cns-flow`、`/cns-govern` を追加）＋ `18` 個のスキル＆軽量ポインタルール |
 
 ```sh
-# uvx を使った 10 秒オンボーディング（まず --dry-run で読み取り専用 X-Ray をプレビュー；最小コアは --profile light）
-uvx swarmcns init --dry-run
-uvx swarmcns init --profile light
+# 1. デフォルトの Thin-Repo 初期化（<80 行、ベンダー Python ゼロ、自動 refs/cns/* 同期）
+pip install swarmcns
+cns init --dry-run
+cns init --repo .
+
+# 2. 最初のエピックとカードを作成（Thin Repo のスターターエピックは --with-starter で選択）
+cns init-epic --epic specs/EPIC_001_APP --id EPIC_001_APP --title "Core App"
+cns new S1-01 --epic specs/EPIC_001_APP --stage S1 --title "Implement auth"
+
+# 3. 2 台目のノート PC: クローンして追跡ファイル差分ゼロで参加（同意優先）
+cns join
+cns board tail
 
 # 後から light プロファイルを full へアップグレード（既定はドライラン；--apply で 0o600 バックアップを保存）
 cns upgrade-profile full --apply
 
-# プレーンインストール — 完全な SwarmCNS ランタイムのみ、サンプルエピックなし（既存リポジトリに推奨）
+# エアギャップ / ベンダー導入 — リポジトリ内 Python ランタイム（サンプル追加は --with-starter）
+cns init --vendor --repo .
 python3 /path/to/swarmcns/scripts/install.py --destination /path/to/your-repo
 
 # スターターインストール — 完全な SwarmCNS ランタイム + 4枚の導入用サンプルエピック（specs/EPIC_000_CNS）
@@ -376,7 +387,7 @@ python3 framework/epic.py panel formats --json
 python3 framework/epic.py workflow list
 ```
 
-**次のステップ：** [FAQ](../../docs/FAQ.md)（`114` 問）に目を通すか、[48 の運用ハンドブック](../../docs/handbooks/README.md)（[ストレージ非依存 Substrate SPI](../../docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md)、[アップストリームドリフト・レーダー & 自動メンテナンス](../../docs/handbooks/UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md)、[外部ボット & 自動化ストリーム](../../docs/handbooks/EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md)、[ワークフロー・チーム・ペルソナ & 弁証法パネル](../../docs/handbooks/WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md)、[品質ゲート・リモートリース & フォークモード](../../docs/handbooks/QUALITY_GATES_REMOTE_LEASES_AND_FORK_MODE_HANDBOOK.md)、[ブレイクスルー発見 & 弁証法パネル](../../docs/handbooks/BREAKTHROUGH_DISCOVERY_HANDBOOK.md)、[モデルルーティング & API キー](../../docs/handbooks/MODEL_ROUTING_AND_API_KEYS_HANDBOOK.md)、[自律プロジェクトライフサイクル](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md)、[コミュニティ＆サポートコントロールプレーン](../../docs/handbooks/COMMUNITY_SUPPORT_CONTROL_PLANE_HANDBOOK.md)、[バックグラウンドサービス & 自動起動](../../docs/handbooks/BACKGROUND_SERVICES_AND_AUTOSTART_HANDBOOK.md)、[Git ネイティブ・ナレッジファクトリー](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md)、[受信箱トリアージ & メールブリッジ](../../docs/handbooks/INBOX_TRIAGE_AND_EMAIL_BRIDGE_HANDBOOK.md)、[ホットパス計測 & 高速化](../../docs/handbooks/HOT_PATH_PROFILING_AND_SPEEDUP_HANDBOOK.md)、[厳密設計（`/cns-design`）](../../docs/handbooks/RIGOROUS_DESIGN_METHODOLOGY_HANDBOOK.md)、[SRE & インシデント運用](../../docs/handbooks/SRE_AND_INCIDENT_OPS_HANDBOOK.md)、[Autopilot、反応ツリー、スキル & ACP](../../docs/handbooks/AUTOPILOT_REFLEX_AND_ACP_HANDBOOK.md)、[ハイブリッドリコール、`wake_on:` トリガー、ベイクオフ & Sim-Lab](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md)、[PR Proof Packets & 信頼](../../docs/handbooks/PR_PROOF_PACKETS_AND_TRUST_HANDBOOK.md)、[クロスモデル検証 & Skeptic](../../docs/handbooks/CROSS_MODEL_VERIFICATION_AND_SKEPTIC_HANDBOOK.md)、[Worktree & `cns rewind`](../../docs/handbooks/WORKTREE_AND_REWIND_HANDBOOK.md)、[ターミナルコントロールルーム & FinOps](../../docs/handbooks/TERMINAL_CONTROL_ROOM_AND_FINOPS_HANDBOOK.md)、[パワーワークフロー（`v1.5.0`）](../../docs/handbooks/POWER_WORKFLOWS_HANDBOOK.md)、[トラッカー & CRM ブリッジ](../../docs/handbooks/TRACKER_AND_CRM_BRIDGE_HANDBOOK.md)、[CRM と業務運営](../../docs/handbooks/CRM_OUTREACH_AND_OPS_HANDBOOK.md)、および[自律ボットフリート & 企業運用](../../docs/handbooks/AUTONOMOUS_BOT_FLEET_COMPANY_OPS_HANDBOOK.md) を含む）を探索し、[エージェントターミナル権限](../../docs/AGENT_PERMISSIONS.md)、[セキュリティモデル](../../SECURITY.md)（プライベートサポート：`support@swarmcns.ai`）、[アーキテクチャガイド](../../docs/ARCHITECTURE.md) をご覧ください。必要に応じて `cns upstream init`（初期値 OFF）を有効化すれば、外部 CLI・MCP 仕様・SDK アダプターの更新をノイズなしで監視できます。
+**次のステップ：** [FAQ](../../docs/FAQ.md)（`116` 問）に目を通すか、[49 の運用ハンドブック](../../docs/handbooks/README.md)（[Thin-Repo ＆ スウォーム参加](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md)、[ストレージ非依存 Substrate SPI](../../docs/handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md)、[アップストリームドリフト・レーダー & 自動メンテナンス](../../docs/handbooks/UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md)、[外部ボット & 自動化ストリーム](../../docs/handbooks/EXTERNAL_BOTS_AND_AUTOMATED_STREAMS_HANDBOOK.md)、[ワークフロー・チーム・ペルソナ & 弁証法パネル](../../docs/handbooks/WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md)、[品質ゲート・リモートリース & フォークモード](../../docs/handbooks/QUALITY_GATES_REMOTE_LEASES_AND_FORK_MODE_HANDBOOK.md)、[ブレイクスルー発見 & 弁証法パネル](../../docs/handbooks/BREAKTHROUGH_DISCOVERY_HANDBOOK.md)、[モデルルーティング & API キー](../../docs/handbooks/MODEL_ROUTING_AND_API_KEYS_HANDBOOK.md)、[自律プロジェクトライフサイクル](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md)、[コミュニティ＆サポートコントロールプレーン](../../docs/handbooks/COMMUNITY_SUPPORT_CONTROL_PLANE_HANDBOOK.md)、[バックグラウンドサービス & 自動起動](../../docs/handbooks/BACKGROUND_SERVICES_AND_AUTOSTART_HANDBOOK.md)、[Git ネイティブ・ナレッジファクトリー](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md)、[受信箱トリアージ & メールブリッジ](../../docs/handbooks/INBOX_TRIAGE_AND_EMAIL_BRIDGE_HANDBOOK.md)、[ホットパス計測 & 高速化](../../docs/handbooks/HOT_PATH_PROFILING_AND_SPEEDUP_HANDBOOK.md)、[厳密設計（`/cns-design`）](../../docs/handbooks/RIGOROUS_DESIGN_METHODOLOGY_HANDBOOK.md)、[SRE & インシデント運用](../../docs/handbooks/SRE_AND_INCIDENT_OPS_HANDBOOK.md)、[Autopilot、反応ツリー、スキル & ACP](../../docs/handbooks/AUTOPILOT_REFLEX_AND_ACP_HANDBOOK.md)、[ハイブリッドリコール、`wake_on:` トリガー、ベイクオフ & Sim-Lab](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md)、[PR Proof Packets & 信頼](../../docs/handbooks/PR_PROOF_PACKETS_AND_TRUST_HANDBOOK.md)、[クロスモデル検証 & Skeptic](../../docs/handbooks/CROSS_MODEL_VERIFICATION_AND_SKEPTIC_HANDBOOK.md)、[Worktree & `cns rewind`](../../docs/handbooks/WORKTREE_AND_REWIND_HANDBOOK.md)、[ターミナルコントロールルーム & FinOps](../../docs/handbooks/TERMINAL_CONTROL_ROOM_AND_FINOPS_HANDBOOK.md)、[パワーワークフロー（`v1.5.0`）](../../docs/handbooks/POWER_WORKFLOWS_HANDBOOK.md)、[トラッカー & CRM ブリッジ](../../docs/handbooks/TRACKER_AND_CRM_BRIDGE_HANDBOOK.md)、[CRM と業務運営](../../docs/handbooks/CRM_OUTREACH_AND_OPS_HANDBOOK.md)、および[自律ボットフリート & 企業運用](../../docs/handbooks/AUTONOMOUS_BOT_FLEET_COMPANY_OPS_HANDBOOK.md) を含む）を探索し、[エージェントターミナル権限](../../docs/AGENT_PERMISSIONS.md)、[セキュリティモデル](../../SECURITY.md)（プライベートサポート：`support@swarmcns.ai`）、[アーキテクチャガイド](../../docs/ARCHITECTURE.md) をご覧ください。必要に応じて `cns upstream init`（初期値 OFF）を有効化すれば、外部 CLI・MCP 仕様・SDK アダプターの更新をノイズなしで監視できます。
 
 [↑ 目次へ戻る](#目次)
 
@@ -466,6 +477,7 @@ python3 cns/epic.py factory plan --file cns_factory.yaml
 python3 cns/epic.py board status
 python3 cns/epic.py board presence
 python3 cns/epic.py board read --limit 20
+python3 cns/epic.py board tail --limit 15
 python3 cns/epic.py board search "schema"
 python3 cns/epic.py board post --from antigravity-1 --to @claude-code-1 --kind question --card S1-02 --message "Ready for S2?"
 python3 cns/epic.py board post --from program-lead --role program-lead --to-epic EPIC_001_APP --kind directive --priority high --message "Prioritize auth fix"
@@ -538,8 +550,11 @@ python3 cns/epic.py privacy install-hook --pre-commit --pre-push
 python3 cns/epic.py snapshot api-rates --epic specs/EPIC_001_APP --from-file /tmp/rates.json --format json --card S1-01
 python3 cns/epic.py check-rules --strict
 
-# 10 秒リポジトリ導入、インストール／安全アップグレード、グローバルトラスト CLI（~/.cns/trusted/）の更新
-python3 cns/epic.py init --dry-run
+# 同意優先・ゼロ差分参加、10 秒 Thin-Repo 導入、任意の --vendor／アップグレード、グローバルトラスト CLI（~/.cns/trusted/）
+cns join
+cns join --read-only
+cns init --dry-run
+cns init --vendor --repo .
 python3 /path/to/swarmcns/scripts/install.py --destination /path/to/your-repo
 python3 /path/to/swarmcns/scripts/install.py --destination /path/to/your-repo --upgrade
 python3 /path/to/swarmcns/scripts/install_global.py --upgrade

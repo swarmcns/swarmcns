@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 8230937616168b8a5ccc13299ab58188ce59172c6f0281c9d2722d8f83742e93 -->
+<!-- cns-i18n-source-sha256: 7fee9fa35bece16ed0ffa72ea2691919f2b063a9f938e55589e4a108e8e4b7fa -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI コーディングエージェントの中枢神経系](../../docs/images/swarmcns-cover.png)
 
@@ -17,7 +17,7 @@
 
 どの AI エージェントでも *「card this in your CNS」* と話しかけるだけ — **SwarmCNS™ (`CNS`)**（`pip install swarmcns`、CLI: `cns` / `swarmcns`）は、既に利用中の AI エージェントやコーディングツールをチャット、IDE、デバイス、チームをまたいでプレーンな Git ファイルでつなぎます。ソフトウェア開発、科学研究、ビジネス運用、CRM、ナレッジ管理に対応します。モデルと IDE が**頭脳**なら、SwarmCNS はそれらを結ぶ**中枢神経系** — クラウドサーバーなし、データベースなし、必須 API キーなしで、共有**メモリ**、リアルタイム**協調**、`$0` **安全ガードレール**、オプトインの **Autopilot オーケストレーション**をもたらします。
 
-[クイックスタート](QUICKSTART.ja.md) · [インストールとプラグイン](../../docs/INSTALLATION.md) · [CLI リファレンス](../../docs/CLI_REFERENCE.md) · [ダッシュボードツアー](../../docs/DASHBOARD_TOUR.md) · [プラットフォーム構成図](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [比較マトリクス](../../docs/COMPARISON_MATRIX.md) · [ハンドブック（48 ガイド）](../../docs/handbooks/README.md) · [FAQ（114 問答）](../../docs/FAQ.md) · [セキュリティ](../../SECURITY.md) · [検証記録](../../docs/VERIFICATION.md)
+[クイックスタート](QUICKSTART.ja.md) · [インストールとプラグイン](../../docs/INSTALLATION.md) · [CLI リファレンス](../../docs/CLI_REFERENCE.md) · [ダッシュボードツアー](../../docs/DASHBOARD_TOUR.md) · [プラットフォーム構成図](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [比較マトリクス](../../docs/COMPARISON_MATRIX.md) · [ハンドブック（49 ガイド）](../../docs/handbooks/README.md) · [FAQ（116 問答）](../../docs/FAQ.md) · [セキュリティ](../../SECURITY.md) · [検証記録](../../docs/VERIFICATION.md)
 
 **X でフォロー:** **[@swarmcns](https://x.com/swarmcns)** · **[@novaspivack](https://x.com/novaspivack)** | **Star・登録・最新情報:** **[GitHub で Star](https://github.com/swarmcns/swarmcns)** · **[updates.swarmcns.ai](https://updates.swarmcns.ai)**（[お知らせ Atom](https://updates.swarmcns.ai/feed.atom) · [リリース Atom](https://github.com/swarmcns/swarmcns/releases.atom) · [Discussions](https://github.com/swarmcns/swarmcns/discussions)）
 
@@ -80,6 +80,7 @@ Claude Code、Codex、Antigravity、Cursor に内蔵されたエージェント�
 
 ## 画期的な機能
 
+- **Repo-as-Carrier（Thin Repo）、自動 `refs/cns/*` 同期＆ゼロ差分 `cns join`:** `<80` 行の Apache-2.0 宣言的ファイルとゼロ・ベンダー Python で任意の Git リポジトリを接続できます（エアギャップ環境向け `--vendor` も選択可）。自動クロス・マシン `refs/cns/*` 同期がファイル所有ロックとライブボードを協調し、書き込み不可フォークでは安全に読み取り専用へフォールバック。同意優先の `cns join` で 2 台目のノート PC も追跡ファイル差分ゼロでスウォームに参加できます（[Thin-Repo ＆ スウォーム参加ハンドブック](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md)）。
 - **デバイス・チームをまたぐクロス IDE メタスウォーム（プレーン Git で実現）:** Claude Code、Codex、Antigravity、Cursor、Gemini CLI、OpenClaw を、1 台のノート PC でも複数マシンでも分散チームでも、クラウドサーバーや DB なしで同時に動かせます。アンビエントなピア検出、`<200ms` の事前整合チェック、ファイル所有ロック、リンクされた Git ワークツリー、署名付き Git ref により、マージ競合なく並列エージェントを協調させます（[ローカルメタスウォームハンドブック](../../docs/handbooks/LOCAL_METASWARM_HANDBOOK.md) · [マルチユーザー管理ハンドブック](../../docs/handbooks/MULTI_USER_METASWARM_ADMIN_HANDBOOK.md)）。
 - **暗号学的 PR 検証（`Verified by SwarmCNS`）とクロスモデルレビュー:** 「偽の完了」や形だけの AI プルリクエストレビューを終わらせます。完了した各タスクには、変更ファイルに厳密に紐づいた改ざん検知可能な SHA-256 テストレシート、自分のコードを自分で採点させない任意の `Writer != Auditor` クロスモデルレビュー、ブラインドホールドアウト検証が付き、5 行の GitHub Action が未検証やスコープ逸脱の PR をマージ前にブロックします（[PR 証明と信頼ハンドブック](../../docs/handbooks/PR_PROOF_PACKETS_AND_TRUST_HANDBOOK.md) · [クロスモデル検証ハンドブック](../../docs/handbooks/CROSS_MODEL_VERIFICATION_AND_SKEPTIC_HANDBOOK.md)）。
 - **タイムトラベル巻き戻し・ネガティブメモリ・因果的意思決定ロールバック:** エージェントが行き詰まったときや設計判断が誤りだったときに安全に復旧できます。`cns rewind` は失敗した試行を巻き戻しつつ構造化された「ネガティブメモリ」を保存し、次のエージェントが同じ過ちを繰り返さないようにします。また因果的意思決定ロールバックにより、人間のコミットを上書きせずに依存作業を安全にほどけます（[ワークツリー & `cns rewind` ハンドブック](../../docs/handbooks/WORKTREE_AND_REWIND_HANDBOOK.md) · [自律プロジェクトライフサイクルハンドブック](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md)）。
@@ -103,7 +104,7 @@ macOS または Linux 上の **Git** と **Python 3.10+**（`PyYAML`）が必要
 # 1. PyPI から SwarmCNS CLI と MCP サーバーをインストール
 pip install swarmcns
 
-# 2. Git リポジトリを初期化（安全・可逆。デフォルト --profile light、--profile full も指定可）
+# 2. Thin-Repo 初期化（<80 行、ベンダー Python ゼロ；エアギャップ環境では --vendor を追加）
 cns init --repo .
 
 # 3. エピックを作成し、作業カードを作成・確保・実テスト検証してリリース
@@ -113,7 +114,11 @@ cns claim S1-01 --agent agent-1 --epic specs/EPIC_001_APP --owns-paths src/auth.
 cns verify S1-01 --epic specs/EPIC_001_APP -- pytest -q
 cns release S1-01 --agent agent-1 --status done --note "Verified tests" --epic specs/EPIC_001_APP
 
-# 4. ライブのローカルダッシュボードを起動（ループバック 127.0.0.1 のみ）
+# 4. 2 台目のノート PC: 同意優先・ゼロ差分で参加（自動 refs/cns/* 同期＋フォーク読み取り専用フォールバック）
+cns join
+cns board tail
+
+# 5. ライブのローカルダッシュボードを起動（ループバック 127.0.0.1 のみ）
 cns ui
 ```
 
@@ -148,20 +153,23 @@ cns ui
 
 | 機能 | SwarmCNS が提供するもの | 詳細 |
 | :--- | :--- | :--- |
-| **形式検証とストレステスト** | **85 個の Lean 4 証明モジュール**（`922` 定理、`0 sorry`）、**14 個の TLA+ 並行性モデル**（`29` 構成）、`<1s` 静的安全性ラチェット、内蔵 `$0` デジタルツイン Sim-Lab（`cns sim-lab`）、確保漏れ・状態破損ゼロの 20〜50 エージェント規模テスト。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式検証ハンドブック](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
+| **形式検証とストレステスト** | **87 個の Lean 4 証明モジュール**（`759` 公開 / `939` 全定理、`0 sorry`、`0 axiom`）、**14 個の TLA+ 並行性モデル**（`28` 構成）、`<1s` 静的安全性ラチェット、内蔵 `$0` デジタルツイン Sim-Lab（`cns sim-lab`）、確保漏れ・状態破損ゼロの 20〜50 エージェント規模テスト。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式検証ハンドブック](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
 | **ネイティブ MCP & ACP サーバー** | **`7` つの最小権限プロファイルで `88` ツール**（軽量な `20` ツールがデフォルト、専用の `14` ツール・クラウドワーカープロファイルを追加）を公開するゼロ依存 `stdio`・ローカル HTTP MCP サーバー、`16` の IDE/クライアントプリセット、フレームワーク別レシピ、ネイティブ `cns acp serve`。 | [参謀長 MCP ハンドブック](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [MCP プロファイル](../../docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
 | **公式 IDE プラグインと安全アップグレード** | **10 の IDE エコシステム**に競合なしで導入でき、ネイティブ `/cns*` スラッシュコマンド、オンデマンドスキル（常時コンテキスト肥大 `0`）、`<5s` の非破壊 `--upgrade` を備えます。 | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE プラグインハンドブック](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **ローカル GraphRAG リコールと高速検索** | 公開・非公開ワークスペース間の厳格なプライバシー分割を備えた、ローカル `0o600` SQLite FTS5 + 2 ホップグラフリコール（`cns recall`）と即時カード検索（`cns find`）。 | [ナレッジファクトリハンドブック](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [リコールハンドブック](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
-| **合成可能モジュール・ブループリント・ストレージ** | ゼロ依存コア（`PyYAML` + Python 標準ライブラリ）、プラガブルな Git/SQLite/プラグインストレージ、`8` つのオプトインドメインモジュール（Autopilot、Theory、Lean 4、Experiments、Releases、CRM/Ops、GitHub、Trackers）、再利用 YAML ブループリント、**48 冊の運用ハンドブック**。 | [プラットフォーム構成図](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [48 ハンドブック](../../docs/handbooks/README.md) |
+| **合成可能モジュール・ブループリント・ストレージ** | ゼロ依存コア（`PyYAML` + Python 標準ライブラリ）、プラガブルな Git/SQLite/プラグインストレージ、`8` つのオプトインドメインモジュール（Autopilot、Theory、Lean 4、Experiments、Releases、CRM/Ops、GitHub、Trackers）、再利用 YAML ブループリント、**49 冊の運用ハンドブック**。 | [プラットフォーム構成図](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [49 ハンドブック](../../docs/handbooks/README.md) |
 
 ---
 
-## `v2.7.6` の新機能
+## `v2.8.0` の新機能
 
-- **自動ワンタイム履歴ヘッブバックフィル＆ `cns recall --backfill-hebbian`:** 既存リポジトリをアップグレードすると、次回のインデックス更新またはダッシュボード更新時に、過去に完了済みの全エピック（`status: done`）の検証済み構造引用経路（`decisions`・`spec`・`depends_on`・`supports`・`governs`・`supersedes`）を自動で 1 回だけ冪等にシードします。各カードの実際の完了日時を使用するため 90 日半減期で正確に減衰し、`PRIV-06`・マルチスコープ隔離と重複防止を維持します（[リコールハンドブック](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#276--2026-12-25`](../../CHANGELOG.md#276--2026-12-25)）。
-- **クイックスタート修正＆ `cns new` の `--stage` 自動推定:** 60 秒クイックスタートに `cns init-epic` と明示的な `--stage S1` を追加し、`cns new` がハイフン付きカード ID（例: `S1-01` → `S1`）から `--stage` を自動推定するよう改善しました。
+- **Thin-Repo デフォルト（`<80` 行、ベンダー Python ゼロ）:** `cns init` は Apache-2.0 / ユーザー所有の宣言的ファイル 4 個（`cns/cns_repo_config.yaml`、同意優先の `AGENTS.md` マーカーブロック、最小 `.gitignore`、`specs/CNS_HOME.md`）だけを生成し、導入済み `swarmcns` CLI から全 8 モジュール・ダッシュボード・GraphRAG・MCP をそのまま利用できます（エアギャップ環境向けに `--vendor` も継続サポート）（[Thin-Repo ＆ スウォーム参加ハンドブック](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](../../CHANGELOG.md#280--2026-12-25)）。
+- **自動クロス・マシン `refs/cns/*` 同期＆フォーク読み取り専用フォールバック:** Thin Repo では正規 `refs/cns/*` 名前空間の自動同期が有効になり、バッチ化されたリース確認、カード間のファイル所有衝突の拒否、60 秒のクロック・スキュー猶予、フェイルクローズなプライバシーフィルタリング、書き込み不可フォークでの安全な読み取り専用表示を提供します（[Thin-Repo ＆ スウォーム参加ハンドブック](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](../../CHANGELOG.md#280--2026-12-25)）。
+- **同意優先・ゼロ差分の `cns join` ＆ `cns board tail`:** 新規クローン上で `cns join` を実行すると、追跡ファイル差分ゼロで稼働中の仲間・ロック済みファイル・着手可能カード・最新の隔離メッセージを確認でき、プレゼンス公開は明示的な同意後のみ行われます（[Thin-Repo ＆ スウォーム参加ハンドブック](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](../../CHANGELOG.md#280--2026-12-25)）。
 
 ### 最近のリリース
+
+- **自動ワンタイム履歴ヘッブバックフィル＆ `cns recall --backfill-hebbian`（`v2.7.6`）:** 既存リポジトリで過去に完了したエピックの構造引用トレイルを実完了タイムスタンプと厳格な `PRIV-06` / マルチスコープ分離で自動シード。クイックスタートのエピック作成手順と `cns new` のステージ自動推定も改善（[リコールハンドブック](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#276--2026-12-25`](../../CHANGELOG.md#276--2026-12-25)）。
 
 - **`cns release --status done` 時の直接ヘッブ引用強化＆オプトイン `cns claim --recall`（`v2.7.5`）:** カード完了時に検証済みの構造引用を直接強化（事前の 15 分以内 `cns recall` 不要、`owns_paths` 除外、`PRIV-06` 隔離・エコーチェンバー防止上限維持）、さらに `cns claim --recall`（`recall.on_claim: true` / MCP `cns_claim(recall=True)`）で関連メモリ表示に対応（[リコールハンドブック](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#275--2026-12-25`](../../CHANGELOG.md#275--2026-12-25)）。
 
@@ -196,6 +204,7 @@ cns ui
 
 | コマンド | 目的 |
 | :--- | :--- |
+| `cns join` / `cns board tail` | 新規クローンへゼロ差分で参加し、最新のリモートボードメッセージを取得 |
 | `cns ready --epic specs/EPIC_001_APP` | 依存関係がすべて満たされた作業カードを一覧表示 |
 | `cns claim S1-01 --agent a1 --epic specs/EPIC_001_APP --owns-paths src/a.py` | カードをアトミックにロックし、担当ファイルパスを宣言 |
 | `cns verify S1-01 --epic specs/EPIC_001_APP -- pytest -q` | 改ざん検知可能な SHA-256 検証レシートを記録 |
@@ -204,7 +213,9 @@ cns ui
 | `cns chain status` / `cns followon list` / `cns doctor` | バックグラウンドチェーン、フォローオン台帳、リポジトリ健全性を確認 |
 
 ```sh
-# 4 コマンドで回す日々のエージェントループ（`cns ui` でライブダッシュボードを表示）
+# クローンしたリポジトリへゼロ差分で参加し、最新ボードを取得して日常ループを実行
+cns join
+cns board tail
 cns ready --epic specs/EPIC_001_APP
 cns claim S1-01 --agent agent-1 --epic specs/EPIC_001_APP --owns-paths src/app.py
 cns release S1-01 --agent agent-1 --status done --note "Tests green" --epic specs/EPIC_001_APP
@@ -233,7 +244,7 @@ cns upstream status
 
 SwarmCNS は Cursor、Claude Code、Codex、Antigravity をまたいで約 **1,500 万行のエージェントコード**を書いてきた実践から生まれ、やがて SwarmCNS 自身を使って自らのコードベース上のマルチ IDE メタスウォームを協調させるまでに育ちました。**Nova Spivack** が作成・保守し、以下のツール群が協働して構築しました：
 
-1. **Antigravity** — SwarmCNS `v0.1` から `v2.7.6` にかけての主要ビルダーおよびマルチエージェント・メタスウォームオーケストレーター。Git ネイティブコア CLI、MCP サーバー、ローカルダッシュボード、オプションモジュール、形式検証スイートを牽引。
+1. **Antigravity** — SwarmCNS `v0.1` から `v2.8.0` にかけての主要ビルダーおよびマルチエージェント・メタスウォームオーケストレーター。Git ネイティブコア CLI、MCP サーバー、ローカルダッシュボード、オプションモジュール、形式検証スイートを牽引。
 2. **Claude Code** — クロス IDE 共同開発、任意の Theory & Reasoning モジュール貢献、マルチセッション検証。
 3. **Codex** — クロス IDE 協調テスト、CLI の洗練、コードレビュー。
 4. **Grok Build（旧 Cursor）** — クロス IDE 協調テスト、ワークスペース統合、UI 反復改善。

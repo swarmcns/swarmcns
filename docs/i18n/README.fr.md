@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 8230937616168b8a5ccc13299ab58188ce59172c6f0281c9d2722d8f83742e93 -->
+<!-- cns-i18n-source-sha256: 7fee9fa35bece16ed0ffa72ea2691919f2b063a9f938e55589e4a108e8e4b7fa -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — Le Système Nerveux Central pour Agents de Code IA](../../docs/images/swarmcns-cover.png)
 
@@ -17,7 +17,7 @@
 
 Dites *"card this in your CNS"* dans n'importe quel agent IA — **SwarmCNS™ (`CNS`)** (`pip install swarmcns`, CLI : `cns` / `swarmcns`) connecte les agents IA et outils de code que vous payez déjà entre chats, IDE, appareils et équipes via de simples fichiers Git — pour l'ingénierie logicielle, la recherche scientifique, les opérations métier, le CRM et la gestion des connaissances. Vos modèles et IDE sont les **cerveaux** ; SwarmCNS est le **Système Nerveux Central** qui les relie — offrant à vos agents une **Mémoire** partagée, une **Coordination** en direct, des **Garde-fous de Sécurité** à `$0` et une **Orchestration Autopilot** optionnelle, sans serveur cloud, sans base de données et sans clé API obligatoire.
 
-[Démarrage Rapide](QUICKSTART.fr.md) · [Installation & Plugins](../../docs/INSTALLATION.md) · [Référence CLI](../../docs/CLI_REFERENCE.md) · [Tour du Tableau de Bord](../../docs/DASHBOARD_TOUR.md) · [Carte Plateforme](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [Matrice Comparative](../../docs/COMPARISON_MATRIX.md) · [Manuels (48 Guides)](../../docs/handbooks/README.md) · [FAQ (114 Q&R)](../../docs/FAQ.md) · [Sécurité](../../SECURITY.md) · [Vérification](../../docs/VERIFICATION.md)
+[Démarrage Rapide](QUICKSTART.fr.md) · [Installation & Plugins](../../docs/INSTALLATION.md) · [Référence CLI](../../docs/CLI_REFERENCE.md) · [Tour du Tableau de Bord](../../docs/DASHBOARD_TOUR.md) · [Carte Plateforme](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [Matrice Comparative](../../docs/COMPARISON_MATRIX.md) · [Manuels (49 Guides)](../../docs/handbooks/README.md) · [FAQ (116 Q&R)](../../docs/FAQ.md) · [Sécurité](../../SECURITY.md) · [Vérification](../../docs/VERIFICATION.md)
 
 **Suivez-nous sur X :** **[@swarmcns](https://x.com/swarmcns)** · **[@novaspivack](https://x.com/novaspivack)** | **Étoile, inscription & flux :** **[Star sur GitHub](https://github.com/swarmcns/swarmcns)** · **[updates.swarmcns.ai](https://updates.swarmcns.ai)** ([Atom Annonces](https://updates.swarmcns.ai/feed.atom) · [Atom Releases](https://github.com/swarmcns/swarmcns/releases.atom) · [Discussions](https://github.com/swarmcns/swarmcns/discussions))
 
@@ -80,6 +80,7 @@ Comparez SwarmCNS côte à côte avec les usines hébergées, harnais et framewo
 
 ## Capacités Révolutionnaires
 
+- **Dépôts Fins (Repo-as-Carrier), Sync `refs/cns/*` Auto & `cns join` Zéro-Diff :** Connectez tout dépôt Git avec une empreinte déclarative Apache-2.0 de `<80` lignes et zéro Python embarqué (`--vendor` reste optionnel pour les dépôts hors ligne). La synchronisation automatique `refs/cns/*` coordonne les verrous de fichiers et tableaux entre machines avec repli lecture seule sur les forks ; `cns join` (avec consentement explicite) joint un second ordinateur sans aucun diff sur les fichiers suivis ([Manuel Dépôt Fin & Swarm Join](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md)).
 - **Metaswarms Multi-IDE entre Appareils et Équipes (en Git Simple) :** Exécutez Claude Code, Codex, Antigravity, Cursor, Gemini CLI et OpenClaw ensemble — sur un seul ordinateur portable, sur plusieurs machines ou au sein d'une équipe distribuée — sans serveur cloud ni base de données. Découverte ambiante des pairs, contrôles de cohérence preflight en `<200ms`, verrous de propriété de fichiers, worktrees Git liés et références Git signées maintiennent les agents parallèles coordonnés sans collisions de fusion ([Manuel Metaswarm Local](../../docs/handbooks/LOCAL_METASWARM_HANDBOOK.md) · [Manuel d'Administration Multi-Utilisateurs](../../docs/handbooks/MULTI_USER_METASWARM_ADMIN_HANDBOOK.md)).
 - **Vérification Cryptographique des PR (`Verified by SwarmCNS`) et Revue Inter-Modèles :** Mettez fin aux tâches faussement terminées et aux pull requests d'IA validées à l'aveugle. Chaque tâche achevée porte un reçu de test SHA-256 inviolable lié exactement aux fichiers modifiés, une revue inter-modèles optionnelle `Writer != Auditor` afin qu'un modèle ne note jamais son propre code, des vérifications holdout à l'aveugle et une GitHub Action de 5 lignes qui bloque les PR non vérifiées ou hors périmètre avant fusion ([Manuel des Preuves PR et Confiance](../../docs/handbooks/PR_PROOF_PACKETS_AND_TRUST_HANDBOOK.md) · [Manuel de Vérification Inter-Modèles et Skeptic](../../docs/handbooks/CROSS_MODEL_VERIFICATION_AND_SKEPTIC_HANDBOOK.md)).
 - **Retour dans le Temps (Rewind), Mémoire Négative et Rollback Causal des Décisions :** Récupérez proprement lorsqu'un agent se bloque ou qu'un choix d'architecture s'avère erroné. `cns rewind` annule les tentatives échouées tout en enregistrant une « Mémoire Négative » structurée afin que l'agent suivant ne répète pas la même erreur, et le Rollback Causal des Décisions défait le travail dépendant en toute sécurité sans écraser les commits humains ([Manuel Worktrees et `cns rewind`](../../docs/handbooks/WORKTREE_AND_REWIND_HANDBOOK.md) · [Manuel du Cycle de Vie Autonome](../../docs/handbooks/AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md)).
@@ -103,7 +104,7 @@ Nécessite **Git** et **Python 3.10+** (`PyYAML`) sous macOS ou Linux.
 # 1. Installer la CLI et le serveur MCP SwarmCNS depuis PyPI
 pip install swarmcns
 
-# 2. Initialiser votre dépôt Git (sûr et réversible ; --profile light par défaut, ou passez --profile full)
+# 2. Init Dépôt Fin (<80 lignes, zéro Python embarqué ; ajoutez --vendor pour hors ligne)
 cns init --repo .
 
 # 3. Créer un épic, puis créer, réclamer, vérifier par de vrais tests et libérer une carte de travail
@@ -113,7 +114,11 @@ cns claim S1-01 --agent agent-1 --epic specs/EPIC_001_APP --owns-paths src/auth.
 cns verify S1-01 --epic specs/EPIC_001_APP -- pytest -q
 cns release S1-01 --agent agent-1 --status done --note "Verified tests" --epic specs/EPIC_001_APP
 
-# 4. Ouvrir le tableau de bord local en direct (boucle locale 127.0.0.1 uniquement)
+# 4. Sur un second ordinateur : rejoindre avec consentement et zéro diff (sync refs/cns/* auto + repli lecture seule fork)
+cns join
+cns board tail
+
+# 5. Ouvrir le tableau de bord local en direct (boucle locale 127.0.0.1 uniquement)
 cns ui
 ```
 
@@ -148,20 +153,23 @@ Ou collez le **[Prompt de Démarrage](../../instructions/GET_STARTED_PROMPT.md)*
 
 | Capacité | Ce que SwarmCNS Vous Apporte | Approfondir |
 | :--- | :--- | :--- |
-| **Formellement Vérifié & Testé sous Charge** | **85 modules de preuve Lean 4** (`922` théorèmes, `0 sorry`), **14 modèles de concurrence TLA+** (`29` configurations), cliquets statiques de sécurité `<1s`, Sim-Lab jumeau numérique à `$0` intégré (`cns sim-lab`) et tests de charge 20–50 agents sans prise perdue ni corruption d'état. | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [Manuel de Vérification Formelle](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
+| **Formellement Vérifié & Testé sous Charge** | **87 modules de preuve Lean 4** (`759` théorèmes publics / `939` au total, `0 sorry`, `0 axiom`), **14 modèles de concurrence TLA+** (`28` configurations), cliquets statiques de sécurité `<1s`, Sim-Lab jumeau numérique à `$0` intégré (`cns sim-lab`) et tests de charge 20–50 agents sans prise perdue ni corruption d'état. | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [Manuel de Vérification Formelle](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
 | **Serveur MCP & ACP Natif** | Serveur MCP `stdio` et HTTP local sans dépendance exposant **`88` outils répartis en `7` profils à moindre privilège** (profil compact `20` outils par défaut plus profil restreint `cloud_worker` de `14`), `16` préréglages IDE/clients, recettes de frameworks d'agents et `cns acp serve` natif. | [Manuel MCP Chief of Staff](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [Profils MCP](../../docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
 | **Plugins IDE Officiels & Mises à Niveau Sûres** | Installation sans conflit sur **10 écosystèmes d'IDE** avec commandes slash natives `/cns*`, skills à la demande (`0` surcharge permanente de contexte) et `--upgrade` non destructif en `<5s`. | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [Manuel Plugins IDE](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **Rappel Local GraphRAG & Recherche Rapide** | SQLite FTS5 local `0o600` + rappel par graphe à 2 sauts (`cns recall`) et recherche instantanée de cartes (`cns find`) avec cloisonnement strict de la confidentialité entre espaces publics et privés. | [Manuel Usine de Connaissances](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [Manuel Recall](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
-| **Modules Composables, Blueprints & Backends** | Noyau sans dépendance (`PyYAML` + stdlib Python), backends de stockage pluggables Git/SQLite/plugin, `8` modules métier optionnels (Autopilot, Theory, Lean 4, Experiments, Releases, CRM/Ops, GitHub, Trackers), blueprints YAML réutilisables et **48 Manuels Opérationnels**. | [Carte Plateforme](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [48 Manuels](../../docs/handbooks/README.md) |
+| **Modules Composables, Blueprints & Backends** | Noyau sans dépendance (`PyYAML` + stdlib Python), backends de stockage pluggables Git/SQLite/plugin, `8` modules métier optionnels (Autopilot, Theory, Lean 4, Experiments, Releases, CRM/Ops, GitHub, Trackers), blueprints YAML réutilisables et **49 Manuels Opérationnels**. | [Carte Plateforme](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [49 Manuels](../../docs/handbooks/README.md) |
 
 ---
 
-## Nouveautés de la `v2.7.6`
+## Nouveautés de la `v2.8.0`
 
-- **Rattrapage historique hebbien automatique unique & `cns recall --backfill-hebbian` :** La mise à niveau de dépôts existants initialise désormais automatiquement une seule fois les pistes de citations structurelles vérifiées (`decisions`, `spec`, `depends_on`, `supports`, `governs`, `supersedes`) de tous les épics déjà terminés (`status: done`) dès le prochain rafraîchissement d'index ou du Tableau de bord — datées selon la vraie date de clôture de chaque carte pour une décroissance fidèle sur 90 jours, avec isolation stricte `PRIV-06` / multi-scope et zéro double comptage ([Guide Recall](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#276--2026-12-25`](../../CHANGELOG.md#276--2026-12-25)).
-- **Correction du Démarrage Rapide & détection automatique de `--stage` dans `cns new` :** Le Démarrage Rapide en 60 secondes crée désormais l'épic (`cns init-epic`) avant la carte et passe `--stage S1` ; `cns new` déduit aussi automatiquement `--stage` des IDs à tiret (ex. `S1-01` → `S1`).
+- **Dépôt Fin par défaut (`<80` lignes, zéro Python embarqué) :** `cns init` n'écrit plus que quatre fichiers déclaratifs Apache-2.0 / utilisateur (`cns/cns_repo_config.yaml`, bloc marqueur `AGENTS.md` avec consentement explicite, `.gitignore` minimal et `specs/CNS_HOME.md`) tout en offrant les 8 modules, Tableau de bord, GraphRAG et MCP via votre CLI `swarmcns` — `--vendor` reste optionnel pour les dépôts hors ligne ([Manuel Dépôt Fin & Swarm Join](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](../../CHANGELOG.md#280--2026-12-25)).
+- **Synchronisation `refs/cns/*` automatique & repli lecture seule sur les forks :** Les dépôts fins activent la synchronisation inter-machines sur `refs/cns/*` avec vérifications de baux groupées, refus de collision inter-cartes, grâce d'horloge de 60 secondes, filtrage de confidentialité fail-closed et visibilité lecture seule sur les forks refusant le push ([Manuel Dépôt Fin & Swarm Join](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](../../CHANGELOG.md#280--2026-12-25)).
+- **`cns join` zéro-diff avec consentement & `cns board tail` :** Lancez `cns join` sur un nouveau clone pour inspecter les coéquipiers actifs, fichiers verrouillés, cartes prêtes et messages isolés sans aucun diff sur les fichiers suivis — la présence n'est publiée qu'après consentement explicite ([Manuel Dépôt Fin & Swarm Join](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](../../CHANGELOG.md#280--2026-12-25)).
 
 ### Versions Récentes
+
+- **Rattrapage historique hebbien automatique unique & `cns recall --backfill-hebbian` (`v2.7.6`) :** La mise à niveau initialise automatiquement les pistes de citations structurelles vérifiées des épics terminés avec horodatage réel et isolation stricte `PRIV-06` / multi-scope, plus l'initialisation d'épic du Démarrage Rapide et l'auto-détection de `--stage` dans `cns new` ([Guide Recall](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#276--2026-12-25`](../../CHANGELOG.md#276--2026-12-25)).
 
 - **Renforcement direct des citations hebbiennes sur `cns release --status done` & `cns claim --recall` optionnel (`v2.7.5`) :** Clôturer une carte renforce directement ses citations structurelles vérifiées sans exiger un appel `cns recall` dans les 15 minutes (hors bruit `owns_paths`, avec isolation `PRIV-06` et bornes anti-chambre d'écho), plus l'affichage optionnel via `cns claim --recall` (`recall.on_claim: true` ou MCP `cns_claim(recall=True)`) ([Guide Recall](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) · [`CHANGELOG.md#275--2026-12-25`](../../CHANGELOG.md#275--2026-12-25)).
 
@@ -195,6 +203,7 @@ Ou collez le **[Prompt de Démarrage](../../instructions/GET_STARTED_PROMPT.md)*
 
 | Commande | Objectif |
 | :--- | :--- |
+| `cns join` / `cns board tail` | Rejoindre un nouveau clone sans diff et récupérer les derniers messages du tableau distant |
 | `cns ready --epic specs/EPIC_001_APP` | Lister les cartes de travail dont toutes les dépendances sont satisfaites |
 | `cns claim S1-01 --agent a1 --epic specs/EPIC_001_APP --owns-paths src/a.py` | Verrouiller atomiquement une carte et déclarer les fichiers détenus |
 | `cns verify S1-01 --epic specs/EPIC_001_APP -- pytest -q` | Enregistrer un reçu de vérification SHA-256 inviolable |
@@ -203,7 +212,9 @@ Ou collez le **[Prompt de Démarrage](../../instructions/GET_STARTED_PROMPT.md)*
 | `cns chain status` / `cns followon list` / `cns doctor` | Inspecter les chaînes en arrière-plan, le registre de suivis ou la santé du dépôt |
 
 ```sh
-# Boucle quotidienne d'agent en 4 commandes (ou lancez `cns ui` pour le tableau de bord en direct)
+# Rejoindre un dépôt cloné sans diff, récupérer le tableau, puis lancer la boucle quotidienne
+cns join
+cns board tail
 cns ready --epic specs/EPIC_001_APP
 cns claim S1-01 --agent agent-1 --epic specs/EPIC_001_APP --owns-paths src/app.py
 cns release S1-01 --agent agent-1 --status done --note "Tests green" --epic specs/EPIC_001_APP
@@ -232,7 +243,7 @@ Retrouvez chaque sous-commande, opération du tableau Metaswarm, contrôle de ba
 
 SwarmCNS est né de l'écriture d'environ **15 millions de lignes de code agentique** entre Cursor, Claude Code, Codex et Antigravity — puis de l'utilisation de SwarmCNS lui-même pour coordonner des Metaswarms multi-IDE sur son propre code source. Créé et maintenu par **Nova Spivack**, SwarmCNS a été construit de façon collaborative grâce à :
 
-1. **Antigravity** — Bâtisseur principal et orchestrateur Metaswarm multi-agents de la `v0.1` à la `v2.7.6`, pilotant la CLI centrale native Git, le serveur MCP, le tableau de bord local, les modules optionnels et la suite de vérification formelle.
+1. **Antigravity** — Bâtisseur principal et orchestrateur Metaswarm multi-agents de la `v0.1` à la `v2.8.0`, pilotant la CLI centrale native Git, le serveur MCP, le tableau de bord local, les modules optionnels et la suite de vérification formelle.
 2. **Claude Code** — Co-développement inter-IDE, contributions au module optionnel Théorie & Raisonnement et tests multi-sessions.
 3. **Codex** — Tests de coordination inter-IDE, affinage de la CLI et revues de code.
 4. **Grok Build (anciennement Cursor)** — Tests de coordination inter-IDE, intégration workspace et itérations UI.
