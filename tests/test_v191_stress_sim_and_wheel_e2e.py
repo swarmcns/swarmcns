@@ -1070,7 +1070,7 @@ def test_zero_mock_wheel_isolated_venv_stranger_e2e(tmp_path: Path) -> None:
         return res
 
     # 1. eos init -> git commit -> eos new -> eos brief -> eos claim --worktree auto
-    _run_eos("init", "--repo", str(repo), "--yes", "--no-open")
+    _run_eos("init", "--repo", str(repo), "--with-starter", "--yes", "--no-open")
     ep_dir = repo / "specs" / "EPIC_000_CNS"
     assert (ep_dir / "_cns" / "EPIC.md").is_file()
     _git(repo, "add", ".", env=env)
