@@ -1597,9 +1597,32 @@ def _verify_eos_manifest_and_files(
             exec_entries = [entry for entry in disk_entries if entry.suffix.lower() in EXECUTABLE_CODE_SUFFIXES]
             if exec_entries:
                 is_cli_runtime = _detect_repo_cli_runtime(repo_root, cns_dir)
+                _here = Path(__file__).resolve().parent
+                _module_bundle_roots: tuple[Path, ...] = (
+                    _here / "modules",
+                    _here.parent / "modules",
+                    _here.parent / "_modules",
+                )
                 for exec_entry in exec_entries:
                     rel_exec = exec_entry.relative_to(cns_dir).as_posix()
                     is_known_shipped = (rel_exec in CORE_REQUIRED_EOS_FILES) or is_legacy_v1_shipped_rel(rel_exec)
+                    if not is_known_shipped and pkg_label == "eos" and not is_cli_runtime and rel_exec.startswith("modules/"):
+                        rel_parts = Path(rel_exec).parts
+                        if len(rel_parts) >= 3 and ".." not in rel_parts:
+                            mod_rel = Path(*rel_parts[1:])
+                            for m_root in _module_bundle_roots:
+                                if not m_root.is_dir() or m_root.is_symlink():
+                                    continue
+                                cand_off = m_root / mod_rel
+                                if cand_off.is_file() and not cand_off.is_symlink():
+                                    try:
+                                        if not cand_off.resolve().is_relative_to(m_root.resolve()):
+                                            continue
+                                        if hashlib.sha256(exec_entry.read_bytes()).hexdigest() == hashlib.sha256(cand_off.read_bytes()).hexdigest():
+                                            is_known_shipped = True
+                                            break
+                                    except OSError:
+                                        pass
                     if is_cli_runtime:
                         critical.append(
                             f"Executable code file {pkg_label}/{rel_exec} is forbidden in Thin Repo (runtime: cli) "

@@ -461,8 +461,8 @@ def load_config(
             raise SwarmCNSConfigError(f"SwarmCNS repo config not found at {path}.")
         return _load_yaml_config_cached(path)
 
-    eff_root = Path(repo_root).expanduser().resolve() if repo_root is not None else _BOUND_REPO_ROOT.get()
-    if eff_root is not None:
+    if repo_root is not None:
+        eff_root = Path(repo_root).expanduser().resolve()
         cand = resolve_repo_config_file(eff_root)
         if cand is not None and cand.is_file():
             return _load_yaml_config_cached(cand)
@@ -472,6 +472,14 @@ def load_config(
             if env_path.is_file():
                 return _load_yaml_config_cached(env_path)
         return {}
+
+    if not get_env(CONFIG_ENV_VAR, LEGACY_CONFIG_ENV_VAR):
+        bound_root = _BOUND_REPO_ROOT.get()
+        if bound_root is not None:
+            cand = resolve_repo_config_file(bound_root)
+            if cand is not None and cand.is_file():
+                return _load_yaml_config_cached(cand)
+            return {}
 
     if _CONFIG is not None:
         return _CONFIG
@@ -509,6 +517,11 @@ def get_repo_runtime_mode(
     cfg_file = resolve_repo_config_file(root)
     if cfg_file is not None:
         if cfg_file.parent == root / "framework" and (root / "framework" / "epic.py").is_file():
+            return "vendored"
+        if cfg_file.parent.name == "eos":
+            return "vendored"
+        raw_tp = str((eff_cfg.get("tool_path") if isinstance(eff_cfg, dict) else "") or "").strip().replace("\\", "/")
+        if raw_tp.endswith("/epic.py") or raw_tp == "epic.py":
             return "vendored"
         return "cli"
     return "none"

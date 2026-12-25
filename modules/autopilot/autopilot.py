@@ -5463,8 +5463,12 @@ def _dispatch_epic_impl(
         if not _holder_base:
             _holder_base = str(os.environ.get("USER") or "user").strip() or "user"
     else:
-        _host = os.uname().nodename if hasattr(os, "uname") else "local"
-        _holder_base = f"{_host}:{os.getpid()}"
+        import re as _re
+        _raw_host = os.uname().nodename if hasattr(os, "uname") else "local"
+        _short_host = _re.sub(r"[^A-Za-z0-9._-]+", "-", str(_raw_host).split(".", 1)[0]).strip(".-_")[:20] or "local"
+        if not _short_host[0].isalnum():
+            _short_host = f"h{_short_host[:19]}"
+        _holder_base = f"{_short_host}:{os.getpid()}"
 
     wave_supervisor_run_id = f"ap-swarm-{uuid.uuid4().hex[:12]}" if eff_use_swarm_bridge else None
     claim_errors: list[dict[str, Any]] = []
@@ -5495,6 +5499,9 @@ def _dispatch_epic_impl(
         lease_ref: str | None = None
         if lease_enabled_eff:
             cand_holder = f"{_holder_base}:{worker_agent}"
+            if len(cand_holder) > 64:
+                _max_base = max(4, 63 - len(worker_agent))
+                cand_holder = f"{_holder_base[:_max_base]}:{worker_agent}"[:64]
             try:
                 lease_res = cns_remote_leases.acquire_remote_lease(
                     primary_root,

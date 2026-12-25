@@ -371,7 +371,6 @@ def test_install_and_init_never_copy_dogfood_watch_and_preserve_consumer_watch(
 
     init_res = cns_init.run_repo_init(
         dest_init,
-        vendor=True,
         yes=True,
         no_open=True,
         posture="private_may_publish",

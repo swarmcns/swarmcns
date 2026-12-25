@@ -918,7 +918,17 @@ def test_hook_degrades_loudly_for_older_cli_without_blob_flags(tmp_path: Path) -
         "sys.exit(0)\n",
         encoding="utf-8",
     )
-    _git(repo, "add", "cns/epic.py")
+    import hashlib
+    (repo / "cns" / "CNS_MANIFEST.json").write_text(
+        json.dumps(
+            {
+                "cns_version": "1.9.0",
+                "file_sha256": {"epic.py": hashlib.sha256(stub.read_bytes()).hexdigest()},
+            }
+        ),
+        encoding="utf-8",
+    )
+    _git(repo, "add", "cns/epic.py", "cns/CNS_MANIFEST.json")
     _git(repo, "commit", "-m", "vendored old cli")
     _install_hooks(repo, pre_commit=True, pre_push=False)
     _track(repo, "notes/ok.txt", "fine\n")

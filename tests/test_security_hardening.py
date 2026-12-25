@@ -515,9 +515,11 @@ def test_lock_free_network_sync_and_unset_git_identity_fallback(
             lock_held = False
 
     def spy_run(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
-        if isinstance(cmd, list) and len(cmd) >= 4 and cmd[0] == "git" and cmd[3] in ("fetch", "push"):
-            env = kwargs.get("env") or {}
-            observed_net_calls.append((cmd[3], lock_held, kwargs.get("timeout"), env.get("GIT_TERMINAL_PROMPT")))
+        if isinstance(cmd, list) and len(cmd) >= 4 and cmd[0] == "git":
+            op = next((tok for tok in cmd[3:] if tok in ("fetch", "push")), None)
+            if op is not None:
+                env = kwargs.get("env") or {}
+                observed_net_calls.append((op, lock_held, kwargs.get("timeout"), env.get("GIT_TERMINAL_PROMPT")))
         return orig_run(cmd, *args, **kwargs)
 
     monkeypatch.setattr(cns_board, "board_lock", tracked_lock)

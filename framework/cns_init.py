@@ -1416,6 +1416,9 @@ def _build_repo_config_yaml(
             "adoption": {"profile": clean_profile},
             "push_policy": push_policy,
             "privacy": {"repo_posture": repo_posture},
+            "preflight": {"mode": "light", "block_on": "hard_only"},
+            "worktree": {"enabled": clean_profile == "full"},
+            "brief": {"footer_template": "portable"},
             "tool_path": safe_tool_path,
             "sync": {
                 "auto_refs": bool(auto_sync),
@@ -1426,7 +1429,6 @@ def _build_repo_config_yaml(
             "skeptic": skeptic_cfg,
         }
         if clean_profile == "full":
-            cfg_obj["worktree"] = {"enabled": True}
             cfg_obj["validate"] = {"worktree_check": True}
         return _quote_min_cns_version_yaml(yaml.safe_dump(cfg_obj, sort_keys=False, allow_unicode=True))
 

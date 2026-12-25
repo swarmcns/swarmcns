@@ -224,7 +224,7 @@ def test_upgrade_refuses_active_in_progress_work_cards_but_allows_standing_ledge
     msg = str(exc_info.value)
     assert "S1-01" in msg
     assert "antigravity-1" in msg
-    assert "eos/epic.py reclaim" in msg
+    assert "cns/epic.py reclaim" in msg
     assert "--force" in msg
 
     # With --force, upgrade succeeds

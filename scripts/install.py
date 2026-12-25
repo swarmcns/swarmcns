@@ -829,14 +829,21 @@ def _is_thin_repo(destination: Path) -> bool:
     ):
         cand = destination.joinpath(*rel)
         if cand.is_file() and not cand.is_symlink():
-            if not has_vendored:
-                return True
             try:
                 raw = cand.read_text(encoding="utf-8", errors="replace")
-                if re.search(r"^\s*runtime\s*:\s*['\"]?(cli|thin)['\"]?\s*$", raw, re.MULTILINE | re.IGNORECASE):
-                    return True
             except OSError:
-                pass
+                raw = ""
+            if re.search(r"^\s*runtime\s*:\s*['\"]?(cli|thin)['\"]?\s*(?:#.*)?$", raw, re.MULTILINE | re.IGNORECASE):
+                return True
+            if re.search(r"^\s*runtime\s*:\s*['\"]?(vendored|vendor)['\"]?\s*(?:#.*)?$", raw, re.MULTILINE | re.IGNORECASE):
+                return False
+            if has_vendored:
+                return False
+            if rel[0] == "eos":
+                return False
+            if re.search(r"^\s*tool_path\s*:\s*['\"]?[^\n#]*epic\.py['\"]?\s*(?:#.*)?$", raw, re.MULTILINE | re.IGNORECASE):
+                return False
+            return True
     return False
 
 

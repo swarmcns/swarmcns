@@ -1133,23 +1133,23 @@ def test_zero_mock_wheel_isolated_venv_stranger_e2e(tmp_path: Path) -> None:
     svc_res = _run_eos("service", "render", "--repo", str(repo), "--os", "linux", "--json")
     assert json.loads(svc_res.stdout)["os_name"] == "linux"
 
-    # Configure a private stream in gitignored .eos-local/cns_local_streams.yaml to test export-snapshot --include-private vs public build privacy
-    local_streams_file = repo / ".eos-local" / "cns_local_streams.yaml"
+    # Configure a private stream in gitignored .cns-local/cns_local_streams.yaml to test export-snapshot --include-private vs public build privacy
+    local_streams_file = repo / ".cns-local" / "cns_local_streams.yaml"
     local_streams_file.parent.mkdir(parents=True, exist_ok=True)
     local_streams_file.write_text(
-        "streams:\n  - id: priv_vault\n    kind: epics_dir\n    path: .eos-local/streams/priv_vault\n    private: true\n",
+        "streams:\n  - id: priv_vault\n    kind: epics_dir\n    path: .cns-local/streams/priv_vault\n    private: true\n",
         encoding="utf-8",
     )
     _run_eos("privacy", "posture", "--set", "local_only", "--repo", str(repo))
-    priv_ep = repo / ".eos-local" / "streams" / "priv_vault" / "EPIC_900_PRV"
+    priv_ep = repo / ".cns-local" / "streams" / "priv_vault" / "EPIC_900_PRV"
     _run_eos("init", "--epic", str(priv_ep), "--id", "EPIC_900_PRV", "--title", "Private Canary Epic")
     _run_eos("new", "S1-99", "--epic", str(priv_ep), "--stage", "S1", "--title", "SECRET_WHEEL_CANARY", "--scope", "Private SECRET_WHEEL_CANARY")
 
-    snap_out = repo / ".eos-site" / "snapshot.json"
+    snap_out = repo / ".cns-site" / "snapshot.json"
     _run_eos("site", "export-snapshot", "--repo", str(repo), "--out", str(snap_out), "--include-private", "--json")
     assert "SECRET_WHEEL_CANARY" in snap_out.read_text(encoding="utf-8")
 
-    pub_site = repo / ".eos-site-pub"
+    pub_site = repo / ".cns-site-pub"
     _run_eos("site", "build", "--repo", str(repo), "--out", str(pub_site), "--exclude-private")
     assert "SECRET_WHEEL_CANARY" not in (pub_site / "index.html").read_text(encoding="utf-8")
     assert "SECRET_WHEEL_CANARY" not in (pub_site / "snapshot.json").read_text(encoding="utf-8")

@@ -47,6 +47,8 @@ def _init_multiuser_repo(tmp_path: Path, name: str = "mu_repo") -> tuple[Path, e
     cfg_text = (
         "worktree:\n"
         "  enabled: false\n"
+        "brief:\n"
+        "  footer_template: portable\n"
         "team:\n"
         "  mode: multi_user\n"
         "  leader: alice\n"
