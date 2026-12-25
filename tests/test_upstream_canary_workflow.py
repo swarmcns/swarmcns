@@ -363,6 +363,7 @@ def test_install_and_init_never_copy_dogfood_watch_and_preserve_consumer_watch(
         posture="private_may_publish",
         home_dir=home_dir,
         is_tty=False,
+        vendor=True,
     )
     assert init_res["ok"] is True, init_res
     assert (dest_init / "cns" / "cns_upstream.py").is_file()

@@ -158,7 +158,8 @@ def test_v200_pyproject_version_scripts_and_server_json() -> None:
     assert srv["packages"][0]["version"] == cns_version.CNS_VERSION
 
     cns_action = (ROOT / "actions" / "cns-proof-check" / "action.yml").read_text(encoding="utf-8")
-    assert 'pkg_spec = f"swarmcns=={cns_ver}" if cns_ver else "swarmcns"' in cns_action
+    assert 'pkg_spec = f"swarmcns=={cns_ver}"' in cns_action
+    assert 'pkg_spec = "swarmcns"' in cns_action
     assert 'else "cns"' not in cns_action
 
     pub_pypi = (ROOT / ".github" / "workflows" / "publish-pypi.yml").read_text(encoding="utf-8")
