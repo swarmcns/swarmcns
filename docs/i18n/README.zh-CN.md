@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 7fee9fa35bece16ed0ffa72ea2691919f2b063a9f938e55589e4a108e8e4b7fa -->
+<!-- cns-i18n-source-sha256: d50b7540893daf7bfadcd77e2b8dc70f92e0fb481f9fe84e5b3cbc68fd42822d -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -161,11 +161,12 @@ cns ui
 
 ---
 
-## `v2.8.0` 更新亮点
+## `v2.8.1` 更新亮点
 
-- **默认 Thin Repo（`<80` 行、零内置 Python）：** `cns init` 现在仅写入 4 个 Apache-2.0 / 用户自有的声明式文件（`cns/cns_repo_config.yaml`、同意优先的 `AGENTS.md` 标记块、精简 `.gitignore` 与 `specs/CNS_HOME.md`），通过已安装的 `swarmcns` CLI 完整保留全部 8 个模块、仪表盘、GraphRAG 与 MCP 能力；离线或内置环境仍可按需使用 `--vendor`（[Thin-Repo 与蜂群加入手册](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](../../CHANGELOG.md#280--2026-12-25)）。
-- **自动跨机 `refs/cns/*` 同步与 Fork 只读降级：** Thin Repo 默认启用标准 `refs/cns/*` 命名空间的跨机同步，支持批量租约检查、跨卡片文件归属冲突拒绝、60 秒时钟偏移宽限、失败关闭的隐私过滤，以及在无写权限的 Fork 上优雅只读降级（[Thin-Repo 与蜂群加入手册](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](../../CHANGELOG.md#280--2026-12-25)）。
-- **同意优先的零改动 `cns join` 与 `cns board tail`：** 在新克隆的仓库上运行 `cns join` 即可查看在线队友、锁定文件、就绪卡片与近期隔离消息且零跟踪文件改动；仅在获得明确同意后才会发布自身在线状态（[Thin-Repo 与蜂群加入手册](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](../../CHANGELOG.md#280--2026-12-25)）。
+- **高速 HiDPI Canvas 赫布记忆图与史诗宏观视图：** **图表 → 赫布记忆图**现已升级为流畅的 HiDPI 2D Canvas，提供真正区分的三套透镜（**语义 + 跨史诗**、带**仅实时**开关的**热点路径**、以及**全量 + 代码重叠**）、可调**连线上限**（`250–全部`）、5 个关系筛选标签、带曲线通道与面包屑下钻的**史诗宏观视图**、消除歧义的节点标签以及 14 种语言的键盘导航（[仪表盘导览](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#281--2026-12-25`](../../CHANGELOG.md#281--2026-12-25)）。
+- **实时 vs 回填洞察与更安静的历史诊断：** 侧边栏新增三大面板展示**关键决策与规格**、**跨史诗代码热点**与**实时代理召回 vs 回填**，并配备按查看者隔离的 `ETag`/`304` 缓存与旧版数据库只读兼容；已完成的早期无台账史诗在 `cns doctor` 中静默报告为 `INFO`，避免产生多余的清理卡片（[仪表盘导览](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#281--2026-12-25`](../../CHANGELOG.md#281--2026-12-25)）。
+
+- **Thin-Repo 默认模式、自动 `refs/cns/*` 同步与零差异 `cns join`（`v2.8.0`）：** `cns init` 仅写入 4 个声明式文件（`<80` 行、零内嵌 Python，`--vendor` 保持可选），开启带分叉只读降级的跨机同步，并引入基于同意的 `cns join` 与 `cns board tail`（[Thin-Repo 与蜂群加入手册](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](../../CHANGELOG.md#280--2026-12-25)）。
 
 ### 近期发布
 
@@ -244,7 +245,7 @@ cns upstream status
 
 SwarmCNS 诞生于跨 Cursor、Claude Code、Codex 和 Antigravity 编写约 **1500 万行智能体代码**的实战之中——随后使用 SwarmCNS 自身来协调针对其代码库的多 IDE 超级蜂群。该项目由 **Nova Spivack** 创建并维护，由以下工具协同构建：
 
-1. **Antigravity** — 贯穿 SwarmCNS `v0.1` 至 `v2.8.0` 的主要构建者与多智能体超级蜂群编排器，主导了 Git 原生核心 CLI、MCP 服务器、本地仪表盘、可选模块与形式化验证套件。
+1. **Antigravity** — 贯穿 SwarmCNS `v0.1` 至 `v2.8.1` 的主要构建者与多智能体超级蜂群编排器，主导了 Git 原生核心 CLI、MCP 服务器、本地仪表盘、可选模块与形式化验证套件。
 2. **Claude Code** — 跨 IDE 协同开发、可选 Theory & Reasoning 模块贡献与多会话测试。
 3. **Codex** — 跨 IDE 协同测试、CLI 打磨与代码审查。
 4. **Grok Build（原 Cursor）** — 跨 IDE 协同测试、工作区集成与界面迭代。

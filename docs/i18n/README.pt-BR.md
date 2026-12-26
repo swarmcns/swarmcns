@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 7fee9fa35bece16ed0ffa72ea2691919f2b063a9f938e55589e4a108e8e4b7fa -->
+<!-- cns-i18n-source-sha256: d50b7540893daf7bfadcd77e2b8dc70f92e0fb481f9fe84e5b3cbc68fd42822d -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — O Sistema Nervoso Central para Agentes de Código IA](../../docs/images/swarmcns-cover.png)
 
@@ -161,11 +161,12 @@ Ou cole o **[Prompt de Início](../../instructions/GET_STARTED_PROMPT.md)** em q
 
 ---
 
-## Novidades na `v2.8.0`
+## Novidades na `v2.8.1`
 
-- **Thin-Repo Padrão (`<80` linhas, zero Python embutido):** `cns init` agora grava apenas quatro arquivos declarativos Apache-2.0 / do usuário (`cns/cns_repo_config.yaml`, bloco marcador `AGENTS.md` com consentimento explícito, `.gitignore` mínimo e `specs/CNS_HOME.md`) mantendo acesso completo aos 8 módulos, Dashboard, GraphRAG e MCP via sua CLI `swarmcns` — `--vendor` segue opcional para repositórios isolados ([Manual Thin-Repo e Swarm Join](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](../../CHANGELOG.md#280--2026-12-25)).
-- **Sincronização `refs/cns/*` Automática e Fallback Somente Leitura em Forks:** Thin Repos ativam sincronização entre máquinas em `refs/cns/*` com checagens em lote, recusa de colisão entre cartões, tolerância de relógio de 60 segundos, filtro de privacidade fail-closed e visibilidade somente leitura em forks sem permissão de push ([Manual Thin-Repo e Swarm Join](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](../../CHANGELOG.md#280--2026-12-25)).
-- **`cns join` Zero-Diff com Consentimento e `cns board tail`:** Execute `cns join` em um clone novo para inspecionar colegas ativos, arquivos travados, cartões prontos e mensagens isoladas sem nenhum diff em arquivos rastreados — publicando presença apenas com consentimento explícito ([Manual Thin-Repo e Swarm Join](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](../../CHANGELOG.md#280--2026-12-25)).
+- **Grafo de Memória Hebbiana em Canvas HiDPI e Visão Macro de Épicos:** **Grafos → Memória Hebbiana** agora é renderizado em um Canvas 2D HiDPI rápido com lentes realmente distintas (**Semântico + Entre Épicos**, **Trilhas quentes** com opção **Somente ao vivo** e **Completo + Código compartilhado**), **Limite de arestas** ajustável (`250–Todas`), 5 filtros de relação, **Visão Macro de Épicos** com vias curvas e trilha de navegação, rótulos desambiguados e navegação por teclado em 14 idiomas ([Tour do Painel](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#281--2026-12-25`](../../CHANGELOG.md#281--2026-12-25)).
+- **Insights Ao Vivo vs Preenchimento e diagnósticos legados mais silenciosos:** Três novos painéis laterais destacam **Decisões e especificações estruturais**, **Pontos quentes de código entre épicos** e **Recuperação ao vivo vs preenchimento**, com cache `ETag`/`304` isolado por visualizador e compatibilidade somente leitura com bancos anteriores; épicos concluídos pré-registro aparecem como `INFO` discreto no `cns doctor` sem gerar cartões de limpeza ruidosos ([Tour do Painel](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#281--2026-12-25`](../../CHANGELOG.md#281--2026-12-25)).
+
+- **Thin-Repo padrão, sincronização `refs/cns/*` e `cns join` zero-diff (`v2.8.0`):** `cns init` grava apenas quatro arquivos declarativos Apache-2.0 / do usuário (`<80` linhas, zero Python embutido; `--vendor` segue opcional), ativa sincronização entre máquinas com fallback somente leitura em forks e traz `cns join` e `cns board tail` ([Manual Thin-Repo e Swarm Join](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](../../CHANGELOG.md#280--2026-12-25)).
 
 ### Releases Recentes
 
@@ -243,7 +244,7 @@ Veja todos os subcomandos, operações do quadro Metaswarm, checagens de sandbox
 
 O SwarmCNS nasceu ao escrever cerca de **15 milhões de linhas de código agêntico** entre Cursor, Claude Code, Codex e Antigravity — e então usar o próprio SwarmCNS para coordenar Metaswarms multi-IDE na sua própria base de código. Criado e mantido por **Nova Spivack**, o SwarmCNS foi desenvolvido colaborativamente entre:
 
-1. **Antigravity** — Construtor principal e orquestrador de Metaswarms multiagente da `v0.1` até a `v2.8.0`, conduzindo a CLI central nativa em Git, o servidor MCP, o Dashboard local, módulos opcionais e a suíte de verificação formal.
+1. **Antigravity** — Construtor principal e orquestrador de Metaswarms multiagente da `v0.1` até a `v2.8.1`, conduzindo a CLI central nativa em Git, o servidor MCP, o Dashboard local, módulos opcionais e a suíte de verificação formal.
 2. **Claude Code** — Codesenvolvimento multi-IDE, contribuições para o módulo opcional de Teoria e Raciocínio e testes entre múltiplas sessões.
 3. **Codex** — Testes de coordenação multi-IDE, refinamento da CLI e revisões de código.
 4. **Grok Build (antigo Cursor)** — Testes de coordenação multi-IDE, integração de workspace e iteração de UI.

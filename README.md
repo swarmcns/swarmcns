@@ -159,11 +159,12 @@ Or paste the **[Get Started Prompt](instructions/GET_STARTED_PROMPT.md)** into a
 
 ---
 
-## What's New in `v2.8.0`
+## What's New in `v2.8.1`
 
-- **Thin-Repo Default (`<80` Lines, Zero Vendored Python):** `cns init` now writes just four Apache-2.0 / user-owned declarative files (`cns/cns_repo_config.yaml`, consent-first `AGENTS.md` marker block, minimal `.gitignore`, and `specs/CNS_HOME.md`) with full access to all 8 modules, Dashboard, GraphRAG, and MCP from your installed `swarmcns` CLI — keeping `--vendor` opt-in for air-gapped or vendored repos ([Thin-Repo & Swarm Join Handbook](docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](CHANGELOG.md#280--2026-12-25)).
-- **Automatic Cross-Machine `refs/cns/*` Sync & Fork Read-Only Fallback:** Thin Repos enable cross-machine sync across canonical `refs/cns/*` namespaces with batched lease checks, cross-card file-ownership collision refusal, 60-second clock-skew grace, fail-closed privacy filtering, and graceful read-only visibility on push-denied forks ([Thin-Repo & Swarm Join Handbook](docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](CHANGELOG.md#280--2026-12-25)).
-- **Consent-First Zero-Diff `cns join` & `cns board tail`:** Run `cns join` on a fresh clone to inspect active teammates, locked files, ready cards, and recent fenced messages with zero tracked-file diff — publishing your presence only with explicit consent ([Thin-Repo & Swarm Join Handbook](docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](CHANGELOG.md#280--2026-12-25)).
+- **Fast HiDPI Canvas Hebbian Memory Graph & Epic Macro View:** **Graphs → Hebbian Memory** now renders on a smooth HiDPI 2D Canvas with genuinely distinct **Semantic + Cross-Epic**, **Hot Trails** (with a **Live only** toggle), and **Full + Code Overlap** lenses, an adjustable **Edge limit** (`250–All`), 5 relation filter pills, an **Epic Macro View** with curved cross-epic highway lanes and drill-down breadcrumbs, disambiguated epic/card labels, and full keyboard navigation across 14 languages ([Dashboard Tour](docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#281--2026-12-25`](CHANGELOG.md#281--2026-12-25)).
+- **Live-vs-Backfill Insights & Quieter Legacy Diagnostics:** Three new sidebar panels highlight **Load-Bearing Decisions & Specs**, **Cross-Epic Code Hotspots**, and **Live Agent Recall vs Backfill** backed by viewer-isolated `ETag`/`304` caching and pre-v2.8.1 read-only database compatibility, while completed pre-ledger epics report as quiet `INFO` notices in `cns doctor` instead of triggering noisy housekeeping cards ([Dashboard Tour](docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#281--2026-12-25`](CHANGELOG.md#281--2026-12-25)).
+
+- **Thin-Repo Default, Auto `refs/cns/*` Sync & Zero-Diff `cns join` (`v2.8.0`):** `cns init` writes just four Apache-2.0 / user-owned declarative files (`<80` lines, zero vendored Python; `--vendor` remains opt-in), enables cross-machine `refs/cns/*` sync with fork read-only fallback, and introduces consent-first zero-diff `cns join` and `cns board tail` ([Thin-Repo & Swarm Join Handbook](docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](CHANGELOG.md#280--2026-12-25)).
 
 ### Recent Releases
 
@@ -242,7 +243,7 @@ See every subcommand, Metaswarm board operation, sandbox check, and MCP server f
 
 SwarmCNS grew out of writing roughly **15 million lines of agentic code** across Cursor, Claude Code, Codex, and Antigravity — then using SwarmCNS itself to coordinate multi-IDE Metaswarms on its own codebase. Created and maintained by **Nova Spivack**, SwarmCNS has been built collaboratively across:
 
-1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.8.0`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
+1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.8.1`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
 2. **Claude Code** — Cross-IDE co-development, optional Theory & Reasoning module contributions, and multi-session testing.
 3. **Codex** — Cross-IDE coordination testing, CLI refinement, and code reviews.
 4. **Grok Build (formerly Cursor)** — Cross-IDE coordination testing, workspace integration, and UI iteration.

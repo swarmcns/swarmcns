@@ -2,7 +2,7 @@
 
 > SwarmCNS™ (CNS) is a Fair Source (`FSL-1.1-Apache-2.0` Core + `Apache-2.0` Edge), Git-native Central Nervous System for AI coding agents and swarms (`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`, MCP: `cns-mcp`). It connects coding agents across chats, IDEs, and machines in plain Git-versioned Markdown/YAML files with zero cloud server, zero database, and zero mandatory API keys.
 
-- **Version:** `v2.8.0`
+- **Version:** `v2.8.1`
 - **Repository:** https://github.com/swarmcns/swarmcns
 - **PyPI:** `swarmcns` (`cns`, `cns-mcp`)
 - **Official MCP Registry ID:** `ai.swarmcns/swarmcns` ([server.json](server.json))
@@ -22,9 +22,9 @@
 - **CLI:** `cns` / `swarmcns` / `python3 cns/epic.py` (`cns init [--vendor] [--no-auto-sync] [--with-starter] [--profile light|full]`, `cns join [--read-only] [--yes]`, `cns board tail`, `cns upgrade-profile`, `cns hints`, `cns preflight`, `cns resolve`, `cns today`, `cns new`, `cns claim [--recall]`, `cns verify`, `cns release`, `cns checkpoint`, `cns stale --rerun`, `cns knowledge coverage`, `cns qa-gate devcontainer`, `cns upstream init|check|ack|status|sweep`, `cns cloud init|status|verify`, `cns chain`, `cns followon`, `cns digest --strategy`, `cns recall --scopes [--backfill-hebbian]`, `cns find --scopes --since`, `cns rewind`, `cns board`, `cns ambient`, `cns openapi`, `cns intake`, `cns housekeep`, `cns usage leaderboard --since-days --billing-mode`, `cns site service install|uninstall|status|restart`, `cns doctor`, `cns check-pr`, `cns top`, `cns ui`)
 - **MCP Server:** `cns-mcp` / `~/.cns/bin/cns mcp serve` (`stdio` default + loopback Streamable-HTTP `--transport http` with per-token `allowed_scopes`), exposing `88` tools across `7` Lean 4–verified profiles (`core` 20 default, `cloud_worker` 14, `readonly` 45, `owner_readonly` 45, `inbox_only` 2, `cos` 86, `full` 88), `16` `--client` presets, and zero-dep agent framework recipes (`examples/integrations/agent-frameworks/`: LangGraph, CrewAI, Google ADK, OpenAI Agents SDK).
 - **ACP Server:** `cns acp serve` (native Agent Client Protocol JSON-RPC 2.0 adapter)
-- **Local Dashboard:** `cns ui` / `python3 cns/epic.py site serve --writable` (strictly loopback `127.0.0.1`, zero-CDN, 14 languages including Arabic & Hebrew RTL, `2,896` UI keys, interactive Hebbian Memory Graph, FinOps Prompt Cache Hit % & opt-in default-OFF Auto-Import IDE Costs, opt-in always-on `cns site service` with upgrade auto-restart)
+- **Local Dashboard:** `cns ui` / `python3 cns/epic.py site serve --writable` (strictly loopback `127.0.0.1`, zero-CDN, 14 languages including Arabic & Hebrew RTL, `2,944` UI keys, HiDPI 2D Canvas Hebbian Memory Graph with Epic Macro View & Operator Insights, FinOps Prompt Cache Hit % & opt-in default-OFF Auto-Import IDE Costs, opt-in always-on `cns site service` with upgrade auto-restart)
 - **Native IDE Hooks:** Antigravity `PreInvocation`/`PreToolUse`/`Stop` hooks, Claude Code hooks, and zero-dependency OpenCode TypeScript plugin (`plugins/opencode-swarmcns/cns.ts` via `scripts/install_plugin.py --target opencode`, audited by `cns doctor` `DOC-10` & `cns verify-repo`)
-- **Repo-as-Carrier, Cloud Agents, Hebbian Memory & Doctor Hardening (`v2.7.0`–`v2.8.0`):** `v2.8.0` makes Thin-Repo declarative setup (`<80` lines, zero vendored Python) the default with automatic cross-machine `refs/cns/*` sync, fork read-only fallback, and consent-first zero-diff `cns join` + `cns board tail`. `v2.7.0`–`v2.7.6` add 7-platform cloud agent adapters (`cns cloud init`, `cloud_worker` 14-tool MCP profile), safe legacy dual-read migration, auto-sentinel cleanup, scoped `DOC-24` IDE MCP audits, the interactive **Graphs → Hebbian Memory** view, direct citation reinforcement on `cns release --status done` + opt-in `cns claim --recall`, and automatic one-time historical Hebbian backfill (`cns recall --backfill-hebbian`).
+- **Hebbian Canvas UX, Repo-as-Carrier, Cloud Agents & Doctor Hardening (`v2.7.0`–`v2.8.1`):** `v2.8.1` upgrades **Graphs → Hebbian Memory** to a HiDPI 2D Canvas with distinct lenses, Edge Limit (`250–All`), relation filter pills, Epic Macro View drill-down, 3 Operator Insights panels (load-bearing decisions/specs, cross-epic hotspots, live recall vs backfill), viewer-isolated `ETag`/`304` caching, and quieter `INFO`-level `DOC-05` diagnostics for completed pre-ledger epics. `v2.8.0` makes Thin-Repo declarative setup (`<80` lines, zero vendored Python) the default with automatic cross-machine `refs/cns/*` sync, fork read-only fallback, and consent-first zero-diff `cns join` + `cns board tail`. `v2.7.0`–`v2.7.6` add 7-platform cloud agent adapters (`cns cloud init`, `cloud_worker` 14-tool MCP profile), safe legacy dual-read migration, auto-sentinel cleanup, scoped `DOC-24` IDE MCP audits, the interactive **Graphs → Hebbian Memory** view, direct citation reinforcement on `cns release --status done` + opt-in `cns claim --recall`, and automatic one-time historical Hebbian backfill (`cns recall --backfill-hebbian`).
 
 ## Key Documentation
 
@@ -43,7 +43,7 @@
 - [docs/VERIFICATION.md](docs/VERIFICATION.md): Formal verification inventory (87 Lean 4 modules / 759 public / 939 total theorems, 14 TLA+ models / 28 configs, AST ratchets, chaos sims)
 - [SECURITY.md](SECURITY.md): Threat model, zero-trust joiner sandboxing, privacy postures, and vulnerability reporting
 - [docs/LICENSING.md](docs/LICENSING.md): Plain-English Fair Source (`FSL-1.1-Apache-2.0`) and `Apache-2.0` Edge licensing guide
-- [CHANGELOG.md](CHANGELOG.md): Full release history (`v0.1.0` through `v2.8.0`)
+- [CHANGELOG.md](CHANGELOG.md): Full release history (`v0.1.0` through `v2.8.1`)
 
 ## Operational Handbooks & Examples
 

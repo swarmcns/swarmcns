@@ -1,5 +1,26 @@
 # Changelog
 
+## 2.8.1 — 2026-12-25
+
+### Changed
+- **Hebbian Memory Graph HiDPI 2D Canvas Overhaul (`framework/site_assets/app.js`, `framework/site_assets/styles.css`, `framework/site_assets/i18n/*.json`):**
+  - Replaced the SVG hairball (`#hebbianSvg`) with a single HiDPI 2D `<canvas id="hebbianCanvas">` rendering both **Macro View** and **Card Detail View** using 6 batched stroke buckets (zero `ctx.shadowBlur`, `2.2×` width `0.22` alpha glow), pre-resolved edge tuples with scaled force-layout iterations, `64px` spatial-hash edge hit-testing with `requestAnimationFrame` throttling, RTL-safe canvas direction, offscreen PNG export compositing over `--bg-surface`, and keyboard navigation (`[`/`]`/Arrows, `Enter`, `Backspace`, `0/+/-/Escape`) with `#hebbianA11yLive` announcements.
+  - Made all three lenses genuinely distinct: **Semantic + Cross-Epic** (`>=35%` cross-epic semantic, soft `<=25%` per-epic cap), **Hot Trails** (live recall prioritized ahead of backfill seeds, bypassing `minWeight` for live hits, plus `[All reinforced | Live only]` switch), and **Full + Code Overlap** (`>=40%` `owns_paths` cross-epic first + `>=25%` cross-epic semantic). Query-highlighted edges stay exempt from trimming.
+  - Added an adjustable **Edge Limit** dropdown (`250 | 500 | 1000 | 2000 | All`, default `500`, persisted under `cns_hebbian_edge_limit`), 5 toggleable **Relation Filter Pills** (`depends_on`, `decisions`, `spec`, `promoted_from`, `owns_paths`), disambiguated `E062/S1-01` node labels across canvas/tooltips/inspector/lists, and full 14-locale RTL localization (`2,944` UI keys × `14` locales).
+
+### Added
+- **Epic Macro View, Drill-Down & 3 Operator Insights Panels (`framework/site_assets/app.js`, `framework/site_assets/styles.css`):**
+  - Added **Epic Macro View** (`cns_hebbian_view_mode`, auto-macro when viewing `All Epics` with `>120` nodes) aggregating epics into `sqrt(totalNodes)` super-nodes connected by up to 3 curved Bézier cross-epic highway lanes (`lineage`, `governance`, `code_overlap`), single-click Epic Summary, double-click / `Enter` / button drill-down into card detail, and a 1-click breadcrumb back to **All Epics (Macro)**.
+  - Added 3 localized, `esc()`-escaped Operator Insights sidebar panels: **Load-Bearing Decisions & Specs**, **Cross-Epic Code Hotspots**, and **Live Agent Recall vs Backfill** (split bar plus honest empty state when zero live queries have run yet).
+- **Live-vs-Backfill Schema, Privacy-Filtered Hotspots & Viewer-Isolated ETag Cache (`framework/cns_recall.py`, `framework/cns_recall_shards.py`, `framework/cns_site.py`):**
+  - Added `source` (`'backfill'` | signal kind) and `organic_hits` columns to `edge_reinforcement_public`, `edge_reinforcement_private`, and shard reinforcement tables with idempotent migration and `PRAGMA table_info(...)` read-only pre-v2.8.1 DB compatibility. Exposes `is_live_recall`, `stats.live_reinforced_edges`, `stats.backfill_reinforced_edges`, and privacy-filtered `stats.top_shared_paths` (capped at `15`, `>=2` distinct epics, excluding private paths).
+  - Replaced `SELECT * FROM docs` with explicit non-`body` columns in graph export paths and added a viewer-isolated `(repo_id, viewer_clearance_hash, recall_db_mtime_ns)` `(etag, raw_bytes)` cache on `GET /api/recall/graph` for sub-millisecond `304` responses.
+
+### Fixed
+- **Fail-Closed `DOC-05` Legacy Complete Pre-Ledger Polish & Housekeep Guard (`framework/cns_doctor.py`, `framework/cns_housekeep.py`):**
+  - Downgrades `status: complete` epics in `cns doctor` (`DOC-05`) from `warning` to `info` (`epic_summary["pre_ledger_historical"]`, propagated through cross-repo subprocess JSON reporting) **only** when every error strictly matches the anchored missing-mirror `re.fullmatch` predicate. Any hash mismatch, missing evidence, mutated file, `reads_paths` drift, or non-`complete` epic stays fail-closed in `failing`.
+  - Updated `framework/cns_housekeep.py` to skip `DOC-05` findings with `severity == "info"` so Housekeep never auto-files intake cards for historical pre-ledger epics.
+
 ## 2.8.0 — 2026-12-25
 
 ### Added

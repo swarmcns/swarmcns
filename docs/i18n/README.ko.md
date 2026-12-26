@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 7fee9fa35bece16ed0ffa72ea2691919f2b063a9f938e55589e4a108e8e4b7fa -->
+<!-- cns-i18n-source-sha256: d50b7540893daf7bfadcd77e2b8dc70f92e0fb481f9fe84e5b3cbc68fd42822d -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 코딩 에이전트를 위한 중앙 신경계](../../docs/images/swarmcns-cover.png)
 
@@ -161,11 +161,12 @@ cns ui
 
 ---
 
-## `v2.8.0` 새로운 기능
+## `v2.8.1` 새로운 기능
 
-- **Thin-Repo 기본값(`<80`줄, 벤더링 Python 제로):** `cns init`은 이제 Apache-2.0 / 사용자 소유 선언적 파일 4개(`cns/cns_repo_config.yaml`, 동의 우선 `AGENTS.md` 마커 블록, 최소 `.gitignore`, `specs/CNS_HOME.md`)만 작성하며, 설치된 `swarmcns` CLI로 8개 모듈·대시보드·GraphRAG·MCP를 그대로 제공합니다(에어갭 환경은 `--vendor` 옵션 유지)([Thin-Repo 및 스웜 합류 핸드북](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](../../CHANGELOG.md#280--2026-12-25)).
-- **자동 크로스 머신 `refs/cns/*` 동기화 및 포크 읽기 전용 폴백:** Thin Repo는 정규 `refs/cns/*` 네임스페이스의 자동 동기화를 활성화해 배치 리스 확인, 카드 간 파일 소유권 충돌 거부, 60초 시계 오차 유예, fail-closed 프라이버시 필터링, 쓰기 거부 포크에서의 안전한 읽기 전용 표시를 제공합니다([Thin-Repo 및 스웜 합류 핸드북](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](../../CHANGELOG.md#280--2026-12-25)).
-- **동의 우선 제로-diff `cns join` 및 `cns board tail`:** 새 클론에서 `cns join`을 실행하면 추적 파일 변경 없이 활성 동료, 잠긴 파일, 준비된 카드, 최근 격리 메시지를 확인하며, 현재 상태 공개는 명시적 동의 후에만 이루어집니다([Thin-Repo 및 스웜 합류 핸드북](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](../../CHANGELOG.md#280--2026-12-25)).
+- **고속 HiDPI Canvas 헵 기억 그래프 & 에픽 매크로 보기:** **그래프 → 헵 기억 그래프**가 매끄러운 HiDPI 2D Canvas로 전환되어 뚜렷하게 구분되는 3가지 렌즈(**의미 + 교차 에픽**, **실시간만** 토글이 포함된 **핫 경로**, **전체 + 코드 중복**), 조절 가능한 **연결선 한도**(`250–전체`), 5개 관계 필터 알약, 곡선 교차 레인 및 탐색 경로가 있는 **에픽 매크로 보기**, 명확한 에픽/카드 라벨, 14개 언어 키보드 탐색을 제공합니다([대시보드 투어](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#281--2026-12-25`](../../CHANGELOG.md#281--2026-12-25)).
+- **실시간 vs 백필 인사이트 & 조용해진 레거시 진단:** 3개의 새 사이드바 패널이 **핵심 결정 및 명세**, **에픽 간 코드 핫스팟**, **실시간 에이전트 회상 vs 백필**을 표시하며 뷰어 격리 `ETag`/`304` 캐시와 이전 DB 읽기 전용 호환을 지원합니다. 완료된 기존 원장 이전 에픽은 `cns doctor`에서 조용한 `INFO`로 표시되어 불필요한 정리 카드를 만들지 않습니다([대시보드 투어](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#281--2026-12-25`](../../CHANGELOG.md#281--2026-12-25)).
+
+- **Thin-Repo 기본값, 자동 `refs/cns/*` 동기화 & 제로-diff `cns join`(`v2.8.0`):** `cns init`은 4개의 선언적 파일(`<80`줄, 벤더링 Python 제로, `--vendor` 선택)만 생성하며 포크 읽기 전용 폴백과 동의 우선 `cns join`·`cns board tail`을 제공합니다([Thin-Repo 및 스웜 합류 핸드북](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](../../CHANGELOG.md#280--2026-12-25)).
 
 ### 최근 릴리스
 
@@ -246,7 +247,7 @@ cns upstream status
 
 SwarmCNS는 Cursor, Claude Code, Codex, Antigravity를 넘나들며 약 **1,500만 줄의 에이전트 코드**를 작성한 경험에서 탄생했으며, 이후 SwarmCNS 자체를 사용해 자사 코드베이스의 멀티 IDE 메타스웜을 조율하며 성장했습니다. **Nova Spivack**이 제작·유지보수하고 있으며 다음 도구들이 협업해 구축했습니다:
 
-1. **Antigravity** — SwarmCNS `v0.1`부터 `v2.8.0`까지 주 빌더이자 멀티 에이전트 메타스웜 오케스트레이터로서 Git 네이티브 핵심 CLI, MCP 서버, 로컬 대시보드, 선택 모듈, 정형 검증 스위트를 주도.
+1. **Antigravity** — SwarmCNS `v0.1`부터 `v2.8.1`까지 주 빌더이자 멀티 에이전트 메타스웜 오케스트레이터로서 Git 네이티브 핵심 CLI, MCP 서버, 로컬 대시보드, 선택 모듈, 정형 검증 스위트를 주도.
 2. **Claude Code** — 크로스 IDE 공동 개발, 선택형 Theory & Reasoning 모듈 기여, 멀티 세션 테스트.
 3. **Codex** — 크로스 IDE 조율 테스트, CLI 개선, 코드 리뷰.
 4. **Grok Build (구 Cursor)** — 크로스 IDE 조율 테스트, 워크스페이스 통합, UI 개선.
