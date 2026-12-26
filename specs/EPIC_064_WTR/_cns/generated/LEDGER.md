@@ -8,18 +8,18 @@
 
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| S1 | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 7 |
-| S2 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| S3 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **9** | **0** | **0** | **0** | **0** | **0** | **0** | **9** |
+| S1 | 0 | 0 | 0 | 7 | 0 | 0 | 0 | 7 |
+| S2 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| S3 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
+| **Total** | **0** | **0** | **0** | **9** | **0** | **0** | **0** | **9** |
 
 ## Spec coverage
 
 | Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
 |---|---|---|---|---|
-| 064_000_WTR_MASTER_ORCHESTRATION | 064_000_WTR_MASTER_ORCHESTRATION: 0 of 1 done | — | — | S3-01 |
-| 064_001_WTR_WORKTREE_RACE_MERGE_SAFETY_AND_HERDR | 064_001_WTR_WORKTREE_RACE_MERGE_SAFETY_AND_HERDR: 0 of 5 done | — | — | S1-01, S1-02, S1-03, S1-04, S2-01 |
-| 064_002_WTR_DASHBOARD_PERF_AND_HEBBIAN_UX | 064_002_WTR_DASHBOARD_PERF_AND_HEBBIAN_UX: 0 of 4 done | — | — | S1-05, S1-06, S1-07, S2-01 |
+| 064_000_WTR_MASTER_ORCHESTRATION | 064_000_WTR_MASTER_ORCHESTRATION: 1 of 1 done | — | — | S3-01 |
+| 064_001_WTR_WORKTREE_RACE_MERGE_SAFETY_AND_HERDR | 064_001_WTR_WORKTREE_RACE_MERGE_SAFETY_AND_HERDR: 5 of 5 done | — | — | S1-01, S1-02, S1-03, S1-04, S2-01 |
+| 064_002_WTR_DASHBOARD_PERF_AND_HEBBIAN_UX | 064_002_WTR_DASHBOARD_PERF_AND_HEBBIAN_UX: 4 of 4 done | — | — | S1-05, S1-06, S1-07, S2-01 |
 
 ## Cards
 
@@ -27,22 +27,22 @@
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S1-01](../work/S1-01.md) | Per-slot worktree port allocation, OS read-only verifier mode, discard backup refs & Lean 4 #88 | todo | — | — | — | — | — |
-| [S1-02](../work/S1-02.md) | Best-of-N worktree race, ranked SHA-256 compare, detached CAS land & Lean 4 #89 | todo | — | — | — | — | S1-01 |
-| [S1-03](../work/S1-03.md) | outside_conflict merge-resolution audit CLI & optional check-pr hook | todo | — | — | — | — | — |
-| [S1-04](../work/S1-04.md) | Thin Apache-2.0 Herdr plugin, PRIV-06-safe herdr-dagr JSON export & Herdr guide | todo | — | — | — | — | — |
-| [S1-05](../work/S1-05.md) | Fix 4s O(Events x Cards) FinOps scan in enrich_board_payload, cached /api/board & completed-epic proof_readiness | todo | — | — | — | — | — |
-| [S1-06](../work/S1-06.md) | Hebbian Canvas light-dark() theme fix (P0), Macro controls/KPIs, pop-open Legend & super-node collision layout | todo | — | — | — | — | — |
-| [S1-07](../work/S1-07.md) | Progressive Overview-first Dashboard App Shell (<100ms TTFB), <400KB Overview tier & background tab hydration | todo | — | — | — | — | S1-05, S1-06 |
+| [S1-01](../work/S1-01.md) | Per-slot worktree port allocation, OS read-only verifier mode, discard backup refs & Lean 4 #88 | done | — | — | — | — | — |
+| [S1-02](../work/S1-02.md) | Best-of-N worktree race, ranked SHA-256 compare, detached CAS land & Lean 4 #89 | done | — | — | — | — | S1-01 |
+| [S1-03](../work/S1-03.md) | outside_conflict merge-resolution audit CLI & optional check-pr hook | done | — | — | — | — | — |
+| [S1-04](../work/S1-04.md) | Thin Apache-2.0 Herdr plugin, PRIV-06-safe herdr-dagr JSON export & Herdr guide | done | — | — | — | — | — |
+| [S1-05](../work/S1-05.md) | Fix 4s O(Events x Cards) FinOps scan in enrich_board_payload, cached /api/board & completed-epic proof_readiness | done | — | — | — | — | — |
+| [S1-06](../work/S1-06.md) | Hebbian Canvas light-dark() theme fix (P0), Macro controls/KPIs, pop-open Legend & super-node collision layout | done | — | — | — | — | — |
+| [S1-07](../work/S1-07.md) | Progressive Overview-first Dashboard App Shell (<100ms TTFB), <400KB Overview tier & background tab hydration | done | — | — | — | — | S1-05, S1-06 |
 
 ### S2
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S2-01](../work/S2-01.md) | MCP/Dashboard worktree race & audit surfaces, 14-locale i18n, 50th handbook & v2.9.0 sync | todo | — | — | — | — | S1-01, S1-02, S1-03, S1-04, S1-05, S1-06, S1-07 |
+| [S2-01](../work/S2-01.md) | MCP/Dashboard worktree race & audit surfaces, 14-locale i18n, 50th handbook & v2.9.0 sync | done | — | — | — | — | S1-01, S1-02, S1-03, S1-04, S1-05, S1-06, S1-07 |
 
 ### S3
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S3-01](../work/S3-01.md) | Formal verification, Gate 5B live QA, Cold Cross-Model @verifier & v2.9.0 Release (Gates 0-6) | todo | — | — | — | — | S2-01 |
+| [S3-01](../work/S3-01.md) | Formal verification, Gate 5B live QA, Cold Cross-Model @verifier & v2.9.0 Release (Gates 0-6) | done | — | — | — | — | S2-01 |

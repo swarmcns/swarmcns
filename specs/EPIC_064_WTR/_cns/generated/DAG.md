@@ -4,15 +4,7 @@
 
 ## Ready now (status todo, every dependency done)
 
-### Lane (no lane)
-
-#### Stream (no stream)
-
-- [S1-06](../work/S1-06.md) — Hebbian Canvas light-dark() theme fix (P0), Macro controls/KPIs, pop-open Legend & super-node collision layout
-- [S1-01](../work/S1-01.md) — Per-slot worktree port allocation, OS read-only verifier mode, discard backup refs & Lean 4 #88
-- [S1-03](../work/S1-03.md) — outside_conflict merge-resolution audit CLI & optional check-pr hook
-- [S1-04](../work/S1-04.md) — Thin Apache-2.0 Herdr plugin, PRIV-06-safe herdr-dagr JSON export & Herdr guide
-- [S1-05](../work/S1-05.md) — Fix 4s O(Events x Cards) FinOps scan in enrich_board_payload, cached /api/board & completed-epic proof_readiness
+_None._
 
 ## In progress
 
@@ -28,40 +20,8 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-4 cards: S1-01 (todo) → S1-02 (todo) → S2-01 (todo) → S3-01 (todo)
+_No open cards._
 
 ## Graph (open cards only; done and dropped cards omitted)
 
-```mermaid
-graph TD
-  classDef todo fill:#ffffff,stroke:#888888
-  classDef in_progress fill:#dbeafe,stroke:#1d4ed8
-  classDef blocked fill:#fee2e2,stroke:#b91c1c
-  classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
-  subgraph stage_S1 [S1]
-    S1_01["S1-01 · Per-slot worktree port allocation, OS read-only verifier mo…"]:::todo
-    S1_02["S1-02 · Best-of-N worktree race, ranked SHA-256 compare, detached C…"]:::todo
-    S1_03["S1-03 · outside_conflict merge-resolution audit CLI & optional chec…"]:::todo
-    S1_04["S1-04 · Thin Apache-2.0 Herdr plugin, PRIV-06-safe herdr-dagr JSON…"]:::todo
-    S1_05["S1-05 · Fix 4s O(Events x Cards) FinOps scan in enrich_board_payloa…"]:::todo
-    S1_06["S1-06 · Hebbian Canvas light-dark() theme fix (P0), Macro controls/…"]:::todo
-    S1_07["S1-07 · Progressive Overview-first Dashboard App Shell (<100ms TTFB…"]:::todo
-  end
-  subgraph stage_S2 [S2]
-    S2_01["S2-01 · MCP/Dashboard worktree race & audit surfaces, 14-locale i18…"]:::todo
-  end
-  subgraph stage_S3 [S3]
-    S3_01["S3-01 · Formal verification, Gate 5B live QA, Cold Cross-Model @ver…"]:::todo
-  end
-  S1_01 --> S1_02
-  S1_05 --> S1_07
-  S1_06 --> S1_07
-  S1_01 --> S2_01
-  S1_02 --> S2_01
-  S1_03 --> S2_01
-  S1_04 --> S2_01
-  S1_05 --> S2_01
-  S1_06 --> S2_01
-  S1_07 --> S2_01
-  S2_01 --> S3_01
-```
+_No open cards._

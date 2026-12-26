@@ -1,0 +1,25 @@
+EOS Verification Receipt (v2.9.0)
+Card: S2-01
+Epic: EPIC_064_WTR
+Agent: w-s201
+Git HEAD: 88b3201418050a0a2dd54d9b69667aa4aca4a59a
+Owned Files SHA-256: sha256:9bee84b0eeaf51e4bc4b376613da198c947df98c1c9255c7d87ea0fb811f1f96
+Writer Tool: antigravity
+Command: /usr/bin/python3 -m pytest -q -W ignore::UserWarning tests/test_v290_surfaces.py tests/test_i18n_v110.py tests/test_cns_assistant.py
+Status: PASS
+Exit Code: 0
+Started (UTC): 2026-12-26T03:36:13Z
+Finished (UTC): 2026-12-26T03:36:21Z
+Duration (s): 7.872
+Receipt Schema: v2
+Claim Epoch: 1
+Command Argv JSON: ["/usr/bin/python3", "-m", "pytest", "-q", "-W", "ignore::UserWarning", "tests/test_v290_surfaces.py", "tests/test_i18n_v110.py", "tests/test_cns_assistant.py"]
+Parsed Test Summary: 20 passed
+Holdout Gate: NONE
+
+--- STDOUT ---
+....................                                                     [100%]
+20 passed in 7.59s
+
+--- STDERR ---
+
