@@ -20,17 +20,8 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-1 cards: S1-05 (deferred)
+_No open cards._
 
 ## Graph (open cards only; done and dropped cards omitted)
 
-```mermaid
-graph TD
-  classDef todo fill:#ffffff,stroke:#888888
-  classDef in_progress fill:#dbeafe,stroke:#1d4ed8
-  classDef blocked fill:#fee2e2,stroke:#b91c1c
-  classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
-  subgraph stage_S1 [S1]
-    S1_05["S1-05 · Dashboard polish: dense Canvas drilldown label repulsion, R…"]:::deferred
-  end
-```
+_No open cards._

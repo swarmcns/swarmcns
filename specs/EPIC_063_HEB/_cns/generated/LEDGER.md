@@ -8,9 +8,9 @@
 
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| S1 | 0 | 0 | 0 | 4 | 1 | 0 | 0 | 5 |
+| S1 | 0 | 0 | 0 | 5 | 0 | 0 | 0 | 5 |
 | S2 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
-| **Total** | **0** | **0** | **0** | **5** | **1** | **0** | **0** | **6** |
+| **Total** | **0** | **0** | **0** | **6** | **0** | **0** | **0** | **6** |
 
 ## Spec coverage
 
@@ -28,7 +28,7 @@
 | [S1-02](../work/S1-02.md) | Downgrade DOC-05 legacy status:complete pre-ledger epics to INFO + Housekeep guard | done | — | — | — | — | — |
 | [S1-03](../work/S1-03.md) | Frontend Hebbian Canvas renderer, distinct lenses, Macro View, Edge Limit & Operator Insights | done | — | — | — | — | S1-01 |
 | [S1-04](../work/S1-04.md) | 14-locale Dashboard i18n, Assistant knowledge, Docs & v2.8.1 version manifests | done | — | — | — | — | S1-01, S1-02, S1-03 |
-| [S1-05](../work/S1-05.md) | Dashboard polish: dense Canvas drilldown label repulsion, RTL inline-ID bidi isolation & 1440px nav spacing | deferred | — | — | — | — | — |
+| [S1-05](../work/S1-05.md) | Dashboard polish: dense Canvas drilldown label repulsion, RTL inline-ID bidi isolation & 1440px nav spacing | done | — | — | — | — | — |
 
 ### S2
 

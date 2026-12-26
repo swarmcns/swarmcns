@@ -2021,6 +2021,7 @@
 
     const headlineEl = document.createElement("strong");
     headlineEl.className = "whats-new-headline";
+    headlineEl.setAttribute("dir", "auto");
     const headlineTxt = typeof effectiveWn.headline === "string" ? effectiveWn.headline.trim() : "";
     _appendTextWithInlineCode(headlineEl, headlineTxt || t("whats_new.default_headline", { version: effVer }));
     head.appendChild(headlineEl);
@@ -2034,6 +2035,7 @@
       list.className = "whats-new-highlights";
       cleanHighlights.forEach((itemText) => {
         const li = document.createElement("li");
+        li.setAttribute("dir", "auto");
         _appendTextWithInlineCode(li, itemText);
         list.appendChild(li);
       });
@@ -20388,6 +20390,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     ctx.font = `600 10px ${vars["--font-mono"] || "monospace"}`;
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
+    const pendingLabels = [];
 
     for (let i = 0; i < nodes.length; i += 1) {
       const n = nodes[i];
@@ -20501,15 +20504,72 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
 
       const showLabel = active || zoom >= 1.1 || Number(n.max_boost || 1) > 1.05 || (Number(n.degree) || 0) >= labelThresholdDeg;
       if (showLabel) {
-        const lbl = _hebbianDisambiguatedLabel(n, 18, labelOpts);
-        ctx.lineWidth = 3.0;
-        ctx.strokeStyle = surfaceBg;
-        ctx.strokeText(lbl, p.x, p.y + r + 5);
-        ctx.fillStyle = textPrimary;
-        ctx.fillText(lbl, p.x, p.y + r + 5);
+        pendingLabels.push({
+          node: n,
+          p,
+          r,
+          lbl: _hebbianDisambiguatedLabel(n, 18, labelOpts),
+          active,
+          dim: Boolean(dimMode && !active),
+          prio: (active ? 1000 : 0) + (Number(n.max_boost || 1) * 10) + (Number(n.degree) || 0),
+        });
       }
 
       ctx.restore();
+    }
+
+    // 2D label collision/repulsion pass so dense drilldown clusters stay crisp
+    if (pendingLabels.length) {
+      pendingLabels.sort((a, b) => b.prio - a.prio);
+      const placedBoxes = [];
+      const labelH = 11.5;
+      const padX = 4;
+      const padY = 2;
+      const overlapsPlaced = (bx0, by0, bx1, by1) => {
+        for (let k = 0; k < placedBoxes.length; k++) {
+          const ob = placedBoxes[k];
+          if (bx0 < ob[2] && bx1 > ob[0] && by0 < ob[3] && by1 > ob[1]) return true;
+        }
+        return false;
+      };
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      ctx.font = `600 9.5px ${vars["--font-mono"] || "monospace"}`;
+      for (let i = 0; i < pendingLabels.length; i++) {
+        const item = pendingLabels[i];
+        const textW = typeof ctx.measureText === "function"
+          ? ctx.measureText(item.lbl).width
+          : String(item.lbl || "").length * 6.0;
+        const halfW = Math.max(12, textW / 2) + padX;
+        const candidates = [
+          [item.p.x, item.p.y + item.r + 5],
+          [item.p.x, item.p.y - item.r - labelH - 4],
+          [item.p.x, item.p.y + item.r + labelH + 8],
+          [item.p.x, item.p.y - item.r - (labelH * 2) - 7],
+        ];
+        let chosen = null;
+        for (let c = 0; c < candidates.length; c++) {
+          const cx = candidates[c][0];
+          const cy = candidates[c][1];
+          if (!overlapsPlaced(cx - halfW, cy - padY, cx + halfW, cy + labelH + padY)) {
+            chosen = [cx, cy];
+            break;
+          }
+        }
+        if (!chosen && item.active) {
+          chosen = candidates[0];
+        }
+        if (!chosen) continue;
+        placedBoxes.push([chosen[0] - halfW, chosen[1] - padY, chosen[0] + halfW, chosen[1] + labelH + padY]);
+        ctx.save();
+        if (item.dim) ctx.globalAlpha = 0.25;
+        ctx.lineWidth = 3.0;
+        ctx.strokeStyle = surfaceBg;
+        ctx.strokeText(item.lbl, chosen[0], chosen[1]);
+        ctx.fillStyle = textPrimary;
+        ctx.fillText(item.lbl, chosen[0], chosen[1]);
+        ctx.restore();
+      }
     }
 
     ctx.restore();
@@ -20651,7 +20711,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       // Main circle
       ctx.beginPath();
       ctx.arc(p.x, p.y, s.radius, 0, Math.PI * 2);
-      ctx.fillStyle = surfaceBg;
+      ctx.fillStyle = vars["--bg-elevated"] || vars["--bg-card"] || surfaceBg;
       ctx.fill();
       ctx.lineWidth = 2.0;
       ctx.strokeStyle = s.hasLiveRecall ? "#f97316" : s.hasBackfill ? "#d97706" : borderStrong;
@@ -20925,10 +20985,10 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
             insights.loadBearing.length
               ? insights.loadBearing.map((row) => `<button type="button" class="hebbian-edge-row" data-heb-focus-node="${esc(row.node.id)}">
                   <div class="hebbian-edge-row-top">
-                    <span><span class="pill pill-mono">${esc(row.node.kind)}</span> <strong>${esc(_hebbianDisambiguatedLabel(row.node, 22, { forcePrefix: true }))}</strong></span>
+                    <span><span class="pill pill-mono bidi-iso" dir="ltr">${esc(row.node.kind)}</span> <strong class="bidi-iso" dir="ltr">${esc(_hebbianDisambiguatedLabel(row.node, 22, { forcePrefix: true }))}</strong></span>
                     <span class="pill pill-mono">${esc(t("graphs.hebbian_load_bearing_meta", { epics: row.epicCount, refs: row.inboundDegree || row.totalDegree }))}</span>
                   </div>
-                  <div class="hebbian-edge-row-sub">${esc(row.node.title || row.node.id)}</div>
+                  <div class="hebbian-edge-row-sub" dir="auto">${esc(row.node.title || row.node.id)}</div>
                 </button>`).join("")
               : `<span style="color:var(--text-muted);font-size:12px">${esc(t("graphs.hebbian_load_bearing_empty"))}</span>`
           }
@@ -20949,11 +21009,11 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
                   const isActive = state.hebbianHighlightPath === hp.path;
                   return `<button type="button" class="hebbian-edge-row${isActive ? " is-active" : ""}" data-heb-hotspot-path="${esc(hp.path)}">
                     <div class="hebbian-edge-row-top">
-                      <code style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:190px">${esc(hp.path)}</code>
+                      <code class="bidi-iso" dir="ltr" style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:190px">${esc(hp.path)}</code>
                       <span class="pill pill-mono">${esc(t("graphs.hebbian_hotspot_meta", { epics: hp.epicCount, cards: hp.cardCount }))}</span>
                     </div>
                     <div class="hebbian-hotspot-epics">
-                      ${hp.epics.slice(0, 6).map((eid) => `<span class="pill pill-mono" style="font-size:10px">${esc(_hebbianEpicTag(eid))}</span>`).join("")}
+                      ${hp.epics.slice(0, 6).map((eid) => `<span class="pill pill-mono bidi-iso" dir="ltr" style="font-size:10px">${esc(_hebbianEpicTag(eid))}</span>`).join("")}
                     </div>
                   </button>`;
                 }).join("")
@@ -20984,10 +21044,10 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
                   const nb = allNodeById.get(e.to);
                   return `<button type="button" class="hebbian-edge-row${state.hebbianSelectedEdgeKey === eKey ? " is-active" : ""}" data-heb-focus-edge="${esc(eKey)}">
                     <div class="hebbian-edge-row-top">
-                      <span><span class="pill pill-mono">${esc(e.rel)}</span> ${_hebbianSourceBadgeHtml(e)}</span>
+                      <span><span class="pill pill-mono bidi-iso" dir="ltr">${esc(e.rel)}</span> ${_hebbianSourceBadgeHtml(e)}</span>
                       <span class="hebbian-boost-pill" style="background:${hebbianEdgeColor(e)}">${esc(t("graphs.hebbian_recall_hits", { hits: Number(e.organic_hits || 0).toFixed(1) }))}</span>
                     </div>
-                    <div class="hebbian-edge-row-sub">${esc(_hebbianDisambiguatedLabel(na, 18, { forcePrefix: true }))} → ${esc(_hebbianDisambiguatedLabel(nb, 18, { forcePrefix: true }))}</div>
+                    <div class="hebbian-edge-row-sub bidi-iso" dir="ltr">${esc(_hebbianDisambiguatedLabel(na, 18, { forcePrefix: true }))} → ${esc(_hebbianDisambiguatedLabel(nb, 18, { forcePrefix: true }))}</div>
                   </button>`;
                 }).join("")
               : `<div style="font-size:11.5px;color:var(--text-muted)">${esc(t("graphs.hebbian_recall_heat_empty"))}</div>`
@@ -21135,10 +21195,10 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
                       const bCol = hebbianEdgeColor(e);
                       return `<button type="button" class="hebbian-edge-row${state.hebbianSelectedEdgeKey === eKey ? " is-active" : ""}" data-heb-select-edge="${esc(eKey)}">
                         <div class="hebbian-edge-row-top">
-                          <span><span class="pill pill-mono">${esc(e.rel)}</span> ${_hebbianSourceBadgeHtml(e)}</span>
-                          <span class="hebbian-boost-pill" style="background:${bCol}">${Number(e.hebbian_boost).toFixed(2)}× · ${Number(e.effective_weight).toFixed(2)}</span>
+                          <span><span class="pill pill-mono bidi-iso" dir="ltr">${esc(e.rel)}</span> ${_hebbianSourceBadgeHtml(e)}</span>
+                          <span class="hebbian-boost-pill bidi-iso" dir="ltr" style="background:${bCol}">${Number(e.hebbian_boost).toFixed(2)}× · ${Number(e.effective_weight).toFixed(2)}</span>
                         </div>
-                        <div class="hebbian-edge-row-sub">${esc(_hebbianDisambiguatedLabel(na, 20, { forcePrefix: true }))} → ${esc(_hebbianDisambiguatedLabel(nb, 20, { forcePrefix: true }))}</div>
+                        <div class="hebbian-edge-row-sub bidi-iso" dir="ltr">${esc(_hebbianDisambiguatedLabel(na, 20, { forcePrefix: true }))} → ${esc(_hebbianDisambiguatedLabel(nb, 20, { forcePrefix: true }))}</div>
                       </button>`;
                     }).join("")
                   : `<span style="color:var(--text-muted);font-size:12px">${esc(t("common.none"))}</span>`

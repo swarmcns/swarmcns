@@ -137,6 +137,7 @@ function makeMockCanvasCtx() {
     arc() {},
     stroke() { canvasOps.strokeCalls += 1; },
     fill() {},
+    measureText(s) { return { width: String(s || "").length * 6 }; },
     strokeText() {},
     fillText() {},
   };
@@ -619,6 +620,7 @@ assert.ok(host.innerHTML.includes('id="hebbianCanvas"'), "must render canvas");
 assert.ok(!host.innerHTML.includes('id="hebbianSvg"'), "must not render legacy SVG");
 assert.ok(host.innerHTML.includes('id="hebbianA11yLive"'), "must render aria-live region");
 assert.ok(host.innerHTML.includes('tabindex="0"'), "stage must be keyboard-focusable");
+assert.ok(host.innerHTML.includes('class="pill pill-mono bidi-iso" dir="ltr"'), "sidebar IDs must have RTL bidi isolation");
 assert.ok(!host.innerHTML.includes("<script>alert(1)</script>"), "raw script tag leaked");
 assert.ok(!host.innerHTML.includes("<img src=x onerror=alert(1)>"), "raw img tag leaked");
 assert.ok(!host.innerHTML.includes("<svg/onload=alert(1)>"), "raw svg tag leaked");
