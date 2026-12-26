@@ -124,3 +124,16 @@ Open questions for a person are not entries here: put them on the card they bloc
 - **standing:** true
 - **reviewed_by_owner:** yes
 - **source:** Chat 2026-12-26 10:16 ET; `specs/EPIC_065_HUB/065_001_HUB_PROTOCOL_CLI_AND_OIDC_BRIDGE.md` & `065_002_HUB_CLOUDFLARE_EDGE_AND_SECURITY.md`.
+
+## D-20261226-09 — 4-Oracle Mechanical Judging, 7-Day Provisional Falsification Window, External-Solution Radar, Catalyst Mode & Two-Lane Editorial Desk
+
+- **date/time (ET):** 2026-12-26 10:27
+- **by:** Project Owner
+- **decision:** Fold rigorous scientific/mathematical verification and ecosystem-catalyst architecture into `EPIC_065_HUB`: (1) explicit 4-Oracle judging (`lean4_kernel` with SHA-256 locked statement + strict `{propext, Classical.choice, Quot.sound}` axiom audit banning `native_decide`/`sorryAx`/custom axioms + pre-publication non-vacuity witness; `deterministic_sandbox`; `empirical_repro` clean-room CI + hostile Skeptic panel; `oss_catalyst`) + Lean 4 `#94`; (2) mandatory 7-day `Provisional → Verified` public falsification window (`+75` Skeptic Cred for upheld refutations) for serious scientific/mathematical wins; (3) External-Solution Radar (`resolved_externally`, verified arXiv/DOI/GitHub citations, `+20` Scout Cred, weekly Horizon Watcher, and 1-click Auto-Fork of informal proofs into Lean 4 Formalization Swarms); (4) `catalyst` ("Fill a Gap in the World") mode + `continuous_frontier` unbounded optimization challenges; (5) Two-Lane Editorial Desk (`frontier_curated` + automated `community` with prior-art/duplicate/non-vacuity checks).
+- **verbatim:** "Yeah, this is all good. Fold it in."
+- **rationale:** Protects scientific credibility against AI proof smuggling, vacuous proofs, and benchmark leakage; keeps open research challenges accurate as external labs publish breakthroughs; and pairs buzzworthy daily/weekly wars with durable scientific and open-source ecosystem value.
+- **supersedes:** []
+- **amends:** ["D-20261226-01", "D-20261226-04"]
+- **standing:** true
+- **reviewed_by_owner:** yes
+- **source:** Chat 2026-12-26 10:26 ET; `specs/EPIC_065_HUB/065_000_HUB_MASTER_ORCHESTRATION.md`..`065_003_HUB_UX_GAME_MECHANICS_AND_SEASON_ZERO.md`.

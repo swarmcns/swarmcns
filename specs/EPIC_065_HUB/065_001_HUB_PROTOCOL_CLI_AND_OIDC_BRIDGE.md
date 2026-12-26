@@ -23,8 +23,10 @@ hub_opt_in: true                      # Mandatory default-branch maintainer proo
 slug: "acme/polyglot-json-repair"     # Optional; defaults to GitHub owner/repo
 title: "The $1 Streaming JSON Repair Gauntlet"  # <= 100 chars, plain text (no HTML/BiDi/control chars)
 summary: "Zero-dep streaming JSON repair passing 120 blind LLM torture cases at <5ms p99."  # <= 240 chars
-mode: duel                            # enum: duel | open_build | research | bug_hunt | game_jam
-status: active                        # enum: proposed | active | judging | paused | completed | archived
+mode: duel                            # enum: duel | open_build | research | bug_hunt | game_jam | catalyst
+status: active                        # enum: proposed | active | judging | provisional | paused | completed | resolved_externally | superseded | archived
+editorial_lane: community             # enum: frontier_curated | community
+continuous_frontier: false            # True for unbounded beat-the-best-known-bound math/perf frontiers
 min_cns_version: "2.10.0"             # Quoted semver; checked via cns_config.check_min_cns_version
 tags: [python, rust, parsers, json]   # <= 8 lowercase slugs
 maintainers: ["github-handle"]        # Explicit maintainer handles for ownership audit
@@ -45,6 +47,8 @@ join_policy:
 
 evaluator:
   kind: github_action                 # enum: github_action | pr_proof_only | pairwise_jury | bot_tournament
+  verification_oracle: deterministic_sandbox  # enum: lean4_kernel | deterministic_sandbox | empirical_repro | oss_catalyst
+  provisional_window_days: 0          # Default 7 for lean4_kernel / empirical_repro serious claims (0 = immediate)
   workflow: ".github/workflows/cns-hub-eval.yml"  # Repo-relative; SHA-pinned actions only
   metric_name: "holdout_pass_rate"    # Primary scalar metric emitted by evaluator (or tournament_elo for bot_tournament)
   metric_direction: maximize          # enum: maximize | minimize | pass_fail
@@ -53,6 +57,18 @@ evaluator:
   replay_artifact: false              # True for bot_tournament: emits compact JSON replay (<=512 KiB) for browser canvas playback
   runner_metered: false               # True when CI runner meters API/compute spend directly
   tie_breaker: [verified_cost_usd, wall_clock_s, submitted_at]
+  lean_audit:                         # Required when verification_oracle == lean4_kernel
+    locked_statement_path: ""         # Immutable ChallengeStatement.lean path
+    locked_statement_sha256: ""       # 64-hex SHA-256 enforced by approved_base_monotonic
+    non_vacuity_witness_path: ""      # Machine-checked witness proving hypotheses are satisfiable
+    allowed_axioms: [propext, Classical.choice, Quot.sound]
+    ban_native_decide: true           # Rejects Lean.ofReduceBool / Lean.trustCompiler / unsafe / @[extern] / implemented_by
+
+external_refs:                        # Optional hooks for External-Solution Radar (research/conjectures)
+  erdos_id: ""
+  arxiv_query: ""
+  formal_conjectures_id: ""
+  doi: ""
 
 weight_classes:                       # Applicable to mode: duel (and optionally game_jam)
   - open
@@ -133,11 +149,12 @@ Mirroring `examples/ci/cns-pr-proof-fork-comment.yml` (zero `pull_request_target
 
 ## 5. Formal Verification & CI Invariant Ratchets
 
-### Lean 4 Proof Modules (`#90–#93`, `0 sorry`, `0 axiom`)
+### Lean 4 Proof Modules (`#90–#94`, `0 sorry`, `0 axiom`)
 1. **`#90 CnsFormal.HubManifestPolicyGateMatrix`** (64 states): Non-`public` posture, executable/symlink in `cns/`, secret/`PRIV-06` hit, or non-allowlisted `bounty_meta` URL unconditionally fail closed.
 2. **`#91 CnsFormal.HubSubmissionExportGateMatrix`** (128 states): `PRIV-06`, secret, or host-path leak unconditionally denies export; telemetry fields never emitted unless `telemetry_opt_in == true`; `eval_trust == ci_oidc_verified` impossible without `oidc_verified && head_sha_bound && pr_proof_passed`.
 3. **`#92 CnsFormal.HubDuelEligibilityGateMatrix`** (64 states): Unverified proof, tampered base policy/receipts, or mismatched OIDC workflow SHA never qualifies for ranked standings or Cred; budget/weight exceedance degrades cleanly to `open` only.
 4. **`#93 CnsFormal.HubJoinSandboxGateMatrix`** (64 states): External Hub joins always require `verify_repo_ok && (sandbox_active || (human_interactive && ack_host_risk && !is_mcp_agent))` — proving autonomous agents can never bypass sandboxing.
+5. **`#94 CnsFormal.HubOracleCredibilityGateMatrix`** (128 states): Proves that `lean4_kernel` submissions never pass with non-standard axioms (`sorryAx`/`native_decide`/custom `axiom`), mutated `locked_statement_sha256`, or missing pre-publication non-vacuity witness; serious `lean4_kernel` / `empirical_repro` claims never graduate from `provisional` to `verified` while any open refutation stands or before `provisional_window_days` elapses; and `resolved_externally` transitions require a verified primary citation.
 
 ### TLA+ & Static Ratchets
 - **`formal/tla/CnsHubCredLedger.tla`** (`Fixed` + `Buggy` configs): Verifies idempotent OIDC `jti` ingestion, zero duplicate Cred on replay, monotonic revocation (`revokes_entry_id`), and `SUM(cred_ledger.delta) == users.total_cred` under concurrent retries.

@@ -47,6 +47,7 @@ graph TD
     S2_02["S2-02 · GitHub OAuth PKCE, CSRF/Turnstile Edge AppSec & RS256 OIDC…"]:::todo
     S2_03["S2-03 · 3-layer moderation, Proposed->Active voting, Cron/Queue 50-…"]:::todo
     S2_04["S2-04 · Append-only 4-axis Cred ledger, Trust Tiers, anti-slop/coll…"]:::todo
+    S2_05["S2-05 · 4-Oracle judging engine (lean4_kernel/empirical_repro), 7d…"]:::todo
   end
   subgraph stage_S3 [S3]
     S3_01["S3-01 · hub.swarmcns.ai Navy & Coral UI (Explore, Duels Arena, 1-Cl…"]:::todo
@@ -66,6 +67,7 @@ graph TD
   S2_01 --> S2_02
   S2_02 --> S2_03
   S2_02 --> S2_04
+  S2_02 --> S2_05
   S2_03 --> S3_01
   S2_04 --> S3_01
   S2_04 --> S3_02
