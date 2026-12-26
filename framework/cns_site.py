@@ -14134,13 +14134,23 @@ def create_live_server(
                 return True
             if exclude_private and ep_val:
                 try:
-                    pol = cns_privacy.load_repo_privacy_policy(target_ctx.repo_root)
-                    for pat in (pol.get("private_paths") or []):
-                        p_str = str(pat).strip().strip("/")
-                        if p_str and (ep_val == p_str or ep_val.startswith(p_str + "/")):
+                    pol = cns_privacy.load_privacy_policy(target_ctx.repo_root)
+                    priv_pats: list[str] = []
+                    if pol.get("private_storage_root"):
+                        priv_pats.append(str(pol.get("private_storage_root")).strip().strip("/"))
+                    for pk in ("private_paths", "force_private_streams", "hard_floor_streams"):
+                        for p in pol.get(pk) or []:
+                            sp = str(p).strip().strip("/")
+                            while sp.endswith("/*") or sp.endswith("/**"):
+                                sp = sp.rsplit("/", 1)[0].strip("/")
+                            if sp:
+                                priv_pats.append(sp)
+                    norm_ep = ep_val.strip().strip("/")
+                    for p_str in priv_pats:
+                        if p_str and (norm_ep == p_str or norm_ep.startswith(p_str + "/")):
                             return True
                 except Exception:
-                    pass
+                    return True
             return False
 
         raw_races = cns_worktree_race.list_worktree_races(target_ctx.repo_root)

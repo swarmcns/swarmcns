@@ -334,3 +334,184 @@ def test_v290_version_manifests_and_handbook_50_parity() -> None:
     for p in sorted((ROOT / "docs" / "i18n").glob("QUICKSTART.*.md")):
         m = re.search(r"<!-- cns-i18n-source-sha256: ([0-9a-f]{64}) -->", p.read_text(encoding="utf-8"))
         assert m is not None and m.group(1) == qs_sha, f"SHA mismatch in {p.name}"
+
+
+def test_mcp_merge_audit_redacts_private_paths_commit_and_range(tmp_path: Path) -> None:
+    import subprocess
+    repo = _init_repo(tmp_path / "repo")
+    # Create a private epic directory and a configured private_paths prefix
+    priv_ep = repo / "specs" / "EPIC_002_PRV"
+    (priv_ep / "_cns" / "work").mkdir(parents=True, exist_ok=True)
+    (priv_ep / "_cns" / "EPIC.md").write_text(
+        "---\nid: EPIC_002_PRV\ntitle: Private\nvisibility: local_private\n---\n",
+        encoding="utf-8",
+    )
+    (repo / ".cns-local").mkdir(parents=True, exist_ok=True)
+    (repo / ".cns-local" / "privacy_policy.yaml").write_text(
+        "private_paths:\n  - secret_vault\n",
+        encoding="utf-8",
+    )
+    (repo / "secret_vault").mkdir(parents=True, exist_ok=True)
+    (repo / "secret_vault" / "keys.txt").write_text("initial\n", encoding="utf-8")
+    (priv_ep / "roadmap.md").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "specs/EPIC_002_PRV", "secret_vault"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "add private files"], cwd=repo, check=True)
+    base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+
+    subprocess.run(["git", "checkout", "-b", "feat-priv"], cwd=repo, check=True)
+    (repo / "public.txt").write_text("feat\n", encoding="utf-8")
+    subprocess.run(["git", "add", "public.txt"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "feat public"], cwd=repo, check=True)
+
+    subprocess.run(["git", "checkout", "main"], cwd=repo, check=True)
+    subprocess.run(["git", "merge", "--no-commit", "--no-ff", "feat-priv"], cwd=repo, check=True)
+    (priv_ep / "roadmap.md").write_text("SECRET_PRIVATE_HUNK_LINE\n", encoding="utf-8")
+    (repo / "secret_vault" / "keys.txt").write_text("SECRET_VAULT_LINE\n", encoding="utf-8")
+    subprocess.run(["git", "add", "specs/EPIC_002_PRV/roadmap.md", "secret_vault/keys.txt"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "evil merge touching private paths"], cwd=repo, check=True)
+    head_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+
+    srv = cns_mcp.EosMcpServer(repo, profile="readonly")
+    # Single-commit mode redacts changed_vs_auto, outside_conflict_paths, and diffstat["files"]
+    res_commit = cns_mcp._tool_merge_audit(srv, {"rev": head_sha})
+    blob_c = json.dumps(res_commit)
+    assert "EPIC_002_PRV" not in blob_c
+    assert "roadmap.md" not in blob_c
+    assert "secret_vault" not in blob_c
+    assert "SECRET_PRIVATE_HUNK_LINE" not in blob_c
+    assert "[private-path]" in res_commit["outside_conflict_paths"]
+    assert "[private-path]" in res_commit["changed_vs_auto"]
+    assert any(f.get("redacted") is True for f in res_commit["diffstat"]["files"])
+
+    # Range mode redacts top-level outside_conflict_paths AND results[*]
+    res_range = cns_mcp._tool_merge_audit(srv, {"rev": f"{base_sha}..{head_sha}", "is_range": True})
+    blob_r = json.dumps(res_range)
+    assert "EPIC_002_PRV" not in blob_r
+    assert "roadmap.md" not in blob_r
+    assert "secret_vault" not in blob_r
+    assert "[private-path]" in res_range["outside_conflict_paths"]
+    assert len(res_range["results"]) == 1
+    assert "[private-path]" in res_range["results"][0]["outside_conflict_paths"]
+
+
+def test_mcp_race_status_blocks_local_private_card_and_fences_compare_diff(tmp_path: Path) -> None:
+    import subprocess
+    import cns_privacy
+    import cns_worktree_race
+
+    repo = _init_repo(tmp_path / "repo")
+    pub_ep = repo / "specs" / "EPIC_001_PUB"
+    (pub_ep / "_cns" / "work").mkdir(parents=True, exist_ok=True)
+    (pub_ep / "_cns" / "EPIC.md").write_text("---\nid: EPIC_001_PUB\ntitle: Public\n---\n", encoding="utf-8")
+    (pub_ep / "_cns" / "work" / "S1-01.md").write_text(
+        "---\nid: S1-01\ntitle: Public Card\nstatus: todo\n---\n",
+        encoding="utf-8",
+    )
+    (pub_ep / "_cns" / "work" / "PRV-01.md").write_text(
+        "---\nid: PRV-01\ntitle: Secret Card\nstatus: todo\nvisibility: local_private\nprivate: true\n---\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "specs/EPIC_001_PUB"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "add public epic with private card"], cwd=repo, check=True)
+
+    # Race 1: local_private card inside public epic (with epic set)
+    r_priv = cns_worktree_race.start_worktree_race(
+        repo, "PRV-01", 2, epic="EPIC_001_PUB", labels=["a", "b"]
+    )
+    # Race 2: same local_private card with --epic omitted (epic=None)
+    r_omitted = cns_worktree_race.start_worktree_race(
+        repo, "PRV-01", 2, epic=None, labels=["x", "y"]
+    )
+    # Race 3: public card with a commit + diff containing a secret-like token
+    r_pub = cns_worktree_race.start_worktree_race(
+        repo, "S1-01", 2, epic="EPIC_001_PUB", labels=["p1", "p2"]
+    )
+    s1_wt = Path(r_pub["slots"][0]["worktree_path"])
+    (s1_wt / "work.txt").write_text("token=ghp_1234567890abcdef1234567890abcdef1234\n", encoding="utf-8")
+    subprocess.run(["git", "add", "work.txt"], cwd=s1_wt, check=True)
+    subprocess.run(["git", "commit", "-m", "slot1 change"], cwd=s1_wt, check=True)
+
+    srv = cns_mcp.EosMcpServer(repo, profile="readonly")
+    # list hides both private-card races
+    listed = cns_mcp._tool_worktree_race_status(srv, {})
+    listed_ids = {r["race_id"] for r in listed["races"]}
+    assert r_priv["race_id"] not in listed_ids
+    assert r_omitted["race_id"] not in listed_ids
+    assert r_pub["race_id"] in listed_ids
+    assert listed["filtered_private_count"] == 2
+
+    # compare refuses both private-card races
+    with pytest.raises(cns_privacy.PrivacyPolicyError):
+        cns_mcp._tool_worktree_race_status(srv, {"race_id": r_priv["race_id"]})
+    with pytest.raises(cns_privacy.PrivacyPolicyError):
+        cns_mcp._tool_worktree_race_status(srv, {"race_id": r_omitted["race_id"]})
+
+    # compare on public race scrubs host path and fences + redacts unified_diff
+    comp = cns_mcp._tool_worktree_race_status(
+        srv, {"race_id": r_pub["race_id"], "diff_a": 1, "diff_b": 2}
+    )
+    assert comp["ok"] is True
+    for s in comp["slots"]:
+        assert str(tmp_path) not in str(s.get("worktree_path") or "")
+    udiff = comp["diff"]["unified_diff"]
+    assert "<untrusted_diff" in udiff
+    assert "ghp_1234567890abcdef1234567890abcdef1234" not in udiff
+    assert comp.get("fenced") is True
+
+
+def test_pr_proof_merge_audit_scrubs_private_paths_and_no_duplicate_prefix(tmp_path: Path) -> None:
+    import subprocess
+    import cns_proof
+
+    repo = _init_repo(tmp_path / "repo")
+    priv_ep = repo / "specs" / "EPIC_002_PRV"
+    (priv_ep / "_cns" / "work").mkdir(parents=True, exist_ok=True)
+    (priv_ep / "_cns" / "EPIC.md").write_text(
+        "---\nid: EPIC_002_PRV\ntitle: Private\nvisibility: local_private\n---\n",
+        encoding="utf-8",
+    )
+    (priv_ep / "secret_roadmap.md").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "specs/EPIC_002_PRV"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "add private epic"], cwd=repo, check=True)
+    base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+
+    subprocess.run(["git", "checkout", "-b", "feat-pr"], cwd=repo, check=True)
+    (repo / "pub.txt").write_text("ok\n", encoding="utf-8")
+    subprocess.run(["git", "add", "pub.txt"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "pub"], cwd=repo, check=True)
+
+    subprocess.run(["git", "checkout", "main"], cwd=repo, check=True)
+    subprocess.run(["git", "merge", "--no-commit", "--no-ff", "feat-pr"], cwd=repo, check=True)
+    (priv_ep / "secret_roadmap.md").write_text("v2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "specs/EPIC_002_PRV/secret_roadmap.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "evil merge"], cwd=repo, check=True)
+    head_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+
+    res = cns_proof.run_pr_proof_check(
+        repo,
+        base=base_sha,
+        head=head_sha,
+        allow_unlinked_prs=True,
+        audit_merges=True,
+    )
+    ma_json = json.dumps(res["merge_audit"])
+    assert "EPIC_002_PRV" not in ma_json
+    assert "secret_roadmap.md" not in ma_json
+    assert "[REDACTED PRIVATE PATH]" in res["merge_audit"]["outside_conflict_paths"]
+    ma_lines = [ln for ln in res["markdown"].splitlines() if "Merge Resolution Audit:" in ln]
+    assert len(ma_lines) == 1
+    assert "EPIC_002_PRV" not in ma_lines[0]
+    assert "secret_roadmap.md" not in ma_lines[0]
+    assert "[REDACTED PRIVATE PATH]" in ma_lines[0]
+    assert "Merge Resolution Audit: Merge Resolution Audit:" not in ma_lines[0]
+    assert ma_lines[0].startswith("- **Merge Resolution Audit:**")
+
+    # Also verify CSS variables and Assistant Knowledge parity (P2 #5)
+    css_txt = (ROOT / "framework" / "site_assets" / "styles.css").read_text(encoding="utf-8")
+    assert "var(--fg)" not in css_txt
+    assert "var(--fg-muted)" not in css_txt
+    ak_txt = (ROOT / "framework" / "CNS_ASSISTANT_KNOWLEDGE.md").read_text(encoding="utf-8")
+    assert "all `50` operational handbooks" in ak_txt
+    assert "`readonly` (`47` tools)" in ak_txt
+    assert "`full` (`90` tools)" in ak_txt
+

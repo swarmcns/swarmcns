@@ -4094,7 +4094,12 @@ def render_proof_packet_markdown(
         try:
             import cns_merge_audit as _cns_ma  # noqa: PLC0415
 
-            ma_line = sanitize_public_text(_cns_ma.format_merge_audit_summary(dict(ma_info)))
+            raw_ma_line = _cns_ma.format_merge_audit_summary(dict(ma_info))
+            for dup_pref in ("Merge Resolution Audit:", "Merge Audit:"):
+                if raw_ma_line.startswith(dup_pref):
+                    raw_ma_line = raw_ma_line[len(dup_pref):].strip()
+                    break
+            ma_line = sanitize_public_text(raw_ma_line)
         except Exception:
             ma_outside = list(ma_info.get("outside_conflict_paths") or [])
             ma_line = (
@@ -6359,12 +6364,109 @@ def run_pr_proof_check(
     if audit_merges:
         import cns_merge_audit as _cns_ma  # noqa: PLC0415
 
+        audit_private_epics: set[str] = set(private_epic_names)
+        audit_private_prefixes: list[str] = []
+        try:
+            for ep_cand in _discover_epics(eff_root, epic_mod):
+                if _is_epic_private(eff_root, ep_cand):
+                    audit_private_epics.add(ep_cand.name)
+                    try:
+                        rel_ep = ep_cand.root.resolve().relative_to(eff_root.resolve()).as_posix().strip("/")
+                        if rel_ep:
+                            audit_private_prefixes.append(rel_ep)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        try:
+            pol_p = cns_privacy.load_privacy_policy(eff_root)
+            if isinstance(pol_p, Mapping):
+                if pol_p.get("private_storage_root"):
+                    audit_private_prefixes.append(str(pol_p.get("private_storage_root")).strip().strip("/"))
+                for pk in ("private_paths", "force_private_streams", "hard_floor_streams"):
+                    for pat in pol_p.get(pk) or []:
+                        s_pat = str(pat or "").strip().strip("/")
+                        while s_pat.endswith("/*") or s_pat.endswith("/**"):
+                            s_pat = s_pat.rsplit("/", 1)[0].strip("/")
+                        if s_pat:
+                            audit_private_prefixes.append(s_pat)
+        except Exception:
+            pass
+        try:
+            rpriv = cfg.get("privacy") if isinstance(cfg, Mapping) else None
+            if isinstance(rpriv, Mapping):
+                for pat in rpriv.get("private_paths") or []:
+                    s_pat = str(pat or "").strip().strip("/")
+                    if s_pat:
+                        audit_private_prefixes.append(s_pat)
+        except Exception:
+            pass
+
+        def _is_priv_audit_path(raw_p: Any) -> bool:
+            norm_p = normalize_diff_path(str(raw_p or ""), repo_root=eff_root).strip("/")
+            if not norm_p:
+                return False
+            parts_p = [seg for seg in norm_p.split("/") if seg]
+            if ".cns-local" in parts_p or ".eos-local" in parts_p:
+                return True
+            if audit_private_epics:
+                priv_low = {n.lower() for n in audit_private_epics if n}
+                if any(seg.lower() in priv_low for seg in parts_p):
+                    return True
+            for pref in audit_private_prefixes:
+                if pref and (norm_p == pref or norm_p.startswith(pref + "/")):
+                    return True
+            return False
+
+        def _scrub_ma_entry(entry: dict[str, Any]) -> dict[str, Any]:
+            clean = dict(entry)
+            for k in ("conflicted_paths", "outside_conflict_paths", "changed_vs_auto"):
+                if isinstance(clean.get(k), list):
+                    clean[k] = [
+                        "[REDACTED PRIVATE PATH]" if _is_priv_audit_path(p) else sanitize_public_text(str(p), repo_root=eff_root)
+                        for p in clean[k]
+                    ]
+            ds = clean.get("diffstat")
+            if isinstance(ds, dict):
+                ds_c = dict(ds)
+                if isinstance(ds_c.get("files"), list):
+                    new_files: list[Any] = []
+                    for frow in ds_c["files"]:
+                        if isinstance(frow, dict) and _is_priv_audit_path(frow.get("path")):
+                            new_files.append({"path": "[REDACTED PRIVATE PATH]", "redacted": True})
+                        elif isinstance(frow, dict):
+                            fr_c = dict(frow)
+                            fr_c["path"] = sanitize_public_text(str(fr_c.get("path") or ""), repo_root=eff_root)
+                            if isinstance(fr_c.get("hunks"), list):
+                                new_hunks: list[Any] = []
+                                for hk in fr_c["hunks"]:
+                                    if isinstance(hk, dict):
+                                        hk_c = dict(hk)
+                                        for hf in ("header", "context"):
+                                            if hf in hk_c:
+                                                hk_c[hf] = sanitize_public_text(str(hk_c[hf] or ""), repo_root=eff_root)
+                                        new_hunks.append(hk_c)
+                                    else:
+                                        new_hunks.append(hk)
+                                fr_c["hunks"] = new_hunks
+                            new_files.append(fr_c)
+                        else:
+                            new_files.append(frow)
+                    ds_c["files"] = new_files
+                clean["diffstat"] = ds_c
+            if "error" in clean and clean["error"]:
+                clean["error"] = sanitize_public_text(str(clean["error"]), repo_root=eff_root)
+            if isinstance(clean.get("results"), list):
+                clean["results"] = [_scrub_ma_entry(r) if isinstance(r, dict) else r for r in clean["results"]]
+            return clean
+
         if _is_git_repo(eff_root):
             if isinstance(base, str) and base.strip() and isinstance(head, str) and head.strip():
-                out["merge_audit"] = _cns_ma.audit_merge_range(eff_root, f"{base.strip()}..{head.strip()}")
+                raw_ma = _cns_ma.audit_merge_range(eff_root, f"{base.strip()}..{head.strip()}")
             else:
                 target_rev = head.strip() if isinstance(head, str) and head.strip() else "HEAD"
-                out["merge_audit"] = _cns_ma.audit_merge_commit(eff_root, target_rev)
+                raw_ma = _cns_ma.audit_merge_commit(eff_root, target_rev)
+            out["merge_audit"] = _scrub_ma_entry(raw_ma)
         else:
             out["merge_audit"] = {
                 "ok": False,

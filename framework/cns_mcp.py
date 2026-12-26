@@ -7397,12 +7397,70 @@ def _tool_get_card_dirty_diff(server: "EosMcpServer", args: dict[str, Any]) -> d
     return out
 
 
+def _collect_private_path_prefixes(
+    repo_root: Path,
+    private_epic_rels: Sequence[str],
+) -> list[str]:
+    """Return normalized private path prefixes from private epics + privacy policy."""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: Any) -> None:
+        s = str(raw or "").strip().strip("/")
+        if not s:
+            return
+        # Strip trailing glob wildcard for clean prefix matching
+        while s.endswith("/*") or s.endswith("/**"):
+            s = s.rsplit("/", 1)[0].strip("/")
+        norm = cns_board.normalize_owned_path(s).strip("/")
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+
+    for rel in private_epic_rels:
+        _add(rel)
+    try:
+        pol = cns_privacy.load_privacy_policy(repo_root)
+        if isinstance(pol, Mapping):
+            _add(pol.get("private_storage_root"))
+            for key in ("private_paths", "force_private_streams", "hard_floor_streams"):
+                for pat in pol.get(key) or []:
+                    _add(pat)
+            for st in pol.get("private_streams") or []:
+                if isinstance(st, Mapping):
+                    _add(st.get("path") or st.get("rel_path") or st.get("dir"))
+                else:
+                    _add(st)
+    except Exception:
+        pass
+    try:
+        rcfg = cns_config.load_repo_config(repo_root=repo_root)
+        rpriv = rcfg.get("privacy") if isinstance(rcfg, Mapping) else None
+        if isinstance(rpriv, Mapping):
+            for pat in rpriv.get("private_paths") or []:
+                _add(pat)
+    except Exception:
+        pass
+    try:
+        for ldir_name in (".cns-local", ".eos-local"):
+            pp = Path(repo_root) / ldir_name / "privacy_policy.yaml"
+            if pp.is_file() and not pp.is_symlink():
+                pdoc = cns_privacy._load_yaml_mapping(pp, label=f"{ldir_name}/privacy_policy.yaml")
+                for layer in (pdoc, pdoc.get("privacy") if isinstance(pdoc.get("privacy"), Mapping) else {}):
+                    for pat in (layer.get("private_paths") or []):
+                        _add(pat)
+    except Exception:
+        pass
+    return out
+
+
 def _is_race_private_for_viewer(
     server: "EosMcpServer",
     race: dict[str, Any],
     *,
     private_epic_names: set[str],
-    private_epic_rels: set[str],
+    private_epic_rels: list[str],
+    card_meta_by_uid: Mapping[str, dict[str, Any]] | None,
     sec_ctx: dict[str, Any],
     eff_viewer: Any,
     exclude_private_req: bool,
@@ -7427,7 +7485,36 @@ def _is_race_private_for_viewer(
             ):
                 has_priv = True
                 break
+
     item_scope = cs.SCOPE_LOCAL_PRIVATE if has_priv else cs.SCOPE_PUBLIC
+
+    # Inspect epic-level AND card-level privacy (including local_private cards inside
+    # public epics and races where --epic was omitted and only card_id was given).
+    matched_card_metas: list[dict[str, Any]] = []
+    if card_meta_by_uid and card_val:
+        if epic_val:
+            ep_name_cand = Path(epic_val.rstrip("/")).name
+            for uid, meta in card_meta_by_uid.items():
+                if not isinstance(meta, dict):
+                    continue
+                if str(meta.get("card_id") or "") == card_val and (
+                    str(meta.get("epic") or "") in (epic_val, ep_name_cand) or uid == f"{ep_name_cand}/{card_val}"
+                ):
+                    matched_card_metas.append(meta)
+        else:
+            for meta in card_meta_by_uid.values():
+                if isinstance(meta, dict) and str(meta.get("card_id") or "") == card_val:
+                    matched_card_metas.append(meta)
+
+    for meta in matched_card_metas:
+        if bool(meta.get("is_local_private")) or bool(meta.get("is_private")):
+            has_priv = True
+        m_scope = str(meta.get("scope_id") or "").strip()
+        if m_scope and m_scope != cs.SCOPE_PUBLIC:
+            item_scope = cs.SCOPE_LOCAL_PRIVATE if m_scope == cs.SCOPE_LOCAL_PRIVATE else m_scope
+            if m_scope == cs.SCOPE_LOCAL_PRIVATE:
+                has_priv = True
+
     if epic_val and not has_priv:
         try:
             ep_dir_cand = (Path(server.repo_root) / epic_val).resolve()
@@ -7446,7 +7533,8 @@ def _is_race_private_for_viewer(
                 )
                 if ep_p or ep_s == cs.SCOPE_LOCAL_PRIVATE:
                     has_priv = True
-                item_scope = ep_s
+                if ep_s != cs.SCOPE_PUBLIC:
+                    item_scope = ep_s
         except Exception:
             # Fail closed on unreadable epic metadata when classifying race privacy
             has_priv = True
@@ -7468,6 +7556,98 @@ def _is_race_private_for_viewer(
     return gate == "filter_private" or not can_see
 
 
+def _scrub_worktree_host_path(raw_path: Any, repo_root: Path) -> str:
+    """Return a non-host-leaking relative or basename label for a worktree path."""
+    s = str(raw_path or "").strip()
+    if not s:
+        return ""
+    try:
+        p = Path(s).resolve()
+        rr = Path(repo_root).resolve()
+        if p.is_relative_to(rr):
+            return p.relative_to(rr).as_posix()
+        return p.name
+    except Exception:
+        return Path(s).name
+
+
+def _sanitize_race_compare_payload(
+    comp: dict[str, Any],
+    *,
+    repo_root: Path,
+    private_epic_names: set[str],
+    private_epic_rels: list[str],
+    filter_priv: bool,
+) -> dict[str, Any]:
+    """Scrub host paths, redact private paths, and fence unified diffs on compare output."""
+    out = dict(comp)
+
+    def _clean_path(val: Any) -> str:
+        s = str(val or "")
+        if filter_priv and _is_private_path_or_epic_ref(s, private_epic_names, private_epic_rels):
+            return "[private-path]"
+        return s
+
+    if isinstance(out.get("slots"), list):
+        clean_slots: list[Any] = []
+        for s_row in out["slots"]:
+            if not isinstance(s_row, dict):
+                clean_slots.append(s_row)
+                continue
+            sr = dict(s_row)
+            if "worktree_path" in sr:
+                sr["worktree_path"] = _scrub_worktree_host_path(sr.get("worktree_path"), repo_root)
+            if isinstance(sr.get("changed_files"), list):
+                sr["changed_files"] = [_clean_path(p) for p in sr["changed_files"]]
+            clean_slots.append(sr)
+        out["slots"] = clean_slots
+
+    if isinstance(out.get("pairwise_overlap"), list):
+        clean_ov: list[Any] = []
+        for ov in out["pairwise_overlap"]:
+            if not isinstance(ov, dict):
+                clean_ov.append(ov)
+                continue
+            orow = dict(ov)
+            if isinstance(orow.get("overlap_files"), list):
+                orow["overlap_files"] = [_clean_path(p) for p in orow["overlap_files"]]
+            clean_ov.append(orow)
+        out["pairwise_overlap"] = clean_ov
+
+    if isinstance(out.get("diff"), dict):
+        d_obj = dict(out["diff"])
+        raw_udiff = str(d_obj.get("unified_diff") or "")
+        if raw_udiff:
+            import cns_secret_patterns as _cns_sp  # noqa: PLC0415
+
+            redacted_udiff = _cns_sp.redact_secrets(raw_udiff)
+            if filter_priv:
+                safe_lines: list[str] = []
+                skip_priv_file = False
+                for ln in redacted_udiff.splitlines():
+                    if ln.startswith("diff --git "):
+                        skip_priv_file = _is_private_path_or_epic_ref(ln, private_epic_names, private_epic_rels)
+                        if skip_priv_file:
+                            safe_lines.append("diff --git a/[private-path] b/[private-path] (redacted)")
+                            continue
+                    if skip_priv_file:
+                        continue
+                    safe_lines.append(ln)
+                redacted_udiff = "\n".join(safe_lines)
+            d_obj["unified_diff"] = cns_security.fence_untrusted(
+                redacted_udiff,
+                kind="diff",
+                author="worktree_race",
+                trust_tier="unverified_peer",
+            )
+            d_obj["fenced"] = True
+            out["fenced"] = True
+            out["peer_cannot_authorize_execution"] = True
+        out["diff"] = d_obj
+
+    return out
+
+
 def _tool_worktree_race_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     if cns_worktree_race is None:
         return {"ok": False, "error": "module_unavailable", "message": "cns_worktree_race module is unavailable."}
@@ -7475,7 +7655,19 @@ def _tool_worktree_race_status(server: "EosMcpServer", args: dict[str, Any]) -> 
     eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
     exclude_private_req = _resolve_exclude_private_req(server, args)
     profile_allows_private = _profile_allows_scoped_nonpublic(server)
-    private_epic_names, private_epic_rels, _ = _collect_private_epic_scope(server.repo_root)
+    private_epic_names, private_epic_rels_raw, _ = _collect_private_epic_scope(server.repo_root)
+    private_epic_rels = _collect_private_path_prefixes(server.repo_root, private_epic_rels_raw)
+    try:
+        _, _, card_meta_by_uid = _collect_repo_card_worktree_maps(server.repo_root)
+    except Exception:
+        card_meta_by_uid = {}
+
+    cs = streams_mod._storage_spi()
+    try:
+        can_see_priv = bool(eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE))
+    except ValueError:
+        can_see_priv = False
+    filter_priv = bool(exclude_private_req or not profile_allows_private or sec_ctx["multi_user"] or not can_see_priv)
 
     race_id = str(args.get("race_id") or "").strip()
     diff_a = args.get("diff_a")
@@ -7496,6 +7688,7 @@ def _tool_worktree_race_status(server: "EosMcpServer", args: dict[str, Any]) -> 
             race_meta,
             private_epic_names=private_epic_names,
             private_epic_rels=private_epic_rels,
+            card_meta_by_uid=card_meta_by_uid,
             sec_ctx=sec_ctx,
             eff_viewer=eff_viewer,
             exclude_private_req=exclude_private_req,
@@ -7511,7 +7704,14 @@ def _tool_worktree_race_status(server: "EosMcpServer", args: dict[str, Any]) -> 
             )
         except Exception as exc:
             return {"ok": False, "error": "compare_failed", "message": str(exc)}
-        return {"ok": True, "mode": "compare", "exclude_private": bool(exclude_private_req), **comp}
+        clean_comp = _sanitize_race_compare_payload(
+            comp,
+            repo_root=server.repo_root,
+            private_epic_names=private_epic_names,
+            private_epic_rels=private_epic_rels,
+            filter_priv=filter_priv,
+        )
+        return {"ok": True, "mode": "compare", "exclude_private": filter_priv, **clean_comp}
 
     all_races = cns_worktree_race.list_worktree_races(server.repo_root)
     visible: list[dict[str, Any]] = []
@@ -7522,6 +7722,7 @@ def _tool_worktree_race_status(server: "EosMcpServer", args: dict[str, Any]) -> 
             race,
             private_epic_names=private_epic_names,
             private_epic_rels=private_epic_rels,
+            card_meta_by_uid=card_meta_by_uid,
             sec_ctx=sec_ctx,
             eff_viewer=eff_viewer,
             exclude_private_req=exclude_private_req,
@@ -7559,7 +7760,7 @@ def _tool_worktree_race_status(server: "EosMcpServer", args: dict[str, Any]) -> 
     return {
         "ok": True,
         "mode": "list",
-        "exclude_private": bool(exclude_private_req),
+        "exclude_private": filter_priv,
         "total_races": len(visible),
         "active_races": active_count,
         "filtered_private_count": filtered_count,
@@ -7571,31 +7772,55 @@ def _redact_merge_audit_entry(
     entry: dict[str, Any],
     *,
     private_epic_names: set[str],
-    private_epic_rels: set[str],
+    private_epic_rels: list[str],
     filter_priv: bool,
 ) -> dict[str, Any]:
     if not filter_priv:
         return entry
     out = dict(entry)
-    for key in ("conflicted_paths", "outside_conflict_paths"):
+
+    def _redact_path(p: Any) -> Any:
+        return (
+            "[private-path]"
+            if _is_private_path_or_epic_ref(str(p), private_epic_names, private_epic_rels)
+            else p
+        )
+
+    for key in ("conflicted_paths", "outside_conflict_paths", "changed_vs_auto"):
         raw_list = out.get(key)
         if isinstance(raw_list, list):
-            out[key] = [
-                "[private-path]"
-                if _is_private_path_or_epic_ref(str(p), private_epic_names, private_epic_rels)
-                else p
-                for p in raw_list
-            ]
-    if isinstance(out.get("diffstat"), list):
-        clean_ds: list[Any] = []
-        for row in out["diffstat"]:
-            if isinstance(row, dict) and _is_private_path_or_epic_ref(
-                str(row.get("path") or ""), private_epic_names, private_epic_rels
-            ):
-                clean_ds.append({"path": "[private-path]", "redacted": True})
-            else:
-                clean_ds.append(row)
-        out["diffstat"] = clean_ds
+            out[key] = [_redact_path(p) for p in raw_list]
+
+    def _redact_ds_row(row: Any) -> Any:
+        if not isinstance(row, dict):
+            return row
+        if _is_private_path_or_epic_ref(str(row.get("path") or ""), private_epic_names, private_epic_rels):
+            return {"path": "[private-path]", "redacted": True}
+        clean_row = dict(row)
+        if isinstance(clean_row.get("hunks"), list):
+            clean_hunks: list[Any] = []
+            for hk in clean_row["hunks"]:
+                if isinstance(hk, dict):
+                    hk_copy = dict(hk)
+                    for hk_field in ("header", "context"):
+                        if hk_field in hk_copy and _is_private_path_or_epic_ref(
+                            str(hk_copy.get(hk_field) or ""), private_epic_names, private_epic_rels
+                        ):
+                            hk_copy[hk_field] = "[private-redacted]"
+                    clean_hunks.append(hk_copy)
+                else:
+                    clean_hunks.append(hk)
+            clean_row["hunks"] = clean_hunks
+        return clean_row
+
+    ds = out.get("diffstat")
+    if isinstance(ds, dict):
+        ds_copy = dict(ds)
+        if isinstance(ds_copy.get("files"), list):
+            ds_copy["files"] = [_redact_ds_row(row) for row in ds_copy["files"]]
+        out["diffstat"] = ds_copy
+    elif isinstance(ds, list):
+        out["diffstat"] = [_redact_ds_row(row) for row in ds]
     return out
 
 
@@ -7606,7 +7831,8 @@ def _tool_merge_audit(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
     eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
     exclude_private_req = _resolve_exclude_private_req(server, args)
     profile_allows_private = _profile_allows_scoped_nonpublic(server)
-    private_epic_names, private_epic_rels, _ = _collect_private_epic_scope(server.repo_root)
+    private_epic_names, private_epic_rels_raw, _ = _collect_private_epic_scope(server.repo_root)
+    private_epic_rels = _collect_private_path_prefixes(server.repo_root, private_epic_rels_raw)
 
     cs = streams_mod._storage_spi()
     try:
@@ -7626,18 +7852,26 @@ def _tool_merge_audit(server: "EosMcpServer", args: dict[str, Any]) -> dict[str,
     if is_range:
         raw = cns_merge_audit.audit_merge_range(server.repo_root, rev, max_commits=max_commits)
         out = dict(raw)
-        if isinstance(out.get("commits"), list):
-            out["commits"] = [
-                _redact_merge_audit_entry(
-                    c,
-                    private_epic_names=private_epic_names,
-                    private_epic_rels=private_epic_rels,
-                    filter_priv=filter_priv,
-                )
-                if isinstance(c, dict)
-                else c
-                for c in out["commits"]
+        if filter_priv and isinstance(out.get("outside_conflict_paths"), list):
+            out["outside_conflict_paths"] = [
+                "[private-path]"
+                if _is_private_path_or_epic_ref(str(p), private_epic_names, private_epic_rels)
+                else p
+                for p in out["outside_conflict_paths"]
             ]
+        for list_key in ("results", "commits"):
+            if isinstance(out.get(list_key), list):
+                out[list_key] = [
+                    _redact_merge_audit_entry(
+                        c,
+                        private_epic_names=private_epic_names,
+                        private_epic_rels=private_epic_rels,
+                        filter_priv=filter_priv,
+                    )
+                    if isinstance(c, dict)
+                    else c
+                    for c in out[list_key]
+                ]
         out["mode"] = "range"
         out["exclude_private"] = filter_priv
         return out
