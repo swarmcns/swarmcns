@@ -85,7 +85,7 @@ All documentation, version manifests, architecture/comparison maps, handbooks, f
    - `swarmcns_pkg/__init__.py`
    - `pyproject.toml`
    - `server.json` (both top-level and package versions)
-   - `plugins/antigravity-swarmcns/plugin.json`, `plugins/agent-plugin/plugin.json`, `plugins/claude-swarmcns/.claude-plugin/plugin.json`, `plugins/hermes-swarmcns/plugin.yaml`, `plugins/hermes-swarmcns/__init__.py`, `.claude-plugin/marketplace.json`, `.claude-plugin/plugin.json`, `.cursor-plugin/plugin.json`, `examples/integrations/hermes-plugin-catalog-swarmcns.yaml`
+   - `plugins/antigravity-swarmcns/plugin.json`, `plugins/agent-plugin/plugin.json`, `plugins/claude-swarmcns/.claude-plugin/plugin.json`, `plugins/hermes-swarmcns/plugin.yaml`, `plugins/hermes-swarmcns/__init__.py`, `plugins/herdr-swarmcns/herdr-plugin.toml`, `plugins/opencode-swarmcns/cns.ts`, `.claude-plugin/marketplace.json`, `.claude-plugin/plugin.json`, `.cursor-plugin/plugin.json`, `examples/integrations/hermes-plugin-catalog-swarmcns.yaml`
    - Verify `scripts/install.py`, `scripts/install_global.py`, `scripts/install_plugin.py`, and `pyproject.toml` package all new runtime files cleanly.
 2. **Sync canonical docs, handbooks, architecture, rules & Assistant Knowledge (`docs/DOCS_STYLE_GUIDE.md` — mechanically enforced by `scripts/check_cns_invariants.py`):**
    - **Architecture & Platform Map (mandatory — CI-ratcheted):** Audit and update **both** `docs/ARCHITECTURE.md` and `docs/PLATFORM_ARCHITECTURE_MAP.md` to the target `CNS_VERSION`. Every tracked `framework/eos_*.py` module MUST be documented in `docs/PLATFORM_ARCHITECTURE_MAP.md`, and every new capability cluster (control loops, governance gates, personas/teams/workflows/panels, MCP/CLI surfaces, Lean/TLA+ proofs) must be reflected cleanly.
@@ -195,3 +195,8 @@ Unit tests and `--dry-run` checks are **NOT sufficient** to push or tag a releas
 8. **Publish Release Announcement to `https://updates.swarmcns.ai` (Standing Atom-Always / Email-Major-Only Policy):**
    - **Atom feed (`https://updates.swarmcns.ai/feed.atom`):** **ALWAYS** publish **every** release (major, minor, and patch `.` releases) via `POST https://updates.swarmcns.ai/admin/broadcast` using the local `0o600` admin token at `~/.cns/updates_admin_token.json` (never echoing the token in chat or committing it to Git).
    - **Subscriber email delivery:** **ALWAYS** send subscriber email blasts for **major** releases (`v2.0.0`, `v3.0.0`, etc.). For minor and patch (`.` ) releases, keep email blasts **optional / sparing** (Atom-only by default once supported by the worker; do not spam subscribers on every dot release).
+9. **Sync Standalone Companion Plugin Mirror (`swarmcns/herdr-swarmcns`):**
+   - Whenever `plugins/herdr-swarmcns/` changed in the release (including its `herdr-plugin.toml` version bump, scripts, `README.md`, or `SKILL.md`), push the updated subtree directly to the standalone `Apache-2.0` companion repository (leaves zero extra local branches behind):
+     ```sh
+     git subtree push --prefix=plugins/herdr-swarmcns git@github.com:swarmcns/herdr-swarmcns.git main
+     ```
