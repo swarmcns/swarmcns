@@ -312,6 +312,13 @@ _FALLBACK_HUMAN_ONLY_ESCAPE_TOOLS: frozenset[str] = frozenset(
         "cns_followon_resolve_decision_human",
         "followon_resolve_decision_human",
         "followon-resolve-decision-human",
+        "cns_unsafe_host_checkout",
+        "unsafe_host_checkout",
+        "unsafe-host-checkout",
+        "cns_hub_unsafe_host_checkout",
+        "hub_unsafe_host_checkout",
+        "hub-unsafe-host-checkout",
+        "--unsafe-host-checkout",
     }
 )
 

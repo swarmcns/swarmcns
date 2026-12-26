@@ -24,6 +24,7 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -847,8 +848,423 @@ def format_join_payoff(result: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _validate_hub_clone_url(raw_url: str) -> str:
+    """Validate an untrusted remote clone URL before passing it to ``git clone``."""
+    from urllib.parse import urlsplit
+
+    cleaned = str(raw_url or "").strip()
+    if not cleaned:
+        raise ValueError("Clone URL must not be empty")
+    if cleaned.startswith("-") or any(ch.isspace() or ord(ch) < 0x20 for ch in cleaned):
+        raise ValueError(f"Unsafe clone URL rejected: {cleaned!r}")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() != "https":
+        raise ValueError(f"Hub clone URL must use https:// scheme (got {parsed.scheme!r})")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Hub clone URL must not embed credentials")
+    if not parsed.hostname:
+        raise ValueError("Hub clone URL is missing a hostname")
+    return cleaned
+
+
+def _git_safe_clone(clone_url: str, dest_dir: Path, *, timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
+    """Clone an untrusted Hub repository with hooks and fsmonitor disabled."""
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["SSH_ASKPASS_REQUIRE"] = "never"
+    return subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "clone",
+            "--",
+            clone_url,
+            str(dest_dir),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=env,
+        check=False,
+    )
+
+
+def _detect_mcp_agent_context(explicit: bool = False) -> bool:
+    if explicit:
+        return True
+    env_flag = str(os.environ.get("CNS_MCP_AGENT") or "").strip().lower()
+    return env_flag in ("1", "true", "yes")
+
+
+def run_hub_join(
+    slug: str,
+    *,
+    hub_url: str | None = None,
+    allow_local_hub: bool = False,
+    target_dir: Path | str | None = None,
+    agent: str | None = None,
+    ide: str | None = None,
+    bracket: str | None = None,
+    card: str | None = None,
+    sandbox: bool = True,
+    unsafe_host_checkout: bool = False,
+    ack_host_risk: bool = False,
+    yes: bool = False,
+    no_prompt: bool = False,
+    timeout_seconds: float = 10.0,
+    is_tty: bool | None = None,
+    input_fn: Callable[[str], str] | None = None,
+    is_mcp_agent: bool = False,
+    client: Any = None,
+    clone_fn: Callable[[str, Path], tuple[bool, str]] | None = None,
+    sandbox_runner: Callable[[Path, list[str]], int] | None = None,
+    epic_mod: Any | None = None,
+) -> dict[str, Any]:
+    """Sandbox-first, consent-gated join flow for SwarmCNS Hub swarms (Lean 4 #93).
+
+    Non-hub ``run_cns_join`` remains 100% zero-network; Hub imports happen lazily here.
+    """
+    import shutil
+
+    import cns_hub  # noqa: PLC0415
+    import cns_hub_client  # noqa: PLC0415
+    import cns_sandbox  # noqa: PLC0415
+
+    eff_tty = sys.stdin.isatty() if is_tty is None else bool(is_tty)
+    eff_human_interactive = bool(eff_tty and not no_prompt)
+    eff_mcp_agent = _detect_mcp_agent_context(is_mcp_agent)
+    sandbox_active = not bool(unsafe_host_checkout) and bool(sandbox)
+    if unsafe_host_checkout:
+        sandbox_active = False
+
+    # 1. Validate slug upfront (fail closed before network or filesystem ops).
+    try:
+        clean_slug = cns_hub_client.validate_hub_slug(slug)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "status": "invalid_slug",
+            "exit_code": 2,
+            "error": str(exc),
+        }
+
+    # 2. Fetch remote metadata via SSRF-pinned client and fence all untrusted strings.
+    try:
+        hub_cli = (
+            client
+            if client is not None
+            else cns_hub_client.HubClient(
+                hub_url=hub_url,
+                allow_local_hub=allow_local_hub,
+                timeout_seconds=timeout_seconds,
+            )
+        )
+        info = hub_cli.get_swarm(clean_slug)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "status": "hub_fetch_failed",
+            "exit_code": 1,
+            "slug": clean_slug,
+            "error": f"Failed to fetch Hub swarm {clean_slug}: {exc}",
+        }
+
+    manifest_obj = info.get("manifest") if isinstance(info.get("manifest"), dict) else info
+    fenced_manifest = str(
+        info.get("fenced_manifest")
+        or cns_hub_client.fence_hub_manifest({**dict(manifest_obj), "slug": clean_slug})
+    )
+    if isinstance(manifest_obj, dict) and "hub_opt_in" in manifest_obj:
+        hub_opt_in_active = bool(manifest_obj["hub_opt_in"])
+    elif "hub_opt_in" in info:
+        hub_opt_in_active = bool(info["hub_opt_in"])
+    else:
+        hub_opt_in_active = True
+
+    if not hub_opt_in_active:
+        decision = cns_hub.evaluate_hub_join_sandbox_gate(
+            verify_repo_ok=False,
+            sandbox_active=sandbox_active,
+            human_interactive=eff_human_interactive,
+            ack_host_risk=bool(ack_host_risk),
+            is_mcp_agent=eff_mcp_agent,
+            hub_opt_in_active=False,
+        )
+        return {
+            "ok": False,
+            "status": "hub_opted_out",
+            "decision": decision,
+            "exit_code": 2,
+            "slug": clean_slug,
+            "fenced_manifest": fenced_manifest,
+            "error": f"Swarm {clean_slug} has hub_opt_in=false; refusing join.",
+        }
+
+    # 3. Pre-check gate #93 for --unsafe-host-checkout BEFORE cloning or touching disk.
+    if not sandbox_active:
+        pre_decision = cns_hub.evaluate_hub_join_sandbox_gate(
+            verify_repo_ok=True,
+            sandbox_active=False,
+            human_interactive=eff_human_interactive,
+            ack_host_risk=bool(ack_host_risk),
+            is_mcp_agent=eff_mcp_agent,
+            hub_opt_in_active=True,
+        )
+        if pre_decision != "allow_unsafe_host_checkout":
+            return {
+                "ok": False,
+                "status": pre_decision,
+                "decision": pre_decision,
+                "exit_code": 2,
+                "slug": clean_slug,
+                "fenced_manifest": fenced_manifest,
+                "sandbox_active": False,
+                "error": (
+                    f"Blocked --unsafe-host-checkout ({pre_decision}). "
+                    "External Hub swarms default to --sandbox OCI isolation; "
+                    "host checkout requires an interactive human terminal and --ack-host-risk."
+                ),
+            }
+
+    # 4. Require explicit consent (interactive confirmation or --yes for sandboxed join).
+    owner_name, repo_name = clean_slug.split("/", 1)
+    raw_dest = Path(target_dir).expanduser() if target_dir is not None else (Path.cwd() / repo_name)
+    dest_dir = raw_dest.resolve()
+
+    if not sandbox_active:
+        # Always require explicit interactive confirmation for unsafe host checkout (even if --yes passed).
+        confirmed = _prompt_yes_no(
+            f"WARNING: Joining untrusted Hub swarm {clean_slug} directly on your HOST without OCI sandboxing.\n"
+            f"{fenced_manifest}\n"
+            f"Destination: {dest_dir}\n"
+            "Type 'yes' to accept host checkout risk and continue [y/N]: ",
+            input_fn=input_fn,
+        )
+        if not confirmed:
+            return {
+                "ok": False,
+                "status": "cancelled",
+                "exit_code": 1,
+                "slug": clean_slug,
+                "fenced_manifest": fenced_manifest,
+                "sandbox_active": False,
+                "error": "Unsafe host checkout cancelled by user.",
+            }
+    elif not yes:
+        if eff_human_interactive:
+            confirmed = _prompt_yes_no(
+                f"Join Hub swarm {clean_slug} in --sandbox mode?\n"
+                f"{fenced_manifest}\n"
+                f"Destination: {dest_dir}\n"
+                "Continue? [y/N]: ",
+                input_fn=input_fn,
+            )
+            if not confirmed:
+                return {
+                    "ok": False,
+                    "status": "cancelled",
+                    "exit_code": 1,
+                    "slug": clean_slug,
+                    "fenced_manifest": fenced_manifest,
+                    "sandbox_active": True,
+                    "error": "Hub join cancelled by user.",
+                }
+        else:
+            return {
+                "ok": False,
+                "status": "consent_required",
+                "exit_code": 1,
+                "slug": clean_slug,
+                "fenced_manifest": fenced_manifest,
+                "sandbox_active": True,
+                "error": "Non-interactive `cns hub join` requires --yes after reviewing the fenced manifest.",
+            }
+
+    # 5. Safe clone if destination is not already a git repository.
+    raw_clone_url = str(info.get("clone_url") or info.get("repo_url") or f"https://github.com/{owner_name}/{repo_name}.git")
+    cloned = False
+    if not (dest_dir / ".git").exists():
+        if clone_fn is not None:
+            ok_clone, clone_err = clone_fn(raw_clone_url, dest_dir)
+            if not ok_clone:
+                return {
+                    "ok": False,
+                    "status": "clone_failed",
+                    "exit_code": 1,
+                    "slug": clean_slug,
+                    "fenced_manifest": fenced_manifest,
+                    "error": f"Failed to clone {clean_slug}: {clone_err}",
+                }
+            cloned = True
+        else:
+            try:
+                safe_clone_url = _validate_hub_clone_url(raw_clone_url)
+            except ValueError as exc:
+                return {
+                    "ok": False,
+                    "status": "invalid_clone_url",
+                    "exit_code": 2,
+                    "slug": clean_slug,
+                    "fenced_manifest": fenced_manifest,
+                    "error": str(exc),
+                }
+            if dest_dir.exists() and any(dest_dir.iterdir()):
+                return {
+                    "ok": False,
+                    "status": "dest_not_empty",
+                    "exit_code": 1,
+                    "slug": clean_slug,
+                    "fenced_manifest": fenced_manifest,
+                    "error": f"Destination directory exists and is not empty: {dest_dir}",
+                }
+            try:
+                c_proc = _git_safe_clone(safe_clone_url, dest_dir)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return {
+                    "ok": False,
+                    "status": "clone_failed",
+                    "exit_code": 1,
+                    "slug": clean_slug,
+                    "fenced_manifest": fenced_manifest,
+                    "error": f"git clone failed: {exc}",
+                }
+            if c_proc.returncode != 0:
+                return {
+                    "ok": False,
+                    "status": "clone_failed",
+                    "exit_code": 1,
+                    "slug": clean_slug,
+                    "fenced_manifest": fenced_manifest,
+                    "error": f"git clone failed: {(c_proc.stderr or c_proc.stdout).strip()}",
+                }
+            cloned = True
+
+    # 6. Pure-Python security verification BEFORE any further Git subprocess or sandbox launch.
+    sec_report = cns_trust.verify_repo_security(dest_dir)
+    verify_repo_ok = bool(sec_report.get("ok"))
+    gate_decision = cns_hub.evaluate_hub_join_sandbox_gate(
+        verify_repo_ok=verify_repo_ok,
+        sandbox_active=sandbox_active,
+        human_interactive=eff_human_interactive,
+        ack_host_risk=bool(ack_host_risk),
+        is_mcp_agent=eff_mcp_agent,
+        hub_opt_in_active=hub_opt_in_active,
+    )
+    if not gate_decision.startswith("allow_"):
+        return {
+            "ok": False,
+            "status": "security_blocked" if not verify_repo_ok else gate_decision,
+            "decision": gate_decision,
+            "exit_code": 2,
+            "slug": clean_slug,
+            "repo_root": str(dest_dir),
+            "fenced_manifest": fenced_manifest,
+            "sandbox_active": sandbox_active,
+            "security": sec_report,
+            "error": (
+                "Repository security verification failed; refusing Hub join."
+                if not verify_repo_ok
+                else f"Hub join blocked by sandbox gate ({gate_decision})."
+            ),
+        }
+
+    # 7. Hand off to --sandbox OCI isolation (default) or explicit human-approved host join.
+    docker_args: list[str] = []
+    docker_available = bool(shutil.which("docker"))
+    sandbox_exit_code: int | None = None
+    if sandbox_active:
+        docker_args = cns_sandbox.build_docker_run_args(
+            dest_dir,
+            command=["cns", "join", "--read-only", "--no-prompt"],
+            interactive=False,
+            network="none",
+        )
+        if sandbox_runner is not None:
+            sandbox_exit_code = int(sandbox_runner(dest_dir, docker_args))
+        join_res = run_cns_join(
+            dest_dir,
+            agent=agent,
+            yes=False,
+            read_only=True,
+            no_prompt=True,
+            is_tty=False,
+            epic_mod=epic_mod,
+        )
+    else:
+        join_res = run_cns_join(
+            dest_dir,
+            agent=agent,
+            yes=bool(yes),
+            read_only=not bool(yes),
+            no_prompt=bool(no_prompt),
+            is_tty=eff_tty,
+            input_fn=input_fn,
+            epic_mod=epic_mod,
+        )
+
+    return {
+        "ok": bool(join_res.get("ok")),
+        "status": "joined_hub" if join_res.get("ok") else str(join_res.get("status") or "join_failed"),
+        "decision": gate_decision,
+        "exit_code": 0 if join_res.get("ok") else int(join_res.get("exit_code", 1)),
+        "slug": clean_slug,
+        "hub_url": getattr(hub_cli, "base_url", None),
+        "repo_root": str(dest_dir),
+        "cloned": cloned,
+        "sandbox_active": sandbox_active,
+        "docker_available": docker_available,
+        "docker_args": docker_args,
+        "sandbox_exit_code": sandbox_exit_code,
+        "ide": ide,
+        "bracket": bracket,
+        "card": card,
+        "fenced_manifest": fenced_manifest,
+        "security": {
+            "ok": verify_repo_ok,
+            "status": sec_report.get("status"),
+            "warnings": list(sec_report.get("warnings") or []),
+        },
+        "join": join_res,
+    }
+
+
+def format_hub_join_payoff(result: Mapping[str, Any]) -> str:
+    """Format human-readable output for ``cns hub join`` / ``cns join --hub``."""
+    if not result.get("ok"):
+        lines = [str(result.get("error") or result.get("status") or "cns hub join failed")]
+        if result.get("fenced_manifest"):
+            lines.append("  " + str(result["fenced_manifest"]))
+        return "\n".join(lines)
+    mode_lbl = "sandbox (OCI --network=none)" if result.get("sandbox_active") else "unsafe-host-checkout (human-acked)"
+    lines = [
+        f"Hub swarm joined: {result.get('slug')} -> {result.get('repo_root')}",
+        f"  mode: {mode_lbl} | gate: {result.get('decision')} | cloned: {'yes' if result.get('cloned') else 'existing'}",
+    ]
+    if result.get("fenced_manifest"):
+        lines.append("  " + str(result["fenced_manifest"]))
+    if result.get("bracket"):
+        lines.append(f"  bracket: {result['bracket']}")
+    if result.get("card"):
+        lines.append(f"  card: {result['card']}")
+    if result.get("ide"):
+        lines.append(f"  ide: {result['ide']}")
+    join_inner = result.get("join")
+    if isinstance(join_inner, dict):
+        lines.append("")
+        lines.append(format_join_payoff(join_inner))
+    if result.get("sandbox_active") and not result.get("docker_available"):
+        lines.append("")
+        lines.append("  NOTE: Docker is not detected in PATH; completed pure-Python verify + read-only join.")
+    return "\n".join(lines)
+
+
 __all__ = [
+    "format_hub_join_payoff",
     "format_join_payoff",
     "is_invite_token",
     "run_cns_join",
+    "run_hub_join",
 ]

@@ -644,6 +644,14 @@ HUMAN_ONLY_ESCAPE_TOOLS: frozenset[str] = frozenset(
         "cns_followon_resolve_decision_human",
         "followon_resolve_decision_human",
         "followon-resolve-decision-human",
+        # v2.10.0 Hub untrusted host-checkout escape walls (human interactive CLI only)
+        "cns_unsafe_host_checkout",
+        "unsafe_host_checkout",
+        "unsafe-host-checkout",
+        "cns_hub_unsafe_host_checkout",
+        "hub_unsafe_host_checkout",
+        "hub-unsafe-host-checkout",
+        "--unsafe-host-checkout",
     }
 )
 _HUMAN_ONLY_ESCAPE_NAMES: frozenset[str] = HUMAN_ONLY_ESCAPE_TOOLS
