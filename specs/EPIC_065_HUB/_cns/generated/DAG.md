@@ -21,7 +21,7 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-1 cards: S3-08 (in_progress)
+2 cards: S3-08 (in_progress) → S3-09 (todo)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -33,8 +33,10 @@ graph TD
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
   subgraph stage_S3 [S3]
     S3_08["S3-08 · Wave 3.5 Private Sim Lab & Zero-Placeholder Cleanup"]:::in_progress
+    S3_09["S3-09 · Multi-Leaderboard (Global/Domain/Per-Swarm/Rigs), Public /s…"]:::todo
   end
   subgraph stage_S4 [S4]
     S4_01["S4-01 · Zero-mock E2E, Cold Cross-Model @verifier, Approval-Gated C…"]:::in_progress
   end
+  S3_08 --> S3_09
 ```
