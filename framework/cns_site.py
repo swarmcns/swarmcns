@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import functools
 import gzip
 import hashlib
 import hmac
@@ -975,12 +976,284 @@ def _resolve_i18n_catalog_path(locale_code: str) -> Path | None:
     return target
 
 
+_STATIC_ASSET_ALLOWLIST: dict[str, tuple[str, str]] = {
+    "app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "styles.css": ("styles.css", "text/css; charset=utf-8"),
+}
+
+
+def _read_packaged_asset_bytes(target: Path) -> bytes:
+    """Read raw UTF-8 bytes from a verified packaged ``site_assets`` file."""
+    return target.read_bytes()
+
+
+@functools.lru_cache(maxsize=32)
+def _build_static_asset_entry_cached(
+    asset_key: str,
+    content_type: str,
+    target_str: str,
+    mtime_ns: int,
+    size: int,
+) -> dict[str, Any]:
+    """Hash and gzip-cache an immutable packaged static UI asset keyed by ``(key, mtime_ns, size)``."""
+    raw_bytes = _read_packaged_asset_bytes(Path(target_str))
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    sha12 = digest[:12]
+    etag = f'"{digest[:16]}"'
+    gz_bytes = gzip.compress(raw_bytes, compresslevel=5) if len(raw_bytes) > GZIP_MIN_BYTES else None
+    return {
+        "sig": (mtime_ns, size),
+        "raw": raw_bytes,
+        "gzip": gz_bytes,
+        "sha12": sha12,
+        "etag": etag,
+        "content_type": content_type,
+    }
+_OVERVIEW_OMIT_ITEM_KEYS = frozenset({
+    "excerpt",
+    "comments",
+    "evidence",
+    "specs",
+    "path",
+    "rel_path",
+    "telemetry",
+    "depends_on",
+    "blocks",
+    "body",
+    "history",
+    "raw",
+    "full_text",
+})
+_OVERVIEW_OMIT_EPIC_KEYS = frozenset({
+    "specs",
+    "master_doc",
+    "scope",
+    "path",
+    "rel_path",
+    "telemetry",
+    "body",
+    "excerpt",
+    "comments",
+})
+_OVERVIEW_OMIT_DECISION_KEYS = frozenset({
+    "markdown",
+    "summary",
+    "body",
+    "rationale",
+    "alternatives",
+    "excerpt",
+    "context",
+    "consequences",
+    "details",
+    "full_text",
+    "cited_by",
+    "path",
+    "rel_path",
+})
+_OVERVIEW_DONE_STATUSES = frozenset({"done", "moved", "dropped"})
+_OVERVIEW_INCOMPLETE_TABS = ("kanban", "epics", "graphs", "audit", "chronology", "finops")
+
+
+def _load_static_asset_entry(asset_key: str) -> dict[str, Any] | None:
+    """Load, hash, and gzip-cache a strictly allowlisted static Dashboard asset."""
+    if not isinstance(asset_key, str) or not asset_key:
+        return None
+    if ".." in asset_key or "\\" in asset_key or "\x00" in asset_key:
+        return None
+    content_type = ""
+    target: Path | None = None
+    if asset_key in _STATIC_ASSET_ALLOWLIST:
+        filename, content_type = _STATIC_ASSET_ALLOWLIST[asset_key]
+        base_dir = ASSETS_DIR.resolve()
+        cand = (base_dir / filename).resolve()
+        if not cand.is_relative_to(base_dir) or not cand.is_file():
+            return None
+        target = cand
+    elif asset_key.startswith("i18n/") and asset_key.endswith(".json"):
+        locale_code = asset_key[len("i18n/") : -len(".json")]
+        target = _resolve_i18n_catalog_path(locale_code)
+        if target is None:
+            return None
+        content_type = "application/json; charset=utf-8"
+    else:
+        return None
+
+    try:
+        st = target.stat()
+    except OSError:
+        return None
+    try:
+        return _build_static_asset_entry_cached(
+            asset_key,
+            content_type,
+            str(target),
+            int(st.st_mtime_ns),
+            int(st.st_size),
+        )
+    except OSError:
+        return None
+
+
+def _build_i18n_asset_urls(locales_meta: list[dict[str, str]]) -> dict[str, str]:
+    """Return content-hashed immutable ``/assets/i18n/<lang>.json?v=<sha12>`` URLs for allowlisted locales."""
+    urls: dict[str, str] = {}
+    for item in locales_meta:
+        code = str(item.get("code") or "").strip()
+        if not code:
+            continue
+        entry = _load_static_asset_entry(f"i18n/{code}.json")
+        if entry is not None:
+            urls[code] = f"/assets/i18n/{code}.json?v={entry['sha12']}"
+    return urls
+
+
+def _build_shell_snapshot_stub(
+    *,
+    repo_id: str,
+    repo_name: str,
+    cns_version: str,
+    forced_readonly: bool,
+    trust_warnings: list[str],
+    trust_status: str = "trusted",
+) -> dict[str, Any]:
+    """Return a tiny placeholder snapshot for the live App Shell before ``/api/overview.json`` completes."""
+    return {
+        "progressive_tier": "shell",
+        "meta": {
+            "repo_id": repo_id,
+            "repo_name": repo_name,
+            "cns_version": cns_version,
+            "untrusted_forced_readonly": bool(forced_readonly),
+            "trust_warnings": list(trust_warnings or []),
+            "trust_status": trust_status,
+            "counts": {},
+        },
+        "streams": [],
+        "epics": [],
+        "items": [],
+        "decisions": [],
+        "owner_inbox": [],
+        "dag": {"nodes": [], "edges": []},
+        "knowledge": {"nodes": [], "edges": []},
+        "audit": {"stale_evidence": [], "awaiting_owner": [], "overdue_ledger": [], "parse_errors": []},
+    }
+
+
+def _compact_telemetry_for_overview(raw: Any) -> Any:
+    """Keep top-level scalar telemetry totals while omitting bulky per-epic/per-card maps."""
+    if not isinstance(raw, dict):
+        return raw
+    out: dict[str, Any] = {}
+    for k, v in raw.items():
+        if isinstance(v, (str, int, float, bool)) or v is None:
+            out[k] = v
+        elif k in ("totals", "summary") and isinstance(v, dict):
+            out[k] = {sk: sv for sk, sv in v.items() if isinstance(sv, (str, int, float, bool)) or sv is None}
+    return out
+
+
+def _compact_proof_readiness_for_overview(raw: Any, completed_epic_ids: set[str]) -> dict[str, Any]:
+    """Strip historical completed-epic proof_readiness entries for fast Overview bootstrap."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for k, v in raw.items():
+        if k == "epics" and isinstance(v, dict):
+            out["epics"] = {
+                ek: ev
+                for ek, ev in v.items()
+                if str(ek) not in completed_epic_ids
+            }
+        elif k == "by_epic" and isinstance(v, dict):
+            out["by_epic"] = {
+                ek: ev
+                for ek, ev in v.items()
+                if str(ek) not in completed_epic_ids
+            }
+        elif isinstance(v, list) and k == "cards":
+            continue
+        else:
+            out[k] = v
+    return out
+
+
+def build_overview_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Project a full snapshot into a fast (<400KB raw) Overview-core bootstrap payload."""
+    src = snapshot if isinstance(snapshot, dict) else {}
+    completed_epic_ids: set[str] = set()
+    compact_epics: list[dict[str, Any]] = []
+    for ep in (src.get("epics") or []):
+        if not isinstance(ep, dict):
+            continue
+        ep_id = str(ep.get("id") or "")
+        ep_status = str(ep.get("status") or "").strip().lower()
+        ep_health = str(ep.get("health") or "").strip().lower()
+        if ep_id and (ep_status in ("complete", "completed", "done", "archived") or ep_health in ("complete", "done")):
+            completed_epic_ids.add(ep_id)
+        compact_epics.append({k: v for k, v in ep.items() if k not in _OVERVIEW_OMIT_EPIC_KEYS})
+
+    compact_items: list[dict[str, Any]] = []
+    for it in (src.get("items") or []):
+        if not isinstance(it, dict):
+            continue
+        it_status = str(it.get("status") or "").strip().lower()
+        if it_status in _OVERVIEW_DONE_STATUSES:
+            continue
+        compact_items.append({k: v for k, v in it.items() if k not in _OVERVIEW_OMIT_ITEM_KEYS})
+
+    raw_decs = [d for d in (src.get("decisions") or []) if isinstance(d, dict)]
+    raw_decs.sort(
+        key=lambda d: (str(d.get("sort_date") or d.get("date") or ""), str(d.get("id") or "")),
+        reverse=True,
+    )
+    compact_decisions = [
+        {k: v for k, v in d.items() if k not in _OVERVIEW_OMIT_DECISION_KEYS}
+        for d in raw_decs[:20]
+    ]
+
+    raw_audit = src.get("audit") if isinstance(src.get("audit"), dict) else {}
+    compact_audit = {
+        "stale_evidence": list(raw_audit.get("stale_evidence") or [])[:10],
+        "awaiting_owner": list(raw_audit.get("awaiting_owner") or [])[:10],
+        "overdue_ledger": list(raw_audit.get("overdue_ledger") or [])[:10],
+        "parse_errors": list(raw_audit.get("parse_errors") or [])[:10],
+    }
+
+    overview: dict[str, Any] = {
+        "schema_version": src.get("schema_version"),
+        "progressive_tier": "overview",
+        "progressive_incomplete_tabs": list(_OVERVIEW_INCOMPLETE_TABS),
+        "meta": dict(src.get("meta") or {}),
+        "streams": list(src.get("streams") or []),
+        "epics": compact_epics,
+        "items": compact_items,
+        "decisions": compact_decisions,
+        "owner_inbox": list(src.get("owner_inbox") or []),
+        "dag": {"nodes": [], "edges": []},
+        "knowledge": {"nodes": [], "edges": []},
+        "audit": compact_audit,
+        "telemetry": _compact_telemetry_for_overview(src.get("telemetry")),
+        "proof_readiness": _compact_proof_readiness_for_overview(src.get("proof_readiness"), completed_epic_ids),
+        "board": dict(src.get("board") or {}) if isinstance(src.get("board"), dict) else {},
+        "sentinels": list(src.get("sentinels") or []),
+        "human_waits": list(src.get("human_waits") or []),
+        "chronology_count": src.get("chronology_count", 0),
+        "whats_new": src.get("whats_new"),
+        "next_batch_summary": src.get("next_batch_summary"),
+        "upstream_watch": src.get("upstream_watch"),
+        "orchestrator": src.get("orchestrator"),
+        "orchestration": src.get("orchestration"),
+        "community": src.get("community"),
+    }
+    return overview
+
+
 def _load_i18n_catalog_bytes(locale_code: str) -> tuple[bytes, str] | None:
     """Load raw UTF-8 JSON bytes and a stable ETag for an allowlisted locale catalog."""
     target = _resolve_i18n_catalog_path(locale_code)
     if target is None:
         return None
-    raw_bytes = target.read_bytes()
+    raw_bytes = _read_packaged_asset_bytes(target)
     parsed = json.loads(raw_bytes.decode("utf-8"))
     if not isinstance(parsed, dict):
         return None
@@ -2660,16 +2933,18 @@ def render_site_html(
     untrusted_forced_readonly: bool = False,
     trust_warnings: list[str] | None = None,
     cns_version: str | None = None,
+    app_shell: bool = False,
+    overview_api_url: str | None = None,
+    i18n_asset_urls: dict[str, str] | None = None,
 ) -> str:
-    """Render the self-contained SwarmCNS Dashboard HTML document."""
+    """Render the self-contained SwarmCNS Dashboard HTML document (or fast live App Shell when ``app_shell=True``)."""
     template = (ASSETS_DIR / "index.html").read_text(encoding="utf-8")
-    css = (ASSETS_DIR / "styles.css").read_text(encoding="utf-8")
-    js = (ASSETS_DIR / "app.js").read_text(encoding="utf-8")
     meta = snapshot.get("meta") if isinstance(snapshot.get("meta"), dict) else {}
     repo_name = str(meta.get("repo_name") or "SwarmCNS Dashboard")
     page_title = html.escape(f"{repo_name} — SwarmCNS Dashboard", quote=True)
 
     is_live = bool(live_api_url)
+    use_app_shell = bool(app_shell and is_live)
     eff_forced_ro = bool(untrusted_forced_readonly or meta.get("untrusted_forced_readonly", False))
     is_write = bool(writable and live_api_url and not eff_forced_ro)
     eff_repo_id = str(repo_id or meta.get("repo_id") or "")
@@ -2679,10 +2954,17 @@ def render_site_html(
     )
     eff_api_base = str(api_base or "").rstrip("/")
     prefix = eff_api_base if eff_api_base else "/api"
-    gov_flags = _compute_governance_runtime_flags(
-        meta.get("repo_root"),
-        snapshot=snapshot,
-    )
+    if use_app_shell:
+        gov_flags = {
+            "autopilot_enabled": bool(meta.get("autopilot_enabled", False)),
+            "governance_configured": bool(meta.get("governance_configured", False)),
+            "pending_human_decisions": int(meta.get("pending_human_decisions", 0) or 0),
+        }
+    else:
+        gov_flags = _compute_governance_runtime_flags(
+            meta.get("repo_root"),
+            snapshot=snapshot,
+        )
     eff_autopilot_enabled = bool(meta.get("autopilot_enabled", gov_flags["autopilot_enabled"]))
     eff_governance_configured = bool(meta.get("governance_configured", gov_flags["governance_configured"]))
     try:
@@ -2849,6 +3131,41 @@ def render_site_html(
     }
 
     locales_meta = _load_i18n_locales_meta()
+    if use_app_shell:
+        en_entry = _load_static_asset_entry("i18n/en.json")
+        en_catalog_json = en_entry["raw"].decode("utf-8") if en_entry is not None else "{}"
+        css_entry = _load_static_asset_entry("styles.css")
+        js_entry = _load_static_asset_entry("app.js")
+        css_ver = css_entry["sha12"] if css_entry is not None else "0"
+        js_ver = js_entry["sha12"] if js_entry is not None else "0"
+        runtime_cfg["app_shell"] = True
+        runtime_cfg["overview_api"] = overview_api_url or f"{prefix}/overview.json"
+        runtime_cfg["i18n_asset_urls"] = (
+            dict(i18n_asset_urls) if isinstance(i18n_asset_urls, dict) else _build_i18n_asset_urls(locales_meta)
+        )
+        i18n_bundles = None
+        rendered = template.replace("__EOS_PAGE_TITLE__", page_title)
+        rendered = rendered.replace(
+            "<style>__EOS_INLINE_CSS__</style>",
+            f'<link rel="stylesheet" href="/assets/styles.css?v={css_ver}">',
+        )
+        rendered = rendered.replace("__EOS_SNAPSHOT_JSON__", _safe_json_for_script(snapshot, compact=True))
+        rendered = rendered.replace("__EOS_LIVE_API_JSON__", _safe_json_for_script(live_api_url))
+        rendered = rendered.replace("__EOS_RUNTIME_JSON__", _safe_json_for_script(runtime_cfg, compact=True))
+        rendered = rendered.replace("__EOS_I18N_META_JSON__", _safe_json_for_script(locales_meta, compact=True))
+        rendered = rendered.replace(
+            "__EOS_I18N_EN_JSON__",
+            _safe_json_for_script(json.loads(en_catalog_json), compact=True) if en_entry is not None else "{}",
+        )
+        rendered = rendered.replace("__EOS_I18N_BUNDLES_JSON__", "null")
+        rendered = rendered.replace(
+            "<script>__EOS_INLINE_JS__</script>",
+            f'<script>window.__CNS_APP_SHELL__ = true;</script>\n  <script src="/assets/app.js?v={js_ver}" defer></script>',
+        )
+        return rendered
+
+    css = (ASSETS_DIR / "styles.css").read_text(encoding="utf-8")
+    js = (ASSETS_DIR / "app.js").read_text(encoding="utf-8")
     en_catalog = _load_i18n_catalog("en") or {}
     i18n_bundles = _load_all_i18n_bundles(locales_meta) if not is_live else None
 
@@ -10679,6 +10996,8 @@ class _RepoContext:
         self._endpoint_cache: dict[tuple[str, str, tuple[Any, ...]], dict[str, Any]] = {}
         self._board_cache_lock = threading.Lock()
         self._board_cache: dict[tuple[str, str, str, str], tuple[bytes, str]] = {}
+        self._overview_cache_lock = threading.Lock()
+        self._overview_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._bg_refresh_lock = threading.Lock()
         self._bg_refresh_inflight: set[tuple[str, str]] = set()
         self._disk_cache_enabled = os.environ.get("CNS_DASHBOARD_DISK_CACHE", "1").strip().lower() not in (
@@ -12295,6 +12614,81 @@ class _RepoContext:
         finally:
             self.build_lock.release()
 
+    _OVERVIEW_CACHE_MAX_ENTRIES = 16
+
+    def _compute_overview_sig(self, *, viewer: Any = None, repo_sig: str | None = None) -> str | None:
+        """Compute viewer-isolated cache signature for ``/api/overview.json``."""
+        eff_viewer, _eff_excl = self._resolve_eff_viewer(viewer)
+        v_hash = str(eff_viewer.viewer_clearance_hash)
+        r_sig = repo_sig if repo_sig is not None else self._compute_repo_snapshot_sig(viewer=eff_viewer)
+        b_sig = self._compute_board_dir_sig(viewer=eff_viewer)
+        f_sig = self._compute_finops_sig(viewer=eff_viewer)
+        if r_sig is None or b_sig is None or f_sig is None:
+            return None
+        parts = [f"r:{self.repo_id}", f"v:{v_hash}", f"rs:{r_sig}", f"bs:{b_sig}", f"fs:{f_sig}"]
+        return hashlib.sha256("|".join(parts).encode("utf-8", errors="replace")).hexdigest()[:24]
+
+    def get_overview_entry(
+        self,
+        *,
+        force: bool = False,
+        viewer: Any = None,
+        allow_stale_when_busy: bool = True,
+    ) -> dict[str, Any]:
+        """Return viewer-isolated compact Overview bootstrap payload cached by ``(repo_id, viewer_clearance_hash, overview_sig)``."""
+        with cns_config.bind_repo_root(self.repo_root):
+            eff_viewer, _eff_excl = self._resolve_eff_viewer(viewer)
+            req_clearance_hash = str(eff_viewer.viewer_clearance_hash)
+            use_cache = (not force) and (self.cache_ttl_seconds > 0.0)
+            viewer_cache_key = self._snapshot_viewer_cache_key(True, eff_viewer)
+            stale_entry: dict[str, Any] | None = None
+            ov_sig = self._compute_overview_sig(viewer=eff_viewer) if use_cache else None
+            if use_cache:
+                with self._overview_cache_lock:
+                    if ov_sig is not None:
+                        hit = self._overview_cache.get((self.repo_id, req_clearance_hash, ov_sig))
+                        if hit is not None:
+                            return dict(hit)
+                    for ck, cv in reversed(list(self._overview_cache.items())):
+                        if ck[0] == self.repo_id and ck[1] == req_clearance_hash:
+                            stale_entry = dict(cv)
+                            break
+
+            # Reuse warm full snapshot entry if available; otherwise delegate with SWR
+            if allow_stale_when_busy and stale_entry is not None and self.build_lock.locked():
+                self._schedule_bg_snapshot_refresh(lite=True, viewer=eff_viewer)
+                return stale_entry
+            snap_entry = self.get_snapshot_entry(
+                force=force,
+                lite=True,
+                viewer=eff_viewer,
+                allow_stale_when_busy=allow_stale_when_busy,
+            )
+            full_snap = snap_entry["snapshot"]
+            overview_snap = build_overview_snapshot(full_snap)
+            raw_bytes = json.dumps(overview_snap, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            gz_bytes = gzip.compress(raw_bytes, compresslevel=5) if len(raw_bytes) > GZIP_MIN_BYTES else None
+            sem_key = hashlib.sha256(raw_bytes).hexdigest()[:16]
+            etag = f'"ov-{sem_key}-{req_clearance_hash}"'
+            built = {
+                "ts": time.monotonic(),
+                "overview": overview_snap,
+                "json_bytes": raw_bytes,
+                "gzip_bytes": gz_bytes,
+                "etag": etag,
+                "viewer_clearance_hash": req_clearance_hash,
+                "repo_sig": snap_entry.get("repo_sig"),
+                "overview_sig": ov_sig,
+            }
+            if use_cache and ov_sig is not None:
+                c_key = (self.repo_id, req_clearance_hash, ov_sig)
+                with self._overview_cache_lock:
+                    self._overview_cache.pop(c_key, None)
+                    while len(self._overview_cache) >= self._OVERVIEW_CACHE_MAX_ENTRIES:
+                        self._overview_cache.pop(next(iter(self._overview_cache)), None)
+                    self._overview_cache[c_key] = built
+            return dict(built)
+
     def get_snapshot(
         self,
         *,
@@ -12370,6 +12764,8 @@ class _RepoContext:
             self._endpoint_cache.clear()
         with self._board_cache_lock:
             self._board_cache.clear()
+        with self._overview_cache_lock:
+            self._overview_cache.clear()
         clear_proof_readiness_cache(self.repo_root)
         if cns_finops is not None and callable(getattr(cns_finops, "clear_finops_caches", None)):
             cns_finops.clear_finops_caches()
@@ -12462,6 +12858,7 @@ def create_live_server(
     cache_ttl_seconds: float = 2.0,
     epic_mod: Any | None = None,
     viewer: Any = None,
+    prewarm: bool = True,
 ) -> _ThreadedHTTPServer:
     """Create a strictly loopback HTTP server serving the live EOS dashboard (single-repo or multi-repo portfolio)."""
     if host not in LOOPBACK_HOSTS:
@@ -14063,6 +14460,98 @@ def create_live_server(
             if resolved is None:
                 return
             req_viewer, _req_excl = resolved
+            eff_viewer, _ = ctx._resolve_eff_viewer(req_viewer)
+            inline_mode = bool((qs or {}).get("inline", ["0"])[0] in ("1", "true", "yes"))
+            wr_tag = "rw" if ctx.writable else ("fro" if ctx.forced_readonly else "ro")
+            html_vary = (*_SCOPE_VARY_HEADERS, "Accept-Encoding")
+            inm = (self.headers.get("If-None-Match") or "").strip()
+
+            if not inline_mode:
+                # Fast App Shell (<100ms TTFB): do NOT block on site_snapshot() build
+                with ctx.lock:
+                    req_gen = ctx._disk_cache_generation
+                css_entry = _load_static_asset_entry("styles.css")
+                js_entry = _load_static_asset_entry("app.js")
+                en_entry = _load_static_asset_entry("i18n/en.json")
+                locales_meta = _load_i18n_locales_meta()
+                i18n_urls = _build_i18n_asset_urls(locales_meta)
+                shell_sig_src = json.dumps(
+                    {
+                        "boot": server_boot_id[:8],
+                        "gen": req_gen,
+                        "repo": ctx.repo_id,
+                        "wr": wr_tag,
+                        "v": eff_viewer.viewer_clearance_hash,
+                        "css": css_entry["sha12"] if css_entry else "0",
+                        "js": js_entry["sha12"] if js_entry else "0",
+                        "en": en_entry["sha12"] if en_entry else "0",
+                        "i18n": i18n_urls,
+                        "pf": len(portfolio_runtime),
+                        "ver": boot_eos_version,
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+                page_etag = f'W/"shell-{hashlib.sha256(shell_sig_src).hexdigest()[:16]}-{eff_viewer.viewer_clearance_hash}"'
+                if not force and inm and (inm == page_etag or page_etag in [t.strip() for t in inm.split(",")]):
+                    self._send_304(page_etag, cache_control="no-cache", vary=html_vary)
+                    return
+                v_key = ctx._snapshot_viewer_cache_key(True, eff_viewer)
+                h_key = (v_key, False, page_etag)
+                cached_html: tuple[bytes, bytes | None] | None = None
+                if not force and ctx.cache_ttl_seconds > 0.0:
+                    with ctx.lock:
+                        cached_html = ctx._html_cache.get(h_key)
+                if cached_html is not None:
+                    doc, gz_doc = cached_html
+                else:
+                    api_base = f"/api/repos/{ctx.repo_id}" if is_multi_repo else ""
+                    live_url = f"{api_base}/snapshot.json" if api_base else "/api/snapshot.json"
+                    overview_url = f"{api_base}/overview.json" if api_base else "/api/overview.json"
+                    shell_stub = _build_shell_snapshot_stub(
+                        repo_id=ctx.repo_id,
+                        repo_name=ctx.repo_name,
+                        cns_version=boot_eos_version,
+                        forced_readonly=ctx.forced_readonly,
+                        trust_warnings=ctx.trust_warnings,
+                        trust_status=ctx.trust_status,
+                    )
+                    shell_stub["meta"]["repo_root"] = str(ctx.repo_root)
+                    doc = render_site_html(
+                        shell_stub,
+                        live_api_url=live_url,
+                        writable=ctx.writable,
+                        csrf_token=ctx.csrf_token,
+                        server_boot_id=server_boot_id,
+                        repo_id=ctx.repo_id,
+                        is_multi_repo=is_multi_repo,
+                        portfolio=portfolio_runtime,
+                        api_base=api_base,
+                        untrusted_forced_readonly=ctx.forced_readonly,
+                        trust_warnings=ctx.trust_warnings,
+                        cns_version=boot_eos_version,
+                        app_shell=True,
+                        overview_api_url=overview_url,
+                        i18n_asset_urls=i18n_urls,
+                    ).encode("utf-8")
+                    gz_doc = gzip.compress(doc, compresslevel=5) if len(doc) > GZIP_MIN_BYTES else None
+                    if ctx.cache_ttl_seconds > 0.0:
+                        with ctx.lock:
+                            if ctx._disk_cache_generation == req_gen:
+                                if len(ctx._html_cache) >= 8:
+                                    ctx._html_cache.clear()
+                                ctx._html_cache[h_key] = (doc, gz_doc)
+                self._send(
+                    200,
+                    "text/html; charset=utf-8",
+                    doc,
+                    head_only=head_only,
+                    etag=page_etag,
+                    cache_control="no-cache",
+                    vary=html_vary,
+                    precompressed_gzip=gz_doc,
+                )
+                return
+
             with ctx.lock:
                 req_gen = ctx._disk_cache_generation
             entry = ctx.get_snapshot_entry(
@@ -14073,19 +14562,15 @@ def create_live_server(
             )
             snap = entry["snapshot"]
             snap_etag = str(entry.get("etag") or "").strip('"')
-            eff_viewer, _ = ctx._resolve_eff_viewer(req_viewer)
             v_key = ctx._snapshot_viewer_cache_key(not full_mode, eff_viewer)
             mode_tag = "full" if full_mode else "lite"
-            wr_tag = "rw" if ctx.writable else ("fro" if ctx.forced_readonly else "ro")
             rt_sig = self._compute_html_runtime_sig(ctx, snap, req_gen)
             page_etag = f'W/"html-{server_boot_id[:8]}-{wr_tag}-{mode_tag}-{snap_etag}-{rt_sig}"'
-            html_vary = (*_SCOPE_VARY_HEADERS, "Accept-Encoding")
-            inm = (self.headers.get("If-None-Match") or "").strip()
             if not force and inm and (inm == page_etag or page_etag in [t.strip() for t in inm.split(",")]):
                 self._send_304(page_etag, cache_control="no-cache", vary=html_vary)
                 return
             h_key = (v_key, bool(full_mode), page_etag)
-            cached_html: tuple[bytes, bytes | None] | None = None
+            cached_html = None
             if not force and ctx.cache_ttl_seconds > 0.0:
                 with ctx.lock:
                     cached_html = ctx._html_cache.get(h_key)
@@ -14133,6 +14618,42 @@ def create_live_server(
             qs = urllib.parse.parse_qs(parsed.query)
             force = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
             full_mode = qs.get("full", ["0"])[0] in ("1", "true", "yes")
+
+            if parsed.path.startswith("/assets/"):
+                raw_sub = parsed.path[len("/assets/") :]
+                decoded_sub = urllib.parse.unquote(raw_sub)
+                if (
+                    ".." in raw_sub
+                    or ".." in decoded_sub
+                    or "\\" in raw_sub
+                    or "\\" in decoded_sub
+                    or "\x00" in raw_sub
+                    or "\x00" in decoded_sub
+                    or raw_sub != decoded_sub
+                ):
+                    self._send_json(404, {"error": "asset_not_found"}, head_only=head_only)
+                    return
+                asset_entry = _load_static_asset_entry(raw_sub)
+                if asset_entry is None:
+                    self._send_json(404, {"error": "asset_not_found"}, head_only=head_only)
+                    return
+                req_ver = (qs.get("v") or [""])[0].strip()
+                asset_etag = str(asset_entry["etag"])
+                is_immutable = bool(req_ver and secrets.compare_digest(req_ver, str(asset_entry["sha12"])))
+                cache_ctl = "public, max-age=31536000, immutable" if is_immutable else "no-cache"
+                if _etag_matches(self.headers.get("If-None-Match"), asset_etag):
+                    self._send_304(asset_etag, cache_control=cache_ctl)
+                    return
+                self._send(
+                    200,
+                    str(asset_entry["content_type"]),
+                    asset_entry["raw"],
+                    head_only=head_only,
+                    etag=asset_etag,
+                    cache_control=cache_ctl,
+                    precompressed_gzip=asset_entry.get("gzip"),
+                )
+                return
 
             if parsed.path == "/api/portfolio":
                 repos_summary = [c.portfolio_summary() for c in repo_registry.values()]
@@ -14286,6 +14807,54 @@ def create_live_server(
                     head_only=head_only,
                     etag=etag,
                     cache_control="no-cache",
+                )
+                return
+            if route_path == "/api/overview.json" or (
+                route_path == "/api/snapshot.json"
+                and str((qs.get("tier") or [""])[0]).strip().lower() == "overview"
+            ):
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                req_clearance_hash = str(req_viewer.viewer_clearance_hash)
+                ov_entry = ctx.get_overview_entry(
+                    force=force,
+                    viewer=req_viewer,
+                    allow_stale_when_busy=not force,
+                )
+                etag = str(ov_entry["etag"])
+                if _etag_matches(
+                    self.headers.get("If-None-Match"),
+                    etag,
+                    viewer_clearance_hash=req_clearance_hash,
+                ):
+                    self._send_304(etag, vary=_SCOPE_VARY_HEADERS)
+                    return
+                qs_inm = (qs.get("if_none_match") or [""])[0].strip()
+                if qs_inm and _etag_matches(
+                    qs_inm,
+                    etag,
+                    viewer_clearance_hash=req_clearance_hash,
+                ):
+                    unchanged_bytes = json.dumps({"unchanged": True, "etag": etag}, ensure_ascii=False).encode("utf-8")
+                    self._send(
+                        200,
+                        "application/json; charset=utf-8",
+                        unchanged_bytes,
+                        head_only=head_only,
+                        etag=etag,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
+                self._send(
+                    200,
+                    "application/json; charset=utf-8",
+                    ov_entry["json_bytes"],
+                    head_only=head_only,
+                    etag=etag,
+                    vary=_SCOPE_VARY_HEADERS,
+                    precompressed_gzip=ov_entry.get("gzip_bytes"),
                 )
                 return
             if route_path == "/api/snapshot.json":
@@ -21139,6 +21708,24 @@ def create_live_server(
     server.cns_repo_csrf_tokens = {rid: c.csrf_token for rid, c in repo_registry.items()}  # type: ignore[attr-defined]
     server.cns_repo_registry = repo_registry  # type: ignore[attr-defined]
     server.cns_boot_id = server_boot_id  # type: ignore[attr-defined]
+    server.cns_prewarm_started = False  # type: ignore[attr-defined]
+    server.cns_prewarm_thread = None  # type: ignore[attr-defined]
+    if prewarm:
+        def _prewarm_on_start() -> None:
+            try:
+                primary_ctx.get_overview_entry(force=False, allow_stale_when_busy=True)
+                primary_ctx.get_snapshot_entry(force=False, lite=True, allow_stale_when_busy=True)
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).debug("Startup pre-warm skipped: %s", exc)
+
+        pw_thread = threading.Thread(
+            target=_prewarm_on_start,
+            name="cns-site-prewarm",
+            daemon=True,
+        )
+        server.cns_prewarm_started = True  # type: ignore[attr-defined]
+        server.cns_prewarm_thread = pw_thread  # type: ignore[attr-defined]
+        pw_thread.start()
     return server
 
 
@@ -21182,7 +21769,7 @@ def serve_site(
     print(f"SwarmCNS Dashboard ({mode_lbl}) serving {Path(repo_root).resolve()} at {url}")
     print("Press Ctrl+C to stop.")
     primary_prewarm = next(iter(registry.values()), None)
-    if primary_prewarm is not None:
+    if primary_prewarm is not None and not getattr(server, "cns_prewarm_started", False):
         def _prewarm_primary() -> None:
             try:
                 primary_prewarm.get_snapshot_entry()

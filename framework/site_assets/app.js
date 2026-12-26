@@ -3,6 +3,8 @@
 
   const _HAS_WINDOW = typeof window !== "undefined";
   const _HAS_DOCUMENT = typeof document !== "undefined";
+  const _IS_APP_SHELL = Boolean(_HAS_WINDOW && window.__CNS_APP_SHELL__ === true);
+  const _PROGRESSIVE_FULL_TABS = new Set(["kanban", "epics", "graphs", "audit", "chronology", "finops"]);
 
   let SNAP = (_HAS_WINDOW && window.__EOS_SNAPSHOT__) || {
     meta: { repo_name: "SwarmCNS Dashboard", counts: {} },
@@ -233,6 +235,18 @@
     });
   }
 
+  function _tProgressive(key, fallback, vars) {
+    const val = t(key, vars);
+    if (val && val !== key) return val;
+    const tpl = String(fallback == null ? key : fallback);
+    if (!vars || typeof vars !== "object") return tpl;
+    return tpl.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, name) => (
+      Object.prototype.hasOwnProperty.call(vars, name) && vars[name] !== undefined && vars[name] !== null
+        ? String(vars[name])
+        : match
+    ));
+  }
+
   async function loadLocaleCatalog(code) {
     const norm = normalizeLocale(code);
     const enCatalog = (_HAS_WINDOW && window.__EOS_I18N_EN__ && typeof window.__EOS_I18N_EN__ === "object")
@@ -252,20 +266,33 @@
       return bundles[norm];
     }
     if (typeof fetch === "function") {
+      const assetUrls = (RUNTIME && RUNTIME.i18n_asset_urls && typeof RUNTIME.i18n_asset_urls === "object")
+        ? RUNTIME.i18n_asset_urls
+        : null;
+      const immutableUrl = assetUrls && typeof assetUrls[norm] === "string" && assetUrls[norm]
+        ? assetUrls[norm]
+        : "";
       const baseApi = (RUNTIME && typeof RUNTIME.i18n_api === "string" && RUNTIME.i18n_api)
         ? RUNTIME.i18n_api.replace(/\/+$/, "")
         : "/api/i18n";
-      const url = `${baseApi}/${encodeURIComponent(norm)}.json`;
-      try {
-        const res = await fetch(url, { cache: "no-store" });
-        if (res && res.ok) {
-          const data = await res.json();
-          if (data && typeof data === "object" && !Array.isArray(data)) {
-            _i18nCatalogs.set(norm, data);
-            return data;
+      const candidates = immutableUrl
+        ? [
+            { url: immutableUrl, fetchOpts: { cache: "force-cache" } },
+            { url: `${baseApi}/${encodeURIComponent(norm)}.json`, fetchOpts: { cache: "no-store" } },
+          ]
+        : [{ url: `${baseApi}/${encodeURIComponent(norm)}.json`, fetchOpts: { cache: "no-store" } }];
+      for (const cand of candidates) {
+        try {
+          const res = await fetch(cand.url, cand.fetchOpts);
+          if (res && res.ok) {
+            const data = await res.json();
+            if (data && typeof data === "object" && !Array.isArray(data)) {
+              _i18nCatalogs.set(norm, data);
+              return data;
+            }
           }
-        }
-      } catch (_err) {}
+        } catch (_err) {}
+      }
     }
     return enCatalog;
   }
@@ -338,6 +365,10 @@
 
   const state = {
     tab: "overview",
+    progressiveTier: _IS_APP_SHELL ? "shell" : "full",
+    overviewHydrating: false,
+    fullHydrating: false,
+    fullHydrationError: "",
     globalQuery: "",
     kanbanMode: "stream", // "stream" | "status"
     kanbanQuery: "",
@@ -7161,8 +7192,213 @@
     updateCollapseAllButton();
   }
 
+  let _overviewHydrationPromise = null;
+  let _fullHydrationPromise = null;
+
+  function _progressiveTabLabel(tabName) {
+    if (tabName === "kanban") return _tProgressive("progressive.tab_kanban", "Kanban board");
+    if (tabName === "epics") return _tProgressive("progressive.tab_epics", "Epics & Specs");
+    if (tabName === "graphs") return _tProgressive("progressive.tab_graphs", "Graphs");
+    if (tabName === "finops") return _tProgressive("progressive.tab_finops", "FinOps");
+    if (tabName === "audit") return _tProgressive("progressive.tab_audit", "Audit & Rules");
+    if (tabName === "chronology") return _tProgressive("progressive.tab_chronology", "Chronology");
+    return _tProgressive("progressive.tab_overview", "Overview");
+  }
+
+  function renderTabSkeletonHtml(tabName, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const errText = String(options.error || "").trim();
+    const label = _progressiveTabLabel(tabName);
+    const statusMsg = errText
+      ? _tProgressive("progressive.error_loading", "Could not load full workspace data for {tab}: {error}", { tab: label, error: errText })
+      : _tProgressive("progressive.loading_tab", "Loading {tab}…", { tab: label });
+    const retryBtnHtml = errText
+      ? `<button type="button" class="btn btn-sm btn-primary" data-progressive-retry="1">${esc(_tProgressive("progressive.retry_btn", "Retry"))}</button>`
+      : "";
+    let bodyHtml = "";
+    if (tabName === "kanban") {
+      bodyHtml = `<div class="prog-skel-kanban">${Array.from({ length: 4 }).map(() => (
+        `<div class="prog-skel-col"><div class="prog-skel-bar prog-skel-w60"></div><div class="prog-skel-card"></div><div class="prog-skel-card"></div><div class="prog-skel-card prog-skel-short"></div></div>`
+      )).join("")}</div>`;
+    } else if (tabName === "epics") {
+      bodyHtml = `<div class="prog-skel-split"><div class="prog-skel-sidebar">${Array.from({ length: 5 }).map(() => (
+        `<div class="prog-skel-bar prog-skel-w85"></div>`
+      )).join("")}</div><div class="prog-skel-main"><div class="prog-skel-bar prog-skel-w60"></div><div class="prog-skel-card"></div><div class="prog-skel-card"></div></div></div>`;
+    } else if (tabName === "graphs") {
+      bodyHtml = `<div class="prog-skel-stage"><div class="prog-skel-bar prog-skel-w40"></div><div class="prog-skel-canvas"></div></div>`;
+    } else if (tabName === "overview" || tabName === "finops") {
+      bodyHtml = `<div class="prog-skel-kpis">${Array.from({ length: 6 }).map(() => (
+        `<div class="prog-skel-kpi"><div class="prog-skel-bar prog-skel-w50"></div><div class="prog-skel-bar prog-skel-lg prog-skel-w40"></div><div class="prog-skel-bar prog-skel-w80"></div></div>`
+      )).join("")}</div><div class="prog-skel-card"></div><div class="prog-skel-card"></div>`;
+    } else {
+      bodyHtml = `<div class="prog-skel-list">${Array.from({ length: 5 }).map(() => (
+        `<div class="prog-skel-row"><div class="prog-skel-bar prog-skel-w70"></div><div class="prog-skel-bar prog-skel-w40"></div></div>`
+      )).join("")}</div>`;
+    }
+    return `<div class="progressive-skeleton ${errText ? "is-error" : ""}" role="status" aria-live="polite" data-progressive-skeleton="${esc(tabName)}">
+      <div class="progressive-skeleton-head">
+        <span class="progressive-skeleton-status">${esc(statusMsg)}</span>
+        ${retryBtnHtml}
+      </div>
+      ${errText ? "" : bodyHtml}
+    </div>`;
+  }
+
+  function _bindProgressiveRetry(panelEl) {
+    if (!panelEl || typeof panelEl.querySelector !== "function") return;
+    const retryBtn = panelEl.querySelector("[data-progressive-retry]");
+    if (retryBtn && typeof retryBtn.addEventListener === "function") {
+      retryBtn.addEventListener("click", () => {
+        state.fullHydrationError = "";
+        void hydrateFullSnapshot({ priority: true });
+        renderActiveTab();
+      });
+    }
+  }
+
+  function _mergeHydratedSnapshot(nextSnap, tier, opts) {
+    if (!nextSnap || typeof nextSnap !== "object") return;
+    const options = opts && typeof opts === "object" ? opts : {};
+    const prevScrollX = (_HAS_WINDOW && typeof window.scrollX === "number") ? window.scrollX : 0;
+    const prevScrollY = (_HAS_WINDOW && typeof window.scrollY === "number") ? window.scrollY : 0;
+    const activeTabBefore = state.tab;
+    SNAP = nextSnap;
+    state.progressiveTier = tier === "full" ? "full" : "overview";
+    if (tier === "full") {
+      state.fullHydrationError = "";
+    }
+    rebuildSnapIndex(SNAP);
+    syncQueueRevsFromSnapshot(SNAP);
+    updateHeader();
+    if (tier === "overview") {
+      renderActiveTab();
+      return;
+    }
+    const dlgOpen = Boolean(
+      (inspectorDialog && inspectorDialog.open)
+      || (_HAS_DOCUMENT && document.getElementById("streamManagerDialog") && document.getElementById("streamManagerDialog").open)
+    );
+    const activeEl = _HAS_DOCUMENT ? document.activeElement : null;
+    const typingSearch = Boolean(activeEl && activeEl.id === "globalSearch");
+    if (options.silent && activeTabBefore === "overview" && (dlgOpen || typingSearch)) {
+      const pmHost = _HAS_DOCUMENT ? document.getElementById("overviewProgressMapHost") : null;
+      if (pmHost && !pmHost.innerHTML && typeof renderProgressMap === "function") {
+        try {
+          renderProgressMap(pmHost, SNAP, { openItemInspector });
+        } catch (_err) {}
+      }
+      return;
+    }
+    renderActiveTab();
+    if (options.silent && activeTabBefore === state.tab && _HAS_WINDOW && typeof window.scrollTo === "function") {
+      try {
+        window.scrollTo(prevScrollX, prevScrollY);
+      } catch (_err) {}
+    }
+  }
+
+  function hydrateFullSnapshot(opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const priority = Boolean(options.priority);
+    if (!LIVE_API || typeof fetch !== "function") return Promise.resolve(null);
+    if (state.progressiveTier === "full" && !options.force) return Promise.resolve(SNAP);
+    if (_fullHydrationPromise) return _fullHydrationPromise;
+    state.fullHydrating = true;
+    state.fullHydrationError = "";
+    _fullHydrationPromise = (async () => {
+      try {
+        const res = await fetch(LIVE_API, {
+          cache: "no-store",
+          ...(priority ? { priority: "high" } : { priority: "low" }),
+        });
+        checkResponseBootAndCsrf(res, null);
+        if (!res || !res.ok) {
+          throw new Error(`HTTP ${res ? res.status : "error"}`);
+        }
+        const nextEtag = res.headers && typeof res.headers.get === "function" ? res.headers.get("ETag") : "";
+        if (nextEtag) snapshotEtag = nextEtag;
+        const next = await res.json();
+        if (!next || typeof next !== "object") {
+          throw new Error("Invalid snapshot payload");
+        }
+        handleServerVersionPayload(next);
+        _mergeHydratedSnapshot(next, "full", { silent: !priority });
+        return next;
+      } catch (err) {
+        state.fullHydrationError = String((err && err.message) || err || "Failed to load");
+        if (_PROGRESSIVE_FULL_TABS.has(state.tab) && state.progressiveTier !== "full") {
+          renderActiveTab();
+        }
+        return null;
+      } finally {
+        state.fullHydrating = false;
+        _fullHydrationPromise = null;
+      }
+    })();
+    return _fullHydrationPromise;
+  }
+
+  function hydrateOverviewSnapshot() {
+    const ovApi = RUNTIME && typeof RUNTIME.overview_api === "string" ? RUNTIME.overview_api : "";
+    if (!ovApi || typeof fetch !== "function") {
+      return hydrateFullSnapshot({ priority: true });
+    }
+    if (_overviewHydrationPromise) return _overviewHydrationPromise;
+    state.overviewHydrating = true;
+    _overviewHydrationPromise = (async () => {
+      try {
+        const res = await fetch(ovApi, { cache: "no-store" });
+        checkResponseBootAndCsrf(res, null);
+        if (!res || !res.ok) {
+          throw new Error(`HTTP ${res ? res.status : "error"}`);
+        }
+        const ovData = await res.json();
+        if (!ovData || typeof ovData !== "object") {
+          throw new Error("Invalid overview payload");
+        }
+        if (state.progressiveTier === "shell") {
+          _mergeHydratedSnapshot(ovData, "overview", { silent: false });
+        }
+        // Immediately schedule non-blocking background full hydration right after Overview paints
+        const scheduleBg = () => {
+          if (state.progressiveTier !== "full") {
+            void hydrateFullSnapshot({ priority: _PROGRESSIVE_FULL_TABS.has(state.tab) });
+          }
+        };
+        if (typeof setTimeout === "function") setTimeout(scheduleBg, 0);
+        else scheduleBg();
+        return ovData;
+      } catch (_err) {
+        // Fall back directly to full snapshot if overview tier is unavailable
+        return hydrateFullSnapshot({ priority: true });
+      } finally {
+        state.overviewHydrating = false;
+        _overviewHydrationPromise = null;
+      }
+    })();
+    return _overviewHydrationPromise;
+  }
+
   function renderActiveTab() {
     updateGlobalTrustAlertBanner();
+    const activePanelEl = _HAS_DOCUMENT ? document.getElementById(`panel-${state.tab}`) : null;
+    if (state.progressiveTier === "shell" && state.tab === "overview") {
+      if (activePanelEl) {
+        activePanelEl.innerHTML = renderTabSkeletonHtml("overview", { error: state.fullHydrationError });
+        _bindProgressiveRetry(activePanelEl);
+      }
+      return;
+    }
+    if (state.progressiveTier !== "full" && _PROGRESSIVE_FULL_TABS.has(state.tab)) {
+      if (activePanelEl) {
+        activePanelEl.innerHTML = renderTabSkeletonHtml(state.tab, { error: state.fullHydrationError });
+        _bindProgressiveRetry(activePanelEl);
+      }
+      if (!state.fullHydrationError) {
+        void hydrateFullSnapshot({ priority: true });
+      }
+      return;
+    }
     if (state.tab === "overview") renderOverview();
     else if (state.tab === "kanban") renderKanban();
     else if (state.tab === "epics") renderEpics();
@@ -7172,7 +7408,7 @@
     else if (state.tab === "finops") renderFinops();
     else if (state.tab === "module") renderModulePanel(state.activeModule);
     else if (state.tab === "board" && hasBoardTab()) renderBoard();
-    applyCollapsiblePanes(document.getElementById(`panel-${state.tab}`));
+    applyCollapsiblePanes(activePanelEl);
   }
 
   function renderGraphs() {
@@ -30422,6 +30658,10 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     if (force) docCache.clear();
     if (force) clearApiEtagCache();
     if (!LIVE_API) return;
+    if (!force && state.progressiveTier !== "full") {
+      await hydrateFullSnapshot({ priority: _PROGRESSIVE_FULL_TABS.has(state.tab) });
+      return;
+    }
     if (!force && snapshotRefreshInFlight) return;
     if (!force && !state.autoRefresh) return;
     if (!force && state.isDragging) return;
@@ -30471,6 +30711,8 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
           state.followonsRepo = null;
         }
         SNAP = next;
+        state.progressiveTier = "full";
+        state.fullHydrationError = "";
         if (!force) checkAndFireDesktopAlerts(prevSnapCopy, SNAP);
         rebuildSnapIndex(SNAP);
         syncQueueRevsFromSnapshot(SNAP);
@@ -30944,6 +31186,11 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     }
     if (bootLocale && bootLocale !== _currentLocale) {
       void setLocale(bootLocale, { persist: false, broadcast: false });
+    }
+    if (_IS_APP_SHELL && RUNTIME && RUNTIME.overview_api) {
+      void hydrateOverviewSnapshot();
+    } else if (_IS_APP_SHELL && LIVE_API) {
+      void hydrateFullSnapshot({ priority: true });
     }
     window.addEventListener("hashchange", () => {
       const h = (window.location.hash || "").replace(/^#/, "");
@@ -34873,6 +35120,11 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       initTheme,
       captureActiveTabPngBlob,
       getHebbianState: () => state,
+      tProgressive: _tProgressive,
+      renderTabSkeletonHtml,
+      hydrateOverviewSnapshot,
+      hydrateFullSnapshot,
+      mergeHydratedSnapshot: _mergeHydratedSnapshot,
       __EOS_I18N_API__,
       __EOS_POPOUT_API__,
       setTestSnapshot: (nextSnap) => {
