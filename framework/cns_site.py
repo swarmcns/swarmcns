@@ -3924,6 +3924,12 @@ class _ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def server_close(self) -> None:
+        stop_ev = getattr(self, "_cns_prewarm_stop", None)
+        if stop_ev is not None:
+            stop_ev.set()
+        super().server_close()
+
 
 def _canonical_repo_slug(raw_name: str) -> str:
     cleaned = re.sub(r"[^a-z0-9._-]+", "-", str(raw_name or "").strip().lower()).strip("-.")
@@ -12894,7 +12900,7 @@ def create_live_server(
     cache_ttl_seconds: float = 2.0,
     epic_mod: Any | None = None,
     viewer: Any = None,
-    prewarm: bool = True,
+    prewarm: bool = False,
 ) -> _ThreadedHTTPServer:
     """Create a strictly loopback HTTP server serving the live EOS dashboard (single-repo or multi-repo portfolio)."""
     if host not in LOOPBACK_HOSTS:
@@ -21952,12 +21958,18 @@ def create_live_server(
     server.cns_repo_csrf_tokens = {rid: c.csrf_token for rid, c in repo_registry.items()}  # type: ignore[attr-defined]
     server.cns_repo_registry = repo_registry  # type: ignore[attr-defined]
     server.cns_boot_id = server_boot_id  # type: ignore[attr-defined]
+    prewarm_stop = threading.Event()
+    server._cns_prewarm_stop = prewarm_stop  # type: ignore[attr-defined]
     server.cns_prewarm_started = False  # type: ignore[attr-defined]
     server.cns_prewarm_thread = None  # type: ignore[attr-defined]
     if prewarm:
         def _prewarm_on_start() -> None:
             try:
+                if prewarm_stop.is_set():
+                    return
                 primary_ctx.get_overview_entry(force=False, allow_stale_when_busy=True)
+                if prewarm_stop.is_set():
+                    return
                 primary_ctx.get_snapshot_entry(force=False, lite=True, allow_stale_when_busy=True)
             except Exception as exc:  # noqa: BLE001
                 logging.getLogger(__name__).debug("Startup pre-warm skipped: %s", exc)
@@ -21999,6 +22011,7 @@ def serve_site(
         repos=repos,
         writable_repos=writable_repos,
         epic_mod=epic_mod,
+        prewarm=True,
     )
     actual_host, actual_port = server.server_address[:2]
     url = f"http://{actual_host}:{actual_port}/"
