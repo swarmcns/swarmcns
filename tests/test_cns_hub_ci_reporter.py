@@ -472,6 +472,74 @@ def test_configurable_hub_url_and_oidc_post_and_runtime_kill_switch(monkeypatch:
     assert captured["merge_body"] == {"merge_method": "squash", "sha": HEAD_SHA}
 
 
+def test_staging_key_header_sent_only_to_hub_when_configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    rep = _load_reporter()
+    seen_headers: list[tuple[str, str, dict[str, str]]] = []
+
+    class _FakeResp:
+        def __init__(self, status: int, payload: bytes) -> None:
+            self.status = status
+            self._buf = io.BytesIO(payload)
+            self.headers: dict[str, str] = {}
+
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.read(n)
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    class _FakeOpener:
+        def open(self, req: Any, timeout: int = 20) -> _FakeResp:
+            _ = timeout
+            hdrs = {k.lower(): v for k, v in req.header_items()}
+            seen_headers.append((str(req.get_method()), str(req.full_url), hdrs))
+            if req.full_url.endswith("/api/v1/runtime-status"):
+                return _FakeResp(200, b'{"auto_merge_paused":false}')
+            if req.full_url.endswith("/api/v1/attestations"):
+                return _FakeResp(201, b'{"status":"accepted"}')
+            if req.full_url.endswith("/pulls/42/merge"):
+                return _FakeResp(200, b'{"merged":true}')
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+    monkeypatch.setattr(rep.urllib.request, "build_opener", lambda *_handlers: _FakeOpener())
+
+    hub_url = "http://127.0.0.1:8787"
+    _env, raw_bytes, _digest = _sample_envelope(rep)
+    gz = rep.gzip_and_cap_envelope(raw_bytes)
+
+    # Unset -> header omitted
+    monkeypatch.delenv("CNS_HUB_STAGING_KEY", raising=False)
+    rep.post_attestation(hub_url, gz, "tok", allow_local=True)
+    rep.check_runtime_status_auto_merge_allowed(hub_url, allow_local=True)
+    assert "x-hub-staging-key" not in seen_headers[0][2]
+    assert "x-hub-staging-key" not in seen_headers[1][2]
+
+    # Set via env -> header attached to Hub requests ONLY (never GitHub CAS merge)
+    seen_headers.clear()
+    monkeypatch.setenv("CNS_HUB_STAGING_KEY", "stg-secret-key-123")
+    rep.post_attestation(hub_url, gz, "tok", allow_local=True)
+    rep.check_runtime_status_auto_merge_allowed(hub_url, allow_local=True)
+    rep.squash_merge_pr_cas(f"{hub_url}/repos/acme/demo", 42, HEAD_SHA, "gh-tok", allow_local=True)
+    assert seen_headers[0][2]["x-hub-staging-key"] == "stg-secret-key-123"
+    assert seen_headers[1][2]["x-hub-staging-key"] == "stg-secret-key-123"
+    assert "x-hub-staging-key" not in seen_headers[2][2]
+
+
+def test_action_yml_exposes_optional_staging_key_without_clobbering_env() -> None:
+    doc = yaml.safe_load(REPORTER_ACTION.read_text(encoding="utf-8"))
+    assert "staging-key" in doc["inputs"]
+    assert doc["inputs"]["staging-key"]["default"] == ""
+    submit_step = next(s for s in doc["runs"]["steps"] if s.get("id") == "run_submit")
+    assert "CNS_HUB_STAGING_KEY" not in (submit_step.get("env") or {})
+    assert (submit_step.get("env") or {}).get("INPUT_CNS_HUB_STAGING_KEY") == "${{ inputs.staging-key }}"
+    assert 'if [ -n "$INPUT_CNS_HUB_STAGING_KEY" ]; then export CNS_HUB_STAGING_KEY="$INPUT_CNS_HUB_STAGING_KEY"; fi' in str(
+        submit_step.get("run") or ""
+    )
+
+
 def test_auto_merge_modes_and_author_slot_dir_enforcement() -> None:
     rep = _load_reporter()
 

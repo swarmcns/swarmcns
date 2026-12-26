@@ -29,6 +29,8 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_HUB_URL = "https://hub.swarmcns.ai"
+HUB_STAGING_KEY_ENV_VAR = "CNS_HUB_STAGING_KEY"
+HUB_STAGING_KEY_HEADER = "X-Hub-Staging-Key"
 MAX_ZIP_BYTES = 10 * 1024 * 1024
 MAX_ENTRY_BYTES = 2 * 1024 * 1024
 MAX_TOTAL_UNCOMPRESSED_BYTES = 10 * 1024 * 1024
@@ -1142,26 +1144,44 @@ def mint_oidc_jwt(
     return data["value"].strip()
 
 
+def _staging_key_headers(
+    *,
+    staging_key: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return optional ``X-Hub-Staging-Key`` header for Wave 3.5 Sim Lab requests."""
+    if staging_key is not None:
+        val = str(staging_key).strip()
+    else:
+        environ = env if env is not None else os.environ
+        val = str(environ.get(HUB_STAGING_KEY_ENV_VAR) or "").strip()
+    return {HUB_STAGING_KEY_HEADER: val} if val else {}
+
+
 def post_attestation(
     hub_url: str,
     gz_bytes: bytes,
     oidc_jwt: str,
     *,
     allow_local: bool = False,
+    staging_key: str | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """POST gzipped canonical attestation envelope with OIDC JWT to Hub."""
     base_url, _ = normalize_hub_url(hub_url, allow_local=allow_local)
     if len(gz_bytes) > MAX_GZIP_ENVELOPE_BYTES:
         raise ReporterError("Gzipped envelope exceeds 256 KiB cap.", code="envelope_gzip_too_large")
     endpoint = f"{base_url}/api/v1/attestations"
+    headers = {
+        "Authorization": f"Bearer {oidc_jwt}",
+        "Content-Type": "application/json",
+        "Content-Encoding": "gzip",
+        **_staging_key_headers(staging_key=staging_key, env=env),
+    }
     status, body, _ = _http_json(
         endpoint,
         method="POST",
-        headers={
-            "Authorization": f"Bearer {oidc_jwt}",
-            "Content-Type": "application/json",
-            "Content-Encoding": "gzip",
-        },
+        headers=headers,
         body=gz_bytes,
         timeout=20,
         allow_local=allow_local,
@@ -1174,6 +1194,7 @@ def check_runtime_status_auto_merge_allowed(
     *,
     env: Mapping[str, str] | None = None,
     allow_local: bool = False,
+    staging_key: str | None = None,
 ) -> tuple[bool, str]:
     """Fail-closed check against env ``CNS_AUTO_MERGE_PAUSED`` and ``GET /api/v1/runtime-status``."""
     environ = env if env is not None else os.environ
@@ -1182,7 +1203,12 @@ def check_runtime_status_auto_merge_allowed(
     base_url, _ = normalize_hub_url(hub_url, allow_local=allow_local)
     status_url = f"{base_url}/api/v1/runtime-status"
     try:
-        status, data, _ = _http_json(status_url, timeout=10, allow_local=allow_local)
+        status, data, _ = _http_json(
+            status_url,
+            headers=_staging_key_headers(staging_key=staging_key, env=environ) or None,
+            timeout=10,
+            allow_local=allow_local,
+        )
     except (ReporterError, urllib.error.URLError, TimeoutError, ValueError):
         return (False, "runtime_status_unreachable")
     if status != 200 or not isinstance(data, dict):

@@ -11,6 +11,10 @@ inputs:
     description: "SwarmCNS Hub base URL (defaults to CNS_HUB_URL env or https://hub.swarmcns.ai)"
     required: false
     default: ""
+  staging-key:
+    description: "Optional Wave 3.5 staging gate key sent as X-Hub-Staging-Key to Hub requests (also reads CNS_HUB_STAGING_KEY env)"
+    required: false
+    default: ""
   oidc-audience:
     description: "Optional OIDC JWT audience override (defaults to hub-url origin)"
     required: false
@@ -155,6 +159,7 @@ runs:
         PYTHONDONTWRITEBYTECODE: "1"
         GH_TOKEN: ${{ inputs.github-token }}
         HUB_URL: ${{ inputs.hub-url }}
+        INPUT_CNS_HUB_STAGING_KEY: ${{ inputs.staging-key }}
         OIDC_AUDIENCE: ${{ inputs.oidc-audience }}
         AUTO_MERGE_MODE: ${{ inputs.auto-merge-mode }}
         AUTHOR_SLOT_PREFIX: ${{ inputs.author-slot-prefix }}
@@ -165,6 +170,7 @@ runs:
         DEFAULT_OUT_DIR: ${{ runner.temp }}/cns-hub-report
       run: |
         TARGET_OUT="${OUT_DIR:-$DEFAULT_OUT_DIR}"
+        if [ -n "$INPUT_CNS_HUB_STAGING_KEY" ]; then export CNS_HUB_STAGING_KEY="$INPUT_CNS_HUB_STAGING_KEY"; fi
         ARGS=(
           submit
           --out-dir "$TARGET_OUT"

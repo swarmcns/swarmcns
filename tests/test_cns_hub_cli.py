@@ -698,3 +698,122 @@ def test_cli_all_hub_subcommands_and_zero_network_default(
     hj_optout = json.loads(capsys.readouterr().out)
     assert hj_optout["ok"] is False
     assert hj_optout["decision"] == "deny_hub_opted_out"
+
+
+# ---------------------------------------------------------------------------
+# 7. REST contract parity (has_bounty, wrapped user/swarm/status, staging key)
+# ---------------------------------------------------------------------------
+
+
+def test_hub_client_rest_contracts_and_staging_key_header(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+
+    seen: list[tuple[str, dict[str, str]]] = []
+    routes: dict[str, dict[str, Any]] = {
+        "/api/v1/swarms": {"ok": True, "swarms": [{"slug": "acme/bounty-duel", "title": "Bounty Duel", "mode": "duel", "status": "active"}]},
+        "/api/v1/swarms/acme/demo-duel": {
+            "ok": True,
+            "swarm": {
+                "slug": "acme-demo-duel",
+                "title": "Wrapped Swarm Title",
+                "summary": "Wrapped summary",
+                "mode": "duel",
+                "status": "active",
+                "trust_tier": "official",
+                "cns_min_version": "2.10.0",
+            },
+        },
+        "/api/v1/swarms/acme/demo-duel/status": {
+            "ok": True,
+            "swarm": {
+                "slug": "acme-demo-duel",
+                "title": "Wrapped Status",
+                "mode": "duel",
+                "status": "active",
+                "trust_tier": "official",
+            },
+        },
+        "/api/v1/users/alice": {
+            "ok": True,
+            "user": {
+                "handle": "alice",
+                "total_cred": 345,
+                "community_cred": 25,
+            },
+        },
+    }
+
+    class _FakeResp:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self.status = 200
+            self._buf = io.BytesIO(json.dumps(payload).encode("utf-8"))
+
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.read(n)
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    class _FakeOpener:
+        def open(self, req: Any, timeout: float = 10.0) -> _FakeResp:
+            _ = timeout
+            hdrs = {k.lower(): v for k, v in req.header_items()}
+            seen.append((str(req.full_url), hdrs))
+            path_only = str(req.full_url).split("://", 1)[1].split("/", 1)[1]
+            path_only = "/" + path_only.split("?", 1)[0]
+            return _FakeResp(routes[path_only])
+
+    monkeypatch.setattr(cns_hub_client, "validate_hub_url", lambda url, **_kw: (url, ["127.0.0.1"]))
+    monkeypatch.delenv("CNS_HUB_STAGING_KEY", raising=False)
+
+    client = cns_hub_client.HubClient(
+        hub_url="http://127.0.0.1:8787",
+        allow_local_hub=True,
+        use_cache=False,
+        opener=_FakeOpener(),
+    )
+
+    # 1. has_bounty=true (not bounty_only=true), staging header omitted when unset
+    client.list_swarms(bounty_only=True)
+    assert "has_bounty=true" in seen[-1][0]
+    assert "bounty_only=" not in seen[-1][0]
+    assert "x-hub-staging-key" not in seen[-1][1]
+
+    # 2. X-Hub-Staging-Key attached when CNS_HUB_STAGING_KEY is set
+    monkeypatch.setenv("CNS_HUB_STAGING_KEY", "simlab-key-xyz")
+    assert "x-hub-staging-key" in cns_hub_client._SENSITIVE_REDIRECT_HEADERS
+
+    # 3. Wrapped {"ok": true, "swarm": {...}} unwrapped cleanly in get_swarm + formatter
+    info = client.get_swarm("acme/demo-duel")
+    assert seen[-1][1]["x-hub-staging-key"] == "simlab-key-xyz"
+    assert info["title"] == "Wrapped Swarm Title"
+    assert info["trust_tier"] == "official"
+    assert "Wrapped Swarm Title" in info["fenced_manifest"]
+    assert "min_cns_version=2.10.0" in info["fenced_manifest"]
+    info_txt = cns_hub_client.format_hub_info_text(routes["/api/v1/swarms/acme/demo-duel"])
+    assert "trust_tier: official" in info_txt
+    assert "Wrapped Swarm Title" in info_txt
+
+    # 4. Wrapped status payload handled cleanly in get_status + formatter
+    st = client.get_status("acme/demo-duel")
+    assert st["status"] == "active"
+    assert st["trust_tier"] == "official"
+    assert "Wrapped Status" in st["fenced_entry"]
+    st_txt = cns_hub_client.format_hub_status_text(routes["/api/v1/swarms/acme/demo-duel/status"])
+    assert "Wrapped Status" in st_txt
+
+    # 5. Wrapped {"ok": true, "user": {...}} unwrapped cleanly in get_profile + formatter
+    prof = client.get_profile("alice")
+    assert prof["handle"] == "alice"
+    assert prof["total_cred"] == 345
+    assert "cred=345" in prof["fenced_entry"]
+    prof_txt = cns_hub_client.format_hub_profile_text(routes["/api/v1/users/alice"])
+    assert "total_cred=345" in prof_txt
+    assert "community_cred=25" in prof_txt
+
+    # 6. Top-level legacy payloads still work cleanly
+    assert "total_cred=99" in cns_hub_client.format_hub_profile_text({"handle": "bob", "total_cred": 99})
+    assert "Legacy Title" in cns_hub_client.format_hub_status_text({"slug": "a/b", "title": "Legacy Title", "mode": "duel", "status": "ok"})

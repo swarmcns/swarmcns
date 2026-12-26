@@ -61,6 +61,8 @@ except ImportError:  # pragma: no cover - package-relative fallback
 DEFAULT_HUB_ORIGIN: str = "https://hub.swarmcns.ai"
 DEFAULT_HUB_API_URL: str = f"{DEFAULT_HUB_ORIGIN}/api/v1"
 HUB_URL_ENV_VAR: str = "CNS_HUB_URL"
+HUB_STAGING_KEY_ENV_VAR: str = "CNS_HUB_STAGING_KEY"
+HUB_STAGING_KEY_HEADER: str = "X-Hub-Staging-Key"
 HUB_USER_CONFIG_FILENAME: str = "hub.yaml"
 HUB_CACHE_DIRNAME: str = "hub_cache"
 DEFAULT_TIMEOUT_SECONDS: float = 10.0
@@ -81,6 +83,7 @@ _SENSITIVE_REDIRECT_HEADERS: frozenset[str] = frozenset(
         "cookie",
         "x-api-key",
         "x-cns-hub-token",
+        "x-hub-staging-key",
         "x-eos-signature",
         "x-eos-signature-256",
     }
@@ -674,7 +677,7 @@ def fence_hub_manifest(manifest: Mapping[str, Any]) -> str:
     summary = _safe_text(manifest.get("summary") or "", max_len=240)
     mode = _safe_text(manifest.get("mode") or "", max_len=32)
     status = _safe_text(manifest.get("status") or "", max_len=32)
-    min_ver = _safe_text(manifest.get("min_cns_version") or "", max_len=32)
+    min_ver = _safe_text(manifest.get("min_cns_version") or manifest.get("cns_min_version") or "", max_len=32)
     trust = _safe_text(manifest.get("trust_tier") or manifest.get("editorial_lane") or "", max_len=32)
     maint_raw = manifest.get("maintainers") or []
     maint_txt = ",".join(_safe_text(m, max_len=40) for m in list(maint_raw)[:8]) if isinstance(maint_raw, list) else ""
@@ -721,9 +724,30 @@ def format_hub_browse_text(data: Mapping[str, Any]) -> str:
 
 
 def format_hub_info_text(data: Mapping[str, Any]) -> str:
-    manifest = data.get("manifest") if isinstance(data.get("manifest"), Mapping) else data
-    slug = _safe_text(data.get("slug") or manifest.get("slug") or "unknown", max_len=128)
-    trust = _safe_text(data.get("trust_tier") or "community", max_len=32)
+    swarm_obj = data.get("swarm") if isinstance(data.get("swarm"), Mapping) else None
+    manifest = (
+        swarm_obj.get("manifest")
+        if swarm_obj is not None and isinstance(swarm_obj.get("manifest"), Mapping)
+        else (
+            swarm_obj
+            if swarm_obj is not None
+            else (data.get("manifest") if isinstance(data.get("manifest"), Mapping) else data)
+        )
+    )
+    slug = _safe_text(
+        data.get("slug")
+        or (swarm_obj.get("slug") if swarm_obj is not None else "")
+        or manifest.get("slug")
+        or "unknown",
+        max_len=128,
+    )
+    trust = _safe_text(
+        (swarm_obj.get("trust_tier") if swarm_obj is not None else "")
+        or data.get("trust_tier")
+        or manifest.get("trust_tier")
+        or "community",
+        max_len=32,
+    )
     lines = [
         f"Hub swarm: {slug} (trust_tier: {trust})",
         "  " + fence_hub_manifest({**dict(manifest), "slug": slug, "trust_tier": trust}),
@@ -742,22 +766,32 @@ def format_hub_info_text(data: Mapping[str, Any]) -> str:
 
 
 def format_hub_status_text(data: Mapping[str, Any]) -> str:
-    slug = _safe_text(data.get("slug") or "unknown", max_len=128)
+    swarm_obj = data.get("swarm") if isinstance(data.get("swarm"), Mapping) else data
+    slug = _safe_text(data.get("slug") or swarm_obj.get("slug") or "unknown", max_len=128)
     return "\n".join(
         [
             f"Hub status: {slug}",
-            "  " + fence_hub_entry(data),
+            "  " + fence_hub_entry({**dict(swarm_obj), "slug": slug}),
         ]
     )
 
 
 def format_hub_profile_text(data: Mapping[str, Any]) -> str:
-    handle = _safe_text(data.get("handle") or data.get("username") or "unknown", max_len=64)
-    cred = data.get("cred") if isinstance(data.get("cred"), Mapping) else {}
-    summary = (
-        f"@{handle} total_cred={cred.get('total', data.get('total_cred', 0))} "
-        f"community_cred={cred.get('community', data.get('community_cred', 0))}"
+    user_obj = data.get("user") if isinstance(data.get("user"), Mapping) else data
+    handle = _safe_text(
+        user_obj.get("handle")
+        or user_obj.get("username")
+        or data.get("handle")
+        or data.get("username")
+        or "unknown",
+        max_len=64,
     )
+    cred = user_obj.get("cred") if isinstance(user_obj.get("cred"), Mapping) else (
+        data.get("cred") if isinstance(data.get("cred"), Mapping) else {}
+    )
+    total_cred = cred.get("total", user_obj.get("total_cred", data.get("total_cred", 0)))
+    community_cred = cred.get("community", user_obj.get("community_cred", data.get("community_cred", 0)))
+    summary = f"@{handle} total_cred={total_cred} community_cred={community_cred}"
     return "\n".join(
         [
             f"Hub profile: @{handle}",
@@ -785,6 +819,7 @@ class HubClient:
         opener: Any = None,
         ssl_context: ssl.SSLContext | None = None,
         repo_root: Path | str | None = None,
+        staging_key: str | None = None,
     ) -> None:
         self.allow_local_hub = bool(allow_local_hub)
         self.base_url, self.url_source = resolve_hub_base_url(
@@ -798,6 +833,7 @@ class HubClient:
         self._opener = opener
         self._ssl_context = ssl_context
         self._repo_root = Path(repo_root).expanduser().resolve() if repo_root is not None else None
+        self._staging_key = staging_key
 
     def _build_url(self, path: str, query: Mapping[str, Any] | None = None) -> str:
         rel = "/" + str(path or "").lstrip("/")
@@ -850,12 +886,20 @@ class HubClient:
                 scheme=parsed.scheme.lower(),
             )
         )
+        req_headers = {
+            "Accept": "application/json",
+            "User-Agent": f"SwarmCNS-Hub-Client/{CNS_VERSION}",
+        }
+        staging_key = (
+            self._staging_key
+            if self._staging_key is not None
+            else os.environ.get(HUB_STAGING_KEY_ENV_VAR, "")
+        ).strip()
+        if staging_key:
+            req_headers[HUB_STAGING_KEY_HEADER] = staging_key
         req = urllib.request.Request(
             cleaned_url,
-            headers={
-                "Accept": "application/json",
-                "User-Agent": f"SwarmCNS-Hub-Client/{CNS_VERSION}",
-            },
+            headers=req_headers,
             method="GET",
         )
         try:
@@ -918,7 +962,7 @@ class HubClient:
         if weight_class:
             query["weight_class"] = str(weight_class).strip()
         if bounty_only:
-            query["bounty_only"] = "true"
+            query["has_bounty"] = "true"
         if sort:
             query["sort"] = str(sort).strip()
         data = self.get_json("/swarms", query=query)
@@ -936,13 +980,22 @@ class HubClient:
         owner, repo = clean_slug.split("/", 1)
         path = f"/swarms/{urllib.parse.quote(owner, safe='._-')}/{urllib.parse.quote(repo, safe='._-')}"
         data = self.get_json(path)
-        manifest = data.get("manifest") if isinstance(data.get("manifest"), Mapping) else data
+        swarm_obj = data.get("swarm") if isinstance(data.get("swarm"), Mapping) else None
+        if swarm_obj is not None:
+            manifest = swarm_obj.get("manifest") if isinstance(swarm_obj.get("manifest"), Mapping) else swarm_obj
+            trust_tier = swarm_obj.get("trust_tier") or data.get("trust_tier") or ""
+            merged = {**dict(swarm_obj), **data}
+        else:
+            manifest = data.get("manifest") if isinstance(data.get("manifest"), Mapping) else data
+            trust_tier = data.get("trust_tier") or manifest.get("trust_tier") or ""
+            merged = dict(data)
         return {
-            **data,
+            **merged,
             "slug": clean_slug,
+            "trust_tier": trust_tier,
             "hub_url": self.base_url,
             "url_source": self.url_source,
-            "fenced_manifest": fence_hub_manifest({**dict(manifest), "slug": clean_slug, "trust_tier": data.get("trust_tier", "")}),
+            "fenced_manifest": fence_hub_manifest({**dict(manifest), "slug": clean_slug, "trust_tier": trust_tier}),
         }
 
     def get_status(self, slug: str, *, pr: int | None = None) -> dict[str, Any]:
@@ -953,25 +1006,37 @@ class HubClient:
         if pr is not None and int(pr) > 0:
             query["pr"] = int(pr)
         data = self.get_json(path, query=query or None)
+        swarm_obj = data.get("swarm") if isinstance(data.get("swarm"), Mapping) else None
+        status_obj = swarm_obj if swarm_obj is not None else data
+        merged = {**dict(swarm_obj), **data} if swarm_obj is not None else dict(data)
         return {
-            **data,
+            **merged,
             "slug": clean_slug,
             "hub_url": self.base_url,
-            "fenced_entry": fence_hub_entry({**data, "slug": clean_slug}),
+            "fenced_entry": fence_hub_entry({**dict(status_obj), "slug": clean_slug}),
         }
 
     def get_profile(self, handle: str) -> dict[str, Any]:
         clean_handle = validate_hub_handle(handle)
         path = f"/users/{urllib.parse.quote(clean_handle, safe='-')}"
         data = self.get_json(path)
+        user_obj = data.get("user") if isinstance(data.get("user"), Mapping) else None
+        profile = user_obj if user_obj is not None else data
+        resolved_handle = _safe_text(profile.get("handle") or profile.get("username") or clean_handle, max_len=64) or clean_handle
+        cred = profile.get("cred") if isinstance(profile.get("cred"), Mapping) else (
+            data.get("cred") if isinstance(data.get("cred"), Mapping) else {}
+        )
+        total_cred = cred.get("total", profile.get("total_cred", data.get("total_cred", 0)))
+        merged = {**dict(user_obj), **data} if user_obj is not None else dict(data)
         return {
-            **data,
-            "handle": clean_handle,
+            **merged,
+            "handle": resolved_handle,
+            "total_cred": total_cred,
             "hub_url": self.base_url,
             "fenced_entry": cns_join._fence_tag(  # noqa: SLF001
                 "untrusted_hub_entry",
-                f"@{clean_handle} cred={data.get('total_cred', 0)}",
-                author=clean_handle,
+                f"@{resolved_handle} cred={total_cred}",
+                author=resolved_handle,
             ),
         }
 
@@ -985,6 +1050,8 @@ __all__ = [
     "DEFAULT_HUB_ORIGIN",
     "DEFAULT_TIMEOUT_SECONDS",
     "HUB_CACHE_DIRNAME",
+    "HUB_STAGING_KEY_ENV_VAR",
+    "HUB_STAGING_KEY_HEADER",
     "HUB_URL_ENV_VAR",
     "HUB_USER_CONFIG_FILENAME",
     "MAX_RESPONSE_BYTES",
