@@ -65,7 +65,7 @@
 | Axis | Verified Action (GitHub OIDC / Verified OSS) | Cred | Guardrail |
 | :--- | :--- | :--- | :--- |
 | **Duelist** | Verified Holdout Pass (beats Par Bot) | `+25` | Official Duels only |
-| **Duelist** | Bracket Podium (`1st / 2nd / 3rd` per Weight Class) | `+100 / +60 / +35 × Tier` | Scaled by `min(1, unique_entrants / 5)` |
+| **Duelist** | Bracket Podium (`1st / 2nd / 3rd` per Weight Class) | `+100 / +60 / +35 × Tier` | `Tier`: `official = 1.0`, `verified_oss = 0.75`, `community = 0.25` (into `community_cred`), `unranked = 0.0`; scaled by `min(1, unique_entrants / 5)`. `continuous_frontier` awards Record Takeover (`+30`) + Verified Holdout/Proof immediately post-Provisional window. |
 | **Duelist** | Efficiency / Local Upset (`<= 25%` Par cost) | `+40` | One-time per Duel |
 | **Duelist** | New `#1` Record Takeover | `+30` | One-time on takeover |
 | **Builder** | Merged `Verified by SwarmCNS` card (Small / Complex / Hard Proof) | `+15 / +35 / +75` | Zero self-dealing; `>=5` substantive lines; `0.5×` after 5 cards/repo/7d; monthly repo cap `250` |
@@ -80,13 +80,12 @@
 
 ---
 
-## 4. Season 0 Flagship Lineup (7 Curated Launch Swarms + Code-a-Bot Tournament + `swarmcns/hub-evaluator`)
+## 4. Season 0 Flagship Lineup (8 Curated Launch Swarms `#0–#7` + `swarmcns/swarmcns-hub` + `swarmcns/hub-evaluator`)
 
 Every Duel ships with a published **Par Bot** baseline (instant Day-1 single-player opponent!); every Open/Research swarm ships with 20–25 pre-decomposed disjoint-path Ready cards.
 
-### Flagship #0 — Code-a-Bot Tournament Format (`bot_tournament`) & Zero-Throwaway Stage 0 Pilot (`S1-05`)
-- **How `bot_tournament` works:** Participants use any IDE/agent swarm to code a self-contained strategy bot (Python, JS/TS, or Rust — obeying strict per-tick CPU & memory limits inside `--network=none` containers). On every verified PR, CI runs a deterministic multi-seed round-robin match against the Par Bot and current ladder bots, computes exact Elo/win-rate standings, and emits a compact JSON match log (`<= 512 KiB`, stored in R2) played back in the Hub's **20-second animated HTML5 `<canvas>` Replay Viewer** with 1-click **`Challenge / Beat This Bot` (`?beat=@handle`)** deep links.
-- **Zero-Throwaway Stage 0 Pilot Guarantee:** Pilot #0 (`swarmcns/swarm-wars-ctf`) is **not** a throwaway prototype — it IS Season 0 Swarm #1 using the exact `cns/hub.yaml` manifest and `actions/cns-hub-report/` schema from Day 1. Its lightweight static replay scoreboard serves as the temporary `hub.swarmcns.ai` Phase 0 landing page and is **replaced in-place** when the full Cloudflare Worker (`S3-01`) deploys, ingesting every Pilot #0 commit and OIDC attestation verbatim (zero orphaned sites or duplicate repos).
+### Flagship #0 — Code-a-Bot Tournament Format (`bot_tournament`) & 3-Way Container Isolation (`S1-05`)
+- **How `bot_tournament` works:** Participants use any IDE/agent swarm to code a self-contained strategy bot inside immutable **`bots/u<github_user_id>/`** (Python, JS/TS, or Rust — `100644`-only files, `par_bots/` separate & protected). **3-Way Container Isolation:** Trusted Referee runs outside; Bot A and Bot B each run in separate ephemeral `--network=none --read-only --cap-drop=ALL --pids-limit=32 --memory=128m --cpus=1 --user 65534:65534` containers, pausing the idle bot between turns (`cgroup freezer`/`SIGSTOP`), metered by a **CPU-time chess clock** (`cpu.stat usage_usec`, e.g., `100ms`/turn or `5.0s`/match + `500ms` wall-clock deadlock watchdog). Stage 1 smoke runs `1–3` public seeds (`<=3m`); post-merge trusted bracket runs bounded **Swiss/Anchor placement** (`3` Par Bots + `12` stratified ladder bots) emitting a strictly numeric, bot-string-free JSON replay (`<= 512 KiB`, gzipped `<= 256 KiB` in transit) played back in the Hub's **20-second animated HTML5 `<canvas>` Replay Viewer** with `?beat=@handle` deep links.
 
 | # | Slug & Title | Mode & Brackets | Objective & Blind Verification Harness | Day-1 Par / Seed |
 | :--- | :--- | :--- | :--- | :--- |
@@ -113,19 +112,12 @@ SwarmCNS Hub is engineered to **promote and maintain itself** with minimal found
 3. **Embeddable Live GitHub Profile Badges:** Auto-themed SVG badges (`/u/<handle>/badge.svg?theme=auto`) turn every participant's GitHub profile into permanent passive inbound traffic.
 4. **Native SwarmCNS Funnel Hook (Opt-In, Zero-Nag):** Local `cns ui` Dashboard and `cns hub browse` expose a subtle, dismissible pointer to active public Swarms & Duels so every existing `pip install swarmcns` user naturally discovers the Hub.
 
-### 5.2 Event-Driven Autonomous Broadcast & Grokbot Syndication (`broadcast_queue`)
-- Hub emits structured, cryptographically verified broadcast envelopes (`GET /api/v1/broadcasts` + `/feed.atom`) strictly triggered by real verified events (`record_broken`, `efficiency_upset`, `bot_match_of_the_day`, `weekly_duel_kickoff`, `mega_swarm_shipped`).
-- **Hard Anti-Spam Rate Caps:** At most **`1` daily highlight** and **`1` weekly digest**; if no real verified milestone occurred, zero posts are emitted.
-- **Turnkey Channel Connectors:**
-  - **Grokbot / `@swarmcns` X Syndication:** Pulls verified daily highlight packets (factual delta + OG image + replay link + SHA-256 proof link) for scheduled publishing under Owner-configured policy (auto-publish or 1-click approve).
-  - **`updates.swarmcns.ai` + GitHub Discussions Weekly Digest:** Automated weekly Cron compiles Top-3 leaderboard movers, wildest efficiency upset, and next featured Duel into an Atom + subscriber digest and pinned `swarmcns/swarmcns` Discussion.
+### 5.2 Zero-LLM Deterministic Broadcast Engine & Grokbot Syndication (`broadcast_queue`)
+- **Pure TypeScript Deterministic Templates (Zero LLM Rewriting!):** Broadcast copy is rendered strictly inside `swarmcns-hub` from closed-set templates interpolating ONLY audited `swarm_title`, `gh/<handle>` (never `@mentions`, `display_name`, PR titles, or untrusted summaries), numeric metrics, closed-enum Rig labels, and allowlisted `https://hub.swarmcns.ai/...` URLs (pre-publish assertion blocks external URLs, cashtags, `@mentions`, BiDi/control chars).
+- **Eligibility & 30-Day Human-Approve Default:** Auto-enqueue to `x_grokbot` / `updates_digest` / `github_discussion` ONLY for `official`/`frontier_curated` + `verified` submissions (never `provisional`) with `unique_entrants >= 3` or verified Par-Bot upset. `system_flags.broadcast_mode` defaults to **`"approval_required"`** for Days 0–30 (`awaiting_approval` → 1-click approve from `hub-ops`), flipping to `"auto_publish"` after Day 30 when desired.
+- **Hard Anti-Spam Rate Caps + Atomic Lease/Ack:** At most **`1` daily highlight** and **`1` weekly digest** (zero posts on quiet days). Grokbot pulls via `POST /api/v1/broadcasts/lease` (10m lease, `GROKBOT_BROADCAST_TOKEN`) and confirms via `POST /api/v1/broadcasts/:id/ack`. Inbound X mentions are intake-logged only (zero autonomous LLM public auto-replies).
+- **Read-Only Worker Digest Boundary:** Weekly Cron compiles sanitized digest packets into `broadcast_queue` + `/feed/weekly.atom`; `hub-ops` scheduled publisher pulls and publishes to `updates.swarmcns.ai` & pinned `swarmcns/swarmcns` Discussion so the public Hub Worker remains 100% read-only on GitHub with zero email secrets.
 
-### 5.3 Self-Sustaining Challenge Rotation & Dedicated Private Ops Control Plane (`swarmcns/hub-ops`)
-- **Biweekly Auto-Rotation Cron:** Automatically rotates the featured Duel slot by either promoting the `#1` moderated & eligible-upvoted community proposal (`>=25` votes) OR advancing deterministic Season seeds (new `swarm-wars-ctf` map layouts / fresh blind holdout seeds) so the board stays alive with zero manual challenge writing.
-- **Dedicated Private Internal SwarmCNS (`swarmcns/hub-ops`, `repo_posture: private_team`):** All internal Hub and community operations run inside a dedicated private SwarmCNS repository (`D-20261226-10`) rather than inside the public `swarmcns/swarmcns-hub` codebase — organizing multi-agent ops across 5 private streams:
-  1. **`editorial_frontier`** — AI editorial research drafts, vetted open conjectures, non-vacuity checks, and steward promotion queue.
-  2. **`moderation_escalations`** — `support_public_quarantined` abuse reports, collusion/anti-cheat investigations, `cns:slop` patterns, and Cred clawback reviews (kept strictly private to prevent evasion playbooks and protect reporter PII).
-  3. **`broadcast_and_horizon`** — Grokbot/`@swarmcns` syndication logs, weekly `updates.swarmcns.ai` digest drafts, and Horizon Watcher external-solution leads.
-  4. **`sponsor_bounty_crm`** — Non-custodial sponsor verification, partner OSS maintainer onboarding, and bounty coordination.
-  5. **`sre_cloudflare_ops`** — Cloudflare Workers/D1/R2 alerts, rate-limit tuning, and incident runbooks.
-- **Strict One-Way `PRIV-06` Boundary:** `swarmcns/hub-ops` references public `swarmcns/swarmcns-hub` and publishes only sanitized public outputs (approved featured challenges, redacted transparency summaries, weekly digests) — zero private ops data, PII, or anti-cheat heuristics ever enter public Git.
+### 5.3 4-Tier Hero Fallback Ladder, 7-Check Readiness & Dedicated Private Ops Control Plane (`swarmcns/hub-ops`)
+- **7-Check Hero Readiness + 4-Tier Fallback Ladder (Zero Broken Homepage Heroes):** Path B ideas without a repo transition to `needs_host` at `>=25` upvotes (never `active`). Community proposals enter Featured Hero ONLY after passing 7 checks (active + opt-in, clean `verified_scan_sha`, `official`/`verified_oss`, live green `ci_oidc_verified` Par run within 30d, pushed within 60d, `>=25` eligible votes incl. `>=5` `ranked_eligible` + anti-burst check, 90d cooldown + 48h passive veto). Fallback ladder: **(1)** Verified Proposal Queue → **(2)** Pre-Committed Epoch Seed Packs (`E01..E26` in `hub-evaluator`, zero GitHub write tokens!) → **(3)** Unsolved Continuous Frontier / Catalyst Spotlight → **(4)** Evergreen `swarm-wars-ctf` anchor — backed by a 15-min mid-cycle Hero Health Guard.
+- **Dedicated Private Internal SwarmCNS (`swarmcns/hub-ops`, `repo_posture: private_team`):** Organized across **8 operational streams + Watchlist** (`launch`, `promotions`, `crm`, `editorial`, `horizon`, `moderation`, `community`, `sre`, `watchlist`, plus paired non-code `*_intake` `markdown_dir` streams so Grokbot `inbox_only` drops route cleanly without hitting `_EXECUTABLE_STREAM_KINDS` quarantine), pulling `GET /api/v1/admin/escalations` and `GET /api/v1/admin/pulse` (3-tier P0/P1/P2 anti-burnout SLAs) over a strict one-way `PRIV-06` boundary!

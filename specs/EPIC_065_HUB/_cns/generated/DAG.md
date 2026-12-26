@@ -8,8 +8,7 @@
 
 #### Stream (no stream)
 
-- [S1-01](../work/S1-01.md) — Hub protocol schema, cns/hub.yaml Thin-Repo allowlist, offline gates & Lean 4 #90-#93
-- [S1-05](../work/S1-05.md) — Zero-throwaway Pilot #0: swarm-wars-ctf Code-a-Bot Tournament & static replay scoreboard
+- [S1-01](../work/S1-01.md) — Hub protocol schema, cns/hub.yaml Thin-Repo allowlist, offline gates & Lean 4 #90-#95
 
 ## In progress
 
@@ -25,7 +24,7 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-7 cards: S1-01 (todo) → S1-03 (todo) → S2-02 (todo) → S2-03 (todo) → S3-01 (todo) → S3-02 (todo) → S3-04 (todo)
+10 cards: S1-01 (todo) → S1-03 (todo) → S2-02 (todo) → S2-03 (todo) → S2-05 (todo) → S2-06 (todo) → S3-01 (todo) → S3-02 (todo) → S3-04 (todo) → S4-01 (todo)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -48,6 +47,7 @@ graph TD
     S2_03["S2-03 · 3-layer moderation, Proposed->Active voting, Cron/Queue 50-…"]:::todo
     S2_04["S2-04 · Append-only 4-axis Cred ledger, Trust Tiers, anti-slop/coll…"]:::todo
     S2_05["S2-05 · 4-Oracle judging engine (lean4_kernel/empirical_repro), 7d…"]:::todo
+    S2_06["S2-06 · Pull-based Admin/Steward Control Plane (/api/v1/admin/*), 1…"]:::todo
   end
   subgraph stage_S3 [S3]
     S3_01["S3-01 · hub.swarmcns.ai Navy & Coral UI (Explore, Duels Arena, 1-Cl…"]:::todo
@@ -62,22 +62,40 @@ graph TD
   S1_01 --> S1_03
   S1_02 --> S1_04
   S1_03 --> S1_04
+  S1_01 --> S1_05
   S1_01 --> S2_01
   S1_03 --> S2_02
   S2_01 --> S2_02
   S2_02 --> S2_03
   S2_02 --> S2_04
   S2_02 --> S2_05
+  S2_03 --> S2_05
+  S2_04 --> S2_05
+  S2_02 --> S2_06
+  S2_03 --> S2_06
+  S2_04 --> S2_06
+  S2_05 --> S2_06
+  S1_05 --> S3_01
   S2_03 --> S3_01
   S2_04 --> S3_01
+  S2_05 --> S3_01
+  S2_06 --> S3_01
   S2_04 --> S3_02
+  S2_05 --> S3_02
   S3_01 --> S3_02
   S1_03 --> S3_03
   S2_04 --> S3_03
+  S2_05 --> S3_03
   S2_03 --> S3_04
   S2_04 --> S3_04
+  S2_05 --> S3_04
+  S2_06 --> S3_04
   S3_02 --> S3_04
   S1_04 --> S4_01
+  S1_05 --> S4_01
+  S2_05 --> S4_01
+  S2_06 --> S4_01
   S3_02 --> S4_01
   S3_03 --> S4_01
+  S3_04 --> S4_01
 ```
