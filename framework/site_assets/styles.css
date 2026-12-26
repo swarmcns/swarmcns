@@ -10392,63 +10392,138 @@ dialog.rewind-dialog {
   cursor: grabbing;
 }
 
-.hebbian-stage svg.hebbian-canvas {
+.hebbian-stage canvas.hebbian-canvas {
   width: 100%;
   max-width: 100%;
   height: 100%;
   display: block;
 }
 
-.hebbian-edge {
+[dir="rtl"] canvas.hebbian-canvas {
+  direction: ltr;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.hebbian-rel-pills {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.hebbian-rel-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
   cursor: pointer;
-  transition: opacity 0.14s ease, stroke-width 0.14s ease;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
 
-.hebbian-edge:hover {
-  opacity: 1 !important;
+.hebbian-rel-pill[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-surface));
+  color: var(--text-primary);
 }
 
-.hebbian-node {
-  cursor: grab;
-  transition: opacity 0.14s ease;
+.hebbian-rel-pill[aria-pressed="false"] {
+  opacity: 0.56;
+  text-decoration: line-through;
 }
 
-.hebbian-node:active {
-  cursor: grabbing;
+.hebbian-breadcrumb {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  flex-wrap: wrap;
 }
 
-.hebbian-node text.hebbian-node-label {
-  pointer-events: none;
-  user-select: none;
-  paint-order: stroke;
-  stroke: var(--bg-surface);
-  stroke-width: 3px;
-  stroke-linejoin: round;
+.hebbian-breadcrumb-btn {
+  padding: 2px 8px;
+  font-size: 11.5px;
 }
 
-.hebbian-stage.has-hover .hebbian-edge,
-.hebbian-stage.has-query .hebbian-edge {
-  opacity: 0.12 !important;
+.hebbian-source-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  font-family: var(--font-mono);
 }
 
-.hebbian-stage.has-hover .hebbian-edge.is-connected,
-.hebbian-stage.has-query .hebbian-edge.is-query-edge {
-  opacity: 0.98 !important;
+.hebbian-source-badge.is-live {
+  background: color-mix(in srgb, #f43f5e 18%, transparent);
+  color: #e11d48;
+  border: 1px solid color-mix(in srgb, #f43f5e 45%, transparent);
 }
 
-.hebbian-stage.has-hover .hebbian-node,
-.hebbian-stage.has-query .hebbian-node {
-  opacity: 0.24;
+.hebbian-source-badge.is-seed {
+  background: color-mix(in srgb, #d97706 14%, transparent);
+  color: #b45309;
+  border: 1px solid color-mix(in srgb, #d97706 38%, transparent);
 }
 
-.hebbian-stage.has-hover .hebbian-node.is-connected,
-.hebbian-stage.has-query .hebbian-node.is-query-hit {
-  opacity: 1;
+.hebbian-split-bar {
+  display: flex;
+  height: 10px;
+  border-radius: 999px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  margin: 8px 0 6px;
 }
 
-.hebbian-edge.is-selected {
-  opacity: 1 !important;
-  stroke-dasharray: none !important;
+.hebbian-split-live {
+  background: linear-gradient(90deg, #f97316, #ec4899);
+  height: 100%;
+}
+
+.hebbian-split-backfill {
+  background: #d97706;
+  opacity: 0.55;
+  height: 100%;
+}
+
+.hebbian-split-counts {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+
+.hebbian-hotspot-epics {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin-top: 2px;
 }
 
 .hebbian-stage-overlay-top {
