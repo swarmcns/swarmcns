@@ -1,0 +1,1616 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Fork-safe Stage 2 OIDC reporter and CAS auto-merge gate for SwarmCNS Hub.
+
+Pure Python 3.9+ standard library only (zero external dependencies).
+Designed to run in a trusted ``workflow_run`` job on the repository default branch
+after a zero-secret ``pull_request`` Stage 1 job uploads size-capped artifacts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import gzip
+import hashlib
+import io
+import ipaddress
+import json
+import os
+import re
+import stat
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+DEFAULT_HUB_URL = "https://hub.swarmcns.ai"
+MAX_ZIP_BYTES = 10 * 1024 * 1024
+MAX_ENTRY_BYTES = 2 * 1024 * 1024
+MAX_TOTAL_UNCOMPRESSED_BYTES = 10 * 1024 * 1024
+MAX_ZIP_ENTRIES = 64
+MAX_RAW_ENVELOPE_BYTES = 768 * 1024
+MAX_GZIP_ENVELOPE_BYTES = 256 * 1024
+MAX_API_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_SLOT_FILES = 15
+MAX_SLOT_TOTAL_BYTES = 256 * 1024
+MAX_PAGINATION_PAGES = 10
+USER_AGENT = "cns-hub-report/1"
+
+PROOF_ARTIFACT_CANDIDATES: tuple[str, ...] = ("cns-proof-packet", "eos-proof-packet")
+PROOF_JSON_PREFERRED = "cns-proof-packet.json"
+PROOF_JSON_LEGACY = "eos-proof-packet.json"
+EVAL_JSON_NAME = "cns-hub-eval.json"
+ATTESTATION_FILENAME = "cns-hub-attestation.json"
+ENVELOPE_GZIP_FILENAME = "cns-hub-attestation.json.gz"
+
+DEFAULT_PROTECTED_PREFIXES: tuple[str, ...] = (
+    ".github/",
+    "cns/",
+    "eos/",
+    "evaluator/",
+    "holdout/",
+    "par_bots/",
+)
+
+AUTO_MERGE_MODES: frozenset[str] = frozenset(
+    {
+        "none",
+        "pr_eval_only",
+        "author_slot_dir",
+        "lean_oracle",
+        "skeptic_verified",
+    }
+)
+
+VALID_WEIGHT_CLASSES: frozenset[str] = frozenset(
+    {
+        "open",
+        "efficiency",
+        "local_open_weight",
+        "bot_bracket",
+    }
+)
+
+VALID_VERIFICATION_ORACLES: frozenset[str] = frozenset(
+    {
+        "lean4_kernel",
+        "deterministic_sandbox",
+        "empirical_repro",
+        "oss_catalyst",
+    }
+)
+
+VALID_TELEMETRY_TRUST: frozenset[str] = frozenset(
+    {
+        "runner_metered",
+        "no_net_sandbox_attested",
+        "self_reported_local",
+        "none",
+    }
+)
+
+VALID_LEAN_AUDIT_FLAGS: tuple[str, ...] = (
+    "verify_harness_defeq_ok",
+    "lean4checker_ok",
+    "metaprog_clean",
+    "non_vacuity_linked",
+    "standard_axioms_only",
+)
+
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_BIDI_TAG_RE = re.compile(r"[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\U000e0000-\U000e007f]")
+_CTRL_INLINE_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_CTRL_MULTILINE_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_SLOT_SEGMENT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_SLOT_PREFIX_RE = re.compile(r"^[a-z0-9][a-z0-9/_-]{0,63}$")
+_SUBMISSION_COMMENT_RE = re.compile(
+    r"<!--\s*cns-hub-submission:v1\s*(\{.*?\})\s*-->",
+    re.DOTALL,
+)
+_NEXT_LINK_RE = re.compile(
+    r'\s*<([^>]+)>\s*;\s*rel=["\']?next["\']?',
+    re.IGNORECASE,
+)
+_LEGACY_TOKEN_RE = re.compile(
+    r"(?<![a-z0-9])(?:eos[-_](?:proof|pr|local|board|site|epic)|epicos\.dev|agpl-3\.0)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+_AGE_BECH32_UPPER = "QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L"
+_BEARER_PROSE_PHRASE_RE = re.compile(r"^[a-z]{1,18}(?:[./-][a-z]{1,18})+\.?$")
+_BEARER_PREFIX_RE = re.compile(r"^bearer\s+(.+)$", re.IGNORECASE)
+
+_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("openrouter_api_key", re.compile(r"\bsk-or-v1-[A-Za-z0-9]{20,}\b")),
+    ("api_key", re.compile(r"\bsk-(?:proj-|ant-(?:api\d+-)?|live-|test-)?[A-Za-z0-9_-]{20,}\b")),
+    ("groq_api_key", re.compile(r"\bgsk_[A-Za-z0-9]{20,}\b")),
+    ("xai_api_key", re.compile(r"\bxai-[A-Za-z0-9_-]{20,}\b")),
+    ("github_token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")),
+    ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("stripe_key", re.compile(r"\b(?:[rs]k_live_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,})\b")),
+    ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
+    ("sentry_token", re.compile(r"\bsntry[su]_[A-Za-z0-9_=+-]{16,}\b")),
+    ("linear_key", re.compile(r"\blin_api_[A-Za-z0-9]{20,}\b")),
+    ("notion_key", re.compile(r"\b(?:ntn_[A-Za-z0-9]{20,}|secret_[A-Za-z0-9]{20,})\b")),
+    ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
+    ("cns_mcp_token", re.compile(r"\bcns_mcp_[A-Za-z0-9_-]{20,}\b")),
+    (
+        "bearer_token",
+        re.compile(
+            r"\bBearer\s+(?!(?-i:[a-z]{1,18}(?:[./-][a-z]{1,18})+\.?)(?![A-Za-z0-9._~+/=-]))[A-Za-z0-9._~+/-]{20,}=*",
+            re.IGNORECASE,
+        ),
+    ),
+    ("pem_private_key", re.compile(r"-----BEGIN (?:RSA |OPENSSH |EC |DSA |ENCRYPTED )?PRIVATE KEY-----")),
+    (
+        "db_credential_url",
+        re.compile(
+            r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://[^:\s/@<>]+:[^@\s/<>]+@[A-Za-z0-9][^\s\"'<>]*",
+            re.IGNORECASE,
+        ),
+    ),
+    ("age_secret_key", re.compile(rf"\bAGE-SECRET-KEY-(?:PQ-)?1[{_AGE_BECH32_UPPER}]{{20,}}")),
+    (
+        "age_plugin_identity",
+        re.compile(
+            rf"\bAGE-PLUGIN-[A-Z0-9][A-Z0-9._+]{{0,63}}(?:-[A-Z0-9._+]{{1,64}}){{0,3}}"
+            rf"-1[{_AGE_BECH32_UPPER}]{{10,}}"
+        ),
+    ),
+)
+
+_SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+_PAN_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:"
+    r"4\d{3}[ -]?\d{4}[ -]?\d{4}[ -]?\d{1,7}"
+    r"|5[1-5]\d{2}[ -]?\d{4}[ -]?\d{4}[ -]?\d{4}"
+    r"|2(?:2[2-9]\d|[3-6]\d{2}|7[01]\d|720)[ -]?\d{4}[ -]?\d{4}[ -]?\d{4}"
+    r"|3[47]\d{2}[ -]?\d{6}[ -]?\d{5}"
+    r"|3(?:0[0-5]|095|[689]\d|5(?:2[89]|[3-8]\d))\d[ -]?\d{4,6}[ -]?\d{4,6}"
+    r"|6(?:011|2\d{2}|4[4-9]\d|5\d{2})[ -]?\d{4}[ -]?\d{4}[ -]?\d{4,7}"
+    r")(?![A-Za-z0-9_-]|\.\d)"
+)
+_LOCAL_HOME_PATH_RE = re.compile(
+    r"(?:/Users/[A-Za-z0-9._-]+/|/home/(?!linuxbrew/)[A-Za-z0-9._-]+/|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\)"
+)
+_PRIV06_RE = re.compile(
+    r"(?:\.(?:cns|eos)-local(?:/|\b)|internal/private(?:/|\b)|\blocal_private\b|\.private-provenance(?:/|\b))",
+    re.IGNORECASE,
+)
+
+
+class ReporterError(RuntimeError):
+    """Fail-closed error raised by the SwarmCNS Hub CI reporter."""
+
+    def __init__(self, message: str, *, code: str = "reporter_error") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so OIDC/GitHub tokens never leak across origins."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise ReporterError(f"Refusing unexpected HTTP redirect (status {code}).", code="http_redirect_blocked")
+
+
+class _ArtifactRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow GitHub artifact download redirects without leaking Bearer tokens."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        parsed = urllib.parse.urlparse(newurl)
+        if parsed.scheme != "https":
+            raise ReporterError("Refusing non-HTTPS artifact redirect.", code="insecure_redirect")
+        new_req = urllib.request.Request(newurl, method="GET")
+        new_req.add_header("User-Agent", USER_AGENT)
+        return new_req
+
+
+def _truthy(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    return str(val or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _positive_int(val: Any, *, field: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+        raise ReporterError(f"Expected positive integer for {field}.", code="invalid_field")
+    return val
+
+
+def _is_loopback_host(hostname: str) -> bool:
+    low = hostname.strip().lower().rstrip(".")
+    if low == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(low).is_loopback
+    except ValueError:
+        return False
+
+
+def normalize_hub_url(raw: str | None, *, allow_local: bool = False) -> tuple[str, str]:
+    """Validate and normalize a Hub URL into ``(base_url, oidc_origin)``."""
+    candidate = str(raw or "").strip() or DEFAULT_HUB_URL
+    parsed = urllib.parse.urlparse(candidate)
+    if parsed.username or parsed.password:
+        raise ReporterError("Hub URL must not contain embedded credentials.", code="invalid_hub_url")
+    if parsed.query or parsed.fragment:
+        raise ReporterError("Hub URL must not contain query parameters or fragments.", code="invalid_hub_url")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ReporterError("Hub URL is missing a hostname.", code="invalid_hub_url")
+    scheme = (parsed.scheme or "").lower()
+    if scheme == "https":
+        pass
+    elif scheme == "http" and allow_local and _is_loopback_host(host):
+        pass
+    else:
+        raise ReporterError(
+            "Hub URL must use https:// (loopback http:// requires --allow-local-hub).",
+            code="insecure_hub_url",
+        )
+    if not allow_local and _is_loopback_host(host):
+        raise ReporterError(
+            "Loopback Hub URL refused without explicit --allow-local-hub.",
+            code="loopback_refused",
+        )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ReporterError("Hub URL has an invalid port.", code="invalid_hub_url") from exc
+    default_port = 443 if scheme == "https" else 80
+    netloc_host = f"[{host}]" if ":" in host else host
+    netloc = f"{netloc_host}:{port}" if port and port != default_port else netloc_host
+    origin = f"{scheme}://{netloc}"
+    path = parsed.path.rstrip("/")
+    # Accept either https://hub.swarmcns.ai or https://hub.swarmcns.ai/api/v1 without doubling /api/v1
+    if path.endswith("/api/v1"):
+        path = path[: -len("/api/v1")]
+    base_url = f"{origin}{path}"
+    return (base_url, origin)
+
+
+def resolve_hub_url(cli_url: str = "", *, env: Mapping[str, str] | None = None, allow_local: bool = False) -> tuple[str, str]:
+    """Resolve Hub URL from CLI arg -> CNS_HUB_URL env -> DEFAULT_HUB_URL."""
+    environ = env if env is not None else os.environ
+    raw = str(cli_url or "").strip() or str(environ.get("CNS_HUB_URL") or "").strip() or DEFAULT_HUB_URL
+    return normalize_hub_url(raw, allow_local=allow_local)
+
+
+def resolve_oidc_audience(cli_aud: str = "", *, hub_origin: str = "", env: Mapping[str, str] | None = None) -> str:
+    """Resolve OIDC audience from CLI arg -> CNS_HUB_OIDC_AUDIENCE env -> hub_origin."""
+    environ = env if env is not None else os.environ
+    aud = str(cli_aud or "").strip() or str(environ.get("CNS_HUB_OIDC_AUDIENCE") or "").strip() or hub_origin
+    if not aud:
+        raise ReporterError("Missing OIDC audience.", code="invalid_oidc_audience")
+    if any(ch.isspace() for ch in aud) or _CTRL_INLINE_RE.search(aud):
+        raise ReporterError("OIDC audience contains invalid whitespace/control characters.", code="invalid_oidc_audience")
+    return aud
+
+
+def strip_bidi_and_control(text: str, *, allow_newlines: bool = False) -> str:
+    """Strip ANSI escape codes, invisible BiDi/tag chars, and control characters."""
+    cleaned = _ANSI_RE.sub("", str(text or ""))
+    cleaned = _BIDI_TAG_RE.sub("", cleaned)
+    pat = _CTRL_MULTILINE_RE if allow_newlines else _CTRL_INLINE_RE
+    return pat.sub("", cleaned).strip()
+
+
+def _luhn_valid(digits: str) -> bool:
+    if len(digits) < 13 or len(digits) > 19 or not digits.isdigit() or len(set(digits)) == 1:
+        return False
+    total = 0
+    for idx, ch in enumerate(digits[::-1]):
+        num = ord(ch) - 48
+        if idx % 2 == 1:
+            num *= 2
+            if num > 9:
+                num -= 9
+        total += num
+    return total % 10 == 0
+
+
+def _is_plausible_bearer_token(candidate: str) -> bool:
+    raw = str(candidate or "").strip()
+    m = _BEARER_PREFIX_RE.match(raw)
+    token = m.group(1).strip() if m else raw
+    if not token:
+        return False
+    if any(ch.isdigit() or ch.isupper() or ch in ("_", "=", "+", "~") for ch in token):
+        return True
+    return _BEARER_PROSE_PHRASE_RE.fullmatch(token) is None
+
+
+def scan_sensitive_text(text: str) -> list[str]:
+    """Return redacted category labels for secrets, hard PII, local home paths, or PRIV-06 leaks."""
+    if not text:
+        return []
+    hits: list[str] = []
+    for kind, pat in _SECRET_PATTERNS:
+        for match in pat.finditer(text):
+            if kind == "bearer_token" and not _is_plausible_bearer_token(match.group(0)):
+                continue
+            hits.append(kind)
+            break
+    if _SSN_RE.search(text):
+        hits.append("ssn")
+    for match in _PAN_RE.finditer(text):
+        if _luhn_valid(re.sub(r"\D", "", match.group(0))):
+            hits.append("payment_pan")
+            break
+    if _LOCAL_HOME_PATH_RE.search(text):
+        hits.append("local_home_path")
+    if _PRIV06_RE.search(text):
+        hits.append("priv06_private_ref")
+    return sorted(set(hits))
+
+
+def scrub_and_validate_payload(obj: Any, *, _path: str = "root") -> Any:
+    """Recursively strip BiDi/ANSI/control chars and fail closed on secrets, PRIV-06, or legacy names."""
+    if isinstance(obj, str):
+        cleaned = strip_bidi_and_control(obj, allow_newlines=False)
+        hits = scan_sensitive_text(cleaned)
+        if hits:
+            raise ReporterError(
+                f"Blocked sensitive content in { _path } ({', '.join(hits)}).",
+                code="priv06_or_secret_leak",
+            )
+        if _LEGACY_TOKEN_RE.search(cleaned):
+            raise ReporterError(
+                f"Blocked legacy naming token in v1 Hub payload at {_path}.",
+                code="legacy_token_in_v1_payload",
+            )
+        return cleaned
+    if isinstance(obj, bool) or obj is None or isinstance(obj, (int, float)):
+        return obj
+    if isinstance(obj, list):
+        return [scrub_and_validate_payload(item, _path=f"{_path}[{idx}]") for idx, item in enumerate(obj)]
+    if isinstance(obj, Mapping):
+        out: dict[str, Any] = {}
+        for raw_k, raw_v in obj.items():
+            key = strip_bidi_and_control(str(raw_k), allow_newlines=False)
+            if not key:
+                raise ReporterError(f"Empty key at {_path}.", code="invalid_payload")
+            if _LEGACY_TOKEN_RE.search(key) or key.lower().startswith("eos_") or key.lower() == "eos":
+                raise ReporterError(
+                    f"Blocked legacy key {key!r} in v1 Hub payload at {_path}.",
+                    code="legacy_token_in_v1_payload",
+                )
+            key_hits = scan_sensitive_text(key)
+            if key_hits:
+                raise ReporterError(
+                    f"Blocked sensitive content in key at {_path} ({', '.join(key_hits)}).",
+                    code="priv06_or_secret_leak",
+                )
+            out[key] = scrub_and_validate_payload(raw_v, _path=f"{_path}.{key}")
+        return out
+    raise ReporterError(f"Unsupported value type at {_path}: {type(obj).__name__}", code="invalid_payload")
+
+
+def normalize_repo_rel_path(raw: str) -> str:
+    """Validate and normalize a repository-relative POSIX path."""
+    path = str(raw or "").strip()
+    if not path:
+        raise ReporterError("Empty repository-relative path.", code="invalid_path")
+    if "\x00" in path or _BIDI_TAG_RE.search(path) or _CTRL_INLINE_RE.search(path):
+        raise ReporterError("Path contains forbidden control or BiDi characters.", code="invalid_path")
+    if "\\" in path or path.startswith("/") or re.match(r"^[A-Za-z]:", path):
+        raise ReporterError("Path must be relative POSIX without backslashes.", code="invalid_path")
+    parts = path.split("/")
+    for part in parts:
+        if part in ("", ".", ".."):
+            raise ReporterError(f"Path contains forbidden traversal segment: {path!r}", code="path_traversal")
+    return "/".join(parts)
+
+
+def _normalize_prefix_list(extra_prefixes: Sequence[str] = ()) -> tuple[str, ...]:
+    prefixes = list(DEFAULT_PROTECTED_PREFIXES)
+    for raw in extra_prefixes:
+        p = str(raw or "").strip()
+        if not p:
+            continue
+        p = p.replace("\\", "/").lstrip("/")
+        if p.endswith("/**"):
+            p = p[:-2]
+        if p.endswith("/*"):
+            p = p[:-1]
+        if p:
+            prefixes.append(p.lower())
+    return tuple(dict.fromkeys(prefixes))
+
+
+def is_protected_path(path: str, extra_prefixes: Sequence[str] = ()) -> bool:
+    """Return True when ``path`` touches any protected workflow, config, evaluator, or par-bot path."""
+    norm = normalize_repo_rel_path(path)
+    low = norm.lower()
+    for pfx in _normalize_prefix_list(extra_prefixes):
+        pfx_low = pfx.lower()
+        if pfx_low.endswith("/"):
+            if low.startswith(pfx_low) or low == pfx_low.rstrip("/"):
+                return True
+        elif low == pfx_low or low.startswith(pfx_low + "/"):
+            return True
+    return False
+
+
+def _strip_workflow_ref_suffix(raw_path: str) -> str:
+    """Strip optional ``@<ref>`` suffix that GitHub appends to ``workflow_run.path``."""
+    val = str(raw_path or "").strip()
+    if "@" in val:
+        val, _, _ = val.partition("@")
+    return normalize_repo_rel_path(val)
+
+
+def extract_artifact_files(
+    zip_bytes: bytes,
+    *,
+    allowed_names: frozenset[str],
+    max_zip_bytes: int = MAX_ZIP_BYTES,
+    max_entry_bytes: int = MAX_ENTRY_BYTES,
+    max_total_bytes: int = MAX_TOTAL_UNCOMPRESSED_BYTES,
+    max_entries: int = MAX_ZIP_ENTRIES,
+) -> dict[str, bytes]:
+    """Safely extract allowlisted basename files from a GitHub Actions artifact ZIP."""
+    if len(zip_bytes) > max_zip_bytes:
+        raise ReporterError(
+            f"Artifact archive exceeds {max_zip_bytes} bytes.",
+            code="zip_archive_too_large",
+        )
+    out: dict[str, bytes] = {}
+    total_read = 0
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            infos = zf.infolist()
+            if len(infos) > max_entries:
+                raise ReporterError(
+                    f"Artifact archive exceeds {max_entries} entries.",
+                    code="zip_too_many_entries",
+                )
+            for info in infos:
+                fname = info.filename
+                if "\x00" in fname or "\\" in fname or fname.startswith("/") or ".." in fname.split("/"):
+                    raise ReporterError(f"Unsafe ZIP entry path: {fname!r}", code="zip_unsafe_entry")
+                # Reject symlinks stored via Unix external_attr
+                unix_mode = (info.external_attr >> 16) & 0xFFFF
+                if unix_mode and stat.S_ISLNK(unix_mode):
+                    raise ReporterError(f"Symlink entry refused in artifact ZIP: {fname!r}", code="zip_symlink")
+                if info.is_dir():
+                    continue
+                if info.file_size > max_entry_bytes:
+                    raise ReporterError(
+                        f"Artifact entry {fname!r} declared size exceeds {max_entry_bytes} bytes.",
+                        code="zip_entry_too_large",
+                    )
+                base_name = os.path.basename(fname)
+                if base_name not in allowed_names:
+                    continue
+                if base_name in out:
+                    raise ReporterError(f"Duplicate artifact entry: {base_name!r}", code="zip_duplicate_entry")
+                with zf.open(info, "r") as fh:
+                    data = fh.read(max_entry_bytes + 1)
+                if len(data) > max_entry_bytes:
+                    raise ReporterError(
+                        f"Artifact entry {base_name!r} actual size exceeds {max_entry_bytes} bytes.",
+                        code="zip_entry_too_large",
+                    )
+                total_read += len(data)
+                if total_read > max_total_bytes:
+                    raise ReporterError(
+                        f"Artifact total uncompressed bytes exceed {max_total_bytes}.",
+                        code="zip_total_too_large",
+                    )
+                out[base_name] = data
+    except zipfile.BadZipFile as exc:
+        raise ReporterError("Invalid artifact ZIP archive.", code="zip_invalid") from exc
+    return out
+
+
+def load_proof_packet_from_artifacts(artifacts_map: Mapping[str, bytes]) -> tuple[dict[str, Any], str]:
+    """Dual-read ``cns-proof-packet.json`` (preferred) or legacy ``eos-proof-packet.json``."""
+    chosen_name = ""
+    if PROOF_JSON_PREFERRED in artifacts_map:
+        chosen_name = PROOF_JSON_PREFERRED
+    elif PROOF_JSON_LEGACY in artifacts_map:
+        chosen_name = PROOF_JSON_LEGACY
+    else:
+        raise ReporterError(
+            "Missing cns-proof-packet.json (or legacy eos-proof-packet.json) in artifacts.",
+            code="missing_proof_packet",
+        )
+    try:
+        parsed = json.loads(artifacts_map[chosen_name].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ReporterError(f"Invalid JSON in {chosen_name}.", code="invalid_proof_packet") from exc
+    if not isinstance(parsed, dict):
+        raise ReporterError(f"Expected JSON object in {chosen_name}.", code="invalid_proof_packet")
+    if parsed.get("schema_version") != 1:
+        raise ReporterError(f"Unsupported schema_version in {chosen_name}.", code="invalid_proof_packet")
+    return (parsed, chosen_name)
+
+
+def project_proof_packet_v1(raw_packet: Mapping[str, Any]) -> dict[str, Any]:
+    """Project a proof packet onto a strict v1 SwarmCNS Hub allowlist (zero legacy tokens)."""
+    verdict = strip_bidi_and_control(str(raw_packet.get("verdict") or "fail_no_linked_cards"))
+    passed = bool(raw_packet.get("passed"))
+
+    cards_raw = raw_packet.get("cards") if isinstance(raw_packet.get("cards"), list) else []
+    cards_total = len(cards_raw)
+    cards_done = sum(
+        1 for c in cards_raw if isinstance(c, Mapping) and str(c.get("status") or "").strip().lower() == "done"
+    )
+
+    receipts_raw = raw_packet.get("receipts") if isinstance(raw_packet.get("receipts"), Mapping) else {}
+    cm_raw = raw_packet.get("cross_model") if isinstance(raw_packet.get("cross_model"), Mapping) else {}
+    signed_raw = raw_packet.get("signed_commits") if isinstance(raw_packet.get("signed_commits"), Mapping) else {}
+    br_raw = raw_packet.get("blast_radius") if isinstance(raw_packet.get("blast_radius"), Mapping) else {}
+
+    def _safe_int(val: Any) -> int:
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            return 0
+        return val
+
+    writer_family = ""
+    auditor_family = ""
+    pairs = cm_raw.get("pairs") if isinstance(cm_raw.get("pairs"), list) else []
+    if pairs and isinstance(pairs[0], Mapping):
+        writer_family = strip_bidi_and_control(str(pairs[0].get("writer_family") or pairs[0].get("writer") or ""))[:64]
+        auditor_family = strip_bidi_and_control(str(pairs[0].get("auditor_family") or pairs[0].get("auditor") or ""))[:64]
+
+    projected: dict[str, Any] = {
+        "verdict": verdict,
+        "passed": passed,
+        "strict_scope": bool(raw_packet.get("strict_scope")),
+        "cards_total": cards_total,
+        "cards_done": cards_done,
+        "receipts_total": _safe_int(receipts_raw.get("total")),
+        "receipts_valid": _safe_int(receipts_raw.get("valid")),
+        "receipts_drifted": _safe_int(receipts_raw.get("drifted")),
+        "cross_model_required": bool(cm_raw.get("required") or raw_packet.get("require_cross_model")),
+        "cross_model_distinct": bool(cm_raw.get("distinct")),
+        "signed_commits_required": bool(signed_raw.get("required") or raw_packet.get("require_signed_commits")),
+        "signed_commits_verified": bool(signed_raw.get("all_signed") or signed_raw.get("verified")),
+        "blast_radius_files": _safe_int(br_raw.get("changed_files") or br_raw.get("total_files")),
+        "blast_radius_lines": _safe_int(br_raw.get("changed_lines") or br_raw.get("total_lines")),
+        "base_policy_weakening_detected": bool(raw_packet.get("base_policy_weakening_detected")),
+        "acceptance_tampered": bool(raw_packet.get("acceptance_tampered")),
+        "skeptic_override_present": any(
+            isinstance(c, Mapping)
+            and isinstance(c.get("cross_model"), Mapping)
+            and bool(c["cross_model"].get("skeptic_override"))
+            for c in cards_raw
+        ),
+    }
+    if writer_family:
+        projected["writer_model_family"] = writer_family
+    if auditor_family:
+        projected["auditor_model_family"] = auditor_family
+    return projected
+
+
+def project_rig_json(raw_rig: Any) -> dict[str, Any]:
+    """Project contributor rig metadata onto a safe, bounded allowlist."""
+    if not isinstance(raw_rig, Mapping):
+        return {"ide": "", "models": [], "harness_source": ""}
+    ide = strip_bidi_and_control(str(raw_rig.get("ide") or ""))[:64]
+    harness_source = strip_bidi_and_control(str(raw_rig.get("harness_source") or ""))[:64]
+    models_out: list[str] = []
+    raw_models = raw_rig.get("models")
+    if isinstance(raw_models, list):
+        for item in raw_models[:8]:
+            m_clean = strip_bidi_and_control(str(item or ""))[:64]
+            if m_clean and m_clean not in models_out:
+                models_out.append(m_clean)
+    return {
+        "ide": ide,
+        "models": models_out,
+        "harness_source": harness_source,
+    }
+
+
+def project_eval_payload_v1(raw_eval: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Project optional ``cns-hub-eval.json`` onto a strict v1 Hub allowlist."""
+    if raw_eval is None:
+        return None
+    if not isinstance(raw_eval, Mapping):
+        raise ReporterError("Invalid cns-hub-eval.json structure.", code="invalid_eval_payload")
+
+    oracle = strip_bidi_and_control(str(raw_eval.get("verification_oracle") or "deterministic_sandbox"))
+    if oracle not in VALID_VERIFICATION_ORACLES:
+        raise ReporterError(f"Unsupported verification_oracle: {oracle!r}", code="invalid_eval_payload")
+
+    metric_dir = strip_bidi_and_control(str(raw_eval.get("metric_direction") or "maximize"))
+    if metric_dir not in ("maximize", "minimize", "pass_fail"):
+        raise ReporterError(f"Unsupported metric_direction: {metric_dir!r}", code="invalid_eval_payload")
+
+    weight_class = strip_bidi_and_control(str(raw_eval.get("weight_class") or "open"))
+    if weight_class not in VALID_WEIGHT_CLASSES:
+        weight_class = "open"
+
+    metric_val = raw_eval.get("metric_value")
+    if metric_val is not None and (isinstance(metric_val, bool) or not isinstance(metric_val, (int, float))):
+        raise ReporterError("eval.metric_value must be a number or null.", code="invalid_eval_payload")
+
+    wall_clock = raw_eval.get("wall_clock_s")
+    if wall_clock is not None and (isinstance(wall_clock, bool) or not isinstance(wall_clock, (int, float)) or wall_clock < 0):
+        wall_clock = None
+
+    cost_micros = raw_eval.get("verified_cost_usd_micros")
+    if cost_micros is not None and (isinstance(cost_micros, bool) or not isinstance(cost_micros, int) or cost_micros < 0):
+        cost_micros = None
+
+    prov_days = raw_eval.get("provisional_window_days", 0)
+    if isinstance(prov_days, bool) or not isinstance(prov_days, int) or prov_days < 0 or prov_days > 30:
+        raise ReporterError("eval.provisional_window_days must be an integer in 0..30.", code="invalid_eval_payload")
+
+    replay_sha = strip_bidi_and_control(str(raw_eval.get("replay_sha256") or "")).lower()
+    if replay_sha and not _HEX64_RE.fullmatch(replay_sha):
+        raise ReporterError("eval.replay_sha256 must be a 64-char hex digest.", code="invalid_eval_payload")
+
+    out: dict[str, Any] = {
+        "kind": strip_bidi_and_control(str(raw_eval.get("kind") or "github_action"))[:48],
+        "verification_oracle": oracle,
+        "metric_name": strip_bidi_and_control(str(raw_eval.get("metric_name") or ""))[:64],
+        "metric_value": metric_val,
+        "metric_direction": metric_dir,
+        "passed": bool(raw_eval.get("passed")),
+        "weight_class": weight_class,
+        "provisional_window_days": prov_days,
+    }
+    if wall_clock is not None:
+        out["wall_clock_s"] = round(float(wall_clock), 4)
+    if cost_micros is not None:
+        out["verified_cost_usd_micros"] = cost_micros
+    if replay_sha:
+        out["replay_sha256"] = replay_sha
+
+    lean_raw = raw_eval.get("lean_audit")
+    if isinstance(lean_raw, Mapping):
+        out["lean_audit"] = {flag: bool(lean_raw.get(flag)) for flag in VALID_LEAN_AUDIT_FLAGS}
+    elif oracle == "lean4_kernel":
+        out["lean_audit"] = {flag: False for flag in VALID_LEAN_AUDIT_FLAGS}
+
+    tel_trust = strip_bidi_and_control(str(raw_eval.get("telemetry_trust") or "none"))
+    out["telemetry_trust"] = tel_trust if tel_trust in VALID_TELEMETRY_TRUST else "none"
+    return out
+
+
+def extract_submission_comment_meta(pr_body: str) -> dict[str, Any]:
+    """Safely parse optional ``<!-- cns-hub-submission:v1 {...} -->`` metadata from PR body."""
+    m = _SUBMISSION_COMMENT_RE.search(str(pr_body or ""))
+    if not m:
+        return {}
+    raw_json = m.group(1)
+    if len(raw_json) > 8192:
+        return {}
+    try:
+        parsed = json.loads(raw_json)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(parsed, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    wc = strip_bidi_and_control(str(parsed.get("weight_class") or ""))
+    if wc in VALID_WEIGHT_CLASSES:
+        out["weight_class"] = wc
+    if isinstance(parsed.get("telemetry_opt_in"), bool):
+        out["telemetry_opt_in"] = parsed["telemetry_opt_in"]
+    if isinstance(parsed.get("rig_json"), Mapping):
+        out["rig_json"] = project_rig_json(parsed["rig_json"])
+    return out
+
+
+def verify_triggering_run(
+    triggering_run: Mapping[str, Any],
+    *,
+    expected_stage1_workflow_path: str,
+    expected_head_sha: str,
+) -> dict[str, Any]:
+    """Verify Stage 1 ``workflow_run`` triggering run metadata (defeats decoy workflow names)."""
+    event = str(triggering_run.get("event") or "").strip().lower()
+    if event != "pull_request":
+        raise ReporterError(
+            f"Expected triggering_run.event == 'pull_request', got {event!r}.",
+            code="invalid_triggering_event",
+        )
+    status = str(triggering_run.get("status") or "").strip().lower()
+    conclusion = str(triggering_run.get("conclusion") or "").strip().lower()
+    if status != "completed" or conclusion != "success":
+        raise ReporterError(
+            f"Stage 1 run did not succeed cleanly (status={status!r}, conclusion={conclusion!r}).",
+            code="stage1_not_success",
+        )
+    expected_path = normalize_repo_rel_path(expected_stage1_workflow_path)
+    actual_path = _strip_workflow_ref_suffix(str(triggering_run.get("path") or ""))
+    if actual_path != expected_path:
+        raise ReporterError(
+            f"triggering_run.path mismatch (expected {expected_path!r}, got {actual_path!r}).",
+            code="workflow_path_mismatch",
+        )
+    exp_sha = str(expected_head_sha or "").strip().lower()
+    if not _HEX40_RE.fullmatch(exp_sha):
+        raise ReporterError("Invalid workflow_run head_sha.", code="invalid_head_sha")
+    run_head_sha = str(triggering_run.get("head_sha") or "").strip().lower()
+    if run_head_sha != exp_sha:
+        raise ReporterError(
+            "triggering_run.head_sha does not match workflow_run.head_sha.",
+            code="head_sha_mismatch",
+        )
+    run_id = _positive_int(triggering_run.get("id"), field="triggering_run.id")
+    run_attempt = triggering_run.get("run_attempt", 1)
+    if isinstance(run_attempt, bool) or not isinstance(run_attempt, int) or run_attempt <= 0:
+        run_attempt = 1
+    return {
+        "triggering_run_id": run_id,
+        "triggering_run_attempt": run_attempt,
+        "triggering_workflow_path": actual_path,
+        "head_sha": exp_sha,
+    }
+
+
+def verify_live_pr_and_files(
+    pr_obj: Mapping[str, Any],
+    pr_files: Sequence[Mapping[str, Any]],
+    *,
+    default_branch: str,
+    expected_head_sha: str,
+    packet_head_sha: str,
+    extra_protected_prefixes: Sequence[str] = (),
+    expected_stage1_workflow_sha: str = "",
+    actual_stage1_workflow_sha: str = "",
+    allow_author_slot_only: bool = False,
+) -> dict[str, Any]:
+    """Verify live PR state, default base branch, head SHA binding, pr.user.id, and protected paths."""
+    state = str(pr_obj.get("state") or "").strip().lower()
+    if state != "open":
+        raise ReporterError(f"Live PR state is {state!r} (expected 'open').", code="pr_not_open")
+    base_obj = pr_obj.get("base") if isinstance(pr_obj.get("base"), Mapping) else {}
+    head_obj = pr_obj.get("head") if isinstance(pr_obj.get("head"), Mapping) else {}
+    base_ref = str(base_obj.get("ref") or "").strip()
+    if not default_branch or base_ref != default_branch:
+        raise ReporterError(
+            f"PR base.ref ({base_ref!r}) does not match default branch ({default_branch!r}).",
+            code="base_branch_not_default",
+        )
+    exp_sha = str(expected_head_sha or "").strip().lower()
+    pkt_sha = str(packet_head_sha or "").strip().lower()
+    live_sha = str(head_obj.get("sha") or "").strip().lower()
+    if not _HEX40_RE.fullmatch(exp_sha):
+        raise ReporterError("Missing or invalid workflow_run.head_sha.", code="invalid_head_sha")
+    if not pkt_sha or pkt_sha != exp_sha:
+        raise ReporterError(
+            "Proof packet head_sha does not match workflow_run.head_sha.",
+            code="packet_head_sha_mismatch",
+        )
+    if not live_sha or live_sha != exp_sha:
+        raise ReporterError(
+            "Live PR head.sha does not match workflow_run.head_sha (possible force-push).",
+            code="live_pr_head_sha_mismatch",
+        )
+    if expected_stage1_workflow_sha:
+        exp_wf_sha = expected_stage1_workflow_sha.strip().lower()
+        act_wf_sha = actual_stage1_workflow_sha.strip().lower()
+        if not _HEX40_RE.fullmatch(exp_wf_sha) or act_wf_sha != exp_wf_sha:
+            raise ReporterError(
+                "Stage 1 workflow blob SHA on default branch does not match pinned SHA.",
+                code="workflow_blob_sha_mismatch",
+            )
+
+    user_obj = pr_obj.get("user") if isinstance(pr_obj.get("user"), Mapping) else {}
+    # Strictly anchor contributor identity to live pr.user.id (never workflow_run.actor_id).
+    pr_author_id = _positive_int(user_obj.get("id"), field="pr.user.id")
+    pr_author_handle = strip_bidi_and_control(str(user_obj.get("login") or ""))[:64]
+    pr_number = _positive_int(pr_obj.get("number"), field="pr.number")
+
+    normalized_paths: list[str] = []
+    for entry in pr_files:
+        raw_name = str(entry.get("filename") or "")
+        norm_name = normalize_repo_rel_path(raw_name)
+        if is_protected_path(norm_name, extra_prefixes=extra_protected_prefixes):
+            raise ReporterError(
+                f"PR modifies protected path: {norm_name!r}",
+                code="protected_path_modified",
+            )
+        prev_name = entry.get("previous_filename")
+        if prev_name:
+            norm_prev = normalize_repo_rel_path(str(prev_name))
+            if is_protected_path(norm_prev, extra_prefixes=extra_protected_prefixes):
+                raise ReporterError(
+                    f"PR renames protected path: {norm_prev!r}",
+                    code="protected_path_modified",
+                )
+        normalized_paths.append(norm_name)
+
+    _ = allow_author_slot_only
+    base_sha = str(base_obj.get("sha") or "").strip().lower()
+    return {
+        "pr_number": pr_number,
+        "pr_author_id": pr_author_id,
+        "pr_author_handle": pr_author_handle,
+        "base_ref": base_ref,
+        "base_sha": base_sha if _HEX40_RE.fullmatch(base_sha) else "",
+        "head_sha": exp_sha,
+        "changed_paths": normalized_paths,
+    }
+
+
+def validate_author_slot_files(
+    pr_files: Sequence[Mapping[str, Any]],
+    *,
+    pr_author_id: int,
+    slot_prefix: str = "bots/u",
+    tree_modes: Mapping[str, str] | None = None,
+    max_files: int = MAX_SLOT_FILES,
+    max_total_bytes: int = MAX_SLOT_TOTAL_BYTES,
+) -> tuple[bool, str]:
+    """Validate immutable ``bots/u<pr.user.id>/`` path lock and ``100644``-only Git modes."""
+    uid = _positive_int(pr_author_id, field="pr.user.id")
+    prefix_clean = str(slot_prefix or "bots/u").strip().replace("\\", "/")
+    if not _SLOT_PREFIX_RE.fullmatch(prefix_clean):
+        return (False, "invalid_slot_prefix")
+    allowed_dir = f"{prefix_clean}{uid}/"
+    if not pr_files:
+        return (False, "empty_pr_files")
+    if len(pr_files) > max_files:
+        return (False, "slot_file_count_exceeded")
+
+    total_size = 0
+    for entry in pr_files:
+        raw_name = str(entry.get("filename") or "")
+        try:
+            norm = normalize_repo_rel_path(raw_name)
+        except ReporterError:
+            return (False, "invalid_path")
+        if norm.lower().startswith("par_bots/"):
+            return (False, "par_bots_protected")
+        if not norm.startswith(allowed_dir):
+            return (False, "slot_user_id_mismatch")
+        rel_inside = norm[len(allowed_dir) :]
+        if not rel_inside:
+            return (False, "empty_slot_relpath")
+        for seg in rel_inside.split("/"):
+            if seg.startswith(".") or not _SLOT_SEGMENT_RE.fullmatch(seg):
+                return (False, "invalid_slot_segment")
+        prev_name = entry.get("previous_filename")
+        if prev_name:
+            try:
+                norm_prev = normalize_repo_rel_path(str(prev_name))
+            except ReporterError:
+                return (False, "invalid_previous_path")
+            if not norm_prev.startswith(allowed_dir):
+                return (False, "slot_rename_outside_dir")
+        status = str(entry.get("status") or "").strip().lower()
+        mode = entry.get("mode")
+        if mode is None and tree_modes is not None and status != "removed":
+            mode = tree_modes.get(norm)
+        if status != "removed":
+            if mode is None:
+                return (False, "missing_git_file_mode")
+            if str(mode).strip() != "100644":
+                return (False, "non_100644_file_mode")
+        byte_size = entry.get("bytes")
+        if isinstance(byte_size, int) and not isinstance(byte_size, bool) and byte_size >= 0:
+            total_size += byte_size
+    if total_size > max_total_bytes:
+        return (False, "slot_size_exceeded")
+    return (True, "ok")
+
+
+def build_canonical_attestation(
+    *,
+    swarm_slug: str,
+    repo_full_name: str,
+    github_repo_id: int | None,
+    default_branch: str,
+    workflow_run_id: int,
+    run_attempt: int,
+    runner_environment: str,
+    triggering_info: Mapping[str, Any],
+    pr_info: Mapping[str, Any],
+    proof_v1: Mapping[str, Any],
+    eval_v1: Mapping[str, Any] | None,
+    rig_json: Mapping[str, Any],
+    auto_merge_mode: str,
+    submission_meta: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, Any], bytes, str]:
+    """Build canonical, PRIV-06-scrubbed ``cns-hub-attestation.json`` bytes and SHA-256."""
+    mode = str(auto_merge_mode or "pr_eval_only").strip()
+    if mode not in AUTO_MERGE_MODES:
+        raise ReporterError(f"Unsupported auto_merge_mode: {mode!r}", code="invalid_auto_merge_mode")
+
+    sub_meta_in = submission_meta or {}
+    sub_meta_out: dict[str, Any] = {
+        "telemetry_opt_in": bool(sub_meta_in.get("telemetry_opt_in", False)),
+    }
+    if sub_meta_in.get("weight_class") in VALID_WEIGHT_CLASSES:
+        sub_meta_out["weight_class"] = sub_meta_in["weight_class"]
+    elif eval_v1 and eval_v1.get("weight_class") in VALID_WEIGHT_CLASSES:
+        sub_meta_out["weight_class"] = eval_v1["weight_class"]
+
+    envelope: dict[str, Any] = {
+        "schema_version": 1,
+        "swarm_slug": strip_bidi_and_control(swarm_slug),
+        "repo_full_name": strip_bidi_and_control(repo_full_name),
+        "github_repo_id": _positive_int(github_repo_id, field="github_repo_id") if github_repo_id is not None else None,
+        "default_branch": strip_bidi_and_control(default_branch),
+        "pr_number": _positive_int(pr_info.get("pr_number"), field="pr_number"),
+        "pr_author_id": _positive_int(pr_info.get("pr_author_id"), field="pr_author_id"),
+        "pr_author_handle": strip_bidi_and_control(str(pr_info.get("pr_author_handle") or ""))[:64],
+        "head_sha": str(pr_info.get("head_sha") or "").strip().lower(),
+        "base_sha": str(pr_info.get("base_sha") or "").strip().lower(),
+        "workflow_run_id": _positive_int(workflow_run_id, field="workflow_run_id"),
+        "run_attempt": _positive_int(run_attempt, field="run_attempt"),
+        "triggering_run_id": _positive_int(triggering_info.get("triggering_run_id"), field="triggering_run_id"),
+        "triggering_workflow_path": str(triggering_info.get("triggering_workflow_path") or ""),
+        "runner_environment": strip_bidi_and_control(runner_environment or "github-hosted")[:48],
+        "auto_merge_mode": mode,
+        "proof": dict(proof_v1),
+        "eval": dict(eval_v1) if eval_v1 is not None else None,
+        "rig_json": project_rig_json(rig_json),
+        "submission_meta": sub_meta_out,
+    }
+    clean_envelope = scrub_and_validate_payload(envelope)
+    raw_bytes = json.dumps(clean_envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    if len(raw_bytes) > MAX_RAW_ENVELOPE_BYTES:
+        raise ReporterError(
+            f"Canonical attestation exceeds {MAX_RAW_ENVELOPE_BYTES} raw bytes.",
+            code="envelope_raw_too_large",
+        )
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    return (clean_envelope, raw_bytes, digest)
+
+
+def gzip_and_cap_envelope(
+    raw_bytes: bytes,
+    *,
+    max_raw_bytes: int = MAX_RAW_ENVELOPE_BYTES,
+    max_gzip_bytes: int = MAX_GZIP_ENVELOPE_BYTES,
+) -> bytes:
+    """Gzip canonical envelope bytes and enforce raw/compressed Hub ingestion caps."""
+    if len(raw_bytes) > max_raw_bytes:
+        raise ReporterError(
+            f"Attestation raw payload exceeds {max_raw_bytes} bytes.",
+            code="envelope_raw_too_large",
+        )
+    gz_bytes = gzip.compress(raw_bytes, mtime=0)
+    if len(gz_bytes) > max_gzip_bytes:
+        raise ReporterError(
+            f"Attestation gzipped payload exceeds {max_gzip_bytes} bytes.",
+            code="envelope_gzip_too_large",
+        )
+    return gz_bytes
+
+
+def _http_json(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: Mapping[str, str] | None = None,
+    body: bytes | None = None,
+    timeout: int = 20,
+    allow_local: bool = False,
+    allow_github_redirect: bool = False,
+) -> tuple[int, dict[str, Any], Mapping[str, str]]:
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https":
+        if not (parsed.scheme == "http" and allow_local and _is_loopback_host(host)):
+            raise ReporterError(f"Refusing non-HTTPS request to {host!r}.", code="insecure_http")
+    req = urllib.request.Request(url, data=body, method=method)
+    req.add_header("User-Agent", USER_AGENT)
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    handler = _ArtifactRedirectHandler() if allow_github_redirect else _NoRedirectHandler()
+    handlers: list[urllib.request.BaseHandler] = [handler]
+    if allow_local and _is_loopback_host(host):
+        handlers.insert(0, urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(MAX_API_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_API_RESPONSE_BYTES:
+                raise ReporterError("HTTP response exceeded size cap.", code="http_response_too_large")
+            data = json.loads(raw.decode("utf-8")) if raw else {}
+            return (int(resp.status), data if isinstance(data, dict) else {"_items": data}, resp.headers)
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read(8192).decode("utf-8", errors="replace")
+        try:
+            err_json = json.loads(err_body)
+        except json.JSONDecodeError:
+            err_json = {"message": err_body[:240]}
+        return (int(exc.code), err_json if isinstance(err_json, dict) else {"message": err_body[:240]}, exc.headers)
+
+
+def _fetch_paginated_github(
+    start_url: str,
+    *,
+    headers: Mapping[str, str],
+    key_name: str | None = None,
+    max_pages: int = MAX_PAGINATION_PAGES,
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    url: str | None = start_url
+    for _ in range(max_pages):
+        if not url:
+            break
+        status, payload, resp_hdrs = _http_json(url, headers=headers, timeout=20)
+        if status >= 400:
+            raise ReporterError(f"GitHub API request failed (HTTP {status}).", code="github_api_error")
+        if key_name:
+            batch = payload.get(key_name)
+            if isinstance(batch, list):
+                items.extend(x for x in batch if isinstance(x, dict))
+        elif isinstance(payload.get("_items"), list):
+            items.extend(x for x in payload["_items"] if isinstance(x, dict))
+        link_val = resp_hdrs.get("Link") or resp_hdrs.get("link") or ""
+        next_url: str | None = None
+        for part in link_val.split(","):
+            m = _NEXT_LINK_RE.match(part.strip())
+            if m and m.group(1).startswith("https://api.github.com/"):
+                next_url = m.group(1)
+                break
+        url = next_url
+    return items
+
+
+def _download_github_artifact_zip(
+    download_url: str,
+    *,
+    token: str,
+    max_zip_bytes: int = MAX_ZIP_BYTES,
+) -> bytes:
+    parsed = urllib.parse.urlparse(download_url)
+    if parsed.scheme != "https" or (parsed.hostname or "").lower() != "api.github.com":
+        raise ReporterError("Refusing artifact download outside api.github.com.", code="invalid_artifact_url")
+    req = urllib.request.Request(
+        download_url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": USER_AGENT,
+        },
+        method="GET",
+    )
+    opener = urllib.request.build_opener(_ArtifactRedirectHandler())
+    with opener.open(req, timeout=30) as resp:
+        data = resp.read(max_zip_bytes + 1)
+    if len(data) > max_zip_bytes:
+        raise ReporterError(f"Artifact archive exceeds {max_zip_bytes} bytes.", code="zip_archive_too_large")
+    return data
+
+
+def mint_oidc_jwt(
+    audience: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    allow_local: bool = False,
+) -> str:
+    """Mint a short-lived GitHub Actions OIDC JWT bound to ``audience``."""
+    environ = env if env is not None else os.environ
+    req_url = str(environ.get("ACTIONS_ID_TOKEN_REQUEST_URL") or "").strip()
+    req_tok = str(environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN") or "").strip()
+    if not req_url or not req_tok:
+        raise ReporterError(
+            "Missing ACTIONS_ID_TOKEN_REQUEST_URL / ACTIONS_ID_TOKEN_REQUEST_TOKEN (requires id-token: write).",
+            code="missing_oidc_env",
+        )
+    sep = "&" if "?" in req_url else "?"
+    full_url = f"{req_url}{sep}audience={urllib.parse.quote(audience, safe='')}"
+    status, data, _ = _http_json(
+        full_url,
+        headers={"Authorization": f"Bearer {req_tok}"},
+        timeout=15,
+        allow_local=allow_local,
+    )
+    if status != 200 or not isinstance(data.get("value"), str) or not data["value"].strip():
+        raise ReporterError(f"Failed to mint GitHub OIDC JWT (HTTP {status}).", code="oidc_mint_failed")
+    return data["value"].strip()
+
+
+def post_attestation(
+    hub_url: str,
+    gz_bytes: bytes,
+    oidc_jwt: str,
+    *,
+    allow_local: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    """POST gzipped canonical attestation envelope with OIDC JWT to Hub."""
+    base_url, _ = normalize_hub_url(hub_url, allow_local=allow_local)
+    if len(gz_bytes) > MAX_GZIP_ENVELOPE_BYTES:
+        raise ReporterError("Gzipped envelope exceeds 256 KiB cap.", code="envelope_gzip_too_large")
+    endpoint = f"{base_url}/api/v1/attestations"
+    status, body, _ = _http_json(
+        endpoint,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {oidc_jwt}",
+            "Content-Type": "application/json",
+            "Content-Encoding": "gzip",
+        },
+        body=gz_bytes,
+        timeout=20,
+        allow_local=allow_local,
+    )
+    return (status, body)
+
+
+def check_runtime_status_auto_merge_allowed(
+    hub_url: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    allow_local: bool = False,
+) -> tuple[bool, str]:
+    """Fail-closed check against env ``CNS_AUTO_MERGE_PAUSED`` and ``GET /api/v1/runtime-status``."""
+    environ = env if env is not None else os.environ
+    if _truthy(environ.get("CNS_AUTO_MERGE_PAUSED", "false")):
+        return (False, "env_auto_merge_paused")
+    base_url, _ = normalize_hub_url(hub_url, allow_local=allow_local)
+    status_url = f"{base_url}/api/v1/runtime-status"
+    try:
+        status, data, _ = _http_json(status_url, timeout=10, allow_local=allow_local)
+    except (ReporterError, urllib.error.URLError, TimeoutError, ValueError):
+        return (False, "runtime_status_unreachable")
+    if status != 200 or not isinstance(data, dict):
+        return (False, f"runtime_status_http_{status}")
+    if data.get("auto_merge_paused") is not False:
+        return (False, "hub_auto_merge_paused")
+    return (True, "ok")
+
+
+def evaluate_auto_merge(
+    *,
+    auto_merge_mode: str,
+    envelope: Mapping[str, Any],
+    pr_files: Sequence[Mapping[str, Any]],
+    author_slot_prefix: str = "bots/u",
+    tree_modes: Mapping[str, str] | None = None,
+    check_runs: Sequence[Mapping[str, Any]] = (),
+    reviews: Sequence[Mapping[str, Any]] = (),
+    trusted_skeptic_source: str = "",
+) -> tuple[bool, str]:
+    """Evaluate mechanical auto-merge eligibility for the configured mode."""
+    mode = str(auto_merge_mode or "pr_eval_only").strip()
+    if mode not in AUTO_MERGE_MODES:
+        return (False, "invalid_auto_merge_mode")
+    if mode in ("none", "pr_eval_only"):
+        return (False, "mode_no_merge")
+
+    proof = envelope.get("proof") if isinstance(envelope.get("proof"), Mapping) else {}
+    eval_obj = envelope.get("eval") if isinstance(envelope.get("eval"), Mapping) else None
+    if not bool(proof.get("passed")) or str(proof.get("verdict") or "") != "pass_verified":
+        return (False, "proof_not_pass_verified")
+    if bool(proof.get("base_policy_weakening_detected")) or bool(proof.get("acceptance_tampered")):
+        return (False, "policy_or_acceptance_tampered")
+    if eval_obj is not None and not bool(eval_obj.get("passed")):
+        return (False, "eval_failed")
+
+    pr_author_id = envelope.get("pr_author_id")
+    head_sha = str(envelope.get("head_sha") or "").strip().lower()
+    if not isinstance(pr_author_id, int) or isinstance(pr_author_id, bool) or pr_author_id <= 0:
+        return (False, "invalid_pr_author_id")
+    if not _HEX40_RE.fullmatch(head_sha):
+        return (False, "invalid_head_sha")
+
+    if mode == "author_slot_dir":
+        return validate_author_slot_files(
+            pr_files,
+            pr_author_id=pr_author_id,
+            slot_prefix=author_slot_prefix,
+            tree_modes=tree_modes,
+        )
+
+    if mode == "lean_oracle":
+        if not eval_obj or eval_obj.get("verification_oracle") != "lean4_kernel":
+            return (False, "lean_oracle_missing")
+        if int(eval_obj.get("provisional_window_days") or 0) > 0:
+            return (False, "provisional_window_active")
+        lean_audit = eval_obj.get("lean_audit") if isinstance(eval_obj.get("lean_audit"), Mapping) else {}
+        if not all(lean_audit.get(flag) is True for flag in VALID_LEAN_AUDIT_FLAGS):
+            return (False, "lean_audit_incomplete")
+        return (True, "ok")
+
+    if mode == "skeptic_verified":
+        if bool(proof.get("skeptic_override_present")):
+            return (False, "skeptic_override_forbidden")
+        if not bool(proof.get("cross_model_distinct")):
+            return (False, "cross_model_not_distinct")
+        src = str(trusted_skeptic_source or "").strip()
+        if src:
+            for cr in check_runs:
+                if (
+                    str(cr.get("name") or "").strip() == src
+                    and str(cr.get("status") or "").strip().lower() == "completed"
+                    and str(cr.get("conclusion") or "").strip().lower() == "success"
+                    and str(cr.get("head_sha") or "").strip().lower() == head_sha
+                ):
+                    return (True, "ok_check_run")
+        for rev in reviews:
+            reviewer = rev.get("user") if isinstance(rev.get("user"), Mapping) else {}
+            reviewer_id = reviewer.get("id")
+            if (
+                str(rev.get("state") or "").strip().upper() == "APPROVED"
+                and str(rev.get("commit_id") or "").strip().lower() == head_sha
+                and isinstance(reviewer_id, int)
+                and not isinstance(reviewer_id, bool)
+                and reviewer_id != pr_author_id
+            ):
+                return (True, "ok_review")
+        return (False, "trusted_skeptic_approval_missing")
+
+    return (False, "unsupported_mode")
+
+
+def squash_merge_pr_cas(
+    api_base: str,
+    pr_number: int,
+    evaluated_head_sha: str,
+    token: str,
+    *,
+    allow_local: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    """Atomically squash-merge a PR bound to exact ``evaluated_head_sha`` (TOCTOU defense)."""
+    head_sha = str(evaluated_head_sha or "").strip().lower()
+    if not _HEX40_RE.fullmatch(head_sha):
+        raise ReporterError("Invalid evaluated_head_sha for CAS merge.", code="invalid_head_sha")
+    pr_num = _positive_int(pr_number, field="pr_number")
+    payload = json.dumps({"merge_method": "squash", "sha": head_sha}).encode("utf-8")
+    status, body, _ = _http_json(
+        f"{api_base.rstrip('/')}/pulls/{pr_num}/merge",
+        method="PUT",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+        },
+        body=payload,
+        timeout=20,
+        allow_local=allow_local,
+    )
+    return (status, body)
+
+
+def _fetch_tree_modes(api_base: str, head_sha: str, *, headers: Mapping[str, str]) -> dict[str, str]:
+    status, data, _ = _http_json(
+        f"{api_base}/git/trees/{head_sha}?recursive=1",
+        headers=headers,
+        timeout=20,
+    )
+    if status != 200:
+        raise ReporterError(f"Failed to fetch Git tree modes (HTTP {status}).", code="github_tree_error")
+    tree = data.get("tree") if isinstance(data.get("tree"), list) else []
+    modes: dict[str, str] = {}
+    for entry in tree:
+        if not isinstance(entry, Mapping):
+            continue
+        p = entry.get("path")
+        m = entry.get("mode")
+        if isinstance(p, str) and isinstance(m, str):
+            modes[p] = m
+    return modes
+
+
+def _fetch_blob_sha(api_base: str, rel_path: str, ref: str, *, headers: Mapping[str, str]) -> str:
+    quoted_path = urllib.parse.quote(normalize_repo_rel_path(rel_path), safe="/")
+    quoted_ref = urllib.parse.quote(ref, safe="")
+    status, data, _ = _http_json(
+        f"{api_base}/contents/{quoted_path}?ref={quoted_ref}",
+        headers=headers,
+        timeout=15,
+    )
+    if status != 200 or not isinstance(data.get("sha"), str):
+        raise ReporterError(f"Failed to fetch workflow blob SHA on {ref!r} (HTTP {status}).", code="workflow_blob_error")
+    return data["sha"].strip().lower()
+
+
+def _set_output(name: str, value: str) -> None:
+    gh_out = os.environ.get("GITHUB_OUTPUT")
+    if gh_out:
+        with open(gh_out, "a", encoding="utf-8") as fh:
+            fh.write(f"{name}={value}\n")
+
+
+def _parse_event_payload() -> dict[str, Any]:
+    event_path = os.environ.get("GITHUB_EVENT_PATH", "").strip()
+    if event_path and Path(event_path).is_file():
+        return json.loads(Path(event_path).read_text(encoding="utf-8"))
+    raw = os.environ.get("GH_EVENT_JSON", "").strip()
+    if raw:
+        return json.loads(raw)
+    raise ReporterError("Missing GITHUB_EVENT_PATH / GH_EVENT_JSON.", code="missing_event_payload")
+
+
+def _do_prepare(args: argparse.Namespace) -> int:
+    repo = str(args.repo or os.environ.get("GITHUB_REPOSITORY") or "").strip()
+    token = str(os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+    if not repo or not token:
+        raise ReporterError("Missing repository or GitHub token.", code="missing_github_context")
+
+    out_dir = Path(args.out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    event_doc = _parse_event_payload()
+    wf_run = event_doc.get("workflow_run") if isinstance(event_doc.get("workflow_run"), Mapping) else {}
+    repo_obj = event_doc.get("repository") if isinstance(event_doc.get("repository"), Mapping) else {}
+    default_branch = str(repo_obj.get("default_branch") or "main").strip()
+    github_repo_id = repo_obj.get("id") if isinstance(repo_obj.get("id"), int) else None
+    wf_run_id = _positive_int(wf_run.get("id"), field="workflow_run.id")
+    run_attempt = wf_run.get("run_attempt", 1) if isinstance(wf_run.get("run_attempt"), int) else 1
+    head_sha = str(wf_run.get("head_sha") or "").strip().lower()
+    runner_env = str(os.environ.get("RUNNER_ENVIRONMENT") or "github-hosted").strip()
+
+    triggering_info = verify_triggering_run(
+        wf_run,
+        expected_stage1_workflow_path=args.stage1_workflow_path,
+        expected_head_sha=head_sha,
+    )
+
+    api_base = f"https://api.github.com/repos/{repo}"
+    gh_headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+    }
+
+    artifacts = _fetch_paginated_github(
+        f"{api_base}/actions/runs/{wf_run_id}/artifacts?per_page=100",
+        headers=gh_headers,
+        key_name="artifacts",
+    )
+    proof_names = (args.proof_artifact_name, *PROOF_ARTIFACT_CANDIDATES)
+    proof_art = next((a for a in artifacts if a.get("name") in proof_names and not a.get("expired")), None)
+    if proof_art is None:
+        raise ReporterError("No proof packet artifact found on workflow_run.", code="missing_proof_artifact")
+
+    extracted: dict[str, bytes] = {}
+    proof_zip = _download_github_artifact_zip(str(proof_art["archive_download_url"]), token=token)
+    extracted.update(
+        extract_artifact_files(
+            proof_zip,
+            allowed_names=frozenset({PROOF_JSON_PREFERRED, PROOF_JSON_LEGACY, EVAL_JSON_NAME}),
+        )
+    )
+    eval_art = next((a for a in artifacts if a.get("name") == args.eval_artifact_name and not a.get("expired")), None)
+    if eval_art is not None:
+        eval_zip = _download_github_artifact_zip(str(eval_art["archive_download_url"]), token=token)
+        extracted.update(extract_artifact_files(eval_zip, allowed_names=frozenset({EVAL_JSON_NAME})))
+
+    raw_packet, _ = load_proof_packet_from_artifacts(extracted)
+    raw_eval: dict[str, Any] | None = None
+    if EVAL_JSON_NAME in extracted:
+        raw_eval = json.loads(extracted[EVAL_JSON_NAME].decode("utf-8"))
+
+    # Resolve verified PR number from workflow_run.pull_requests or proof packet
+    pr_number: int | None = None
+    pkt_pr = raw_packet.get("pr_number")
+    if isinstance(pkt_pr, int) and not isinstance(pkt_pr, bool) and pkt_pr > 0:
+        pr_number = pkt_pr
+    wf_prs = wf_run.get("pull_requests") if isinstance(wf_run.get("pull_requests"), list) else []
+    sha_matched_prs = [
+        p for p in wf_prs if isinstance(p, Mapping) and str(((p.get("head") or {}).get("sha")) or "").lower() == head_sha
+    ]
+    if pr_number is not None and sha_matched_prs:
+        if not any(p.get("number") == pr_number for p in sha_matched_prs):
+            raise ReporterError("Artifact pr_number conflicts with workflow_run.pull_requests.", code="pr_number_spoof")
+    elif pr_number is None and sha_matched_prs:
+        cand = sha_matched_prs[0].get("number")
+        if isinstance(cand, int) and not isinstance(cand, bool) and cand > 0:
+            pr_number = cand
+    if pr_number is None:
+        raise ReporterError("Could not determine verified PR number for workflow_run.", code="missing_pr_number")
+
+    pr_status, pr_obj, _ = _http_json(f"{api_base}/pulls/{pr_number}", headers=gh_headers, timeout=15)
+    if pr_status != 200:
+        raise ReporterError(f"Failed to fetch live PR #{pr_number} (HTTP {pr_status}).", code="github_pr_error")
+    pr_files = _fetch_paginated_github(f"{api_base}/pulls/{pr_number}/files?per_page=100", headers=gh_headers)
+
+    actual_wf_sha = ""
+    if args.expected_stage1_workflow_sha:
+        actual_wf_sha = _fetch_blob_sha(api_base, args.stage1_workflow_path, default_branch, headers=gh_headers)
+
+    extra_protected = [x.strip() for x in str(args.protected_paths or "").split(",") if x.strip()]
+    pr_info = verify_live_pr_and_files(
+        pr_obj,
+        pr_files,
+        default_branch=default_branch,
+        expected_head_sha=head_sha,
+        packet_head_sha=str(raw_packet.get("head_sha") or ""),
+        extra_protected_prefixes=extra_protected,
+        expected_stage1_workflow_sha=args.expected_stage1_workflow_sha,
+        actual_stage1_workflow_sha=actual_wf_sha,
+    )
+
+    sub_meta = extract_submission_comment_meta(str(pr_obj.get("body") or ""))
+    rig_source = sub_meta.get("rig_json") or (raw_eval.get("rig_json") if isinstance(raw_eval, Mapping) else {})
+    proof_v1 = project_proof_packet_v1(raw_packet)
+    eval_v1 = project_eval_payload_v1(raw_eval)
+
+    envelope, raw_bytes, digest = build_canonical_attestation(
+        swarm_slug=args.swarm_slug or repo,
+        repo_full_name=repo,
+        github_repo_id=github_repo_id,
+        default_branch=default_branch,
+        workflow_run_id=wf_run_id,
+        run_attempt=run_attempt,
+        runner_environment=runner_env,
+        triggering_info=triggering_info,
+        pr_info=pr_info,
+        proof_v1=proof_v1,
+        eval_v1=eval_v1,
+        rig_json=rig_source,
+        auto_merge_mode=args.auto_merge_mode,
+        submission_meta=sub_meta,
+    )
+    gz_bytes = gzip_and_cap_envelope(raw_bytes)
+
+    att_path = out_dir / ATTESTATION_FILENAME
+    gz_path = out_dir / ENVELOPE_GZIP_FILENAME
+    ctx_path = out_dir / "cns-hub-context.json"
+    att_path.write_bytes(raw_bytes)
+    gz_path.write_bytes(gz_bytes)
+    ctx_path.write_text(
+        json.dumps(
+            {
+                "repo": repo,
+                "pr_number": pr_info["pr_number"],
+                "pr_author_id": pr_info["pr_author_id"],
+                "head_sha": pr_info["head_sha"],
+                "attestation_sha256": digest,
+                "pr_files": pr_files,
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+
+    _set_output("attestation-path", str(att_path))
+    _set_output("attestation-sha256", digest)
+    _set_output("envelope-path", str(gz_path))
+    _set_output("pr-number", str(pr_info["pr_number"]))
+    _set_output("pr-author-id", str(pr_info["pr_author_id"]))
+    _set_output("head-sha", pr_info["head_sha"])
+    print(f"Prepared {att_path.name} (sha256={digest}, raw={len(raw_bytes)}B, gz={len(gz_bytes)}B)")
+    _ = envelope
+    return 0
+
+
+def _do_submit(args: argparse.Namespace) -> int:
+    hub_url, hub_origin = resolve_hub_url(args.hub_url, allow_local=args.allow_local_hub)
+    audience = resolve_oidc_audience(args.oidc_audience, hub_origin=hub_origin)
+    out_dir = Path(args.out_dir).resolve()
+    att_path = out_dir / ATTESTATION_FILENAME
+    ctx_path = out_dir / "cns-hub-context.json"
+    if not att_path.is_file() or not ctx_path.is_file():
+        raise ReporterError("Missing prepared attestation/context files; run 'prepare' first.", code="missing_prepared")
+
+    raw_bytes = att_path.read_bytes()
+    envelope = json.loads(raw_bytes.decode("utf-8"))
+    ctx = json.loads(ctx_path.read_text(encoding="utf-8"))
+    gz_bytes = gzip_and_cap_envelope(raw_bytes)
+
+    http_status = 0
+    if args.dry_run:
+        print(f"DRY RUN: would POST {len(gz_bytes)}B gzipped attestation to {hub_url}/api/v1/attestations (aud={audience})")
+    else:
+        oidc_jwt = mint_oidc_jwt(audience, allow_local=args.allow_local_hub)
+        http_status, resp_body = post_attestation(hub_url, gz_bytes, oidc_jwt, allow_local=args.allow_local_hub)
+        if http_status < 200 or http_status >= 300:
+            raise ReporterError(
+                f"Hub attestation POST failed (HTTP {http_status}): {strip_bidi_and_control(str(resp_body.get('error') or resp_body.get('message') or ''))[:160]}",
+                code="hub_post_failed",
+            )
+        print(f"Posted attestation to Hub (HTTP {http_status}).")
+    _set_output("http-status", str(http_status))
+
+    # Optional autonomous CAS squash-merge
+    merge_mode = str(args.auto_merge_mode or envelope.get("auto_merge_mode") or "pr_eval_only").strip()
+    if merge_mode in ("none", "pr_eval_only"):
+        _set_output("auto-merge-result", "skipped:mode_no_merge")
+        return 0
+
+    allowed, pause_reason = check_runtime_status_auto_merge_allowed(hub_url, allow_local=args.allow_local_hub)
+    if not allowed:
+        _set_output("auto-merge-result", f"paused:{pause_reason}")
+        print(f"Auto-merge halted fail-closed: {pause_reason}")
+        return 0
+
+    repo = str(ctx.get("repo") or "").strip()
+    token = str(os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+    if not repo or not token:
+        raise ReporterError("Missing GitHub repo/token for auto-merge.", code="missing_github_context")
+
+    api_base = f"https://api.github.com/repos/{repo}"
+    gh_headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+    pr_files = ctx.get("pr_files") if isinstance(ctx.get("pr_files"), list) else []
+    head_sha = str(envelope.get("head_sha") or "").strip().lower()
+    tree_modes: dict[str, str] | None = None
+    check_runs: list[dict[str, Any]] = []
+    reviews: list[dict[str, Any]] = []
+    if merge_mode == "author_slot_dir":
+        tree_modes = _fetch_tree_modes(api_base, head_sha, headers=gh_headers)
+    elif merge_mode == "skeptic_verified":
+        pr_num = int(envelope["pr_number"])
+        st_cr, cr_data, _ = _http_json(f"{api_base}/commits/{head_sha}/check-runs", headers=gh_headers, timeout=15)
+        if st_cr == 200 and isinstance(cr_data.get("check_runs"), list):
+            check_runs = cr_data["check_runs"]
+        reviews = _fetch_paginated_github(f"{api_base}/pulls/{pr_num}/reviews?per_page=100", headers=gh_headers)
+
+    ok_merge, reason = evaluate_auto_merge(
+        auto_merge_mode=merge_mode,
+        envelope=envelope,
+        pr_files=pr_files,
+        author_slot_prefix=args.author_slot_prefix,
+        tree_modes=tree_modes,
+        check_runs=check_runs,
+        reviews=reviews,
+        trusted_skeptic_source=args.trusted_skeptic_source,
+    )
+    if not ok_merge:
+        _set_output("auto-merge-result", f"denied:{reason}")
+        print(f"Auto-merge denied: {reason}")
+        return 0
+
+    if args.dry_run:
+        _set_output("auto-merge-result", f"dry_run:{reason}")
+        print(f"DRY RUN: would CAS squash-merge PR #{envelope['pr_number']} at sha={head_sha}")
+        return 0
+
+    m_status, _ = squash_merge_pr_cas(
+        api_base,
+        int(envelope["pr_number"]),
+        head_sha,
+        token,
+        allow_local=args.allow_local_hub,
+    )
+    if m_status < 200 or m_status >= 300:
+        _set_output("auto-merge-result", f"merge_failed_http_{m_status}")
+        raise ReporterError(f"CAS squash-merge failed (HTTP {m_status}).", code="cas_merge_failed")
+    _set_output("auto-merge-result", "merged")
+    print(f"Merged PR #{envelope['pr_number']} with atomic sha={head_sha}.")
+    return 0
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="SwarmCNS Hub two-stage fork-safe OIDC CI reporter.")
+    parser.add_argument("command", choices=("prepare", "submit", "run"))
+    parser.add_argument("--out-dir", default=os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "cns-hub-report"))
+    parser.add_argument("--repo", default="")
+    parser.add_argument("--swarm-slug", default="")
+    parser.add_argument("--hub-url", default="")
+    parser.add_argument("--oidc-audience", default="")
+    parser.add_argument("--allow-local-hub", action="store_true")
+    parser.add_argument("--stage1-workflow-path", default=".github/workflows/cns-hub-eval.yml")
+    parser.add_argument("--expected-stage1-workflow-sha", default="")
+    parser.add_argument("--proof-artifact-name", default="cns-proof-packet")
+    parser.add_argument("--eval-artifact-name", default="cns-hub-eval")
+    parser.add_argument("--auto-merge-mode", default="pr_eval_only", choices=sorted(AUTO_MERGE_MODES))
+    parser.add_argument("--author-slot-prefix", default="bots/u")
+    parser.add_argument("--trusted-skeptic-source", default="")
+    parser.add_argument("--protected-paths", default="")
+    parser.add_argument("--dry-run", action="store_true")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "prepare":
+            return _do_prepare(args)
+        if args.command == "submit":
+            return _do_submit(args)
+        rc = _do_prepare(args)
+        if rc != 0:
+            return rc
+        return _do_submit(args)
+    except ReporterError as exc:
+        print(f"ERROR [{exc.code}]: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
