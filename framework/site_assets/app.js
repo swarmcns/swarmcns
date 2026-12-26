@@ -6940,6 +6940,19 @@
     if (m.exclude_private && m.private_streams_omitted > 0) {
       metaBits.push(`<span class="pill pill-private">${esc(t("topbar.private_streams_omitted", { count: m.private_streams_omitted }))}</span>`);
     }
+    const hubOptedIn = Boolean(m.hub_opt_in);
+    const hubOptInDot = document.getElementById("hubOptInDot");
+    const hubNavLink = document.getElementById("hubNavLink");
+    if (hubOptInDot) hubOptInDot.hidden = !hubOptedIn;
+    if (hubNavLink) {
+      hubNavLink.classList.toggle("is-hub-opted-in", hubOptedIn);
+      hubNavLink.title = hubOptedIn ? t("tabs.hub_opted_in_title") : t("tabs.hub_title");
+    }
+    if (hubOptedIn) {
+      metaBits.push(
+        `<a href="https://hub.swarmcns.ai" target="_blank" rel="noopener noreferrer" class="pill pill-hub" title="${esc(t("topbar.hub_badge_title"))}"><span class="hub-optin-dot" aria-hidden="true"></span><span>${esc(t("topbar.hub_opted_in"))}</span> <span class="tab-hub-arrow" aria-hidden="true">↗</span></a>`
+      );
+    }
     document.getElementById("repoMeta").innerHTML = metaBits.join(" ");
 
     document.getElementById("count-kanban").textContent = String(c.items || 0);

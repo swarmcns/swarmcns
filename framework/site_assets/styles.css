@@ -592,13 +592,51 @@ button, input, select {
   }
 }
 
+.tabs-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
 .tab-collapse-all-btn,
+.tab-hub-link,
 .tab-popout-btn {
   flex: 0 0 auto;
   margin-bottom: 4px;
   white-space: nowrap;
   font-size: 11.5px;
   padding: 4px 9px;
+}
+
+.tab-hub-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  text-decoration: none;
+}
+
+.tab-hub-link.is-hub-opted-in {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--border));
+  color: var(--ok);
+}
+
+.tab-hub-link.is-hub-opted-in:hover {
+  border-color: var(--ok);
+}
+
+.hub-optin-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ok);
+  flex: 0 0 auto;
+}
+
+.tab-hub-arrow {
+  display: inline-block;
+  font-size: 10.5px;
+  line-height: 1;
 }
 
 .tab-btn.is-popped-out::after,
@@ -829,6 +867,18 @@ body.eos-popout .popout-active-banner {
 .pill-private { background: color-mix(in srgb, var(--purple) 15%, transparent); color: var(--purple); border-color: color-mix(in srgb, var(--purple) 36%, transparent); }
 .pill-tracked { background: color-mix(in srgb, var(--accent) 11%, transparent); color: var(--text-secondary); border-color: var(--border); }
 .pill-live { background: color-mix(in srgb, var(--ok) 16%, transparent); color: var(--ok); }
+.pill-hub {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: color-mix(in srgb, var(--ok) 13%, transparent);
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 38%, transparent);
+  text-decoration: none;
+}
+.pill-hub:hover {
+  border-color: var(--ok);
+}
 .pill-writable { background: color-mix(in srgb, var(--claimed) 18%, transparent); color: var(--claimed); border-color: color-mix(in srgb, var(--claimed) 45%, transparent); }
 .pill-claimed { background: color-mix(in srgb, var(--claimed) 18%, transparent); color: var(--claimed); border-color: color-mix(in srgb, var(--claimed) 50%, transparent); }
 .pill-held { background: color-mix(in srgb, var(--warn) 22%, transparent); color: var(--warn); border-color: color-mix(in srgb, var(--warn) 50%, transparent); }
@@ -5914,12 +5964,14 @@ pre,
 }
 
 [dir="rtl"] .popout-arrow-dock,
+[dir="rtl"] .tab-hub-arrow,
 [dir="rtl"] .tab-btn.is-popped-out::after,
 [dir="rtl"] .modules-menu-btn.is-popped-out::after {
   display: inline-block;
   transform: scaleX(-1);
 }
 
+[dir="rtl"] .tab-hub-link,
 [dir="rtl"] .tab-popout-btn {
   direction: rtl;
 }

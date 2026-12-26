@@ -7039,6 +7039,25 @@ def _collect_repo_snapshot_impl(
         except Exception:  # noqa: BLE001
             _priv_banner = f"SwarmCNS Privacy Posture: {_repo_posture_val}"
 
+    _hub_manifest_present = False
+    _hub_opt_in = False
+    _hub_manifest_path = root / "cns" / "hub.yaml"
+    try:
+        if not _hub_manifest_path.is_symlink() and _hub_manifest_path.is_file():
+            _hub_manifest_present = True
+            import cns_hub as _cns_hub
+
+            _hub_res = _cns_hub.load_and_validate_hub_manifest(root, cns_version=CNS_VERSION)
+            _hub_manifest_obj = _hub_res.get("manifest") if isinstance(_hub_res, dict) else None
+            if (
+                isinstance(_hub_manifest_obj, dict)
+                and _hub_manifest_obj.get("hub_opt_in") is True
+                and bool(_hub_res.get("ok"))
+            ):
+                _hub_opt_in = True
+    except (OSError, ValueError, ImportError):
+        _hub_opt_in = False
+
     snapshot_out: dict[str, Any] = {
         "schema_version": 1,
         "meta": {
@@ -7063,6 +7082,8 @@ def _collect_repo_snapshot_impl(
             "privacy_pin_valid": _pin_valid,
             "privacy_banner": _priv_banner,
             "private": _repo_posture_val != "public",
+            "hub_manifest_present": _hub_manifest_present,
+            "hub_opt_in": _hub_opt_in,
             "lite": bool(lite),
             "snapshot_hash": snapshot_hash,
             "enabled_modules": enabled_mods,

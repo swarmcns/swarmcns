@@ -181,7 +181,10 @@
           </button>
         </nav>
         <button id="tabCollapseAllBtn" type="button" class="btn btn-sm btn-quiet tab-collapse-all-btn" data-i18n="tabs.collapse_all" data-i18n-title="tabs.collapse_all_title" title="Collapse or expand all sections on the current tab" hidden>▾ Collapse All</button>
-        <button id="popoutTabBtn" type="button" class="btn btn-sm btn-quiet tab-popout-btn" data-i18n="tabs.pop_out" data-i18n-title="tabs.pop_out_title" title="Pop out the active tab into its own window for multi-monitor layouts">↗ Pop Out</button>
+        <div class="tabs-bar-actions">
+          <a id="hubNavLink" href="https://hub.swarmcns.ai" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-quiet tab-hub-link" data-i18n-title="tabs.hub_title" title="Open SwarmCNS Hub — public Swarm Duels, leaderboards, and benchmarks" data-i18n-aria-label="tabs.hub_aria" aria-label="Open SwarmCNS Hub in a new tab"><span id="hubOptInDot" class="hub-optin-dot" aria-hidden="true" hidden></span><span data-i18n="tabs.hub">Hub</span> <span class="tab-hub-arrow" aria-hidden="true">↗</span></a>
+          <button id="popoutTabBtn" type="button" class="btn btn-sm btn-quiet tab-popout-btn" data-i18n="tabs.pop_out" data-i18n-title="tabs.pop_out_title" title="Pop out the active tab into its own window for multi-monitor layouts">↗ Pop Out</button>
+        </div>
       </div>
     </div>
   </header>
