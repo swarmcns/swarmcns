@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: d50b7540893daf7bfadcd77e2b8dc70f92e0fb481f9fe84e5b3cbc68fd42822d -->
+<!-- cns-i18n-source-sha256: 53776f5a81702715c3c98fb8a90862f66e1b3b466ab0521fbd05fe981c48ddd5 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI コーディングエージェントの中枢神経系](../../docs/images/swarmcns-cover.png)
 
@@ -17,7 +17,7 @@
 
 どの AI エージェントでも *「card this in your CNS」* と話しかけるだけ — **SwarmCNS™ (`CNS`)**（`pip install swarmcns`、CLI: `cns` / `swarmcns`）は、既に利用中の AI エージェントやコーディングツールをチャット、IDE、デバイス、チームをまたいでプレーンな Git ファイルでつなぎます。ソフトウェア開発、科学研究、ビジネス運用、CRM、ナレッジ管理に対応します。モデルと IDE が**頭脳**なら、SwarmCNS はそれらを結ぶ**中枢神経系** — クラウドサーバーなし、データベースなし、必須 API キーなしで、共有**メモリ**、リアルタイム**協調**、`$0` **安全ガードレール**、オプトインの **Autopilot オーケストレーション**をもたらします。
 
-[クイックスタート](QUICKSTART.ja.md) · [インストールとプラグイン](../../docs/INSTALLATION.md) · [CLI リファレンス](../../docs/CLI_REFERENCE.md) · [ダッシュボードツアー](../../docs/DASHBOARD_TOUR.md) · [プラットフォーム構成図](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [比較マトリクス](../../docs/COMPARISON_MATRIX.md) · [ハンドブック（49 ガイド）](../../docs/handbooks/README.md) · [FAQ（116 問答）](../../docs/FAQ.md) · [セキュリティ](../../SECURITY.md) · [検証記録](../../docs/VERIFICATION.md)
+[クイックスタート](QUICKSTART.ja.md) · [インストールとプラグイン](../../docs/INSTALLATION.md) · [CLI リファレンス](../../docs/CLI_REFERENCE.md) · [ダッシュボードツアー](../../docs/DASHBOARD_TOUR.md) · [プラットフォーム構成図](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [比較マトリクス](../../docs/COMPARISON_MATRIX.md) · [ハンドブック（50 ガイド）](../../docs/handbooks/README.md) · [FAQ（116 問答）](../../docs/FAQ.md) · [セキュリティ](../../SECURITY.md) · [検証記録](../../docs/VERIFICATION.md)
 
 **X でフォロー:** **[@swarmcns](https://x.com/swarmcns)** · **[@novaspivack](https://x.com/novaspivack)** | **Star・登録・最新情報:** **[GitHub で Star](https://github.com/swarmcns/swarmcns)** · **[updates.swarmcns.ai](https://updates.swarmcns.ai)**（[お知らせ Atom](https://updates.swarmcns.ai/feed.atom) · [リリース Atom](https://github.com/swarmcns/swarmcns/releases.atom) · [Discussions](https://github.com/swarmcns/swarmcns/discussions)）
 
@@ -153,18 +153,20 @@ cns ui
 
 | 機能 | SwarmCNS が提供するもの | 詳細 |
 | :--- | :--- | :--- |
-| **形式検証とストレステスト** | **87 個の Lean 4 証明モジュール**（`759` 公開 / `939` 全定理、`0 sorry`、`0 axiom`）、**14 個の TLA+ 並行性モデル**（`28` 構成）、`<1s` 静的安全性ラチェット、内蔵 `$0` デジタルツイン Sim-Lab（`cns sim-lab`）、確保漏れ・状態破損ゼロの 20〜50 エージェント規模テスト。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式検証ハンドブック](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
-| **ネイティブ MCP & ACP サーバー** | **`7` つの最小権限プロファイルで `88` ツール**（軽量な `20` ツールがデフォルト、専用の `14` ツール・クラウドワーカープロファイルを追加）を公開するゼロ依存 `stdio`・ローカル HTTP MCP サーバー、`16` の IDE/クライアントプリセット、フレームワーク別レシピ、ネイティブ `cns acp serve`。 | [参謀長 MCP ハンドブック](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [MCP プロファイル](../../docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
+| **形式検証とストレステスト** | **89 個の Lean 4 証明モジュール**（`773` 公開 / `953` 全定理、`0 sorry`、`0 axiom`）、**14 個の TLA+ 並行性モデル**（`28` 構成）、`<1s` 静的安全性ラチェット、内蔵 `$0` デジタルツイン Sim-Lab（`cns sim-lab`）、確保漏れ・状態破損ゼロの 20〜50 エージェント規模テスト。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式検証ハンドブック](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
+| **ネイティブ MCP & ACP サーバー** | **`7` つの最小権限プロファイルで `90` ツール**（軽量な `20` ツールがデフォルト、専用の `14` ツール・クラウドワーカープロファイルを追加）を公開するゼロ依存 `stdio`・ローカル HTTP MCP サーバー、`16` の IDE/クライアントプリセット、フレームワーク別レシピ、ネイティブ `cns acp serve`。 | [参謀長 MCP ハンドブック](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [MCP プロファイル](../../docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
 | **公式 IDE プラグインと安全アップグレード** | **10 の IDE エコシステム**に競合なしで導入でき、ネイティブ `/cns*` スラッシュコマンド、オンデマンドスキル（常時コンテキスト肥大 `0`）、`<5s` の非破壊 `--upgrade` を備えます。 | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE プラグインハンドブック](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **ローカル GraphRAG リコールと高速検索** | 公開・非公開ワークスペース間の厳格なプライバシー分割を備えた、ローカル `0o600` SQLite FTS5 + 2 ホップグラフリコール（`cns recall`）と即時カード検索（`cns find`）。 | [ナレッジファクトリハンドブック](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [リコールハンドブック](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
-| **合成可能モジュール・ブループリント・ストレージ** | ゼロ依存コア（`PyYAML` + Python 標準ライブラリ）、プラガブルな Git/SQLite/プラグインストレージ、`8` つのオプトインドメインモジュール（Autopilot、Theory、Lean 4、Experiments、Releases、CRM/Ops、GitHub、Trackers）、再利用 YAML ブループリント、**49 冊の運用ハンドブック**。 | [プラットフォーム構成図](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [49 ハンドブック](../../docs/handbooks/README.md) |
+| **合成可能モジュール・ブループリント・ストレージ** | ゼロ依存コア（`PyYAML` + Python 標準ライブラリ）、プラガブルな Git/SQLite/プラグインストレージ、`8` つのオプトインドメインモジュール（Autopilot、Theory、Lean 4、Experiments、Releases、CRM/Ops、GitHub、Trackers）、再利用 YAML ブループリント、**50 冊の運用ハンドブック**。 | [プラットフォーム構成図](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [50 ハンドブック](../../docs/handbooks/README.md) |
 
 ---
 
-## `v2.8.1` の新機能
+## `v2.9.0` の新機能
 
-- **高速 HiDPI Canvas ヘッブ記憶グラフ＆エピックマクロ表示:** **グラフ → ヘッブ記憶グラフ**が滑らかな HiDPI 2D Canvas に刷新され、明確に異なる 3 レンズ（**意味リンク + エピック横断**、**ライブのみ**切替付き**ホット経路**、**全体 + コード重複**）、調整可能な**エッジ上限**（`250–すべて`）、5 つの関係フィルター、曲線レーンとパンくずリスト付き**エピックマクロ表示**、曖昧さを解消したラベル、14 言語対応のキーボード操作を備えました（[ダッシュボードツアー](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#281--2026-12-25`](../../CHANGELOG.md#281--2026-12-25)）。
-- **ライブ想起 vs バックフィル分析＆静音化されたレガシー診断:** サイドバーの 3 つの新パネルで**中核となる決定と仕様**・**エピック横断コードホットスポット**・**ライブ想起 vs バックフィル**を表示し、閲覧者分離 `ETag`/`304` キャッシュと旧 DB 読み取り専用互換に対応。完了済みの旧台帳外エピックは `cns doctor` で静かな `INFO` として扱われ、不要な整理カードを防ぎます（[ダッシュボードツアー](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#281--2026-12-25`](../../CHANGELOG.md#281--2026-12-25)）。
+- **ワークツリーレースモード、マージ監査、Herdr エコシステムパック:** 不変のフォークコミットから重複しないローカルホストポート範囲・読取専用検証チェックアウト・`refs/cns-backups/*` 自動スナップショット付きの並列候補ワークツリーを起動し、検証レシート順の比較とアトミック CAS マージを実行できます。オフライン `cns merge-audit`、軽量 `Apache-2.0` Herdr プラグイン、プライバシー対応 `herdr-dagr` JSON エクスポートも追加されました（[ワークツリーレース＆Herdr ハンドブック](../../docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md) · [`CHANGELOG.md#290--2026-12-25`](../../CHANGELOG.md#290--2026-12-25)）。
+- **500ms 未満プログレッシブダッシュボード、レース一覧 UI、ヘッブ記憶キャンバス改善:** ライブ `cns ui` が軽量 App Shell と不変アセットキャッシュ、軽量な概要ブートストラップ、タブ別ローディング表示付きバックグラウンド読込、高速化された FinOps 帰属、14 言語対応 **ワークツリーレースとポート** 表示、システム/ダーク/ライトでの `light-dark()` 色解決、マクロ操作、開閉式 **凡例** ポップオーバーに対応しました（[ダッシュボードツアー](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#290--2026-12-25`](../../CHANGELOG.md#290--2026-12-25)）。
+
+- **高速 HiDPI Canvas ヘッブ記憶グラフ＆`DOC-05` 静穏化（`v2.8.1`）:** **グラフ → ヘッブ記憶グラフ**が高速 HiDPI 2D Canvas に刷新され、明確な 3 レンズ・エッジ上限・5 関係フィルタ・エピックマクロ表示・3 つのインサイトパネル・過去完了エピックの静かな `INFO` 通知に対応しました（[ダッシュボードツアー](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#281--2026-12-25`](../../CHANGELOG.md#281--2026-12-25)）。
 
 - **Thin-Repo デフォルト・自動 `refs/cns/*` 同期・ゼロ差分 `cns join`（`v2.8.0`）:** `cns init` は 4 つの宣言的ファイル（`<80` 行、ベンダー Python ゼロ、`--vendor` は任意）のみを生成し、フォークの読み取り専用フォールバック付き同期および同意優先の `cns join`・`cns board tail` を提供します（[Thin-Repo ＆ スウォーム参加ハンドブック](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](../../CHANGELOG.md#280--2026-12-25)）。
 
@@ -245,7 +247,7 @@ cns upstream status
 
 SwarmCNS は Cursor、Claude Code、Codex、Antigravity をまたいで約 **1,500 万行のエージェントコード**を書いてきた実践から生まれ、やがて SwarmCNS 自身を使って自らのコードベース上のマルチ IDE メタスウォームを協調させるまでに育ちました。**Nova Spivack** が作成・保守し、以下のツール群が協働して構築しました：
 
-1. **Antigravity** — SwarmCNS `v0.1` から `v2.8.1` にかけての主要ビルダーおよびマルチエージェント・メタスウォームオーケストレーター。Git ネイティブコア CLI、MCP サーバー、ローカルダッシュボード、オプションモジュール、形式検証スイートを牽引。
+1. **Antigravity** — SwarmCNS `v0.1` から `v2.9.0` にかけての主要ビルダーおよびマルチエージェント・メタスウォームオーケストレーター。Git ネイティブコア CLI、MCP サーバー、ローカルダッシュボード、オプションモジュール、形式検証スイートを牽引。
 2. **Claude Code** — クロス IDE 共同開発、任意の Theory & Reasoning モジュール貢献、マルチセッション検証。
 3. **Codex** — クロス IDE 協調テスト、CLI の洗練、コードレビュー。
 4. **Grok Build（旧 Cursor）** — クロス IDE 協調テスト、ワークスペース統合、UI 反復改善。

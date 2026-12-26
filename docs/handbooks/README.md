@@ -7,7 +7,7 @@ Step-by-step, copy-pasteable operational playbooks for **SwarmCNS** — **the ag
 ## Table of Contents
 
 1. [7 Copy-Ready Quick-Start Runbooks](#7-copy-ready-quick-start-runbooks)
-2. [All 49 Handbooks by Domain](#all-49-handbooks-by-domain)
+2. [All 50 Handbooks by Domain](#all-50-handbooks-by-domain)
 3. [Quick Reference Map](#quick-reference-map)
 
 ---
@@ -153,7 +153,7 @@ python3 framework/epic.py sim-lab --json
 
 ---
 
-## All 49 Handbooks by Domain
+## All 50 Handbooks by Domain
 
 ### Metaswarms, Multi-User Admin & Chief of Staff
 
@@ -162,7 +162,7 @@ python3 framework/epic.py sim-lab --json
 3. **[Terminal Control Room (`cns top`) & Empirical FinOps Handbook](TERMINAL_CONTROL_ROOM_AND_FINOPS_HANDBOOK.md)** — Supervise live fleets in the pure-stdlib `cns top` TUI (`--once --json`, `--status-line`, `[p]`/`[r]`/`[d]`/`[m]`/`[l]`, `--portfolio`), ingest Claude Code / Codex / OpenCode / OTLP telemetry (`cns usage ingest`, `otlp-listen`), record Devin `--acus`, override pricing, audit `DOC-15`, and compare models on cost per verified card.
 4. **[Power Workflows Handbook (`v1.5.0`)](POWER_WORKFLOWS_HANDBOOK.md)** — End-to-end recipes combining 10-second `cns init`, parallel worktrees & Antigravity 2.39 `/fork`, `cns rewind` Negative Memory, 5-line `Verified by SwarmCNS` GitHub PR gates, `cns top` + FinOps Leaderboard, and zero-CDN `cns replay` build movies.
 5. **[Multi-User Metaswarm Admin Handbook](MULTI_USER_METASWARM_ADMIN_HANDBOOK.md)** — Sync your own second device via hidden Git sibling refs, administer teams (invites, joins, kicks), moderate peer traffic, enforce Pause/Resume, and recover stalled claims.
-6. **[Chief of Staff MCP Handbook](CHIEF_OF_STAFF_MCP_HANDBOOK.md)** — Connect OpenClaw, Claude Desktop/Cowork, Antigravity, Cognition Devin (`--client devin`), Gemini CLI (`--client gemini-cli`), Codex (`--client codex`), OpenCode, Cline, Roo Code, Zed, Goose, Amp (`16` `--client` presets), VS Code/Copilot, Cursor, or custom MCP agents to one or many SwarmCNS repos using least-privilege profiles (`44`/`44`/`2`/`20`/`85`/`87` tools across `readonly`/`owner_readonly`/`inbox_only`/`core`/`cos`/`full`, MCP `2025-06-18` `ToolAnnotations` + `structuredContent`, multi-MCP `filesystem`/`git` guardrails), loopback Streamable-HTTP MCP (`cns mcp serve --transport http` with per-token `allowed_scopes`), and `8` privacy-filtered `cns://` resources.
+6. **[Chief of Staff MCP Handbook](CHIEF_OF_STAFF_MCP_HANDBOOK.md)** — Connect OpenClaw, Claude Desktop/Cowork, Antigravity, Cognition Devin (`--client devin`), Gemini CLI (`--client gemini-cli`), Codex (`--client codex`), OpenCode, Cline, Roo Code, Zed, Goose, Amp (`16` `--client` presets), VS Code/Copilot, Cursor, or custom MCP agents to one or many SwarmCNS repos using least-privilege profiles (`47`/`47`/`2`/`14`/`20`/`88`/`90` tools across `readonly`/`owner_readonly`/`inbox_only`/`cloud_worker`/`core`/`cos`/`full`, MCP `2025-06-18` `ToolAnnotations` + `structuredContent`, multi-MCP `filesystem`/`git` guardrails), loopback Streamable-HTTP MCP (`cns mcp serve --transport http` with per-token `allowed_scopes`), and `8` privacy-filtered `cns://` resources.
 7. **[Cloud Workers & Sandbox Handbook](CLOUD_WORKERS_AND_SANDBOX_HANDBOOK.md)** — Run Cognition Devin (`devin-cloud`), OpenHands (`openhands-cloud`), Cursor Cloud, Codex Cloud, GitHub Codespaces, and elastic Docker/GPU worker nodes inside hardened OCI sandboxes with kernel CFS throttling and SETI@home quotas.
 8. **[Metaswarm Master Orchestrator Handbook](METASWARM_MASTER_ORCHESTRATOR_HANDBOOK.md)** — Configure the tool-agnostic outer-loop control plane, monotonic policy ceilings, recursive escalation trees terminating at the Root Human, worktree conflict adjudication, and Skeptic QA (including opt-in Cross-Model `Writer != Auditor` verification).
 9. **[Program Orchestrator Handbook](PROGRAM_ORCHESTRATOR_HANDBOOK.md)** — Run an optional interactive `--role program-lead` supervisory session across `>= 2` concurrent or Sentinel-chained swarms (defaulting to keeping the planning chat on as strictly read-only `--role program-lead` when delivering 2+ Sentinel-chained `/swarm` prompts) with strict non-collision, `--to-epic` steering, zero-token `board watch --wake-on-message`, and bidirectional Chat <-> Dashboard mirroring.
@@ -227,6 +227,7 @@ python3 framework/epic.py sim-lab --json
 47. **[Upstream Drift Radar & Graduated Auto-Maintenance Handbook](UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md)** — Opt into zero-noise `$0` monitoring (`cns upstream init|check|ack|status|sweep`, read-only MCP `cns_upstream_status`) for external CLIs, MCP/ACP/OpenAPI protocols, and zero-dep SDK adapters (complementing Dependabot/Renovate) with hard consuming-repo core-boundary protection (`Lean 4 #78`), deduplicated `#1 Inbox` carding, graduated remediation (`report_only` / `approve_pr` / `autopilot_patch`), a `$0` sidecar, weekly isolated Live-SDK Canary CI (`upstream-canary.yml`), and 14-locale Dashboard Settings & Overview Radar controls.
 48. **[Storage-Agnostic Substrate SPI Handbook](STORAGE_SUBSTRATE_SPI_HANDBOOK.md)** — Keep zero-overhead plain Git (`git_plain`) by default, or connect mounted external Git repos (`companion_git`), local SQLite (`sqlite_local`), and trusted `swarmcns.plugins` storage backends across every coordination workflow — with strict per-scope visibility isolation across CLI, Dashboard, recall shards, validation, and MCP, plus `cns resolve` freshness verification.
 49. **[Thin-Repo Default, Auto `refs/cns/*` Sync & Consent-First `cns join` Handbook](THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md)** — Initialize repos with a clean `<80`-line declarative footprint (zero vendored Python, Apache-2.0 / user-owned, full capability parity across all 8 modules), automatically coordinate locks and fenced messages over hidden `refs/cns/*` refs with cross-card `owns_paths` collision refusal and fork read-only fallback, join safely with zero-diff `cns join`, guard version skew via `min_cns_version`, and keep `--vendor` available for air-gapped environments.
+50. **[Worktree Race Mode, Merge Safety & Herdr Ecosystem Handbook](WORKTREE_RACE_AND_HERDR_HANDBOOK.md)** — Run best-of-N parallel candidate worktrees from an immutable `fork_sha` with disjoint localhost port allocation, OS read-only verifier mode, pre-discard `refs/cns-backups/*` safety snapshots, deterministic ranking and atomic CAS landing, `outside_conflict` merge-resolution auditing (`git merge-tree --write-tree`), thin `Apache-2.0` Herdr plugin actions, and `PRIV-06`-safe `herdr-dagr` JSON exports.
 
 [↑ Back to Top](#table-of-contents)
 

@@ -6601,6 +6601,59 @@ dialog.replay-dialog {
   font-size: 12.5px;
 }
 
+/* --- Worktree Races & Ports section (RTL-safe logical properties) --- */
+.wt-races-section {
+  border-top: 1px solid var(--border);
+  padding-block-start: 10px;
+  margin-block-start: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.wt-races-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.wt-races-title {
+  font-weight: 700;
+  font-size: 12.5px;
+  color: var(--fg);
+  text-align: start;
+}
+
+.wt-race-slot-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.wt-race-slot-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding-block: 2px;
+  padding-inline: 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  font-size: 11.5px;
+}
+
+.wt-race-port {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-muted);
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
 /* --- Attempts & Negative Memory + Rewind Modal (EPIC_024_WKT) --- */
 .attempt-card {
   border: 1px solid var(--border);

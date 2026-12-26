@@ -184,7 +184,7 @@ def test_en_catalog_parity_with_index_html_and_app_js() -> None:
     js_text = (ASSETS_DIR / "app.js").read_text(encoding="utf-8")
 
     html_keys = set(re.findall(r'data-i18n(?:-[a-z-]+)?="([^"]+)"', html_text))
-    js_keys = set(re.findall(r'\bt\(\s*"([^"]+)"', js_text))
+    js_keys = set(re.findall(r'\b(?:t|_tHebbian|_tProgressive)\(\s*"([^"]+)"', js_text))
     used_keys = html_keys | js_keys
 
     missing = sorted(used_keys - en_keys)

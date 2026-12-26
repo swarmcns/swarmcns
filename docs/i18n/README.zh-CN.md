@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: d50b7540893daf7bfadcd77e2b8dc70f92e0fb481f9fe84e5b3cbc68fd42822d -->
+<!-- cns-i18n-source-sha256: 53776f5a81702715c3c98fb8a90862f66e1b3b466ab0521fbd05fe981c48ddd5 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -17,7 +17,7 @@
 
 在任意 AI 智能体中说一句 *“card this in your CNS”* —— **SwarmCNS™ (`CNS`)**（`pip install swarmcns`，CLI：`cns` / `swarmcns`）使用纯 Git 文件将你已在付费使用的 AI 智能体和编程工具跨对话、跨 IDE、跨设备、跨团队连接起来——适用于软件工程、科学研究、商业运营、CRM 与知识管理。你的模型和 IDE 是**大脑**；SwarmCNS 是连接它们的**中枢神经系统**——赋予智能体共享**记忆**、实时**协同**、`$0` **安全护栏**以及按需启用的 **Autopilot 编排**，零云服务器、零数据库、零强制 API 密钥。
 
-[快速开始](QUICKSTART.zh-CN.md) · [安装与插件](../../docs/INSTALLATION.md) · [CLI 参考](../../docs/CLI_REFERENCE.md) · [仪表盘导览](../../docs/DASHBOARD_TOUR.md) · [平台架构图谱](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [对比矩阵](../../docs/COMPARISON_MATRIX.md) · [操作手册（49 篇指南）](../../docs/handbooks/README.md) · [常见问题（116 问）](../../docs/FAQ.md) · [安全模型](../../SECURITY.md) · [验证报告](../../docs/VERIFICATION.md)
+[快速开始](QUICKSTART.zh-CN.md) · [安装与插件](../../docs/INSTALLATION.md) · [CLI 参考](../../docs/CLI_REFERENCE.md) · [仪表盘导览](../../docs/DASHBOARD_TOUR.md) · [平台架构图谱](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [对比矩阵](../../docs/COMPARISON_MATRIX.md) · [操作手册（50 篇指南）](../../docs/handbooks/README.md) · [常见问题（116 问）](../../docs/FAQ.md) · [安全模型](../../SECURITY.md) · [验证报告](../../docs/VERIFICATION.md)
 
 **在 X 上关注我们：** **[@swarmcns](https://x.com/swarmcns)** · **[@novaspivack](https://x.com/novaspivack)** | **Star、登记与动态：** **[GitHub Star](https://github.com/swarmcns/swarmcns)** · **[updates.swarmcns.ai](https://updates.swarmcns.ai)**（[公告 Atom](https://updates.swarmcns.ai/feed.atom) · [发布 Atom](https://github.com/swarmcns/swarmcns/releases.atom) · [Discussions](https://github.com/swarmcns/swarmcns/discussions)）
 
@@ -153,18 +153,20 @@ cns ui
 
 | 能力 | SwarmCNS 带来的价值 | 深入了解 |
 | :--- | :--- | :--- |
-| **形式化验证与压力测试** | **87 个 Lean 4 证明模块**（`759` 条公开 / `939` 条总定理，`0 sorry`，`0 axiom`）、**14 个 TLA+ 并发模型**（`28` 组配置）、`<1s` 静态安全棘轮、内置 `$0` 数字孪生仿真实验室（`cns sim-lab`），以及 20–50 个智能体的规模压测——零认领丢失、零状态损坏。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
-| **原生 MCP 与 ACP 服务器** | 零依赖的 `stdio` 与本地 HTTP MCP 服务器，暴露 **`7` 套最小权限配置下的 `88` 个工具**（精简 `20` 工具默认值，新增受限 `14` 工具云工作节点配置）、`16` 套 IDE/客户端预设、智能体框架接入配方及原生 `cns acp serve`。 | [幕僚长 MCP 手册](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [MCP 配置](../../docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
+| **形式化验证与压力测试** | **89 个 Lean 4 证明模块**（`773` 条公开 / `953` 条总定理，`0 sorry`，`0 axiom`）、**14 个 TLA+ 并发模型**（`28` 组配置）、`<1s` 静态安全棘轮、内置 `$0` 数字孪生仿真实验室（`cns sim-lab`），以及 20–50 个智能体的规模压测——零认领丢失、零状态损坏。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
+| **原生 MCP 与 ACP 服务器** | 零依赖的 `stdio` 与本地 HTTP MCP 服务器，暴露 **`7` 套最小权限配置下的 `90` 个工具**（精简 `20` 工具默认值，新增受限 `14` 工具云工作节点配置）、`16` 套 IDE/客户端预设、智能体框架接入配方及原生 `cns acp serve`。 | [幕僚长 MCP 手册](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [MCP 配置](../../docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
 | **官方 IDE 插件与安全升级** | 在 **10 大 IDE 生态**中无冲突安装，内置原生 `/cns*` 斜杠命令、按需技能（`0` 常驻上下文膨胀），以及 `<5s` 非破坏性 `--upgrade`。 | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE 插件手册](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **本地 GraphRAG 召回与高速搜索** | 本地 `0o600` 权限 SQLite FTS5 + 2 跳图召回（`cns recall`）与即时卡片检索（`cns find`），在公开与私有工作区之间执行严格的隐私分区。 | [知识工厂手册](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [召回手册](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
-| **可组合模块、蓝图与存储后端** | 零依赖核心（`PyYAML` + Python 标准库）、可插拔 Git/SQLite/插件存储后端、`8` 个可选领域模块（Autopilot、Theory、Lean 4、Experiments、Releases、CRM/Ops、GitHub、Trackers）、可复用 YAML 蓝图与 **49 篇操作手册**。 | [平台架构图谱](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [49 篇手册](../../docs/handbooks/README.md) |
+| **可组合模块、蓝图与存储后端** | 零依赖核心（`PyYAML` + Python 标准库）、可插拔 Git/SQLite/插件存储后端、`8` 个可选领域模块（Autopilot、Theory、Lean 4、Experiments、Releases、CRM/Ops、GitHub、Trackers）、可复用 YAML 蓝图与 **50 篇操作手册**。 | [平台架构图谱](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [50 篇手册](../../docs/handbooks/README.md) |
 
 ---
 
-## `v2.8.1` 更新亮点
+## `v2.9.0` 更新亮点
 
-- **高速 HiDPI Canvas 赫布记忆图与史诗宏观视图：** **图表 → 赫布记忆图**现已升级为流畅的 HiDPI 2D Canvas，提供真正区分的三套透镜（**语义 + 跨史诗**、带**仅实时**开关的**热点路径**、以及**全量 + 代码重叠**）、可调**连线上限**（`250–全部`）、5 个关系筛选标签、带曲线通道与面包屑下钻的**史诗宏观视图**、消除歧义的节点标签以及 14 种语言的键盘导航（[仪表盘导览](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#281--2026-12-25`](../../CHANGELOG.md#281--2026-12-25)）。
-- **实时 vs 回填洞察与更安静的历史诊断：** 侧边栏新增三大面板展示**关键决策与规格**、**跨史诗代码热点**与**实时代理召回 vs 回填**，并配备按查看者隔离的 `ETag`/`304` 缓存与旧版数据库只读兼容；已完成的早期无台账史诗在 `cns doctor` 中静默报告为 `INFO`，避免产生多余的清理卡片（[仪表盘导览](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#281--2026-12-25`](../../CHANGELOG.md#281--2026-12-25)）。
+- **工作树竞赛模式、合并审计与 Herdr 生态包：** 从不可变分叉提交并行启动多个隔离候选工作树，分配不重叠的本地端口范围、只读验证签出与 `refs/cns-backups/*` 安全快照，按验证回执排序并通过原子 CAS 合并落盘；同时提供离线 `cns merge-audit`、轻量 `Apache-2.0` Herdr 插件与隐私过滤的 `herdr-dagr` JSON 导出（[工作树竞赛与 Herdr 手册](../../docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md) · [`CHANGELOG.md#290--2026-12-25`](../../CHANGELOG.md#290--2026-12-25)）。
+- **500ms 内渐进式仪表盘、竞赛视图与赫布画布优化：** 在线 `cns ui` 采用轻量应用壳与不可变静态资源缓存、精简概览首屏载荷、带标签页骨架屏的后台加载、更快的 FinOps 归因、14 语言**工作树竞赛与端口**面板、系统/深色/浅色模式下的 `light-dark()` 色彩解析、宏观控制与可弹出**图例**（[仪表盘导览](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#290--2026-12-25`](../../CHANGELOG.md#290--2026-12-25)）。
+
+- **高速 HiDPI Canvas 赫布记忆图与 `DOC-05` 静默化（`v2.8.1`）：** **图表 → 赫布记忆图**升级为流畅的 HiDPI 2D Canvas，提供三套透镜、连线上限、5 关系筛选、史诗宏观视图、3 大洞察面板以及历史已完成史诗的静默 `INFO` 提示（[仪表盘导览](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#281--2026-12-25`](../../CHANGELOG.md#281--2026-12-25)）。
 
 - **Thin-Repo 默认模式、自动 `refs/cns/*` 同步与零差异 `cns join`（`v2.8.0`）：** `cns init` 仅写入 4 个声明式文件（`<80` 行、零内嵌 Python，`--vendor` 保持可选），开启带分叉只读降级的跨机同步，并引入基于同意的 `cns join` 与 `cns board tail`（[Thin-Repo 与蜂群加入手册](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](../../CHANGELOG.md#280--2026-12-25)）。
 
@@ -245,7 +247,7 @@ cns upstream status
 
 SwarmCNS 诞生于跨 Cursor、Claude Code、Codex 和 Antigravity 编写约 **1500 万行智能体代码**的实战之中——随后使用 SwarmCNS 自身来协调针对其代码库的多 IDE 超级蜂群。该项目由 **Nova Spivack** 创建并维护，由以下工具协同构建：
 
-1. **Antigravity** — 贯穿 SwarmCNS `v0.1` 至 `v2.8.1` 的主要构建者与多智能体超级蜂群编排器，主导了 Git 原生核心 CLI、MCP 服务器、本地仪表盘、可选模块与形式化验证套件。
+1. **Antigravity** — 贯穿 SwarmCNS `v0.1` 至 `v2.9.0` 的主要构建者与多智能体超级蜂群编排器，主导了 Git 原生核心 CLI、MCP 服务器、本地仪表盘、可选模块与形式化验证套件。
 2. **Claude Code** — 跨 IDE 协同开发、可选 Theory & Reasoning 模块贡献与多会话测试。
 3. **Codex** — 跨 IDE 协同测试、CLI 打磨与代码审查。
 4. **Grok Build（原 Cursor）** — 跨 IDE 协同测试、工作区集成与界面迭代。

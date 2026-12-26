@@ -572,7 +572,7 @@ def test_mcp_resolve_source_id_profiles_and_allowed_scopes(tmp_path: Path) -> No
     assert "cns_resolve_source_id" in cns_mcp.TOOL_REGISTRY
     assert "cns_resolve_source_id" not in cns_mcp.CORE_PROFILE_TOOLS
     assert len(cns_mcp.CORE_PROFILE_TOOLS) == 20
-    assert len(cns_mcp.TOOL_REGISTRY) == 88
+    assert len(cns_mcp.TOOL_REGISTRY) == 90
 
     spec = cns_mcp.TOOL_REGISTRY["cns_resolve_source_id"]
     assert spec.tier == "read"
@@ -591,7 +591,7 @@ def test_mcp_resolve_source_id_profiles_and_allowed_scopes(tmp_path: Path) -> No
     full_listed = full_srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
     outbound_count = sum(1 for t in full_listed if t["annotations"]["openWorldHint"])
     offline_count = sum(1 for t in full_listed if not t["annotations"]["openWorldHint"])
-    assert offline_count == 83
+    assert offline_count == 85
     assert outbound_count == 5
 
     resolve_entry = next(t for t in full_listed if t["name"] == "cns_resolve_source_id")
@@ -644,13 +644,13 @@ def test_mcp_resolve_source_id_profiles_and_allowed_scopes(tmp_path: Path) -> No
         for prof in cns_mcp.VALID_MCP_PROFILES
     }
     assert counts == {
-        "readonly": 45,
-        "owner_readonly": 45,
+        "readonly": 47,
+        "owner_readonly": 47,
         "inbox_only": 2,
         "cloud_worker": 14,
         "core": 20,
-        "cos": 86,
-        "full": 88,
+        "cos": 88,
+        "full": 90,
     }
 
 

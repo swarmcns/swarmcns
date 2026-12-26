@@ -368,7 +368,14 @@ cp /path/to/swarmcns/examples/ci/cns-github-bridge.yml .github/workflows/cns-git
 
 ## Optional Worktree Examples
 
-For linked Git worktree usage across IDEs, see the [Worktree & `cns rewind` Handbook](handbooks/WORKTREE_AND_REWIND_HANDBOOK.md) and [examples/worktrees/README.md](../examples/worktrees/README.md). Keep legacy worktree config flags disabled unless opting into `epic.py claim --worktree` or `epic.py worktree` ([Architecture §2](ARCHITECTURE.md#2-atomic-persistence-concurrency--filesystem-boundaries)).
+For linked Git worktree usage across IDEs, see the [Worktree & `cns rewind` Handbook](handbooks/WORKTREE_AND_REWIND_HANDBOOK.md), the [Worktree Race Mode & Herdr Handbook](handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md), and [examples/worktrees/README.md](../examples/worktrees/README.md). To install the thin `Apache-2.0` Herdr terminal plugin, run:
+
+```sh
+# Install the SwarmCNS plugin for Herdr (macOS & Linux)
+python3 scripts/install_plugin.py --target herdr
+```
+
+Keep legacy worktree config flags disabled unless opting into `epic.py claim --worktree` or `epic.py worktree` ([Architecture §2](ARCHITECTURE.md#2-atomic-persistence-concurrency--filesystem-boundaries)).
 
 [↑ Back to Top](#table-of-contents)
 

@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: d50b7540893daf7bfadcd77e2b8dc70f92e0fb481f9fe84e5b3cbc68fd42822d -->
+<!-- cns-i18n-source-sha256: 53776f5a81702715c3c98fb8a90862f66e1b3b466ab0521fbd05fe981c48ddd5 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 코딩 에이전트를 위한 중앙 신경계](../../docs/images/swarmcns-cover.png)
 
@@ -17,7 +17,7 @@
 
 어느 AI 에이전트에서든 *"card this in your CNS"*라고 말해 보세요 — **SwarmCNS™ (`CNS`)**(`pip install swarmcns`, CLI: `cns` / `swarmcns`)는 이미 비용을 지불해 사용 중인 AI 에이전트와 코딩 도구를 채팅, IDE, 기기, 팀 너머로 순수 Git 파일 안에서 연결합니다. 소프트웨어 엔지니어링, 과학 연구, 비즈니스 운영, CRM, 지식 관리 전반에 활용할 수 있습니다. 모델과 IDE가 **두뇌**라면, SwarmCNS는 이를 잇는 **중앙 신경계**로서 클라우드 서버, 데이터베이스, 필수 API 키 없이도 공유 **기억**, 실시간 **조율**, `$0` **안전 가드레일**, 선택형 **Autopilot 오케스트레이션**을 제공합니다.
 
-[빠른 시작](QUICKSTART.ko.md) · [설치 및 플러그인](../../docs/INSTALLATION.md) · [CLI 레퍼런스](../../docs/CLI_REFERENCE.md) · [대시보드 투어](../../docs/DASHBOARD_TOUR.md) · [플랫폼 아키텍처 맵](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [비교 매트릭스](../../docs/COMPARISON_MATRIX.md) · [핸드북 (49개 가이드)](../../docs/handbooks/README.md) · [FAQ (116 문답)](../../docs/FAQ.md) · [보안 모델](../../SECURITY.md) · [검증 기록](../../docs/VERIFICATION.md)
+[빠른 시작](QUICKSTART.ko.md) · [설치 및 플러그인](../../docs/INSTALLATION.md) · [CLI 레퍼런스](../../docs/CLI_REFERENCE.md) · [대시보드 투어](../../docs/DASHBOARD_TOUR.md) · [플랫폼 아키텍처 맵](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [비교 매트릭스](../../docs/COMPARISON_MATRIX.md) · [핸드북 (50개 가이드)](../../docs/handbooks/README.md) · [FAQ (116 문답)](../../docs/FAQ.md) · [보안 모델](../../SECURITY.md) · [검증 기록](../../docs/VERIFICATION.md)
 
 **X 팔로우:** **[@swarmcns](https://x.com/swarmcns)** · **[@novaspivack](https://x.com/novaspivack)** | **Star·등록·구독:** **[GitHub Star](https://github.com/swarmcns/swarmcns)** · **[updates.swarmcns.ai](https://updates.swarmcns.ai)** ([공지 Atom](https://updates.swarmcns.ai/feed.atom) · [릴리스 Atom](https://github.com/swarmcns/swarmcns/releases.atom) · [Discussions](https://github.com/swarmcns/swarmcns/discussions))
 
@@ -153,18 +153,20 @@ cns ui
 
 | 역량 | SwarmCNS가 제공하는 것 | 자세히 보기 |
 | :--- | :--- | :--- |
-| **정형 검증 및 스트레스 테스트** | **Lean 4 증명 모듈 87개**(`759` 공개 / `939` 전체 정리, `0 sorry`, `0 axiom`), **TLA+ 동시성 모델 14개**(`28`개 구성), `<1s` 정적 안전 래칫, 내장 `$0` 디지털 트윈 Sim-Lab(`cns sim-lab`), 점유 손실·상태 손상 없는 20~50 에이전트 규모 테스트. | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [정형 검증 핸드북](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
-| **네이티브 MCP 및 ACP 서버** | **`7`개 최소 권한 프로필에 걸친 `88`개 도구**(컴팩트 `20`개 기본값 및 제한된 `14`개 클라우드 워커 프로필 추가)를 제공하는 제로 의존성 `stdio` 및 로컬 HTTP MCP 서버, `16`개 IDE/클라이언트 프리셋, 에이전트 프레임워크 레시피, 네이티브 `cns acp serve`. | [비서실장 MCP 핸드북](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [MCP 프로필](../../docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
+| **정형 검증 및 스트레스 테스트** | **Lean 4 증명 모듈 89개**(`773` 공개 / `953` 전체 정리, `0 sorry`, `0 axiom`), **TLA+ 동시성 모델 14개**(`28`개 구성), `<1s` 정적 안전 래칫, 내장 `$0` 디지털 트윈 Sim-Lab(`cns sim-lab`), 점유 손실·상태 손상 없는 20~50 에이전트 규모 테스트. | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [정형 검증 핸드북](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
+| **네이티브 MCP 및 ACP 서버** | **`7`개 최소 권한 프로필에 걸친 `90`개 도구**(컴팩트 `20`개 기본값 및 제한된 `14`개 클라우드 워커 프로필 추가)를 제공하는 제로 의존성 `stdio` 및 로컬 HTTP MCP 서버, `16`개 IDE/클라이언트 프리셋, 에이전트 프레임워크 레시피, 네이티브 `cns acp serve`. | [비서실장 MCP 핸드북](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [MCP 프로필](../../docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
 | **공식 IDE 플러그인 및 안전 업그레이드** | **10개 IDE 생태계**에 충돌 없이 설치, 네이티브 `/cns*` 슬래시 명령어, 온디맨드 스킬(상시 컨텍스트 팽창 `0`), `<5s` 비파괴 `--upgrade`. | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE 플러그인 핸드북](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **로컬 GraphRAG 리콜 및 고속 검색** | 공개·비공개 워크스페이스 간 엄격한 프라이버시 파티셔닝을 갖춘 로컬 `0o600` SQLite FTS5 + 2-홉 그래프 리콜(`cns recall`) 및 즉시 카드 검색(`cns find`). | [지식 팩토리 핸드북](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [리콜 핸드북](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
-| **조합형 모듈, 블루프린트 및 스토리지 백엔드** | 제로 의존성 코어(`PyYAML` + Python 표준 라이브러리), 플러그형 Git/SQLite/플러그인 스토리지 백엔드, `8`개 선택형 도메인 모듈(Autopilot, Theory, Lean 4, Experiments, Releases, CRM/Ops, GitHub, Trackers), 재사용 YAML 블루프린트 및 **49개 운영 핸드북**. | [플랫폼 아키텍처 맵](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [49개 핸드북](../../docs/handbooks/README.md) |
+| **조합형 모듈, 블루프린트 및 스토리지 백엔드** | 제로 의존성 코어(`PyYAML` + Python 표준 라이브러리), 플러그형 Git/SQLite/플러그인 스토리지 백엔드, `8`개 선택형 도메인 모듈(Autopilot, Theory, Lean 4, Experiments, Releases, CRM/Ops, GitHub, Trackers), 재사용 YAML 블루프린트 및 **50개 운영 핸드북**. | [플랫폼 아키텍처 맵](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [50개 핸드북](../../docs/handbooks/README.md) |
 
 ---
 
-## `v2.8.1` 새로운 기능
+## `v2.9.0` 새로운 기능
 
-- **고속 HiDPI Canvas 헵 기억 그래프 & 에픽 매크로 보기:** **그래프 → 헵 기억 그래프**가 매끄러운 HiDPI 2D Canvas로 전환되어 뚜렷하게 구분되는 3가지 렌즈(**의미 + 교차 에픽**, **실시간만** 토글이 포함된 **핫 경로**, **전체 + 코드 중복**), 조절 가능한 **연결선 한도**(`250–전체`), 5개 관계 필터 알약, 곡선 교차 레인 및 탐색 경로가 있는 **에픽 매크로 보기**, 명확한 에픽/카드 라벨, 14개 언어 키보드 탐색을 제공합니다([대시보드 투어](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#281--2026-12-25`](../../CHANGELOG.md#281--2026-12-25)).
-- **실시간 vs 백필 인사이트 & 조용해진 레거시 진단:** 3개의 새 사이드바 패널이 **핵심 결정 및 명세**, **에픽 간 코드 핫스팟**, **실시간 에이전트 회상 vs 백필**을 표시하며 뷰어 격리 `ETag`/`304` 캐시와 이전 DB 읽기 전용 호환을 지원합니다. 완료된 기존 원장 이전 에픽은 `cns doctor`에서 조용한 `INFO`로 표시되어 불필요한 정리 카드를 만들지 않습니다([대시보드 투어](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#281--2026-12-25`](../../CHANGELOG.md#281--2026-12-25)).
+- **워크트리 레이스 모드, 병합 감사 & Herdr 생태계 팩:** 불변 포크 커밋에서 겹치지 않는 로컬호스트 포트 범위, 읽기 전용 검증 체크아웃, 자동 `refs/cns-backups/*` 스냅샷과 함께 병렬 후보 워크트리를 실행하고 영수증 순위 비교 및 원자적 CAS 병합을 수행하세요. 오프라인 `cns merge-audit`, 경량 `Apache-2.0` Herdr 플러그인, 프라이버시 필터 `herdr-dagr` JSON 내보내기도 지원합니다([워크트리 레이스 및 Herdr 핸드북](../../docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md) · [`CHANGELOG.md#290--2026-12-25`](../../CHANGELOG.md#290--2026-12-25)).
+- **500ms 미만 점진적 대시보드, 레이스 UI & 헵 캔버스 개선:** 라이브 `cns ui`는 경량 앱 셸과 불변 에셋 캐시, 컴팩트 개요 부트스트랩, 탭별 로딩 스켈레톤을 갖춘 백그라운드 하이드레이션, 고속 FinOps 귀속, 14개 언어 **워크트리 레이스 및 포트** 섹션, 시스템/다크/라이트 `light-dark()` 색상 해석, 매크로 제어, 팝업형 **범례**를 제공합니다([대시보드 투어](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#290--2026-12-25`](../../CHANGELOG.md#290--2026-12-25)).
+
+- **고속 HiDPI Canvas 헵 기억 그래프 & `DOC-05` 정돈(`v2.8.1`):** **그래프 → 헵 기억 그래프**가 고속 HiDPI 2D Canvas, 구분된 렌즈, 연결선 한도, 5개 관계 필터, 에픽 매크로 보기, 3개 인사이트 패널 및 완료된 이전 에픽의 조용한 `INFO` 알림을 제공합니다([대시보드 투어](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#281--2026-12-25`](../../CHANGELOG.md#281--2026-12-25)).
 
 - **Thin-Repo 기본값, 자동 `refs/cns/*` 동기화 & 제로-diff `cns join`(`v2.8.0`):** `cns init`은 4개의 선언적 파일(`<80`줄, 벤더링 Python 제로, `--vendor` 선택)만 생성하며 포크 읽기 전용 폴백과 동의 우선 `cns join`·`cns board tail`을 제공합니다([Thin-Repo 및 스웜 합류 핸드북](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](../../CHANGELOG.md#280--2026-12-25)).
 
@@ -247,7 +249,7 @@ cns upstream status
 
 SwarmCNS는 Cursor, Claude Code, Codex, Antigravity를 넘나들며 약 **1,500만 줄의 에이전트 코드**를 작성한 경험에서 탄생했으며, 이후 SwarmCNS 자체를 사용해 자사 코드베이스의 멀티 IDE 메타스웜을 조율하며 성장했습니다. **Nova Spivack**이 제작·유지보수하고 있으며 다음 도구들이 협업해 구축했습니다:
 
-1. **Antigravity** — SwarmCNS `v0.1`부터 `v2.8.1`까지 주 빌더이자 멀티 에이전트 메타스웜 오케스트레이터로서 Git 네이티브 핵심 CLI, MCP 서버, 로컬 대시보드, 선택 모듈, 정형 검증 스위트를 주도.
+1. **Antigravity** — SwarmCNS `v0.1`부터 `v2.9.0`까지 주 빌더이자 멀티 에이전트 메타스웜 오케스트레이터로서 Git 네이티브 핵심 CLI, MCP 서버, 로컬 대시보드, 선택 모듈, 정형 검증 스위트를 주도.
 2. **Claude Code** — 크로스 IDE 공동 개발, 선택형 Theory & Reasoning 모듈 기여, 멀티 세션 테스트.
 3. **Codex** — 크로스 IDE 조율 테스트, CLI 개선, 코드 리뷰.
 4. **Grok Build (구 Cursor)** — 크로스 IDE 조율 테스트, 워크스페이스 통합, UI 개선.

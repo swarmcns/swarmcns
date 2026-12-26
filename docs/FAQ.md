@@ -1578,7 +1578,7 @@ cns doctor --fix
 To minimize LLM context-window overhead while keeping full Chief of Staff capabilities available on demand, SwarmCNS now exposes **6 MCP profiles** (`core`, `readonly`, `owner_readonly`, `inbox_only`, `cos`, `full`):
 
 - **Compact `core` Default (20 Tools):** Running the MCP server without `--profile` loads the 20 highest-signal tools (`CORE_PROFILE_TOOLS` in `framework/cns_mcp.py`: `8` read, `2` intake [`cns_intake_add`, `cns_intake_resolve`], `8` CoS write [`cns_card_status`, `cns_card_archive`], `2` claim/release), cutting schema token footprint dramatically for everyday agent sessions.
-- **Full Profile Selection:** Switch to the Chief of Staff surface (`85` tools), unrestricted `full` (`87` tools), blind/creator-scoped `inbox_only` (`2` tools), or read-only modes (`44` tools) when needed:
+- **Full Profile Selection:** Switch to the Chief of Staff surface (`88` tools), unrestricted `full` (`90` tools), scoped `cloud_worker` (`14` tools), blind/creator-scoped `inbox_only` (`2` tools), or read-only modes (`47` tools) when needed:
 
 ```bash
 cns-mcp

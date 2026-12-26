@@ -290,7 +290,7 @@ def test_cloud_worker_http_limits_and_allowlist(tmp_path: Path) -> None:
     assert names == cns_mcp.CLOUD_WORKER_PROFILE_TOOLS
     assert len(names) == 14
     assert len(cns_mcp.CORE_PROFILE_TOOLS) == 20
-    assert len(cns_mcp.TOOL_REGISTRY) == 88
+    assert len(cns_mcp.TOOL_REGISTRY) == 90
     assert names.isdisjoint(cns_mcp.HUMAN_ONLY_ESCAPE_TOOLS)
     assert names.isdisjoint({"cns_claim", "cns_release", "cns_card_status", "cns_checkpoint", "cns_new_card", "cns_bug"})
 

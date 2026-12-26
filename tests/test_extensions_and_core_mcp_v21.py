@@ -431,7 +431,7 @@ def test_core_profile_default_exposure_gate_and_legacy_parity(tmp_path: Path) ->
         repo, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
     )
     assert http_resp is not None
-    assert len(http_resp["result"]["tools"]) == 45
+    assert len(http_resp["result"]["tools"]) == 47
 
     # core exposes exactly CORE_PROFILE_TOOLS (<= 20)
     listed = bare_srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
@@ -489,11 +489,11 @@ def test_core_profile_default_exposure_gate_and_legacy_parity(tmp_path: Path) ->
         for prof in ("readonly", "owner_readonly", "inbox_only", "cos", "full")
     }
     assert legacy_counts == {
-        "readonly": 45,
-        "owner_readonly": 45,
+        "readonly": 47,
+        "owner_readonly": 47,
         "inbox_only": 2,
-        "cos": 86,
-        "full": 88,
+        "cos": 88,
+        "full": 90,
     }
 
 

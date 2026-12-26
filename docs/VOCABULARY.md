@@ -75,6 +75,8 @@ SwarmCNS includes built-in **execution stages** (which appear in `epic.py ready`
 | **CRM / Follow-Up Card** | `CRM` | No *(queried by `epic.py ledger`)* | People, partners, customers, investors, vendors, or scheduled follow-ups using `contact`, `org`, `pipeline_stage`, `last_touch`, and `next_due`. |
 | **Watchlist Card** | `WCH` *(or Markdown table)* | No *(standing ledger)* | External companies, competitors, tools, libraries, standards, or upstream repos you want to track and revisit. |
 | **Paper / Artifact Card** | `PAP` | No *(standing ledger)* | Manuscripts, publications, or formally bound external artifacts. |
+| **Worktree Race** | `cns worktree race` | No *(isolated parallel slots)* | Best-of-N competing linked worktrees forked from one immutable commit, with disjoint localhost port ranges, receipt-ranked comparison, and atomic CAS landing preserving all loser branches. |
+| **Outside-Conflict Audit** | `cns merge-audit` | No *(read-only Git check)* | Offline verification using `git merge-tree --write-tree` to flag manual edits made inside a merge commit outside automatic conflict regions. |
 
 ### Unlimited Custom Archetypes
 

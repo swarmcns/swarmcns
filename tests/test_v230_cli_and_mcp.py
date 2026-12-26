@@ -718,16 +718,16 @@ def test_mcp_v230_tools_profiles_overview_privacy_and_human_walls(tmp_path: Path
 
     # 1. Registry counts: CORE stays strictly at 20, total 87 -> 88
     assert len(cns_mcp.CORE_PROFILE_TOOLS) == 20
-    assert len(cns_mcp.TOOL_REGISTRY) == 88
+    assert len(cns_mcp.TOOL_REGISTRY) == 90
 
     expected_counts = {
-        "readonly": 45,
-        "owner_readonly": 45,
+        "readonly": 47,
+        "owner_readonly": 47,
         "inbox_only": 2,
         "cloud_worker": 14,
         "core": 20,
-        "cos": 86,
-        "full": 88,
+        "cos": 88,
+        "full": 90,
     }
     listed_by_profile: dict[str, set[str]] = {}
     for prof, expected in expected_counts.items():

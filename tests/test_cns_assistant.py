@@ -26,7 +26,7 @@ def _git(repo: Path, *args: str) -> None:
 
 def test_assistant_knowledge_contains_v130_surfaces() -> None:
     """CNS_ASSISTANT_KNOWLEDGE.md stays synchronized with CNS_VERSION and v2.3.3 capabilities."""
-    assert CNS_VERSION == "2.8.1"
+    assert CNS_VERSION == "2.9.0"
     knowledge = (FRAMEWORK / "CNS_ASSISTANT_KNOWLEDGE.md").read_text(encoding="utf-8")
     for needle in (
         f"**SwarmCNS Version:** `{CNS_VERSION}`",
@@ -46,7 +46,7 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "epic.py intake",
         "ForkedSessionError",
         "reclaim.retry_loop_threshold",
-        "87 Lean 4 modules with `759` public theorems",
+        "89 Lean 4 modules with `773` public theorems",
         "RefSyncPrivacyGateMatrix.lean",
         "JoinConsentGateMatrix.lean",
         "framework/cns_join.py",
@@ -89,7 +89,7 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "cns_followon_resolve",
         "cns_strategy_digest",
         "cns_next_batch",
-        "45/45/2/14/20/86/88",
+        "47/47/2/14/20/88/90",
         "cns_upstream_status",
         "framework/cns_upstream.py",
         "UpstreamDriftGateMatrix.lean",
@@ -350,9 +350,9 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "sentry",
         "epic.py promote",
         "DOC-01`..`DOC-24",
-        "`45` readonly / `45` owner_readonly / `2` inbox_only / `14` cloud_worker / `20` core / `86` cos / `88` full",
-        "87 Lean 4",
-        "759",
+        "`47` readonly / `47` owner_readonly / `2` inbox_only / `14` cloud_worker / `20` core / `88` cos / `90` full",
+        "89 Lean 4",
+        "773",
         "14 TLA+",
         "cns_resolve_source_id",
         "dashboard_snapshot_cache.json",
@@ -383,7 +383,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "epic.py sync",
         "ForkedSessionError",
         "reclaim.retry_loop_threshold",
-        "49 operational handbooks",
+        "50 operational handbooks",
         "eos guard",
         "DestructiveGuardGateMatrix.lean",
         "BACKGROUND_SERVICES_AND_AUTOSTART_HANDBOOK.md",
@@ -633,7 +633,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "How do the core MCP profile, cns-mcp, and cns_extensions SPI work?",
         writable=False,
     )
-    for tok in ("CORE_PROFILE_TOOLS", "20", "45/45/2/14/20/86/88", "cns_card_status", "cns_extensions", "HUMAN_ONLY_ESCAPE_TOOLS"):
+    for tok in ("CORE_PROFILE_TOOLS", "20", "47/47/2/14/20/88/90", "cns_card_status", "cns_extensions", "HUMAN_ONLY_ESCAPE_TOOLS"):
         assert tok.lower() in res_core_ext["reply"].lower(), f"Missing {tok!r}: {res_core_ext['reply']}"
 
     res_housekeep = cns_control.handle_chat_message(
@@ -648,7 +648,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "576",
         "cns_housekeep_plan",
         "cns_housekeep_run",
-        "45/45/2/14/20/86/88",
+        "47/47/2/14/20/88/90",
     ):
         assert tok.lower() in res_housekeep["reply"].lower(), f"Missing {tok!r}: {res_housekeep['reply']}"
 
@@ -721,8 +721,8 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "validate_owned_adapters()",
         "UpstreamDriftGateMatrix.lean",
         "cns_upstream_status",
-        "45/45/2/14/20/86/88",
-        "49 operational handbooks",
+        "47/47/2/14/20/88/90",
+        "50 operational handbooks",
     ):
         assert tok.lower() in res_upstream["reply"].lower(), f"Missing {tok!r}: {res_upstream['reply']}"
 
@@ -741,12 +741,12 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "ViewerContext",
         "RecallShardProvider",
         "cns_resolve_source_id",
-        "45/45/2/14/20/86/88",
+        "47/47/2/14/20/88/90",
         "0=PASS | 1=FAIL | 2=ERROR | 3=INCOMPLETE",
         "blocked_no_cleared_verifier",
         "RedactedEscalation",
-        "87",
-        "759",
+        "89",
+        "773",
         "CnsMultiMountLeaseFencing.tla",
         "STORAGE_SUBSTRATE_SPI_HANDBOOK.md",
         "non_git_mount",
@@ -767,7 +767,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "cloud_setup.sh",
         "cloud_worker",
         "cns_cloud_brief",
-        "45/45/2/14/20/86/88",
+        "47/47/2/14/20/88/90",
         "DOC-24",
         "CloudWorkerTokenGateMatrix.lean",
         "CloudDispatchGateMatrix.lean",

@@ -535,6 +535,10 @@
     worktreesRepo: null,
     worktreesGcResult: null,
     worktreesGcConfirmOpen: false,
+    worktreeRacesData: null,
+    worktreeRacesLoading: false,
+    worktreeRacesError: "",
+    worktreeRacesRepo: null,
     finopsData: null,
     finopsLoading: false,
     finopsIngesting: false,
@@ -2939,6 +2943,8 @@
     const targetEpic = (result && result.epic_id) || epicIdFallback;
     state.worktreesRepo = null;
     state.worktreesError = "";
+    state.worktreeRacesRepo = null;
+    state.worktreeRacesError = "";
     state.finopsRepo = null;
     state.finopsError = "";
     state.wakeTriggersRepo = null;
@@ -6665,6 +6671,9 @@
     state.worktreesRepo = null;
     state.worktreesError = "";
     state.worktreesGcResult = null;
+    state.worktreeRacesData = null;
+    state.worktreeRacesRepo = null;
+    state.worktreeRacesError = "";
     state.finopsData = null;
     state.finopsRepo = null;
     state.finopsError = "";
@@ -30702,6 +30711,8 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         if (force || prevHash !== nextHash || prevBoardHash !== nextBoardHash) {
           state.worktreesRepo = null;
           state.worktreesError = "";
+          state.worktreeRacesRepo = null;
+          state.worktreeRacesError = "";
           state.finopsRepo = null;
           state.finopsError = "";
           state.autopilotRepo = null;
@@ -31370,6 +31381,162 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     }
   }
 
+  async function fetchWorktreeRacesData(force) {
+    if (!RUNTIME.worktrees_races_api) return null;
+    const activeRepo = getActiveRepoId();
+    if (!force && state.worktreeRacesData && state.worktreeRacesRepo === activeRepo) {
+      return state.worktreeRacesData;
+    }
+    if (state.worktreeRacesLoading) return null;
+    state.worktreeRacesLoading = true;
+    state.worktreeRacesError = "";
+    try {
+      const { res, data, fromCache } = await fetchJsonWithEtag(RUNTIME.worktrees_races_api, { bypassCache: Boolean(force) });
+      if ((!res.ok && !fromCache) || !data || data.ok === false) {
+        state.worktreeRacesError = (data && data.message) || t("worktree_races.load_failed");
+        return null;
+      }
+      state.worktreeRacesData = data;
+      state.worktreeRacesRepo = activeRepo;
+      return data;
+    } catch (_err) {
+      state.worktreeRacesError = t("worktree_races.load_failed");
+      return null;
+    } finally {
+      state.worktreeRacesLoading = false;
+      const oHost = _HAS_DOCUMENT ? document.getElementById("overviewWorktreeHost") : null;
+      if (oHost && state.tab === "overview") mountWorktreeHealthSection(oHost, { defaultOpen: false, skipFetch: true });
+      const bHost = _HAS_DOCUMENT ? document.getElementById("boardWorktreeHost") : null;
+      if (bHost && state.tab === "board") mountWorktreeHealthSection(bHost, { defaultOpen: true, skipFetch: true });
+    }
+  }
+
+  function _formatRaceStatusInfo(status) {
+    const s = String(status || "active").toLowerCase();
+    if (s === "landed") return { label: t("worktree_races.status_landed"), cls: "pill-ok" };
+    if (s === "aborted") return { label: t("worktree_races.status_aborted"), cls: "pill-held" };
+    return { label: t("worktree_races.status_active"), cls: "pill-ready" };
+  }
+
+  function _formatRaceVerifyInfo(verifyState) {
+    const v = String(verifyState || "not_run").toLowerCase();
+    if (v === "verified") return { label: t("worktree_races.verify_verified"), cls: "pill-ok" };
+    if (v === "stale") return { label: t("worktree_races.verify_stale"), cls: "pill-held" };
+    if (v === "failed") return { label: t("worktree_races.verify_failed"), cls: "pill-danger" };
+    return { label: t("worktree_races.verify_not_run"), cls: "pill-mono" };
+  }
+
+  function renderWorktreeRacesSectionDom(racesData, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const section = _makeSafeEl("div", "wt-races-section");
+    section.id = "worktreeRacesSection";
+    const head = _makeSafeEl("div", "wt-races-head");
+    head.appendChild(_makeSafeEl("span", "wt-races-title", `🏁 ${t("worktree_races.title")}`));
+
+    const chips = _makeSafeEl("div", "wt-summary-chips");
+    const rSum = (racesData && racesData.summary) || {};
+    if (racesData && racesData.summary) {
+      if (Number(rSum.active || 0) > 0) {
+        chips.appendChild(_makeSafeEl("span", "pill pill-ready", t("worktree_races.summary_active", { count: Number(rSum.active) })));
+      }
+      if (Number(rSum.landed || 0) > 0) {
+        chips.appendChild(_makeSafeEl("span", "pill pill-ok", t("worktree_races.summary_landed", { count: Number(rSum.landed) })));
+      }
+      if (Number(rSum.aborted || 0) > 0) {
+        chips.appendChild(_makeSafeEl("span", "pill pill-held", t("worktree_races.summary_aborted", { count: Number(rSum.aborted) })));
+      }
+    } else if (options.loading) {
+      chips.appendChild(_makeSafeEl("span", "pill", t("worktree_races.loading")));
+    }
+    head.appendChild(chips);
+    section.appendChild(head);
+
+    if (options.loading && !racesData) {
+      section.appendChild(_makeSafeEl("div", "replay-preview-loading", t("worktree_races.loading")));
+      return section;
+    }
+    if (options.error && !racesData) {
+      section.appendChild(_makeSafeEl("div", "dirty-diff-banner is-danger", String(options.error)));
+      return section;
+    }
+    const races = (racesData && Array.isArray(racesData.races)) ? racesData.races : [];
+    if (!races.length) {
+      section.appendChild(_makeSafeEl("div", "empty-state", t("worktree_races.empty")));
+      return section;
+    }
+
+    const wrap = _makeSafeEl("div", "board-table-wrap");
+    const table = _makeSafeEl("table", "data-table");
+    const thead = document.createElement("thead");
+    const hr = document.createElement("tr");
+    [
+      t("worktree_races.col_race"),
+      t("worktree_races.col_card"),
+      t("worktree_races.col_status"),
+      t("worktree_races.col_fork"),
+      t("worktree_races.col_slots"),
+    ].forEach((lbl) => hr.appendChild(_makeSafeEl("th", "", lbl)));
+    thead.appendChild(hr);
+    table.appendChild(thead);
+
+    const tbody = document.createElement("tbody");
+    races.forEach((race) => {
+      const tr = document.createElement("tr");
+
+      const tdId = document.createElement("td");
+      const idCode = _makeSafeEl("code", "wt-sha-code", String(race.race_id || ""));
+      idCode.setAttribute("dir", "ltr");
+      tdId.appendChild(idCode);
+      tr.appendChild(tdId);
+
+      const tdCard = document.createElement("td");
+      const cardLabel = race.epic && race.card_id ? `${race.epic}/${race.card_id}` : String(race.card_id || "—");
+      const cCode = _makeSafeEl("code", "wt-branch-code", cardLabel);
+      cCode.setAttribute("dir", "ltr");
+      tdCard.appendChild(cCode);
+      tr.appendChild(tdCard);
+
+      const tdStatus = document.createElement("td");
+      const sInfo = _formatRaceStatusInfo(race.status);
+      tdStatus.appendChild(_makeSafeEl("span", `pill ${sInfo.cls}`, sInfo.label));
+      tr.appendChild(tdStatus);
+
+      const tdFork = document.createElement("td");
+      const forkTxt = `${String(race.base_ref || "HEAD")} @ ${String(race.fork_short || String(race.fork_sha || "").slice(0, 7))}`;
+      const fCode = _makeSafeEl("code", "wt-branch-code", forkTxt);
+      fCode.setAttribute("dir", "ltr");
+      tdFork.appendChild(fCode);
+      tr.appendChild(tdFork);
+
+      const tdSlots = document.createElement("td");
+      const slotList = _makeSafeEl("div", "wt-race-slot-list");
+      (Array.isArray(race.slots) ? race.slots : []).forEach((slot) => {
+        const chip = _makeSafeEl("span", "wt-race-slot-chip");
+        const slotLbl = `#${slot.slot}${slot.label ? ` ${slot.label}` : ""}`;
+        chip.appendChild(_makeSafeEl("span", "", slotLbl));
+        if (slot.port_base != null && slot.port_end != null) {
+          const pEl = _makeSafeEl("span", "wt-race-port", `${slot.port_base}-${slot.port_end}`);
+          pEl.setAttribute("dir", "ltr");
+          chip.appendChild(pEl);
+        }
+        if (slot.read_only) {
+          chip.appendChild(_makeSafeEl("span", "pill pill-mono", t("worktree_races.read_only_badge")));
+        }
+        const vInfo = _formatRaceVerifyInfo(slot.verify_state);
+        chip.appendChild(_makeSafeEl("span", `pill ${vInfo.cls}`, vInfo.label));
+        slotList.appendChild(chip);
+      });
+      tdSlots.appendChild(slotList);
+      tr.appendChild(tdSlots);
+
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    section.appendChild(wrap);
+    return section;
+  }
+
   function renderWorktreeHealthDom(hostEl, data, opts) {
     if (!hostEl || !_HAS_DOCUMENT) return;
     const options = opts && typeof opts === "object" ? opts : {};
@@ -31587,6 +31754,15 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       bodyEl.appendChild(tableWrap);
     }
 
+    if (RUNTIME.worktrees_races_api || options.racesData) {
+      bodyEl.appendChild(
+        renderWorktreeRacesSectionDom(options.racesData || null, {
+          loading: Boolean(options.racesLoading),
+          error: options.racesError || "",
+        })
+      );
+    }
+
     details.appendChild(bodyEl);
     hostEl.appendChild(details);
   }
@@ -31598,13 +31774,22 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     if (RUNTIME.worktrees_api && !options.skipFetch && state.worktreesRepo !== activeRepo && !state.worktreesLoading && !state.worktreesError) {
       fetchWorktreesData(false);
     }
+    if (RUNTIME.worktrees_races_api && !options.skipFetch && state.worktreeRacesRepo !== activeRepo && !state.worktreeRacesLoading && !state.worktreeRacesError) {
+      fetchWorktreeRacesData(false);
+    }
     renderWorktreeHealthDom(hostEl, state.worktreesData, {
       defaultOpen: Boolean(options.defaultOpen),
       loading: state.worktreesLoading,
       error: state.worktreesError,
+      racesData: state.worktreeRacesData,
+      racesLoading: state.worktreeRacesLoading,
+      racesError: state.worktreeRacesError,
       gcResult: state.worktreesGcResult,
       gcConfirmOpen: state.worktreesGcConfirmOpen,
-      onRefresh: () => fetchWorktreesData(true),
+      onRefresh: () => {
+        fetchWorktreesData(true);
+        if (RUNTIME.worktrees_races_api) fetchWorktreeRacesData(true);
+      },
       onDryRunGc: () => runWorktreesGc(false),
       onRequestConfirmGc: () => {
         state.worktreesGcConfirmOpen = true;

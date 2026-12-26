@@ -1,5 +1,32 @@
 # Changelog
 
+## 2.9.0 — 2026-12-25
+
+### Added
+- **Worktree Race Mode, Disjoint Port Isolation, Read-Only Verifiers & Pre-Discard Backups (`framework/cns_worktree.py`, `framework/cns_worktree_race.py`, `formal/lean/CnsFormal/WorktreeSafetyGateMatrix.lean`, `formal/lean/CnsFormal/WorktreeRaceLandGateMatrix.lean`):**
+  - Added deterministic non-overlapping localhost port allocation (`port_start: 4100`, `port_span: 10`, exported via `CNS_WORKTREE_PORT_BASE` / `CNS_WORKTREE_PORT_SPAN` / `CNS_WORKTREE_PORT_END`), opt-in OS read-only verifier checkouts (`cns worktree spawn --read-only` with automatic unlock on cleanup), and verified `refs/cns-backups/*` recovery snapshots before any dirty worktree removal (`cns worktree backups [--prune --keep-latest N --confirm]`), proved by Lean 4 `#88` (`WorktreeSafetyGateMatrix.lean`, `512` states, `0 sorry`).
+  - Added best-of-N parallel worktree races (`cns worktree race | compare | land | race-abort`) storing `0o600` manifests in gitignored `.cns-local/worktree_races/`. Slots fork from one immutable `fork_sha`, rank deterministically by SHA-256 verification receipt state, commits ahead, cleanliness, and slot order (plus `--diff <a> <b>` pairwise comparison), and land atomically via detached CAS `update-ref` while preserving all loser branches, proved by Lean 4 `#89` (`WorktreeRaceLandGateMatrix.lean` -> `89` Lean 4 modules / `773` public / `953` total theorems, `0 sorry`, `0 axiom`).
+- **Offline `outside_conflict` Merge-Resolution Audit (`framework/cns_merge_audit.py`, `framework/cns_proof.py`):**
+  - Added pure-stdlib `cns merge-audit [target] [--strict] [--json]` and `cns check-pr --audit-merges` powered by `git merge-tree --write-tree --name-only` (requires Git `>= 2.38`, fails closed with `git_version_unsupported` otherwise) to flag edits introduced outside automatic conflict regions.
+- **Thin `Apache-2.0` Herdr Ecosystem Pack & `herdr-dagr` Export (`plugins/herdr-swarmcns/`, `framework/cns_dagr_export.py`, `examples/integrations/herdr-with-swarmcns.md`):**
+  - Added a thin `Apache-2.0` Herdr plugin (`herdr-plugin.toml`, `min_herdr_version = "0.7.4"`, `scripts/install_plugin.py --target herdr`) wrapping standard `cns` actions (`top`, `status`, `race-compare`, `board-tail`, `dashboard`) with zero unstable internal protocol coupling.
+  - Added `PRIV-06`-safe `cns export --format herdr-dagr [--epic E] [--out path] [--include-private]` mapping verification receipt tiers (`verified`, `reported`, `heuristic`, `asserted`) while excluding private streams by default and refusing tracked Git destinations even under `--include-private`.
+- **Read-Only MCP Tools, Viewer-Isolated Races API, 50th Handbook & 14-Locale Parity (`framework/cns_mcp.py`, `framework/cns_site.py`, `framework/site_assets/`, `docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md`):**
+  - Added read-only `cns_worktree_race_status` and `cns_merge_audit` MCP tools (`readonly`, `owner_readonly`, `cos`, `full` -> `90` total tools: `47/47/2/14/20/88/90`, `85` offline / `5` outbound), keeping the compact `core` default profile at **20 tools** unchanged.
+  - Added viewer-isolated `GET /api/worktrees/races` cached by `viewer_clearance_hash` with `ETag`/`304` (cleared on `invalidate_cache()`) and a compact, RTL-safe **Worktree Races & Ports** section inside the Dashboard Worktrees panel.
+  - Completed native translations across all **14 Dashboard locales** (`en`, `es`, `fr`, `de`, `pt`, `ja`, `zh`, `zh-TW`, `ar`, `ko`, `hi`, `it`, `nl`, `he` -> `3,010` keys × `14` locales) for all `hebbian.*`, `progressive.*`, and `worktree_races.*` strings.
+  - Added Handbook `#50` (`docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md`), synced all 14 version manifests, refreshed `framework/CNS_ASSISTANT_KNOWLEDGE.md` and the `$0` local Chat Assistant, and updated all 14 `docs/i18n/` front-door translations.
+
+### Changed
+- **Sub-500ms Progressive Overview-First Dashboard & `O(Events log Cards)` FinOps Performance (`framework/cns_finops.py`, `framework/cns_site.py`, `framework/site_assets/app.js`, `framework/site_assets/index.html`):**
+  - Live `cns ui` now serves a lightweight App Shell (`<100ms` TTFB) with immutable content-hashed `/assets/*` caching, a compact viewer-isolated `/api/overview.json` bootstrap payload (`<400KB`), non-blocking background hydration with localized per-tab loading skeletons, and startup pre-warming. Static `cns site export-public` bundles remain 100% self-contained single-file HTML.
+  - Replaced nested FinOps card-window scans with bisected interval lookups (`O(Events log Cards)`), cached `compute_finops_leaderboard()` and `/api/board` responses by `viewer_clearance_hash`, memoized completed-epic `proof_readiness`, and enabled `allow_stale_when_busy=True` on snapshot polls.
+
+### Fixed
+- **Hebbian Memory Graph Theme Resolution, Macro Controls, Pop-Open Legend & Collision Layout (`framework/site_assets/app.js`, `framework/site_assets/styles.css`):**
+  - Resolved CSS Color 5 `light-dark()` tokens and nested `var(...)` references before Canvas 2D rendering and PNG/SVG export — fixing black Macro super-nodes, low-contrast labels, and stroke-color bleed across System, Dark, and Light themes with live `prefers-color-scheme` redraw.
+  - Wired **Cross-epic only** and **Edge limit** into Macro View with a `Top N of M lanes` chip, aligned Macro KPI labels, added a closed-by-default pop-open mode-aware **Key / Legend** popover, and added deterministic post-force collision separation for Macro super-nodes plus outer halo placement for isolated epics.
+
 ## 2.8.1 — 2026-12-25
 
 ### Changed

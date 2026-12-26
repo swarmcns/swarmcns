@@ -146,6 +146,22 @@ except ImportError:  # pragma: no cover - package-relative fallback
     from . import cns_worktree
 
 try:
+    import cns_worktree_race
+except ImportError:  # pragma: no cover - package-relative fallback
+    try:
+        from . import cns_worktree_race  # type: ignore[no-redef]
+    except ImportError:  # pragma: no cover
+        cns_worktree_race = None  # type: ignore[assignment]
+
+try:
+    import cns_merge_audit
+except ImportError:  # pragma: no cover - package-relative fallback
+    try:
+        from . import cns_merge_audit  # type: ignore[no-redef]
+    except ImportError:  # pragma: no cover
+        cns_merge_audit = None  # type: ignore[assignment]
+
+try:
     from cns_version import CNS_VERSION
 except ImportError:  # pragma: no cover - package-relative fallback
     from .cns_version import CNS_VERSION
@@ -7381,6 +7397,263 @@ def _tool_get_card_dirty_diff(server: "EosMcpServer", args: dict[str, Any]) -> d
     return out
 
 
+def _is_race_private_for_viewer(
+    server: "EosMcpServer",
+    race: dict[str, Any],
+    *,
+    private_epic_names: set[str],
+    private_epic_rels: set[str],
+    sec_ctx: dict[str, Any],
+    eff_viewer: Any,
+    exclude_private_req: bool,
+    profile_allows_private: bool,
+) -> bool:
+    cs = streams_mod._storage_spi()
+    epic_val = str(race.get("epic") or "").strip()
+    card_val = str(race.get("card_id") or "").strip()
+    has_priv = bool(
+        _is_private_path_or_epic_ref(epic_val, private_epic_names, private_epic_rels)
+        or _is_private_path_or_epic_ref(card_val, private_epic_names, private_epic_rels)
+        or _is_private_path_or_epic_ref(str(race.get("base_ref") or ""), private_epic_names, private_epic_rels)
+    )
+    if not has_priv:
+        for slot in race.get("slots") or []:
+            if not isinstance(slot, dict):
+                continue
+            if _is_private_path_or_epic_ref(
+                str(slot.get("worktree_path") or ""), private_epic_names, private_epic_rels
+            ) or _is_private_path_or_epic_ref(
+                str(slot.get("branch") or ""), private_epic_names, private_epic_rels
+            ):
+                has_priv = True
+                break
+    item_scope = cs.SCOPE_LOCAL_PRIVATE if has_priv else cs.SCOPE_PUBLIC
+    if epic_val and not has_priv:
+        try:
+            ep_dir_cand = (Path(server.repo_root) / epic_val).resolve()
+            if not ep_dir_cand.is_dir():
+                ep_dir_cand = (Path(server.repo_root) / "specs" / epic_val).resolve()
+            if ep_dir_cand.is_dir():
+                sidecar_map_r, sidecar_ok_r = _load_sidecar_scope_map(server.repo_root)
+                ep_obj = epic_mod.Epic(ep_dir_cand)
+                ep_p, ep_s = _epic_scope_info(
+                    server.repo_root,
+                    ep_obj,
+                    private_epic_ids=private_epic_names,
+                    private_rel_prefixes=private_epic_rels,
+                    sidecar_map=sidecar_map_r,
+                    sidecar_ok=sidecar_ok_r,
+                )
+                if ep_p or ep_s == cs.SCOPE_LOCAL_PRIVATE:
+                    has_priv = True
+                item_scope = ep_s
+        except Exception:
+            # Fail closed on unreadable epic metadata when classifying race privacy
+            has_priv = True
+            item_scope = cs.SCOPE_LOCAL_PRIVATE
+    gate = evaluate_mcp_resource_gate(
+        profile_allows_private_opt_in=profile_allows_private,
+        is_multi_user=sec_ctx["multi_user"],
+        is_private_stream=has_priv,
+        exclude_private_requested=exclude_private_req,
+        viewer=eff_viewer,
+        item_scope=item_scope,
+    )
+    try:
+        can_see = _viewer_can_see_scope(eff_viewer, item_scope) and (
+            not has_priv or bool(eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE))
+        )
+    except ValueError:
+        can_see = False
+    return gate == "filter_private" or not can_see
+
+
+def _tool_worktree_race_status(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
+    if cns_worktree_race is None:
+        return {"ok": False, "error": "module_unavailable", "message": "cns_worktree_race module is unavailable."}
+    sec_ctx = _security_context(server.repo_root)
+    eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    exclude_private_req = _resolve_exclude_private_req(server, args)
+    profile_allows_private = _profile_allows_scoped_nonpublic(server)
+    private_epic_names, private_epic_rels, _ = _collect_private_epic_scope(server.repo_root)
+
+    race_id = str(args.get("race_id") or "").strip()
+    diff_a = args.get("diff_a")
+    diff_b = args.get("diff_b")
+    diff_slots: tuple[int | str, int | str] | None = None
+    if diff_a is not None and diff_b is not None:
+        diff_slots = (diff_a, diff_b)
+
+    if race_id:
+        if any(c in race_id for c in ("/", "\\", "\x00")) or ".." in race_id:
+            return {"ok": False, "error": "invalid_race_id", "message": "Invalid race_id."}
+        try:
+            race_meta = cns_worktree_race.load_worktree_race(server.repo_root, race_id)
+        except Exception as exc:
+            return {"ok": False, "error": "race_not_found", "message": str(exc)}
+        if _is_race_private_for_viewer(
+            server,
+            race_meta,
+            private_epic_names=private_epic_names,
+            private_epic_rels=private_epic_rels,
+            sec_ctx=sec_ctx,
+            eff_viewer=eff_viewer,
+            exclude_private_req=exclude_private_req,
+            profile_allows_private=profile_allows_private,
+        ):
+            raise cns_privacy.PrivacyPolicyError(
+                f"Access to private worktree race {race_id!r} is blocked under MCP profile={server.profile!r}"
+                + (" in multi_user mode." if sec_ctx["multi_user"] else ".")
+            )
+        try:
+            comp = cns_worktree_race.compare_worktree_race(
+                server.repo_root, race_id, diff_slots=diff_slots
+            )
+        except Exception as exc:
+            return {"ok": False, "error": "compare_failed", "message": str(exc)}
+        return {"ok": True, "mode": "compare", "exclude_private": bool(exclude_private_req), **comp}
+
+    all_races = cns_worktree_race.list_worktree_races(server.repo_root)
+    visible: list[dict[str, Any]] = []
+    filtered_count = 0
+    for race in all_races:
+        if _is_race_private_for_viewer(
+            server,
+            race,
+            private_epic_names=private_epic_names,
+            private_epic_rels=private_epic_rels,
+            sec_ctx=sec_ctx,
+            eff_viewer=eff_viewer,
+            exclude_private_req=exclude_private_req,
+            profile_allows_private=profile_allows_private,
+        ):
+            filtered_count += 1
+            continue
+        visible.append(
+            {
+                "race_id": race.get("race_id"),
+                "epic": race.get("epic"),
+                "card_id": race.get("card_id"),
+                "status": race.get("status"),
+                "base_ref": race.get("base_ref"),
+                "fork_sha": race.get("fork_sha"),
+                "created_at": race.get("created_at"),
+                "slot_count": len(race.get("slots") or []),
+                "slots": [
+                    {
+                        "slot": s.get("slot"),
+                        "label": s.get("label"),
+                        "branch": s.get("branch"),
+                        "port_base": s.get("port_base"),
+                        "port_span": s.get("port_span"),
+                        "port_end": s.get("port_end"),
+                        "read_only": bool(s.get("read_only", False)),
+                        "status": s.get("status"),
+                    }
+                    for s in (race.get("slots") or [])
+                    if isinstance(s, dict)
+                ],
+            }
+        )
+    active_count = sum(1 for r in visible if str(r.get("status") or "").lower() == "active")
+    return {
+        "ok": True,
+        "mode": "list",
+        "exclude_private": bool(exclude_private_req),
+        "total_races": len(visible),
+        "active_races": active_count,
+        "filtered_private_count": filtered_count,
+        "races": visible,
+    }
+
+
+def _redact_merge_audit_entry(
+    entry: dict[str, Any],
+    *,
+    private_epic_names: set[str],
+    private_epic_rels: set[str],
+    filter_priv: bool,
+) -> dict[str, Any]:
+    if not filter_priv:
+        return entry
+    out = dict(entry)
+    for key in ("conflicted_paths", "outside_conflict_paths"):
+        raw_list = out.get(key)
+        if isinstance(raw_list, list):
+            out[key] = [
+                "[private-path]"
+                if _is_private_path_or_epic_ref(str(p), private_epic_names, private_epic_rels)
+                else p
+                for p in raw_list
+            ]
+    if isinstance(out.get("diffstat"), list):
+        clean_ds: list[Any] = []
+        for row in out["diffstat"]:
+            if isinstance(row, dict) and _is_private_path_or_epic_ref(
+                str(row.get("path") or ""), private_epic_names, private_epic_rels
+            ):
+                clean_ds.append({"path": "[private-path]", "redacted": True})
+            else:
+                clean_ds.append(row)
+        out["diffstat"] = clean_ds
+    return out
+
+
+def _tool_merge_audit(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
+    if cns_merge_audit is None:
+        return {"ok": False, "error": "module_unavailable", "message": "cns_merge_audit module is unavailable."}
+    sec_ctx = _security_context(server.repo_root)
+    eff_viewer = _resolve_server_viewer(server, args, multi_user=sec_ctx["multi_user"])
+    exclude_private_req = _resolve_exclude_private_req(server, args)
+    profile_allows_private = _profile_allows_scoped_nonpublic(server)
+    private_epic_names, private_epic_rels, _ = _collect_private_epic_scope(server.repo_root)
+
+    cs = streams_mod._storage_spi()
+    try:
+        can_see_priv = bool(eff_viewer.can_see(cs.SCOPE_LOCAL_PRIVATE))
+    except ValueError:
+        can_see_priv = False
+    filter_priv = bool(exclude_private_req or not profile_allows_private or sec_ctx["multi_user"] or not can_see_priv)
+
+    rev = str(args.get("rev") or "HEAD").strip() or "HEAD"
+    is_range = bool(args.get("is_range", False)) or (".." in rev)
+    max_commits_raw = args.get("max_commits", 100)
+    try:
+        max_commits = max(1, min(int(max_commits_raw), 500))
+    except (TypeError, ValueError):
+        max_commits = 100
+
+    if is_range:
+        raw = cns_merge_audit.audit_merge_range(server.repo_root, rev, max_commits=max_commits)
+        out = dict(raw)
+        if isinstance(out.get("commits"), list):
+            out["commits"] = [
+                _redact_merge_audit_entry(
+                    c,
+                    private_epic_names=private_epic_names,
+                    private_epic_rels=private_epic_rels,
+                    filter_priv=filter_priv,
+                )
+                if isinstance(c, dict)
+                else c
+                for c in out["commits"]
+            ]
+        out["mode"] = "range"
+        out["exclude_private"] = filter_priv
+        return out
+
+    raw = cns_merge_audit.audit_merge_commit(server.repo_root, rev)
+    out = _redact_merge_audit_entry(
+        raw,
+        private_epic_names=private_epic_names,
+        private_epic_rels=private_epic_rels,
+        filter_priv=filter_priv,
+    )
+    out["mode"] = "commit"
+    out["exclude_private"] = filter_priv
+    return out
+
+
 def _tool_check_pr_proof(server: "EosMcpServer", args: dict[str, Any]) -> dict[str, Any]:
     epic_arg = str(args.get("epic") or "").strip() or None
     epic_path: Path | None = None
@@ -13756,6 +14029,46 @@ def _build_tool_registry() -> dict[str, McpToolSpec]:
                 }
             ),
             handler=_tool_worktree_status,
+        ),
+        McpToolSpec(
+            name="cns_worktree_race_status",
+            tier="read",
+            effect_class="read",
+            idempotent_hint=True,
+            open_world_hint=False,
+            description=(
+                "List active and recent worktree races with port ranges and read-only status, "
+                "or compare slots of a specific race anchored to fork_sha (strictly read-only)."
+            ),
+            input_schema=_schema(
+                {
+                    "race_id": {"type": "string", "description": "Optional race ID to compare slot rankings, overlaps, and verification state."},
+                    "diff_a": {"type": ["integer", "string"], "description": "Optional first slot number or label for unified diff (requires race_id)."},
+                    "diff_b": {"type": ["integer", "string"], "description": "Optional second slot number or label for unified diff (requires race_id)."},
+                    "exclude_private": {"type": "boolean", "description": "Exclude private races and slots (enforced true in readonly and multi_user modes)."},
+                }
+            ),
+            handler=_tool_worktree_race_status,
+        ),
+        McpToolSpec(
+            name="cns_merge_audit",
+            tier="read",
+            effect_class="read",
+            idempotent_hint=True,
+            open_world_hint=False,
+            description=(
+                "Audit a merge commit or revision range for edits introduced outside automatic "
+                "merge conflicts using git merge-tree --write-tree (strictly read-only, offline)."
+            ),
+            input_schema=_schema(
+                {
+                    "rev": {"type": "string", "description": "Merge commit ref/SHA or Git revision range like main~5..main (default: HEAD)."},
+                    "is_range": {"type": "boolean", "description": "Force range scanning mode via git rev-list --merges."},
+                    "max_commits": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum merge commits to scan in range mode (default: 100)."},
+                    "exclude_private": {"type": "boolean", "description": "Redact private paths in audit output (enforced true in readonly and multi_user modes)."},
+                }
+            ),
+            handler=_tool_merge_audit,
         ),
         McpToolSpec(
             name="cns_finops_leaderboard",

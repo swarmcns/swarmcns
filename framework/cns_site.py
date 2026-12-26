@@ -69,6 +69,10 @@ try:
 except ImportError:  # pragma: no cover
     cns_worktree = None  # type: ignore[assignment]
 try:
+    import cns_worktree_race
+except ImportError:  # pragma: no cover
+    cns_worktree_race = None  # type: ignore[assignment]
+try:
     import cns_blueprints
 except ImportError:  # pragma: no cover
     cns_blueprints = None  # type: ignore[assignment]
@@ -3032,6 +3036,7 @@ def render_site_html(
         "dirty_diff_api": f"{prefix}/card/dirty-diff" if is_live else None,
         "dirty_diff_triage_api": f"{prefix}/card/dirty-diff/triage" if is_write else None,
         "worktrees_api": f"{prefix}/worktrees" if is_live else None,
+        "worktrees_races_api": f"{prefix}/worktrees/races" if is_live else None,
         "worktrees_gc_api": f"{prefix}/worktrees/gc" if is_write else None,
         "finops_leaderboard_api": f"{prefix}/finops/leaderboard" if is_live else None,
         "finops_ingest_api": f"{prefix}/finops/ingest" if is_write else None,
@@ -11683,6 +11688,34 @@ class _RepoContext:
                 self._worktrees_sig_memo[v_hash] = (time.monotonic(), digest)
         return digest
 
+    def _compute_worktree_races_sig(self, *, viewer: Any = None, bypass_memo: bool = False) -> str | None:
+        base_sig = self._compute_worktrees_sig(viewer=viewer, bypass_memo=bypass_memo)
+        if base_sig is None:
+            return None
+        eff_viewer, _ = self._resolve_eff_viewer(viewer)
+        v_hash = str(eff_viewer.viewer_clearance_hash)
+        parts: list[str] = [f"wt:{base_sig}", f"v:{v_hash}"]
+        try:
+            for base_name in (".cns-local", ".eos-local"):
+                rdir = self.repo_root / base_name / "worktree_races"
+                if rdir.is_dir() and not os.path.islink(str(rdir)):
+                    dst = os.lstat(str(rdir))
+                    parts.append(f"rd|{base_name}|{dst.st_mtime_ns}|{dst.st_ino}")
+                    with os.scandir(str(rdir)) as it:
+                        for ent in sorted(it, key=lambda e: e.name):
+                            if not ent.name.endswith(".json"):
+                                continue
+                            try:
+                                est = ent.stat(follow_symlinks=False)
+                                parts.append(f"rf|{base_name}/{ent.name}|{est.st_mtime_ns}|{est.st_size}|{est.st_ino}")
+                            except OSError:
+                                pass
+                else:
+                    parts.append(f"rm|{base_name}")
+            return hashlib.sha256("\n".join(parts).encode("utf-8", errors="replace")).hexdigest()[:32]
+        except Exception:  # noqa: BLE001
+            return None
+
     def _compute_rules_check_sig(self, *, bypass_memo: bool = False) -> str | None:
         memo_ttl = (
             0.0
@@ -14067,6 +14100,146 @@ def create_live_server(
             "writable": target_ctx.writable,
         }
 
+    def _collect_worktree_races_payload(
+        target_ctx: _LiveRepoContext,
+        *,
+        race_id: str | None = None,
+        exclude_private: bool = False,
+        viewer: Any = None,
+    ) -> dict[str, Any]:
+        if cns_worktree_race is None:
+            return {
+                "ok": True,
+                "races": [],
+                "summary": {
+                    "total": 0,
+                    "active": 0,
+                    "landed": 0,
+                    "aborted": 0,
+                    "total_slots": 0,
+                    "verified_slots": 0,
+                },
+                "module_available": False,
+            }
+
+        def _is_race_forbidden(r_obj: dict[str, Any]) -> bool:
+            ep_val = str(r_obj.get("epic") or "").strip()
+            cid_val = str(r_obj.get("card_id") or "").strip()
+            if (ep_val or cid_val) and _card_access_forbidden_reason(
+                target_ctx, ep_val, cid_val, exclude_private=exclude_private, viewer=viewer
+            ):
+                return True
+            if exclude_private and ep_val:
+                try:
+                    pol = cns_privacy.load_repo_privacy_policy(target_ctx.repo_root)
+                    for pat in (pol.get("private_paths") or []):
+                        p_str = str(pat).strip().strip("/")
+                        if p_str and (ep_val == p_str or ep_val.startswith(p_str + "/")):
+                            return True
+                except Exception:
+                    pass
+            return False
+
+        raw_races = cns_worktree_race.list_worktree_races(target_ctx.repo_root)
+        if race_id:
+            raw_races = [r for r in raw_races if str(r.get("race_id") or "") == race_id]
+
+        out_races: list[dict[str, Any]] = []
+        active_cnt = 0
+        landed_cnt = 0
+        aborted_cnt = 0
+        total_slots = 0
+        verified_slots = 0
+        compared_active = 0
+
+        for race in raw_races:
+            if not isinstance(race, dict) or _is_race_forbidden(race):
+                continue
+            rid = str(race.get("race_id") or "")
+            status = str(race.get("status") or "active").lower()
+            if status == "active":
+                active_cnt += 1
+            elif status == "landed":
+                landed_cnt += 1
+            elif status == "aborted":
+                aborted_cnt += 1
+
+            compare_map: dict[int, dict[str, Any]] = {}
+            if (status == "active" and compared_active < 5) or (race_id and rid == race_id):
+                try:
+                    comp = cns_worktree_race.compare_worktree_race(target_ctx.repo_root, rid)
+                    for cs_row in comp.get("slots") or []:
+                        if isinstance(cs_row, dict):
+                            compare_map[int(cs_row.get("slot") or 0)] = cs_row
+                    if status == "active":
+                        compared_active += 1
+                except Exception:
+                    pass
+
+            slots_out: list[dict[str, Any]] = []
+            for s in race.get("slots") or []:
+                if not isinstance(s, dict):
+                    continue
+                s_num = int(s.get("slot") or 0)
+                c_row = compare_map.get(s_num) or {}
+                v_state = str(c_row.get("verify_state") or "not_run")
+                if v_state == "verified":
+                    verified_slots += 1
+                total_slots += 1
+                p_base = s.get("port_base")
+                p_span = s.get("port_span")
+                p_end = s.get("port_end")
+                if p_end is None and p_base is not None and p_span is not None:
+                    try:
+                        p_end = int(p_base) + int(p_span) - 1
+                    except (TypeError, ValueError):
+                        p_end = None
+                slots_out.append(
+                    {
+                        "slot": s_num,
+                        "label": s.get("label"),
+                        "branch": s.get("branch"),
+                        "port_base": p_base,
+                        "port_span": p_span,
+                        "port_end": p_end,
+                        "read_only": bool(s.get("read_only", False)),
+                        "status": s.get("status"),
+                        "verify_state": v_state,
+                        "commits_ahead": int(c_row.get("commits_ahead") or 0),
+                        "dirty_count": int(c_row.get("dirty_count") or 0),
+                    }
+                )
+            fork_sha = str(race.get("fork_sha") or "")
+            out_races.append(
+                {
+                    "race_id": rid,
+                    "epic": race.get("epic"),
+                    "card_id": race.get("card_id"),
+                    "status": status,
+                    "base_ref": race.get("base_ref"),
+                    "fork_sha": fork_sha,
+                    "fork_short": fork_sha[:7] if fork_sha else "",
+                    "created_at": race.get("created_at"),
+                    "slot_count": len(slots_out),
+                    "slots": slots_out,
+                }
+            )
+
+        return {
+            "ok": True,
+            "races": out_races,
+            "summary": {
+                "total": len(out_races),
+                "active": active_cnt,
+                "landed": landed_cnt,
+                "aborted": aborted_cnt,
+                "total_slots": total_slots,
+                "verified_slots": verified_slots,
+            },
+            "exclude_private": bool(exclude_private),
+            "module_available": True,
+        }
+
     class _Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # pragma: no cover
             return
@@ -16222,6 +16395,64 @@ def create_live_server(
                     self.headers.get("If-None-Match"),
                     etag,
                     viewer_clearance_hash=str(_req_viewer.viewer_clearance_hash),
+                ):
+                    self._send_304(etag, vary=_SCOPE_VARY_HEADERS)
+                    return
+                self._send(
+                    200,
+                    "application/json; charset=utf-8",
+                    raw_bytes,
+                    head_only=head_only,
+                    etag=etag,
+                    vary=_SCOPE_VARY_HEADERS,
+                )
+                return
+            if route_path == "/api/worktrees/races":
+                req_repo = (qs.get("repo") or [""])[0].strip()
+                target_ctx = ctx
+                if req_repo and not repo_scoped:
+                    found_ctx = repo_registry.get(req_repo)
+                    if found_ctx is None:
+                        self._send_json(404, {"error": "unknown_repo", "repo_id": req_repo}, head_only=head_only)
+                        return
+                    target_ctx = found_ctx
+                resolved = self._resolve_request_viewer_or_400(target_ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                _req_viewer, req_excl = resolved
+                race_id_param = (qs.get("race_id") or [""])[0].strip() or None
+                if race_id_param and (
+                    any(ch in race_id_param for ch in ("/", "\\", "\x00"))
+                    or ".." in race_id_param
+                ):
+                    self._send_json(
+                        400,
+                        {"error": "invalid_race_id", "message": "Invalid race_id parameter."},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
+                viewer_clearance_hash = str(_req_viewer.viewer_clearance_hash)
+                races_sig = target_ctx._compute_worktree_races_sig(viewer=_req_viewer, bypass_memo=force)
+                races_max_age = min(max(target_ctx.cache_ttl_seconds, 0.0), 2.0)
+                raw_bytes, etag = target_ctx.get_or_compute_endpoint_cache(
+                    "worktrees_races",
+                    (race_id_param or "", bool(req_excl)),
+                    viewer_hash=viewer_clearance_hash,
+                    sig=races_sig,
+                    compute_fn=lambda: _collect_worktree_races_payload(
+                        target_ctx,
+                        race_id=race_id_param,
+                        exclude_private=bool(req_excl),
+                        viewer=_req_viewer,
+                    ),
+                    bypass_cache=force,
+                    max_age_seconds=races_max_age,
+                )
+                if _etag_matches(
+                    self.headers.get("If-None-Match"),
+                    etag,
+                    viewer_clearance_hash=viewer_clearance_hash,
                 ):
                     self._send_304(etag, vary=_SCOPE_VARY_HEADERS)
                     return
