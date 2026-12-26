@@ -180,11 +180,12 @@ Unit tests and `--dry-run` checks are **NOT sufficient** to push or tag a releas
 6. **Verify Discussion `#8` Title, Pin Status & Community Catch-Up (`Announcements`):**
    - Confirm `.github/workflows/release.yml` posted the `vX.Y.Z` update (linking `https://github.com/swarmcns/swarmcns/releases/tag/vX.Y.Z` + `Sync Your Fork & Upgrade` block), refreshed the idempotent `<!-- cns-latest-release:start/end -->` summary block, **automatically updated the Discussion `#8` title to include `vX.Y.Z`** (requires repo secret `CNS_DISCUSSION_PAT` with `Discussions: Read and write` on `swarmcns/swarmcns`; never ask the maintainer whether to bump the title), and kept Discussion `#8` pinned (unpinning any superseded release thread).
    - Audit GitHub Discussions and Releases to verify every release since the previous announcement (including intermediate dot releases) is clearly represented, and check for any unanswered community Discussions or Issues.
-7. **Update Community Tracker & Local Maintainer Workstation:**
+7. **Update Community Tracker, Push Post-Release Closeout & Upgrade Local Workstation:**
    - Close every shipped release-gate card, completed epic (`status: complete`), and linked roadmap/strategy/inbox card immediately after tagging/publishing (zero file deletions):
      ```sh
      python3 framework/epic.py gc --shipped --apply
      ```
+   - Commit the `gc --shipped --apply` closeout (`specs/<EPIC_ID>/_cns/EPIC.md` + `STATE.md`, zero other changes) and push standalone `git push origin main` so local `main` and `origin/main` end every release 100% synchronized (`0` straggler commits; pushing `main` does not trigger `release.yml`, which only fires on `v*.*.*` tags).
    - Update shipped items in the community feature-request tracker when applicable.
    - Refresh the local workstation and verify zero drift:
      ```sh
