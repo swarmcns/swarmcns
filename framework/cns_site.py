@@ -1250,6 +1250,493 @@ def _sanitize_proof_readiness_payload(
     return out
 
 
+_PROOF_READINESS_CACHE_LOCK = threading.Lock()
+_PROOF_READINESS_EPIC_CACHE: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
+_PROOF_READINESS_CACHE_MAX_ENTRIES = 1024
+
+
+def clear_proof_readiness_cache(repo_root: Path | str | None = None) -> None:
+    """Clear memoized per-epic proof readiness cache (all repos or one repo prefix)."""
+    with _PROOF_READINESS_CACHE_LOCK:
+        if repo_root is None:
+            _PROOF_READINESS_EPIC_CACHE.clear()
+            return
+        prefix = str(Path(repo_root).expanduser().resolve())
+        stale_keys = [
+            k for k in _PROOF_READINESS_EPIC_CACHE
+            if k[0] == prefix or k[0].startswith(prefix + os.sep)
+        ]
+        for k in stale_keys:
+            _PROOF_READINESS_EPIC_CACHE.pop(k, None)
+
+
+def _epic_proof_mtime_sig(ep_eos_dir: Path) -> str:
+    """Compute a fast ``os.lstat``/``os.scandir`` signature for an epic's proof-readiness inputs."""
+    parts: list[str] = []
+    ep_md = ep_eos_dir / "EPIC.md"
+    try:
+        st = os.lstat(str(ep_md))
+        parts.append(f"EPIC:{st.st_mtime_ns}:{st.st_size}:{st.st_ino}")
+    except OSError:
+        parts.append("EPIC:missing")
+    for sub_name in ("work", "evidence"):
+        sub_dir = ep_eos_dir / sub_name
+        try:
+            dst = os.lstat(str(sub_dir))
+            if not stat.S_ISDIR(dst.st_mode):
+                parts.append(f"{sub_name}:nondir")
+                continue
+            parts.append(f"{sub_name}D:{dst.st_mtime_ns}:{dst.st_ino}")
+            with os.scandir(str(sub_dir)) as it:
+                entries = sorted(it, key=lambda e: e.name)
+            for ent in entries:
+                try:
+                    est = ent.stat(follow_symlinks=False)
+                except OSError:
+                    parts.append(f"{sub_name}E:{ent.name}")
+                    continue
+                if stat.S_ISLNK(est.st_mode):
+                    try:
+                        tgt = os.readlink(ent.path)
+                    except OSError:
+                        tgt = "?"
+                    parts.append(f"{sub_name}L:{ent.name}:{est.st_mtime_ns}:{tgt}")
+                else:
+                    parts.append(f"{sub_name}F:{ent.name}:{est.st_mtime_ns}:{est.st_size}:{est.st_ino}")
+        except OSError:
+            parts.append(f"{sub_name}:missing")
+    return hashlib.sha256("\n".join(parts).encode("utf-8", errors="replace")).hexdigest()[:24]
+
+
+def _compute_proof_readiness_for_single_epic(
+    root: Path,
+    ep: Any,
+    *,
+    epic_mod: Any,
+    proof_cfg: dict[str, Any],
+    sk_cfg_snap: dict[str, Any],
+    privacy_policy: dict[str, Any],
+    configured_streams: list[dict[str, Any]],
+    eff_visible: frozenset[str] | None,
+    viewer: Any,
+    store_reg_snap: Any,
+    cs_snap: Any,
+) -> dict[str, Any]:
+    """Compute proof-readiness slice for a single epic using ``cns_proof`` helpers."""
+    try:
+        cards, _ = epic_mod.load_cards(ep, viewer=viewer)
+    except Exception:  # noqa: BLE001
+        return {
+            "cards": [],
+            "done_cards": 0,
+            "ready_cards": 0,
+            "blocked_cards": 0,
+            "missing_receipts": 0,
+            "stale_or_invalid": 0,
+            "cross_model_cards": 0,
+            "self_audit_cards": 0,
+            "scanned_scopes": (),
+            "locked_scopes": (),
+            "locked_artifact_count": 0,
+        }
+
+    is_ep_priv = cns_proof._is_epic_private(
+        root,
+        ep,
+        policy=privacy_policy,
+        configured_streams=configured_streams,
+    )
+    ep_scope_snap = "local_private" if is_ep_priv else "public"
+    try:
+        ep_md_snap = Path(ep.eos) / "EPIC.md"
+        if ep_md_snap.is_file() and not ep_md_snap.is_symlink():
+            em_snap, _ = cns_privacy._split_card_front_matter(ep_md_snap)
+            if isinstance(em_snap, dict):
+                raw_snap = str(em_snap.get("scope_id") or "").strip()
+                if raw_snap:
+                    ep_scope_snap = raw_snap
+                else:
+                    rv_snap = em_snap.get("visibility")
+                    if rv_snap is True:
+                        ep_scope_snap = "local_private"
+                    elif isinstance(rv_snap, str) and rv_snap.strip():
+                        vs_snap = rv_snap.strip().lower()
+                        if vs_snap == "repo_private":
+                            ep_scope_snap = "repo_private"
+                        elif vs_snap in ("private", "local_private", "internal"):
+                            ep_scope_snap = "local_private"
+                    elif bool(em_snap.get("private", False)):
+                        ep_scope_snap = "local_private"
+        elif store_reg_snap is not None and cs_snap is not None:
+            ep_ref_snap = store_reg_snap.to_ref(ep_md_snap, repo_root=root, for_write=False)
+            ep_store_snap = store_reg_snap.get_provider(ep_ref_snap.mount)
+            ep_stat_snap = ep_store_snap.stat(ep_ref_snap, viewer=cs_snap.ViewerContext.local_cli())
+            ep_stored_sc = getattr(ep_stat_snap, "scope_id", None)
+            if ep_stored_sc:
+                ep_norm_sc = cs_snap.normalize_scope_id(ep_stored_sc)
+                if ep_norm_sc == "local_private":
+                    ep_scope_snap = "local_private"
+                    is_ep_priv = True
+                elif ep_scope_snap == "public" or (
+                    ep_scope_snap == "repo_private" and ep_norm_sc != "repo_private"
+                ):
+                    ep_scope_snap = ep_norm_sc
+    except Exception:  # noqa: BLE001
+        pass
+
+    card_items: list[dict[str, Any]] = []
+    done_cards = 0
+    ready_cards = 0
+    blocked_cards = 0
+    missing_receipts = 0
+    stale_or_invalid = 0
+    self_audit_cards = 0
+    cross_model_cards = 0
+    scanned_scopes: set[str] = set()
+    locked_scopes: set[str] = set()
+    locked_artifact_count = 0
+
+    for cid in sorted(cards.keys()):
+        c = cards[cid]
+        c_rstate_snap = str(getattr(c, "read_state", "readable") or "readable")
+        if c_rstate_snap in ("locked", "redacted"):
+            lk_match_snap = re.search(r"\(scope=([^)]+)\)", str(getattr(c, "error", "") or ""))
+            lk_meta_snap = getattr(c, "meta", None) if isinstance(getattr(c, "meta", None), dict) else {}
+            lk_scope_snap = (
+                lk_match_snap.group(1).strip()
+                if lk_match_snap
+                else str(lk_meta_snap.get("scope_id") or ep_scope_snap).strip() or ep_scope_snap
+            )
+            if eff_visible is None or lk_scope_snap not in eff_visible:
+                locked_scopes.add(lk_scope_snap)
+                locked_artifact_count += 1
+            continue
+        if getattr(c, "error", None):
+            continue
+        is_priv = is_ep_priv or cns_proof._is_card_or_epic_private(
+            root,
+            ep,
+            c,
+            policy=privacy_policy,
+            configured_streams=configured_streams,
+            epic_is_private=is_ep_priv,
+        )
+        c_meta_snap = getattr(c, "meta", None) if isinstance(getattr(c, "meta", None), dict) else {}
+        raw_cs_snap = str(c_meta_snap.get("scope_id") or "").strip()
+        if raw_cs_snap:
+            c_scope_snap = raw_cs_snap
+        else:
+            rv_c_snap = c_meta_snap.get("visibility")
+            c_vis_low = rv_c_snap.strip().lower() if isinstance(rv_c_snap, str) else ""
+            if (
+                rv_c_snap is True
+                or c_vis_low in ("private", "local_private", "internal")
+                or bool(c_meta_snap.get("private", False))
+                or c_meta_snap.get("is_private") is True
+            ):
+                c_scope_snap = "local_private"
+            elif c_vis_low == "repo_private":
+                c_scope_snap = "repo_private"
+            else:
+                c_scope_snap = "local_private" if is_priv else ep_scope_snap
+        if (
+            store_reg_snap is not None
+            and cs_snap is not None
+            and getattr(c, "ref", None) is not None
+            and getattr(c, "path", None) is None
+        ):
+            try:
+                c_store_snap = store_reg_snap.get_provider(c.ref.mount)
+                c_stat_snap = c_store_snap.stat(c.ref, viewer=cs_snap.ViewerContext.local_cli())
+                c_stored_sc = getattr(c_stat_snap, "scope_id", None)
+                if c_stored_sc:
+                    c_norm_sc = cs_snap.normalize_scope_id(c_stored_sc)
+                    if c_norm_sc == "local_private":
+                        c_scope_snap = "local_private"
+                        is_priv = True
+                    elif c_scope_snap == "public" or (
+                        c_scope_snap == "repo_private" and c_norm_sc != "repo_private"
+                    ):
+                        c_scope_snap = c_norm_sc
+            except Exception:  # noqa: BLE001 — fail closed on non-POSIX stat error
+                c_scope_snap = "local_private"
+                is_priv = True
+        if eff_visible is not None and c_scope_snap not in eff_visible:
+            locked_scopes.add(c_scope_snap)
+            locked_artifact_count += 1
+            continue
+        scanned_scopes.add(c_scope_snap)
+        title = "[REDACTED PRIVATE CARD]" if is_priv else " ".join(
+            cns_proof.sanitize_public_text(c.title, repo_root=root).splitlines()
+        ).strip()
+
+        ev_refs = list(c.lst("evidence"))
+        ev_hashes = dict(c.evidence_hashes)
+        recs: list[dict[str, Any]] = []
+        missing_ev_snap: list[str] = []
+        for raw_ev in ev_refs:
+            parsed_ref = epic_mod.parse_evidence_ref(raw_ev)
+            norm_ref = parsed_ref or raw_ev
+            resolved_ev = epic_mod.resolve_evidence_path(ep, norm_ref, repo_root=ep.repo_root or root)
+            if resolved_ev is None:
+                looks_like_receipt = "verify-" in str(norm_ref) and str(norm_ref).endswith(".log")
+                if parsed_ref is not None or looks_like_receipt:
+                    missing_ev_snap.append(str(norm_ref))
+                continue
+            rec = cns_proof.parse_verify_receipt(
+                resolved_ev,
+                norm_ref,
+                ev_hashes.get(norm_ref),
+                expected_card_id=c.id,
+                expected_epic_name=ep.name,
+                repo_root=root,
+            )
+            if rec is not None:
+                recs.append(rec)
+
+        has_receipt = bool(recs)
+        all_rec_valid = bool(recs) and not missing_ev_snap and all(bool(r["valid"]) for r in recs)
+        hash_ok = bool(recs) and not missing_ev_snap and all(bool(r["hash_matches"]) for r in recs)
+        owns = cns_board.normalize_owned_paths(c.lst("owns_paths"))
+        cm_info = cns_proof._extract_audit_attribution(
+            c,
+            epic_mod,
+            require_cross_model=bool(proof_cfg["require_cross_model"]),
+            sk_cfg=sk_cfg_snap,
+        )
+
+        issues: list[str] = []
+        if c.status != "done":
+            issues.append(f"status={c.status}")
+        else:
+            done_cards += 1
+
+        if not has_receipt:
+            issues.append("missing_verify_receipt")
+            missing_receipts += 1
+        elif missing_ev_snap:
+            issues.append("missing_evidence_file")
+            stale_or_invalid += 1
+        elif not all_rec_valid:
+            issues.append("invalid_or_unhashed_receipt")
+            stale_or_invalid += 1
+
+        if not owns:
+            issues.append("empty_owns_paths")
+
+        if cm_info["cross_model_distinct"]:
+            cross_model_cards += 1
+        if cm_info["same_model_self_audit"]:
+            self_audit_cards += 1
+
+        proof_ready = (c.status == "done") and all_rec_valid and hash_ok
+        if proof_ready:
+            ready_cards += 1
+        else:
+            blocked_cards += 1
+
+        card_items.append({
+            "epic": "[REDACTED PRIVATE EPIC]" if is_ep_priv else ep.name,
+            "id": c.id,
+            "title": title,
+            "status": c.status,
+            "scope_id": c_scope_snap,
+            "is_private": is_priv,
+            "proof_ready": proof_ready,
+            "has_valid_receipt": all_rec_valid,
+            "hash_matches": hash_ok,
+            "has_owns_paths": bool(owns),
+            "cross_model_distinct": bool(cm_info["cross_model_distinct"]),
+            "same_model_self_audit": bool(cm_info["same_model_self_audit"]),
+            "skeptic_override": (
+                {"by": "[redacted]", "actor_kind": "[redacted]", "reason": "[redacted]", "at": None}
+                if is_priv and cm_info.get("skeptic_override")
+                else cm_info.get("skeptic_override")
+            ),
+            "issues": issues,
+        })
+
+    return {
+        "cards": card_items,
+        "done_cards": done_cards,
+        "ready_cards": ready_cards,
+        "blocked_cards": blocked_cards,
+        "missing_receipts": missing_receipts,
+        "stale_or_invalid": stale_or_invalid,
+        "cross_model_cards": cross_model_cards,
+        "self_audit_cards": self_audit_cards,
+        "scanned_scopes": tuple(sorted(scanned_scopes)),
+        "locked_scopes": tuple(sorted(locked_scopes)),
+        "locked_artifact_count": locked_artifact_count,
+    }
+
+
+def _compute_proof_readiness_snapshot_memoized(
+    resolved_root: Path,
+    *,
+    viewer: Any = None,
+    snapshot_epics: list[Any] | None = None,
+) -> dict[str, Any]:
+    """Compute proof readiness snapshot with per-epic memoization keyed by mtime, status, and viewer hash."""
+    pr_fn = cns_proof.compute_proof_readiness_snapshot
+    if getattr(pr_fn, "__module__", "") != "cns_proof" and not getattr(pr_fn, "__module__", "").endswith(".cns_proof"):
+        return pr_fn(resolved_root, viewer=viewer)
+
+    epic_mod = cns_proof._epic_mod()
+    cfg = cns_config.load_repo_config(repo_root=resolved_root)
+    proof_cfg = cns_proof.load_pr_proof_config(cfg, repo_root=resolved_root)
+    sk_cfg_snap = cns_config.load_skeptic_config(cfg)
+    try:
+        pol_snap = cns_proof._orchestrator_mod().effective_policy(resolved_root, project_cfg=cfg)
+        if isinstance(pol_snap, dict) and isinstance(pol_snap.get("skeptic"), dict):
+            sk_cfg_snap = pol_snap["skeptic"]
+    except Exception:  # noqa: BLE001
+        pass
+    epics = cns_proof._discover_epics(resolved_root, epic_mod)
+    privacy_policy = cns_privacy.load_privacy_policy(resolved_root)
+    configured_streams = cns_privacy._load_all_configured_streams(resolved_root)
+
+    import cns_storage_governance as _gov
+
+    has_mounts = bool(epic_mod._has_configured_storage_mounts(resolved_root))
+    cs_snap: Any = None
+    store_reg_snap: Any = None
+    if has_mounts:
+        try:
+            import cns_storage as _cs_mod  # noqa: PLC0415
+
+            cs_snap = _cs_mod
+            store_reg_snap = _cs_mod.StoreRegistry.for_repo(resolved_root)
+        except Exception:  # noqa: BLE001
+            cs_snap = None
+            store_reg_snap = None
+
+    if viewer is not None:
+        eff_visible: frozenset[str] | None = frozenset(str(s) for s in getattr(viewer, "visible", ("public",)))
+        viewer_hash: str | None = str(getattr(viewer, "viewer_clearance_hash", "") or "") or None
+    else:
+        eff_visible = None
+        viewer_hash = None
+    v_cache_hash = viewer_hash or "local_cli"
+    scanned_scopes_snap: set[str] = set(eff_visible) if eff_visible else {"public", "repo_private", "local_private"}
+    locked_scopes_snap: set[str] = set()
+    locked_artifact_count_snap = 0
+
+    status_map: dict[str, str] = {}
+    for sep in snapshot_epics or ():
+        if not isinstance(sep, Mapping):
+            continue
+        sid = str(sep.get("id") or sep.get("name") or "").strip()
+        sst = str(sep.get("status") or "").strip().lower()
+        if sid:
+            status_map[sid] = sst
+
+    cfg_sig = hashlib.sha256(
+        json.dumps(
+            {
+                "proof_cfg": proof_cfg,
+                "sk_cfg": sk_cfg_snap,
+                "privacy": privacy_policy,
+                "streams": configured_streams,
+            },
+            sort_keys=True,
+            default=str,
+        ).encode("utf-8", errors="replace")
+    ).hexdigest()[:16]
+
+    card_items: list[dict[str, Any]] = []
+    done_cards = 0
+    ready_cards = 0
+    blocked_cards = 0
+    missing_receipts = 0
+    stale_or_invalid = 0
+    self_audit_cards = 0
+    cross_model_cards = 0
+
+    for ep in epics:
+        ep_dir_key = str(Path(ep.root).expanduser().resolve())
+        ep_eos_dir = Path(ep.eos)
+        ep_status = status_map.get(str(ep.name or "").strip(), "")
+        if not ep_status:
+            try:
+                ep_md = ep_eos_dir / "EPIC.md"
+                if ep_md.is_file() and not ep_md.is_symlink():
+                    em, _ = cns_privacy._split_card_front_matter(ep_md)
+                    if isinstance(em, dict):
+                        ep_status = str(em.get("status") or "").strip().lower()
+            except Exception:  # noqa: BLE001
+                ep_status = ""
+        ep_mtime_sig = _epic_proof_mtime_sig(ep_eos_dir)
+        ep_cache_key = (ep_dir_key, ep_mtime_sig, ep_status, v_cache_hash, cfg_sig)
+
+        ep_slice: dict[str, Any] | None = None
+        if not has_mounts:
+            with _PROOF_READINESS_CACHE_LOCK:
+                ep_slice = _PROOF_READINESS_EPIC_CACHE.get(ep_cache_key)
+        if ep_slice is None:
+            ep_slice = _compute_proof_readiness_for_single_epic(
+                resolved_root,
+                ep,
+                epic_mod=epic_mod,
+                proof_cfg=proof_cfg,
+                sk_cfg_snap=sk_cfg_snap,
+                privacy_policy=privacy_policy,
+                configured_streams=configured_streams,
+                eff_visible=eff_visible,
+                viewer=viewer,
+                store_reg_snap=store_reg_snap,
+                cs_snap=cs_snap,
+            )
+            if not has_mounts:
+                with _PROOF_READINESS_CACHE_LOCK:
+                    _PROOF_READINESS_EPIC_CACHE.pop(ep_cache_key, None)
+                    while len(_PROOF_READINESS_EPIC_CACHE) >= _PROOF_READINESS_CACHE_MAX_ENTRIES:
+                        _PROOF_READINESS_EPIC_CACHE.pop(next(iter(_PROOF_READINESS_EPIC_CACHE)), None)
+                    _PROOF_READINESS_EPIC_CACHE[ep_cache_key] = ep_slice
+
+        card_items.extend(dict(row) for row in ep_slice["cards"])
+        done_cards += int(ep_slice["done_cards"])
+        ready_cards += int(ep_slice["ready_cards"])
+        blocked_cards += int(ep_slice["blocked_cards"])
+        missing_receipts += int(ep_slice["missing_receipts"])
+        stale_or_invalid += int(ep_slice["stale_or_invalid"])
+        cross_model_cards += int(ep_slice["cross_model_cards"])
+        self_audit_cards += int(ep_slice["self_audit_cards"])
+        scanned_scopes_snap.update(ep_slice["scanned_scopes"])
+        locked_scopes_snap.update(ep_slice["locked_scopes"])
+        locked_artifact_count_snap += int(ep_slice["locked_artifact_count"])
+
+    cov_snap = _gov.build_coverage(
+        scanned_scopes=scanned_scopes_snap,
+        locked_skipped_scopes=locked_scopes_snap,
+        scanned_artifacts=len(card_items),
+        locked_artifact_count=locked_artifact_count_snap,
+        include_locked_artifact_count=False,
+    )
+    snap_out: dict[str, Any] = {
+        "total_cards": len(card_items),
+        "done_cards": done_cards,
+        "ready_cards": ready_cards,
+        "blocked_cards": blocked_cards,
+        "missing_receipts": missing_receipts,
+        "stale_or_invalid_receipts": stale_or_invalid,
+        "cross_model_cards": cross_model_cards,
+        "self_audit_cards": self_audit_cards,
+        "coverage": cov_snap.to_dict(),
+        "config": {
+            "strict_scope": bool(proof_cfg["strict_scope"]),
+            "require_cross_model": bool(proof_cfg["require_cross_model"]),
+            "require_head_match": bool(proof_cfg["require_head_match"]),
+            "allow_unlinked_prs": bool(proof_cfg["allow_unlinked_prs"]),
+            "require_signed_commits": bool(proof_cfg.get("require_signed_commits", False)),
+        },
+        "cards": card_items,
+    }
+    if viewer_hash is not None:
+        snap_out["viewer_clearance_hash"] = viewer_hash
+    return snap_out
+
+
 def _attach_proof_readiness(
     snapshot: dict[str, Any],
     repo_root: Path | str,
@@ -1281,7 +1768,11 @@ def _attach_proof_readiness(
         raw_pr = gh_mod["proof_readiness"]
     else:
         try:
-            raw_pr = cns_proof.compute_proof_readiness_snapshot(resolved_root, viewer=viewer)
+            raw_pr = _compute_proof_readiness_snapshot_memoized(
+                resolved_root,
+                viewer=viewer,
+                snapshot_epics=snapshot.get("epics") if isinstance(snapshot.get("epics"), list) else None,
+            )
         except Exception:  # noqa: BLE001
             raw_pr = {}
 
@@ -10186,6 +10677,10 @@ class _RepoContext:
         self._disk_cache_invalidated_at_ns: int = 0
         self._endpoint_cache_lock = threading.Lock()
         self._endpoint_cache: dict[tuple[str, str, tuple[Any, ...]], dict[str, Any]] = {}
+        self._board_cache_lock = threading.Lock()
+        self._board_cache: dict[tuple[str, str, str, str], tuple[bytes, str]] = {}
+        self._bg_refresh_lock = threading.Lock()
+        self._bg_refresh_inflight: set[tuple[str, str]] = set()
         self._disk_cache_enabled = os.environ.get("CNS_DASHBOARD_DISK_CACHE", "1").strip().lower() not in (
             "0",
             "false",
@@ -11128,7 +11623,258 @@ class _RepoContext:
         mode_key = "lite" if lite else "full"
         return (mode_key, str(eff_viewer.viewer_clearance_hash))
 
+    _BOARD_CACHE_MAX_ENTRIES = 16
+
+    def _compute_board_dir_sig(self, *, viewer: Any = None) -> str | None:
+        """Compute fast ``os.lstat``/``os.scandir`` signature for ``/api/board`` inputs."""
+        eff_viewer, eff_excl = self._resolve_eff_viewer(viewer)
+        v_hash = str(eff_viewer.viewer_clearance_hash)
+        try:
+            root = self.repo_root.expanduser().resolve()
+            parts: list[str] = [
+                f"r:{self.repo_id}",
+                f"v:{v_hash}",
+                f"ep:{int(eff_excl)}",
+                f"fr:{int(bool(self.forced_readonly))}",
+            ]
+
+            def _rec_file(label: str, path: Path) -> None:
+                try:
+                    st = os.lstat(str(path))
+                    if stat.S_ISLNK(st.st_mode):
+                        try:
+                            tgt = os.readlink(str(path))
+                        except OSError:
+                            tgt = "?"
+                        parts.append(f"L:{label}:{st.st_mtime_ns}:{st.st_ino}:{tgt}")
+                    else:
+                        parts.append(f"F:{label}:{st.st_mtime_ns}:{st.st_size}:{st.st_ino}")
+                except FileNotFoundError:
+                    parts.append(f"M:{label}")
+                except OSError:
+                    parts.append(f"E:{label}")
+
+            if self.board_seed_file is not None:
+                seed_p = Path(self.board_seed_file)
+                _rec_file("seed", seed_p if seed_p.is_absolute() else (root / seed_p))
+            if self.config_path is not None:
+                _rec_file("cfg", Path(self.config_path))
+            if self.extra_streams_path is not None:
+                _rec_file("extra_streams", Path(self.extra_streams_path))
+
+            for rel in (
+                "cns/cns_repo_config.yaml",
+                "eos/eos_repo_config.yaml",
+                "cns/cns_local_streams.yaml",
+                "eos/cns_local_streams.yaml",
+                "cns/privacy_policy.yaml",
+                "eos/privacy_policy.yaml",
+                ".cns-local/cns_local_streams.yaml",
+                ".eos-local/cns_local_streams.yaml",
+                ".cns-local/privacy_policy.yaml",
+                ".eos-local/privacy_policy.yaml",
+                ".cns-local/device_profile.json",
+                ".eos-local/device_profile.json",
+                ".cns-local/trust_cooloff.json",
+                ".eos-local/trust_cooloff.json",
+                ".cns-local/kill_switch.json",
+                ".eos-local/kill_switch.json",
+                ".cns-local/guard_freeze.json",
+                ".eos-local/guard_freeze.json",
+                ".cns-local/autopilot_freeze.json",
+                ".eos-local/autopilot_freeze.json",
+                ".cns-local/local_identity.json",
+                ".eos-local/local_identity.json",
+            ):
+                _rec_file(rel, root / rel)
+
+            bdir = cns_board.board_dir(root)
+            try:
+                dst = os.lstat(str(bdir))
+                if stat.S_ISDIR(dst.st_mode):
+                    parts.append(f"BD:{dst.st_mtime_ns}:{dst.st_ino}")
+                    with os.scandir(str(bdir)) as it:
+                        for ent in sorted(it, key=lambda e: e.name):
+                            if ent.name.endswith(".lock") or ".tmp." in ent.name:
+                                continue
+                            try:
+                                est = ent.stat(follow_symlinks=False)
+                                parts.append(f"BF:{ent.name}:{est.st_mtime_ns}:{est.st_size}:{est.st_ino}")
+                            except OSError:
+                                parts.append(f"BE:{ent.name}")
+            except FileNotFoundError:
+                parts.append("BD:missing")
+            except OSError:
+                return None
+
+            # Track epic work/archive/trash dirs for human_waits & card_lifecycle_counts
+            iter_fn = getattr(self.epic_mod, "_iter_repo_epics_for_board", None)
+            if callable(iter_fn):
+                with cns_privacy.repo_scan_scope():
+                    for ep in iter_fn(root):
+                        ep_eos = Path(ep.eos)
+                        _rec_file(f"ep:{ep.name}:EPIC", ep_eos / "EPIC.md")
+                        for sub in ("work", "archive", "trash"):
+                            sdir = ep_eos / sub
+                            try:
+                                sst = os.lstat(str(sdir))
+                                if not stat.S_ISDIR(sst.st_mode):
+                                    continue
+                                parts.append(f"ED:{ep.name}/{sub}:{sst.st_mtime_ns}:{sst.st_ino}")
+                                with os.scandir(str(sdir)) as it:
+                                    for ent in sorted(it, key=lambda e: e.name):
+                                        if ent.name.endswith(".md"):
+                                            try:
+                                                est = ent.stat(follow_symlinks=False)
+                                                parts.append(f"EF:{ep.name}/{sub}/{ent.name}:{est.st_mtime_ns}:{est.st_size}")
+                                            except OSError:
+                                                pass
+                            except FileNotFoundError:
+                                continue
+                            except OSError:
+                                continue
+
+            return hashlib.sha256("\n".join(parts).encode("utf-8", errors="replace")).hexdigest()[:24]
+        except Exception:  # noqa: BLE001 — fail closed on sig error
+            return None
+
+    def _compute_finops_sig(self, *, viewer: Any = None) -> str | None:
+        """Compute fast ``os.lstat`` signature for FinOps ledger, rollup, pricing, and 60s bucket."""
+        eff_viewer, _eff_excl = self._resolve_eff_viewer(viewer)
+        v_hash = str(eff_viewer.viewer_clearance_hash)
+        try:
+            root = self.repo_root.expanduser().resolve()
+            parts: list[str] = [
+                f"v:{v_hash}",
+                f"t:{int(time.time() // 60)}",
+            ]
+            paths: list[tuple[str, Path]] = [
+                ("cns_cfg", root / "cns" / "cns_repo_config.yaml"),
+                ("eos_cfg", root / "eos" / "eos_repo_config.yaml"),
+                ("c_ledger", root / ".cns-local" / "usage_ledger.json"),
+                ("e_ledger", root / ".eos-local" / "usage_ledger.json"),
+                ("c_rollup", root / ".cns-local" / "finops_rollup.json"),
+                ("e_rollup", root / ".eos-local" / "finops_rollup.json"),
+                ("c_pricing", root / ".cns-local" / "pricing.json"),
+                ("e_pricing", root / ".eos-local" / "pricing.json"),
+                ("c_ingest", root / ".cns-local" / "ingest_state.json"),
+                ("e_ingest", root / ".eos-local" / "ingest_state.json"),
+                ("c_otlp", root / ".cns-local" / "otlp_ingest.jsonl"),
+                ("e_otlp", root / ".eos-local" / "otlp_ingest.jsonl"),
+            ]
+            if cns_finops is not None and callable(getattr(cns_finops, "global_pricing_path", None)):
+                try:
+                    paths.append(("g_pricing", Path(cns_finops.global_pricing_path())))
+                except Exception:  # noqa: BLE001
+                    pass
+            for label, p in paths:
+                try:
+                    st = os.lstat(str(p))
+                    parts.append(f"F:{label}:{st.st_mtime_ns}:{st.st_size}:{st.st_ino}")
+                except FileNotFoundError:
+                    parts.append(f"M:{label}")
+                except OSError:
+                    parts.append(f"E:{label}")
+            return hashlib.sha256("\n".join(parts).encode("utf-8", errors="replace")).hexdigest()[:24]
+        except Exception:  # noqa: BLE001 — fail closed on sig error
+            return None
+
+    def get_cached_board_response(
+        self,
+        *,
+        viewer: Any = None,
+        bypass_cache: bool = False,
+    ) -> tuple[bytes, str]:
+        """Return cached ``(raw_bytes, etag)`` for ``/api/board`` keyed by repo, viewer hash, board sig, and finops sig."""
+        eff_viewer, _eff_excl = self._resolve_eff_viewer(viewer)
+        req_clearance_hash = str(eff_viewer.viewer_clearance_hash)
+        use_cache = (not bypass_cache) and (self.cache_ttl_seconds > 0.0)
+        board_sig = self._compute_board_dir_sig(viewer=eff_viewer) if use_cache else None
+        finops_sig = self._compute_finops_sig(viewer=eff_viewer) if use_cache else None
+        cache_key: tuple[str, str, str, str] | None = None
+        if use_cache and board_sig is not None and finops_sig is not None:
+            cache_key = (self.repo_id, req_clearance_hash, board_sig, finops_sig)
+            with self._board_cache_lock:
+                hit = self._board_cache.get(cache_key)
+                if hit is not None:
+                    return hit
+
+        payload = self.collect_enriched_board(viewer=eff_viewer)
+        raw_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        sem_attn = [
+            (str(a.get("id") or ""), bool(a.get("unread")))
+            for a in (payload.get("human_attention_items") or [])
+            if isinstance(a, dict)
+        ]
+        sem_ident = payload.get("local_identity") or {}
+        sem_board_key = json.dumps(
+            {
+                "repo_id": self.repo_id,
+                "visible_scopes": sorted(eff_viewer.visible),
+                "viewer_clearance_hash": req_clearance_hash,
+                "board_hash": str(payload.get("board_hash") or ""),
+                "human_attention_items": sem_attn,
+                "local_identity": {
+                    "uid": sem_ident.get("uid"),
+                    "handle": sem_ident.get("handle"),
+                    "display_name": sem_ident.get("display_name"),
+                    "role": sem_ident.get("role"),
+                },
+                "team_config": payload.get("team_config") or {},
+                "reclaim_config": payload.get("reclaim_config") or {},
+                "device_profile": payload.get("device_profile") or {},
+                "device_profile_overridden": bool(payload.get("device_profile_overridden", False)),
+                "trust_summary": payload.get("trust_summary") or {},
+                "usage_24h": payload.get("usage_24h") or {},
+                "finops_summary": payload.get("finops_summary") or {},
+                "human_waits": payload.get("human_waits") or [],
+                "card_lifecycle_counts": payload.get("card_lifecycle_counts") or {},
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        ).encode("utf-8")
+        etag = f'"{hashlib.sha256(sem_board_key).hexdigest()[:16]}-{req_clearance_hash}"'
+        if cache_key is not None:
+            with self._board_cache_lock:
+                self._board_cache.pop(cache_key, None)
+                while len(self._board_cache) >= self._BOARD_CACHE_MAX_ENTRIES:
+                    self._board_cache.pop(next(iter(self._board_cache)), None)
+                self._board_cache[cache_key] = (raw_bytes, etag)
+        return raw_bytes, etag
+
+    def _schedule_bg_snapshot_refresh(self, *, lite: bool, viewer: Any) -> None:
+        """Kick off a deduplicated daemon snapshot refresh without blocking the caller."""
+        refresh_key = self._snapshot_viewer_cache_key(lite, viewer)
+        with self._bg_refresh_lock:
+            if refresh_key in self._bg_refresh_inflight:
+                return
+            self._bg_refresh_inflight.add(refresh_key)
+
+        def _worker() -> None:
+            try:
+                self.get_snapshot_entry(
+                    force=False,
+                    lite=lite,
+                    viewer=viewer,
+                    allow_stale_when_busy=False,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).debug("Background snapshot refresh failed: %s", exc)
+            finally:
+                with self._bg_refresh_lock:
+                    self._bg_refresh_inflight.discard(refresh_key)
+
+        threading.Thread(
+            target=_worker,
+            name="cns-snapshot-bg-refresh",
+            daemon=True,
+        ).start()
+
     def enrich_board_payload(self, payload: dict[str, Any], *, viewer: Any = None) -> dict[str, Any]:
+        with cns_privacy.repo_scan_scope():
+            return self._enrich_board_payload_scoped(payload, viewer=viewer)
+
+    def _enrich_board_payload_scoped(self, payload: dict[str, Any], *, viewer: Any = None) -> dict[str, Any]:
         _eff_viewer, eff_exclude_private = self._resolve_eff_viewer(viewer)
         enriched = dict(payload)
         control = enriched.get("control") if isinstance(enriched.get("control"), dict) else {}
@@ -11198,25 +11944,45 @@ class _RepoContext:
                 "cost_usd_24h": 0.0,
                 "events_24h": 0,
             }
-            dev_mod = getattr(cns_board, "cns_device", None)
-            summarize_fn = (
-                getattr(dev_mod, "summarize_rolling_24h_usage", None)
-                if dev_mod is not None
-                else None
-            )
-            if callable(summarize_fn):
+            if cns_finops is not None and callable(getattr(cns_finops, "get_cached_usage_24h", None)):
                 try:
-                    usage_res = summarize_fn(self.repo_root)
+                    usage_res = cns_finops.get_cached_usage_24h(
+                        self.repo_root,
+                        viewer_clearance_hash=str(_eff_viewer.viewer_clearance_hash),
+                    )
                     if isinstance(usage_res, dict):
                         usage_24h = usage_res
                 except Exception:
                     pass
+            else:
+                dev_mod = getattr(cns_board, "cns_device", None)
+                summarize_fn = (
+                    getattr(dev_mod, "summarize_rolling_24h_usage", None)
+                    if dev_mod is not None
+                    else None
+                )
+                if callable(summarize_fn):
+                    try:
+                        usage_res = summarize_fn(self.repo_root)
+                        if isinstance(usage_res, dict):
+                            usage_24h = usage_res
+                    except Exception:
+                        pass
             enriched["usage_24h"] = usage_24h
         if "finops_summary" not in enriched and cns_finops is not None:
             try:
+                _lb_kwargs: dict[str, Any] = {"include_private": not eff_exclude_private}
+                try:
+                    _lb_params = inspect.signature(cns_finops.compute_finops_leaderboard).parameters
+                    if "viewer_clearance_hash" in _lb_params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in _lb_params.values()
+                    ):
+                        _lb_kwargs["viewer_clearance_hash"] = str(_eff_viewer.viewer_clearance_hash)
+                except (TypeError, ValueError):
+                    pass
                 lb = cns_finops.compute_finops_leaderboard(
                     self.repo_root,
-                    include_private=not eff_exclude_private,
+                    **_lb_kwargs,
                 )
                 lb_sum = lb.get("summary") if isinstance(lb, dict) else {}
                 p_st = lb.get("pricing_status") if isinstance(lb, dict) else {}
@@ -11390,6 +12156,7 @@ class _RepoContext:
         if allow_stale_when_busy and cached_stale is not None:
             acquired = self.build_lock.acquire(blocking=False)
             if not acquired:
+                self._schedule_bg_snapshot_refresh(lite=lite, viewer=eff_viewer)
                 return cached_stale
         else:
             self.build_lock.acquire()
@@ -11601,6 +12368,11 @@ class _RepoContext:
             self._worktrees_sig_memo.clear()
         with self._endpoint_cache_lock:
             self._endpoint_cache.clear()
+        with self._board_cache_lock:
+            self._board_cache.clear()
+        clear_proof_readiness_cache(self.repo_root)
+        if cns_finops is not None and callable(getattr(cns_finops, "clear_finops_caches", None)):
+            cns_finops.clear_finops_caches()
         clear_streams_settings_cache(repo_root=self.repo_root)
 
     def resolve_local_actor(
@@ -13522,7 +14294,12 @@ def create_live_server(
                     return
                 req_viewer, _req_excl = resolved
                 req_clearance_hash = str(req_viewer.viewer_clearance_hash)
-                snap_entry = ctx.get_snapshot_entry(force=force, lite=not full_mode, viewer=req_viewer)
+                snap_entry = ctx.get_snapshot_entry(
+                    force=force,
+                    lite=not full_mode,
+                    viewer=req_viewer,
+                    allow_stale_when_busy=not force,
+                )
                 srv_port = int(self.server.server_address[1]) if hasattr(self, "server") and getattr(self.server, "server_address", None) else None
                 svs = _compute_server_version_status(
                     boot_eos_version,
@@ -13608,38 +14385,7 @@ def create_live_server(
                     return
                 req_viewer, _req_excl = resolved
                 req_clearance_hash = str(req_viewer.viewer_clearance_hash)
-                payload = ctx.collect_enriched_board(viewer=req_viewer)
-                raw_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                sem_attn = [
-                    (str(a.get("id") or ""), bool(a.get("unread")))
-                    for a in (payload.get("human_attention_items") or [])
-                    if isinstance(a, dict)
-                ]
-                sem_ident = payload.get("local_identity") or {}
-                sem_board_key = json.dumps(
-                    {
-                        "repo_id": ctx.repo_id,
-                        "visible_scopes": sorted(req_viewer.visible),
-                        "viewer_clearance_hash": req_clearance_hash,
-                        "board_hash": str(payload.get("board_hash") or ""),
-                        "human_attention_items": sem_attn,
-                        "local_identity": {
-                            "uid": sem_ident.get("uid"),
-                            "handle": sem_ident.get("handle"),
-                            "display_name": sem_ident.get("display_name"),
-                            "role": sem_ident.get("role"),
-                        },
-                        "team_config": payload.get("team_config") or {},
-                        "reclaim_config": payload.get("reclaim_config") or {},
-                        "device_profile": payload.get("device_profile") or {},
-                        "device_profile_overridden": bool(payload.get("device_profile_overridden", False)),
-                        "trust_summary": payload.get("trust_summary") or {},
-                        "usage_24h": payload.get("usage_24h") or {},
-                    },
-                    sort_keys=True,
-                    ensure_ascii=False,
-                ).encode("utf-8")
-                etag = f'"{hashlib.sha256(sem_board_key).hexdigest()[:16]}-{req_clearance_hash}"'
+                raw_bytes, etag = ctx.get_cached_board_response(viewer=req_viewer, bypass_cache=force)
                 if _etag_matches(
                     self.headers.get("If-None-Match"),
                     etag,

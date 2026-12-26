@@ -8,7 +8,9 @@ imports, zero ``shell=True``, and zero nested ``epic_lock`` + ``board_lock``.
 
 from __future__ import annotations
 
+import bisect
 import collections
+import copy
 import hashlib
 import inspect
 import json
@@ -16,6 +18,7 @@ import math
 import os
 import re
 import statistics
+import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -2567,6 +2570,295 @@ _HIST_AGENT_ASSIGNED_RE = re.compile(
 _HIST_STARTED_RE = re.compile(r"\(started\s+(\d{4}-\d{2}-\d{2}(?:[T\s]\d{1,2}:\d{2}(?::\d{2})?)?)\)", re.IGNORECASE)
 
 
+_FINOPS_CACHE_LOCK = threading.Lock()
+_FINOPS_LEADERBOARD_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+_FINOPS_USAGE_24H_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+_FINOPS_CACHE_MAX_ENTRIES = 64
+
+
+def clear_finops_caches() -> None:
+    """Clear in-process mtime/size-keyed FinOps leaderboard and usage_24h caches."""
+    with _FINOPS_CACHE_LOCK:
+        _FINOPS_LEADERBOARD_CACHE.clear()
+        _FINOPS_USAGE_24H_CACHE.clear()
+
+
+def _safe_file_mtime_size(path: Path) -> tuple[int, int]:
+    """Return ``(st_mtime_ns, st_size)`` via ``os.lstat``, or ``(-1, -1)`` if missing."""
+    try:
+        st = os.lstat(str(path))
+    except OSError:
+        return (-1, -1)
+    return (int(st.st_mtime_ns), int(st.st_size))
+
+
+def _finops_cards_stat_sig(root: Path) -> str:
+    """Compute a fast ``os.lstat``/``os.scandir`` signature for FinOps card/policy inputs."""
+    parts: list[str] = []
+    for rel in (
+        "cns/cns_repo_config.yaml",
+        "eos/eos_repo_config.yaml",
+        "cns/cns_local_streams.yaml",
+        "eos/cns_local_streams.yaml",
+        "cns/privacy_policy.yaml",
+        "eos/privacy_policy.yaml",
+        ".cns-local/cns_local_streams.yaml",
+        ".eos-local/cns_local_streams.yaml",
+        ".cns-local/privacy_policy.yaml",
+        ".eos-local/privacy_policy.yaml",
+        ".cns-local/board/presence.json",
+        ".eos-local/board/presence.json",
+        ".cns-local/board/events.jsonl",
+        ".eos-local/board/events.jsonl",
+    ):
+        mt, sz = _safe_file_mtime_size(root / rel)
+        if mt != -1:
+            parts.append(f"f:{rel}:{mt}:{sz}")
+
+    # Collect configured stream roots + default specs / private roots
+    scan_dirs: list[Path] = []
+    seen_roots: set[Path] = set()
+
+    def _add_dir(p: Path) -> None:
+        try:
+            rp = p.resolve()
+        except OSError:
+            return
+        if rp in seen_roots:
+            return
+        if rp.is_dir():
+            seen_roots.add(rp)
+            scan_dirs.append(rp)
+
+    for rel_dir in ("specs", "private", ".cns-local/private", ".eos-local/private", "internal/private"):
+        _add_dir(root / rel_dir)
+    try:
+        scfg = cns_config.load_streams_config(repo_root=root)
+        for entry in scfg.get("streams") or []:
+            if not isinstance(entry, dict):
+                continue
+            for key in ("path", "epic_dir"):
+                raw = str(entry.get(key) or "").strip()
+                if raw:
+                    cand = Path(raw)
+                    _add_dir(cand if cand.is_absolute() else (root / cand))
+            for raw in entry.get("paths") or []:
+                s = str(raw or "").strip()
+                if s:
+                    cand = Path(s)
+                    _add_dir(cand if cand.is_absolute() else (root / cand))
+    except Exception:
+        pass
+
+    stack: list[tuple[Path, int]] = [(d, 0) for d in sorted(scan_dirs)]
+    visited_dirs: set[tuple[int, int]] = set()
+    while stack:
+        cur, depth = stack.pop()
+        if depth > 4:
+            continue
+        try:
+            dst = os.lstat(str(cur))
+        except OSError:
+            continue
+        dkey = (dst.st_dev, dst.st_ino)
+        if dkey in visited_dirs:
+            continue
+        visited_dirs.add(dkey)
+        try:
+            with os.scandir(str(cur)) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            continue
+        parts.append(f"d:{cur.name}:{dst.st_mtime_ns}")
+        for ent in entries:
+            name = ent.name
+            if name in (".git", "node_modules", "__pycache__", "evidence", "archive", "trash"):
+                continue
+            try:
+                est = ent.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if name.endswith(".md") or name.endswith(".yaml") or name.endswith(".json"):
+                parts.append(f"m:{cur.name}/{name}:{est.st_mtime_ns}:{est.st_size}")
+            elif depth < 4 and ent.is_dir(follow_symlinks=False):
+                if name in ("_cns", "_eos", "work") or cur.name not in ("_cns", "_eos", "work"):
+                    stack.append((Path(ent.path), depth + 1))
+
+    return hashlib.sha256("\n".join(parts).encode("utf-8", errors="replace")).hexdigest()[:24]
+
+
+def get_cached_usage_24h(
+    repo_root: Path | str,
+    *,
+    viewer_clearance_hash: str = "default",
+    now_epoch: float | None = None,
+) -> dict[str, Any]:
+    """Return rolling 24h usage summary cached by ledger+rollup mtime/size and ``viewer_clearance_hash``."""
+    root = Path(repo_root).expanduser().resolve()
+    v_hash = str(viewer_clearance_hash or "default").strip() or "default"
+    ledger_mt, ledger_sz = _safe_file_mtime_size(cns_device.usage_ledger_path(root))
+    rollup_mt, rollup_sz = _safe_file_mtime_size(finops_rollup_path(root))
+    if now_epoch is not None:
+        now_bucket: tuple[str, float | int] = ("exact", float(now_epoch))
+    else:
+        now_bucket = ("min", int(time.time() // 60))
+    cache_key = (
+        str(root),
+        v_hash,
+        "usage_24h",
+        ledger_mt,
+        ledger_sz,
+        rollup_mt,
+        rollup_sz,
+        now_bucket,
+    )
+    with _FINOPS_CACHE_LOCK:
+        hit = _FINOPS_USAGE_24H_CACHE.get(cache_key)
+        if hit is not None:
+            return copy.deepcopy(hit)
+    res = cns_device.summarize_rolling_24h_usage(root, now_epoch=now_epoch)
+    if not isinstance(res, dict):
+        res = {
+            "claims_24h": 0,
+            "tokens_24h": 0,
+            "cost_usd_24h": 0.0,
+            "events_24h": 0,
+        }
+    with _FINOPS_CACHE_LOCK:
+        _FINOPS_USAGE_24H_CACHE.pop(cache_key, None)
+        while len(_FINOPS_USAGE_24H_CACHE) >= _FINOPS_CACHE_MAX_ENTRIES:
+            _FINOPS_USAGE_24H_CACHE.pop(next(iter(_FINOPS_USAGE_24H_CACHE)), None)
+        _FINOPS_USAGE_24H_CACHE[cache_key] = copy.deepcopy(res)
+    return res
+
+
+def _build_window_interval_index(windows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Build a pure-stdlib bisected interval index + segment max-end tree for O(log C + K) queries."""
+    windows_by_uid: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    windows_by_epic: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    open_list: list[tuple[float, dict[str, Any]]] = []
+    closed_list: list[tuple[float, float, dict[str, Any]]] = []
+
+    for w in windows:
+        uid = str(w.get("card_uid") or "")
+        if uid:
+            windows_by_uid[uid].append(w)
+            ep_key = uid.split("/", 1)[0] if "/" in uid else ""
+            if ep_key:
+                windows_by_epic[ep_key].append(w)
+        s_ts = float(w["start_ts"])
+        e_raw = w.get("end_ts")
+        if e_raw is None:
+            open_list.append((s_ts, w))
+        else:
+            closed_list.append((s_ts, float(e_raw), w))
+
+    open_list.sort(key=lambda pair: pair[0])
+    open_starts = [pair[0] for pair in open_list]
+    open_windows = [pair[1] for pair in open_list]
+
+    closed_list.sort(key=lambda triple: triple[0])
+    closed_starts = [triple[0] for triple in closed_list]
+    closed_ends = [triple[1] for triple in closed_list]
+    closed_windows = [triple[2] for triple in closed_list]
+
+    n_closed = len(closed_ends)
+    seg_size = 1
+    while seg_size < n_closed:
+        seg_size <<= 1
+    closed_max_end: list[float] = [-math.inf] * (2 * seg_size) if n_closed > 0 else []
+    if n_closed > 0:
+        for i, end_v in enumerate(closed_ends):
+            closed_max_end[seg_size + i] = end_v
+        for node in range(seg_size - 1, 0, -1):
+            left_v = closed_max_end[node << 1]
+            right_v = closed_max_end[(node << 1) | 1]
+            closed_max_end[node] = left_v if left_v >= right_v else right_v
+
+    return {
+        "windows_by_uid": dict(windows_by_uid),
+        "windows_by_epic": dict(windows_by_epic),
+        "open_starts": open_starts,
+        "open_windows": open_windows,
+        "closed_starts": closed_starts,
+        "closed_ends": closed_ends,
+        "closed_windows": closed_windows,
+        "seg_size": seg_size,
+        "closed_max_end": closed_max_end,
+    }
+
+
+def _query_matching_windows(
+    win_index: dict[str, Any],
+    ts_val: float,
+    ref_now: float,
+    *,
+    only_uids: set[str] | None = None,
+    first_incompatible_sid: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return claim windows covering ``ts_val`` in O(log C + K) worst-case time."""
+    open_limit = ref_now + 5.0
+    if only_uids is not None:
+        by_uid: dict[str, list[dict[str, Any]]] = win_index.get("windows_by_uid") or {}
+        out: list[dict[str, Any]] = []
+        for uid in only_uids:
+            for w in by_uid.get(uid) or ():
+                if ts_val < float(w["start_ts"]):
+                    continue
+                end_ts = w.get("end_ts")
+                if end_ts is None:
+                    if ts_val <= open_limit:
+                        out.append(w)
+                elif ts_val <= float(end_ts):
+                    out.append(w)
+        return out
+
+    matched: list[dict[str, Any]] = []
+
+    open_starts: list[float] = win_index.get("open_starts") or []
+    if open_starts and ts_val <= open_limit:
+        open_windows: list[dict[str, Any]] = win_index.get("open_windows") or []
+        hi_open = bisect.bisect_right(open_starts, ts_val)
+        for i in range(hi_open):
+            w = open_windows[i]
+            if first_incompatible_sid is not None:
+                if not _session_ids_compatible(str(w.get("session_id") or ""), first_incompatible_sid):
+                    return [w]
+            else:
+                matched.append(w)
+
+    closed_starts: list[float] = win_index.get("closed_starts") or []
+    if closed_starts:
+        hi_closed = bisect.bisect_right(closed_starts, ts_val)
+        if hi_closed > 0:
+            seg_size: int = win_index["seg_size"]
+            closed_max_end: list[float] = win_index["closed_max_end"]
+            closed_ends: list[float] = win_index["closed_ends"]
+            closed_windows: list[dict[str, Any]] = win_index["closed_windows"]
+            stack: list[tuple[int, int, int]] = [(1, 0, seg_size - 1)]
+            max_idx = hi_closed - 1
+            while stack:
+                node, lo, hi = stack.pop()
+                if lo > max_idx or closed_max_end[node] < ts_val:
+                    continue
+                if lo == hi:
+                    if closed_ends[lo] >= ts_val:
+                        w = closed_windows[lo]
+                        if first_incompatible_sid is not None:
+                            if not _session_ids_compatible(str(w.get("session_id") or ""), first_incompatible_sid):
+                                return [w]
+                        else:
+                            matched.append(w)
+                    continue
+                mid = (lo + hi) >> 1
+                if mid + 1 <= max_idx and closed_max_end[(node << 1) | 1] >= ts_val:
+                    stack.append(((node << 1) | 1, mid + 1, hi))
+                if closed_max_end[node << 1] >= ts_val:
+                    stack.append((node << 1, lo, mid))
+
+    return matched
+
+
 def build_card_claim_window_index(
     repo_root: Path | str,
     *,
@@ -2917,6 +3209,7 @@ def build_card_claim_window_index(
         "alias_to_uid": alias_to_uid,
         "windows": windows,
         "claim_windows": claim_window_tuples,
+        "_window_index": _build_window_interval_index(windows),
     }
 
 
@@ -2976,14 +3269,9 @@ def attribute_event_to_card(
         if parsed_ts is not None and parsed_ts > 0.0:
             ev_ts = float(parsed_ts)
     ref_now = float(now_epoch) if now_epoch is not None else time.time()
-
-    def _window_matches(w: dict[str, Any], ts_val: float) -> bool:
-        if ts_val < float(w["start_ts"]):
-            return False
-        end_ts = w.get("end_ts")
-        if end_ts is None:
-            return ts_val <= (ref_now + 5.0)
-        return ts_val <= float(end_ts)
+    win_index: dict[str, Any] | None = attr_index.get("_window_index") if windows else None
+    if win_index is None and windows:
+        win_index = _build_window_interval_index(windows)
 
     def _return_uid(uid: str, fallback_actor: str = "") -> tuple[str, str, str, int, None]:
         meta = uid_meta.get(uid) or {}
@@ -3003,12 +3291,14 @@ def attribute_event_to_card(
         if len(matched_uids) == 1:
             return _return_uid(matched_uids[0], ev_actor or sid_actor)
         if len(matched_uids) > 1:
-            if ev_ts is not None and windows:
-                win_uids = sorted({
-                    w["card_uid"]
-                    for w in windows
-                    if w["card_uid"] in matched_set and _window_matches(w, ev_ts)
-                })
+            if ev_ts is not None and win_index is not None:
+                matched_wins = _query_matching_windows(
+                    win_index,
+                    ev_ts,
+                    ref_now,
+                    only_uids=matched_set,
+                )
+                win_uids = sorted({w["card_uid"] for w in matched_wins})
                 if len(win_uids) == 1:
                     return _return_uid(win_uids[0], ev_actor or sid_actor)
             warn = {
@@ -3023,11 +3313,11 @@ def attribute_event_to_card(
             }
             return "", "", ev_actor or sid_actor, 0, warn
 
-    # Step 2: Clean unambiguous time-window fallback
-    if ev_ts is not None and windows:
+    # Step 2: Clean unambiguous time-window fallback (indexed O(log Cards + Overlaps))
+    if ev_ts is not None and win_index is not None:
         cand_windows = [
-            w for w in windows
-            if _window_matches(w, ev_ts) and _session_ids_compatible(str(w.get("session_id") or ""), ev_sid)
+            w for w in _query_matching_windows(win_index, ev_ts, ref_now)
+            if _session_ids_compatible(str(w.get("session_id") or ""), ev_sid)
         ]
         cand_uids = sorted({w["card_uid"] for w in cand_windows})
         if len(cand_uids) == 1:
@@ -3088,17 +3378,14 @@ def _classify_unattributed_reason(
         ev_ts = float(raw_ts)
     windows: list[dict[str, Any]] = attr_index.get("windows") or []
     if ev_ts is not None and ev_sid and windows:
-        for w in windows:
-            if ev_ts < float(w["start_ts"]):
-                continue
-            end_ts = w.get("end_ts")
-            if end_ts is None:
-                if ev_ts > now_epoch + 5.0:
-                    continue
-            elif ev_ts > float(end_ts):
-                continue
-            if not _session_ids_compatible(str(w.get("session_id") or ""), ev_sid):
-                return "swarm_worker_session"
+        win_index: dict[str, Any] = attr_index.get("_window_index") or _build_window_interval_index(windows)
+        if _query_matching_windows(
+            win_index,
+            ev_ts,
+            now_epoch,
+            first_incompatible_sid=ev_sid,
+        ):
+            return "swarm_worker_session"
     return "non_card_chat"
 
 
@@ -3144,10 +3431,51 @@ def compute_finops_leaderboard(
     since_days: int | None = None,
     now_epoch: float | None = None,
     billing_mode: str | None = None,
+    *,
+    viewer_clearance_hash: str | None = None,
 ) -> dict[str, Any]:
     """Compute empirical multi-agent FinOps leaderboard combining rollup, ledger, and card state."""
     root = Path(repo_root).expanduser().resolve()
     resolved_billing_mode = resolve_finops_billing_mode(root, billing_mode=billing_mode)
+    eff_viewer_hash = (
+        str(viewer_clearance_hash).strip()
+        if viewer_clearance_hash is not None and str(viewer_clearance_hash).strip()
+        else ("all_private" if include_private else "public_only")
+    )
+    ledger_mt, ledger_sz = _safe_file_mtime_size(cns_device.usage_ledger_path(root))
+    rollup_mt, rollup_sz = _safe_file_mtime_size(finops_rollup_path(root))
+    local_pr_mt, local_pr_sz = _safe_file_mtime_size(local_pricing_path(root))
+    global_pr_mt, global_pr_sz = _safe_file_mtime_size(global_pricing_path())
+    cards_sig = _finops_cards_stat_sig(root)
+    if now_epoch is not None:
+        now_bucket: tuple[str, float | int] = ("exact", float(now_epoch))
+    elif since_days is not None and since_days > 0:
+        now_bucket = ("min", int(time.time() // 60))
+    else:
+        now_bucket = ("all", 0)
+    cache_key = (
+        str(root),
+        eff_viewer_hash,
+        resolved_billing_mode,
+        since_days,
+        epic_filter or "",
+        card_filter or "",
+        bool(include_private),
+        ledger_mt,
+        ledger_sz,
+        rollup_mt,
+        rollup_sz,
+        local_pr_mt,
+        local_pr_sz,
+        global_pr_mt,
+        global_pr_sz,
+        cards_sig,
+        now_bucket,
+    )
+    with _FINOPS_CACHE_LOCK:
+        cached_lb = _FINOPS_LEADERBOARD_CACHE.get(cache_key)
+        if cached_lb is not None:
+            return copy.deepcopy(cached_lb)
     is_subscription_mode = resolved_billing_mode == "subscription"
     cost_basis = (
         "api_equivalent_estimate" if is_subscription_mode else "api_billed_or_estimated"
@@ -3781,7 +4109,7 @@ def compute_finops_leaderboard(
         },
     }
 
-    return {
+    result = {
         "version": 1,
         "generated_at": _utc_iso(),
         "repo_name": root.name,
@@ -3802,6 +4130,12 @@ def compute_finops_leaderboard(
         "pricing_status": pricing_status,
         "pricing_warnings": pricing_warnings,
     }
+    with _FINOPS_CACHE_LOCK:
+        _FINOPS_LEADERBOARD_CACHE.pop(cache_key, None)
+        while len(_FINOPS_LEADERBOARD_CACHE) >= _FINOPS_CACHE_MAX_ENTRIES:
+            _FINOPS_LEADERBOARD_CACHE.pop(next(iter(_FINOPS_LEADERBOARD_CACHE)), None)
+        _FINOPS_LEADERBOARD_CACHE[cache_key] = copy.deepcopy(result)
+    return result
 
 
 build_finops_leaderboard = compute_finops_leaderboard
