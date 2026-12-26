@@ -1,0 +1,24 @@
+EOS Verification Receipt (v2.9.1)
+Card: S2-05
+Epic: EPIC_065_HUB
+Agent: w-s205
+Git HEAD: 2c518dc56616c16a300252b92a8350f2c9b092a9
+Owned Files SHA-256: sha256:f294d3b47e6d142e780f62cfbe6a2c743ae01e1d55cf7a8c720ec9896297e11c
+Writer Tool: antigravity
+Command: /usr/bin/python3 -c 'import os, subprocess, sys; r = os.path.join('"'"'..'"'"', '"'"'swarmcns-hub'"'"'); sys.exit(subprocess.call(['"'"'node'"'"', '"'"'scripts/lint-invariants.mjs'"'"'], cwd=r) or subprocess.call(['"'"'./node_modules/.bin/tsc'"'"', '"'"'--noEmit'"'"'], cwd=r))'
+Status: PASS
+Exit Code: 0
+Started (UTC): 2026-12-26T17:41:18Z
+Finished (UTC): 2026-12-26T17:41:18Z
+Duration (s): 0.567
+Receipt Schema: v2
+Claim Epoch: 0
+Command Argv JSON: ["/usr/bin/python3", "-c", "import os, subprocess, sys; r = os.path.join('..', 'swarmcns-hub'); sys.exit(subprocess.call(['node', 'scripts/lint-invariants.mjs'], cwd=r) or subprocess.call(['./node_modules/.bin/tsc', '--noEmit'], cwd=r))"]
+Parsed Test Summary: no-test-summary (exit=0, stdout_lines=1)
+Holdout Gate: NONE
+
+--- STDOUT ---
+lint-invariants: PASS (24 file(s) scanned, 0 violations)
+
+--- STDERR ---
+

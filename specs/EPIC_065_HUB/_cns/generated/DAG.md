@@ -4,15 +4,11 @@
 
 ## Ready now (status todo, every dependency done)
 
-### Lane (no lane)
-
-#### Stream (no stream)
-
-- [S2-01](../work/S2-01.md) — Companion repo swarmcns/swarmcns-hub bootstrap, wrangler.jsonc, D1 0001_init.sql & Miniflare harness
+_None._
 
 ## In progress
 
-_None._
+- [S4-01](../work/S4-01.md) — Zero-mock E2E, Cold Cross-Model @verifier, Approval-Gated Cloudflare Provisioning & Season 0 Launch Gate
 
 ## Blocked
 
@@ -24,7 +20,7 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-9 cards: S2-01 (todo) → S2-02 (todo) → S2-03 (todo) → S2-05 (todo) → S2-06 (todo) → S3-01 (todo) → S3-02 (todo) → S3-04 (todo) → S4-01 (todo)
+1 cards: S4-01 (in_progress)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -34,50 +30,7 @@ graph TD
   classDef in_progress fill:#dbeafe,stroke:#1d4ed8
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
-  subgraph stage_S2 [S2]
-    S2_01["S2-01 · Companion repo swarmcns/swarmcns-hub bootstrap, wrangler.js…"]:::todo
-    S2_02["S2-02 · GitHub OAuth PKCE, CSRF/Turnstile Edge AppSec & RS256 OIDC…"]:::todo
-    S2_03["S2-03 · 3-layer moderation, Proposed->Active voting, Cron/Queue 50-…"]:::todo
-    S2_04["S2-04 · Append-only 4-axis Cred ledger, Trust Tiers, anti-slop/coll…"]:::todo
-    S2_05["S2-05 · 4-Oracle judging engine (lean4_kernel/empirical_repro), 7d…"]:::todo
-    S2_06["S2-06 · Pull-based Admin/Steward Control Plane (/api/v1/admin/*), 1…"]:::todo
-  end
-  subgraph stage_S3 [S3]
-    S3_01["S3-01 · hub.swarmcns.ai Navy & Coral UI (Explore, Duels Arena, 1-Cl…"]:::todo
-    S3_02["S3-02 · Viral Highlights Engine (1200x630 OpenGraph Cards, Embeddab…"]:::todo
-    S3_03["S3-03 · Pinned reusable swarmcns/hub-evaluator & Season 0 Flagship…"]:::todo
-    S3_04["S3-04 · Autonomous distribution engine: Broadcast Queue, Grokbot/@s…"]:::todo
-  end
   subgraph stage_S4 [S4]
-    S4_01["S4-01 · Zero-mock E2E, Cold Cross-Model @verifier, Approval-Gated C…"]:::todo
+    S4_01["S4-01 · Zero-mock E2E, Cold Cross-Model @verifier, Approval-Gated C…"]:::in_progress
   end
-  S2_01 --> S2_02
-  S2_02 --> S2_03
-  S2_02 --> S2_04
-  S2_02 --> S2_05
-  S2_03 --> S2_05
-  S2_04 --> S2_05
-  S2_02 --> S2_06
-  S2_03 --> S2_06
-  S2_04 --> S2_06
-  S2_05 --> S2_06
-  S2_03 --> S3_01
-  S2_04 --> S3_01
-  S2_05 --> S3_01
-  S2_06 --> S3_01
-  S2_04 --> S3_02
-  S2_05 --> S3_02
-  S3_01 --> S3_02
-  S2_04 --> S3_03
-  S2_05 --> S3_03
-  S2_03 --> S3_04
-  S2_04 --> S3_04
-  S2_05 --> S3_04
-  S2_06 --> S3_04
-  S3_02 --> S3_04
-  S2_05 --> S4_01
-  S2_06 --> S4_01
-  S3_02 --> S4_01
-  S3_03 --> S4_01
-  S3_04 --> S4_01
 ```
