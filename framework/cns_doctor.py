@@ -175,6 +175,56 @@ _HISTORICAL_EOS_REF_RE = re.compile(
 )
 
 
+# Matches only the exact missing-mirror integrity error emitted for v2 verification receipts
+# on completed historical epics that predate the append-only verify_receipts.jsonl ledger.
+_PRE_LEDGER_MISSING_MIRROR_RE = re.compile(
+    r"^[^:\r\n]+: verification receipt integrity failed: v2 verification receipt "
+    r"[^\r\n]+ \[sha256:[0-9a-f]{12,64}\] was not recorded in "
+    r"(?:\.cns-local/|\.eos-local/)?verify_receipts\.jsonl\.$"
+)
+
+
+def _is_complete_epic_status(ep: Any, *, repo_root: Path, em: Any) -> bool:
+    """Return True iff ``EPIC.md`` frontmatter ``status`` is strictly ``"complete"``.
+
+    Fail-closed: any missing file, symlink, storage error, or invalid YAML returns False.
+    Reads via ``_store_read_text`` storage SPI so no raw file-IO is introduced.
+    """
+    try:
+        loaded_ep = ep
+        meta_dir = getattr(loaded_ep, "meta_dir", None) or getattr(loaded_ep, "eos", None)
+        if meta_dir is None:
+            load_fn = getattr(em, "load_epic", None)
+            if not callable(load_fn):
+                return False
+            loaded_ep = load_fn(ep, repo_root=repo_root)
+            meta_dir = getattr(loaded_ep, "meta_dir", None) or getattr(loaded_ep, "eos", None)
+        if meta_dir is None:
+            return False
+        meta_path = Path(meta_dir)
+        if meta_path.is_symlink():
+            return False
+        epic_md = meta_path / "EPIC.md"
+        if epic_md.is_symlink() or not epic_md.is_file():
+            return False
+        raw_text = _store_read_text(epic_md, repo_root=repo_root)
+        split_fn = getattr(em, "split_front_matter", None)
+        if not callable(split_fn):
+            return False
+        fm_text, _body, _lines = split_fn(raw_text)
+        if not fm_text:
+            return False
+        fm = cns_config.yaml_safe_load(fm_text)
+        if not isinstance(fm, dict):
+            return False
+        raw_status = fm.get("status")
+        if not isinstance(raw_status, str):
+            return False
+        return raw_status.strip().lower() == "complete"
+    except Exception:  # noqa: BLE001 - fail-closed on any unreadable/malformed EPIC.md
+        return False
+
+
 def _utc_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
@@ -6084,7 +6134,12 @@ def run_doctor(
         )
 
     # 4. Legacy epic compatibility summary (DOC-05)
-    epic_summary: dict[str, Any] = {"epics_checked": 0, "epics_failing": 0, "failing": []}
+    epic_summary: dict[str, Any] = {
+        "epics_checked": 0,
+        "epics_failing": 0,
+        "failing": [],
+        "pre_ledger_historical": [],
+    }
     em = epic_mod
     if check_epics:
         if em is None:
@@ -6137,7 +6192,16 @@ def run_doctor(
                 )
                 parsed = json.loads(proc.stdout) if proc.stdout.strip() else None
                 if isinstance(parsed, dict) and isinstance(parsed.get("epic_summary"), dict):
-                    epic_summary = parsed["epic_summary"]
+                    epic_summary = dict(parsed["epic_summary"])
+                    epic_summary.setdefault("epics_checked", 0)
+                    epic_summary.setdefault("epics_failing", 0)
+                    epic_summary.setdefault("failing", [])
+                    raw_pre = epic_summary.get("pre_ledger_historical")
+                    epic_summary["pre_ledger_historical"] = (
+                        [x for x in raw_pre if isinstance(x, dict)]
+                        if isinstance(raw_pre, list)
+                        else []
+                    )
                 else:
                     err_hint = (proc.stderr or "").strip().splitlines()
                     reason = err_hint[-1] if err_hint else f"exit code {proc.returncode}"
@@ -6180,10 +6244,24 @@ def run_doctor(
                     epic_summary["failing"].append({"epic": ep.name, "errors": [str(exc)]})
                     continue
                 if not rep.ok:
-                    epic_summary["epics_failing"] += 1
-                    epic_summary["failing"].append(
-                        {"epic": ep.name, "error_count": len(rep.errors), "sample": rep.errors[:3]}
-                    )
+                    raw_errors = [str(e) for e in (rep.errors or ())]
+                    if (
+                        raw_errors
+                        and _is_complete_epic_status(ep, repo_root=root, em=em)
+                        and all(_PRE_LEDGER_MISSING_MIRROR_RE.fullmatch(e) for e in raw_errors)
+                    ):
+                        epic_summary["pre_ledger_historical"].append(
+                            {
+                                "epic": ep.name,
+                                "error_count": len(raw_errors),
+                                "sample": raw_errors[:3],
+                            }
+                        )
+                    else:
+                        epic_summary["epics_failing"] += 1
+                        epic_summary["failing"].append(
+                            {"epic": ep.name, "error_count": len(raw_errors), "sample": raw_errors[:3]}
+                        )
 
         if epic_summary.get("epics_failing", 0) > 0:
             sample_names = ", ".join(x["epic"] for x in epic_summary["failing"][:5])
@@ -6200,6 +6278,29 @@ def run_doctor(
                     f"Run `{cli_cmd} validate --strict --epic <EPIC_DIR>` to inspect legacy epic errors."
                 ),
                 details={"failing": epic_summary["failing"][:10]},
+            )
+
+        pre_ledger_list = [
+            x for x in (epic_summary.get("pre_ledger_historical") or []) if isinstance(x, dict)
+        ]
+        if pre_ledger_list:
+            sample_pre = ", ".join(str(x.get("epic") or "") for x in pre_ledger_list[:5])
+            total_pre_errs = sum(int(x.get("error_count") or 0) for x in pre_ledger_list)
+            _add(
+                code="DOC-05",
+                category="legacy_epics",
+                severity="info",
+                path="specs/",
+                summary=(
+                    f"{len(pre_ledger_list)} completed pre-ledger epic(s) have "
+                    f"{total_pre_errs} historical receipt(s) not recorded in `verify_receipts.jsonl` "
+                    f"(0 tamper mismatches): {sample_pre}."
+                ),
+                recommendation=(
+                    "No action required for historical completed epics prior to the append-only "
+                    "receipt ledger; active epics and any SHA-256 or mirror mismatches remain warnings."
+                ),
+                details={"pre_ledger_historical": pre_ledger_list[:20]},
             )
 
         # 5. Forgotten / stale open cards across epics (DOC-06)
