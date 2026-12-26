@@ -396,6 +396,8 @@
       } catch (_e) {}
       return 500;
     })(),
+    hebbianEdgeLimitUserSet: false,
+    hebbianLegendOpen: false,
     hebbianRelFilters: {
       depends_on: true,
       decisions: true,
@@ -2175,12 +2177,14 @@
   // --- Utilities ---
   let dagCleanup = null;
   let hebbianCleanup = null;
+  let hebbianThemeRedraw = null;
 
   function stopHebbianRuntime() {
     if (typeof hebbianCleanup === "function") {
       try { hebbianCleanup(); } catch (e) {}
       hebbianCleanup = null;
     }
+    hebbianThemeRedraw = null;
   }
 
   function stopDagRuntime() {
@@ -3025,9 +3029,20 @@
   }
 
   // --- Theme toggle ---
+  let _currentThemeMode = "system";
+  let _systemThemeMql = null;
+  let _systemThemeListenerBound = false;
+
+  function _notifyThemeAppearanceChanged() {
+    if (typeof hebbianThemeRedraw === "function") {
+      try { hebbianThemeRedraw(); } catch (_e) {}
+    }
+  }
+
   function applyTheme(mode, persist, opts) {
     const options = opts && typeof opts === "object" ? opts : {};
     const normMode = mode === "light" || mode === "dark" ? mode : "system";
+    _currentThemeMode = normMode;
     const meta = _HAS_DOCUMENT ? document.querySelector('meta[name="color-scheme"]') : null;
     if (normMode === "light" || normMode === "dark") {
       if (meta) meta.content = normMode;
@@ -3048,6 +3063,7 @@
         btn.setAttribute("aria-pressed", String(btn.dataset.theme === normMode));
       });
     }
+    _notifyThemeAppearanceChanged();
   }
 
   function initTheme() {
@@ -3065,6 +3081,23 @@
         applyTheme(ev.newValue === "light" || ev.newValue === "dark" ? ev.newValue : "system", false, { broadcast: false });
       }
     });
+    if (!_systemThemeListenerBound && _HAS_WINDOW && typeof window.matchMedia === "function") {
+      try {
+        _systemThemeMql = window.matchMedia("(prefers-color-scheme: dark)");
+        const onSystemSchemeChange = () => {
+          if (_currentThemeMode === "system") {
+            _notifyThemeAppearanceChanged();
+          }
+        };
+        if (_systemThemeMql && typeof _systemThemeMql.addEventListener === "function") {
+          _systemThemeMql.addEventListener("change", onSystemSchemeChange);
+          _systemThemeListenerBound = true;
+        } else if (_systemThemeMql && typeof _systemThemeMql.addListener === "function") {
+          _systemThemeMql.addListener(onSystemSchemeChange);
+          _systemThemeListenerBound = true;
+        }
+      } catch (_e) {}
+    }
   }
 
   // --- Multi-Monitor Pop-Out & Cross-Window Live Sync ---
@@ -18889,6 +18922,86 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
   const HEBBIAN_TENSION_RELS = new Set(["contradicts", "refutes"]);
   const HEBBIAN_SPATIAL_CELL = 64;
   const HEBBIAN_MACRO_AUTO_THRESHOLD = 120;
+  const HEBBIAN_MACRO_FULL_DEFAULT_CAP = 120;
+  const HEBBIAN_MACRO_COLLISION_PAD = 26;
+
+  function _tHebbian(key, fallback, vars) {
+    const val = t(key, vars);
+    if (val && val !== key) return val;
+    const tpl = String(fallback == null ? key : fallback);
+    if (!vars || typeof vars !== "object") return tpl;
+    return tpl.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, name) => (
+      Object.prototype.hasOwnProperty.call(vars, name) && vars[name] !== undefined && vars[name] !== null
+        ? String(vars[name])
+        : match
+    ));
+  }
+
+  function _buildHebbianLegendBodyHtml(viewMode) {
+    if (viewMode === "macro") {
+      return `
+        <div class="hebbian-legend-section">
+          <div class="hebbian-legend-section-title">${esc(_tHebbian("hebbian.legend.macro_nodes_heading", "Epic Super-Nodes"))}</div>
+          <ul class="hebbian-legend-list">
+            <li><span class="hebbian-leg-glyph" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 18 18"><circle cx="9" cy="9" r="7" fill="none" stroke="var(--border-strong)" stroke-width="1.6"/><circle cx="9" cy="9" r="3.5" fill="var(--bg-subtle)" stroke="var(--border-strong)" stroke-width="1.2"/></svg></span><span>${esc(_tHebbian("hebbian.legend.macro_radius", "Circle size = total cards & items in the epic"))}</span></li>
+            <li><span class="hebbian-leg-glyph" aria-hidden="true"><span class="pill pill-mono bidi-iso" dir="ltr" style="font-size:9px;padding:1px 4px">E64</span></span><span>${esc(_tHebbian("hebbian.legend.macro_center", "Center tag = epic ID + total node count"))}</span></li>
+            <li><span class="hebbian-leg-glyph" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 18 18"><circle cx="9" cy="9" r="6.5" fill="none" stroke="var(--border)" stroke-width="1.5"/><path d="M9 2.5 A6.5 6.5 0 1 1 2.9 11.4" fill="none" stroke="#10b981" stroke-width="2.4" stroke-linecap="round"/></svg></span><span>${esc(_tHebbian("hebbian.legend.macro_progress", "Green inner ring = completion fraction (done items)"))}</span></li>
+            <li><span class="hebbian-leg-glyph" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 18 18"><circle cx="9" cy="9" r="7" fill="none" stroke="#ec4899" stroke-width="3" opacity="0.28"/><circle cx="9" cy="9" r="6" fill="none" stroke="#f97316" stroke-width="1.8"/></svg></span><span>${esc(_tHebbian("hebbian.legend.macro_live_halo", "Solid orange/pink halo = live agent recall activity"))}</span></li>
+            <li><span class="hebbian-leg-glyph" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 18 18"><circle cx="9" cy="9" r="6.5" fill="none" stroke="#d97706" stroke-width="1.7" stroke-dasharray="3.2 2.2"/></svg></span><span>${esc(_tHebbian("hebbian.legend.macro_backfill_halo", "Dashed amber halo = seeded backfill activity"))}</span></li>
+            <li><span class="hebbian-leg-glyph" aria-hidden="true"><span class="pill pill-mono bidi-iso" dir="ltr" style="font-size:9px;padding:1px 4px">GLB</span></span><span>${esc(_tHebbian("hebbian.legend.macro_global", "GLB (GLOBAL) = unscoped repo-level decisions & docs"))}</span></li>
+            <li><span class="hebbian-leg-glyph" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 18 18"><circle cx="9" cy="9" r="6.5" fill="none" stroke="var(--text-muted)" stroke-width="1.6" stroke-dasharray="2.5 2.5"/></svg></span><span>${esc(_tHebbian("hebbian.legend.macro_isolated", "Outer dashed ring = isolated epics (0 visible cross-epic links)"))}</span></li>
+          </ul>
+        </div>
+        <div class="hebbian-legend-section">
+          <div class="hebbian-legend-section-title">${esc(_tHebbian("hebbian.legend.macro_lanes_heading", "Highway Lanes"))}</div>
+          <ul class="hebbian-legend-list">
+            <li><span class="hebbian-leg-line" style="border-top:2.5px solid #3b82f6" aria-hidden="true"></span><span>${esc(_tHebbian("hebbian.legend.lane_lineage", "Lineage — depends_on & promoted_from"))}</span></li>
+            <li><span class="hebbian-leg-line" style="border-top:2.5px solid #8b5cf6" aria-hidden="true"></span><span>${esc(_tHebbian("hebbian.legend.lane_governance", "Governance — decisions & spec links"))}</span></li>
+            <li><span class="hebbian-leg-line" style="border-top:2.5px dashed #64748b" aria-hidden="true"></span><span>${esc(_tHebbian("hebbian.legend.lane_code_overlap", "Code overlap — shared owns_paths files"))}</span></li>
+            <li><span class="hebbian-leg-line" style="border-top:2.5px dashed #d97706" aria-hidden="true"></span><span>${esc(_tHebbian("hebbian.legend.lane_backfill", "Backfill seed — historical reinforced trail"))}</span></li>
+            <li><span class="hebbian-leg-line is-live" aria-hidden="true"></span><span>${esc(_tHebbian("hebbian.legend.lane_live", "Live recall — glowing orange→pink trail"))}</span></li>
+            <li><span class="hebbian-leg-glyph" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 18 18"><circle cx="9" cy="9" r="4.5" fill="#dc2626" stroke="var(--bg-surface)" stroke-width="1.2"/></svg></span><span>${esc(_tHebbian("hebbian.legend.macro_tension", "Red midpoint dot = tension (contradicts / conflict)"))}</span></li>
+          </ul>
+        </div>
+      `;
+    }
+    return `
+      <div class="hebbian-legend-section">
+        <div class="hebbian-legend-section-title">${esc(_tHebbian("hebbian.legend.detail_shapes_heading", "Node Shapes"))}</div>
+        <ul class="hebbian-legend-list">
+          <li><span class="hebbian-leg-glyph" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5" fill="#3b82f6"/></svg></span><span>${esc(_tHebbian("hebbian.legend.shape_card", "Circle — Card"))}</span></li>
+          <li><span class="hebbian-leg-glyph" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 16 16"><polygon points="8,2 14,8 8,14 2,8" fill="#8b5cf6"/></svg></span><span>${esc(_tHebbian("hebbian.legend.shape_decision", "Diamond — Decision"))}</span></li>
+          <li><span class="hebbian-leg-glyph" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 16 16"><rect x="3" y="3" width="10" height="10" rx="2" fill="#10b981"/></svg></span><span>${esc(_tHebbian("hebbian.legend.shape_spec", "Square — Spec"))}</span></li>
+          <li><span class="hebbian-leg-glyph" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 16 16"><polygon points="8,2.5 14,13 2,13" fill="#f59e0b"/></svg></span><span>${esc(_tHebbian("hebbian.legend.shape_ledger", "Triangle — Ledger"))}</span></li>
+        </ul>
+      </div>
+      <div class="hebbian-legend-section">
+        <div class="hebbian-legend-section-title">${esc(_tHebbian("hebbian.legend.detail_rings_heading", "Provenance & Highlight Rings"))}</div>
+        <ul class="hebbian-legend-list">
+          <li><span class="hebbian-leg-glyph" aria-hidden="true"><span class="legend-dot" style="background:transparent;border:2px solid #16a34a"></span></span><span>${esc(t("graphs.hebbian_prov_receipt"))}</span></li>
+          <li><span class="hebbian-leg-glyph" aria-hidden="true"><span class="legend-dot" style="background:transparent;border:2px solid #6366f1"></span></span><span>${esc(t("graphs.hebbian_prov_reviewed"))}</span></li>
+          <li><span class="hebbian-leg-glyph" aria-hidden="true"><span class="legend-dot" style="background:transparent;border:1.5px dashed var(--border-strong)"></span></span><span>${esc(t("graphs.hebbian_prov_unverified"))}</span></li>
+          <li><span class="hebbian-leg-glyph" aria-hidden="true"><span class="legend-dot" style="background:transparent;border:2px solid #06b6d4"></span></span><span>${esc(_tHebbian("hebbian.legend.ring_query_anchor", "Cyan / dashed purple = query anchor / bridge"))}</span></li>
+        </ul>
+      </div>
+      <div class="hebbian-legend-section">
+        <div class="hebbian-legend-section-title">${esc(t("graphs.hebbian_heat_title"))}</div>
+        <div class="hebbian-heat-bar"></div>
+        <div class="hebbian-heat-ticks">
+          <span>${esc(t("graphs.hebbian_heat_cold"))}</span>
+          <span>${esc(t("graphs.hebbian_heat_warm"))}</span>
+          <span>${esc(t("graphs.hebbian_heat_hot"))}</span>
+          <span>${esc(t("graphs.hebbian_heat_peak"))}</span>
+        </div>
+        <ul class="hebbian-legend-list" style="margin-top:8px">
+          <li><span class="hebbian-leg-line" style="border-top:2.2px solid #64748b" aria-hidden="true"></span><span>${esc(_tHebbian("hebbian.legend.detail_solid", "Solid line — structural / live recall trail"))}</span></li>
+          <li><span class="hebbian-leg-line" style="border-top:2.2px dashed #64748b" aria-hidden="true"></span><span>${esc(_tHebbian("hebbian.legend.detail_dashed_owns", "Dashed slate — code overlap (owns_paths)"))}</span></li>
+          <li><span class="hebbian-leg-line" style="border-top:2.2px dashed #d97706" aria-hidden="true"></span><span>${esc(_tHebbian("hebbian.legend.detail_dashed_seed", "Dashed amber — seeded backfill trail"))}</span></li>
+          <li><span class="hebbian-leg-line" style="border-top:2.2px dotted #dc2626" aria-hidden="true"></span><span>${esc(_tHebbian("hebbian.legend.detail_dotted_tension", "Dotted red — tension (contradicts / conflict)"))}</span></li>
+        </ul>
+      </div>
+    `;
+  }
 
   function normalizeHebbianEdgeLimit(raw) {
     if (typeof raw === "number") {
@@ -19393,6 +19506,14 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     const lens = state.hebbianLens || "semantic";
     const hotSource = state.hebbianHotSource === "live" ? "live" : "all";
     const minW = Math.max(0, Number(state.hebbianMinWeight) || 0);
+    const crossOnly = Boolean(state.hebbianCrossEpicOnly);
+    const rawLimit = Number(state.hebbianEdgeLimit);
+    const edgeLimit = Number.isFinite(rawLimit) && rawLimit >= 0 ? Math.floor(rawLimit) : 500;
+    const effectiveCap = edgeLimit === 0
+      ? 0
+      : (lens === "full" && !state.hebbianEdgeLimitUserSet && edgeLimit === 500
+        ? Math.min(edgeLimit, HEBBIAN_MACRO_FULL_DEFAULT_CAP)
+        : edgeLimit);
     const relFilters = _normalizeHebbianRelFilters(state.hebbianRelFilters);
     const globalQ = (state.globalQuery || "").trim();
 
@@ -19517,34 +19638,69 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         sb.hasBackfill = true;
       }
       if (HEBBIAN_TENSION_RELS.has(e.rel)) hw.tensionCount += 1;
-      sa.crossEpicDegree += 1;
-      sb.crossEpicDegree += 1;
+    }
 
+    const allHighways = Array.from(laneMap.values());
+    allHighways.forEach((hw) => {
+      hw.width = Math.min(9.5, 1.3 + Math.log2(1 + hw.count) * 1.35);
+    });
+    // Deterministic priority: live recall > reinforced > cross-epic weight > edge count > key
+    allHighways.sort((a, b) => {
+      const aHasLive = a.liveCount > 0 ? 1 : 0;
+      const bHasLive = b.liveCount > 0 ? 1 : 0;
+      if (bHasLive !== aHasLive) return bHasLive - aHasLive;
+      if (b.liveCount !== a.liveCount) return b.liveCount - a.liveCount;
+      const aReinforced = (a.liveCount + a.backfillCount) > 0 ? 1 : 0;
+      const bReinforced = (b.liveCount + b.backfillCount) > 0 ? 1 : 0;
+      if (bReinforced !== aReinforced) return bReinforced - aReinforced;
+      if (b.backfillCount !== a.backfillCount) return b.backfillCount - a.backfillCount;
+      if (Math.abs(b.totalEffective - a.totalEffective) > 1e-9) return b.totalEffective - a.totalEffective;
+      if (b.count !== a.count) return b.count - a.count;
+      return a.key.localeCompare(b.key);
+    });
+
+    const totalHighways = allHighways.length;
+    const macroCapped = effectiveCap > 0 && totalHighways > effectiveCap;
+    const highways = macroCapped ? allHighways.slice(0, effectiveCap) : allHighways;
+
+    // Recompute visible degrees, linkedEpics, and KPI rollups from rendered highways
+    let visibleCrossEdges = 0;
+    let visibleLiveEdges = 0;
+    let visibleBackfillEdges = 0;
+    let visibleReinforcedHighways = 0;
+
+    highways.forEach((hw) => {
+      visibleCrossEdges += hw.count;
+      visibleLiveEdges += hw.liveCount;
+      visibleBackfillEdges += hw.backfillCount;
+      if (hw.liveCount > 0 || hw.backfillCount > 0) visibleReinforcedHighways += 1;
+
+      const sa = superByEpic.get(hw.from);
+      const sb = superByEpic.get(hw.to);
+      if (!sa || !sb) return;
+      sa.crossEpicDegree += hw.count;
+      sb.crossEpicDegree += hw.count;
       const updateLink = (src, other) => {
         if (!src.linkedEpics.has(other)) {
           src.linkedEpics.set(other, { epicId: other, count: 0, liveCount: 0, backfillCount: 0, tensionCount: 0 });
         }
         const lk = src.linkedEpics.get(other);
-        lk.count += 1;
-        if (isLive) lk.liveCount += 1;
-        else if (isBackfill) lk.backfillCount += 1;
-        if (HEBBIAN_TENSION_RELS.has(e.rel)) lk.tensionCount += 1;
+        lk.count += hw.count;
+        lk.liveCount += hw.liveCount;
+        lk.backfillCount += hw.backfillCount;
+        lk.tensionCount += hw.tensionCount;
       };
-      updateLink(sa, eb);
-      updateLink(sb, ea);
-    }
+      updateLink(sa, hw.to);
+      updateLink(sb, hw.from);
+    });
 
-    const superNodes = Array.from(superByEpic.values()).filter((s) => s.totalNodes > 0);
+    const allSuperNodes = Array.from(superByEpic.values()).filter((s) => s.totalNodes > 0);
+    const superNodes = crossOnly ? allSuperNodes.filter((s) => s.crossEpicDegree > 0) : allSuperNodes;
+    const filteredIsolatedCount = allSuperNodes.length - superNodes.length;
     superNodes.forEach((s) => {
       s.radius = Math.max(18, Math.min(44, 18 + Math.sqrt(s.totalNodes) * 2.2));
     });
     superNodes.sort((a, b) => (b.crossEpicDegree - a.crossEpicDegree) || (b.totalNodes - a.totalNodes) || a.id.localeCompare(b.id));
-
-    const highways = Array.from(laneMap.values());
-    highways.forEach((hw) => {
-      hw.width = Math.min(9.5, 1.3 + Math.log2(1 + hw.count) * 1.35);
-    });
-    highways.sort((a, b) => (b.liveCount - a.liveCount) || (b.count - a.count) || a.key.localeCompare(b.key));
 
     const adjByNode = new Map();
     highways.forEach((hw, idx) => {
@@ -19558,9 +19714,18 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       nodes: superNodes,
       highways,
       adjByNode,
+      totalHighways,
+      capped: macroCapped,
+      capLimit: effectiveCap,
       totalCrossEdges,
+      visibleCrossEdges,
       totalLiveEdges,
       totalBackfillEdges,
+      visibleLiveEdges,
+      visibleBackfillEdges,
+      visibleReinforcedHighways,
+      filteredIsolatedCount,
+      crossEpicOnly: crossOnly,
     };
   }
 
@@ -19691,21 +19856,38 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     const nCount = nodes.length;
     const eCount = edges.length;
     if (nCount === 0) {
-      const emptyLayout = { key: cacheKey, pos, minX: 0, minY: 0, width: 960, height: 560 };
+      const emptyLayout = { key: cacheKey, pos, minX: 0, minY: 0, width: 960, height: 560, macroMeta: null };
       state.hebbianLayoutCache = emptyLayout;
       return emptyLayout;
     }
 
     const isMacro = Boolean(options.macro);
+    const connectedIds = new Set();
+    if (isMacro) {
+      for (let i = 0; i < eCount; i += 1) {
+        const e = edges[i];
+        if (e && e.from && e.to && e.from !== e.to) {
+          connectedIds.add(e.from);
+          connectedIds.add(e.to);
+        }
+      }
+    }
+    const activeNodes = isMacro ? nodes.filter((n) => connectedIds.has(n.id)) : nodes;
+    const isolatedNodes = isMacro
+      ? nodes.filter((n) => !connectedIds.has(n.id)).sort((a, b) => String(a.id).localeCompare(String(b.id)))
+      : [];
+    const activeCount = activeNodes.length;
+    const densityScale = isMacro ? Math.max(1, Math.sqrt(Math.max(1, activeCount) / 16)) : 1;
+
     const groups = new Map();
-    nodes.forEach((n) => {
+    activeNodes.forEach((n) => {
       const gKey = isMacro ? "__macro__" : (n.epic_id || `kind:${n.kind || "doc"}`);
       if (!groups.has(gKey)) groups.set(gKey, []);
       groups.get(gKey).push(n);
     });
     const groupKeys = Array.from(groups.keys()).sort((a, b) => groups.get(b).length - groups.get(a).length || a.localeCompare(b));
     const goldenAngle = Math.PI * (3 - Math.sqrt(5));
-    const clusterSpread = isMacro ? 150 : (nCount <= 25 ? 110 : nCount <= 90 ? 155 : 210);
+    const clusterSpread = isMacro ? Math.round(160 * densityScale) : (nCount <= 25 ? 110 : nCount <= 90 ? 155 : 210);
     const groupCenters = new Map();
 
     groupKeys.forEach((gKey, gIdx) => {
@@ -19715,14 +19897,14 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       const cy = Math.sin(angle) * radius;
       groupCenters.set(gKey, { x: cx, y: cy });
       const members = groups.get(gKey);
-      const ringR = isMacro ? Math.max(120, Math.min(340, members.length * 16)) : Math.max(28, Math.min(130, members.length * 7.5));
+      const ringR = isMacro ? Math.max(130, Math.min(480, members.length * 18)) : Math.max(28, Math.min(130, members.length * 7.5));
       members.forEach((n, mIdx) => {
         const jitter = (_hebbianHashString(n.id) - 0.5) * 0.35;
         const a = isMacro ? (mIdx * goldenAngle) : ((mIdx / Math.max(1, members.length)) * Math.PI * 2 + jitter);
         const r = members.length === 1
           ? 0
           : isMacro
-          ? (85 * Math.sqrt(mIdx + 1))
+          ? (95 * Math.sqrt(mIdx + 1))
           : ringR * (0.45 + 0.55 * ((mIdx % 3) / 2));
         pos.set(n.id, {
           x: cx + Math.cos(a) * r,
@@ -19736,9 +19918,12 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
 
     // Scaled iterations for 60 FPS across 7,900+ edges
     const iterations = eCount > 3000 ? 24 : eCount > 1200 ? 32 : nCount > 240 ? 45 : 68;
-    const cellSize = isMacro ? 200 : 115;
-    const repulseK = isMacro ? 14000 : 2600;
-    const idealDist = isMacro ? 210 : (nCount <= 30 ? 115 : nCount <= 120 ? 88 : 74);
+    const cellSize = isMacro ? Math.round(220 * densityScale) : 115;
+    const repulseK = isMacro ? Math.round(16000 * densityScale) : 2600;
+    const idealDist = isMacro
+      ? Math.round(180 + Math.min(190, Math.sqrt(Math.max(1, activeCount)) * 24))
+      : (nCount <= 30 ? 115 : nCount <= 120 ? 88 : 74);
+    const springDamp = isMacro ? (1 + Math.max(0, Math.sqrt(Math.max(1, activeCount)) - 4) * 0.14) : 1;
 
     // Pre-resolve edge tuples once outside the force loop to eliminate per-iteration Map.get overhead
     const edgeTuples = [];
@@ -19751,112 +19936,270 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         ? idealDist
         : (e.cross_epic ? idealDist * 1.45 : idealDist * (e.reinforced ? 0.85 : 1.0));
       const weight = isMacro
-        ? (0.04 + Math.min(0.08, Math.log2(1 + (Number(e.count) || 1)) * 0.015))
+        ? ((0.04 + Math.min(0.06, Math.log2(1 + (Number(e.count) || 1)) * 0.012)) / springDamp)
         : (0.045 + Math.min(0.08, Number(e.effective_weight || 0.5) * 0.045));
       edgeTuples.push([pa, pb, weight, target]);
     }
 
-    const posList = nodes.map((n) => ({ id: n.id, p: pos.get(n.id) }));
+    const posList = activeNodes.map((n) => ({ id: n.id, p: pos.get(n.id) }));
 
-    for (let it = 0; it < iterations; it += 1) {
-      const temp = Math.max(0.08, 1 - it / iterations);
-      const grid = new Map();
+    if (posList.length > 0) {
+      for (let it = 0; it < iterations; it += 1) {
+        const temp = Math.max(0.08, 1 - it / iterations);
+        const grid = new Map();
 
-      for (let i = 0; i < posList.length; i += 1) {
-        const entry = posList[i];
-        const gx = Math.floor(entry.p.x / cellSize);
-        const gy = Math.floor(entry.p.y / cellSize);
-        const gk = `${gx},${gy}`;
-        let bucket = grid.get(gk);
-        if (!bucket) {
-          bucket = [];
-          grid.set(gk, bucket);
+        for (let i = 0; i < posList.length; i += 1) {
+          const entry = posList[i];
+          const gx = Math.floor(entry.p.x / cellSize);
+          const gy = Math.floor(entry.p.y / cellSize);
+          const gk = `${gx},${gy}`;
+          let bucket = grid.get(gk);
+          if (!bucket) {
+            bucket = [];
+            grid.set(gk, bucket);
+          }
+          bucket.push(entry);
         }
-        bucket.push(entry);
-      }
 
-      const maxD2 = cellSize * cellSize * 2.2;
-      for (let i = 0; i < posList.length; i += 1) {
-        const a = posList[i];
-        const p = a.p;
-        const gx = Math.floor(p.x / cellSize);
-        const gy = Math.floor(p.y / cellSize);
-        for (let dx = -1; dx <= 1; dx += 1) {
-          for (let dy = -1; dy <= 1; dy += 1) {
-            const bucket = grid.get(`${gx + dx},${gy + dy}`);
-            if (!bucket) continue;
-            for (let k = 0; k < bucket.length; k += 1) {
-              const b = bucket[k];
-              if (b === a) continue;
-              const q = b.p;
-              let rx = p.x - q.x;
-              let ry = p.y - q.y;
-              let d2 = rx * rx + ry * ry;
-              if (d2 < 4) {
-                rx = (_hebbianHashString(a.id + b.id) - 0.5) * 4;
-                ry = (_hebbianHashString(b.id + a.id) - 0.5) * 4;
-                d2 = rx * rx + ry * ry + 1;
+        const maxD2 = cellSize * cellSize * 2.2;
+        for (let i = 0; i < posList.length; i += 1) {
+          const a = posList[i];
+          const p = a.p;
+          const gx = Math.floor(p.x / cellSize);
+          const gy = Math.floor(p.y / cellSize);
+          for (let dx = -1; dx <= 1; dx += 1) {
+            for (let dy = -1; dy <= 1; dy += 1) {
+              const bucket = grid.get(`${gx + dx},${gy + dy}`);
+              if (!bucket) continue;
+              for (let k = 0; k < bucket.length; k += 1) {
+                const b = bucket[k];
+                if (b === a) continue;
+                const q = b.p;
+                let rx = p.x - q.x;
+                let ry = p.y - q.y;
+                let d2 = rx * rx + ry * ry;
+                if (d2 < 4) {
+                  rx = (_hebbianHashString(a.id + b.id) - 0.5) * 4;
+                  ry = (_hebbianHashString(b.id + a.id) - 0.5) * 4;
+                  d2 = rx * rx + ry * ry + 1;
+                }
+                if (d2 > maxD2) continue;
+                const d = Math.sqrt(d2);
+                const f = (repulseK / d2) * temp;
+                p.vx += (rx / d) * f;
+                p.vy += (ry / d) * f;
               }
-              if (d2 > maxD2) continue;
-              const d = Math.sqrt(d2);
-              const f = (repulseK / d2) * temp;
-              p.vx += (rx / d) * f;
-              p.vy += (ry / d) * f;
             }
           }
         }
+
+        for (let i = 0; i < edgeTuples.length; i += 1) {
+          const tup = edgeTuples[i];
+          const pa = tup[0];
+          const pb = tup[1];
+          const weight = tup[2];
+          const target = tup[3];
+          const dx = pb.x - pa.x;
+          const dy = pb.y - pa.y;
+          const dist = Math.max(1, Math.sqrt(dx * dx + dy * dy));
+          const force = (dist - target) * weight * temp;
+          const fx = (dx / dist) * force;
+          const fy = (dy / dist) * force;
+          pa.vx += fx;
+          pa.vy += fy;
+          pb.vx -= fx;
+          pb.vy -= fy;
+        }
+
+        const maxStep = (isMacro ? 34 : 26) * temp + 2;
+        for (let i = 0; i < posList.length; i += 1) {
+          const p = posList[i].p;
+          const c = groupCenters.get(p.gKey);
+          if (c && !isMacro) {
+            p.vx += (c.x - p.x) * 0.014 * temp;
+            p.vy += (c.y - p.y) * 0.014 * temp;
+          }
+          p.vx -= p.x * 0.004 * temp;
+          p.vy -= p.y * 0.004 * temp;
+          const spd = Math.sqrt(p.vx * p.vx + p.vy * p.vy);
+          if (spd > maxStep) {
+            p.vx = (p.vx / spd) * maxStep;
+            p.vy = (p.vy / spd) * maxStep;
+          }
+          p.x += p.vx;
+          p.y += p.vy;
+          p.vx *= 0.65;
+          p.vy *= 0.65;
+        }
+      }
+    }
+
+    let macroMeta = null;
+    if (isMacro) {
+      const colPad = HEBBIAN_MACRO_COLLISION_PAD;
+      const separateCircleList = (list, maxPasses) => {
+        if (list.length < 2) return;
+        const sorted = list.slice().sort((a, b) => String(a.id).localeCompare(String(b.id)));
+        for (let pass = 0; pass < maxPasses; pass += 1) {
+          let moved = false;
+          for (let i = 0; i < sorted.length; i += 1) {
+            const na = sorted[i];
+            const pa = pos.get(na.id);
+            const ra = Number(na.radius) || 18;
+            for (let j = i + 1; j < sorted.length; j += 1) {
+              const nb = sorted[j];
+              const pb = pos.get(nb.id);
+              const rb = Number(nb.radius) || 18;
+              const minDist = ra + rb + colPad;
+              let dx = pb.x - pa.x;
+              let dy = pb.y - pa.y;
+              let dist = Math.sqrt(dx * dx + dy * dy);
+              if (dist >= minDist) continue;
+              if (dist < 0.001) {
+                const ang = _hebbianHashString(`${na.id}|${nb.id}`) * Math.PI * 2;
+                dx = Math.cos(ang);
+                dy = Math.sin(ang);
+                dist = 1;
+              }
+              const push = (minDist - dist + 0.25) * 0.5;
+              const ux = dx / dist;
+              const uy = dy / dist;
+              pa.x -= ux * push;
+              pa.y -= uy * push;
+              pb.x += ux * push;
+              pb.y += uy * push;
+              moved = true;
+            }
+          }
+          if (!moved) break;
+        }
+      };
+
+      // 1. Deterministic circle-collision separation for connected macro super-nodes
+      separateCircleList(activeNodes, 64);
+
+      // 2. Compute cluster center & outer halo radius for isolated degree-0 epics
+      let cx = 0;
+      let cy = 0;
+      if (activeNodes.length > 0) {
+        activeNodes.forEach((n) => {
+          const p = pos.get(n.id);
+          cx += p.x;
+          cy += p.y;
+        });
+        cx /= activeNodes.length;
+        cy /= activeNodes.length;
+      }
+      let innerMaxR = 0;
+      activeNodes.forEach((n) => {
+        const p = pos.get(n.id);
+        const r = Number(n.radius) || 18;
+        const d = Math.hypot(p.x - cx, p.y - cy) + r + colPad;
+        if (d > innerMaxR) innerMaxR = d;
+      });
+
+      let haloRingRadius = 0;
+      const isolatedIds = new Set();
+      if (isolatedNodes.length > 0) {
+        const maxIsoR = isolatedNodes.reduce((acc, n) => Math.max(acc, Number(n.radius) || 18), 18);
+        let sumChord = 0;
+        for (let i = 0; i < isolatedNodes.length; i += 1) {
+          const ra = Number(isolatedNodes[i].radius) || 18;
+          const rb = Number(isolatedNodes[(i + 1) % isolatedNodes.length].radius) || 18;
+          sumChord += ra + rb + colPad + 12;
+        }
+        const minRingForCircumference = isolatedNodes.length === 1 ? 0 : (sumChord / (Math.PI * 2)) * 1.1;
+        const minRingForCluster = activeNodes.length > 0 ? (innerMaxR + maxIsoR + 58) : Math.max(110, minRingForCircumference);
+        haloRingRadius = Math.max(minRingForCluster, minRingForCircumference);
+
+        isolatedNodes.forEach((n, idx) => {
+          const theta = -Math.PI / 2 + (idx / isolatedNodes.length) * Math.PI * 2;
+          pos.set(n.id, {
+            x: cx + Math.cos(theta) * haloRingRadius,
+            y: cy + Math.sin(theta) * haloRingRadius,
+            vx: 0,
+            vy: 0,
+            gKey: "__isolated__",
+          });
+          isolatedIds.add(n.id);
+        });
+
+        // Final radial separation guard so every pair across ALL macro nodes satisfies >= rA + rB + 26px
+        const allSorted = nodes.slice().sort((a, b) => String(a.id).localeCompare(String(b.id)));
+        for (let pass = 0; pass < 32; pass += 1) {
+          let moved = false;
+          for (let i = 0; i < allSorted.length; i += 1) {
+            const na = allSorted[i];
+            const pa = pos.get(na.id);
+            const ra = Number(na.radius) || 18;
+            for (let j = i + 1; j < allSorted.length; j += 1) {
+              const nb = allSorted[j];
+              const pb = pos.get(nb.id);
+              const rb = Number(nb.radius) || 18;
+              const minDist = ra + rb + colPad;
+              let dx = pb.x - pa.x;
+              let dy = pb.y - pa.y;
+              let dist = Math.sqrt(dx * dx + dy * dy);
+              if (dist >= minDist) continue;
+              if (dist < 0.001) {
+                const ang = _hebbianHashString(`${na.id}|${nb.id}`) * Math.PI * 2;
+                dx = Math.cos(ang);
+                dy = Math.sin(ang);
+                dist = 1;
+              }
+              const gap = minDist - dist + 0.35;
+              const aIso = isolatedIds.has(na.id);
+              const bIso = isolatedIds.has(nb.id);
+              const ux = dx / dist;
+              const uy = dy / dist;
+              if (aIso && !bIso) {
+                pa.x -= ux * gap;
+                pa.y -= uy * gap;
+              } else if (bIso && !aIso) {
+                pb.x += ux * gap;
+                pb.y += uy * gap;
+              } else {
+                pa.x -= ux * (gap * 0.5);
+                pa.y -= uy * (gap * 0.5);
+                pb.x += ux * (gap * 0.5);
+                pb.y += uy * (gap * 0.5);
+              }
+              moved = true;
+            }
+          }
+          if (!moved) break;
+        }
       }
 
-      for (let i = 0; i < edgeTuples.length; i += 1) {
-        const tup = edgeTuples[i];
-        const pa = tup[0];
-        const pb = tup[1];
-        const weight = tup[2];
-        const target = tup[3];
-        const dx = pb.x - pa.x;
-        const dy = pb.y - pa.y;
-        const dist = Math.max(1, Math.sqrt(dx * dx + dy * dy));
-        const force = (dist - target) * weight * temp;
-        const fx = (dx / dist) * force;
-        const fy = (dy / dist) * force;
-        pa.vx += fx;
-        pa.vy += fy;
-        pb.vx -= fx;
-        pb.vy -= fy;
-      }
-
-      const maxStep = (isMacro ? 34 : 26) * temp + 2;
-      for (let i = 0; i < posList.length; i += 1) {
-        const p = posList[i].p;
-        const c = groupCenters.get(p.gKey);
-        if (c && !isMacro) {
-          p.vx += (c.x - p.x) * 0.014 * temp;
-          p.vy += (c.y - p.y) * 0.014 * temp;
-        }
-        p.vx -= p.x * 0.004 * temp;
-        p.vy -= p.y * 0.004 * temp;
-        const spd = Math.sqrt(p.vx * p.vx + p.vy * p.vy);
-        if (spd > maxStep) {
-          p.vx = (p.vx / spd) * maxStep;
-          p.vy = (p.vy / spd) * maxStep;
-        }
-        p.x += p.vx;
-        p.y += p.vy;
-        p.vx *= 0.65;
-        p.vy *= 0.65;
-      }
+      macroMeta = {
+        center: { x: cx, y: cy },
+        haloRingRadius,
+        connectedCount: activeNodes.length,
+        isolatedCount: isolatedNodes.length,
+        isolatedIds: Array.from(isolatedIds),
+      };
     }
 
     let minX = Infinity;
     let minY = Infinity;
     let maxX = -Infinity;
     let maxY = -Infinity;
-    pos.forEach((p) => {
-      if (p.x < minX) minX = p.x;
-      if (p.y < minY) minY = p.y;
-      if (p.x > maxX) maxX = p.x;
-      if (p.y > maxY) maxY = p.y;
+    nodes.forEach((n) => {
+      const p = pos.get(n.id);
+      if (!p) return;
+      const r = isMacro ? ((Number(n.radius) || 18) + 22) : 0;
+      if (p.x - r < minX) minX = p.x - r;
+      if (p.y - r < minY) minY = p.y - r;
+      if (p.x + r > maxX) maxX = p.x + r;
+      if (p.y + r > maxY) maxY = p.y + r;
     });
+    if (macroMeta && macroMeta.haloRingRadius > 0) {
+      const hr = macroMeta.haloRingRadius + 44;
+      if (macroMeta.center.x - hr < minX) minX = macroMeta.center.x - hr;
+      if (macroMeta.center.y - hr < minY) minY = macroMeta.center.y - hr;
+      if (macroMeta.center.x + hr > maxX) maxX = macroMeta.center.x + hr;
+      if (macroMeta.center.y + hr > maxY) maxY = macroMeta.center.y + hr;
+    }
     const pad = isMacro ? 96 : 76;
     const layout = {
       key: cacheKey,
@@ -19866,6 +20209,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       width: Math.max(480, Math.ceil(maxX - minX + pad * 2)),
       height: Math.max(360, Math.ceil(maxY - minY + pad * 2)),
       iterations,
+      macroMeta,
     };
     state.hebbianLayoutCache = layout;
     return layout;
@@ -20588,6 +20932,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       hoverMacroEpic,
       hoverHighwayKey,
       focusedEpicId,
+      macroMeta,
     } = params;
 
     ctx.clearRect(0, 0, w, h);
@@ -20598,10 +20943,26 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     const surfaceBg = vars["--bg-surface"] || "#ffffff";
     const textPrimary = vars["--text-primary"] || "#0f172a";
     const textSecondary = vars["--text-secondary"] || "#475569";
+    const textMuted = vars["--text-muted"] || "#64748b";
     const borderStrong = vars["--border-strong"] || "#cbd5e1";
     const accent = vars["--accent"] || "#2563eb";
     const focusEpic = hoverMacroEpic || selectedMacroEpic;
     const dimMode = Boolean(focusEpic || hoverHighwayKey);
+    const isolatedSet = new Set(macroMeta && Array.isArray(macroMeta.isolatedIds) ? macroMeta.isolatedIds : []);
+
+    // Subtle outer halo guide ring for degree-0 isolated epics
+    if (macroMeta && macroMeta.isolatedCount > 0 && macroMeta.haloRingRadius > 0) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.setLineDash([7, 6]);
+      ctx.arc(macroMeta.center.x, macroMeta.center.y, macroMeta.haloRingRadius, 0, Math.PI * 2);
+      ctx.strokeStyle = borderStrong;
+      ctx.globalAlpha = dimMode ? 0.25 : 0.65;
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
 
     // Draw curved Bézier highways first
     for (let i = 0; i < highways.length; i += 1) {
@@ -20709,12 +21070,24 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       }
 
       // Main circle
+      const isIsolated = isolatedSet.has(s.id) || (s.crossEpicDegree === 0 && !s.hasLiveRecall && !s.hasBackfill);
+      if (isIsolated && !s.hasLiveRecall && !s.hasBackfill) {
+        ctx.beginPath();
+        ctx.setLineDash([4, 3]);
+        ctx.arc(p.x, p.y, s.radius + 3.5, 0, Math.PI * 2);
+        ctx.strokeStyle = textMuted;
+        ctx.globalAlpha = dimMode && !active ? 0.2 : 0.72;
+        ctx.lineWidth = 1.3;
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.globalAlpha = dimMode && !active ? 0.28 : 1.0;
+      }
       ctx.beginPath();
       ctx.arc(p.x, p.y, s.radius, 0, Math.PI * 2);
       ctx.fillStyle = vars["--bg-elevated"] || vars["--bg-card"] || surfaceBg;
       ctx.fill();
-      ctx.lineWidth = 2.0;
-      ctx.strokeStyle = s.hasLiveRecall ? "#f97316" : s.hasBackfill ? "#d97706" : borderStrong;
+      ctx.lineWidth = isIsolated ? 2.2 : 2.0;
+      ctx.strokeStyle = s.hasLiveRecall ? "#f97316" : s.hasBackfill ? "#d97706" : (isIsolated ? textMuted : borderStrong);
       ctx.stroke();
 
       // Progress ring (done fraction)
@@ -20814,6 +21187,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       state.hebbianLens,
       hotSource,
       edgeLimit,
+      state.hebbianEdgeLimitUserSet ? 1 : 0,
       _hebbianRelFilterKey(relFilters),
       state.hebbianEpic,
       state.hebbianCrossEpicOnly ? 1 : 0,
@@ -20826,21 +21200,41 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     const layout = viewMode === "macro"
       ? layoutHebbianGraph(macro.nodes, macro.highways, layoutKey, { macro: true })
       : layoutHebbianGraph(nodes, edges, layoutKey, { macro: false });
-    const { pos, minX, minY, width: worldW, height: worldH } = layout;
+    const { pos, minX, minY, width: worldW, height: worldH, macroMeta } = layout;
+
+    const kpiNodesLabel = viewMode === "macro"
+      ? _tHebbian("hebbian.kpi.visible_epics", "Visible Epics")
+      : t("graphs.hebbian_kpi_nodes");
+    const kpiEdgesLabel = viewMode === "macro"
+      ? _tHebbian("hebbian.kpi.visible_highways", "Visible Highways")
+      : t("graphs.hebbian_kpi_edges");
+    const kpiHotLabel = viewMode === "macro"
+      ? _tHebbian("hebbian.kpi.reinforced_trails", "Reinforced Trails")
+      : t("graphs.hebbian_kpi_hot");
+    const kpiCrossLabel = viewMode === "macro"
+      ? _tHebbian("hebbian.kpi.cross_epic_edges", "Cross-Epic Edges")
+      : t("graphs.hebbian_kpi_cross");
 
     const kpiNodes = viewMode === "macro" ? macro.nodes.length : nodes.length;
     const kpiEdges = viewMode === "macro" ? macro.highways.length : edges.length;
+    const kpiEdgesTitle = viewMode === "macro" && macro.capped
+      ? _tHebbian("hebbian.macro.top_lanes_chip", "Top {shown} of {total} lanes", { shown: macro.highways.length, total: macro.totalHighways })
+      : "";
     const visibleHotCount = viewMode === "macro"
-      ? macro.totalLiveEdges + macro.totalBackfillEdges
+      ? macro.visibleReinforcedHighways
       : edges.filter((e) => e.reinforced).length;
     const visibleCrossCount = viewMode === "macro"
-      ? macro.totalCrossEdges
+      ? macro.visibleCrossEdges
       : edges.filter((e) => e.cross_epic).length;
     const peakBoost = viewMode === "macro"
       ? macro.highways.reduce((acc, hw) => Math.max(acc, Number(hw.maxBoost) || 1.0), 1.0)
       : edges.reduce((acc, e) => Math.max(acc, Number(e.hebbian_boost) || 1.0), 1.0);
     const hasQuery = queryIds.size > 0;
     const hasContent = viewMode === "macro" ? macro.nodes.length > 0 : nodes.length > 0;
+    const legendOpen = Boolean(state.hebbianLegendOpen);
+    const legendTitle = viewMode === "macro"
+      ? _tHebbian("hebbian.legend.title_macro", "Key — Macro View")
+      : _tHebbian("hebbian.legend.title_detail", "Key — Detail View");
 
     // Inspector panel HTML (Macro Epic Summary OR Detail Selected Edge/Node)
     let inspectorHtml = `<div class="empty-state" style="padding:18px 12px">${esc(t("graphs.hebbian_select_prompt"))}</div>`;
@@ -21112,6 +21506,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
             </form>
           ` : ""}
           <div style="display:flex;align-items:center;gap:6px;margin-inline-start:auto;flex-wrap:wrap">
+            <button type="button" class="btn btn-sm" id="hebLegendToggle" aria-expanded="${legendOpen ? "true" : "false"}" aria-controls="hebLegendPopover" title="${esc(_tHebbian("hebbian.legend.toggle_title", "Toggle visual key & legend"))}">${esc(_tHebbian("hebbian.legend.toggle_label", "Key / Legend"))}</button>
             <button type="button" class="btn btn-sm" id="hebZoomOut" aria-label="${esc(t("graphs.zoom_out"))}" title="${esc(t("graphs.zoom_out"))} (−)">−</button>
             <span id="hebZoomPct" style="min-width:44px;text-align:center;font-family:var(--font-mono);font-size:12px">100%</span>
             <button type="button" class="btn btn-sm" id="hebZoomIn" aria-label="${esc(t("graphs.zoom_in"))}" title="${esc(t("graphs.zoom_in"))} (+)">+</button>
@@ -21123,16 +21518,25 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       </div>
 
       <div class="hebbian-kpi-strip">
-        <div class="hebbian-kpi-card"><span class="hebbian-kpi-label">${esc(t("graphs.hebbian_kpi_nodes"))}</span><span class="hebbian-kpi-val">${kpiNodes}</span></div>
-        <div class="hebbian-kpi-card"><span class="hebbian-kpi-label">${esc(t("graphs.hebbian_kpi_edges"))}</span><span class="hebbian-kpi-val">${kpiEdges}</span></div>
-        <div class="hebbian-kpi-card"><span class="hebbian-kpi-label">${esc(t("graphs.hebbian_kpi_hot"))}</span><span class="hebbian-kpi-val ${visibleHotCount > 0 ? "is-hot" : ""}">${visibleHotCount}</span></div>
-        <div class="hebbian-kpi-card"><span class="hebbian-kpi-label">${esc(t("graphs.hebbian_kpi_cross"))}</span><span class="hebbian-kpi-val">${visibleCrossCount}</span></div>
+        <div class="hebbian-kpi-card"><span class="hebbian-kpi-label">${esc(kpiNodesLabel)}</span><span class="hebbian-kpi-val">${kpiNodes}</span></div>
+        <div class="hebbian-kpi-card"${kpiEdgesTitle ? ` title="${esc(kpiEdgesTitle)}"` : ""}><span class="hebbian-kpi-label">${esc(kpiEdgesLabel)}</span><span class="hebbian-kpi-val">${kpiEdges}</span></div>
+        <div class="hebbian-kpi-card"><span class="hebbian-kpi-label">${esc(kpiHotLabel)}</span><span class="hebbian-kpi-val ${visibleHotCount > 0 ? "is-hot" : ""}">${visibleHotCount}</span></div>
+        <div class="hebbian-kpi-card"><span class="hebbian-kpi-label">${esc(kpiCrossLabel)}</span><span class="hebbian-kpi-val">${visibleCrossCount}</span></div>
         <div class="hebbian-kpi-card"><span class="hebbian-kpi-label">${esc(t("graphs.hebbian_kpi_peak"))}</span><span class="hebbian-kpi-val ${peakBoost > 1.25 ? "is-peak" : peakBoost > 1.001 ? "is-hot" : ""}">${peakBoost.toFixed(2)}×</span></div>
       </div>
 
       <div class="hebbian-layout">
         <div class="hebbian-stage${hasQuery ? " has-query" : ""}" id="hebbianStage" tabindex="0" aria-label="${esc(t("graphs.hebbian_canvas_aria"))}">
           <div id="hebbianA11yLive" class="sr-only" aria-live="polite"></div>
+          <div class="hebbian-legend-popover" id="hebLegendPopover" role="dialog" aria-label="${esc(legendTitle)}"${legendOpen ? "" : " hidden"}>
+            <div class="hebbian-legend-popover-head">
+              <strong>${esc(legendTitle)}</strong>
+              <button type="button" class="btn btn-sm hebbian-legend-close" id="hebLegendClose" aria-label="${esc(_tHebbian("hebbian.legend.close_aria", "Close legend"))}">×</button>
+            </div>
+            <div class="hebbian-legend-popover-body">
+              ${_buildHebbianLegendBodyHtml(viewMode)}
+            </div>
+          </div>
           ${
             hasContent
               ? `
@@ -21142,7 +21546,11 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
                       ? `<span class="hebbian-stage-chip">${esc(t("graphs.hebbian_macro_highways_chip", { epics: macro.nodes.length, lanes: macro.highways.length }))}</span>`
                       : (hasQuery ? `<span class="hebbian-stage-chip is-query">${esc(t("graphs.hebbian_query_summary", { anchors: anchorIds.size, bridges: bridgeIds.size }))}</span>` : "<span></span>")
                   }
-                  ${viewMode === "detail" && capped ? `<span class="hebbian-stage-chip">${esc(t("graphs.hebbian_capped_notice", { shown: edges.length, total: totalMatchingEdges }))}</span>` : ""}
+                  ${
+                    viewMode === "macro" && macro.capped
+                      ? `<span class="hebbian-stage-chip">${esc(_tHebbian("hebbian.macro.top_lanes_chip", "Top {shown} of {total} lanes", { shown: macro.highways.length, total: macro.totalHighways }))}</span>`
+                      : (viewMode === "detail" && capped ? `<span class="hebbian-stage-chip">${esc(t("graphs.hebbian_capped_notice", { shown: edges.length, total: totalMatchingEdges }))}</span>` : "")
+                  }
                 </div>
                 <canvas class="hebbian-canvas" id="hebbianCanvas" role="img" aria-label="${esc(t("graphs.hebbian_canvas_aria"))}"></canvas>
                 <div class="hebbian-tooltip" id="hebbianTooltip" hidden></div>
@@ -21298,6 +21706,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     if (edgeLimitSel) {
       edgeLimitSel.addEventListener("change", (ev) => {
         state.hebbianEdgeLimit = writeHebbianEdgeLimit(ev.target.value);
+        state.hebbianEdgeLimitUserSet = true;
         state.hebbianZoom = null;
         renderHebbianGraph(el, { skipFetch: true });
       });
@@ -21436,14 +21845,63 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       });
     });
 
+    // Pop-open mode-aware Key / Legend popover wiring (closed by default; works even if canvas is empty)
+    const legendToggleBtn = document.getElementById("hebLegendToggle");
+    const legendPopover = document.getElementById("hebLegendPopover");
+    const legendCloseBtn = document.getElementById("hebLegendClose");
+    const setLegendOpen = (open, returnFocus) => {
+      const next = Boolean(open);
+      state.hebbianLegendOpen = next;
+      if (legendPopover) legendPopover.hidden = !next;
+      if (legendToggleBtn) legendToggleBtn.setAttribute("aria-expanded", next ? "true" : "false");
+      if (!next && returnFocus && legendToggleBtn && typeof legendToggleBtn.focus === "function") {
+        try { legendToggleBtn.focus(); } catch (_e) {}
+      }
+    };
+    if (legendToggleBtn) {
+      legendToggleBtn.addEventListener("click", (ev) => {
+        if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+        setLegendOpen(!state.hebbianLegendOpen, false);
+      });
+    }
+    if (legendCloseBtn) {
+      legendCloseBtn.addEventListener("click", () => setLegendOpen(false, true));
+    }
+    const onLegendDocPointerDown = (ev) => {
+      if (!state.hebbianLegendOpen || !legendPopover) return;
+      const target = ev && ev.target;
+      if (legendPopover.contains && target && legendPopover.contains(target)) return;
+      if (legendToggleBtn && legendToggleBtn.contains && target && legendToggleBtn.contains(target)) return;
+      setLegendOpen(false, false);
+    };
+    const onLegendDocKeyDown = (ev) => {
+      if (!state.hebbianLegendOpen) return;
+      if (ev && ev.key === "Escape") {
+        if (typeof ev.preventDefault === "function") ev.preventDefault();
+        setLegendOpen(false, true);
+      }
+    };
+    if (_HAS_DOCUMENT) {
+      document.addEventListener("pointerdown", onLegendDocPointerDown);
+      document.addEventListener("keydown", onLegendDocKeyDown);
+    }
+
     // Interactive HiDPI 2D Canvas Pan / Zoom / Hit-Testing / Drag / Keyboard Nav
     const stage = document.getElementById("hebbianStage");
     const canvas = document.getElementById("hebbianCanvas");
     const tooltip = document.getElementById("hebbianTooltip");
-    if (!stage || !canvas || !hasContent) return;
+    if (!stage || !canvas || !hasContent) {
+      hebbianCleanup = () => {
+        if (_HAS_DOCUMENT) {
+          document.removeEventListener("pointerdown", onLegendDocPointerDown);
+          document.removeEventListener("keydown", onLegendDocKeyDown);
+        }
+      };
+      return;
+    }
 
     const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
-    const vars = resolveThemeVarsMap();
+    let vars = resolveThemeVarsMap();
     const spatialGrid = viewMode === "detail" ? buildHebbianEdgeSpatialGrid(edges, pos, HEBBIAN_SPATIAL_CELL) : null;
     let activeSpatialGrid = spatialGrid;
 
@@ -21452,6 +21910,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     let hoverMacroEpic = null;
     let hoverHighwayKey = null;
     let rafId = 0;
+    let drawPending = false;
 
     const getStageRect = () => {
       const r = stage.getBoundingClientRect();
@@ -21459,6 +21918,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     };
 
     const drawFrame = () => {
+      drawPending = false;
       rafId = 0;
       if (!ctx) return;
       const rect = getStageRect();
@@ -21490,6 +21950,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
           hoverMacroEpic,
           hoverHighwayKey,
           focusedEpicId: focusedItem ? focusedItem.id : null,
+          macroMeta,
         });
       } else {
         _drawHebbianDetailCanvas(ctx, rect.w, rect.h, {
@@ -21518,9 +21979,11 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     };
 
     const scheduleDraw = () => {
-      if (rafId) return;
+      if (drawPending) return;
       if (_HAS_WINDOW && typeof window.requestAnimationFrame === "function") {
-        rafId = window.requestAnimationFrame(drawFrame);
+        drawPending = true;
+        const id = window.requestAnimationFrame(drawFrame);
+        if (drawPending) rafId = id;
       } else {
         drawFrame();
       }
@@ -21874,6 +22337,11 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
           returnToMacro();
         }
       } else if (ev.key === "Escape") {
+        if (state.hebbianLegendOpen) {
+          ev.preventDefault();
+          setLegendOpen(false, true);
+          return;
+        }
         state.hebbianSelectedNodeId = null;
         state.hebbianSelectedEdgeKey = null;
         state.hebbianSelectedMacroEpic = null;
@@ -21896,6 +22364,11 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     stage.addEventListener("keydown", onKeyDown);
     window.addEventListener("resize", onResize);
 
+    hebbianThemeRedraw = () => {
+      vars = resolveThemeVarsMap();
+      scheduleDraw();
+    };
+
     hebbianCleanup = () => {
       if (rafId && _HAS_WINDOW && typeof window.cancelAnimationFrame === "function") {
         window.cancelAnimationFrame(rafId);
@@ -21910,6 +22383,10 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       stage.removeEventListener("wheel", onWheel);
       stage.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("resize", onResize);
+      if (_HAS_DOCUMENT) {
+        document.removeEventListener("pointerdown", onLegendDocPointerDown);
+        document.removeEventListener("keydown", onLegendDocKeyDown);
+      }
     };
   }
 
@@ -23704,89 +24181,351 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     return null;
   }
 
-  function resolveCssVarsInString(str, varsMap) {
+  function _findMatchingParen(str, openIdx) {
+    let depth = 0;
+    for (let i = openIdx; i < str.length; i += 1) {
+      const ch = str[i];
+      if (ch === "(") depth += 1;
+      else if (ch === ")") {
+        depth -= 1;
+        if (depth === 0) return i;
+      }
+    }
+    return -1;
+  }
+
+  function _splitTopLevelArgs(argStr) {
+    const parts = [];
+    let depth = 0;
+    let start = 0;
+    for (let i = 0; i < argStr.length; i += 1) {
+      const ch = argStr[i];
+      if (ch === "(") depth += 1;
+      else if (ch === ")") depth = Math.max(0, depth - 1);
+      else if (ch === "," && depth === 0) {
+        parts.push(argStr.slice(start, i));
+        start = i + 1;
+      }
+    }
+    parts.push(argStr.slice(start));
+    return parts;
+  }
+
+  function _isUnresolvedCssColorFn(str) {
+    return /(?:^|[\s,(])(?:light-dark|var)\s*\(/i.test(String(str || ""));
+  }
+
+  function detectActiveThemeIsDark(opts) {
+    if (opts && typeof opts.isDark === "boolean") return opts.isDark;
+    if (_HAS_DOCUMENT && document.documentElement) {
+      const root = document.documentElement;
+      const dataTheme = typeof root.getAttribute === "function"
+        ? String(root.getAttribute("data-theme") || "").trim().toLowerCase()
+        : "";
+      if (dataTheme === "dark") return true;
+      if (dataTheme === "light") return false;
+      if (root.classList && typeof root.classList.contains === "function") {
+        if (root.classList.contains("dark")) return true;
+        if (root.classList.contains("light")) return false;
+      }
+      if (typeof document.querySelector === "function") {
+        const meta = document.querySelector('meta[name="color-scheme"]');
+        const metaVal = meta
+          ? String((meta.getAttribute && meta.getAttribute("content")) || meta.content || "").trim().toLowerCase()
+          : "";
+        if (metaVal === "dark") return true;
+        if (metaVal === "light") return false;
+      }
+      if (typeof getComputedStyle === "function") {
+        const cs = getComputedStyle(root);
+        const csScheme = cs && cs.colorScheme ? String(cs.colorScheme).trim().toLowerCase() : "";
+        if (csScheme === "dark") return true;
+        if (csScheme === "light") return false;
+      }
+    }
+    if (_HAS_WINDOW && typeof window.matchMedia === "function") {
+      try {
+        const mql = window.matchMedia("(prefers-color-scheme: dark)");
+        return Boolean(mql && mql.matches);
+      } catch (_e) {}
+    }
+    return false;
+  }
+
+  function _lookupCssVarValue(name, varsMap, cs) {
+    if (varsMap && Object.prototype.hasOwnProperty.call(varsMap, name)) {
+      const v = varsMap[name];
+      if (v && String(v).trim()) return String(v).trim();
+    }
+    if (cs && typeof cs.getPropertyValue === "function") {
+      const cv = cs.getPropertyValue(name);
+      if (cv && String(cv).trim()) {
+        const trimmed = String(cv).trim();
+        if (varsMap && !Object.prototype.hasOwnProperty.call(varsMap, name)) {
+          varsMap[name] = trimmed;
+        }
+        return trimmed;
+      }
+    }
+    return "";
+  }
+
+  function resolveCssVarsInString(str, varsMap, cs) {
     let out = String(str || "");
-    for (let pass = 0; pass < 3; pass += 1) {
-      const next = out.replace(/var\(\s*(--[A-Za-z0-9_-]+)\s*(?:,\s*([^)]+))?\)/g, (_m, name, fb) => {
-        const val = varsMap && varsMap[name];
-        if (val && String(val).trim()) return String(val).trim();
-        return fb ? String(fb).trim() : _m;
-      });
-      if (next === out) break;
-      out = next;
+    for (let pass = 0; pass < 8; pass += 1) {
+      let changed = false;
+      let rebuilt = "";
+      let idx = 0;
+      const lower = out.toLowerCase();
+      while (idx < out.length) {
+        const hit = lower.indexOf("var(", idx);
+        if (hit < 0) {
+          rebuilt += out.slice(idx);
+          break;
+        }
+        if (hit > 0 && /[A-Za-z0-9_-]/.test(out[hit - 1])) {
+          rebuilt += out.slice(idx, hit + 4);
+          idx = hit + 4;
+          continue;
+        }
+        const openIdx = hit + 3;
+        const closeIdx = _findMatchingParen(out, openIdx);
+        if (closeIdx < 0) {
+          rebuilt += out.slice(idx);
+          break;
+        }
+        rebuilt += out.slice(idx, hit);
+        const inner = out.slice(openIdx + 1, closeIdx);
+        const parts = _splitTopLevelArgs(inner);
+        const name = String(parts[0] || "").trim();
+        const fb = parts.length > 1 ? parts.slice(1).join(",").trim() : "";
+        const val = /^--[A-Za-z0-9_-]+$/.test(name) ? _lookupCssVarValue(name, varsMap, cs) : "";
+        if (val) {
+          rebuilt += val;
+          changed = true;
+        } else if (fb) {
+          rebuilt += fb;
+          changed = true;
+        } else {
+          rebuilt += out.slice(hit, closeIdx + 1);
+        }
+        idx = closeIdx + 1;
+      }
+      out = rebuilt;
+      if (!changed) break;
     }
     return out;
   }
 
-  function resolveCssColorMix(expr, varsMap) {
-    let out = resolveCssVarsInString(expr, varsMap);
-    out = out.replace(/color-mix\(\s*in\s+srgb\s*,\s*([^,)]+?)\s+([\d.]+)%\s*,\s*([^)]+?)\s*\)/gi, (_m, c1Raw, pctRaw, c2Raw) => {
-      const p1 = Math.max(0, Math.min(100, parseFloat(pctRaw))) / 100;
-      const p2 = 1 - p1;
-      const rgb1 = parseCssColorToRgb(c1Raw.trim());
-      const rgb2 = parseCssColorToRgb(c2Raw.trim());
-      if (!rgb1 || !rgb2) return c1Raw.trim();
-      const r = Math.round(rgb1[0] * p1 + rgb2[0] * p2);
-      const g = Math.round(rgb1[1] * p1 + rgb2[1] * p2);
-      const b = Math.round(rgb1[2] * p1 + rgb2[2] * p2);
-      const a = +(rgb1[3] * p1 + rgb2[3] * p2).toFixed(3);
-      return a < 1 ? `rgba(${r}, ${g}, ${b}, ${a})` : `rgb(${r}, ${g}, ${b})`;
-    });
+  function resolveCssLightDark(expr, isDark, varsMap, cs, _depth) {
+    const depth = Number(_depth) || 0;
+    if (depth > 8) return String(expr || "");
+    let out = resolveCssVarsInString(expr, varsMap, cs);
+    for (let pass = 0; pass < 8; pass += 1) {
+      let changed = false;
+      let rebuilt = "";
+      let idx = 0;
+      const lower = out.toLowerCase();
+      while (idx < out.length) {
+        const hit = lower.indexOf("light-dark(", idx);
+        if (hit < 0) {
+          rebuilt += out.slice(idx);
+          break;
+        }
+        if (hit > 0 && /[A-Za-z0-9_-]/.test(out[hit - 1])) {
+          rebuilt += out.slice(idx, hit + 11);
+          idx = hit + 11;
+          continue;
+        }
+        const openIdx = hit + 10;
+        const closeIdx = _findMatchingParen(out, openIdx);
+        if (closeIdx < 0) {
+          rebuilt += out.slice(idx);
+          break;
+        }
+        rebuilt += out.slice(idx, hit);
+        const inner = out.slice(openIdx + 1, closeIdx);
+        const args = _splitTopLevelArgs(inner);
+        if (args.length >= 2) {
+          const picked = (isDark ? args[1] : args[0]).trim();
+          rebuilt += resolveCssLightDark(picked, isDark, varsMap, cs, depth + 1).trim();
+          changed = true;
+        } else {
+          rebuilt += out.slice(hit, closeIdx + 1);
+        }
+        idx = closeIdx + 1;
+      }
+      out = resolveCssVarsInString(rebuilt, varsMap, cs);
+      if (!changed && !/light-dark\s*\(/i.test(out)) break;
+      if (!changed) break;
+    }
+    return out.trim();
+  }
+
+  function resolveCssColorMix(expr, varsMap, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const cs = options.cs || null;
+    const isDark = typeof options.isDark === "boolean" ? options.isDark : detectActiveThemeIsDark();
+    let out = resolveCssLightDark(expr, isDark, varsMap, cs, 0);
+    for (let pass = 0; pass < 6; pass += 1) {
+      let changed = false;
+      let rebuilt = "";
+      let idx = 0;
+      const lower = out.toLowerCase();
+      while (idx < out.length) {
+        const hit = lower.indexOf("color-mix(", idx);
+        if (hit < 0) {
+          rebuilt += out.slice(idx);
+          break;
+        }
+        if (hit > 0 && /[A-Za-z0-9_-]/.test(out[hit - 1])) {
+          rebuilt += out.slice(idx, hit + 10);
+          idx = hit + 10;
+          continue;
+        }
+        const openIdx = hit + 9;
+        const closeIdx = _findMatchingParen(out, openIdx);
+        if (closeIdx < 0) {
+          rebuilt += out.slice(idx);
+          break;
+        }
+        rebuilt += out.slice(idx, hit);
+        const inner = out.slice(openIdx + 1, closeIdx);
+        const args = _splitTopLevelArgs(inner);
+        if (args.length === 3 && /^in\s+srgb$/i.test(args[0].trim())) {
+          const leftMatch = args[1].trim().match(/^([\s\S]+?)\s+([\d.]+)%$/);
+          if (leftMatch) {
+            const c1 = resolveCssLightDark(leftMatch[1].trim(), isDark, varsMap, cs, 1);
+            const c2 = resolveCssLightDark(args[2].trim(), isDark, varsMap, cs, 1);
+            const p1 = Math.max(0, Math.min(100, parseFloat(leftMatch[2]))) / 100;
+            const p2 = 1 - p1;
+            const rgb1 = parseCssColorToRgb(c1);
+            const rgb2 = parseCssColorToRgb(c2);
+            if (rgb1 && rgb2) {
+              const r = Math.round(rgb1[0] * p1 + rgb2[0] * p2);
+              const g = Math.round(rgb1[1] * p1 + rgb2[1] * p2);
+              const b = Math.round(rgb1[2] * p1 + rgb2[2] * p2);
+              const a = +(rgb1[3] * p1 + rgb2[3] * p2).toFixed(3);
+              rebuilt += a < 1 ? `rgba(${r}, ${g}, ${b}, ${a})` : `rgb(${r}, ${g}, ${b})`;
+              changed = true;
+              idx = closeIdx + 1;
+              continue;
+            }
+            rebuilt += c1;
+            changed = true;
+            idx = closeIdx + 1;
+            continue;
+          }
+        }
+        rebuilt += out.slice(hit, closeIdx + 1);
+        idx = closeIdx + 1;
+      }
+      out = rebuilt;
+      if (!changed) break;
+    }
     return out;
   }
 
-  function resolveThemeVarsMap() {
-    const varsMap = {
-      "--bg-page": "#f4f6fa",
-      "--bg-surface": "#ffffff",
-      "--bg-elevated": "#f8fafc",
-      "--bg-subtle": "#eef2f7",
-      "--text-primary": "#0f172a",
-      "--text-secondary": "#475569",
-      "--text-muted": "#64748b",
-      "--border": "#dce3ee",
-      "--border-strong": "#cbd5e1",
-      "--accent": "#2563eb",
-      "--accent-soft": "#e8f0fe",
-      "--ok": "#059669",
-      "--warn": "#d97706",
-      "--danger": "#dc2626",
-      "--purple": "#7c3aed",
-      "--claimed": "#0284c7",
-      "--actor-0": "#1d4ed8",
-      "--actor-1": "#047857",
-      "--actor-2": "#6d28d9",
-      "--actor-3": "#b45309",
-      "--actor-4": "#be185d",
-      "--actor-5": "#0e7490",
-      "--actor-6": "#c2410c",
-      "--actor-7": "#4338ca",
-      "--font-sans": "-apple-system, BlinkMacSystemFont, Segoe UI, Inter, Roboto, sans-serif",
-      "--font-mono": "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
-    };
+  function resolveThemeVarsMap(opts) {
+    const isDark = detectActiveThemeIsDark(opts);
+    const defaults = isDark
+      ? {
+          "--bg-page": "#0b101b",
+          "--bg-surface": "#121928",
+          "--bg-elevated": "#182235",
+          "--bg-subtle": "#1f2b42",
+          "--text-primary": "#f1f5f9",
+          "--text-secondary": "#94a3b8",
+          "--text-muted": "#7c8ea6",
+          "--border": "#25334d",
+          "--border-strong": "#36496b",
+          "--accent": "#60a5fa",
+          "--accent-soft": "#172a4d",
+          "--ok": "#34d399",
+          "--warn": "#fbbf24",
+          "--danger": "#f87171",
+          "--purple": "#a78bfa",
+          "--claimed": "#22d3ee",
+          "--actor-0": "#60a5fa",
+          "--actor-1": "#34d399",
+          "--actor-2": "#a78bfa",
+          "--actor-3": "#fbbf24",
+          "--actor-4": "#f472b6",
+          "--actor-5": "#22d3ee",
+          "--actor-6": "#fb923c",
+          "--actor-7": "#818cf8",
+          "--font-sans": "-apple-system, BlinkMacSystemFont, Segoe UI, Inter, Roboto, sans-serif",
+          "--font-mono": "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+        }
+      : {
+          "--bg-page": "#f4f6fa",
+          "--bg-surface": "#ffffff",
+          "--bg-elevated": "#f8fafc",
+          "--bg-subtle": "#eef2f7",
+          "--text-primary": "#0f172a",
+          "--text-secondary": "#475569",
+          "--text-muted": "#64748b",
+          "--border": "#dce3ee",
+          "--border-strong": "#cbd5e1",
+          "--accent": "#2563eb",
+          "--accent-soft": "#e8f0fe",
+          "--ok": "#059669",
+          "--warn": "#d97706",
+          "--danger": "#dc2626",
+          "--purple": "#7c3aed",
+          "--claimed": "#0284c7",
+          "--actor-0": "#1d4ed8",
+          "--actor-1": "#047857",
+          "--actor-2": "#6d28d9",
+          "--actor-3": "#b45309",
+          "--actor-4": "#be185d",
+          "--actor-5": "#0e7490",
+          "--actor-6": "#c2410c",
+          "--actor-7": "#4338ca",
+          "--font-sans": "-apple-system, BlinkMacSystemFont, Segoe UI, Inter, Roboto, sans-serif",
+          "--font-mono": "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+        };
+    const varsMap = { ...defaults };
     if (!_HAS_DOCUMENT || typeof getComputedStyle !== "function") return varsMap;
     const cs = getComputedStyle(document.documentElement);
-    Object.keys(varsMap).forEach((k) => {
+    const rawLookup = Object.create(null);
+    const keys = Object.keys(defaults);
+    keys.forEach((k) => {
       const v = cs.getPropertyValue(k);
-      if (v && v.trim()) varsMap[k] = v.trim();
+      if (v && v.trim()) rawLookup[k] = v.trim();
+    });
+    keys.forEach((k) => {
+      if (!Object.prototype.hasOwnProperty.call(rawLookup, k)) return;
+      const isFont = k.startsWith("--font-");
+      const rawVal = rawLookup[k];
+      if (isFont) {
+        const resolvedFont = resolveCssVarsInString(rawVal, rawLookup, cs);
+        varsMap[k] = resolvedFont || defaults[k];
+      } else {
+        const resolvedColor = resolveCssColorMix(rawVal, rawLookup, { isDark, cs });
+        varsMap[k] = resolvedColor && !_isUnresolvedCssColorFn(resolvedColor)
+          ? resolvedColor
+          : defaults[k];
+      }
     });
     return varsMap;
   }
 
   function resolveSvgCssVars(svgEl, opts) {
     const options = opts || {};
-    const varsMap = options.varsMap || resolveThemeVarsMap();
+    const isDark = detectActiveThemeIsDark(options);
+    const varsMap = options.varsMap || resolveThemeVarsMap({ isDark });
     const clone = svgEl.cloneNode(true);
-    const bgColor = resolveCssColorMix(options.bgColor || varsMap["--bg-surface"] || "#ffffff", varsMap);
+    const bgColor = resolveCssColorMix(options.bgColor || varsMap["--bg-surface"] || "#ffffff", varsMap, { isDark });
 
-    // Resolve var(--*) and color-mix(...) across all SVG attributes
+    // Resolve var(--*), light-dark(...), and color-mix(...) across all SVG attributes
     const walk = (node) => {
       if (node.nodeType !== 1) return;
       if (node.attributes) {
         for (let i = 0; i < node.attributes.length; i += 1) {
           const attr = node.attributes[i];
-          if (attr.value && (attr.value.includes("var(") || attr.value.includes("color-mix("))) {
-            attr.value = resolveCssColorMix(attr.value, varsMap);
+          if (attr.value && /var\(|color-mix\(|light-dark\(/i.test(attr.value)) {
+            attr.value = resolveCssColorMix(attr.value, varsMap, { isDark });
           }
         }
       }
@@ -34124,6 +34863,14 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       buildHebbianEdgeSpatialGrid,
       pickHebbianEdgeAt,
       renderHebbianGraph,
+      buildHebbianLegendBodyHtml: _buildHebbianLegendBodyHtml,
+      tHebbian: _tHebbian,
+      detectActiveThemeIsDark,
+      resolveCssLightDark,
+      resolveThemeVarsMap,
+      resolveSvgCssVars,
+      applyTheme,
+      initTheme,
       captureActiveTabPngBlob,
       getHebbianState: () => state,
       __EOS_I18N_API__,

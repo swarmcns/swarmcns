@@ -10640,6 +10640,103 @@ dialog.rewind-dialog {
   gap: 5px;
 }
 
+.hebbian-legend-popover {
+  position: absolute;
+  top: 44px;
+  inset-inline-end: 10px;
+  z-index: 10;
+  width: min(320px, calc(100% - 20px));
+  max-height: calc(100% - 64px);
+  overflow-y: auto;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--bg-elevated) 96%, transparent);
+  backdrop-filter: blur(8px);
+  box-shadow: var(--shadow-md);
+  color: var(--text-primary);
+  text-align: start;
+}
+
+.hebbian-legend-popover[hidden] {
+  display: none;
+}
+
+.hebbian-legend-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px;
+}
+
+.hebbian-legend-close {
+  padding: 1px 7px;
+  line-height: 1.25;
+  font-size: 15px;
+}
+
+.hebbian-legend-popover-body {
+  padding: 9px 11px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hebbian-legend-section-title {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  margin-bottom: 5px;
+}
+
+.hebbian-legend-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--text-secondary);
+}
+
+.hebbian-legend-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hebbian-leg-glyph {
+  width: 24px;
+  min-width: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.hebbian-leg-line {
+  width: 24px;
+  min-width: 24px;
+  height: 0;
+  display: inline-block;
+}
+
+.hebbian-leg-line.is-live {
+  height: 4px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #f97316 0%, #ec4899 100%);
+  box-shadow: 0 0 0 2px color-mix(in srgb, #ec4899 22%, transparent);
+}
+
+[dir="rtl"] .hebbian-leg-line.is-live {
+  background: linear-gradient(270deg, #f97316 0%, #ec4899 100%);
+}
+
 .hebbian-edge-row {
   display: flex;
   flex-direction: column;
