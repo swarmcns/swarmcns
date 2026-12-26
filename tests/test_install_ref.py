@@ -83,6 +83,7 @@ def _make_source_repo(tmp_path: Path, *, version: str = "2.9.1", tag_release: bo
 def _run_installer(src_repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["CNS_SKIP_UPGRADE_INGEST"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     return subprocess.run(
         [sys.executable, str(src_repo / "scripts" / "install.py"), *args],
         cwd=str(src_repo),
@@ -306,15 +307,15 @@ def test_safe_extract_tar_rejects_symlinks_hardlinks_and_traversal(tmp_path: Pat
         install_mod._safe_extract_tar(bs_tar, tmp_path / "out_bs")
 
 
-def test_real_checkout_released_matches_v291_tag(tmp_path: Path) -> None:
-    """Smoke-test ``--released`` against the live repo checkout (HEAD ahead of v2.9.1)."""
-    dest = tmp_path / "live_released"
+def test_real_checkout_ref_matches_v291_tag(tmp_path: Path) -> None:
+    """Smoke-test ``--ref v2.9.1`` against the live repo checkout (immutable historical tag)."""
+    dest = tmp_path / "live_ref_v291"
     dest.mkdir()
-    proc = _run_installer(ROOT, "--destination", str(dest), "--released", "--no-ingest")
+    proc = _run_installer(ROOT, "--destination", str(dest), "--ref", "v2.9.1", "--no-ingest")
     assert proc.returncode == 0, proc.stderr + proc.stdout
     assert "WARNING:" not in proc.stderr
     assert (dest / "cns" / "epic.py").is_file()
-    # cns_hub.py was added after v2.9.1 and must NOT appear in a --released v2.9.1 install.
+    # cns_hub.py was added after v2.9.1 and must NOT appear in a --ref v2.9.1 install.
     assert not (dest / "cns" / "cns_hub.py").exists()
     manifest = json.loads((dest / "cns" / "CNS_MANIFEST.json").read_text(encoding="utf-8"))
     assert manifest["cns_version"] == "2.9.1"

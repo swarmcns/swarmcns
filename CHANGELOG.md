@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.10.0 — 2026-12-26
+
+### Added
+- **SwarmCNS™ Hub Protocol, SSRF-Pinned CLI Client & OIDC Attestations Reporter (`framework/cns_hub.py`, `framework/cns_hub_client.py`, `framework/cns_hub_bot_tournament.py`, `actions/cns-hub-report/`, `docs/handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md`):**
+  - Connects any public SwarmCNS repository to the open community registry and Duels arena at **`https://hub.swarmcns.ai`** via declarative `cns/hub.yaml` manifests (`6` swarm modes: `duel`, `open_build`, `research`, `bug_hunt`, `game_jam`, `catalyst`; `4` Verification Oracles: `lean4_kernel`, `deterministic_sandbox`, `empirical_repro`, `oss_catalyst`; non-custodial bounty URL allowlists; strict `PRIV-06` and BiDi validation; zero network imports in `cns_hub.py`).
+  - Added opt-in `cns hub` CLI commands (`browse`, `info`, `join`, `init`, `validate`, `propose`, `submit`, `status`, `profile`) routed exclusively through `_PinnedSSRFHTTPSHandler` with `0o700` caching under `~/.cns/hub_cache/` and `<untrusted_hub_*>` response fencing, plus dual `HUMAN_ONLY_ESCAPE_TOOLS` enforcement across `cns_mcp.py` and `cns_extensions.py`.
+  - Added the Apache-2.0 two-stage OIDC + GitHub Artifact Attestations (Sigstore) reporter (`actions/cns-hub-report/`), `swarm-wars-ctf` 3-way container-isolated bot tournament engine (`framework/cns_hub_bot_tournament.py`), `<cns-progress-map>` web component (`framework/site_assets/cns-widget.js`), and **Handbook `#51`** (`docs/handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md`).
+- **6 New Lean 4 Formal Gate Proofs (`#90`–`#95`) & 15th TLA+ Concurrency Model (`formal/lean/CnsFormal/Hub*.lean`, `formal/tla/CnsHubCredLedger.tla`):**
+  - Machine-checked `HubManifestPolicyGateMatrix`, `HubSubmissionExportGateMatrix`, `HubJoinSandboxGateMatrix`, `HubDuelEligibilityGateMatrix`, `HubOracleCredibilityGateMatrix`, and `HubAutoMergeGateMatrix` (**`95` Lean 4 proof modules**, **`795` public / `975` total theorems**, `0 sorry`, `0 axiom`), plus `CnsHubCredLedger.tla` (**`15` TLA+ models**, `30` paired Fixed+Buggy configs) verifying bucketed Cred ledger conservation and Provisional-vs-Challenge mutual exclusion.
+- **Upstream Lean 4 Metaprogramming & Harness Audit (`modules/lean/lean_audit.py`, `tests/test_lean_audit_v210.py`):**
+  - Hardened the Lean 4 audit module with static metaprogramming, custom tactic/macro, and `unsafe`/`implemented_by` escape bans plus optional `VerifyHarness.lean` verification mode.
+- **Exact-Tag Installer (`--ref` / `--released`), Dashboard Hub/About/Support Links & GitHub Sponsors (`scripts/install.py`, `framework/site_assets/`, `.github/FUNDING.yml`):**
+  - Added `scripts/install.py --ref <git-ref>` and `--released` (fail-closed `git archive` snapshot installs) plus stderr drift warnings when installing from an unreleased working tree (ignoring `__pycache__` artifacts).
+  - Added 14-locale native Dashboard top-bar links for **Hub ↗** (with an active `cns/hub.yaml` opt-in dot), **About ↗**, and **♥ Support ↗**, plus repository-wide `.github/FUNDING.yml` for GitHub Sponsors (`swarmcns`) and USDT (ERC-20) community support.
+
+### Fixed
+- **Progress Map Bar Semantics, `cns-proof-check` Thin-Repo `base_sha` & Sandbox-Safe `/swarm` Guardrails (`framework/site_assets/cns-widget.js`, `actions/cns-proof-check/action.yml`, `plugins/antigravity-swarmcns/rules/AGENTS.md`):**
+  - Fixed `<cns-progress-map>` so unclaimed `ready` cards leave the progress track unfilled rather than painting a 0%-complete bar solid orange; fixed `actions/cns-proof-check/action.yml` Thin-Repo `runtime: cli` `base_sha` resolution; and documented sandbox-safe `/swarm` coordinator rules within the strict `<3,000`-character plugin rule budget.
+
 ## 2.9.1 — 2026-12-26
 
 ### Fixed

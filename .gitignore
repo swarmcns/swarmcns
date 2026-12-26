@@ -25,3 +25,4 @@ eos/cns_local_streams.yaml
 eos/eos_local_streams.yaml
 formal/lean/.lake/
 formal/lean/lake-manifest.json
+.wrangler/

@@ -26,7 +26,7 @@ def _git(repo: Path, *args: str) -> None:
 
 def test_assistant_knowledge_contains_v130_surfaces() -> None:
     """CNS_ASSISTANT_KNOWLEDGE.md stays synchronized with CNS_VERSION and v2.3.3 capabilities."""
-    assert CNS_VERSION == "2.9.1"
+    assert CNS_VERSION == "2.10.0"
     knowledge = (FRAMEWORK / "CNS_ASSISTANT_KNOWLEDGE.md").read_text(encoding="utf-8")
     for needle in (
         f"**SwarmCNS Version:** `{CNS_VERSION}`",
@@ -46,7 +46,7 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "epic.py intake",
         "ForkedSessionError",
         "reclaim.retry_loop_threshold",
-        "89 Lean 4 modules with `773` public theorems",
+        "95 Lean 4 modules with `795` public theorems",
         "RefSyncPrivacyGateMatrix.lean",
         "JoinConsentGateMatrix.lean",
         "framework/cns_join.py",
@@ -351,9 +351,9 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "epic.py promote",
         "DOC-01`..`DOC-24",
         "`47` readonly / `47` owner_readonly / `2` inbox_only / `14` cloud_worker / `20` core / `88` cos / `90` full",
-        "89 Lean 4",
-        "773",
-        "14 TLA+",
+        "95 Lean 4",
+        "795",
+        "15 TLA+",
         "cns_resolve_source_id",
         "dashboard_snapshot_cache.json",
         "_heal_cache_denom_tokens()",
@@ -370,7 +370,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "cns_preflight_check",
         "HebbianSignalGateMatrix.lean",
         "Utility-Confirmed Hebbian GraphRAG Traversal Hardening",
-        "14 TLA+",
+        "15 TLA+",
         "cns autopilot unquarantine",
         "antigravity-swarm",
         "16` `--client` presets",
@@ -383,7 +383,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "epic.py sync",
         "ForkedSessionError",
         "reclaim.retry_loop_threshold",
-        "50 operational handbooks",
+        "51 operational handbooks",
         "eos guard",
         "DestructiveGuardGateMatrix.lean",
         "BACKGROUND_SERVICES_AND_AUTOSTART_HANDBOOK.md",
@@ -722,7 +722,7 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "UpstreamDriftGateMatrix.lean",
         "cns_upstream_status",
         "47/47/2/14/20/88/90",
-        "50 operational handbooks",
+        "51 operational handbooks",
     ):
         assert tok.lower() in res_upstream["reply"].lower(), f"Missing {tok!r}: {res_upstream['reply']}"
 
@@ -745,8 +745,8 @@ def test_local_eos_chat_assistant_answers_v130_version_and_feature_queries(tmp_p
         "0=PASS | 1=FAIL | 2=ERROR | 3=INCOMPLETE",
         "blocked_no_cleared_verifier",
         "RedactedEscalation",
-        "89",
-        "773",
+        "95",
+        "795",
         "CnsMultiMountLeaseFencing.tla",
         "STORAGE_SUBSTRATE_SPI_HANDBOOK.md",
         "non_git_mount",

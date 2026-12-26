@@ -1,26 +1,24 @@
-EOS Verification Receipt (v2.9.1)
+EOS Verification Receipt (v2.10.0)
 Card: S4-01
 Epic: EPIC_065_HUB
 Agent: coordinator
-Git HEAD: 085a5515723f8caaf206fa55ed4d9d27d7cd60e7
+Git HEAD: df3fc63ae494ee435248004c68a2feb6cda5bddd
 Owned Files SHA-256: sha256:d7466f10ede51c92c082b1ada3567a5d477e9905d9322c2ccc7256cebbccc94c
 Writer Tool: antigravity
-Command: /usr/bin/python3 scripts/run_tlc.py --module CnsHubCredLedger
+Command: /usr/bin/python3 scripts/check_cns_invariants.py
 Status: PASS
 Exit Code: 0
-Started (UTC): 2026-12-26T18:31:48Z
-Finished (UTC): 2026-12-26T18:31:49Z
-Duration (s): 0.886
+Started (UTC): 2026-12-26T21:31:25Z
+Finished (UTC): 2026-12-26T21:32:01Z
+Duration (s): 35.515
 Receipt Schema: v2
 Claim Epoch: 0
-Command Argv JSON: ["/usr/bin/python3", "scripts/run_tlc.py", "--module", "CnsHubCredLedger"]
-Parsed Test Summary: no-test-summary (exit=0, stdout_lines=3)
+Command Argv JSON: ["/usr/bin/python3", "scripts/check_cns_invariants.py"]
+Parsed Test Summary: no-test-summary (exit=0, stdout_lines=1)
 Holdout Gate: NONE
 
 --- STDOUT ---
-TLC runner using /private/tmp/tla2tools.jar (2 configs):
-  [PASS] formal/tla/CnsHubCredLedger_Buggy.cfg (expect=FAIL): triggered expected violation (InvNoDuplicateOidcJti) [0.392s, 10 states]
-  [PASS] formal/tla/CnsHubCredLedger_Fixed.cfg (expect=PASS): passed [0.363s, 616 states]
+OK: all SwarmCNS AST, lock-order, HTTP-gate, asset, ops-PII, Unicode, isolation, secret-hygiene, context-budget, v1.9.3-privacy, brand-token, dashboard-i18n, front-door i18n, and formal sync invariants passed.
 
 --- STDERR ---
 

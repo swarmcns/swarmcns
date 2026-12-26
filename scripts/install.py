@@ -1440,7 +1440,11 @@ def detect_unreleased_checkout_drift(repo_root: Path, cns_version: str) -> str |
     head_sha = head_proc.stdout.strip()
     tag_sha = tag_proc.stdout.strip()
     is_ahead = head_sha != tag_sha
-    has_dirty = status_proc.returncode == 0 and any(line.strip() for line in status_proc.stdout.splitlines())
+    dirty_lines = [
+        line for line in status_proc.stdout.splitlines()
+        if line.strip() and "__pycache__" not in line and not line.rstrip().endswith((".pyc", ".pyo"))
+    ]
+    has_dirty = status_proc.returncode == 0 and bool(dirty_lines)
     if not is_ahead and not has_dirty:
         return None
 

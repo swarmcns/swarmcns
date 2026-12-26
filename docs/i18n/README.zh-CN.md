@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: cdb9c22f4758577dd424869c61f19e0e6342600fc456558e916b23efe477eadc -->
+<!-- cns-i18n-source-sha256: 67b81334a8e07b85ccd13f138909b183cb4aeb25d37a7aa886280cba67624b09 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -21,7 +21,7 @@
 
 **在 X 上关注我们：** **[@swarmcns](https://x.com/swarmcns)** · **[@novaspivack](https://x.com/novaspivack)** | **Star、登记与动态：** **[GitHub Star](https://github.com/swarmcns/swarmcns)** · **[updates.swarmcns.ai](https://updates.swarmcns.ai)**（[公告 Atom](https://updates.swarmcns.ai/feed.atom) · [发布 Atom](https://github.com/swarmcns/swarmcns/releases.atom) · [Discussions](https://github.com/swarmcns/swarmcns/discussions)）
 
-*语言版本：🇺🇸 [English](../../README.md) · 🇨🇳 **简体中文** · 🇯🇵 [日本語](README.ja.md) · 🇰🇷 [한국어](README.ko.md) · 🇪🇸 [Español](README.es.md) · 🇧🇷 [Português](README.pt-BR.md) · 🇩🇪 [Deutsch](README.de.md) · 🇫🇷 [Français](README.fr.md)* *（仪表盘 UI 支持 **14 种语言**，含阿拉伯语与希伯来语 RTL）*
+*语言版本：🇺🇸 [English](../../README.md) · 🇨🇳 **简体中文** · 🇯🇵 [日本語](README.ja.md) · 🇰🇷 [한국어](README.ko.md) · 🇪🇸 [Español](README.es.md) · 🇧🇷 [Português](README.pt-BR.md) · 🇩🇪 [Deutsch](README.de.md) · 🇫🇷 [Français](README.fr.md)* *（仪表盘 UI 支持 **15 种语言**，含阿拉伯语与希伯来语 RTL）*
 
 *AI 编程智能体：请阅读 [`llms.txt`](../../llms.txt) 获取完整的单次平台索引。*
 
@@ -153,7 +153,7 @@ cns ui
 
 | 能力 | SwarmCNS 带来的价值 | 深入了解 |
 | :--- | :--- | :--- |
-| **形式化验证与压力测试** | **89 个 Lean 4 证明模块**（`773` 条公开 / `953` 条总定理，`0 sorry`，`0 axiom`）、**14 个 TLA+ 并发模型**（`28` 组配置）、`<1s` 静态安全棘轮、内置 `$0` 数字孪生仿真实验室（`cns sim-lab`），以及 20–50 个智能体的规模压测——零认领丢失、零状态损坏。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
+| **形式化验证与压力测试** | **95 个 Lean 4 证明模块**（`795` 条公开 / `975` 条总定理，`0 sorry`，`0 axiom`）、**15 个 TLA+ 并发模型**（`30` 组配置）、`<1s` 静态安全棘轮、内置 `$0` 数字孪生仿真实验室（`cns sim-lab`），以及 20–50 个智能体的规模压测——零认领丢失、零状态损坏。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式化验证手册](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
 | **原生 MCP 与 ACP 服务器** | 零依赖的 `stdio` 与本地 HTTP MCP 服务器，暴露 **`7` 套最小权限配置下的 `90` 个工具**（精简 `20` 工具默认值，新增受限 `14` 工具云工作节点配置）、`16` 套 IDE/客户端预设、智能体框架接入配方及原生 `cns acp serve`。 | [幕僚长 MCP 手册](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [MCP 配置](../../docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
 | **官方 IDE 插件与安全升级** | 在 **10 大 IDE 生态**中无冲突安装，内置原生 `/cns*` 斜杠命令、按需技能（`0` 常驻上下文膨胀），以及 `<5s` 非破坏性 `--upgrade`。 | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE 插件手册](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **本地 GraphRAG 召回与高速搜索** | 本地 `0o600` 权限 SQLite FTS5 + 2 跳图召回（`cns recall`）与即时卡片检索（`cns find`），在公开与私有工作区之间执行严格的隐私分区。 | [知识工厂手册](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [召回手册](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
@@ -161,7 +161,9 @@ cns ui
 
 ---
 
-## `v2.9.1` 更新亮点
+## `v2.10.0` 更新亮点
+
+- **SwarmCNS™ Hub 协议、`cns hub` CLI、OIDC 证明与 6 项新形式化证明（`v2.10.0`）：** 通过自愿启用的 `cns/hub.yaml`、SSRF 固定 HTTPS 的 `cns hub` CLI、Apache-2.0 两阶段 OIDC + Sigstore 构建来源证明报告器（`actions/cns-hub-report/`）、6 个全新 Lean 4 门控证明（`#90`–`#95` → `95` 个模块 / `795` 公开 / `975` 总定理）、`CnsHubCredLedger.tla`（`#15`）、强化的上游 Lean 4 元编程审计（`modules/lean/lean_audit.py`）、精确标签安装（`scripts/install.py --ref` / `--released`）、14 语言仪表盘 **Hub ↗**、**About ↗** 与 **♥ Support ↗** 链接以及第 51 篇手册，将任意公开仓库接入 **[hub.swarmcns.ai](https://hub.swarmcns.ai)**（[SwarmCNS Hub 手册](../../docs/handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md) · [`CHANGELOG.md#2100--2026-12-26`](../../CHANGELOG.md#2100--2026-12-26)）。
 
 - **消除 `DOC-12` 误报并修复 `--moved-to` 提示格式（`v2.9.1`）：** 过滤仓库通用标签、常规 QA/迁移词条及明确标注为继续延后的引用，并确保所有 `DOC-12` 修复命令均输出有效的 `--moved-to <EPIC_ID>/<CARD_ID>` 语法（[`CHANGELOG.md#291--2026-12-26`](../../CHANGELOG.md#291--2026-12-26)）。
 
@@ -249,7 +251,7 @@ cns upstream status
 
 SwarmCNS 诞生于跨 Cursor、Claude Code、Codex 和 Antigravity 编写约 **1500 万行智能体代码**的实战之中——随后使用 SwarmCNS 自身来协调针对其代码库的多 IDE 超级蜂群。该项目由 **Nova Spivack** 创建并维护，由以下工具协同构建：
 
-1. **Antigravity** — 贯穿 SwarmCNS `v0.1` 至 `v2.9.1` 的主要构建者与多智能体超级蜂群编排器，主导了 Git 原生核心 CLI、MCP 服务器、本地仪表盘、可选模块与形式化验证套件。
+1. **Antigravity** — 贯穿 SwarmCNS `v0.1` 至 `v2.10.0` 的主要构建者与多智能体超级蜂群编排器，主导了 Git 原生核心 CLI、MCP 服务器、本地仪表盘、可选模块与形式化验证套件。
 2. **Claude Code** — 跨 IDE 协同开发、可选 Theory & Reasoning 模块贡献与多会话测试。
 3. **Codex** — 跨 IDE 协同测试、CLI 打磨与代码审查。
 4. **Grok Build（原 Cursor）** — 跨 IDE 协同测试、工作区集成与界面迭代。
@@ -257,4 +259,5 @@ SwarmCNS 诞生于跨 Cursor、Claude Code、Codex 和 Antigravity 编写约 **1
 ### 贡献、安全与社区
 
 - **贡献代码与报告安全问题：** 欢迎遵循 **[CONTRIBUTING.md](../../CONTRIBUTING.md)** 与 **[CLA.md](../../CLA.md)** 提交 Pull Request；安全问题或私密支持请发送邮件至 **[support@swarmcns.ai](mailto:support@swarmcns.ai)**（[SECURITY.md](../../SECURITY.md)）。
+- **支持 SwarmCNS™：** SwarmCNS 与 SwarmCNS Hub 均为免费开放基础设施。欢迎通过 **[GitHub Sponsors (`swarmcns`)](https://github.com/sponsors/swarmcns)** 或向 **USDT（Ethereum / ERC-20）** 地址 `0x1F88D5A54668e69e4Bebf6F8bE531e63432CEB90` 捐赠支持开发与托管（[二维码与详情](https://hub.swarmcns.ai/about#support)）。
 - **Star、登记与交流：** **[给本仓库点 Star](https://github.com/swarmcns/swarmcns)** · **[在 updates.swarmcns.ai 登记](https://updates.swarmcns.ai)** · **[加入 GitHub Discussions](https://github.com/swarmcns/swarmcns/discussions)**。

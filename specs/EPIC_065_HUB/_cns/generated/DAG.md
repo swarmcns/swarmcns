@@ -4,15 +4,11 @@
 
 ## Ready now (status todo, every dependency done)
 
-### Lane (no lane)
-
-#### Stream (no stream)
-
-- [S3-10](../work/S3-10.md) — Harden .cns-board for 100+ agent swarms (priority-preserving rollover, per-epic digests, hierarchical fan-in)
+_None._
 
 ## In progress
 
-- [S4-01](../work/S4-01.md) — Zero-mock E2E, Cold Cross-Model @verifier, Approval-Gated Cloudflare Provisioning & Season 0 Launch Gate
+_None._
 
 ## Blocked
 
@@ -24,7 +20,7 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-2 cards: S4-01 (in_progress) → S4-02 (todo)
+1 cards: S3-10 (deferred)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -35,11 +31,6 @@ graph TD
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
   subgraph stage_S3 [S3]
-    S3_10["S3-10 · Harden .cns-board for 100+ agent swarms (priority-preservin…"]:::todo
+    S3_10["S3-10 · Harden .cns-board for 100+ agent swarms (priority-preservin…"]:::deferred
   end
-  subgraph stage_S4 [S4]
-    S4_01["S4-01 · Zero-mock E2E, Cold Cross-Model @verifier, Approval-Gated C…"]:::in_progress
-    S4_02["S4-02 · Add SwarmCNS Hub Nav Link to Main SwarmCNS Dashboard (Launc…"]:::todo
-  end
-  S4_01 --> S4_02
 ```

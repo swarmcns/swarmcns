@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: cdb9c22f4758577dd424869c61f19e0e6342600fc456558e916b23efe477eadc -->
+<!-- cns-i18n-source-sha256: 67b81334a8e07b85ccd13f138909b183cb4aeb25d37a7aa886280cba67624b09 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — Le Système Nerveux Central pour Agents de Code IA](../../docs/images/swarmcns-cover.png)
 
@@ -21,7 +21,7 @@ Dites *"card this in your CNS"* dans n'importe quel agent IA — **SwarmCNS™ (
 
 **Suivez-nous sur X :** **[@swarmcns](https://x.com/swarmcns)** · **[@novaspivack](https://x.com/novaspivack)** | **Étoile, inscription & flux :** **[Star sur GitHub](https://github.com/swarmcns/swarmcns)** · **[updates.swarmcns.ai](https://updates.swarmcns.ai)** ([Atom Annonces](https://updates.swarmcns.ai/feed.atom) · [Atom Releases](https://github.com/swarmcns/swarmcns/releases.atom) · [Discussions](https://github.com/swarmcns/swarmcns/discussions))
 
-*Langues : 🇺🇸 [English](../../README.md) · 🇨🇳 [简体中文](README.zh-CN.md) · 🇯🇵 [日本語](README.ja.md) · 🇰🇷 [한국어](README.ko.md) · 🇪🇸 [Español](README.es.md) · 🇧🇷 [Português](README.pt-BR.md) · 🇩🇪 [Deutsch](README.de.md) · 🇫🇷 **Français*** *(Le Dashboard supporte **14 langues**, incl. arabe & hébreu RTL)*
+*Langues : 🇺🇸 [English](../../README.md) · 🇨🇳 [简体中文](README.zh-CN.md) · 🇯🇵 [日本語](README.ja.md) · 🇰🇷 [한국어](README.ko.md) · 🇪🇸 [Español](README.es.md) · 🇧🇷 [Português](README.pt-BR.md) · 🇩🇪 [Deutsch](README.de.md) · 🇫🇷 **Français*** *(Le Dashboard supporte **15 langues**, incl. arabe & hébreu RTL)*
 
 *Agents de code IA : lisez [`llms.txt`](../../llms.txt) pour une carte complète de la plateforme en un seul passage.*
 
@@ -153,7 +153,7 @@ Ou collez le **[Prompt de Démarrage](../../instructions/GET_STARTED_PROMPT.md)*
 
 | Capacité | Ce que SwarmCNS Vous Apporte | Approfondir |
 | :--- | :--- | :--- |
-| **Formellement Vérifié & Testé sous Charge** | **89 modules de preuve Lean 4** (`773` théorèmes publics / `953` au total, `0 sorry`, `0 axiom`), **14 modèles de concurrence TLA+** (`28` configurations), cliquets statiques de sécurité `<1s`, Sim-Lab jumeau numérique à `$0` intégré (`cns sim-lab`) et tests de charge 20–50 agents sans prise perdue ni corruption d'état. | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [Manuel de Vérification Formelle](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
+| **Formellement Vérifié & Testé sous Charge** | **95 modules de preuve Lean 4** (`795` théorèmes publics / `975` au total, `0 sorry`, `0 axiom`), **15 modèles de concurrence TLA+** (`30` configurations), cliquets statiques de sécurité `<1s`, Sim-Lab jumeau numérique à `$0` intégré (`cns sim-lab`) et tests de charge 20–50 agents sans prise perdue ni corruption d'état. | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [Manuel de Vérification Formelle](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
 | **Serveur MCP & ACP Natif** | Serveur MCP `stdio` et HTTP local sans dépendance exposant **`90` outils répartis en `7` profils à moindre privilège** (profil compact `20` outils par défaut plus profil restreint `cloud_worker` de `14`), `16` préréglages IDE/clients, recettes de frameworks d'agents et `cns acp serve` natif. | [Manuel MCP Chief of Staff](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [Profils MCP](../../docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
 | **Plugins IDE Officiels & Mises à Niveau Sûres** | Installation sans conflit sur **10 écosystèmes d'IDE** avec commandes slash natives `/cns*`, skills à la demande (`0` surcharge permanente de contexte) et `--upgrade` non destructif en `<5s`. | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [Manuel Plugins IDE](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **Rappel Local GraphRAG & Recherche Rapide** | SQLite FTS5 local `0o600` + rappel par graphe à 2 sauts (`cns recall`) et recherche instantanée de cartes (`cns find`) avec cloisonnement strict de la confidentialité entre espaces publics et privés. | [Manuel Usine de Connaissances](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [Manuel Recall](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
@@ -161,7 +161,9 @@ Ou collez le **[Prompt de Démarrage](../../instructions/GET_STARTED_PROMPT.md)*
 
 ---
 
-## Nouveautés de la `v2.9.1`
+## Nouveautés de la `v2.10.0`
+
+- **Protocole SwarmCNS™ Hub, CLI `cns hub`, Attestations OIDC & 6 Nouvelles Preuves Formelles (`v2.10.0`) :** Connectez tout dépôt public à **[hub.swarmcns.ai](https://hub.swarmcns.ai)** via `cns/hub.yaml` opt-in, la CLI `cns hub` protégée SSRF, le rapporteur Apache-2.0 OIDC + Sigstore (`actions/cns-hub-report/`), 6 nouvelles preuves Lean 4 (`#90`–`#95` → `95` modules / `795` publics / `975` théorèmes), `CnsHubCredLedger.tla` (`#15`), l'audit Lean 4 renforcé contre la métaprogrammation (`modules/lean/lean_audit.py`), l'installation par tag exact (`scripts/install.py --ref` / `--released`), les liens **Hub ↗**, **About ↗** et **♥ Support ↗** en 14 langues dans le Tableau de bord et le Manuel `#51` ([Manuel SwarmCNS Hub](../../docs/handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md) · [`CHANGELOG.md#2100--2026-12-26`](../../CHANGELOG.md#2100--2026-12-26)).
 
 - **Réconciliation `DOC-12` sans faux positifs et commandes `--moved-to` valides (`v2.9.1`) :** Élimine les faux positifs `DOC-12` liés aux étiquettes génériques du dépôt, aux termes QA/migration et aux citations explicitement différées, et garantit le format `--moved-to <EPIC_ID>/<CARD_ID>` dans chaque recommandation ([`CHANGELOG.md#291--2026-12-26`](../../CHANGELOG.md#291--2026-12-26)).
 
@@ -248,7 +250,7 @@ Retrouvez chaque sous-commande, opération du tableau Metaswarm, contrôle de ba
 
 SwarmCNS est né de l'écriture d'environ **15 millions de lignes de code agentique** entre Cursor, Claude Code, Codex et Antigravity — puis de l'utilisation de SwarmCNS lui-même pour coordonner des Metaswarms multi-IDE sur son propre code source. Créé et maintenu par **Nova Spivack**, SwarmCNS a été construit de façon collaborative grâce à :
 
-1. **Antigravity** — Bâtisseur principal et orchestrateur Metaswarm multi-agents de la `v0.1` à la `v2.9.1`, pilotant la CLI centrale native Git, le serveur MCP, le tableau de bord local, les modules optionnels et la suite de vérification formelle.
+1. **Antigravity** — Bâtisseur principal et orchestrateur Metaswarm multi-agents de la `v0.1` à la `v2.10.0`, pilotant la CLI centrale native Git, le serveur MCP, le tableau de bord local, les modules optionnels et la suite de vérification formelle.
 2. **Claude Code** — Co-développement inter-IDE, contributions au module optionnel Théorie & Raisonnement et tests multi-sessions.
 3. **Codex** — Tests de coordination inter-IDE, affinage de la CLI et revues de code.
 4. **Grok Build (anciennement Cursor)** — Tests de coordination inter-IDE, intégration workspace et itérations UI.
@@ -256,4 +258,5 @@ SwarmCNS est né de l'écriture d'environ **15 millions de lignes de code agenti
 ### Contribuer, Sécurité et Communauté
 
 - **Contribuer et Signaler des Failles :** Les pull requests sont les bienvenues sous **[CONTRIBUTING.md](../../CONTRIBUTING.md)** et **[CLA.md](../../CLA.md)** ; signalez les failles de sécurité ou demandes de support privé à **[support@swarmcns.ai](mailto:support@swarmcns.ai)** ([SECURITY.md](../../SECURITY.md)).
+- **Soutenir SwarmCNS™ :** SwarmCNS et SwarmCNS Hub sont une infrastructure ouverte et gratuite. Soutenez le développement et l'hébergement via **[GitHub Sponsors (`swarmcns`)](https://github.com/sponsors/swarmcns)** ou un don en **USDT (Ethereum / ERC-20)** à `0x1F88D5A54668e69e4Bebf6F8bE531e63432CEB90` ([QR et détails](https://hub.swarmcns.ai/about#support)).
 - **Mettre une Étoile, s'Inscrire et Discuter :** **[Star sur ce dépôt](https://github.com/swarmcns/swarmcns)** · **[S'inscrire sur updates.swarmcns.ai](https://updates.swarmcns.ai)** · **[Rejoindre les GitHub Discussions](https://github.com/swarmcns/swarmcns/discussions)**.

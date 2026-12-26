@@ -279,7 +279,7 @@ def test_v290_dashboard_worktrees_races_endpoint_and_viewer_cache(tmp_path: Path
 
 
 def test_v290_version_manifests_and_handbook_50_parity() -> None:
-    assert CNS_VERSION == "2.9.1"
+    assert CNS_VERSION == "2.10.0"
 
     json_manifests = [
         "server.json",
@@ -511,7 +511,7 @@ def test_pr_proof_merge_audit_scrubs_private_paths_and_no_duplicate_prefix(tmp_p
     assert "var(--fg)" not in css_txt
     assert "var(--fg-muted)" not in css_txt
     ak_txt = (ROOT / "framework" / "CNS_ASSISTANT_KNOWLEDGE.md").read_text(encoding="utf-8")
-    assert "all `50` operational handbooks" in ak_txt
+    assert "all `51` operational handbooks" in ak_txt
     assert "`readonly` (`47` tools)" in ak_txt
     assert "`full` (`90` tools)" in ak_txt
 

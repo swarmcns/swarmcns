@@ -1,4 +1,4 @@
-// SwarmCNS-Plugin-Version: 2.9.1
+// SwarmCNS-Plugin-Version: 2.10.0
 /**
  * Official zero-dependency SwarmCNS lifecycle hooks plugin for OpenCode.
  *
@@ -22,7 +22,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-export const SWARMCNS_OPENCODE_PLUGIN_VERSION = "2.9.1";
+export const SWARMCNS_OPENCODE_PLUGIN_VERSION = "2.10.0";
 
 const MAX_BOARD_FILE_BYTES = 512 * 1024;
 const MAX_INJECTED_DIRECTIVES = 5;

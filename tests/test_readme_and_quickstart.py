@@ -326,8 +326,15 @@ def test_readme_formal_section_branding_and_credits() -> None:
         "JoinConsentGateMatrix.lean",
         "WorktreeSafetyGateMatrix.lean",
         "WorktreeRaceLandGateMatrix.lean",
+        "HubManifestPolicyGateMatrix.lean",
+        "HubSubmissionExportGateMatrix.lean",
+        "HubJoinSandboxGateMatrix.lean",
+        "HubDuelEligibilityGateMatrix.lean",
+        "HubOracleCredibilityGateMatrix.lean",
+        "HubAutoMergeGateMatrix.lean",
         "CnsMultiMountLeaseFencing.tla",
-        "89 Lean 4 modules with `773` public theorems",
+        "CnsHubCredLedger.tla",
+        "95 Lean 4 modules with `795` public theorems",
         "scripts/run_tlc.py",
         "scripts/export_cns_tables_to_lean.py",
         "scripts/check_cns_invariants.py",
@@ -363,8 +370,9 @@ def test_quickstart_modernized_and_synchronized_with_readme() -> None:
 
     assert f"v{CNS_VERSION}" in quickstart
     assert f"v{CNS_VERSION}" in readme
-    assert "50" in readme and "Handbooks" in readme
-    assert "50 Operational Handbooks" in quickstart
+    assert "51" in readme and "Handbooks" in readme
+    assert "51 Operational Handbooks" in quickstart
+    assert "SWARMCNS_HUB_AND_DUELS_HANDBOOK.md" in handbooks_idx
     assert "WORKTREE_RACE_AND_HERDR_HANDBOOK.md" in handbooks_idx
     assert "docs/CLI_REFERENCE.md" in readme
     assert "docs/INSTALLATION.md" in readme

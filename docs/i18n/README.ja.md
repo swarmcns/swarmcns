@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: cdb9c22f4758577dd424869c61f19e0e6342600fc456558e916b23efe477eadc -->
+<!-- cns-i18n-source-sha256: 67b81334a8e07b85ccd13f138909b183cb4aeb25d37a7aa886280cba67624b09 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI コーディングエージェントの中枢神経系](../../docs/images/swarmcns-cover.png)
 
@@ -21,7 +21,7 @@
 
 **X でフォロー:** **[@swarmcns](https://x.com/swarmcns)** · **[@novaspivack](https://x.com/novaspivack)** | **Star・登録・最新情報:** **[GitHub で Star](https://github.com/swarmcns/swarmcns)** · **[updates.swarmcns.ai](https://updates.swarmcns.ai)**（[お知らせ Atom](https://updates.swarmcns.ai/feed.atom) · [リリース Atom](https://github.com/swarmcns/swarmcns/releases.atom) · [Discussions](https://github.com/swarmcns/swarmcns/discussions)）
 
-*言語: 🇺🇸 [English](../../README.md) · 🇨🇳 [简体中文](README.zh-CN.md) · 🇯🇵 **日本語** · 🇰🇷 [한국어](README.ko.md) · 🇪🇸 [Español](README.es.md) · 🇧🇷 [Português](README.pt-BR.md) · 🇩🇪 [Deutsch](README.de.md) · 🇫🇷 [Français](README.fr.md)* *（ダッシュボード UI はアラビア語・ヘブライ語 RTL を含む **14 言語**に対応）*
+*言語: 🇺🇸 [English](../../README.md) · 🇨🇳 [简体中文](README.zh-CN.md) · 🇯🇵 **日本語** · 🇰🇷 [한국어](README.ko.md) · 🇪🇸 [Español](README.es.md) · 🇧🇷 [Português](README.pt-BR.md) · 🇩🇪 [Deutsch](README.de.md) · 🇫🇷 [Français](README.fr.md)* *（ダッシュボード UI はアラビア語・ヘブライ語 RTL を含む **15 言語**に対応）*
 
 *AI コーディングエージェント向け: [`llms.txt`](../../llms.txt) を読むと全体マップを一括把握できます。*
 
@@ -153,7 +153,7 @@ cns ui
 
 | 機能 | SwarmCNS が提供するもの | 詳細 |
 | :--- | :--- | :--- |
-| **形式検証とストレステスト** | **89 個の Lean 4 証明モジュール**（`773` 公開 / `953` 全定理、`0 sorry`、`0 axiom`）、**14 個の TLA+ 並行性モデル**（`28` 構成）、`<1s` 静的安全性ラチェット、内蔵 `$0` デジタルツイン Sim-Lab（`cns sim-lab`）、確保漏れ・状態破損ゼロの 20〜50 エージェント規模テスト。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式検証ハンドブック](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
+| **形式検証とストレステスト** | **95 個の Lean 4 証明モジュール**（`795` 公開 / `975` 全定理、`0 sorry`、`0 axiom`）、**15 個の TLA+ 並行性モデル**（`30` 構成）、`<1s` 静的安全性ラチェット、内蔵 `$0` デジタルツイン Sim-Lab（`cns sim-lab`）、確保漏れ・状態破損ゼロの 20〜50 エージェント規模テスト。 | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [形式検証ハンドブック](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
 | **ネイティブ MCP & ACP サーバー** | **`7` つの最小権限プロファイルで `90` ツール**（軽量な `20` ツールがデフォルト、専用の `14` ツール・クラウドワーカープロファイルを追加）を公開するゼロ依存 `stdio`・ローカル HTTP MCP サーバー、`16` の IDE/クライアントプリセット、フレームワーク別レシピ、ネイティブ `cns acp serve`。 | [参謀長 MCP ハンドブック](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [MCP プロファイル](../../docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
 | **公式 IDE プラグインと安全アップグレード** | **10 の IDE エコシステム**に競合なしで導入でき、ネイティブ `/cns*` スラッシュコマンド、オンデマンドスキル（常時コンテキスト肥大 `0`）、`<5s` の非破壊 `--upgrade` を備えます。 | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE プラグインハンドブック](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **ローカル GraphRAG リコールと高速検索** | 公開・非公開ワークスペース間の厳格なプライバシー分割を備えた、ローカル `0o600` SQLite FTS5 + 2 ホップグラフリコール（`cns recall`）と即時カード検索（`cns find`）。 | [ナレッジファクトリハンドブック](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [リコールハンドブック](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
@@ -161,7 +161,9 @@ cns ui
 
 ---
 
-## `v2.9.1` の新機能
+## `v2.10.0` の新機能
+
+- **SwarmCNS™ Hub プロトコル、`cns hub` CLI、OIDC 証明、および 6 つの新形式証明（`v2.10.0`）:** オプトインの `cns/hub.yaml`、SSRF 固定の `cns hub` CLI、Apache-2.0 二段階 OIDC + Sigstore ビルド証明レポーター（`actions/cns-hub-report/`）、6 つの新しい Lean 4 ゲート証明（`#90`–`#95` → `95` モジュール / `795` 公開 / `975` 全定理）、`CnsHubCredLedger.tla`（`#15`）、強化された Lean 4 メタプログラミング監査（`modules/lean/lean_audit.py`）、厳密タグインストール（`scripts/install.py --ref` / `--released`）、14 言語ダッシュボードの **Hub ↗**・**About ↗**・**♥ Support ↗** リンク、およびハンドブック `#51` により、任意の公開リポジトリを **[hub.swarmcns.ai](https://hub.swarmcns.ai)** に接続できます（[SwarmCNS Hub ハンドブック](../../docs/handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md) · [`CHANGELOG.md#2100--2026-12-26`](../../CHANGELOG.md#2100--2026-12-26)）。
 
 - **`DOC-12` バックログ照合の誤検知解消と有効な `--moved-to` ヒント（`v2.9.1`）:** 汎用タグ・定型 QA/移行語句・明示的に保留された部分引用による `DOC-12` の誤検知を排除し、すべての修正ヒントが有効な `--moved-to <EPIC_ID>/<CARD_ID>` 形式で出力されるようになりました（[`CHANGELOG.md#291--2026-12-26`](../../CHANGELOG.md#291--2026-12-26)）。
 
@@ -249,7 +251,7 @@ cns upstream status
 
 SwarmCNS は Cursor、Claude Code、Codex、Antigravity をまたいで約 **1,500 万行のエージェントコード**を書いてきた実践から生まれ、やがて SwarmCNS 自身を使って自らのコードベース上のマルチ IDE メタスウォームを協調させるまでに育ちました。**Nova Spivack** が作成・保守し、以下のツール群が協働して構築しました：
 
-1. **Antigravity** — SwarmCNS `v0.1` から `v2.9.1` にかけての主要ビルダーおよびマルチエージェント・メタスウォームオーケストレーター。Git ネイティブコア CLI、MCP サーバー、ローカルダッシュボード、オプションモジュール、形式検証スイートを牽引。
+1. **Antigravity** — SwarmCNS `v0.1` から `v2.10.0` にかけての主要ビルダーおよびマルチエージェント・メタスウォームオーケストレーター。Git ネイティブコア CLI、MCP サーバー、ローカルダッシュボード、オプションモジュール、形式検証スイートを牽引。
 2. **Claude Code** — クロス IDE 共同開発、任意の Theory & Reasoning モジュール貢献、マルチセッション検証。
 3. **Codex** — クロス IDE 協調テスト、CLI の洗練、コードレビュー。
 4. **Grok Build（旧 Cursor）** — クロス IDE 協調テスト、ワークスペース統合、UI 反復改善。
@@ -257,4 +259,5 @@ SwarmCNS は Cursor、Claude Code、Codex、Antigravity をまたいで約 **1,5
 ### コントリビューション・セキュリティ・コミュニティ
 
 - **コントリビューションとセキュリティ報告:** Pull Request は **[CONTRIBUTING.md](../../CONTRIBUTING.md)** と **[CLA.md](../../CLA.md)** のもとで歓迎します。セキュリティ脆弱性や非公開サポートは **[support@swarmcns.ai](mailto:support@swarmcns.ai)** までご連絡ください（[SECURITY.md](../../SECURITY.md)）。
+- **SwarmCNS™ を支援:** SwarmCNS および SwarmCNS Hub は無料のオープンインフラです。**[GitHub Sponsors (`swarmcns`)](https://github.com/sponsors/swarmcns)** または **USDT (Ethereum / ERC-20)** アドレス `0x1F88D5A54668e69e4Bebf6F8bE531e63432CEB90` への寄付で開発とホスティングを支援できます（[QR と詳細](https://hub.swarmcns.ai/about#support)）。
 - **Star・登録・ディスカッション:** **[リポジトリに Star を付ける](https://github.com/swarmcns/swarmcns)** · **[updates.swarmcns.ai で登録](https://updates.swarmcns.ai)** · **[GitHub Discussions に参加](https://github.com/swarmcns/swarmcns/discussions)**。

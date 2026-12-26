@@ -1,6 +1,6 @@
 id = "swarmcns.cns"
 name = "SwarmCNS for Herdr"
-version = "2.9.1"
+version = "2.10.0"
 min_herdr_version = "0.7.4"
 description = "Thin SwarmCNS pane actions (top, status, race compare, board tail, dashboard) backed by the standard cns CLI with zero internal Herdr protocol coupling."
 license = "Apache-2.0"

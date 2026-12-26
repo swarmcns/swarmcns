@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: cdb9c22f4758577dd424869c61f19e0e6342600fc456558e916b23efe477eadc -->
+<!-- cns-i18n-source-sha256: 67b81334a8e07b85ccd13f138909b183cb4aeb25d37a7aa886280cba67624b09 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 코딩 에이전트를 위한 중앙 신경계](../../docs/images/swarmcns-cover.png)
 
@@ -153,7 +153,7 @@ cns ui
 
 | 역량 | SwarmCNS가 제공하는 것 | 자세히 보기 |
 | :--- | :--- | :--- |
-| **정형 검증 및 스트레스 테스트** | **Lean 4 증명 모듈 89개**(`773` 공개 / `953` 전체 정리, `0 sorry`, `0 axiom`), **TLA+ 동시성 모델 14개**(`28`개 구성), `<1s` 정적 안전 래칫, 내장 `$0` 디지털 트윈 Sim-Lab(`cns sim-lab`), 점유 손실·상태 손상 없는 20~50 에이전트 규모 테스트. | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [정형 검증 핸드북](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
+| **정형 검증 및 스트레스 테스트** | **Lean 4 증명 모듈 95개**(`795` 공개 / `975` 전체 정리, `0 sorry`, `0 axiom`), **TLA+ 동시성 모델 15개**(`30`개 구성), `<1s` 정적 안전 래칫, 내장 `$0` 디지털 트윈 Sim-Lab(`cns sim-lab`), 점유 손실·상태 손상 없는 20~50 에이전트 규모 테스트. | [docs/VERIFICATION.md](../../docs/VERIFICATION.md) · [정형 검증 핸드북](../../docs/handbooks/FORMAL_VERIFICATION_HANDBOOK.md) |
 | **네이티브 MCP 및 ACP 서버** | **`7`개 최소 권한 프로필에 걸친 `90`개 도구**(컴팩트 `20`개 기본값 및 제한된 `14`개 클라우드 워커 프로필 추가)를 제공하는 제로 의존성 `stdio` 및 로컬 HTTP MCP 서버, `16`개 IDE/클라이언트 프리셋, 에이전트 프레임워크 레시피, 네이티브 `cns acp serve`. | [비서실장 MCP 핸드북](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [MCP 프로필](../../docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
 | **공식 IDE 플러그인 및 안전 업그레이드** | **10개 IDE 생태계**에 충돌 없이 설치, 네이티브 `/cns*` 슬래시 명령어, 온디맨드 스킬(상시 컨텍스트 팽창 `0`), `<5s` 비파괴 `--upgrade`. | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE 플러그인 핸드북](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **로컬 GraphRAG 리콜 및 고속 검색** | 공개·비공개 워크스페이스 간 엄격한 프라이버시 파티셔닝을 갖춘 로컬 `0o600` SQLite FTS5 + 2-홉 그래프 리콜(`cns recall`) 및 즉시 카드 검색(`cns find`). | [지식 팩토리 핸드북](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [리콜 핸드북](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
@@ -161,7 +161,9 @@ cns ui
 
 ---
 
-## `v2.9.1` 새로운 기능
+## `v2.10.0` 새로운 기능
+
+- **SwarmCNS™ Hub 프로토콜, `cns hub` CLI, OIDC 증명 및 6개 신규 정형 증명 (`v2.10.0`):** 옵트인 `cns/hub.yaml`, SSRF 고정 `cns hub` CLI, Apache-2.0 2단계 OIDC + Sigstore 아티팩트 증명 리포터(`actions/cns-hub-report/`), 6개 신규 Lean 4 게이트 증명(`#90`–`#95` → `95`개 모듈 / `795` 공개 / `975` 전체 정리), `CnsHubCredLedger.tla`(`#15`), 강화된 업스트림 Lean 4 메타프로그래밍 감사(`modules/lean/lean_audit.py`), 정확 태그 설치(`scripts/install.py --ref` / `--released`), 14개 언어 대시보드 **Hub ↗**·**About ↗**·**♥ Support ↗** 링크 및 핸드북 `#51`을 통해 모든 공개 저장소를 **[hub.swarmcns.ai](https://hub.swarmcns.ai)**에 연결할 수 있습니다([SwarmCNS Hub 핸드북](../../docs/handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md) · [`CHANGELOG.md#2100--2026-12-26`](../../CHANGELOG.md#2100--2026-12-26)).
 
 - **`DOC-12` 백로그 대조 오탐 제거 및 유효한 `--moved-to` 힌트 (`v2.9.1`):** 범용 저장소 태그, QA/마이그레이션 상용어, 명시적 연기 인용으로 인한 `DOC-12` 오탐 경고를 제거하고 모든 수정 안내에 유효한 `--moved-to <EPIC_ID>/<CARD_ID>` 형식을 출력합니다([`CHANGELOG.md#291--2026-12-26`](../../CHANGELOG.md#291--2026-12-26)).
 
@@ -251,7 +253,7 @@ cns upstream status
 
 SwarmCNS는 Cursor, Claude Code, Codex, Antigravity를 넘나들며 약 **1,500만 줄의 에이전트 코드**를 작성한 경험에서 탄생했으며, 이후 SwarmCNS 자체를 사용해 자사 코드베이스의 멀티 IDE 메타스웜을 조율하며 성장했습니다. **Nova Spivack**이 제작·유지보수하고 있으며 다음 도구들이 협업해 구축했습니다:
 
-1. **Antigravity** — SwarmCNS `v0.1`부터 `v2.9.1`까지 주 빌더이자 멀티 에이전트 메타스웜 오케스트레이터로서 Git 네이티브 핵심 CLI, MCP 서버, 로컬 대시보드, 선택 모듈, 정형 검증 스위트를 주도.
+1. **Antigravity** — SwarmCNS `v0.1`부터 `v2.10.0`까지 주 빌더이자 멀티 에이전트 메타스웜 오케스트레이터로서 Git 네이티브 핵심 CLI, MCP 서버, 로컬 대시보드, 선택 모듈, 정형 검증 스위트를 주도.
 2. **Claude Code** — 크로스 IDE 공동 개발, 선택형 Theory & Reasoning 모듈 기여, 멀티 세션 테스트.
 3. **Codex** — 크로스 IDE 조율 테스트, CLI 개선, 코드 리뷰.
 4. **Grok Build (구 Cursor)** — 크로스 IDE 조율 테스트, 워크스페이스 통합, UI 개선.
@@ -259,4 +261,5 @@ SwarmCNS는 Cursor, Claude Code, Codex, Antigravity를 넘나들며 약 **1,500�
 ### 기여, 보안 및 커뮤니티
 
 - **기여 및 보안 제보:** Pull Request는 **[CONTRIBUTING.md](../../CONTRIBUTING.md)** 및 **[CLA.md](../../CLA.md)**에 따라 환영합니다. 보안 이슈나 비공개 지원 요청은 **[support@swarmcns.ai](mailto:support@swarmcns.ai)**로 보내주세요 ([SECURITY.md](../../SECURITY.md)).
+- **SwarmCNS™ 후원:** SwarmCNS와 SwarmCNS Hub는 무료 오픈 인프라입니다. **[GitHub Sponsors (`swarmcns`)](https://github.com/sponsors/swarmcns)** 또는 **USDT (Ethereum / ERC-20)** 주소 `0x1F88D5A54668e69e4Bebf6F8bE531e63432CEB90`로 개발 및 호스팅을 후원할 수 있습니다([QR 및 상세 정보](https://hub.swarmcns.ai/about#support)).
 - **Star, 등록 및 토론:** **[이 저장소에 Star 누르기](https://github.com/swarmcns/swarmcns)** · **[updates.swarmcns.ai 등록](https://updates.swarmcns.ai)** · **[GitHub Discussions 참여](https://github.com/swarmcns/swarmcns/discussions)**.

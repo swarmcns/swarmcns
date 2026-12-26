@@ -1,16 +1,16 @@
-EOS Verification Receipt (v2.9.1)
+EOS Verification Receipt (v2.10.0)
 Card: S3-09
 Epic: EPIC_065_HUB
 Agent: coordinator
-Git HEAD: 2371a95782df8216d6b9942c5a8cf2d455aafd05
+Git HEAD: df3fc63ae494ee435248004c68a2feb6cda5bddd
 Owned Files SHA-256: sha256:empty
 Writer Tool: antigravity
 Command: node ../swarmcns-hub/scripts/lint-invariants.mjs
 Status: PASS
 Exit Code: 0
-Started (UTC): 2026-12-26T20:15:55Z
-Finished (UTC): 2026-12-26T20:15:55Z
-Duration (s): 0.086
+Started (UTC): 2026-12-26T21:19:44Z
+Finished (UTC): 2026-12-26T21:19:44Z
+Duration (s): 0.085
 Receipt Schema: v2
 Claim Epoch: 0
 Command Argv JSON: ["node", "../swarmcns-hub/scripts/lint-invariants.mjs"]
@@ -18,7 +18,7 @@ Parsed Test Summary: no-test-summary (exit=0, stdout_lines=1)
 Holdout Gate: NONE
 
 --- STDOUT ---
-lint-invariants: PASS (35 file(s) scanned, 0 violations)
+lint-invariants: PASS (36 file(s) scanned, 0 violations)
 
 --- STDERR ---
 
