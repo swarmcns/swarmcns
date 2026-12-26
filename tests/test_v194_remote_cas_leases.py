@@ -686,3 +686,39 @@ def test_legacy_takeover_atomic_aborts_on_concurrent_renew_and_revoke(
     assert takeover["fencing_token"] == 3
     assert _git(bare, "for-each-ref", "refs/cns/leases/EPIC_055_SUB/LEG-OK") != ""
     assert _git(bare, "for-each-ref", "refs/eos/leases/EPIC_055_SUB/LEG-OK") == ""
+
+
+def test_classify_push_error_ignores_403_inside_commit_oid_and_catches_real_http_403() -> None:
+    cas_stderr = (
+        "error: atomic push failed for ref refs/eos/leases/EPIC_055_SUB/LEG-REV. status: 7\n"
+        "To /tmp/pytest-403/remote.git\n"
+        " ! [rejected] (delete) -> refs/eos/leases/EPIC_055_SUB/LEG-REV (stale info)\n"
+        " ! [rejected] 622a057542d8318f0f30403002c66a3223718463 -> refs/cns/leases/EPIC_055_SUB/LEG-REV (atomic push failed)\n"
+    )
+    err = erl._classify_push_error(
+        cas_stderr,
+        remote="origin",
+        ref="refs/cns/leases/EPIC_055_SUB/LEG-REV",
+        expected_old_oid="",
+        returncode=1,
+        details={},
+    )
+    assert isinstance(err, erl.LeaseConflictError)
+    assert err.code == "cas_conflict"
+
+    for real_403 in (
+        "fatal: unable to access 'https://github.com/org/repo.git/': The requested URL returned error: 403",
+        "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403",
+        "remote: 403 Forbidden",
+    ):
+        perm = erl._classify_push_error(
+            real_403,
+            remote="origin",
+            ref="refs/cns/leases/EPIC_055_SUB/LEG-REV",
+            expected_old_oid="",
+            returncode=1,
+            details={},
+        )
+        assert isinstance(perm, erl.RemoteLeasePermissionError), f"Expected permission error for {real_403!r}"
+        assert perm.code == "permission_denied"
+

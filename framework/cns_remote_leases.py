@@ -154,7 +154,6 @@ _URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@")
 _GIT_PLUMBING_SAFE_FLAGS: tuple[str, ...] = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
 
 _PERMISSION_DENIED_TOKENS: tuple[str, ...] = (
-    "403",
     "permission denied",
     "permission to ",
     "protected branch",
@@ -166,6 +165,8 @@ _PERMISSION_DENIED_TOKENS: tuple[str, ...] = (
     "write access",
     "read-only",
 )
+# Match standalone HTTP 403 status codes without false-matching "403" inside 40-hex commit OIDs or paths.
+_HTTP_403_TOKEN_RE = re.compile(r"(?<![0-9a-f/._-])403(?![0-9a-f/._-])")
 _ATOMIC_UNSUPPORTED_TOKENS: tuple[str, ...] = (
     "does not support atomic",
     "does not support --atomic",
@@ -1717,7 +1718,7 @@ def _classify_push_error(
             code="atomic_unsupported",
             details={**details, "returncode": returncode},
         )
-    if any(tok in lowered for tok in _PERMISSION_DENIED_TOKENS):
+    if any(tok in lowered for tok in _PERMISSION_DENIED_TOKENS) or _HTTP_403_TOKEN_RE.search(lowered):
         return RemoteLeasePermissionError(
             f"Remote lease push denied on {remote!r} ({ref}): {sanitized}",
             code="permission_denied",
