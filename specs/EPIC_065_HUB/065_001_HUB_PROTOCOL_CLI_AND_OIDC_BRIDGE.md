@@ -32,6 +32,9 @@ maintainers: ["github-handle"]        # Explicit maintainer handles for ownershi
 join_policy:
   access: open_fork_pr                # enum: open_fork_pr | invite_only | maintainers_only
   accepting_contributors: true        # Maintainer capacity throttle
+  auto_eval_fork_prs: true            # Zero-secret Stage 1 CI evaluates fork PRs with zero manual approval
+  auto_merge_mode: none               # enum: none | pr_eval_only | author_slot_dir | lean_oracle | skeptic_verified
+  author_slot_prefix: "bots/"         # When auto_merge_mode == author_slot_dir, PR may ONLY touch bots/<pr_author>/
   require_cns_proof: true             # Mandatory Verified-by-SwarmCNS PR Proof Gate
   require_cross_model: false          # Maps to pr_proof.require_cross_model
   require_signed_commits: false       # Maps to pr_proof.require_signed_commits

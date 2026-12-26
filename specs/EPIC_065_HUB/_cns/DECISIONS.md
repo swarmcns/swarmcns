@@ -111,3 +111,16 @@ Open questions for a person are not entries here: put them on the card they bloc
 - **standing:** true
 - **reviewed_by_owner:** yes
 - **source:** Chat 2026-12-26 10:14 ET.
+
+## D-20261226-08 — Zero-Human-Approval Autonomous PR Evaluation & Path-Locked Auto-Merge
+
+- **date/time (ET):** 2026-12-26 10:16
+- **by:** Project Owner
+- **decision:** Player PRs across Hub Duels, Code-a-Bot ladders, and verifiable Open/Proof Swarms must be evaluated and merged autonomously without manual human watching or approval: (a) dedicated zero-secret Duel repos auto-run `--network=none` Stage 1 CI on fork PRs with zero manual approval; (b) benchmark/race Duels score directly from PRs (`pr_eval_only`, zero merge needed); (c) Code-a-Bot ladders (`swarm-wars-ctf`) mechanically enforce strict `bots/<pr_author>/`-only paths + static/proof gates and auto-squash-merge via trusted `workflow_run` App; (d) Lean 4 oracle (`lean_oracle`) and disjoint Cross-Model-Skeptic-verified (`skeptic_verified`) cards auto-merge automatically, escalating to a human only on protected-path or policy exceptions. Confirmed full end-to-end build of `EPIC_065_HUB` before public promotion.
+- **verbatim:** "Also, those PRs get submitted by players, but I don't want to have to manually watch that and approve the PRs. We need something that can automatically do that. So, have we then decided? Let's just go build the whole thing, which I'm fine with. We can do that. I got plenty of credits. Why not just build everything and then promote it? I think that might be the better move."
+- **rationale:** Eliminates human founder bottleneck on player submissions while maintaining strict zero-secret Stage 1 isolation and mechanical path/oracle/skeptic safety boundaries.
+- **supersedes:** []
+- **amends:** ["D-20261226-03", "D-20261226-07"]
+- **standing:** true
+- **reviewed_by_owner:** yes
+- **source:** Chat 2026-12-26 10:16 ET; `specs/EPIC_065_HUB/065_001_HUB_PROTOCOL_CLI_AND_OIDC_BRIDGE.md` & `065_002_HUB_CLOUDFLARE_EDGE_AND_SECURITY.md`.

@@ -19,6 +19,7 @@ Last checkpoint: **2026-12-26 10:09 ET** (`_cns/` created). `epic.py checkpoint`
 - **D-20261226-05**: Project Owner approved `D-20261226-02`..`04`, selected `Apache-2.0` for companion repo `swarmcns/swarmcns-hub`, and deferred committing `EPIC_065_HUB` until concurrent dot releases finish.
 - **D-20261226-06**: Added Code-a-Bot Tournament (`bot_tournament`) with animated HTML5 replays, zero-throwaway Stage 0 Pilot (`S1-05`, `swarmcns/swarm-wars-ctf` absorbed in-place by full Hub), and Autonomous Distribution & Zero-Babysitting Community Ops (`S3-04`: `broadcast_queue`, Grokbot/`@swarmcns`/`updates.swarmcns.ai` syndication, biweekly auto-rotation, quarantined escalations); Owner approved local git commit after `v2.9.1`.
 - **D-20261226-07**: Full-System Launch Strategy — build the complete v1 `hub.swarmcns.ai` end-to-end (`S1` → `S2` → `S3` → `S4`) before public promotion so viral *Swarm Wars* launch traffic lands on a retention-ready platform with permanent `/@handle` profiles, multi-swarm discovery, badges, and proposal submission from Day 1.
+- **D-20261226-08**: Zero-Human-Approval Autonomous PR Pipeline — zero-secret Duel repos auto-run `--network=none` fork PR CI (`pr_eval_only` scores without merging), Code-a-Bot ladders mechanically enforce `bots/<pr_author>/`-only paths + auto-squash-merge via trusted `workflow_run`, and `lean_oracle`/`skeptic_verified` cards auto-merge cleanly with human escalation only on exceptions. Full end-to-end build green-lit by Project Owner.
 
 ## Rulings made under delegation, for your review
 

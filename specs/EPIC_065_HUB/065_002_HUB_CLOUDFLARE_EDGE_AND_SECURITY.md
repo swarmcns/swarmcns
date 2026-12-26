@@ -85,6 +85,13 @@ Local `cns verify` receipts prove cooperative workflow discipline, not adversari
 - **Slop Circuit-Breaker:** Maintainer closing a Hub PR with `cns:slop` appends a `slop_penalty` ledger entry, applies a claim cooldown, and suspends `verified_oss` claiming after repeated confirmed flags.
 - **Pairwise K-Factor Decay:** Subjective Duel Elo decays `K_eff = K / (1 + pair_matches_30d)` to defeat win-trading.
 
+### 4.4 Zero-Human-Approval Autonomous PR Evaluation & Safe Auto-Merge
+No human should have to manually watch or approve incoming player PRs:
+1. **Zero-Secret Auto-Eval on Dedicated Challenge Repos (`auto_eval_fork_prs: true`):** Dedicated official Duel/Challenge repos hold **zero repository secrets** and run Stage 1 `pull_request` checks inside `--network=none` containers with read-only `GITHUB_TOKEN`, enabling automatic fork-PR evaluation with zero manual maintainer clicks.
+2. **Benchmark / Race Duels (`auto_merge_mode: pr_eval_only`):** Entries are graded, OIDC-attested to `hub.swarmcns.ai`, and ranked live directly from the fork PR without ever needing to be merged into `main`.
+3. **Code-a-Bot Ladder Repos (`auto_merge_mode: author_slot_dir`, e.g., `swarm-wars-ctf`):** Mechanical CI verifies that 100% of changed files live exclusively under `bots/<pr_author>/` (zero touches to engine, workflows, tests, or other players' bots, zero symlinks, passes static safety & size caps, passes `Verified by SwarmCNS`). A trusted `workflow_run` GitHub App step then **auto-squash-merges** the bot straight onto the live ladder with zero human approval.
+4. **Formal Proof & Scoped Open Swarms (`lean_oracle` / `skeptic_verified`):** Lean 4 swarms auto-merge when `lake build` (`0 sorry`, `0 axiom`) + immutable theorem-statement guard (`approved_base_monotonic`) pass; scoped Open Swarms auto-merge disjoint card PRs once `Verified by SwarmCNS` + Cross-Model Skeptic + zero protected-path touches + blast-radius caps all pass, escalating to a human *only* on exceptions.
+
 ---
 
 ## 5. Non-Custodial Sponsored Bounties & Edge AppSec
