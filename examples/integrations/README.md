@@ -54,6 +54,7 @@ python3 scripts/install_plugin.py --target all --upgrade
 | Guide | Covered Tools & Features |
 | :--- | :--- |
 | **[Alook & Discord Software Factory](alook-and-discord-factory.md)** | Live `#epic` rooms over `.cns-board/`, `cns_claim` / `epic.py verify --holdout` / `cns_check_pr_proof`, native worktrees, Typed Personas, and `<untrusted_peer_meta>` fencing. |
+| **[Herdr Multi-Pane Cockpit & `herdr-dagr`](herdr-with-swarmcns.md)** | Thin Apache-2.0 Herdr plugin (`plugins/herdr-swarmcns/`), `install_plugin.py --target herdr --check`, Best-of-N worktree races across panes, and PRIV-06-safe `herdr-dagr` v3 JSON export. |
 | **[Repomix, DeepWiki & LangGraph (+ Recall)](code-graph-repomix-deepwiki-langgraph.md)** | Hybrid FTS5 `cns recall` / `cns_recall_related`, privacy-filtered `cns://` MCP resources, and `cns snapshot` SHA-256 bundles. |
 | **[Code-Graph & Agent Beacon Bridges](code-graph-cns-bridges.md)** | Companion `readonly` MCP resource bridge (`cns://decisions`, `cns://active-scope`, `cns://proof-packets`) for Repomix, DeepWiki, Agent Beacon, and LangGraph. |
 | **[SuperPlane `Verified by SwarmCNS` Integration](superplane-verified-by-cns.md)** | Wire `eos-pr-proof` as a required PR check in `.superplane/main.yml`. |

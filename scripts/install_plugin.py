@@ -39,8 +39,10 @@ are never clobbered.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -57,6 +59,7 @@ import cns_clients  # noqa: E402
 BUNDLE_DIR = ROOT / "plugins" / "antigravity-swarmcns"
 CLAUDE_COMMANDS_DIR = ROOT / "plugins" / "claude-swarmcns" / "commands"
 OPENCODE_PLUGIN_PATH = ROOT / "plugins" / "opencode-swarmcns" / "cns.ts"
+HERDR_BUNDLE_DIR = ROOT / "plugins" / "herdr-swarmcns"
 VALID_TARGETS: tuple[str, ...] = (
     "antigravity",
     "claude",
@@ -69,15 +72,19 @@ VALID_TARGETS: tuple[str, ...] = (
     "goose",
     "amp",
 )
-CLI_TARGETS: tuple[str, ...] = (*VALID_TARGETS, "all")
+COMPANION_TARGETS: tuple[str, ...] = ("herdr",)
+ALL_INSTALL_TARGETS: tuple[str, ...] = (*VALID_TARGETS, *COMPANION_TARGETS)
+CLI_TARGETS: tuple[str, ...] = (*ALL_INSTALL_TARGETS, "all")
 _SKIP_FILENAMES: frozenset[str] = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})
 
 
 def _default_prefix(target: str) -> Path:
+    if target == "herdr":
+        return Path.home() / ".config" / "herdr"
     spec = cns_clients.CLIENT_SPECS_BY_ID.get(target)
     if spec is not None and spec.plugin_target == target and spec.plugin_prefix_rel:
         return Path.home().joinpath(*Path(spec.plugin_prefix_rel).parts)
-    raise ValueError(f"Unsupported target {target!r}; expected one of {', '.join(VALID_TARGETS)}")
+    raise ValueError(f"Unsupported target {target!r}; expected one of {', '.join(ALL_INSTALL_TARGETS)}")
 
 
 def _resolve_eos_home(cns_home: Path | str | None = None) -> Path:
@@ -110,6 +117,36 @@ def _load_bundle_version(bundle_dir: Path) -> str:
         except (OSError, ValueError):
             pass
     return "1.2.1"
+
+
+def _read_herdr_manifest_version(manifest_path: Path) -> tuple[bool, str | None]:
+    """Return ``(readable_file, version_or_none)`` from ``herdr-plugin.toml`` without following symlinks."""
+    try:
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            return False, None
+        raw = manifest_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False, None
+    try:
+        import tomllib  # Python 3.11+
+
+        data = tomllib.loads(raw)
+        if isinstance(data, dict):
+            ver = data.get("version")
+            if isinstance(ver, str) and ver.strip():
+                return True, ver.strip()
+        return True, None
+    except ImportError:
+        pass
+    except ValueError:
+        return True, None
+    m = re.search(r'^\s*version\s*=\s*"([^"]+)"', raw, re.MULTILINE)
+    return True, (m.group(1).strip() if m else None)
+
+
+def _load_herdr_bundle_version(bundle_dir: Path) -> str:
+    _ok, ver = _read_herdr_manifest_version(bundle_dir / "herdr-plugin.toml")
+    return ver or "2.9.0"
 
 
 def _build_plugin_stamp_bytes(target: str, version: str) -> bytes:
@@ -372,6 +409,30 @@ def _plan_target_files(
     if not bundle_dir.is_dir():
         raise FileNotFoundError(f"Bundled plugin directory not found: {bundle_dir}")
 
+    if target == "herdr":
+        install_dir = prefix / "plugins" / "swarmcns.cns"
+        herdr_manifest = bundle_dir / "herdr-plugin.toml"
+        if not herdr_manifest.is_file() or herdr_manifest.is_symlink():
+            raise FileNotFoundError(f"Missing bundled Herdr plugin manifest: {herdr_manifest}")
+        planned_herdr: list[tuple[Path, bytes]] = []
+        for src in sorted(bundle_dir.rglob("*")):
+            if (
+                not src.is_file()
+                or src.is_symlink()
+                or "__pycache__" in src.parts
+                or src.suffix == ".pyc"
+                or src.name in _SKIP_FILENAMES
+                or src.name.startswith("._")
+            ):
+                continue
+            rel = src.relative_to(bundle_dir)
+            planned_herdr.append((install_dir / rel, src.read_bytes()))
+        next_steps = [
+            f"SwarmCNS for Herdr plugin installed at {install_dir}.",
+            f"Verify parity anytime with `python3 scripts/install_plugin.py --target herdr --prefix {prefix} --check`.",
+        ]
+        return install_dir, planned_herdr, next_steps
+
     raw_mcp_bytes = _read_bundle_text(bundle_dir, "mcp_config.json")
     resolved_cli_path = global_cli_path if global_cli_path is not None else (_resolve_eos_home() / "bin" / "cns")
     mcp_bytes = _build_resolved_mcp_bytes(raw_mcp_bytes, resolved_cli_path)
@@ -547,7 +608,7 @@ def _plan_target_files(
         ]
         return install_dir, planned, next_steps
 
-    raise ValueError(f"Unsupported target {target!r}; expected one of {', '.join(VALID_TARGETS)}")
+    raise ValueError(f"Unsupported target {target!r}; expected one of {', '.join(ALL_INSTALL_TARGETS)}")
 
 
 def apply_repo_rule_for_target(
@@ -601,37 +662,29 @@ def apply_repo_rule_for_target(
 
 
 def _target_file_mode(target: str, bundle_dir: Path, install_dir: Path, dest: Path) -> int:
-    """Return POSIX file mode for installed plugin artifacts, preserving +x on hook scripts."""
-    if target == "antigravity":
+    """Return POSIX file mode for installed plugin artifacts, preserving +x on hook/plugin scripts."""
+    if target in ("antigravity", "herdr"):
         try:
             rel = dest.relative_to(install_dir)
             src = bundle_dir / rel
-            if (rel.parts and rel.parts[0] == "hooks" and dest.suffix in (".py", ".sh")) or (
-                src.is_file() and bool(src.stat().st_mode & stat.S_IXUSR)
-            ):
+            is_script = (
+                (target == "antigravity" and rel.parts and rel.parts[0] == "hooks" and dest.suffix in (".py", ".sh"))
+                or (target == "herdr" and rel.parts and rel.parts[0] == "scripts" and dest.suffix == ".sh")
+            )
+            if is_script or (src.is_file() and bool(src.stat().st_mode & stat.S_IXUSR)):
                 return 0o755
         except (OSError, ValueError):
             pass
     return 0o644
 
 
-def install_plugin(
-    target: str,
-    *,
-    prefix: Path | str | None = None,
-    dry_run: bool = False,
-    upgrade: bool = False,
-    bundle_dir: Path | None = None,
-    cns_home: Path | str | None = None,
-) -> dict[str, Any]:
-    """Install or preview EOS plugin artifacts for ``target`` without clobbering user files."""
-    if target not in VALID_TARGETS:
-        raise ValueError(f"Unsupported target {target!r}; expected one of {', '.join(VALID_TARGETS)}")
+def _resolve_bundle_dir_for_target(target: str, bundle_dir: Path | None) -> Path:
+    if bundle_dir is not None:
+        return bundle_dir.expanduser().resolve()
+    return (HERDR_BUNDLE_DIR if target == "herdr" else BUNDLE_DIR).expanduser().resolve()
 
-    src_bundle = (bundle_dir or BUNDLE_DIR).expanduser().resolve()
-    resolved_prefix = (
-        Path(prefix).expanduser().resolve() if prefix is not None else _default_prefix(target).expanduser().resolve()
-    )
+
+def _resolve_cli_status(cns_home: Path | str | None = None) -> tuple[Path, bool, str]:
     resolved_eos_home = _resolve_eos_home(cns_home)
     primary_cli_path = resolved_eos_home / "bin" / "cns"
     legacy_cli_path = resolved_eos_home / "bin" / "eos"
@@ -655,6 +708,113 @@ def install_plugin(
             "Run `python3 scripts/install_global.py` to install it before launching the SwarmCNS MCP server."
         )
     )
+    return global_cli_path, global_cli_installed, global_cli_hint
+
+
+def check_plugin_install(
+    target: str,
+    *,
+    prefix: Path | str | None = None,
+    bundle_dir: Path | None = None,
+    cns_home: Path | str | None = None,
+) -> dict[str, Any]:
+    """Verify installed SwarmCNS plugin files match the bundled source (SHA-256 + exec bits)."""
+    if target not in ALL_INSTALL_TARGETS:
+        raise ValueError(f"Unsupported target {target!r}; expected one of {', '.join(ALL_INSTALL_TARGETS)}")
+
+    src_bundle = _resolve_bundle_dir_for_target(target, bundle_dir)
+    resolved_prefix = (
+        Path(prefix).expanduser().resolve() if prefix is not None else _default_prefix(target).expanduser().resolve()
+    )
+    global_cli_path, global_cli_installed, global_cli_hint = _resolve_cli_status(cns_home)
+    install_dir, planned, _next_steps = _plan_target_files(
+        target,
+        resolved_prefix,
+        src_bundle,
+        global_cli_path=global_cli_path,
+        global_cli_installed=global_cli_installed,
+    )
+    version = _load_herdr_bundle_version(src_bundle) if target == "herdr" else _load_bundle_version(src_bundle)
+
+    missing: list[str] = []
+    drifted: list[str] = []
+    mode_mismatch: list[str] = []
+    symlinks: list[str] = []
+
+    for dest, expected_bytes in planned:
+        if dest.is_symlink():
+            symlinks.append(str(dest))
+            continue
+        if not dest.is_file():
+            missing.append(str(dest))
+            continue
+        try:
+            actual_bytes = dest.read_bytes()
+        except OSError:
+            drifted.append(str(dest))
+            continue
+        if hashlib.sha256(actual_bytes).digest() != hashlib.sha256(expected_bytes).digest():
+            drifted.append(str(dest))
+        expected_mode = _target_file_mode(target, src_bundle, install_dir, dest)
+        if expected_mode & stat.S_IXUSR:
+            try:
+                if not bool(dest.stat().st_mode & stat.S_IXUSR):
+                    mode_mismatch.append(str(dest))
+            except OSError:
+                mode_mismatch.append(str(dest))
+
+    in_parity = not (missing or drifted or mode_mismatch or symlinks)
+    status = "ok" if in_parity else "drift"
+    message = (
+        f"SwarmCNS v{version} bundle for target '{target}' at {install_dir} is in parity ({len(planned)} file(s) verified)."
+        if in_parity
+        else (
+            f"Parity drift detected for target '{target}' at {install_dir}: "
+            f"{len(missing)} missing, {len(drifted)} drifted, {len(mode_mismatch)} mode mismatch, {len(symlinks)} symlink(s)."
+        )
+    )
+    return {
+        "ok": in_parity,
+        "status": status,
+        "target": target,
+        "version": version,
+        "prefix": str(resolved_prefix),
+        "install_dir": str(install_dir),
+        "checked_count": len(planned),
+        "missing": missing,
+        "drifted": drifted,
+        "mode_mismatch": mode_mismatch,
+        "symlinks": symlinks,
+        "global_cli_path": str(global_cli_path),
+        "global_cli_installed": global_cli_installed,
+        "global_cli_hint": global_cli_hint,
+        "message": message,
+        "next_steps": (
+            []
+            if in_parity
+            else [f"Re-run `python3 scripts/install_plugin.py --target {target} --prefix {resolved_prefix} --upgrade` to restore parity."]
+        ),
+    }
+
+
+def install_plugin(
+    target: str,
+    *,
+    prefix: Path | str | None = None,
+    dry_run: bool = False,
+    upgrade: bool = False,
+    bundle_dir: Path | None = None,
+    cns_home: Path | str | None = None,
+) -> dict[str, Any]:
+    """Install or preview SwarmCNS plugin artifacts for ``target`` without clobbering user files."""
+    if target not in ALL_INSTALL_TARGETS:
+        raise ValueError(f"Unsupported target {target!r}; expected one of {', '.join(ALL_INSTALL_TARGETS)}")
+
+    src_bundle = _resolve_bundle_dir_for_target(target, bundle_dir)
+    resolved_prefix = (
+        Path(prefix).expanduser().resolve() if prefix is not None else _default_prefix(target).expanduser().resolve()
+    )
+    global_cli_path, global_cli_installed, global_cli_hint = _resolve_cli_status(cns_home)
 
     install_dir, planned, next_steps = _plan_target_files(
         target,
@@ -666,13 +826,13 @@ def install_plugin(
     planned_paths = [dest for dest, _data in planned]
 
     existing_files: list[Path] = [dest for dest in planned_paths if dest.exists() or dest.is_symlink()]
-    if target == "antigravity" and install_dir.exists() and not existing_files:
+    if target in ("antigravity", "herdr") and install_dir.exists() and not existing_files:
         # Catch partially/differently populated existing plugin directory without overwriting.
         for entry in sorted(install_dir.rglob("*")):
             if entry.is_file() or entry.is_symlink():
                 existing_files.append(entry)
 
-    version = _load_bundle_version(src_bundle)
+    version = _load_herdr_bundle_version(src_bundle) if target == "herdr" else _load_bundle_version(src_bundle)
 
     if existing_files and not upgrade:
         return {
@@ -872,6 +1032,22 @@ def detect_installed_plugins(home_dir: Path | None = None) -> list[dict[str, Any
                 }
             )
 
+    herdr_prefix = eff_home / ".config" / "herdr"
+    herdr_dir = herdr_prefix / "plugins" / "swarmcns.cns"
+    herdr_manifest = herdr_dir / "herdr-plugin.toml"
+    has_herdr_manifest, herdr_ver = _read_herdr_manifest_version(herdr_manifest)
+    if has_herdr_manifest:
+        detected.append(
+            {
+                "target": "herdr",
+                "prefix": str(herdr_prefix),
+                "install_dir": str(herdr_dir),
+                "manifest_path": str(herdr_manifest),
+                "version": herdr_ver,
+                "legacy_unstamped": herdr_ver is None,
+            }
+        )
+
     return detected
 
 
@@ -932,8 +1108,8 @@ def _build_parser() -> argparse.ArgumentParser:
         required=True,
         choices=CLI_TARGETS,
         help=(
-            "IDE or agent client target (antigravity, claude, cursor, codex, opencode, "
-            "cline, roo, zed, goose, amp, or 'all' with --upgrade)"
+            "IDE, agent client, or companion plugin target (antigravity, claude, cursor, codex, opencode, "
+            "cline, roo, zed, goose, amp, herdr, or 'all' with --upgrade/--check)"
         ),
     )
     ap.add_argument(
@@ -943,7 +1119,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "override target user config directory (defaults to ~/.gemini/config, ~/.claude, "
             "~/.cursor, ~/.codex, ~/.config/opencode, ~/.cline, ~/.roo, ~/.config/zed, "
-            "~/.config/goose, or ~/.config/amp)"
+            "~/.config/goose, ~/.config/amp, or ~/.config/herdr)"
         ),
     )
     ap.add_argument(
@@ -971,6 +1147,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--dry-run", action="store_true", help="preview planned file writes without modifying disk")
     ap.add_argument("--upgrade", action="store_true", help="update existing SwarmCNS/EOS-managed plugin/snippet files")
+    ap.add_argument("--check", action="store_true", help="verify installed files match bundled source (SHA-256 and executable bits)")
     ap.add_argument("--json", dest="as_json", action="store_true", help="emit machine-readable JSON output")
     return ap
 
@@ -978,6 +1155,59 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     ap = _build_parser()
     args = ap.parse_args(argv)
+    if args.check:
+        if args.target == "all":
+            if args.prefix is not None:
+                err = "--prefix cannot be combined with --target all."
+                if args.as_json:
+                    print(json.dumps({"ok": False, "status": "error", "error": err}, indent=2))
+                else:
+                    print(f"Error: {err}", file=sys.stderr)
+                return 2
+            installed = detect_installed_plugins(home_dir=args.home_dir)
+            check_results = [
+                check_plugin_install(str(item["target"]), prefix=item["prefix"], cns_home=args.cns_home)
+                for item in installed
+            ]
+            ok_all = all(bool(r.get("ok")) for r in check_results)
+            summary = {
+                "ok": ok_all,
+                "status": "ok" if ok_all else "drift",
+                "targets": [str(item["target"]) for item in installed],
+                "results": check_results,
+                "message": (
+                    f"Checked {len(check_results)} installed SwarmCNS plugin(s); all in parity."
+                    if ok_all
+                    else "Parity drift detected across installed SwarmCNS plugin(s)."
+                ),
+            }
+            if args.as_json:
+                print(json.dumps(summary, indent=2))
+            else:
+                stream = sys.stdout if ok_all else sys.stderr
+                print(summary["message"], file=stream)
+                for r in check_results:
+                    print(f"  - {r['target']}: {r['status']} ({r['install_dir']})", file=stream)
+            return 0 if ok_all else 1
+
+        check_res = check_plugin_install(args.target, prefix=args.prefix, cns_home=args.cns_home)
+        if args.as_json:
+            print(json.dumps(check_res, indent=2))
+        else:
+            stream = sys.stdout if check_res["ok"] else sys.stderr
+            print(check_res["message"], file=stream)
+            for label, key in (
+                ("missing", "missing"),
+                ("drifted", "drifted"),
+                ("mode_mismatch", "mode_mismatch"),
+                ("symlink", "symlinks"),
+            ):
+                for p in check_res[key]:
+                    print(f"  [{label}] {p}", file=stream)
+            for step in check_res["next_steps"]:
+                print(f"  - {step}", file=stream)
+        return 0 if check_res["ok"] else 1
+
     if args.target == "all":
         if not args.upgrade:
             err = "--target all requires --upgrade so unused IDE directories are never created."

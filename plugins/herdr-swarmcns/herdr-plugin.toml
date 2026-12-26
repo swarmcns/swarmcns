@@ -1,0 +1,39 @@
+id = "swarmcns.cns"
+name = "SwarmCNS for Herdr"
+version = "2.9.0"
+min_herdr_version = "0.7.4"
+description = "Thin SwarmCNS pane actions (top, status, race compare, board tail, dashboard) backed by the standard cns CLI with zero internal Herdr protocol coupling."
+license = "Apache-2.0"
+homepage = "https://swarmcns.ai"
+repository = "https://github.com/swarmcns/swarmcns"
+platforms = ["macos", "linux"]
+
+[[actions]]
+id = "top"
+title = "SwarmCNS: Live cockpit (cns top)"
+contexts = ["workspace", "pane"]
+command = ["sh", "scripts/cns-top.sh"]
+
+[[actions]]
+id = "status"
+title = "SwarmCNS: Workspace status"
+contexts = ["workspace", "pane"]
+command = ["sh", "scripts/cns-status.sh"]
+
+[[actions]]
+id = "race-compare"
+title = "SwarmCNS: Compare worktree race"
+contexts = ["workspace", "pane"]
+command = ["sh", "scripts/cns-race-compare.sh"]
+
+[[actions]]
+id = "board-tail"
+title = "SwarmCNS: Tail board feed"
+contexts = ["workspace", "pane"]
+command = ["sh", "scripts/cns-board-tail.sh"]
+
+[[actions]]
+id = "dashboard"
+title = "SwarmCNS: Local Dashboard"
+contexts = ["workspace", "pane"]
+command = ["sh", "scripts/cns-dashboard.sh"]
