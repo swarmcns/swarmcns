@@ -1198,9 +1198,20 @@ def run_hub_join(
         }
     if hub_yaml_path.is_file():
         try:
-            raw_hub_yaml = hub_yaml_path.read_text(encoding="utf-8", errors="replace")
+            import cns_storage  # noqa: PLC0415
+
+            _reg = cns_storage.StoreRegistry.for_repo(dest_dir)
+            _ref = _reg.to_ref(hub_yaml_path.resolve(), repo_root=dest_dir, for_write=False)
+            _readable = cns_storage.unwrap_readable(
+                _reg.get_provider(_ref.mount).read(_ref, viewer=cns_storage.ViewerContext.local_cli())
+            )
+            raw_hub_yaml = (
+                _readable.content.decode("utf-8", errors="replace")
+                if isinstance(_readable.content, bytes)
+                else str(_readable.content)
+            )
             parsed_hub_yaml, _hub_parse_errs, _hub_bidi_errs = cns_hub.parse_hub_manifest_text(raw_hub_yaml)
-        except OSError:
+        except Exception:
             parsed_hub_yaml = None
         if isinstance(parsed_hub_yaml, dict) and parsed_hub_yaml.get("hub_opt_in") is False:
             hub_opt_in_active = False
