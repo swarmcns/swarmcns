@@ -115,3 +115,11 @@ For unattended or overnight multi-wave runs in Antigravity, pair `/goal` as the 
 - **Outer `/goal` loop:** Owns overall milestone completion, pre-dispatch card claims on the primary checkout, `epic.py checkpoint`, Sentinel chaining (`epic.py sentinel`), and final Gate 5 verification — refusing to stop early until all target cards and gates pass.
 - **Inner bounded `/swarm` waves:** Execute disjoint file-scoped cards (`owns_paths`) in isolated worktrees/workspaces and verify every card via SHA-256 `epic.py verify` receipts.
 - **Mechanical guardrails:** Daily spend and capability limits stay monotonically clamped by `~/.cns/master_policy.yaml` + the `<= 5s` global kill-switch (`cns kill-switch trigger`), while failed attempts roll back safely with `cns rewind` Negative Memory.
+
+### Sandbox-Safe `/swarm` Coordinator Protocol (All `/swarm` Runs)
+
+Apply this 3-part protocol on every Antigravity `/swarm` wave to prevent hidden permission prompts and silent worker stalls:
+
+1. **Pre-install shared dependencies once:** Run dependency installs (e.g., `npm install`) once in the primary workspace before fanning out `share` workers. Have workers symlink read-only into the shared `node_modules` rather than running network installs inside isolated workspaces.
+2. **Keep `share` workers strictly sandbox-only:** Never invoke `BypassSandbox: true`, network calls, or loopback TCP server binds (such as Miniflare or Playwright) inside worker panes where approval prompts can stay hidden. Run socket, browser, and E2E integration suites from the coordinator after merging worker branches.
+3. **Arm a bounded stall-detection watchdog:** Whenever workers are active, arm a bounded watchdog timer (e.g., 5 minutes with `TimerCondition: "any"`) so silent stalls are detected and unstuck automatically without waiting for human monitoring.
