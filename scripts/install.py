@@ -11,16 +11,21 @@ module's rules and tools into ``eos/modules/<name>/`` and enables it in
 ``eos/cns_repo_config.yaml`` (``modules: [<name>]``); a plain ``--upgrade``
 refreshes modules already installed and enables none.
 """
+from __future__ import annotations
+
 import argparse
 import ast
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
 import re
 from pathlib import Path
+import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1172,9 +1177,294 @@ def upgrade(
     }
 
 
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+_ARCHIVE_TOP_DIRS: tuple[str, ...] = ("framework", "instructions", "modules")
+
+
+def _validate_git_ref_syntax(ref: str) -> str:
+    """Validate a git ref string to block option injection and control characters."""
+    if not isinstance(ref, str) or not ref or ref != ref.strip():
+        raise ValueError(f"Invalid git ref {ref!r}: must be a non-empty string without leading/trailing whitespace.")
+    if ref.startswith("-"):
+        raise ValueError(f"Invalid git ref {ref!r}: must not start with '-'.")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in ref):
+        raise ValueError(f"Invalid git ref {ref!r}: contains whitespace or control characters.")
+    return ref
+
+
+def resolve_install_ref(ref: str | None, released: bool, *, cns_version: str | None = None) -> str | None:
+    """Resolve ``--ref`` / ``--released`` CLI options into a validated git ref string (or ``None``)."""
+    if ref is not None and released:
+        raise ValueError("Cannot combine --ref and --released; pass only one.")
+    if released:
+        ver = (cns_version if cns_version is not None else CNS_VERSION).strip()
+        if not ver:
+            raise ValueError("Cannot resolve --released: CNS_VERSION is empty.")
+        return _validate_git_ref_syntax(f"refs/tags/v{ver}")
+    if ref is not None:
+        return _validate_git_ref_syntax(ref)
+    return None
+
+
+def _resolve_git_commit(repo_root: Path, ref: str) -> str:
+    """Resolve ``ref`` to an exact commit SHA in ``repo_root``, failing closed if unknown or non-commit."""
+    safe_ref = _validate_git_ref_syntax(ref)
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", f"{safe_ref}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise ValueError(f"git is required to install from --ref {safe_ref!r}: {exc}") from exc
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise ValueError(f"Cannot resolve git ref {safe_ref!r} in {repo_root}: {err or 'unknown ref'}")
+    commit_sha = proc.stdout.strip()
+    if not _COMMIT_SHA_RE.fullmatch(commit_sha):
+        raise ValueError(f"Unexpected commit hash {commit_sha!r} returned for git ref {safe_ref!r}.")
+    return commit_sha
+
+
+def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
+    """Extract regular files and directories from a tar archive, rejecting links and path traversal."""
+    dest_res = dest_dir.resolve()
+    with tarfile.open(archive_path, mode="r:") as tf:
+        for member in tf.getmembers():
+            raw_name = member.name
+            if member.issym() or member.islnk():
+                raise ValueError(f"Refusing git archive entry {raw_name!r}: symlinks and hardlinks are forbidden.")
+            if not (member.isfile() or member.isdir()):
+                raise ValueError(f"Refusing git archive entry {raw_name!r}: unsupported file type.")
+            if "\x00" in raw_name or "\\" in raw_name or raw_name.startswith("/") or re.match(r"^[A-Za-z]:", raw_name):
+                raise ValueError(f"Refusing git archive entry {raw_name!r}: unsafe path.")
+            parts: list[str] = []
+            for part in raw_name.split("/"):
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    raise ValueError(f"Refusing git archive entry {raw_name!r}: path traversal detected.")
+                parts.append(part)
+            if not parts:
+                continue
+            target = dest_res.joinpath(*parts)
+            if target.is_symlink() or not target.resolve().is_relative_to(dest_res):
+                raise ValueError(f"Refusing git archive entry {raw_name!r}: escapes extraction root.")
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.parent.is_symlink() or not target.parent.resolve().is_relative_to(dest_res):
+                raise ValueError(f"Refusing git archive entry {raw_name!r}: parent escapes extraction root.")
+            stream = tf.extractfile(member)
+            if stream is None:
+                raise ValueError(f"Refusing git archive entry {raw_name!r}: unreadable file stream.")
+            mode = 0o755 if (member.mode & 0o111) else 0o644
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(target), flags, mode)
+            with os.fdopen(fd, "wb") as out_fh:
+                while True:
+                    chunk = stream.read(65536)
+                    if not chunk:
+                        break
+                    out_fh.write(chunk)
+            try:
+                os.chmod(target, stat.S_IMODE(mode))
+            except OSError:
+                pass
+
+
+@contextmanager
+def git_ref_snapshot(repo_root: Path, ref: str):
+    """Archive ``ref`` from ``repo_root`` via ``git archive`` into a safe temporary directory."""
+    commit_sha = _resolve_git_commit(repo_root, ref)
+    try:
+        ls_proc = subprocess.run(
+            ["git", "-C", str(repo_root), "ls-tree", "-d", "--name-only", commit_sha],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise ValueError(f"git is required to inspect ref {ref!r}: {exc}") from exc
+    if ls_proc.returncode != 0:
+        err = (ls_proc.stderr or ls_proc.stdout or "").strip()
+        raise ValueError(f"Cannot inspect git ref {ref!r} ({commit_sha[:12]}): {err}")
+    available_dirs = {line.strip() for line in ls_proc.stdout.splitlines() if line.strip()}
+    selected_dirs = [d for d in _ARCHIVE_TOP_DIRS if d in available_dirs]
+    if "framework" not in selected_dirs:
+        raise ValueError(f"Git ref {ref!r} ({commit_sha[:12]}) does not contain a framework/ directory.")
+
+    with tempfile.TemporaryDirectory(prefix="cns-install-ref-") as tmp_raw:
+        tmp_dir = Path(tmp_raw)
+        archive_path = tmp_dir / "snapshot.tar"
+        snap_dir = tmp_dir / "src"
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        with archive_path.open("wb") as arc_fh:
+            try:
+                arc_proc = subprocess.run(
+                    ["git", "-C", str(repo_root), "archive", "--format=tar", commit_sha, "--", *selected_dirs],
+                    stdout=arc_fh,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                )
+            except OSError as exc:
+                raise ValueError(f"git archive failed for ref {ref!r}: {exc}") from exc
+        if arc_proc.returncode != 0:
+            err = arc_proc.stderr.decode("utf-8", errors="replace").strip()
+            raise ValueError(f"git archive failed for ref {ref!r} ({commit_sha[:12]}): {err}")
+        _safe_extract_tar(archive_path, snap_dir)
+        ver_file = snap_dir / "framework" / "cns_version.py"
+        eos_ver_file = snap_dir / "framework" / "eos_version.py"
+        if not ver_file.is_file() and not eos_ver_file.is_file():
+            raise ValueError(
+                f"Git ref {ref!r} ({commit_sha[:12]}) is missing framework/cns_version.py (and legacy eos_version.py)."
+            )
+        yield snap_dir, commit_sha
+
+
+def _read_version_from_root(source_root: Path) -> str:
+    """Read ``CNS_VERSION`` (or legacy ``EOS_VERSION``) from ``source_root`` via pure AST parsing."""
+    for rel_path, var_name in (
+        ("framework/cns_version.py", "CNS_VERSION"),
+        ("framework/cns_version.py", "EOS_VERSION"),
+        ("framework/eos_version.py", "EOS_VERSION"),
+    ):
+        cand = source_root / rel_path
+        if not cand.is_file():
+            continue
+        tree = ast.parse(cand.read_text(encoding="utf-8"))
+        for node in tree.body:
+            val = None
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == var_name for t in node.targets):
+                val = node.value
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == var_name:
+                val = node.value
+            if isinstance(val, ast.Constant) and isinstance(val.value, str) and val.value.strip():
+                return val.value.strip()
+    raise ValueError(f"Could not read CNS_VERSION from {source_root / 'framework'}.")
+
+
+def _ast_load_str_tuple_from_root(source_root: Path, rel_path: str, var_name: str) -> tuple[str, ...]:
+    """Pure-stdlib AST loader scoped to an explicit ``source_root``."""
+    tree = ast.parse((source_root / rel_path).read_text(encoding="utf-8"))
+    for node in tree.body:
+        val = None
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == var_name for t in node.targets):
+            val = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == var_name:
+            val = node.value
+        if val is None:
+            continue
+        if isinstance(val, ast.Call) and isinstance(val.func, ast.Name) and val.func.id in ("frozenset", "set", "tuple", "list") and val.args:
+            val = val.args[0]
+        if isinstance(val, (ast.Tuple, ast.List, ast.Set)):
+            return tuple(e.value for e in val.elts if isinstance(e, ast.Constant) and isinstance(e.value, str))
+    raise RuntimeError(f"Could not extract {var_name} from {source_root / rel_path}")
+
+
+@contextmanager
+def _use_source_root(snapshot_root: Path):
+    """Temporarily point installer module globals and ``sys.path`` at ``snapshot_root``."""
+    global ROOT, CNS_VERSION, KNOWN_MODULES, MODULES, PRESERVED_ON_UPGRADE
+    old_root = ROOT
+    old_version = CNS_VERSION
+    old_known = KNOWN_MODULES
+    old_modules = MODULES
+    old_preserved = PRESERVED_ON_UPGRADE
+    old_sys_path = sys.path[:]
+    try:
+        ROOT = snapshot_root
+        CNS_VERSION = _read_version_from_root(snapshot_root)
+        cfg_file = snapshot_root / "framework" / "cns_config.py"
+        if cfg_file.is_file():
+            try:
+                KNOWN_MODULES = _ast_load_str_tuple_from_root(snapshot_root, "framework/cns_config.py", "KNOWN_MODULES")
+                MODULES = {name: f"modules/{name}" for name in KNOWN_MODULES}
+            except RuntimeError:
+                pass
+        trust_file = snapshot_root / "framework" / "cns_trust.py"
+        if trust_file.is_file():
+            try:
+                PRESERVED_ON_UPGRADE = frozenset(
+                    _ast_load_str_tuple_from_root(snapshot_root, "framework/cns_trust.py", "PRESERVED_UNHASHED_EOS_FILES")
+                )
+            except RuntimeError:
+                pass
+        snap_fw = str(snapshot_root / "framework")
+        if snap_fw in sys.path:
+            sys.path.remove(snap_fw)
+        sys.path.insert(0, snap_fw)
+        yield CNS_VERSION
+    finally:
+        ROOT = old_root
+        CNS_VERSION = old_version
+        KNOWN_MODULES = old_known
+        MODULES = old_modules
+        PRESERVED_ON_UPGRADE = old_preserved
+        sys.path[:] = old_sys_path
+
+
+def detect_unreleased_checkout_drift(repo_root: Path, cns_version: str) -> str | None:
+    """Return a stderr warning if ``repo_root`` has unreleased commits or dirty runtime files vs ``v<cns_version>``."""
+    tag_name = f"v{cns_version.strip()}"
+    if not cns_version.strip():
+        return None
+    try:
+        head_proc = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", "HEAD^{commit}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if head_proc.returncode != 0:
+            return None
+        tag_proc = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", f"refs/tags/{tag_name}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if tag_proc.returncode != 0:
+            return None
+        status_proc = subprocess.run(
+            ["git", "-C", str(repo_root), "status", "--porcelain", "--", "framework", "modules"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+
+    head_sha = head_proc.stdout.strip()
+    tag_sha = tag_proc.stdout.strip()
+    is_ahead = head_sha != tag_sha
+    has_dirty = status_proc.returncode == 0 and any(line.strip() for line in status_proc.stdout.splitlines())
+    if not is_ahead and not has_dirty:
+        return None
+
+    reasons: list[str] = []
+    if is_ahead:
+        reasons.append(f"git HEAD ({head_sha[:12]}) differs from release tag {tag_name} ({tag_sha[:12]})")
+    if has_dirty:
+        reasons.append("working tree has uncommitted changes under framework/ or modules/")
+    detail = " and ".join(reasons)
+    return (
+        f"WARNING: Installing from unreleased working tree: {detail}. "
+        f"Installed files may trigger cns doctor DOC-04 hash drift against OFFICIAL_MANIFEST.json for {tag_name}. "
+        f"Pass --released or --ref {tag_name} to install the exact tagged release."
+    )
+
+
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--destination', type=Path, required=True)
+    ref_group = p.add_mutually_exclusive_group()
+    ref_group.add_argument('--ref', default=None, metavar='GIT_REF',
+                           help='install/upgrade from an exact git tag or commit via git archive (fail-closed if invalid)')
+    ref_group.add_argument('--released', action='store_true',
+                           help='shorthand for --ref refs/tags/v<CNS_VERSION> so installed hashes match OFFICIAL_MANIFEST.json')
     p.add_argument('--with-starter', action='store_true', help='on fresh install, also scaffold a 4-card onboarding epic at specs/EPIC_000_CNS and specs/CNS_HOME.md')
     p.add_argument('--vendor', action='store_true', help='opt in to vendoring the framework runtime (including upgrading a Thin Repo to vendored mode)')
     p.add_argument('--upgrade', action='store_true', help='atomically upgrade existing <destination>/cns (or legacy eos) while preserving project config and AGENTS.md')
@@ -1190,7 +1480,8 @@ if __name__ == '__main__':
                    help=f"install and enable an optional module (repeatable; available: {', '.join(sorted(MODULES))}). "
                         "Only for repos that need it: `theory` is for repos doing theoretical reasoning, not code-only repos")
     args = p.parse_args()
-    try:
+
+    def _execute_cli(source_label: str | None = None) -> None:
         if args.upgrade:
             res = upgrade(
                 args.destination,
@@ -1205,12 +1496,13 @@ if __name__ == '__main__':
                 print(f"Module {n} installed and enabled. Add this line to the repo's agent instructions "
                       f"(AGENTS.md / CLAUDE.md / .cursor/rules):\n  {MODULE_POINTERS[n]}")
             leg_tag = " [legacy pre-manifest migration -> seeded CNS_MANIFEST.json]" if res.get('legacy_migration') else ""
+            src_tag = f" [source: {source_label}]" if source_label else ""
             pruned_list = res.get('pruned') or []
             pruned_tag = f", {len(pruned_list)} legacy pruned" if pruned_list else ""
             refreshed_list = res.get('refreshed_rules') or []
             rules_tag = f", {len(refreshed_list)} managed rule block(s) refreshed" if refreshed_list else ""
             print(
-                f"Upgraded {res['target']} ({res['from_version']} -> v{res['to_version']}){leg_tag}: "
+                f"Upgraded {res['target']} ({res['from_version']} -> v{res['to_version']}){leg_tag}{src_tag}: "
                 f"{len(res['updated'])} updated{pruned_tag}{rules_tag}, "
                 f"{len(res['preserved'])} project files preserved ({', '.join(res['preserved']) or 'none'})."
             )
@@ -1309,7 +1601,8 @@ if __name__ == '__main__':
             extra = ' and starter onboarding epic specs/EPIC_000_CNS' if args.with_starter else ''
             if args.with_module:
                 extra += ' and enabled modules ' + ', '.join(f'cns/modules/{n}/' for n in _resolve_modules(args.with_module))
-            print(f'Installed {result}{extra}; review AGENTS.cns.example.md and cns/CNS_AGENT_RULES.md to wire into project instructions.')
+            src_tag = f' [source: {source_label}]' if source_label else ''
+            print(f'Installed {result}{extra}{src_tag}; review AGENTS.cns.example.md and cns/CNS_AGENT_RULES.md to wire into project instructions.')
             dest_resolved = Path(args.destination).expanduser().resolve()
             if not any((p / '.git').exists() for p in (dest_resolved, *dest_resolved.parents)):
                 print('WARNING: Target directory is not inside a Git repository. SwarmCNS requires Git—run `git init` before using SwarmCNS in production.')
@@ -1318,5 +1611,17 @@ if __name__ == '__main__':
                 print(cns_doctor.OPTIONAL_AUTOMATION_TIP)
             except Exception:  # noqa: BLE001
                 pass
+
+    try:
+        resolved_ref = resolve_install_ref(args.ref, args.released, cns_version=CNS_VERSION)
+        if resolved_ref is not None:
+            with git_ref_snapshot(ROOT, resolved_ref) as (snap_root, commit_sha):
+                with _use_source_root(snap_root):
+                    _execute_cli(source_label=f"{resolved_ref} @ {commit_sha[:12]}")
+        else:
+            unreleased_warning = detect_unreleased_checkout_drift(ROOT, CNS_VERSION)
+            if unreleased_warning:
+                print(unreleased_warning, file=sys.stderr, flush=True)
+            _execute_cli()
     except (OSError, ValueError) as exc:
         p.exit(1, str(exc) + '\n')
