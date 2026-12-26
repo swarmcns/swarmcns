@@ -221,10 +221,13 @@ def test_run_tlc_discover_and_list() -> None:
         "CnsChainFollowOnLifecycle_Fixed.cfg": "pass",
         "CnsMultiMountLeaseFencing_Buggy.cfg": "fail",
         "CnsMultiMountLeaseFencing_Fixed.cfg": "pass",
+        "CnsHubCredLedger_Buggy.cfg": "fail",
+        "CnsHubCredLedger_Fixed.cfg": "pass",
     }
 
     assert "CnsMultiMountLeaseFencing" in run_tlc.KNOWN_TLA_MODULES
-    assert len(run_tlc.KNOWN_TLA_MODULES) == 14
+    assert "CnsHubCredLedger" in run_tlc.KNOWN_TLA_MODULES
+    assert len(run_tlc.KNOWN_TLA_MODULES) == 15
 
     proc = subprocess.run(
         [sys.executable, str(RUN_TLC), "--list", "--json"],
@@ -236,7 +239,7 @@ def test_run_tlc_discover_and_list() -> None:
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
     assert payload["ok"] is True
-    assert len(payload["configs"]) == 28
+    assert len(payload["configs"]) == 30
 
 
 def test_run_tlc_missing_jar_graceful_and_required_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

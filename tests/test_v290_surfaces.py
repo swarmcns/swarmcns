@@ -318,11 +318,11 @@ def test_v290_version_manifests_and_handbook_50_parity() -> None:
         p.name for p in (ROOT / "docs" / "handbooks").glob("*.md")
         if p.name.endswith(("_HANDBOOK.md", "_RUNBOOK.md"))
     )
-    assert len(handbooks) == 50
+    assert len(handbooks) == 51
     assert "WORKTREE_RACE_AND_HERDR_HANDBOOK.md" in handbooks
     hb_readme = (ROOT / "docs" / "handbooks" / "README.md").read_text(encoding="utf-8")
     assert "WORKTREE_RACE_AND_HERDR_HANDBOOK.md" in hb_readme
-    assert "All 50 Handbooks" in hb_readme
+    assert "All 51 Handbooks" in hb_readme
 
     # All 14 docs/i18n/ front doors match exact SHA-256 of README.md / QUICKSTART.md
     import hashlib

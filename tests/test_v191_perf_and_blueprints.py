@@ -310,7 +310,7 @@ def test_all_23_card_templates_14_blueprints_and_9_mandates_valid(tmp_path: Path
 def test_all_40_handbooks_links_anchors_and_counts_clean() -> None:
     hb_dir = ROOT / "docs" / "handbooks"
     md_files = sorted(hb_dir.glob("*.md"))
-    assert len(md_files) == 51  # README.md + 50 handbooks
+    assert len(md_files) == 52  # README.md + 51 handbooks
 
     broken_links: list[tuple[str, str]] = []
     broken_anchors: list[tuple[str, str]] = []

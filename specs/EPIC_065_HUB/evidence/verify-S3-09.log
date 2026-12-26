@@ -2,26 +2,22 @@ EOS Verification Receipt (v2.9.1)
 Card: S3-09
 Epic: EPIC_065_HUB
 Agent: coordinator
-Git HEAD: de6b41cbef212e3c726ebe67d0227d27fcd8c569
+Git HEAD: 2371a95782df8216d6b9942c5a8cf2d455aafd05
 Owned Files SHA-256: sha256:empty
 Writer Tool: antigravity
-Command: npm --prefix /Users/nova/swarmcns-hub run lint:invariants
+Command: node ../swarmcns-hub/scripts/lint-invariants.mjs
 Status: PASS
 Exit Code: 0
-Started (UTC): 2026-12-26T19:48:31Z
-Finished (UTC): 2026-12-26T19:48:32Z
-Duration (s): 0.227
+Started (UTC): 2026-12-26T20:15:55Z
+Finished (UTC): 2026-12-26T20:15:55Z
+Duration (s): 0.086
 Receipt Schema: v2
 Claim Epoch: 0
-Command Argv JSON: ["npm", "--prefix", "/Users/nova/swarmcns-hub", "run", "lint:invariants"]
-Parsed Test Summary: no-test-summary (exit=0, stdout_lines=3)
+Command Argv JSON: ["node", "../swarmcns-hub/scripts/lint-invariants.mjs"]
+Parsed Test Summary: no-test-summary (exit=0, stdout_lines=1)
 Holdout Gate: NONE
 
 --- STDOUT ---
-
-> swarmcns-hub@0.1.0 lint:invariants
-> node scripts/lint-invariants.mjs
-
 lint-invariants: PASS (35 file(s) scanned, 0 violations)
 
 --- STDERR ---

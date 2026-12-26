@@ -967,6 +967,23 @@ def validate_author_slot_files(
     return (True, "ok")
 
 
+def _validate_replay_leaves(node: Any, depth: int = 0) -> bool:
+    if depth > 8:
+        return False
+    if isinstance(node, bool):
+        return False
+    if isinstance(node, int):
+        return True
+    if isinstance(node, list):
+        return all(_validate_replay_leaves(item, depth + 1) for item in node)
+    if isinstance(node, Mapping):
+        return all(
+            isinstance(k, str) and _validate_replay_leaves(v, depth + 1)
+            for k, v in node.items()
+        )
+    return False
+
+
 def build_canonical_attestation(
     *,
     swarm_slug: str,
@@ -983,6 +1000,7 @@ def build_canonical_attestation(
     rig_json: Mapping[str, Any],
     auto_merge_mode: str,
     submission_meta: Mapping[str, Any] | None = None,
+    replay_payload: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bytes, str]:
     """Build canonical, PRIV-06-scrubbed ``cns-hub-attestation.json`` bytes and SHA-256."""
     mode = str(auto_merge_mode or "pr_eval_only").strip()
@@ -1027,6 +1045,13 @@ def build_canonical_attestation(
         "rig_json": project_rig_json(rig_json),
         "submission_meta": sub_meta_out,
     }
+    if replay_payload is not None:
+        if not isinstance(replay_payload, Mapping) or not _validate_replay_leaves(replay_payload):
+            raise ReporterError(
+                "Replay payload must be an integer-only JSON object (depth <= 8).",
+                code="invalid_replay_payload",
+            )
+        envelope["replay"] = dict(replay_payload)
     clean_envelope = scrub_and_validate_payload(envelope)
     raw_bytes = json.dumps(clean_envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     if len(raw_bytes) > MAX_RAW_ENVELOPE_BYTES:
@@ -1498,32 +1523,52 @@ def _do_prepare(args: argparse.Namespace) -> int:
     )
     proof_names = (args.proof_artifact_name, *PROOF_ARTIFACT_CANDIDATES)
     proof_art = next((a for a in artifacts if a.get("name") in proof_names and not a.get("expired")), None)
-    if proof_art is None:
-        raise ReporterError("No proof packet artifact found on workflow_run.", code="missing_proof_artifact")
+    eval_art = next((a for a in artifacts if a.get("name") == args.eval_artifact_name and not a.get("expired")), None)
+    if proof_art is None and eval_art is None:
+        raise ReporterError("No proof packet or eval artifact found on workflow_run.", code="missing_proof_artifact")
 
     extracted: dict[str, bytes] = {}
-    proof_zip = _download_github_artifact_zip(str(proof_art["archive_download_url"]), token=token)
-    extracted.update(
-        extract_artifact_files(
-            proof_zip,
-            allowed_names=frozenset({PROOF_JSON_PREFERRED, PROOF_JSON_LEGACY, EVAL_JSON_NAME}),
+    if proof_art is not None:
+        proof_zip = _download_github_artifact_zip(str(proof_art["archive_download_url"]), token=token)
+        extracted.update(
+            extract_artifact_files(
+                proof_zip,
+                allowed_names=frozenset({PROOF_JSON_PREFERRED, PROOF_JSON_LEGACY, EVAL_JSON_NAME}),
+            )
         )
-    )
-    eval_art = next((a for a in artifacts if a.get("name") == args.eval_artifact_name and not a.get("expired")), None)
     if eval_art is not None:
         eval_zip = _download_github_artifact_zip(str(eval_art["archive_download_url"]), token=token)
         extracted.update(extract_artifact_files(eval_zip, allowed_names=frozenset({EVAL_JSON_NAME})))
 
-    raw_packet, _ = load_proof_packet_from_artifacts(extracted)
     raw_eval: dict[str, Any] | None = None
     if EVAL_JSON_NAME in extracted:
         raw_eval = json.loads(extracted[EVAL_JSON_NAME].decode("utf-8"))
 
-    # Resolve verified PR number from workflow_run.pull_requests or proof packet
+    raw_packet: dict[str, Any]
+    if PROOF_JSON_PREFERRED in extracted or PROOF_JSON_LEGACY in extracted:
+        raw_packet, _ = load_proof_packet_from_artifacts(extracted)
+    else:
+        if raw_eval is None:
+            raise ReporterError("No proof packet artifact found on workflow_run.", code="missing_proof_artifact")
+        eval_passed = bool(raw_eval.get("passed"))
+        raw_packet = {
+            "schema_version": 1,
+            "verdict": "pass" if eval_passed else "fail",
+            "passed": eval_passed,
+            "head_sha": head_sha,
+            "pr_number": raw_eval.get("pr_number"),
+            "approved_base_monotonic": bool(raw_eval.get("approved_base_monotonic", True)),
+        }
+
+    # Resolve verified PR number from workflow_run.pull_requests or artifact metadata
     pr_number: int | None = None
     pkt_pr = raw_packet.get("pr_number")
     if isinstance(pkt_pr, int) and not isinstance(pkt_pr, bool) and pkt_pr > 0:
         pr_number = pkt_pr
+    elif isinstance(raw_eval, Mapping):
+        ev_pr = raw_eval.get("pr_number")
+        if isinstance(ev_pr, int) and not isinstance(ev_pr, bool) and ev_pr > 0:
+            pr_number = ev_pr
     wf_prs = wf_run.get("pull_requests") if isinstance(wf_run.get("pull_requests"), list) else []
     sha_matched_prs = [
         p for p in wf_prs if isinstance(p, Mapping) and str(((p.get("head") or {}).get("sha")) or "").lower() == head_sha
@@ -1561,8 +1606,19 @@ def _do_prepare(args: argparse.Namespace) -> int:
 
     sub_meta = extract_submission_comment_meta(str(pr_obj.get("body") or ""))
     rig_source = sub_meta.get("rig_json") or (raw_eval.get("rig_json") if isinstance(raw_eval, Mapping) else {})
+    if proof_art is None and isinstance(pr_files, list):
+        raw_packet["blast_radius_lines"] = sum(
+            int(f.get("additions") or 0) + int(f.get("deletions") or 0)
+            for f in pr_files
+            if isinstance(f, Mapping)
+        )
     proof_v1 = project_proof_packet_v1(raw_packet)
     eval_v1 = project_eval_payload_v1(raw_eval)
+    replay_payload = (
+        raw_eval.get("replay")
+        if isinstance(raw_eval, Mapping) and isinstance(raw_eval.get("replay"), Mapping)
+        else None
+    )
 
     envelope, raw_bytes, digest = build_canonical_attestation(
         swarm_slug=args.swarm_slug or repo,
@@ -1579,6 +1635,7 @@ def _do_prepare(args: argparse.Namespace) -> int:
         rig_json=rig_source,
         auto_merge_mode=args.auto_merge_mode,
         submission_meta=sub_meta,
+        replay_payload=replay_payload,
     )
     gz_bytes = gzip_and_cap_envelope(raw_bytes)
 

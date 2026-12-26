@@ -1074,10 +1074,10 @@
       track.setAttribute("aria-label", wt(loc, "micro"));
 
       var denom = total > 0 ? total : Math.max(1, done + inProg + ready + blocked);
+      // Leave unclaimed ready cards as the unfilled track so 0% done reads clearly as empty.
       var segs = [
         { cls: "eos-micro-seg-done", val: done },
         { cls: "eos-micro-seg-prog", val: inProg },
-        { cls: "eos-micro-seg-ready", val: ready },
         { cls: "eos-micro-seg-blocked", val: blocked }
       ];
       var remaining = 100;

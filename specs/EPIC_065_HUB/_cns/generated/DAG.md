@@ -4,7 +4,11 @@
 
 ## Ready now (status todo, every dependency done)
 
-_None._
+### Lane (no lane)
+
+#### Stream (no stream)
+
+- [S3-10](../work/S3-10.md) — Harden .cns-board for 100+ agent swarms (priority-preserving rollover, per-epic digests, hierarchical fan-in)
 
 ## In progress
 
@@ -30,6 +34,9 @@ graph TD
   classDef in_progress fill:#dbeafe,stroke:#1d4ed8
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
+  subgraph stage_S3 [S3]
+    S3_10["S3-10 · Harden .cns-board for 100+ agent swarms (priority-preservin…"]:::todo
+  end
   subgraph stage_S4 [S4]
     S4_01["S4-01 · Zero-mock E2E, Cold Cross-Model @verifier, Approval-Gated C…"]:::in_progress
     S4_02["S4-02 · Add SwarmCNS Hub Nav Link to Main SwarmCNS Dashboard (Launc…"]:::todo
