@@ -99,7 +99,7 @@ python3 cns/epic.py doctor --no-global --strict
 
 ### Step 2: Export a Narrow Working Set from Your Provider
 
-Fetch only the narrow subset your agents actually need using your external tool, CI job, `curl`, or MCP integration, then pipe the JSON payload into `epic.py sync`. Complete copy-ready examples live in [jira-jql-cns-sync.yml](../../examples/integrations/jira-jql-cns-sync.yml) and [trello-linear-salesforce-sync.md](../../examples/integrations/trello-linear-salesforce-sync.md).
+Fetch only the narrow subset your agents actually need using your external tool, CI job, `curl`, or Dual-MCP integration, then pipe the JSON payload into `cns sync`. Complete copy-ready examples live in [dual-mcp-jira-linear.md](../../examples/integrations/dual-mcp-jira-linear.md), [jira-jql-cns-sync.yml](../../examples/integrations/jira-jql-cns-sync.yml), [linear-graphql-cns-sync.yml](../../examples/integrations/linear-graphql-cns-sync.yml), and [trello-linear-salesforce-sync.md](../../examples/integrations/trello-linear-salesforce-sync.md).
 
 #### 1. Jira (JQL Working-Set Export + ADF Extraction)
 
@@ -120,7 +120,7 @@ python3 cns/epic.py sync plan --provider jira --epic specs/EPIC_001_APP --from-f
 python3 cns/epic.py sync import --provider jira --epic specs/EPIC_001_APP --from-file /tmp/jira-working-set.json --limit 25
 ```
 
-For automated scheduled and manual runs in GitHub Actions, copy [examples/integrations/jira-jql-cns-sync.yml](../../examples/integrations/jira-jql-cns-sync.yml) into `.github/workflows/`.
+For automated scheduled and manual runs in GitHub Actions (using the Thin-Repo `cns` CLI with 40-char SHA-pinned actions and opt-in `POST_PROOF_COMMENTS=true` write-back, default OFF), copy [examples/integrations/jira-jql-cns-sync.yml](../../examples/integrations/jira-jql-cns-sync.yml) into `.github/workflows/`.
 
 #### 2. Linear (GraphQL Working-Set Export)
 
@@ -134,6 +134,8 @@ curl -sS --fail https://api.linear.app/graphql \
   -d '{"query":"query { issues(first: 25, filter: { labels: { name: { eq: \"eos-ready\" } }, state: { type: { nin: [\"completed\", \"canceled\"] } } }) { nodes { identifier title description priority priorityLabel url state { name type } labels { nodes { name } } } } }"}' \
   | python3 cns/epic.py sync import --provider linear --epic specs/EPIC_001_APP --stdin --limit 25
 ```
+
+For automated scheduled and manual runs in GitHub Actions (matching Thin-Repo `cns` CLI, `first: 25` cap, 40-char SHA-pinned actions, and opt-in `POST_PROOF_COMMENTS=true` write-back, default OFF), copy [examples/integrations/linear-graphql-cns-sync.yml](../../examples/integrations/linear-graphql-cns-sync.yml) into `.github/workflows/`.
 
 #### 3. Trello (List / Card Subset Export)
 
@@ -274,9 +276,9 @@ External tracker items come from outside your repository's trust boundary and ca
 
 Closing an SwarmCNS card produces verifiable local proof: `epic.py verify` records an immutable log under `evidence/`, hashes it into the card's `evidence_hashes` SHA-256 map, and enforces tamper detection on `epic.py stale` and `epic.py checkpoint`. Rather than letting agents mutate Jira or Salesforce directly from inside a worktree, `epic.py sync export-status` emits a compact summary you can post through three clean channels:
 
-1. **GitHub Actions (Scheduled or Manual Sync):** Run `epic.py sync export-status --provider jira --epic <EPIC_DIR> --json` in a workflow step (see [examples/integrations/jira-jql-cns-sync.yml](../../examples/integrations/jira-jql-cns-sync.yml)) and iterate over `cards[]` to post concise Jira/Linear comments containing `external_refs`, card `status`, `verify_receipts`, and `evidence_hashes`.
+1. **GitHub Actions (Scheduled or Manual Sync):** Run `cns sync export-status --provider jira|linear --epic <EPIC_DIR> --format jira-adf|linear-graphql --dry-run` in a workflow step (see [examples/integrations/jira-jql-cns-sync.yml](../../examples/integrations/jira-jql-cns-sync.yml) and [examples/integrations/linear-graphql-cns-sync.yml](../../examples/integrations/linear-graphql-cns-sync.yml)). Both templates default to `POST_PROOF_COMMENTS=false` and let teams opt in (`POST_PROOF_COMMENTS=true`) to post compact SHA-256 verification receipt comments back to linked issues safely via `env:`-bound credentials.
 2. **Zapier, n8n, or Make Webhooks:** Pair outbound signed webhooks (`epic.py notify` on `card_done` or `gate_closed`) with [examples/integrations/n8n-cns-linear-sync.json](../../examples/integrations/n8n-cns-linear-sync.json) or call `epic.py sync export-status` from a runner to post verified status tables back to Linear, Jira, Trello, Notion, or CRM activity logs. See the [Webhooks & Automation Bridges Handbook](WEBHOOKS_AND_AUTOMATION_BRIDGES_HANDBOOK.md).
-3. **MCP-Enabled AI Assistants (Chief of Staff):** Have your AI assistant inspect card status and SHA-256 receipts via SwarmCNS MCP read tools (`cns_overview`, `cns_card_read`) or `epic.py sync export-status`, then use your external Jira/Linear/Notion/CRM MCP server under your own user session to post the status update. See the [Chief of Staff MCP Handbook](CHIEF_OF_STAFF_MCP_HANDBOOK.md).
+3. **Dual-MCP AI Assistants (Live IDE Integration):** Pair Atlassian Remote MCP or Linear MCP side-by-side with SwarmCNS MCP read tools (`cns_overview`, `cns_card_read`, `cns_check_pr_proof`, `cns://proof-packets`) under your own IDE session — zero hosted sync servers and zero OAuth keys inside SwarmCNS. See the [Dual-MCP Jira & Linear Recipe](../../examples/integrations/dual-mcp-jira-linear.md) and [Chief of Staff MCP Handbook](CHIEF_OF_STAFF_MCP_HANDBOOK.md).
 
 ### Open-Core Boundary vs. Hosted OAuth
 
@@ -299,7 +301,9 @@ This separation keeps your repository portable, keeps third-party tokens out of 
 - **[Chief of Staff MCP Handbook](CHIEF_OF_STAFF_MCP_HANDBOOK.md)** — Tool profiles (`readonly`/`cos`/`full`) and pairing SwarmCNS MCP with external provider MCPs.
 - **[Security Policy](../../SECURITY.md)** — Threat model, `<untrusted_external>` prompt-injection fencing, and `multi_user` canonical SHA-256 consent.
 - **[SwarmCNS FAQ](../FAQ.md)** — Common questions on zero-trust boundaries, multi-IDE coordination, and ecosystem bridges.
-- **[Jira JQL GitHub Actions Workflow](../../examples/integrations/jira-jql-cns-sync.yml)** — Copy-ready CI workflow for `sync import` and `sync export-status`.
+- **[Dual-MCP Jira & Linear Live Integration](../../examples/integrations/dual-mcp-jira-linear.md)** — Pair Atlassian Remote MCP or Linear MCP side-by-side with SwarmCNS MCP (`<= 25` tickets, zero repo OAuth keys).
+- **[Jira JQL GitHub Actions Workflow](../../examples/integrations/jira-jql-cns-sync.yml)** — Thin-Repo `cns` CLI CI workflow with opt-in `POST_PROOF_COMMENTS=true` receipt comments.
+- **[Linear GraphQL GitHub Actions Workflow](../../examples/integrations/linear-graphql-cns-sync.yml)** — Thin-Repo `cns` CLI CI workflow for Linear with opt-in `POST_PROOF_COMMENTS=true` receipt comments.
 - **[Trello, Linear, Notion & Salesforce Recipes](../../examples/integrations/trello-linear-salesforce-sync.md)** — Copy-ready commands and sanitized synthetic payloads.
 
 [↑ Back to Top](#table-of-contents)

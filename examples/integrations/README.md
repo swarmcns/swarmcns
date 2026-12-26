@@ -68,9 +68,11 @@ python3 scripts/install_plugin.py --target all --upgrade
 | Guide | Covered Workflows & Templates |
 | :--- | :--- |
 | **[Sentry & CI Bug Intake](sentry-ci-bug-intake.md)** | Automated `epic.py bug` / `cns_bug` intake from Sentry alerts and failing CI pipelines. |
-| **[Trello, Linear, Notion & Salesforce Sync](trello-linear-salesforce-sync.md)** | Selective working-set `epic.py sync` workflows and synthetic JSON templates. |
+| **[Trello, Linear, Notion & Salesforce Sync](trello-linear-salesforce-sync.md)** | Selective working-set `cns sync` workflows and synthetic JSON templates. |
+| **[Dual-MCP Live Jira & Linear Integration](dual-mcp-jira-linear.md)** | Pair Atlassian Remote MCP or Linear MCP side-by-side with SwarmCNS MCP (`<= 25` tickets, `<untrusted_external>`, zero hosted sync servers or repo OAuth keys). |
 | **[Mobile Approval Relay](mobile-approval-relay.md)** | Outbound webhook approval alerts with zero inbound open ports. |
-| **[Jira JQL GitHub Actions Sync](jira-jql-cns-sync.yml)** | Ready-to-copy GitHub Actions workflow for scheduled Jira JQL import/export. |
+| **[Jira JQL GitHub Actions Sync](jira-jql-cns-sync.yml)** | Thin-Repo `cns` CLI GitHub Actions workflow for scheduled Jira JQL import/export with opt-in `POST_PROOF_COMMENTS=true` receipt comments. |
+| **[Linear GraphQL GitHub Actions Sync](linear-graphql-cns-sync.yml)** | Matching Thin-Repo `cns` CLI GitHub Actions workflow for Linear (`first: 25`) with opt-in `POST_PROOF_COMMENTS=true` receipt comments. |
 | **[n8n Linear Sync Blueprint](n8n-cns-linear-sync.json)** | Importable n8n workflow verifying `X-SwarmCNS-Signature-256` webhooks and dispatching `repository_dispatch`. |
 | **[Outbound Webhooks Example](webhooks.example.yaml)** | Starter `.cns-local/webhooks.yaml` template (`0o600`). |
 | **[Email-to-Inbox Pull & Cloudflare Bridge](inbox-email-pull-automation.md)** | `<mailbox>+cns-inbox[-<repo>]@<domain>` pull, `cns intake sync-email`, `$0` 60s `--watch-inbox`, and `_cns/AUTOMATIONS.md` recipe. |

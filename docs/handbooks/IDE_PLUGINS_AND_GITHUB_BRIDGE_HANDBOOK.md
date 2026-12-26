@@ -384,6 +384,6 @@ python3 cns/epic.py lease revoke S1-01 --epic specs/EPIC_001_APP --actor owner -
 - **[Chief of Staff MCP Handbook](CHIEF_OF_STAFF_MCP_HANDBOOK.md)** — Complete MCP tool matrix, profiles (`readonly`/`cos`/`full`), `8` `cns://` resources, `--client` presets, and CoS prompts.
 - **[Installation & Upgrade Guide](../INSTALLATION.md)** — Global Trusted CLI setup, `.gitignore` rules, and CI validation templates.
 - **[Agent Terminal Permissions](../AGENT_PERMISSIONS.md)** — Defensive Allow/Deny presets for Antigravity, Claude Code, Codex, Grok Build, and Grok Bot.
-- **[GitHub Actions CI Templates](../../examples/ci/README.md)** — Overview of `cns-validate.yml`, `cns-pr-proof.yml`, `cns-pr-proof-fork-comment.yml`, `cns-ci-bug-intake.yml`, `cns-intake.yml`, and `cns-github-bridge.yml` (with automated `.github/workflows/release.yml` maintaining the floating `@v1` tag for the 5-line PR Proof workflow).
+- **[GitHub Actions, GitLab CI & Bitbucket Pipelines Templates](../../examples/ci/README.md)** — Overview of `cns-validate.yml`, `cns-pr-proof.yml`, `cns-pr-proof-fork-comment.yml`, `cns-ci-bug-intake.yml`, `cns-intake.yml`, `cns-github-bridge.yml`, plus non-GitHub **Verified by SwarmCNS** proof templates ([`gitlab-ci-cns-proof.yml`](../../examples/ci/gitlab-ci-cns-proof.yml) and [`bitbucket-pipelines-cns-proof.yml`](../../examples/ci/bitbucket-pipelines-cns-proof.yml)).
 
 [↑ Back to Top](#table-of-contents)

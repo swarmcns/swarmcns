@@ -1,0 +1,242 @@
+# SwarmCNS Selective Linear GraphQL Working-Set Sync Workflow (Copy-Ready Template)
+#
+# Copy this file into your project at:
+#   .github/workflows/linear-graphql-cns-sync.yml
+#
+# Prerequisites:
+# 1. Initialize SwarmCNS (Thin-Repo mode) with the optional `trackers` module enabled:
+#      cns init --yes
+#    and ensure `trackers` is listed under `modules:` in `cns/cns_repo_config.yaml`.
+# 2. Configure repository secret:
+#      LINEAR_API_KEY  (Linear personal or service API key)
+# 3. Optional write-back of compact SHA-256 verification receipt comments:
+#      Set repository variable POST_PROOF_COMMENTS=true (default: false / OFF).
+# 4. Adjust the label filter below to select ONLY your active Agent Working Set
+#    (first: 25; never mirror an entire Linear workspace into Git).
+#
+# Security Invariants (DOC-13 clean):
+# - All third-party `uses:` references are pinned to 40-char commit SHAs.
+# - Zero inline `${{ github.event.* }}` or `${{ inputs.* }}` interpolation inside `run:`.
+# - All secrets and workflow inputs flow strictly through `env:` bindings.
+name: SwarmCNS Linear GraphQL Working-Set Sync
+
+on:
+  schedule:
+    - cron: "0 */4 * * *"
+  workflow_dispatch:
+    inputs:
+      label:
+        description: "Linear label filter for the active agent working set (<= 25 issues)"
+        required: false
+        default: "cns-ready"
+      epic_dir:
+        description: "Target SwarmCNS epic directory"
+        required: false
+        default: "specs/EPIC_001_TRK"
+      post_proof_comments:
+        description: "Post compact SHA-256 verification receipt comments to Linear (opt-in)"
+        type: boolean
+        required: false
+        default: false
+
+permissions: {}
+
+jobs:
+  linear-working-set-sync:
+    name: Sync Linear working set to SwarmCNS and export verification receipts
+    runs-on: ubuntu-latest
+    concurrency:
+      group: cns-linear-graphql-sync-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+      LINEAR_LABEL: ${{ github.event.inputs.label || 'cns-ready' }}
+      CNS_EPIC_DIR: ${{ github.event.inputs.epic_dir || 'specs/EPIC_001_TRK' }}
+      POST_PROOF_COMMENTS: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.post_proof_comments) || vars.POST_PROOF_COMMENTS || 'false' }}
+      RUNNER_TEMP_DIR: ${{ runner.temp }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Ensure Thin-Repo SwarmCNS CLI is installed
+        run: |
+          if ! command -v cns >/dev/null 2>&1; then
+            python -m pip install --upgrade "swarmcns>=2.8.0,<3"
+          fi
+          cns --version
+
+      - name: Fetch Linear GraphQL working set (first=25)
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+          api_key = os.environ.get("LINEAR_API_KEY", "").strip()
+          label = os.environ.get("LINEAR_LABEL", "cns-ready").strip() or "cns-ready"
+          out_path = Path(os.environ["RUNNER_TEMP_DIR"]) / "linear-working-set.json"
+
+          if not api_key:
+              print("ERROR: LINEAR_API_KEY secret is required.", file=sys.stderr)
+              sys.exit(1)
+
+          query = (
+              "query($label: String!) { "
+              "issues(first: 25, filter: { "
+              "labels: { name: { eq: $label } }, "
+              "state: { type: { nin: [\"completed\", \"canceled\"] } } "
+              "}) { nodes { identifier title description priority priorityLabel url "
+              "state { name type } labels { nodes { name } } } } }"
+          )
+          req = urllib.request.Request(
+              "https://api.linear.app/graphql",
+              data=json.dumps({"query": query, "variables": {"label": label}}).encode("utf-8"),
+              headers={
+                  "Authorization": api_key,
+                  "Content-Type": "application/json",
+              },
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  raw = resp.read()
+          except urllib.error.URLError as exc:
+              print(f"ERROR: Linear GraphQL query failed: {exc}", file=sys.stderr)
+              sys.exit(1)
+
+          parsed = json.loads(raw.decode("utf-8"))
+          if parsed.get("errors"):
+              print(f"ERROR: Linear GraphQL errors: {parsed['errors']}", file=sys.stderr)
+              sys.exit(1)
+          out_path.write_text(json.dumps(parsed, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - name: Preview drift and import thin quarantined SwarmCNS cards
+        run: |
+          cns sync plan --provider linear --epic "${CNS_EPIC_DIR}" --from-file "${RUNNER_TEMP_DIR}/linear-working-set.json" --limit 25 --json
+          cns sync import --provider linear --epic "${CNS_EPIC_DIR}" --from-file "${RUNNER_TEMP_DIR}/linear-working-set.json" --limit 25
+
+      - name: Commit and push imported SwarmCNS cards
+        run: |
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "No SwarmCNS card changes to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          [ -d specs ] && git add -- specs/
+          if git diff --cached --quiet; then
+            echo "No staged SwarmCNS changes to commit."
+            exit 0
+          fi
+          git commit -m "cns(trackers): sync Linear GraphQL working set"
+          for attempt in 1 2 3; do
+            if git push; then
+              exit 0
+            fi
+            git pull --rebase
+          done
+          echo "ERROR: git push failed after 3 attempts" >&2
+          exit 1
+
+      - name: Export compact status and SHA-256 verification receipts
+        run: |
+          cns sync export-status --provider linear --epic "${CNS_EPIC_DIR}" >> "${GITHUB_STEP_SUMMARY}"
+          cns sync export-status --provider linear --epic "${CNS_EPIC_DIR}" --format linear-graphql --dry-run > "${RUNNER_TEMP_DIR}/linear-status-receipts.json"
+
+      - name: Post compact SHA-256 verification receipt comments to Linear (opt-in)
+        if: env.POST_PROOF_COMMENTS == 'true'
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+          api_key = os.environ.get("LINEAR_API_KEY", "").strip()
+          payload_path = Path(os.environ["RUNNER_TEMP_DIR"]) / "linear-status-receipts.json"
+
+          if not api_key:
+              print("ERROR: LINEAR_API_KEY is required when POST_PROOF_COMMENTS=true.", file=sys.stderr)
+              sys.exit(1)
+
+          issue_id_re = re.compile(r"^[A-Za-z][A-Za-z0-9_]*-\d+$|^[0-9a-fA-F-]{32,36}$")
+          mutation = (
+              "mutation($issueId: String!, $body: String!) { "
+              "commentCreate(input: { issueId: $issueId, body: $body }) { success } }"
+          )
+          data = json.loads(payload_path.read_text(encoding="utf-8"))
+
+          posted = 0
+          skipped = 0
+          for card in data.get("cards") or []:
+              issue_id = str(card.get("external_id") or "").strip()
+              if not issue_id_re.fullmatch(issue_id):
+                  skipped += 1
+                  continue
+              receipts = card.get("verify_receipts") or []
+              if receipts:
+                  rec_summary = ", ".join(
+                      f"{r.get('status', 'UNKNOWN')} (exit {r.get('exit_code', '?')})"
+                      for r in receipts
+                  )
+              else:
+                  rec_summary = "none"
+              ev_hashes = card.get("evidence_hashes") or {}
+              if ev_hashes:
+                  hash_summary = ", ".join(
+                      f"{Path(k).name}={str(v)[:19]}"
+                      for k, v in sorted(ev_hashes.items())
+                  )
+              else:
+                  hash_summary = "none"
+
+              body = (
+                  f"Verified by SwarmCNS — Card `{card.get('id')}` (`{card.get('status')}`)\n"
+                  f"- Verify receipt: {rec_summary}\n"
+                  f"- Evidence SHA-256: {hash_summary}"
+              )[:4000]
+
+              req = urllib.request.Request(
+                  "https://api.linear.app/graphql",
+                  data=json.dumps(
+                      {"query": mutation, "variables": {"issueId": issue_id, "body": body}}
+                  ).encode("utf-8"),
+                  headers={
+                      "Authorization": api_key,
+                      "Content-Type": "application/json",
+                  },
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      raw = resp.read()
+              except urllib.error.URLError as exc:
+                  print(f"ERROR: Failed posting receipt comment to {issue_id}: {exc}", file=sys.stderr)
+                  sys.exit(1)
+
+              parsed = json.loads(raw.decode("utf-8"))
+              ok = bool(((parsed.get("data") or {}).get("commentCreate") or {}).get("success"))
+              if parsed.get("errors") or not ok:
+                  print(f"ERROR: Linear commentCreate failed for {issue_id}: {parsed}", file=sys.stderr)
+                  sys.exit(1)
+              posted += 1
+
+          print(f"Posted {posted} Linear receipt comment(s); skipped {skipped} card(s) without valid Linear IDs.")
+          PY

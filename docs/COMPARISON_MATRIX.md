@@ -109,7 +109,7 @@ Linear, Jira, and GitHub Issues are built for **human project tracking** in a cl
 
 SwarmCNS does not require you to abandon them: enable `--with-module trackers` or `--with-module github_bridge` to pull filtered active working sets from Jira, Linear, Trello, Notion, or GitHub Issues into quarantined thin SwarmCNS cards (`<= 4 KB`, fenced against prompt injection) and post compact SHA-256 verification summaries back automatically.
 
-- **Learn more:** [Selective Tracker & CRM Bridge Handbook](handbooks/TRACKER_AND_CRM_BRIDGE_HANDBOOK.md) · [IDE Plugins & GitHub Bridge Handbook](handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md)
+- **Learn more:** [Selective Tracker & CRM Bridge Handbook](handbooks/TRACKER_AND_CRM_BRIDGE_HANDBOOK.md) · [Dual-MCP Jira & Linear Recipe](../examples/integrations/dual-mcp-jira-linear.md) · [IDE Plugins & GitHub Bridge Handbook](handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md)
 
 [↑ Back to Top](#table-of-contents)
 
@@ -125,7 +125,8 @@ Because SwarmCNS is pure Git-native files plus local `stdio` MCP/ACP and a 5-lin
 | **SuperPlane** | Add `Verified by SwarmCNS` (`swarmcns/swarmcns/actions/cns-proof-check@v2`) as a required PR merge check inside `.superplane/main.yml` | [SuperPlane Recipe](../examples/integrations/superplane-verified-by-cns.md) |
 | **Cognition Devin / OpenHands / Factory.ai / Jules** | Dispatch cloud sandboxes on claimed SwarmCNS cards, ingest Devin `--acus` FinOps, and verify PRs with PR Proof Packets | [Cloud Workers & Sandbox Handbook](handbooks/CLOUD_WORKERS_AND_SANDBOX_HANDBOOK.md) |
 | **LangGraph / CrewAI / OpenAI or Anthropic Agent SDKs** | Connect your custom agent graphs to SwarmCNS's board, memory, and verification gates via `cns mcp config --client generic` + `cns mcp serve` or `cns acp serve` | [Code Graph & LangGraph Recipe](../examples/integrations/code-graph-repomix-deepwiki-langgraph.md) |
-| **Jira, Linear, GitHub Issues, Sentry, Datadog** | Sync filtered working sets into quarantined SwarmCNS cards and post SHA-256 verification receipts back | [Tracker & CRM Bridge Handbook](handbooks/TRACKER_AND_CRM_BRIDGE_HANDBOOK.md) |
+| **Jira, Linear, GitHub Issues, Sentry, Datadog** | Pair Atlassian Remote MCP or Linear MCP side-by-side with SwarmCNS MCP (`<= 25` tickets, zero repo OAuth keys), or sync filtered working sets into quarantined cards with opt-in SHA-256 proof comment write-back | [Dual-MCP Recipe](../examples/integrations/dual-mcp-jira-linear.md) · [Tracker & CRM Bridge Handbook](handbooks/TRACKER_AND_CRM_BRIDGE_HANDBOOK.md) |
+| **GitLab CI & Bitbucket Pipelines** | Enforce **Verified by SwarmCNS** merge/pull-request gates (`cns check-pr --strict`) with full non-shallow Git history and `cns-proof-packet.json` artifacts | [GitLab CI Template](../examples/ci/gitlab-ci-cns-proof.yml) · [Bitbucket Pipelines Template](../examples/ci/bitbucket-pipelines-cns-proof.yml) |
 
 [↑ Back to Top](#table-of-contents)
 

@@ -1,18 +1,26 @@
-# EOS Selective Jira JQL Working-Set Sync Workflow (Copy-Ready Template)
+# SwarmCNS Selective Jira JQL Working-Set Sync Workflow (Copy-Ready Template)
 #
 # Copy this file into your project at:
 #   .github/workflows/jira-jql-cns-sync.yml
 #
 # Prerequisites:
-# 1. Enable the optional `trackers` module in your repository:
-#      python3 /path/to/swarmcns/scripts/install.py --destination . --upgrade --with-module trackers
+# 1. Initialize SwarmCNS (Thin-Repo mode) with the optional `trackers` module enabled:
+#      cns init --yes
+#    and ensure `trackers` is listed under `modules:` in `cns/cns_repo_config.yaml`.
 # 2. Configure repository secrets:
 #      JIRA_BASE_URL   (e.g., https://your-org.atlassian.net)
 #      JIRA_EMAIL      (service account email)
 #      JIRA_API_TOKEN  (Jira API token)
-# 3. Adjust the JQL query below to select ONLY your active Agent Working Set
-#    (never mirror an entire Jira instance into Git).
-name: EOS Jira JQL Working-Set Sync
+# 3. Optional write-back of compact SHA-256 verification receipt comments:
+#      Set repository variable POST_PROOF_COMMENTS=true (default: false / OFF).
+# 4. Adjust the JQL query below to select ONLY your active Agent Working Set
+#    (maxResults=25; never mirror an entire Jira instance into Git).
+#
+# Security Invariants (DOC-13 clean):
+# - All third-party `uses:` references are pinned to 40-char commit SHAs.
+# - Zero inline `${{ github.event.* }}` or `${{ inputs.* }}` interpolation inside `run:`.
+# - All secrets and workflow inputs flow strictly through `env:` bindings.
+name: SwarmCNS Jira JQL Working-Set Sync
 
 on:
   schedule:
@@ -20,18 +28,27 @@ on:
   workflow_dispatch:
     inputs:
       jql:
-        description: "JQL filter for the active agent working set"
+        description: "JQL filter for the active agent working set (<= 25 issues)"
         required: false
-        default: "labels = eos-ready AND statusCategory != Done ORDER BY priority DESC"
+        default: "labels = cns-ready AND statusCategory != Done ORDER BY priority DESC"
+      epic_dir:
+        description: "Target SwarmCNS epic directory"
+        required: false
+        default: "specs/EPIC_001_TRK"
+      post_proof_comments:
+        description: "Post compact SHA-256 verification receipt comments to Jira (opt-in)"
+        type: boolean
+        required: false
+        default: false
 
 permissions: {}
 
 jobs:
   jira-working-set-sync:
-    name: Sync JQL working set to EOS and export verification receipts
+    name: Sync JQL working set to SwarmCNS and export verification receipts
     runs-on: ubuntu-latest
     concurrency:
-      group: eos-jira-jql-sync-${{ github.ref }}
+      group: cns-jira-jql-sync-${{ github.ref }}
       cancel-in-progress: false
     permissions:
       contents: write
@@ -40,7 +57,10 @@ jobs:
       JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
       JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
       JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
-      JIRA_JQL: ${{ github.event.inputs.jql || 'labels = eos-ready AND statusCategory != Done ORDER BY priority DESC' }}
+      JIRA_JQL: ${{ github.event.inputs.jql || 'labels = cns-ready AND statusCategory != Done ORDER BY priority DESC' }}
+      CNS_EPIC_DIR: ${{ github.event.inputs.epic_dir || 'specs/EPIC_001_TRK' }}
+      POST_PROOF_COMMENTS: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.post_proof_comments) || vars.POST_PROOF_COMMENTS || 'false' }}
+      RUNNER_TEMP_DIR: ${{ runner.temp }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -52,8 +72,12 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install PyYAML (only runtime dependency)
-        run: python -m pip install --upgrade "PyYAML>=6.0.4,<7"
+      - name: Ensure Thin-Repo SwarmCNS CLI is installed
+        run: |
+          if ! command -v cns >/dev/null 2>&1; then
+            python -m pip install --upgrade "swarmcns>=2.8.0,<3"
+          fi
+          cns --version
 
       - name: Fetch JQL-filtered working set (maxResults=25)
         run: |
@@ -67,27 +91,27 @@ jobs:
             --data-urlencode "jql=${JIRA_JQL}" \
             --data-urlencode "maxResults=25" \
             --data-urlencode "fields=summary,description,status,priority,labels,issuetype" \
-            -o /tmp/jira-working-set.json
+            -o "${RUNNER_TEMP_DIR}/jira-working-set.json"
 
-      - name: Preview drift and import thin quarantined EOS cards
+      - name: Preview drift and import thin quarantined SwarmCNS cards
         run: |
-          python3 cns/epic.py sync plan --provider jira --epic specs/EPIC_001_TRK --from-file /tmp/jira-working-set.json --limit 25 --json
-          python3 cns/epic.py sync import --provider jira --epic specs/EPIC_001_TRK --from-file /tmp/jira-working-set.json --limit 25
+          cns sync plan --provider jira --epic "${CNS_EPIC_DIR}" --from-file "${RUNNER_TEMP_DIR}/jira-working-set.json" --limit 25 --json
+          cns sync import --provider jira --epic "${CNS_EPIC_DIR}" --from-file "${RUNNER_TEMP_DIR}/jira-working-set.json" --limit 25
 
-      - name: Commit and push imported EOS cards
+      - name: Commit and push imported SwarmCNS cards
         run: |
           if [ -z "$(git status --porcelain)" ]; then
-            echo "No EOS card changes to commit."
+            echo "No SwarmCNS card changes to commit."
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           [ -d specs ] && git add -- specs/
           if git diff --cached --quiet; then
-            echo "No staged EOS changes to commit."
+            echo "No staged SwarmCNS changes to commit."
             exit 0
           fi
-          git commit -m "eos(trackers): sync Jira JQL working set"
+          git commit -m "cns(trackers): sync Jira JQL working set"
           for attempt in 1 2 3; do
             if git push; then
               exit 0
@@ -99,6 +123,100 @@ jobs:
 
       - name: Export compact status and SHA-256 verification receipts
         run: |
-          python3 cns/epic.py sync export-status --provider jira --epic specs/EPIC_001_TRK >> "${GITHUB_STEP_SUMMARY}"
-          python3 cns/epic.py sync export-status --provider jira --epic specs/EPIC_001_TRK --json > /tmp/jira-status-receipts.json
-          cat /tmp/jira-status-receipts.json
+          cns sync export-status --provider jira --epic "${CNS_EPIC_DIR}" >> "${GITHUB_STEP_SUMMARY}"
+          cns sync export-status --provider jira --epic "${CNS_EPIC_DIR}" --format jira-adf --dry-run > "${RUNNER_TEMP_DIR}/jira-status-receipts.json"
+
+      - name: Post compact SHA-256 verification receipt comments to Jira (opt-in)
+        if: env.POST_PROOF_COMMENTS == 'true'
+        run: |
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+
+          base_url = os.environ.get("JIRA_BASE_URL", "").strip().rstrip("/")
+          email = os.environ.get("JIRA_EMAIL", "").strip()
+          token = os.environ.get("JIRA_API_TOKEN", "").strip()
+          payload_path = Path(os.environ["RUNNER_TEMP_DIR"]) / "jira-status-receipts.json"
+
+          parsed_base = urllib.parse.urlparse(base_url)
+          if parsed_base.scheme != "https" or not parsed_base.netloc:
+              print("ERROR: JIRA_BASE_URL must be a valid https:// URL.", file=sys.stderr)
+              sys.exit(1)
+          if not email or not token:
+              print("ERROR: JIRA_EMAIL and JIRA_API_TOKEN are required when POST_PROOF_COMMENTS=true.", file=sys.stderr)
+              sys.exit(1)
+
+          issue_key_re = re.compile(r"^[A-Z][A-Z0-9_]+-\d+$")
+          data = json.loads(payload_path.read_text(encoding="utf-8"))
+          auth_header = "Basic " + base64.b64encode(f"{email}:{token}".encode("utf-8")).decode("ascii")
+
+          posted = 0
+          skipped = 0
+          for card in data.get("cards") or []:
+              issue_key = str(card.get("external_id") or "").strip().upper()
+              if not issue_key_re.fullmatch(issue_key):
+                  skipped += 1
+                  continue
+              receipts = card.get("verify_receipts") or []
+              if receipts:
+                  rec_summary = ", ".join(
+                      f"{r.get('status', 'UNKNOWN')} (exit {r.get('exit_code', '?')})"
+                      for r in receipts
+                  )
+              else:
+                  rec_summary = "none"
+              ev_hashes = card.get("evidence_hashes") or {}
+              if ev_hashes:
+                  hash_summary = ", ".join(
+                      f"{Path(k).name}={str(v)[:19]}"
+                      for k, v in sorted(ev_hashes.items())
+                  )
+              else:
+                  hash_summary = "none"
+
+              lines = [
+                  f"Verified by SwarmCNS — Card {card.get('id')} ({card.get('status')})",
+                  f"Verify receipt: {rec_summary}",
+                  f"Evidence SHA-256: {hash_summary}",
+              ]
+              comment_body = {
+                  "body": {
+                      "type": "doc",
+                      "version": 1,
+                      "content": [
+                          {
+                              "type": "paragraph",
+                              "content": [{"type": "text", "text": "\n".join(lines)[:4000]}],
+                          }
+                      ],
+                  }
+              }
+              url = f"{base_url}/rest/api/3/issue/{urllib.parse.quote(issue_key, safe='')}/comment"
+              req = urllib.request.Request(
+                  url,
+                  data=json.dumps(comment_body).encode("utf-8"),
+                  headers={
+                      "Authorization": auth_header,
+                      "Accept": "application/json",
+                      "Content-Type": "application/json",
+                  },
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      if resp.status not in (200, 201):
+                          raise RuntimeError(f"Unexpected HTTP {resp.status} for {issue_key}")
+                  posted += 1
+              except (urllib.error.URLError, RuntimeError) as exc:
+                  print(f"ERROR: Failed posting receipt comment to {issue_key}: {exc}", file=sys.stderr)
+                  sys.exit(1)
+
+          print(f"Posted {posted} Jira receipt comment(s); skipped {skipped} card(s) without valid Jira keys.")
+          PY

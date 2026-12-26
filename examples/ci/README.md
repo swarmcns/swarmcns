@@ -10,7 +10,8 @@ All templates in this directory are licensed under [`Apache-2.0`](LICENSE).
 3. [Verified by SwarmCNS 5-Line PR Proof Gate (`cns-pr-proof.yml`)](#3-verified-by-cns-5-line-pr-proof-gate-cns-pr-proofyml)
 4. [Two-Stage Fork-PR Safe Proof Commenter (`cns-pr-proof-fork-comment.yml`)](#4-two-stage-fork-pr-safe-proof-commenter-cns-pr-proof-fork-commentyml)
 5. [CI Failure to Quarantined `BUG-*` Card Intake (`cns-ci-bug-intake.yml`)](#5-ci-failure-to-quarantined-bug--card-intake-cns-ci-bug-intakeyml)
-6. [Security Hygiene and Customization (`DOC-13`)](#6-security-hygiene-and-customization-doc-13)
+6. [GitLab CI & Bitbucket Pipelines Proof Gates](#6-gitlab-ci--bitbucket-pipelines-proof-gates)
+7. [Security Hygiene and Customization (`DOC-13`)](#7-security-hygiene-and-customization-doc-13)
 
 ---
 
@@ -30,6 +31,8 @@ All templates in this directory are licensed under [`Apache-2.0`](LICENSE).
 | [`cns-eval-regression-gate.yml`](cns-eval-regression-gate.yml) | Frozen golden eval regression gate (score, p95 latency, cost bounds). | `pull_request` + `workflow_dispatch`, `contents: read`, 40-char SHA pinned. |
 | [`cns-hygiene-docs-sweep.yml`](cns-hygiene-docs-sweep.yml) | Weekly read-only hygiene, stale, privacy, rule-lint, doctor, and link sweep. | `schedule` + `workflow_dispatch`, `contents: read`, 40-char SHA pinned. |
 | [`upstream-canary.yml`](upstream-canary.yml) | Weekly read-only upstream drift check (`cns upstream check --json`) and isolated 4-SDK canary matrix (`langgraph`, `crewai`, `google-adk`, `openai-agents`). | `schedule` (`0 7 * * 1`) + `workflow_dispatch`, `contents: read`, `env:`-bound inputs, 40-char SHA pinned, isolated per-lane venvs. |
+| [`gitlab-ci-cns-proof.yml`](gitlab-ci-cns-proof.yml) | **Verified by SwarmCNS** Merge Request proof gate for GitLab CI (`cns check-pr --strict`). | `merge_request_event`, full history (`GIT_DEPTH: "0"`), `cns-proof-packet.json` artifact. |
+| [`bitbucket-pipelines-cns-proof.yml`](bitbucket-pipelines-cns-proof.yml) | **Verified by SwarmCNS** pull-request proof gate for Bitbucket Pipelines (`cns check-pr --strict`). | `pull-requests`, full history (`clone: depth: full`), `cns-proof-packet.json` artifact. |
 
 [↑ Back to Top](#table-of-contents)
 
@@ -121,7 +124,30 @@ See the [Sentry, Datadog & CI Log Bug-Intake Guide](../integrations/sentry-ci-bu
 
 ---
 
-## 6. Security Hygiene and Customization (`DOC-13`)
+## 6. GitLab CI & Bitbucket Pipelines Proof Gates
+
+Teams pairing Jira or enterprise Git hosts outside GitHub can enforce the exact same **Verified by SwarmCNS** PR Proof Gate (`cns check-pr --strict`) with full non-shallow history:
+
+| Template File | Host | Full-History Setting | Artifact Emitted |
+| :--- | :--- | :--- | :--- |
+| [`gitlab-ci-cns-proof.yml`](gitlab-ci-cns-proof.yml) | GitLab CI | `GIT_DEPTH: "0"` | `cns-proof-packet.json` (7-day artifact) |
+| [`bitbucket-pipelines-cns-proof.yml`](bitbucket-pipelines-cns-proof.yml) | Bitbucket Pipelines | `clone: depth: full` | `cns-proof-packet.json` |
+
+Copy the matching template into your repository root (`.gitlab-ci.yml` or `bitbucket-pipelines.yml`):
+
+```sh
+# GitLab CI Merge Request proof gate
+cp /path/to/cns/examples/ci/gitlab-ci-cns-proof.yml .gitlab-ci.yml
+
+# Bitbucket Pipelines pull-request proof gate
+cp /path/to/cns/examples/ci/bitbucket-pipelines-cns-proof.yml bitbucket-pipelines.yml
+```
+
+[↑ Back to Top](#table-of-contents)
+
+---
+
+## 7. Security Hygiene and Customization (`DOC-13`)
 
 Every SwarmCNS workflow template follows the `DOC-13` invariants enforced automatically by `cns doctor`:
 

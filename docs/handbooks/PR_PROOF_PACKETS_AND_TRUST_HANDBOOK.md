@@ -241,6 +241,7 @@ Starting in `v1.5.1`, the same fail-closed **Verified by SwarmCNS** Proof Gate c
 | **Pull Requests** | `on: pull_request` | GitHub Check Run, collapsible `<!-- eos-pr-summary -->` PR comment, Actions Job Summary, and `eos-proof-packet` artifact |
 | **Direct Pushes to `main`** | `on: push` (`branches: [main]`) | Green commit status check on `main`, full Proof Packet in the GitHub Actions Job Summary (`GITHUB_STEP_SUMMARY`), and `eos-proof-packet` artifact (skips PR comment writes cleanly; fails closed if owned files drifted or no card is linked) |
 | **GitHub Releases** | `.github/workflows/release.yml` | **Verified by SwarmCNS** badge and verification footer stamped automatically on every published GitHub Release |
+| **GitLab CI & Bitbucket Pipelines** | [`gitlab-ci-cns-proof.yml`](../../examples/ci/gitlab-ci-cns-proof.yml) · [`bitbucket-pipelines-cns-proof.yml`](../../examples/ci/bitbucket-pipelines-cns-proof.yml) | Non-shallow `cns check-pr --strict` merge/pull-request gate emitting `cns-proof-packet.json` for non-GitHub Git hosts |
 | **Live `README.md` Badge** | `cns init` (`build_verified_badge_snippet`) | Copy-ready Markdown badge wired to your repo's live `cns-pr-proof.yml` workflow status—turns red automatically if any PR or direct push breaks verification |
 
 - **Two-Stage Fork-PR `workflow_run` Model:** Stage 1 runs unprivileged on `pull_request`, evaluates the PR Proof Gate, and uploads only the sanitized `eos-proof-packet` JSON/Markdown artifact. Stage 2 (`cns-pr-proof-fork-comment.yml`) runs via `workflow_run` on the trusted default branch with **zero code checkout**, verifies `workflow_run.head_sha` against the live open PR via the GitHub API, strips active HTML/ANSI/BiDi characters, and upserts `<!-- eos-pr-summary -->`.
@@ -349,6 +350,7 @@ python3 cns/epic.py doctor --no-global --strict
 
 ## Related Documentation
 
+- **[GitLab CI & Bitbucket Pipelines Proof Gate Templates](../../examples/ci/README.md#6-gitlab-ci--bitbucket-pipelines-proof-gates)** — Non-shallow `cns check-pr --strict` templates ([`gitlab-ci-cns-proof.yml`](../../examples/ci/gitlab-ci-cns-proof.yml), [`bitbucket-pipelines-cns-proof.yml`](../../examples/ci/bitbucket-pipelines-cns-proof.yml)) for non-GitHub Git hosts
 - **[Cross-Model Verification & Skeptic Handbook](CROSS_MODEL_VERIFICATION_AND_SKEPTIC_HANDBOOK.md)** — Configure `Writer != Auditor` enforcement, model allowlists, enterprise policy locks, and Skeptic QA
 - **[IDE Plugins & GitHub Bridge Handbook](IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md)** — Install IDE plugin bundles, sync GitHub Issues & PRs, and wire `epic.py gh` workflows
 - **[Quality Gates, Remote Leases & Fork Mode Handbook](QUALITY_GATES_REMOTE_LEASES_AND_FORK_MODE_HANDBOOK.md)** — Approved-base monotonic PR proofs, SLSA build provenance (`gh attestation verify`), read-only `sandbox reviewer`, `plan_gate`/`qa_gate`, and fork coordinator CI
