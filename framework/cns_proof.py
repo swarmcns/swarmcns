@@ -3918,6 +3918,18 @@ def compute_merge_confidence(report: Mapping[str, Any]) -> dict[str, Any]:
         if override_cards_count == 0:
             _add_warning("single-model or unattributed self-audit (advisory)")
 
+    ma_info = rep.get("merge_audit")
+    if isinstance(ma_info, Mapping):
+        if not bool(ma_info.get("ok")):
+            ma_status = str(ma_info.get("status") or "error")
+            _add_warning(f"merge-resolution audit unavailable ({ma_status})")
+        else:
+            ma_outside = [str(p) for p in (ma_info.get("outside_conflict_paths") or []) if str(p).strip()]
+            if ma_outside or ma_info.get("is_clean_resolution") is False:
+                _add_warning(
+                    f"merge-resolution audit flagged {len(ma_outside)} outside-conflict file(s) for human review"
+                )
+
     if blockers:
         level = "LOW"
         primary_blocker: str | None = blockers[0]
@@ -4076,6 +4088,21 @@ def render_proof_packet_markdown(
                 lines.append(
                     f"- **Signed Commits:** FAIL ({sanitize_public_text(signed_info.get('summary') or 'verification failed')})"
                 )
+
+    ma_info = result.get("merge_audit")
+    if isinstance(ma_info, Mapping):
+        try:
+            import cns_merge_audit as _cns_ma  # noqa: PLC0415
+
+            ma_line = sanitize_public_text(_cns_ma.format_merge_audit_summary(dict(ma_info)))
+        except Exception:
+            ma_outside = list(ma_info.get("outside_conflict_paths") or [])
+            ma_line = (
+                f"{len(ma_outside)} outside-conflict file(s) flagged for human review"
+                if ma_outside
+                else "clean"
+            )
+        lines.append(f"- **Merge Resolution Audit:** {ma_line}")
 
     if result.get("persona_violation"):
         p_viols = list(result.get("persona_violations") or [])
@@ -5088,6 +5115,7 @@ def run_pr_proof_check(
     viewer: Any = None,
     allow_incomplete_scopes: bool = False,
     include_locked_artifact_count: bool = False,
+    audit_merges: bool = False,
 ) -> dict[str, Any]:
     """Run the complete offline-deterministic EOS PR Proof Gate evaluation."""
     epic_mod = _epic_mod()
@@ -6328,6 +6356,23 @@ def run_pr_proof_check(
         "pr-proof",
         git_sha=head if isinstance(head, str) else None,
     )
+    if audit_merges:
+        import cns_merge_audit as _cns_ma  # noqa: PLC0415
+
+        if _is_git_repo(eff_root):
+            if isinstance(base, str) and base.strip() and isinstance(head, str) and head.strip():
+                out["merge_audit"] = _cns_ma.audit_merge_range(eff_root, f"{base.strip()}..{head.strip()}")
+            else:
+                target_rev = head.strip() if isinstance(head, str) and head.strip() else "HEAD"
+                out["merge_audit"] = _cns_ma.audit_merge_commit(eff_root, target_rev)
+        else:
+            out["merge_audit"] = {
+                "ok": False,
+                "status": "not_a_git_repo",
+                "is_clean_resolution": False,
+                "outside_conflict_paths": [],
+                "error": "Repository root is not a Git repository",
+            }
     out["merge_confidence"] = compute_merge_confidence(out)
     out["markdown"] = render_proof_packet_markdown(out)
     out["check_run"] = render_proof_packet_check_run(out)

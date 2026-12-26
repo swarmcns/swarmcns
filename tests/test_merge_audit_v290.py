@@ -497,3 +497,54 @@ def test_format_summary_sanitizes_terminal_escapes() -> None:
     assert "\u202e" not in summary
     assert "safefile.py" in summary
 
+
+def test_pr_proof_merge_audit_hook_and_merge_confidence(tmp_path: Path) -> None:
+    import cns_proof
+
+    repo = _init_repo(tmp_path)
+    base_sha = _git(repo, ["rev-parse", "HEAD"]).stdout.strip()
+    _git(repo, ["checkout", "-b", "feat"])
+    (repo / "feat.txt").write_text("feat\n", encoding="utf-8")
+    _git(repo, ["add", "feat.txt"])
+    _git(repo, ["commit", "-m", "feat"])
+    _git(repo, ["checkout", "main"])
+    _git(repo, ["merge", "--no-commit", "--no-ff", "feat"])
+    (repo / "beta.txt").write_text("evil\n", encoding="utf-8")
+    _git(repo, ["add", "beta.txt"])
+    _git(repo, ["commit", "-m", "evil merge"])
+    head_sha = _git(repo, ["rev-parse", "HEAD"]).stdout.strip()
+
+    res = cns_proof.run_pr_proof_check(
+        repo,
+        base=base_sha,
+        head=head_sha,
+        allow_unlinked_prs=True,
+        audit_merges=True,
+    )
+    assert "merge_audit" in res
+    assert res["merge_audit"]["ok"] is True
+    assert res["merge_audit"]["outside_conflict_paths"] == ["beta.txt"]
+    assert res["merge_confidence"]["level"] in ("MEDIUM", "LOW")
+    assert any("outside-conflict" in r for r in res["merge_confidence"]["reasons"])
+    assert "Merge Resolution Audit:" in res["markdown"]
+    assert "beta.txt" in res["markdown"]
+
+    # Clean merge_audit produces no merge-resolution warning
+    clean_mc = cns_proof.compute_merge_confidence(
+        {
+            "verdict": "pass_verified",
+            "passed": True,
+            "cards": [],
+            "blast_radius": {"total_files": 1, "in_scope": ["a.py"]},
+            "cross_model": {"distinct": True, "required": False},
+            "merge_audit": {
+                "ok": True,
+                "status": "clean",
+                "is_clean_resolution": True,
+                "outside_conflict_paths": [],
+            },
+        }
+    )
+    assert clean_mc["level"] == "HIGH"
+
+

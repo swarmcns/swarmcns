@@ -69,7 +69,7 @@
 - Spawn a daemon pre-warm thread on `cns ui` server startup to warm the snapshot cache immediately before the first browser request arrives.
 
 ### 3.4 Verification Targets
-- Live Chrome DevTools QA on `/Users/nova/swarmcns` (`69` epics):
+- Live Chrome DevTools QA on the SwarmCNS repo (`69` epics):
   - Cold `GET /` App Shell TTFB `< 100 ms`, Overview meaningful paint `< 500 ms`, warm `/api/board` poll `< 100 ms`.
   - All 3 themes (`System`, `Dark`, `Light`) verified visually across Macro, Detail, and Drilldown views (readable labels, crisp nodes, zero green bleed, pop-open Legend, non-overlapping Macro nodes, crisp PNG export).
   - Static `cns site export-public` single-file HTML verified 100% self-contained.
