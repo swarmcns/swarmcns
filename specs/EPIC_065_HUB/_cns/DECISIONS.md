@@ -137,3 +137,16 @@ Open questions for a person are not entries here: put them on the card they bloc
 - **standing:** true
 - **reviewed_by_owner:** yes
 - **source:** Chat 2026-12-26 10:26 ET; `specs/EPIC_065_HUB/065_000_HUB_MASTER_ORCHESTRATION.md`..`065_003_HUB_UX_GAME_MECHANICS_AND_SEASON_ZERO.md`.
+
+## D-20261226-10 — Dedicated Private Ops Control Plane (`swarmcns/hub-ops`, `repo_posture: private_team`)
+
+- **date/time (ET):** 2026-12-26 10:30
+- **by:** Project Owner
+- **decision:** Run internal SwarmCNS Hub operations and community management inside a dedicated private SwarmCNS repository (`swarmcns/hub-ops`, `repo_posture: private_team`) covering 5 internal streams (`editorial_frontier`, `moderation_escalations`, `broadcast_and_horizon`, `sponsor_bounty_crm`, `sre_cloudflare_ops`) with a strict one-way `PRIV-06` boundary into public `swarmcns/swarmcns-hub`.
+- **verbatim:** "Yeah, we should definitely add the dedicated private ops repo, don't you think?"
+- **rationale:** Protects anti-cheat/collusion/abuse investigations and third-party reporter/sponsor PII from public exposure, enables multi-machine/multi-agent coordination across Grokbot, Editorial AI, Horizon Watcher, Cloudflare SRE, and trusted stewards via private Git `refs/cns/*`, and dogfoods SwarmCNS's non-coding ops modules cleanly.
+- **supersedes:** []
+- **amends:** ["D-20261226-02"]
+- **standing:** true
+- **reviewed_by_owner:** yes
+- **source:** Chat 2026-12-26 10:29 ET; `specs/EPIC_065_HUB/065_000_HUB_MASTER_ORCHESTRATION.md` & `065_003_HUB_UX_GAME_MECHANICS_AND_SEASON_ZERO.md`.

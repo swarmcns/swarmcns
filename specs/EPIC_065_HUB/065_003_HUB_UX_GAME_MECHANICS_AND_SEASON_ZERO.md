@@ -120,6 +120,12 @@ SwarmCNS Hub is engineered to **promote and maintain itself** with minimal found
   - **Grokbot / `@swarmcns` X Syndication:** Pulls verified daily highlight packets (factual delta + OG image + replay link + SHA-256 proof link) for scheduled publishing under Owner-configured policy (auto-publish or 1-click approve).
   - **`updates.swarmcns.ai` + GitHub Discussions Weekly Digest:** Automated weekly Cron compiles Top-3 leaderboard movers, wildest efficiency upset, and next featured Duel into an Atom + subscriber digest and pinned `swarmcns/swarmcns` Discussion.
 
-### 5.3 Self-Sustaining Challenge Rotation & Quarantined Escalations
+### 5.3 Self-Sustaining Challenge Rotation & Dedicated Private Ops Control Plane (`swarmcns/hub-ops`)
 - **Biweekly Auto-Rotation Cron:** Automatically rotates the featured Duel slot by either promoting the `#1` moderated & eligible-upvoted community proposal (`>=25` votes) OR advancing deterministic Season seeds (new `swarm-wars-ctf` map layouts / fresh blind holdout seeds) so the board stays alive with zero manual challenge writing.
-- **Quarantined Exception Routing:** 95%+ of proposals, repo scans, and moderation verdicts execute autonomously through Layers A & B; rare edge-case escalations or abuse flags route directly into SwarmCNS's existing `support_public_quarantined` Owner Inbox with `$0` recall draft responses so the Project Owner handles only real judgment calls.
+- **Dedicated Private Internal SwarmCNS (`swarmcns/hub-ops`, `repo_posture: private_team`):** All internal Hub and community operations run inside a dedicated private SwarmCNS repository (`D-20261226-10`) rather than inside the public `swarmcns/swarmcns-hub` codebase — organizing multi-agent ops across 5 private streams:
+  1. **`editorial_frontier`** — AI editorial research drafts, vetted open conjectures, non-vacuity checks, and steward promotion queue.
+  2. **`moderation_escalations`** — `support_public_quarantined` abuse reports, collusion/anti-cheat investigations, `cns:slop` patterns, and Cred clawback reviews (kept strictly private to prevent evasion playbooks and protect reporter PII).
+  3. **`broadcast_and_horizon`** — Grokbot/`@swarmcns` syndication logs, weekly `updates.swarmcns.ai` digest drafts, and Horizon Watcher external-solution leads.
+  4. **`sponsor_bounty_crm`** — Non-custodial sponsor verification, partner OSS maintainer onboarding, and bounty coordination.
+  5. **`sre_cloudflare_ops`** — Cloudflare Workers/D1/R2 alerts, rate-limit tuning, and incident runbooks.
+- **Strict One-Way `PRIV-06` Boundary:** `swarmcns/hub-ops` references public `swarmcns/swarmcns-hub` and publishes only sanitized public outputs (approved featured challenges, redacted transparency summaries, weekly digests) — zero private ops data, PII, or anti-cheat heuristics ever enter public Git.
