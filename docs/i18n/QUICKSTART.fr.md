@@ -1,7 +1,7 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: 032100cb971679d0ba1c6a4b632144978ae2cfe88e66ea7ca948e16ad361069d -->
+<!-- cns-i18n-source-sha256: 3794815f437d72ba587efd0b40f5c9ac3ecf6a4c858ccae763af93d306ce64d8 -->
 
-# Démarrage rapide SwarmCNS™ (2 minutes — `v2.8.0`)
+# Démarrage rapide SwarmCNS™ (2 minutes — `v2.8.1`)
 
 > [!TIP]
 > **🌐 Langues d'accueil (8) :** 🇺🇸 [English](../../QUICKSTART.md) · 🇨🇳 [简体中文](QUICKSTART.zh-CN.md) · 🇯🇵 [日本語](QUICKSTART.ja.md) · 🇰🇷 [한국어](QUICKSTART.ko.md) · 🇪🇸 [Español](QUICKSTART.es.md) · 🇧🇷 [Português](QUICKSTART.pt-BR.md) · 🇩🇪 [Deutsch](QUICKSTART.de.md) · 🇫🇷 **Français**
@@ -11,7 +11,7 @@
 > **SwarmCNS est le système nerveux agentique.**
 > **Une couche de coordination multiplateforme révolutionnaire pour les agents IA et les essaims.**
 
-**Décuplez les agents de code IA que vous payez déjà en moins de deux minutes — sans serveur cloud, sans base de données et sans clé API obligatoire.** Vos modèles de code et IDE sont les **cerveaux** ; **SwarmCNS (CNS)** (`pip install swarmcns`, CLI : `cns` / `scns` / `swarmcns`) les relie dans de simples fichiers Git au sein de votre dépôt, offrant à des agents isolés entre conversations, IDE et machines une mémoire partagée, des réflexes locaux à `0 $`, une coordination sans collision et une homéostasie de sécurité. **Dépôt Fin par défaut (`<80` lignes, zéro Python embarqué) — démarrez avec `cns init` (ou ajoutez `--vendor` pour un dépôt hors ligne), rejoignez depuis un second ordinateur via `cns join` zéro-diff avec consentement, et n'ajoutez la Vérification Inter-Modèles (`Writer != Auditor`), les personas, équipes, workflows composables, panels, portes et routage de modèles que lorsque vous choisissez de les activer.** Ce guide s'adresse aussi bien aux personnes qui découvrent SwarmCNS via la démonstration incluse qu'aux ingénieurs qui configurent l'un des workflows de SwarmCNS (voir [CHANGELOG.md](../../CHANGELOG.md#280--2026-12-25) pour les notes de version `v2.8.0` et le [Manuel Dépôt Fin & Swarm Join](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md)).
+**Décuplez les agents de code IA que vous payez déjà en moins de deux minutes — sans serveur cloud, sans base de données et sans clé API obligatoire.** Vos modèles de code et IDE sont les **cerveaux** ; **SwarmCNS (CNS)** (`pip install swarmcns`, CLI : `cns` / `scns` / `swarmcns`) les relie dans de simples fichiers Git au sein de votre dépôt, offrant à des agents isolés entre conversations, IDE et machines une mémoire partagée, des réflexes locaux à `0 $`, une coordination sans collision et une homéostasie de sécurité. **Dépôt Fin par défaut (`<80` lignes, zéro Python embarqué) — démarrez avec `cns init` (ou ajoutez `--vendor` pour un dépôt hors ligne), rejoignez depuis un second ordinateur via `cns join` zéro-diff avec consentement, et n'ajoutez la Vérification Inter-Modèles (`Writer != Auditor`), les personas, équipes, workflows composables, panels, portes et routage de modèles que lorsque vous choisissez de les activer.** Ce guide s'adresse aussi bien aux personnes qui découvrent SwarmCNS via la démonstration incluse qu'aux ingénieurs qui configurent l'un des workflows de SwarmCNS (voir [CHANGELOG.md](../../CHANGELOG.md#281--2026-12-25) pour les notes de version `v2.8.1` et le [Manuel Dépôt Fin & Swarm Join](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md)).
 
 > [!NOTE]
 > La version [anglaise (`QUICKSTART.md`)](../../QUICKSTART.md) fait foi en tant que source canonique ; les améliorations par PR de locuteurs natifs sont les bienvenues.

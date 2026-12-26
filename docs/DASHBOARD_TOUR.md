@@ -2,7 +2,7 @@
 
 Visual walkthrough of the zero-CDN, 14-language local **SwarmCNS™ Dashboard** (`cns ui` / `epic.py site serve`). *All screenshots below come from the bundled synthetic **Demo Project** ([`examples/showcase-demo/`](../examples/showcase-demo/) — 16 epics, 152 cards, 38 decisions, and 353 Knowledge Graph nodes across 947 edges). Nothing in `examples/` is ever copied into your repo.*
 
-- **14-Language Localization & Full RTL:** Switch the Dashboard between English, Spanish, French, German, Portuguese, Japanese, Simplified & Traditional Chinese, Arabic (RTL), Korean, Hindi, Italian, Dutch, and Hebrew (RTL) (`2,896` UI keys × `14` locales) from **Settings** across writable, read-only, and offline static builds — including localized `<cns-progress-map>` public embed widgets.
+- **14-Language Localization & Full RTL:** Switch the Dashboard between English, Spanish, French, German, Portuguese, Japanese, Simplified & Traditional Chinese, Arabic (RTL), Korean, Hindi, Italian, Dutch, and Hebrew (RTL) (`2,944` UI keys × `14` locales) from **Settings** across writable, read-only, and offline static builds — including localized `<cns-progress-map>` public embed widgets.
 - **Multi-Monitor Pop-Out & Dock-Back Tabs:** Click **`↗ Pop Out`** beside **Collapse All** to float any active tab (including **Modules**) into its own slim window with **`↙ Dock Back`** and live cross-window synchronization for themes, languages, and card or board updates.
 
 Launch the full interactive showcase locally in one command (see **[Demo Project & Collision Lab Handbook](handbooks/DEMO_AND_COLLISION_LAB_HANDBOOK.md)**):
@@ -112,11 +112,11 @@ Overview displays the 3-mode Live Progress Map, active-epic KPIs, the Next-Batch
 
 ## Graphs — Hebbian Memory Graph (Live Edge-Strength Heat)
 
-Open **Graphs → Hebbian Memory** (live server only, backed by read-only privacy-partitioned `GET /api/recall/graph`) to inspect your local GraphRAG memory network:
+Open **Graphs → Hebbian Memory** (live server only, backed by read-only privacy-partitioned `GET /api/recall/graph` with viewer-isolated `ETag`/`304` caching) to inspect your local GraphRAG memory network on a fast **HiDPI 2D Canvas**:
 
-- **Edge Heat & Weight Encoding:** Color encodes live 90-day decayed Hebbian reinforcement (`1.0× Cold` slate → `1.25× Warm` amber → `1.6× Hot` coral-orange → `2.0× Myelinated` magenta glow), stroke width encodes effective strength (`base_weight × hebbian_boost`), dashed lines distinguish `owns_paths` code-overlap and tension edges, and midpoint chevrons indicate edge direction cleanly without covering node labels.
-- **Lenses & Filters:** Switch between **Semantic + Hot** (default, hiding cold `owns_paths` noise while surfacing every reinforced trail), **Hot Trails** (reinforced edges only), and **Full + Code Overlap**, and filter by Epic, Min Strength, or Cross-Epic bridges.
-- **Non-Mutating Query Highlighting & Inspector:** Enter a recall query to illuminate anchor hits and bridge paths (`?reinforce=0`, never inflating weights), drag nodes or pan/zoom the canvas, click any node or edge to inspect exact weights, hits, and provenance rings (**Receipt-verified**, **Human-reviewed**, **Unverified**), and jump straight into **Open Card**, **Open Decision**, or **Open Spec**.
+- **Epic Macro View & Drill-Down:** Large repositories (`>120` nodes on **All Epics**) open in **Macro View**, grouping each epic into a super-node linked by up to 3 curved cross-epic highway lanes (*Lineage*, *Governance*, *Code overlap*). Click a super-node for an Epic Summary, double-click (or press `Enter`) to drill into card detail, and jump back with one click via the breadcrumb.
+- **Distinct Lenses, Edge Limit & Relation Filters:** Switch between **Semantic + Cross-Epic** (reserving space for cross-epic semantic links), **Hot Trails** (live agent recall prioritized over backfill seeds with an **All reinforced | Live only** switch), and **Full + Code Overlap**. Tune density with the **Edge limit** selector (`250`, `500`, `1000`, `2000`, or `All`), toggle 5 relation filter pills, and read disambiguated `E062/S1-01` labels everywhere.
+- **3 Operator Insights Panels & Accessibility:** Scan **Load-Bearing Decisions & Specs**, **Cross-Epic Code Hotspots** (click to highlight touching cards), and **Live Agent Recall vs Backfill** right in the sidebar. Enter a non-mutating recall query (`?reinforce=0`), navigate nodes with keyboard shortcuts (`[`/`]`/Arrows, `Enter`, `Backspace`, `0/+/-/Escape`) and live ARIA announcements, and export cleanly to PNG.
 
 [↑ Back to Top](#table-of-contents)
 

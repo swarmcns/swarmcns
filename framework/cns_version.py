@@ -4,16 +4,16 @@ from __future__ import annotations
 
 from typing import Any
 
-CNS_VERSION = "2.8.0"
+CNS_VERSION = "2.8.1"
 EOS_VERSION = CNS_VERSION
 
 CNS_WHATS_NEW: dict[str, Any] = {
     "version": CNS_VERSION,
-    "headline": "Thin-Repo <80-Line Default, Automatic Cross-Machine Git-Ref Sync & Consent-First cns join",
+    "headline": "HiDPI Canvas Hebbian Memory Graph, Epic Macro View, Live-vs-Backfill Insights & DOC-05 Legacy Polish",
     "highlights": [
-        "Bare cns init now creates a clean Thin-Repo declarative footprint (<80 lines across 4 Apache-2.0/user-owned files, zero vendored Python) with full capability parity across all 8 modules via the installed swarmcns package — pass --vendor anytime for air-gapped vendored installs.",
-        "Automatic cross-machine refs/cns/* sync (with batched O(1) lease fetching, cross-card owns_paths collision refusal, 60s clock-skew grace proven in TLA+, and zero-retry fork read-only fallback) keeps distributed clones aligned without pushing private or local state (PRIV-06).",
-        "New consent-first, zero-diff cns join fetches live locks, ready cards, and fenced peer messages before prompting for presence publishing, while min_cns_version warns on read-only commands and fails closed on mutating commands during version skew.",
+        "Replaced the heavy SVG Hebbian Memory Graph with a fast HiDPI 2D Canvas featuring distinct Semantic, Hot Trails, and Full + Code Overlap lenses, an adjustable Edge Limit (250–All), 5 relation filter pills, and keyboard navigation.",
+        "Added an Epic Macro View with curved cross-epic highway lanes and drill-down breadcrumbs, disambiguated E062/S1-01 labels, and 3 Operator Insights panels (Load-Bearing Decisions & Specs, Cross-Epic Code Hotspots, and Live Recall vs Backfill).",
+        "Added read-only pre-v2.8.1 DB compatibility and viewer-isolated ETag caching for /api/recall/graph, plus fail-closed DOC-05 INFO downgrades for completed pre-ledger epics so Housekeep stays noise-free.",
     ],
     "release_url": f"https://github.com/swarmcns/swarmcns/releases/tag/v{CNS_VERSION}",
 }

@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 7fee9fa35bece16ed0ffa72ea2691919f2b063a9f938e55589e4a108e8e4b7fa -->
+<!-- cns-i18n-source-sha256: d50b7540893daf7bfadcd77e2b8dc70f92e0fb481f9fe84e5b3cbc68fd42822d -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI コーディングエージェントの中枢神経系](../../docs/images/swarmcns-cover.png)
 
@@ -161,11 +161,12 @@ cns ui
 
 ---
 
-## `v2.8.0` の新機能
+## `v2.8.1` の新機能
 
-- **Thin-Repo デフォルト（`<80` 行、ベンダー Python ゼロ）:** `cns init` は Apache-2.0 / ユーザー所有の宣言的ファイル 4 個（`cns/cns_repo_config.yaml`、同意優先の `AGENTS.md` マーカーブロック、最小 `.gitignore`、`specs/CNS_HOME.md`）だけを生成し、導入済み `swarmcns` CLI から全 8 モジュール・ダッシュボード・GraphRAG・MCP をそのまま利用できます（エアギャップ環境向けに `--vendor` も継続サポート）（[Thin-Repo ＆ スウォーム参加ハンドブック](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](../../CHANGELOG.md#280--2026-12-25)）。
-- **自動クロス・マシン `refs/cns/*` 同期＆フォーク読み取り専用フォールバック:** Thin Repo では正規 `refs/cns/*` 名前空間の自動同期が有効になり、バッチ化されたリース確認、カード間のファイル所有衝突の拒否、60 秒のクロック・スキュー猶予、フェイルクローズなプライバシーフィルタリング、書き込み不可フォークでの安全な読み取り専用表示を提供します（[Thin-Repo ＆ スウォーム参加ハンドブック](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](../../CHANGELOG.md#280--2026-12-25)）。
-- **同意優先・ゼロ差分の `cns join` ＆ `cns board tail`:** 新規クローン上で `cns join` を実行すると、追跡ファイル差分ゼロで稼働中の仲間・ロック済みファイル・着手可能カード・最新の隔離メッセージを確認でき、プレゼンス公開は明示的な同意後のみ行われます（[Thin-Repo ＆ スウォーム参加ハンドブック](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](../../CHANGELOG.md#280--2026-12-25)）。
+- **高速 HiDPI Canvas ヘッブ記憶グラフ＆エピックマクロ表示:** **グラフ → ヘッブ記憶グラフ**が滑らかな HiDPI 2D Canvas に刷新され、明確に異なる 3 レンズ（**意味リンク + エピック横断**、**ライブのみ**切替付き**ホット経路**、**全体 + コード重複**）、調整可能な**エッジ上限**（`250–すべて`）、5 つの関係フィルター、曲線レーンとパンくずリスト付き**エピックマクロ表示**、曖昧さを解消したラベル、14 言語対応のキーボード操作を備えました（[ダッシュボードツアー](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#281--2026-12-25`](../../CHANGELOG.md#281--2026-12-25)）。
+- **ライブ想起 vs バックフィル分析＆静音化されたレガシー診断:** サイドバーの 3 つの新パネルで**中核となる決定と仕様**・**エピック横断コードホットスポット**・**ライブ想起 vs バックフィル**を表示し、閲覧者分離 `ETag`/`304` キャッシュと旧 DB 読み取り専用互換に対応。完了済みの旧台帳外エピックは `cns doctor` で静かな `INFO` として扱われ、不要な整理カードを防ぎます（[ダッシュボードツアー](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#281--2026-12-25`](../../CHANGELOG.md#281--2026-12-25)）。
+
+- **Thin-Repo デフォルト・自動 `refs/cns/*` 同期・ゼロ差分 `cns join`（`v2.8.0`）:** `cns init` は 4 つの宣言的ファイル（`<80` 行、ベンダー Python ゼロ、`--vendor` は任意）のみを生成し、フォークの読み取り専用フォールバック付き同期および同意優先の `cns join`・`cns board tail` を提供します（[Thin-Repo ＆ スウォーム参加ハンドブック](../../docs/handbooks/THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) · [`CHANGELOG.md#280--2026-12-25`](../../CHANGELOG.md#280--2026-12-25)）。
 
 ### 最近のリリース
 
@@ -244,7 +245,7 @@ cns upstream status
 
 SwarmCNS は Cursor、Claude Code、Codex、Antigravity をまたいで約 **1,500 万行のエージェントコード**を書いてきた実践から生まれ、やがて SwarmCNS 自身を使って自らのコードベース上のマルチ IDE メタスウォームを協調させるまでに育ちました。**Nova Spivack** が作成・保守し、以下のツール群が協働して構築しました：
 
-1. **Antigravity** — SwarmCNS `v0.1` から `v2.8.0` にかけての主要ビルダーおよびマルチエージェント・メタスウォームオーケストレーター。Git ネイティブコア CLI、MCP サーバー、ローカルダッシュボード、オプションモジュール、形式検証スイートを牽引。
+1. **Antigravity** — SwarmCNS `v0.1` から `v2.8.1` にかけての主要ビルダーおよびマルチエージェント・メタスウォームオーケストレーター。Git ネイティブコア CLI、MCP サーバー、ローカルダッシュボード、オプションモジュール、形式検証スイートを牽引。
 2. **Claude Code** — クロス IDE 共同開発、任意の Theory & Reasoning モジュール貢献、マルチセッション検証。
 3. **Codex** — クロス IDE 協調テスト、CLI の洗練、コードレビュー。
 4. **Grok Build（旧 Cursor）** — クロス IDE 協調テスト、ワークスペース統合、UI 反復改善。
