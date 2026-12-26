@@ -1,0 +1,100 @@
+# SwarmCNS Hub & Swarm Duels Community Registry — Decisions
+
+Append-only. One entry per ruling, newest last: `## D-YYYYMMDD-NN — title`, then the seven fields below. Record a decision here before or with the chat reply that announces it. Never edit or remove an entry; to change one, append a new entry with `Supersedes: D-...` (`epic.py validate` checks this against git). The title names the decision (a date alone is not a title), and `decision` states it.
+
+```markdown
+## D-YYYYMMDD-NN — Short title that names the decision
+
+- **date/time (ET):** YYYY-MM-DD HH:MM
+- **by:** Project Owner | Orchestrator | <agent id>
+- **decision:** What was decided, in full.
+- **verbatim:** Project Owner's exact words, or `none recorded`.
+- **rationale:** Why.
+- **supersedes:** [] or D-YYYYMMDD-NN
+- **amends:** [] or D-YYYYMMDD-NN (a partial correction; the earlier entry stays)
+- **standing:** true when this is a freeze, an approved architecture, or a spending line that belongs under STANDING RULINGS OF PROJECT OWNER in STATE.md
+- **reviewed_by_owner:** yes when Project Owner has explicitly accepted a delegated ruling that amends or supersedes a standing one
+- **source:** Where it came from (chat time, spec section, evidence file).
+```
+
+Optional fields, written the same way: `amends`, `standing: true` (a freeze, an approved architecture, or a spending line) and `reviewed_by_owner: yes` (Project Owner has accepted a delegated change to a standing ruling). Before appending by hand, read the real last lines of the file and add after the final line; searching for the last `## D-` heading and inserting after its last matched field splits the previous entry and reads as an edit of a committed decision.
+
+Open questions for a person are not entries here: put them on the card they block (`awaiting: owner` and a `question` line), where `STATE.md` shows them.
+
+## D-20261226-01 — SwarmCNS Hub scope: open free community commons + Swarm Duels arena + non-custodial bounties
+
+- **date/time (ET):** 2026-12-26 09:35
+- **by:** Project Owner
+- **decision:** Build SwarmCNS Hub (`https://hub.swarmcns.ai`) hosted on Cloudflare as an open, free, zero-friction community registry of live joinable SwarmCNS swarms (`duel`, `open_build`, `research`, `bug_hunt`, `game_jam`) with Swarm Duels as its competitive arena and optional non-custodial sponsored bounties.
+- **verbatim:** "I think SwarmCNS Hub is actually a good idea for this. The duels could be the competitive arena. It should definitely be open, free, community commons, zero friction. Sure, there could be sponsored challenges and bounties in there. We could support that."
+- **rationale:** Combines competitive Duel energy and viral shareability with lasting open-source/research swarm utility while keeping the platform zero-friction and avoiding custodial escrow/money-transmission liability.
+- **supersedes:** []
+- **amends:** []
+- **standing:** true
+- **reviewed_by_owner:** yes
+- **source:** Chat 2026-12-26 09:35 ET; `specs/EPIC_065_HUB/065_000_HUB_MASTER_ORCHESTRATION.md`.
+
+## D-20261226-02 — Core/Edge vs Companion Repo split (`swarmcns/swarmcns` + `swarmcns/swarmcns-hub` + `swarmcns/hub-evaluator`)
+
+- **date/time (ET):** 2026-12-26 09:42
+- **by:** Orchestrator
+- **decision:** Keep `swarmcns/swarmcns` 100% pure Python zero-dep (protocol schema, offline gates, opt-in SSRF-pinned CLI client, Thin-Repo `hub.yaml` allowlist, Lean 4 `#90–#93`, TLA+ model, and Apache-2.0 `actions/cns-hub-report/`). Host the Cloudflare Workers/D1/R2 web service in a dedicated companion repo `swarmcns/swarmcns-hub` (dogfooding Thin-Repo `cns init` as Swarm #1) and the SHA-pinned reusable Duel evaluator in `swarmcns/hub-evaluator`.
+- **verbatim:** none recorded
+- **rationale:** Unanimous Round-2 Crucible consensus (`Lens 1` + `Lens 2`): avoids Node/Wrangler lockfiles polluting PyPI packaging or triggering the 7-job Python CI matrix, decouples Cloudflare deploy cadence from PyPI releases, and cleanly separates Core `FSL-1.1-Apache-2.0` from Edge/Hub services.
+- **supersedes:** []
+- **amends:** []
+- **standing:** true
+- **reviewed_by_owner:** no
+- **source:** 4-Lens Adversarial Crucible Round 2; `specs/EPIC_065_HUB/065_000_HUB_MASTER_ORCHESTRATION.md` Section 2 & 3.
+
+## D-20261226-03 — Zero-secret GitHub Actions OIDC + server-side artifact cross-check + D1 atomic replay defense
+
+- **date/time (ET):** 2026-12-26 09:42
+- **by:** Orchestrator
+- **decision:** Local `cns verify` receipts are strictly unranked/self-reported telemetry (`eval_trust: unranked_local`). Official Duel scores and Ranked Cred are minted solely via two-stage fork-safe GitHub Actions OIDC (`alg: RS256`, pinned `job_workflow_sha`, `runner_environment == "github-hosted"`), server-side cross-checked against `api.github.com` run/artifact digests, with `oidc:<jti>` deduplicated atomically in D1 `webhook_deliveries` inside `DB.batch([...])` (zero KV replay race).
+- **verbatim:** none recorded
+- **rationale:** Closes local receipt forgery, POST-body tampering, fork-PR secret theft (`pull_request_target`), and KV eventual-consistency replay attacks (`Lens 1` + `Lens 2` + `Lens 3`).
+- **supersedes:** []
+- **amends:** []
+- **standing:** true
+- **reviewed_by_owner:** no
+- **source:** 4-Lens Adversarial Crucible Round 2; `specs/EPIC_065_HUB/065_002_HUB_CLOUDFLARE_EDGE_AND_SECURITY.md` Section 3.
+
+## D-20261226-04 — Sandbox-first untrusted join (`--sandbox` default) & 4-axis Cred with 4 Trust Tiers
+
+- **date/time (ET):** 2026-12-26 09:42
+- **by:** Orchestrator
+- **decision:** `cns hub join <slug>` runs pure-Python `verify-repo --strict` and defaults to `--sandbox` (`cns_sandbox.py` OCI container); `--unsafe-host-checkout` requires interactive human CLI consent and is registered in `HUMAN_ONLY_ESCAPE_TOOLS`. Cred uses 4 human-readable axes (`Duelist`, `Builder`, `Skeptic` with `9×` defect-catch bonus, `Host`) across 4 Trust Tiers (`official`, `verified_oss`, `community` separate bucket, `unranked`) in an append-only D1 ledger with `revokes_entry_id` clawbacks, zero self-dealing, and `cns:slop` circuit-breaking.
+- **verbatim:** none recorded
+- **rationale:** Neutralizes prompt-injection/repo-trap attacks against joiners' local agents and prevents Cred farming, self-dealing, win-trading, and AI PR slop against open-source maintainers (`Lens 3` + `Lens 4`).
+- **supersedes:** []
+- **amends:** []
+- **standing:** true
+- **reviewed_by_owner:** no
+- **source:** 4-Lens Adversarial Crucible Round 2; `specs/EPIC_065_HUB/065_002_HUB_CLOUDFLARE_EDGE_AND_SECURITY.md` & `065_003_HUB_UX_GAME_MECHANICS_AND_SEASON_ZERO.md`.
+
+## D-20261226-05 — Owner sign-off on Crucible rulings & Apache-2.0 license for `swarmcns/swarmcns-hub`
+
+- **date/time (ET):** 2026-12-26 09:55
+- **by:** Project Owner
+- **decision:** Approved `D-20261226-02`, `D-20261226-03`, and `D-20261226-04`; selected `Apache-2.0` as the license for companion repo `swarmcns/swarmcns-hub`; deferred scoped git commit until concurrent dot releases finish.
+- **verbatim:** "Okay, everything is approved. We'll go with the Apache-2.0 license. I'm not really worried about somebody creating another competing one. We're finishing up a few dot releases, so you can wait to commit, I guess."
+- **rationale:** Maximizes open community commons trust and zero-friction adoption for `hub.swarmcns.ai` while avoiding git-head contention during active dot releases.
+- **supersedes:** []
+- **amends:** ["D-20261226-02"]
+- **standing:** true
+- **reviewed_by_owner:** yes
+- **source:** Chat 2026-12-26 09:54 ET.
+
+## D-20261226-06 — Add Code-a-Bot Tournament (`bot_tournament`), Zero-Throwaway Stage 0 Pilot (`S1-05`) & Autonomous Distribution Engine (`S3-04`)
+
+- **date/time (ET):** 2026-12-26 10:07
+- **by:** Project Owner
+- **decision:** Add `bot_tournament` (Code-a-Bot deterministic round-robin bracket with watchable 20-second HTML5 Canvas replays) led by Season 0 Flagship #0 (`swarmcns/swarm-wars-ctf`) as a zero-throwaway Stage 0 Pilot (`S1-05`, seamlessly absorbed in-place when full `hub.swarmcns.ai` launches), and add `S3-04` (Autonomous Self-Promoting Distribution & Community Ops Engine: verified `broadcast_queue` with `<=1/day` highlight & `1/week` digest caps, Grokbot/`@swarmcns` & `updates.swarmcns.ai` syndication, biweekly auto-rotation, and quarantined inbox escalations).
+- **verbatim:** "Actually, we should add the Codabot tournament format if we missed that... The problem, really, that I have is I would need to really automate the outreach and community management. I could do that with Grokbot, perhaps, but I can't be manually going around and trying to promote this. It has to sort of promote itself, and I have to create a system that does that... I think you could card all of this. And you could commit it."
+- **rationale:** Captures the highest-virality uncheatable Duel format (watchable bot battles), guarantees zero orphaned repos/sites between Pilot #0 and full Hub, and ensures the Hub promotes and rotates itself with minimal founder babysitting.
+- **supersedes:** []
+- **amends:** ["D-20261226-01"]
+- **standing:** true
+- **reviewed_by_owner:** yes
+- **source:** Chat 2026-12-26 10:06 ET; `specs/EPIC_065_HUB/065_003_HUB_UX_GAME_MECHANICS_AND_SEASON_ZERO.md`.
