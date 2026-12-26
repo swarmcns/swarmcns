@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 import shutil
 import subprocess
@@ -635,8 +636,21 @@ def test_lean_proof_audit_matrix_theorems_and_live_python_parity() -> None:
 
     # Verify import boundary: framework/ must never import modules/lean
     for py_path in FRAMEWORK_DIR.glob("*.py"):
-        src = py_path.read_text(encoding="utf-8")
-        assert "lean_audit" not in src and "lean_dag" not in src, f"Illegal modules/lean reference in {py_path}"
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name not in ("lean_audit", "lean_dag") and not alias.name.startswith(
+                        ("lean_audit.", "lean_dag.", "modules.lean")
+                    ), f"Illegal modules/lean import {alias.name!r} in {py_path}"
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                mod = node.module
+                imp_names = {a.name for a in node.names}
+                assert (
+                    mod not in ("lean_audit", "lean_dag")
+                    and not mod.startswith(("lean_audit.", "lean_dag.", "modules.lean"))
+                    and not (mod == "modules" and "lean" in imp_names)
+                ), f"Illegal modules/lean import from {mod!r} in {py_path}"
 
 
 def test_orchestrator_authority_matrix_theorems_and_live_python_parity() -> None:
@@ -849,8 +863,8 @@ def test_cloud_worker_token_and_dispatch_gate_matrices_parity() -> None:
 def test_visibility_exception_gate_matrix_theorems_and_live_python_parity() -> None:
     root_lean = (LEAN_DIR / "CnsFormal.lean").read_text(encoding="utf-8")
     all_mods = sorted((LEAN_DIR / "CnsFormal").glob("*.lean"))
-    assert len(all_mods) == 89
-    assert len(exporter.generate_lean_files()) == 89
+    assert len(all_mods) == 95
+    assert len(exporter.generate_lean_files()) == 95
     assert re.search(r"^import\s+CnsFormal\.HebbianSignalGateMatrix\s*$", root_lean, flags=re.MULTILINE)
     assert re.search(r"^import\s+CnsFormal\.VisibilityExceptionGateMatrix\s*$", root_lean, flags=re.MULTILINE)
     assert re.search(r"^import\s+CnsFormal\.SpiPluginMonotonicGateMatrix\s*$", root_lean, flags=re.MULTILINE)

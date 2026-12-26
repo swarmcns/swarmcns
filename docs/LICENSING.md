@@ -34,7 +34,7 @@ SwarmCNS splits licensing cleanly so that repository-touching CI templates, Acti
 | Component | Scope in Repository | License | Notes |
 | :--- | :--- | :--- | :--- |
 | **SwarmCNS Core** | `framework/`, `modules/`, `swarmcns_pkg/`, CLI (`cns` / `scns` / `swarmcns` / `cns-mcp`), `instructions/`, `docs/` | **`FSL-1.1-Apache-2.0`** (`FSL-1.1-ALv2`) | Free for all non-competing use; each release auto-converts to `Apache-2.0` after **2 years** ([LICENSE](../LICENSE)). |
-| **SwarmCNS Edge** | `actions/cns-proof-check/`, `plugins/`, `examples/ci/` | **`Apache-2.0`** | Permissive OSI open-source license from day 1 so any open-source or proprietary repo can adopt CI Actions, IDE plugins, and workflow templates freely ([LICENSE-APACHE](../LICENSE-APACHE)). |
+| **SwarmCNS Edge** | `actions/cns-proof-check/`, `actions/cns-hub-report/`, `plugins/`, `examples/ci/` | **`Apache-2.0`** | Permissive OSI open-source license from day 1 so any open-source or proprietary repo can adopt CI Actions, IDE plugins, and workflow templates freely ([LICENSE-APACHE](../LICENSE-APACHE)). |
 | **Historical Releases (`<= v1.10.x`)** | Legacy releases `<= v1.10.x` published under the legacy name (`novaspivack/eos`) | **`AGPL-3.0-only`** | Historical releases `<= v1.10.x` remain irrevocably licensed under `AGPL-3.0-only`. |
 
 [↑ Back to Top](#table-of-contents)
@@ -50,7 +50,7 @@ Under `FSL-1.1-Apache-2.0` and `Apache-2.0`, you can freely do all of the follow
 - **Internal modifications and custom workflows:** Fork, patch, and customize SwarmCNS Core internally — including writing internal modules, blueprints, mandates, and MCP integrations — for your own teams.
 - **Build and sell your own non-competing products:** Use SwarmCNS internally as your engineering and coordination control plane to build, test, and ship your own commercial software, AI applications, or services that do not compete with SwarmCNS.
 - **Professional services for licensed users:** Provide consulting, integration, or setup services to a client who uses SwarmCNS internally in compliance with the license.
-- **Use Edge plugins, Actions, and CI templates anywhere:** Drop `actions/cns-proof-check/`, `plugins/`, and `examples/ci/` into any public or private repository under **`Apache-2.0`**.
+- **Use Edge plugins, Actions, and CI templates anywhere:** Drop `actions/cns-proof-check/`, `actions/cns-hub-report/`, `plugins/`, and `examples/ci/` into any public or private repository under **`Apache-2.0`**.
 
 [↑ Back to Top](#table-of-contents)
 

@@ -7,7 +7,7 @@ Step-by-step, copy-pasteable operational playbooks for **SwarmCNS** — **the ag
 ## Table of Contents
 
 1. [7 Copy-Ready Quick-Start Runbooks](#7-copy-ready-quick-start-runbooks)
-2. [All 50 Handbooks by Domain](#all-50-handbooks-by-domain)
+2. [All 51 Handbooks by Domain](#all-51-handbooks-by-domain)
 3. [Quick Reference Map](#quick-reference-map)
 
 ---
@@ -153,7 +153,7 @@ python3 framework/epic.py sim-lab --json
 
 ---
 
-## All 50 Handbooks by Domain
+## All 51 Handbooks by Domain
 
 ### Metaswarms, Multi-User Admin & Chief of Staff
 
@@ -228,6 +228,7 @@ python3 framework/epic.py sim-lab --json
 48. **[Storage-Agnostic Substrate SPI Handbook](STORAGE_SUBSTRATE_SPI_HANDBOOK.md)** — Keep zero-overhead plain Git (`git_plain`) by default, or connect mounted external Git repos (`companion_git`), local SQLite (`sqlite_local`), and trusted `swarmcns.plugins` storage backends across every coordination workflow — with strict per-scope visibility isolation across CLI, Dashboard, recall shards, validation, and MCP, plus `cns resolve` freshness verification.
 49. **[Thin-Repo Default, Auto `refs/cns/*` Sync & Consent-First `cns join` Handbook](THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md)** — Initialize repos with a clean `<80`-line declarative footprint (zero vendored Python, Apache-2.0 / user-owned, full capability parity across all 8 modules), automatically coordinate locks and fenced messages over hidden `refs/cns/*` refs with cross-card `owns_paths` collision refusal and fork read-only fallback, join safely with zero-diff `cns join`, guard version skew via `min_cns_version`, and keep `--vendor` available for air-gapped environments.
 50. **[Worktree Race Mode, Merge Safety & Herdr Ecosystem Handbook](WORKTREE_RACE_AND_HERDR_HANDBOOK.md)** — Run best-of-N parallel candidate worktrees from an immutable `fork_sha` with disjoint localhost port allocation, OS read-only verifier mode, pre-discard `refs/cns-backups/*` safety snapshots, deterministic ranking and atomic CAS landing, `outside_conflict` merge-resolution auditing (`git merge-tree --write-tree`), thin `Apache-2.0` Herdr plugin actions, and `PRIV-06`-safe `herdr-dagr` JSON exports.
+51. **[SwarmCNS Hub & Swarm Duels Handbook](SWARMCNS_HUB_AND_DUELS_HANDBOOK.md)** — Connect public Thin-Repo swarms to SwarmCNS Hub (`cns hub`), race against baseline Par Bots in Swarm Duels, join external repositories safely inside `--sandbox`, wire the `Apache-2.0` fork-safe two-stage OIDC CI reporter (`actions/cns-hub-report/`), embed the compact `<cns-progress-map mode="micro">` bar, and understand four-axis Cred and non-custodial bounties.
 
 [↑ Back to Top](#table-of-contents)
 
@@ -286,6 +287,7 @@ python3 framework/epic.py sim-lab --json
 | Opt into `$0` Upstream Drift Radar (`cns upstream`), graduated Draft PR maintenance, or weekly Live-SDK Canary CI | [UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md](UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md) |
 | Mount companion Git repos, use zero-dependency `sqlite_local`, build `swarmcns.plugins` storage backends, resolve `source_id` stamps, or enforce multi-scope recall/validation isolation | [STORAGE_SUBSTRATE_SPI_HANDBOOK.md](STORAGE_SUBSTRATE_SPI_HANDBOOK.md) |
 | Initialize a Thin Repo (`<80` lines, zero vendored Python), auto-sync `refs/cns/*` locks across machines, degrade gracefully on read-only forks, or run zero-diff `cns join` | [THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md](THIN_REPO_AND_SWARM_JOIN_HANDBOOK.md) |
+| Publish or join public SwarmCNS Hub swarms, run Swarm Duels, wire fork-safe OIDC CI attestations, or embed `<cns-progress-map mode="micro">` | [SWARMCNS_HUB_AND_DUELS_HANDBOOK.md](SWARMCNS_HUB_AND_DUELS_HANDBOOK.md) |
 
 ---
 

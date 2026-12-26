@@ -129,6 +129,7 @@ CORE_REQUIRED_EOS_FILES: tuple[str, ...] = (
     "cns_merge_audit.py",
     "cns_dagr_export.py",
     "cns_hub.py",
+    "cns_hub_client.py",
     "_atomic.py",
 )
 

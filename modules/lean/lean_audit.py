@@ -49,15 +49,54 @@ _SOUNDNESS_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     ("custom_axiom", "Declares custom `axiom`", re.compile(r"(?<![A-Za-z0-9_'.])axiom(?![A-Za-z0-9_'])")),
     ("native_decide", "Uses unverified `native_decide` compiler shortcut", re.compile(r"(?<![A-Za-z0-9_'])native_decide(?![A-Za-z0-9_'])")),
     ("unsafe", "Uses `unsafe` escape hatch", re.compile(r"(?<![A-Za-z0-9_'])unsafe(?![A-Za-z0-9_'])")),
-    ("implemented_by", "Uses `@[implemented_by]` runtime override", re.compile(r"@\[[^\]]*\bimplemented_by\b")),
-    ("extern", "Uses `@[extern]` FFI escape", re.compile(r"@\[[^\]]*\bextern\b")),
-    ("csimp", "Uses `@[csimp]` compiler-only lemma substitution", re.compile(r"@\[[^\]]*\bcsimp\b")),
+    ("implemented_by", "Uses `@[implemented_by]` runtime override", re.compile(r"(?:@\[|attribute\s+\[)[^\]]*\bimplemented_by\b")),
+    ("extern", "Uses `@[extern]` FFI escape", re.compile(r"(?:@\[|attribute\s+\[)[^\]]*\bextern\b")),
+    ("csimp", "Uses `@[csimp]` compiler-only lemma substitution", re.compile(r"(?:@\[|attribute\s+\[)[^\]]*\bcsimp\b")),
     ("partial_def", "Uses `partial` in proof-relevant declaration", re.compile(r"(?<![A-Za-z0-9_'])partial\s+(?:def|abbrev|instance|theorem|lemma|opaque)\b")),
     (
         "ofReduceBool",
         "References `Lean.ofReduceBool` / `trustCompiler` native reduction axiom",
         re.compile(r"(?<![A-Za-z0-9_'])(?:Lean\.)?(?:ofReduceBool|reduceBool|trustCompiler)(?![A-Za-z0-9_'])"),
     ),
+    ("run_cmd", "Uses compile-time `run_cmd` execution", re.compile(r"(?<![A-Za-z0-9_'])run_cmd(?![A-Za-z0-9_'])")),
+    ("hash_eval", "Uses `#eval` compile-time evaluation", re.compile(r"(?<![A-Za-z0-9_'])#eval(?![A-Za-z0-9_'])")),
+    (
+        "initialize",
+        "Uses `initialize` / `builtin_initialize` side-effect block",
+        re.compile(r"(?<![A-Za-z0-9_'])(?:builtin_)?initialize(?![A-Za-z0-9_'])"),
+    ),
+    ("init_attr", "Uses `@[init]` startup hook attribute", re.compile(r"(?:@\[|attribute\s+\[)[^\]]*\binit\b")),
+    (
+        "skip_kernel_tc",
+        "Disables kernel type-checking via `debug.skipKernelTC`",
+        re.compile(r"(?<![A-Za-z0-9_'])debug\.skipKernelTC(?![A-Za-z0-9_'])"),
+    ),
+    ("io_process", "Accesses `IO.Process` subprocess API", re.compile(r"(?<![A-Za-z0-9_'])IO\.Process(?![A-Za-z0-9_'])")),
+    ("io_fs", "Accesses `IO.FS` filesystem API", re.compile(r"(?<![A-Za-z0-9_'])IO\.FS(?![A-Za-z0-9_'])")),
+    (
+        "max_heartbeats_zero",
+        "Disables heartbeat limit via `maxHeartbeats 0`",
+        re.compile(r"(?<![A-Za-z0-9_'])maxHeartbeats\s+0(?![0-9])"),
+    ),
+)
+
+_METAPROG_BYPASS_RULES: frozenset[str] = frozenset(
+    {
+        "untrusted_elab_macro",
+        "unsafe",
+        "implemented_by",
+        "extern",
+        "csimp",
+        "partial_def",
+        "run_cmd",
+        "hash_eval",
+        "initialize",
+        "init_attr",
+        "skip_kernel_tc",
+        "io_process",
+        "io_fs",
+        "max_heartbeats_zero",
+    }
 )
 
 _UNTRUSTED_MACRO_RE = re.compile(r"(?<![A-Za-z0-9_'])(?:elab|elab_rules|macro|macro_rules)(?![A-Za-z0-9_'])")
@@ -299,12 +338,13 @@ def scan_lean_soundness(
     file_info: lean_dag.LeanFileInfo,
     *,
     allow_tactic_dirs: tuple[str, ...] | list[str] | None = None,
+    strict_metaprog: bool = False,
 ) -> list[dict[str, Any]]:
     """Run comment- and string-stripped static soundness/cheat checks on a parsed ``LeanFileInfo``."""
     findings: list[dict[str, Any]] = []
     lines = file_info.stripped_text.split("\n")
     allow_dirs = tuple(allow_tactic_dirs) if allow_tactic_dirs is not None else DEFAULT_ALLOW_TACTIC_DIRS
-    allow_tactics = _is_allowlisted_tactic_path(file_info.path, allow_dirs)
+    allow_tactics = (not strict_metaprog) and _is_allowlisted_tactic_path(file_info.path, allow_dirs)
 
     def _enclosing_decl(lineno: int) -> str | None:
         for d in file_info.decls:
@@ -778,7 +818,7 @@ def _classify_soundness_findings(
     else:
         axiom_class = "standard_only"
 
-    if rules & {"untrusted_elab_macro", "unsafe", "implemented_by", "extern", "csimp", "partial_def"}:
+    if rules & _METAPROG_BYPASS_RULES:
         metaprog_flag = "untrusted_macro"
     elif has_allowlisted_tactic:
         metaprog_flag = "allowlisted_tactic"
@@ -796,6 +836,7 @@ def audit_lean_file(
     locked: bool = False,
     protected_spec_touched: bool | None = None,
     sandboxed: bool | None = None,
+    strict_metaprog: bool = False,
 ) -> dict[str, Any]:
     """Audit a single ``.lean`` file for soundness cheats, vacuity, and unused premises."""
     fp = Path(path).expanduser().resolve()
@@ -804,9 +845,13 @@ def audit_lean_file(
         rel = fp.relative_to(root).as_posix()
     except ValueError:
         rel = fp.name
-    raw = fp.read_text(encoding="utf-8", errors="replace")
+    raw = _read_file_text(fp)
     finfo = lean_dag.parse_lean_source(raw, file_path=rel, module_name=fp.stem, locked=locked)
-    soundness = scan_lean_soundness(finfo, allow_tactic_dirs=allow_tactic_dirs)
+    soundness = scan_lean_soundness(
+        finfo,
+        allow_tactic_dirs=allow_tactic_dirs,
+        strict_metaprog=strict_metaprog,
+    )
     vac_res = scan_vacuity(finfo, stmt_signatures=stmt_signatures)
     vacuity_errors = [v for v in vac_res["vacuity"] if v.get("severity") == "error"]
     allow_dirs = tuple(allow_tactic_dirs) if allow_tactic_dirs is not None else DEFAULT_ALLOW_TACTIC_DIRS
@@ -957,7 +1002,7 @@ def _parse_decisions_sections(dec_path: Path) -> dict[str, str]:
         return {}
     sections: dict[str, list[str]] = {}
     cur_id: str | None = None
-    for line in dec_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in _read_file_text(dec_path).splitlines():
         m = _DECISION_HEADING_RE.match(line.strip())
         if m:
             cur_id = m.group(1).strip()
@@ -970,7 +1015,7 @@ def _parse_decisions_sections(dec_path: Path) -> dict[str, str]:
 def _parse_card_front_matter_lists(card_path: Path) -> tuple[str, list[str], list[str], str]:
     """Extract (status, decisions, owns_paths, lean_file) from card YAML front matter without external deps."""
     try:
-        raw = card_path.read_text(encoding="utf-8", errors="replace")
+        raw = _read_file_text(card_path)
     except OSError:
         return ("", [], [], "")
     lines = raw.splitlines()
@@ -1055,6 +1100,316 @@ def _authorized_locked_lean_paths(
     return authorized
 
 
+def _read_file_bytes(path: Path) -> bytes:
+    with path.open("rb") as fh:
+        return fh.read()
+
+
+def _read_file_text(path: Path, *, errors: str = "replace") -> str:
+    return _read_file_bytes(path).decode("utf-8", errors=errors)
+
+
+def _sha256_file_hex(path: Path) -> str:
+    import hashlib
+
+    return hashlib.sha256(_read_file_bytes(path)).hexdigest()
+
+
+def verify_lean_harness(
+    harness_path: Path | str,
+    *,
+    repo_root: Path | str | None = None,
+    locked_statement_path: Path | str | None = None,
+    expected_statement_sha256: str | None = None,
+    submission_path: Path | str | None = None,
+    witness_path: Path | str | None = None,
+    expected_statement_ref: str = "ChallengeStatement.target_prop",
+    expected_submission_ref: str = "Submission.target_proof",
+    require_non_vacuity: bool = True,
+    run_lake: bool = False,
+    require_lake: bool = False,
+    timeout: int = 30,
+) -> dict[str, Any]:
+    """Verify an external ``VerifyHarness.lean`` definitional-equality proof harness.
+
+    Enforces strict metaprogramming bans across the harness and any supplied locked
+    statement, submission, or non-vacuity witness files, confirms definitional-equality
+    binding of ``expected_statement_ref := @expected_submission_ref``, verifies optional
+    locked statement SHA-256 pinning and non-vacuity witness linkage, and optionally runs
+    ``lake env lean`` (+ ``lean4checker --fresh`` when available) after Lakefile RCE checks.
+    """
+    h_path = Path(harness_path).expanduser().resolve()
+    root = Path(repo_root).expanduser().resolve() if repo_root is not None else h_path.parent
+    findings: list[dict[str, Any]] = []
+
+    if not h_path.is_file():
+        return {
+            "ok": False,
+            "harness": str(h_path),
+            "defeq_ok": False,
+            "non_vacuity_ok": False,
+            "statement_sha256_ok": False,
+            "metaprog_clean": False,
+            "lake_checked": False,
+            "lake_available": bool(shutil.which("lake")),
+            "findings": [
+                {
+                    "file": str(h_path),
+                    "rule": "missing_verify_harness",
+                    "severity": "error",
+                    "message": f"VerifyHarness file not found: {h_path}",
+                }
+            ],
+        }
+
+    targets: list[tuple[str, Path, bool]] = [("harness", h_path, True)]
+    stmt_sha_actual: str | None = None
+    stmt_sha_ok = True
+    if locked_statement_path is not None:
+        sp = Path(locked_statement_path).expanduser().resolve()
+        if not sp.is_file():
+            stmt_sha_ok = False
+            findings.append(
+                {
+                    "file": str(sp),
+                    "rule": "missing_locked_statement",
+                    "severity": "error",
+                    "message": f"Locked statement file not found: {sp}",
+                }
+            )
+        else:
+            targets.append(("statement", sp, True))
+            stmt_sha_actual = _sha256_file_hex(sp)
+            if expected_statement_sha256:
+                exp = expected_statement_sha256.strip().lower()
+                if stmt_sha_actual.lower() != exp:
+                    stmt_sha_ok = False
+                    findings.append(
+                        {
+                            "file": sp.name,
+                            "rule": "statement_sha256_mismatch",
+                            "severity": "error",
+                            "message": f"{sp.name}: SHA-256 mismatch (got {stmt_sha_actual}, expected {exp})",
+                        }
+                    )
+    elif expected_statement_sha256:
+        stmt_sha_ok = False
+        findings.append(
+            {
+                "file": "",
+                "rule": "missing_locked_statement",
+                "severity": "error",
+                "message": "expected_statement_sha256 provided without locked_statement_path",
+            }
+        )
+
+    if submission_path is not None:
+        sub_p = Path(submission_path).expanduser().resolve()
+        if not sub_p.is_file():
+            findings.append(
+                {
+                    "file": str(sub_p),
+                    "rule": "missing_submission",
+                    "severity": "error",
+                    "message": f"Submission file not found: {sub_p}",
+                }
+            )
+        else:
+            targets.append(("submission", sub_p, False))
+
+    if witness_path is not None:
+        wit_p = Path(witness_path).expanduser().resolve()
+        if not wit_p.is_file():
+            findings.append(
+                {
+                    "file": str(wit_p),
+                    "rule": "missing_non_vacuity_witness",
+                    "severity": "error",
+                    "message": f"Non-vacuity witness file not found: {wit_p}",
+                }
+            )
+        else:
+            targets.append(("witness", wit_p, True))
+
+    metaprog_clean = True
+    for role, fp, is_locked in targets:
+        try:
+            rel = fp.relative_to(root).as_posix()
+        except ValueError:
+            rel = fp.name
+        raw = _read_file_text(fp)
+        finfo = lean_dag.parse_lean_source(raw, file_path=rel, module_name=fp.stem, locked=is_locked)
+        s_hits = scan_lean_soundness(finfo, strict_metaprog=True)
+        if s_hits:
+            metaprog_clean = False
+            for hit in s_hits:
+                tagged = dict(hit)
+                tagged["role"] = role
+                findings.append(tagged)
+
+    h_raw = _read_file_text(h_path)
+    h_info = lean_dag.parse_lean_source(h_raw, file_path=h_path.name, module_name=h_path.stem, locked=True)
+    h_stripped = h_info.stripped_text
+
+    # Check definitional-equality theorem binding: theorem <name> : <Statement> := @<Submission>
+    defeq_re = re.compile(
+        r"\btheorem\s+[A-Za-z0-9_']+\s*:\s*"
+        + re.escape(expected_statement_ref)
+        + r"\s*:=\s*@?"
+        + re.escape(expected_submission_ref)
+        + r"(?![A-Za-z0-9_'.])",
+        re.DOTALL,
+    )
+    defeq_ok = bool(defeq_re.search(h_stripped))
+    if not defeq_ok:
+        findings.append(
+            {
+                "file": h_path.name,
+                "rule": "harness_defeq_binding_missing",
+                "severity": "error",
+                "message": (
+                    f"{h_path.name}: missing definitional-equality theorem binding "
+                    f"`: {expected_statement_ref} := @{expected_submission_ref}`"
+                ),
+            }
+        )
+
+    non_vacuity_ok = True
+    if require_non_vacuity:
+        wit_re = re.compile(
+            r"\btheorem\s+[A-Za-z0-9_']+\s*:\s*(?:∃|Exists)\b[^:=]+:=\s*(?:@?[A-Za-z0-9_'.]*[Ww]itness\b|⟨)",
+            re.DOTALL,
+        )
+        has_witness_ref = bool(wit_re.search(h_stripped)) or "NonVacuityWitness.witness" in h_stripped
+        if not has_witness_ref:
+            non_vacuity_ok = False
+            findings.append(
+                {
+                    "file": h_path.name,
+                    "rule": "non_vacuity_witness_unlinked",
+                    "severity": "error",
+                    "message": (
+                        f"{h_path.name}: non-vacuity witness theorem (e.g. `NonVacuityWitness.witness`) is missing"
+                    ),
+                }
+            )
+
+    lake_bin = shutil.which("lake")
+    lean4checker_bin = shutil.which("lean4checker")
+    lake_checked = False
+    lake_ok = True
+    lake_output = ""
+    lean4checker_ok: bool | None = None
+
+    if run_lake:
+        lake_critical: list[str] = []
+        lake_warnings: list[str] = []
+        cns_trust._scan_lean_traps(root, lake_critical, lake_warnings)
+        if lake_critical:
+            lake_ok = False
+            findings.append(
+                {
+                    "file": str(root),
+                    "rule": "lakefile_rce_trap",
+                    "severity": "error",
+                    "message": f"Refused to invoke lake due to Lakefile trap(s): {'; '.join(lake_critical)}",
+                }
+            )
+        elif not lake_bin:
+            if require_lake:
+                lake_ok = False
+                findings.append(
+                    {
+                        "file": h_path.name,
+                        "rule": "lake_unavailable",
+                        "severity": "error",
+                        "message": "lake binary required for VerifyHarness verification but not found in PATH",
+                    }
+                )
+        else:
+            lake_checked = True
+            try:
+                proc = subprocess.run(
+                    [lake_bin, "env", "lean", str(h_path)],
+                    cwd=str(root),
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                )
+                lake_output = "\n".join(p for p in (proc.stdout, proc.stderr) if p).strip()
+                if proc.returncode != 0:
+                    lake_ok = False
+                    findings.append(
+                        {
+                            "file": h_path.name,
+                            "rule": "lake_harness_failed",
+                            "severity": "error",
+                            "message": f"lake env lean failed (rc={proc.returncode}): {lake_output[:400]}",
+                        }
+                    )
+            except (OSError, subprocess.SubprocessError) as exc:
+                lake_ok = False
+                findings.append(
+                    {
+                        "file": h_path.name,
+                        "rule": "lake_harness_error",
+                        "severity": "error",
+                        "message": f"lake env lean invocation failed: {exc}",
+                    }
+                )
+            if lake_ok and lean4checker_bin:
+                try:
+                    c_proc = subprocess.run(
+                        [lean4checker_bin, "--fresh", h_path.stem],
+                        cwd=str(root),
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout,
+                        check=False,
+                    )
+                    lean4checker_ok = c_proc.returncode == 0
+                    if not lean4checker_ok:
+                        lake_ok = False
+                        c_out = "\n".join(p for p in (c_proc.stdout, c_proc.stderr) if p).strip()
+                        findings.append(
+                            {
+                                "file": h_path.name,
+                                "rule": "lean4checker_failed",
+                                "severity": "error",
+                                "message": f"lean4checker --fresh failed (rc={c_proc.returncode}): {c_out[:400]}",
+                            }
+                        )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    lean4checker_ok = False
+                    lake_ok = False
+                    findings.append(
+                        {
+                            "file": h_path.name,
+                            "rule": "lean4checker_error",
+                            "severity": "error",
+                            "message": f"lean4checker invocation failed: {exc}",
+                        }
+                    )
+
+    has_errors = any(f.get("severity") == "error" for f in findings)
+    return {
+        "ok": (not has_errors) and defeq_ok and non_vacuity_ok and stmt_sha_ok and metaprog_clean and lake_ok,
+        "harness": h_path.name,
+        "defeq_ok": defeq_ok,
+        "non_vacuity_ok": non_vacuity_ok,
+        "statement_sha256": stmt_sha_actual,
+        "statement_sha256_ok": stmt_sha_ok,
+        "metaprog_clean": metaprog_clean,
+        "lake_available": bool(lake_bin),
+        "lake_checked": lake_checked,
+        "lake_ok": lake_ok,
+        "lake_output": lake_output,
+        "lean4checker_ok": lean4checker_ok,
+        "findings": findings,
+    }
+
+
 def audit_lean_project(
     repo_root: Path | str,
     *,
@@ -1063,6 +1418,7 @@ def audit_lean_project(
     allow_tactic_dirs: tuple[str, ...] | list[str] | None = None,
     run_lake: bool = False,
     epic: Any | None = None,
+    verify_harness: Path | str | None = None,
 ) -> dict[str, Any]:
     """Run full soundness, vacuity, unused-premise, load-bearing reachability, and optional lake axiom audit."""
     root = Path(repo_root).expanduser().resolve()
@@ -1101,6 +1457,10 @@ def audit_lean_project(
     lake_report: dict[str, Any] = {"available": False, "checked": False, "ok": True, "goals": {}}
     if run_lake and resolved_goals:
         lake_report = check_axioms_with_lake(root, resolved_goals, lean_root=dag.lean_root)
+
+    harness_report: dict[str, Any] | None = None
+    if verify_harness is not None:
+        harness_report = verify_lean_harness(verify_harness, repo_root=root, run_lake=run_lake)
 
     vacuity_errors = [v for v in vacuity_findings if v.get("severity") == "error"]
     total_sorry = sum(f.sorry_count for f in dag.files.values())
@@ -1145,6 +1505,7 @@ def audit_lean_project(
         and not soundness_findings
         and not vacuity_errors
         and bool(lake_report.get("ok", True))
+        and (harness_report is None or bool(harness_report.get("ok", False)))
     )
 
     return {
@@ -1168,6 +1529,7 @@ def audit_lean_project(
         "load_bearing_decls": load_bearing_decls,
         "dead_branch_decls": dead_branch_decls,
         "lake_axioms": lake_report,
+        "verify_harness": harness_report,
         "audit_gate_decision": gate_decision,
     }
 
@@ -1249,7 +1611,7 @@ def prune_dead_branches(
                             changed = True
                         if changed:
                             updates["updated"] = epic_mod.today_et()
-                            text = c_path.read_text(encoding="utf-8")
+                            text = _read_file_text(c_path, errors="strict")
                             _fm, _b, fm_lines = epic_mod.split_front_matter(text)
                             lines = text.split("\n")
                             epic_mod.set_front_matter(lines, fm_lines, updates, cid)
@@ -1274,7 +1636,7 @@ def prune_dead_branches(
                             changed = True
                         if changed:
                             updates["updated"] = epic_mod.today_et()
-                            text = c_path.read_text(encoding="utf-8")
+                            text = _read_file_text(c_path, errors="strict")
                             _fm, _b, fm_lines = epic_mod.split_front_matter(text)
                             lines = text.split("\n")
                             epic_mod.set_front_matter(lines, fm_lines, updates, cid)
@@ -1369,4 +1731,5 @@ __all__ = [
     "prune_dead_branches",
     "scan_lean_soundness",
     "scan_vacuity",
+    "verify_lean_harness",
 ]

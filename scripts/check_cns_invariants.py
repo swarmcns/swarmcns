@@ -4256,6 +4256,7 @@ _V190_SANCTIONED_NETWORK_FILES: frozenset[str] = frozenset({
     "framework/cns_finops_parsers.py",
     "framework/cns_chat_store.py",
     "framework/cns_llm_router.py",
+    "framework/cns_hub_client.py",
     "framework/epic.py",
 })
 _V190_HOSTNAME_ONLY_SOCKET_FILES: frozenset[str] = frozenset({
@@ -6843,6 +6844,261 @@ def check_v280_security_consent_and_formal_ratchets(
                 errors.append(f"v2.8.0 Lean file violation: missing formal/lean/CnsFormal/{req_mod}.lean")
 
 
+_V2100_HUB_ESCAPE_TOOLS: tuple[str, ...] = (
+    "cns_unsafe_host_checkout",
+    "unsafe_host_checkout",
+    "unsafe-host-checkout",
+    "cns_hub_unsafe_host_checkout",
+    "hub_unsafe_host_checkout",
+    "hub-unsafe-host-checkout",
+    "--unsafe-host-checkout",
+)
+_V2100_REQUIRED_HUB_LEAN_MODULES: tuple[str, ...] = (
+    "HubManifestPolicyGateMatrix",
+    "HubSubmissionExportGateMatrix",
+    "HubDuelEligibilityGateMatrix",
+    "HubJoinSandboxGateMatrix",
+    "HubOracleCredibilityGateMatrix",
+    "HubAutoMergeGateMatrix",
+)
+_V2100_SHA_PIN_RE = re.compile(r"@[0-9a-f]{40}(?:\s|$|#)")
+_V2100_USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*['\"]?([^'\"\s#]+)['\"]?")
+_V2100_TIMEOUT_RE = re.compile(r"^\s*timeout-minutes:\s*(\d+)\b")
+
+
+def check_v2100_hub_invariants(
+    errors: list[str],
+    *,
+    repo_root: pathlib.Path = REPO_ROOT,
+    ast_cache: dict[pathlib.Path, ast.Module] | None = None,
+) -> None:
+    """Enforce SwarmCNS Hub protocol, SSRF transport, CI supply-chain, escape-wall & Lean #90-#95 ratchets."""
+    # 1. Zero-network purity of framework/cns_hub.py
+    hub_path = repo_root / "framework" / "cns_hub.py"
+    if not hub_path.is_file():
+        errors.append("v2.10.0 Hub ratchet violation: missing framework/cns_hub.py")
+    else:
+        hub_tree = _parsed_ast(hub_path, ast_cache) if repo_root == REPO_ROOT else ast.parse(
+            hub_path.read_text(encoding="utf-8", errors="replace"), str(hub_path)
+        )
+        for node in ast.walk(hub_tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if _is_v190_banned_network_import(alias.name, None, allow_socket=False):
+                        errors.append(
+                            f"v2.10.0 Hub zero-network violation: framework/cns_hub.py:{node.lineno} imports {alias.name!r}"
+                        )
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                imp_names = [a.name for a in node.names]
+                if _is_v190_banned_network_import(node.module, imp_names, allow_socket=False):
+                    errors.append(
+                        f"v2.10.0 Hub zero-network violation: framework/cns_hub.py:{node.lineno} imports {node.module!r}"
+                    )
+
+    # 2. SSRF-pinned transport (zero bare urlopen) in framework/cns_hub_client.py
+    client_path = repo_root / "framework" / "cns_hub_client.py"
+    if not client_path.is_file():
+        errors.append("v2.10.0 Hub ratchet violation: missing framework/cns_hub_client.py")
+    else:
+        client_src = client_path.read_text(encoding="utf-8", errors="replace")
+        client_tree = _parsed_ast(client_path, ast_cache) if repo_root == REPO_ROOT else ast.parse(
+            client_src, str(client_path)
+        )
+        for node in ast.walk(client_tree):
+            if isinstance(node, ast.Call):
+                parts: list[str] = []
+                cur: ast.AST | None = node.func
+                while isinstance(cur, ast.Attribute):
+                    parts.append(cur.attr)
+                    cur = cur.value
+                if isinstance(cur, ast.Name):
+                    parts.append(cur.id)
+                dotted = ".".join(reversed(parts))
+                if dotted in ("urlopen", "urllib.request.urlopen"):
+                    errors.append(
+                        f"v2.10.0 Hub SSRF violation: framework/cns_hub_client.py:{node.lineno} calls bare {dotted}()"
+                    )
+                elif isinstance(node.func, ast.Attribute) and node.func.attr == "urlopen":
+                    errors.append(
+                        f"v2.10.0 Hub SSRF violation: framework/cns_hub_client.py:{node.lineno} calls bare .urlopen()"
+                    )
+        if "_PinnedSSRFHTTPSHandler" not in client_src:
+            errors.append(
+                "v2.10.0 Hub SSRF violation: framework/cns_hub_client.py must route HTTPS through _PinnedSSRFHTTPSHandler"
+            )
+        if "validate_webhook_url" not in client_src and "resolve_and_validate_webhook_url" not in client_src:
+            errors.append(
+                "v2.10.0 Hub SSRF violation: framework/cns_hub_client.py must validate URLs via cns_webhooks"
+            )
+
+    # 3. Thin-Repo hub.yaml allowlist & packaging/trust registration
+    trust_path = repo_root / "framework" / "cns_trust.py"
+    if trust_path.is_file():
+        trust_tree = _parsed_ast(trust_path, ast_cache) if repo_root == REPO_ROOT else ast.parse(
+            trust_path.read_text(encoding="utf-8", errors="replace"), str(trust_path)
+        )
+        preserved = _extract_top_level_str_set(trust_tree, "PRESERVED_UNHASHED_EOS_FILES") or set()
+        if "hub.yaml" not in preserved:
+            errors.append(
+                "v2.10.0 Hub allowlist violation: framework/cns_trust.py::PRESERVED_UNHASHED_EOS_FILES missing 'hub.yaml'"
+            )
+        core_req = _extract_top_level_str_set(trust_tree, "CORE_REQUIRED_EOS_FILES") or set()
+        missing_core = [m for m in ("cns_hub.py", "cns_hub_client.py") if m not in core_req]
+        if missing_core:
+            errors.append(
+                f"v2.10.0 Hub trust-sync violation: CORE_REQUIRED_EOS_FILES missing {missing_core}"
+            )
+
+    install_path = repo_root / "scripts" / "install.py"
+    if install_path.is_file():
+        inst_tree = _parsed_ast(install_path, ast_cache) if repo_root == REPO_ROOT else ast.parse(
+            install_path.read_text(encoding="utf-8", errors="replace"), str(install_path)
+        )
+        req_assets = _extract_top_level_str_set(inst_tree, "REQUIRED_PACKAGED_RUNTIME_ASSETS") or set()
+        missing_assets = [m for m in ("cns_hub.py", "cns_hub_client.py") if m not in req_assets]
+        if missing_assets:
+            errors.append(
+                f"v2.10.0 Hub packaging violation: scripts/install.py::REQUIRED_PACKAGED_RUNTIME_ASSETS missing {missing_assets}"
+            )
+
+    # 4. Dual HUMAN_ONLY_ESCAPE_TOOLS sync between cns_mcp.py and cns_extensions.py
+    mcp_path = repo_root / "framework" / "cns_mcp.py"
+    ext_path = repo_root / "framework" / "cns_extensions.py"
+    if mcp_path.is_file() and ext_path.is_file():
+        mcp_tree = _parsed_ast(mcp_path, ast_cache) if repo_root == REPO_ROOT else ast.parse(
+            mcp_path.read_text(encoding="utf-8", errors="replace"), str(mcp_path)
+        )
+        ext_tree = _parsed_ast(ext_path, ast_cache) if repo_root == REPO_ROOT else ast.parse(
+            ext_path.read_text(encoding="utf-8", errors="replace"), str(ext_path)
+        )
+        mcp_esc = _extract_top_level_str_set(mcp_tree, "HUMAN_ONLY_ESCAPE_TOOLS") or set()
+        ext_esc = _extract_top_level_str_set(ext_tree, "_FALLBACK_HUMAN_ONLY_ESCAPE_TOOLS") or set()
+        miss_mcp = [t for t in _V2100_HUB_ESCAPE_TOOLS if t not in mcp_esc]
+        miss_ext = [t for t in _V2100_HUB_ESCAPE_TOOLS if t not in ext_esc]
+        if miss_mcp:
+            errors.append(
+                f"v2.10.0 Hub escape-wall violation: cns_mcp.py::HUMAN_ONLY_ESCAPE_TOOLS missing {miss_mcp}"
+            )
+        if miss_ext:
+            errors.append(
+                f"v2.10.0 Hub escape-wall violation: cns_extensions.py::_FALLBACK_HUMAN_ONLY_ESCAPE_TOOLS missing {miss_ext}"
+            )
+
+    # 5. Apache-2.0 Edge Action & two-stage OIDC workflow supply-chain checks
+    action_dir = repo_root / "actions" / "cns-hub-report"
+    lic_path = action_dir / "LICENSE"
+    if not lic_path.is_file():
+        errors.append("v2.10.0 Hub license violation: missing actions/cns-hub-report/LICENSE")
+    else:
+        lic_txt = lic_path.read_text(encoding="utf-8", errors="replace")
+        if "Apache License" not in lic_txt or "Version 2.0" not in lic_txt:
+            errors.append("v2.10.0 Hub license violation: actions/cns-hub-report/LICENSE must be Apache-2.0")
+
+    report_py = action_dir / "report.py"
+    if not report_py.is_file():
+        errors.append("v2.10.0 Hub action violation: missing actions/cns-hub-report/report.py")
+    else:
+        rep_txt = report_py.read_text(encoding="utf-8", errors="replace")
+        if not (re.search(r'"sha"\s*:', rep_txt) and "merge_method" in rep_txt):
+            errors.append(
+                "v2.10.0 Hub CAS merge violation: actions/cns-hub-report/report.py must pin 'sha' in PR merge payload"
+            )
+
+    for wf_rel in ("actions/cns-hub-report/action.yml", "examples/ci/cns-hub-report.yml"):
+        wf_path = repo_root / wf_rel
+        if not wf_path.is_file():
+            errors.append(f"v2.10.0 Hub CI violation: missing {wf_rel}")
+            continue
+        wf_txt = wf_path.read_text(encoding="utf-8", errors="replace")
+        wf_lines = wf_txt.splitlines()
+        active_wf_lines = [ln for ln in wf_lines if not ln.strip().startswith("#")]
+        if any("pull_request_target" in ln for ln in active_wf_lines):
+            errors.append(f"v2.10.0 Hub CI violation: {wf_rel} must NEVER use pull_request_target")
+        for lineno, line in enumerate(wf_lines, start=1):
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                continue
+            m_use = _V2100_USES_RE.match(line)
+            if m_use:
+                ref = m_use.group(1)
+                if not ref.startswith("./") and not _V2100_SHA_PIN_RE.search(line):
+                    errors.append(
+                        f"v2.10.0 Hub CI supply-chain violation: {wf_rel}:{lineno} uses unpinned action {ref!r} (40-char SHA required)"
+                    )
+            m_to = _V2100_TIMEOUT_RE.match(line)
+            if m_to and int(m_to.group(1)) > 10:
+                errors.append(
+                    f"v2.10.0 Hub CI violation: {wf_rel}:{lineno} timeout-minutes={m_to.group(1)} exceeds ceiling 10"
+                )
+        if wf_rel.endswith("examples/ci/cns-hub-report.yml"):
+            if not any(re.match(r"^\s*retention-days:\s*1\b", ln) for ln in active_wf_lines):
+                errors.append(f"v2.10.0 Hub CI violation: {wf_rel} must set retention-days: 1")
+            if not any(_V2100_TIMEOUT_RE.match(ln) for ln in active_wf_lines):
+                errors.append(f"v2.10.0 Hub CI violation: {wf_rel} must declare timeout-minutes <= 10")
+            # Verify every actions/checkout step sets persist-credentials: false
+            checkout_indices = [
+                idx for idx, ln in enumerate(wf_lines)
+                if "uses: actions/checkout@" in ln and not ln.strip().startswith("#")
+            ]
+            for cidx in checkout_indices:
+                window = "\n".join(wf_lines[cidx : cidx + 8])
+                if not re.search(r"persist-credentials:\s*false\b", window):
+                    errors.append(
+                        f"v2.10.0 Hub CI violation: {wf_rel}:{cidx + 1} actions/checkout step must set persist-credentials: false"
+                    )
+
+    # Zero legacy EOS / AGPL-3.0 brand/license tokens across Hub edge files (excluding explicit block-list regexes)
+    hub_legacy_re = re.compile(r"(?:epicos\.dev|Epic Operating System|epic-operating-system|\bAGPL-3\.0\b)", re.IGNORECASE)
+    for edge_rel in (
+        "actions/cns-hub-report/action.yml",
+        "actions/cns-hub-report/README.md",
+        "actions/cns-hub-report/report.py",
+        "examples/ci/cns-hub-report.yml",
+    ):
+        ep = repo_root / edge_rel
+        if not ep.is_file():
+            continue
+        for lineno, line in enumerate(ep.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+            if edge_rel.endswith("report.py") and "epicos\\.dev|agpl-3\\.0" in line:
+                continue
+            if hub_legacy_re.search(line):
+                errors.append(
+                    f"v2.10.0 Hub brand violation: {edge_rel}:{lineno} contains legacy brand/license token"
+                )
+
+    # 6. Lean #90-#95 table sync
+    root_lean_path = repo_root / "formal" / "lean" / "CnsFormal.lean"
+    exporter_path = repo_root / "scripts" / "export_cns_tables_to_lean.py"
+    if root_lean_path.is_file():
+        root_lean_txt = root_lean_path.read_text(encoding="utf-8", errors="replace")
+        lean_imports = [
+            ln.strip() for ln in root_lean_txt.splitlines() if ln.strip().startswith("import CnsFormal.")
+        ]
+        if len(lean_imports) < 95:
+            errors.append(
+                f"v2.10.0 Hub Lean count violation: formal/lean/CnsFormal.lean has {len(lean_imports)} imports (expected >= 95)"
+            )
+        exp_txt = exporter_path.read_text(encoding="utf-8", errors="replace") if exporter_path.is_file() else ""
+        for mod_name in _V2100_REQUIRED_HUB_LEAN_MODULES:
+            if f"import CnsFormal.{mod_name}" not in lean_imports:
+                errors.append(
+                    f"v2.10.0 Hub Lean wiring violation: CnsFormal.lean missing 'import CnsFormal.{mod_name}'"
+                )
+            mp = repo_root / "formal" / "lean" / "CnsFormal" / f"{mod_name}.lean"
+            if not mp.is_file():
+                errors.append(f"v2.10.0 Hub Lean file violation: missing formal/lean/CnsFormal/{mod_name}.lean")
+            else:
+                ltxt = mp.read_text(encoding="utf-8", errors="replace")
+                if re.search(r"\b(?:sorry|admit|axiom)\b", ltxt):
+                    errors.append(
+                        f"v2.10.0 Hub Lean soundness violation: formal/lean/CnsFormal/{mod_name}.lean contains sorry/admit/axiom"
+                    )
+            if exporter_path.is_file() and f"CnsFormal/{mod_name}.lean" not in exp_txt:
+                errors.append(
+                    f"v2.10.0 Hub Lean export violation: export_cns_tables_to_lean.py missing CnsFormal/{mod_name}.lean"
+                )
+
+
 def main() -> int:
     errors: list[str] = []
     ast_cache: dict[pathlib.Path, ast.Module] = {}
@@ -6897,6 +7153,7 @@ def main() -> int:
     check_v270_cloud_invariants(errors, ast_cache=ast_cache)
     check_v271_plugin_dual_read_ratchet(errors, ast_cache=ast_cache)
     check_v280_security_consent_and_formal_ratchets(errors, ast_cache=ast_cache)
+    check_v2100_hub_invariants(errors, ast_cache=ast_cache)
     check_no_hardcoded_cns_version_fallbacks(errors, ast_cache=ast_cache)
     check_v1100_release_doc_and_formal_guards(errors)
     check_cns_brand_token_ratchet(errors)

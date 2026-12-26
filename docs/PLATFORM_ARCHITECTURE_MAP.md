@@ -161,7 +161,11 @@ When a developer forks an active chat or IDE session, SwarmCNS tracks live agent
 
 Distributed teams synchronize board state over hidden Git sibling refs (`refs/eos/board`, `refs/eos/users/<handle>`, and `refs/eos/control`) with optional SSH signature verification, 10-minute expiring invites (`team invite` / `team join`), role moderation, and zero-PII public progress exports (`site export-public --with-embed`) plus zero-CDN `<cns-progress-map>` web components.
 
-- **Learn more:** [Multi-User Metaswarm Admin Handbook](handbooks/MULTI_USER_METASWARM_ADMIN_HANDBOOK.md) · [Community Swarm Portal Handbook](handbooks/COMMUNITY_SWARM_PORTAL_HANDBOOK.md)
+- **Learn more:** [Multi-User Metaswarm Admin Handbook](handbooks/MULTI_USER_METASWARM_ADMIN_HANDBOOK.md) · [Community Swarm Portal Handbook](handbooks/COMMUNITY_SWARM_PORTAL_HANDBOOK.md) · [SwarmCNS Hub & Swarm Duels Handbook](handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md)
+
+### 2.6 SwarmCNS Hub Protocol, Opt-In Client & Two-Stage OIDC CI Reporter
+
+`framework/cns_hub.py` provides zero-network offline validation for declarative `cns/hub.yaml` manifests (`docs/schemas/hub-protocol-v1.schema.json`), `PRIV-06`-scrubbed public submission bundles, and six finite gate evaluators exported to Lean 4 (`HubManifestPolicyGateMatrix`, `HubSubmissionExportGateMatrix`, `HubDuelEligibilityGateMatrix`, `HubJoinSandboxGateMatrix`, `HubOracleCredibilityGateMatrix`, `HubAutoMergeGateMatrix`). `framework/cns_hub_client.py` provides the opt-in SSRF-pinned HTTPS client used strictly by explicit `cns hub` and `cns join --hub` commands (routing through `_PinnedSSRFHTTPSHandler`, fencing remote strings in `<untrusted_hub_*>` tags, and defaulting untrusted joins to `--sandbox`). The Apache-2.0 `actions/cns-hub-report/` Action and `examples/ci/cns-hub-report.yml` workflow provide fork-safe two-stage OIDC attestation reporting with `actions/attest-build-provenance` and atomic CAS squash-merge pinning.
 
 ### 2.6 Optional Remote Git CAS Leases (`epic.py lease`) & `$0` Wake-on-Release (`wait-card`)
 

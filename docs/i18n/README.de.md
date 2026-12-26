@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 88b03bc7ccc6f0e278bd5634079bfa14c6d6aebb602db521338a11040e5aca77 -->
+<!-- cns-i18n-source-sha256: cdb9c22f4758577dd424869c61f19e0e6342600fc456558e916b23efe477eadc -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — Das zentrale Nervensystem für KI-Coding-Agenten](../../docs/images/swarmcns-cover.png)
 
@@ -17,7 +17,7 @@
 
 Sag einfach *"card this in your CNS"* in einem beliebigen KI-Agenten — **SwarmCNS™ (`CNS`)** (`pip install swarmcns`, CLI: `cns` / `swarmcns`) verbindet die KI-Agenten und Coding-Tools, für die du bereits bezahlst, über Chats, IDEs, Geräte und Teams hinweg in einfachen Git-Dateien — für Softwareentwicklung, wissenschaftliche Forschung, Unternehmensabläufe, CRM und Wissensmanagement. Deine Modelle und IDEs sind die **Gehirne**; SwarmCNS ist das **zentrale Nervensystem**, das sie verbindet — mit gemeinsamem **Gedächtnis**, Live-**Koordination**, `$0`-**Sicherheits-Leitplanken** und optionaler **Autopilot-Orchestrierung**, ganz ohne Cloud-Server, ohne Datenbank und ohne verpflichtende API-Keys.
 
-[Schnellstart](QUICKSTART.de.md) · [Installation & Plugins](../../docs/INSTALLATION.md) · [CLI-Referenz](../../docs/CLI_REFERENCE.md) · [Dashboard-Tour](../../docs/DASHBOARD_TOUR.md) · [Plattform-Karte](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [Vergleichsmatrix](../../docs/COMPARISON_MATRIX.md) · [Handbücher (50 Leitfäden)](../../docs/handbooks/README.md) · [FAQ (116 F&A)](../../docs/FAQ.md) · [Sicherheit](../../SECURITY.md) · [Verifikation](../../docs/VERIFICATION.md)
+[Schnellstart](QUICKSTART.de.md) · [Installation & Plugins](../../docs/INSTALLATION.md) · [CLI-Referenz](../../docs/CLI_REFERENCE.md) · [Dashboard-Tour](../../docs/DASHBOARD_TOUR.md) · [Plattform-Karte](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [Vergleichsmatrix](../../docs/COMPARISON_MATRIX.md) · [Handbücher (51 Leitfäden)](../../docs/handbooks/README.md) · [FAQ (116 F&A)](../../docs/FAQ.md) · [Sicherheit](../../SECURITY.md) · [Verifikation](../../docs/VERIFICATION.md)
 
 **Folge uns auf X:** **[@swarmcns](https://x.com/swarmcns)** · **[@novaspivack](https://x.com/novaspivack)** | **Star, Anmeldung & Updates:** **[Star auf GitHub](https://github.com/swarmcns/swarmcns)** · **[updates.swarmcns.ai](https://updates.swarmcns.ai)** ([Ankündigungs-Atom](https://updates.swarmcns.ai/feed.atom) · [Release-Atom](https://github.com/swarmcns/swarmcns/releases.atom) · [Discussions](https://github.com/swarmcns/swarmcns/discussions))
 
@@ -157,7 +157,7 @@ Oder füge den **[Einstiegs-Prompt](../../instructions/GET_STARTED_PROMPT.md)** 
 | **Nativer MCP- & ACP-Server** | Abhängigkeitsfreier `stdio`- und lokaler HTTP-MCP-Server mit **`90` Tools in `7` Least-Privilege-Profilen** (kompakter `20`-Tool-Standard plus eingeschränktes `14`-Tool-Cloud-Worker-Profil), `16` IDE-/Client-Presets, Agenten-Framework-Rezepten und nativem `cns acp serve`. | [Chief-of-Staff-MCP-Handbuch](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [MCP-Profile](../../docs/CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers) |
 | **Offizielle IDE-Plugins & sichere Upgrades** | Konfliktfreie Installation in **10 IDE-Ökosystemen** mit nativen `/cns*`-Slash-Befehlen, On-Demand-Skills (`0` dauerhafter Kontext-Overhead) und nicht-destruktivem `<5s`-`--upgrade`. | [docs/INSTALLATION.md](../../docs/INSTALLATION.md) · [IDE-Plugin-Handbuch](../../docs/handbooks/IDE_PLUGINS_AND_GITHUB_BRIDGE_HANDBOOK.md) |
 | **Lokaler GraphRAG-Abruf & schnelle Suche** | Lokales `0o600`-SQLite-FTS5 + 2-Hop-Graph-Recall (`cns recall`) und sofortige Kartensuche (`cns find`) mit strikter Datenschutz-Trennung zwischen öffentlichen und privaten Workspaces. | [Knowledge-Factory-Handbuch](../../docs/handbooks/KNOWLEDGE_FACTORY_HANDBOOK.md) · [Recall-Handbuch](../../docs/handbooks/RECALL_TRIGGERS_AND_BAKEOFF_HANDBOOK.md) |
-| **Komponierbare Module, Blueprints & Backends** | Abhängigkeitsfreier Kern (`PyYAML` + Python-Stdlib), austauschbare Git-/SQLite-/Plugin-Speicher-Backends, `8` optionale Domain-Module (Autopilot, Theory, Lean 4, Experiments, Releases, CRM/Ops, GitHub, Trackers), wiederverwendbare YAML-Blueprints und **50 Betriebshandbücher**. | [Plattform-Karte](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [50 Handbücher](../../docs/handbooks/README.md) |
+| **Komponierbare Module, Blueprints & Backends** | Abhängigkeitsfreier Kern (`PyYAML` + Python-Stdlib), austauschbare Git-/SQLite-/Plugin-Speicher-Backends, `8` optionale Domain-Module (Autopilot, Theory, Lean 4, Experiments, Releases, CRM/Ops, GitHub, Trackers), wiederverwendbare YAML-Blueprints und **51 Betriebshandbücher**. | [Plattform-Karte](../../docs/PLATFORM_ARCHITECTURE_MAP.md) · [51 Handbücher](../../docs/handbooks/README.md) |
 
 ---
 

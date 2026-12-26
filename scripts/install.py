@@ -168,6 +168,8 @@ REQUIRED_PACKAGED_RUNTIME_ASSETS: tuple[str, ...] = (
     "cns_worktree_race.py",
     "cns_merge_audit.py",
     "cns_dagr_export.py",
+    "cns_hub.py",
+    "cns_hub_client.py",
     "cns_v19_gates.py",
     "cns_cross_repo.py",
     "cns_mandates.py",

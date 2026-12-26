@@ -5092,6 +5092,22 @@ def _local_grounded_chat(
         ])
         return {"provider": "local", "reply": "\n".join(lines), "proposals": [], "writable": writable}
 
+    if any(k in low for k in (
+        "cns hub", "swarmcns hub", "hub.yaml", "swarm duel", "swarm duels",
+        "bot_tournament", "hub.swarmcns.ai", "cns_hub", "cns_hub_client",
+    )):
+        return {
+            "provider": "local",
+            "reply": (
+                f"**SwarmCNS v{CNS_VERSION} Hub & Swarm Duels (`framework/cns_hub.py`, `framework/cns_hub_client.py`):**\n"
+                "- **Offline Protocol & Gates (`framework/cns_hub.py`):** Zero-network validator for `cns/hub.yaml` (`docs/schemas/hub-protocol-v1.schema.json`), `repo_posture: public` enforcement, secret/`PRIV-06`/BiDi filtering, non-custodial bounty URL checks, public-safe submission bundles, and 6 Lean 4 gate matrices.\n"
+                "- **Opt-In SSRF-Pinned Client (`framework/cns_hub_client.py`):** Powers `cns hub browse|info|join|init|validate|propose|submit|status|profile` and `cns join --hub <slug>`. Default `cns` commands make zero network calls; remote strings are fenced in `<untrusted_hub_*>` tags and untrusted joins default to `--sandbox` (`--unsafe-host-checkout` is blocked for autonomous agents via `HUMAN_ONLY_ESCAPE_TOOLS`).\n"
+                "- **Fork-Safe OIDC CI Reporter (`actions/cns-hub-report/`):** Apache-2.0 two-stage `pull_request` -> `workflow_run` reporter with `actions/attest-build-provenance`, `retention-days: 1`, `persist-credentials: false`, 40-char SHA pinning, and atomic CAS `sha:` squash-merge. See `docs/handbooks/SWARMCNS_HUB_AND_DUELS_HANDBOOK.md`."
+            ),
+            "proposals": [],
+            "writable": writable,
+        }
+
     _knowledge_topics = (
         "metaswarm", "file lock", "owns_paths", "reservation", "board archive", "how does eos",
         "where are the archives", "where is the board", "webhook", "zapier", "ifttt", "n8n",
@@ -5124,6 +5140,7 @@ def _local_grounded_chat(
         "cns upstream", "cns_upstream", "upstream drift", "drift radar", "upstream_watch", "remediation_mode", "upstream-canary", "cns_upstream_status", "upstreamdriftgatematrix",
         "cache hit", "cache_hit", "auto-import ide costs", "auto_ingest", "cns site service", "site service", "opencode hooks", "cns.ts",
         "storage substrate", "storage spi", "git_plain", "companion_git", "sqlite_local", "swarmcns.plugins", "objref", "scopeid", "viewercontext", "recallshardprovider", "opaqueshardstore", "cns resolve", "cns_resolve_source_id", "boundary closure", "tristate", "tri-state", "redactedescalation", "blocked_no_cleared_verifier", "multi-backend",
+        "cns hub", "swarmcns hub", "hub.yaml", "swarm duel", "swarm duels", "bot_tournament", "hub.swarmcns.ai", "cns_hub", "cns_hub_client",
     )
     if any(k in low for k in _knowledge_topics):
         knowledge = _load_assistant_knowledge()

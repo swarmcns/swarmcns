@@ -5,7 +5,7 @@
   "use strict";
 
   var SVG_NS = "http://www.w3.org/2000/svg";
-  var VALID_MODES = ["subway", "grid", "gantt"];
+  var VALID_MODES = ["subway", "grid", "gantt", "micro"];
   var VALID_COLORS = ["status", "actor"];
   var VALID_THEMES = ["auto", "light", "dark"];
   var VALID_LOCALES = ["en", "es", "fr", "de", "pt", "ja", "zh", "zh-TW", "ar", "ko", "hi", "it", "nl", "he"];
@@ -22,6 +22,7 @@
       subway: "Subway Map",
       grid: "Completion Grid",
       gantt: "Gantt Timeline",
+      micro: "Compact Bar",
       status: "Status",
       actor: "Actor",
       apply: "Apply to Join Swarm",
@@ -47,6 +48,7 @@
       subway: "Mapa de Metro",
       grid: "Cuadrícula de Avance",
       gantt: "Línea de Gantt",
+      micro: "Barra compacta",
       status: "Estado",
       actor: "Agente",
       apply: "Solicitar Unirse",
@@ -72,6 +74,7 @@
       subway: "Plan Métro",
       grid: "Grille d'Achèvement",
       gantt: "Chronologie Gantt",
+      micro: "Barre compacte",
       status: "Statut",
       actor: "Acteur",
       apply: "Postuler à l'Essaim",
@@ -97,6 +100,7 @@
       subway: "Liniennetz",
       grid: "Fortschrittsraster",
       gantt: "Gantt-Zeitachse",
+      micro: "Kompaktbalken",
       status: "Status",
       actor: "Akteur",
       apply: "Für Schwarm bewerben",
@@ -122,6 +126,7 @@
       subway: "Mapa de Metrô",
       grid: "Grade de Conclusão",
       gantt: "Linha Gantt",
+      micro: "Barra compacta",
       status: "Status",
       actor: "Ator",
       apply: "Candidatar-se",
@@ -147,6 +152,7 @@
       subway: "路線図",
       grid: "完了グリッド",
       gantt: "ガントタイムライン",
+      micro: "コンパクトバー",
       status: "ステータス",
       actor: "担当",
       apply: "参加を申請",
@@ -172,6 +178,7 @@
       subway: "地铁图",
       grid: "完成网格",
       gantt: "甘特时间线",
+      micro: "紧凑进度条",
       status: "状态",
       actor: "执行者",
       apply: "申请加入蜂群",
@@ -197,6 +204,7 @@
       subway: "地鐵圖",
       grid: "完成網格",
       gantt: "甘特時間線",
+      micro: "精簡進度條",
       status: "狀態",
       actor: "執行者",
       apply: "申請加入蜂群",
@@ -222,6 +230,7 @@
       subway: "خريطة المترو",
       grid: "شبكة الإنجاز",
       gantt: "الجدول الزمني غانت",
+      micro: "شريط مضغوط",
       status: "الحالة",
       actor: "المنفذ",
       apply: "التقدم للانضمام",
@@ -247,6 +256,7 @@
       subway: "지하철 노선도",
       grid: "완료 그리드",
       gantt: "간트 타임라인",
+      micro: "간편 막대",
       status: "상태",
       actor: "수행자",
       apply: "스웜 참여 신청",
@@ -272,6 +282,7 @@
       subway: "सबवे मैप",
       grid: "पूर्णता ग्रिड",
       gantt: "गैंट टाइमलाइन",
+      micro: "कॉम्पैक्ट बार",
       status: "स्थिति",
       actor: "कर्ता",
       apply: "स्वार्म से जुड़ें",
@@ -297,6 +308,7 @@
       subway: "Mappa Metro",
       grid: "Griglia Completamento",
       gantt: "Timeline Gantt",
+      micro: "Barra compatta",
       status: "Stato",
       actor: "Attore",
       apply: "Candidati allo Sciame",
@@ -322,6 +334,7 @@
       subway: "Metrokaart",
       grid: "Voltooiingsraster",
       gantt: "Gantt-tijdlijn",
+      micro: "Compacte balk",
       status: "Status",
       actor: "Actor",
       apply: "Aanmelden voor Swarm",
@@ -347,6 +360,7 @@
       subway: "מפת מטרו",
       grid: "רשת השלמה",
       gantt: "ציר זמן גאנט",
+      micro: "פס קומפקטי",
       status: "סטטוס",
       actor: "מבצע",
       apply: "הצטרפות לנחיל",
@@ -759,14 +773,24 @@
       ".eos-inspector { margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: var(--bg-subtle); border: 1px solid var(--border); font-size: 12px; color: var(--text); }",
       ".eos-modules { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 12px; }",
       ".eos-module-box { border: 1px solid var(--border); border-radius: 8px; padding: 10px; background: var(--bg-card); font-size: 12px; }",
-      ".eos-error { padding: 14px; border-radius: 8px; border: 1px solid #ef4444; color: #ef4444; font-size: 13px; }"
+      ".eos-error { padding: 14px; border-radius: 8px; border: 1px solid #ef4444; color: #ef4444; font-size: 13px; }",
+      ".eos-micro-shell { background: transparent; border: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; box-sizing: border-box; }",
+      ".eos-micro-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 11px; color: var(--muted); }",
+      ".eos-micro-label { font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }",
+      ".eos-micro-pct { font-variant-numeric: tabular-nums; font-weight: 700; color: var(--text); flex-shrink: 0; }",
+      ".eos-micro-track { height: 6px; border-radius: 999px; background: var(--bg-subtle); overflow: hidden; display: flex; direction: ltr; }",
+      ".eos-micro-seg-done { height: 100%; background: #10b981; }",
+      ".eos-micro-seg-prog { height: 100%; background: #3b82f6; }",
+      ".eos-micro-seg-ready { height: 100%; background: #6366f1; }",
+      ".eos-micro-seg-blocked { height: 100%; background: #ef4444; }",
+      ".eos-micro-stats { display: flex; flex-wrap: wrap; gap: 8px; font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }"
     ].join("\n");
     return style;
   }
 
   class EosProgressMapElement extends HTMLElement {
     static get observedAttributes() {
-      return ["src", "mode", "color", "theme", "apply-url", "locale"];
+      return ["src", "mode", "color", "theme", "apply-url", "locale", "compact"];
     }
 
     constructor() {
@@ -1023,6 +1047,65 @@
       container.appendChild(wrap);
     }
 
+    _renderMicro(container, data, loc) {
+      var vel = (data && data.velocity) || {};
+      var total = Math.max(0, Number(vel.total_cards || 0));
+      var done = Math.max(0, Number(vel.done || 0));
+      var inProg = Math.max(0, Number(vel.in_progress || 0));
+      var ready = Math.max(0, Number(vel.ready || 0));
+      var blocked = Math.max(0, Number(vel.blocked || 0));
+      var pct = total > 0 ? Math.max(0, Math.min(100, (done / total) * 100)) : Math.max(0, Math.min(100, Number(vel.completion_pct || 0)));
+
+      var wrap = el("div", "eos-micro-shell");
+      var top = el("div", "eos-micro-top");
+      top.appendChild(el("span", "eos-micro-label", wt(loc, "progress_sub", {
+        done: done,
+        total: total,
+        pct: pct.toFixed(0)
+      })));
+      top.appendChild(el("span", "eos-micro-pct", pct.toFixed(0) + "%"));
+      wrap.appendChild(top);
+
+      var track = el("div", "eos-micro-track");
+      track.setAttribute("role", "progressbar");
+      track.setAttribute("aria-valuemin", "0");
+      track.setAttribute("aria-valuemax", "100");
+      track.setAttribute("aria-valuenow", String(Math.round(pct)));
+      track.setAttribute("aria-label", wt(loc, "micro"));
+
+      var denom = total > 0 ? total : Math.max(1, done + inProg + ready + blocked);
+      var segs = [
+        { cls: "eos-micro-seg-done", val: done },
+        { cls: "eos-micro-seg-prog", val: inProg },
+        { cls: "eos-micro-seg-ready", val: ready },
+        { cls: "eos-micro-seg-blocked", val: blocked }
+      ];
+      var remaining = 100;
+      for (var i = 0; i < segs.length; i += 1) {
+        if (segs[i].val <= 0 || remaining <= 0) {
+          continue;
+        }
+        var w = Math.min(remaining, (segs[i].val / denom) * 100);
+        if (w <= 0) {
+          continue;
+        }
+        var segEl = el("span", segs[i].cls);
+        segEl.style.width = w.toFixed(2) + "%";
+        track.appendChild(segEl);
+        remaining -= w;
+      }
+      wrap.appendChild(track);
+
+      var stats = el("div", "eos-micro-stats");
+      stats.appendChild(el("span", "", wt(loc, "ready") + ": " + ready));
+      stats.appendChild(el("span", "", wt(loc, "in_progress") + ": " + inProg));
+      if (blocked > 0) {
+        stats.appendChild(el("span", "", wt(loc, "blocked") + ": " + blocked));
+      }
+      wrap.appendChild(stats);
+      container.appendChild(wrap);
+    }
+
     render() {
       var shadow = this._shadow;
       while (shadow.firstChild) {
@@ -1033,6 +1116,26 @@
       var loc = this._locale || "en";
       var rtl = isRtlLocale(loc);
       this.setAttribute("dir", rtl ? "rtl" : "ltr");
+      var isMicro = this._mode === "micro" || (
+        typeof this.hasAttribute === "function"
+          ? this.hasAttribute("compact")
+          : this.getAttribute("compact") !== null && this.getAttribute("compact") !== undefined
+      );
+      if (isMicro) {
+        var microShell = el("section", "eos-micro-shell");
+        microShell.setAttribute("dir", rtl ? "rtl" : "ltr");
+        microShell.setAttribute("lang", loc);
+        if (this._error || this._errorKey) {
+          var mErrTxt = this._errorKey ? wt(loc, this._errorKey, this._errorVars) : this._error;
+          microShell.appendChild(el("div", "eos-error", mErrTxt));
+        } else if (!this._data) {
+          microShell.appendChild(el("div", "eos-micro-stats", wt(loc, "loading")));
+        } else {
+          this._renderMicro(microShell, this._data, loc);
+        }
+        shadow.appendChild(microShell);
+        return;
+      }
       var shell = el("section", "eos-shell");
       shell.setAttribute("dir", rtl ? "rtl" : "ltr");
       shell.setAttribute("lang", loc);
@@ -1057,7 +1160,8 @@
       var modeLabels = {
         subway: wt(loc, "subway"),
         grid: wt(loc, "grid"),
-        gantt: wt(loc, "gantt")
+        gantt: wt(loc, "gantt"),
+        micro: wt(loc, "micro")
       };
       for (var m = 0; m < VALID_MODES.length; m += 1) {
         (function (mKey) {

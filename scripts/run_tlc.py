@@ -42,6 +42,7 @@ KNOWN_TLA_MODULES: tuple[str, ...] = (
     "CnsAmbientConflictArbiter",
     "CnsChainFollowOnLifecycle",
     "CnsMultiMountLeaseFencing",
+    "CnsHubCredLedger",
 )
 
 
@@ -246,6 +247,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--jar", default=None, help="Explicit path to tla2tools.jar")
     parser.add_argument("--workers", default="2", help="TLC worker threads (default: 2)")
     parser.add_argument("--timeout", type=int, default=300, help="Timeout per config in seconds")
+    parser.add_argument(
+        "--module",
+        default=None,
+        help="Optional TLA+ module name filter (e.g. CnsHubCredLedger)",
+    )
     parser.add_argument("--list", action="store_true", help="List discovered configs and expected outcomes, then exit")
     parser.add_argument(
         "--require-tlc",
@@ -257,6 +263,9 @@ def main(argv: list[str] | None = None) -> int:
 
     tla_dir = pathlib.Path(args.tla_dir).expanduser().resolve()
     configs = discover_configs(tla_dir)
+    if args.module:
+        mod_filter = str(args.module).strip()
+        configs = [c for c in configs if c["module"] == mod_filter]
 
     if args.list:
         if args.json:
