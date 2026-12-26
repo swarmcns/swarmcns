@@ -463,8 +463,8 @@ const baseEnv = {{
   GITHUB_DISPATCH_TOKEN: "ghp_fake_token_for_offline_test",
   GITHUB_PRIVATE_REPO: "acme-org/private-eos-inbox",
   GITHUB_PRIVATE_REPO_CONFIRMED: "true",
-  ALLOWED_ORIGINS: "https://swarmcns.ai,https://swarmcns.ai",
-  ALLOWED_HOSTNAMES: "swarmcns.ai,swarmcns.ai",
+  ALLOWED_ORIGINS: "https://swarmcns.ai,https://www.swarmcns.ai",
+  ALLOWED_HOSTNAMES: "swarmcns.ai,www.swarmcns.ai",
   RATE_LIMIT_MAX_REQUESTS: "3",
   RATE_LIMIT_WINDOW_SECONDS: "600",
 }};

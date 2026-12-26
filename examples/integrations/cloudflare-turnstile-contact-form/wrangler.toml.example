@@ -11,10 +11,10 @@ GITHUB_PRIVATE_REPO = "your-org/private-eos-inbox"
 GITHUB_PRIVATE_REPO_CONFIRMED = "false"
 
 # Comma-separated browser origins permitted by CORS (for example swarmcns.ai)
-ALLOWED_ORIGINS = "https://swarmcns.ai,https://swarmcns.ai"
+ALLOWED_ORIGINS = "https://swarmcns.ai,https://www.swarmcns.ai"
 
 # Comma-separated Turnstile challenge hostnames enforced against siteverify response.hostname
-ALLOWED_HOSTNAMES = "swarmcns.ai,swarmcns.ai"
+ALLOWED_HOSTNAMES = "swarmcns.ai,www.swarmcns.ai"
 
 # Per-IP sliding-window rate limit (KV-backed when RATE_LIMIT_KV is bound; isolate fallback otherwise)
 RATE_LIMIT_MAX_REQUESTS = "5"

@@ -85,7 +85,7 @@ Follow how a typical fix moves from branch creation to a green **`Verified by Sw
 Run `cns init` inside any existing Git repository. It performs a safe, read-only X-Ray of your docs and IDE rules, adds reversible `<!-- cns:start --> ... <!-- cns:end -->` pointer blocks, and sets up your starter epic:
 
 ```sh
-# Preview what eos init will configure without modifying files
+# Preview what cns init will configure without modifying files
 uvx swarmcns init --dry-run
 
 # Initialize SwarmCNS cleanly in your repository
