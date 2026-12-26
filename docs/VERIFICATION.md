@@ -65,6 +65,24 @@ Sub-second Python stdlib checks enforce:
 
 ---
 
+## v2.8.1 verification (Hebbian Memory Graph UX Overhaul & `DOC-05` Legacy Pre-Ledger Polish)
+
+Verified 2026-12-25 on macOS (`Python 3.9+/3.10+`) across all Gates 1–5:
+
+- **Static, Formal & Hygiene Gates:** `scripts/check_cns_invariants.py` **PASS** (`0` violations across AST, Storage SPI raw-IO ceilings, unkeyed-cache ratchets, brand tokens, 14-locale Dashboard i18n, and front-door `docs/i18n/` SHA-256 sync); `scripts/export_cns_tables_to_lean.py --check` **PASS** (`0` drift); `node --check framework/site_assets/app.js` **PASS**; `check-rules --strict` (`0` errors/`0` warnings across `63` epics), `check-privacy --strict` (`0` errors/`0` warnings across `5` private streams / `107/630` private cards), `stale --strict` (`0` stale), `validate --strict --epic examples/EPIC_001_DEM` (`OK`), and live `doctor --no-global` on `swarmcns` (`0` errors, `11` completed pre-ledger epics cleanly reported as `INFO` while genuine `EPIC_043_CNS` stale-state remains fail-closed `WARNING`).
+- **Unit, Backend, Canvas JS, i18n & HTTP Test Suites:**
+  - `tests/test_v281_hebbian_backend.py` (`8/8` passed: live-vs-backfill `source`/`organic_hits` + 90d decay, read-only `0o444` pre-v2.8.1 single & sharded DB safety, `top_shared_paths` custom `private_storage_root` / sidecar / mixed-case `Internal/` stripping, non-`body` `SELECT`, viewer-isolated `/api/recall/graph` `ETag`/`304`, cold-start `304`, zero `_endpoint_cache` key churn, and immediate `0s` invalidation on unindexed disk privatization).
+  - `tests/test_v281_doc05_legacy_epics.py` (`31/31` passed: strict `re.fullmatch` allow/deny matrix, fail-closed `_is_complete_epic_status`, cross-repo subprocess JSON propagation, Housekeep `info` skip vs `warning` guard, and real `epic.py` consumer-path test).
+  - `tests/test_v281_hebbian_ui_canvas.py` (`2/2` Node JS suites passed: HiDPI `<canvas id="hebbianCanvas">`, PNG export compositing, zero `shadowBlur`, `64px` spatial-hash edge picking, distinct stratified Semantic/Hot/Full lenses, Edge Limit `250/500/1000/2000/All` + allowlisted `cns_hebbian_*` `localStorage`, 5 relation pills, Macro View + drill-down, `E062/S1-01` disambiguation, 3 Operator Insights panels, `esc()` XSS hygiene, keyboard & RTL a11y).
+  - Existing regression suites (`tests/test_hebbian_graph_dashboard.py`, `tests/test_v276_hebbian_backfill.py`, `tests/test_i18n_v110.py` across `2,944` keys × `14` locales, `tests/test_cns_assistant.py`, `tests/test_dashboard_v232_ui.py`, `tests/test_readme_and_quickstart.py`, `tests/test_v240_dashboard_ui.py`, `tests/test_chronology_and_export.py`, `tests/test_doctor*.py`, `tests/test_housekeep*.py`): **141/141 passed** (`0` failures).
+- **Live Browser QA (`http://127.0.0.1:8793/`, `1440×900` Desktop + Light Theme + Arabic RTL):** Visually inspected across all states with **`0` console errors** and **`0` HTTP 4xx/5xx errors**:
+  - **Epic Macro View (`All Epics (67)`):** `68` super-nodes + `28` curved cross-epic highways; selected `E049 · EPIC_049_HEB` → Epic Summary → **Drill into Epic** (`9` nodes, `10` edges) + breadcrumb return.
+  - **3 Distinct Detail Lenses (`Edge Limit 500`):** **Semantic + Hot** (`299` nodes / `500` edges / `456` hot / `70` cross-epic), **Hot Trails** (`258` nodes / `500` edges / `500` hot / `9` cross-epic; `Live only` accurately `0`), **Full + Code Overlap** (`293` nodes / `500` edges / `259` hot / `264` cross-epic).
+  - **Edge Limit `500 -> 2000` & Relation Filter Pills:** Smoothly rendered `589` nodes / `2,000` edges / `864` cross-epic with zero freeze; toggling `Depends on` filtered `614` edges live.
+  - **Operator Insights & Labels:** Verified `E###/ID` disambiguation, Load-Bearing Decisions & Specs, Cross-Epic Code Hotspots (`framework/epic.py`, `README.md`, `QUICKSTART.md`), and Live (`0`) vs Backfill (`1,245`) split bar.
+- **Cold Independent Cross-Model `@verifier-v281` (`Gemini Carbon Medium`):** 2-round read-only audit over `3beb7382..HEAD` — Round-1 identified `0 P0 / 1 P1 / 1 P2` (live disk privacy/mount signature + cold-start `304` + `_endpoint_cache` key churn in `cns_site.py`; custom `private_storage_root` / sidecar / mixed-case filtering in `_compute_top_shared_paths`); Round-2 **`VERDICT: PASS (0 P0 / 0 P1 / 0 P2)`**.
+- **Untested limits:** Real-network GitHub Actions CI, PyPI OIDC publish, and Official MCP Registry publish execute on GitHub-hosted runners after pushing `main` and annotated tag `v2.8.1`.
+
 ## v2.8.0 verification (Repo-as-Carrier Viral Swarm Join: Thin-Repo Default, Auto `refs/cns/*` Sync & Consent-First `cns join`)
 
 Verified 2026-12-25 on macOS (`Python 3.9+/3.10+`) across all Gates 1–5 and Gate 5B:

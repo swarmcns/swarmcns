@@ -11014,14 +11014,15 @@ class _RepoContext:
         viewer_hash: str,
         sig: str | None,
         compute_fn: Any,
+        post_sig_fn: Any = None,
         max_entries: int = 32,
         bypass_cache: bool = False,
         max_age_seconds: float | None = None,
     ) -> tuple[bytes, str]:
         """Cache viewer-isolated secondary endpoint JSON payloads and strong ETags keyed by disk ``sig``."""
         cache_key = (str(endpoint_name), str(viewer_hash), params_key)
-        can_store = (sig is not None) and (self.cache_ttl_seconds > 0.0)
-        use_cache = (not bypass_cache) and can_store
+        can_store = (sig is not None or post_sig_fn is not None) and (self.cache_ttl_seconds > 0.0)
+        use_cache = (not bypass_cache) and (sig is not None) and (self.cache_ttl_seconds > 0.0)
         if use_cache:
             now = time.monotonic()
             with self._endpoint_cache_lock:
@@ -11032,13 +11033,14 @@ class _RepoContext:
         payload = compute_fn()
         raw_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         etag = f'"{hashlib.sha256(raw_bytes).hexdigest()[:16]}-{viewer_hash}"'
-        if can_store:
+        store_sig = post_sig_fn() if post_sig_fn is not None else sig
+        if can_store and store_sig is not None:
             with self._endpoint_cache_lock:
                 self._endpoint_cache.pop(cache_key, None)
                 while len(self._endpoint_cache) >= max_entries:
                     self._endpoint_cache.pop(next(iter(self._endpoint_cache)), None)
                 self._endpoint_cache[cache_key] = {
-                    "sig": sig,
+                    "sig": store_sig,
                     "ts": time.monotonic(),
                     "json_bytes": raw_bytes,
                     "etag": etag,
@@ -11803,10 +11805,19 @@ def create_live_server(
                     out.append(clean)
         return ", ".join(out)
 
-    def _recall_graph_cache_sig(repo_root: Path, cns_recall_mod: Any) -> str | None:
-        """Compute a stat-only cache signature for ``/api/recall/graph`` (zero DB reads)."""
-        parts: list[str] = []
-        has_db_file = False
+    def _recall_graph_cache_sig(
+        target_ctx: Any,
+        cns_recall_mod: Any,
+        *,
+        viewer: Any = None,
+        bypass_memo: bool = True,
+    ) -> str | None:
+        """Compute a stat-only cache signature for ``/api/recall/graph`` covering live disk privacy, mounts, sidecars, and recall DBs."""
+        repo_root = target_ctx.repo_root
+        repo_sig = target_ctx._compute_repo_snapshot_sig(viewer=viewer, bypass_memo=bypass_memo)
+        if repo_sig is None:
+            return None
+        parts: list[str] = [f"repo:{repo_sig}"]
         try:
             db_path = cns_recall_mod.recall_index_path(repo_root)
             db_candidates = [db_path, db_path.parent / f"{db_path.name}-wal"]
@@ -11815,32 +11826,34 @@ def create_live_server(
         for p in db_candidates:
             try:
                 st = p.stat()
-                if p == db_path:
-                    has_db_file = True
                 parts.append(f"{p.name}:{st.st_mtime_ns}:{st.st_size}")
             except OSError:
                 parts.append(f"{p.name}:0:0")
         for local_name in (".cns-local", ".eos-local"):
             ldir = repo_root / local_name
-            sc_file = ldir / "storage_scopes_default.json"
+            m_file = ldir / "mounts.json"
             try:
-                st = sc_file.stat()
-                parts.append(f"{local_name}/{sc_file.name}:{st.st_mtime_ns}:{st.st_size}")
+                st = m_file.stat()
+                parts.append(f"{local_name}/mounts.json:{st.st_mtime_ns}:{st.st_size}")
             except OSError:
-                parts.append(f"{local_name}/{sc_file.name}:0:0")
+                parts.append(f"{local_name}/mounts.json:0:0")
+            try:
+                if ldir.is_dir():
+                    for entry in sorted(ldir.iterdir()):
+                        if entry.name.startswith("storage_scopes_") and entry.name.endswith(".json"):
+                            st = entry.stat()
+                            parts.append(f"{local_name}/{entry.name}:{st.st_mtime_ns}:{st.st_size}")
+            except OSError:
+                pass
             sdir = ldir / "recall_shards"
             try:
                 if sdir.is_dir():
                     for entry in sorted(sdir.iterdir()):
                         if entry.name.endswith(".sqlite") or entry.name.endswith(".sqlite-wal"):
                             st = entry.stat()
-                            if entry.name.endswith(".sqlite"):
-                                has_db_file = True
                             parts.append(f"{local_name}/recall_shards/{entry.name}:{st.st_mtime_ns}:{st.st_size}")
             except OSError:
                 pass
-        if not has_db_file:
-            return None
         return "|".join(parts)
 
     def _etag_matches(
@@ -15227,7 +15240,12 @@ def create_live_server(
                     return
                 force_refresh = (qs.get("refresh") or ["0"])[0].strip().lower() in ("1", "true", "yes")
                 viewer_clearance_hash = str(req_viewer.viewer_clearance_hash)
-                recall_db_mtime_ns = None if force_refresh else _recall_graph_cache_sig(target_ctx.repo_root, cns_recall_mod)
+                recall_cache_sig = None if force_refresh else _recall_graph_cache_sig(
+                    target_ctx,
+                    cns_recall_mod,
+                    viewer=req_viewer,
+                    bypass_memo=True,
+                )
 
                 def _compute_recall_graph() -> dict[str, Any]:
                     graph_res = cns_recall_mod.export_recall_graph(
@@ -15245,13 +15263,22 @@ def create_live_server(
                         **graph_res,
                     }
 
+                def _post_recall_graph_sig() -> str | None:
+                    return _recall_graph_cache_sig(
+                        target_ctx,
+                        cns_recall_mod,
+                        viewer=req_viewer,
+                        bypass_memo=True,
+                    )
+
                 try:
                     raw_bytes, etag = target_ctx.get_or_compute_endpoint_cache(
                         "recall_graph",
-                        (target_ctx.repo_id, viewer_clearance_hash, bool(req_excl), recall_db_mtime_ns),
+                        (target_ctx.repo_id, viewer_clearance_hash, bool(req_excl)),
                         viewer_hash=viewer_clearance_hash,
-                        sig=recall_db_mtime_ns,
+                        sig=recall_cache_sig,
                         compute_fn=_compute_recall_graph,
+                        post_sig_fn=_post_recall_graph_sig,
                         bypass_cache=force_refresh,
                         max_age_seconds=60.0,
                     )

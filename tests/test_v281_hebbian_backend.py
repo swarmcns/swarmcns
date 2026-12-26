@@ -630,13 +630,107 @@ def test_http_recall_graph_viewer_isolated_cache_and_invalidation(
         assert st5 == 200
         assert calls == 3
 
-        # Bumping recall DB mtime invalidates cache automatically
+        # Bumping recall DB mtime invalidates cache automatically without growing _endpoint_cache keys
+        repo_ctx = next(iter(srv.cns_repo_registry.values()))
+        cache_keys_before = len(repo_ctx._endpoint_cache)
         db_path = cns_recall.recall_index_path(repo)
         st_db = db_path.stat()
         os.utime(db_path, ns=(st_db.st_atime_ns, st_db.st_mtime_ns + 5_000_000))
         st6, _, _ = _http_get(host, port, "/api/recall/graph", headers={"If-None-Match": etag_full})
         assert st6 == 304 or st6 == 200
         assert calls == 4
+        assert len(repo_ctx._endpoint_cache) == cache_keys_before
+
+        # Unindexed disk privatization invalidates exclude_private=1 cache immediately (0s stale window)
+        s1_path = ep / "_cns" / "work" / "S1-01.md"
+        s1_txt = s1_path.read_text(encoding="utf-8")
+        s1_path.write_text(s1_txt.replace("status: done", "status: done\nvisibility: local_private", 1), encoding="utf-8")
+        st7, _, body7 = _http_get(
+            host,
+            port,
+            "/api/recall/graph?exclude_private=1",
+            headers={"If-None-Match": etag_pub},
+        )
+        assert st7 == 200
+        assert calls == 5
+        assert "Public Card" not in body7.decode("utf-8")
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_http_recall_graph_cold_start_caches_immediately_for_304(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _init_repo(tmp_path, "cold_cache_repo")
+    ep = repo / "specs" / "EPIC_001_CLD"
+    epic_mod.init_epic(ep, "EPIC_001_CLD", "Cold", light=True)
+    _write_card(ep, "S1-01", "Cold Start Card", status="done")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "init cold repo")
+    # Deliberately do NOT pre-build recall_index.sqlite before request 1!
+    assert not cns_recall.recall_index_path(repo).exists()
+
+    calls = 0
+    orig_export = cns_recall.export_recall_graph
+
+    def _counting_export(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return orig_export(*args, **kwargs)
+
+    monkeypatch.setattr(cns_recall, "export_recall_graph", _counting_export)
+    srv = cns_site.create_live_server(repo, host="127.0.0.1", port=0, writable=False, epic_mod=epic_mod)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    host, port = srv.server_address[:2]
+    try:
+        st1, hdrs1, _ = _http_get(host, port, "/api/recall/graph?exclude_private=1")
+        assert st1 == 200
+        assert calls == 1
+        st2, _, body2 = _http_get(
+            host,
+            port,
+            "/api/recall/graph?exclude_private=1",
+            headers={"If-None-Match": hdrs1["etag"]},
+        )
+        assert st2 == 304
+        assert body2 == b""
+        assert calls == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_top_shared_paths_strips_custom_private_root_sidecar_and_mixed_case_internal(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, "priv_paths_repo")
+    cfg_p = repo / "cns" / "cns_repo_config.yaml"
+    cfg_p.write_text(
+        cfg_p.read_text(encoding="utf-8")
+        + "privacy:\n  repo_posture: public\n  private_storage_root: secret_vault\n",
+        encoding="utf-8",
+    )
+    (repo / ".cns-local").mkdir(parents=True, exist_ok=True)
+    (repo / ".cns-local" / "storage_scopes_default.json").write_text(
+        json.dumps({"version": 1, "scopes": {"docs/sidecar_priv.md": "local_private"}}),
+        encoding="utf-8",
+    )
+    shared_owns = [
+        "src/public_ok.py",
+        "secret_vault/deal.md",
+        "Internal/MixedCase.md",
+        ".Private-Provenance/trace.md",
+        "docs/sidecar_priv.md",
+    ]
+    for eid in ("EPIC_001_PUB", "EPIC_002_PUB"):
+        ep = repo / "specs" / eid
+        epic_mod.init_epic(ep, eid, eid, light=True)
+        _write_card(ep, "S1-01", f"Card {eid}", status="done", owns_paths=shared_owns)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "init priv paths repo")
+
+    cns_recall.build_or_refresh_recall_index(repo, force=True)
+    g_pub = cns_recall.export_recall_graph(repo, exclude_private=True)
+    paths_pub = {row["path"] for row in g_pub["stats"]["top_shared_paths"]}
+    assert paths_pub == {"src/public_ok.py"}

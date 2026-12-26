@@ -14489,6 +14489,7 @@ def _compute_top_shared_paths(
     eff_exclude_private: bool,
     root: Path | None = None,
     mount_registry: Any = None,
+    live_sidecar_map: Mapping[str, str] | None = None,
     limit: int = 15,
 ) -> list[dict[str, Any]]:
     """Compute privacy-filtered cross-epic ``owns_paths`` hotspots strictly over ``allowed_nodes``."""
@@ -14496,6 +14497,13 @@ def _compute_top_shared_paths(
         return []
     path_epics: dict[str, set[str]] = {}
     path_cards: dict[str, set[str]] = {}
+    priv_policy: dict[str, Any] = {}
+    priv_prefixes: list[str] = []
+    if eff_exclude_private and root is not None:
+        try:
+            priv_policy, _p_ids, priv_prefixes, _p_paths, _p_streams = _collect_private_scope(root)
+        except Exception:  # noqa: BLE001
+            priv_policy, priv_prefixes = {}, []
     has_non_public_mount = (
         _registry_has_non_public_posix_mount(mount_registry)
         if (eff_exclude_private and mount_registry is not None)
@@ -14511,6 +14519,7 @@ def _compute_top_shared_paths(
         except Exception:  # noqa: BLE001
             pass
     mount_scope_cache: dict[str, bool] = {}
+    sidecar_lookup = dict(live_sidecar_map) if (eff_exclude_private and live_sidecar_map) else {}
 
     for did in sorted(allowed_nodes):
         if eff_exclude_private and private_flags.get(did, False):
@@ -14536,14 +14545,21 @@ def _compute_top_shared_paths(
             if ".." in clean.split("/"):
                 continue
             if eff_exclude_private:
+                low_clean = clean.lower()
                 if (
                     _is_local_private_rel_posix(clean)
-                    or clean == "internal"
-                    or clean.startswith("internal/")
-                    or clean == ".private-provenance"
-                    or clean.startswith(".private-provenance/")
+                    or low_clean == "internal"
+                    or low_clean.startswith("internal/")
+                    or low_clean == ".private-provenance"
+                    or low_clean.startswith(".private-provenance/")
                 ):
                     continue
+                if priv_prefixes and _rel_matches_private_prefixes(clean, priv_prefixes, priv_policy):
+                    continue
+                if sidecar_lookup:
+                    sc_ov = _sidecar_scope_for_rel(clean, sidecar_lookup)
+                    if sc_ov == _SCOPE_CONFLICT or (sc_ov is not None and sc_ov != cns_storage.SCOPE_PUBLIC):
+                        continue
                 if non_public_mount_ids and ":" in clean:
                     pfx = clean.split(":", 1)[0]
                     if pfx in non_public_mount_ids:
@@ -14598,6 +14614,7 @@ def _assemble_recall_graph_payload(
     visibility_decision: str,
     doc_meta_by_id: Mapping[str, Mapping[str, Any]] | None = None,
     mount_registry: Any = None,
+    live_sidecar_map: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build privacy-filtered Hebbian GraphRAG visualization payload from pre-filtered nodes & edges."""
     # Canonicalize undirected/symmetric edges (owns_paths, contradicts) so each pair is rendered once,
@@ -14792,6 +14809,7 @@ def _assemble_recall_graph_payload(
         eff_exclude_private=eff_exclude_private,
         root=root,
         mount_registry=mount_registry,
+        live_sidecar_map=live_sidecar_map,
         limit=15,
     )
     connected_nodes = sum(1 for n in nodes_out if int(n["degree"]) > 0)
@@ -15055,6 +15073,7 @@ def _export_recall_graph_via_shard_provider(
         visibility_decision=gate_base,
         doc_meta_by_id=doc_meta_all,
         mount_registry=eff_mreg_loaded,
+        live_sidecar_map=eff_sidecar_map,
     )
 
 
@@ -15375,6 +15394,7 @@ def export_recall_graph(
         visibility_decision=gate_base,
         doc_meta_by_id=meta_by_id,
         mount_registry=eff_reg,
+        live_sidecar_map=live_sidecar_map,
     )
 
 

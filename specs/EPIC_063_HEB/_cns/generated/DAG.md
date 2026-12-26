@@ -4,12 +4,7 @@
 
 ## Ready now (status todo, every dependency done)
 
-### Lane (no lane)
-
-#### Stream (no stream)
-
-- [S1-01](../work/S1-01.md) — Backend Hebbian live-vs-backfill schema, top_shared_paths & viewer-keyed graph cache
-- [S1-02](../work/S1-02.md) — Downgrade DOC-05 legacy status:complete pre-ledger epics to INFO + Housekeep guard
+_None._
 
 ## In progress
 
@@ -25,7 +20,7 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-4 cards: S1-01 (todo) → S1-03 (todo) → S1-04 (todo) → S2-01 (todo)
+1 cards: S1-05 (deferred)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -36,20 +31,6 @@ graph TD
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
   subgraph stage_S1 [S1]
-    S1_01["S1-01 · Backend Hebbian live-vs-backfill schema, top_shared_paths &…"]:::todo
-    S1_02["S1-02 · Downgrade DOC-05 legacy status:complete pre-ledger epics to…"]:::todo
-    S1_03["S1-03 · Frontend Hebbian Canvas renderer, distinct lenses, Macro Vi…"]:::todo
-    S1_04["S1-04 · 14-locale Dashboard i18n, Assistant knowledge, Docs & v2.8.…"]:::todo
+    S1_05["S1-05 · Dashboard polish: dense Canvas drilldown label repulsion, R…"]:::deferred
   end
-  subgraph stage_S2 [S2]
-    S2_01["S2-01 · Full verification, live Browser QA & Cold Cross-Model @veri…"]:::todo
-  end
-  S1_01 --> S1_03
-  S1_01 --> S1_04
-  S1_02 --> S1_04
-  S1_03 --> S1_04
-  S1_01 --> S2_01
-  S1_02 --> S2_01
-  S1_03 --> S2_01
-  S1_04 --> S2_01
 ```
