@@ -2457,7 +2457,7 @@ def run_housekeep(
     # Tier 2: DOC-05 invalid_epics
     if bool(t2_cfg.get("invalid_epics")):
         for df in doc_findings:
-            if df.get("code") != "DOC-05":
+            if df.get("code") != "DOC-05" or str(df.get("severity") or "").lower() == "info":
                 continue
             for fail_ep in (df.get("details") or {}).get("failing") or []:
                 if not isinstance(fail_ep, dict):
