@@ -11803,6 +11803,46 @@ def create_live_server(
                     out.append(clean)
         return ", ".join(out)
 
+    def _recall_graph_cache_sig(repo_root: Path, cns_recall_mod: Any) -> str | None:
+        """Compute a stat-only cache signature for ``/api/recall/graph`` (zero DB reads)."""
+        parts: list[str] = []
+        has_db_file = False
+        try:
+            db_path = cns_recall_mod.recall_index_path(repo_root)
+            db_candidates = [db_path, db_path.parent / f"{db_path.name}-wal"]
+        except Exception:  # noqa: BLE001
+            return None
+        for p in db_candidates:
+            try:
+                st = p.stat()
+                if p == db_path:
+                    has_db_file = True
+                parts.append(f"{p.name}:{st.st_mtime_ns}:{st.st_size}")
+            except OSError:
+                parts.append(f"{p.name}:0:0")
+        for local_name in (".cns-local", ".eos-local"):
+            ldir = repo_root / local_name
+            sc_file = ldir / "storage_scopes_default.json"
+            try:
+                st = sc_file.stat()
+                parts.append(f"{local_name}/{sc_file.name}:{st.st_mtime_ns}:{st.st_size}")
+            except OSError:
+                parts.append(f"{local_name}/{sc_file.name}:0:0")
+            sdir = ldir / "recall_shards"
+            try:
+                if sdir.is_dir():
+                    for entry in sorted(sdir.iterdir()):
+                        if entry.name.endswith(".sqlite") or entry.name.endswith(".sqlite-wal"):
+                            st = entry.stat()
+                            if entry.name.endswith(".sqlite"):
+                                has_db_file = True
+                            parts.append(f"{local_name}/recall_shards/{entry.name}:{st.st_mtime_ns}:{st.st_size}")
+            except OSError:
+                pass
+        if not has_db_file:
+            return None
+        return "|".join(parts)
+
     def _etag_matches(
         if_none_match: str | None,
         etag: str,
@@ -15186,13 +15226,34 @@ def create_live_server(
                     self._send_json(503, {"error": "recall_module_unavailable"}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                     return
                 force_refresh = (qs.get("refresh") or ["0"])[0].strip().lower() in ("1", "true", "yes")
-                try:
+                viewer_clearance_hash = str(req_viewer.viewer_clearance_hash)
+                recall_db_mtime_ns = None if force_refresh else _recall_graph_cache_sig(target_ctx.repo_root, cns_recall_mod)
+
+                def _compute_recall_graph() -> dict[str, Any]:
                     graph_res = cns_recall_mod.export_recall_graph(
                         target_ctx.repo_root,
                         exclude_private=bool(req_viewer.is_static_export or req_viewer.visible.issubset({"public"})),
                         viewer=req_viewer,
                         is_static_export=bool(req_viewer.is_static_export),
                         refresh=force_refresh,
+                    )
+                    return {
+                        "ok": True,
+                        "repo_id": target_ctx.repo_id,
+                        "exclude_private": req_excl,
+                        "visible_scopes": sorted(req_viewer.visible),
+                        **graph_res,
+                    }
+
+                try:
+                    raw_bytes, etag = target_ctx.get_or_compute_endpoint_cache(
+                        "recall_graph",
+                        (target_ctx.repo_id, viewer_clearance_hash, bool(req_excl), recall_db_mtime_ns),
+                        viewer_hash=viewer_clearance_hash,
+                        sig=recall_db_mtime_ns,
+                        compute_fn=_compute_recall_graph,
+                        bypass_cache=force_refresh,
+                        max_age_seconds=60.0,
                     )
                 except (cns_recall_mod.RecallError, ValueError) as exc:
                     self._send_json(
@@ -15202,29 +15263,10 @@ def create_live_server(
                         vary=_SCOPE_VARY_HEADERS,
                     )
                     return
-                payload = {
-                    "ok": True,
-                    "repo_id": target_ctx.repo_id,
-                    "exclude_private": req_excl,
-                    "visible_scopes": sorted(req_viewer.visible),
-                    **graph_res,
-                }
-                raw_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-                etag_src = json.dumps(
-                    {
-                        "repo": target_ctx.repo_id,
-                        "viewer": str(req_viewer.viewer_clearance_hash),
-                        "nodes": graph_res.get("nodes") or [],
-                        "edges": graph_res.get("edges") or [],
-                    },
-                    separators=(",", ":"),
-                    sort_keys=True,
-                ).encode("utf-8")
-                etag = f'"{hashlib.sha256(etag_src).hexdigest()[:16]}-{str(req_viewer.viewer_clearance_hash)}"'
                 if not force_refresh and _etag_matches(
                     self.headers.get("If-None-Match"),
                     etag,
-                    viewer_clearance_hash=str(req_viewer.viewer_clearance_hash),
+                    viewer_clearance_hash=viewer_clearance_hash,
                 ):
                     self._send_304(etag, vary=_SCOPE_VARY_HEADERS)
                     return

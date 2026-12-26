@@ -3181,6 +3181,8 @@ def _init_recall_schema(conn: sqlite3.Connection) -> None:
             hits REAL NOT NULL,
             weight_boost REAL NOT NULL,
             last_traversed_epoch REAL NOT NULL,
+            source TEXT NOT NULL DEFAULT 'organic',
+            organic_hits REAL NOT NULL DEFAULT 0.0,
             PRIMARY KEY (src_id, dst_id, rel)
         );
 
@@ -3191,6 +3193,8 @@ def _init_recall_schema(conn: sqlite3.Connection) -> None:
             hits REAL NOT NULL,
             weight_boost REAL NOT NULL,
             last_traversed_epoch REAL NOT NULL,
+            source TEXT NOT NULL DEFAULT 'organic',
+            organic_hits REAL NOT NULL DEFAULT 0.0,
             PRIMARY KEY (src_id, dst_id, rel)
         );
 
@@ -3216,6 +3220,7 @@ def _init_recall_schema(conn: sqlite3.Connection) -> None:
     _ensure_docs_review_columns(conn)
     _ensure_docs_provenance_columns(conn)
     _ensure_docs_scope_column(conn)
+    _ensure_hebbian_source_columns(conn)
     chunk_mode = _create_chunk_tables(conn)
     conn.execute(
         "INSERT OR REPLACE INTO recall_meta(key, value) VALUES (?, ?)",
@@ -5698,6 +5703,8 @@ def _seed_historical_verified_citations_in_conn(
     if not {"edge_reinforcement_public", "edge_reinforcement_private"}.issubset(existing_tables):
         if not _ensure_hebbian_tables(conn):
             return counts
+    else:
+        _ensure_hebbian_source_columns(conn)
     counts["completed"] = True
 
     eff_now = time.time() if now_epoch is None else float(now_epoch)
@@ -5896,8 +5903,8 @@ def _seed_historical_verified_citations_in_conn(
         for s_id, d_id, rel, target_tbl in eligible[:eff_cap]:
             cur = conn.execute(
                 f"INSERT OR IGNORE INTO {target_tbl}"
-                "(src_id, dst_id, rel, hits, weight_boost, last_traversed_epoch) "
-                "VALUES (?, ?, ?, 1.0, ?, ?)",
+                "(src_id, dst_id, rel, hits, weight_boost, last_traversed_epoch, source, organic_hits) "
+                "VALUES (?, ?, ?, 1.0, ?, ?, 'backfill', 0.0)",
                 (s_id, d_id, rel, seed_boost, edge_epoch),
             )
             if cur.rowcount == 1:
@@ -5968,6 +5975,15 @@ def build_or_refresh_recall_index(
                         and _docs_has_provenance_columns(conn)
                         and _docs_has_scope_column(conn)
                     ):
+                        if _is_sqlite_writable(conn):
+                            try:
+                                if _ensure_hebbian_source_columns(conn):
+                                    conn.commit()
+                            except sqlite3.OperationalError:
+                                try:
+                                    conn.rollback()
+                                except sqlite3.Error:
+                                    pass
                         if (
                             backfill_hebbian
                             and bf_guards_ok
@@ -6363,6 +6379,42 @@ def _tokenize_fts5_query(query: str) -> str:
     return " OR ".join(tokens)
 
 
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    """Return column names for an allowlisted SQLite table via PRAGMA table_info."""
+    try:
+        return {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
+    except sqlite3.OperationalError:
+        return set()
+
+
+def _ensure_hebbian_source_columns(conn: sqlite3.Connection) -> bool:
+    """Idempotently add ``source`` and ``organic_hits`` columns to Hebbian tables.
+
+    Returns ``True`` when at least one column was added, ``False`` otherwise
+    (including read-only databases where ``ALTER TABLE`` fails safely).
+    """
+    added = False
+    for tbl in ("edge_reinforcement_public", "edge_reinforcement_private"):
+        cols = _table_columns(conn, tbl)
+        if not cols:
+            continue
+        try:
+            if "source" not in cols:
+                conn.execute(
+                    f"ALTER TABLE {tbl} ADD COLUMN source TEXT NOT NULL DEFAULT 'organic'"
+                )
+                added = True
+            if "organic_hits" not in cols:
+                conn.execute(
+                    f"ALTER TABLE {tbl} ADD COLUMN organic_hits REAL NOT NULL DEFAULT 0.0"
+                )
+                added = True
+        except sqlite3.OperationalError as exc:
+            _LOGGER.warning("Unable to migrate %s source columns (read-only DB?): %s", tbl, exc)
+            return False
+    return added
+
+
 def _ensure_hebbian_tables(conn: sqlite3.Connection) -> bool:
     """Create additive Hebbian reinforcement tables if absent; return False if DB is read-only."""
     try:
@@ -6375,6 +6427,8 @@ def _ensure_hebbian_tables(conn: sqlite3.Connection) -> bool:
                 hits REAL NOT NULL,
                 weight_boost REAL NOT NULL,
                 last_traversed_epoch REAL NOT NULL,
+                source TEXT NOT NULL DEFAULT 'organic',
+                organic_hits REAL NOT NULL DEFAULT 0.0,
                 PRIMARY KEY (src_id, dst_id, rel)
             );
 
@@ -6385,6 +6439,8 @@ def _ensure_hebbian_tables(conn: sqlite3.Connection) -> bool:
                 hits REAL NOT NULL,
                 weight_boost REAL NOT NULL,
                 last_traversed_epoch REAL NOT NULL,
+                source TEXT NOT NULL DEFAULT 'organic',
+                organic_hits REAL NOT NULL DEFAULT 0.0,
                 PRIMARY KEY (src_id, dst_id, rel)
             );
 
@@ -6407,6 +6463,7 @@ def _ensure_hebbian_tables(conn: sqlite3.Connection) -> bool:
             );
             """
         )
+        _ensure_hebbian_source_columns(conn)
         return True
     except sqlite3.OperationalError as exc:
         _LOGGER.warning("Unable to initialize Hebbian reinforcement tables: %s", exc)
@@ -6437,6 +6494,9 @@ def _upsert_hebbian_edges(
     now_epoch: float,
 ) -> int:
     """Apply bounded logarithmic Hebbian reinforcement for gated edges."""
+    if db_writable:
+        _ensure_hebbian_source_columns(conn)
+    tbl_cols_cache: dict[str, set[str]] = {}
     wrote_count = 0
     for (canon_src, canon_dst, rel), edge_priv in edge_privacy_map.items():
         sig_dec = evaluate_hebbian_signal_gate(
@@ -6462,31 +6522,73 @@ def _upsert_hebbian_edges(
         else:
             continue
 
-        prev_row = conn.execute(
-            f"SELECT hits, last_traversed_epoch FROM {target_tbl} "
-            "WHERE src_id = ? AND dst_id = ? AND rel = ?",
-            (canon_src, canon_dst, rel),
-        ).fetchone()
+        if target_tbl not in tbl_cols_cache:
+            tbl_cols_cache[target_tbl] = _table_columns(conn, target_tbl)
+        tcols = tbl_cols_cache[target_tbl]
+        has_src_cols = "source" in tcols and "organic_hits" in tcols
+
+        if has_src_cols:
+            prev_row = conn.execute(
+                f"SELECT hits, last_traversed_epoch, source, organic_hits FROM {target_tbl} "
+                "WHERE src_id = ? AND dst_id = ? AND rel = ?",
+                (canon_src, canon_dst, rel),
+            ).fetchone()
+        else:
+            prev_row = conn.execute(
+                f"SELECT hits, last_traversed_epoch FROM {target_tbl} "
+                "WHERE src_id = ? AND dst_id = ? AND rel = ?",
+                (canon_src, canon_dst, rel),
+            ).fetchone()
         if prev_row is not None:
             decayed_hits, _ = compute_hebbian_edge_boost(
                 float(prev_row["hits"]),
                 last_traversed_epoch=float(prev_row["last_traversed_epoch"]),
                 now_epoch=now_epoch,
             )
+            if has_src_cols:
+                prev_org = float(prev_row["organic_hits"] or 0.0)
+                if prev_org > 0.0:
+                    decayed_organic, _ = compute_hebbian_edge_boost(
+                        prev_org,
+                        last_traversed_epoch=float(prev_row["last_traversed_epoch"]),
+                        now_epoch=now_epoch,
+                    )
+                else:
+                    decayed_organic = 0.0
+                prev_src = str(prev_row["source"] or "organic")
+            else:
+                decayed_organic = 0.0
+                prev_src = "organic"
         else:
             decayed_hits = 0.0
+            decayed_organic = 0.0
+            prev_src = ""
         new_hits = decayed_hits + 1.0
+        new_organic = decayed_organic + 1.0
+        eff_source = str(signal_kind or "organic")
+        if eff_source == "backfill" and prev_src and prev_src != "backfill":
+            eff_source = prev_src
+        elif eff_source == "backfill":
+            eff_source = "organic"
         _dec_after, new_boost = compute_hebbian_edge_boost(
             new_hits,
             last_traversed_epoch=now_epoch,
             now_epoch=now_epoch,
         )
-        conn.execute(
-            f"INSERT OR REPLACE INTO {target_tbl}"
-            "(src_id, dst_id, rel, hits, weight_boost, last_traversed_epoch) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (canon_src, canon_dst, rel, new_hits, new_boost, now_epoch),
-        )
+        if has_src_cols:
+            conn.execute(
+                f"INSERT OR REPLACE INTO {target_tbl}"
+                "(src_id, dst_id, rel, hits, weight_boost, last_traversed_epoch, source, organic_hits) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (canon_src, canon_dst, rel, new_hits, new_boost, now_epoch, eff_source, new_organic),
+            )
+        else:
+            conn.execute(
+                f"INSERT OR REPLACE INTO {target_tbl}"
+                "(src_id, dst_id, rel, hits, weight_boost, last_traversed_epoch) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (canon_src, canon_dst, rel, new_hits, new_boost, now_epoch),
+            )
         wrote_count += 1
     return wrote_count
 
@@ -11096,6 +11198,9 @@ def backfill_verified_card_citations(
                 now_epoch=c_ep,
                 lattice=eff_lattice,
                 cap_includes_existing=True,
+                source="backfill",
+                organic_delta=0.0,
+                insert_only=True,
             )
             sharded_seeded += int(sres.get("hebbian_edges_reinforced") or 0)
             sharded_skipped += int(sres.get("edges_skipped_existing") or 0)
@@ -11245,6 +11350,9 @@ def backfill_verified_card_citations(
                                     now_epoch=c_ep,
                                     lattice=eff_lattice,
                                     cap_includes_existing=True,
+                                    source="backfill",
+                                    organic_delta=0.0,
+                                    insert_only=True,
                                 )
                                 sharded_seeded += int(sres.get("hebbian_edges_reinforced") or 0)
                                 sharded_skipped += int(sres.get("edges_skipped_existing") or 0)
@@ -14306,6 +14414,174 @@ def aggregate_epic_index_sharded(
     )
 
 
+_GRAPH_DOC_COLUMNS: tuple[str, ...] = (
+    "doc_id",
+    "kind",
+    "epic_id",
+    "card_id",
+    "title",
+    "status",
+    "provenance_tier",
+    "review_status",
+    "rel_path",
+    "mtime_ns",
+    "updated_epoch",
+    "visibility",
+    "is_private",
+    "scope_id",
+)
+
+
+def _graph_doc_select_sql(conn: sqlite3.Connection, *, include_mount_id: bool = False) -> str:
+    """Return explicit non-``body`` column list present on ``docs`` for graph export."""
+    avail = _table_columns(conn, "docs")
+    want = list(_GRAPH_DOC_COLUMNS)
+    if include_mount_id:
+        want.append("mount_id")
+    cols = [c for c in want if c in avail]
+    if not cols:
+        return "doc_id"
+    return ", ".join(cols)
+
+
+def _read_hebbian_graph_rows(
+    conn: sqlite3.Connection,
+    table_name: str,
+    dest: dict[tuple[str, str, str], tuple[float, float, str, float]],
+) -> None:
+    """Read Hebbian edge reinforcement rows safely on both pre-v2.8.1 and v2.8.1+ DBs."""
+    cols = _table_columns(conn, table_name)
+    if not cols:
+        return
+    has_source = "source" in cols
+    has_organic = "organic_hits" in cols
+    sel_parts = ["src_id", "dst_id", "rel", "hits", "last_traversed_epoch"]
+    if has_source:
+        sel_parts.append("source")
+    if has_organic:
+        sel_parts.append("organic_hits")
+    for hrow in conn.execute(f"SELECT {', '.join(sel_parts)} FROM {table_name}").fetchall():
+        hkey = (str(hrow["src_id"]), str(hrow["dst_id"]), str(hrow["rel"]))
+        h_hits = float(hrow["hits"])
+        h_ep = float(hrow["last_traversed_epoch"])
+        h_src = str(hrow["source"] or "organic") if has_source else "organic"
+        h_org = float(hrow["organic_hits"] or 0.0) if has_organic else 0.0
+        prev_h = dest.get(hkey)
+        if prev_h is None:
+            dest[hkey] = (h_hits, h_ep, h_src, h_org)
+        else:
+            p_hits, p_ep, p_src, p_org = prev_h
+            keep_live_src = (
+                p_src if (h_src == "backfill" and p_src and p_src != "backfill" and p_org > 0.0) else h_src
+            )
+            if h_ep > p_ep or (h_ep == p_ep and (h_org > p_org or h_hits > p_hits)):
+                dest[hkey] = (h_hits, h_ep, keep_live_src, max(h_org, p_org))
+            elif h_org > p_org:
+                dest[hkey] = (p_hits, p_ep, keep_live_src, h_org)
+
+
+def _compute_top_shared_paths(
+    *,
+    allowed_nodes: set[str],
+    doc_records: Mapping[str, Mapping[str, Any]],
+    doc_meta_by_id: Mapping[str, Mapping[str, Any]] | None,
+    private_flags: Mapping[str, bool],
+    eff_exclude_private: bool,
+    root: Path | None = None,
+    mount_registry: Any = None,
+    limit: int = 15,
+) -> list[dict[str, Any]]:
+    """Compute privacy-filtered cross-epic ``owns_paths`` hotspots strictly over ``allowed_nodes``."""
+    if not doc_meta_by_id or limit <= 0:
+        return []
+    path_epics: dict[str, set[str]] = {}
+    path_cards: dict[str, set[str]] = {}
+    has_non_public_mount = (
+        _registry_has_non_public_posix_mount(mount_registry)
+        if (eff_exclude_private and mount_registry is not None)
+        else False
+    )
+    non_public_mount_ids: set[str] = set()
+    if eff_exclude_private and mount_registry is not None:
+        try:
+            for mid in mount_registry.list_mounts():
+                mreg = mount_registry.get_mount(mid)
+                if str(getattr(mreg, "default_scope", "") or "") != cns_storage.SCOPE_PUBLIC:
+                    non_public_mount_ids.add(str(mid))
+        except Exception:  # noqa: BLE001
+            pass
+    mount_scope_cache: dict[str, bool] = {}
+
+    for did in sorted(allowed_nodes):
+        if eff_exclude_private and private_flags.get(did, False):
+            continue
+        md = doc_meta_by_id.get(did)
+        if not isinstance(md, Mapping):
+            continue
+        raw_paths = md.get("owns_paths")
+        if not isinstance(raw_paths, (list, tuple)):
+            continue
+        drow = doc_records.get(did) or {}
+        ep_id = str(drow.get("epic_id") or "").strip()
+        if not ep_id:
+            continue
+        seen_for_doc: set[str] = set()
+        for raw_p in raw_paths:
+            clean = str(raw_p or "").strip().replace("\\", "/")
+            while clean.startswith("./"):
+                clean = clean[2:]
+            clean = clean.lstrip("/")
+            if not clean or clean in seen_for_doc:
+                continue
+            if ".." in clean.split("/"):
+                continue
+            if eff_exclude_private:
+                if (
+                    _is_local_private_rel_posix(clean)
+                    or clean == "internal"
+                    or clean.startswith("internal/")
+                    or clean == ".private-provenance"
+                    or clean.startswith(".private-provenance/")
+                ):
+                    continue
+                if non_public_mount_ids and ":" in clean:
+                    pfx = clean.split(":", 1)[0]
+                    if pfx in non_public_mount_ids:
+                        continue
+                if has_non_public_mount and mount_registry is not None and root is not None:
+                    is_priv_m = mount_scope_cache.get(clean)
+                    if is_priv_m is None:
+                        m_ov = _mount_default_scope_for_path(mount_registry, root / clean)
+                        is_priv_m = bool(
+                            m_ov == _SCOPE_CONFLICT
+                            or (m_ov is not None and m_ov != cns_storage.SCOPE_PUBLIC)
+                        )
+                        mount_scope_cache[clean] = is_priv_m
+                    if is_priv_m:
+                        continue
+            seen_for_doc.add(clean)
+            path_epics.setdefault(clean, set()).add(ep_id)
+            path_cards.setdefault(clean, set()).add(did)
+
+    entries: list[dict[str, Any]] = []
+    for path_str, epics_set in path_epics.items():
+        if len(epics_set) < 2:
+            continue
+        cards_sorted = sorted(path_cards[path_str])
+        epics_sorted = sorted(epics_set)
+        entries.append(
+            {
+                "path": path_str,
+                "epic_count": len(epics_sorted),
+                "card_count": len(cards_sorted),
+                "epics": epics_sorted,
+                "sample_node_ids": cards_sorted[:6],
+            }
+        )
+    entries.sort(key=lambda e: (-int(e["epic_count"]), -int(e["card_count"]), str(e["path"])))
+    return entries[: int(limit)]
+
+
 def _assemble_recall_graph_payload(
     *,
     root: Path,
@@ -14317,9 +14593,11 @@ def _assemble_recall_graph_payload(
     doc_scopes: Mapping[str, str],
     private_flags: Mapping[str, bool],
     raw_edges: Sequence[tuple[str, str, str, float]],
-    hebbian_rows: Mapping[tuple[str, str, str], tuple[float, float]],
+    hebbian_rows: Mapping[tuple[str, str, str], tuple[Any, ...]],
     now_epoch: float,
     visibility_decision: str,
+    doc_meta_by_id: Mapping[str, Mapping[str, Any]] | None = None,
+    mount_registry: Any = None,
 ) -> dict[str, Any]:
     """Build privacy-filtered Hebbian GraphRAG visualization payload from pre-filtered nodes & edges."""
     # Canonicalize undirected/symmetric edges (owns_paths, contradicts) so each pair is rendered once,
@@ -14331,24 +14609,34 @@ def _assemble_recall_graph_payload(
         is_sym = rel in _SYMMETRIC_RELATIONS
         c_src, c_dst = (src, dst) if (not is_sym or src <= dst) else (dst, src)
 
-        candidates: list[tuple[float, float]] = []
-        h_fwd = hebbian_rows.get((src, dst, rel))
-        if h_fwd is not None:
-            candidates.append(h_fwd)
-        if is_sym:
-            h_rev = hebbian_rows.get((dst, src, rel))
-            if h_rev is not None:
-                candidates.append(h_rev)
+        candidates: list[tuple[float, float, str, float]] = []
+        for h_entry in (hebbian_rows.get((src, dst, rel)), hebbian_rows.get((dst, src, rel)) if is_sym else None):
+            if h_entry is None:
+                continue
+            if len(h_entry) >= 4:
+                candidates.append((float(h_entry[0]), float(h_entry[1]), str(h_entry[2] or "organic"), float(h_entry[3])))
+            else:
+                candidates.append((float(h_entry[0]), float(h_entry[1]), "organic", 0.0))
 
         decayed_hits = 0.0
+        decayed_organic = 0.0
+        edge_source = ""
         boost = 1.0
         last_ep: float | None = None
-        for cand_hits, cand_ep in candidates:
+        for cand_hits, cand_ep, cand_src, cand_org in candidates:
             c_dec, c_boost = compute_hebbian_edge_boost(
                 cand_hits,
                 last_traversed_epoch=cand_ep,
                 now_epoch=now_epoch,
             )
+            if cand_org > 0.0:
+                c_org_dec, _ = compute_hebbian_edge_boost(
+                    cand_org,
+                    last_traversed_epoch=cand_ep,
+                    now_epoch=now_epoch,
+                )
+            else:
+                c_org_dec = 0.0
             if (
                 last_ep is None
                 or c_boost > boost
@@ -14357,8 +14645,19 @@ def _assemble_recall_graph_payload(
                 decayed_hits = c_dec
                 boost = c_boost
                 last_ep = float(cand_ep)
+                if not (edge_source and edge_source != "backfill" and decayed_organic > 0.0 and cand_src == "backfill"):
+                    edge_source = cand_src
+            if c_org_dec > decayed_organic:
+                decayed_organic = c_org_dec
+                if cand_src and cand_src != "backfill":
+                    edge_source = cand_src
 
         eff_wt = float(base_wt) * float(boost)
+        is_reinforced = bool(boost > 1.0001)
+        if not is_reinforced and last_ep is None:
+            edge_source = ""
+            decayed_organic = 0.0
+        is_live_recall = bool(decayed_organic > 0.0)
         key = (c_src, c_dst, rel)
         prev = merged_edges.get(key)
         if prev is None:
@@ -14373,9 +14672,12 @@ def _assemble_recall_graph_payload(
                 "base_weight": round(float(base_wt), 4),
                 "hebbian_boost": round(float(boost), 4),
                 "hebbian_hits": round(float(decayed_hits), 3),
+                "organic_hits": round(float(decayed_organic), 3),
+                "source": edge_source,
+                "is_live_recall": is_live_recall,
                 "effective_weight": round(float(eff_wt), 4),
                 "last_traversed_epoch": round(last_ep, 2) if last_ep is not None else None,
-                "reinforced": bool(boost > 1.0001),
+                "reinforced": is_reinforced,
                 "cross_epic": cross_epic,
             }
         else:
@@ -14383,9 +14685,17 @@ def _assemble_recall_graph_payload(
                 prev["base_weight"] = round(float(base_wt), 4)
             if float(boost) > float(prev["hebbian_boost"]):
                 prev["hebbian_boost"] = round(float(boost), 4)
-                prev["reinforced"] = bool(boost > 1.0001)
+                prev["reinforced"] = is_reinforced
             if float(decayed_hits) > float(prev["hebbian_hits"]):
                 prev["hebbian_hits"] = round(float(decayed_hits), 3)
+            if float(decayed_organic) > float(prev["organic_hits"]):
+                prev["organic_hits"] = round(float(decayed_organic), 3)
+                prev["is_live_recall"] = bool(decayed_organic > 0.0)
+            if edge_source and (
+                not prev["source"]
+                or (prev["source"] == "backfill" and edge_source != "backfill")
+            ):
+                prev["source"] = edge_source
             if float(eff_wt) > float(prev["effective_weight"]):
                 prev["effective_weight"] = round(float(eff_wt), 4)
             if last_ep is not None and (
@@ -14403,6 +14713,8 @@ def _assemble_recall_graph_payload(
     node_max_boost: dict[str, float] = {}
     by_rel: dict[str, int] = {}
     reinforced_edges = 0
+    live_reinforced_edges = 0
+    backfill_reinforced_edges = 0
     cross_epic_edges = 0
     max_global_boost = 1.0
 
@@ -14416,6 +14728,10 @@ def _assemble_recall_graph_payload(
         by_rel[rel] = by_rel.get(rel, 0) + 1
         if edge["reinforced"]:
             reinforced_edges += 1
+            if edge["is_live_recall"]:
+                live_reinforced_edges += 1
+            else:
+                backfill_reinforced_edges += 1
             reinf_deg_map[u] = reinf_deg_map.get(u, 0) + 1
             reinf_deg_map[v] = reinf_deg_map.get(v, 0) + 1
         if edge["cross_epic"]:
@@ -14468,6 +14784,16 @@ def _assemble_recall_graph_payload(
             }
         )
 
+    top_shared_paths = _compute_top_shared_paths(
+        allowed_nodes=allowed_nodes,
+        doc_records=doc_records,
+        doc_meta_by_id=doc_meta_by_id,
+        private_flags=private_flags,
+        eff_exclude_private=eff_exclude_private,
+        root=root,
+        mount_registry=mount_registry,
+        limit=15,
+    )
     connected_nodes = sum(1 for n in nodes_out if int(n["degree"]) > 0)
     return {
         "ok": True,
@@ -14481,6 +14807,8 @@ def _assemble_recall_graph_payload(
             "isolated_nodes": len(nodes_out) - connected_nodes,
             "total_edges": len(edges_out),
             "reinforced_edges": reinforced_edges,
+            "live_reinforced_edges": live_reinforced_edges,
+            "backfill_reinforced_edges": backfill_reinforced_edges,
             "cross_epic_edges": cross_epic_edges,
             "max_boost": round(max_global_boost, 4),
             "half_life_days": float(DEFAULT_HEBBIAN_HALF_LIFE_DAYS),
@@ -14490,6 +14818,7 @@ def _assemble_recall_graph_payload(
             "by_kind": by_kind,
             "by_rel": by_rel,
             "by_provenance": by_provenance,
+            "top_shared_paths": top_shared_paths,
         },
         "meta": {
             "schema_version": SCHEMA_VERSION,
@@ -14526,6 +14855,8 @@ def _empty_recall_graph_payload(
             "isolated_nodes": 0,
             "total_edges": 0,
             "reinforced_edges": 0,
+            "live_reinforced_edges": 0,
+            "backfill_reinforced_edges": 0,
             "cross_epic_edges": 0,
             "max_boost": 1.0,
             "half_life_days": float(DEFAULT_HEBBIAN_HALF_LIFE_DAYS),
@@ -14535,6 +14866,7 @@ def _empty_recall_graph_payload(
             "by_kind": {},
             "by_rel": {},
             "by_provenance": {},
+            "top_shared_paths": [],
         },
         "meta": {
             "schema_version": SCHEMA_VERSION,
@@ -14613,16 +14945,18 @@ def _export_recall_graph_via_shard_provider(
 
     visible_shards = shards_mod._visible_unlocked_shards(shard_provider, eff_viewer)
     doc_records: dict[str, dict[str, Any]] = {}
+    doc_meta_all: dict[str, dict[str, Any]] = {}
     doc_scopes: dict[str, str] = {}
     private_flags: dict[str, bool] = {}
     allowed_nodes: set[str] = set()
     raw_shard_edges: list[tuple[str, str, str, float, str]] = []
-    hebbian_rows: dict[tuple[str, str, str], tuple[float, float]] = {}
+    hebbian_rows: dict[tuple[str, str, str], tuple[float, float, str, float]] = {}
 
     for sc in visible_shards:
         sconn = shard_provider.open_shard(sc)
+        shard_tables = _get_existing_tables(sconn)
         shard_meta_by_id: dict[str, dict[str, Any]] = {}
-        if eff_sidecar_map:
+        if "doc_meta" in shard_tables:
             for mrow in sconn.execute("SELECT doc_id, meta_json FROM doc_meta").fetchall():
                 try:
                     parsed_m = json.loads(str(mrow["meta_json"] or "{}"))
@@ -14630,7 +14964,8 @@ def _export_recall_graph_via_shard_provider(
                     _LOGGER.debug("Ignoring invalid shard doc_meta JSON: %s", exc)
                     parsed_m = {}
                 shard_meta_by_id[str(mrow["doc_id"])] = parsed_m if isinstance(parsed_m, dict) else {}
-        for drow in sconn.execute("SELECT * FROM docs WHERE scope_id = ?", (sc,)).fetchall():
+        doc_cols_sql = _graph_doc_select_sql(sconn, include_mount_id=True)
+        for drow in sconn.execute(f"SELECT {doc_cols_sql} FROM docs WHERE scope_id = ?", (sc,)).fetchall():
             dd = dict(drow)
             did = str(dd["doc_id"])
             if str(dd.get("scope_id")) != sc:
@@ -14679,23 +15014,19 @@ def _export_recall_graph_via_shard_provider(
             if not eff_viewer.can_see(eff_doc_sc):
                 continue
             doc_records[did] = dd
+            if did in shard_meta_by_id:
+                doc_meta_all[did] = shard_meta_by_id[did]
             doc_scopes[did] = eff_doc_sc
             private_flags[did] = bool(eff_doc_sc != cns_storage.SCOPE_PUBLIC or int(dd.get("is_private") or 0))
             allowed_nodes.add(did)
 
-        for erow in sconn.execute("SELECT src_id, dst_id, rel, weight FROM shard_edges").fetchall():
-            raw_shard_edges.append(
-                (str(erow["src_id"]), str(erow["dst_id"]), str(erow["rel"]), float(erow["weight"]), sc)
-            )
-        for hrow in sconn.execute(
-            "SELECT src_id, dst_id, rel, hits, last_traversed_epoch FROM edge_reinforcement"
-        ).fetchall():
-            hkey = (str(hrow["src_id"]), str(hrow["dst_id"]), str(hrow["rel"]))
-            h_hits = float(hrow["hits"])
-            h_ep = float(hrow["last_traversed_epoch"])
-            prev_h = hebbian_rows.get(hkey)
-            if prev_h is None or h_ep > prev_h[1]:
-                hebbian_rows[hkey] = (h_hits, h_ep)
+        if "shard_edges" in shard_tables:
+            for erow in sconn.execute("SELECT src_id, dst_id, rel, weight FROM shard_edges").fetchall():
+                raw_shard_edges.append(
+                    (str(erow["src_id"]), str(erow["dst_id"]), str(erow["rel"]), float(erow["weight"]), sc)
+                )
+        if "edge_reinforcement" in shard_tables:
+            _read_hebbian_graph_rows(sconn, "edge_reinforcement", hebbian_rows)
 
     filtered_edges: list[tuple[str, str, str, float]] = []
     for src, dst, rel, wt, shard_sc in raw_shard_edges:
@@ -14722,6 +15053,8 @@ def _export_recall_graph_via_shard_provider(
         hebbian_rows=hebbian_rows,
         now_epoch=now_epoch,
         visibility_decision=gate_base,
+        doc_meta_by_id=doc_meta_all,
+        mount_registry=eff_mreg_loaded,
     )
 
 
@@ -14957,9 +15290,10 @@ def export_recall_graph(
                     now_epoch=eff_now,
                     index_available=False,
                 )
+            doc_cols_sql = _graph_doc_select_sql(conn, include_mount_id=False)
             doc_records: dict[str, dict[str, Any]] = {
                 str(r["doc_id"]): dict(r)
-                for r in conn.execute("SELECT * FROM docs").fetchall()
+                for r in conn.execute(f"SELECT {doc_cols_sql} FROM docs").fetchall()
             }
             meta_by_id: dict[str, dict[str, Any]] = {}
             if "doc_meta" in existing_tables:
@@ -15009,19 +15343,11 @@ def export_recall_graph(
                 if (eff_exclude_private or eff_static)
                 else ("edge_reinforcement_public", "edge_reinforcement_private")
             )
-            hebbian_rows: dict[tuple[str, str, str], tuple[float, float]] = {}
+            hebbian_rows: dict[tuple[str, str, str], tuple[float, float, str, float]] = {}
             for rtbl in hebbian_read_tables:
                 if rtbl not in existing_tables:
                     continue
-                for hrow in conn.execute(
-                    f"SELECT src_id, dst_id, rel, hits, last_traversed_epoch FROM {rtbl}"
-                ).fetchall():
-                    hkey = (str(hrow["src_id"]), str(hrow["dst_id"]), str(hrow["rel"]))
-                    h_hits = float(hrow["hits"])
-                    h_epoch = float(hrow["last_traversed_epoch"])
-                    prev_h = hebbian_rows.get(hkey)
-                    if prev_h is None or h_epoch > prev_h[1]:
-                        hebbian_rows[hkey] = (h_hits, h_epoch)
+                _read_hebbian_graph_rows(conn, rtbl, hebbian_rows)
 
             raw_edges: list[tuple[str, str, str, float]] = (
                 [
@@ -15047,6 +15373,8 @@ def export_recall_graph(
         hebbian_rows=hebbian_rows,
         now_epoch=eff_now,
         visibility_decision=gate_base,
+        doc_meta_by_id=meta_by_id,
+        mount_registry=eff_reg,
     )
 
 

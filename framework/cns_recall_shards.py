@@ -305,6 +305,8 @@ _SHARD_CORE_DDL: tuple[str, ...] = (
         hits REAL NOT NULL DEFAULT 0.0,
         weight_boost REAL NOT NULL DEFAULT 0.0,
         last_traversed_epoch REAL NOT NULL DEFAULT 0.0,
+        source TEXT NOT NULL DEFAULT 'organic',
+        organic_hits REAL NOT NULL DEFAULT 0.0,
         PRIMARY KEY (src_id, dst_id, rel)
     )
     """,
@@ -744,6 +746,31 @@ def _get_meta(conn: sqlite3.Connection, key: str, default: str = "") -> str:
     return str(row[0]) if row is not None else default
 
 
+def _ensure_edge_reinforcement_columns(conn: sqlite3.Connection) -> bool:
+    """Idempotently add ``source`` and ``organic_hits`` columns to ``edge_reinforcement``.
+
+    Returns ``True`` if any column was added, ``False`` otherwise (including
+    read-only shards where ``ALTER TABLE`` fails safely).
+    """
+    try:
+        cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(edge_reinforcement)").fetchall()}
+    except sqlite3.OperationalError:
+        return False
+    if not cols:
+        return False
+    added = False
+    try:
+        if "source" not in cols:
+            conn.execute("ALTER TABLE edge_reinforcement ADD COLUMN source TEXT NOT NULL DEFAULT 'organic'")
+            added = True
+        if "organic_hits" not in cols:
+            conn.execute("ALTER TABLE edge_reinforcement ADD COLUMN organic_hits REAL NOT NULL DEFAULT 0.0")
+            added = True
+    except sqlite3.OperationalError:
+        return False
+    return added
+
+
 def init_shard_schema(conn: sqlite3.Connection, scope_id: ScopeId) -> None:
     """Create all per-scope recall shard tables and validate scope binding.
 
@@ -765,6 +792,8 @@ def init_shard_schema(conn: sqlite3.Connection, scope_id: ScopeId) -> None:
         dirty = True
     else:
         fts_mode = _get_meta(conn, "fts_mode", "") or "fts5"
+        if _ensure_edge_reinforcement_columns(conn):
+            dirty = True
     existing_scope = _get_meta(conn, "scope_id", "")
     if existing_scope and existing_scope != valid:
         raise ScopeViolationError(
@@ -2003,29 +2032,68 @@ class SqliteRecallShardProvider:
         delta_hits: float = 1.0,
         weight_boost: float = 0.0,
         now_epoch: float = 0.0,
+        source: str = "organic",
+        organic_delta: float | None = None,
+        insert_only: bool = False,
         mode: ShardMode | None = None,
     ) -> None:
         """Insert or increment an edge reinforcement record strictly inside ``scope_id``'s shard."""
         valid = validate_scope_id(scope_id)
         conn = self.open_shard(valid, mode=mode)
-        existing = conn.execute(
-            "SELECT hits, weight_boost FROM edge_reinforcement WHERE src_id = ? AND dst_id = ? AND rel = ?",
-            (str(src_id), str(dst_id), str(rel)),
-        ).fetchone()
+        _ensure_edge_reinforcement_columns(conn)
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(edge_reinforcement)").fetchall()}
+        has_src_cols = "source" in cols and "organic_hits" in cols
+        eff_org_delta = float(delta_hits) if organic_delta is None else float(organic_delta)
+        eff_src = str(source or "organic")
+
+        if has_src_cols:
+            existing = conn.execute(
+                "SELECT hits, weight_boost, source, organic_hits FROM edge_reinforcement "
+                "WHERE src_id = ? AND dst_id = ? AND rel = ?",
+                (str(src_id), str(dst_id), str(rel)),
+            ).fetchone()
+        else:
+            existing = conn.execute(
+                "SELECT hits, weight_boost FROM edge_reinforcement WHERE src_id = ? AND dst_id = ? AND rel = ?",
+                (str(src_id), str(dst_id), str(rel)),
+            ).fetchone()
+        if insert_only and existing is not None:
+            return
         if existing is not None:
             new_hits = float(existing["hits"]) + float(delta_hits)
             new_boost = max(float(existing["weight_boost"]), float(weight_boost))
+            if has_src_cols:
+                prev_src = str(existing["source"] or "organic")
+                prev_org = float(existing["organic_hits"] or 0.0)
+                new_org = prev_org + eff_org_delta
+                if eff_src == "backfill" and prev_src and prev_src != "backfill":
+                    eff_src = prev_src
+            else:
+                new_org = eff_org_delta
         else:
             new_hits = float(delta_hits)
             new_boost = float(weight_boost)
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO edge_reinforcement (
-                src_id, dst_id, rel, hits, weight_boost, last_traversed_epoch
-            ) VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (str(src_id), str(dst_id), str(rel), new_hits, new_boost, float(now_epoch)),
-        )
+            new_org = eff_org_delta
+
+        sql_verb = "INSERT OR IGNORE" if insert_only else "INSERT OR REPLACE"
+        if has_src_cols:
+            conn.execute(
+                f"""
+                {sql_verb} INTO edge_reinforcement (
+                    src_id, dst_id, rel, hits, weight_boost, last_traversed_epoch, source, organic_hits
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (str(src_id), str(dst_id), str(rel), new_hits, new_boost, float(now_epoch), eff_src, new_org),
+            )
+        else:
+            conn.execute(
+                f"""
+                {sql_verb} INTO edge_reinforcement (
+                    src_id, dst_id, rel, hits, weight_boost, last_traversed_epoch
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (str(src_id), str(dst_id), str(rel), new_hits, new_boost, float(now_epoch)),
+            )
         conn.commit()
 
     def get_hebbian_reinforcement(
@@ -2040,6 +2108,14 @@ class SqliteRecallShardProvider:
         """Read ``edge_reinforcement`` rows strictly inside ``scope_id``'s shard."""
         valid = validate_scope_id(scope_id)
         conn = self.open_shard(valid, mode=mode)
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(edge_reinforcement)").fetchall()}
+        has_source = "source" in cols
+        has_organic = "organic_hits" in cols
+        sel_cols = ["src_id", "dst_id", "rel", "hits", "weight_boost", "last_traversed_epoch"]
+        if has_source:
+            sel_cols.append("source")
+        if has_organic:
+            sel_cols.append("organic_hits")
         clauses: list[str] = []
         params: list[Any] = []
         if src_id is not None:
@@ -2053,7 +2129,7 @@ class SqliteRecallShardProvider:
             params.append(str(rel))
         where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = conn.execute(
-            f"SELECT src_id, dst_id, rel, hits, weight_boost, last_traversed_epoch "
+            f"SELECT {', '.join(sel_cols)} "
             f"FROM edge_reinforcement{where_sql} ORDER BY src_id, dst_id, rel",
             tuple(params),
         ).fetchall()
@@ -2066,6 +2142,8 @@ class SqliteRecallShardProvider:
                 "hits": float(r["hits"]),
                 "weight_boost": float(r["weight_boost"]),
                 "last_traversed_epoch": float(r["last_traversed_epoch"]),
+                "source": str(r["source"] or "organic") if has_source else "organic",
+                "organic_hits": float(r["organic_hits"] or 0.0) if has_organic else 0.0,
             }
             for r in rows
         ]
@@ -3290,6 +3368,7 @@ def record_sharded_hebbian_query_outcome(
             rel,
             delta_hits=1.0,
             now_epoch=now_epoch,
+            source="anchor_coactivation",
             mode=mode,
         )
         edges_reinforced += 1
@@ -3571,6 +3650,7 @@ def confirm_sharded_hebbian_followup(
             rel,
             delta_hits=1.0,
             now_epoch=eff_now,
+            source="confirmed_exposure",
             mode=mode,
         )
         reinforced_count += 1
@@ -3624,6 +3704,9 @@ def reinforce_sharded_verified_citations(
     writable_scopes: Iterable[ScopeId] | None = None,
     mode: ShardMode | None = None,
     cap_includes_existing: bool = False,
+    source: str = "verified_citation",
+    organic_delta: float | None = None,
+    insert_only: bool = False,
 ) -> dict[str, Any]:
     """Directly reinforce verified structural citations of a completed card in sharded mode.
 
@@ -3783,7 +3866,16 @@ def reinforce_sharded_verified_citations(
     for src, dst, rel in candidate_keys:
         if not cap_includes_existing and len(reinforced) >= eff_cap:
             break
-        if eff_cooldown > 0.0:
+        if insert_only:
+            prev = tgt_conn.execute(
+                "SELECT last_traversed_epoch FROM edge_reinforcement "
+                "WHERE src_id = ? AND dst_id = ? AND rel = ?",
+                (src, dst, rel),
+            ).fetchone()
+            if prev is not None:
+                skipped_existing += 1
+                continue
+        elif eff_cooldown > 0.0:
             prev = tgt_conn.execute(
                 "SELECT last_traversed_epoch FROM edge_reinforcement "
                 "WHERE src_id = ? AND dst_id = ? AND rel = ?",
@@ -3799,6 +3891,9 @@ def reinforce_sharded_verified_citations(
             rel,
             delta_hits=1.0,
             now_epoch=eff_now,
+            source=source,
+            organic_delta=organic_delta,
+            insert_only=insert_only,
             mode=mode,
         )
         reinforced.append([src, dst, rel])
