@@ -1,7 +1,7 @@
 ---
 id: EPIC_063_HEB
 title: "Hebbian Memory Graph UX Overhaul & DOC-05 Legacy Polish (v2.8.1)"
-status: active
+status: complete
 scope: "Overhaul Graphs -> Hebbian Memory UX (distinct lenses, HiDPI Canvas renderer, configurable Edge Limit, relation filters, Epic Macro View, disambiguated labels, Operator Insights sidebar, live vs backfill heat) and downgrade DOC-05 legacy complete pre-ledger epics to INFO."
 supersedes: []
 superseded_by: []

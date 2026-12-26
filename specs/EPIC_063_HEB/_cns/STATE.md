@@ -1,6 +1,6 @@
 # Hebbian Memory Graph UX Overhaul & DOC-05 Legacy Polish (v2.8.1): live state
 
-Last checkpoint: **2026-12-25 20:28 ET** (`_cns/` created). `epic.py checkpoint` rewrites this stamp with the current ET time after render and `validate --strict` succeed; history is in `LOG/`.
+Last checkpoint: **2026-12-25 21:10 ET** (`_cns/` created). `epic.py checkpoint` rewrites this stamp with the current ET time after render and `validate --strict` succeed; history is in `LOG/`.
 
 ## Read in this order
 
