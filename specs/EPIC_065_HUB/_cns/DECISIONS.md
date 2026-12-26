@@ -98,3 +98,16 @@ Open questions for a person are not entries here: put them on the card they bloc
 - **standing:** true
 - **reviewed_by_owner:** yes
 - **source:** Chat 2026-12-26 10:06 ET; `specs/EPIC_065_HUB/065_003_HUB_UX_GAME_MECHANICS_AND_SEASON_ZERO.md`.
+
+## D-20261226-07 — Full-System Launch Strategy (Build Complete v1 Hub Before Public Promotion)
+
+- **date/time (ET):** 2026-12-26 10:15
+- **by:** Project Owner
+- **decision:** Build the complete v1 SwarmCNS Hub end-to-end (`S1` Core/CLI/OIDC → `S2` Cloudflare Edge/D1/Security → `S3` Web UI/Highlights/Auto-Distribution + Season 0 Flagship Swarms incl. `swarm-wars-ctf` → `S4` Launch Gate) before public promotion, rather than launching a standalone dead-end static pilot. `S1-05` (`swarm-wars-ctf`) serves as the marquee Season 0 launch Duel inside the live `hub.swarmcns.ai` ecosystem from Day 1.
+- **verbatim:** "Well, the thing is, if Wave Zero actually got a lot of attention, there'd be nowhere for them to go to continue. That sort of argues for actually just building the whole system and promoting it with some Wave Zero kinds of wars."
+- **rationale:** Captures viral launch traffic (HN, X, Reddit) onto a retention-ready platform with permanent `/@handle` profiles, multiple live Duels & Open Swarms, embeddable GitHub badges, proposal submission, and automated distribution — avoiding burning the first big attention spike on a dead-end single-repo page.
+- **supersedes:** []
+- **amends:** ["D-20261226-06"]
+- **standing:** true
+- **reviewed_by_owner:** yes
+- **source:** Chat 2026-12-26 10:14 ET.
