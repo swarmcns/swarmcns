@@ -8,7 +8,7 @@
 
 #### Stream (no stream)
 
-- [S1-01](../work/S1-01.md) — Hub protocol schema, cns/hub.yaml Thin-Repo allowlist, offline gates & Lean 4 #90-#95
+- [S2-01](../work/S2-01.md) — Companion repo swarmcns/swarmcns-hub bootstrap, wrangler.jsonc, D1 0001_init.sql & Miniflare harness
 
 ## In progress
 
@@ -24,7 +24,7 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-10 cards: S1-01 (todo) → S1-03 (todo) → S2-02 (todo) → S2-03 (todo) → S2-05 (todo) → S2-06 (todo) → S3-01 (todo) → S3-02 (todo) → S3-04 (todo) → S4-01 (todo)
+9 cards: S2-01 (todo) → S2-02 (todo) → S2-03 (todo) → S2-05 (todo) → S2-06 (todo) → S3-01 (todo) → S3-02 (todo) → S3-04 (todo) → S4-01 (todo)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -34,13 +34,6 @@ graph TD
   classDef in_progress fill:#dbeafe,stroke:#1d4ed8
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
-  subgraph stage_S1 [S1]
-    S1_01["S1-01 · Hub protocol schema, cns/hub.yaml Thin-Repo allowlist, offl…"]:::todo
-    S1_02["S1-02 · SSRF-pinned Hub client & cns hub / cns join --hub --sandbox…"]:::todo
-    S1_03["S1-03 · Apache-2.0 two-stage OIDC Hub CI reporter (actions/cns-hub-…"]:::todo
-    S1_04["S1-04 · CnsHubCredLedger.tla, Hub AST ratchets, Handbook #51 & Dash…"]:::todo
-    S1_05["S1-05 · Zero-throwaway Pilot #0: swarm-wars-ctf Code-a-Bot Tourname…"]:::todo
-  end
   subgraph stage_S2 [S2]
     S2_01["S2-01 · Companion repo swarmcns/swarmcns-hub bootstrap, wrangler.js…"]:::todo
     S2_02["S2-02 · GitHub OAuth PKCE, CSRF/Turnstile Edge AppSec & RS256 OIDC…"]:::todo
@@ -58,13 +51,6 @@ graph TD
   subgraph stage_S4 [S4]
     S4_01["S4-01 · Zero-mock E2E, Cold Cross-Model @verifier, Approval-Gated C…"]:::todo
   end
-  S1_01 --> S1_02
-  S1_01 --> S1_03
-  S1_02 --> S1_04
-  S1_03 --> S1_04
-  S1_01 --> S1_05
-  S1_01 --> S2_01
-  S1_03 --> S2_02
   S2_01 --> S2_02
   S2_02 --> S2_03
   S2_02 --> S2_04
@@ -75,7 +61,6 @@ graph TD
   S2_03 --> S2_06
   S2_04 --> S2_06
   S2_05 --> S2_06
-  S1_05 --> S3_01
   S2_03 --> S3_01
   S2_04 --> S3_01
   S2_05 --> S3_01
@@ -83,7 +68,6 @@ graph TD
   S2_04 --> S3_02
   S2_05 --> S3_02
   S3_01 --> S3_02
-  S1_03 --> S3_03
   S2_04 --> S3_03
   S2_05 --> S3_03
   S2_03 --> S3_04
@@ -91,8 +75,6 @@ graph TD
   S2_05 --> S3_04
   S2_06 --> S3_04
   S3_02 --> S3_04
-  S1_04 --> S4_01
-  S1_05 --> S4_01
   S2_05 --> S4_01
   S2_06 --> S4_01
   S3_02 --> S4_01

@@ -8,20 +8,20 @@
 
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| S1 | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 5 |
+| S1 | 0 | 0 | 0 | 5 | 0 | 0 | 0 | 5 |
 | S2 | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 6 |
 | S3 | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 4 |
 | S4 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **16** | **0** | **0** | **0** | **0** | **0** | **0** | **16** |
+| **Total** | **11** | **0** | **0** | **5** | **0** | **0** | **0** | **16** |
 
 ## Spec coverage
 
 | Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
 |---|---|---|---|---|
 | 065_000_HUB_MASTER_ORCHESTRATION | 065_000_HUB_MASTER_ORCHESTRATION: 0 of 1 done | — | — | S4-01 |
-| 065_001_HUB_PROTOCOL_CLI_AND_OIDC_BRIDGE | 065_001_HUB_PROTOCOL_CLI_AND_OIDC_BRIDGE: 0 of 5 done | — | — | S1-01, S1-02, S1-03, S1-04, S2-05 |
+| 065_001_HUB_PROTOCOL_CLI_AND_OIDC_BRIDGE | 065_001_HUB_PROTOCOL_CLI_AND_OIDC_BRIDGE: 4 of 5 done | — | — | S1-01, S1-02, S1-03, S1-04, S2-05 |
 | 065_002_HUB_CLOUDFLARE_EDGE_AND_SECURITY | 065_002_HUB_CLOUDFLARE_EDGE_AND_SECURITY: 0 of 7 done | — | — | S2-01, S2-02, S2-03, S2-04, S2-05, S2-06, S3-04 |
-| 065_003_HUB_UX_GAME_MECHANICS_AND_SEASON_ZERO | 065_003_HUB_UX_GAME_MECHANICS_AND_SEASON_ZERO: 0 of 9 done | — | — | S1-04, S1-05, S2-04, S2-05, S2-06, S3-01, S3-02, S3-03, S3-04 |
+| 065_003_HUB_UX_GAME_MECHANICS_AND_SEASON_ZERO | 065_003_HUB_UX_GAME_MECHANICS_AND_SEASON_ZERO: 2 of 9 done | — | — | S1-04, S1-05, S2-04, S2-05, S2-06, S3-01, S3-02, S3-03, S3-04 |
 
 ## Cards
 
@@ -29,11 +29,11 @@
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S1-01](../work/S1-01.md) | Hub protocol schema, cns/hub.yaml Thin-Repo allowlist, offline gates & Lean 4 #90-#95 | todo | — | — | — | — | — |
-| [S1-02](../work/S1-02.md) | SSRF-pinned Hub client & cns hub / cns join --hub --sandbox CLI | todo | — | — | — | — | S1-01 |
-| [S1-03](../work/S1-03.md) | Apache-2.0 two-stage OIDC Hub CI reporter (actions/cns-hub-report/) | todo | — | — | — | — | S1-01 |
-| [S1-04](../work/S1-04.md) | CnsHubCredLedger.tla, Hub AST ratchets, Handbook #51 & Dashboard widget micro-bar | todo | — | — | — | — | S1-02, S1-03 |
-| [S1-05](../work/S1-05.md) | Zero-throwaway Pilot #0: swarm-wars-ctf Code-a-Bot Tournament & static replay scoreboard | todo | — | — | — | — | S1-01 |
+| [S1-01](../work/S1-01.md) | Hub protocol schema, cns/hub.yaml Thin-Repo allowlist, offline gates & Lean 4 #90-#95 | done | — | — | — | — | — |
+| [S1-02](../work/S1-02.md) | SSRF-pinned Hub client & cns hub / cns join --hub --sandbox CLI | done | — | — | — | — | S1-01 |
+| [S1-03](../work/S1-03.md) | Apache-2.0 two-stage OIDC Hub CI reporter (actions/cns-hub-report/) | done | — | — | — | — | S1-01 |
+| [S1-04](../work/S1-04.md) | CnsHubCredLedger.tla, Hub AST ratchets, Handbook #51 & Dashboard widget micro-bar | done | — | — | — | — | S1-02, S1-03 |
+| [S1-05](../work/S1-05.md) | Zero-throwaway Pilot #0: swarm-wars-ctf Code-a-Bot Tournament & static replay scoreboard | done | — | — | — | — | S1-01 |
 
 ### S2
 
