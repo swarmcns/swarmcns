@@ -10,7 +10,7 @@ inputs:
   hub-url:
     description: "SwarmCNS Hub base URL (defaults to CNS_HUB_URL env or https://hub.swarmcns.ai)"
     required: false
-    default: "https://hub.swarmcns.ai"
+    default: ""
   oidc-audience:
     description: "Optional OIDC JWT audience override (defaults to hub-url origin)"
     required: false
@@ -168,10 +168,10 @@ runs:
         ARGS=(
           submit
           --out-dir "$TARGET_OUT"
-          --hub-url "$HUB_URL"
           --auto-merge-mode "$AUTO_MERGE_MODE"
           --author-slot-prefix "$AUTHOR_SLOT_PREFIX"
         )
+        if [ -n "$HUB_URL" ]; then ARGS+=(--hub-url "$HUB_URL"); fi
         if [ -n "$OIDC_AUDIENCE" ]; then ARGS+=(--oidc-audience "$OIDC_AUDIENCE"); fi
         if [ -n "$TRUSTED_SKEPTIC_SOURCE" ]; then ARGS+=(--trusted-skeptic-source "$TRUSTED_SKEPTIC_SOURCE"); fi
         if [ "$DRY_RUN" = "true" ]; then ARGS+=(--dry-run); fi

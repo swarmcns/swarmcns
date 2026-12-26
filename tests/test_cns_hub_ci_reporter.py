@@ -660,3 +660,206 @@ def test_proof_check_action_reads_runtime_cli_and_min_version_from_base_sha(tmp_
     assert parse_fn(base_sha) == ("cli", "2.10.0")
     # Invalid/unresolvable base_sha fails closed to "cli" rather than trusting working tree
     assert parse_fn("deadbeef" * 5) == ("cli", "")
+    # Malformed / option-like base_sha fails closed to "cli" as well (P2 #8)
+    assert parse_fn("-evil") == ("cli", "")
+    assert parse_fn("bad ref;id") == ("cli", "")
+
+    # Verify _cli_blob_exists_at_base rejects PR-planted cns/epic.py when base has no runtime key
+    blob_fn_match = re.search(r"def _cli_blob_exists_at_base\(.*?\n\s*return t_proc\.returncode == 0 and t_proc\.stdout\.strip\(\) == \"blob\"\n", src, re.DOTALL)
+    assert blob_fn_match
+    exec(compile(blob_fn_match.group(0), "blob_chk.py", "exec"), ns)
+    blob_fn = ns["_cli_blob_exists_at_base"]
+    assert blob_fn("cns/epic.py", base_sha) is False
+    assert blob_fn("cns/cns_repo_config.yaml", base_sha) is True
+    assert blob_fn("cns/cns_repo_config.yaml", "-evil") is False
+
+
+def test_action_yml_leaves_hub_url_optional_for_env_override() -> None:
+    doc = yaml.safe_load(REPORTER_ACTION.read_text(encoding="utf-8"))
+    assert doc["inputs"]["hub-url"]["default"] == ""
+    submit_step = next(s for s in doc["runs"]["steps"] if s.get("id") == "run_submit")
+    run_body = str(submit_step.get("run") or "")
+    assert 'if [ -n "$HUB_URL" ]; then ARGS+=(--hub-url "$HUB_URL"); fi' in run_body
+    # Ensure unconditional --hub-url "$HUB_URL" is absent from ARGS=(...)
+    args_block = re.search(r"ARGS=\((.*?)\)", run_body, re.DOTALL)
+    assert args_block and "--hub-url" not in args_block.group(1)
+
+
+def test_stage2_prepare_uses_github_run_id_not_triggering_run_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rep = _load_reporter()
+
+    # build_canonical_attestation rejects equal workflow_run_id and triggering_run_id
+    trig = rep.verify_triggering_run(
+        {
+            "id": 9001,
+            "run_attempt": 1,
+            "event": "pull_request",
+            "status": "completed",
+            "conclusion": "success",
+            "path": ".github/workflows/cns-hub-eval.yml@refs/heads/main",
+            "head_sha": HEAD_SHA,
+        },
+        expected_stage1_workflow_path=".github/workflows/cns-hub-eval.yml",
+        expected_head_sha=HEAD_SHA,
+    )
+    pr_info = rep.verify_live_pr_and_files(
+        {
+            "number": 42,
+            "state": "open",
+            "base": {"ref": "main", "sha": BASE_SHA},
+            "head": {"sha": HEAD_SHA},
+            "user": {"id": 12345, "login": "alice"},
+        },
+        [{"filename": "bots/u12345/bot.py", "status": "added"}],
+        default_branch="main",
+        expected_head_sha=HEAD_SHA,
+        packet_head_sha=HEAD_SHA,
+    )
+    with pytest.raises(rep.ReporterError, match="must differ"):
+        rep.build_canonical_attestation(
+            swarm_slug="acme/demo-duel",
+            repo_full_name="acme/demo-duel",
+            github_repo_id=777,
+            default_branch="main",
+            workflow_run_id=9001,
+            run_attempt=1,
+            runner_environment="github-hosted",
+            triggering_info=trig,
+            pr_info=pr_info,
+            proof_v1=rep.project_proof_packet_v1(_sample_packet()),
+            eval_v1=None,
+            rig_json={},
+            auto_merge_mode="pr_eval_only",
+        )
+
+    event_file = tmp_path / "event.json"
+    event_file.write_text(
+        json.dumps(
+            {
+                "repository": {"id": 777, "default_branch": "main"},
+                "workflow_run": {
+                    "id": 9001,
+                    "run_attempt": 1,
+                    "event": "pull_request",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "path": ".github/workflows/cns-hub-eval.yml@refs/heads/main",
+                    "head_sha": HEAD_SHA,
+                    "pull_requests": [{"number": 42, "head": {"sha": HEAD_SHA}}],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event_file))
+    monkeypatch.setenv("GITHUB_REPOSITORY", "acme/demo-duel")
+    monkeypatch.setenv("GH_TOKEN", "fake-token")
+
+    proof_zip = _make_zip({"cns-proof-packet.json": json.dumps(_sample_packet()).encode("utf-8")})
+    monkeypatch.setattr(rep, "_download_github_artifact_zip", lambda *_a, **_kw: proof_zip)
+
+    def _fake_http(url: str, **_kw: Any) -> tuple[int, dict[str, Any], dict[str, str]]:
+        if "/actions/runs/9001/artifacts" in url:
+            return (200, {"artifacts": [{"name": "cns-proof-packet", "expired": False, "archive_download_url": "https://api.github.com/repos/acme/demo-duel/actions/artifacts/1/zip"}]}, {})
+        if url.endswith("/pulls/42"):
+            return (200, {"number": 42, "state": "open", "base": {"ref": "main", "sha": BASE_SHA}, "head": {"sha": HEAD_SHA}, "user": {"id": 12345, "login": "alice"}}, {})
+        if "/pulls/42/files" in url:
+            return (200, {"_items": [{"filename": "bots/u12345/bot.py", "status": "added"}]}, {})
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(rep, "_http_json", _fake_http)
+
+    # Missing GITHUB_RUN_ID fails closed
+    monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
+    ns_args = rep._build_parser().parse_args(["prepare", "--out-dir", str(tmp_path / "out1")])
+    with pytest.raises(rep.ReporterError, match="GITHUB_RUN_ID"):
+        rep._do_prepare(ns_args)
+
+    # Equal GITHUB_RUN_ID and triggering workflow_run.id fails closed
+    monkeypatch.setenv("GITHUB_RUN_ID", "9001")
+    with pytest.raises(rep.ReporterError, match="must differ"):
+        rep._do_prepare(ns_args)
+
+    # Distinct Stage 2 GITHUB_RUN_ID / GITHUB_RUN_ATTEMPT succeed
+    monkeypatch.setenv("GITHUB_RUN_ID", "9002")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "3")
+    out2 = tmp_path / "out2"
+    ns_args2 = rep._build_parser().parse_args(["prepare", "--out-dir", str(out2)])
+    assert rep._do_prepare(ns_args2) == 0
+    att = json.loads((out2 / rep.ATTESTATION_FILENAME).read_text(encoding="utf-8"))
+    assert att["triggering_run_id"] == 9001
+    assert att["workflow_run_id"] == 9002
+    assert att["run_attempt"] == 3
+
+
+def test_pagination_truncation_and_tree_blob_size_enforcement(monkeypatch: pytest.MonkeyPatch) -> None:
+    rep = _load_reporter()
+
+    # _fetch_paginated_github fails closed if Link: rel="next" remains after max_pages
+    calls = {"n": 0}
+
+    def _fake_paged(url: str, **_kw: Any) -> tuple[int, dict[str, Any], dict[str, str]]:
+        calls["n"] += 1
+        return (
+            200,
+            {"_items": [{"filename": f"f{calls['n']}.py"}]},
+            {"Link": f'<https://api.github.com/repos/acme/demo/pulls/1/files?page={calls["n"] + 1}>; rel="next"'},
+        )
+
+    monkeypatch.setattr(rep, "_http_json", _fake_paged)
+    with pytest.raises(rep.ReporterError, match="pagination exceeded"):
+        rep._fetch_paginated_github(
+            "https://api.github.com/repos/acme/demo/pulls/1/files?per_page=100",
+            headers={},
+            max_pages=2,
+        )
+    assert calls["n"] == 2
+
+    # _fetch_tree_modes fails closed when truncated=True
+    monkeypatch.setattr(
+        rep,
+        "_http_json",
+        lambda *_a, **_kw: (200, {"truncated": True, "tree": [{"path": "bots/u12345/bot.py", "mode": "100644", "size": 10}]}, {}),
+    )
+    with pytest.raises(rep.ReporterError, match="truncated"):
+        rep._fetch_tree_modes("https://api.github.com/repos/acme/demo", HEAD_SHA, headers={})
+
+    # _fetch_tree_modes retains blob sizes alongside modes
+    monkeypatch.setattr(
+        rep,
+        "_http_json",
+        lambda *_a, **_kw: (
+            200,
+            {
+                "truncated": False,
+                "tree": [{"path": "bots/u12345/bot.py", "mode": "100644", "size": rep.MAX_SLOT_TOTAL_BYTES + 1}],
+            },
+            {},
+        ),
+    )
+    modes = rep._fetch_tree_modes("https://api.github.com/repos/acme/demo", HEAD_SHA, headers={})
+    assert modes == {"bots/u12345/bot.py": {"mode": "100644", "size": rep.MAX_SLOT_TOTAL_BYTES + 1}}
+
+    # Live-shaped PR file entry (NO "bytes" key) enforces MAX_SLOT_TOTAL_BYTES via tree_modes size
+    ok, reason = rep.validate_author_slot_files(
+        [{"filename": "bots/u12345/bot.py", "status": "added"}],
+        pr_author_id=12345,
+        tree_modes=modes,
+    )
+    assert (ok, reason) == (False, "slot_size_exceeded")
+
+    # Missing size for added/modified slot file fails closed
+    ok_miss, reason_miss = rep.validate_author_slot_files(
+        [{"filename": "bots/u12345/bot.py", "status": "added"}],
+        pr_author_id=12345,
+        tree_modes={"bots/u12345/bot.py": {"mode": "100644"}},
+    )
+    assert (ok_miss, reason_miss) == (False, "missing_slot_file_size")
+
+    # Removed file without size passes
+    ok_rm, reason_rm = rep.validate_author_slot_files(
+        [{"filename": "bots/u12345/old.py", "status": "removed"}],
+        pr_author_id=12345,
+        tree_modes={},
+    )
+    assert (ok_rm, reason_rm) == (True, "ok")

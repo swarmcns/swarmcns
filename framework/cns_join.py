@@ -848,9 +848,17 @@ def format_join_payoff(result: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _validate_hub_clone_url(raw_url: str) -> str:
+def _validate_hub_clone_url(
+    raw_url: str,
+    *,
+    expected_slug: str | None = None,
+    allow_local: bool = False,
+    resolve_dns: bool = False,
+) -> str:
     """Validate an untrusted remote clone URL before passing it to ``git clone``."""
     from urllib.parse import urlsplit
+
+    import cns_webhooks  # noqa: PLC0415
 
     cleaned = str(raw_url or "").strip()
     if not cleaned:
@@ -864,6 +872,34 @@ def _validate_hub_clone_url(raw_url: str) -> str:
         raise ValueError("Hub clone URL must not embed credentials")
     if not parsed.hostname:
         raise ValueError("Hub clone URL is missing a hostname")
+    if not allow_local:
+        try:
+            cns_webhooks.validate_webhook_url(cleaned, allow_private=False, resolve_dns=resolve_dns)
+        except cns_webhooks.WebhookError as exc:
+            raise ValueError(f"Unsafe Hub clone URL rejected: {exc}") from exc
+        host = parsed.hostname.lower().rstrip(".")
+        if host != "github.com":
+            raise ValueError(f"Hub clone URL must target github.com (got {host!r})")
+        if parsed.port not in (None, 443):
+            raise ValueError(f"Hub clone URL must use default HTTPS port (got {parsed.port!r})")
+        if parsed.query or parsed.fragment:
+            raise ValueError("Hub clone URL must not include query string or fragment")
+        path = parsed.path or ""
+        if expected_slug:
+            if "/" not in expected_slug:
+                raise ValueError(f"Invalid expected_slug: {expected_slug!r}")
+            exp_owner, exp_repo = expected_slug.split("/", 1)
+            allowed_paths = {
+                f"/{exp_owner.lower()}/{exp_repo.lower()}",
+                f"/{exp_owner.lower()}/{exp_repo.lower()}.git",
+            }
+            if path.lower() not in allowed_paths:
+                raise ValueError(
+                    f"Hub clone URL path {path!r} does not match expected slug {expected_slug!r}"
+                )
+        else:
+            if not re.fullmatch(r"/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?", path) or ".." in path.split("/"):
+                raise ValueError(f"Hub clone URL path is not a valid GitHub repo path: {path!r}")
     return cleaned
 
 
@@ -1101,7 +1137,11 @@ def run_hub_join(
             cloned = True
         else:
             try:
-                safe_clone_url = _validate_hub_clone_url(raw_clone_url)
+                safe_clone_url = _validate_hub_clone_url(
+                    raw_clone_url,
+                    expected_slug=clean_slug,
+                    resolve_dns=True,
+                )
             except ValueError as exc:
                 return {
                     "ok": False,
@@ -1142,7 +1182,29 @@ def run_hub_join(
                 }
             cloned = True
 
-    # 6. Pure-Python security verification BEFORE any further Git subprocess or sandbox launch.
+    # 6. Pure-Python security verification & local hub_opt_in re-check BEFORE sandbox launch.
+    hub_yaml_path = dest_dir / cns_hub.HUB_MANIFEST_REL_PATH
+    if hub_yaml_path.is_symlink():
+        return {
+            "ok": False,
+            "status": "security_blocked",
+            "decision": "deny_unverified_repo",
+            "exit_code": 2,
+            "slug": clean_slug,
+            "repo_root": str(dest_dir),
+            "fenced_manifest": fenced_manifest,
+            "sandbox_active": sandbox_active,
+            "error": "Repository cns/hub.yaml must not be a symlink; refusing Hub join.",
+        }
+    if hub_yaml_path.is_file():
+        try:
+            raw_hub_yaml = hub_yaml_path.read_text(encoding="utf-8", errors="replace")
+            parsed_hub_yaml, _hub_parse_errs, _hub_bidi_errs = cns_hub.parse_hub_manifest_text(raw_hub_yaml)
+        except OSError:
+            parsed_hub_yaml = None
+        if isinstance(parsed_hub_yaml, dict) and parsed_hub_yaml.get("hub_opt_in") is False:
+            hub_opt_in_active = False
+
     sec_report = cns_trust.verify_repo_security(dest_dir)
     verify_repo_ok = bool(sec_report.get("ok"))
     gate_decision = cns_hub.evaluate_hub_join_sandbox_gate(
@@ -1156,7 +1218,7 @@ def run_hub_join(
     if not gate_decision.startswith("allow_"):
         return {
             "ok": False,
-            "status": "security_blocked" if not verify_repo_ok else gate_decision,
+            "status": "security_blocked" if (hub_opt_in_active and not verify_repo_ok) else gate_decision,
             "decision": gate_decision,
             "exit_code": 2,
             "slug": clean_slug,
@@ -1165,9 +1227,13 @@ def run_hub_join(
             "sandbox_active": sandbox_active,
             "security": sec_report,
             "error": (
-                "Repository security verification failed; refusing Hub join."
-                if not verify_repo_ok
-                else f"Hub join blocked by sandbox gate ({gate_decision})."
+                f"Swarm {clean_slug} has hub_opt_in=false in cns/hub.yaml; refusing Hub join."
+                if not hub_opt_in_active
+                else (
+                    "Repository security verification failed; refusing Hub join."
+                    if not verify_repo_ok
+                    else f"Hub join blocked by sandbox gate ({gate_decision})."
+                )
             ),
         }
 
@@ -1184,15 +1250,124 @@ def run_hub_join(
         )
         if sandbox_runner is not None:
             sandbox_exit_code = int(sandbox_runner(dest_dir, docker_args))
-        join_res = run_cns_join(
-            dest_dir,
-            agent=agent,
-            yes=False,
-            read_only=True,
-            no_prompt=True,
-            is_tty=False,
-            epic_mod=epic_mod,
-        )
+            if sandbox_exit_code != 0:
+                return {
+                    "ok": False,
+                    "status": "sandbox_failed",
+                    "decision": gate_decision,
+                    "exit_code": sandbox_exit_code or 1,
+                    "slug": clean_slug,
+                    "hub_url": getattr(hub_cli, "base_url", None),
+                    "repo_root": str(dest_dir),
+                    "cloned": cloned,
+                    "sandbox_active": True,
+                    "docker_available": docker_available,
+                    "docker_args": docker_args,
+                    "sandbox_exit_code": sandbox_exit_code,
+                    "fenced_manifest": fenced_manifest,
+                    "security": {
+                        "ok": verify_repo_ok,
+                        "status": sec_report.get("status"),
+                        "warnings": list(sec_report.get("warnings") or []),
+                    },
+                    "error": f"Sandbox runner exited with status {sandbox_exit_code}.",
+                }
+            join_res = run_cns_join(
+                dest_dir,
+                agent=agent,
+                yes=False,
+                read_only=True,
+                no_prompt=True,
+                is_tty=False,
+                epic_mod=epic_mod,
+            )
+        elif not docker_available:
+            return {
+                "ok": False,
+                "status": "sandbox_unavailable",
+                "decision": gate_decision,
+                "exit_code": 2,
+                "slug": clean_slug,
+                "hub_url": getattr(hub_cli, "base_url", None),
+                "repo_root": str(dest_dir),
+                "cloned": cloned,
+                "sandbox_active": True,
+                "docker_available": False,
+                "docker_args": docker_args,
+                "sandbox_exit_code": None,
+                "fenced_manifest": fenced_manifest,
+                "security": {
+                    "ok": verify_repo_ok,
+                    "status": sec_report.get("status"),
+                    "warnings": list(sec_report.get("warnings") or []),
+                },
+                "error": (
+                    "Docker is not available for --sandbox OCI isolation. "
+                    "Install/start Docker (or Colima) and retry, or pass --unsafe-host-checkout --ack-host-risk "
+                    "from an interactive human terminal."
+                ),
+            }
+        else:
+            try:
+                sb_proc = subprocess.run(
+                    docker_args,
+                    capture_output=True,
+                    text=True,
+                    timeout=120.0,
+                    check=False,
+                )
+                sandbox_exit_code = int(sb_proc.returncode)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return {
+                    "ok": False,
+                    "status": "sandbox_failed",
+                    "decision": gate_decision,
+                    "exit_code": 1,
+                    "slug": clean_slug,
+                    "hub_url": getattr(hub_cli, "base_url", None),
+                    "repo_root": str(dest_dir),
+                    "cloned": cloned,
+                    "sandbox_active": True,
+                    "docker_available": True,
+                    "docker_args": docker_args,
+                    "sandbox_exit_code": None,
+                    "fenced_manifest": fenced_manifest,
+                    "security": {
+                        "ok": verify_repo_ok,
+                        "status": sec_report.get("status"),
+                        "warnings": list(sec_report.get("warnings") or []),
+                    },
+                    "error": f"Failed to execute Docker sandbox: {exc}",
+                }
+            if sandbox_exit_code != 0:
+                return {
+                    "ok": False,
+                    "status": "sandbox_failed",
+                    "decision": gate_decision,
+                    "exit_code": sandbox_exit_code or 1,
+                    "slug": clean_slug,
+                    "hub_url": getattr(hub_cli, "base_url", None),
+                    "repo_root": str(dest_dir),
+                    "cloned": cloned,
+                    "sandbox_active": True,
+                    "docker_available": True,
+                    "docker_args": docker_args,
+                    "sandbox_exit_code": sandbox_exit_code,
+                    "fenced_manifest": fenced_manifest,
+                    "security": {
+                        "ok": verify_repo_ok,
+                        "status": sec_report.get("status"),
+                        "warnings": list(sec_report.get("warnings") or []),
+                    },
+                    "error": f"Docker sandbox exited with status {sandbox_exit_code}: {(sb_proc.stderr or sb_proc.stdout).strip()}",
+                }
+            join_res = {
+                "ok": True,
+                "status": "sandbox_completed",
+                "exit_code": 0,
+                "stdout": sb_proc.stdout,
+                "stderr": sb_proc.stderr,
+            }
     else:
         join_res = run_cns_join(
             dest_dir,
@@ -1252,12 +1427,12 @@ def format_hub_join_payoff(result: Mapping[str, Any]) -> str:
     if result.get("ide"):
         lines.append(f"  ide: {result['ide']}")
     join_inner = result.get("join")
-    if isinstance(join_inner, dict):
+    if isinstance(join_inner, dict) and join_inner.get("status") != "sandbox_completed":
         lines.append("")
         lines.append(format_join_payoff(join_inner))
-    if result.get("sandbox_active") and not result.get("docker_available"):
+    elif isinstance(join_inner, dict) and join_inner.get("stdout"):
         lines.append("")
-        lines.append("  NOTE: Docker is not detected in PATH; completed pure-Python verify + read-only join.")
+        lines.append(str(join_inner["stdout"]).rstrip())
     return "\n".join(lines)
 
 

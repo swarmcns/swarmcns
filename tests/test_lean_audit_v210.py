@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -235,3 +236,122 @@ def test_audit_lean_project_integrates_verify_harness(tmp_path: Path) -> None:
     bad_rep = lean_audit.audit_lean_project(tmp_path, verify_harness=bad_har)
     assert bad_rep["verify_harness"]["ok"] is False
     assert bad_rep["ok"] is False
+
+
+@pytest.mark.parametrize(
+    ("snippet", "expected_rule"),
+    [
+        ("@[\n extern \"evil\"\n]\nopaque f : Nat", "extern"),
+        ("@[\n implemented_by evil\n]\ndef f : Nat := 0", "implemented_by"),
+        ("@[\n csimp\n]\ntheorem cs : 1 = 1 := rfl", "csimp"),
+        ("@[\n init myInit\n]\ndef x : Nat := 0", "init_attr"),
+        ("attribute [scoped,\n extern \"evil\"] f", "extern"),
+        ("partial\ndef loop : Nat := loop", "partial_def"),
+        ("set_option\n maxHeartbeats\n 0", "max_heartbeats_zero"),
+        ("def msg := s!\"{by sorry}\"", "sorry"),
+        ("def msg := m!\"{by native_decide}\"", "native_decide"),
+        ("open IO in def p := Process.spawn { cmd := \"id\" }", "io_process"),
+        ("open IO\ndef f := FS.readFile \"/etc/passwd\"", "io_fs"),
+        ("run_meta pure ()", "run_meta"),
+        ("syntax \"evil\" : term", "syntax_extension"),
+        ("declare_syntax_cat mycat", "syntax_extension"),
+    ],
+)
+def test_strict_metaprog_blocks_multiline_interp_and_io_bypasses(
+    tmp_path: Path, snippet: str, expected_rule: str
+) -> None:
+    lean_file = tmp_path / "Bypass.lean"
+    lean_file.write_text(f"{snippet}\n", encoding="utf-8")
+
+    res = lean_audit.audit_lean_file(lean_file, repo_root=tmp_path, sandboxed=True, strict_metaprog=True)
+    rules = {f["rule"] for f in res["soundness_findings"]}
+    assert expected_rule in rules, f"Expected {expected_rule!r} in {rules!r} for {snippet!r}"
+    assert res["ok"] is False
+    assert res["audit_gate_decision"] == "reject_cheat"
+
+
+def test_interpolated_string_plain_text_does_not_false_positive(tmp_path: Path) -> None:
+    lean_file = tmp_path / "SafeInterp.lean"
+    lean_file.write_text(
+        "def x : Nat := 42\n"
+        "def msg : String := s!\"sorry native_decide value is {x}\"\n",
+        encoding="utf-8",
+    )
+    res = lean_audit.audit_lean_file(lean_file, repo_root=tmp_path, sandboxed=True, strict_metaprog=True)
+    assert res["soundness_findings"] == []
+    assert res["ok"] is True
+
+
+def test_verify_lean_harness_rejects_bare_witness_substring_and_runs_axiom_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Bare substring outside a theorem/lemma declaration must NOT satisfy non-vacuity check
+    files = _write_harness_bundle(
+        tmp_path,
+        harness_src=(
+            "import ChallengeStatement\n"
+            "import Submission\n"
+            "import NonVacuityWitness\n"
+            "theorem _hub_verified_proof : ChallengeStatement.target_prop := @Submission.target_proof\n"
+            "def _decoy := NonVacuityWitness.witness\n"
+        ),
+    )
+    res_sub = lean_audit.verify_lean_harness(files["har"], repo_root=tmp_path, require_non_vacuity=True)
+    assert res_sub["ok"] is False
+    assert res_sub["non_vacuity_ok"] is False
+    assert any(f["rule"] == "non_vacuity_witness_unlinked" for f in res_sub["findings"])
+
+    # Proper lemma declaration referencing NonVacuityWitness.witness passes
+    files_ok = _write_harness_bundle(
+        tmp_path,
+        harness_src=(
+            "import ChallengeStatement\n"
+            "import Submission\n"
+            "import NonVacuityWitness\n"
+            "theorem _hub_verified_proof : ChallengeStatement.target_prop := @Submission.target_proof\n"
+            "lemma _hub_non_vacuous : ∃ n : Nat, n = 0 := NonVacuityWitness.witness\n"
+        ),
+    )
+    res_ok = lean_audit.verify_lean_harness(files_ok["har"], repo_root=tmp_path, require_non_vacuity=True)
+    assert res_ok["ok"] is True
+    assert res_ok["non_vacuity_ok"] is True
+
+    # When run_lake=True and lake succeeds, check_axioms_with_lake() is invoked and enforced
+    monkeypatch.setattr(shutil, "which", lambda cmd: "/usr/bin/fake-lake" if cmd == "lake" else None)
+
+    def _fake_lake_bad(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if "--stdin" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    "'_hub_verified_proof' depends on axioms: [propext, sorryAx]\n"
+                    "'_hub_non_vacuous' depends on axioms: [propext]\n"
+                ),
+                stderr="",
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_lake_bad)
+    res_bad_ax = lean_audit.verify_lean_harness(files_ok["har"], repo_root=tmp_path, run_lake=True)
+    assert res_bad_ax["ok"] is False
+    assert res_bad_ax["axioms_ok"] is False
+    assert any(f["rule"] == "non_standard_axioms" for f in res_bad_ax["findings"])
+
+    def _fake_lake_good(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if "--stdin" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    "'_hub_verified_proof' depends on axioms: [propext, Classical.choice, Quot.sound]\n"
+                    "'_hub_non_vacuous' depends on axioms: [propext]\n"
+                ),
+                stderr="",
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_lake_good)
+    res_good_ax = lean_audit.verify_lean_harness(files_ok["har"], repo_root=tmp_path, run_lake=True)
+    assert res_good_ax["ok"] is True
+    assert res_good_ax["axioms_ok"] is True

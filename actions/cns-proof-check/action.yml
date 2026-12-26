@@ -198,7 +198,7 @@ runs:
             base_ref_clean = str(base_sha or "").strip()
             if base_ref_clean:
                 if base_ref_clean.startswith("-") or not re.fullmatch(r"[A-Za-z0-9._/^{}~@:-]+", base_ref_clean):
-                    return "", ""
+                    return "cli", ""
                 chk = subprocess.run(
                     ["git", "rev-parse", "--verify", f"{base_ref_clean}^{{commit}}"],
                     cwd=str(repo_root),
@@ -265,14 +265,42 @@ runs:
 
         repo_runtime_mode, repo_min_cns_version = _parse_repo_cfg_meta(trusted_cfg_base)
         is_thin_cli = repo_runtime_mode in ("cli", "thin")
+
+        def _cli_blob_exists_at_base(rel_path: str, base_ref: str) -> bool:
+            base_clean = str(base_ref or "").strip()
+            if not base_clean:
+                return True
+            if base_clean.startswith("-") or not re.fullmatch(r"[A-Za-z0-9._/^{}~@:-]+", base_clean):
+                return False
+            chk = subprocess.run(
+                ["git", "rev-parse", "--verify", f"{base_clean}^{{commit}}"],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if chk.returncode != 0 or not chk.stdout.strip():
+                return False
+            resolved = chk.stdout.strip()
+            t_proc = subprocess.run(
+                ["git", "cat-file", "-t", f"{resolved}:{rel_path}"],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return t_proc.returncode == 0 and t_proc.stdout.strip() == "blob"
+
         cns_cli = (
             None
             if is_thin_cli
             else next(
                 (
-                    p
-                    for p in (repo_root / "cns" / "epic.py", repo_root / "eos" / "epic.py", repo_root / "framework" / "epic.py")
-                    if p.is_file() and not p.is_symlink()
+                    repo_root / rel_cli
+                    for rel_cli in ("cns/epic.py", "eos/epic.py", "framework/epic.py")
+                    if (repo_root / rel_cli).is_file()
+                    and not (repo_root / rel_cli).is_symlink()
+                    and _cli_blob_exists_at_base(rel_cli, trusted_cfg_base)
                 ),
                 None,
             )

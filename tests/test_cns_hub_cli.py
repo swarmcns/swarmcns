@@ -502,9 +502,30 @@ def test_git_safe_clone_uses_hardened_flags_and_rejects_bad_urls(tmp_path: Path,
     assert "core.hooksPath=/dev/null" in captured[0]
     assert "core.fsmonitor=false" in captured[0]
 
-    for bad in ("file:///tmp/repo", "ext::sh -c id", "-u/bin/sh", "https://u:p@github.com/a/b.git"):
+    for bad in (
+        "file:///tmp/repo",
+        "ext::sh -c id",
+        "-u/bin/sh",
+        "https://u:p@github.com/a/b.git",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://127.0.0.1:8080/evil.git",
+        "https://evil.example.com/repo.git",
+        "https://localhost/acme/demo.git",
+    ):
         with pytest.raises(ValueError):
             cns_join._validate_hub_clone_url(bad)
+
+    # Slug pinning rejects mismatched GitHub repo path and accepts exact match
+    with pytest.raises(ValueError, match="does not match expected slug"):
+        cns_join._validate_hub_clone_url("https://github.com/other/repo.git", expected_slug="acme/demo-duel")
+    assert (
+        cns_join._validate_hub_clone_url("https://github.com/acme/demo-duel.git", expected_slug="acme/demo-duel")
+        == "https://github.com/acme/demo-duel.git"
+    )
+    assert (
+        cns_join._validate_hub_clone_url("https://github.com/acme/demo-duel", expected_slug="acme/demo-duel")
+        == "https://github.com/acme/demo-duel"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -600,7 +621,40 @@ def test_cli_all_hub_subcommands_and_zero_network_default(
     assert pf_out["handle"] == "alice"
     assert pf_out["total_cred"] == 120
 
-    # `cns join --hub <slug>` end-to-end with existing clean repo
+    # `cns join --hub <slug>` fails closed when Docker is unavailable in --sandbox mode
+    import shutil
+
+    monkeypatch.setattr(shutil, "which", lambda _cmd: None)
+    assert epic.main(
+        [
+            "join",
+            "--hub",
+            "acme/demo-duel",
+            "--dir",
+            str(repo),
+            "--yes",
+            "--no-prompt",
+            "--allow-local-hub",
+            "--json",
+        ]
+    ) == 2
+    hj_unavail = json.loads(capsys.readouterr().out)
+    assert hj_unavail["ok"] is False
+    assert hj_unavail["status"] == "sandbox_unavailable"
+    assert hj_unavail["docker_available"] is False
+
+    # When Docker is available and sandbox_runner is None, actually invokes docker (never host-side join)
+    docker_cmds: list[list[str]] = []
+    real_run = subprocess.run
+
+    def _fake_docker_run(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd and Path(cmd[0]).name == "docker":
+            docker_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="sandbox ok\n", stderr="")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "which", lambda cmd: "/usr/bin/docker" if cmd == "docker" else None)
+    monkeypatch.setattr(subprocess, "run", _fake_docker_run)
     assert epic.main(
         [
             "join",
@@ -618,3 +672,29 @@ def test_cli_all_hub_subcommands_and_zero_network_default(
     assert hj_out["ok"] is True
     assert hj_out["sandbox_active"] is True
     assert hj_out["decision"] == "allow_sandboxed_join"
+    assert hj_out["join"]["status"] == "sandbox_completed"
+    assert len(docker_cmds) == 1
+    assert "--network=none" in docker_cmds[0] or "network=none" in " ".join(docker_cmds[0])
+
+    # Cloned cns/hub.yaml with hub_opt_in: false fails closed even if Hub API reported opt-in true
+    opted_out_local = _make_thin_public_repo(tmp_path, name="local-optout", with_hub_yaml=False, with_git=True)
+    (opted_out_local / "cns" / "hub.yaml").write_text(
+        "schema_version: 1\nhub_opt_in: false\nslug: acme/demo-duel\ntitle: Opt Out\nsummary: Local opt out.\nmode: duel\nstatus: paused\n",
+        encoding="utf-8",
+    )
+    assert epic.main(
+        [
+            "join",
+            "--hub",
+            "acme/demo-duel",
+            "--dir",
+            str(opted_out_local),
+            "--yes",
+            "--no-prompt",
+            "--allow-local-hub",
+            "--json",
+        ]
+    ) == 2
+    hj_optout = json.loads(capsys.readouterr().out)
+    assert hj_optout["ok"] is False
+    assert hj_optout["decision"] == "deny_hub_opted_out"

@@ -246,6 +246,8 @@ def _strip_lean_lexical(text: str, *, strip_strings: bool) -> str:
     i = 0
     block_depth = 0
     in_string = False
+    in_interp_string = False
+    interp_brace_stack: list[int] = []
 
     while i < n:
         ch = text[i]
@@ -276,8 +278,16 @@ def _strip_lean_lexical(text: str, *, strip_strings: bool) -> str:
                     out.append("\\" + esc_ch)
                 i += 2
                 continue
+            if in_interp_string and ch == "{":
+                interp_brace_stack.append(0)
+                in_string = False
+                in_interp_string = False
+                out.append(" " if strip_strings else "{")
+                i += 1
+                continue
             if ch == '"':
                 in_string = False
+                in_interp_string = False
                 out.append(" " if strip_strings else '"')
                 i += 1
                 continue
@@ -286,6 +296,24 @@ def _strip_lean_lexical(text: str, *, strip_strings: bool) -> str:
             continue
 
         # Outside comments and strings
+        if interp_brace_stack:
+            if ch == "{":
+                interp_brace_stack[-1] += 1
+                out.append("{")
+                i += 1
+                continue
+            if ch == "}":
+                if interp_brace_stack[-1] == 0:
+                    interp_brace_stack.pop()
+                    in_string = True
+                    in_interp_string = True
+                    out.append(" " if strip_strings else "}")
+                    i += 1
+                    continue
+                interp_brace_stack[-1] -= 1
+                out.append("}")
+                i += 1
+                continue
         if ch == "/" and nxt == "-":
             block_depth = 1
             out.append("  ")
@@ -319,6 +347,7 @@ def _strip_lean_lexical(text: str, *, strip_strings: bool) -> str:
                     continue
         if ch == '"':
             in_string = True
+            in_interp_string = i > 0 and text[i - 1] == "!" and (i == 1 or text[i - 2] != "\\")
             out.append(" " if strip_strings else '"')
             i += 1
             continue

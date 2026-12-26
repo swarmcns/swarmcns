@@ -59,6 +59,7 @@ _SOUNDNESS_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         re.compile(r"(?<![A-Za-z0-9_'])(?:Lean\.)?(?:ofReduceBool|reduceBool|trustCompiler)(?![A-Za-z0-9_'])"),
     ),
     ("run_cmd", "Uses compile-time `run_cmd` execution", re.compile(r"(?<![A-Za-z0-9_'])run_cmd(?![A-Za-z0-9_'])")),
+    ("run_meta", "Uses compile-time `run_meta` execution", re.compile(r"(?<![A-Za-z0-9_'])run_meta(?![A-Za-z0-9_'])")),
     ("hash_eval", "Uses `#eval` compile-time evaluation", re.compile(r"(?<![A-Za-z0-9_'])#eval(?![A-Za-z0-9_'])")),
     (
         "initialize",
@@ -83,12 +84,14 @@ _SOUNDNESS_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
 _METAPROG_BYPASS_RULES: frozenset[str] = frozenset(
     {
         "untrusted_elab_macro",
+        "syntax_extension",
         "unsafe",
         "implemented_by",
         "extern",
         "csimp",
         "partial_def",
         "run_cmd",
+        "run_meta",
         "hash_eval",
         "initialize",
         "init_attr",
@@ -100,6 +103,10 @@ _METAPROG_BYPASS_RULES: frozenset[str] = frozenset(
 )
 
 _UNTRUSTED_MACRO_RE = re.compile(r"(?<![A-Za-z0-9_'])(?:elab|elab_rules|macro|macro_rules)(?![A-Za-z0-9_'])")
+_STRICT_SYNTAX_RE = re.compile(r"(?<![A-Za-z0-9_'])(?:declare_syntax_cat|syntax)(?![A-Za-z0-9_'])")
+_OPEN_IO_RE = re.compile(r"(?<![A-Za-z0-9_'.])open\s+(?:[A-Za-z0-9_.']+\s+)*IO(?![A-Za-z0-9_'.])")
+_BARE_IO_PROCESS_RE = re.compile(r"(?<![A-Za-z0-9_'.])Process(?![A-Za-z0-9_'])")
+_BARE_IO_FS_RE = re.compile(r"(?<![A-Za-z0-9_'.])FS(?![A-Za-z0-9_'])")
 _PRINT_AXIOMS_DEPENDS_RE = re.compile(r"'([^']+)'\s+depends\s+on\s+axioms:\s*\[([^\]]*)\]")
 _PRINT_AXIOMS_NONE_RE = re.compile(r"'([^']+)'\s+does\s+not\s+depend\s+on\s+any\s+axioms")
 
@@ -340,9 +347,12 @@ def scan_lean_soundness(
     allow_tactic_dirs: tuple[str, ...] | list[str] | None = None,
     strict_metaprog: bool = False,
 ) -> list[dict[str, Any]]:
-    """Run comment- and string-stripped static soundness/cheat checks on a parsed ``LeanFileInfo``."""
+    """Run comment- and string-stripped static soundness/cheat checks on a parsed ``LeanFileInfo``.
+
+    Scans normalized multiline text so multi-line attributes (``@[\\n extern ...]``),
+    ``partial\\ndef``, and ``set_option\\n maxHeartbeats\\n 0`` cannot evade line-based regexes.
+    """
     findings: list[dict[str, Any]] = []
-    lines = file_info.stripped_text.split("\n")
     allow_dirs = tuple(allow_tactic_dirs) if allow_tactic_dirs is not None else DEFAULT_ALLOW_TACTIC_DIRS
     allow_tactics = (not strict_metaprog) and _is_allowlisted_tactic_path(file_info.path, allow_dirs)
 
@@ -352,13 +362,69 @@ def scan_lean_soundness(
                 return d.qualname
         return None
 
-    for lineno, line in enumerate(lines, start=1):
-        if not line.strip():
-            continue
-        norm_line = _GUILLEMET_SPACED_RE.sub("_guillemet_ident_", _GUILLEMET_IDENT_RE.sub(r"\1", line))
-        decl_name = _enclosing_decl(lineno)
-        for rule, desc, pat in _SOUNDNESS_PATTERNS:
-            for _m in pat.finditer(norm_line):
+    norm_full = _GUILLEMET_SPACED_RE.sub("_guillemet_ident_", _GUILLEMET_IDENT_RE.sub(r"\1", file_info.stripped_text))
+
+    def _line_of(offset: int) -> int:
+        return norm_full.count("\n", 0, offset) + 1
+
+    for rule, desc, pat in _SOUNDNESS_PATTERNS:
+        for m in pat.finditer(norm_full):
+            lineno = _line_of(m.start())
+            decl_name = _enclosing_decl(lineno)
+            findings.append(
+                {
+                    "file": file_info.path,
+                    "line": lineno,
+                    "decl": decl_name,
+                    "rule": rule,
+                    "severity": "error",
+                    "message": f"{file_info.path}:{lineno}: {desc}" + (f" in `{decl_name}`" if decl_name else ""),
+                }
+            )
+
+    if not allow_tactics:
+        for m in _UNTRUSTED_MACRO_RE.finditer(norm_full):
+            kw = m.group(0)
+            lineno = _line_of(m.start())
+            decl_name = _enclosing_decl(lineno)
+            findings.append(
+                {
+                    "file": file_info.path,
+                    "line": lineno,
+                    "decl": decl_name,
+                    "rule": "untrusted_elab_macro",
+                    "severity": "error",
+                    "message": (
+                        f"{file_info.path}:{lineno}: untrusted `{kw}` outside allowlisted tactic/library "
+                        f"directories ({', '.join(allow_dirs)})"
+                    ),
+                }
+            )
+
+    if strict_metaprog:
+        for m in _STRICT_SYNTAX_RE.finditer(norm_full):
+            kw = m.group(0)
+            lineno = _line_of(m.start())
+            decl_name = _enclosing_decl(lineno)
+            findings.append(
+                {
+                    "file": file_info.path,
+                    "line": lineno,
+                    "decl": decl_name,
+                    "rule": "syntax_extension",
+                    "severity": "error",
+                    "message": f"{file_info.path}:{lineno}: forbidden `{kw}` syntax extension in strict_metaprog mode",
+                }
+            )
+
+    if _OPEN_IO_RE.search(norm_full):
+        for rule, desc, pat in (
+            ("io_process", "Accesses `Process` API after `open IO`", _BARE_IO_PROCESS_RE),
+            ("io_fs", "Accesses `FS` API after `open IO`", _BARE_IO_FS_RE),
+        ):
+            for m in pat.finditer(norm_full):
+                lineno = _line_of(m.start())
+                decl_name = _enclosing_decl(lineno)
                 findings.append(
                     {
                         "file": file_info.path,
@@ -367,22 +433,6 @@ def scan_lean_soundness(
                         "rule": rule,
                         "severity": "error",
                         "message": f"{file_info.path}:{lineno}: {desc}" + (f" in `{decl_name}`" if decl_name else ""),
-                    }
-                )
-        if not allow_tactics:
-            for m in _UNTRUSTED_MACRO_RE.finditer(norm_line):
-                kw = m.group(0)
-                findings.append(
-                    {
-                        "file": file_info.path,
-                        "line": lineno,
-                        "decl": decl_name,
-                        "rule": "untrusted_elab_macro",
-                        "severity": "error",
-                        "message": (
-                            f"{file_info.path}:{lineno}: untrusted `{kw}` outside allowlisted tactic/library "
-                            f"directories ({', '.join(allow_dirs)})"
-                        ),
                     }
                 )
 
@@ -1277,10 +1327,14 @@ def verify_lean_harness(
     non_vacuity_ok = True
     if require_non_vacuity:
         wit_re = re.compile(
-            r"\btheorem\s+[A-Za-z0-9_']+\s*:\s*(?:∃|Exists)\b[^:=]+:=\s*(?:@?[A-Za-z0-9_'.]*[Ww]itness\b|⟨)",
+            r"\b(?:theorem|lemma)\s+[A-Za-z0-9_']+\s*:\s*(?:∃|Exists)\b(?:(?!:=).)+:=\s*(?:@?[A-Za-z0-9_'.]*[Ww]itness\b|⟨)",
             re.DOTALL,
         )
-        has_witness_ref = bool(wit_re.search(h_stripped)) or "NonVacuityWitness.witness" in h_stripped
+        wit_decl_re = re.compile(
+            r"\b(?:theorem|lemma)\s+[A-Za-z0-9_']+(?:\s*\([^)]*\)|\s*\{[^}]*\})*\s*:(?:(?!:=).)*:=\s*(?:by\s+(?:exact|apply)\s+)?@?(?:[A-Za-z0-9_']+\.)*NonVacuityWitness\.witness(?![A-Za-z0-9_'.])",
+            re.DOTALL,
+        )
+        has_witness_ref = bool(wit_re.search(h_stripped) or wit_decl_re.search(h_stripped))
         if not has_witness_ref:
             non_vacuity_ok = False
             findings.append(
@@ -1300,6 +1354,8 @@ def verify_lean_harness(
     lake_ok = True
     lake_output = ""
     lean4checker_ok: bool | None = None
+    axiom_check: dict[str, Any] | None = None
+    axioms_ok: bool | None = None
 
     if run_lake:
         lake_critical: list[str] = []
@@ -1391,6 +1447,38 @@ def verify_lean_harness(
                             "message": f"lean4checker invocation failed: {exc}",
                         }
                     )
+            if lake_ok:
+                harness_goals = [d.qualname for d in h_info.decls if d.kind in ("theorem", "lemma")]
+                if not harness_goals:
+                    m_thm = re.search(
+                        r"\b(?:theorem|lemma)\s+([A-Za-z0-9_']+)\s*:\s*" + re.escape(expected_statement_ref),
+                        h_stripped,
+                    )
+                    if m_thm:
+                        harness_goals = [m_thm.group(1)]
+                axiom_check = check_axioms_with_lake(
+                    root,
+                    harness_goals,
+                    imports=[h_path.stem] if harness_goals else None,
+                    timeout=timeout,
+                )
+                axioms_ok = bool(axiom_check.get("ok"))
+                if not axioms_ok:
+                    lake_ok = False
+                    bad_goals = [
+                        f"{gn}: {ginfo.get('non_standard_axioms') or ginfo.get('error')}"
+                        for gn, ginfo in (axiom_check.get("goals") or {}).items()
+                        if not ginfo.get("ok")
+                    ]
+                    detail = "; ".join(bad_goals) if bad_goals else str(axiom_check.get("reason") or "axiom check failed")
+                    findings.append(
+                        {
+                            "file": h_path.name,
+                            "rule": "non_standard_axioms",
+                            "severity": "error",
+                            "message": f"{h_path.name}: harness axiom check failed ({detail})",
+                        }
+                    )
 
     has_errors = any(f.get("severity") == "error" for f in findings)
     return {
@@ -1406,6 +1494,8 @@ def verify_lean_harness(
         "lake_ok": lake_ok,
         "lake_output": lake_output,
         "lean4checker_ok": lean4checker_ok,
+        "axioms_ok": axioms_ok,
+        "axiom_check": axiom_check,
         "findings": findings,
     }
 

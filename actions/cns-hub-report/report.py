@@ -846,7 +846,8 @@ def validate_author_slot_files(
     *,
     pr_author_id: int,
     slot_prefix: str = "bots/u",
-    tree_modes: Mapping[str, str] | None = None,
+    tree_modes: Mapping[str, str | Mapping[str, Any]] | None = None,
+    tree_sizes: Mapping[str, int] | None = None,
     max_files: int = MAX_SLOT_FILES,
     max_total_bytes: int = MAX_SLOT_TOTAL_BYTES,
 ) -> tuple[bool, str]:
@@ -887,16 +888,31 @@ def validate_author_slot_files(
             if not norm_prev.startswith(allowed_dir):
                 return (False, "slot_rename_outside_dir")
         status = str(entry.get("status") or "").strip().lower()
-        mode = entry.get("mode")
-        if mode is None and tree_modes is not None and status != "removed":
-            mode = tree_modes.get(norm)
+        mode_val: Any = entry.get("mode")
+        tree_entry = tree_modes.get(norm) if (tree_modes is not None and status != "removed") else None
+        tree_size: Any = None
+        if isinstance(tree_entry, Mapping):
+            if mode_val is None:
+                mode_val = tree_entry.get("mode")
+            tree_size = tree_entry.get("size")
+        elif mode_val is None and tree_entry is not None:
+            mode_val = tree_entry
         if status != "removed":
-            if mode is None:
+            if mode_val is None:
                 return (False, "missing_git_file_mode")
-            if str(mode).strip() != "100644":
+            if str(mode_val).strip() != "100644":
                 return (False, "non_100644_file_mode")
-        byte_size = entry.get("bytes")
-        if isinstance(byte_size, int) and not isinstance(byte_size, bool) and byte_size >= 0:
+            byte_size: Any = None
+            if isinstance(tree_sizes, Mapping) and norm in tree_sizes:
+                byte_size = tree_sizes.get(norm)
+            elif tree_size is not None:
+                byte_size = tree_size
+            elif entry.get("bytes") is not None:
+                byte_size = entry.get("bytes")
+            elif entry.get("size") is not None:
+                byte_size = entry.get("size")
+            if isinstance(byte_size, bool) or not isinstance(byte_size, int) or byte_size < 0:
+                return (False, "missing_slot_file_size")
             total_size += byte_size
     if total_size > max_total_bytes:
         return (False, "slot_size_exceeded")
@@ -934,6 +950,13 @@ def build_canonical_attestation(
     elif eval_v1 and eval_v1.get("weight_class") in VALID_WEIGHT_CLASSES:
         sub_meta_out["weight_class"] = eval_v1["weight_class"]
 
+    wf_run_id_int = _positive_int(workflow_run_id, field="workflow_run_id")
+    trig_run_id_int = _positive_int(triggering_info.get("triggering_run_id"), field="triggering_run_id")
+    if wf_run_id_int == trig_run_id_int:
+        raise ReporterError(
+            "Stage 2 workflow_run_id must differ from Stage 1 triggering_run_id.",
+            code="run_id_matches_triggering",
+        )
     envelope: dict[str, Any] = {
         "schema_version": 1,
         "swarm_slug": strip_bidi_and_control(swarm_slug),
@@ -945,9 +968,9 @@ def build_canonical_attestation(
         "pr_author_handle": strip_bidi_and_control(str(pr_info.get("pr_author_handle") or ""))[:64],
         "head_sha": str(pr_info.get("head_sha") or "").strip().lower(),
         "base_sha": str(pr_info.get("base_sha") or "").strip().lower(),
-        "workflow_run_id": _positive_int(workflow_run_id, field="workflow_run_id"),
+        "workflow_run_id": wf_run_id_int,
         "run_attempt": _positive_int(run_attempt, field="run_attempt"),
-        "triggering_run_id": _positive_int(triggering_info.get("triggering_run_id"), field="triggering_run_id"),
+        "triggering_run_id": trig_run_id_int,
         "triggering_workflow_path": str(triggering_info.get("triggering_workflow_path") or ""),
         "runner_environment": strip_bidi_and_control(runner_environment or "github-hosted")[:48],
         "auto_merge_mode": mode,
@@ -1057,6 +1080,11 @@ def _fetch_paginated_github(
                 next_url = m.group(1)
                 break
         url = next_url
+    if url is not None:
+        raise ReporterError(
+            f"GitHub API pagination exceeded max_pages ({max_pages}); refusing truncated results.",
+            code="github_pagination_truncated",
+        )
     return items
 
 
@@ -1170,7 +1198,8 @@ def evaluate_auto_merge(
     envelope: Mapping[str, Any],
     pr_files: Sequence[Mapping[str, Any]],
     author_slot_prefix: str = "bots/u",
-    tree_modes: Mapping[str, str] | None = None,
+    tree_modes: Mapping[str, str | Mapping[str, Any]] | None = None,
+    tree_sizes: Mapping[str, int] | None = None,
     check_runs: Sequence[Mapping[str, Any]] = (),
     reviews: Sequence[Mapping[str, Any]] = (),
     trusted_skeptic_source: str = "",
@@ -1204,6 +1233,7 @@ def evaluate_auto_merge(
             pr_author_id=pr_author_id,
             slot_prefix=author_slot_prefix,
             tree_modes=tree_modes,
+            tree_sizes=tree_sizes,
         )
 
     if mode == "lean_oracle":
@@ -1276,7 +1306,7 @@ def squash_merge_pr_cas(
     return (status, body)
 
 
-def _fetch_tree_modes(api_base: str, head_sha: str, *, headers: Mapping[str, str]) -> dict[str, str]:
+def _fetch_tree_modes(api_base: str, head_sha: str, *, headers: Mapping[str, str]) -> dict[str, dict[str, Any]]:
     status, data, _ = _http_json(
         f"{api_base}/git/trees/{head_sha}?recursive=1",
         headers=headers,
@@ -1284,16 +1314,24 @@ def _fetch_tree_modes(api_base: str, head_sha: str, *, headers: Mapping[str, str
     )
     if status != 200:
         raise ReporterError(f"Failed to fetch Git tree modes (HTTP {status}).", code="github_tree_error")
-    tree = data.get("tree") if isinstance(data.get("tree"), list) else []
-    modes: dict[str, str] = {}
-    for entry in tree:
+    if data.get("truncated") is True:
+        raise ReporterError("GitHub tree listing is truncated; refusing incomplete mode/size check.", code="github_tree_truncated")
+    raw_tree = data.get("tree")
+    if not isinstance(raw_tree, list):
+        raise ReporterError("GitHub tree response missing 'tree' list.", code="github_tree_error")
+    entries: dict[str, dict[str, Any]] = {}
+    for entry in raw_tree:
         if not isinstance(entry, Mapping):
             continue
         p = entry.get("path")
         m = entry.get("mode")
         if isinstance(p, str) and isinstance(m, str):
-            modes[p] = m
-    return modes
+            info: dict[str, Any] = {"mode": m}
+            sz = entry.get("size")
+            if isinstance(sz, int) and not isinstance(sz, bool) and sz >= 0:
+                info["size"] = sz
+            entries[p] = info
+    return entries
 
 
 def _fetch_blob_sha(api_base: str, rel_path: str, ref: str, *, headers: Mapping[str, str]) -> str:
@@ -1339,8 +1377,33 @@ def _do_prepare(args: argparse.Namespace) -> int:
     repo_obj = event_doc.get("repository") if isinstance(event_doc.get("repository"), Mapping) else {}
     default_branch = str(repo_obj.get("default_branch") or "main").strip()
     github_repo_id = repo_obj.get("id") if isinstance(repo_obj.get("id"), int) else None
-    wf_run_id = _positive_int(wf_run.get("id"), field="workflow_run.id")
-    run_attempt = wf_run.get("run_attempt", 1) if isinstance(wf_run.get("run_attempt"), int) else 1
+    triggering_run_id = _positive_int(wf_run.get("id"), field="workflow_run.id")
+    stage2_run_id_raw = str(os.environ.get("GITHUB_RUN_ID") or "").strip()
+    if not stage2_run_id_raw:
+        raise ReporterError(
+            "Missing GITHUB_RUN_ID for Stage 2 workflow_run context.",
+            code="missing_stage2_run_id",
+        )
+    try:
+        stage2_run_id = _positive_int(int(stage2_run_id_raw), field="GITHUB_RUN_ID")
+    except ValueError as exc:
+        raise ReporterError(f"Invalid GITHUB_RUN_ID: {stage2_run_id_raw!r}", code="invalid_stage2_run_id") from exc
+    if stage2_run_id == triggering_run_id:
+        raise ReporterError(
+            "Stage 2 GITHUB_RUN_ID must differ from Stage 1 triggering workflow_run.id.",
+            code="run_id_matches_triggering",
+        )
+    stage2_attempt_raw = str(os.environ.get("GITHUB_RUN_ATTEMPT") or "").strip()
+    if stage2_attempt_raw:
+        try:
+            run_attempt = _positive_int(int(stage2_attempt_raw), field="GITHUB_RUN_ATTEMPT")
+        except ValueError as exc:
+            raise ReporterError(
+                f"Invalid GITHUB_RUN_ATTEMPT: {stage2_attempt_raw!r}",
+                code="invalid_stage2_run_attempt",
+            ) from exc
+    else:
+        run_attempt = 1
     head_sha = str(wf_run.get("head_sha") or "").strip().lower()
     runner_env = str(os.environ.get("RUNNER_ENVIRONMENT") or "github-hosted").strip()
 
@@ -1357,7 +1420,7 @@ def _do_prepare(args: argparse.Namespace) -> int:
     }
 
     artifacts = _fetch_paginated_github(
-        f"{api_base}/actions/runs/{wf_run_id}/artifacts?per_page=100",
+        f"{api_base}/actions/runs/{triggering_run_id}/artifacts?per_page=100",
         headers=gh_headers,
         key_name="artifacts",
     )
@@ -1434,7 +1497,7 @@ def _do_prepare(args: argparse.Namespace) -> int:
         repo_full_name=repo,
         github_repo_id=github_repo_id,
         default_branch=default_branch,
-        workflow_run_id=wf_run_id,
+        workflow_run_id=stage2_run_id,
         run_attempt=run_attempt,
         runner_environment=runner_env,
         triggering_info=triggering_info,
@@ -1527,7 +1590,7 @@ def _do_submit(args: argparse.Namespace) -> int:
     gh_headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
     pr_files = ctx.get("pr_files") if isinstance(ctx.get("pr_files"), list) else []
     head_sha = str(envelope.get("head_sha") or "").strip().lower()
-    tree_modes: dict[str, str] | None = None
+    tree_modes: dict[str, dict[str, Any]] | None = None
     check_runs: list[dict[str, Any]] = []
     reviews: list[dict[str, Any]] = []
     if merge_mode == "author_slot_dir":
