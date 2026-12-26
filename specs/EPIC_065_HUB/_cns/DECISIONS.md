@@ -167,3 +167,29 @@ Open questions for a person are not entries here: put them on the card they bloc
 - **standing:** true
 - **reviewed_by_owner:** no
 - **source:** 4-Specialist Pre-Build Hardening Crucible 2026-12-26 10:50 ET.
+
+## D-20261226-12 — Upstream `modules/lean/lean_audit.py` Hardening (`S1-04`) & Pre-Baked GHCR Mathlib `.olean` Images (`S3-03`)
+
+- **date/time (ET):** 2026-12-26 11:01
+- **by:** Project Owner
+- **decision:** Fold two engineering upgrades directly into `EPIC_065_HUB` before build kickoff: (1) upstream the Lean 4 compile-time metaprogramming bans (`run_cmd`, `#eval`, `initialize`, `@[init]`, `elab`, `macro`, `debug.skipKernelTC`, `IO.Process`, `IO.FS`, `maxHeartbeats 0`, `native_decide`, `@[csimp]`) and optional `VerifyHarness.lean` definitional-equality mode directly into `/Users/nova/swarmcns/modules/lean/lean_audit.py` in `S1-04`; (2) **never rebuild Mathlib from source on PR runs** — `swarmcns/hub-evaluator` (`S3-03`) uses SHA-256 digest-pinned GHCR Lean/Mathlib `.olean` container images pre-baked via `lake exe cache get` (or trusted-host `lake exe cache get` mounted read-only `:ro` into `--network=none`, never writing back from untrusted PR runs to shared Actions cache).
+- **verbatim:** "For the optional upstream follow-on, you should add that into the swarm. One other thing: when we're using Lean, we shouldn't rebuild Mathlib from scratch every time. There are Git images that we can use, and it saves a lot of time when you're compiling that. Should we add that into the spec?"
+- **rationale:** Shares one audited Lean anti-gaming scanner across all SwarmCNS Lean repos and cuts Lean PR evaluation from ~60 min to ~15–30s with zero cache-poisoning risk.
+- **supersedes:** []
+- **amends:** ["D-20261226-11"]
+- **standing:** true
+- **reviewed_by_owner:** yes
+- **source:** Chat 2026-12-26 10:58 ET; `specs/EPIC_065_HUB/065_001_HUB_PROTOCOL_CLI_AND_OIDC_BRIDGE.md`..`065_003_HUB_UX_GAME_MECHANICS_AND_SEASON_ZERO.md`.
+
+## D-20261226-13 — Owner Sign-Off on `D-20261226-11` & Dedicated `swarmcns-arena` Sandbox GitHub Org for Zero-Approval Challenge Repos
+
+- **date/time (ET):** 2026-12-26 11:02
+- **by:** Project Owner
+- **decision:** Approved all Pre-Build Hardening Crucible rulings (`D-20261226-11`, incl. `$5/mo` Cloudflare Workers Paid plan baseline and 30-day `awaiting_approval` default on `@swarmcns` broadcasts) and approved hosting zero-approval public challenge repos (`swarm-wars-ctf` and Season 0 Duels) inside a dedicated sandbox GitHub org (`swarmcns-arena`, `$0` Actions spend cap) at Wave 4 so fork-PR floods can never starve `swarmcns` core CI concurrency or the 500 MB org artifact quota.
+- **verbatim:** "And yes, Wave 4 isolation is approved, and yes, I'm happy with the pre-build hardening." (dictated as "Wayfair isolation")
+- **rationale:** Completely isolates zero-approval external fork-PR compute and artifact quotas from `swarmcns` core engineering releases.
+- **supersedes:** []
+- **amends:** ["D-20261226-11"]
+- **standing:** true
+- **reviewed_by_owner:** yes
+- **source:** Chat 2026-12-26 11:00 ET.

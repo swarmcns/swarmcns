@@ -55,6 +55,7 @@ Before locking this epic, a 4-specialist read-only Adversarial Crucible evaluate
 | **Hosted Hub Service & Web UI** (`https://hub.swarmcns.ai`) | `swarmcns/swarmcns-hub` *(companion repo)* | `Apache-2.0` *(approved `D-20261226-05`)* | Cloudflare Workers + Workers Static Assets + D1 + R2 + Queues + Cron + Workers AI/AI Gateway + Turnstile on existing `swarmcns.ai` zone (`2105c3625e087223473f38753e784f2d`), est. `$0–$5/mo` |
 | **Pinned Reusable Duel Evaluator** | `swarmcns/hub-evaluator` *(companion repo)* | `Apache-2.0` | SHA-pinned reusable GitHub Actions workflow (`--network=none` container, `lean4checker`/3-axiom audit, blind holdout & `bot_tournament` grading) |
 | **Internal Hub Management SwarmCNS** | `swarmcns/hub-ops` *(private companion repo, `repo_posture: private_team`)* | Private internal | Dedicated SwarmCNS ops control plane for Editorial AI, Grokbot syndication, Horizon Watcher, `support_public_quarantined` abuse/collusion/clawback triage, Sponsor CRM, and Cloudflare SRE (strict one-way `PRIV-06` Private → sanitized Public boundary) |
+| **Zero-Approval Public Challenge Repos** | `swarmcns-arena/*` *(dedicated sandbox GitHub org, `$0` Actions spend cap, approved `D-20261226-13`)* | `Apache-2.0` | Isolates fork-PR auto-eval compute concurrency and 500 MB artifact storage quotas completely from `swarmcns` core engineering CI/releases |
 
 ---
 
