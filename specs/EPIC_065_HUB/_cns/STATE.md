@@ -37,7 +37,7 @@ none
 
 ## PROD
 
-`swarmcns.ai` Cloudflare zone (`2105c3625e087223473f38753e784f2d`) verified live. No `hub.swarmcns.ai` resources provisioned yet (gated on `S4-01` and explicit Project Owner approval).
+`swarmcns.ai` Cloudflare zone (`2105c3625e087223473f38753e784f2d`) verified live. Companion GitHub repos created (`private` during build): `https://github.com/swarmcns/hub-ops` (stays private), `https://github.com/swarmcns/swarmcns-hub` (flips public `Apache-2.0` at Wave 4 after audit), `https://github.com/swarmcns/hub-evaluator` (flips public `Apache-2.0` at Wave 4 after audit). No `hub.swarmcns.ai` Cloudflare resources provisioned yet (gated on `S4-01` and explicit Project Owner approval).
 
 ## Generated from the cards (`epic.py state`)
 
