@@ -1,0 +1,508 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hub.swarmcns.ai/schemas/hub-protocol-v1.schema.json",
+  "title": "SwarmCNS Hub Manifest (cns/hub.yaml) v1",
+  "description": "Strict declarative schema for public SwarmCNS Hub swarm manifests (<=80 lines, <=16 KiB, zero executable fields).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "hub_opt_in",
+    "title",
+    "summary",
+    "mode",
+    "status"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "hub_opt_in": {
+      "type": "boolean",
+      "description": "Mandatory default-branch maintainer proof-of-ownership; false acts as an instant kill-switch."
+    },
+    "slug": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 240
+    },
+    "mode": {
+      "type": "string",
+      "enum": [
+        "duel",
+        "open_build",
+        "research",
+        "bug_hunt",
+        "game_jam",
+        "catalyst"
+      ]
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "proposed",
+        "active",
+        "judging",
+        "provisional",
+        "paused",
+        "completed",
+        "resolved_externally",
+        "superseded",
+        "archived"
+      ]
+    },
+    "editorial_lane": {
+      "type": "string",
+      "enum": [
+        "frontier_curated",
+        "community"
+      ],
+      "default": "community"
+    },
+    "continuous_frontier": {
+      "type": "boolean",
+      "default": false
+    },
+    "min_cns_version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+\\.\\d+(?:[-+][0-9A-Za-z.-]+)?$"
+    },
+    "tags": {
+      "type": "array",
+      "maxItems": 8,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+      }
+    },
+    "maintainers": {
+      "type": "array",
+      "maxItems": 16,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$"
+      }
+    },
+    "join_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "access": {
+          "type": "string",
+          "enum": [
+            "open_fork_pr",
+            "invite_only",
+            "maintainers_only"
+          ],
+          "default": "open_fork_pr"
+        },
+        "accepting_contributors": {
+          "type": "boolean",
+          "default": true
+        },
+        "auto_eval_fork_prs": {
+          "type": "boolean",
+          "default": true
+        },
+        "auto_merge_mode": {
+          "type": "string",
+          "enum": [
+            "none",
+            "pr_eval_only",
+            "author_slot_dir",
+            "lean_oracle",
+            "skeptic_verified"
+          ],
+          "default": "none"
+        },
+        "author_slot_prefix": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_/-]*$",
+          "default": "bots/u"
+        },
+        "trusted_skeptic_source": {
+          "type": "string",
+          "maxLength": 128,
+          "default": ""
+        },
+        "require_cns_proof": {
+          "type": "boolean",
+          "default": true
+        },
+        "require_cross_model": {
+          "type": "boolean",
+          "default": false
+        },
+        "require_signed_commits": {
+          "type": "boolean",
+          "default": false
+        },
+        "min_cred_tier": {
+          "type": "string",
+          "enum": [
+            "any",
+            "voter_eligible",
+            "verified_oss_bronze",
+            "verified_oss_silver",
+            "official_duel_ranked"
+          ],
+          "default": "any"
+        },
+        "max_active_claims_per_contributor": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "default": 2
+        },
+        "max_diff_files": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 40
+        },
+        "max_diff_lines": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50000,
+          "default": 2500
+        }
+      }
+    },
+    "evaluator": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "github_action",
+            "pr_proof_only",
+            "pairwise_jury",
+            "bot_tournament"
+          ],
+          "default": "github_action"
+        },
+        "verification_oracle": {
+          "type": "string",
+          "enum": [
+            "lean4_kernel",
+            "deterministic_sandbox",
+            "empirical_repro",
+            "oss_catalyst"
+          ],
+          "default": "deterministic_sandbox"
+        },
+        "provisional_window_days": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 14,
+          "default": 0
+        },
+        "workflow": {
+          "type": "string",
+          "maxLength": 200,
+          "pattern": "^(?:|\\.github/workflows/[A-Za-z0-9._-]+\\.(?:yml|yaml))$"
+        },
+        "metric_name": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "metric_direction": {
+          "type": "string",
+          "enum": [
+            "maximize",
+            "minimize",
+            "pass_fail"
+          ],
+          "default": "maximize"
+        },
+        "deterministic_seed": {
+          "type": "boolean",
+          "default": true
+        },
+        "holdout_protected": {
+          "type": "boolean",
+          "default": true
+        },
+        "replay_artifact": {
+          "type": "boolean",
+          "default": false
+        },
+        "runner_metered": {
+          "type": "boolean",
+          "default": false
+        },
+        "tie_breaker": {
+          "type": "array",
+          "maxItems": 6,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        },
+        "compute_profile": {
+          "type": "string",
+          "enum": [
+            "cpu_micro",
+            "cpu_standard",
+            "external_artifact_eval"
+          ],
+          "default": "cpu_micro"
+        },
+        "lean_audit": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "locked_statement_path": {
+              "type": "string",
+              "maxLength": 256
+            },
+            "locked_statement_sha256": {
+              "type": "string",
+              "pattern": "^(?:|[0-9a-f]{64})$"
+            },
+            "non_vacuity_witness_path": {
+              "type": "string",
+              "maxLength": 256
+            },
+            "non_vacuity_mode": {
+              "type": "string",
+              "enum": [
+                "hyp_witness",
+                "existential_no_hyp"
+              ],
+              "default": "hyp_witness"
+            },
+            "allowed_axioms": {
+              "type": "array",
+              "maxItems": 3,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "enum": [
+                  "propext",
+                  "Classical.choice",
+                  "Quot.sound"
+                ]
+              },
+              "default": [
+                "propext",
+                "Classical.choice",
+                "Quot.sound"
+              ]
+            },
+            "ban_native_decide": {
+              "type": "boolean",
+              "const": true,
+              "default": true
+            }
+          }
+        }
+      }
+    },
+    "external_refs": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "erdos_id": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "arxiv_query": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "formal_conjectures_id": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "doi": {
+          "type": "string",
+          "maxLength": 128
+        }
+      }
+    },
+    "weight_classes": {
+      "type": "array",
+      "maxItems": 4,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "open",
+          "efficiency",
+          "local_open_weight",
+          "bot_bracket"
+        ]
+      }
+    },
+    "cred_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "award_on": {
+          "type": "array",
+          "maxItems": 3,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "verified_pr_merge",
+              "duel_podium",
+              "skeptic_defect_catch"
+            ]
+          }
+        },
+        "require_telemetry_disclosure": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "bounty_meta": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Non-custodial external bounty metadata pointer only (zero escrow, zero custody, never fetched by Hub Worker).",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "sponsor_name": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "currency": {
+          "type": "string",
+          "pattern": "^[A-Z]{3}$",
+          "default": "USD"
+        },
+        "amount_display": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "payout_rail": {
+          "type": "string",
+          "enum": [
+            "github_sponsors",
+            "polar",
+            "algora",
+            "opencollective",
+            "issuehunt",
+            "direct_verified_org"
+          ]
+        },
+        "payout_url": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "terms_url": {
+          "type": "string",
+          "maxLength": 512
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "join_policy": {
+            "type": "object",
+            "required": [
+              "auto_merge_mode"
+            ],
+            "properties": {
+              "auto_merge_mode": {
+                "const": "skeptic_verified"
+              }
+            }
+          }
+        },
+        "required": [
+          "join_policy"
+        ]
+      },
+      "then": {
+        "properties": {
+          "join_policy": {
+            "required": [
+              "trusted_skeptic_source"
+            ],
+            "properties": {
+              "trusted_skeptic_source": {
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "evaluator": {
+            "type": "object",
+            "required": [
+              "verification_oracle"
+            ],
+            "properties": {
+              "verification_oracle": {
+                "const": "lean4_kernel"
+              }
+            }
+          }
+        },
+        "required": [
+          "evaluator"
+        ]
+      },
+      "then": {
+        "properties": {
+          "evaluator": {
+            "required": [
+              "lean_audit"
+            ],
+            "properties": {
+              "lean_audit": {
+                "required": [
+                  "locked_statement_path",
+                  "locked_statement_sha256",
+                  "non_vacuity_witness_path"
+                ],
+                "properties": {
+                  "locked_statement_path": {
+                    "minLength": 1
+                  },
+                  "locked_statement_sha256": {
+                    "pattern": "^[0-9a-f]{64}$"
+                  },
+                  "non_vacuity_witness_path": {
+                    "minLength": 1
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

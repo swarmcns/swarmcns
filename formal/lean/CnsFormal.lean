@@ -87,3 +87,9 @@ import CnsFormal.RefSyncPrivacyGateMatrix
 import CnsFormal.JoinConsentGateMatrix
 import CnsFormal.WorktreeSafetyGateMatrix
 import CnsFormal.WorktreeRaceLandGateMatrix
+import CnsFormal.HubManifestPolicyGateMatrix
+import CnsFormal.HubSubmissionExportGateMatrix
+import CnsFormal.HubDuelEligibilityGateMatrix
+import CnsFormal.HubJoinSandboxGateMatrix
+import CnsFormal.HubOracleCredibilityGateMatrix
+import CnsFormal.HubAutoMergeGateMatrix
