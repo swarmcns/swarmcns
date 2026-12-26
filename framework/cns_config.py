@@ -1201,6 +1201,68 @@ def card_id_ref_re(
     return re.compile(rf"\b(?:(EPIC_\d+_[A-Z0-9]{{3}})/)?((?:{frag})-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)\b")
 
 
+DEFAULT_WORKTREE_PORT_START: int = 4100
+DEFAULT_WORKTREE_PORT_SPAN: int = 10
+MIN_WORKTREE_PORT: int = 1024
+MAX_WORKTREE_PORT: int = 65535
+MIN_WORKTREE_PORT_SPAN: int = 1
+MAX_WORKTREE_PORT_SPAN: int = 1000
+
+
+def _validate_worktree_port_fields(raw: dict[str, Any], prefix: str) -> list[str]:
+    """Validate optional ``port_start`` and ``port_span`` keys inside a worktree(s) mapping."""
+    errors: list[str] = []
+    valid_start: int | None = None
+    valid_span: int | None = None
+
+    if "port_start" in raw and raw["port_start"] is not None:
+        ps = raw["port_start"]
+        if isinstance(ps, bool) or not isinstance(ps, int) or ps < MIN_WORKTREE_PORT or ps > MAX_WORKTREE_PORT:
+            errors.append(
+                f"{prefix}.port_start must be an integer in [{MIN_WORKTREE_PORT}, {MAX_WORKTREE_PORT}]"
+            )
+        else:
+            valid_start = ps
+    if "port_span" in raw and raw["port_span"] is not None:
+        sp = raw["port_span"]
+        if (
+            isinstance(sp, bool)
+            or not isinstance(sp, int)
+            or sp < MIN_WORKTREE_PORT_SPAN
+            or sp > MAX_WORKTREE_PORT_SPAN
+        ):
+            errors.append(
+                f"{prefix}.port_span must be an integer in [{MIN_WORKTREE_PORT_SPAN}, {MAX_WORKTREE_PORT_SPAN}]"
+            )
+        else:
+            valid_span = sp
+
+    eff_start = valid_start if valid_start is not None else DEFAULT_WORKTREE_PORT_START
+    eff_span = valid_span if valid_span is not None else DEFAULT_WORKTREE_PORT_SPAN
+    if (valid_start is not None or valid_span is not None) and (eff_start + eff_span - 1 > MAX_WORKTREE_PORT):
+        errors.append(
+            f"{prefix} port range [{eff_start}, {eff_start + eff_span - 1}] exceeds {MAX_WORKTREE_PORT}"
+        )
+    return errors
+
+
+def _apply_worktree_port_overrides(out: dict[str, Any], raw: dict[str, Any]) -> None:
+    if "port_start" in raw and raw["port_start"] is not None and not isinstance(raw["port_start"], bool):
+        try:
+            ps = int(raw["port_start"])
+            if MIN_WORKTREE_PORT <= ps <= MAX_WORKTREE_PORT:
+                out["port_start"] = ps
+        except (TypeError, ValueError):
+            pass
+    if "port_span" in raw and raw["port_span"] is not None and not isinstance(raw["port_span"], bool):
+        try:
+            sp = int(raw["port_span"])
+            if MIN_WORKTREE_PORT_SPAN <= sp <= MAX_WORKTREE_PORT_SPAN:
+                out["port_span"] = sp
+        except (TypeError, ValueError):
+            pass
+
+
 def worktree_enabled() -> bool:
     wt = load_config().get("worktree") or {}
     return bool(wt.get("enabled", True))
@@ -1214,7 +1276,7 @@ def worktree_validate() -> bool:
 
 
 def load_worktree_config(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Parse optional ``worktree:`` configuration block with safe defaults."""
+    """Parse optional ``worktree:`` / ``worktrees:`` configuration blocks with safe defaults."""
     defaults: dict[str, Any] = {
         "enabled": True,
         "root": None,
@@ -1226,6 +1288,8 @@ def load_worktree_config(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "clone_mode": "standard",
         "seed_from": [],
         "allow_cow_fallback": True,
+        "port_start": DEFAULT_WORKTREE_PORT_START,
+        "port_span": DEFAULT_WORKTREE_PORT_SPAN,
     }
     if cfg is None:
         try:
@@ -1235,122 +1299,151 @@ def load_worktree_config(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     if not isinstance(cfg, dict):
         return defaults
     raw = cfg.get("worktree")
-    if not isinstance(raw, dict) or not raw:
-        return defaults
-
+    raw_plural = cfg.get("worktrees")
     out = dict(defaults)
-    if "enabled" in raw and raw["enabled"] is not None:
-        coerced = _coerce_opt_bool(raw["enabled"])
-        if coerced is not None:
-            out["enabled"] = coerced
-    if "root" in raw and raw["root"] is not None:
-        r_str = str(raw["root"]).strip()
-        out["root"] = r_str or None
-    if "branch_prefix" in raw and raw["branch_prefix"] is not None:
-        bp = str(raw["branch_prefix"]).strip().strip("/")
-        if bp:
-            out["branch_prefix"] = bp
-    if "default_target" in raw and raw["default_target"] is not None:
-        dt = str(raw["default_target"]).strip()
-        out["default_target"] = dt or None
-    if "squash_merge_check" in raw and raw["squash_merge_check"] is not None:
-        coerced_sq = _coerce_opt_bool(raw["squash_merge_check"])
-        if coerced_sq is not None:
-            out["squash_merge_check"] = coerced_sq
-    if "max_worktrees" in raw and raw["max_worktrees"] is not None and not isinstance(raw["max_worktrees"], bool):
-        try:
-            mw = int(raw["max_worktrees"])
-            if mw >= 1:
-                out["max_worktrees"] = mw
-        except (TypeError, ValueError):
-            pass
-    if "stale_dirty_hours" in raw and raw["stale_dirty_hours"] is not None and not isinstance(raw["stale_dirty_hours"], bool):
-        try:
-            sdh = float(raw["stale_dirty_hours"])
-            if sdh > 0:
-                out["stale_dirty_hours"] = sdh
-        except (TypeError, ValueError):
-            pass
-    if "clone_mode" in raw and raw["clone_mode"] is not None:
-        cm = str(raw["clone_mode"]).strip().lower()
-        if cm in ("standard", "cow"):
-            out["clone_mode"] = cm
-    if "seed_from" in raw and isinstance(raw["seed_from"], (list, tuple)):
-        out["seed_from"] = [str(p).strip() for p in raw["seed_from"] if str(p).strip()]
-    if "allow_cow_fallback" in raw and raw["allow_cow_fallback"] is not None:
-        coerced_fb = _coerce_opt_bool(raw["allow_cow_fallback"])
-        if coerced_fb is not None:
-            out["allow_cow_fallback"] = coerced_fb
+    if isinstance(raw, dict) and raw:
+        if "enabled" in raw and raw["enabled"] is not None:
+            coerced = _coerce_opt_bool(raw["enabled"])
+            if coerced is not None:
+                out["enabled"] = coerced
+        if "root" in raw and raw["root"] is not None:
+            r_str = str(raw["root"]).strip()
+            out["root"] = r_str or None
+        if "branch_prefix" in raw and raw["branch_prefix"] is not None:
+            bp = str(raw["branch_prefix"]).strip().strip("/")
+            if bp:
+                out["branch_prefix"] = bp
+        if "default_target" in raw and raw["default_target"] is not None:
+            dt = str(raw["default_target"]).strip()
+            out["default_target"] = dt or None
+        if "squash_merge_check" in raw and raw["squash_merge_check"] is not None:
+            coerced_sq = _coerce_opt_bool(raw["squash_merge_check"])
+            if coerced_sq is not None:
+                out["squash_merge_check"] = coerced_sq
+        if "max_worktrees" in raw and raw["max_worktrees"] is not None and not isinstance(raw["max_worktrees"], bool):
+            try:
+                mw = int(raw["max_worktrees"])
+                if mw >= 1:
+                    out["max_worktrees"] = mw
+            except (TypeError, ValueError):
+                pass
+        if "stale_dirty_hours" in raw and raw["stale_dirty_hours"] is not None and not isinstance(raw["stale_dirty_hours"], bool):
+            try:
+                sdh = float(raw["stale_dirty_hours"])
+                if sdh > 0:
+                    out["stale_dirty_hours"] = sdh
+            except (TypeError, ValueError):
+                pass
+        if "clone_mode" in raw and raw["clone_mode"] is not None:
+            cm = str(raw["clone_mode"]).strip().lower()
+            if cm in ("standard", "cow"):
+                out["clone_mode"] = cm
+        if "seed_from" in raw and isinstance(raw["seed_from"], (list, tuple)):
+            out["seed_from"] = [str(p).strip() for p in raw["seed_from"] if str(p).strip()]
+        if "allow_cow_fallback" in raw and raw["allow_cow_fallback"] is not None:
+            coerced_fb = _coerce_opt_bool(raw["allow_cow_fallback"])
+            if coerced_fb is not None:
+                out["allow_cow_fallback"] = coerced_fb
+        _apply_worktree_port_overrides(out, raw)
+    if isinstance(raw_plural, dict) and raw_plural:
+        _apply_worktree_port_overrides(out, raw_plural)
     return out
 
 
-def validate_worktree_config(cfg: dict[str, Any] | None) -> list[str]:
-    """Validate optional ``worktree:`` block in ``cns_repo_config.yaml``."""
+def validate_worktrees_config(cfg: dict[str, Any] | None) -> list[str]:
+    """Validate optional ``worktrees:`` block in ``cns_repo_config.yaml``."""
     if cfg is None:
         return []
     if not isinstance(cfg, dict):
         return ["Configuration must be a YAML mapping"]
-    raw = cfg.get("worktree")
+    raw = cfg.get("worktrees")
     if raw is None or raw == {}:
         return []
     if not isinstance(raw, dict):
-        return ["worktree must be a mapping"]
+        return ["worktrees must be a mapping"]
 
     errors: list[str] = []
-    known = {
-        "enabled",
-        "root",
-        "branch_prefix",
-        "default_target",
-        "squash_merge_check",
-        "max_worktrees",
-        "stale_dirty_hours",
-        "clone_mode",
-        "seed_from",
-        "allow_cow_fallback",
-    }
+    known = {"port_start", "port_span", "max_race_slots"}
     unknown = sorted(k for k in raw if str(k) not in known)
     if unknown:
-        errors.append(f"worktree has unknown key(s): {', '.join(str(k) for k in unknown)}")
-    for bk in ("enabled", "squash_merge_check", "allow_cow_fallback"):
-        if bk in raw and raw[bk] is not None and not isinstance(raw[bk], bool):
-            errors.append(f"worktree.{bk} must be a boolean")
-    if "clone_mode" in raw and raw["clone_mode"] is not None:
-        cm = raw["clone_mode"]
-        if not isinstance(cm, str) or cm.strip().lower() not in ("standard", "cow"):
-            errors.append("worktree.clone_mode must be 'standard' or 'cow'")
-    if "seed_from" in raw and raw["seed_from"] is not None:
-        sf = raw["seed_from"]
-        if not isinstance(sf, list) or not all(isinstance(item, str) for item in sf):
-            errors.append("worktree.seed_from must be a list of strings")
-        else:
-            for item in sf:
-                s_item = item.strip()
-                if (
-                    not s_item
-                    or s_item.startswith(("/", "~", "-"))
-                    or ".." in Path(s_item).parts
-                    or any(ch in s_item for ch in ("*", "?", "[", "\x00"))
-                ):
-                    errors.append(f"worktree.seed_from contains unsafe path: {item!r}")
-    if "root" in raw and raw["root"] is not None:
-        if not isinstance(raw["root"], str):
-            errors.append("worktree.root must be a string or null")
-        else:
-            r_s = raw["root"].strip()
-            if r_s.startswith("~") or ".." in Path(r_s).parts:
-                errors.append("worktree.root must not contain '..' or '~'")
-    for sk in ("branch_prefix", "default_target"):
-        if sk in raw and raw[sk] is not None and not isinstance(raw[sk], str):
-            errors.append(f"worktree.{sk} must be a string or null")
-    if "max_worktrees" in raw and raw["max_worktrees"] is not None:
-        mv = raw["max_worktrees"]
-        if isinstance(mv, bool) or not isinstance(mv, int) or mv < 1:
-            errors.append("worktree.max_worktrees must be an integer >= 1")
-    if "stale_dirty_hours" in raw and raw["stale_dirty_hours"] is not None:
-        sv = raw["stale_dirty_hours"]
-        if isinstance(sv, bool) or not isinstance(sv, (int, float)) or float(sv) <= 0:
-            errors.append("worktree.stale_dirty_hours must be a positive number")
+        errors.append(f"worktrees has unknown key(s): {', '.join(str(k) for k in unknown)}")
+    errors.extend(_validate_worktree_port_fields(raw, "worktrees"))
+    if "max_race_slots" in raw and raw["max_race_slots"] is not None:
+        mrs = raw["max_race_slots"]
+        if isinstance(mrs, bool) or not isinstance(mrs, int) or mrs < 1 or mrs > 64:
+            errors.append("worktrees.max_race_slots must be an integer in [1, 64]")
+    return errors
+
+
+def validate_worktree_config(cfg: dict[str, Any] | None) -> list[str]:
+    """Validate optional ``worktree:`` and ``worktrees:`` blocks in ``cns_repo_config.yaml``."""
+    if cfg is None:
+        return []
+    if not isinstance(cfg, dict):
+        return ["Configuration must be a YAML mapping"]
+    errors: list[str] = []
+    raw = cfg.get("worktree")
+    if raw is not None and raw != {}:
+        if not isinstance(raw, dict):
+            return ["worktree must be a mapping"]
+        known = {
+            "enabled",
+            "root",
+            "branch_prefix",
+            "default_target",
+            "squash_merge_check",
+            "max_worktrees",
+            "stale_dirty_hours",
+            "clone_mode",
+            "seed_from",
+            "allow_cow_fallback",
+            "port_start",
+            "port_span",
+        }
+        unknown = sorted(k for k in raw if str(k) not in known)
+        if unknown:
+            errors.append(f"worktree has unknown key(s): {', '.join(str(k) for k in unknown)}")
+        for bk in ("enabled", "squash_merge_check", "allow_cow_fallback"):
+            if bk in raw and raw[bk] is not None and not isinstance(raw[bk], bool):
+                errors.append(f"worktree.{bk} must be a boolean")
+        if "clone_mode" in raw and raw["clone_mode"] is not None:
+            cm = raw["clone_mode"]
+            if not isinstance(cm, str) or cm.strip().lower() not in ("standard", "cow"):
+                errors.append("worktree.clone_mode must be 'standard' or 'cow'")
+        if "seed_from" in raw and raw["seed_from"] is not None:
+            sf = raw["seed_from"]
+            if not isinstance(sf, list) or not all(isinstance(item, str) for item in sf):
+                errors.append("worktree.seed_from must be a list of strings")
+            else:
+                for item in sf:
+                    s_item = item.strip()
+                    if (
+                        not s_item
+                        or s_item.startswith(("/", "~", "-"))
+                        or ".." in Path(s_item).parts
+                        or any(ch in s_item for ch in ("*", "?", "[", "\x00"))
+                    ):
+                        errors.append(f"worktree.seed_from contains unsafe path: {item!r}")
+        if "root" in raw and raw["root"] is not None:
+            if not isinstance(raw["root"], str):
+                errors.append("worktree.root must be a string or null")
+            else:
+                r_s = raw["root"].strip()
+                if r_s.startswith("~") or ".." in Path(r_s).parts:
+                    errors.append("worktree.root must not contain '..' or '~'")
+        for sk in ("branch_prefix", "default_target"):
+            if sk in raw and raw[sk] is not None and not isinstance(raw[sk], str):
+                errors.append(f"worktree.{sk} must be a string or null")
+        if "max_worktrees" in raw and raw["max_worktrees"] is not None:
+            mv = raw["max_worktrees"]
+            if isinstance(mv, bool) or not isinstance(mv, int) or mv < 1:
+                errors.append("worktree.max_worktrees must be an integer >= 1")
+        if "stale_dirty_hours" in raw and raw["stale_dirty_hours"] is not None:
+            sv = raw["stale_dirty_hours"]
+            if isinstance(sv, bool) or not isinstance(sv, (int, float)) or float(sv) <= 0:
+                errors.append("worktree.stale_dirty_hours must be a positive number")
+        errors.extend(_validate_worktree_port_fields(raw, "worktree"))
+    errors.extend(validate_worktrees_config(cfg))
     return errors
 
 

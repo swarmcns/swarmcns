@@ -35,6 +35,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Iterator, Sequence
@@ -47,9 +48,9 @@ except ImportError:  # pragma: no cover - Windows fallback
     _fcntl = None  # type: ignore[assignment]
 
 try:
-    from _atomic import atomic_write_json
+    from _atomic import atomic_write_text
 except ImportError:  # pragma: no cover - package-relative fallback
-    from ._atomic import atomic_write_json
+    from ._atomic import atomic_write_text
 
 try:
     import cns_config
@@ -82,6 +83,26 @@ WORKTREE_COW_SEED_GATE_DECISIONS: tuple[str, ...] = (
     "allow_safe_copy_fallback",
     "deny_cow_unsupported_no_fallback",
 )
+
+WORKTREE_SAFETY_GATE_DECISIONS: tuple[str, ...] = (
+    "deny_port_range_out_of_bounds",
+    "deny_port_slot_overlap",
+    "deny_symlink_escape",
+    "deny_write_in_read_only_mode",
+    "deny_dirty_discard_without_backup",
+    "deny_active_backup_prune_unconfirmed",
+    "allow_safe_operation",
+)
+
+DEFAULT_PORT_START: int = cns_config.DEFAULT_WORKTREE_PORT_START
+DEFAULT_PORT_SPAN: int = cns_config.DEFAULT_WORKTREE_PORT_SPAN
+MIN_WORKTREE_PORT: int = cns_config.MIN_WORKTREE_PORT
+MAX_WORKTREE_PORT: int = cns_config.MAX_WORKTREE_PORT
+MIN_WORKTREE_PORT_SPAN: int = cns_config.MIN_WORKTREE_PORT_SPAN
+MAX_WORKTREE_PORT_SPAN: int = cns_config.MAX_WORKTREE_PORT_SPAN
+WORKTREE_ENV_FILENAME: str = ".cns-worktree-env"
+BACKUP_REF_PREFIX: str = "refs/cns-backups"
+_BACKUP_TS_PREFIX_RE = re.compile(r"^\d{8}T\d{6}Z(?:-\d+)?-")
 
 WORKTREE_PROVIDERS: tuple[str, ...] = (
     "antigravity",
@@ -193,8 +214,39 @@ def evaluate_worktree_release_gate(
     return "allow_clean_merged"
 
 
+def evaluate_worktree_safety_gate(
+    port_range_valid: bool,
+    no_port_overlap: bool,
+    no_symlink_escape: bool,
+    read_only_mode: bool,
+    is_write_op: bool,
+    is_dirty_discard: bool,
+    backup_ref_verified: bool,
+    is_active_backup_prune: bool,
+    prune_confirmed: bool = False,
+) -> dict[str, Any]:
+    """Pure 512-state finite gate for worktree port, read-only, and backup safety (Lean 4 decidable)."""
+    if not bool(port_range_valid):
+        return {"decision": "deny_port_range_out_of_bounds", "allow": False}
+    if not bool(no_port_overlap):
+        return {"decision": "deny_port_slot_overlap", "allow": False}
+    if not bool(no_symlink_escape):
+        return {"decision": "deny_symlink_escape", "allow": False}
+    if bool(read_only_mode) and bool(is_write_op):
+        return {"decision": "deny_write_in_read_only_mode", "allow": False}
+    if bool(is_dirty_discard) and not bool(backup_ref_verified):
+        return {"decision": "deny_dirty_discard_without_backup", "allow": False}
+    if bool(is_active_backup_prune) and not bool(prune_confirmed):
+        return {"decision": "deny_active_backup_prune_unconfirmed", "allow": False}
+    return {"decision": "allow_safe_operation", "allow": True}
+
+
 def _utc_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _utc_compact_ts() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
 def _has_control_chars(value: str) -> bool:
@@ -209,12 +261,18 @@ def _realpath_path(path: Path | str) -> Path:
     return Path(os.path.realpath(os.fspath(path)))
 
 
+def _read_utf8_text(path: Path) -> str:
+    """Read UTF-8 text from ``path`` with replacement decoding."""
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
 def _run_git(
     cwd: Path | str,
     args: list[str],
     *,
     timeout: float = _GIT_TIMEOUT_SECONDS,
     input_text: str | None = None,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Execute git with list argv only (zero shell=True)."""
     cmd = ["git", "-C", str(cwd), *args]
@@ -225,6 +283,7 @@ def _run_git(
             capture_output=True,
             text=True,
             timeout=timeout,
+            env=env,
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -457,7 +516,7 @@ def _fast_resolve_worktree_git_dirs(wt_path: Path) -> tuple[Path | None, Path | 
             gdir = _realpath_path(git_entry)
             cfile = gdir / "commondir"
             if cfile.is_file() and not cfile.is_symlink():
-                raw_cd = cfile.read_text(encoding="utf-8", errors="replace").strip()
+                raw_cd = _read_utf8_text(cfile).strip()
                 if raw_cd and not _has_control_chars(raw_cd):
                     cpath = Path(raw_cd)
                     if not cpath.is_absolute():
@@ -465,7 +524,7 @@ def _fast_resolve_worktree_git_dirs(wt_path: Path) -> tuple[Path | None, Path | 
                     return (gdir, _realpath_path(cpath))
             return (gdir, gdir)
         if git_entry.is_file():
-            raw = git_entry.read_text(encoding="utf-8", errors="replace")[:4096]
+            raw = _read_utf8_text(git_entry)[:4096]
             first_line = raw.splitlines()[0].strip() if raw.splitlines() else ""
             if first_line.lower().startswith("gitdir:"):
                 raw_gd = first_line[7:].strip()
@@ -477,7 +536,7 @@ def _fast_resolve_worktree_git_dirs(wt_path: Path) -> tuple[Path | None, Path | 
                     if gdir.is_dir():
                         cfile = gdir / "commondir"
                         if cfile.is_file() and not cfile.is_symlink():
-                            raw_cd = cfile.read_text(encoding="utf-8", errors="replace").strip()
+                            raw_cd = _read_utf8_text(cfile).strip()
                             if raw_cd and not _has_control_chars(raw_cd):
                                 cpath = Path(raw_cd)
                                 if not cpath.is_absolute():
@@ -1040,6 +1099,892 @@ def _resolve_parent_branch_for_base(
     return resolve_default_target_branch(primary)
 
 
+def _parse_strict_port_int(raw: Any, label: str) -> int:
+    if isinstance(raw, bool):
+        raise WorktreeError(f"{label} must be an integer, got boolean {raw!r}")
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if re.fullmatch(r"-?\d+", text):
+            return int(text)
+    raise WorktreeError(f"{label} must be an integer, got {raw!r}")
+
+
+def _validate_port_bounds(port_start: int, port_span: int) -> tuple[int, int]:
+    ps_ok = MIN_WORKTREE_PORT <= port_start <= MAX_WORKTREE_PORT
+    sp_ok = MIN_WORKTREE_PORT_SPAN <= port_span <= MAX_WORKTREE_PORT_SPAN
+    end_ok = ps_ok and sp_ok and (port_start + port_span - 1 <= MAX_WORKTREE_PORT)
+    gate = evaluate_worktree_safety_gate(
+        port_range_valid=end_ok,
+        no_port_overlap=True,
+        no_symlink_escape=True,
+        read_only_mode=False,
+        is_write_op=False,
+        is_dirty_discard=False,
+        backup_ref_verified=True,
+        is_active_backup_prune=False,
+        prune_confirmed=False,
+    )
+    if not gate["allow"]:
+        if not ps_ok:
+            raise WorktreeError(
+                f"port_start must be in [{MIN_WORKTREE_PORT}, {MAX_WORKTREE_PORT}] (got {port_start})"
+            )
+        if not sp_ok:
+            raise WorktreeError(
+                f"port_span must be in [{MIN_WORKTREE_PORT_SPAN}, {MAX_WORKTREE_PORT_SPAN}] (got {port_span})"
+            )
+        raise WorktreeError(
+            f"Port range [{port_start}, {port_start + port_span - 1}] exceeds {MAX_WORKTREE_PORT}"
+        )
+    return (port_start, port_span)
+
+
+def _read_git_config_value(primary: Path, key: str) -> str | None:
+    proc = _run_git(primary, ["config", "--get", key])
+    if proc.returncode != 0:
+        return None
+    val = proc.stdout.strip()
+    return val if val else None
+
+
+def resolve_port_config(
+    repo_root: Path | str,
+    *,
+    port_start: int | None = None,
+    port_span: int | None = None,
+) -> tuple[int, int]:
+    """Resolve ``(port_start, port_span)`` from args, ``worktrees:``/``worktree:`` YAML, ``git config``, or defaults."""
+    primary = resolve_primary_repo_root(repo_root)
+    repo_cfg = cns_config.load_repo_config(repo_root=primary)
+    wt_plural = repo_cfg.get("worktrees") if isinstance(repo_cfg, dict) else None
+    wt_singular = repo_cfg.get("worktree") if isinstance(repo_cfg, dict) else None
+
+    def _lookup_yaml(field: str) -> tuple[bool, Any]:
+        if isinstance(wt_plural, dict) and field in wt_plural and wt_plural[field] is not None:
+            return (True, wt_plural[field])
+        if isinstance(wt_singular, dict) and field in wt_singular and wt_singular[field] is not None:
+            return (True, wt_singular[field])
+        return (False, None)
+
+    if port_start is not None:
+        eff_start = _parse_strict_port_int(port_start, "port_start")
+    else:
+        found, raw_ps = _lookup_yaml("port_start")
+        if found:
+            eff_start = _parse_strict_port_int(raw_ps, "worktrees.port_start")
+        else:
+            git_ps = _read_git_config_value(primary, "cns.portStart")
+            eff_start = (
+                _parse_strict_port_int(git_ps, "git config cns.portStart")
+                if git_ps is not None
+                else DEFAULT_PORT_START
+            )
+
+    if port_span is not None:
+        eff_span = _parse_strict_port_int(port_span, "port_span")
+    else:
+        found, raw_sp = _lookup_yaml("port_span")
+        if found:
+            eff_span = _parse_strict_port_int(raw_sp, "worktrees.port_span")
+        else:
+            git_sp = _read_git_config_value(primary, "cns.portSpan")
+            eff_span = (
+                _parse_strict_port_int(git_sp, "git config cns.portSpan")
+                if git_sp is not None
+                else DEFAULT_PORT_SPAN
+            )
+
+    return _validate_port_bounds(eff_start, eff_span)
+
+
+def _collect_active_port_ranges(
+    lineage_map: dict[str, dict[str, Any]],
+    *,
+    exclude_worktree: str | None = None,
+) -> list[tuple[int, int]]:
+    occupied: list[tuple[int, int]] = []
+    for key, rec in lineage_map.items():
+        if not isinstance(rec, dict):
+            continue
+        if exclude_worktree and key == exclude_worktree:
+            continue
+        status = str(rec.get("status") or "").strip().lower()
+        if status in ("removed", "archived", "deleted") or rec.get("active") is False:
+            continue
+        pb = rec.get("port_base")
+        ps = rec.get("port_span")
+        if isinstance(pb, bool) or isinstance(ps, bool):
+            continue
+        if not isinstance(pb, int) or not isinstance(ps, int):
+            continue
+        if ps < 1 or pb < 0:
+            continue
+        occupied.append((pb, pb + ps - 1))
+    occupied.sort()
+    return occupied
+
+
+def _select_disjoint_port_range(
+    occupied: list[tuple[int, int]],
+    port_start: int,
+    port_span: int,
+    *,
+    slot_index: int | None = None,
+) -> dict[str, int]:
+    eff_start, eff_span = _validate_port_bounds(port_start, port_span)
+
+    if slot_index is not None:
+        idx = _parse_strict_port_int(slot_index, "slot_index")
+        if idx < 0:
+            raise WorktreeError(f"slot_index must be >= 0 (got {slot_index!r})")
+        cand_base = eff_start + idx * eff_span
+        cand_end = cand_base + eff_span - 1
+        range_ok = cand_base >= MIN_WORKTREE_PORT and cand_end <= MAX_WORKTREE_PORT
+        overlaps = any(cand_base <= o_end and o_start <= cand_end for o_start, o_end in occupied)
+        gate = evaluate_worktree_safety_gate(
+            port_range_valid=range_ok,
+            no_port_overlap=not overlaps,
+            no_symlink_escape=True,
+            read_only_mode=False,
+            is_write_op=False,
+            is_dirty_discard=False,
+            backup_ref_verified=True,
+            is_active_backup_prune=False,
+            prune_confirmed=False,
+        )
+        if not gate["allow"]:
+            if not range_ok:
+                raise WorktreeError(
+                    f"Port range [{cand_base}, {cand_end}] for slot_index={idx} is outside "
+                    f"[{MIN_WORKTREE_PORT}, {MAX_WORKTREE_PORT}]"
+                )
+            raise WorktreeError(
+                f"Port range [{cand_base}, {cand_end}] for slot_index={idx} overlaps an active worktree"
+            )
+        return {"port_base": cand_base, "port_span": eff_span, "port_end": cand_end}
+
+    cand_base = eff_start
+    while cand_base + eff_span - 1 <= MAX_WORKTREE_PORT:
+        cand_end = cand_base + eff_span - 1
+        overlapping_ends = [o_end for o_start, o_end in occupied if cand_base <= o_end and o_start <= cand_end]
+        if not overlapping_ends:
+            return {"port_base": cand_base, "port_span": eff_span, "port_end": cand_end}
+        cand_base = max(overlapping_ends) + 1
+
+    gate = evaluate_worktree_safety_gate(
+        port_range_valid=False,
+        no_port_overlap=True,
+        no_symlink_escape=True,
+        read_only_mode=False,
+        is_write_op=False,
+        is_dirty_discard=False,
+        backup_ref_verified=True,
+        is_active_backup_prune=False,
+        prune_confirmed=False,
+    )
+    raise WorktreeError(
+        f"No available non-overlapping port range of span {eff_span} in [{eff_start}, {MAX_WORKTREE_PORT}] "
+        f"({gate['decision']})"
+    )
+
+
+def allocate_worktree_port_range(
+    repo_root: Path | str,
+    *,
+    port_start: int | None = None,
+    port_span: int | None = None,
+    slot_index: int | None = None,
+    exclude_worktree: Path | str | None = None,
+) -> dict[str, int]:
+    """Allocate the lowest non-overlapping ``[port_base, port_base + port_span - 1]`` range."""
+    primary = resolve_primary_repo_root(repo_root)
+    eff_start, eff_span = resolve_port_config(primary, port_start=port_start, port_span=port_span)
+    excl_key = str(_realpath_path(exclude_worktree)) if exclude_worktree is not None else None
+    lineage_map = _safe_load_lineage_map(primary)
+    occupied = _collect_active_port_ranges(lineage_map, exclude_worktree=excl_key)
+    return _select_disjoint_port_range(occupied, eff_start, eff_span, slot_index=slot_index)
+
+
+def _write_utf8_atomic(path: Path | str, text: str, *, mode: int = 0o600) -> Path:
+    """Atomically write UTF-8 text via ``_atomic.atomic_write_text``."""
+    return atomic_write_text(path, text, mode=mode)
+
+
+def _write_json_atomic(path: Path | str, data: Any, *, mode: int = 0o600) -> Path:
+    """Atomically write formatted JSON (with trailing newline) via ``_write_utf8_atomic``."""
+    return _write_utf8_atomic(path, f"{json.dumps(data, indent=2, ensure_ascii=False)}\n", mode=mode)
+
+
+def _ensure_git_info_exclude(primary: Path, pattern: str) -> Path | None:
+    """Ensure ``pattern`` is present in ``<git-common-dir>/info/exclude`` without touching tracked files."""
+    clean_pattern = str(pattern or "").strip()
+    if not clean_pattern or _has_control_chars(clean_pattern):
+        raise WorktreeError(f"Invalid exclude pattern {pattern!r}")
+    common_dir = resolve_git_common_dir(primary)
+    if common_dir is None:
+        return None
+    info_dir = common_dir / "info"
+    if info_dir.is_symlink():
+        raise WorktreeError(f"Refusing symlinked git info directory: {info_dir}")
+    exclude_path = info_dir / "exclude"
+    if exclude_path.is_symlink():
+        raise WorktreeError(f"Refusing symlinked git exclude file: {exclude_path}")
+    existing = _read_utf8_text(exclude_path) if exclude_path.is_file() else ""
+    existing_lines = {ln.strip() for ln in existing.splitlines() if ln.strip() and not ln.strip().startswith("#")}
+    if clean_pattern not in existing_lines:
+        prefix = existing
+        if prefix and not prefix.endswith("\n"):
+            prefix += "\n"
+        _write_utf8_atomic(exclude_path, f"{prefix}{clean_pattern}\n", mode=0o644)
+    return exclude_path
+
+
+def _write_worktree_env_file(
+    primary: Path,
+    wt_dir: Path,
+    *,
+    port_base: int,
+    port_span: int,
+    port_end: int,
+) -> Path:
+    """Write ``.cns-worktree-env`` inside ``wt_dir`` and ensure it is excluded via ``.git/info/exclude``."""
+    _ensure_git_info_exclude(primary, WORKTREE_ENV_FILENAME)
+    env_path = wt_dir / WORKTREE_ENV_FILENAME
+    if env_path.is_symlink():
+        raise WorktreeError(f"Refusing symlinked {WORKTREE_ENV_FILENAME}: {env_path}")
+    content = (
+        f"CNS_WORKTREE_PORT_BASE={int(port_base)}\n"
+        f"CNS_WORKTREE_PORT_SPAN={int(port_span)}\n"
+        f"CNS_WORKTREE_PORT_END={int(port_end)}\n"
+    )
+    _write_utf8_atomic(env_path, content, mode=0o600)
+    return env_path
+
+
+def _remove_worktree_lineage_entry(primary: Path, wt_path: Path | str) -> bool:
+    """Remove ``wt_path`` from ``worktree_lineage.json`` under lock so its port range is freed."""
+    wt_key = str(_realpath_path(wt_path))
+    with worktree_lineage_lock(primary):
+        data = load_worktree_lineage(primary)
+        if wt_key not in data["worktrees"]:
+            return False
+        del data["worktrees"][wt_key]
+        _write_json_atomic(worktree_lineage_path(primary), data, mode=0o600)
+        return True
+
+
+def _validate_read_only_target(worktree_path: Path | str, *, primary_root: Path | str | None = None) -> Path:
+    raw = str(worktree_path or "").strip()
+    if not raw or _has_control_chars(raw):
+        raise WorktreeError("worktree_path must be a non-empty valid path")
+    cand = Path(raw).expanduser()
+    try:
+        top_st = os.lstat(cand)
+    except OSError as exc:
+        raise WorktreeError(f"Worktree path does not exist: {cand}") from exc
+    if stat.S_ISLNK(top_st.st_mode):
+        gate = evaluate_worktree_safety_gate(
+            port_range_valid=True,
+            no_port_overlap=True,
+            no_symlink_escape=False,
+            read_only_mode=True,
+            is_write_op=False,
+            is_dirty_discard=False,
+            backup_ref_verified=True,
+            is_active_backup_prune=False,
+            prune_confirmed=False,
+        )
+        raise WorktreeError(f"Refusing symlinked worktree root {cand} ({gate['decision']})")
+    if not stat.S_ISDIR(top_st.st_mode):
+        raise WorktreeError(f"Worktree path is not a directory: {cand}")
+    wt_root = _realpath_path(cand)
+    if primary_root is not None:
+        primary = resolve_primary_repo_root(primary_root)
+        if wt_root == primary:
+            raise WorktreeError(f"Refusing to modify read-only permissions on primary checkout {primary}")
+        validate_worktree_path(primary, wt_root)
+    return wt_root
+
+
+def apply_read_only_worktree(
+    worktree_path: Path | str,
+    *,
+    primary_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Harden a linked worktree OS read-only (``0o555`` dirs, ``0o444`` non-exec files, ``0o555`` exec files).
+
+    Never touches ``.git`` metadata and never follows symlinks outside ``worktree_path``.
+    """
+    wt_root = _validate_read_only_target(worktree_path, primary_root=primary_root)
+    dirs_to_lock: list[Path] = []
+    files_to_lock: list[tuple[Path, int]] = []
+    skipped_symlinks = 0
+    skipped_git = 0
+
+    for dirpath, dirnames, filenames in os.walk(wt_root, topdown=True, followlinks=False):
+        dp = Path(dirpath)
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            if dname == ".git":
+                skipped_git += 1
+                continue
+            dpath = dp / dname
+            try:
+                dst = os.lstat(dpath)
+            except OSError:
+                continue
+            if stat.S_ISLNK(dst.st_mode):
+                skipped_symlinks += 1
+                continue
+            if not stat.S_ISDIR(dst.st_mode):
+                continue
+            if not _realpath_path(dpath).is_relative_to(wt_root):
+                skipped_symlinks += 1
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        dirs_to_lock.append(dp)
+
+        for fname in filenames:
+            if fname == ".git":
+                skipped_git += 1
+                continue
+            fpath = dp / fname
+            try:
+                fst = os.lstat(fpath)
+            except OSError:
+                continue
+            if stat.S_ISLNK(fst.st_mode):
+                skipped_symlinks += 1
+                continue
+            if not stat.S_ISREG(fst.st_mode):
+                continue
+            if not _realpath_path(fpath).is_relative_to(wt_root):
+                skipped_symlinks += 1
+                continue
+            files_to_lock.append((fpath, stat.S_IMODE(fst.st_mode)))
+
+    files_locked = 0
+    for fpath, cur_mode in files_to_lock:
+        target_mode = 0o555 if (cur_mode & 0o111) else 0o444
+        os.chmod(fpath, target_mode)
+        files_locked += 1
+
+    dirs_locked = 0
+    for dp in reversed(dirs_to_lock):
+        os.chmod(dp, 0o555)
+        dirs_locked += 1
+
+    return {
+        "path": str(wt_root),
+        "read_only": True,
+        "dirs_locked": dirs_locked,
+        "files_locked": files_locked,
+        "skipped_symlinks": skipped_symlinks,
+        "skipped_git": skipped_git,
+    }
+
+
+def unlock_read_only_worktree(
+    worktree_path: Path | str,
+    *,
+    primary_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Restore owner write/traverse permissions on a read-only worktree before cleanup/removal.
+
+    Never touches ``.git`` metadata and never follows symlinks outside ``worktree_path``.
+    """
+    wt_root = _validate_read_only_target(worktree_path, primary_root=primary_root)
+    try:
+        root_st = os.lstat(wt_root)
+        os.chmod(wt_root, stat.S_IMODE(root_st.st_mode) | 0o700)
+    except OSError as exc:
+        raise WorktreeError(f"Failed to unlock worktree root {wt_root}: {exc}") from exc
+
+    dirs_unlocked = 1
+    files_unlocked = 0
+    skipped_symlinks = 0
+    skipped_git = 0
+
+    for dirpath, dirnames, filenames in os.walk(wt_root, topdown=True, followlinks=False):
+        dp = Path(dirpath)
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            if dname == ".git":
+                skipped_git += 1
+                continue
+            dpath = dp / dname
+            try:
+                dst = os.lstat(dpath)
+            except OSError:
+                continue
+            if stat.S_ISLNK(dst.st_mode):
+                skipped_symlinks += 1
+                continue
+            if not stat.S_ISDIR(dst.st_mode):
+                continue
+            if not _realpath_path(dpath).is_relative_to(wt_root):
+                skipped_symlinks += 1
+                continue
+            new_dmode = stat.S_IMODE(dst.st_mode) | 0o700
+            if new_dmode != stat.S_IMODE(dst.st_mode):
+                os.chmod(dpath, new_dmode)
+                dirs_unlocked += 1
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in filenames:
+            if fname == ".git":
+                skipped_git += 1
+                continue
+            fpath = dp / fname
+            try:
+                fst = os.lstat(fpath)
+            except OSError:
+                continue
+            if stat.S_ISLNK(fst.st_mode):
+                skipped_symlinks += 1
+                continue
+            if not stat.S_ISREG(fst.st_mode):
+                continue
+            if not _realpath_path(fpath).is_relative_to(wt_root):
+                skipped_symlinks += 1
+                continue
+            cur_mode = stat.S_IMODE(fst.st_mode)
+            new_fmode = cur_mode | 0o200
+            if new_fmode != cur_mode:
+                os.chmod(fpath, new_fmode)
+                files_unlocked += 1
+
+    return {
+        "path": str(wt_root),
+        "read_only": False,
+        "dirs_unlocked": dirs_unlocked,
+        "files_unlocked": files_unlocked,
+        "skipped_symlinks": skipped_symlinks,
+        "skipped_git": skipped_git,
+    }
+
+
+def _sanitize_backup_label(label: str) -> str:
+    raw = str(label or "").strip()
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", raw)
+    cleaned = re.sub(r"-{2,}", "-", cleaned)
+    cleaned = cleaned.replace("..", "-")
+    cleaned = cleaned.strip(".-_")
+    if len(cleaned) > 64:
+        cleaned = cleaned[:64].rstrip(".-_")
+    return cleaned or "snapshot"
+
+
+def _verify_backup_ref(primary: Path, backup_ref: str) -> str | None:
+    clean = str(backup_ref or "").strip()
+    if (
+        not clean
+        or _has_control_chars(clean)
+        or clean.startswith("-")
+        or ".." in clean
+        or not clean.startswith(f"{BACKUP_REF_PREFIX}/")
+    ):
+        return None
+    proc = _run_git(primary, ["rev-parse", "--verify", "--quiet", f"{clean}^{{commit}}"])
+    if proc.returncode != 0:
+        return None
+    sha = proc.stdout.strip()
+    return sha if _HEX_OID_RE.fullmatch(sha) else None
+
+
+def snapshot_dirty_worktree(
+    repo_root: Path | str,
+    wt_path: Path | str,
+    label: str = "snapshot",
+) -> dict[str, Any]:
+    """Capture tracked and untracked non-ignored files to ``refs/cns-backups/<utc-ts>-<label>``.
+
+    Uses a temporary ``GIT_INDEX_FILE`` so the worktree's real Git index is never mutated.
+    """
+    primary = resolve_primary_repo_root(repo_root)
+    wt_resolved = validate_worktree_path(primary, wt_path)
+    if not wt_resolved.is_dir():
+        raise WorktreeError(f"Worktree directory does not exist: {wt_resolved}")
+    safe_label = _sanitize_backup_label(label)
+    ts = _utc_compact_ts()
+    created_at = _utc_iso()
+
+    with tempfile.TemporaryDirectory(prefix="cns-wt-backup-") as tmpdir:
+        tmp_index = Path(tmpdir) / "index"
+        git_env = dict(os.environ)
+        git_env["GIT_INDEX_FILE"] = str(tmp_index)
+
+        head_proc = _run_git(wt_resolved, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+        head_sha = head_proc.stdout.strip() if (head_proc.returncode == 0 and head_proc.stdout.strip()) else None
+
+        if head_sha is not None:
+            rt_proc = _run_git(wt_resolved, ["read-tree", head_sha], env=git_env)
+            if rt_proc.returncode != 0:
+                detail = (rt_proc.stderr or rt_proc.stdout or "git read-tree failed").strip()
+                raise WorktreeError(f"Failed to seed temporary backup index for {wt_resolved}: {detail}")
+
+        add_proc = _run_git(wt_resolved, ["add", "-A"], env=git_env)
+        if add_proc.returncode != 0:
+            detail = (add_proc.stderr or add_proc.stdout or "git add -A failed").strip()
+            raise WorktreeError(f"Failed to stage files into temporary backup index for {wt_resolved}: {detail}")
+
+        wt_proc = _run_git(wt_resolved, ["write-tree"], env=git_env)
+        tree_sha = wt_proc.stdout.strip()
+        if wt_proc.returncode != 0 or not _HEX_OID_RE.fullmatch(tree_sha):
+            detail = (wt_proc.stderr or wt_proc.stdout or "git write-tree failed").strip()
+            raise WorktreeError(f"Failed to write backup tree for {wt_resolved}: {detail}")
+
+        commit_env = dict(git_env)
+        author_name = _read_git_config_value(primary, "user.name")
+        author_email = _read_git_config_value(primary, "user.email")
+        if not author_name:
+            commit_env.setdefault("GIT_AUTHOR_NAME", "SwarmCNS Backup")
+            commit_env.setdefault("GIT_COMMITTER_NAME", "SwarmCNS Backup")
+        if not author_email:
+            commit_env.setdefault("GIT_AUTHOR_EMAIL", "backup@swarmcns.local")
+            commit_env.setdefault("GIT_COMMITTER_EMAIL", "backup@swarmcns.local")
+
+        commit_args = ["commit-tree", tree_sha]
+        if head_sha is not None:
+            commit_args.extend(["-p", head_sha])
+        commit_args.extend(["-m", f"SwarmCNS worktree safety snapshot: {safe_label}"])
+        cm_proc = _run_git(wt_resolved, commit_args, env=commit_env)
+        commit_sha = cm_proc.stdout.strip()
+        if cm_proc.returncode != 0 or not _HEX_OID_RE.fullmatch(commit_sha):
+            detail = (cm_proc.stderr or cm_proc.stdout or "git commit-tree failed").strip()
+            raise WorktreeError(f"Failed to create backup commit for {wt_resolved}: {detail}")
+
+        ref_name = f"{BACKUP_REF_PREFIX}/{ts}-{safe_label}"
+        suffix = 1
+        while _run_git(primary, ["show-ref", "--verify", "--quiet", ref_name]).returncode == 0:
+            ref_name = f"{BACKUP_REF_PREFIX}/{ts}-{suffix}-{safe_label}"
+            suffix += 1
+
+        upd_proc = _run_git(primary, ["update-ref", ref_name, commit_sha])
+        if upd_proc.returncode != 0:
+            detail = (upd_proc.stderr or upd_proc.stdout or "git update-ref failed").strip()
+            raise WorktreeError(f"Failed to write backup ref {ref_name}: {detail}")
+
+    verified_sha = _verify_backup_ref(primary, ref_name)
+    if verified_sha != commit_sha:
+        raise WorktreeError(f"Backup ref verification failed for {ref_name}")
+
+    return {
+        "ok": True,
+        "ref": ref_name,
+        "sha": commit_sha,
+        "tree_sha": tree_sha,
+        "parent_sha": head_sha,
+        "worktree": str(wt_resolved),
+        "label": safe_label,
+        "created_at": created_at,
+        "verified": True,
+    }
+
+
+def _collect_active_backup_tokens(
+    primary: Path,
+    active_labels: Sequence[str] | None = None,
+) -> set[str]:
+    tokens: set[str] = set()
+    for raw in active_labels or ():
+        s = _sanitize_backup_label(str(raw))
+        if s and s != "snapshot":
+            tokens.add(s.lower())
+
+    for rec in _parse_worktree_porcelain_stanzas(primary):
+        raw_p = str(rec.get("raw_path") or "")
+        if not raw_p or _has_control_chars(raw_p):
+            continue
+        p = _realpath_path(raw_p)
+        if p == primary or rec.get("bare"):
+            continue
+        if p.name:
+            tokens.add(_sanitize_backup_label(p.name).lower())
+        br = str(rec.get("branch") or "").strip()
+        if br:
+            tokens.add(_sanitize_backup_label(br).lower())
+            if "/" in br:
+                tokens.add(_sanitize_backup_label(br.rsplit("/", 1)[-1]).lower())
+
+    for wt_key, rec in _safe_load_lineage_map(primary).items():
+        if not isinstance(rec, dict):
+            continue
+        status = str(rec.get("status") or "").strip().lower()
+        if status in ("removed", "archived", "deleted") or rec.get("active") is False:
+            continue
+        tokens.add(_sanitize_backup_label(Path(wt_key).name).lower())
+        card_uid = str(rec.get("card_uid") or "").strip()
+        if card_uid:
+            tokens.add(_sanitize_backup_label(card_uid).lower())
+    tokens.discard("snapshot")
+    return tokens
+
+
+def list_backup_refs(
+    repo_root: Path | str,
+    *,
+    active_labels: Sequence[str] | None = None,
+) -> list[dict[str, Any]]:
+    """List ``refs/cns-backups/*`` safety snapshot refs sorted newest-first."""
+    primary = resolve_primary_repo_root(repo_root)
+    proc = _run_git(
+        primary,
+        [
+            "for-each-ref",
+            "--sort=-creatordate",
+            "--format=%(refname)%00%(objectname)%00%(creatordate:iso-strict)%00%(subject)",
+            BACKUP_REF_PREFIX,
+        ],
+    )
+    if proc.returncode != 0:
+        return []
+    active_tokens = _collect_active_backup_tokens(primary, active_labels=active_labels)
+    rows: list[dict[str, Any]] = []
+    for line in proc.stdout.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\x00")
+        if len(parts) < 4:
+            continue
+        ref_name, sha, created_at, subject = parts[0].strip(), parts[1].strip(), parts[2].strip(), parts[3].strip()
+        if not ref_name.startswith(f"{BACKUP_REF_PREFIX}/"):
+            continue
+        short_name = ref_name[len(BACKUP_REF_PREFIX) + 1 :]
+        extracted_label = _BACKUP_TS_PREFIX_RE.sub("", short_name).lower()
+        belongs_active = any(
+            extracted_label == tok or extracted_label.startswith(f"{tok}-") or extracted_label.endswith(f"-{tok}")
+            for tok in active_tokens
+            if tok
+        )
+        rows.append(
+            {
+                "ref": ref_name,
+                "name": short_name,
+                "label": extracted_label,
+                "sha": sha,
+                "created_at": created_at,
+                "subject": subject,
+                "belongs_to_active": belongs_active,
+            }
+        )
+    return rows
+
+
+def prune_backup_refs(
+    repo_root: Path | str,
+    *,
+    keep_latest: int = 0,
+    refs: Sequence[str] | None = None,
+    active_labels: Sequence[str] | None = None,
+    dry_run: bool = True,
+    confirm: bool = False,
+) -> dict[str, Any]:
+    """List (default ``dry_run=True``) or prune ``refs/cns-backups/*`` snapshot refs.
+
+    Refs belonging to an active worktree or race are refused unless ``confirm=True``.
+    """
+    primary = resolve_primary_repo_root(repo_root)
+    keep_n = max(0, int(keep_latest))
+    eff_dry_run = bool(dry_run)
+    eff_confirm = bool(confirm)
+    ref_filter = {str(r).strip() for r in refs if str(r).strip()} if refs is not None else None
+
+    all_refs = list_backup_refs(primary, active_labels=active_labels)
+    eligible: list[dict[str, Any]] = []
+    pruned: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+
+    for idx, row in enumerate(all_refs):
+        if ref_filter is not None and row["ref"] not in ref_filter and row["name"] not in ref_filter:
+            skipped.append({**row, "reason": "not_selected"})
+            continue
+        if idx < keep_n:
+            skipped.append({**row, "reason": "kept_latest"})
+            continue
+        gate = evaluate_worktree_safety_gate(
+            port_range_valid=True,
+            no_port_overlap=True,
+            no_symlink_escape=True,
+            read_only_mode=False,
+            is_write_op=False,
+            is_dirty_discard=False,
+            backup_ref_verified=True,
+            is_active_backup_prune=bool(row["belongs_to_active"]),
+            prune_confirmed=eff_confirm,
+        )
+        if not gate["allow"]:
+            skipped.append({**row, "reason": gate["decision"]})
+            continue
+        eligible.append(row)
+
+    if not eff_dry_run:
+        for row in eligible:
+            del_proc = _run_git(primary, ["update-ref", "-d", row["ref"], row["sha"]])
+            if del_proc.returncode == 0:
+                pruned.append(row)
+            else:
+                err = (del_proc.stderr or del_proc.stdout or "update-ref -d failed").strip()
+                skipped.append({**row, "reason": f"prune_failed:{err}"})
+
+    return {
+        "dry_run": eff_dry_run,
+        "confirm": eff_confirm,
+        "eligible": eligible,
+        "pruned": pruned,
+        "skipped": skipped,
+    }
+
+
+def _clean_dirty_linked_worktree_for_removal(primary: Path, wt_resolved: Path) -> tuple[bool, str | None]:
+    """Reset tracked and untracked non-ignored files in a backed-up linked worktree so remove succeeds without --force."""
+    if wt_resolved == primary:
+        return (False, "refusing_to_clean_primary")
+    head_chk = _run_git(wt_resolved, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+    if head_chk.returncode == 0:
+        reset_proc = _run_git(wt_resolved, ["reset", "--hard", "HEAD"])
+        if reset_proc.returncode != 0:
+            return (False, (reset_proc.stderr or reset_proc.stdout or "git reset failed").strip())
+    clean_proc = _run_git(wt_resolved, ["clean", "-fd"])
+    if clean_proc.returncode != 0:
+        return (False, (clean_proc.stderr or clean_proc.stdout or "git clean failed").strip())
+    return (True, None)
+
+
+def discard_worktree(
+    repo_root: Path | str,
+    worktree_path: Path | str,
+    *,
+    backup_ref: str | None = None,
+    create_snapshot: bool = True,
+    label: str | None = None,
+    confirm: bool = False,
+) -> dict[str, Any]:
+    """Discard a linked worktree safely, refusing dirty removal without a verified ``refs/cns-backups/*`` ref."""
+    primary = resolve_primary_repo_root(repo_root)
+    wt_resolved = validate_worktree_path(primary, worktree_path)
+    if wt_resolved == primary:
+        raise WorktreeError(f"Refusing to discard primary checkout {primary}")
+    if not wt_resolved.is_dir():
+        return {
+            "ok": False,
+            "decision": "block_missing_worktree",
+            "worktree": str(wt_resolved),
+            "removed": False,
+            "backup_ref": None,
+            "backup_sha": None,
+        }
+
+    dirty_files, _ = _inspect_porcelain_status(wt_resolved, is_primary=False)
+    active_op = detect_active_git_op(wt_resolved)
+    is_dirty = bool(dirty_files > 0 or active_op is not None)
+
+    verified_ref: str | None = None
+    verified_sha: str | None = None
+    if backup_ref is not None and str(backup_ref).strip():
+        cand_ref = str(backup_ref).strip()
+        verified_sha = _verify_backup_ref(primary, cand_ref)
+        if verified_sha is not None:
+            verified_ref = cand_ref
+
+    if not confirm:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "decision": "would_snapshot_and_remove" if is_dirty else "would_remove_clean",
+            "worktree": str(wt_resolved),
+            "is_dirty": is_dirty,
+            "dirty_files": dirty_files,
+            "active_git_op": active_op,
+            "removed": False,
+            "backup_ref": verified_ref,
+            "backup_sha": verified_sha,
+        }
+
+    if is_dirty and verified_sha is None:
+        if create_snapshot and backup_ref is None:
+            snap = snapshot_dirty_worktree(primary, wt_resolved, label=label or wt_resolved.name)
+            verified_ref = snap["ref"]
+            verified_sha = _verify_backup_ref(primary, verified_ref)
+
+    gate = evaluate_worktree_safety_gate(
+        port_range_valid=True,
+        no_port_overlap=True,
+        no_symlink_escape=True,
+        read_only_mode=False,
+        is_write_op=False,
+        is_dirty_discard=is_dirty,
+        backup_ref_verified=(verified_sha is not None),
+        is_active_backup_prune=False,
+        prune_confirmed=False,
+    )
+    if not gate["allow"]:
+        return {
+            "ok": False,
+            "dry_run": False,
+            "decision": gate["decision"],
+            "worktree": str(wt_resolved),
+            "is_dirty": is_dirty,
+            "dirty_files": dirty_files,
+            "active_git_op": active_op,
+            "removed": False,
+            "backup_ref": verified_ref,
+            "backup_sha": verified_sha,
+            "error": "Refusing dirty worktree discard without a verified refs/cns-backups/* snapshot",
+        }
+
+    if not os.access(wt_resolved, os.W_OK) or bool(
+        (_safe_load_lineage_map(primary).get(str(wt_resolved)) or {}).get("read_only")
+    ):
+        unlock_read_only_worktree(wt_resolved, primary_root=primary)
+
+    if is_dirty:
+        cleaned_ok, clean_err = _clean_dirty_linked_worktree_for_removal(primary, wt_resolved)
+        if not cleaned_ok:
+            return {
+                "ok": False,
+                "dry_run": False,
+                "decision": "remove_failed",
+                "worktree": str(wt_resolved),
+                "is_dirty": is_dirty,
+                "removed": False,
+                "backup_ref": verified_ref,
+                "backup_sha": verified_sha,
+                "error": clean_err,
+            }
+
+    rm_proc = _run_git(primary, ["worktree", "remove", str(wt_resolved)])
+    if rm_proc.returncode != 0:
+        err = (rm_proc.stderr or rm_proc.stdout or "git worktree remove failed").strip()
+        return {
+            "ok": False,
+            "dry_run": False,
+            "decision": "remove_failed",
+            "worktree": str(wt_resolved),
+            "is_dirty": is_dirty,
+            "removed": False,
+            "backup_ref": verified_ref,
+            "backup_sha": verified_sha,
+            "error": err,
+        }
+
+    _remove_worktree_lineage_entry(primary, wt_resolved)
+    return {
+        "ok": True,
+        "dry_run": False,
+        "decision": "allow_safe_operation",
+        "worktree": str(wt_resolved),
+        "is_dirty": is_dirty,
+        "removed": True,
+        "backup_ref": verified_ref,
+        "backup_sha": verified_sha,
+    }
+
+
 def record_worktree_lineage(
     repo_root: Path | str,
     worktree_path: Path | str,
@@ -1047,8 +1992,12 @@ def record_worktree_lineage(
     base_commit: str | None = None,
     parent_branch: str | None = None,
     card_uid: str | None = None,
+    port_base: int | None = None,
+    port_span: int | None = None,
+    port_end: int | None = None,
+    read_only: bool | None = None,
 ) -> dict[str, Any]:
-    """Atomically record ``forked_from`` lineage metadata into ``.eos-local/worktree_lineage.json`` (0o600)."""
+    """Atomically record ``forked_from`` lineage metadata into ``.cns-local/worktree_lineage.json`` (0o600)."""
     primary = resolve_primary_repo_root(repo_root)
     wt_resolved = validate_worktree_path(primary, worktree_path)
 
@@ -1084,14 +2033,29 @@ def record_worktree_lineage(
     with worktree_lineage_lock(primary):
         data = load_worktree_lineage(primary)
         wt_key = str(wt_resolved)
-        data["worktrees"][wt_key] = {
+        prev = data["worktrees"].get(wt_key) if isinstance(data["worktrees"].get(wt_key), dict) else {}
+        entry: dict[str, Any] = {
             "worktree": wt_key,
             "base_commit": eff_base,
             "parent_branch": eff_parent,
             "card_uid": clean_uid,
             "recorded_at": _utc_iso(),
         }
-        atomic_write_json(worktree_lineage_path(primary), data, mode=0o600)
+        eff_pb = port_base if port_base is not None else prev.get("port_base")
+        eff_ps = port_span if port_span is not None else prev.get("port_span")
+        eff_pe = port_end if port_end is not None else prev.get("port_end")
+        if eff_pb is not None:
+            entry["port_base"] = int(eff_pb)
+        if eff_ps is not None:
+            entry["port_span"] = int(eff_ps)
+        if eff_pe is not None:
+            entry["port_end"] = int(eff_pe)
+        elif eff_pb is not None and eff_ps is not None:
+            entry["port_end"] = int(eff_pb) + int(eff_ps) - 1
+        eff_ro = read_only if read_only is not None else prev.get("read_only", False)
+        entry["read_only"] = bool(eff_ro)
+        data["worktrees"][wt_key] = entry
+        _write_json_atomic(worktree_lineage_path(primary), data, mode=0o600)
     return {
         "base_commit": eff_base,
         "parent_branch": eff_parent,
@@ -1364,6 +2328,10 @@ def discover_worktrees(
                 "split_brain_eos_diff": bool(is_linked and len(dirty_eos_files) > 0),
                 "dirty_eos_files": dirty_eos_files,
                 "forked_from": forked_from,
+                "port_base": lin_rec.get("port_base") if isinstance(lin_rec, dict) else None,
+                "port_span": lin_rec.get("port_span") if isinstance(lin_rec, dict) else None,
+                "port_end": lin_rec.get("port_end") if isinstance(lin_rec, dict) else None,
+                "read_only": bool(lin_rec.get("read_only", False)) if isinstance(lin_rec, dict) else False,
             }
         )
     return results
@@ -2158,6 +3126,11 @@ def spawn_worktree(
     repo_trusted: bool | None = None,
     allow_cow_fallback: bool = True,
     workspace_provider: Any = None,
+    port_start: int | None = None,
+    port_span: int | None = None,
+    slot_index: int | None = None,
+    read_only: bool = False,
+    write_env_file: bool = True,
 ) -> dict[str, Any]:
     """Create a sibling worktree ``../<repo>-wt-<epic_slug>-<card_slug>-e<epoch>`` on ``<branch_prefix>/<epic_id>/<card_id>``."""
     if workspace_provider is not None:
@@ -2186,6 +3159,19 @@ def spawn_worktree(
     epoch_num = int(epoch)
     if epoch_num < 1:
         raise WorktreeError(f"epoch must be >= 1 (got {epoch!r})")
+
+    eff_port_start, eff_port_span = resolve_port_config(
+        primary,
+        port_start=port_start,
+        port_span=port_span,
+    )
+    # Fail closed before creating the worktree if no port slot is available.
+    _select_disjoint_port_range(
+        _collect_active_port_ranges(_safe_load_lineage_map(primary)),
+        eff_port_start,
+        eff_port_span,
+        slot_index=slot_index,
+    )
 
     cfg = get_worktree_settings(primary)
     eff_prefix = (branch_prefix if branch_prefix is not None else cfg.get("branch_prefix")) or DEFAULT_BRANCH_PREFIX
@@ -2281,20 +3267,65 @@ def spawn_worktree(
         clean_base_ref,
         explicit_parent_branch=parent_branch,
     )
+    eff_read_only = bool(read_only)
     if record_lineage:
-        forked_from = record_worktree_lineage(
-            primary,
-            resolved_wt,
-            base_commit=base_sha,
-            parent_branch=eff_parent_branch,
-            card_uid=eff_card_uid,
-        )
-    else:
+        with worktree_lineage_lock(primary):
+            data = load_worktree_lineage(primary)
+            wt_key = str(resolved_wt)
+            occupied = _collect_active_port_ranges(data["worktrees"], exclude_worktree=wt_key)
+            port_alloc = _select_disjoint_port_range(
+                occupied,
+                eff_port_start,
+                eff_port_span,
+                slot_index=slot_index,
+            )
+            data["worktrees"][wt_key] = {
+                "worktree": wt_key,
+                "base_commit": base_sha,
+                "parent_branch": eff_parent_branch,
+                "card_uid": eff_card_uid,
+                "recorded_at": _utc_iso(),
+                "port_base": port_alloc["port_base"],
+                "port_span": port_alloc["port_span"],
+                "port_end": port_alloc["port_end"],
+                "read_only": eff_read_only,
+            }
+            _write_json_atomic(worktree_lineage_path(primary), data, mode=0o600)
         forked_from = {
             "base_commit": base_sha,
             "parent_branch": eff_parent_branch,
             "card_uid": eff_card_uid,
         }
+    else:
+        occupied = _collect_active_port_ranges(_safe_load_lineage_map(primary))
+        port_alloc = _select_disjoint_port_range(
+            occupied,
+            eff_port_start,
+            eff_port_span,
+            slot_index=slot_index,
+        )
+        forked_from = {
+            "base_commit": base_sha,
+            "parent_branch": eff_parent_branch,
+            "card_uid": eff_card_uid,
+        }
+
+    env_file_path: str | None = None
+    if write_env_file:
+        env_file_path = str(
+            _write_worktree_env_file(
+                primary,
+                resolved_wt,
+                port_base=port_alloc["port_base"],
+                port_span=port_alloc["port_span"],
+                port_end=port_alloc["port_end"],
+            )
+        )
+
+    read_only_info: dict[str, Any] | None = None
+    if eff_read_only:
+        read_only_info = apply_read_only_worktree(resolved_wt, primary_root=primary)
+
     return {
         "worktree": str(resolved_wt),
         "branch": branch_name,
@@ -2307,6 +3338,15 @@ def spawn_worktree(
         "allowlist_sync": allowlist_res,
         "cow_seed": cow_seed_res,
         "forked_from": forked_from,
+        "port_base": port_alloc["port_base"],
+        "port_span": port_alloc["port_span"],
+        "port_end": port_alloc["port_end"],
+        "CNS_WORKTREE_PORT_BASE": port_alloc["port_base"],
+        "CNS_WORKTREE_PORT_SPAN": port_alloc["port_span"],
+        "CNS_WORKTREE_PORT_END": port_alloc["port_end"],
+        "env_file": env_file_path,
+        "read_only": eff_read_only,
+        "read_only_info": read_only_info,
     }
 
 
@@ -2328,6 +3368,11 @@ def spawn_chain_worktree(
     seed_from: Sequence[str] | None = None,
     repo_trusted: bool | None = None,
     allow_cow_fallback: bool = True,
+    port_start: int | None = None,
+    port_span: int | None = None,
+    slot_index: int | None = None,
+    read_only: bool = False,
+    write_env_file: bool = True,
 ) -> dict[str, Any]:
     """Spawn an isolated worktree for a SwarmCNS chain stream using ``branch_prefix="cns-chain"``.
 
@@ -2386,6 +3431,11 @@ def spawn_chain_worktree(
         seed_from=seed_from,
         repo_trusted=repo_trusted,
         allow_cow_fallback=allow_cow_fallback,
+        port_start=port_start,
+        port_span=port_span,
+        slot_index=slot_index,
+        read_only=read_only,
+        write_env_file=write_env_file,
     )
     res["chain_id"] = safe_chain
     res["stream_id"] = safe_stream
@@ -2778,6 +3828,7 @@ def gc_worktrees(
     *,
     dry_run: bool | None = None,
     card_worktrees: dict[str, str] | None = None,
+    allow_dirty_with_backup: bool = False,
 ) -> dict[str, Any]:
     """List (default dry-run) or non-destructively remove clean, merged, unlocked, non-active worktrees."""
     primary = resolve_primary_repo_root(repo_root)
@@ -2807,9 +3858,12 @@ def gc_worktrees(
         if wt["active_git_op"] is not None:
             skipped.append({"path": wt_path, "reason": f"active_git_op:{wt['active_git_op']}"})
             continue
+        requires_backup = False
         if wt["dirty_files"] > 0:
-            skipped.append({"path": wt_path, "reason": f"dirty:{wt['dirty_files']}"})
-            continue
+            if not allow_dirty_with_backup:
+                skipped.append({"path": wt_path, "reason": f"dirty:{wt['dirty_files']}"})
+                continue
+            requires_backup = True
         if wt_path in active_set:
             if is_prunable_missing:
                 skipped_active_prunable = True
@@ -2827,6 +3881,8 @@ def gc_worktrees(
 
         if wt["prunable"] and not wt["exists"]:
             merge_res = {"merged": True, "method": "prunable"}
+        elif requires_backup:
+            merge_res = {"merged": False, "method": "dirty_with_backup"}
         else:
             merge_res = verify_branch_merged(
                 primary,
@@ -2839,13 +3895,15 @@ def gc_worktrees(
                 skipped.append({"path": wt_path, "reason": f"unmerged:{merge_res['method']}"})
                 continue
 
-        entry = {
+        entry: dict[str, Any] = {
             "path": wt_path,
             "branch": wt["branch"],
             "provider": wt["provider"],
             "bound_card": bound_card,
             "merge_method": merge_res["method"],
             "prunable": wt["prunable"],
+            "read_only": bool(wt.get("read_only", False)),
+            "requires_backup": requires_backup,
         }
         eligible.append(entry)
         eligible_pairs.append((wt, entry))
@@ -2854,8 +3912,50 @@ def gc_worktrees(
         prunable_entries: list[dict[str, Any]] = []
         for wt, entry in eligible_pairs:
             if wt["exists"]:
+                wt_obj = Path(entry["path"])
+                backup_ref: str | None = None
+                backup_sha: str | None = None
+                if entry["requires_backup"]:
+                    try:
+                        snap = snapshot_dirty_worktree(primary, wt_obj, label=wt_obj.name)
+                        backup_ref = snap["ref"]
+                        backup_sha = _verify_backup_ref(primary, backup_ref)
+                    except WorktreeError as exc:
+                        skipped.append({"path": entry["path"], "reason": f"backup_failed:{exc}"})
+                        continue
+                    gate = evaluate_worktree_safety_gate(
+                        port_range_valid=True,
+                        no_port_overlap=True,
+                        no_symlink_escape=True,
+                        read_only_mode=False,
+                        is_write_op=False,
+                        is_dirty_discard=True,
+                        backup_ref_verified=(backup_sha is not None),
+                        is_active_backup_prune=False,
+                        prune_confirmed=False,
+                    )
+                    if not gate["allow"]:
+                        skipped.append({"path": entry["path"], "reason": gate["decision"]})
+                        continue
+
+                if entry["read_only"] or not os.access(wt_obj, os.W_OK):
+                    try:
+                        unlock_read_only_worktree(wt_obj, primary_root=primary)
+                    except WorktreeError as exc:
+                        skipped.append({"path": entry["path"], "reason": f"unlock_failed:{exc}"})
+                        continue
+
+                if entry["requires_backup"]:
+                    cleaned_ok, clean_err = _clean_dirty_linked_worktree_for_removal(primary, wt_obj)
+                    if not cleaned_ok:
+                        skipped.append({"path": entry["path"], "reason": f"remove_failed:{clean_err}"})
+                        continue
+
                 rm_proc = _run_git(primary, ["worktree", "remove", entry["path"]])
                 if rm_proc.returncode == 0:
+                    _remove_worktree_lineage_entry(primary, entry["path"])
+                    if backup_ref is not None:
+                        entry = {**entry, "backup_ref": backup_ref, "backup_sha": backup_sha}
                     removed.append(entry)
                 else:
                     err = (rm_proc.stderr or rm_proc.stdout or "worktree remove failed").strip()
@@ -2870,6 +3970,8 @@ def gc_worktrees(
             else:
                 prune_proc = _run_git(primary, ["worktree", "prune"])
                 if prune_proc.returncode == 0:
+                    for entry in prunable_entries:
+                        _remove_worktree_lineage_entry(primary, entry["path"])
                     removed.extend(prunable_entries)
                 else:
                     err = (prune_proc.stderr or prune_proc.stdout or "worktree prune failed").strip()
