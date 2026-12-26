@@ -1,6 +1,6 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: bf75ecb7636fe4ad3d373964b0345d6220efad110320a4cafb377c1245ec1b94 -->
-# SwarmCNS™ クイックスタート（2分で完了 — `v2.9.0`）
+<!-- cns-i18n-source-sha256: 98af351eb9e25d2de3e9cb6198b2ba3b6946ecb5b4e09fb0b45199d1f0b74393 -->
+# SwarmCNS™ クイックスタート（2分で完了 — `v2.9.1`）
 
 > [!TIP]
 > **🌐 フロントドア言語（8 言語）：** 🇺🇸 [English](../../QUICKSTART.md) · 🇨🇳 [简体中文](QUICKSTART.zh-CN.md) · 🇯🇵 **日本語** · 🇰🇷 [한국어](QUICKSTART.ko.md) · 🇪🇸 [Español](QUICKSTART.es.md) · 🇧🇷 [Português](QUICKSTART.pt-BR.md) · 🇩🇪 [Deutsch](QUICKSTART.de.md) · 🇫🇷 [Français](QUICKSTART.fr.md)
@@ -10,7 +10,7 @@
 > **SwarmCNS（CNS）は AI エージェント・スウォームのための中枢神経系 — エージェント版 CMS のような存在です。**
 > **どの IDE やチャットでも *「card this in your CNS」* と伝えるか、`cns` / `scns` / `swarmcns` を実行してください（`cns ui` でライブダッシュボードを起動）。**
 
-**すでにお使いの AI コーディングエージェントを 2 分以内に超強化 — クラウドサーバー不要、データベース不要、必須 API キーもゼロです。** お使いのコーディングモデルと IDE が**頭脳**であり、**SwarmCNS（CNS）**（`pip install swarmcns`、CLI：`cns` / `scns` / `swarmcns`）はリポジトリ内のプレーンな Git ファイルでそれらを結び、チャット・IDE・マシンをまたいで孤立していたエージェントに共有メモリ、`$0` ローカル反射神経、衝突防止型の協調、そして安全ホメオスタシスをもたらします。**デフォルトで Thin Repo（`<80` 行、ベンダー Python ゼロ）— `cns init` から始め（エアギャップ環境では `--vendor` を追加）、2 台目のノート PC からは同意優先・ゼロ差分の `cns join` で参加。クロスモデル検証（`Writer != Auditor`）、ペルソナ、チーム、コンポーザブルワークフロー、パネル、ゲート、モデルルーティングは必要時にのみオプトインしてください。** このガイドは、同梱ショーケースを試す初めての方から、SwarmCNS の各種ワークフローを構築するエンジニアまでを対象としています（`v2.9.0` のリリースノートは [CHANGELOG.md](../../CHANGELOG.md#290--2026-12-25)、詳細は [Thin-Repo ＆ スウォーム参加ハンドブック](../../docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md) をご覧ください）。
+**すでにお使いの AI コーディングエージェントを 2 分以内に超強化 — クラウドサーバー不要、データベース不要、必須 API キーもゼロです。** お使いのコーディングモデルと IDE が**頭脳**であり、**SwarmCNS（CNS）**（`pip install swarmcns`、CLI：`cns` / `scns` / `swarmcns`）はリポジトリ内のプレーンな Git ファイルでそれらを結び、チャット・IDE・マシンをまたいで孤立していたエージェントに共有メモリ、`$0` ローカル反射神経、衝突防止型の協調、そして安全ホメオスタシスをもたらします。**デフォルトで Thin Repo（`<80` 行、ベンダー Python ゼロ）— `cns init` から始め（エアギャップ環境では `--vendor` を追加）、2 台目のノート PC からは同意優先・ゼロ差分の `cns join` で参加。クロスモデル検証（`Writer != Auditor`）、ペルソナ、チーム、コンポーザブルワークフロー、パネル、ゲート、モデルルーティングは必要時にのみオプトインしてください。** このガイドは、同梱ショーケースを試す初めての方から、SwarmCNS の各種ワークフローを構築するエンジニアまでを対象としています（`v2.9.1` のリリースノートは [CHANGELOG.md](../../CHANGELOG.md#291--2026-12-26)、詳細は [Thin-Repo ＆ スウォーム参加ハンドブック](../../docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md) をご覧ください）。
 
 > **前提条件：** プロジェクトが **Git リポジトリ**（`git init`）であり、macOS または Linux 上で **Python 3.10+** と `PyYAML` が動作している必要があります。
 >

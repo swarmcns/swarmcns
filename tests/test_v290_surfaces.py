@@ -279,7 +279,7 @@ def test_v290_dashboard_worktrees_races_endpoint_and_viewer_cache(tmp_path: Path
 
 
 def test_v290_version_manifests_and_handbook_50_parity() -> None:
-    assert CNS_VERSION == "2.9.0"
+    assert CNS_VERSION == "2.9.1"
 
     json_manifests = [
         "server.json",
@@ -293,22 +293,22 @@ def test_v290_version_manifests_and_handbook_50_parity() -> None:
     for rel in json_manifests:
         data = json.loads((ROOT / rel).read_text(encoding="utf-8"))
         if rel == ".claude-plugin/marketplace.json":
-            assert data["metadata"]["version"] == "2.9.0", rel
+            assert data["metadata"]["version"] == CNS_VERSION, rel
             for pl in data["plugins"]:
-                assert pl["version"] == "2.9.0", rel
+                assert pl["version"] == CNS_VERSION, rel
         else:
-            assert data["version"] == "2.9.0", rel
+            assert data["version"] == CNS_VERSION, rel
         if rel == "server.json":
             for pkg in data.get("packages") or []:
-                assert pkg["version"] == "2.9.0", rel
+                assert pkg["version"] == CNS_VERSION, rel
 
     text_manifests = {
-        "swarmcns_pkg/__init__.py": '__version__ = "2.9.0"',
-        "pyproject.toml": 'version = "2.9.0"',
-        "plugins/hermes-swarmcns/plugin.yaml": 'version: "2.9.0"',
-        "plugins/hermes-swarmcns/__init__.py": 'PLUGIN_VERSION = "2.9.0"',
-        "examples/integrations/hermes-plugin-catalog-swarmcns.yaml": 'version: "2.9.0"',
-        "plugins/herdr-swarmcns/herdr-plugin.toml": 'version = "2.9.0"',
+        "swarmcns_pkg/__init__.py": f'__version__ = "{CNS_VERSION}"',
+        "pyproject.toml": f'version = "{CNS_VERSION}"',
+        "plugins/hermes-swarmcns/plugin.yaml": f'version: "{CNS_VERSION}"',
+        "plugins/hermes-swarmcns/__init__.py": f'PLUGIN_VERSION = "{CNS_VERSION}"',
+        "examples/integrations/hermes-plugin-catalog-swarmcns.yaml": f'version: "{CNS_VERSION}"',
+        "plugins/herdr-swarmcns/herdr-plugin.toml": f'version = "{CNS_VERSION}"',
     }
     for rel, needle in text_manifests.items():
         assert needle in (ROOT / rel).read_text(encoding="utf-8"), f"{rel} missing {needle!r}"

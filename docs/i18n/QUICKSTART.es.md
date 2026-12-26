@@ -1,7 +1,7 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: bf75ecb7636fe4ad3d373964b0345d6220efad110320a4cafb377c1245ec1b94 -->
+<!-- cns-i18n-source-sha256: 98af351eb9e25d2de3e9cb6198b2ba3b6946ecb5b4e09fb0b45199d1f0b74393 -->
 
-# Inicio rápido de SwarmCNS™ (2 minutos — `v2.9.0`)
+# Inicio rápido de SwarmCNS™ (2 minutos — `v2.9.1`)
 
 > [!TIP]
 > **🌐 Idiomas de acceso rápido (8):** 🇺🇸 [English](../../QUICKSTART.md) · 🇨🇳 [简体中文](QUICKSTART.zh-CN.md) · 🇯🇵 [日本語](QUICKSTART.ja.md) · 🇰🇷 [한국어](QUICKSTART.ko.md) · 🇪🇸 **Español** · 🇧🇷 [Português](QUICKSTART.pt-BR.md) · 🇩🇪 [Deutsch](QUICKSTART.de.md) · 🇫🇷 [Français](QUICKSTART.fr.md)
@@ -11,7 +11,7 @@
 > **SwarmCNS es el sistema nervioso agéntico.**
 > **Una innovadora capa de coordinación multiplataforma para agentes de IA y enjambres.**
 
-**Potencia en menos de dos minutos los agentes de programación con IA que ya pagas — con cero servidores en la nube, cero bases de datos y cero claves de API obligatorias.** Tus modelos de código e IDEs son los **cerebros**; **SwarmCNS (CNS)** (`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`) los conecta en archivos planos de Git dentro de tu repositorio, otorgando a agentes aislados entre chats, IDEs y máquinas memoria compartida, reflejos locales de `$0`, coordinación a prueba de colisiones y homeostasis de seguridad. **Thin-Repo por defecto (`<80` líneas, cero Python embebido) — empieza con `cns init` (o añade `--vendor` para repos aislados), únete desde un segundo portátil con `cns join` cero-diff y consentimiento explícito, y añade Verificación entre Modelos (`Writer != Auditor`), personas, equipos, flujos componibles, paneles, puertas y enrutamiento de modelos solo cuando decidas activarlos.** Esta guía sirve tanto para quienes evalúan SwarmCNS por primera vez probando la demostración incluida como para ingenieros que configuran cualquiera de los flujos de trabajo de SwarmCNS (consulta [CHANGELOG.md](../../CHANGELOG.md#290--2026-12-25) para las notas de `v2.9.0` y el [Manual Thin-Repo y Swarm Join](../../docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md)).
+**Potencia en menos de dos minutos los agentes de programación con IA que ya pagas — con cero servidores en la nube, cero bases de datos y cero claves de API obligatorias.** Tus modelos de código e IDEs son los **cerebros**; **SwarmCNS (CNS)** (`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`) los conecta en archivos planos de Git dentro de tu repositorio, otorgando a agentes aislados entre chats, IDEs y máquinas memoria compartida, reflejos locales de `$0`, coordinación a prueba de colisiones y homeostasis de seguridad. **Thin-Repo por defecto (`<80` líneas, cero Python embebido) — empieza con `cns init` (o añade `--vendor` para repos aislados), únete desde un segundo portátil con `cns join` cero-diff y consentimiento explícito, y añade Verificación entre Modelos (`Writer != Auditor`), personas, equipos, flujos componibles, paneles, puertas y enrutamiento de modelos solo cuando decidas activarlos.** Esta guía sirve tanto para quienes evalúan SwarmCNS por primera vez probando la demostración incluida como para ingenieros que configuran cualquiera de los flujos de trabajo de SwarmCNS (consulta [CHANGELOG.md](../../CHANGELOG.md#291--2026-12-26) para las notas de `v2.9.1` y el [Manual Thin-Repo y Swarm Join](../../docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md)).
 
 > [!NOTE]
 > La versión en [inglés (`QUICKSTART.md`)](../../QUICKSTART.md) es la fuente canónica de verdad; se agradecen las mejoras mediante PR de hablantes nativos.

@@ -55,6 +55,7 @@ if _FRAMEWORK_DIR not in sys.path:
     sys.path.insert(0, _FRAMEWORK_DIR)
 
 import cns_clients  # noqa: E402
+from cns_version import CNS_VERSION  # noqa: E402
 
 BUNDLE_DIR = ROOT / "plugins" / "antigravity-swarmcns"
 CLAUDE_COMMANDS_DIR = ROOT / "plugins" / "claude-swarmcns" / "commands"
@@ -146,7 +147,7 @@ def _read_herdr_manifest_version(manifest_path: Path) -> tuple[bool, str | None]
 
 def _load_herdr_bundle_version(bundle_dir: Path) -> str:
     _ok, ver = _read_herdr_manifest_version(bundle_dir / "herdr-plugin.toml")
-    return ver or "2.9.0"
+    return ver or CNS_VERSION
 
 
 def _build_plugin_stamp_bytes(target: str, version: str) -> bytes:

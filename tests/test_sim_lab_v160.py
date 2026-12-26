@@ -30,7 +30,11 @@ EXPECTED_SCENARIO_IDS = [
 ]
 
 
-def test_run_sim_lab_all_five_scenarios_pass_and_cleanup() -> None:
+def test_run_sim_lab_all_five_scenarios_pass_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    isolated_tmp = (tmp_path / "sim_tmp").resolve()
+    isolated_tmp.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("TMPDIR", str(isolated_tmp))
+    monkeypatch.setattr(tempfile, "tempdir", str(isolated_tmp))
     tmp_base = Path(tempfile.gettempdir()).resolve()
     before_dirs = {
         p.name for p in tmp_base.glob("eos-sim-lab-*") if p.is_dir()

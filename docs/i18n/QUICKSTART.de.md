@@ -1,7 +1,7 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: bf75ecb7636fe4ad3d373964b0345d6220efad110320a4cafb377c1245ec1b94 -->
+<!-- cns-i18n-source-sha256: 98af351eb9e25d2de3e9cb6198b2ba3b6946ecb5b4e09fb0b45199d1f0b74393 -->
 
-# SwarmCNS™-Schnellstart (2 Minuten — `v2.9.0`)
+# SwarmCNS™-Schnellstart (2 Minuten — `v2.9.1`)
 
 > [!TIP]
 > **🌐 Einstiegssprachen (8):** 🇺🇸 [English](../../QUICKSTART.md) · 🇨🇳 [简体中文](QUICKSTART.zh-CN.md) · 🇯🇵 [日本語](QUICKSTART.ja.md) · 🇰🇷 [한국어](QUICKSTART.ko.md) · 🇪🇸 [Español](QUICKSTART.es.md) · 🇧🇷 [Português](QUICKSTART.pt-BR.md) · 🇩🇪 **Deutsch** · 🇫🇷 [Français](QUICKSTART.fr.md)
@@ -11,7 +11,7 @@
 > **SwarmCNS ist das agentische Nervensystem.**
 > **Eine bahnbrechende plattformübergreifende Koordinationsschicht für KI-Agenten und Swarms.**
 
-**Bringe die KI-Coding-Agenten, für die du bereits bezahlst, in unter zwei Minuten auf ein neues Niveau — ohne Cloud-Server, ohne Datenbank und ohne verpflichtende API-Keys.** Deine Coding-Modelle und IDEs sind die **Gehirne**; **SwarmCNS (CNS)** (`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`) verbindet sie in einfachen Git-Dateien direkt in deinem Repository und gibt isolierten Agenten über Chats, IDEs und Rechner hinweg ein gemeinsames Gedächtnis, lokale `$0`-Reflexe, kollisionsfreie Koordination und Sicherheits-Homöostase. **Thin-Repo als Standard (`<80` Zeilen, null eingebettetes Python) — starte mit `cns init` (oder `--vendor` für Air-Gapped-Repos), tritt von einem zweiten Laptop per zustimmungspflichtigem Zero-Diff-`cns join` bei und ergänze Cross-Model-Verifikation (`Writer != Auditor`), Personas, Teams, komponierbare Workflows, Panels, Gates und Modell-Routing nur per Opt-in.** Dieser Leitfaden richtet sich sowohl an Erstnutzer, die das mitgelieferte Showcase ausprobieren möchten, als auch an Entwicklerinnen und Entwickler, die einen der SwarmCNS-Workflows einrichten (siehe [CHANGELOG.md](../../CHANGELOG.md#290--2026-12-25) für die Release Notes zu `v2.9.0` und das [Handbuch Thin-Repo & Swarm Join](../../docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md)).
+**Bringe die KI-Coding-Agenten, für die du bereits bezahlst, in unter zwei Minuten auf ein neues Niveau — ohne Cloud-Server, ohne Datenbank und ohne verpflichtende API-Keys.** Deine Coding-Modelle und IDEs sind die **Gehirne**; **SwarmCNS (CNS)** (`pip install swarmcns`, CLI: `cns` / `scns` / `swarmcns`) verbindet sie in einfachen Git-Dateien direkt in deinem Repository und gibt isolierten Agenten über Chats, IDEs und Rechner hinweg ein gemeinsames Gedächtnis, lokale `$0`-Reflexe, kollisionsfreie Koordination und Sicherheits-Homöostase. **Thin-Repo als Standard (`<80` Zeilen, null eingebettetes Python) — starte mit `cns init` (oder `--vendor` für Air-Gapped-Repos), tritt von einem zweiten Laptop per zustimmungspflichtigem Zero-Diff-`cns join` bei und ergänze Cross-Model-Verifikation (`Writer != Auditor`), Personas, Teams, komponierbare Workflows, Panels, Gates und Modell-Routing nur per Opt-in.** Dieser Leitfaden richtet sich sowohl an Erstnutzer, die das mitgelieferte Showcase ausprobieren möchten, als auch an Entwicklerinnen und Entwickler, die einen der SwarmCNS-Workflows einrichten (siehe [CHANGELOG.md](../../CHANGELOG.md#291--2026-12-26) für die Release Notes zu `v2.9.1` und das [Handbuch Thin-Repo & Swarm Join](../../docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md)).
 
 > [!NOTE]
 > Die [englische Version (`QUICKSTART.md`)](../../QUICKSTART.md) ist die maßgebliche Quelle; Verbesserungen per Pull Request durch Muttersprachler sind herzlich willkommen.

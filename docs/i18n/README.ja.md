@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 53776f5a81702715c3c98fb8a90862f66e1b3b466ab0521fbd05fe981c48ddd5 -->
+<!-- cns-i18n-source-sha256: 88b03bc7ccc6f0e278bd5634079bfa14c6d6aebb602db521338a11040e5aca77 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI コーディングエージェントの中枢神経系](../../docs/images/swarmcns-cover.png)
 
@@ -161,9 +161,11 @@ cns ui
 
 ---
 
-## `v2.9.0` の新機能
+## `v2.9.1` の新機能
 
-- **ワークツリーレースモード、マージ監査、Herdr エコシステムパック:** 不変のフォークコミットから重複しないローカルホストポート範囲・読取専用検証チェックアウト・`refs/cns-backups/*` 自動スナップショット付きの並列候補ワークツリーを起動し、検証レシート順の比較とアトミック CAS マージを実行できます。オフライン `cns merge-audit`、軽量 `Apache-2.0` Herdr プラグイン、プライバシー対応 `herdr-dagr` JSON エクスポートも追加されました（[ワークツリーレース＆Herdr ハンドブック](../../docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md) · [`CHANGELOG.md#290--2026-12-25`](../../CHANGELOG.md#290--2026-12-25)）。
+- **`DOC-12` バックログ照合の誤検知解消と有効な `--moved-to` ヒント（`v2.9.1`）:** 汎用タグ・定型 QA/移行語句・明示的に保留された部分引用による `DOC-12` の誤検知を排除し、すべての修正ヒントが有効な `--moved-to <EPIC_ID>/<CARD_ID>` 形式で出力されるようになりました（[`CHANGELOG.md#291--2026-12-26`](../../CHANGELOG.md#291--2026-12-26)）。
+
+- **ワークツリーレースモード、マージ監査、Herdr エコシステムパック（`v2.9.0`）:** 不変のフォークコミットから重複しないローカルホストポート範囲・読取専用検証チェックアウト・`refs/cns-backups/*` 自動スナップショット付きの並列候補ワークツリーを起動し、検証レシート順の比較とアトミック CAS マージを実行できます。オフライン `cns merge-audit`、軽量 `Apache-2.0` Herdr プラグイン、プライバシー対応 `herdr-dagr` JSON エクスポートも追加されました（[ワークツリーレース＆Herdr ハンドブック](../../docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md) · [`CHANGELOG.md#290--2026-12-25`](../../CHANGELOG.md#290--2026-12-25)）。
 - **500ms 未満プログレッシブダッシュボード、レース一覧 UI、ヘッブ記憶キャンバス改善:** ライブ `cns ui` が軽量 App Shell と不変アセットキャッシュ、軽量な概要ブートストラップ、タブ別ローディング表示付きバックグラウンド読込、高速化された FinOps 帰属、14 言語対応 **ワークツリーレースとポート** 表示、システム/ダーク/ライトでの `light-dark()` 色解決、マクロ操作、開閉式 **凡例** ポップオーバーに対応しました（[ダッシュボードツアー](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#290--2026-12-25`](../../CHANGELOG.md#290--2026-12-25)）。
 
 - **高速 HiDPI Canvas ヘッブ記憶グラフ＆`DOC-05` 静穏化（`v2.8.1`）:** **グラフ → ヘッブ記憶グラフ**が高速 HiDPI 2D Canvas に刷新され、明確な 3 レンズ・エッジ上限・5 関係フィルタ・エピックマクロ表示・3 つのインサイトパネル・過去完了エピックの静かな `INFO` 通知に対応しました（[ダッシュボードツアー](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#281--2026-12-25`](../../CHANGELOG.md#281--2026-12-25)）。
@@ -247,7 +249,7 @@ cns upstream status
 
 SwarmCNS は Cursor、Claude Code、Codex、Antigravity をまたいで約 **1,500 万行のエージェントコード**を書いてきた実践から生まれ、やがて SwarmCNS 自身を使って自らのコードベース上のマルチ IDE メタスウォームを協調させるまでに育ちました。**Nova Spivack** が作成・保守し、以下のツール群が協働して構築しました：
 
-1. **Antigravity** — SwarmCNS `v0.1` から `v2.9.0` にかけての主要ビルダーおよびマルチエージェント・メタスウォームオーケストレーター。Git ネイティブコア CLI、MCP サーバー、ローカルダッシュボード、オプションモジュール、形式検証スイートを牽引。
+1. **Antigravity** — SwarmCNS `v0.1` から `v2.9.1` にかけての主要ビルダーおよびマルチエージェント・メタスウォームオーケストレーター。Git ネイティブコア CLI、MCP サーバー、ローカルダッシュボード、オプションモジュール、形式検証スイートを牽引。
 2. **Claude Code** — クロス IDE 共同開発、任意の Theory & Reasoning モジュール貢献、マルチセッション検証。
 3. **Codex** — クロス IDE 協調テスト、CLI の洗練、コードレビュー。
 4. **Grok Build（旧 Cursor）** — クロス IDE 協調テスト、ワークスペース統合、UI 反復改善。

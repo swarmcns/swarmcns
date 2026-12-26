@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 53776f5a81702715c3c98fb8a90862f66e1b3b466ab0521fbd05fe981c48ddd5 -->
+<!-- cns-i18n-source-sha256: 88b03bc7ccc6f0e278bd5634079bfa14c6d6aebb602db521338a11040e5aca77 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — Das zentrale Nervensystem für KI-Coding-Agenten](../../docs/images/swarmcns-cover.png)
 
@@ -161,9 +161,11 @@ Oder füge den **[Einstiegs-Prompt](../../instructions/GET_STARTED_PROMPT.md)** 
 
 ---
 
-## Was ist neu in `v2.9.0`
+## Was ist neu in `v2.9.1`
 
-- **Worktree-Rennmodus, Merge-Audit & Herdr-Ökosystem-Paket:** Starte mehrere isolierte Kandidaten-Worktrees ab einem unveränderlichen Fork-Commit mit disjunkten Localhost-Portbereichen, schreibgeschützten Prüfer-Checkouts, automatischen `refs/cns-backups/*`-Snapshots, nachweisbasiertem Ranking und atomarem Compare-and-Swap-Merge — ergänzt durch Offline-`cns merge-audit`, ein schlankes `Apache-2.0`-Herdr-Plugin und datenschutzgefilterte `herdr-dagr`-Exporte ([Worktree-Renn- & Herdr-Handbuch](../../docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md) · [`CHANGELOG.md#290--2026-12-25`](../../CHANGELOG.md#290--2026-12-25)).
+- **Präzisere `DOC-12`-Backlog-Prüfung & gültige `--moved-to`-Hinweise (`v2.9.1`):** Verhindert Fehlalarme bei `DOC-12` durch generische Repository-Tags, Standard-QA-/Migrationsbegriffe und explizit zurückgestellte Teilzitate und stellt sicher, dass jeder `--moved-to`-Befehl `<EPIC_ID>/<CARD_ID>` enthält ([`CHANGELOG.md#291--2026-12-26`](../../CHANGELOG.md#291--2026-12-26)).
+
+- **Worktree-Rennmodus, Merge-Audit & Herdr-Ökosystem-Paket (`v2.9.0`):** Starte mehrere isolierte Kandidaten-Worktrees ab einem unveränderlichen Fork-Commit mit disjunkten Localhost-Portbereichen, schreibgeschützten Prüfer-Checkouts, automatischen `refs/cns-backups/*`-Snapshots, nachweisbasiertem Ranking und atomarem Compare-and-Swap-Merge — ergänzt durch Offline-`cns merge-audit`, ein schlankes `Apache-2.0`-Herdr-Plugin und datenschutzgefilterte `herdr-dagr`-Exporte ([Worktree-Renn- & Herdr-Handbuch](../../docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md) · [`CHANGELOG.md#290--2026-12-25`](../../CHANGELOG.md#290--2026-12-25)).
 - **Progressives Sub-500ms-Dashboard, Worktree-Rennen-Ansicht & Hebbian-Canvas-Feinschliff:** Live-`cns ui` lädt eine schlanke App-Shell mit unveränderlichem Asset-Cache, kompaktem Overview-Bootstrap, Hintergrund-Hydrierung samt Tab-Ladeanzeigen, schnellerer FinOps-Zuordnung, einer 14-sprachigen **Worktree-Rennen & Ports**-Ansicht, aufgelösten `light-dark()`-Canvas-Farben in System/Dark/Light, Makro-Steuerelementen und einer aufklappbaren **Legende** ([Dashboard-Tour](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#290--2026-12-25`](../../CHANGELOG.md#290--2026-12-25)).
 
 - **Schneller HiDPI-Canvas-Hebbian-Speichergraph & `DOC-05`-Alt-Diagnosen (`v2.8.1`):** **Graphen → Hebbian-Speicher** nutzt eine flüssige HiDPI-2D-Canvas mit klaren Linsen, Kantenlimit, 5 Filter-Pills, Epic-Makroansicht, 3 Einblicks-Panels und ruhigen `INFO`-Hinweisen für abgeschlossene Pre-Ledger-Epics ([Dashboard-Tour](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#281--2026-12-25`](../../CHANGELOG.md#281--2026-12-25)).
@@ -248,7 +250,7 @@ Alle Unterbefehle, Metaswarm-Board-Operationen, Sandbox-Prüfungen und MCP-Serve
 
 SwarmCNS entstand beim Schreiben von rund **15 Millionen Zeilen agentischen Codes** über Cursor, Claude Code, Codex und Antigravity — und nutzt sich heute selbst, um Multi-IDE-Metaswarms auf seiner eigenen Codebasis zu koordinieren. Erstellt und gepflegt von **Nova Spivack**, wurde SwarmCNS kollaborativ entwickelt mit:
 
-1. **Antigravity** — Hauptentwickler und Multi-Agenten-Metaswarm-Orchestrator von SwarmCNS `v0.1` bis `v2.9.0`, verantwortlich für die Git-native Kern-CLI, den MCP-Server, das lokale Dashboard, optionale Module und die formale Verifikations-Suite.
+1. **Antigravity** — Hauptentwickler und Multi-Agenten-Metaswarm-Orchestrator von SwarmCNS `v0.1` bis `v2.9.1`, verantwortlich für die Git-native Kern-CLI, den MCP-Server, das lokale Dashboard, optionale Module und die formale Verifikations-Suite.
 2. **Claude Code** — Multi-IDE-Co-Entwicklung, Beiträge zum optionalen Modul für Theorie & Schlussfolgern sowie Multi-Session-Tests.
 3. **Codex** — Multi-IDE-Koordinationstests, CLI-Verfeinerung und Code-Reviews.
 4. **Grok Build (ehemals Cursor)** — Multi-IDE-Koordinationstests, Workspace-Integration und UI-Iteration.

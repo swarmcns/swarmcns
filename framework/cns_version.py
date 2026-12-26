@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-CNS_VERSION = "2.9.0"
+CNS_VERSION = "2.9.1"
 EOS_VERSION = CNS_VERSION
 
 CNS_WHATS_NEW: dict[str, Any] = {

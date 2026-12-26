@@ -1,6 +1,6 @@
 <!-- cns-i18n-source: QUICKSTART.md -->
-<!-- cns-i18n-source-sha256: bf75ecb7636fe4ad3d373964b0345d6220efad110320a4cafb377c1245ec1b94 -->
-# SwarmCNS™ 快速开始（2 分钟上手 — `v2.9.0`）
+<!-- cns-i18n-source-sha256: 98af351eb9e25d2de3e9cb6198b2ba3b6946ecb5b4e09fb0b45199d1f0b74393 -->
+# SwarmCNS™ 快速开始（2 分钟上手 — `v2.9.1`）
 
 > [!TIP]
 > **🌐 入口语言（8 种）：** 🇺🇸 [English](../../QUICKSTART.md) · 🇨🇳 **简体中文** · 🇯🇵 [日本語](QUICKSTART.ja.md) · 🇰🇷 [한국어](QUICKSTART.ko.md) · 🇪🇸 [Español](QUICKSTART.es.md) · 🇧🇷 [Português](QUICKSTART.pt-BR.md) · 🇩🇪 [Deutsch](QUICKSTART.de.md) · 🇫🇷 [Français](QUICKSTART.fr.md)
@@ -10,7 +10,7 @@
 > **SwarmCNS（CNS）是 AI 智能体集群的中枢神经系统 —— 就像面向智能体的 CMS。**
 > **在任意 IDE 或对话中说一句 *“card this in your CNS”*，或运行 `cns` / `scns` / `swarmcns`（`cns ui` 启动实时仪表盘）。**
 
-**在两分钟内为你在用的 AI 编程智能体全面赋能——零云服务器、零数据库、无需强制 API 密钥。** 你的编程模型与 IDE 是**大脑**；**SwarmCNS（CNS）**（`pip install swarmcns`，CLI：`cns` / `scns` / `swarmcns`）则在你的仓库内部通过纯 Git 文件将它们连接起来，为跨对话、跨 IDE、跨机器的孤立智能体赋予共享记忆、`$0` 本地反射机制、防碰撞协同以及安全稳态。**默认采用 Thin Repo（`<80` 行、零内置 Python）——从 `cns init` 起步（离线仓库可加 `--vendor`），在第二台笔记本上通过同意优先的零改动 `cns join` 加入，仅在需要时按需开启跨模型验证（`Writer != Auditor`）、专家人格（Personas）、团队、可组合工作流、辩证小组（Panels）、门控与模型路由。** 本指南同时适用于先体验内置演示项目的首次评估者，以及准备配置 SwarmCNS 任意工作流的工程师（`v2.9.0` 发布说明见 [CHANGELOG.md](../../CHANGELOG.md#290--2026-12-25)，完整指南见 [Thin-Repo 与蜂群加入手册](../../docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md)）。
+**在两分钟内为你在用的 AI 编程智能体全面赋能——零云服务器、零数据库、无需强制 API 密钥。** 你的编程模型与 IDE 是**大脑**；**SwarmCNS（CNS）**（`pip install swarmcns`，CLI：`cns` / `scns` / `swarmcns`）则在你的仓库内部通过纯 Git 文件将它们连接起来，为跨对话、跨 IDE、跨机器的孤立智能体赋予共享记忆、`$0` 本地反射机制、防碰撞协同以及安全稳态。**默认采用 Thin Repo（`<80` 行、零内置 Python）——从 `cns init` 起步（离线仓库可加 `--vendor`），在第二台笔记本上通过同意优先的零改动 `cns join` 加入，仅在需要时按需开启跨模型验证（`Writer != Auditor`）、专家人格（Personas）、团队、可组合工作流、辩证小组（Panels）、门控与模型路由。** 本指南同时适用于先体验内置演示项目的首次评估者，以及准备配置 SwarmCNS 任意工作流的工程师（`v2.9.1` 发布说明见 [CHANGELOG.md](../../CHANGELOG.md#291--2026-12-26)，完整指南见 [Thin-Repo 与蜂群加入手册](../../docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md)）。
 
 > **前置条件：** 你的项目必须是一个运行在 macOS 或 Linux 上、配备 **Python 3.10+** 与 `PyYAML` 的 **Git 仓库**（`git init`）。
 >

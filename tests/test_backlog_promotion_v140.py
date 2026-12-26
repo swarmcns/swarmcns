@@ -773,3 +773,225 @@ def test_mcp_promote_card_zero_trust_safety_no_auto_approve_and_multi_user_fenci
         for rec in (approvals.get("cards") or {}).values():
             assert rec.get("allow_protected_paths") is False
             assert rec.get("allow_high_risk") is False
+
+
+# ---------------------------------------------------------------------------
+# 7. v2.9.1 DOC-12 Shipped-Overlap False-Positive & --moved-to Fix Hint Tests
+# ---------------------------------------------------------------------------
+
+
+def test_doc12_generic_tags_and_dynamic_df_do_not_false_flag_unbuilt_deferred_cards(tmp_path: Path) -> None:
+    repo = tmp_path / "doc12_generic"
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / ".gitignore").write_text("\n".join(cns_doctor.REQUIRED_GITIGNORE_ENTRIES) + "\n", encoding="utf-8")
+
+    def_dir = repo / "specs" / "DEFERRED" / "EPIC_083_OPT"
+    epic_mod.init_epic(def_dir, "EPIC_083_OPT", "Deferred Optimization Studio", scope="Unbuilt deferred work")
+    def_ep = epic_mod.load_epic(def_dir)
+    epic_mod.new_card(
+        def_ep,
+        "S83-01",
+        "Wave 0: Pre-Flight Check, PG18 Migration (7 FORCE RLS Tables + GDPR/Retention), Pure Stats Cores, Lean 4 Proofs",
+        "S1",
+        scope="Unbuilt migration.",
+        status="deferred",
+        tags=["force-rls", "gdpr", "migration", "lean4", "tla-plus", "custom-ubiquitous-tag"],
+    )
+    epic_mod.new_card(
+        def_ep,
+        "S83-08",
+        "Wave 4 (Gate P70): Full Verification, Live Chrome QA & Showcase Deck, Cold Cross-Model Verifier Sign-Off",
+        "S4",
+        scope="Unbuilt QA.",
+        status="deferred",
+        tags=["chrome-qa", "showcase-deck", "admin", "docs", "wave"],
+    )
+    epic_mod.render_epic(def_ep)
+
+    # Create 5 completed epics sharing generic boilerplate tags/tokens + a repo-wide custom tag/noun
+    for idx in range(1, 6):
+        ep_id = f"EPIC_0{idx}0_CMP"
+        ep_dir = repo / "specs" / ep_id
+        epic_mod.init_epic(ep_dir, ep_id, f"Completed Feature {idx}", scope=f"Shipped feature {idx}")
+        ep = epic_mod.load_epic(ep_dir)
+        epic_mod.new_card(
+            ep,
+            f"S{idx}-01",
+            f"Wave 0: PG18 Migration (FORCE RLS Tables + GDPR/Retention), Pure Cores & Lean 4 Proofs (CustomDomain{idx})",
+            "S1",
+            scope="Shipped wave 0.",
+            status="done",
+            tags=["force-rls", "gdpr", "migration", "lean4", "tla-plus", "custom-ubiquitous-tag"],
+        )
+        epic_mod.new_card(
+            ep,
+            f"S{idx}-08",
+            "Wave 4: Full Verification, Live Chrome QA & Showcase Deck, Cold Verifier Sign-Off",
+            "S4",
+            scope="Shipped QA.",
+            status="done",
+            tags=["chrome-qa", "showcase-deck", "admin", "docs", "wave"],
+        )
+        _set_epic_status(ep, "complete")
+        epic_mod.render_epic(ep)
+
+    rep = cns_backlog.audit_backlog_reconciliation(repo, strict=False, include_shipped_overlap=True, epic_mod=epic_mod)
+    assert rep["shipped_overlap"] == [], f"Unexpected generic-tag false positives: {rep['shipped_overlap']}"
+
+
+def test_doc12_partial_deferred_and_aligned_citations_are_excluded(tmp_path: Path) -> None:
+    repo, src_ep, dest_ep = _make_repo(tmp_path, "doc12_negated")
+    epic_mod.new_card(
+        src_ep,
+        "S49-03",
+        "RFC 8785 JCS Receipt Chaining & Offline Verifier SDK",
+        "S1",
+        scope="Multi-hop chaining and standalone SDK.",
+        status="deferred",
+        tags=["jcs", "receipt-chaining"],
+    )
+    # Completed epic explicitly says S49-03 remains deferred in one line AND mentions alignment in another
+    epic_md = dest_ep.eos / "EPIC.md"
+    epic_md.write_text(
+        epic_md.read_text(encoding="utf-8")
+        + "\n- **Not in scope:** Multi-hop receipt chaining and SDK publishing (those remain deferred in `EPIC_002_IDE/S49-03`).\n"
+        + "- **Interface:** Delivers RFC 8785 foundation aligned with deferred `EPIC_002_IDE/S49-03` without editing `EPIC_002_IDE`.\n",
+        encoding="utf-8",
+    )
+    epic_mod.new_card(
+        dest_ep,
+        "S1-01",
+        "Foundation Docs",
+        "S1",
+        scope="Documents what this epic delivers vs. what remains deferred in EPIC_002_IDE/S49-03.",
+        status="done",
+        tags=["foundation"],
+    )
+    _set_epic_status(dest_ep, "complete")
+    epic_mod.render_epic(src_ep)
+    epic_mod.render_epic(dest_ep)
+
+    rep = cns_backlog.audit_backlog_reconciliation(repo, strict=False, include_shipped_overlap=True, epic_mod=epic_mod)
+    assert rep["shipped_overlap"] == [], f"Negated/partial-deferred citation should be excluded: {rep['shipped_overlap']}"
+
+
+def test_doc12_moved_to_fix_hint_always_includes_card_id_and_executes_cleanly(tmp_path: Path) -> None:
+    repo, src_ep, dest_ep = _make_repo(tmp_path, "doc12_moved_to")
+    # Case 1: Card-level explicit citation -> fix hint uses exact EPIC_ID/CARD_ID and CLI accepts it
+    epic_mod.new_card(
+        src_ep,
+        "IDE-41",
+        "Cryptographic Witness Envelope",
+        "IDE",
+        scope="Deterministic witness envelopes.",
+        status="deferred",
+        tags=["witness-envelope"],
+    )
+    epic_mod.new_card(
+        dest_ep,
+        "S1-05",
+        "Implement Witness Envelopes",
+        "S1",
+        scope="Shipped IDE-41 witness envelopes in full.",
+        status="done",
+        tags=["witness-envelope"],
+    )
+    # Case 2: EPIC.md-only citation (no done card cites IDE-42) -> fix hint emits EPIC_020_GRD/<CARD_ID>, never bare EPIC_020_GRD
+    epic_mod.new_card(
+        src_ep,
+        "IDE-42",
+        "Zero-Trust Hardware Attestation",
+        "IDE",
+        scope="Hardware attestation flow.",
+        status="deferred",
+        tags=["hw-attest"],
+    )
+    epic_md = dest_ep.eos / "EPIC.md"
+    epic_md.write_text(
+        epic_md.read_text(encoding="utf-8") + "\nImplemented IDE-42 hardware attestation.\n",
+        encoding="utf-8",
+    )
+    _set_epic_status(dest_ep, "complete")
+    epic_mod.render_epic(src_ep)
+    epic_mod.render_epic(dest_ep)
+
+    rep = cns_backlog.audit_backlog_reconciliation(repo, strict=False, include_shipped_overlap=True, epic_mod=epic_mod)
+    by_id = {f["card_id"]: f for f in rep["shipped_overlap"]}
+    assert "IDE-41" in by_id and "IDE-42" in by_id
+
+    rec41 = by_id["IDE-41"]["recommendation"]
+    assert "--moved-to EPIC_020_GRD/S1-05 " in rec41, rec41
+    # Verify the exact --moved-to target is accepted by `cns status moved`
+    proc = _run_cli(
+        repo,
+        "status",
+        "IDE-41",
+        "moved",
+        "--moved-to",
+        "EPIC_020_GRD/S1-05",
+        "--epic",
+        "EPIC_002_IDE",
+        "--note",
+        "Already shipped",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    rec42 = by_id["IDE-42"]["recommendation"]
+    assert "--moved-to EPIC_020_GRD/<CARD_ID> " in rec42, rec42
+    assert "--moved-to EPIC_020_GRD " not in rec42, rec42
+
+
+def test_doc12_dynamic_df_strictly_isolated_between_public_and_private_partitions(tmp_path: Path) -> None:
+    """PRIV-06: Private-partition tag frequency must never suppress public-partition overlap."""
+    repo, src_ep, dest_ep = _make_repo(tmp_path, "doc12_priv06_df")
+    epic_mod.new_card(
+        src_ep,
+        "IDE-88",
+        "Quantum Ledger Checkpoint",
+        "IDE",
+        scope="Verify quantum ledger checkpoints.",
+        status="deferred",
+        tags=["quantum-ledger", "checkpoint-v2"],
+    )
+    epic_mod.new_card(
+        dest_ep,
+        "S1-09",
+        "Quantum Ledger Checkpoint Delivery",
+        "S1",
+        scope="Implemented quantum ledger checkpoint verification.",
+        status="done",
+        tags=["quantum-ledger", "checkpoint-v2"],
+    )
+    _set_epic_status(dest_ep, "complete")
+    epic_mod.render_epic(src_ep)
+    epic_mod.render_epic(dest_ep)
+
+    # Create 6 gitignored private epics that all share the same tags; they must NOT affect public DF suppression
+    gitignore = repo / ".gitignore"
+    gitignore.write_text((gitignore.read_text(encoding="utf-8") if gitignore.exists() else "") + "\ninternal/private/\n", encoding="utf-8")
+    for idx in range(1, 7):
+        priv_id = f"EPIC_{900 + idx:03d}_PRV"
+        priv_root = repo / "internal" / "private" / priv_id
+        epic_mod.init_epic(priv_root, priv_id, f"Private stream {idx}")
+        priv_ep = epic_mod.load_epic(priv_root)
+        epic_mod.new_card(
+            priv_ep,
+            f"S1-0{idx}",
+            "Private Quantum Ledger Notes",
+            "S1",
+            scope="Private strategy work.",
+            status="done",
+            tags=["quantum-ledger", "checkpoint-v2"],
+            visibility="private",
+        )
+        _set_epic_status(priv_ep, "complete")
+        epic_mod.render_epic(priv_ep)
+
+    rep = cns_backlog.audit_backlog_reconciliation(repo, strict=False, include_shipped_overlap=True, epic_mod=epic_mod)
+    ids = {f["card_id"] for f in rep["shipped_overlap"]}
+    assert "IDE-88" in ids, f"Private partition DF must never suppress public overlap: {rep['shipped_overlap']}"
+
+

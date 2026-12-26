@@ -66,14 +66,60 @@ _GENERIC_TAGS: frozenset[str] = frozenset({
     "viral",
     "next-release",
     "eos",
+    "cns",
+    "swarmcns",
     "ux",
+    "ui",
+    "api",
     "cli",
     "docs",
+    "living-docs",
+    "runbook",
+    "runbooks",
     "testing",
+    "test",
+    "tests",
+    "qa",
+    "e2e",
+    "chrome-qa",
+    "showcase",
+    "showcase-deck",
+    "ci",
+    "ci-verification",
+    "formal-verification",
+    "lean",
+    "lean4",
+    "tla",
+    "tla-plus",
     "module",
     "rules",
     "dashboard",
+    "admin",
+    "admin-ui",
+    "admin-mcp",
+    "admin-knowledge",
+    "admin-reports",
+    "frontend",
+    "backend",
+    "database",
+    "db",
+    "sql",
+    "postgres",
+    "pg18",
+    "migration",
+    "migrations",
+    "rls",
+    "force-rls",
+    "gdpr",
+    "privacy",
+    "compliance",
+    "reducer",
+    "state",
+    "parity",
     "security",
+    "auth",
+    "rbac",
+    "audit",
     "mcp",
     "github",
     "plugins",
@@ -93,6 +139,8 @@ _GENERIC_TAGS: frozenset[str] = frozenset({
     "agent",
     "agents",
     "multi-agent",
+    "worker",
+    "neon-worker",
     "hygiene",
     "i18n",
     "visual-qa",
@@ -102,6 +150,25 @@ _GENERIC_TAGS: frozenset[str] = frozenset({
     "cookbook",
     "assistant-knowledge",
     "changelog",
+    "wave",
+    "phase",
+    "stage",
+    "sprint",
+    "hardening",
+    "polish",
+    "cleanup",
+    "refactor",
+    "ops",
+    "sre",
+    "observability",
+    "monitoring",
+    "metrics",
+    "logging",
+    "deferred",
+    "optional",
+    "bug",
+    "bugs",
+    "fix",
 })
 
 _TITLE_STOPWORDS: frozenset[str] = frozenset({
@@ -125,7 +192,9 @@ _TITLE_STOPWORDS: frozenset[str] = frozenset({
     "optional",
     "line",
     "check",
+    "checks",
     "gate",
+    "gates",
     "audit",
     "sync",
     "auto",
@@ -133,6 +202,7 @@ _TITLE_STOPWORDS: frozenset[str] = frozenset({
     "release",
     "build",
     "view",
+    "views",
     "viewer",
     "panel",
     "system",
@@ -154,6 +224,7 @@ _TITLE_STOPWORDS: frozenset[str] = frozenset({
     "guards",
     "guardrails",
     "epic",
+    "epics",
     "card",
     "cards",
     "mode",
@@ -182,11 +253,107 @@ _TITLE_STOPWORDS: frozenset[str] = frozenset({
     "verifier",
     "verification",
     "formal",
+    "admin",
+    "docs",
+    "documentation",
+    "living",
+    "runbook",
+    "runbooks",
+    "migration",
+    "migrations",
+    "pg18",
+    "postgres",
+    "database",
+    "table",
+    "tables",
+    "force",
+    "gdpr",
+    "retention",
+    "reducer",
+    "pure",
+    "core",
+    "cores",
+    "lean",
+    "proof",
+    "proofs",
+    "ratchet",
+    "ratchets",
+    "showcase",
+    "deck",
+    "sign",
+    "model",
+    "models",
+    "wave",
+    "phase",
+    "stage",
+    "sprint",
+    "full",
+    "post",
+    "push",
+    "flight",
+    "update",
+    "updates",
+    "added",
+    "fixed",
+    "fixes",
+    "wire",
+    "wired",
+    "wiring",
+    "enable",
+    "enabled",
+    "improve",
+    "improved",
+    "complete",
+    "completed",
+    "deferred",
+    "real",
+    "base",
+    "main",
+    "default",
+    "config",
+    "settings",
+    "setup",
+    "init",
+    "data",
+    "state",
+    "flow",
+    "page",
+    "pages",
+    "list",
+    "modal",
+    "form",
+    "button",
+    "studio",
+    "parity",
+    "fast",
+    "unit",
+    "test",
+    "tests",
+    "testing",
+    "hardening",
+    "polish",
+    "cleanup",
+    "refactor",
+    "pass",
+    "report",
+    "reports",
+    "datasets",
+    "grounding",
+    "chat",
+    "link",
+    "links",
 })
 
 _NEGATED_CITE_CONTEXT_RE = re.compile(
-    r"(?:not\s+in\s+scope|out\s+of\s+scope|remains?\s+deferred|stay(?:s|ed)?\s+deferred|"
-    r"still\s+deferred|excluded|vs\.?\s+commercial|\bboundary\b|undecided|separate\s+from)",
+    r"(?:"
+    r"not\s+in\s+scope|out\s+of\s+scope|"
+    r"remains?\s+(?:[\w-]+\s+){0,3}deferred|stay(?:s|ed)?\s+(?:[\w-]+\s+){0,3}deferred|"
+    r"still\s+(?:[\w-]+\s+){0,3}deferred|keep(?:s|ing)?\s+[^.\n]{0,80}\bdeferred\b|"
+    r"explicitly\s+deferred|intentionally\s+deferred|partially\s+deferred|"
+    r"deferred\s+(?:in|to)\b|aligned\s+with\s+(?:deferred\s+)?|alignment\s*\)|"
+    r"without\s+editing\b|not\s+yet\s+(?:built|implemented|shipped)|"
+    r"excluded|vs\.?\s+commercial|\bboundary\b|undecided|separate\s+from"
+    r")",
     re.IGNORECASE,
 )
 
@@ -880,7 +1047,11 @@ def _parse_watchlist_stale_refs(
 
 
 def _significant_title_tokens(title: str) -> set[str]:
-    tokens = {tok for tok in _WORD_RE.findall(str(title or "").lower()) if tok not in _TITLE_STOPWORDS}
+    tokens = {
+        tok
+        for tok in _WORD_RE.findall(str(title or "").lower())
+        if tok not in _TITLE_STOPWORDS and not tok.isdigit()
+    }
     return tokens
 
 
@@ -1384,13 +1555,39 @@ def _scan_overlap_partition(
     complete_epic_prose: dict[str, str],
     complete_done_cards: list[tuple[Any, Any, set[str], set[str]]],
     epic_mod: Any,
+    complete_epic_sources: dict[str, list[tuple[str, str]]] | None = None,
 ) -> list[dict[str, Any]]:
     """Run shipped-backlog overlap matching strictly within a single visibility partition."""
     if not open_deferred or (not complete_epics and not complete_done_cards):
         return []
 
+    # Dynamic partition-scoped epic document-frequency suppression: on multi-epic repos
+    # (>= 5 epics in partition), automatically filter out ubiquitous repo-wide taxonomy
+    # tags and boilerplate title nouns without needing per-repo hardcoded wordlists.
+    tag_epics: dict[str, set[str]] = {}
+    tok_epics: dict[str, set[str]] = {}
+    all_partition_epics: set[str] = {cep.name for cep in complete_epics}
+    for ep_obj, _card_obj, toks, tags in (*open_deferred, *complete_done_cards):
+        ep_name = ep_obj.name
+        all_partition_epics.add(ep_name)
+        for t in tags:
+            tag_epics.setdefault(t, set()).add(ep_name)
+        for w in toks:
+            tok_epics.setdefault(w, set()).add(ep_name)
+
+    ubiquitous_tags: set[str] = set()
+    ubiquitous_tokens: set[str] = set()
+    total_epics = len(all_partition_epics)
+    if total_epics >= 5:
+        tag_df_cap = min(4, max(3, int(total_epics * 0.15)))
+        tok_df_cap = min(5, max(4, int(total_epics * 0.15)))
+        ubiquitous_tags = {t for t, eps in tag_epics.items() if len(eps) >= tag_df_cap}
+        ubiquitous_tokens = {w for w, eps in tok_epics.items() if len(eps) >= tok_df_cap}
+
     findings: list[dict[str, Any]] = []
-    for dep_ep, d_card, d_tokens, d_tags in open_deferred:
+    for dep_ep, d_card, raw_d_tokens, raw_d_tags in open_deferred:
+        d_tokens = raw_d_tokens - ubiquitous_tokens
+        d_tags = raw_d_tags - ubiquitous_tags
         d_uid = f"{dep_ep.name}/{d_card.id}"
         is_global_backlog_id = bool(_IDE_ID_RE.fullmatch(d_card.id))
         if is_global_backlog_id:
@@ -1404,23 +1601,40 @@ def _scan_overlap_partition(
         matched_targets: list[str] = []
         match_reasons: list[str] = []
 
-        # 1. Explicit citation check inside completed epics in the same partition
+        # 1. Explicit citation check inside completed epics in the same partition.
+        # Epic-level negation precedence: if ANY citing line in `cep` declares the deferred
+        # card out-of-scope / still deferred / untouched, skip `cep` so secondary alignment
+        # mentions in the same epic do not emit a false positive.
         for cep in complete_epics:
             if cep.name == dep_ep.name:
                 continue
-            text = complete_epic_prose.get(cep.name, "")
-            for line in text.splitlines():
-                if not id_pat.search(line):
-                    continue
-                if _NEGATED_CITE_CONTEXT_RE.search(line):
-                    continue
-                matched_targets.append(cep.name)
-                cited_label = d_card.id if is_global_backlog_id else d_uid
-                match_reasons.append(f"{cep.name} explicitly cites {cited_label}")
-                break
+            if complete_epic_sources is not None and cep.name in complete_epic_sources:
+                sources = complete_epic_sources[cep.name]
+            else:
+                sources = [(cep.name, complete_epic_prose.get(cep.name, ""))]
+            epic_negated = False
+            positive_ref: str | None = None
+            for src_ref, src_text in sources:
+                for line in src_text.splitlines():
+                    if not id_pat.search(line):
+                        continue
+                    if _NEGATED_CITE_CONTEXT_RE.search(line):
+                        epic_negated = True
+                        break
+                    if positive_ref is None or ("/" not in positive_ref and "/" in src_ref):
+                        positive_ref = src_ref
+                if epic_negated:
+                    break
+            if epic_negated or positive_ref is None:
+                continue
+            matched_targets.append(positive_ref)
+            cited_label = d_card.id if is_global_backlog_id else d_uid
+            match_reasons.append(f"{positive_ref} explicitly cites {cited_label}")
 
         # 2. High-confidence deterministic tag + title-keyword overlap against done cards in the same partition
-        for cep, c_card, c_tokens, c_tags in complete_done_cards:
+        for cep, c_card, raw_c_tokens, raw_c_tags in complete_done_cards:
+            c_tokens = raw_c_tokens - ubiquitous_tokens
+            c_tags = raw_c_tags - ubiquitous_tags
             c_uid = f"{cep.name}/{c_card.id}"
             shared_tokens = d_tokens & c_tokens
             shared_tags = d_tags & c_tags
@@ -1443,7 +1657,8 @@ def _scan_overlap_partition(
         if matched_targets:
             unique_targets = list(dict.fromkeys(matched_targets))
             unique_reasons = list(dict.fromkeys(match_reasons))
-            first_target = unique_targets[0]
+            first_card_target = next((t for t in unique_targets if "/" in t), None)
+            moved_to_target = first_card_target if first_card_target is not None else f"{unique_targets[0]}/<CARD_ID>"
             findings.append({
                 "code": "warn_shipped_backlog_overlap",
                 "verdict": "warn_shipped_backlog_overlap",
@@ -1459,7 +1674,7 @@ def _scan_overlap_partition(
                 ),
                 "recommendation": (
                     f"If already shipped, close {d_uid} via "
-                    f"`python3 {epic_mod.EPIC_TOOL} status {d_card.id} moved --moved-to {first_target} "
+                    f"`python3 {epic_mod.EPIC_TOOL} status {d_card.id} moved --moved-to {moved_to_target} "
                     f"--epic {dep_ep.display(dep_ep.root)} --note \"Already shipped\"` (or promote/drop)."
                 ),
             })
@@ -1561,6 +1776,8 @@ def _scan_shipped_backlog_overlap(
     priv_complete_epics: list[Any] = []
     pub_epic_prose: dict[str, str] = {}
     priv_epic_prose: dict[str, str] = {}
+    pub_epic_sources: dict[str, list[tuple[str, str]]] = {}
+    priv_epic_sources: dict[str, list[tuple[str, str]]] = {}
     pub_done_cards: list[tuple[Any, Any, set[str], set[str]]] = []
     priv_done_cards: list[tuple[Any, Any, set[str], set[str]]] = []
 
@@ -1576,6 +1793,8 @@ def _scan_shipped_backlog_overlap(
 
         pub_parts: list[str] = [] if cep_is_priv else ([epic_md_text] if epic_md_text else [])
         priv_parts: list[str] = [epic_md_text] if (cep_is_priv and epic_md_text) else []
+        pub_srcs: list[tuple[str, str]] = [] if cep_is_priv else ([(cep.name, epic_md_text)] if epic_md_text else [])
+        priv_srcs: list[tuple[str, str]] = [(cep.name, epic_md_text)] if (cep_is_priv and epic_md_text) else []
 
         for cc in (cards_by_epic.get(cep.name) or {}).values():
             if cc.error or cc.status != "done":
@@ -1593,24 +1812,30 @@ def _scan_shipped_backlog_overlap(
                 _specific_tags(cc.lst("tags")),
             )
             card_text_blob = f"{cc.title}\n{cc.body}"
+            c_uid = f"{cep.name}/{cc.id}"
             if cc_is_priv:
                 if not exclude_private:
                     priv_parts.append(card_text_blob)
+                    priv_srcs.append((c_uid, card_text_blob))
                     priv_done_cards.append(card_entry)
             else:
                 pub_parts.append(card_text_blob)
+                pub_srcs.append((c_uid, card_text_blob))
                 pub_done_cards.append(card_entry)
 
         if cep_is_priv:
             if not exclude_private:
                 priv_complete_epics.append(cep)
                 priv_epic_prose[cep.name] = "\n".join(priv_parts)
+                priv_epic_sources[cep.name] = priv_srcs
         else:
             pub_complete_epics.append(cep)
             pub_epic_prose[cep.name] = "\n".join(pub_parts)
+            pub_epic_sources[cep.name] = pub_srcs
             if priv_parts and not exclude_private:
                 priv_complete_epics.append(cep)
                 priv_epic_prose[cep.name] = "\n".join(priv_parts)
+                priv_epic_sources[cep.name] = priv_srcs
 
     findings = _scan_overlap_partition(
         open_deferred=pub_deferred,
@@ -1618,6 +1843,7 @@ def _scan_shipped_backlog_overlap(
         complete_epic_prose=pub_epic_prose,
         complete_done_cards=pub_done_cards,
         epic_mod=epic_mod,
+        complete_epic_sources=pub_epic_sources,
     )
     if not exclude_private and priv_deferred:
         findings.extend(
@@ -1627,6 +1853,7 @@ def _scan_shipped_backlog_overlap(
                 complete_epic_prose=priv_epic_prose,
                 complete_done_cards=priv_done_cards,
                 epic_mod=epic_mod,
+                complete_epic_sources=priv_epic_sources,
             )
         )
     return findings

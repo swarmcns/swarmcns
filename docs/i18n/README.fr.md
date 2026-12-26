@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 53776f5a81702715c3c98fb8a90862f66e1b3b466ab0521fbd05fe981c48ddd5 -->
+<!-- cns-i18n-source-sha256: 88b03bc7ccc6f0e278bd5634079bfa14c6d6aebb602db521338a11040e5aca77 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — Le Système Nerveux Central pour Agents de Code IA](../../docs/images/swarmcns-cover.png)
 
@@ -161,9 +161,11 @@ Ou collez le **[Prompt de Démarrage](../../instructions/GET_STARTED_PROMPT.md)*
 
 ---
 
-## Nouveautés de la `v2.9.0`
+## Nouveautés de la `v2.9.1`
 
-- **Mode Course de Worktrees, Audit de Fusion & Pack Écosystème Herdr :** Mettez plusieurs worktrees candidats isolés en compétition depuis un commit de bifurcation immuable avec des plages de ports localhost disjointes, un mode vérificateur en lecture seule, des sauvegardes automatiques `refs/cns-backups/*`, un classement par reçus SHA-256 et une fusion atomique CAS — plus `cns merge-audit` hors ligne, un plugin fin `Apache-2.0` pour Herdr et l'export `herdr-dagr` filtré pour la confidentialité ([Manuel Courses de Worktree & Herdr](../../docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md) · [`CHANGELOG.md#290--2026-12-25`](../../CHANGELOG.md#290--2026-12-25)).
+- **Réconciliation `DOC-12` sans faux positifs et commandes `--moved-to` valides (`v2.9.1`) :** Élimine les faux positifs `DOC-12` liés aux étiquettes génériques du dépôt, aux termes QA/migration et aux citations explicitement différées, et garantit le format `--moved-to <EPIC_ID>/<CARD_ID>` dans chaque recommandation ([`CHANGELOG.md#291--2026-12-26`](../../CHANGELOG.md#291--2026-12-26)).
+
+- **Mode Course de Worktrees, Audit de Fusion & Pack Écosystème Herdr (`v2.9.0`) :** Mettez plusieurs worktrees candidats isolés en compétition depuis un commit de bifurcation immuable avec des plages de ports localhost disjointes, un mode vérificateur en lecture seule, des sauvegardes automatiques `refs/cns-backups/*`, un classement par reçus SHA-256 et une fusion atomique CAS — plus `cns merge-audit` hors ligne, un plugin fin `Apache-2.0` pour Herdr et l'export `herdr-dagr` filtré pour la confidentialité ([Manuel Courses de Worktree & Herdr](../../docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md) · [`CHANGELOG.md#290--2026-12-25`](../../CHANGELOG.md#290--2026-12-25)).
 - **Tableau de bord progressif < 500 ms, Vue Courses & Canvas Hebbien affiné :** `cns ui` en direct sert une coquille légère avec cache immuable des ressources, amorçage Aperçu compact, hydratation en arrière-plan avec squelettes par onglet, attribution FinOps accélérée, section **Courses de worktree et ports** en 14 langues, couleurs `light-dark()` résolues en Système/Sombre/Clair, contrôles macro et **Légende** ouvrable ([Tour du Tableau de Bord](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#290--2026-12-25`](../../CHANGELOG.md#290--2026-12-25)).
 
 - **Graphe Mémoire Hebbienne sur Canvas HiDPI & `DOC-05` apaisé (`v2.8.1`) :** **Graphes → Mémoire Hebbienne** utilise un Canvas 2D HiDPI rapide avec filtres distincts, limite d'arêtes, 5 pastilles de relation, Vue Macro des Épiques, 3 panneaux d'insights et avis `INFO` discrets pour les épiques historiques terminées ([Tour du Tableau de Bord](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#281--2026-12-25`](../../CHANGELOG.md#281--2026-12-25)).
@@ -246,7 +248,7 @@ Retrouvez chaque sous-commande, opération du tableau Metaswarm, contrôle de ba
 
 SwarmCNS est né de l'écriture d'environ **15 millions de lignes de code agentique** entre Cursor, Claude Code, Codex et Antigravity — puis de l'utilisation de SwarmCNS lui-même pour coordonner des Metaswarms multi-IDE sur son propre code source. Créé et maintenu par **Nova Spivack**, SwarmCNS a été construit de façon collaborative grâce à :
 
-1. **Antigravity** — Bâtisseur principal et orchestrateur Metaswarm multi-agents de la `v0.1` à la `v2.9.0`, pilotant la CLI centrale native Git, le serveur MCP, le tableau de bord local, les modules optionnels et la suite de vérification formelle.
+1. **Antigravity** — Bâtisseur principal et orchestrateur Metaswarm multi-agents de la `v0.1` à la `v2.9.1`, pilotant la CLI centrale native Git, le serveur MCP, le tableau de bord local, les modules optionnels et la suite de vérification formelle.
 2. **Claude Code** — Co-développement inter-IDE, contributions au module optionnel Théorie & Raisonnement et tests multi-sessions.
 3. **Codex** — Tests de coordination inter-IDE, affinage de la CLI et revues de code.
 4. **Grok Build (anciennement Cursor)** — Tests de coordination inter-IDE, intégration workspace et itérations UI.

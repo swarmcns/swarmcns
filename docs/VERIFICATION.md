@@ -65,6 +65,25 @@ Sub-second Python stdlib checks enforce:
 
 ---
 
+## v2.9.1 verification (`DOC-12` Shipped-Overlap Precision, `--moved-to` Fix Hints & CI Flake Isolation)
+
+Verified 2026-12-26 on macOS (`Python 3.11+` / `3.15`) across Release Playbook Gates 1–5 and Gate 5B:
+
+- **Formal Verification & Static Ratchets (Gate 1):**
+  - **Lean 4 (`lake --dir formal/lean build`):** **PASS** (`183` jobs; **89** Lean 4 modules / `773` public / `953` total theorems, `0 sorry`, `0 axiom`); `scripts/export_cns_tables_to_lean.py --check` **PASS** (`0` drift).
+  - **TLA+ / TLC (`scripts/run_tlc.py`):** **PASS** (`28/28` Fixed + Buggy configs).
+  - **Static AST, Privacy, i18n & Hygiene Ratchets:** `scripts/check_cns_invariants.py` **PASS** (`0` violations across all AST, lock-order, HTTP-gate, privacy, brand-token, 14-locale Dashboard i18n, and `14` `docs/i18n/` SHA-256 sync checks); `check-rules --strict` (`0` errors/`0` warnings across `64` epics), `check-privacy --strict` (`0` errors/`0` warnings), `stale --strict` (`0` stale), `gc --shipped --dry-run --strict` (`0` unclosed shipped), `doctor --no-global --strict` (`0` errors/`0` warnings), `validate --strict --epic examples/EPIC_001_DEM` (`OK`), `epic.py sim-lab --json` (`7/7` passed, weighted score `1.0`, `$0.00`).
+- **Full Pytest Suite & Live Large-Repo Consumer Verification:**
+  - Full parallel regression suite (`pytest -q -n auto --dist worksteal`, `5,253` tests): `5,248` passed during concurrent TLA+/`doctor` load + all `5/5` timing-sensitive tests passed cleanly uncontended (`5,253/5,253` passed, `0` failed, `1` skipped), plus new `DOC-12` regression suite (`tests/test_backlog_promotion_v140.py`, covering generic-tag & dynamic-DF suppression, `PRIV-06` public/private DF partition noninterference, partial-deferred/alignment epic-level negation precedence, and valid `--moved-to <EPIC_ID>/<CARD_ID>` CLI execution).
+  - Live read-only verification against a 120-epic / 992-card multi-wave repository: `audit_backlog_reconciliation(..., include_shipped_overlap=True)["shipped_overlap"]` dropped from `5` false positives to **`0`** (`[]`).
+- **Gate 5B Local Live Upgrade & Real-Browser QA (`http://127.0.0.1:18766/`):**
+  - Literal `scripts/install.py --destination <disposable_copy> --upgrade --force`: exit `0` in **`4.82s`** (`<10s` budget).
+  - Live `site serve --writable` real-browser QA: `SwarmCNS v2.9.1` loaded in **`494 ms`** initial / **`190 ms`** fresh tab, held **`24.09 s`** with `Auto-Refresh` active (zero flicker/blanking/reload loops), hydrated Overview, Epics & Specs (`69` epics), Board & Swarms, and FinOps with **`0` console errors** and **`0` HTTP 4xx/5xx responses**.
+- **Cold Independent Cross-Model `@verifier` (`Gemini Carbon Medium`):** Read-only audit across `framework/cns_backlog.py`, tests, all `16` version manifests, docs, Assistant Knowledge, `$0` chat, and `14` `docs/i18n/` front doors — **`VERDICT: PASS (0 P0 / 0 P1 / 0 P2)`**.
+- **Untested limits:** Real-network GitHub Actions CI, PyPI OIDC publish, Official MCP Registry publish, Discussion `#8` update, Atom feed broadcast, and `swarmcns/herdr-swarmcns` mirror sync execute during Gate 6.
+
+---
+
 ## v2.9.0 verification (Worktree Race Mode, Merge Safety, Herdr Ecosystem Pack, Sub-500ms Progressive Dashboard & Hebbian Canvas UX)
 
 Verified 2026-12-25 on macOS (`Python 3.9+/3.11+`, `Node v24`) across Release Playbook Gates 1–5 and Gate 5B:

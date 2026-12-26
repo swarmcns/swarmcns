@@ -23,6 +23,7 @@ for _p in (str(FRAMEWORK), str(SCRIPTS)):
         sys.path.insert(0, _p)
 
 import cns_dagr_export  # noqa: E402
+from cns_version import CNS_VERSION  # noqa: E402
 import install_plugin  # noqa: E402
 
 
@@ -150,7 +151,7 @@ def test_herdr_plugin_license_and_manifest() -> None:
 
     manifest = _load_toml(HERDR_PLUGIN / "herdr-plugin.toml")
     assert manifest["id"] == "swarmcns.cns"
-    assert manifest["version"] == "2.9.0"
+    assert manifest["version"] == CNS_VERSION
     assert manifest["min_herdr_version"] == "0.7.4"
     assert manifest["license"] == "Apache-2.0"
     assert manifest["platforms"] == ["macos", "linux"]
@@ -354,7 +355,7 @@ def test_detect_and_check_all_includes_herdr(tmp_path: Path) -> None:
     res = install_plugin.install_plugin("herdr", prefix=herdr_prefix, cns_home=tmp_path / "cns")
     assert res["ok"] is True
     detected = install_plugin.detect_installed_plugins(home_dir=fake_home)
-    assert any(item["target"] == "herdr" and item["version"] == "2.9.0" for item in detected)
+    assert any(item["target"] == "herdr" and item["version"] == CNS_VERSION for item in detected)
 
     chk_all = subprocess.run(
         [sys.executable, str(INSTALLER_SCRIPT), "--target", "all", "--home-dir", str(fake_home), "--check", "--json"],

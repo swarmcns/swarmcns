@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.9.1 — 2026-12-26
+
+### Fixed
+- **Zero-False-Positive `DOC-12` Shipped-Backlog Overlap & Valid `--moved-to` Fix Hints (`framework/cns_backlog.py`):**
+  - Expanded `_GENERIC_TAGS` and `_TITLE_STOPWORDS` with universal engineering, QA, migration, and workflow boilerplate terms (excluding pure numeric tokens) and added partition-scoped dynamic epic document-frequency suppression (`PRIV-06`-isolated) so ubiquitous repo-wide taxonomy tags and boilerplate nouns no longer flag unrelated deferred cards as shipped overlaps on multi-epic repositories.
+  - Expanded `_NEGATED_CITE_CONTEXT_RE` and added epic-level negation precedence so completed epics that explicitly document a deferred card as remaining deferred, out of scope, or alignment-only are excluded from `warn_shipped_backlog_overlap`.
+  - Updated `DOC-12` explicit-citation matching to track per-card sources (`<EPIC_ID>/<CARD_ID>`) and emit `--moved-to <EPIC_ID>/<CARD_ID>` (or `--moved-to <EPIC_ID>/<CARD_ID>` placeholder when cited only in `EPIC.md`) so the suggested `cns status moved` command always matches the required CLI syntax.
+- **Herdr v2 Companion Plugin Docs & CI Isolation (`plugins/herdr-swarmcns/`, `tests/test_sim_lab_v160.py`, `tests/test_v190_chaos_fuzz.py`):**
+  - Synced `plugins/herdr-swarmcns/README.md` and `SKILL.md` for Herdr v2 (`herdr-core` `hc` and `herdr-app`) alongside Herdr TUI, bumped `herdr-plugin.toml` to `2.9.1`, and hardened CI test isolation for parallel `pytest-xdist` Sim-Lab cleanup and loaded-VM recall indexing budgets.
+
 ## 2.9.0 — 2026-12-25
 
 ### Added

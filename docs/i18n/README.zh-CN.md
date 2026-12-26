@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 53776f5a81702715c3c98fb8a90862f66e1b3b466ab0521fbd05fe981c48ddd5 -->
+<!-- cns-i18n-source-sha256: 88b03bc7ccc6f0e278bd5634079bfa14c6d6aebb602db521338a11040e5aca77 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -161,9 +161,11 @@ cns ui
 
 ---
 
-## `v2.9.0` 更新亮点
+## `v2.9.1` 更新亮点
 
-- **工作树竞赛模式、合并审计与 Herdr 生态包：** 从不可变分叉提交并行启动多个隔离候选工作树，分配不重叠的本地端口范围、只读验证签出与 `refs/cns-backups/*` 安全快照，按验证回执排序并通过原子 CAS 合并落盘；同时提供离线 `cns merge-audit`、轻量 `Apache-2.0` Herdr 插件与隐私过滤的 `herdr-dagr` JSON 导出（[工作树竞赛与 Herdr 手册](../../docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md) · [`CHANGELOG.md#290--2026-12-25`](../../CHANGELOG.md#290--2026-12-25)）。
+- **消除 `DOC-12` 误报并修复 `--moved-to` 提示格式（`v2.9.1`）：** 过滤仓库通用标签、常规 QA/迁移词条及明确标注为继续延后的引用，并确保所有 `DOC-12` 修复命令均输出有效的 `--moved-to <EPIC_ID>/<CARD_ID>` 语法（[`CHANGELOG.md#291--2026-12-26`](../../CHANGELOG.md#291--2026-12-26)）。
+
+- **工作树竞赛模式、合并审计与 Herdr 生态包（`v2.9.0`）：** 从不可变分叉提交并行启动多个隔离候选工作树，分配不重叠的本地端口范围、只读验证签出与 `refs/cns-backups/*` 安全快照，按验证回执排序并通过原子 CAS 合并落盘；同时提供离线 `cns merge-audit`、轻量 `Apache-2.0` Herdr 插件与隐私过滤的 `herdr-dagr` JSON 导出（[工作树竞赛与 Herdr 手册](../../docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md) · [`CHANGELOG.md#290--2026-12-25`](../../CHANGELOG.md#290--2026-12-25)）。
 - **500ms 内渐进式仪表盘、竞赛视图与赫布画布优化：** 在线 `cns ui` 采用轻量应用壳与不可变静态资源缓存、精简概览首屏载荷、带标签页骨架屏的后台加载、更快的 FinOps 归因、14 语言**工作树竞赛与端口**面板、系统/深色/浅色模式下的 `light-dark()` 色彩解析、宏观控制与可弹出**图例**（[仪表盘导览](../../docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#290--2026-12-25`](../../CHANGELOG.md#290--2026-12-25)）。
 
 - **高速 HiDPI Canvas 赫布记忆图与 `DOC-05` 静默化（`v2.8.1`）：** **图表 → 赫布记忆图**升级为流畅的 HiDPI 2D Canvas，提供三套透镜、连线上限、5 关系筛选、史诗宏观视图、3 大洞察面板以及历史已完成史诗的静默 `INFO` 提示（[仪表盘导览](../../docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#281--2026-12-25`](../../CHANGELOG.md#281--2026-12-25)）。
@@ -247,7 +249,7 @@ cns upstream status
 
 SwarmCNS 诞生于跨 Cursor、Claude Code、Codex 和 Antigravity 编写约 **1500 万行智能体代码**的实战之中——随后使用 SwarmCNS 自身来协调针对其代码库的多 IDE 超级蜂群。该项目由 **Nova Spivack** 创建并维护，由以下工具协同构建：
 
-1. **Antigravity** — 贯穿 SwarmCNS `v0.1` 至 `v2.9.0` 的主要构建者与多智能体超级蜂群编排器，主导了 Git 原生核心 CLI、MCP 服务器、本地仪表盘、可选模块与形式化验证套件。
+1. **Antigravity** — 贯穿 SwarmCNS `v0.1` 至 `v2.9.1` 的主要构建者与多智能体超级蜂群编排器，主导了 Git 原生核心 CLI、MCP 服务器、本地仪表盘、可选模块与形式化验证套件。
 2. **Claude Code** — 跨 IDE 协同开发、可选 Theory & Reasoning 模块贡献与多会话测试。
 3. **Codex** — 跨 IDE 协同测试、CLI 打磨与代码审查。
 4. **Grok Build（原 Cursor）** — 跨 IDE 协同测试、工作区集成与界面迭代。

@@ -159,10 +159,12 @@ Or paste the **[Get Started Prompt](instructions/GET_STARTED_PROMPT.md)** into a
 
 ---
 
-## What's New in `v2.9.0`
+## What's New in `v2.9.1`
 
-- **Worktree Race Mode, Merge Audit & Herdr Ecosystem Pack:** Race multiple isolated candidate worktrees from one immutable fork commit with disjoint localhost port ranges, read-only verifier checkouts, automatic `refs/cns-backups/*` safety snapshots, receipt-ranked comparisons, and atomic compare-and-swap merging — alongside offline `cns merge-audit`, a thin `Apache-2.0` Herdr plugin, and privacy-filtered `herdr-dagr` JSON exports ([Worktree Race & Herdr Handbook](docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md) · [`CHANGELOG.md#290--2026-12-25`](CHANGELOG.md#290--2026-12-25)).
-- **Sub-500ms Progressive Dashboard, Viewer-Isolated Races UI & Hebbian Canvas Polish:** Live `cns ui` now loads an instant App Shell with immutable asset caching, a compact Overview bootstrap payload, background hydration with per-tab loading skeletons, faster indexed FinOps attribution, a 14-locale **Worktree Races & Ports** section, resolved `light-dark()` Hebbian Canvas colors across System/Dark/Light modes, Macro highway controls, and a pop-open **Key / Legend** popover ([Dashboard Tour](docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#290--2026-12-25`](CHANGELOG.md#290--2026-12-25)).
+- **Cleaner `DOC-12` Backlog Reconciliation & Valid `--moved-to` Fix Hints (`v2.9.1`):** Eliminates false-positive `DOC-12` shipped-backlog overlap warnings from ubiquitous repo tags, boilerplate QA/migration words, and partial-deferred citations (e.g., *"remains deferred in ..."* / alignment-only references), and ensures every `DOC-12` fix hint outputs valid `--moved-to <EPIC_ID>/<CARD_ID>` syntax ([`CHANGELOG.md#291--2026-12-26`](CHANGELOG.md#291--2026-12-26)).
+
+- **Worktree Race Mode, Merge Audit & Herdr Ecosystem Pack (`v2.9.0`):** Race multiple isolated candidate worktrees from one immutable fork commit with disjoint localhost port ranges, read-only verifier checkouts, automatic `refs/cns-backups/*` safety snapshots, receipt-ranked comparisons, and atomic compare-and-swap merging — alongside offline `cns merge-audit`, a thin `Apache-2.0` Herdr plugin (`herdr-core` `hc`, `herdr-app` & Herdr TUI), and privacy-filtered `herdr-dagr` JSON exports ([Worktree Race & Herdr Handbook](docs/handbooks/WORKTREE_RACE_AND_HERDR_HANDBOOK.md) · [`CHANGELOG.md#290--2026-12-25`](CHANGELOG.md#290--2026-12-25)).
+- **Sub-500ms Progressive Dashboard, Viewer-Isolated Races UI & Hebbian Canvas Polish (`v2.9.0`):** Live `cns ui` now loads an instant App Shell with immutable asset caching, a compact Overview bootstrap payload, background hydration with per-tab loading skeletons, faster indexed FinOps attribution, a 14-locale **Worktree Races & Ports** section, resolved `light-dark()` Hebbian Canvas colors across System/Dark/Light modes, Macro highway controls, and a pop-open **Key / Legend** popover ([Dashboard Tour](docs/DASHBOARD_TOUR.md) · [`CHANGELOG.md#290--2026-12-25`](CHANGELOG.md#290--2026-12-25)).
 
 - **Fast HiDPI Canvas Hebbian Memory Graph & `DOC-05` Legacy Polish (`v2.8.1`):** **Graphs → Hebbian Memory** moved to a smooth HiDPI 2D Canvas with distinct lenses, adjustable edge limits, relation filter pills, Epic Macro View, 3 Operator Insights panels, and quiet `INFO` notices for completed pre-ledger epics ([Dashboard Tour](docs/DASHBOARD_TOUR.md#graphs--hebbian-memory-graph-live-edge-strength-heat) · [`CHANGELOG.md#281--2026-12-25`](CHANGELOG.md#281--2026-12-25)).
 
@@ -245,7 +247,7 @@ See every subcommand, Metaswarm board operation, sandbox check, and MCP server f
 
 SwarmCNS grew out of writing roughly **15 million lines of agentic code** across Cursor, Claude Code, Codex, and Antigravity — then using SwarmCNS itself to coordinate multi-IDE Metaswarms on its own codebase. Created and maintained by **Nova Spivack**, SwarmCNS has been built collaboratively across:
 
-1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.9.0`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
+1. **Antigravity** — Primary builder and multi-agent Metaswarm orchestrator across SwarmCNS `v0.1` through `v2.9.1`, driving the core Git-native CLI, MCP server, local Dashboard, optional modules, and formal verification suite.
 2. **Claude Code** — Cross-IDE co-development, optional Theory & Reasoning module contributions, and multi-session testing.
 3. **Codex** — Cross-IDE coordination testing, CLI refinement, and code reviews.
 4. **Grok Build (formerly Cursor)** — Cross-IDE coordination testing, workspace integration, and UI iteration.
