@@ -1,6 +1,6 @@
 # v2.9.0: Best-of-N Worktree Race Mode, Merge Safety, Port Isolation & Herdr Ecosystem Pack: live state
 
-Last checkpoint: **2026-12-25 23:29 ET** (`_cns/` created). `epic.py checkpoint` rewrites this stamp with the current ET time after render and `validate --strict` succeed; history is in `LOG/`.
+Last checkpoint: **2026-12-26 07:17 ET** (`_cns/` created). `epic.py checkpoint` rewrites this stamp with the current ET time after render and `validate --strict` succeed; history is in `LOG/`.
 
 ## Read in this order
 

@@ -1,7 +1,7 @@
 ---
 id: EPIC_064_WTR
 title: "v2.9.0: Best-of-N Worktree Race Mode, Merge Safety, Port Isolation & Herdr Ecosystem Pack"
-status: active
+status: complete
 scope: "Add best-of-N competing worktree races with SHA-256 verified compare/CAS land, deterministic per-slot localhost port ranges, outside-conflict merge-resolution audits, OS read-only verifier worktrees & discard backup refs, a thin Apache-2.0 Herdr plugin + herdr-dagr JSON export adapter, and v2.9.0 release verification."
 supersedes: []
 superseded_by: []
