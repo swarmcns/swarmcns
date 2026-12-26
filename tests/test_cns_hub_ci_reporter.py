@@ -931,3 +931,55 @@ def test_pagination_truncation_and_tree_blob_size_enforcement(monkeypatch: pytes
         tree_modes={},
     )
     assert (ok_rm, reason_rm) == (True, "ok")
+
+
+def test_project_eval_payload_preserves_lean_and_empirical_audits() -> None:
+    rep = _load_reporter()
+    locked_sha = "a" * 64
+    lean_proj = rep.project_eval_payload_v1(
+        {
+            "verification_oracle": "lean4_kernel",
+            "metric_name": "theorems_verified",
+            "metric_value": 1,
+            "metric_direction": "pass_fail",
+            "passed": True,
+            "lean_audit": {
+                "verify_harness_defeq_ok": True,
+                "lean4checker_ok": True,
+                "metaprog_clean": True,
+                "non_vacuity_linked": True,
+                "standard_axioms_only": True,
+                "locked_statement_sha256": locked_sha,
+                "axioms": ["propext", "Classical.choice", "Quot.sound"],
+            },
+        }
+    )
+    assert lean_proj["lean_audit"]["locked_statement_sha256"] == locked_sha
+    assert lean_proj["lean_audit"]["axioms"] == ["propext", "Classical.choice", "Quot.sound"]
+
+    emp_proj = rep.project_eval_payload_v1(
+        {
+            "verification_oracle": "empirical_repro",
+            "metric_name": "accuracy",
+            "metric_value": 0.91,
+            "metric_direction": "maximize",
+            "passed": True,
+            "empirical_audit": {
+                "blind_reseed_count": 3,
+                "reseed_digests": [
+                    {"idx": 0, "digest": "b" * 64},
+                    {"idx": 1, "digest": "c" * 64},
+                    {"idx": 2, "digest": "d" * 64},
+                ],
+                "lcb_score": 0.898,
+                "compute_profile": "cpu_standard",
+                "label_shuffle_canary_passed": True,
+                "panel_blinded": True,
+                "skeptic_families": ["claude", "gpt"],
+                "writer_model_family": "gemini",
+            },
+        }
+    )
+    assert emp_proj["empirical_audit"]["blind_reseed_count"] == 3
+    assert len(emp_proj["empirical_audit"]["reseed_digests"]) == 3
+    assert emp_proj["empirical_audit"]["skeptic_families"] == ["claude", "gpt"]

@@ -675,9 +675,55 @@ def project_eval_payload_v1(raw_eval: Mapping[str, Any] | None) -> dict[str, Any
 
     lean_raw = raw_eval.get("lean_audit")
     if isinstance(lean_raw, Mapping):
-        out["lean_audit"] = {flag: bool(lean_raw.get(flag)) for flag in VALID_LEAN_AUDIT_FLAGS}
+        lean_out: dict[str, Any] = {flag: bool(lean_raw.get(flag)) for flag in VALID_LEAN_AUDIT_FLAGS}
+        locked_sha = strip_bidi_and_control(str(lean_raw.get("locked_statement_sha256") or "")).lower()
+        if locked_sha and _HEX64_RE.fullmatch(locked_sha):
+            lean_out["locked_statement_sha256"] = locked_sha
+        raw_axioms = lean_raw.get("axioms")
+        if isinstance(raw_axioms, list):
+            lean_out["axioms"] = [
+                strip_bidi_and_control(str(a))[:128]
+                for a in raw_axioms[:64]
+                if isinstance(a, str) and strip_bidi_and_control(a)
+            ]
+        out["lean_audit"] = lean_out
     elif oracle == "lean4_kernel":
         out["lean_audit"] = {flag: False for flag in VALID_LEAN_AUDIT_FLAGS}
+
+    for audit_key in ("empirical_audit", "oracle_audit"):
+        raw_audit = raw_eval.get(audit_key)
+        if not isinstance(raw_audit, Mapping):
+            continue
+        proj: dict[str, Any] = {}
+        for k, v in list(raw_audit.items())[:32]:
+            key = strip_bidi_and_control(str(k))[:64]
+            if not key:
+                continue
+            if isinstance(v, (bool, int, float)):
+                proj[key] = v
+            elif isinstance(v, str):
+                proj[key] = strip_bidi_and_control(v)[:256]
+            elif isinstance(v, list):
+                bounded_list: list[Any] = []
+                for item in v[:32]:
+                    if isinstance(item, str):
+                        bounded_list.append(strip_bidi_and_control(item)[:128])
+                    elif isinstance(item, (bool, int, float)):
+                        bounded_list.append(item)
+                    elif isinstance(item, Mapping):
+                        sub_item: dict[str, Any] = {}
+                        for sk, sv in list(item.items())[:8]:
+                            skey = strip_bidi_and_control(str(sk))[:48]
+                            if not skey:
+                                continue
+                            if isinstance(sv, (bool, int, float)):
+                                sub_item[skey] = sv
+                            elif isinstance(sv, str):
+                                sub_item[skey] = strip_bidi_and_control(sv)[:128]
+                        bounded_list.append(sub_item)
+                proj[key] = bounded_list
+        if proj and len(json.dumps(proj, separators=(",", ":"))) <= 8192:
+            out[audit_key] = proj
 
     tel_trust = strip_bidi_and_control(str(raw_eval.get("telemetry_trust") or "none"))
     out["telemetry_trust"] = tel_trust if tel_trust in VALID_TELEMETRY_TRUST else "none"
