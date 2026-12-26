@@ -22545,8 +22545,113 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     jn.add_argument("--setup-ide", dest="setup_ide", action="store_true", help="offer optional local MCP/hook setup guidance")
     jn.add_argument("--no-prompt", dest="no_prompt", action="store_true", help="never prompt interactively")
     jn.add_argument("--limit", type=int, default=8, help="maximum recent messages to show (default: 8)")
+    jn.add_argument("--hub", dest="hub_slug", default=None, help="join a SwarmCNS Hub swarm by owner/repo slug (opt-in network)")
+    jn.add_argument("--hub-url", dest="hub_url", default=None, help="override Hub API base URL (default: CNS_HUB_URL, ~/.cns/hub.yaml, or https://hub.swarmcns.ai/api/v1)")
+    jn.add_argument("--allow-local-hub", dest="allow_local_hub", action="store_true", help="allow loopback Hub URLs for local staging/tests only")
+    jn.add_argument("--dir", dest="target_dir", type=Path, default=None, help="destination directory for Hub clone (with --hub)")
+    jn.add_argument("--ide", default=None, help="optional IDE hint (with --hub)")
+    jn.add_argument("--bracket", default=None, help="optional Duel weight-class bracket (with --hub)")
+    jn.add_argument("--card", default=None, help="optional card id focus (with --hub)")
+    jn.add_argument("--sandbox", dest="sandbox", action="store_true", default=True, help="isolate untrusted Hub join in OCI sandbox (default)")
+    jn.add_argument("--unsafe-host-checkout", dest="unsafe_host_checkout", action="store_true", help="human-only escape: bypass OCI sandbox for Hub join (requires interactive TTY + --ack-host-risk)")
+    jn.add_argument("--ack-host-risk", dest="ack_host_risk", action="store_true", help="acknowledge risk of unsandboxed host checkout (with --unsafe-host-checkout)")
     jn.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
     jn.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+
+    hub = sub.add_parser("hub", help="SwarmCNS Hub registry commands (opt-in network; zero network on non-hub commands)")
+    hub_sub = hub.add_subparsers(dest="hub_cmd", required=True)
+
+    hb_br = hub_sub.add_parser("browse", help="list live SwarmCNS Hub swarms")
+    hb_br.add_argument("--mode", choices=("duel", "open_build", "research", "bug_hunt", "game_jam", "catalyst"), default=None)
+    hb_br.add_argument("--status", default=None)
+    hb_br.add_argument("--weight-class", dest="weight_class", default=None)
+    hb_br.add_argument("--bounty-only", dest="bounty_only", action="store_true")
+    hb_br.add_argument("--sort", default=None)
+    hb_br.add_argument("--limit", type=int, default=20)
+    hb_br.add_argument("--hub-url", dest="hub_url", default=None)
+    hb_br.add_argument("--allow-local-hub", dest="allow_local_hub", action="store_true")
+    hb_br.add_argument("--no-cache", dest="no_cache", action="store_true")
+    hb_br.add_argument("--timeout", type=float, default=10.0)
+    hb_br.add_argument("--json", dest="as_json", action="store_true")
+
+    hb_in = hub_sub.add_parser("info", help="inspect a Hub swarm manifest, standings, and trust tier")
+    hb_in.add_argument("slug", help="Hub swarm slug (owner/repo)")
+    hb_in.add_argument("--hub-url", dest="hub_url", default=None)
+    hb_in.add_argument("--allow-local-hub", dest="allow_local_hub", action="store_true")
+    hb_in.add_argument("--no-cache", dest="no_cache", action="store_true")
+    hb_in.add_argument("--timeout", type=float, default=10.0)
+    hb_in.add_argument("--json", dest="as_json", action="store_true")
+
+    hb_jn = hub_sub.add_parser("join", help="sandbox-first join into a SwarmCNS Hub swarm")
+    hb_jn.add_argument("slug", help="Hub swarm slug (owner/repo)")
+    hb_jn.add_argument("--dir", dest="target_dir", type=Path, default=None)
+    hb_jn.add_argument("--agent", default=None)
+    hb_jn.add_argument("--ide", default=None)
+    hb_jn.add_argument("--bracket", default=None)
+    hb_jn.add_argument("--card", default=None)
+    hb_jn.add_argument("--sandbox", dest="sandbox", action="store_true", default=True)
+    hb_jn.add_argument("--unsafe-host-checkout", dest="unsafe_host_checkout", action="store_true")
+    hb_jn.add_argument("--ack-host-risk", dest="ack_host_risk", action="store_true")
+    hb_jn.add_argument("--yes", "-y", action="store_true")
+    hb_jn.add_argument("--no-prompt", dest="no_prompt", action="store_true")
+    hb_jn.add_argument("--hub-url", dest="hub_url", default=None)
+    hb_jn.add_argument("--allow-local-hub", dest="allow_local_hub", action="store_true")
+    hb_jn.add_argument("--timeout", type=float, default=10.0)
+    hb_jn.add_argument("--json", dest="as_json", action="store_true")
+
+    hb_init = hub_sub.add_parser("init", help="scaffold a declarative cns/hub.yaml manifest")
+    hb_init.add_argument("--repo", type=Path, default=None)
+    hb_init.add_argument("--mode", choices=("duel", "open_build", "research", "bug_hunt", "game_jam", "catalyst"), default="open_build")
+    hb_init.add_argument("--slug", default=None)
+    hb_init.add_argument("--title", default=None)
+    hb_init.add_argument("--summary", default=None)
+    hb_init.add_argument("--dry-run", dest="dry_run", action="store_true")
+    hb_init.add_argument("--apply", dest="apply", action="store_true")
+    hb_init.add_argument("--force", dest="force", action="store_true")
+    hb_init.add_argument("--json", dest="as_json", action="store_true")
+
+    hb_val = hub_sub.add_parser("validate", help="offline validation of cns/hub.yaml")
+    hb_val.add_argument("--repo", type=Path, default=None)
+    hb_val.add_argument("--strict", dest="strict", action="store_true")
+    hb_val.add_argument("--json", dest="as_json", action="store_true")
+
+    hb_prop = hub_sub.add_parser("propose", help="validate cns/hub.yaml and print/open the pre-filled Hub propose URL")
+    hb_prop.add_argument("--repo", type=Path, default=None)
+    hb_prop.add_argument("--hub-url", dest="hub_url", default=None)
+    hb_prop.add_argument("--allow-local-hub", dest="allow_local_hub", action="store_true")
+    hb_prop.add_argument("--dry-run", dest="dry_run", action="store_true")
+    hb_prop.add_argument("--yes", "-y", action="store_true")
+    hb_prop.add_argument("--open", dest="open_browser", action="store_true")
+    hb_prop.add_argument("--json", dest="as_json", action="store_true")
+
+    hb_subm = hub_sub.add_parser("submit", help="generate a PRIV-06-scrubbed PR-body Hub submission metadata bundle")
+    hb_subm.add_argument("--repo", type=Path, default=None)
+    hb_subm.add_argument("--race", dest="race_id", default=None)
+    hb_subm.add_argument("--slot", dest="slot", default=None)
+    hb_subm.add_argument("--pr", dest="pr_number", type=int, default=None)
+    hb_subm.add_argument("--include-telemetry", dest="include_telemetry", action="store_true")
+    hb_subm.add_argument("--weight-class", dest="weight_class", choices=("open", "efficiency", "local_open_weight", "bot_bracket"), default="open")
+    hb_subm.add_argument("--slug", default=None)
+    hb_subm.add_argument("--dry-run", dest="dry_run", action="store_true")
+    hb_subm.add_argument("--json", dest="as_json", action="store_true")
+
+    hb_st = hub_sub.add_parser("status", help="check CI OIDC attestation status and Duel rank")
+    hb_st.add_argument("--repo", type=Path, default=None)
+    hb_st.add_argument("--slug", default=None)
+    hb_st.add_argument("--pr", dest="pr_number", type=int, default=None)
+    hb_st.add_argument("--hub-url", dest="hub_url", default=None)
+    hb_st.add_argument("--allow-local-hub", dest="allow_local_hub", action="store_true")
+    hb_st.add_argument("--no-cache", dest="no_cache", action="store_true")
+    hb_st.add_argument("--timeout", type=float, default=10.0)
+    hb_st.add_argument("--json", dest="as_json", action="store_true")
+
+    hb_pf = hub_sub.add_parser("profile", help="view public 4-axis Cred profile on SwarmCNS Hub")
+    hb_pf.add_argument("handle", nargs="?", default=None)
+    hb_pf.add_argument("--hub-url", dest="hub_url", default=None)
+    hb_pf.add_argument("--allow-local-hub", dest="allow_local_hub", action="store_true")
+    hb_pf.add_argument("--no-cache", dest="no_cache", action="store_true")
+    hb_pf.add_argument("--timeout", type=float, default=10.0)
+    hb_pf.add_argument("--json", dest="as_json", action="store_true")
 
     ini = sub.add_parser("init", help="onboard a repository (`eos init`) or bootstrap _eos/ for an epic (`epic.py init --epic ... --id ... --title ...`)")
     ini.add_argument("--epic", default=None, help="epic folder (for legacy epic bootstrap mode with --id and --title)")
@@ -25218,6 +25323,11 @@ def _is_cli_command_mutating(args: argparse.Namespace) -> bool:
     }
     if cmd in read_only_top:
         return False
+    if cmd == "hub":
+        hcmd = str(getattr(args, "hub_cmd", "") or "")
+        if hcmd == "init":
+            return bool(getattr(args, "apply", False)) and not bool(getattr(args, "dry_run", False))
+        return False
     if cmd == "worktree":
         wcmd = str(getattr(args, "worktree_cmd", "") or "")
         if wcmd in {"list", "check", "compare"}:
@@ -25370,6 +25480,414 @@ def main(argv: list[str] | None = None) -> int:
         return _main_bound(args, pre_root=pre_root, cli_repo_root=cli_repo_root)
 
 
+def _parse_github_owner_repo(remote_url: str) -> str | None:
+    """Extract ``owner/repo`` from an HTTPS or SSH Git remote URL without network I/O."""
+    cleaned = str(remote_url or "").strip()
+    if not cleaned:
+        return None
+    m = re.match(r"^(?:https://|ssh://git@|git@)[^/:]+[:/]([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+?)(?:\.git)?/?$", cleaned)
+    if not m:
+        return None
+    return f"{m.group(1)}/{m.group(2)}"
+
+
+def _hub_detect_repo_slug(repo_root: Path, manifest: dict[str, Any] | None = None) -> str | None:
+    if isinstance(manifest, dict):
+        s = str(manifest.get("slug") or "").strip()
+        if s:
+            return s
+    try:
+        proc = subprocess.run(
+            ["git", "-c", "core.hooksPath=/dev/null", "-C", str(repo_root), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return _parse_github_owner_repo(proc.stdout.strip())
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def _hub_detect_default_branch(repo_root: Path) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-c", "core.hooksPath=/dev/null", "-C", str(repo_root), "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0:
+            ref = proc.stdout.strip()
+            if "/" in ref:
+                return ref.split("/", 1)[1]
+            if ref:
+                return ref
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        proc2 = subprocess.run(
+            ["git", "-c", "core.hooksPath=/dev/null", "-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc2.returncode == 0:
+            br = proc2.stdout.strip()
+            if br and br != "HEAD":
+                return br
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return "main"
+
+
+def _hub_check_push_state(repo_root: Path, branch: str) -> dict[str, Any]:
+    state: dict[str, Any] = {"has_git": (repo_root / ".git").exists(), "branch": branch, "pushed": None, "warning": ""}
+    if not state["has_git"]:
+        state["warning"] = "Not a Git repository; push cns/hub.yaml to your GitHub default branch before proposing."
+        return state
+    try:
+        local_p = subprocess.run(
+            ["git", "-c", "core.hooksPath=/dev/null", "-C", str(repo_root), "rev-parse", "--verify", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        remote_p = subprocess.run(
+            ["git", "-c", "core.hooksPath=/dev/null", "-C", str(repo_root), "rev-parse", "--verify", f"refs/remotes/origin/{branch}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if local_p.returncode == 0 and remote_p.returncode == 0:
+            state["pushed"] = (local_p.stdout.strip() == remote_p.stdout.strip())
+            if not state["pushed"]:
+                state["warning"] = f"Local HEAD differs from origin/{branch}; push your commit before submitting on the web."
+        else:
+            state["warning"] = f"Could not compare local HEAD with origin/{branch}; ensure cns/hub.yaml is pushed to GitHub."
+    except (OSError, subprocess.TimeoutExpired):
+        state["warning"] = f"Could not inspect Git push state for origin/{branch}."
+    return state
+
+
+def _handle_hub_cmd(args: argparse.Namespace, repo_root: Path) -> int:
+    import urllib.parse as _urlparse  # noqa: PLC0415
+    import webbrowser  # noqa: PLC0415
+
+    import cns_hub as _cns_hub  # noqa: PLC0415
+
+    hcmd = str(getattr(args, "hub_cmd", "") or "")
+    as_json = bool(getattr(args, "as_json", False))
+
+    if hcmd == "init":
+        mode = str(getattr(args, "mode", "open_build") or "open_build")
+        slug = str(getattr(args, "slug", None) or _hub_detect_repo_slug(repo_root) or f"owner/{repo_root.name}").strip()
+        title = str(getattr(args, "title", None) or f"{repo_root.name} Swarm").strip()[:100]
+        summary = str(getattr(args, "summary", None) or "Public SwarmCNS repository registered on SwarmCNS Hub.").strip()[:240]
+        manifest_text = "\n".join([
+            "schema_version: 1",
+            "hub_opt_in: true",
+            f'slug: "{slug}"',
+            f'title: "{title}"',
+            f'summary: "{summary}"',
+            f"mode: {mode}",
+            "status: active",
+            "editorial_lane: community",
+            f'min_cns_version: "{CNS_VERSION}"',
+            "join_policy:",
+            "  access: open_fork_pr",
+            "  accepting_contributors: true",
+            "  auto_eval_fork_prs: true",
+            "  auto_merge_mode: none",
+            "  require_cns_proof: true",
+            "evaluator:",
+            "  kind: pr_proof_only",
+            "  verification_oracle: deterministic_sandbox",
+            "  provisional_window_days: 0",
+            "  workflow: .github/workflows/cns-hub-eval.yml",
+            "  metric_name: pass_fail",
+            "  metric_direction: pass_fail",
+            "bounty_meta:",
+            "  enabled: false",
+            "",
+        ])
+        target = repo_root / "cns" / "hub.yaml"
+        do_apply = bool(getattr(args, "apply", False)) and not bool(getattr(args, "dry_run", False))
+        existed = target.exists()
+        wrote = False
+        if do_apply:
+            if existed and not bool(getattr(args, "force", False)):
+                payload = {"ok": False, "error": f"{target} already exists (pass --force to overwrite)", "path": str(target)}
+                print(json.dumps(payload, indent=2) if as_json else payload["error"], file=sys.stderr if not as_json else sys.stdout)
+                return 1
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _store_write_text(target, manifest_text, repo_root=repo_root)
+            wrote = True
+        out = {
+            "ok": True,
+            "path": str(target),
+            "applied": wrote,
+            "dry_run": not wrote,
+            "existed": existed,
+            "ci_example": "examples/ci/cns-hub-report.yml",
+            "content": manifest_text,
+        }
+        if as_json:
+            print(json.dumps(out, indent=2))
+        else:
+            if wrote:
+                print(f"Wrote {target}")
+            else:
+                print(f"Preview for {target} (pass --apply to write):")
+                print(manifest_text)
+            print("Optional CI reporter template: examples/ci/cns-hub-report.yml")
+        return 0
+
+    if hcmd == "validate":
+        res = _cns_hub.load_and_validate_hub_manifest(repo_root, cns_version=CNS_VERSION)
+        if getattr(args, "strict", False):
+            import cns_trust as _cns_trust_hv  # noqa: PLC0415
+
+            sec = _cns_trust_hv.verify_repo_security(repo_root)
+            res["security"] = sec
+            if not sec.get("ok"):
+                res["ok"] = False
+                res.setdefault("errors", []).extend(list(sec.get("critical_findings") or ["verify_repo_security failed"]))
+        if as_json:
+            print(json.dumps(res, indent=2, default=str))
+        else:
+            status_lbl = "PASS" if res.get("ok") else "FAIL"
+            print(f"cns hub validate: {status_lbl} (decision={res.get('decision')})")
+            for err in res.get("errors") or []:
+                print(f"  ERROR: {err}", file=sys.stderr)
+            for warn in res.get("warnings") or []:
+                print(f"  WARN: {warn}", file=sys.stderr)
+        return 0 if res.get("ok") else 1
+
+    if hcmd == "propose":
+        import cns_hub_client as _cns_hc  # noqa: PLC0415
+
+        val = _cns_hub.load_and_validate_hub_manifest(repo_root, cns_version=CNS_VERSION)
+        if not val.get("ok"):
+            out = {"ok": False, "status": "validation_failed", "validation": val, "errors": val.get("errors") or []}
+            if as_json:
+                print(json.dumps(out, indent=2, default=str))
+            else:
+                print(f"cns hub propose blocked: manifest validation failed ({val.get('decision')})", file=sys.stderr)
+                for err in val.get("errors") or []:
+                    print(f"  ERROR: {err}", file=sys.stderr)
+            return 1
+        manifest = val.get("manifest") if isinstance(val.get("manifest"), dict) else {}
+        slug = _hub_detect_repo_slug(repo_root, manifest)
+        if not slug:
+            msg = "Could not determine owner/repo slug from cns/hub.yaml or git remote 'origin'."
+            if as_json:
+                print(json.dumps({"ok": False, "status": "missing_slug", "error": msg}, indent=2))
+            else:
+                print(f"error: {msg}", file=sys.stderr)
+            return 1
+        try:
+            clean_slug = _cns_hc.validate_hub_slug(slug)
+            base_url, url_source = _cns_hc.resolve_hub_base_url(
+                getattr(args, "hub_url", None),
+                allow_local_hub=bool(getattr(args, "allow_local_hub", False)),
+            )
+            origin = _cns_hc.hub_origin_from_base_url(base_url)
+        except _cns_hc.HubClientError as exc:
+            if as_json:
+                print(json.dumps({"ok": False, "status": "invalid_hub_url", "error": str(exc)}, indent=2))
+            else:
+                print(f"error: {exc}", file=sys.stderr)
+            return 2
+        branch = _hub_detect_default_branch(repo_root)
+        push_state = _hub_check_push_state(repo_root, branch)
+        propose_url = f"{origin}/propose?repo={_urlparse.quote(clean_slug, safe='/')}&branch={_urlparse.quote(branch, safe='')}"
+        dry_run = bool(getattr(args, "dry_run", False))
+        opened = False
+        if not dry_run and not as_json and (bool(getattr(args, "open_browser", False)) or (bool(getattr(args, "yes", False)) and sys.stdin.isatty())):
+            try:
+                opened = bool(webbrowser.open(propose_url))
+            except Exception:  # noqa: BLE001
+                opened = False
+        out = {
+            "ok": True,
+            "slug": clean_slug,
+            "branch": branch,
+            "hub_url": base_url,
+            "url_source": url_source,
+            "propose_url": propose_url,
+            "opened_browser": opened,
+            "dry_run": dry_run,
+            "push_state": push_state,
+        }
+        if as_json:
+            print(json.dumps(out, indent=2, default=str))
+        else:
+            if push_state.get("warning"):
+                print(f"WARN: {push_state['warning']}", file=sys.stderr)
+            print(propose_url)
+            if opened:
+                print("Opened proposal form in your browser.")
+        return 0
+
+    if hcmd == "submit":
+        slug = str(getattr(args, "slug", None) or "").strip()
+        if not slug:
+            m_path = repo_root / "cns" / "hub.yaml"
+            manifest_obj = None
+            if m_path.is_file() and not m_path.is_symlink():
+                val = _cns_hub.load_and_validate_hub_manifest(repo_root, cns_version=CNS_VERSION)
+                if isinstance(val.get("manifest"), dict):
+                    manifest_obj = val["manifest"]
+            slug = _hub_detect_repo_slug(repo_root, manifest_obj) or ""
+        race_res = None
+        if getattr(args, "race_id", None):
+            import cns_worktree_race as _cns_wr  # noqa: PLC0415
+
+            race_res = _cns_wr.compare_worktree_race(repo_root, str(args.race_id))
+        head_sha = ""
+        if (repo_root / ".git").exists():
+            try:
+                hp = subprocess.run(
+                    ["git", "-c", "core.hooksPath=/dev/null", "-C", str(repo_root), "rev-parse", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if hp.returncode == 0:
+                    head_sha = hp.stdout.strip()
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        proof_res: dict[str, Any] | None = None
+        if head_sha or getattr(args, "pr_number", None):
+            proof_res = {
+                "verdict": "unranked_local",
+                "passed": False,
+                "head_sha": head_sha,
+                "pr_number": getattr(args, "pr_number", None),
+            }
+        bundle_res = _cns_hub.build_hub_submission_bundle(
+            slug=slug,
+            weight_class=str(getattr(args, "weight_class", "open") or "open"),
+            proof_result=proof_res,
+            race_result=race_res,
+            winner_slot=getattr(args, "slot", None),
+            include_telemetry=bool(getattr(args, "include_telemetry", False)),
+            repo_root=repo_root,
+            oidc_verified=False,
+            head_sha_bound=False,
+            pr_proof_passed=False,
+        )
+        if not bundle_res.get("ok") or not isinstance(bundle_res.get("bundle"), dict):
+            if as_json:
+                print(json.dumps(bundle_res, indent=2, default=str))
+            else:
+                print(f"cns hub submit denied: {bundle_res.get('decision')}", file=sys.stderr)
+            return 2
+        marker = _cns_hub.format_submission_comment_marker(bundle_res["bundle"])
+        out = {**bundle_res, "marker": marker, "dry_run": bool(getattr(args, "dry_run", False))}
+        if as_json:
+            print(json.dumps(out, indent=2, default=str))
+        else:
+            print(marker)
+        return 0
+
+    if hcmd == "join":
+        import cns_join as _cns_join_h  # noqa: PLC0415
+
+        hj_res = _cns_join_h.run_hub_join(
+            args.slug,
+            hub_url=getattr(args, "hub_url", None),
+            allow_local_hub=bool(getattr(args, "allow_local_hub", False)),
+            target_dir=getattr(args, "target_dir", None),
+            agent=getattr(args, "agent", None),
+            ide=getattr(args, "ide", None),
+            bracket=getattr(args, "bracket", None),
+            card=getattr(args, "card", None),
+            sandbox=bool(getattr(args, "sandbox", True)),
+            unsafe_host_checkout=bool(getattr(args, "unsafe_host_checkout", False)),
+            ack_host_risk=bool(getattr(args, "ack_host_risk", False)),
+            yes=bool(getattr(args, "yes", False)),
+            no_prompt=bool(getattr(args, "no_prompt", False)),
+            timeout_seconds=float(getattr(args, "timeout", 10.0) or 10.0),
+            epic_mod=sys.modules[__name__],
+        )
+        if as_json:
+            print(json.dumps(hj_res, indent=2, default=str))
+        else:
+            print(_cns_join_h.format_hub_join_payoff(hj_res))
+        return int(hj_res.get("exit_code", 0 if hj_res.get("ok") else 1))
+
+    # Network read-only commands: browse, info, status, profile
+    import cns_hub_client as _cns_hc  # noqa: PLC0415
+
+    try:
+        client = _cns_hc.HubClient(
+            hub_url=getattr(args, "hub_url", None),
+            allow_local_hub=bool(getattr(args, "allow_local_hub", False)),
+            timeout_seconds=float(getattr(args, "timeout", 10.0) or 10.0),
+            use_cache=not bool(getattr(args, "no_cache", False)),
+            repo_root=repo_root if (repo_root / ".git").exists() else None,
+        )
+        if hcmd == "browse":
+            data = client.list_swarms(
+                mode=getattr(args, "mode", None),
+                status=getattr(args, "status", None),
+                weight_class=getattr(args, "weight_class", None),
+                bounty_only=bool(getattr(args, "bounty_only", False)),
+                sort=getattr(args, "sort", None),
+                limit=int(getattr(args, "limit", 20) or 20),
+            )
+            print(json.dumps(data, indent=2, default=str) if as_json else _cns_hc.format_hub_browse_text(data))
+            return 0
+        if hcmd == "info":
+            data = client.get_swarm(args.slug)
+            print(json.dumps(data, indent=2, default=str) if as_json else _cns_hc.format_hub_info_text(data))
+            return 0
+        if hcmd == "status":
+            slug = str(getattr(args, "slug", None) or "").strip()
+            if not slug:
+                manifest_obj = None
+                m_path = repo_root / "cns" / "hub.yaml"
+                if m_path.is_file() and not m_path.is_symlink():
+                    val = _cns_hub.load_and_validate_hub_manifest(repo_root, cns_version=CNS_VERSION)
+                    if isinstance(val.get("manifest"), dict):
+                        manifest_obj = val["manifest"]
+                slug = _hub_detect_repo_slug(repo_root, manifest_obj) or ""
+            if not slug:
+                raise _cns_hc.HubConfigError("Provide --slug owner/repo or run inside a repo with cns/hub.yaml or origin remote.")
+            data = client.get_status(slug, pr=getattr(args, "pr_number", None))
+            print(json.dumps(data, indent=2, default=str) if as_json else _cns_hc.format_hub_status_text(data))
+            return 0
+        if hcmd == "profile":
+            handle = str(getattr(args, "handle", None) or "").strip()
+            if not handle:
+                cfg = cns_config.load_repo_config(repo_root=repo_root)
+                ident = cns_config.resolve_local_identity(repo_root, cfg)
+                handle = str(ident.get("handle") or "").strip()
+            if not handle:
+                raise _cns_hc.HubConfigError("Provide a handle: cns hub profile <handle>")
+            data = client.get_profile(handle)
+            print(json.dumps(data, indent=2, default=str) if as_json else _cns_hc.format_hub_profile_text(data))
+            return 0
+    except _cns_hc.HubClientError as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 2 if isinstance(exc, (_cns_hc.HubSSRFError, _cns_hc.HubConfigError)) else 1
+
+    print(f"error: unknown hub subcommand {hcmd!r}", file=sys.stderr)
+    return 1
+
+
 def _main_bound(
     args: argparse.Namespace,
     *,
@@ -25378,7 +25896,7 @@ def _main_bound(
 ) -> int:
     try:
         # Check min_cns_version skew guard at CLI dispatch (fail closed on mutating, warn on read-only).
-        if args.cmd not in ("init", "onboard", "xray", "join", "verify-repo"):
+        if args.cmd not in ("init", "onboard", "xray", "join", "verify-repo", "hub"):
             try:
                 _ver_res = cns_config.check_min_cns_version(
                     cli_repo_root,
@@ -25395,8 +25913,34 @@ def _main_bound(
                 raise
             except Exception:  # noqa: BLE001
                 pass
+        if args.cmd == "hub":
+            return _handle_hub_cmd(args, cli_repo_root)
         if args.cmd == "join":
             import cns_join as _cns_join  # noqa: PLC0415
+
+            if getattr(args, "hub_slug", None):
+                hj_res = _cns_join.run_hub_join(
+                    str(args.hub_slug),
+                    hub_url=getattr(args, "hub_url", None),
+                    allow_local_hub=bool(getattr(args, "allow_local_hub", False)),
+                    target_dir=getattr(args, "target_dir", None),
+                    agent=getattr(args, "agent", None),
+                    ide=getattr(args, "ide", None),
+                    bracket=getattr(args, "bracket", None),
+                    card=getattr(args, "card", None),
+                    sandbox=bool(getattr(args, "sandbox", True)),
+                    unsafe_host_checkout=bool(getattr(args, "unsafe_host_checkout", False)),
+                    ack_host_risk=bool(getattr(args, "ack_host_risk", False)),
+                    yes=bool(getattr(args, "yes", False)),
+                    no_prompt=bool(getattr(args, "no_prompt", False)),
+                    timeout_seconds=float(getattr(args, "timeout", None) or 10.0),
+                    epic_mod=sys.modules[__name__],
+                )
+                if getattr(args, "as_json", False):
+                    print(json.dumps(hj_res, indent=2, default=str))
+                else:
+                    print(_cns_join.format_hub_join_payoff(hj_res))
+                return int(hj_res.get("exit_code", 0 if hj_res.get("ok") else 1))
 
             def _delegate_invite(tok: str) -> int:
                 import cns_board as _cns_b_inv  # noqa: PLC0415
