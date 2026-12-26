@@ -23984,7 +23984,22 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     chk_pr.add_argument("--allow-incomplete-scopes", dest="allow_incomplete_scopes", action="store_true", help="allow exit 0 when locked boundary closure is crossed (never overrides FAIL/ERROR)")
     chk_pr.add_argument("--include-locked-artifact-count", dest="include_locked_artifact_count", action="store_true", help="local admin/debug opt-in to emit locked_skipped_artifacts integer in Coverage")
     chk_pr.add_argument("--verify-remote-lease", dest="verify_remote_lease", action="store_true", help="verify active remote Git CAS lease fencing_token against card claim_intent_token")
+    chk_pr.add_argument("--audit-merges", dest="audit_merges", action="store_true", help="run outside_conflict merge-resolution audit across checked merge commits")
     chk_pr.add_argument("--json-out", dest="json_out", type=Path, default=None, help="write full JSON proof packet to path")
+
+    ma_p = sub.add_parser("merge-audit", help="audit merge commit(s) or range for edits outside automatic conflict regions")
+    ma_p.add_argument("target", nargs="?", default="HEAD", help="merge commit ref or git revision range (e.g. main~5..HEAD; default: HEAD)")
+    ma_p.add_argument("--strict", action="store_true", help="exit non-zero when outside-conflict edits are detected")
+    ma_p.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+    ma_p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+
+    exp_p = sub.add_parser("export", help="export SwarmCNS graph data for ecosystem tools")
+    exp_p.add_argument("--format", dest="export_format", choices=["herdr-dagr"], default="herdr-dagr", help="export format (herdr-dagr)")
+    exp_p.add_argument("--epic", default=None, help="optional epic ID or directory name filter")
+    exp_p.add_argument("--out", dest="out_path", type=Path, default=None, help="optional output JSON path")
+    exp_p.add_argument("--include-private", dest="include_private", action="store_true", help="include private/local_private entries (refuses tracked/unignored Git destinations)")
+    exp_p.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+    exp_p.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
     wt_p = sub.add_parser("worktree", help="manage isolated git worktrees, IDE auto-bind, release checks, and safe GC")
     wt_sub = wt_p.add_subparsers(dest="worktree_cmd", required=True)
@@ -24000,6 +24015,10 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     wt_sp.add_argument("--root", dest="wt_root", type=Path, default=None, help="override parent directory for sibling worktree")
     wt_sp.add_argument("--no-sync-allowlist", dest="no_sync_allowlist", action="store_true", help="skip copying .eos-worktree-allowlist env files")
     wt_sp.add_argument("--bind", action="store_true", help="also update the card front-matter worktree and branch")
+    wt_sp.add_argument("--read-only", dest="read_only", action="store_true", help="apply OS read-only verifier permissions to the spawned worktree")
+    wt_sp.add_argument("--port-start", dest="port_start", type=int, default=None, help="override localhost port allocation start (default: 4100)")
+    wt_sp.add_argument("--port-span", dest="port_span", type=int, default=None, help="override localhost port allocation span per worktree (default: 10)")
+    wt_sp.add_argument("--slot-index", dest="slot_index", type=int, default=None, help="request a specific port slot index")
     wt_sp.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
     wt_sp.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
     wt_bd = wt_sub.add_parser("bind", parents=[common], help="validate and bind an existing/current linked worktree onto a card")
@@ -24020,6 +24039,43 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     wt_gc.add_argument("--dry-run", dest="dry_run", action="store_true", default=False, help="preview eligible worktrees without removing (default when --confirm is omitted)")
     wt_gc.add_argument("--confirm", action="store_true", help="actually remove clean, merged, non-active worktrees")
     wt_gc.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    wt_bk = wt_sub.add_parser("backups", help="list or prune refs/cns-backups/* pre-discard safety snapshots")
+    wt_bk.add_argument("--prune", action="store_true", help="select backup refs for pruning (dry-run unless --confirm is passed)")
+    wt_bk.add_argument("--confirm", action="store_true", help="actually delete selected backup refs (including active refs if matched)")
+    wt_bk.add_argument("--keep-latest", dest="keep_latest", type=int, default=0, help="keep the newest N backup refs")
+    wt_bk.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+    wt_bk.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    wt_rc = wt_sub.add_parser("race", help="start a best-of-N worktree race from an immutable fork_sha")
+    wt_rc.add_argument("--card", required=True, help="card ID for the race (e.g. S1-02)")
+    wt_rc.add_argument("--epic", default=None, help="optional epic ID")
+    wt_rc.add_argument("--slots", type=int, required=True, help="number of parallel candidate worktrees")
+    wt_rc.add_argument("--labels", default=None, help="optional comma-separated slot labels")
+    wt_rc.add_argument("--base", dest="base_ref", default=None, help="base git ref to fork strictly from")
+    wt_rc.add_argument("--cow-seed", dest="cow_seed", action="store_true", help="enable OS copy-on-write seeding for spawned slots")
+    wt_rc.add_argument("--read-only-verifier", dest="read_only_verifier", action="store_true", help="spawn race slots with OS read-only verifier permissions")
+    wt_rc.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+    wt_rc.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    wt_cmp = wt_sub.add_parser("compare", help="read-only fork_sha-anchored comparison and ranking for a worktree race")
+    wt_cmp.add_argument("race_id", help="worktree race ID")
+    wt_cmp.add_argument("--diff", dest="diff_slots", nargs=2, metavar=("SLOT_A", "SLOT_B"), default=None, help="emit unified git diff between two slots (number or label)")
+    wt_cmp.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+    wt_cmp.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    wt_ld = wt_sub.add_parser("land", help="verify land gate and atomically merge winning race slot via CAS update-ref")
+    wt_ld.add_argument("race_id", help="worktree race ID")
+    wt_ld.add_argument("--winner", required=True, help="winning slot number or label")
+    wt_ld.add_argument("--expected-sha", dest="expected_sha", required=True, help="exact expected HEAD commit SHA of the winning slot")
+    wt_ld.add_argument("--expected-base", dest="expected_base", default=None, help="expected base branch commit SHA (defaults to race fork_sha)")
+    wt_ld.add_argument("--allow-base-advance", dest="allow_base_advance", action="store_true", help="explicitly permit landing when base branch has advanced")
+    wt_ld.add_argument("--allow-unverified", dest="allow_unverified", action="store_true", help="explicitly permit landing an unverified slot")
+    wt_ld.add_argument("--allow-checked-out-merge", dest="allow_checked_out_merge", action="store_true", help="explicitly permit merging when base branch is checked out and clean")
+    wt_ld.add_argument("--archive-losers", dest="archive_losers", action="store_true", help="remove non-winner worktrees (snapshotting dirty ones) while preserving all loser branches")
+    wt_ld.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+    wt_ld.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    wt_rab = wt_sub.add_parser("race-abort", help="abort an active worktree race (preserving all branches)")
+    wt_rab.add_argument("race_id", help="worktree race ID")
+    wt_rab.add_argument("--archive-worktrees", dest="archive_worktrees", action="store_true", help="remove race worktrees safely (snapshotting dirty ones) while preserving branches")
+    wt_rab.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
+    wt_rab.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
     rw = sub.add_parser("rewind", parents=[common], help="fail-closed archive-before-reset card rewind and Negative Memory injection")
     rw.add_argument("id", help="card ID to rewind (e.g. S1-01)")
@@ -25158,10 +25214,17 @@ def _is_cli_command_mutating(args: argparse.Namespace) -> bool:
         "top", "next", "check-rules", "check-privacy", "diff", "preflight",
         "ready", "find", "search", "cards", "today", "ledger", "inventory",
         "validate", "stale", "agents", "join", "verify-repo", "xray",
-        "audit-public", "replay", "check-pr",
+        "audit-public", "replay", "check-pr", "merge-audit",
     }
     if cmd in read_only_top:
         return False
+    if cmd == "worktree":
+        wcmd = str(getattr(args, "worktree_cmd", "") or "")
+        if wcmd in {"list", "check", "compare"}:
+            return False
+        if wcmd == "backups":
+            return bool(getattr(args, "prune", False) and getattr(args, "confirm", False))
+        return True
     if cmd in ("status", "update"):
         return not (getattr(args, "id", None) is None and getattr(args, "status", None) is None)
     if cmd == "brief":
@@ -26808,6 +26871,7 @@ def _main_bound(
                 "viewer": chk_viewer,
                 "allow_incomplete_scopes": bool(getattr(args, "allow_incomplete_scopes", False)),
                 "include_locked_artifact_count": bool(getattr(args, "include_locked_artifact_count", False)),
+                "audit_merges": bool(getattr(args, "audit_merges", False)),
             }
             if getattr(args, "verify_remote_lease", False):
                 if "verify_remote_lease" in inspect.signature(_eos_proof.run_pr_proof_check).parameters:
@@ -26828,6 +26892,45 @@ def _main_bound(
             else:
                 print(res["markdown"], end="")
             return int(res["exit_code"])
+        if args.cmd == "merge-audit":
+            import cns_merge_audit as _cns_merge_audit  # noqa: PLC0415
+
+            ma_repo = (
+                Path(args.repo).expanduser().resolve()
+                if getattr(args, "repo", None) is not None
+                else _resolve_cli_repo_root(None)
+            )
+            return int(
+                _cns_merge_audit.run_merge_audit_cli(
+                    ma_repo,
+                    target=getattr(args, "target", "HEAD"),
+                    strict=bool(getattr(args, "strict", False)),
+                    as_json=bool(getattr(args, "as_json", False)),
+                )
+            )
+        if args.cmd == "export":
+            import cns_dagr_export as _cns_dagr_export  # noqa: PLC0415
+
+            exp_repo = (
+                Path(args.repo).expanduser().resolve()
+                if getattr(args, "repo", None) is not None
+                else _resolve_cli_repo_root(None)
+            )
+            try:
+                exp_res = _cns_dagr_export.export_herdr_dagr(
+                    exp_repo,
+                    epic=getattr(args, "epic", None),
+                    include_private=bool(getattr(args, "include_private", False)),
+                    out_path=getattr(args, "out_path", None),
+                )
+            except _cns_dagr_export.DagrExportError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
+            if getattr(args, "as_json", False) or getattr(args, "out_path", None) is None:
+                print(json.dumps(exp_res, indent=2, ensure_ascii=False))
+            else:
+                print(f"exported herdr-dagr -> {Path(args.out_path).expanduser().resolve()}")
+            return 0
         if args.cmd == "stale":
             import streams as _streams_mod
 
@@ -31167,6 +31270,10 @@ def _main_bound(
                             flags.append(f"dirty:{t.get('dirty_files', 0)}")
                         if not t.get("exists"):
                             flags.append("missing")
+                        if t.get("read_only"):
+                            flags.append("read-only")
+                        if t.get("port_base") is not None and t.get("port_end") is not None:
+                            flags.append(f"ports:{t['port_base']}-{t['port_end']}")
                         print(f"  {t['path']} [{t.get('branch') or 'detached'}] ({', '.join(flags) or 'clean'})")
                 return 0
             if args.worktree_cmd == "spawn":
@@ -31188,6 +31295,10 @@ def _main_bound(
                     clone_mode=str(wt_cfg.get("clone_mode") or "standard"),
                     seed_from=list(wt_cfg.get("seed_from") or []),
                     allow_cow_fallback=bool(wt_cfg.get("allow_cow_fallback", True)),
+                    port_start=getattr(args, "port_start", None),
+                    port_span=getattr(args, "port_span", None),
+                    slot_index=getattr(args, "slot_index", None),
+                    read_only=bool(getattr(args, "read_only", False)),
                 )
                 if args.bind:
                     with epic_lock(ep_sp):
@@ -31212,7 +31323,10 @@ def _main_bound(
                 if args.as_json:
                     print(json.dumps(sp_res, indent=2))
                 else:
-                    print(f"spawned {sp_res['worktree']} (branch={sp_res['branch']}, epoch={sp_res['epoch']})")
+                    extras = f", ports={sp_res.get('port_base')}-{sp_res.get('port_end')}"
+                    if sp_res.get("read_only"):
+                        extras += ", read-only"
+                    print(f"spawned {sp_res['worktree']} (branch={sp_res['branch']}, epoch={sp_res['epoch']}{extras})")
                 return 0
             if args.worktree_cmd == "bind":
                 ep_bd = resolve_shared_epic(load_epic(args.epic, repo_root=wt_repo))
@@ -31323,6 +31437,150 @@ def _main_bound(
                         f"eligible={len(gc_res.get('eligible') or [])} "
                         f"removed={len(gc_res.get('removed') or [])} "
                         f"skipped={len(gc_res.get('skipped') or [])}"
+                    )
+                return 0
+            if args.worktree_cmd == "backups":
+                import cns_worktree_race as _cns_wt_race  # noqa: PLC0415
+
+                active_labels = _cns_wt_race.active_race_backup_labels(wt_repo)
+                if getattr(args, "prune", False):
+                    eff_confirm = bool(getattr(args, "confirm", False))
+                    bk_res = cns_worktree.prune_backup_refs(
+                        wt_repo,
+                        keep_latest=int(getattr(args, "keep_latest", 0) or 0),
+                        active_labels=active_labels,
+                        dry_run=not eff_confirm,
+                        confirm=eff_confirm,
+                    )
+                    if args.as_json:
+                        print(json.dumps(bk_res, indent=2))
+                    else:
+                        mode = "confirm" if eff_confirm else "dry-run"
+                        print(
+                            f"worktree backups prune ({mode}): "
+                            f"eligible={len(bk_res.get('eligible') or [])} "
+                            f"pruned={len(bk_res.get('pruned') or [])} "
+                            f"skipped={len(bk_res.get('skipped') or [])}"
+                        )
+                    return 0
+                bk_refs = cns_worktree.list_backup_refs(wt_repo, active_labels=active_labels)
+                if args.as_json:
+                    print(json.dumps({"repo_root": str(wt_repo), "count": len(bk_refs), "backups": bk_refs}, indent=2))
+                else:
+                    print(f"Worktree Backup Refs ({len(bk_refs)} total):")
+                    for b in bk_refs:
+                        tag = " [active]" if b.get("belongs_to_active") else ""
+                        print(f"  {b['ref']} {str(b.get('sha') or '')[:12]} {b.get('created_at') or ''}{tag}")
+                return 0
+            if args.worktree_cmd == "race":
+                import cns_worktree_race as _cns_wt_race  # noqa: PLC0415
+
+                raw_labels = getattr(args, "labels", None)
+                try:
+                    race_res = _cns_wt_race.start_worktree_race(
+                        wt_repo,
+                        args.card,
+                        int(args.slots),
+                        epic=getattr(args, "epic", None),
+                        labels=raw_labels,
+                        base_ref=getattr(args, "base_ref", None),
+                        cow_seed=bool(getattr(args, "cow_seed", False)),
+                        read_only_verifier=bool(getattr(args, "read_only_verifier", False)),
+                    )
+                except _cns_wt_race.WorktreeRaceError as exc:
+                    raise CnsError(str(exc)) from exc
+                if args.as_json:
+                    print(json.dumps(race_res, indent=2))
+                else:
+                    print(
+                        f"race {race_res['race_id']} started (base={race_res['base_ref']}@{race_res['fork_sha'][:12]}, "
+                        f"slots={len(race_res['slots'])})"
+                    )
+                    for sl in race_res["slots"]:
+                        print(
+                            f"  slot {sl['slot']} ({sl['label']}): {sl['branch']} "
+                            f"ports={sl.get('port_base')}-{sl.get('port_end')} -> {sl['worktree_path']}"
+                        )
+                return 0
+            if args.worktree_cmd == "compare":
+                import cns_worktree_race as _cns_wt_race  # noqa: PLC0415
+
+                diff_pair = tuple(args.diff_slots) if getattr(args, "diff_slots", None) else None
+                try:
+                    cmp_res = _cns_wt_race.compare_worktree_race(
+                        wt_repo,
+                        args.race_id,
+                        diff_slots=diff_pair,
+                    )
+                except _cns_wt_race.WorktreeRaceError as exc:
+                    raise CnsError(str(exc)) from exc
+                if args.as_json:
+                    print(json.dumps(cmp_res, indent=2))
+                else:
+                    print(
+                        f"race {cmp_res['race_id']} compare (fork={cmp_res['fork_sha'][:12]}, "
+                        f"base_drifted={cmp_res['base_drifted']}, overlaps={cmp_res['total_overlapping_pairs']}):"
+                    )
+                    for sl in cmp_res["slots"]:
+                        print(
+                            f"  #{sl['rank']} slot {sl['slot']} ({sl['label']}): "
+                            f"verify={sl['verify_state']} ahead={sl['commits_ahead']} "
+                            f"files={sl['files_changed']} (+{sl['insertions']}/-{sl['deletions']}) "
+                            f"dirty={sl['dirty_count']} head={str(sl.get('head_sha') or '')[:12]}"
+                        )
+                    if "diff" in cmp_res:
+                        print(cmp_res["diff"]["unified_diff"], end="")
+                return 0
+            if args.worktree_cmd == "land":
+                import cns_worktree_race as _cns_wt_race  # noqa: PLC0415
+
+                try:
+                    land_res = _cns_wt_race.land_worktree_race(
+                        wt_repo,
+                        args.race_id,
+                        args.winner,
+                        args.expected_sha,
+                        expected_base=getattr(args, "expected_base", None),
+                        allow_base_advance=bool(getattr(args, "allow_base_advance", False)),
+                        allow_unverified=bool(getattr(args, "allow_unverified", False)),
+                        allow_checked_out_merge=bool(getattr(args, "allow_checked_out_merge", False)),
+                        archive_losers=bool(getattr(args, "archive_losers", False)),
+                    )
+                except _cns_wt_race.WorktreeRaceError as exc:
+                    raise CnsError(str(exc)) from exc
+                if args.as_json:
+                    print(json.dumps(land_res, indent=2))
+                else:
+                    if land_res.get("ok"):
+                        print(
+                            f"race {land_res['race_id']} landed slot {land_res['winner_slot']} "
+                            f"-> {land_res['base_ref']}@{str(land_res.get('merge_sha') or '')[:12]} "
+                            f"(decision={land_res['decision']}, archived_losers={len(land_res.get('archived_losers') or [])})"
+                        )
+                    else:
+                        print(
+                            f"race {land_res['race_id']} land REFUSED: decision={land_res.get('decision')}",
+                            file=sys.stderr,
+                        )
+                return 0 if land_res.get("ok") else 1
+            if args.worktree_cmd == "race-abort":
+                import cns_worktree_race as _cns_wt_race  # noqa: PLC0415
+
+                try:
+                    ab_res = _cns_wt_race.abort_worktree_race(
+                        wt_repo,
+                        args.race_id,
+                        archive_worktrees=bool(getattr(args, "archive_worktrees", False)),
+                    )
+                except _cns_wt_race.WorktreeRaceError as exc:
+                    raise CnsError(str(exc)) from exc
+                if args.as_json:
+                    print(json.dumps(ab_res, indent=2))
+                else:
+                    print(
+                        f"race {ab_res['race_id']} aborted "
+                        f"(archived={len(ab_res.get('archived_worktrees') or [])}, "
+                        f"preserved_branches={len(ab_res.get('preserved_branches') or [])})"
                     )
                 return 0
             return 2
