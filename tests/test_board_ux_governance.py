@@ -957,7 +957,7 @@ def test_snapshot_etag_invalidates_on_usage_and_trust_changes(tmp_path: Path) ->
     repo = _make_uxg_repo(tmp_path, multi_user=True)
     server = cns_site.create_live_server(repo, host="127.0.0.1", port=0, writable=True, epic_mod=epic)
     try:
-        st_html, _, raw_html = _http_call(server, "GET", "/")
+        st_html, _, raw_html = _http_call(server, "GET", "/?inline=1")
         assert st_html == 200
         html_text = raw_html.decode("utf-8")
         assert "Supply-Chain, Trust &amp; Joiner Sandbox" in html_text

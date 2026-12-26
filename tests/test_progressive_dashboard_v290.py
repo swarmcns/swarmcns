@@ -221,7 +221,7 @@ def test_app_shell_ttfb_and_does_not_block_on_snapshot(tmp_path: Path, monkeypat
 
         # Warm App Shell 304 check
         etag = hdrs.get("etag", "")
-        assert etag.startswith('W/"shell-')
+        assert etag.startswith('W/"html-shell-')
         st_304, _, body_304 = _invoke_handler_direct(srv, "GET", "/", headers={"If-None-Match": etag})
         assert st_304 == 304
         assert body_304 == b""

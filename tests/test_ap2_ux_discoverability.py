@@ -161,7 +161,7 @@ def test_docs_autonomy_ladder_runbook8_and_assistant_sync(tmp_path: Path) -> Non
     snap = streams_mod.collect_repo_snapshot(repo, epic_mod=epic_mod)
     for query, expected_tokens in (
         ("How do I use /cns-autopilot and cns autopilot report?", ["/cns-autopilot", "cns_autopilot_report", "Modules -> Autopilot", "Tier 3"]),
-        ("How do the core MCP profile and cns-mcp profiles work?", ["45/45/2/14/20/86/88"]),
+        ("How do the core MCP profile and cns-mcp profiles work?", ["47/47/2/14/20/88/90"]),
         ("Explain the 4-tier escalation matrix and Status Digest", ["Tier 1", "Tier 3", "Stop-and-Ask", "AUTOPILOT_STATUS.md"]),
         ("What are the Autonomy Levels 0-5?", ["Levels 0–5", "Autopilot Canary"]),
     ):

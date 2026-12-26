@@ -3156,7 +3156,7 @@ def render_site_html(
         )
         rendered = rendered.replace("__EOS_SNAPSHOT_JSON__", _safe_json_for_script(snapshot, compact=True))
         rendered = rendered.replace("__EOS_LIVE_API_JSON__", _safe_json_for_script(live_api_url))
-        rendered = rendered.replace("__EOS_RUNTIME_JSON__", _safe_json_for_script(runtime_cfg, compact=True))
+        rendered = rendered.replace("__EOS_RUNTIME_JSON__", _safe_json_for_script(runtime_cfg))
         rendered = rendered.replace("__EOS_I18N_META_JSON__", _safe_json_for_script(locales_meta, compact=True))
         rendered = rendered.replace(
             "__EOS_I18N_EN_JSON__",
@@ -11355,7 +11355,10 @@ class _RepoContext:
             root_res = self.repo_root.expanduser().resolve()
             if not root_res.is_dir():
                 return None
-            ldir = self.repo_root / ".cns-local"
+            cns_ldir = self.repo_root / ".cns-local"
+            eos_ldir = self.repo_root / ".eos-local"
+            # Preserve legacy .eos-local/ repositories without creating a shadowing empty .cns-local/ dir
+            ldir = eos_ldir if (eos_ldir.is_dir() and not cns_ldir.exists()) else cns_ldir
             if os.path.islink(str(ldir)):
                 return None
             if ldir.exists() and not ldir.is_dir():
@@ -14664,7 +14667,7 @@ def create_live_server(
                     },
                     sort_keys=True,
                 ).encode("utf-8")
-                page_etag = f'W/"shell-{hashlib.sha256(shell_sig_src).hexdigest()[:16]}-{eff_viewer.viewer_clearance_hash}"'
+                page_etag = f'W/"html-shell-{hashlib.sha256(shell_sig_src).hexdigest()[:16]}-{eff_viewer.viewer_clearance_hash}"'
                 if not force and inm and (inm == page_etag or page_etag in [t.strip() for t in inm.split(",")]):
                     self._send_304(page_etag, cache_control="no-cache", vary=html_vary)
                     return

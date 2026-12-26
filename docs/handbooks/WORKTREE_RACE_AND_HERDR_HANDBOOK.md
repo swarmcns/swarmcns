@@ -225,6 +225,6 @@ Both new tools are registered strictly in the `read` tier — available on `read
 - [Dashboard Tour](../DASHBOARD_TOUR.md)
 - [Architecture](../ARCHITECTURE.md)
 - [Platform Architecture Map](../PLATFORM_ARCHITECTURE_MAP.md)
-- [Security](../SECURITY.md)
+- [Security](../../SECURITY.md)
 
 [↑ Back to Top](#table-of-contents)

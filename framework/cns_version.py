@@ -13,7 +13,7 @@ CNS_WHATS_NEW: dict[str, Any] = {
     "highlights": [
         "Run best-of-N parallel candidate worktrees from an immutable fork_sha with disjoint localhost port allocation, OS read-only verifier mode, pre-discard refs/cns-backups/* safety snapshots, deterministic ranking, and atomic detached CAS landing (cns worktree race/compare/land/backups, Lean 4 #88 & #89).",
         "Audit merge commits and ranges offline for outside-conflict edits via cns merge-audit, cns check-pr --audit-merges, and read-only MCP cns_merge_audit (Git >= 2.38), plus a thin Apache-2.0 Herdr plugin and PRIV-06-safe herdr-dagr JSON exporter.",
-        "Sub-500ms progressive Overview-first Dashboard loading with immutable /assets/* caching, O(Events log Cards) FinOps attribution, viewer-isolated GET /api/worktrees/races, resolved light-dark() Hebbian Canvas colors, pop-open Legend, and 14-locale native parity (3,010 keys x 14).",
+        "Sub-500ms progressive Overview-first Dashboard loading with immutable browser-cached static assets, O(Events log Cards) FinOps attribution, viewer-isolated Worktree Races & Ports panel, resolved light-dark() Hebbian Canvas colors, pop-open Legend, and 14-locale native parity (3,010 keys x 14).",
     ],
     "release_url": f"https://github.com/swarmcns/swarmcns/releases/tag/v{CNS_VERSION}",
 }

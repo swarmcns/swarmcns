@@ -365,7 +365,7 @@
 
   const state = {
     tab: "overview",
-    progressiveTier: _IS_APP_SHELL ? "shell" : "full",
+    progressiveTier: (typeof _IS_APP_SHELL !== "undefined" && _IS_APP_SHELL) ? "shell" : "full",
     overviewHydrating: false,
     fullHydrating: false,
     fullHydrationError: "",

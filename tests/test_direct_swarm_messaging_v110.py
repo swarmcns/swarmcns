@@ -1087,7 +1087,7 @@ def test_solo_team_members_dedup_and_popout_sync_and_i18n_parity() -> None:
 
     app_src = app_js.read_text(encoding="utf-8")
     used_keys = set(re.findall(r'data-i18n(?:-title|-placeholder|-aria-label)?="([a-z0-9_.]+)"', index_html))
-    used_keys.update(re.findall(r'\bt\(\s*"([a-z0-9_.]+)"', app_src))
+    used_keys.update(re.findall(r'\b(?:t|_tHebbian|_tProgressive)\(\s*"([a-z0-9_.]+)"', app_src))
     for k in re.findall(
         r'"((?:status|tabs|modules|popout|toast|board|trust|common|palette|portfolio|progress_map|audit|chat|dag|epics|export|graphs|inspector|kanban|kg|overview|settings|time|topbar)\.[a-z0-9_.]+)"',
         app_src,

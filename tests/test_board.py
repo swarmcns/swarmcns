@@ -529,7 +529,7 @@ def test_dashboard_board_tab_reservations_and_threaded_post(tmp_path: Path) -> N
             assert payload["board"]["presence"][0]["role"] in ("coordinator", "standalone")
 
         # Rendered HTML contains the dynamic Board & Presence tab builder
-        with opener.open(f"{base}/", timeout=5) as resp:
+        with opener.open(f"{base}/?inline=1", timeout=5) as resp:
             html_doc = resp.read().decode("utf-8")
             assert "function syncBoardTab" in html_doc
             assert "function renderBoard" in html_doc
