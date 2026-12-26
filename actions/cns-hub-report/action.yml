@@ -1,0 +1,178 @@
+name: "SwarmCNS Hub — Fork-Safe OIDC Reporter"
+description: "Verify Stage 1 artifacts, build PRIV-06-scrubbed attestation JSON, mint GitHub OIDC JWT, POST gzipped envelope to SwarmCNS Hub, and perform optional CAS squash-merge."
+author: "SwarmCNS"
+
+inputs:
+  mode:
+    description: "Execution mode: prepare | submit | run"
+    required: false
+    default: "run"
+  hub-url:
+    description: "SwarmCNS Hub base URL (defaults to CNS_HUB_URL env or https://hub.swarmcns.ai)"
+    required: false
+    default: "https://hub.swarmcns.ai"
+  oidc-audience:
+    description: "Optional OIDC JWT audience override (defaults to hub-url origin)"
+    required: false
+    default: ""
+  stage1-workflow-path:
+    description: "Expected repo-relative path of the Stage 1 pull_request workflow"
+    required: false
+    default: ".github/workflows/cns-hub-eval.yml"
+  expected-stage1-workflow-sha:
+    description: "Optional pinned 40-char blob SHA of the Stage 1 workflow on default branch"
+    required: false
+    default: ""
+  swarm-slug:
+    description: "Swarm slug on SwarmCNS Hub (defaults to github.repository)"
+    required: false
+    default: ""
+  proof-artifact-name:
+    description: "Primary Stage 1 proof artifact name (also falls back to eos-proof-packet)"
+    required: false
+    default: "cns-proof-packet"
+  eval-artifact-name:
+    description: "Optional Stage 1 evaluation artifact name"
+    required: false
+    default: "cns-hub-eval"
+  auto-merge-mode:
+    description: "Auto-merge mode: none | pr_eval_only | author_slot_dir | lean_oracle | skeptic_verified"
+    required: false
+    default: "pr_eval_only"
+  author-slot-prefix:
+    description: "Immutable contributor slot prefix for author_slot_dir mode"
+    required: false
+    default: "bots/u"
+  trusted-skeptic-source:
+    description: "Trusted CI Skeptic check-run name for skeptic_verified mode"
+    required: false
+    default: ""
+  protected-paths:
+    description: "Optional comma-separated extra protected path prefixes"
+    required: false
+    default: ""
+  out-dir:
+    description: "Directory for cns-hub-attestation.json and temporary state"
+    required: false
+    default: ""
+  attest:
+    description: "Sign cns-hub-attestation.json with actions/attest-build-provenance during mode=run"
+    required: false
+    default: "true"
+  dry-run:
+    description: "Prepare and validate without posting to Hub or merging"
+    required: false
+    default: "false"
+  github-token:
+    description: "GitHub token for reading Stage 1 artifacts/PR metadata and optional CAS merge"
+    required: false
+    default: "${{ github.token }}"
+
+outputs:
+  attestation-path:
+    description: "Path to canonical cns-hub-attestation.json"
+    value: ${{ steps.run_prepare.outputs.attestation-path }}
+  attestation-sha256:
+    description: "SHA-256 hex digest of canonical cns-hub-attestation.json"
+    value: ${{ steps.run_prepare.outputs.attestation-sha256 }}
+  envelope-path:
+    description: "Path to gzipped attestation envelope"
+    value: ${{ steps.run_prepare.outputs.envelope-path }}
+  pr-number:
+    description: "Verified pull request number"
+    value: ${{ steps.run_prepare.outputs.pr-number }}
+  pr-author-id:
+    description: "Immutable live pr.user.id anchor"
+    value: ${{ steps.run_prepare.outputs.pr-author-id }}
+  head-sha:
+    description: "Verified 40-char evaluated head SHA"
+    value: ${{ steps.run_prepare.outputs.head-sha }}
+  http-status:
+    description: "HTTP status from Hub attestation endpoint"
+    value: ${{ steps.run_submit.outputs.http-status }}
+  auto-merge-result:
+    description: "Outcome of optional CAS squash-merge check"
+    value: ${{ steps.run_submit.outputs.auto-merge-result }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      with:
+        python-version: "3.12"
+
+    - name: Prepare canonical SwarmCNS Hub attestation
+      id: run_prepare
+      if: inputs.mode == 'prepare' || inputs.mode == 'run'
+      shell: bash
+      env:
+        PYTHONDONTWRITEBYTECODE: "1"
+        GH_TOKEN: ${{ inputs.github-token }}
+        HUB_URL: ${{ inputs.hub-url }}
+        OIDC_AUDIENCE: ${{ inputs.oidc-audience }}
+        STAGE1_WORKFLOW_PATH: ${{ inputs.stage1-workflow-path }}
+        EXPECTED_STAGE1_WORKFLOW_SHA: ${{ inputs.expected-stage1-workflow-sha }}
+        SWARM_SLUG: ${{ inputs.swarm-slug }}
+        PROOF_ARTIFACT_NAME: ${{ inputs.proof-artifact-name }}
+        EVAL_ARTIFACT_NAME: ${{ inputs.eval-artifact-name }}
+        AUTO_MERGE_MODE: ${{ inputs.auto-merge-mode }}
+        AUTHOR_SLOT_PREFIX: ${{ inputs.author-slot-prefix }}
+        TRUSTED_SKEPTIC_SOURCE: ${{ inputs.trusted-skeptic-source }}
+        PROTECTED_PATHS: ${{ inputs.protected-paths }}
+        OUT_DIR: ${{ inputs.out-dir }}
+        DRY_RUN: ${{ inputs.dry-run }}
+        REPORTER_SCRIPT: ${{ github.action_path }}/report.py
+        DEFAULT_OUT_DIR: ${{ runner.temp }}/cns-hub-report
+      run: |
+        TARGET_OUT="${OUT_DIR:-$DEFAULT_OUT_DIR}"
+        ARGS=(
+          prepare
+          --out-dir "$TARGET_OUT"
+          --stage1-workflow-path "$STAGE1_WORKFLOW_PATH"
+          --proof-artifact-name "$PROOF_ARTIFACT_NAME"
+          --eval-artifact-name "$EVAL_ARTIFACT_NAME"
+          --auto-merge-mode "$AUTO_MERGE_MODE"
+          --author-slot-prefix "$AUTHOR_SLOT_PREFIX"
+        )
+        if [ -n "$SWARM_SLUG" ]; then ARGS+=(--swarm-slug "$SWARM_SLUG"); fi
+        if [ -n "$EXPECTED_STAGE1_WORKFLOW_SHA" ]; then ARGS+=(--expected-stage1-workflow-sha "$EXPECTED_STAGE1_WORKFLOW_SHA"); fi
+        if [ -n "$TRUSTED_SKEPTIC_SOURCE" ]; then ARGS+=(--trusted-skeptic-source "$TRUSTED_SKEPTIC_SOURCE"); fi
+        if [ -n "$PROTECTED_PATHS" ]; then ARGS+=(--protected-paths "$PROTECTED_PATHS"); fi
+        python3 "$REPORTER_SCRIPT" "${ARGS[@]}"
+
+    - name: Sign canonical attestation provenance
+      if: inputs.mode == 'run' && inputs.attest == 'true' && inputs.dry-run != 'true' && steps.run_prepare.outputs.attestation-path != ''
+      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      with:
+        subject-path: ${{ steps.run_prepare.outputs.attestation-path }}
+
+    - name: Submit OIDC attestation and evaluate CAS auto-merge
+      id: run_submit
+      if: inputs.mode == 'submit' || inputs.mode == 'run'
+      shell: bash
+      env:
+        PYTHONDONTWRITEBYTECODE: "1"
+        GH_TOKEN: ${{ inputs.github-token }}
+        HUB_URL: ${{ inputs.hub-url }}
+        OIDC_AUDIENCE: ${{ inputs.oidc-audience }}
+        AUTO_MERGE_MODE: ${{ inputs.auto-merge-mode }}
+        AUTHOR_SLOT_PREFIX: ${{ inputs.author-slot-prefix }}
+        TRUSTED_SKEPTIC_SOURCE: ${{ inputs.trusted-skeptic-source }}
+        OUT_DIR: ${{ inputs.out-dir }}
+        DRY_RUN: ${{ inputs.dry-run }}
+        REPORTER_SCRIPT: ${{ github.action_path }}/report.py
+        DEFAULT_OUT_DIR: ${{ runner.temp }}/cns-hub-report
+      run: |
+        TARGET_OUT="${OUT_DIR:-$DEFAULT_OUT_DIR}"
+        ARGS=(
+          submit
+          --out-dir "$TARGET_OUT"
+          --hub-url "$HUB_URL"
+          --auto-merge-mode "$AUTO_MERGE_MODE"
+          --author-slot-prefix "$AUTHOR_SLOT_PREFIX"
+        )
+        if [ -n "$OIDC_AUDIENCE" ]; then ARGS+=(--oidc-audience "$OIDC_AUDIENCE"); fi
+        if [ -n "$TRUSTED_SKEPTIC_SOURCE" ]; then ARGS+=(--trusted-skeptic-source "$TRUSTED_SKEPTIC_SOURCE"); fi
+        if [ "$DRY_RUN" = "true" ]; then ARGS+=(--dry-run); fi
+        python3 "$REPORTER_SCRIPT" "${ARGS[@]}"

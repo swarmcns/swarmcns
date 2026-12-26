@@ -51,6 +51,10 @@ inputs:
     description: "Optional git head ref override"
     required: false
     default: ""
+  hub-attest:
+    description: "Emit canonical cns-proof-packet.json (with head_sha/base_sha) and upload cns-proof-packet artifact (retention-days: 1) for SwarmCNS Hub OIDC reporting"
+    required: false
+    default: "false"
   github-token:
     description: "GitHub token used to upsert PR summary comments on non-fork PRs"
     required: false
@@ -66,6 +70,9 @@ outputs:
   proof-md-path:
     description: "Path to generated eos-proof-packet.md"
     value: ${{ steps.run_check.outputs.proof-md-path }}
+  cns-proof-json-path:
+    description: "Path to generated cns-proof-packet.json when hub-attest=true"
+    value: ${{ steps.run_check.outputs.cns-proof-json-path }}
 
 runs:
   using: "composite"
@@ -92,6 +99,7 @@ runs:
         INPUT_UPSERT_COMMENT: ${{ inputs.upsert-comment }}
         INPUT_BASE_REF: ${{ inputs.base-ref }}
         INPUT_HEAD_REF: ${{ inputs.head-ref }}
+        INPUT_HUB_ATTEST: ${{ inputs.hub-attest }}
         GH_TOKEN: ${{ inputs.github-token }}
         GH_REPOSITORY: ${{ github.repository }}
         GH_EVENT_NAME: ${{ github.event_name }}
@@ -157,17 +165,75 @@ runs:
         except ImportError:
             subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "PyYAML>=6.0.4,<7"], check=True)
 
-        # 3. Locate SwarmCNS/EOS CLI or fallback to swarmcns PyPI package.
-        # Honor Thin-Repo ``runtime: cli`` so PR-planted cns/epic.py is never executed.
-        def _parse_repo_cfg_meta() -> tuple[str, str]:
+        # 3. Prepare PR metadata and resolve trusted base_sha BEFORE reading repo config
+        # so untrusted PR edits can never downgrade `runtime: cli` or `min_cns_version`.
+        pr_raw = os.environ.get("GH_PR_JSON", "").strip()
+        pr_obj = json.loads(pr_raw) if pr_raw and pr_raw != "null" else {}
+        if not isinstance(pr_obj, dict):
+            pr_obj = {}
+
+        event_name = os.environ.get("GH_EVENT_NAME", "").strip().lower()
+        event_before = os.environ.get("GH_EVENT_BEFORE", "").strip()
+        gh_sha = os.environ.get("GH_SHA", "").strip()
+        zero_sha = "0" * 40
+
+        input_base_ref = os.environ.get("INPUT_BASE_REF", "").strip()
+        pr_base_sha = str((pr_obj.get("base") or {}).get("sha") or "").strip()
+        trusted_cfg_base = input_base_ref or pr_base_sha or (
+            event_before if event_name == "push" and event_before and event_before != zero_sha else ""
+        )
+
+        # 4. Locate SwarmCNS/EOS CLI or fallback to swarmcns PyPI package.
+        # Honor Thin-Repo ``runtime: cli`` strictly from ``git show <base_sha>:<rel_cfg>``
+        # when ``base_sha`` is present so PR-planted cns/epic.py is never executed.
+        def _parse_repo_cfg_meta(base_sha: str = "") -> tuple[str, str]:
             runtime_mode = ""
             min_ver = ""
-            for rel_cfg in (
+            candidates = (
                 "cns/cns_repo_config.yaml",
                 "eos/cns_repo_config.yaml",
                 "eos/eos_repo_config.yaml",
                 "cns_repo_config.yaml",
-            ):
+            )
+            base_ref_clean = str(base_sha or "").strip()
+            if base_ref_clean:
+                if base_ref_clean.startswith("-") or not re.fullmatch(r"[A-Za-z0-9._/^{}~@:-]+", base_ref_clean):
+                    return "", ""
+                chk = subprocess.run(
+                    ["git", "rev-parse", "--verify", f"{base_ref_clean}^{{commit}}"],
+                    cwd=str(repo_root),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if chk.returncode != 0 or not chk.stdout.strip():
+                    # Fail closed to default CLI/version check instead of trusting PR working tree
+                    return "cli", ""
+                resolved_base = chk.stdout.strip()
+                for rel_cfg in candidates:
+                    show_proc = subprocess.run(
+                        ["git", "show", f"{resolved_base}:{rel_cfg}"],
+                        cwd=str(repo_root),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if show_proc.returncode != 0:
+                        continue
+                    try:
+                        loaded = yaml.safe_load(show_proc.stdout)
+                    except Exception:
+                        loaded = None
+                    if not isinstance(loaded, dict):
+                        continue
+                    if not runtime_mode and isinstance(loaded.get("runtime"), str):
+                        runtime_mode = loaded["runtime"].strip().lower()
+                    if not min_ver and loaded.get("min_cns_version") not in (None, ""):
+                        min_ver = str(loaded["min_cns_version"]).strip()
+                    break
+                return runtime_mode, min_ver
+
+            for rel_cfg in candidates:
                 cfg_p = repo_root / rel_cfg
                 if not cfg_p.is_file() or cfg_p.is_symlink():
                     continue
@@ -197,7 +263,7 @@ runs:
                 return (maj, min_n, pat, 0, m_ver.group(6).lower())
             return (maj, min_n, pat, 1, "")
 
-        repo_runtime_mode, repo_min_cns_version = _parse_repo_cfg_meta()
+        repo_runtime_mode, repo_min_cns_version = _parse_repo_cfg_meta(trusted_cfg_base)
         is_thin_cli = repo_runtime_mode in ("cli", "thin")
         cns_cli = (
             None
@@ -239,21 +305,11 @@ runs:
             run_env["CNS_TRUSTED_RUNTIME"] = "1"
             base_cmd = [sys.executable, "-m", "swarmcns_pkg"]
 
-        # 4. Prepare PR metadata & git refs
-        pr_raw = os.environ.get("GH_PR_JSON", "").strip()
-        pr_obj = json.loads(pr_raw) if pr_raw and pr_raw != "null" else {}
-        if not isinstance(pr_obj, dict):
-            pr_obj = {}
-
+        # 5. Prepare PR metadata file & git refs
         pr_meta_path = out_dir / "pr-meta.json"
         pr_meta_path.write_text(json.dumps(pr_obj), encoding="utf-8")
 
-        event_name = os.environ.get("GH_EVENT_NAME", "").strip().lower()
-        event_before = os.environ.get("GH_EVENT_BEFORE", "").strip()
-        gh_sha = os.environ.get("GH_SHA", "").strip()
-        zero_sha = "0" * 40
-
-        base_ref = os.environ.get("INPUT_BASE_REF", "").strip()
+        base_ref = input_base_ref
         head_ref = os.environ.get("INPUT_HEAD_REF", "").strip()
         if not base_ref:
             base_sha = str((pr_obj.get("base") or {}).get("sha") or "").strip()
@@ -355,7 +411,34 @@ runs:
         pr_number = pr_obj.get("number")
         if pr_number is not None:
             packet["pr_number"] = int(pr_number)
-            proof_json_path.write_text(json.dumps(packet, indent=2) + "\n", encoding="utf-8")
+
+        def _resolve_commit_sha(ref_val: str) -> str:
+            ref_clean = str(ref_val or "").strip()
+            if not ref_clean or ref_clean.startswith("-"):
+                return ""
+            proc_sha = subprocess.run(
+                ["git", "rev-parse", "--verify", f"{ref_clean}^{{commit}}"],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return proc_sha.stdout.strip().lower() if proc_sha.returncode == 0 else ""
+
+        resolved_head_commit = _resolve_commit_sha(head_ref)
+        resolved_base_commit = _resolve_commit_sha(base_ref)
+        if resolved_head_commit:
+            packet["head_sha"] = resolved_head_commit
+        if resolved_base_commit:
+            packet["base_sha"] = resolved_base_commit
+        proof_json_path.write_text(json.dumps(packet, indent=2) + "\n", encoding="utf-8")
+
+        cns_proof_json_path = out_dir / "cns-proof-packet.json"
+        hub_attest_enabled = _truthy(os.environ.get("INPUT_HUB_ATTEST", "false"))
+        if hub_attest_enabled:
+            cns_pkt = {k: v for k, v in packet.items() if k not in ("marker", "markdown")}
+            cns_proof_json_path.write_text(json.dumps(cns_pkt, indent=2) + "\n", encoding="utf-8")
+            _set_output("cns-proof-json-path", str(cns_proof_json_path))
 
         md_text = str(packet.get("markdown") or "")[:65000]
         proof_md_path.write_text(md_text, encoding="utf-8")
@@ -459,3 +542,12 @@ runs:
           ${{ steps.run_check.outputs.proof-md-path }}
         retention-days: 7
         if-no-files-found: ignore
+
+    - name: Upload SwarmCNS Hub proof packet artifact
+      if: always() && inputs.hub-attest == 'true' && steps.run_check.outputs.cns-proof-json-path != ''
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: cns-proof-packet
+        path: ${{ steps.run_check.outputs.cns-proof-json-path }}
+        retention-days: 1
+        if-no-files-found: error
