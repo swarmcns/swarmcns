@@ -44,7 +44,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Callable, Iterator, Protocol, Sequence, runtime_checkable
 
 try:
     import yaml
@@ -143,6 +143,21 @@ _BOARD_CAS_CONFLICT_TOKENS: tuple[str, ...] = (
     "failed to push some refs",
 )
 MAX_BOARD_MESSAGES = 500
+DEFAULT_MAX_UNACKED_CRITICAL_PER_AGENT = 10
+DEFAULT_PINNED_WARNING_THRESHOLD = 200
+DEFAULT_SHARD_SEGMENT_MAX_BYTES = 256 * 1024
+DEFAULT_SHARD_SEGMENT_MAX_LINES = 500
+DEFAULT_MAX_RECENT_ARCHIVE_IDS = 50_000
+VALID_BOARD_MODES = ("flat", "sharded")
+VALID_QUARANTINE_TRIAGE_ACTIONS = ("promote", "ack_dismiss", "snooze_sender")
+PRIORITY_OVERFLOW_FILENAME = "priority_overflow.jsonl"
+PRIORITY_OVERFLOW_DISPOSITIONS_FILENAME = "priority_overflow_dispositions.jsonl"
+SNOOZED_SENDERS_FILENAME = "snoozed_senders.json"
+CHANNELS_DIR_NAME = "channels"
+CHANNELS_MANIFEST_FILENAME = "manifest.json"
+_CHANNEL_SEGMENT_RE = re.compile(r"^seg-(\d{4,6})\.jsonl$")
+_CHANNEL_PREFIXES = ("global", "epic", "squad", "events", "area", "domain")
+_CHANNEL_ID_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 VALID_MESSAGE_KINDS = (
     "note",
     "handoff",
@@ -941,6 +956,30 @@ def _archive_index_path(bdir: Path) -> Path:
     return _archive_dir(bdir) / "index.json"
 
 
+def _archive_recent_ids_path(bdir: Path) -> Path:
+    return _archive_dir(bdir) / "recent_ids.json"
+
+
+def _priority_overflow_path(bdir: Path) -> Path:
+    return _quarantine_dir(bdir) / PRIORITY_OVERFLOW_FILENAME
+
+
+def _priority_overflow_dispositions_path(bdir: Path) -> Path:
+    return _quarantine_dir(bdir) / PRIORITY_OVERFLOW_DISPOSITIONS_FILENAME
+
+
+def _snoozed_senders_path(bdir: Path) -> Path:
+    return _quarantine_dir(bdir) / SNOOZED_SENDERS_FILENAME
+
+
+def _channels_dir(bdir: Path) -> Path:
+    return bdir / CHANNELS_DIR_NAME
+
+
+def _channels_manifest_path(bdir: Path) -> Path:
+    return _channels_dir(bdir) / CHANNELS_MANIFEST_FILENAME
+
+
 def _queue_revs_path(bdir: Path) -> Path:
     return bdir / "queue_revs.json"
 
@@ -950,19 +989,25 @@ def _invites_path(bdir: Path) -> Path:
 
 
 @contextlib.contextmanager
-def board_lock(repo_root: Path | str) -> Iterator[Path]:
-    """Acquire advisory POSIX ``flock`` on ``.eos-board/.board.lock``."""
-    bdir = board_dir(repo_root)
-    bdir.mkdir(parents=True, exist_ok=True)
-    lock_file = bdir / ".board.lock"
+def _flock_path(lock_file: Path) -> Iterator[None]:
+    """Acquire advisory POSIX ``flock`` on a single lock file path (non-nested)."""
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
     with lock_file.open("a+", encoding="utf-8") as fh:
         if _fcntl is not None:
             _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
         try:
-            yield bdir
+            yield
         finally:
             if _fcntl is not None:
                 _fcntl.flock(fh.fileno(), _fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def board_lock(repo_root: Path | str) -> Iterator[Path]:
+    """Acquire advisory POSIX ``flock`` on ``.eos-board/.board.lock``."""
+    bdir = board_dir(repo_root)
+    with _flock_path(bdir / ".board.lock"):
+        yield bdir
 
 
 @functools.lru_cache(maxsize=32)
@@ -1124,9 +1169,8 @@ def _load_messages_unlocked(bdir: Path, *, allow_repair: bool = False) -> list[d
         if hit is not None and hit[0] == sig and isinstance(hit[1], list):
             return [dict(m) for m in hit[1]]
     out: list[dict[str, Any]] = []
-    try:
-        raw_text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    raw_text = _spi_read_text(bdir.parent, path)
+    if not raw_text:
         return []
     if not raw_text.strip():
         return []
@@ -1512,17 +1556,46 @@ def _archive_events_chunk_unlocked(bdir: Path, overflow: list[dict[str, Any]]) -
             raise BoardPolicyError(f"Failed to archive public board events after CAS retries: {arc_ref.uri}")
 
 
+def _is_protected_card_event(ev: dict[str, Any]) -> bool:
+    """Return True iff a card wakeup event must stay pinned in the active window until acked/consumed."""
+    if not isinstance(ev, dict):
+        return False
+    if bool(ev.get("consumed")) or bool(ev.get("acked")) or bool(ev.get("resolved")):
+        return False
+    return bool(ev.get("requires_ack")) or bool(ev.get("pinned"))
+
+
+def _partition_events_for_rollover(
+    events: list[dict[str, Any]],
+    max_events: int | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split events into ``(overflow_to_archive, kept_active)`` protecting unconsumed wakeup events."""
+    cap = max(1, int(max_events if max_events is not None else MAX_BOARD_EVENTS))
+    if len(events) <= cap:
+        return [], events
+    protected_idx: list[int] = []
+    regular_idx: list[int] = []
+    for idx, ev in enumerate(events):
+        if _is_protected_card_event(ev):
+            protected_idx.append(idx)
+        else:
+            regular_idx.append(idx)
+    if len(regular_idx) <= cap:
+        return [], events
+    overflow_indices = set(regular_idx[:-cap])
+    overflow = [events[i] for i in sorted(overflow_indices)]
+    kept = [ev for i, ev in enumerate(events) if i not in overflow_indices]
+    return overflow, kept
+
+
 def _save_events_unlocked(bdir: Path, events: list[dict[str, Any]]) -> None:
-    """Save public card wake events, archiving overflow beyond ``MAX_BOARD_EVENTS`` instead of truncating."""
+    """Save public card wake events, protecting unconsumed wakeups and archiving overflow."""
     ev_path = _events_path(bdir)
     if ev_path.is_symlink():
         raise BoardPolicyError(f"Refusing to write symlinked board events file: {ev_path}")
-    if len(events) > MAX_BOARD_EVENTS:
-        overflow = events[:-MAX_BOARD_EVENTS]
+    overflow, trimmed = _partition_events_for_rollover(events, MAX_BOARD_EVENTS)
+    if overflow:
         _archive_events_chunk_unlocked(bdir, overflow)
-        trimmed = events[-MAX_BOARD_EVENTS:]
-    else:
-        trimmed = events
     body = "".join(json.dumps(e, ensure_ascii=False, separators=(",", ":")) + "\n" for e in trimmed)
     atomic_write_text(ev_path, body, encoding="utf-8", mode=0o600)
 
@@ -1597,6 +1670,7 @@ def emit_card_event(
     source: str = "release",
     private: bool = False,
     scope_id: str | None = None,
+    requires_ack: bool = False,
     registry: Any = None,
     mount_id: str | None = None,
 ) -> dict[str, Any]:
@@ -1686,9 +1760,12 @@ def emit_card_event(
                 "private": True,
                 "scope_id": eff_scope,
             }
+            if requires_ack:
+                entry["requires_ack"] = True
+                entry["consumed"] = False
             combined = existing + [entry]
-            if len(combined) > MAX_BOARD_EVENTS:
-                overflow = combined[:-MAX_BOARD_EVENTS]
+            overflow, updated = _partition_events_for_rollover(combined, MAX_BOARD_EVENTS)
+            if overflow:
                 _archive_scoped_events_overflow(
                     provider,
                     caps,
@@ -1697,9 +1774,6 @@ def emit_card_event(
                     overflow=overflow,
                     writer_viewer=writer_viewer,
                 )
-                updated = combined[-MAX_BOARD_EVENTS:]
-            else:
-                updated = combined
             body = "".join(json.dumps(e, ensure_ascii=False, separators=(",", ":")) + "\n" for e in updated)
             try:
                 provider.write_cas(
@@ -1736,7 +1810,16 @@ def emit_card_event(
             "source": clean_source,
             "private": False,
         }
+        if requires_ack:
+            entry["requires_ack"] = True
+            entry["consumed"] = False
         _save_events_unlocked(bdir, existing + [entry])
+    # Mirror to sharded events/<EPIC_ID> channel outside board_lock (non-nested locks).
+    if is_sharded_board(root):
+        try:
+            append_channel_message(root, f"events/{_safe_archive_bucket(clean_epic)}", entry, scope_id="public")
+        except Exception:  # noqa: BLE001
+            pass
     return entry
 
 
@@ -2022,6 +2105,13 @@ def _write_archive_chunk_unlocked(
         archive_watermark_ts=chunk_max_ts or None,
         next_archive_seq=next_seq + 1,
     )
+    chunk_ids = [str(m.get("id") or "") for m in chunk if isinstance(m, dict) and m.get("id")]
+    if chunk_ids:
+        _append_recent_archived_ids_unlocked(
+            bdir,
+            chunk_ids,
+            skip_if_missing_with_legacy=(next_seq > 1 and not _archive_recent_ids_path(bdir).is_file()),
+        )
     return meta
 
 
@@ -2423,17 +2513,27 @@ def _partition_messages_for_rollover(
     return pinned, ephemeral
 
 
-def _save_messages_unlocked(bdir: Path, messages: list[dict[str, Any]]) -> None:
-    if len(messages) > MAX_BOARD_MESSAGES:
+def _save_messages_unlocked(
+    bdir: Path,
+    messages: list[dict[str, Any]],
+    *,
+    max_messages: int | None = None,
+) -> None:
+    eff_max = (
+        max(1, int(max_messages))
+        if max_messages is not None
+        else _resolve_max_channel_messages(bdir.parent)
+    )
+    if len(messages) > eff_max:
         pinned, ephemeral = _partition_messages_for_rollover(messages, bdir=bdir)
-        if len(ephemeral) > MAX_BOARD_MESSAGES:
-            overflow = [m for _i, m in ephemeral[:-MAX_BOARD_MESSAGES]]
-            kept_eph = ephemeral[-MAX_BOARD_MESSAGES:]
+        if len(ephemeral) > eff_max:
+            overflow = [m for _i, m in ephemeral[:-eff_max]]
+            kept_eph = ephemeral[-eff_max:]
             if overflow:
                 _write_archive_chunk_unlocked(
                     bdir,
                     overflow,
-                    reason=f"Auto-rollover (>{MAX_BOARD_MESSAGES} ephemeral messages)",
+                    reason=f"Auto-rollover (>{eff_max} ephemeral messages)",
                     archived_by="auto-rollover",
                 )
             kept_pairs = sorted(pinned + kept_eph, key=lambda pair: pair[0])
@@ -3024,13 +3124,24 @@ def _is_reservation_active(rec: dict[str, Any], now: datetime | None = None) -> 
 # ---------------------------------------------------------------------------
 
 
+@runtime_checkable
+class BoardTransportSPI(Protocol):
+    """Open Tier-2 relay protocol SPI for pluggable transports (zero artificial agent-count caps)."""
+
+    def on_presence_updated(self, record: dict[str, Any]) -> None: ...
+
+    def on_message_posted(self, message: dict[str, Any]) -> None: ...
+
+    def pull_remote(self) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]: ...
+
+
 class BoardTransport:
     """Optional transport interface for syncing presence and messages across devices.
 
-    Core EOS ships ``local`` (default, ``.eos-board/`` only) and ``git_ref``
-    (``refs/eos/board``). Teams wanting sub-second multi-device sync (e.g., Redis,
+    Core SwarmCNS ships ``local`` (default, ``.cns-board/`` only) and ``git_ref``
+    (``refs/cns/board``). Teams wanting sub-second multi-device sync (e.g., Redis,
     NATS, or an HTTP relay) can configure ``board: { transport: "pkg.mod:ClassName" }``
-    in ``eos/cns_repo_config.yaml``.
+    in ``cns/cns_repo_config.yaml``. Zero artificial agent-count caps are imposed.
     """
 
     def __init__(self, repo_root: Path, config: dict[str, Any] | None = None) -> None:
@@ -3043,8 +3154,14 @@ class BoardTransport:
     def on_message_posted(self, message: dict[str, Any]) -> None:
         return None
 
+    def on_channel_message_posted(self, channel: str, message: dict[str, Any]) -> None:
+        return None
+
     def pull_remote(self) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
         return {}, []
+
+    def pull_channel_remote(self, channel: str, *, since_seq: int = 0) -> list[dict[str, Any]]:
+        return []
 
 
 def load_transport(repo_root: Path | str, board_cfg: dict[str, Any] | None = None) -> BoardTransport:
@@ -3993,6 +4110,7 @@ def post_message(
     epic: str | None = None,
     card: str | None = None,
     paths: list[str] | None = None,
+    squad: str | None = None,
     presence_status: str | None = None,
     update_presence: bool = True,
     transport: BoardTransport | None = None,
@@ -4060,7 +4178,11 @@ def post_message(
         clean_from.lower() in ("owner", "leader")
     )
     presence_record: dict[str, Any] | None = None
+    pinned_warning_info: dict[str, Any] | None = None
+    quarantined_result: dict[str, Any] | None = None
+    sharded_mirror_channel: str | None = None
     with board_lock(root) as bdir:
+        board_scale_cfg = load_board_scale_config(root)
         eff_user, eff_uid, team_role, team_cfg = _resolve_actor_identity_for_write(
             root, bdir, user=user, uid=uid, fallback_agent=clean_from
         )
@@ -4260,6 +4382,8 @@ def post_message(
             entry["queue_rev"] = str(queue_rev).strip()
         if needs_human is not None:
             entry["needs_human"] = bool(needs_human)
+        if squad is not None and str(squad).strip():
+            entry["squad"] = str(squad).strip()
         if eff_uid:
             entry["from_uid"] = eff_uid
 
@@ -4282,8 +4406,80 @@ def post_message(
             if team_role == "leader":
                 entry["approved_by"] = eff_user
 
+        # Tiered pinned-lane anti-flood quota (local enforcement).
+        # human_owner, human_collaborator, and verified leaders pin unconditionally.
+        is_exempt_sender = _is_priority_quota_exempt(
+            entry,
+            repo_root=root,
+            is_remote=False,
+            team_role=team_role,
+            eff_user=eff_user,
+            is_multi_user=(team_cfg["mode"] == "multi_user"),
+        )
+        would_pin = _entry_is_critical_class(entry)
+        if would_pin and not is_exempt_sender:
+            sender_key = _sender_quota_key(entry)
+            quota_limit = int(board_scale_cfg["max_unacked_critical_per_agent"])
+            existing_pinned, _existing_eph = _partition_messages_for_rollover(messages, bdir=bdir)
+            cur_sender_pinned = sum(
+                1 for _idx, pm in existing_pinned if _sender_quota_key(pm) == sender_key
+            )
+            if cur_sender_pinned >= quota_limit:
+                overflow_rec = _append_priority_overflow_unlocked(
+                    bdir,
+                    entry,
+                    sender_key=sender_key,
+                    source="local_post",
+                    quota_limit=quota_limit,
+                    current_pinned_count=cur_sender_pinned,
+                    scope_id=_event_effective_scope(entry),
+                )
+                alert_entry = _emit_coalesced_quota_alert_unlocked(
+                    bdir,
+                    messages,
+                    sender_key=sender_key,
+                    from_agent=clean_from,
+                    epic=eff_epic,
+                    quota_limit=quota_limit,
+                    current_pinned_count=cur_sender_pinned,
+                    overflow_id=str(overflow_rec.get("overflow_id") or ""),
+                )
+                if alert_entry is not None:
+                    _save_messages_unlocked(
+                        bdir,
+                        messages,
+                        max_messages=int(board_scale_cfg["max_channel_messages"]),
+                    )
+                pinned_warning_info = _evaluate_pinned_warning(
+                    len(existing_pinned),
+                    int(board_scale_cfg["pinned_warning_threshold"]),
+                )
+                quarantined_result = dict(entry)
+                quarantined_result["quarantined"] = True
+                quarantined_result["quarantine_reason"] = "priority_quota_exceeded"
+                quarantined_result["quarantine_path"] = str(_priority_overflow_path(bdir))
+                quarantined_result["overflow_id"] = overflow_rec.get("overflow_id")
+                quarantined_result["quota_limit"] = quota_limit
+                quarantined_result["current_pinned_count"] = cur_sender_pinned
+                if alert_entry is not None:
+                    quarantined_result["alert_id"] = alert_entry.get("id")
+                if pinned_warning_info is not None:
+                    quarantined_result["pinned_warning"] = pinned_warning_info
+                return quarantined_result
+
         messages.append(entry)
-        _save_messages_unlocked(bdir, messages)
+        _save_messages_unlocked(
+            bdir,
+            messages,
+            max_messages=int(board_scale_cfg["max_channel_messages"]),
+        )
+        if would_pin:
+            after_pinned, _after_eph = _partition_messages_for_rollover(messages, bdir=bdir)
+            pinned_warning_info = _evaluate_pinned_warning(
+                len(after_pinned),
+                int(board_scale_cfg["pinned_warning_threshold"]),
+            )
+        sharded_mirror_channel = resolve_message_channel(entry)
 
         ctrl_dirty = False
         if is_paused and is_human_sender and not _from_pause_control:
@@ -4352,10 +4548,26 @@ def post_message(
                 note=clean_msg[:180] if eff_status == "released" else None,
             )
 
+    if sharded_mirror_channel and is_sharded_board(root):
+        try:
+            append_channel_message(
+                root,
+                sharded_mirror_channel,
+                entry,
+                scope_id=_event_effective_scope(entry),
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
     if transport is not None:
         if presence_record is not None:
             transport.on_presence_updated(presence_record)
         transport.on_message_posted(entry)
+        if sharded_mirror_channel and hasattr(transport, "on_channel_message_posted"):
+            transport.on_channel_message_posted(sharded_mirror_channel, entry)
+    if pinned_warning_info is not None:
+        entry = dict(entry)
+        entry["pinned_warning"] = pinned_warning_info
     return entry
 
 
@@ -9309,6 +9521,17 @@ def collect_board_snapshot(
         if all_active_msgs and isinstance(all_active_msgs[-1], dict)
         else ""
     )
+    board_scale_cfg = load_board_scale_config(root, cfg=repo_cfg)
+    pinned_warning = _evaluate_pinned_warning(
+        len(pinned_message_ids),
+        int(board_scale_cfg["pinned_warning_threshold"]),
+    )
+    overflow_path = _priority_overflow_path(bdir)
+    priority_overflow_count = 0
+    if overflow_path.is_file():
+        ov_text = _spi_read_text(root, overflow_path)
+        if ov_text:
+            priority_overflow_count = sum(1 for line in ov_text.splitlines() if line.strip())
     return {
         "active_count": len(active),
         "presence": active,
@@ -9318,7 +9541,12 @@ def collect_board_snapshot(
         "has_more_active": len(all_active_msgs) > len(messages),
         "pinned_critical_count": len(pinned_message_ids),
         "pinned_message_ids": pinned_message_ids,
-        "max_board_messages": MAX_BOARD_MESSAGES,
+        "pinned_warning": pinned_warning,
+        "pinned_warning_threshold": int(board_scale_cfg["pinned_warning_threshold"]),
+        "max_unacked_critical_per_agent": int(board_scale_cfg["max_unacked_critical_per_agent"]),
+        "board_mode": "sharded" if is_sharded_board(root) else str(board_scale_cfg["mode"]),
+        "priority_overflow_count": priority_overflow_count,
+        "max_board_messages": int(board_scale_cfg["max_channel_messages"]),
         "last_msg_id": last_msg_id,
         "reservations": reservations,
         "control": control,
@@ -9539,10 +9767,86 @@ def _sanitize_url_in_error(text: str) -> str:
     return re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@", r"\1", str(text or ""))
 
 
+def _load_recent_archived_ids_list_unlocked(bdir: Path) -> tuple[bool, list[str]]:
+    path = _archive_recent_ids_path(bdir)
+    if not path.is_file():
+        return False, []
+    raw_text = _spi_read_text(bdir.parent, path)
+    if raw_text is None:
+        return False, []
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError:
+        return False, []
+    raw = data.get("ids") if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        return False, []
+    return True, [str(x) for x in raw if x]
+
+
+def _append_recent_archived_ids_unlocked(
+    bdir: Path,
+    new_ids: list[str],
+    *,
+    max_ids: int = DEFAULT_MAX_RECENT_ARCHIVE_IDS,
+    skip_if_missing_with_legacy: bool = False,
+    force_seed: bool = False,
+) -> None:
+    if not new_ids and not force_seed:
+        return
+    adir = _archive_dir(bdir)
+    adir.mkdir(parents=True, exist_ok=True)
+    exists, existing = _load_recent_archived_ids_list_unlocked(bdir)
+    cap = max(100, int(max_ids))
+    if exists:
+        seen = set(existing)
+        merged = list(existing)
+        for mid in new_ids:
+            if mid and mid not in seen:
+                seen.add(mid)
+                merged.append(mid)
+    elif force_seed:
+        seen = set()
+        merged = []
+        for mid in new_ids:
+            if mid and mid not in seen:
+                seen.add(mid)
+                merged.append(mid)
+    elif skip_if_missing_with_legacy:
+        # Defer initial recent_ids.json creation to _load_archived_message_ids_unlocked
+        # so pre-existing legacy archive chunks are seeded once without extra rglob calls.
+        return
+    else:
+        seen = set()
+        merged = []
+        for mid in new_ids:
+            if mid and mid not in seen:
+                seen.add(mid)
+                merged.append(mid)
+    if len(merged) > cap:
+        merged = merged[-cap:]
+    _spi_write_json(
+        bdir.parent,
+        _archive_recent_ids_path(bdir),
+        {
+            "schema_version": 1,
+            "updated_at": _utc_iso(),
+            "max_ids": cap,
+            "count": len(merged),
+            "ids": merged,
+        },
+        indent=None,
+    )
+
+
 def _load_archived_message_ids_unlocked(bdir: Path) -> set[str]:
-    """Return the set of message IDs already persisted under ``.cns-board/archive/``."""
+    """Return archived message IDs via bounded ``archive/recent_ids.json`` (one-time ``rglob`` seed fallback)."""
+    exists, cached_ids = _load_recent_archived_ids_list_unlocked(bdir)
+    if exists:
+        return set(cached_ids)
     adir = _archive_dir(bdir)
     seen_ids: set[str] = set()
+    ordered_ids: list[str] = []
     if not adir.is_dir():
         return seen_ids
     try:
@@ -9562,11 +9866,19 @@ def _load_archived_message_ids_unlocked(bdir: Path) -> set[str]:
                 try:
                     obj = json.loads(s)
                     if isinstance(obj, dict) and obj.get("id"):
-                        seen_ids.add(str(obj["id"]))
+                        mid = str(obj["id"])
+                        if mid not in seen_ids:
+                            seen_ids.add(mid)
+                            ordered_ids.append(mid)
                 except json.JSONDecodeError:
                     continue
         except Exception:  # noqa: BLE001
             continue
+    # Persist bounded recent_ids.json so subsequent calls do zero rglob scans.
+    try:
+        _append_recent_archived_ids_unlocked(bdir, ordered_ids, force_seed=True)
+    except Exception:  # noqa: BLE001
+        pass
     return seen_ids
 
 
@@ -10311,6 +10623,78 @@ def _merge_messages(
     ordered = sorted(by_id.values(), key=lambda m: (str(m.get("ts") or ""), str(m.get("id") or "")))
     pinned, ephemeral = _partition_messages_for_rollover(ordered, bdir=bdir)
 
+    board_scale_cfg = load_board_scale_config(repo_root, cfg=eff_cfg)
+    max_crit_per_agent = int(board_scale_cfg["max_unacked_critical_per_agent"])
+    eff_max_channel_msgs = int(board_scale_cfg["max_channel_messages"])
+
+    # Enforce per-sender unacked-critical anti-flood quota on remote merge as well.
+    # human_owner and verified leader directives pin unconditionally; excess spills
+    # to quarantine/priority_overflow.jsonl (never silent drop) + 1 coalesced alert.
+    local_ids = {str(m.get("id") or "") for m in local if isinstance(m, dict) and m.get("id")}
+    kept_pinned: list[tuple[int, dict[str, Any]]] = []
+    pinned_counts_by_sender: dict[str, int] = {}
+    # Seed counts with already-local pinned messages so incoming floods cannot bypass quota.
+    for _idx_m, pm in pinned:
+        if str(pm.get("id") or "") in local_ids:
+            kept_pinned.append((_idx_m, pm))
+            if not _is_priority_quota_exempt(pm, repo_root=repo_root, is_remote=bool(pm.get("remote_ingested"))):
+                skey = _sender_quota_key(pm)
+                pinned_counts_by_sender[skey] = pinned_counts_by_sender.get(skey, 0) + 1
+    remote_quota_overflow: list[tuple[str, dict[str, Any], int]] = []
+    for idx_m, pm in pinned:
+        mid = str(pm.get("id") or "")
+        if mid in local_ids:
+            continue
+        if _is_priority_quota_exempt(pm, repo_root=repo_root, is_remote=True):
+            kept_pinned.append((idx_m, pm))
+            continue
+        skey = _sender_quota_key(pm)
+        cur_cnt = pinned_counts_by_sender.get(skey, 0)
+        if cur_cnt >= max_crit_per_agent:
+            remote_quota_overflow.append((skey, pm, cur_cnt))
+            continue
+        pinned_counts_by_sender[skey] = cur_cnt + 1
+        kept_pinned.append((idx_m, pm))
+
+    if remote_quota_overflow and bdir is not None:
+        alert_seed_msgs = [m for _i, m in kept_pinned] + [m for _i, m in ephemeral]
+        for skey, om, cur_cnt in remote_quota_overflow:
+            ov = _append_priority_overflow_unlocked(
+                bdir,
+                om,
+                sender_key=skey,
+                source="remote_merge",
+                quota_limit=max_crit_per_agent,
+                current_pinned_count=cur_cnt,
+                scope_id=_event_effective_scope(om),
+            )
+            if quarantined_out is not None:
+                quarantined_out.append({
+                    "kind": "priority_quota_exceeded",
+                    "reason": f"Exceeded max_unacked_critical_per_agent={max_crit_per_agent}",
+                    "overflow_id": ov.get("overflow_id"),
+                    "record": om,
+                })
+            alert_entry = _emit_coalesced_quota_alert_unlocked(
+                bdir,
+                alert_seed_msgs,
+                sender_key=skey,
+                from_agent=str(om.get("from_agent") or om.get("from_user") or skey),
+                epic=str(om.get("epic") or "") or None,
+                quota_limit=max_crit_per_agent,
+                current_pinned_count=cur_cnt,
+                overflow_id=str(ov.get("overflow_id") or ""),
+            )
+            if alert_entry is not None:
+                ephemeral.append((len(ordered) + len(ephemeral), alert_entry))
+    elif remote_quota_overflow and quarantined_out is not None:
+        for _skey, om, _cur_cnt in remote_quota_overflow:
+            quarantined_out.append({
+                "kind": "priority_quota_exceeded",
+                "reason": f"Exceeded max_unacked_critical_per_agent={max_crit_per_agent}",
+                "record": om,
+            })
+
     # Cap ephemeral messages per peer handle (newest MAX_MESSAGES_PER_PEER kept); archive overflow when bdir is set.
     per_peer_counts: dict[str, int] = {}
     kept_eph_rev: list[tuple[int, dict[str, Any]]] = []
@@ -10325,9 +10709,9 @@ def _merge_messages(
         kept_eph_rev.append((idx_m, m))
     kept_eph_rev.reverse()
 
-    if len(kept_eph_rev) > MAX_BOARD_MESSAGES:
-        overflow_pairs.extend(kept_eph_rev[:-MAX_BOARD_MESSAGES])
-        kept_eph_rev = kept_eph_rev[-MAX_BOARD_MESSAGES:]
+    if len(kept_eph_rev) > eff_max_channel_msgs:
+        overflow_pairs.extend(kept_eph_rev[:-eff_max_channel_msgs])
+        kept_eph_rev = kept_eph_rev[-eff_max_channel_msgs:]
 
     if older_than_watermark and bdir is not None:
         _archive_older_remote_messages_unlocked(
@@ -10338,11 +10722,11 @@ def _merge_messages(
         _write_archive_chunk_unlocked(
             bdir,
             [m for _i, m in overflow_pairs],
-            reason=f"Merge rollover (>{MAX_BOARD_MESSAGES} ephemeral messages or >{MAX_MESSAGES_PER_PEER}/peer)",
+            reason=f"Merge rollover (>{eff_max_channel_msgs} ephemeral messages or >{MAX_MESSAGES_PER_PEER}/peer)",
             archived_by="sync-merge",
         )
 
-    kept_pairs = sorted(pinned + kept_eph_rev, key=lambda pair: pair[0])
+    kept_pairs = sorted(kept_pinned + kept_eph_rev, key=lambda pair: pair[0])
     return [m for _i, m in kept_pairs]
 
 
@@ -13180,4 +13564,939 @@ def update_team_governance(
         "config_path": str(cfg_path),
         "team_config": cns_config.load_team_config(reparsed),
         "reclaim_config": cns_config.load_reclaim_config(reparsed),
+    }
+
+
+# ---------------------------------------------------------------------------
+# EPIC_066_HSC S1-01 / S1-02: Anti-flood quotas, quarantine triage,
+# protected event acks, and opt-in sharded topic channels.
+# ---------------------------------------------------------------------------
+
+
+def _spi_provider(repo_root: Path):
+    try:
+        import cns_storage  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover
+        from . import cns_storage  # type: ignore[no-redef]
+    reg = cns_storage.StoreRegistry.for_repo(repo_root)
+    prov = reg.get_provider(cns_storage.DEFAULT_MOUNT)
+    return cns_storage, prov
+
+
+def _spi_obj_ref(cns_storage: Any, prov: Any, repo_root: Path, path: Path) -> Any:
+    rel = path.resolve().relative_to(repo_root.resolve()).as_posix()
+    return cns_storage.ObjRef(
+        backend=prov.capabilities().backend_id,
+        mount=cns_storage.DEFAULT_MOUNT,
+        logical_key=rel,
+    )
+
+
+def _spi_read_text(repo_root: Path, path: Path, *, max_bytes: int | None = None) -> str | None:
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        cns_storage, prov = _spi_provider(repo_root)
+        raw, _trunc = prov.read_local_path_bounded(
+            path,
+            viewer=cns_storage.ViewerContext.local_cli(),
+            max_bytes=max_bytes,
+        )
+        return raw.decode("utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _spi_write_json(
+    repo_root: Path,
+    path: Path,
+    payload: Any,
+    *,
+    scope_id: str = "public",
+    indent: int | None = 2,
+    mode: int = 0o600,
+) -> None:
+    cns_storage, prov = _spi_provider(repo_root)
+    ref = _spi_obj_ref(cns_storage, prov, repo_root, path)
+    body = (
+        json.dumps(payload, indent=indent, ensure_ascii=False)
+        if indent is not None
+        else json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    ) + "\n"
+    prov.write_cas(
+        ref,
+        body,
+        expected_version=cns_storage.UNCONDITIONAL,
+        scope_id=scope_id,
+        mode=mode,
+    )
+
+
+def _spi_append_jsonl(
+    repo_root: Path,
+    path: Path,
+    record: dict[str, Any],
+    *,
+    scope_id: str = "public",
+) -> None:
+    cns_storage, prov = _spi_provider(repo_root)
+    ref = _spi_obj_ref(cns_storage, prov, repo_root, path)
+    line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+    prov.append_record(ref, line, scope_id=scope_id)
+
+
+def _pos_board_int(raw: Any, default: int, *, minimum: int = 1) -> int:
+    if isinstance(raw, bool) or raw is None:
+        return default
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return val if val >= minimum else default
+
+
+def load_board_scale_config(
+    repo_root: Path | str | None,
+    *,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Read configurable ``board.*`` hyperscale settings from repo config (zero hardcoded-only caps)."""
+    eff_cfg = cfg if isinstance(cfg, dict) else (_load_repo_cfg(Path(repo_root)) if repo_root is not None else {})
+    bcfg = eff_cfg.get("board") if isinstance(eff_cfg, dict) and isinstance(eff_cfg.get("board"), dict) else {}
+    raw_mode = str(bcfg.get("mode") or "flat").strip().lower()
+    mode = raw_mode if raw_mode in VALID_BOARD_MODES else "flat"
+    return {
+        "mode": mode,
+        "max_channel_messages": _pos_board_int(bcfg.get("max_channel_messages"), MAX_BOARD_MESSAGES, minimum=1),
+        "max_unacked_critical_per_agent": _pos_board_int(
+            bcfg.get("max_unacked_critical_per_agent"),
+            DEFAULT_MAX_UNACKED_CRITICAL_PER_AGENT,
+            minimum=0,
+        ),
+        "pinned_warning_threshold": _pos_board_int(
+            bcfg.get("pinned_warning_threshold"),
+            DEFAULT_PINNED_WARNING_THRESHOLD,
+            minimum=1,
+        ),
+        "segment_max_bytes": _pos_board_int(
+            bcfg.get("segment_max_bytes"),
+            DEFAULT_SHARD_SEGMENT_MAX_BYTES,
+            minimum=1024,
+        ),
+        "segment_max_lines": _pos_board_int(
+            bcfg.get("segment_max_lines"),
+            DEFAULT_SHARD_SEGMENT_MAX_LINES,
+            minimum=1,
+        ),
+        "max_recent_archive_ids": _pos_board_int(
+            bcfg.get("max_recent_archive_ids"),
+            DEFAULT_MAX_RECENT_ARCHIVE_IDS,
+            minimum=100,
+        ),
+    }
+
+
+def _resolve_max_channel_messages(repo_root: Path | None) -> int:
+    if repo_root is None:
+        return MAX_BOARD_MESSAGES
+    return int(load_board_scale_config(repo_root)["max_channel_messages"])
+
+
+def _entry_is_critical_class(msg: dict[str, Any]) -> bool:
+    if not isinstance(msg, dict):
+        return False
+    if bool(msg.get("needs_human")):
+        return True
+    prio = str(msg.get("priority") or "").strip().lower()
+    kind = str(msg.get("kind") or "note").strip().lower()
+    stype = str(msg.get("sender_type") or "").strip().lower()
+    return (
+        prio == "critical"
+        or kind in ("directive", "escalation")
+        or stype in ("human_owner", "human_collaborator")
+    )
+
+
+def _sender_quota_key(msg: dict[str, Any]) -> str:
+    uid = str(msg.get("from_uid") or "").strip().lower()
+    if uid:
+        return f"uid:{uid}"
+    agent = str(msg.get("from_agent") or msg.get("from_user") or "").strip().lstrip("@").lower()
+    return agent or "_unknown"
+
+
+def _is_priority_quota_exempt(
+    msg: dict[str, Any],
+    *,
+    repo_root: Path | None = None,
+    is_remote: bool = False,
+    team_role: str | None = None,
+    eff_user: str | None = None,
+    is_multi_user: bool = False,
+) -> bool:
+    """Return True iff sender is exempt from per-agent unacked-critical quota.
+
+    - Local posts: ``human_owner``, ``human_collaborator``, and configured ``leader`` pin unconditionally.
+      In solo mode, arbitrary ``agent`` senders are NOT exempted just because the local OS user holds
+      default role ``leader``.
+    - Remote posts: ONLY cryptographically verified ``leader`` / ``human_owner`` / ``human_collaborator``
+      (``verified_sig=True``) pin unconditionally — unverified remote claims never bypass quotas.
+    """
+    stype = str(msg.get("sender_type") or "").strip().lower()
+    from_agent = str(msg.get("from_agent") or "").strip().lstrip("@").lower()
+    from_user = str(eff_user or msg.get("from_user") or "").strip()
+    if is_remote or bool(msg.get("remote_ingested")):
+        if bool(msg.get("leader_verified")):
+            return True
+        if bool(msg.get("verified_sig")):
+            if stype in ("human_owner", "human_collaborator"):
+                return True
+            if repo_root is not None and _is_leader(repo_root, user=from_user, agent=from_agent):
+                return True
+        return False
+    if stype in ("human_owner", "human_collaborator"):
+        return True
+    if from_agent in ("owner", "leader"):
+        return True
+    if is_multi_user and str(team_role or "").strip().lower() == "leader":
+        return True
+    if repo_root is not None and _is_leader(repo_root, user=from_user, agent=from_agent):
+        if is_multi_user or stype != "agent":
+            return True
+    return False
+
+
+def _evaluate_pinned_warning(pinned_count: int, threshold: int) -> dict[str, Any] | None:
+    if pinned_count > max(1, int(threshold)):
+        return {
+            "active": True,
+            "code": "pinned_lane_soft_warning",
+            "count": int(pinned_count),
+            "threshold": int(threshold),
+            "message": (
+                f"Pinned unacked critical lane has {pinned_count} messages "
+                f"(exceeds soft warning threshold {threshold}). Consider triaging or acking resolved directives."
+            ),
+        }
+    return None
+
+
+def _load_snoozed_senders_unlocked(bdir: Path) -> dict[str, dict[str, Any]]:
+    path = _snoozed_senders_path(bdir)
+    raw_text = _spi_read_text(bdir.parent, path)
+    if not raw_text:
+        return {}
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError:
+        return {}
+    raw = data.get("senders") if isinstance(data, dict) else None
+    return {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)} if isinstance(raw, dict) else {}
+
+
+def _append_priority_overflow_unlocked(
+    bdir: Path,
+    msg: dict[str, Any],
+    *,
+    sender_key: str,
+    source: str,
+    quota_limit: int,
+    current_pinned_count: int,
+    scope_id: str = "public",
+) -> dict[str, Any]:
+    """Append a non-leader excess critical message to ``.cns-board/quarantine/priority_overflow.jsonl``."""
+    qdir = _quarantine_dir(bdir)
+    qdir.mkdir(parents=True, exist_ok=True)
+    path = _priority_overflow_path(bdir)
+    if path.is_symlink():
+        raise BoardPolicyError(f"Refusing to write symlinked priority overflow file: {path}")
+    now = _utc_now()
+    overflow_id = f"POVF-{now.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(4)}"
+    rec: dict[str, Any] = {
+        "overflow_id": overflow_id,
+        "ts": _utc_iso(now),
+        "sender_key": sender_key,
+        "from_agent": str(msg.get("from_agent") or ""),
+        "from_uid": str(msg.get("from_uid") or "") or None,
+        "epic": msg.get("epic"),
+        "card": msg.get("card"),
+        "scope_id": str(scope_id or "public").strip() or "public",
+        "source": str(source or "local_post"),
+        "quota_limit": int(quota_limit),
+        "current_pinned_count": int(current_pinned_count),
+        "status": "quarantined",
+        "reason": "priority_quota_exceeded",
+        "message": dict(msg),
+    }
+    _spi_append_jsonl(bdir.parent, path, rec, scope_id="public")
+    return rec
+
+
+def _emit_coalesced_quota_alert_unlocked(
+    bdir: Path,
+    messages: list[dict[str, Any]],
+    *,
+    sender_key: str,
+    from_agent: str,
+    epic: str | None,
+    quota_limit: int,
+    current_pinned_count: int,
+    overflow_id: str,
+) -> dict[str, Any] | None:
+    """Emit at most one coalesced ``priority_quota_exceeded`` alert per sender key."""
+    snoozed = _load_snoozed_senders_unlocked(bdir)
+    if sender_key in snoozed or from_agent.strip().lower() in snoozed:
+        return None
+    coalesce_key = f"priority_quota_exceeded:{sender_key}"
+    for existing in messages:
+        if (
+            isinstance(existing, dict)
+            and existing.get("coalesce_key") == coalesce_key
+            and not bool(existing.get("acked"))
+            and not bool(existing.get("resolved"))
+        ):
+            existing["overflow_count"] = int(existing.get("overflow_count") or 1) + 1
+            existing["latest_overflow_id"] = overflow_id
+            existing["ts_updated"] = _utc_iso()
+            existing["message"] = (
+                f"[priority_quota_exceeded] Sender '{from_agent}' exceeded "
+                f"board.max_unacked_critical_per_agent={quota_limit} "
+                f"({current_pinned_count} pinned; {existing['overflow_count']} quarantined, latest={overflow_id})."
+            )
+            return existing
+    now = _utc_now()
+    alert_id = f"MSG-{now.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
+    alert_entry: dict[str, Any] = {
+        "id": alert_id,
+        "ts": _utc_iso(now),
+        "from_agent": "system",
+        "from_tool": "cns-board",
+        "from_user": "system",
+        "from_host": _current_host(),
+        "to": "@owner",
+        "epic": epic,
+        "card": None,
+        "paths": [],
+        "kind": "warning",
+        "reply_to": None,
+        "thread_id": alert_id,
+        "sender_type": "agent",
+        "priority": "normal",
+        "pause_epoch": 0,
+        "requires_checkin": False,
+        "approval_state": "approved",
+        "alert_code": "priority_quota_exceeded",
+        "coalesce_key": coalesce_key,
+        "overflow_count": 1,
+        "latest_overflow_id": overflow_id,
+        "message": (
+            f"[priority_quota_exceeded] Sender '{from_agent}' exceeded "
+            f"board.max_unacked_critical_per_agent={quota_limit} "
+            f"({current_pinned_count} pinned; 1 quarantined, latest={overflow_id})."
+        ),
+    }
+    messages.append(alert_entry)
+    return alert_entry
+
+
+def _load_overflow_dispositions_unlocked(bdir: Path) -> dict[str, dict[str, Any]]:
+    path = _priority_overflow_dispositions_path(bdir)
+    raw_text = _spi_read_text(bdir.parent, path)
+    if not raw_text:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for line in raw_text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and obj.get("overflow_id"):
+            out[str(obj["overflow_id"])] = obj
+    return out
+
+
+def list_priority_overflow(
+    repo_root: Path | str,
+    *,
+    status: str | None = None,
+    sender: str | None = None,
+    viewer: Any = None,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    """Read quarantined ``priority_overflow.jsonl`` entries filtered strictly by ``ViewerContext`` (PRIV-06)."""
+    root = resolve_primary_repo_root(repo_root)
+    bdir = board_dir(root)
+    path = _priority_overflow_path(bdir)
+    if not path.is_file():
+        return []
+    if viewer is None:
+        try:
+            import cns_storage  # type: ignore[import-not-found]
+        except ImportError:  # pragma: no cover
+            from . import cns_storage  # type: ignore[no-redef]
+        eff_viewer = cns_storage.ViewerContext.local_cli()
+    else:
+        eff_viewer = viewer
+
+    dispositions = _load_overflow_dispositions_unlocked(bdir)
+    status_filter = str(status or "").strip().lower()
+    sender_filter = str(sender or "").strip().lstrip("@").lower()
+    out: list[dict[str, Any]] = []
+    raw_text = _spi_read_text(bdir.parent, path)
+    if not raw_text:
+        return []
+    for line in raw_text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            rec = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict) or not rec.get("overflow_id"):
+            continue
+        eff_scope = _event_effective_scope(rec)
+        if not eff_viewer.can_see(eff_scope):
+            continue
+        oid = str(rec["overflow_id"])
+        disp = dispositions.get(oid)
+        eff_status = str(disp.get("result_status") or disp.get("action") or "quarantined") if disp else str(rec.get("status") or "quarantined")
+        item = dict(rec)
+        item["status"] = eff_status
+        if disp is not None:
+            item["disposition"] = dict(disp)
+        if status_filter and eff_status.lower() != status_filter:
+            continue
+        if sender_filter:
+            sk = str(rec.get("sender_key") or "").lower()
+            fa = str(rec.get("from_agent") or "").lstrip("@").lower()
+            if sender_filter not in (sk, fa):
+                continue
+        out.append(item)
+    if limit and limit > 0:
+        return out[-int(limit) :]
+    return out
+
+
+def triage_priority_overflow(
+    repo_root: Path | str,
+    *,
+    overflow_id: str,
+    action: str,
+    actor: str = "owner",
+    reason: str = "",
+    viewer: Any = None,
+) -> dict[str, Any]:
+    """Non-destructively triage a quarantined priority-overflow item (leader-only in ``multi_user``)."""
+    clean_oid = str(overflow_id or "").strip()
+    clean_action = str(action or "").strip().lower()
+    if not clean_oid:
+        raise ValueError("overflow_id is required")
+    if clean_action not in VALID_QUARANTINE_TRIAGE_ACTIONS:
+        raise ValueError(
+            f"Invalid quarantine triage action {action!r}; expected one of {', '.join(VALID_QUARANTINE_TRIAGE_ACTIONS)}"
+        )
+    root = resolve_primary_repo_root(repo_root)
+    actor_handle, actor_role, _actor_rank, team_cfg = _resolve_control_actor(root, actor)
+    if team_cfg["mode"] == "multi_user" and not cns_config.can_override_pause(actor_role):
+        raise BoardPolicyError(
+            f"Only team leader can triage quarantined messages (got {actor_handle!r}, role={actor_role!r})"
+        )
+    if viewer is None:
+        try:
+            import cns_storage  # type: ignore[import-not-found]
+        except ImportError:  # pragma: no cover
+            from . import cns_storage  # type: ignore[no-redef]
+        eff_viewer = cns_storage.ViewerContext.local_cli()
+    else:
+        eff_viewer = viewer
+
+    result_status_map = {
+        "promote": "promoted",
+        "ack_dismiss": "dismissed",
+        "snooze_sender": "snoozed",
+    }
+    promoted_msg: dict[str, Any] | None = None
+    with board_lock(root) as bdir:
+        path = _priority_overflow_path(bdir)
+        if not path.is_file():
+            raise KeyError(f"Quarantined overflow item {clean_oid!r} not found")
+        target: dict[str, Any] | None = None
+        ov_text = _spi_read_text(root, path) or ""
+        for line in ov_text.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                rec = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(rec, dict) and str(rec.get("overflow_id") or "") == clean_oid:
+                target = rec
+                break
+        if target is None:
+            raise KeyError(f"Quarantined overflow item {clean_oid!r} not found")
+        eff_scope = _event_effective_scope(target)
+        if not eff_viewer.can_see(eff_scope):
+            raise BoardPolicyError(
+                f"Viewer lacks clearance for quarantined overflow item {clean_oid!r} (scope={eff_scope!r})"
+            )
+
+        now_str = _utc_iso()
+        if clean_action == "promote":
+            orig = dict(target.get("message") or {})
+            orig["promoted_from_quarantine"] = clean_oid
+            orig["promoted_by"] = actor_handle
+            orig["promoted_at"] = now_str
+            orig.setdefault("ts", now_str)
+            orig.setdefault("id", f"MSG-{_utc_now().strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}")
+            messages = _load_messages_unlocked(bdir, allow_repair=True)
+            messages.append(orig)
+            _save_messages_unlocked(bdir, messages)
+            promoted_msg = orig
+        elif clean_action == "snooze_sender":
+            skey = str(target.get("sender_key") or target.get("from_agent") or "").strip().lower()
+            if skey:
+                snoozed = _load_snoozed_senders_unlocked(bdir)
+                snoozed[skey] = {
+                    "sender_key": skey,
+                    "snoozed_by": actor_handle,
+                    "snoozed_at": now_str,
+                    "reason": str(reason or "").strip(),
+                    "overflow_id": clean_oid,
+                }
+                _quarantine_dir(bdir).mkdir(parents=True, exist_ok=True)
+                _spi_write_json(
+                    root,
+                    _snoozed_senders_path(bdir),
+                    {"schema_version": 1, "updated_at": now_str, "senders": snoozed},
+                    indent=2,
+                )
+
+        disp_rec: dict[str, Any] = {
+            "overflow_id": clean_oid,
+            "action": clean_action,
+            "result_status": result_status_map[clean_action],
+            "actor": actor_handle,
+            "reason": str(reason or "").strip(),
+            "scope_id": eff_scope,
+            "ts": now_str,
+        }
+        disp_path = _priority_overflow_dispositions_path(bdir)
+        disp_path.parent.mkdir(parents=True, exist_ok=True)
+        _spi_append_jsonl(root, disp_path, disp_rec, scope_id="public")
+
+    out: dict[str, Any] = {"ok": True, "disposition": disp_rec}
+    if promoted_msg is not None:
+        out["promoted_message"] = promoted_msg
+    return out
+
+
+def ack_card_event(
+    repo_root: Path | str,
+    *,
+    event_id: str,
+    acked_by: str = "consumer",
+    scope_id: str = "public",
+    registry: Any = None,
+    mount_id: str | None = None,
+) -> dict[str, Any]:
+    """Mark a protected ``card_freed`` / ``card_unblocked`` wakeup event as consumed/acked."""
+    clean_id = str(event_id or "").strip()
+    if not clean_id:
+        raise ValueError("event_id is required")
+    root = resolve_primary_repo_root(repo_root)
+    if scope_id != "public":
+        try:
+            import cns_storage  # type: ignore[import-not-found]
+        except ImportError:  # pragma: no cover
+            from . import cns_storage  # type: ignore[no-redef]
+        eff_scope = cns_storage.validate_scope_id(str(scope_id).strip())
+        reg = _resolve_board_registry(root, registry)
+        eff_mount = str(mount_id).strip() if mount_id else cns_storage.DEFAULT_MOUNT
+        provider = reg.get_provider(eff_mount)
+        caps = provider.capabilities()
+        ref = cns_storage.ObjRef(
+            backend=caps.backend_id,
+            mount=eff_mount,
+            logical_key=_scoped_events_logical_key(eff_scope),
+        )
+        writer_viewer = cns_storage.ViewerContext.create(
+            viewer_id="board-event-writer",
+            visible=frozenset({eff_scope}),
+        )
+        for _attempt in range(8):
+            cur = provider.read(ref, viewer=writer_viewer)
+            if not isinstance(cur, cns_storage.Readable):
+                raise BoardPolicyError(f"Scoped board events log {ref.uri} is not readable")
+            existing = _parse_events_text(cur.as_text())
+            found = None
+            for ev in existing:
+                if str(ev.get("id") or "") == clean_id:
+                    ev["consumed"] = True
+                    ev["acked"] = True
+                    ev["acked_by"] = str(acked_by or "consumer")
+                    ev["acked_at"] = _utc_iso()
+                    found = dict(ev)
+                    break
+            if found is None:
+                return {"ok": False, "found": False, "event_id": clean_id}
+            overflow, updated = _partition_events_for_rollover(existing, MAX_BOARD_EVENTS)
+            if overflow:
+                _archive_scoped_events_overflow(
+                    provider, caps, eff_mount=eff_mount, eff_scope=eff_scope, overflow=overflow, writer_viewer=writer_viewer
+                )
+            body = "".join(json.dumps(e, ensure_ascii=False, separators=(",", ":")) + "\n" for e in updated)
+            try:
+                provider.write_cas(ref, body, expected_version=cur.version_token, scope_id=eff_scope, mode=0o600)
+                return {"ok": True, "found": True, "event": found}
+            except cns_storage.VersionConflictError:
+                continue
+        raise BoardPolicyError(f"Failed to ack scoped board event after CAS retries: {ref.uri}")
+
+    with board_lock(root) as bdir:
+        ev_path = _events_path(bdir)
+        existing = _read_events_readonly(ev_path)
+        found_pub = None
+        for ev in existing:
+            if str(ev.get("id") or "") == clean_id:
+                ev["consumed"] = True
+                ev["acked"] = True
+                ev["acked_by"] = str(acked_by or "consumer")
+                ev["acked_at"] = _utc_iso()
+                found_pub = dict(ev)
+                break
+        if found_pub is None:
+            return {"ok": False, "found": False, "event_id": clean_id}
+        _save_events_unlocked(bdir, existing)
+        return {"ok": True, "found": True, "event": found_pub}
+
+
+# --- Tier-1 Sharded Topic Channels (.cns-board/channels/) ---
+
+
+def is_sharded_board(repo_root: Path | str) -> bool:
+    """Single ``stat()`` gate: True iff ``.cns-board/channels/manifest.json`` exists."""
+    root = resolve_primary_repo_root(repo_root)
+    manifest = _channels_manifest_path(board_dir(root))
+    try:
+        st = os.stat(manifest)
+        return stat.S_ISREG(st.st_mode)
+    except OSError:
+        return False
+
+
+def normalize_channel_name(channel: str) -> str:
+    """Validate and normalize a topic channel name (rejecting traversal)."""
+    raw = str(channel or "").strip().replace("\\", "/")
+    if raw.startswith("epic:"):
+        raw = "epic/" + raw[5:]
+    elif raw.startswith("squad:"):
+        raw = "squad/" + raw[6:]
+    elif raw.startswith("events:"):
+        raw = "events/" + raw[7:]
+    elif raw.startswith("area:"):
+        raw = "area/" + raw[5:]
+    elif raw.startswith("domain:"):
+        raw = "domain/" + raw[7:]
+    raw = raw.strip("/")
+    if not raw or ".." in raw.split("/"):
+        raise ValueError(f"Invalid channel name {channel!r}")
+    if raw == "global":
+        return "global"
+    parts = raw.split("/")
+    if len(parts) != 2 or parts[0] not in _CHANNEL_PREFIXES or parts[0] == "global":
+        raise ValueError(
+            f"Invalid channel name {channel!r}; expected 'global' or '<prefix>/<id>' "
+            f"with prefix in {', '.join(_CHANNEL_PREFIXES[1:])}"
+        )
+    if not _CHANNEL_ID_SEGMENT_RE.fullmatch(parts[1]):
+        raise ValueError(f"Invalid channel identifier segment {parts[1]!r} in {channel!r}")
+    return f"{parts[0]}/{parts[1]}"
+
+
+def _channel_dir(bdir: Path, channel: str) -> Path:
+    norm = normalize_channel_name(channel)
+    cdir = _channels_dir(bdir) / Path(*norm.split("/"))
+    if cdir.is_symlink():
+        raise BoardPolicyError(f"Refusing symlinked channel directory: {cdir}")
+    return cdir
+
+
+@contextlib.contextmanager
+def channel_lock(repo_root: Path | str, channel: str) -> Iterator[Path]:
+    """Acquire per-channel advisory POSIX ``flock`` (strictly non-nested with ``epic_lock``/``board_lock``)."""
+    root = resolve_primary_repo_root(repo_root)
+    bdir = board_dir(root)
+    cdir = _channel_dir(bdir, channel)
+    with _flock_path(cdir / ".lock"):
+        yield cdir
+
+
+def init_sharded_channels(
+    repo_root: Path | str,
+    *,
+    channels: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Create ``.cns-board/channels/manifest.json`` enabling opt-in Tier-1 sharded mode."""
+    root = resolve_primary_repo_root(repo_root)
+    bdir = board_dir(root)
+    scale_cfg = load_board_scale_config(root)
+    croot = _channels_dir(bdir)
+    croot.mkdir(parents=True, exist_ok=True)
+    seed_channels = ["global"]
+    for ch in channels or ():
+        norm = normalize_channel_name(ch)
+        if norm not in seed_channels:
+            seed_channels.append(norm)
+    for ch in seed_channels:
+        _channel_dir(bdir, ch).mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "schema_version": 1,
+        "mode": "sharded",
+        "created_at": _utc_iso(),
+        "segment_max_bytes": int(scale_cfg["segment_max_bytes"]),
+        "segment_max_lines": int(scale_cfg["segment_max_lines"]),
+        "channels": sorted(set(seed_channels)),
+    }
+    manifest_path = _channels_manifest_path(bdir)
+    _spi_write_json(root, manifest_path, manifest, indent=2)
+    return {"ok": True, "manifest_path": str(manifest_path), "manifest": manifest}
+
+
+def list_channels(repo_root: Path | str) -> list[str]:
+    """List initialized sharded topic channels under ``.cns-board/channels/``."""
+    root = resolve_primary_repo_root(repo_root)
+    croot = _channels_dir(board_dir(root))
+    if not croot.is_dir():
+        return []
+    found: set[str] = set()
+    if (croot / "global").is_dir():
+        found.add("global")
+    for prefix in _CHANNEL_PREFIXES[1:]:
+        pdir = croot / prefix
+        if not pdir.is_dir():
+            continue
+        for child in sorted(pdir.iterdir()):
+            if child.is_dir() and not child.is_symlink() and _CHANNEL_ID_SEGMENT_RE.fullmatch(child.name):
+                found.add(f"{prefix}/{child.name}")
+    return sorted(found)
+
+
+def resolve_message_channel(entry: dict[str, Any]) -> str:
+    """Map a board message dict to its canonical Tier-1 topic channel."""
+    if not isinstance(entry, dict):
+        return "global"
+    stype = str(entry.get("sender_type") or "").strip().lower()
+    if stype in ("human_owner", "human_collaborator") or bool(entry.get("needs_human")):
+        return "global"
+    squad = str(entry.get("squad") or "").strip()
+    if squad:
+        try:
+            return normalize_channel_name(f"squad/{_safe_archive_bucket(squad)}")
+        except ValueError:
+            pass
+    to_raw = str(entry.get("to") or "").strip()
+    if to_raw.lower().startswith("epic:"):
+        try:
+            return normalize_channel_name(f"epic/{_safe_archive_bucket(to_raw[5:])}")
+        except ValueError:
+            pass
+    epic_raw = str(entry.get("epic") or "").strip()
+    if epic_raw:
+        ep_name = Path(epic_raw).name if "/" in epic_raw else epic_raw
+        try:
+            return normalize_channel_name(f"epic/{_safe_archive_bucket(ep_name)}")
+        except ValueError:
+            pass
+    return "global"
+
+
+def _load_channel_meta_unlocked(root: Path, cdir: Path) -> dict[str, Any]:
+    mpath = cdir / "meta.json"
+    raw_text = _spi_read_text(root, mpath)
+    if not raw_text:
+        return {"active_seg": 1, "next_seq": 1, "seg_line_count": 0}
+    try:
+        data = json.loads(raw_text)
+        if isinstance(data, dict):
+            return {
+                "active_seg": max(1, int(data.get("active_seg") or 1)),
+                "next_seq": max(1, int(data.get("next_seq") or 1)),
+                "seg_line_count": max(0, int(data.get("seg_line_count") or 0)),
+            }
+    except (json.JSONDecodeError, ValueError):
+        pass
+    return {"active_seg": 1, "next_seq": 1, "seg_line_count": 0}
+
+
+def append_channel_message(
+    repo_root: Path | str,
+    channel: str,
+    message: dict[str, Any],
+    *,
+    scope_id: str | None = None,
+    segment_max_bytes: int | None = None,
+    segment_max_lines: int | None = None,
+) -> dict[str, Any]:
+    """Append a message to a sharded channel using rotating segments + ``.idx`` sidecar via Storage SPI."""
+    root = resolve_primary_repo_root(repo_root)
+    norm_ch = normalize_channel_name(channel)
+    scale_cfg = load_board_scale_config(root)
+    max_bytes = max(1024, int(segment_max_bytes if segment_max_bytes is not None else scale_cfg["segment_max_bytes"]))
+    max_lines = max(1, int(segment_max_lines if segment_max_lines is not None else scale_cfg["segment_max_lines"]))
+    eff_scope = str(scope_id or _event_effective_scope(message) or "public").strip() or "public"
+    with channel_lock(root, norm_ch) as cdir:
+        meta = _load_channel_meta_unlocked(root, cdir)
+        seg_num = int(meta["active_seg"])
+        seq = int(meta["next_seq"])
+        line_count = int(meta["seg_line_count"])
+        seg_path = cdir / f"seg-{seg_num:04d}.jsonl"
+        cur_size = seg_path.stat().st_size if seg_path.is_file() else 0
+        if (cur_size >= max_bytes or line_count >= max_lines) and (cur_size > 0 or line_count > 0):
+            seg_num += 1
+            line_count = 0
+            seg_path = cdir / f"seg-{seg_num:04d}.jsonl"
+        idx_path = cdir / f"seg-{seg_num:04d}.idx"
+        if seg_path.is_symlink() or idx_path.is_symlink():
+            raise BoardPolicyError(f"Refusing symlinked channel segment in {cdir}")
+        rec = dict(message)
+        rec["channel"] = norm_ch
+        rec["channel_seq"] = seq
+        rec.setdefault("scope_id", eff_scope)
+        byte_offset = seg_path.stat().st_size if seg_path.is_file() else 0
+        # Container segment stores public framing while each record carries its exact
+        # scope_id and every reader enforces per-record ViewerContext filtering (PRIV-06).
+        _spi_append_jsonl(root, seg_path, rec, scope_id="public")
+        idx_entry = {
+            "seq": seq,
+            "id": str(rec.get("id") or ""),
+            "byte_offset": byte_offset,
+            "ts": str(rec.get("ts") or ""),
+            "scope_id": eff_scope,
+        }
+        _spi_append_jsonl(root, idx_path, idx_entry, scope_id="public")
+        new_meta = {
+            "schema_version": 1,
+            "channel": norm_ch,
+            "active_seg": seg_num,
+            "next_seq": seq + 1,
+            "seg_line_count": line_count + 1,
+            "updated_at": _utc_iso(),
+        }
+        _spi_write_json(root, cdir / "meta.json", new_meta, indent=2)
+        return {
+            "ok": True,
+            "channel": norm_ch,
+            "segment": seg_path.name,
+            "seq": seq,
+            "byte_offset": byte_offset,
+            "message": rec,
+        }
+
+
+def read_channel_messages(
+    repo_root: Path | str,
+    channel: str,
+    *,
+    since_seq: int = 0,
+    since_offset: tuple[str, int] | None = None,
+    viewer: Any = None,
+    limit: int = 500,
+    _include_redacted_raw: bool = False,
+) -> dict[str, Any]:
+    """Read messages from a sharded topic channel using ``.idx`` sidecars to avoid reparsing old lines."""
+    root = resolve_primary_repo_root(repo_root)
+    norm_ch = normalize_channel_name(channel)
+    bdir = board_dir(root)
+    cdir = _channel_dir(bdir, norm_ch)
+    if not cdir.is_dir():
+        return {"channel": norm_ch, "messages": [], "redacted_count": 0, "last_seq": int(since_seq or 0), "cursor": None}
+    if viewer is None:
+        try:
+            import cns_storage  # type: ignore[import-not-found]
+        except ImportError:  # pragma: no cover
+            from . import cns_storage  # type: ignore[no-redef]
+        eff_viewer = cns_storage.ViewerContext.local_cli()
+    else:
+        eff_viewer = viewer
+
+    seg_files = sorted(
+        (p for p in cdir.iterdir() if p.is_file() and _CHANNEL_SEGMENT_RE.match(p.name)),
+        key=lambda p: p.name,
+    )
+    out: list[dict[str, Any]] = []
+    redacted_count = 0
+    last_seq = int(since_seq or 0)
+    last_cursor: tuple[str, int] | None = since_offset
+    start_seg_name = since_offset[0] if since_offset else None
+    start_byte = int(since_offset[1]) if since_offset else 0
+
+    for seg_path in seg_files:
+        if start_seg_name and seg_path.name < start_seg_name:
+            continue
+        seek_offset = start_byte if (start_seg_name and seg_path.name == start_seg_name) else 0
+        if not start_seg_name and since_seq and since_seq > 0:
+            idx_path = seg_path.with_suffix(".idx")
+            if idx_path.is_file():
+                found_offset: int | None = None
+                seg_max_seq = 0
+                idx_text = _spi_read_text(root, idx_path) or ""
+                for raw_idx in idx_text.splitlines():
+                    if not raw_idx.strip():
+                        continue
+                    try:
+                        ix = json.loads(raw_idx)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(ix, dict):
+                        continue
+                    ix_seq = int(ix.get("seq") or 0)
+                    if ix_seq > seg_max_seq:
+                        seg_max_seq = ix_seq
+                    if ix_seq > since_seq and found_offset is None:
+                        found_offset = max(0, int(ix.get("byte_offset") or 0))
+                if seg_max_seq <= since_seq:
+                    last_seq = max(last_seq, seg_max_seq)
+                    continue
+                if found_offset is not None:
+                    seek_offset = found_offset
+        seg_text = _spi_read_text(root, seg_path)
+        if seg_text is None:
+            continue
+        seg_bytes = seg_text.encode("utf-8")
+        end_offset = len(seg_bytes)
+        raw_bytes = seg_bytes[seek_offset:] if seek_offset > 0 else seg_bytes
+        last_cursor = (seg_path.name, end_offset)
+        for line in raw_bytes.decode("utf-8", errors="replace").splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            seq_val = int(obj.get("channel_seq") or 0)
+            if since_seq and seq_val <= since_seq:
+                continue
+            if seq_val > last_seq:
+                last_seq = seq_val
+            eff_scope = _event_effective_scope(obj)
+            if not _include_redacted_raw and not eff_viewer.can_see(eff_scope):
+                redacted_count += 1
+                continue
+            out.append(obj)
+    if limit and limit > 0:
+        out = out[-int(limit) :]
+    return {
+        "channel": norm_ch,
+        "messages": out,
+        "redacted_count": redacted_count,
+        "last_seq": last_seq,
+        "cursor": list(last_cursor) if last_cursor is not None else None,
     }

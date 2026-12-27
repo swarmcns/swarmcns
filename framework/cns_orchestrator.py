@@ -4676,6 +4676,7 @@ def orchestrator_tick(
     repo_root: Path | str,
     *,
     epic: str | Path | None = None,
+    scope: str | None = None,
     apply: bool = False,
     signals: dict[str, Any] | None = None,
     by: str = "master-orchestrator",
@@ -4687,7 +4688,16 @@ def orchestrator_tick(
 
     When ``orchestrator.enabled`` is ``False`` (default in ``solo`` mode unless opted in,
     or via kill-switch), returns immediately with zero repo scanning or overhead.
+    When ``scope="<tier>/<id>"`` is provided (e.g. ``squad/S1``, ``epic/EPIC_066_HSC``,
+    ``area/core``, ``domain/platform``, ``program/root``), evaluates only that subtree
+    and attaches the corresponding ``k=4..8`` coordination tree token budget.
     """
+    scope_tier_name, scope_target_id = parse_orchestrator_scope(scope)
+    tier_budget = (
+        dict(COORDINATION_TREE_TIER_BUDGETS[scope_tier_name])
+        if scope_tier_name in COORDINATION_TREE_TIER_BUDGETS
+        else None
+    )
     root = Path(repo_root).expanduser().resolve()
     pol = effective_policy(root, master_policy_path=master_policy_path)
     if not pol["enabled"]:
@@ -4698,6 +4708,8 @@ def orchestrator_tick(
             "repo_root": str(root),
             "generated_at": _utc_iso(),
             "zero_overhead": True,
+            "scope": f"{scope_tier_name}/{scope_target_id}" if scope_tier_name else None,
+            "token_budget": tier_budget,
             "policy_summary": {
                 "enabled": False,
                 "mode": pol["mode"],
@@ -4710,6 +4722,7 @@ def orchestrator_tick(
             "circuit_breakers": {"tripped": False, "reasons": []},
             "actions": [],
             "escalations": [],
+            "coalesced_escapes": [],
             "applied_results": [],
         }
 
@@ -4720,9 +4733,44 @@ def orchestrator_tick(
     sentinels = cns_sentinel.list_sentinels(root)
     blocked_sentinels = [s for s in sentinels if str(s.get("status") or "").upper() == "BLOCKED"]
 
-    epics = _resolve_target_epics(root, epic)
+    eff_epic_arg = epic
+    if eff_epic_arg is None and scope_tier_name == "epic" and scope_target_id:
+        eff_epic_arg = scope_target_id
+    epics = _resolve_target_epics(root, eff_epic_arg)
+    if scope_tier_name in ("area", "domain") and scope_target_id and eff_epic_arg is None:
+        target_cf = scope_target_id.casefold()
+        filtered_epics: list[epic_mod.Epic] = []
+        for ep in epics:
+            ep_meta = getattr(ep, "meta", None) if isinstance(getattr(ep, "meta", None), dict) else {}
+            tag_val = str(ep_meta.get(scope_tier_name) or "").strip().casefold()
+            if tag_val == target_cf or target_cf in ep.name.casefold():
+                filtered_epics.append(ep)
+        epics = filtered_epics
     eff_shared = cns_board._resolve_repo_shared_additive_paths(root)
     collisions = _find_active_card_collisions(epics, shared_additive_paths=eff_shared)
+    if scope_tier_name == "squad" and scope_target_id:
+        sq_cf = scope_target_id.casefold()
+        allowed_card_keys: set[tuple[str, str]] = set()
+        for ep in epics:
+            try:
+                cards, _ = epic_mod.load_cards(ep)
+                for cid, cobj in cards.items():
+                    if cobj.error:
+                        continue
+                    c_squad = str(cobj.meta.get("squad") or cobj.opt("lane") or "").strip().casefold()
+                    c_owner = str(cobj.opt("owner") or "").strip().casefold()
+                    if c_squad == sq_cf or c_owner == sq_cf or cid.casefold().startswith(f"{sq_cf}-"):
+                        allowed_card_keys.add((ep.name, cid))
+            except Exception:
+                continue
+        collisions = [
+            col
+            for col in collisions
+            if (col["card_a"]["epic"], col["card_a"]["card_id"]) in allowed_card_keys
+            or (col["card_b"]["epic"], col["card_b"]["card_id"]) in allowed_card_keys
+        ]
+    else:
+        allowed_card_keys = set()
 
     stale_claims: list[dict[str, Any]] = []
     pending_inbox_items: list[dict[str, Any]] = []
@@ -4762,6 +4810,8 @@ def orchestrator_tick(
             assessments = epic_mod.sweep_stale_claims(ep, repo_root=root, dry_run=True, now=now)
             for row in assessments:
                 if row.get("stalled"):
+                    if scope_tier_name == "squad" and allowed_card_keys and (ep.name, str(row.get("card_id") or "")) not in allowed_card_keys:
+                        continue
                     stale_claims.append(row)
         except Exception:
             pass
@@ -4769,6 +4819,8 @@ def orchestrator_tick(
             for item in epic_mod.load_effective_owner_inbox(ep):
                 ep_inbox_items.append(item)
                 if item.get("status") == "pending":
+                    if scope_tier_name == "squad" and allowed_card_keys and item.get("card") and (ep.name, str(item.get("card") or "")) not in allowed_card_keys:
+                        continue
                     pending_inbox_items.append({"epic": ep.name, **item})
         except Exception:
             pass
@@ -5276,6 +5328,13 @@ def orchestrator_tick(
     except Exception:  # noqa: BLE001
         methodology_recs = []
 
+    coalesced_escapes = coalesce_root_human_escapes(escalations)
+    if apply and coalesced_escapes:
+        try:
+            _persist_coalesced_escapes(root, coalesced_escapes)
+        except Exception:  # noqa: BLE001
+            pass
+
     return {
         "ok": True,
         "enabled": True,
@@ -5283,6 +5342,8 @@ def orchestrator_tick(
         "repo_root": str(root),
         "generated_at": _utc_iso(),
         "zero_overhead": False,
+        "scope": f"{scope_tier_name}/{scope_target_id}" if scope_tier_name else None,
+        "token_budget": tier_budget,
         "control_loop_routing": control_routing,
         "methodology_recommendations": methodology_recs[:3],
         "policy_summary": {
@@ -5324,34 +5385,442 @@ def orchestrator_tick(
         },
         "actions": actions,
         "escalations": escalations,
+        "coalesced_escapes": coalesced_escapes,
         "applied_results": applied_results,
     }
+
+
+# ---------------------------------------------------------------------------
+# EPIC_066_HSC S1-02: k=4..8 Coordination Tree Budgets & Root Escape Coalescing
+# ---------------------------------------------------------------------------
+
+COORDINATION_TREE_MIN_FAN_IN = 4
+COORDINATION_TREE_MAX_FAN_IN = 8
+COORDINATION_TREE_DEFAULT_FAN_IN = 6
+COORDINATION_TREE_TIER_BUDGETS: dict[str, dict[str, int]] = {
+    "worker": {"total": 4000, "pinned": 1500, "digest": 1500, "state": 1000},
+    "squad": {"total": 8000, "pinned": 1500, "digest": 4000, "state": 2500},
+    "area": {"total": 12000, "pinned": 2000, "digest": 6000, "state": 4000},
+    "domain": {"total": 16000, "pinned": 3000, "digest": 8000, "state": 5000},
+    "program": {"total": 24000, "pinned": 4000, "digest": 12000, "state": 8000},
+}
+VALID_ORCHESTRATOR_SCOPE_TIERS: tuple[str, ...] = ("epic", "squad", "area", "domain", "program")
+COALESCED_ESCAPES_FILENAME = "coalesced_escapes.json"
+VALID_ESCAPE_DECISIONS: tuple[str, ...] = ("approve", "deny")
+
+
+class EscapeCasConflictError(RuntimeError):
+    """Raised when ``decide_coalesced_escape`` detects an anti-ABA CAS tuple mismatch (HTTP 409)."""
+
+    status_code: int = 409
+
+
+def parse_orchestrator_scope(scope: str | None) -> tuple[str | None, str | None]:
+    """Parse ``<tier>/<id>`` scope selector into ``(tier, target_id)``."""
+    if scope is None:
+        return None, None
+    raw = str(scope).strip().strip("/")
+    if not raw:
+        return None, None
+    if "/" not in raw:
+        raise ValueError(
+            f"Invalid orchestrator scope {scope!r}; expected '<tier>/<id>' "
+            f"with tier in {', '.join(VALID_ORCHESTRATOR_SCOPE_TIERS)}"
+        )
+    tier_raw, target_raw = raw.split("/", 1)
+    tier = tier_raw.strip().lower()
+    target = target_raw.strip()
+    if tier not in VALID_ORCHESTRATOR_SCOPE_TIERS or not target or ".." in target.split("/"):
+        raise ValueError(
+            f"Invalid orchestrator scope {scope!r}; expected '<tier>/<id>' "
+            f"with tier in {', '.join(VALID_ORCHESTRATOR_SCOPE_TIERS)}"
+        )
+    return tier, target
+
+
+def coordination_tree_plan(
+    agent_count: int,
+    *,
+    fan_in: int = COORDINATION_TREE_DEFAULT_FAN_IN,
+) -> dict[str, Any]:
+    """Compute bounded ``log_k(N)`` coordination tree shape and per-tier token budgets (``k=4..8``)."""
+    n = int(agent_count)
+    k = int(fan_in)
+    if n < 0:
+        raise ValueError("agent_count must be non-negative")
+    if k < COORDINATION_TREE_MIN_FAN_IN or k > COORDINATION_TREE_MAX_FAN_IN:
+        raise ValueError(
+            f"fan_in must be in [{COORDINATION_TREE_MIN_FAN_IN}, {COORDINATION_TREE_MAX_FAN_IN}], got {k}"
+        )
+    if n <= 8:
+        tiers = ["program"]
+        depth = 1
+    elif n <= k * 8:
+        tiers = ["squad", "program"]
+        depth = 2
+    elif n <= (k ** 2) * 8:
+        tiers = ["squad", "area", "program"]
+        depth = 3
+    elif n <= (k ** 3) * 8:
+        tiers = ["squad", "area", "domain", "program"]
+        depth = 4
+    else:
+        tiers = ["worker", "squad", "area", "domain", "program"]
+        depth = 5
+    return {
+        "agent_count": n,
+        "fan_in": k,
+        "tier_count": len(tiers),
+        "tiers": tiers,
+        "max_escalation_depth": max(3, depth - 1),
+        "budgets": {t: dict(COORDINATION_TREE_TIER_BUDGETS[t]) for t in tiers},
+    }
+
+
+def _normalize_reason_hash(reason: str) -> str:
+    norm = " ".join(str(reason or "").strip().lower().split())
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def _escape_envelope_key(action: str, reason: str, scope: str) -> tuple[str, str, str]:
+    norm_action = _normalize_action_name(action)
+    norm_hash = _normalize_reason_hash(reason)
+    norm_scope = str(scope or "public").strip() or "public"
+    return norm_action, norm_hash, norm_scope
+
+
+def coalesce_root_human_escapes(escalations: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Coalesce identical-envelope Root Human Escapes by ``(action, normalized_reason_hash, scope)``.
+
+    Preserves 100% human-only approval bypass (``resolved_by_type='human'``,
+    ``authority_used='escalate_and_wait'``, ``non_delegable_escape=True``).
+    """
+    grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for idx, esc in enumerate(escalations):
+        if not isinstance(esc, dict):
+            continue
+        is_escape = bool(esc.get("non_delegable_escape")) or (
+            str(esc.get("final_target") or "") == "root_human"
+            and is_root_human_escape(str(esc.get("action") or ""))
+        )
+        if not is_escape:
+            continue
+        action_raw = str(esc.get("action") or "")
+        reason_raw = str(esc.get("reason") or "")
+        scope_raw = str(esc.get("source_scope") or "public").strip() or "public"
+        norm_action, reason_hash, norm_scope = _escape_envelope_key(action_raw, reason_raw, scope_raw)
+        key_tuple = (norm_action, reason_hash, norm_scope)
+        env_id = f"{norm_action}:{reason_hash}:{norm_scope}"
+        esc_seed = f"{env_id}|{esc.get('epic') or ''}|{esc.get('card_id') or ''}|{idx}"
+        esc_id = str(esc.get("escalation_id") or "").strip() or (
+            f"ESC-{hashlib.sha256(esc_seed.encode('utf-8')).hexdigest()[:12]}"
+        )
+        card_ref = (
+            f"{esc.get('epic')}/{esc.get('card_id')}"
+            if (esc.get("epic") and esc.get("card_id"))
+            else (str(esc.get("card_id") or "") or str(esc.get("epic") or ""))
+        )
+        if key_tuple not in grouped:
+            grouped[key_tuple] = {
+                "envelope_key": env_id,
+                "action": norm_action,
+                "normalized_reason_hash": reason_hash,
+                "scope_id": norm_scope,
+                "reason": reason_raw,
+                "affected_count": 0,
+                "escalation_ids": [],
+                "affected_cards": [],
+                "final_target": "root_human",
+                "resolved_by_type": "human",
+                "authority_used": "escalate_and_wait",
+                "non_delegable_escape": True,
+                "status": "pending",
+            }
+        bucket = grouped[key_tuple]
+        if esc_id not in bucket["escalation_ids"]:
+            bucket["escalation_ids"].append(esc_id)
+            bucket["escalation_ids"].sort()
+        if card_ref and card_ref not in bucket["affected_cards"]:
+            bucket["affected_cards"].append(card_ref)
+            bucket["affected_cards"].sort()
+        bucket["affected_count"] = max(len(bucket["escalation_ids"]), len(bucket["affected_cards"]))
+    return [grouped[k] for k in sorted(grouped)]
+
+
+def _coalesced_escapes_path(root: Path) -> Path:
+    return cns_board.board_dir(root) / COALESCED_ESCAPES_FILENAME
+
+
+def _load_coalesced_escapes_store_unlocked(root: Path) -> dict[str, Any]:
+    path = _coalesced_escapes_path(root)
+    if not path.is_file():
+        return {"schema_version": 1, "scope_epochs": {}, "envelopes": {}}
+    raw_text = cns_board._spi_read_text(root, path)
+    if not raw_text:
+        return {"schema_version": 1, "scope_epochs": {}, "envelopes": {}}
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError:
+        return {"schema_version": 1, "scope_epochs": {}, "envelopes": {}}
+    if not isinstance(data, dict):
+        return {"schema_version": 1, "scope_epochs": {}, "envelopes": {}}
+    return {
+        "schema_version": 1,
+        "scope_epochs": dict(data.get("scope_epochs") or {}) if isinstance(data.get("scope_epochs"), dict) else {},
+        "envelopes": {str(k): dict(v) for k, v in (data.get("envelopes") or {}).items() if isinstance(v, dict)}
+        if isinstance(data.get("envelopes"), dict)
+        else {},
+    }
+
+
+def _persist_coalesced_escapes(root: Path, envelopes: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    with cns_board.board_lock(root) as bdir:
+        store = _load_coalesced_escapes_store_unlocked(root)
+        scope_epochs: dict[str, int] = {str(k): int(v) for k, v in store["scope_epochs"].items()}
+        existing_envs: dict[str, dict[str, Any]] = store["envelopes"]
+        changed_scopes: set[str] = set()
+        now_iso = _utc_iso()
+        for env in envelopes:
+            ek = str(env.get("envelope_key") or "").strip()
+            if not ek:
+                continue
+            sc = str(env.get("scope_id") or "public").strip() or "public"
+            prev = existing_envs.get(ek)
+            if prev is None:
+                rec = dict(env)
+                rec["created_at"] = now_iso
+                rec["updated_at"] = now_iso
+                existing_envs[ek] = rec
+                changed_scopes.add(sc)
+            elif str(prev.get("status") or "pending") == "pending":
+                merged_ids = sorted(set(prev.get("escalation_ids") or []) | set(env.get("escalation_ids") or []))
+                merged_cards = sorted(set(prev.get("affected_cards") or []) | set(env.get("affected_cards") or []))
+                if merged_ids != sorted(prev.get("escalation_ids") or []) or merged_cards != sorted(prev.get("affected_cards") or []):
+                    prev["escalation_ids"] = merged_ids
+                    prev["affected_cards"] = merged_cards
+                    prev["affected_count"] = max(len(merged_ids), len(merged_cards), int(env.get("affected_count") or 1))
+                    prev["updated_at"] = now_iso
+                    changed_scopes.add(sc)
+        for sc in changed_scopes:
+            scope_epochs[sc] = int(scope_epochs.get(sc, 0)) + 1
+        payload = {
+            "schema_version": 1,
+            "updated_at": now_iso,
+            "scope_epochs": scope_epochs,
+            "envelopes": existing_envs,
+        }
+        cns_board._spi_write_json(root, bdir / COALESCED_ESCAPES_FILENAME, payload, scope_id="public", indent=2)
+        return payload
+
+
+def _compute_escape_cas_tuple(
+    scope_epoch: int,
+    visible_envelope_ids: Sequence[str],
+) -> dict[str, Any]:
+    sorted_ids = sorted(str(x) for x in visible_envelope_ids)
+    digest = hashlib.sha256("\n".join(sorted_ids).encode("utf-8")).hexdigest()
+    return {
+        "scope_epoch": int(scope_epoch),
+        "visible_count": len(sorted_ids),
+        "sorted_ids_sha256": digest,
+    }
+
+
+def list_coalesced_escapes(
+    repo_root: Path | str,
+    *,
+    viewer: Any = None,
+    scope: str | None = None,
+    include_decided: bool = False,
+) -> dict[str, Any]:
+    """List coalesced Root Human Escapes strictly filtered by ``ViewerContext`` + anti-ABA CAS tuple."""
+    root = Path(repo_root).expanduser().resolve()
+    try:
+        import cns_storage  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover
+        from . import cns_storage  # type: ignore[no-redef]
+    eff_viewer = viewer if viewer is not None else cns_storage.ViewerContext.local_cli()
+    eff_scope_filter = cns_storage.normalize_scope_id(str(scope).strip()) if (scope and str(scope).strip()) else None
+
+    store = _load_coalesced_escapes_store_unlocked(root)
+    envelopes = store["envelopes"]
+    scope_epochs = store["scope_epochs"]
+    visible: list[dict[str, Any]] = []
+    redacted: list[dict[str, str]] = []
+    for ek in sorted(envelopes):
+        rec = envelopes[ek]
+        if not include_decided and str(rec.get("status") or "pending") != "pending":
+            continue
+        r_scope = str(rec.get("scope_id") or "local_private").strip() or "local_private"
+        if eff_scope_filter and r_scope != eff_scope_filter:
+            continue
+        if not eff_viewer.can_see(r_scope):
+            red = _build_redacted_escalation(
+                scope_id=r_scope,
+                action=str(rec.get("action") or "escalation"),
+                epic=None,
+                card_id=None,
+            )
+            redacted.append(red.to_dict())
+            continue
+        visible.append(dict(rec))
+
+    if eff_scope_filter:
+        epoch_val = int(scope_epochs.get(eff_scope_filter, 0))
+    else:
+        # Compute epoch strictly over visible scopes so hidden scopes never leak mutation counts.
+        vis_scopes = {str(e.get("scope_id") or "public") for e in visible} | {
+            s for s in scope_epochs if eff_viewer.can_see(s)
+        }
+        epoch_val = sum(int(scope_epochs.get(s, 0)) for s in sorted(vis_scopes))
+    cas = _compute_escape_cas_tuple(epoch_val, [str(e.get("envelope_key") or "") for e in visible])
+    return {
+        "escapes": visible,
+        "redacted_escalations": redacted,
+        "cas": cas,
+    }
+
+
+def decide_coalesced_escape(
+    repo_root: Path | str,
+    *,
+    envelope_key: str,
+    decision: str,
+    actor: str = "owner",
+    actor_type: str = "human",
+    reason: str = "",
+    expected_scope_epoch: int,
+    expected_visible_count: int,
+    expected_sorted_ids_sha256: str,
+    viewer: Any = None,
+    scope: str | None = None,
+) -> dict[str, Any]:
+    """Human-only approve/deny for a coalesced Root Human Escape guarded by anti-ABA CAS tuple."""
+    if str(actor_type or "").strip().lower() != "human":
+        raise PermissionError(
+            "Root Human Escapes require explicit human approval; agents cannot decide coalesced escapes."
+        )
+    clean_ek = str(envelope_key or "").strip()
+    clean_dec = str(decision or "").strip().lower()
+    if not clean_ek:
+        raise ValueError("envelope_key is required")
+    if clean_dec not in VALID_ESCAPE_DECISIONS:
+        raise ValueError(f"Invalid escape decision {decision!r}; expected one of {', '.join(VALID_ESCAPE_DECISIONS)}")
+
+    root = Path(repo_root).expanduser().resolve()
+    try:
+        import cns_storage  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover
+        from . import cns_storage  # type: ignore[no-redef]
+    eff_viewer = viewer if viewer is not None else cns_storage.ViewerContext.local_cli()
+    actor_handle, actor_role, _actor_rank, team_cfg = cns_board._resolve_control_actor(root, actor)
+    if team_cfg["mode"] == "multi_user" and not cns_config.can_override_pause(actor_role):
+        raise PermissionError(
+            f"Only team leader (human) can decide Root Human Escapes (got {actor_handle!r}, role={actor_role!r})"
+        )
+    eff_scope_filter = cns_storage.normalize_scope_id(str(scope).strip()) if (scope and str(scope).strip()) else None
+
+    with cns_board.board_lock(root) as bdir:
+        store = _load_coalesced_escapes_store_unlocked(root)
+        envelopes = store["envelopes"]
+        scope_epochs: dict[str, int] = {str(k): int(v) for k, v in store["scope_epochs"].items()}
+
+        visible_pending: list[dict[str, Any]] = []
+        for ek in sorted(envelopes):
+            rec = envelopes[ek]
+            if str(rec.get("status") or "pending") != "pending":
+                continue
+            r_scope = str(rec.get("scope_id") or "local_private").strip() or "local_private"
+            if eff_scope_filter and r_scope != eff_scope_filter:
+                continue
+            if eff_viewer.can_see(r_scope):
+                visible_pending.append(rec)
+
+        if eff_scope_filter:
+            cur_epoch = int(scope_epochs.get(eff_scope_filter, 0))
+        else:
+            vis_scopes = {str(e.get("scope_id") or "public") for e in visible_pending} | {
+                s for s in scope_epochs if eff_viewer.can_see(s)
+            }
+            cur_epoch = sum(int(scope_epochs.get(s, 0)) for s in sorted(vis_scopes))
+        cur_cas = _compute_escape_cas_tuple(cur_epoch, [str(e.get("envelope_key") or "") for e in visible_pending])
+        if (
+            cur_cas["scope_epoch"] != int(expected_scope_epoch)
+            or cur_cas["visible_count"] != int(expected_visible_count)
+            or cur_cas["sorted_ids_sha256"] != str(expected_sorted_ids_sha256)
+        ):
+            raise EscapeCasConflictError(
+                f"Anti-ABA CAS mismatch deciding escape {clean_ek!r}: "
+                f"expected=({expected_scope_epoch}, {expected_visible_count}, {expected_sorted_ids_sha256[:12]}), "
+                f"current=({cur_cas['scope_epoch']}, {cur_cas['visible_count']}, {cur_cas['sorted_ids_sha256'][:12]})"
+            )
+
+        target = envelopes.get(clean_ek)
+        if target is None:
+            raise KeyError(f"Coalesced escape {clean_ek!r} not found")
+        t_scope = str(target.get("scope_id") or "local_private").strip() or "local_private"
+        if not eff_viewer.can_see(t_scope):
+            raise PermissionError(f"Viewer lacks clearance for escape {clean_ek!r} (scope={t_scope!r})")
+        if str(target.get("status") or "pending") != "pending":
+            raise EscapeCasConflictError(f"Coalesced escape {clean_ek!r} already decided ({target.get('status')})")
+
+        now_iso = _utc_iso()
+        target["status"] = "approved" if clean_dec == "approve" else "denied"
+        target["decided_by"] = actor_handle
+        target["decided_by_type"] = "human"
+        target["decision_reason"] = str(reason or "").strip()
+        target["decided_at"] = now_iso
+        target["updated_at"] = now_iso
+        scope_epochs[t_scope] = int(scope_epochs.get(t_scope, 0)) + 1
+
+        payload = {
+            "schema_version": 1,
+            "updated_at": now_iso,
+            "scope_epochs": scope_epochs,
+            "envelopes": envelopes,
+        }
+        cns_board._spi_write_json(root, bdir / COALESCED_ESCAPES_FILENAME, payload, scope_id="public", indent=2)
+        return {
+            "ok": True,
+            "escape": dict(target),
+            "scope_epoch": scope_epochs[t_scope],
+        }
 
 
 __all__ = [
     "ALLOWED_MERGE_DRIVER_BINARIES",
     "AUTHORITY_LEVELS",
     "AUTHORITY_RANK",
+    "COORDINATION_TREE_DEFAULT_FAN_IN",
+    "COORDINATION_TREE_MAX_FAN_IN",
+    "COORDINATION_TREE_MIN_FAN_IN",
+    "COORDINATION_TREE_TIER_BUDGETS",
     "CROSS_MODEL_AUDIT_DECISIONS",
     "CROSS_MODEL_AUDIT_GATE_VERDICTS",
     "DEFAULT_AUTHORITY_MATRIX",
     "DEFAULT_CIRCUIT_BREAKER",
     "DEFAULT_SKEPTIC_CONFIG",
     "DISALLOWED_MERGE_DRIVER_BINARIES",
+    "EscapeCasConflictError",
     "MODEL_FAMILIES",
     "RedactedEscalation",
     "SCOPE_MATCHED_ACTOR_KINDS",
     "SCOPE_MATCHED_TARGET_TIERS",
     "SCOPE_MATCHED_VERDICTS",
     "SKEPTIC_DONE_GATE_DECISIONS_V194",
+    "VALID_ESCAPE_DECISIONS",
     "VALID_ORCHESTRATOR_GATE_DECISIONS",
     "VALID_ORCHESTRATOR_LEADER_TYPES",
+    "VALID_ORCHESTRATOR_SCOPE_TIERS",
     "VALID_SKEPTIC_DONE_DECISIONS",
     "VALID_SKEPTIC_OVERRIDE_ACTOR_KINDS",
     "VALID_SKEPTIC_SCOPES",
     "action_authority",
     "adjudicate_conflict",
     "check_mandated_orchestrator_skeptic_override",
+    "coalesce_root_human_escapes",
+    "coordination_tree_plan",
+    "decide_coalesced_escape",
     "detect_card_code_touching",
     "effective_policy",
     "effective_skeptic_policy",
@@ -5360,10 +5829,12 @@ __all__ = [
     "evaluate_scope_matched_dispatch_gate",
     "evaluate_skeptic_done_gate",
     "is_root_human_escape",
+    "list_coalesced_escapes",
     "min_authority",
     "normalize_model_family",
     "orchestrator_status",
     "orchestrator_tick",
+    "parse_orchestrator_scope",
     "preview_card_skeptic_defects",
     "resolve_model_family",
     "route_escalation",
