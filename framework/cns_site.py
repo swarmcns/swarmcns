@@ -13892,6 +13892,20 @@ def _lazy_import_framework_module(name: str) -> Any | None:
             return _mdl_mod2
         except ImportError:
             return None
+    if name == "cns_init":
+        try:
+            if __package__:
+                from . import cns_init as _ini_mod  # type: ignore[attr-defined]  # noqa: PLC0415
+
+                return _ini_mod
+        except ImportError:
+            pass
+        try:
+            import cns_init as _ini_mod2  # type: ignore[import-not-found]  # noqa: PLC0415
+
+            return _ini_mod2
+        except ImportError:
+            return None
     return None
 
 
@@ -20035,6 +20049,49 @@ def create_live_server(
                     cache_control="no-store",
                 )
                 return
+            if route_path == "/api/repo-purpose":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, req_excl = resolved
+                ini_mod = _lazy_import_framework_module("cns_init")
+                if ini_mod is None or not hasattr(ini_mod, "detect_repo_purposes"):
+                    self._send_json(
+                        503,
+                        {"ok": False, "error": "repo_purpose_unavailable"},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                cfg_rp = cns_config.load_repo_config(repo_root=ctx.repo_root)
+                raw_cfg_purposes = cfg_rp.get("purposes") if isinstance(cfg_rp, Mapping) else None
+                configured_purposes: list[str] = []
+                if isinstance(raw_cfg_purposes, list):
+                    configured_purposes = [str(p).strip().lower() for p in raw_cfg_purposes if str(p).strip()]
+                detected_purposes, _sigs = ini_mod.detect_repo_purposes(ctx.repo_root)
+                active_purposes = configured_purposes or list(detected_purposes)
+                plan_preview = ini_mod.build_purpose_plan(active_purposes)
+                policy_exists = (ctx.repo_root / "cns" / "action_policy.yaml").is_file()
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "writable": bool(ctx.writable),
+                        "can_edit": bool(ctx.writable and not req_excl and req_viewer.can_see("local_private")),
+                        "configured": bool(configured_purposes),
+                        "purposes": active_purposes,
+                        "detected_purposes": list(detected_purposes),
+                        "valid_purposes": list(ini_mod.VALID_REPO_PURPOSES),
+                        "catalog": dict(ini_mod.REPO_PURPOSE_CATALOG),
+                        "plan": plan_preview,
+                        "action_policy_exists": policy_exists,
+                    },
+                    head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
+                    cache_control="no-store",
+                )
+                return
             if route_path == "/api/cortex/facts":
                 resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
                 if resolved is None:
@@ -21442,6 +21499,78 @@ def create_live_server(
                     return
                 ctx.invalidate_cache()
                 self._send_json(200, res, cache_control="no-store")
+                return
+
+            if route_path == "/api/repo-purpose":
+                if not ctx.writable:
+                    self._send_readonly_error(ctx, "update repository purpose configuration")
+                    return
+                if not self._check_csrf(ctx):
+                    return
+                qs_rp = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                resolved_rp = self._resolve_request_viewer_or_400(ctx, qs_rp)
+                if resolved_rp is None:
+                    return
+                req_viewer_rp, req_excl_rp = resolved_rp
+                if req_excl_rp or not req_viewer_rp.can_see("local_private"):
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "privacy_denied",
+                            "message": "Updating repository purpose requires local owner clearance.",
+                        },
+                        cache_control="no-store",
+                    )
+                    return
+                ini_mod = _lazy_import_framework_module("cns_init")
+                if ini_mod is None:
+                    self._send_json(503, {"ok": False, "error": "repo_purpose_unavailable"}, cache_control="no-store")
+                    return
+                body = self._read_json_body()
+                if body is None:
+                    return
+                raw_purposes = body.get("purposes")
+                if isinstance(raw_purposes, list):
+                    purpose_str = ",".join(str(p).strip() for p in raw_purposes if str(p).strip())
+                else:
+                    purpose_str = str(raw_purposes or "").strip()
+                if not purpose_str:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "missing_purposes", "message": "Select at least one repository purpose."},
+                        cache_control="no-store",
+                    )
+                    return
+                raw_scaf = body.get("scaffold_action_policy")
+                scaf_val = bool(raw_scaf) if raw_scaf is not None else None
+                res = ini_mod.run_repo_init(
+                    ctx.repo_root,
+                    dry_run=bool(body.get("dry_run", False)),
+                    yes=True,
+                    no_open=True,
+                    allow_non_git=True,
+                    purpose=purpose_str,
+                    scaffold_action_policy=scaf_val,
+                )
+                if not res.get("ok"):
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": str(res.get("gate") or "repo_purpose_failed"), "message": str(res.get("error") or "Failed to update repository purpose.")},
+                        cache_control="no-store",
+                    )
+                    return
+                ctx.invalidate_cache()
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "purposes": res.get("purposes") or [],
+                        "purpose_plan": res.get("purpose_plan") or {},
+                        "action_policy_exists": (ctx.repo_root / "cns" / "action_policy.yaml").is_file(),
+                    },
+                    cache_control="no-store",
+                )
                 return
 
             if route_path == "/api/check-updates":

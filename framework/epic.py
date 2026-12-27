@@ -22945,6 +22945,9 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
         sp.add_argument("--all-clients", dest="all_clients", action="store_true", help="create rule snippets for all supported AI clients even if absent")
         sp.add_argument("--no-auto-sync", dest="auto_sync", action="store_false", default=True, help="write sync.auto_refs: false in cns_repo_config.yaml")
         sp.add_argument("--posture", dest="posture", choices=tuple(cns_privacy.VALID_REPO_POSTURES), default=None, help="explicit repository privacy posture (public, private_may_publish, private_team, local_only)")
+        sp.add_argument("--purpose", dest="purpose", default=None, help="repository purpose preset(s), comma-separated: coding, lean, research, ops, or all")
+        sp.add_argument("--wizard", dest="wizard", action="store_true", help="run interactive Purpose Setup Wizard (safe to re-run on already-initialized repos)")
+        sp.add_argument("--scaffold-action-policy", dest="scaffold_action_policy", action="store_true", default=None, help="scaffold a starter default-deny cns/action_policy.yaml when none exists")
         sp.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
     jn = sub.add_parser("join", help="consent-first, zero-diff join into a SwarmCNS repository (fetch remote locks/board, show ready work)")
@@ -25859,6 +25862,11 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     _cns_ap_cli.register_cli_subparsers(sub)
     _cns_br_cli.register_cli_subparsers(sub, common)
     _cns_lc_cli.register_cli_subparsers(sub)
+    st_p = sub.add_parser("storage", help="Storage Substrate SPI operations (safe authoritative mount relocation)")
+    st_sub = st_p.add_subparsers(dest="storage_cmd", required=True)
+    import cns_storage_relocate as _cns_sr_cli  # noqa: PLC0415
+
+    _cns_sr_cli.register_cli_subparsers(st_sub)
     _cns_gc_cli.register_gc_subparser(sub)
     _cns_hk_cli.register_housekeep_subparser(sub)
     _cns_up_cli.register_upstream_subparser(sub)
@@ -26527,6 +26535,12 @@ def _main_bound(
             import cns_a2a as _cns_a2a  # noqa: PLC0415
 
             return int(_cns_a2a.cmd_a2a(args, repo_root=cli_repo_root))
+        if args.cmd == "storage":
+            if getattr(args, "storage_cmd", None) == "relocate":
+                import cns_storage_relocate as _cns_sr  # noqa: PLC0415
+
+                return int(_cns_sr.cmd_storage_relocate(args, repo_root=cli_repo_root))
+            return 2
         if args.cmd == "hub":
             return _handle_hub_cmd(args, cli_repo_root)
         if args.cmd == "join":
@@ -26760,6 +26774,9 @@ def _main_bound(
                 scan_todos=bool(getattr(args, "scan_todos", False)),
                 cross_model=getattr(args, "cross_model", None),
                 posture=getattr(args, "posture", None),
+                purpose=getattr(args, "purpose", None),
+                wizard=bool(getattr(args, "wizard", False)),
+                scaffold_action_policy=getattr(args, "scaffold_action_policy", None),
                 profile=str(getattr(args, "profile", "light") or "light"),
                 no_open=bool(getattr(args, "no_open", False)),
                 allow_non_git=bool(getattr(args, "allow_non_git", False)),
