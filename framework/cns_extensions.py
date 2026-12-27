@@ -113,6 +113,7 @@ VALID_EXTENSION_HOOKS: tuple[str, ...] = (
     "register_privacy_gate_providers",
     "register_validate_providers",
     "register_action_policy_hooks",
+    "register_credential_custody_hooks",
 )
 
 SPI_PLUGIN_GATE_VERDICTS: tuple[str, ...] = (
@@ -420,6 +421,7 @@ class ExtensionRecord:
 _LOCK = threading.RLock()
 _PROGRAMMATIC_EXTENSIONS: dict[str, tuple[Any, str]] = {}
 _ACTION_POLICY_HOOKS: dict[str, Any] = {}
+_CREDENTIAL_CUSTODY_HOOKS: dict[str, Any] = {}
 _EP_CACHE: tuple[Any, ...] | None = None
 _EP_CACHE_READY: bool = False
 _REGISTRY_GENERATION: int = 0
@@ -641,6 +643,7 @@ def clear_registered_extensions() -> None:
     with _LOCK:
         _PROGRAMMATIC_EXTENSIONS.clear()
         _ACTION_POLICY_HOOKS.clear()
+        _CREDENTIAL_CUSTODY_HOOKS.clear()
         _EP_CACHE = None
         _EP_CACHE_READY = False
         _LAST_DIAGNOSTICS = []
@@ -4446,6 +4449,338 @@ def run_action_policy_hooks(
     return eff_result
 
 
+def _is_valid_credential_custody_provider(provider: Any) -> bool:
+    return provider is not None and (
+        callable(getattr(provider, "get_credential", None))
+        or callable(getattr(provider, "resolve_credential", None))
+        or callable(provider)
+    )
+
+
+def register_credential_custody_hooks(
+    name: str,
+    provider: Any,
+    *,
+    replace: bool = False,
+) -> str:
+    """Register a neutral credential custody provider for ``swarmcns.plugins`` / embedded hosts.
+
+    Custody providers execute strictly inside the loopback credential gateway outside
+    worker ``--network=none`` sandboxes so external storage/auth plugins can supply
+    credentials without exposing raw tokens to worker environments or stdout.
+    """
+    global _REGISTRY_GENERATION
+    clean_name = str(name or "").strip()
+    if not _SAFE_NAME_RE.match(clean_name):
+        raise ExtensionError(
+            f"Invalid credential custody hook name {clean_name!r}.",
+            status="rejected_invalid_manifest",
+        )
+    if _is_human_only_escape_name(clean_name):
+        raise ExtensionBoundaryError(
+            f"Credential custody hook name {clean_name!r} matches HUMAN_ONLY_ESCAPE_TOOLS.",
+            status="rejected_human_only_escape",
+        )
+    reserved_ids = BUILTIN_STORAGE_BACKENDS | {"core", "cns_cred_gateway", "vault"}
+    if clean_name in reserved_ids:
+        raise ExtensionBoundaryError(
+            f"Credential custody hook name {clean_name!r} conflicts with built-in provider.",
+            status="rejected_security_override",
+        )
+    if not _is_valid_credential_custody_provider(provider):
+        raise ExtensionError(
+            f"Credential custody hook {clean_name!r} must be callable or expose get_credential()/resolve_credential().",
+            status="rejected_invalid_manifest",
+        )
+    with _LOCK:
+        if clean_name in _CREDENTIAL_CUSTODY_HOOKS and not replace:
+            raise ExtensionError(
+                f"Credential custody hook {clean_name!r} is already registered (pass replace=True to overwrite).",
+                status="rejected_invalid_manifest",
+            )
+        _CREDENTIAL_CUSTODY_HOOKS[clean_name] = provider
+        _REGISTRY_GENERATION += 1
+    return clean_name
+
+
+def unregister_credential_custody_hooks(name: str) -> bool:
+    """Remove a directly registered credential custody hook by name."""
+    global _REGISTRY_GENERATION
+    clean = str(name or "").strip()
+    with _LOCK:
+        existed = clean in _CREDENTIAL_CUSTODY_HOOKS
+        if existed:
+            del _CREDENTIAL_CUSTODY_HOOKS[clean]
+            _REGISTRY_GENERATION += 1
+        return existed
+
+
+def clear_credential_custody_hooks() -> None:
+    """Clear all directly registered credential custody hooks."""
+    global _REGISTRY_GENERATION
+    with _LOCK:
+        _CREDENTIAL_CUSTODY_HOOKS.clear()
+        _REGISTRY_GENERATION += 1
+
+
+def has_credential_custody_hooks() -> bool:
+    """Fast O(1) check returning True iff any direct hook or extension might provide credential custody."""
+    with _LOCK:
+        if _CREDENTIAL_CUSTODY_HOOKS:
+            return True
+    return has_installed_extensions()
+
+
+def invoke_credential_custody_hooks(
+    context: Mapping[str, Any] | None = None,
+    *,
+    repo_root: Path | str | None = None,
+    actor_handle: str | None = None,
+    repo_posture: str | None = None,
+    trust_policy: Mapping[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Discover and contract-validate credential custody providers from direct registry and extensions."""
+    accepted: list[dict[str, Any]] = []
+    rejections: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    reserved_ids = BUILTIN_STORAGE_BACKENDS | {"core", "cns_cred_gateway", "vault"}
+    ctx = dict(context or {})
+
+    with _LOCK:
+        direct_items = list(_CREDENTIAL_CUSTODY_HOOKS.items())
+    for hook_id, hook_obj in direct_items:
+        if hook_id in seen_ids or hook_id in reserved_ids:
+            rejections.append(
+                {
+                    "extension": hook_id,
+                    "provider_id": hook_id,
+                    "status": "rejected_security_override",
+                    "reason": f"Credential custody hook {hook_id!r} conflicts with built-in or existing hook.",
+                }
+            )
+            continue
+        seen_ids.add(hook_id)
+        accepted.append(
+            {
+                "provider_id": hook_id,
+                "provider": hook_obj,
+                "extension": hook_id,
+            }
+        )
+
+    if not has_installed_extensions():
+        return (accepted, rejections)
+
+    records = discover_extensions(
+        repo_root=repo_root,
+        actor_handle=actor_handle,
+        repo_posture=repo_posture,
+        trust_policy=trust_policy,
+    )
+    for rec in records:
+        if not rec.active:
+            rejections.append({"extension": rec.name, "provider_id": "", "status": rec.status, "reason": rec.reason})
+            continue
+        hook = getattr(rec.extension, "register_credential_custody_hooks", None)
+        if not callable(hook):
+            continue
+        try:
+            returned = _call_spi_hook_flex(hook, dict(ctx))
+        except Exception as exc:  # noqa: BLE001
+            rejections.append(
+                {
+                    "extension": rec.name,
+                    "provider_id": "",
+                    "status": "error_load",
+                    "reason": f"register_credential_custody_hooks failed: {exc}",
+                }
+            )
+            continue
+
+        for idx, (key_hint, item) in enumerate(_iter_returned_spi_items(returned)):
+            default_pid = rec.name if idx == 0 else f"{rec.name}_{idx}"
+            if callable(item) and not isinstance(item, Mapping):
+                clean_id = str(key_hint or default_pid).strip()
+                provider = item
+            else:
+                provider_id, provider, _, _ = _extract_provider_and_id(
+                    key_hint,
+                    item,
+                    default_id=default_pid,
+                    id_keys=("provider_id", "id", "name"),
+                )
+                clean_id = str(provider_id or "").strip()
+                if provider is None and isinstance(item, Mapping) and callable(item.get("handler")):
+                    provider = item["handler"]
+            if not _SAFE_NAME_RE.match(clean_id):
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_invalid_manifest",
+                        "reason": f"Invalid credential custody hook provider_id {clean_id!r}.",
+                    }
+                )
+                continue
+            if _is_human_only_escape_name(clean_id):
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_human_only_escape",
+                        "reason": f"Credential custody hook {clean_id!r} matches HUMAN_ONLY_ESCAPE_TOOLS.",
+                    }
+                )
+                continue
+            if clean_id in reserved_ids or clean_id in seen_ids:
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_security_override",
+                        "reason": f"Credential custody hook {clean_id!r} conflicts with built-in or existing hook.",
+                    }
+                )
+                continue
+            if not _is_valid_credential_custody_provider(provider):
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_invalid_manifest",
+                        "reason": (
+                            f"Credential custody hook {clean_id!r} must be callable "
+                            "or expose get_credential()/resolve_credential()."
+                        ),
+                    }
+                )
+                continue
+            seen_ids.add(clean_id)
+            accepted.append(
+                {
+                    "provider_id": clean_id,
+                    "provider": provider,
+                    "extension": rec.name,
+                }
+            )
+
+    return (accepted, rejections)
+
+
+def resolve_credential_via_custody_hooks(
+    credential_ref: str,
+    *,
+    context: Mapping[str, Any] | None = None,
+    repo_root: Path | str | None = None,
+    actor_handle: str | None = None,
+    repo_posture: str | None = None,
+    trust_policy: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Query trusted credential custody providers in-process inside the loopback gateway.
+
+    Error and rejection records never contain raw credential values.
+    """
+    clean_ref = str(credential_ref or "").strip()
+    if not clean_ref or not has_credential_custody_hooks():
+        return {
+            "found": False,
+            "provider_id": "",
+            "extension": "",
+            "value": None,
+            "metadata": {},
+            "errors": [],
+            "rejections": [],
+        }
+
+    providers, rejections = invoke_credential_custody_hooks(
+        dict(context or {}),
+        repo_root=repo_root,
+        actor_handle=actor_handle,
+        repo_posture=repo_posture,
+        trust_policy=trust_policy,
+    )
+    errors: list[dict[str, Any]] = []
+    call_ctx = dict(context or {})
+    call_ctx.setdefault("credential_ref", clean_ref)
+    if repo_root is not None:
+        call_ctx.setdefault("repo_root", str(repo_root))
+
+    for entry in providers:
+        pid = str(entry.get("provider_id") or "")
+        ext_name = str(entry.get("extension") or pid)
+        provider = entry["provider"]
+        fn = (
+            getattr(provider, "get_credential", None)
+            if callable(getattr(provider, "get_credential", None))
+            else (
+                getattr(provider, "resolve_credential", None)
+                if callable(getattr(provider, "resolve_credential", None))
+                else provider
+            )
+        )
+        try:
+            res = _call_spi_hook_flex(fn, clean_ref, call_ctx)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(
+                {
+                    "extension": ext_name,
+                    "provider_id": pid,
+                    "status": "error_load",
+                    "error": type(exc).__name__,
+                }
+            )
+            continue
+
+        if res is None:
+            continue
+        secret_val: str | None = None
+        meta: dict[str, Any] = {}
+        if isinstance(res, str):
+            if res:
+                secret_val = res
+        elif isinstance(res, Mapping):
+            raw_v = res.get("value")
+            if raw_v is None:
+                raw_v = res.get("secret")
+            if raw_v is None:
+                raw_v = res.get("token")
+            if isinstance(raw_v, str) and raw_v:
+                secret_val = raw_v
+            if isinstance(res.get("metadata"), Mapping):
+                meta = {str(k): v for k, v in res["metadata"].items()}
+        else:
+            errors.append(
+                {
+                    "extension": ext_name,
+                    "provider_id": pid,
+                    "status": "error_load",
+                    "error": f"UnexpectedReturnType:{type(res).__name__}",
+                }
+            )
+            continue
+
+        if secret_val is not None:
+            return {
+                "found": True,
+                "provider_id": pid,
+                "extension": ext_name,
+                "value": secret_val,
+                "metadata": meta,
+                "errors": errors,
+                "rejections": rejections,
+            }
+
+    return {
+        "found": False,
+        "provider_id": "",
+        "extension": "",
+        "value": None,
+        "metadata": {},
+        "errors": errors,
+        "rejections": rejections,
+    }
+
+
 __all__ = [
     "BUILTIN_STORAGE_BACKENDS",
     "CANONICAL_PLUGIN_ENTRY_POINT_GROUP",
@@ -4471,6 +4806,7 @@ __all__ = [
     "VALID_LENS_RENDER_KINDS",
     "VALID_TRUST_STATUSES",
     "clear_action_policy_hooks",
+    "clear_credential_custody_hooks",
     "clear_extension_cache",
     "clear_registered_extensions",
     "collect_dashboard_routes",
@@ -4484,8 +4820,10 @@ __all__ = [
     "evaluate_spi_plugin_monotonic_gate",
     "extension_health",
     "has_action_policy_hooks",
+    "has_credential_custody_hooks",
     "has_installed_extensions",
     "invoke_action_policy_hooks",
+    "invoke_credential_custody_hooks",
     "invoke_cli_hooks",
     "invoke_lease_provider_hooks",
     "invoke_privacy_gate_hooks",
@@ -4496,8 +4834,10 @@ __all__ = [
     "is_strict_sandbox_attr",
     "list_loaded_extensions",
     "register_action_policy_hooks",
+    "register_credential_custody_hooks",
     "register_extension",
     "registry_generation",
+    "resolve_credential_via_custody_hooks",
     "resolve_dashboard_plugin_asset",
     "run_action_policy_hooks",
     "run_governance_check_hooks",
@@ -4505,6 +4845,7 @@ __all__ = [
     "run_privacy_gate_hooks",
     "run_validate_provider_hooks",
     "unregister_action_policy_hooks",
+    "unregister_credential_custody_hooks",
     "unregister_extension",
     "verify_local_trust_anchor",
 ]
