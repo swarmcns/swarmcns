@@ -1295,7 +1295,8 @@ class CredentialGateway:
         approval_token_raw = payload.get("approval_token")
         approval_token = str(approval_token_raw).strip() if approval_token_raw is not None else None
 
-        # 2. Evaluate cns/action_policy.yaml + single-use approval BEFORE resolving/injecting secret
+        # 2. Pre-evaluate cns/action_policy.yaml + single-use approval BEFORE resolving/injecting secret
+        # (consume atomically right after custody check succeeds so missing vault refs never burn tokens)
         try:
             pol_res = cns_action_policy.evaluate_action_policy(
                 self.repo_root,
@@ -1307,7 +1308,7 @@ class CredentialGateway:
                 scope_id=scope_id,
                 args=policy_args,
                 approval_token=approval_token,
-                consume_approval=True,
+                consume_approval=False,
             )
         except cns_action_policy.ActionPolicyError as exc:
             verdict = evaluate_credential_gateway_gate(True, True, True, True, False, True, True, True)
@@ -1438,7 +1439,7 @@ class CredentialGateway:
                     actor=actor,
                     profile=profile,
                     args=policy_args,
-                    approval_token=None,
+                    approval_token=approval_token,
                     consume_approval=False,
                     create_request_if_ask=self._create_approval_requests,
                 )
@@ -1474,6 +1475,37 @@ class CredentialGateway:
                     )
 
         secrets_tuple: tuple[str, ...] = (secret_val,) if secret_val else ()
+
+        # 3b. Atomically consume single-use approval token now that custody succeeded (prevents replay + avoids burning on missing vault ref)
+        if pol_verdict == "allow_with_approval" and approval_token is not None:
+            consume_res = cns_action_policy.evaluate_action_policy(
+                self.repo_root,
+                actor=actor,
+                profile=profile,
+                tool=tool,
+                effect_class=effect_class,
+                target_resource=cleaned_url,
+                scope_id=scope_id,
+                args=policy_args,
+                approval_token=approval_token,
+                consume_approval=True,
+            )
+            if not consume_res.get("allowed"):
+                gate_v = evaluate_credential_gateway_gate(True, True, True, True, True, False, True, True)
+                return self._build_deny_response(
+                    verdict=gate_v,
+                    reason="; ".join(consume_res.get("reasons") or ()) or "Single-use approval token rejected on consume.",
+                    status_code=403,
+                    url=cleaned_url,
+                    method=method,
+                    actor=actor,
+                    tool=tool,
+                    effect_class=effect_class,
+                    outcome_state="needs_human",
+                    approval_verdict=consume_res.get("approval_verdict"),
+                    args_sha256=str(consume_res.get("args_sha256") or ""),
+                    secrets=secrets_tuple,
+                )
 
         # 4. Final gate evaluation (Lean 4 #104 parity) BEFORE injecting header & forwarding
         gate_verdict = evaluate_credential_gateway_gate(
@@ -1727,6 +1759,50 @@ def gateway_request_via_client(
         ) from None
 
 
+def validate_http_request_headers(
+    headers: Mapping[str, Any],
+    *,
+    require_json_content_type: bool = False,
+) -> tuple[int, str, str] | None:
+    """Validate loopback ``Host``, reject browser cross-origin headers, and enforce JSON ``Content-Type``.
+
+    Returns ``None`` if valid, or ``(http_status, verdict, reason)`` if rejected.
+    """
+    norm: dict[str, str] = {}
+    for k, v in headers.items():
+        if v is not None:
+            norm[str(k).strip().lower()] = str(v).strip()
+
+    host_raw = norm.get("host", "")
+    if host_raw:
+        if any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in host_raw):
+            return (403, "deny_non_loopback_bind", "Invalid Host header.")
+        if host_raw.startswith("["):
+            end_br = host_raw.find("]")
+            if end_br < 0:
+                return (403, "deny_non_loopback_bind", "Malformed IPv6 Host header.")
+            hostname = host_raw[1:end_br].lower()
+        else:
+            hostname = host_raw.split(":", 1)[0].lower()
+        if hostname not in LOOPBACK_CLIENT_HOSTS:
+            return (403, "deny_non_loopback_bind", f"Non-loopback Host header rejected: {hostname!r}.")
+
+    if norm.get("origin"):
+        return (403, "deny_non_loopback_bind", "Cross-origin browser Origin header rejected.")
+
+    sec_fetch_site = norm.get("sec-fetch-site", "").lower()
+    if sec_fetch_site and sec_fetch_site not in ("none", "same-origin"):
+        return (403, "deny_non_loopback_bind", f"Cross-site Sec-Fetch-Site header rejected: {sec_fetch_site!r}.")
+
+    if require_json_content_type:
+        ct_raw = norm.get("content-type", "")
+        media_type = ct_raw.split(";", 1)[0].strip().lower()
+        if media_type != "application/json":
+            return (415, "deny_action_policy", "Content-Type must be application/json.")
+
+    return None
+
+
 def _make_gateway_handler(gateway: CredentialGateway) -> type[http.server.BaseHTTPRequestHandler]:
     class _GatewayHTTPHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -1748,6 +1824,11 @@ def _make_gateway_handler(gateway: CredentialGateway) -> type[http.server.BaseHT
             if not is_loopback_bind_host(client_ip):
                 self._send_json(403, {"ok": False, "verdict": "deny_non_loopback_bind"})
                 return
+            hdr_err = validate_http_request_headers(self.headers, require_json_content_type=False)
+            if hdr_err is not None:
+                code, verdict, reason = hdr_err
+                self._send_json(code, {"ok": False, "verdict": verdict, "reason": reason})
+                return
             if self.path == "/healthz":
                 self._send_json(
                     200,
@@ -1765,6 +1846,11 @@ def _make_gateway_handler(gateway: CredentialGateway) -> type[http.server.BaseHT
             client_ip = str(self.client_address[0] if self.client_address else "")
             if not is_loopback_bind_host(client_ip):
                 self._send_json(403, {"ok": False, "verdict": "deny_non_loopback_bind"})
+                return
+            hdr_err = validate_http_request_headers(self.headers, require_json_content_type=True)
+            if hdr_err is not None:
+                code, verdict, reason = hdr_err
+                self._send_json(code, {"ok": False, "verdict": verdict, "reason": reason})
                 return
             if self.path != "/v1/proxy":
                 self._send_json(404, {"ok": False, "reason": "not_found"})

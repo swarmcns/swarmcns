@@ -11494,12 +11494,21 @@ def release_card(
                     if eff_blind_review:
                         import cns_blind_review as _cns_br  # noqa: PLC0415
 
+                        _cs_br = _storage_spi()
+                        _br_scopes = set(_cs_br.CORE_SCOPE_TIERS)
+                        _raw_card_scope = str(card.meta.get("scope_id") or "").strip()
+                        if _raw_card_scope:
+                            _br_scopes.add(_raw_card_scope)
+                        _br_viewer = _cs_br.ViewerContext(
+                            viewer_id=str(rel_agent or "local_cli"),
+                            visible=frozenset(_br_scopes),
+                        )
                         _blind_pkt = _cns_br.build_blind_review_packet(
                             target_epic,
                             card_id,
                             card=card,
                             repo_root=board_root,
-                            viewer=_storage_spi().ViewerContext.local_cli(),
+                            viewer=_br_viewer,
                             output_path=None,
                             epic_mod=sys.modules[__name__],
                         )

@@ -88,7 +88,7 @@ cns verify-roundtrip --receipt roundtrip.json --json
 Create `cns/action_policy.yaml` in your repository to define deterministic `permit`, `forbid`, and `ask` rules. Remember: `forbid` always dominates `permit`, and unmatched requests fail closed to deny.
 
 ```yaml
-schema_version: "1"
+version: "1"
 default_effect: deny
 rules:
   - id: allow-read-ops

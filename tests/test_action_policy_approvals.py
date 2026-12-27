@@ -654,6 +654,18 @@ def test_extension_object_register_action_policy_hooks(tmp_path: Path) -> None:
     assert _PolicyExt.name == "custom_auth_plugin"
 
 
+def test_schema_version_alias_accepted_and_conflicts_rejected() -> None:
+    norm = cns_action_policy.validate_and_normalize_policy(
+        {"schema_version": "1", "default_effect": "deny", "rules": []}
+    )
+    assert norm["default_effect"] == "deny"
+
+    with pytest.raises(cns_action_policy.ActionPolicyError):
+        cns_action_policy.validate_and_normalize_policy(
+            {"version": "1", "schema_version": "2", "default_effect": "deny", "rules": []}
+        )
+
+
 # ---------------------------------------------------------------------------
 # 5. MCP Tool Dispatch Integration (cns_mcp.py)
 # ---------------------------------------------------------------------------

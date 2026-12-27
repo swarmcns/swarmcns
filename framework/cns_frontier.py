@@ -2460,7 +2460,7 @@ def _active_worktree_race_cards(
     """Read active worktree races (lazy, zero overhead when none exist)."""
     state_dir = cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local")
     has_race_dir = False
-    for cand in (state_dir / "races", cns_board.board_dir(root) / "races"):
+    for cand in (state_dir / "worktree_races", state_dir / "races", cns_board.board_dir(root) / "races"):
         if cand.is_dir():
             has_race_dir = True
             break
@@ -2471,7 +2471,7 @@ def _active_worktree_race_cards(
             from . import cns_worktree_race
         else:  # pragma: no cover
             import cns_worktree_race  # type: ignore[no-redef]
-        raw_races = cns_worktree_race.list_worktree_races(root)
+        raw_races = cns_worktree_race.list_worktree_races(root, viewer=viewer)
     except Exception:  # noqa: BLE001
         return {}, []
 
@@ -2482,7 +2482,7 @@ def _active_worktree_race_cards(
             continue
         if str(race.get("status") or "").strip().lower() != "active":
             continue
-        r_scope = _normalize_scope_fail_closed(race.get("scope_id"), default=cns_storage.SCOPE_PUBLIC)
+        r_scope = _normalize_scope_fail_closed(race.get("scope_id"), default=cns_storage.SCOPE_LOCAL_PRIVATE)
         if not _scope_allowed(r_scope, viewer, locked_scopes):
             continue
         ep_name = str(race.get("epic") or "").strip()

@@ -4230,6 +4230,9 @@ def render_proof_packet_markdown(
                     .strip()
                 )
                 aud = clean_aud or "_none_"
+                if c.get("blind_review"):
+                    bsha = str(c.get("blind_packet_sha256") or "").strip()
+                    aud += f" · blind `{bsha[:12]}...`" if bsha else " · blind"
             lines.append(f"| {cid} | {title_cell} | {st} | {rec_cell} | {sha_cell} | {drift_cell} | {aud} |")
         lines.append("")
 
@@ -5786,6 +5789,12 @@ def run_pr_proof_check(
             "dropped_non_code_exempt": dropped_non_code_exempt,
             "skeptic_override": safe_cm_info.get("skeptic_override"),
             "cross_model": safe_cm_info,
+            "blind_review": bool(card.meta.get("blind_review") is True),
+            "blind_packet_sha256": (
+                None
+                if is_priv
+                else (str(card.meta.get("blind_packet_sha256") or "").strip() or None)
+            ),
         })
 
     if eff_require_cm and not all_cross_model_distinct:
@@ -6475,6 +6484,19 @@ def run_pr_proof_check(
                 "outside_conflict_paths": [],
                 "error": "Repository root is not a Git repository",
             }
+    out["blind_review"] = {
+        "any_blind_reviewed": any(bool(c.get("blind_review")) for c in card_rows),
+        "all_blind_reviewed": bool(card_rows) and all(bool(c.get("blind_review")) for c in card_rows),
+        "blind_reviewed_count": sum(1 for c in card_rows if bool(c.get("blind_review"))),
+        "packets": [
+            {
+                "card_id": c.get("id"),
+                "blind_packet_sha256": None if c.get("is_private") else c.get("blind_packet_sha256"),
+            }
+            for c in card_rows
+            if bool(c.get("blind_review"))
+        ],
+    }
     out["merge_confidence"] = compute_merge_confidence(out)
     out["markdown"] = render_proof_packet_markdown(out)
     out["check_run"] = render_proof_packet_check_run(out)
@@ -6747,6 +6769,12 @@ def compute_proof_readiness_snapshot(
                     {"by": "[redacted]", "actor_kind": "[redacted]", "reason": "[redacted]", "at": None}
                     if is_priv and cm_info.get("skeptic_override")
                     else cm_info.get("skeptic_override")
+                ),
+                "blind_review": bool(c.meta.get("blind_review") is True),
+                "blind_packet_sha256": (
+                    None
+                    if is_priv
+                    else (str(c.meta.get("blind_packet_sha256") or "").strip() or None)
                 ),
                 "issues": issues,
             })

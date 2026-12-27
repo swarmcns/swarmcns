@@ -718,3 +718,78 @@ def test_register_cli_subparsers_check_only(tmp_path: Path, capsys: pytest.Captu
     bad_args = parser.parse_args(["proxy", "--bind", "0.0.0.0", "--repo", str(repo), "--check-only"])
     with pytest.raises(cns_cred_gateway.CredentialGatewayBindError):
         cns_cred_gateway.cmd_openapi_proxy(bad_args, repo_root=repo)
+
+
+def test_http_header_guards_reject_browser_csrf_dns_rebinding_and_non_json() -> None:
+    # Valid loopback requests pass
+    assert cns_cred_gateway.validate_http_request_headers(
+        {"Host": "127.0.0.1:8787", "Content-Type": "application/json; charset=utf-8"},
+        require_json_content_type=True,
+    ) is None
+    assert cns_cred_gateway.validate_http_request_headers(
+        {"Host": "[::1]:8787"},
+        require_json_content_type=False,
+    ) is None
+
+    # DNS rebinding Host rejected
+    err_host = cns_cred_gateway.validate_http_request_headers({"Host": "evil.example.com:8787"})
+    assert err_host is not None and err_host[0] == 403 and err_host[1] == "deny_non_loopback_bind"
+
+    # Cross-origin browser Origin / Sec-Fetch-Site rejected
+    err_orig = cns_cred_gateway.validate_http_request_headers(
+        {"Host": "127.0.0.1:8787", "Origin": "https://evil.example.com", "Content-Type": "application/json"},
+        require_json_content_type=True,
+    )
+    assert err_orig is not None and err_orig[0] == 403
+    err_sfs = cns_cred_gateway.validate_http_request_headers(
+        {"Host": "127.0.0.1:8787", "Sec-Fetch-Site": "cross-site", "Content-Type": "application/json"},
+        require_json_content_type=True,
+    )
+    assert err_sfs is not None and err_sfs[0] == 403
+
+    # Simple-request text/plain rejected with 415 on POST
+    err_ct = cns_cred_gateway.validate_http_request_headers(
+        {"Host": "127.0.0.1:8787", "Content-Type": "text/plain"},
+        require_json_content_type=True,
+    )
+    assert err_ct is not None and err_ct[0] == 415
+
+
+def test_missing_vault_ref_does_not_burn_single_use_approval_token(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    (repo / "cns" / "action_policy.yaml").write_text(
+        "version: '1'\ndefault_effect: deny\nrules:\n"
+        "  - id: ask-write\n    effect: ask\n    tools: ['openapi:*']\n    effect_classes: ['write']\n",
+        encoding="utf-8",
+    )
+    gw = cns_cred_gateway.CredentialGateway(
+        repo,
+        allowed_hosts=["api.example.com"],
+        resolve_dns=False,
+        transport_fn=lambda **_kw: {"status_code": 200, "headers": {}, "body": b'{"ok":true}'},
+    )
+    req_payload = {
+        "method": "POST",
+        "url": "https://api.example.com/items",
+        "tool": "openapi:demo.createItem",
+        "effect_class": "write",
+        "actor": "worker-1",
+        "profile": "core",
+        "credential_ref": "missing_secret_ref",
+        "auth_scheme": "bearer",
+    }
+    first = gw.handle_request(req_payload)
+    assert first["ok"] is False and first["outcome_state"] == "needs_human"
+    ap = cns_action_policy.approve_action(repo, first["approval_request_id"], approver="owner")
+    token = ap["approval_token"]
+
+    # Calling with missing vault ref fails custody WITHOUT consuming the single-use token
+    miss = gw.handle_request({**req_payload, "approval_token": token})
+    assert miss["ok"] is False and miss["verdict"] == "deny_credential_custody"
+
+    # Once vault ref is stored, the SAME single-use token succeeds once and then cannot replay
+    cns_cred_gateway.store_vault_credential(repo, "missing_secret_ref", "tok_live_987654")
+    ok = gw.handle_request({**req_payload, "approval_token": token})
+    assert ok["ok"] is True
+    replay = gw.handle_request({**req_payload, "approval_token": token})
+    assert replay["ok"] is False and replay["approval_verdict"] == "deny_replayed"

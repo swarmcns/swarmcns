@@ -135,7 +135,7 @@ SINGLE_USE_APPROVAL_GATE_VERDICTS: tuple[str, ...] = (
 )
 
 _ALLOWED_POLICY_TOP_KEYS: frozenset[str] = frozenset(
-    {"version", "default_effect", "rules", "description", "metadata"}
+    {"version", "schema_version", "default_effect", "rules", "description", "metadata"}
 )
 _ALLOWED_RULE_KEYS: frozenset[str] = frozenset(
     {
@@ -653,6 +653,12 @@ def validate_and_normalize_policy(raw_policy: Any, *, source: str = ACTION_POLIC
     if unknown_top:
         raise ActionPolicyError(
             f"{source}: unknown top-level key(s) {sorted(unknown_top)}."
+        )
+    raw_ver = raw_policy.get("version")
+    raw_sver = raw_policy.get("schema_version")
+    if raw_ver is not None and raw_sver is not None and str(raw_ver).strip() != str(raw_sver).strip():
+        raise ActionPolicyError(
+            f"{source}: conflicting 'version' ({raw_ver!r}) and 'schema_version' ({raw_sver!r})."
         )
     default_effect = str(raw_policy.get("default_effect", "deny") or "deny").strip().lower()
     if default_effect != "deny":

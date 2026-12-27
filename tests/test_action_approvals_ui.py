@@ -341,7 +341,8 @@ def test_handbook_54_and_knowledge_sync() -> None:
 
     # Verify Handbook #54 is indexed cleanly in docs/handbooks/README.md
     readme_text = HANDBOOKS_README.read_text(encoding="utf-8")
-    assert "All 54 Handbooks by Domain" in readme_text
+    hb_m = re.search(r"All (\d+) Handbooks by Domain", readme_text)
+    assert hb_m is not None and int(hb_m.group(1)) >= 54
     assert "BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md" in readme_text
 
     # Verify Assistant Knowledge mentions all five capabilities and Handbook #54

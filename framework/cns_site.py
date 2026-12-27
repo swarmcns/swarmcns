@@ -16008,7 +16008,7 @@ def create_live_server(
                     return True
             return False
 
-        raw_races = cns_worktree_race.list_worktree_races(target_ctx.repo_root)
+        raw_races = cns_worktree_race.list_worktree_races(target_ctx.repo_root, viewer=viewer)
         if race_id:
             raw_races = [r for r in raw_races if str(r.get("race_id") or "") == race_id]
 
@@ -16035,7 +16035,7 @@ def create_live_server(
             compare_map: dict[int, dict[str, Any]] = {}
             if (status == "active" and compared_active < 5) or (race_id and rid == race_id):
                 try:
-                    comp = cns_worktree_race.compare_worktree_race(target_ctx.repo_root, rid)
+                    comp = cns_worktree_race.compare_worktree_race(target_ctx.repo_root, rid, viewer=viewer)
                     for cs_row in comp.get("slots") or []:
                         if isinstance(cs_row, dict):
                             compare_map[int(cs_row.get("slot") or 0)] = cs_row
@@ -19969,7 +19969,7 @@ def create_live_server(
                     if a2a_mod is not None and hasattr(a2a_mod, "build_agent_card")
                     else None
                 )
-                tokens_meta: list[dict[str, Any]] | None = None
+                tokens_list: list[dict[str, Any]] | None = None
                 if (
                     not req_excl
                     and req_viewer.can_see("local_private")
@@ -19977,9 +19977,15 @@ def create_live_server(
                     and hasattr(a2a_mod, "list_a2a_tokens")
                 ):
                     try:
-                        tokens_meta = a2a_mod.list_a2a_tokens(ctx.repo_root)
+                        raw_tok = a2a_mod.list_a2a_tokens(ctx.repo_root)
+                        if isinstance(raw_tok, dict):
+                            tokens_list = list(raw_tok.get("tokens") or [])
+                        elif isinstance(raw_tok, list):
+                            tokens_list = raw_tok
+                        else:
+                            tokens_list = []
                     except Exception:  # noqa: BLE001
-                        tokens_meta = []
+                        tokens_list = []
                 scope_q = (qs.get("scope") or ["public"])[0].strip() or "public"
                 if req_excl or not req_viewer.can_see(scope_q):
                     scope_q = "public"
@@ -20003,8 +20009,8 @@ def create_live_server(
                         "a2a": {
                             "available": a2a_mod is not None,
                             "agent_card": a2a_card,
-                            "token_count": len(tokens_meta) if tokens_meta is not None else None,
-                            "tokens": tokens_meta,
+                            "token_count": len(tokens_list) if tokens_list is not None else None,
+                            "tokens": tokens_list,
                         },
                         "composition": {
                             "available": mdl_mod is not None,
