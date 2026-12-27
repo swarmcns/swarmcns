@@ -69,7 +69,7 @@ python3 cns/epic.py board sync --push-only
 # Joiner: verify strictly out-of-repo first, then join & run inside a hardened OCI sandbox
 ~/.cns/bin/cns verify-repo --strict --repo target-repo
 ~/.cns/bin/cns board sync --pull-only --repo target-repo
-~/.cns/bin/cns team join "eos-invite://v1/..." --ssh-pub ~/.ssh/id_ed25519.pub --repo target-repo
+~/.cns/bin/cns team join "cns-invite://v1/..." --ssh-pub ~/.ssh/id_ed25519.pub --repo target-repo
 ~/.cns/bin/cns sandbox run --repo target-repo -- python3 -m pytest -q
 
 # Maintainer: export zero-PII static portal + <cns-progress-map> embed bundle
@@ -140,8 +140,8 @@ Explore SwarmCNS visually before adopting it on a live repo, or stress-test para
 python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766
 
 # Spin up a disposable Collision Lab & run multi-process claim races + 50-epic scale benchmark
-python3 examples/collision-lab/create_lab.py --output /tmp/eos-collision-lab
-python3 /tmp/eos-collision-lab/scripts/stress_race.py
+python3 examples/collision-lab/create_lab.py --output /tmp/cns-collision-lab
+python3 /tmp/cns-collision-lab/scripts/stress_race.py
 python3 examples/collision-lab/metaswarm_sim.py --coordinators 6 --rounds 30 --json
 python3 examples/collision-lab/metaswarm_sim.py --scale-bench --json
 python3 framework/epic.py sim-lab --json

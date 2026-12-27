@@ -63,7 +63,9 @@ Agents and humans share one compact vocabulary: **Epic** (initiative/backlog fol
 
 At the start of every session, handoff, or context reset:
 
-0. **Check Metaswarm pause & directive conflicts first:** Before claiming or starting work, verify there is no active Pause (`control.paused`) or `conflict_held` alert (also surfaced at line 1 of `status`, `brief`, `ready`, `state`, and `checkpoint`):
+0. **Check Metaswarm pause, target repo/chat & directive conflicts first:**
+   - **Wrong-Repo & Wrong-Chat/Epic Stop Guard (Turn 1 + Mid-Session):** Before acting on any prompt naming a target repo, path, epic (`EPIC_*`), or card ID, verify `git rev-parse --show-toplevel` matches the target repo AND (on mid-session prompts) check `specs/CNS_HOME.md` / active session claims so an unrelated epic's prompt was not pasted into the wrong chat. On mismatch, **STOP immediately** (zero edits, claims, or commands) and tell the user which repo/chat it belongs in.
+   - Before claiming or starting work, verify there is no active Pause (`control.paused`) or `conflict_held` alert (also surfaced at line 1 of `status`, `brief`, `ready`, `state`, and `checkpoint`):
    ```bash
    <PYTHON_BIN> <CNS_DIR>/epic.py board status
    ```

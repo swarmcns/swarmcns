@@ -97,6 +97,8 @@ python3 cns/epic.py methodology recommend "blocked after 2 rewinds on distribute
 4. **Independent cold review:** Have a fresh reviewer who did not generate the candidate verify the evidence before claiming a result.
 5. **Failed cycles that sharpen the Hole are wins:** Record the eliminated class in the Assumption Ledger and `cns recall` so future agents never repeat the same dead end.
 
+> **Adversarial Critic-Synthesizer Protocol (`arXiv:2612.11008`):** Across `breakthrough-discovery`, `dialectical-panel`, `breakthrough-spike`, `crucible`, `design-multi-critic`, and `breakthrough_strategist`, SwarmCNS folds in an explicit critic-synthesizer merge pass — pairing opposing candidate hypotheses with a dedicated critic whose refutations must be answered structurally before synthesis, preventing soft compromise blends.
+
 ---
 
 ## Related Documentation

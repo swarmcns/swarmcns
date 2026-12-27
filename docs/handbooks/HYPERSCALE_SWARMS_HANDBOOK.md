@@ -38,7 +38,7 @@ You can revert a Tier 1 repository back to pure Tier 0 plain files at any time u
 | **Lean 4 Proof or Research Campaign** | Prevent isolated squads from duplicating proofs or retrying dead ends | Uses the **Shared Cortex Blackboard** (`cns cortex`) to replicate compact `PROVED`, `DEAD_END`, and `NEEDED_LEMMA` facts inside a `<= 4k` token recall budget. |
 | **Platform / Cloud Backend Team** | Connect Redis, NATS, Postgres, or a custom HTTP relay for multi-pod execution | Implements the open `LeaseProviderSPI`, `BoardTransportSPI`, and `CortexSyncSPI` protocols with zero artificial agent-count caps. |
 | **Self-Hosted Hub Operator** | Run a public community directory and Duels arena under predictable cloud spend | Deploys Cloudflare Workers with `N=16` D1 `counter_shards`, split sync and OG queues with DLQs, R2 artifacts, and edge caching guardrails. |
-| **Maintainer / Release Engineer** | Prove scaling invariants and catch `O(N²)` regressions before release | Runs `$0.00` 3-tier `cns sim-scale` (100, 1,000, and 10,000 agents plus `--chaos`) alongside 100 Lean 4 modules and 18 TLA+ models. |
+| **Maintainer / Release Engineer** | Prove scaling invariants and catch `O(N²)` regressions before release | Runs `$0.00` 3-tier `cns sim-scale` (100, 1,000, and 10,000 agents plus `--chaos`) alongside 107 Lean 4 modules and 19 TLA+ models. |
 
 [↑ Back to Top](#table-of-contents)
 
@@ -142,7 +142,7 @@ cns merge-train control pause --tier main --expected-epoch 0 --actor lead --reas
 
 ### Step 6: Plan, Bootstrap, Inspect, Drain & Collapse Multi-Pod Topologies (`cns pod`)
 
-For fleets growing past 1,000 concurrent agents (Tier 2 `federated_refs`), `cns pod` plans balanced epic partitions, creates bare `reftable`/fallback mirrors, verifies health, and safely drains or collapses back to Tier 0 plain Markdown without deleting files.
+For fleets growing past 1,000 concurrent agents (Tier 2 `federated_refs`), `cns pod` (also accessible interactively in **Dashboard → Settings → General → Scaling & Pods** via `/api/pods/*`) plans balanced epic partitions, creates bare `reftable`/fallback mirrors, verifies health, and safely drains or collapses back to Tier 0 plain Markdown without deleting files.
 
 1. **Plan your tier and epic partition (read-only):** Preview recommended tier, pod count, escalation depth, and epic assignments minimizing overlapping file ownership.
 
@@ -307,17 +307,19 @@ For operators running or self-hosting a **SwarmCNS Hub** instance, the reference
 
 **How to read the Tier C slope:** A log-log slope near `1.0` means linear `O(N)` scaling (ideal). A slope near `2.0` flags an `O(N²)` regression—check path-overlap checks, cursor scans, privacy regexes, or digest fan-in immediately.
 
-### 5.5 Formal Verification Backing (`100` Lean 4 Modules & `18` TLA+ Models)
+### 5.5 Formal Verification Backing (`107` Lean 4 Modules & `19` TLA+ Models)
 
 Every hyperscale decision gate and concurrency protocol is machine-checked:
 
-- **Lean 4 Finite Decision Matrices (`100` modules, `834` public / `1,028` total theorems, `0 sorry`, `0 axiom`, zero Mathlib):**
+- **Lean 4 Finite Decision Matrices (`107` modules, `912` public / `1,106` total theorems, `0 sorry`, `0 axiom`, zero Mathlib):**
+  - `PodLifecycleGateMatrix.lean` (`#107`, `12` public theorems) — verifies safe pod plan, bootstrap, drain, rebalance, and collapse-to-`git_plain` transitions (blocking drains with active claims or unelapsed leases).
+  - `MountRelocationGateMatrix.lean` (`#106`, `12` public theorems) — enforces 4-phase fail-closed authoritative mount cutover and SHA-256 parity.
   - `BoardPriorityRolloverGateMatrix.lean` — protects unacked owner/leader criticals and quarantines non-leader flood overflow.
   - `LeaseReapFencingGateMatrix.lean` — prevents stealing live or unelapsed skew-grace leases and rejects stale fencing tokens.
   - `MergeTrainBatchGateMatrix.lean` — enforces `bisect` on failing multi-branch batches and blocks invalid receipts or outside-conflict edits.
   - `ShardedDigestScopeMatrix.lean` — enforces strict `PRIV-06` noninterference across digest trees.
   - `RateCapBackpressureGateMatrix.lean` — guarantees global pause enforcement, owner priority bypass, chatter-first shedding, and DLQ routing.
-- **TLA+ / TLC Concurrency Models (`18` models, `38` runner-verified configs: `18` Fixed + `18` Buggy + `2` `*_IndInv.cfg`):**
+- **TLA+ / TLC Concurrency Models (`19` models, `40` runner-verified configs: `19` Fixed + `19` Buggy + `2` `*_IndInv.cfg`):**
   - `CnsPriorityBoardRollover.tla` (`Fixed` checks safety + liveness without `SYMMETRY`; `CnsPriorityBoardRollover_IndInv.cfg` executes `SPECIFICATION IndSpec` + `INVARIANT IndInv` with `SYMMETRY`) — verifies `InvNoUnackedCriticalEviction`, `InvDigestCausalMonotonicity`, and eventual critical acknowledgment.
   - `CnsMergeTrainBisect.tla` — verifies binary-halving bisection (`mid == Len(b) \div 2`), `InvNoBadCommitMerged`, atomic head monotonicity, and eventual landing of valid branches.
   - `CnsShardedCounterCoalesce.tla` — verifies idempotent deduplication and exact `delta = delta - observed` shard-to-parent rollup conservation (`Shards = {1..4}` bounded TLC proxy for production `N=16` shards).

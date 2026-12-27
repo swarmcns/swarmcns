@@ -27,7 +27,7 @@ SwarmCNS chooses the right experience automatically based on what already exists
 | :--- | :--- | :--- | :--- |
 | **Automatic Problem-Solving Mode** | Any of these is present: `lean` module, `experiments` module, `theory` module, or custom `.cns-board/frontier/*.jsonl` streams | **Shown automatically** with the matching built-in lenses (`lean-proof`, `experiments-search`, `reasoning-dialectic`, or custom lens) | Full Solution Frontier KPIs, Gap Ledger, Epistemic Verification Marks, and live lens payloads |
 | **Verified Delivery Fallback Mode** | Pure software/epic-building repos with none of the 4 problem-solving sources above | **Hidden by default** (unless a View Plugin is loaded) so standard engineering repos stay uncluttered | Still powers `cns frontier status`, `GET /api/frontier`, MCP `cns_frontier_status`, and Hub `open_build` / `bug_hunt` / `catalyst` micro-strips |
-| **Custom Lens & Plugin Setup** | You emit custom `.cns-board/frontier/<lens>.jsonl` events, add a declarative `cns/lens.yaml`, or enable a trusted View Plugin in `~/.cns` | **Shown automatically** with your custom declarative tab or allowlisted sandboxed visualizer | Full custom domain tracking with strict privacy clamping and read-only data channels |
+| **Custom Lens & Plugin Setup** | You emit custom `.cns-board/frontier/<lens>.jsonl` events, configure `lens:` in `cns/hub.yaml`, or enable a trusted View Plugin in `~/.cns` | **Shown automatically** with your custom declarative tab or allowlisted sandboxed visualizer | Full custom domain tracking with strict privacy clamping and read-only data channels |
 
 Every Mission Lens shares three core guarantees:
 
@@ -116,26 +116,9 @@ frontier:
   gap_min_models: 2
 ```
 
-### Step 4: Declare a Custom Tier-1 Lens (`cns/lens.yaml`)
+### Step 4: Configure Hub Lens Defaults (`cns/hub.yaml`) or Register a Custom Plugin Tab
 
-To present a custom domain stream using SwarmCNS's hardened, zero-XSS built-in primitives, define a declarative `cns/lens.yaml` (rendered natively with 14-language chrome, Light/Dark themes, and RTL support):
-
-```yaml
-schema_version: cns.lens.v1
-lens_id: solver-search
-title: "Solver Search Frontier"
-kind: declarative
-data_url: /api/lens/solver-search
-blocks:
-  - type: kpi_strip
-    title: "Search KPIs"
-  - type: frontier_sparkline
-    title: "Best Bound Over Time"
-  - type: solution_tree
-    title: "Branching Search Tree"
-  - type: gap_ledger
-    title: "Escalated Bottlenecks"
-```
+Custom streams emitted to `.cns-board/frontier/<lens>.jsonl` appear automatically in `cns frontier status` and `/api/lens/<lens>` using SwarmCNS's hardened, zero-XSS built-in primitives (14-language chrome, Light/Dark themes, and RTL support). For public Hub swarms, add a compact `lens:` block to `cns/hub.yaml` (shown in Step 5). To add a custom Dashboard tab or route backed by a trusted installed Python package, register it through the `swarmcns.plugins` SPI hooks `register_dashboard_tabs()` and `register_dashboard_lenses()` (see [Custom Modules Development Handbook](CUSTOM_MODULES_DEVELOPMENT_HANDBOOK.md)).
 
 ### Step 5: Export a Public Snapshot for SwarmCNS Hub
 
@@ -251,7 +234,7 @@ Third-party Dashboard View Plugins registered via `register_dashboard_tabs()` an
 | :--- | :--- | :--- |
 | **Render Kind** | `declarative` | `sandboxed_iframe` |
 | **Allowed Surfaces** | Local Dashboard **and** Public SwarmCNS Hub (`hub.swarmcns.ai`) | **Local Dashboard only** (never rendered on public Hub) |
-| **Origin Rule** | Trusted installed plugin or declarative `cns/lens.yaml` | Installed plugin explicitly allowlisted in local `~/.cns` policy — **in-repo JS is always denied** |
+| **Origin Rule** | Trusted installed plugin or custom `.cns-board/frontier/<lens>.jsonl` stream | Installed plugin explicitly allowlisted in local `~/.cns` policy — **in-repo JS is always denied** |
 | **Rendering Mechanism** | Built-in DOM-only primitives (`kpi_strip`, `frontier_sparkline`, `depth_histogram`, `solution_tree`, `trajectory_plot`, `epistemic_feed`, `gap_ledger`, `key_value_table`) | `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer">` (**no** `allow-same-origin`, **no** `allow-top-navigation`, **no** `allow-forms`) |
 | **Content Security Policy** | Inherits Dashboard zero-CDN strict CSP | `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'` |
 | **Data Channel** | Read-only JSON from `/api/ext/<plugin>/...` or `/api/lens/<id>` | Strictly read-only `postMessage` snapshot (`cns.lens.state.v1`); writable channels are always denied |

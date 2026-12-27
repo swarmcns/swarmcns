@@ -102,6 +102,11 @@ cns init --all-clients
 
 # Explicit privacy posture on creation
 cns init --posture public
+
+# Configure repository purpose presets (coding, lean, research, ops, or all) or run interactively
+cns init --purpose coding,lean,research
+cns init --wizard
+cns init --scaffold-action-policy
 ```
 
 ### Step 3: Join an Existing SwarmCNS Repo Safely
@@ -117,6 +122,9 @@ cns join
 
 # Join non-interactively and consent to publishing presence
 cns join --agent laptop-2 --yes
+
+# Volunteer subscription cap & workspace isolation probe before joining
+cns join --share 25 --check-lane
 
 # Join with a team invite token (routes cleanly to cns team join)
 cns join --invite "cns-invite://v1/..."

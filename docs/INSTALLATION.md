@@ -48,6 +48,9 @@ pip install swarmcns
 
 # 3. Initialize a Thin Repo (4 declarative files, runtime: cli, sync.auto_refs: true; add --profile full for cross-model QA + isolated worktrees)
 cns init --repo .
+cns init --purpose coding,lean,research
+cns init --wizard
+cns init --scaffold-action-policy
 
 # Optional Thin-Repo flags
 cns init --with-starter
@@ -182,7 +185,7 @@ SwarmCNS has three separate, non-overlapping layers — so installing the IDE pl
 | :--- | :--- | :--- | :--- |
 | **1. Per-Repo Runtime** | `<repo>/cns/` | Repo-local CLI, rules (`cns/CNS_AGENT_RULES.md`), templates, blueprints, and local Dashboard | `scripts/install.py --destination <repo> --upgrade` |
 | **2. Global Trusted CLI** | `~/.cns/trusted/` & `~/.cns/bin/cns` | Multi-Repo Portfolio Dashboard, zero-trust verification of external repos, and the live MCP server binary | `scripts/install_global.py --upgrade` |
-| **3. Official IDE Plugin** *(optional, recommended)* | `~/.gemini/config/plugins/cns/` (or `~/.claude/`, `~/.cursor/`, `~/.codex/`, `~/.config/opencode/` incl. native `plugins/cns.ts` TS hooks, `~/.cline/`, `~/.roo/`, `~/.config/zed/`, `~/.config/goose/`, `~/.amp/`) | Registers SwarmCNS's `88`-tool (`cos`) **Chief of Staff MCP** server across every workspace automatically, installs native card-guard & live board hooks (Antigravity, Claude Code, and zero-dep OpenCode `plugins/cns.ts`), installs the **17 native `/cns*` slash commands** + **`18` skills** (zero always-on context bloat), and adds an 8-line pointer rule | `scripts/install_plugin.py --target all --upgrade` *(or add `--upgrade-plugins` to `install_global.py`)* |
+| **3. Official IDE Plugin** *(optional, recommended)* | `~/.gemini/config/plugins/cns/` (or `~/.claude/`, `~/.cursor/`, `~/.codex/`, `~/.config/opencode/` incl. native `plugins/cns.ts` TS hooks, `~/.cline/`, `~/.roo/`, `~/.config/zed/`, `~/.config/goose/`, `~/.amp/`) | Registers SwarmCNS's `89`-tool (`cos`) **Chief of Staff MCP** server across every workspace automatically, installs native card-guard & live board hooks (Antigravity, Claude Code, and zero-dep OpenCode `plugins/cns.ts`), installs the **17 native `/cns*` slash commands** + **`18` skills** (zero always-on context bloat), and adds an 8-line pointer rule | `scripts/install_plugin.py --target all --upgrade` *(or add `--upgrade-plugins` to `install_global.py`)* |
 
 - **Why install the plugin if you already install SwarmCNS per repo?** Repo installs give agents the local `cns/` files inside that project; the plugin automatically wires `~/.cns/bin/cns mcp serve --profile cos` into **Antigravity, Claude Code, Cursor (Grok Build), Codex, OpenCode, Cline, Roo Code, Zed, Goose, Amp, or Hermes** across *all* your repositories, pushes unread Antigravity board directives automatically before each turn, and loads deep SwarmCNS checklists on demand instead of consuming your always-on global rule budget.
 - **6-ecosystem marketplace & registry support:** Alongside the local installer (`scripts/install_plugin.py`), SwarmCNS ships native manifests for **Antigravity**, **Claude Code** (`/plugin marketplace add swarmcns/swarmcns`), **Cursor / Grok Build** ([.cursor-plugin/plugin.json](../.cursor-plugin/plugin.json)), **OpenAI Codex** (native `.agents/skills/` auto-discovery or explicit verified GitHub repo install `npx skills add swarmcns/swarmcns` — **supply-chain caution:** always pin the official `swarmcns/swarmcns` repository directly and never install skills from third-party search/leaderboards), **Nous Research Hermes** ([plugins/hermes-swarmcns/README.md](../plugins/hermes-swarmcns/README.md)), and the **Official MCP Registry** ([server.json](../server.json)).
@@ -213,14 +216,14 @@ cns site service status
 
 ## Supported MCP Clients & 1-Command Client Setup
 
-SwarmCNS ships a **zero-dependency Model Context Protocol (MCP) server** (`cns mcp serve` / `cns-mcp`) across `7` least-privilege profiles (`readonly` 47, `owner_readonly` 47, `inbox_only` 2, `cloud_worker` 14, `core` 20 tools by default, `cos` 88, `full` 90 — `47/47/2/14/20/88/90`) and `16` `--client` presets ([Chief of Staff MCP Handbook](handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [CLI Reference](CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers)). Third-party Python packages can also extend SwarmCNS via the canonical `swarmcns.plugins` entry-point group (dual-discovering legacy `cns_extensions`, `EXTENSION_API_VERSION = "1.1"`) for custom storage, lease, recall-shard, privacy, and validation providers ([Storage-Agnostic Substrate SPI Handbook](handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md)):
+SwarmCNS ships a **zero-dependency Model Context Protocol (MCP) server** (`cns mcp serve` / `cns-mcp`) across `7` least-privilege profiles (`readonly` 48, `owner_readonly` 48, `inbox_only` 2, `cloud_worker` 14, `core` 20 tools by default, `cos` 89, `full` 91 — `48/48/2/14/20/89/91`) and `16` `--client` presets ([Chief of Staff MCP Handbook](handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) · [CLI Reference](CLI_REFERENCE.md#least-privilege-mcp-profiles--tool-tiers)). Third-party Python packages can also extend SwarmCNS via the canonical `swarmcns.plugins` entry-point group (dual-discovering legacy `cns_extensions`, `EXTENSION_API_VERSION = "1.2"`) for custom storage, lease, recall-shard, privacy, validation, projection-sink, action-policy, credential-custody, and dashboard-lens providers ([Storage-Agnostic Substrate SPI Handbook](handbooks/STORAGE_SUBSTRATE_SPI_HANDBOOK.md)):
 
 | Category | Compatible Clients & Hubs | Config Preset / Target |
 | :--- | :--- | :--- |
 | **Always-On Chief of Staff Hubs** | **OpenClaw** *(drive SwarmCNS 24/7 via Telegram, WhatsApp, Slack, Discord, or web UI)* | `--client openclaw` → `~/.openclaw/openclaw.json` (`mcp.servers`) |
 | **Desktop Executive Assistants** | **Claude Desktop / Claude Cowork**, **Antigravity** *(ops chat + `/schedule`)* | `--client claude` or `--client antigravity` (`mcpServers`) |
 | **Agentic Coding IDEs & CLIs** | **Claude Code**, **Cognition Devin**, **Gemini CLI**, **Grok Build (Cursor)**, **OpenCode**, **Cline**, **Roo Code**, **Windsurf**, **Zed**, **Block Goose**, **Sourcegraph Amp**, **VS Code / GitHub Copilot**, **OpenAI Codex** | `--client claude\|devin\|gemini-cli\|cursor\|codex\|opencode\|cline\|roo\|windsurf\|zed\|goose\|amp\|vscode` (`~/.gemini/settings.json` for Gemini CLI; `servers` for VS Code; `[mcp_servers.cns]` in `~/.codex/config.toml` for Codex) |
-| **Custom Agent Frameworks** | **LangGraph**, **CrewAI**, **Google ADK**, **OpenAI Agents SDK**, **PydanticAI** ([Agent Framework Interop Pack](../examples/integrations/agent-frameworks/README.md)) | `--client generic` (standard local `stdio` JSON-RPC 2.0, MCP `2025-06-18`) |
+| **Custom Agent Frameworks** | **9 zero-dep adapters:** **LangGraph**, **CrewAI**, **Google ADK**, **OpenAI Agents SDK**, **Agno**, **Mastra**, **AWS Strands**, **Microsoft Agent Framework**, **Swarms & Dify** ([Agent Framework Interop Pack](../examples/integrations/agent-frameworks/README.md)) | `--client generic` (standard local `stdio`/HTTP MCP `2025-06-18` or loopback `cns a2a serve`) |
 
 ```sh
 # Print ready-to-paste MCP config for any supported client

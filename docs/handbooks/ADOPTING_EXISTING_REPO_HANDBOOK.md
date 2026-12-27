@@ -76,6 +76,10 @@ python3 /path/to/swarmcns/scripts/install.py --destination /path/to/your-repo --
 
 # 4. Verify the installed CLI works immediately
 python3 /path/to/your-repo/cns/epic.py --version
+
+# 5. Optional: run the interactive Purpose Setup Wizard (or pass --purpose coding,lean,research,ops|all; safe to re-run or adjust anytime in Dashboard Settings -> General -> Repo Purpose)
+cns init --wizard
+cns init --purpose coding,lean
 ```
 
 *(Tip: If you plan to run the 3-phase `ADOPT_EXISTING_REPO_PROMPT.md` right away, omit `--with-starter` so the agent scaffolds epics shaped around your real roadmap rather than a generic onboarding epic — or keep `--with-starter` if you want the 4-card setup checklist first.)*

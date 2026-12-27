@@ -53,6 +53,9 @@ python3 cns/epic.py site export-public --out ./public-status --with-embed
 # Zero-config Thin-Repo onboarding (default: runtime: cli, <80 lines, zero .py, sync.auto_refs: true), optional flags & consent-first zero-diff join
 cns init --repo .
 cns init --repo . --profile full
+cns init --purpose coding,lean,research
+cns init --wizard
+cns init --scaffold-action-policy
 cns init --with-starter
 cns init --no-auto-sync
 cns init --all-clients
@@ -60,6 +63,7 @@ cns init --posture public
 cns init --vendor
 cns join --read-only
 cns join --agent laptop-2 --yes
+cns join --share 25 --check-lane
 cns join --invite "cns-invite://v1/..."
 cns join --setup-ide
 cns upgrade-profile full --dry-run
@@ -245,6 +249,44 @@ python3 cns/epic.py openapi operations billing --method GET --json
 python3 cns/epic.py openapi call billing listInvoices --query-params '{"limit": 10}' --json
 python3 cns/epic.py openapi call billing listInvoices --query-params '{"limit": 10}' --execute --json
 python3 cns/epic.py openapi remove billing --json
+
+# Loopback credential-isolated OpenAPI/tool gateway (keeps secrets inside 0o600 .cns-local/vault/)
+cns openapi proxy --bind 127.0.0.1 --port 8769 --allow-host api.example.com
+```
+
+### Mission Lenses, Blind Review, Action Policy, A2A & Multi-Lab Composition (`v2.13.0`)
+
+```sh
+# Mission Lenses & Solution Frontier (status, custom JSONL emit, public Hub export)
+cns frontier status --gaps
+cns frontier emit --lens solver-search --node "cand:1" --state testing --domain custom --mark claim --title "Heuristic A"
+cns frontier export --format hub-lens --output public-lens.json
+
+# Blind review packets, cross-vendor round-trip checks & default-deny action approvals
+cns review-packet S1-01 --epic specs/EPIC_001_APP --blind --json
+cns verify-roundtrip --subject-id "lean:Main.thm" --source-file src.lean --intermediate-file mid.md --backtranslated-file back.lean --translator-model model-a --checker-model model-b --json
+cns release S1-01 --agent worker-1 --status done --blind-review --epic specs/EPIC_001_APP
+cns approve-action --list
+cns approve-action <REQUEST_ID> --ttl 300 --reason "Verified target"
+cns approve-action <REQUEST_ID> --deny --reason "Rejected"
+
+# Volunteer subscription cap & workspace isolation probe
+cns lane-check --share 25 --json
+
+# Loopback-first A2A JSON-RPC bridge & 0o600 bearer tokens
+cns a2a serve --host 127.0.0.1 --port 8770 --profile readonly
+cns a2a card --profile readonly
+cns a2a token create --label partner-agent --profile readonly --scope public
+cns a2a token list
+cns a2a token revoke --label partner-agent
+
+# 4-step cross-lab model composition, per-step FinOps & observational memory consolidation
+cns models --compose --scope public --json
+cns models preset list
+cns models preset apply <preset-name>
+cns usage leaderboard --since-days 7 --by-step-class
+cns recall --consolidate --dry-run --json
+cns recall --consolidate --after-days 14 --scope public --json
 ```
 
 [↑ Back to Top](#table-of-contents)
@@ -474,6 +516,10 @@ cns find --scopes public --since 7d --json
 cns validate --strict --epic specs/EPIC_001_APP --scopes public --json
 cns check-pr --strict --scopes public --allow-incomplete-scopes
 cns preflight --scopes public --json
+
+# Safe 4-phase authoritative mount relocation (dry-run by default; pass --archive-source for reversible archive)
+cns storage relocate EPIC_001_APP --to-mount archive-mount --dry-run
+cns storage relocate EPIC_001_APP --to-mount archive-mount --apply --archive-source
 ```
 
 | Flag | Commands | Behavior |
@@ -552,6 +598,15 @@ cns merge-train control pause --tier main --expected-epoch 0 --actor lead --reas
 # 5. Run $0.00 3-tier scale simulation (100 / 1,000 / 10,000 agents) with chaos fuzzing
 cns sim-scale --tier all --seed 42 --chaos --out-json sim_scale.json --out-md sim_scale.md
 cns sim-scale --tier c --agents 10000 --seed 42 --json
+
+# 6. Plan, bootstrap, inspect, drain/collapse & rebalance Tier-2 multi-pod topologies
+cns pod plan --agents 2500 --json
+cns pod bootstrap --agents 2500 --dry-run
+cns pod bootstrap --agents 2500 --apply
+cns pod doctor
+cns pod drain pod-2 --to-pod pod-1 --apply
+cns pod drain pod-1 --to-pod default --apply
+cns pod rebalance --agents 2500 --apply
 ```
 
 [↑ Back to Top](#table-of-contents)
@@ -564,13 +619,13 @@ Every MCP tool call passes through a Lean 4–verified profile gate ([Chief of S
 
 | Profile | Permitted Tool Tiers | Intended Role |
 | :--- | :--- | :--- |
-| **`core`** *(cns-mcp default)* | `read` (`8`) + `inbox_write` (`2`) + `cos_write` (`8`) + `execution_claim` (`2`) | Compact default MCP surface (`20` tools via `CORE_PROFILE_TOOLS`: status/ready/read/search/recall/board/validate/verify, `cns_intake_add`/`cns_intake_resolve`, card/bug/comment/card_status/card_archive/inbox/board/checkpoint, and `cns_claim`/`cns_release`; pass `--profile cos` for `88` or `--profile full` for `90` tools) |
+| **`core`** *(cns-mcp default)* | `read` (`8`) + `inbox_write` (`2`) + `cos_write` (`8`) + `execution_claim` (`2`) | Compact default MCP surface (`20` tools via `CORE_PROFILE_TOOLS`: status/ready/read/search/recall/board/validate/verify, `cns_intake_add`/`cns_intake_resolve`, card/bug/comment/card_status/card_archive/inbox/board/checkpoint, and `cns_claim`/`cns_release`; pass `--profile cos` for `89` or `--profile full` for `91` tools) |
 | **`cloud_worker`** | `10` read + `4` gitignored coordination/telemetry writes (`CLOUD_WORKER_PROFILE_TOOLS`) | Scoped remote cloud coding agents over HTTP MCP (`14` tools: `cns_overview`, `cns_ready`, `cns_card_read`, `cns_cloud_brief`, `cns_search`, `cns_recall_related`, `cns_board_snapshot`, `cns_validate`, `cns_check_pr_proof`, `cns_preflight_check`, `cns_board_post`, `cns_followon_add`, `cns_usage_record`, `cns_request_human_permission`; zero host worktree mutations, `local_private` unconditionally denied, mandatory TTL `60s..24h`, canonical `--bind-epic`/`--bind-card` auto-revocation) |
 | **`readonly`** | `read` (`48` read-tier tools: `cns_overview`, `cns_ready`, `cns_card_read`, `cns_cloud_brief`, `cns_search`, `cns_recall_related`, `cns_resolve_source_id`, `cns_preflight_check`, `cns_upstream_status`, `cns_frontier_status`, `cns_ambient_status`, `cns_openapi_list`, `cns_chain_status`, `cns_followon_list`, `cns_strategy_digest`, `cns_autopilot_status`, `cns_autopilot_report`, `cns_backlog_hygiene`, `cns_next_batch`, `cns_bulk_preview`, `cns_housekeep_plan`, `cns_reflex_status`, `cns_models_status`, `cns_personas_catalog`, `cns_teams_list`, `cns_workflows_list`, `cns_workflow_plan`, `cns_skills_status`, `cns_skills_catalog_search`, `cns_cross_repo_status`, `cns_mandate_check_change`, `cns_board_snapshot`, `cns_verify_repo`, `cns_trust_status`, `cns_usage_show`, `cns_validate`, `cns_check_rules`, `cns_sentinel_check`, `cns_orchestrator_tick`, `cns_ops_due`, `cns_notify_status`, `cns_get_card_dirty_diff`, `cns_check_pr_proof`, `cns_list_worktrees`, `cns_worktree_status`, `cns_worktree_race_status`, `cns_merge_audit`, `cns_finops_leaderboard`) plus `8` privacy-filtered `cns://` resources | Status dashboards, Solution Frontier & Gap Ledger inspection (`cns_frontier_status`), worktree race & merge-resolution audits (`cns_worktree_race_status`, `cns_merge_audit`), `PRIV-06`-safe cloud brief inspection (`cns_cloud_brief`), exported `source_id` freshness resolution (`cns_resolve_source_id`), two-tier batch/cross-epic preflight coherence (`cns_preflight_check`), offline Upstream Drift Radar inspection (`cns_upstream_status`), unified next-batch triage audit (`cns_next_batch`), background swarm chain inspection (`cns_chain_status`), follow-on ledger (`cns_followon_list`), local strategy digest (`cns_strategy_digest`), ambient cross-chat peer inspection (`cns_ambient_status`), OpenAPI spec discovery (`cns_openapi_list`), one-call Autopilot digests (`cns_autopilot_report`), `O(N)` GraphRAG recall (`cns_recall_related`, incl. `reviewed_only` & provenance weighting), backlog hygiene, bulk & self-housekeeping dry-run previews (`cns_backlog_hygiene`, `cns_bulk_preview`, `cns_housekeep_plan`), personas/teams/workflows inspection, model router inspection, cross-repo status, `L0..L4` policy checks, Autopilot/Reflex/Skills/catalog inspection, PR Proof Readiness, linked worktree inspection, FinOps leaderboard, dirty worktree diff inspection, webhook status, rule/sentinel/orchestrator watchdogs, and read-only audits (`48` tools) |
 | **`owner_readonly`** | `read` (same `48` read-tier tools) plus owner-authorized private-stream access & `8` `cns://` resources | Remote personal assistants over hardened loopback HTTP MCP (`cns mcp serve --transport http` with per-token `allowed_scopes` intersection; default `["public"]`) + zero-open-port Cloudflare Tunnel (`48` tools; zero writes) |
 | **`inbox_only`** | `inbox_write` (`cns_intake_add`, creator-scoped `cns_intake_resolve`; zero `cns://` resources) | Blind external intake & creator-scoped reply closure (Cloudflare Email Worker, `support@swarmcns.ai` back office, social/community bots, Google Workspace Gemini, webhook relays) — zero repo-read surface (`2` tools) |
-| **`cos`** *(plugin preset)* | `read` + `cos_write` + `inbox_write` (`41` orchestration & intake write tools) | Chief of Staff orchestration — cloud briefs (`cns_cloud_brief`), freshness resolution (`cns_resolve_source_id`), preflight coherence (`cns_preflight_check`), offline Upstream Drift Radar (`cns_upstream_status`), worktree race & merge-resolution audits (`cns_worktree_race_status`, `cns_merge_audit`), carding work, card status transitions (`cns_card_status`), follow-on creation & triage, blind intake & closure, ambient conflict Answer-Anywhere resolution, governed dry-run/executed OpenAPI calls, quarantined skill proposals, atomic backlog promotion, opt-in `$0` self-housekeeping, worktree GC, archive/rewind/trash, inbox directives, board messages, pause/resume, `<= 5s` kill-switch, policy proposals, `DEC-*` resolution, `wait-human`, `$0` reply drafts, Owner Email-to-CoS, sentinels, conflict adjudication, and Skeptic QA (`88` tools) |
-| **`full`** | `read` + `cos_write` + `inbox_write` + `execution_claim` (`cns_claim`, `cns_release`) | Execution agents inside an authorized workspace (`90` tools; MCP `2025-06-18` `ToolAnnotations` with `openWorldHint` + `structuredContent`, typed `effect_class` + `outcome_state`, and all safety, constitutional, and quota gates enforced) |
+| **`cos`** *(plugin preset)* | `read` + `cos_write` + `inbox_write` (`41` orchestration & intake write tools) | Chief of Staff orchestration — Solution Frontier (`cns_frontier_status`), cloud briefs (`cns_cloud_brief`), freshness resolution (`cns_resolve_source_id`), preflight coherence (`cns_preflight_check`), offline Upstream Drift Radar (`cns_upstream_status`), worktree race & merge-resolution audits (`cns_worktree_race_status`, `cns_merge_audit`), carding work, card status transitions (`cns_card_status`), follow-on creation & triage, blind intake & closure, ambient conflict Answer-Anywhere resolution, governed dry-run/executed OpenAPI calls, quarantined skill proposals, atomic backlog promotion, opt-in `$0` self-housekeeping, worktree GC, archive/rewind/trash, inbox directives, board messages, pause/resume, `<= 5s` kill-switch, policy proposals, `DEC-*` resolution, `wait-human`, `$0` reply drafts, Owner Email-to-CoS, sentinels, conflict adjudication, and Skeptic QA (`89` tools) |
+| **`full`** | `read` + `cos_write` + `inbox_write` + `execution_claim` (`cns_claim`, `cns_release`) | Execution agents inside an authorized workspace (`91` tools; MCP `2025-06-18` `ToolAnnotations` with `openWorldHint` + `structuredContent`, typed `effect_class` + `outcome_state`, and all safety, constitutional, and quota gates enforced) |
 
 - **User-registered & hardened loopback HTTP:** Always register SwarmCNS MCP in your personal client config pointing at `~/.cns/bin/cns` — never auto-run `.mcp.json` from an untrusted repository (`cns doctor` / `cns guard` warn when sibling `.mcp.json` co-mounts root-write `filesystem`/`git` servers alongside `/freeze` or read-only personas). For remote personal assistants and Mode B cloud workers, run `cns mcp serve --transport http` (strict loopback binding + `0o600` SHA-256 bearer tokens + monotonic profile ceiling clamping + `60 req/min` rate limits, tightened to `30 req/min` / `256 KB` body on `cloud_worker`).
 - **Human-only constitutional & security escapes stay off-limits:** Destructive trash purges, policy activations, mandate steers, human decision resolutions/rollbacks, Skeptic overrides, external skill admissions, live outbound email/GitHub sends, sandbox opt-outs, quota overrides, dangerous-card approvals, and team kicks are omitted from `tools/list` and unconditionally denied across all `7` profiles (see [Chief of Staff MCP Handbook](handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md)).

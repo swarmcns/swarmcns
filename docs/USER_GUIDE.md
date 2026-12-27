@@ -160,7 +160,7 @@ python3 cns/epic.py inbox ack OI-01 --epic specs/EPIC_001_APP
 ### Guardrailed Agentic Chat & Rolling Phased Memory
 
 - **Works offline for `$0`:** Built-in Dashboard Chat defaults to a deterministic `$0` local mode with zero API keys required.
-- **Optional BYO-LLM providers:** Open **Settings** in the Dashboard header to connect **Ollama**, **LM Studio** (with 1-click loopback **Detect Local Models**), **OpenRouter**, **OpenAI**, **Anthropic**, **Google Gemini**, or any OpenAI-compatible endpoint. Global settings persist in `~/.eos/settings.json` and optional per-repo overrides live in gitignored `.eos-chat/settings.json`, storing only environment variable names rather than raw API secrets.
+- **Optional BYO-LLM providers:** Open **Settings** in the Dashboard header to connect **Ollama**, **LM Studio** (with 1-click loopback **Detect Local Models**), **OpenRouter**, **OpenAI**, **Anthropic**, **Google Gemini**, or any OpenAI-compatible endpoint. Global settings persist in `~/.cns/settings.json` and optional per-repo overrides live in gitignored `.cns-chat/settings.json` (legacy `.eos-*` paths remain supported via dual-read), storing only environment variable names rather than raw API secrets.
 - **Rolling phased history & `[Approve & Apply]`:** Chat turns persist in gitignored `.cns-chat/sessions/phase-NNN.jsonl` and automatically roll into fresh phases with compact `phase-NNN.summary.md` handoff capsules before hitting your token budget (or manually via `+ Phase`), with full-text search across phases. Every proposed card mutation still requires explicit `[Approve & Apply]` confirmation and obeys server-side claimed-card locks.
 
 ### Agent Session Auto-Capture & Live Transcript Peek
