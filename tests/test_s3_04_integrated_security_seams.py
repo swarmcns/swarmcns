@@ -784,12 +784,27 @@ def test_bound_mount_post_cutover_full_card_lifecycle_and_blind_review(tmp_path:
     assert not errs
     assert set(cards_now.keys()) == {"S1-01", "S1-02"}
 
-    # 3. claim -> comment -> verify -> review-packet --blind -> release --skeptic-by verifier all succeed on pod-1!
+    # 3. claim -> comment -> failed verify (must block Skeptic QA!) -> pass verify -> blind review -> release!
     epic_mod.claim_card(ep_after, "S1-02", agent="worker-1", owns_paths=["src/mod.py"])
     comm = epic_mod.add_card_comment_epic(ep_after, "S1-02", author="worker-1", message="Verified comment on pod-1")
     assert comm["card_id"] == "S1-02"
+    v_fail = epic_mod.run_card_verification(ep_after, "S1-02", [sys.executable, "-c", "import sys; sys.exit(1)"], agent="worker-1")
+    assert v_fail["exit_code"] == 1
+    with pytest.raises(epic_mod.CnsError, match="failed_verification_receipt|Skeptic QA rejected"):
+        epic_mod.release_card(
+            ep_after,
+            "S1-02",
+            agent="worker-1",
+            status="done",
+            note="Should be blocked by exit-1 receipt",
+            skeptic_by="verifier",
+        )
     v_res = epic_mod.run_card_verification(ep_after, "S1-02", [sys.executable, "-c", "print('ok')"], agent="worker-1")
     assert v_res["exit_code"] == 0
+    # resolve_evidence_path returns the real POSIX file on pod-1 (so .is_file() is True)
+    resolved_ev = epic_mod.resolve_evidence_path(ep_after, "evidence/verify-S1-02.log", repo_root=repo)
+    assert resolved_ev is not None and resolved_ev.is_file()
+    assert ".cns-local/pods/pod-1" in resolved_ev.as_posix()
     # Zero empty evidence dir recreated on tombstoned default mount
     assert not (repo / "specs" / "EPIC_001_TST" / "evidence").exists()
     pkt = cns_blind_review.build_blind_review_packet(ep_after, "S1-02", repo_root=repo)

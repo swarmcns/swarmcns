@@ -650,9 +650,7 @@ def resolve_evidence_path(
         # Prefer the real POSIX file path on the bound mount so callers using `.is_file()`
         # (Skeptic QA receipt parsing, stale-evidence checks) operate directly on the receipt.
         try:
-            cs = _storage_spi()
-            reg = cs.StoreRegistry.for_repo(eff_root) if eff_root is not None else None
-            mount_id = binding[0] if isinstance(binding, tuple) and binding else None
+            reg, _store, mount_id, _ep_rel, _def_viewer = binding
             mreg = reg.get_mount(mount_id) if (reg is not None and mount_id and reg.has_mount(mount_id)) else None
             m_root = getattr(mreg, "root_path", None) if mreg is not None else None
             if m_root is not None and eff_root is not None:
