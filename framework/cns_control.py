@@ -5138,6 +5138,25 @@ def _local_grounded_chat(
         }
 
     if any(k in low for k in (
+        "mission lens", "mission lenses", "solution frontier", "cns frontier", "cns_frontier_status",
+        "epistemic mark", "epistemic verification", "gap ledger", "view plugin", "view plugins",
+        "sandboxed_iframe", "lens_lean", "lens_exp_dialectic", "cns-lens-widget", "lens.yaml",
+        "hub-lens", "handbook #53", "handbook 53", "allow_view_plugins", "lensplugingatematrix",
+    )):
+        return {
+            "provider": "local",
+            "reply": (
+                f"**SwarmCNS v{CNS_VERSION} Mission Lenses, Solution Frontier & View Plugins (`framework/cns_frontier.py`, `framework/cns_extensions.py`):**\n"
+                "- **Zero-Config Automatic vs. Custom Setup:** Automatically shows the Dashboard **Mission** tab whenever a repo enables `lean`, `experiments`, `theory`, emits `.cns-board/frontier/*.jsonl`, or loads a trusted View Plugin. Pure software repos fall back to `delivery` mode (hiding the local Mission tab by default while powering `cns frontier status`, `GET /api/frontier`, MCP `cns_frontier_status`, and Hub `open_build`/`bug_hunt`/`catalyst` micro-strips).\n"
+                "- **Built-In Lenses & 4-Tier Epistemic Marks (`cns-lens-widget.js`, `lens_lean.js`, `lens_exp_dialectic.js`):** Renders **Frontier Overview** (5 KPIs + track sparklines + Gap Ledger), **Lean Proof Tree** (import-depth scrubber + HiDPI 2D Canvas + Declaration Inspector), **Experiments Trajectory** (metric-climb chart + branching mutation tree), and **Dialectical Reasoning** (argument graph + Epistemic Feed). Uses the monotonic lattice `kernel` (`⛓`) > `roundtrip` (`✓`) > `agreement` (`≈`) > `claim`, automatic Gap Ledger promotion (`frontier.gap_threshold: 3`, `gap_min_models: 2`), and `attempt honesty` counters (`passed / total`).\n"
+                "- **CLI, HTTP, MCP (`91` Tools) & Hub Export:** Run `cns frontier status [--lens <id>] [--gaps] [--json]`, `cns frontier emit --lens <id> --node <id> --state <state> ...`, and `cns frontier export --format hub-lens [--lens <id>] [--output <path>] [--json]` (`cns.hub.lens.v1`, `public`-only `ViewerContext.static_export()`, `<= 512 KiB` cap with graceful `truncated: true`). MCP `cns_frontier_status` brings totals to **`91` tools** (`48/48/2/14/20/89/91`; default `core=20` unchanged).\n"
+                "- **Two-Tier View Plugins (`LensPluginGateMatrix.lean`, `#101`):** **Tier-1 Declarative JSON Lenses** (`declarative`, 8 zero-XSS DOM primitives shared with Hub `cns/hub.yaml` `lens:` views, plus `cns/lens.yaml`) and local-only **Tier-2 Sandboxed Custom Visualizers** (`sandboxed_iframe`, allowlisted in `~/.cns`, strict CSP, `sandbox=\"allow-scripts\"`, read-only `cns.lens.state.v1` `postMessage`, `public`-only default scope clamping unless `allow_view_plugins: true`; in-repo JS always denied). Localized across **`3,373` UI keys × `14` locales + RTL**. See `docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md`."
+            ),
+            "proposals": [],
+            "writable": writable,
+        }
+
+    if any(k in low for k in (
         "progress map", "live progress map", "subway map", "completion grid",
         "gantt timeline", "open epics", "recent activity",
     )):
@@ -5147,20 +5166,20 @@ def _local_grounded_chat(
                 f"**SwarmCNS v{CNS_VERSION} Refreshed Live Progress Map (`framework/site_assets/app.js`, `docs/DASHBOARD_TOUR.md`):**\n"
                 "- **3 Synchronized Views:** Toggle **Subway Map**, **Completion Grid**, and **Gantt Timeline** (`ET`/`UTC`-normalized recency with zero 5-hour inversion, active/newest non-ledger epics on top, standing ledgers at bottom, `Jump to Now` hairline).\n"
                 "- **Present-First Focus & Navigation:** Features a **live pulsing** dot on active work, single-click **Open Epics** and **Recent Activity** jump pills, and **click-to-focus zoom** on multi-epic lanes (with Back button / `Escape` zoom-out) that auto-follows until manually paused.\n"
-                "- **Colors, Export & Localization:** Supports **Color by Status** vs. **Color by Agent / User**, delegated tooltips, click-to-inspect cards, **Export SVG / PNG**, localized `<cns-progress-map>` **Embed** snippets, and **`3,168` UI keys × `14` locales + RTL** (alongside the Tier-2 **Multi-Pod Fleet Heatmap** on `federated_refs` repos)."
+                "- **Colors, Export & Localization:** Supports **Color by Status** vs. **Color by Agent / User**, delegated tooltips, click-to-inspect cards, **Export SVG / PNG**, localized `<cns-progress-map>` **Embed** snippets, and **`3,373` UI keys × `14` locales + RTL** (alongside the Tier-2 **Multi-Pod Fleet Heatmap** on `federated_refs` repos)."
             ),
             "proposals": [],
             "writable": writable,
         }
 
-    if re.search(r"\b(?:how\s+many\s+(?:lean|tla|proof|theorem|handbook|faq)|(?:lean\s*4|tla\+|formal\s+proof|formal\s+verification|theorem|proof)\s*(?:count|total|module|model|stat)|100\s+lean|18\s+tla)\b", low):
+    if re.search(r"\b(?:how\s+many\s+(?:lean|tla|proof|theorem|handbook|faq)|(?:lean\s*4|tla\+|formal\s+proof|formal\s+verification|theorem|proof)\s*(?:count|total|module|model|stat)|100\s+lean|101\s+lean|18\s+tla)\b", low):
         return {
             "provider": "local",
             "reply": (
                 f"**SwarmCNS v{CNS_VERSION} Formal Verification & Catalog Totals:**\n"
-                "- **Lean 4 Proofs (`formal/lean/`):** **`100` Lean 4 modules** — **`834` public / `194` private / `1,028` total theorems**, `0 sorry`, `0 axiom`, zero Mathlib (Lean 4 `v4.37.1`, incl. `#96–#100`: `BoardPriorityRolloverGateMatrix`, `LeaseReapFencingGateMatrix`, `MergeTrainBatchGateMatrix`, `RateCapBackpressureGateMatrix`, `ShardedDigestScopeMatrix`).\n"
+                "- **Lean 4 Proofs (`formal/lean/`):** **`101` Lean 4 modules** (incl. `#101` `LensPluginGateMatrix.lean`, `0 sorry`, `0 axiom`, zero Mathlib, Lean 4 `v4.37.1`, plus `#96–#100`: `BoardPriorityRolloverGateMatrix`, `LeaseReapFencingGateMatrix`, `MergeTrainBatchGateMatrix`, `RateCapBackpressureGateMatrix`, `ShardedDigestScopeMatrix`).\n"
                 "- **TLA+ / TLC Models (`formal/tla/`):** **`18` TLA+ models** — **`38/38` verified TLC configs** (`18` Fixed PASS + `18` Buggy FAIL + `2` `*_IndInv.cfg` inductive-step PASS; sound liveness without `SYMMETRY`, incl. `CnsMergeTrainBisect.tla`, `CnsPriorityBoardRollover.tla`, `CnsShardedCounterCoalesce.tla`, and `CnsRemoteCasLease_IndInv.cfg`).\n"
-                "- **MCP, Dashboard & Docs Totals:** **`90` MCP tools** (`47/47/2/14/20/88/90`), **`52` operational handbooks**, **`119` FAQ items**, and **`3,168` Dashboard UI keys × `14` locales + RTL**."
+                "- **MCP, Dashboard & Docs Totals:** **`91` MCP tools** (`48/48/2/14/20/89/91`), **`53` operational handbooks**, **`119` FAQ items**, and **`3,373` Dashboard UI keys × `14` locales + RTL**."
             ),
             "proposals": [],
             "writable": writable,

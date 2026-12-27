@@ -51,8 +51,12 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "18 TLA+ / TLC concurrency models",
         "38/38 verified configs",
         "119` Q&A",
-        "52` step-by-step operational handbooks",
-        "3,168` keys",
+        "53` step-by-step operational handbooks",
+        "3,373` keys",
+        "MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md",
+        "LensPluginGateMatrix.lean",
+        "cns_frontier_status",
+        "48/48/2/14/20/89/91",
         "RefSyncPrivacyGateMatrix.lean",
         "JoinConsentGateMatrix.lean",
         "framework/cns_join.py",
@@ -941,12 +945,39 @@ def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
     res_pm = cns_control.handle_chat_message(
         repo, snap, "What changed in the Live Progress Map?", writable=False
     )
-    for tok in ("Subway Map", "Completion Grid", "Gantt Timeline", "live pulsing", "Open Epics", "click-to-focus zoom", "3,168"):
+    for tok in ("Subway Map", "Completion Grid", "Gantt Timeline", "live pulsing", "Open Epics", "click-to-focus zoom", "3,373"):
         assert tok in res_pm["reply"], f"Progress Map reply missing {tok!r}: {res_pm['reply']}"
 
     # Formal proof counts query
     res_formal = cns_control.handle_chat_message(
         repo, snap, "How many Lean 4 modules and TLA+ models does SwarmCNS have?", writable=False
     )
-    for tok in ("100", "834", "1,028", "0 sorry", "18", "38/38", "IndInv", "90", "52", "119", "3,168"):
+    for tok in ("101", "LensPluginGateMatrix.lean", "0 sorry", "18", "38/38", "IndInv", "91", "48/48/2/14/20/89/91", "53", "119", "3,373"):
         assert tok in res_formal["reply"], f"Formal counts reply missing {tok!r}: {res_formal['reply']}"
+
+    # Mission Lenses, Solution Frontier, View Plugins & Handbook #53
+    for prompt in (
+        "How do Mission Lenses and the Solution Frontier work?",
+        "How do I emit custom events with cns frontier emit?",
+        "What is the difference between Tier-1 declarative and Tier-2 sandboxed_iframe view plugins?",
+        "Where is Handbook #53?",
+    ):
+        res_ml = cns_control.handle_chat_message(repo, snap, prompt, writable=False)
+        assert res_ml["provider"] == "local"
+        for tok in (
+            "cns frontier",
+            "cns_frontier_status",
+            "delivery",
+            "kernel",
+            "roundtrip",
+            "agreement",
+            "claim",
+            "Gap Ledger",
+            "sandboxed_iframe",
+            "allow_view_plugins",
+            "LensPluginGateMatrix.lean",
+            "48/48/2/14/20/89/91",
+            "3,373",
+            "MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md",
+        ):
+            assert tok in res_ml["reply"], f"Mission Lens reply for {prompt!r} missing {tok!r}: {res_ml['reply']}"

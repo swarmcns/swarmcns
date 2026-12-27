@@ -2,7 +2,7 @@
 
 Visual walkthrough of the zero-CDN, 14-language local **SwarmCNS™ Dashboard** (`cns ui` / `epic.py site serve`). *All screenshots below come from the bundled synthetic **Demo Project** ([`examples/showcase-demo/`](../examples/showcase-demo/) — 16 epics, 152 cards, 38 decisions, and 353 Knowledge Graph nodes across 947 edges). Nothing in `examples/` is ever copied into your repo.*
 
-- **14-Language Localization & Full RTL:** Switch the Dashboard between English, Spanish, French, German, Portuguese, Japanese, Simplified & Traditional Chinese, Arabic (RTL), Korean, Hindi, Italian, Dutch, and Hebrew (RTL) (`3,168` UI keys × `14` locales) from **Settings** across writable, read-only, and offline static builds — including localized `<cns-progress-map>` public embed widgets.
+- **14-Language Localization & Full RTL:** Switch the Dashboard between English, Spanish, French, German, Portuguese, Japanese, Simplified & Traditional Chinese, Arabic (RTL), Korean, Hindi, Italian, Dutch, and Hebrew (RTL) (`3,373` UI keys × `14` locales) from **Settings** across writable, read-only, and offline static builds — including localized `<cns-progress-map>` public embed widgets and Mission Lenses.
 - **Multi-Monitor Pop-Out & Dock-Back Tabs:** Click **`↗ Pop Out`** beside **Collapse All** to float any active tab (including **Modules**) into its own slim window with **`↙ Dock Back`** and live cross-window synchronization for themes, languages, and card or board updates.
 
 Launch the full interactive showcase locally in one command (see **[Demo Project & Collision Lab Handbook](handbooks/DEMO_AND_COLLISION_LAB_HANDBOOK.md)**):
@@ -16,7 +16,8 @@ python3 framework/epic.py site serve --repo examples/showcase-demo --port 8766
 ## Table of Contents
 
 1. [Overview & 3-Mode Live Progress Map](#overview--3-mode-live-progress-map)
-2. [Multi-Repo Portfolio Switcher & Dynamic `Modules ▾` Menu](#multi-repo-portfolio-switcher--dynamic-modules--menu)
+2. [Mission Lenses & View Plugins (Zero-Config Auto-Activation)](#mission-lenses--view-plugins-zero-config-auto-activation)
+3. [Multi-Repo Portfolio Switcher & Dynamic `Modules ▾` Menu](#multi-repo-portfolio-switcher--dynamic-modules--menu)
 3. [Kanban Board & Universal Card Actions](#kanban-board--universal-card-actions)
 4. [Epics & Specs Reader](#epics--specs-reader)
 5. [Graphs — Dependency DAG](#graphs--dependency-dag)
@@ -50,6 +51,18 @@ Overview displays the refreshed `v2.12.0` 3-mode **Live Progress Map** (Subway M
 ![SwarmCNS Standalone Embed Widget](images/dashboard-embed-standalone.png)
 
 </details>
+
+[↑ Back to Top](#table-of-contents)
+
+---
+
+## Mission Lenses & View Plugins (Zero-Config Auto-Activation)
+
+When a repository enables `lean`, `experiments`, `theory`, emits `.cns-board/frontier/*.jsonl`, or loads a trusted Dashboard View Plugin, the Dashboard automatically reveals the **Mission** tab (while keeping pure software `delivery` repos uncluttered by default; `cns frontier status`, `GET /api/frontier`, and Hub micro-strips remain available everywhere). All lenses inherit the 14-language RTL chrome, Light/Dark themes, and strict `PRIV-06` filtering:
+
+- **Universal Frontier Strip:** Shows **Solved**, **Testing / Racing**, **Stuck (Gap Ledger)**, **Backtracked (`DEAD_END`)**, and **Attempt Honesty (`passed / total`)** alongside inline track sparklines, 4-tier Epistemic Verification Marks (`kernel`, `roundtrip`, `agreement`, `claim`), and 1-click **Promote Gap to Card** on writable servers.
+- **Built-In Lenses (`cns-lens-widget.js`, `lens_lean.js`, `lens_exp_dialectic.js`):** **Lean Proof Tree** (import-depth histogram scrubber, HiDPI 2D Canvas dependency tree, Declaration Inspector), **Experiments Trajectory** (frontier metric-climb chart with control/par overlays and branching mutation tree), and **Dialectical Reasoning** (hypothesis/argument graph plus filterable Epistemic Reasoning Feed).
+- **Two-Tier View Plugins (`LensPluginGateMatrix.lean`):** **Tier-1 Declarative JSON Lenses** (`declarative`, zero-XSS DOM primitives shared with SwarmCNS Hub) and opt-in local-only **Tier-2 Sandboxed Custom Visualizers** (`sandboxed_iframe`, allowlisted in `~/.cns`, strict CSP, `public`-only default scope clamping with explicit `allow_view_plugins` opt-in). See **[Mission Lenses, Solution Frontier & View Plugins Handbook](handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md)**.
 
 [↑ Back to Top](#table-of-contents)
 
@@ -192,7 +205,7 @@ From **Identity & Team Governance**, the Team Leader can issue 10-minute single-
 
 ## Settings, Runtime & Scale, Stream Governance, Upstream Drift Radar & Optional Model Routing (`cns models`)
 
-Use SwarmCNS's built-in `$0` offline local mode, or configure optional per-task routing across Ollama, LM Studio (with 1-click model detection), OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek, xAI / Grok, Groq, Mistral, or a Custom OpenAI-Compatible endpoint (`12` presets) using environment variable names only — never raw API keys ([Model Routing & API Keys Handbook](handbooks/MODEL_ROUTING_AND_API_KEYS_HANDBOOK.md) · [User Guide](USER_GUIDE.md)). Configure progressive scaling in **Settings → General → Runtime & Scale** (selecting `git_plain`, `git_indexed`, or `federated_refs` storage mode and `strict` / `batch` / `checkpoint` `fsync_mode` tuning; see [Hyperscale Swarms Handbook](handbooks/HYPERSCALE_SWARMS_HANDBOOK.md)). Manage per-stream prefixes (`card_id_prefix`) and Quality Checks (`skeptic_policy`) in **Settings → Streams**, and inspect or operate opt-in dependency/protocol watches in **Settings → Upstream Drift Radar** (**Refresh Status**, **Run Dry-Run Check**, and 1-click **Acknowledge** across all `14` RTL-safe UI locales and `3,168` keys; see [Upstream Drift Radar Handbook](handbooks/UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md)).
+Use SwarmCNS's built-in `$0` offline local mode, or configure optional per-task routing across Ollama, LM Studio (with 1-click model detection), OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek, xAI / Grok, Groq, Mistral, or a Custom OpenAI-Compatible endpoint (`12` presets) using environment variable names only — never raw API keys ([Model Routing & API Keys Handbook](handbooks/MODEL_ROUTING_AND_API_KEYS_HANDBOOK.md) · [User Guide](USER_GUIDE.md)). Configure progressive scaling in **Settings → General → Runtime & Scale** (selecting `git_plain`, `git_indexed`, or `federated_refs` storage mode and `strict` / `batch` / `checkpoint` `fsync_mode` tuning; see [Hyperscale Swarms Handbook](handbooks/HYPERSCALE_SWARMS_HANDBOOK.md)). Manage per-stream prefixes (`card_id_prefix`) and Quality Checks (`skeptic_policy`) in **Settings → Streams**, and inspect or operate opt-in dependency/protocol watches in **Settings → Upstream Drift Radar** (**Refresh Status**, **Run Dry-Run Check**, and 1-click **Acknowledge** across all `14` RTL-safe UI locales and `3,373` keys; see [Upstream Drift Radar Handbook](handbooks/UPSTREAM_DRIFT_RADAR_AND_AUTO_MAINTENANCE_HANDBOOK.md)).
 
 ![SwarmCNS Dashboard Settings and Model Configuration](images/dashboard-settings.png)
 
