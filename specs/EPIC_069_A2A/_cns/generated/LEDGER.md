@@ -10,8 +10,8 @@
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | S1 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
 | S2 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 3 |
-| S3 | 1 | 1 | 0 | 4 | 0 | 0 | 0 | 6 |
-| **Total** | **1** | **1** | **0** | **8** | **0** | **0** | **0** | **10** |
+| S3 | 1 | 0 | 0 | 5 | 0 | 0 | 0 | 6 |
+| **Total** | **1** | **0** | **0** | **9** | **0** | **0** | **0** | **10** |
 
 ## Spec coverage
 
@@ -45,4 +45,4 @@
 | [S3-03](../work/S3-03.md) | Storage Substrate SPI Additions: Safe Authoritative Mount Relocation & Materialized Projection Sink SPI | done | — | — | — | — | S3-02 |
 | [S3-04](../work/S3-04.md) | Final Pre-Push Integrated Whole-App Deep Bug Hunt, Docs/README/Knowledge & Shipped Rules Audit (Carbon) | todo | — | — | — | — | S3-03 |
 | [S3-05](../work/S3-05.md) | Interactive Purpose Setup Wizard in cns init (--purpose coding\|lean\|research\|ops) | done | — | — | — | — | — |
-| [S3-06-01](../work/S3-06-01.md) | Hyperscale Pod Topology Planner, Auto-Provisioner, Drain/Rebalance & Dashboard Wizard | in_progress | — | — | — | — | S3-03, S3-05 |
+| [S3-06-01](../work/S3-06-01.md) | Hyperscale Pod Topology Planner, Auto-Provisioner, Drain/Rebalance & Dashboard Wizard | done | — | — | — | — | S3-03, S3-05 |

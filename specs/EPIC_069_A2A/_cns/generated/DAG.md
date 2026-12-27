@@ -12,7 +12,7 @@
 
 ## In progress
 
-- [S3-06-01](../work/S3-06-01.md) — Hyperscale Pod Topology Planner, Auto-Provisioner, Drain/Rebalance & Dashboard Wizard
+_None._
 
 ## Blocked
 
@@ -36,6 +36,5 @@ graph TD
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
   subgraph stage_S3 [S3]
     S3_04["S3-04 · Final Pre-Push Integrated Whole-App Deep Bug Hunt, Docs/REA…"]:::todo
-    S3_06_01["S3-06-01 · Hyperscale Pod Topology Planner, Auto-Provisioner, Drain/Re…"]:::in_progress
   end
 ```

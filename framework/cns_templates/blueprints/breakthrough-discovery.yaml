@@ -15,7 +15,7 @@ cards:
       Strip {{problem}} down to established foundations before generating ideas:
       1. Sort relied-on statements into 4 bins: (a) measured facts with uncertainties, (b) mathematical/logical consequences, (c) regime-tested theory, (d) convention/analogy/habit (move all of (d) to the Assumption Ledger).
       2. Define the "Shape of the Hole" with explicit numeric or structural constraints the solution must satisfy.
-      3. Record the Dead List from prior `eos rewind` Negative Memory and `eos recall` so eliminated classes are not repeated.
+      3. Record the Dead List from prior `cns rewind` Negative Memory and `cns recall` so eliminated classes are not repeated.
     acceptance: "Foundations (bins a-c), Assumption Ledger (tagged tested/untested/inherited), Shape of the Hole, and Dead List written cleanly without suggestive hints."
   - key: blind_generate
     stage: S1
@@ -29,8 +29,8 @@ cards:
       - Inversion & contradiction breaking (TRIZ / "what would make this trivial?").
       - Morphological matrix & cross-domain mechanism transfer (3-5 distant fields with explicit structural mappings).
       - Anomaly-first / minimal counterexample derivation.
-      Produce >= 12 distinct candidates (tag familiar ones "known", non-predictive ones "restatement"), then merge and cross-pollinate pairs.
-    acceptance: "At least 12 distinct candidates recorded with zero premature filtering, plus merged cross-bred combinations and explicit differences from known approaches."
+      Produce >= 12 distinct candidates (tag familiar ones "known", non-predictive ones "restatement"), then run a 2-round **Adversarial Critic-Synthesizer** pass (Makino & Sakai 2026, arXiv:2612.11008): assign the second agent/critic an explicitly assertive, low-agreeableness (antagonistic to clichés), conscientious, emotionally stable, open-to-experience stance to challenge familiar overlap in Round 1, let generators rebut/revise, and let that same adversarial critic hold the synthesizer pen in Round 2 to merge and cross-pollinate pairs without averaging away novelty.
+    acceptance: "At least 12 distinct candidates recorded with zero premature filtering, plus Adversarial Critic-Synthesizer Round-2 cross-bred combinations and explicit differences from known approaches."
   - key: preregister_tests
     stage: S2
     methodology: breakthrough-discovery

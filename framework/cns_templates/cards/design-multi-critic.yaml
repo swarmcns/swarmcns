@@ -11,7 +11,7 @@ scope: |
   1. Critic A (Principal UI/UX Designer or Principal Systems Architect): evaluate hierarchy, progressive disclosure, coupling, state ownership, and edge cases.
   2. Critic B (First-Time Clueless User / Operator): walk the surface cold to catch jargon, hidden defaults, dead ends, and confusing error recovery.
   3. Optional Critic C (Security/Domain Critic) when trust boundaries or billing/data invariants are touched.
-  4. Synthesize tensions into a concrete, minimal design resolution and record decisions in DECISIONS.md.
+  4. Synthesize tensions into a concrete, minimal design resolution and record decisions in DECISIONS.md — keeping the synthesis pen with an adversarial critic-synthesizer stance (assertive, low-agreeableness, conscientious, emotionally stable, open to experience) so sharp design breakthroughs are not smoothed back into generic compromises.
 acceptance: |
   At least 2 independent cold critic perspectives synthesized, P0/P1 usability and architecture flaws resolved, and minimal design contract locked.
 key_facts: "Template: design-multi-critic (>=2 cold critics)"

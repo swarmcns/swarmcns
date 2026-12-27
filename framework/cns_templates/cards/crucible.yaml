@@ -9,7 +9,7 @@ vars:
 scope: |
   Run a multi-specialist parallel adversarial Crucible on {{topic}}:
   1. Launch 2-4 read-only specialists (Red-Team Security, Scale/Architecture, Product/UX/Governance) grounded in live code/metrics.
-  2. Run Round-2 cross-examination resolving tensions and identifying hidden seams.
+  2. Run Round-2 cross-examination resolving tensions and identifying hidden seams. For divergent architecture/innovation crucibles, let the primary adversarial critic hold the Round-2 synthesizer pen with an assertive, low-agreeableness, conscientious, emotionally stable, open-to-experience stance (avoiding sycophantic middle-ground dilution).
   3. Update owning specs and record explicit tradeoffs in DECISIONS.md.
 acceptance: |
   Crucible findings synthesized, spec refined to close uncovered seams, and open owner tradeoffs recorded cleanly.

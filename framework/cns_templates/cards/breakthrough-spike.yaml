@@ -1,6 +1,6 @@
 name: breakthrough-spike
 title: "Breakthrough Roadblock-Breaking Spike: {{problem}}"
-description: "Single-card multi-strategy breakthrough cycle for stalled engineering problems, theoretical roadblocks, or repeated eos rewind loops."
+description: "Single-card multi-strategy breakthrough cycle for stalled engineering problems, theoretical roadblocks, or repeated cns rewind loops."
 stage: S1
 kind: spike
 tags: [breakthrough, discovery, roadblock, spike, research]
@@ -8,7 +8,7 @@ vars:
   problem: "Stalled Problem or Open Question"
 scope: |
   Break through a hard roadblock on {{problem}} instead of retrying familiar doors:
-  1. **Foundations, Hole & Assumption Ledger:** Separate verified facts/proofs from conventions/habits; state exact constraints ("the hole") and prior dead approaches from `eos rewind` / `eos recall`.
+  1. **Foundations, Hole & Assumption Ledger:** Separate verified facts/proofs from conventions/habits; state exact constraints ("the hole") and prior dead approaches from `cns rewind` / `cns recall`.
   2. **Pick >= 2 Breakthrough Strategies (strictly separate GENERATE from JUDGE):**
      - *First-Principles Discovery Cycle:* flip assumptions, change variables/object, push quantities to 0 or infinity, combine dead + live ideas.
      - *Blind Parallel Generators:* spawn 2-3 fresh context-isolated workers on one hint-free brief so they do not converge, then merge and cross ideas.
@@ -16,7 +16,7 @@ scope: |
      - *Morphological Matrix & Cross-Domain Transfer:* decompose into independent axes and map proven mechanisms from 3-5 distant domains.
      - *Anomaly-First / Minimal Counterexample:* shrink the failing case to its minimal core and derive the required structural invariant.
      - *Scientific Debugging (for gnarly/flaky/stalled bugs):* freeze minimal deterministic repro, run `git bisect`, formulate >= 3 competing root-cause hypotheses with cheapest discriminating probes (zero shotgun patching).
-     - *Genuine Innovation & Novelty (inventing something genuinely new — not already known, not existing IP):* run prior-art & existing-IP boundary check first (`researcher` capability / `eos recall`), explicitly state how each candidate differs from known art, reject `known` / `restatement` ideas as novelty candidates, explore **unification at a deeper level** (one underlying principle subsuming multiple mechanisms) and **abstraction at a higher level** (lifting to a cleaner general structure), and develop the strangest surviving concept 3 steps further before judging.
+     - *Genuine Innovation & Novelty (inventing something genuinely new — not already known, not existing IP):* run prior-art & existing-IP boundary check first (`researcher` capability / `cns recall`), explicitly state how each candidate differs from known art, reject `known` / `restatement` ideas as novelty candidates, explore **unification at a deeper level** (one underlying principle subsuming multiple mechanisms) and **abstraction at a higher level** (lifting to a cleaner general structure), and run a 2-round **Adversarial Critic-Synthesizer** pass (assign the critic an assertive, low-agreeableness, conscientious, emotionally stable, open-to-experience stance to challenge clichés in Round 1 and synthesize the high-divergence shortlist in Round 2 so an agreeable mediator does not average novelty back to the familiar) before developing the strangest surviving concept 3 steps further.
   3. **Pre-Register & Run Cheap Kill Tests:** Pick best-odds, strangest, and cheapest-to-test candidates; write kill criteria before running; record survivors, deaths, and what class each death rules out.
 acceptance: |
   Assumption Ledger, Shape of the Hole, >= 6 distinct candidates (with known/restatement tags), pre-registered cheap kill-test results, and an independent cold-review summary are recorded cleanly with a concrete recommendation.
