@@ -103,8 +103,8 @@ def _init_git_repo(
 def test_lean_63_modules_option_c_parity_and_tamper_detection(tmp_path: Path) -> None:
     root_lean = (LEAN_DIR / "CnsFormal.lean").read_text(encoding="utf-8")
     all_mods = sorted((LEAN_DIR / "CnsFormal").glob("*.lean"))
-    assert len(all_mods) == 95
-    assert len(exporter.generate_lean_files()) == 95
+    assert len(all_mods) == 100
+    assert len(exporter.generate_lean_files()) == 100
 
     for mod in (
         "RemoteCasLeaseGateMatrix",
@@ -245,7 +245,7 @@ def test_lean_63_modules_option_c_parity_and_tamper_detection(tmp_path: Path) ->
 
 
 def test_tla_10_models_20_configs_and_option_c_ast_ratchets(tmp_path: Path) -> None:
-    assert len(run_tlc.KNOWN_TLA_MODULES) == 15
+    assert len(run_tlc.KNOWN_TLA_MODULES) == 18
     assert "CnsRemoteCasLease" in run_tlc.KNOWN_TLA_MODULES
     assert "CnsSwarmAutopilotBridge" in run_tlc.KNOWN_TLA_MODULES
     configs = run_tlc.discover_configs(TLA_DIR)
