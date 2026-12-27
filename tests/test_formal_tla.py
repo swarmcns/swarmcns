@@ -266,6 +266,8 @@ def test_run_tlc_discover_and_list() -> None:
         "CnsMergeTrainBisect_Fixed.cfg": "pass",
         "CnsShardedCounterCoalesce_Buggy.cfg": "fail",
         "CnsShardedCounterCoalesce_Fixed.cfg": "pass",
+        "CnsSingleUseApproval_Buggy.cfg": "fail",
+        "CnsSingleUseApproval_Fixed.cfg": "pass",
     }
 
     assert "CnsMultiMountLeaseFencing" in run_tlc.KNOWN_TLA_MODULES
@@ -273,7 +275,8 @@ def test_run_tlc_discover_and_list() -> None:
     assert "CnsPriorityBoardRollover" in run_tlc.KNOWN_TLA_MODULES
     assert "CnsMergeTrainBisect" in run_tlc.KNOWN_TLA_MODULES
     assert "CnsShardedCounterCoalesce" in run_tlc.KNOWN_TLA_MODULES
-    assert len(run_tlc.KNOWN_TLA_MODULES) == 18
+    assert "CnsSingleUseApproval" in run_tlc.KNOWN_TLA_MODULES
+    assert len(run_tlc.KNOWN_TLA_MODULES) == 19
 
     proc = subprocess.run(
         [sys.executable, str(RUN_TLC), "--list", "--json"],
@@ -285,7 +288,7 @@ def test_run_tlc_discover_and_list() -> None:
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
     assert payload["ok"] is True
-    assert len(payload["configs"]) == 38
+    assert len(payload["configs"]) == 40
 
 
 def test_tla_indinv_symmetry_and_liveness_declarations() -> None:

@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 9740cc4171bc711749a11d43bc758b1396920ecf5ec78c128960c221ba018d21 -->
+<!-- cns-i18n-source-sha256: 0ba6e0172efc3b5ec7c77ef6986a3a0387cf07df0eef902bd9ce8db0c067ab07 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 코딩 에이전트를 위한 중앙 신경계](../../docs/images/swarmcns-cover.png)
 
@@ -36,8 +36,8 @@
 <table>
   <tr>
     <td width="50%">
-      <img src="../../docs/images/dashboard-mission-lens.png" alt="미션 렌즈 및 증명 탐색 프런티어">
-      <br><b>미션 렌즈 및 해 프런티어</b> — 라이브 프런티어 스트립, 임포트 깊이 스크러버, 인식 표식(Epistemic Marks)이 표시된 확대/축소 가능 증명 탐색/의존성 트리.
+      <img src="../../docs/images/dashboard-board.png" alt="Board &amp; Swarms 실시간 협업">
+      <br><b>Board &amp; Swarms</b> — 실시간 멀티 IDE 세션, 파일 잠금, 팀 로스터 및 스레드 핸드오프.
     </td>
     <td width="50%">
       <img src="../../docs/images/dashboard-knowledge.png" alt="헵 기억 그래프 및 GraphRAG 리콜">
@@ -95,6 +95,19 @@ Claude Code, Codex, Antigravity, Cursor 내부의 기본 에이전트 스웜은 
 - **14개 언어 오프라인 대시보드, 터미널 컨트롤 룸 및 네이티브 MCP/ACP:** 빠르고 제로 CDN인 로컬 대시보드(아랍어·히브리어 RTL 포함 14개 언어, 칸반, 지하철 노선도, 지식 그래프, 실시간 피어 충돌 해결기) 또는 터미널 컨트롤 룸(`cns top`)에서 전체 플릿을 감독하고, 최소 권한 MCP와 ACP로 어떤 IDE나 에이전트 프레임워크든 연결하세요 ([대시보드 투어](../../docs/DASHBOARD_TOUR.md) · [비서실장 MCP 핸드북](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md)).
 - **로컬 우선 프라이버시, 제로 트러스트 샌드박스 및 Fair Source 자유:** 첫날부터 실제 프로덕션과 상용 저장소를 염두에 두고 설계되었습니다. 4가지 프라이버시 태세가 비공개 전략·개인정보·시크릿을 공개 Git 밖으로 유지하고, 신뢰되지 않은 기여자는 강화된 OCI 샌드박스에서 실행됩니다. Fair Source(`FSL-1.1-Apache-2.0` 코어 + `Apache-2.0` 엣지) 덕분에 개인 빌더부터 대기업까지 내부 사용이 **100% 무료**입니다 ([SECURITY.md](../../SECURITY.md) · [쉬운 라이선스 가이드](../../docs/LICENSING.md)).
 
+<table>
+  <tr>
+    <td width="50%">
+      <img src="../../docs/images/dashboard-mission-lens.png" alt="미션 렌즈 및 Lean 4 증명 프런티어">
+      <br><b>미션 렌즈 및 증명 탐색 프런티어</b> — 임포트 깊이 스크러버, 줌 가능한 증명 탐색 트리, 실시간 펄스 노드 및 인식론 마크.
+    </td>
+    <td width="50%">
+      <img src="../../docs/images/dashboard-purpose-wizard.png" alt="저장소 목적 설정 마법사">
+      <br><b>저장소 목적 설정 마법사</b> — 코딩·Lean 4·연구·운영 모듈, 렌즈 및 블라인드 리뷰를 원클릭 구성.
+    </td>
+  </tr>
+</table>
+
 ---
 
 ## 1개에서 10,000개 에이전트까지 확장하기
@@ -108,6 +121,19 @@ SwarmCNS는 소규모 저장소에 복잡성 부담을 지우지 않도록 단�
 | **Tier 2** | `federated_refs` *(멀티 포드)* | `1,000–10,000+` 에이전트 | 멀티 포드 베어 미러(`reftable` + `commit-graph` + `midx`), 오픈 SPI(`LeaseProviderSPI`, `BoardTransportSPI`, `CortexSyncSPI`), 5계층 트리(`max_escalation_depth = 4`), 계층형 `Squad → Area → main` 병합 트레인, 플릿 히트맵. **`10,000` 기울기:** `cpu_slope=0.900`, `mem_slope=0.965`, 트라이 p99 `0.053ms`, 루트 토큰 `87`, 누수 `0`. |
 
 모든 릴리스는 **`$0.00` `cns sim-scale --tier all --chaos`**(카오스 검사 `4/4` 통과: 다중 `SIGKILL` + 색인 재구축, `60s` 클럭 스큐 유예, 손상된 JSONL 테일 절단, `100×` CAS 허드)와 실시간 **3-컨테이너 Git 2.47.3 `reftable` Docker E2E**(포드 간 Cortex 델타 동기화 지연 `0.768s`, 경쟁 `race:2` 자동 대체, `O(log B)` 병합 트레인, 교차 스코프 유출 제로)로 검증됩니다.
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="../../docs/images/dashboard-pods-scaling.png" alt="하이퍼스케일 Pod 플래너">
+      <br><b>하이퍼스케일 Pod 플래너 및 라이프사이클</b> — 자동 Tier 0/1/2 토폴로지 사이징, 중첩 최소화 에픽 분할 및 무손실 드레인/복원.
+    </td>
+    <td width="50%">
+      <img src="../../docs/images/dashboard-a2a-models.png" alt="A2A 브리지 및 멀티랩 모델 구성">
+      <br><b>A2A 브리지 및 멀티랩 모델 구성</b> — 루프백 A2A 에이전트 카드와 4단계 교차 벤더 모델 프리셋 및 범위별 이그레스 가드.
+    </td>
+  </tr>
+</table>
 
 ---
 

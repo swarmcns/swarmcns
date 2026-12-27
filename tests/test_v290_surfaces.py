@@ -279,7 +279,7 @@ def test_v290_dashboard_worktrees_races_endpoint_and_viewer_cache(tmp_path: Path
 
 
 def test_v290_version_manifests_and_handbook_50_parity() -> None:
-    assert CNS_VERSION == "2.12.0"
+    assert CNS_VERSION == "2.13.0"
 
     json_manifests = [
         "server.json",
@@ -318,13 +318,13 @@ def test_v290_version_manifests_and_handbook_50_parity() -> None:
         p.name for p in (ROOT / "docs" / "handbooks").glob("*.md")
         if p.name.endswith(("_HANDBOOK.md", "_RUNBOOK.md"))
     )
-    assert len(handbooks) == 52
+    assert len(handbooks) == 55
     assert "WORKTREE_RACE_AND_HERDR_HANDBOOK.md" in handbooks
     assert "HYPERSCALE_SWARMS_HANDBOOK.md" in handbooks
     hb_readme = (ROOT / "docs" / "handbooks" / "README.md").read_text(encoding="utf-8")
     assert "WORKTREE_RACE_AND_HERDR_HANDBOOK.md" in hb_readme
     assert "HYPERSCALE_SWARMS_HANDBOOK.md" in hb_readme
-    assert "All 52 Handbooks" in hb_readme
+    assert "All 55 Handbooks" in hb_readme
 
     # All 14 docs/i18n/ front doors match exact SHA-256 of README.md / QUICKSTART.md
     import hashlib
@@ -513,7 +513,7 @@ def test_pr_proof_merge_audit_scrubs_private_paths_and_no_duplicate_prefix(tmp_p
     assert "var(--fg)" not in css_txt
     assert "var(--fg-muted)" not in css_txt
     ak_txt = (ROOT / "framework" / "CNS_ASSISTANT_KNOWLEDGE.md").read_text(encoding="utf-8")
-    assert "all `52` operational handbooks" in ak_txt
-    assert "`readonly` (`47` tools)" in ak_txt
-    assert "`full` (`90` tools)" in ak_txt
+    assert "all `55` operational handbooks" in ak_txt
+    assert "`readonly` (`48` tools)" in ak_txt
+    assert "`full` (`91` tools)" in ak_txt
 

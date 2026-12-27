@@ -911,7 +911,7 @@ assert.strictEqual(byId.serverUpgradeBanner.hidden, false);
 const flatUpgradeText = JSON.stringify(byId.serverUpgradeBanner);
 assert(flatUpgradeText.includes("Local SwarmCNS upgraded on disk"));
 assert(flatUpgradeText.includes("Copy Restart Command"));
-assert(flatUpgradeText.includes("site serve --writable --port 8765"));
+assert(flatUpgradeText.includes("cns ui --writable --port 8765"));
 
 // 2. Server restarted to newer cns_version -> #serverRestartBanner prompts Reload Tab
 app.handleServerVersionPayload({

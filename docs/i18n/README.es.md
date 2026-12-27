@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 9740cc4171bc711749a11d43bc758b1396920ecf5ec78c128960c221ba018d21 -->
+<!-- cns-i18n-source-sha256: 0ba6e0172efc3b5ec7c77ef6986a3a0387cf07df0eef902bd9ce8db0c067ab07 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — El Sistema Nervioso Central para Agentes de Programación IA](../../docs/images/swarmcns-cover.png)
 
@@ -36,8 +36,8 @@ Lanza el Panel local sin CDN (`cns ui` o `python3 framework/epic.py site serve -
 <table>
   <tr>
     <td width="50%">
-      <img src="../../docs/images/dashboard-mission-lens.png" alt="Lentes de Misión y Frontera de Búsqueda de Pruebas">
-      <br><b>Lentes de Misión y Frontera de Soluciones</b> — Franja de Frontera en vivo, selector de profundidad de importación y Árbol de Dependencias / Búsqueda de Pruebas con zoom y Marcas Epistémicas.
+      <img src="../../docs/images/dashboard-board.png" alt="Coordinación en vivo Board &amp; Swarms">
+      <br><b>Board &amp; Swarms</b> — Sesiones multi-IDE en vivo, bloqueos de archivos, equipo y relevos por hilos.
     </td>
     <td width="50%">
       <img src="../../docs/images/dashboard-knowledge.png" alt="Grafo de Memoria Hebbiana y recuperación GraphRAG">
@@ -95,6 +95,19 @@ Compara SwarmCNS lado a lado con fábricas alojadas, harnesses y frameworks en l
 - **Panel offline en 14 idiomas, sala de control en terminal y MCP/ACP nativo:** Supervisa toda tu flota en un Panel local rápido sin CDN (14 idiomas, incluidos árabe y hebreo RTL, Kanban, Mapa de Metro, Grafo de Conocimiento y resolvedor de conflictos entre pares en vivo) o en la terminal (`cns top`), y conecta cualquier IDE o framework de agentes mediante MCP y ACP con privilegios mínimos ([Tour del Panel](../../docs/DASHBOARD_TOUR.md) · [Manual MCP Chief of Staff](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md)).
 - **Privacidad local-first, sandboxing zero-trust y libertad Fair Source:** Diseñado desde el primer día para repositorios reales de producción y uso comercial. Cuatro posturas de privacidad mantienen la estrategia privada, PII y secretos fuera de Git público; los colaboradores no confiables ejecutan en sandboxes OCI reforzados; y Fair Source (`FSL-1.1-Apache-2.0` Core + `Apache-2.0` Edge) mantiene SwarmCNS **100% gratis para uso interno**, desde creadores independientes hasta grandes empresas ([SECURITY.md](../../SECURITY.md) · [Guía clara de licencias](../../docs/LICENSING.md)).
 
+<table>
+  <tr>
+    <td width="50%">
+      <img src="../../docs/images/dashboard-mission-lens.png" alt="Mission Lenses y frontera de demostración Lean 4">
+      <br><b>Mission Lenses y frontera de pruebas</b> — Selector de profundidad de imports, árbol de búsqueda con zoom, nodos pulsantes y marcas epistémicas.
+    </td>
+    <td width="50%">
+      <img src="../../docs/images/dashboard-purpose-wizard.png" alt="Asistente de propósito del repositorio">
+      <br><b>Asistente de propósito del repositorio</b> — Configura módulos de código, Lean 4, investigación y operaciones, lentes y revisión ciega en un clic.
+    </td>
+  </tr>
+</table>
+
 ---
 
 ## Escalar de 1 a 10,000 agentes
@@ -108,6 +121,19 @@ SwarmCNS escala de forma progresiva para que los repositorios pequeños nunca pa
 | **Nivel 2** | `federated_refs` *(multi-pod)* | `1,000–10,000+` agentes | Réplicas desnudas multi-pod (`reftable` + `commit-graph` + `midx`), SPIs abiertos (`LeaseProviderSPI`, `BoardTransportSPI`, `CortexSyncSPI`), árboles de 5 niveles (`max_escalation_depth = 4`), trenes de fusión escalonados `Squad → Area → main` y Mapa de Calor de Flota. **Pendiente `10,000`:** `cpu_slope=0.900`, `mem_slope=0.965`, `0.053ms` trie p99, `87` tokens raíz, `0` fugas. |
 
 Cada versión se valida con **`$0.00` `cns sim-scale --tier all --chaos`** (`4/4` pruebas de caos PASS: multi-`SIGKILL` + reconstrucción de índice, gracia de desfase de reloj de `60s`, truncamiento de cola JSONL corrupta y estampida CAS `100×`) y una prueba E2E en vivo de **3 contenedores Docker con Git 2.47.3 `reftable`** (`0.768s` de retraso en sincronización delta de Cortex entre pods, auto-sustitución en competencia `race:2`, merge train `O(log B)` y cero fugas entre ámbitos).
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="../../docs/images/dashboard-pods-scaling.png" alt="Planificador de Pods a hiperescala">
+      <br><b>Planificador y ciclo de vida de Pods</b> — Dimensionado automático Tier 0/1/2, partición de epics con mínimo solape y drenaje no destructivo.
+    </td>
+    <td width="50%">
+      <img src="../../docs/images/dashboard-a2a-models.png" alt="Puente A2A y composición multi-laboratorio">
+      <br><b>Puente A2A y composición multi-lab</b> — Tarjeta de agente A2A en loopback y presets multi-proveedor de 4 pasos con guardrails por alcance.
+    </td>
+  </tr>
+</table>
 
 ---
 

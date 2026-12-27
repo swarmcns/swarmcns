@@ -7696,16 +7696,24 @@ def _tool_worktree_race_status(server: "EosMcpServer", args: dict[str, Any]) -> 
     if diff_a is not None and diff_b is not None:
         diff_slots = (diff_a, diff_b)
 
-    if race_id:
-        if any(c in race_id for c in ("/", "\\", "\x00")) or ".." in race_id:
-            return {"ok": False, "error": "invalid_race_id", "message": "Invalid race_id."}
-        try:
-            race_meta = cns_worktree_race.load_worktree_race(server.repo_root, race_id, viewer=eff_viewer)
-        except Exception as exc:
-            return {"ok": False, "error": "race_not_found", "message": str(exc)}
-        if _is_race_private_for_viewer(
+    race_store_viewer = cs.ViewerContext.create(
+        viewer_id=eff_viewer.viewer_id,
+        visible=eff_viewer.visible | frozenset({cs.SCOPE_LOCAL_PRIVATE}),
+    )
+
+    def _race_blocked_for_viewer(race_obj: dict[str, Any]) -> bool:
+        raw_sc = str(race_obj.get("scope_id") or "").strip()
+        if raw_sc:
+            if not cs.is_valid_scope_id(raw_sc):
+                return True
+            try:
+                if not eff_viewer.can_see(raw_sc):
+                    return True
+            except ValueError:
+                return True
+        return _is_race_private_for_viewer(
             server,
-            race_meta,
+            race_obj,
             private_epic_names=private_epic_names,
             private_epic_rels=private_epic_rels,
             card_meta_by_uid=card_meta_by_uid,
@@ -7713,14 +7721,23 @@ def _tool_worktree_race_status(server: "EosMcpServer", args: dict[str, Any]) -> 
             eff_viewer=eff_viewer,
             exclude_private_req=exclude_private_req,
             profile_allows_private=profile_allows_private,
-        ):
+        )
+
+    if race_id:
+        if any(c in race_id for c in ("/", "\\", "\x00")) or ".." in race_id:
+            return {"ok": False, "error": "invalid_race_id", "message": "Invalid race_id."}
+        try:
+            race_meta = cns_worktree_race.load_worktree_race(server.repo_root, race_id, viewer=race_store_viewer)
+        except Exception as exc:
+            return {"ok": False, "error": "race_not_found", "message": str(exc)}
+        if _race_blocked_for_viewer(race_meta):
             raise cns_privacy.PrivacyPolicyError(
                 f"Access to private worktree race {race_id!r} is blocked under MCP profile={server.profile!r}"
                 + (" in multi_user mode." if sec_ctx["multi_user"] else ".")
             )
         try:
             comp = cns_worktree_race.compare_worktree_race(
-                server.repo_root, race_id, diff_slots=diff_slots, viewer=eff_viewer
+                server.repo_root, race_id, diff_slots=diff_slots, viewer=race_store_viewer
             )
         except Exception as exc:
             return {"ok": False, "error": "compare_failed", "message": str(exc)}
@@ -7733,21 +7750,11 @@ def _tool_worktree_race_status(server: "EosMcpServer", args: dict[str, Any]) -> 
         )
         return {"ok": True, "mode": "compare", "exclude_private": filter_priv, **clean_comp}
 
-    all_races = cns_worktree_race.list_worktree_races(server.repo_root, viewer=eff_viewer)
+    all_races = cns_worktree_race.list_worktree_races(server.repo_root, viewer=race_store_viewer)
     visible: list[dict[str, Any]] = []
     filtered_count = 0
     for race in all_races:
-        if _is_race_private_for_viewer(
-            server,
-            race,
-            private_epic_names=private_epic_names,
-            private_epic_rels=private_epic_rels,
-            card_meta_by_uid=card_meta_by_uid,
-            sec_ctx=sec_ctx,
-            eff_viewer=eff_viewer,
-            exclude_private_req=exclude_private_req,
-            profile_allows_private=profile_allows_private,
-        ):
+        if _race_blocked_for_viewer(race):
             filtered_count += 1
             continue
         visible.append(

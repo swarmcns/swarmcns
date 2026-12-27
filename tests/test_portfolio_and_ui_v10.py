@@ -986,13 +986,13 @@ def test_rendered_html_css_core_tabs_zero_cdn_and_accessibility_invariants(tmp_p
     snap = streams.collect_repo_snapshot(repo, epic_mod=epic, lite=True)
     html_doc = cns_site.render_site_html(snap, live_api_url="/api/snapshot.json", writable=False, csrf_token="tok")
 
-    # 6 core tabs in <nav class="tabs">
+    # 7 core tabs in <nav class="tabs">
     nav_m = re.search(r'<nav class="tabs"[^>]*>(.*?)</nav>', html_doc, re.S)
     assert nav_m is not None
     nav_html = nav_m.group(1)
     tab_ids = re.findall(r'data-tab="([^"]+)"', nav_html)
-    assert tab_ids == ["overview", "kanban", "epics", "graphs", "audit", "chronology"]
-    for label in ("Overview", "Kanban", "Epics &amp; Specs", "Graphs", "Audit &amp; Rules", "Chronology"):
+    assert tab_ids == ["overview", "mission", "kanban", "epics", "graphs", "audit", "chronology"]
+    for label in ("Overview", "Mission", "Kanban", "Epics &amp; Specs", "Graphs", "Audit &amp; Rules", "Chronology"):
         assert label in nav_html
     for legacy_id in ("tab-dag", "tab-knowledge", "tab-reasoning"):
         assert legacy_id not in nav_html

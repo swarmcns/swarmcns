@@ -34,18 +34,18 @@ Launch the local, zero-CDN Dashboard (`cns ui` or `python3 framework/epic.py sit
 <table>
   <tr>
     <td width="50%">
-      <img src="docs/images/dashboard-mission-lens.png" alt="Mission Lenses & Proof-Search Frontier">
-      <br><b>Mission Lenses &amp; Solution Frontier</b> — Live Frontier Strip, Import-Depth Scrubber, and zoomable Proof-Search / Dependency Tree with Epistemic Marks.
+      <img src="docs/images/dashboard-board.png" alt="Board & Swarms Live Coordination">
+      <br><b>Board &amp; Swarms</b> — Live multi-IDE sessions, file reservations, team roster, and threaded handoffs.
     </td>
     <td width="50%">
-      <img src="docs/images/dashboard-knowledge.png" alt="Hebbian Memory Graph & GraphRAG Recall">
-      <br><b>Hebbian Memory Graph &amp; Recall</b> — HiDPI 2D Canvas graph with edge-strength heat coloring, relation filters, and Epic Macro View.
+      <img src="docs/images/dashboard-kanban.png" alt="Kanban & Card Actions">
+      <br><b>Kanban &amp; Card Actions</b> — Drag-to-prioritize queues, file-scope locks, and live card actions.
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <img src="docs/images/dashboard-kanban.png" alt="Kanban & Card Actions">
-      <br><b>Kanban &amp; Card Actions</b> — Drag-to-prioritize queues, file-scope locks, and live card actions.
+      <img src="docs/images/dashboard-knowledge.png" alt="Hebbian Memory Graph & GraphRAG Recall">
+      <br><b>Hebbian Memory Graph &amp; Recall</b> — HiDPI 2D Canvas graph with edge-strength heat, filter pills, and 1-click <code>Run cns recall</code>.
     </td>
     <td width="50%">
       <img src="docs/images/dashboard-approvals.png" alt="Pending Action Approvals & Policy Gate">
@@ -93,6 +93,19 @@ Compare SwarmCNS side-by-side with hosted factories, harnesses, and frameworks i
 - **14-Language Offline Dashboard, Terminal Control Room & Native MCP/ACP:** Supervise your entire fleet in a fast, zero-CDN local Dashboard (14 languages including Arabic & Hebrew RTL, Kanban, Subway Map, Knowledge Graph, and live peer conflict resolver) or terminal control room (`cns top`), and connect any IDE or agent framework through least-privilege MCP and ACP ([Dashboard Tour](docs/DASHBOARD_TOUR.md) · [Chief of Staff MCP Handbook](docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md)).
 - **Local-First Privacy, Zero-Trust Sandboxing & Fair Source Freedom:** Built for real production and commercial repositories from day one. Four privacy postures keep private strategy, PII, and secrets out of public Git; untrusted contributors run inside hardened OCI sandboxes; and Fair Source (`FSL-1.1-Apache-2.0` Core + `Apache-2.0` Edge) keeps SwarmCNS **100% free internally** from solo builders to enterprises ([SECURITY.md](SECURITY.md) · [Plain-English Licensing Guide](docs/LICENSING.md)).
 
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/images/dashboard-mission-lens.png" alt="Mission Lenses & Lean 4 Proof-Solving Frontier">
+      <br><b>Mission Lenses &amp; Proof-Solving Frontier</b> — Import-Depth Scrubber, zoomable Proof-Search Tree, pulsing live nodes, and Epistemic Marks.
+    </td>
+    <td width="50%">
+      <img src="docs/images/dashboard-purpose-wizard.png" alt="Repository Purpose Setup Wizard">
+      <br><b>Repository Purpose Setup Wizard</b> — Tailor Coding, Lean 4, Research, and Ops modules, lenses, and blind review in one click.
+    </td>
+  </tr>
+</table>
+
 ---
 
 ## Scaling from 1 to 10,000 Agents
@@ -106,6 +119,19 @@ SwarmCNS scales progressively so small repositories never pay a complexity tax �
 | **Tier 2** | `federated_refs` *(multi-pod)* | `1,000–10,000+` agents | Multi-pod bare mirrors (`reftable` + `commit-graph` + `midx`), open SPIs (`LeaseProviderSPI`, `BoardTransportSPI`, `CortexSyncSPI`), 5-tier trees (`max_escalation_depth = 4`), tiered `Squad → Area → main` merge trains, and Fleet Heatmap. **`10,000` slope:** `cpu_slope=0.900`, `mem_slope=0.965`, `0.053ms` trie p99, `87` root tokens, `0` leaks. |
 
 Every release is checked with **`$0.00` `cns sim-scale --tier all --chaos`** (`4/4` chaos checks PASS: multi-`SIGKILL` + index rebuild, `60s` clock-skew grace, corrupt JSONL tail truncation, and `100×` CAS herd) and a live **3-container Git 2.47.3 `reftable` Docker E2E** (`0.768s` cross-pod Cortex delta sync lag, competing `race:2` auto-supersede, `O(log B)` merge train, and zero cross-scope leaks).
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/images/dashboard-pods-scaling.png" alt="Scaling & Hyperscale Pods Planner">
+      <br><b>Hyperscale Pod Planner &amp; Lifecycle</b> — Automatic Tier 0/1/2 topology sizing, overlap-minimizing epic partitioning, and non-destructive drain/collapse.
+    </td>
+    <td width="50%">
+      <img src="docs/images/dashboard-a2a-models.png" alt="A2A Protocol Bridge & Multi-Lab Model Composition">
+      <br><b>A2A Bridge &amp; Multi-Lab Composition</b> — Loopback A2A agent card plus 4-step cross-lab model presets with per-scope egress guardrails.
+    </td>
+  </tr>
+</table>
 
 ---
 

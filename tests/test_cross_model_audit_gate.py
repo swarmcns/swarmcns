@@ -117,11 +117,11 @@ def test_normalize_model_family_aliases() -> None:
     assert cns_orchestrator.normalize_model_family("grok-4") == "xai_grok"
     assert cns_orchestrator.normalize_model_family("xai/grok-3") == "xai_grok"
 
-    assert cns_orchestrator.normalize_model_family("deepseek-r1") == "open_weights"
-    assert cns_orchestrator.normalize_model_family("qwen-2.5-coder") == "open_weights"
-    assert cns_orchestrator.normalize_model_family("llama-3.3-70b") == "open_weights"
-    assert cns_orchestrator.normalize_model_family("mistral-large") == "open_weights"
-    assert cns_orchestrator.normalize_model_family("ollama/llama3") == "open_weights"
+    assert cns_orchestrator.normalize_model_family("deepseek-r1") == "deepseek"
+    assert cns_orchestrator.normalize_model_family("qwen-2.5-coder") == "alibaba_qwen"
+    assert cns_orchestrator.normalize_model_family("llama-3.3-70b") == "meta_llama"
+    assert cns_orchestrator.normalize_model_family("mistral-large") == "mistral"
+    assert cns_orchestrator.normalize_model_family("ollama/llama3") == "meta_llama"
 
     # Unrecognized or multi-model bare IDE name -> unknown
     assert cns_orchestrator.normalize_model_family("custom-local-v1") == "unknown"

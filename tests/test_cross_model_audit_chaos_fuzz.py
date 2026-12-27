@@ -110,11 +110,11 @@ def test_fuzz_model_family_normalization_and_tool_expectation_400_trials() -> No
         ("o3-mini", "openai"),
         ("grok-4", "xai_grok"),
         ("xai/grok-3", "xai_grok"),
-        ("deepseek-r1", "open_weights"),
-        ("qwen-2.5-coder", "open_weights"),
-        ("llama-3.3-70b", "open_weights"),
-        ("mistral-large", "open_weights"),
-        ("ollama/llama3", "open_weights"),
+        ("deepseek-r1", "deepseek"),
+        ("qwen-2.5-coder", "alibaba_qwen"),
+        ("llama-3.3-70b", "meta_llama"),
+        ("mistral-large", "mistral"),
+        ("ollama/llama3", "meta_llama"),
     ]
     multi_model_tools = (
         "opencode",
@@ -159,7 +159,8 @@ def test_fuzz_allowlists_and_recommended_pairings_250_trials() -> None:
         "google_gemini": ["gemini-2.5-pro", "antigravity-neon", "antigravity-hydrogen"],
         "openai": ["gpt-5", "codex-cli", "o3"],
         "xai_grok": ["grok-4", "xai/grok-3"],
-        "open_weights": ["deepseek-r1", "ollama/llama3"],
+        "deepseek": ["deepseek-r1", "deepseek/deepseek-v3"],
+        "meta_llama": ["llama-3.3-70b", "ollama/llama3"],
     }
     families = list(models_by_family.keys())
 

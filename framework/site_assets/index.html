@@ -139,9 +139,9 @@
             <button id="cmdPaletteBtn" type="button" class="btn btn-quiet" data-i18n-title="topbar.cmd_palette_title" title="Open Command Palette (⌘K / Ctrl+K)" data-i18n-aria-label="topbar.cmd_palette_aria" aria-label="Open Command Palette">
               <span class="cmd-kbd">⌘K</span>
             </button>
+            <button id="quickAddBtn" type="button" class="btn btn-primary" data-i18n="topbar.quick_add" data-i18n-title="topbar.quick_add_title" title="Create a new card, bug, idea, or apply a multi-card Blueprint to this repository" hidden>+ Quick Add</button>
             <button id="recallToggleBtn" type="button" class="btn btn-quiet" aria-controls="recallDrawer" aria-expanded="false" data-i18n="topbar.recall" data-i18n-title="topbar.recall_title" title="Search project memory (why decisions were made, shipped lessons, and failed attempts — deeper than quick card search)" hidden>Memory</button>
             <button id="autopilotStatusPill" type="button" class="btn btn-sm autopilot-top-pill" data-i18n-title="autopilot.pill_title" title="Open Autopilot &amp; Safety Kernel panel" hidden></button>
-            <button id="quickAddBtn" type="button" class="btn btn-primary" data-i18n="topbar.quick_add" data-i18n-title="topbar.quick_add_title" title="Create a new card, bug, idea, or apply a multi-card Blueprint to this repository" hidden>+ Quick Add</button>
             <button id="topInboxBtn" type="button" class="btn btn-inbox" data-i18n-title="topbar.inbox_title" title="Jump directly to your Human Attention queue on Board &amp; Swarms"><span data-i18n="topbar.inbox">Attention</span> <span class="tab-unread-dot" id="topInboxUnreadBadge" hidden>0</span></button>
             <div class="export-menu-wrap" id="exportMenuWrap">
               <button id="exportMenuBtn" type="button" class="btn btn-quiet" aria-haspopup="menu" aria-expanded="false" aria-controls="exportDropdown" data-i18n="topbar.export" data-i18n-title="topbar.export_title" title="Export the active view as PNG screenshot, SVG, Markdown, JSON, or full snapshot">Export ▾</button>
@@ -168,10 +168,17 @@
                 </label>
               </div>
             </div>
-            <div class="segmented" role="group" data-i18n-aria-label="topbar.color_theme_aria" aria-label="Color theme">
-              <button type="button" data-theme="system" aria-pressed="true" data-i18n="topbar.theme_system">System</button>
-              <button type="button" data-theme="light" aria-pressed="false" data-i18n="topbar.theme_light">Light</button>
-              <button type="button" data-theme="dark" aria-pressed="false" data-i18n="topbar.theme_dark">Dark</button>
+            <div id="themeMenuWrap" class="export-menu-wrap theme-menu-wrap">
+              <button id="themeMenuBtn" type="button" class="btn theme-menu-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="themeDropdown" data-i18n-aria-label="topbar.color_theme_aria" aria-label="Color theme">
+                <span id="themeMenuIcon" aria-hidden="true">◐</span>
+                <span id="themeMenuLabel" data-i18n="topbar.theme_system">System</span>
+                <span aria-hidden="true">▾</span>
+              </button>
+              <div id="themeDropdown" class="export-dropdown theme-dropdown" role="menu" data-i18n-aria-label="topbar.color_theme_aria" aria-label="Color theme" hidden>
+                <button type="button" class="export-item theme-option-btn" role="menuitemradio" data-theme="system" aria-pressed="true" aria-checked="true"><span aria-hidden="true">◐</span> <span data-i18n="topbar.theme_system">System</span></button>
+                <button type="button" class="export-item theme-option-btn" role="menuitemradio" data-theme="light" aria-pressed="false" aria-checked="false"><span aria-hidden="true">☀</span> <span data-i18n="topbar.theme_light">Light</span></button>
+                <button type="button" class="export-item theme-option-btn" role="menuitemradio" data-theme="dark" aria-pressed="false" aria-checked="false"><span aria-hidden="true">☾</span> <span data-i18n="topbar.theme_dark">Dark</span></button>
+              </div>
             </div>
           </div>
         </div>

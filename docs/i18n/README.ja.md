@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 9740cc4171bc711749a11d43bc758b1396920ecf5ec78c128960c221ba018d21 -->
+<!-- cns-i18n-source-sha256: 0ba6e0172efc3b5ec7c77ef6986a3a0387cf07df0eef902bd9ce8db0c067ab07 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI コーディングエージェントの中枢神経系](../../docs/images/swarmcns-cover.png)
 
@@ -36,8 +36,8 @@
 <table>
   <tr>
     <td width="50%">
-      <img src="../../docs/images/dashboard-mission-lens.png" alt="ミッションレンズ & 証明探索フロンティア">
-      <br><b>ミッションレンズ &amp; 解フロンティア</b> — ライブフロンティアストリップ、インポート深度スクラバー、エピステミックマーク付きの拡大縮小可能な証明探索／依存ツリー。
+      <img src="../../docs/images/dashboard-board.png" alt="Board &amp; Swarms ライブ協調">
+      <br><b>Board &amp; Swarms</b> — 複数 IDE セッション、ファイルロック、チーム名簿、スレッド引き継ぎ。
     </td>
     <td width="50%">
       <img src="../../docs/images/dashboard-knowledge.png" alt="ヘッブ記憶グラフ & GraphRAG リコール">
@@ -95,6 +95,19 @@ Claude Code、Codex、Antigravity、Cursor に内蔵されたエージェント�
 - **14 言語オフラインダッシュボード・ターミナル制御室・ネイティブ MCP/ACP:** 高速・ゼロ CDN のローカルダッシュボード（アラビア語・ヘブライ語 RTL を含む 14 言語、カンバン、サブウェイマップ、ナレッジグラフ、ライブピア競合リゾルバー）またはターミナル制御室（`cns top`）で全体を一括監視し、最小権限の MCP と ACP で任意の IDE やエージェントフレームワークを接続できます（[ダッシュボードツアー](../../docs/DASHBOARD_TOUR.md) · [参謀長 MCP ハンドブック](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md)）。
 - **ローカルファーストのプライバシー・ゼロトラストサンドボックス・Fair Source の自由:** 初日から本番・商用リポジトリでの利用を前提に設計されています。4 つのプライバシー姿勢が非公開戦略・個人情報・機密キーを公開 Git から守り、信頼されていないコントリビューターは強化された OCI サンドボックス内で実行されます。Fair Source（`FSL-1.1-Apache-2.0` コア + `Apache-2.0` エッジ）により、個人からエンタープライズまで社内利用は **100% 無料**です（[SECURITY.md](../../SECURITY.md) · [分かりやすいライセンスガイド](../../docs/LICENSING.md)）。
 
+<table>
+  <tr>
+    <td width="50%">
+      <img src="../../docs/images/dashboard-mission-lens.png" alt="ミッションレンズと Lean 4 証明フロンティア">
+      <br><b>ミッションレンズ＆証明探索フロンティア</b> — インポート深度スクラバー、ズーム可能な証明探索ツリー、ライブ脈動ノードと認識論マーク。
+    </td>
+    <td width="50%">
+      <img src="../../docs/images/dashboard-purpose-wizard.png" alt="リポジトリ用途ウィザード">
+      <br><b>リポジトリ用途セットアップウィザード</b> — コーディング・Lean 4・研究・運用モジュールとレンズ、ブラインドレビューをワンクリック構成。
+    </td>
+  </tr>
+</table>
+
 ---
 
 ## 1 から 10,000 エージェントへの段階的スケーリング
@@ -108,6 +121,19 @@ SwarmCNS は小規模リポジトリに複雑さの負担を課さない段階�
 | **Tier 2** | `federated_refs` *（マルチポッド）* | `1,000–10,000+` エージェント | マルチポッドベアミラー（`reftable` + `commit-graph` + `midx`）、オープン SPI（`LeaseProviderSPI`、`BoardTransportSPI`、`CortexSyncSPI`）、5 階層ツリー（`max_escalation_depth = 4`）、階層型 `Squad → Area → main` マージトレイン、艦隊ヒートマップ。**`10,000` 勾配:** `cpu_slope=0.900`、`mem_slope=0.965`、Trie p99 `0.053ms`、ルートトークン `87`、リーク `0`。 |
 
 すべてのリリースは **`$0.00` `cns sim-scale --tier all --chaos`**（カオス検証 `4/4` 合格：多重 `SIGKILL` + インデックス再構築、`60s` クロックスキュー猶予、破損 JSONL 末尾切り詰め、`100×` CAS ハード）とライブ **3 コンテナ Git 2.47.3 `reftable` Docker E2E**（ポッド間 Cortex 差分同期ラグ `0.768s`、競合 `race:2` 自動置換、`O(log B)` マージトレイン、クロススコーフリークゼロ）で検証されます。
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="../../docs/images/dashboard-pods-scaling.png" alt="ハイパースケール Pod プランナー">
+      <br><b>ハイパースケール Pod プランナー＆ライフサイクル</b> — Tier 0/1/2 トポロジ自動設計、重複最小分割、非破壊ドレイン/復元。
+    </td>
+    <td width="50%">
+      <img src="../../docs/images/dashboard-a2a-models.png" alt="A2A ブリッジとマルチラボモデル構成">
+      <br><b>A2A ブリッジ＆マルチラボモデル構成</b> — ループバック A2A エージェントカードと 4 ステップ異ベンダー構成・スコープ別出力制御。
+    </td>
+  </tr>
+</table>
 
 ---
 

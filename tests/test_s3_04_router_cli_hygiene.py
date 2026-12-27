@@ -278,3 +278,8 @@ def test_hebbian_graph_error_does_not_infinite_loop_loading() -> None:
     app_js = (FRAMEWORK / "site_assets" / "app.js").read_text(encoding="utf-8")
     assert "!state.hebbianLoading && !state.hebbianError" in app_js
     assert "hebErrorRetryBtn" in app_js
+    assert "hebRunLiveRecallBtn" in app_js
+    assert "hebEmptyHotRunRecallBtn" in app_js
+    assert "upstreamCopyInitBtn" in app_js
+    assert "cloudCopyInitBtn" in app_js
+    assert "bakeoffCopyCmdBtn" in app_js

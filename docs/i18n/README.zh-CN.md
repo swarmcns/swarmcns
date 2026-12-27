@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 9740cc4171bc711749a11d43bc758b1396920ecf5ec78c128960c221ba018d21 -->
+<!-- cns-i18n-source-sha256: 0ba6e0172efc3b5ec7c77ef6986a3a0387cf07df0eef902bd9ce8db0c067ab07 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — AI 编程智能体的中枢神经系统](../../docs/images/swarmcns-cover.png)
 
@@ -36,8 +36,8 @@
 <table>
   <tr>
     <td width="50%">
-      <img src="../../docs/images/dashboard-mission-lens.png" alt="任务透镜与证明搜索前沿">
-      <br><b>任务透镜与解前沿</b> — 实时前沿条、导入深度滑块以及带认知标记（Epistemic Marks）的可缩放证明搜索/依赖树。
+      <img src="../../docs/images/dashboard-board.png" alt="Board &amp; Swarms 实时协作">
+      <br><b>Board &amp; Swarms</b> — 实时多 IDE 会话、文件锁定、团队花名册与线程化交接。
     </td>
     <td width="50%">
       <img src="../../docs/images/dashboard-knowledge.png" alt="赫布记忆图与 GraphRAG 召回">
@@ -95,6 +95,19 @@ Claude Code、Codex、Antigravity 和 Cursor 内置的智能体集群都是临�
 - **14 语言离线仪表盘、终端控制台与原生 MCP/ACP：** 在高速、零 CDN 的本地仪表盘（支持 14 种语言，含阿拉伯语与希伯来语 RTL；提供看板、地铁图、知识图谱与实时节点冲突解决器）或终端控制台（`cns top`）中总览整个车队，并通过最小权限 MCP 与 ACP 连接任意 IDE 或智能体框架（[仪表盘导览](../../docs/DASHBOARD_TOUR.md) · [幕僚长 MCP 手册](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md)）。
 - **本地优先隐私、零信任沙盒与 Fair Source 自由：** 从第一天起就为真实生产与商业仓库打造。四种隐私姿态将私有策略、PII 与密钥牢牢挡在公开 Git 之外；不可信贡献者在加固的 OCI 沙盒中运行；Fair Source（`FSL-1.1-Apache-2.0` 核心 + `Apache-2.0` 边缘组件）让从独立开发者到大型企业的内部使用都 **100% 免费**（[SECURITY.md](../../SECURITY.md) · [通俗许可指南](../../docs/LICENSING.md)）。
 
+<table>
+  <tr>
+    <td width="50%">
+      <img src="../../docs/images/dashboard-mission-lens.png" alt="任务透镜与 Lean 4 证明求解前沿">
+      <br><b>任务透镜与证明求解前沿</b> — 导入深度滑块、可缩放证明搜索树、实时脉冲节点与认识论标记。
+    </td>
+    <td width="50%">
+      <img src="../../docs/images/dashboard-purpose-wizard.png" alt="仓库用途设置向导">
+      <br><b>仓库用途设置向导</b> — 一键按需配置编码、Lean 4、理论研究与团队运营模块、透镜及盲审。
+    </td>
+  </tr>
+</table>
+
 ---
 
 ## 从 1 到 10,000 个智能体的渐进扩展
@@ -108,6 +121,19 @@ SwarmCNS 采用渐进式扩展设计，确保小型仓库永远无需承担复�
 | **Tier 2** | `federated_refs` *（多 Pod）* | `1,000–10,000+` 个智能体 | 多 Pod 裸镜像（`reftable` + `commit-graph` + `midx`）、开放 SPI（`LeaseProviderSPI`、`BoardTransportSPI`、`CortexSyncSPI`）、5 层树形架构（`max_escalation_depth = 4`）、分级 `Squad → Area → main` 合并列车与集群热力图。**`10,000` 斜率测试：** `cpu_slope=0.900`、`mem_slope=0.965`、基数树 p99 `0.053ms`、`87` 根令牌、`0` 泄漏。 |
 
 每次发布都会通过 **`$0.00` `cns sim-scale --tier all --chaos`**（`4/4` 混沌检验全部通过：多重 `SIGKILL` + 索引重建、`60s` 时钟偏移宽限、损坏 JSONL 尾部截断以及 `100×` CAS 惊群）与在线 **3 容器 Git 2.47.3 `reftable` Docker 端到端测试**（跨 Pod 皮层增量同步延迟 `0.768s`、`race:2` 竞速自动替代、`O(log B)` 合并列车以及零跨作用域泄漏）。
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="../../docs/images/dashboard-pods-scaling.png" alt="超大规模 Pod 规划器与生命周期">
+      <br><b>超大规模 Pod 规划器与生命周期</b> — 自动 Tier 0/1/2 拓扑 sizing、低重叠 Epic 划分与无损迁移/回退。
+    </td>
+    <td width="50%">
+      <img src="../../docs/images/dashboard-a2a-models.png" alt="A2A 协议桥与多实验室模型组合">
+      <br><b>A2A 桥与多实验室模型组合</b> — 本地回环 A2A 代理卡与 4 步跨厂商模型预设及范围出口护栏。
+    </td>
+  </tr>
+</table>
 
 ---
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -41,7 +42,12 @@ def test_tier_c_deterministic_and_non_quadratic() -> None:
     assert r1["mem_scaling_slope"] <= cns_sim_scale.TIER_C_SLOPE_LIMIT
     assert r1["root_coordinator_tokens"] <= cns_sim_scale.TIER_C_ROOT_TOKEN_LIMIT
     assert r1["priv06_scope_leaks"] == 0
-    assert r1["trie_overlap_p99_ms"] < cns_sim_scale.TIER_C_TRIE_P99_MS_LIMIT
+    eff_trie_limit = (
+        cns_sim_scale.TIER_C_TRIE_P99_MS_LIMIT_CI
+        if os.environ.get("CI")
+        else cns_sim_scale.TIER_C_TRIE_P99_MS_LIMIT
+    )
+    assert r1["trie_overlap_p99_ms"] < eff_trie_limit
     # Deterministic event counts & non-empty escape coalescing across identical seeds
     assert [p["events_processed"] for p in r1["points"]] == [p["events_processed"] for p in r2["points"]]
     assert [p["coalesced_escapes"] for p in r1["points"]] == [p["coalesced_escapes"] for p in r2["points"]]

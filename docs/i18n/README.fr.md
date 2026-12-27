@@ -1,5 +1,5 @@
 <!-- cns-i18n-source: README.md -->
-<!-- cns-i18n-source-sha256: 9740cc4171bc711749a11d43bc758b1396920ecf5ec78c128960c221ba018d21 -->
+<!-- cns-i18n-source-sha256: 0ba6e0172efc3b5ec7c77ef6986a3a0387cf07df0eef902bd9ce8db0c067ab07 -->
 <!-- mcp-name: ai.swarmcns/swarmcns -->
 ![SwarmCNS (CNS) — Le Système Nerveux Central pour Agents de Code IA](../../docs/images/swarmcns-cover.png)
 
@@ -36,8 +36,8 @@ Lancez le tableau de bord local sans CDN (`cns ui` ou `python3 framework/epic.py
 <table>
   <tr>
     <td width="50%">
-      <img src="../../docs/images/dashboard-mission-lens.png" alt="Objectifs de Mission & Frontière de Recherche de Preuves">
-      <br><b>Objectifs de Mission &amp; Frontière de Solutions</b> — Bandeau de frontière en direct, curseur de profondeur d'import et arbre de dépendances / recherche de preuves zoomable avec marques épistémiques.
+      <img src="../../docs/images/dashboard-board.png" alt="Coordination en direct Board &amp; Swarms">
+      <br><b>Board &amp; Swarms</b> — Sessions multi-IDE en direct, verrous de fichiers, équipe et relais en fils.
     </td>
     <td width="50%">
       <img src="../../docs/images/dashboard-knowledge.png" alt="Graphe de Mémoire Hebbienne & Rappel GraphRAG">
@@ -95,6 +95,19 @@ Comparez SwarmCNS côte à côte avec les usines hébergées, harnais et framewo
 - **Tableau de Bord Hors Ligne en 14 Langues, Salle de Contrôle Terminal et MCP/ACP Natifs :** Supervisez toute votre flotte depuis un tableau de bord local rapide et sans CDN (14 langues dont l'arabe et l'hébreu RTL, Kanban, plan de métro, graphe de connaissances et résolveur de conflits entre pairs en direct) ou la salle de contrôle terminal (`cns top`), et connectez n'importe quel IDE ou framework d'agents via MCP et ACP à moindre privilège ([Tour du Tableau de Bord](../../docs/DASHBOARD_TOUR.md) · [Manuel MCP Chief of Staff](../../docs/handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md)).
 - **Confidentialité Local-First, Sandboxing Zero-Trust et Liberté Fair Source :** Conçu dès le premier jour pour de vrais dépôts de production et commerciaux. Quatre postures de confidentialité maintiennent stratégie privée, PII et secrets hors de Git public ; les contributeurs non approuvés s'exécutent dans des bacs à sable OCI durcis ; et la licence Fair Source (`FSL-1.1-Apache-2.0` Core + `Apache-2.0` Edge) garde SwarmCNS **100 % gratuit en interne**, des créateurs solo aux grandes entreprises ([SECURITY.md](../../SECURITY.md) · [Guide de Licence Clair](../../docs/LICENSING.md)).
 
+<table>
+  <tr>
+    <td width="50%">
+      <img src="../../docs/images/dashboard-mission-lens.png" alt="Mission Lenses et frontière de preuve Lean 4">
+      <br><b>Mission Lenses et frontière de preuve</b> — Curseur de profondeur d&#39;imports, arbre de recherche zoomable, nœuds pulsants et marques épistémiques.
+    </td>
+    <td width="50%">
+      <img src="../../docs/images/dashboard-purpose-wizard.png" alt="Assistant d&#39;objectif du dépôt">
+      <br><b>Assistant d&#39;objectif du dépôt</b> — Configurez en un clic les modules code, Lean 4, recherche et ops, les lentilles et la revue en aveugle.
+    </td>
+  </tr>
+</table>
+
 ---
 
 ## Passer de 1 à 10,000 agents
@@ -108,6 +121,19 @@ SwarmCNS évolue progressivement afin que les petits dépôts ne paient jamais d
 | **Niveau 2** | `federated_refs` *(multi-pod)* | `1,000–10,000+` agents | Miroirs nus multi-pod (`reftable` + `commit-graph` + `midx`), SPI ouverts (`LeaseProviderSPI`, `BoardTransportSPI`, `CortexSyncSPI`), arbres à 5 niveaux (`max_escalation_depth = 4`), trains de fusion hiérarchisés `Squad → Area → main` et Carte de Chaleur de la Flotte. **Pente `10,000` :** `cpu_slope=0.900`, `mem_slope=0.965`, `0.053ms` trie p99, `87` jetons racine, `0` fuite. |
 
 Chaque version est vérifiée par **`$0.00` `cns sim-scale --tier all --chaos`** (`4/4` tests de chaos PASS : multi-`SIGKILL` + reconstruction d'index, tolérance de dérive d'horloge de `60s`, troncature de queue JSONL corrompue et ruée CAS `100×`) ainsi qu'un **E2E Docker en direct à 3 conteneurs Git 2.47.3 `reftable`** (`0.768s` de latence delta Cortex inter-pods, auto-remplacement `race:2` en compétition, merge train `O(log B)` et zéro fuite inter-périmètres).
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="../../docs/images/dashboard-pods-scaling.png" alt="Planificateur de Pods hyperscale">
+      <br><b>Planificateur et cycle de vie des Pods</b> — Dimensionnement Tier 0/1/2 automatique, partitionnement à chevauchement minimal et drain non destructif.
+    </td>
+    <td width="50%">
+      <img src="../../docs/images/dashboard-a2a-models.png" alt="Passerelle A2A et composition multi-laboratoires">
+      <br><b>Passerelle A2A et composition multi-lab</b> — Carte d&#39;agent A2A en loopback et préréglages multi-fournisseurs en 4 étapes avec garde-fous de portée.
+    </td>
+  </tr>
+</table>
 
 ---
 

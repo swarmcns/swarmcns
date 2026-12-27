@@ -3216,8 +3216,23 @@
     }
     if (_HAS_DOCUMENT) {
       document.querySelectorAll("[data-theme]").forEach((btn) => {
-        btn.setAttribute("aria-pressed", String(btn.dataset.theme === normMode));
+        const isActive = btn.dataset.theme === normMode;
+        btn.setAttribute("aria-pressed", String(isActive));
+        if (btn.getAttribute("role") === "menuitemradio") {
+          btn.setAttribute("aria-checked", String(isActive));
+        }
+        btn.classList.toggle("is-active", isActive);
       });
+      const iconEl = document.getElementById("themeMenuIcon");
+      if (iconEl) {
+        iconEl.textContent = normMode === "light" ? "☀" : (normMode === "dark" ? "☾" : "◐");
+      }
+      const labelEl = document.getElementById("themeMenuLabel");
+      if (labelEl) {
+        const i18nKey = normMode === "light" ? "topbar.theme_light" : (normMode === "dark" ? "topbar.theme_dark" : "topbar.theme_system");
+        labelEl.setAttribute("data-i18n", i18nKey);
+        labelEl.textContent = t(i18nKey);
+      }
     }
     _notifyThemeAppearanceChanged();
   }
@@ -3229,8 +3244,43 @@
       if (v === "light" || v === "dark") saved = v;
     } catch (e) {}
     applyTheme(saved, false, { broadcast: false });
+    const themeWrapEl = _HAS_DOCUMENT ? document.getElementById("themeMenuWrap") : null;
+    const themeBtnEl = _HAS_DOCUMENT ? document.getElementById("themeMenuBtn") : null;
+    const themeDropEl = _HAS_DOCUMENT ? document.getElementById("themeDropdown") : null;
+    const closeThemeMenu = (restoreFocus) => {
+      if (!themeDropEl || themeDropEl.hidden) return;
+      themeDropEl.hidden = true;
+      if (themeBtnEl) {
+        themeBtnEl.setAttribute("aria-expanded", "false");
+        if (restoreFocus && typeof themeBtnEl.focus === "function") themeBtnEl.focus();
+      }
+    };
+    if (themeBtnEl && themeDropEl && themeWrapEl) {
+      themeBtnEl.addEventListener("click", (ev) => {
+        if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+        const nextOpen = themeDropEl.hidden;
+        themeDropEl.hidden = !nextOpen;
+        themeBtnEl.setAttribute("aria-expanded", String(nextOpen));
+      });
+      if (_HAS_DOCUMENT && typeof document.addEventListener === "function") {
+        document.addEventListener("click", (ev) => {
+          if (themeDropEl.hidden) return;
+          if (!themeWrapEl.contains || !themeWrapEl.contains(ev.target)) {
+            closeThemeMenu(false);
+          }
+        });
+        document.addEventListener("keydown", (ev) => {
+          if (ev.key === "Escape" && !themeDropEl.hidden) {
+            closeThemeMenu(true);
+          }
+        });
+      }
+    }
     document.querySelectorAll("[data-theme]").forEach((btn) => {
-      btn.addEventListener("click", () => applyTheme(btn.dataset.theme, true));
+      btn.addEventListener("click", () => {
+        applyTheme(btn.dataset.theme, true);
+        closeThemeMenu(false);
+      });
     });
     window.addEventListener("storage", (ev) => {
       if (ev.key === "eos-color-scheme" || ev.key === "eos-theme") {
@@ -12266,7 +12316,7 @@
       return;
     }
     if (!existing) {
-      const anchor = document.getElementById("tab-chronology") || document.getElementById("tab-audit");
+      const anchor = document.getElementById("tab-mission") || document.getElementById("tab-overview") || document.getElementById("tab-kanban");
       const btn = document.createElement("button");
       btn.className = "tab-btn";
       btn.setAttribute("role", "tab");
@@ -12283,7 +12333,7 @@
       panel.className = state.tab === "board" ? "tab-panel active" : "tab-panel";
       panel.setAttribute("role", "tabpanel");
       panel.setAttribute("aria-labelledby", "tab-board");
-      const panelAnchor = document.getElementById("panel-chronology") || document.getElementById("panel-audit");
+      const panelAnchor = document.getElementById("panel-mission") || document.getElementById("panel-overview") || document.getElementById("panel-kanban");
       panelAnchor.insertAdjacentElement("afterend", panel);
     }
     const b = SNAP.board || {};
@@ -12339,7 +12389,7 @@
       return;
     }
     if (!existing) {
-      const anchor = document.getElementById("tab-board") || document.getElementById("tab-chronology") || document.getElementById("tab-audit");
+      const anchor = document.getElementById("tab-chronology") || document.getElementById("tab-audit");
       if (anchor && typeof anchor.insertAdjacentElement === "function") {
         const btn = document.createElement("button");
         btn.className = "tab-btn";
@@ -12357,7 +12407,7 @@
       }
     }
     if (!document.getElementById("panel-finops")) {
-      const panelAnchor = document.getElementById("panel-board") || document.getElementById("panel-chronology") || document.getElementById("panel-audit");
+      const panelAnchor = document.getElementById("panel-chronology") || document.getElementById("panel-audit");
       if (panelAnchor && typeof panelAnchor.insertAdjacentElement === "function") {
         const panel = document.createElement("section");
         panel.id = "panel-finops";
@@ -21799,6 +21849,54 @@ cns board search "SummaryRecord"</code></pre>
     }
   }
 
+  async function runLiveHebbianRecall(btnEl) {
+    if (!RUNTIME.recall_api) return;
+    const origLabel = btnEl ? btnEl.textContent : "";
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = t("recall.loading");
+    }
+    try {
+      let q = String(state.hebbianQuery || "").trim();
+      if (!q && state.hebbianData && Array.isArray(state.hebbianData.nodes)) {
+        const preferred =
+          state.hebbianData.nodes.find((n) => n && (n.kind === "decision" || n.kind === "card") && String(n.title || n.label || "").trim().length >= 3) ||
+          state.hebbianData.nodes.find((n) => n && String(n.title || n.label || "").trim().length >= 3);
+        if (preferred) {
+          const rawTitle = String(preferred.title || preferred.label || "").replace(/[^A-Za-z0-9_\- ]+/g, " ").trim();
+          const words = rawTitle.split(/\s+/).filter((w) => w.length >= 3).slice(0, 4);
+          if (words.length) q = words.join(" ");
+        }
+      }
+      if (!q) q = "decision";
+      const sep = RUNTIME.recall_api.includes("?") ? "&" : "?";
+      const params = new URLSearchParams();
+      params.set("q", q);
+      params.set("limit", "12");
+      params.set("reinforce", "1");
+      if (state.hebbianEpic && state.hebbianEpic !== "all") {
+        params.set("epic", state.hebbianEpic);
+      }
+      const res = await fetch(`${RUNTIME.recall_api}${sep}${params.toString()}`, { cache: "no-store" });
+      const data = await res.json();
+      if (!res.ok || !data || data.ok === false) {
+        showToast((data && data.message) || t("graphs.hebbian_load_failed"), true);
+        return;
+      }
+      state.hebbianQuery = q;
+      state.hebbianQueryResult = data;
+      await fetchHebbianGraph(true);
+      showToast(`${t("next_batch.cli_hint_prefix")} cns recall "${q}"`);
+    } catch (_err) {
+      showToast(t("graphs.hebbian_load_failed"), true);
+    } finally {
+      if (btnEl && btnEl.isConnected) {
+        btnEl.disabled = false;
+        btnEl.textContent = origLabel;
+      }
+    }
+  }
+
   function _hebbianOpenActionHtml(node) {
     if (!node) return "";
     const eid = String(node.epic_id || "").trim();
@@ -22837,7 +22935,14 @@ cns board search "SummaryRecord"</code></pre>
                     <div class="hebbian-edge-row-sub bidi-iso" dir="ltr">${esc(_hebbianDisambiguatedLabel(na, 18, { forcePrefix: true }))} → ${esc(_hebbianDisambiguatedLabel(nb, 18, { forcePrefix: true }))}</div>
                   </button>`;
                 }).join("")
-              : `<div style="font-size:11.5px;color:var(--text-muted)">${esc(t("graphs.hebbian_recall_heat_empty"))}</div>`
+              : `<div style="font-size:11.5px;color:var(--text-muted)">${esc(t("graphs.hebbian_recall_heat_empty"))}</div>${
+                  RUNTIME.recall_api
+                    ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">
+                        <button type="button" class="btn btn-sm btn-primary" id="hebRunLiveRecallBtn">${esc(t("next_batch.cli_hint_prefix"))} <code>cns recall</code></button>
+                        <button type="button" class="btn btn-sm" id="hebOpenRecallDrawerBtn">${esc(t("topbar.recall"))}</button>
+                      </div>`
+                    : ""
+                }`
           }
         </div>
       </div>
@@ -22954,7 +23059,11 @@ cns board search "SummaryRecord"</code></pre>
                 <div class="hebbian-tooltip" id="hebbianTooltip" hidden></div>
                 <div class="dag-hint-chip">${esc(t("graphs.hebbian_hint_chip"))}</div>
               `
-              : `<div class="empty-state">${esc(emptyMsg)}</div>`
+              : `<div class="empty-state">${esc(emptyMsg)}${
+                  state.hebbianLens === "hot" && RUNTIME.recall_api
+                    ? `<div style="margin-top:10px"><button type="button" class="btn btn-sm btn-primary" id="hebEmptyHotRunRecallBtn">${esc(t("next_batch.cli_hint_prefix"))} <code>cns recall</code></button></div>`
+                    : ""
+                }</div>`
           }
         </div>
 
@@ -23184,6 +23293,25 @@ cns board search "SummaryRecord"</code></pre>
     if (refreshBtn) {
       refreshBtn.addEventListener("click", () => {
         fetchHebbianGraph(true);
+      });
+    }
+    const runLiveRecallBtn = document.getElementById("hebRunLiveRecallBtn");
+    if (runLiveRecallBtn) {
+      runLiveRecallBtn.addEventListener("click", () => {
+        runLiveHebbianRecall(runLiveRecallBtn);
+      });
+    }
+    const emptyHotRecallBtn = document.getElementById("hebEmptyHotRunRecallBtn");
+    if (emptyHotRecallBtn) {
+      emptyHotRecallBtn.addEventListener("click", () => {
+        runLiveHebbianRecall(emptyHotRecallBtn);
+      });
+    }
+    const openRecallDrawerBtn = document.getElementById("hebOpenRecallDrawerBtn");
+    if (openRecallDrawerBtn) {
+      openRecallDrawerBtn.addEventListener("click", () => {
+        const trigger = document.getElementById("recallToggleBtn");
+        if (trigger) trigger.click();
       });
     }
 
@@ -28342,6 +28470,19 @@ cns board search "SummaryRecord"</code></pre>
       const disabledHintEl = makePrivacyEl("div", "privacy-readonly-hint", t("settings.upstream_disabled_hint"));
       disabledHintEl.id = "upstreamWatchDisabledHint";
       wrap.appendChild(disabledHintEl);
+      const upCliRow = makePrivacyEl("div", "cloud-agents-cli-row");
+      upCliRow.style.marginTop = "6px";
+      const upCmd = "cns upstream init";
+      upCliRow.appendChild(setPrivacyLtrAttrs(makePrivacyEl("code", "privacy-ltr-code", upCmd)));
+      const upCopyBtn = makePrivacyEl("button", "btn btn-sm", t("settings.cloud_cli_copy_btn"));
+      upCopyBtn.type = "button";
+      upCopyBtn.id = "upstreamCopyInitBtn";
+      upCopyBtn.addEventListener("click", async () => {
+        const ok = await copyTextToClipboard(upCmd);
+        showToast(ok ? t("common.copied_bang") : upCmd);
+      });
+      upCliRow.appendChild(upCopyBtn);
+      wrap.appendChild(upCliRow);
     } else if (!actionableItems.length && !errorItems.length) {
       const cleanEl = makePrivacyEl("div", "privacy-status-msg is-ok", t("settings.upstream_clean_msg"));
       cleanEl.id = "upstreamWatchCleanMsg";
@@ -28716,6 +28857,19 @@ cns board search "SummaryRecord"</code></pre>
       adaptersBox.appendChild(provWrap);
     } else {
       adaptersBox.appendChild(makePrivacyEl("div", "stream-more-meta", t("settings.cloud_adapters_none")));
+      const cloudInitRow = makePrivacyEl("div", "cloud-agents-cli-row");
+      cloudInitRow.style.marginTop = "6px";
+      const cloudInitCmd = "cns cloud init --providers all --mode auto --dry-run";
+      cloudInitRow.appendChild(setPrivacyLtrAttrs(makePrivacyEl("code", "privacy-ltr-code", cloudInitCmd)));
+      const cloudCopyBtn = makePrivacyEl("button", "btn btn-sm", t("settings.cloud_cli_copy_btn"));
+      cloudCopyBtn.type = "button";
+      cloudCopyBtn.id = "cloudCopyInitBtn";
+      cloudCopyBtn.addEventListener("click", async () => {
+        const ok = await copyTextToClipboard(cloudInitCmd);
+        showToast(ok ? t("common.copied_bang") : cloudInitCmd);
+      });
+      cloudInitRow.appendChild(cloudCopyBtn);
+      adaptersBox.appendChild(cloudInitRow);
     }
     wrap.appendChild(adaptersBox);
 
@@ -31649,13 +31803,12 @@ cns board search "SummaryRecord"</code></pre>
     state.podsPlanError = "";
     state.podsPlanRepo = reqRepo;
 
-    const params = new URLSearchParams();
-    params.set("agents", String(nextAgents));
+    const qsParts = [`agents=${encodeURIComponent(String(nextAgents))}`];
     const parsedPods = parsePodsOverride(nextOverride);
-    if (parsedPods !== null) params.set("pods", String(parsedPods));
+    if (parsedPods !== null) qsParts.push(`pods=${encodeURIComponent(String(parsedPods))}`);
 
     try {
-      const res = await fetch(`${getPodsApiEndpoint("plan")}?${params.toString()}`, { cache: "no-store" });
+      const res = await fetch(`${getPodsApiEndpoint("plan")}?${qsParts.join("&")}`, { cache: "no-store" });
       if (typeof checkResponseBootAndCsrf === "function") checkResponseBootAndCsrf(res);
       let data = null;
       try { data = await res.json(); } catch (_err) { data = null; }
@@ -37383,7 +37536,24 @@ cns board search "SummaryRecord"</code></pre>
       return;
     }
     if (!reports.length) {
-      panel.appendChild(_makeSafeEl("div", "empty-state", t("bakeoff.empty")));
+      const emptyBox = _makeSafeEl("div", "empty-state", t("bakeoff.empty"));
+      const boCmd = "cns bakeoff compare ../wt-a ../wt-b --card S1-01";
+      const boRow = _makeSafeEl("div", "cloud-agents-cli-row");
+      boRow.style.justifyContent = "center";
+      boRow.style.marginTop = "10px";
+      const boCode = _makeSafeEl("code", "privacy-ltr-code", boCmd);
+      boCode.dir = "ltr";
+      boRow.appendChild(boCode);
+      const boCopyBtn = _makeSafeEl("button", "btn btn-sm", t("settings.cloud_cli_copy_btn"));
+      boCopyBtn.type = "button";
+      boCopyBtn.id = "bakeoffCopyCmdBtn";
+      boCopyBtn.addEventListener("click", async () => {
+        const ok = await copyTextToClipboard(boCmd);
+        showToast(ok ? t("common.copied_bang") : boCmd);
+      });
+      boRow.appendChild(boCopyBtn);
+      emptyBox.appendChild(boRow);
+      panel.appendChild(emptyBox);
       hostEl.appendChild(panel);
       return;
     }

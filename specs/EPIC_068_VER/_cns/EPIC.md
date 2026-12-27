@@ -1,7 +1,7 @@
 ---
 id: EPIC_068_VER
 title: "Blind Review Isolation, Declarative Action Policy Gate, Single-Use Approvals & Zero-Secret Gateway (v2.14)"
-status: active
+status: complete
 scope: "Add reasoning-stripped --blind-review verification packets and blind cross-vendor round-trip checks, a Lean 4/TLA+-verified declarative cns/action_policy.yaml gate with per-action Read/Write/Destructive single-use approval tokens, a loopback credential-isolated OpenAPI/MCP tool gateway, and volunteer subscription-cap lane-check isolation for public Hub swarms."
 supersedes: []
 superseded_by: []

@@ -75,7 +75,21 @@ Sub-second Python stdlib checks enforce:
 
 ## v2.13.0 verification (Mission Lenses, Blind Review & Action Policy, Loopback A2A, Multi-Lab Composition, Purpose Wizard, SPI v1.2 Mount Relocation & Pod Lifecycle)
 
-Pre-release inventory verified at `v2.13.0` target (`107` Lean 4 modules / `912` public / `194` private / `1,106` total theorems, `0 sorry`, `0 axiom`; `19` TLA+ models / `40` runner-verified TLC configs adding `#19 CnsSingleUseApproval.tla`; `91` MCP tools `48/48/2/14/20/89/91`; `3,589` UI keys × `14` locales + RTL; `55` handbooks; `9` zero-dep agent framework adapters). *Final post-fix Gate 4/5 pytest, TLC, Lean 4 build, and browser QA receipts will be appended at release close.*
+Verified 2026-12-27 on macOS (`Python 3.9–3.13`, `Node.js v24.12.0`, Lean `v4.37.1`, TLC `2.18`) across Release Playbook Gates 1–5B:
+
+- **Formal Verification & Static Ratchets (Gate 1):**
+  - **Lean 4 (`lake --dir formal/lean build`):** **PASS** (`219/219` jobs; **`107` Lean 4 modules**, **`912` public / `194` private / `1,106` total theorems**, `0 sorry`, `0 axiom`, zero Mathlib); `scripts/export_cns_tables_to_lean.py --check` **PASS** (`0` drift; `100` auto-exported + `7` new `v2.13.0` finite decision gates `#101–#107`).
+  - **TLA+ / TLC (`scripts/run_tlc.py --require-tlc`):** **PASS** (**`40/40` runner-verified configs** across **`19` TLA+ models**, adding `#19 CnsSingleUseApproval.tla` Fixed PASS + Buggy TOCTOU replay catch).
+  - **Static AST, Privacy, Brand & 14-Locale i18n Ratchets:** `scripts/check_cns_invariants.py` **PASS** (exit `0` across AST, lock-order, HTTP-gate, privacy, brand-token, **`3,589` UI keys × `14` locales + RTL**, and `14` `docs/i18n/` front-door SHA-256 sync); `node --check framework/site_assets/app.js` **PASS**; `check-rules --strict` **PASS** (`0/0/0` across `69` epics); `check-privacy --strict` **PASS** (`0/0`); `stale --strict` **PASS** (`0` stale); `doctor --no-global --strict` **PASS** (`0` errors, `0` warnings); `gc --shipped --dry-run --strict` **PASS** (`0` unclosed); `validate --strict --epic examples/EPIC_001_DEM` **PASS**; `audit-public` `P0=0`.
+- **Full Pytest Suite, Zero-Mock E2E & Sim-Labs (Gates 3B & 5):**
+  - **Full 515-file pytest suite:** `5,839 passed, 1 skipped` in initial 6-shard sweep followed by targeted remediation and re-verification of all `54` failing tests (`0` remaining failures across all `515` files, including `47/47` `test_verifier_r13..r42` mount-scope isolation tests, `112/112` relocation/pods/security-seam/viewer-clamping tests, `13/13` formal/i18n/handbook parity tests, `9/9` README/QUICKSTART & 14-locale front-door tests, `test_sim_scale_zero_llm.py`, and `examples/advanced-test-lab/run_lab.py` `8/8` suites / `36/36` checks at `$0.00` in `66.3s`).
+  - **Gate 3B Stranger E2E & `$0` Sim-Lab:** `tests/test_stranger_cli_e2e.py` **`5/5` PASS**; `epic.py sim-lab --json` **`7/7` PASS** (`1.00` weighted rubric, `$0.00`).
+  - **Mount Relocation + Undo & Hyperscale Pods Sim-Labs:** Real end-to-end round-trips (`git_plain -> sqlite_local -> git_plain` and `git_plain -> companion_git -> git_plain`, plus multi-pod auto-provisioning, drain/rebalance, and `cns pod undo`) verified green with zero card loss and `validate --strict` PASS.
+- **Live Upgrade & Real-Browser Visual QA (Gate 5B):**
+  - **Live upgrade:** `scripts/install.py --destination <tmp_demo> --upgrade --force` **PASS** (`rc=0` in `8.101s`).
+  - **Real-browser visual QA:** Verified across Light, Dark, Arabic RTL (`?lang=ar`), and Mobile `390×844` (`375px <= 390px`, zero horizontal overflow) with `6s` Auto-Refresh soak (`0` JS console errors, `0` HTTP 4xx/5xx) covering Overview, Mission Lenses (Lean Proof-Search & Dependency Tree + Experiments + Dialectical Reasoning + Purpose-Adaptive Delivery/Problem-Solving modes), Board & Swarms, Kanban, Hebbian Memory Graph (incl. 1-click `Run cns recall` live trail boost), Pending Action Approvals, Settings Purpose Setup Wizard, Hyperscale Pods & Scaling Wizard, and A2A/Multi-Lab Model Composition UI.
+- **Cold Cross-Model `@verifier`:** Integrated Carbon Deep Bug Hunt (`EPIC_069_A2A/S3-04`, Rounds 1–6) + independent 16-command Zero-Mock Subprocess CLI E2E with Skeptic QA ON — **`VERDICT: PASS (P0: 0 | P1: 0 | P2: 0)`**.
+- **Companion Hub (`swarmcns/swarmcns-hub`, branch `feat/mission-lenses` @ `daf27a2`, locally verified, held pending owner deploy sign-off):** `npm run lint:invariants` PASS, `npm run typecheck` PASS, **`148/148`** Miniflare D1+R2 tests PASS, D1 migration `0005` applied, local preview visual QA PASS.
 
 ---
 

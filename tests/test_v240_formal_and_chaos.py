@@ -75,7 +75,7 @@ def test_v240_lean_export_check_and_zero_sorry_axiom() -> None:
         assert not re.search(r"\baxiom\b", txt), f"Found axiom in {lean_path}"
 
     all_mods = sorted((LEAN_DIR / "CnsFormal").glob("*.lean"))
-    assert len(all_mods) == 100
+    assert len(all_mods) == 107
     assert len(exporter.generate_lean_files()) == 100
 
 

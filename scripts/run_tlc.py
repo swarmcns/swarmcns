@@ -47,6 +47,7 @@ KNOWN_TLA_MODULES: tuple[str, ...] = (
     "CnsPriorityBoardRollover",
     "CnsMergeTrainBisect",
     "CnsShardedCounterCoalesce",
+    "CnsSingleUseApproval",
 )
 
 

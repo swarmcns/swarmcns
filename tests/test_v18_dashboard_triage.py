@@ -843,7 +843,7 @@ const app = sandbox.module.exports;
   const escHtml = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   const relHtml = app.renderReleasesModuleBody({ summary: {}, releases: [], incidents: [], open_p0_p1_bugs: [] });
   assert(relHtml.includes(escHtml(bundles.en["releases.playbook_title"])));
-  assert(relHtml.includes("epic.py rel gate-check"));
+  assert(relHtml.includes("cns rel gate-check"));
 
   // 6. All 14 locales + RTL (ar, he)
   for (const m of localesMeta) {

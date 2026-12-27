@@ -48,7 +48,7 @@ def _assert_theorems_present(lean_text: str, theorem_names: tuple[str, ...]) -> 
 def test_lean_56_modules_zero_sorry_zero_axiom_and_7_addon_matrices_live_parity() -> None:
     root_lean = (LEAN_DIR / "CnsFormal.lean").read_text(encoding="utf-8")
     all_mods = sorted((LEAN_DIR / "CnsFormal").glob("*.lean"))
-    assert len(all_mods) == 100
+    assert len(all_mods) == 107
     assert len(exporter.generate_lean_files()) == 100
 
     for lean_file in sorted(LEAN_DIR.rglob("*.lean")):

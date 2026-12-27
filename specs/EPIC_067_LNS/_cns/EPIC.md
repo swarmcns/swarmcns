@@ -1,7 +1,7 @@
 ---
 id: EPIC_067_LNS
 title: "Mission Lenses, Problem-Solving Visualizations, Dashboard View Plugins & Epistemic Marks (v2.13)"
-status: active
+status: complete
 scope: "Separate fine-grained problem-solving state from coarse work cards via a unified PRIV-06 Solution Frontier API, 4 built-in Mission Lenses (Frontier Strip, Lean Proof & Verification Tree, Experiments Search Trajectory, Dialectical Reasoning & Strategy Tree), wired app.js extension_tabs Dashboard View Plugins (Declarative JSON + Sandboxed Iframe), 4-tier epistemic stamps, Gap Ledger, visual browser QA, and Hub lens parity."
 supersedes: []
 superseded_by: []

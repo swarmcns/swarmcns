@@ -3425,9 +3425,36 @@ dialog.inspector-dialog::backdrop {
   white-space: nowrap;
 }
 
-[dir="rtl"] .refresh-dropdown {
+[dir="rtl"] .refresh-dropdown,
+[dir="rtl"] .theme-dropdown {
   right: auto;
   left: 0;
+}
+
+.theme-menu-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.theme-dropdown {
+  min-width: 140px;
+  padding: 4px;
+}
+
+.theme-option-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  text-align: start;
+}
+
+.theme-option-btn.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
 }
 
 .export-dropdown {

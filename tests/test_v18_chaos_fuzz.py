@@ -105,7 +105,7 @@ def _write_tree(base: Path, files: dict[str, str]) -> Path:
 def test_lean_41_modules_and_5_new_matrices_plus_20_state_mcp_live_parity() -> None:
     root_lean = (LEAN_DIR / "CnsFormal.lean").read_text(encoding="utf-8")
     all_mods = sorted((LEAN_DIR / "CnsFormal").glob("*.lean"))
-    assert len(all_mods) == 100
+    assert len(all_mods) == 107
     assert len(exporter.generate_lean_files()) == 100
 
     for lean_file in sorted(LEAN_DIR.rglob("*.lean")):
@@ -392,7 +392,7 @@ def test_tla_stale_lock_race_spec_invariants_and_14_configs() -> None:
         assert primed | unchanged == all_vars, f"{act} missing vars: {all_vars - (primed | unchanged)}"
 
     configs = run_tlc.discover_configs(TLA_DIR)
-    assert len(configs) == 38
+    assert len(configs) == 40
     by_name = {c["config"].name: c["expected"] for c in configs}
     assert by_name["CnsStaleLockRace_Fixed.cfg"] == "pass"
     assert by_name["CnsStaleLockRace_Buggy.cfg"] == "fail"
@@ -408,7 +408,7 @@ def test_tla_stale_lock_race_spec_invariants_and_14_configs() -> None:
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
     assert payload["ok"] is True
-    assert len(payload["configs"]) == 38
+    assert len(payload["configs"]) == 40
 
 
 # ---------------------------------------------------------------------------

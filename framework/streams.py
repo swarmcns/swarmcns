@@ -2372,6 +2372,7 @@ def _load_cards_cached(
     pre_mounts: list[str] = []
     pre_store: Any = None
     pre_caps: Any = None
+    cand_ref_prefix: str | None = None
     if eff_store is None and hasattr(epic_mod, "_card_from_read_result"):
         try:
             eff_rr = ep_repo_root
@@ -2393,10 +2394,19 @@ def _load_cards_cached(
                 else:
                     cand_ref = pre_reg.to_ref(ep.work, repo_root=eff_rr_res, for_write=False)
                     pre_store = pre_reg.get_provider(cand_ref.mount)
-                    if cand_ref.mount != cs.DEFAULT_MOUNT:
+                    cand_lk = str(getattr(cand_ref, "logical_key", "") or "").strip("/")
+                    if cand_lk:
+                        cand_ref_prefix = cand_lk
+                    m_reg_c = pre_reg.get_mount(cand_ref.mount)
+                    _in_place_posix_c = (
+                        pre_store.capabilities().posix_path_backed
+                        and m_reg_c.root_path is not None
+                        and ep.work.is_dir()
+                        and ep.work.expanduser().resolve().is_relative_to(m_reg_c.root_path.expanduser().resolve())
+                    )
+                    if cand_ref.mount != cs.DEFAULT_MOUNT and not _in_place_posix_c:
                         eff_store = pre_store
                         if viewer is None:
-                            m_reg_c = pre_reg.get_mount(cand_ref.mount)
                             eff_viewer = cs.ViewerContext.create(
                                 eff_viewer.viewer_id,
                                 visible=frozenset(eff_viewer.visible) | {m_reg_c.default_scope},
@@ -2417,16 +2427,24 @@ def _load_cards_cached(
     extras: dict[str, tuple[list[dict[str, Any]], list[dict[str, str]], str]] = {}
     if not can_cache:
         if eff_store is not None:
-            ep_rel: str | None = None
-            if eff_rr_res is not None:
+            pref_candidates: list[str] = []
+            if cand_ref_prefix:
+                pref_candidates.append(cand_ref_prefix)
+                if cand_ref_prefix.endswith("/_cns/work"):
+                    pref_candidates.append(cand_ref_prefix[: -len("/_cns/work")] + "/_eos/work")
+                elif cand_ref_prefix == "_cns/work":
+                    pref_candidates.append("_eos/work")
+            if not pref_candidates and eff_rr_res is not None:
                 try:
                     ep_rel = ep.root.resolve().relative_to(eff_rr_res).as_posix().rstrip("/")
+                    if ep_rel:
+                        pref_candidates.extend([f"{ep_rel}/_cns/work", f"{ep_rel}/_eos/work"])
                 except ValueError:
-                    ep_rel = None
-            if ep_rel:
+                    pass
+            if pref_candidates:
                 cards = {}
                 errs = []
-                for pref in (f"{ep_rel}/_cns/work", f"{ep_rel}/_eos/work"):
+                for pref in pref_candidates:
                     c_try, e_try = epic_mod.load_cards(ep, store=eff_store, viewer=eff_viewer, prefix=pref)
                     if c_try or e_try:
                         cards, errs = c_try, e_try
@@ -5102,7 +5120,8 @@ def _collect_repo_snapshot_impl(
         )
         cached_ing = None
         _is_bound_non_default = bool(
-            hasattr(epic_mod, "_resolve_epic_store_binding")
+            snapshot_mount_ok
+            and hasattr(epic_mod, "_resolve_epic_store_binding")
             and epic_mod._resolve_epic_store_binding(epic_mod.Epic(resolved), repo_root=root) is not None
         )
         if not has_audit_claims and snap_is_posix and not _is_bound_non_default and not snapshot_sidecar_failed and snapshot_mount_ok:

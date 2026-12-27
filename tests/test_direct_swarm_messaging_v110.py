@@ -1085,14 +1085,23 @@ def test_solo_team_members_dedup_and_popout_sync_and_i18n_parity() -> None:
     ):
         assert required_key in en_data and en_data[required_key].strip()
 
-    app_src = app_js.read_text(encoding="utf-8")
+    app_src = "\n".join(
+        (assets / fname).read_text(encoding="utf-8")
+        for fname in ("app.js", "cns-lens-widget.js", "lens_lean.js", "lens_exp_dialectic.js")
+        if (assets / fname).is_file()
+    )
     used_keys = set(re.findall(r'data-i18n(?:-title|-placeholder|-aria-label)?="([a-z0-9_.]+)"', index_html))
-    used_keys.update(re.findall(r'\b(?:t|_tHebbian|_tProgressive)\(\s*"([a-z0-9_.]+)"', app_src))
+    used_keys.update(
+        k
+        for k in re.findall(r'\b(?:t|_tHebbian|_tProgressive|tr)\(\s*"([a-z0-9_.]+)"', app_src)
+        if not k.endswith(("_", "."))
+    )
     for k in re.findall(
-        r'"((?:status|tabs|modules|popout|toast|board|trust|common|palette|portfolio|progress_map|audit|chat|dag|epics|export|graphs|inspector|kanban|kg|overview|settings|time|topbar)\.[a-z0-9_.]+)"',
+        r'"((?:status|tabs|modules|popout|toast|board|trust|common|palette|portfolio|progress_map|audit|chat|dag|epics|export|graphs|inspector|kanban|kg|overview|settings|time|topbar|mission)\.[a-z0-9_.]+)"',
         app_src,
     ):
-        used_keys.add(k)
+        if not k.endswith(("_", ".")):
+            used_keys.add(k)
     missing = sorted(used_keys - set(en_keys))
     assert missing == [], f"Missing en.json keys: {missing}"
     orphans = sorted(set(en_keys) - used_keys - {"status.todo", "status.in_progress", "status.complete", "status.deferred"})

@@ -1,7 +1,7 @@
 ---
 id: EPIC_069_A2A
 title: "A2A Protocol Bridge, Multi-Lab Model Composition, Observational Memory & Universal Framework Pack (v2.15)"
-status: active
+status: complete
 scope: "Ship a zero-dependency A2A protocol server (cns a2a serve + .well-known/agent.json) clamped to SwarmCNS least-privilege profiles, within-task step-class multi-lab model composition presets, opt-in observational memory consolidation (cns recall --consolidate), and zero-dep MCP/A2A starter adapters for Agno, Mastra, AWS Strands, Microsoft Agent Framework, and Swarms/Dify."
 supersedes: []
 superseded_by: []

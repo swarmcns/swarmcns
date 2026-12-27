@@ -3522,20 +3522,30 @@ def load_cards(
             reg = cs.StoreRegistry.for_repo(eff_root_res)
             ref = reg.to_ref(epic.work, repo_root=eff_root_res, for_write=False)
             cand_store = reg.get_provider(ref.mount)
-            if ref.mount != cs.DEFAULT_MOUNT or not cand_store.capabilities().posix_path_backed:
+            m_reg = reg.get_mount(ref.mount)
+            _in_place_posix_mount = (
+                cand_store.capabilities().posix_path_backed
+                and m_reg.root_path is not None
+                and epic.work.is_dir()
+                and epic.work.expanduser().resolve().is_relative_to(m_reg.root_path.expanduser().resolve())
+            )
+            if (ref.mount != cs.DEFAULT_MOUNT and not _in_place_posix_mount) or not cand_store.capabilities().posix_path_backed:
                 eff_store = cand_store
                 if eff_store_viewer is None:
-                    m_reg = reg.get_mount(ref.mount)
                     eff_store_viewer = cs.ViewerContext.create(
                         "local_cli",
                         visible=frozenset(cs.CORE_SCOPE_TIERS) | {m_reg.default_scope},
                     )
                 if eff_store_prefix is None:
-                    try:
-                        ep_rel = epic.root.expanduser().resolve().relative_to(eff_root_res).as_posix().strip("/")
-                        eff_store_prefix = f"{ep_rel}/_cns/work" if ep_rel else "_cns/work"
-                    except ValueError:
-                        pass
+                    ref_lk = str(getattr(ref, "logical_key", "") or "").strip("/")
+                    if ref_lk:
+                        eff_store_prefix = ref_lk
+                    else:
+                        try:
+                            ep_rel = epic.root.expanduser().resolve().relative_to(eff_root_res).as_posix().strip("/")
+                            eff_store_prefix = f"{ep_rel}/_cns/work" if ep_rel else "_cns/work"
+                        except ValueError:
+                            pass
     if eff_store is not None:
         cs = _storage_spi()
         eff_viewer = eff_store_viewer if eff_store_viewer is not None else cs.ViewerContext.local_cli()
@@ -11019,7 +11029,7 @@ def claim_card(
                             approved_by=local_handle,
                             actor_uid=local_uid,
                         )
-                    pre_claim_text = _store_read_text(path, repo_root=board_root)
+                    pre_claim_text = _store_read_text(path, repo_root=board_root, viewer=viewer)
                     next_epoch = cur_epoch if was_already_claimed else (cur_epoch + 1)
                     claimed_iso = (
                         card.opt("claimed_at")

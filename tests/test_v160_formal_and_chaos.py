@@ -149,7 +149,7 @@ def _write_card_md(
 def test_lean_31_modules_and_5_new_matrices_live_parity() -> None:
     root_lean = (LEAN_DIR / "CnsFormal.lean").read_text(encoding="utf-8")
     all_mods = sorted((LEAN_DIR / "CnsFormal").glob("*.lean"))
-    assert len(all_mods) == 100
+    assert len(all_mods) == 107
     assert len(exporter.generate_lean_files()) == 100
 
     new_mods = (

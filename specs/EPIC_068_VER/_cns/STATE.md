@@ -1,6 +1,6 @@
 # Blind Review Isolation, Declarative Action Policy Gate, Single-Use Approvals & Zero-Secret Gateway (v2.14): live state
 
-Last checkpoint: **2026-12-27 13:23 ET** (`_cns/` created). `epic.py checkpoint` rewrites this stamp with the current ET time after render and `validate --strict` succeed; history is in `LOG/`.
+Last checkpoint: **2026-12-27 15:56 ET** (`_cns/` created). `epic.py checkpoint` rewrites this stamp with the current ET time after render and `validate --strict` succeed; history is in `LOG/`.
 
 ## Read in this order
 
