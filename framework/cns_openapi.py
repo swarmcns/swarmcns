@@ -130,6 +130,14 @@ except ImportError:  # pragma: no cover - package-relative fallback
     except ImportError:  # pragma: no cover
         cns_llm_router = None  # type: ignore[assignment]
 
+try:
+    import cns_cred_gateway  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - package-relative fallback
+    try:
+        from . import cns_cred_gateway  # type: ignore[no-redef]
+    except ImportError:  # pragma: no cover
+        cns_cred_gateway = None  # type: ignore[assignment]
+
 
 # ---------------------------------------------------------------------------
 # Constants & Pure Finite Gate Enums
@@ -1887,6 +1895,11 @@ def call_openapi_operation(
     transport_fn: Callable[..., dict[str, Any]] | None = None,
     actor: str = "agent",
     raise_on_deny: bool = True,
+    gateway_url: str | None = None,
+    credential_ref: str | None = None,
+    approval_token: str | None = None,
+    gateway_session_token: str | None = None,
+    gateway_transport_fn: Callable[..., Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Validate, gate, preview (dry-run), or execute a governed OpenAPI operation."""
     root = _resolve_repo_root(repo_root)
@@ -1982,9 +1995,15 @@ def call_openapi_operation(
         masked_val = f"{auth_prefix}<env:{raw_auth_env}>" if auth_prefix else f"<env:{raw_auth_env}>"
         masked_headers[auth_header] = masked_val
 
+    eff_gateway_url = str(
+        gateway_url
+        or entry.get("gateway_url")
+        or os.environ.get("CNS_CRED_GATEWAY_URL")
+        or ""
+    ).strip()
     allow_loopback_http = bool(entry.get("allow_loopback_http", False))
     allowed_hosts = list(entry.get("allowed_hosts") or [])
-    eff_resolve_dns = bool(resolve_dns) if (execute and transport_fn is None) else False
+    eff_resolve_dns = bool(resolve_dns) if (execute and transport_fn is None and not eff_gateway_url) else False
 
     cleaned_url, host_allowlisted, scheme_safe = _validate_outbound_openapi_url(
         request_url,
@@ -2087,6 +2106,132 @@ def call_openapi_operation(
             "effect_class": effect_class,
             "executed": False,
             "request_sha256": request_sha256,
+        }
+
+    # Optional credential-isolated loopback gateway path (worker holds zero raw secrets)
+    if eff_gateway_url:
+        if cns_cred_gateway is None:
+            raise OpenAPIConfigError(
+                "cns_cred_gateway module is unavailable for gateway_url routing",
+                code="cred_gateway_unavailable",
+            )
+        eff_cred_ref = str(
+            credential_ref
+            or entry.get("credential_ref")
+            or raw_auth_env
+            or ""
+        ).strip()
+        gw_payload: dict[str, Any] = {
+            "method": method,
+            "url": cleaned_url,
+            "headers": dict(caller_headers),
+            "json_body": json_body,
+            "auth_scheme": auth_scheme,
+            "auth_header": auth_header,
+            "auth_prefix": auth_prefix,
+            "credential_ref": eff_cred_ref or None,
+            "actor": str(actor or "agent"),
+            "tool": f"openapi:{clean_name}.{clean_op_id}",
+            "effect_class": effect_class,
+        }
+        if approval_token is not None:
+            gw_payload["approval_token"] = str(approval_token)
+        t0_gw = time.monotonic()
+        try:
+            gw_resp = cns_cred_gateway.gateway_request_via_client(
+                eff_gateway_url,
+                gw_payload,
+                session_token=gateway_session_token,
+                timeout_seconds=timeout_seconds,
+                transport_fn=gateway_transport_fn,
+            )
+        except cns_cred_gateway.CredentialGatewayError as exc:
+            raise OpenAPIGateDeniedError(
+                f"Credential gateway rejected {clean_name}.{clean_op_id}: {exc}",
+                reason_code=exc.verdict,
+                mode="deny",
+                gate_decision={**gate_decision, "gateway_verdict": exc.verdict},
+            ) from None
+        elapsed_gw_ms = round((time.monotonic() - t0_gw) * 1000.0, 3)
+        if not gw_resp.get("allowed"):
+            gw_verdict = str(gw_resp.get("verdict") or "deny_action_policy")
+            if raise_on_deny:
+                raise OpenAPIGateDeniedError(
+                    f"Credential gateway denied {clean_name}.{clean_op_id}: {gw_resp.get('reason') or gw_verdict}",
+                    reason_code=gw_verdict,
+                    mode="deny",
+                    gate_decision={**gate_decision, "gateway_verdict": gw_verdict},
+                )
+            return {
+                "ok": False,
+                "allowed": False,
+                "mode": "deny",
+                "reason_code": gw_verdict,
+                "outcome_state": str(gw_resp.get("outcome_state") or "denied"),
+                "approval_request_id": str(gw_resp.get("approval_request_id") or ""),
+                "approval_verdict": gw_resp.get("approval_verdict"),
+                "args_sha256": str(gw_resp.get("args_sha256") or ""),
+                "gate_decision": {**gate_decision, "gateway_verdict": gw_verdict},
+                "spec": clean_name,
+                "operation_id": clean_op_id,
+                "method": method,
+                "url": sanitized_url,
+                "headers": masked_headers,
+                "effect_class": effect_class,
+                "executed": False,
+                "request_sha256": request_sha256,
+                "via_gateway": True,
+            }
+        gw_status = int(gw_resp.get("status_code") or 200)
+        gw_text = _scrub_text_and_secrets(str(gw_resp.get("text") or gw_resp.get("body") or ""))
+        gw_headers = _scrub_obj_and_secrets(dict(gw_resp.get("headers") or {}))
+        gw_json = _scrub_obj_and_secrets(gw_resp.get("json"))
+        gw_resp_sha = hashlib.sha256(gw_text.encode("utf-8")).hexdigest()
+        gw_fenced = _fence_openapi_response(clean_name, clean_op_id, gw_text)
+        audit_path = _append_audit_receipt(
+            root,
+            {
+                "ts": _utc_iso(),
+                "spec": clean_name,
+                "operation_id": clean_op_id,
+                "method": method,
+                "url": sanitized_url,
+                "effect_class": effect_class,
+                "mode": mode,
+                "allowed": True,
+                "reason_code": reason_code,
+                "status_code": gw_status,
+                "elapsed_ms": elapsed_gw_ms,
+                "request_sha256": request_sha256,
+                "response_sha256": gw_resp_sha,
+                "actor": str(actor or "agent"),
+                "via_gateway": True,
+                "ok": gw_status < 400,
+            },
+        )
+        return {
+            "ok": gw_status < 400,
+            "allowed": True,
+            "mode": mode,
+            "reason_code": reason_code,
+            "gate_decision": {**gate_decision, "gateway_verdict": gw_resp.get("verdict")},
+            "spec": clean_name,
+            "operation_id": clean_op_id,
+            "method": method,
+            "url": sanitized_url,
+            "headers": masked_headers,
+            "effect_class": effect_class,
+            "executed": True,
+            "via_gateway": True,
+            "status_code": gw_status,
+            "response_headers": gw_headers,
+            "response_text": gw_text,
+            "fenced_response": gw_fenced,
+            "response_json": gw_json,
+            "elapsed_ms": elapsed_gw_ms,
+            "request_sha256": request_sha256,
+            "response_sha256": gw_resp_sha,
+            "audit_path": str(audit_path),
         }
 
     # Resolve auth secret strictly from os.environ at execution time

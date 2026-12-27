@@ -101,3 +101,4 @@ import CnsFormal.RateCapBackpressureGateMatrix
 import CnsFormal.LensPluginGateMatrix
 import CnsFormal.ActionPolicyGateMatrix
 import CnsFormal.SingleUseApprovalGateMatrix
+import CnsFormal.CredentialGatewayGateMatrix
