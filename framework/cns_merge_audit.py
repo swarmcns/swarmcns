@@ -747,14 +747,36 @@ def audit_merge_commit(
     }
 
 
+def resolve_max_range_commits(repo_root: Path | str | None = None) -> int:
+    """Resolve ``merge_audit.max_range_commits`` from repo config (fallback ``MAX_RANGE_COMMITS``)."""
+    try:
+        if __package__:
+            from . import cns_config
+        else:  # pragma: no cover - direct framework/ import path
+            import cns_config  # type: ignore[no-redef]
+        cfg = cns_config.load_repo_config(repo_root=Path(repo_root).expanduser().resolve() if repo_root else None)
+        ma_cfg = cns_config.load_merge_audit_config(cfg)
+        val = ma_cfg.get("max_range_commits")
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+            return val
+    except Exception:  # noqa: BLE001
+        pass
+    return MAX_RANGE_COMMITS
+
+
 def audit_merge_range(
     repo_root: Path | str,
     rev_range: str,
     *,
-    max_commits: int = MAX_RANGE_COMMITS,
+    max_commits: int | None = None,
 ) -> dict[str, Any]:
     """Scan all merge commits in ``git rev-list --merges <rev_range>``."""
     root = Path(repo_root).expanduser().resolve()
+    eff_max_commits = (
+        max(1, int(max_commits))
+        if max_commits is not None
+        else resolve_max_range_commits(root)
+    )
     ver = check_git_merge_tree_supported(root)
     git_version = str(ver.get("version_str") or "")
     if not ver["supported"]:
@@ -804,7 +826,7 @@ def audit_merge_range(
         )
 
     shas = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
-    cap = max(1, int(max_commits))
+    cap = eff_max_commits
     truncated = len(shas) > cap
     selected_shas = shas[:cap]
 

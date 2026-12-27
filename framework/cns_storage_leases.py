@@ -477,6 +477,11 @@ class LeaseProvider(Protocol):
     ) -> FenceVerdict: ...
 
 
+# Canonical open Tier-2 SPI alias (zero artificial agent-count caps), aligned
+# alongside ``cns_board.BoardTransportSPI`` and ``cns_cortex.CortexSyncSPI``.
+LeaseProviderSPI = LeaseProvider
+
+
 @runtime_checkable
 class SnapshotProvider(Protocol):
     """Pre-claim snapshot, secret-safe diffstat, and rewind provider protocol."""

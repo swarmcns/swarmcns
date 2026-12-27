@@ -2031,27 +2031,47 @@ def _find_active_card_collisions(
             )
 
     collisions: list[dict[str, Any]] = []
-    for i in range(len(active_rows)):
-        for j in range(i + 1, len(active_rows)):
-            a = active_rows[i]
-            b = active_rows[j]
-            if a["agent"] and b["agent"] and a["agent"] == b["agent"]:
-                continue
-            classified = cns_board.classify_path_overlaps(
-                a["owns_paths"],
-                b["owns_paths"],
-                shared_additive_paths=shared_additive_paths,
-            )
-            overlaps = classified["hard_overlaps"]
-            if overlaps:
-                row: dict[str, Any] = {
-                    "card_a": a,
-                    "card_b": b,
-                    "overlapping_paths": overlaps,
-                }
-                if classified["shared_additive_warnings"]:
-                    row["shared_additive_warnings"] = classified["shared_additive_warnings"]
-                collisions.append(row)
+    candidate_pairs: set[tuple[int, int]] = set()
+    try:
+        if __package__:
+            from . import cns_path_trie
+        else:  # pragma: no cover
+            import cns_path_trie  # type: ignore[no-redef]
+        trie = cns_path_trie.PathRadixTrie()
+        for idx, row in enumerate(active_rows):
+            for pat in row["owns_paths"]:
+                for hit in trie.overlaps(pat):
+                    other_idx = int(hit.entry.meta["row_idx"])
+                    if other_idx != idx:
+                        pair = (other_idx, idx) if other_idx < idx else (idx, other_idx)
+                        candidate_pairs.add(pair)
+                trie.insert(pat, owner=row["agent"] or row["card_id"], meta={"row_idx": idx})
+        ordered_pairs = sorted(candidate_pairs)
+    except Exception:  # noqa: BLE001
+        ordered_pairs = [
+            (i, j) for i in range(len(active_rows)) for j in range(i + 1, len(active_rows))
+        ]
+
+    for i, j in ordered_pairs:
+        a = active_rows[i]
+        b = active_rows[j]
+        if a["agent"] and b["agent"] and a["agent"] == b["agent"]:
+            continue
+        classified = cns_board.classify_path_overlaps(
+            a["owns_paths"],
+            b["owns_paths"],
+            shared_additive_paths=shared_additive_paths,
+        )
+        overlaps = classified["hard_overlaps"]
+        if overlaps:
+            row: dict[str, Any] = {
+                "card_a": a,
+                "card_b": b,
+                "overlapping_paths": overlaps,
+            }
+            if classified["shared_additive_warnings"]:
+                row["shared_additive_warnings"] = classified["shared_additive_warnings"]
+            collisions.append(row)
     return collisions
 
 

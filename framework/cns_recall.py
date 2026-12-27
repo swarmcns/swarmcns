@@ -11586,7 +11586,71 @@ def format_brief_recall_footer(
                     rendered_blocks.append(trimmed_bridge)
                     current_text = f"{current_text}\n{trimmed_bridge}"
 
+    # Surface Shared Cortex blackboard items (DEAD_END traps, PROVED neighbors,
+    # active semantic claims) strictly bounded to <=4k tokens and PRIV-06 partitioned.
+    cortex_block = ""
+    try:
+        cortex_dir = cns_board.board_dir(root) / "cortex"
+        if cortex_dir.is_dir():
+            if __package__:
+                from . import cns_cortex
+            else:  # pragma: no cover
+                import cns_cortex  # type: ignore[no-redef]
+            eff_viewer = resolve_viewer_context(
+                viewer=viewer,
+                exclude_private=exclude_private,
+                is_static_export=False,
+            )
+            cx_res = cns_cortex.query_cortex_for_recall(
+                root,
+                query_str,
+                viewer=eff_viewer,
+                max_tokens=4000,
+                limit=6,
+            )
+            cortex_block = cns_cortex.format_cortex_recall_markdown(
+                cx_res,
+                max_chars=max(0, BRIEF_FOOTER_MAX_CHARS - len(current_text) - 2),
+            )
+    except Exception:  # noqa: BLE001
+        cortex_block = ""
+
+    if cortex_block:
+        cand = f"{current_text}\n{cortex_block}"
+        if len(cand) <= BRIEF_FOOTER_MAX_CHARS and len(cand.splitlines()) <= BRIEF_FOOTER_MAX_LINES:
+            current_text = cand
+
     return current_text
+
+
+def query_cortex_sync(
+    repo_root: Path | str,
+    query_text: str,
+    *,
+    target_keys: Sequence[str] | None = None,
+    viewer: cns_storage.ViewerContext | None = None,
+    exclude_private: bool | None = True,
+    max_tokens: int = 4000,
+    limit: int = 12,
+) -> dict[str, Any]:
+    """Sub-10ms local Shared Cortex recall sync (strictly ``<= 4k`` tokens, PRIV-06 partitioned)."""
+    if __package__:
+        from . import cns_cortex
+    else:  # pragma: no cover
+        import cns_cortex  # type: ignore[no-redef]
+    eff_viewer = resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=exclude_private,
+        is_static_export=False,
+    )
+    return cns_cortex.query_cortex_for_recall(
+        repo_root,
+        query_text,
+        target_keys=target_keys,
+        viewer=eff_viewer,
+        max_tokens=min(4000, max(64, int(max_tokens))),
+        limit=limit,
+    )
 
 
 # ---------------------------------------------------------------------------

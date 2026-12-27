@@ -23588,6 +23588,16 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     bd_rej.add_argument("--reason", default="", help="optional rejection reason")
     bd_rej.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
     bd_rej.add_argument("--repo", type=Path, default=None, help="repository root")
+    bd_dg = bd_sub.add_parser("digest", help="generate deterministic $0 PRIV-06-partitioned board digest")
+    bd_dg.add_argument("--epic", default=None, help="optional epic ID filter")
+    bd_dg.add_argument("--squad", default=None, help="optional squad ID filter")
+    bd_dg.add_argument("--tier", default="squad", choices=["worker", "squad", "area", "domain", "program"], help="coordination tier token budget")
+    bd_dg.add_argument("--since", default=None, help="optional seq number or ISO timestamp cursor")
+    bd_dg.add_argument("--budget-tokens", dest="budget_tokens", type=int, default=None, help="override token budget cap")
+    bd_dg.add_argument("--format", dest="digest_format", default="md", choices=["md", "json"], help="output format (default: md)")
+    bd_dg.add_argument("--no-cache", dest="no_cache", action="store_true", help="bypass digest cache")
+    bd_dg.add_argument("--json", dest="as_json", action="store_true", help="emit full JSON digest payload")
+    bd_dg.add_argument("--repo", type=Path, default=None, help="repository root")
 
     lg = sub.add_parser("ledger", parents=[common], help="query standing ledger/registry cards (CRM, IDE, WCH, NOT, PAP) sorted by next_due")
     lg.add_argument("--tag", help="filter by YAML tag")
@@ -24380,6 +24390,86 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     idx_rb.add_argument("--epic", dest="index_epic", action="append", default=None, help="optional epic filter (repeatable)")
     idx_rb.add_argument("--repo", type=Path, default=None, help="repository root")
     idx_rb.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+
+    ctx_p = sub.add_parser("cortex", help="Shared Cortex Blackboard (PROVED/DEAD_END/NEEDED_LEMMA/STRATEGY_PIVOT) and semantic leases")
+    ctx_sub = ctx_p.add_subparsers(dest="cortex_cmd", required=True)
+    ctx_pub = ctx_sub.add_parser("publish", help="publish a compact verified fact to the Shared Cortex Blackboard")
+    ctx_pub.add_argument("fact_type", choices=["PROVED", "LANDED", "DEAD_END", "NEEDED_LEMMA", "STRATEGY_PIVOT"], help="fact type")
+    ctx_pub.add_argument("target_key", help="target symbol/subgoal/module key")
+    ctx_pub.add_argument("--summary", default="", help="compact summary or signature")
+    ctx_pub.add_argument("--payload-json", dest="payload_json", default=None, help="optional JSON object payload")
+    ctx_pub.add_argument("--approach-hash", dest="approach_hash", default="", help="optional approach hash")
+    ctx_pub.add_argument("--receipt-sha", dest="receipt_sha", default="", help="optional verification receipt SHA-256")
+    ctx_pub.add_argument("--scope", dest="scope_id", default="public", help="PRIV-06 scope_id (default: public)")
+    ctx_pub.add_argument("--author", default="", help="author/agent handle")
+    ctx_pub.add_argument("--export-ref", dest="export_ref", action="store_true", help="export snapshot to refs/cns/cortex/<scope_hash>")
+    ctx_pub.add_argument("--repo", type=Path, default=None, help="repository root")
+    ctx_pub.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    ctx_ls = ctx_sub.add_parser("list", help="list Shared Cortex facts")
+    ctx_ls.add_argument("--kind", default=None, choices=["PROVED", "LANDED", "DEAD_END", "NEEDED_LEMMA", "STRATEGY_PIVOT"], help="optional fact type filter")
+    ctx_ls.add_argument("--limit", type=int, default=100, help="max facts to return")
+    ctx_ls.add_argument("--cursor", default=None, help="pagination seq cursor")
+    ctx_ls.add_argument("--repo", type=Path, default=None, help="repository root")
+    ctx_ls.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    ctx_lse = ctx_sub.add_parser("lease", help="claim an exclusive semantic lease (symbol:*, subgoal:*, approach:*)")
+    ctx_lse.add_argument("lease_key", help="semantic lease key")
+    ctx_lse.add_argument("--holder", required=True, help="agent/pod holder identifier")
+    ctx_lse.add_argument("--card", dest="card_id", default="", help="optional card ID")
+    ctx_lse.add_argument("--file", dest="file_path", default="", help="optional file path associated with lease")
+    ctx_lse.add_argument("--scope", dest="scope_id", default="public", help="PRIV-06 scope_id (default: public)")
+    ctx_lse.add_argument("--ttl", dest="ttl_seconds", type=int, default=1800, help="lease TTL in seconds")
+    ctx_lse.add_argument("--repo", type=Path, default=None, help="repository root")
+    ctx_lse.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    ctx_rc = ctx_sub.add_parser("race", help="claim one of K distinct approach slots in a semantic race")
+    ctx_rc.add_argument("target_key", help="subgoal:* or symbol:* target")
+    ctx_rc.add_argument("--k", type=int, required=True, help="maximum concurrent racing approaches")
+    ctx_rc.add_argument("--approach", required=True, help="distinct approach label or approach:<name>")
+    ctx_rc.add_argument("--holder", required=True, help="agent/pod holder identifier")
+    ctx_rc.add_argument("--card", dest="card_id", default="", help="optional card ID")
+    ctx_rc.add_argument("--file", dest="file_path", default="", help="optional file path")
+    ctx_rc.add_argument("--scope", dest="scope_id", default="public", help="PRIV-06 scope_id (default: public)")
+    ctx_rc.add_argument("--ttl", dest="ttl_seconds", type=int, default=1800, help="lease TTL in seconds")
+    ctx_rc.add_argument("--repo", type=Path, default=None, help="repository root")
+    ctx_rc.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    ctx_rq = ctx_sub.add_parser("recall", help="sub-10ms local Shared Cortex recall query (<=4k tokens, PRIV-06 partitioned)")
+    ctx_rq.add_argument("query", help="recall query text or target key")
+    ctx_rq.add_argument("--max-tokens", dest="max_tokens", type=int, default=4000, help="token cap (max 4000)")
+    ctx_rq.add_argument("--limit", type=int, default=12, help="max items per bucket")
+    ctx_rq.add_argument("--repo", type=Path, default=None, help="repository root")
+    ctx_rq.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+
+    mt_p = sub.add_parser("merge-train", help="single-host speculative merge train with O(log B) binary bisection")
+    mt_sub = mt_p.add_subparsers(dest="merge_train_cmd", required=True)
+    mt_enq = mt_sub.add_parser("enqueue", help="enqueue a verified branch onto the merge train")
+    mt_enq.add_argument("branch", help="branch or ref name to enqueue")
+    mt_enq.add_argument("--tier", default="main", choices=["squad", "area", "main"], help="merge train tier")
+    mt_enq.add_argument("--card", dest="card_id", default="", help="optional card ID")
+    mt_enq.add_argument("--epic", default="", help="optional epic ID")
+    mt_enq.add_argument("--agent", default="", help="optional agent handle")
+    mt_enq.add_argument("--receipt-sha", dest="receipt_sha", default="", help="optional verify receipt SHA-256")
+    mt_enq.add_argument("--repo", type=Path, default=None, help="repository root")
+    mt_enq.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    mt_run = mt_sub.add_parser("run", help="run one speculative merge-train batch with O(log B) bisection and atomic CAS")
+    mt_run.add_argument("--tier", default="main", choices=["squad", "area", "main"], help="merge train tier")
+    mt_run.add_argument("--target-ref", dest="target_ref", default="refs/heads/main", help="target ref to advance via CAS")
+    mt_run.add_argument("--max-batch-size", dest="max_batch_size", type=int, default=None, help="override batch size B")
+    mt_run.add_argument("--no-outside-conflict-audit", dest="no_audit", action="store_true", help="skip outside_conflict audit on merge commits")
+    mt_run.add_argument("--repo", type=Path, default=None, help="repository root")
+    mt_run.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    mt_st = mt_sub.add_parser("status", help="inspect merge-train status for a tier")
+    mt_st.add_argument("--tier", default="main", choices=["squad", "area", "main"], help="merge train tier")
+    mt_st.add_argument("--repo", type=Path, default=None, help="repository root")
+    mt_st.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    mt_ctl = mt_sub.add_parser("control", help="CAS-guarded merge-train operator action")
+    mt_ctl.add_argument("action", choices=["pause", "resume", "retry_branch", "skip_branch", "set_batch_cap"], help="control action")
+    mt_ctl.add_argument("--expected-epoch", dest="expected_epoch", type=int, required=True, help="expected merge-train epoch for CAS")
+    mt_ctl.add_argument("--actor", required=True, help="operator/agent actor ID")
+    mt_ctl.add_argument("--tier", default="main", choices=["squad", "area", "main"], help="merge train tier")
+    mt_ctl.add_argument("--branch", default=None, help="branch name for retry_branch / skip_branch")
+    mt_ctl.add_argument("--batch-cap", dest="batch_cap", type=int, default=None, help="new batch cap (1..32) for set_batch_cap")
+    mt_ctl.add_argument("--reason", default="", help="operator reason")
+    mt_ctl.add_argument("--repo", type=Path, default=None, help="repository root")
+    mt_ctl.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
     wt_p = sub.add_parser("worktree", help="manage isolated git worktrees, IDE auto-bind, release checks, and safe GC")
     wt_sub = wt_p.add_subparsers(dest="worktree_cmd", required=True)
@@ -27764,6 +27854,114 @@ def _main_bound(
             res = _cns_scale.rebuild_index(idx_root, epics=args.index_epic)
             print(json.dumps(res, indent=2))
             return 0
+        if args.cmd == "cortex":
+            import cns_cortex as _cns_cortex  # noqa: PLC0415
+
+            cx_root = (
+                Path(args.repo).expanduser().resolve()
+                if getattr(args, "repo", None) is not None
+                else _resolve_cli_repo_root(None)
+            )
+            try:
+                if args.cortex_cmd == "publish":
+                    pl = json.loads(args.payload_json) if args.payload_json else {}
+                    if args.summary:
+                        pl.setdefault("summary", args.summary)
+                    res = _cns_cortex.publish_fact(
+                        cx_root,
+                        fact_type=args.fact_type,
+                        target_key=args.target_key,
+                        payload=pl,
+                        scope_id=args.scope_id,
+                        approach_hash=args.approach_hash,
+                        verify_receipt_sha=args.receipt_sha,
+                        author=args.author,
+                        export_ref=bool(args.export_ref),
+                    )
+                elif args.cortex_cmd == "list":
+                    res = _cns_cortex.list_cortex_facts(
+                        cx_root,
+                        kind=args.kind,
+                        limit=args.limit,
+                        cursor=args.cursor,
+                    )
+                elif args.cortex_cmd == "lease":
+                    res = _cns_cortex.claim_semantic_lease(
+                        cx_root,
+                        args.lease_key,
+                        holder=args.holder,
+                        card_id=args.card_id,
+                        file_path=args.file_path,
+                        scope_id=args.scope_id,
+                        ttl_seconds=args.ttl_seconds,
+                    )
+                elif args.cortex_cmd == "race":
+                    res = _cns_cortex.claim_semantic_race(
+                        cx_root,
+                        args.target_key,
+                        k=args.k,
+                        approach=args.approach,
+                        holder=args.holder,
+                        card_id=args.card_id,
+                        file_path=args.file_path,
+                        scope_id=args.scope_id,
+                        ttl_seconds=args.ttl_seconds,
+                    )
+                else:
+                    res = _cns_cortex.query_cortex_for_recall(
+                        cx_root,
+                        args.query,
+                        max_tokens=args.max_tokens,
+                        limit=args.limit,
+                    )
+            except (_cns_cortex.CortexError, ValueError) as exc:
+                raise CnsError(str(exc)) from exc
+            print(json.dumps(res, indent=2))
+            return 0
+        if args.cmd == "merge-train":
+            import cns_merge_train as _cns_mt  # noqa: PLC0415
+
+            mt_root = (
+                Path(args.repo).expanduser().resolve()
+                if getattr(args, "repo", None) is not None
+                else _resolve_cli_repo_root(None)
+            )
+            try:
+                if args.merge_train_cmd == "enqueue":
+                    res = _cns_mt.enqueue_branch(
+                        mt_root,
+                        args.branch,
+                        tier=args.tier,
+                        card_id=args.card_id,
+                        epic=args.epic,
+                        agent=args.agent,
+                        verify_receipt_sha=args.receipt_sha,
+                    )
+                elif args.merge_train_cmd == "run":
+                    res = _cns_mt.run_merge_train(
+                        mt_root,
+                        tier=args.tier,
+                        target_ref=args.target_ref,
+                        max_batch_size=args.max_batch_size,
+                        audit_outside_conflict=not bool(args.no_audit),
+                    )
+                elif args.merge_train_cmd == "status":
+                    res = _cns_mt.get_merge_train_status(mt_root, tier=args.tier)
+                else:
+                    res = _cns_mt.control_merge_train(
+                        mt_root,
+                        action=args.action,
+                        expected_epoch=args.expected_epoch,
+                        actor=args.actor,
+                        tier=args.tier,
+                        branch=args.branch,
+                        batch_cap=args.batch_cap,
+                        reason=args.reason,
+                    )
+            except (_cns_mt.MergeTrainError, ValueError) as exc:
+                raise CnsError(str(exc)) from exc
+            print(json.dumps(res, indent=2))
+            return 0
         if args.cmd == "export":
             import cns_dagr_export as _cns_dagr_export  # noqa: PLC0415
 
@@ -28420,6 +28618,24 @@ def _main_bound(
                         print(json.dumps(res, indent=2))
                     else:
                         print(f"rejected {args.item_id} by {by_handle}")
+                    return 0
+                if args.board_cmd == "digest":
+                    import cns_board_digest as _cns_dg  # noqa: PLC0415
+
+                    dg_res = _cns_dg.generate_board_digest(
+                        b_repo,
+                        epic=args.epic,
+                        squad=args.squad,
+                        tier=args.tier,
+                        since=args.since,
+                        budget_tokens=args.budget_tokens,
+                        fmt=args.digest_format,
+                        use_cache=not bool(args.no_cache),
+                    )
+                    if args.as_json or args.digest_format == "json":
+                        print(json.dumps(dg_res, indent=2))
+                    else:
+                        print(str(dg_res.get("rendered") or ""))
                     return 0
             except (_eos_board.BoardPolicyError, _eos_board.InviteError, ValueError, RuntimeError, PermissionError) as exc:
                 raise CnsError(str(exc)) from exc

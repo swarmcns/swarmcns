@@ -643,16 +643,41 @@ def _paths_list_overlap(
 ) -> list[str]:
     if scope_a != scope_b:
         return []
-    hits: list[str] = []
-    seen: set[str] = set()
-    for pa in paths_a:
+    if not paths_a or not paths_b:
+        return []
+    try:
+        if __package__:
+            from . import cns_path_trie
+        else:  # pragma: no cover
+            import cns_path_trie  # type: ignore[no-redef]
+        trie = cns_path_trie.PathRadixTrie()
         for pb in paths_b:
-            if _scoped_overlap(pa, pb, scope_a, scope_b):
-                for item in (pa, pb):
-                    if item not in seen:
-                        seen.add(item)
-                        hits.append(item)
-    return hits
+            trie.insert(pb, owner="b", backend=scope_b[0], mount=scope_b[1])
+        hits: list[str] = []
+        seen: set[str] = set()
+        for pa in paths_a:
+            thits = trie.overlaps(pa, backend=scope_a[0], mount=scope_a[1])
+            if thits:
+                if pa not in seen:
+                    seen.add(pa)
+                    hits.append(pa)
+                for th in thits:
+                    raw_pb = th.entry.key.raw
+                    if raw_pb not in seen:
+                        seen.add(raw_pb)
+                        hits.append(raw_pb)
+        return hits
+    except Exception:  # noqa: BLE001
+        hits = []
+        seen = set()
+        for pa in paths_a:
+            for pb in paths_b:
+                if _scoped_overlap(pa, pb, scope_a, scope_b):
+                    for item in (pa, pb):
+                        if item not in seen:
+                            seen.add(item)
+                            hits.append(item)
+        return hits
 
 
 def _next_conflict_id_unlocked(doc: dict[str, Any]) -> str:
