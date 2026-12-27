@@ -10,9 +10,9 @@
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | S1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 2 |
 | S2 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 3 |
-| S3 | 1 | 1 | 0 | 1 | 0 | 0 | 0 | 3 |
+| S3 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 3 |
 | S4 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **2** | **1** | **0** | **6** | **0** | **0** | **0** | **9** |
+| **Total** | **1** | **0** | **0** | **8** | **0** | **0** | **0** | **9** |
 
 ## Spec coverage
 
@@ -20,8 +20,8 @@
 |---|---|---|---|---|
 | 067_000_LNS_MASTER_ORCHESTRATION | 067_000_LNS_MASTER_ORCHESTRATION: 0 of 1 done | — | — | S4-01 |
 | 067_001_LNS_SOLUTION_FRONTIER_AND_EPISTEMIC_PROTOCOL | 067_001_LNS_SOLUTION_FRONTIER_AND_EPISTEMIC_PROTOCOL: 2 of 2 done | — | — | S1-01, S1-02 |
-| 067_002_LNS_MISSION_LENSES_AND_PLUGIN_RENDERER_UX | 067_002_LNS_MISSION_LENSES_AND_PLUGIN_RENDERER_UX: 4 of 5 done | — | — | S2-01, S2-02, S2-03, S3-01, S3-02 |
-| 067_003_LNS_HUB_MISSION_LENSES_AND_WIDGET_SYNC | 067_003_LNS_HUB_MISSION_LENSES_AND_WIDGET_SYNC: 0 of 1 done | — | — | S3-03 |
+| 067_002_LNS_MISSION_LENSES_AND_PLUGIN_RENDERER_UX | 067_002_LNS_MISSION_LENSES_AND_PLUGIN_RENDERER_UX: 5 of 5 done | — | — | S2-01, S2-02, S2-03, S3-01, S3-02 |
+| 067_003_LNS_HUB_MISSION_LENSES_AND_WIDGET_SYNC | 067_003_LNS_HUB_MISSION_LENSES_AND_WIDGET_SYNC: 1 of 1 done | — | — | S3-03 |
 
 ## Cards
 
@@ -45,8 +45,8 @@
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
 | [S3-01](../work/S3-01.md) | 14-Locale RTL i18n, Handbook #53 & Assistant Knowledge Sync | done | — | — | — | — | S2-02, S2-03 |
-| [S3-02](../work/S3-02.md) | Live Browser Visual QA (Desktop/Mobile/Light/Dark/RTL) & Hub Lens Export Contract | in_progress | — | — | — | — | S3-01 |
-| [S3-03](../work/S3-03.md) | SwarmCNS Hub Live Mission Views: Shared Widget, R2 OIDC Lens Snapshots & /s/<slug> Primary Tab | todo | — | — | — | — | S3-02 |
+| [S3-02](../work/S3-02.md) | Live Browser Visual QA (Desktop/Mobile/Light/Dark/RTL) & Hub Lens Export Contract | done | — | — | — | — | S3-01 |
+| [S3-03](../work/S3-03.md) | SwarmCNS Hub Live Mission Views: Shared Widget, R2 OIDC Lens Snapshots & /s/<slug> Primary Tab | done | — | — | — | — | S3-02 |
 
 ### S4
 
