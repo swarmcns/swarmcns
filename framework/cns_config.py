@@ -7580,6 +7580,91 @@ def validate_storage_config(cfg: Any) -> list[str]:
     return errors
 
 
+VALID_POD_STRATEGIES: tuple[str, ...] = (
+    "balanced",
+    "owns_paths",
+    "epic",
+    "domain",
+    "round_robin",
+)
+VALID_POD_TOPOLOGIES: tuple[str, ...] = (
+    "flat",
+    "hierarchical",
+    "tiered_5",
+    "federated",
+)
+
+
+def validate_pods_config(cfg: Any) -> list[str]:
+    """Validate optional top-level ``pods:`` block strictly."""
+    if cfg is None:
+        return []
+    if not isinstance(cfg, dict):
+        return ["Configuration must be a YAML mapping"]
+    raw = cfg.get("pods")
+    if raw is None or raw == {}:
+        return []
+    if not isinstance(raw, dict):
+        return ["pods must be a mapping"]
+
+    errors: list[str] = []
+    known = {
+        "enabled",
+        "strategy",
+        "target_agents",
+        "max_agents_per_pod",
+        "mirror_root",
+        "topology",
+        "pods",
+    }
+    unknown = sorted(str(k) for k in raw if str(k) not in known)
+    if unknown:
+        errors.append(f"pods has unknown key(s): {', '.join(unknown)}")
+    if "enabled" in raw and raw["enabled"] is not None and not isinstance(raw["enabled"], bool):
+        errors.append("pods.enabled must be a boolean")
+    if "strategy" in raw and raw["strategy"] is not None:
+        strat = raw["strategy"]
+        if not isinstance(strat, str) or strat.strip().lower() not in VALID_POD_STRATEGIES:
+            errors.append(f"pods.strategy must be one of {', '.join(VALID_POD_STRATEGIES)}")
+    if "topology" in raw and raw["topology"] is not None:
+        topo = raw["topology"]
+        if not isinstance(topo, str) or topo.strip().lower() not in VALID_POD_TOPOLOGIES:
+            errors.append(f"pods.topology must be one of {', '.join(VALID_POD_TOPOLOGIES)}")
+    for ik in ("target_agents", "max_agents_per_pod"):
+        if ik in raw and raw[ik] is not None:
+            val = raw[ik]
+            if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+                errors.append(f"pods.{ik} must be a positive integer")
+    if "mirror_root" in raw and raw["mirror_root"] is not None:
+        mr = raw["mirror_root"]
+        if not isinstance(mr, str) or not mr.strip():
+            errors.append("pods.mirror_root must be a non-empty string")
+    if "pods" in raw and raw["pods"] is not None:
+        plist = raw["pods"]
+        if isinstance(plist, dict):
+            for pid, spec in plist.items():
+                clean = str(pid or "").strip()
+                if not clean or ".." in clean or not _STORAGE_MOUNT_ID_RE.fullmatch(clean):
+                    errors.append(f"pods.pods has invalid pod id: {pid!r}")
+                if spec is not None and not isinstance(spec, dict):
+                    errors.append(f"pods.pods.{clean or pid} must be a mapping")
+        elif isinstance(plist, list):
+            for idx, item in enumerate(plist):
+                if isinstance(item, str):
+                    clean = item.strip()
+                    if not clean or ".." in clean or not _STORAGE_MOUNT_ID_RE.fullmatch(clean):
+                        errors.append(f"pods.pods[{idx}] has invalid pod id: {item!r}")
+                elif isinstance(item, dict):
+                    pid = str(item.get("id") or item.get("pod_id") or "").strip()
+                    if not pid or ".." in pid or not _STORAGE_MOUNT_ID_RE.fullmatch(pid):
+                        errors.append(f"pods.pods[{idx}] must include a valid 'id' or 'pod_id'")
+                else:
+                    errors.append(f"pods.pods[{idx}] must be a string or mapping")
+        else:
+            errors.append("pods.pods must be a list or mapping")
+    return errors
+
+
 def load_leases_config(cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Parse optional ``leases:`` block with Tier-aware ``auto_reclaim_enabled`` default."""
     storage_mode = load_storage_config(cfg).get("mode", "git_plain")

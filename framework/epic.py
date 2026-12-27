@@ -5766,6 +5766,8 @@ def validate(
             rep.errors.extend(cns_config.validate_leases_config(repo_cfg))
         if "storage" in repo_cfg and repo_cfg.get("storage") is not None:
             rep.errors.extend(cns_config.validate_storage_config(repo_cfg))
+        if "pods" in repo_cfg and repo_cfg.get("pods") is not None:
+            rep.errors.extend(cns_config.validate_pods_config(repo_cfg))
         if "merge_audit" in repo_cfg and repo_cfg.get("merge_audit") is not None:
             rep.errors.extend(cns_config.validate_merge_audit_config(repo_cfg))
         if "plan_gate" in repo_cfg and repo_cfg.get("plan_gate") is not None:
@@ -26035,6 +26037,15 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     import cns_storage_relocate as _cns_sr_cli  # noqa: PLC0415
 
     _cns_sr_cli.register_cli_subparsers(st_sub)
+    if _argv and "pod" in _argv:
+        import cns_pods as _cns_pods_cli  # noqa: PLC0415
+
+        _cns_pods_cli.register_cli_subparsers(sub)
+    else:
+        sub.add_parser(
+            "pod",
+            help="Hyperscale pod topology planner, auto-provisioner, doctor, drain, and rebalance",
+        )
     _cns_gc_cli.register_gc_subparser(sub)
     _cns_hk_cli.register_housekeep_subparser(sub)
     _cns_up_cli.register_upstream_subparser(sub)
@@ -26114,6 +26125,13 @@ def _is_cli_command_mutating(args: argparse.Namespace) -> bool:
         return False
     if cmd == "storage":
         return bool(getattr(args, "apply", False))
+    if cmd == "pod":
+        pcmd = str(getattr(args, "pod_cmd", "") or "")
+        if pcmd in {"plan", "doctor"}:
+            return False
+        if pcmd in {"bootstrap", "drain", "rebalance"}:
+            return bool(getattr(args, "apply", False))
+        return False
     if cmd == "worktree":
         wcmd = str(getattr(args, "worktree_cmd", "") or "")
         if wcmd in {"list", "check", "compare"}:
@@ -26711,6 +26729,10 @@ def _main_bound(
 
                 return int(_cns_sr.cmd_storage_relocate(args, repo_root=cli_repo_root))
             return 2
+        if args.cmd == "pod":
+            import cns_pods as _cns_pods  # noqa: PLC0415
+
+            return int(_cns_pods.cmd_pod(args, repo_root=cli_repo_root))
         if args.cmd == "hub":
             return _handle_hub_cmd(args, cli_repo_root)
         if args.cmd == "join":
