@@ -94,6 +94,12 @@ REWORK_ATTEMPT_OUTCOMES: frozenset[str] = frozenset({
 })
 
 VALID_BILLING_MODES: tuple[str, ...] = ("api", "subscription", "local")
+VALID_STEP_CLASSES: tuple[str, ...] = (
+    "triage_and_format",
+    "plan_and_architect",
+    "implement",
+    "blind_verify",
+)
 FINOPS_LEADERBOARD_BILLING_MODES: tuple[str, ...] = cns_config.VALID_FINOPS_BILLING_MODES
 DEFAULT_MIN_SAMPLE_CARDS: int = 5
 DEFAULT_PRICING_EFFECTIVE_DATE: str = "2026-12-08"
@@ -2008,7 +2014,7 @@ def _collect_repo_cards(root: Path) -> dict[str, Any]:
             )
             is_private = bool(
                 epic_private
-                or str(fm.get("visibility") or "").strip().lower() == "private"
+                or str(fm.get("visibility") or "").strip().lower() in ("private", "local_private")
                 or cns_privacy.card_matches_private_policy(card_meta=fm, policy=policy, repo_root=root)
             )
             writer_tool = str(fm.get("writer_tool") or fm.get("session_tool") or "").strip()
@@ -2167,6 +2173,7 @@ def _combine_rollup_and_ledger_records(repo_root: Path) -> tuple[list[dict[str, 
             "execution_env": str(bucket.get("execution_env") or "local").strip().lower() or "local",
             "cloud_provider": str(bucket.get("cloud_provider") or "").strip().lower(),
             "stage": str(bucket.get("stage") or "").strip(),
+            "step_class": str(bucket.get("step_class") or "").strip().lower(),
             "cost_source": b_cs,
             "attempt_outcome": str(bucket.get("attempt_outcome") or "active").strip().lower() or "active",
             "actor": str(bucket.get("actor") or "").strip(),
@@ -2228,6 +2235,7 @@ def _combine_rollup_and_ledger_records(repo_root: Path) -> tuple[list[dict[str, 
             "execution_env": str(ev.get("execution_env") or "local").strip().lower() or "local",
             "cloud_provider": str(ev.get("cloud_provider") or "").strip().lower(),
             "stage": str(ev.get("stage") or "").strip(),
+            "step_class": str(ev.get("step_class") or "").strip().lower(),
             "cost_source": ev_cs,
             "attempt_outcome": str(ev.get("attempt_outcome") or "active").strip().lower() or "active",
             "actor": str(ev.get("actor") or "").strip(),
@@ -3656,6 +3664,7 @@ def compute_finops_leaderboard(
         "local": {"events": 0, "tokens": 0, "cost_usd": 0.0, "providers": collections.Counter()},
         "cloud": {"events": 0, "tokens": 0, "cost_usd": 0.0, "providers": collections.Counter()},
     }
+    by_step_class_map: dict[str, dict[str, Any]] = {}
     unattr_breakdown: dict[str, dict[str, Any]] = {
         "multi_card_session": {"usd": 0.0, "events": 0},
         "swarm_worker_session": {"usd": 0.0, "events": 0},
@@ -3732,6 +3741,35 @@ def compute_finops_leaderboard(
         ev_cp = str(rec.get("cloud_provider") or "").strip().lower()
         if ev_exec_env == "cloud" and ev_cp:
             env_bucket["providers"][ev_cp] += rec["event_count"]
+
+        ev_sc = str(rec.get("step_class") or "").strip().lower()
+        sc_key = ev_sc if ev_sc in VALID_STEP_CLASSES else "unclassified"
+        sc_slot = by_step_class_map.get(sc_key)
+        if sc_slot is None:
+            sc_slot = {
+                "step_class": sc_key,
+                "events": 0,
+                "tokens": 0,
+                "cost_usd": 0.0,
+                "metered_events": 0,
+                "unmetered_events": 0,
+                "unpriced_events": 0,
+                "unpriced_tokens": 0,
+                "models": collections.Counter(),
+            }
+            by_step_class_map[sc_key] = sc_slot
+        sc_slot["events"] += rec["event_count"]
+        sc_slot["tokens"] += ev_tok
+        if _event_has_cost_telemetry(rec):
+            sc_slot["cost_usd"] += ev_cost
+            sc_slot["metered_events"] += rec["event_count"]
+        else:
+            sc_slot["unmetered_events"] += rec["event_count"]
+            if _event_is_unpriced(rec) and ev_tok > 0:
+                sc_slot["unpriced_events"] += _nonneg_int(rec.get("unpriced_events")) or rec["event_count"]
+                sc_slot["unpriced_tokens"] += _nonneg_int(rec.get("unpriced_tokens")) or ev_tok
+        if gk[1] and gk[1] != "unknown":
+            sc_slot["models"][gk[1]] += rec["event_count"]
 
         grp["claim_count"] += rec["claim_count"]
         summary_claims += rec["claim_count"]
@@ -4109,6 +4147,23 @@ def compute_finops_leaderboard(
         },
     }
 
+    sc_order = {name: idx for idx, name in enumerate(VALID_STEP_CLASSES)}
+    by_step_class: list[dict[str, Any]] = []
+    for sc_key in sorted(by_step_class_map.keys(), key=lambda k: (sc_order.get(k, len(sc_order)), k)):
+        sc_val = by_step_class_map[sc_key]
+        sc_has_tel = sc_val["metered_events"] > 0
+        by_step_class.append({
+            "step_class": sc_val["step_class"],
+            "events": int(sc_val["events"]),
+            "tokens": int(sc_val["tokens"]),
+            "cost_usd": round(sc_val["cost_usd"], 6) if sc_has_tel else None,
+            "has_cost_telemetry": sc_has_tel,
+            "unmetered_events": int(sc_val["unmetered_events"]),
+            "unpriced_events": int(sc_val["unpriced_events"]),
+            "unpriced_tokens": int(sc_val["unpriced_tokens"]),
+            "models": dict(sc_val["models"]),
+        })
+
     result = {
         "version": 1,
         "generated_at": _utc_iso(),
@@ -4123,6 +4178,7 @@ def compute_finops_leaderboard(
         },
         "rows": rows,
         "by_stage": by_stage,
+        "by_step_class": by_step_class,
         "by_execution_env": summary["by_execution_env"],
         "cloud_cost_usd": summary["cloud_cost_usd"],
         "cloud_tokens": summary["cloud_tokens"],
@@ -4515,6 +4571,378 @@ def format_share_card(
     return _sanitize_share_text(rendered, private_terms=private_terms, escape_pipes=False)
 
 
+def _attach_step_class_to_ledger_event(
+    repo_root: Path,
+    recorded_event: dict[str, Any],
+    step_class: str,
+) -> None:
+    if not step_class:
+        return
+    with cns_device._usage_ledger_lock(repo_root):
+        ledger = cns_device.load_usage_ledger(repo_root)
+        events = ledger.get("events") or []
+        target_fp = str(recorded_event.get("source_fingerprint") or "").strip()
+        updated = False
+        for ev in reversed(events):
+            if target_fp and str(ev.get("source_fingerprint") or "").strip() == target_fp:
+                ev["step_class"] = step_class
+                updated = True
+                break
+            if (
+                not target_fp
+                and ev.get("ts_epoch") == recorded_event.get("ts_epoch")
+                and ev.get("card_uid") == recorded_event.get("card_uid")
+                and ev.get("tool") == recorded_event.get("tool")
+            ):
+                ev["step_class"] = step_class
+                updated = True
+                break
+        if updated:
+            cns_device._write_ledger_atomically(cns_device.usage_ledger_path(repo_root), ledger)
+    recorded_event["step_class"] = step_class
+
+
+def _resolve_baseline_model_for_step_class(
+    repo_root: Path,
+    explicit_baseline: str | None,
+    observed_models: set[str],
+    pricing_table: dict[str, Any],
+) -> str:
+    if explicit_baseline is not None and str(explicit_baseline).strip():
+        return _normalize_model_slug(str(explicit_baseline).strip())
+    try:
+        cfg = cns_config.load_repo_config(repo_root=repo_root)
+        comp = ((cfg.get("models") or {}).get("composition")) if isinstance(cfg.get("models"), dict) else None
+        if isinstance(comp, dict) and str(comp.get("baseline_model") or "").strip():
+            return _normalize_model_slug(str(comp["baseline_model"]).strip())
+    except Exception:
+        pass
+    models_tbl = pricing_table.get("models") if isinstance(pricing_table.get("models"), dict) else {}
+    best_model = ""
+    best_rate = -1.0
+    for m_slug in sorted(observed_models):
+        if not m_slug or m_slug == "unknown":
+            continue
+        _mk, entry, _mt = _match_pricing_model_detail(models_tbl, model=m_slug, tool="")
+        if not isinstance(entry, dict):
+            continue
+        rate = _nonneg_float(entry.get("input_per_1m")) + _nonneg_float(entry.get("output_per_1m"))
+        if rate > best_rate:
+            best_rate = rate
+            best_model = m_slug
+    return best_model
+
+
+def build_step_class_leaderboard(
+    repo_root: Path | str,
+    *,
+    epic_filter: str | None = None,
+    card_filter: str | None = None,
+    include_private: bool = True,
+    since_days: int | None = None,
+    now_epoch: float | None = None,
+    billing_mode: str | None = None,
+    baseline_model: str | None = None,
+) -> dict[str, Any]:
+    """Build per-step-class token/cost breakdown and savings vs. a single-model baseline.
+
+    Honors ``PRIV-06`` redaction when ``include_private=False`` and avoids fabricating
+    ``$0.00`` savings when telemetry or baseline pricing is unavailable.
+    """
+    root = Path(repo_root).expanduser().resolve()
+    resolved_billing_mode = resolve_finops_billing_mode(root, billing_mode=billing_mode)
+    ref_now = float(now_epoch) if now_epoch is not None else time.time()
+    cutoff_epoch: float | None = (
+        ref_now - (float(since_days) * 86400.0)
+        if since_days is not None and since_days > 0
+        else None
+    )
+    pricing_table = load_pricing_table(root)
+    pricing_status = check_pricing_staleness(pricing_table, now_epoch=ref_now)
+    card_index = _collect_repo_cards(root)
+    cards_by_uid: dict[str, dict[str, Any]] = card_index["cards_by_uid"]
+    alias_to_uid: dict[str, str] = card_index["alias_to_uid"]
+    private_epics: set[str] = card_index["private_epics"]
+    policy: dict[str, Any] = card_index["policy"]
+
+    records, _archived_count, _live_count = _combine_rollup_and_ledger_records(root)
+    filtered_events: list[dict[str, Any]] = []
+    observed_models: set[str] = set()
+    redacted_private_events = 0
+
+    for rec in records:
+        if cutoff_epoch is not None:
+            rec_ts = rec.get("ts_epoch")
+            if (
+                isinstance(rec_ts, bool)
+                or not isinstance(rec_ts, (int, float))
+                or not math.isfinite(float(rec_ts))
+                or float(rec_ts) < cutoff_epoch
+            ):
+                continue
+        raw_uid = rec["card_uid"]
+        canonical_uid = alias_to_uid.get(raw_uid, "")
+        card = cards_by_uid.get(canonical_uid) if canonical_uid else None
+        if not _matches_filters(raw_uid, card, epic_filter=epic_filter, card_filter=card_filter):
+            continue
+        is_private_card = _infer_event_is_private(raw_uid, card, private_epics, policy)
+        if is_private_card and not include_private:
+            redacted_private_events += rec["event_count"]
+            continue
+        gk = _resolve_event_group(rec, card)
+        if gk[1] and gk[1] != "unknown":
+            observed_models.add(gk[1])
+        filtered_events.append({**rec, "_group": gk})
+
+    eff_baseline = _resolve_baseline_model_for_step_class(
+        root,
+        baseline_model,
+        observed_models,
+        pricing_table,
+    )
+    baseline_pricing_known = False
+    baseline_cost_source = "unpriced"
+    if eff_baseline:
+        probe = estimate_event_cost(
+            root,
+            model=eff_baseline,
+            input_tokens=1000,
+            output_tokens=1000,
+            pricing_table=pricing_table,
+            now_epoch=ref_now,
+        )
+        baseline_pricing_known = (not bool(probe.get("unpriced"))) and (probe.get("cost_usd") is not None)
+        baseline_cost_source = str(probe.get("cost_source") or "unpriced")
+
+    buckets: dict[str, dict[str, Any]] = {}
+    for ev in filtered_events:
+        raw_sc = str(ev.get("step_class") or "").strip().lower()
+        sc_key = raw_sc if raw_sc in VALID_STEP_CLASSES else "unclassified"
+        slot = buckets.get(sc_key)
+        if slot is None:
+            slot = {
+                "step_class": sc_key,
+                "events": 0,
+                "tokens": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "actual_cost_usd": 0.0,
+                "baseline_cost_usd": 0.0,
+                "metered_events": 0,
+                "unmetered_events": 0,
+                "unpriced_events": 0,
+                "unpriced_tokens": 0,
+                "baseline_events_priced": 0,
+                "models": collections.Counter(),
+                "model_families": collections.Counter(),
+            }
+            buckets[sc_key] = slot
+
+        ev_count = _nonneg_int(ev.get("event_count")) or 1
+        ev_tok = _nonneg_int(ev.get("tokens"))
+        ev_in = _nonneg_int(ev.get("input_tokens"))
+        ev_out = _nonneg_int(ev.get("output_tokens"))
+        ev_cr = _nonneg_int(ev.get("cache_read_tokens"))
+        ev_cw = _nonneg_int(ev.get("cache_write_tokens"))
+        slot["events"] += ev_count
+        slot["tokens"] += ev_tok
+        slot["input_tokens"] += ev_in
+        slot["output_tokens"] += ev_out
+        slot["cache_read_tokens"] += ev_cr
+        slot["cache_write_tokens"] += ev_cw
+
+        gk = ev["_group"]
+        if gk[1] and gk[1] != "unknown":
+            slot["models"][gk[1]] += ev_count
+        if gk[2] and gk[2] != "unknown":
+            slot["model_families"][gk[2]] += ev_count
+
+        if _event_has_cost_telemetry(ev):
+            slot["actual_cost_usd"] += _nonneg_float(ev.get("cost_usd"))
+            slot["metered_events"] += ev_count
+        else:
+            slot["unmetered_events"] += ev_count
+            if _event_is_unpriced(ev) and ev_tok > 0:
+                slot["unpriced_events"] += _nonneg_int(ev.get("unpriced_events")) or ev_count
+                slot["unpriced_tokens"] += _nonneg_int(ev.get("unpriced_tokens")) or ev_tok
+
+        if baseline_pricing_known and ev_tok > 0:
+            b_est = estimate_event_cost(
+                root,
+                model=eff_baseline,
+                input_tokens=ev_in,
+                output_tokens=ev_out,
+                cache_read_tokens=ev_cr,
+                cache_creation_tokens=ev_cw,
+                total_tokens=ev_tok,
+                pricing_table=pricing_table,
+                now_epoch=ref_now,
+            )
+            if not b_est.get("unpriced") and b_est.get("cost_usd") is not None:
+                slot["baseline_cost_usd"] += _nonneg_float(b_est["cost_usd"])
+                slot["baseline_events_priced"] += ev_count
+
+    sc_order = {name: idx for idx, name in enumerate(VALID_STEP_CLASSES)}
+    rows: list[dict[str, Any]] = []
+    tot_events = 0
+    tot_tokens = 0
+    tot_actual = 0.0
+    tot_baseline = 0.0
+    tot_metered = 0
+    tot_baseline_priced = 0
+    tot_unpriced_events = 0
+    tot_unpriced_tokens = 0
+
+    for sc_key in sorted(buckets.keys(), key=lambda k: (sc_order.get(k, len(sc_order)), k)):
+        b = buckets[sc_key]
+        has_tel = b["metered_events"] > 0
+        has_base = baseline_pricing_known and b["baseline_events_priced"] > 0
+        actual_val = round(b["actual_cost_usd"], 6) if has_tel else None
+        base_val = round(b["baseline_cost_usd"], 6) if has_base else None
+        if actual_val is not None and base_val is not None:
+            sav_usd: float | None = round(base_val - actual_val, 6)
+            sav_pct: float | None = round((sav_usd / base_val) * 100.0, 2) if base_val > 0.0 else None
+        else:
+            sav_usd = None
+            sav_pct = None
+        rows.append({
+            "step_class": b["step_class"],
+            "events": int(b["events"]),
+            "tokens": int(b["tokens"]),
+            "input_tokens": int(b["input_tokens"]),
+            "output_tokens": int(b["output_tokens"]),
+            "cache_read_tokens": int(b["cache_read_tokens"]),
+            "cache_write_tokens": int(b["cache_write_tokens"]),
+            "actual_cost_usd": actual_val,
+            "baseline_cost_usd": base_val,
+            "savings_usd": sav_usd,
+            "savings_pct": sav_pct,
+            "has_cost_telemetry": has_tel,
+            "unmetered_events": int(b["unmetered_events"]),
+            "unpriced_events": int(b["unpriced_events"]),
+            "unpriced_tokens": int(b["unpriced_tokens"]),
+            "models": dict(b["models"]),
+            "model_families": dict(b["model_families"]),
+        })
+        tot_events += b["events"]
+        tot_tokens += b["tokens"]
+        tot_metered += b["metered_events"]
+        tot_baseline_priced += b["baseline_events_priced"]
+        tot_unpriced_events += b["unpriced_events"]
+        tot_unpriced_tokens += b["unpriced_tokens"]
+        if has_tel:
+            tot_actual += b["actual_cost_usd"]
+        if has_base:
+            tot_baseline += b["baseline_cost_usd"]
+
+    sum_has_tel = tot_metered > 0
+    sum_has_base = baseline_pricing_known and tot_baseline_priced > 0
+    sum_actual = round(tot_actual, 6) if sum_has_tel else None
+    sum_base = round(tot_baseline, 6) if sum_has_base else None
+    if sum_actual is not None and sum_base is not None:
+        sum_sav_usd: float | None = round(sum_base - sum_actual, 6)
+        sum_sav_pct: float | None = round((sum_sav_usd / sum_base) * 100.0, 2) if sum_base > 0.0 else None
+    else:
+        sum_sav_usd = None
+        sum_sav_pct = None
+
+    return {
+        "version": 1,
+        "generated_at": _utc_iso(ref_now),
+        "repo_name": root.name,
+        "billing_mode": resolved_billing_mode,
+        "filters": {
+            "epic": epic_filter,
+            "card": card_filter,
+            "include_private": bool(include_private),
+            "since_days": since_days,
+            "billing_mode": resolved_billing_mode,
+            "baseline_model": eff_baseline or None,
+        },
+        "baseline_model": eff_baseline or None,
+        "baseline_pricing_known": baseline_pricing_known,
+        "baseline_cost_source": baseline_cost_source,
+        "rows": rows,
+        "summary": {
+            "total_events": tot_events,
+            "total_tokens": tot_tokens,
+            "total_actual_cost_usd": sum_actual,
+            "total_baseline_cost_usd": sum_base,
+            "total_savings_usd": sum_sav_usd,
+            "total_savings_pct": sum_sav_pct,
+            "has_cost_telemetry": sum_has_tel,
+            "unpriced_events": tot_unpriced_events,
+            "unpriced_tokens": tot_unpriced_tokens,
+            "redacted_private_events": redacted_private_events,
+            "baseline_model": eff_baseline or None,
+            "baseline_pricing_known": baseline_pricing_known,
+        },
+        "pricing_status": pricing_status,
+    }
+
+
+def format_step_class_leaderboard_text(data: Mapping[str, Any]) -> str:
+    """Render concise CLI text for ``cns usage leaderboard --by-step-class``."""
+    rows = [r for r in (data.get("rows") or []) if isinstance(r, dict)]
+    summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
+    baseline = data.get("baseline_model") or "none"
+    lines = [
+        f"SwarmCNS FinOps Step-Class Leaderboard ({len(rows)} step class(es), baseline={baseline})"
+    ]
+    for row in rows:
+        act_str = format_usd_or_unmetered(
+            row.get("actual_cost_usd"),
+            has_telemetry=row.get("has_cost_telemetry") is True,
+            decimals=4,
+            unmetered_label="No telemetry",
+        )
+        base_str = format_usd_or_unmetered(
+            row.get("baseline_cost_usd"),
+            has_telemetry=row.get("baseline_cost_usd") is not None,
+            decimals=4,
+            unmetered_label="n/a",
+        )
+        sav_usd = row.get("savings_usd")
+        sav_pct = row.get("savings_pct")
+        if sav_usd is not None:
+            pct_note = f" ({sav_pct:+.1f}%)" if sav_pct is not None else ""
+            sav_str = f"${float(sav_usd):.4f}{pct_note}"
+        else:
+            sav_str = "n/a"
+        models = row.get("models") if isinstance(row.get("models"), dict) else {}
+        models_str = ", ".join(sorted(models.keys())) or "unknown"
+        lines.append(
+            f"  {row.get('step_class', 'unclassified')}: "
+            f"events={row.get('events', 0)} tokens={row.get('tokens', 0)} "
+            f"actual={act_str} baseline={base_str} savings={sav_str} models={models_str}"
+        )
+    tot_act = format_usd_or_unmetered(
+        summary.get("total_actual_cost_usd"),
+        has_telemetry=summary.get("has_cost_telemetry") is True,
+        decimals=4,
+        unmetered_label="No telemetry",
+    )
+    tot_base = format_usd_or_unmetered(
+        summary.get("total_baseline_cost_usd"),
+        has_telemetry=summary.get("total_baseline_cost_usd") is not None,
+        decimals=4,
+        unmetered_label="n/a",
+    )
+    tot_sav = summary.get("total_savings_usd")
+    tot_pct = summary.get("total_savings_pct")
+    if tot_sav is not None:
+        pct_note = f" ({tot_pct:+.1f}%)" if tot_pct is not None else ""
+        sav_line = f"${float(tot_sav):.4f}{pct_note}"
+    else:
+        sav_line = "n/a"
+    lines.append(
+        f"  TOTAL: tokens={summary.get('total_tokens', 0)} actual={tot_act} baseline={tot_base} savings={sav_line}"
+    )
+    return "\n".join(lines) + "\n"
+
+
 def record_explicit_usage(
     repo_root: Path | str,
     *,
@@ -4534,6 +4962,7 @@ def record_explicit_usage(
     runner: str = "",
     wall_seconds: float = 0.0,
     stage: str = "",
+    step_class: str = "",
     session_id: str = "",
     claim_epoch: int = 0,
     attempt_outcome: str = "active",
@@ -4542,13 +4971,18 @@ def record_explicit_usage(
     now_epoch: float | None = None,
     cost_source: str | None = None,
 ) -> dict[str, Any]:
-    """Record an explicit FinOps usage event (including finite ``acus >= 0``)."""
+    """Record an explicit FinOps usage event (including finite ``acus >= 0`` and optional ``step_class``)."""
     _validate_nonneg_finite_acus(acus)
+    clean_sc = str(step_class or "").strip().lower()
+    if clean_sc and clean_sc not in VALID_STEP_CLASSES:
+        raise ValueError(
+            f"Invalid step_class {clean_sc!r} (expected one of {', '.join(VALID_STEP_CLASSES)})"
+        )
     try:
         import cns_finops_parsers
     except ImportError:  # pragma: no cover - package-relative fallback
         from . import cns_finops_parsers
-    return cns_finops_parsers.record_explicit_usage(
+    res = cns_finops_parsers.record_explicit_usage(
         repo_root,
         kind=kind,
         card_uid=card_uid,
@@ -4574,6 +5008,9 @@ def record_explicit_usage(
         now_epoch=now_epoch,
         cost_source=cost_source,
     )
+    if clean_sc and isinstance(res, dict) and isinstance(res.get("event"), dict):
+        _attach_step_class_to_ledger_event(Path(repo_root).expanduser().resolve(), res["event"], clean_sc)
+    return res
 
 
 __all__ = [
@@ -4587,10 +5024,12 @@ __all__ = [
     "VALID_ATTEMPT_OUTCOMES",
     "VALID_BILLING_MODES",
     "VALID_COST_SOURCES",
+    "VALID_STEP_CLASSES",
     "archive_pruned_events",
     "attribute_event_to_card",
     "build_card_claim_window_index",
     "build_finops_leaderboard",
+    "build_step_class_leaderboard",
     "check_pricing_staleness",
     "compute_cache_hit_metrics",
     "compute_finops_leaderboard",
@@ -4600,6 +5039,7 @@ __all__ = [
     "finops_rollup_path",
     "format_leaderboard_text",
     "format_share_card",
+    "format_step_class_leaderboard_text",
     "format_usage_record_text",
     "format_usage_show_text",
     "format_usd_or_unmetered",
