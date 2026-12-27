@@ -13850,6 +13850,48 @@ def _lazy_import_framework_module(name: str) -> Any | None:
             return _fr_mod2
         except ImportError:
             return None
+    if name == "cns_action_policy":
+        try:
+            if __package__:
+                from . import cns_action_policy as _ap_mod  # type: ignore[attr-defined]  # noqa: PLC0415
+
+                return _ap_mod
+        except ImportError:
+            pass
+        try:
+            import cns_action_policy as _ap_mod2  # type: ignore[import-not-found]  # noqa: PLC0415
+
+            return _ap_mod2
+        except ImportError:
+            return None
+    if name == "cns_a2a":
+        try:
+            if __package__:
+                from . import cns_a2a as _a2a_mod  # type: ignore[attr-defined]  # noqa: PLC0415
+
+                return _a2a_mod
+        except ImportError:
+            pass
+        try:
+            import cns_a2a as _a2a_mod2  # type: ignore[import-not-found]  # noqa: PLC0415
+
+            return _a2a_mod2
+        except ImportError:
+            return None
+    if name == "cns_models":
+        try:
+            if __package__:
+                from . import cns_models as _mdl_mod  # type: ignore[attr-defined]  # noqa: PLC0415
+
+                return _mdl_mod
+        except ImportError:
+            pass
+        try:
+            import cns_models as _mdl_mod2  # type: ignore[import-not-found]  # noqa: PLC0415
+
+            return _mdl_mod2
+        except ImportError:
+            return None
     return None
 
 
@@ -19915,6 +19957,68 @@ def create_live_server(
                     cache_control="no-store",
                 )
                 return
+            if route_path == "/api/a2a-composition":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, req_excl = resolved
+                a2a_mod = _lazy_import_framework_module("cns_a2a")
+                mdl_mod = _lazy_import_framework_module("cns_models")
+                a2a_card = (
+                    a2a_mod.build_agent_card()
+                    if a2a_mod is not None and hasattr(a2a_mod, "build_agent_card")
+                    else None
+                )
+                tokens_meta: list[dict[str, Any]] | None = None
+                if (
+                    not req_excl
+                    and req_viewer.can_see("local_private")
+                    and a2a_mod is not None
+                    and hasattr(a2a_mod, "list_a2a_tokens")
+                ):
+                    try:
+                        tokens_meta = a2a_mod.list_a2a_tokens(ctx.repo_root)
+                    except Exception:  # noqa: BLE001
+                        tokens_meta = []
+                scope_q = (qs.get("scope") or ["public"])[0].strip() or "public"
+                if req_excl or not req_viewer.can_see(scope_q):
+                    scope_q = "public"
+                comp_plan: dict[str, Any] | None = None
+                comp_error: str | None = None
+                presets_map: dict[str, Any] = {}
+                if mdl_mod is not None:
+                    try:
+                        presets_map = mdl_mod.list_composition_presets()
+                    except Exception:  # noqa: BLE001
+                        presets_map = {}
+                    try:
+                        comp_plan = mdl_mod.resolve_composition_plan(ctx.repo_root, scope_id=scope_q)
+                    except Exception as exc:  # noqa: BLE001
+                        comp_error = str(exc)
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "writable": bool(ctx.writable),
+                        "a2a": {
+                            "available": a2a_mod is not None,
+                            "agent_card": a2a_card,
+                            "token_count": len(tokens_meta) if tokens_meta is not None else None,
+                            "tokens": tokens_meta,
+                        },
+                        "composition": {
+                            "available": mdl_mod is not None,
+                            "scope_id": scope_q,
+                            "plan": comp_plan,
+                            "error": comp_error,
+                            "presets": presets_map,
+                        },
+                    },
+                    head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
+                    cache_control="no-store",
+                )
+                return
             if route_path == "/api/cortex/facts":
                 resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
                 if resolved is None:
@@ -21268,6 +21372,60 @@ def create_live_server(
                         {"ok": False, "error": "action_approval_invalid", "message": str(exc)},
                         cache_control="no-store",
                     )
+                return
+
+            if route_path == "/api/models/composition-preset":
+                if not ctx.writable:
+                    self._send_readonly_error(ctx, "apply model composition presets")
+                    return
+                if not self._check_csrf(ctx):
+                    return
+                qs_mc = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                resolved_mc = self._resolve_request_viewer_or_400(ctx, qs_mc)
+                if resolved_mc is None:
+                    return
+                req_viewer_mc, req_excl_mc = resolved_mc
+                if req_excl_mc or not req_viewer_mc.can_see("local_private"):
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "privacy_denied",
+                            "message": "Applying model composition presets requires local owner clearance.",
+                        },
+                        cache_control="no-store",
+                    )
+                    return
+                mdl_mod = _lazy_import_framework_module("cns_models")
+                if mdl_mod is None:
+                    self._send_json(503, {"ok": False, "error": "models_composition_unavailable"}, cache_control="no-store")
+                    return
+                body = self._read_json_body()
+                if body is None:
+                    return
+                preset_name = str(body.get("preset") or "").strip()
+                if not preset_name:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "missing_preset", "message": "preset is required."},
+                        cache_control="no-store",
+                    )
+                    return
+                try:
+                    res = mdl_mod.apply_composition_preset(
+                        ctx.repo_root,
+                        preset_name,
+                        dry_run=bool(body.get("dry_run", False)),
+                    )
+                except (mdl_mod.ModelCompositionError, ValueError) as exc:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "composition_preset_failed", "message": str(exc)},
+                        cache_control="no-store",
+                    )
+                    return
+                ctx.invalidate_cache()
+                self._send_json(200, res, cache_control="no-store")
                 return
 
             if route_path == "/api/check-updates":
