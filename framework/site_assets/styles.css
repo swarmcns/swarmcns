@@ -11717,6 +11717,97 @@ dialog.rewind-dialog {
   }
 }
 
+/* Mission Frontier & Dashboard View Plugins (EPIC_067_LNS/S2-01) */
+.mission-view {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.mission-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mission-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.mission-subtitle {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.mission-subbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.mission-lens-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  border-radius: 999px;
+  padding: 5px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.mission-lens-pill[aria-pressed="true"] {
+  background: var(--accent, #e2553f);
+  border-color: var(--accent, #e2553f);
+  color: #fff;
+}
+
+.mission-plugin-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.mission-plugin-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.mission-plugin-denied {
+  border: 1px solid #d9770688;
+  border-inline-start: 3px solid #d97706;
+  background: var(--bg-elevated);
+  border-radius: 10px;
+  padding: 12px 14px;
+  font-size: 12.5px;
+}
+
+.mission-plugin-iframe {
+  width: 100%;
+  min-height: 460px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+}
+
 
 
 

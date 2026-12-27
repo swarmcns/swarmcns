@@ -227,6 +227,7 @@ REQUIRED_PACKAGED_RUNTIME_ASSETS: tuple[str, ...] = (
     "_atomic.py",
     "site_assets/index.html",
     "site_assets/app.js",
+    "site_assets/cns-lens-widget.js",
     "site_assets/styles.css",
     "site_assets/replay.html",
     "site_assets/i18n/",

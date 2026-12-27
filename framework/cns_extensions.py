@@ -222,6 +222,7 @@ RESERVED_CLI_COMMANDS: frozenset[str] = frozenset(
 RESERVED_DASHBOARD_TAB_IDS: frozenset[str] = frozenset(
     {
         "overview",
+        "mission",
         "board",
         "cards",
         "inbox",
@@ -234,6 +235,46 @@ RESERVED_DASHBOARD_TAB_IDS: frozenset[str] = frozenset(
         "trust",
         "graph",
     }
+)
+
+SANDBOXED_IFRAME_CSP: str = (
+    "default-src 'none'; script-src 'self'; style-src 'self'; "
+    "img-src 'self' data:; connect-src 'none'"
+)
+SANDBOXED_IFRAME_ATTR: str = "allow-scripts"
+LENS_STATE_MESSAGE_TYPE: str = "cns.lens.state.v1"
+VALID_LENS_RENDER_KINDS: tuple[str, ...] = ("declarative", "sandboxed_iframe")
+LENS_PLUGIN_GATE_VERDICTS: tuple[str, ...] = (
+    "deny_in_repo",
+    "deny_invalid_kind",
+    "deny_unallowlisted",
+    "deny_unsafe_sandbox",
+    "deny_weak_csp",
+    "deny_writable_channel",
+    "deny_scope_isolation",
+    "allow_declarative",
+    "allow_sandboxed_iframe",
+)
+_ALLOWED_PLUGIN_ASSET_CONTENT_TYPES: dict[str, str] = {
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".wasm": "application/wasm",
+    ".woff2": "font/woff2",
+}
+_SAFE_PLUGIN_ASSET_PATH_RE = re.compile(
+    r"^/api/ext/([A-Za-z0-9._-]{1,64})/asset/([A-Za-z0-9._/-]{1,120})$"
+)
+_SAFE_PLUGIN_DATA_PATH_RE = re.compile(
+    r"^/api/(?:ext|lens)/[A-Za-z0-9._~/-]{1,120}$"
 )
 
 _FALLBACK_HUMAN_ONLY_ESCAPE_TOOLS: frozenset[str] = frozenset(
@@ -2034,6 +2075,174 @@ def collect_extension_mcp_tools(
     return (accepted, rejections)
 
 
+def is_strict_sandbox_attr(sandbox: Any) -> bool:
+    """Return True iff iframe sandbox equals strictly ``"allow-scripts"``."""
+    raw = str(sandbox if sandbox is not None else "").strip()
+    if not raw:
+        return False
+    tokens = [tok.lower() for tok in raw.split() if tok.strip()]
+    return tokens == [SANDBOXED_IFRAME_ATTR]
+
+
+def is_strict_iframe_csp(csp: Any) -> bool:
+    """Return True iff Content-Security-Policy matches the locked-down iframe CSP."""
+    norm = " ".join(str(csp if csp is not None else "").strip().split())
+    expected = " ".join(SANDBOXED_IFRAME_CSP.split())
+    return norm == expected
+
+
+def evaluate_lens_plugin_gate(
+    in_repo_origin: bool,
+    plugin_allowlisted: bool,
+    render_kind: str,
+    sandbox_strict: bool,
+    csp_strict: bool,
+    viewer_scope_ok: bool,
+    writable_requested: bool,
+) -> str:
+    """Pure 128-state finite-domain gate matching ``CnsFormal.LensPluginGateMatrix`` (#101).
+
+    Exact verdict semantics:
+      - In-repo plugin origin is always rejected (``deny_in_repo``).
+      - Unknown ``render_kind`` fails closed (``deny_invalid_kind``).
+      - ``sandboxed_iframe`` requires local allowlist + strict ``allow-scripts`` sandbox
+        + strict CSP + read-only channel + ``viewer_scope_ok`` (public-only default
+        unless scope explicitly opts in with ``allow_view_plugins=True``).
+      - ``declarative`` enforces read-only channel + ``viewer_scope_ok``.
+    """
+    if bool(in_repo_origin):
+        return "deny_in_repo"
+    kind = str(render_kind or "").strip().lower()
+    if kind not in VALID_LENS_RENDER_KINDS:
+        return "deny_invalid_kind"
+    if kind == "sandboxed_iframe":
+        if not bool(plugin_allowlisted):
+            return "deny_unallowlisted"
+        if not bool(sandbox_strict):
+            return "deny_unsafe_sandbox"
+        if not bool(csp_strict):
+            return "deny_weak_csp"
+        if bool(writable_requested):
+            return "deny_writable_channel"
+        if not bool(viewer_scope_ok):
+            return "deny_scope_isolation"
+        return "allow_sandboxed_iframe"
+    if bool(writable_requested):
+        return "deny_writable_channel"
+    if not bool(viewer_scope_ok):
+        return "deny_scope_isolation"
+    return "allow_declarative"
+
+
+def evaluate_scope_view_plugin_policy(
+    viewer_scopes: AbstractSet[str] | Sequence[str] | None = None,
+    *,
+    repo_root: Path | str | None = None,
+    trust_policy: Mapping[str, Any] | None = None,
+    has_no_disk_index_mount: bool = False,
+    render_kind: str = "declarative",
+) -> dict[str, Any]:
+    """Multi-Scope Substrate SPI check for Dashboard View Plugins.
+
+    Clamps third-party ``sandboxed_iframe`` plugins to ``public``-only by default.
+    Non-``public`` or non-disk-indexed mounts default ``allow_view_plugins=False``
+    and require explicit per-scope opt-in via ``allow_view_plugins: true`` in
+    trust policy or mount config.
+    """
+    scopes_raw = list(viewer_scopes) if viewer_scopes is not None else ["public"]
+    norm_scopes = sorted({str(s).strip() for s in scopes_raw if str(s).strip()}) or ["public"]
+    non_public = [s for s in norm_scopes if s.lower() != "public"]
+
+    eff_policy = dict(trust_policy) if isinstance(trust_policy, Mapping) else {}
+    raw_scope_opt_ins = eff_policy.get("allow_view_plugins_scopes")
+    opted_in_scopes: set[str] = set()
+    if isinstance(raw_scope_opt_ins, (list, tuple, set, frozenset)):
+        opted_in_scopes.update(str(s).strip() for s in raw_scope_opt_ins if str(s).strip())
+    if isinstance(eff_policy.get("scope_view_plugins"), Mapping):
+        for sc, flag in eff_policy["scope_view_plugins"].items():
+            if flag is True:
+                opted_in_scopes.add(str(sc).strip())
+
+    # Also honor explicit per-mount allow_view_plugins opt-in from repo config.
+    mount_opt_in_by_scope: dict[str, bool] = {}
+    if repo_root is not None and cns_config is not None:
+        try:
+            cfg = cns_config.load_config(cns_config.resolve_repo_config_file(Path(repo_root)))
+            mounts = cns_config.load_storage_mounts_config(cfg, repo_root=Path(repo_root))
+            for m_spec in mounts.values():
+                if not isinstance(m_spec, Mapping):
+                    continue
+                m_scope = str(m_spec.get("default_scope") or "").strip()
+                if m_scope and isinstance(m_spec.get("allow_view_plugins"), bool):
+                    prev = mount_opt_in_by_scope.get(m_scope, True)
+                    mount_opt_in_by_scope[m_scope] = prev and bool(m_spec["allow_view_plugins"])
+                    if m_spec["allow_view_plugins"] is True and m_spec.get("allow_plaintext_disk_index", True) is not False:
+                        opted_in_scopes.add(m_scope)
+        except Exception:  # noqa: BLE001
+            pass
+
+    global_opt_in = eff_policy.get("allow_view_plugins") is True
+    kind = str(render_kind or "declarative").strip().lower()
+    if kind != "sandboxed_iframe":
+        return {
+            "viewer_scope_ok": True,
+            "scope_clamped_public": False,
+            "visible_scopes": norm_scopes,
+            "blocked_scopes": [],
+        }
+
+    # Sandboxed iframe plugins default to public-only and block non-disk-indexed mounts unless opted in.
+    blocked: list[str] = []
+    for sc in non_public:
+        explicit_mount = mount_opt_in_by_scope.get(sc)
+        if explicit_mount is False:
+            blocked.append(sc)
+        elif sc in opted_in_scopes:
+            continue
+        elif global_opt_in and not has_no_disk_index_mount:
+            continue
+        else:
+            blocked.append(sc)
+
+    if has_no_disk_index_mount and not non_public and not (global_opt_in or "public" in opted_in_scopes):
+        blocked.append("no_disk_index_mount")
+
+    return {
+        "viewer_scope_ok": len(blocked) == 0,
+        "scope_clamped_public": bool(non_public or has_no_disk_index_mount),
+        "visible_scopes": norm_scopes,
+        "blocked_scopes": blocked,
+    }
+
+
+def _safe_plugin_data_url(raw: Any) -> str:
+    url = str(raw or "").strip()
+    if not url or ".." in url or "\\" in url or "\x00" in url:
+        return ""
+    if not _SAFE_PLUGIN_DATA_PATH_RE.match(url):
+        return ""
+    return url
+
+
+def _safe_plugin_asset_url(raw: Any) -> str:
+    url = str(raw or "").strip()
+    if not url or ".." in url or "\\" in url or "\x00" in url:
+        return ""
+    if not _SAFE_PLUGIN_ASSET_PATH_RE.match(url):
+        return ""
+    return url
+
+
+def _extension_in_allowlist(rec: ExtensionRecord, trust_policy: Mapping[str, Any] | None) -> bool:
+    if not isinstance(trust_policy, Mapping):
+        return False
+    allowed_raw = trust_policy.get("allowed_extensions") or ()
+    allowed = {str(x).strip() for x in allowed_raw if str(x).strip()}
+    if not allowed:
+        return False
+    return bool(rec.name in allowed or (rec.package_name and rec.package_name in allowed))
+
+
 def collect_dashboard_tabs(
     *,
     repo_root: Path | str | None = None,
@@ -2041,21 +2250,37 @@ def collect_dashboard_tabs(
     actor_handle: str | None = None,
     repo_posture: str | None = None,
     trust_policy: Mapping[str, Any] | None = None,
+    viewer_scopes: AbstractSet[str] | Sequence[str] | None = None,
+    has_no_disk_index_mount: bool = False,
 ) -> list[dict[str, Any]]:
-    """Collect validated Dashboard tab/widget definitions from trusted extensions."""
+    """Collect validated Dashboard tab/widget definitions from trusted extensions.
+
+    Enforces Tier-1 (``declarative``, default) and Tier-2 (``sandboxed_iframe``,
+    opt-in local-only) security metadata via :func:`evaluate_lens_plugin_gate`.
+    """
     if not has_installed_extensions():
         return []
+    eff_policy = dict(trust_policy) if isinstance(trust_policy, Mapping) else None
+    if eff_policy is None and cns_trust is not None and repo_root is not None:
+        try:
+            loaded_pol = cns_trust.load_local_trust_policy(repo_root)
+            if isinstance(loaded_pol, Mapping):
+                eff_policy = dict(loaded_pol)
+        except Exception:  # noqa: BLE001
+            eff_policy = None
+
     records = discover_extensions(
         repo_root=repo_root,
         actor_handle=actor_handle,
         repo_posture=repo_posture,
-        trust_policy=trust_policy,
+        trust_policy=eff_policy,
     )
     reserved = {t.lower() for t in RESERVED_DASHBOARD_TAB_IDS}
     if reserved_tab_ids:
         reserved.update(t.lower() for t in reserved_tab_ids)
 
     tabs: list[dict[str, Any]] = []
+    resolved_root = Path(repo_root).expanduser().resolve() if repo_root is not None else None
     for rec in records:
         if not rec.active:
             continue
@@ -2066,6 +2291,8 @@ def collect_dashboard_tabs(
             raw_tabs = hook() or ()
         except Exception:  # noqa: BLE001
             continue
+        in_repo = bool(resolved_root is not None and _extension_origin_inside_repo(rec.extension, resolved_root))
+        allowlisted = _extension_in_allowlist(rec, eff_policy)
         for item in raw_tabs:
             if not isinstance(item, Mapping):
                 continue
@@ -2075,11 +2302,157 @@ def collect_dashboard_tabs(
                 continue
             reserved.add(tab_id)
             tab_entry = dict(item)
+            raw_kind = str(item.get("kind") or "declarative").strip().lower()
+            writable_req = bool(item.get("writable", False))
+            raw_sandbox = item.get("sandbox", SANDBOXED_IFRAME_ATTR if raw_kind == "sandboxed_iframe" else "")
+            raw_csp = item.get("csp", SANDBOXED_IFRAME_CSP if raw_kind == "sandboxed_iframe" else "")
+            sandbox_strict = is_strict_sandbox_attr(raw_sandbox)
+            csp_strict = is_strict_iframe_csp(raw_csp)
+            scope_pol = evaluate_scope_view_plugin_policy(
+                viewer_scopes,
+                repo_root=resolved_root,
+                trust_policy=eff_policy,
+                has_no_disk_index_mount=has_no_disk_index_mount,
+                render_kind=raw_kind,
+            )
+            # Also reject if plugin itself declares in_repo_origin=True or allow_iframe=False
+            item_in_repo = in_repo or bool(item.get("in_repo_origin", False))
+            explicit_iframe_allowlist = allowlisted
+            if isinstance(eff_policy, Mapping) and isinstance(eff_policy.get("allowed_iframe_plugins"), (list, tuple, set, frozenset)):
+                iframe_allowed_set = {str(x).strip() for x in eff_policy["allowed_iframe_plugins"] if str(x).strip()}
+                explicit_iframe_allowlist = explicit_iframe_allowlist or (rec.name in iframe_allowed_set)
+            verdict = evaluate_lens_plugin_gate(
+                in_repo_origin=item_in_repo,
+                plugin_allowlisted=explicit_iframe_allowlist,
+                render_kind=raw_kind,
+                sandbox_strict=sandbox_strict,
+                csp_strict=csp_strict,
+                viewer_scope_ok=bool(scope_pol["viewer_scope_ok"]),
+                writable_requested=writable_req,
+            )
+            safe_data = _safe_plugin_data_url(item.get("data_url"))
+            safe_asset = _safe_plugin_asset_url(item.get("asset_url"))
+            if raw_kind == "sandboxed_iframe" and not safe_asset and verdict == "allow_sandboxed_iframe":
+                verdict = "deny_invalid_kind"
             tab_entry["id"] = tab_id
             tab_entry["label"] = label
             tab_entry["extension"] = rec.name
+            tab_entry["kind"] = raw_kind if raw_kind in VALID_LENS_RENDER_KINDS else "invalid"
+            tab_entry["data_url"] = safe_data
+            tab_entry["asset_url"] = safe_asset
+            tab_entry["sandbox"] = SANDBOXED_IFRAME_ATTR
+            tab_entry["csp"] = SANDBOXED_IFRAME_CSP
+            tab_entry["read_only"] = True
+            tab_entry["state_message_type"] = LENS_STATE_MESSAGE_TYPE
+            tab_entry["scope_clamped_public"] = bool(scope_pol["scope_clamped_public"])
+            tab_entry["blocked_scopes"] = list(scope_pol["blocked_scopes"])
+            tab_entry["gate_verdict"] = verdict
+            tab_entry["allowed"] = verdict in ("allow_declarative", "allow_sandboxed_iframe")
+            tab_entry["iframe_allowed"] = verdict == "allow_sandboxed_iframe"
             tabs.append(tab_entry)
     return tabs
+
+
+def resolve_dashboard_plugin_asset(
+    route_path: str,
+    *,
+    repo_root: Path | str | None = None,
+    trust_policy: Mapping[str, Any] | None = None,
+    viewer_scopes: AbstractSet[str] | Sequence[str] | None = None,
+    has_no_disk_index_mount: bool = False,
+) -> dict[str, Any]:
+    """Resolve and gate a local static plugin asset under ``/api/ext/<plugin>/asset/<file>``.
+
+    Enforces ``evaluate_lens_plugin_gate`` (non-in-repo, allowlisted, strict
+    sandbox, strict CSP, read-only, ``public``-only default scope clamping) and
+    safe filesystem traversal/symlink checks.
+    """
+    m = _SAFE_PLUGIN_ASSET_PATH_RE.match(str(route_path or "").strip())
+    if not m or ".." in route_path or "\\" in route_path or "\x00" in route_path:
+        return {"ok": False, "status": 400, "error": "invalid_plugin_asset_path"}
+    plugin_name, rel_asset = m.group(1), m.group(2)
+    if not rel_asset or rel_asset.startswith("/"):
+        return {"ok": False, "status": 400, "error": "invalid_plugin_asset_path"}
+    ext_suffix = Path(rel_asset).suffix.lower()
+    content_type = _ALLOWED_PLUGIN_ASSET_CONTENT_TYPES.get(ext_suffix)
+    if not content_type:
+        return {"ok": False, "status": 403, "error": "disallowed_asset_type"}
+    if not has_installed_extensions():
+        return {"ok": False, "status": 404, "error": "plugin_not_found"}
+
+    eff_policy = dict(trust_policy) if isinstance(trust_policy, Mapping) else None
+    if eff_policy is None and cns_trust is not None and repo_root is not None:
+        try:
+            loaded_pol = cns_trust.load_local_trust_policy(repo_root)
+            if isinstance(loaded_pol, Mapping):
+                eff_policy = dict(loaded_pol)
+        except Exception:  # noqa: BLE001
+            eff_policy = None
+
+    resolved_root = Path(repo_root).expanduser().resolve() if repo_root is not None else None
+    records = discover_extensions(repo_root=resolved_root, trust_policy=eff_policy)
+    target_rec = next((r for r in records if r.active and r.name == plugin_name), None)
+    if target_rec is None:
+        return {"ok": False, "status": 403, "error": "plugin_untrusted_or_missing"}
+
+    in_repo = bool(resolved_root is not None and _extension_origin_inside_repo(target_rec.extension, resolved_root))
+    allowlisted = _extension_in_allowlist(target_rec, eff_policy)
+    if isinstance(eff_policy, Mapping) and isinstance(eff_policy.get("allowed_iframe_plugins"), (list, tuple, set, frozenset)):
+        iframe_allowed_set = {str(x).strip() for x in eff_policy["allowed_iframe_plugins"] if str(x).strip()}
+        allowlisted = allowlisted or (target_rec.name in iframe_allowed_set)
+    scope_pol = evaluate_scope_view_plugin_policy(
+        viewer_scopes,
+        repo_root=resolved_root,
+        trust_policy=eff_policy,
+        has_no_disk_index_mount=has_no_disk_index_mount,
+        render_kind="sandboxed_iframe",
+    )
+    verdict = evaluate_lens_plugin_gate(
+        in_repo_origin=in_repo,
+        plugin_allowlisted=allowlisted,
+        render_kind="sandboxed_iframe",
+        sandbox_strict=True,
+        csp_strict=True,
+        viewer_scope_ok=bool(scope_pol["viewer_scope_ok"]),
+        writable_requested=False,
+    )
+    if verdict != "allow_sandboxed_iframe":
+        return {"ok": False, "status": 403, "error": verdict, "blocked_scopes": list(scope_pol["blocked_scopes"])}
+
+    asset_hook = getattr(target_rec.extension, "register_dashboard_assets", None)
+    asset_dir_raw: Any = None
+    if callable(asset_hook):
+        try:
+            asset_dir_raw = asset_hook()
+        except Exception:  # noqa: BLE001
+            asset_dir_raw = None
+    else:
+        asset_dir_raw = getattr(target_rec.extension, "dashboard_asset_dir", None)
+    if not asset_dir_raw:
+        return {"ok": False, "status": 404, "error": "plugin_asset_dir_missing"}
+    try:
+        base_dir = Path(str(asset_dir_raw)).expanduser().resolve()
+        if resolved_root is not None and base_dir.is_relative_to(resolved_root):
+            return {"ok": False, "status": 403, "error": "deny_in_repo"}
+        candidate = (base_dir / rel_asset)
+        if candidate.is_symlink():
+            return {"ok": False, "status": 403, "error": "symlink_asset_forbidden"}
+        resolved_asset = candidate.resolve()
+        if not resolved_asset.is_relative_to(base_dir) or not resolved_asset.is_file():
+            return {"ok": False, "status": 404, "error": "asset_not_found"}
+    except OSError:
+        return {"ok": False, "status": 404, "error": "asset_not_found"}
+
+    return {
+        "ok": True,
+        "status": 200,
+        "content_type": content_type,
+        "asset_path": str(resolved_asset),
+        "csp": SANDBOXED_IFRAME_CSP,
+        "sandbox": SANDBOXED_IFRAME_ATTR,
+        "gate_verdict": verdict,
+        "extension": target_rec.name,
+    }
 
 
 def collect_dashboard_routes(
@@ -3696,15 +4069,20 @@ __all__ = [
     "ExtensionBoundaryError",
     "ExtensionError",
     "ExtensionRecord",
+    "LENS_PLUGIN_GATE_VERDICTS",
+    "LENS_STATE_MESSAGE_TYPE",
     "PLUGIN_ENTRY_POINT_GROUPS",
     "RESERVED_CLI_COMMANDS",
     "RESERVED_DASHBOARD_TAB_IDS",
+    "SANDBOXED_IFRAME_ATTR",
+    "SANDBOXED_IFRAME_CSP",
     "SPI_PLUGIN_GATE_VERDICTS",
     "SUPPORTED_EXTENSION_API_VERSIONS",
     "VALIDATE_VERDICT_EXIT_CODES",
     "VALIDATE_VERDICT_PRECEDENCE",
     "VALID_EXTENSION_HOOKS",
     "VALID_EXTENSION_MCP_TIERS",
+    "VALID_LENS_RENDER_KINDS",
     "VALID_TRUST_STATUSES",
     "clear_extension_cache",
     "clear_registered_extensions",
@@ -3713,6 +4091,8 @@ __all__ = [
     "collect_extension_mcp_tools",
     "discover_extensions",
     "evaluate_extension_trust",
+    "evaluate_lens_plugin_gate",
+    "evaluate_scope_view_plugin_policy",
     "evaluate_spi_plugin_gate",
     "evaluate_spi_plugin_monotonic_gate",
     "extension_health",
@@ -3723,9 +4103,12 @@ __all__ = [
     "invoke_recall_shard_hooks",
     "invoke_storage_backend_hooks",
     "invoke_validate_provider_hooks",
+    "is_strict_iframe_csp",
+    "is_strict_sandbox_attr",
     "list_loaded_extensions",
     "register_extension",
     "registry_generation",
+    "resolve_dashboard_plugin_asset",
     "run_governance_check_hooks",
     "run_intake_route_hooks",
     "run_privacy_gate_hooks",
