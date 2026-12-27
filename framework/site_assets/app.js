@@ -636,6 +636,15 @@
     followonsAddOpen: false,
     followonAnswerDrafts: {},
     followonAddDraft: { kind: "explicit", severity: "P2", title: "", summary: "", recommendation: "", options: "" },
+    actionApprovalsData: null,
+    actionApprovalsLoading: false,
+    actionApprovalsError: "",
+    actionApprovalsErrorCode: "",
+    actionApprovalsRepo: null,
+    actionApprovalsFilter: "all",
+    actionApprovalsActingId: "",
+    actionApprovalsNoteDrafts: {},
+    actionApprovalOneTimeToken: null,
     desktopAlertsEnabled: (() => {
       try {
         return localStorage.getItem("eos-desktop-alerts") === "1";
@@ -6768,6 +6777,12 @@
     state.finopsShareCardMarkdown = "";
     state.doctorNoticeData = null;
     state.doctorNoticeRepo = null;
+    state.actionApprovalsData = null;
+    state.actionApprovalsRepo = null;
+    state.actionApprovalsError = "";
+    state.actionApprovalsErrorCode = "";
+    state.actionApprovalsNoteDrafts = {};
+    state.actionApprovalOneTimeToken = null;
     state.doctorNoticeLoading = false;
     state.doctorNoticePollAttempts = 0;
     state.doctorNoticeReqToken = (state.doctorNoticeReqToken || 0) + 1;
@@ -7061,9 +7076,14 @@
     const govExtPend = state.governanceData && Array.isArray(state.governanceData.external_skill_proposals)
       ? state.governanceData.external_skill_proposals.filter((p) => p && p.status === "pending").length
       : Number((state.governanceData && state.governanceData.pending_external_skill_proposals) || 0);
+    const actPend = getActionApprovalsPendingCount();
     document.getElementById("count-audit").textContent = String(
-      (c.decisions || 0) + (c.stale_evidence || 0) + (c.awaiting_owner || 0) + (c.owner_inbox_pending || 0) + govExtPend
+      (c.decisions || 0) + (c.stale_evidence || 0) + (c.awaiting_owner || 0) + (c.owner_inbox_pending || 0) + govExtPend + actPend
     );
+    syncActionApprovalsHeader();
+    if (isLivePrivacyApiAvailable() && state.actionApprovalsRepo !== getActiveRepoId() && !state.actionApprovalsLoading && !state.actionApprovalsError) {
+      void fetchActionApprovals(false);
+    }
     const chronCountEl = document.getElementById("count-chronology");
     if (chronCountEl) {
       const chronTotal = typeof c.chronology === "number"
@@ -24592,6 +24612,8 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
           : ""
       }
 
+      <div id="auditActionApprovalsHost"></div>
+
       <div id="auditWakeTriggersHost"></div>
 
       ${
@@ -24862,11 +24884,451 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     if (inMore) inMore.addEventListener("click", () => { state.auditInboxLimit = (state.auditInboxLimit || 25) + 25; renderAudit(); });
     const inAll = document.getElementById("auditInboxAllBtn");
     if (inAll) inAll.addEventListener("click", () => { state.auditInboxLimit = inbox.length; renderAudit(); });
+    const auditApprovalsHost = document.getElementById("auditActionApprovalsHost");
+    if (auditApprovalsHost) {
+      mountActionApprovalsPanel(auditApprovalsHost);
+    }
     const auditWakeHost = document.getElementById("auditWakeTriggersHost");
     if (auditWakeHost) {
       mountWakeTriggersSection(auditWakeHost, { compact: false });
     }
     applyCollapsiblePanes(el);
+  }
+
+  // --- Pending Action Approvals Panel (zero HTML sinks, 14-locale RTL-safe) ---
+  function getActionApprovalsEndpoint(suffix) {
+    if (!suffix && RUNTIME && typeof RUNTIME.action_approvals_api === "string" && RUNTIME.action_approvals_api) {
+      return RUNTIME.action_approvals_api;
+    }
+    const base = RUNTIME && typeof RUNTIME.action_approvals_api === "string" && RUNTIME.action_approvals_api
+      ? RUNTIME.action_approvals_api.replace(/\/+$/, "")
+      : `${getPrivacyApiPrefix()}/action-approvals`;
+    return suffix ? `${base}${suffix}` : base;
+  }
+
+  function getActionApprovalsPendingCount() {
+    const data = state.actionApprovalsData;
+    if (!data || typeof data !== "object") return 0;
+    if (typeof data.pending_count === "number" && Number.isFinite(data.pending_count)) {
+      return Math.max(0, data.pending_count);
+    }
+    const reqs = Array.isArray(data.requests) ? data.requests : [];
+    return reqs.filter((it) => it && it.status === "pending" && !it.is_expired).length;
+  }
+
+  function canMutateActionApprovals() {
+    const data = state.actionApprovalsData;
+    return Boolean(
+      isLivePrivacyApiAvailable() &&
+      RUNTIME &&
+      RUNTIME.writable &&
+      !RUNTIME.untrusted_forced_readonly &&
+      data &&
+      data.writable
+    );
+  }
+
+  function syncActionApprovalsHeader() {
+    if (!_HAS_DOCUMENT) return;
+    const pending = getActionApprovalsPendingCount();
+    const topBtn = document.getElementById("pendingApprovalsBtn");
+    const badge = document.getElementById("pendingApprovalsBadge");
+    if (badge) badge.textContent = String(pending);
+    if (topBtn) {
+      topBtn.hidden = !isLivePrivacyApiAvailable() || pending <= 0;
+    }
+    const c = (SNAP && SNAP.counts) || {};
+    const govExtPend = state.governanceData && Array.isArray(state.governanceData.external_skill_proposals)
+      ? state.governanceData.external_skill_proposals.filter((p) => p && p.status === "pending").length
+      : Number((state.governanceData && state.governanceData.pending_external_skill_proposals) || 0);
+    const auditCountEl = document.getElementById("count-audit");
+    if (auditCountEl) {
+      auditCountEl.textContent = String(
+        (c.decisions || 0) + (c.stale_evidence || 0) + (c.awaiting_owner || 0) + (c.owner_inbox_pending || 0) + govExtPend + pending
+      );
+    }
+  }
+
+  function _actionApprovalEffectLabel(eff) {
+    const norm = String(eff || "").trim().toLowerCase();
+    if (norm === "destructive") return t("action_approvals.effect_destructive");
+    if (norm === "read") return t("action_approvals.effect_read");
+    return t("action_approvals.effect_write");
+  }
+
+  function _actionApprovalStatusLabel(item) {
+    const st = String((item && item.status) || "").trim().toLowerCase();
+    if (item && item.is_expired && (st === "pending" || st === "approved")) {
+      return t("action_approvals.status_expired");
+    }
+    if (st === "approved") return t("action_approvals.status_approved");
+    if (st === "consumed") return t("action_approvals.status_consumed");
+    if (st === "denied") return t("action_approvals.status_denied");
+    return t("action_approvals.status_pending");
+  }
+
+  async function fetchActionApprovals(forceRefresh) {
+    if (!isLivePrivacyApiAvailable()) return null;
+    const activeRepo = getActiveRepoId();
+    if (state.actionApprovalsLoading) return state.actionApprovalsData;
+    if (!forceRefresh && state.actionApprovalsRepo === activeRepo && state.actionApprovalsData) {
+      return state.actionApprovalsData;
+    }
+    state.actionApprovalsLoading = true;
+    state.actionApprovalsError = "";
+    state.actionApprovalsErrorCode = "";
+    try {
+      const url = `${getActionApprovalsEndpoint("")}?all=1`;
+      const res = await fetch(url, { cache: "no-store" });
+      let data = {};
+      try { data = await res.json(); } catch (_e) { data = {}; }
+      checkResponseBootAndCsrf(res, data);
+      state.actionApprovalsRepo = activeRepo;
+      if (res.status === 403) {
+        state.actionApprovalsData = null;
+        state.actionApprovalsErrorCode = "privacy_denied";
+        state.actionApprovalsError = t("action_approvals.privacy_denied");
+      } else if (res.status === 503) {
+        state.actionApprovalsData = null;
+        state.actionApprovalsErrorCode = "unavailable";
+        state.actionApprovalsError = t("action_approvals.unavailable");
+      } else if (!res.ok || !data || data.ok === false) {
+        state.actionApprovalsData = null;
+        state.actionApprovalsErrorCode = "fetch_error";
+        state.actionApprovalsError = (data && data.message) ? String(data.message) : t("action_approvals.error_fetch");
+      } else {
+        state.actionApprovalsData = data;
+      }
+    } catch (_err) {
+      state.actionApprovalsRepo = activeRepo;
+      state.actionApprovalsErrorCode = "fetch_error";
+      state.actionApprovalsError = t("action_approvals.error_fetch");
+    } finally {
+      state.actionApprovalsLoading = false;
+      syncActionApprovalsHeader();
+      if (_HAS_DOCUMENT && state.tab === "audit") {
+        const host = document.getElementById("auditActionApprovalsHost");
+        if (host) mountActionApprovalsPanel(host);
+      }
+    }
+    return state.actionApprovalsData;
+  }
+
+  async function submitActionApprovalDecision(decision, requestId) {
+    const cleanId = String(requestId || "").trim();
+    if (!cleanId || !canMutateActionApprovals() || state.actionApprovalsActingId) return;
+    const isApprove = decision === "approve";
+    const endpoint = getActionApprovalsEndpoint(isApprove ? "/approve" : "/deny");
+    const noteText = String((state.actionApprovalsNoteDrafts && state.actionApprovalsNoteDrafts[cleanId]) || "").trim();
+    const payload = isApprove
+      ? { request_id: cleanId, ...(noteText ? { note: noteText } : {}) }
+      : { request_id: cleanId, ...(noteText ? { reason: noteText } : {}) };
+    state.actionApprovalsActingId = cleanId;
+    const hostNow = _HAS_DOCUMENT ? document.getElementById("auditActionApprovalsHost") : null;
+    if (hostNow) mountActionApprovalsPanel(hostNow);
+    try {
+      const { res, data } = await apiPostJson(endpoint, payload, { silentSync: true });
+      if (!res.ok || !data || data.ok === false) {
+        showToast((data && data.message) || t("action_approvals.request_failed"), "error");
+        return;
+      }
+      if (state.actionApprovalsNoteDrafts) delete state.actionApprovalsNoteDrafts[cleanId];
+      if (isApprove && data.approval_token) {
+        // Ephemeral in-memory only — NEVER persist one-time token in localStorage/sessionStorage.
+        state.actionApprovalOneTimeToken = {
+          request_id: cleanId,
+          token: String(data.approval_token),
+          expires_at: String(data.expires_at || ""),
+          tool: String(data.tool || ""),
+        };
+        showToast(t("action_approvals.approved_toast"), "ok");
+      } else {
+        if (state.actionApprovalOneTimeToken && state.actionApprovalOneTimeToken.request_id === cleanId) {
+          state.actionApprovalOneTimeToken = null;
+        }
+        showToast(t("action_approvals.denied_toast"), "info");
+      }
+      await fetchActionApprovals(true);
+    } catch (_err) {
+      showToast(t("action_approvals.request_failed"), "error");
+    } finally {
+      state.actionApprovalsActingId = "";
+      if (_HAS_DOCUMENT) {
+        const hostAfter = document.getElementById("auditActionApprovalsHost");
+        if (hostAfter) mountActionApprovalsPanel(hostAfter);
+      }
+    }
+  }
+
+  function mountActionApprovalsPanel(host) {
+    if (!host || !_HAS_DOCUMENT) return;
+    while (host.firstChild) host.removeChild(host.firstChild);
+    if (!isLivePrivacyApiAvailable()) return;
+
+    const activeRepo = getActiveRepoId();
+    if (state.actionApprovalsRepo !== activeRepo && !state.actionApprovalsLoading && !state.actionApprovalsError) {
+      void fetchActionApprovals(false);
+    }
+
+    const panel = makePrivacyEl("div", "panel action-approvals-panel");
+    panel.id = "actionApprovalsPanel";
+    panel.setAttribute("data-collapse-key", "audit:action_approvals");
+
+    const data = state.actionApprovalsData;
+    const allReqs = (data && Array.isArray(data.requests)) ? data.requests : [];
+    const pendingCount = getActionApprovalsPendingCount();
+    const canMutate = canMutateActionApprovals();
+
+    const head = makePrivacyEl("div", "action-approvals-head");
+    const heading = makePrivacyEl("h2", "section-heading", t("action_approvals.heading"));
+    head.appendChild(heading);
+
+    if (pendingCount > 0) {
+      const pendPill = makePrivacyEl("span", "pill pill-held", t("action_approvals.pending_badge", { count: pendingCount }));
+      pendPill.id = "actionApprovalsPendingPill";
+      head.appendChild(pendPill);
+    }
+
+    const controls = makePrivacyEl("div", "action-approvals-controls");
+    const seg = makePrivacyEl("div", "segmented");
+    seg.setAttribute("role", "group");
+    const pendBtn = makePrivacyEl("button", "", t("action_approvals.filter_pending", { count: pendingCount }));
+    pendBtn.type = "button";
+    pendBtn.setAttribute("aria-pressed", String(state.actionApprovalsFilter === "pending"));
+    pendBtn.addEventListener("click", () => {
+      state.actionApprovalsFilter = "pending";
+      mountActionApprovalsPanel(host);
+    });
+    const allBtn = makePrivacyEl("button", "", t("action_approvals.filter_all", { count: allReqs.length }));
+    allBtn.type = "button";
+    allBtn.setAttribute("aria-pressed", String(state.actionApprovalsFilter !== "pending"));
+    allBtn.addEventListener("click", () => {
+      state.actionApprovalsFilter = "all";
+      mountActionApprovalsPanel(host);
+    });
+    seg.appendChild(pendBtn);
+    seg.appendChild(allBtn);
+    controls.appendChild(seg);
+
+    const refreshBtn = makePrivacyEl("button", "btn btn-sm", t("action_approvals.refresh_btn"));
+    refreshBtn.type = "button";
+    refreshBtn.id = "actionApprovalsRefreshBtn";
+    refreshBtn.disabled = Boolean(state.actionApprovalsLoading);
+    refreshBtn.addEventListener("click", () => { void fetchActionApprovals(true); });
+    controls.appendChild(refreshBtn);
+
+    head.appendChild(controls);
+    panel.appendChild(head);
+    panel.appendChild(makePrivacyEl("p", "action-approvals-subtitle", t("action_approvals.subtitle")));
+
+    if (state.actionApprovalOneTimeToken && state.actionApprovalOneTimeToken.token) {
+      const tok = state.actionApprovalOneTimeToken;
+      const banner = makePrivacyEl("div", "action-approval-token-banner");
+      banner.id = "actionApprovalTokenBanner";
+      banner.setAttribute("role", "status");
+
+      const tokHead = makePrivacyEl("div", "action-approval-token-head");
+      tokHead.appendChild(makePrivacyEl("strong", "", t("action_approvals.token_heading")));
+      if (tok.request_id) {
+        const idPill = makePrivacyEl("span", "pill pill-mono action-approval-mono", tok.request_id);
+        tokHead.appendChild(idPill);
+      }
+      if (tok.tool) {
+        const toolPill = makePrivacyEl("span", "pill pill-mono action-approval-mono", tok.tool);
+        tokHead.appendChild(toolPill);
+      }
+      banner.appendChild(tokHead);
+      banner.appendChild(makePrivacyEl("p", "action-approval-token-notice", t("action_approvals.token_notice")));
+
+      const tokRow = makePrivacyEl("div", "action-approval-token-row");
+      const codeEl = makePrivacyEl("code", "action-approval-token-code", tok.token);
+      codeEl.id = "actionApprovalOneTimeTokenValue";
+      tokRow.appendChild(codeEl);
+
+      const copyBtn = makePrivacyEl("button", "btn btn-sm btn-primary", t("action_approvals.copy_btn"));
+      copyBtn.type = "button";
+      copyBtn.id = "actionApprovalCopyTokenBtn";
+      copyBtn.addEventListener("click", async () => {
+        try {
+          if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+            await navigator.clipboard.writeText(tok.token);
+            showToast(t("action_approvals.copied_toast"), "ok");
+          } else {
+            showToast(t("action_approvals.copy_failed_toast"), "warn");
+          }
+        } catch (_e) {
+          showToast(t("action_approvals.copy_failed_toast"), "warn");
+        }
+      });
+      tokRow.appendChild(copyBtn);
+
+      const dismissBtn = makePrivacyEl("button", "btn btn-sm btn-quiet", t("action_approvals.dismiss_btn"));
+      dismissBtn.type = "button";
+      dismissBtn.id = "actionApprovalDismissTokenBtn";
+      dismissBtn.addEventListener("click", () => {
+        state.actionApprovalOneTimeToken = null;
+        mountActionApprovalsPanel(host);
+      });
+      tokRow.appendChild(dismissBtn);
+      banner.appendChild(tokRow);
+      panel.appendChild(banner);
+    }
+
+    if (state.actionApprovalsLoading && !data) {
+      panel.appendChild(makePrivacyEl("div", "empty-state", t("action_approvals.loading")));
+      host.appendChild(panel);
+      return;
+    }
+
+    if (state.actionApprovalsError) {
+      const errBox = makePrivacyEl("div", "empty-state", state.actionApprovalsError);
+      errBox.style.color = "var(--danger)";
+      panel.appendChild(errBox);
+      host.appendChild(panel);
+      return;
+    }
+
+    const filtered = state.actionApprovalsFilter === "pending"
+      ? allReqs.filter((it) => it && it.status === "pending" && !it.is_expired)
+      : allReqs;
+
+    if (!filtered.length) {
+      const emptyKey = (data && data.policy_exists === false && allReqs.length === 0)
+        ? t("action_approvals.empty_no_policy")
+        : (state.actionApprovalsFilter === "pending"
+          ? t("action_approvals.empty_pending")
+          : t("action_approvals.empty_all"));
+      panel.appendChild(makePrivacyEl("div", "empty-state", emptyKey));
+      host.appendChild(panel);
+      return;
+    }
+
+    const listEl = makePrivacyEl("div", "action-approval-list");
+    for (const item of filtered) {
+      if (!item || typeof item !== "object") continue;
+      const reqId = String(item.request_id || "");
+      const st = String(item.status || "").toLowerCase();
+      const isPendingActive = st === "pending" && !item.is_expired;
+      const eff = String(item.effect_class || "write").toLowerCase();
+
+      const card = makePrivacyEl(
+        "div",
+        `action-approval-card is-${eff === "destructive" ? "destructive" : isPendingActive ? "pending" : st}`
+      );
+      card.setAttribute("data-approval-id", reqId);
+
+      const cardHead = makePrivacyEl("div", "action-approval-card-head");
+      cardHead.appendChild(makePrivacyEl("span", "pill pill-mono action-approval-mono", String(item.tool || "")));
+      const effClass = eff === "destructive"
+        ? "pill action-approval-effect-destructive"
+        : eff === "read"
+          ? "pill action-approval-effect-read"
+          : "pill action-approval-effect-write";
+      cardHead.appendChild(makePrivacyEl("span", effClass, _actionApprovalEffectLabel(eff)));
+
+      const statusClass = isPendingActive
+        ? "pill pill-held"
+        : (st === "denied" || item.is_expired)
+          ? "pill pill-danger"
+          : "pill pill-ready";
+      cardHead.appendChild(makePrivacyEl("span", statusClass, _actionApprovalStatusLabel(item)));
+      cardHead.appendChild(makePrivacyEl("span", "pill pill-mono action-approval-mono", reqId));
+      card.appendChild(cardHead);
+
+      const meta = makePrivacyEl("div", "action-approval-meta");
+      const addMeta = (label, value, isMono) => {
+        if (!value) return;
+        const wrap = makePrivacyEl("span", "");
+        wrap.appendChild(makePrivacyEl("strong", "", `${label}: `));
+        wrap.appendChild(makePrivacyEl("span", isMono ? "action-approval-mono" : "", String(value)));
+        meta.appendChild(wrap);
+      };
+      addMeta(t("action_approvals.meta_actor"), item.actor, true);
+      addMeta(t("action_approvals.meta_profile"), item.profile, true);
+      addMeta(t("action_approvals.meta_resource"), item.target_resource, true);
+      addMeta(t("action_approvals.meta_scope"), item.scope_id, true);
+      if (Array.isArray(item.rule_ids) && item.rule_ids.length) {
+        addMeta(t("action_approvals.meta_rules"), item.rule_ids.join(", "), true);
+      }
+      const fullSha = String(item.args_sha256 || "");
+      if (fullSha) {
+        const shaWrap = makePrivacyEl("span", "");
+        shaWrap.title = fullSha;
+        shaWrap.appendChild(makePrivacyEl("strong", "", `${t("action_approvals.args_sha_label")}: `));
+        shaWrap.appendChild(makePrivacyEl("span", "action-approval-mono", fullSha.slice(0, 16)));
+        meta.appendChild(shaWrap);
+      }
+      if (item.ttl_seconds) {
+        meta.appendChild(makePrivacyEl("span", "", t("action_approvals.ttl_seconds", { seconds: String(item.ttl_seconds) })));
+      }
+      const expStr = String(item.expires_at || item.request_expires_at || "");
+      if (expStr) {
+        addMeta(t("action_approvals.expires_label"), expStr, true);
+      }
+      if (item.approver) {
+        meta.appendChild(makePrivacyEl("span", "", t("action_approvals.approver_label", { approver: String(item.approver) })));
+      }
+      if (item.denied_by) {
+        meta.appendChild(makePrivacyEl("span", "", t("action_approvals.denied_by_label", { actor: String(item.denied_by) })));
+      }
+      card.appendChild(meta);
+
+      if (item.reason) {
+        card.appendChild(makePrivacyEl("div", "action-approval-reason", String(item.reason)));
+      }
+
+      if (item.args_preview !== undefined && item.args_preview !== null) {
+        card.appendChild(makePrivacyEl("div", "action-approval-preview-label", t("action_approvals.args_preview_label")));
+        const pre = makePrivacyEl("pre", "action-approval-preview", JSON.stringify(item.args_preview, null, 2));
+        pre.setAttribute("dir", "ltr");
+        card.appendChild(pre);
+      }
+
+      if (isPendingActive) {
+        if (canMutate) {
+          const actions = makePrivacyEl("div", "action-approval-actions");
+          const isActing = state.actionApprovalsActingId === reqId;
+          const noteInput = makePrivacyEl("input", "action-approval-note-input");
+          noteInput.type = "text";
+          noteInput.placeholder = t("action_approvals.note_placeholder");
+          noteInput.value = String((state.actionApprovalsNoteDrafts && state.actionApprovalsNoteDrafts[reqId]) || "");
+          noteInput.disabled = isActing;
+          noteInput.addEventListener("input", () => {
+            if (!state.actionApprovalsNoteDrafts) state.actionApprovalsNoteDrafts = {};
+            state.actionApprovalsNoteDrafts[reqId] = noteInput.value;
+          });
+          actions.appendChild(noteInput);
+
+          const approveBtn = makePrivacyEl("button", "btn btn-sm btn-primary", isActing ? t("action_approvals.approving") : t("action_approvals.approve_btn"));
+          approveBtn.type = "button";
+          approveBtn.disabled = isActing;
+          approveBtn.setAttribute("data-approve-action", reqId);
+          approveBtn.addEventListener("click", () => { void submitActionApprovalDecision("approve", reqId); });
+          actions.appendChild(approveBtn);
+
+          const denyBtn = makePrivacyEl("button", "btn btn-sm", isActing ? t("action_approvals.denying") : t("action_approvals.deny_btn"));
+          denyBtn.type = "button";
+          denyBtn.disabled = isActing;
+          denyBtn.setAttribute("data-deny-action", reqId);
+          denyBtn.addEventListener("click", () => { void submitActionApprovalDecision("deny", reqId); });
+          actions.appendChild(denyBtn);
+
+          card.appendChild(actions);
+        } else {
+          const cliWrap = makePrivacyEl("div", "action-approval-cli-hint");
+          cliWrap.appendChild(makePrivacyEl("span", "", t("action_approvals.cli_hint")));
+          const cmdCode = makePrivacyEl("code", "action-approval-mono", `cns approve-action ${reqId}`);
+          cmdCode.setAttribute("dir", "ltr");
+          cliWrap.appendChild(cmdCode);
+          card.appendChild(cliWrap);
+        }
+      }
+
+      listEl.appendChild(card);
+    }
+
+    panel.appendChild(listEl);
+    host.appendChild(panel);
   }
 
   // --- Tab 7: Unified Chronology Timeline & Perf-3 ---
@@ -32059,6 +32521,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
           state.ambientStatusRepo = null;
           state.chainsStatusRepo = null;
           state.followonsRepo = null;
+          state.actionApprovalsRepo = null;
         }
         SNAP = next;
         state.progressiveTier = "full";
@@ -32425,6 +32888,20 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     document.getElementById("quickAddBtn").addEventListener("click", () => openQuickAddModal());
     const alertsToggleBtn = document.getElementById("alertsToggleBtn");
     if (alertsToggleBtn) alertsToggleBtn.addEventListener("click", () => toggleDesktopAlerts());
+    const pendingApprovalsBtn = document.getElementById("pendingApprovalsBtn");
+    if (pendingApprovalsBtn) {
+      pendingApprovalsBtn.addEventListener("click", () => {
+        state.auditSubView = "audit";
+        setTab("audit", true);
+        void fetchActionApprovals(true);
+        requestAnimationFrame(() => {
+          const panel = document.getElementById("auditActionApprovalsHost");
+          if (panel && typeof panel.scrollIntoView === "function") {
+            panel.scrollIntoView({ behavior: "smooth", block: "start" });
+          }
+        });
+      });
+    }
     const settingsBtn = document.getElementById("settingsBtn");
     if (settingsBtn) settingsBtn.addEventListener("click", () => openSettingsModal());
     const chatSettingsBtn = document.getElementById("chatSettingsBtn");

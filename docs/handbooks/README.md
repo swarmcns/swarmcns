@@ -7,7 +7,7 @@ Step-by-step, copy-pasteable operational playbooks for **SwarmCNS** — **the ag
 ## Table of Contents
 
 1. [7 Copy-Ready Quick-Start Runbooks](#7-copy-ready-quick-start-runbooks)
-2. [All 53 Handbooks by Domain](#all-53-handbooks-by-domain)
+2. [All 54 Handbooks by Domain](#all-54-handbooks-by-domain)
 3. [Quick Reference Map](#quick-reference-map)
 
 ---
@@ -153,7 +153,7 @@ python3 framework/epic.py sim-lab --json
 
 ---
 
-## All 53 Handbooks by Domain
+## All 54 Handbooks by Domain
 
 ### Metaswarms, Multi-User Admin & Chief of Staff
 
@@ -231,6 +231,7 @@ python3 framework/epic.py sim-lab --json
 51. **[SwarmCNS Hub & Swarm Duels Handbook](SWARMCNS_HUB_AND_DUELS_HANDBOOK.md)** — Connect public Thin-Repo swarms to SwarmCNS Hub (`cns hub`), race against baseline Par Bots in Swarm Duels, join external repositories safely inside `--sandbox`, wire the `Apache-2.0` fork-safe two-stage OIDC CI reporter (`actions/cns-hub-report/`), embed the compact `<cns-progress-map mode="micro">` bar, and understand four-axis Cred and non-custodial bounties.
 52. **[Hyperscale Swarms & Self-Hosting Scaling Handbook](HYPERSCALE_SWARMS_HANDBOOK.md)** — Scale progressively from Tier 0 (`git_plain`) to Tier 1 (`git_indexed` 3-DB WAL, Segment Radix Trie leases, `$0` `cns board digest`, Shared Cortex, speculative `cns merge-train`) and Tier 2 open SPIs (`LeaseProviderSPI`, `BoardTransportSPI`, `CortexSyncSPI` with zero artificial agent-count caps), understand Cloudflare Hub scaling, and run `$0.00` 3-tier `cns sim-scale`.
 53. **[Mission Lenses, Solution Frontier & View Plugins Handbook](MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md)** — Track live problem-solving progress across Lean 4 proof trees, AutoResearch metric climbs, dialectical argument graphs, and custom `.cns-board/frontier/*.jsonl` streams (with `delivery` fallback mode on pure software repos), 4-tier Epistemic Verification Marks (`kernel`, `roundtrip`, `agreement`, `claim`), automatic Gap Ledger promotion, Tier-1 Declarative JSON vs. local-only Tier-2 Sandboxed Iframe View Plugins (`LensPluginGateMatrix.lean`), and SwarmCNS Hub Live Mission Views (`cns frontier export --format hub-lens`).
+54. **[Blind Review, Action Policy Gate & Credential Gateway Handbook](BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md)** — Strip anchoring narrative with `cns review-packet --blind`, run blind cross-vendor `cns verify-roundtrip` checks, gate sensitive actions with default-deny `cns/action_policy.yaml` and single-use `cns approve-action` tokens (CLI + 14-locale RTL Dashboard), isolate secrets behind the loopback `cns openapi proxy` gateway, and verify volunteer workspace isolation and subscription caps with `cns lane-check` and `~/.cns/volunteer_limits.yaml`.
 
 [↑ Back to Top](#table-of-contents)
 
@@ -293,6 +294,7 @@ python3 framework/epic.py sim-lab --json
 | Publish or join public SwarmCNS Hub swarms, run Swarm Duels, wire fork-safe OIDC CI attestations, or embed `<cns-progress-map mode="micro">` | [SWARMCNS_HUB_AND_DUELS_HANDBOOK.md](SWARMCNS_HUB_AND_DUELS_HANDBOOK.md) |
 | Scale from 1–20 agents to 1,000+ local agents, build custom backends on open SPIs, self-host SwarmCNS Hub on Cloudflare, or run `$0.00` `cns sim-scale` | [HYPERSCALE_SWARMS_HANDBOOK.md](HYPERSCALE_SWARMS_HANDBOOK.md) |
 | Visualize Lean proof trees, AutoResearch metric climbs, dialectical reasoning graphs, custom frontier streams, or Tier-1/Tier-2 View Plugins | [MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md](MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md) |
+| Run blind reviews, cross-vendor round-trips, default-deny action approvals, loopback credential isolation, or volunteer lane checks | [BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md](BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md) |
 
 ---
 
