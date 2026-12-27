@@ -218,12 +218,33 @@ button, input, select {
   padding-bottom: 10px;
 }
 
+.brand-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
 .brand {
   display: flex;
   align-items: center;
   gap: 12px;
   min-width: 0;
+  flex: 1 1 auto;
   flex-wrap: wrap;
+}
+
+.brand-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+}
+
+.brand-links .tab-hub-link {
+  margin-bottom: 0;
 }
 
 .brand-lockup {
@@ -556,7 +577,7 @@ button, input, select {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 22px;
+  gap: 12px;
   border-top: 1px solid var(--border);
   padding-top: 6px;
 }
@@ -564,8 +585,8 @@ button, input, select {
 .tabs {
   flex: 1 1 auto;
   min-width: 0;
-  gap: 6px;
-  padding-inline-end: 24px;
+  gap: 3px;
+  padding-inline-end: 8px;
 }
 
 .bidi-iso {
@@ -769,16 +790,16 @@ body.eos-popout .popout-active-banner {
   position: relative;
   border: 0;
   background: transparent;
-  padding: 10px 15px;
+  padding: 9px 11px;
   border-radius: var(--radius-sm) var(--radius-sm) 0 0;
-  font-size: 14px;
+  font-size: 13.5px;
   font-weight: 600;
   color: var(--text-secondary);
   cursor: pointer;
   white-space: nowrap;
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 5px;
   transition: background 0.12s ease, color 0.12s ease;
 }
 
