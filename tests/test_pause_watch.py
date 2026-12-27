@@ -298,6 +298,7 @@ def test_control_v2_pause_human_prompts_and_checkins(tmp_path: Path) -> None:
     prompt = cns_board.post_message(
         repo,
         from_agent="owner",
+        sender_type="human_owner",
         to="@all",
         kind="question",
         message="Did S1-01 touch auth middleware?",
@@ -379,7 +380,13 @@ def test_watch_board_stat_gated_events_and_restart_inheritance(
     # 2. Mid-watch human prompt wakes watch_board with exit 10
     def _post_prompt_soon() -> None:
         time.sleep(0.05)
-        cns_board.post_message(repo, from_agent="owner", kind="question", message="Status on worker 2?")
+        cns_board.post_message(
+            repo,
+            from_agent="owner",
+            sender_type="human_owner",
+            kind="question",
+            message="Status on worker 2?",
+        )
 
     t1 = threading.Thread(target=_post_prompt_soon, daemon=True)
     t1.start()

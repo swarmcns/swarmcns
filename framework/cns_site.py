@@ -16199,15 +16199,16 @@ def create_live_server(
             head_only: bool = False,
             etag: str | None = None,
             vary: tuple[str, ...] | str | None = None,
-            cache_control: str = "no-cache",
+            cache_control: str | None = None,
             precompressed_gzip: bytes | None = None,
         ) -> None:
+            eff_cache_control = cache_control if cache_control is not None else ("no-cache" if etag else "no-store")
             self._send(
                 status,
                 "application/json; charset=utf-8",
                 json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                 head_only=head_only,
-                cache_control=cache_control,
+                cache_control=eff_cache_control,
                 etag=etag,
                 vary=vary,
                 precompressed_gzip=precompressed_gzip,
@@ -20011,7 +20012,7 @@ def create_live_server(
                     return
                 brief_out = dict(brief)
                 brief_out["gate_decision"] = gate_decision
-                self._send_json(200, brief_out, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
+                self._send_json(200, brief_out, head_only=head_only, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
                 return
             if route_path == "/api/cloud/status":
                 req_repo = (qs.get("repo") or [""])[0].strip()
@@ -20019,7 +20020,7 @@ def create_live_server(
                 if req_repo and not repo_scoped:
                     found_ctx = repo_registry.get(req_repo)
                     if found_ctx is None:
-                        self._send_json(404, {"ok": False, "error": "unknown_repo", "repo_id": req_repo}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
+                        self._send_json(404, {"ok": False, "error": "unknown_repo", "repo_id": req_repo}, head_only=head_only, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
                         return
                     target_ctx = found_ctx
                 qs_v = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
@@ -20032,7 +20033,7 @@ def create_live_server(
                     repo_id=target_ctx.repo_id,
                     viewer=req_viewer,
                 )
-                self._send_json(200, payload, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
+                self._send_json(200, payload, head_only=head_only, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
                 return
             if route_path.startswith("/api/ext/"):
                 if self._try_dispatch_extension_route(ctx, "GET", route_path, qs=qs, head_only=head_only):

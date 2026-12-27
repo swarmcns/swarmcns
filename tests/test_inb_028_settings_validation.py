@@ -158,12 +158,24 @@ def test_post_settings_invalid_chat_leaves_repo_config_untouched(
     srv = _make_server(repo)
     try:
         hdrs = {"X-SwarmCNS-CSRF": srv.cns_csrf_token}
-        payload = {
-            "scope": scope,
-            "finops": {"auto_ingest_enabled": True, "auto_ingest_cooldown_minutes": 30},
-            "preflight": {"mode": "light", "block_on": "hard_only"},
-            **bad_chat_fields,
-        }
+        payload: dict[str, Any] = {"scope": scope, **bad_chat_fields}
+        if scope != "global":
+            payload["finops"] = {"auto_ingest_enabled": True, "auto_ingest_cooldown_minutes": 30}
+            payload["preflight"] = {"mode": "light", "block_on": "hard_only"}
+        else:
+            # Mixing global scope with repo-scoped sections must fail closed with scope_mismatch
+            st_mix, data_mix = _dispatch(
+                srv,
+                "POST",
+                "/api/settings",
+                body={
+                    "scope": "global",
+                    "finops": {"auto_ingest_enabled": True, "auto_ingest_cooldown_minutes": 30},
+                    **bad_chat_fields,
+                },
+                headers=hdrs,
+            )
+            assert st_mix == 400 and data_mix["error"] == "scope_mismatch"
         status, data = _dispatch(srv, "POST", "/api/settings", body=payload, headers=hdrs)
         assert status == 400, f"expected 400, got {status}: {data}"
         assert data["error"] == "invalid_settings"

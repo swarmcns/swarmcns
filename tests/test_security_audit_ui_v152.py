@@ -555,11 +555,14 @@ def test_multi_repo_query_param_consistency_and_worktree_resolve(tmp_path: Path,
         assert "Beta Edited" in (ep_b / "_eos" / "work" / "S1-01.md").read_text(encoding="utf-8")
         assert "Beta Edited" not in (ep_a / "_eos" / "work" / "S1-01.md").read_text(encoding="utf-8")
 
-        # GET /api/worktrees masks resolved symlinked private worktree
+        # GET /api/worktrees omits resolved symlinked private worktrees when exclude_private=True (zero cardinality leak)
         st, wt_res = _dispatch(srv, "GET", "/api/worktrees")
         assert st == 200
         linked_wt = [w for w in wt_res["worktrees"] if not w.get("is_primary")]
-        assert linked_wt and linked_wt[0]["path"] == "[private-worktree]"
+        assert linked_wt == []
+        wt_dump = json.dumps(wt_res)
+        assert "wt_priv" not in wt_dump
+        assert "[private-worktree]" not in wt_dump
     finally:
         srv.server_close()
 

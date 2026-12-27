@@ -294,6 +294,10 @@ _STATE_SCHEMA_SQL: tuple[str, ...] = (
         ON card_index(mount_id, status, epic_id)
     """,
     """
+    CREATE INDEX IF NOT EXISTS idx_card_index_mount_scope_updated
+        ON card_index(mount_id, scope_id, updated_at)
+    """,
+    """
     CREATE TABLE IF NOT EXISTS card_edges (
         mount_id TEXT NOT NULL,
         epic_id TEXT NOT NULL,
@@ -318,6 +322,10 @@ _STATE_SCHEMA_SQL: tuple[str, ...] = (
     """
     CREATE INDEX IF NOT EXISTS idx_card_events_lookup
         ON card_events(mount_id, epic_id, card_id, seq)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_card_events_mount_scope_seq
+        ON card_events(mount_id, scope_id, seq)
     """,
 )
 

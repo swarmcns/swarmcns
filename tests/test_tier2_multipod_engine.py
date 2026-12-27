@@ -945,7 +945,7 @@ def test_lease_provider_corrupt_blob_skew_grace_and_server_now_fence(tmp_path: P
         check=True,
     ).stdout.decode().strip()
     commit_oid = subprocess.run(
-        ["git", "commit-tree", tree_oid],
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit-tree", tree_oid],
         cwd=mirror,
         input=b"corrupt\n",
         capture_output=True,
