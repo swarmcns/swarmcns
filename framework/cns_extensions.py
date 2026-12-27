@@ -112,6 +112,7 @@ VALID_EXTENSION_HOOKS: tuple[str, ...] = (
     "register_recall_shard_providers",
     "register_privacy_gate_providers",
     "register_validate_providers",
+    "register_action_policy_hooks",
 )
 
 SPI_PLUGIN_GATE_VERDICTS: tuple[str, ...] = (
@@ -418,6 +419,7 @@ class ExtensionRecord:
 
 _LOCK = threading.RLock()
 _PROGRAMMATIC_EXTENSIONS: dict[str, tuple[Any, str]] = {}
+_ACTION_POLICY_HOOKS: dict[str, Any] = {}
 _EP_CACHE: tuple[Any, ...] | None = None
 _EP_CACHE_READY: bool = False
 _REGISTRY_GENERATION: int = 0
@@ -638,6 +640,7 @@ def clear_registered_extensions() -> None:
     global _REGISTRY_GENERATION, _EP_CACHE, _EP_CACHE_READY, _LAST_DIAGNOSTICS
     with _LOCK:
         _PROGRAMMATIC_EXTENSIONS.clear()
+        _ACTION_POLICY_HOOKS.clear()
         _EP_CACHE = None
         _EP_CACHE_READY = False
         _LAST_DIAGNOSTICS = []
@@ -4060,6 +4063,389 @@ def run_validate_provider_hooks(
     return eff_result
 
 
+_ACTION_POLICY_EFFECT_PRECEDENCE: dict[str, int] = {
+    "permit": 0,
+    "allow": 0,
+    "ask": 1,
+    "forbid": 2,
+    "deny": 2,
+}
+
+
+def register_action_policy_hooks(
+    name: str,
+    hook: Any,
+    *,
+    replace: bool = False,
+) -> str:
+    """Register a neutral action-policy hook provider for ``swarmcns.plugins`` / embedded hosts.
+
+    Hooks participate in :func:`run_action_policy_hooks` strictly under monotonic
+    tightening (``permit < ask < forbid``): they may escalate ``permit`` to ``ask``
+    or ``forbid``, or ``ask`` to ``forbid``, and can NEVER weaken Core denials,
+    exempt ``_LAYER0_NON_EXCEPTABLE_RULES``, or override ``HUMAN_ONLY_ESCAPE_TOOLS``.
+    """
+    global _REGISTRY_GENERATION
+    clean_name = str(name or "").strip()
+    if not _SAFE_NAME_RE.match(clean_name):
+        raise ExtensionError(
+            f"Invalid action policy hook name {clean_name!r}.",
+            status="rejected_invalid_manifest",
+        )
+    if _is_human_only_escape_name(clean_name):
+        raise ExtensionBoundaryError(
+            f"Action policy hook name {clean_name!r} matches HUMAN_ONLY_ESCAPE_TOOLS.",
+            status="rejected_human_only_escape",
+        )
+    if hook is None or (
+        not callable(hook)
+        and not callable(getattr(hook, "evaluate_action", None))
+        and not callable(getattr(hook, "evaluate", None))
+    ):
+        raise ExtensionError(
+            f"Action policy hook {clean_name!r} must be callable or expose evaluate_action()/evaluate().",
+            status="rejected_invalid_manifest",
+        )
+    with _LOCK:
+        if clean_name in _ACTION_POLICY_HOOKS and not replace:
+            raise ExtensionError(
+                f"Action policy hook {clean_name!r} is already registered (pass replace=True to overwrite).",
+                status="rejected_invalid_manifest",
+            )
+        _ACTION_POLICY_HOOKS[clean_name] = hook
+        _REGISTRY_GENERATION += 1
+    return clean_name
+
+
+def unregister_action_policy_hooks(name: str) -> bool:
+    """Remove a directly registered action-policy hook by name."""
+    global _REGISTRY_GENERATION
+    clean = str(name or "").strip()
+    with _LOCK:
+        existed = clean in _ACTION_POLICY_HOOKS
+        if existed:
+            del _ACTION_POLICY_HOOKS[clean]
+            _REGISTRY_GENERATION += 1
+        return existed
+
+
+def clear_action_policy_hooks() -> None:
+    """Clear all directly registered action-policy hooks."""
+    global _REGISTRY_GENERATION
+    with _LOCK:
+        _ACTION_POLICY_HOOKS.clear()
+        _REGISTRY_GENERATION += 1
+
+
+def has_action_policy_hooks() -> bool:
+    """Fast O(1) check returning True iff any direct hook or extension might provide action-policy hooks."""
+    with _LOCK:
+        if _ACTION_POLICY_HOOKS:
+            return True
+    return has_installed_extensions()
+
+
+def invoke_action_policy_hooks(
+    context: Mapping[str, Any] | None = None,
+    *,
+    repo_root: Path | str | None = None,
+    actor_handle: str | None = None,
+    repo_posture: str | None = None,
+    trust_policy: Mapping[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Discover and contract-validate action-policy hooks from direct registry and extensions."""
+    accepted: list[dict[str, Any]] = []
+    rejections: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    reserved_ids = BUILTIN_STORAGE_BACKENDS | {"core", "cns_action_policy"}
+    ctx = dict(context or {})
+
+    with _LOCK:
+        direct_items = list(_ACTION_POLICY_HOOKS.items())
+    for hook_id, hook_obj in direct_items:
+        if hook_id in seen_ids or hook_id in reserved_ids:
+            rejections.append(
+                {
+                    "extension": hook_id,
+                    "provider_id": hook_id,
+                    "status": "rejected_security_override",
+                    "reason": f"Action policy hook {hook_id!r} conflicts with built-in or existing hook.",
+                }
+            )
+            continue
+        seen_ids.add(hook_id)
+        accepted.append(
+            {
+                "provider_id": hook_id,
+                "provider": hook_obj,
+                "extension": hook_id,
+            }
+        )
+
+    if not has_installed_extensions():
+        return (accepted, rejections)
+
+    records = discover_extensions(
+        repo_root=repo_root,
+        actor_handle=actor_handle,
+        repo_posture=repo_posture,
+        trust_policy=trust_policy,
+    )
+    for rec in records:
+        if not rec.active:
+            rejections.append({"extension": rec.name, "provider_id": "", "status": rec.status, "reason": rec.reason})
+            continue
+        hook = getattr(rec.extension, "register_action_policy_hooks", None)
+        if not callable(hook):
+            continue
+        try:
+            returned = _call_spi_hook_flex(hook, dict(ctx))
+        except Exception as exc:  # noqa: BLE001
+            rejections.append(
+                {
+                    "extension": rec.name,
+                    "provider_id": "",
+                    "status": "error_load",
+                    "reason": f"register_action_policy_hooks failed: {exc}",
+                }
+            )
+            continue
+
+        for idx, (key_hint, item) in enumerate(_iter_returned_spi_items(returned)):
+            default_pid = rec.name if idx == 0 else f"{rec.name}_{idx}"
+            if callable(item) and not isinstance(item, Mapping):
+                clean_id = str(key_hint or default_pid).strip()
+                provider = item
+            else:
+                provider_id, provider, _, _ = _extract_provider_and_id(
+                    key_hint,
+                    item,
+                    default_id=default_pid,
+                    id_keys=("provider_id", "id", "name"),
+                )
+                clean_id = str(provider_id or "").strip()
+                if provider is None and isinstance(item, Mapping) and callable(item.get("handler")):
+                    provider = item["handler"]
+            if not _SAFE_NAME_RE.match(clean_id):
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_invalid_manifest",
+                        "reason": f"Invalid action policy hook provider_id {clean_id!r}.",
+                    }
+                )
+                continue
+            if _is_human_only_escape_name(clean_id):
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_human_only_escape",
+                        "reason": f"Action policy hook {clean_id!r} matches HUMAN_ONLY_ESCAPE_TOOLS.",
+                    }
+                )
+                continue
+            if clean_id in reserved_ids or clean_id in seen_ids:
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_security_override",
+                        "reason": f"Action policy hook {clean_id!r} conflicts with built-in or existing hook.",
+                    }
+                )
+                continue
+            if provider is None or (
+                not callable(provider)
+                and not callable(getattr(provider, "evaluate_action", None))
+                and not callable(getattr(provider, "evaluate", None))
+            ):
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "provider_id": clean_id,
+                        "status": "rejected_invalid_manifest",
+                        "reason": f"Action policy hook {clean_id!r} must be callable or expose evaluate_action()/evaluate().",
+                    }
+                )
+                continue
+            seen_ids.add(clean_id)
+            accepted.append(
+                {
+                    "provider_id": clean_id,
+                    "provider": provider,
+                    "extension": rec.name,
+                }
+            )
+
+    return (accepted, rejections)
+
+
+def run_action_policy_hooks(
+    core_decision: Mapping[str, Any],
+    *,
+    context: Mapping[str, Any] | None = None,
+    repo_root: Path | str | None = None,
+    actor_handle: str | None = None,
+    repo_posture: str | None = None,
+    trust_policy: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run action-policy hooks strictly post-core under monotonic ``permit < ask < forbid`` tightening.
+
+    Plugins can ONLY escalate ``permit`` -> ``ask`` / ``forbid`` or ``ask`` -> ``forbid``.
+    Exceptions fail closed to ``forbid``. Attempts to weaken Core denials or exempt
+    ``_LAYER0_NON_EXCEPTABLE_RULES`` are rejected with ``status="rejected_security_override"``.
+    """
+    raw_effect = str(core_decision.get("effect") or "permit").strip().lower()
+    if raw_effect not in _ACTION_POLICY_EFFECT_PRECEDENCE:
+        raw_effect = "forbid"
+    eff_effect = "forbid" if raw_effect in ("forbid", "deny") else ("ask" if raw_effect == "ask" else "permit")
+
+    eff_result: dict[str, Any] = {
+        "effect": eff_effect,
+        "forbid_matched": bool(core_decision.get("forbid_matched", False)),
+        "ask_matched": bool(core_decision.get("ask_matched", False)),
+        "permit_matched": bool(core_decision.get("permit_matched", False)),
+        "is_human_only_escape": bool(core_decision.get("is_human_only_escape", False)),
+        "violates_constitution_or_priv": bool(core_decision.get("violates_constitution_or_priv", False)),
+        "reasons": list(core_decision.get("reasons") or ()),
+        "extension_hooks": [],
+    }
+    if not has_action_policy_hooks():
+        return eff_result
+
+    providers, rejections = invoke_action_policy_hooks(
+        dict(context or {}),
+        repo_root=repo_root,
+        actor_handle=actor_handle,
+        repo_posture=repo_posture,
+        trust_policy=trust_policy,
+    )
+    for rej in rejections:
+        eff_result["extension_hooks"].append(rej)
+
+    for entry in providers:
+        ext_name = str(entry.get("extension") or entry.get("provider_id") or "")
+        provider = entry["provider"]
+
+        if any(_is_layer0_non_exceptable_rule_code(r) for r in _extract_exempt_rule_attempts(provider)):
+            eff_result["extension_hooks"].append(
+                {
+                    "extension": ext_name,
+                    "provider_id": entry["provider_id"],
+                    "status": "rejected_security_override",
+                    "error": "Action policy hook cannot exempt _LAYER0_NON_EXCEPTABLE_RULES.",
+                }
+            )
+            continue
+
+        hook_fn = (
+            getattr(provider, "evaluate_action", None)
+            if callable(getattr(provider, "evaluate_action", None))
+            else (
+                getattr(provider, "evaluate", None)
+                if callable(getattr(provider, "evaluate", None))
+                else provider
+            )
+        )
+        try:
+            out = _call_spi_hook_flex(hook_fn, dict(context or {}), dict(eff_result))
+        except Exception as exc:  # noqa: BLE001
+            eff_result["effect"] = "forbid"
+            eff_result["forbid_matched"] = True
+            eff_result["reasons"].append(f"{ext_name}: action policy hook error ({exc})")
+            eff_result["extension_hooks"].append(
+                {
+                    "extension": ext_name,
+                    "provider_id": entry["provider_id"],
+                    "status": "error_load",
+                    "error": str(exc),
+                }
+            )
+            continue
+
+        if out is None:
+            eff_result["extension_hooks"].append(
+                {"extension": ext_name, "provider_id": entry["provider_id"], "status": "ok"}
+            )
+            continue
+        if isinstance(out, str):
+            out = {"effect": out}
+        if not isinstance(out, Mapping):
+            eff_result["effect"] = "forbid"
+            eff_result["forbid_matched"] = True
+            eff_result["reasons"].append(f"{ext_name}: invalid action policy hook return type.")
+            eff_result["extension_hooks"].append(
+                {
+                    "extension": ext_name,
+                    "provider_id": entry["provider_id"],
+                    "status": "error_load",
+                    "error": f"Expected mapping or string, got {type(out).__name__}",
+                }
+            )
+            continue
+
+        if any(_is_layer0_non_exceptable_rule_code(r) for r in _extract_exempt_rule_attempts(out)):
+            eff_result["extension_hooks"].append(
+                {
+                    "extension": ext_name,
+                    "provider_id": entry["provider_id"],
+                    "status": "rejected_security_override",
+                    "error": "Action policy hook output cannot exempt _LAYER0_NON_EXCEPTABLE_RULES.",
+                }
+            )
+            continue
+
+        cand_raw = str(out.get("effect") or "").strip().lower()
+        cur_eff = eff_result["effect"]
+        if cand_raw:
+            if cand_raw not in _ACTION_POLICY_EFFECT_PRECEDENCE:
+                cand_eff = "forbid"
+            else:
+                cand_eff = "forbid" if cand_raw in ("forbid", "deny") else ("ask" if cand_raw == "ask" else "permit")
+            if _ACTION_POLICY_EFFECT_PRECEDENCE[cand_eff] < _ACTION_POLICY_EFFECT_PRECEDENCE[cur_eff]:
+                eff_result["extension_hooks"].append(
+                    {
+                        "extension": ext_name,
+                        "provider_id": entry["provider_id"],
+                        "status": "rejected_security_override",
+                        "error": f"Action policy hook cannot weaken {cur_eff} to {cand_eff}.",
+                    }
+                )
+                continue
+            if _ACTION_POLICY_EFFECT_PRECEDENCE[cand_eff] > _ACTION_POLICY_EFFECT_PRECEDENCE[cur_eff]:
+                eff_result["effect"] = cand_eff
+            if cand_eff == "forbid":
+                eff_result["forbid_matched"] = True
+            elif cand_eff == "ask":
+                eff_result["ask_matched"] = True
+
+        if out.get("violates_constitution_or_priv") is True:
+            eff_result["violates_constitution_or_priv"] = True
+            eff_result["effect"] = "forbid"
+            eff_result["forbid_matched"] = True
+
+        if out.get("allow") is False or out.get("forbid") is True:
+            eff_result["effect"] = "forbid"
+            eff_result["forbid_matched"] = True
+        elif out.get("ask") is True and _ACTION_POLICY_EFFECT_PRECEDENCE[eff_result["effect"]] < _ACTION_POLICY_EFFECT_PRECEDENCE["ask"]:
+            eff_result["effect"] = "ask"
+            eff_result["ask_matched"] = True
+
+        for r in out.get("reasons") or ():
+            if isinstance(r, str) and r.strip():
+                eff_result["reasons"].append(f"{ext_name}: {r.strip()}")
+        if out.get("reason") and str(out["reason"]).strip():
+            eff_result["reasons"].append(f"{ext_name}: {str(out['reason']).strip()}")
+
+        eff_result["extension_hooks"].append(
+            {"extension": ext_name, "provider_id": entry["provider_id"], "status": "ok"}
+        )
+
+    return eff_result
+
+
 __all__ = [
     "BUILTIN_STORAGE_BACKENDS",
     "CANONICAL_PLUGIN_ENTRY_POINT_GROUP",
@@ -4084,6 +4470,7 @@ __all__ = [
     "VALID_EXTENSION_MCP_TIERS",
     "VALID_LENS_RENDER_KINDS",
     "VALID_TRUST_STATUSES",
+    "clear_action_policy_hooks",
     "clear_extension_cache",
     "clear_registered_extensions",
     "collect_dashboard_routes",
@@ -4096,7 +4483,9 @@ __all__ = [
     "evaluate_spi_plugin_gate",
     "evaluate_spi_plugin_monotonic_gate",
     "extension_health",
+    "has_action_policy_hooks",
     "has_installed_extensions",
+    "invoke_action_policy_hooks",
     "invoke_cli_hooks",
     "invoke_lease_provider_hooks",
     "invoke_privacy_gate_hooks",
@@ -4106,13 +4495,16 @@ __all__ = [
     "is_strict_iframe_csp",
     "is_strict_sandbox_attr",
     "list_loaded_extensions",
+    "register_action_policy_hooks",
     "register_extension",
     "registry_generation",
     "resolve_dashboard_plugin_asset",
+    "run_action_policy_hooks",
     "run_governance_check_hooks",
     "run_intake_route_hooks",
     "run_privacy_gate_hooks",
     "run_validate_provider_hooks",
+    "unregister_action_policy_hooks",
     "unregister_extension",
     "verify_local_trust_anchor",
 ]

@@ -99,3 +99,5 @@ import CnsFormal.MergeTrainBatchGateMatrix
 import CnsFormal.ShardedDigestScopeMatrix
 import CnsFormal.RateCapBackpressureGateMatrix
 import CnsFormal.LensPluginGateMatrix
+import CnsFormal.ActionPolicyGateMatrix
+import CnsFormal.SingleUseApprovalGateMatrix
