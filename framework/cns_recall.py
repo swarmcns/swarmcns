@@ -13922,6 +13922,1467 @@ def format_epic_index_text(result: dict[str, Any]) -> str:
     return "\n".join([head, _fmt(header), *(_fmt(r) for r in rows), *_index_footer(result)])
 
 
+# ---------------------------------------------------------------------------
+# Opt-In Observational Memory Consolidation (EPIC_069_A2A S2-02)
+# ---------------------------------------------------------------------------
+
+DEFAULT_CONSOLIDATE_ENABLED: bool = False
+DEFAULT_CONSOLIDATE_AFTER_DAYS: float = 14.0
+DEFAULT_CONSOLIDATION_MODE: str = "extractive"
+DEFAULT_CONSOLIDATION_PRUNE_THRESHOLD: float = 0.35
+DEFAULT_CONSOLIDATION_MAX_DIGEST_ITEMS: int = 64
+CONSOLIDATION_MODES: tuple[str, ...] = ("extractive", "triage_model")
+OBSERVATIONAL_DIGEST_PREFIX: str = ".cns-local/observational_memory"
+_NEGATIVE_MEMORY_HEADING_RE = re.compile(
+    r"^##\s+Prior Attempt Summary \(Do Not Repeat\)\s*$",
+    re.IGNORECASE,
+)
+_H2_HEADING_RE = re.compile(r"^##(?!#)\s+")
+_HIGH_UTILITY_BOARD_KINDS: frozenset[str] = frozenset({
+    "escalation",
+    "decision",
+    "finding",
+    "blocker",
+    "handoff",
+    "review",
+    "bug",
+    "alert",
+})
+_CONSOLIDATION_IDENTIFIER_RE = re.compile(
+    r"(?:\bDEC-\d{4}-\d+|\bDEC-[A-Za-z0-9_-]+|\bEPIC_\d+[A-Za-z0-9_]*|`[^`\n]{2,}`)",
+    re.IGNORECASE,
+)
+_EXCLUDED_CONSOLIDATION_FILENAMES: frozenset[str] = frozenset({
+    "DECISIONS.md",
+    "verify.log",
+})
+
+
+def _is_protected_consolidation_path(rel_or_name: str) -> bool:
+    """Return True for immutable governance/verification paths never mutated or ingested as aged chaff."""
+    norm = str(rel_or_name or "").replace("\\", "/")
+    base = norm.rsplit("/", 1)[-1]
+    if base in _EXCLUDED_CONSOLIDATION_FILENAMES:
+        return True
+    if _VERIFY_RECEIPT_NAME_RE.search(norm):
+        return True
+    parts = norm.split("/")
+    if "evidence" in parts and base.lower().endswith((".log", ".json", ".txt", ".md")):
+        return True
+    return False
+
+
+def _read_repo_text_via_store(store: Any, rel_posix: str) -> str | None:
+    """Read a repo-relative UTF-8 text file through ``GitPlainStore`` (zero raw IO)."""
+    try:
+        caps = store.capabilities()
+        ref = cns_storage.ObjRef(
+            backend=caps.backend_id,
+            mount=getattr(store, "mount_id", None) or cns_storage.DEFAULT_MOUNT,
+            logical_key=rel_posix,
+        )
+        res = store.read(ref, viewer=cns_storage.ViewerContext.local_cli())
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(res, cns_storage.Readable):
+        return None
+    try:
+        return res.as_text()
+    except UnicodeDecodeError:
+        return None
+
+
+def load_consolidation_config(repo_root: Path | str) -> dict[str, Any]:
+    """Load opt-in observational memory consolidation config (default OFF on Tier 0).
+
+    Reads optional ``recall:`` settings from ``cns_repo_config.yaml`` (via
+    ``GitPlainStore``) and overrides with ``.cns-local/recall.yaml`` when present.
+    """
+    root = _resolve_repo_root(repo_root)
+    cfg: dict[str, Any] = {
+        "enabled": DEFAULT_CONSOLIDATE_ENABLED,
+        "after_days": DEFAULT_CONSOLIDATE_AFTER_DAYS,
+        "mode": DEFAULT_CONSOLIDATION_MODE,
+        "prune_decay_threshold": DEFAULT_CONSOLIDATION_PRUNE_THRESHOLD,
+        "max_digest_items": DEFAULT_CONSOLIDATION_MAX_DIGEST_ITEMS,
+        "triage_model": "",
+    }
+
+    def _apply_section(section: Any) -> None:
+        if not isinstance(section, Mapping):
+            return
+        if "consolidate" in section:
+            raw_c = section["consolidate"]
+            if isinstance(raw_c, bool):
+                cfg["enabled"] = raw_c
+            elif isinstance(raw_c, Mapping):
+                if "enabled" in raw_c and raw_c["enabled"] is not None:
+                    cfg["enabled"] = bool(raw_c["enabled"])
+                if raw_c.get("after_days") is not None:
+                    cfg["after_days"] = max(0.0, float(raw_c["after_days"]))
+                if raw_c.get("mode"):
+                    m_val = str(raw_c["mode"]).strip().lower()
+                    if m_val in CONSOLIDATION_MODES:
+                        cfg["mode"] = m_val
+                if raw_c.get("prune_decay_threshold") is not None:
+                    cfg["prune_decay_threshold"] = max(0.0, min(1.0, float(raw_c["prune_decay_threshold"])))
+                if raw_c.get("max_digest_items") is not None:
+                    cfg["max_digest_items"] = max(1, int(raw_c["max_digest_items"]))
+                if raw_c.get("triage_model") is not None:
+                    cfg["triage_model"] = str(raw_c["triage_model"]).strip()
+        if section.get("consolidate_after_days") is not None:
+            cfg["after_days"] = max(0.0, float(section["consolidate_after_days"]))
+        if section.get("consolidate_mode"):
+            m_val = str(section["consolidate_mode"]).strip().lower()
+            if m_val in CONSOLIDATION_MODES:
+                cfg["mode"] = m_val
+        if section.get("consolidate_prune_decay_threshold") is not None:
+            cfg["prune_decay_threshold"] = max(0.0, min(1.0, float(section["consolidate_prune_decay_threshold"])))
+        if section.get("consolidate_max_digest_items") is not None:
+            cfg["max_digest_items"] = max(1, int(section["consolidate_max_digest_items"]))
+        if section.get("triage_model") is not None:
+            cfg["triage_model"] = str(section["triage_model"]).strip()
+
+    try:
+        import cns_storage_git as _cs_git  # noqa: PLC0415
+
+        gp_store = _cs_git.get_git_plain_store(root)
+        for rel in _CORPUS_CONFIG_RELS:
+            cand = root / rel
+            if cand.is_symlink() or not cand.is_file():
+                continue
+            raw_text = _read_repo_text_via_store(gp_store, rel)
+            if not raw_text or "recall" not in raw_text:
+                break
+            try:
+                loaded = cns_config.yaml_safe_load(raw_text)
+            except Exception:  # noqa: BLE001
+                break
+            if isinstance(loaded, Mapping):
+                _apply_section(loaded.get("recall"))
+            break
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
+        local_cfg = _load_recall_yaml_config(root)
+    except (RecallError, RecallSecurityError):
+        local_cfg = {}
+    if isinstance(local_cfg, Mapping):
+        if "recall" in local_cfg:
+            _apply_section(local_cfg.get("recall"))
+        _apply_section(local_cfg)
+
+    return cfg
+
+
+def is_consolidation_enabled(repo_root: Path | str) -> bool:
+    """Return True iff ``recall.consolidate`` is explicitly enabled for ``repo_root``."""
+    return bool(load_consolidation_config(repo_root).get("enabled", False))
+
+
+def _expand_consolidation_scope_arg(raw_scopes: Sequence[str] | str | None) -> tuple[str, ...] | None:
+    """Parse ``scope_id``/``scopes`` allowing the ``private`` alias without weakening validation."""
+    if raw_scopes is None:
+        return None
+    items: list[str] = []
+    if isinstance(raw_scopes, str):
+        parts = [tok.strip() for tok in raw_scopes.split(",") if tok.strip()]
+    else:
+        parts = []
+        for elem in raw_scopes:
+            parts.extend(tok.strip() for tok in str(elem).split(",") if tok.strip())
+    if not parts:
+        return None
+    for tok in parts:
+        if tok == "private":
+            items.append(cns_storage.SCOPE_REPO_PRIVATE)
+            items.append(cns_storage.SCOPE_LOCAL_PRIVATE)
+        else:
+            items.append(cns_storage.validate_scope_id(tok))
+    return tuple(dict.fromkeys(items))
+
+
+def _resolve_consolidation_scopes(
+    *,
+    viewer: cns_storage.ViewerContext | None,
+    scope_id: str | None,
+    scopes: Sequence[str] | str | None,
+    exclude_private: bool | None,
+    discovered_scopes: set[str],
+) -> tuple[cns_storage.ViewerContext, tuple[str, ...]]:
+    """Resolve effective viewer and exact per-scope consolidation passes (never widens clearance)."""
+    req_raw: list[str] | None = None
+    if scope_id is not None and str(scope_id).strip():
+        req_raw = [str(scope_id).strip()]
+    if scopes is not None:
+        extra = _expand_consolidation_scope_arg(scopes)
+        if extra is not None:
+            req_raw = list(dict.fromkeys([*(req_raw or []), *extra]))
+    expanded_req = _expand_consolidation_scope_arg(req_raw) if req_raw is not None else None
+
+    eff_viewer = resolve_viewer_context(
+        viewer=viewer,
+        exclude_private=exclude_private,
+        requested_scopes=expanded_req,
+        default_exclude_private=False,
+    )
+    if expanded_req is not None:
+        target = tuple(sorted(s for s in expanded_req if eff_viewer.can_see(s)))
+    else:
+        target = tuple(sorted(s for s in discovered_scopes if eff_viewer.can_see(s)))
+    return eff_viewer, target
+
+
+def _resolve_consolidation_disk_policy(
+    root: Path,
+    *,
+    registry: cns_storage.StoreRegistry | None,
+    explicit_allow_disk: bool | None,
+    target_scopes: Sequence[str],
+) -> tuple[bool, cns_storage.StoreRegistry | None, str]:
+    """Return ``(allow_plaintext_disk_index, registry, reason)`` failing closed on restricted mounts."""
+    repo_allow, _default_mode, eff_reg = _resolve_repo_shard_disk_policy(root, registry=registry)
+    allow_disk = bool(repo_allow)
+    reason = "repo_policy" if not repo_allow else "tier0_default"
+    if explicit_allow_disk is False:
+        allow_disk = False
+        reason = "caller_disallowed"
+    if eff_reg is not None and allow_disk:
+        target_set = set(target_scopes)
+        for mid in eff_reg.list_mounts():
+            try:
+                mreg = eff_reg.get_mount(mid)
+                caps = mreg.provider.capabilities()
+                if mreg.default_scope in target_set and not getattr(caps, "allow_plaintext_disk_index", True):
+                    allow_disk = False
+                    reason = f"mount:{mid}:allow_plaintext_disk_index=false"
+                    break
+            except Exception:  # noqa: BLE001 — fail closed on mount capability error
+                allow_disk = False
+                reason = f"mount:{mid}:capability_error"
+                break
+    return allow_disk, eff_reg, reason
+
+
+def _normalize_observation_text(text: str) -> str:
+    collapsed = " ".join(str(text or "").split())
+    return re.sub(r"[^a-z0-9]+", " ", collapsed.lower()).strip()
+
+
+def _compact_excerpt(text: str, *, max_chars: int = 280) -> str:
+    cleaned = " ".join(str(text or "").split()).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    clipped = cleaned[: max_chars - 3].rstrip()
+    if " " in clipped:
+        clipped = clipped.rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return clipped + "..."
+
+
+def _observation_base_utility(kind: str, *, msg_kind: str = "", text: str = "") -> float:
+    if kind == "rewind_negative_memory":
+        base = 0.95
+    elif kind == "closed_epic":
+        base = 0.85
+    elif kind == "board_archive":
+        base = 0.75 if msg_kind.lower() in _HIGH_UTILITY_BOARD_KINDS else 0.45
+    else:
+        base = 0.50
+    if _CONSOLIDATION_IDENTIFIER_RE.search(text or ""):
+        base = min(1.0, base + 0.08)
+    if len(" ".join(str(text or "").split())) < 24:
+        base = max(0.05, base - 0.15)
+    return round(base, 4)
+
+
+def _epic_scope_floor_for_id(
+    root: Path,
+    epic_id: str,
+    *,
+    priv_names: set[str],
+    priv_dirs: set[Path],
+    stream_floors: Sequence[tuple[Path, str]],
+    sidecar_map: Mapping[str, str],
+    registry: Any,
+    policy: Mapping[str, Any],
+    lattice: cns_storage.ScopeLattice,
+) -> str | None:
+    clean_ep = str(epic_id or "").strip()
+    if not clean_ep:
+        return None
+    if clean_ep in priv_names:
+        return cns_storage.SCOPE_LOCAL_PRIVATE
+    cand_dir = root / "specs" / clean_ep
+    if cand_dir.is_dir() and not cand_dir.is_symlink():
+        real_ep = Path(os.path.realpath(str(cand_dir)))
+        ep_rel = f"specs/{clean_ep}"
+        side_sc = _sidecar_scope_for_epic(ep_rel, sidecar_map)
+        st_sc = _stream_floor_for_targets(real_ep, stream_floors)
+        fm_sc = _epic_frontmatter_and_mount_scope(
+            root,
+            real_ep,
+            registry=registry,
+            policy=policy,
+            stream_scope_floor=st_sc,
+            sidecar_scope_floor=side_sc,
+            lattice=lattice,
+        )
+        if real_ep in priv_dirs:
+            return _clamp_many_scopes_or_none(fm_sc, cns_storage.SCOPE_LOCAL_PRIVATE, lattice=lattice)
+        return fm_sc
+    return None
+
+
+def _resolve_observation_scope(
+    *,
+    explicit_scope: Any = None,
+    visibility: Any = None,
+    is_private: bool = False,
+    default_scope: str = cns_storage.SCOPE_LOCAL_PRIVATE,
+    floors: Sequence[str | None] = (),
+    lattice: cns_storage.ScopeLattice,
+) -> str:
+    """Resolve observation scope fail-closed, returning ``_SCOPE_CONFLICT`` on incomparable conflict."""
+    has_explicit = bool(str(explicit_scope or "").strip()) or visibility is not None
+    if has_explicit:
+        base_sc = _derive_scope_id(
+            explicit_scope=explicit_scope,
+            visibility=visibility,
+            is_private=is_private,
+        )
+    else:
+        base_sc = cns_storage.SCOPE_LOCAL_PRIVATE if is_private else default_scope
+    merged = _clamp_many_scopes_or_none(base_sc, *floors, lattice=lattice)
+    if merged is None:
+        return base_sc
+    return merged
+
+
+def _collect_board_archive_observations(
+    root: Path,
+    *,
+    cutoff_epoch: float,
+    now_epoch: float,
+    priv_names: set[str],
+    priv_dirs: set[Path],
+    stream_floors: Sequence[tuple[Path, str]],
+    sidecar_map: Mapping[str, str],
+    registry: Any,
+    policy: Mapping[str, Any],
+    repo_scope_floor: str | None,
+    lattice: cns_storage.ScopeLattice,
+) -> tuple[list[dict[str, Any]], int]:
+    """Read aged archived board threads non-destructively via ``cns_board`` API."""
+    observations: list[dict[str, Any]] = []
+    conflicts = 0
+    try:
+        archives = cns_board.list_archives(root)
+    except Exception:  # noqa: BLE001
+        return [], 0
+
+    for arc in archives:
+        aid = str(arc.get("id") or "").strip()
+        if not aid:
+            continue
+        arc_ts = _parse_epoch(
+            arc.get("created_at") or arc.get("ended_at") or arc.get("started_at"),
+            fallback_epoch=now_epoch,
+        )
+        arc_epic = str(arc.get("epic") or "").strip()
+        arc_scope_hint = arc.get("scope_id")
+        arc_vis_hint = arc.get("visibility")
+        offset = 0
+        page_size = 500
+        seen_idx = 0
+        while True:
+            try:
+                page = cns_board.read_archive(root, aid, limit=page_size, offset=offset)
+            except Exception:  # noqa: BLE001
+                break
+            msgs = page.get("messages") or []
+            if not msgs:
+                break
+            for msg in msgs:
+                seen_idx += 1
+                if not isinstance(msg, Mapping):
+                    continue
+                msg_ts = _parse_epoch(
+                    msg.get("ts") or msg.get("created_at") or msg.get("timestamp"),
+                    fallback_epoch=arc_ts,
+                )
+                if msg_ts > cutoff_epoch:
+                    continue
+                body = str(msg.get("message") or msg.get("body") or msg.get("text") or "").strip()
+                if not body:
+                    continue
+                msg_epic = str(msg.get("epic") or arc_epic or "").strip()
+                msg_kind = str(msg.get("kind") or "note").strip().lower()
+                msg_id = str(msg.get("id") or f"idx-{seen_idx}").strip()
+                explicit_sc = msg.get("scope_id") if msg.get("scope_id") is not None else arc_scope_hint
+                explicit_vis = msg.get("visibility") if msg.get("visibility") is not None else arc_vis_hint
+                msg_priv = bool(
+                    _truthy_flag(msg.get("private"))
+                    or _truthy_flag(msg.get("is_private"))
+                    or _meta_has_local_private_policy(
+                        dict(msg),
+                        root,
+                        tags=msg.get("tags"),
+                        stream_id=msg.get("stream"),
+                        policy=policy,
+                    )
+                )
+                epic_floor = _epic_scope_floor_for_id(
+                    root,
+                    msg_epic,
+                    priv_names=priv_names,
+                    priv_dirs=priv_dirs,
+                    stream_floors=stream_floors,
+                    sidecar_map=sidecar_map,
+                    registry=registry,
+                    policy=policy,
+                    lattice=lattice,
+                )
+                # Board archives live inside local gitignored .cns-board/: fail closed to
+                # local_private whenever no explicit scope_id/visibility is declared.
+                sc = _resolve_observation_scope(
+                    explicit_scope=explicit_sc,
+                    visibility=explicit_vis,
+                    is_private=msg_priv,
+                    default_scope=cns_storage.SCOPE_LOCAL_PRIVATE,
+                    floors=(epic_floor, repo_scope_floor),
+                    lattice=lattice,
+                )
+                if sc == _SCOPE_CONFLICT:
+                    conflicts += 1
+                    continue
+                age_days = max(0.0, (now_epoch - msg_ts) / 86400.0)
+                ts_iso = datetime.fromtimestamp(msg_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                title = f"{msg_kind}: {_compact_excerpt(body, max_chars=96)}"
+                observations.append(
+                    {
+                        "source_id": f"board:{aid}:{msg_id}",
+                        "kind": "board_archive",
+                        "subkind": msg_kind,
+                        "status": "archived",
+                        "epic_id": msg_epic,
+                        "card_id": str(msg.get("card") or ""),
+                        "title": title,
+                        "text": body,
+                        "excerpt": _compact_excerpt(body),
+                        "ts_epoch": msg_ts,
+                        "ts_iso": ts_iso,
+                        "age_days": round(age_days, 2),
+                        "scope_id": sc,
+                    }
+                )
+            if not page.get("has_more"):
+                break
+            offset += page_size
+    return observations, conflicts
+
+
+def _extract_negative_memory_bullets(card_text: str) -> list[str]:
+    """Extract bullet lines from ``## Prior Attempt Summary (Do Not Repeat)`` read-only."""
+    lines = card_text.splitlines()
+    in_section = False
+    entries: list[str] = []
+    for raw in lines:
+        if not in_section:
+            if _NEGATIVE_MEMORY_HEADING_RE.match(raw):
+                in_section = True
+            continue
+        if _H2_HEADING_RE.match(raw):
+            break
+        stripped = raw.strip()
+        if stripped.startswith(("- ", "* ")):
+            item = stripped[2:].strip()
+            if item:
+                entries.append(item)
+    return entries
+
+
+def _collect_closed_epic_and_card_nm_observations(
+    root: Path,
+    *,
+    gp_store: Any,
+    cutoff_epoch: float,
+    now_epoch: float,
+    priv_names: set[str],
+    priv_dirs: set[Path],
+    stream_floors: Sequence[tuple[Path, str]],
+    sidecar_map: Mapping[str, str],
+    registry: Any,
+    policy: Mapping[str, Any],
+    repo_scope_floor: str | None,
+    lattice: cns_storage.ScopeLattice,
+) -> tuple[list[dict[str, Any]], int]:
+    """Scan closed epics (EPIC.md) and card Negative Memory read-only, never touching DECISIONS.md or receipts."""
+    observations: list[dict[str, Any]] = []
+    conflicts = 0
+    specs_dir = root / "specs"
+    if not specs_dir.is_dir() or specs_dir.is_symlink():
+        return [], 0
+
+    try:
+        entries = sorted(specs_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return [], 0
+
+    for ep_dir in entries:
+        if not ep_dir.is_dir() or ep_dir.is_symlink():
+            continue
+        if not _EPIC_DIR_NAME_RE.match(ep_dir.name):
+            continue
+        real_ep = Path(os.path.realpath(str(ep_dir)))
+        ep_rel = f"specs/{ep_dir.name}"
+        meta_dir_name = "_cns" if (ep_dir / "_cns").is_dir() and not (ep_dir / "_cns").is_symlink() else (
+            "_eos" if (ep_dir / "_eos").is_dir() and not (ep_dir / "_eos").is_symlink() else ""
+        )
+        if not meta_dir_name:
+            continue
+        ep_md_rel = f"{ep_rel}/{meta_dir_name}/EPIC.md"
+        ep_md_path = ep_dir / meta_dir_name / "EPIC.md"
+        ep_text = _read_repo_text_via_store(gp_store, ep_md_rel) if ep_md_path.is_file() and not ep_md_path.is_symlink() else None
+        if not ep_text:
+            continue
+        fm_text, body_text, _ = epic_mod.split_front_matter(ep_text)
+        fm: dict[str, Any] = {}
+        if fm_text:
+            try:
+                loaded_fm = cns_config.yaml_safe_load(fm_text)
+                if isinstance(loaded_fm, dict):
+                    fm = loaded_fm
+            except Exception:  # noqa: BLE001
+                fm = {}
+        epic_id = str(fm.get("id") or fm.get("epic_id") or ep_dir.name).strip()
+        status = str(fm.get("status") or "").strip().lower()
+        side_sc = _sidecar_scope_for_epic(ep_rel, sidecar_map)
+        st_sc = _stream_floor_for_targets(real_ep, stream_floors)
+        ep_floor = _epic_frontmatter_and_mount_scope(
+            root,
+            real_ep,
+            ep_meta_dir_name=meta_dir_name,
+            registry=registry,
+            policy=policy,
+            stream_scope_floor=st_sc,
+            sidecar_scope_floor=side_sc,
+            lattice=lattice,
+        )
+        if real_ep in priv_dirs or epic_id in priv_names:
+            ep_floor = _clamp_many_scopes_or_none(ep_floor, cns_storage.SCOPE_LOCAL_PRIVATE, lattice=lattice)
+        if ep_floor == _SCOPE_CONFLICT:
+            conflicts += 1
+            continue
+        ep_priv = bool(
+            _truthy_flag(fm.get("private"))
+            or _truthy_flag(fm.get("is_private"))
+            or _meta_has_local_private_policy(
+                fm,
+                root,
+                tags=fm.get("tags"),
+                stream_id=fm.get("stream"),
+                department=fm.get("department"),
+                policy=policy,
+            )
+        )
+        ep_scope = _resolve_observation_scope(
+            explicit_scope=fm.get("scope_id"),
+            visibility=fm.get("visibility"),
+            is_private=ep_priv,
+            default_scope=cns_storage.SCOPE_PUBLIC,
+            floors=(ep_floor, repo_scope_floor),
+            lattice=lattice,
+        )
+        if ep_scope == _SCOPE_CONFLICT:
+            conflicts += 1
+            continue
+
+        if status in EPIC_CLOSED_STATUSES:
+            try:
+                fallback_ts = float(ep_md_path.stat().st_mtime)
+            except OSError:
+                fallback_ts = now_epoch
+            ep_ts = _parse_epoch(
+                fm.get("completed") or fm.get("closed_at") or fm.get("updated_at") or fm.get("updated"),
+                fallback_epoch=fallback_ts,
+            )
+            if ep_ts <= cutoff_epoch:
+                title = str(fm.get("title") or epic_id).strip()
+                summary_lines = [
+                    ln.strip()
+                    for ln in body_text.splitlines()
+                    if ln.strip() and not ln.strip().startswith("#")
+                ]
+                summary_txt = " ".join(summary_lines[:4]) if summary_lines else title
+                age_days = max(0.0, (now_epoch - ep_ts) / 86400.0)
+                ts_iso = datetime.fromtimestamp(ep_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                observations.append(
+                    {
+                        "source_id": f"epic:{epic_id}",
+                        "kind": "closed_epic",
+                        "subkind": status,
+                        "status": status,
+                        "epic_id": epic_id,
+                        "card_id": "",
+                        "title": f"{epic_id}: {title}",
+                        "text": f"{title} — {summary_txt}" if summary_txt != title else title,
+                        "excerpt": _compact_excerpt(f"{title} — {summary_txt}" if summary_txt != title else title),
+                        "ts_epoch": ep_ts,
+                        "ts_iso": ts_iso,
+                        "age_days": round(age_days, 2),
+                        "scope_id": ep_scope,
+                    }
+                )
+
+        # Read-only Negative Memory extraction from card markdown files inside work/
+        work_dir = ep_dir / meta_dir_name / "work"
+        if not work_dir.is_dir() or work_dir.is_symlink():
+            continue
+        try:
+            card_files = sorted(work_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for cpath in card_files:
+            if not cpath.is_file() or cpath.is_symlink() or cpath.suffix.lower() != ".md":
+                continue
+            card_rel = f"{ep_rel}/{meta_dir_name}/work/{cpath.name}"
+            if _is_protected_consolidation_path(card_rel):
+                continue
+            ctext = _read_repo_text_via_store(gp_store, card_rel)
+            if not ctext or "Prior Attempt Summary" not in ctext:
+                continue
+            bullets = _extract_negative_memory_bullets(ctext)
+            if not bullets:
+                continue
+            cfm_text, _, _ = epic_mod.split_front_matter(ctext)
+            cfm: dict[str, Any] = {}
+            if cfm_text:
+                try:
+                    loaded_cfm = cns_config.yaml_safe_load(cfm_text)
+                    if isinstance(loaded_cfm, dict):
+                        cfm = loaded_cfm
+                except Exception:  # noqa: BLE001
+                    cfm = {}
+            cid = str(cfm.get("id") or cpath.stem).strip()
+            c_priv = bool(
+                _truthy_flag(cfm.get("private"))
+                or _truthy_flag(cfm.get("is_private"))
+                or _meta_has_local_private_policy(
+                    cfm,
+                    root,
+                    tags=cfm.get("tags"),
+                    stream_id=cfm.get("stream"),
+                    department=cfm.get("department"),
+                    policy=policy,
+                )
+            )
+            c_scope = _resolve_observation_scope(
+                explicit_scope=cfm.get("scope_id"),
+                visibility=cfm.get("visibility"),
+                is_private=c_priv,
+                default_scope=ep_scope,
+                floors=(ep_floor, repo_scope_floor),
+                lattice=lattice,
+            )
+            if c_scope == _SCOPE_CONFLICT:
+                conflicts += 1
+                continue
+            try:
+                c_mtime = float(cpath.stat().st_mtime)
+            except OSError:
+                c_mtime = now_epoch
+            c_ts = _parse_epoch(cfm.get("updated_at") or cfm.get("updated"), fallback_epoch=c_mtime)
+            if c_ts > cutoff_epoch:
+                continue
+            age_days = max(0.0, (now_epoch - c_ts) / 86400.0)
+            ts_iso = datetime.fromtimestamp(c_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            for idx, entry in enumerate(bullets, start=1):
+                observations.append(
+                    {
+                        "source_id": f"negative_memory:{epic_id}:{cid}:{idx}",
+                        "kind": "rewind_negative_memory",
+                        "subkind": "card_section",
+                        "status": "negative_memory",
+                        "epic_id": epic_id,
+                        "card_id": cid,
+                        "title": f"{epic_id}/{cid} prior attempt #{idx}",
+                        "text": entry,
+                        "excerpt": _compact_excerpt(entry),
+                        "ts_epoch": c_ts,
+                        "ts_iso": ts_iso,
+                        "age_days": round(age_days, 2),
+                        "scope_id": c_scope,
+                    }
+                )
+    return observations, conflicts
+
+
+def _collect_rewind_attempt_observations(
+    root: Path,
+    *,
+    gp_store: Any,
+    cutoff_epoch: float,
+    now_epoch: float,
+    priv_names: set[str],
+    priv_dirs: set[Path],
+    stream_floors: Sequence[tuple[Path, str]],
+    sidecar_map: Mapping[str, str],
+    registry: Any,
+    policy: Mapping[str, Any],
+    repo_scope_floor: str | None,
+    lattice: cns_storage.ScopeLattice,
+) -> tuple[list[dict[str, Any]], int]:
+    """Read aged ``cns rewind`` attempt JSON records strictly read-only via ``GitPlainStore``."""
+    observations: list[dict[str, Any]] = []
+    conflicts = 0
+    local_dirs: list[Path] = []
+    primary_local = recall_local_dir(root)
+    local_dirs.append(primary_local)
+    alt_local = root / ".eos-local"
+    if primary_local.name == ".cns-local" and alt_local.is_dir() and not alt_local.is_symlink():
+        local_dirs.append(alt_local)
+
+    seen_sources: set[str] = set()
+    for ldir in local_dirs:
+        attempts_root = ldir / "attempts"
+        if not attempts_root.is_dir() or attempts_root.is_symlink():
+            continue
+        try:
+            real_attempts = Path(os.path.realpath(str(attempts_root)))
+            epic_dirs = sorted(real_attempts.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for ep_d in epic_dirs:
+            if not ep_d.is_dir() or ep_d.is_symlink():
+                continue
+            try:
+                card_dirs = sorted(ep_d.iterdir(), key=lambda p: p.name)
+            except OSError:
+                continue
+            for card_d in card_dirs:
+                if not card_d.is_dir() or card_d.is_symlink():
+                    continue
+                try:
+                    files = sorted(card_d.iterdir(), key=lambda p: p.name)
+                except OSError:
+                    continue
+                for fpath in files:
+                    if not fpath.is_file() or fpath.is_symlink():
+                        continue
+                    m = re.fullmatch(r"epoch_(\d+)\.json", fpath.name)
+                    if not m:
+                        continue
+                    try:
+                        raw_bytes, _trunc = gp_store.read_local_path_bounded(
+                            fpath,
+                            viewer=cns_storage.ViewerContext.local_cli(),
+                        )
+                        rec = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if not isinstance(rec, Mapping):
+                        continue
+                    epic_id = str(rec.get("epic_id") or ep_d.name).strip()
+                    card_id = str(rec.get("card_id") or card_d.name).strip()
+                    epoch_num = int(rec.get("claim_epoch") if isinstance(rec.get("claim_epoch"), int) else m.group(1))
+                    src_id = f"rewind:{epic_id}:{card_id}:epoch_{epoch_num}"
+                    if src_id in seen_sources:
+                        continue
+                    seen_sources.add(src_id)
+                    try:
+                        fallback_ts = float(fpath.stat().st_mtime)
+                    except OSError:
+                        fallback_ts = now_epoch
+                    ts = _parse_epoch(
+                        rec.get("archived_at") or rec.get("rewound_at") or rec.get("created_at") or rec.get("ts"),
+                        fallback_epoch=fallback_ts,
+                    )
+                    if ts > cutoff_epoch:
+                        continue
+                    neg_entry = str(rec.get("negative_memory_entry") or "").strip()
+                    category = str(rec.get("failure_category") or "rewind").strip()
+                    reason = str(rec.get("reason") or "").strip()
+                    rejected = str(rec.get("rejected_approach") or "").strip()
+                    if neg_entry:
+                        text = neg_entry
+                    else:
+                        parts = [p for p in (f"{category}: {reason}" if reason else category, rejected) if p]
+                        text = " | ".join(parts)
+                    if not text.strip():
+                        continue
+                    ep_floor = _epic_scope_floor_for_id(
+                        root,
+                        epic_id,
+                        priv_names=priv_names,
+                        priv_dirs=priv_dirs,
+                        stream_floors=stream_floors,
+                        sidecar_map=sidecar_map,
+                        registry=registry,
+                        policy=policy,
+                        lattice=lattice,
+                    )
+                    # .cns-local/attempts/ fails closed to local_private unless explicitly scoped.
+                    sc = _resolve_observation_scope(
+                        explicit_scope=rec.get("scope_id"),
+                        visibility=rec.get("visibility"),
+                        is_private=bool(_truthy_flag(rec.get("private")) or _truthy_flag(rec.get("is_private"))),
+                        default_scope=cns_storage.SCOPE_LOCAL_PRIVATE,
+                        floors=(ep_floor, repo_scope_floor),
+                        lattice=lattice,
+                    )
+                    if sc == _SCOPE_CONFLICT:
+                        conflicts += 1
+                        continue
+                    age_days = max(0.0, (now_epoch - ts) / 86400.0)
+                    ts_iso = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    observations.append(
+                        {
+                            "source_id": src_id,
+                            "kind": "rewind_negative_memory",
+                            "subkind": category,
+                            "status": "negative_memory",
+                            "epic_id": epic_id,
+                            "card_id": card_id,
+                            "title": f"{epic_id}/{card_id} epoch {epoch_num} ({category})",
+                            "text": text,
+                            "excerpt": _compact_excerpt(text),
+                            "ts_epoch": ts,
+                            "ts_iso": ts_iso,
+                            "age_days": round(age_days, 2),
+                            "scope_id": sc,
+                        }
+                    )
+    return observations, conflicts
+
+
+def _score_and_dedup_scope_observations(
+    observations: Sequence[Mapping[str, Any]],
+    *,
+    scope_id: str,
+    now_epoch: float,
+    half_life_days: float,
+    decay_floor: float,
+    prune_decay_threshold: float,
+    max_digest_items: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Score, deduplicate, and non-destructively prune observations strictly inside ONE scope."""
+    scored: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for raw in observations:
+        if str(raw.get("scope_id")) != scope_id:
+            raise cns_storage.ScopeViolationError(
+                f"Cross-scope observation {raw.get('source_id')!r} (scope={raw.get('scope_id')!r}) "
+                f"rejected in consolidation pass for {scope_id!r}"
+            )
+        src_id = str(raw.get("source_id") or "").strip()
+        if not src_id or src_id in seen_ids:
+            continue
+        seen_ids.add(src_id)
+        item = dict(raw)
+        decay = _compute_decay(
+            kind=str(item.get("kind") or "doc"),
+            status=str(item.get("status") or "archived"),
+            standing=0,
+            updated_epoch=float(item.get("ts_epoch") or now_epoch),
+            now_epoch=now_epoch,
+            half_life_days=half_life_days,
+            no_decay=False,
+            decay_floor=decay_floor,
+        )
+        utility = _observation_base_utility(
+            str(item.get("kind") or ""),
+            msg_kind=str(item.get("subkind") or ""),
+            text=str(item.get("text") or ""),
+        )
+        item["decay_score"] = round(float(decay), 4)
+        item["utility_score"] = utility
+        item["effective_score"] = round(float(utility) * float(decay), 4)
+        fp_norm = _normalize_observation_text(str(item.get("text") or ""))
+        item["_fingerprint"] = hashlib.sha256(f"{scope_id}|{fp_norm}".encode("utf-8")).hexdigest()[:24]
+        item["merged_source_ids"] = []
+        scored.append(item)
+
+    scored.sort(
+        key=lambda r: (
+            -float(r["effective_score"]),
+            -float(r.get("ts_epoch") or 0.0),
+            str(r["source_id"]),
+        )
+    )
+
+    canonical_by_fp: dict[str, dict[str, Any]] = {}
+    pruned: list[dict[str, Any]] = []
+    deduped: list[dict[str, Any]] = []
+    for item in scored:
+        fp = str(item.pop("_fingerprint"))
+        existing = canonical_by_fp.get(fp)
+        if existing is not None:
+            existing["merged_source_ids"].append(str(item["source_id"]))
+            pruned.append(
+                {
+                    "source_id": str(item["source_id"]),
+                    "canonical_source_id": str(existing["source_id"]),
+                    "reason": "duplicate",
+                    "decay_score": float(item["decay_score"]),
+                    "utility_score": float(item["utility_score"]),
+                    "effective_score": float(item["effective_score"]),
+                    "scope_id": scope_id,
+                    "archived": True,
+                }
+            )
+            continue
+        canonical_by_fp[fp] = item
+        deduped.append(item)
+
+    retained: list[dict[str, Any]] = []
+    for item in deduped:
+        if float(item["effective_score"]) < float(prune_decay_threshold):
+            pruned.append(
+                {
+                    "source_id": str(item["source_id"]),
+                    "canonical_source_id": "",
+                    "reason": "low_utility_decay",
+                    "decay_score": float(item["decay_score"]),
+                    "utility_score": float(item["utility_score"]),
+                    "effective_score": float(item["effective_score"]),
+                    "scope_id": scope_id,
+                    "archived": True,
+                }
+            )
+            continue
+        if len(retained) >= max(1, int(max_digest_items)):
+            pruned.append(
+                {
+                    "source_id": str(item["source_id"]),
+                    "canonical_source_id": "",
+                    "reason": "digest_cap_overflow",
+                    "decay_score": float(item["decay_score"]),
+                    "utility_score": float(item["utility_score"]),
+                    "effective_score": float(item["effective_score"]),
+                    "scope_id": scope_id,
+                    "archived": True,
+                }
+            )
+            continue
+        retained.append(item)
+
+    return retained, pruned
+
+
+def _render_extractive_digest(
+    scope_id: str,
+    retained: Sequence[Mapping[str, Any]],
+    pruned: Sequence[Mapping[str, Any]],
+    *,
+    after_days: float,
+    mode: str,
+) -> str:
+    """Render a deterministic ``$0`` cited episodic memory Markdown digest for one scope."""
+    lines = [
+        f"# Episodic Memory Digest (scope: {scope_id})",
+        "",
+        f"- **Window:** older than {after_days:g} days | **Retained:** {len(retained)} | **Pruned (non-destructive):** {len(pruned)}",
+        f"- **Mode:** {mode}",
+        "",
+    ]
+    sections = (
+        ("rewind_negative_memory", "## Negative Memory (Do Not Repeat)"),
+        ("closed_epic", "## Closed Epics"),
+        ("board_archive", "## Archived Board Threads"),
+    )
+    for kind_key, heading in sections:
+        group = [r for r in retained if str(r.get("kind") or "") == kind_key]
+        if not group:
+            continue
+        lines.append(heading)
+        for item in group:
+            src_id = str(item.get("source_id") or "")
+            merged = list(item.get("merged_source_ids") or [])
+            cite = f"[{src_id}]"
+            if merged:
+                cite += f" (also: {', '.join(str(m) for m in merged)})"
+            excerpt = str(item.get("excerpt") or item.get("title") or "").strip()
+            age_d = float(item.get("age_days") or 0.0)
+            score = float(item.get("effective_score") or 0.0)
+            lines.append(f"- {cite} {excerpt} (age {age_d:.1f}d, score {score:.2f})")
+        lines.append("")
+    if not retained:
+        lines.append("_No aged observations met the retention threshold for this scope._")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _render_digest_for_scope(
+    scope_id: str,
+    retained: Sequence[Mapping[str, Any]],
+    pruned: Sequence[Mapping[str, Any]],
+    *,
+    after_days: float,
+    mode: str,
+    summarizer: Callable[[Sequence[Mapping[str, Any]], str], str] | None,
+) -> str:
+    if mode == "extractive":
+        return _render_extractive_digest(scope_id, retained, pruned, after_days=after_days, mode=mode)
+    if mode not in CONSOLIDATION_MODES:
+        raise RecallError(
+            f"Unsupported consolidation mode {mode!r}; expected one of {', '.join(CONSOLIDATION_MODES)}"
+        )
+    if summarizer is None:
+        raise RecallError(
+            f"Consolidation mode {mode!r} requires a summarizer callback (triage_and_format model hook)"
+        )
+    if not retained:
+        return _render_extractive_digest(scope_id, retained, pruned, after_days=after_days, mode=mode)
+    safe_copy = [dict(r) for r in retained]
+    raw_summary = summarizer(safe_copy, scope_id)
+    if not isinstance(raw_summary, str) or not raw_summary.strip():
+        raise RecallError(f"Consolidation summarizer callback returned empty/invalid output for scope {scope_id!r}")
+    text = raw_summary.rstrip() + "\n"
+    missing_cites = [str(r["source_id"]) for r in retained if str(r["source_id"]) not in text]
+    if missing_cites:
+        text += "\n## Citations\n" + "\n".join(f"- [{sid}]" for sid in missing_cites) + "\n"
+    return text
+
+
+def consolidate_observational_memory(
+    repo_root: Path | str,
+    *,
+    viewer: cns_storage.ViewerContext | None = None,
+    scope_id: str | None = None,
+    scopes: Sequence[str] | str | None = None,
+    exclude_private: bool | None = None,
+    after_days: float | None = None,
+    dry_run: bool = False,
+    mode: str | None = None,
+    summarizer: Callable[[Sequence[Mapping[str, Any]], str], str] | None = None,
+    require_enabled: bool = False,
+    now_epoch: float | None = None,
+    max_digest_items: int | None = None,
+    prune_decay_threshold: float | None = None,
+    half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
+    decay_floor: float = DEFAULT_DECAY_FLOOR,
+    provider: Any = None,
+    opaque_store: Any = None,
+    artifact_store: cns_storage.ArtifactStoreProvider | None = None,
+    registry: cns_storage.StoreRegistry | None = None,
+    allow_plaintext_disk_index: bool | None = None,
+    lattice: cns_storage.ScopeLattice | None = None,
+) -> dict[str, Any]:
+    """Run opt-in, non-destructive observational memory consolidation strictly per ``ScopeId``.
+
+    Scans aged archived board threads (``.cns-board/archive/``), closed epics,
+    and ``cns rewind`` Negative Memory entries older than ``after_days`` (default
+    14), producing compact cited episodic digests using deterministic ``$0``
+    extractive mode by default (or an opt-in ``triage_model`` summarizer hook).
+
+    Invariants:
+      - ``recall.consolidate: false`` by default on Tier 0; when
+        ``require_enabled=True`` and disabled, exits cleanly with zero writes.
+      - NEVER modifies or deletes ``DECISIONS.md``, verification receipts, source
+        archives, attempt logs, or tracked Git history.
+      - Runs strictly per ``ScopeId`` (``ScopeLattice``) with zero cross-scope
+        deduplication, summarization, digest mixing, or shard writes.
+      - Honors ``allow_plaintext_disk_index=False``: never writes plaintext
+        digests or SQLite index files to disk (routes strictly through
+        ``OpaqueShardStore`` or fails closed when none is configured).
+    """
+    root = _resolve_repo_root(repo_root)
+    cfg = load_consolidation_config(root)
+    enabled_in_cfg = bool(cfg.get("enabled", False))
+    eff_after_days = float(cfg["after_days"] if after_days is None else after_days)
+    if eff_after_days < 0.0:
+        raise RecallError(f"after_days must be non-negative, got {eff_after_days!r}")
+    eff_mode = str(cfg["mode"] if mode is None else mode).strip().lower()
+    if eff_mode not in CONSOLIDATION_MODES:
+        raise RecallError(
+            f"Unsupported consolidation mode {eff_mode!r}; expected one of {', '.join(CONSOLIDATION_MODES)}"
+        )
+    if eff_mode != "extractive" and summarizer is None:
+        raise RecallError(
+            f"Consolidation mode {eff_mode!r} requires a summarizer callback (triage_and_format model hook)"
+        )
+    eff_prune_threshold = max(
+        0.0,
+        min(1.0, float(cfg["prune_decay_threshold"] if prune_decay_threshold is None else prune_decay_threshold)),
+    )
+    eff_max_items = max(1, int(cfg["max_digest_items"] if max_digest_items is None else max_digest_items))
+    eff_now = float(time.time() if now_epoch is None else now_epoch)
+    cutoff_epoch = eff_now - eff_after_days * 86400.0
+    eff_lattice = lattice if lattice is not None else cns_storage.DEFAULT_SCOPE_LATTICE
+
+    if require_enabled and not enabled_in_cfg:
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "recall.consolidate_disabled",
+            "enabled_in_config": False,
+            "dry_run": bool(dry_run),
+            "mode": eff_mode,
+            "after_days": eff_after_days,
+            "scopes_processed": [],
+            "per_scope": {},
+            "total_scanned": 0,
+            "total_retained": 0,
+            "total_pruned": 0,
+            "total_scope_conflicts": 0,
+            "allow_plaintext_disk_index": True,
+            "persistence_mode": "none",
+        }
+
+    # Resolve preliminary viewer for non-public scanning gates (never widens clearance).
+    prelim_viewer, prelim_targets = _resolve_consolidation_scopes(
+        viewer=viewer,
+        scope_id=scope_id,
+        scopes=scopes,
+        exclude_private=exclude_private,
+        discovered_scopes=set(),
+    )
+
+    eff_allow_disk, eff_reg, disk_policy_reason = _resolve_consolidation_disk_policy(
+        root,
+        registry=registry,
+        explicit_allow_disk=allow_plaintext_disk_index,
+        target_scopes=prelim_targets,
+    )
+
+    # Validate persistence backend upfront before scanning/writing when not dry_run.
+    shards_mod = _load_recall_shards_module()
+    internal_provider: Any = None
+    persistence_mode = "dry_run" if dry_run else ("disk" if eff_allow_disk else "opaque")
+    if not dry_run:
+        if not eff_allow_disk:
+            if provider is not None:
+                if getattr(provider, "allow_plaintext_disk_index", True) or getattr(provider, "default_mode", "disk") == "disk":
+                    raise RecallSecurityError(
+                        f"Refusing plaintext disk recall shard provider when allow_plaintext_disk_index=False ({disk_policy_reason})"
+                    )
+                eff_provider = provider
+                persistence_mode = str(getattr(provider, "default_mode", "opaque"))
+            elif opaque_store is not None:
+                internal_provider = shards_mod.SqliteRecallShardProvider(
+                    root,
+                    opaque_store=opaque_store,
+                    allow_plaintext_disk_index=False,
+                    default_mode="opaque",
+                    lattice=eff_lattice,
+                )
+                eff_provider = internal_provider
+                persistence_mode = "opaque"
+            elif artifact_store is not None and not artifact_store.capabilities().posix_path_backed:
+                wrapped_opaque = shards_mod.StoreBackedOpaqueShardStore(
+                    artifact_store,
+                    viewer=prelim_viewer,
+                )
+                internal_provider = shards_mod.SqliteRecallShardProvider(
+                    root,
+                    opaque_store=wrapped_opaque,
+                    allow_plaintext_disk_index=False,
+                    default_mode="opaque",
+                    lattice=eff_lattice,
+                )
+                eff_provider = internal_provider
+                persistence_mode = "opaque_artifact_store"
+            else:
+                raise RecallSecurityError(
+                    "Plaintext disk index is disabled for target scope "
+                    f"({disk_policy_reason}) and no OpaqueShardStore or non-POSIX ArtifactStoreProvider was supplied"
+                )
+        else:
+            if provider is not None:
+                eff_provider = provider
+            else:
+                internal_provider = shards_mod.SqliteRecallShardProvider(
+                    root,
+                    opaque_store=opaque_store,
+                    allow_plaintext_disk_index=True,
+                    default_mode="opaque" if opaque_store is not None else "disk",
+                    lattice=eff_lattice,
+                )
+                eff_provider = internal_provider
+            persistence_mode = str(getattr(eff_provider, "default_mode", "disk"))
+    else:
+        eff_provider = None
+
+    import cns_storage_git as _cs_git  # noqa: PLC0415
+
+    gp_store = _cs_git.get_git_plain_store(root)
+    policy, priv_names, _priv_rels, priv_dirs, all_streams = _collect_private_scope(root)
+    stream_floors = _compile_non_public_stream_floors(root, all_streams)
+    sidecar_map, sidecar_ok = _load_sidecar_scope_map_fail_closed(root)
+    if not sidecar_ok:
+        sidecar_map = {}
+    repo_scope_floor = _effective_default_repo_scope_floor(eff_reg) if eff_reg is not None else None
+    if not sidecar_ok:
+        repo_scope_floor = cns_storage.SCOPE_LOCAL_PRIVATE
+
+    # Collect aged observations read-only across the three sources.
+    board_obs, board_conflicts = _collect_board_archive_observations(
+        root,
+        cutoff_epoch=cutoff_epoch,
+        now_epoch=eff_now,
+        priv_names=priv_names,
+        priv_dirs=priv_dirs,
+        stream_floors=stream_floors,
+        sidecar_map=sidecar_map,
+        registry=eff_reg,
+        policy=policy,
+        repo_scope_floor=repo_scope_floor,
+        lattice=eff_lattice,
+    )
+    epic_obs, epic_conflicts = _collect_closed_epic_and_card_nm_observations(
+        root,
+        gp_store=gp_store,
+        cutoff_epoch=cutoff_epoch,
+        now_epoch=eff_now,
+        priv_names=priv_names,
+        priv_dirs=priv_dirs,
+        stream_floors=stream_floors,
+        sidecar_map=sidecar_map,
+        registry=eff_reg,
+        policy=policy,
+        repo_scope_floor=repo_scope_floor,
+        lattice=eff_lattice,
+    )
+    rewind_obs, rewind_conflicts = _collect_rewind_attempt_observations(
+        root,
+        gp_store=gp_store,
+        cutoff_epoch=cutoff_epoch,
+        now_epoch=eff_now,
+        priv_names=priv_names,
+        priv_dirs=priv_dirs,
+        stream_floors=stream_floors,
+        sidecar_map=sidecar_map,
+        registry=eff_reg,
+        policy=policy,
+        repo_scope_floor=repo_scope_floor,
+        lattice=eff_lattice,
+    )
+
+    all_obs = [*board_obs, *epic_obs, *rewind_obs]
+    total_conflicts = board_conflicts + epic_conflicts + rewind_conflicts
+    discovered_scopes = {str(o["scope_id"]) for o in all_obs if o.get("scope_id")}
+
+    eff_viewer, target_scopes = _resolve_consolidation_scopes(
+        viewer=viewer,
+        scope_id=scope_id,
+        scopes=scopes,
+        exclude_private=exclude_private,
+        discovered_scopes=discovered_scopes,
+    )
+
+    # Re-check mount disk policy if newly discovered scopes entered target_scopes.
+    if target_scopes and set(target_scopes) != set(prelim_targets):
+        re_allow_disk, _re_reg, re_reason = _resolve_consolidation_disk_policy(
+            root,
+            registry=eff_reg,
+            explicit_allow_disk=allow_plaintext_disk_index,
+            target_scopes=target_scopes,
+        )
+        if not re_allow_disk and eff_allow_disk:
+            eff_allow_disk = False
+            disk_policy_reason = re_reason
+            if not dry_run:
+                if internal_provider is not None:
+                    internal_provider.close_all()
+                raise RecallSecurityError(
+                    f"Discovered restricted scope requires allow_plaintext_disk_index=False ({re_reason})"
+                )
+
+    # Partition strictly by exact ScopeId (zero cross-scope mixing).
+    obs_by_scope: dict[str, list[dict[str, Any]]] = {sc: [] for sc in target_scopes}
+    for obs in all_obs:
+        osc = str(obs.get("scope_id") or "")
+        if osc in obs_by_scope and eff_viewer.can_see(osc):
+            obs_by_scope[osc].append(obs)
+
+    consolidated_at = datetime.fromtimestamp(eff_now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    per_scope: dict[str, dict[str, Any]] = {}
+    total_scanned = 0
+    total_retained = 0
+    total_pruned = 0
+
+    try:
+        for sc in target_scopes:
+            sc_obs = obs_by_scope[sc]
+            retained, pruned = _score_and_dedup_scope_observations(
+                sc_obs,
+                scope_id=sc,
+                now_epoch=eff_now,
+                half_life_days=half_life_days,
+                decay_floor=decay_floor,
+                prune_decay_threshold=eff_prune_threshold,
+                max_digest_items=eff_max_items,
+            )
+            digest_md = _render_digest_for_scope(
+                sc,
+                retained,
+                pruned,
+                after_days=eff_after_days,
+                mode=eff_mode,
+                summarizer=summarizer,
+            )
+            sc_hash = shards_mod.scope_shard_hash(sc)
+            digest_doc_id = f"episodic_digest:{sc_hash}"
+            digest_sha = hashlib.sha256(digest_md.encode("utf-8")).hexdigest()
+            cited_source_ids = [str(r["source_id"]) for r in retained]
+            for r in retained:
+                for ms in r.get("merged_source_ids") or []:
+                    if str(ms) not in cited_source_ids:
+                        cited_source_ids.append(str(ms))
+
+            digest_record = {
+                "doc_id": digest_doc_id,
+                "kind": shards_mod.EPISODIC_DIGEST_KIND,
+                "status": "consolidated",
+                "visibility": sc,
+                "is_private": 0 if sc == cns_storage.SCOPE_PUBLIC else 1,
+                "scope_id": sc,
+                "updated_epoch": eff_now,
+                "rel_path": f"{OBSERVATIONAL_DIGEST_PREFIX}/{sc_hash}.json",
+                "sha256": digest_sha,
+                "title": f"Episodic Memory Digest ({sc})",
+                "body": digest_md,
+                "tokens_meta": " ".join([sc, "episodic_digest", eff_mode, *cited_source_ids[:48]]),
+                "provenance_tier": "human_reviewed" if eff_mode == "triage_model" else "unverified_claim",
+            }
+            digest_meta = {
+                "scope_id": sc,
+                "mode": eff_mode,
+                "after_days": eff_after_days,
+                "consolidated_at": consolidated_at,
+                "source_ids": cited_source_ids,
+                "scanned_count": len(sc_obs),
+                "retained_count": len(retained),
+                "pruned_count": len(pruned),
+                "non_destructive": True,
+            }
+
+            persisted_artifact_uri: str | None = None
+            persisted_in_shard = False
+            if not dry_run:
+                assert eff_provider is not None
+                eff_provider.upsert_episodic_digest(
+                    sc,
+                    digest_record,
+                    pruned_records=pruned,
+                    meta=digest_meta,
+                    consolidated_at=consolidated_at,
+                )
+                eff_provider.flush(sc)
+                persisted_in_shard = True
+                if eff_allow_disk:
+                    eff_store: cns_storage.ArtifactStoreProvider = (
+                        artifact_store if artifact_store is not None else gp_store
+                    )
+                    store_caps = eff_store.capabilities()
+                    if getattr(store_caps, "allow_plaintext_disk_index", True):
+                        digest_obj = {
+                            "format": "cns_episodic_memory_digest",
+                            "version": 1,
+                            "scope_id": sc,
+                            "doc_id": digest_doc_id,
+                            "mode": eff_mode,
+                            "after_days": eff_after_days,
+                            "consolidated_at": consolidated_at,
+                            "sha256": digest_sha,
+                            "digest_markdown": digest_md,
+                            "retained": retained,
+                            "pruned_observations": pruned,
+                            "non_destructive": True,
+                        }
+                        payload_bytes = json.dumps(
+                            digest_obj,
+                            sort_keys=True,
+                            indent=2,
+                            ensure_ascii=False,
+                        ).encode("utf-8") + b"\n"
+                        logical_key = f"{OBSERVATIONAL_DIGEST_PREFIX}/{sc_hash}.json"
+                        d_ref = cns_storage.ObjRef(
+                            backend=store_caps.backend_id,
+                            mount=getattr(eff_store, "mount_id", None) or cns_storage.DEFAULT_MOUNT,
+                            logical_key=logical_key,
+                        )
+                        wr = eff_store.write_cas(
+                            d_ref,
+                            payload_bytes,
+                            expected_version=cns_storage.UNCONDITIONAL,
+                            scope_id=sc,
+                            mode=0o600,
+                        )
+                        persisted_artifact_uri = wr.ref.uri
+
+            total_scanned += len(sc_obs)
+            total_retained += len(retained)
+            total_pruned += len(pruned)
+            per_scope[sc] = {
+                "scope_id": sc,
+                "digest_doc_id": digest_doc_id,
+                "sha256": digest_sha,
+                "mode": eff_mode,
+                "scanned_count": len(sc_obs),
+                "retained_count": len(retained),
+                "pruned_count": len(pruned),
+                "duplicate_pruned_count": sum(1 for p in pruned if p.get("reason") == "duplicate"),
+                "low_utility_pruned_count": sum(1 for p in pruned if p.get("reason") == "low_utility_decay"),
+                "source_ids": cited_source_ids,
+                "digest_markdown": digest_md,
+                "pruned_observations": pruned,
+                "persisted_in_shard": persisted_in_shard,
+                "persisted_artifact_uri": persisted_artifact_uri,
+            }
+    finally:
+        if internal_provider is not None:
+            internal_provider.close_all()
+
+    return {
+        "ok": True,
+        "skipped": False,
+        "enabled_in_config": enabled_in_cfg,
+        "dry_run": bool(dry_run),
+        "mode": eff_mode,
+        "after_days": eff_after_days,
+        "consolidated_at": consolidated_at,
+        "scopes_processed": list(target_scopes),
+        "per_scope": per_scope,
+        "total_scanned": total_scanned,
+        "total_retained": total_retained,
+        "total_pruned": total_pruned,
+        "total_scope_conflicts": total_conflicts,
+        "allow_plaintext_disk_index": eff_allow_disk,
+        "disk_policy_reason": disk_policy_reason,
+        "persistence_mode": persistence_mode,
+        "non_destructive": True,
+    }
+
+
+def format_consolidation_text(result: Mapping[str, Any]) -> str:
+    """Format ``consolidate_observational_memory()`` output for human CLI inspection."""
+    if result.get("skipped"):
+        return (
+            "Observational memory consolidation skipped "
+            f"({result.get('reason', 'disabled')}; enable recall.consolidate: true or invoke explicitly)."
+        )
+    prefix = "[DRY RUN] " if result.get("dry_run") else ""
+    lines = [
+        f"{prefix}Observational Memory Consolidation (mode={result.get('mode')}, "
+        f"after_days={result.get('after_days')}, persistence={result.get('persistence_mode')})",
+        f"  Scanned: {result.get('total_scanned', 0)} | "
+        f"Retained: {result.get('total_retained', 0)} | "
+        f"Pruned (non-destructive): {result.get('total_pruned', 0)} | "
+        f"Scope conflicts skipped: {result.get('total_scope_conflicts', 0)}",
+    ]
+    for sc in result.get("scopes_processed") or []:
+        info = (result.get("per_scope") or {}).get(sc) or {}
+        lines.append(
+            f"  - scope={sc}: scanned={info.get('scanned_count', 0)} "
+            f"retained={info.get('retained_count', 0)} "
+            f"pruned={info.get('pruned_count', 0)} "
+            f"doc_id={info.get('digest_doc_id', '')}"
+        )
+    return "\n".join(lines)
+
+
 def _load_recall_shards_module() -> Any:
     """Lazy-import ``cns_recall_shards`` so default CLI paths pay zero overhead."""
     try:
@@ -15543,6 +17004,17 @@ __all__ = [
     "recall_index_path",
     "recall_local_dir",
     "recall_lock_path",
+    "CONSOLIDATION_MODES",
+    "DEFAULT_CONSOLIDATE_AFTER_DAYS",
+    "DEFAULT_CONSOLIDATE_ENABLED",
+    "DEFAULT_CONSOLIDATION_MAX_DIGEST_ITEMS",
+    "DEFAULT_CONSOLIDATION_MODE",
+    "DEFAULT_CONSOLIDATION_PRUNE_THRESHOLD",
+    "OBSERVATIONAL_DIGEST_PREFIX",
+    "consolidate_observational_memory",
+    "format_consolidation_text",
+    "is_consolidation_enabled",
+    "load_consolidation_config",
     "aggregate_epic_index_sharded",
     "ingest_store_into_shards",
     "open_recall_shard_provider",
