@@ -638,7 +638,7 @@ def test_tla_two_new_v190_models_and_18_config_discovery() -> None:
     )
 
     configs = run_tlc.discover_configs(TLA_DIR)
-    assert len(configs) == 30
+    assert len(configs) == 38
     by_name = {c["config"].name: c["expected"] for c in configs}
     assert by_name["CnsAutopilotSelfHealLoop_Fixed.cfg"] == "pass"
     assert by_name["CnsAutopilotSelfHealLoop_Buggy.cfg"] == "fail"
@@ -656,4 +656,4 @@ def test_tla_two_new_v190_models_and_18_config_discovery() -> None:
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
     assert payload["ok"] is True
-    assert len(payload["configs"]) == 30
+    assert len(payload["configs"]) == 38

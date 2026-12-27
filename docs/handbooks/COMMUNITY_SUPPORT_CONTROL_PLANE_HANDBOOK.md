@@ -206,7 +206,7 @@ To run a public open-source repo with a private support channel (`support@swarmc
 SwarmCNS **never sends autonomous outbound emails or public GitHub replies**. Every external reply passes through `evaluate_outbound_reply_gate()` (`OutboundReplyGateMatrix.lean`):
 
 - **Draft-First `$0` Recall Replies:** `cns intake reply-draft <INB-ID>` searches local `cns recall` (with `exclude_private=True` on public channels) to assemble a grounded draft response in `0o600` `.cns-local/intake_reply_drafts.json` without calling any paid LLM API.
-- **TOCTOU Hash Binding & Human Approval:** Live sends (`cns intake reply-send <DRAFT-ID> --toctou-hash <SHA256> --human-approved`) require a local human CLI invocation matching the exact reviewed draft hash. Both `cns_intake_reply_send` and `cns_github_reply_send` are unconditionally blocked across all 5 MCP profiles via `HUMAN_ONLY_ESCAPE_TOOLS`.
+- **TOCTOU Hash Binding & Human Approval:** Live sends (`cns intake reply-send <DRAFT-ID> --toctou-hash <SHA256> --human-approved`) require a local human CLI invocation matching the exact reviewed draft hash. Both `cns_intake_reply_send` and `cns_github_reply_send` are unconditionally blocked across all 7 MCP profiles via `HUMAN_ONLY_ESCAPE_TOOLS`.
 - **Physical Rate Fuses (`cns_remote_transport.py`):** Per-channel rate-limit and idempotency fuses stored in `0o600` `.cns-local/remote_fuse.json` plus an append-only `.cns-local/external_effects_ledger.jsonl` prevent burst spam or duplicate sends even if a script retries.
 
 ### Owner Email-to-CoS & Background Watchers
@@ -228,16 +228,17 @@ When connecting a remote personal assistant (such as an always-on Chief of Staff
 
 - **Strict Loopback Binding:** `is_loopback_bind_host()` unconditionally refuses `0.0.0.0`, `::`, LAN IPs, and non-loopback hosts — accepting only `127.0.0.1`, `::1`, or `localhost`.
 - **Hashed `0o600` Bearer Tokens & Audit Log:** Tokens are stored strictly as SHA-256 digests + 12-char fingerprints in `0o600` `.cns-local/mcp_http_tokens.json` (verified with `hmac.compare_digest` and `O_NOFOLLOW`), guarded by per-token rolling rate limiting (`60 req/min` default, `HTTP 429`) and an append-only `.cns-local/mcp_http_audit.jsonl` log.
-- **`owner_readonly` Profile (`35` tools):** Exposes all `35` read-tier tools plus authorized private-stream read access (`cns://` resources) for the authenticated owner — while **still enforcing zero writes and zero `HUMAN_ONLY_ESCAPE_TOOLS`**.
+- **`owner_readonly` Profile (`47` tools):** Exposes all `47` read-tier tools plus authorized private-stream read access (`cns://` resources) for the authenticated owner — while **still enforcing zero writes and zero `HUMAN_ONLY_ESCAPE_TOOLS`**.
 
 | MCP Profile | Tools | Private Streams | Intended Use |
 | :--- | :--- | :--- | :--- |
-| **`readonly`** | `35` (`read` tier) | Excluded (`exclude_private=True`) | Safe read-only dashboards, CI inspection, and public/shared assistants |
-| **`owner_readonly`** | `35` (`read` tier) | Allowed (owner opt-in) | Personal owner remote read-only CoS over loopback HTTP + Cloudflare Tunnel |
+| **`readonly`** | `47` (`read` tier) | Excluded (`exclude_private=True`) | Safe read-only dashboards, CI inspection, and public/shared assistants |
+| **`owner_readonly`** | `47` (`read` tier) | Allowed (owner opt-in) | Personal owner remote read-only CoS over loopback HTTP + Cloudflare Tunnel |
 | **`inbox_only`** | `2` (`cns_intake_add` + creator-scoped `cns_intake_resolve`) | Write-only quarantine | Blind external intake bots and email bridges |
-| **`core`** *(default)* | `20` (`CORE_PROFILE_TOOLS`) | Allowed (owner opt-in) | Compact high-signal coding/swarm surface (`10` read + `2` intake + `6` CoS write + `2` claim/release) |
-| **`cos`** | `71` (`read` + `inbox_intake` + `cos_write`) | Allowed (owner opt-in) | Interactive Chief of Staff steering, carding, Pause/Resume, and rollback previews |
-| **`full`** | `73` (all non-escape tools) | Allowed (owner opt-in) | Trusted coding agents claiming and releasing cards (`HUMAN_ONLY_ESCAPE_TOOLS` still denied) |
+| **`cloud_worker`** | `14` (`10` read incl. `cns_cloud_brief` + `4` gitignored coordination writes) | Excluded (`local_private` denied) | Scoped remote cloud agents over authenticated HTTP MCP |
+| **`core`** *(default)* | `20` (`CORE_PROFILE_TOOLS`) | Allowed (owner opt-in) | Compact high-signal coding/swarm surface (`8` read + `2` intake + `8` CoS write + `2` claim/release) |
+| **`cos`** | `88` (`read` + `inbox_intake` + `cos_write`) | Allowed (owner opt-in) | Interactive Chief of Staff steering, carding, Pause/Resume, and rollback previews |
+| **`full`** | `90` (all non-escape tools) | Allowed (owner opt-in) | Trusted coding agents claiming and releasing cards (`HUMAN_ONLY_ESCAPE_TOOLS` still denied) |
 
 [↑ Back to Top](#table-of-contents)
 
@@ -247,7 +248,7 @@ When connecting a remote personal assistant (such as an always-on Chief of Staff
 
 - [Inbox Triage & Dual Email Bridge Handbook](INBOX_TRIAGE_AND_EMAIL_BRIDGE_HANDBOOK.md) — Stream #1 `Inbox` (`INB-*`), Gmail plus-addressing, and `$0` `--watch-inbox` polling
 - [Background Services & Auto-Start Handbook](BACKGROUND_SERVICES_AND_AUTOSTART_HANDBOOK.md) — Cross-platform `cns service` (`launchd`, `systemd --user`, Windows Task Scheduler) and sleep/wake catch-up
-- [Chief of Staff MCP Handbook](CHIEF_OF_STAFF_MCP_HANDBOOK.md) — All `73` MCP tools, `6` profiles, `8` `cns://` resources, and `16` client presets
+- [Chief of Staff MCP Handbook](CHIEF_OF_STAFF_MCP_HANDBOOK.md) — All `90` MCP tools, `7` profiles, `8` `cns://` resources, and `16` client presets
 - [Autonomous Project Lifecycle Handbook](AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md) — Layer `0.5` AI Constitution, Policy Studio, Autopilot v2, and Causal Decision Rollback
 - [Security Model](../../SECURITY.md) — `support@swarmcns.ai` vulnerability contact, `PRIV-05`, and HTTP MCP defenses
 

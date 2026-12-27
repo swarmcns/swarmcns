@@ -284,6 +284,6 @@ When a mount runs on a non-Git backend such as `sqlite_local`, operations requir
 - [Chief of Staff MCP Handbook](CHIEF_OF_STAFF_MCP_HANDBOOK.md) — `90` MCP tools, profiles, and HTTP MCP `allowed_scopes`
 - [Autonomous Project Lifecycle Handbook](AUTONOMOUS_PROJECT_LIFECYCLE_HANDBOOK.md) — Autopilot v2, escalation routing, and Policy Studio
 - [Security Model](../../SECURITY.md) — Threat model, `PRIV-06` lattice, and trust boundaries
-- [Verification](../VERIFICATION.md) — `83` Lean 4 modules (`903` theorems) and `14` TLA+ models (`28` paired configs)
+- [Verification](../VERIFICATION.md) — `100` Lean 4 modules (`834` public / `1,028` total theorems) and `18` TLA+ models (`38` TLC configs incl. `IndInv`)
 
 [↑ Back to Top](#table-of-contents)

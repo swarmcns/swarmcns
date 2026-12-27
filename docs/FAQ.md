@@ -331,11 +331,11 @@ python3 -m pytest -q
 # 2. <1s static AST and hygiene ratchets (zero-dep imports, module isolation, POST gates, XSS, Unicode tags)
 python3 scripts/check_cns_invariants.py
 
-# 3. Lean 4 formal proof sync & build (584 public zero-sorry, zero-axiom theorems across 67 modules)
+# 3. Lean 4 formal proof sync & build (834 public / 1,028 total zero-sorry, zero-axiom theorems across 100 modules)
 python3 scripts/export_cns_tables_to_lean.py --check
 lake -d formal/lean build
 
-# 4. TLA+ / TLC concurrency model checker (12 models / 24 configs: 12 Fixed PASS + 12 Buggy FAIL)
+# 4. TLA+ / TLC concurrency model checker (18 models / 38 configs: 18 Fixed PASS + 18 Buggy FAIL + 2 IndInv PASS)
 python3 scripts/run_tlc.py --require-tlc --jar /path/to/tla2tools.jar --workers auto
 
 # 5. 6-process OS Metaswarm collision simulator + 50-epic / 1,500-card scale benchmark
@@ -1526,7 +1526,7 @@ python3 cns/epic.py deps check
 
 - **Autopilot Persona, Model & Methodology Routing:** `resolve_headless_worker_model_route()` and `CNS_MODEL_*` env vars (`CNS_MODEL_PROFILE`, `CNS_MODEL_PROVIDER`, `CNS_MODEL_ID`, `CNS_MODEL_FAMILY`) wire per-persona model profiles into headless workers while preserving `writer_model_family != auditor_model_family` Cross-Model verification. `autopilot.cognitive_methodologies` defaults to `recommend_only`, gating `auto_spawn` behind `Green` budget and non-recursive depth checks.
 - **Bounded `--kind consult` (`consult_before_reject`):** Lets agents post bounded consultation questions (`consult_wait_seconds`, `max_consult_rounds`) before failing or rejecting a review gate, while `awaiting:` human-gate shields keep human-blocked cards out of automated dispatch.
-- **Optional Gherkin (`Given/When/Then`) Acceptance Criteria:** Pass `--ac-format gherkin` on `epic.py new` (or configure monotonic `plan_gate.require_gherkin_ac` / `gherkin-ac-required`) alongside opt-in `docs_sync` (`docs-required`) living-docs checks. See [All 45 Handbooks](handbooks/README.md) (`#44` `WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md`, `#45` `QUALITY_GATES_REMOTE_LEASES_AND_FORK_MODE_HANDBOOK.md`) for complete guides.
+- **Optional Gherkin (`Given/When/Then`) Acceptance Criteria:** Pass `--ac-format gherkin` on `epic.py new` (or configure monotonic `plan_gate.require_gherkin_ac` / `gherkin-ac-required`) alongside opt-in `docs_sync` (`docs-required`) living-docs checks. See [All 52 Handbooks](handbooks/README.md) (`WORKFLOWS_TEAMS_PERSONAS_AND_PANELS_HANDBOOK.md`, `QUALITY_GATES_REMOTE_LEASES_AND_FORK_MODE_HANDBOOK.md`) for complete guides.
 
 [↑ Back to Top](#table-of-contents)
 
@@ -1580,7 +1580,7 @@ cns doctor --fix
 
 ### 105. How does the compact 20-tool core MCP profile work?
 
-To minimize LLM context-window overhead while keeping full Chief of Staff capabilities available on demand, SwarmCNS now exposes **6 MCP profiles** (`core`, `readonly`, `owner_readonly`, `inbox_only`, `cos`, `full`):
+To minimize LLM context-window overhead while keeping full Chief of Staff capabilities available on demand, SwarmCNS exposes **7 MCP profiles** (`core`, `cloud_worker`, `readonly`, `owner_readonly`, `inbox_only`, `cos`, `full`):
 
 - **Compact `core` Default (20 Tools):** Running the MCP server without `--profile` loads the 20 highest-signal tools (`CORE_PROFILE_TOOLS` in `framework/cns_mcp.py`: `8` read, `2` intake [`cns_intake_add`, `cns_intake_resolve`], `8` CoS write [`cns_card_status`, `cns_card_archive`], `2` claim/release), cutting schema token footprint dramatically for everyday agent sessions.
 - **Full Profile Selection:** Switch to the Chief of Staff surface (`88` tools), unrestricted `full` (`90` tools), scoped `cloud_worker` (`14` tools), blind/creator-scoped `inbox_only` (`2` tools), or read-only modes (`47` tools) when needed:
@@ -1597,7 +1597,7 @@ cns-mcp --profile cos
 cns-mcp --profile full
 ```
 
-See the [Chief of Staff MCP Handbook](handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) for the complete 87-tool matrix.
+See the [Chief of Staff MCP Handbook](handbooks/CHIEF_OF_STAFF_MCP_HANDBOOK.md) for the complete 90-tool matrix.
 
 [↑ Back to Top](#table-of-contents)
 

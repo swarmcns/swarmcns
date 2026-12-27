@@ -109,7 +109,7 @@ Once `http://127.0.0.1:8766` is open, walk through the tabs in order to inspect 
    - Click any claimed card to view its auto-captured IDE session badge (`antigravity`, `claude-code`, `codex`, `cursor`) and redacted activity tail.
 3. **Epics & Specs:** Browse the `460px` collapsible epic sidebar, open any epic's `MASTER_ORCHESTRATION.md` and child specs, and toggle **`▾ Collapse All` / `▸ Expand All`** in the tab bar.
 4. **Graphs (`Dependency DAG` | `Knowledge Graph`):** Inspect the newest active epic's critical path, switch to the **All-Epics Cluster Atlas**, zoom `5%`–`250%` with the minimap, switch to **Knowledge Graph** to explore all **353 nodes and 947 edges** linking epics, cards, specs, decisions, and evidence, and export PNG/SVG with zero external CDN calls.
-5. **Audit & Rules:** Inspect the collapsible **Owner Inbox**, Follow-Ups & Audit Queue, the append-only **Decisions Ledger** (`D-YYYYMMDD-NN`), and the **Rule Health (`check-rules`)** card (`RL-01`..`RL-09` grouped by 4-Layer Precedence).
+5. **Audit & Rules:** Inspect the collapsible **Owner Inbox**, Follow-Ups & Audit Queue, the append-only **Decisions Ledger** (`D-YYYYMMDD-NN`), and the **Rule Health (`check-rules`)** card (`RL-01`..`RL-11` grouped by 4-Layer Precedence).
 6. **Chronology:** Scrub through the unified `ET` → `UTC` timeline of project events across all epics and streams, grouped into collapsible day sections.
 7. **Board & Swarms:**
    - Inspect the **Team Members (Humans)** roster (including the **`★ Leader`** badge and 1-click **`Message @<handle>`** shortcut).

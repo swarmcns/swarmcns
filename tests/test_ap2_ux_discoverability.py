@@ -98,7 +98,7 @@ def test_cns_autopilot_plugin_files_frontmatter_budget_and_all_targets_dry_run(t
     assert "/cns-autopilot" in ag_readme
     assert "18" in ag_readme and "17" in ag_readme
     ap_json = json.loads((ROOT / "plugins" / "agent-plugin" / "plugin.json").read_text(encoding="utf-8"))
-    assert "86" in str(ap_json) and "88" in str(ap_json)
+    assert "88" in str(ap_json) and "90" in str(ap_json)
     ap_readme = (ROOT / "plugins" / "agent-plugin" / "README.md").read_text(encoding="utf-8")
     assert "/cns-autopilot" in ap_readme and "18" in ap_readme and "17" in ap_readme
 

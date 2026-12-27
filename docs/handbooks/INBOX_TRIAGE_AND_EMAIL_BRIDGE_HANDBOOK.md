@@ -256,12 +256,13 @@ Active agent streams learn about new Inbox drops promptly at `$0` LLM token cost
 
 | MCP Profile | Allowed Tools | Capabilities |
 | :--- | :---: | :--- |
-| `readonly` | `33` | Read-only inspection; zero mutations |
-| `owner_readonly` | `33` | Owner read-only inspection (including `cns://` private-stream reads over authenticated loopback HTTP MCP); zero mutations |
+| `readonly` | `47` | Read-only inspection; zero mutations |
+| `owner_readonly` | `47` | Owner read-only inspection (including `cns://` private-stream reads over authenticated loopback HTTP MCP); zero mutations |
 | `inbox_only` | `2` | Blind write-only `cns_intake_add` + creator-scoped `cns_intake_resolve` (`inbox_intake` tier); denies `read`, `cos_write`, `execution_claim`, `human_only_escape` |
-| `core` *(default)* | `20` | Compact high-signal coding/swarm surface (`10` read + `2` intake + `6` CoS write + `2` claim/release) |
-| `cos` | `68` | Chief of Staff triage, intake, carding, board steering, verification |
-| `full` | `70` | Full local operator surface (`HUMAN_ONLY_ESCAPE_TOOLS` denied across all 6 profiles) |
+| `cloud_worker` | `14` | Scoped remote cloud agents (`10` read incl. `cns_cloud_brief` + `4` gitignored coordination writes; `local_private` denied) |
+| `core` *(default)* | `20` | Compact high-signal coding/swarm surface (`8` read + `2` intake + `8` CoS write + `2` claim/release) |
+| `cos` | `88` | Chief of Staff triage, intake, carding, board steering, verification |
+| `full` | `90` | Full local operator surface (`HUMAN_ONLY_ESCAPE_TOOLS` denied across all 7 profiles) |
 
 **`$0` Reflex Triage:** When new drops arrive, SwarmCNS's `$0` Reactive Reflex Tree defaults strictly to **suggest-only** (`suggested_stream:` tag + `ready --score` + `cns recall` deduplication hint). Optional `auto_route_allowlisted_intel: true` routing is restricted exclusively to sender-allowlisted, non-code `auto_dispatch: false` ledger streams (`Competitors` / `Watchlist`).
 

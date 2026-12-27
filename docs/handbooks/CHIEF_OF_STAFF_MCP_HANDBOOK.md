@@ -96,7 +96,7 @@ Why user-level registration matters:
 
 ### Step 2: Generate Client Configuration in One Command
 
-`cns mcp config` prints ready-to-paste configuration JSON (or TOML for Codex) without writing any files into the target repository. When `--profile` is omitted, `cns-mcp` and `cns mcp serve` default to the compact **20-tool `core` profile** (`CORE_PROFILE_TOOLS`), while `--profile cos` (`85` tools) and `--profile full` (`87` tools) remain explicit opt-ins:
+`cns mcp config` prints ready-to-paste configuration JSON (or TOML for Codex) without writing any files into the target repository. When `--profile` is omitted, `cns-mcp` and `cns mcp serve` default to the compact **20-tool `core` profile** (`CORE_PROFILE_TOOLS`), while `--profile cos` (`88` tools) and `--profile full` (`90` tools) remain explicit opt-ins:
 
 ```sh
 # 1. Default compact 20-tool core profile (lowest LLM context footprint)
@@ -322,7 +322,7 @@ SwarmCNS pairs local browser desktop notifications with Chief of Staff mobile an
 
 - **Command & args:** `["~/.cns/bin/cns", "--repo", "/path/to/your-repo", "mcp", "serve", "--profile", "cos", "--agent", "cos-agent"]`
 - **Framing supported:** Both **line-delimited JSON-RPC 2.0** and **`Content-Length:` framed JSON-RPC** (`MAX_MCP_MESSAGE_BYTES = 4 MiB`).
-- **Protocol versions:** Negotiates `2025-06-18` (default), `2025-03-26`, and `2024-11-05` (with `Mcp-Session-Id` + SSE `GET /mcp` + JSON-RPC batch arrays over `--transport http`). On `protocolVersion >= "2025-06-18"`, `tools/list` emits complete `ToolAnnotations` (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, and `openWorldHint: false` on `73` offline tools / `true` on `5` outbound tools: `cns_skills_catalog_search`, `cns_skills_propose_external`, `cns_email_send_outbound`, `cns_email_process_owner`, `cns_openapi_call`), and `tools/call` emits `structuredContent` alongside backward-compatible `content[0].text`.
+- **Protocol versions:** Negotiates `2025-06-18` (default), `2025-03-26`, and `2024-11-05` (with `Mcp-Session-Id` + SSE `GET /mcp` + JSON-RPC batch arrays over `--transport http`). On `protocolVersion >= "2025-06-18"`, `tools/list` emits complete `ToolAnnotations` (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, and `openWorldHint: false` on `85` offline tools / `true` on `5` outbound tools: `cns_skills_catalog_search`, `cns_skills_propose_external`, `cns_email_send_outbound`, `cns_email_process_owner`, `cns_openapi_call`), and `tools/call` emits `structuredContent` alongside backward-compatible `content[0].text`.
 - **Stdout guarantee:** All internal stdout is captured and redirected to `stderr` (`[cns-mcp] ...`) so `stdout` emits strictly valid JSON-RPC 2.0 frames.
 
 ### 2. Built-In MCP Resources (`8` Privacy-Filtered URIs)
@@ -389,7 +389,7 @@ External packages depending on `swarmcns` can register domain-specific MCP tools
 
 When running SwarmCNS alongside other MCP servers in a repository `.mcp.json` (or sibling IDE MCP config), never co-mount root-write `filesystem` or `git` MCP servers alongside `/freeze` or read-only personas (`can_edit_code: false`). Both `cns doctor` (`DOC-19`) and `cns guard` run `check_mcp_sibling_configs()` automatically: it stays silent when no repo `.mcp.json` exists and emits actionable warnings when an unrestricted sibling `filesystem`/`git` server could bypass SwarmCNS edit fences. Prefer scoped read-only mounts or SwarmCNS's own least-privilege MCP profiles (`core` / `readonly` / `cos`).
 
-#### Complete Tool Matrix (`87` Tools)
+#### Complete Tool Matrix (`90` Tools)
 
 | Tool Name | Tier | `readonly` | `owner_readonly` | `inbox_only` | `cos` | `full` | Key Parameters / Notes |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |

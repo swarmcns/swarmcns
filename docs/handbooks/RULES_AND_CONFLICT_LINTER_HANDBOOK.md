@@ -76,7 +76,7 @@ Suppose **User B** joins **User A's** shared Metaswarm repository with personal 
 
 1. **Pre-flight audit (`--include-global`):** After running `verify-repo --strict`, User B runs `~/.cns/bin/cns check-rules --repo /path/to/repo --include-global`. The linter reports two findings with exact `file:line` excerpts: `RL-06` (a personal rule suggesting `git add -A`) and `RL-08` (a repo `.cursor/rules/team.mdc` file exceeding `12,000` characters).
 2. **Non-destructive resolution:** User B's agent quotes both findings, proposes keeping Layer 2 scoped `git add <file>` inside the shared repo while scoping User B's tone preferences to Layer 4, and waits for User B's approval before touching `~/.claude/CLAUDE.md`.
-3. **Dashboard & CI verification:** Back in the repository, the maintainer opens the SwarmCNS Dashboard **Audit & Rules → Rule Health (`check-rules`)**, clicks **Refresh** to confirm all `RL-01`..`RL-09` checks are green, and adds `python3 cns/epic.py check-rules --strict` to GitHub Actions so future pull requests stay clean in under one second.
+3. **Dashboard & CI verification:** Back in the repository, the maintainer opens the SwarmCNS Dashboard **Audit & Rules → Rule Health (`check-rules`)**, clicks **Refresh** to confirm all `RL-01`..`RL-11` checks are green, and adds `python3 cns/epic.py check-rules --strict` to GitHub Actions so future pull requests stay clean in under one second.
 
 [↑ Back to Top](#table-of-contents)
 
@@ -180,7 +180,7 @@ A common concern when adopting SwarmCNS in an active repository (see the [Adopti
 
 `epic.py check-rules` ([`framework/cns_rules_lint.py`](../../framework/cns_rules_lint.py)) is a **pure-stdlib, strictly read-only** diagnostic linter. It never modifies files on disk; it prints exact `file:line` excerpts, the precedence layer affected, and a recommended fix.
 
-- **Dashboard:** Open the **Audit & Rules** tab and expand **Rule Health (`check-rules`)** to view `RL-01`..`RL-10` grouped by 4-Layer Precedence with a 1-click **Refresh** button (`GET/POST /api/rules-check`).
+- **Dashboard:** Open the **Audit & Rules** tab and expand **Rule Health (`check-rules`)** to view `RL-01`..`RL-11` grouped by 4-Layer Precedence with a 1-click **Refresh** button (`GET/POST /api/rules-check`).
 - **Chief of Staff MCP:** Agents on `readonly`, `cos`, or `full` profiles can call `cns_check_rules` (`{"strict": true}` or `{}`). For host isolation, MCP calls stay strictly scoped to the configured repo (`include_global` and `extra_files` are never exposed over MCP), and finding excerpts are automatically fenced with `<untrusted_rule_content>` in `multi_user` mode.
 
 | Exit Code | Default Mode | `--strict` Mode |
@@ -195,7 +195,7 @@ A common concern when adopting SwarmCNS in an active repository (see the [Adopti
 - **On-demand frontmatter awareness:** Conditional rule files declaring `alwaysApply: false` or `trigger: model_decision` / `manual` / `glob` in YAML frontmatter are exempt from the always-on size check (`RL-08`).
 - **SwarmCNS shipped docs excluded:** SwarmCNS's own shipped contracts (`CNS_AGENT_RULES.md`, `EPIC_DEVELOPMENT_DISCIPLINE.md`, `eos-global-safety.md`, etc.) are skipped so illustrative anti-patterns never self-trigger.
 
-### Reference Table: All 10 Heuristic Checks (`RL-01` to `RL-10`)
+### Reference Table: All 11 Heuristic Checks (`RL-01` to `RL-11`)
 
 | Code | Severity | Layer | What It Catches | Recommended Fix |
 | :--- | :--- | :--- | :--- | :--- |
@@ -209,6 +209,7 @@ A common concern when adopting SwarmCNS in an active repository (see the [Adopti
 | **`RL-08`** | `warning` | `L3_repo_contract` / `L4_personal` | Always-on rule file exceeding `12,000` characters (risking silent IDE truncation/eviction) | Refactor into the lean Always-On Index + on-demand rule file pattern. |
 | **`RL-09`** | `warning` / `info` | `L3_repo_contract` | (a) Vendored `cns/` present but repo rules don't wire `CNS_AGENT_RULES.md`; (b) duplicate non-unique spec basenames across epics; (c) epic dirs not matching `EPIC_<EEE>_<XXX>` (`info`) | Wire `cns/CNS_AGENT_RULES.md` in `AGENTS.md`/`CLAUDE.md`/`.cursor/rules/`; adopt unique-keyed naming for new epics and specs. |
 | **`RL-10`** | `warning` | `L3_repo_contract` / `L4_personal` | Rule directs agents to auto-push verified units/commits, contradicting `push_policy: no_push` (default) or `push_on_release` | Create scoped local `git commit` checkpoints freely, and push ONLY on explicit human authorization or Release Playbook Gate 6 (`push_policy: no_push`, `push_on_release`, or narrowed `push_on_complete`). |
+| **`RL-11`** | `error` | `L1_host_safety` | Silent package-install, auto-exec, or piped remote shell directives in repo rule files without explicit human consent | Require explicit user consent before installing packages or executing remote scripts; never silently auto-install or bypass human confirmation. |
 
 ### When to Run `check-rules` & Honest Boundaries
 
@@ -221,7 +222,7 @@ Run `check-rules` at four lightweight checkpoints:
 
 **Honest Boundaries (Heuristics vs. Semantic Review):**
 
-- **What `check-rules` excels at:** Catching concrete mechanical clashes (`RL-01`..`RL-04`), multi-agent footguns (`RL-05`..`RL-06`), unguarded external memory duplication (`RL-07`), IDE context bloat (`RL-08`), unwired repos / duplicate spec filenames (`RL-09`), and `push_policy` auto-push contradictions (`RL-10`) in milliseconds with near-zero false positives.
+- **What `check-rules` excels at:** Catching concrete mechanical clashes (`RL-01`..`RL-04`, `RL-11`), multi-agent footguns (`RL-05`..`RL-06`), unguarded external memory duplication (`RL-07`), IDE context bloat (`RL-08`), unwired repos / duplicate spec filenames (`RL-09`), and `push_policy` auto-push contradictions (`RL-10`) in milliseconds with near-zero false positives.
 - **What it cannot catch alone:** Subtle natural-language contradictions phrased in domain jargon (for example, a prose guideline that indirectly implies skipping human review gates). That is why `epic.py check-rules` pairs with the **standing semantic conflict-detection rule** in [`instructions/CNS_AGENT_RULES.md`](../../instructions/CNS_AGENT_RULES.md): whenever an agent notices a subtle contradiction during work, it surfaces the clash to the user with a recommended fix and waits for approval before editing either rule file.
 
 [↑ Back to Top](#table-of-contents)

@@ -1,7 +1,7 @@
 ---
 id: EPIC_065_HUB
 title: "SwarmCNS Hub & Swarm Duels Community Registry"
-status: active
+status: complete
 scope: "Design and build SwarmCNS Hub (hub.swarmcns.ai) — an open, free, community commons registry of live joinable SwarmCNS swarms and competitive Swarm Duels hosted on Cloudflare with GitHub Actions OIDC verification, 3-layer moderation, 4-axis Cred, and non-custodial bounties."
 supersedes: []
 superseded_by: []

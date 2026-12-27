@@ -382,7 +382,7 @@ def test_tla_kill_switch_spec_invariants_and_12_configs() -> None:
         assert primed | unchanged == all_vars, f"{act} missing vars: {all_vars - (primed | unchanged)}"
 
     configs = run_tlc.discover_configs(TLA_DIR)
-    assert len(configs) == 30
+    assert len(configs) == 38
     by_name = {c["config"].name: c["expected"] for c in configs}
     assert by_name["CnsAutopilotKillSwitch_Fixed.cfg"] == "pass"
     assert by_name["CnsAutopilotKillSwitch_Buggy.cfg"] == "fail"
@@ -400,7 +400,7 @@ def test_tla_kill_switch_spec_invariants_and_12_configs() -> None:
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
     assert payload["ok"] is True
-    assert len(payload["configs"]) == 30
+    assert len(payload["configs"]) == 38
 
 
 # ---------------------------------------------------------------------------
