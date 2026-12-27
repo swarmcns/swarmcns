@@ -345,8 +345,29 @@ def _update_repo_config_storage(
     return cfg_path
 
 
+def _is_tombstoned_epic_dir(ep_dir: Path) -> bool:
+    """Return True if ``ep_dir`` carries a ``relocated_to.json`` tombstone."""
+    meta_dir = cns_config.resolve_epic_meta_dir(ep_dir)
+    return (meta_dir / "relocated_to.json").is_file()
+
+
+def _repo_default_scope_policy(repo_root: Path) -> tuple[str, dict[str, Any], list[Any], Any]:
+    """Return ``(default_scope, policy, configured_streams, privacy_mod)``."""
+    try:
+        if __package__:
+            from . import cns_privacy as priv_mod
+        else:  # pragma: no cover
+            import cns_privacy as priv_mod  # type: ignore[no-redef]
+        policy = priv_mod.load_privacy_policy(repo_root)
+        streams = priv_mod._load_all_configured_streams(repo_root)
+        posture = str(policy.get("repo_posture") or "").strip().lower()
+        return ("public" if posture == "public" else "repo_private", policy, streams, priv_mod)
+    except Exception:  # noqa: BLE001
+        return ("repo_private", {}, [], None)
+
+
 def _discover_epic_dirs(repo_root: Path, *, epics: Sequence[str] | None = None) -> list[Path]:
-    """Discover epic directories containing ``_cns/EPIC.md`` or ``_eos/EPIC.md``."""
+    """Discover non-tombstoned epic directories containing ``_cns/EPIC.md`` or ``_eos/EPIC.md``."""
     filter_set = {str(e).strip() for e in (epics or []) if str(e).strip()}
     specs_root = repo_root / "specs"
     candidates: list[Path] = []
@@ -355,6 +376,8 @@ def _discover_epic_dirs(repo_root: Path, *, epics: Sequence[str] | None = None) 
             if not entry.is_dir():
                 continue
             if filter_set and entry.name not in filter_set:
+                continue
+            if _is_tombstoned_epic_dir(entry):
                 continue
             meta_dir = cns_config.resolve_epic_meta_dir(entry)
             if (meta_dir / "EPIC.md").is_file():
@@ -394,11 +417,30 @@ def _is_valid_scope_token(scope: str) -> bool:
         return any(scope.startswith(p) and len(scope) > len(p) for p in ("mount:", "tenant:", "stream:"))
 
 
+def _stricter_scope_pair(scope_a: str, scope_b: str) -> str:
+    if scope_a == scope_b:
+        return scope_a
+    if scope_a == "local_private" or scope_b == "local_private":
+        return "local_private"
+    rank = {"public": 0, "repo_private": 1, "local_private": 2}
+    a_core = scope_a in rank
+    b_core = scope_b in rank
+    if a_core and b_core:
+        return scope_a if rank[scope_a] >= rank[scope_b] else scope_b
+    if a_core and not b_core:
+        return scope_b
+    if b_core and not a_core:
+        return scope_a
+    return "local_private"
+
+
 def _infer_card_scope(
     meta: Mapping[str, Any],
     *,
     epic_meta: Mapping[str, Any] | None = None,
     epic_is_private: bool = False,
+    default_scope: str = "repo_private",
+    mount_default_scope: str | None = None,
 ) -> str:
     """Resolve card ``scope_id`` honoring ``scope_id``, ``visibility``, privacy flags, and epic floor.
 
@@ -437,18 +479,13 @@ def _infer_card_scope(
     elif ep_scope is not None:
         ep_floor = ep_scope
     else:
-        ep_floor = "repo_private"
+        ep_floor = default_scope
+    if mount_default_scope and _is_valid_scope_token(mount_default_scope):
+        ep_floor = _stricter_scope_pair(ep_floor, mount_default_scope)
 
     if card_scope is None:
         return ep_floor
-    if card_scope in ("public", "repo_private", "local_private") and ep_floor in ("public", "repo_private", "local_private"):
-        rank = {"public": 0, "repo_private": 1, "local_private": 2}
-        return card_scope if rank[card_scope] >= rank[ep_floor] else ep_floor
-    # If epic is isolated (tenant:*/mount:*/stream:*) and card only declared core public/repo_private,
-    # inherit the epic's isolated scope; never downgrade an explicit card isolated scope.
-    if card_scope in ("public", "repo_private") and ep_floor not in ("public", "repo_private"):
-        return ep_floor
-    return card_scope
+    return _stricter_scope_pair(card_scope, ep_floor)
 
 
 def _parse_iso_epoch(raw: Any) -> int:
@@ -495,134 +532,260 @@ def rebuild_index(
     presence_indexed = 0
     epics_seen: list[str] = []
 
+    if __package__:
+        from . import cns_storage as _cns_storage
+    else:  # pragma: no cover - direct framework/ import path
+        import cns_storage as _cns_storage  # type: ignore[no-redef]
+
+    repo_default_scope, policy, configured_streams, priv_mod = _repo_default_scope_policy(root)
+    filter_set = {str(e).strip() for e in (epics or []) if str(e).strip()}
+    registry = _cns_storage.StoreRegistry.for_repo(root)
+
     try:
-        epic_dirs = _discover_epic_dirs(root, epics=epics)
+        epic_sources: dict[str, str] = {}
+        # 1. Default mount non-tombstoned epics
+        for ep_dir in _discover_epic_dirs(root, epics=epics):
+            ep_id = ep_dir.name
+            bound_mid = registry.mount_for_epic(ep_id)
+            if bound_mid and bound_mid != _cns_storage.DEFAULT_MOUNT and registry.has_mount(bound_mid):
+                continue
+            epic_sources[ep_id] = _cns_storage.DEFAULT_MOUNT
+
+        # 2. Bound / relocated epics across non-default storage.mounts
+        for mid in registry.list_mounts():
+            if mid == _cns_storage.DEFAULT_MOUNT:
+                continue
+            mreg = registry.get_mount(mid)
+            m_viewer = _cns_storage.ViewerContext.create(
+                viewer_id="cns_scale",
+                visible=frozenset(_cns_storage.CORE_SCOPE_TIERS) | {mreg.default_scope},
+            )
+            for bound_ep in getattr(mreg, "epics", ()) or ():
+                ep_name = str(bound_ep).strip()
+                if not ep_name or (filter_set and ep_name not in filter_set):
+                    continue
+                epic_sources[ep_name] = mid
+            try:
+                mount_entries = mreg.provider.list_refs("specs", viewer=m_viewer, recursive=True)
+            except Exception:  # noqa: BLE001
+                mount_entries = []
+            for entry in mount_entries:
+                lkey = str(getattr(entry.ref, "logical_key", "") or "")
+                parts = lkey.split("/")
+                if (
+                    len(parts) >= 4
+                    and parts[0] == "specs"
+                    and parts[2] in ("_cns", "_eos")
+                    and parts[3] == "EPIC.md"
+                ):
+                    ep_name = parts[1].strip()
+                    if not ep_name or (filter_set and ep_name not in filter_set):
+                        continue
+                    # Skip tombstoned copy on non-authoritative mount
+                    m_root = getattr(mreg, "root_path", None)
+                    if m_root is not None and _is_tombstoned_epic_dir(Path(m_root) / "specs" / ep_name):
+                        continue
+                    if ep_name not in epic_sources or epic_sources[ep_name] == _cns_storage.DEFAULT_MOUNT:
+                        epic_sources[ep_name] = mid
+
         if not epics:
             store.clear_card_index()
-        for ep_dir in epic_dirs:
-            ep_id = ep_dir.name
+        for ep_id in sorted(epic_sources.keys()):
+            mount_id = epic_sources[ep_id]
+            mreg = registry.get_mount(mount_id)
+            m_viewer = _cns_storage.ViewerContext.create(
+                viewer_id="cns_scale",
+                visible=frozenset(_cns_storage.CORE_SCOPE_TIERS) | {mreg.default_scope},
+            )
+            m_root = getattr(mreg, "root_path", None)
+            ep_disk_dir = (Path(m_root) / "specs" / ep_id) if m_root is not None else (root / "specs" / ep_id)
+            try:
+                ep_entries = mreg.provider.list_refs(f"specs/{ep_id}", viewer=m_viewer, recursive=True)
+            except Exception:  # noqa: BLE001
+                ep_entries = []
+            if not ep_entries:
+                continue
+
             epics_seen.append(ep_id)
-            meta_dir = cns_config.resolve_epic_meta_dir(ep_dir)
-            ep_md = meta_dir / "EPIC.md"
             ep_fm: dict[str, Any] = {}
-            if ep_md.is_file() and not ep_md.is_symlink():
-                ep_text = _spi_read_text(root, ep_md)
-                if ep_text is not None:
-                    ep_fm = _parse_front_matter_minimal(ep_text)
-            ep_is_priv = bool(cns_config._is_private_epic_root(ep_dir, repo_root=root))
+            work_entries: list[tuple[str, Any]] = []
+            event_entries: list[tuple[str, Any]] = []
+            has_relocated_tombstone = False
+            for entry in ep_entries:
+                lkey = str(getattr(entry.ref, "logical_key", "") or "")
+                parts = lkey.split("/")
+                if len(parts) == 4 and parts[2] in ("_cns", "_eos") and parts[3] == "relocated_to.json":
+                    has_relocated_tombstone = True
+                    break
+                if len(parts) == 4 and parts[2] in ("_cns", "_eos") and parts[3] == "EPIC.md":
+                    try:
+                        res = mreg.provider.read(entry.ref, viewer=m_viewer)
+                        if isinstance(res, _cns_storage.Readable):
+                            ep_fm = _parse_front_matter_minimal(res.as_text())
+                    except Exception:  # noqa: BLE001
+                        pass
+                elif (
+                    len(parts) == 5
+                    and parts[2] in ("_cns", "_eos")
+                    and parts[3] == "work"
+                    and parts[4].endswith(".md")
+                ):
+                    work_entries.append((parts[4], entry.ref))
+                elif (
+                    len(parts) >= 6
+                    and parts[2] in ("_cns", "_eos")
+                    and parts[3] == "events"
+                    and parts[4] == "cards"
+                    and lkey.endswith(".jsonl")
+                ):
+                    event_entries.append((parts[-1], entry.ref))
+
+            if has_relocated_tombstone:
+                epics_seen.pop()
+                continue
+
+            ep_is_priv = bool(cns_config._is_private_epic_root(ep_disk_dir, repo_root=root))
+            if not ep_is_priv and priv_mod is not None:
+                try:
+                    ep_is_priv = bool(
+                        priv_mod.is_epic_in_private_stream(
+                            root, ep_disk_dir, policy=policy, configured_streams=configured_streams
+                        )
+                    )
+                except Exception:  # noqa: BLE001
+                    ep_is_priv = False
+            mount_def_scope = (
+                str(mreg.default_scope) if mount_id != _cns_storage.DEFAULT_MOUNT else None
+            )
             card_scope_map: dict[str, str] = {}
-            work_dir = meta_dir / "work"
             if epics:
                 store.clear_card_index(epic_id=ep_id)
-            if work_dir.is_dir():
-                for md_path in sorted(work_dir.glob("*.md")):
-                    if md_path.is_symlink():
-                        continue
-                    text = _spi_read_text(root, md_path)
-                    if text is None:
-                        continue
-                    fm = _parse_front_matter_minimal(text)
-                    card_id = str(fm.get("id") or md_path.stem).strip()
-                    card_uid = f"{ep_id}/{card_id}"
-                    scope_id = _infer_card_scope(fm, epic_meta=ep_fm, epic_is_private=ep_is_priv)
-                    card_scope_map[card_id] = scope_id
-                    status = str(fm.get("status") or "todo").strip().lower()
-                    owner = str(fm.get("owner") or "").strip() or None
-                    claim_epoch = fm.get("claim_epoch")
-                    epoch_int = int(claim_epoch) if isinstance(claim_epoch, int) and not isinstance(claim_epoch, bool) else 0
-                    owns_raw = fm.get("owns_paths")
-                    owns = [str(p).strip() for p in owns_raw if str(p).strip()] if isinstance(owns_raw, list) else []
-                    deps_raw = fm.get("depends_on")
-                    deps = [str(d).strip() for d in deps_raw if str(d).strip()] if isinstance(deps_raw, list) else []
+            for fname, ref in sorted(work_entries, key=lambda pair: pair[0]):
+                try:
+                    res = mreg.provider.read(ref, viewer=m_viewer)
+                except Exception:  # noqa: BLE001
+                    continue
+                if not isinstance(res, _cns_storage.Readable):
+                    continue
+                text = res.as_text()
+                fm = _parse_front_matter_minimal(text)
+                card_stem = fname[:-3] if fname.endswith(".md") else fname
+                card_id = str(fm.get("id") or card_stem).strip()
+                card_uid = f"{ep_id}/{card_id}"
+                scope_id = _infer_card_scope(
+                    fm,
+                    epic_meta=ep_fm,
+                    epic_is_private=ep_is_priv,
+                    default_scope=repo_default_scope,
+                    mount_default_scope=mount_def_scope,
+                )
+                card_scope_map[card_id] = scope_id
+                status = str(fm.get("status") or "todo").strip().lower()
+                owner = str(fm.get("owner") or "").strip() or None
+                claim_epoch = fm.get("claim_epoch")
+                epoch_int = int(claim_epoch) if isinstance(claim_epoch, int) and not isinstance(claim_epoch, bool) else 0
+                owns_raw = fm.get("owns_paths")
+                owns = [str(p).strip() for p in owns_raw if str(p).strip()] if isinstance(owns_raw, list) else []
+                deps_raw = fm.get("depends_on")
+                deps = [str(d).strip() for d in deps_raw if str(d).strip()] if isinstance(deps_raw, list) else []
 
-                    store.upsert_card_index(
-                        epic_id=ep_id,
-                        card_id=card_id,
-                        card_uid=card_uid,
-                        scope_id=scope_id,
-                        status=status,
-                        owner=owner,
-                        claim_epoch=epoch_int,
-                        priority=str(fm.get("priority") or ""),
-                        stage=str(fm.get("stage") or ""),
-                        owns_paths=owns,
-                        depends_on=deps,
-                        meta=fm,
+                store.upsert_card_index(
+                    epic_id=ep_id,
+                    card_id=card_id,
+                    card_uid=card_uid,
+                    scope_id=scope_id,
+                    status=status,
+                    owner=owner,
+                    claim_epoch=epoch_int,
+                    priority=str(fm.get("priority") or ""),
+                    stage=str(fm.get("stage") or ""),
+                    owns_paths=owns,
+                    depends_on=deps,
+                    meta=fm,
+                )
+                cards_indexed += 1
+                if proj_records_by_scope is not None:
+                    proj_records_by_scope.setdefault(scope_id, []).append(
+                        {
+                            "epic_id": ep_id,
+                            "card_id": card_id,
+                            "card_uid": card_uid,
+                            "scope_id": scope_id,
+                            "status": status,
+                            "owner": owner,
+                            "claim_epoch": epoch_int,
+                            "priority": str(fm.get("priority") or ""),
+                            "stage": str(fm.get("stage") or ""),
+                            "depends_on": deps,
+                            "title": str(fm.get("title") or ""),
+                        }
                     )
-                    cards_indexed += 1
-                    if proj_records_by_scope is not None:
-                        proj_records_by_scope.setdefault(scope_id, []).append(
-                            {
-                                "epic_id": ep_id,
-                                "card_id": card_id,
-                                "card_uid": card_uid,
-                                "scope_id": scope_id,
-                                "status": status,
-                                "owner": owner,
-                                "claim_epoch": epoch_int,
-                                "priority": str(fm.get("priority") or ""),
-                                "stage": str(fm.get("stage") or ""),
-                                "depends_on": deps,
-                                "title": str(fm.get("title") or ""),
-                            }
-                        )
 
-                    if deps:
-                        store.replace_card_edges(
-                            epic_id=ep_id,
-                            from_card_id=card_id,
-                            edges=[(d, "depends_on") for d in deps],
-                        )
-                        edges_indexed += len(deps)
+                if deps:
+                    store.replace_card_edges(
+                        epic_id=ep_id,
+                        from_card_id=card_id,
+                        edges=[(d, "depends_on") for d in deps],
+                    )
+                    edges_indexed += len(deps)
 
-                    if status == "in_progress" and owner and owns:
-                        for pat in owns:
-                            store.upsert_path_trie_lease(
-                                pattern=pat,
-                                scope_id=scope_id,
-                                holder=owner,
-                                card_uid=card_uid,
-                                claim_epoch=epoch_int,
-                                lease_mode="exclusive",
-                                status="active",
-                            )
-                            leases_indexed += 1
+                if status == "in_progress" and owner and owns:
+                    for pat in owns:
+                        store.upsert_path_trie_lease(
+                            pattern=pat,
+                            scope_id=scope_id,
+                            holder=owner,
+                            card_uid=card_uid,
+                            claim_epoch=epoch_int,
+                            lease_mode="exclusive",
+                            status="active",
+                        )
+                        leases_indexed += 1
 
             # Replay sharded card event logs
-            ev_root = meta_dir / "events" / "cards"
-            if ev_root.is_dir():
-                for ev_file in sorted(ev_root.rglob("*.jsonl")):
-                    if ev_file.is_symlink():
+            ev_fallback = (
+                "local_private"
+                if ep_is_priv
+                else (
+                    _stricter_scope_pair(repo_default_scope, mount_def_scope)
+                    if mount_def_scope
+                    else repo_default_scope
+                )
+            )
+            for ev_fname, ev_ref in sorted(event_entries, key=lambda pair: pair[0]):
+                try:
+                    res = mreg.provider.read(ev_ref, viewer=m_viewer)
+                except Exception:  # noqa: BLE001
+                    continue
+                if not isinstance(res, _cns_storage.Readable):
+                    continue
+                raw_text = res.as_text()
+                ev_stem = ev_fname[:-6] if ev_fname.endswith(".jsonl") else ev_fname
+                for raw_line in raw_text.splitlines():
+                    s = raw_line.strip()
+                    if not s:
                         continue
-                    raw_text = _spi_read_text(root, ev_file)
-                    if raw_text is None:
+                    try:
+                        ev = json.loads(s)
+                    except json.JSONDecodeError:
                         continue
-                    raw_lines = raw_text.splitlines()
-                    for raw_line in raw_lines:
-                        s = raw_line.strip()
-                        if not s:
-                            continue
-                        try:
-                            ev = json.loads(s)
-                        except json.JSONDecodeError:
-                            continue
-                        if not isinstance(ev, dict):
-                            continue
-                        cid = str(ev.get("card_id") or ev_file.stem)
-                        raw_ev_scope = str(ev.get("scope_id") or "").strip()
-                        if raw_ev_scope:
-                            ev_scope = raw_ev_scope if _is_valid_scope_token(raw_ev_scope) else "local_private"
-                        else:
-                            ev_scope = card_scope_map.get(cid, "local_private" if ep_is_priv else "repo_private")
-                        store.append_card_event_index(
-                            epic_id=ep_id,
-                            card_id=cid,
-                            scope_id=ev_scope,
-                            event_type=str(ev.get("event") or ev.get("event_type") or "transition"),
-                            payload=ev,
-                            created_at=str(ev.get("ts") or _utc_now_iso()),
-                        )
-                        events_indexed += 1
+                    if not isinstance(ev, dict):
+                        continue
+                    cid = str(ev.get("card_id") or ev_stem)
+                    raw_ev_scope = str(ev.get("scope_id") or "").strip()
+                    if raw_ev_scope:
+                        ev_scope = raw_ev_scope if _is_valid_scope_token(raw_ev_scope) else "local_private"
+                    else:
+                        ev_scope = card_scope_map.get(cid, ev_fallback)
+                    store.append_card_event_index(
+                        epic_id=ep_id,
+                        card_id=cid,
+                        scope_id=ev_scope,
+                        event_type=str(ev.get("event") or ev.get("event_type") or "transition"),
+                        payload=ev,
+                        created_at=str(ev.get("ts") or _utc_now_iso()),
+                    )
+                    events_indexed += 1
 
         # Rehydrate presence.json into board.sqlite when present
         board_dir = cns_config.resolve_repo_state_dir(root, ".cns-board", for_write=False)

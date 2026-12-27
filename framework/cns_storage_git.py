@@ -749,6 +749,7 @@ class GitPlainStore:
         default_scope: ScopeId | None = None,
         scope_resolver: Callable[[ObjRef, Path], ScopeId] | None = None,
         fsync_mode: str = "strict",
+        allow_plaintext_disk_index: bool = True,
     ) -> None:
         validate_mount_id(mount_id)
         if fsync_mode not in VALID_FSYNC_MODES:
@@ -764,6 +765,7 @@ class GitPlainStore:
         self._default_scope: ScopeId = eff_default_scope
         self._scope_resolver = scope_resolver
         self._fsync_mode: str = fsync_mode
+        self._allow_plaintext_disk_index: bool = bool(allow_plaintext_disk_index)
         self._caps = StoreCapabilities(
             backend_id=DEFAULT_BACKEND,
             posix_path_backed=True,
@@ -773,7 +775,7 @@ class GitPlainStore:
             supports_worktrees=True,
             supports_git_history=True,
             supports_locking=True,
-            allow_plaintext_disk_index=True,
+            allow_plaintext_disk_index=self._allow_plaintext_disk_index,
         )
         self._lock = _repo_lock_for(self._repo_root)
         self._repo_root_str: str = str(self._repo_root)

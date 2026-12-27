@@ -15826,7 +15826,10 @@ def _build_tool_registry() -> dict[str, McpToolSpec]:
                     "path_params": {"type": "object", "description": "Optional path parameter values."},
                     "query_params": {"type": "object", "description": "Optional query parameter values."},
                     "header_params": {"type": "object", "description": "Optional non-auth header values."},
-                    "json_body": {"description": "Optional JSON request body."},
+                    "json_body": {
+                        "type": ["object", "array", "string", "number", "boolean", "null"],
+                        "description": "Optional JSON request body.",
+                    },
                     "execute": {"type": "boolean", "description": "Execute live HTTP call when true; defaults to false (safe dry-run preview)."},
                     "exclude_private": {"type": "boolean", "description": "Scrub host paths from output."},
                 },
@@ -16966,7 +16969,12 @@ class CnsMcpServer:
             ):
                 ap_actor = target_server.caller_identity or target_server.agent
                 ap_target = cns_action_policy.infer_target_resource(handler_args)
-                ap_scope = cns_action_policy.infer_scope_id(handler_args, default="repo_private")
+                ap_scope = cns_action_policy.resolve_target_scope_id(
+                    target_server.repo_root,
+                    handler_args,
+                    tool=clean_name,
+                    default="repo_private",
+                )
                 try:
                     ap_decision = cns_action_policy.evaluate_action_policy(
                         target_server.repo_root,

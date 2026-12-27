@@ -1575,10 +1575,12 @@ class StoreRegistry:
         has_storage_plugins = bool(ext_enabled and isinstance(ext_cfg, Mapping) and ext_cfg.get("storage_plugins"))
 
         default_backend_val = ""
+        top_allow_disk_idx = True
         if isinstance(storage_cfg, Mapping):
             default_backend_val = str(
                 storage_cfg.get("default_backend") or storage_cfg.get("backend") or ""
             ).strip()
+            top_allow_disk_idx = bool(storage_cfg.get("allow_plaintext_disk_index", True))
 
         raw_mounts = storage_cfg.get("mounts") if isinstance(storage_cfg, Mapping) else None
         mount_entries: list[tuple[str, Mapping[str, Any]]] = []
@@ -1653,6 +1655,9 @@ class StoreRegistry:
                 else:
                     mount_path = root
                 m_scope = validate_scope_id(m_scope_raw or SCOPE_PUBLIC)
+                allow_disk_idx = top_allow_disk_idx and bool(
+                    mspec.get("allow_plaintext_disk_index", True)
+                )
                 if __package__:
                     from . import cns_storage_git as _gp_mod
                 else:
@@ -1661,6 +1666,7 @@ class StoreRegistry:
                     mount_path,
                     mount_id=mid,
                     default_scope=m_scope,
+                    allow_plaintext_disk_index=allow_disk_idx,
                 )
                 return store, mount_path, m_scope
             if backend_name == "companion_git":
@@ -1671,6 +1677,9 @@ class StoreRegistry:
                 if not mount_path.is_absolute():
                     mount_path = root / mount_path
                 m_scope = validate_scope_id(m_scope_raw or SCOPE_REPO_PRIVATE)
+                allow_disk_idx = top_allow_disk_idx and bool(
+                    mspec.get("allow_plaintext_disk_index", True)
+                )
                 if companion_mod is None:
                     if __package__:
                         from . import cns_storage_companion_git as companion_mod
@@ -1681,6 +1690,7 @@ class StoreRegistry:
                     mount_id=mid,
                     primary_repo_root=root,
                     default_scope=m_scope,
+                    allow_plaintext_disk_index=allow_disk_idx,
                 )
                 return store, store.mount_root, m_scope
             if backend_name == "sqlite_local":
@@ -1696,7 +1706,9 @@ class StoreRegistry:
                         cand = Path(raw_db_dir.strip()).expanduser()
                         db_dir_path = cand if cand.is_absolute() else (root / cand)
                 m_scope = validate_scope_id(m_scope_raw or SCOPE_REPO_PRIVATE)
-                allow_disk_idx = bool(mspec.get("allow_plaintext_disk_index", True))
+                allow_disk_idx = top_allow_disk_idx and bool(
+                    mspec.get("allow_plaintext_disk_index", True)
+                )
                 if sqlite_mod is None:
                     if __package__:
                         from . import cns_storage_sqlite as sqlite_mod
@@ -1735,7 +1747,7 @@ class StoreRegistry:
                 default_scope_override = validate_scope_id(raw_def_sc.strip())
         if provider is None:
             if not default_backend_val or default_backend_val == DEFAULT_BACKEND:
-                if default_scope_override is not None:
+                if default_scope_override is not None or not top_allow_disk_idx:
                     try:
                         if __package__:
                             from . import cns_storage_git as _git_plain_mod
@@ -1745,6 +1757,7 @@ class StoreRegistry:
                             root,
                             mount_id=DEFAULT_MOUNT,
                             default_scope=default_scope_override,
+                            allow_plaintext_disk_index=top_allow_disk_idx,
                         )
                     except ImportError:
                         provider = None

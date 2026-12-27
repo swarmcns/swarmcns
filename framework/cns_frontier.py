@@ -1400,6 +1400,172 @@ def _load_module_hooks_map(
     return out
 
 
+_CORE_SCOPE_RANK: dict[str, int] = {
+    cns_storage.SCOPE_PUBLIC: 0,
+    cns_storage.SCOPE_REPO_PRIVATE: 1,
+    cns_storage.SCOPE_LOCAL_PRIVATE: 2,
+}
+
+
+def _stricter_scope(scope_a: Any, scope_b: Any) -> str:
+    """Fail-closed scope join: returns the stricter scope (or ``local_private`` on conflict)."""
+    a = _normalize_scope_fail_closed(scope_a, default=cns_storage.SCOPE_LOCAL_PRIVATE)
+    b = _normalize_scope_fail_closed(scope_b, default=cns_storage.SCOPE_LOCAL_PRIVATE)
+    if a == b:
+        return a
+    if a == cns_storage.SCOPE_LOCAL_PRIVATE or b == cns_storage.SCOPE_LOCAL_PRIVATE:
+        return cns_storage.SCOPE_LOCAL_PRIVATE
+    a_core = a in _CORE_SCOPE_RANK
+    b_core = b in _CORE_SCOPE_RANK
+    if a_core and b_core:
+        return a if _CORE_SCOPE_RANK[a] >= _CORE_SCOPE_RANK[b] else b
+    if a_core and not b_core:
+        return b
+    if b_core and not a_core:
+        return a
+    # Two distinct isolated namespaces (e.g., tenant:a vs mount:b) fail closed.
+    return cns_storage.SCOPE_LOCAL_PRIVATE
+
+
+def _resolve_epic_mount_scope(
+    root: Path,
+    ep: Any,
+    *,
+    registry: cns_storage.StoreRegistry | None,
+) -> str | None:
+    """Return a non-default mount's ``default_scope`` if ``ep`` lives on or binds to that mount."""
+    if registry is None:
+        return None
+    ep_candidates: list[str] = []
+    ep_name = str(getattr(ep, "name", "") or "").strip()
+    if ep_name:
+        ep_candidates.append(ep_name)
+    ep_root_raw = getattr(ep, "root", None)
+    if ep_root_raw is not None:
+        ep_dir_name = Path(ep_root_raw).name.strip()
+        if ep_dir_name and ep_dir_name not in ep_candidates:
+            ep_candidates.append(ep_dir_name)
+    for cand_id in ep_candidates:
+        mount_id = registry.mount_for_epic(cand_id)
+        if mount_id and mount_id != cns_storage.DEFAULT_MOUNT and registry.has_mount(mount_id):
+            mreg = registry.get_mount(mount_id)
+            return _normalize_scope_fail_closed(
+                getattr(mreg, "default_scope", None),
+                default=cns_storage.SCOPE_LOCAL_PRIVATE,
+            )
+    if ep_root_raw is None:
+        return None
+    try:
+        ep_root_res = Path(ep_root_raw).expanduser().resolve()
+    except OSError:
+        return cns_storage.SCOPE_LOCAL_PRIVATE
+    matched_scope: str | None = None
+    for mid in registry.list_mounts():
+        if mid == cns_storage.DEFAULT_MOUNT:
+            continue
+        try:
+            mreg = registry.get_mount(mid)
+            m_root = getattr(mreg, "root_path", None)
+            if m_root is None:
+                continue
+            m_root_res = Path(m_root).expanduser().resolve()
+            if ep_root_res == m_root_res or m_root_res in ep_root_res.parents:
+                ms = _normalize_scope_fail_closed(
+                    getattr(mreg, "default_scope", None),
+                    default=cns_storage.SCOPE_LOCAL_PRIVATE,
+                )
+                matched_scope = ms if matched_scope is None else _stricter_scope(matched_scope, ms)
+        except Exception:  # noqa: BLE001
+            return cns_storage.SCOPE_LOCAL_PRIVATE
+    return matched_scope
+
+
+def _resolve_authoritative_epic_scope(
+    root: Path,
+    ep: Any,
+    *,
+    epic_mod: Any,
+    registry: cns_storage.StoreRegistry | None,
+    ep_is_priv: bool,
+) -> str:
+    """Resolve epic scope from ``EPIC.md``, private-stream root, and mount ``default_scope``."""
+    ep_scope = cns_storage.SCOPE_LOCAL_PRIVATE if ep_is_priv else cns_storage.SCOPE_PUBLIC
+    if registry is None:
+        return cns_storage.SCOPE_LOCAL_PRIVATE
+    try:
+        raw_ep_scope = epic_mod._resolve_epic_scope_from_disk(root, ep, is_priv=ep_is_priv)
+        ep_scope = _normalize_scope_fail_closed(
+            raw_ep_scope, default=cns_storage.SCOPE_LOCAL_PRIVATE
+        )
+    except Exception:  # noqa: BLE001
+        return cns_storage.SCOPE_LOCAL_PRIVATE
+    mount_scope = _resolve_epic_mount_scope(root, ep, registry=registry)
+    if mount_scope is not None:
+        ep_scope = _stricter_scope(ep_scope, mount_scope)
+    if ep_is_priv:
+        ep_scope = _stricter_scope(ep_scope, cns_storage.SCOPE_LOCAL_PRIVATE)
+    return ep_scope
+
+
+def _build_epic_scope_map(
+    root: Path,
+    *,
+    registry: cns_storage.StoreRegistry | None = None,
+) -> dict[str, str]:
+    """Return ``{epic_name: authoritative_scope_id}`` across all board epics."""
+    try:
+        if __package__:
+            from . import cns_privacy
+            from . import epic as epic_mod
+        else:  # pragma: no cover
+            import cns_privacy  # type: ignore[no-redef]
+            import epic as epic_mod  # type: ignore[no-redef]
+    except Exception:  # noqa: BLE001
+        return {}
+    eff_reg = registry if registry is not None else _get_registry_safe(root, None)
+    policy = cns_privacy.load_privacy_policy(root)
+    configured_streams = cns_privacy._load_all_configured_streams(root)
+    out: dict[str, str] = {}
+    try:
+        epics = epic_mod._iter_repo_epics_for_board(root)
+    except Exception:  # noqa: BLE001
+        return out
+    for ep in epics:
+        ep_keys: list[str] = []
+        ep_name = str(getattr(ep, "name", "") or "").strip()
+        if ep_name:
+            ep_keys.append(ep_name)
+        ep_root_raw = getattr(ep, "root", None)
+        if ep_root_raw is not None:
+            ep_dir_name = Path(ep_root_raw).name.strip()
+            if ep_dir_name and ep_dir_name not in ep_keys:
+                ep_keys.append(ep_dir_name)
+        if not ep_keys:
+            continue
+        try:
+            ep_is_priv = bool(cns_config._is_private_epic_root(ep.root, repo_root=root))
+            in_priv_stream = bool(
+                cns_privacy.is_epic_in_private_stream(
+                    root, ep.root, policy=policy, configured_streams=configured_streams
+                )
+            )
+            ep_scope = _resolve_authoritative_epic_scope(
+                root,
+                ep,
+                epic_mod=epic_mod,
+                registry=eff_reg,
+                ep_is_priv=(ep_is_priv or in_priv_stream),
+            )
+        except Exception:  # noqa: BLE001
+            ep_scope = cns_storage.SCOPE_LOCAL_PRIVATE
+        for key in ep_keys:
+            if key in out:
+                out[key] = _stricter_scope(out[key], ep_scope)
+            else:
+                out[key] = ep_scope
+    return out
+
+
 def _project_lean_adapter(
     root: Path,
     hooks_map: Mapping[str, Any],
@@ -1434,7 +1600,10 @@ def _project_lean_adapter(
         except Exception:  # noqa: BLE001
             pass
 
+    epic_scopes = _build_epic_scope_map(root)
     cards_by_file: dict[str, dict[str, Any]] = {}
+    hidden_files: set[str] = set()
+    card_scopes_by_file: dict[str, str] = {}
     for card in snap.get("cards") or ():
         if not isinstance(card, Mapping):
             continue
@@ -1442,15 +1611,37 @@ def _project_lean_adapter(
             card.get("scope_id"),
             default=cns_storage.SCOPE_PUBLIC,
         )
-        if not _scope_allowed(card_scope, viewer, locked_scopes):
-            continue
+        card_epic = str(card.get("epic") or "").strip()
+        if card_epic and card_epic in epic_scopes:
+            card_scope = _stricter_scope(card_scope, epic_scopes[card_epic])
         owned = card.get("owns_paths") or ()
         if isinstance(owned, str):
             owned = [owned]
+        if not _scope_allowed(card_scope, viewer, locked_scopes):
+            for p in owned:
+                ps = str(p).strip()
+                if ps:
+                    hidden_files.add(ps)
+            if card.get("file"):
+                hidden_files.add(str(card["file"]).strip())
+            continue
         for p in owned:
-            cards_by_file[str(p).strip()] = dict(card)
+            ps = str(p).strip()
+            if ps:
+                cards_by_file[ps] = dict(card)
+                card_scopes_by_file[ps] = (
+                    _stricter_scope(card_scopes_by_file[ps], card_scope)
+                    if ps in card_scopes_by_file
+                    else card_scope
+                )
         if card.get("file"):
-            cards_by_file[str(card["file"]).strip()] = dict(card)
+            fs = str(card["file"]).strip()
+            cards_by_file[fs] = dict(card)
+            card_scopes_by_file[fs] = (
+                _stricter_scope(card_scopes_by_file[fs], card_scope)
+                if fs in card_scopes_by_file
+                else card_scope
+            )
 
     file_to_mod: dict[str, str] = {}
     for sb in snap.get("sorry_burndown") or ():
@@ -1474,12 +1665,19 @@ def _project_lean_adapter(
         if not qn:
             continue
         f_rel = str(rn.get("file") or "")
+        if f_rel and f_rel in hidden_files:
+            continue
         mod_name = file_to_mod.get(f_rel, "")
         card = cards_by_file.get(f_rel) or {}
         node_scope = _normalize_scope_fail_closed(
             card.get("scope_id") or rn.get("scope_id"),
             default=cns_storage.SCOPE_PUBLIC,
         )
+        if f_rel in card_scopes_by_file:
+            node_scope = _stricter_scope(node_scope, card_scopes_by_file[f_rel])
+        rn_epic = str(card.get("epic") or rn.get("epic") or "").strip()
+        if rn_epic and rn_epic in epic_scopes:
+            node_scope = _stricter_scope(node_scope, epic_scopes[rn_epic])
         if not _scope_allowed(node_scope, viewer, locked_scopes):
             continue
 
@@ -1571,16 +1769,19 @@ def _project_experiments_adapter(
     if not isinstance(snap, Mapping):
         return {}
 
+    epic_scopes = _build_epic_scope_map(root)
     nodes_by_id: dict[str, dict[str, Any]] = {}
     card_to_nid: dict[tuple[str, str], str] = {}
 
     for row in snap.get("leaderboard") or ():
         if not isinstance(row, Mapping):
             continue
+        ep_name = str(row.get("epic") or "").strip()
         row_scope = _normalize_scope_fail_closed(row.get("scope_id"), default=cns_storage.SCOPE_PUBLIC)
+        if ep_name and ep_name in epic_scopes:
+            row_scope = _stricter_scope(row_scope, epic_scopes[ep_name])
         if not _scope_allowed(row_scope, viewer, locked_scopes):
             continue
-        ep_name = str(row.get("epic") or "").strip()
         cid = str(row.get("id") or row.get("card_id") or "").strip()
         if not cid:
             continue
@@ -1662,10 +1863,12 @@ def _project_experiments_adapter(
     for lrow in snap.get("recent_ledger") or ():
         if not isinstance(lrow, Mapping):
             continue
+        ep_name = str(lrow.get("epic") or "").strip()
         l_scope = _normalize_scope_fail_closed(lrow.get("scope_id"), default=cns_storage.SCOPE_PUBLIC)
+        if ep_name and ep_name in epic_scopes:
+            l_scope = _stricter_scope(l_scope, epic_scopes[ep_name])
         if not _scope_allowed(l_scope, viewer, locked_scopes):
             continue
-        ep_name = str(lrow.get("epic") or "").strip()
         cid = str(lrow.get("card_id") or lrow.get("id") or "").strip()
         if not cid:
             continue
@@ -1768,6 +1971,7 @@ def _project_theory_adapter(
         if rel in ("supports", "derives_from", "supersedes"):
             parents_by_dst[dst].append(f"theory:{src}")
 
+    epic_scopes = _build_epic_scope_map(root)
     nodes_by_id: dict[str, dict[str, Any]] = {}
     for rn in snap.get("nodes") or ():
         if not isinstance(rn, Mapping):
@@ -1775,7 +1979,10 @@ def _project_theory_adapter(
         key = str(rn.get("key") or "").strip()
         if not key:
             continue
+        rn_epic = str(rn.get("epic") or "").strip()
         node_scope = _normalize_scope_fail_closed(rn.get("scope_id"), default=cns_storage.SCOPE_PUBLIC)
+        if rn_epic and rn_epic in epic_scopes:
+            node_scope = _stricter_scope(node_scope, epic_scopes[rn_epic])
         if not _scope_allowed(node_scope, viewer, locked_scopes):
             continue
 
@@ -2531,18 +2738,28 @@ def _project_delivery_adapter(
     except Exception:  # noqa: BLE001
         return {}, []
 
+    registry = _get_registry_safe(root, None)
     nodes_by_id: dict[str, dict[str, Any]] = {}
     visible_card_keys: set[tuple[str, str]] = set()
     for ep in epics:
         try:
-            if excl_priv and cns_privacy.is_epic_in_private_stream(
-                root, ep.root, policy=policy, configured_streams=configured_streams
-            ):
+            in_priv_stream = bool(
+                excl_priv
+                and cns_privacy.is_epic_in_private_stream(
+                    root, ep.root, policy=policy, configured_streams=configured_streams
+                )
+            )
+            if in_priv_stream:
                 continue
-            ep_scope_raw = None
-            if hasattr(ep, "meta") and isinstance(ep.meta, Mapping):
-                ep_scope_raw = ep.meta.get("scope_id")
-            if ep_scope_raw and not _scope_allowed(ep_scope_raw, viewer, locked_scopes):
+            ep_is_priv = bool(cns_config._is_private_epic_root(ep.root, repo_root=root))
+            ep_scope = _resolve_authoritative_epic_scope(
+                root,
+                ep,
+                epic_mod=epic_mod,
+                registry=registry,
+                ep_is_priv=ep_is_priv,
+            )
+            if not _scope_allowed(ep_scope, viewer, locked_scopes):
                 continue
             cards, _errs = epic_mod.load_cards(ep)
         except Exception:  # noqa: BLE001
@@ -2559,17 +2776,18 @@ def _project_delivery_adapter(
                 card_meta=meta, policy=policy, repo_root=root
             ):
                 continue
-            raw_scope = meta.get("scope_id") or ep_scope_raw
-            if raw_scope is None:
-                vis_raw = str(meta.get("visibility") or "").strip().lower()
-                if vis_raw in ("private", "local_private"):
-                    c_scope = cns_storage.SCOPE_LOCAL_PRIVATE
-                elif vis_raw in ("repo_private", "internal"):
-                    c_scope = cns_storage.SCOPE_REPO_PRIVATE
-                else:
-                    c_scope = cns_storage.SCOPE_PUBLIC
-            else:
-                c_scope = _normalize_scope_fail_closed(raw_scope, default=cns_storage.SCOPE_LOCAL_PRIVATE)
+            raw_card_scope = epic_mod._resolve_scope_from_front_matter(
+                meta,
+                fallback_scope=ep_scope,
+                is_priv=ep_is_priv,
+            )
+            c_scope = _stricter_scope(
+                ep_scope,
+                _normalize_scope_fail_closed(
+                    raw_card_scope,
+                    default=cns_storage.SCOPE_LOCAL_PRIVATE,
+                ),
+            )
             if not _scope_allowed(c_scope, viewer, locked_scopes):
                 continue
             st_raw = str(getattr(card, "status", "") or meta.get("status") or "todo").strip().lower()

@@ -55,13 +55,23 @@ except ImportError:  # pragma: no cover - package-relative fallback
     except ImportError:  # pragma: no cover
         cns_config = None  # type: ignore[assignment]
 
-try:
-    import cns_extensions  # type: ignore[import-not-found]
-except ImportError:  # pragma: no cover - package-relative fallback
+_cns_extensions_cache: Any = False
+
+
+def _get_cns_extensions() -> Any:
+    """Lazily import ``cns_extensions`` so CLI startup stays zero-extension."""
+    global _cns_extensions_cache
+    if _cns_extensions_cache is not False:
+        return _cns_extensions_cache
     try:
-        from . import cns_extensions  # type: ignore[no-redef]
-    except ImportError:  # pragma: no cover
-        cns_extensions = None  # type: ignore[assignment]
+        import cns_extensions as _ext_mod  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover - package-relative fallback
+        try:
+            from . import cns_extensions as _ext_mod  # type: ignore[no-redef]
+        except ImportError:  # pragma: no cover
+            _ext_mod = None  # type: ignore[assignment]
+    _cns_extensions_cache = _ext_mod
+    return _ext_mod
 
 try:
     import cns_llm_router  # type: ignore[import-not-found]
@@ -593,21 +603,40 @@ def _resolve_repo_root(repo_root: Path | str) -> Path:
     return raw.resolve()
 
 
+def _resolve_state_root(repo_root: Path | str) -> Path:
+    """Resolve primary Git checkout root for shared ``.cns-local/`` vault & audit state."""
+    resolved = _resolve_repo_root(repo_root)
+    try:
+        if __package__:
+            from . import cns_board as _board_mod
+        else:  # pragma: no cover
+            import cns_board as _board_mod  # type: ignore[no-redef]
+        primary = Path(_board_mod.resolve_primary_repo_root(resolved)).expanduser()
+        if primary.is_symlink():
+            raise CredentialGatewayCustodyError(f"Refusing symlinked primary repo_root: {primary}")
+        return primary.resolve()
+    except CredentialGatewayCustodyError:
+        raise
+    except Exception:  # noqa: BLE001
+        return resolved
+
+
 def _resolve_local_state_dir(repo_root: Path) -> Path:
+    primary = _resolve_state_root(repo_root)
     if cns_config is not None and hasattr(cns_config, "resolve_repo_state_dir"):
-        return Path(cns_config.resolve_repo_state_dir(repo_root, ".cns-local", ".cns-local", for_write=True))
-    return repo_root / ".cns-local"
+        return Path(cns_config.resolve_repo_state_dir(primary, ".cns-local", ".cns-local", for_write=True))
+    return primary / ".cns-local"
 
 
 def resolve_vault_dir(repo_root: Path | str) -> Path:
-    """Return ``<repo_root>/.cns-local/vault`` path."""
-    root = _resolve_repo_root(repo_root)
+    """Return ``<primary_repo_root>/.cns-local/vault`` path."""
+    root = _resolve_state_root(repo_root)
     return _resolve_local_state_dir(root) / VAULT_DIRNAME
 
 
 def resolve_audit_log_path(repo_root: Path | str) -> Path:
-    """Return ``<repo_root>/.cns-local/cred_gateway_audit.jsonl`` path."""
-    root = _resolve_repo_root(repo_root)
+    """Return ``<primary_repo_root>/.cns-local/cred_gateway_audit.jsonl`` path."""
+    root = _resolve_state_root(repo_root)
     return _resolve_local_state_dir(root) / AUDIT_FILENAME
 
 
@@ -621,11 +650,12 @@ def _validate_credential_ref(cred_ref: str) -> str:
 
 
 def _storage_store(repo_root: Path) -> Any:
-    return cns_storage_git.GitPlainStore(repo_root)
+    return cns_storage_git.GitPlainStore(_resolve_state_root(repo_root))
 
 
 def _storage_ref(repo_root: Path, target: Path) -> Any:
-    rel = target.relative_to(repo_root).as_posix()
+    primary = _resolve_state_root(repo_root)
+    rel = target.relative_to(primary).as_posix()
     return cns_storage.ObjRef(
         backend=cns_storage.DEFAULT_BACKEND,
         mount=cns_storage.DEFAULT_MOUNT,
@@ -662,7 +692,7 @@ def store_vault_credential(
 
     Never returns the raw secret value.
     """
-    root = _resolve_repo_root(repo_root)
+    root = _resolve_state_root(repo_root)
     clean_ref = _validate_credential_ref(credential_ref)
     if not isinstance(secret_value, str) or not secret_value:
         raise CredentialGatewayCustodyError("Credential value must be a non-empty string.")
@@ -713,7 +743,7 @@ def read_vault_credential(repo_root: Path | str, credential_ref: str) -> dict[st
     Returns ``None`` if absent; raises :class:`CredentialGatewayCustodyError` on
     symlinks or permissive POSIX modes (group/world access bits set).
     """
-    root = _resolve_repo_root(repo_root)
+    root = _resolve_state_root(repo_root)
     clean_ref = _validate_credential_ref(credential_ref)
     cred_path = resolve_vault_dir(root) / f"{clean_ref}.json"
     _assert_not_symlink_chain(cred_path, repo_root=root, label=f"vault entry {clean_ref}")
@@ -757,7 +787,7 @@ def read_vault_credential(repo_root: Path | str, credential_ref: str) -> dict[st
 
 def list_vault_credentials(repo_root: Path | str) -> list[str]:
     """List vault credential ref names only (zero secret values)."""
-    root = _resolve_repo_root(repo_root)
+    root = _resolve_state_root(repo_root)
     vault_dir = resolve_vault_dir(root)
     if not vault_dir.exists() or not vault_dir.is_dir():
         return []
@@ -797,8 +827,9 @@ def resolve_credential(
             "rejections": [],
         }
 
-    if cns_extensions is not None and hasattr(cns_extensions, "resolve_credential_via_custody_hooks"):
-        plugin_hit = cns_extensions.resolve_credential_via_custody_hooks(
+    ext_mod = _get_cns_extensions()
+    if ext_mod is not None and hasattr(ext_mod, "resolve_credential_via_custody_hooks"):
+        plugin_hit = ext_mod.resolve_credential_via_custody_hooks(
             clean_ref,
             context=dict(context or {}),
             repo_root=root,
@@ -847,8 +878,9 @@ def _append_gateway_audit(
     secrets: Iterable[str] = (),
 ) -> Path:
     audit_path = resolve_audit_log_path(repo_root)
+    state_root = _resolve_state_root(repo_root)
     audit_path.parent.mkdir(parents=True, exist_ok=True)
-    _assert_not_symlink_chain(audit_path, repo_root=repo_root, label="cred_gateway_audit.jsonl")
+    _assert_not_symlink_chain(audit_path, repo_root=state_root, label="cred_gateway_audit.jsonl")
 
     scrubbed = scrub_sensitive_obj(dict(entry), secrets=secrets)
     raw_line = scrub_sensitive_text(
