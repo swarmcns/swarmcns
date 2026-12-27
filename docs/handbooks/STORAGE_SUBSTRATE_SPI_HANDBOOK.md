@@ -184,14 +184,16 @@ cns sim-lab --suite multi_silo --json
 
 ### 5.4 Plugin Discovery & Monotonic Hardening (`framework/cns_extensions.py`)
 
-- **`EXTENSION_API_VERSION = "1.1"`** (retaining major-version `1` compatibility).
+- **`EXTENSION_API_VERSION = "1.2"`** (backwards-compatible with `"1.0"` and `"1.1"`, retaining major-version `1` compatibility).
 - **Dual entry-point discovery:** Canonical `"swarmcns.plugins"` plus legacy `"cns_extensions"`, deduplicated by `(package_name, name)` with `"swarmcns.plugins"` winning.
-- **5 Substrate SPI hooks** added to `VALID_EXTENSION_HOOKS`:
+- **Substrate SPI hooks** in `VALID_EXTENSION_HOOKS`:
   - `register_storage_backends`
   - `register_lease_providers`
   - `register_recall_shard_providers`
   - `register_privacy_gate_providers`
   - `register_validate_providers`
+  - `register_projection_sinks` (API `v1.2`)
+  - `relocation_hooks` (API `v1.2`)
 - **Local-first trust anchor:** `evaluate_extension_trust()` and `verify_repo_privacy_pin()` resolve strictly from local `~/.cns` and local `repo_root` configuration before importing or instantiating any plugin. In-repo plugins, unallowlisted plugins under `public` posture, and `HUMAN_ONLY_ESCAPE_TOOLS` registrations are always rejected.
 
 ### 5.5 Per-Scope `RecallShardProvider` & `OpaqueShardStore` (`framework/cns_recall_shards.py`)
@@ -265,7 +267,41 @@ When a mount runs on a non-Git backend such as `sqlite_local`, operations requir
 - **`cns rollback` snapshots & revisions:** Uses `SnapshotProvider` (`pre_claim_snapshots` on `sqlite_local`) and `ChangeSetProvider` (`rev-<n>` tokens) for revision rollback without invoking `git`.
 - **Zero-overhead & zero-subprocess invariants:** Running routine commands on default `git_plain` executes zero `sqlite3` imports and zero `entry_points()` scans. Running migrated secondary workflows on `sqlite_local` executes zero `git` subprocess calls.
 
-### 5.11 Troubleshooting & Operational Limits
+### 5.11 Safe Authoritative Mount Relocation & Materialized Projection Sink SPI (API `1.2`)
+
+#### Safe Authoritative Mount Relocation (`framework/cns_storage_relocate.py`)
+
+Relocate an authoritative epic or stream cleanly across `git_plain`, `companion_git`, `sqlite_local`, and any `swarmcns.plugins` `ArtifactStoreProvider` while enforcing strict `validate_single_authoritative_mount_per_epic()` granularity (never splitting one epic across two writable mounts).
+
+```sh
+# Dry-run first (zero mutations; verifies single-mount ownership, leases, and manifest hash)
+cns storage relocate EPIC_001_DEM --to-mount workbench --dry-run --json
+
+# Apply 4-phase cutover (non-destructive; leaves source read-only with relocated_to tombstone)
+cns storage relocate EPIC_001_DEM --to-mount workbench --apply --json
+
+# Optional reversible archive via transition_bucket (never deletes source files)
+cns storage relocate EPIC_001_DEM --to-mount workbench --apply --archive-source --json
+```
+
+The fail-closed 4-phase state machine mirrors `MountRelocationGateMatrix.lean` (`#106`, `256` states, `0 sorry` / `0 axiom`):
+
+| Phase | Behavior & Fail-Closed Guarantee |
+| :--- | :--- |
+| **1. `QUIESCE`** | Acquires canonical lexicographic mount mutexes via `acquire_multi_mount_mutexes()`, fails closed (`deny_active_lease`) if any active claim or TTL lease exists on source, and writes `.relocating_to.json` marking source read-only. |
+| **2. `COPY_AND_VERIFY`** | Streams all cards, decisions, logs, blobs, and snapshots through `ArtifactStoreProvider` / `SnapshotProvider` to the target mount, verifies 100% object-count and SHA-256 manifest parity, and aborts leaving source intact on any mismatch (`deny_parity_mismatch`). |
+| **3. `ATOMIC_CUTOVER`** | Updates `storage.mounts.<target_mount>.epics` in `cns/cns_repo_config.yaml` atomically via CAS and writes a tracked `relocated_to.json` tombstone on the old mount. |
+| **4. `POST_CUTOVER`** | Performs zero autonomous deletions (source remains read-only by default, or moves reversibly via `transition_bucket` when `--archive-source` is requested), emits exact manual cleanup steps, and invokes registered `relocation_hooks`. |
+
+#### Neutral Read-Only Materialized Projection Sink SPI (`ProjectionSinkProvider`)
+
+External read-only views (search indexes, analytics replicas, dashboards) register via `register_projection_sinks` (`EXTENSION_API_VERSION = "1.2"`, backwards-compatible with `"1.0"` and `"1.1"`):
+
+- **Strict single-SoT read-only:** Projection sinks declare `read_only=True` and `authoritative_writes=False`, and cannot expose write methods (`write_cas`, `append_record`, `write_blob`, `transition_bucket`, `purge_trashed_only`, `delete`, `unlink`). Split-brain dual-writes are rejected.
+- **`ScopeLattice` & `allow_plaintext_disk_index=False` enforcement:** Records are refused if outside the sink's `allowed_scopes` partial order (`deny_scope_lattice`). When a source mount sets `allow_plaintext_disk_index=False`, plaintext projection is refused (`deny_plaintext_projection_disallowed`) unless an explicit non-content metadata allowlist (excluding `title`, `body`, `content`, `description`, `notes`, `reason`, `payload`, `meta`, `owns_paths`, etc.) is declared and validated.
+- **Zero Tier-0 overhead:** `framework/cns_scale.py` skips importing `cns_extensions` and `sqlite3` completely when no projection sink is configured or loaded.
+
+### 5.12 Troubleshooting & Operational Limits
 
 - **No cross-store 2PC:** An epic cannot span two authoritative writable mounts. Split cross-repo work into linked epics using read-only `ObjRef` / `depends_on_repo:` references.
 - **No dynamic `scope=` lock arguments:** Custom plugins or core code calling `acquire_mutex()` must pass a literal `scope="..."` constant; CI's AST ratchet rejects dynamic scope strings and nested same-kind `epic_lock` blocks.

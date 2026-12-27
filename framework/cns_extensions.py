@@ -1,6 +1,7 @@
 """Core Extension & Substrate SPI Hook Boundary for SwarmCNS.
 
-Pure Python stdlib Service Provider Interface (``EXTENSION_API_VERSION = "1.1"``)
+Pure Python stdlib Service Provider Interface (``EXTENSION_API_VERSION = "1.2"``,
+backwards-compatible with ``"1.0"`` and ``"1.1"``)
 enabling external packages depending on ``swarmcns`` (``pip install swarmcns``)
 to register extensions via ``importlib.metadata.entry_points`` using the
 canonical ``"swarmcns.plugins"`` group (with ``"cns_extensions"`` fallback) or
@@ -18,6 +19,8 @@ Supported extension hooks (all optional on an extension object):
   - ``register_recall_shard_providers(context)``
   - ``register_privacy_gate_providers(context)``
   - ``register_validate_providers(context)``
+  - ``register_projection_sinks(context)``
+  - ``relocation_hooks(event, context)``
 
 Security & zero-overhead guarantees:
   1. Cached discovery & lazy loading: when no extensions are installed or
@@ -82,7 +85,7 @@ except ImportError:  # pragma: no cover - package-relative fallback
         cns_trust = None  # type: ignore[assignment]
 
 
-EXTENSION_API_VERSION: str = "1.1"
+EXTENSION_API_VERSION: str = "1.2"
 EXTENSION_API_MAJOR: int = 1
 CANONICAL_PLUGIN_ENTRY_POINT_GROUP: str = "swarmcns.plugins"
 EXTENSION_ENTRY_POINT_GROUP: str = "cns_extensions"
@@ -90,7 +93,7 @@ PLUGIN_ENTRY_POINT_GROUPS: tuple[str, ...] = (
     CANONICAL_PLUGIN_ENTRY_POINT_GROUP,
     EXTENSION_ENTRY_POINT_GROUP,
 )
-SUPPORTED_EXTENSION_API_VERSIONS: tuple[str, ...] = ("1.0", "1.1")
+SUPPORTED_EXTENSION_API_VERSIONS: tuple[str, ...] = ("1.0", "1.1", "1.2")
 
 BUILTIN_STORAGE_BACKENDS: frozenset[str] = frozenset(
     {
@@ -114,6 +117,8 @@ VALID_EXTENSION_HOOKS: tuple[str, ...] = (
     "register_validate_providers",
     "register_action_policy_hooks",
     "register_credential_custody_hooks",
+    "register_projection_sinks",
+    "relocation_hooks",
 )
 
 SPI_PLUGIN_GATE_VERDICTS: tuple[str, ...] = (
@@ -422,6 +427,8 @@ _LOCK = threading.RLock()
 _PROGRAMMATIC_EXTENSIONS: dict[str, tuple[Any, str]] = {}
 _ACTION_POLICY_HOOKS: dict[str, Any] = {}
 _CREDENTIAL_CUSTODY_HOOKS: dict[str, Any] = {}
+_PROJECTION_SINKS: dict[str, Any] = {}
+_RELOCATION_HOOKS: dict[str, Any] = {}
 _EP_CACHE: tuple[Any, ...] | None = None
 _EP_CACHE_READY: bool = False
 _REGISTRY_GENERATION: int = 0
@@ -644,6 +651,8 @@ def clear_registered_extensions() -> None:
         _PROGRAMMATIC_EXTENSIONS.clear()
         _ACTION_POLICY_HOOKS.clear()
         _CREDENTIAL_CUSTODY_HOOKS.clear()
+        _PROJECTION_SINKS.clear()
+        _RELOCATION_HOOKS.clear()
         _EP_CACHE = None
         _EP_CACHE_READY = False
         _LAST_DIAGNOSTICS = []
@@ -4781,6 +4790,515 @@ def resolve_credential_via_custody_hooks(
     }
 
 
+# ---------------------------------------------------------------------------
+# Neutral Read-Only Materialized Projection Sinks & Relocation Hooks (API v1.2)
+# ---------------------------------------------------------------------------
+
+
+def _import_cns_storage() -> Any:
+    if __package__:
+        from . import cns_storage
+        return cns_storage
+    import cns_storage  # type: ignore[no-redef]
+    return cns_storage
+
+
+def _validate_projection_sink_contract(provider: Any) -> tuple[bool, str, str]:
+    """Validate read-only single-SoT ``ProjectionSinkProvider`` contract.
+
+    Returns ``(ok, status_if_bad, reason_if_bad)``.
+    """
+    cs = _import_cns_storage()
+    if provider is None:
+        return (False, "rejected_invalid_manifest", "Projection sink cannot be None.")
+    for forbidden in cs.PROJECTION_FORBIDDEN_WRITE_METHODS:
+        if callable(getattr(provider, forbidden, None)):
+            return (
+                False,
+                "rejected_security_override",
+                f"Projection sink exposes forbidden write method {forbidden!r}.",
+            )
+    for req_method in cs.PROJECTION_SINK_REQUIRED_METHODS:
+        if not callable(getattr(provider, req_method, None)):
+            return (
+                False,
+                "rejected_invalid_manifest",
+                f"Projection sink missing required method {req_method!r}.",
+            )
+    try:
+        cs.assert_projection_sink_read_only(provider, operation="register")
+    except cs.ScopeViolationError as exc:
+        return (False, "rejected_security_override", str(exc))
+    except Exception as exc:  # noqa: BLE001
+        return (False, "rejected_invalid_manifest", f"Projection sink validation failed: {exc}")
+    return (True, "", "")
+
+
+def register_projection_sinks(
+    name: str,
+    provider: Any,
+    *,
+    replace: bool = False,
+) -> str:
+    """Register a read-only :class:`ProjectionSinkProvider` directly (embedded hosts / tests)."""
+    global _REGISTRY_GENERATION
+    clean_name = str(name or "").strip()
+    if not _SAFE_NAME_RE.match(clean_name):
+        raise ExtensionError(
+            f"Invalid projection sink name {clean_name!r}.",
+            status="rejected_invalid_manifest",
+        )
+    if _is_human_only_escape_name(clean_name):
+        raise ExtensionBoundaryError(
+            f"Projection sink name {clean_name!r} matches HUMAN_ONLY_ESCAPE_TOOLS.",
+            status="rejected_human_only_escape",
+        )
+    reserved_ids = BUILTIN_STORAGE_BACKENDS | {"core", "cns_scale", "cns_storage"}
+    if clean_name in reserved_ids:
+        raise ExtensionBoundaryError(
+            f"Projection sink name {clean_name!r} conflicts with built-in provider.",
+            status="rejected_security_override",
+        )
+    ok, bad_status, bad_reason = _validate_projection_sink_contract(provider)
+    if not ok:
+        if bad_status == "rejected_security_override":
+            raise ExtensionBoundaryError(bad_reason, status=bad_status)
+        raise ExtensionError(bad_reason, status=bad_status)
+
+    with _LOCK:
+        if clean_name in _PROJECTION_SINKS and not replace:
+            raise ExtensionError(
+                f"Projection sink {clean_name!r} is already registered (pass replace=True to overwrite).",
+                status="rejected_invalid_manifest",
+            )
+        _PROJECTION_SINKS[clean_name] = provider
+        _REGISTRY_GENERATION += 1
+    return clean_name
+
+
+def unregister_projection_sinks(name: str) -> bool:
+    """Remove a directly registered projection sink by name."""
+    global _REGISTRY_GENERATION
+    clean = str(name or "").strip()
+    with _LOCK:
+        existed = clean in _PROJECTION_SINKS
+        if existed:
+            del _PROJECTION_SINKS[clean]
+            _REGISTRY_GENERATION += 1
+        return existed
+
+
+def clear_projection_sinks() -> None:
+    """Clear all directly registered projection sinks."""
+    global _REGISTRY_GENERATION
+    with _LOCK:
+        _PROJECTION_SINKS.clear()
+        _REGISTRY_GENERATION += 1
+
+
+def has_projection_sinks() -> bool:
+    """Fast O(1) check returning True iff any direct sink or extension might provide projection sinks."""
+    with _LOCK:
+        if _PROJECTION_SINKS:
+            return True
+    return has_installed_extensions()
+
+
+def invoke_projection_sinks(
+    context: Mapping[str, Any] | None = None,
+    *,
+    repo_root: Path | str | None = None,
+    actor_handle: str | None = None,
+    repo_posture: str | None = None,
+    trust_policy: Mapping[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Discover and contract-validate read-only ``ProjectionSinkProvider`` instances."""
+    accepted: list[dict[str, Any]] = []
+    rejections: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    reserved_ids = BUILTIN_STORAGE_BACKENDS | {"core", "cns_scale", "cns_storage"}
+    ctx = dict(context or {})
+
+    with _LOCK:
+        direct_items = list(_PROJECTION_SINKS.items())
+    for sink_id, sink_obj in direct_items:
+        if sink_id in seen_ids or sink_id in reserved_ids:
+            rejections.append(
+                {
+                    "extension": sink_id,
+                    "sink_id": sink_id,
+                    "status": "rejected_security_override",
+                    "reason": f"Projection sink {sink_id!r} conflicts with built-in or existing sink.",
+                }
+            )
+            continue
+        ok, bad_status, bad_reason = _validate_projection_sink_contract(sink_obj)
+        if not ok:
+            rejections.append(
+                {
+                    "extension": sink_id,
+                    "sink_id": sink_id,
+                    "status": bad_status,
+                    "reason": bad_reason,
+                }
+            )
+            continue
+        seen_ids.add(sink_id)
+        accepted.append(
+            {
+                "sink_id": sink_id,
+                "provider": sink_obj,
+                "extension": sink_id,
+            }
+        )
+
+    if not has_installed_extensions():
+        return (accepted, rejections)
+
+    records = discover_extensions(
+        repo_root=repo_root,
+        actor_handle=actor_handle,
+        repo_posture=repo_posture,
+        trust_policy=trust_policy,
+    )
+    for rec in records:
+        if not rec.active:
+            rejections.append({"extension": rec.name, "sink_id": "", "status": rec.status, "reason": rec.reason})
+            continue
+        hook = getattr(rec.extension, "register_projection_sinks", None)
+        if not callable(hook):
+            continue
+        try:
+            returned = _call_spi_hook_flex(hook, dict(ctx))
+        except Exception as exc:  # noqa: BLE001
+            rejections.append(
+                {
+                    "extension": rec.name,
+                    "sink_id": "",
+                    "status": "error_load",
+                    "reason": f"register_projection_sinks failed: {exc}",
+                }
+            )
+            continue
+
+        for idx, (key_hint, item) in enumerate(_iter_returned_spi_items(returned)):
+            default_sid = rec.name if idx == 0 else f"{rec.name}_{idx}"
+            sink_id, provider, _, _ = _extract_provider_and_id(
+                key_hint,
+                item,
+                default_id=default_sid,
+                id_keys=("sink_id", "provider_id", "id", "name"),
+            )
+            clean_id = str(sink_id or "").strip()
+            if not _SAFE_NAME_RE.match(clean_id):
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "sink_id": clean_id,
+                        "status": "rejected_invalid_manifest",
+                        "reason": f"Invalid projection sink_id {clean_id!r}.",
+                    }
+                )
+                continue
+            if _is_human_only_escape_name(clean_id):
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "sink_id": clean_id,
+                        "status": "rejected_human_only_escape",
+                        "reason": f"Projection sink {clean_id!r} matches HUMAN_ONLY_ESCAPE_TOOLS.",
+                    }
+                )
+                continue
+            if clean_id in reserved_ids or clean_id in seen_ids:
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "sink_id": clean_id,
+                        "status": "rejected_security_override",
+                        "reason": f"Projection sink {clean_id!r} conflicts with built-in or existing sink.",
+                    }
+                )
+                continue
+            ok, bad_status, bad_reason = _validate_projection_sink_contract(provider)
+            if not ok:
+                rejections.append(
+                    {
+                        "extension": rec.name,
+                        "sink_id": clean_id,
+                        "status": bad_status,
+                        "reason": bad_reason,
+                    }
+                )
+                continue
+            seen_ids.add(clean_id)
+            accepted.append(
+                {
+                    "sink_id": clean_id,
+                    "provider": provider,
+                    "extension": rec.name,
+                }
+            )
+
+    return (accepted, rejections)
+
+
+def dispatch_projection_event(
+    event: Mapping[str, Any],
+    *,
+    repo_root: Path | str | None = None,
+    source_allow_plaintext_disk_index: bool = True,
+    manifest_metadata_allowlist: Sequence[str] | None = None,
+    actor_handle: str | None = None,
+    repo_posture: str | None = None,
+    trust_policy: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Dispatch a single-SoT read-only projection notification to registered sinks.
+
+    Enforces ``ScopeLattice`` + ``allow_plaintext_disk_index=False`` fail-closed
+    rules before invoking any sink. Zero overhead when no sinks are registered.
+    """
+    if not has_projection_sinks():
+        return {
+            "ok": True,
+            "dispatched": 0,
+            "denied": 0,
+            "results": [],
+            "errors": [],
+            "rejections": [],
+        }
+
+    cs = _import_cns_storage()
+    op = str(event.get("op") or "upsert").strip().lower()
+    scope_id = cs.validate_scope_id(event.get("scope_id") or cs.SCOPE_REPO_PRIVATE)
+    is_write_back = op in ("write", "write_cas", "append", "delete", "purge", "mutate")
+
+    sinks, rejections = invoke_projection_sinks(
+        context={"repo_root": str(repo_root) if repo_root is not None else "", "op": op},
+        repo_root=repo_root,
+        actor_handle=actor_handle,
+        repo_posture=repo_posture,
+        trust_policy=trust_policy,
+    )
+
+    dispatched = 0
+    denied = 0
+    results: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+
+    for entry in sinks:
+        sid = str(entry["sink_id"])
+        provider = entry["provider"]
+        try:
+            sink_caps = provider.capabilities()
+            allowed, verdict, eff_allow = cs.check_projection_sink_admissibility(
+                sink_caps=sink_caps,
+                record_scope=scope_id,
+                source_allow_plaintext_disk_index=source_allow_plaintext_disk_index,
+                manifest_metadata_allowlist=manifest_metadata_allowlist,
+                is_write_back=is_write_back,
+            )
+            if not allowed:
+                denied += 1
+                results.append({"sink_id": sid, "allowed": False, "verdict": verdict})
+                continue
+
+            meta_only = verdict == "allow_metadata_only"
+            if op == "upsert":
+                raw_rec = dict(event.get("record") or {})
+                out_rec = cs.filter_projection_record_metadata(raw_rec, eff_allow) if meta_only else raw_rec
+                res = provider.upsert_projection(
+                    out_rec,
+                    scope_id=scope_id,
+                    source_ref=event.get("source_ref"),
+                    metadata_only=meta_only,
+                )
+            elif op == "remove":
+                entity_id = str(event.get("entity_id") or "").strip()
+                res = provider.remove_projection(entity_id, scope_id=scope_id)
+            elif op == "rebuild":
+                raw_records = list(event.get("records") or ())
+                if meta_only:
+                    out_records = [cs.filter_projection_record_metadata(dict(r), eff_allow) for r in raw_records]
+                else:
+                    out_records = [dict(r) for r in raw_records]
+                res = provider.rebuild_projection(
+                    out_records,
+                    scope_id=scope_id,
+                    metadata_only=meta_only,
+                )
+            else:
+                denied += 1
+                results.append({"sink_id": sid, "allowed": False, "verdict": "deny_unknown_op"})
+                continue
+
+            dispatched += 1
+            results.append(
+                {
+                    "sink_id": sid,
+                    "allowed": True,
+                    "verdict": verdict,
+                    "metadata_only": meta_only,
+                    "result": res,
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            errors.append({"sink_id": sid, "error": type(exc).__name__, "reason": str(exc)})
+
+    return {
+        "ok": len(errors) == 0,
+        "dispatched": dispatched,
+        "denied": denied,
+        "results": results,
+        "errors": errors,
+        "rejections": rejections,
+    }
+
+
+def register_relocation_hooks(
+    name: str,
+    hook: Any,
+    *,
+    replace: bool = False,
+) -> str:
+    """Register a post-cutover mount relocation notification hook directly."""
+    global _REGISTRY_GENERATION
+    clean_name = str(name or "").strip()
+    if not _SAFE_NAME_RE.match(clean_name):
+        raise ExtensionError(
+            f"Invalid relocation hook name {clean_name!r}.",
+            status="rejected_invalid_manifest",
+        )
+    if _is_human_only_escape_name(clean_name):
+        raise ExtensionBoundaryError(
+            f"Relocation hook name {clean_name!r} matches HUMAN_ONLY_ESCAPE_TOOLS.",
+            status="rejected_human_only_escape",
+        )
+    if not callable(hook):
+        raise ExtensionError(
+            f"Relocation hook {clean_name!r} must be callable.",
+            status="rejected_invalid_manifest",
+        )
+    with _LOCK:
+        if clean_name in _RELOCATION_HOOKS and not replace:
+            raise ExtensionError(
+                f"Relocation hook {clean_name!r} is already registered (pass replace=True to overwrite).",
+                status="rejected_invalid_manifest",
+            )
+        _RELOCATION_HOOKS[clean_name] = hook
+        _REGISTRY_GENERATION += 1
+    return clean_name
+
+
+def unregister_relocation_hooks(name: str) -> bool:
+    """Remove a directly registered relocation hook by name."""
+    global _REGISTRY_GENERATION
+    clean = str(name or "").strip()
+    with _LOCK:
+        existed = clean in _RELOCATION_HOOKS
+        if existed:
+            del _RELOCATION_HOOKS[clean]
+            _REGISTRY_GENERATION += 1
+        return existed
+
+
+def clear_relocation_hooks() -> None:
+    """Clear all directly registered relocation hooks."""
+    global _REGISTRY_GENERATION
+    with _LOCK:
+        _RELOCATION_HOOKS.clear()
+        _REGISTRY_GENERATION += 1
+
+
+def has_relocation_hooks() -> bool:
+    """Fast O(1) check returning True iff any direct hook or extension might handle relocations."""
+    with _LOCK:
+        if _RELOCATION_HOOKS:
+            return True
+    return has_installed_extensions()
+
+
+def invoke_relocation_hooks(
+    context: Mapping[str, Any] | None = None,
+    *,
+    repo_root: Path | str | None = None,
+    actor_handle: str | None = None,
+    repo_posture: str | None = None,
+    trust_policy: Mapping[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Discover trusted ``relocation_hooks`` callables from direct registry and extensions."""
+    accepted: list[dict[str, Any]] = []
+    rejections: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    with _LOCK:
+        direct_items = list(_RELOCATION_HOOKS.items())
+    for hook_id, hook_fn in direct_items:
+        seen_ids.add(hook_id)
+        accepted.append({"hook_id": hook_id, "hook": hook_fn, "extension": hook_id})
+
+    if not has_installed_extensions():
+        return (accepted, rejections)
+
+    records = discover_extensions(
+        repo_root=repo_root,
+        actor_handle=actor_handle,
+        repo_posture=repo_posture,
+        trust_policy=trust_policy,
+    )
+    for rec in records:
+        if not rec.active:
+            rejections.append({"extension": rec.name, "hook_id": "", "status": rec.status, "reason": rec.reason})
+            continue
+        hook_fn = getattr(rec.extension, "relocation_hooks", None)
+        if not callable(hook_fn):
+            continue
+        if rec.name in seen_ids:
+            continue
+        seen_ids.add(rec.name)
+        accepted.append({"hook_id": rec.name, "hook": hook_fn, "extension": rec.name})
+    return (accepted, rejections)
+
+
+def run_relocation_hooks(
+    event: Mapping[str, Any],
+    *,
+    repo_root: Path | str | None = None,
+    actor_handle: str | None = None,
+    repo_posture: str | None = None,
+    trust_policy: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Invoke post-cutover ``relocation_hooks`` with structured event metadata."""
+    if not has_relocation_hooks():
+        return {"ok": True, "invoked": 0, "results": [], "errors": [], "rejections": []}
+
+    hooks, rejections = invoke_relocation_hooks(
+        context={"repo_root": str(repo_root) if repo_root is not None else ""},
+        repo_root=repo_root,
+        actor_handle=actor_handle,
+        repo_posture=repo_posture,
+        trust_policy=trust_policy,
+    )
+    results: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    call_ctx = {"repo_root": str(repo_root) if repo_root is not None else ""}
+    for entry in hooks:
+        hid = str(entry["hook_id"])
+        fn = entry["hook"]
+        try:
+            res = _call_spi_hook_flex(fn, dict(event), call_ctx)
+            results.append({"hook_id": hid, "result": res})
+        except Exception as exc:  # noqa: BLE001
+            errors.append({"hook_id": hid, "error": type(exc).__name__, "reason": str(exc)})
+    return {
+        "ok": len(errors) == 0,
+        "invoked": len(results),
+        "results": results,
+        "errors": errors,
+        "rejections": rejections,
+    }
+
+
 __all__ = [
     "BUILTIN_STORAGE_BACKENDS",
     "CANONICAL_PLUGIN_ENTRY_POINT_GROUP",
@@ -4808,11 +5326,14 @@ __all__ = [
     "clear_action_policy_hooks",
     "clear_credential_custody_hooks",
     "clear_extension_cache",
+    "clear_projection_sinks",
     "clear_registered_extensions",
+    "clear_relocation_hooks",
     "collect_dashboard_routes",
     "collect_dashboard_tabs",
     "collect_extension_mcp_tools",
     "discover_extensions",
+    "dispatch_projection_event",
     "evaluate_extension_trust",
     "evaluate_lens_plugin_gate",
     "evaluate_scope_view_plugin_policy",
@@ -4822,12 +5343,16 @@ __all__ = [
     "has_action_policy_hooks",
     "has_credential_custody_hooks",
     "has_installed_extensions",
+    "has_projection_sinks",
+    "has_relocation_hooks",
     "invoke_action_policy_hooks",
     "invoke_credential_custody_hooks",
     "invoke_cli_hooks",
     "invoke_lease_provider_hooks",
     "invoke_privacy_gate_hooks",
+    "invoke_projection_sinks",
     "invoke_recall_shard_hooks",
+    "invoke_relocation_hooks",
     "invoke_storage_backend_hooks",
     "invoke_validate_provider_hooks",
     "is_strict_iframe_csp",
@@ -4836,6 +5361,8 @@ __all__ = [
     "register_action_policy_hooks",
     "register_credential_custody_hooks",
     "register_extension",
+    "register_projection_sinks",
+    "register_relocation_hooks",
     "registry_generation",
     "resolve_credential_via_custody_hooks",
     "resolve_dashboard_plugin_asset",
@@ -4843,9 +5370,12 @@ __all__ = [
     "run_governance_check_hooks",
     "run_intake_route_hooks",
     "run_privacy_gate_hooks",
+    "run_relocation_hooks",
     "run_validate_provider_hooks",
     "unregister_action_policy_hooks",
     "unregister_credential_custody_hooks",
     "unregister_extension",
+    "unregister_projection_sinks",
+    "unregister_relocation_hooks",
     "verify_local_trust_anchor",
 ]

@@ -103,3 +103,4 @@ import CnsFormal.ActionPolicyGateMatrix
 import CnsFormal.SingleUseApprovalGateMatrix
 import CnsFormal.CredentialGatewayGateMatrix
 import CnsFormal.A2aProfileGateMatrix
+import CnsFormal.MountRelocationGateMatrix
