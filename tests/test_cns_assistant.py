@@ -858,7 +858,7 @@ def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
         "CortexSyncSPI",
         "100` Lean 4 modules",
         "18` TLA+ models",
-        "3,138` UI keys",
+        "3,165` UI keys",
     ):
         assert needle in knowledge, f"CNS_ASSISTANT_KNOWLEDGE.md missing {needle!r}"
 

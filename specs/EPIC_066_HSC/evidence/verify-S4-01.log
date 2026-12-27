@@ -21,7 +21,7 @@ Holdout Gate: NONE
 ...............................                                          [100%]
 =============================== warnings summary ===============================
 tests/test_i18n_v110.py::test_offline_static_build_embeds_14_bundles_safely_and_parses_in_node
-  /Users/nova/swarmcns/tests/test_i18n_v110.py:324: UserWarning: build_site(exclude_private=False) wrote 1 private/repo_private stream(s) and 0 private/repo_private item(s) to static site output out_site; use exclude_private=True or export_public_progress() before publishing.
+  <repo_root>/tests/test_i18n_v110.py:324: UserWarning: build_site(exclude_private=False) wrote 1 private/repo_private stream(s) and 0 private/repo_private item(s) to static site output out_site; use exclude_private=True or export_public_progress() before publishing.
     res = cns_site.build_site(repo, out_dir, epic_mod=epic)
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html

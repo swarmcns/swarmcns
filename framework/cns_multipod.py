@@ -545,6 +545,8 @@ def _effective_pod_control(
 
     for label, entry in (("pod", p), ("domain", d), ("global", g)):
         st = str(entry.get("state") or "active")
+        if st == "killed":
+            return {"effective_state": "killed", "throttle_factor": 0.0, "source_scope": label}
         if st == "paused":
             return {"effective_state": "paused", "throttle_factor": 0.0, "source_scope": label}
         if st == "throttled":
@@ -752,8 +754,6 @@ def control_fleet_pods(
     clean_target = ""
     if clean_scope in ("domain", "pod"):
         clean_target = _validate_safe_token(target_id, label=f"{clean_scope} target_id")
-    if clean_action in ("kill_switch_trigger", "kill_switch_clear") and clean_scope != "global":
-        raise ValueError(f"{clean_action} requires scope='global'")
 
     eff_throttle: float | None = None
     if clean_action == "throttle":
@@ -794,22 +794,62 @@ def control_fleet_pods(
         control_doc["updated_at"] = now_iso
 
         if clean_action == "kill_switch_trigger":
-            control_doc["kill_switch_active"] = True
-            control_doc["kill_switch"] = {
-                "triggered_by": clean_actor,
-                "triggered_at": now_iso,
-                "reason_code": clean_reason_code,
-                "reason": str(reason or ""),
-                "confirm_token_sha256": hashlib.sha256(str(confirm_token).encode("utf-8")).hexdigest()[:16],
-            }
+            if clean_scope == "global":
+                control_doc["kill_switch_active"] = True
+                control_doc["kill_switch"] = {
+                    "triggered_by": clean_actor,
+                    "triggered_at": now_iso,
+                    "reason_code": clean_reason_code,
+                    "reason": str(reason or ""),
+                    "confirm_token_sha256": hashlib.sha256(str(confirm_token).encode("utf-8")).hexdigest()[:16],
+                }
+            else:
+                ks_entry: dict[str, Any] = {
+                    "state": "killed",
+                    "kill_switch": True,
+                    "throttle_factor": 0.0,
+                    "updated_by": clean_actor,
+                    "updated_at": now_iso,
+                    "reason_code": clean_reason_code,
+                    "reason": str(reason or ""),
+                    "scope_id": target_scope_id,
+                }
+                if clean_scope == "domain":
+                    domains = dict(control_doc.get("domains") or {})
+                    domains[clean_target] = ks_entry
+                    control_doc["domains"] = domains
+                elif clean_scope == "pod":
+                    p_ctrl = dict(control_doc.get("pods") or {})
+                    p_ctrl[clean_target] = ks_entry
+                    control_doc["pods"] = p_ctrl
         elif clean_action == "kill_switch_clear":
-            control_doc["kill_switch_active"] = False
-            control_doc["kill_switch"] = {
-                "cleared_by": clean_actor,
-                "cleared_at": now_iso,
-                "reason_code": clean_reason_code,
-                "reason": str(reason or ""),
-            }
+            if clean_scope == "global":
+                control_doc["kill_switch_active"] = False
+                control_doc["kill_switch"] = {
+                    "cleared_by": clean_actor,
+                    "cleared_at": now_iso,
+                    "reason_code": clean_reason_code,
+                    "reason": str(reason or ""),
+                }
+            else:
+                clr_entry: dict[str, Any] = {
+                    "state": "active",
+                    "kill_switch": False,
+                    "throttle_factor": 1.0,
+                    "updated_by": clean_actor,
+                    "updated_at": now_iso,
+                    "reason_code": clean_reason_code,
+                    "reason": str(reason or ""),
+                    "scope_id": target_scope_id,
+                }
+                if clean_scope == "domain":
+                    domains = dict(control_doc.get("domains") or {})
+                    domains[clean_target] = clr_entry
+                    control_doc["domains"] = domains
+                elif clean_scope == "pod":
+                    p_ctrl = dict(control_doc.get("pods") or {})
+                    p_ctrl[clean_target] = clr_entry
+                    control_doc["pods"] = p_ctrl
         else:
             new_state = {
                 "pause": "paused",
@@ -871,6 +911,42 @@ def control_fleet_pods(
             indent=2,
         )
 
+    scoped_ks = bool(
+        control_doc.get("kill_switch_active")
+        or (clean_action == "kill_switch_trigger")
+        or (
+            clean_action != "kill_switch_clear"
+            and (
+                (clean_scope == "domain" and ((control_doc.get("domains") or {}).get(clean_target) or {}).get("state") == "killed")
+                or (clean_scope == "pod" and ((control_doc.get("pods") or {}).get(clean_target) or {}).get("state") == "killed")
+            )
+        )
+    )
+    eff_paused = bool(
+        scoped_ks
+        or (
+            clean_action == "pause"
+            or (
+                clean_action not in ("resume", "kill_switch_clear")
+                and (
+                    (clean_scope == "global" and (control_doc.get("global") or {}).get("state") == "paused")
+                    or (clean_scope == "domain" and ((control_doc.get("domains") or {}).get(clean_target) or {}).get("state") == "paused")
+                    or (clean_scope == "pod" and ((control_doc.get("pods") or {}).get(clean_target) or {}).get("state") == "paused")
+                )
+            )
+        )
+    )
+    eff_state_entry: dict[str, Any] = {
+        "paused": eff_paused,
+        "kill_switch": scoped_ks,
+        "throttled": clean_action == "throttle",
+        "throttle_factor": eff_throttle if clean_action == "throttle" else 1.0,
+        "updated_by": clean_actor,
+        "updated_at": now_iso,
+        "reason_code": clean_reason_code,
+        "reason": str(reason or ""),
+    }
+
     return {
         "ok": True,
         "scope": clean_scope,
@@ -878,6 +954,7 @@ def control_fleet_pods(
         "target_id": clean_target,
         "epoch": new_epoch,
         "kill_switch_active": bool(control_doc.get("kill_switch_active")),
+        "state": eff_state_entry,
         "audit_entry": audit_entry,
         "control": {
             "epoch": new_epoch,

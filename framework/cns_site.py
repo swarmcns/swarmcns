@@ -25342,7 +25342,7 @@ def create_live_server(
                             "target_id": fl_target,
                             "reason_code": fl_reason_code,
                             "reason": fl_reason,
-                            "confirm_token": fl_confirm,
+                            "confirm_token": fl_confirm or (f"csrf-leader:{actor_handle_fl}" if fl_action == "kill_switch_trigger" else ""),
                             "viewer": req_viewer_fl,
                         }
                         if fc_has_tf and fl_throttle is not None:
