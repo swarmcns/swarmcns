@@ -10,14 +10,14 @@
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | S1 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |
 | S2 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 3 |
-| S3 | 2 | 2 | 0 | 2 | 0 | 0 | 0 | 6 |
-| **Total** | **2** | **2** | **0** | **6** | **0** | **0** | **0** | **10** |
+| S3 | 1 | 1 | 0 | 4 | 0 | 0 | 0 | 6 |
+| **Total** | **1** | **1** | **0** | **8** | **0** | **0** | **0** | **10** |
 
 ## Spec coverage
 
 | Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
 |---|---|---|---|---|
-| 069_000_A2A_MASTER_ORCHESTRATION | 069_000_A2A_MASTER_ORCHESTRATION: 1 of 3 done | — | — | S3-02, S3-03, S3-04 |
+| 069_000_A2A_MASTER_ORCHESTRATION | 069_000_A2A_MASTER_ORCHESTRATION: 2 of 3 done | — | — | S3-02, S3-03, S3-04 |
 | 069_001_A2A_PROTOCOL_COMPOSITION_MEMORY_AND_INTEROP | 069_001_A2A_PROTOCOL_COMPOSITION_MEMORY_AND_INTEROP: 5 of 5 done | — | — | S1-01, S2-01, S2-02, S2-03, S3-01 |
 
 ## Cards
@@ -42,7 +42,7 @@
 |---|---|---|---|---|---|---|---|
 | [S3-01](../work/S3-01.md) | Dashboard A2A/Composition Settings (14-Locale RTL), Handbook #55 & Docs Sync | done | — | — | — | — | S2-01, S2-02, S2-03 |
 | [S3-02](../work/S3-02.md) | EPIC 069 Cross-Seam Audit, Cold @verifier Sign-Off & Release Gates | done | — | — | — | — | S3-01 |
-| [S3-03](../work/S3-03.md) | Storage Substrate SPI Additions: Safe Authoritative Mount Relocation & Materialized Projection Sink SPI | in_progress | — | — | — | — | S3-02 |
+| [S3-03](../work/S3-03.md) | Storage Substrate SPI Additions: Safe Authoritative Mount Relocation & Materialized Projection Sink SPI | done | — | — | — | — | S3-02 |
 | [S3-04](../work/S3-04.md) | Final Pre-Push Integrated Whole-App Deep Bug Hunt, Docs/README/Knowledge & Shipped Rules Audit (Carbon) | todo | — | — | — | — | S3-03 |
-| [S3-05](../work/S3-05.md) | Interactive Purpose Setup Wizard in cns init (--purpose coding\|lean\|research\|ops) | in_progress | — | — | — | — | — |
-| [S3-06-01](../work/S3-06-01.md) | Hyperscale Pod Topology Planner, Auto-Provisioner, Drain/Rebalance & Dashboard Wizard | todo | — | — | — | — | S3-03, S3-05 |
+| [S3-05](../work/S3-05.md) | Interactive Purpose Setup Wizard in cns init (--purpose coding\|lean\|research\|ops) | done | — | — | — | — | — |
+| [S3-06-01](../work/S3-06-01.md) | Hyperscale Pod Topology Planner, Auto-Provisioner, Drain/Rebalance & Dashboard Wizard | in_progress | — | — | — | — | S3-03, S3-05 |

@@ -1,0 +1,25 @@
+EOS Verification Receipt (v2.12.0)
+Card: S3-03
+Epic: EPIC_069_A2A
+Agent: local
+Git HEAD: 0ac7e1591fa091259d09ca6c10c030edb7b0528f
+Owned Files SHA-256: sha256:449445dba0ecedc1666a14fad6f1c7b8e7bab761b7adbf057ed13dc37f44cd90
+Writer Tool: antigravity
+Command: /usr/bin/python3 -m pytest -q tests/test_storage_relocate_and_projection_spi.py
+Status: PASS
+Exit Code: 0
+Started (UTC): 2026-12-27T19:05:25Z
+Finished (UTC): 2026-12-27T19:06:14Z
+Duration (s): 48.363
+Receipt Schema: v2
+Claim Epoch: 0
+Command Argv JSON: ["/usr/bin/python3", "-m", "pytest", "-q", "tests/test_storage_relocate_and_projection_spi.py"]
+Parsed Test Summary: 9 passed
+Holdout Gate: NONE
+
+--- STDOUT ---
+.........                                                                [100%]
+9 passed in 48.07s
+
+--- STDERR ---
+

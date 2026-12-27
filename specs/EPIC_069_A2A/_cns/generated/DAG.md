@@ -4,12 +4,15 @@
 
 ## Ready now (status todo, every dependency done)
 
-_None._
+### Lane (no lane)
+
+#### Stream (no stream)
+
+- [S3-04](../work/S3-04.md) — Final Pre-Push Integrated Whole-App Deep Bug Hunt, Docs/README/Knowledge & Shipped Rules Audit (Carbon)
 
 ## In progress
 
-- [S3-03](../work/S3-03.md) — Storage Substrate SPI Additions: Safe Authoritative Mount Relocation & Materialized Projection Sink SPI
-- [S3-05](../work/S3-05.md) — Interactive Purpose Setup Wizard in cns init (--purpose coding|lean|research|ops)
+- [S3-06-01](../work/S3-06-01.md) — Hyperscale Pod Topology Planner, Auto-Provisioner, Drain/Rebalance & Dashboard Wizard
 
 ## Blocked
 
@@ -21,7 +24,7 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-2 cards: S3-03 (in_progress) → S3-04 (todo)
+1 cards: S3-04 (todo)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -32,12 +35,7 @@ graph TD
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
   subgraph stage_S3 [S3]
-    S3_03["S3-03 · Storage Substrate SPI Additions: Safe Authoritative Mount R…"]:::in_progress
     S3_04["S3-04 · Final Pre-Push Integrated Whole-App Deep Bug Hunt, Docs/REA…"]:::todo
-    S3_05["S3-05 · Interactive Purpose Setup Wizard in cns init (--purpose cod…"]:::in_progress
-    S3_06_01["S3-06-01 · Hyperscale Pod Topology Planner, Auto-Provisioner, Drain/Re…"]:::todo
+    S3_06_01["S3-06-01 · Hyperscale Pod Topology Planner, Auto-Provisioner, Drain/Re…"]:::in_progress
   end
-  S3_03 --> S3_04
-  S3_03 --> S3_06_01
-  S3_05 --> S3_06_01
 ```
