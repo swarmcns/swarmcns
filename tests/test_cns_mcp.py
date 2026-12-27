@@ -78,6 +78,7 @@ READ_TOOLS = {
     "cns_resolve_source_id",
     "cns_upstream_status",
     "cns_cloud_brief",
+    "cns_frontier_status",
 }
 
 COS_WRITE_TOOLS = {

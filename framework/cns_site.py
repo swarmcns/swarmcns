@@ -19857,6 +19857,64 @@ def create_live_server(
                     precompressed_gzip=gz_bytes,
                 )
                 return
+            if route_path == "/api/action-approvals":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, req_excl = resolved
+                if req_excl or not req_viewer.can_see("local_private"):
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "privacy_denied",
+                            "message": "Action approvals are restricted to local owner clearance.",
+                        },
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                ap_mod = _lazy_import_framework_module("cns_action_policy")
+                if ap_mod is None or not hasattr(ap_mod, "list_pending_approvals"):
+                    self._send_json(
+                        503,
+                        {"ok": False, "error": "action_policy_unavailable"},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                inc_all = (qs.get("all") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+                try:
+                    items = ap_mod.list_pending_approvals(ctx.repo_root, include_all=inc_all)
+                    pending_count = sum(
+                        1 for it in items if str(it.get("status") or "") == "pending" and not it.get("is_expired")
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json(
+                        500,
+                        {"ok": False, "error": "action_approvals_failed", "message": str(exc)},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "writable": bool(ctx.writable),
+                        "policy_exists": bool(ap_mod.action_policy_exists(ctx.repo_root)),
+                        "count": len(items),
+                        "pending_count": pending_count,
+                        "requests": items,
+                    },
+                    head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
+                    cache_control="no-store",
+                )
+                return
             if route_path == "/api/cortex/facts":
                 resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
                 if resolved is None:
@@ -21137,6 +21195,79 @@ def create_live_server(
                     return
                 ctx.invalidate_cache()
                 self._send_json(200, res)
+                return
+
+            if route_path in ("/api/action-approvals/approve", "/api/action-approvals/deny"):
+                if not ctx.writable:
+                    self._send_readonly_error(ctx, "approve or deny action policy requests")
+                    return
+                if not self._check_csrf(ctx):
+                    return
+                qs_ap = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                resolved_ap = self._resolve_request_viewer_or_400(ctx, qs_ap)
+                if resolved_ap is None:
+                    return
+                req_viewer_ap, req_excl_ap = resolved_ap
+                if req_excl_ap or not req_viewer_ap.can_see("local_private"):
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "privacy_denied",
+                            "message": "Action approvals require local owner clearance.",
+                        },
+                        cache_control="no-store",
+                    )
+                    return
+                ap_mod = _lazy_import_framework_module("cns_action_policy")
+                if ap_mod is None:
+                    self._send_json(503, {"ok": False, "error": "action_policy_unavailable"}, cache_control="no-store")
+                    return
+                body = self._read_json_body()
+                if body is None:
+                    return
+                req_id = str(body.get("request_id") or "").strip()
+                if not req_id:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "missing_request_id", "message": "request_id is required."},
+                        cache_control="no-store",
+                    )
+                    return
+                _, actor_handle = ctx.resolve_local_actor(body, keys=("approver", "actor", "by_agent", "by"))
+                try:
+                    if route_path.endswith("/approve"):
+                        raw_ttl = body.get("ttl_seconds")
+                        ttl_val = int(raw_ttl) if raw_ttl is not None and str(raw_ttl).strip() != "" else None
+                        res = ap_mod.approve_action(
+                            ctx.repo_root,
+                            req_id,
+                            approver=actor_handle,
+                            ttl_seconds=ttl_val,
+                            human_origin_verified=True,
+                            note=str(body.get("note") or body.get("reason") or ""),
+                        )
+                        self._send_json(200, {"ok": True, "action": "approved", **res}, cache_control="no-store")
+                    else:
+                        res = ap_mod.deny_action(
+                            ctx.repo_root,
+                            req_id,
+                            actor=actor_handle,
+                            reason=str(body.get("reason") or body.get("note") or ""),
+                        )
+                        self._send_json(200, {"ok": True, "action": "denied", **res}, cache_control="no-store")
+                except ap_mod.ActionApprovalError as exc:
+                    self._send_json(
+                        409 if getattr(exc, "verdict", "") in ("deny_replayed", "deny_revoked", "deny_expired") else 400,
+                        {"ok": False, "error": getattr(exc, "verdict", "approval_error"), "message": str(exc)},
+                        cache_control="no-store",
+                    )
+                except (ap_mod.ActionPolicyError, ValueError) as exc:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "action_approval_invalid", "message": str(exc)},
+                        cache_control="no-store",
+                    )
                 return
 
             if route_path == "/api/check-updates":

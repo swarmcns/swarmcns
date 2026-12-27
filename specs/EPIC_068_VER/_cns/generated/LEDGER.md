@@ -8,17 +8,17 @@
 
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| S1 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
-| S2 | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 4 |
+| S1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 2 |
+| S2 | 1 | 0 | 0 | 3 | 0 | 0 | 0 | 4 |
 | S3 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **7** | **0** | **0** | **0** | **0** | **0** | **0** | **7** |
+| **Total** | **2** | **0** | **0** | **5** | **0** | **0** | **0** | **7** |
 
 ## Spec coverage
 
 | Spec | Cards done | Work sections covered | Uncovered work sections | Cards |
 |---|---|---|---|---|
 | 068_000_VER_MASTER_ORCHESTRATION | 068_000_VER_MASTER_ORCHESTRATION: 0 of 1 done | — | — | S3-01 |
-| 068_001_VER_BLIND_REVIEW_ACTION_POLICY_AND_CREDENTIAL_GATEWAY | 068_001_VER_BLIND_REVIEW_ACTION_POLICY_AND_CREDENTIAL_GATEWAY: 0 of 5 done | — | — | S1-01, S1-02, S2-01, S2-02, S2-03 |
+| 068_001_VER_BLIND_REVIEW_ACTION_POLICY_AND_CREDENTIAL_GATEWAY | 068_001_VER_BLIND_REVIEW_ACTION_POLICY_AND_CREDENTIAL_GATEWAY: 4 of 5 done | — | — | S1-01, S1-02, S2-01, S2-02, S2-03 |
 
 ## Cards
 
@@ -26,16 +26,16 @@
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [S1-01](../work/S1-01.md) | Reasoning-Stripped Blind Review Packet (--blind-review) & Cross-Vendor Round-Trip | todo | — | — | — | — | — |
-| [S1-02](../work/S1-02.md) | Declarative Action Policy Gate (action_policy.yaml), Single-Use Approvals & Formal Proofs (#102-#103, TLA+ #19) | todo | — | — | — | — | — |
+| [S1-01](../work/S1-01.md) | Reasoning-Stripped Blind Review Packet (--blind-review) & Cross-Vendor Round-Trip | done | — | — | — | — | — |
+| [S1-02](../work/S1-02.md) | Declarative Action Policy Gate (action_policy.yaml), Single-Use Approvals & Formal Proofs (#102-#103, TLA+ #19) | done | — | — | — | — | — |
 
 ### S2
 
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
-| [BUG-01](../work/BUG-01.md) | Harden hardcoded ViewerContext.local_cli() call sites across Hub, Cloud Brief, Worktree Race, and Merge Train | todo | — | — | — | — | — |
-| [S2-01](../work/S2-01.md) | Loopback Credential-Isolated Tool/OpenAPI Gateway & Lean 4 #104 | todo | — | — | — | — | S1-02 |
-| [S2-02](../work/S2-02.md) | Volunteer Subscription Caps & cns lane-check Isolation Verifier | todo | — | — | — | — | S1-01 |
+| [BUG-01](../work/BUG-01.md) | Harden hardcoded ViewerContext.local_cli() call sites across Hub, Cloud Brief, Worktree Race, and Merge Train | done | — | — | — | — | — |
+| [S2-01](../work/S2-01.md) | Loopback Credential-Isolated Tool/OpenAPI Gateway & Lean 4 #104 | done | — | — | — | — | S1-02 |
+| [S2-02](../work/S2-02.md) | Volunteer Subscription Caps & cns lane-check Isolation Verifier | done | — | — | — | — | S1-01 |
 | [S2-03](../work/S2-03.md) | Dashboard Pending Action Approvals UI (14-Locale RTL), Handbook #54 & Visual QA | todo | — | — | — | — | S1-02, S2-01, S2-02 |
 
 ### S3

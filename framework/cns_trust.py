@@ -135,6 +135,10 @@ CORE_REQUIRED_EOS_FILES: tuple[str, ...] = (
     "cns_cortex.py",
     "cns_cortex_sync.py",
     "cns_frontier.py",
+    "cns_blind_review.py",
+    "cns_action_policy.py",
+    "cns_cred_gateway.py",
+    "cns_lane_check.py",
     "cns_hyperscale_gates.py",
     "cns_merge_train.py",
     "cns_multipod.py",
@@ -163,6 +167,7 @@ PRESERVED_UNHASHED_EOS_FILES: frozenset[str] = frozenset(
         "constitution.md",
         "upstream_watch.yaml",
         "hub.yaml",
+        "action_policy.yaml",
     }
 )
 

@@ -8,9 +8,7 @@
 
 #### Stream (no stream)
 
-- [S1-01](../work/S1-01.md) — Reasoning-Stripped Blind Review Packet (--blind-review) & Cross-Vendor Round-Trip
-- [S1-02](../work/S1-02.md) — Declarative Action Policy Gate (action_policy.yaml), Single-Use Approvals & Formal Proofs (#102-#103, TLA+ #19)
-- [BUG-01](../work/BUG-01.md) — Harden hardcoded ViewerContext.local_cli() call sites across Hub, Cloud Brief, Worktree Race, and Merge Train
+- [S2-03](../work/S2-03.md) — Dashboard Pending Action Approvals UI (14-Locale RTL), Handbook #54 & Visual QA
 
 ## In progress
 
@@ -26,7 +24,7 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-4 cards: S1-02 (todo) → S2-01 (todo) → S2-03 (todo) → S3-01 (todo)
+2 cards: S2-03 (todo) → S3-01 (todo)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -36,23 +34,11 @@ graph TD
   classDef in_progress fill:#dbeafe,stroke:#1d4ed8
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
-  subgraph stage_S1 [S1]
-    S1_01["S1-01 · Reasoning-Stripped Blind Review Packet (--blind-review) & C…"]:::todo
-    S1_02["S1-02 · Declarative Action Policy Gate (action_policy.yaml), Single…"]:::todo
-  end
   subgraph stage_S2 [S2]
-    BUG_01["BUG-01 · Harden hardcoded ViewerContext.local_cli() call sites acros…"]:::todo
-    S2_01["S2-01 · Loopback Credential-Isolated Tool/OpenAPI Gateway & Lean 4…"]:::todo
-    S2_02["S2-02 · Volunteer Subscription Caps & cns lane-check Isolation Veri…"]:::todo
     S2_03["S2-03 · Dashboard Pending Action Approvals UI (14-Locale RTL), Hand…"]:::todo
   end
   subgraph stage_S3 [S3]
     S3_01["S3-01 · EPIC 068 Cross-Seam Security Audit, Cold @verifier Sign-Off…"]:::todo
   end
-  S1_02 --> S2_01
-  S1_01 --> S2_02
-  S1_02 --> S2_03
-  S2_01 --> S2_03
-  S2_02 --> S2_03
   S2_03 --> S3_01
 ```

@@ -7700,7 +7700,7 @@ def _tool_worktree_race_status(server: "EosMcpServer", args: dict[str, Any]) -> 
         if any(c in race_id for c in ("/", "\\", "\x00")) or ".." in race_id:
             return {"ok": False, "error": "invalid_race_id", "message": "Invalid race_id."}
         try:
-            race_meta = cns_worktree_race.load_worktree_race(server.repo_root, race_id)
+            race_meta = cns_worktree_race.load_worktree_race(server.repo_root, race_id, viewer=eff_viewer)
         except Exception as exc:
             return {"ok": False, "error": "race_not_found", "message": str(exc)}
         if _is_race_private_for_viewer(
@@ -7720,7 +7720,7 @@ def _tool_worktree_race_status(server: "EosMcpServer", args: dict[str, Any]) -> 
             )
         try:
             comp = cns_worktree_race.compare_worktree_race(
-                server.repo_root, race_id, diff_slots=diff_slots
+                server.repo_root, race_id, diff_slots=diff_slots, viewer=eff_viewer
             )
         except Exception as exc:
             return {"ok": False, "error": "compare_failed", "message": str(exc)}
@@ -7733,7 +7733,7 @@ def _tool_worktree_race_status(server: "EosMcpServer", args: dict[str, Any]) -> 
         )
         return {"ok": True, "mode": "compare", "exclude_private": filter_priv, **clean_comp}
 
-    all_races = cns_worktree_race.list_worktree_races(server.repo_root)
+    all_races = cns_worktree_race.list_worktree_races(server.repo_root, viewer=eff_viewer)
     visible: list[dict[str, Any]] = []
     filtered_count = 0
     for race in all_races:

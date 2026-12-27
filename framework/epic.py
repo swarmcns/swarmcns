@@ -22574,6 +22574,10 @@ def _register_ambient_and_openapi_subparsers(sub: argparse._SubParsersAction[Any
     oa_call.add_argument("--repo", type=Path, default=None, help="repository root")
     oa_call.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
+    import cns_cred_gateway as _cns_cg_cli  # noqa: PLC0415
+
+    _cns_cg_cli.register_cli_subparsers(oa_sub)
+
 
 def _handle_ambient_cmd(args: argparse.Namespace, repo_root: Path) -> int:
     import cns_ambient as _cns_ambient  # noqa: PLC0415
@@ -22813,6 +22817,11 @@ def _handle_openapi_cmd(args: argparse.Namespace, repo_root: Path) -> int:
                     print(res["fenced_response"])
         return 0 if res.get("ok") else 1
 
+    if cmd == "proxy":
+        import cns_cred_gateway as _cns_cg  # noqa: PLC0415
+
+        return int(_cns_cg.cmd_openapi_proxy(args, repo_root=repo_root))
+
     return 2
 
 
@@ -22949,6 +22958,8 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     jn.add_argument("--sandbox", dest="sandbox", action="store_true", default=True, help="isolate untrusted Hub join in OCI sandbox (default)")
     jn.add_argument("--unsafe-host-checkout", dest="unsafe_host_checkout", action="store_true", help="human-only escape: bypass OCI sandbox for Hub join (requires interactive TTY + --ack-host-risk)")
     jn.add_argument("--ack-host-risk", dest="ack_host_risk", action="store_true", help="acknowledge risk of unsandboxed host checkout (with --unsafe-host-checkout)")
+    jn.add_argument("--share", dest="share_pct", type=float, default=None, help="volunteer compute share cap percentage (0..100)")
+    jn.add_argument("--check-lane", dest="check_lane", action="store_true", help="run cns lane-check volunteer isolation verifier before joining")
     jn.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
     jn.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
@@ -22986,6 +22997,8 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     hb_jn.add_argument("--sandbox", dest="sandbox", action="store_true", default=True)
     hb_jn.add_argument("--unsafe-host-checkout", dest="unsafe_host_checkout", action="store_true")
     hb_jn.add_argument("--ack-host-risk", dest="ack_host_risk", action="store_true")
+    hb_jn.add_argument("--share", dest="share_pct", type=float, default=None, help="volunteer compute share cap percentage (0..100)")
+    hb_jn.add_argument("--check-lane", dest="check_lane", action="store_true", help="run cns lane-check volunteer isolation verifier before joining")
     hb_jn.add_argument("--yes", "-y", action="store_true")
     hb_jn.add_argument("--no-prompt", dest="no_prompt", action="store_true")
     hb_jn.add_argument("--hub-url", dest="hub_url", default=None)
@@ -25805,12 +25818,16 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     lp_ev.add_argument("--force", action="store_true", help="human override allowing iteration in non-Green budget zone")
     lp_ev.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
+    import cns_action_policy as _cns_ap_cli  # noqa: PLC0415
     import cns_blind_review as _cns_br_cli  # noqa: PLC0415
     import cns_gc as _cns_gc_cli  # noqa: PLC0415
     import cns_housekeep as _cns_hk_cli  # noqa: PLC0415
+    import cns_lane_check as _cns_lc_cli  # noqa: PLC0415
     import cns_upstream as _cns_up_cli  # noqa: PLC0415
 
+    _cns_ap_cli.register_cli_subparsers(sub)
     _cns_br_cli.register_cli_subparsers(sub, common)
+    _cns_lc_cli.register_cli_subparsers(sub)
     _cns_gc_cli.register_gc_subparser(sub)
     _cns_hk_cli.register_housekeep_subparser(sub)
     _cns_up_cli.register_upstream_subparser(sub)
@@ -25879,6 +25896,7 @@ def _is_cli_command_mutating(args: argparse.Namespace) -> bool:
         "ready", "find", "search", "cards", "today", "ledger", "inventory",
         "validate", "stale", "agents", "join", "verify-repo", "xray",
         "audit-public", "replay", "check-pr", "merge-audit",
+        "lane-check", "review-packet", "verify-roundtrip",
     }
     if cmd in read_only_top:
         return False
@@ -26376,6 +26394,8 @@ def _handle_hub_cmd(args: argparse.Namespace, repo_root: Path) -> int:
             yes=bool(getattr(args, "yes", False)),
             no_prompt=bool(getattr(args, "no_prompt", False)),
             timeout_seconds=float(getattr(args, "timeout", 10.0) or 10.0),
+            share_pct=getattr(args, "share_pct", None),
+            check_lane=bool(getattr(args, "check_lane", False)),
             epic_mod=sys.modules[__name__],
         )
         if as_json:
@@ -26493,6 +26513,8 @@ def _main_bound(
                     yes=bool(getattr(args, "yes", False)),
                     no_prompt=bool(getattr(args, "no_prompt", False)),
                     timeout_seconds=float(getattr(args, "timeout", None) or 10.0),
+                    share_pct=getattr(args, "share_pct", None),
+                    check_lane=bool(getattr(args, "check_lane", False)),
                     epic_mod=sys.modules[__name__],
                 )
                 if getattr(args, "as_json", False):
@@ -26530,6 +26552,8 @@ def _main_bound(
                 setup_ide=bool(getattr(args, "setup_ide", False)),
                 message_limit=int(getattr(args, "limit", 8) or 8),
                 no_prompt=bool(getattr(args, "no_prompt", False)),
+                share_pct=getattr(args, "share_pct", None),
+                check_lane=bool(getattr(args, "check_lane", False)),
                 invite_handler=_delegate_invite,
                 epic_mod=sys.modules[__name__],
             )

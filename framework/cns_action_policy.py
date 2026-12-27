@@ -1607,6 +1607,94 @@ def authorize_plugin_action(
     return res
 
 
+def _cli_approve_action_handler(args: Any, epic_mod: Any) -> int:
+    repo = epic_mod._resolve_cli_repo_root(getattr(args, "repo", None))
+    return cmd_approve_action(args, repo_root=repo)
+
+
+def register_cli_subparsers(sub: Any, common: Any = None) -> Any:
+    """Register ``cns approve-action`` on ``epic.py``'s root subparser action."""
+    parents = [common] if common is not None else []
+    ap = sub.add_parser(
+        "approve-action",
+        parents=parents,
+        help="list, approve (mint single-use token), or deny pending action policy requests",
+    )
+    ap.add_argument("request_id", nargs="?", default=None, help="pending approval request ID (omit with --list)")
+    ap.add_argument("--list", dest="list_requests", action="store_true", help="list pending approval requests")
+    ap.add_argument("--all", dest="include_all", action="store_true", help="include approved/denied/consumed requests with --list")
+    ap.add_argument("--deny", dest="deny", action="store_true", help="deny or revoke the specified approval request")
+    ap.add_argument("--ttl", dest="ttl_seconds", type=int, default=None, help=f"token TTL in seconds ({MIN_APPROVAL_TTL_SECONDS}..{MAX_APPROVAL_TTL_SECONDS}, default {DEFAULT_APPROVAL_TTL_SECONDS})")
+    ap.add_argument("--approver", dest="approver", default="human-owner", help="approver/actor handle (default: human-owner)")
+    ap.add_argument("--reason", dest="reason", default="", help="optional approval note or denial reason")
+    ap.add_argument("--repo", type=Path, default=None, help="repository root")
+    ap.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    ap.set_defaults(_module_handler=_cli_approve_action_handler)
+    return ap
+
+
+def cmd_approve_action(args: Any, *, repo_root: Path | None = None) -> int:
+    """CLI handler for ``cns approve-action``."""
+    eff_root = Path(repo_root or getattr(args, "repo", None) or Path.cwd()).expanduser()
+    as_json = bool(getattr(args, "as_json", False))
+    req_id = str(getattr(args, "request_id", None) or "").strip()
+
+    try:
+        if bool(getattr(args, "list_requests", False)) or not req_id:
+            items = list_pending_approvals(
+                eff_root,
+                include_all=bool(getattr(args, "include_all", False)),
+            )
+            if as_json:
+                print(json.dumps({"ok": True, "count": len(items), "requests": items}, indent=2))
+            elif not items:
+                print("(no pending action approval requests)")
+            else:
+                for it in items:
+                    print(
+                        f"{it.get('request_id')}\t[{it.get('status')}]\t{it.get('tool')}\t"
+                        f"effect={it.get('effect_class')}\targs_sha256={str(it.get('args_sha256') or '')[:12]}"
+                    )
+            return 0
+
+        if bool(getattr(args, "deny", False)):
+            res = deny_action(
+                eff_root,
+                req_id,
+                actor=str(getattr(args, "approver", "human-owner") or "human-owner"),
+                reason=str(getattr(args, "reason", "") or ""),
+            )
+            if as_json:
+                print(json.dumps({"ok": True, "action": "denied", **res}, indent=2))
+            else:
+                print(f"Denied approval request {res.get('request_id')} ({res.get('tool')}).")
+            return 0
+
+        res = approve_action(
+            eff_root,
+            req_id,
+            approver=str(getattr(args, "approver", "human-owner") or "human-owner"),
+            ttl_seconds=getattr(args, "ttl_seconds", None),
+            human_origin_verified=True,
+            note=str(getattr(args, "reason", "") or ""),
+        )
+        if as_json:
+            print(json.dumps({"ok": True, "action": "approved", **res}, indent=2))
+        else:
+            print(
+                f"Approved {res.get('request_id')} ({res.get('tool')}, ttl={res.get('ttl_seconds')}s, "
+                f"args_sha256={str(res.get('args_sha256') or '')[:16]}...)"
+            )
+            print(f"Single-use approval token (shown once): {res.get('approval_token')}")
+        return 0
+    except (ActionApprovalError, ActionPolicyError) as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(exc), "verdict": getattr(exc, "verdict", "deny_policy")}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
 __all__ = [
     "ACTION_APPROVALS_FILENAME",
     "ACTION_APPROVALS_LOCK_FILENAME",
@@ -1627,6 +1715,7 @@ __all__ = [
     "approve_action",
     "authorize_plugin_action",
     "canonical_args_json",
+    "cmd_approve_action",
     "compute_args_sha256",
     "compute_binding_sha256",
     "consume_single_use_approval",
@@ -1639,6 +1728,7 @@ __all__ = [
     "list_pending_approvals",
     "load_action_policy",
     "normalize_effect_class",
+    "register_cli_subparsers",
     "request_action_approval",
     "resolve_action_policy_path",
     "resolve_approvals_lock_path",
