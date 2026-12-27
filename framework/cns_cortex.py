@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: FSL-1.1-Apache-2.0
-"""Shared Cortex Blackboard, Semantic Leases & Cross-Pod Recall Sync (S1-05).
+"""Shared Cortex Blackboard, Semantic Leases & Cross-Pod Recall Sync.
 
 Pure Python 3.9+ stdlib module (zero third-party deps, zero top-level
 ``sqlite3`` imports, zero raw filesystem IO — all persistence routes through
 ``cns_storage`` / ``cns_board._spi_*`` and lazy ``cns_storage_sqlite`` only
 when Tier-1 ``git_indexed`` or an existing ``board.sqlite``/``leases.sqlite``
-is active).
+is active under ``.cns-local/tier1/``).
 
 Core capabilities:
   1. Compact structured verified fact stream (``PROVED``, ``LANDED``,
@@ -23,7 +23,7 @@ Core capabilities:
   3. Strict ``PRIV-06`` scope partitioning via ``ViewerContext`` +
      ``ScopeLattice.leq`` on every read, write, export, and recall query.
   4. Open ``CortexSync`` / ``CortexSyncSPI`` Protocol (zero artificial
-     agent-count caps) for Wave 3 cross-pod delta sync.
+     agent-count caps) for multi-pod delta sync.
   5. Operator/Admin UI APIs:
        - ``list_cortex_facts``
        - ``list_semantic_leases``
@@ -44,10 +44,12 @@ from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 
 if __package__:
     from . import cns_board
+    from . import cns_hyperscale_gates
     from . import cns_path_trie
     from . import cns_storage
 else:  # pragma: no cover - direct framework/ import path
     import cns_board  # type: ignore[no-redef]
+    import cns_hyperscale_gates  # type: ignore[no-redef]
     import cns_path_trie  # type: ignore[no-redef]
     import cns_storage  # type: ignore[no-redef]
 
@@ -246,6 +248,10 @@ def _state_meta_path(root: Path) -> Path:
     return _cortex_dir(root) / "meta.json"
 
 
+def _tier1_db_dir(root: Path) -> Path:
+    return root / ".cns-local" / "tier1"
+
+
 def _should_use_sqlite(root: Path, *, force: bool = False) -> bool:
     """Return True only when Tier-1 SQLite is explicitly enabled or already initialized."""
     if force:
@@ -259,9 +265,8 @@ def _should_use_sqlite(root: Path, *, force: bool = False) -> bool:
             return True
     except Exception:  # noqa: BLE001
         pass
-    board_db = root / ".cns-local" / "board.sqlite"
-    leases_db = root / ".cns-local" / "leases.sqlite"
-    return board_db.is_file() or leases_db.is_file()
+    db_dir = _tier1_db_dir(root)
+    return (db_dir / "board.sqlite").is_file() or (db_dir / "leases.sqlite").is_file()
 
 
 def _open_sqlite_store(root: Path) -> Any | None:
@@ -272,9 +277,9 @@ def _open_sqlite_store(root: Path) -> Any | None:
         else:  # pragma: no cover
             import cns_storage_sqlite  # type: ignore[no-redef]
         return cns_storage_sqlite.SqliteLocalStore(
-            mount_id=cns_storage.DEFAULT_MOUNT,
+            mount_id="tier1_index",
             repo_root=root,
-            db_dir=root / ".cns-local",
+            db_dir=_tier1_db_dir(root),
         )
     except Exception:  # noqa: BLE001
         return None
@@ -469,13 +474,33 @@ def _sync_fact_to_sqlite(root: Path, fact: Mapping[str, Any], *, use_sqlite: boo
             pass
 
 
-def _check_worktree_dirty_backup(root: Path, worktree_path: str | None) -> dict[str, Any]:
-    """Check whether a lease's worktree is dirty and whether a ``refs/cns-backups/*`` ref exists."""
+def _safe_ref_token(raw: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", str(raw or "").strip())
+
+
+def _check_worktree_dirty_backup(
+    root: Path,
+    worktree_path: str | None,
+    *,
+    lease_key: str = "",
+    card_id: str = "",
+    claim_epoch: int | None = None,
+) -> dict[str, Any]:
+    """Check whether a repo-confined worktree is dirty and has a lease-specific ``refs/cns-backups/*`` ref."""
     if not worktree_path:
-        return {"has_worktree": False, "dirty": False, "backup_refs": []}
-    wt = Path(worktree_path)
+        return {"has_worktree": False, "confined": True, "dirty": False, "backup_refs": [], "lease_backup_refs": []}
+    wt_raw = Path(worktree_path).expanduser()
+    try:
+        root_res = root.resolve()
+        wt = wt_raw.resolve()
+    except OSError:
+        return {"has_worktree": False, "confined": False, "dirty": True, "backup_refs": [], "lease_backup_refs": []}
+    if wt_raw.is_symlink() or not wt.is_relative_to(root_res):
+        raise CortexPermissionError(
+            f"Refusing worktree_path outside repository root: {worktree_path!r}"
+        )
     if not wt.is_dir():
-        return {"has_worktree": False, "dirty": False, "backup_refs": []}
+        return {"has_worktree": False, "confined": True, "dirty": False, "backup_refs": [], "lease_backup_refs": []}
     dirty = False
     try:
         proc = subprocess.run(
@@ -488,7 +513,7 @@ def _check_worktree_dirty_backup(root: Path, worktree_path: str | None) -> dict[
         )
         dirty = proc.returncode == 0 and bool((proc.stdout or "").strip())
     except (OSError, subprocess.SubprocessError):
-        dirty = False
+        dirty = True
 
     backup_refs: list[str] = []
     try:
@@ -504,7 +529,28 @@ def _check_worktree_dirty_backup(root: Path, worktree_path: str | None) -> dict[
             backup_refs = [ln.strip() for ln in (bproc.stdout or "").splitlines() if ln.strip()]
     except (OSError, subprocess.SubprocessError):
         backup_refs = []
-    return {"has_worktree": True, "dirty": dirty, "backup_refs": backup_refs}
+
+    tokens = {
+        tok
+        for tok in (
+            _safe_ref_token(lease_key),
+            _safe_ref_token(card_id),
+        )
+        if tok
+    }
+    epoch_suffix = f"-e{int(claim_epoch)}" if claim_epoch is not None else ""
+    lease_backup_refs = [
+        ref
+        for ref in backup_refs
+        if any(tok in ref for tok in tokens) and (not epoch_suffix or ref.endswith(epoch_suffix))
+    ]
+    return {
+        "has_worktree": True,
+        "confined": True,
+        "dirty": dirty,
+        "backup_refs": backup_refs,
+        "lease_backup_refs": lease_backup_refs,
+    }
 
 
 def export_cortex_git_ref(
@@ -804,11 +850,7 @@ def list_cortex_facts(
     limit: int = 100,
     cursor: str | int | None = None,
 ) -> dict[str, Any]:
-    """List Shared Cortex facts strictly filtered by ``PRIV-06`` ``ViewerContext``.
-
-    S2-02 Admin UI contract:
-    ``list_cortex_facts(repo_root, *, kind=None, viewer=None, limit=100, cursor=None) -> dict``
-    """
+    """List Shared Cortex facts strictly filtered by ``PRIV-06`` ``ViewerContext``."""
     root = _resolve_root(repo_root)
     eff_viewer = _effective_viewer(viewer)
     clean_kind = str(kind or "").strip().upper() or None
@@ -874,11 +916,7 @@ def invalidate_dead_end(
     reason: str,
     viewer: cns_storage.ViewerContext | None = None,
 ) -> dict[str, Any]:
-    """Non-destructively invalidate a ``DEAD_END`` fact (append-only tombstone).
-
-    S2-02 Admin UI contract:
-    ``invalidate_dead_end(repo_root, fact_id, *, actor, reason, viewer=None) -> dict``
-    """
+    """Non-destructively invalidate a ``DEAD_END`` fact (append-only tombstone)."""
     clean_fid = str(fact_id or "").strip()
     clean_actor = str(actor or "").strip()
     clean_reason = str(reason or "").strip()
@@ -1033,7 +1071,8 @@ def claim_semantic_lease(
                     conflicts=blocking,
                 )
         else:
-            # Race mode: block only if an exclusive holder owns it, duplicate approach, or >= K active racers.
+            # Race mode: block if exclusive holder exists, race:<K> cap escalation is attempted,
+            # duplicate holder already holds a slot on this target, duplicate approach, or >= K racers.
             exclusive_blocks = [
                 c for c in conflicts if _parse_race_k(str(c.get("lease_mode") or "exclusive")) is None
             ]
@@ -1042,6 +1081,32 @@ def claim_semantic_lease(
                     f"Cannot start race on {parsed.normalized!r}: held exclusively by {exclusive_blocks[0].get('holder')}",
                     lease_key=parsed.normalized,
                     conflicts=exclusive_blocks,
+                )
+            existing_ks = [
+                ek
+                for ek in (
+                    _parse_race_k(str(c.get("lease_mode") or "exclusive")) for c in conflicts
+                )
+                if ek is not None
+            ]
+            if existing_ks:
+                min_existing_k = min(existing_ks)
+                if race_k > min_existing_k:
+                    raise CortexLeaseConflictError(
+                        f"Cannot escalate race cap on {parsed.normalized!r} from race:{min_existing_k} to race:{race_k}",
+                        lease_key=parsed.normalized,
+                        conflicts=conflicts,
+                    )
+            same_holder_other_slot = [
+                c for c in conflicts
+                if str(c.get("holder") or "") == clean_holder
+                and str(c.get("record_key") or "") != record_key
+            ]
+            if same_holder_other_slot:
+                raise CortexLeaseConflictError(
+                    f"Duplicate race holder {clean_holder!r} already holds a slot on {parsed.normalized!r}",
+                    lease_key=parsed.normalized,
+                    conflicts=same_holder_other_slot,
                 )
             same_approach = [
                 c for c in conflicts
@@ -1144,11 +1209,7 @@ def list_semantic_leases(
     viewer: cns_storage.ViewerContext | None = None,
     limit: int = 100,
 ) -> dict[str, Any]:
-    """List semantic leases strictly filtered by ``PRIV-06`` ``ViewerContext``.
-
-    S2-02 Admin UI contract:
-    ``list_semantic_leases(repo_root, *, namespace=None, viewer=None, limit=100) -> dict``
-    """
+    """List semantic leases strictly filtered by ``PRIV-06`` ``ViewerContext``."""
     clean_ns = str(namespace or "").strip().lower() or None
     if clean_ns is not None and clean_ns not in cns_path_trie.KNOWN_SEMANTIC_NAMESPACES:
         raise ValueError(
@@ -1196,11 +1257,7 @@ def reclaim_semantic_lease(
     reason: str,
     viewer: cns_storage.ViewerContext | None = None,
 ) -> dict[str, Any]:
-    """CAS-reclaim a semantic lease, bumping ``claim_epoch + 1`` and checking dirty backups.
-
-    S2-02 Admin UI contract:
-    ``reclaim_semantic_lease(repo_root, lease_key, *, expected_epoch, actor, reason, viewer=None) -> dict``
-    """
+    """CAS-reclaim a semantic lease via Lean #97 gate, bumping ``claim_epoch + 1`` after dirty backup check."""
     clean_key = str(lease_key or "").strip()
     clean_actor = str(actor or "").strip()
     clean_reason = str(reason or "").strip()
@@ -1231,15 +1288,47 @@ def reclaim_semantic_lease(
                 f"Viewer {eff_viewer.viewer_id!r} lacks clearance to reclaim lease {clean_key!r}"
             )
         actual_epoch = int(rec.get("claim_epoch") or 0)
-        if actual_epoch != int(expected_epoch):
+        token_match = actual_epoch == int(expected_epoch)
+        if not token_match:
+            gate_dec = cns_hyperscale_gates.evaluate_lease_reap_fencing_gate(
+                holder_alive=False,
+                ttl_expired=True,
+                skew_grace_elapsed=True,
+                fencing_token_match=False,
+                human_revoked=bool(rec.get("human_revoked", False)),
+                dirty_backup_present=False,
+            )
             raise CortexCasConflictError(
-                f"CAS mismatch reclaiming {clean_key!r}: expected_epoch={expected_epoch}, actual_epoch={actual_epoch}",
+                f"CAS mismatch reclaiming {clean_key!r} ({gate_dec}): expected_epoch={expected_epoch}, actual_epoch={actual_epoch}",
                 lease_key=clean_key,
                 expected_epoch=int(expected_epoch),
                 actual_epoch=actual_epoch,
             )
 
-        backup_info = _check_worktree_dirty_backup(root, rec.get("worktree_path"))
+        backup_info = _check_worktree_dirty_backup(
+            root,
+            rec.get("worktree_path"),
+            lease_key=str(rec.get("lease_key") or clean_key),
+            card_id=str(rec.get("card_id") or ""),
+            claim_epoch=actual_epoch,
+        )
+        dirty_backup_ok = (not bool(backup_info.get("dirty"))) or bool(backup_info.get("lease_backup_refs"))
+        gate_dec = cns_hyperscale_gates.evaluate_lease_reap_fencing_gate(
+            holder_alive=False,
+            ttl_expired=True,
+            skew_grace_elapsed=True,
+            fencing_token_match=True,
+            human_revoked=bool(rec.get("human_revoked", False)),
+            dirty_backup_present=dirty_backup_ok,
+        )
+        if gate_dec != "allow_reap_and_reset":
+            err = CortexLeaseConflictError(
+                f"Refusing to reclaim semantic lease {clean_key!r} ({gate_dec}): "
+                "dirty worktree requires a lease-specific backup ref under refs/cns-backups/ before reap.",
+                lease_key=clean_key,
+            )
+            raise err
+
         new_epoch = actual_epoch + 1
         rec["status"] = "reclaimed"
         rec["claim_epoch"] = new_epoch
@@ -1455,11 +1544,33 @@ class LocalGitRefCortexSync:
         limit: int = 500,
     ) -> list[dict[str, Any]]:
         eff_scope = _normalize_scope(scope_id) if scope_id else cns_storage.SCOPE_PUBLIC
+        eff_limit = max(1, int(limit))
+        min_seq = int(since_seq)
         viewer = cns_storage.ViewerContext.create("cortex_sync", visible=frozenset({eff_scope}))
-        res = list_cortex_facts(self.repo_root, viewer=viewer, limit=limit)
-        out = [f for f in res["facts"] if int(f.get("seq") or 0) > int(since_seq)]
-        out.sort(key=lambda f: int(f.get("seq") or 0))
-        return out
+        invalidations = _load_invalidations_map(self.repo_root, viewer)
+        rows: list[dict[str, Any]] = []
+        for _hint, path in _discover_scope_files(self.repo_root, "facts.jsonl"):
+            for rec in _load_jsonl_records(self.repo_root, path):
+                rec_scope = _normalize_scope(rec.get("scope_id"), default=cns_storage.SCOPE_LOCAL_PRIVATE)
+                if not _scope_visible_to_viewer(rec_scope, viewer, target_scope=eff_scope):
+                    continue
+                if int(rec.get("seq") or 0) <= min_seq:
+                    continue
+                item = dict(rec)
+                fid = str(rec.get("fact_id") or "")
+                inv = invalidations.get(fid)
+                if inv is not None:
+                    item["invalidated"] = True
+                    item["invalidation"] = {
+                        "actor": str(inv.get("actor") or ""),
+                        "reason": str(inv.get("reason") or ""),
+                        "invalidated_at": str(inv.get("created_at") or ""),
+                    }
+                else:
+                    item["invalidated"] = False
+                rows.append(item)
+        rows.sort(key=lambda f: int(f.get("seq") or 0))
+        return rows[:eff_limit]
 
     def sync_snapshot(
         self,

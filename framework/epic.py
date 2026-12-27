@@ -7996,23 +7996,26 @@ def _resolve_scope_from_front_matter(
     fallback_scope: str = "public",
     is_priv: bool = False,
 ) -> str:
-    """Resolve canonical scope_id from epic/card front matter."""
+    """Resolve canonical scope_id from epic/card front matter without downgrading isolated scopes."""
     m = meta if isinstance(meta, Mapping) else {}
     raw_scope = str(m.get("scope_id") or "").strip()
-    if raw_scope:
+    if raw_scope and raw_scope.lower() not in ("null", "none", "~"):
         return raw_scope
+    if bool(m.get("local_private", False)) or bool(m.get("private", False)) or bool(m.get("is_private", False)):
+        return "local_private"
     raw_vis = m.get("visibility")
     if raw_vis is True:
         return "local_private"
     if isinstance(raw_vis, str) and raw_vis.strip():
         vis = raw_vis.strip().lower()
-        if vis == "repo_private":
-            return "repo_private"
+        if vis == "repo_private" or vis == "tracked":
+            return "local_private" if is_priv else "repo_private"
         if vis in ("private", "local_private", "internal"):
             return "local_private"
         if vis == "public":
             return fallback_scope if fallback_scope not in ("", "public") else "public"
-    if bool(m.get("private", False)):
+        if vis.startswith(("mount:", "tenant:", "stream:")):
+            return vis
         return "local_private"
     return "local_private" if is_priv else fallback_scope
 
@@ -11739,9 +11742,16 @@ def _emit_tier1_transition_and_hint_best_effort(
             if c_path.is_file():
                 card = parse_card(c_path)
                 if not card.error:
-                    scope_id = _resolve_scope_from_front_matter(card.meta, fallback_scope="repo_private", is_priv=False)
-                    if scope_id not in ("public", "repo_private", "local_private"):
-                        scope_id = "repo_private"
+                    import cns_storage as _cns_st_idx  # noqa: PLC0415
+
+                    ep_priv = bool(cns_config._is_private_epic_root(epic.root, repo_root=board_root))
+                    ep_scope = _resolve_epic_scope_from_disk(board_root, epic, is_priv=ep_priv)
+                    raw_scope = _resolve_scope_from_front_matter(
+                        card.meta,
+                        fallback_scope=ep_scope if ep_scope else "repo_private",
+                        is_priv=ep_priv,
+                    )
+                    scope_id = raw_scope if _cns_st_idx.is_valid_scope_id(raw_scope) else "local_private"
                     _cns_scale.index_card_transition(
                         board_root,
                         epic.root,
@@ -13693,12 +13703,20 @@ def _backup_dirty_worktree_ref_best_effort(
     claim_epoch: int,
     worktree_path: str | None,
 ) -> str | None:
-    """Create a recovery ref under ``refs/cns-backups/*`` before resetting a dirty worktree."""
+    """Create a recovery ref under ``refs/cns-backups/*`` capturing all uncommitted dirty edits.
+
+    Uses a disposable temporary ``GIT_INDEX_FILE`` + ``git write-tree`` + ``git commit-tree``
+    so BOTH tracked modifications (staged/unstaged) AND untracked files are preserved without
+    touching the worktree's real index or stash list. Falls back to ``git stash create`` only
+    if the temp-index commit fails.
+    """
     if not worktree_path:
         return None
     wt = Path(worktree_path)
     if not wt.is_dir():
         return None
+    import tempfile
+
     try:
         st_proc = subprocess.run(
             ["git", "-C", str(wt), "status", "--porcelain"],
@@ -13719,15 +13737,90 @@ def _backup_dirty_worktree_ref_best_effort(
             timeout=5,
             check=False,
         )
+        parent_args: list[str] = []
         if head_proc.returncode == 0 and head_proc.stdout.strip():
-            sha = head_proc.stdout.strip()
-            subprocess.run(
-                ["git", "-C", str(repo_root), "update-ref", ref_name, sha],
+            parent_args = ["-p", head_proc.stdout.strip()]
+
+        backup_sha: str | None = None
+        with tempfile.TemporaryDirectory(prefix="cns-backup-idx-") as tmp_dir:
+            tmp_idx_path = str(Path(tmp_dir) / "index")
+            env = dict(os.environ)
+            env["GIT_INDEX_FILE"] = tmp_idx_path
+            try:
+                if parent_args:
+                    rt = subprocess.run(
+                        ["git", "-C", str(wt), "read-tree", "HEAD"],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        check=False,
+                    )
+                    if rt.returncode != 0:
+                        raise RuntimeError(rt.stderr or "read-tree failed")
+                add_p = subprocess.run(
+                    ["git", "-C", str(wt), "add", "-A"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                if add_p.returncode != 0:
+                    raise RuntimeError(add_p.stderr or "git add -A failed")
+                wt_p = subprocess.run(
+                    ["git", "-C", str(wt), "write-tree"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                tree_sha = (wt_p.stdout or "").strip()
+                if wt_p.returncode == 0 and tree_sha:
+                    ct_p = subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            str(wt),
+                            "commit-tree",
+                            tree_sha,
+                            *parent_args,
+                            "-m",
+                            f"cns dirty backup: {safe_epic}/{safe_card} epoch {int(claim_epoch)}",
+                        ],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        check=False,
+                    )
+                    if ct_p.returncode == 0 and (ct_p.stdout or "").strip():
+                        backup_sha = ct_p.stdout.strip()
+            except Exception:  # noqa: BLE001
+                backup_sha = None
+
+        if not backup_sha:
+            stash_p = subprocess.run(
+                ["git", "-C", str(wt), "stash", "create"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=10,
                 check=False,
             )
+            if stash_p.returncode == 0 and (stash_p.stdout or "").strip():
+                backup_sha = stash_p.stdout.strip()
+
+        if not backup_sha:
+            return None
+        upd = subprocess.run(
+            ["git", "-C", str(repo_root), "update-ref", ref_name, backup_sha],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if upd.returncode == 0:
             return ref_name
     except Exception:  # noqa: BLE001
         return None
@@ -13797,7 +13890,10 @@ def sweep_stale_claims(
     if dry_run:
         return assessments
 
-    # 3. Reclaim expired leases in bounded shards via narrow CAS (claim_epoch check).
+    # 3. Reclaim expired leases in bounded shards via narrow CAS (claim_epoch check)
+    # and live Lean #97 lease reap & fencing gate.
+    import cns_hyperscale_gates as _hs_gates  # noqa: PLC0415
+
     stalled = [info for info in assessments if info.get("stalled")]
     reclaimed: list[dict[str, Any]] = []
     for start_idx in range(0, len(stalled), eff_shard):
@@ -13807,12 +13903,15 @@ def sweep_stale_claims(
             expected_epoch = epoch_by_card.get(cid, 0)
             # Narrow CAS pre-check so concurrent renewals/re-claims skip cleanly
             cur_path = target_epic.work / f"{cid}.md"
+            token_match = True
             if cur_path.is_file():
                 cur_card = parse_card(cur_path)
-                if cur_card.error or not is_card_claimed(cur_card) or card_claim_epoch(cur_card) != expected_epoch:
+                if cur_card.error or not is_card_claimed(cur_card):
                     continue
+                token_match = card_claim_epoch(cur_card) == expected_epoch
+            is_dirty = info.get("status") == "stalled_dirty"
             backup_ref = None
-            if info.get("status") == "stalled_dirty":
+            if is_dirty:
                 backup_ref = _backup_dirty_worktree_ref_best_effort(
                     board_root,
                     target_epic.name,
@@ -13820,6 +13919,16 @@ def sweep_stale_claims(
                     expected_epoch,
                     wt_by_card.get(cid),
                 )
+            gate_dec = _hs_gates.evaluate_lease_reap_fencing_gate(
+                holder_alive=bool(info.get("alive", False)),
+                ttl_expired=bool(info.get("stalled", False)),
+                skew_grace_elapsed=bool(info.get("skew_grace_elapsed", True)),
+                fencing_token_match=token_match,
+                human_revoked=bool(info.get("human_revoked", False)),
+                dirty_backup_present=(not is_dirty) or bool(backup_ref),
+            )
+            if gate_dec != "allow_reap_and_reset":
+                continue
             try:
                 res = reclaim_card(
                     target_epic,
@@ -24272,6 +24381,7 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     orch_tk = orch_sub.add_parser("tick", help="run watchdog tick and emit deterministic Watchdog Action Plan JSON")
     orch_tk.add_argument("--repo", type=Path, default=None, help="repository root (defaults to owning repo or cwd)")
     orch_tk.add_argument("--epic", default=None, help="optional epic ID or path to scope")
+    orch_tk.add_argument("--scope", default=None, help="optional coordination scope (<tier>/<id>, e.g. squad/S1)")
     orch_tk.add_argument("--apply", action="store_true", help="execute auto_decide / decide_and_notify actions permitted by policy")
     orch_tk.add_argument("--by", default="master-orchestrator", help="orchestrator agent identifier")
     orch_tk.add_argument("--ci-failures", dest="ci_failures", type=int, default=0, help="consecutive CI failure count signal")
@@ -27432,6 +27542,7 @@ def _main_bound(
                 res = _eos_orch.orchestrator_tick(
                     repo_root,
                     epic=args.epic,
+                    scope=getattr(args, "scope", None),
                     apply=bool(args.apply),
                     signals=sigs or None,
                     by=args.by,

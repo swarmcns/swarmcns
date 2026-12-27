@@ -965,6 +965,7 @@ class _DbHandle:
         retry_min_s: float = SQLITE_RETRY_MIN_S,
         retry_max_s: float = SQLITE_RETRY_MAX_S,
         fsync_mode: str = "batch",
+        max_pool_size: int = 32,
     ) -> None:
         self._db_path = db_path
         self._schema_sql = tuple(schema_sql)
@@ -976,14 +977,19 @@ class _DbHandle:
         self._retry_min_s = max(0.001, float(retry_min_s))
         self._retry_max_s = max(self._retry_min_s, float(retry_max_s))
         self._fsync_mode = fsync_mode if fsync_mode in ("strict", "batch", "checkpoint") else "batch"
+        self._max_pool_size = max(1, int(max_pool_size))
         self._initialized = False
         self._lock = threading.RLock()
         self._mem_conn: sqlite3.Connection | None = None
-        # Thread-local WAL connection pool keyed by (pid, db_ino) to survive fork/replace cleanly
+        # Thread-local WAL connection pool keyed by (pid, db_ino) to survive fork/replace cleanly.
+        # Tracks owning Thread and in-use state so dead ephemeral HTTP request threads are
+        # reaped immediately and idle pooled handles stay bounded by ``max_pool_size``.
         self._local = threading.local()
         self._pooled_conns: list[sqlite3.Connection] = []
+        self._pool_entries: dict[int, list[Any]] = {}
         self._pool_lock = threading.Lock()
         self._open_count: int = 0
+        self._pool_clock: int = 0
         if self._in_memory:
             self._mem_conn = _open_memory_db(self._schema_sql)
             if db_path is not None and db_path.name == BOARD_DB_NAME:
@@ -1004,6 +1010,43 @@ class _DbHandle:
             self._register_thread_conn(self._db_path, conn)
             self._initialized = True
 
+    def _reap_conns_unlocked(self) -> list[sqlite3.Connection]:
+        """Evict dead-thread handles and idle handles above ``max_pool_size`` (caller holds ``_pool_lock``)."""
+        to_close: list[sqlite3.Connection] = []
+        dead_keys: list[int] = []
+        for cid, meta in self._pool_entries.items():
+            owner_thread, _in_use, _last_used, conn = meta
+            if not owner_thread.is_alive():
+                dead_keys.append(cid)
+                to_close.append(conn)
+        for cid in dead_keys:
+            self._pool_entries.pop(cid, None)
+
+        if len(self._pool_entries) > self._max_pool_size:
+            idle = [
+                (meta[2], cid, meta[3])
+                for cid, meta in self._pool_entries.items()
+                if not meta[1]
+            ]
+            idle.sort(key=lambda item: item[0])
+            excess = len(self._pool_entries) - self._max_pool_size
+            for _ts, cid, conn in idle[:excess]:
+                self._pool_entries.pop(cid, None)
+                to_close.append(conn)
+
+        if to_close:
+            close_ids = {id(c) for c in to_close}
+            self._pooled_conns = [c for c in self._pooled_conns if id(c) not in close_ids]
+        return to_close
+
+    @staticmethod
+    def _close_conns_quietly(conns: Sequence[sqlite3.Connection]) -> None:
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
     def _register_thread_conn(self, db_path: Path, conn: sqlite3.Connection) -> None:
         try:
             ino = os.lstat(db_path).st_ino
@@ -1011,11 +1054,18 @@ class _DbHandle:
             ino = -1
         self._local.entry = (os.getpid(), ino, conn)
         with self._pool_lock:
+            self._pool_clock += 1
             self._pooled_conns.append(conn)
+            self._pool_entries[id(conn)] = [threading.current_thread(), False, self._pool_clock, conn]
+            to_close = self._reap_conns_unlocked()
+        self._close_conns_quietly(to_close)
 
-    def _get_pooled_conn(self, db_path: Path) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _acquire_pooled_conn(self, db_path: Path) -> Iterator[sqlite3.Connection]:
         cur_pid = os.getpid()
+        conn: sqlite3.Connection | None = None
         entry = getattr(self._local, "entry", None)
+        stale_conn: sqlite3.Connection | None = None
         if entry is not None:
             e_pid, e_ino, e_conn = entry
             if e_pid == cur_pid:
@@ -1024,30 +1074,73 @@ class _DbHandle:
                     if stat.S_ISLNK(st.st_mode):
                         raise PathEscapeError(f"Refusing symlinked sqlite_local DB path: {db_path}")
                     if st.st_ino == e_ino:
-                        return e_conn
+                        with self._pool_lock:
+                            meta = self._pool_entries.get(id(e_conn))
+                            if meta is not None:
+                                self._pool_clock += 1
+                                meta[1] = True
+                                meta[2] = self._pool_clock
+                                conn = e_conn
+                                to_close = self._reap_conns_unlocked()
+                            else:
+                                to_close = self._reap_conns_unlocked()
+                        self._close_conns_quietly(to_close)
                 except FileNotFoundError:
                     pass
-            try:
-                e_conn.close()
-            except Exception:
-                pass
-            with self._pool_lock:
-                if e_conn in self._pooled_conns:
-                    self._pooled_conns.remove(e_conn)
-            self._local.entry = None
+            if conn is None:
+                stale_conn = e_conn
+                self._local.entry = None
 
-        conn = _open_hardened_db(
-            db_path,
-            self._schema_sql,
-            busy_timeout_ms=self._busy_timeout_ms,
-            max_retry_attempts=self._max_retry_attempts,
-            retry_min_s=self._retry_min_s,
-            retry_max_s=self._retry_max_s,
-            fsync_mode=self._fsync_mode,
-        )
-        self._open_count += 1
-        self._register_thread_conn(db_path, conn)
-        return conn
+        if stale_conn is not None:
+            with self._pool_lock:
+                self._pool_entries.pop(id(stale_conn), None)
+                if stale_conn in self._pooled_conns:
+                    self._pooled_conns.remove(stale_conn)
+            self._close_conns_quietly([stale_conn])
+
+        if conn is None:
+            with self._pool_lock:
+                pre_close = self._reap_conns_unlocked()
+            self._close_conns_quietly(pre_close)
+            conn = _open_hardened_db(
+                db_path,
+                self._schema_sql,
+                busy_timeout_ms=self._busy_timeout_ms,
+                max_retry_attempts=self._max_retry_attempts,
+                retry_min_s=self._retry_min_s,
+                retry_max_s=self._retry_max_s,
+                fsync_mode=self._fsync_mode,
+            )
+            self._open_count += 1
+            try:
+                ino = os.lstat(db_path).st_ino
+            except OSError:
+                ino = -1
+            self._local.entry = (cur_pid, ino, conn)
+            with self._pool_lock:
+                self._pool_clock += 1
+                self._pooled_conns.append(conn)
+                self._pool_entries[id(conn)] = [threading.current_thread(), True, self._pool_clock, conn]
+
+        try:
+            yield conn
+        finally:
+            with self._pool_lock:
+                meta = self._pool_entries.get(id(conn))
+                if meta is not None:
+                    self._pool_clock += 1
+                    meta[1] = False
+                    meta[2] = self._pool_clock
+                post_close = self._reap_conns_unlocked()
+                evicted = id(conn) not in self._pool_entries
+            if evicted and getattr(self._local, "entry", None) is not None:
+                if self._local.entry[2] is conn:
+                    self._local.entry = None
+            self._close_conns_quietly(post_close)
+
+    def _get_pooled_conn(self, db_path: Path) -> sqlite3.Connection:
+        with self._acquire_pooled_conn(db_path) as conn:
+            return conn
 
     def _ensure_ready(self) -> Path:
         with self._lock:
@@ -1055,7 +1148,8 @@ class _DbHandle:
                 if self._dir_initializer is not None:
                     self._dir_initializer()
                 assert self._db_path is not None
-                _ = self._get_pooled_conn(self._db_path)
+                with self._acquire_pooled_conn(self._db_path):
+                    pass
                 self._initialized = True
             assert self._db_path is not None
             return self._db_path
@@ -1081,8 +1175,8 @@ class _DbHandle:
         db_path = self._ensure_ready()
 
         def _exec() -> Any:
-            conn = self._get_pooled_conn(db_path)
-            return fn(conn)
+            with self._acquire_pooled_conn(db_path) as conn:
+                return fn(conn)
 
         return _run_with_retry(
             _exec,
@@ -1121,19 +1215,19 @@ class _DbHandle:
         db_path = self._ensure_ready()
 
         def _exec_disk() -> Any:
-            conn = self._get_pooled_conn(db_path)
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                result = fn(conn)
-                conn.execute("COMMIT")
-                _harden_sidecars(db_path)
-                return result
-            except Exception:
+            with self._acquire_pooled_conn(db_path) as conn:
+                conn.execute("BEGIN IMMEDIATE")
                 try:
-                    conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
-                raise
+                    result = fn(conn)
+                    conn.execute("COMMIT")
+                    _harden_sidecars(db_path)
+                    return result
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                    raise
 
         return _run_with_retry(
             _exec_disk,
@@ -1152,11 +1246,8 @@ class _DbHandle:
         with self._pool_lock:
             conns = list(self._pooled_conns)
             self._pooled_conns.clear()
-        for conn in conns:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            self._pool_entries.clear()
+        self._close_conns_quietly(conns)
         self._local.entry = None
 
 

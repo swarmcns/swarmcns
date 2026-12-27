@@ -69,7 +69,7 @@ def test_clean_batch_lands_atomically_and_scales_adaptive_batch(tmp_path: Path) 
         enq = cns_merge_train.enqueue_branch(repo, b, card_id=f"C-{idx}", agent=f"w{idx}")
         assert enq["ok"] is True
 
-    res = cns_merge_train.run_merge_train(repo, target_ref="refs/heads/main")
+    res = cns_merge_train.run_merge_train(repo, target_ref="refs/heads/main", allow_unverified=True)
     assert res["ok"] is True
     assert res["status"] == "landed"
     assert res["landed_count"] == 4
@@ -97,7 +97,7 @@ def test_conflict_bisects_and_lands_clean_siblings(tmp_path: Path) -> None:
     for b in ("b-clean-1", "b-conflict-a", "b-conflict-b", "b-clean-2"):
         cns_merge_train.enqueue_branch(repo, b)
 
-    res = cns_merge_train.run_merge_train(repo, target_ref="refs/heads/main", max_batch_size=4)
+    res = cns_merge_train.run_merge_train(repo, target_ref="refs/heads/main", max_batch_size=4, allow_unverified=True)
     assert res["ok"] is True
     assert res["status"] == "partial"
     landed = {x["branch"] for x in res["landed"]}
@@ -134,6 +134,7 @@ def test_verify_failure_bisects_exact_poisoned_branch_in_log_steps(tmp_path: Pat
         target_ref="refs/heads/main",
         verify_tree_fn=_verify,
         max_batch_size=8,
+        allow_unverified=True,
     )
     assert res["ok"] is True
     assert res["status"] == "partial"
@@ -158,7 +159,9 @@ def test_outside_conflict_merge_commit_rejected(tmp_path: Path) -> None:
     _git(repo, "checkout", "main")
 
     cns_merge_train.enqueue_branch(repo, "evil-merge")
-    res = cns_merge_train.run_merge_train(repo, target_ref="refs/heads/main", audit_outside_conflict=True)
+    res = cns_merge_train.run_merge_train(
+        repo, target_ref="refs/heads/main", audit_outside_conflict=True, allow_unverified=True
+    )
     assert res["ok"] is True
     assert res["landed_count"] == 0
     assert res["bounced_count"] == 1
@@ -229,3 +232,84 @@ def test_tier2_open_spis_and_merge_audit_config_and_trie_wiring(tmp_path: Path) 
     # CLI smoke checks.
     assert epic.main(["merge-train", "status", "--repo", str(repo), "--json"]) == 0
     assert epic.main(["board", "digest", "--repo", str(repo), "--format", "json"]) == 0
+
+
+def test_merge_train_receipt_gate_skip_bounced_viewer_filter_mid_bisect_and_cortex_landed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import cns_storage
+
+    repo = _init_repo(tmp_path)
+    _make_branch(repo, "unverified", {"u.txt": "u\n"})
+    _make_branch(repo, "verified", {"v.txt": "v\n"})
+    _make_branch(repo, "priv-br", {"p.txt": "p\n"})
+    valid_sha = "sha256:" + "a" * 64
+
+    cns_merge_train.enqueue_branch(repo, "unverified", verify_receipt_sha="")
+    cns_merge_train.enqueue_branch(repo, "verified", verify_receipt_sha=valid_sha, scope_id="public")
+    cns_merge_train.enqueue_branch(repo, "priv-br", verify_receipt_sha=valid_sha, scope_id="local_private")
+
+    # Viewer filtering hides local_private branch from public viewer status.
+    pub_v = cns_storage.ViewerContext.create("pub", visible=frozenset({"public"}))
+    st_pub = cns_merge_train.get_merge_train_status(repo, tier="main", viewer=pub_v)
+    assert "priv-br" not in [q["branch"] for q in st_pub["queue"]]
+    assert "verified" in [q["branch"] for q in st_pub["queue"]]
+
+    # Default allow_unverified=False rejects empty receipt SHA via Lean #98 gate.
+    res = cns_merge_train.run_merge_train(repo, target_ref="refs/heads/main", max_batch_size=2)
+    bounced_reasons = {b["branch"]: b["reason"] for b in res["bounced"]}
+    assert bounced_reasons["unverified"] == "deny_invalid_receipt"
+    assert [x["branch"] for x in res["landed"]] == ["verified"]
+
+    # Best-effort LANDED fact emitted to Shared Cortex.
+    facts = cns_cortex.list_cortex_facts(repo, kind="LANDED", viewer=pub_v)
+    assert any(f["target_key"] == "branch:verified" for f in facts["facts"])
+
+    # skip_branch works on bounced branches as well as queued branches.
+    st_now = cns_merge_train.get_merge_train_status(repo, tier="main")
+    sk = cns_merge_train.control_merge_train(
+        repo,
+        action="skip_branch",
+        expected_epoch=st_now["epoch"],
+        actor="op",
+        branch="unverified",
+        reason="drop unverified",
+    )
+    assert sk["detail"]["skipped_from"] == "bounced"
+    st_after_sk = cns_merge_train.get_merge_train_status(repo, tier="main")
+    assert st_after_sk["bounced_count"] == 0
+    assert st_after_sk["skipped_count"] == 1
+
+    # Mid-bisect CAS failure persists already-landed left half (no orphaned queue entries).
+    _make_branch(repo, "mb-1", {"mb1.txt": "1\n"})
+    _make_branch(repo, "mb-2", {"mb2.txt": "2\n"})
+    cns_merge_train.enqueue_branch(repo, "mb-1", verify_receipt_sha=valid_sha)
+    cns_merge_train.enqueue_branch(repo, "mb-2", verify_receipt_sha=valid_sha)
+    # Force batch failure on size > 1 so it bisects into [mb-1] and [mb-2].
+    call_count = 0
+    orig_cas = cns_merge_train._atomic_update_ref_cas
+
+    def _fail_second_cas(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 2:
+            return False, "simulated concurrent ref move"
+        return orig_cas(*args, **kwargs)
+
+    def _fail_pair(_root, _tree, entries):
+        return (len(entries) == 1, "split me" if len(entries) > 1 else "")
+
+    monkeypatch.setattr(cns_merge_train, "_atomic_update_ref_cas", _fail_second_cas)
+    # First skip priv-br so queue is [mb-1, mb-2].
+    st_q = cns_merge_train.get_merge_train_status(repo, tier="main")
+    cns_merge_train.control_merge_train(
+        repo, action="skip_branch", expected_epoch=st_q["epoch"], actor="op", branch="priv-br", reason="isolate"
+    )
+    with pytest.raises(cns_merge_train.MergeTrainCasError):
+        cns_merge_train.run_merge_train(
+            repo, target_ref="refs/heads/main", verify_tree_fn=_fail_pair, max_batch_size=2
+        )
+    st_crash = cns_merge_train.get_merge_train_status(repo, tier="main")
+    assert "mb-1" in [x["branch"] for x in st_crash["landed"]]
+    assert "mb-1" not in [x["branch"] for x in st_crash["queue"]]
+    assert "mb-2" in [x["branch"] for x in st_crash["queue"]]

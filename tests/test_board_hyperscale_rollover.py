@@ -363,3 +363,117 @@ def test_tier0_default_never_imports_sqlite3() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_quota_cannot_be_bypassed_by_spoofed_agent_names_or_collaborator(tmp_path: Path) -> None:
+    for spoof_name in ("leader", "owner"):
+        repo = _init_git_repo(tmp_path / f"quota_no_bypass_{spoof_name}")
+        _write_repo_cfg(
+            repo,
+            "board:\n"
+            "  max_unacked_critical_per_agent: 1\n",
+        )
+        first = cns_board.post_message(
+            repo,
+            from_agent=spoof_name,
+            message="first critical",
+            kind="escalation",
+            priority="critical",
+        )
+        assert not first.get("quarantined")
+        second = cns_board.post_message(
+            repo,
+            from_agent=spoof_name,
+            message="second critical flood",
+            kind="escalation",
+            priority="critical",
+        )
+        assert second["quarantined"] is True, f"Unverified from_agent={spoof_name!r} bypassed quota!"
+
+    # human_collaborator is NOT exempt from per-sender critical quota.
+    repo_c = _init_git_repo(tmp_path / "quota_no_bypass_collab")
+    _write_repo_cfg(repo_c, "board:\n  max_unacked_critical_per_agent: 1\n")
+    c1 = cns_board.post_message(
+        repo_c,
+        from_agent="collab-a",
+        sender_type="human_collaborator",
+        message="collab crit 1",
+        kind="escalation",
+        priority="critical",
+    )
+    c2 = cns_board.post_message(
+        repo_c,
+        from_agent="collab-a",
+        sender_type="human_collaborator",
+        message="collab crit 2",
+        kind="escalation",
+        priority="critical",
+    )
+    assert not c1.get("quarantined")
+    assert c2["quarantined"] is True
+
+
+def test_quota_alert_preserves_private_scope_and_sharded_append_enforces_quota(tmp_path: Path) -> None:
+    repo = _init_git_repo(tmp_path / "quota_scope_and_sharded")
+    _write_repo_cfg(
+        repo,
+        "board:\n"
+        "  max_unacked_critical_per_agent: 1\n",
+    )
+    cns_board.init_sharded_channels(repo, channels=["squad/S1"])
+
+    # Direct sharded append enforces per-sender critical quota.
+    r1 = cns_board.append_channel_message(
+        repo,
+        "squad/S1",
+        {"id": "SH-1", "from_agent": "w-s", "kind": "escalation", "priority": "critical", "message": "crit 1"},
+    )
+    r2 = cns_board.append_channel_message(
+        repo,
+        "squad/S1",
+        {"id": "SH-2", "from_agent": "w-s", "kind": "escalation", "priority": "critical", "message": "crit 2"},
+    )
+    assert not r1.get("quarantined")
+    assert r2["quarantined"] is True
+
+    # Corrupt line in segment is counted and returned in corrupt_lines.
+    seg = cns_board.board_dir(repo) / "channels" / "squad" / "S1" / "seg-0001.jsonl"
+    with open(seg, "a", encoding="utf-8") as fh:
+        fh.write("{not valid json\n")
+    read_res = cns_board.read_channel_messages(repo, "squad/S1")
+    assert read_res["corrupt_lines"] == 1
+
+    # Private quota alert carries private scope_id / private=True (never defaults to public).
+    with cns_board.board_lock(repo) as bdir:
+        msgs: list[dict[str, Any]] = []
+        alert = cns_board._emit_coalesced_quota_alert_unlocked(
+            bdir,
+            msgs,
+            sender_key="secret-agent",
+            from_agent="secret-agent",
+            epic="EPIC_PRIV",
+            quota_limit=1,
+            current_pinned_count=1,
+            overflow_id="POVF-PRIV-1",
+            scope_id="tenant:acme",
+        )
+        assert alert is not None
+        assert alert["scope_id"] == "tenant:acme"
+        assert alert["private"] is True
+
+        # Promote mirrors into sharded channel when sharded board is active.
+        q_pub = cns_board._append_priority_overflow_unlocked(
+            bdir,
+            {"id": "PROM-1", "from_agent": "w-s", "squad": "S1", "message": "promoted note", "kind": "escalation", "priority": "critical"},
+            sender_key="w-s",
+            source="local_post",
+            quota_limit=1,
+            current_pinned_count=1,
+            scope_id="public",
+        )
+    prom = cns_board.triage_priority_overflow(
+        repo, overflow_id=q_pub["overflow_id"], action="promote", actor="owner"
+    )
+    assert prom["ok"] is True
+    after_sh = cns_board.read_channel_messages(repo, "squad/S1")
+    assert "PROM-1" in [m.get("id") for m in after_sh["messages"]]

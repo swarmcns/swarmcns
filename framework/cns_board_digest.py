@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import Any
 
 import cns_board
+import cns_config
+import cns_hyperscale_gates
 import cns_storage
 
 DIGESTS_DIR_NAME = "digests"
@@ -92,6 +94,51 @@ def _message_effective_scope(msg: dict[str, Any]) -> str:
 _SCOPE_LATTICE = cns_storage.ScopeLattice()
 
 
+def _gate_scopes_pair(source_scope: str, target_scope: str) -> tuple[str, str]:
+    """Map arbitrary ``ScopeId`` values onto the 6-value Lean #99 ``DIGEST_SCOPES`` lattice."""
+    def _core(sc: str) -> str | None:
+        if sc == cns_storage.SCOPE_PUBLIC:
+            return "public_scope"
+        if sc == cns_storage.SCOPE_REPO_PRIVATE:
+            return "repo_private"
+        if sc == cns_storage.SCOPE_LOCAL_PRIVATE:
+            return "local_private"
+        return None
+
+    s_core = _core(source_scope)
+    t_core = _core(target_scope)
+    if s_core and t_core:
+        return s_core, t_core
+    if s_core and not t_core:
+        return s_core, ("tenant_a" if target_scope.startswith("tenant:") else "isolated_mount")
+    if not s_core and t_core:
+        return ("tenant_a" if source_scope.startswith("tenant:") else "isolated_mount"), t_core
+    if source_scope == target_scope:
+        return "tenant_a", "tenant_a"
+    if source_scope.startswith("tenant:") and target_scope.startswith("tenant:"):
+        return "tenant_a", "tenant_b"
+    return "isolated_mount", "tenant_b"
+
+
+def _evaluate_digest_scope_decision(
+    item_scope: str,
+    target_scope: str,
+    viewer: cns_storage.ViewerContext,
+    *,
+    bridge_grant: bool = True,
+    is_static_export: bool = False,
+) -> str:
+    """Evaluate Lean #99 ``evaluate_sharded_digest_scope_gate`` for a digest item."""
+    src_gate, tgt_gate = _gate_scopes_pair(item_scope, target_scope)
+    return cns_hyperscale_gates.evaluate_sharded_digest_scope_gate(
+        source_scope=src_gate,
+        target_digest_scope=tgt_gate,
+        viewer_cleared=bool(viewer.can_see(item_scope)),
+        bridge_grant=bool(bridge_grant),
+        public_export=bool(is_static_export),
+    )
+
+
 def _is_scope_allowed_in_digest(item_scope: str, target_scope: str, viewer: cns_storage.ViewerContext) -> bool:
     """Fail-closed PRIV-06 check: item must be visible to viewer AND not above/incomparable to target_scope."""
     if not viewer.can_see(item_scope):
@@ -115,9 +162,51 @@ def _build_redacted_pointer(item: dict[str, Any], item_scope: str) -> dict[str, 
     }
 
 
-def _scan_card_throughput(root: Path, *, epic: str | None = None, target_scope: str = "public") -> dict[str, int]:
-    """Best-effort lock-free card throughput summary strictly scoped to avoid private leaks."""
+def _parse_front_matter_scope_map(text: str) -> dict[str, str]:
+    meta: dict[str, str] = {}
+    if not text.startswith("---"):
+        return meta
+    parts = text.split("---", 2)
+    if len(parts) < 3:
+        return meta
+    for line in parts[1].splitlines():
+        m = _SIMPLE_YAML_KV_RE.match(line.strip())
+        if m:
+            meta[m.group(1)] = m.group(2).strip().strip('"').strip("'")
+    return meta
+
+
+def _resolve_fm_scope(meta: dict[str, str], *, default_scope: str) -> str:
+    raw_scope = meta.get("scope_id", "").strip()
+    if raw_scope and raw_scope.lower() not in ("null", "none", "~"):
+        return cns_storage.normalize_scope_id(raw_scope)
+    if meta.get("local_private", "").lower() in ("true", "yes", "1") or meta.get("private", "").lower() in ("true", "yes", "1") or meta.get("is_private", "").lower() in ("true", "yes", "1"):
+        return cns_storage.SCOPE_LOCAL_PRIVATE
+    vis = meta.get("visibility", "").strip().lower()
+    if vis in ("true", "private", "local_private", "internal"):
+        return cns_storage.SCOPE_LOCAL_PRIVATE
+    if vis in ("repo_private", "tracked"):
+        return cns_storage.SCOPE_REPO_PRIVATE
+    if vis == "public":
+        return cns_storage.SCOPE_PUBLIC
+    if vis and cns_storage.is_valid_scope_id(vis):
+        return vis
+    if vis:
+        return cns_storage.SCOPE_LOCAL_PRIVATE
+    return default_scope
+
+
+def _scan_card_throughput(
+    root: Path,
+    *,
+    epic: str | None = None,
+    target_scope: str = "public",
+    viewer: cns_storage.ViewerContext | None = None,
+    is_static_export: bool = False,
+) -> dict[str, int]:
+    """Best-effort lock-free card throughput summary strictly scoped via ScopeLattice + Lean #99."""
     counts = {"done": 0, "in_progress": 0, "blocked": 0, "stale": 0, "todo": 0}
+    eff_viewer = viewer if viewer is not None else cns_storage.ViewerContext.local_cli()
     specs_dir = root / "specs"
     candidate_epics: list[Path] = []
     if specs_dir.is_dir():
@@ -129,28 +218,50 @@ def _scan_card_throughput(root: Path, *, epic: str | None = None, target_scope: 
             if (entry / "_cns" / "work").is_dir() or (entry / "_eos" / "work").is_dir():
                 candidate_epics.append(entry)
     for ep_dir in candidate_epics:
-        work_dir = ep_dir / "_cns" / "work"
-        if not work_dir.is_dir():
-            work_dir = ep_dir / "_eos" / "work"
+        meta_dir = ep_dir / "_cns" if (ep_dir / "_cns" / "work").is_dir() else ep_dir / "_eos"
+        work_dir = meta_dir / "work"
+        ep_is_priv = bool(cns_config._is_private_epic_root(ep_dir, repo_root=root))
+        ep_md = meta_dir / "EPIC.md"
+        ep_meta: dict[str, str] = {}
+        if ep_md.is_file() and not ep_md.is_symlink():
+            ep_head = cns_board._spi_read_text(root, ep_md, max_bytes=1024) or ""
+            ep_meta = _parse_front_matter_scope_map(ep_head[:1024])
+        ep_floor = (
+            cns_storage.SCOPE_LOCAL_PRIVATE
+            if ep_is_priv
+            else _resolve_fm_scope(ep_meta, default_scope=cns_storage.SCOPE_PUBLIC)
+        )
         for md_file in sorted(work_dir.glob("*.md")):
             if md_file.is_symlink():
                 continue
             head_text = cns_board._spi_read_text(root, md_file, max_bytes=1024)
             if not head_text:
                 continue
-            head = head_text[:1024]
-            if not head.startswith("---"):
+            meta = _parse_front_matter_scope_map(head_text[:1024])
+            if not meta:
                 continue
-            parts = head.split("---", 2)
-            if len(parts) < 3:
-                continue
-            meta: dict[str, str] = {}
-            for line in parts[1].splitlines():
-                m = _SIMPLE_YAML_KV_RE.match(line.strip())
-                if m:
-                    meta[m.group(1)] = m.group(2).strip().strip('"').strip("'")
-            vis = meta.get("visibility", "public").lower()
-            if target_scope == cns_storage.SCOPE_PUBLIC and vis in ("private", "local_private"):
+            card_scope = _resolve_fm_scope(meta, default_scope=ep_floor)
+            if ep_is_priv and card_scope in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE):
+                card_scope = cns_storage.SCOPE_LOCAL_PRIVATE
+            elif ep_floor not in (cns_storage.SCOPE_PUBLIC, cns_storage.SCOPE_REPO_PRIVATE) and card_scope in (
+                cns_storage.SCOPE_PUBLIC,
+                cns_storage.SCOPE_REPO_PRIVATE,
+            ):
+                card_scope = ep_floor
+            elif not _SCOPE_LATTICE.leq(ep_floor, card_scope) and card_scope in (
+                cns_storage.SCOPE_PUBLIC,
+                cns_storage.SCOPE_REPO_PRIVATE,
+            ):
+                card_scope = ep_floor
+
+            decision = _evaluate_digest_scope_decision(
+                card_scope,
+                target_scope,
+                eff_viewer,
+                bridge_grant=False,
+                is_static_export=is_static_export,
+            )
+            if decision != "include_plaintext":
                 continue
             st = meta.get("status", "todo").lower()
             if st == "done":
@@ -171,6 +282,8 @@ def _load_ambient_conflicts_for_digest(
     *,
     target_scope: str,
     viewer: cns_storage.ViewerContext,
+    bridge_grant: bool = True,
+    is_static_export: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     """Read open ambient conflicts (spokesperson + conflict ID only) with strict PRIV-06 filtering."""
     bdir = cns_board.board_dir(root)
@@ -196,16 +309,23 @@ def _load_ambient_conflicts_for_digest(
         if str(rec.get("status") or "").strip().lower() == "resolved":
             continue
         c_scope = _message_effective_scope(rec)
-        if not _is_scope_allowed_in_digest(c_scope, target_scope, viewer):
-            redacted.append(_build_redacted_pointer({"id": cid, "kind": "ambient_conflict"}, c_scope))
-            continue
-        visible.append(
-            {
-                "conflict_id": str(rec.get("conflict_id") or cid),
-                "spokesperson": str(rec.get("spokesperson") or rec.get("spokesperson_agent") or ""),
-                "status": str(rec.get("status") or "open"),
-            }
+        decision = _evaluate_digest_scope_decision(
+            c_scope,
+            target_scope,
+            viewer,
+            bridge_grant=bridge_grant,
+            is_static_export=is_static_export,
         )
+        if decision == "include_plaintext":
+            visible.append(
+                {
+                    "conflict_id": str(rec.get("conflict_id") or cid),
+                    "spokesperson": str(rec.get("spokesperson") or rec.get("spokesperson_agent") or ""),
+                    "status": str(rec.get("status") or "open"),
+                }
+            )
+        elif decision == "emit_redacted_pointer":
+            redacted.append(_build_redacted_pointer({"id": cid, "kind": "ambient_conflict"}, c_scope))
     return visible, redacted
 
 
@@ -256,6 +376,17 @@ def _collect_messages_for_digest(
     if squad:
         sq_cf = str(squad).strip().casefold()
         msgs = [m for m in msgs if str(m.get("squad") or "").strip().casefold() == sq_cf]
+    if since_seq is not None and since_seq > 0:
+        filtered: list[dict[str, Any]] = []
+        for idx, m in enumerate(msgs, start=1):
+            raw_seq = m.get("seq") if m.get("seq") is not None else m.get("channel_seq")
+            if raw_seq is not None and str(raw_seq).strip().isdigit():
+                seq_val = int(raw_seq)
+            else:
+                seq_val = idx
+            if seq_val > since_seq:
+                filtered.append(m)
+        msgs = filtered
     if since_ts:
         msgs = [m for m in msgs if str(m.get("ts") or "") > since_ts]
     return eff_channel, msgs, "flat"
@@ -316,12 +447,27 @@ def _apply_token_budget(
     conflicts: list[dict[str, Any]],
     redacted: list[dict[str, str]],
     budget_tokens: int,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], bool]:
-    """Deterministically cap digest sections to stay within ``budget_tokens``."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, str]], bool]:
+    """Deterministically cap digest sections to stay within ``budget_tokens``.
+
+    Caps ``redacted_escalations`` to at most 25% of ``budget_tokens`` so visible
+    items are never starved by cross-scope pointer volume.
+    """
     truncated = False
     eff_budget = max(64, int(budget_tokens))
-    # Always reserve overhead for headers, throughput summary, and redacted pointers.
-    used = 80 + sum(estimate_tokens(json.dumps(r)) for r in redacted)
+    max_redacted_tokens = max(0, eff_budget // 4)
+    kept_redacted: list[dict[str, str]] = []
+    red_used = 0
+    for r in redacted:
+        cost = estimate_tokens(json.dumps(r))
+        if red_used + cost > max_redacted_tokens:
+            truncated = True
+            break
+        kept_redacted.append(r)
+        red_used += cost
+
+    # Always reserve overhead for headers, throughput summary, and kept redacted pointers.
+    used = 80 + red_used
 
     kept_pinned: list[dict[str, Any]] = []
     for item in pinned_items:
@@ -350,7 +496,7 @@ def _apply_token_budget(
         kept_conflicts.append(item)
         used += cost
 
-    return kept_pinned, kept_blockers, kept_conflicts, truncated
+    return kept_pinned, kept_blockers, kept_conflicts, kept_redacted, truncated
 
 
 def generate_board_digest(
@@ -367,6 +513,8 @@ def generate_board_digest(
     fmt: str = "md",
     use_cache: bool = False,
     write_cache: bool = True,
+    is_static_export: bool = False,
+    bridge_grant: bool = True,
 ) -> dict[str, Any]:
     """Generate a deterministic $0 PRIV-06-partitioned board digest.
 
@@ -410,6 +558,15 @@ def generate_board_digest(
         since_seq=since_seq,
         since_ts=since_ts,
     )
+    cur_max_seq = 0
+    for m in raw_msgs:
+        if isinstance(m, dict):
+            sv = int(m.get("channel_seq") or m.get("seq") or 0)
+            if sv > cur_max_seq:
+                cur_max_seq = sv
+    cur_last_msg_id = str(raw_msgs[-1].get("id") or "") if (raw_msgs and isinstance(raw_msgs[-1], dict)) else ""
+    cur_msg_count = len(raw_msgs)
+
     scope_hash = _scope_cache_hash(target_scope, eff_viewer.viewer_clearance_hash)
     cache_path = _digest_cache_path(bdir, scope_hash, eff_channel)
 
@@ -418,7 +575,28 @@ def generate_board_digest(
         if cached_text:
             try:
                 cached = json.loads(cached_text)
-                if isinstance(cached, dict) and cached.get("scope_hash") == scope_hash:
+                cached_seq_range = cached.get("seq_range") if isinstance(cached, dict) else None
+                cached_max_seq = (
+                    int(cached_seq_range[1])
+                    if isinstance(cached_seq_range, list) and len(cached_seq_range) >= 2
+                    else -1
+                )
+                if (
+                    isinstance(cached, dict)
+                    and cached.get("scope_hash") == scope_hash
+                    and cached.get("scope_id") == target_scope
+                    and cached.get("viewer_clearance_hash") == eff_viewer.viewer_clearance_hash
+                    and cached.get("tier") == eff_tier
+                    and int(cached.get("budget_tokens") or 0) == eff_budget
+                    and cached.get("epic") == epic
+                    and cached.get("squad") == squad
+                    and cached.get("channel") == eff_channel
+                    and bool(cached.get("is_static_export", False)) == bool(is_static_export)
+                    and bool(cached.get("bridge_grant", True)) == bool(bridge_grant)
+                    and cached_max_seq == cur_max_seq
+                    and int(cached.get("source_msg_count", -1)) == cur_msg_count
+                    and str(cached.get("last_msg_id") or "") == cur_last_msg_id
+                ):
                     cached["cache_hit"] = True
                     cached["format"] = clean_fmt
                     cached["rendered"] = (
@@ -427,10 +605,10 @@ def generate_board_digest(
                         else json.dumps(cached, indent=2, ensure_ascii=False)
                     )
                     return cached
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError, TypeError):
                 pass
 
-    # Partition messages strictly by target_scope + viewer clearance.
+    # Partition messages strictly by target_scope + viewer clearance via Lean #99.
     critical_clusters: dict[tuple[str, str, str], dict[str, Any]] = {}
     blocker_clusters: dict[str, dict[str, Any]] = {}
     redacted_escalations: list[dict[str, str]] = []
@@ -442,14 +620,22 @@ def generate_board_digest(
     for msg in raw_msgs:
         if not isinstance(msg, dict):
             continue
-        seq_val = int(msg.get("channel_seq") or 0)
+        seq_val = int(msg.get("channel_seq") or msg.get("seq") or 0)
         if seq_val > 0:
             max_seq = max(max_seq, seq_val)
             min_seq = seq_val if min_seq is None else min(min_seq, seq_val)
         msg_scope = _message_effective_scope(msg)
         is_crit = cns_board._entry_is_critical_class(msg)
-        if not _is_scope_allowed_in_digest(msg_scope, target_scope, eff_viewer):
-            if is_crit:
+        is_acked = bool(msg.get("acked")) or bool(msg.get("resolved"))
+        decision = _evaluate_digest_scope_decision(
+            msg_scope,
+            target_scope,
+            eff_viewer,
+            bridge_grant=bridge_grant,
+            is_static_export=is_static_export,
+        )
+        if decision != "include_plaintext":
+            if decision == "emit_redacted_pointer" and is_crit and not is_acked:
                 redacted_escalations.append(_build_redacted_pointer(msg, msg_scope))
             continue
 
@@ -467,7 +653,7 @@ def generate_board_digest(
             seen_refs.add(ref)
             drill_down_refs.append(ref)
 
-        if is_crit and not (bool(msg.get("acked")) or bool(msg.get("resolved"))):
+        if is_crit and not is_acked:
             ckey = (thread_id, kind, hashlib.sha256(summary.lower().encode("utf-8")).hexdigest()[:10])
             if ckey in critical_clusters:
                 critical_clusters[ckey]["count"] += 1
@@ -492,14 +678,24 @@ def generate_board_digest(
                 }
 
     ambient_conflicts, red_conflicts = _load_ambient_conflicts_for_digest(
-        root, target_scope=target_scope, viewer=eff_viewer
+        root,
+        target_scope=target_scope,
+        viewer=eff_viewer,
+        bridge_grant=bridge_grant,
+        is_static_export=is_static_export,
     )
     redacted_escalations.extend(red_conflicts)
-    card_throughput = _scan_card_throughput(root, epic=epic, target_scope=target_scope)
+    card_throughput = _scan_card_throughput(
+        root,
+        epic=epic,
+        target_scope=target_scope,
+        viewer=eff_viewer,
+        is_static_export=is_static_export,
+    )
 
     raw_crit = list(critical_clusters.values())
     raw_blockers = list(blocker_clusters.values())
-    kept_crit, kept_blockers, kept_conflicts, truncated = _apply_token_budget(
+    kept_crit, kept_blockers, kept_conflicts, kept_redacted, truncated = _apply_token_budget(
         raw_crit, raw_blockers, ambient_conflicts, redacted_escalations, eff_budget
     )
 
@@ -514,8 +710,12 @@ def generate_board_digest(
         "scope_id": target_scope,
         "scope_hash": scope_hash,
         "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
+        "is_static_export": bool(is_static_export),
+        "bridge_grant": bool(bridge_grant),
         "since": since,
         "seq_range": [min_seq or 0, max_seq],
+        "source_msg_count": cur_msg_count,
+        "last_msg_id": cur_last_msg_id,
         "budget_tokens": eff_budget,
         "truncated": truncated,
         "pinned_critical": kept_crit,
@@ -524,7 +724,7 @@ def generate_board_digest(
         "ambient_conflicts": kept_conflicts,
         "card_throughput": card_throughput,
         "drill_down_refs": drill_down_refs[:50],
-        "redacted_escalations": redacted_escalations,
+        "redacted_escalations": kept_redacted,
         "cache_path": str(cache_path),
         "cache_hit": False,
     }

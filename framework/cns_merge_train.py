@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: FSL-1.1-Apache-2.0
-"""Single-host speculative Merge Train with O(log B) binary bisection (S2-01).
+"""Single-host speculative Merge Train with O(log B) binary bisection.
 
 Pure Python 3.9+ stdlib module (zero third-party deps, zero ``sqlite3``
 imports, zero raw filesystem IO — all state persistence routes through
@@ -17,9 +17,9 @@ Core guarantees:
      landing every green sibling branch immediately.
   4. **Atomic 3-arg ``git update-ref`` CAS:** Lands verified batches strictly
      against ``expected_old_sha``; fails loudly on concurrent target movement.
-  5. **Operator/Admin UI APIs (S2-02 contract):**
+  5. **Operator/Admin UI APIs:**
        - ``MergeTrainCasError(Exception)`` with ``status_code = 409``
-       - ``get_merge_train_status(repo_root, *, tier="main") -> dict``
+       - ``get_merge_train_status(repo_root, *, tier="main", viewer=None) -> dict``
        - ``control_merge_train(repo_root, *, action, expected_epoch, actor,
          branch=None, batch_cap=None, reason="") -> dict``
   6. **Tier-2 open SPI re-exports:** ``LeaseProviderSPI``, ``BoardTransportSPI``,
@@ -38,10 +38,14 @@ from typing import Any, Callable, Mapping, Sequence
 
 if __package__:
     from . import cns_board
+    from . import cns_config
+    from . import cns_hyperscale_gates
     from . import cns_merge_audit
     from . import cns_storage
 else:  # pragma: no cover - direct framework/ import path
     import cns_board  # type: ignore[no-redef]
+    import cns_config  # type: ignore[no-redef]
+    import cns_hyperscale_gates  # type: ignore[no-redef]
     import cns_merge_audit  # type: ignore[no-redef]
     import cns_storage  # type: ignore[no-redef]
 
@@ -62,7 +66,29 @@ DEFAULT_BATCH_SIZE: int = 4
 MERGE_TRAIN_DIR_NAME: str = "merge_train"
 _GIT_TIMEOUT_SECONDS: int = 30
 _HEX_OID_RE = re.compile(r"^[0-9a-f]{40,64}$")
+_RECEIPT_SHA_RE = re.compile(r"^(?:sha256:)?[0-9a-f]{40,64}$")
 _UNSAFE_REF_RE = re.compile(r"[\x00-\x20\x7f~^:?*\[]|\.\.")
+
+
+def _is_valid_receipt_sha(value: str) -> bool:
+    clean = str(value or "").strip().lower()
+    return bool(clean and _RECEIPT_SHA_RE.match(clean))
+
+
+def _resolve_entry_scope(root: Path, entry: Mapping[str, Any]) -> str:
+    raw_scope = str(entry.get("scope_id") or "").strip()
+    if raw_scope and cns_storage.is_valid_scope_id(raw_scope):
+        return raw_scope
+    epic_name = str(entry.get("epic") or "").strip()
+    if epic_name:
+        ep_dir = root / "specs" / Path(epic_name).name
+        if ep_dir.is_dir():
+            try:
+                if cns_config._is_private_epic_root(ep_dir, repo_root=root):
+                    return cns_storage.SCOPE_LOCAL_PRIVATE
+            except Exception:  # noqa: BLE001
+                return cns_storage.SCOPE_LOCAL_PRIVATE
+    return cns_storage.SCOPE_PUBLIC
 
 # Optional Tier-2 SPI re-exports (zero artificial agent-count caps).
 try:
@@ -418,6 +444,7 @@ def enqueue_branch(
     epic: str = "",
     agent: str = "",
     verify_receipt_sha: str = "",
+    scope_id: str | None = None,
     expected_sha: str | None = None,
 ) -> dict[str, Any]:
     """Enqueue a verified task branch into the speculative merge train queue."""
@@ -433,6 +460,12 @@ def enqueue_branch(
             tier=eff_tier,
         )
 
+    raw_scope = str(scope_id or "").strip()
+    eff_scope = (
+        cns_storage.normalize_scope_id(raw_scope)
+        if raw_scope
+        else _resolve_entry_scope(root, {"epic": epic, "card_id": card_id})
+    )
     entry: dict[str, Any] = {
         "branch": safe_branch,
         "commit_oid": commit_oid,
@@ -440,6 +473,7 @@ def enqueue_branch(
         "epic": str(epic or "").strip(),
         "agent": str(agent or "").strip(),
         "verify_receipt_sha": str(verify_receipt_sha or "").strip(),
+        "scope_id": eff_scope,
         "enqueued_at": _utc_now_iso(),
         "retries": 0,
     }
@@ -471,16 +505,30 @@ def get_merge_train_status(
     repo_root: Path | str,
     *,
     tier: str = "main",
+    viewer: cns_storage.ViewerContext | None = None,
 ) -> dict[str, Any]:
-    """Return current speculative merge train status for ``tier``.
-
-    S2-02 Admin UI contract:
-    ``get_merge_train_status(repo_root, *, tier="main") -> dict``
-    """
+    """Return current speculative merge train status for ``tier``, filtered by ``viewer`` (PRIV-06)."""
     eff_tier = _validate_tier(tier)
     root = _resolve_root(repo_root)
     state = _load_state_unlocked(root, eff_tier)
     git_check = cns_merge_audit.check_git_merge_tree_supported(root)
+
+    def _visible(entries: Sequence[Any]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            if viewer is not None:
+                item_scope = _resolve_entry_scope(root, item)
+                if not viewer.can_see(item_scope):
+                    continue
+            out.append(dict(item))
+        return out
+
+    vis_queue = _visible(state.get("queue") or [])
+    vis_landed = _visible(state.get("landed") or [])
+    vis_bounced = _visible(state.get("bounced") or [])
+    vis_skipped = _visible(state.get("skipped") or [])
     return {
         "ok": True,
         "tier": eff_tier,
@@ -488,13 +536,13 @@ def get_merge_train_status(
         "paused": bool(state["paused"]),
         "batch_size": int(state["batch_size"]),
         "batch_cap": int(state["batch_cap"]),
-        "queue_length": len(state.get("queue") or []),
-        "queue": list(state.get("queue") or []),
-        "landed_count": len(state.get("landed") or []),
-        "landed": list((state.get("landed") or [])[-20:]),
-        "bounced_count": len(state.get("bounced") or []),
-        "bounced": list((state.get("bounced") or [])[-20:]),
-        "skipped_count": len(state.get("skipped") or []),
+        "queue_length": len(vis_queue),
+        "queue": vis_queue,
+        "landed_count": len(vis_landed),
+        "landed": vis_landed[-20:],
+        "bounced_count": len(vis_bounced),
+        "bounced": vis_bounced[-20:],
+        "skipped_count": len(vis_skipped),
         "last_run": state.get("last_run"),
         "git_merge_tree_supported": bool(git_check.get("supported")),
         "git_version": str(git_check.get("version_str") or ""),
@@ -515,8 +563,6 @@ def control_merge_train(
 ) -> dict[str, Any]:
     """Execute a CAS-guarded merge-train operator control action.
 
-    S2-02 Admin UI contract:
-    ``control_merge_train(repo_root, *, action, expected_epoch, actor, branch=None, batch_cap=None, reason="") -> dict``
     Actions: ``pause | resume | retry_branch | skip_branch | set_batch_cap``.
     """
     eff_tier = _validate_tier(tier)
@@ -584,19 +630,32 @@ def control_merge_train(
         elif clean_action == "skip_branch":
             clean_branch = _validate_ref_name(branch or "", label="branch")
             queue = list(state.get("queue") or [])
-            match_idx = next(
+            bounced = list(state.get("bounced") or [])
+            q_idx = next(
                 (i for i, q in enumerate(queue) if q.get("branch") == clean_branch),
                 None,
             )
-            if match_idx is None:
-                raise MergeTrainError(f"Branch {clean_branch!r} not found in queue")
-            item = queue.pop(match_idx)
-            state["queue"] = queue
+            b_idx = next(
+                (i for i, b in enumerate(bounced) if b.get("branch") == clean_branch),
+                None,
+            )
+            if q_idx is not None:
+                item = queue.pop(q_idx)
+                state["queue"] = queue
+                skipped_from = "queue"
+            elif b_idx is not None:
+                item = bounced.pop(b_idx)
+                state["bounced"] = bounced
+                skipped_from = "bounced"
+            else:
+                raise MergeTrainError(f"Branch {clean_branch!r} not found in queue or bounced list")
+            item["skipped_from"] = skipped_from
             item["skipped_by"] = clean_actor
             item["skipped_reason"] = str(reason or "")
             item["skipped_at"] = _utc_now_iso()
             state.setdefault("skipped", []).append(item)
             detail["branch"] = clean_branch
+            detail["skipped_from"] = skipped_from
 
         state["epoch"] = actual_epoch + 1
         state.setdefault("history", []).append(
@@ -672,6 +731,48 @@ def _try_speculative_batch(
     }
 
 
+def _emit_landed_cortex_facts_best_effort(
+    root: Path,
+    landed_entries: Sequence[Mapping[str, Any]],
+    *,
+    tier: str,
+    target_ref: str,
+    actor: str,
+) -> None:
+    if not landed_entries:
+        return
+    try:
+        if __package__:
+            from . import cns_cortex
+        else:  # pragma: no cover - direct framework/ import path
+            import cns_cortex  # type: ignore[no-redef]
+    except Exception:  # noqa: BLE001
+        return
+    for item in landed_entries:
+        try:
+            branch = str(item.get("branch") or "")
+            if not branch:
+                continue
+            item_scope = _resolve_entry_scope(root, item)
+            cns_cortex.publish_fact(
+                root,
+                fact_type="LANDED",
+                target_key=f"branch:{branch}",
+                payload={
+                    "summary": f"Landed {branch} on {target_ref} (tier={tier})",
+                    "card_id": str(item.get("card_id") or ""),
+                    "landed_commit": str(item.get("landed_commit") or ""),
+                    "tier": tier,
+                },
+                scope_id=item_scope,
+                verify_receipt_sha=str(item.get("verify_receipt_sha") or ""),
+                author=actor,
+                post_board_message=False,
+            )
+        except Exception:  # noqa: BLE001
+            continue
+
+
 def run_merge_train(
     repo_root: Path | str,
     *,
@@ -680,9 +781,15 @@ def run_merge_train(
     verify_tree_fn: Callable[[Path, str, list[dict[str, Any]]], Any] | None = None,
     max_batch_size: int | None = None,
     audit_outside_conflict: bool = True,
+    allow_unverified: bool = False,
     actor: str = "merge-train",
 ) -> dict[str, Any]:
-    """Dequeue up to ``B`` branches, merge speculatively, bisect on failure, and CAS-update ``target_ref``."""
+    """Dequeue up to ``B`` branches, merge speculatively, bisect on failure, and CAS-update ``target_ref``.
+
+    Enforces Lean #98 ``evaluate_merge_train_batch_gate`` on every candidate and batch.
+    By default (``allow_unverified=False``), branches without a valid ``verify_receipt_sha``
+    are rejected with reason ``deny_invalid_receipt``.
+    """
     eff_tier = _validate_tier(tier)
     safe_target = _validate_ref_name(target_ref, label="target_ref")
     root = _resolve_root(repo_root)
@@ -698,6 +805,11 @@ def run_merge_train(
             "bounced": [],
             "bisect_steps": 0,
         }
+
+    landed_entries: list[dict[str, Any]] = []
+    bounced_entries: list[dict[str, Any]] = []
+    summary: dict[str, Any] = {}
+    final_epoch = 0
 
     with cns_board._flock_path(_lock_path(root, eff_tier)):
         state = _load_state_unlocked(root, eff_tier)
@@ -743,42 +855,74 @@ def run_merge_train(
                 "bisect_steps": 0,
             }
 
-        landed_entries: list[dict[str, Any]] = []
-        bounced_entries: list[dict[str, Any]] = []
         bisect_steps = 0
+        pending_branches: set[str] = {str(e["branch"]) for e in batch}
 
-        # Pre-filter: reject any branch commit with outside_conflict edits before batching.
+        def _persist_incremental_unlocked() -> None:
+            state["queue"] = [e for e in batch if str(e["branch"]) in pending_branches] + remaining_queue
+            state["landed"] = list(state.get("landed") or [])
+            state["bounced"] = list(state.get("bounced") or [])
+            state["epoch"] = int(state["epoch"]) + 1
+            _save_state_unlocked(root, eff_tier, state)
+
+        # Pre-filter: validate verify_receipt_sha (Lean #98) and outside_conflict edits before batching.
         clean_candidates: list[dict[str, Any]] = []
         for entry in batch:
             b_name = str(entry["branch"])
             b_oid, r_err = _resolve_commit_oid(root, b_name)
             if b_oid is None:
-                bounced_entries.append(
-                    {
-                        **entry,
-                        "reason": "branch_missing",
-                        "diagnostic": r_err,
-                        "conflicted_paths": [],
-                        "outside_conflict_paths": [],
-                        "bounced_at": _utc_now_iso(),
-                    }
-                )
+                pending_branches.discard(b_name)
+                b_rec = {
+                    **entry,
+                    "reason": "branch_missing",
+                    "diagnostic": r_err,
+                    "conflicted_paths": [],
+                    "outside_conflict_paths": [],
+                    "bounced_at": _utc_now_iso(),
+                }
+                bounced_entries.append(b_rec)
+                state.setdefault("bounced", []).append(b_rec)
                 continue
             entry = {**entry, "commit_oid": b_oid}
-            if audit_outside_conflict:
+            receipt_ok = bool(allow_unverified) or _is_valid_receipt_sha(str(entry.get("verify_receipt_sha") or ""))
+            outside_ok = True
+            outside_paths: list[str] = []
+            outside_diag = ""
+            outside_status = ""
+            if receipt_ok and audit_outside_conflict:
                 aud = _evaluate_outside_conflict_if_merge(root, b_oid)
                 if not aud["ok"]:
-                    bounced_entries.append(
-                        {
-                            **entry,
-                            "reason": str(aud["status"]),
-                            "diagnostic": str(aud.get("diagnostic") or ""),
-                            "conflicted_paths": [],
-                            "outside_conflict_paths": list(aud.get("outside_conflict_paths") or []),
-                            "bounced_at": _utc_now_iso(),
-                        }
-                    )
-                    continue
+                    outside_ok = False
+                    outside_status = str(aud["status"])
+                    outside_paths = list(aud.get("outside_conflict_paths") or [])
+                    outside_diag = str(aud.get("diagnostic") or "")
+            pre_gate = cns_hyperscale_gates.evaluate_merge_train_batch_gate(
+                merge_tree_clean=True,
+                batch_ci_green=True,
+                outside_conflict_clean=outside_ok,
+                batch_size_gt_1=False,
+                base_head_match=True,
+                receipt_sha_valid=receipt_ok,
+            )
+            if pre_gate != "land_batch":
+                pending_branches.discard(b_name)
+                b_reason = pre_gate if pre_gate == "deny_invalid_receipt" else (outside_status or pre_gate)
+                b_diag = (
+                    "Missing or invalid verify_receipt_sha (pass allow_unverified=True only for local tests)"
+                    if pre_gate == "deny_invalid_receipt"
+                    else outside_diag
+                )
+                b_rec = {
+                    **entry,
+                    "reason": b_reason,
+                    "diagnostic": b_diag,
+                    "conflicted_paths": [],
+                    "outside_conflict_paths": outside_paths,
+                    "bounced_at": _utc_now_iso(),
+                }
+                bounced_entries.append(b_rec)
+                state.setdefault("bounced", []).append(b_rec)
+                continue
             clean_candidates.append(entry)
 
         curr_base_oid = base_oid
@@ -794,7 +938,22 @@ def run_merge_train(
                 entries,
                 verify_tree_fn=verify_tree_fn,
             )
-            if res["ok"]:
+            merge_ok = bool(res["ok"]) or str(res.get("failure_kind")) == "verify_failed"
+            ci_ok = bool(res["ok"]) or str(res.get("failure_kind")) != "verify_failed"
+            live_oid, _ = _resolve_commit_oid(root, safe_target)
+            base_ok = live_oid == curr_base_oid
+            receipt_ok = bool(allow_unverified) or all(
+                _is_valid_receipt_sha(str(e.get("verify_receipt_sha") or "")) for e in entries
+            )
+            gate_dec = cns_hyperscale_gates.evaluate_merge_train_batch_gate(
+                merge_tree_clean=merge_ok,
+                batch_ci_green=ci_ok,
+                outside_conflict_clean=True,
+                batch_size_gt_1=(len(entries) > 1),
+                base_head_match=base_ok,
+                receipt_sha_valid=receipt_ok,
+            )
+            if gate_dec == "land_batch":
                 cas_ok, cas_err = _atomic_update_ref_cas(
                     root,
                     safe_target,
@@ -810,27 +969,37 @@ def run_merge_train(
                 curr_base_oid = str(res["head_commit"])
                 ts = _utc_now_iso()
                 for item in entries:
-                    landed_entries.append(
-                        {
-                            **item,
-                            "landed_commit": curr_base_oid,
-                            "landed_at": ts,
-                            "tier": eff_tier,
-                        }
-                    )
-                return
-            if len(entries) == 1:
-                bad = entries[0]
-                bounced_entries.append(
-                    {
-                        **bad,
-                        "reason": str(res["failure_kind"]),
-                        "diagnostic": str(res.get("diagnostic") or ""),
-                        "conflicted_paths": list(res.get("conflicted_paths") or []),
-                        "outside_conflict_paths": [],
-                        "bounced_at": _utc_now_iso(),
+                    pending_branches.discard(str(item["branch"]))
+                    l_rec = {
+                        **item,
+                        "landed_commit": curr_base_oid,
+                        "landed_at": ts,
+                        "tier": eff_tier,
                     }
+                    landed_entries.append(l_rec)
+                    state.setdefault("landed", []).append(l_rec)
+                # Persist immediately after each clean half lands so a later CAS failure
+                # never leaves already-landed branches orphaned in state["queue"].
+                _persist_incremental_unlocked()
+                return
+            if gate_dec == "rebase_stale_base":
+                raise MergeTrainCasError(
+                    f"Target ref {safe_target} moved concurrently (expected {curr_base_oid}, got {live_oid})",
+                    tier=eff_tier,
                 )
+            if gate_dec == "deny_invalid_receipt" or gate_dec == "evict_branch" or len(entries) == 1:
+                bad = entries[0]
+                pending_branches.discard(str(bad["branch"]))
+                b_rec = {
+                    **bad,
+                    "reason": str(res.get("failure_kind") or gate_dec),
+                    "diagnostic": str(res.get("diagnostic") or ""),
+                    "conflicted_paths": list(res.get("conflicted_paths") or []),
+                    "outside_conflict_paths": [],
+                    "bounced_at": _utc_now_iso(),
+                }
+                bounced_entries.append(b_rec)
+                state.setdefault("bounced", []).append(b_rec)
                 return
             # Deterministic O(log B) binary bisection.
             mid = len(entries) // 2
@@ -849,8 +1018,6 @@ def run_merge_train(
             ran_full_batch=ran_full,
         )
         state["queue"] = remaining_queue
-        state.setdefault("landed", []).extend(landed_entries)
-        state.setdefault("bounced", []).extend(bounced_entries)
         state["batch_size"] = next_b
         state["epoch"] = int(state["epoch"]) + 1
         summary = {
@@ -869,12 +1036,22 @@ def run_merge_train(
         }
         state["last_run"] = summary
         state.setdefault("history", []).append(summary)
+        final_epoch = int(state["epoch"])
         _save_state_unlocked(root, eff_tier, state)
+
+    # Best-effort LANDED fact emission to Shared Cortex outside merge-train lock.
+    _emit_landed_cortex_facts_best_effort(
+        root,
+        landed_entries,
+        tier=eff_tier,
+        target_ref=safe_target,
+        actor=actor,
+    )
 
     return {
         "ok": True,
         **summary,
-        "epoch": state["epoch"],
+        "epoch": final_epoch,
         "landed": landed_entries,
         "bounced": bounced_entries,
     }

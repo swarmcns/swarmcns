@@ -5675,13 +5675,7 @@ def list_coalesced_escapes(
         if eff_scope_filter and r_scope != eff_scope_filter:
             continue
         if not eff_viewer.can_see(r_scope):
-            red = _build_redacted_escalation(
-                scope_id=r_scope,
-                action=str(rec.get("action") or "escalation"),
-                epic=None,
-                card_id=None,
-            )
-            redacted.append(red.to_dict())
+            # Do not emit private counts, timing, or raw scope_id to uncleared callers (066_004_HSC §4.2).
             continue
         visible.append(dict(rec))
 

@@ -4172,11 +4172,11 @@ def post_message(
     now = _utc_now()
     msg_id = f"MSG-{now.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
 
-    # Do not register human Dashboard posters as active agent sessions, and never
-    # accidentally re-activate an already-released agent posting a final handoff note.
-    is_human_dashboard = (str(tool or "").strip().lower() == "dashboard") or (
-        clean_from.lower() in ("owner", "leader")
-    )
+    # Do not register human Dashboard posters or owner/leader handles as active agent sessions.
+    # Only explicit Dashboard tool requests auto-infer sender_type="human_owner"; passing
+    # from_agent="owner"|"leader" without sender_type/tool never grants human privilege.
+    is_dashboard_tool = str(tool or "").strip().lower() == "dashboard"
+    is_human_dashboard = is_dashboard_tool or (clean_from.lower() in ("owner", "leader"))
     presence_record: dict[str, Any] | None = None
     pinned_warning_info: dict[str, Any] | None = None
     quarantined_result: dict[str, Any] | None = None
@@ -4187,7 +4187,7 @@ def post_message(
             root, bdir, user=user, uid=uid, fallback_agent=clean_from
         )
         if eff_sender_type is None:
-            if is_human_dashboard:
+            if is_dashboard_tool:
                 if team_cfg["mode"] == "multi_user" and not _is_leader(root, user=eff_user, agent=clean_from):
                     eff_sender_type = "human_collaborator"
                 else:
@@ -4195,9 +4195,7 @@ def post_message(
             else:
                 eff_sender_type = "agent"
 
-        is_human_sender = (eff_sender_type in ("human_owner", "human_collaborator")) or (
-            clean_from.lower() in ("owner", "leader")
-        )
+        is_human_sender = eff_sender_type in ("human_owner", "human_collaborator")
         ctrl = _load_control_unlocked(bdir, allow_repair=True)
         is_paused = bool(ctrl.get("paused"))
         cur_pause_epoch = int(ctrl.get("pause_epoch") or 0)
@@ -4406,8 +4404,8 @@ def post_message(
             if team_role == "leader":
                 entry["approved_by"] = eff_user
 
-        # Tiered pinned-lane anti-flood quota (local enforcement).
-        # human_owner, human_collaborator, and verified leaders pin unconditionally.
+        # Tiered pinned-lane anti-flood quota (local enforcement) via live Lean #96 & #100 gates.
+        # Only verified human_owner and verified multi_user leaders pin unconditionally.
         is_exempt_sender = _is_priority_quota_exempt(
             entry,
             repo_root=root,
@@ -4424,7 +4422,33 @@ def post_message(
             cur_sender_pinned = sum(
                 1 for _idx, pm in existing_pinned if _sender_quota_key(pm) == sender_key
             )
-            if cur_sender_pinned >= quota_limit:
+            quota_exceeded = cur_sender_pinned >= quota_limit
+            cap_hit = len(messages) >= int(board_scale_cfg["max_channel_messages"])
+            rollover_dec = _evaluate_rollover_gate_for_msg(
+                entry,
+                is_exempt=False,
+                acked=False,
+                quota_exceeded=quota_exceeded,
+                cap_hit=cap_hit,
+            )
+            bucket_lvl = (
+                "saturated"
+                if quota_exceeded
+                else (
+                    "soft_warn"
+                    if len(existing_pinned) > int(board_scale_cfg["pinned_warning_threshold"])
+                    else "normal"
+                )
+            )
+            bp_dec = _evaluate_rate_cap_gate_for_msg(
+                entry,
+                is_exempt=False,
+                bucket_level=bucket_lvl,
+                global_pause=is_paused,
+                dlq_healthy=True,
+            )
+            if rollover_dec == "quarantine_overflow" or (quota_exceeded and bp_dec in ("route_dlq", "shed_low_priority")):
+                entry_scope = _event_effective_scope(entry)
                 overflow_rec = _append_priority_overflow_unlocked(
                     bdir,
                     entry,
@@ -4432,7 +4456,7 @@ def post_message(
                     source="local_post",
                     quota_limit=quota_limit,
                     current_pinned_count=cur_sender_pinned,
-                    scope_id=_event_effective_scope(entry),
+                    scope_id=entry_scope,
                 )
                 alert_entry = _emit_coalesced_quota_alert_unlocked(
                     bdir,
@@ -4443,6 +4467,8 @@ def post_message(
                     quota_limit=quota_limit,
                     current_pinned_count=cur_sender_pinned,
                     overflow_id=str(overflow_rec.get("overflow_id") or ""),
+                    scope_id=entry_scope,
+                    private=(entry_scope != "public" or bool(entry.get("private"))),
                 )
                 if alert_entry is not None:
                     _save_messages_unlocked(
@@ -10440,12 +10466,14 @@ def _sanitize_remote_message(
     out = _strip_remote_trust_keys(msg)
     out["remote_ingested"] = True
     eff_sig = bool(sig_verified)
+    eff_leader = bool(eff_sig and leader_verified)
     out["verified_sig"] = eff_sig
+    out["leader_verified"] = eff_leader
     # Never accept spoofed remote sender_type == "human_owner"
     if str(out.get("sender_type") or "").strip().lower() == "human_owner":
         out["sender_type"] = "human_collaborator"
     # Downgrade unsigned remote directives unless signed by verified leader
-    if str(out.get("kind") or "").strip().lower() == "directive" and not (eff_sig and leader_verified):
+    if str(out.get("kind") or "").strip().lower() == "directive" and not eff_leader:
         out["kind"] = "note"
         out["downgraded_directive"] = True
     out["ts"] = _clamp_remote_ts(msg.get("ts"), now)
@@ -10675,6 +10703,7 @@ def _merge_messages(
                     "overflow_id": ov.get("overflow_id"),
                     "record": om,
                 })
+            om_scope = _event_effective_scope(om)
             alert_entry = _emit_coalesced_quota_alert_unlocked(
                 bdir,
                 alert_seed_msgs,
@@ -10684,6 +10713,8 @@ def _merge_messages(
                 quota_limit=max_crit_per_agent,
                 current_pinned_count=cur_cnt,
                 overflow_id=str(ov.get("overflow_id") or ""),
+                scope_id=om_scope,
+                private=(om_scope != "public" or bool(om.get("private"))),
             )
             if alert_entry is not None:
                 ephemeral.append((len(ordered) + len(ephemeral), alert_entry))
@@ -13725,6 +13756,107 @@ def _sender_quota_key(msg: dict[str, Any]) -> str:
     return agent or "_unknown"
 
 
+def _map_msg_priority_for_gate(msg: dict[str, Any]) -> str:
+    prio = str(msg.get("priority") or "").strip().lower()
+    kind = str(msg.get("kind") or "note").strip().lower()
+    if prio == "critical" or bool(msg.get("needs_human")):
+        return "critical"
+    if kind == "directive":
+        return "directive"
+    if kind == "escalation":
+        return "escalation"
+    if prio in ("ephemeral", "low") or kind in ("heartbeat", "status"):
+        return "ephemeral"
+    return "normal"
+
+
+def _map_scope_tier_for_gate(scope_id: str) -> str:
+    sc = str(scope_id or "public").strip()
+    if sc == "public":
+        return "public_scope"
+    if sc == "repo_private":
+        return "repo_private"
+    return "local_private"
+
+
+def _evaluate_rollover_gate_for_msg(
+    msg: dict[str, Any],
+    *,
+    is_exempt: bool,
+    acked: bool,
+    quota_exceeded: bool,
+    cap_hit: bool,
+) -> str:
+    """Evaluate live Lean #96 ``evaluate_board_priority_rollover_gate`` for a board message."""
+    try:
+        if __package__:
+            from . import cns_hyperscale_gates as _hs_gates
+        else:  # pragma: no cover - direct framework/ import path
+            import cns_hyperscale_gates as _hs_gates  # type: ignore[no-redef]
+    except Exception:  # noqa: BLE001
+        if quota_exceeded and not is_exempt and not acked:
+            return "quarantine_overflow"
+        if acked and cap_hit:
+            return "evict_rollover"
+        return "pin_retain" if _entry_is_critical_class(msg) and not acked else "retain_active"
+    stype = str(msg.get("sender_type") or "").strip().lower()
+    if is_exempt:
+        role = "human_owner" if stype == "human_owner" else "leader"
+    else:
+        role = "member"
+    return _hs_gates.evaluate_board_priority_rollover_gate(
+        msg_priority=_map_msg_priority_for_gate(msg),
+        sender_role=role,
+        acked=bool(acked),
+        per_sender_quota_exceeded=bool(quota_exceeded),
+        channel_cap_hit=bool(cap_hit),
+        scope_tier=_map_scope_tier_for_gate(_event_effective_scope(msg)),
+    )
+
+
+def _evaluate_rate_cap_gate_for_msg(
+    msg: dict[str, Any],
+    *,
+    is_exempt: bool,
+    bucket_level: str,
+    global_pause: bool = False,
+    dlq_healthy: bool = True,
+) -> str:
+    """Evaluate live Lean #100 ``evaluate_rate_cap_backpressure_gate`` for a board message."""
+    try:
+        if __package__:
+            from . import cns_hyperscale_gates as _hs_gates
+        else:  # pragma: no cover - direct framework/ import path
+            import cns_hyperscale_gates as _hs_gates  # type: ignore[no-redef]
+    except Exception:  # noqa: BLE001
+        return "dispatch_now" if is_exempt else ("route_dlq" if bucket_level == "saturated" else "dispatch_now")
+    stype = str(msg.get("sender_type") or "").strip().lower()
+    kind = str(msg.get("kind") or "note").strip().lower()
+    prio = str(msg.get("priority") or "").strip().lower()
+    if prio == "critical" or bool(msg.get("needs_human")) or kind in ("directive", "escalation"):
+        p_cls = "critical"
+    elif kind in ("moderation", "warning"):
+        p_cls = "moderation"
+    elif prio in ("ephemeral", "low") or kind in ("heartbeat", "status"):
+        p_cls = "chatter"
+    else:
+        p_cls = "normal"
+    if is_exempt:
+        actor_tier = "human_owner" if stype == "human_owner" else "leader"
+    elif bool(msg.get("remote_ingested")):
+        actor_tier = "external"
+    else:
+        actor_tier = "worker"
+    eff_bucket = bucket_level if bucket_level in ("normal", "soft_warn", "saturated") else "normal"
+    return _hs_gates.evaluate_rate_cap_backpressure_gate(
+        bucket_level=eff_bucket,
+        priority_class=p_cls,
+        actor_tier=actor_tier,
+        global_pause=bool(global_pause),
+        dlq_healthy=bool(dlq_healthy),
+    )
+
+
 def _is_priority_quota_exempt(
     msg: dict[str, Any],
     *,
@@ -13734,13 +13866,16 @@ def _is_priority_quota_exempt(
     eff_user: str | None = None,
     is_multi_user: bool = False,
 ) -> bool:
-    """Return True iff sender is exempt from per-agent unacked-critical quota.
+    """Return True iff sender is verified and exempt from per-agent unacked-critical quota.
 
-    - Local posts: ``human_owner``, ``human_collaborator``, and configured ``leader`` pin unconditionally.
-      In solo mode, arbitrary ``agent`` senders are NOT exempted just because the local OS user holds
-      default role ``leader``.
-    - Remote posts: ONLY cryptographically verified ``leader`` / ``human_owner`` / ``human_collaborator``
-      (``verified_sig=True``) pin unconditionally — unverified remote claims never bypass quotas.
+    Enforces Lean #96 / D-20261226-03:
+      - ``human_collaborator`` is NEVER exempt.
+      - Unverified ``from_agent`` strings (including ``"owner"`` and ``"leader"``) are NEVER exempt.
+      - Remote posts: ONLY ``leader_verified=True`` or ``verified_sig=True`` with ``human_owner``
+        or configured ``leader``.
+      - Local ``multi_user`` posts: ONLY ``leader_verified=True``, verified ``team_role == "leader"``
+        matching configured ``_is_leader(...)``, or ``verified_sig=True`` with ``human_owner``.
+      - Local solo posts: ONLY explicit ``sender_type="human_owner"`` or ``leader_verified=True``.
     """
     stype = str(msg.get("sender_type") or "").strip().lower()
     from_agent = str(msg.get("from_agent") or "").strip().lstrip("@").lower()
@@ -13749,20 +13884,27 @@ def _is_priority_quota_exempt(
         if bool(msg.get("leader_verified")):
             return True
         if bool(msg.get("verified_sig")):
-            if stype in ("human_owner", "human_collaborator"):
+            if stype == "human_owner":
                 return True
             if repo_root is not None and _is_leader(repo_root, user=from_user, agent=from_agent):
                 return True
         return False
-    if stype in ("human_owner", "human_collaborator"):
+    if stype == "human_collaborator":
+        return False
+    if bool(msg.get("leader_verified")):
         return True
-    if from_agent in ("owner", "leader"):
-        return True
-    if is_multi_user and str(team_role or "").strip().lower() == "leader":
-        return True
-    if repo_root is not None and _is_leader(repo_root, user=from_user, agent=from_agent):
-        if is_multi_user or stype != "agent":
+    if is_multi_user:
+        if bool(msg.get("verified_sig")) and stype == "human_owner":
             return True
+        if (
+            str(team_role or "").strip().lower() == "leader"
+            and repo_root is not None
+            and _is_leader(repo_root, user=from_user, agent=from_agent)
+        ):
+            return True
+        return False
+    if stype == "human_owner":
+        return True
     return False
 
 
@@ -13842,16 +13984,25 @@ def _emit_coalesced_quota_alert_unlocked(
     quota_limit: int,
     current_pinned_count: int,
     overflow_id: str,
+    scope_id: str = "public",
+    private: bool | None = None,
 ) -> dict[str, Any] | None:
-    """Emit at most one coalesced ``priority_quota_exceeded`` alert per sender key."""
+    """Emit at most one coalesced ``priority_quota_exceeded`` alert per ``(sender_key, scope_id)``."""
     snoozed = _load_snoozed_senders_unlocked(bdir)
     if sender_key in snoozed or from_agent.strip().lower() in snoozed:
         return None
-    coalesce_key = f"priority_quota_exceeded:{sender_key}"
+    eff_scope = str(scope_id or "public").strip() or "public"
+    is_priv = bool(private) if private is not None else (eff_scope != "public")
+    coalesce_key = (
+        f"priority_quota_exceeded:{sender_key}"
+        if eff_scope == "public"
+        else f"priority_quota_exceeded:{eff_scope}:{sender_key}"
+    )
     for existing in messages:
         if (
             isinstance(existing, dict)
             and existing.get("coalesce_key") == coalesce_key
+            and str(existing.get("scope_id") or "public") == eff_scope
             and not bool(existing.get("acked"))
             and not bool(existing.get("resolved"))
         ):
@@ -13885,6 +14036,8 @@ def _emit_coalesced_quota_alert_unlocked(
         "pause_epoch": 0,
         "requires_checkin": False,
         "approval_state": "approved",
+        "scope_id": eff_scope,
+        "private": is_priv,
         "alert_code": "priority_quota_exceeded",
         "coalesce_key": coalesce_key,
         "overflow_count": 1,
@@ -14020,6 +14173,7 @@ def triage_priority_overflow(
         "snooze_sender": "snoozed",
     }
     promoted_msg: dict[str, Any] | None = None
+    promoted_scope = "public"
     with board_lock(root) as bdir:
         path = _priority_overflow_path(bdir)
         if not path.is_file():
@@ -14057,6 +14211,7 @@ def triage_priority_overflow(
             messages.append(orig)
             _save_messages_unlocked(bdir, messages)
             promoted_msg = orig
+            promoted_scope = eff_scope
         elif clean_action == "snooze_sender":
             skey = str(target.get("sender_key") or target.get("from_agent") or "").strip().lower()
             if skey:
@@ -14088,6 +14243,19 @@ def triage_priority_overflow(
         disp_path = _priority_overflow_dispositions_path(bdir)
         disp_path.parent.mkdir(parents=True, exist_ok=True)
         _spi_append_jsonl(root, disp_path, disp_rec, scope_id="public")
+
+    # Mirror promoted message into sharded channel strictly outside board_lock.
+    if promoted_msg is not None and is_sharded_board(root):
+        try:
+            append_channel_message(
+                root,
+                resolve_message_channel(promoted_msg),
+                promoted_msg,
+                scope_id=promoted_scope,
+                enforce_quota=False,
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
     out: dict[str, Any] = {"ok": True, "disposition": disp_rec}
     if promoted_msg is not None:
@@ -14333,6 +14501,109 @@ def _load_channel_meta_unlocked(root: Path, cdir: Path) -> dict[str, Any]:
     return {"active_seg": 1, "next_seq": 1, "seg_line_count": 0}
 
 
+def _rollover_sharded_channel_unlocked(
+    root: Path,
+    cdir: Path,
+    *,
+    max_channel_messages: int,
+) -> int:
+    """Priority-preserving rollover across sharded segments keeping unacked criticals pinned."""
+    seg_files = sorted(
+        (p for p in cdir.iterdir() if p.is_file() and _CHANNEL_SEGMENT_RE.match(p.name)),
+        key=lambda p: p.name,
+    )
+    all_rows: list[tuple[Path, dict[str, Any]]] = []
+    for sp in seg_files:
+        txt = _spi_read_text(root, sp) or ""
+        for ln in txt.splitlines():
+            s = ln.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                all_rows.append((sp, obj))
+    if len(all_rows) <= max_channel_messages:
+        return 0
+    pinned_idx: set[int] = set()
+    eph_indices: list[int] = []
+    for idx, (_sp, msg) in enumerate(all_rows):
+        is_acked = bool(msg.get("acked")) or bool(msg.get("resolved"))
+        is_exempt = _is_priority_quota_exempt(msg, repo_root=root, is_remote=bool(msg.get("remote_ingested")))
+        dec = _evaluate_rollover_gate_for_msg(
+            msg,
+            is_exempt=is_exempt,
+            acked=is_acked,
+            quota_exceeded=False,
+            cap_hit=True,
+        )
+        if dec == "pin_retain":
+            pinned_idx.add(idx)
+        else:
+            eph_indices.append(idx)
+    if len(eph_indices) <= max_channel_messages:
+        return 0
+    drop_count = len(eph_indices) - max_channel_messages
+    drop_set = set(eph_indices[:drop_count])
+    archived = [all_rows[i][1] for i in eph_indices[:drop_count]]
+    if archived:
+        _write_archive_chunk_unlocked(
+            board_dir(root),
+            archived,
+            reason=f"Sharded channel auto-rollover (>{max_channel_messages} ephemeral messages)",
+            archived_by="auto-rollover",
+        )
+    # Rewrite segments preserving pinned criticals and remaining ephemerals + sidecar offsets.
+    kept_by_seg: dict[Path, list[dict[str, Any]]] = {sp: [] for sp in seg_files}
+    for idx, (sp, msg) in enumerate(all_rows):
+        if idx in drop_set:
+            continue
+        kept_by_seg[sp].append(msg)
+    for sp in seg_files:
+        kept_msgs = kept_by_seg[sp]
+        body_lines: list[str] = []
+        idx_lines: list[str] = []
+        offset = 0
+        for km in kept_msgs:
+            raw_line = json.dumps(km, ensure_ascii=False, separators=(",", ":")) + "\n"
+            body_lines.append(raw_line)
+            idx_lines.append(
+                json.dumps(
+                    {
+                        "seq": int(km.get("channel_seq") or 0),
+                        "id": str(km.get("id") or ""),
+                        "byte_offset": offset,
+                        "ts": str(km.get("ts") or ""),
+                        "scope_id": str(km.get("scope_id") or "public"),
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                + "\n"
+            )
+            offset += len(raw_line.encode("utf-8"))
+        cns_storage, prov = _spi_provider(root)
+        seg_ref = _spi_obj_ref(cns_storage, prov, root, sp)
+        idx_ref = _spi_obj_ref(cns_storage, prov, root, sp.with_suffix(".idx"))
+        prov.write_cas(
+            seg_ref,
+            "".join(body_lines),
+            expected_version=cns_storage.UNCONDITIONAL,
+            scope_id="public",
+            mode=0o600,
+        )
+        prov.write_cas(
+            idx_ref,
+            "".join(idx_lines),
+            expected_version=cns_storage.UNCONDITIONAL,
+            scope_id="public",
+            mode=0o600,
+        )
+    return drop_count
+
+
 def append_channel_message(
     repo_root: Path | str,
     channel: str,
@@ -14341,19 +14612,112 @@ def append_channel_message(
     scope_id: str | None = None,
     segment_max_bytes: int | None = None,
     segment_max_lines: int | None = None,
+    max_channel_messages: int | None = None,
+    enforce_quota: bool = True,
 ) -> dict[str, Any]:
-    """Append a message to a sharded channel using rotating segments + ``.idx`` sidecar via Storage SPI."""
+    """Append a message to a sharded channel using rotating segments + ``.idx`` sidecar via Storage SPI.
+
+    Enforces per-sender critical quota and priority-preserving rollover via live Lean #96 & #100 gates.
+    """
     root = resolve_primary_repo_root(repo_root)
+    bdir = board_dir(root)
     norm_ch = normalize_channel_name(channel)
     scale_cfg = load_board_scale_config(root)
     max_bytes = max(1024, int(segment_max_bytes if segment_max_bytes is not None else scale_cfg["segment_max_bytes"]))
     max_lines = max(1, int(segment_max_lines if segment_max_lines is not None else scale_cfg["segment_max_lines"]))
+    eff_max_msgs = max(1, int(max_channel_messages if max_channel_messages is not None else scale_cfg["max_channel_messages"]))
     eff_scope = str(scope_id or _event_effective_scope(message) or "public").strip() or "public"
     with channel_lock(root, norm_ch) as cdir:
         meta = _load_channel_meta_unlocked(root, cdir)
         seg_num = int(meta["active_seg"])
         seq = int(meta["next_seq"])
         line_count = int(meta["seg_line_count"])
+
+        # Enforce per-sender unacked critical quota on direct sharded channel appends.
+        if enforce_quota and _entry_is_critical_class(message):
+            cfg = _load_repo_cfg(root)
+            team_cfg = cns_config.load_team_config(cfg)
+            is_exempt = _is_priority_quota_exempt(
+                message,
+                repo_root=root,
+                is_remote=bool(message.get("remote_ingested")),
+                team_role=None,
+                eff_user=str(message.get("from_user") or "").strip() or None,
+                is_multi_user=(team_cfg["mode"] == "multi_user"),
+            )
+            if not is_exempt:
+                sender_key = _sender_quota_key(message)
+                quota_limit = int(scale_cfg["max_unacked_critical_per_agent"])
+                cur_sender_pinned = 0
+                total_pinned = 0
+                total_msgs = 0
+                for sp in sorted(
+                    (p for p in cdir.iterdir() if p.is_file() and _CHANNEL_SEGMENT_RE.match(p.name)),
+                    key=lambda p: p.name,
+                ):
+                    txt = _spi_read_text(root, sp) or ""
+                    for ln in txt.splitlines():
+                        s = ln.strip()
+                        if not s:
+                            continue
+                        try:
+                            existing = json.loads(s)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(existing, dict):
+                            continue
+                        total_msgs += 1
+                        if _entry_is_critical_class(existing) and not (
+                            bool(existing.get("acked")) or bool(existing.get("resolved"))
+                        ):
+                            total_pinned += 1
+                            if _sender_quota_key(existing) == sender_key:
+                                cur_sender_pinned += 1
+                quota_exceeded = cur_sender_pinned >= quota_limit
+                cap_hit = total_msgs >= eff_max_msgs
+                rollover_dec = _evaluate_rollover_gate_for_msg(
+                    message,
+                    is_exempt=False,
+                    acked=False,
+                    quota_exceeded=quota_exceeded,
+                    cap_hit=cap_hit,
+                )
+                bucket_lvl = (
+                    "saturated"
+                    if quota_exceeded
+                    else (
+                        "soft_warn"
+                        if total_pinned > int(scale_cfg["pinned_warning_threshold"])
+                        else "normal"
+                    )
+                )
+                bp_dec = _evaluate_rate_cap_gate_for_msg(
+                    message,
+                    is_exempt=False,
+                    bucket_level=bucket_lvl,
+                    global_pause=False,
+                    dlq_healthy=True,
+                )
+                if rollover_dec == "quarantine_overflow" or (quota_exceeded and bp_dec in ("route_dlq", "shed_low_priority")):
+                    overflow_rec = _append_priority_overflow_unlocked(
+                        bdir,
+                        message,
+                        sender_key=sender_key,
+                        source="sharded_append",
+                        quota_limit=quota_limit,
+                        current_pinned_count=cur_sender_pinned,
+                        scope_id=eff_scope,
+                    )
+                    q_out = dict(message)
+                    q_out["ok"] = True
+                    q_out["channel"] = norm_ch
+                    q_out["quarantined"] = True
+                    q_out["quarantine_reason"] = "priority_quota_exceeded"
+                    q_out["overflow_id"] = overflow_rec.get("overflow_id")
+                    q_out["quota_limit"] = quota_limit
+                    q_out["current_pinned_count"] = cur_sender_pinned
+                    return q_out
+
         seg_path = cdir / f"seg-{seg_num:04d}.jsonl"
         cur_size = seg_path.stat().st_size if seg_path.is_file() else 0
         if (cur_size >= max_bytes or line_count >= max_lines) and (cur_size > 0 or line_count > 0):
@@ -14379,6 +14743,8 @@ def append_channel_message(
             "scope_id": eff_scope,
         }
         _spi_append_jsonl(root, idx_path, idx_entry, scope_id="public")
+        if seq > eff_max_msgs:
+            _rollover_sharded_channel_unlocked(root, cdir, max_channel_messages=eff_max_msgs)
         new_meta = {
             "schema_version": 1,
             "channel": norm_ch,
@@ -14414,7 +14780,14 @@ def read_channel_messages(
     bdir = board_dir(root)
     cdir = _channel_dir(bdir, norm_ch)
     if not cdir.is_dir():
-        return {"channel": norm_ch, "messages": [], "redacted_count": 0, "last_seq": int(since_seq or 0), "cursor": None}
+        return {
+            "channel": norm_ch,
+            "messages": [],
+            "redacted_count": 0,
+            "corrupt_lines": 0,
+            "last_seq": int(since_seq or 0),
+            "cursor": None,
+        }
     if viewer is None:
         try:
             import cns_storage  # type: ignore[import-not-found]
@@ -14430,6 +14803,7 @@ def read_channel_messages(
     )
     out: list[dict[str, Any]] = []
     redacted_count = 0
+    corrupt_lines = 0
     last_seq = int(since_seq or 0)
     last_cursor: tuple[str, int] | None = since_offset
     start_seg_name = since_offset[0] if since_offset else None
@@ -14478,8 +14852,10 @@ def read_channel_messages(
             try:
                 obj = json.loads(s)
             except json.JSONDecodeError:
+                corrupt_lines += 1
                 continue
             if not isinstance(obj, dict):
+                corrupt_lines += 1
                 continue
             seq_val = int(obj.get("channel_seq") or 0)
             if since_seq and seq_val <= since_seq:
@@ -14497,6 +14873,7 @@ def read_channel_messages(
         "channel": norm_ch,
         "messages": out,
         "redacted_count": redacted_count,
+        "corrupt_lines": corrupt_lines,
         "last_seq": last_seq,
         "cursor": list(last_cursor) if last_cursor is not None else None,
     }

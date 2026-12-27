@@ -167,12 +167,15 @@ def test_digest_priv06_scope_partition_and_redacted_escalation(tmp_path: Path) -
     assert "Public rollout green" in rendered
     assert "ULTRA_SECRET_TOKEN_XYZ" not in rendered
     assert "TENANT_BETA_SECRET_DATA" not in rendered
-    assert len(dig_pub["redacted_escalations"]) == 2
-    assert {r["scope_id"] for r in dig_pub["redacted_escalations"]} == {"local_private", "tenant:beta"}
+    # Uncleared viewer NEVER receives redacted_escalations counts or private scope_id (Lean #99).
+    assert dig_pub["redacted_escalations"] == []
+    assert "local_private" not in rendered
+    assert "tenant:beta" not in rendered
     # Cache stored under scope_hash dir.
     assert Path(dig_pub["cache_path"]).is_file()
 
-    # Even a viewer with BOTH public & local_private asking for scope_id="public" must NOT mix private plaintext.
+    # Even a viewer with BOTH public & local_private asking for scope_id="public" must NOT mix private plaintext;
+    # when bridge_grant=True and is_static_export=False, it receives redacted pointers.
     wide_viewer = cns_storage.ViewerContext.create(
         viewer_id="wide", visible=frozenset({"public", "local_private", "tenant:beta"})
     )
@@ -186,7 +189,21 @@ def test_digest_priv06_scope_partition_and_redacted_escalation(tmp_path: Path) -
     )
     assert "ULTRA_SECRET_TOKEN_XYZ" not in dig_wide_pub["rendered"]
     assert "TENANT_BETA_SECRET_DATA" not in dig_wide_pub["rendered"]
+    assert len(dig_wide_pub["redacted_escalations"]) == 2
     assert dig_wide_pub["cache_path"] != dig_pub["cache_path"]
+
+    # Static export NEVER emits redacted_escalations even for a cleared viewer (Lean #99 deny_public_export).
+    dig_static = cns_board_digest.generate_board_digest(
+        repo,
+        epic="EPIC_066",
+        tier="domain",
+        viewer=wide_viewer,
+        scope_id="public",
+        is_static_export=True,
+        write_cache=False,
+        fmt="json",
+    )
+    assert dig_static["redacted_escalations"] == []
 
     # JSON format parses cleanly and respects cache_hit when use_cache=True.
     parsed = json.loads(dig_wide_pub["rendered"])
@@ -200,6 +217,33 @@ def test_digest_priv06_scope_partition_and_redacted_escalation(tmp_path: Path) -
         use_cache=True,
     )
     assert cached["cache_hit"] is True
+
+    # Cache invalidates when tier/budget changes OR a new message arrives.
+    miss_tier = cns_board_digest.generate_board_digest(
+        repo,
+        epic="EPIC_066",
+        tier="squad",
+        viewer=wide_viewer,
+        scope_id="public",
+        use_cache=True,
+    )
+    assert miss_tier["cache_hit"] is False
+    cns_board.append_channel_message(
+        repo,
+        "epic/EPIC_066",
+        {"id": "PUB-2", "ts": "2026-12-27T02:11:00Z", "from_agent": "coord", "kind": "directive", "priority": "critical", "message": "Fresh message"},
+        scope_id="public",
+    )
+    miss_seq = cns_board_digest.generate_board_digest(
+        repo,
+        epic="EPIC_066",
+        tier="domain",
+        viewer=wide_viewer,
+        scope_id="public",
+        use_cache=True,
+    )
+    assert miss_seq["cache_hit"] is False
+    assert "Fresh message" in miss_seq["rendered"]
 
 
 def test_coordination_tree_plan_and_scoped_orchestrator_tick(tmp_path: Path) -> None:
@@ -293,7 +337,8 @@ def test_root_human_escape_coalescing_human_only_and_anti_aba_cas(tmp_path: Path
     pub_viewer = cns_storage.ViewerContext.create(viewer_id="pub", visible=frozenset({"public"}))
     listed = cns_orchestrator.list_coalesced_escapes(repo, viewer=pub_viewer)
     assert len(listed["escapes"]) == 1
-    assert len(listed["redacted_escalations"]) == 1
+    assert listed["redacted_escalations"] == []
+    assert "local_private" not in json.dumps(listed)
     assert "PRIVATE_ESCAPE_REASON" not in json.dumps(listed)
     cas = listed["cas"]
 
@@ -342,3 +387,49 @@ def test_root_human_escape_coalescing_human_only_and_anti_aba_cas(tmp_path: Path
     assert dec["ok"] is True
     assert dec["escape"]["status"] == "approved"
     assert dec["escape"]["decided_by_type"] == "human"
+
+
+def test_digest_throughput_priv06_flat_since_seq_and_redacted_cap(tmp_path: Path) -> None:
+    repo = _init_git_repo(tmp_path / "digest_extra")
+    # Create public + local_private: true + tenant:beta cards.
+    wdir = repo / "specs" / "EPIC_MIX" / "_cns" / "work"
+    wdir.mkdir(parents=True)
+    (repo / "specs" / "EPIC_MIX" / "_cns" / "EPIC.md").write_text("---\nid: EPIC_MIX\nvisibility: public\n---\n", encoding="utf-8")
+    (wdir / "C1.md").write_text("---\nid: C1\nstatus: done\nvisibility: public\n---\n", encoding="utf-8")
+    (wdir / "C2.md").write_text("---\nid: C2\nstatus: done\nlocal_private: true\n---\n", encoding="utf-8")
+    (wdir / "C3.md").write_text("---\nid: C3\nstatus: done\nscope_id: tenant:beta\n---\n", encoding="utf-8")
+
+    pub_v = cns_storage.ViewerContext.create(viewer_id="pub", visible=frozenset({"public"}))
+    ten_a = cns_storage.ViewerContext.create(viewer_id="ta", visible=frozenset({"public", "tenant:alpha"}))
+    assert cns_board_digest._scan_card_throughput(repo, target_scope="public", viewer=pub_v)["done"] == 1
+    assert cns_board_digest._scan_card_throughput(repo, target_scope="tenant:alpha", viewer=ten_a)["done"] == 1
+
+    # Flat-board mode honors integer since (since_seq).
+    for i in range(4):
+        cns_board.post_message(repo, from_agent="w1", kind="escalation", priority="critical", message=f"flat-{i}")
+    d_since = cns_board_digest.generate_board_digest(repo, since=2, viewer=pub_v, fmt="json", write_cache=False)
+    summaries = [x["summary"] for x in d_since["pinned_critical"]]
+    assert "flat-0" not in summaries and "flat-1" not in summaries
+    assert "flat-2" in summaries and "flat-3" in summaries
+
+    # Redacted escalation token cap prevents starving visible items.
+    many_red = [{"escalation_id": f"ESC-{i}", "scope_id": "local_private", "opaque_ref": "x" * 16, "action_class": "esc"} for i in range(50)]
+    vis_crit = [{"id": "V1", "summary": "visible critical"}]
+    kept_c, _kept_b, _kept_cf, kept_r, trunc = cns_board_digest._apply_token_budget(vis_crit, [], [], many_red, 400)
+    assert len(kept_c) == 1
+    assert len(kept_r) < len(many_red)
+    assert trunc is True
+
+
+def test_cli_and_mcp_orchestrator_tick_forward_scope(tmp_path: Path) -> None:
+    import epic as epic_mod
+    import cns_mcp
+
+    repo = _init_git_repo(tmp_path / "orch_scope_cli")
+    assert epic_mod.main(["orchestrator", "tick", "--repo", str(repo), "--scope", "squad/S2", "--json"]) == 0
+    tool_spec = cns_mcp._build_tool_registry()["cns_orchestrator_tick"]
+    assert "scope" in tool_spec.input_schema["properties"]
+    srv = cns_mcp.EosMcpServer(repo, profile="readonly", agent="tester")
+    out = cns_mcp._tool_orchestrator_tick(srv, {"scope": "area/core"})
+    assert out["scope"] == "area/core"
+    assert out["token_budget"]["total"] == 12000

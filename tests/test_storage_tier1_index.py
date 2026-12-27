@@ -291,3 +291,57 @@ def test_tier1_hint_thresholds(tmp_path: Path) -> None:
         repo, active_worktrees=1, card_count=1, lock_wait_ms=750.0, once_per_process=False
     )
     assert hint3 is not None and "750ms lock wait" in hint3
+
+
+def test_sqlite_pool_reaps_dead_ephemeral_threads(tmp_path: Path) -> None:
+    db_dir = tmp_path / "tier1_reap"
+    store = cns_storage_sqlite.SqliteLocalStore(
+        mount_id="tier1_index",
+        repo_root=tmp_path,
+        db_dir=db_dir,
+    )
+    try:
+        for i in range(45):
+            def _ephemeral(idx: int = i) -> None:
+                store.upsert_presence(agent_uid=f"eph-{idx}", status="active")
+
+            th = threading.Thread(target=_ephemeral)
+            th.start()
+            th.join()
+
+        # After dead threads are reaped, live pooled connections must stay tiny (<=2).
+        assert len(store._leases_db._pooled_conns) <= 2
+        assert len(store._board_db._pooled_conns) <= 2
+        assert len(store._state_db._pooled_conns) <= 2
+    finally:
+        store.close()
+
+
+def test_infer_card_scope_preserves_privacy_and_isolated_scopes() -> None:
+    assert cns_scale._infer_card_scope({"visibility": "private"}) == "local_private"
+    assert cns_scale._infer_card_scope({"visibility": "local_private"}) == "local_private"
+    assert cns_scale._infer_card_scope({"local_private": True}) == "local_private"
+    assert cns_scale._infer_card_scope({"scope_id": "tenant:acme"}) == "tenant:acme"
+    assert cns_scale._infer_card_scope({"scope_id": "mount:m1"}) == "mount:m1"
+    assert cns_scale._infer_card_scope({"visibility": "public"}, epic_is_private=True) == "local_private"
+    assert cns_scale._infer_card_scope({"visibility": "public"}, epic_meta={"scope_id": "tenant:beta"}) == "tenant:beta"
+
+
+def test_scale_status_never_imports_sqlite3_after_revert_with_stale_dbs(tmp_path: Path) -> None:
+    repo = _make_minimal_repo(tmp_path, mode="git_plain")
+    stale_dir = repo / ".cns-local" / "tier1"
+    stale_dir.mkdir(parents=True)
+    (stale_dir / "state.sqlite").write_bytes(b"stale")
+    (stale_dir / "leases.sqlite").write_bytes(b"stale")
+    (stale_dir / "board.sqlite").write_bytes(b"stale")
+
+    code = (
+        "import sys; "
+        f"sys.path.insert(0, {str(FRAMEWORK_DIR)!r}); "
+        "import cns_scale; "
+        f"st = cns_scale.scale_status({str(repo)!r}); "
+        "assert st['storage_mode'] == 'git_plain'; "
+        "assert 'sqlite3' not in sys.modules, 'sqlite3 imported in git_plain scale_status!'"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr or proc.stdout

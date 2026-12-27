@@ -272,7 +272,7 @@ def test_recall_sub_10ms_budget_and_sqlite_mirror_and_spi(tmp_path: Path) -> Non
         use_sqlite=True,
         post_board_message=False,
     )
-    assert (repo / ".cns-local" / "board.sqlite").is_file()
+    assert (repo / ".cns-local" / "tier1" / "board.sqlite").is_file()
 
     t0 = time.perf_counter()
     res = cns_recall.query_cortex_sync(repo, "Graph.Coloring induction", viewer=pub_v, max_tokens=4000)
@@ -293,3 +293,71 @@ def test_recall_sub_10ms_budget_and_sqlite_mirror_and_spi(tmp_path: Path) -> Non
     # CLI smoke test.
     assert epic.main(["cortex", "list", "--repo", str(repo), "--json"]) == 0
     assert epic.main(["cortex", "recall", "Graph.Coloring", "--repo", str(repo), "--json"]) == 0
+
+
+def test_cortex_reclaim_confinement_backup_race_cap_and_pull_facts_order(tmp_path: Path) -> None:
+    repo = _init_git_repo(tmp_path)
+    pub_v = cns_storage.ViewerContext.create("pub", visible=frozenset({cns_storage.SCOPE_PUBLIC}))
+
+    # Race cap escalation & duplicate holder rejected.
+    r1 = cns_cortex.claim_semantic_race(
+        repo, "subgoal:SG-99", k=2, approach="a1", holder="h1", card_id="C1", viewer=pub_v
+    )
+    assert r1["ok"] is True
+    with pytest.raises(cns_cortex.CortexLeaseConflictError, match="escalate"):
+        cns_cortex.claim_semantic_race(
+            repo, "subgoal:SG-99", k=3, approach="a2", holder="h2", card_id="C2", viewer=pub_v
+        )
+    with pytest.raises(cns_cortex.CortexLeaseConflictError, match="Duplicate race holder"):
+        cns_cortex.claim_semantic_race(
+            repo, "subgoal:SG-99", k=2, approach="a2", holder="h1", card_id="C1b", viewer=pub_v
+        )
+
+    # worktree_path outside repo root is rejected.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    ls_out = cns_cortex.claim_semantic_lease(
+        repo, "symbol:Out.Test", holder="w1", card_id="COUT", worktree_path=str(outside), viewer=pub_v
+    )
+    with pytest.raises(cns_cortex.CortexPermissionError):
+        cns_cortex.reclaim_semantic_lease(
+            repo, "symbol:Out.Test", expected_epoch=ls_out["lease"]["claim_epoch"], actor="lead", reason="escape", viewer=pub_v
+        )
+
+    # Dirty worktree requires lease-specific backup ref (unrelated backup ref fails closed).
+    (repo / "dirty.txt").write_text("unsaved\n", encoding="utf-8")
+    head_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    subprocess.run(["git", "update-ref", "refs/cns-backups/OTHER/CARD-e1", head_sha], cwd=repo, check=True)
+    ls_dirty = cns_cortex.claim_semantic_lease(
+        repo, "symbol:Dirty.Mod", holder="w2", card_id="CDIRTY", worktree_path=str(repo), viewer=pub_v
+    )
+    ep_d = ls_dirty["lease"]["claim_epoch"]
+    with pytest.raises(cns_cortex.CortexLeaseConflictError, match="require_backup_before_reap"):
+        cns_cortex.reclaim_semantic_lease(
+            repo, "symbol:Dirty.Mod", expected_epoch=ep_d, actor="lead", reason="dirty no backup", viewer=pub_v
+        )
+    subprocess.run(
+        ["git", "update-ref", f"refs/cns-backups/EPIC/CDIRTY-e{ep_d}", head_sha], cwd=repo, check=True
+    )
+    ok_rec = cns_cortex.reclaim_semantic_lease(
+        repo, "symbol:Dirty.Mod", expected_epoch=ep_d, actor="lead", reason="backup present", viewer=pub_v
+    )
+    assert ok_rec["ok"] is True
+
+    # pull_facts(since_seq=0, limit=2) returns oldest ascending (1, 2), never skipping old facts.
+    for i in range(5):
+        cns_cortex.publish_fact(
+            repo,
+            fact_type="NEEDED_LEMMA",
+            target_key=f"symbol:Seq.Item{i}",
+            payload={"idx": i},
+            viewer=pub_v,
+            post_board_message=False,
+        )
+    sync_impl = cns_cortex.LocalGitRefCortexSync(repo)
+    first_two = sync_impl.pull_facts(since_seq=0, scope_id="public", limit=2)
+    assert [f["seq"] for f in first_two] == [1, 2]
+    next_two = sync_impl.pull_facts(since_seq=2, scope_id="public", limit=2)
+    assert [f["seq"] for f in next_two] == [3, 4]

@@ -51,7 +51,14 @@ def _normalize_fs_segments(raw_path: str, *, case_insensitive: bool = False) -> 
     if not s:
         return ()
     if _has_glob(s):
-        parts = [p for p in s.split("/") if p and p != "."]
+        raw_parts = [p for p in s.split("/") if p and p != "."]
+        stack: list[str] = []
+        for part in raw_parts:
+            if part == ".." and stack and stack[-1] != ".." and not _has_glob(stack[-1]):
+                stack.pop()
+            else:
+                stack.append(part)
+        parts = stack
     else:
         norm = posixpath.normpath(s)
         parts = [p for p in norm.split("/") if p and p != "."]
@@ -273,6 +280,46 @@ def _glob_segments_overlap(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
     return "**" in longer[min_len:]
 
 
+def _glob_overlaps_exact_segments(pattern: tuple[str, ...], target: tuple[str, ...]) -> bool:
+    """Return True iff glob ``pattern`` overlaps exact file/directory ``target``.
+
+    Covers three overlap geometries:
+      1. ``pattern`` matches ``target`` directly (e.g. ``src/auth/*.py`` vs ``src/auth/login.py``).
+      2. ``target`` is a directory prefix of a path matching ``pattern``
+         (e.g. ``src/foo/**/*.py`` vs ``src/foo/bar``, ``**/*.py`` vs ``src``).
+      3. A prefix of ``target`` matches all of ``pattern``
+         (e.g. ``src/foo/*`` vs ``src/foo/bar/baz.py``).
+    """
+    pn = len(pattern)
+    if pn == 0:
+        return True
+    reachable = [False] * (pn + 1)
+    reachable[0] = True
+    for pi in range(pn):
+        if pattern[pi] == "**" and reachable[pi]:
+            reachable[pi + 1] = True
+    if reachable[pn]:
+        return True
+    for seg in target:
+        nxt = [False] * (pn + 1)
+        for pi in range(pn):
+            if not reachable[pi]:
+                continue
+            if pattern[pi] == "**":
+                nxt[pi] = True
+            elif fnmatch.fnmatchcase(seg, pattern[pi]):
+                nxt[pi + 1] = True
+        for pi in range(pn):
+            if pattern[pi] == "**" and nxt[pi]:
+                nxt[pi + 1] = True
+        reachable = nxt
+        if reachable[pn]:
+            return True
+        if not any(reachable):
+            return False
+    return any(reachable)
+
+
 def _keys_overlap(a: LeaseKey, b: LeaseKey) -> bool:
     """Return True iff two normalized ``LeaseKey`` values overlap within the same mount & namespace."""
     if a.scope_key != b.scope_key:
@@ -286,19 +333,7 @@ def _keys_overlap(a: LeaseKey, b: LeaseKey) -> bool:
             return sb[: len(sa)] == sa
         return sa[: len(sb)] == sb
     if a.is_glob and not b.is_glob:
-        # Glob matches exact OR glob matches an ancestor prefix OR exact is ancestor of glob static prefix
-        if _glob_matches_exact(a, b):
-            return True
-        if len(b.segments) <= len(a.static_prefix) and a.static_prefix[: len(b.segments)] == b.segments:
-            return True
-        if any(seg == "**" for seg in a.segments):
-            # Check if b is strictly under glob's static prefix
-            sp = a.static_prefix
-            if len(b.segments) >= len(sp) and b.segments[: len(sp)] == sp:
-                # Verify tail prefix when trailing ** exists
-                if a.segments[-1] == "**":
-                    return True
-        return False
+        return _glob_overlaps_exact_segments(a.segments, b.segments)
     if b.is_glob and not a.is_glob:
         return _keys_overlap(b, a)
     # Both globs
@@ -626,18 +661,18 @@ class PathRadixTrie:
                     if _keys_overlap(e.key, key):
                         if _push(e, "glob"):
                             return hits
-            # If query itself is a glob or directory path, check descendant glob buckets
-            if key.is_glob or len(buckets) <= 32:
-                q_sp = key.static_prefix
-                q_sp_len = len(q_sp)
-                for pfx, blist in buckets.items():
-                    if len(pfx) <= q_sp_len:
-                        continue
-                    if pfx[:q_sp_len] == q_sp:
-                        for e in blist:
-                            if _keys_overlap(e.key, key):
-                                if _push(e, "glob"):
-                                    return hits
+            # Always check descendant glob buckets so exact directory queries never miss
+            # glob leases under child static prefixes regardless of bucket count.
+            q_sp = key.static_prefix
+            q_sp_len = len(q_sp)
+            for pfx, blist in buckets.items():
+                if len(pfx) <= q_sp_len:
+                    continue
+                if pfx[:q_sp_len] == q_sp:
+                    for e in blist:
+                        if _keys_overlap(e.key, key):
+                            if _push(e, "glob"):
+                                return hits
 
         return hits
 

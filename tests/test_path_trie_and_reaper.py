@@ -194,3 +194,100 @@ def test_out_of_lock_sweep_stale_claims(tmp_path: Path, monkeypatch: pytest.Monk
     )
     assert len(results) == 1
     assert lock_held_during_assess == [False], "assess_card_liveness must execute OUTSIDE epic_lock!"
+
+
+def test_path_trie_all_five_overlap_regression_cases() -> None:
+    # (a) .. normalization even when glob characters are present
+    trie_norm = cns_path_trie.PathRadixTrie()
+    trie_norm.insert("src/sub/../auth/*.py", owner="w-norm")
+    assert trie_norm.has_overlap("src/auth/login.py") is True
+    assert trie_norm.has_overlap("src/sub/login.py") is False
+
+    # (b) glob-vs-exact directory/child overlap geometries
+    trie_g1 = cns_path_trie.PathRadixTrie()
+    trie_g1.insert("src/foo/**/*.py", owner="w-g1")
+    assert trie_g1.has_overlap("src/foo/bar") is True
+
+    trie_g2 = cns_path_trie.PathRadixTrie()
+    trie_g2.insert("**/*.py", owner="w-g2")
+    assert trie_g2.has_overlap("src") is True
+
+    trie_g3 = cns_path_trie.PathRadixTrie()
+    trie_g3.insert("src/foo/*", owner="w-g3")
+    assert trie_g3.has_overlap("src/foo/bar/baz.py") is True
+
+    # (c) >32 distinct glob buckets must still be checked for exact directory queries
+    trie_many = cns_path_trie.PathRadixTrie()
+    for i in range(35):
+        trie_many.insert(f"src/pkg/mod{i:02d}/*.py", owner=f"w-{i}")
+    hits = trie_many.overlaps("src/pkg")
+    assert len(hits) == 35
+
+
+def test_dirty_worktree_backup_captures_uncommitted_edits_and_gate97(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    repo = tmp_path / "dirty_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    (repo / "tracked.txt").write_text("original\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "tracked.txt"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+    head_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    # Make uncommitted tracked edit AND untracked file
+    (repo / "tracked.txt").write_text("dirty edit\n", encoding="utf-8")
+    (repo / "untracked.txt").write_text("wip content\n", encoding="utf-8")
+
+    ref_name = epic_mod._backup_dirty_worktree_ref_best_effort(
+        repo, "EPIC_001_RPR", "S1-01", 3, str(repo)
+    )
+    assert ref_name is not None
+    backup_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", ref_name], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert backup_sha != head_sha
+    backed_tracked = subprocess.run(
+        ["git", "-C", str(repo), "show", f"{ref_name}:tracked.txt"], check=True, capture_output=True, text=True
+    ).stdout
+    backed_untracked = subprocess.run(
+        ["git", "-C", str(repo), "show", f"{ref_name}:untracked.txt"], check=True, capture_output=True, text=True
+    ).stdout
+    assert backed_tracked == "dirty edit\n"
+    assert backed_untracked == "wip content\n"
+
+    # Lean #97 gate fails closed when dirty worktree cannot produce a backup ref.
+    (repo / "cns").mkdir(parents=True)
+    (repo / "cns" / "cns_repo_config.yaml").write_text("storage:\n  mode: git_plain\n", encoding="utf-8")
+    ep_dir = repo / "specs" / "EPIC_001_RPR" / "_cns"
+    (ep_dir / "work").mkdir(parents=True)
+    (ep_dir / "generated").mkdir(parents=True)
+    (ep_dir / "EPIC.md").write_text("---\nid: EPIC_001_RPR\ntitle: Reaper\nstatus: active\n---\n", encoding="utf-8")
+    (ep_dir / "STATE.md").write_text("# State\n", encoding="utf-8")
+    (ep_dir / "work" / "S1-01.md").write_text(
+        "---\n"
+        "id: S1-01\n"
+        "title: Dirty Card\n"
+        "stage: S1\n"
+        "status: in_progress\n"
+        "owner: ghost-agent\n"
+        "claim_epoch: 3\n"
+        f"worktree: {repo}\n"
+        "claimed_at: '2026-01-01T00:00:00Z'\n"
+        "owns_paths: [\"tracked.txt\"]\n"
+        "---\n# S1-01\n\n## History\n- started\n",
+        encoding="utf-8",
+    )
+    ep = epic_mod.load_epic(repo / "specs" / "EPIC_001_RPR")
+    monkeypatch.setattr(epic_mod, "_backup_dirty_worktree_ref_best_effort", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        epic_mod,
+        "assess_card_liveness",
+        lambda *a, **kw: {"card_id": "S1-01", "stalled": True, "alive": False, "status": "stalled_dirty", "reason": "dirty"},
+    )
+    reclaimed = epic_mod.sweep_stale_claims(ep, repo_root=repo, dry_run=False)
+    assert reclaimed == [], "Dirty card without backup ref must fail closed via Lean #97 gate"

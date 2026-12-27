@@ -7182,6 +7182,7 @@ def _tool_orchestrator_tick(server: "EosMcpServer", args: dict[str, Any]) -> dic
     res = cns_orchestrator.orchestrator_tick(
         server.repo_root,
         epic=epic_filter,
+        scope=str(args["scope"]).strip() if args.get("scope") else None,
         apply=False,
         signals=sigs or None,
         by=server.agent,
@@ -14178,6 +14179,7 @@ def _build_tool_registry() -> dict[str, McpToolSpec]:
             input_schema=_schema(
                 {
                     "epic": {"type": "string", "description": "Optional epic ID or repo-relative path to scope."},
+                    "scope": {"type": "string", "description": "Optional coordination scope (<tier>/<id>, e.g. squad/S1, epic/EPIC_001)."},
                     "include_policy": {"type": "boolean", "description": "Include full effective monotonic policy matrix (default: false)."},
                     "ci_failures": {"type": "integer", "minimum": 0, "description": "Consecutive CI failure count signal."},
                     "tamper_alerts": {"type": "integer", "minimum": 0, "description": "Tamper/injection alert count signal."},

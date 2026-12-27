@@ -299,13 +299,76 @@ def _parse_front_matter_minimal(text: str) -> dict[str, Any]:
         return {}
 
 
-def _infer_card_scope(meta: Mapping[str, Any]) -> str:
-    raw_scope = str(meta.get("scope_id") or "").strip()
-    if raw_scope in ("public", "repo_private", "local_private"):
-        return raw_scope
-    if bool(meta.get("local_private")) or bool(meta.get("private")):
-        return "local_private"
-    return "repo_private"
+def _is_valid_scope_token(scope: str) -> bool:
+    if not scope:
+        return False
+    try:
+        if __package__:
+            from . import cns_storage
+        else:  # pragma: no cover - direct framework/ import path
+            import cns_storage  # type: ignore[no-redef]
+        return bool(cns_storage.is_valid_scope_id(scope))
+    except Exception:  # noqa: BLE001
+        if scope in ("public", "repo_private", "local_private"):
+            return True
+        return any(scope.startswith(p) and len(scope) > len(p) for p in ("mount:", "tenant:", "stream:"))
+
+
+def _infer_card_scope(
+    meta: Mapping[str, Any],
+    *,
+    epic_meta: Mapping[str, Any] | None = None,
+    epic_is_private: bool = False,
+) -> str:
+    """Resolve card ``scope_id`` honoring ``scope_id``, ``visibility``, privacy flags, and epic floor.
+
+    Preserves custom isolated scopes (``tenant:*``, ``mount:*``, ``stream:*``) verbatim
+    without clamping them down to ``repo_private``, and fails closed to ``local_private``
+    on unknown/invalid values.
+    """
+    def _from_mapping(m: Mapping[str, Any]) -> str | None:
+        raw_scope = str(m.get("scope_id") or "").strip()
+        if raw_scope and raw_scope.lower() not in ("null", "none", "~"):
+            if _is_valid_scope_token(raw_scope):
+                return raw_scope
+            return "local_private"
+        if bool(m.get("local_private")) or bool(m.get("private")) or bool(m.get("is_private")):
+            return "local_private"
+        raw_vis = m.get("visibility")
+        if raw_vis is True:
+            return "local_private"
+        if isinstance(raw_vis, str) and raw_vis.strip():
+            vis = raw_vis.strip().lower()
+            if vis in ("private", "local_private", "internal"):
+                return "local_private"
+            if vis in ("repo_private", "tracked"):
+                return "repo_private"
+            if vis == "public":
+                return "public"
+            if _is_valid_scope_token(vis):
+                return vis
+            return "local_private"
+        return None
+
+    card_scope = _from_mapping(meta)
+    ep_scope = _from_mapping(epic_meta) if isinstance(epic_meta, Mapping) else None
+    if epic_is_private:
+        ep_floor = "local_private"
+    elif ep_scope is not None:
+        ep_floor = ep_scope
+    else:
+        ep_floor = "repo_private"
+
+    if card_scope is None:
+        return ep_floor
+    if card_scope in ("public", "repo_private", "local_private") and ep_floor in ("public", "repo_private", "local_private"):
+        rank = {"public": 0, "repo_private": 1, "local_private": 2}
+        return card_scope if rank[card_scope] >= rank[ep_floor] else ep_floor
+    # If epic is isolated (tenant:*/mount:*/stream:*) and card only declared core public/repo_private,
+    # inherit the epic's isolated scope; never downgrade an explicit card isolated scope.
+    if card_scope in ("public", "repo_private") and ep_floor not in ("public", "repo_private"):
+        return ep_floor
+    return card_scope
 
 
 def _parse_iso_epoch(raw: Any) -> int:
@@ -357,6 +420,14 @@ def rebuild_index(
             ep_id = ep_dir.name
             epics_seen.append(ep_id)
             meta_dir = cns_config.resolve_epic_meta_dir(ep_dir)
+            ep_md = meta_dir / "EPIC.md"
+            ep_fm: dict[str, Any] = {}
+            if ep_md.is_file() and not ep_md.is_symlink():
+                ep_text = _spi_read_text(root, ep_md)
+                if ep_text is not None:
+                    ep_fm = _parse_front_matter_minimal(ep_text)
+            ep_is_priv = bool(cns_config._is_private_epic_root(ep_dir, repo_root=root))
+            card_scope_map: dict[str, str] = {}
             work_dir = meta_dir / "work"
             if epics:
                 store.clear_card_index(epic_id=ep_id)
@@ -370,7 +441,8 @@ def rebuild_index(
                     fm = _parse_front_matter_minimal(text)
                     card_id = str(fm.get("id") or md_path.stem).strip()
                     card_uid = f"{ep_id}/{card_id}"
-                    scope_id = _infer_card_scope(fm)
+                    scope_id = _infer_card_scope(fm, epic_meta=ep_fm, epic_is_private=ep_is_priv)
+                    card_scope_map[card_id] = scope_id
                     status = str(fm.get("status") or "todo").strip().lower()
                     owner = str(fm.get("owner") or "").strip() or None
                     claim_epoch = fm.get("claim_epoch")
@@ -438,9 +510,11 @@ def rebuild_index(
                         if not isinstance(ev, dict):
                             continue
                         cid = str(ev.get("card_id") or ev_file.stem)
-                        ev_scope = str(ev.get("scope_id") or "repo_private")
-                        if ev_scope not in ("public", "repo_private", "local_private"):
-                            ev_scope = "repo_private"
+                        raw_ev_scope = str(ev.get("scope_id") or "").strip()
+                        if raw_ev_scope:
+                            ev_scope = raw_ev_scope if _is_valid_scope_token(raw_ev_scope) else "local_private"
+                        else:
+                            ev_scope = card_scope_map.get(cid, "local_private" if ep_is_priv else "repo_private")
                         store.append_card_event_index(
                             epic_id=ep_id,
                             card_id=cid,
@@ -677,7 +751,7 @@ def scale_status(repo_root: Path | str, *, cfg: Mapping[str, Any] | None = None)
     )
 
     counts: dict[str, int] = {}
-    if mode == "git_indexed" or db_sizes:
+    if mode == "git_indexed":
         try:
             store = _open_tier1_store(root, cfg=eff)
             try:
