@@ -13758,7 +13758,232 @@ def _lazy_import_framework_module(name: str) -> Any | None:
             return _mt_mod2
         except ImportError:
             return None
+    if name == "cns_multipod":
+        try:
+            if __package__:
+                from . import cns_multipod as _mp_mod  # type: ignore[attr-defined]  # noqa: PLC0415
+
+                return _mp_mod
+        except ImportError:
+            pass
+        try:
+            import cns_multipod as _mp_mod2  # type: ignore[import-not-found]  # noqa: PLC0415
+
+            return _mp_mod2
+        except ImportError:
+            return None
+    if name == "cns_cortex_sync":
+        try:
+            if __package__:
+                from . import cns_cortex_sync as _cs_mod  # type: ignore[attr-defined]  # noqa: PLC0415
+
+                return _cs_mod
+        except ImportError:
+            pass
+        try:
+            import cns_cortex_sync as _cs_mod2  # type: ignore[import-not-found]  # noqa: PLC0415
+
+            return _cs_mod2
+        except ImportError:
+            return None
     return None
+
+
+_FLEET_VALID_SCOPES: frozenset[str] = frozenset({"global", "domain", "pod"})
+_FLEET_VALID_ACTIONS: frozenset[str] = frozenset(
+    {"pause", "resume", "throttle", "kill_switch_trigger", "kill_switch_clear"}
+)
+_FLEET_CONFIRM_REQUIRED_ACTIONS: frozenset[str] = frozenset({"resume", "kill_switch_clear"})
+_FLEET_REASON_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{2,64}$")
+
+
+def _fleet_storage_mode(repo_root: Path, config_path: Path | None) -> str:
+    try:
+        cfg = cns_config.load_repo_config(config_path, repo_root=repo_root)
+        st = cfg.get("storage") if isinstance(cfg, dict) else None
+        if isinstance(st, dict):
+            return str(st.get("mode") or "git_plain").strip().lower() or "git_plain"
+    except Exception:  # noqa: BLE001
+        pass
+    return "git_plain"
+
+
+def _fleet_read_json_doc(repo_root: Path, path: Path, default: dict[str, Any]) -> dict[str, Any]:
+    raw = cns_board._spi_read_text(repo_root, path)
+    if not raw:
+        return dict(default)
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    return dict(default)
+
+
+def _fleet_default_control_doc() -> dict[str, Any]:
+    return {
+        "version": 1,
+        "global": {
+            "paused": False,
+            "kill_switch": False,
+            "throttle_factor": 1.0,
+        },
+        "domains": {},
+        "pods": {},
+        "audit": [],
+    }
+
+
+def _fleet_list_pods_fallback(
+    repo_root: Path,
+    config_path: Path | None,
+    *,
+    viewer: Any,
+) -> dict[str, Any]:
+    storage_mode = _fleet_storage_mode(repo_root, config_path)
+    fleet_dir = cns_board.board_dir(repo_root) / "fleet"
+    pods_doc = _fleet_read_json_doc(repo_root, fleet_dir / "pods.json", {"version": 1, "pods": {}})
+    ctrl_doc = _fleet_read_json_doc(repo_root, fleet_dir / "control.json", _fleet_default_control_doc())
+
+    raw_pods = pods_doc.get("pods")
+    pod_items: list[dict[str, Any]] = []
+    if isinstance(raw_pods, dict):
+        pod_iter = list(raw_pods.values())
+    elif isinstance(raw_pods, list):
+        pod_iter = list(raw_pods)
+    else:
+        pod_iter = []
+
+    for rec in pod_iter:
+        if not isinstance(rec, dict):
+            continue
+        sc_val = str(rec.get("scope_id") or "public").strip() or "public"
+        if viewer is not None and not viewer.can_see(sc_val):
+            continue
+        pod_items.append(dict(rec))
+    pod_items.sort(key=lambda p: (str(p.get("domain") or "default"), str(p.get("pod_id") or "")))
+
+    enabled = storage_mode == "federated_refs" or len(pod_items) > 0
+    total_agents = sum(max(0, int(p.get("active_agents") or 0)) for p in pod_items)
+    max_lag = max((float(p.get("cortex_sync_lag_s") or 0.0) for p in pod_items), default=0.0)
+    unhealthy_mirrors = sum(
+        1
+        for p in pod_items
+        if isinstance(p.get("mirror_health"), dict) and not bool(p["mirror_health"].get("healthy", True))
+    )
+    paused_scopes = 0
+    g_ctrl = ctrl_doc.get("global") if isinstance(ctrl_doc.get("global"), dict) else {}
+    if g_ctrl.get("paused") or g_ctrl.get("kill_switch"):
+        paused_scopes += 1
+    for bucket in ("domains", "pods"):
+        b_map = ctrl_doc.get(bucket)
+        if isinstance(b_map, dict):
+            for entry in b_map.values():
+                if isinstance(entry, dict) and (entry.get("paused") or entry.get("kill_switch")):
+                    paused_scopes += 1
+
+    return {
+        "enabled": enabled,
+        "storage_mode": storage_mode,
+        "pods": pod_items,
+        "summary": {
+            "total_pods": len(pod_items),
+            "total_agents": total_agents,
+            "max_cortex_lag_s": round(max_lag, 3),
+            "unhealthy_mirrors": unhealthy_mirrors,
+            "paused_scopes": paused_scopes,
+        },
+        "control": {
+            "global": dict(g_ctrl),
+            "domains": dict(ctrl_doc.get("domains") or {}) if isinstance(ctrl_doc.get("domains"), dict) else {},
+            "pods": dict(ctrl_doc.get("pods") or {}) if isinstance(ctrl_doc.get("pods"), dict) else {},
+        },
+    }
+
+
+def _fleet_control_fallback(
+    repo_root: Path,
+    *,
+    scope: str,
+    action: str,
+    actor: str,
+    target_id: str,
+    reason_code: str,
+    reason: str,
+    throttle_factor: float | None = None,
+) -> dict[str, Any]:
+    fleet_dir = cns_board.board_dir(repo_root) / "fleet"
+    ctrl_path = fleet_dir / "control.json"
+    ctrl_doc = _fleet_read_json_doc(repo_root, ctrl_path, _fleet_default_control_doc())
+    for k in ("global", "domains", "pods"):
+        if not isinstance(ctrl_doc.get(k), dict):
+            ctrl_doc[k] = {} if k != "global" else {"paused": False, "kill_switch": False, "throttle_factor": 1.0}
+    if not isinstance(ctrl_doc.get("audit"), list):
+        ctrl_doc["audit"] = []
+
+    if scope == "global":
+        target_state = ctrl_doc["global"]
+    elif scope == "domain":
+        target_state = dict(ctrl_doc["domains"].get(target_id) or {"paused": False, "kill_switch": False, "throttle_factor": 1.0})
+    else:
+        target_state = dict(ctrl_doc["pods"].get(target_id) or {"paused": False, "kill_switch": False, "throttle_factor": 1.0})
+
+    if action == "pause":
+        target_state["paused"] = True
+    elif action == "resume":
+        target_state["paused"] = False
+        target_state["throttle_factor"] = 1.0
+    elif action == "throttle":
+        eff_factor = 0.5 if throttle_factor is None else float(throttle_factor)
+        target_state["throttle_factor"] = round(eff_factor, 4)
+    elif action == "kill_switch_trigger":
+        target_state["kill_switch"] = True
+        target_state["paused"] = True
+    elif action == "kill_switch_clear":
+        target_state["kill_switch"] = False
+        target_state["paused"] = False
+
+    now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    target_state["updated_at"] = now_iso
+    target_state["updated_by"] = actor
+    target_state["reason_code"] = reason_code
+    target_state["reason"] = reason
+
+    if scope == "domain":
+        ctrl_doc["domains"][target_id] = target_state
+    elif scope == "pod":
+        ctrl_doc["pods"][target_id] = target_state
+
+    audit_entry = {
+        "scope": scope,
+        "target_id": target_id or "global",
+        "action": action,
+        "actor": actor,
+        "reason_code": reason_code,
+        "reason": reason,
+        "throttle_factor": target_state.get("throttle_factor"),
+        "at": now_iso,
+    }
+    ctrl_doc["audit"].append(audit_entry)
+    ctrl_doc["audit"] = ctrl_doc["audit"][-200:]
+    ctrl_doc["updated_at"] = now_iso
+    cns_board._spi_write_json(
+        repo_root,
+        ctrl_path,
+        ctrl_doc,
+        scope_id="public",
+        indent=2,
+        mode=0o600,
+    )
+    return {
+        "ok": True,
+        "scope": scope,
+        "target_id": target_id or "global",
+        "action": action,
+        "state": target_state,
+        "audit_entry": audit_entry,
+    }
 
 
 def _read_jsonl_archive_files(
@@ -19243,6 +19468,72 @@ def create_live_server(
                     {
                         "ok": True,
                         **filtered_mt,
+                        "visible_scopes": sorted(req_viewer.visible),
+                        "viewer_clearance_hash": req_viewer.viewer_clearance_hash,
+                    },
+                    head_only=head_only,
+                    vary=_SCOPE_VARY_HEADERS,
+                    cache_control="no-store",
+                )
+                return
+            if route_path == "/api/fleet/pods":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                mp_mod = _lazy_import_framework_module("cns_multipod")
+                fleet_res: dict[str, Any] | None = None
+                if mp_mod is not None and hasattr(mp_mod, "list_fleet_pods"):
+                    try:
+                        fleet_raw = mp_mod.list_fleet_pods(ctx.repo_root, viewer=req_viewer)
+                        if isinstance(fleet_raw, dict):
+                            fleet_res = dict(fleet_raw)
+                    except PermissionError as exc:
+                        self._send_json(
+                            403,
+                            {"ok": False, "error": "forbidden_scope", "message": str(exc)},
+                            head_only=head_only,
+                            vary=_SCOPE_VARY_HEADERS,
+                            cache_control="no-store",
+                        )
+                        return
+                if fleet_res is None:
+                    fleet_res = _fleet_list_pods_fallback(
+                        ctx.repo_root,
+                        ctx.config_path,
+                        viewer=req_viewer,
+                    )
+                # Defense-in-depth PRIV-06 filter on returned pod list.
+                raw_pods = fleet_res.get("pods")
+                if isinstance(raw_pods, list):
+                    vis_pods = [
+                        p for p in raw_pods
+                        if isinstance(p, dict)
+                        and req_viewer.can_see(str(p.get("scope_id") or "public").strip() or "public")
+                    ]
+                    if len(vis_pods) != len(raw_pods):
+                        fleet_res["pods"] = vis_pods
+                        summary = dict(fleet_res.get("summary") or {})
+                        summary["total_pods"] = len(vis_pods)
+                        summary["total_agents"] = sum(
+                            max(0, int(p.get("active_agents") or 0)) for p in vis_pods
+                        )
+                        summary["max_cortex_lag_s"] = round(
+                            max((float(p.get("cortex_sync_lag_s") or 0.0) for p in vis_pods), default=0.0),
+                            3,
+                        )
+                        summary["unhealthy_mirrors"] = sum(
+                            1
+                            for p in vis_pods
+                            if isinstance(p.get("mirror_health"), dict)
+                            and not bool(p["mirror_health"].get("healthy", True))
+                        )
+                        fleet_res["summary"] = summary
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        **fleet_res,
                         "visible_scopes": sorted(req_viewer.visible),
                         "viewer_clearance_hash": req_viewer.viewer_clearance_hash,
                     },
@@ -24885,6 +25176,203 @@ def create_live_server(
                         **mt_res,
                         "visible_scopes": sorted(req_viewer_mt.visible),
                         "viewer_clearance_hash": req_viewer_mt.viewer_clearance_hash,
+                    },
+                    vary=_SCOPE_VARY_HEADERS,
+                    cache_control="no-store",
+                )
+                return
+
+            if route_path == "/api/fleet/control":
+                if not ctx.writable:
+                    self._send_readonly_error(ctx, "control multi-pod fleet")
+                    return
+                if not self._check_csrf(ctx):
+                    return
+                qs_fl = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                resolved_fl = self._resolve_request_viewer_or_400(ctx, qs_fl)
+                if resolved_fl is None:
+                    return
+                req_viewer_fl, _ = resolved_fl
+                body = self._read_json_body()
+                if body is None:
+                    return
+                repo_cfg_fl = cns_config.load_repo_config(ctx.config_path, repo_root=ctx.repo_root)
+                team_cfg_fl = cns_config.load_team_config(repo_cfg_fl)
+                local_ident_fl, actor_handle_fl = ctx.resolve_local_actor(body, keys=("actor", "by", "by_handle"))
+                if team_cfg_fl.get("mode") == "multi_user" and str(local_ident_fl.get("role") or "").lower() != "leader":
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "leader_required",
+                            "message": f"Leader role required to control multi-pod fleet (actor={actor_handle_fl}).",
+                        },
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+
+                fl_scope = str(body.get("scope") or "").strip().lower()
+                if fl_scope not in _FLEET_VALID_SCOPES:
+                    self._send_json(
+                        400,
+                        {
+                            "ok": False,
+                            "error": "invalid_scope",
+                            "message": "scope must be one of global, domain, pod.",
+                        },
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                fl_action = str(body.get("action") or "").strip().lower()
+                if fl_action not in _FLEET_VALID_ACTIONS:
+                    self._send_json(
+                        400,
+                        {
+                            "ok": False,
+                            "error": "invalid_action",
+                            "message": "action must be one of pause, resume, throttle, kill_switch_trigger, kill_switch_clear.",
+                        },
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                fl_target = str(body.get("target_id") or "").strip()
+                if fl_scope in ("domain", "pod") and not fl_target:
+                    self._send_json(
+                        400,
+                        {
+                            "ok": False,
+                            "error": "missing_target_id",
+                            "message": f"target_id is required when scope={fl_scope}.",
+                        },
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                fl_reason_code = str(body.get("reason_code") or "").strip()
+                if not _FLEET_REASON_CODE_RE.match(fl_reason_code):
+                    self._send_json(
+                        400,
+                        {
+                            "ok": False,
+                            "error": "invalid_reason_code",
+                            "message": "reason_code is required (2-64 alphanumeric/_.:- chars).",
+                        },
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                fl_reason = str(body.get("reason") or "").strip()
+                if not (3 <= len(fl_reason) <= 500):
+                    self._send_json(
+                        400,
+                        {
+                            "ok": False,
+                            "error": "invalid_reason",
+                            "message": "reason must be between 3 and 500 characters.",
+                        },
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                fl_throttle: float | None = None
+                if fl_action == "throttle" or "throttle_factor" in body:
+                    raw_tf = body.get("throttle_factor", 0.5)
+                    if isinstance(raw_tf, bool):
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": "invalid_throttle_factor"},
+                            vary=_SCOPE_VARY_HEADERS,
+                            cache_control="no-store",
+                        )
+                        return
+                    try:
+                        fl_throttle = float(raw_tf)
+                    except (TypeError, ValueError):
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": "invalid_throttle_factor"},
+                            vary=_SCOPE_VARY_HEADERS,
+                            cache_control="no-store",
+                        )
+                        return
+                    if not (0.0 < fl_throttle <= 1.0):
+                        self._send_json(
+                            400,
+                            {
+                                "ok": False,
+                                "error": "invalid_throttle_factor",
+                                "message": "throttle_factor must be in (0.0, 1.0].",
+                            },
+                            vary=_SCOPE_VARY_HEADERS,
+                            cache_control="no-store",
+                        )
+                        return
+                fl_confirm = str(body.get("confirm_token") or body.get("confirm_target") or "").strip()
+                if fl_action in _FLEET_CONFIRM_REQUIRED_ACTIONS:
+                    expected_target = "global" if fl_scope == "global" else fl_target
+                    if fl_confirm != expected_target:
+                        self._send_json(
+                            400,
+                            {
+                                "ok": False,
+                                "error": "confirmation_required",
+                                "message": f"Typed confirmation '{expected_target}' is required for {fl_action}.",
+                            },
+                            vary=_SCOPE_VARY_HEADERS,
+                            cache_control="no-store",
+                        )
+                        return
+
+                mp_mod = _lazy_import_framework_module("cns_multipod")
+                fl_res: dict[str, Any] | None = None
+                if mp_mod is not None and hasattr(mp_mod, "control_fleet_pods"):
+                    try:
+                        sig_fc = inspect.signature(mp_mod.control_fleet_pods)
+                        fc_has_tf = (
+                            "throttle_factor" in sig_fc.parameters
+                            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_fc.parameters.values())
+                        )
+                        fc_kwargs: dict[str, Any] = {
+                            "scope": fl_scope,
+                            "action": fl_action,
+                            "actor": actor_handle_fl,
+                            "target_id": fl_target,
+                            "reason_code": fl_reason_code,
+                            "reason": fl_reason,
+                            "confirm_token": fl_confirm,
+                            "viewer": req_viewer_fl,
+                        }
+                        if fc_has_tf and fl_throttle is not None:
+                            fc_kwargs["throttle_factor"] = fl_throttle
+                        fl_res = mp_mod.control_fleet_pods(ctx.repo_root, **fc_kwargs)
+                    except PermissionError as exc:
+                        self._send_json(403, {"ok": False, "error": "forbidden_actor", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                        return
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": "invalid_fleet_control", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS, cache_control="no-store")
+                        return
+                if fl_res is None:
+                    fl_res = _fleet_control_fallback(
+                        ctx.repo_root,
+                        scope=fl_scope,
+                        action=fl_action,
+                        actor=actor_handle_fl,
+                        target_id=fl_target,
+                        reason_code=fl_reason_code,
+                        reason=fl_reason,
+                        throttle_factor=fl_throttle,
+                    )
+                ctx.invalidate_cache()
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        **fl_res,
+                        "visible_scopes": sorted(req_viewer_fl.visible),
+                        "viewer_clearance_hash": req_viewer_fl.viewer_clearance_hash,
                     },
                     vary=_SCOPE_VARY_HEADERS,
                     cache_control="no-store",

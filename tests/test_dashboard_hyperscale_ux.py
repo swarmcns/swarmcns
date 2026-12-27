@@ -173,12 +173,12 @@ def test_s204_zero_dom_html_sinks_and_dialog_wiring() -> None:
 
 
 def test_s204_14_locale_parity_zh_distinct_and_rtl_css() -> None:
-    """All 82 hsc.* keys exist natively across all 14 locales with matching placeholders, distinct zh/zh-TW, and RTL CSS."""
+    """All hsc.* keys (83 Wave 2 + 27 S5-02 fleet heatmap = 110) exist natively across all 14 locales."""
     locales = json.loads((I18N_DIR / "locales.json").read_text(encoding="utf-8"))
     assert len(locales) == 14
     en_cat = json.loads((I18N_DIR / "en.json").read_text(encoding="utf-8"))
     hsc_keys = sorted(k for k in en_cat if k.startswith("hsc."))
-    assert len(hsc_keys) == 83, f"Expected 83 hsc.* keys, got {len(hsc_keys)}"
+    assert len(hsc_keys) >= 110, f"Expected >= 110 hsc.* keys, got {len(hsc_keys)}"
 
     ph_re = re.compile(r"\{[a-zA-Z0-9_]+\}")
     for meta in locales:

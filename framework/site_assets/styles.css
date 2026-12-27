@@ -6241,6 +6241,125 @@ pre,
   gap: 8px;
 }
 
+/* Multi-Pod Fleet Heatmap (Tier 2 — hidden on Tier 0/1) */
+.hsc-fleet-panel {
+  margin-bottom: 16px;
+  border-color: color-mix(in srgb, var(--claimed) 40%, var(--border));
+}
+
+.hsc-fleet-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.hsc-fleet-global-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+}
+
+.hsc-fleet-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 10px;
+}
+
+.hsc-fleet-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  text-align: start;
+}
+
+.hsc-fleet-card.is-heat-good {
+  border-inline-start: 4px solid var(--ok, #16a34a);
+}
+
+.hsc-fleet-card.is-heat-warn {
+  border-inline-start: 4px solid var(--warn, #d97706);
+}
+
+.hsc-fleet-card.is-heat-danger {
+  border-inline-start: 4px solid var(--danger, #dc2626);
+}
+
+.hsc-fleet-card.is-paused {
+  background: color-mix(in srgb, var(--warn, #d97706) 8%, var(--bg-surface));
+}
+
+.hsc-fleet-card.is-kill-switch {
+  background: color-mix(in srgb, var(--danger, #dc2626) 10%, var(--bg-surface));
+}
+
+.hsc-heat-pill.is-heat-good {
+  background: color-mix(in srgb, var(--ok, #16a34a) 16%, transparent);
+  color: var(--ok, #15803d);
+  border-color: color-mix(in srgb, var(--ok, #16a34a) 45%, var(--border));
+}
+
+.hsc-heat-pill.is-heat-warn {
+  background: color-mix(in srgb, var(--warn, #d97706) 18%, transparent);
+  color: var(--warn, #b45309);
+  border-color: color-mix(in srgb, var(--warn, #d97706) 45%, var(--border));
+}
+
+.hsc-heat-pill.is-heat-danger {
+  background: color-mix(in srgb, var(--danger, #dc2626) 18%, transparent);
+  color: var(--danger, #b91c1c);
+  border-color: color-mix(in srgb, var(--danger, #dc2626) 45%, var(--border));
+}
+
+.hsc-load-bar {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.hsc-load-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--claimed);
+  transition: width 0.2s ease;
+}
+
+.hsc-load-fill.is-heat-warn {
+  background: var(--warn, #d97706);
+}
+
+.hsc-load-fill.is-heat-danger {
+  background: var(--danger, #dc2626);
+}
+
+.hsc-fleet-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.hsc-fleet-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
 .hsc-back-arrow {
   display: inline-block;
 }
@@ -6250,12 +6369,14 @@ pre,
 }
 
 [dir="rtl"] .hsc-rollup-card,
-[dir="rtl"] .hsc-virtual-row {
+[dir="rtl"] .hsc-virtual-row,
+[dir="rtl"] .hsc-fleet-card {
   text-align: right;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .hsc-rollup-card {
+  .hsc-rollup-card,
+  .hsc-load-fill {
     transition: none;
   }
 }

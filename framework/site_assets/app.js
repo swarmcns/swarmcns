@@ -703,6 +703,10 @@
     hscMergeTrainError: "",
     hscFrontierLoadedRepo: null,
     hscFrontierLoading: false,
+    hscFleetData: null,
+    hscFleetError: "",
+    hscFleetLoadedRepo: null,
+    hscFleetLoading: false,
     hscHebbianMicro: false,
     governanceRepo: null,
     flightRecorderData: null,
@@ -16525,6 +16529,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       ${postUpgradePillHtml}
       <section id="overviewHscTriageHost"></section>
       <section id="overviewFrontierHost"></section>
+      <section id="overviewFleetHost" hidden></section>
       <section id="overviewProgressMapHost"></section>
       <section id="overviewActiveEpicsHost">${activeEpicsProgressHtml}</section>
       <section id="overviewWakeTriggersHost"></section>
@@ -16873,6 +16878,10 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     const overviewFrontierHost = document.getElementById("overviewFrontierHost");
     if (overviewFrontierHost) {
       mountHscFrontierPanel(overviewFrontierHost);
+    }
+    const overviewFleetHost = document.getElementById("overviewFleetHost");
+    if (overviewFleetHost) {
+      mountHscFleetHeatmap(overviewFleetHost);
     }
     applyCollapsiblePanes(el);
   }
@@ -37587,6 +37596,328 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     hostEl.appendChild(panel);
   }
 
+  // --- Multi-Pod Fleet Heatmap (Tier 2 — strictly hidden on Tier 0/1) ---
+  function classifyCortexLagHeat(lagSeconds) {
+    const val = Number(lagSeconds);
+    if (!Number.isFinite(val) || val < 0) return "good";
+    if (val >= 120) return "danger";
+    if (val >= 30) return "warn";
+    return "good";
+  }
+
+  function shouldRenderFleetHeatmap(fleetData) {
+    return Boolean(fleetData && fleetData.enabled === true);
+  }
+
+  function formatFleetHeartbeatAge(pod) {
+    const epRaw = pod && pod.last_heartbeat_epoch != null ? Number(pod.last_heartbeat_epoch) : NaN;
+    let ageSec = NaN;
+    if (Number.isFinite(epRaw) && epRaw > 0) {
+      ageSec = Math.max(0, Math.round(Date.now() / 1000 - epRaw));
+    } else if (pod && pod.last_heartbeat_at) {
+      const parsed = Date.parse(String(pod.last_heartbeat_at));
+      if (Number.isFinite(parsed)) {
+        ageSec = Math.max(0, Math.round((Date.now() - parsed) / 1000));
+      }
+    }
+    if (!Number.isFinite(ageSec)) return t("hsc.fleet.heartbeat_unknown");
+    let ageStr;
+    if (ageSec < 60) ageStr = `${ageSec}s`;
+    else if (ageSec < 3600) ageStr = `${Math.round(ageSec / 60)}m`;
+    else ageStr = `${Math.round(ageSec / 3600)}h`;
+    return t("hsc.fleet.heartbeat_ago", { age: ageStr });
+  }
+
+  async function loadHscFleetData(force) {
+    const base = getHyperscaleApiBase();
+    if (!base || typeof fetch !== "function") return;
+    const repoId = getActiveRepoId();
+    if (!force && (state.hscFleetLoading || state.hscFleetLoadedRepo === repoId)) return;
+    state.hscFleetLoading = true;
+    state.hscFleetLoadedRepo = repoId;
+    try {
+      const res = await _hscFetchJson(`${base}/fleet/pods`);
+      if (res.ok) {
+        state.hscFleetData = res.data;
+        state.hscFleetError = "";
+      } else if (res.status === 503 || res.status === 404) {
+        state.hscFleetData = { enabled: false, pods: [] };
+        state.hscFleetError = "";
+      } else {
+        state.hscFleetError = `${res.status}: ${res.data.message || res.data.error || "fleet_load_failed"}`;
+      }
+    } catch (err) {
+      state.hscFleetError = String((err && err.message) || err);
+    } finally {
+      state.hscFleetLoading = false;
+      const host = _HAS_DOCUMENT ? document.getElementById("overviewFleetHost") : null;
+      if (host && state.tab === "overview") renderHscFleetHeatmap(host);
+    }
+  }
+
+  function mountHscFleetHeatmap(hostEl) {
+    if (!hostEl || !_HAS_DOCUMENT) return;
+    renderHscFleetHeatmap(hostEl);
+    if (getHyperscaleApiBase() && state.hscFleetLoadedRepo !== getActiveRepoId() && !state.hscFleetLoading) {
+      void loadHscFleetData(false);
+    }
+  }
+
+  function _resolveFleetEffectiveState(ctrl, scope, targetId) {
+    if (!ctrl || typeof ctrl !== "object") return { paused: false, kill_switch: false, throttle_factor: 1.0 };
+    const g = (ctrl.global && typeof ctrl.global === "object") ? ctrl.global : {};
+    const d = (ctrl.domains && typeof ctrl.domains === "object") ? ctrl.domains : {};
+    const p = (ctrl.pods && typeof ctrl.pods === "object") ? ctrl.pods : {};
+    const eff = {
+      paused: Boolean(g.paused),
+      kill_switch: Boolean(g.kill_switch),
+      throttle_factor: Number(g.throttle_factor != null ? g.throttle_factor : 1.0),
+    };
+    if (scope === "domain" && targetId && d[targetId]) {
+      const ds = d[targetId];
+      eff.paused = eff.paused || Boolean(ds.paused);
+      eff.kill_switch = eff.kill_switch || Boolean(ds.kill_switch);
+      if (ds.throttle_factor != null) eff.throttle_factor = Math.min(eff.throttle_factor, Number(ds.throttle_factor));
+    } else if (scope === "pod" && targetId) {
+      const ps = p[targetId];
+      if (ps) {
+        eff.paused = eff.paused || Boolean(ps.paused);
+        eff.kill_switch = eff.kill_switch || Boolean(ps.kill_switch);
+        if (ps.throttle_factor != null) eff.throttle_factor = Math.min(eff.throttle_factor, Number(ps.throttle_factor));
+      }
+    }
+    return eff;
+  }
+
+  async function _dispatchFleetControlAction(hostEl, { scope, targetId, action, label }) {
+    const base = getHyperscaleApiBase();
+    if (!base) return;
+    const requireTarget = (action === "resume" || action === "kill_switch_clear")
+      ? (scope === "global" ? "global" : String(targetId || ""))
+      : "";
+    const summaryText = action === "throttle"
+      ? `${scope}: ${targetId || "global"} — ${t("hsc.fleet.throttle_prompt_note")}`
+      : `${scope}: ${targetId || "global"} (${action})`;
+    const conf = await _hscOpenConfirmDialog({
+      title: label,
+      summary: summaryText,
+      requireTarget,
+    });
+    if (!conf) return;
+    const payload = {
+      scope,
+      action,
+      target_id: scope === "global" ? "" : String(targetId || ""),
+      reason_code: conf.reason_code || "operator_approved",
+      reason: conf.reason,
+    };
+    if (action === "throttle") payload.throttle_factor = 0.5;
+    if (requireTarget) payload.confirm_token = requireTarget;
+    const res = await _hscPostJson(`${base}/fleet/control`, payload);
+    if (res && res.ok) {
+      state.hscFleetError = "";
+      showToast(t("hsc.triage.action_done"), "ok");
+      await loadHscFleetData(true);
+    } else {
+      const errMsg = String((res && res.data && (res.data.message || res.data.error)) || (res && res.status) || "error");
+      state.hscFleetError = `${(res && res.status) || "ERR"}: ${errMsg}`;
+      showToast(t("hsc.triage.action_failed", { error: errMsg }), "error");
+      renderHscFleetHeatmap(hostEl);
+    }
+  }
+
+  function renderHscFleetHeatmap(hostEl) {
+    if (!hostEl || !_HAS_DOCUMENT) return;
+    clearDomNode(hostEl);
+    const data = state.hscFleetData;
+    const hasErr = Boolean(state.hscFleetError);
+
+    // Zero clutter on Tier 0/1 single-host repos: remain completely hidden.
+    if (!shouldRenderFleetHeatmap(data) && !hasErr) {
+      hostEl.hidden = true;
+      return;
+    }
+
+    hostEl.hidden = false;
+    const pods = (data && Array.isArray(data.pods)) ? data.pods : [];
+    const summary = (data && data.summary && typeof data.summary === "object") ? data.summary : {};
+    const ctrl = (data && data.control && typeof data.control === "object") ? data.control : {};
+    const base = getHyperscaleApiBase();
+    const canWrite = Boolean(RUNTIME && RUNTIME.writable && base);
+
+    const panel = makePrivacyEl("div", "panel hsc-fleet-panel");
+    panel.id = "hscFleetHeatmapPanel";
+
+    const head = makePrivacyEl("div", "hsc-strip-head");
+    const tw = makePrivacyEl("div", "hsc-strip-title-wrap");
+    tw.appendChild(makePrivacyEl("strong", "", t("hsc.fleet.title")));
+    tw.appendChild(makePrivacyEl("div", "hsc-strip-sub", t("hsc.fleet.subtitle")));
+    head.appendChild(tw);
+    const refreshBtn = makePrivacyEl("button", "btn btn-sm", t("hsc.fleet.refresh_btn"));
+    refreshBtn.type = "button";
+    refreshBtn.addEventListener("click", () => { void loadHscFleetData(true); });
+    head.appendChild(refreshBtn);
+    panel.appendChild(head);
+
+    if (hasErr) {
+      const eb = makePrivacyEl("div", "hsc-error-banner", state.hscFleetError);
+      eb.setAttribute("role", "alert");
+      panel.appendChild(eb);
+    }
+
+    const sumRow = makePrivacyEl("div", "hsc-fleet-summary");
+    sumRow.appendChild(makePrivacyEl("span", "pill pill-mono", t("hsc.fleet.summary_pods", { count: Number(summary.total_pods != null ? summary.total_pods : pods.length) })));
+    sumRow.appendChild(makePrivacyEl("span", "pill pill-mono", t("hsc.fleet.summary_agents", { count: Number(summary.total_agents || 0) })));
+    const maxLag = Number(summary.max_cortex_lag_s || 0);
+    const maxLagHeat = classifyCortexLagHeat(maxLag);
+    sumRow.appendChild(makePrivacyEl("span", `pill pill-mono hsc-heat-pill is-heat-${maxLagHeat}`, t("hsc.fleet.summary_lag", { seconds: maxLag.toFixed(1) })));
+    const badMirrors = Number(summary.unhealthy_mirrors || 0);
+    if (badMirrors > 0) {
+      sumRow.appendChild(makePrivacyEl("span", "pill pill-danger", t("hsc.fleet.summary_mirrors", { count: badMirrors })));
+    }
+    const pausedCount = Number(summary.paused_scopes || 0);
+    if (pausedCount > 0) {
+      sumRow.appendChild(makePrivacyEl("span", "pill pill-warn", t("hsc.fleet.summary_paused", { count: pausedCount })));
+    }
+    panel.appendChild(sumRow);
+
+    if (canWrite && shouldRenderFleetHeatmap(data)) {
+      const gEff = _resolveFleetEffectiveState(ctrl, "global", "");
+      const gBar = makePrivacyEl("div", "hsc-fleet-global-actions");
+      gBar.appendChild(makePrivacyEl("span", "hsc-section-label", t("hsc.fleet.global_controls")));
+      const gDefs = [
+        gEff.paused
+          ? { action: "resume", label: t("hsc.fleet.action_resume"), cls: "btn btn-sm btn-primary" }
+          : { action: "pause", label: t("hsc.fleet.action_pause"), cls: "btn btn-sm" },
+        { action: "throttle", label: t("hsc.fleet.action_throttle"), cls: "btn btn-sm" },
+        gEff.kill_switch
+          ? { action: "kill_switch_clear", label: t("hsc.fleet.action_clear_kill"), cls: "btn btn-sm btn-primary" }
+          : { action: "kill_switch_trigger", label: t("hsc.fleet.action_kill"), cls: "btn btn-sm btn-danger" },
+      ];
+      gDefs.forEach((gd) => {
+        const b = makePrivacyEl("button", gd.cls, gd.label);
+        b.type = "button";
+        b.addEventListener("click", () => {
+          void _dispatchFleetControlAction(hostEl, { scope: "global", targetId: "", action: gd.action, label: gd.label });
+        });
+        gBar.appendChild(b);
+      });
+      panel.appendChild(gBar);
+    }
+
+    if (!pods.length) {
+      panel.appendChild(makePrivacyEl("div", "empty-state", t("hsc.fleet.empty_pods")));
+      hostEl.appendChild(panel);
+      return;
+    }
+
+    const grid = makePrivacyEl("div", "hsc-fleet-grid");
+    pods.forEach((pod) => {
+      const podId = String(pod.pod_id || "");
+      const domain = String(pod.domain || "default");
+      const active = Math.max(0, Number(pod.active_agents || 0));
+      const maxHint = Math.max(1, Number(pod.max_agents_hint || 200));
+      const loadPct = Math.min(100, Math.round((active / maxHint) * 100));
+      const lag = Math.max(0, Number(pod.cortex_sync_lag_s || 0));
+      const heat = classifyCortexLagHeat(lag);
+      const eff = _resolveFleetEffectiveState(ctrl, "pod", podId);
+      const domEff = _resolveFleetEffectiveState(ctrl, "domain", domain);
+      const isKilled = eff.kill_switch || domEff.kill_switch;
+      const isPaused = eff.paused || domEff.paused;
+      const tf = Math.min(eff.throttle_factor, domEff.throttle_factor);
+      const mh = (pod.mirror_health && typeof pod.mirror_health === "object") ? pod.mirror_health : null;
+
+      const cardClasses = ["hsc-fleet-card", `is-heat-${heat}`];
+      if (isKilled) cardClasses.push("is-kill-switch");
+      else if (isPaused) cardClasses.push("is-paused");
+      const card = makePrivacyEl("article", cardClasses.join(" "));
+      card.setAttribute("data-pod-id", podId);
+
+      const top = makePrivacyEl("div", "hsc-item-top");
+      const titleGrp = makePrivacyEl("div", "hsc-item-meta");
+      titleGrp.appendChild(makePrivacyEl("strong", "", podId));
+      titleGrp.appendChild(makePrivacyEl("span", "pill pill-mono", domain));
+      top.appendChild(titleGrp);
+
+      let statusLabel = t("hsc.fleet.status_healthy");
+      let statusCls = "pill";
+      if (isKilled) {
+        statusLabel = t("hsc.fleet.status_kill_switch");
+        statusCls = "pill pill-danger";
+      } else if (isPaused) {
+        statusLabel = t("hsc.fleet.status_paused");
+        statusCls = "pill pill-warn";
+      } else if (tf < 1.0) {
+        statusLabel = t("hsc.fleet.status_throttled", { pct: Math.round(tf * 100) });
+        statusCls = "pill pill-warn";
+      } else if (String(pod.status || "").toLowerCase() !== "healthy") {
+        statusLabel = t("hsc.fleet.status_degraded");
+        statusCls = "pill pill-danger";
+      }
+      top.appendChild(makePrivacyEl("span", statusCls, statusLabel));
+      card.appendChild(top);
+
+      // Load bar
+      const loadLabel = makePrivacyEl("div", "hsc-strip-sub", t("hsc.fleet.agents_load", { active, max: maxHint }));
+      card.appendChild(loadLabel);
+      const bar = makePrivacyEl("div", "hsc-load-bar");
+      bar.setAttribute("role", "progressbar");
+      bar.setAttribute("aria-valuemin", "0");
+      bar.setAttribute("aria-valuemax", String(maxHint));
+      bar.setAttribute("aria-valuenow", String(active));
+      const fillHeat = loadPct >= 90 ? " is-heat-danger" : (loadPct >= 75 ? " is-heat-warn" : "");
+      const fill = makePrivacyEl("div", `hsc-load-fill${fillHeat}`);
+      fill.style.width = `${loadPct}%`;
+      bar.appendChild(fill);
+      card.appendChild(bar);
+
+      // Metrics row: heartbeat freshness, Cortex sync lag, mirror health pill
+      const meta = makePrivacyEl("div", "hsc-fleet-meta");
+      meta.appendChild(makePrivacyEl("span", `pill pill-mono hsc-heat-pill is-heat-${heat}`, t("hsc.fleet.lag_label", { seconds: lag.toFixed(1) })));
+      meta.appendChild(makePrivacyEl("span", "pill pill-mono", formatFleetHeartbeatAge(pod)));
+      if (mh) {
+        const refFmt = String(mh.ref_format || "files");
+        const isHealthy = Boolean(mh.healthy);
+        const mPill = makePrivacyEl(
+          "span",
+          isHealthy ? "pill pill-mono hsc-heat-pill is-heat-good" : "pill pill-danger",
+          isHealthy
+            ? t("hsc.fleet.mirror_healthy", { format: refFmt })
+            : t("hsc.fleet.mirror_degraded", { format: refFmt })
+        );
+        if (mh.upgrade_hint) mPill.title = String(mh.upgrade_hint);
+        meta.appendChild(mPill);
+      }
+      card.appendChild(meta);
+
+      if (canWrite) {
+        const pActs = makePrivacyEl("div", "hsc-fleet-actions");
+        const pDefs = [
+          eff.paused
+            ? { action: "resume", label: t("hsc.fleet.action_resume"), cls: "btn btn-sm btn-primary" }
+            : { action: "pause", label: t("hsc.fleet.action_pause"), cls: "btn btn-sm" },
+          { action: "throttle", label: t("hsc.fleet.action_throttle"), cls: "btn btn-sm" },
+          eff.kill_switch
+            ? { action: "kill_switch_clear", label: t("hsc.fleet.action_clear_kill"), cls: "btn btn-sm btn-primary" }
+            : { action: "kill_switch_trigger", label: t("hsc.fleet.action_kill"), cls: "btn btn-sm btn-danger" },
+        ];
+        pDefs.forEach((pd) => {
+          const b = makePrivacyEl("button", pd.cls, pd.label);
+          b.type = "button";
+          b.addEventListener("click", () => {
+            void _dispatchFleetControlAction(hostEl, { scope: "pod", targetId: podId, action: pd.action, label: pd.label });
+          });
+          pActs.appendChild(b);
+        });
+        card.appendChild(pActs);
+      }
+
+      grid.appendChild(card);
+    });
+    panel.appendChild(grid);
+    hostEl.appendChild(panel);
+  }
+
   if (typeof module !== "undefined" && module.exports) {
     module.exports = {
       HSC_HYPERSCALE_THRESHOLD,
@@ -37602,6 +37933,10 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       computeSemanticZoomGraph,
       renderHscOperatorTriageStrip,
       renderHscFrontierPanel,
+      renderHscFleetHeatmap,
+      classifyCortexLagHeat,
+      shouldRenderFleetHeatmap,
+      formatFleetHeartbeatAge,
       renderHscVirtualizedKanbanHierarchy,
       renderHscBoardDigestAndChannels,
       renderHscSemanticZoomGraphPanel,
