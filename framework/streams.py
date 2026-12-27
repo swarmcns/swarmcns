@@ -4405,7 +4405,7 @@ def _check_card_evidence(
                 reasons.append(msg)
             return
         try:
-            actual_raw = epic_mod.hash_evidence_target(resolved_path)
+            actual_raw = epic_mod.hash_evidence_target(resolved_path, repo_root=repo_root)
             norm_expected = epic_mod.normalize_evidence_digest(expected_raw)
             norm_actual = epic_mod.normalize_evidence_digest(actual_raw)
         except Exception as exc:  # noqa: BLE001
@@ -4464,6 +4464,8 @@ def _check_card_evidence(
                 if alias_found is not None:
                     found_path = alias_found
                     break
+        if found_path is None:
+            found_path = epic_mod.resolve_evidence_path(epic_obj, candidate, repo_root=repo_root)
         if found_path is None:
             if tracked_only and repo_root is not None:
                 repo_rel_cand = _repo_rel_evidence_candidate(epic_obj, repo_root, candidate)

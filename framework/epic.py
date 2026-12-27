@@ -641,12 +641,43 @@ def resolve_evidence_path(
     binding = _resolve_epic_store_binding(epic_obj, repo_root=repo_root)
     if binding is not None:
         eff_root = repo_root or epic_obj.repo_root
-        for logical_cand in (
+        logical_cands = (
             epic_obj.root / candidate,
             epic_obj.eos / candidate,
             epic_obj.eos / "evidence" / candidate,
             (eff_root / candidate) if eff_root is not None else epic_obj.resolve_stored(candidate),
-        ):
+        )
+        # Prefer the real POSIX file path on the bound mount so callers using `.is_file()`
+        # (Skeptic QA receipt parsing, stale-evidence checks) operate directly on the receipt.
+        try:
+            cs = _storage_spi()
+            reg = cs.StoreRegistry.for_repo(eff_root) if eff_root is not None else None
+            mount_id = binding[0] if isinstance(binding, tuple) and binding else None
+            mreg = reg.get_mount(mount_id) if (reg is not None and mount_id and reg.has_mount(mount_id)) else None
+            m_root = getattr(mreg, "root_path", None) if mreg is not None else None
+            if m_root is not None and eff_root is not None:
+                eff_res = eff_root.resolve()
+                m_res = Path(m_root).expanduser().resolve()
+                for logical_cand in logical_cands:
+                    try:
+                        rel = logical_cand.resolve().relative_to(eff_res)
+                    except ValueError:
+                        continue
+                    mc = m_res / rel
+                    if mc.is_symlink():
+                        continue
+                    try:
+                        mc_res = mc.resolve()
+                    except OSError:
+                        continue
+                    if not mc_res.is_relative_to(m_res):
+                        continue
+                    if mc.exists():
+                        return mc
+        except Exception:  # noqa: BLE001
+            pass
+        # Non-POSIX mount fallback (e.g. sqlite_local): return logical path readable via SPI
+        for logical_cand in logical_cands:
             try:
                 cs = _storage_spi()
                 res = _store_read_result(logical_cand, repo_root=eff_root)
@@ -721,7 +752,7 @@ def compute_card_evidence_hashes(
         if resolved is None:
             continue
         try:
-            out[cand] = hash_evidence_target(resolved)
+            out[cand] = hash_evidence_target(resolved, repo_root=eff_root)
         except OSError:
             continue
     return out
@@ -1268,7 +1299,8 @@ def run_card_verification(
         + f"\n\n--- STDOUT ---\n{stdout_txt.rstrip()}\n"
         + f"\n--- STDERR ---\n{stderr_txt.rstrip()}\n"
     )
-    ev_dir.mkdir(parents=True, exist_ok=True)
+    if _resolve_epic_store_binding(target_epic) is None:
+        ev_dir.mkdir(parents=True, exist_ok=True)
     _store_write_text(receipt_path, receipt_body, repo_root=target_epic.repo_root)
     receipt_sha = hash_evidence_target(receipt_path, repo_root=target_epic.repo_root)
     rel_receipt = target_epic.display(receipt_path)

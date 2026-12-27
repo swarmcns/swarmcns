@@ -749,7 +749,13 @@ def test_bound_mount_post_cutover_full_card_lifecycle_and_blind_review(tmp_path:
     _init_git_repo(repo)
     (repo / "cns").mkdir()
     (repo / "cns" / "cns_repo_config.yaml").write_text(
-        "repo_id: pod_lifecycle_repo\nprivacy:\n  repo_posture: public\n",
+        "repo_id: pod_lifecycle_repo\n"
+        "privacy:\n"
+        "  repo_posture: public\n"
+        "skeptic:\n"
+        "  auto_on_done: true\n"
+        "  require_fresh_evidence: true\n"
+        "  require_evidence_files: true\n",
         encoding="utf-8",
     )
     epic_mod.init_epic(repo / "specs" / "EPIC_001_TST", "EPIC_001_TST", title="Pod Lifecycle Test")
@@ -778,18 +784,34 @@ def test_bound_mount_post_cutover_full_card_lifecycle_and_blind_review(tmp_path:
     assert not errs
     assert set(cards_now.keys()) == {"S1-01", "S1-02"}
 
-    # 3. claim -> comment -> verify -> review-packet --blind -> release all succeed on S1-02 (only on pod-1!)
+    # 3. claim -> comment -> verify -> review-packet --blind -> release --skeptic-by verifier all succeed on pod-1!
     epic_mod.claim_card(ep_after, "S1-02", agent="worker-1", owns_paths=["src/mod.py"])
     comm = epic_mod.add_card_comment_epic(ep_after, "S1-02", author="worker-1", message="Verified comment on pod-1")
     assert comm["card_id"] == "S1-02"
     v_res = epic_mod.run_card_verification(ep_after, "S1-02", [sys.executable, "-c", "print('ok')"], agent="worker-1")
     assert v_res["exit_code"] == 0
+    # Zero empty evidence dir recreated on tombstoned default mount
+    assert not (repo / "specs" / "EPIC_001_TST" / "evidence").exists()
     pkt = cns_blind_review.build_blind_review_packet(ep_after, "S1-02", repo_root=repo)
     assert pkt["card_id"] == "S1-02"
     assert len(pkt.get("verification_receipts") or pkt.get("receipts") or []) >= 1
-    epic_mod.release_card(ep_after, "S1-02", agent="worker-1", status="done", note="Done on pod-1")
+    epic_mod.release_card(
+        ep_after,
+        "S1-02",
+        agent="worker-1",
+        status="done",
+        note="Done on pod-1",
+        skeptic_by="verifier",
+    )
     done_cards, _ = epic_mod.load_cards(ep_after)
     assert done_cards["S1-02"].status == "done"
+    assert done_cards["S1-02"].meta.get("evidence_hashes"), "evidence_hashes must be populated on bound mount"
+
+    # Stale evidence scan reports 0 stale cards on pod-1
+    import streams as streams_mod
+
+    stale_rep = streams_mod.scan_repo_stale_evidence(repo, epic_mod=epic_mod)
+    assert not stale_rep, f"Unexpected stale evidence on pod-1: {stale_rep}"
 
     # 4. Relocate with --archive-source onto pod-2 and verify S1-01 lifecycle works with 0 files on default
     rel = cns_storage_relocate.relocate_mount(
