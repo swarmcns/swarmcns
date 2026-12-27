@@ -1418,6 +1418,156 @@ def _read_scoped_board_events(
     return out
 
 
+def _events_archive_dir(bdir: Path) -> Path:
+    return _archive_dir(bdir) / "events"
+
+
+def _scoped_events_archive_logical_key(scope_id: str) -> str:
+    return f".cns-board/scopes/{_scope_dir_hash(scope_id)}/events-archive.jsonl"
+
+
+def _archive_events_chunk_unlocked(bdir: Path, overflow: list[dict[str, Any]]) -> None:
+    """Persist overflowed public card wake events into ``.cns-board/archive/events/events-YYYYMMDD.jsonl``."""
+    if not overflow:
+        return
+    ev_adir = _events_archive_dir(bdir)
+    if ev_adir.is_symlink():
+        raise BoardPolicyError(f"Refusing to write symlinked board event archive dir: {ev_adir}")
+    ev_adir.mkdir(parents=True, exist_ok=True)
+    today_tag = _utc_now().strftime("%Y%m%d")
+    by_day: dict[str, list[dict[str, Any]]] = {}
+    for ev in overflow:
+        ts_raw = str(ev.get("ts") or "")
+        m_day = re.match(r"^(\d{4})-(\d{2})-(\d{2})", ts_raw)
+        day_tag = f"{m_day.group(1)}{m_day.group(2)}{m_day.group(3)}" if m_day else today_tag
+        by_day.setdefault(day_tag, []).append(ev)
+    reg = _resolve_board_registry(bdir.parent)
+    eff_mount = "default"
+    try:
+        import cns_storage  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover
+        from . import cns_storage  # type: ignore[no-redef]
+    eff_mount = cns_storage.DEFAULT_MOUNT
+    provider = reg.get_provider(eff_mount)
+    caps = provider.capabilities()
+    writer_viewer = cns_storage.ViewerContext.create(
+        viewer_id="board-event-archive-writer",
+        visible=frozenset({cns_storage.SCOPE_LOCAL_PRIVATE}),
+    )
+    for day_tag, items in sorted(by_day.items()):
+        arc_path = ev_adir / f"events-{day_tag}.jsonl"
+        if arc_path.is_symlink():
+            raise BoardPolicyError(f"Refusing to write symlinked board event archive file: {arc_path}")
+        arc_ref = cns_storage.ObjRef(
+            backend=caps.backend_id,
+            mount=eff_mount,
+            logical_key=f"{bdir.name}/archive/events/events-{day_tag}.jsonl",
+        )
+        for _attempt in range(8):
+            try:
+                cur = provider.read(arc_ref, viewer=writer_viewer)
+            except cns_storage.ArtifactNotFoundError:
+                cur = None
+            if cur is None:
+                existing: list[dict[str, Any]] = []
+                expected_ver: Any = cns_storage.CREATE_IF_ABSENT
+            elif isinstance(cur, cns_storage.Readable):
+                existing = _parse_events_text(cur.as_text())
+                expected_ver = cur.version_token
+            else:
+                raise BoardPolicyError(f"Board event archive {arc_ref.uri} is not readable for writer")
+            seen_ids = {str(e.get("id") or "") for e in existing if e.get("id")}
+            fresh = [e for e in items if not e.get("id") or str(e.get("id")) not in seen_ids]
+            if not fresh:
+                break
+            merged = existing + fresh
+            body = "".join(json.dumps(e, ensure_ascii=False, separators=(",", ":")) + "\n" for e in merged)
+            try:
+                provider.write_cas(
+                    arc_ref,
+                    body,
+                    expected_version=expected_ver,
+                    scope_id=cns_storage.SCOPE_LOCAL_PRIVATE,
+                    mode=0o600,
+                )
+                break
+            except cns_storage.VersionConflictError:
+                continue
+
+
+def _save_events_unlocked(bdir: Path, events: list[dict[str, Any]]) -> None:
+    """Save public card wake events, archiving overflow beyond ``MAX_BOARD_EVENTS`` instead of truncating."""
+    ev_path = _events_path(bdir)
+    if ev_path.is_symlink():
+        raise BoardPolicyError(f"Refusing to write symlinked board events file: {ev_path}")
+    if len(events) > MAX_BOARD_EVENTS:
+        overflow = events[:-MAX_BOARD_EVENTS]
+        _archive_events_chunk_unlocked(bdir, overflow)
+        trimmed = events[-MAX_BOARD_EVENTS:]
+    else:
+        trimmed = events
+    body = "".join(json.dumps(e, ensure_ascii=False, separators=(",", ":")) + "\n" for e in trimmed)
+    atomic_write_text(ev_path, body, encoding="utf-8", mode=0o600)
+
+
+def _archive_scoped_events_overflow(
+    provider: Any,
+    caps: Any,
+    *,
+    eff_mount: str,
+    eff_scope: str,
+    overflow: list[dict[str, Any]],
+    writer_viewer: Any,
+) -> None:
+    """Archive overflowed scoped card wake events strictly inside the same ``scope_id``."""
+    if not overflow:
+        return
+    try:
+        import cns_storage  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover
+        from . import cns_storage  # type: ignore[no-redef]
+    arc_ref = cns_storage.ObjRef(
+        backend=caps.backend_id,
+        mount=eff_mount,
+        logical_key=_scoped_events_archive_logical_key(eff_scope),
+    )
+    for _attempt in range(8):
+        try:
+            arc_cur = provider.read(arc_ref, viewer=writer_viewer)
+        except cns_storage.ArtifactNotFoundError:
+            arc_cur = None
+        if arc_cur is None:
+            existing_arc: list[dict[str, Any]] = []
+            expected_arc_ver: Any = cns_storage.CREATE_IF_ABSENT
+        elif isinstance(arc_cur, cns_storage.Readable):
+            existing_arc = _parse_events_text(arc_cur.as_text())
+            expected_arc_ver = arc_cur.version_token
+        else:
+            raise cns_storage.ArtifactLockedError(
+                f"Scoped board event archive {arc_ref.uri} is not readable for writer",
+                ref=arc_ref,
+                scope_id=eff_scope,
+                reason="writer_clearance_mismatch",
+            )
+        seen_ids = {str(e.get("id") or "") for e in existing_arc if e.get("id")}
+        fresh = [e for e in overflow if not e.get("id") or str(e.get("id")) not in seen_ids]
+        if not fresh:
+            return
+        body = "".join(json.dumps(e, ensure_ascii=False, separators=(",", ":")) + "\n" for e in (existing_arc + fresh))
+        try:
+            provider.write_cas(
+                arc_ref,
+                body,
+                expected_version=expected_arc_ver,
+                scope_id=eff_scope,
+                mode=0o600,
+            )
+            return
+        except cns_storage.VersionConflictError:
+            continue
+    raise BoardPolicyError(f"Failed to archive scoped board events after CAS retries: {arc_ref.uri}")
+
+
 def emit_card_event(
     repo_root: Path | str,
     *,
@@ -1519,7 +1669,20 @@ def emit_card_event(
                 "private": True,
                 "scope_id": eff_scope,
             }
-            updated = (existing + [entry])[-MAX_BOARD_EVENTS:]
+            combined = existing + [entry]
+            if len(combined) > MAX_BOARD_EVENTS:
+                overflow = combined[:-MAX_BOARD_EVENTS]
+                _archive_scoped_events_overflow(
+                    provider,
+                    caps,
+                    eff_mount=eff_mount,
+                    eff_scope=eff_scope,
+                    overflow=overflow,
+                    writer_viewer=writer_viewer,
+                )
+                updated = combined[-MAX_BOARD_EVENTS:]
+            else:
+                updated = combined
             body = "".join(json.dumps(e, ensure_ascii=False, separators=(",", ":")) + "\n" for e in updated)
             try:
                 provider.write_cas(
@@ -1556,9 +1719,7 @@ def emit_card_event(
             "source": clean_source,
             "private": False,
         }
-        updated = (existing + [entry])[-MAX_BOARD_EVENTS:]
-        body = "".join(json.dumps(e, ensure_ascii=False, separators=(",", ":")) + "\n" for e in updated)
-        atomic_write_text(ev_path, body, encoding="utf-8", mode=0o600)
+        _save_events_unlocked(bdir, existing + [entry])
     return entry
 
 
@@ -1714,11 +1875,16 @@ def _save_archive_index_unlocked(
     archives: list[dict[str, Any]],
     *,
     archive_watermark_ts: str | None = None,
+    next_archive_seq: int | None = None,
 ) -> None:
     adir = _archive_dir(bdir)
     adir.mkdir(parents=True, exist_ok=True)
-    existing_wm = _load_archive_watermark_unlocked(bdir)
+    existing_raw = _load_archive_index_raw_unlocked(bdir)
+    existing_wm = str(existing_raw.get("archive_watermark_ts") or "").strip()
     eff_wm = _max_ts_str(existing_wm, archive_watermark_ts)
+    raw_seq = existing_raw.get("next_archive_seq")
+    existing_seq = int(raw_seq) if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq > 0 else 0
+    eff_seq = max(existing_seq, int(next_archive_seq)) if next_archive_seq is not None else existing_seq
     payload: dict[str, Any] = {
         "schema_version": 1,
         "updated_at": _utc_iso(),
@@ -1726,12 +1892,39 @@ def _save_archive_index_unlocked(
     }
     if eff_wm:
         payload["archive_watermark_ts"] = eff_wm
+    if eff_seq > 0:
+        payload["next_archive_seq"] = eff_seq
     atomic_write_json(
         _archive_index_path(bdir),
         payload,
         indent=2,
         ensure_ascii=False,
     )
+
+
+def _resolve_next_archive_seq_unlocked(
+    bdir: Path,
+    raw_index: dict[str, Any],
+    index: list[dict[str, Any]],
+) -> int:
+    """Return the next monotonic ``board-NNN`` sequence number without repeated ``rglob`` scans."""
+    max_in_index = 0
+    for rec in index:
+        m = _ARCHIVE_ID_RE.match(str(rec.get("id") or ""))
+        if m:
+            max_in_index = max(max_in_index, int(m.group(1)))
+    persisted = raw_index.get("next_archive_seq")
+    if isinstance(persisted, int) and not isinstance(persisted, bool) and persisted >= 1:
+        return max(persisted, max_in_index + 1)
+    # One-time legacy seed fallback when index.json lacks next_archive_seq.
+    max_num = max_in_index
+    adir = _archive_dir(bdir)
+    if adir.is_dir():
+        for p in adir.rglob("board-*.jsonl"):
+            m = _ARCHIVE_ID_RE.match(p.stem)
+            if m:
+                max_num = max(max_num, int(m.group(1)))
+    return max_num + 1
 
 
 def _safe_archive_bucket(raw: str | None) -> str:
@@ -1765,17 +1958,15 @@ def _write_archive_chunk_unlocked(
     """Persist ``chunk`` into ``.eos-board/archive/<epic_or_session>/board-NNN.jsonl`` and update top-level ``index.json``."""
     adir = _archive_dir(bdir)
     adir.mkdir(parents=True, exist_ok=True)
-    index = _load_archive_index_unlocked(bdir)
-    max_num = 0
-    for rec in index:
-        m = _ARCHIVE_ID_RE.match(str(rec.get("id") or ""))
-        if m:
-            max_num = max(max_num, int(m.group(1)))
-    for p in adir.rglob("board-*.jsonl"):
-        m = _ARCHIVE_ID_RE.match(p.stem)
-        if m:
-            max_num = max(max_num, int(m.group(1)))
-    next_id = f"board-{max_num + 1:03d}"
+    raw_index = _load_archive_index_raw_unlocked(bdir)
+    raw_archives = raw_index.get("archives") if isinstance(raw_index, dict) else None
+    index = (
+        [dict(item) for item in raw_archives if isinstance(item, dict) and item.get("id")]
+        if isinstance(raw_archives, list)
+        else []
+    )
+    next_seq = _resolve_next_archive_seq_unlocked(bdir, raw_index, index)
+    next_id = f"board-{next_seq:03d}"
     bucket = _infer_archive_bucket(chunk, explicit_epic=epic)
     bucket_dir = adir / bucket
     bucket_dir.mkdir(parents=True, exist_ok=True)
@@ -1808,21 +1999,178 @@ def _write_archive_chunk_unlocked(
     chunk_max_ts = ""
     for m in chunk:
         chunk_max_ts = _max_ts_str(chunk_max_ts, str(m.get("ts") or ""))
-    _save_archive_index_unlocked(bdir, index, archive_watermark_ts=chunk_max_ts or None)
+    _save_archive_index_unlocked(
+        bdir,
+        index,
+        archive_watermark_ts=chunk_max_ts or None,
+        next_archive_seq=next_seq + 1,
+    )
     return meta
+
+
+def _is_msg_acked_for_pin(
+    msg: dict[str, Any],
+    idx: int,
+    *,
+    cursors: dict[str, dict[str, str]] | None,
+    msg_idx_by_id: dict[str, int],
+    active_agents: set[str] | None = None,
+) -> bool:
+    if bool(msg.get("acked")) or bool(msg.get("resolved")):
+        return True
+    if not cursors:
+        return False
+
+    def _cur_covers(cur: dict[str, str]) -> bool:
+        c_id = cur.get("last_read_id")
+        c_ts = cur.get("last_read_ts")
+        c_idx = msg_idx_by_id.get(str(c_id)) if c_id else None
+        return _is_msg_before_cursor(msg, idx, cursor_ts=c_ts, cursor_id=c_id, cursor_idx=c_idx)
+
+    raw_to = str(msg.get("to") or "@all").strip()
+    norm_to = raw_to.lstrip("@").lower()
+    if norm_to.startswith("epic:"):
+        resolved = msg.get("resolved_recipients")
+        if not isinstance(resolved, list) or not resolved:
+            return False
+        lower_cursors = {str(k).strip().lower(): v for k, v in cursors.items()}
+        for recip in resolved:
+            r_tok = str(recip or "").strip().lstrip("@").lower()
+            if not r_tok:
+                continue
+            r_cur = lower_cursors.get(r_tok)
+            if r_cur is None or not _cur_covers(r_cur):
+                return False
+        return True
+    if norm_to in ("", "all", "*", "everyone", "team"):
+        sender_agent = str(msg.get("from_agent") or "").strip().lower()
+        sender_user = str(msg.get("from_user") or "").strip().lower()
+        lower_cursors = {str(k).strip().lower(): v for k, v in cursors.items()}
+        if active_agents:
+            required = {a for a in active_agents if a and a not in (sender_agent, sender_user)}
+            if required:
+                return all(
+                    (lower_cursors.get(a) is not None and _cur_covers(lower_cursors[a]))
+                    for a in required
+                )
+        for ckey, cur in lower_cursors.items():
+            if ckey and ckey not in (sender_agent, sender_user) and _cur_covers(cur):
+                return True
+        return False
+    lower_cursors = {str(k).strip().lower(): v for k, v in cursors.items()}
+    if norm_to == "owner":
+        return any(
+            (ck == "owner" or ck.startswith("human:")) and _cur_covers(cur)
+            for ck, cur in lower_cursors.items()
+        )
+    t_cur = lower_cursors.get(norm_to)
+    return t_cur is not None and _cur_covers(t_cur)
+
+
+def _is_pinned_critical_message(
+    msg: dict[str, Any],
+    idx: int,
+    *,
+    cursors: dict[str, dict[str, str]] | None,
+    msg_idx_by_id: dict[str, int],
+    active_agents: set[str] | None = None,
+) -> bool:
+    """Return True iff ``msg`` belongs to the non-evicting Pinned Critical Lane."""
+    if bool(msg.get("needs_human")):
+        if not (bool(msg.get("resolved")) or bool(msg.get("human_resolved")) or bool(msg.get("acked"))):
+            human_acked = False
+            if cursors:
+                for ckey, cur in cursors.items():
+                    if str(ckey).strip().lower().startswith("human:"):
+                        c_id = cur.get("last_read_id")
+                        c_ts = cur.get("last_read_ts")
+                        c_idx = msg_idx_by_id.get(str(c_id)) if c_id else None
+                        if _is_msg_before_cursor(msg, idx, cursor_ts=c_ts, cursor_id=c_id, cursor_idx=c_idx):
+                            human_acked = True
+                            break
+            if not human_acked:
+                return True
+    prio = str(msg.get("priority") or "").strip().lower()
+    kind = str(msg.get("kind") or "note").strip().lower()
+    stype = str(msg.get("sender_type") or "").strip().lower()
+    is_critical_class = (
+        prio == "critical"
+        or kind in ("directive", "escalation")
+        or stype in ("human_owner", "human_collaborator")
+    )
+    if not is_critical_class:
+        return False
+    return not _is_msg_acked_for_pin(
+        msg,
+        idx,
+        cursors=cursors,
+        msg_idx_by_id=msg_idx_by_id,
+        active_agents=active_agents,
+    )
+
+
+def _partition_messages_for_rollover(
+    messages: list[dict[str, Any]],
+    *,
+    bdir: Path | None = None,
+    cursors: dict[str, dict[str, str]] | None = None,
+) -> tuple[list[tuple[int, dict[str, Any]]], list[tuple[int, dict[str, Any]]]]:
+    """Partition ``messages`` into ``(pinned, ephemeral)`` preserving original indices."""
+    eff_cursors = cursors if cursors is not None else (_load_cursors_unlocked(bdir) if bdir is not None else None)
+    active_agents: set[str] | None = None
+    if bdir is not None and eff_cursors:
+        sessions = _load_presence_unlocked(bdir)
+        now = _utc_now()
+        live: set[str] = set()
+        for rec in sessions.values():
+            if not isinstance(rec, dict) or rec.get("status") not in ("active", "paused"):
+                continue
+            seen = _parse_iso(rec.get("last_seen"))
+            ttl = int(rec.get("ttl_seconds") or DEFAULT_PRESENCE_TTL_SECONDS)
+            if seen is not None and (now - seen).total_seconds() > max(60, ttl):
+                continue
+            ag = str(rec.get("agent") or "").strip().lower()
+            if ag:
+                live.add(ag)
+        active_agents = live or None
+    msg_idx_by_id = {
+        str(m["id"]): i
+        for i, m in enumerate(messages)
+        if isinstance(m, dict) and m.get("id")
+    }
+    pinned: list[tuple[int, dict[str, Any]]] = []
+    ephemeral: list[tuple[int, dict[str, Any]]] = []
+    for idx, msg in enumerate(messages):
+        if _is_pinned_critical_message(
+            msg,
+            idx,
+            cursors=eff_cursors,
+            msg_idx_by_id=msg_idx_by_id,
+            active_agents=active_agents,
+        ):
+            pinned.append((idx, msg))
+        else:
+            ephemeral.append((idx, msg))
+    return pinned, ephemeral
 
 
 def _save_messages_unlocked(bdir: Path, messages: list[dict[str, Any]]) -> None:
     if len(messages) > MAX_BOARD_MESSAGES:
-        overflow = messages[:-MAX_BOARD_MESSAGES]
-        if overflow:
-            _write_archive_chunk_unlocked(
-                bdir,
-                overflow,
-                reason=f"Auto-rollover (>{MAX_BOARD_MESSAGES} active messages)",
-                archived_by="auto-rollover",
-            )
-        trimmed = messages[-MAX_BOARD_MESSAGES:]
+        pinned, ephemeral = _partition_messages_for_rollover(messages, bdir=bdir)
+        if len(ephemeral) > MAX_BOARD_MESSAGES:
+            overflow = [m for _i, m in ephemeral[:-MAX_BOARD_MESSAGES]]
+            kept_eph = ephemeral[-MAX_BOARD_MESSAGES:]
+            if overflow:
+                _write_archive_chunk_unlocked(
+                    bdir,
+                    overflow,
+                    reason=f"Auto-rollover (>{MAX_BOARD_MESSAGES} ephemeral messages)",
+                    archived_by="auto-rollover",
+                )
+            kept_pairs = sorted(pinned + kept_eph, key=lambda pair: pair[0])
+            trimmed = [m for _i, m in kept_pairs]
+        else:
+            trimmed = messages
     else:
         trimmed = messages
     body = "".join(json.dumps(m, ensure_ascii=False, separators=(",", ":")) + "\n" for m in trimmed)
@@ -3111,7 +3459,7 @@ def _resolve_epic_recipients_unlocked(
         resolved = [coord_handles[0]]
         mode = "coordinator"
     elif len(coord_handles) > 1:
-        target_to = "@all"
+        target_to = f"epic:{norm_epic}"
         resolved = list(handles)
         mode = "multi_coordinator"
     elif len(handles) == 1:
@@ -3119,11 +3467,11 @@ def _resolve_epic_recipients_unlocked(
         resolved = [handles[0]]
         mode = "single_agent"
     elif len(handles) > 1:
-        target_to = "@all"
+        target_to = f"epic:{norm_epic}"
         resolved = list(handles)
         mode = "multi_agent"
     else:
-        target_to = "@all"
+        target_to = f"epic:{norm_epic}"
         resolved = []
         mode = "offline"
 
@@ -3538,10 +3886,10 @@ def post_message(
                         f"No live session is active on epic {clean_to_epic} in .eos-board/presence.json. "
                         f"Recommended offline options: queue a directive via "
                         f"`epic.py inbox add --epic specs/{clean_to_epic} --kind directive --message \"...\"`, "
-                        f"start a fresh-session prompt for {clean_to_epic}, or pass `--allow-offline` to queue on the board with to=@all."
+                        f"start a fresh-session prompt for {clean_to_epic}, or pass `--allow-offline` to queue on the board with to=epic:{clean_to_epic}."
                     )
-                clean_to = "@all"
-                resolved_recipients = []
+                clean_to = str(resolution["to"])
+                resolved_recipients = list(resolution["resolved_recipients"])
                 offline_fallback = True
             else:
                 clean_to = str(resolution["to"])
@@ -3897,7 +4245,7 @@ def post_intake_notice(
                 resolved_recipients = list(resolution["resolved_recipients"])
                 offline_fallback = False
             else:
-                clean_to = "@all"
+                clean_to = str(resolution["to"])
                 resolved_recipients = []
                 offline_fallback = True
 
@@ -4001,17 +4349,79 @@ def post_intake_notice(
         return out
 
 
+def _resolve_agent_epics_unlocked(
+    bdir: Path,
+    agent: str | None,
+    *,
+    alias_tokens: set[str] | None = None,
+) -> set[str]:
+    """Return normalized casefolded epic tokens for ``agent`` from ``presence.json``."""
+    if not agent:
+        return set()
+    agent_tokens = {agent.strip().lstrip("@").lower()}
+    if alias_tokens:
+        agent_tokens |= {str(t).strip().lstrip("@").lower() for t in alias_tokens if str(t).strip()}
+    epics: set[str] = set()
+    sessions = _load_presence_unlocked(bdir)
+    for rec in sessions.values():
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("status") not in ("active", "paused"):
+            continue
+        rec_agent = str(rec.get("agent") or "").strip().lstrip("@").lower()
+        if rec_agent not in agent_tokens:
+            continue
+        rec_epic = _normalize_epic_token(rec.get("epic"))
+        if rec_epic:
+            epics.add(rec_epic.casefold())
+    return epics
+
+
+def _messages_have_epic_target(messages: Sequence[dict[str, Any]]) -> bool:
+    for m in messages:
+        t = str(m.get("to") or "").strip().lstrip("@").lower()
+        if t.startswith("epic:"):
+            return True
+    return False
+
+
 def _message_targets_agent(
     msg: dict[str, Any],
     agent: str | None,
     *,
     alias_tokens: set[str] | None = None,
+    agent_epic: str | None = None,
+    agent_epics: set[str] | None = None,
 ) -> bool:
     if not agent:
         return True
     target = str(msg.get("to") or "@all").strip().lstrip("@").lower()
     if target in ("all", "*"):
         return True
+    if target.startswith("epic:"):
+        target_epic_norm = _normalize_epic_token(target[5:])
+        target_epic_cf = target_epic_norm.casefold()
+        agent_norm = agent.strip().lstrip("@").lower()
+        agent_tokens = {agent_norm} | ({t.lower() for t in alias_tokens} if alias_tokens else set())
+        resolved = msg.get("resolved_recipients")
+        if isinstance(resolved, list) and resolved:
+            resolved_tokens = {str(r or "").strip().lstrip("@").lower() for r in resolved if str(r or "").strip()}
+            if agent_tokens & resolved_tokens:
+                return True
+        if target_epic_cf:
+            known_epics: set[str] = set()
+            if agent_epic:
+                ne = _normalize_epic_token(agent_epic)
+                if ne:
+                    known_epics.add(ne.casefold())
+            if agent_epics:
+                for ep in agent_epics:
+                    ne = _normalize_epic_token(ep)
+                    if ne:
+                        known_epics.add(ne.casefold())
+            if target_epic_cf in known_epics:
+                return True
+        return False
     if alias_tokens and target in alias_tokens:
         return True
     return target == agent.strip().lstrip("@").lower()
@@ -4171,10 +4581,18 @@ def read_messages(
             if cursor_id:
                 cursor_idx = next((i for i, m in enumerate(messages) if m.get("id") == cursor_id), None)
 
+    agent_epics: set[str] = set()
+    if for_agent and _messages_have_epic_target(messages):
+        agent_epics = _resolve_agent_epics_unlocked(bdir, for_agent, alias_tokens=alias_tokens)
     _, team_cfg, eff_local, protected_paths = _resolve_read_security_ctx(root, local_handle=local_handle)
     out: list[dict[str, Any]] = []
     for idx, msg in enumerate(messages):
-        if for_agent and not _message_targets_agent(msg, for_agent, alias_tokens=alias_tokens):
+        if for_agent and not _message_targets_agent(
+            msg,
+            for_agent,
+            alias_tokens=alias_tokens,
+            agent_epics=agent_epics,
+        ):
             continue
         if for_agent and unread_only and _is_own_message(
             msg, for_agent=for_agent, resolved_uid=resolved_uid, alias_tokens=alias_tokens
@@ -4232,8 +4650,17 @@ def _resolve_archive_file_unlocked(bdir: Path, archive_id: str) -> Path:
 
 def _load_archive_messages_unlocked(bdir: Path, archive_id: str) -> list[dict[str, Any]]:
     path = _resolve_archive_file_unlocked(bdir, archive_id)
+    try:
+        import cns_storage  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover
+        from . import cns_storage  # type: ignore[no-redef]
+    provider = _resolve_board_registry(bdir.parent).get_provider(cns_storage.DEFAULT_MOUNT)
+    raw_bytes, _truncated = provider.read_local_path_bounded(
+        path,
+        viewer=cns_storage.ViewerContext.local_cli(),
+    )
     out: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in raw_bytes.decode("utf-8", errors="replace").splitlines():
         s = line.strip()
         if not s:
             continue
@@ -4290,10 +4717,18 @@ def read_messages_with_meta(
             if cursor_id:
                 cursor_idx = next((i for i, m in enumerate(all_source) if m.get("id") == cursor_id), None)
 
+    agent_epics: set[str] = set()
+    if for_agent and _messages_have_epic_target(all_source):
+        agent_epics = _resolve_agent_epics_unlocked(bdir, for_agent, alias_tokens=alias_tokens)
     _, team_cfg, eff_local, protected_paths = _resolve_read_security_ctx(root, local_handle=local_handle)
     matched: list[dict[str, Any]] = []
     for idx, msg in enumerate(all_source):
-        if for_agent and not _message_targets_agent(msg, for_agent, alias_tokens=alias_tokens):
+        if for_agent and not _message_targets_agent(
+            msg,
+            for_agent,
+            alias_tokens=alias_tokens,
+            agent_epics=agent_epics,
+        ):
             continue
         if for_agent and unread_only and _is_own_message(
             msg, for_agent=for_agent, resolved_uid=resolved_uid, alias_tokens=alias_tokens
@@ -4348,29 +4783,91 @@ def list_archives(repo_root: Path | str) -> list[dict[str, Any]]:
     return entries
 
 
+def _read_archive_page_reverse(
+    path: Path,
+    *,
+    limit: int,
+    offset: int,
+    record_filter: Callable[[dict[str, Any]], bool] | None = None,
+    chunk_size: int = 65536,
+) -> tuple[list[dict[str, Any]], int]:
+    """Stream a JSONL archive backward from EOF in ``O(limit)`` memory.
+
+    Calls ``record_filter`` at most once per valid record and returns
+    ``(page_chronological, total_matching)`` matching ``all_msgs[start:end]``.
+    """
+    lim = max(1, int(limit))
+    off = max(0, int(offset))
+    stop_collect = off + lim
+    match_count = 0
+    page_rev: list[dict[str, Any]] = []
+
+    def _consume_line(raw_line: bytes) -> None:
+        nonlocal match_count
+        s = raw_line.decode("utf-8", errors="replace").strip()
+        if not s:
+            return
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(obj, dict) or not obj.get("id"):
+            return
+        if record_filter is not None and not record_filter(obj):
+            return
+        if off <= match_count < stop_collect:
+            page_rev.append(obj)
+        match_count += 1
+
+    with path.open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        pos = fh.tell()
+        remainder = b""
+        while pos > 0:
+            read_len = min(chunk_size, pos)
+            pos -= read_len
+            fh.seek(pos, os.SEEK_SET)
+            buf = fh.read(read_len) + remainder
+            lines = buf.split(b"\n")
+            remainder = lines[0]
+            for raw_line in reversed(lines[1:]):
+                _consume_line(raw_line)
+        if remainder:
+            _consume_line(remainder)
+
+    page_rev.reverse()
+    return page_rev, match_count
+
+
 def read_archive(
     repo_root: Path | str,
     archive_id: str,
     *,
     limit: int = 100,
     offset: int = 0,
+    record_filter: Callable[[dict[str, Any]], bool] | None = None,
 ) -> dict[str, Any]:
-    """Read paginated messages from an archived board session."""
+    """Read paginated messages from an archived board session with optional streaming ``record_filter``."""
     root = resolve_primary_repo_root(repo_root)
     bdir = board_dir(root)
-    all_msgs = _load_archive_messages_unlocked(bdir, archive_id)
-    index = _load_archive_index_unlocked(bdir)
-    meta = next((r for r in index if r.get("id") == archive_id), {"id": archive_id, "count": len(all_msgs)})
+    path = _resolve_archive_file_unlocked(bdir, archive_id)
     lim = max(1, int(limit))
     off = max(0, int(offset))
-    end = max(0, len(all_msgs) - off)
-    start = max(0, end - lim)
+    page, total = _read_archive_page_reverse(
+        path,
+        limit=lim,
+        offset=off,
+        record_filter=record_filter,
+    )
+    index = _load_archive_index_unlocked(bdir)
+    meta = next((r for r in index if r.get("id") == archive_id), {"id": archive_id, "count": total})
     return {
         "archive": meta,
-        "total": len(all_msgs),
+        "total": total,
         "offset": off,
         "limit": lim,
-        "messages": all_msgs[start:end],
+        "has_more": total > (off + lim),
+        "messages": page,
     }
 
 
@@ -4468,6 +4965,14 @@ def _has_unread_escalations(
                 allowed_targets = {to_raw}
                 if to_raw == "owner" and leader_handle:
                     allowed_targets.add(leader_handle.strip().lower())
+                elif to_raw.startswith("epic:"):
+                    resolved = msg.get("resolved_recipients")
+                    if isinstance(resolved, list):
+                        allowed_targets.update(
+                            str(r).strip().lstrip("@").lower()
+                            for r in resolved
+                            if str(r or "").strip()
+                        )
                 if ck not in allowed_targets:
                     continue
             else:
@@ -6851,20 +7356,53 @@ def _unacked_priority_directives_unlocked(
     cursors = _load_cursors_unlocked(bdir)
     _, team_cfg, eff_local, protected_paths = _resolve_read_security_ctx(root, local_handle=local_handle)
 
+    msg_idx_by_id: dict[str, int] = {
+        str(item["id"]): i
+        for i, item in enumerate(raw_msgs)
+        if item.get("id")
+    }
+
     def _cursor_covers(cur: dict[str, str], msg: dict[str, Any], idx: int) -> bool:
         c_id = cur.get("last_read_id")
         c_ts = cur.get("last_read_ts")
-        c_idx = next((i for i, item in enumerate(raw_msgs) if item.get("id") == c_id), None) if c_id else None
+        c_idx = msg_idx_by_id.get(str(c_id)) if c_id else None
         return _is_msg_before_cursor(msg, idx, cursor_ts=c_ts, cursor_id=c_id, cursor_idx=c_idx)
 
     latest_cur: dict[str, str] | None = None
+    all_active_unacked = False
+    min_active_idx: int | None = None
+    min_active_ts_id: tuple[str, str] | None = None
     if not active and cursors:
         def _cur_rank(cur: dict[str, str]) -> tuple[int, str, str]:
             cid = str(cur.get("last_read_id") or "")
-            cidx = next((i for i, item in enumerate(raw_msgs) if item.get("id") == cid), -1) if cid else -1
+            cidx = msg_idx_by_id.get(cid, -1) if cid else -1
             return (cidx, str(cur.get("last_read_ts") or ""), cid)
 
         latest_cur = max(cursors.values(), key=_cur_rank)
+    elif active and cursors:
+        for sess in active:
+            cand_keys = (
+                str(sess.get("uid") or "").strip(),
+                str(sess.get("agent") or "").strip(),
+                str(sess.get("user") or "").strip(),
+            )
+            sess_cur = next((cursors[k] for k in cand_keys if k and k in cursors), None)
+            if sess_cur is None:
+                all_active_unacked = True
+                break
+            c_id = sess_cur.get("last_read_id")
+            c_ts = str(sess_cur.get("last_read_ts") or "")
+            c_idx = msg_idx_by_id.get(str(c_id)) if c_id else None
+            if c_idx is not None:
+                if min_active_idx is None or c_idx < min_active_idx:
+                    min_active_idx = c_idx
+            elif not c_ts:
+                all_active_unacked = True
+                break
+            else:
+                pair = (c_ts, str(c_id or ""))
+                if min_active_ts_id is None or pair < min_active_ts_id:
+                    min_active_ts_id = pair
 
     out: list[dict[str, Any]] = []
     for idx, msg in enumerate(raw_msgs):
@@ -6874,16 +7412,17 @@ def _unacked_priority_directives_unlocked(
         if not cursors:
             is_unacked = True
         elif active:
-            for sess in active:
-                cand_keys = [
-                    str(sess.get("uid") or "").strip(),
-                    str(sess.get("agent") or "").strip(),
-                    str(sess.get("user") or "").strip(),
-                ]
-                sess_cur = next((cursors[k] for k in cand_keys if k and k in cursors), None)
-                if sess_cur is None or not _cursor_covers(sess_cur, msg, idx):
+            if all_active_unacked:
+                is_unacked = True
+            else:
+                if min_active_idx is not None and idx > min_active_idx:
                     is_unacked = True
-                    break
+                elif min_active_ts_id is not None:
+                    ts = str(msg.get("ts") or "")
+                    mid = str(msg.get("id") or "")
+                    c_ts, c_id = min_active_ts_id
+                    if not (ts < c_ts or (ts == c_ts and bool(c_id) and mid <= c_id)):
+                        is_unacked = True
         elif latest_cur is not None:
             is_unacked = not _cursor_covers(latest_cur, msg, idx)
 
@@ -7249,13 +7788,20 @@ def _wake_message_matches(
     resolved_uid: str | None,
     alias_tokens: set[str],
     epic_id: str | None = None,
+    agent_epics: set[str] | None = None,
 ) -> bool:
     if _is_own_message(msg, for_agent=clean_agent, resolved_uid=resolved_uid, alias_tokens=alias_tokens):
         return False
     fa = str(msg.get("from_agent") or "").strip().lstrip("@").lower()
     if fa and fa == clean_agent.lstrip("@").lower():
         return False
-    if _message_targets_agent(msg, clean_agent, alias_tokens=alias_tokens):
+    if _message_targets_agent(
+        msg,
+        clean_agent,
+        alias_tokens=alias_tokens,
+        agent_epic=epic_id,
+        agent_epics=agent_epics,
+    ):
         return True
     raw_to = str(msg.get("to") or "@all").strip()
     norm_to = raw_to.lstrip("@").lower()
@@ -7288,6 +7834,9 @@ def _find_unread_for_wake(
     epic_id: str | None = None,
 ) -> list[dict[str, Any]]:
     cursor_key, resolved_uid, alias_tokens = _resolve_cursor_identity(bdir, root, agent=clean_agent)
+    agent_epics: set[str] = set()
+    if _messages_have_epic_target(msgs):
+        agent_epics = _resolve_agent_epics_unlocked(bdir, clean_agent, alias_tokens=alias_tokens)
     cur = cursors.get(cursor_key) or cursors.get(clean_agent) or {}
     cursor_ts = cur.get("last_read_ts")
     cursor_id = cur.get("last_read_id")
@@ -7309,6 +7858,7 @@ def _find_unread_for_wake(
             resolved_uid=resolved_uid,
             alias_tokens=alias_tokens,
             epic_id=epic_id,
+            agent_epics=agent_epics,
         ):
             continue
         unread.append(
@@ -7486,6 +8036,30 @@ def detect_active_git_op(worktree_path: Path | str | None) -> str | None:
     return None
 
 
+def _scoped_events_stat_sig(bdir: Path) -> tuple[Any, ...]:
+    """Stat-only signature of ``.cns-board/scopes/*/events.jsonl`` (zero file reads)."""
+    scopes_dir = bdir / "scopes"
+    try:
+        if os.path.islink(scopes_dir):
+            return ()
+        root_st = os.stat(scopes_dir)
+    except OSError:
+        return ()
+    entries: list[tuple[str, int, int, int]] = []
+    try:
+        with os.scandir(scopes_dir) as it:
+            for de in it:
+                if de.is_symlink() or not de.is_dir(follow_symlinks=False):
+                    continue
+                ev_sig = _file_stat_sig(Path(de.path) / "events.jsonl")
+                if ev_sig is not None:
+                    entries.append((de.name, ev_sig[0], ev_sig[1], ev_sig[2]))
+    except OSError:
+        pass
+    entries.sort()
+    return (root_st.st_mtime_ns, root_st.st_ino, tuple(entries))
+
+
 def _watch_board_wake_on_message(
     root: Path,
     bdir: Path,
@@ -7544,6 +8118,10 @@ def _watch_board_wake_on_message(
     last_msgs_sig = _file_stat_sig(msgs_path)
     last_cursors_sig = _file_stat_sig(cursors_path)
     last_events_sig = _file_stat_sig(events_path) if wake_on_release else None
+    last_presence_sig = _file_stat_sig(presence_path) if wake_on_release else None
+    last_scoped_events_sig = (
+        _scoped_events_stat_sig(bdir) if (poll_scoped_events and registry is None) else None
+    )
     ctrl = _load_control_readonly(ctrl_path)
     messages = _filter_msgs_for_viewer(_read_messages_readonly(msgs_path))
     cursors = _load_cursors_unlocked(bdir)
@@ -7695,12 +8273,24 @@ def _watch_board_wake_on_message(
         cur_msgs_sig = _file_stat_sig(msgs_path)
         cur_cursors_sig = _file_stat_sig(cursors_path)
         cur_events_sig = _file_stat_sig(events_path) if wake_on_release else None
+        cur_presence_sig = _file_stat_sig(presence_path) if wake_on_release else None
+        cur_scoped_events_sig = (
+            _scoped_events_stat_sig(bdir) if (poll_scoped_events and registry is None) else None
+        )
         board_changed = not (
             cur_ctrl_sig == last_ctrl_sig
             and cur_msgs_sig == last_msgs_sig
             and cur_cursors_sig == last_cursors_sig
-            and (not wake_on_release or cur_events_sig == last_events_sig)
+            and (
+                not wake_on_release
+                or (
+                    cur_events_sig == last_events_sig
+                    and cur_presence_sig == last_presence_sig
+                    and cur_scoped_events_sig == last_scoped_events_sig
+                )
+            )
         )
+        events_reloaded_this_tick = False
         if board_changed:
             msgs_or_cursors_changed = False
             if cur_ctrl_sig != last_ctrl_sig:
@@ -7726,10 +8316,16 @@ def _watch_board_wake_on_message(
                 )
                 if unread:
                     return _wake_payload(unread, ctrl)
-            if wake_on_release and cur_events_sig != last_events_sig:
+            if wake_on_release and (
+                cur_events_sig != last_events_sig or cur_scoped_events_sig != last_scoped_events_sig
+            ):
                 events = _load_visible_events()
-                presence = _load_presence_unlocked(bdir)
+                events_reloaded_this_tick = True
                 last_events_sig = cur_events_sig
+                last_scoped_events_sig = cur_scoped_events_sig
+            if wake_on_release and cur_presence_sig != last_presence_sig:
+                presence = _load_presence_unlocked(bdir)
+                last_presence_sig = cur_presence_sig
             is_paused = bool(ctrl.get("paused"))
             if not was_paused and is_paused:
                 cur_epoch = int(ctrl.get("pause_epoch") or 0)
@@ -7752,9 +8348,8 @@ def _watch_board_wake_on_message(
             was_paused = is_paused
 
         if wake_on_release:
-            if poll_scoped_events:
+            if poll_scoped_events and registry is not None and not events_reloaded_this_tick:
                 events = _load_visible_events()
-                presence = _load_presence_unlocked(bdir)
             active_git_op = None if ignore_git_op else detect_active_git_op(eff_wt)
             if active_git_op is None:
                 ready_rel = _check_release_ready()
@@ -9328,20 +9923,39 @@ def _merge_messages(
         by_id[mid] = san
 
     ordered = sorted(by_id.values(), key=lambda m: (str(m.get("ts") or ""), str(m.get("id") or "")))
-    # Cap active messages per peer handle (keeping newest MAX_MESSAGES_PER_PEER per handle)
+    pinned, ephemeral = _partition_messages_for_rollover(ordered, bdir=bdir)
+
+    # Cap ephemeral messages per peer handle (newest MAX_MESSAGES_PER_PEER kept); archive overflow when bdir is set.
     per_peer_counts: dict[str, int] = {}
-    kept_rev: list[dict[str, Any]] = []
-    for m in reversed(ordered):
+    kept_eph_rev: list[tuple[int, dict[str, Any]]] = []
+    overflow_pairs: list[tuple[int, dict[str, Any]]] = []
+    for idx_m, m in reversed(ephemeral):
         handle = str(m.get("from_agent") or m.get("from_user") or "").strip().lower() or "_unknown"
         count = per_peer_counts.get(handle, 0)
         if count >= MAX_MESSAGES_PER_PEER:
+            overflow_pairs.append((idx_m, m))
             continue
         per_peer_counts[handle] = count + 1
-        kept_rev.append(m)
-    kept_rev.reverse()
+        kept_eph_rev.append((idx_m, m))
+    kept_eph_rev.reverse()
+
+    if len(kept_eph_rev) > MAX_BOARD_MESSAGES:
+        overflow_pairs.extend(kept_eph_rev[:-MAX_BOARD_MESSAGES])
+        kept_eph_rev = kept_eph_rev[-MAX_BOARD_MESSAGES:]
+
     if older_than_watermark and bdir is not None:
         _archive_older_remote_messages_unlocked(bdir, older_than_watermark)
-    return kept_rev[-MAX_BOARD_MESSAGES:]
+    if overflow_pairs and bdir is not None:
+        overflow_pairs.sort(key=lambda pair: pair[0])
+        _write_archive_chunk_unlocked(
+            bdir,
+            [m for _i, m in overflow_pairs],
+            reason=f"Merge rollover (>{MAX_BOARD_MESSAGES} ephemeral messages or >{MAX_MESSAGES_PER_PEER}/peer)",
+            archived_by="sync-merge",
+        )
+
+    kept_pairs = sorted(pinned + kept_eph_rev, key=lambda pair: pair[0])
+    return [m for _i, m in kept_pairs]
 
 
 def _reservation_tiebreak_rank(rec: dict[str, Any], ref_now: datetime) -> tuple[str, str]:

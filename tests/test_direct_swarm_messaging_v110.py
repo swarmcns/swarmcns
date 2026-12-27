@@ -175,7 +175,7 @@ def test_to_epic_multi_non_coordinator_agents_targets_all_with_epic(tmp_path: Pa
         kind="directive",
         message="Sync before checkpoint",
     )
-    assert entry["to"] == "@all"
+    assert entry["to"] == "epic:EPIC_001_MSG"
     assert entry["epic"] == "EPIC_001_MSG"
     assert set(entry["resolved_recipients"]) == {"claude-1", "codex-1"}
     assert "other-epic-agent" not in entry["resolved_recipients"]
@@ -260,7 +260,7 @@ def test_to_epic_ignores_released_offline_expired_and_fails_closed_unless_allow_
     assert "inbox add" in captured.err
     assert "--allow-offline" in captured.err
 
-    # --allow-offline succeeds intentionally with to=@all and offline_fallback=True
+    # --allow-offline succeeds intentionally with to=epic:<EPIC_ID> and offline_fallback=True
     rc_ok = epic_mod.main(
         [
             "board",
@@ -281,7 +281,7 @@ def test_to_epic_ignores_released_offline_expired_and_fails_closed_unless_allow_
     )
     assert rc_ok == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["to"] == "@all"
+    assert payload["to"] == "epic:EPIC_001_MSG"
     assert payload["epic"] == "EPIC_001_MSG"
     assert payload["resolved_recipients"] == []
     assert payload["offline_fallback"] is True
