@@ -145,6 +145,7 @@ _BASE_OPTIONAL_KEYS = (
     "stream", "moved_to", "promoted_from", "created_by", "agent", "completed_by", "skeptic_by", "reviewer_model",
     "skeptic_override_by", "skeptic_override_actor_kind", "skeptic_override_reason", "skeptic_override_at",
     "writer_model", "writer_model_family", "writer_tool", "auditor_model", "auditor_model_family", "auditor_tool", "cross_model_attestation",
+    "blind_review", "blind_packet_sha256",
     "worktree", "branch", "owns_paths", "started",
     "claimed_at", "claimed_session_id", "claim_epoch", "rewound_at_epoch", "reclaim_liveness", "owner_pid",
     "authoritative_mount", "claim_intent_backend", "claim_intent_mount", "claim_intent_token",
@@ -173,6 +174,7 @@ NULLABLE_STR_KEYS = (
     "review_status", "reviewed_by", "reviewed_at",
     "skeptic_override_by", "skeptic_override_actor_kind", "skeptic_override_reason", "skeptic_override_at",
     "writer_model", "writer_model_family", "writer_tool", "auditor_model", "auditor_model_family", "auditor_tool", "cross_model_attestation",
+    "blind_packet_sha256",
     "worktree", "branch",
     "claimed_at", "claimed_session_id", "session_tool", "session_id", "chat_title",
     "authoritative_mount", "claim_intent_backend", "claim_intent_mount", "claim_intent_token",
@@ -198,6 +200,7 @@ _BASE_FRONT_MATTER_ORDER = (
     "moved_to", "promoted_from", "owner", "agent", "completed_by", "skeptic_by", "reviewer_model",
     "skeptic_override_by", "skeptic_override_actor_kind", "skeptic_override_reason", "skeptic_override_at",
     "writer_model", "writer_model_family", "writer_tool", "auditor_model", "auditor_model_family", "auditor_tool", "cross_model_attestation",
+    "blind_review", "blind_packet_sha256",
     "session_tool", "session_id", "claimed_session_id", "chat_title", "worktree", "branch", "owns_paths",
     "started", "claimed_at", "claim_epoch", "rewound_at_epoch", "reclaim_liveness", "owner_pid", "awaiting", "awaiting_kind", "question",
     "requires_capabilities", "human_wait_paused", "human_wait_started_at", "human_wait_resumed_at",
@@ -5004,7 +5007,7 @@ def validate_card_schema(card: Card, *, repo_root: Path | None = None) -> list[s
             )
     if "hold" in meta and meta["hold"] is not None and not isinstance(meta["hold"], bool):
         errs.append(f"{name}: 'hold' must be true, false, or null")
-    for bkey in ("quarantine", "auto_dispatch", "human_promoted", "human_wait_paused", "archived", "trashed", "fast_filed"):
+    for bkey in ("quarantine", "auto_dispatch", "human_promoted", "human_wait_paused", "archived", "trashed", "fast_filed", "blind_review"):
         if bkey in meta and meta[bkey] is not None and not isinstance(meta[bkey], bool):
             errs.append(f"{name}: '{bkey}' must be true, false, or null")
     if isinstance(meta.get("source_repo"), str) and meta["source_repo"].strip():
@@ -7174,6 +7177,8 @@ def _set_status_unlocked(epic: Epic, card_id: str, status: str, note: str, moved
                          skeptic_override_at: str | None = None,
                          reclaim_liveness: dict[str, Any] | None = None,
                          claim_intent_meta: Mapping[str, Any] | None = None,
+                         blind_review: bool = False,
+                         blind_packet_sha256: str | None = None,
                          viewer: Any = None) -> Path:
     """Internal implementation of ``set_status`` — caller MUST hold ``epic_lock(epic)``."""
     if status not in STATUSES:
@@ -7368,6 +7373,10 @@ def _set_status_unlocked(epic: Epic, card_id: str, status: str, note: str, moved
             updates["skeptic_override_reason"] = str(skeptic_override_reason).strip()
         if skeptic_override_at and str(skeptic_override_at).strip():
             updates["skeptic_override_at"] = str(skeptic_override_at).strip()
+        if blind_review:
+            updates["blind_review"] = True
+        if blind_packet_sha256 and str(blind_packet_sha256).strip():
+            updates["blind_packet_sha256"] = str(blind_packet_sha256).strip()
     elif old == "done" and status in ("todo", "in_progress", "blocked", "dropped"):
         if card.meta.get("evidence_hashes") is not None:
             updates["evidence_hashes"] = None
@@ -7383,6 +7392,10 @@ def _set_status_unlocked(epic: Epic, card_id: str, status: str, note: str, moved
             updates["auditor_model_family"] = None
         if card.meta.get("auditor_tool") is not None:
             updates["auditor_tool"] = None
+        if card.meta.get("blind_review") is not None:
+            updates["blind_review"] = None
+        if card.meta.get("blind_packet_sha256") is not None:
+            updates["blind_packet_sha256"] = None
         if card.meta.get("skeptic_override_by") is not None:
             updates["skeptic_override_by"] = None
         if card.meta.get("skeptic_override_actor_kind") is not None:
@@ -11258,6 +11271,7 @@ def release_card(
     override_reason: str | None = None,
     override_by: str | None = None,
     actor_kind: str | None = None,
+    blind_review: bool = False,
 ) -> Path:
     """Atomically release a claimed card (clearing ``agent`` and updating status under ``epic_lock``).
 
@@ -11471,6 +11485,25 @@ def release_card(
                             f"{eff_note.strip()} [SKEPTIC OVERRIDE by {ov['skeptic_override_by']} "
                             f"({ov['skeptic_override_actor_kind']}): {ov['skeptic_override_reason']}]"
                         )
+                    eff_blind_review = bool(blind_review)
+                    blind_pkt_sha: str | None = None
+                    if not eff_blind_review and isinstance(repo_cfg, Mapping):
+                        _rev_cfg = repo_cfg.get("review")
+                        if isinstance(_rev_cfg, Mapping) and _rev_cfg.get("blind_mode") is True:
+                            eff_blind_review = True
+                    if eff_blind_review:
+                        import cns_blind_review as _cns_br  # noqa: PLC0415
+
+                        _blind_pkt = _cns_br.build_blind_review_packet(
+                            target_epic,
+                            card_id,
+                            card=card,
+                            repo_root=board_root,
+                            viewer=_storage_spi().ViewerContext.local_cli(),
+                            output_path=None,
+                            epic_mod=sys.modules[__name__],
+                        )
+                        blind_pkt_sha = str(_blind_pkt.get("packet_sha256") or "").strip() or None
                     updated_path = _set_status_unlocked(
                         target_epic,
                         card_id,
@@ -11489,6 +11522,8 @@ def release_card(
                         skeptic_override_actor_kind=ov["skeptic_override_actor_kind"] if ov else None,
                         skeptic_override_reason=ov["skeptic_override_reason"] if ov else None,
                         skeptic_override_at=ov["skeptic_override_at"] if ov else None,
+                        blind_review=eff_blind_review,
+                        blind_packet_sha256=blind_pkt_sha,
                     )
                     newly_unblocked_rel = _collect_newly_unblocked_cards_unlocked(
                         target_epic, card_id, prev_status_rel
@@ -23344,6 +23379,7 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     rl.add_argument("--override-skeptic", dest="override_skeptic", action="store_true", help="explicitly override Skeptic QA on release --status done (requires --override-reason; human or mandated orchestrator only)")
     rl.add_argument("--override-reason", dest="override_reason", default=None, help="mandatory non-empty audit reason when passing --override-skeptic")
     rl.add_argument("--skip-cross-model", dest="skip_cross_model", action="store_true", help="bypass repo-level skeptic.require_different_model_family (denied if locked by Master Policy)")
+    rl.add_argument("--blind-review", dest="blind_review", action="store_true", help="opt-in: build deterministic reasoning-stripped blind review packet in RAM and bind blind_packet_sha256 on release")
     rl.add_argument("--followon", dest="followons", action="append", default=[], help="record structured follow-on item(s) into .cns-board/followons.json (repeatable; optional explicit:/implied:/bug:/decision: prefix)")
     rl.add_argument("--remote-lease", dest="remote_lease", action="store_true", help="opt-in: release matching remote Git CAS lease after releasing card (also active when leases.auto_acquire_on_claim: true)")
     rl.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
@@ -25769,10 +25805,12 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     lp_ev.add_argument("--force", action="store_true", help="human override allowing iteration in non-Green budget zone")
     lp_ev.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
+    import cns_blind_review as _cns_br_cli  # noqa: PLC0415
     import cns_gc as _cns_gc_cli  # noqa: PLC0415
     import cns_housekeep as _cns_hk_cli  # noqa: PLC0415
     import cns_upstream as _cns_up_cli  # noqa: PLC0415
 
+    _cns_br_cli.register_cli_subparsers(sub, common)
     _cns_gc_cli.register_gc_subparser(sub)
     _cns_hk_cli.register_housekeep_subparser(sub)
     _cns_up_cli.register_upstream_subparser(sub)
@@ -26541,6 +26579,10 @@ def _main_bound(
             return _handle_ambient_cmd(args, _resolve_cli_repo_root(getattr(args, "repo", None)))
         if args.cmd == "openapi":
             return _handle_openapi_cmd(args, _resolve_cli_repo_root(getattr(args, "repo", None)))
+        if args.cmd == "verify-roundtrip":
+            import cns_blind_review as _cns_br  # noqa: PLC0415
+
+            return int(_cns_br.cmd_verify_roundtrip(args, repo_root=_resolve_cli_repo_root(getattr(args, "repo", None))))
         if args.cmd == "gc":
             import cns_gc as _cns_gc  # noqa: PLC0415
 
@@ -34164,6 +34206,10 @@ def _main_bound(
                     except Exception:  # noqa: BLE001
                         pass
             return 0 if vres["exit_code"] == 0 else int(vres["exit_code"])
+        if args.cmd == "review-packet":
+            import cns_blind_review as _cns_br  # noqa: PLC0415
+
+            return int(_cns_br.cmd_review_packet(args, epic_obj=shared_epic, epic_mod=sys.modules[__name__]))
         if args.cmd == "release":
             path = release_card(
                 epic,
@@ -34183,6 +34229,7 @@ def _main_bound(
                 auditor_tool=getattr(args, "auditor_tool", None),
                 skip_cross_model=bool(getattr(args, "skip_cross_model", False)),
                 session_id=args.session_id,
+                blind_review=bool(getattr(args, "blind_review", False)),
             )
             _rel_repo_root = shared_epic.repo_root or shared_epic.root
             _explicit_rl_rel = bool(getattr(args, "remote_lease", False))
@@ -34317,6 +34364,10 @@ def _main_bound(
                     "claim_epoch": card_claim_epoch(c_obj),
                     "path": shared_epic.display(path),
                 }
+                if c_obj.meta.get("blind_review"):
+                    payload_out["blind_review"] = True
+                if c_obj.opt("blind_packet_sha256"):
+                    payload_out["blind_packet_sha256"] = c_obj.opt("blind_packet_sha256")
                 if raw_followons:
                     payload_out["harvested_followons"] = {
                         "count": len(harvested_followons),
@@ -34981,6 +35032,10 @@ def _main_bound(
             "DigestValidationError",
             "ServiceError",
             "ServiceValidationError",
+            "BlindReviewError",
+            "BlindReviewAccessDeniedError",
+            "BlindReviewDiskWriteRefusedError",
+            "RoundtripVerificationError",
         }:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
