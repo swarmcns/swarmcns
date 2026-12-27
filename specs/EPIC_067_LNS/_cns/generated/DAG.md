@@ -4,15 +4,11 @@
 
 ## Ready now (status todo, every dependency done)
 
-### Lane (no lane)
-
-#### Stream (no stream)
-
-- [S3-01](../work/S3-01.md) — 14-Locale RTL i18n, Handbook #53 & Assistant Knowledge Sync
+_None._
 
 ## In progress
 
-_None._
+- [S3-02](../work/S3-02.md) — Live Browser Visual QA (Desktop/Mobile/Light/Dark/RTL) & Hub Lens Export Contract
 
 ## Blocked
 
@@ -24,7 +20,7 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-4 cards: S3-01 (todo) → S3-02 (todo) → S3-03 (todo) → S4-01 (todo)
+3 cards: S3-02 (in_progress) → S3-03 (todo) → S4-01 (todo)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -35,14 +31,12 @@ graph TD
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
   subgraph stage_S3 [S3]
-    S3_01["S3-01 · 14-Locale RTL i18n, Handbook #53 & Assistant Knowledge Sync"]:::todo
-    S3_02["S3-02 · Live Browser Visual QA (Desktop/Mobile/Light/Dark/RTL) & Hu…"]:::todo
+    S3_02["S3-02 · Live Browser Visual QA (Desktop/Mobile/Light/Dark/RTL) & Hu…"]:::in_progress
     S3_03["S3-03 · SwarmCNS Hub Live Mission Views: Shared Widget, R2 OIDC Len…"]:::todo
   end
   subgraph stage_S4 [S4]
     S4_01["S4-01 · EPIC 067 Cross-Seam Audit, Cold @verifier Sign-Off & Releas…"]:::todo
   end
-  S3_01 --> S3_02
   S3_02 --> S3_03
   S3_02 --> S4_01
   S3_03 --> S4_01
