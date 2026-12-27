@@ -4189,6 +4189,25 @@ def redact_board_snapshot_for_private(
         redacted["messages"] = kept_msgs
         if removed_msgs > 0 and isinstance(redacted.get("total_messages"), int):
             redacted["total_messages"] = max(len(kept_msgs), redacted["total_messages"] - removed_msgs)
+        kept_ids = {
+            str(m.get("id") or "")
+            for m in kept_msgs
+            if isinstance(m, dict) and m.get("id")
+        }
+        if isinstance(redacted.get("pinned_message_ids"), list):
+            filtered_pids = [
+                str(pid)
+                for pid in redacted["pinned_message_ids"]
+                if pid and str(pid) in kept_ids
+            ]
+            redacted["pinned_message_ids"] = filtered_pids
+            redacted["pinned_critical_count"] = len(filtered_pids)
+        if "last_msg_id" in redacted:
+            redacted["last_msg_id"] = (
+                str(kept_msgs[-1].get("id") or "")
+                if kept_msgs and isinstance(kept_msgs[-1], dict)
+                else ""
+            )
     arcs_b = redacted.get("archives")
     if isinstance(arcs_b, list):
         kept_arcs: list[Any] = []

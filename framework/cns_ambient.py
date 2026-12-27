@@ -1323,6 +1323,43 @@ def resolve_ambient_conflict(
     }
 
 
+def is_conflict_visible_to_scope(
+    repo_root: Path | str,
+    conflict_id: str,
+    *,
+    exclude_private: bool = False,
+) -> bool | None:
+    """Return True if conflict exists and is visible, False if hidden by scope, None if unknown."""
+    cid = str(conflict_id or "").strip()
+    if not cid:
+        return None
+    root = cns_board.resolve_primary_repo_root(repo_root)
+    bdir = cns_board.board_dir(root)
+    now = time.time()
+    doc = _load_ambient_unlocked(root, bdir, now)
+    _prune_expired_unlocked(
+        doc,
+        now,
+        resolved_conflict_ttl_hours=_resolve_resolved_conflict_ttl_seconds(root) / 3600.0,
+    )
+    conflict = (doc.get("conflicts") or {}).get(cid)
+    if not isinstance(conflict, dict):
+        return None
+    if not exclude_private:
+        return True
+    raw_paths = list(conflict.get("paths") or [])
+    if any(_is_private_path(str(p)) for p in raw_paths):
+        return False
+    proposals = conflict.get("proposals")
+    if isinstance(proposals, list):
+        for pr in proposals:
+            if isinstance(pr, dict):
+                rpaths = pr.get("resolved_paths")
+                if isinstance(rpaths, list) and any(_is_private_path(str(p)) for p in rpaths):
+                    return False
+    return True
+
+
 def _record_ambient_decision(
     root: Path,
     *,

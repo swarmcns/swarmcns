@@ -221,6 +221,10 @@ class BoardPolicyError(PermissionError, ValueError):
     """Raised when a board transport or policy violates local allowlist rules."""
 
 
+class BoardArchiveConflictError(BoardPolicyError):
+    """Raised when archive_board CAS guard detects newer messages arrived concurrently."""
+
+
 class ReservationConflictError(ValueError):
     """Raised when a path or resource reservation collides with an active holder or card."""
 
@@ -5278,18 +5282,34 @@ def archive_board(
     epic: str | None = None,
     clear_released_presence: bool = True,
     force: bool = False,
+    expected_last_msg_id: str | None = None,
 ) -> dict[str, Any]:
-    """Non-destructively archive active board messages into ``.eos-board/archive/<epic>/`` and clear the live stream.
+    """Non-destructively archive active board messages into ``.cns-board/archive/<epic>/`` and clear the live stream.
 
+    Enforces ``multi_user`` leader RBAC (including for ``force=True``) via ``_resolve_control_actor``.
+    When ``expected_last_msg_id`` is provided (including ``""`` for an empty board), raises
+    ``BoardArchiveConflictError`` if newer messages arrived before acquiring the lock.
     Refuses with ``BoardPolicyError`` when ``control.paused`` is True, unread escalations exist, or
     ``pending_moderation`` items exist unless ``force=True``. Never deletes active sessions or active
     reservations. When ``clear_released_presence`` is True, clears stale ``released`` / ``offline``
     presence entries so the fresh board starts clean.
     """
     root = resolve_primary_repo_root(repo_root)
+    actor_handle, actor_role, _actor_rank, team_cfg = _resolve_control_actor(root, archived_by)
+    if team_cfg["mode"] == "multi_user" and not cns_config.can_override_pause(actor_role):
+        raise BoardPolicyError(
+            f"Only team leader can archive the board (got {actor_handle!r}, role={actor_role!r})"
+        )
     now = _utc_now()
     with board_lock(root) as bdir:
         messages = _load_messages_unlocked(bdir, allow_repair=True)
+        if expected_last_msg_id is not None:
+            cur_last_id = str(messages[-1].get("id") or "") if messages else ""
+            if str(expected_last_msg_id) != cur_last_id:
+                raise BoardArchiveConflictError(
+                    f"Board changed since archive modal opened (expected last_msg_id={expected_last_msg_id!r}, "
+                    f"current={cur_last_id!r}). Refresh the board and retry."
+                )
         if not force:
             ctrl = _load_control_unlocked(bdir, allow_repair=True)
             if ctrl.get("paused"):
@@ -5333,7 +5353,7 @@ def archive_board(
                 bdir,
                 messages,
                 reason=reason or "Started fresh board session",
-                archived_by=archived_by or "owner",
+                archived_by=actor_handle or "owner",
                 epic=epic,
             )
             atomic_write_text(_messages_path(bdir), "", encoding="utf-8")
@@ -6446,12 +6466,11 @@ def clear_kill_switch(
     ks_path = kill_switch_path(root)
     _assert_safe_kill_switch_path(root, ks_path)
 
-    if unpause_board:
-        actor_handle, actor_role, _rank, team_cfg = _resolve_control_actor(root, clean_actor)
-        if team_cfg["mode"] == "multi_user" and not cns_config.can_override_pause(actor_role):
-            raise BoardPolicyError(
-                f"Only team leader can resume/override board pause (got {actor_handle!r}, role={actor_role!r})"
-            )
+    actor_handle, actor_role, _rank, team_cfg = _resolve_control_actor(root, clean_actor)
+    if team_cfg["mode"] == "multi_user" and not cns_config.can_override_pause(actor_role):
+        raise BoardPolicyError(
+            f"Only team leader can clear the kill-switch (got {actor_handle!r}, role={actor_role!r})"
+        )
 
     prior = get_kill_switch_state(root)
     now_str = _utc_iso()
@@ -6462,7 +6481,7 @@ def clear_kill_switch(
         "reason": clean_reason or (str(prior.get("reason") or "") if not prior.get("corrupted") else ""),
         "triggered_at": prior.get("triggered_at") if not prior.get("corrupted") else None,
         "grace_seconds": prior.get("grace_seconds", 5.0) if not prior.get("corrupted") else 5.0,
-        "cleared_by": clean_actor,
+        "cleared_by": actor_handle,
         "cleared_at": now_str,
         "clear_reason": clean_reason,
         "terminated": list(prior.get("terminated") or []) if not prior.get("corrupted") else [],
@@ -8971,6 +8990,12 @@ def _load_seed_board(seed_file: Path) -> dict[str, Any] | None:
         "messages": messages,
         "total_messages": len(messages),
         "has_more_active": False,
+        "pinned_critical_count": sum(1 for m in messages if isinstance(m, dict) and m.get("is_pinned")),
+        "pinned_message_ids": [
+            str(m.get("id") or "") for m in messages if isinstance(m, dict) and m.get("is_pinned") and m.get("id")
+        ],
+        "max_board_messages": MAX_BOARD_MESSAGES,
+        "last_msg_id": str(messages[-1].get("id") or "") if messages and isinstance(messages[-1], dict) else "",
         "reservations": reservations,
         "control": control,
         "archives": archives,
@@ -9271,6 +9296,19 @@ def collect_board_snapshot(
         if str(inv.get("status") or "pending").strip().lower() in ("pending", "join_requested")
     ]
     device_profile, device_profile_detected, device_profile_overridden = _get_cached_device_profile_bundle(root)
+    pinned_pairs, _ephemeral_pairs = _partition_messages_for_rollover(
+        all_active_msgs, bdir=bdir, cursors=cursors
+    )
+    pinned_message_ids = [
+        str(m.get("id") or "")
+        for _i, m in pinned_pairs
+        if isinstance(m, dict) and m.get("id")
+    ]
+    last_msg_id = (
+        str(all_active_msgs[-1].get("id") or "")
+        if all_active_msgs and isinstance(all_active_msgs[-1], dict)
+        else ""
+    )
     return {
         "active_count": len(active),
         "presence": active,
@@ -9278,6 +9316,10 @@ def collect_board_snapshot(
         "messages": messages,
         "total_messages": len(all_active_msgs),
         "has_more_active": len(all_active_msgs) > len(messages),
+        "pinned_critical_count": len(pinned_message_ids),
+        "pinned_message_ids": pinned_message_ids,
+        "max_board_messages": MAX_BOARD_MESSAGES,
+        "last_msg_id": last_msg_id,
         "reservations": reservations,
         "control": control,
         "archives": archives,

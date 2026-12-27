@@ -12066,13 +12066,43 @@
     const b = SNAP.board || {};
     const msgCnt = b.total_messages != null ? b.total_messages : (b.messages || []).length;
     const compCnt = (b.recently_completed || []).length;
+    const pinnedCnt = b.pinned_critical_count != null ? Number(b.pinned_critical_count) : 0;
+    const maxMsgs = b.max_board_messages != null ? Number(b.max_board_messages) : 500;
+    const lastMsgId = typeof b.last_msg_id === "string"
+      ? b.last_msg_id
+      : (Array.isArray(b.messages) && b.messages.length ? String(b.messages[b.messages.length - 1].id || "") : "");
+    const isPaused = Boolean(b.control && b.control.paused);
+    const pendingModCnt = b.moderation_queue_count != null ? Number(b.moderation_queue_count) : 0;
+    const unreadEscCnt = b.unread_human_count != null ? Number(b.unread_human_count) : 0;
+    const guardReasons = [];
+    if (isPaused) guardReasons.push(t("board.archive_guard_paused"));
+    if (pendingModCnt > 0) guardReasons.push(t("board.archive_guard_mod", { count: pendingModCnt }));
+    if (unreadEscCnt > 0) guardReasons.push(t("board.archive_guard_unread", { count: unreadEscCnt }));
+    const teamMode = String((b.team_config && b.team_config.mode) || "solo").toLowerCase();
+    const localIdent = getLocalIdentity();
+    const isLeader = teamMode !== "multi_user" || String((localIdent && localIdent.role) || "").toLowerCase() === "leader";
+    const pinnedBannerHtml = `<div class="settings-note" id="boardArchivePinnedSummary" style="margin-bottom:10px">${esc(t("board.archive_pinned_summary", { pinned: pinnedCnt, cap: maxMsgs }))}</div>`;
+    const guardrailBannerHtml = guardReasons.length
+      ? `<div class="settings-note" id="boardArchiveGuardrailBanner" style="margin-bottom:10px;border-color:var(--warn,#d97706)">${esc(t("board.archive_guardrails_blocked", { reasons: guardReasons.join(" · ") }))}</div>`
+      : "";
+    const forceDetailsHtml = guardReasons.length && isLeader
+      ? `<details id="boardArchiveForceDetails" style="font-size:12px;color:var(--text-secondary)">
+           <summary style="cursor:pointer;font-weight:600">${esc(t("board.archive_leader_force_summary"))}</summary>
+           <label style="display:flex;align-items:center;gap:8px;margin-top:6px;cursor:pointer">
+             <input name="force_override" type="checkbox">
+             <span>${esc(t("board.archive_leader_force_label"))}</span>
+           </label>
+         </details>`
+      : "";
     openInspector({
       title: t("board.archive_modal_title"),
-      badgesHtml: `<span class="pill pill-mono">${esc(t("board.archive_badge"))}</span><span class="pill">.eos-board/archive/</span>`,
+      badgesHtml: `<span class="pill pill-mono">${esc(t("board.archive_badge"))}</span><span class="pill">.cns-board/archive/</span>`,
       bodyHtml: `
         <p style="margin-top:0;font-size:13px;color:var(--text-secondary)">
           <strong>${esc(t("board.archive_nothing_deleted"))}</strong> ${esc(t("board.archive_modal_desc", { count: msgCnt }))}
         </p>
+        ${pinnedBannerHtml}
+        ${guardrailBannerHtml}
         <form id="boardArchiveForm" class="inline-form">
           <label style="font-size:12px;font-weight:600">${esc(t("board.archive_reason_label"))}
             <input name="reason" type="text" value="${esc(t("board.archive_reason_default"))}" required placeholder="${esc(t("board.archive_reason_placeholder"))}">
@@ -12084,6 +12114,7 @@
             <input name="clear_released" type="checkbox" checked>
             <span>${esc(t("board.archive_clear_released", { count: compCnt }))}</span>
           </label>
+          ${forceDetailsHtml}
           <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:6px">
             <button type="button" class="btn btn-sm" id="boardArchiveCancelBtn">${esc(t("common.cancel"))}</button>
             <button type="submit" class="btn btn-primary btn-sm">${esc(t("board.archive_confirm_btn"))}</button>
@@ -12099,15 +12130,24 @@
         ev.preventDefault();
         const fd = new FormData(form);
         try {
-          const { res, data } = await apiPostJson(RUNTIME.board_archive_api, {
+          const payload = {
             confirm: true,
             reason: String(fd.get("reason") || t("board.archive_reason_default")).trim(),
             epic: String(fd.get("epic") || "").trim(),
             clear_released_presence: fd.get("clear_released") === "on",
             archived_by: getLocalHandle(),
-          });
+            expected_last_msg_id: lastMsgId,
+          };
+          if (isLeader && fd.get("force_override") === "on") {
+            payload.force = true;
+          }
+          const { res, data } = await apiPostJson(RUNTIME.board_archive_api, payload);
           if (!res.ok) {
-            showToast(data.message || data.error || t("board.archive_failed"), "error");
+            if (res.status === 409 && data && data.error === "archive_conflict") {
+              showToast(t("board.archive_conflict"), "error");
+            } else {
+              showToast((data && (data.message || data.error)) || t("board.archive_failed"), "error");
+            }
             return;
           }
           if (data.board) {
@@ -27671,6 +27711,206 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     hostEl.appendChild(card);
   }
 
+  async function saveRuntimeScaleSettingsRequest(wtValues, ttlVal, statusEl, saveBtn) {
+    if (!RUNTIME || !RUNTIME.writable || !RUNTIME.settings_api || RUNTIME.untrusted_forced_readonly) {
+      showToast(t("settings.runtime_readonly_hint"), "warn");
+      return null;
+    }
+    const portStart = Number(wtValues.port_start);
+    const portSpan = Number(wtValues.port_span);
+    const maxRaceSlots = Number(wtValues.max_race_slots);
+    const ambTtl = Number(ttlVal);
+    if (
+      !Number.isInteger(portStart) || portStart < 1024 || portStart > 65535
+      || !Number.isInteger(portSpan) || portSpan < 1 || portSpan > 1000
+      || !Number.isInteger(maxRaceSlots) || maxRaceSlots < 1 || maxRaceSlots > 64
+      || !Number.isFinite(ambTtl) || ambTtl < 0
+    ) {
+      const badMsg = t("settings.runtime_invalid");
+      if (statusEl) setPrivacyStatusMsg(statusEl, badMsg, "error");
+      showToast(badMsg, "error");
+      return null;
+    }
+    const payload = {
+      scope: "repo",
+      worktrees: {
+        allocate_ports: Boolean(wtValues.allocate_ports),
+        port_start: portStart,
+        port_span: portSpan,
+        max_race_slots: maxRaceSlots,
+      },
+      ambient: {
+        resolved_conflict_ttl_hours: ambTtl,
+      },
+    };
+    if (state.chatSettings && typeof state.chatSettings.repo_config_sha256 === "string") {
+      payload.expected_sha256 = state.chatSettings.repo_config_sha256;
+    }
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      const { res, data } = await apiPostJson(RUNTIME.settings_api, payload);
+      if (!res || !res.ok || !data || data.ok === false) {
+        const errMsg = (res && res.status === 409 && data && data.error === "settings_conflict")
+          ? t("settings.runtime_conflict")
+          : ((data && (data.message || data.error)) || t("settings.runtime_save_failed"));
+        if (statusEl) setPrivacyStatusMsg(statusEl, errMsg, "error");
+        showToast(errMsg, "error");
+        return null;
+      }
+      if (data.settings && typeof data.settings === "object") {
+        state.chatSettings = data.settings;
+      }
+      const msg = t("settings.runtime_saved_toast");
+      if (statusEl) setPrivacyStatusMsg(statusEl, msg, "ok");
+      showToast(msg, "ok");
+      return data;
+    } catch (_err) {
+      const errMsg = t("settings.runtime_save_failed");
+      if (statusEl) setPrivacyStatusMsg(statusEl, errMsg, "error");
+      showToast(errMsg, "error");
+      return null;
+    } finally {
+      if (saveBtn) saveBtn.disabled = false;
+    }
+  }
+
+  function renderRuntimeScaleSettingsSection(hostEl) {
+    if (!hostEl || !_HAS_DOCUMENT) return;
+    clearDomNode(hostEl);
+
+    const wt = (state.chatSettings && state.chatSettings.worktrees && typeof state.chatSettings.worktrees === "object")
+      ? state.chatSettings.worktrees
+      : { allocate_ports: false, port_start: 4100, port_span: 10, max_race_slots: 8 };
+    const amb = (state.chatSettings && state.chatSettings.ambient && typeof state.chatSettings.ambient === "object")
+      ? state.chatSettings.ambient
+      : { resolved_conflict_ttl_hours: 24 };
+    const canSave = Boolean(RUNTIME && RUNTIME.writable && RUNTIME.settings_api && !RUNTIME.untrusted_forced_readonly);
+
+    const card = makePrivacyEl("div", "panel preflight-settings-card runtime-scale-settings-card");
+    card.id = "settingsRuntimeScaleCard";
+
+    const head = makePrivacyEl("div", "streams-settings-head");
+    const titleWrap = makePrivacyEl("div", "streams-settings-title-wrap");
+    titleWrap.appendChild(makePrivacyEl("strong", "streams-settings-heading", t("settings.runtime_title")));
+    titleWrap.appendChild(makePrivacyEl("div", "streams-settings-sub", t("settings.runtime_subtitle")));
+    head.appendChild(titleWrap);
+    card.appendChild(head);
+
+    const form = makePrivacyEl("form", "inline-form");
+    form.id = "settingsRuntimeScaleForm";
+
+    const allocLbl = makePrivacyEl("label", "checkbox-label");
+    const allocChk = makePrivacyEl("input");
+    allocChk.type = "checkbox";
+    allocChk.id = "settingsWorktreeAllocatePorts";
+    allocChk.name = "allocate_ports";
+    allocChk.checked = Boolean(wt.allocate_ports);
+    allocChk.disabled = !canSave;
+    allocLbl.appendChild(allocChk);
+    allocLbl.appendChild(makePrivacyEl("span", "", t("settings.runtime_allocate_ports_label")));
+    form.appendChild(allocLbl);
+
+    const grid = makePrivacyEl("div", "preflight-settings-grid");
+
+    const portStartField = makePrivacyEl("label", "stream-settings-ctl");
+    portStartField.appendChild(makePrivacyEl("span", "stream-settings-ctl-label", t("settings.runtime_port_start_label")));
+    const portStartInp = makePrivacyEl("input");
+    portStartInp.type = "number";
+    portStartInp.id = "settingsWorktreePortStart";
+    portStartInp.name = "port_start";
+    portStartInp.dir = "ltr";
+    portStartInp.min = "1024";
+    portStartInp.max = "65535";
+    portStartInp.step = "1";
+    portStartInp.value = String(wt.port_start != null ? wt.port_start : 4100);
+    portStartInp.disabled = !canSave;
+    portStartField.appendChild(portStartInp);
+    grid.appendChild(portStartField);
+
+    const portSpanField = makePrivacyEl("label", "stream-settings-ctl");
+    portSpanField.appendChild(makePrivacyEl("span", "stream-settings-ctl-label", t("settings.runtime_port_span_label")));
+    const portSpanInp = makePrivacyEl("input");
+    portSpanInp.type = "number";
+    portSpanInp.id = "settingsWorktreePortSpan";
+    portSpanInp.name = "port_span";
+    portSpanInp.dir = "ltr";
+    portSpanInp.min = "1";
+    portSpanInp.max = "1000";
+    portSpanInp.step = "1";
+    portSpanInp.value = String(wt.port_span != null ? wt.port_span : 10);
+    portSpanInp.disabled = !canSave;
+    portSpanField.appendChild(portSpanInp);
+    grid.appendChild(portSpanField);
+
+    const raceField = makePrivacyEl("label", "stream-settings-ctl");
+    raceField.appendChild(makePrivacyEl("span", "stream-settings-ctl-label", t("settings.runtime_max_race_slots_label")));
+    const raceInp = makePrivacyEl("input");
+    raceInp.type = "number";
+    raceInp.id = "settingsWorktreeMaxRaceSlots";
+    raceInp.name = "max_race_slots";
+    raceInp.dir = "ltr";
+    raceInp.min = "1";
+    raceInp.max = "64";
+    raceInp.step = "1";
+    raceInp.value = String(wt.max_race_slots != null ? wt.max_race_slots : 8);
+    raceInp.disabled = !canSave;
+    raceField.appendChild(raceInp);
+    grid.appendChild(raceField);
+
+    const ttlField = makePrivacyEl("label", "stream-settings-ctl");
+    ttlField.appendChild(makePrivacyEl("span", "stream-settings-ctl-label", t("settings.runtime_ambient_ttl_label")));
+    const ttlInp = makePrivacyEl("input");
+    ttlInp.type = "number";
+    ttlInp.id = "settingsAmbientResolvedTtlHours";
+    ttlInp.name = "resolved_conflict_ttl_hours";
+    ttlInp.dir = "ltr";
+    ttlInp.min = "0";
+    ttlInp.step = "0.5";
+    ttlInp.value = String(amb.resolved_conflict_ttl_hours != null ? amb.resolved_conflict_ttl_hours : 24);
+    ttlInp.disabled = !canSave;
+    ttlField.appendChild(ttlInp);
+    grid.appendChild(ttlField);
+
+    form.appendChild(grid);
+    form.appendChild(makePrivacyEl("div", "streams-settings-sub", t("settings.runtime_propagation_hint")));
+
+    if (!canSave) {
+      form.appendChild(makePrivacyEl("div", "privacy-readonly-hint", t("settings.runtime_readonly_hint")));
+    }
+
+    const actions = makePrivacyEl("div", "preflight-settings-actions");
+    const statusEl = makePrivacyEl("span", "privacy-status-msg", "");
+    statusEl.id = "settingsRuntimeScaleStatus";
+    statusEl.setAttribute("aria-live", "polite");
+    statusEl.hidden = true;
+    actions.appendChild(statusEl);
+
+    const saveBtn = makePrivacyEl("button", "btn btn-primary btn-sm", t("settings.runtime_save_btn"));
+    saveBtn.type = "submit";
+    saveBtn.id = "settingsRuntimeScaleSaveBtn";
+    saveBtn.disabled = !canSave;
+    actions.appendChild(saveBtn);
+    form.appendChild(actions);
+
+    form.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      void saveRuntimeScaleSettingsRequest(
+        {
+          allocate_ports: allocChk.checked,
+          port_start: portStartInp.value,
+          port_span: portSpanInp.value,
+          max_race_slots: raceInp.value,
+        },
+        ttlInp.value,
+        statusEl,
+        saveBtn
+      );
+    });
+
+    card.appendChild(form);
+    hostEl.appendChild(card);
+  }
+
   function _clampFinopsCooldown(rawVal, fallbackVal) {
     const def = Number.isFinite(Number(fallbackVal)) ? Number(fallbackVal) : 15;
     if (rawVal === null || rawVal === undefined || typeof rawVal === "boolean" || String(rawVal).trim() === "") {
@@ -29345,6 +29585,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
           <button type="button" id="settingsShowWhatsNewBtn" class="btn btn-sm">${esc(t("whats_new.show_btn"))}</button>
         </div>
         <div id="settingsPreflightMount"></div>
+        <div id="settingsRuntimeScaleMount"></div>
         <div id="settingsFinopsAutoIngestMount"></div>
         <div id="settingsShippedGcMount"></div>
         <div id="settingsUpstreamWatchMount"></div>
@@ -29392,6 +29633,10 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     const preflightHost = document.getElementById("settingsPreflightMount");
     if (preflightHost) {
       renderPreflightSettingsSection(preflightHost);
+    }
+    const runtimeScaleHost = document.getElementById("settingsRuntimeScaleMount");
+    if (runtimeScaleHost) {
+      renderRuntimeScaleSettingsSection(runtimeScaleHost);
     }
     const finopsAutoIngestHost = document.getElementById("settingsFinopsAutoIngestMount");
     if (finopsAutoIngestHost) {

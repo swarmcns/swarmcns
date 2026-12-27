@@ -8882,19 +8882,63 @@ def _enrich_settings_payload(payload: dict[str, Any], *, repo_root: Path | str |
         "auto_ingest_cooldown_minutes": cns_config.DEFAULT_FINOPS_AUTO_INGEST_COOLDOWN_MINUTES,
         "billing_mode": "api",
     }
+    default_mrs = (
+        int(cns_worktree_race.DEFAULT_MAX_RACE_SLOTS)
+        if (cns_worktree_race is not None and hasattr(cns_worktree_race, "DEFAULT_MAX_RACE_SLOTS"))
+        else 8
+    )
+    wt_cfg_out: dict[str, Any] = {
+        "allocate_ports": False,
+        "port_start": int(cns_config.DEFAULT_WORKTREE_PORT_START),
+        "port_span": int(cns_config.DEFAULT_WORKTREE_PORT_SPAN),
+        "max_race_slots": default_mrs,
+    }
+    default_amb_ttl = (
+        float(cns_ambient.DEFAULT_RESOLVED_CONFLICT_TTL_HOURS)
+        if (cns_ambient is not None and hasattr(cns_ambient, "DEFAULT_RESOLVED_CONFLICT_TTL_HOURS"))
+        else 24.0
+    )
+    amb_cfg_out: dict[str, Any] = {"resolved_conflict_ttl_hours": default_amb_ttl}
+    cfg_sha256 = ""
     if repo_root is not None:
         try:
             rr = Path(repo_root).expanduser().resolve()
             cfg_p = cns_config.resolve_repo_config_file(rr)
-            loaded_c = (
-                cns_config.yaml_safe_load(cfg_p.read_text(encoding="utf-8"))
+            raw_cfg_text = (
+                cfg_p.read_text(encoding="utf-8")
                 if (cfg_p is not None and cfg_p.is_file() and not cfg_p.is_symlink())
-                else {}
+                else ""
             )
+            if raw_cfg_text:
+                cfg_sha256 = hashlib.sha256(raw_cfg_text.encode("utf-8")).hexdigest()
+            loaded_c = cns_config.yaml_safe_load(raw_cfg_text) if raw_cfg_text else {}
             cfg_dict = loaded_c if isinstance(loaded_c, dict) else {}
             pf_cfg = cns_config.load_preflight_config(cfg_dict)
             finops_cfg = dict(cns_config.load_finops_config(cfg_dict))
             finops_cfg["billing_mode"] = _resolve_repo_finops_billing_mode(rr, cfg_dict=cfg_dict)
+            loaded_wt = cns_config.load_worktree_config(cfg_dict)
+            raw_wt_plural = cfg_dict.get("worktrees") if isinstance(cfg_dict.get("worktrees"), dict) else {}
+            raw_mrs = raw_wt_plural.get("max_race_slots")
+            eff_mrs = (
+                int(raw_mrs)
+                if (isinstance(raw_mrs, int) and not isinstance(raw_mrs, bool) and 1 <= raw_mrs <= 64)
+                else default_mrs
+            )
+            wt_cfg_out = {
+                "allocate_ports": bool(loaded_wt.get("allocate_ports", False)),
+                "port_start": int(loaded_wt.get("port_start", cns_config.DEFAULT_WORKTREE_PORT_START)),
+                "port_span": int(loaded_wt.get("port_span", cns_config.DEFAULT_WORKTREE_PORT_SPAN)),
+                "max_race_slots": eff_mrs,
+            }
+            raw_amb = cfg_dict.get("ambient") if isinstance(cfg_dict.get("ambient"), dict) else {}
+            raw_ttl = raw_amb.get("resolved_conflict_ttl_hours")
+            if raw_ttl is not None and not isinstance(raw_ttl, bool):
+                try:
+                    parsed_ttl = float(raw_ttl)
+                    if math.isfinite(parsed_ttl) and parsed_ttl >= 0.0:
+                        amb_cfg_out["resolved_conflict_ttl_hours"] = parsed_ttl
+                except (TypeError, ValueError):
+                    pass
         except Exception:  # noqa: BLE001
             pf_cfg = {"mode": "light", "block_on": "hard_only"}
             finops_cfg = {
@@ -8902,6 +8946,13 @@ def _enrich_settings_payload(payload: dict[str, Any], *, repo_root: Path | str |
                 "auto_ingest_cooldown_minutes": cns_config.DEFAULT_FINOPS_AUTO_INGEST_COOLDOWN_MINUTES,
                 "billing_mode": "api",
             }
+            wt_cfg_out = {
+                "allocate_ports": False,
+                "port_start": int(cns_config.DEFAULT_WORKTREE_PORT_START),
+                "port_span": int(cns_config.DEFAULT_WORKTREE_PORT_SPAN),
+                "max_race_slots": default_mrs,
+            }
+            amb_cfg_out = {"resolved_conflict_ttl_hours": default_amb_ttl}
     eff_bm = _normalize_billing_mode(finops_cfg.get("billing_mode")) or "api"
     finops_cfg["billing_mode"] = eff_bm
     out["preflight"] = pf_cfg
@@ -8911,6 +8962,9 @@ def _enrich_settings_payload(payload: dict[str, Any], *, repo_root: Path | str |
         finops_cfg.get("auto_ingest_cooldown_minutes", cns_config.DEFAULT_FINOPS_AUTO_INGEST_COOLDOWN_MINUTES)
     )
     out["finops_billing_mode"] = eff_bm
+    out["worktrees"] = wt_cfg_out
+    out["ambient"] = amb_cfg_out
+    out["repo_config_sha256"] = cfg_sha256
     return out
 
 
@@ -13807,8 +13861,12 @@ def create_live_server(
 
     def _collect_worktree_bindings(
         target_ctx: _RepoContext,
+        *,
+        viewer: Any = None,
+        exclude_private: bool | None = None,
     ) -> dict[str, Any]:
-        pub_snap = target_ctx.get_snapshot(force=False, lite=True)
+        eff_excl = target_ctx.exclude_private if exclude_private is None else bool(exclude_private)
+        pub_snap = target_ctx.get_snapshot(force=False, lite=True, viewer=viewer)
         pub_items = [it for it in (pub_snap.get("items") or []) if isinstance(it, dict) and it.get("item_kind") == "card"]
         public_cards_by_uid: dict[str, dict[str, Any]] = {}
         public_cards_by_id: dict[str, list[dict[str, Any]]] = {}
@@ -13892,7 +13950,7 @@ def create_live_server(
             for info in public_cards_by_uid.values()
             if info.get("epic_id")
         }
-        if target_ctx.exclude_private:
+        if eff_excl:
             try:
                 full_snap = streams.collect_repo_snapshot(
                     target_ctx.repo_root,
@@ -14002,7 +14060,10 @@ def create_live_server(
         target_ctx: _RepoContext,
         *,
         target_branch: str | None = None,
+        viewer: Any = None,
+        exclude_private: bool | None = None,
     ) -> dict[str, Any]:
+        eff_excl = target_ctx.exclude_private if exclude_private is None else bool(exclude_private)
         if cns_worktree is None:
             return {
                 "ok": True,
@@ -14011,7 +14072,7 @@ def create_live_server(
                 "target_branch": target_branch or "",
                 "writable": target_ctx.writable,
             }
-        bindings = _collect_worktree_bindings(target_ctx)
+        bindings = _collect_worktree_bindings(target_ctx, viewer=viewer, exclude_private=eff_excl)
         raw_wts = cns_worktree.discover_worktrees(target_ctx.repo_root, target_branch=target_branch)
         gc_preview = cns_worktree.gc_worktrees(
             target_ctx.repo_root,
@@ -14119,7 +14180,7 @@ def create_live_server(
                 wt_path_norm = wt_path
             raw_skip_reason = "" if gc_ok else skip_reasons.get(wt_path, "")
             is_private_wt = bool(
-                target_ctx.exclude_private
+                eff_excl
                 and (
                     wt_path in bindings["private_wt_paths"]
                     or (wt_path_norm and wt_path_norm in bindings["private_wt_paths"])
@@ -14136,7 +14197,7 @@ def create_live_server(
             )
             dirty_eos_out = (
                 []
-                if target_ctx.exclude_private
+                if eff_excl
                 else [str(x) for x in (wt.get("dirty_eos_files") or [])[:15]]
             )
             skip_reason_out = raw_skip_reason
@@ -14147,13 +14208,30 @@ def create_live_server(
                 bound_card_out = None
                 lock_reason_out = ""
                 if skip_reason_out:
-                    skip_reason_out = skip_reason_out.split(":", 1)[0]
+                    skip_prefix = skip_reason_out.split(":", 1)[0]
+                    if any(
+                        tok and re.search(rf"(?<![A-Za-z0-9_]){re.escape(tok)}(?![A-Za-z0-9_])", skip_prefix)
+                        for tok in (bindings["private_card_ids"] | bindings.get("private_epic_ids", set()))
+                    ):
+                        skip_reason_out = "[private-reason]"
+                    else:
+                        skip_reason_out = skip_prefix
             else:
                 wt_path_out = wt_path
                 display_path_out = display_path
                 branch_out = raw_branch
                 bound_card_out = bound_card
                 lock_reason_out = str(wt.get("lock_reason") or "")
+            if is_linked and is_private_wt:
+                linked_cnt -= 1
+                if is_dirty:
+                    dirty_cnt -= 1
+                elif not merge_res.get("merged"):
+                    unmerged_cnt -= 1
+                if split_brain:
+                    split_brain_cnt -= 1
+            if gc_ok and is_private_wt:
+                gc_eligible_cnt -= 1
             out_wts.append({
                 "path": wt_path_out,
                 "display_path": display_path_out,
@@ -14187,12 +14265,12 @@ def create_live_server(
             "ok": True,
             "worktrees": out_wts,
             "summary": {
-                "total": len(out_wts),
-                "linked": linked_cnt,
-                "dirty": dirty_cnt,
-                "unmerged": unmerged_cnt,
-                "split_brain": split_brain_cnt,
-                "gc_eligible": gc_eligible_cnt,
+                "total": sum(1 for w in out_wts if not (eff_excl and w.get("path") == "[private-worktree]")),
+                "linked": max(0, linked_cnt),
+                "dirty": max(0, dirty_cnt),
+                "unmerged": max(0, unmerged_cnt),
+                "split_brain": max(0, split_brain_cnt),
+                "gc_eligible": max(0, gc_eligible_cnt),
             },
             "target_branch": eff_target_branch,
             "writable": target_ctx.writable,
@@ -16083,9 +16161,17 @@ def create_live_server(
                 self._send_json(200, {"query": q, "hits": hits}, head_only=head_only, vary=_SCOPE_VARY_HEADERS)
                 return
             if route_path == "/api/settings":
+                req_repo = (qs.get("repo") or [""])[0].strip()
+                target_ctx = ctx
+                if req_repo and not repo_scoped:
+                    found_ctx = repo_registry.get(req_repo)
+                    if found_ctx is None:
+                        self._send_json(404, {"error": "unknown_repo", "repo_id": req_repo}, head_only=head_only)
+                        return
+                    target_ctx = found_ctx
                 self._send_json(
                     200,
-                    _enrich_settings_payload(cns_chat_store.load_settings(ctx.repo_root), repo_root=ctx.repo_root),
+                    _enrich_settings_payload(cns_chat_store.load_settings(target_ctx.repo_root), repo_root=target_ctx.repo_root),
                     head_only=head_only,
                 )
                 return
@@ -16537,7 +16623,12 @@ def create_live_server(
                 wt_sig = target_ctx._compute_worktrees_sig(viewer=_req_viewer, bypass_memo=force)
 
                 def _compute_worktrees() -> dict[str, Any]:
-                    payload = _collect_worktrees_payload(target_ctx, target_branch=t_branch)
+                    payload = _collect_worktrees_payload(
+                        target_ctx,
+                        target_branch=t_branch,
+                        viewer=_req_viewer,
+                        exclude_private=req_excl,
+                    )
                     payload = dict(payload)
                     if req_excl:
                         payload["exclude_private"] = True
@@ -16558,6 +16649,18 @@ def create_live_server(
                             continue
                         safe_wts.append(w)
                     payload["worktrees"] = safe_wts
+                    visible_wts = [
+                        w for w in safe_wts
+                        if not (req_excl and w.get("path") == "[private-worktree]")
+                    ]
+                    payload["summary"] = {
+                        "total": len(visible_wts),
+                        "linked": sum(1 for w in visible_wts if w.get("is_linked")),
+                        "dirty": sum(1 for w in visible_wts if w.get("is_linked") and w.get("is_dirty")),
+                        "unmerged": sum(1 for w in visible_wts if w.get("is_linked") and not w.get("is_dirty") and not w.get("merged")),
+                        "split_brain": sum(1 for w in visible_wts if w.get("is_linked") and w.get("split_brain_eos_diff")),
+                        "gc_eligible": sum(1 for w in visible_wts if w.get("gc_eligible")),
+                    }
                     return payload
 
                 wt_max_age = min(max(target_ctx.cache_ttl_seconds, 0.0), 2.0)
@@ -17967,6 +18070,13 @@ def create_live_server(
                 if cns_ambient is None:
                     self._send_json(503, {"ok": False, "error": "ambient_unavailable"})
                     return
+                resolved_amb = self._resolve_request_viewer_or_400(ctx, urllib.parse.parse_qs(parsed.query))
+                if resolved_amb is None:
+                    return
+                amb_viewer, _amb_excl = resolved_amb
+                amb_exclude_private = bool(
+                    amb_viewer.is_static_export or not amb_viewer.can_see("local_private")
+                )
                 body = self._read_json_body()
                 if body is None:
                     return
@@ -17980,9 +18090,31 @@ def create_live_server(
                             "error": "missing_ambient_resolve_fields",
                             "message": "Provide non-empty conflict_id and answer.",
                         },
+                        vary=_SCOPE_VARY_HEADERS,
                     )
                     return
-                answered_by = str(body.get("answered_by") or "owner").strip() or "owner"
+                eff_amb_cfg = cns_config.load_repo_config(ctx.config_path, repo_root=ctx.repo_root)
+                _amb_ident, actor_handle = ctx.resolve_local_actor(
+                    body if cns_config.is_multi_user_mode(eff_amb_cfg) else None,
+                    keys=("answered_by", "by", "by_handle"),
+                )
+                if amb_exclude_private:
+                    vis = cns_ambient.is_conflict_visible_to_scope(
+                        ctx.repo_root,
+                        conflict_id,
+                        exclude_private=True,
+                    )
+                    if vis is False:
+                        self._send_json(
+                            403,
+                            {
+                                "ok": False,
+                                "error": "forbidden",
+                                "message": "Ambient conflict is outside your viewer scope.",
+                            },
+                            vary=_SCOPE_VARY_HEADERS,
+                        )
+                        return
                 session_id = str(body.get("session_id") or "").strip()
                 create_decision = bool(body.get("create_decision", False))
                 try:
@@ -17990,15 +18122,19 @@ def create_live_server(
                         ctx.repo_root,
                         conflict_id=conflict_id,
                         answer=answer,
-                        answered_by=answered_by,
+                        answered_by=actor_handle,
                         answered_in_session=session_id,
                         create_decision=create_decision,
                     )
                 except ValueError as exc:
-                    self._send_json(400, {"ok": False, "error": "invalid_ambient_resolve", "message": str(exc)})
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "invalid_ambient_resolve", "message": str(exc)},
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
                     return
                 ctx.invalidate_cache()
-                self._send_json(200, res)
+                self._send_json(200, res, vary=_SCOPE_VARY_HEADERS)
                 return
 
             if route_path == "/api/chains/control":
@@ -18567,7 +18703,7 @@ def create_live_server(
                 body = self._read_json_body()
                 if body is None:
                     return
-                reason = str(body.get("reason") or "Started fresh chat phase from EOS Dashboard").strip()[:160]
+                reason = str(body.get("reason") or "Started fresh chat phase from SwarmCNS Dashboard").strip()[:160]
                 settings = cns_chat_store.load_settings(ctx.repo_root)
                 archive = cns_chat_store.ChatArchive(ctx.repo_root)
                 res = archive.start_new_phase(reason=reason)
@@ -18579,6 +18715,14 @@ def create_live_server(
                 return
 
             if route_path == "/api/settings":
+                qs_set = urllib.parse.parse_qs(parsed.query)
+                req_repo_set = (qs_set.get("repo") or [""])[0].strip()
+                if req_repo_set and not parsed.path.startswith("/api/repos/"):
+                    found_ctx = repo_registry.get(req_repo_set)
+                    if found_ctx is None:
+                        self._send_json(404, {"error": "unknown_repo", "repo_id": req_repo_set})
+                        return
+                    ctx = found_ctx
                 if not ctx.writable:
                     self._send_readonly_error(ctx, "update settings")
                     return
@@ -18594,7 +18738,7 @@ def create_live_server(
                             403,
                             {
                                 "error": "global_settings_blocked",
-                                "message": "Global ~/.eos/settings.json writes are blocked from joined or untrusted repository contexts; use scope='repo'.",
+                                "message": "Global ~/.cns/settings.json writes are blocked from joined or untrusted repository contexts; use scope='repo'.",
                             },
                         )
                         return
@@ -18653,48 +18797,83 @@ def create_live_server(
                         self._send_json(400, {"error": "invalid_finops_settings", "message": "; ".join(fn_errs)})
                         return
 
+                wt_in: dict[str, Any] | None = None
+                if "worktrees" in body and body.get("worktrees") is not None:
+                    if not isinstance(body.get("worktrees"), dict):
+                        self._send_json(400, {"error": "invalid_worktrees_settings", "message": "worktrees must be a mapping"})
+                        return
+                    wt_in = dict(body["worktrees"])
+                    wt_errs = cns_config.validate_worktrees_config({"worktrees": wt_in})
+                    if wt_errs:
+                        self._send_json(400, {"error": "invalid_worktrees_settings", "message": "; ".join(wt_errs)})
+                        return
+
+                amb_in: dict[str, Any] | None = None
+                if "ambient" in body and body.get("ambient") is not None:
+                    if not isinstance(body.get("ambient"), dict):
+                        self._send_json(400, {"error": "invalid_ambient_settings", "message": "ambient must be a mapping"})
+                        return
+                    amb_in = dict(body["ambient"])
+                    amb_errs = cns_config.validate_ambient_config({"ambient": amb_in})
+                    if amb_errs:
+                        self._send_json(400, {"error": "invalid_ambient_settings", "message": "; ".join(amb_errs)})
+                        return
+
                 _repo_cfg_post_keys = {
                     "preflight",
                     "finops",
                     "finops_auto_ingest_enabled",
                     "finops_auto_ingest_cooldown_minutes",
                     "finops_billing_mode",
+                    "worktrees",
+                    "ambient",
+                    "expected_sha256",
                 }
+                has_repo_cfg_updates = any(x is not None for x in (pf_in, finops_in, wt_in, amb_in))
+                if scope == "global" and has_repo_cfg_updates:
+                    self._send_json(
+                        400,
+                        {
+                            "error": "scope_mismatch",
+                            "message": "Repository settings (preflight, finops, worktrees, ambient) require scope='repo'.",
+                        },
+                    )
+                    return
+
                 body_for_chat = {k: v for k, v in body.items() if k not in _repo_cfg_post_keys}
                 has_chat_updates = any(k not in ("scope",) for k in body_for_chat)
 
-                # Pre-validate repo config target and chat settings BEFORE writing either file
-                # so a 400/403 error never leaves a partial write to cns/cns_repo_config.yaml.
+                # Enforce multi_user leader RBAC before any repo config writes.
+                if has_repo_cfg_updates:
+                    repo_cfg_rb = cns_config.load_repo_config(ctx.config_path, repo_root=ctx.repo_root)
+                    team_cfg_rb = cns_config.load_team_config(repo_cfg_rb)
+                    local_ident_rb, actor_handle_rb = ctx.resolve_local_actor(body, keys=("actor", "by", "by_handle"))
+                    if team_cfg_rb.get("mode") == "multi_user" and str(local_ident_rb.get("role") or "").lower() != "leader":
+                        self._send_json(
+                            403,
+                            {
+                                "error": "leader_required",
+                                "message": f"Leader role required to update repository settings (actor={actor_handle_rb}).",
+                            },
+                        )
+                        return
+
+                expected_sha256 = (
+                    str(body.get("expected_sha256"))
+                    if ("expected_sha256" in body and body.get("expected_sha256") is not None)
+                    else None
+                )
+
+                # Pre-validate chat settings and repo config path before mutating either file.
                 cfg_p: Path | None = None
-                cur_cfg_to_write: dict[str, Any] | None = None
-                if pf_in is not None or finops_in is not None:
-                    cfg_p = cns_config.resolve_repo_config_file(ctx.repo_root)
+                if has_repo_cfg_updates:
+                    cfg_p = ctx.config_path or cns_config.resolve_repo_config_file(ctx.repo_root)
                     if cfg_p is None:
-                        cfg_p = ctx.repo_root / "cns" / "cns_repo_config.yaml"
+                        cfg_dir = cns_config.resolve_runtime_dir(ctx.repo_root)
+                        cfg_p = cfg_dir / "cns_repo_config.yaml"
                     if cfg_p.is_symlink():
                         self._send_json(403, {"error": "symlink_config", "message": "Refusing symlinked repo config"})
                         return
-                    cur_cfg = (
-                        cns_config.yaml_safe_load(cfg_p.read_text(encoding="utf-8"))
-                        if cfg_p.is_file()
-                        else {}
-                    )
-                    if not isinstance(cur_cfg, dict):
-                        cur_cfg = {}
-                    if pf_in is not None:
-                        cur_cfg["preflight"] = cns_config.load_preflight_config({"preflight": pf_in})
-                    if finops_in is not None:
-                        merged_finops = dict(cur_cfg.get("finops")) if isinstance(cur_cfg.get("finops"), dict) else {}
-                        prev_bm = _normalize_billing_mode(merged_finops.get("billing_mode"))
-                        merged_finops.update(finops_in)
-                        normalized_finops = dict(cns_config.load_finops_config({"finops": merged_finops}))
-                        if not finops_config_supports_bm:
-                            if finops_bm_override is not None:
-                                normalized_finops["billing_mode"] = finops_bm_override
-                            elif prev_bm is not None:
-                                normalized_finops["billing_mode"] = prev_bm
-                        cur_cfg["finops"] = normalized_finops
-                    cur_cfg_to_write = cur_cfg
 
                 if has_chat_updates:
                     try:
@@ -18703,25 +18882,69 @@ def create_live_server(
                         self._send_json(400, {"error": "invalid_settings", "message": str(exc)})
                         return
 
+                if cfg_p is not None and has_repo_cfg_updates:
+                    with cns_config.repo_config_write_guard(ctx.repo_root):
+                        if cfg_p.is_symlink():
+                            self._send_json(403, {"error": "symlink_config", "message": "Refusing symlinked repo config"})
+                            return
+                        raw_existing = cfg_p.read_text(encoding="utf-8") if cfg_p.is_file() else ""
+                        cur_sha256 = hashlib.sha256(raw_existing.encode("utf-8")).hexdigest() if raw_existing else ""
+                        if expected_sha256 is not None and expected_sha256 != cur_sha256:
+                            self._send_json(
+                                409,
+                                {
+                                    "error": "settings_conflict",
+                                    "message": "Repository config changed concurrently; reload Settings and retry.",
+                                },
+                            )
+                            return
+                        cur_cfg = cns_config.yaml_safe_load(raw_existing) if raw_existing else {}
+                        if not isinstance(cur_cfg, dict):
+                            cur_cfg = {}
+                        if pf_in is not None:
+                            cur_cfg["preflight"] = cns_config.load_preflight_config({"preflight": pf_in})
+                        if finops_in is not None:
+                            merged_finops = dict(cur_cfg.get("finops")) if isinstance(cur_cfg.get("finops"), dict) else {}
+                            prev_bm = _normalize_billing_mode(merged_finops.get("billing_mode"))
+                            merged_finops.update(finops_in)
+                            normalized_finops = dict(cns_config.load_finops_config({"finops": merged_finops}))
+                            if not finops_config_supports_bm:
+                                if finops_bm_override is not None:
+                                    normalized_finops["billing_mode"] = finops_bm_override
+                                elif prev_bm is not None:
+                                    normalized_finops["billing_mode"] = prev_bm
+                            cur_cfg["finops"] = normalized_finops
+                        if wt_in is not None:
+                            merged_wt = dict(cur_cfg.get("worktrees")) if isinstance(cur_cfg.get("worktrees"), dict) else {}
+                            merged_wt.update(wt_in)
+                            wt_merge_errs = cns_config.validate_worktrees_config({"worktrees": merged_wt})
+                            if wt_merge_errs:
+                                self._send_json(400, {"error": "invalid_worktrees_settings", "message": "; ".join(wt_merge_errs)})
+                                return
+                            cur_cfg["worktrees"] = merged_wt
+                        if amb_in is not None:
+                            merged_amb = dict(cur_cfg.get("ambient")) if isinstance(cur_cfg.get("ambient"), dict) else {}
+                            merged_amb.update(amb_in)
+                            amb_merge_errs = cns_config.validate_ambient_config({"ambient": merged_amb})
+                            if amb_merge_errs:
+                                self._send_json(400, {"error": "invalid_ambient_settings", "message": "; ".join(amb_merge_errs)})
+                                return
+                            cur_cfg["ambient"] = merged_amb
+                        cns_config._atomic_write_yaml_mapping(cfg_p, cur_cfg)
+                        cns_config._CONFIG = None
+                        cns_config._REPO_CONFIG_CACHE.clear()
+                    ctx.invalidate_cache()
+                    clear_streams_settings_cache(repo_root=ctx.repo_root)
+
                 try:
                     if has_chat_updates:
                         updated = cns_chat_store.save_settings(ctx.repo_root, body_for_chat, scope=scope)
+                        ctx.invalidate_cache()
                     else:
                         updated = cns_chat_store.load_settings(ctx.repo_root)
                 except ValueError as exc:
                     self._send_json(400, {"error": "invalid_settings", "message": str(exc)})
                     return
-
-                if cfg_p is not None and cur_cfg_to_write is not None:
-                    cfg_p.parent.mkdir(parents=True, exist_ok=True)
-                    import yaml as _yaml_pf  # noqa: PLC0415
-                    from _atomic import atomic_write_text as _awt_pf  # noqa: PLC0415
-
-                    _awt_pf(cfg_p, _yaml_pf.safe_dump(cur_cfg_to_write, sort_keys=False, allow_unicode=True), encoding="utf-8")
-                    ctx.invalidate_cache()
-                    clear_streams_settings_cache(repo_root=ctx.repo_root)
-                elif has_chat_updates:
-                    ctx.invalidate_cache()
 
                 self._send_json(200, {"ok": True, "settings": _enrich_settings_payload(updated, repo_root=ctx.repo_root)})
                 return
@@ -18746,7 +18969,7 @@ def create_live_server(
                         {
                             "ok": False,
                             "error": "global_settings_blocked",
-                            "message": "Global ~/.eos/settings.json writes are blocked from joined or untrusted repository contexts; use scope='repo'.",
+                            "message": "Global ~/.cns/settings.json writes are blocked from joined or untrusted repository contexts; use scope='repo'.",
                         },
                     )
                     return
@@ -19004,9 +19227,14 @@ def create_live_server(
                     self._send_json(status_code, {"error": err_code, "message": str(exc)})
                     return
                 ctx.invalidate_cache()
+                resolved_bp = self._resolve_request_viewer_or_400(ctx, urllib.parse.parse_qs(parsed.query))
+                if resolved_bp is None:
+                    return
+                req_viewer_bp, _ = resolved_bp
                 self._send_json(
                     200,
-                    {"ok": True, "entry": entry, "board": ctx.collect_enriched_board()},
+                    {"ok": True, "entry": entry, "board": ctx.collect_enriched_board(viewer=req_viewer_bp)},
+                    vary=_SCOPE_VARY_HEADERS,
                 )
                 return
 
@@ -19043,7 +19271,15 @@ def create_live_server(
                     self._send_json(400, {"error": "invalid_ack", "message": str(exc)})
                     return
                 ctx.invalidate_cache()
-                self._send_json(200, {"ok": True, "ack": ack_res, "board": ctx.collect_enriched_board()})
+                resolved_ba = self._resolve_request_viewer_or_400(ctx, urllib.parse.parse_qs(parsed.query))
+                if resolved_ba is None:
+                    return
+                req_viewer_ba, _ = resolved_ba
+                self._send_json(
+                    200,
+                    {"ok": True, "ack": ack_res, "board": ctx.collect_enriched_board(viewer=req_viewer_ba)},
+                    vary=_SCOPE_VARY_HEADERS,
+                )
                 return
 
             if route_path == "/api/board/moderate":
@@ -19087,7 +19323,15 @@ def create_live_server(
                     self._send_json(400, {"error": "invalid_moderation", "message": str(exc)})
                     return
                 ctx.invalidate_cache()
-                self._send_json(200, {"ok": True, "item": item_res, "board": ctx.collect_enriched_board()})
+                resolved_bm = self._resolve_request_viewer_or_400(ctx, urllib.parse.parse_qs(parsed.query))
+                if resolved_bm is None:
+                    return
+                req_viewer_bm, _ = resolved_bm
+                self._send_json(
+                    200,
+                    {"ok": True, "item": item_res, "board": ctx.collect_enriched_board(viewer=req_viewer_bm)},
+                    vary=_SCOPE_VARY_HEADERS,
+                )
                 return
 
             if route_path == "/api/board/identity":
@@ -19223,14 +19467,19 @@ def create_live_server(
                     cns_board.board_dir(ctx.repo_root),
                     repo_cfg,
                 )
+                resolved_bid = self._resolve_request_viewer_or_400(ctx, urllib.parse.parse_qs(parsed.query))
+                if resolved_bid is None:
+                    return
+                req_viewer_bid, _ = resolved_bid
                 self._send_json(
                     200,
                     {
                         "ok": True,
                         "user": user_rec,
                         "local_identity": eff_ident,
-                        "board": ctx.collect_enriched_board(),
+                        "board": ctx.collect_enriched_board(viewer=req_viewer_bid),
                     },
+                    vary=_SCOPE_VARY_HEADERS,
                 )
                 return
 
@@ -19259,7 +19508,15 @@ def create_live_server(
                     self._send_json(400, {"error": "invalid_governance", "message": str(exc)})
                     return
                 ctx.invalidate_cache()
-                self._send_json(200, {"ok": True, **gov_res, "board": ctx.collect_enriched_board()})
+                resolved_bg = self._resolve_request_viewer_or_400(ctx, urllib.parse.parse_qs(parsed.query))
+                if resolved_bg is None:
+                    return
+                req_viewer_bg, _ = resolved_bg
+                self._send_json(
+                    200,
+                    {"ok": True, **gov_res, "board": ctx.collect_enriched_board(viewer=req_viewer_bg)},
+                    vary=_SCOPE_VARY_HEADERS,
+                )
                 return
 
             if route_path == "/api/board/device":
@@ -19286,7 +19543,11 @@ def create_live_server(
                 with cns_board._BOARD_FILE_CACHE_LOCK:
                     cns_board._DEVICE_PROFILE_CACHE.clear()
                 ctx.invalidate_cache()
-                enriched_board = ctx.collect_enriched_board()
+                resolved_bd = self._resolve_request_viewer_or_400(ctx, urllib.parse.parse_qs(parsed.query))
+                if resolved_bd is None:
+                    return
+                req_viewer_bd, _ = resolved_bd
+                enriched_board = ctx.collect_enriched_board(viewer=req_viewer_bd)
                 self._send_json(
                     200,
                     {
@@ -19298,6 +19559,7 @@ def create_live_server(
                         "usage_24h": enriched_board.get("usage_24h") or {},
                         "board": enriched_board,
                     },
+                    vary=_SCOPE_VARY_HEADERS,
                 )
                 return
 
@@ -19336,7 +19598,15 @@ def create_live_server(
                     self._send_json(400, {"error": "invalid_invite", "message": str(exc)})
                     return
                 ctx.invalidate_cache()
-                self._send_json(200, {"ok": True, "invite": inv_res, "board": ctx.collect_enriched_board()})
+                resolved_binv = self._resolve_request_viewer_or_400(ctx, urllib.parse.parse_qs(parsed.query))
+                if resolved_binv is None:
+                    return
+                req_viewer_binv, _ = resolved_binv
+                self._send_json(
+                    200,
+                    {"ok": True, "invite": inv_res, "board": ctx.collect_enriched_board(viewer=req_viewer_binv)},
+                    vary=_SCOPE_VARY_HEADERS,
+                )
                 return
 
             if route_path == "/api/board/kick":
@@ -19444,8 +19714,16 @@ def create_live_server(
 
                 kick_res["reclaimed_cards"] = reclaimed_cards
                 ctx.invalidate_cache()
-                fresh = ctx.get_snapshot(force=True, lite=True)
-                self._send_json(200, {"ok": True, **kick_res, "board": fresh.get("board"), "snapshot": fresh})
+                resolved_bk = self._resolve_request_viewer_or_400(ctx, urllib.parse.parse_qs(parsed.query))
+                if resolved_bk is None:
+                    return
+                req_viewer_bk, _ = resolved_bk
+                fresh = ctx.get_snapshot(force=True, lite=True, viewer=req_viewer_bk)
+                self._send_json(
+                    200,
+                    {"ok": True, **kick_res, "board": fresh.get("board"), "snapshot": fresh},
+                    vary=_SCOPE_VARY_HEADERS,
+                )
                 return
 
             if route_path == "/api/board/pause":
@@ -19468,9 +19746,14 @@ def create_live_server(
                     self._send_json(400, {"error": "invalid_pause", "message": str(exc)})
                     return
                 ctx.invalidate_cache()
+                resolved_bpa = self._resolve_request_viewer_or_400(ctx, urllib.parse.parse_qs(parsed.query))
+                if resolved_bpa is None:
+                    return
+                req_viewer_bpa, _ = resolved_bpa
                 self._send_json(
                     200,
-                    {"ok": True, **res, "board": ctx.collect_enriched_board()},
+                    {"ok": True, **res, "board": ctx.collect_enriched_board(viewer=req_viewer_bpa)},
+                    vary=_SCOPE_VARY_HEADERS,
                 )
                 return
 
@@ -19494,9 +19777,14 @@ def create_live_server(
                     self._send_json(403, {"error": "forbidden", "message": str(exc)})
                     return
                 ctx.invalidate_cache()
+                resolved_bre = self._resolve_request_viewer_or_400(ctx, urllib.parse.parse_qs(parsed.query))
+                if resolved_bre is None:
+                    return
+                req_viewer_bre, _ = resolved_bre
                 self._send_json(
                     200,
-                    {"ok": True, **res, "board": ctx.collect_enriched_board()},
+                    {"ok": True, **res, "board": ctx.collect_enriched_board(viewer=req_viewer_bre)},
+                    vary=_SCOPE_VARY_HEADERS,
                 )
                 return
 
@@ -19542,7 +19830,7 @@ def create_live_server(
                     except (TypeError, ValueError):
                         self._send_json(400, {"error": "invalid_grace_seconds", "message": "grace_seconds must be a finite number."})
                         return
-                    eff_reason = raw_reason or "Emergency stop triggered from EOS Dashboard"
+                    eff_reason = raw_reason or "Emergency stop triggered from SwarmCNS Dashboard"
                     try:
                         ks_res = cns_board.trigger_kill_switch(
                             ctx.repo_root,
@@ -19555,14 +19843,31 @@ def create_live_server(
                         self._send_json(400, {"error": "kill_switch_failed", "message": str(exc)})
                         return
                 else:
-                    eff_reason = raw_reason or "Kill-switch cleared from EOS Dashboard"
+                    ks_repo_cfg = cns_config.load_repo_config(ctx.config_path, repo_root=ctx.repo_root)
+                    ks_team_cfg = cns_config.load_team_config(ks_repo_cfg)
+                    ks_ident, _ = ctx.resolve_local_actor(body, keys=("actor", "by", "by_handle"))
+                    if ks_team_cfg.get("mode") == "multi_user" and not cns_config.can_override_pause(
+                        str(ks_ident.get("role") or "").lower()
+                    ):
+                        self._send_json(
+                            403,
+                            {
+                                "error": "leader_required",
+                                "message": f"Only team leader can clear the kill-switch (actor={actor_handle}).",
+                            },
+                        )
+                        return
+                    eff_reason = raw_reason or "Kill-switch cleared from SwarmCNS Dashboard"
                     try:
                         ks_res = cns_board.clear_kill_switch(
                             ctx.repo_root,
                             actor=actor_handle,
                             reason=eff_reason,
                         )
-                    except (cns_board.BoardPolicyError, ValueError) as exc:
+                    except cns_board.BoardPolicyError as exc:
+                        self._send_json(403, {"error": "leader_required", "message": str(exc)})
+                        return
+                    except ValueError as exc:
                         self._send_json(400, {"error": "kill_switch_failed", "message": str(exc)})
                         return
                 ctx.invalidate_cache()
@@ -19654,35 +19959,69 @@ def create_live_server(
                     return
                 if not self._check_csrf(ctx):
                     return
+                resolved_arc = self._resolve_request_viewer_or_400(ctx, urllib.parse.parse_qs(parsed.query))
+                if resolved_arc is None:
+                    return
+                req_viewer_arc, _ = resolved_arc
                 body = self._read_json_body()
                 if body is None:
                     return
                 if not body.get("confirm"):
-                    self._send_json(400, {"error": "confirmation_required", "message": "Archiving requires explicit confirmation (`confirm: true`)."})
+                    self._send_json(
+                        400,
+                        {"error": "confirmation_required", "message": "Archiving requires explicit confirmation (`confirm: true`)."},
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
                     return
                 _, actor_handle = ctx.resolve_local_actor(body, keys=("archived_by", "by", "by_handle"))
+                arc_handle, arc_role, _arc_rank, arc_team_cfg = cns_board._resolve_control_actor(ctx.repo_root, actor_handle)
+                if arc_team_cfg["mode"] == "multi_user" and not cns_config.can_override_pause(arc_role):
+                    self._send_json(
+                        403,
+                        {
+                            "error": "forbidden",
+                            "message": f"Only team leader can archive the board (got {arc_handle!r}, role={arc_role!r}).",
+                        },
+                        vary=_SCOPE_VARY_HEADERS,
+                    )
+                    return
+                force_flag = bool(body.get("force", False))
+                expected_last_msg_id = (
+                    str(body.get("expected_last_msg_id"))
+                    if ("expected_last_msg_id" in body and body.get("expected_last_msg_id") is not None)
+                    else None
+                )
                 try:
                     res = _call_with_accepted_kwargs(
                         cns_board.archive_board,
                         {
                             "repo_root": ctx.repo_root,
-                            "reason": str(body.get("reason") or "Archived from EOS Dashboard"),
+                            "reason": str(body.get("reason") or "Archived from SwarmCNS Dashboard"),
                             "archived_by": actor_handle,
                             "epic": str(body.get("epic") or "").strip() or None,
                             "clear_released_presence": bool(body.get("clear_released_presence", True)),
-                            "force": bool(body.get("force", False)),
+                            "force": force_flag,
+                            "expected_last_msg_id": expected_last_msg_id,
                         },
                     )
+                except cns_board.BoardArchiveConflictError as exc:
+                    self._send_json(409, {"error": "archive_conflict", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS)
+                    return
                 except cns_board.BoardPolicyError as exc:
-                    self._send_json(409, {"error": "archive_blocked", "message": str(exc)})
+                    err_txt = str(exc)
+                    if "Only team leader" in err_txt:
+                        self._send_json(403, {"error": "forbidden", "message": err_txt}, vary=_SCOPE_VARY_HEADERS)
+                    else:
+                        self._send_json(409, {"error": "archive_blocked", "message": err_txt}, vary=_SCOPE_VARY_HEADERS)
                     return
                 except ValueError as exc:
-                    self._send_json(400, {"error": "invalid_archive", "message": str(exc)})
+                    self._send_json(400, {"error": "invalid_archive", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS)
                     return
                 ctx.invalidate_cache()
                 self._send_json(
                     200,
-                    {"ok": True, **res, "board": ctx.collect_enriched_board()},
+                    {"ok": True, **res, "board": ctx.collect_enriched_board(viewer=req_viewer_arc)},
+                    vary=_SCOPE_VARY_HEADERS,
                 )
                 return
 
@@ -19783,7 +20122,7 @@ def create_live_server(
                 if priv_reason:
                     self._send_json(403, {"error": "forbidden_path", "message": priv_reason})
                     return
-                reason = str(body.get("reason") or "Reclaimed from EOS Dashboard").strip()
+                reason = str(body.get("reason") or "Reclaimed from SwarmCNS Dashboard").strip()
                 force_flag = bool(body.get("force", False))
                 to_status = str(body.get("to_status") or "").strip() or None
                 snap = ctx.get_snapshot(force=True, lite=True)
@@ -20786,19 +21125,23 @@ def create_live_server(
                     return
                 if not self._check_csrf(ctx):
                     return
+                resolved_wt = self._resolve_request_viewer_or_400(ctx, qs_post)
+                if resolved_wt is None:
+                    return
+                req_viewer_wt, req_excl_wt = resolved_wt
                 body = self._read_json_body()
                 if body is None:
                     return
                 if cns_worktree is None:
-                    self._send_json(503, {"error": "worktree_module_unavailable"})
+                    self._send_json(503, {"error": "worktree_module_unavailable"}, vary=_SCOPE_VARY_HEADERS)
                     return
                 confirm = body.get("confirm") is True
                 try:
                     t_branch = _validate_safe_git_ref(body.get("target_branch"))
                 except ValueError as exc:
-                    self._send_json(400, {"error": "invalid_target_branch", "message": str(exc)})
+                    self._send_json(400, {"error": "invalid_target_branch", "message": str(exc)}, vary=_SCOPE_VARY_HEADERS)
                     return
-                bindings = _collect_worktree_bindings(ctx)
+                bindings = _collect_worktree_bindings(ctx, viewer=req_viewer_wt, exclude_private=req_excl_wt)
                 gc_res = cns_worktree.gc_worktrees(
                     ctx.repo_root,
                     card_statuses=bindings["all_card_statuses"],
@@ -20810,7 +21153,7 @@ def create_live_server(
                 pub_uids = set(bindings["public_cards_by_uid"].keys()) | set(bindings["public_cards_by_id"].keys())
                 priv_ids = bindings["private_card_ids"] | bindings.get("private_epic_ids", set())
                 wt_branch_by_path: dict[str, str] = {}
-                if ctx.exclude_private:
+                if req_excl_wt:
                     wt_branch_by_path = {
                         str(w.get("path") or ""): str(w.get("branch") or "")
                         for w in cns_worktree.discover_worktrees(ctx.repo_root, target_branch=t_branch)
@@ -20823,7 +21166,7 @@ def create_live_server(
                         if not isinstance(item, dict):
                             continue
                         rec = dict(item)
-                        if ctx.exclude_private:
+                        if req_excl_wt:
                             rec_path = str(rec.get("path") or "")
                             try:
                                 rec_path_norm = str(Path(rec_path).expanduser().resolve()) if rec_path else ""
@@ -20889,6 +21232,7 @@ def create_live_server(
                         "removed": _sanitize_gc_entries(gc_res.get("removed") or []),
                         "skipped": _sanitize_gc_entries(gc_res.get("skipped") or []),
                     },
+                    vary=_SCOPE_VARY_HEADERS,
                 )
                 return
 

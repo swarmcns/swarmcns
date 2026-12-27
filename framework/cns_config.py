@@ -2312,6 +2312,45 @@ def load_all_stream_settings(
     return out
 
 
+_REPO_CONFIG_WRITE_LOCK = threading.Lock()
+
+
+@contextmanager
+def repo_config_write_guard(repo_root: Path | str) -> Iterator[None]:
+    """Serialize repo-config read-modify-write across threads and processes via flock."""
+    with _REPO_CONFIG_WRITE_LOCK:
+        state_dir = resolve_repo_state_dir(repo_root, ".cns-local", ".eos-local")
+        state_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = state_dir / "repo_config.lock"
+        fd: int | None = None
+        _fcntl_mod: Any = None
+        try:
+            import fcntl as _fcntl_mod  # noqa: PLC0415
+        except ImportError:
+            _fcntl_mod = None
+        if _fcntl_mod is not None:
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(lock_path), flags, 0o600)
+            try:
+                _fcntl_mod.flock(fd, _fcntl_mod.LOCK_EX)
+            except Exception:
+                os.close(fd)
+                raise
+        try:
+            yield
+        finally:
+            if fd is not None:
+                try:
+                    if _fcntl_mod is not None:
+                        _fcntl_mod.flock(fd, _fcntl_mod.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
 def _atomic_write_yaml_mapping(path: Path, data: dict[str, Any], *, mode: int | None = None) -> None:
     if path.is_symlink():
         raise SwarmCNSConfigError(f"Refusing symlinked stream config at {path}")
