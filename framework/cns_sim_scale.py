@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import heapq
 import json
 import math
@@ -968,7 +969,16 @@ def _run_merge_train_tier_b(tmp_root: Path) -> dict[str, Any]:
             _spi_write_text(mt_repo, "src/mt/shared.txt", "clean-branch-0\n")
         _git(mt_repo, "add", "src/mt")
         _git(mt_repo, "commit", "-m", f"feat: clean {i:02d}")
-        cns_merge_train.enqueue_branch(mt_repo, br, card_id=f"MT-{i:02d}", epic=EPIC_SIM_ID, agent=f"mt-{i}")
+        br_sha = _git(mt_repo, "rev-parse", "HEAD").stdout.strip()
+        receipt_sha = f"sha256:{hashlib.sha256(f'{br}:{br_sha}'.encode('utf-8')).hexdigest()}"
+        cns_merge_train.enqueue_branch(
+            mt_repo,
+            br,
+            card_id=f"MT-{i:02d}",
+            epic=EPIC_SIM_ID,
+            agent=f"mt-{i}",
+            verify_receipt_sha=receipt_sha,
+        )
         branches.append(br)
 
     poison_br = "feat/poison-conflict"
@@ -976,7 +986,16 @@ def _run_merge_train_tier_b(tmp_root: Path) -> dict[str, Any]:
     _spi_write_text(mt_repo, "src/mt/shared.txt", "poison-conflict-body\n")
     _git(mt_repo, "add", "src/mt/shared.txt")
     _git(mt_repo, "commit", "-m", "feat: poison conflicting edit")
-    cns_merge_train.enqueue_branch(mt_repo, poison_br, card_id="MT-POISON", epic=EPIC_SIM_ID, agent="mt-poison")
+    poison_sha = _git(mt_repo, "rev-parse", "HEAD").stdout.strip()
+    poison_receipt = f"sha256:{hashlib.sha256(f'{poison_br}:{poison_sha}'.encode('utf-8')).hexdigest()}"
+    cns_merge_train.enqueue_branch(
+        mt_repo,
+        poison_br,
+        card_id="MT-POISON",
+        epic=EPIC_SIM_ID,
+        agent="mt-poison",
+        verify_receipt_sha=poison_receipt,
+    )
     _git(mt_repo, "checkout", "main")
 
     t0 = time.perf_counter()
