@@ -663,6 +663,21 @@
     repoPurposeSaving: false,
     repoPurposeStatusMsg: "",
     repoPurposeStatusKind: "",
+    podsPlanData: null,
+    podsPlanLoading: false,
+    podsPlanError: "",
+    podsPlanRepo: null,
+    podsPlanAgents: 25,
+    podsPlanPodsOverride: "",
+    podsPlanRelocateEpics: true,
+    podsPlanSeq: 0,
+    podsDoctorData: null,
+    podsDoctorLoading: false,
+    podsDoctorError: "",
+    podsDoctorRepo: null,
+    podsBootstrapping: false,
+    podsStatusMsg: "",
+    podsStatusKind: "",
     desktopAlertsEnabled: (() => {
       try {
         return localStorage.getItem("eos-desktop-alerts") === "1";
@@ -31482,6 +31497,734 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
   }
   // --- /Settings: Repository Purpose ---
 
+  // --- Settings: Hyperscale Pods ---
+  const PODS_WIZARD_DEFAULT_AGENTS = 25;
+  const PODS_WIZARD_MIN_AGENTS = 1;
+  const PODS_WIZARD_MAX_AGENTS = 100000;
+  const PODS_WIZARD_PRESETS = [10, 250, 2500, 10000];
+
+  function getPodsApiEndpoint(kind) {
+    if (RUNTIME) {
+      if (kind === "plan" && typeof RUNTIME.pods_plan_api === "string" && RUNTIME.pods_plan_api) {
+        return RUNTIME.pods_plan_api;
+      }
+      if (kind === "doctor" && typeof RUNTIME.pods_doctor_api === "string" && RUNTIME.pods_doctor_api) {
+        return RUNTIME.pods_doctor_api;
+      }
+      if (kind === "bootstrap" && typeof RUNTIME.pods_bootstrap_api === "string" && RUNTIME.pods_bootstrap_api) {
+        return RUNTIME.pods_bootstrap_api;
+      }
+    }
+    return `${getPrivacyApiPrefix()}/pods/${kind}`;
+  }
+
+  function clampPodsAgents(raw) {
+    const num = Number.parseInt(String(raw == null ? "" : raw).trim(), 10);
+    if (!Number.isFinite(num) || num < PODS_WIZARD_MIN_AGENTS) return PODS_WIZARD_DEFAULT_AGENTS;
+    return Math.min(PODS_WIZARD_MAX_AGENTS, num);
+  }
+
+  function parsePodsOverride(raw) {
+    const txt = String(raw == null ? "" : raw).trim();
+    if (!txt) return null;
+    const num = Number.parseInt(txt, 10);
+    if (!Number.isFinite(num) || num < 1) return null;
+    return Math.min(1000, num);
+  }
+
+  function normalizePodsTier(rawPlan) {
+    if (!rawPlan || typeof rawPlan !== "object") return 0;
+    const tv = rawPlan.recommended_tier;
+    if (tv === 2 || tv === "2" || tv === "tier_2" || tv === "tier2") return 2;
+    if (tv === 1 || tv === "1" || tv === "tier_1" || tv === "tier1") return 1;
+    if (tv === 0 || tv === "0" || tv === "tier_0" || tv === "tier0") return 0;
+    const agents = clampPodsAgents(rawPlan.target_agents);
+    if (agents > 1000) return 2;
+    if (agents > 20) return 1;
+    return 0;
+  }
+
+  function getPodsTierBadgeLabel(tierNum) {
+    if (tierNum === 2) return t("pods_wizard.tier_2_badge");
+    if (tierNum === 1) return t("pods_wizard.tier_1_badge");
+    return t("pods_wizard.tier_0_badge");
+  }
+
+  function buildPodsCliCommands(targetAgents, podCount, firstPodId) {
+    const n = clampPodsAgents(targetAgents);
+    const podsFlag = podCount && podCount > 0 ? ` --pods ${podCount}` : "";
+    const drainPod = (typeof firstPodId === "string" && firstPodId.trim()) ? firstPodId.trim() : "pod-1";
+    return {
+      plan: `cns pod plan --agents ${n}${podsFlag}`,
+      bootstrap: `cns pod bootstrap --agents ${n}${podsFlag} --apply`,
+      doctor: "cns pod doctor",
+      drain: `cns pod drain ${drainPod} --to-pod default --apply`,
+      undo: `cns pod drain ${drainPod} --to-pod default --apply`,
+    };
+  }
+
+  function computeClientPodsPlan(targetAgents, requestedPods) {
+    const agents = clampPodsAgents(targetAgents);
+    const override = parsePodsOverride(requestedPods);
+    let tier = 0;
+    let mode = "single_repo";
+    let recPods = 1;
+    let maxPerPod = 20;
+    let depth = 1;
+    if (agents > 1000 || (override !== null && override >= 2)) {
+      tier = 2;
+      mode = "multi_pod";
+      recPods = override !== null ? override : Math.max(2, Math.ceil(agents / 500));
+      maxPerPod = Math.max(1, Math.ceil(agents / recPods));
+      depth = 4;
+    } else if (agents > 20) {
+      tier = 1;
+      mode = "single_repo_sharded";
+      recPods = override !== null ? override : 1;
+      maxPerPod = 1000;
+      depth = 2;
+    }
+    const cli = buildPodsCliCommands(agents, override, "pod-1");
+    return {
+      target_agents: agents,
+      recommended_tier: tier,
+      recommended_mode: mode,
+      recommended_pods: recPods,
+      max_agents_per_pod: maxPerPod,
+      escalation_depth: depth,
+      tiers: [],
+      assignments: [],
+      cli_commands: cli,
+      summary: "",
+    };
+  }
+
+  function canEditPodsWizard() {
+    if (!isLivePrivacyApiAvailable()) return false;
+    if (!RUNTIME || !RUNTIME.writable || RUNTIME.untrusted_forced_readonly) return false;
+    const data = state.podsPlanData;
+    if (!data || data.writable === false || data.can_edit === false) return false;
+    return true;
+  }
+
+  function getActivePodsPlan() {
+    const data = state.podsPlanData;
+    if (isLivePrivacyApiAvailable() && data && data.plan && typeof data.plan === "object") {
+      return data.plan;
+    }
+    return computeClientPodsPlan(state.podsPlanAgents, state.podsPlanPodsOverride);
+  }
+
+  async function fetchPodsPlan(agents, pods, force) {
+    const nextAgents = clampPodsAgents(agents != null ? agents : state.podsPlanAgents);
+    const nextOverride = pods !== undefined ? String(pods == null ? "" : pods).trim() : String(state.podsPlanPodsOverride || "").trim();
+    state.podsPlanAgents = nextAgents;
+    state.podsPlanPodsOverride = nextOverride;
+
+    if (!isLivePrivacyApiAvailable()) {
+      state.podsPlanData = null;
+      state.podsPlanError = "";
+      state.podsPlanLoading = false;
+      if (_HAS_DOCUMENT) {
+        const host = document.getElementById("settingsPodsWizardMount");
+        if (host) renderPodsWizardPanel(host);
+      }
+      return null;
+    }
+    if (state.podsPlanLoading && !force) return state.podsPlanData;
+    const reqRepo = getActiveRepoId();
+    const seq = (Number(state.podsPlanSeq) || 0) + 1;
+    state.podsPlanSeq = seq;
+    state.podsPlanLoading = true;
+    state.podsPlanError = "";
+    state.podsPlanRepo = reqRepo;
+
+    const params = new URLSearchParams();
+    params.set("agents", String(nextAgents));
+    const parsedPods = parsePodsOverride(nextOverride);
+    if (parsedPods !== null) params.set("pods", String(parsedPods));
+
+    try {
+      const res = await fetch(`${getPodsApiEndpoint("plan")}?${params.toString()}`, { cache: "no-store" });
+      if (typeof checkResponseBootAndCsrf === "function") checkResponseBootAndCsrf(res);
+      let data = null;
+      try { data = await res.json(); } catch (_err) { data = null; }
+      if (getActiveRepoId() !== reqRepo || state.podsPlanSeq !== seq) return null;
+      if (!res.ok || !data || data.ok === false) {
+        if (res.status === 503 || res.status === 404) {
+          state.podsPlanError = t("pods_wizard.unavailable");
+        } else {
+          state.podsPlanError = (data && data.message) ? String(data.message) : t("pods_wizard.error_plan");
+        }
+        state.podsPlanData = null;
+        return null;
+      }
+      state.podsPlanData = data;
+      return data;
+    } catch (_err) {
+      if (getActiveRepoId() !== reqRepo || state.podsPlanSeq !== seq) return null;
+      state.podsPlanError = t("pods_wizard.error_plan");
+      return null;
+    } finally {
+      if (state.podsPlanSeq === seq) {
+        state.podsPlanLoading = false;
+      }
+      if (_HAS_DOCUMENT) {
+        const host = document.getElementById("settingsPodsWizardMount");
+        if (host) renderPodsWizardPanel(host);
+      }
+    }
+  }
+
+  async function fetchPodsDoctor(force) {
+    if (!isLivePrivacyApiAvailable()) {
+      state.podsDoctorData = null;
+      state.podsDoctorError = "";
+      state.podsDoctorLoading = false;
+      return null;
+    }
+    if (state.podsDoctorLoading && !force) return state.podsDoctorData;
+    const reqRepo = getActiveRepoId();
+    state.podsDoctorLoading = true;
+    state.podsDoctorError = "";
+    state.podsDoctorRepo = reqRepo;
+    try {
+      const res = await fetch(getPodsApiEndpoint("doctor"), { cache: "no-store" });
+      if (typeof checkResponseBootAndCsrf === "function") checkResponseBootAndCsrf(res);
+      let data = null;
+      try { data = await res.json(); } catch (_err) { data = null; }
+      if (getActiveRepoId() !== reqRepo) return null;
+      if (!res.ok || !data || data.ok === false) {
+        if (res.status === 503 || res.status === 404) {
+          state.podsDoctorError = t("pods_wizard.doctor_unavailable");
+        } else {
+          state.podsDoctorError = (data && data.message) ? String(data.message) : t("pods_wizard.error_doctor");
+        }
+        state.podsDoctorData = null;
+        return null;
+      }
+      state.podsDoctorData = data;
+      return data;
+    } catch (_err) {
+      if (getActiveRepoId() !== reqRepo) return null;
+      state.podsDoctorError = t("pods_wizard.error_doctor");
+      return null;
+    } finally {
+      state.podsDoctorLoading = false;
+      if (_HAS_DOCUMENT) {
+        const host = document.getElementById("settingsPodsWizardMount");
+        if (host) renderPodsWizardPanel(host);
+      }
+    }
+  }
+
+  async function bootstrapPodsFromWizard(hostEl) {
+    if (!canEditPodsWizard() || state.podsBootstrapping) return null;
+    const targetAgents = clampPodsAgents(state.podsPlanAgents);
+    const parsedPods = parsePodsOverride(state.podsPlanPodsOverride);
+    const plan = getActivePodsPlan();
+    const podCount = parsedPods !== null ? parsedPods : (Number(plan.recommended_pods) || 1);
+    const relocate = Boolean(state.podsPlanRelocateEpics);
+
+    state.podsBootstrapping = true;
+    state.podsStatusMsg = t("pods_wizard.applying");
+    state.podsStatusKind = "";
+    if (hostEl) renderPodsWizardPanel(hostEl);
+
+    try {
+      const { res, data } = await apiPostJson(
+        getPodsApiEndpoint("bootstrap"),
+        {
+          target_agents: targetAgents,
+          pods: podCount,
+          relocate_epics: relocate,
+          apply: true,
+        },
+        { silentSync: true },
+      );
+      if (!res || !res.ok || !data || data.ok === false) {
+        const errMsg = (data && data.message) ? String(data.message) : t("pods_wizard.bootstrap_failed");
+        state.podsStatusMsg = errMsg;
+        state.podsStatusKind = "error";
+        showToast(errMsg, "error");
+        return null;
+      }
+      const createdCount = Array.isArray(data.pods_created) ? data.pods_created.length : 0;
+      const relocatedCount = Array.isArray(data.relocated_epics) ? data.relocated_epics.length : 0;
+      if (data.doctor && typeof data.doctor === "object") {
+        state.podsDoctorData = data.doctor;
+        state.podsDoctorError = "";
+      }
+      const okMsg = t("pods_wizard.bootstrap_success", {
+        count: String(createdCount),
+        relocated: String(relocatedCount),
+      });
+      state.podsStatusMsg = okMsg;
+      state.podsStatusKind = "ok";
+      showToast(okMsg, "ok");
+      void fetchPodsPlan(targetAgents, state.podsPlanPodsOverride, true);
+      if (!data.doctor) void fetchPodsDoctor(true);
+      return data;
+    } catch (_err) {
+      const errMsg = t("pods_wizard.bootstrap_failed");
+      state.podsStatusMsg = errMsg;
+      state.podsStatusKind = "error";
+      showToast(errMsg, "error");
+      return null;
+    } finally {
+      state.podsBootstrapping = false;
+      if (_HAS_DOCUMENT) {
+        const target = hostEl || document.getElementById("settingsPodsWizardMount");
+        if (target) renderPodsWizardPanel(target);
+      }
+    }
+  }
+
+  function appendPodsCliRow(parent, labelText, commandText, rowId, codeId, copyId) {
+    const row = makePrivacyEl("div", "pods-cli-row");
+    row.id = rowId;
+    row.appendChild(makePrivacyEl("span", "pods-cli-label", labelText));
+    const codeEl = makePrivacyEl("code", "pods-code-block", commandText);
+    codeEl.id = codeId;
+    codeEl.setAttribute("dir", "ltr");
+    row.appendChild(codeEl);
+    const copyBtn = makePrivacyEl("button", "btn btn-sm", t("pods_wizard.copy_btn"));
+    copyBtn.type = "button";
+    copyBtn.id = copyId;
+    copyBtn.dataset.copyText = commandText;
+    row.appendChild(copyBtn);
+    parent.appendChild(row);
+  }
+
+  function renderPodsWizardPanel(hostEl) {
+    if (!hostEl || !_HAS_DOCUMENT) return;
+    clearDomNode(hostEl);
+
+    const liveApi = isLivePrivacyApiAvailable();
+    const canEdit = canEditPodsWizard();
+    const planData = state.podsPlanData;
+    const plan = getActivePodsPlan();
+    const tierNum = normalizePodsTier(plan);
+    const assignments = Array.isArray(plan.assignments) ? plan.assignments : [];
+    const firstPodId = assignments.length > 0 && assignments[0] && assignments[0].pod_id
+      ? String(assignments[0].pod_id)
+      : "pod-1";
+    const fallbackCli = buildPodsCliCommands(
+      state.podsPlanAgents,
+      parsePodsOverride(state.podsPlanPodsOverride),
+      firstPodId,
+    );
+    const rawCli = (plan.cli_commands && typeof plan.cli_commands === "object") ? plan.cli_commands : {};
+    const cli = {
+      plan: typeof rawCli.plan === "string" && rawCli.plan ? rawCli.plan : fallbackCli.plan,
+      bootstrap: typeof rawCli.bootstrap === "string" && rawCli.bootstrap ? rawCli.bootstrap : fallbackCli.bootstrap,
+      doctor: typeof rawCli.doctor === "string" && rawCli.doctor ? rawCli.doctor : fallbackCli.doctor,
+      drain: typeof rawCli.drain === "string" && rawCli.drain ? rawCli.drain : (typeof rawCli.undo === "string" && rawCli.undo ? rawCli.undo : fallbackCli.drain),
+    };
+
+    const card = makePrivacyEl("div", "panel pods-wizard-card");
+    card.id = "settingsPodsWizardCard";
+
+    // Header
+    const head = makePrivacyEl("div", "pods-wizard-head");
+    const titleWrap = makePrivacyEl("div", "pods-wizard-title-wrap");
+    const titleRow = makePrivacyEl("div", "pods-wizard-title-row");
+    titleRow.appendChild(makePrivacyEl("strong", "pods-wizard-heading", t("pods_wizard.heading")));
+
+    const tierBadge = makePrivacyEl(
+      "span",
+      `pill pods-tier-badge is-tier-${tierNum}`,
+      getPodsTierBadgeLabel(tierNum),
+    );
+    tierBadge.id = "podsWizardTierBadge";
+    titleRow.appendChild(tierBadge);
+
+    if (liveApi && planData && planData.current_mode) {
+      const curModeBadge = makePrivacyEl(
+        "span",
+        "pill pods-mode-badge",
+        t("pods_wizard.current_mode_badge", { mode: String(planData.current_mode) }),
+      );
+      curModeBadge.id = "podsWizardCurrentModeBadge";
+      titleRow.appendChild(curModeBadge);
+    } else if (!liveApi) {
+      const offlineBadge = makePrivacyEl("span", "pill pods-offline-badge", t("pods_wizard.offline_badge"));
+      offlineBadge.id = "podsWizardOfflineBadge";
+      titleRow.appendChild(offlineBadge);
+    }
+
+    titleWrap.appendChild(titleRow);
+    titleWrap.appendChild(makePrivacyEl("div", "pods-wizard-sub", t("pods_wizard.subtitle")));
+    head.appendChild(titleWrap);
+
+    if (liveApi) {
+      const refreshBtn = makePrivacyEl("button", "btn btn-sm", t("pods_wizard.refresh_btn"));
+      refreshBtn.type = "button";
+      refreshBtn.id = "podsWizardRefreshBtn";
+      refreshBtn.disabled = Boolean(state.podsPlanLoading || state.podsDoctorLoading || state.podsBootstrapping);
+      refreshBtn.addEventListener("click", () => {
+        void fetchPodsPlan(state.podsPlanAgents, state.podsPlanPodsOverride, true);
+        void fetchPodsDoctor(true);
+      });
+      head.appendChild(refreshBtn);
+    }
+    card.appendChild(head);
+
+    // Planner inputs & presets
+    const formRow = makePrivacyEl("div", "pods-wizard-controls");
+    const agentsField = makePrivacyEl("label", "pods-field");
+    agentsField.appendChild(makePrivacyEl("span", "pods-field-label", t("pods_wizard.agents_label")));
+    const agentsInput = makePrivacyEl("input", "pods-input");
+    agentsInput.type = "number";
+    agentsInput.id = "podsWizardAgentsInput";
+    agentsInput.min = String(PODS_WIZARD_MIN_AGENTS);
+    agentsInput.max = String(PODS_WIZARD_MAX_AGENTS);
+    agentsInput.value = String(clampPodsAgents(state.podsPlanAgents));
+    agentsInput.disabled = Boolean(state.podsBootstrapping);
+    agentsInput.addEventListener("change", () => {
+      const next = clampPodsAgents(agentsInput.value);
+      state.podsPlanAgents = next;
+      state.podsStatusMsg = "";
+      state.podsStatusKind = "";
+      if (liveApi) {
+        void fetchPodsPlan(next, state.podsPlanPodsOverride, true);
+      } else {
+        renderPodsWizardPanel(hostEl);
+      }
+    });
+    agentsField.appendChild(agentsInput);
+    formRow.appendChild(agentsField);
+
+    const podsField = makePrivacyEl("label", "pods-field");
+    podsField.appendChild(makePrivacyEl("span", "pods-field-label", t("pods_wizard.pods_override_label")));
+    const podsInput = makePrivacyEl("input", "pods-input");
+    podsInput.type = "number";
+    podsInput.id = "podsWizardPodsInput";
+    podsInput.min = "1";
+    podsInput.max = "1000";
+    podsInput.placeholder = t("pods_wizard.pods_override_placeholder");
+    podsInput.value = String(state.podsPlanPodsOverride || "");
+    podsInput.disabled = Boolean(state.podsBootstrapping);
+    podsInput.addEventListener("change", () => {
+      const raw = String(podsInput.value || "").trim();
+      state.podsPlanPodsOverride = raw;
+      state.podsStatusMsg = "";
+      state.podsStatusKind = "";
+      if (liveApi) {
+        void fetchPodsPlan(state.podsPlanAgents, raw, true);
+      } else {
+        renderPodsWizardPanel(hostEl);
+      }
+    });
+    podsField.appendChild(podsInput);
+    formRow.appendChild(podsField);
+
+    const planBtn = makePrivacyEl("button", "btn btn-sm", t("pods_wizard.plan_btn"));
+    planBtn.type = "button";
+    planBtn.id = "podsWizardPlanBtn";
+    planBtn.disabled = Boolean(state.podsPlanLoading || state.podsBootstrapping);
+    planBtn.addEventListener("click", () => {
+      const nextAgents = clampPodsAgents(agentsInput.value);
+      const nextPods = String(podsInput.value || "").trim();
+      state.podsPlanAgents = nextAgents;
+      state.podsPlanPodsOverride = nextPods;
+      if (liveApi) {
+        void fetchPodsPlan(nextAgents, nextPods, true);
+      } else {
+        renderPodsWizardPanel(hostEl);
+      }
+    });
+    formRow.appendChild(planBtn);
+    card.appendChild(formRow);
+
+    const presetRow = makePrivacyEl("div", "pods-presets-row");
+    presetRow.appendChild(makePrivacyEl("span", "pods-field-label", t("pods_wizard.preset_label")));
+    PODS_WIZARD_PRESETS.forEach((presetVal) => {
+      const pBtn = makePrivacyEl(
+        "button",
+        `btn btn-sm pods-preset-btn${clampPodsAgents(state.podsPlanAgents) === presetVal ? " is-active" : ""}`,
+        String(presetVal),
+      );
+      pBtn.type = "button";
+      pBtn.id = `podsWizardPreset_${presetVal}`;
+      pBtn.disabled = Boolean(state.podsBootstrapping);
+      pBtn.addEventListener("click", () => {
+        state.podsPlanAgents = presetVal;
+        state.podsPlanPodsOverride = "";
+        state.podsStatusMsg = "";
+        state.podsStatusKind = "";
+        if (liveApi) {
+          void fetchPodsPlan(presetVal, "", true);
+        } else {
+          renderPodsWizardPanel(hostEl);
+        }
+      });
+      presetRow.appendChild(pBtn);
+    });
+    card.appendChild(presetRow);
+
+    if (liveApi && state.podsPlanLoading && !planData) {
+      card.appendChild(makePrivacyEl("div", "pods-wizard-empty", t("pods_wizard.loading")));
+    } else if (liveApi && state.podsPlanError) {
+      const errBox = makePrivacyEl("div", "pods-wizard-error", state.podsPlanError);
+      errBox.id = "podsWizardPlanError";
+      errBox.setAttribute("role", "alert");
+      card.appendChild(errBox);
+    }
+
+    // Plan summary metrics
+    const metricsBox = makePrivacyEl("div", "pods-metrics-grid");
+    metricsBox.id = "podsWizardMetrics";
+
+    const addMetric = (labelText, valueText, id, isMonoLtr) => {
+      const m = makePrivacyEl("div", "pods-metric-item");
+      m.appendChild(makePrivacyEl("span", "pods-metric-label", labelText));
+      const v = makePrivacyEl(isMonoLtr ? "bdi" : "span", isMonoLtr ? "pods-metric-value pods-ltr-chip" : "pods-metric-value", valueText);
+      v.id = id;
+      if (isMonoLtr) v.setAttribute("dir", "ltr");
+      m.appendChild(v);
+      metricsBox.appendChild(m);
+    };
+
+    addMetric(t("pods_wizard.meta_mode"), String(plan.recommended_mode || "single_repo"), "podsWizardModeVal", true);
+    addMetric(t("pods_wizard.meta_pods"), String(plan.recommended_pods != null ? plan.recommended_pods : 1), "podsWizardPodsVal", true);
+    addMetric(t("pods_wizard.meta_max_per_pod"), String(plan.max_agents_per_pod != null ? plan.max_agents_per_pod : 20), "podsWizardMaxPerPodVal", true);
+    addMetric(t("pods_wizard.meta_depth"), String(plan.escalation_depth != null ? plan.escalation_depth : 1), "podsWizardDepthVal", true);
+    card.appendChild(metricsBox);
+
+    if (plan.summary) {
+      const sumEl = makePrivacyEl("div", "pods-wizard-summary", String(plan.summary));
+      sumEl.id = "podsWizardPlanSummary";
+      card.appendChild(sumEl);
+    }
+
+    // Epic-to-pod partition cards
+    const partSection = makePrivacyEl("div", "pods-section");
+    partSection.id = "podsWizardPartitionSection";
+    partSection.appendChild(makePrivacyEl("div", "pods-section-heading", t("pods_wizard.partition_heading")));
+    if (assignments.length === 0) {
+      const emptyPart = makePrivacyEl("div", "pods-wizard-empty", t("pods_wizard.partition_empty"));
+      emptyPart.id = "podsWizardPartitionEmpty";
+      partSection.appendChild(emptyPart);
+    } else {
+      const grid = makePrivacyEl("div", "pods-partition-grid");
+      grid.id = "podsWizardPartitionGrid";
+      assignments.forEach((asgn, idx) => {
+        const podId = asgn && asgn.pod_id ? String(asgn.pod_id) : `pod-${idx + 1}`;
+        const epics = Array.isArray(asgn && asgn.epics) ? asgn.epics.map((e) => String(e)) : [];
+        const cardCount = Number(asgn && asgn.card_count) || 0;
+        const scopeHint = asgn && asgn.scope_hint ? String(asgn.scope_hint) : "";
+
+        const pCard = makePrivacyEl("div", "pods-partition-card");
+        pCard.id = `podsPartitionCard_${podId}`;
+
+        const pHead = makePrivacyEl("div", "pods-partition-head");
+        const pName = makePrivacyEl("bdi", "pods-partition-id pods-ltr-chip", podId);
+        pName.setAttribute("dir", "ltr");
+        pHead.appendChild(pName);
+        pHead.appendChild(makePrivacyEl("span", "pill pods-card-count", t("pods_wizard.partition_card_count", { count: String(cardCount) })));
+        pCard.appendChild(pHead);
+
+        if (scopeHint) {
+          const scopeRow = makePrivacyEl("div", "pods-partition-scope");
+          scopeRow.appendChild(makePrivacyEl("span", "pods-metric-label", t("pods_wizard.partition_scope_label")));
+          const scopeVal = makePrivacyEl("bdi", "pods-ltr-chip", scopeHint);
+          scopeVal.setAttribute("dir", "ltr");
+          scopeRow.appendChild(scopeVal);
+          pCard.appendChild(scopeRow);
+        }
+
+        const epicsWrap = makePrivacyEl("div", "pods-epics-wrap");
+        if (epics.length === 0) {
+          epicsWrap.appendChild(makePrivacyEl("span", "pods-wizard-empty", t("pods_wizard.partition_no_epics")));
+        } else {
+          epics.forEach((ep) => {
+            const epChip = makePrivacyEl("bdi", "pill pill-mono pods-ltr-chip", ep);
+            epChip.setAttribute("dir", "ltr");
+            epicsWrap.appendChild(epChip);
+          });
+        }
+        pCard.appendChild(epicsWrap);
+        grid.appendChild(pCard);
+      });
+      partSection.appendChild(grid);
+    }
+    card.appendChild(partSection);
+
+    // Pod Doctor Health section (live API)
+    if (liveApi) {
+      const docSection = makePrivacyEl("div", "pods-section");
+      docSection.id = "podsWizardDoctorSection";
+      const docHead = makePrivacyEl("div", "pods-section-head-row");
+      docHead.appendChild(makePrivacyEl("div", "pods-section-heading", t("pods_wizard.doctor_heading")));
+      const doc = state.podsDoctorData;
+      if (doc && typeof doc === "object") {
+        const docBadge = makePrivacyEl(
+          "span",
+          `pill pods-health-badge ${doc.healthy ? "is-healthy" : "is-unhealthy"}`,
+          doc.healthy ? t("pods_wizard.doctor_healthy_badge") : t("pods_wizard.doctor_unhealthy_badge"),
+        );
+        docBadge.id = "podsWizardDoctorBadge";
+        docHead.appendChild(docBadge);
+      }
+      docSection.appendChild(docHead);
+
+      if (state.podsDoctorLoading && !doc) {
+        docSection.appendChild(makePrivacyEl("div", "pods-wizard-empty", t("pods_wizard.doctor_loading")));
+      } else if (state.podsDoctorError) {
+        const dErr = makePrivacyEl("div", "pods-wizard-error", state.podsDoctorError);
+        dErr.id = "podsWizardDoctorError";
+        dErr.setAttribute("role", "alert");
+        docSection.appendChild(dErr);
+      } else if (!doc || !Array.isArray(doc.pods) || doc.pods.length === 0) {
+        docSection.appendChild(makePrivacyEl("div", "pods-wizard-empty", t("pods_wizard.doctor_empty")));
+      } else {
+        if (doc.summary) {
+          docSection.appendChild(makePrivacyEl("div", "pods-wizard-summary", String(doc.summary)));
+        }
+        const docList = makePrivacyEl("div", "pods-doctor-list");
+        docList.id = "podsWizardDoctorList";
+        doc.pods.forEach((pd, idx) => {
+          const pdId = pd && pd.pod_id ? String(pd.pod_id) : `pod-${idx + 1}`;
+          const pdHealthy = Boolean(pd && pd.healthy);
+          const pdRow = makePrivacyEl("div", `pods-doctor-row ${pdHealthy ? "is-healthy" : "is-unhealthy"}`);
+          pdRow.id = `podsDoctorRow_${pdId}`;
+
+          const pdTop = makePrivacyEl("div", "pods-doctor-row-top");
+          const pdName = makePrivacyEl("bdi", "pods-partition-id pods-ltr-chip", pdId);
+          pdName.setAttribute("dir", "ltr");
+          pdTop.appendChild(pdName);
+
+          const stChip = makePrivacyEl(
+            "span",
+            `pill pods-health-badge ${pdHealthy ? "is-healthy" : "is-unhealthy"}`,
+            String((pd && pd.state) || (pdHealthy ? "healthy" : "degraded")),
+          );
+          pdTop.appendChild(stChip);
+
+          if (pd && pd.ref_format) {
+            const rfChip = makePrivacyEl("bdi", "pill pill-mono pods-ltr-chip", String(pd.ref_format));
+            rfChip.setAttribute("dir", "ltr");
+            pdTop.appendChild(rfChip);
+          }
+
+          pdTop.appendChild(makePrivacyEl(
+            "span",
+            "pods-metric-label",
+            t("pods_wizard.doctor_epic_count", { count: String(Number(pd && pd.epic_count) || 0) }),
+          ));
+          pdRow.appendChild(pdTop);
+
+          const warnings = Array.isArray(pd && pd.warnings) ? pd.warnings : [];
+          if (warnings.length > 0) {
+            const warnList = makePrivacyEl("ul", "pods-doctor-warnings");
+            warnings.forEach((w) => {
+              warnList.appendChild(makePrivacyEl("li", "", String(w)));
+            });
+            pdRow.appendChild(warnList);
+          }
+          docList.appendChild(pdRow);
+        });
+        docSection.appendChild(docList);
+      }
+      card.appendChild(docSection);
+    }
+
+    // Non-destructive note
+    const noteEl = makePrivacyEl("div", "pods-wizard-note", t("pods_wizard.non_destructive_note"));
+    noteEl.id = "podsWizardNonDestructiveNote";
+    card.appendChild(noteEl);
+
+    // Writable bootstrap action
+    if (canEdit) {
+      const actionBox = makePrivacyEl("div", "pods-bootstrap-box");
+      actionBox.id = "podsWizardBootstrapBox";
+
+      const relocLbl = makePrivacyEl("label", "checkbox-label pods-relocate-row");
+      const relocChk = makePrivacyEl("input", "");
+      relocChk.type = "checkbox";
+      relocChk.id = "podsWizardRelocateChk";
+      relocChk.checked = Boolean(state.podsPlanRelocateEpics);
+      relocChk.disabled = Boolean(state.podsBootstrapping);
+      relocChk.addEventListener("change", () => {
+        state.podsPlanRelocateEpics = Boolean(relocChk.checked);
+      });
+      relocLbl.appendChild(relocChk);
+      relocLbl.appendChild(makePrivacyEl("span", "", t("pods_wizard.relocate_epics_label")));
+      actionBox.appendChild(relocLbl);
+
+      const actRow = makePrivacyEl("div", "pods-action-row");
+      const applyBtn = makePrivacyEl(
+        "button",
+        "btn btn-primary btn-sm",
+        state.podsBootstrapping ? t("pods_wizard.applying") : t("pods_wizard.apply_btn"),
+      );
+      applyBtn.type = "button";
+      applyBtn.id = "podsWizardBootstrapBtn";
+      applyBtn.disabled = Boolean(state.podsBootstrapping || state.podsPlanLoading);
+      applyBtn.addEventListener("click", () => {
+        void bootstrapPodsFromWizard(hostEl);
+      });
+      actRow.appendChild(applyBtn);
+
+      if (state.podsStatusMsg) {
+        const stEl = makePrivacyEl(
+          "span",
+          `privacy-status-msg${state.podsStatusKind ? ` is-${state.podsStatusKind}` : ""}`,
+          state.podsStatusMsg,
+        );
+        stEl.id = "podsWizardStatusMsg";
+        stEl.setAttribute("aria-live", "polite");
+        actRow.appendChild(stEl);
+      }
+      actionBox.appendChild(actRow);
+      card.appendChild(actionBox);
+    }
+
+    // Copyable CLI commands (always shown; highlighted when offline or read-only)
+    const cliSection = makePrivacyEl("div", "pods-section pods-cli-section");
+    cliSection.id = "podsWizardCliSection";
+    const cliHeading = !liveApi
+      ? t("pods_wizard.offline_hint")
+      : (!canEdit ? t("pods_wizard.readonly_cli_hint") : t("pods_wizard.cli_heading"));
+    const cliHeadEl = makePrivacyEl("div", "pods-section-heading", cliHeading);
+    cliHeadEl.id = "podsWizardCliHeading";
+    cliSection.appendChild(cliHeadEl);
+
+    appendPodsCliRow(cliSection, t("pods_wizard.cli_plan_label"), cli.plan, "podsCliRowPlan", "podsCliCmdPlan", "podsCopyBtnPlan");
+    appendPodsCliRow(cliSection, t("pods_wizard.cli_bootstrap_label"), cli.bootstrap, "podsCliRowBootstrap", "podsCliCmdBootstrap", "podsCopyBtnBootstrap");
+    appendPodsCliRow(cliSection, t("pods_wizard.cli_doctor_label"), cli.doctor, "podsCliRowDoctor", "podsCliCmdDoctor", "podsCopyBtnDoctor");
+    appendPodsCliRow(cliSection, t("pods_wizard.cli_drain_label"), cli.drain, "podsCliRowDrain", "podsCliCmdDrain", "podsCopyBtnDrain");
+    card.appendChild(cliSection);
+
+    hostEl.appendChild(card);
+  }
+
+  function mountPodsWizardPanel(hostEl) {
+    if (!hostEl || !_HAS_DOCUMENT) return;
+    renderPodsWizardPanel(hostEl);
+    if (!isLivePrivacyApiAvailable()) return;
+
+    const activeRepo = getActiveRepoId();
+    if (
+      state.podsPlanRepo !== activeRepo
+      && !state.podsPlanLoading
+      && !state.podsPlanError
+      && !state.podsPlanData
+    ) {
+      void fetchPodsPlan(state.podsPlanAgents, state.podsPlanPodsOverride, false);
+    }
+    if (
+      state.podsDoctorRepo !== activeRepo
+      && !state.podsDoctorLoading
+      && !state.podsDoctorError
+      && !state.podsDoctorData
+    ) {
+      void fetchPodsDoctor(false);
+    }
+  }
+  // --- /Settings: Hyperscale Pods ---
+
   async function openSettingsModal() {
     const rawOpts = arguments.length > 0 ? arguments[0] : undefined;
     const options = rawOpts && typeof rawOpts === "object" ? rawOpts : {};
@@ -31750,6 +32493,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
           </div>
         </div>
         <div id="settingsRepoPurposeMount"></div>
+        <div id="settingsPodsWizardMount"></div>
         ${
           hasBoardTab()
             ? `<div class="panel" style="margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border-color:color-mix(in srgb, var(--accent) 45%, var(--border))">
@@ -31884,6 +32628,10 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     const repoPurposeHost = document.getElementById("settingsRepoPurposeMount");
     if (repoPurposeHost) {
       mountRepoPurposePanel(repoPurposeHost);
+    }
+    const podsWizardHost = document.getElementById("settingsPodsWizardMount");
+    if (podsWizardHost) {
+      mountPodsWizardPanel(podsWizardHost);
     }
     const preflightHost = document.getElementById("settingsPreflightMount");
     if (preflightHost) {
