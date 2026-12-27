@@ -12432,6 +12432,335 @@ dialog.rewind-dialog {
   text-align: left;
 }
 
+/* --- Settings: Hyperscale Pods --- */
+.pods-wizard-card {
+  margin-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.pods-wizard-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.pods-wizard-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pods-wizard-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pods-wizard-heading {
+  font-size: 13.5px;
+}
+
+.pods-wizard-sub,
+.pods-wizard-empty,
+.pods-wizard-summary {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.pods-tier-badge {
+  font-weight: 600;
+}
+
+.pods-tier-badge.is-tier-0 {
+  border-color: color-mix(in srgb, var(--ok, #16a34a) 50%, var(--border));
+  color: var(--ok, #15803d);
+}
+
+.pods-tier-badge.is-tier-1 {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  color: var(--accent);
+}
+
+.pods-tier-badge.is-tier-2 {
+  border-color: color-mix(in srgb, var(--warn, #d97706) 60%, var(--border));
+  color: var(--warn, #b45309);
+}
+
+.pods-offline-badge {
+  border-color: color-mix(in srgb, var(--warn, #d97706) 55%, var(--border));
+  color: var(--warn, #b45309);
+}
+
+.pods-mode-badge {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+  unicode-bidi: isolate;
+}
+
+.pods-wizard-controls {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.pods-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 150px;
+}
+
+.pods-field-label,
+.pods-metric-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.pods-input {
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface, var(--bg-elevated));
+  color: var(--text);
+  font-size: 12.5px;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.pods-presets-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pods-preset-btn.is-active {
+  border-color: color-mix(in srgb, var(--accent) 65%, var(--border));
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+}
+
+.pods-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+}
+
+.pods-metric-item {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2, var(--bg-elevated));
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.pods-metric-value {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.pods-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.pods-section-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pods-section-heading {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.pods-partition-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.pods-partition-card {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pods-partition-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pods-partition-id {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.pods-partition-scope {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+}
+
+.pods-epics-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pods-doctor-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pods-doctor-row {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-inline-start: 3px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-2, var(--bg-elevated));
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pods-doctor-row.is-healthy {
+  border-inline-start-color: var(--ok, #16a34a);
+}
+
+.pods-doctor-row.is-unhealthy {
+  border-inline-start-color: var(--danger, #dc2626);
+}
+
+.pods-doctor-row-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pods-health-badge.is-healthy {
+  border-color: color-mix(in srgb, var(--ok, #16a34a) 55%, var(--border));
+  color: var(--ok, #15803d);
+}
+
+.pods-health-badge.is-unhealthy {
+  border-color: color-mix(in srgb, var(--danger, #dc2626) 55%, var(--border));
+  color: var(--danger, #dc2626);
+}
+
+.pods-doctor-warnings {
+  margin: 2px 0 0 0;
+  padding-inline-start: 18px;
+  font-size: 11.5px;
+  color: var(--danger, #dc2626);
+}
+
+.pods-wizard-note {
+  font-size: 12px;
+  color: var(--text-secondary);
+  border-inline-start: 3px solid color-mix(in srgb, var(--accent) 55%, var(--border));
+  padding: 6px 10px;
+  background: color-mix(in srgb, var(--accent) 5%, transparent);
+  border-radius: 6px;
+}
+
+.pods-wizard-error {
+  font-size: 12px;
+  color: var(--danger, #dc2626);
+  border-inline-start: 3px solid var(--danger, #dc2626);
+  padding: 6px 10px;
+  background: color-mix(in srgb, var(--danger, #dc2626) 8%, transparent);
+  border-radius: 6px;
+}
+
+.pods-bootstrap-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pods-relocate-row {
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pods-action-row,
+.pods-cli-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pods-cli-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  min-width: 140px;
+}
+
+.pods-ltr-chip {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
+.pods-code-block {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11.5px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  background: var(--surface-2, var(--bg-elevated));
+  border: 1px solid var(--border);
+  direction: ltr;
+  unicode-bidi: isolate;
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+[dir="rtl"] .pods-wizard-card {
+  text-align: right;
+}
+
+[dir="rtl"] .pods-code-block,
+[dir="rtl"] .pods-ltr-chip {
+  direction: ltr;
+  unicode-bidi: isolate;
+  text-align: left;
+}
+
 
 
 
