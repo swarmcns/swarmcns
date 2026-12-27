@@ -288,6 +288,8 @@ _ALLOWED_FACTORY_TOP_KEYS: frozenset[str] = frozenset({
     "epic_id",
     "push_policy",
     "worktree",
+    "worktrees",
+    "ambient",
     "security",
     "validate",
     "render",
@@ -1047,6 +1049,7 @@ def _validate_factory_schema(raw_cfg: Any) -> tuple[bool, list[str], list[str]]:
     # Delegate standard EOS section validators
     for fn in (
         cns_config.validate_worktree_config,
+        cns_config.validate_ambient_config,
         cns_config.validate_security_config,
         cns_config.validate_orchestrator_config,
         cns_config.validate_skeptic_config,

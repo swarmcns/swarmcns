@@ -474,3 +474,41 @@ def test_cli_worktree_race_omits_none_ports_on_failed_slot(
     assert rc == 0
     assert "ports=4100-4109" in out
     assert "ports=None-None" not in out
+
+
+def test_epic_validate_checks_plural_worktrees_only_and_factory_validates_ambient(tmp_path: Path) -> None:
+    """epic.validate validates plural-only worktrees: config, and cns_factory validates ambient:."""
+    import cns_factory  # noqa: PLC0415
+    import epic as epic_mod  # noqa: PLC0415
+
+    repo = _init_git_repo(tmp_path / "plural_wt_validate")
+    ep_dir = repo / "specs" / "EPIC_001_TST" / "_cns"
+    (ep_dir / "work").mkdir(parents=True, exist_ok=True)
+    (ep_dir / "generated").mkdir(parents=True, exist_ok=True)
+    (ep_dir / "EPIC.md").write_text(
+        "---\nid: EPIC_001_TST\ntitle: Test\nstatus: active\n---\n\n# Test\n",
+        encoding="utf-8",
+    )
+    (ep_dir / "STATE.md").write_text("# State\n", encoding="utf-8")
+    (ep_dir / "DECISIONS.md").write_text("# Decisions\n", encoding="utf-8")
+    (ep_dir / "PLAN.md").write_text("# Plan\n", encoding="utf-8")
+    (repo / "cns").mkdir(parents=True, exist_ok=True)
+    (repo / "cns" / "cns_repo_config.yaml").write_text(
+        "worktrees:\n  allocate_ports: not_a_bool\n  unknown_key: 1\n",
+        encoding="utf-8",
+    )
+    ep = epic_mod.load_epic(repo / "specs" / "EPIC_001_TST")
+    rep = epic_mod.validate(ep)
+    assert any("worktrees.allocate_ports must be a boolean" in e for e in rep.errors), rep.errors
+    assert any("worktrees has unknown key(s): unknown_key" in e for e in rep.errors), rep.errors
+
+    # cns_factory validates ambient.resolved_conflict_ttl_hours
+    f_ok, f_errs, _f_warns = cns_factory._validate_factory_schema(
+        {
+            "schema_version": 1,
+            "ambient": {"resolved_conflict_ttl_hours": -5, "bad_key": True},
+        }
+    )
+    assert f_ok is False
+    assert any("resolved_conflict_ttl_hours" in e for e in f_errs), f_errs
+    assert any("ambient has unknown key(s): bad_key" in e for e in f_errs), f_errs

@@ -80,17 +80,18 @@ In the local Dashboard (`cns ui`), open the **Worktrees** panel on Overview or B
 
 ### Step 1: Configure Optional Port Allocation Defaults
 
-SwarmCNS assigns disjoint 10-port blocks starting at `4100` by default. You can customize the range in `cns/cns_repo_config.yaml` or override it per command:
+Worktree localhost port allocation is **lazy/opt-in** by default (lifting the `6,143`-slot ceiling for non-server agents), while `cns worktree race` slots always receive disjoint 10-port blocks automatically. Opt in per command with `--allocate-ports` (or explicit `--port-start`/`--port-span`/`--slot-index`), or enable repo-wide in `cns/cns_repo_config.yaml`:
 
 ```yaml
 worktrees:
+  allocate_ports: true
   port_start: 4100
   port_span: 10
 ```
 
 ```sh
-# Override port allocation for a single spawned worktree
-cns worktree spawn S1-04 --port-start 5200 --port-span 20 --read-only
+# Opt into disjoint port allocation for a single spawned worktree
+cns worktree spawn S1-04 --allocate-ports --port-start 5200 --port-span 20 --read-only
 ```
 
 ### Step 2: Run a Best-of-N Worktree Race
@@ -178,7 +179,7 @@ Pairwise file overlaps across slots are computed relative to `fork_sha` so revie
 
 | Command | Purpose | Key Options |
 | :--- | :--- | :--- |
-| `cns worktree spawn <id>` | Create an isolated linked worktree with disjoint port allocation | `--read-only`, `--port-start`, `--port-span`, `--slot-index`, `--bind` |
+| `cns worktree spawn <id>` | Create an isolated linked worktree with optional disjoint port allocation | `--allocate-ports`, `--read-only`, `--port-start`, `--port-span`, `--slot-index`, `--bind` |
 | `cns worktree backups` | List or prune `refs/cns-backups/*` safety snapshots | `--prune`, `--keep-latest N`, `--confirm` |
 | `cns worktree race` | Fork N parallel candidate worktrees from an immutable commit | `--card <id>`, `--slots N`, `--labels a,b`, `--base <ref>`, `--cow-seed`, `--read-only-verifier` |
 | `cns worktree compare <race_id>` | Read-only comparison and deterministic ranking anchored to `fork_sha` | `--diff <a> <b>`, `--json` |

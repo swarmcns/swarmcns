@@ -5580,7 +5580,9 @@ def validate(
             rep.errors.extend(cns_config.validate_skeptic_config(repo_cfg))
         if "pr_proof" in repo_cfg and repo_cfg.get("pr_proof") is not None:
             rep.errors.extend(cns_config.validate_pr_proof_config(repo_cfg))
-        if "worktree" in repo_cfg and repo_cfg.get("worktree") is not None:
+        if ("worktree" in repo_cfg and repo_cfg.get("worktree") is not None) or (
+            "worktrees" in repo_cfg and repo_cfg.get("worktrees") is not None
+        ):
             rep.errors.extend(cns_config.validate_worktree_config(repo_cfg))
         if "ambient" in repo_cfg and repo_cfg.get("ambient") is not None:
             rep.errors.extend(cns_config.validate_ambient_config(repo_cfg))
