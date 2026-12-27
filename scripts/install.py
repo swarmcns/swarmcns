@@ -179,6 +179,7 @@ REQUIRED_PACKAGED_RUNTIME_ASSETS: tuple[str, ...] = (
     "cns_board_relay.py",
     "cns_cortex.py",
     "cns_cortex_sync.py",
+    "cns_frontier.py",
     "cns_hyperscale_gates.py",
     "cns_merge_train.py",
     "cns_multipod.py",

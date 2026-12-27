@@ -24501,6 +24501,33 @@ def build_parser(*, _pre_repo_root: Path | None = None, _argv: list[str] | None 
     idx_rb.add_argument("--repo", type=Path, default=None, help="repository root")
     idx_rb.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
 
+    fr_p = sub.add_parser("frontier", help="Unified Solution Frontier projection, Gap Ledger, and custom stream events")
+    fr_sub = fr_p.add_subparsers(dest="frontier_cmd", required=True)
+    fr_st = fr_sub.add_parser("status", help="show Solution Frontier summary, Gap Ledger, and track metrics")
+    fr_st.add_argument("--lens", default=None, help="optional lens ID filter (lean-proof, experiments-search, reasoning-dialectic, delivery, or custom)")
+    fr_st.add_argument("--gaps", action="store_true", help="include stuck Gap Ledger nodes in output")
+    fr_st.add_argument("--scope", dest="scopes", action="append", default=None, help="optional viewer scope filter (repeatable)")
+    fr_st.add_argument("--repo", type=Path, default=None, help="repository root")
+    fr_st.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    fr_em = fr_sub.add_parser("emit", help="append a structured event to .cns-board/frontier/<lens>.jsonl")
+    fr_em.add_argument("--lens", required=True, help="lens ID slug")
+    fr_em.add_argument("--node", required=True, help="namespaced node ID")
+    fr_em.add_argument("--state", required=True, choices=["solved", "testing", "ready", "backtracked", "stuck", "blocked"], help="node state")
+    fr_em.add_argument("--domain", default="custom", choices=["lean", "experiments", "theory", "dialectic", "delivery", "custom"], help="node domain")
+    fr_em.add_argument("--mark", default="claim", choices=["claim", "agreement", "roundtrip", "kernel"], help="epistemic verification mark")
+    fr_em.add_argument("--title", default="", help="short node label")
+    fr_em.add_argument("--depth", type=int, default=0, help="topological depth (0 = leaf)")
+    fr_em.add_argument("--scope", dest="scope_id", default="public", help="PRIV-06 scope_id (default: public)")
+    fr_em.add_argument("--parent", dest="parents", action="append", default=None, help="parent node ID (repeatable)")
+    fr_em.add_argument("--outcome", default=None, choices=["pass", "fail", "discard", "race"], help="attempt outcome for honesty counters")
+    fr_em.add_argument("--model", default="", help="optional model identifier")
+    fr_em.add_argument("--control-arm", dest="control_arm", default=None, choices=["board", "no_board", "random"], help="optional control-arm tag")
+    fr_em.add_argument("--error", dest="error_signature", default="", help="optional last error signature")
+    fr_em.add_argument("--note", dest="negative_memory", default="", help="optional Negative Memory note")
+    fr_em.add_argument("--active-races", dest="active_races", type=int, default=0, help="active racing attempts")
+    fr_em.add_argument("--repo", type=Path, default=None, help="repository root")
+    fr_em.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+
     ctx_p = sub.add_parser("cortex", help="Shared Cortex Blackboard (PROVED/DEAD_END/NEEDED_LEMMA/STRATEGY_PIVOT) and semantic leases")
     ctx_sub = ctx_p.add_subparsers(dest="cortex_cmd", required=True)
     ctx_pub = ctx_sub.add_parser("publish", help="publish a compact verified fact to the Shared Cortex Blackboard")
@@ -27975,6 +28002,70 @@ def _main_bound(
             )
             res = _cns_scale.rebuild_index(idx_root, epics=args.index_epic)
             print(json.dumps(res, indent=2))
+            return 0
+        if args.cmd == "frontier":
+            import cns_frontier as _cns_frontier  # noqa: PLC0415
+            import cns_storage as _cns_storage  # noqa: PLC0415
+
+            fr_root = (
+                Path(args.repo).expanduser().resolve()
+                if getattr(args, "repo", None) is not None
+                else _resolve_cli_repo_root(None)
+            )
+            try:
+                if args.frontier_cmd == "status":
+                    viewer = None
+                    if getattr(args, "scopes", None):
+                        viewer = _cns_storage.ViewerContext(
+                            viewer_id="cli",
+                            visible=frozenset(args.scopes),
+                        )
+                    res = _cns_frontier.build_frontier(
+                        fr_root,
+                        viewer=viewer,
+                        lens_id=args.lens,
+                        gaps_only=bool(args.gaps),
+                    )
+                    if args.as_json:
+                        print(json.dumps(res, indent=2))
+                    else:
+                        cnt = res["counts"]
+                        hon = res["attempt_honesty"]
+                        print(
+                            f"Frontier mode={res['frontier_mode']} auto_show_mission_tab={res['auto_show_mission_tab']} "
+                            f"total={cnt['total']} solved={cnt['solved']} testing={cnt['testing']} "
+                            f"ready={cnt['ready']} backtracked={cnt['backtracked']} stuck={cnt['stuck']} blocked={cnt['blocked']}"
+                        )
+                        print(
+                            f"Attempts total={hon['total_attempts']} passed={hon['passed_attempts']} "
+                            f"failed={hon['failed_attempts']} discarded={hon['discarded_attempts']} "
+                            f"gaps={len(res['gap_ledger'])}"
+                        )
+                    return 0
+                ev = _cns_frontier.emit_frontier_event(
+                    fr_root,
+                    lens_id=args.lens,
+                    node_id=args.node,
+                    state=args.state,
+                    domain=args.domain,
+                    epistemic_mark=args.mark,
+                    title=args.title,
+                    depth=args.depth,
+                    scope_id=args.scope_id,
+                    parents=args.parents,
+                    outcome=args.outcome,
+                    model=args.model,
+                    control_arm=args.control_arm,
+                    error_signature=args.error_signature,
+                    negative_memory=args.negative_memory,
+                    active_races=args.active_races,
+                )
+            except (_cns_frontier.FrontierError, _cns_storage.ScopeViolationError, ValueError) as exc:
+                raise CnsError(str(exc)) from exc
+            if args.as_json:
+                print(json.dumps({"ok": True, "event": ev}, indent=2))
+            else:
+                print(f"Emitted {ev['node_id']} ({ev['state']}, mark={ev['epistemic_mark']}) -> {ev['lens_id']}")
             return 0
         if args.cmd == "cortex":
             import cns_cortex as _cns_cortex  # noqa: PLC0415

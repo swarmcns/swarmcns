@@ -13786,6 +13786,20 @@ def _lazy_import_framework_module(name: str) -> Any | None:
             return _cs_mod2
         except ImportError:
             return None
+    if name == "cns_frontier":
+        try:
+            if __package__:
+                from . import cns_frontier as _fr_mod  # type: ignore[attr-defined]  # noqa: PLC0415
+
+                return _fr_mod
+        except ImportError:
+            pass
+        try:
+            import cns_frontier as _fr_mod2  # type: ignore[import-not-found]  # noqa: PLC0415
+
+            return _fr_mod2
+        except ImportError:
+            return None
     return None
 
 
@@ -19540,6 +19554,183 @@ def create_live_server(
                     head_only=head_only,
                     vary=_SCOPE_VARY_HEADERS,
                     cache_control="no-store",
+                )
+                return
+            if route_path == "/api/frontier":
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                req_clearance_hash = str(req_viewer.viewer_clearance_hash)
+                fr_mod = _lazy_import_framework_module("cns_frontier")
+                if fr_mod is None or not hasattr(fr_mod, "build_frontier"):
+                    self._send_json(
+                        503,
+                        {"ok": False, "error": "frontier_unavailable"},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                lens_q = (qs.get("lens") or [""])[0].strip() or None
+                gaps_q = (qs.get("gaps") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+                no_store = bool(
+                    fr_mod.viewer_has_no_disk_index_mount(ctx.repo_root, viewer=req_viewer)
+                )
+                cache_ctrl = "no-store" if no_store else "no-cache"
+                try:
+                    sig = None if no_store else fr_mod.frontier_disk_signature(ctx.repo_root, lens_id=lens_q)
+                    raw_bytes, etag = ctx.get_or_compute_endpoint_cache(
+                        "frontier",
+                        f"{lens_q or ''}|{int(gaps_q)}",
+                        viewer_hash=req_clearance_hash,
+                        sig=sig,
+                        bypass_cache=(force or no_store),
+                        compute_fn=lambda: {
+                            "ok": True,
+                            **fr_mod.build_frontier(
+                                ctx.repo_root,
+                                viewer=req_viewer,
+                                lens_id=lens_q,
+                                gaps_only=gaps_q,
+                                config_path=ctx.config_path,
+                            ),
+                        },
+                    )
+                except fr_mod.InvalidLensIdError as exc:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "invalid_lens_id", "message": str(exc)},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                except fr_mod.FrontierError as exc:
+                    self._send_json(
+                        int(getattr(exc, "status_code", 400)),
+                        {"ok": False, "error": "frontier_error", "message": str(exc)},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                if _etag_matches(
+                    self.headers.get("If-None-Match"),
+                    etag,
+                    viewer_clearance_hash=req_clearance_hash,
+                ):
+                    self._send_304(etag, cache_control=cache_ctrl, vary=_SCOPE_VARY_HEADERS)
+                    return
+                gz_bytes = gzip.compress(raw_bytes, compresslevel=5) if len(raw_bytes) > GZIP_MIN_BYTES else None
+                self._send(
+                    200,
+                    "application/json; charset=utf-8",
+                    raw_bytes,
+                    head_only=head_only,
+                    etag=etag,
+                    cache_control=cache_ctrl,
+                    vary=_SCOPE_VARY_HEADERS,
+                    precompressed_gzip=gz_bytes,
+                )
+                return
+            if route_path.startswith("/api/lens/"):
+                resolved = self._resolve_request_viewer_or_400(ctx, qs, head_only=head_only)
+                if resolved is None:
+                    return
+                req_viewer, _req_excl = resolved
+                req_clearance_hash = str(req_viewer.viewer_clearance_hash)
+                fr_mod = _lazy_import_framework_module("cns_frontier")
+                if fr_mod is None or not hasattr(fr_mod, "build_lens"):
+                    self._send_json(
+                        503,
+                        {"ok": False, "error": "frontier_unavailable"},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                raw_lens_id = urllib.parse.unquote(route_path[len("/api/lens/") :])
+                try:
+                    safe_lens_id = fr_mod.validate_lens_id(raw_lens_id)
+                except fr_mod.InvalidLensIdError as exc:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "invalid_lens_id", "message": str(exc)},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                try:
+                    lim_l = max(1, min(int((qs.get("limit") or ["200"])[0]), 2000))
+                except ValueError:
+                    lim_l = 200
+                try:
+                    off_l = max(0, int((qs.get("offset") or ["0"])[0]))
+                except ValueError:
+                    off_l = 0
+                state_l = (qs.get("state") or [""])[0].strip().lower() or None
+                no_store = bool(
+                    fr_mod.viewer_has_no_disk_index_mount(ctx.repo_root, viewer=req_viewer)
+                )
+                cache_ctrl = "no-store" if no_store else "no-cache"
+                try:
+                    sig = None if no_store else fr_mod.frontier_disk_signature(ctx.repo_root, lens_id=safe_lens_id)
+                    raw_bytes, etag = ctx.get_or_compute_endpoint_cache(
+                        "lens",
+                        f"{safe_lens_id}|{lim_l}|{off_l}|{state_l or ''}",
+                        viewer_hash=req_clearance_hash,
+                        sig=sig,
+                        bypass_cache=(force or no_store),
+                        compute_fn=lambda: {
+                            "ok": True,
+                            **fr_mod.build_lens(
+                                ctx.repo_root,
+                                safe_lens_id,
+                                viewer=req_viewer,
+                                limit=lim_l,
+                                offset=off_l,
+                                state=state_l,
+                                config_path=ctx.config_path,
+                            ),
+                        },
+                    )
+                except fr_mod.LensNotFoundError as exc:
+                    self._send_json(
+                        404,
+                        {"ok": False, "error": "lens_not_found", "message": str(exc)},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                except fr_mod.FrontierError as exc:
+                    self._send_json(
+                        int(getattr(exc, "status_code", 400)),
+                        {"ok": False, "error": "frontier_error", "message": str(exc)},
+                        head_only=head_only,
+                        vary=_SCOPE_VARY_HEADERS,
+                        cache_control="no-store",
+                    )
+                    return
+                if _etag_matches(
+                    self.headers.get("If-None-Match"),
+                    etag,
+                    viewer_clearance_hash=req_clearance_hash,
+                ):
+                    self._send_304(etag, cache_control=cache_ctrl, vary=_SCOPE_VARY_HEADERS)
+                    return
+                gz_bytes = gzip.compress(raw_bytes, compresslevel=5) if len(raw_bytes) > GZIP_MIN_BYTES else None
+                self._send(
+                    200,
+                    "application/json; charset=utf-8",
+                    raw_bytes,
+                    head_only=head_only,
+                    etag=etag,
+                    cache_control=cache_ctrl,
+                    vary=_SCOPE_VARY_HEADERS,
+                    precompressed_gzip=gz_bytes,
                 )
                 return
             if route_path == "/api/cortex/facts":

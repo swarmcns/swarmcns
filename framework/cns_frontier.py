@@ -1,0 +1,2291 @@
+# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+"""Unified Solution Frontier Engine, Source Adapters & Automatic Gap Ledger.
+
+Projects fine-grained problem-solving state (lemmas, hypotheses, experiment
+mutations, dead-ends, backtracks, races) lazily from existing repository
+outputs without imposing 1-card-per-lemma overhead or Tier-0 startup cost:
+
+  1. Lean adapter (via lazy ``cns_config.module_hooks_by_name`` ``lean`` hook)
+  2. Experiments adapter (via lazy ``experiments`` hook)
+  3. Theory & dialectic adapter (via lazy ``theory`` hook)
+  4. Optional append-only custom stream (``.cns-board/frontier/<lens>.jsonl``
+     plus scope-partitioned ``.cns-board/frontier/scopes/<hash>/<lens>.jsonl``)
+  5. Shared Cortex enrichment (``PROVED``, ``LANDED``, ``DEAD_END``,
+     ``NEEDED_LEMMA``, ``STRATEGY_PIVOT``, and active ``race:<K>`` leases)
+  6. Rewind Negative Memory enrichment (``cns_rewind.load_card_attempts``)
+
+Security & privacy guarantees:
+  - Zero ``framework/ -> modules/`` static imports and zero ``sqlite3`` imports.
+  - Strict ``PRIV-06`` / ``ViewerContext`` filtering BEFORE every aggregation
+    (counts, Gap Ledger, sparkline, active races, dead-ends, control arms).
+  - Locked or uncleared custom scopes are completely excluded with zero
+    hidden-scope count leakage.
+  - ``viewer_has_no_disk_index_mount()`` detects any visible mount with
+    ``allow_plaintext_disk_index=False`` so HTTP handlers emit
+    ``Cache-Control: no-store`` and bypass in-memory endpoint caches.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict, deque
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+from typing import Any, Mapping, Sequence
+
+if __package__:
+    from . import cns_board
+    from . import cns_config
+    from . import cns_security
+    from . import cns_storage
+else:  # pragma: no cover - direct framework/ import path
+    import cns_board  # type: ignore[no-redef]
+    import cns_config  # type: ignore[no-redef]
+    import cns_security  # type: ignore[no-redef]
+    import cns_storage  # type: ignore[no-redef]
+
+
+FRONTIER_SCHEMA_VERSION: int = 1
+FRONTIER_DIR_NAME: str = "frontier"
+
+BUILTIN_LENS_IDS: tuple[str, ...] = (
+    "lean-proof",
+    "experiments-search",
+    "reasoning-dialectic",
+    "delivery",
+)
+
+SPECIALIZED_LENS_IDS: frozenset[str] = frozenset(
+    {
+        "lean-proof",
+        "experiments-search",
+        "reasoning-dialectic",
+    }
+)
+
+FRONTIER_DOMAINS: tuple[str, ...] = (
+    "lean",
+    "experiments",
+    "theory",
+    "dialectic",
+    "delivery",
+    "custom",
+)
+
+FRONTIER_STATES: tuple[str, ...] = (
+    "solved",
+    "testing",
+    "ready",
+    "backtracked",
+    "stuck",
+    "blocked",
+)
+
+EPISTEMIC_MARKS: tuple[str, ...] = (
+    "claim",
+    "agreement",
+    "roundtrip",
+    "kernel",
+)
+
+EPISTEMIC_RANK: dict[str, int] = {
+    "claim": 0,
+    "agreement": 1,
+    "roundtrip": 2,
+    "kernel": 3,
+}
+
+EPISTEMIC_GLYPHS: dict[str, str] = {
+    "kernel": "\u26d3",     # ⛓
+    "roundtrip": "\u2713",  # ✓
+    "agreement": "\u2248",  # ≈
+    "claim": "",
+}
+
+RELATION_TYPES: tuple[str, ...] = (
+    "imports",
+    "depends_on",
+    "supports",
+    "refutes",
+    "contradicts",
+    "supersedes",
+    "retried_as",
+    "governs",
+    "derives_from",
+    "uses_decl",
+)
+
+VALID_CONTROL_ARMS: tuple[str, ...] = ("board", "no_board", "random")
+
+DEFAULT_GAP_THRESHOLD: int = 3
+DEFAULT_GAP_MIN_MODELS: int = 2
+DEFAULT_SPARKLINE_BUCKETS: int = 12
+DEFAULT_MAX_NODES_PER_LENS: int = 2000
+MAX_ERROR_SIGNATURE_CHARS: int = 280
+MAX_NEGATIVE_MEMORY_ITEMS: int = 8
+
+_LENS_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_SAFE_NODE_ID_MAX_CHARS: int = 240
+_SAFE_CARD_PART_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+class FrontierError(RuntimeError):
+    """Base error for Solution Frontier operations."""
+
+    status_code: int = 400
+
+
+class InvalidLensIdError(FrontierError, ValueError):
+    """Raised when a lens identifier fails strict validation."""
+
+    status_code: int = 400
+
+
+class LensNotFoundError(FrontierError, KeyError):
+    """Raised when a requested lens does not exist or has no visible nodes."""
+
+    status_code: int = 404
+
+
+# ---------------------------------------------------------------------------
+# Validation & lattice helpers
+# ---------------------------------------------------------------------------
+
+
+def _utc_now_iso() -> str:
+    return (
+        datetime.now(timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def _resolve_root(repo_root: Path | str) -> Path:
+    return cns_board.resolve_primary_repo_root(repo_root)
+
+
+def _effective_viewer(
+    viewer: cns_storage.ViewerContext | None,
+) -> cns_storage.ViewerContext:
+    return viewer if viewer is not None else cns_storage.ViewerContext.local_cli()
+
+
+def validate_lens_id(lens_id: Any) -> str:
+    """Validate canonical lens slug (no path traversal, slashes, or upper case)."""
+    raw = str(lens_id or "").strip()
+    if not raw or ".." in raw or not _LENS_ID_RE.fullmatch(raw):
+        raise InvalidLensIdError(
+            f"Invalid lens_id {lens_id!r}; expected lowercase slug matching {_LENS_ID_RE.pattern}"
+        )
+    return raw
+
+
+def normalize_state(raw: Any, *, default: str = "ready") -> str:
+    clean = str(raw or "").strip().lower()
+    return clean if clean in FRONTIER_STATES else default
+
+
+def normalize_domain(raw: Any, *, default: str = "custom") -> str:
+    clean = str(raw or "").strip().lower()
+    return clean if clean in FRONTIER_DOMAINS else default
+
+
+def normalize_epistemic_mark(raw: Any, *, default: str = "claim") -> str:
+    clean = str(raw or "").strip().lower()
+    return clean if clean in EPISTEMIC_RANK else default
+
+
+def strongest_epistemic_mark(mark_a: Any, mark_b: Any) -> str:
+    """Monotone join on the 4-tier epistemic lattice (kernel > roundtrip > agreement > claim)."""
+    a = normalize_epistemic_mark(mark_a)
+    b = normalize_epistemic_mark(mark_b)
+    return a if EPISTEMIC_RANK[a] >= EPISTEMIC_RANK[b] else b
+
+
+def normalize_control_arm(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    clean = str(raw).strip().lower()
+    if not clean:
+        return None
+    if clean in VALID_CONTROL_ARMS:
+        return clean
+    return None
+
+
+def _sanitize_text(raw: Any, max_chars: int = MAX_ERROR_SIGNATURE_CHARS) -> str:
+    if raw is None:
+        return ""
+    text = str(raw)
+    try:
+        text = cns_security.sanitize_untrusted_text(text)
+    except Exception:  # noqa: BLE001
+        text = "".join(ch for ch in text if ch >= " " or ch in "\n\t")
+    text = " ".join(text.split())
+    if len(text) > max_chars:
+        return text[: max(0, max_chars - 1)].rstrip() + "\u2026"
+    return text
+
+
+def _normalize_scope_fail_closed(raw_scope: Any, *, default: str = cns_storage.SCOPE_LOCAL_PRIVATE) -> str:
+    if raw_scope is None:
+        return default
+    clean = str(raw_scope).strip()
+    if not clean:
+        return default
+    try:
+        return cns_storage.validate_scope_id(clean)
+    except Exception:  # noqa: BLE001
+        return cns_storage.SCOPE_LOCAL_PRIVATE
+
+
+def _scope_hash(scope_id: str) -> str:
+    return hashlib.sha256(scope_id.encode("utf-8")).hexdigest()[:16]
+
+
+def _positive_int(raw: Any, default: int, *, minimum: int = 1, maximum: int = 100_000) -> int:
+    if isinstance(raw, bool) or raw is None:
+        return default
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return default
+    if val < minimum:
+        return minimum
+    if val > maximum:
+        return maximum
+    return val
+
+
+def load_frontier_config(
+    repo_root: Path | str,
+    *,
+    config_path: Path | None = None,
+) -> dict[str, int]:
+    """Load optional ``frontier:`` settings from repo config with safe defaults."""
+    defaults = {
+        "gap_threshold": DEFAULT_GAP_THRESHOLD,
+        "gap_min_models": DEFAULT_GAP_MIN_MODELS,
+        "sparkline_buckets": DEFAULT_SPARKLINE_BUCKETS,
+        "max_nodes_per_lens": DEFAULT_MAX_NODES_PER_LENS,
+    }
+    try:
+        root = _resolve_root(repo_root)
+        cfg = cns_config.load_repo_config(config_path, repo_root=root)
+    except Exception:  # noqa: BLE001
+        return defaults
+    raw = cfg.get("frontier") if isinstance(cfg, Mapping) else None
+    if not isinstance(raw, Mapping):
+        return defaults
+    return {
+        "gap_threshold": _positive_int(raw.get("gap_threshold"), DEFAULT_GAP_THRESHOLD, minimum=1, maximum=100),
+        "gap_min_models": _positive_int(raw.get("gap_min_models"), DEFAULT_GAP_MIN_MODELS, minimum=1, maximum=20),
+        "sparkline_buckets": _positive_int(raw.get("sparkline_buckets"), DEFAULT_SPARKLINE_BUCKETS, minimum=2, maximum=64),
+        "max_nodes_per_lens": _positive_int(
+            raw.get("max_nodes_per_lens"), DEFAULT_MAX_NODES_PER_LENS, minimum=10, maximum=20_000
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Multi-Scope Substrate SPI checks (zero hidden-scope leakage)
+# ---------------------------------------------------------------------------
+
+
+def _get_registry_safe(
+    repo_root: Path,
+    registry: cns_storage.StoreRegistry | None = None,
+) -> cns_storage.StoreRegistry | None:
+    if registry is not None:
+        return registry
+    try:
+        return cns_storage.StoreRegistry.for_repo(repo_root)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _mount_is_locked(mount_reg: Any, viewer: cns_storage.ViewerContext) -> bool:
+    """Return True if a mount's scope is locked or uncleared for ``viewer``."""
+    try:
+        m_scope = _normalize_scope_fail_closed(getattr(mount_reg, "default_scope", None))
+        if not viewer.can_see(m_scope):
+            return True
+        if viewer.is_static_export and m_scope != cns_storage.SCOPE_PUBLIC:
+            return True
+        prov = mount_reg.provider
+        if getattr(prov, "locked", False) or getattr(prov, "is_locked", False):
+            return True
+    except Exception:  # noqa: BLE001 - fail closed
+        return True
+    return False
+
+
+def locked_mount_scopes(
+    repo_root: Path | str,
+    *,
+    viewer: cns_storage.ViewerContext | None = None,
+    registry: cns_storage.StoreRegistry | None = None,
+) -> set[str]:
+    """Return scope IDs belonging to mounts that are locked or uncleared for ``viewer``."""
+    root = _resolve_root(repo_root)
+    eff_viewer = _effective_viewer(viewer)
+    reg = _get_registry_safe(root, registry)
+    if reg is None:
+        return set()
+    locked: set[str] = set()
+    for mid in reg.list_mounts():
+        try:
+            mreg = reg.get_mount(mid)
+            m_scope = _normalize_scope_fail_closed(getattr(mreg, "default_scope", None))
+            if _mount_is_locked(mreg, eff_viewer):
+                locked.add(m_scope)
+                locked.add(f"mount:{mid}")
+        except Exception:  # noqa: BLE001
+            locked.add(f"mount:{mid}")
+    return locked
+
+
+def viewer_has_no_disk_index_mount(
+    repo_root: Path | str,
+    *,
+    viewer: cns_storage.ViewerContext | None = None,
+    registry: cns_storage.StoreRegistry | None = None,
+) -> bool:
+    """Return True if any mount visible to ``viewer`` sets ``allow_plaintext_disk_index=False``.
+
+    Fails closed (returns True) if a mount exposes ``allow_plaintext_disk_index=False``
+    and its ``default_scope`` cannot be determined safely.
+    """
+    root = _resolve_root(repo_root)
+    eff_viewer = _effective_viewer(viewer)
+    reg = _get_registry_safe(root, registry)
+    if reg is None:
+        # Invalid storage configuration: fail closed with no-store.
+        return True
+    for mid in reg.list_mounts():
+        try:
+            mreg = reg.get_mount(mid)
+            caps = mreg.provider.capabilities()
+            if getattr(caps, "allow_plaintext_disk_index", True):
+                continue
+            raw_scope = getattr(mreg, "default_scope", None)
+            if not raw_scope:
+                return True
+            m_scope = _normalize_scope_fail_closed(raw_scope)
+            if eff_viewer.can_see(m_scope) and not (
+                eff_viewer.is_static_export and m_scope != cns_storage.SCOPE_PUBLIC
+            ):
+                return True
+        except Exception:  # noqa: BLE001 - fail closed
+            return True
+    return False
+
+
+def _scope_allowed(
+    scope_id: Any,
+    viewer: cns_storage.ViewerContext,
+    locked_scopes: set[str],
+    *,
+    default: str = cns_storage.SCOPE_LOCAL_PRIVATE,
+) -> bool:
+    norm = _normalize_scope_fail_closed(scope_id, default=default)
+    if viewer.is_static_export and norm != cns_storage.SCOPE_PUBLIC:
+        return False
+    if norm in locked_scopes:
+        return False
+    return bool(viewer.can_see(norm))
+
+
+# ---------------------------------------------------------------------------
+# Node construction & attempt-honesty accounting
+# ---------------------------------------------------------------------------
+
+
+def _empty_attempts() -> dict[str, int]:
+    return {
+        "total": 0,
+        "passed": 0,
+        "failed": 0,
+        "discarded": 0,
+        "active_races": 0,
+    }
+
+
+def _normalize_attempts(raw: Any) -> dict[str, int]:
+    out = _empty_attempts()
+    if isinstance(raw, Mapping):
+        for k in ("total", "passed", "failed", "discarded", "active_races"):
+            val = raw.get(k, 0)
+            if not isinstance(val, bool):
+                try:
+                    out[k] = max(0, int(val))
+                except (TypeError, ValueError):
+                    pass
+    floor_total = out["passed"] + out["failed"] + out["discarded"]
+    if out["total"] < floor_total:
+        out["total"] = floor_total
+    return out
+
+
+def _make_node(
+    *,
+    node_id: str,
+    lens_id: str,
+    domain: str,
+    state: str,
+    epistemic_mark: str = "claim",
+    depth: int = 0,
+    title: str = "",
+    scope_id: str = cns_storage.SCOPE_PUBLIC,
+    source: str = "custom",
+    parents: Sequence[str] | None = None,
+    children: Sequence[str] | None = None,
+    relations: Sequence[Mapping[str, Any]] | None = None,
+    attempts: Mapping[str, Any] | None = None,
+    models_tried: Sequence[str] | None = None,
+    control_arm: str | None = None,
+    error_signature: str = "",
+    negative_memory: Sequence[str] | None = None,
+    locked: bool = False,
+    metric: Mapping[str, Any] | None = None,
+    updated_at: str = "",
+    seq: int = 0,
+    epic: str = "",
+    card_id: str = "",
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    norm_mark = normalize_epistemic_mark(epistemic_mark)
+    norm_node: dict[str, Any] = {
+        "node_id": str(node_id)[:_SAFE_NODE_ID_MAX_CHARS],
+        "lens_id": lens_id,
+        "domain": normalize_domain(domain),
+        "state": normalize_state(state),
+        "epistemic_mark": norm_mark,
+        "epistemic_glyph": EPISTEMIC_GLYPHS[norm_mark],
+        "depth": max(0, int(depth or 0)),
+        "title": _sanitize_text(title or node_id, max_chars=200),
+        "scope_id": _normalize_scope_fail_closed(scope_id, default=cns_storage.SCOPE_LOCAL_PRIVATE),
+        "source": str(source or "custom"),
+        "parents": list(dict.fromkeys(str(p) for p in (parents or ()) if p)),
+        "children": list(dict.fromkeys(str(c) for c in (children or ()) if c)),
+        "relations": _dedupe_relations(relations or ()),
+        "attempts": _normalize_attempts(attempts),
+        "models_tried": list(
+            dict.fromkeys(_sanitize_text(m, 80) for m in (models_tried or ()) if str(m or "").strip())
+        ),
+        "control_arm": normalize_control_arm(control_arm),
+        "error_signature": _sanitize_text(error_signature),
+        "negative_memory": [
+            s for s in (_sanitize_text(x) for x in (negative_memory or ())) if s
+        ][-MAX_NEGATIVE_MEMORY_ITEMS:],
+        "locked": bool(locked),
+        "updated_at": str(updated_at or ""),
+        "seq": int(seq or 0),
+    }
+    if metric:
+        norm_node["metric"] = dict(metric)
+    if epic:
+        norm_node["epic"] = str(epic)
+    if card_id:
+        norm_node["card_id"] = str(card_id)
+    if extra:
+        norm_node["meta"] = {str(k): v for k, v in extra.items()}
+    return norm_node
+
+
+def _dedupe_relations(raw_rels: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
+    seen: set[tuple[str, str]] = set()
+    out: list[dict[str, str]] = []
+    for r in raw_rels:
+        if not isinstance(r, Mapping):
+            continue
+        rtype = str(r.get("type") or r.get("rel") or "").strip().lower()
+        target = str(r.get("target") or r.get("to") or "").strip()
+        if not rtype or not target:
+            continue
+        if rtype not in RELATION_TYPES:
+            rtype = "depends_on"
+        key = (rtype, target)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"type": rtype, "target": target})
+    return out
+
+
+def _sync_parent_children_edges(nodes_by_id: dict[str, dict[str, Any]]) -> None:
+    """Populate inverse ``children`` links cleanly from ``parents``."""
+    for nid, node in nodes_by_id.items():
+        for pid in node["parents"]:
+            parent = nodes_by_id.get(pid)
+            if parent is not None and nid not in parent["children"]:
+                parent["children"].append(nid)
+
+
+def _compute_topological_depths(
+    nodes_by_id: dict[str, dict[str, Any]],
+    *,
+    dep_rel_types: frozenset[str] = frozenset({"imports", "depends_on", "uses_decl", "derives_from", "supports"}),
+) -> None:
+    """Assign topological depth (0 = leaves, max = root/goal) safely even on cyclic graphs."""
+    if not nodes_by_id:
+        return
+    deps: dict[str, set[str]] = {nid: set() for nid in nodes_by_id}
+    rdeps: dict[str, set[str]] = {nid: set() for nid in nodes_by_id}
+    for nid, node in nodes_by_id.items():
+        for pid in node["parents"]:
+            if pid in nodes_by_id and pid != nid:
+                deps[nid].add(pid)
+                rdeps[pid].add(nid)
+        for rel in node["relations"]:
+            if rel["type"] in dep_rel_types:
+                tgt = rel["target"]
+                if tgt in nodes_by_id and tgt != nid:
+                    deps[nid].add(tgt)
+                    rdeps[tgt].add(nid)
+
+    indeg: dict[str, int] = {nid: len(ds) for nid, ds in deps.items()}
+    q: deque[str] = deque(sorted(nid for nid, d in indeg.items() if d == 0))
+    depth: dict[str, int] = {}
+    while q:
+        cur = q.popleft()
+        cur_d = depth.get(cur, 0)
+        depth[cur] = cur_d
+        for nxt in sorted(rdeps[cur]):
+            cand = cur_d + 1
+            if cand > depth.get(nxt, 0):
+                depth[nxt] = cand
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                q.append(nxt)
+
+    for nid, node in nodes_by_id.items():
+        if nid in depth and node["depth"] == 0:
+            node["depth"] = depth[nid]
+        elif nid in depth and depth[nid] > node["depth"]:
+            node["depth"] = depth[nid]
+
+
+# ---------------------------------------------------------------------------
+# Filesystem paths for optional custom append-only streams
+# ---------------------------------------------------------------------------
+
+
+def _frontier_dir(root: Path) -> Path:
+    return cns_board.board_dir(root) / FRONTIER_DIR_NAME
+
+
+def _stream_path(root: Path, lens_id: str, scope_id: str) -> Path:
+    safe_lens = validate_lens_id(lens_id)
+    norm_scope = _normalize_scope_fail_closed(scope_id, default=cns_storage.SCOPE_LOCAL_PRIVATE)
+    fdir = _frontier_dir(root)
+    if norm_scope == cns_storage.SCOPE_PUBLIC:
+        return fdir / f"{safe_lens}.jsonl"
+    return fdir / "scopes" / _scope_hash(norm_scope) / f"{safe_lens}.jsonl"
+
+
+def _discover_stream_files(root: Path, lens_id: str | None = None) -> list[tuple[str, Path]]:
+    """Return ``(lens_id, path)`` for public and scope-partitioned custom frontier JSONL streams."""
+    fdir = _frontier_dir(root)
+    if not fdir.is_dir() or fdir.is_symlink():
+        return []
+    wanted = validate_lens_id(lens_id) if lens_id is not None else None
+    found: list[tuple[str, Path]] = []
+
+    def _scan_dir(d: Path) -> None:
+        if not d.is_dir() or d.is_symlink():
+            return
+        for child in sorted(d.iterdir()):
+            if not child.is_file() or child.is_symlink() or child.suffix != ".jsonl":
+                continue
+            stem = child.stem
+            if not _LENS_ID_RE.fullmatch(stem):
+                continue
+            if wanted is not None and stem != wanted:
+                continue
+            found.append((stem, child))
+
+    _scan_dir(fdir)
+    scopes_dir = fdir / "scopes"
+    if scopes_dir.is_dir() and not scopes_dir.is_symlink():
+        for sc_dir in sorted(scopes_dir.iterdir()):
+            _scan_dir(sc_dir)
+    return found
+
+
+def _load_jsonl_safe(root: Path, path: Path) -> list[dict[str, Any]]:
+    raw = cns_board._spi_read_text(root, path)
+    if not raw:
+        return []
+    out: list[dict[str, Any]] = []
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict):
+                out.append(obj)
+        except json.JSONDecodeError:
+            continue
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Public write API: emit_frontier_event
+# ---------------------------------------------------------------------------
+
+
+def _next_stream_seq(root: Path) -> int:
+    meta_path = _frontier_dir(root) / "meta.json"
+    raw = cns_board._spi_read_text(root, meta_path)
+    next_seq = 1
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                next_seq = max(1, int(parsed.get("next_seq") or 1))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            next_seq = 1
+    cns_board._spi_write_json(
+        root,
+        meta_path,
+        {"version": FRONTIER_SCHEMA_VERSION, "next_seq": next_seq + 1, "updated_at": _utc_now_iso()},
+        scope_id=cns_storage.SCOPE_PUBLIC,
+        indent=None,
+    )
+    return next_seq
+
+
+def emit_frontier_event(
+    repo_root: Path | str,
+    *,
+    lens_id: str,
+    node_id: str,
+    state: str,
+    domain: str = "custom",
+    epistemic_mark: str = "claim",
+    title: str = "",
+    depth: int = 0,
+    scope_id: str = cns_storage.SCOPE_PUBLIC,
+    parents: Sequence[str] | None = None,
+    relations: Sequence[Mapping[str, Any]] | None = None,
+    outcome: str | None = None,
+    model: str = "",
+    control_arm: str | None = None,
+    error_signature: str = "",
+    negative_memory: str = "",
+    active_races: int = 0,
+    invalidate_mark: bool = False,
+    meta: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Append a structured node event to ``.cns-board/frontier/<lens>.jsonl`` (scope-partitioned)."""
+    root = _resolve_root(repo_root)
+    safe_lens = validate_lens_id(lens_id)
+    clean_node = str(node_id or "").strip()
+    if not clean_node or len(clean_node) > _SAFE_NODE_ID_MAX_CHARS:
+        raise FrontierError(f"Invalid node_id {node_id!r}")
+    clean_state = str(state or "").strip().lower()
+    if clean_state not in FRONTIER_STATES:
+        raise FrontierError(
+            f"Invalid state {state!r}; expected one of {', '.join(FRONTIER_STATES)}"
+        )
+    clean_domain = str(domain or "custom").strip().lower()
+    if clean_domain not in FRONTIER_DOMAINS:
+        raise FrontierError(
+            f"Invalid domain {domain!r}; expected one of {', '.join(FRONTIER_DOMAINS)}"
+        )
+    clean_mark = str(epistemic_mark or "claim").strip().lower()
+    if clean_mark not in EPISTEMIC_RANK:
+        raise FrontierError(
+            f"Invalid epistemic_mark {epistemic_mark!r}; expected one of {', '.join(EPISTEMIC_MARKS)}"
+        )
+    norm_scope = cns_storage.validate_scope_id(str(scope_id or cns_storage.SCOPE_PUBLIC).strip())
+    norm_arm: str | None = None
+    if control_arm is not None and str(control_arm).strip():
+        norm_arm = normalize_control_arm(control_arm)
+        if norm_arm is None:
+            raise FrontierError(
+                f"Invalid control_arm {control_arm!r}; expected one of {', '.join(VALID_CONTROL_ARMS)}"
+            )
+    norm_outcome = str(outcome or "").strip().lower() or None
+    if norm_outcome is not None and norm_outcome not in ("pass", "fail", "discard", "race"):
+        raise FrontierError(
+            f"Invalid outcome {outcome!r}; expected pass, fail, discard, or race"
+        )
+
+    target = _stream_path(root, safe_lens, norm_scope)
+    if target.is_symlink() or target.parent.is_symlink():
+        raise FrontierError(f"Refusing symlinked frontier stream path: {target}")
+    fdir = _frontier_dir(root)
+    if fdir.is_symlink():
+        raise FrontierError(f"Refusing symlinked frontier directory: {fdir}")
+
+    seq = _next_stream_seq(root)
+    event: dict[str, Any] = {
+        "schema_version": FRONTIER_SCHEMA_VERSION,
+        "seq": seq,
+        "ts": _utc_now_iso(),
+        "lens_id": safe_lens,
+        "node_id": clean_node,
+        "domain": clean_domain,
+        "state": clean_state,
+        "epistemic_mark": clean_mark,
+        "depth": max(0, int(depth or 0)),
+        "title": _sanitize_text(title or clean_node, max_chars=200),
+        "scope_id": norm_scope,
+        "parents": [str(p).strip() for p in (parents or ()) if str(p).strip()],
+        "relations": _dedupe_relations(relations or ()),
+        "outcome": norm_outcome,
+        "model": _sanitize_text(model, max_chars=80),
+        "control_arm": norm_arm,
+        "error_signature": _sanitize_text(error_signature),
+        "negative_memory": _sanitize_text(negative_memory),
+        "active_races": max(0, int(active_races or 0)),
+        "invalidate_mark": bool(invalidate_mark),
+    }
+    if meta:
+        event["meta"] = dict(meta)
+    cns_board._spi_append_jsonl(root, target, event, scope_id=norm_scope)
+    return event
+
+
+# ---------------------------------------------------------------------------
+# Adapters: Lean, Experiments, Theory/Dialectic, Custom Stream, Cortex, Rewind
+# ---------------------------------------------------------------------------
+
+
+def _load_module_hooks_map(
+    root: Path,
+    *,
+    config_path: Path | None = None,
+    extra_module_hooks: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    try:
+        cfg = cns_config.load_repo_config(config_path, repo_root=root)
+        for name, mod in cns_config.module_hooks_by_name(repo_root=root, config=cfg):
+            out[name] = mod
+    except Exception:  # noqa: BLE001 - optional modules degrade cleanly
+        pass
+    if extra_module_hooks:
+        for name, mod in extra_module_hooks.items():
+            out[str(name)] = mod
+    return out
+
+
+def _project_lean_adapter(
+    root: Path,
+    hooks_map: Mapping[str, Any],
+    *,
+    viewer: cns_storage.ViewerContext,
+    locked_scopes: set[str],
+) -> dict[str, dict[str, Any]]:
+    lean_hook = hooks_map.get("lean")
+    if lean_hook is None or not hasattr(lean_hook, "site_snapshot"):
+        return {}
+    excl_priv = bool(viewer.is_static_export or not viewer.can_see(cns_storage.SCOPE_LOCAL_PRIVATE))
+    if excl_priv and not _scope_allowed(cns_storage.SCOPE_PUBLIC, viewer, locked_scopes):
+        return {}
+    try:
+        snap = lean_hook.site_snapshot(root, exclude_private=excl_priv)
+    except Exception:  # noqa: BLE001
+        return {}
+    if not isinstance(snap, Mapping):
+        return {}
+
+    # Optional deeper DAG metadata (module import edges, locked files) if exposed on hook module.
+    dag_file_locked: dict[str, bool] = {}
+    dag_mod_imports: dict[str, list[str]] = {}
+    lean_dag_mod = getattr(lean_hook, "lean_dag", None)
+    if lean_dag_mod is not None and hasattr(lean_dag_mod, "build_lean_dag"):
+        try:
+            dag = lean_dag_mod.build_lean_dag(root)
+            for rel_p, finfo in getattr(dag, "files", {}).items():
+                dag_file_locked[str(rel_p)] = bool(getattr(finfo, "locked", False))
+            for mod_name, imps in getattr(dag, "module_imports", {}).items():
+                dag_mod_imports[str(mod_name)] = [str(i) for i in imps]
+        except Exception:  # noqa: BLE001
+            pass
+
+    cards_by_file: dict[str, dict[str, Any]] = {}
+    for card in snap.get("cards") or ():
+        if not isinstance(card, Mapping):
+            continue
+        card_scope = _normalize_scope_fail_closed(
+            card.get("scope_id"),
+            default=cns_storage.SCOPE_PUBLIC,
+        )
+        if not _scope_allowed(card_scope, viewer, locked_scopes):
+            continue
+        owned = card.get("owns_paths") or ()
+        if isinstance(owned, str):
+            owned = [owned]
+        for p in owned:
+            cards_by_file[str(p).strip()] = dict(card)
+        if card.get("file"):
+            cards_by_file[str(card["file"]).strip()] = dict(card)
+
+    file_to_mod: dict[str, str] = {}
+    for sb in snap.get("sorry_burndown") or ():
+        if isinstance(sb, Mapping) and sb.get("file"):
+            file_to_mod[str(sb["file"])] = str(sb.get("module") or "")
+
+    lg = snap.get("load_bearing_graph") or {}
+    raw_nodes = lg.get("nodes") if isinstance(lg, Mapping) else ()
+    raw_edges = lg.get("edges") if isinstance(lg, Mapping) else ()
+
+    deps_by_qn: dict[str, list[str]] = defaultdict(list)
+    for edge in raw_edges or ():
+        if isinstance(edge, Mapping) and edge.get("from") and edge.get("to"):
+            deps_by_qn[str(edge["from"])].append(str(edge["to"]))
+
+    nodes_by_id: dict[str, dict[str, Any]] = {}
+    for rn in raw_nodes or ():
+        if not isinstance(rn, Mapping):
+            continue
+        qn = str(rn.get("id") or rn.get("name") or "").strip()
+        if not qn:
+            continue
+        f_rel = str(rn.get("file") or "")
+        mod_name = file_to_mod.get(f_rel, "")
+        card = cards_by_file.get(f_rel) or {}
+        node_scope = _normalize_scope_fail_closed(
+            card.get("scope_id") or rn.get("scope_id"),
+            default=cns_storage.SCOPE_PUBLIC,
+        )
+        if not _scope_allowed(node_scope, viewer, locked_scopes):
+            continue
+
+        has_sorry = bool(rn.get("has_sorry"))
+        axioms_checked = bool(card.get("axioms_checked"))
+        card_status = str(card.get("status") or "").strip().lower()
+        dead_branch = bool(card.get("dead_branch"))
+        nid = f"lean:{qn}"
+
+        if dead_branch:
+            state = "backtracked"
+            mark = "claim"
+        elif not has_sorry:
+            state = "solved"
+            # Honest epistemic grading: kernel badge requires kernel/axioms check receipt.
+            mark = "kernel" if axioms_checked else "claim"
+        elif card_status in ("in_progress", "testing", "review"):
+            state = "testing"
+            mark = "claim"
+        elif card_status == "blocked":
+            state = "blocked"
+            mark = "claim"
+        else:
+            state = "ready"
+            mark = "claim"
+
+        parents = [f"lean:{d}" for d in deps_by_qn.get(qn, ())]
+        relations = [{"type": "uses_decl", "target": f"lean:{d}"} for d in deps_by_qn.get(qn, ())]
+        if mod_name and mod_name in dag_mod_imports:
+            for imp_mod in dag_mod_imports[mod_name]:
+                relations.append({"type": "imports", "target": f"lean:{imp_mod}"})
+
+        attempts = _empty_attempts()
+        if not has_sorry:
+            attempts["total"] = 1
+            attempts["passed"] = 1
+        elif card_status == "in_progress":
+            attempts["total"] = 1
+
+        nodes_by_id[nid] = _make_node(
+            node_id=nid,
+            lens_id="lean-proof",
+            domain="lean",
+            state=state,
+            epistemic_mark=mark,
+            depth=0,
+            title=str(rn.get("name") or qn),
+            scope_id=node_scope,
+            source="lean_dag",
+            parents=parents,
+            relations=relations,
+            attempts=attempts,
+            locked=bool(dag_file_locked.get(f_rel, False)),
+            epic=str(card.get("epic") or ""),
+            card_id=str(card.get("id") or ""),
+            extra={
+                "kind": str(rn.get("kind") or "theorem"),
+                "file": f_rel,
+                "module": mod_name,
+                "has_sorry": has_sorry,
+                "load_bearing": bool(rn.get("load_bearing")),
+                "is_goal": bool(rn.get("is_goal")),
+                "axioms_checked": axioms_checked,
+            },
+        )
+
+    _compute_topological_depths(nodes_by_id)
+    _sync_parent_children_edges(nodes_by_id)
+    return nodes_by_id
+
+
+def _project_experiments_adapter(
+    root: Path,
+    hooks_map: Mapping[str, Any],
+    *,
+    viewer: cns_storage.ViewerContext,
+    locked_scopes: set[str],
+) -> dict[str, dict[str, Any]]:
+    exp_hook = hooks_map.get("experiments")
+    if exp_hook is None or not hasattr(exp_hook, "site_snapshot"):
+        return {}
+    excl_priv = bool(viewer.is_static_export or not viewer.can_see(cns_storage.SCOPE_LOCAL_PRIVATE))
+    if excl_priv and not _scope_allowed(cns_storage.SCOPE_PUBLIC, viewer, locked_scopes):
+        return {}
+    try:
+        snap = exp_hook.site_snapshot(root, exclude_private=excl_priv)
+    except Exception:  # noqa: BLE001
+        return {}
+    if not isinstance(snap, Mapping):
+        return {}
+
+    nodes_by_id: dict[str, dict[str, Any]] = {}
+    card_to_nid: dict[tuple[str, str], str] = {}
+
+    for row in snap.get("leaderboard") or ():
+        if not isinstance(row, Mapping):
+            continue
+        row_scope = _normalize_scope_fail_closed(row.get("scope_id"), default=cns_storage.SCOPE_PUBLIC)
+        if not _scope_allowed(row_scope, viewer, locked_scopes):
+            continue
+        ep_name = str(row.get("epic") or "").strip()
+        cid = str(row.get("id") or row.get("card_id") or "").strip()
+        if not cid:
+            continue
+        nid = f"exp:{ep_name}/{cid}" if ep_name else f"exp:{cid}"
+        kd = str(row.get("keep_decision") or "pending").strip().lower()
+        oracle_type = str(row.get("oracle_type") or "").strip().lower()
+        has_verified_oracle = oracle_type in ("mechanical", "proof_kernel", "benchmark") or bool(
+            row.get("eval_script_sha256")
+        )
+
+        attempts = _empty_attempts()
+        if kd in ("keep", "beam_keep"):
+            state = "solved"
+            mark = "kernel" if has_verified_oracle else "claim"
+            attempts["total"] = 1
+            attempts["passed"] = 1
+        elif kd == "discard":
+            state = "backtracked"
+            mark = "claim"
+            attempts["total"] = 1
+            attempts["failed"] = 1
+            attempts["discarded"] = 1
+        else:
+            st_raw = str(row.get("status") or "").strip().lower()
+            state = "testing" if st_raw in ("in_progress", "testing", "review") else "ready"
+            mark = "claim"
+
+        parent_raw = str(row.get("parent_exp") or "").strip()
+        parents: list[str] = []
+        relations: list[dict[str, str]] = []
+        if parent_raw:
+            p_nid = parent_raw if parent_raw.startswith("exp:") else (
+                f"exp:{ep_name}/{parent_raw}" if ep_name and "/" not in parent_raw else f"exp:{parent_raw}"
+            )
+            parents.append(p_nid)
+            relations.append({"type": "depends_on", "target": p_nid})
+
+        wave_raw = row.get("wave")
+        depth = max(0, int(wave_raw)) if isinstance(wave_raw, int) and not isinstance(wave_raw, bool) else 0
+        metric = {
+            "metric_name": row.get("metric_name"),
+            "metric_direction": row.get("metric_direction") or "min",
+            "baseline_value": row.get("baseline_value"),
+            "candidate_value": row.get("candidate_value"),
+            "delta": row.get("delta"),
+            "keep_decision": kd,
+            "wave": wave_raw,
+            "platform": row.get("platform"),
+        }
+        models_tried: list[str] = []
+        if row.get("model"):
+            models_tried.append(str(row["model"]))
+
+        node = _make_node(
+            node_id=nid,
+            lens_id="experiments-search",
+            domain="experiments",
+            state=state,
+            epistemic_mark=mark,
+            depth=depth,
+            title=str(row.get("title") or cid),
+            scope_id=row_scope,
+            source="experiments",
+            parents=parents,
+            relations=relations,
+            attempts=attempts,
+            models_tried=models_tried,
+            control_arm=row.get("control_arm"),
+            metric=metric,
+            epic=ep_name,
+            card_id=cid,
+        )
+        nodes_by_id[nid] = node
+        if ep_name:
+            card_to_nid[(ep_name, cid)] = nid
+        card_to_nid[("", cid)] = nid
+
+    # Fold append-only ledger runs into honest attempt counters (counting every discard/fail).
+    for lrow in snap.get("recent_ledger") or ():
+        if not isinstance(lrow, Mapping):
+            continue
+        l_scope = _normalize_scope_fail_closed(lrow.get("scope_id"), default=cns_storage.SCOPE_PUBLIC)
+        if not _scope_allowed(l_scope, viewer, locked_scopes):
+            continue
+        ep_name = str(lrow.get("epic") or "").strip()
+        cid = str(lrow.get("card_id") or lrow.get("id") or "").strip()
+        if not cid:
+            continue
+        nid = card_to_nid.get((ep_name, cid)) or card_to_nid.get(("", cid))
+        kd = str(lrow.get("keep_decision") or lrow.get("decision") or "").strip().lower()
+        model_tag = _sanitize_text(lrow.get("model") or "", 80)
+        arm = normalize_control_arm(lrow.get("control_arm"))
+        err_sig = _sanitize_text(lrow.get("error") or lrow.get("error_signature") or "")
+
+        if nid is None:
+            nid = f"exp:{ep_name}/{cid}" if ep_name else f"exp:{cid}"
+            wave_raw = lrow.get("wave")
+            depth = max(0, int(wave_raw)) if isinstance(wave_raw, int) and not isinstance(wave_raw, bool) else 0
+            nodes_by_id[nid] = _make_node(
+                node_id=nid,
+                lens_id="experiments-search",
+                domain="experiments",
+                state="solved" if kd in ("keep", "beam_keep") else ("backtracked" if kd == "discard" else "testing"),
+                epistemic_mark="kernel" if kd in ("keep", "beam_keep") and lrow.get("eval_script_sha256") else "claim",
+                depth=depth,
+                title=str(lrow.get("title") or cid),
+                scope_id=l_scope,
+                source="experiments_ledger",
+                control_arm=arm,
+                metric={
+                    "metric_name": lrow.get("metric_name"),
+                    "baseline_value": lrow.get("baseline_value"),
+                    "candidate_value": lrow.get("candidate_value"),
+                    "keep_decision": kd,
+                    "wave": wave_raw,
+                },
+                epic=ep_name,
+                card_id=cid,
+            )
+            if ep_name:
+                card_to_nid[(ep_name, cid)] = nid
+            card_to_nid[("", cid)] = nid
+
+        node = nodes_by_id[nid]
+        att = node["attempts"]
+        att["total"] += 1
+        if kd in ("keep", "beam_keep"):
+            att["passed"] += 1
+            if lrow.get("eval_script_sha256"):
+                node["epistemic_mark"] = strongest_epistemic_mark(node["epistemic_mark"], "kernel")
+                node["epistemic_glyph"] = EPISTEMIC_GLYPHS[node["epistemic_mark"]]
+        elif kd == "discard":
+            att["failed"] += 1
+            att["discarded"] += 1
+            if err_sig:
+                node["error_signature"] = err_sig
+        elif kd in ("error", "fail", "failed", "timeout"):
+            att["failed"] += 1
+            if err_sig:
+                node["error_signature"] = err_sig
+        if model_tag and model_tag not in node["models_tried"]:
+            node["models_tried"].append(model_tag)
+        if arm and not node["control_arm"]:
+            node["control_arm"] = arm
+        if lrow.get("ts") or lrow.get("timestamp"):
+            node["updated_at"] = str(lrow.get("ts") or lrow.get("timestamp"))
+
+    _compute_topological_depths(nodes_by_id)
+    _sync_parent_children_edges(nodes_by_id)
+    return nodes_by_id
+
+
+def _project_theory_adapter(
+    root: Path,
+    hooks_map: Mapping[str, Any],
+    *,
+    viewer: cns_storage.ViewerContext,
+    locked_scopes: set[str],
+) -> dict[str, dict[str, Any]]:
+    theory_hook = hooks_map.get("theory")
+    if theory_hook is None or not hasattr(theory_hook, "site_snapshot"):
+        return {}
+    excl_priv = bool(viewer.is_static_export or not viewer.can_see(cns_storage.SCOPE_LOCAL_PRIVATE))
+    if excl_priv and not _scope_allowed(cns_storage.SCOPE_PUBLIC, viewer, locked_scopes):
+        return {}
+    try:
+        snap = theory_hook.site_snapshot(root, exclude_private=excl_priv)
+    except Exception:  # noqa: BLE001
+        return {}
+    if not isinstance(snap, Mapping):
+        return {}
+
+    raw_edges = snap.get("edges") or ()
+    rels_by_src: dict[str, list[dict[str, str]]] = defaultdict(list)
+    parents_by_dst: dict[str, list[str]] = defaultdict(list)
+    for edge in raw_edges:
+        if not isinstance(edge, Mapping):
+            continue
+        src = str(edge.get("from") or "").strip()
+        dst = str(edge.get("to") or "").strip()
+        rel = str(edge.get("rel") or "").strip().lower()
+        if not src or not dst or not rel:
+            continue
+        rels_by_src[src].append({"type": rel, "target": f"theory:{dst}"})
+        if rel in ("supports", "derives_from", "supersedes"):
+            parents_by_dst[dst].append(f"theory:{src}")
+
+    nodes_by_id: dict[str, dict[str, Any]] = {}
+    for rn in snap.get("nodes") or ():
+        if not isinstance(rn, Mapping):
+            continue
+        key = str(rn.get("key") or "").strip()
+        if not key:
+            continue
+        node_scope = _normalize_scope_fail_closed(rn.get("scope_id"), default=cns_storage.SCOPE_PUBLIC)
+        if not _scope_allowed(node_scope, viewer, locked_scopes):
+            continue
+
+        kind = str(rn.get("kind") or "claim").strip().lower()
+        derived = str(rn.get("state") or "live").strip().lower()
+        status = str(rn.get("status") or "").strip().lower()
+        verdict = str(rn.get("verdict") or "").strip().lower()
+
+        if derived in ("refuted", "superseded"):
+            state = "backtracked"
+        elif derived == "contested":
+            state = "testing"
+        elif derived in ("undermined", "stale_premise"):
+            state = "blocked"
+        elif status in ("done", "established", "verified", "proved") or verdict == "established":
+            state = "solved"
+        elif status in ("in_progress", "testing", "review") or verdict == "conditional":
+            state = "testing"
+        elif status in ("blocked", "awaiting", "waiting"):
+            state = "blocked"
+        else:
+            state = "ready"
+
+        mark = "claim"
+        if verdict == "established" and bool(rn.get("verified_receipt")):
+            mark = "kernel"
+        elif rn.get("epistemic_mark"):
+            mark = normalize_epistemic_mark(rn.get("epistemic_mark"))
+
+        attempts = _empty_attempts()
+        if state == "solved":
+            attempts["total"] = 1
+            attempts["passed"] = 1
+        elif derived == "refuted":
+            attempts["total"] = 1
+            attempts["failed"] = 1
+            attempts["discarded"] = 1
+
+        nid = f"theory:{key}"
+        domain = "dialectic" if kind == "decision" else "theory"
+        nodes_by_id[nid] = _make_node(
+            node_id=nid,
+            lens_id="reasoning-dialectic",
+            domain=domain,
+            state=state,
+            epistemic_mark=mark,
+            depth=0,
+            title=str(rn.get("title") or key),
+            scope_id=node_scope,
+            source="theory_relations",
+            parents=parents_by_dst.get(key, ()),
+            relations=rels_by_src.get(key, ()),
+            attempts=attempts,
+            epic=str(rn.get("epic") or ""),
+            card_id=str(rn.get("id") or "") if kind == "card" else "",
+            extra={
+                "kind": kind,
+                "derived_state": derived,
+                "status": status,
+                "verdict": verdict or None,
+                "flags": dict(rn.get("flags") or {}),
+            },
+        )
+
+    _compute_topological_depths(nodes_by_id)
+    _sync_parent_children_edges(nodes_by_id)
+    return nodes_by_id
+
+
+def _project_custom_streams(
+    root: Path,
+    *,
+    viewer: cns_storage.ViewerContext,
+    locked_scopes: set[str],
+    lens_filter: str | None = None,
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """Read custom append-only JSONL streams, strictly filtering every record before merging."""
+    by_lens: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    files = _discover_stream_files(root, lens_filter)
+    events: list[tuple[int, str, str, dict[str, Any]]] = []
+    for lens_id, path in files:
+        for idx, rec in enumerate(_load_jsonl_safe(root, path)):
+            # Fail closed to local_private if scope_id is absent/malformed.
+            rec_scope = _normalize_scope_fail_closed(
+                rec.get("scope_id"),
+                default=cns_storage.SCOPE_LOCAL_PRIVATE,
+            )
+            if not _scope_allowed(rec_scope, viewer, locked_scopes):
+                continue
+            nid = str(rec.get("node_id") or "").strip()
+            if not nid:
+                continue
+            seq_val = int(rec.get("seq") or idx)
+            ts_val = str(rec.get("ts") or "")
+            rec_copy = dict(rec)
+            rec_copy["scope_id"] = rec_scope
+            events.append((seq_val, ts_val, lens_id, rec_copy))
+
+    events.sort(key=lambda item: (item[0], item[1]))
+    for seq_val, ts_val, lens_id, rec in events:
+        nid = str(rec["node_id"]).strip()
+        target_map = by_lens[lens_id]
+        outcome = str(rec.get("outcome") or "").strip().lower()
+        model_tag = _sanitize_text(rec.get("model") or "", 80)
+        neg_note = _sanitize_text(rec.get("negative_memory") or "")
+        err_sig = _sanitize_text(rec.get("error_signature") or "")
+        arm = normalize_control_arm(rec.get("control_arm"))
+        rec_races = max(0, int(rec.get("active_races") or 0)) if not isinstance(rec.get("active_races"), bool) else 0
+        rec_mark = normalize_epistemic_mark(rec.get("epistemic_mark"))
+        invalidate_mark = bool(rec.get("invalidate_mark"))
+
+        if nid not in target_map:
+            att = _normalize_attempts(rec.get("attempts"))
+            if outcome == "pass":
+                att["passed"] += 1
+                att["total"] = max(att["total"] + 1, att["passed"] + att["failed"] + att["discarded"])
+            elif outcome == "fail":
+                att["failed"] += 1
+                att["total"] = max(att["total"] + 1, att["passed"] + att["failed"] + att["discarded"])
+            elif outcome == "discard":
+                att["failed"] += 1
+                att["discarded"] += 1
+                att["total"] = max(att["total"] + 1, att["passed"] + att["failed"] + att["discarded"])
+            elif outcome == "race":
+                att["total"] += 1
+                att["active_races"] = max(att["active_races"], rec_races or 1)
+            else:
+                att["active_races"] = max(att["active_races"], rec_races)
+
+            target_map[nid] = _make_node(
+                node_id=nid,
+                lens_id=lens_id,
+                domain=str(rec.get("domain") or "custom"),
+                state=str(rec.get("state") or "ready"),
+                epistemic_mark=rec_mark,
+                depth=int(rec.get("depth") or 0),
+                title=str(rec.get("title") or nid),
+                scope_id=str(rec["scope_id"]),
+                source="custom_stream",
+                parents=rec.get("parents") or (),
+                relations=rec.get("relations") or (),
+                attempts=att,
+                models_tried=[model_tag] if model_tag else (),
+                control_arm=arm,
+                error_signature=err_sig,
+                negative_memory=[neg_note] if neg_note else (),
+                updated_at=ts_val,
+                seq=seq_val,
+                extra=rec.get("meta") if isinstance(rec.get("meta"), Mapping) else None,
+            )
+        else:
+            node = target_map[nid]
+            node["state"] = normalize_state(rec.get("state"), default=node["state"])
+            if invalidate_mark:
+                node["epistemic_mark"] = rec_mark
+            else:
+                node["epistemic_mark"] = strongest_epistemic_mark(node["epistemic_mark"], rec_mark)
+            node["epistemic_glyph"] = EPISTEMIC_GLYPHS[node["epistemic_mark"]]
+            if rec.get("title"):
+                node["title"] = _sanitize_text(rec["title"], 200)
+            if rec.get("depth"):
+                node["depth"] = max(node["depth"], max(0, int(rec["depth"])))
+            for p in rec.get("parents") or ():
+                ps = str(p).strip()
+                if ps and ps not in node["parents"]:
+                    node["parents"].append(ps)
+            node["relations"] = _dedupe_relations([*node["relations"], *(rec.get("relations") or ())])
+            att = node["attempts"]
+            if outcome == "pass":
+                att["passed"] += 1
+                att["total"] = max(att["total"] + 1, att["passed"] + att["failed"] + att["discarded"])
+            elif outcome == "fail":
+                att["failed"] += 1
+                att["total"] = max(att["total"] + 1, att["passed"] + att["failed"] + att["discarded"])
+            elif outcome == "discard":
+                att["failed"] += 1
+                att["discarded"] += 1
+                att["total"] = max(att["total"] + 1, att["passed"] + att["failed"] + att["discarded"])
+            elif outcome == "race":
+                att["total"] += 1
+                att["active_races"] = max(att["active_races"], rec_races or 1)
+            elif rec_races:
+                att["active_races"] = rec_races
+            if node["state"] == "solved":
+                att["active_races"] = 0
+            if model_tag and model_tag not in node["models_tried"]:
+                node["models_tried"].append(model_tag)
+            if arm:
+                node["control_arm"] = arm
+            if err_sig:
+                node["error_signature"] = err_sig
+            if neg_note and neg_note not in node["negative_memory"]:
+                node["negative_memory"].append(neg_note)
+                node["negative_memory"] = node["negative_memory"][-MAX_NEGATIVE_MEMORY_ITEMS:]
+            node["updated_at"] = ts_val or node["updated_at"]
+            node["seq"] = max(node["seq"], seq_val)
+
+    for target_map in by_lens.values():
+        _compute_topological_depths(target_map)
+        _sync_parent_children_edges(target_map)
+    return dict(by_lens)
+
+
+def _enrich_with_cortex(
+    root: Path,
+    nodes_by_lens: dict[str, dict[str, dict[str, Any]]],
+    *,
+    viewer: cns_storage.ViewerContext,
+    locked_scopes: set[str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Overlay Shared Cortex facts & active ``race:<K>`` leases (lazy, zero Tier-0 cost)."""
+    cortex_dir = cns_board.board_dir(root) / "cortex"
+    if not cortex_dir.is_dir():
+        return [], []
+    try:
+        if __package__:
+            from . import cns_cortex
+        else:  # pragma: no cover
+            import cns_cortex  # type: ignore[no-redef]
+    except Exception:  # noqa: BLE001
+        return [], []
+
+    dead_ends: list[dict[str, Any]] = []
+    active_races: list[dict[str, Any]] = []
+
+    try:
+        facts_res = cns_cortex.list_cortex_facts(root, viewer=viewer, limit=500)
+        facts = facts_res.get("facts") or ()
+    except Exception:  # noqa: BLE001
+        facts = ()
+
+    try:
+        leases_res = cns_cortex.list_semantic_leases(root, viewer=viewer, limit=500)
+        leases = leases_res.get("leases") or ()
+    except Exception:  # noqa: BLE001
+        leases = ()
+
+    all_nodes_by_id: dict[str, dict[str, Any]] = {}
+    for lmap in nodes_by_lens.values():
+        all_nodes_by_id.update(lmap)
+
+    for fact in facts:
+        if not isinstance(fact, Mapping):
+            continue
+        if fact.get("invalidated"):
+            continue
+        f_scope = _normalize_scope_fail_closed(fact.get("scope_id"), default=cns_storage.SCOPE_LOCAL_PRIVATE)
+        if not _scope_allowed(f_scope, viewer, locked_scopes):
+            continue
+        ftype = str(fact.get("fact_type") or "").strip().upper()
+        tkey = str(fact.get("target_key") or "").strip()
+        if not ftype or not tkey:
+            continue
+        payload = fact.get("payload") if isinstance(fact.get("payload"), Mapping) else {}
+        summary = _sanitize_text(payload.get("summary") or payload.get("reason") or ftype)
+        receipt = str(fact.get("verify_receipt_sha") or "").strip()
+        author = _sanitize_text(fact.get("author") or "", 80)
+
+        target_node = (
+            all_nodes_by_id.get(tkey)
+            or all_nodes_by_id.get(f"lean:{tkey}")
+            or all_nodes_by_id.get(f"cortex:{tkey}")
+        )
+        if target_node is None:
+            lens_id = "lean-proof" if ftype in ("PROVED", "NEEDED_LEMMA") else "reasoning-dialectic"
+            if ftype == "DEAD_END":
+                lens_id = "lean-proof"
+            cid = f"cortex:{tkey}"
+            init_state = (
+                "solved"
+                if ftype in ("PROVED", "LANDED")
+                else ("backtracked" if ftype == "DEAD_END" else "ready")
+            )
+            init_mark = "kernel" if (ftype in ("PROVED", "LANDED") and receipt) else "claim"
+            att = _empty_attempts()
+            if ftype in ("PROVED", "LANDED"):
+                att["total"] = 1
+                att["passed"] = 1
+            elif ftype == "DEAD_END":
+                att["total"] = 1
+                att["failed"] = 1
+                att["discarded"] = 1
+            target_node = _make_node(
+                node_id=cid,
+                lens_id=lens_id,
+                domain="lean" if lens_id == "lean-proof" else "custom",
+                state=init_state,
+                epistemic_mark=init_mark,
+                title=tkey,
+                scope_id=f_scope,
+                source="shared_cortex",
+                attempts=att,
+                models_tried=[author] if author else (),
+                error_signature=summary if ftype == "DEAD_END" else "",
+                negative_memory=[summary] if ftype == "DEAD_END" else (),
+                updated_at=str(fact.get("created_at") or ""),
+                seq=int(fact.get("seq") or 0),
+            )
+            nodes_by_lens.setdefault(lens_id, {})[cid] = target_node
+            all_nodes_by_id[cid] = target_node
+        else:
+            if ftype in ("PROVED", "LANDED"):
+                target_node["state"] = "solved"
+                if receipt:
+                    target_node["epistemic_mark"] = strongest_epistemic_mark(
+                        target_node["epistemic_mark"], "kernel"
+                    )
+                    target_node["epistemic_glyph"] = EPISTEMIC_GLYPHS[target_node["epistemic_mark"]]
+                target_node["attempts"]["active_races"] = 0
+            elif ftype == "DEAD_END":
+                if target_node["state"] != "solved":
+                    target_node["state"] = "backtracked"
+                target_node["attempts"]["failed"] += 1
+                target_node["attempts"]["discarded"] += 1
+                target_node["attempts"]["total"] = max(
+                    target_node["attempts"]["total"] + 1,
+                    target_node["attempts"]["passed"]
+                    + target_node["attempts"]["failed"]
+                    + target_node["attempts"]["discarded"],
+                )
+                if summary and summary not in target_node["negative_memory"]:
+                    target_node["negative_memory"].append(summary)
+                    target_node["negative_memory"] = target_node["negative_memory"][-MAX_NEGATIVE_MEMORY_ITEMS:]
+                if summary:
+                    target_node["error_signature"] = summary
+            elif ftype == "NEEDED_LEMMA" and target_node["state"] not in ("solved", "testing"):
+                target_node["state"] = "ready"
+            if author and author not in target_node["models_tried"]:
+                target_node["models_tried"].append(author)
+
+        if ftype == "DEAD_END":
+            dead_ends.append(
+                {
+                    "node_id": target_node["node_id"],
+                    "target_key": tkey,
+                    "summary": summary,
+                    "scope_id": f_scope,
+                    "author": author,
+                    "created_at": str(fact.get("created_at") or ""),
+                }
+            )
+
+    for lease in leases:
+        if not isinstance(lease, Mapping):
+            continue
+        status = str(lease.get("status") or "").strip().lower()
+        if status != "active":
+            continue
+        l_scope = _normalize_scope_fail_closed(lease.get("scope_id"), default=cns_storage.SCOPE_LOCAL_PRIVATE)
+        if not _scope_allowed(l_scope, viewer, locked_scopes):
+            continue
+        lmode = str(lease.get("lease_mode") or "exclusive").strip().lower()
+        lkey = str(lease.get("lease_key") or "").strip()
+        if not lmode.startswith("race:"):
+            continue
+        active_races.append(
+            {
+                "lease_key": lkey,
+                "lease_mode": lmode,
+                "holder": str(lease.get("holder") or ""),
+                "card_id": str(lease.get("card_id") or ""),
+                "scope_id": l_scope,
+            }
+        )
+        # Attach race count to matching node if present.
+        bare = lkey.split(":", 1)[1] if ":" in lkey else lkey
+        match = (
+            all_nodes_by_id.get(lkey)
+            or all_nodes_by_id.get(bare)
+            or all_nodes_by_id.get(f"lean:{bare}")
+            or all_nodes_by_id.get(f"cortex:{bare}")
+        )
+        if match is not None and match["state"] != "solved":
+            match["state"] = "testing"
+            match["attempts"]["active_races"] += 1
+
+    return dead_ends, active_races
+
+
+def _enrich_with_rewind_attempts(
+    root: Path,
+    nodes_by_lens: dict[str, dict[str, dict[str, Any]]],
+    *,
+    viewer: cns_storage.ViewerContext,
+    locked_scopes: set[str],
+) -> None:
+    """Enrich card-backed nodes with ``cns_rewind.load_card_attempts`` Negative Memory."""
+    attempts_base = cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local") / "attempts"
+    if not attempts_base.is_dir():
+        return
+    try:
+        if __package__:
+            from . import cns_rewind
+        else:  # pragma: no cover
+            import cns_rewind  # type: ignore[no-redef]
+    except Exception:  # noqa: BLE001
+        return
+
+    cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for lmap in nodes_by_lens.values():
+        for node in lmap.values():
+            ep = str(node.get("epic") or "").strip()
+            cid = str(node.get("card_id") or "").strip()
+            if not ep or not cid:
+                continue
+            if not (_SAFE_CARD_PART_RE.fullmatch(ep) and _SAFE_CARD_PART_RE.fullmatch(cid)):
+                continue
+            if not _scope_allowed(node["scope_id"], viewer, locked_scopes):
+                continue
+            ck = (ep, cid)
+            if ck not in cache:
+                try:
+                    loaded = cns_rewind.load_card_attempts(root, ep, cid)
+                    cache[ck] = loaded if isinstance(loaded, list) else []
+                except Exception:  # noqa: BLE001
+                    cache[ck] = []
+            attempts_list = cache[ck]
+            if not attempts_list:
+                continue
+            for item in attempts_list:
+                if not isinstance(item, Mapping):
+                    continue
+                node["attempts"]["failed"] += 1
+                node["attempts"]["total"] = max(
+                    node["attempts"]["total"] + 1,
+                    node["attempts"]["passed"]
+                    + node["attempts"]["failed"]
+                    + node["attempts"]["discarded"],
+                )
+                reason = _sanitize_text(item.get("reason") or item.get("summary") or item.get("failure_category") or "")
+                if reason and reason not in node["negative_memory"]:
+                    node["negative_memory"].append(reason)
+                    node["negative_memory"] = node["negative_memory"][-MAX_NEGATIVE_MEMORY_ITEMS:]
+                if reason and not node["error_signature"]:
+                    node["error_signature"] = reason
+                if node["state"] != "solved" and str(item.get("failure_category") or "") == "manual_rewind":
+                    node["state"] = "backtracked"
+
+
+# ---------------------------------------------------------------------------
+# Gap Ledger, Attempt Honesty, Control Arms & Sparkline
+# ---------------------------------------------------------------------------
+
+
+def promote_gap_ledger(
+    nodes: Sequence[dict[str, Any]],
+    *,
+    gap_threshold: int = DEFAULT_GAP_THRESHOLD,
+    gap_min_models: int = DEFAULT_GAP_MIN_MODELS,
+) -> list[dict[str, Any]]:
+    """Automatically promote repeatedly failing unsolved nodes into the ranked Gap Ledger.
+
+    Uses ``>= gap_min_models`` distinct models when model tags are present; if a node
+    carries no model tags at all, ``failed >= gap_threshold`` alone promotes it.
+    """
+    thr = max(1, int(gap_threshold))
+    min_models = max(1, int(gap_min_models))
+    gaps: list[dict[str, Any]] = []
+    for node in nodes:
+        if node["state"] == "solved":
+            continue
+        failed = int(node["attempts"]["failed"])
+        if failed < thr:
+            continue
+        models = list(node.get("models_tried") or ())
+        if models and len(models) < min_models:
+            continue
+        node["state"] = "stuck"
+        gaps.append(
+            {
+                "node_id": node["node_id"],
+                "lens_id": node["lens_id"],
+                "domain": node["domain"],
+                "title": node["title"],
+                "depth": node["depth"],
+                "failed_attempts": failed,
+                "total_attempts": int(node["attempts"]["total"]),
+                "discarded_attempts": int(node["attempts"]["discarded"]),
+                "models_tried": models,
+                "distinct_models": len(models),
+                "error_signature": node["error_signature"],
+                "negative_memory": list(node["negative_memory"]),
+                "scope_id": node["scope_id"],
+                "promotable_to_card": True,
+            }
+        )
+    gaps.sort(
+        key=lambda g: (
+            -int(g["failed_attempts"]),
+            -int(g["distinct_models"]),
+            -int(g["depth"]),
+            str(g["node_id"]),
+        )
+    )
+    return gaps
+
+
+def compute_attempt_honesty(nodes: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    total = sum(int(n["attempts"]["total"]) for n in nodes)
+    passed = sum(int(n["attempts"]["passed"]) for n in nodes)
+    failed = sum(int(n["attempts"]["failed"]) for n in nodes)
+    discarded = sum(int(n["attempts"]["discarded"]) for n in nodes)
+    active_races = sum(int(n["attempts"]["active_races"]) for n in nodes)
+    return {
+        "total_attempts": total,
+        "passed_attempts": passed,
+        "failed_attempts": failed,
+        "discarded_attempts": discarded,
+        "active_races": active_races,
+        "acceptance_rate": round((passed / total), 4) if total else 0.0,
+        "discard_rate": round((discarded / total), 4) if total else 0.0,
+    }
+
+
+def compute_control_arms(nodes: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    arms: dict[str, dict[str, Any]] = {}
+    for n in nodes:
+        arm = n.get("control_arm")
+        if not arm:
+            continue
+        bucket = arms.setdefault(
+            str(arm),
+            {
+                "nodes": 0,
+                "solved": 0,
+                "backtracked": 0,
+                "stuck": 0,
+                "total_attempts": 0,
+                "passed_attempts": 0,
+                "failed_attempts": 0,
+                "discarded_attempts": 0,
+            },
+        )
+        bucket["nodes"] += 1
+        if n["state"] == "solved":
+            bucket["solved"] += 1
+        elif n["state"] == "backtracked":
+            bucket["backtracked"] += 1
+        elif n["state"] == "stuck":
+            bucket["stuck"] += 1
+        bucket["total_attempts"] += int(n["attempts"]["total"])
+        bucket["passed_attempts"] += int(n["attempts"]["passed"])
+        bucket["failed_attempts"] += int(n["attempts"]["failed"])
+        bucket["discarded_attempts"] += int(n["attempts"]["discarded"])
+    return dict(sorted(arms.items()))
+
+
+def compute_sparkline(
+    nodes: Sequence[dict[str, Any]],
+    *,
+    buckets: int = DEFAULT_SPARKLINE_BUCKETS,
+) -> list[dict[str, Any]]:
+    """Build deterministic depth/sequence buckets purely from visible nodes (zero hidden counts)."""
+    if not nodes:
+        return []
+    n_buckets = max(2, min(int(buckets), len(nodes)))
+    ordered = sorted(
+        nodes,
+        key=lambda n: (str(n.get("updated_at") or ""), int(n.get("seq") or 0), int(n.get("depth") or 0), str(n["node_id"])),
+    )
+    chunk_size = max(1, (len(ordered) + n_buckets - 1) // n_buckets)
+    series: list[dict[str, Any]] = []
+    for idx in range(0, len(ordered), chunk_size):
+        chunk = ordered[idx : idx + chunk_size]
+        series.append(
+            {
+                "bucket": len(series),
+                "total": len(chunk),
+                "solved": sum(1 for n in chunk if n["state"] == "solved"),
+                "testing": sum(1 for n in chunk if n["state"] == "testing"),
+                "backtracked": sum(1 for n in chunk if n["state"] == "backtracked"),
+                "stuck": sum(1 for n in chunk if n["state"] == "stuck"),
+                "blocked": sum(1 for n in chunk if n["state"] == "blocked"),
+                "ready": sum(1 for n in chunk if n["state"] == "ready"),
+            }
+        )
+    return series
+
+
+def _state_counts(nodes: Sequence[dict[str, Any]]) -> dict[str, int]:
+    counts = {st: 0 for st in FRONTIER_STATES}
+    counts["total"] = len(nodes)
+    for n in nodes:
+        counts[n["state"]] = counts.get(n["state"], 0) + 1
+    return counts
+
+
+def _epistemic_counts(nodes: Sequence[dict[str, Any]]) -> dict[str, int]:
+    counts = {m: 0 for m in EPISTEMIC_MARKS}
+    for n in nodes:
+        counts[n["epistemic_mark"]] = counts.get(n["epistemic_mark"], 0) + 1
+    return counts
+
+
+# ---------------------------------------------------------------------------
+# Internal collection & Public read APIs
+# ---------------------------------------------------------------------------
+
+
+def _card_has_verified_receipt(meta: Mapping[str, Any]) -> bool:
+    """Return True if a card carries a verifiable SHA-256 receipt indicator."""
+    for key in ("verify_receipt_sha", "verified_receipt_sha", "receipt_sha256", "verify_receipt"):
+        val = meta.get(key)
+        if isinstance(val, str) and len(val.strip()) >= 16:
+            return True
+    if bool(meta.get("receipt_verified")):
+        return True
+    v_recs = meta.get("verify_receipts")
+    if isinstance(v_recs, Sequence) and not isinstance(v_recs, (str, bytes)):
+        if any(bool(r) for r in v_recs):
+            return True
+    ev_list = meta.get("evidence")
+    if isinstance(ev_list, Sequence) and not isinstance(ev_list, (str, bytes)):
+        for item in ev_list:
+            s = str(item or "").strip().lower()
+            if "verify-" in s or "receipt" in s:
+                return True
+    ev_hashes = meta.get("evidence_hashes")
+    if isinstance(ev_hashes, Mapping):
+        for k, v in ev_hashes.items():
+            kl = str(k or "").strip().lower()
+            if ("verify-" in kl or "receipt" in kl) and isinstance(v, str) and len(v.strip()) >= 16:
+                return True
+    return False
+
+
+def _card_has_peer_review(meta: Mapping[str, Any]) -> bool:
+    """Return True if a card carries independent skeptic or peer-review metadata."""
+    for key in ("skeptic_by", "reviewed_by", "auditor_model_family"):
+        val = str(meta.get(key) or "").strip()
+        if val:
+            return True
+    return bool(meta.get("peer_reviewed"))
+
+
+def _active_worktree_race_cards(
+    root: Path,
+    *,
+    viewer: cns_storage.ViewerContext,
+    locked_scopes: set[str],
+) -> tuple[dict[tuple[str, str], int], list[dict[str, Any]]]:
+    """Read active worktree races (lazy, zero overhead when none exist)."""
+    state_dir = cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local")
+    has_race_dir = False
+    for cand in (state_dir / "races", cns_board.board_dir(root) / "races"):
+        if cand.is_dir():
+            has_race_dir = True
+            break
+    if not has_race_dir:
+        return {}, []
+    try:
+        if __package__:
+            from . import cns_worktree_race
+        else:  # pragma: no cover
+            import cns_worktree_race  # type: ignore[no-redef]
+        raw_races = cns_worktree_race.list_worktree_races(root)
+    except Exception:  # noqa: BLE001
+        return {}, []
+
+    counts: dict[tuple[str, str], int] = defaultdict(int)
+    races_out: list[dict[str, Any]] = []
+    for race in raw_races or ():
+        if not isinstance(race, Mapping):
+            continue
+        if str(race.get("status") or "").strip().lower() != "active":
+            continue
+        r_scope = _normalize_scope_fail_closed(race.get("scope_id"), default=cns_storage.SCOPE_PUBLIC)
+        if not _scope_allowed(r_scope, viewer, locked_scopes):
+            continue
+        ep_name = str(race.get("epic") or "").strip()
+        cid = str(race.get("card_id") or "").strip()
+        if cid:
+            counts[(ep_name, cid)] += 1
+            counts[("", cid)] += 1
+        races_out.append(
+            {
+                "race_id": str(race.get("race_id") or ""),
+                "epic": ep_name,
+                "card_id": cid,
+                "status": "active",
+                "scope_id": r_scope,
+            }
+        )
+    return dict(counts), races_out
+
+
+def _project_delivery_adapter(
+    root: Path,
+    *,
+    viewer: cns_storage.ViewerContext,
+    locked_scopes: set[str],
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Fallback 5th adapter projecting epic cards, verify receipts, and active worktree races."""
+    try:
+        if __package__:
+            from . import cns_privacy
+            from . import epic as epic_mod
+        else:  # pragma: no cover
+            import cns_privacy  # type: ignore[no-redef]
+            import epic as epic_mod  # type: ignore[no-redef]
+    except Exception:  # noqa: BLE001
+        return {}, []
+
+    excl_priv = bool(viewer.is_static_export or not viewer.can_see(cns_storage.SCOPE_LOCAL_PRIVATE))
+    policy = cns_privacy.load_privacy_policy(root) if excl_priv else {}
+    configured_streams = cns_privacy._load_all_configured_streams(root) if excl_priv else []
+    race_counts, raw_active_races = _active_worktree_race_cards(
+        root, viewer=viewer, locked_scopes=locked_scopes
+    )
+
+    try:
+        epics = epic_mod._iter_repo_epics_for_board(root)
+    except Exception:  # noqa: BLE001
+        return {}, []
+
+    nodes_by_id: dict[str, dict[str, Any]] = {}
+    visible_card_keys: set[tuple[str, str]] = set()
+    for ep in epics:
+        try:
+            if excl_priv and cns_privacy.is_epic_in_private_stream(
+                root, ep.root, policy=policy, configured_streams=configured_streams
+            ):
+                continue
+            ep_scope_raw = None
+            if hasattr(ep, "meta") and isinstance(ep.meta, Mapping):
+                ep_scope_raw = ep.meta.get("scope_id")
+            if ep_scope_raw and not _scope_allowed(ep_scope_raw, viewer, locked_scopes):
+                continue
+            cards, _errs = epic_mod.load_cards(ep)
+        except Exception:  # noqa: BLE001
+            continue
+
+        # Build done set only from visible cards to prevent dependency state inference across hidden scopes.
+        done_ids: set[str] = set()
+        visible_cards: list[tuple[Any, str]] = []
+        for card in cards.values():
+            if getattr(card, "error", None):
+                continue
+            meta = card.meta if isinstance(getattr(card, "meta", None), Mapping) else {}
+            if excl_priv and cns_privacy.card_matches_private_policy(
+                card_meta=meta, policy=policy, repo_root=root
+            ):
+                continue
+            raw_scope = meta.get("scope_id") or ep_scope_raw
+            if raw_scope is None:
+                vis_raw = str(meta.get("visibility") or "").strip().lower()
+                if vis_raw in ("private", "local_private"):
+                    c_scope = cns_storage.SCOPE_LOCAL_PRIVATE
+                elif vis_raw in ("repo_private", "internal"):
+                    c_scope = cns_storage.SCOPE_REPO_PRIVATE
+                else:
+                    c_scope = cns_storage.SCOPE_PUBLIC
+            else:
+                c_scope = _normalize_scope_fail_closed(raw_scope, default=cns_storage.SCOPE_LOCAL_PRIVATE)
+            if not _scope_allowed(c_scope, viewer, locked_scopes):
+                continue
+            st_raw = str(getattr(card, "status", "") or meta.get("status") or "todo").strip().lower()
+            if st_raw == "done":
+                done_ids.add(str(card.id))
+            visible_cards.append((card, c_scope))
+
+        for card, c_scope in visible_cards:
+            meta = card.meta if isinstance(getattr(card, "meta", None), Mapping) else {}
+            cid = str(card.id)
+            ep_name = str(ep.name)
+            st_raw = str(getattr(card, "status", "") or meta.get("status") or "todo").strip().lower()
+            deps_raw = meta.get("depends_on") or ()
+            if isinstance(deps_raw, str):
+                deps_raw = [deps_raw]
+            dep_ids = [str(d).strip() for d in deps_raw if str(d).strip()]
+            deps_met = all(d in done_ids for d in dep_ids)
+            awaiting_owner = bool(meta.get("awaiting_owner")) or st_raw in ("awaiting", "waiting", "blocked")
+            wt_races = race_counts.get((ep_name, cid), 0) or race_counts.get(("", cid), 0)
+
+            attempts = _empty_attempts()
+            attempts["active_races"] = wt_races
+            if st_raw == "done":
+                state = "solved"
+                if _card_has_verified_receipt(meta):
+                    mark = "kernel"
+                elif _card_has_peer_review(meta):
+                    mark = "agreement"
+                else:
+                    mark = "claim"
+                attempts["total"] = 1
+                attempts["passed"] = 1
+                attempts["active_races"] = 0
+            elif awaiting_owner:
+                state = "blocked"
+                mark = "claim"
+            elif st_raw in ("in_progress", "testing", "review") or wt_races > 0:
+                state = "testing"
+                mark = "claim"
+                attempts["total"] = max(1, wt_races)
+            elif st_raw in ("todo", "backlog", "ready") and deps_met:
+                state = "ready"
+                mark = "claim"
+            elif not deps_met:
+                state = "blocked"
+                mark = "claim"
+            else:
+                state = "ready"
+                mark = "claim"
+
+            parents = [f"delivery:{ep_name}/{d}" for d in dep_ids]
+            relations = [{"type": "depends_on", "target": f"delivery:{ep_name}/{d}"} for d in dep_ids]
+            nid = f"delivery:{ep_name}/{cid}"
+            nodes_by_id[nid] = _make_node(
+                node_id=nid,
+                lens_id="delivery",
+                domain="delivery",
+                state=state,
+                epistemic_mark=mark,
+                depth=0,
+                title=str(getattr(card, "title", "") or cid),
+                scope_id=c_scope,
+                source="delivery_cards",
+                parents=parents,
+                relations=relations,
+                attempts=attempts,
+                epic=ep_name,
+                card_id=cid,
+                updated_at=str(meta.get("updated") or ""),
+                extra={
+                    "card_status": st_raw,
+                    "stage": str(meta.get("stage") or ""),
+                    "awaiting_owner": awaiting_owner,
+                    "deps_met": deps_met,
+                },
+            )
+            visible_card_keys.add((ep_name, cid))
+            visible_card_keys.add(("", cid))
+
+    visible_races = [
+        r for r in raw_active_races
+        if (r["epic"], r["card_id"]) in visible_card_keys or ("", r["card_id"]) in visible_card_keys
+    ]
+    _compute_topological_depths(nodes_by_id)
+    _sync_parent_children_edges(nodes_by_id)
+    return nodes_by_id, visible_races
+
+
+def _collect_all_lenses(
+    root: Path,
+    *,
+    viewer: cns_storage.ViewerContext,
+    config_path: Path | None = None,
+    registry: cns_storage.StoreRegistry | None = None,
+    extra_module_hooks: Mapping[str, Any] | None = None,
+    lens_filter: str | None = None,
+) -> tuple[dict[str, dict[str, dict[str, Any]]], list[dict[str, Any]], list[dict[str, Any]], dict[str, int], str, bool]:
+    cfg = load_frontier_config(root, config_path=config_path)
+    locked_scopes = locked_mount_scopes(root, viewer=viewer, registry=registry)
+    hooks_map = _load_module_hooks_map(root, config_path=config_path, extra_module_hooks=extra_module_hooks)
+
+    nodes_by_lens: dict[str, dict[str, dict[str, Any]]] = {}
+    if lens_filter in (None, "lean-proof"):
+        lean_nodes = _project_lean_adapter(root, hooks_map, viewer=viewer, locked_scopes=locked_scopes)
+        if lean_nodes:
+            nodes_by_lens["lean-proof"] = lean_nodes
+    if lens_filter in (None, "experiments-search"):
+        exp_nodes = _project_experiments_adapter(root, hooks_map, viewer=viewer, locked_scopes=locked_scopes)
+        if exp_nodes:
+            nodes_by_lens["experiments-search"] = exp_nodes
+    if lens_filter in (None, "reasoning-dialectic"):
+        th_nodes = _project_theory_adapter(root, hooks_map, viewer=viewer, locked_scopes=locked_scopes)
+        if th_nodes:
+            nodes_by_lens["reasoning-dialectic"] = th_nodes
+
+    custom_by_lens = _project_custom_streams(
+        root, viewer=viewer, locked_scopes=locked_scopes, lens_filter=lens_filter
+    )
+    for lid, cmap in custom_by_lens.items():
+        if not cmap or lid == "delivery":
+            continue
+        existing = nodes_by_lens.setdefault(lid, {})
+        for nid, cnode in cmap.items():
+            if nid not in existing:
+                existing[nid] = cnode
+            else:
+                en = existing[nid]
+                en["state"] = cnode["state"]
+                en["epistemic_mark"] = strongest_epistemic_mark(en["epistemic_mark"], cnode["epistemic_mark"])
+                en["epistemic_glyph"] = EPISTEMIC_GLYPHS[en["epistemic_mark"]]
+                for k in ("total", "passed", "failed", "discarded"):
+                    en["attempts"][k] += int(cnode["attempts"][k])
+                en["attempts"]["active_races"] = max(
+                    en["attempts"]["active_races"], int(cnode["attempts"]["active_races"])
+                )
+                for m in cnode["models_tried"]:
+                    if m not in en["models_tried"]:
+                        en["models_tried"].append(m)
+                if cnode.get("control_arm"):
+                    en["control_arm"] = cnode["control_arm"]
+                if cnode.get("error_signature"):
+                    en["error_signature"] = cnode["error_signature"]
+                for nm in cnode["negative_memory"]:
+                    if nm not in en["negative_memory"]:
+                        en["negative_memory"].append(nm)
+                en["negative_memory"] = en["negative_memory"][-MAX_NEGATIVE_MEMORY_ITEMS:]
+
+    dead_ends, active_races = _enrich_with_cortex(
+        root, nodes_by_lens, viewer=viewer, locked_scopes=locked_scopes
+    )
+
+    has_specialized = any(
+        bool(lmap) for lid, lmap in nodes_by_lens.items() if lid != "delivery"
+    )
+    if has_specialized:
+        frontier_mode = "problem_solving"
+        auto_show_mission_tab = True
+    else:
+        frontier_mode = "delivery"
+        auto_show_mission_tab = False
+
+    if lens_filter == "delivery" or (lens_filter is None and not has_specialized):
+        delivery_nodes, wt_races = _project_delivery_adapter(
+            root, viewer=viewer, locked_scopes=locked_scopes
+        )
+        if delivery_nodes:
+            nodes_by_lens["delivery"] = delivery_nodes
+        active_races.extend(wt_races)
+
+    _enrich_with_rewind_attempts(root, nodes_by_lens, viewer=viewer, locked_scopes=locked_scopes)
+
+    # For delivery nodes with rewind attempts (and not solved), mark as backtracked.
+    if "delivery" in nodes_by_lens:
+        for dnode in nodes_by_lens["delivery"].values():
+            if dnode["state"] != "solved" and dnode["attempts"]["failed"] > 0:
+                dnode["state"] = "backtracked"
+
+    # Final defense-in-depth scope filter prior to any aggregation.
+    clean_by_lens: dict[str, dict[str, dict[str, Any]]] = {}
+    for lid, lmap in nodes_by_lens.items():
+        if lens_filter is not None and lid != lens_filter:
+            continue
+        kept = {
+            nid: node
+            for nid, node in lmap.items()
+            if _scope_allowed(node["scope_id"], viewer, locked_scopes)
+        }
+        if kept:
+            clean_by_lens[lid] = kept
+
+    return clean_by_lens, dead_ends, active_races, cfg, frontier_mode, auto_show_mission_tab
+
+
+def build_frontier(
+    repo_root: Path | str,
+    *,
+    viewer: cns_storage.ViewerContext | None = None,
+    lens_id: str | None = None,
+    gaps_only: bool = False,
+    config_path: Path | None = None,
+    registry: cns_storage.StoreRegistry | None = None,
+    extra_module_hooks: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build the ``ViewerContext``-filtered universal Solution Frontier summary."""
+    root = _resolve_root(repo_root)
+    eff_viewer = _effective_viewer(viewer)
+    safe_lens = validate_lens_id(lens_id) if lens_id else None
+
+    nodes_by_lens, dead_ends, active_races, cfg, frontier_mode, auto_show_mission_tab = _collect_all_lenses(
+        root,
+        viewer=eff_viewer,
+        config_path=config_path,
+        registry=registry,
+        extra_module_hooks=extra_module_hooks,
+        lens_filter=safe_lens,
+    )
+
+    all_nodes: list[dict[str, Any]] = []
+    for lid in sorted(nodes_by_lens):
+        all_nodes.extend(nodes_by_lens[lid].values())
+
+    gap_ledger = promote_gap_ledger(
+        all_nodes,
+        gap_threshold=cfg["gap_threshold"],
+        gap_min_models=cfg["gap_min_models"],
+    )
+    # Refresh per-lens counts after Gap Ledger marks failing nodes as "stuck".
+    lenses_summary: list[dict[str, Any]] = []
+    for lid in sorted(nodes_by_lens):
+        lnodes = list(nodes_by_lens[lid].values())
+        lenses_summary.append(
+            {
+                "lens_id": lid,
+                "builtin": lid in BUILTIN_LENS_IDS,
+                "counts": _state_counts(lnodes),
+                "epistemic_counts": _epistemic_counts(lnodes),
+            }
+        )
+
+    # Also reflect any backtracked nodes that came from streams/adapters in dead_ends summary.
+    seen_dead = {d["node_id"] for d in dead_ends}
+    for n in all_nodes:
+        if n["state"] == "backtracked" and n["node_id"] not in seen_dead:
+            seen_dead.add(n["node_id"])
+            dead_ends.append(
+                {
+                    "node_id": n["node_id"],
+                    "target_key": n["title"],
+                    "summary": n["error_signature"] or (n["negative_memory"][-1] if n["negative_memory"] else "backtracked"),
+                    "scope_id": n["scope_id"],
+                    "created_at": n["updated_at"],
+                }
+            )
+
+    payload: dict[str, Any] = {
+        "schema_version": FRONTIER_SCHEMA_VERSION,
+        "generated_at": _utc_now_iso(),
+        "frontier_mode": frontier_mode,
+        "auto_show_mission_tab": auto_show_mission_tab,
+        "lens_filter": safe_lens,
+        "gap_threshold": cfg["gap_threshold"],
+        "gap_min_models": cfg["gap_min_models"],
+        "counts": _state_counts(all_nodes),
+        "epistemic_counts": _epistemic_counts(all_nodes),
+        "attempt_honesty": compute_attempt_honesty(all_nodes),
+        "control_arms": compute_control_arms(all_nodes),
+        "sparkline": compute_sparkline(all_nodes, buckets=cfg["sparkline_buckets"]),
+        "lenses": lenses_summary,
+        "gap_ledger": gap_ledger,
+        "active_races": active_races,
+        "dead_ends": dead_ends,
+        "visible_scopes": sorted(eff_viewer.visible),
+        "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
+    }
+    if gaps_only:
+        payload["nodes"] = [n for n in all_nodes if n["state"] == "stuck"]
+    return payload
+
+
+def build_lens(
+    repo_root: Path | str,
+    lens_id: str,
+    *,
+    viewer: cns_storage.ViewerContext | None = None,
+    limit: int = 200,
+    offset: int = 0,
+    state: str | None = None,
+    config_path: Path | None = None,
+    registry: cns_storage.StoreRegistry | None = None,
+    extra_module_hooks: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a paginated, ``ViewerContext``-filtered Mission Lens payload."""
+    root = _resolve_root(repo_root)
+    eff_viewer = _effective_viewer(viewer)
+    safe_lens = validate_lens_id(lens_id)
+    nodes_by_lens, dead_ends, active_races, cfg, frontier_mode, auto_show_mission_tab = _collect_all_lenses(
+        root,
+        viewer=eff_viewer,
+        config_path=config_path,
+        registry=registry,
+        extra_module_hooks=extra_module_hooks,
+        lens_filter=safe_lens,
+    )
+    if safe_lens not in nodes_by_lens and safe_lens not in BUILTIN_LENS_IDS:
+        raise LensNotFoundError(f"Lens {safe_lens!r} not found")
+
+    lnodes = list(nodes_by_lens.get(safe_lens, {}).values())
+    gap_ledger = promote_gap_ledger(
+        lnodes,
+        gap_threshold=cfg["gap_threshold"],
+        gap_min_models=cfg["gap_min_models"],
+    )
+    state_filter = str(state or "").strip().lower() or None
+    if state_filter and state_filter in FRONTIER_STATES:
+        filtered = [n for n in lnodes if n["state"] == state_filter]
+    else:
+        filtered = lnodes
+
+    filtered.sort(key=lambda n: (-int(n["depth"]), str(n["node_id"])))
+    max_lim = cfg["max_nodes_per_lens"]
+    eff_limit = max(1, min(int(limit or 200), max_lim))
+    eff_offset = max(0, int(offset or 0))
+    page = filtered[eff_offset : eff_offset + eff_limit]
+    page_ids = {n["node_id"] for n in page}
+
+    edges: list[dict[str, str]] = []
+    for n in page:
+        for rel in n["relations"]:
+            if rel["target"] in page_ids or rel["target"] in nodes_by_lens.get(safe_lens, {}):
+                edges.append({"from": n["node_id"], "to": rel["target"], "rel": rel["type"]})
+
+    return {
+        "schema_version": FRONTIER_SCHEMA_VERSION,
+        "generated_at": _utc_now_iso(),
+        "frontier_mode": frontier_mode,
+        "auto_show_mission_tab": auto_show_mission_tab,
+        "lens_id": safe_lens,
+        "builtin": safe_lens in BUILTIN_LENS_IDS,
+        "counts": _state_counts(lnodes),
+        "epistemic_counts": _epistemic_counts(lnodes),
+        "attempt_honesty": compute_attempt_honesty(lnodes),
+        "control_arms": compute_control_arms(lnodes),
+        "sparkline": compute_sparkline(lnodes, buckets=cfg["sparkline_buckets"]),
+        "gap_ledger": gap_ledger,
+        "active_races": active_races,
+        "dead_ends": [d for d in dead_ends if d["node_id"] in {n["node_id"] for n in lnodes}],
+        "nodes": page,
+        "edges": edges,
+        "pagination": {
+            "total": len(filtered),
+            "limit": eff_limit,
+            "offset": eff_offset,
+            "has_more": (eff_offset + eff_limit) < len(filtered),
+        },
+        "visible_scopes": sorted(eff_viewer.visible),
+        "viewer_clearance_hash": eff_viewer.viewer_clearance_hash,
+    }
+
+
+def frontier_disk_signature(repo_root: Path | str, *, lens_id: str | None = None) -> str:
+    """Compute a fast stat-only signature over frontier, cortex, and attempts files for ETag caching."""
+    root = _resolve_root(repo_root)
+    parts: list[str] = []
+    for label, target in (
+        ("frontier", _frontier_dir(root)),
+        ("cortex", cns_board.board_dir(root) / "cortex"),
+        ("attempts", cns_config.resolve_repo_state_dir(root, ".cns-local", ".eos-local") / "attempts"),
+        ("specs", root / "specs"),
+    ):
+        try:
+            st = os.lstat(str(target))
+            parts.append(f"{label}:{st.st_mtime_ns}:{st.st_size}")
+        except OSError:
+            parts.append(f"{label}:0:0")
+    for lid, fpath in _discover_stream_files(root, lens_id):
+        try:
+            st = os.lstat(str(fpath))
+            parts.append(f"s/{lid}:{st.st_mtime_ns}:{st.st_size}")
+        except OSError:
+            pass
+    return "|".join(parts)
