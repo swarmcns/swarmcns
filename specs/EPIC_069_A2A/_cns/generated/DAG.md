@@ -4,15 +4,12 @@
 
 ## Ready now (status todo, every dependency done)
 
-### Lane (no lane)
-
-#### Stream (no stream)
-
-- [S3-02](../work/S3-02.md) — EPIC 069 Cross-Seam Audit, Cold @verifier Sign-Off & Release Gates
+_None._
 
 ## In progress
 
-_None._
+- [S3-03](../work/S3-03.md) — Storage Substrate SPI Additions: Safe Authoritative Mount Relocation & Materialized Projection Sink SPI
+- [S3-05](../work/S3-05.md) — Interactive Purpose Setup Wizard in cns init (--purpose coding|lean|research|ops)
 
 ## Blocked
 
@@ -24,7 +21,7 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-3 cards: S3-02 (todo) → S3-03 (todo) → S3-04 (todo)
+2 cards: S3-03 (in_progress) → S3-04 (todo)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -35,10 +32,9 @@ graph TD
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
   subgraph stage_S3 [S3]
-    S3_02["S3-02 · EPIC 069 Cross-Seam Audit, Cold @verifier Sign-Off & Releas…"]:::todo
-    S3_03["S3-03 · Storage Substrate SPI Additions: Safe Authoritative Mount R…"]:::todo
+    S3_03["S3-03 · Storage Substrate SPI Additions: Safe Authoritative Mount R…"]:::in_progress
     S3_04["S3-04 · Final Pre-Push Integrated Whole-App Deep Bug Hunt, Docs/REA…"]:::todo
+    S3_05["S3-05 · Interactive Purpose Setup Wizard in cns init (--purpose cod…"]:::in_progress
   end
-  S3_02 --> S3_03
   S3_03 --> S3_04
 ```
