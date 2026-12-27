@@ -9,10 +9,10 @@
 | Stage | todo | in_progress | blocked | done | deferred | dropped | moved | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | S1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 2 |
-| S2 | 2 | 0 | 0 | 1 | 0 | 0 | 0 | 3 |
+| S2 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 3 |
 | S3 | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
 | S4 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| **Total** | **6** | **0** | **0** | **3** | **0** | **0** | **0** | **9** |
+| **Total** | **4** | **0** | **0** | **5** | **0** | **0** | **0** | **9** |
 
 ## Spec coverage
 
@@ -20,7 +20,7 @@
 |---|---|---|---|---|
 | 067_000_LNS_MASTER_ORCHESTRATION | 067_000_LNS_MASTER_ORCHESTRATION: 0 of 1 done | — | — | S4-01 |
 | 067_001_LNS_SOLUTION_FRONTIER_AND_EPISTEMIC_PROTOCOL | 067_001_LNS_SOLUTION_FRONTIER_AND_EPISTEMIC_PROTOCOL: 2 of 2 done | — | — | S1-01, S1-02 |
-| 067_002_LNS_MISSION_LENSES_AND_PLUGIN_RENDERER_UX | 067_002_LNS_MISSION_LENSES_AND_PLUGIN_RENDERER_UX: 1 of 5 done | — | — | S2-01, S2-02, S2-03, S3-01, S3-02 |
+| 067_002_LNS_MISSION_LENSES_AND_PLUGIN_RENDERER_UX | 067_002_LNS_MISSION_LENSES_AND_PLUGIN_RENDERER_UX: 3 of 5 done | — | — | S2-01, S2-02, S2-03, S3-01, S3-02 |
 | 067_003_LNS_HUB_MISSION_LENSES_AND_WIDGET_SYNC | 067_003_LNS_HUB_MISSION_LENSES_AND_WIDGET_SYNC: 0 of 1 done | — | — | S3-03 |
 
 ## Cards
@@ -37,8 +37,8 @@
 | Id | Title | Status | Owner | Lane | Stream | Gate | Depends on |
 |---|---|---|---|---|---|---|---|
 | [S2-01](../work/S2-01.md) | Dashboard View Plugin Renderer (Declarative JSON + Sandboxed Iframe) & Lean 4 #101 | done | — | — | — | — | S1-01 |
-| [S2-02](../work/S2-02.md) | Built-In Mission Lenses: Universal Frontier Strip & Lean Proof/Verification Tree | todo | — | — | — | — | S1-02, S2-01 |
-| [S2-03](../work/S2-03.md) | Built-In Mission Lenses: Experiments Trajectory & Dialectical Reasoning/Strategy Tree | todo | — | — | — | — | S2-01 |
+| [S2-02](../work/S2-02.md) | Built-In Mission Lenses: Universal Frontier Strip & Lean Proof/Verification Tree | done | — | — | — | — | S1-02, S2-01 |
+| [S2-03](../work/S2-03.md) | Built-In Mission Lenses: Experiments Trajectory & Dialectical Reasoning/Strategy Tree | done | — | — | — | — | S2-01 |
 
 ### S3
 

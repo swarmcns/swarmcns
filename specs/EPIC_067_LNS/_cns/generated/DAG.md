@@ -8,8 +8,7 @@
 
 #### Stream (no stream)
 
-- [S2-02](../work/S2-02.md) — Built-In Mission Lenses: Universal Frontier Strip & Lean Proof/Verification Tree
-- [S2-03](../work/S2-03.md) — Built-In Mission Lenses: Experiments Trajectory & Dialectical Reasoning/Strategy Tree
+- [S3-01](../work/S3-01.md) — 14-Locale RTL i18n, Handbook #53 & Assistant Knowledge Sync
 
 ## In progress
 
@@ -25,7 +24,7 @@ _No card names a gate._
 
 ### Longest open chain overall
 
-5 cards: S2-02 (todo) → S3-01 (todo) → S3-02 (todo) → S3-03 (todo) → S4-01 (todo)
+4 cards: S3-01 (todo) → S3-02 (todo) → S3-03 (todo) → S4-01 (todo)
 
 ## Graph (open cards only; done and dropped cards omitted)
 
@@ -35,10 +34,6 @@ graph TD
   classDef in_progress fill:#dbeafe,stroke:#1d4ed8
   classDef blocked fill:#fee2e2,stroke:#b91c1c
   classDef deferred fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3
-  subgraph stage_S2 [S2]
-    S2_02["S2-02 · Built-In Mission Lenses: Universal Frontier Strip & Lean Pr…"]:::todo
-    S2_03["S2-03 · Built-In Mission Lenses: Experiments Trajectory & Dialectic…"]:::todo
-  end
   subgraph stage_S3 [S3]
     S3_01["S3-01 · 14-Locale RTL i18n, Handbook #53 & Assistant Knowledge Sync"]:::todo
     S3_02["S3-02 · Live Browser Visual QA (Desktop/Mobile/Light/Dark/RTL) & Hu…"]:::todo
@@ -47,8 +42,6 @@ graph TD
   subgraph stage_S4 [S4]
     S4_01["S4-01 · EPIC 067 Cross-Seam Audit, Cold @verifier Sign-Off & Releas…"]:::todo
   end
-  S2_02 --> S3_01
-  S2_03 --> S3_01
   S3_01 --> S3_02
   S3_02 --> S3_03
   S3_02 --> S4_01
