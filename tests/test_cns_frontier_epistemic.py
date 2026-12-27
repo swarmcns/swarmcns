@@ -187,13 +187,22 @@ def test_roundtrip_receipt_validator_and_downgrades(tmp_path: Path) -> None:
     assert same_vendor["epistemic_mark"] == "claim"
     assert "same_vendor_family" in same_vendor["reasons"]
 
-    # Conservative router family check: two open_weights models do NOT falsely pass cross-vendor
-    both_open = cns_frontier.validate_roundtrip_receipt(
+    # Distinct open-weight vendor labs (DeepSeek vs Qwen) pass cross-vendor verification
+    diff_open = cns_frontier.validate_roundtrip_receipt(
         _valid_roundtrip_receipt(translator_model="deepseek-r1", checker_model="qwen-2.5")
     )
-    assert both_open["valid"] is False
-    assert both_open["epistemic_mark"] == "claim"
-    assert "same_vendor_family" in both_open["reasons"]
+    assert diff_open["valid"] is True
+    assert diff_open["translator_family"] == "deepseek"
+    assert diff_open["checker_family"] == "alibaba_qwen"
+    assert diff_open["cross_vendor"] is True
+
+    # Same open-weight vendor family (two DeepSeek models) -> rejected & downgraded to claim
+    same_open = cns_frontier.validate_roundtrip_receipt(
+        _valid_roundtrip_receipt(translator_model="deepseek-r1", checker_model="deepseek-chat")
+    )
+    assert same_open["valid"] is False
+    assert same_open["epistemic_mark"] == "claim"
+    assert "same_vendor_family" in same_open["reasons"]
 
     # Non-blind cross-vendor agreement -> honestly downgraded to agreement (≈)
     non_blind = cns_frontier.validate_roundtrip_receipt(_valid_roundtrip_receipt(blind=False))

@@ -104,14 +104,15 @@ SAFE_ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 SAFE_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
-_REASONING_MODEL_RE = re.compile(r"^(?:o[134](?:$|[-._])|gpt-[56](?:$|[-._]))")
-_GEMINI_THINKING_MODEL_RE = re.compile(r"(?:gemini-2\.5|gemini-3|thinking)")
+_REASONING_MODEL_RE = re.compile(r"^(?:o[134](?:$|[-._:])|gpt-[56](?:$|[-._:]))")
+_GEMINI_THINKING_MODEL_RE = re.compile(r"(?:gemini-2\.5|gemini-[3-9]|thinking)")
 _FRONTIER_MODEL_RE = re.compile(
-    r"(?:^|[-._/:])(?:opus|gpt-5(?:\.\d+)?|gpt-6(?:\.\d+)?|o1|o3|o4|gemini-2\.5-pro|gemini-3(?:\.\d+)?-pro|mistral-large|grok-3|grok-4)(?:$|[-._/:])"
+    r"(?:^|[-._/:])(?:opus|gpt-5(?:\.\d+)?|gpt-6(?:\.\d+)?|o1|o3|o4|gemini-2\.5-pro|gemini-[34](?:\.\d+)?-pro|gemini-4-neon|gemini-4-carbon|deepseek-r1|deepseek-reasoner|qwen3-max|qwen3-235b|mistral-large|grok-3|grok-4)(?:$|[-._/:])"
 )
 _LOW_COST_MODEL_RE = re.compile(
-    r"(?:(?:^|[-._/:])(?:mini|flash|haiku|nano|small|lite)(?:$|[-._/:])|(?:^|[-._/:])(?:deepseek|groq|llama|qwen)|(?:^|[-._/:])(?:8b|7b|14b)(?:$|[-._/:]))"
+    r"(?:^|[-._/:])(?:mini|flash|haiku|nano|small|lite|fast|gemini-4-hydrogen|8b|7b|14b)(?:$|[-._/:])"
 )
+_BUDGET_OPEN_WEIGHTS_RE = re.compile(r"(?:^|[-._/:])(?:deepseek|groq|llama|qwen)")
 
 _BLOCKED_HOSTNAMES: frozenset[str] = frozenset(
     {
@@ -135,7 +136,7 @@ PROVIDER_CATALOG: list[dict[str, Any]] = [
         "kind": "local",
         "cost_tier": "zero",
         "default_base_url": "",
-        "default_model": "eos-local",
+        "default_model": "cns-local",
         "default_api_key_env": "",
         "requires_key": False,
         "local_detect": False,
@@ -312,7 +313,7 @@ _OFFICIAL_PROVIDER_HOSTS: frozenset[str] = frozenset(
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "provider": "local",
-    "model": "eos-local",
+    "model": "cns-local",
     "base_url": "",
     "api_key_env": "",
     "context_budget_tokens": 16000,
@@ -366,7 +367,7 @@ class LlmResult:
     status: str = "ok"
     error: str = ""
     provider: str = "local"
-    model: str = "eos-local"
+    model: str = "cns-local"
     profile: str = "local_default"
     model_family: str = "unknown"
     cost_tier: str = "zero"
@@ -453,9 +454,25 @@ _OPENROUTER_AUTO_SLUGS: frozenset[str] = frozenset(
 _OPENROUTER_MODIFIERS: frozenset[str] = frozenset(
     {"free", "beta", "nitro", "floor", "online", "extended", "exacto", "thinking"}
 )
-_CANONICAL_FAMILIES: frozenset[str] = frozenset(
-    {"anthropic_claude", "google_gemini", "openai", "xai_grok", "open_weights"}
+_OPEN_WEIGHTS_FAMILIES: frozenset[str] = frozenset(
+    {
+        "open_weights",
+        "deepseek",
+        "alibaba_qwen",
+        "meta_llama",
+        "mistral",
+        "microsoft_phi",
+        "cohere",
+    }
 )
+_CANONICAL_FAMILIES: frozenset[str] = frozenset(
+    {"anthropic_claude", "google_gemini", "openai", "xai_grok"} | _OPEN_WEIGHTS_FAMILIES
+)
+
+
+def is_open_weights_family(family: str) -> bool:
+    """Return True when ``family`` is an open-weights vendor family token."""
+    return str(family or "").strip().lower() in _OPEN_WEIGHTS_FAMILIES
 _MULTI_MODEL_PLATFORMS: frozenset[str] = frozenset(
     {
         "openrouter",
@@ -540,14 +557,16 @@ def resolve_model_family(
     if not tokens:
         return "unknown"
 
-    if "antigravity" in tokens and any(t in ("neon", "hydrogen", "carbon", "helium") for t in tokens):
+    if ("antigravity" in tokens and any(t in ("neon", "hydrogen", "carbon", "helium") for t in tokens)) or (
+        tokens[0] in ("neon", "hydrogen", "carbon", "helium")
+    ):
         return "google_gemini"
 
     for tok in tokens:
         if tok.startswith("claude") or tok.startswith("anthropic"):
             return "anthropic_claude"
     for tok in tokens:
-        if tok.startswith("gemini") or tok.startswith("google"):
+        if tok.startswith("gemini") or tok.startswith("google") or tok.startswith("gemma"):
             return "google_gemini"
     for tok in tokens:
         if tok.startswith("gpt") or tok.startswith("codex") or tok.startswith("openai") or tok in ("o1", "o3", "o4"):
@@ -560,14 +579,24 @@ def resolve_model_family(
             if tok.startswith("devin"):
                 return "devin"
     for tok in tokens:
+        if tok.startswith("deepseek"):
+            return "deepseek"
+        if tok.startswith("qwen"):
+            return "alibaba_qwen"
+        if tok.startswith("llama"):
+            return "meta_llama"
         if (
-            tok.startswith("deepseek")
-            or tok.startswith("qwen")
-            or tok.startswith("llama")
-            or tok.startswith("mistral")
-            or tok.startswith("ollama")
+            tok.startswith("mistral")
+            or tok.startswith("codestral")
+            or tok.startswith("devstral")
+            or tok.startswith("pixtral")
+            or tok.startswith("mixtral")
         ):
-            return "open_weights"
+            return "mistral"
+        if tok == "phi" or re.match(r"^phi[0-9]", tok):
+            return "microsoft_phi"
+        if tok == "cohere" or tok.startswith("command"):
+            return "cohere"
 
     # Provider fallback ONLY for single-vendor providers (never openrouter or multi-model platforms!)
     if clean_prov and clean_prov not in _MULTI_MODEL_PLATFORMS:
@@ -579,8 +608,12 @@ def resolve_model_family(
             return "openai"
         if clean_prov == "xai":
             return "xai_grok"
-        if clean_prov in ("deepseek", "groq", "mistral", "ollama"):
-            return "open_weights"
+        if clean_prov == "deepseek":
+            return "deepseek"
+        if clean_prov == "mistral":
+            return "mistral"
+        if clean_prov == "cohere":
+            return "cohere"
 
     return "unknown"
 
@@ -607,12 +640,16 @@ def infer_cost_tier(
     if prov in ("ollama", "lmstudio"):
         return "zero"
     low_m = str(model or "").strip().lower()
-    # Evaluate explicit low-cost tier markers (e.g., -mini, -nano, -flash, -haiku, -lite)
-    # before frontier family tokens so gpt-5-mini / gpt-6-mini / o4-mini stay in "low".
+    # Evaluate explicit low-cost tier markers (e.g., -mini, -nano, -flash, -haiku, -lite, -fast,
+    # gemini-4-hydrogen) before frontier family tokens so gpt-5-mini / o4-mini stay in "low",
+    # then check _FRONTIER_MODEL_RE before budget open-weight vendors so deepseek-r1 / qwen3-max
+    # stay in "frontier" rather than being silently downgraded to "low".
     if low_m and _LOW_COST_MODEL_RE.search(low_m):
         return "low"
     if low_m and _FRONTIER_MODEL_RE.search(low_m):
         return "frontier"
+    if low_m and _BUDGET_OPEN_WEIGHTS_RE.search(low_m):
+        return "low"
     spec = PROVIDER_MAP.get(prov)
     if spec and spec.get("cost_tier") in COST_TIER_RANK:
         return str(spec["cost_tier"])
@@ -1239,7 +1276,7 @@ def _default_local_profile() -> dict[str, Any]:
         "local_default",
         {
             "provider": "local",
-            "model": "eos-local",
+            "model": "cns-local",
             "base_url": "",
             "api_key_env": "",
             "cost_tier": "zero",
@@ -1289,7 +1326,7 @@ def _default_models_doc() -> dict[str, Any]:
         "profiles": {
             "local_default": {
                 "provider": "local",
-                "model": "eos-local",
+                "model": "cns-local",
                 "base_url": "",
                 "api_key_env": "",
                 "cost_tier": "zero",
@@ -1971,7 +2008,7 @@ def _emit_deduplicated_cap_breach_alert(
         f"{marker} Paid LLM calls on surface '{surface}' downgraded to $0 deterministic mode: "
         f"{'; '.join(str(r) for r in reasons)}."
     )
-    alerts_path = repo_root / ".eos-local" / "models_alerts.json"
+    alerts_path = _repo_local_dir(repo_root) / "models_alerts.json"
     alert_key = f"{surface}|{'|'.join(sorted(str(r) for r in reasons))}"
 
     # Check Owner Inbox first if an epic exists
@@ -2123,7 +2160,7 @@ def _dispatch_provider_http(
             "model": model,
             "system": system_prompt,
             "messages": messages,
-            "max_tokens": min(eff_max_tok, 4096),
+            "max_tokens": eff_max_tok,
             "temperature": temperature,
         }
         headers = {
@@ -2299,10 +2336,10 @@ def _dispatch_provider_http(
         "messages": messages,
     }
     if _is_openai_reasoning_model(model):
-        payload["max_completion_tokens"] = min(eff_max_tok, 8192)
+        payload["max_completion_tokens"] = eff_max_tok
     else:
         payload["temperature"] = temperature
-        payload["max_tokens"] = min(eff_max_tok, 4096)
+        payload["max_tokens"] = eff_max_tok
 
     if response_format_json and provider in ("openrouter", "openai") and not _is_openai_reasoning_model(model):
         payload["response_format"] = {"type": "json_object"}
@@ -2590,7 +2627,7 @@ def route_llm_call(
     for hop_idx, hop_name in enumerate(hop_names):
         prof = profiles[hop_name]
         provider = str(prof.get("provider") or "local").strip().lower()
-        model = str(prof.get("model") or "eos-local").strip()
+        model = str(prof.get("model") or "cns-local").strip()
         hop_tier = str(prof.get("cost_tier") or "zero")
         hop_fam = resolve_model_family(model, provider=provider)
         is_configured = bool(prof.get("enabled", True)) and provider != "local"
@@ -2844,7 +2881,7 @@ def route_llm_call(
         status=last_status,
         error=last_error,
         provider=str(primary_prof.get("provider") or "local"),
-        model=str(primary_prof.get("model") or "eos-local"),
+        model=str(primary_prof.get("model") or "cns-local"),
         profile=primary_name,
         model_family=resolve_model_family(primary_prof.get("model"), provider=primary_prof.get("provider", "")),
         cost_tier=primary_tier,
@@ -2890,7 +2927,7 @@ def test_model_connection(
             "ok": True,
             "profile": prof["name"],
             "provider": "local",
-            "model": "eos-local",
+            "model": "cns-local",
             "cost_tier": "zero",
             "model_family": "unknown",
             "api_key_present": True,

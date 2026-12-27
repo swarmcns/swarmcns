@@ -138,7 +138,7 @@ def _init_repo(
 def test_lean_60_modules_parity_and_tamper_detection(tmp_path: Path) -> None:
     root_lean = (LEAN_DIR / "CnsFormal.lean").read_text(encoding="utf-8")
     all_mods = sorted((LEAN_DIR / "CnsFormal").glob("*.lean"))
-    assert len(all_mods) == 100
+    assert len(all_mods) == 107
     assert len(exporter.generate_lean_files()) == 100
     for mod in ("ModelRoutingBudgetGateMatrix", "ExternalSkillAdmissionGateMatrix"):
         assert re.search(rf"^import\s+CnsFormal\.{mod}\s*$", root_lean, flags=re.MULTILINE)
@@ -383,7 +383,7 @@ def test_chaos_openrouter_family_spoofing_and_cross_model_verifier(tmp_path: Pat
         ("openrouter/openai/gpt-4.1-mini:free", "openrouter", "openai"),
         ("openrouter/google/gemini-2.5-pro:extended", "openrouter", "google_gemini"),
         ("openrouter/x-ai/grok-3", "openrouter", "xai_grok"),
-        ("openrouter/deepseek/deepseek-r1:free", "openrouter", "open_weights"),
+        ("openrouter/deepseek/deepseek-r1:free", "openrouter", "deepseek"),
     ]
     for slug, prov, expected_fam in spoof_cases:
         assert cns_llm_router.resolve_model_family(slug, provider=prov) == expected_fam

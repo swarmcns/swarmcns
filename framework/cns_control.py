@@ -5140,7 +5140,7 @@ def _local_grounded_chat(
     if any(k in low for k in (
         "mission lens", "mission lenses", "solution frontier", "cns frontier", "cns_frontier_status",
         "epistemic mark", "epistemic verification", "gap ledger", "view plugin", "view plugins",
-        "sandboxed_iframe", "lens_lean", "lens_exp_dialectic", "cns-lens-widget", "lens.yaml",
+        "sandboxed_iframe", "lens_lean", "lens_exp_dialectic", "cns-lens-widget",
         "hub-lens", "handbook #53", "handbook 53", "allow_view_plugins", "lensplugingatematrix",
     )):
         return {
@@ -5150,7 +5150,7 @@ def _local_grounded_chat(
                 "- **Zero-Config Automatic vs. Custom Setup:** Automatically shows the Dashboard **Mission** tab whenever a repo enables `lean`, `experiments`, `theory`, emits `.cns-board/frontier/*.jsonl`, or loads a trusted View Plugin. Pure software repos fall back to `delivery` mode (hiding the local Mission tab by default while powering `cns frontier status`, `GET /api/frontier`, MCP `cns_frontier_status`, and Hub `open_build`/`bug_hunt`/`catalyst` micro-strips).\n"
                 "- **Built-In Lenses & 4-Tier Epistemic Marks (`cns-lens-widget.js`, `lens_lean.js`, `lens_exp_dialectic.js`):** Renders **Frontier Overview** (5 KPIs + track sparklines + Gap Ledger), **Lean Proof Tree** (import-depth scrubber + HiDPI 2D Canvas + Declaration Inspector), **Experiments Trajectory** (metric-climb chart + branching mutation tree), and **Dialectical Reasoning** (argument graph + Epistemic Feed). Uses the monotonic lattice `kernel` (`⛓`) > `roundtrip` (`✓`) > `agreement` (`≈`) > `claim`, automatic Gap Ledger promotion (`frontier.gap_threshold: 3`, `gap_min_models: 2`), and `attempt honesty` counters (`passed / total`).\n"
                 "- **CLI, HTTP, MCP (`91` Tools) & Hub Export:** Run `cns frontier status [--lens <id>] [--gaps] [--json]`, `cns frontier emit --lens <id> --node <id> --state <state> ...`, and `cns frontier export --format hub-lens [--lens <id>] [--output <path>] [--json]` (`cns.hub.lens.v1`, `public`-only `ViewerContext.static_export()`, `<= 512 KiB` cap with graceful `truncated: true`). MCP `cns_frontier_status` brings totals to **`91` tools** (`48/48/2/14/20/89/91`; default `core=20` unchanged).\n"
-                "- **Two-Tier View Plugins (`LensPluginGateMatrix.lean`, `#101`):** **Tier-1 Declarative JSON Lenses** (`declarative`, 8 zero-XSS DOM primitives shared with Hub `cns/hub.yaml` `lens:` views, plus `cns/lens.yaml`) and local-only **Tier-2 Sandboxed Custom Visualizers** (`sandboxed_iframe`, allowlisted in `~/.cns`, strict CSP, `sandbox=\"allow-scripts\"`, read-only `cns.lens.state.v1` `postMessage`, `public`-only default scope clamping unless `allow_view_plugins: true`; in-repo JS always denied). Localized across **`3,373` UI keys × `14` locales + RTL**. See `docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md`."
+                "- **Two-Tier View Plugins (`LensPluginGateMatrix.lean`, `#101`):** **Tier-1 Declarative JSON Lenses** (`declarative`, 8 zero-XSS DOM primitives shared with Hub `cns/hub.yaml` `lens:` views, custom `.cns-board/frontier/<lens>.jsonl` streams, and `register_dashboard_tabs()`) and local-only **Tier-2 Sandboxed Custom Visualizers** (`sandboxed_iframe`, allowlisted in `~/.cns`, strict CSP, `sandbox=\"allow-scripts\"`, read-only `cns.lens.state.v1` `postMessage`, `public`-only default scope clamping unless `allow_view_plugins: true`; in-repo JS always denied). Localized across **`3,589` UI keys × `14` locales + RTL**. See `docs/handbooks/MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md`."
             ),
             "proposals": [],
             "writable": writable,
@@ -5166,20 +5166,75 @@ def _local_grounded_chat(
                 f"**SwarmCNS v{CNS_VERSION} Refreshed Live Progress Map (`framework/site_assets/app.js`, `docs/DASHBOARD_TOUR.md`):**\n"
                 "- **3 Synchronized Views:** Toggle **Subway Map**, **Completion Grid**, and **Gantt Timeline** (`ET`/`UTC`-normalized recency with zero 5-hour inversion, active/newest non-ledger epics on top, standing ledgers at bottom, `Jump to Now` hairline).\n"
                 "- **Present-First Focus & Navigation:** Features a **live pulsing** dot on active work, single-click **Open Epics** and **Recent Activity** jump pills, and **click-to-focus zoom** on multi-epic lanes (with Back button / `Escape` zoom-out) that auto-follows until manually paused.\n"
-                "- **Colors, Export & Localization:** Supports **Color by Status** vs. **Color by Agent / User**, delegated tooltips, click-to-inspect cards, **Export SVG / PNG**, localized `<cns-progress-map>` **Embed** snippets, and **`3,373` UI keys × `14` locales + RTL** (alongside the Tier-2 **Multi-Pod Fleet Heatmap** on `federated_refs` repos)."
+                "- **Colors, Export & Localization:** Supports **Color by Status** vs. **Color by Agent / User**, delegated tooltips, click-to-inspect cards, **Export SVG / PNG**, localized `<cns-progress-map>` **Embed** snippets, and **`3,589` UI keys × `14` locales + RTL** (alongside the Tier-2 **Multi-Pod Fleet Heatmap** on `federated_refs` repos)."
             ),
             "proposals": [],
             "writable": writable,
         }
 
-    if re.search(r"\b(?:how\s+many\s+(?:lean|tla|proof|theorem|handbook|faq)|(?:lean\s*4|tla\+|formal\s+proof|formal\s+verification|theorem|proof)\s*(?:count|total|module|model|stat)|100\s+lean|101\s+lean|18\s+tla)\b", low):
+    if any(k in low for k in (
+        "cns review-packet", "review-packet", "blind review", "cns verify-roundtrip", "verify-roundtrip",
+        "cns approve-action", "approve-action", "action_policy", "action policy", "single-use approval",
+        "cns openapi proxy", "openapi proxy", "credential gateway", "cns lane-check", "lane-check",
+        "volunteer_limits", "volunteer lane", "handbook #54", "handbook 54",
+    )):
+        return {
+            "provider": "local",
+            "reply": (
+                f"**SwarmCNS v{CNS_VERSION} Blind Review, Action Policy, Credential Gateway & Volunteer Lane Check (`docs/handbooks/BLIND_REVIEW_AND_ACTION_POLICY_HANDBOOK.md`):**\n"
+                "- **Blind Review & Round-Trip Verification (`framework/cns_blind_review.py`):** Run `cns review-packet <CARD> --epic <EPIC> --blind [--json]` to emit a reasoning-stripped packet (removes narrative, `History`, comments, and agent/model IDs). Run `cns verify-roundtrip` to validate blind cross-vendor `formal <-> natural` round-trips (`cns.epistemic.roundtrip.v1`).\n"
+                "- **Default-Deny Action Policy & Single-Use Approvals (`framework/cns_action_policy.py`):** `cns/action_policy.yaml` enforces LLM-external `permit` / `forbid` / `ask` rules (`forbid` dominates; escape tools unconditionally denied). `ask` creates a parameter-bound request in `0o600` `.cns-local/action_approvals.json` — approve/deny with single-use ephemeral `cnsapr_...` tokens via `cns approve-action` or Dashboard **Audit & Rules → Pending Action Approvals** (`ActionPolicyGateMatrix` `#102`, `SingleUseApprovalGateMatrix` `#103`, `CnsSingleUseApproval.tla` `#19`).\n"
+                "- **Credential Gateway & Volunteer Lane Check (`cns_cred_gateway.py`, `cns_lane_check.py`):** `cns openapi proxy --allow-host <host>` binds strictly to loopback, enforces action policy before injecting vault/keychain secrets, and scrubs echoed tokens (`CredentialGatewayGateMatrix` `#104`). `cns lane-check` and `~/.cns/volunteer_limits.yaml` verify filesystem/symlink isolation and outbound scrubbing before volunteer `cns join --check-lane`. See Handbook `#54`."
+            ),
+            "proposals": [],
+            "writable": writable,
+        }
+
+    if any(k in low for k in (
+        "cns a2a", "a2a serve", "a2a card", "a2a token", "a2a bridge",
+        "models --compose", "models preset", "multi-lab composition", "step-class",
+        "recall --consolidate", "observational memory", "usage leaderboard --by-step-class",
+        "framework adapter", "handbook #55", "handbook 55",
+    )):
+        return {
+            "provider": "local",
+            "reply": (
+                f"**SwarmCNS v{CNS_VERSION} A2A Bridge, Multi-Lab Model Composition & Memory Consolidation (`docs/handbooks/A2A_AND_UNIVERSAL_AGENT_INTEROP_HANDBOOK.md`):**\n"
+                "- **Loopback-First A2A Bridge (`framework/cns_a2a.py`):** `cns a2a serve|card|token` runs a zero-dependency HTTP/JSON-RPC server on `127.0.0.1:8768` with `0o600` SHA-256 bearer tokens, `GET /.well-known/agent.json` (`protocolVersion: \"0.2.5\"`), `POST /a2a` (`tasks/send|get|cancel`), monotonic profile clamping (`readonly <= cloud_worker <= core <= full`, `A2aProfileGateMatrix` `#105`), and `PRIV-06` scope isolation.\n"
+                "- **Multi-Lab Model Composition (`framework/cns_models.py`):** `cns models --compose` and `cns models preset list|apply` configure `triage_and_format`, `plan_and_architect`, `implement`, and `blind_verify` with mechanical cross-lab verification (`lab(blind_verify) != lab(implement)`), per-scope egress (`standard`, `zdr_only`, `local_only`), starter presets (`balanced_multi_lab`, `budget_guarded`, `high_assurance_cross_lab`), and `cns usage leaderboard --by-step-class`.\n"
+                "- **Observational Memory Consolidation & 9 Adapters:** Opt-in `cns recall --consolidate [--dry-run] [--scope ...] [--after-days 14]` distills aged board archives, closed epics, and rewind notes into cited `PRIV-06`-partitioned digests (`$0` `extractive` default). `examples/integrations/agent-frameworks/` ships **9 zero-dep adapters** (`langgraph`, `crewai`, `google_adk`, `openai_agents`, `agno`, `mastra`, `aws_strands`, `microsoft_agent_framework`, `swarms_and_dify`). See Handbook `#55`."
+            ),
+            "proposals": [],
+            "writable": writable,
+        }
+
+    if any(k in low for k in (
+        "cns storage relocate", "storage relocate", "mount relocation", "projectionsinkprovider",
+        "cns init --purpose", "cns init --wizard", "repo-purpose", "purpose wizard",
+        "cns pod", "pod plan", "pod bootstrap", "pod doctor", "pod drain", "pod rebalance",
+        "adversarial critic-synthesizer", "critic-synthesizer", "2612.11008",
+    )):
+        return {
+            "provider": "local",
+            "reply": (
+                f"**SwarmCNS v{CNS_VERSION} Mount Relocation, Purpose Wizard, Hyperscale Pods & Critic-Synthesizer:**\n"
+                "- **Safe Authoritative Mount Relocation (`cns storage relocate`, `EXTENSION_API_VERSION = \"1.2\"`):** `cns storage relocate --epic <EPIC> --to-mount <id> [--apply] [--undo]` safely relocates epics between mounts with `relocated_to.json` tombstones and `MountRelocationGateMatrix` (`#106`). `ProjectionSinkProvider` v1.2 extends the extension SPI alongside `register_action_policy_hooks`, `register_credential_custody_hooks`, and `register_dashboard_lenses`.\n"
+                "- **Purpose-Driven Onboarding Wizard (`cns init --purpose/--wizard`):** Configure combinable repo purposes (`coding`, `lean`, `research`, `ops`, `crm`, `knowledge`, etc.) during `cns init` or anytime via Dashboard **Settings → General → Repo Purpose** (`GET/POST /api/repo-purpose`).\n"
+                "- **Hyperscale Pod Lifecycle (`cns pod plan|bootstrap|doctor|drain|rebalance`):** Plans, provisions, audits, drains, and rebalances multi-pod mounts (`[--apply] [--undo]`, `PodLifecycleGateMatrix` `#107`, Dashboard **Settings → General → Scaling & Pods** `/api/pods/*`).\n"
+                "- **Adversarial Critic-Synthesizer (`arXiv:2612.11008`):** Integrated into `breakthrough-discovery`, `dialectical-panel`, `breakthrough-spike`, `crucible`, `design-multi-critic`, and `breakthrough_strategist` to stress-test opposing theses before synthesis."
+            ),
+            "proposals": [],
+            "writable": writable,
+        }
+
+    if re.search(r"\b(?:how\s+many\s+(?:lean|tla|proof|theorem|handbook|faq)|(?:lean\s*4|tla\+|formal\s+proof|formal\s+verification|theorem|proof)\s*(?:count|total|module|model|stat)|(?:100|101|107)\s+lean|(?:18|19)\s+tla)\b", low):
         return {
             "provider": "local",
             "reply": (
                 f"**SwarmCNS v{CNS_VERSION} Formal Verification & Catalog Totals:**\n"
-                "- **Lean 4 Proofs (`formal/lean/`):** **`101` Lean 4 modules** (incl. `#101` `LensPluginGateMatrix.lean`, `0 sorry`, `0 axiom`, zero Mathlib, Lean 4 `v4.37.1`, plus `#96–#100`: `BoardPriorityRolloverGateMatrix`, `LeaseReapFencingGateMatrix`, `MergeTrainBatchGateMatrix`, `RateCapBackpressureGateMatrix`, `ShardedDigestScopeMatrix`).\n"
-                "- **TLA+ / TLC Models (`formal/tla/`):** **`18` TLA+ models** — **`38/38` verified TLC configs** (`18` Fixed PASS + `18` Buggy FAIL + `2` `*_IndInv.cfg` inductive-step PASS; sound liveness without `SYMMETRY`, incl. `CnsMergeTrainBisect.tla`, `CnsPriorityBoardRollover.tla`, `CnsShardedCounterCoalesce.tla`, and `CnsRemoteCasLease_IndInv.cfg`).\n"
-                "- **MCP, Dashboard & Docs Totals:** **`91` MCP tools** (`48/48/2/14/20/89/91`), **`53` operational handbooks**, **`119` FAQ items**, and **`3,373` Dashboard UI keys × `14` locales + RTL**."
+                "- **Lean 4 Proofs (`formal/lean/`):** **`107` Lean 4 modules** (`912` public / `194` private / `1,106` total theorems, `0 sorry`, `0 axiom`, zero Mathlib, Lean 4 `v4.37.1`, incl. `#101–#107`: `LensPluginGateMatrix`, `ActionPolicyGateMatrix`, `SingleUseApprovalGateMatrix`, `CredentialGatewayGateMatrix`, `A2aProfileGateMatrix`, `MountRelocationGateMatrix`, `PodLifecycleGateMatrix`).\n"
+                "- **TLA+ / TLC Models (`formal/tla/`):** **`19` TLA+ models** — **`40/40` verified TLC configs** (`19` Fixed PASS + `19` Buggy FAIL + `2` `*_IndInv.cfg` inductive-step PASS; sound liveness without `SYMMETRY`, incl. `#19` `CnsSingleUseApproval.tla`, `CnsMergeTrainBisect.tla`, `CnsPriorityBoardRollover.tla`, `CnsShardedCounterCoalesce.tla`, and `CnsRemoteCasLease_IndInv.cfg`).\n"
+                "- **MCP, Dashboard & Docs Totals:** **`91` MCP tools** (`48/48/2/14/20/89/91`), **`55` operational handbooks**, **`119` FAQ items**, and **`3,589` Dashboard UI keys × `14` locales + RTL**."
             ),
             "proposals": [],
             "writable": writable,
@@ -5219,6 +5274,11 @@ def _local_grounded_chat(
         "storage substrate", "storage spi", "git_plain", "companion_git", "sqlite_local", "swarmcns.plugins", "objref", "scopeid", "viewercontext", "recallshardprovider", "opaqueshardstore", "cns resolve", "cns_resolve_source_id", "boundary closure", "tristate", "tri-state", "redactedescalation", "blocked_no_cleared_verifier", "multi-backend",
         "cns hub", "swarmcns hub", "hub.yaml", "swarm duel", "swarm duels", "bot_tournament", "hub.swarmcns.ai", "cns_hub", "cns_hub_client",
         "multi-pod", "multipod", "federated_refs", "reftable", "fleet heatmap", "progress map", "live progress map", "batch heat", "quorum", "spend guard", "formal proof", "theorem count",
+        "cns a2a", "a2a serve", "a2a card", "a2a token", "cns pod", "pod plan", "pod bootstrap", "pod doctor", "pod drain", "pod rebalance",
+        "cns storage relocate", "storage relocate", "projectionsinkprovider", "cns init --purpose", "cns init --wizard", "repo-purpose",
+        "cns approve-action", "approve-action", "action_policy", "cns review-packet", "review-packet", "blind review", "cns verify-roundtrip", "verify-roundtrip",
+        "cns openapi proxy", "openapi proxy", "cns lane-check", "lane-check", "volunteer_limits", "models --compose", "models preset",
+        "recall --consolidate", "observational memory", "adversarial critic-synthesizer", "critic-synthesizer", "2612.11008",
     )
     if any(k in low for k in _knowledge_topics):
         knowledge = _load_assistant_knowledge()

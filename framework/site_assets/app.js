@@ -1576,7 +1576,7 @@
       portFlag = ` --port ${window.location.port}`;
     }
     const writeFlag = RUNTIME && RUNTIME.writable ? " --writable" : "";
-    return `python3 eos/epic.py site serve${writeFlag}${portFlag}`;
+    return `cns ui${writeFlag}${portFlag}`;
   }
 
   function renderServerUpgradeBanner(svs) {
@@ -1661,7 +1661,7 @@
     const portPart = (_HAS_WINDOW && window.location && window.location.port && window.location.port !== "80" && window.location.port !== "443")
       ? ` --port ${window.location.port}`
       : "";
-    const cmd = `python3 eos/epic.py site serve --writable${portPart}`;
+    const cmd = `cns ui --writable${portPart}`;
     const codeEl = document.createElement("code");
     codeEl.className = "banner-cmd-code";
     codeEl.setAttribute("dir", "ltr");
@@ -6385,7 +6385,7 @@
           <input type="checkbox" id="smPrivateChk" name="private">
           <div>
             <div class="sm-toggle-title">${esc(t("kanban.stream_private_title"))}</div>
-            <div class="sm-hint">${esc(t("kanban.stream_private_hint"))} <code dir="ltr">.eos-local/streams/</code></div>
+            <div class="sm-hint">${esc(t("kanban.stream_private_hint"))} <code dir="ltr">.cns-local/streams/</code></div>
           </div>
         </label>
         <div class="stream-modal-foot">
@@ -11755,12 +11755,12 @@
       <div class="panel" style="margin-bottom:14px">
         <div class="proof-snippet-head">
           <strong>🛡 ${esc(t("releases.playbook_title"))}</strong>
-          <button type="button" class="btn btn-sm" data-copy-text="python3 eos/epic.py rel gate-check">${esc(t("releases.copy_gate_cmd_btn"))}</button>
+          <button type="button" class="btn btn-sm" data-copy-text="cns rel gate-check">${esc(t("releases.copy_gate_cmd_btn"))}</button>
         </div>
         <div style="font-size:12.5px;color:var(--text-secondary);margin-top:4px">${esc(t("releases.playbook_hint"))}</div>
         <div class="proof-cmd-row" dir="ltr" style="margin-top:8px">
           <span style="font-size:11px;color:var(--text-muted);margin-inline-end:8px">${esc(t("releases.gate_check_cmd_label"))}:</span>
-          <code class="proof-cmd-code" dir="ltr">python3 eos/epic.py rel gate-check</code>
+          <code class="proof-cmd-code" dir="ltr">cns rel gate-check</code>
         </div>
       </div>
     `;
@@ -12428,7 +12428,7 @@
             ${esc(t("trust.ro_banner_desc", { repo: getActiveRepoId() }))}
           </div>
           ${trustWarnings.length ? `<ul class="trust-alert-list">${trustWarnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>` : ""}
-          <div class="trust-alert-meta">${esc(t("trust.ro_banner_cmd_prefix"))} <code>eos verify-repo --strict</code> ${esc(t("trust.ro_banner_cmd_suffix"))}</div>
+          <div class="trust-alert-meta">${esc(t("trust.ro_banner_cmd_prefix"))} <code>cns verify-repo --strict</code> ${esc(t("trust.ro_banner_cmd_suffix"))}</div>
         </div>
         ${hasBoardTab() ? `<button type="button" class="btn btn-danger btn-sm" data-open-trust-governance>${esc(t("trust.inspect_btn"))}</button>` : ""}
       </div>`);
@@ -12450,7 +12450,7 @@
     const hasSkew = list.some((f) => /OFFICIAL_MANIFEST\.json/i.test(String(f || "")));
     if (!hasSkew) return "";
     return `<div class="trust-alert-meta" style="margin-top:6px">
-      <strong>${esc(t("trust.skew_hint_title"))}</strong> ${esc(t("trust.skew_hint_body"))} <code>scripts/install.py --destination &lt;repo&gt; --upgrade</code> / <code>scripts/install_global.py --upgrade</code> / <code>eos verify-repo --strict</code>.
+      <strong>${esc(t("trust.skew_hint_title"))}</strong> ${esc(t("trust.skew_hint_body"))} <code>scripts/install.py --destination &lt;repo&gt; --upgrade</code> / <code>scripts/install_global.py --upgrade</code> / <code>cns verify-repo --strict</code>.
     </div>`;
   }
 
@@ -12462,7 +12462,7 @@
     const safeOfficial = safeUrl(officialUrl);
     const listHtml = findings.length
       ? `<ul class="trust-alert-list">${findings.map((f) => `<li>${esc(f)}</li>`).join("")}</ul>`
-      : `<div style="font-size:12.5px;margin-top:4px">${esc(t("trust.critical_fallback_desc"))} <code>eos verify-repo --strict</code></div>`;
+      : `<div style="font-size:12.5px;margin-top:4px">${esc(t("trust.critical_fallback_desc"))} <code>cns verify-repo --strict</code></div>`;
     const skewHintHtml = renderManifestSkewHintHtml(findings);
     return `<div class="board-trust-alert-banner" role="alert">
       <div style="flex:1 1 320px">
@@ -12470,7 +12470,7 @@
         ${listHtml}
         ${skewHintHtml}
         <div class="trust-alert-meta">
-          ${esc(t("trust.verify_official_prefix"))} (${safeOfficial ? `<a href="${esc(safeOfficial)}" target="_blank" rel="noopener noreferrer">${esc(officialUrl)}</a>` : `<code>${esc(officialUrl)}</code>`}) · <code>eos verify-repo --strict</code>
+          ${esc(t("trust.verify_official_prefix"))} (${safeOfficial ? `<a href="${esc(safeOfficial)}" target="_blank" rel="noopener noreferrer">${esc(officialUrl)}</a>` : `<code>${esc(officialUrl)}</code>`}) · <code>cns verify-repo --strict</code>
         </div>
       </div>
       <button type="button" class="btn btn-danger btn-sm" data-open-trust-governance>${esc(t("trust.inspect_btn"))}</button>
@@ -12534,7 +12534,7 @@
     }
     openInspector({
       title: t("board.pause_modal_title"),
-      badgesHtml: `<span class="pill pill-danger">${esc(t("board.pause_badge_emergency"))}</span><span class="pill pill-mono">.eos-board/control.json</span>`,
+      badgesHtml: `<span class="pill pill-danger">${esc(t("board.pause_badge_emergency"))}</span><span class="pill pill-mono">.cns-board/control.json</span>`,
       bodyHtml: `
         <p style="margin-top:0;font-size:13px;color:var(--text-secondary)">
           ${esc(t("board.pause_modal_desc"))}
@@ -13378,14 +13378,14 @@
         ${
           !trustCritList.length && !trustWarnList.length
             ? `<div class="gov-device-help" style="margin-top:0">
-                ✓ ${esc(t("trust.no_critical_findings"))} <code>eos verify-repo --strict</code>.
+                ✓ ${esc(t("trust.no_critical_findings"))} <code>cns verify-repo --strict</code>.
               </div>`
             : ""
         }
         ${
           trust.sandbox_required && !trust.is_sandboxed
             ? `<div class="gov-device-help">
-                <strong>${esc(t("trust.joiner_sandbox_required"))}</strong> <code>eos sandbox shell</code> / <code>.eos-local/devcontainer</code> / <code>eos trust allow-unsandboxed --ack-host-risk</code>.
+                <strong>${esc(t("trust.joiner_sandbox_required"))}</strong> <code>cns sandbox shell</code> / <code>.cns-local/devcontainer</code> / <code>cns trust allow-unsandboxed --ack-host-risk</code>.
               </div>`
             : ""
         }
@@ -13469,7 +13469,7 @@
                 </div>
                 <div id="govDeviceErr" class="gov-inline-err" hidden></div>
                 <div class="gov-device-help">
-                  ${esc(t("trust.device_help_editable"))} <code>~/.eos/device_profile.json</code> · <code>.eos-local/device_profile.json</code>
+                  ${esc(t("trust.device_help_editable"))} <code>~/.cns/device_profile.json</code> · <code>.cns-local/device_profile.json</code>
                 </div>
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:8px">
                   <button type="button" id="govDeviceResetBtn" class="btn btn-sm" ${devOverridden ? "" : "disabled"}>${esc(t("trust.reset_auto_detected"))}</button>
@@ -13497,7 +13497,7 @@
                 <div class="gov-device-stat"><div class="meta-cell-label">${esc(t("trust.max_wall_card"))}</div><strong>${devProf.max_wall_minutes_per_card != null ? `${esc(devProf.max_wall_minutes_per_card)}m` : esc(t("trust.unlimited"))}</strong></div>
               </div>
               <div class="gov-device-help">
-                ${esc(t("trust.device_help_ro"))} <code>--writable</code> · <code>.eos-local/device_profile.json</code>.
+                ${esc(t("trust.device_help_ro"))} <code>--writable</code> · <code>.cns-local/device_profile.json</code>.
               </div>`
         }
       </div>
@@ -15437,7 +15437,7 @@
                 <textarea id="boardComposeMsg" name="message" required placeholder="${esc(t("board.compose_placeholder"))}">${esc(state.boardDraftMessage || "")}</textarea>
               </label>
               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-                <span style="font-size:11.5px;color:var(--text-muted)">${esc(t("board.persisted_hint"))} <code>.eos-board/</code> · <code>epic.py board sync</code></span>
+                <span style="font-size:11.5px;color:var(--text-muted)">${esc(t("board.persisted_hint"))} <code>.cns-board/</code> · <code>cns board sync</code></span>
                 <button type="submit" class="btn btn-primary btn-sm">${esc(t("board.post_message_btn"))}</button>
               </div>
             </form>
@@ -15449,9 +15449,9 @@
             </h2>
             ${pausedComposeBanner}
             <p style="margin:0 0 8px;font-size:12.5px;color:var(--text-secondary)">${esc(t("board.readonly_cli_hint"))} <code>epic.py site serve --writable</code>:</p>
-            <pre style="margin:0;padding:10px 12px;border-radius:var(--radius-sm);background:#0f172a;color:#e2e8f0;font-size:11.5px;overflow-x:auto"><code>python eos/epic.py board post --from ${esc(ident.handle)} --to @coordinator-b --kind question --message "Ready to merge OTLP schema?"
-python eos/epic.py board pause --message "Finish current step and hold for review"
-python eos/epic.py board search "SummaryRecord"</code></pre>
+            <pre style="margin:0;padding:10px 12px;border-radius:var(--radius-sm);background:#0f172a;color:#e2e8f0;font-size:11.5px;overflow-x:auto"><code>cns board post --from ${esc(ident.handle)} --to @coordinator-b --kind question --message "Ready to merge OTLP schema?"
+cns board pause --message "Finish current step and hold for review"
+cns board search "SummaryRecord"</code></pre>
           </div>`;
 
     const archiveSelectHtml =
@@ -15474,7 +15474,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
               ${b.has_more_active ? `${esc(t("board.showing_latest", { shown: activeMsgs.length, total: totalActiveMsgs }))} ` : ""}
               ${
                 archives.length
-                  ? `${esc(t("board.archived_chunks_summary", { chunks: archives.length, msgs: archivedMsgsCount }))} <code>${esc(b.archive_index_path || ".eos-board/archive/index.json")}</code>.`
+                  ? `${esc(t("board.archived_chunks_summary", { chunks: archives.length, msgs: archivedMsgsCount }))} <code>${esc(b.archive_index_path || ".cns-board/archive/index.json")}</code>.`
                   : ""
               }
             </span>
@@ -17072,7 +17072,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
           <span>
             <span class="pill pill-sentinel-pending">${esc(t("overview.cns_upgraded_badge", { version: postUpgradeNotice.installed_version || "" }))}</span>
             <strong>${esc(t("overview.post_upgrade_items", { count: postUpgradeNotice.actionable_count || 0 }))}</strong>
-            — <code>python3 eos/epic.py doctor</code> (${esc((postUpgradeNotice.categories || []).slice(0, 4).join(", "))})
+            — <code>${esc(postUpgradeNotice.command || "cns doctor")}</code> (${esc((postUpgradeNotice.categories || []).slice(0, 4).join(", "))})
           </span>
           <span class="pill">${esc(t("overview.open_audit_arrow"))}</span>
         </button>`
@@ -25441,7 +25441,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         title: `[${kind}] ${msg.from_agent || ""} -> ${msg.to || "@all"}`,
         summary: String(msg.message || ""),
         status: String(msg.approval_state || "approved"),
-        rel_path: ".eos-board/messages.jsonl",
+        rel_path: ".cns-board/messages.jsonl",
         private: false,
       });
     });
@@ -25465,7 +25465,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
           title: `Metaswarms Paused (epoch ${ctrl.pause_epoch || 0})`,
           summary: String(ctrl.reason || ""),
           status: "paused",
-          rel_path: ".eos-board/control.json",
+          rel_path: ".cns-board/control.json",
           private: false,
         });
       }
@@ -25488,7 +25488,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
           title: `Metaswarms Resumed (epoch ${ctrl.pause_epoch || 0})`,
           summary: String(ctrl.resume_message || ""),
           status: "resumed",
-          rel_path: ".eos-board/control.json",
+          rel_path: ".cns-board/control.json",
           private: false,
         });
       }
@@ -25514,7 +25514,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
           title: `Board Archive ${arc.id || ""} (${arc.count || 0} messages)`,
           summary: String(arc.reason || ""),
           status: "archived",
-          rel_path: `.eos-board/${arc.file || "archive/index.json"}`,
+          rel_path: `.cns-board/${arc.file || "archive/index.json"}`,
           private: false,
         });
       }
@@ -27309,7 +27309,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
     excTitleWrap.appendChild(makePrivacyEl("div", "privacy-card-title", `🔐 ${t("settings.privacy_exceptions_title")}`));
     const excSub = makePrivacyEl("div", "privacy-card-sub");
     excSub.appendChild(makePrivacyEl("span", "", `${t("settings.privacy_exceptions_subtitle_pre")} `));
-    excSub.appendChild(setPrivacyLtrAttrs(makePrivacyEl("code", "privacy-ltr-code", "~/.eos/privacy_exceptions.json")));
+    excSub.appendChild(setPrivacyLtrAttrs(makePrivacyEl("code", "privacy-ltr-code", "~/.cns/privacy_exceptions.json")));
     excTitleWrap.appendChild(excSub);
     excHead.appendChild(excTitleWrap);
 
@@ -27510,7 +27510,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
           deletable: Boolean(s.deletable),
           private: isPriv,
           source_scope: isPriv ? "local_private" : "tracked",
-          storage_path: isPriv ? ".eos-local/cns_local_streams.yaml" : "eos/cns_repo_config.yaml",
+          storage_path: isPriv ? ".cns-local/cns_local_streams.yaml" : "cns/cns_repo_config.yaml",
           card_id_prefix: s.card_id_prefix || (s.settings && s.settings.card_id_prefix) || null,
           skeptic_policy: String(s.skeptic_policy || (s.settings && s.settings.skeptic_policy) || (streamKind === "standing_stream" ? "skip_non_code" : "inherit")),
           human_fast_trash: Boolean(s.human_fast_trash != null ? s.human_fast_trash : (s.settings && s.settings.human_fast_trash)),
@@ -27822,7 +27822,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
 
       const storLine = makePrivacyEl("div", "stream-more-meta");
       storLine.appendChild(makePrivacyEl("strong", "", `${t("settings.streams_storage_label")}: `));
-      const storCode = setPrivacyLtrAttrs(makePrivacyEl("code", "privacy-ltr-code", st.storage_path || "eos/cns_repo_config.yaml"));
+      const storCode = setPrivacyLtrAttrs(makePrivacyEl("code", "privacy-ltr-code", st.storage_path || "cns/cns_repo_config.yaml"));
       storCode.dataset.streamStoragePath = sid;
       storLine.appendChild(storCode);
       drawer.appendChild(storLine);
@@ -29825,7 +29825,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       local_default: {
         name: "local_default",
         provider: "local",
-        model: "eos-local",
+        model: "cns-local",
         base_url: "",
         api_key_env: "",
         requires_key: false,
@@ -29882,7 +29882,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       profiles[pname] = {
         name: String(p.name || pname),
         provider: String(p.provider || "local"),
-        model: String(p.model || "eos-local"),
+        model: String(p.model || "cns-local"),
         base_url: String(p.base_url || ""),
         api_key_env: String(p.api_key_env || ""),
         requires_key: Boolean(p.requires_key),
@@ -32359,7 +32359,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         <div id="settingsModelsSimplePane" class="models-mode-pane" ${modelsMode === "simple" ? "" : "hidden"}>
         <div class="settings-note" id="settingsModelsZeroTip">
           <strong>${esc(t("settings.agnostic_title"))}</strong> ${esc(t("settings.agnostic_body_pre"))}
-          <code dir="ltr">eos/epic.py</code>.
+          <code dir="ltr">cns</code> / <code dir="ltr">cns/epic.py</code>.
           ${esc(t("settings.agnostic_body_post"))}
           <div class="models-zero-tip">${esc(t("settings.models_zero_local_tip"))}</div>
         </div>
@@ -32460,7 +32460,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
         </form>
 
         <div style="font-size:11.5px;color:var(--text-muted);margin-top:8px">
-          ${esc(t("settings.storage_note_pre"))} <code dir="ltr">.eos-chat/sessions/</code>.
+          ${esc(t("settings.storage_note_pre"))} <code dir="ltr">.cns-chat/sessions/</code>.
           ${esc(t("settings.storage_note_post"))}
         </div>
         </div>
@@ -35905,7 +35905,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
 
     if (!RUNTIME.finops_leaderboard_api && !data) {
       headerPanel.appendChild(_makeSafeEl("div", "dirty-diff-banner is-warn", t("finops.live_required")));
-      const cliBox = _makeSafeEl("pre", "finops-cli-snippet", "python3 eos/epic.py usage leaderboard --share-card");
+      const cliBox = _makeSafeEl("pre", "finops-cli-snippet", "cns usage leaderboard --share-card");
       cliBox.setAttribute("dir", "ltr");
       headerPanel.appendChild(cliBox);
       hostEl.appendChild(headerPanel);
@@ -36200,7 +36200,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       const cliEx = _makeSafeEl(
         "pre",
         "finops-cli-snippet",
-        "python3 eos/epic.py usage record --tool claude --model claude-sonnet-4-5 --tokens 12000 --cost-usd 0.08 --card EPIC_001/S1-01\npython3 eos/epic.py usage ingest --tool all"
+        "cns usage record --tool claude --model claude-sonnet-4-5 --tokens 12000 --cost-usd 0.08 --card EPIC_001/S1-01\ncns usage ingest --tool all"
       );
       cliEx.setAttribute("dir", "ltr");
       emptyBox.appendChild(cliEx);

@@ -46,13 +46,22 @@ def test_assistant_knowledge_contains_v130_surfaces() -> None:
         "epic.py intake",
         "ForkedSessionError",
         "reclaim.retry_loop_threshold",
-        "100 Lean 4 modules with `834` public theorems",
-        "1,028` total theorems",
-        "18 TLA+ / TLC concurrency models",
-        "38/38 verified configs",
+        "107 Lean 4 modules with `912` public theorems",
+        "1,106` total theorems",
+        "19 TLA+ / TLC concurrency models",
+        "40/40 verified configs",
         "119` Q&A",
-        "53` step-by-step operational handbooks",
-        "3,373` keys",
+        "55` step-by-step operational handbooks",
+        "3,589` keys",
+        "EXTENSION_API_VERSION = \"1.2\"",
+        "register_projection_sinks",
+        "MountRelocationGateMatrix.lean",
+        "PodLifecycleGateMatrix.lean",
+        "CnsSingleUseApproval.tla",
+        "Adversarial Critic-Synthesizer",
+        "cns storage relocate",
+        "cns init --purpose/--wizard",
+        "cns pod plan|bootstrap|doctor|drain|rebalance",
         "MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md",
         "LensPluginGateMatrix.lean",
         "cns_frontier_status",
@@ -945,14 +954,14 @@ def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
     res_pm = cns_control.handle_chat_message(
         repo, snap, "What changed in the Live Progress Map?", writable=False
     )
-    for tok in ("Subway Map", "Completion Grid", "Gantt Timeline", "live pulsing", "Open Epics", "click-to-focus zoom", "3,373"):
+    for tok in ("Subway Map", "Completion Grid", "Gantt Timeline", "live pulsing", "Open Epics", "click-to-focus zoom", "3,589"):
         assert tok in res_pm["reply"], f"Progress Map reply missing {tok!r}: {res_pm['reply']}"
 
     # Formal proof counts query
     res_formal = cns_control.handle_chat_message(
         repo, snap, "How many Lean 4 modules and TLA+ models does SwarmCNS have?", writable=False
     )
-    for tok in ("101", "LensPluginGateMatrix.lean", "0 sorry", "18", "38/38", "IndInv", "91", "48/48/2/14/20/89/91", "53", "119", "3,373"):
+    for tok in ("107", "912", "1,106", "LensPluginGateMatrix", "PodLifecycleGateMatrix", "0 sorry", "19", "40/40", "CnsSingleUseApproval.tla", "IndInv", "91", "48/48/2/14/20/89/91", "55", "119", "3,589"):
         assert tok in res_formal["reply"], f"Formal counts reply missing {tok!r}: {res_formal['reply']}"
 
     # Mission Lenses, Solution Frontier, View Plugins & Handbook #53
@@ -977,7 +986,20 @@ def test_assistant_hyperscale_core_and_handbook_52(tmp_path: Path) -> None:
             "allow_view_plugins",
             "LensPluginGateMatrix.lean",
             "48/48/2/14/20/89/91",
-            "3,373",
+            "3,589",
             "MISSION_LENSES_AND_VIEW_PLUGINS_HANDBOOK.md",
         ):
             assert tok in res_ml["reply"], f"Mission Lens reply for {prompt!r} missing {tok!r}: {res_ml['reply']}"
+
+    # Post-EPIC_067 $0 offline chat handlers
+    for prompt, expected_tokens in (
+        ("How do cns a2a serve and cns models --compose work?", ("cns a2a", "cns models --compose", "A2aProfileGateMatrix", "recall --consolidate")),
+        ("How does cns approve-action work with action_policy.yaml?", ("cns approve-action", "action_policy.yaml", "cns review-packet", "cns lane-check")),
+        ("How does cns pod plan work?", ("cns pod", "PodLifecycleGateMatrix", "/api/pods/*")),
+        ("How does cns storage relocate work?", ("cns storage relocate", "ProjectionSinkProvider", "MountRelocationGateMatrix")),
+        ("How does cns init --purpose work?", ("cns init --purpose/--wizard", "/api/repo-purpose")),
+    ):
+        res_new = cns_control.handle_chat_message(repo, snap, prompt, writable=False)
+        assert res_new["provider"] == "local"
+        for tok in expected_tokens:
+            assert tok in res_new["reply"], f"Reply for {prompt!r} missing {tok!r}: {res_new['reply']}"
