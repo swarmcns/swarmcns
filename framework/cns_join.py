@@ -408,6 +408,102 @@ def _setup_ide_interactive(root: Path, *, yes: bool, is_tty: bool, input_fn: Cal
     }
 
 
+_QUOTA_EVAL_KWARGS: frozenset[str] = frozenset({
+    "limits",
+    "used_5h_pct",
+    "used_weekly_pct",
+    "hub_used_5h_pct",
+    "hub_used_weekly_pct",
+    "on_ac_power",
+    "user_idle_seconds",
+    "user_active",
+    "free_disk_gb",
+    "ram_used_pct",
+    "strict_telemetry",
+})
+
+
+def _evaluate_join_volunteer_guards(
+    workspace_root: Path,
+    *,
+    share_pct: float | None,
+    check_lane: bool,
+    volunteer_limits_path: Path | str | None,
+    lane_check_kwargs: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+    """Run optional ``--share`` / ``--check-lane`` volunteer guards (lazy import).
+
+    Returns ``(failure_result_or_none, lane_check_result_or_none, quota_result_or_none)``.
+    """
+    if share_pct is None and not check_lane:
+        return (None, None, None)
+
+    import cns_lane_check  # noqa: PLC0415
+
+    if share_pct is not None:
+        try:
+            cns_lane_check.validate_share_pct(share_pct, field_name="--share")
+        except cns_lane_check.VolunteerLimitsError as exc:
+            return (
+                {
+                    "ok": False,
+                    "status": "invalid_volunteer_share",
+                    "exit_code": 2,
+                    "repo_root": str(workspace_root),
+                    "error": str(exc),
+                },
+                None,
+                None,
+            )
+
+    extra = dict(lane_check_kwargs or {})
+    if check_lane:
+        lc_res = cns_lane_check.run_lane_check(
+            workspace_root,
+            limits_path=volunteer_limits_path,
+            share_override=share_pct,
+            **extra,
+        )
+        q_res = lc_res.get("quota") if isinstance(lc_res.get("quota"), dict) else None
+        if not lc_res.get("ok"):
+            return (
+                {
+                    "ok": False,
+                    "status": "lane_check_failed",
+                    "exit_code": 2,
+                    "repo_root": str(workspace_root),
+                    "lane_check": lc_res,
+                    "volunteer_quota": q_res,
+                    "error": cns_lane_check.format_lane_check_report(lc_res),
+                },
+                lc_res,
+                q_res,
+            )
+        return (None, lc_res, q_res)
+
+    q_kwargs = {k: v for k, v in extra.items() if k in _QUOTA_EVAL_KWARGS}
+    q_res = cns_lane_check.evaluate_volunteer_quota(
+        limits_path=volunteer_limits_path,
+        share_override=share_pct,
+        **q_kwargs,
+    )
+    if not q_res.get("allow"):
+        reasons = ", ".join(q_res.get("reasons") or ["quota_halted"])
+        return (
+            {
+                "ok": False,
+                "status": "volunteer_quota_halted",
+                "exit_code": 2,
+                "repo_root": str(workspace_root),
+                "volunteer_quota": q_res,
+                "error": f"Volunteer quota halt: {reasons}",
+            },
+            None,
+            q_res,
+        )
+    return (None, None, q_res)
+
+
 def run_cns_join(
     repo_root: Path | str,
     *,
@@ -418,6 +514,10 @@ def run_cns_join(
     yes: bool = False,
     read_only: bool = False,
     setup_ide: bool = False,
+    share_pct: float | None = None,
+    check_lane: bool = False,
+    volunteer_limits_path: Path | str | None = None,
+    lane_check_kwargs: Mapping[str, Any] | None = None,
     message_limit: int = _DEFAULT_MESSAGE_LIMIT,
     ready_limit: int = _DEFAULT_READY_LIMIT,
     no_prompt: bool = False,
@@ -486,6 +586,17 @@ def run_cns_join(
             "security": sec_report,
             "error": "Repository security verification failed; aborting `cns join` before any Git subprocess.",
         }
+
+    # 3b. Optional volunteer cap (--share) & isolation probe (--check-lane) before any Git subprocess.
+    vol_fail, lane_check_res, volunteer_quota_res = _evaluate_join_volunteer_guards(
+        root,
+        share_pct=share_pct,
+        check_lane=bool(check_lane),
+        volunteer_limits_path=volunteer_limits_path,
+        lane_check_kwargs=lane_check_kwargs,
+    )
+    if vol_fail is not None:
+        return vol_fail
 
     # 4. Version skew check (warn on read-only join, never brick reading)
     cfg = cns_config.load_repo_config(repo_root=root)
@@ -739,7 +850,7 @@ def run_cns_join(
         first = ready_cards[0]
         next_commands[0] = f"cns claim {first['card_id']} --agent {eff_agent} --epic {first['epic_path']}"
 
-    return {
+    res_payload: dict[str, Any] = {
         "ok": True,
         "status": "joined",
         "exit_code": 0,
@@ -777,6 +888,11 @@ def run_cns_join(
         "ide_setup": ide_setup,
         "next_commands": next_commands,
     }
+    if lane_check_res is not None:
+        res_payload["lane_check"] = lane_check_res
+    if volunteer_quota_res is not None:
+        res_payload["volunteer_quota"] = volunteer_quota_res
+    return res_payload
 
 
 def format_join_payoff(result: dict[str, Any]) -> str:
@@ -791,6 +907,12 @@ def format_join_payoff(result: dict[str, Any]) -> str:
         f"  runtime: {result.get('runtime_mode')} | sync: {result.get('sync_status_label')} | agent: {result.get('agent')}",
         f"  security: {((result.get('security') or {}).get('status') or 'ok')} | presence published: {'yes' if result.get('presence_published') else 'no (read-only)'}",
     ]
+    vol_q = result.get("volunteer_quota")
+    if isinstance(vol_q, dict):
+        eff_share = (vol_q.get("effective_limits") or {}).get("share_pct")
+        lines.append(f"  volunteer quota: {vol_q.get('verdict')} (share={eff_share}%)")
+    if isinstance(result.get("lane_check"), dict):
+        lines.append(f"  lane-check: {result['lane_check'].get('status')}")
     for w in result.get("warnings") or []:
         lines.append(f"  WARN: {w}")
 
@@ -948,6 +1070,10 @@ def run_hub_join(
     sandbox: bool = True,
     unsafe_host_checkout: bool = False,
     ack_host_risk: bool = False,
+    share_pct: float | None = None,
+    check_lane: bool = False,
+    volunteer_limits_path: Path | str | None = None,
+    lane_check_kwargs: Mapping[str, Any] | None = None,
     yes: bool = False,
     no_prompt: bool = False,
     timeout_seconds: float = 10.0,
@@ -986,6 +1112,21 @@ def run_hub_join(
             "exit_code": 2,
             "error": str(exc),
         }
+
+    owner_name, repo_name = clean_slug.split("/", 1)
+    raw_dest = Path(target_dir).expanduser() if target_dir is not None else (Path.cwd() / repo_name)
+    dest_dir = raw_dest.resolve()
+
+    # 1b. Pre-flight volunteer quota (--share) & isolation check (--check-lane) before network/clone.
+    hub_vol_fail, hub_lane_check_res, hub_vol_quota_res = _evaluate_join_volunteer_guards(
+        dest_dir if dest_dir.exists() else Path.cwd().resolve(),
+        share_pct=share_pct,
+        check_lane=bool(check_lane),
+        volunteer_limits_path=volunteer_limits_path,
+        lane_check_kwargs=lane_check_kwargs,
+    )
+    if hub_vol_fail is not None:
+        return {**hub_vol_fail, "slug": clean_slug}
 
     # 2. Fetch remote metadata via SSRF-pinned client and fence all untrusted strings.
     try:
@@ -1066,10 +1207,6 @@ def run_hub_join(
             }
 
     # 4. Require explicit consent (interactive confirmation or --yes for sandboxed join).
-    owner_name, repo_name = clean_slug.split("/", 1)
-    raw_dest = Path(target_dir).expanduser() if target_dir is not None else (Path.cwd() / repo_name)
-    dest_dir = raw_dest.resolve()
-
     if not sandbox_active:
         # Always require explicit interactive confirmation for unsafe host checkout (even if --yes passed).
         confirmed = _prompt_yes_no(
@@ -1181,6 +1318,20 @@ def run_hub_join(
                     "error": f"git clone failed: {(c_proc.stderr or c_proc.stdout).strip()}",
                 }
             cloned = True
+
+    # 5b. Re-verify workspace symlinks & sibling repos after a fresh clone when --check-lane is active.
+    if cloned and check_lane:
+        post_fail, post_lc, post_q = _evaluate_join_volunteer_guards(
+            dest_dir,
+            share_pct=share_pct,
+            check_lane=True,
+            volunteer_limits_path=volunteer_limits_path,
+            lane_check_kwargs=lane_check_kwargs,
+        )
+        if post_fail is not None:
+            return {**post_fail, "slug": clean_slug, "cloned": True}
+        hub_lane_check_res = post_lc
+        hub_vol_quota_res = post_q
 
     # 6. Pure-Python security verification & local hub_opt_in re-check BEFORE sandbox launch.
     hub_yaml_path = dest_dir / cns_hub.HUB_MANIFEST_REL_PATH
@@ -1391,7 +1542,7 @@ def run_hub_join(
             epic_mod=epic_mod,
         )
 
-    return {
+    hub_res_payload: dict[str, Any] = {
         "ok": bool(join_res.get("ok")),
         "status": "joined_hub" if join_res.get("ok") else str(join_res.get("status") or "join_failed"),
         "decision": gate_decision,
@@ -1415,6 +1566,11 @@ def run_hub_join(
         },
         "join": join_res,
     }
+    if hub_lane_check_res is not None:
+        hub_res_payload["lane_check"] = hub_lane_check_res
+    if hub_vol_quota_res is not None:
+        hub_res_payload["volunteer_quota"] = hub_vol_quota_res
+    return hub_res_payload
 
 
 def format_hub_join_payoff(result: Mapping[str, Any]) -> str:
@@ -1429,6 +1585,12 @@ def format_hub_join_payoff(result: Mapping[str, Any]) -> str:
         f"Hub swarm joined: {result.get('slug')} -> {result.get('repo_root')}",
         f"  mode: {mode_lbl} | gate: {result.get('decision')} | cloned: {'yes' if result.get('cloned') else 'existing'}",
     ]
+    vol_q = result.get("volunteer_quota")
+    if isinstance(vol_q, dict):
+        eff_share = (vol_q.get("effective_limits") or {}).get("share_pct")
+        lines.append(f"  volunteer quota: {vol_q.get('verdict')} (share={eff_share}%)")
+    if isinstance(result.get("lane_check"), dict):
+        lines.append(f"  lane-check: {result['lane_check'].get('status')}")
     if result.get("fenced_manifest"):
         lines.append("  " + str(result["fenced_manifest"]))
     if result.get("bracket"):
