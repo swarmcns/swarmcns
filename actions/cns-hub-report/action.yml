@@ -63,6 +63,22 @@ inputs:
     description: "Optional path to a Tier-1 batch heat Merkle manifest JSON for POST /api/v1/attestations/batch"
     required: false
     default: ""
+  include-lens:
+    description: "Generate and attach a <=512 KiB PRIV-06-safe cns.hub.lens.v1 snapshot via cns frontier export --format hub-lens (Stage-2 verified runs only)"
+    required: false
+    default: "false"
+  lens-id:
+    description: "Optional mission lens ID override passed to cns frontier export --format hub-lens"
+    required: false
+    default: ""
+  lens-snapshot:
+    description: "Optional path to a pre-generated trusted cns.hub.lens.v1 JSON file to validate and attach"
+    required: false
+    default: ""
+  lens-repo-root:
+    description: "Repository root used when generating a cns.hub.lens.v1 snapshot (defaults to current directory)"
+    required: false
+    default: "."
   attest:
     description: "Sign cns-hub-attestation.json with actions/attest-build-provenance during mode=run"
     required: false
@@ -89,6 +105,12 @@ outputs:
   envelope-path:
     description: "Path to gzipped attestation envelope"
     value: ${{ steps.run_prepare.outputs.envelope-path }}
+  lens-path:
+    description: "Path to validated cns-hub-lens.json snapshot (when attached)"
+    value: ${{ steps.run_prepare.outputs.lens-path }}
+  lens-sha256:
+    description: "SHA-256 hex digest of validated cns-hub-lens.json snapshot (when attached)"
+    value: ${{ steps.run_prepare.outputs.lens-sha256 }}
   pr-number:
     description: "Verified pull request number"
     value: ${{ steps.run_prepare.outputs.pr-number }}
@@ -132,6 +154,10 @@ runs:
         TRUSTED_SKEPTIC_SOURCE: ${{ inputs.trusted-skeptic-source }}
         PROTECTED_PATHS: ${{ inputs.protected-paths }}
         BATCH_MANIFEST: ${{ inputs.batch-manifest }}
+        INCLUDE_LENS: ${{ inputs.include-lens }}
+        LENS_ID: ${{ inputs.lens-id }}
+        LENS_SNAPSHOT: ${{ inputs.lens-snapshot }}
+        LENS_REPO_ROOT: ${{ inputs.lens-repo-root }}
         OUT_DIR: ${{ inputs.out-dir }}
         DRY_RUN: ${{ inputs.dry-run }}
         REPORTER_SCRIPT: ${{ github.action_path }}/report.py
@@ -152,6 +178,10 @@ runs:
         if [ -n "$TRUSTED_SKEPTIC_SOURCE" ]; then ARGS+=(--trusted-skeptic-source "$TRUSTED_SKEPTIC_SOURCE"); fi
         if [ -n "$PROTECTED_PATHS" ]; then ARGS+=(--protected-paths "$PROTECTED_PATHS"); fi
         if [ -n "$BATCH_MANIFEST" ]; then ARGS+=(--batch-manifest "$BATCH_MANIFEST"); fi
+        if [ "$INCLUDE_LENS" = "true" ]; then ARGS+=(--generate-lens); fi
+        if [ -n "$LENS_ID" ]; then ARGS+=(--lens-id "$LENS_ID"); fi
+        if [ -n "$LENS_SNAPSHOT" ]; then ARGS+=(--lens-snapshot "$LENS_SNAPSHOT"); fi
+        if [ -n "$LENS_REPO_ROOT" ]; then ARGS+=(--lens-repo-root "$LENS_REPO_ROOT"); fi
         python3 "$REPORTER_SCRIPT" "${ARGS[@]}"
 
     - name: Sign canonical attestation provenance
@@ -181,6 +211,10 @@ runs:
         AUTHOR_SLOT_PREFIX: ${{ inputs.author-slot-prefix }}
         TRUSTED_SKEPTIC_SOURCE: ${{ inputs.trusted-skeptic-source }}
         BATCH_MANIFEST: ${{ inputs.batch-manifest }}
+        INCLUDE_LENS: ${{ inputs.include-lens }}
+        LENS_ID: ${{ inputs.lens-id }}
+        LENS_SNAPSHOT: ${{ inputs.lens-snapshot }}
+        LENS_REPO_ROOT: ${{ inputs.lens-repo-root }}
         OUT_DIR: ${{ inputs.out-dir }}
         DRY_RUN: ${{ inputs.dry-run }}
         REPORTER_SCRIPT: ${{ github.action_path }}/report.py

@@ -20,7 +20,9 @@ import json
 import math
 import os
 import re
+import shutil
 import stat
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -51,6 +53,77 @@ PROOF_JSON_LEGACY = "eos-proof-packet.json"
 EVAL_JSON_NAME = "cns-hub-eval.json"
 ATTESTATION_FILENAME = "cns-hub-attestation.json"
 ENVELOPE_GZIP_FILENAME = "cns-hub-attestation.json.gz"
+LENS_FILENAME = "cns-hub-lens.json"
+LENS_GZIP_FILENAME = "cns-hub-lens.json.gz"
+LENS_SCHEMA_VERSION = "cns.hub.lens.v1"
+MAX_LENS_RAW_BYTES = 512 * 1024
+MAX_LENS_GZIP_BYTES = 256 * 1024
+VALID_LENS_KINDS: frozenset[str] = frozenset(
+    {
+        "lean-proof",
+        "experiments-search",
+        "reasoning-dialectic",
+        "frontier",
+        "custom-declarative",
+    }
+)
+VALID_LENS_FRONTIER_MODES: frozenset[str] = frozenset({"problem_solving", "delivery"})
+VALID_LENS_HEADLINE_METRICS: frozenset[str] = frozenset(
+    {
+        "lemmas_proved",
+        "best_metric",
+        "resolved_questions",
+        "solved_count",
+        "cards_done",
+        "acceptance_rate",
+    }
+)
+VALID_LENS_BLOCK_TYPES: frozenset[str] = frozenset(
+    {
+        "kpi_strip",
+        "frontier_sparkline",
+        "depth_histogram",
+        "solution_tree",
+        "trajectory_plot",
+        "epistemic_feed",
+        "gap_ledger",
+        "key_value_table",
+    }
+)
+VALID_LENS_EPISTEMIC_MARKS: frozenset[str] = frozenset({"kernel", "roundtrip", "agreement", "claim"})
+VALID_LENS_NODE_STATES: frozenset[str] = frozenset(
+    {"solved", "testing", "ready", "stuck", "backtracked", "blocked"}
+)
+VALID_LENS_TRAJECTORY_STATUSES: frozenset[str] = frozenset(
+    {"keep", "beam_keep", "discard", "backtracked", "solved", "testing", "ready", "stuck", "blocked"}
+)
+VALID_LENS_FEED_ACTS: frozenset[str] = frozenset(
+    {"question", "finding", "lemma", "refutation", "synthesis", "stuck", "plan", "answer", "decision", "claim"}
+)
+VALID_LENS_FEED_STANCES: frozenset[str] = frozenset({"supports", "disputes"})
+_LENS_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_FORBIDDEN_LENS_KEYS: frozenset[str] = frozenset(
+    {
+        "html",
+        "iframe",
+        "script",
+        "js",
+        "code",
+        "srcdoc",
+        "sandboxed_iframe",
+        "scope_id",
+        "visible_scopes",
+        "viewer_clearance_hash",
+        "control_arms",
+    }
+)
+_FORBIDDEN_LENS_MARKUP_RE = re.compile(
+    r"(<\s*/?\s*(?:script|style|iframe|object|embed|svg|img|link|meta|base|form)\b|\b(?:javascript|vbscript|data)\s*:|\bon[a-z]{2,24}\s*=)",
+    re.IGNORECASE,
+)
+_LENS_BIDI_CTRL_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]"
+)
 BATCH_ATTESTATION_FILENAME = "cns-hub-batch-attestation.json"
 BATCH_ENVELOPE_GZIP_FILENAME = "cns-hub-batch-attestation.json.gz"
 BATCH_HEAT_SCHEMA_VERSION = 1
@@ -1537,6 +1610,286 @@ def _validate_replay_leaves(node: Any, depth: int = 0) -> bool:
     return False
 
 
+def _is_safe_lens_url(raw: str) -> bool:
+    s = raw.strip()
+    if not s:
+        return True
+    if len(s) > 512 or _LENS_BIDI_CTRL_RE.search(s) or any(ch in s for ch in ("\r", "\n", "\t")):
+        return False
+    if s.startswith(("#", "/")):
+        return not s.startswith("//")
+    if s.startswith(("./", "../")):
+        return True
+    parsed = urllib.parse.urlparse(s)
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    return bool(parsed.hostname) and parsed.username is None and parsed.password is None
+
+
+def validate_hub_lens_payload(
+    raw_lens: Any,
+    *,
+    max_bytes: int = MAX_LENS_RAW_BYTES,
+) -> tuple[dict[str, Any], bytes, str]:
+    """Validate a ``cns.hub.lens.v1`` snapshot (Tier-1 Declarative ONLY, <=512 KiB, PRIV-06-safe)."""
+    if not isinstance(raw_lens, Mapping):
+        raise ReporterError("Lens snapshot must be a JSON object.", code="invalid_lens_payload")
+    if raw_lens.get("schema_version") != LENS_SCHEMA_VERSION:
+        raise ReporterError(
+            f"Lens snapshot schema_version must be {LENS_SCHEMA_VERSION!r}.",
+            code="invalid_lens_payload",
+        )
+    lens_id = str(raw_lens.get("lens_id") or "")
+    if not lens_id or ".." in lens_id or not _LENS_ID_RE.fullmatch(lens_id):
+        raise ReporterError(f"Invalid lens_id: {lens_id!r}.", code="invalid_lens_payload")
+    if raw_lens.get("lens_kind") not in VALID_LENS_KINDS:
+        raise ReporterError(
+            f"Invalid lens_kind: {raw_lens.get('lens_kind')!r}.",
+            code="invalid_lens_payload",
+        )
+    if raw_lens.get("frontier_mode") not in VALID_LENS_FRONTIER_MODES:
+        raise ReporterError(
+            f"Invalid frontier_mode: {raw_lens.get('frontier_mode')!r}.",
+            code="invalid_lens_payload",
+        )
+    if raw_lens.get("headline_metric") not in VALID_LENS_HEADLINE_METRICS:
+        raise ReporterError(
+            f"Invalid headline_metric: {raw_lens.get('headline_metric')!r}.",
+            code="invalid_lens_payload",
+        )
+    for req_str in ("headline_label", "headline_value", "generated_at"):
+        if not isinstance(raw_lens.get(req_str), str):
+            raise ReporterError(f"Lens {req_str} must be a string.", code="invalid_lens_payload")
+    if not isinstance(raw_lens.get("truncated"), bool):
+        raise ReporterError("Lens truncated must be a boolean.", code="invalid_lens_payload")
+    gap_count = raw_lens.get("gap_count")
+    if isinstance(gap_count, bool) or not isinstance(gap_count, int) or gap_count < 0:
+        raise ReporterError("Lens gap_count must be a non-negative integer.", code="invalid_lens_payload")
+    sparkline = raw_lens.get("sparkline")
+    if not isinstance(sparkline, list):
+        raise ReporterError("Lens sparkline must be a list.", code="invalid_lens_payload")
+    for idx, val in enumerate(sparkline):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise ReporterError(f"Lens sparkline[{idx}] must be a finite number.", code="invalid_lens_payload")
+    ep_counts = raw_lens.get("epistemic_counts")
+    if not isinstance(ep_counts, Mapping):
+        raise ReporterError("Lens epistemic_counts must be an object.", code="invalid_lens_payload")
+    for mk in VALID_LENS_EPISTEMIC_MARKS:
+        mv = ep_counts.get(mk)
+        if isinstance(mv, bool) or not isinstance(mv, int) or mv < 0:
+            raise ReporterError(
+                f"Lens epistemic_counts.{mk} must be a non-negative integer.",
+                code="invalid_lens_payload",
+            )
+    blocks = raw_lens.get("blocks")
+    if not isinstance(blocks, list):
+        raise ReporterError("Lens blocks must be a list.", code="invalid_lens_payload")
+    for b_idx, block in enumerate(blocks):
+        if not isinstance(block, Mapping):
+            raise ReporterError(f"Lens blocks[{b_idx}] must be an object.", code="invalid_lens_payload")
+        btype = block.get("type")
+        if btype not in VALID_LENS_BLOCK_TYPES:
+            raise ReporterError(
+                f"Lens blocks[{b_idx}].type {btype!r} is not an allowed Tier-1 primitive.",
+                code="invalid_lens_payload",
+            )
+        if btype == "solution_tree":
+            for j, node in enumerate(block.get("nodes") or ()):
+                if not isinstance(node, Mapping):
+                    raise ReporterError(f"Lens blocks[{b_idx}].nodes[{j}] must be an object.", code="invalid_lens_payload")
+                if node.get("state") not in VALID_LENS_NODE_STATES:
+                    raise ReporterError(f"Lens blocks[{b_idx}].nodes[{j}].state invalid.", code="invalid_lens_payload")
+                if node.get("epistemic_mark") not in VALID_LENS_EPISTEMIC_MARKS:
+                    raise ReporterError(f"Lens blocks[{b_idx}].nodes[{j}].epistemic_mark invalid.", code="invalid_lens_payload")
+        elif btype == "trajectory_plot":
+            for j, pt in enumerate(block.get("points") or ()):
+                if not isinstance(pt, Mapping):
+                    raise ReporterError(f"Lens blocks[{b_idx}].points[{j}] must be an object.", code="invalid_lens_payload")
+                if pt.get("status") not in VALID_LENS_TRAJECTORY_STATUSES:
+                    raise ReporterError(f"Lens blocks[{b_idx}].points[{j}].status invalid.", code="invalid_lens_payload")
+                if pt.get("epistemic_mark") not in VALID_LENS_EPISTEMIC_MARKS:
+                    raise ReporterError(f"Lens blocks[{b_idx}].points[{j}].epistemic_mark invalid.", code="invalid_lens_payload")
+        elif btype == "epistemic_feed":
+            for j, ent in enumerate(block.get("entries") or ()):
+                if not isinstance(ent, Mapping):
+                    raise ReporterError(f"Lens blocks[{b_idx}].entries[{j}] must be an object.", code="invalid_lens_payload")
+                if ent.get("act") not in VALID_LENS_FEED_ACTS:
+                    raise ReporterError(f"Lens blocks[{b_idx}].entries[{j}].act invalid.", code="invalid_lens_payload")
+                if ent.get("epistemic_mark") not in VALID_LENS_EPISTEMIC_MARKS:
+                    raise ReporterError(f"Lens blocks[{b_idx}].entries[{j}].epistemic_mark invalid.", code="invalid_lens_payload")
+                if "stance" in ent and ent["stance"] not in VALID_LENS_FEED_STANCES:
+                    raise ReporterError(f"Lens blocks[{b_idx}].entries[{j}].stance invalid.", code="invalid_lens_payload")
+        elif btype == "gap_ledger":
+            for j, gap in enumerate(block.get("gaps") or ()):
+                if not isinstance(gap, Mapping):
+                    raise ReporterError(f"Lens blocks[{b_idx}].gaps[{j}] must be an object.", code="invalid_lens_payload")
+                if gap.get("epistemic_mark") not in VALID_LENS_EPISTEMIC_MARKS:
+                    raise ReporterError(f"Lens blocks[{b_idx}].gaps[{j}].epistemic_mark invalid.", code="invalid_lens_payload")
+
+    def _walk(obj: Any, path: str) -> None:
+        if isinstance(obj, Mapping):
+            for k, v in obj.items():
+                ks = str(k)
+                if ks in _FORBIDDEN_LENS_KEYS:
+                    raise ReporterError(f"Forbidden key {ks!r} in lens snapshot at {path}.", code="invalid_lens_payload")
+                if ks == "kind" and v == "sandboxed_iframe":
+                    raise ReporterError("Tier-2 sandboxed_iframe lenses are forbidden on public Hub.", code="invalid_lens_payload")
+                if ks == "href" and isinstance(v, str) and not _is_safe_lens_url(v):
+                    raise ReporterError(f"Unsafe href URL in lens snapshot at {path}.href.", code="invalid_lens_payload")
+                _walk(v, f"{path}.{ks}")
+        elif isinstance(obj, list):
+            for i, item in enumerate(obj):
+                _walk(item, f"{path}[{i}]")
+        elif isinstance(obj, str):
+            if _LENS_BIDI_CTRL_RE.search(obj):
+                raise ReporterError(f"Forbidden BiDi/control char in lens snapshot at {path}.", code="invalid_lens_payload")
+            if _FORBIDDEN_LENS_MARKUP_RE.search(obj):
+                raise ReporterError(f"Forbidden HTML/script/iframe markup in lens snapshot at {path}.", code="invalid_lens_payload")
+        elif isinstance(obj, float) and not math.isfinite(obj):
+            raise ReporterError(f"Non-finite number in lens snapshot at {path}.", code="invalid_lens_payload")
+
+    _walk(raw_lens, "$")
+    cleaned = scrub_and_validate_payload(raw_lens, _path="lens")
+    raw_bytes = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False).encode("utf-8")
+    if len(raw_bytes) > max_bytes:
+        raise ReporterError(
+            f"Lens snapshot size {len(raw_bytes)} exceeds {max_bytes} byte limit.",
+            code="lens_too_large",
+        )
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    return (cleaned, raw_bytes, digest)
+
+
+def load_hub_lens_file(path_str: str, *, max_bytes: int = MAX_LENS_RAW_BYTES) -> tuple[dict[str, Any], bytes, str]:
+    """Load and validate a ``cns.hub.lens.v1`` JSON file (refuses symlinks and oversize files)."""
+    raw_path = str(path_str or "").strip()
+    if not raw_path:
+        raise ReporterError("Missing lens snapshot path.", code="missing_lens_snapshot")
+    path = Path(raw_path)
+    if path.is_symlink() or not path.is_file():
+        raise ReporterError(f"Lens snapshot file not found or symlinked: {path}", code="missing_lens_snapshot")
+    with path.open("rb") as fh:
+        raw = fh.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ReporterError(f"Lens snapshot exceeds {max_bytes} byte limit.", code="lens_too_large")
+    try:
+        parsed = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ReporterError(f"Invalid JSON in lens snapshot {path}.", code="invalid_lens_payload") from exc
+    return validate_hub_lens_payload(parsed, max_bytes=max_bytes)
+
+
+def generate_hub_lens_via_cli(
+    repo_root: str | Path,
+    *,
+    lens_id: str = "",
+    max_bytes: int = MAX_LENS_RAW_BYTES,
+    cns_bin: str = "",
+    timeout: int = 60,
+) -> tuple[dict[str, Any], bytes, str]:
+    """Invoke ``cns frontier export --format hub-lens`` and validate the emitted snapshot."""
+    exe = cns_bin.strip() or shutil.which("cns") or ""
+    if not exe:
+        raise ReporterError(
+            "Unable to locate 'cns' CLI for --generate-lens (install swarmcns or pass --lens-snapshot).",
+            code="cns_cli_missing",
+        )
+    root = Path(repo_root).expanduser().resolve()
+    cmd: list[str] = [
+        exe,
+        "frontier",
+        "export",
+        "--format",
+        "hub-lens",
+        "--repo",
+        str(root),
+        "--max-bytes",
+        str(int(max_bytes)),
+        "--json",
+    ]
+    clean_lens_id = str(lens_id or "").strip()
+    if clean_lens_id:
+        if ".." in clean_lens_id or not _LENS_ID_RE.fullmatch(clean_lens_id):
+            raise ReporterError(f"Invalid --lens-id: {clean_lens_id!r}.", code="invalid_lens_id")
+        cmd.extend(["--lens", clean_lens_id])
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            shell=False,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ReporterError(f"Failed to invoke cns frontier export: {exc}", code="lens_export_failed") from exc
+    if proc.returncode != 0:
+        err_snip = strip_bidi_and_control((proc.stderr or proc.stdout or "").strip())[:240]
+        raise ReporterError(
+            f"cns frontier export exited {proc.returncode}: {err_snip}",
+            code="lens_export_failed",
+        )
+    raw_out = (proc.stdout or "").encode("utf-8")
+    if len(raw_out) > max_bytes:
+        raise ReporterError(f"Exported lens snapshot exceeds {max_bytes} bytes.", code="lens_too_large")
+    try:
+        parsed = json.loads(proc.stdout, parse_constant=_reject_json_constant)
+    except json.JSONDecodeError as exc:
+        raise ReporterError("cns frontier export returned invalid JSON.", code="invalid_lens_payload") from exc
+    return validate_hub_lens_payload(parsed, max_bytes=max_bytes)
+
+
+def gzip_lens_snapshot(raw_bytes: bytes) -> bytes:
+    """Compress and cap a validated lens JSON payload."""
+    if len(raw_bytes) > MAX_LENS_RAW_BYTES:
+        raise ReporterError("Lens snapshot raw JSON exceeds 512 KiB cap.", code="lens_too_large")
+    gz = gzip.compress(raw_bytes, compresslevel=9, mtime=0)
+    if len(gz) > MAX_LENS_GZIP_BYTES:
+        raise ReporterError("Lens snapshot gzip exceeds 256 KiB cap.", code="lens_gzip_too_large")
+    return gz
+
+
+def post_lens_snapshot(
+    hub_url: str,
+    swarm_slug: str,
+    gz_bytes: bytes,
+    oidc_jwt: str,
+    *,
+    allow_local: bool = False,
+    staging_key: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """POST gzipped verified ``cns.hub.lens.v1`` snapshot with OIDC JWT to Hub."""
+    base_url, _ = normalize_hub_url(hub_url, allow_local=allow_local)
+    clean_slug = str(swarm_slug or "").strip().strip("/")
+    if not clean_slug or ".." in clean_slug or not _BATCH_SWARM_SLUG_RE.fullmatch(clean_slug):
+        raise ReporterError(f"Invalid swarm slug for lens upload: {swarm_slug!r}.", code="invalid_swarm_slug")
+    raw_bytes = _decompress_and_cap_envelope(gz_bytes, max_raw_bytes=MAX_LENS_RAW_BYTES)
+    try:
+        decoded = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ReporterError("Invalid JSON in gzipped lens snapshot.", code="invalid_lens_payload") from exc
+    validate_hub_lens_payload(decoded, max_bytes=MAX_LENS_RAW_BYTES)
+    quoted_slug = "/".join(urllib.parse.quote(seg, safe="") for seg in clean_slug.split("/"))
+    endpoint = f"{base_url}/api/v1/swarms/{quoted_slug}/lens"
+    headers = {
+        "Authorization": f"Bearer {oidc_jwt}",
+        "Content-Type": "application/json",
+        "Content-Encoding": "gzip",
+        **_staging_key_headers(staging_key=staging_key, env=env),
+    }
+    status, body, _ = _http_json(
+        endpoint,
+        method="POST",
+        headers=headers,
+        body=gz_bytes,
+        timeout=20,
+        allow_local=allow_local,
+    )
+    return (status, body)
+
+
 def build_canonical_attestation(
     *,
     swarm_slug: str,
@@ -1554,6 +1907,7 @@ def build_canonical_attestation(
     auto_merge_mode: str,
     submission_meta: Mapping[str, Any] | None = None,
     replay_payload: Mapping[str, Any] | None = None,
+    lens_payload: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bytes, str]:
     """Build canonical, PRIV-06-scrubbed ``cns-hub-attestation.json`` bytes and SHA-256."""
     mode = str(auto_merge_mode or "pr_eval_only").strip()
@@ -1605,6 +1959,21 @@ def build_canonical_attestation(
                 code="invalid_replay_payload",
             )
         envelope["replay"] = dict(replay_payload)
+    if lens_payload is not None:
+        if proof_v1.get("passed") is not True:
+            raise ReporterError(
+                "Refusing to attach mission lens snapshot to a failed or unverified attestation.",
+                code="unverified_lens_rejected",
+            )
+        if isinstance(eval_v1, Mapping) and (
+            eval_v1.get("eval_mode") == "fast_gate" or eval_v1.get("ranked_eligible") is False
+        ):
+            raise ReporterError(
+                "Refusing to attach mission lens snapshot to a fast_gate / unranked attestation.",
+                code="unverified_lens_rejected",
+            )
+        cleaned_lens, _lens_bytes, _lens_sha = validate_hub_lens_payload(lens_payload)
+        envelope["lens"] = cleaned_lens
     assert_ranked_attestation_eligible(envelope)
     clean_envelope = scrub_and_validate_payload(envelope)
     raw_bytes = json.dumps(clean_envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
@@ -2333,6 +2702,28 @@ def _do_prepare(args: argparse.Namespace) -> int:
         else None
     )
 
+    lens_obj: dict[str, Any] | None = None
+    lens_raw_bytes: bytes | None = None
+    lens_sha256 = ""
+    lens_snapshot_arg = str(getattr(args, "lens_snapshot", "") or "").strip()
+    generate_lens = bool(getattr(args, "generate_lens", False))
+    if lens_snapshot_arg and generate_lens:
+        raise ReporterError("Specify either --lens-snapshot or --generate-lens, not both.", code="invalid_lens_options")
+    if (lens_snapshot_arg or generate_lens) and proof_v1.get("passed") is not True:
+        raise ReporterError(
+            "Refusing to attach mission lens snapshot for a failed/unverified Stage-1 proof.",
+            code="unverified_lens_rejected",
+        )
+    if lens_snapshot_arg:
+        lens_obj, lens_raw_bytes, lens_sha256 = load_hub_lens_file(lens_snapshot_arg)
+    elif generate_lens:
+        lens_repo_root = str(getattr(args, "lens_repo_root", ".") or ".").strip() or "."
+        lens_id = str(getattr(args, "lens_id", "") or "").strip()
+        lens_obj, lens_raw_bytes, lens_sha256 = generate_hub_lens_via_cli(
+            lens_repo_root,
+            lens_id=lens_id,
+        )
+
     envelope, raw_bytes, digest = build_canonical_attestation(
         swarm_slug=args.swarm_slug or repo,
         repo_full_name=repo,
@@ -2349,6 +2740,7 @@ def _do_prepare(args: argparse.Namespace) -> int:
         auto_merge_mode=args.auto_merge_mode,
         submission_meta=sub_meta,
         replay_payload=replay_payload,
+        lens_payload=lens_obj,
     )
     gz_bytes = gzip_and_cap_envelope(raw_bytes)
 
@@ -2357,14 +2749,23 @@ def _do_prepare(args: argparse.Namespace) -> int:
     ctx_path = out_dir / "cns-hub-context.json"
     att_path.write_bytes(raw_bytes)
     gz_path.write_bytes(gz_bytes)
+    if lens_raw_bytes is not None:
+        lens_path = out_dir / LENS_FILENAME
+        lens_gz_path = out_dir / LENS_GZIP_FILENAME
+        lens_path.write_bytes(lens_raw_bytes)
+        lens_gz_path.write_bytes(gzip_lens_snapshot(lens_raw_bytes))
+        _set_output("lens-path", str(lens_path))
+        _set_output("lens-sha256", lens_sha256)
     ctx_path.write_text(
         json.dumps(
             {
                 "repo": repo,
+                "swarm_slug": args.swarm_slug or repo,
                 "pr_number": pr_info["pr_number"],
                 "pr_author_id": pr_info["pr_author_id"],
                 "head_sha": pr_info["head_sha"],
                 "attestation_sha256": digest,
+                "lens_sha256": lens_sha256,
                 "pr_files": pr_files,
             },
             sort_keys=True,
@@ -2500,6 +2901,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--trusted-skeptic-source", default="")
     parser.add_argument("--protected-paths", default="")
     parser.add_argument("--batch-manifest", default="")
+    parser.add_argument("--generate-lens", action="store_true")
+    parser.add_argument("--lens-id", default="")
+    parser.add_argument("--lens-snapshot", default="")
+    parser.add_argument("--lens-repo-root", default=".")
     parser.add_argument("--dry-run", action="store_true")
     return parser
 

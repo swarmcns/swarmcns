@@ -418,6 +418,39 @@
           "maxLength": 512
         }
       }
+    },
+    "lens": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Declarative SwarmCNS Hub Live Mission Lens configuration (Tier-1 Declarative JSON only).",
+      "properties": {
+        "default": {
+          "type": "string",
+          "enum": [
+            "lean-proof",
+            "experiments-search",
+            "reasoning-dialectic",
+            "frontier",
+            "custom-declarative"
+          ]
+        },
+        "headline_metric": {
+          "type": "string",
+          "enum": [
+            "lemmas_proved",
+            "best_metric",
+            "resolved_questions",
+            "solved_count",
+            "cards_done",
+            "acceptance_rate"
+          ]
+        },
+        "headline_label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        }
+      }
     }
   },
   "allOf": [
