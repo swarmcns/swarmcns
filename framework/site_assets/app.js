@@ -36559,7 +36559,7 @@ python eos/epic.py board search "SummaryRecord"</code></pre>
       return { lbl, inp };
     };
 
-    const stMode = mkSelect(t("hsc.scale.storage_mode"), "hscStorageModeSel", ["git_plain", "git_indexed"], stCfg.mode || "git_plain");
+    const stMode = mkSelect(t("hsc.scale.storage_mode"), "hscStorageModeSel", ["git_plain", "git_indexed", "federated_refs"], stCfg.mode || "git_plain");
     const fsMode = mkSelect(t("hsc.scale.fsync_mode"), "hscFsyncModeSel", ["strict", "batch", "checkpoint"], stCfg.fsync_mode || "strict");
     const bdMode = mkSelect(t("hsc.scale.board_mode"), "hscBoardModeSel", ["flat", "sharded"], bdCfg.mode || "flat");
     const maxCh = mkNumber(t("hsc.scale.max_channel_msgs"), "hscMaxChannelMsgsInp", bdCfg.max_channel_messages || 500, 10, 100000);

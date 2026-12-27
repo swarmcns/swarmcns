@@ -22,7 +22,7 @@ A complete, numbered hierarchical guide to **SwarmCNS `v2.10.1`** — **the agen
    - [2.5 Multi-User Metaswarms, Hidden Git Sibling Refs & Community Portal](#25-multi-user-metaswarms-hidden-git-sibling-refs--community-portal)
    - [2.6 SwarmCNS Hub Protocol, Opt-In Client & Two-Stage OIDC CI Reporter](#26-swarmcns-hub-protocol-opt-in-client--two-stage-oidc-ci-reporter)
    - [2.7 Optional Remote Git CAS Leases (`epic.py lease`) & `$0` Wake-on-Release (`wait-card`)](#27-optional-remote-git-cas-leases-epicpy-lease--0-wake-on-release-wait-card)
-   - [2.8 Progressive Hyperscale Engine, Shared Cortex, Merge Trains & Open Tier-2 SPIs](#28-progressive-hyperscale-engine-shared-cortex-merge-trains--open-tier-2-spis)
+   - [2.8 Progressive Hyperscale Engine, Tier-2 Multi-Pod, Shared Cortex & Merge Trains](#28-progressive-hyperscale-engine-tier-2-multi-pod-shared-cortex--merge-trains)
 3. [Persistent Memory, Hybrid Recall & Reactive Triggers](#3-persistent-memory-hybrid-recall--reactive-triggers)
    - [3.1 Session Handoff (`CNS_HOME.md`, `STATE.md`, `DECISIONS.md` & `cns brief`)](#31-session-handoff-cns_homemd-statemd-decisionsmd--cns-brief)
    - [3.2 Hybrid Local Recall (`cns recall` `O(N)` GraphRAG Schema v2)](#32-hybrid-local-recall-cns-recall-on-graphrag-schema-v2)

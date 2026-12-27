@@ -1270,6 +1270,7 @@ def run_tiered_merge_train(
                 agent=str(item.get("agent") or ""),
                 verify_receipt_sha=str(item.get("verify_receipt_sha") or ""),
                 scope_id=item.get("scope_id"),
+                owns_paths=item.get("owns_paths"),
             )
         else:
             enq = cns_merge_train.enqueue_branch(root, str(item), tier="squad")
