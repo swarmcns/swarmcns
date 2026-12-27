@@ -128,6 +128,22 @@ HUB_PAYOUT_RAILS: tuple[str, ...] = (
     "issuehunt",
     "direct_verified_org",
 )
+HUB_LENS_DEFAULTS: tuple[str, ...] = (
+    "lean-proof",
+    "experiments-search",
+    "reasoning-dialectic",
+    "frontier",
+    "custom-declarative",
+)
+HUB_LENS_HEADLINE_METRICS: tuple[str, ...] = (
+    "lemmas_proved",
+    "best_metric",
+    "resolved_questions",
+    "solved_count",
+    "cards_done",
+    "acceptance_rate",
+)
+HUB_LENS_HEADLINE_LABEL_MAX_CHARS: int = 80
 HUB_STANDARD_LEAN_AXIOMS: tuple[str, ...] = ("propext", "Classical.choice", "Quot.sound")
 _STANDARD_LEAN_AXIOMS_SET: frozenset[str] = frozenset(HUB_STANDARD_LEAN_AXIOMS)
 
@@ -253,7 +269,11 @@ _ROOT_KEYS: frozenset[str] = frozenset(
         "weight_classes",
         "cred_policy",
         "bounty_meta",
+        "lens",
     }
+)
+_LENS_KEYS: frozenset[str] = frozenset(
+    {"default", "headline_metric", "headline_label"}
 )
 _JOIN_POLICY_KEYS: frozenset[str] = frozenset(
     {
@@ -306,6 +326,69 @@ _CRED_POLICY_KEYS: frozenset[str] = frozenset({"award_on", "require_telemetry_di
 _BOUNTY_META_KEYS: frozenset[str] = frozenset(
     {"enabled", "sponsor_name", "currency", "amount_display", "payout_rail", "payout_url", "terms_url"}
 )
+
+
+def _lens_defaults_for_kind(lens_kind: str) -> tuple[str, str]:
+    if lens_kind == "lean-proof":
+        return ("lemmas_proved", "Kernel-Verified Lemmas")
+    if lens_kind == "experiments-search":
+        return ("best_metric", "Best Frontier Metric")
+    if lens_kind == "reasoning-dialectic":
+        return ("resolved_questions", "Resolved Questions")
+    if lens_kind == "frontier":
+        return ("cards_done", "Verified Cards Done")
+    return ("solved_count", "Solved Nodes")
+
+
+def resolve_default_hub_lens(manifest: Mapping[str, Any] | None) -> dict[str, str]:
+    """Resolve effective Hub Mission Lens config from explicit ``lens:`` or mode/oracle defaults.
+
+    Auto-mapping rules when ``lens.default`` is omitted:
+      - ``evaluator.verification_oracle == 'lean4_kernel'`` -> ``lean-proof``
+      - ``mode == 'duel'`` or ``verification_oracle == 'empirical_repro'`` -> ``experiments-search``
+      - ``mode == 'research'`` -> ``reasoning-dialectic``
+      - ``mode`` in ``open_build | bug_hunt | catalyst`` (and fallback) -> ``frontier``
+    """
+    m = manifest if isinstance(manifest, Mapping) else {}
+    ev = m.get("evaluator") if isinstance(m.get("evaluator"), Mapping) else {}
+    lens_cfg = m.get("lens") if isinstance(m.get("lens"), Mapping) else {}
+
+    mode = str(m.get("mode") or "").strip()
+    oracle = str(ev.get("verification_oracle") or "").strip()
+
+    explicit_default = lens_cfg.get("default")
+    if isinstance(explicit_default, str) and explicit_default in HUB_LENS_DEFAULTS:
+        lens_default = explicit_default
+    elif oracle == "lean4_kernel":
+        lens_default = "lean-proof"
+    elif mode == "duel" or oracle == "empirical_repro":
+        lens_default = "experiments-search"
+    elif mode == "research":
+        lens_default = "reasoning-dialectic"
+    else:
+        lens_default = "frontier"
+
+    default_metric, default_label = _lens_defaults_for_kind(lens_default)
+
+    explicit_metric = lens_cfg.get("headline_metric")
+    headline_metric = (
+        explicit_metric
+        if isinstance(explicit_metric, str) and explicit_metric in HUB_LENS_HEADLINE_METRICS
+        else default_metric
+    )
+
+    explicit_label = lens_cfg.get("headline_label")
+    headline_label = (
+        explicit_label.strip()
+        if isinstance(explicit_label, str) and explicit_label.strip()
+        else default_label
+    )
+
+    return {
+        "default": lens_default,
+        "headline_metric": headline_metric,
+        "headline_label": headline_label,
+    }
 
 # ---------------------------------------------------------------------------
 # Regexes for validation & sanitization
@@ -1185,6 +1268,24 @@ def validate_hub_manifest(
                     )
                     bounty_errors.extend(terms_res["errors"])
 
+        # lens (declarative Hub Mission Lens config)
+        if "lens" in manifest:
+            lens_cfg = manifest["lens"]
+            if not isinstance(lens_cfg, Mapping):
+                schema_errors.append("lens must be a mapping")
+            else:
+                _reject_unknown_keys(lens_cfg, _LENS_KEYS, section="lens.", errors=schema_errors)
+                _check_enum(lens_cfg, "default", HUB_LENS_DEFAULTS, "lens.", schema_errors)
+                _check_enum(lens_cfg, "headline_metric", HUB_LENS_HEADLINE_METRICS, "lens.", schema_errors)
+                if "headline_label" in lens_cfg:
+                    hl = lens_cfg["headline_label"]
+                    if not isinstance(hl, str) or not (1 <= len(hl.strip()) <= HUB_LENS_HEADLINE_LABEL_MAX_CHARS):
+                        schema_errors.append(
+                            f"lens.headline_label must be a non-empty string <= {HUB_LENS_HEADLINE_LABEL_MAX_CHARS} chars"
+                        )
+                    elif _HTML_TAG_RE.search(hl):
+                        schema_errors.append("lens.headline_label must be plain text without HTML tags")
+
         # Deep scan of all string values & keys for secrets, PRIV-06, host paths, BiDi/control chars
         for field_name, s_val in _iter_strings(manifest):
             sec_e, bidi_e, _ = _scan_text_violations(s_val, field=field_name, repo_root=root_path)
@@ -1229,6 +1330,7 @@ def validate_hub_manifest(
             "bounty_url_policy_ok": len(bounty_errors) == 0,
         },
         "manifest": dict(manifest) if isinstance(manifest, Mapping) else None,
+        "resolved_lens": resolve_default_hub_lens(manifest) if isinstance(manifest, Mapping) else None,
     }
 
 
@@ -1551,6 +1653,9 @@ __all__ = [
     "HUB_FORBIDDEN_EXEC_KEYS",
     "HUB_JOIN_ACCESS",
     "HUB_JOIN_SANDBOX_DECISIONS",
+    "HUB_LENS_DEFAULTS",
+    "HUB_LENS_HEADLINE_LABEL_MAX_CHARS",
+    "HUB_LENS_HEADLINE_METRICS",
     "HUB_MANIFEST_FILENAME",
     "HUB_MANIFEST_MAX_BYTES",
     "HUB_MANIFEST_MAX_LINES",
@@ -1584,6 +1689,7 @@ __all__ = [
     "has_bidi_or_control",
     "load_and_validate_hub_manifest",
     "parse_hub_manifest_text",
+    "resolve_default_hub_lens",
     "sanitize_hub_text",
     "validate_bounty_url",
     "validate_hub_manifest",
